@@ -44,6 +44,7 @@ from vllm.v1.worker.gpu.ubatch_utils import (
     _slice_input_batch,
     create_ubatch_slices,
     merge_ubatch_outputs,
+    request_boundary_split,
     slice_model_inputs,
 )
 from vllm.v1.worker.ubatch_utils import (
@@ -911,3 +912,37 @@ def test_too_few_requests_to_align_keeps_midpoint_split():
     input_batch = _make_input_batch([4], [64], _make_buffers())
     first, _ = create_ubatch_slices(input_batch, 2, uniform_token_count=4)
     assert first.token_slice.stop == 2
+
+
+def test_request_boundary_split_takes_the_balanced_boundary():
+    assert request_boundary_split(np.array([16000, 16000, 768])) == 16000
+    assert request_boundary_split(np.array([768, 16000, 16000])) == 16768
+    # Lopsided splits and single requests leave nothing to overlap.
+    assert request_boundary_split(np.array([7, 7, 1503])) is None
+    assert request_boundary_split(np.array([4096])) is None
+
+
+def test_single_rank_split_keeps_every_request_in_one_microbatch():
+    # Recurrent layers carry a request's state through one pass over its tokens.
+    input_batch = _make_input_batch([6, 2, 4, 4], [6, 130, 260, 4], _make_buffers())
+    first, second = create_ubatch_slices(input_batch, 2, split_on_request_boundary=True)
+    assert first.request_slice == slice(0, 2)
+    assert first.token_slice == slice(0, 8)
+    assert second.request_slice == slice(2, 4)
+    assert second.token_slice == slice(8, 16)
+
+
+def test_microbatch_carries_its_request_offset_and_draft_counts():
+    input_batch = replace(
+        _make_input_batch([6, 2, 4, 4], [6, 130, 260, 4], _make_buffers()),
+        num_draft_tokens_per_req=np.array([0, 1, 2, 3], dtype=np.int32),
+    )
+    query_start_loc_buf, seq_lens_buf = _make_ubatch_buffers()[1]
+    ubatch = _slice_input_batch(
+        input_batch,
+        UBatchSlice(slice(2, 4), slice(8, 16)),
+        query_start_loc_buf,
+        seq_lens_buf,
+    )
+    assert ubatch.req_offset == 2
+    np.testing.assert_array_equal(ubatch.num_draft_tokens_per_req, [2, 3])

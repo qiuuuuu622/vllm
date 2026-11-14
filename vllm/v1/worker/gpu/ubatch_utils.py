@@ -47,6 +47,28 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+# A request-boundary split leaves each microbatch at least this share of the
+# tokens; a lopsided split has nothing to overlap and runs as one batch.
+_MIN_UBATCH_TOKEN_SHARE = 0.25
+
+
+def request_boundary_split(num_scheduled_tokens: np.ndarray) -> int | None:
+    """Token index of the request boundary nearest the batch midpoint.
+
+    None when no boundary leaves both halves `_MIN_UBATCH_TOKEN_SHARE` of the
+    tokens, including single-request batches.
+    """
+    cu_num_tokens = np.cumsum(num_scheduled_tokens)
+    if len(cu_num_tokens) < 2:
+        return None
+    total = int(cu_num_tokens[-1])
+    boundaries = cu_num_tokens[:-1]
+    split = int(boundaries[np.abs(boundaries - total / 2).argmin()])
+    if min(split, total - split) < _MIN_UBATCH_TOKEN_SHARE * total:
+        return None
+    return split
+
+
 class UBatchState(NamedTuple):
     """Per-microbatch inputs for one dual-batch-overlap step."""
 
@@ -55,7 +77,10 @@ class UBatchState(NamedTuple):
 
 
 def create_ubatch_slices(
-    input_batch: InputBatch, num_ubatches: int, uniform_token_count: int | None = None
+    input_batch: InputBatch,
+    num_ubatches: int,
+    uniform_token_count: int | None = None,
+    split_on_request_boundary: bool = False,
 ) -> UBatchSlices:
     """Split a DP-padded batch into the slices its microbatches run on.
 
@@ -68,9 +93,18 @@ def create_ubatch_slices(
     A uniform batch of multi-token queries (spec decode verification) is split
     on a request boundary instead, so each microbatch stays a uniform decode.
     `uniform_token_count` must be agreed across DP ranks.
+
+    `split_on_request_boundary` (single DP rank only) splits at the request
+    boundary nearest the midpoint, so no request straddles two microbatches.
+    Recurrent layers (Mamba, linear attention) need this: their state for a
+    request is carried in one pass over its tokens.
     """
     split_point = None
-    if uniform_token_count is not None and uniform_token_count > 1:
+    if split_on_request_boundary and uniform_token_count is None:
+        assert num_ubatches == 2, "request-boundary split supports two microbatches"
+        split_point = request_boundary_split(input_batch.num_scheduled_tokens)
+        assert split_point is not None, "batch has no balanced request boundary"
+    elif uniform_token_count is not None and uniform_token_count > 1:
         num_tokens = input_batch.num_tokens_after_padding
         reqs_per_ubatch = num_tokens // (uniform_token_count * num_ubatches)
         if reqs_per_ubatch > 0:
@@ -117,8 +151,9 @@ def _slice_input_batch(
     inputs are views of the full batch's buffers.
 
     The sub-batch describes the forward pass only. Sampling runs once over the
-    merged batch, so `logits_indices`, `cu_num_logits` and the draft-token
+    merged batch, so `logits_indices`, `cu_num_logits` and the other draft-token
     fields are carried over unchanged and must not be read off a sub-batch.
+    Per-request draft counts are sliced: hybrid attention metadata reads them.
     """
     assert not ubatch_slice.is_empty(), f"Ubatch slice {ubatch_slice} is empty"
 
@@ -217,6 +252,14 @@ def _slice_input_batch(
         ),
         max_seq_len_np=None,
         fast_prefill=None,
+        num_draft_tokens_per_req=(
+            None
+            if input_batch.num_draft_tokens_per_req is None
+            else input_batch.num_draft_tokens_per_req[
+                req_start : min(req_stop, input_batch.num_reqs)
+            ]
+        ),
+        req_offset=input_batch.req_offset + req_start,
     )
 
 
@@ -399,7 +442,10 @@ class UBatchRunner:
             else dp_sync_state.uniform_token_count
         )
         ubatch_slices = create_ubatch_slices(
-            input_batch, self.num_ubatches, uniform_token_count
+            input_batch,
+            self.num_ubatches,
+            uniform_token_count,
+            split_on_request_boundary=self.parallel_config.data_parallel_size == 1,
         )
 
         attn_metadata = []

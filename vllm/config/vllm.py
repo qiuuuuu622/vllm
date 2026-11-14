@@ -2236,7 +2236,12 @@ class VllmConfig:
                     "deepep_high_throughput",
                     "nixl_ep",
                 ]
-            assert a2a_backend in supported_backends, (
+            # A single DP rank runs no expert all-to-all; its microbatches
+            # overlap the tensor-parallel all-reduce instead.
+            assert (
+                self.parallel_config.data_parallel_size == 1
+                or a2a_backend in supported_backends
+            ), (
                 "Microbatching currently only supports the "
                 f"{', '.join(supported_backends)} all2all backends on this "
                 f"platform. {a2a_backend} is not supported. To fix use one of "
@@ -3539,8 +3544,14 @@ class VllmConfig:
             or model_config.is_encoder_decoder
         ):
             unsupported.append("dual batch overlap with multimodal models")
-        if model_config is not None and model_config.is_hybrid:
-            unsupported.append("dual batch overlap with hybrid models")
+        if (
+            model_config is not None
+            and model_config.is_hybrid
+            and parallel_config.data_parallel_size > 1
+        ):
+            # A single rank splits on request boundaries, keeping each request's
+            # recurrent state in one microbatch; DP ranks split mid-request.
+            unsupported.append("dual batch overlap with hybrid models across DP ranks")
         if self.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE:
             # DBO captures FULL graphs only.
             unsupported.append("dual batch overlap with PIECEWISE CUDA graphs")

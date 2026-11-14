@@ -191,6 +191,7 @@ from vllm.v1.worker.gpu.ubatch_utils import (
     UBatchRunner,
     UBatchState,
     maybe_build_ubatch_runner,
+    request_boundary_split,
 )
 from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
 from vllm.v1.worker.replayssm_utils import get_replayssm_block_copy_tensors
@@ -1918,7 +1919,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_active_loras=num_active_loras,
             parallel_config=self.parallel_config,
             allow_ubatching=(
-                self.ubatch_runner is not None and not skip_attn_for_dummy_run
+                self.ubatch_runner is not None
+                and not skip_attn_for_dummy_run
+                # A single DP rank splits on a balanced request boundary.
+                and (
+                    self.dp_size > 1
+                    or (
+                        batch_req_state is not None
+                        and request_boundary_split(batch_req_state.num_scheduled_tokens)
+                        is not None
+                    )
+                )
             ),
             uniform_decode=uniform_tok_count == self.decode_query_len,
             allow_skip_drafts=scheduler_output.skip_drafts,

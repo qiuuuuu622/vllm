@@ -238,7 +238,9 @@ class MambaHybridModelState(DefaultModelState):
         ubatch_idx: int = 0,
         model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
     ) -> dict[str, Any]:
-        assert ubatch_idx == 0, "DBO is not supported"
+        assert ubatch_idx == 0 or not (
+            self._use_replayssm_trackers or self.recoverssm is not None
+        ), "DBO does not support ReplaySSM or RecoverSSM state tracking"
         assert model_specific_attn_metadata is None
         if cudagraph_mode == CUDAGraphMode.FULL:
             num_reqs = input_batch.num_reqs_after_padding
@@ -306,12 +308,12 @@ class MambaHybridModelState(DefaultModelState):
             aligned_index_builders = []
             for group_idx, group_id in enumerate(ctx.mamba_group_ids):
                 for group in attn_groups[group_id]:
-                    builder = group.get_metadata_builder(0)
+                    builder = group.get_metadata_builder(ubatch_idx)
                     if hasattr(builder, "mamba_aligned_state_indices"):
                         aligned_index_builders.append((group_idx, builder))
             if aligned_index_builders:
                 all_group_indices = ctx.compute_aligned_state_indices(
-                    input_batch.seq_lens, num_reqs
+                    input_batch.seq_lens, num_reqs, row_offset=input_batch.req_offset
                 )
                 for group_idx, builder in aligned_index_builders:
                     builder.mamba_aligned_state_indices = all_group_indices[group_idx]
@@ -339,6 +341,7 @@ class MambaHybridModelState(DefaultModelState):
             model_specific_attn_metadata=mamba_attn_metadata,
             for_cudagraph_capture=for_capture,
             rswa_prefix_lens=input_batch.prompt_lens,
+            ubatch_idx=ubatch_idx,
         )
         if self._use_replayssm_trackers:
             self._replayssm_query_start_loc = None

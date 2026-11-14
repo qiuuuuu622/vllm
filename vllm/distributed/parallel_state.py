@@ -770,6 +770,17 @@ class GroupCoordinator:
         dbo_yield_and_switch_from_comm_to_compute("all-reduce-overlap")
         return out
 
+    def _on_dbo_comm_stream(self, collective, *args):
+        """Keep every collective of a DBO step on the comm stream, in issue order."""
+        from vllm.v1.worker import ubatching
+
+        if self is not _TP or not ubatching.dbo_enabled("all-reduce-overlap"):
+            return collective(*args)
+        ubatching.dbo_switch_to_comm_sync("all-reduce-overlap")
+        output = collective(*args)
+        ubatching.dbo_switch_to_compute_sync()
+        return output
+
     def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
         world_size = self.world_size
         # Bypass the function if we are using only 1 GPU.
@@ -789,7 +800,9 @@ class GroupCoordinator:
     def _all_gather_out_place(self, input_: torch.Tensor, dim: int) -> torch.Tensor:
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
-        return self.device_communicator.all_gather(input_, dim)
+        return self._on_dbo_comm_stream(
+            self.device_communicator.all_gather, input_, dim
+        )
 
     def all_gatherv(
         self,
@@ -840,7 +853,9 @@ class GroupCoordinator:
     def _reduce_scatter_out_place(self, input_: torch.Tensor, dim: int) -> torch.Tensor:
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
-        return self.device_communicator.reduce_scatter(input_, dim)
+        return self._on_dbo_comm_stream(
+            self.device_communicator.reduce_scatter, input_, dim
+        )
 
     def gather(
         self, input_: torch.Tensor, dst: int = 0, dim: int = -1
