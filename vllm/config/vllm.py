@@ -3581,8 +3581,14 @@ class VllmConfig:
             or model_config.is_encoder_decoder
         ):
             unsupported.append("dual batch overlap with multimodal models")
-        if model_config is not None and model_config.is_hybrid:
-            unsupported.append("dual batch overlap with hybrid models")
+        if (
+            model_config is not None
+            and model_config.is_hybrid
+            and parallel_config.data_parallel_size > 1
+        ):
+            # A single rank splits on request boundaries, keeping each request's
+            # recurrent state in one microbatch; DP ranks split mid-request.
+            unsupported.append("dual batch overlap with hybrid models across DP ranks")
         if self.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE:
             # DBO captures FULL graphs only.
             unsupported.append("dual batch overlap with PIECEWISE CUDA graphs")
