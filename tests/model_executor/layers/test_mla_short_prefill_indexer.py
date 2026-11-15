@@ -579,7 +579,8 @@ def test_candidate_selection_keeps_valid_blocks_with_nan_scores(score, start):
 def test_candidate_kernels_preserve_packed_bounds_and_padding(
     width, block_size, k, decode
 ):
-    """Preserve top-k ties, newest blocks, empty rows and candidate clamping."""
+    """Preserve top-k ties, newest blocks, empty rows and candidate clamping;
+    the mask stops at each row's end."""
     from vllm.model_executor.kernels.attention.dsa.candidate_blocks import (
         apply_candidate_mask,
         select_candidate_blocks,
@@ -637,7 +638,8 @@ def test_candidate_kernels_preserve_packed_bounds_and_padding(
         reduce="amax",
         include_self=True,
     )
-    reference = logits.masked_fill((keep == 0) | ~valid, -torch.inf)
+    live = cols < ke[:, None]
+    reference = logits.masked_fill(((keep == 0) | ~valid) & live, -torch.inf)
     apply_candidate_mask(logits, starts, ends, candidates, block_size, repeat)
     torch.testing.assert_close(logits, reference, rtol=0, atol=0, equal_nan=True)
     graph = torch.cuda.CUDAGraph()
@@ -649,7 +651,7 @@ def test_candidate_kernels_preserve_packed_bounds_and_padding(
         logits.fill_(3.0)
         graph.replay()
         keep = valid & (block >= 0) & ((cols - ks[:, None]) // block_size == block)
-        reference = torch.where(keep, 3.0, -torch.inf)
+        reference = torch.where(keep | ~live, 3.0, -torch.inf)
         torch.testing.assert_close(logits, reference, rtol=0, atol=0)
 
 
