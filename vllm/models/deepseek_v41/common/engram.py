@@ -1778,17 +1778,17 @@ class Engram(nn.Module):
     def _create_wkv(
         self, input_size: int, quant_config: QuantizationConfig | None, prefix: str
     ) -> ColumnParallelLinear:
-        # Without sequence parallelism every TP rank holds every token, so
-        # shard the output columns instead of replicating the projection.
+        # Each rank consumes the full key/value vector. Replicate this small
+        # projection to avoid gathering its much larger token activations.
         return ColumnParallelLinear(
             input_size,
             self.dim * (self.hc_mult + 1),
             bias=False,
-            gather_output=True,
+            gather_output=False,
             quant_config=quant_config,
             return_bias=False,
             prefix=prefix,
-            disable_tp=self.use_sequence_parallel,
+            disable_tp=True,
         )
 
     def _create_embedding(

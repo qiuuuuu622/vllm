@@ -23,9 +23,11 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.multiprocessing as mp
+from transformers import OPTConfig
 
 from vllm.config import (
     EngramConfig,
+    ModelConfig,
     VllmConfig,
     get_current_vllm_config_or_none,
     set_current_vllm_config,
@@ -41,6 +43,7 @@ from vllm.distributed.parallel_state import (
     initialize_model_parallel,
 )
 from vllm.forward_context import set_forward_context
+from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     dequant_mxfp8_to_bf16,
 )
@@ -59,14 +62,104 @@ from vllm.models.deepseek_v41.common.engram import (
 )
 from vllm.models.qwen4_exp.common import ngram_embedding as ple_ops
 from vllm.platforms import current_platform
+from vllm.transformers_utils.configs.deepseek_v41 import DeepseekV41Config
 from vllm.utils.network_utils import get_open_port
 from vllm.utils.system_utils import update_environment_variables
+from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.utils.vmm_driver import imex_channel_available
 
 WORLD_SIZE = 4
 DIM, BLOCK = 64, 32
 # Prime-sized buckets, as the model's layout builds them.
 HEAD_SIZES = (97, 101, 103, 107, 109, 113, 127, 131)
+
+
+def _wkv_worker(rank: int, port: int, model_dir: str) -> None:
+    torch.accelerator.set_device_index(rank)
+    config = VllmConfig(
+        model_config=ModelConfig(
+            model=model_dir, dtype="bfloat16", skip_tokenizer_init=True
+        ),
+        parallel_config=ParallelConfig(tensor_parallel_size=WORLD_SIZE),
+        scheduler_config=SchedulerConfig(
+            max_model_len=512, is_encoder_decoder=False, max_num_batched_tokens=512
+        ),
+    )
+    config.engram_config = EngramConfig(cpu_offload=False)
+    model = DeepseekV41Config(
+        hidden_size=512,
+        hc_mult=4,
+        rms_norm_eps=1e-6,
+        engram_layer_ids=[0],
+        engram_num_embeddings=[1024],
+        engram_max_ngram_size=2,
+        engram_n_heads=8,
+        engram_head_dim=DIM,
+        engram_compressed_vocab_size=32,
+        engram_pad_token_id=0,
+        engram_vocab_size=97,
+    )
+    try:
+        with (
+            set_current_vllm_config(config),
+            set_default_torch_dtype(torch.bfloat16),
+            torch.device("cuda"),
+        ):
+            init_distributed_environment(
+                world_size=WORLD_SIZE,
+                rank=rank,
+                local_rank=rank,
+                distributed_init_method=f"tcp://127.0.0.1:{port}",
+            )
+            initialize_model_parallel(tensor_model_parallel_size=WORLD_SIZE)
+            for quantized, sequence_parallel in product((False, True), repeat=2):
+                quant_config = (
+                    Fp8Config(
+                        is_checkpoint_fp8_serialized=True,
+                        weight_block_size=[128, 128],
+                    )
+                    if quantized
+                    else None
+                )
+                layer = Engram(
+                    model,
+                    quant_config,
+                    EngramLayout(model),
+                    0,
+                    sequence_parallel,
+                    "model.layers.0.engram",
+                ).wkv
+                torch.manual_seed(0)
+                weight = torch.randint(-2, 3, (2560, 512)).to(layer.weight.dtype)
+                layer.weight.weight_loader(layer.weight, weight)
+                # Every rank loads the complete checkpoint, including FP8 scales.
+                torch.testing.assert_close(layer.weight.float(), weight.float())
+                if quantized:
+                    scale = torch.ones(20, 4, dtype=torch.float32)
+                    layer.weight_scale_inv.weight_loader(layer.weight_scale_inv, scale)
+                    torch.testing.assert_close(layer.weight_scale_inv, scale)
+                layer.quant_method.process_weights_after_loading(layer)
+                for tokens in (1, 7, 257):
+                    x = torch.randint(-2, 3, (tokens, 512)).to(torch.bfloat16)
+                    expected = torch.nn.functional.linear(x, weight.to(x.dtype))
+                    with torch.profiler.profile(
+                        activities=[torch.profiler.ProfilerActivity.CPU]
+                    ) as profile:
+                        actual = layer(x)
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                    assert not any(
+                        "all_gather" in event.key.lower()
+                        for event in profile.key_averages()
+                    )
+    finally:
+        cleanup_dist_env_and_memory()
+
+
+@pytest.mark.distributed
+def test_engram_wkv_replicates_checkpoint_without_output_collectives(tmp_path):
+    """BF16 and FP8 projections preserve all columns locally under TP and SP."""
+    OPTConfig(architectures=["OPTForCausalLM"]).save_pretrained(tmp_path)
+    mp.spawn(_wkv_worker, args=(get_open_port(), str(tmp_path)), nprocs=WORLD_SIZE)
 
 
 def _token_counts(dp_size: int) -> tuple[tuple[int, ...], ...]:
