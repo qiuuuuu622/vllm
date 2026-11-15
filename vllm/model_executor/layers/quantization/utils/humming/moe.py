@@ -391,17 +391,15 @@ def _convert_sublayer_to_humming(
 def _pad_multiples(input_schema: Any) -> tuple[int, int]:
     """N and K multiples the Humming MoE weights are padded to.
 
-    The kernels read every padded weight row. `VLLM_HUMMING_MOE_MIN_PADDING`
-    pads SM120 weights only to the smallest tiles: 64 rows of N and one warp K
-    step (512 activation bits).
+    The kernels read every padded weight row. On SM120,
+    `VLLM_HUMMING_MOE_PAD_N` below 256 pads N to that multiple and K to one
+    warp K step (512 activation bits).
     """
-    if not (
-        envs.VLLM_HUMMING_MOE_MIN_PADDING
-        and current_platform.is_device_capability_family(120)
-    ):
+    pad_n = envs.VLLM_HUMMING_MOE_PAD_N
+    if pad_n >= 256 or not current_platform.is_device_capability_family(120):
         return 256, 128
     a_bits = 16 if input_schema.a_dtype is None else input_schema.a_dtype.num_bits
-    return 64, 512 // a_bits
+    return pad_n, 512 // a_bits
 
 
 def _prepare_and_transform_sublayer(

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Weight padding of the Humming MoE kernels under VLLM_HUMMING_MOE_MIN_PADDING."""
+"""Weight padding of the Humming MoE kernels under VLLM_HUMMING_MOE_PAD_N."""
 
 from types import SimpleNamespace
 
@@ -15,17 +15,18 @@ from vllm.platforms import current_platform
 
 
 @pytest.mark.parametrize(
-    "family,min_padding,a_bits,pads,intermediate",
+    "family,pad_n,a_bits,pads,intermediate",
     [
-        (12, False, 8, (256, 128), 320),
-        (12, True, 8, (64, 64), 288),
-        (12, True, None, (64, 32), 288),
-        (12, True, 4, (64, 128), 288),
-        (9, True, 8, (256, 128), 288),
+        (12, 256, 8, (256, 128), 320),
+        (12, 64, 8, (64, 64), 288),
+        (12, 128, 8, (128, 64), 288),
+        (12, 64, None, (64, 32), 288),
+        (12, 64, 4, (64, 128), 288),
+        (9, 64, 8, (256, 128), 288),
     ],
 )
-def test_min_padding(monkeypatch, family, min_padding, a_bits, pads, intermediate):
-    monkeypatch.setenv("VLLM_HUMMING_MOE_MIN_PADDING", str(int(min_padding)))
+def test_pad_n(monkeypatch, family, pad_n, a_bits, pads, intermediate):
+    monkeypatch.setenv("VLLM_HUMMING_MOE_PAD_N", str(pad_n))
     monkeypatch.setattr(
         current_platform,
         "is_device_capability_family",
