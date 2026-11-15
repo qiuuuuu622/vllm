@@ -907,6 +907,9 @@ def mxfp4_round_up_hidden_size_and_intermediate_size(
     ):
         intermediate_size = round_up(intermediate_size, 128)
         hidden_size = round_up(hidden_size, 128)
+    elif backend == Mxfp4MoeBackend.HUMMING and envs.VLLM_HUMMING_MOE_MIN_PADDING:
+        # Humming pads its kernel tiles itself; the weights need whole MX blocks.
+        intermediate_size = round_up(intermediate_size, OCP_MX_BLOCK_SIZE)
     elif current_platform.is_rocm():
         from vllm.platforms.rocm import get_cdna_version
 

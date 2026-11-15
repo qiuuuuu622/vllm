@@ -38,6 +38,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
 )
 from vllm.model_executor.utils import replace_parameter
+from vllm.platforms import current_platform
 from vllm.utils.import_utils import has_humming
 
 if TYPE_CHECKING:
@@ -387,6 +388,22 @@ def _convert_sublayer_to_humming(
     return converted_weight_schema, converted_input_schema
 
 
+def _pad_multiples(input_schema: Any) -> tuple[int, int]:
+    """N and K multiples the Humming MoE weights are padded to.
+
+    The kernels read every padded weight row. `VLLM_HUMMING_MOE_MIN_PADDING`
+    pads SM120 weights only to the smallest tiles: 64 rows of N and one warp K
+    step (512 activation bits).
+    """
+    if not (
+        envs.VLLM_HUMMING_MOE_MIN_PADDING
+        and current_platform.is_device_capability_family(120)
+    ):
+        return 256, 128
+    a_bits = 16 if input_schema.a_dtype is None else input_schema.a_dtype.num_bits
+    return 64, 512 // a_bits
+
+
 def _prepare_and_transform_sublayer(
     layer: "RoutedExperts",
     sublayer_name: str,
@@ -407,12 +424,13 @@ def _prepare_and_transform_sublayer(
     for name in ("input_scale", "input_scale_2"):
         if name != input_schema.static_tensor_scale_name:
             source_tensors.pop(name, None)
+    pad_n, pad_k = _pad_multiples(input_schema)
     config, tensors = prepare_and_transform_humming_tensors(
         tensors=source_tensors,
         shape_n=shape_n,
         shape_k=shape_k,
-        pad_n_to_multiple=256,
-        pad_k_to_multiple=128,
+        pad_n_to_multiple=pad_n,
+        pad_k_to_multiple=pad_k,
         input_schema=input_schema,
         weight_schema=weight_schema,
         has_bias=has_bias,
