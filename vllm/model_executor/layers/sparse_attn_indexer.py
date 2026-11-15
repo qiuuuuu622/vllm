@@ -40,6 +40,9 @@ from vllm.model_executor.kernels.attention.dsa.fused_mqa_topk import (
     get_fused_mqa_topk_workspaces,
     use_fused_mqa_topk,
 )
+from vllm.model_executor.kernels.attention.dsa.sparse_decode_sm120 import (
+    sparse_decode_topk,
+)
 from vllm.model_executor.layers.indexer_topk import (
     RADIX_TOPK_WORKSPACE_SIZE,
     deep_select_topk,
@@ -1165,6 +1168,29 @@ def sparse_attn_indexer(
                 weights[:num_padded_tokens],
                 logits_dtype,
             )
+            if (
+                candidate_blocks is not None
+                and not candidate_write
+                and padded_q_scale is None
+                and dcp_world_size == 1
+                and not needs_padded_path
+                and current_platform.is_device_capability_family(120)
+            ):
+                # Candidate consumers on SM120 score only the candidate tokens.
+                num_rows = num_padded_tokens
+                sparse_decode_topk(
+                    padded_q_quant_cast.view(num_rows, *padded_q_quant_cast.shape[2:]),
+                    decode_weights,
+                    kv_cache,
+                    decode_metadata.block_table[:batch_size],
+                    get_indexer_topk(topk_backend)._row_ends(
+                        seq_lens, next_n, num_rows
+                    ),
+                    candidate_blocks[:num_rows],
+                    candidate_block_size,
+                    topk_indices_buffer[:num_rows, :topk_tokens],
+                )
+                return topk_indices_buffer
             logits = fp8_fp4_paged_mqa_logits(
                 (padded_q_quant_cast, padded_q_scale),
                 kv_cache,
