@@ -32,6 +32,7 @@ from vllm.v1.attention.ops.flashmla import (
     flash_mla_with_kvcache,
 )
 from vllm.v1.kv_cache_interface import KVCacheSpec
+from vllm.v1.worker.ubatching import dbo_token_rows
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if TYPE_CHECKING:
@@ -219,7 +220,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             block_size = attn_metadata.block_size // self.compress_ratio
             is_valid = swa_metadata.is_valid_token[:num_decode_tokens]
             global_indices, topk_lens = compute_global_topk_indices_and_lens(
-                self.topk_indices_buffer[:num_decode_tokens],
+                dbo_token_rows(self.topk_indices_buffer)[:num_decode_tokens],
                 swa_metadata.token_to_req_indices,
                 attn_metadata.block_table[:num_decodes],
                 block_size,
@@ -310,7 +311,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         # Local indices filled by the index source; SWA-only layers pass
         # top_k=0 and never read them.
         assert self.topk_indices_buffer is not None
-        topk_indices = self.topk_indices_buffer[num_decode_tokens:]
+        topk_indices = dbo_token_rows(self.topk_indices_buffer)[num_decode_tokens:]
         topk_indices = topk_indices[:num_prefill_tokens]
         top_k = 0 if swa_only else topk_indices.shape[-1]
         chunk_plan = swa_metadata.get_prefill_chunk_plan(

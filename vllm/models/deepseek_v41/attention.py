@@ -92,6 +92,7 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
     get_kv_quant_mode,
 )
+from vllm.v1.worker.ubatching import dbo_token_rows
 
 logger = init_logger(__name__)
 
@@ -1638,7 +1639,7 @@ class DeepseekV4Indexer(nn.Module):
                 )
                 if num_tokens > 0:
                     fill_short_context_topk_indices[(num_tokens,)](
-                        self.topk_indices_buffer,
+                        dbo_token_rows(self.topk_indices_buffer),
                         positions,
                         TOP_K=self.topk_tokens,
                         COMPRESS_RATIO=self.compress_ratio,

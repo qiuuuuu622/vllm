@@ -42,6 +42,8 @@ class ModelSpecificAttnMetadata:
 class ModelState(ABC):
     supports_prompt_embeds: ClassVar[bool] = False
     """Whether this state implements user-provided prompt embeddings."""
+    request_inputs: ClassVar[tuple[str, ...]] = ()
+    """Model inputs indexed by request, which microbatches slice by request."""
 
     positions_depend_on_encoder: bool = False
     """Whether the positions this state prepares depend on encoder outputs.

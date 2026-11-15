@@ -100,7 +100,10 @@ from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
-from vllm.v1.worker.ubatching import dbo_current_ubatch_id
+from vllm.v1.worker.ubatching import (
+    dbo_current_ubatch_id,
+    dbo_current_ubatch_token_offset,
+)
 
 from ..common.engram import (
     Engram,
@@ -1297,8 +1300,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             if self.use_sequence_parallel:
                 hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
                 pre_mix = sp_all_gather(pre_mix)[:full_num_tokens]
-            num_tokens = hidden_states.shape[0]
-            self._mtp_hidden_buffer[:num_tokens].copy_(hidden_states.flatten(1))
+            # A microbatch fills its own rows of the step's buffer.
+            start = dbo_current_ubatch_token_offset()
+            end = start + hidden_states.shape[0]
+            self._mtp_hidden_buffer[start:end].copy_(hidden_states.flatten(1))
 
         # Collapse the hc copies with the pre-mix from the last layer's FFN
         # mixes — the mix the reference applies via
@@ -1458,10 +1463,12 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 "the pipeline stage holding the last KV source layer must also "
                 "hold every layer after it"
             )
-        elif self.use_sequence_parallel or parallel_config.use_ubatching:
+        elif self.use_sequence_parallel or (
+            parallel_config.use_ubatching and parallel_config.data_parallel_size > 1
+        ):
             reason = (
-                "the replay-layer batch shrinks per rank, which sequence and "
-                "microbatching cannot follow"
+                "the replay-layer batch shrinks per rank, which sequence "
+                "parallelism and microbatches split mid-request cannot follow"
             )
         elif any(i >= cut for i in getattr(self.config, "engram_layer_ids", ())):
             reason = "an Engram layer sits at or after the last KV source layer"

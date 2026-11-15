@@ -87,6 +87,7 @@ from vllm.v1.attention.backends.mla.indexer import (
 )
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
 from vllm.v1.attention.ops.pcp import maybe_gather_indexer_k
+from vllm.v1.worker.ubatching import dbo_token_rows
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if TYPE_CHECKING:
@@ -1493,7 +1494,7 @@ class SparseAttnIndexer(CustomOp):
             self.head_dim,
             self.max_model_len,
             self.max_total_seq_len,
-            self.topk_indices_buffer,
+            dbo_token_rows(self.topk_indices_buffer),
             self.skip_k_cache_insert,
             self.use_pcp,
             self.pcp_shard_decode_requests,
@@ -1503,7 +1504,11 @@ class SparseAttnIndexer(CustomOp):
             self.dcp_world_size,
             self._parallel_config.cp_kv_cache_interleave_size,
             self.skip_topk_buffer_clear,
-            candidate_blocks=self.candidate_blocks,
+            candidate_blocks=(
+                None
+                if self.candidate_blocks is None
+                else dbo_token_rows(self.candidate_blocks)
+            ),
             candidate_block_size=self.candidate_block_size,
             candidate_write=self.candidate_write,
             topk_backend=self.topk_backend,
@@ -1554,10 +1559,14 @@ class SparseAttnIndexer(CustomOp):
                 self.head_dim,
                 self.max_model_len,
                 self.max_total_seq_len,
-                self.topk_indices_buffer,
+                dbo_token_rows(self.topk_indices_buffer),
                 skip_k_cache_insert=self.skip_k_cache_insert,
                 compress_ratio=self.compress_ratio,
-                candidate_blocks=self.candidate_blocks,
+                candidate_blocks=(
+                    None
+                    if self.candidate_blocks is None
+                    else dbo_token_rows(self.candidate_blocks)
+                ),
                 candidate_block_size=self.candidate_block_size,
                 candidate_write=self.candidate_write,
                 use_pcp=self.use_pcp,
@@ -1616,7 +1625,7 @@ class SparseAttnIndexer(CustomOp):
 
         kv_cache = self.k_cache.kv_cache
         topk_tokens = self.topk_tokens
-        topk_indices_buffer = self.topk_indices_buffer
+        topk_indices_buffer = dbo_token_rows(self.topk_indices_buffer)
         slot_mapping = attn_metadata_narrowed.slot_mapping
         has_decode = attn_metadata_narrowed.num_decodes > 0
         has_prefill = attn_metadata_narrowed.num_prefills > 0

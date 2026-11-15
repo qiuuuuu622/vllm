@@ -24,7 +24,11 @@ from vllm.config import (
     ParallelConfig,
     VllmConfig,
 )
-from vllm.forward_context import create_forward_context
+from vllm.forward_context import (
+    create_forward_context,
+    get_forward_context,
+    override_forward_context,
+)
 from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
     RoutedExpertsCapturer,
 )
@@ -54,6 +58,7 @@ from vllm.v1.worker.ubatch_utils import (
 from vllm.v1.worker.ubatching import (
     dbo_current_ubatch_id,
     dbo_register_recv_hook,
+    dbo_token_rows,
     dbo_yield,
 )
 
@@ -378,12 +383,28 @@ def test_slice_model_inputs_handles_mrope_positions():
         "inputs_embeds": None,
         "intermediate_tensors": None,
     }
-    sliced = slice_model_inputs(model_inputs, slice(4, 8))
+    sliced = slice_model_inputs(model_inputs, UBatchSlice(slice(1, 2), slice(4, 8)))
 
     torch.testing.assert_close(sliced["input_ids"], torch.arange(4, 8))
     torch.testing.assert_close(sliced["positions"], torch.arange(24).view(3, 8)[:, 4:8])
     assert sliced["inputs_embeds"] is None
     assert sliced["intermediate_tensors"] is None
+
+
+def test_slice_model_inputs_slices_request_inputs_by_request():
+    model_inputs = {
+        "input_ids": torch.arange(8),
+        "positions": torch.arange(8),
+        "lookback_token_ids": torch.arange(12).view(4, 3),
+    }
+    sliced = slice_model_inputs(
+        model_inputs, UBatchSlice(slice(2, 4), slice(5, 8)), ("lookback_token_ids",)
+    )
+
+    torch.testing.assert_close(sliced["input_ids"], torch.arange(5, 8))
+    torch.testing.assert_close(
+        sliced["lookback_token_ids"], torch.arange(12).view(4, 3)[2:4]
+    )
 
 
 def _make_dbo_config() -> VllmConfig:
@@ -414,12 +435,13 @@ def _make_execution_runner(vllm_config: VllmConfig) -> UBatchRunner:
     """A runner for the execution tests below, which never call `prepare()`.
 
     The attention-side dependencies are only read while building per-microbatch
-    metadata, so they are left out here.
+    metadata, so they are left out here; the model state only names its
+    request-indexed inputs.
     """
     return UBatchRunner(
         vllm_config,
         torch.device("cuda:0"),
-        model_state=cast(ModelState, None),
+        model_state=cast(ModelState, SimpleNamespace(request_inputs=())),
         attn_groups=[],
         kv_cache_config=cast(KVCacheConfig, None),
         max_num_reqs=MAX_NUM_REQS,
@@ -525,6 +547,50 @@ def test_ubatch_runner_overlaps_and_matches_single_batch():
     torch.testing.assert_close(
         capturer.device_buffer[:, 0, 0], model_inputs["input_ids"].int()
     )
+
+
+class _SubBatchModel(torch.nn.Module):
+    """Hands off inside a forward context of its own and writes a step-sized
+    buffer that it reads back after the handoff."""
+
+    def __init__(self, vllm_config: VllmConfig, rows: torch.Tensor):
+        super().__init__()
+        self.vllm_config = vllm_config
+        self.rows = rows
+        self.resumed_in_own_context: list[bool] = []
+
+    def forward(self, input_ids, positions, intermediate_tensors=None, **kwargs):
+        rows = dbo_token_rows(self.rows)[: input_ids.shape[0]]
+        rows.copy_(input_ids)
+        own = create_forward_context(None, self.vllm_config)
+        with override_forward_context(own):
+            dbo_yield()
+            self.resumed_in_own_context.append(get_forward_context() is own)
+        return rows.float().unsqueeze(-1)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="DBO needs a GPU")
+def test_microbatch_keeps_its_context_and_rows_across_a_handoff():
+    """A microbatch resumes under the context it installed, and the rows it
+    wrote to a step-sized buffer survive the other microbatch's writes."""
+    vllm_config = _make_dbo_config()
+    device = torch.device("cuda:0")
+    runner = _make_execution_runner(vllm_config)
+    model_inputs = _make_model_inputs(16, device)
+    ubatch_state = _make_ubatch_state(
+        vllm_config,
+        [
+            UBatchSlice(slice(0, 4), slice(0, 8)),
+            UBatchSlice(slice(4, 8), slice(8, 16)),
+        ],
+    )
+    model = _SubBatchModel(vllm_config, torch.full((16,), -1, device=device))
+
+    output = runner.run(model, model_inputs, ubatch_state)
+
+    assert model.resumed_in_own_context == [True, True]
+    torch.testing.assert_close(output[:, 0], model_inputs["input_ids"].float())
+    torch.testing.assert_close(model.rows, model_inputs["input_ids"])
 
 
 def test_merge_keeps_aux_hidden_states_per_layer():

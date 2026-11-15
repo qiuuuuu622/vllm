@@ -42,6 +42,7 @@ from vllm.v1.attention.backend import (
 )
 from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWABackend
 from vllm.v1.kv_cache_interface import KVCacheSpec
+from vllm.v1.worker.ubatching import dbo_token_rows
 
 if TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
@@ -364,7 +365,7 @@ class DeepseekV4FlashInferMLAAttention(DeepseekV4Attention):
             assert self.topk_indices_buffer is not None
             compressed_kv_cache = swa_k_cache
             decode_compressed_indices = None
-            prefill_topk_indices = self.topk_indices_buffer[
+            prefill_topk_indices = dbo_token_rows(self.topk_indices_buffer)[
                 num_decode_tokens:num_tokens, :0
             ]
             compressed_block_table = None
@@ -381,18 +382,20 @@ class DeepseekV4FlashInferMLAAttention(DeepseekV4Attention):
 
             # Local indices filled by the index-source layer's indexer.
             if num_prefill_tokens > 0:
-                prefill_topk_indices = self.topk_indices_buffer[
+                prefill_topk_indices = dbo_token_rows(self.topk_indices_buffer)[
                     num_decode_tokens:num_tokens
                 ]
                 top_k = prefill_topk_indices.shape[-1]
             else:
-                prefill_topk_indices = self.topk_indices_buffer[:0, :0]
+                prefill_topk_indices = dbo_token_rows(self.topk_indices_buffer)[:0, :0]
                 top_k = 0
 
             decode_compressed_indices_are_local = True
             decode_is_valid_token = swa_metadata.is_valid_token[:num_decode_tokens]
             if num_decode_tokens > 0:
-                decode_compressed_indices = self.topk_indices_buffer[:num_decode_tokens]
+                decode_compressed_indices = dbo_token_rows(self.topk_indices_buffer)[
+                    :num_decode_tokens
+                ]
             else:
                 # Keep the logical width aligned with the mixed-batch case so
                 # pure-prefill steps reuse the same Triton specialization.
@@ -778,7 +781,7 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             is_valid = swa_metadata.is_valid_token[:num_decode_tokens]
             block_size = attn_metadata.block_size // self.compress_ratio
             global_indices, extra_sparse_lengths = compute_global_topk_indices_and_lens(
-                self.topk_indices_buffer[:num_decode_tokens],
+                dbo_token_rows(self.topk_indices_buffer)[:num_decode_tokens],
                 swa_metadata.token_to_req_indices,
                 attn_metadata.block_table[:num_decodes],
                 block_size,
@@ -850,7 +853,7 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                     "Compressed-layer prefill validity metadata is missing."
                 )
             # Local indices filled by the index-source layer's indexer.
-            local_topk_indices = self.topk_indices_buffer[
+            local_topk_indices = dbo_token_rows(self.topk_indices_buffer)[
                 num_decode_tokens : num_decode_tokens + num_prefill_tokens
             ]
             prefill_token_slice = slice(

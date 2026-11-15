@@ -303,10 +303,18 @@ def _slice_seq_lens(
 
 
 def slice_model_inputs(
-    model_inputs: dict[str, Any], token_slice: slice
+    model_inputs: dict[str, Any],
+    ubatch_slice: UBatchSlice,
+    request_inputs: tuple[str, ...] = (),
 ) -> dict[str, Any]:
-    """Narrow the model's per-token inputs to one microbatch."""
+    """Narrow the model's per-token inputs, and the `request_inputs` indexed
+    by request, to one microbatch."""
+    token_slice = ubatch_slice.token_slice
     sliced = dict(model_inputs)
+    for key in request_inputs:
+        value = model_inputs.get(key)
+        if value is not None:
+            sliced[key] = value[ubatch_slice.request_slice]
     for key in ("input_ids", "inputs_embeds"):
         value = model_inputs.get(key)
         if value is not None:
@@ -613,7 +621,11 @@ class UBatchRunner:
                 target=run_ubatch,
                 args=(
                     ubatch_context,
-                    slice_model_inputs(model_inputs, ubatch_slice.token_slice),
+                    slice_model_inputs(
+                        model_inputs,
+                        ubatch_slice,
+                        self.model_state.request_inputs,
+                    ),
                 ),
             )
             threads.append(thread)
