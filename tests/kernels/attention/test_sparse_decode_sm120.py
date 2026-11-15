@@ -1,0 +1,84 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""The SM120 candidate-only decode indexer selects what the dense path does:
+DeepGEMM paged MQA logits over the whole context, the candidate mask and the
+per-row top-k."""
+
+import pytest
+import torch
+
+from vllm.platforms import current_platform
+
+if not current_platform.is_device_capability_family(120):
+    pytest.skip("SM120 only", allow_module_level=True)
+
+from vllm.model_executor.kernels.attention.dsa.candidate_blocks import (  # noqa: E402
+    apply_candidate_mask,
+)
+from vllm.model_executor.kernels.attention.dsa.sparse_decode_sm120 import (  # noqa: E402
+    sparse_decode_topk,
+)
+from vllm.model_executor.layers.indexer_topk import get_indexer_topk  # noqa: E402
+from vllm.utils.deep_gemm import (  # noqa: E402
+    fp8_fp4_paged_mqa_logits,
+    get_paged_mqa_logits_metadata,
+)
+
+H, D, PAGE, BLOCK, CANDIDATES, TOPK = 32, 128, 64, 8, 2048, 512
+
+
+def _paged_cache(num_pages: int) -> torch.Tensor:
+    page = torch.empty(num_pages, PAGE * (D + 4), dtype=torch.uint8, device="cuda")
+    values = torch.randn(num_pages, PAGE * D, device="cuda") * 0.5
+    page[:, : PAGE * D] = values.to(torch.float8_e4m3fn).view(torch.uint8)
+    scales = torch.rand(num_pages, PAGE, device="cuda") * 0.01 + 0.001
+    page[:, PAGE * D :] = scales.view(torch.uint8)
+    return page.view(num_pages, PAGE, 1, D + 4)
+
+
+@pytest.mark.parametrize("seqs,next_n,context", [(2, 6, 20000), (3, 1, 9000), (1, 6, 300)])
+def test_sparse_decode_matches_dense(seqs, next_n, context):
+    torch.manual_seed(0)
+    rows = seqs * next_n
+    pages_per_seq = -(-context // PAGE)
+    kv = _paged_cache(seqs * pages_per_seq)
+    table = torch.randperm(seqs * pages_per_seq, device="cuda", dtype=torch.int32)
+    table = table.view(seqs, pages_per_seq)
+    q = (torch.randn(seqs, next_n, H, D, device="cuda") * 0.5).to(torch.float8_e4m3fn)
+    weights = torch.randn(rows, H, device="cuda")
+    offsets = torch.arange(next_n, device="cuda", dtype=torch.int32)
+    lens = (context - next_n + 1 + offsets).repeat(seqs, 1)
+    row_ends = lens.reshape(-1)
+    nblocks = -(-context // BLOCK)
+    candidates = torch.full((rows, CANDIDATES), -1, dtype=torch.int32, device="cuda")
+    for r in range(rows):
+        picked = torch.randperm(nblocks, device="cuda")[: min(CANDIDATES, nblocks)]
+        candidates[r, : picked.numel()] = picked.int()
+
+    width = 2 * pages_per_seq * PAGE
+    schedule = get_paged_mqa_logits_metadata(lens, PAGE, 188)
+    logits = fp8_fp4_paged_mqa_logits(
+        (q, None), kv, weights, lens, table, schedule, width, torch.float32
+    )
+    apply_candidate_mask(logits, None, row_ends, candidates, BLOCK)
+    dense = torch.empty(rows, TOPK, dtype=torch.int32, device="cuda")
+    get_indexer_topk("per_row")(logits, lens, next_n, dense, TOPK, context)
+
+    sparse = torch.empty(rows, TOPK, dtype=torch.int32, device="cuda")
+    sparse_decode_topk(
+        q.view(rows, H, D), weights, kv, table, row_ends, candidates, BLOCK, sparse
+    )
+
+    for r in range(rows):
+        want = dense[r][dense[r] >= 0]
+        got = sparse[r][sparse[r] >= 0]
+        assert got.numel() == want.numel()
+        assert got.unique().numel() == got.numel()
+        assert bool((got < row_ends[r]).all())
+        # The same scores up to accumulation order: compare the selected values.
+        torch.testing.assert_close(
+            logits[r, got.long()].sort().values,
+            logits[r, want.long()].sort().values,
+            rtol=1e-3,
+            atol=1e-4,
+        )
