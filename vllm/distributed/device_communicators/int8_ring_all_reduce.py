@@ -81,7 +81,7 @@ class Int8RingAllReduce:
                 torch.bfloat16, plan=self.plan, extra_elements=exact_sizes
             )
         torch.accelerator.synchronize(device)
-        self.stream = torch.Stream(device=device)
+        self.stream = torch.cuda.Stream(device=device)
         self.disabled = False
 
     def should_use(self, inp: torch.Tensor) -> bool:
@@ -94,13 +94,17 @@ class Int8RingAllReduce:
             and inp.numel() % self.alignment == 0
         )
 
-    def all_reduce(self, inp: torch.Tensor) -> torch.Tensor:
+    def all_reduce(
+        self, inp: torch.Tensor, *, use_eager_replay: bool = True
+    ) -> torch.Tensor:
         assert self.runtime is not None
         current = torch.accelerator.current_stream(self.device)
         eager = not torch.cuda.is_current_stream_capturing()
         self.stream.wait_stream(current)
-        with self.stream:
-            out = self.runtime.all_reduce(inp, plan=self.plan)
+        with torch.cuda.stream(self.stream):
+            out = self.runtime.all_reduce(
+                inp, plan=self.plan, use_eager_replay=use_eager_replay
+            )
             if eager:
                 inp.record_stream(self.stream)
         current.wait_stream(self.stream)
