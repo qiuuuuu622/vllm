@@ -554,3 +554,9 @@ If you observe that GPU utilization is lower than expected, CPU contention may b
 vLLM supports multiple attention backends optimized for different hardware and use cases. The backend is automatically selected based on your GPU architecture, model type, and configuration, but you can also manually specify one for optimal performance.
 
 For detailed information on available backends, their feature support, and how to configure them, see the [Attention Backend Feature Support](../design/attention_backends.md) documentation.
+
+## PCIe INT8 All-Reduce
+
+On SM120/SM121 PCIe systems, `VLLM_ALLREDUCE_INT8_MIN_MB=16` selects FlashInfer B12X DMA for large BF16 tensor-parallel reductions. The copy-engine ring reduces in BF16 and forwards the all-gather payload as INT8 with one FP32 scale per 128 values. Each rank materializes the same payload.
+
+The transport prepares its execution plan and bounded replay capacities at startup, including exact model token buckets. Eager execution stages inputs and copies outputs through owned buffers; DBO collectives share an ordered transport stream. This path requires FlashInfer's prepared DMA replay API, including `plan` and `extra_elements`. Numerical validation and workload-specific latency/throughput measurements accompany backend selection.
