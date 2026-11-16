@@ -166,11 +166,19 @@ class CudaCommunicator(DeviceCommunicatorBase):
         ):
             from vllm.distributed.device_communicators import int8_ring_all_reduce
 
+            replay_numels: tuple[int, ...] = ()
+            if config is not None and config.model_config is not None:
+                hidden = config.model_config.get_hidden_size()
+                tokens = config.scheduler_config.max_num_batched_tokens
+                replay_numels = tuple(
+                    hidden * (1 << i) for i in range(tokens.bit_length())
+                ) + (hidden * tokens,)
             self.int8_ar_comm = int8_ring_all_reduce.Int8RingAllReduce(
                 group=self.device_group,
                 device=self.device,
                 min_bytes=int8_allreduce_min_mb << 20,
                 max_bytes=256 << 20,
+                replay_numels=replay_numels,
             )
 
         if self.use_aiter_allreduce and self.world_size > 1:
@@ -891,6 +899,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
             raise ValueError("No PyNCCL communicator found")
 
     def destroy(self):
+        if self.int8_ar_comm is not None:
+            self.int8_ar_comm.destroy()
+            self.int8_ar_comm = None
         if self.pynccl_comm is not None:
             self.pynccl_comm.destroy()
             self.pynccl_comm = None
