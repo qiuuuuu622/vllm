@@ -1907,6 +1907,24 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # cross-attention cache with dynamic encoder outputs.
             skip_compiled = True
 
+        single_request_dbo_min = self.model_state.single_request_dbo_min_tokens
+        split_single_request = (
+            batch_req_state is not None
+            and single_request_dbo_min is not None
+            and num_reqs == 1
+            and num_toks >= single_request_dbo_min
+            and batch_req_state.is_prefilling_np[0]
+            and (
+                batch_req_state.prefill_runs_as_decode_np is None
+                or not batch_req_state.prefill_runs_as_decode_np[0]
+            )
+            and self.dp_size == 1
+            and self.pcp_manager is None
+            and not self.use_dcp
+            and not self.use_pp
+            and not self.uses_inputs_embeds
+            and current_platform.is_device_capability_family(120)
+        )
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
             num_reqs,
@@ -1926,8 +1944,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     self.dp_size > 1
                     or (
                         batch_req_state is not None
-                        and request_boundary_split(batch_req_state.num_scheduled_tokens)
-                        is not None
+                        and (
+                            split_single_request
+                            or request_boundary_split(
+                                batch_req_state.num_scheduled_tokens
+                            )
+                            is not None
+                        )
                     )
                 )
             ),

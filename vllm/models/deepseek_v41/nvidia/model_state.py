@@ -266,6 +266,8 @@ class DeepseekV41ModelState(DefaultModelState):
     """
 
     request_inputs = ("lookback_token_ids",)
+    request_history_inputs = request_inputs
+    single_request_dbo_min_tokens = 8192
 
     def __init__(
         self,

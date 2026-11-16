@@ -92,4 +92,6 @@ The `dbo_yield` method puts the current thread to sleep and wakes up the other U
 * `dispatch-combine-overlap` is the schedule above: the hand-offs are the all-to-all yield points inside the `FusedMoEModularKernel`, and one microbatch's dispatch / combine overlaps the other's compute.
 * `all-reduce-overlap` makes each TP all-reduce a hand-off, in `GroupCoordinator._all_reduce_out_place`: the all-reduce runs on the comm stream while the other microbatch computes. It needs tensor parallelism on one DP rank without expert parallelism.
 
-Under `all-reduce-overlap` there is no DP handshake: the runner decides per step by the thresholds alone, and a split step runs eagerly. No all-to-all backend is needed, and multimodal models are supported, since the vision encoder runs outside the split.
+Under `all-reduce-overlap`, the runner decides locally per step using the thresholds and model eligibility, and a split step runs eagerly. Multimodal models are supported, since the vision encoder runs outside the split.
+
+For DeepSeek V4.1 on SM120/SM121, a single prefill request can be split when at least 8192 tokens are scheduled in the step. Prefix-cache hits count only the newly scheduled tokens toward this threshold. This path uses token IDs with one DP, PP, DCP, and PCP rank.

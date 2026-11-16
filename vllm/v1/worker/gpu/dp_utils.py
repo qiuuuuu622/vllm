@@ -322,7 +322,6 @@ def dispatch_cg_and_sync_dp(
             and parallel_config.dbo_schedule == "all-reduce-overlap"
             and batch_desc.cg_mode == CUDAGraphMode.NONE
             and not uniform_decode
-            and num_reqs > 1
             and check_ubatch_thresholds(
                 parallel_config, num_tokens, uniform_decode=uniform_decode
             )

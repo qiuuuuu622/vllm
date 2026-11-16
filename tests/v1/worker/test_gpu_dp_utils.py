@@ -87,6 +87,6 @@ def _dispatch_dp1(num_reqs: int, num_tokens: int, uniform_decode: bool = False):
 def test_dispatch_dp1_microbatches_eager_prefill_batches():
     # A single rank decides alone: no DP handshake.
     assert _dispatch_dp1(num_reqs=2, num_tokens=32768) == 2
-    assert _dispatch_dp1(num_reqs=1, num_tokens=32768) == 1
+    assert _dispatch_dp1(num_reqs=1, num_tokens=32768) == 2
     assert _dispatch_dp1(num_reqs=2, num_tokens=100) == 1
     assert _dispatch_dp1(num_reqs=8, num_tokens=4096, uniform_decode=True) == 1

@@ -216,6 +216,24 @@ def _slice_input_batch(
             num_reqs_padded=num_reqs_padded,
         )
 
+    num_computed_tokens = input_batch.num_computed_tokens_np[req_start:req_stop]
+    num_computed_prefill_tokens = input_batch.num_computed_prefill_tokens_np[
+        req_start:req_stop
+    ]
+    is_prefilling = input_batch.is_prefilling_np[req_start:req_stop]
+    has_prefill = input_batch.has_prefill
+    tokens_before = max(0, tok_start - int(input_batch.query_start_loc_np[req_start]))
+    if tokens_before and num_reqs:
+        num_computed_tokens = num_computed_tokens.copy()
+        num_computed_tokens[0] += tokens_before
+        num_computed_prefill_tokens = num_computed_prefill_tokens.copy()
+        prefill_len = input_batch.prefill_len_np[req_start:req_stop]
+        num_computed_prefill_tokens[0] = min(
+            num_computed_prefill_tokens[0] + tokens_before, prefill_len[0]
+        )
+        is_prefilling = num_computed_prefill_tokens < prefill_len
+        has_prefill = bool(is_prefilling[:num_reqs].any())
+
     return replace(
         input_batch,
         req_ids=input_batch.req_ids[req_start : min(req_stop, input_batch.num_reqs)],
@@ -231,12 +249,11 @@ def _slice_input_batch(
         seq_lens=seq_lens,
         seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
         dcp_local_seq_lens=dcp_local_seq_lens,
-        num_computed_tokens_np=input_batch.num_computed_tokens_np[req_start:req_stop],
+        num_computed_tokens_np=num_computed_tokens,
         prefill_len_np=input_batch.prefill_len_np[req_start:req_stop],
-        num_computed_prefill_tokens_np=input_batch.num_computed_prefill_tokens_np[
-            req_start:req_stop
-        ],
-        is_prefilling_np=input_batch.is_prefilling_np[req_start:req_stop],
+        num_computed_prefill_tokens_np=num_computed_prefill_tokens,
+        is_prefilling_np=is_prefilling,
+        has_prefill=has_prefill,
         prefill_runs_as_decode_np=(
             None
             if input_batch.prefill_runs_as_decode_np is None
@@ -306,6 +323,9 @@ def slice_model_inputs(
     model_inputs: dict[str, Any],
     ubatch_slice: UBatchSlice,
     request_inputs: tuple[str, ...] = (),
+    request_history_inputs: tuple[str, ...] = (),
+    *,
+    continues_single_request: bool = False,
 ) -> dict[str, Any]:
     """Narrow the model's per-token inputs, and the `request_inputs` indexed
     by request, to one microbatch."""
@@ -315,6 +335,19 @@ def slice_model_inputs(
         value = model_inputs.get(key)
         if value is not None:
             sliced[key] = value[ubatch_slice.request_slice]
+    if continues_single_request and request_history_inputs:
+        input_ids = model_inputs["input_ids"]
+        assert input_ids is not None
+        start = token_slice.start
+        for key in request_history_inputs:
+            window = sliced.get(key)
+            if window is not None:
+                depth = window.shape[1]
+                available = min(depth, start)
+                previous = input_ids[start - available : start].flip(0)
+                sliced[key] = torch.cat(
+                    (previous.unsqueeze(0), window[:, : depth - available]), dim=1
+                )
     for key in ("input_ids", "inputs_embeds"):
         value = model_inputs.get(key)
         if value is not None:
@@ -453,7 +486,10 @@ class UBatchRunner:
             input_batch,
             self.num_ubatches,
             uniform_token_count,
-            split_on_request_boundary=self.parallel_config.data_parallel_size == 1,
+            split_on_request_boundary=(
+                self.parallel_config.data_parallel_size == 1
+                and input_batch.num_reqs > 1
+            ),
         )
 
         attn_metadata = []
@@ -615,6 +651,14 @@ class UBatchRunner:
         stack.enter_context(override_forward_context(None))
         stack.enter_context(self.sm_control)
 
+        single_request_split = (
+            self.parallel_config.data_parallel_size == 1
+            and len(ubatch_slices) == 2
+            and ubatch_slices[0].request_slice == ubatch_slices[1].request_slice
+            and ubatch_slices[0].request_slice.stop
+            - ubatch_slices[0].request_slice.start
+            == 1
+        )
         threads = []
         for ubatch_context, ubatch_slice in zip(ubatch_contexts, ubatch_slices):
             thread = threading.Thread(
@@ -625,6 +669,10 @@ class UBatchRunner:
                         model_inputs,
                         ubatch_slice,
                         self.model_state.request_inputs,
+                        self.model_state.request_history_inputs,
+                        continues_single_request=(
+                            single_request_split and ubatch_context.id > 0
+                        ),
                     ),
                 ),
             )
