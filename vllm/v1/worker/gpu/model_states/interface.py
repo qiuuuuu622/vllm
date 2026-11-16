@@ -44,6 +44,10 @@ class ModelState(ABC):
     """Whether this state implements user-provided prompt embeddings."""
     request_inputs: ClassVar[tuple[str, ...]] = ()
     """Model inputs indexed by request, which microbatches slice by request."""
+    request_history_inputs: ClassVar[tuple[str, ...]] = ()
+    """Request inputs containing token history before the query start."""
+    single_request_dbo_min_tokens: ClassVar[int | None] = None
+    """Minimum scheduled prefill size that permits splitting one request."""
 
     positions_depend_on_encoder: bool = False
     """Whether the positions this state prepares depend on encoder outputs.
