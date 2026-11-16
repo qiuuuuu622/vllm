@@ -771,14 +771,14 @@ class GroupCoordinator:
         return out
 
     def _on_dbo_comm_stream(self, collective, *args):
-        """Keep every collective of a DBO step on the comm stream, in issue order."""
+        """Hand off TP collectives between microbatches in issue order."""
         from vllm.v1.worker import ubatching
 
         if self is not _TP or not ubatching.dbo_enabled("all-reduce-overlap"):
             return collective(*args)
         ubatching.dbo_switch_to_comm_sync("all-reduce-overlap")
         output = collective(*args)
-        ubatching.dbo_switch_to_compute_sync()
+        ubatching.dbo_yield_and_switch_from_comm_to_compute("all-reduce-overlap")
         return output
 
     def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
