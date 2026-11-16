@@ -76,7 +76,7 @@ def _dispatch_dp1(num_reqs: int, num_tokens: int, uniform_decode: bool = False):
         dp_size=1,
         dp_rank=0,
         need_eager=True,
-        parallel_config=ParallelConfig(enable_dbo=True),
+        parallel_config=ParallelConfig(enable_dbo=True, tensor_parallel_size=2),
         allow_ubatching=True,
         uniform_decode=uniform_decode,
     )
