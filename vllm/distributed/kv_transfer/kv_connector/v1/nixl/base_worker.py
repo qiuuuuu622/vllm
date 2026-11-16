@@ -2012,6 +2012,15 @@ class NixlBaseConnectorWorker:
             for group_id in range(len(self.kv_cache_config.transfer_groups))
         ]
         self._head_sharded_draft_regions = self._get_head_sharded_draft_regions()
+        if self.use_mla:
+            # Beside an MLA target, the other attention pages but a draft's
+            # (e.g. an indexer's ring of pooled keys, stored as two "heads")
+            # hold the same content on every TP rank.
+            for i, name in enumerate(self.region_names):
+                if i not in self._head_sharded_draft_regions and isinstance(
+                    self._layer_specs.get(name), AttentionSpec
+                ):
+                    self._region_is_mla[i] = True
 
         self.kv_caches_base_addr[self.engine_id][self.tp_rank] = seen_base_addresses
         self.num_regions = len(seen_base_addresses)
