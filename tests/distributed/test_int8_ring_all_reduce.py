@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import gzip
+import json
 from contextlib import nullcontext
 from datetime import timedelta
 
@@ -70,3 +72,63 @@ def _native_worker(rank: int, rendezvous: str, captured: bool) -> None:
 def test_dma_native_preserves_cached_caller_stream(tmp_path, captured):
     """Native DMA preserves the stream used by subsequent PyNccl ops."""
     mp.spawn(_native_worker, args=(str(tmp_path / "rendezvous"), captured), nprocs=2)
+
+
+@pytest.mark.skipif(
+    torch.accelerator.device_count() < 2
+    or not current_platform.is_device_capability_family(120),
+    reason="Requires two SM120/SM121 GPUs with FlashInfer B12X DMA",
+)
+def test_sequential_prefill_replays_only_exact_small_buckets(
+    vllm_runner, monkeypatch, tmp_path
+):
+    """Small exact buckets replay; neighboring lengths retain native reduction order."""
+    from vllm import SamplingParams
+
+    monkeypatch.setenv("VLLM_ALLREDUCE_INT8_MIN_MB", "1")
+    params = SamplingParams(temperature=0, max_tokens=1, ignore_eos=True)
+    with vllm_runner(
+        "facebook/opt-125m",
+        dtype="bfloat16",
+        tensor_parallel_size=2,
+        disable_custom_all_reduce=True,
+        enable_flashinfer_autotune=False,
+        gpu_memory_utilization=0.1,
+        max_model_len=2048,
+        max_num_batched_tokens=2048,
+        max_num_seqs=1,
+        enable_prefix_caching=False,
+        enforce_eager=True,
+        profiler_config={
+            "profiler": "torch",
+            "torch_profiler_dir": str(tmp_path),
+            "torch_profiler_with_stack": False,
+            "ignore_frontend": True,
+        },
+    ) as runner:
+        for tokens in (1024, 1025):
+            prompt = {"prompt_token_ids": [42] * tokens}
+            expected = runner.llm.generate(prompt, params, use_tqdm=False)
+            runner.llm.start_profile(f"dma-small-{tokens}", max_iterations=8)
+            try:
+                actual = runner.llm.generate(prompt, params, use_tqdm=False)
+            finally:
+                runner.llm.stop_profile()
+            assert actual[0].outputs[0].token_ids == expected[0].outputs[0].token_ids
+
+    for tokens in (1024, 1025):
+        traces = list(tmp_path.rglob(f"*dma-small-{tokens}*.json.gz"))
+        assert len(traces) == 2
+        for trace in traces:
+            with gzip.open(trace, "rt") as source:
+                events = json.load(source)["traceEvents"]
+            dma = [
+                event
+                for event in events
+                if event.get("cat") == "kernel"
+                and "dma_kernels" in event.get("name", "")
+            ]
+            assert dma, f"{trace.name}: prefill did not exercise DMA"
+            assert all(
+                bool(event["args"].get("graph id")) == (tokens == 1024) for event in dma
+            ), f"{trace.name}: unexpected native/replay dispatch"

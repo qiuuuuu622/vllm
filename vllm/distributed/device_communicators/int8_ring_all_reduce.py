@@ -29,6 +29,7 @@ class Int8RingAllReduce:
         self.min_bytes = min_bytes
         self.max_numel = max_bytes // 2
         self.runtime = None
+        self._small_replay_numels: frozenset[int] = frozenset()
         if min_bytes > max_bytes:
             return
         try:
@@ -76,6 +77,10 @@ class Int8RingAllReduce:
             for n in replay_numels
             if min_bytes <= n * 2 <= max_bytes and n % self.alignment == 0
         )
+        # Exact capacities preserve the native ring's reduction order.
+        self._small_replay_numels = frozenset(
+            n for n in exact_sizes if n * 2 <= (40 << 20)
+        )
         with self.session.capture():
             self.runtime.prepare_eager_replay(
                 torch.bfloat16, plan=self.plan, extra_elements=exact_sizes
@@ -111,6 +116,9 @@ class Int8RingAllReduce:
         if eager:
             out.record_stream(current)
         return out
+
+    def should_use_eager_replay(self, inp: torch.Tensor) -> bool:
+        return inp.numel() in self._small_replay_numels
 
     def destroy(self) -> None:
         if self.runtime is not None:
