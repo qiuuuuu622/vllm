@@ -660,7 +660,24 @@ class Glm5NextDecoderLayer(nn.Module):
                         self.post_attention_layernorm.variance_epsilon,
                     ),
                 )
-                if not include_pre_gemm_splits:
+                if include_pre_gemm_splits:
+                    from vllm.model_executor.kernels.mhc.warmup import (
+                        HC_PRENORM_GEMM_KERNEL,
+                        compute_mhc_num_splits,
+                    )
+
+                    # DeepGEMM JITs the pre-norm GEMM once per (n, k, splits) on first
+                    # use; the residual streams and the first layer's broadcast input.
+                    for k in (self.n * self.hidden_size, self.hidden_size):
+                        HC_PRENORM_GEMM_KERNEL.register_warmup(
+                            max_tokens=(
+                                vllm_config.scheduler_config.max_num_batched_tokens
+                            ),
+                            n=self.n * (2 + self.n),
+                            k=k,
+                            num_splits=compute_mhc_num_splits,
+                        )
+                else:
                     _HC_PRENORM_GEMM_TILELANG_KERNEL.register_warmup(
                         vllm_config,
                         hidden_size=self.hidden_size,
