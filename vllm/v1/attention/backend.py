@@ -91,6 +91,11 @@ class AttentionBackend(ABC):
     def get_name() -> str:
         raise NotImplementedError
 
+    @classmethod
+    def get_kv_transfer_name(cls) -> str:
+        """Names the KV cache page layout that KV connectors transfer."""
+        return cls.get_name()
+
     @staticmethod
     @abstractmethod
     def get_impl_cls() -> type["AttentionImplBase"]:

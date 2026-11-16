@@ -485,8 +485,10 @@ class NixlBaseConnectorWorker:
         backends = [b for b in self.attn_backends if b not in indexer_backends]
         if self._supports_pp_hma and self._has_packed_cache:
             # PP can reorder the same backends across stages of a packed model.
-            return ",".join(sorted({backend.get_name() for backend in backends}))
-        return backends[0].get_name()
+            return ",".join(
+                sorted({backend.get_kv_transfer_name() for backend in backends})
+            )
+        return backends[0].get_kv_transfer_name()
 
     def _set_region_layers(self, region_layers: list[list[str]]) -> None:
         self.region_members: list[list[str]] = region_layers

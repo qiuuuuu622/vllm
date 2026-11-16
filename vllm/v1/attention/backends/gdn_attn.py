@@ -81,6 +81,11 @@ class GDNAttentionBackend(AttentionBackend):
     def get_name() -> str:
         return "GDN_ATTN"
 
+    @classmethod
+    def get_kv_transfer_name(cls) -> str:
+        # Subclasses replace the metadata builder; the state stays in GDN's page.
+        return GDNAttentionBackend.get_name()
+
     @staticmethod
     def get_builder_cls() -> type["GDNAttentionMetadataBuilder"]:
         return GDNAttentionMetadataBuilder
