@@ -36,6 +36,7 @@ from vllm.v1.attention.backends.mla.indexer import (
 from vllm.v1.attention.backends.mla.sparse_indexer import (
     DeepseekV41SparseIndexerMetadata,
 )
+from vllm.v1.worker.ubatching import dbo_token_rows
 from vllm.v1.worker.workspace import current_workspace_manager
 
 
@@ -159,8 +160,9 @@ class SparseMQAIndexer(nn.Module):
         k_dtype = torch.int8 if self.use_fp4_cache else q_values.dtype
         kv_cache = self.k_cache.kv_cache
         topk_tokens = self.topk_tokens
-        topk_indices_buffer = self.topk_indices_buffer
+        topk_indices_buffer = dbo_token_rows(self.topk_indices_buffer)
         topk_indices_buffer[: hidden_states.shape[0]] = -1
+        candidate_blocks = dbo_token_rows(self.candidate_blocks)
         sparse_block_kv = metadata.sparse_block_kv
 
         if metadata.num_prefills > 0:
@@ -185,7 +187,7 @@ class SparseMQAIndexer(nn.Module):
                     weights[start:end],
                     chunk.cu_seqlen_ks,
                     chunk.cu_seqlen_ke,
-                    self.candidate_blocks[start:end],
+                    candidate_blocks[start:end],
                     self.candidate_block_size,
                     sparse_block_kv,
                     topk_tokens,
@@ -210,7 +212,7 @@ class SparseMQAIndexer(nn.Module):
                     decode_rows.row_ke,
                     decode_rows.block_table,
                     decode_rows.row_indices,
-                    self.candidate_blocks[:num_rows],
+                    candidate_blocks[:num_rows],
                     self.candidate_block_size,
                     sparse_block_kv,
                     topk_tokens,

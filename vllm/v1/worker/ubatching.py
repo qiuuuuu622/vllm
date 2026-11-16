@@ -96,9 +96,12 @@ class UBatchContext:
         # It is critical for correctness that only one thread is running
         # at a time. These asserts just make sure that this is the only
         # thread running before waking the other one up and going to sleep
-        assert forward_context._forward_context == self.forward_context
         assert current_stream() == self.current_stream
         assert not self.cpu_wait_event.is_set()
+        # Resume under the context this microbatch has installed: part of its
+        # forward may run under one of its own (a sub-batch's, see
+        # override_forward_context).
+        self.forward_context = forward_context._forward_context
 
         self.cpu_signal_event.set()
         self.cpu_wait_event.wait()
@@ -174,6 +177,16 @@ def dbo_current_ubatch_token_offset() -> int:
         return 0
     ctx = _CURRENT_CONTEXTS[_THREAD_ID_TO_CONTEXT[threading.get_ident()]]
     return ctx.token_offset
+
+
+def dbo_token_rows(tensor: torch.Tensor) -> torch.Tensor:
+    """The calling microbatch's rows of a step-sized buffer indexed by token.
+
+    A buffer one layer writes and later layers read outlives the all-reduces
+    where microbatches hand off, so each microbatch keeps its rows at its
+    tokens' offset in the step's batch. The whole buffer without DBO.
+    """
+    return tensor[dbo_current_ubatch_token_offset() :]
 
 
 def _register_ubatch_function(func):
