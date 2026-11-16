@@ -9,6 +9,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 import vllm.model_executor.kernels.mhc  # noqa: F401
+import vllm.model_executor.kernels.mhc.tilelang as tilelang_mhc
 import vllm.model_executor.layers.mhc as mhc_layers
 from vllm.model_executor.kernels.mhc.tilelang import (
     mhc_fused_post_pre_tilelang,
@@ -1277,6 +1278,30 @@ def test_mhc_fused_post_pre_reuse_residual_is_exact(num_tokens, hidden_size):
         assert torch.equal(got, want)
     unfused = mhc_fused_post_pre_split_config(num_tokens, hidden_size, 4) is None
     assert (actual[0].data_ptr() == residual.data_ptr()) == unfused
+
+
+@pytest.mark.skipif(not HAS_TILELANG_MHC, reason="TileLang MHC support required")
+@pytest.mark.parametrize("reuse_residual", [False, True])
+def test_mhc_fused_post_pre_token_chunks_match_one_pass(monkeypatch, reuse_residual):
+    """A batch larger than the L2 chunk runs in token chunks: the next residual is
+    bitwise the one-pass result, the mixes and layer input agree within the
+    pre-norm GEMM's split-k rounding."""
+    torch.set_default_device(DEVICE)
+    set_random_seed(0)
+    x, residual, mixes, norm_weight = _mhc_fused_post_pre_inputs(200, 4096)
+    expected = mhc_fused_post_pre_tilelang(x, residual, *mixes, norm_weight=norm_weight)
+
+    monkeypatch.setattr(tilelang_mhc, "_l2_token_chunk", lambda device, row_bytes: 64)
+    run = (
+        mhc_fused_post_pre_tilelang_reuse_residual
+        if reuse_residual
+        else mhc_fused_post_pre_tilelang
+    )
+    actual = run(x, residual, *mixes, norm_weight=norm_weight)
+
+    assert torch.equal(actual[0], expected[0])
+    for got, want in zip(actual[1:], expected[1:]):
+        torch.testing.assert_close(got, want, atol=1e-2, rtol=1e-2)
 
 
 def _rocm_mhc_inputs(num_tokens=2, hidden_size=256, hc_mult=4):
