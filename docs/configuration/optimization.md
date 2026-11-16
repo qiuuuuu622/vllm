@@ -555,6 +555,10 @@ vLLM supports multiple attention backends optimized for different hardware and u
 
 For detailed information on available backends, their feature support, and how to configure them, see the [Attention Backend Feature Support](../design/attention_backends.md) documentation.
 
+## Kernel Warmup
+
+vLLM warms kernel variants before activating inference-time JIT monitoring. The CuTe DSL monitor preserves compiler options and callable attributes, keeping kernel cache provenance consistent across warmup and inference. Use `--jit-monitor-verbose` to inspect runtime compilation events and `--jit-monitor-mode=error` to enforce warmup coverage.
+
 ## PCIe INT8 All-Reduce
 
 On SM120/SM121 PCIe systems, `VLLM_ALLREDUCE_INT8_MIN_MB=16` selects FlashInfer B12X DMA for large BF16 tensor-parallel reductions. The copy-engine ring reduces in BF16 and forwards the all-gather payload as INT8 with one FP32 scale per 128 values. Each rank materializes the same payload.

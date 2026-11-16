@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""End-to-end JIT monitor tests: real Triton kernel, real GPU, real hook."""
+"""JIT monitor tests with real GPU compilers and hooks."""
 
 from unittest import mock
 
@@ -83,3 +83,54 @@ def test_verbose_warning_on_each_new_pointer_alignment():
         _run_add_kernel(1024, offset=1)
     assert w.called
     w_once.assert_not_called()
+
+
+@pytest.mark.parametrize("opt_level", [None, 2])
+def test_cutedsl_monitor_preserves_cache_options(monkeypatch, opt_level):
+    """Cache provenance stays stable across monitor activation."""
+    import cutlass.cute as cute
+    from cutlass.base_dsl.compiler import CompileCallable
+
+    compiler = CompileCallable()
+    monkeypatch.setattr(cute, "compile", compiler)
+    jit_monitor.activate()
+    if opt_level is not None:
+        option = cute.OptLevel(opt_level)
+        compiler = compiler[option]
+        monitored = cute.compile[option]
+    else:
+        monitored = cute.compile
+
+    assert [
+        option.serialize() for option in monitored._compile_options.options.values()
+    ] == [option.serialize() for option in compiler._compile_options.options.values()]
+
+
+def _worker_cutedsl_cache_options(worker):
+    import cutlass.cute as cute
+
+    assert jit_monitor.is_active()
+    return tuple(
+        option.serialize() for option in cute.compile._compile_options.options.values()
+    )
+
+
+def test_llm_cutedsl_cache_options_match_warmup(vllm_runner, monkeypatch):
+    """Worker startup preserves the compiler's pre-monitor cache identity."""
+    from cutlass.base_dsl.compiler import CompileCallable
+
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    expected = tuple(
+        option.serialize()
+        for option in CompileCallable()._compile_options.options.values()
+    )
+    with vllm_runner(
+        "facebook/opt-125m",
+        max_model_len=32,
+        max_num_seqs=1,
+        max_num_batched_tokens=32,
+        gpu_memory_utilization=0.1,
+        kernel_config={"enable_jit_warmup": True},
+        compilation_config={"mode": 0, "cudagraph_mode": "NONE"},
+    ) as runner:
+        assert runner.llm.collective_rpc(_worker_cutedsl_cache_options) == [expected]
