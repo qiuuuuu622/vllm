@@ -494,9 +494,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
             return out
         int8_ar_comm = self.int8_ar_comm
         if int8_ar_comm is not None and int8_ar_comm.should_use(input_):
-            from vllm.distributed.parallel_state import _dbo_active
+            from vllm.v1.worker.ubatching import dbo_enabled
 
-            return int8_ar_comm.all_reduce(input_, use_eager_replay=_dbo_active())
+            return int8_ar_comm.all_reduce(input_, use_eager_replay=dbo_enabled())
         pynccl_comm = self.pynccl_comm
         if pynccl_comm is None or pynccl_comm.disabled:
             out = input_.clone()
