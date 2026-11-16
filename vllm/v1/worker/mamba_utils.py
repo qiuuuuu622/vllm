@@ -49,6 +49,7 @@ def get_aligned_state_indices_multi_group_kernel(
     state_indices_stride_2: tl.constexpr,
     num_requests,
     row_offset,
+    out_row_offset,
     CACHE_BLOCK_SIZE: tl.constexpr,
     NUM_GROUPS: tl.constexpr,
     BLOCK_GROUPS: tl.constexpr,
@@ -89,10 +90,11 @@ def get_aligned_state_indices_multi_group_kernel(
             & valid_state_slot[None, None, :]
         ),
     )
+    out_rows = rows + out_row_offset
     tl.store(
         state_indices_ptr
         + groups[:, None, None] * state_indices_stride_0
-        + batch_rows[None, :, None] * state_indices_stride_1
+        + out_rows[None, :, None] * state_indices_stride_1
         + state_slots[None, None, :] * state_indices_stride_2,
         state_indices,
         mask=(
@@ -857,10 +859,11 @@ class MambaSpecDecodeGPUContext:
             aligned_index_block_table_ptrs=torch.zeros(
                 len(mamba_group_ids), dtype=torch.int64, device=device
             ),
+            # A request two DBO microbatches share takes a row in each.
             aligned_state_indices=torch.empty(
                 (
                     len(mamba_group_ids),
-                    max_num_reqs,
+                    max_num_reqs + 1,
                     1 + num_speculative_blocks,
                 ),
                 dtype=torch.int32,
@@ -1097,19 +1100,24 @@ class MambaSpecDecodeGPUContext:
         seq_lens: torch.Tensor,
         num_reqs: int,
         row_offset: int = 0,
+        out_row_offset: int | None = None,
     ) -> torch.Tensor:
         """Compute every Mamba group's aligned physical state IDs in one launch.
 
         `seq_lens` covers the step's requests `row_offset` onward (a DBO
-        microbatch); results land in their rows of the step-wide buffer.
+        microbatch). Results land in the step-wide buffer from `out_row_offset`
+        (default `row_offset`): a later microbatch writes past the rows of the
+        request it shares with the previous one, whose indices differ.
         """
+        if out_row_offset is None:
+            out_row_offset = row_offset
         assert self.is_initialized
         assert seq_lens.is_cuda or seq_lens.is_xpu
         assert 0 <= num_reqs <= seq_lens.shape[0]
         assert self.aligned_state_indices is not None
-        assert row_offset + num_reqs <= self.aligned_state_indices.shape[1]
+        assert out_row_offset + num_reqs <= self.aligned_state_indices.shape[1]
         if num_reqs == 0:
-            return self.aligned_state_indices[:, row_offset:row_offset]
+            return self.aligned_state_indices[:, out_row_offset:out_row_offset]
 
         num_state_slots = self.aligned_state_indices.shape[2]
         block_rows = 32
@@ -1125,6 +1133,7 @@ class MambaSpecDecodeGPUContext:
             self.aligned_state_indices.stride(2),
             num_reqs,
             row_offset,
+            out_row_offset,
             CACHE_BLOCK_SIZE=self.block_size,
             NUM_GROUPS=self.num_groups,
             BLOCK_GROUPS=triton.next_power_of_2(self.num_groups),
@@ -1133,7 +1142,7 @@ class MambaSpecDecodeGPUContext:
             BLOCK_ROWS=block_rows,
             num_warps=1,
         )
-        return self.aligned_state_indices[:, row_offset : row_offset + num_reqs]
+        return self.aligned_state_indices[:, out_row_offset : out_row_offset + num_reqs]
 
     def run_fused_precopy(
         self,

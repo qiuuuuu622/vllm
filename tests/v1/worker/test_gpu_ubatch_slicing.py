@@ -48,6 +48,7 @@ from vllm.v1.worker.gpu.ubatch_utils import (
     _slice_input_batch,
     create_ubatch_slices,
     merge_ubatch_outputs,
+    recurrent_split_point,
     request_boundary_split,
     slice_model_inputs,
 )
@@ -991,11 +992,51 @@ def test_request_boundary_split_takes_the_balanced_boundary():
 def test_single_rank_split_keeps_every_request_in_one_microbatch():
     # Recurrent layers carry a request's state through one pass over its tokens.
     input_batch = _make_input_batch([6, 2, 4, 4], [6, 130, 260, 4], _make_buffers())
-    first, second = create_ubatch_slices(input_batch, 2, split_on_request_boundary=True)
+    first, second = create_ubatch_slices(input_batch, 2, recurrent_alignment=1)
     assert first.request_slice == slice(0, 2)
     assert first.token_slice == slice(0, 8)
     assert second.request_slice == slice(2, 4)
     assert second.token_slice == slice(8, 16)
+
+
+def test_recurrent_split_divides_a_lone_prefill_on_a_block_boundary():
+    prefill = np.array([True])
+    # The block boundary nearest the midpoint of a prompt run from scratch...
+    assert (
+        recurrent_split_point(np.array([16414]), np.array([0]), prefill, 1792) == 8960
+    )
+    # ...or of one resumed at token 1000, where its sequence reaches 8960.
+    assert (
+        recurrent_split_point(np.array([16000]), np.array([1000]), prefill, 1792)
+        == 7960
+    )
+    # A balanced request boundary comes first.
+    both = np.array([True, True])
+    assert (
+        recurrent_split_point(np.array([8000, 8000]), np.zeros(2), both, 1792) == 8000
+    )
+    # Decodes stay whole, and so does everything without an alignment.
+    assert (
+        recurrent_split_point(np.array([16414]), np.array([0]), ~prefill, 1792) is None
+    )
+    assert (
+        recurrent_split_point(np.array([16414]), np.array([0]), prefill, None) is None
+    )
+
+
+def test_microbatch_continuing_a_request_counts_its_computed_tokens():
+    input_batch = _make_input_batch([16], [16], _make_buffers())
+    buffers = _make_ubatch_buffers()
+    first = _slice_input_batch(
+        input_batch, UBatchSlice(slice(0, 1), slice(0, 8)), *buffers[0]
+    )
+    second = _slice_input_batch(
+        input_batch, UBatchSlice(slice(0, 1), slice(8, 16)), *buffers[1]
+    )
+    assert first.last_req_tokens_after == 8
+    assert second.last_req_tokens_after == 0
+    assert first.num_computed_tokens_np[0] == input_batch.num_computed_tokens_np[0]
+    assert second.num_computed_tokens_np[0] == input_batch.num_computed_tokens_np[0] + 8
 
 
 def test_microbatch_carries_its_request_offset_and_draft_counts():

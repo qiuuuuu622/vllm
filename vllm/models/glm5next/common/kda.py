@@ -354,6 +354,9 @@ def _resolve_kda_decode_backend(
 
 
 class Glm5NextLinearAttention(GatedDeltaNetAttention):
+    # Its state slot comes from the aligned state indices, which both parts
+    # of a prefill split across DBO microbatches share.
+    shares_split_prefill_slot = True
     head_dim: int
     num_heads: int
     conv_size: int

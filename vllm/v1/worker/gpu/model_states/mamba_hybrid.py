@@ -312,8 +312,19 @@ class MambaHybridModelState(DefaultModelState):
                     if hasattr(builder, "mamba_aligned_state_indices"):
                         aligned_index_builders.append((group_idx, builder))
             if aligned_index_builders:
+                seq_lens = input_batch.seq_lens
+                if input_batch.last_req_tokens_after:
+                    # A prefill split across microbatches runs both parts in
+                    # its chunk's running slot, the one its full length gives.
+                    seq_lens = seq_lens.clone()
+                    seq_lens[input_batch.num_reqs - 1] += (
+                        input_batch.last_req_tokens_after
+                    )
                 all_group_indices = ctx.compute_aligned_state_indices(
-                    input_batch.seq_lens, num_reqs, row_offset=input_batch.req_offset
+                    seq_lens,
+                    num_reqs,
+                    row_offset=input_batch.req_offset,
+                    out_row_offset=input_batch.req_offset + ubatch_idx,
                 )
                 for group_idx, builder in aligned_index_builders:
                     builder.mamba_aligned_state_indices = all_group_indices[group_idx]

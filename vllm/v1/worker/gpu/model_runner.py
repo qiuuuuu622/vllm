@@ -192,7 +192,8 @@ from vllm.v1.worker.gpu.ubatch_utils import (
     UBatchRunner,
     UBatchState,
     maybe_build_ubatch_runner,
-    request_boundary_split,
+    recurrent_split_point,
+    splittable_prefills,
 )
 from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
 from vllm.v1.worker.replayssm_utils import get_replayssm_block_copy_tensors
@@ -1936,12 +1937,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             allow_ubatching=(
                 self.ubatch_runner is not None
                 and not skip_attn_for_dummy_run
-                # A single DP rank splits on a balanced request boundary.
+                # A single DP rank splits where recurrent state can pass.
                 and (
                     self.dp_size > 1
                     or (
                         batch_req_state is not None
-                        and request_boundary_split(batch_req_state.num_scheduled_tokens)
+                        and recurrent_split_point(
+                            batch_req_state.num_scheduled_tokens,
+                            batch_req_state.num_computed_prefill_tokens_np,
+                            splittable_prefills(
+                                batch_req_state.is_prefilling_np,
+                                batch_req_state.prefill_runs_as_decode_np,
+                            ),
+                            self.ubatch_runner.recurrent_alignment,
+                        )
                         is not None
                     )
                 )
