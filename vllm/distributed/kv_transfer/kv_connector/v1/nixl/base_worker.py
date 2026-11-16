@@ -427,7 +427,7 @@ class NixlBaseConnectorWorker:
         """Total KV heads of a non-MLA draft under an MLA target, else None.
 
         Such a draft's KV is head-sharded while the target's is replicated."""
-        if not self.use_mla or self._has_mamba or self._is_csa_linear:
+        if not self.use_mla:
             return None
         spec_config = self.vllm_config.speculative_config
         draft_config = spec_config.draft_model_config if spec_config else None
@@ -3142,13 +3142,20 @@ class NixlBaseConnectorWorker:
             # match up to the kernel block size ratio even under
             # heterogeneous TP (remote kernel blocks may be smaller).
             # SSM geometry is validated via ssm_sizes/conv offsets instead.
+            # A head-sharded draft's page scales with its per-rank KV heads.
             local_lens = [self.block_len_per_layer[r] for r in local_regions]
             assert local_lens == [
-                block_len * block_size_ratio for block_len in nixl_agent_meta.block_lens
+                block_len * block_size_ratio * draft_local_heads // draft_remote_heads
+                if region_idx in self._head_sharded_draft_regions
+                else block_len * block_size_ratio
+                for region_idx, block_len in zip(
+                    local_regions, nixl_agent_meta.block_lens, strict=True
+                )
             ], (
                 "Hybrid MLA kernel-granularity block lengths must match "
                 f"between P and D (block_size_ratio={block_size_ratio}): "
-                f"local={local_lens}, remote={nixl_agent_meta.block_lens}."
+                f"local={local_lens}, remote={nixl_agent_meta.block_lens}, "
+                f"regions={[self.region_names[r] for r in local_regions]}."
             )
         elif not self._has_mamba:
             assert len(local_regions) == len(nixl_agent_meta.block_lens), (
