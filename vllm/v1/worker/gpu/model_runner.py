@@ -1922,7 +1922,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             and self.pcp_manager is None
             and not self.use_dcp
             and not self.use_pp
-            and not self.uses_inputs_embeds
+            and not self.model_config.enable_prompt_embeds
             and current_platform.is_device_capability_family(120)
         )
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(

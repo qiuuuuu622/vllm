@@ -94,7 +94,7 @@ The `dbo_yield` method puts the current thread to sleep and wakes up the other U
 
 Under `all-reduce-overlap`, the runner decides locally per step using the thresholds and model eligibility, and a split step runs eagerly. Multimodal models are supported, since the vision encoder runs outside the split.
 
-For DeepSeek V4.1 on SM120/SM121, a single prefill request can be split when at least 8192 tokens are scheduled in the step. Prefix-cache hits count only the newly scheduled tokens toward this threshold. This path uses token IDs with one DP, PP, DCP, and PCP rank.
+For DeepSeek V4.1 on SM120/SM121, a single prefill request can be split when at least 8192 tokens are scheduled in the step. Prefix-cache hits count only the newly scheduled tokens toward this threshold. This path uses token IDs with one DP, PP, DCP, and PCP rank. Vision inputs retain token IDs for Engram history, and their prepared embeddings are sliced with the same token ranges. User-provided prompt embeddings retain the unsplit path.
 
 Large delayed mHC batches reuse L2 across post, projection, and collapse in token chunks. Smaller batches use one pass to amortize kernel launches. The split-K projection and epilogue share the chunk's split count.
 
