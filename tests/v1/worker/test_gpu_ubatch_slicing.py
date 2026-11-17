@@ -1046,9 +1046,13 @@ def test_single_request_continuation_rebases_prefill_state():
     ("offset", "expected"),
     [(2, [1, 0, 40]), (8, [7, 6, 5])],
 )
-def test_single_request_continuation_rebases_token_history(offset, expected):
+@pytest.mark.parametrize("with_embeddings", [False, True])
+def test_single_request_continuation_rebases_token_history(
+    offset, expected, with_embeddings
+):
     inputs = {
         "input_ids": torch.arange(16, dtype=torch.int32),
+        "inputs_embeds": torch.arange(64).reshape(16, 4) if with_embeddings else None,
         "positions": torch.arange(5, 21),
         "lookback_token_ids": torch.tensor([[40, 41, 42]], dtype=torch.int32),
         "intermediate_tensors": None,
@@ -1062,3 +1066,8 @@ def test_single_request_continuation_rebases_token_history(offset, expected):
     )
     assert sliced["lookback_token_ids"].tolist() == [expected]
     assert inputs["lookback_token_ids"].tolist() == [[40, 41, 42]]
+    if with_embeddings:
+        torch.testing.assert_close(
+            sliced["inputs_embeds"], inputs["inputs_embeds"][offset:]
+        )
+        torch.testing.assert_close(sliced["input_ids"], inputs["input_ids"][offset:])
