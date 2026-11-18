@@ -976,12 +976,6 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         self.is_sequence_parallel = (
             vllm_config.parallel_config.use_sequence_parallel_moe
         )
-        if self.is_sequence_parallel and get_pp_group().world_size > 1:
-            # The PP boundary would carry SP-sharded mHC state.
-            raise NotImplementedError(
-                "GLM-5.3-Flash does not support pipeline parallelism together "
-                "with sequence-parallel MoE yet."
-            )
 
         world_size = get_tensor_model_parallel_world_size()
         assert config.num_attention_heads % world_size == 0, (
@@ -1076,7 +1070,8 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
             comb = intermediate_tensors.tensors.get("comb")
 
         full_num_tokens = positions.shape[0]
-        if self.is_sequence_parallel:
+        # Later PP stages receive the previous stage's SP shards.
+        if self.is_sequence_parallel and get_pp_group().is_first_rank:
             hidden_states = sp_shard(hidden_states)
 
         aux_hidden_states: list[torch.Tensor] = []

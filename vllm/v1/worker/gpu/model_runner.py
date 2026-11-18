@@ -156,7 +156,7 @@ from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.mm.lora import set_active_mm_loras
 from vllm.v1.worker.gpu.model_states import init_model_state
 from vllm.v1.worker.gpu.pool.pooling_runner import PoolingRunner
-from vllm.v1.worker.gpu.pp_utils import PPHandler
+from vllm.v1.worker.gpu.pp_utils import PP_POSITIONS_KEY, PPHandler
 from vllm.v1.worker.gpu.sample.batch_shard import (
     BatchSharder,
     all_to_all_vocab_shards,
@@ -905,6 +905,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_blocks=self.kv_cache_config.num_blocks,
         )
 
+    def _pp_rows(self, key: str, num_tokens: int) -> int:
+        """Rows of a PP boundary tensor for `num_tokens` tokens: this TP rank's
+        token shard under sequence-parallel MoE; relayed positions stay whole."""
+        if self.parallel_config.use_sequence_parallel_moe and key != PP_POSITIONS_KEY:
+            return cdiv(num_tokens, self.parallel_config.tensor_parallel_size)
+        return num_tokens
+
+    def _pp_slice(self, num_tokens: int) -> IntermediateTensors:
+        assert self.intermediate_tensors is not None
+        return IntermediateTensors(
+            {
+                key: tensor[: self._pp_rows(key, num_tokens)]
+                for key, tensor in self.intermediate_tensors.tensors.items()
+            }
+        )
+
     @torch.inference_mode()
     @step_eplb_after(is_dummy=True)
     def _dummy_run(
@@ -975,7 +991,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         intermediate_tensors = None
         if not self.is_first_pp_rank:
             assert self.intermediate_tensors is not None
-            intermediate_tensors = self.intermediate_tensors[:num_tokens]
+            intermediate_tensors = self._pp_slice(num_tokens)
 
         if num_active_loras is None:
             num_active_loras = (
@@ -2159,13 +2175,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 for k, v in self.intermediate_tensors.tensors.items():
                     # Some PP transports receive into the persistent tensors.
                     if received[k].data_ptr() != v.data_ptr():
-                        v[:num_tokens].copy_(received[k][:num_tokens])
+                        rows = self._pp_rows(k, num_tokens)
+                        v[:rows].copy_(received[k][:rows])
                 assert self.pp_handler is not None
                 self.pp_handler.receive_positions(
                     intermediate_tensors, model_inputs["positions"], num_tokens
                 )
             n = input_batch.num_tokens_after_padding
-            model_inputs["intermediate_tensors"] = self.intermediate_tensors[:n]
+            model_inputs["intermediate_tensors"] = self._pp_slice(n)
             del intermediate_tensors
 
         # Update the EPLB meta.

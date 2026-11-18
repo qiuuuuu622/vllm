@@ -1527,7 +1527,7 @@ class Worker(WorkerBase):
         elif forward_pass and not get_pp_group().is_first_rank:
             tensor_dict, comm_handles, comm_postprocess = (
                 get_pp_group().irecv_tensor_dict(
-                    all_gather_group=get_tp_group(),
+                    all_gather_group=self._pp_all_gather_group(),
                 )
             )
             assert tensor_dict is not None
@@ -1567,13 +1567,21 @@ class Worker(WorkerBase):
             # waited at the top of the next step.
             handles = get_pp_group().isend_tensor_dict(
                 output.tensors,
-                all_gather_group=get_tp_group(),
+                all_gather_group=self._pp_all_gather_group(),
             )
             self._pp_send_work = handles[1:]
 
         if self.model_runner.is_pooling_model:
             return self.model_runner.pool()
         return None
+
+    def _pp_all_gather_group(self):
+        # Each TP rank sends a slice of a TP-replicated tensor and the receiver
+        # all-gathers it; sequence-parallel MoE shards the boundary tensors by
+        # token, so every rank sends its own shard whole.
+        if self.vllm_config.parallel_config.use_sequence_parallel_moe:
+            return None
+        return get_tp_group()
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
         return self.model_runner.take_draft_token_ids()
