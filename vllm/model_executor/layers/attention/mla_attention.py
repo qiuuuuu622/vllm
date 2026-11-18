@@ -308,7 +308,12 @@ from vllm.v1.attention.ops.pcp import (
     finalize_mla_pcp_decode,
     maybe_gather_mla_latent_cache_inputs,
 )
-from vllm.v1.attention.ops.shardq import allocate_shardq_buffers, shard_q, unshard_out
+from vllm.v1.attention.ops.shardq import (
+    allocate_shardq_buffers,
+    shard_q,
+    shardq_exchange_handoff,
+    unshard_out,
+)
 from vllm.v1.attention.selector import get_attn_backend
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
@@ -1184,6 +1189,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 output_scale=mha_output_scale,
             )
 
+        shardq_exchanges = 0
         if num_mqa_tokens > 0:
             has_mla_lora = hasattr(self.kv_b_proj, "apply_mla_absorbed_kv_b_lora")
             use_fused_v_up_proj = self.W_UV_dcp is not None and not has_mla_lora
@@ -1203,7 +1209,9 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             shardq = getattr(attn_metadata, "shardq", None)
             mqa_metadata = attn_metadata
             if shardq is not None:
-                decode_q, mqa_q = shard_q(mqa_q, shardq)
+                with shardq_exchange_handoff():
+                    decode_q, mqa_q = shard_q(mqa_q, shardq)
+                shardq_exchanges += 1
                 decode_out = None
                 if decode_q.shape[0]:
                     # Decode tokens attend head-sharded.
@@ -1217,7 +1225,9 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 assert attn_metadata.decode is not None
             attn_out, lse = self.impl.forward_mqa(mqa_q, kv_cache, mqa_metadata, self)  # type: ignore[attr-defined]
             if shardq is not None:
-                attn_out = unshard_out(attn_out, shardq, decode_out)
+                with shardq_exchange_handoff():
+                    attn_out = unshard_out(attn_out, shardq, decode_out)
+                shardq_exchanges += 1
 
             # correct dcp attn_out with lse.
             if self.impl.dcp_world_size > 1:
@@ -1271,6 +1281,13 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             # v_up projection, unless the DCP merge already applied it
             if not use_fused_v_up_proj:
                 self._v_up_proj(attn_out, out=mqa_output_slice)
+
+        if self.use_shardq:
+            # Under DBO a microbatch that ran this layer without ShardQ still
+            # takes both exchange hand-offs.
+            for _ in range(2 - shardq_exchanges):
+                with shardq_exchange_handoff():
+                    pass
 
         if quant_key is not None:
             quant_idx = num_mqa_tokens if mha_use_quant_output else num_actual_toks

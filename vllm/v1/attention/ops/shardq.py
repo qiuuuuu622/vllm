@@ -16,6 +16,8 @@ one Triton kernel, or fall back to NCCL when the TP group has no symmetric
 memory.
 """
 
+from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -29,7 +31,11 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.attention.ops.cp_common import DirectCPWorkspace, direct_cp_enabled
-from vllm.v1.worker.ubatching import dbo_current_ubatch_id
+from vllm.v1.worker.ubatching import (
+    dbo_current_ubatch_id,
+    dbo_switch_to_comm_sync,
+    dbo_yield_and_switch_from_comm_to_compute,
+)
 
 logger = init_logger(__name__)
 
@@ -258,6 +264,24 @@ def allocate_shardq_buffers(
         ),
         out=((max_num_tokens, num_heads, output_head_dim), output_dtype),
     )
+
+
+@contextmanager
+def shardq_exchange_handoff() -> Generator[None]:
+    """Run a ShardQ exchange as a DBO all-reduce-overlap hand-off.
+
+    Like the sequence-parallel TP collectives, the exchange runs on the comm
+    stream while the other microbatch computes. Every microbatch of a ShardQ
+    layer must take the same hand-offs, so a microbatch that runs the layer
+    without ShardQ takes them empty. No-op outside a microbatch and in graph
+    capture.
+    """
+    if torch.cuda.is_current_stream_capturing():
+        yield
+        return
+    dbo_switch_to_comm_sync("all-reduce-overlap")
+    yield
+    dbo_yield_and_switch_from_comm_to_compute("all-reduce-overlap")
 
 
 def _all_to_all(
