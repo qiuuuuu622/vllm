@@ -738,7 +738,13 @@ class B12xExperts(mk.FusedMoEExpertsModular):
                 device=prepared.w1_fp4.device,
                 weight_plan=prepared.plan,
                 core_token_counts=(key[0],),
-                route_num_experts=0,
+                # Under expert parallelism the route map is indexed by global
+                # expert id, so route metadata covers every global expert.
+                route_num_experts=(
+                    self.moe_config.num_experts
+                    if self.moe_config.moe_parallel_config.use_ep
+                    else 0
+                ),
                 quant_mode=self._quant_mode,
                 apply_router_weight_on_input=key[3],
                 swiglu_limit=limit,
