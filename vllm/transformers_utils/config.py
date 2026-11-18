@@ -18,7 +18,6 @@ from huggingface_hub.utils import HFValidationError, validate_repo_id
 from safetensors.torch import _TYPES as _SAFETENSORS_TO_TORCH_DTYPE
 from transformers import GenerationConfig, PreTrainedConfig
 from transformers.configuration_utils import ALLOWED_LAYER_TYPES
-from transformers.models.auto.image_processing_auto import get_image_processor_config
 from transformers.models.auto.modeling_auto import (
     MODEL_MAPPING_NAMES,
 )
@@ -1298,6 +1297,10 @@ def get_hf_image_processor_config(
     # ModelScope does not provide an interface for image_processor
     if envs.VLLM_USE_MODELSCOPE:
         return dict()
+    from transformers.models.auto.image_processing_auto import (
+        get_image_processor_config,
+    )
+
     return get_image_processor_config(
         model, token=hf_token, revision=revision, **kwargs
     )
