@@ -53,7 +53,6 @@ from vllm.transformers_utils.chat_templates import (
     get_chat_template_fallback_path,
     get_chat_template_override_path,
 )
-from vllm.transformers_utils.processor import cached_get_processor
 from vllm.utils.async_utils import make_async
 from vllm.utils.func_utils import supports_kw
 
@@ -279,6 +278,8 @@ def _try_get_processor_chat_template(
         return _PROCESSOR_CHAT_TEMPLATES[cache_key]
 
     from transformers import ProcessorMixin, PythonBackend, TokenizersBackend
+
+    from vllm.transformers_utils.processor import cached_get_processor
 
     try:
         processor = cached_get_processor(

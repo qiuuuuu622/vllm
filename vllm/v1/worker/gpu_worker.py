@@ -73,10 +73,6 @@ from vllm.distributed.weight_transfer import (
 )
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
-from vllm.model_executor.layers.quantization.online.lm_head import (
-    restore_quantized_lm_heads,
-    share_source_lm_heads,
-)
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.model_executor.model_loader.weight_cache.utils import ExternalWeightCharges
 from vllm.model_executor.model_loader.weight_checksum import (
@@ -1764,6 +1760,11 @@ class Worker(WorkerBase):
             self._start_weight_update(is_draft=True)
 
     def _start_weight_update(self, is_draft: bool = False) -> None:
+        from vllm.model_executor.layers.quantization.online.lm_head import (
+            restore_quantized_lm_heads,
+            share_source_lm_heads,
+        )
+
         self._check_weight_transfer_engine()
         assert self.weight_transfer_engine is not None
 
@@ -1863,6 +1864,10 @@ class Worker(WorkerBase):
         if self._weight_update_is_draft and (
             (draft_model := self.get_draft_model()) is not None
         ):
+            from vllm.model_executor.layers.quantization.online.lm_head import (
+                restore_quantized_lm_heads,
+            )
+
             restore_quantized_lm_heads(draft_model, refresh=refresh)
 
     def finish_weight_update(self) -> None:

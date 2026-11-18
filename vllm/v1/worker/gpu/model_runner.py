@@ -57,9 +57,6 @@ from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_ma
 from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
     initialize_mamba_ssu_backend,
 )
-from vllm.model_executor.layers.quantization.online.lm_head import (
-    refresh_quantized_lm_heads,
-)
 from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.model_loader.reload.inplace import reload_weights
 from vllm.model_executor.model_loader.utils import log_layer_backends
@@ -637,6 +634,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # transfer), so draft weights derived from them must follow.
         draft_model = self.get_draft_model()
         if draft_model is not None:
+            from vllm.model_executor.layers.quantization.online.lm_head import (
+                refresh_quantized_lm_heads,
+            )
+
             with set_current_vllm_config(self.vllm_config):
                 refresh_quantized_lm_heads(draft_model)
                 # Drafts that precompute weights from the target's (e.g. a
