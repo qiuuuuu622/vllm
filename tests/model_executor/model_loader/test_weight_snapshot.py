@@ -1,30 +1,56 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import json
+import hashlib
 
+import msgspec
 import pytest
 
-from vllm.model_executor.model_loader.weight_snapshot import (
-    _SCHEMA,
-    _aligned,
-    _read_header,
+from vllm.model_executor.model_loader.weight_snapshot_store import (
+    SCHEMA,
+    SnapshotManifest,
+    _publish_payload,
+    aligned,
+    payload_path,
+    read_manifest,
 )
 
 
 def test_snapshot_rejects_a_truncated_rank_file(tmp_path):
-    path = tmp_path / "checkpoint-rank0.bin"
-    header = {"schema": _SCHEMA, "key": path.stem, "tensors": [{"nbytes": 19}]}
-    raw = json.dumps(header).encode()
-    data_offset = _aligned(8 + len(raw))
-    with path.open("wb") as file:
-        file.write(len(raw).to_bytes(8, "little"))
-        file.write(raw)
-        file.truncate(data_offset + _aligned(19))
+    path = tmp_path / "target" / "checkpoint-rank0.json"
+    path.parent.mkdir()
+    data = bytes(aligned(19))
+    digest = hashlib.sha256(data).hexdigest()
+    manifest = SnapshotManifest(SCHEMA, path.stem, digest, [{"nbytes": 19}], {}, {})
+    payload = payload_path(path, digest)
+    payload.parent.mkdir()
+    payload.write_bytes(data)
+    path.write_bytes(msgspec.json.encode(manifest))
 
-    assert _read_header(path) == (header, data_offset)
+    assert read_manifest(path) == (manifest, payload)
 
-    with path.open("r+b") as file:
-        file.truncate(data_offset + 18)
+    with payload.open("r+b") as file:
+        file.truncate(18)
     with pytest.raises(ValueError, match="Invalid weight snapshot length"):
-        _read_header(path)
+        read_manifest(path)
+
+
+def test_snapshot_reuses_the_payload_inode_across_configuration_keys(tmp_path):
+    directory = tmp_path / "target"
+    directory.mkdir()
+    data = bytes(aligned(19))
+    digest = hashlib.sha256(data).hexdigest()
+    payload = payload_path(directory / "a.json", digest)
+    payload.parent.mkdir()
+    for key in ("a", "b"):
+        staged = tmp_path / key
+        staged.write_bytes(data)
+        _publish_payload(staged, payload, len(data))
+        staged.unlink()
+        manifest = SnapshotManifest(SCHEMA, key, digest, [{"nbytes": 19}], {}, {})
+        (directory / f"{key}.json").write_bytes(msgspec.json.encode(manifest))
+        if key == "a":
+            inode = payload.stat().st_ino
+    for key in ("a", "b"):
+        _, restored = read_manifest(directory / f"{key}.json")
+        assert restored.stat().st_ino == inode

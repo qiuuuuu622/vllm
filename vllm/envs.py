@@ -1584,7 +1584,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # e.g. `/reset_prefix_cache`, and default `--enable-scale-out` to on
     "VLLM_SERVER_DEV_MODE": lambda: bool(int(os.getenv("VLLM_SERVER_DEV_MODE", "0"))),
     # Local directory for post-processed CUDA rank weights from safetensors.
-    # The target, DFlash draft, and MTP draft have separate snapshots.
+    # Configuration-specific rank manifests share identical payloads.
     # Record with a writable mount; reuse matching snapshots from a read-only mount.
     "VLLM_WEIGHT_SNAPSHOT_DIR": lambda: os.getenv("VLLM_WEIGHT_SNAPSHOT_DIR"),
     # Controls the maximum number of requests to handle in a
