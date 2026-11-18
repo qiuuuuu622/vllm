@@ -41,6 +41,9 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
     supports_dcp = True
     # FlashInfer SM120 sparse MLA returns base-2 softmax LSE.
     lse_base_on_e = False
+    # The kernel reads explicit top-k rows; the DCP index conversion maps them
+    # through any KV interleave, as for FLASHMLA_SPARSE (#56722).
+    supports_mtp_with_cp_non_trivial_interleave_size = True
 
     def get_fp8_ds_mla_row_bytes(self) -> int:
         if self.kv_lora_rank == 512 and self.qk_rope_head_dim == 0:
