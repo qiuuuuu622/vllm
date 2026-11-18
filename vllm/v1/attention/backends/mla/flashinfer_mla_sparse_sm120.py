@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """SM120 implementation variant for `FLASHINFER_MLA_SPARSE_SM120`."""
 
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, ClassVar, cast
 
 import torch
 
@@ -37,6 +37,9 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
 
     is_sparse = True
     supports_dense_mha_prefill = False
+    # ShardQ prefill steps attend this rank's token slice with every TP rank's
+    # heads; the SM120 kernel takes the head count from the query.
+    supports_shardq: ClassVar[bool] = True
     can_return_lse_for_decode = True
     supports_dcp = True
     # FlashInfer SM120 sparse MLA returns base-2 softmax LSE.
