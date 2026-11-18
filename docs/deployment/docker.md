@@ -59,11 +59,15 @@ docker run --rm --gpus all \
 Mount a volume at `VLLM_CACHE_ROOT` (default `~/.cache/vllm`) to reuse
 Inductor, Triton, AOT, and TileLang artifacts across containers. TileLang uses
 `$VLLM_CACHE_ROOT/tilelang` by default; `TILELANG_CACHE_DIR` overrides that path.
+Mount the standalone Triton cache and the CUDA driver compute cache to reuse
+directly launched Triton kernels and driver-compiled PTX.
 
 ```bash
 docker run --rm --gpus all \
     -v ~/.cache/huggingface:/root/.cache/huggingface \
     -v vllm-cache:/root/.cache/vllm \
+    -v triton-cache:/root/.triton/cache \
+    -v cuda-cache:/root/.nv/ComputeCache \
     -p 8000:8000 \
     vllm/vllm-openai:latest \
     meta-llama/Llama-3.1-8B-Instruct
