@@ -331,157 +331,69 @@ class TestBackgroundMmWarmup:
 
 
 class TestEngineStartWarmupHook:
-    # The renderer is handed to the client, which starts the MM warmup
-    # (renderer.start_mm_warmup_in_background) only after engine-core
-    # processes have been forked — a live warmup thread at fork() time would
-    # deadlock the child (it inherits locks whose owning thread vanishes).
-    # These tests pin the renderer plumbing contract on EngineCoreClient.
-
-    def _mock_config(self):
-        cfg = SimpleNamespace(
+    @staticmethod
+    def _config(dp_size=1, external_lb=False):
+        return SimpleNamespace(
             parallel_config=SimpleNamespace(
-                data_parallel_size=1,
-                data_parallel_external_lb=False,
+                data_parallel_size=dp_size,
+                data_parallel_external_lb=external_lb,
             ),
             model_config=SimpleNamespace(multimodal_config=None),
         )
-        return cfg
 
-    def _mock_renderer(self):
-        return MagicMock()
-
-    def test_inproc_client_rejects_renderer(self):
-        # InprocClient has no _start_mm_warmup (only MPClient does), so it
-        # takes no renderer at all: passing one is a TypeError at the call
-        # site rather than a silently-ignored kwarg.
-        from vllm.v1.engine import core_client as cc
-
-        with pytest.raises(TypeError, match="renderer"):
-            cc.InprocClient(
-                MagicMock(),
-                MagicMock(),
-                MagicMock(),
-                # Passing this rejected kwarg is the point of the test.
-                renderer=self._mock_renderer(),  # type: ignore[call-arg]
-            )
-
-    def test_inproc_client_forwards_fail_callback_but_not_renderer(self):
-        # EngineCore args (incl. executor_fail_callback) pass through; the
-        # renderer kwarg is intercepted by InprocClient.__init__ (keyword-only
-        # after *), so it is never forwarded to EngineCore — which has no
-        # renderer parameter at all.
+    def test_inproc_forwards_executor_failure_callback(self):
         from vllm.v1.engine import core_client as cc
 
         callback = MagicMock()
         with patch.object(cc, "EngineCore") as mock_engine_core:
             cc.InprocClient(
-                MagicMock(),
-                MagicMock(),
-                MagicMock(),
-                executor_fail_callback=callback,
+                MagicMock(), MagicMock(), MagicMock(), executor_fail_callback=callback
             )
-
-        mock_engine_core.assert_called_once()
-        args, kwargs = mock_engine_core.call_args
-        assert len(args) == 3  # vllm_config, executor_class, log_stats
-        assert "renderer" not in kwargs
-        assert kwargs.get("executor_fail_callback") is callback
-
-    def test_make_client_does_not_pass_renderer_to_inproc_client(self):
-        # In-process: the renderer must never reach InprocClient, so MM
-        # warmup stays a plain inline call inside renderer.warmup().
-        from vllm.v1.engine import core_client as cc
-
-        cfg = self._mock_config()
-        renderer = self._mock_renderer()
-
-        with (
-            patch.object(cc, "InprocClient") as mock_inproc,
-            patch.object(cc, "SyncMPClient") as mock_sync,
-        ):
-            client = cc.EngineCoreClient.make_client(
-                multiprocess_mode=False,
-                asyncio_mode=False,
-                vllm_config=cfg,
-                executor_class=MagicMock(),
-                log_stats=False,
-                renderer=renderer,
-            )
-
-        assert client is mock_inproc.return_value
-        mock_inproc.assert_called_once()
-        assert "renderer" not in mock_inproc.call_args.kwargs
-        mock_sync.assert_not_called()
-        renderer.start_mm_warmup_in_background.assert_not_called()
+        assert mock_engine_core.call_args.kwargs == {"executor_fail_callback": callback}
 
     @pytest.mark.parametrize(
-        ("client_cls", "multiprocess_mode"),
-        [
-            # SyncMPClient forks engine-core: the renderer must be handed to
-            # it so the warmup fires after proc.start(), not before fork().
-            ("SyncMPClient", True),
-        ],
+        ("multiprocess_mode", "client_cls"),
+        [(False, "InprocClient"), (True, "SyncMPClient")],
     )
-    def test_make_client_passes_renderer(self, client_cls, multiprocess_mode):
+    def test_make_sync_client_routes_startup_hook(self, multiprocess_mode, client_cls):
         from vllm.v1.engine import core_client as cc
 
-        cfg = self._mock_config()
-        renderer = self._mock_renderer()
-
+        hook = MagicMock()
         with patch.object(cc, client_cls) as mock_client:
-            cc.EngineCoreClient.make_client(
+            client = cc.EngineCoreClient.make_client(
                 multiprocess_mode=multiprocess_mode,
                 asyncio_mode=False,
-                vllm_config=cfg,
+                vllm_config=self._config(),
                 executor_class=MagicMock(),
                 log_stats=False,
-                renderer=renderer,
+                on_cores_started=hook,
             )
-
-        mock_client.assert_called_once()
-        assert mock_client.call_args.kwargs["renderer"] is renderer
+        assert client is mock_client.return_value
+        assert mock_client.call_args.kwargs.get("on_cores_started") is (
+            hook if multiprocess_mode else None
+        )
+        hook.assert_not_called()
 
     @pytest.mark.parametrize(
         ("client_cls", "dp_size", "external_lb"),
         [
             ("AsyncMPClient", 1, False),
             ("DPAsyncMPClient", 2, True),
+            ("DPLBAsyncMPClient", 2, False),
         ],
     )
-    def test_make_async_mp_client_passes_renderer(
+    def test_make_async_client_routes_startup_hook(
         self, client_cls, dp_size, external_lb
     ):
         from vllm.v1.engine import core_client as cc
 
-        cfg = self._mock_config()
-        cfg.parallel_config.data_parallel_size = dp_size
-        cfg.parallel_config.data_parallel_external_lb = external_lb
-        renderer = self._mock_renderer()
-
+        hook = MagicMock()
         with patch.object(cc, client_cls) as mock_client:
             cc.EngineCoreClient.make_async_mp_client(
-                cfg,
+                self._config(dp_size, external_lb),
                 executor_class=MagicMock(),
                 log_stats=False,
-                renderer=renderer,
+                on_cores_started=hook,
             )
-
-        mock_client.assert_called_once()
-        assert mock_client.call_args.kwargs["renderer"] is renderer
-
-    def test_mp_client_starts_mm_warmup_only_with_renderer(self):
-        # MPClient must call renderer.start_mm_warmup_in_background when a
-        # renderer was given, and skip it (no crash) when not.
-        from vllm.v1.engine import core_client as cc
-
-        # No renderer: _start_mm_warmup is a no-op.
-        client = cc.MPClient.__new__(cc.MPClient)
-        client._renderer = None
-        client._start_mm_warmup()
-
-        # With a renderer: it starts the background MM warmup.
-        renderer = self._mock_renderer()
-        client2 = cc.MPClient.__new__(cc.MPClient)
-        client2._renderer = renderer
-        client2._start_mm_warmup()
-        renderer.start_mm_warmup_in_background.assert_called_once()
+        assert mock_client.call_args.kwargs["on_cores_started"] is hook
+        hook.assert_not_called()
