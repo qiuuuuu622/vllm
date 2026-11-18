@@ -1038,11 +1038,13 @@ class NixlBaseConnectorWorker:
                     "hybrid KV cache layouts (HMA) only for attention KV without "
                     "MLA or CSA-linear caches; use NixlPushConnector for those."
                 )
-            # Mamba/SSM hybrid PP stages are not validated yet.
-            if self._has_mamba:
+            # Mamba/SSM hybrid PP stages: push only (each stage writes the
+            # states of its own layers into the PP=1 consumer's regions).
+            if self._has_mamba and self._TRANSFER_MODE != "push":
                 raise NotImplementedError(
-                    "NIXL connectors do not support pipeline_parallel_size > 1 "
-                    "with Mamba/SSM hybrid KV cache layouts yet."
+                    "NIXL supports pipeline_parallel_size > 1 with Mamba/SSM "
+                    "hybrid KV cache layouts only in push mode "
+                    "(NixlPushConnector)."
                 )
         # Keep heartbeat handshakes to a PP-sharded producer notif-only.
         self._hb_handshake_notif_only = False
