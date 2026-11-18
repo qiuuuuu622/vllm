@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Per-rank post-processed DeepSeek-V4.1 weights on local storage.
+"""Per-rank post-processed model weights on local storage.
 
 The aligned file and double-buffered O_DIRECT read path are adapted from
 vllm-project/vllm#65981.
@@ -16,14 +16,18 @@ import torch
 from torch import nn
 
 import vllm.envs as envs
-from vllm.config import VllmConfig
+from vllm.config import ModelConfig, VllmConfig
 from vllm.config.load import LoadConfig
 from vllm.config.utils import hash_config, hash_factors
-from vllm.distributed.parallel_state import get_world_group
+from vllm.distributed.parallel_state import get_tp_group, get_world_group
 from vllm.distributed.utils import all_reduce_int
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader.base_loader import BaseModelLoader
 from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
+from vllm.model_executor.model_loader.weight_cache.utils import (
+    EXPORTED_MODEL_ATTRS,
+    export_model_attrs,
+)
 from vllm.model_executor.model_loader.weight_snapshot_state import (
     collect_state,
     describe_state,
@@ -37,12 +41,20 @@ from vllm.models.deepseek_v41.nvidia.dspark_checkpoint import (
     is_dspark_checkpoint_weight,
     shared_dspark_checkpoint,
 )
+from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
 _ALIGN = 4096
 _CHUNK = 256 << 20
 _HEADER_LIMIT = 16 << 20
-_SCHEMA = 1
+_SCHEMA = 2
+_SNAPSHOT_LOAD_FORMATS = {
+    "auto",
+    "hf",
+    "safetensors",
+    "instanttensor",
+    "fastsafetensors",
+}
 
 
 def _aligned(size: int) -> int:
@@ -66,13 +78,25 @@ def _checkpoint(src: str) -> list[tuple]:
     return result
 
 
-def _fingerprint(config: VllmConfig, root: str) -> str:
+def _fingerprint(
+    config: VllmConfig,
+    model_config: ModelConfig,
+    source: str,
+    role: str,
+    prefix: str,
+) -> str:
+    spec = config.speculative_config
     return hash_factors(
         {
             "schema": _SCHEMA,
             "config": hash_config(config),
+            "model": hash_config(model_config),
+            "role": role,
+            "prefix": prefix,
+            "method": spec.method if spec is not None else None,
+            "tp_world_size": get_tp_group().world_size,
             "env": envs.compile_factors(),
-            "checkpoint": _checkpoint(root),
+            "checkpoint": _checkpoint(source),
             "torch": torch.__version__,
             "cuda": torch.version.cuda,
             "capability": torch.cuda.get_device_capability(),
@@ -108,6 +132,7 @@ def _save(model: nn.Module, path: Path) -> None:
             "key": path.stem,
             "tensors": describe_state(state),
             "scales": state.scales,
+            "model_attrs": export_model_attrs(model),
         }
     ).encode()
     if not state.tensors or len(header) > _HEADER_LIMIT:
@@ -193,6 +218,9 @@ def _restore(model: nn.Module, path: Path, header: dict[str, Any], offset: int) 
         torch.accelerator.synchronize()
         os.close(fd)
     restore_scales(model, header["scales"])
+    for name in EXPORTED_MODEL_ATTRS:
+        if name in header["model_attrs"]:
+            setattr(model, name, header["model_attrs"][name])
     logger.info(
         "Weight snapshot restored: %.2f GiB in %.2f s from %s",
         path.stat().st_size / 2**30,
@@ -226,13 +254,26 @@ def _prefetch_draft_shards(config: VllmConfig) -> None:
         )
 
 
-def load_target_snapshot(config: VllmConfig, loader: BaseModelLoader) -> nn.Module:
-    """Load or record the target before it is shared with the draft model."""
-    model_config = config.model_config
+def load_model_snapshot(
+    loader: BaseModelLoader,
+    config: VllmConfig,
+    model_config: ModelConfig,
+    prefix: str,
+) -> nn.Module:
+    """Load an eligible target or draft before model sharing is applied."""
+    spec = config.speculative_config
+    is_draft = spec is not None and model_config is spec.draft_model_config
+    role = str(spec.method) if is_draft and spec is not None else "target"
+    if (
+        loader.load_config.load_format not in _SNAPSHOT_LOAD_FORMATS
+        or (is_draft and role not in ("dflash", "mtp"))
+        or (not is_draft and model_config is not config.model_config)
+    ):
+        return loader.load_model(config, model_config, prefix)
+
     parallel = config.parallel_config
     if (
-        model_config.hf_config.model_type != "deepseek_v41"
-        or not torch.cuda.is_available()
+        not current_platform.is_cuda()
         or parallel.pipeline_parallel_size != 1
         or parallel.data_parallel_size != 1
         or parallel.enable_eplb
@@ -240,25 +281,29 @@ def load_target_snapshot(config: VllmConfig, loader: BaseModelLoader) -> nn.Modu
         or (config.engram_config and config.engram_config.dp_shared_memory)
     ):
         raise ValueError(
-            "Weight snapshots require a single-replica CUDA DeepSeek-V4.1 model"
+            "Weight snapshots require a single CUDA replica with PP=1, "
+            "static expert placement and unshared model weights"
         )
     root = envs.VLLM_WEIGHT_SNAPSHOT_DIR
     assert root is not None
     source = model_config.model_weights or model_config.model
-    key = _fingerprint(config, source)
+    key = _fingerprint(config, model_config, source, role, prefix)
     world = get_world_group()
-    path = Path(root) / f"{key}-rank{world.rank}.bin"
+    path = Path(root) / role / f"{key}-rank{world.rank}.bin"
     if not all_reduce_int(world.cpu_group, int(path.is_file())):
-        model = loader.load_model(config, model_config)
+        model = loader.load_model(config, model_config, prefix)
         _save(model, path)
         return model
 
     header, offset = _read_header(path)
     start = time.perf_counter()
     model = DummyModelLoader(LoadConfig(load_format="dummy")).load_model(
-        config, model_config
+        config, model_config, prefix
     )
-    logger.info("Weight snapshot model built in %.2f s", time.perf_counter() - start)
-    _prefetch_draft_shards(config)
+    logger.info(
+        "Weight snapshot %s model built in %.2f s", role, time.perf_counter() - start
+    )
+    if not is_draft:
+        _prefetch_draft_shards(config)
     _restore(model, path, header, offset)
     return model

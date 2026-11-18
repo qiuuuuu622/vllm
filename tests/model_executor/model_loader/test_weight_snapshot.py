@@ -5,12 +5,16 @@ import json
 
 import pytest
 
-from vllm.model_executor.model_loader.weight_snapshot import _aligned, _read_header
+from vllm.model_executor.model_loader.weight_snapshot import (
+    _SCHEMA,
+    _aligned,
+    _read_header,
+)
 
 
 def test_snapshot_rejects_a_truncated_rank_file(tmp_path):
     path = tmp_path / "checkpoint-rank0.bin"
-    header = {"schema": 1, "key": path.stem, "tensors": [{"nbytes": 19}]}
+    header = {"schema": _SCHEMA, "key": path.stem, "tensors": [{"nbytes": 19}]}
     raw = json.dumps(header).encode()
     data_offset = _aligned(8 + len(raw))
     with path.open("wb") as file:
