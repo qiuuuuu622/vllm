@@ -4,7 +4,7 @@ import asyncio
 import os
 import socket
 import time
-from collections.abc import AsyncGenerator, Iterable, Mapping
+from collections.abc import AsyncGenerator, Callable, Iterable, Mapping
 from copy import copy
 from typing import Any
 
@@ -44,7 +44,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 from vllm.outputs import STREAM_FINISHED, PoolingRequestOutput, RequestOutput
 from vllm.pooling_params import PoolingParams
 from vllm.profiler.wrapper import TorchProfilerWrapper, create_frontend_profiler
-from vllm.renderers import renderer_from_config
+from vllm.renderers import BaseRenderer, renderer_from_config
 from vllm.renderers.inputs.preprocess import extract_prompt_components
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 from vllm.tasks import SupportedTask
@@ -109,6 +109,7 @@ class AsyncLLM(EngineClient):
         client_count: int = 1,
         client_index: int = 0,
         profiler: TorchProfilerWrapper | None = None,
+        on_frontend_ready: Callable[[BaseRenderer], None] | None = None,
     ) -> None:
         """Create an AsyncLLM.
 
@@ -131,6 +132,7 @@ class AsyncLLM(EngineClient):
                 PLEASE BE AWARE THAT STAT LOGGER IS NOT STABLE
                 IN V1, AND ITS BASE CLASS INTERFACE MIGHT CHANGE.
             profiler: Torch profiler wrapper used to trace the frontend.
+            on_frontend_ready: Prepare frontend consumers before waiting for cores.
 
         Returns:
             None
@@ -183,8 +185,10 @@ class AsyncLLM(EngineClient):
                 tracing_enabled=tracing_endpoint is not None,
                 admission_stats=self.admission_stats,
             )
-            renderer.start_mm_warmup_in_background()
             logger.info("Initialized frontend in %.2f s", time.perf_counter() - start)
+            if on_frontend_ready is not None:
+                on_frontend_ready(renderer)
+            renderer.start_mm_warmup_in_background()
 
         self.engine_core = EngineCoreClient.make_async_mp_client(
             vllm_config=vllm_config,
@@ -255,6 +259,7 @@ class AsyncLLM(EngineClient):
         client_addresses: dict[str, Any] | None = None,
         client_count: int = 1,
         client_index: int = 0,
+        on_frontend_ready: Callable[[BaseRenderer], None] | None = None,
     ) -> "AsyncLLM":
         # Create the LLMEngine.
         return cls(
@@ -269,6 +274,7 @@ class AsyncLLM(EngineClient):
             client_addresses=client_addresses,
             client_count=client_count,
             client_index=client_index,
+            on_frontend_ready=on_frontend_ready,
         )
 
     @classmethod

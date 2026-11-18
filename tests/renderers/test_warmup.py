@@ -64,6 +64,9 @@ def _make_renderer_mock(mm_limits: dict[str, int]) -> MagicMock:
         renderer, BaseRenderer
     )
     renderer.warmup_mm = BaseRenderer.warmup_mm.__get__(renderer, BaseRenderer)
+    renderer.warmup_chat_template = BaseRenderer.warmup_chat_template.__get__(
+        renderer, BaseRenderer
+    )
     renderer.start_mm_warmup_in_background = (
         BaseRenderer.start_mm_warmup_in_background.__get__(renderer, BaseRenderer)
     )

@@ -14,7 +14,7 @@ import pytest
 from fastapi import HTTPException
 from prometheus_client import CollectorRegistry
 
-from vllm.entrypoints.launchers.api_server.entry import build_app
+from vllm.entrypoints.launchers.app import build_app, build_base_app, complete_app
 from vllm.exceptions import (
     VLLMNotFoundError,
     VLLMServerError,
@@ -44,6 +44,19 @@ def _build_args() -> Namespace:
         middleware=[],
         log_error_stack=False,
     )
+
+
+def test_prepared_app_adds_generation_routes_after_task_negotiation():
+    args = _build_args()
+    app = build_base_app(args)
+    paths = {route.path for route in app.routes}
+    assert "/health" in paths
+    assert "/v1/chat/completions" not in paths
+
+    completed = complete_app(app, args, ("generate",))
+    completed_paths = [route.path for route in completed.routes]
+    assert paths <= set(completed_paths)
+    assert completed_paths.count("/v1/chat/completions") == 1
 
 
 @pytest.fixture(scope="module")
