@@ -267,7 +267,9 @@ def allocate_shardq_buffers(
 
 
 @contextmanager
-def shardq_exchange_handoff() -> Generator[None]:
+def shardq_exchange_handoff(
+    *inputs: torch.Tensor | tuple[torch.Tensor, ...] | None,
+) -> Generator[None]:
     """Run a ShardQ exchange as a DBO all-reduce-overlap hand-off.
 
     Like the sequence-parallel TP collectives, the exchange runs on the comm
@@ -275,6 +277,12 @@ def shardq_exchange_handoff() -> Generator[None]:
     layer must take the same hand-offs, so a microbatch that runs the layer
     without ShardQ takes them empty. No-op outside a microbatch and in graph
     capture.
+
+    `inputs` are the tensors the exchange reads. The hand-off holds them until
+    the compute stream has waited for the exchange: callers rebind their only
+    reference to the exchange's result, and a freed input would otherwise go
+    back to the compute stream's pool, where the other microbatch can allocate
+    and overwrite it while the comm stream still reads it.
     """
     if torch.cuda.is_current_stream_capturing():
         yield

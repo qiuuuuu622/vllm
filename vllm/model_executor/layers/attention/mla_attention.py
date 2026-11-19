@@ -1209,7 +1209,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             shardq = getattr(attn_metadata, "shardq", None)
             mqa_metadata = attn_metadata
             if shardq is not None:
-                with shardq_exchange_handoff():
+                with shardq_exchange_handoff(mqa_q):
                     decode_q, mqa_q = shard_q(mqa_q, shardq)
                 shardq_exchanges += 1
                 decode_out = None
@@ -1225,7 +1225,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 assert attn_metadata.decode is not None
             attn_out, lse = self.impl.forward_mqa(mqa_q, kv_cache, mqa_metadata, self)  # type: ignore[attr-defined]
             if shardq is not None:
-                with shardq_exchange_handoff():
+                with shardq_exchange_handoff(attn_out):
                     attn_out = unshard_out(attn_out, shardq, decode_out)
                 shardq_exchanges += 1
 
