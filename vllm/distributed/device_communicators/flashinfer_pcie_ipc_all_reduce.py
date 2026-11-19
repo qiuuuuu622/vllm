@@ -5,7 +5,10 @@
 This backend targets small tensor-parallel all-reduces on a single PCIe-only
 node.  Its workspace has a stricter lifetime and stream contract than the
 existing FlashInfer MNNVL/TRT-LLM all-reduce implementation, so it intentionally
-lives behind a separate wrapper and an opt-in environment variable.
+lives behind a separate wrapper and an opt-in environment variable.  With
+`VLLM_TP_AG_RS_USE_FLASHINFER_PCIE_IPC` the same wrapper also owns all-gather
+and reduce-scatter workspaces for the sequence-parallel hand-offs, sized to the
+CUDA Graph buckets split across the ranks.
 """
 
 from collections.abc import Sequence
@@ -20,6 +23,7 @@ from torch.distributed import ProcessGroup
 from vllm.distributed.parallel_state import in_the_same_node_as
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.utils.math_utils import cdiv
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu_worker import Worker
@@ -33,9 +37,13 @@ try:
     import flashinfer.comm as flashinfer_comm
 
     _pcie_ipc_available = hasattr(flashinfer_comm, "PcieIpcAllReduceWorkspace")
+    _pcie_ipc_ag_rs_available = hasattr(
+        flashinfer_comm, "PcieIpcAllGatherWorkspace"
+    ) and hasattr(flashinfer_comm, "PcieIpcReduceScatterWorkspace")
 except ImportError:
     flashinfer_comm = None  # type: ignore[assignment]
     _pcie_ipc_available = False
+    _pcie_ipc_ag_rs_available = False
 
 
 class FlashInferPcieIpcAllReduce:
@@ -46,6 +54,7 @@ class FlashInferPcieIpcAllReduce:
         group: ProcessGroup,
         tune_group: ProcessGroup,
         device: int | str | torch.device,
+        all_gather_reduce_scatter: bool = False,
     ) -> None:
         self.disabled = True
         self.group = group
@@ -54,6 +63,9 @@ class FlashInferPcieIpcAllReduce:
         self.world_size = dist.get_world_size(group)
         self.rank = dist.get_rank(group)
         self.workspace: Any | None = None
+        self.ag_rs_requested = all_gather_reduce_scatter
+        self.ag_workspace: Any | None = None
+        self.rs_workspace: Any | None = None
         self.hidden_dim = 0
         self.dtype: torch.dtype | None = None
 
@@ -146,6 +158,8 @@ class FlashInferPcieIpcAllReduce:
         workspace.prepare([(batch, self.hidden_dim) for batch in batches], dtype=dtype)
         torch.accelerator.synchronize(self.device)
         workspace.rebind_stream()
+        if self.ag_rs_requested:
+            self._setup_all_gather_reduce_scatter(batches, tune_cache)
         logger.info_once(
             "Initialized FlashInfer PCIe IPC all-reduce for TP%d, hidden_dim=%d, "
             "dtype=%s, max_tokens=%d.",
@@ -154,6 +168,85 @@ class FlashInferPcieIpcAllReduce:
             dtype,
             batches[-1],
         )
+
+    def _setup_all_gather_reduce_scatter(
+        self, batches: Sequence[int], tune_cache: Path
+    ) -> None:
+        """Workspaces for the sequence-parallel hand-offs of graph-sized steps.
+
+        A step of `batch` tokens moves `cdiv(batch, world_size)` rows per rank,
+        the all-gather input and the reduce-scatter output alike.
+        """
+        if not _pcie_ipc_ag_rs_available:
+            logger.warning_once(
+                "FlashInfer PCIe IPC all-gather/reduce-scatter was requested but "
+                "this FlashInfer build does not provide them; using NCCL."
+            )
+            return
+        rows = tuple(sorted({cdiv(batch, self.world_size) for batch in batches}))
+        for attr, cls, collective in (
+            ("ag_workspace", flashinfer_comm.PcieIpcAllGatherWorkspace, "allgather"),
+            (
+                "rs_workspace",
+                flashinfer_comm.PcieIpcReduceScatterWorkspace,
+                "reducescatter",
+            ),
+        ):
+            cache = str(
+                tune_cache.with_name(tune_cache.name.replace("allreduce", collective))
+            )
+            workspace = cls(
+                group=self.group,
+                max_numel=rows[-1] * self.hidden_dim,
+                dtype=self.dtype,
+                tune_batches=rows,
+                tune_cache=cache,
+            )
+            setattr(self, attr, workspace)
+            torch.accelerator.synchronize(self.device)
+            workspace.rebind_stream()
+            workspace.tune([self.hidden_dim], cache=cache)
+            torch.accelerator.synchronize(self.device)
+            workspace.rebind_stream()
+        logger.info_once(
+            "Initialized FlashInfer PCIe IPC all-gather/reduce-scatter for TP%d, "
+            "up to %d rows per rank.",
+            self.world_size,
+            rows[-1],
+        )
+
+    def _accepts(self, inp: torch.Tensor) -> bool:
+        return bool(
+            not self.disabled
+            and inp.is_cuda
+            and inp.is_contiguous()
+            and inp.dim() == 2
+            and inp.shape[1] == self.hidden_dim
+            and inp.dtype == self.dtype
+        )
+
+    def should_use_all_gather(self, inp: torch.Tensor) -> bool:
+        workspace = self.ag_workspace
+        return bool(
+            workspace is not None and self._accepts(inp) and workspace.supports(inp)
+        )
+
+    def all_gather(self, inp: torch.Tensor) -> torch.Tensor:
+        assert self.ag_workspace is not None
+        return self.ag_workspace.all_gather(inp)
+
+    def should_use_reduce_scatter(self, inp: torch.Tensor) -> bool:
+        workspace = self.rs_workspace
+        return bool(
+            workspace is not None
+            and self._accepts(inp)
+            and inp.shape[0] % self.world_size == 0
+            and workspace.supports(inp)
+        )
+
+    def reduce_scatter(self, inp: torch.Tensor) -> torch.Tensor:
+        assert self.rs_workspace is not None
+        return self.rs_workspace.reduce_scatter(inp)
 
     def should_use(self, inp: torch.Tensor) -> bool:
         workspace = self.workspace
@@ -172,11 +265,18 @@ class FlashInferPcieIpcAllReduce:
         assert self.workspace is not None
         return self.workspace.all_reduce(inp)
 
+    def _workspaces(self) -> list[Any]:
+        return [
+            ws
+            for ws in (self.workspace, self.ag_workspace, self.rs_workspace)
+            if ws is not None
+        ]
+
     @contextmanager
     def capture(self):
-        """Move the single-stream workspace to and from the capture stream."""
-        workspace = self.workspace
-        if workspace is None:
+        """Move the single-stream workspaces to and from the capture stream."""
+        workspaces = self._workspaces()
+        if not workspaces:
             yield
             return
 
@@ -185,18 +285,19 @@ class FlashInferPcieIpcAllReduce:
         # single-stream guard. Captured launches themselves are exempt from the
         # guard, while capture warmups execute and bind to the capture stream.
         torch.accelerator.synchronize(self.device)
-        workspace.rebind_stream()
+        for workspace in workspaces:
+            workspace.rebind_stream()
         try:
             yield
         finally:
             torch.accelerator.synchronize(self.device)
-            workspace.rebind_stream()
+            for workspace in workspaces:
+                workspace.rebind_stream()
 
     def destroy(self) -> None:
-        workspace = self.workspace
-        if workspace is not None:
+        for workspace in self._workspaces():
             workspace.destroy()
-            self.workspace = None
+        self.workspace = self.ag_workspace = self.rs_workspace = None
 
 
 def warmup_flashinfer_pcie_ipc_allreduce(worker: "Worker") -> None:

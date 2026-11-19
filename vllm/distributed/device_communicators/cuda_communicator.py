@@ -156,6 +156,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 group=self.device_group,
                 tune_group=self.cpu_group,
                 device=self.device,
+                all_gather_reduce_scatter=envs.VLLM_TP_AG_RS_USE_FLASHINFER_PCIE_IPC,
             )
 
         if (
@@ -519,16 +520,30 @@ class CudaCommunicator(DeviceCommunicatorBase):
         return out
 
     def custom_all_gather(self, input_: torch.Tensor) -> torch.Tensor | None:
+        input_ = input_.contiguous()
         ca_comm = self.ca_comm
-        if ca_comm is None:
-            return None
-        return ca_comm.custom_all_gather(input_.contiguous())
+        output = None if ca_comm is None else ca_comm.custom_all_gather(input_)
+        pcie_comm = self.fi_pcie_ipc_ar_comm
+        if (
+            output is None
+            and pcie_comm is not None
+            and pcie_comm.should_use_all_gather(input_)
+        ):
+            output = pcie_comm.all_gather(input_)
+        return output
 
     def custom_reduce_scatter(self, input_: torch.Tensor) -> torch.Tensor | None:
+        input_ = input_.contiguous()
         ca_comm = self.ca_comm
-        if ca_comm is None:
-            return None
-        return ca_comm.custom_reduce_scatter(input_.contiguous())
+        output = None if ca_comm is None else ca_comm.custom_reduce_scatter(input_)
+        pcie_comm = self.fi_pcie_ipc_ar_comm
+        if (
+            output is None
+            and pcie_comm is not None
+            and pcie_comm.should_use_reduce_scatter(input_)
+        ):
+            output = pcie_comm.reduce_scatter(input_)
+        return output
 
     def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
         # Route uniform dim-0 all-gathers through NVLS symmetric memory when

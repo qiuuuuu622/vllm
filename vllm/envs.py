@@ -299,6 +299,7 @@ if TYPE_CHECKING:
     VLLM_ALLREDUCE_USE_SYMM_MEM: bool = True
     VLLM_ALLREDUCE_USE_FLASHINFER: bool = True
     VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC: bool = False
+    VLLM_TP_AG_RS_USE_FLASHINFER_PCIE_IPC: bool = False
     VLLM_ALLREDUCE_INT8_MIN_MB: int = 0
     VLLM_TUNED_CONFIG_FOLDER: str | None = None
     VLLM_ENABLE_STARTUP_PLAN: bool = False
@@ -2139,6 +2140,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # integration is being qualified.
     "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": lambda: bool(
         int(os.getenv("VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC", "0"))
+    ),
+    # With the PCIe CUDA-IPC all-reduce on, also run the sequence-parallel
+    # tensor-parallel all-gather and reduce-scatter of CUDA Graph sized
+    # batches through FlashInfer's one-shot PCIe IPC kernels instead of NCCL.
+    "VLLM_TP_AG_RS_USE_FLASHINFER_PCIE_IPC": lambda: bool(
+        int(os.getenv("VLLM_TP_AG_RS_USE_FLASHINFER_PCIE_IPC", "0"))
     ),
     # Tensor-parallel all-reduces of at least this many MiB (bf16) go through
     # the INT8 CUDA-IPC ring all-reduce, which moves half the bytes over PCIe
