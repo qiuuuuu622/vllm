@@ -50,7 +50,23 @@ from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
 # Snapshot identity is versioned independently from the manifest format.
-_FINGERPRINT_VERSION = 2
+_FINGERPRINT_VERSION = 3
+# Configs whose compile factors can change the processed weights a snapshot holds
+# (sharding, quantization, kernel layouts, drafter). Scheduling, caching, KV
+# transfer, compilation and observability settings leave the weights alone, so
+# changing them keeps the snapshot.
+_WEIGHT_CONFIGS = (
+    "model_config",
+    "parallel_config",
+    "device_config",
+    "load_config",
+    "offload_config",
+    "attention_config",
+    "lora_config",
+    "speculative_config",
+    "kernel_config",
+    "engram_config",
+)
 _SNAPSHOT_LOAD_FORMATS = {
     "auto",
     "hf",
@@ -88,7 +104,13 @@ def _fingerprint(
     return hash_factors(
         {
             "schema": _FINGERPRINT_VERSION,
-            "config": hash_config(config),
+            "config": hash_factors(
+                {
+                    name: {} if part is None else part.compile_factors()
+                    for name in _WEIGHT_CONFIGS
+                    for part in (getattr(config, name, None),)
+                }
+            ),
             "model": hash_config(model_config),
             "role": role,
             "prefix": prefix,
