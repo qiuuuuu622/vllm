@@ -41,6 +41,8 @@ mutable state (module globals, files). Attributes that tracing sets on the
 kernel object are restored on a hit when they pickle; the others are replaced
 by placeholders that raise on use.
 
+Cold misses for the same key share one build when the result can be exported.
+Warm hits and compiles for other keys can proceed independently.
 Each entry is one file holding a format version, the key, the metadata, the
 object file and their SHA-256, published under a unique temporary name with a
 link that never replaces a valid entry. Corrupt, truncated, older-format and
@@ -75,6 +77,7 @@ from typing import Any
 
 import vllm.envs as envs
 from vllm.logger import init_logger
+from vllm.utils.compilation_cache import load_or_compile
 
 logger = init_logger(__name__)
 
@@ -167,7 +170,8 @@ def get_aot_cache_stats() -> dict[str, float]:
     were found but not used. `exports` wrote a new entry,
     `export_existing` found one written concurrently, `export_unsupported`
     and `export_failures` wrote none. `deferred_compiles` compiled a hit
-    for a caller that needed more than calling it. `*_s` are wall times.
+    for a caller that needed more than calling it. `waited_hits` reused
+    another worker's entry after waiting on the key. `*_s` are wall times.
     """
     with _stats_lock:
         return dict(_stats)
@@ -998,49 +1002,66 @@ def maybe_enable_cute_dsl_aot_cache() -> bool:
             return _timed("compile_s", compile_now)
         _record("key_s", time.perf_counter() - start)
 
-        assert _cache_dir is not None
+        directory = _cache_dir
+        assert directory is not None
         owner = _owner(func)
         name = _name(func)
         failed = None
-        try:
-            entry = _read_entry(_cache_dir, key)
-        except _InvalidEntry as e:
-            logger.warning(
-                "Ignoring CuTe DSL AOT entry %s: %s", _entry_path(_cache_dir, key), e
-            )
-            _record("invalid_entries")
-            entry = None
-        if entry is not None:
+
+        def lookup():
+            nonlocal failed
+            try:
+                entry = _read_entry(directory, key)
+            except _InvalidEntry as e:
+                logger.warning(
+                    "Ignoring CuTe DSL AOT entry %s: %s",
+                    _entry_path(directory, key),
+                    e,
+                )
+                _record("invalid_entries")
+                return None
+            if entry is None or entry == failed:
+                return None
             try:
                 kernel = _timed(
                     "load_s", lambda: _load(*entry, owner, name, compile_now)
                 )
             except Exception as e:
                 logger.warning(
-                    "Failed to load %s from %s (%s); compiling it.", name, _cache_dir, e
+                    "Failed to load %s from %s (%s); compiling it.", name, directory, e
                 )
                 _record("load_failures")
                 # The new export replaces exactly this entry, so it does not
                 # fail every later start, but keeps another writer's repair.
                 failed = entry
-            else:
-                _record("hits")
-                return kernel
+                return None
+            _record("hits")
+            return kernel
 
-        _record("misses")
-        before = dict(getattr(owner, "__dict__", None) or {})
-        compiled = _timed("compile_s", compile_now)
-        if _writable:
-            try:
-                if not _timed(
-                    "export_s", lambda: _export(compiled, key, owner, before, failed)
-                ):
-                    logger.debug("cute.compile of %s cannot be persisted.", _name(func))
-                    _record("export_unsupported")
-            except Exception as e:
-                logger.debug("Failed to persist cute.compile of %s: %s", _name(func), e)
-                _record("export_failures")
-        return compiled
+        def compile_and_publish():
+            _record("misses")
+            before = dict(getattr(owner, "__dict__", None) or {})
+            compiled = _timed("compile_s", compile_now)
+            if _writable:
+                try:
+                    if not _timed(
+                        "export_s",
+                        lambda: _export(compiled, key, owner, before, failed),
+                    ):
+                        logger.debug("cute.compile of %s cannot be persisted.", name)
+                        _record("export_unsupported")
+                except Exception as e:
+                    logger.debug("Failed to persist cute.compile of %s: %s", name, e)
+                    _record("export_failures")
+            return compiled
+
+        return load_or_compile(
+            _entry_path(directory, key),
+            lookup,
+            compile_and_publish,
+            writable=_writable,
+            record=_record,
+        )
 
     TVMFFIJitCompiledFunctionWithKwargs.__init__ = _init_keeping_kwargs_spec
     CompileCallable._compile = _compile

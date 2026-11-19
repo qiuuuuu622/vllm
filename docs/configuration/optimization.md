@@ -559,6 +559,8 @@ For detailed information on available backends, their feature support, and how t
 
 vLLM warms kernel variants before activating inference-time JIT monitoring. The CuTe DSL monitor preserves compiler options and callable attributes, keeping kernel cache provenance consistent across warmup and inference. Use `--jit-monitor-verbose` to inspect runtime compilation events and `--jit-monitor-mode=error` to enforce warmup coverage.
 
+With `VLLM_CUTE_DSL_AOT_CACHE=1`, workers sharing the same local cache directory coordinate cold builds per cache key. One worker compiles and publishes a reusable entry; other workers load it once ready. Warm hits and distinct keys proceed independently. Workers compile locally when a build cannot be shared or the wait times out. The per-worker cache log reports `waited_hits`, `lock_wait_s`, and `lock_timeouts` when applicable.
+
 ## PCIe INT8 All-Reduce
 
 On SM120/SM121 PCIe systems, `VLLM_ALLREDUCE_INT8_MIN_MB=16` selects FlashInfer B12X DMA for large BF16 tensor-parallel reductions. The copy-engine ring reduces in BF16 and forwards the all-gather payload as INT8 with one FP32 scale per 128 values. Each rank materializes the same payload.
