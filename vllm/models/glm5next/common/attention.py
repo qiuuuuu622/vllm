@@ -28,6 +28,7 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.mla import MLAModules, MultiHeadLatentAttentionWrapper
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.model_executor.layers.quantization.dequant_linear import bf16_linear
+from vllm.model_executor.layers.quantization.online.fp8 import OnlineLinearBase
 from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding, get_rope
 from vllm.model_executor.layers.sparse_attn_indexer import (
     fuse_indexer_wk_weights_proj,
@@ -459,9 +460,13 @@ class Glm5NextMLAAttention(nn.Module):
 
         def proj(build: Callable[..., LinearBase]) -> LinearBase:
             # Without a quant_config, the model runs these projections in
-            # BF16; a quantized checkpoint may store them in FP8.
+            # BF16; a quantized checkpoint may store them in FP8. A layer that
+            # online quantization targets explicitly keeps that method.
             if quant_config is not None:
                 return build(quant_config=quant_config)
+            layer = build(quant_config=vllm_config.quant_config)
+            if isinstance(layer.quant_method, OnlineLinearBase):
+                return layer
             return bf16_linear(build, vllm_config.quant_config)
 
         if self.q_lora_rank is not None:
