@@ -301,6 +301,7 @@ if TYPE_CHECKING:
     VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC: bool = False
     VLLM_TP_AG_RS_USE_FLASHINFER_PCIE_IPC: bool = False
     VLLM_SPARSE_INDEXER_TP_SPLIT: bool = False
+    VLLM_SPARSE_MLA_SM120_DECODE_CHUNK: int = 0
     VLLM_ALLREDUCE_INT8_MIN_MB: int = 0
     VLLM_TUNED_CONFIG_FOLDER: str | None = None
     VLLM_ENABLE_STARTUP_PLAN: bool = False
@@ -2153,6 +2154,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # score any request) and all-gather the selected indices.
     "VLLM_SPARSE_INDEXER_TP_SPLIT": lambda: bool(
         int(os.getenv("VLLM_SPARSE_INDEXER_TP_SPLIT", "0"))
+    ),
+    # Rows per FlashInfer SM120 sparse-MLA call: larger batches (e.g. MTP verify
+    # rows) go in chunks of this size so they stay on the split-K decode
+    # kernels, which FlashInfer offers to calls of at most 64 rows; 0 keeps one
+    # call.
+    "VLLM_SPARSE_MLA_SM120_DECODE_CHUNK": lambda: int(
+        os.getenv("VLLM_SPARSE_MLA_SM120_DECODE_CHUNK", "0")
     ),
     # Tensor-parallel all-reduces of at least this many MiB (bf16) go through
     # the INT8 CUDA-IPC ring all-reduce, which moves half the bytes over PCIe

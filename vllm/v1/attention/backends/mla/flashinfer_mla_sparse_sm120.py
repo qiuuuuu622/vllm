@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, ClassVar, cast
 
 import torch
 
+import vllm.envs as envs
 from vllm.config import get_current_vllm_config
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
     SparseMLACommonImpl,
@@ -258,24 +259,35 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
         )
 
         sparse_capacity = topk_indices_physical.shape[1]
-        flashinfer_trtllm_batch_decode_with_kv_cache_mla(
-            query=q.unsqueeze(1),
-            kv_cache=kv_cache.view(torch.uint8).unsqueeze(1),
-            workspace_buffer=_get_workspace_buffer(q.device),
-            qk_nope_head_dim=self.qk_nope_head_dim,
-            kv_lora_rank=self.kv_lora_rank,
-            qk_rope_head_dim=self.qk_rope_head_dim,
-            block_tables=topk_indices_physical.unsqueeze(1),
-            seq_lens=valid_counts,
-            max_seq_len=sparse_capacity,
-            out=output.unsqueeze(1),
-            bmm1_scale=self.scale,
-            bmm2_scale=1.0,
-            sparse_mla_top_k=sparse_capacity,
-            kv_scale_format=self.kv_scale_format,
-            return_lse=lse is not None,
-            lse=lse,
-        )
+        # FlashInfer offers its split-K decode kernels only to calls of at most
+        # 64 rows and serves larger calls with the prefill kernel; a positive
+        # chunk size keeps large decode batches (e.g. MTP verify rows) on the
+        # decode kernels.
+        chunk = envs.VLLM_SPARSE_MLA_SM120_DECODE_CHUNK
+        if chunk <= 0 or num_actual_toks <= chunk:
+            chunk = max(num_actual_toks, 1)
+        kv_view = kv_cache.view(torch.uint8).unsqueeze(1)
+        workspace = _get_workspace_buffer(q.device)
+        for start in range(0, num_actual_toks, chunk):
+            rows = slice(start, min(start + chunk, num_actual_toks))
+            flashinfer_trtllm_batch_decode_with_kv_cache_mla(
+                query=q[rows].unsqueeze(1),
+                kv_cache=kv_view,
+                workspace_buffer=workspace,
+                qk_nope_head_dim=self.qk_nope_head_dim,
+                kv_lora_rank=self.kv_lora_rank,
+                qk_rope_head_dim=self.qk_rope_head_dim,
+                block_tables=topk_indices_physical[rows].unsqueeze(1),
+                seq_lens=None if valid_counts is None else valid_counts[rows],
+                max_seq_len=sparse_capacity,
+                out=output[rows].unsqueeze(1),
+                bmm1_scale=self.scale,
+                bmm2_scale=1.0,
+                sparse_mla_top_k=sparse_capacity,
+                kv_scale_format=self.kv_scale_format,
+                return_lse=lse is not None,
+                lse=None if lse is None else lse[rows],
+            )
         if lse is not None:
             assert valid_counts is not None
             _finish_dcp_partials(output, lse, valid_counts)
