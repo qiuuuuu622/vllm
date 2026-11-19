@@ -9,7 +9,11 @@ import torch
 import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import get_current_vllm_config_or_none
-from vllm.distributed import get_dcp_group
+from vllm.distributed import (
+    get_dcp_group,
+    get_tensor_model_parallel_rank,
+    get_tensor_model_parallel_world_size,
+)
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp
@@ -25,6 +29,7 @@ from vllm.model_executor.layers.sparse_attn_indexer import (
     _merge_dcp_topk_global,
     as_fp32_logits,
 )
+from vllm.models.common.ops.sequence_parallel import tp_all_gather
 from vllm.models.glm5next.common.sparse_indexer import (
     RADIX_TOPK_WORKSPACE_SIZE,
     _build_decode_scatter_indices,
@@ -40,11 +45,14 @@ from vllm.platforms import current_platform
 from vllm.utils.deep_gemm import (
     fp8_fp4_mqa_logits,
     fp8_fp4_paged_mqa_logits,
+    get_paged_mqa_logits_metadata,
     has_deep_gemm,
     mqa_logits_mx_inputs,
     mqa_logits_use_mx_scales,
 )
 from vllm.utils.import_utils import has_cutedsl
+from vllm.utils.math_utils import cdiv
+from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import (
     STR_DTYPE_TO_TORCH_DTYPE,
     LayerNameType,
@@ -115,6 +123,71 @@ def _kpool_compress_insert(
         write_cache=True,
         return_compressed=False,
     )
+
+
+def _decode_topk_tp_split(
+    q: tuple[torch.Tensor, torch.Tensor | None],
+    kv_cache: torch.Tensor,
+    weights: torch.Tensor,
+    seq_lens: torch.Tensor,
+    block_table: torch.Tensor,
+    topk_dst: torch.Tensor,
+    select_k: int,
+    max_pool_len: int,
+    max_seq_len: int,
+    logits_dtype: torch.dtype,
+    topk_backend: str,
+) -> None:
+    """Decode logits and top-k with the requests split across TP ranks.
+
+    The index K cache and the indexer inputs are replicated over the TP group,
+    so each rank scores a contiguous share of the requests and one all-gather
+    assembles every row's selection. Rows are scored independently, so the
+    result equals every rank scoring every request.
+    """
+    q_values, q_scale = q
+    batch_size, next_n = q_values.shape[:2]
+    tp_size = get_tensor_model_parallel_world_size()
+    per_rank = cdiv(batch_size, tp_size)
+    start = min(get_tensor_model_parallel_rank() * per_rank, batch_size)
+    end = min(start + per_rank, batch_size)
+    local = torch.full(
+        (per_rank * next_n, select_k), -1, dtype=torch.int32, device=q_values.device
+    )
+    if end > start:
+        local_seq_lens = seq_lens[start:end]
+        schedule = get_paged_mqa_logits_metadata(
+            local_seq_lens, kv_cache.shape[1], num_compute_units(q_values.device.index)
+        )
+        logits = as_fp32_logits(
+            fp8_fp4_paged_mqa_logits(
+                (
+                    q_values[start:end],
+                    None if q_scale is None else q_scale[start:end],
+                ),
+                kv_cache,
+                weights[start * next_n : end * next_n],
+                local_seq_lens,
+                block_table[start:end],
+                schedule,
+                max_model_len=max_pool_len,
+                logits_dtype=logits_dtype,
+            ),
+            local_seq_lens.view(-1),
+        )
+        get_indexer_topk(topk_backend)(
+            logits,
+            local_seq_lens,
+            next_n,
+            local[: (end - start) * next_n],
+            select_k,
+            max_seq_len,
+        )
+    # Every rank before the last non-empty one is full, so the real rows are
+    # the gathered prefix.
+    topk_dst[: batch_size * next_n, :select_k] = tp_all_gather(local)[
+        : batch_size * next_n
+    ]
 
 
 @eager_break_during_capture
@@ -691,59 +764,80 @@ def sparse_attn_indexer_kpool(
             padded_weights[:num_padded_tokens],
             logits_dtype,
         )
-        # SM100 decode is varlen: one row and context length per token.
-        logits = (as_fp32_logits if kpool_stage is None else kpool_stage.upcast)(
-            fp8_fp4_paged_mqa_logits(
-                (padded_q_quant_cast, padded_q_scale),
-                kv_cache,
-                decode_weights,
-                seq_lens,
-                decode_metadata.block_table,
-                decode_metadata.schedule_metadata,
-                max_model_len=max_pool_len,
-                logits_dtype=logits_dtype,
-                indices=decode_metadata.indices,
-            ),
-            seq_lens.view(-1),
-        )
-        num_rows = logits.shape[0]
         # kpool: logits are pool-granular -> select topk_tokens//kpool pools,
         # then expand each pool back to its kpool tokens.
         select_k = topk_tokens // index_kpool if index_kpool > 1 else topk_tokens
+        num_rows = num_padded_tokens
         if defer_topk:
             assert num_rows == num_decode_tokens
             pool_topk = kpool_stage.pool_ids(num_rows, select_k)
             topk_dst = pool_topk
         elif index_kpool > 1:
             pool_topk = torch.empty(
-                (num_rows, select_k), dtype=torch.int32, device=logits.device
+                (num_rows, select_k), dtype=torch.int32, device=q_quant.device
             )
             topk_dst = pool_topk
         else:
             topk_dst = topk_indices_buffer[:num_padded_tokens, :topk_tokens]
 
-        # Shared dispatcher with the DSA sparse indexer, so the kpool select
-        # honors kernel_config.sparse_indexer_topk_backend and picks between
-        # cooperative/persistent by batch size instead of always taking the
-        # same kernel.
-        get_indexer_topk(topk_backend)(
-            logits,
-            seq_lens,
-            next_n,
-            topk_dst,
-            select_k,
-            attn_metadata_narrowed.max_seq_len,
-        )
-        _merge_dcp_topk_global(
-            logits,
-            topk_dst,
-            select_k,
-            dcp_rank,
-            dcp_world_size,
-            pool_cp_interleave,
-            logits_dtype=logits_dtype,
-            num_positions=max_pool_len,
-        )
+        if (
+            envs.VLLM_SPARSE_INDEXER_TP_SPLIT
+            and kpool_stage is None
+            and dcp_world_size == 1
+            and decode_metadata.indices is None
+            and get_tensor_model_parallel_world_size() > 1
+        ):
+            _decode_topk_tp_split(
+                (padded_q_quant_cast, padded_q_scale),
+                kv_cache,
+                decode_weights,
+                seq_lens,
+                decode_metadata.block_table,
+                topk_dst,
+                select_k,
+                max_pool_len,
+                attn_metadata_narrowed.max_seq_len,
+                logits_dtype,
+                topk_backend,
+            )
+        else:
+            # SM100 decode is varlen: one row and context length per token.
+            logits = (as_fp32_logits if kpool_stage is None else kpool_stage.upcast)(
+                fp8_fp4_paged_mqa_logits(
+                    (padded_q_quant_cast, padded_q_scale),
+                    kv_cache,
+                    decode_weights,
+                    seq_lens,
+                    decode_metadata.block_table,
+                    decode_metadata.schedule_metadata,
+                    max_model_len=max_pool_len,
+                    logits_dtype=logits_dtype,
+                    indices=decode_metadata.indices,
+                ),
+                seq_lens.view(-1),
+            )
+            # Shared dispatcher with the DSA sparse indexer, so the kpool select
+            # honors kernel_config.sparse_indexer_topk_backend and picks between
+            # cooperative/persistent by batch size instead of always taking the
+            # same kernel.
+            get_indexer_topk(topk_backend)(
+                logits,
+                seq_lens,
+                next_n,
+                topk_dst,
+                select_k,
+                attn_metadata_narrowed.max_seq_len,
+            )
+            _merge_dcp_topk_global(
+                logits,
+                topk_dst,
+                select_k,
+                dcp_rank,
+                dcp_world_size,
+                pool_cp_interleave,
+                logits_dtype=logits_dtype,
+                num_positions=max_pool_len,
+            )
 
         # Resolve to token-level indices in the output buffer.
         if index_kpool > 1:

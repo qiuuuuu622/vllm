@@ -58,7 +58,8 @@ def _tp_handoff(collective, x: torch.Tensor) -> torch.Tensor:
     return output
 
 
-def _all_gather(x: torch.Tensor) -> torch.Tensor:
+def tp_all_gather(x: torch.Tensor) -> torch.Tensor:
+    """Dim-0 TP all-gather that prefers the custom (CUDA IPC) collective."""
     output = _custom_collective("custom_all_gather", x)
     if output is not None:
         return output
@@ -73,7 +74,7 @@ def _reduce_scatter(x: torch.Tensor) -> torch.Tensor:
 
 
 def sp_all_gather(x: torch.Tensor) -> torch.Tensor:
-    return _tp_handoff(_all_gather, x)
+    return _tp_handoff(tp_all_gather, x)
 
 
 # Below this many tokens per rank the pipelined copy-engine all-gather costs
