@@ -4,12 +4,12 @@ import copy
 from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, TypeVar, cast
+from typing import TYPE_CHECKING, Any, TypeVar, cast, get_args
 
 import torch
 
 from vllm.config import VllmConfig
-from vllm.config.kv_transfer import KVCacheAccess, KVTransferConfig
+from vllm.config.kv_transfer import KVCacheAccess, KVConsumer, KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.base import KVConnectorBaseType
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -295,9 +295,11 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         for ktc in ktcs:
             temp_config = copy.copy(vllm_config)
             engine_id = ktc.get("engine_id", vllm_config.kv_transfer_config.engine_id)
-            # Children follow the engine-level early receive setting.
+            # Children that load KV follow the engine-level early receive
+            # setting; a producer-only child never receives.
+            loads = ktc.get("kv_role") in get_args(KVConsumer)
             temp_config.kv_transfer_config = KVTransferConfig(
-                **{**ktc, "enable_early_recv": enable_early_recv},
+                **{**ktc, "enable_early_recv": enable_early_recv and loads},
                 engine_id=engine_id,
             )
             ret.append(
