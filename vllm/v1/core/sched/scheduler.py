@@ -765,18 +765,26 @@ class Scheduler(SchedulerInterface):
         # `long_prefill_token_threshold` exists to stop a long prefill from
         # starving other requests of the token budget. When it is the only
         # request there is nobody to starve, so let it use the whole budget.
+        # With pipeline parallelism a chunk occupies one stage at a time, so
+        # requests share the budget with the other in-flight batches: fewer
+        # requests than stages still split, letting one request's chunks
+        # pipeline across the stages instead of crossing them one by one.
         num_running, num_waiting = self.get_request_counts()
-        num_eligible_reqs = num_running + num_waiting
+        num_chunk_slots = num_running + num_waiting
+        if self.use_pp:
+            num_chunk_slots = max(
+                num_chunk_slots, self.parallel_config.pipeline_parallel_size
+            )
         long_prefill_token_threshold = (
             self.scheduler_config.long_prefill_token_threshold
-            if self.scheduler_config.enable_chunked_prefill and num_eligible_reqs > 1
+            if self.scheduler_config.enable_chunked_prefill and num_chunk_slots > 1
             else 0
         )
         if long_prefill_token_threshold > 0 and self.adaptive_long_prefill_threshold:
             # Floor the cap at a fair share of the input budget so it never
-            # cuts a request below max_num_batched_tokens / num requests.
+            # cuts a request below max_num_batched_tokens / chunk slots.
             long_prefill_token_threshold = max(
-                long_prefill_token_threshold, input_budget // num_eligible_reqs
+                long_prefill_token_threshold, input_budget // num_chunk_slots
             )
 
         # First, schedule the RUNNING requests.
