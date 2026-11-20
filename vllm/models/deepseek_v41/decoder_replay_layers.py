@@ -10,7 +10,8 @@ metadata and a forward context of its own, like a microbatch;
 under that context and scatters the outputs back to batch rows. FULL graphs and
 small PIECEWISE ones keep the layers on the whole batch; larger PIECEWISE graphs
 break out to the replay batch, which may run in a graph of its own
-(decoder_replay_cudagraph.py).
+(decoder_replay_cudagraph.py). Each microbatch of a dual-batch-overlap step has
+a replay batch of its own.
 """
 
 from collections.abc import Callable
@@ -26,6 +27,7 @@ from vllm.forward_context import (
     override_forward_context,
 )
 from vllm.model_executor.layers.fused_moe.moe_output import MoEOutput
+from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 
 @dataclass(slots=True)
@@ -65,8 +67,9 @@ class DecoderReplayLayers:
         self.metadata_prefixes = metadata_prefixes
         self.first_swa_prefix = first_swa_prefix
         self.has_early_aux = has_early_aux
-        # Set by the model state every step; None runs the layers on the batch.
-        self.replay_batch: ReplayBatch | None = None
+        # Set by the model state every step per microbatch; None runs the
+        # layers on the batch.
+        self._replay_batches: dict[int, ReplayBatch | None] = {}
         # Set by the model state with replay graphs: PIECEWISE model graphs of
         # this many tokens or more break out to the replay batch.
         self.trim_threshold: int | None = None
@@ -81,6 +84,18 @@ class DecoderReplayLayers:
             if in_piecewise_cudagraph():
                 return self._run_in_graph_break(hidden_states, *states)
         return self._run(hidden_states, *states)
+
+    @property
+    def replay_batch(self) -> ReplayBatch | None:
+        """The calling microbatch's replay batch."""
+        return self._replay_batches.get(dbo_current_ubatch_id())
+
+    @replay_batch.setter
+    def replay_batch(self, batch: ReplayBatch | None) -> None:
+        self.set_replay_batch(batch, dbo_current_ubatch_id())
+
+    def set_replay_batch(self, batch: ReplayBatch | None, ubatch_idx: int = 0) -> None:
+        self._replay_batches[ubatch_idx] = batch
 
     def uses_replay_batch(self) -> bool:
         """Whether this forward uses the replay batch: in a PIECEWISE graph by its

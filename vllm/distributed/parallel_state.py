@@ -753,22 +753,21 @@ class GroupCoordinator:
     def _all_reduce_out_place(self, input_: torch.Tensor) -> torch.Tensor:
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
-        if self is not _TP:
-            return self.device_communicator.all_reduce(input_)
-        # all-reduce-overlap: each TP all-reduce is a hand-off and runs on the comm
-        # stream while the other microbatch computes. Under the vllm.all_reduce
-        # custom op, so compiled graphs reach it too; no-ops outside a microbatch.
-        from vllm.v1.worker.ubatching import (
-            dbo_switch_to_comm_sync,
-            dbo_yield_and_switch_from_comm_to_compute,
-        )
+        return self._on_dbo_comm_stream(self.device_communicator.all_reduce, input_)
 
-        # Launch before yielding: the comm stream then waits on a compute event
-        # recorded after every read of whichever freed block the output reuses.
-        dbo_switch_to_comm_sync("all-reduce-overlap")
-        out = self.device_communicator.all_reduce(input_)
-        dbo_yield_and_switch_from_comm_to_compute("all-reduce-overlap")
-        return out
+    def _on_dbo_comm_stream(
+        self, collective: Callable[..., torch.Tensor], *args: Any
+    ) -> torch.Tensor:
+        """Hand off TP collectives between microbatches in issue order."""
+        from vllm.v1.worker import ubatching
+
+        if self is not _TP or not ubatching.dbo_enabled("all-reduce-overlap"):
+            return collective(*args)
+        # Record the compute dependency and launch before the other batch runs.
+        ubatching.dbo_switch_to_comm_sync("all-reduce-overlap")
+        output = collective(*args)
+        ubatching.dbo_yield_and_switch_from_comm_to_compute("all-reduce-overlap")
+        return output
 
     def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
         world_size = self.world_size
@@ -789,7 +788,9 @@ class GroupCoordinator:
     def _all_gather_out_place(self, input_: torch.Tensor, dim: int) -> torch.Tensor:
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
-        return self.device_communicator.all_gather(input_, dim)
+        return self._on_dbo_comm_stream(
+            self.device_communicator.all_gather, input_, dim
+        )
 
     def all_gatherv(
         self,
@@ -840,7 +841,9 @@ class GroupCoordinator:
     def _reduce_scatter_out_place(self, input_: torch.Tensor, dim: int) -> torch.Tensor:
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
-        return self.device_communicator.reduce_scatter(input_, dim)
+        return self._on_dbo_comm_stream(
+            self.device_communicator.reduce_scatter, input_, dim
+        )
 
     def gather(
         self, input_: torch.Tensor, dst: int = 0, dim: int = -1

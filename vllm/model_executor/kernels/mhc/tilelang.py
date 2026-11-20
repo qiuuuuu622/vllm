@@ -287,8 +287,8 @@ def mhc_fused_post_pre_delayed_tilelang(
 
     Within the fused kernel's token range the post mapping is folded into the
     pre-norm GEMM, so the updated residual streams feed the projection from
-    registers instead of a second pass over global memory. Above it this runs
-    the same post kernel and split-k GEMM as the unfused pair.
+    registers instead of a second pass over global memory. Larger batches reuse
+    L2 across the post kernel, split-k projection and collapse in token chunks.
 
     Args:
         x: BF16 sublayer output of shape (tokens, hidden_size).
@@ -394,39 +394,6 @@ def mhc_fused_post_pre_delayed_tilelang(
         )
     else:
         residual_cur = torch.empty_like(residual)
-        _MHC_POST_TILELANG_KERNEL(
-            comb_res_mix,
-            residual,
-            post_layer_mix.view(num_tokens, hc_mult),
-            x,
-            residual_cur,
-            hc_mult,
-            hidden_size,
-        )
-        # The delayed epilogue is compiled per bucketed split count, so the
-        # projection has to use the same bucket rather than the raw estimate.
-        use_deep_gemm = is_deep_gemm_supported()
-        n_splits = (
-            compute_mhc_pre_num_splits(input_size, num_tokens) if use_deep_gemm else 1
-        )
-        mixes = torch.empty(
-            n_splits, num_tokens, mix_size, dtype=torch.float32, device=residual.device
-        )
-        sqrsum = torch.empty(
-            n_splits, num_tokens, dtype=torch.float32, device=residual.device
-        )
-        residual_cur_2d = residual_cur.view(num_tokens, input_size)
-        if use_deep_gemm:
-            tf32_hc_prenorm_gemm(residual_cur_2d, fn, mixes, sqrsum, n_splits)
-        else:
-            _HC_PRENORM_GEMM_TILELANG_KERNEL(
-                residual_cur_2d,
-                fn,
-                mixes,
-                sqrsum,
-                input_size,
-                1,
-            )
 
     outputs = (
         residual_cur,
@@ -439,38 +406,19 @@ def mhc_fused_post_pre_delayed_tilelang(
     if norm_weight is not None:
         assert norm_weight.shape == (hidden_size,)
         assert norm_weight.dtype == torch.bfloat16 and norm_weight.is_contiguous()
-        MHC_PRE_NORM_KERNEL(
-            mixes,
-            sqrsum,
-            hc_scale,
-            hc_base,
-            residual_cur,
-            post,
-            comb,
-            layer_input,
-            norm_weight,
-            pre_mix if pre_mix is not None else post,
-            next_pre_mix,
-            aux if capture_aux else layer_input,
-            hidden_size=hidden_size,
-            rms_eps=rms_eps,
-            hc_pre_eps=hc_pre_eps,
-            hc_sinkhorn_eps=hc_sinkhorn_eps,
-            hc_post_mult_value=hc_post_mult_value,
-            sinkhorn_repeat=sinkhorn_repeat,
-            norm_eps=norm_eps,
-            hc_mult=hc_mult,
-            use_pre_mix_in=pre_mix is not None,
-            save_pre_mix=True,
-            rms_numel=input_size,
-            write_aux=capture_aux,
-        )
-        return outputs
-    mhc_pre_big_fuse_tilelang(
-        mixes,
-        sqrsum,
-        hc_scale,
-        hc_base,
+    chunk = (
+        num_tokens
+        if fused_config is not None
+        else _l2_token_chunk(residual.device, input_size * residual.element_size())
+    )
+    if num_tokens <= 4 * chunk:
+        chunk = num_tokens
+    use_deep_gemm = is_deep_gemm_supported()
+    tensors = (
+        comb_res_mix,
+        residual,
+        post_layer_mix,
+        x,
         residual_cur,
         post,
         comb,
@@ -478,19 +426,108 @@ def mhc_fused_post_pre_delayed_tilelang(
         pre_mix if pre_mix is not None else post,
         next_pre_mix,
         aux if capture_aux else layer_input,
-        hidden_size,
-        rms_eps,
-        hc_pre_eps,
-        hc_sinkhorn_eps,
-        hc_post_mult_value,
-        sinkhorn_repeat,
-        mixes.shape[0],
-        hc_mult,
-        use_pre_mix_in=pre_mix is not None,
-        save_pre_mix=True,
-        rms_numel=input_size,
-        write_aux=capture_aux,
     )
+    for start in range(0, num_tokens, chunk):
+        end = min(start + chunk, num_tokens)
+        (
+            comb_res_part,
+            previous_part,
+            post_layer_part,
+            x_part,
+            residual_part,
+            post_part,
+            comb_part,
+            input_part,
+            mix_input,
+            next_pre_part,
+            aux_part,
+        ) = tensors if chunk >= num_tokens else tuple(t[start:end] for t in tensors)
+        if fused_config is None:
+            _MHC_POST_TILELANG_KERNEL(
+                comb_res_part,
+                previous_part,
+                post_layer_part.view(end - start, hc_mult),
+                x_part,
+                residual_part,
+                hc_mult,
+                hidden_size,
+            )
+            # Match the projection's split count to the delayed epilogue bucket.
+            n_splits = (
+                compute_mhc_pre_num_splits(input_size, end - start)
+                if use_deep_gemm
+                else 1
+            )
+            mixes = torch.empty(
+                n_splits,
+                end - start,
+                mix_size,
+                dtype=torch.float32,
+                device=residual.device,
+            )
+            sqrsum = torch.empty(
+                n_splits, end - start, dtype=torch.float32, device=residual.device
+            )
+            residual_part_2d = residual_part.view(end - start, input_size)
+            if use_deep_gemm:
+                tf32_hc_prenorm_gemm(residual_part_2d, fn, mixes, sqrsum, n_splits)
+            else:
+                _HC_PRENORM_GEMM_TILELANG_KERNEL(
+                    residual_part_2d, fn, mixes, sqrsum, input_size, 1
+                )
+        if norm_weight is not None:
+            MHC_PRE_NORM_KERNEL(
+                mixes,
+                sqrsum,
+                hc_scale,
+                hc_base,
+                residual_part,
+                post_part,
+                comb_part,
+                input_part,
+                norm_weight,
+                mix_input,
+                next_pre_part,
+                aux_part,
+                hidden_size=hidden_size,
+                rms_eps=rms_eps,
+                hc_pre_eps=hc_pre_eps,
+                hc_sinkhorn_eps=hc_sinkhorn_eps,
+                hc_post_mult_value=hc_post_mult_value,
+                sinkhorn_repeat=sinkhorn_repeat,
+                norm_eps=norm_eps,
+                hc_mult=hc_mult,
+                use_pre_mix_in=pre_mix is not None,
+                save_pre_mix=True,
+                rms_numel=input_size,
+                write_aux=capture_aux,
+            )
+        else:
+            mhc_pre_big_fuse_tilelang(
+                mixes,
+                sqrsum,
+                hc_scale,
+                hc_base,
+                residual_part,
+                post_part,
+                comb_part,
+                input_part,
+                mix_input,
+                next_pre_part,
+                aux_part,
+                hidden_size,
+                rms_eps,
+                hc_pre_eps,
+                hc_sinkhorn_eps,
+                hc_post_mult_value,
+                sinkhorn_repeat,
+                mixes.shape[0],
+                hc_mult,
+                use_pre_mix_in=pre_mix is not None,
+                save_pre_mix=True,
+                rms_numel=input_size,
+                write_aux=capture_aux,
+            )
     return outputs
 
 

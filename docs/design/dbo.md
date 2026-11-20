@@ -87,9 +87,15 @@ The `dbo_yield` method puts the current thread to sleep and wakes up the other U
 
 ## Schedules
 
-`--dbo-schedule` selects what the two microbatches overlap. Left unset, it is `all-reduce-overlap` with tensor parallelism on one DP rank and no expert parallelism, and `dispatch-combine-overlap` otherwise. Both run on the same runtime (`UBatchContext`, the token thresholds); they differ in where the microbatches hand off.
+`--dbo-schedule` selects what the two microbatches overlap. Left unset, it is `all-reduce-overlap` with tensor parallelism on one DP rank, and `dispatch-combine-overlap` otherwise. Both run on the same runtime (`UBatchContext`, the token thresholds); they differ in where the microbatches hand off.
 
 * `dispatch-combine-overlap` is the schedule above: the hand-offs are the all-to-all yield points inside the `FusedMoEModularKernel`, and one microbatch's dispatch / combine overlaps the other's compute.
-* `all-reduce-overlap` makes each TP all-reduce a hand-off, in `GroupCoordinator._all_reduce_out_place`: the all-reduce runs on the comm stream while the other microbatch computes. It needs tensor parallelism on one DP rank without expert parallelism.
+* `all-reduce-overlap` hands off at the TP all-reduce, all-gather, or reduce-scatter. The collective runs on the comm stream while the other microbatch computes, preserving collective issue order across both microbatches.
 
-Under `all-reduce-overlap` there is no DP handshake: the runner decides per step by the thresholds alone, and a split step runs eagerly. No all-to-all backend is needed, and multimodal models are supported, since the vision encoder runs outside the split.
+Under `all-reduce-overlap`, the runner decides locally per step using the thresholds and model eligibility, and a split step runs eagerly. Multimodal models are supported, since the vision encoder runs outside the split.
+
+For DeepSeek V4.1 on SM120/SM121, a single prefill request can be split when at least 8192 tokens are scheduled in the step. Prefix-cache hits count only the newly scheduled tokens toward this threshold. This path uses token IDs with one DP, PP, DCP, and PCP rank. Vision inputs retain token IDs for Engram history, and their prepared embeddings are sliced with the same token ranges. User-provided prompt embeddings retain the unsplit path.
+
+Large delayed mHC batches reuse L2 across post, projection, and collapse in token chunks. Smaller batches use one pass to amortize kernel launches. The split-K projection and epilogue share the chunk's split count.
+
+For eager CUDA workloads exhibiting launch-queue backpressure, `CUDA_SCALE_LAUNCH_QUEUES=4x` expands the driver's pending-work capacity. Evaluate request latency alongside the CUDA timeline; see [CUDA environment variables](https://docs.nvidia.com/cuda/archive/13.3.0/cuda-programming-guide/05-appendices/environment-variables.html).

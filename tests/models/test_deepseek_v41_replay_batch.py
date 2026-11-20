@@ -519,12 +519,7 @@ def test_zero_prefix_window_warms_gather_and_skips_pad(monkeypatch):
     cfg.parallel_config.prefill_context_parallel_size = 1
     cfg.compilation_config.fast_moe_cold_start = False
     cfg.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
-    layers = SimpleNamespace(
-        window=WINDOW,
-        replay_batch=None,
-        metadata_prefixes=set(),
-        first_swa_prefix="swa",
-    )
+    layers = DecoderReplayLayers(WINDOW, MagicMock(), MagicMock(), set(), "swa")
     model = SimpleNamespace(token_lookback_depth=0, decoder_replay_layers=layers)
     groups = SimpleNamespace(
         kv_cache_groups=[
@@ -558,7 +553,7 @@ def test_zero_prefix_window_warms_gather_and_skips_pad(monkeypatch):
     )
     assert state._replay[0] == 0
     assert calls == {"pad_warmup": 0, "gather_warmup": 1, "pad_launch": 0}
-    assert state._replay_start[:1].tolist() == [16]
+    assert state._replay_start[0][:1].tolist() == [16]
 
 
 def test_dp_ranks_pad_to_one_replay_graph(dp_state):

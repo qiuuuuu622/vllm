@@ -1564,10 +1564,12 @@ class VllmConfig:
             and model_config.architecture == "DeepseekV41ForCausalLM"
             and getattr(model_config.hf_text_config, "engram_layer_ids", None)
             and self.parallel_config.use_ubatching
+            and self.parallel_config.data_parallel_size > 1
         ):
+            # The single-DP-rank schedule carries the Engram lookback.
             raise ValueError(
-                "DeepSeek V4.1 Engram does not support DBO or microbatching. "
-                "Disable --enable-dbo and set --ubatch-size to 0."
+                "DeepSeek V4.1 Engram supports DBO on a single data parallel "
+                "rank only. Disable --enable-dbo and set --ubatch-size to 0."
             )
         if self.engram_config is None:
             if not model_has_engram_layers(model_config):

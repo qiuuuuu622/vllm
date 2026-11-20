@@ -63,6 +63,10 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.cpu_resource_utils import get_available_memory
 from vllm.utils.platform_utils import is_uva_available
 from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
+from vllm.v1.worker.ubatching import (
+    dbo_current_ubatch_id,
+    dbo_current_ubatch_token_offset,
+)
 
 logger = init_logger(__name__)
 
@@ -1675,7 +1679,8 @@ class Engram(nn.Module):
     """
 
     _prefetch_stream: torch.cuda.Stream | None = None
-    _prefetch_done: torch.cuda.Event | None = None
+    # Per microbatch, from its first lookup on.
+    _prefetch_done: dict[int, torch.cuda.Event] | None = None
     _batch: EngramBatch | None = None
     # A model's own TP all-gather of a 2-D tensor's last dimension for the
     # TP-sharded heads and wkv output (set_column_gather); None uses the TP
@@ -1726,17 +1731,17 @@ class Engram(nn.Module):
     def _create_wkv(
         self, input_size: int, quant_config: QuantizationConfig | None, prefix: str
     ) -> ColumnParallelLinear:
-        # Without sequence parallelism every TP rank holds every token, so
-        # shard the output columns instead of replicating the projection.
+        # Each rank consumes the full key/value vector. Replicate this small
+        # projection to avoid gathering its much larger token activations.
         return ColumnParallelLinear(
             input_size,
             self.dim * (self.hc_mult + 1),
             bias=False,
-            gather_output=True,
+            gather_output=False,
             quant_config=quant_config,
             return_bias=False,
             prefix=prefix,
-            disable_tp=self.use_sequence_parallel,
+            disable_tp=True,
         )
 
     def _create_embedding(
@@ -1756,6 +1761,7 @@ class Engram(nn.Module):
 
     def _init_staging(self, max_tokens: int, head_dim: int) -> None:
         # Persistent storage keeps lookup addresses stable across graph replays.
+        # A microbatch stages its tokens at their rows of the step's batch.
         self.staged_rows = torch.empty(
             max_tokens * self.embed_tokens.dp_size,
             self.embed_tokens.part_n_hash_cols,
@@ -1767,12 +1773,13 @@ class Engram(nn.Module):
             return
         if self._prefetch_stream is None:
             self._prefetch_stream = torch.cuda.Stream(device=self.staged_rows.device)
-        self._prefetch_done = torch.cuda.Event()
+        self._prefetch_done = {}
 
     def prepare_embeddings(self, hash_ids: torch.Tensor) -> None:
         """Look up, or prefetch from host memory, rows before the decoder layers
         consume them; DP-sharded tables take the group's gathered hash IDs."""
-        rows = self.staged_rows[: hash_ids.shape[0]]
+        start = dbo_current_ubatch_token_offset()
+        rows = self.staged_rows[start : start + hash_ids.shape[0]]
         assert rows.shape[0] == hash_ids.shape[0], "engram staging buffer too small"
         if self._prefetch_stream is None:
             self.embed_tokens.lookup(hash_ids, rows)
@@ -1800,8 +1807,16 @@ class Engram(nn.Module):
             hash_ids.record_stream(stream)
             with torch.cuda.stream(stream):
                 self.embed_tokens.lookup(hash_ids, rows, background=True)
+        self.prefetch_event().record(stream)
+
+    def prefetch_event(self) -> torch.cuda.Event:
+        """The event of the calling microbatch's host lookup."""
         assert self._prefetch_done is not None
-        self._prefetch_done.record(stream)
+        ubatch = dbo_current_ubatch_id()
+        event = self._prefetch_done.get(ubatch)
+        if event is None:
+            event = self._prefetch_done[ubatch] = torch.cuda.Event()
+        return event
 
     @eager_break_during_capture
     def _finish_prefetch(self, event: torch.cuda.Event) -> None:
@@ -1810,12 +1825,13 @@ class Engram(nn.Module):
 
     def _ready_rows(self, num_tokens: int) -> torch.Tensor:
         if self._prefetch_done is not None:
-            self._finish_prefetch(self._prefetch_done)
+            self._finish_prefetch(self.prefetch_event())
+        start = dbo_current_ubatch_token_offset()
         if self.embed_tokens.dp_size > 1:
             slot = engram_gathered_num_tokens()
-            staged = self.staged_rows[: slot * self.embed_tokens.dp_size]
+            staged = self.staged_rows[start : start + slot * self.embed_tokens.dp_size]
             return _gather_engram_rows(staged, num_tokens)
-        return self.staged_rows[:num_tokens]
+        return self.staged_rows[start : start + num_tokens]
 
     def set_column_gather(self, gather: Callable[[torch.Tensor], torch.Tensor]) -> None:
         """All-gather the TP-sharded heads and wkv output with `gather` (a

@@ -1052,8 +1052,7 @@ def test_engram_shared_prefetch_stream_waits_per_layer(monkeypatch):
         patch.setattr(torch.cuda.Stream, "wait_event", record_wait_event)
         rows = modules[0].embed(hashes[:, 0])
 
-    assert modules[0]._prefetch_done is not None
-    assert waits == [(torch.cuda.current_stream(), modules[0]._prefetch_done)]
+    assert waits == [(torch.cuda.current_stream(), modules[0].prefetch_event())]
     torch.cuda.current_stream().synchronize()
     layer = modules[0].embed_tokens
     expected = _reference_lookup(
@@ -1282,7 +1281,7 @@ def test_engram_prefetch_detects_missing_dependency(monkeypatch, missing_depende
             hash_ids.record_stream(stream)
         with torch.cuda.stream(stream):
             self.embed_tokens.lookup(hash_ids, rows, background=True)
-            self._prefetch_done.record(stream)
+            self.prefetch_event().record(stream)
 
     def finish(self, event):
         pass
@@ -1326,7 +1325,7 @@ def _run_engram_prepared_rows(
     torch.nn.Module.__init__(engram)
     engram.embed_tokens = layer
     engram._prefetch_stream = torch.cuda.Stream() if cpu_offload else None
-    engram._prefetch_done = torch.cuda.Event() if cpu_offload else None
+    engram._prefetch_done = {} if cpu_offload else None
     # Exercise the production eager boundaries even when the test process
     # imported Engram before breakable graphs were enabled.
     if capture == "breakable":

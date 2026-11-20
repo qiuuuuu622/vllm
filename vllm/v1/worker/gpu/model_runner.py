@@ -1941,6 +1941,37 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # cross-attention cache with dynamic encoder outputs.
             skip_compiled = True
 
+        split_point = None
+        if (
+            self.dp_size == 1
+            and self.ubatch_runner is not None
+            and batch_req_state is not None
+            and self.pcp_manager is None
+        ):
+            splittable = splittable_prefills(
+                batch_req_state.is_prefilling_np,
+                batch_req_state.prefill_runs_as_decode_np,
+            )
+            min_tokens = self.model_state.single_request_dbo_min_tokens
+            if min_tokens is None:
+                alignment = self.ubatch_runner.recurrent_alignment
+            else:
+                split_single_request = (
+                    num_reqs == 1
+                    and num_toks >= min_tokens
+                    and splittable[0]
+                    and not self.use_dcp
+                    and not self.use_pp
+                    and not self.model_config.enable_prompt_embeds
+                    and current_platform.is_device_capability_family(120)
+                )
+                alignment = 1 if split_single_request else None
+            split_point = recurrent_split_point(
+                batch_req_state.num_scheduled_tokens,
+                batch_req_state.num_computed_prefill_tokens_np,
+                splittable,
+                alignment,
+            )
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
             num_reqs,
@@ -1955,23 +1986,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             allow_ubatching=(
                 self.ubatch_runner is not None
                 and not skip_attn_for_dummy_run
-                # A single DP rank splits where recurrent state can pass.
-                and (
-                    self.dp_size > 1
-                    or (
-                        batch_req_state is not None
-                        and recurrent_split_point(
-                            batch_req_state.num_scheduled_tokens,
-                            batch_req_state.num_computed_prefill_tokens_np,
-                            splittable_prefills(
-                                batch_req_state.is_prefilling_np,
-                                batch_req_state.prefill_runs_as_decode_np,
-                            ),
-                            self.ubatch_runner.recurrent_alignment,
-                        )
-                        is not None
-                    )
-                )
+                and (self.dp_size > 1 or split_point is not None)
             ),
             uniform_decode=uniform_tok_count == self.decode_query_len,
             allow_skip_drafts=scheduler_output.skip_drafts,
@@ -2089,6 +2104,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 batch_desc,
                 dp_sync_state,
                 for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
+                split_point=split_point,
             )
         elif not (dummy_run and skip_attn_for_dummy_run):
             assert slot_mappings is not None

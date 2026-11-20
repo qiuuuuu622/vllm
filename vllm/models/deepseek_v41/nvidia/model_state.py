@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
@@ -34,6 +34,7 @@ from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.gpu.states import RequestState
+from vllm.v1.worker.ubatch_utils import get_num_ubatches
 from vllm.v1.worker.utils import AttentionGroup
 
 
@@ -152,6 +153,38 @@ def _gather_replay_batch_kernel(
             )
 
 
+@dataclass
+class _ReplayBatchBuffers:
+    """A microbatch's replay batch inputs: its rows of the batch, query offsets,
+    positions, MoE padding mask, slot mappings (sized with the KV cache groups
+    on first use) and the position from which each request holds replay-layer
+    window KV, plus the host-staged rows trimmed before each request boundary
+    and KV floors."""
+
+    rows: torch.Tensor
+    query_start_loc: torch.Tensor
+    positions: torch.Tensor
+    is_padding: torch.Tensor
+    kv_start: torch.Tensor
+    dropped_before: UvaBufferPool
+    kv_floor: UvaBufferPool
+    slot_mappings: torch.Tensor | None = None
+
+    @classmethod
+    def allocate(
+        cls, max_reqs: int, max_tokens: int, device: torch.device
+    ) -> "_ReplayBatchBuffers":
+        return cls(
+            rows=torch.zeros(max_tokens, dtype=torch.int64, device=device),
+            query_start_loc=torch.zeros(max_reqs + 1, dtype=torch.int32, device=device),
+            positions=torch.zeros(max_tokens, dtype=torch.int64, device=device),
+            is_padding=torch.ones(max_tokens, dtype=torch.bool, device=device),
+            kv_start=torch.zeros(max_reqs, dtype=torch.int32, device=device),
+            dropped_before=UvaBufferPool(max_reqs + 1, torch.int32),
+            kv_floor=UvaBufferPool(max_reqs, torch.int32),
+        )
+
+
 class ReplayAttnMetadata(ModelSpecificAttnMetadata):
     """Hands the batch's replay starts to the sliding-window builders."""
 
@@ -228,8 +261,13 @@ class DeepseekV41ModelState(DefaultModelState):
     (`model.decoder_replay_layers`) it also prepares the replay layers'
     batch in eager steps: each prefill's last `window` rows (one row for a
     chunk far from its prompt's end) as a sub-batch with metadata and a forward
-    context of its own, like a microbatch.
+    context of its own, like a microbatch. Under dual batch overlap every
+    microbatch has its own replay starts and replay batch.
     """
+
+    request_inputs = ("lookback_token_ids",)
+    request_history_inputs = request_inputs
+    single_request_dbo_min_tokens = 8192
 
     def __init__(
         self,
@@ -249,12 +287,17 @@ class DeepseekV41ModelState(DefaultModelState):
                 (max_local_reqs, depth), -1, dtype=torch.int32, device=device
             )
 
+        num_ubatches = get_num_ubatches(vllm_config.parallel_config)
         # Per request state index; batches gather from it (see prepare_attn).
         self._replay_start_np = np.zeros(self.max_num_reqs, dtype=np.int32)
-        self._replay_start = torch.zeros(
-            max_local_reqs, dtype=torch.int32, device=device
-        )
-        self._replay_start_staging = UvaBufferPool(max_local_reqs, torch.int32)
+        # The step's replay starts, per microbatch.
+        self._replay_start = [
+            torch.zeros(max_local_reqs, dtype=torch.int32, device=device)
+            for _ in range(num_ubatches)
+        ]
+        self._replay_start_staging = [
+            UvaBufferPool(max_local_reqs, torch.int32) for _ in range(num_ubatches)
+        ]
         # The replay window and the indices of the prefix-cacheable groups, from
         # the KV cache config on first use; None until then.
         self._replay: tuple[int, torch.Tensor] | None = None
@@ -270,29 +313,14 @@ class DeepseekV41ModelState(DefaultModelState):
                 )
             # Requests whose every prompt row is read (prompt logprobs) never trim.
             self._keeps_rows_np = np.zeros(self.max_num_reqs, dtype=np.bool_)
-            self._dropped_before = UvaBufferPool(max_local_reqs + 1, torch.int32)
-            self._kv_floor = UvaBufferPool(max_local_reqs, torch.int32)
-            # The replay batch's inputs: its rows of the batch, query offsets,
-            # positions, MoE padding mask, slot mappings (sized with the KV cache
-            # groups on first use) and the position from which each request holds
-            # replay-layer window KV.
-            self._kept_rows = torch.zeros(
-                self.max_num_tokens, dtype=torch.int64, device=device
-            )
-            self._kept_query_start_loc = torch.zeros(
-                max_local_reqs + 1, dtype=torch.int32, device=device
-            )
-            self._kept_positions = torch.zeros(
-                self.max_num_tokens, dtype=torch.int64, device=device
-            )
-            self._kept_is_padding = torch.ones(
-                self.max_num_tokens, dtype=torch.bool, device=device
-            )
-            self._kept_slot_mappings: torch.Tensor | None = None
-            self._kept_kv_start = torch.zeros(
-                max_local_reqs, dtype=torch.int32, device=device
-            )
-            # The replay layers' and the first one's SWA attention groups.
+            self._replay_batch_buffers = [
+                _ReplayBatchBuffers.allocate(
+                    max_local_reqs, self.max_num_tokens, device
+                )
+                for _ in range(num_ubatches)
+            ]
+            # The replay layers' and the first one's SWA attention groups, with a
+            # metadata builder per microbatch.
             self._replay_attn_groups: (
                 tuple[list[list[AttentionGroup]], list[list[AttentionGroup]]] | None
             ) = None
@@ -308,6 +336,9 @@ class DeepseekV41ModelState(DefaultModelState):
             # The graphs' fixed inputs hold no LoRA mapping and no None input ids.
             and vllm_config.lora_config is None
             and not vllm_config.model_config.enable_prompt_embeds
+            # The graphs read one microbatch's inputs, and microbatches hand off
+            # inside the replay layers.
+            and not vllm_config.parallel_config.use_ubatching
         ):
             threshold = compilation_config.decoder_replay_trim_threshold
             if threshold <= layers.window:
@@ -397,12 +428,13 @@ class DeepseekV41ModelState(DefaultModelState):
                 ),
             )
             if self.decoder_replay_layers is not None:
-                self._kept_slot_mappings = torch.zeros(
-                    len(groups),
-                    self.max_num_tokens,
-                    dtype=torch.int64,
-                    device=self.device,
-                )
+                for buffers in self._replay_batch_buffers:
+                    buffers.slot_mappings = torch.zeros(
+                        len(groups),
+                        self.max_num_tokens,
+                        dtype=torch.int64,
+                        device=self.device,
+                    )
             self._warm_up_replay_kernels(input_batch, slot_mappings)
         if self.decoder_replay_layers is not None and self._replay_attn_groups is None:
             # Builder init uploads to the device: build on the first (warmup) batch.
@@ -418,7 +450,9 @@ class DeepseekV41ModelState(DefaultModelState):
                 self._replay_start_np[input_batch.idx_mapping_np[:num_reqs]],
                 0,
             ).astype(np.int32)
-            replay_start = self._upload_replay_start(replay_start_np, num_reqs)
+            replay_start = self._upload_replay_start(
+                replay_start_np, num_reqs, ubatch_idx
+            )
             local_slot_mappings = slot_mappings
             if window and self.pcp_size > 1:
                 local_slot_mappings = slot_mappings.chunk(self.pcp_size, dim=1)[
@@ -468,13 +502,16 @@ class DeepseekV41ModelState(DefaultModelState):
                 attn_groups,
                 kv_cache_config,
                 replay_start,
+                ubatch_idx=ubatch_idx,
             )
         return attn_metadata
 
-    def _upload_replay_start(self, values: np.ndarray, num_reqs: int) -> torch.Tensor:
+    def _upload_replay_start(
+        self, values: np.ndarray, num_reqs: int, ubatch_idx: int = 0
+    ) -> torch.Tensor:
         """Copy the batch's replay starts to their device buffer."""
-        return self._replay_start_staging.copy_to_gpu(
-            values, out=self._replay_start[:num_reqs]
+        return self._replay_start_staging[ubatch_idx].copy_to_gpu(
+            values, out=self._replay_start[ubatch_idx][:num_reqs]
         )
 
     def _build_attn_metadata(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
@@ -496,7 +533,7 @@ class DeepseekV41ModelState(DefaultModelState):
                 cacheable_groups,
                 input_batch.query_start_loc,
                 input_batch.positions,
-                self._replay_start,
+                self._replay_start[0],
                 window,
                 PAD_SLOT_ID,
                 NUM_GROUPS=cacheable_groups.numel(),
@@ -505,21 +542,22 @@ class DeepseekV41ModelState(DefaultModelState):
             )
         if self.decoder_replay_layers is None:
             return
-        assert self._kept_slot_mappings is not None
+        buffers = self._replay_batch_buffers[0]
+        assert buffers.slot_mappings is not None
         _gather_replay_batch_kernel.warmup(
             input_batch.query_start_loc,
-            self._dropped_before.copy_to_uva(np.zeros(1, dtype=np.int32)),
-            self._kv_floor.copy_to_uva(np.zeros(1, dtype=np.int32)),
-            self._replay_start,
+            buffers.dropped_before.copy_to_uva(np.zeros(1, dtype=np.int32)),
+            buffers.kv_floor.copy_to_uva(np.zeros(1, dtype=np.int32)),
+            self._replay_start[0],
             input_batch.positions,
             slot_mappings,
             slot_mappings.stride(0),
-            self._kept_rows,
-            self._kept_query_start_loc,
-            self._kept_positions,
-            self._kept_slot_mappings,
-            self._kept_slot_mappings.stride(0),
-            self._kept_kv_start,
+            buffers.rows,
+            buffers.query_start_loc,
+            buffers.positions,
+            buffers.slot_mappings,
+            buffers.slot_mappings.stride(0),
+            buffers.kv_start,
             NUM_GROUPS=slot_mappings.shape[0],
             BLOCK=1024,
             grid=(1,),
@@ -535,14 +573,16 @@ class DeepseekV41ModelState(DefaultModelState):
         kv_cache_config: KVCacheConfig,
         replay_start: torch.Tensor,
         capture_desc: BatchExecutionDescriptor | None = None,
+        ubatch_idx: int = 0,
     ) -> None:
-        """Set the replay layers' batch for this forward, or none. Eager steps trim;
-        captures and PIECEWISE graphs at the trim threshold or above break out to a
-        replay batch, trimmed or not; FULL and smaller PIECEWISE graphs keep the
-        whole batch. Under DP every rank replays if any does."""
+        """Set the replay layers' batch for this forward (microbatch), or none.
+        Eager steps trim; captures and PIECEWISE graphs at the trim threshold or
+        above break out to a replay batch, trimmed or not; FULL and smaller
+        PIECEWISE graphs keep the whole batch. Under DP every rank replays if any
+        does."""
         layers = self.decoder_replay_layers
         assert layers is not None
-        layers.replay_batch = None
+        layers.set_replay_batch(None, ubatch_idx)
         force_replay_batch = capture_desc is not None or (
             cudagraph_mode == CUDAGraphMode.PIECEWISE
             and layers.graph_uses_replay_batch(input_batch.num_tokens_after_padding)
@@ -634,6 +674,7 @@ class DeepseekV41ModelState(DefaultModelState):
             dp_metadata = DPMetadata.make(
                 self.vllm_config.parallel_config, num_padded, dp_tokens
             )
+        buffers = self._replay_batch_buffers[ubatch_idx]
         kept_batch, kept_slot_mappings = self._kept_input_batch(
             input_batch,
             slot_mappings,
@@ -641,6 +682,7 @@ class DeepseekV41ModelState(DefaultModelState):
             kept_lens,
             kv_floor.astype(np.int32),
             num_padded,
+            buffers,
         )
         assert self._replay_attn_groups is not None
         replay_groups, first_swa_groups = self._replay_attn_groups
@@ -651,8 +693,9 @@ class DeepseekV41ModelState(DefaultModelState):
             kept_slot_mappings,
             replay_groups,
             kv_cache_config,
+            ubatch_idx=ubatch_idx,
             model_specific_attn_metadata=ReplayAttnMetadata(
-                self._kept_kv_start[:num_reqs]
+                buffers.kv_start[:num_reqs]
             ),
         )
         # The first replay layer wrote every row's window KV: its window starts
@@ -665,6 +708,7 @@ class DeepseekV41ModelState(DefaultModelState):
             kept_slot_mappings,
             first_swa_groups,
             kv_cache_config,
+            ubatch_idx=ubatch_idx,
             model_specific_attn_metadata=ReplayAttnMetadata(replay_start),
         )[first_swa]
         if self.pcp_size > 1:
@@ -673,11 +717,11 @@ class DeepseekV41ModelState(DefaultModelState):
             # Dummy batches and graph-padding rows are padding, as in the outer
             # batch. Filled in place: replay graphs read the captured buffer.
             num_real = 0 if is_dummy else num_tokens
-            is_padding = self._kept_is_padding[:num_padded]
+            is_padding = buffers.is_padding[:num_padded]
             is_padding[:num_real].fill_(False)
             is_padding[num_real:].fill_(True)
-        layers.replay_batch = ReplayBatch(
-            self._kept_rows[:num_tokens],
+        replay_batch = ReplayBatch(
+            buffers.rows[:num_tokens],
             create_forward_context(
                 attn_metadata,
                 self.vllm_config,
@@ -692,6 +736,7 @@ class DeepseekV41ModelState(DefaultModelState):
             run_graph,
             num_padded if self.pcp_size > 1 else None,
         )
+        layers.set_replay_batch(replay_batch, ubatch_idx)
 
     def capture_inner_cudagraphs(
         self,
@@ -712,7 +757,7 @@ class DeepseekV41ModelState(DefaultModelState):
                 block_tables.get_dummy_slot_mappings(desc.num_tokens),
                 attn_groups,
                 kv_cache_config,
-                self._replay_start[:num_reqs].zero_(),
+                self._replay_start[0][:num_reqs].zero_(),
                 capture_desc=desc,
             )
 
@@ -730,6 +775,7 @@ class DeepseekV41ModelState(DefaultModelState):
         kept_lens: np.ndarray,
         kv_floor: np.ndarray,
         num_padded: int,
+        buffers: _ReplayBatchBuffers,
     ) -> tuple[InputBatch, torch.Tensor]:
         """Build the sub-`InputBatch` of each request's last `kept_lens`
         rows, and its slot mappings.
@@ -743,30 +789,30 @@ class DeepseekV41ModelState(DefaultModelState):
         num_tokens = int(kept_lens.sum())
         kept_query_start_loc_np = np.zeros(num_reqs + 1, dtype=np.int32)
         np.cumsum(kept_lens, out=kept_query_start_loc_np[1:])
-        dropped_before = self._dropped_before.copy_to_uva(
+        dropped_before = buffers.dropped_before.copy_to_uva(
             input_batch.query_start_loc_np[: num_reqs + 1] - kept_query_start_loc_np
         )
-        assert self._kept_slot_mappings is not None
+        assert buffers.slot_mappings is not None
         if self.pcp_size > 1:
             slot_mappings = slot_mappings.chunk(self.pcp_size, dim=1)[
                 get_pcp_group().rank_in_group
             ]
-        kept_slot_mappings = self._kept_slot_mappings[:, :num_padded]
+        kept_slot_mappings = buffers.slot_mappings[:, :num_padded]
         kept_slot_mappings[:, num_tokens:].fill_(PAD_SLOT_ID)
         _gather_replay_batch_kernel[(num_reqs,)](
             input_batch.query_start_loc,
             dropped_before,
-            self._kv_floor.copy_to_uva(kv_floor),
+            buffers.kv_floor.copy_to_uva(kv_floor),
             replay_start,
             input_batch.positions,
             slot_mappings,
             slot_mappings.stride(0),
-            self._kept_rows,
-            self._kept_query_start_loc,
-            self._kept_positions,
+            buffers.rows,
+            buffers.query_start_loc,
+            buffers.positions,
             kept_slot_mappings,
             kept_slot_mappings.stride(0),
-            self._kept_kv_start,
+            buffers.kv_start,
             NUM_GROUPS=slot_mappings.shape[0],
             BLOCK=1024,
         )
@@ -775,7 +821,7 @@ class DeepseekV41ModelState(DefaultModelState):
         max_query_len = max(int(kept_lens.max()), input_batch.max_query_len or 0)
         is_padding = input_batch.is_padding
         if self.pcp_size > 1:
-            self._kept_positions[num_tokens:num_padded].zero_()
+            buffers.positions[num_tokens:num_padded].zero_()
             is_padding = torch.arange(num_padded, device=self.device) >= num_tokens
             kept_slot_mappings = get_pcp_group().all_gather(
                 kept_slot_mappings.contiguous(), dim=1
@@ -788,10 +834,10 @@ class DeepseekV41ModelState(DefaultModelState):
             input_batch,
             num_tokens=num_tokens,
             num_tokens_after_padding=num_padded,
-            query_start_loc=self._kept_query_start_loc[: num_reqs + 1],
+            query_start_loc=buffers.query_start_loc[: num_reqs + 1],
             query_start_loc_np=kept_query_start_loc_np,
             max_query_len=max_query_len,
-            positions=self._kept_positions[:num_padded],
+            positions=buffers.positions[:num_padded],
             is_padding=is_padding,
             fast_prefill=None,
         )
@@ -847,6 +893,9 @@ class DeepseekV41ModelState(DefaultModelState):
                     self.vllm_config,
                     self.device,
                     group.kernel_block_size,
+                    num_metadata_builders=get_num_ubatches(
+                        self.vllm_config.parallel_config
+                    ),
                     kv_cache_group=kv_cache_group,
                 )
                 copies.append(copy)
