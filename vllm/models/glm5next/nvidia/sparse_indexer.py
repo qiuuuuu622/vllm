@@ -64,6 +64,11 @@ from vllm.v1.attention.backends.mla.indexer import (
     dense_logits_rows,
 )
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
+from vllm.v1.worker.ubatching import (
+    dbo_handoff_slot,
+    dbo_token_rows,
+    dbo_yield_count,
+)
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if current_platform.is_cuda_alike():
@@ -459,13 +464,19 @@ def sparse_attn_indexer_kpool(
             values_spec,
             scales_spec,
         )
+        # A chunk continuing a request reuses the K its first chunk gathered,
+        # unless this microbatch yielded since (a DBO hand-off at the DCP
+        # merge): the other microbatch gathers into the same workspace.
+        k_gathered_at = None
         for chunk in prefill_metadata.chunks if not short_prefill else ():
             # Under DCP this rank only gathers the pools it owns.
             assert chunk.local_cu_seq_lens is not None
             k_quant = k_quant_full[: chunk.max_local_total_seq_lens]
             k_scale = k_scale_full[: chunk.max_local_total_seq_lens]
 
-            if not chunk.skip_kv_gather and chunk.local_total_seq_lens > 0:
+            if chunk.local_total_seq_lens > 0 and (
+                not chunk.skip_kv_gather or k_gathered_at != dbo_yield_count()
+            ):
                 ops.cp_gather_indexer_k_quant_cache(
                     kv_cache,
                     k_quant,
@@ -473,6 +484,7 @@ def sparse_attn_indexer_kpool(
                     chunk.block_table,
                     chunk.local_cu_seq_lens,
                 )
+                k_gathered_at = dbo_yield_count()
 
             row_start, row_end = chunk.token_start, chunk.token_end
             cu_seqlen_ks, cu_seqlen_ke = chunk.cu_seqlen_ks, chunk.cu_seqlen_ke
@@ -1028,32 +1040,33 @@ class SparseAttnIndexerKpool(CustomOp):
             q_values, q_scale = q_quant
         else:
             q_values, q_scale = q_quant, None
-        return sparse_attn_indexer_kpool(
-            hidden_states,
-            self.k_cache.prefix,
-            self.k_cache.kv_cache,
-            q_values,
-            q_scale,
-            k,
-            weights,
-            self.quant_block_size,
-            self.scale_fmt,
-            self.topk_tokens,
-            self.head_dim,
-            self.max_pool_len,
-            self.max_total_seq_len,
-            self.topk_indices_buffer,
-            self.skip_k_cache_insert,
-            self.use_fp4_cache,
-            gate_score,
-            compress_ape,
-            index_kpool,
-            positions,
-            self.tail_cache.kv_cache if self.tail_cache is not None else None,
-            self.tail_cache.prefix if self.tail_cache is not None else None,
-            self.topk_backend,
-            self.dcp_rank,
-            self.dcp_world_size,
-            self.cp_kv_cache_interleave_size,
-            self.logits_dtype,
-        )
+        with dbo_handoff_slot(self.dcp_world_size > 1):
+            return sparse_attn_indexer_kpool(
+                hidden_states,
+                self.k_cache.prefix,
+                self.k_cache.kv_cache,
+                q_values,
+                q_scale,
+                k,
+                weights,
+                self.quant_block_size,
+                self.scale_fmt,
+                self.topk_tokens,
+                self.head_dim,
+                self.max_pool_len,
+                self.max_total_seq_len,
+                dbo_token_rows(self.topk_indices_buffer),
+                self.skip_k_cache_insert,
+                self.use_fp4_cache,
+                gate_score,
+                compress_ape,
+                index_kpool,
+                positions,
+                self.tail_cache.kv_cache if self.tail_cache is not None else None,
+                self.tail_cache.prefix if self.tail_cache is not None else None,
+                self.topk_backend,
+                self.dcp_rank,
+                self.dcp_world_size,
+                self.cp_kv_cache_interleave_size,
+                self.logits_dtype,
+            )

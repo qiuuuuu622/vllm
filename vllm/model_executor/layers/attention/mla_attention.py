@@ -329,6 +329,7 @@ from vllm.v1.kv_cache_interface import (
     get_kv_quant_mode,
     is_quantized_kv_cache,
 )
+from vllm.v1.worker.ubatching import dbo_handoff_slot
 
 if TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.index_group import (
@@ -441,6 +442,23 @@ def split_kv_b_proj(
     ), f"kv_b_proj weight {tuple(weight.shape)} vs {kv_lora_rank=} {num_heads=}"
     weight = weight.view(kv_lora_rank, num_heads, qk_nope_head_dim + v_head_dim)
     return weight.split([qk_nope_head_dim, v_head_dim], dim=-1)
+
+
+def _dcp_gather_handoff_slot(forward_impl):
+    """Under DBO a microbatch that attends without the DCP context gather (an
+    MHA prefill, a context past the gather workspace) still takes the gather's
+    hand-off."""
+
+    @functools.wraps(forward_impl)
+    def wrapper(self, *args, **kwargs):
+        with dbo_handoff_slot(
+            self.impl.dcp_world_size > 1
+            and not self.use_pcp
+            and hasattr(self.impl, "forward_mqa_dcp_gathered")
+        ):
+            return forward_impl(self, *args, **kwargs)
+
+    return wrapper
 
 
 class MLAAttention(nn.Module, AttentionLayerBase):
@@ -1058,6 +1076,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             )
             return output
 
+    @_dcp_gather_handoff_slot
     def forward_impl(
         self,
         q: torch.Tensor,
