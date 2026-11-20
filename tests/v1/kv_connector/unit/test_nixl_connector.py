@@ -5300,10 +5300,11 @@ def test_pp_rejects_receiving_roles(
     "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
     FakeNixlWrapper,
 )
-def test_pp_rejects_mamba_with_shared_error(
+def test_pp_producers_accept_mamba(
     default_vllm_config, dist_init, connector_cls, monkeypatch
 ):
-    """Both transfer modes explain the shared Mamba PP restriction."""
+    """Both transfer modes serve Mamba/SSM states from pipeline-parallel
+    producers."""
     monkeypatch.setenv("VLLM_SSM_CONV_STATE_LAYOUT", "DS")
     block_size = maybe_update_block_size(16)
     config = create_vllm_config(kv_role="kv_producer", block_size=block_size)
@@ -5326,12 +5327,7 @@ def test_pp_rejects_mamba_with_shared_error(
         ],
     )
 
-    with pytest.raises(NotImplementedError, match="NIXL connectors.*Mamba/SSM"):
-        connector_cls(
-            config,
-            KVConnectorRole.WORKER,
-            cache,
-        )
+    connector_cls(config, KVConnectorRole.WORKER, cache)
 
 
 class _BackendRecordingNixlWrapper(FakeNixlWrapper):

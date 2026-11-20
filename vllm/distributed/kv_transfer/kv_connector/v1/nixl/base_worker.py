@@ -183,6 +183,17 @@ class _RemoteStage:
     xfer_side_handles: dict[int, int] = field(default_factory=dict)
 
 
+def _spans_block_rows(
+    layout: str, block_lens: Sequence[int], block_strides: Sequence[int] | None
+) -> bool:
+    """Whether a block-outermost KV cache registers regions over whole block
+    rows (every layer's page) rather than one layer's page each."""
+    strides = block_strides or block_lens
+    return KVCacheLayout[layout].is_block_outermost and any(
+        length >= stride for length, stride in zip(block_lens, strides)
+    )
+
+
 class NixlBaseConnectorWorker:
     """Base implementation of Worker side methods shared by pull and push."""
 
@@ -1033,27 +1044,20 @@ class NixlBaseConnectorWorker:
 
         # PP>1: this worker holds a contiguous layer slice. Push transfers it
         # into the PP=1 remote's regions that hold its layers; a PP=1 puller
-        # reads each stage's regions into the local ones holding its layers.
+        # reads each stage's regions, SSM states included, into the local ones
+        # holding its layers.
         self.pp_size = vllm_config.parallel_config.pipeline_parallel_size
-        if self.pp_size > 1:
-            if (
-                self._is_hma_required
-                and not self._supports_pp_hma
-                and (vllm_config.model_config.use_mla or self._is_csa_linear)
-            ):
-                raise NotImplementedError(
-                    "NixlConnector (pull) supports pipeline_parallel_size > 1 with "
-                    "hybrid KV cache layouts (HMA) only for attention KV without "
-                    "MLA or CSA-linear caches; use NixlPushConnector for those."
-                )
-            # Mamba/SSM hybrid PP stages: push only (each stage writes the
-            # states of its own layers into the PP=1 consumer's regions).
-            if self._has_mamba and self._TRANSFER_MODE != "push":
-                raise NotImplementedError(
-                    "NIXL supports pipeline_parallel_size > 1 with Mamba/SSM "
-                    "hybrid KV cache layouts only in push mode "
-                    "(NixlPushConnector)."
-                )
+        if (
+            self.pp_size > 1
+            and self._is_hma_required
+            and not self._supports_pp_hma
+            and self._is_csa_linear
+        ):
+            raise NotImplementedError(
+                "NixlConnector (pull) supports pipeline_parallel_size > 1 with "
+                "hybrid KV cache layouts (HMA) except CSA-linear caches; use "
+                "NixlPushConnector for those."
+            )
         # Keep heartbeat handshakes to a PP-sharded producer notif-only.
         self._hb_handshake_notif_only = False
         # Pipeline stages of each remote engine, as its metadata advertises.
@@ -1189,16 +1193,6 @@ class NixlBaseConnectorWorker:
         # Block-outermost layouts (BLHNC/BHLNC) pack every layer's page into one
         # block row of a shared allocation.
         self._has_packed_cache = KVCacheLayout[self.kv_cache_layout].is_block_outermost
-        if (
-            self._TRANSFER_MODE == "pull"
-            and self.pp_size > 1
-            and self._has_packed_cache
-        ):
-            raise NotImplementedError(
-                "NixlConnector (pull) does not support PP with packed KV cache layout "
-                f"{self.kv_cache_layout}. Use a supported non-packed layout; "
-                "NixlPushConnector has separate packed PP restrictions."
-            )
         # The layers of each region, which pair regions with a peer's.
         self.region_members = []
         self._regions_by_layer = {}
@@ -2054,6 +2048,21 @@ class NixlBaseConnectorWorker:
 
         self._set_region_layers(region_layers)
         self._packed_member_layouts = packed_member_layouts
+        if (
+            self._TRANSFER_MODE == "pull"
+            and self.pp_size > 1
+            and _spans_block_rows(
+                self.kv_cache_layout,
+                self.block_len_per_layer,
+                self.block_stride_per_layer,
+            )
+        ):
+            # A stage's row holds other layers than the puller's row.
+            raise NotImplementedError(
+                "NixlConnector (pull) supports PP only with per-layer KV regions; "
+                f"this {self.kv_cache_layout} cache registers whole block rows. "
+                "NixlPushConnector has separate packed PP restrictions."
+            )
 
         # Total local FA descriptors (boundary between FA and mamba descs).
         self.num_descs = sum(self.region_num_blocks)
@@ -2923,29 +2932,30 @@ class NixlBaseConnectorWorker:
         do not support. Under HMA a stage may hold no layer of a cache group (a
         draft's group on the stages before the last); it then has no pair of
         that group, so its reads skip the group."""
-        if (
-            self._has_packed_cache
-            or KVCacheLayout[nixl_agent_meta.kv_cache_layout].is_block_outermost
+        if _spans_block_rows(
+            self.kv_cache_layout, self.block_len_per_layer, self.block_stride_per_layer
+        ) or _spans_block_rows(
+            nixl_agent_meta.kv_cache_layout,
+            nixl_agent_meta.block_lens,
+            nixl_agent_meta.block_strides,
         ):
+            # A stage's row holds other layers than this worker's row.
             raise NotImplementedError(
-                "NixlConnector (pull) does not support PP with packed KV cache layouts "
-                f"(local {self.kv_cache_layout}, "
-                f"remote {nixl_agent_meta.kv_cache_layout}). "
-                "Use supported non-packed layouts on both endpoints; "
-                "NixlPushConnector has separate packed PP restrictions."
+                "Pulling KV from a pipeline-parallel producer requires per-layer "
+                "KV regions on both sides; a whole block row registers as one "
+                f"region (local {self.kv_cache_layout}, remote "
+                f"{nixl_agent_meta.kv_cache_layout})."
             )
         if (
             self.pp_size > 1
-            or self._has_mamba
-            or (self._is_hma_required and (self.use_mla or self._is_csa_linear))
+            or (self._is_hma_required and self._is_csa_linear)
             or self.dcp_size > 1
             or nixl_agent_meta.dcp_size > 1
             or self._mixed_mem_types
         ):
             raise NotImplementedError(
                 "Pulling KV from a pipeline-parallel producer requires a PP=1 "
-                "consumer without Mamba, DCP or mixed-memory KV caches, and HMA "
-                "only for attention KV without MLA or CSA-linear caches."
+                "consumer without DCP, CSA-linear or mixed-memory KV caches."
             )
 
     def _validate_remote_agent_handshake(
