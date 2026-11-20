@@ -70,6 +70,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (
     StoreLayout,
     StoreShardId,
     TokenMajorStoreLayout,
+    _schema_fingerprint,
     group_compact_kernel_blocks,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import (  # noqa: E501
@@ -1791,6 +1792,26 @@ class MooncakeStoreWorker:
                 self._record_kv_connector_operation,
             )
 
+    def _rank_local_namespace(self) -> str:
+        """Rank-local entries hold this rank's slice of each group's pages, so
+        only an engine with the same parallel layout and cache specs can read
+        them; keys name both (a PP stage and a TP rank of another layout would
+        otherwise share keys with different payloads)."""
+        layout = (
+            self.tp_size,
+            self.pp_size,
+            self.pcp_size,
+            self.dcp_size,
+            tuple(
+                (
+                    group.block_size,
+                    tuple(sorted(map(repr, group.kv_cache_specs.items()))),
+                )
+                for group in self._kv_cache_groups
+            ),
+        )
+        return f"@rank_local:{_schema_fingerprint(layout)}"
+
     def _select_store_layout(
         self, extra_config: dict[str, Any]
     ) -> tuple[int | None, str, tuple[_StoreGroupPlan | None, ...] | None]:
@@ -1801,7 +1822,7 @@ class MooncakeStoreWorker:
         )
         self.requested_store_chunk_size = resolve_store_chunk_size(extra_config)
         if not store_tp_requested:
-            return None, "", None
+            return None, self._rank_local_namespace(), None
 
         requested_store_tp_size = resolve_store_tp_size(extra_config)
         store_chunk_requested = extra_config.get("store_chunk_size") is not None
