@@ -28,9 +28,10 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
     flat_kv_row_view,
     triton_convert_req_index_to_global_index,
 )
-from vllm.v1.attention.ops.nvfp4_mla_cache import (
-    nvfp4_latent_rotation,
-    nvfp4_mla_row_bytes,
+from vllm.v1.attention.ops.packed_mla_cache import (
+    latent_rotation,
+    packed_mla_row_bytes,
+    write_mxfp6_mla_cache,
     write_nvfp4_mla_cache,
 )
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
@@ -56,13 +57,15 @@ def _dcp_gather_workspace(
     )
 
 
-# FlashInfer's NVFP4 decode kernels serve calls of at most this many rows;
+# Packed latent rows FlashInfer's SM120 kernels expand to FP8, by cache dtype.
+_PACKED_KV_FORMATS = {"nvfp4_ds_mla": "nvfp4", "mxfp6_ds_mla": "mxfp6"}
+# FlashInfer's packed-row decode kernels serve calls of at most this many rows;
 # larger calls take its single-group prefill kernel.
-_NVFP4_DECODE_ROWS = 64
+_PACKED_DECODE_ROWS = 64
 
 
 @functools.cache
-def _nvfp4_wrapper(device: int):
+def _packed_kv_wrapper(device: int):
     from flashinfer.mla._sparse_mla_glm_nvfp4_sm120 import (
         SparseMLAGlmNvfp4Sm120Wrapper,
     )
@@ -71,16 +74,16 @@ def _nvfp4_wrapper(device: int):
 
 
 @functools.cache
-def _nvfp4_global_scale(device: int) -> torch.Tensor:
-    """The per-layer FP32 global scale of the NVFP4 rows; the writer uses 1."""
+def _packed_kv_global_scale(device: int) -> torch.Tensor:
+    """The per-layer FP32 global scale of packed rows; the writers use 1."""
     return torch.ones(1, dtype=torch.float32, device=device)
 
 
 @functools.cache
-def _nvfp4_decode_scratch(
+def _packed_decode_scratch(
     numel: int, slots: int, device: int
 ) -> tuple[tuple[torch.Tensor, torch.Tensor], ...]:
-    """FP32 split outputs and LSEs of the NVFP4 decode route, one pair per DBO
+    """FP32 split outputs and LSEs of the packed-row decode route, one pair per DBO
     microbatch, shared by every layer and sized for the largest decode call."""
     return tuple(
         (
@@ -117,13 +120,13 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
     supports_mtp_with_cp_non_trivial_interleave_size = True
 
     def latent_rotation(self, device: torch.device) -> torch.Tensor | None:
-        if self.kv_cache_dtype != "nvfp4_ds_mla":
+        if self.kv_cache_dtype not in _PACKED_KV_FORMATS:
             return None
-        return nvfp4_latent_rotation(self.kv_lora_rank, device)
+        return latent_rotation(self.kv_lora_rank, device)
 
     def get_ds_mla_row_bytes(self, kv_cache_dtype: str) -> int:
-        if kv_cache_dtype == "nvfp4_ds_mla":
-            return nvfp4_mla_row_bytes(self.qk_rope_head_dim)
+        if kv_cache_dtype in _PACKED_KV_FORMATS:
+            return packed_mla_row_bytes(kv_cache_dtype, self.qk_rope_head_dim)
         if self.kv_lora_rank == 512 and self.qk_rope_head_dim == 0:
             # FP8 NoPE latent and its four FP32 scales.
             return 528
@@ -154,10 +157,11 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
                 "FLASHINFER_MLA_SPARSE_SM120 only supports decoder self-attention"
             )
 
-        if kv_cache_dtype not in ("fp8_ds_mla", "nvfp4_ds_mla"):
+        if kv_cache_dtype != "fp8_ds_mla" and kv_cache_dtype not in _PACKED_KV_FORMATS:
             raise NotImplementedError(
-                "FLASHINFER_MLA_SPARSE_SM120 requires a packed fp8_ds_mla or "
-                f"nvfp4_ds_mla KV cache; got kv_cache_dtype={kv_cache_dtype!r}."
+                "FLASHINFER_MLA_SPARSE_SM120 requires a packed fp8_ds_mla, "
+                "nvfp4_ds_mla or mxfp6_ds_mla KV cache; got "
+                f"kv_cache_dtype={kv_cache_dtype!r}."
             )
 
         topk_indices_buffer = mla_args.pop("topk_indices_buffer", None)
@@ -183,12 +187,15 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
                 vllm_config.model_config.hf_text_config, "model_type", None
             )
         self.kv_scale_format = _kv_scale_format_for_model(model_type)
-        if kv_cache_dtype == "nvfp4_ds_mla" and not (
-            self.kv_lora_rank == 512 and self.qk_rope_head_dim in (0, 64)
+        packed_rope_dims = {"nvfp4_ds_mla": (0, 64), "mxfp6_ds_mla": (0,)}
+        if kv_cache_dtype in packed_rope_dims and not (
+            self.kv_lora_rank == 512
+            and self.qk_rope_head_dim in packed_rope_dims[kv_cache_dtype]
         ):
             raise NotImplementedError(
-                "FLASHINFER_MLA_SPARSE_SM120 stores nvfp4_ds_mla rows for a "
-                "512-wide latent with no RoPE or a 64-wide RoPE key."
+                f"FLASHINFER_MLA_SPARSE_SM120 stores {kv_cache_dtype} rows for a "
+                "512-wide latent with RoPE dims "
+                f"{packed_rope_dims[kv_cache_dtype]}."
             )
 
         from vllm.utils.flashinfer import has_flashinfer_sparse_mla_sm120
@@ -214,8 +221,8 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
                 2 if parallel_config.use_ubatching else 1,
                 torch.accelerator.current_device_index(),
             )
-        self.nvfp4_decode_scratch: tuple[tuple[torch.Tensor, torch.Tensor], ...] = ()
-        if kv_cache_dtype == "nvfp4_ds_mla":
+        self.packed_decode_scratch: tuple[tuple[torch.Tensor, torch.Tensor], ...] = ()
+        if kv_cache_dtype in _PACKED_KV_FORMATS:
             from flashinfer.mla._sparse_mla_glm_nvfp4_sm120 import (
                 _automatic_decode_cpb,
             )
@@ -233,9 +240,9 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
                     -chunks
                     // _automatic_decode_cpb(t, self.num_heads, chunks, sm_count)
                 )
-                for t in range(1, _NVFP4_DECODE_ROWS + 1)
+                for t in range(1, _PACKED_DECODE_ROWS + 1)
             )
-            self.nvfp4_decode_scratch = _nvfp4_decode_scratch(
+            self.packed_decode_scratch = _packed_decode_scratch(
                 numel, 2 if parallel_config.use_ubatching else 1, device
             )
 
@@ -421,7 +428,7 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
         k_scale: torch.Tensor,
         skip_scale: bool = False,
     ) -> None:
-        if kv_cache_dtype != "nvfp4_ds_mla":
+        if kv_cache_dtype not in _PACKED_KV_FORMATS:
             super().do_kv_cache_update(
                 kv_c_normed,
                 k_pe,
@@ -431,16 +438,24 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
                 k_scale,
                 skip_scale,
             )
-        elif kv_cache.numel():
+            return
+        if not kv_cache.numel():
+            return
+        rotation = latent_rotation(self.kv_lora_rank, kv_c_normed.device)
+        if kv_cache_dtype == "mxfp6_ds_mla":
+            write_mxfp6_mla_cache(
+                kv_c_normed, kv_cache, slot_mapping.flatten(), rotation
+            )
+        else:
             write_nvfp4_mla_cache(
                 kv_c_normed,
                 k_pe.flatten(1),
                 kv_cache,
                 slot_mapping.flatten(),
-                nvfp4_latent_rotation(self.kv_lora_rank, kv_c_normed.device),
+                rotation,
             )
 
-    def _run_nvfp4_kernel(
+    def _run_packed_kernel(
         self,
         q: torch.Tensor,
         kv_cache: torch.Tensor,
@@ -453,12 +468,12 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
         output = q.new_empty((num_actual_toks, num_heads, self.kv_lora_rank))
         # The kernels always write the base-2 LSE.
         lse = q.new_empty((num_actual_toks, num_heads), dtype=torch.float32)
-        mid_out, mid_lse = self.nvfp4_decode_scratch[
-            dbo_current_ubatch_id() if len(self.nvfp4_decode_scratch) > 1 else 0
+        mid_out, mid_lse = self.packed_decode_scratch[
+            dbo_current_ubatch_id() if len(self.packed_decode_scratch) > 1 else 0
         ]
-        wrapper = _nvfp4_wrapper(q.device.index)
+        wrapper = _packed_kv_wrapper(q.device.index)
         kv_pages = kv_cache.view(torch.uint8).view(
-            -1, 64, self.get_ds_mla_row_bytes("nvfp4_ds_mla")
+            -1, 64, self.get_ds_mla_row_bytes(self.kv_cache_dtype)
         )
         chunk = envs.VLLM_SPARSE_MLA_SM120_DECODE_CHUNK
         if chunk <= 0 or num_actual_toks <= chunk:
@@ -466,7 +481,7 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
         for start in range(0, num_actual_toks, chunk):
             rows = slice(start, min(start + chunk, num_actual_toks))
             decode = (
-                rows.stop - rows.start <= _NVFP4_DECODE_ROWS
+                rows.stop - rows.start <= _PACKED_DECODE_ROWS
                 and num_heads == self.num_heads
             )
             wrapper.run(
@@ -475,12 +490,13 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
                 topk_indices_physical[rows],
                 output[rows],
                 self.scale,
-                kv_global_scale=_nvfp4_global_scale(q.device.index),
+                kv_global_scale=_packed_kv_global_scale(q.device.index),
                 topk_length=None if valid_counts is None else valid_counts[rows],
                 out_lse=lse[rows],
                 mid_out=mid_out if decode else None,
                 mid_lse=mid_lse if decode else None,
                 kernel_variant="decode" if decode else "sg",
+                kv_format=_PACKED_KV_FORMATS[self.kv_cache_dtype],
             )
         if return_lse and self.need_to_return_lse_for_decode:
             assert valid_counts is not None
@@ -496,8 +512,8 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
         valid_counts: torch.Tensor | None = None,
         return_lse: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        if self.kv_cache_dtype == "nvfp4_ds_mla":
-            return self._run_nvfp4_kernel(
+        if self.kv_cache_dtype in _PACKED_KV_FORMATS:
+            return self._run_packed_kernel(
                 q, kv_cache, topk_indices_physical, valid_counts, return_lse
             )
         num_actual_toks = q.shape[0]

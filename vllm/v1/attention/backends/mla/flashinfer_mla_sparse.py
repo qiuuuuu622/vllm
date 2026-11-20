@@ -204,6 +204,7 @@ class FlashInferMLASparseSM120Backend(_FlashInferMLASparseBackendBase):
         "fp8_e4m3",
         "fp8_ds_mla",
         "nvfp4_ds_mla",
+        "mxfp6_ds_mla",
     ]
 
     @staticmethod
@@ -260,6 +261,7 @@ class FlashInferMLASparseSM120Backend(_FlashInferMLASparseBackendBase):
             "fp8_e4m3",
             "fp8_ds_mla",
             "nvfp4_ds_mla",
+            "mxfp6_ds_mla",
         ):
             return "kv_cache_dtype not supported"
         vllm_config = get_current_vllm_config()
