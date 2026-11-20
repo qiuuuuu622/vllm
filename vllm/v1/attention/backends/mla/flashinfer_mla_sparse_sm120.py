@@ -28,6 +28,11 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
     flat_kv_row_view,
     triton_convert_req_index_to_global_index,
 )
+from vllm.v1.attention.ops.nvfp4_mla_cache import (
+    nvfp4_latent_rotation,
+    nvfp4_mla_row_bytes,
+    write_nvfp4_mla_cache,
+)
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 if TYPE_CHECKING:
@@ -46,6 +51,41 @@ def _dcp_gather_workspace(
             torch.empty(
                 (world_size * shard_rows, row_bytes), dtype=torch.uint8, device=device
             ),
+        )
+        for _ in range(slots)
+    )
+
+
+# FlashInfer's NVFP4 decode kernels serve calls of at most this many rows;
+# larger calls take its single-group prefill kernel.
+_NVFP4_DECODE_ROWS = 64
+
+
+@functools.cache
+def _nvfp4_wrapper(device: int):
+    from flashinfer.mla._sparse_mla_glm_nvfp4_sm120 import (
+        SparseMLAGlmNvfp4Sm120Wrapper,
+    )
+
+    return SparseMLAGlmNvfp4Sm120Wrapper(device=device)
+
+
+@functools.cache
+def _nvfp4_global_scale(device: int) -> torch.Tensor:
+    """The per-layer FP32 global scale of the NVFP4 rows; the writer uses 1."""
+    return torch.ones(1, dtype=torch.float32, device=device)
+
+
+@functools.cache
+def _nvfp4_decode_scratch(
+    numel: int, slots: int, device: int
+) -> tuple[tuple[torch.Tensor, torch.Tensor], ...]:
+    """FP32 split outputs and LSEs of the NVFP4 decode route, one pair per DBO
+    microbatch, shared by every layer and sized for the largest decode call."""
+    return tuple(
+        (
+            torch.empty(numel * 512, dtype=torch.float32, device=device),
+            torch.empty(numel, dtype=torch.float32, device=device),
         )
         for _ in range(slots)
     )
@@ -76,10 +116,18 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
     # through any KV interleave, as for FLASHMLA_SPARSE (#56722).
     supports_mtp_with_cp_non_trivial_interleave_size = True
 
-    def get_fp8_ds_mla_row_bytes(self) -> int:
+    def latent_rotation(self, device: torch.device) -> torch.Tensor | None:
+        if self.kv_cache_dtype != "nvfp4_ds_mla":
+            return None
+        return nvfp4_latent_rotation(self.kv_lora_rank, device)
+
+    def get_ds_mla_row_bytes(self, kv_cache_dtype: str) -> int:
+        if kv_cache_dtype == "nvfp4_ds_mla":
+            return nvfp4_mla_row_bytes(self.qk_rope_head_dim)
         if self.kv_lora_rank == 512 and self.qk_rope_head_dim == 0:
+            # FP8 NoPE latent and its four FP32 scales.
             return 528
-        return super().get_fp8_ds_mla_row_bytes()
+        return super().get_ds_mla_row_bytes(kv_cache_dtype)
 
     def __init__(
         self,
@@ -106,10 +154,10 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
                 "FLASHINFER_MLA_SPARSE_SM120 only supports decoder self-attention"
             )
 
-        if kv_cache_dtype != "fp8_ds_mla":
+        if kv_cache_dtype not in ("fp8_ds_mla", "nvfp4_ds_mla"):
             raise NotImplementedError(
-                "FLASHINFER_MLA_SPARSE_SM120 requires the packed fp8_ds_mla "
-                f"KV cache layout; got kv_cache_dtype={kv_cache_dtype!r}."
+                "FLASHINFER_MLA_SPARSE_SM120 requires a packed fp8_ds_mla or "
+                f"nvfp4_ds_mla KV cache; got kv_cache_dtype={kv_cache_dtype!r}."
             )
 
         topk_indices_buffer = mla_args.pop("topk_indices_buffer", None)
@@ -135,6 +183,13 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
                 vllm_config.model_config.hf_text_config, "model_type", None
             )
         self.kv_scale_format = _kv_scale_format_for_model(model_type)
+        if kv_cache_dtype == "nvfp4_ds_mla" and not (
+            self.kv_lora_rank == 512 and self.qk_rope_head_dim in (0, 64)
+        ):
+            raise NotImplementedError(
+                "FLASHINFER_MLA_SPARSE_SM120 stores nvfp4_ds_mla rows for a "
+                "512-wide latent with no RoPE or a 64-wide RoPE key."
+            )
 
         from vllm.utils.flashinfer import has_flashinfer_sparse_mla_sm120
 
@@ -155,9 +210,33 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
             self.dcp_gather_workspace = _dcp_gather_workspace(
                 dcp_prefill_gather_shard_rows(vllm_config),
                 self.dcp_world_size,
-                self.get_fp8_ds_mla_row_bytes(),
+                self.get_ds_mla_row_bytes(kv_cache_dtype),
                 2 if parallel_config.use_ubatching else 1,
                 torch.accelerator.current_device_index(),
+            )
+        self.nvfp4_decode_scratch: tuple[tuple[torch.Tensor, torch.Tensor], ...] = ()
+        if kv_cache_dtype == "nvfp4_ds_mla":
+            from flashinfer.mla._sparse_mla_glm_nvfp4_sm120 import (
+                _automatic_decode_cpb,
+            )
+
+            device = torch.accelerator.current_device_index()
+            tile = 32 if self.num_heads == 8 else 64
+            chunks = -(-self.topk_indices_buffer.shape[1] // tile)
+            sm_count = torch.cuda.get_device_properties(device).multi_processor_count
+            # Split outputs of the largest decode call: max over row counts of
+            # rows * heads * splits under FlashInfer's split heuristic.
+            numel = max(
+                t
+                * self.num_heads
+                * -(
+                    -chunks
+                    // _automatic_decode_cpb(t, self.num_heads, chunks, sm_count)
+                )
+                for t in range(1, _NVFP4_DECODE_ROWS + 1)
+            )
+            self.nvfp4_decode_scratch = _nvfp4_decode_scratch(
+                numel, 2 if parallel_config.use_ubatching else 1, device
             )
 
     def forward_mqa(
@@ -332,6 +411,83 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
         output, _ = self._run_sparse_kernel(q, kv_cache, topk_indices_physical)
         return output
 
+    def do_kv_cache_update(
+        self,
+        kv_c_normed: torch.Tensor,
+        k_pe: torch.Tensor,
+        kv_cache: torch.Tensor,
+        slot_mapping: torch.Tensor,
+        kv_cache_dtype: str,
+        k_scale: torch.Tensor,
+        skip_scale: bool = False,
+    ) -> None:
+        if kv_cache_dtype != "nvfp4_ds_mla":
+            super().do_kv_cache_update(
+                kv_c_normed,
+                k_pe,
+                kv_cache,
+                slot_mapping,
+                kv_cache_dtype,
+                k_scale,
+                skip_scale,
+            )
+        elif kv_cache.numel():
+            write_nvfp4_mla_cache(
+                kv_c_normed,
+                k_pe.flatten(1),
+                kv_cache,
+                slot_mapping.flatten(),
+                nvfp4_latent_rotation(self.kv_lora_rank, kv_c_normed.device),
+            )
+
+    def _run_nvfp4_kernel(
+        self,
+        q: torch.Tensor,
+        kv_cache: torch.Tensor,
+        topk_indices_physical: torch.Tensor,
+        valid_counts: torch.Tensor | None,
+        return_lse: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        q = q.contiguous()
+        num_actual_toks, num_heads = q.shape[0], q.shape[1]
+        output = q.new_empty((num_actual_toks, num_heads, self.kv_lora_rank))
+        # The kernels always write the base-2 LSE.
+        lse = q.new_empty((num_actual_toks, num_heads), dtype=torch.float32)
+        mid_out, mid_lse = self.nvfp4_decode_scratch[
+            dbo_current_ubatch_id() if len(self.nvfp4_decode_scratch) > 1 else 0
+        ]
+        wrapper = _nvfp4_wrapper(q.device.index)
+        kv_pages = kv_cache.view(torch.uint8).view(
+            -1, 64, self.get_ds_mla_row_bytes("nvfp4_ds_mla")
+        )
+        chunk = envs.VLLM_SPARSE_MLA_SM120_DECODE_CHUNK
+        if chunk <= 0 or num_actual_toks <= chunk:
+            chunk = max(num_actual_toks, 1)
+        for start in range(0, num_actual_toks, chunk):
+            rows = slice(start, min(start + chunk, num_actual_toks))
+            decode = (
+                rows.stop - rows.start <= _NVFP4_DECODE_ROWS
+                and num_heads == self.num_heads
+            )
+            wrapper.run(
+                q[rows],
+                kv_pages,
+                topk_indices_physical[rows],
+                output[rows],
+                self.scale,
+                kv_global_scale=_nvfp4_global_scale(q.device.index),
+                topk_length=None if valid_counts is None else valid_counts[rows],
+                out_lse=lse[rows],
+                mid_out=mid_out if decode else None,
+                mid_lse=mid_lse if decode else None,
+                kernel_variant="decode" if decode else "sg",
+            )
+        if return_lse and self.need_to_return_lse_for_decode:
+            assert valid_counts is not None
+            _finish_dcp_partials(output, lse, valid_counts)
+            return output, lse
+        return output, None
+
     def _run_sparse_kernel(
         self,
         q: torch.Tensor,
@@ -340,6 +496,10 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
         valid_counts: torch.Tensor | None = None,
         return_lse: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if self.kv_cache_dtype == "nvfp4_ds_mla":
+            return self._run_nvfp4_kernel(
+                q, kv_cache, topk_indices_physical, valid_counts, return_lse
+            )
         num_actual_toks = q.shape[0]
 
         output = q.new_empty(
