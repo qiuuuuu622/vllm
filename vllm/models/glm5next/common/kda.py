@@ -899,6 +899,9 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             )
             return out
         assert self.kda_lower_bound is not None
+        # The host offsets spare FlashInfer a blocking read of `cu_seqlens`
+        # in every layer.
+        assert cu_seqlens is metadata.prefill_query_start_loc
         flashinfer_recurrent_kda(
             q=q.contiguous(),
             k=k.contiguous(),
@@ -914,6 +917,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             use_gate_in_kernel=True,
             lower_bound=self.kda_lower_bound,
             cu_seqlens=_int64_cu_seqlens(metadata, cu_seqlens),
+            cu_seqlens_host=metadata.prefill_query_start_loc_cpu,
             ssm_state_indices=state_indices,
             output=out,
             beta_is_logit=True,
