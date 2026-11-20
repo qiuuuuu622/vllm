@@ -1047,17 +1047,6 @@ class NixlBaseConnectorWorker:
         # reads each stage's regions, SSM states included, into the local ones
         # holding its layers.
         self.pp_size = vllm_config.parallel_config.pipeline_parallel_size
-        if (
-            self.pp_size > 1
-            and self._is_hma_required
-            and not self._supports_pp_hma
-            and self._is_csa_linear
-        ):
-            raise NotImplementedError(
-                "NixlConnector (pull) supports pipeline_parallel_size > 1 with "
-                "hybrid KV cache layouts (HMA) except CSA-linear caches; use "
-                "NixlPushConnector for those."
-            )
         # Keep heartbeat handshakes to a PP-sharded producer notif-only.
         self._hb_handshake_notif_only = False
         # Pipeline stages of each remote engine, as its metadata advertises.
@@ -2313,8 +2302,8 @@ class NixlBaseConnectorWorker:
                 (ssm_addr, ssm_read_size, device_id, block_stride, num_blocks)
             )
 
-        if self._ple_region_index is not None:
-            assert ple_region is not None, "Remote holds no PLE region"
+        # The PLE state has one owner layer: only its PP stage holds the page.
+        if self._ple_region_index is not None and ple_region is not None:
             local_block_len = (
                 self._ple_page_len() * self._physical_blocks_per_logical_kv_block
             )
@@ -2948,14 +2937,13 @@ class NixlBaseConnectorWorker:
             )
         if (
             self.pp_size > 1
-            or (self._is_hma_required and self._is_csa_linear)
             or self.dcp_size > 1
             or nixl_agent_meta.dcp_size > 1
             or self._mixed_mem_types
         ):
             raise NotImplementedError(
                 "Pulling KV from a pipeline-parallel producer requires a PP=1 "
-                "consumer without DCP, CSA-linear or mixed-memory KV caches."
+                "consumer without DCP or mixed-memory KV caches."
             )
 
     def _validate_remote_agent_handshake(
