@@ -451,12 +451,20 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                         self._extra_async_saves[req_id] = extra_pending - 1
         return results
 
+    def _early_recv_connectors(self) -> list[KVConnectorBase_V1]:
+        """The children that report loads early (those that load KV)."""
+        return [
+            c
+            for c, ktc in zip(self._connectors, self._ktc_kv_transfer_config)
+            if ktc.enable_early_recv
+        ]
+
     def has_pending_recving(self) -> bool:
-        return any(c.has_pending_recving() for c in self._connectors)
+        return any(c.has_pending_recving() for c in self._early_recv_connectors())
 
     def poll_finished_recving(self) -> set[str]:
         finished_recving: set[str] = set()
-        for c in self._connectors:
+        for c in self._early_recv_connectors():
             finished_recving |= c.poll_finished_recving()
         return finished_recving
 
