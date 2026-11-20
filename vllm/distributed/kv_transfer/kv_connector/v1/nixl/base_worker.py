@@ -1048,6 +1048,8 @@ class NixlBaseConnectorWorker:
                 )
         # Keep heartbeat handshakes to a PP-sharded producer notif-only.
         self._hb_handshake_notif_only = False
+        # Pipeline stages of each remote engine, as its metadata advertises.
+        self._remote_pp_sizes: dict[EngineId, int] = {}
 
         # nixl_prepped_dlist_handle.
         self.src_xfer_handles_by_block_size: dict[int, int] = {}
@@ -1312,9 +1314,15 @@ class NixlBaseConnectorWorker:
         best_offset: float | None = None
 
         with zmq_ctx(zmq.REQ, path) as sock:
-            for remote_pp_rank, remote_rank in itertools.product(
-                range(remote_pp_size), p_remote_ranks
-            ):
+            # The producer's own metadata sets how many stages to query: the
+            # request's transfer params may omit pp_size (routers that rebuild
+            # them drop it), and a stage holds only its slice of the layers.
+            stage_ranks = (
+                (pp, rank) for pp in itertools.count() for rank in p_remote_ranks
+            )
+            for remote_pp_rank, remote_rank in stage_ranks:
+                if remote_pp_rank >= remote_pp_size:
+                    break
                 logger.debug(
                     "Querying metadata on path: %s at remote pp rank %s, tp rank %s",
                     path,
@@ -1394,6 +1402,10 @@ class NixlBaseConnectorWorker:
                     ) from e
 
                 self._validate_remote_parallel_config(metadata)
+                if metadata.pp_size > remote_pp_size:
+                    remote_pp_size = metadata.pp_size
+                    # A PP-sharded producer only takes notifications here.
+                    notif_agents_only |= self._hb_handshake_notif_only
 
                 # Ensure engine id matches.
                 if metadata.engine_id != expected_engine_id:
@@ -1427,6 +1439,7 @@ class NixlBaseConnectorWorker:
                 remote_rank_to_agent_name[remote_ranks] = remote_agent_name
 
         assert best_offset is not None
+        self._remote_pp_sizes[expected_engine_id] = remote_pp_size
         return remote_rank_to_agent_name, best_offset
 
     def _add_notif_only_remote_agent(
@@ -2106,6 +2119,7 @@ class NixlBaseConnectorWorker:
             region_mem_types=self.region_mem_types,
             dcp_size=self.dcp_size,
             pcp_size=self.pcp_size,
+            pp_size=self.pp_size,
             region_members=self.region_members,
             layer_group_ids={
                 name: self.kv_cache_config.transfer_group_index_by_layer[name]

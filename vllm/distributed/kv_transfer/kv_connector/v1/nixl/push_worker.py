@@ -871,7 +871,12 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             # here: pp_size stages * producers-per-consumer (>1 when
             # producer TP > consumer TP; tp_size is the producer TP).
             producers_per_consumer = max(1, int(tp_size) // self.world_size)
-            expected_notifs = meta.pp_size * producers_per_consumer
+            pp_size = meta.pp_size
+            if meta.remote is not None:
+                pp_size = max(
+                    pp_size, self._remote_pp_sizes.get(meta.remote.engine_id, 1)
+                )
+            expected_notifs = pp_size * producers_per_consumer
             self.consumer_notification_counts_by_req[req_id] += 1
             if self.consumer_notification_counts_by_req[req_id] < expected_notifs:
                 continue
