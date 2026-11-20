@@ -7,7 +7,6 @@ from collections.abc import Iterable
 from dataclasses import replace
 from typing import Any
 
-from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
 from vllm.distributed.aux_output_connector.connector import (
     AuxOutputSchedulerConnector,
@@ -72,6 +71,7 @@ from vllm.v1.kv_cache_interface import (
     get_reusable_prefix_length,
     is_mamba_prefill_checkpoint_valid,
 )
+from vllm.v1.metrics.cudagraph import CUDAGraphStat
 from vllm.v1.metrics.perf import ModelMetrics, PerfStats
 from vllm.v1.metrics.stats import (
     KV_FETCH_COMPLETED_WAITING,
@@ -323,7 +323,12 @@ class Scheduler(SchedulerInterface):
             self.ec_connector.bind_encoder_cache_query(
                 self.encoder_cache_manager.get_cached_num_encoder_embeds
             )
-        speculative_config = vllm_config.speculative_config
+        speculative_config = vllm_config.runner_speculative_config
+        self.max_num_new_slots_for_drafting = (
+            speculative_config.max_num_new_slots_for_drafting
+            if speculative_config is not None
+            else 0
+        )
         self.num_spec_tokens = vllm_config.num_scheduled_spec_tokens
         self.num_lookahead_tokens = vllm_config.num_lookahead_tokens
         # DSV41 SWA bounded replay: groups that declare a replay window are rebuilt
@@ -726,8 +731,7 @@ class Scheduler(SchedulerInterface):
         req_to_new_blocks: dict[str, KVCacheBlocks] = {}
         num_scheduled_tokens: dict[str, int] = {}
         token_budget = self.max_num_scheduled_tokens
-        spec = self.vllm_config.speculative_config
-        draft_slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
+        draft_slots = self.max_num_new_slots_for_drafting
         input_budget = self.scheduler_config.max_num_batched_tokens
         if self._pause_state == PauseState.PAUSED_ALL:
             # Do not schedule any requests when paused.
@@ -761,18 +765,26 @@ class Scheduler(SchedulerInterface):
         # `long_prefill_token_threshold` exists to stop a long prefill from
         # starving other requests of the token budget. When it is the only
         # request there is nobody to starve, so let it use the whole budget.
+        # With pipeline parallelism a chunk occupies one stage at a time, so
+        # requests share the budget with the other in-flight batches: fewer
+        # requests than stages still split, letting one request's chunks
+        # pipeline across the stages instead of crossing them one by one.
         num_running, num_waiting = self.get_request_counts()
-        num_eligible_reqs = num_running + num_waiting
+        num_chunk_slots = num_running + num_waiting
+        if self.use_pp:
+            num_chunk_slots = max(
+                num_chunk_slots, self.parallel_config.pipeline_parallel_size
+            )
         long_prefill_token_threshold = (
             self.scheduler_config.long_prefill_token_threshold
-            if self.scheduler_config.enable_chunked_prefill and num_eligible_reqs > 1
+            if self.scheduler_config.enable_chunked_prefill and num_chunk_slots > 1
             else 0
         )
         if long_prefill_token_threshold > 0 and self.adaptive_long_prefill_threshold:
             # Floor the cap at a fair share of the input budget so it never
-            # cuts a request below max_num_batched_tokens / num requests.
+            # cuts a request below max_num_batched_tokens / chunk slots.
             long_prefill_token_threshold = max(
-                long_prefill_token_threshold, input_budget // num_eligible_reqs
+                long_prefill_token_threshold, input_budget // num_chunk_slots
             )
 
         # First, schedule the RUNNING requests.

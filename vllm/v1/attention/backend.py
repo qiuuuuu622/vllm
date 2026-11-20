@@ -28,7 +28,12 @@ if TYPE_CHECKING:
         KVQuantMode,
     )
 
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout, get_kv_quant_mode
+from vllm.v1.kv_cache_interface import (
+    DS_MLA_STATE_CONTENT_BYTES,
+    AttentionSpec,
+    KVCacheLayout,
+    get_kv_quant_mode,
+)
 
 
 class AttentionType(StrEnum):
@@ -90,6 +95,11 @@ class AttentionBackend(ABC):
     @abstractmethod
     def get_name() -> str:
         raise NotImplementedError
+
+    @classmethod
+    def get_kv_transfer_name(cls) -> str:
+        """Names the KV cache page layout that KV connectors transfer."""
+        return cls.get_name()
 
     @staticmethod
     @abstractmethod
@@ -1035,8 +1045,15 @@ class MLAAttentionImpl(AttentionImplBase[T], Generic[T]):
 
     supports_pcp: bool = True
 
-    def get_fp8_ds_mla_row_bytes(self) -> int:
-        return 656
+    def get_ds_mla_row_bytes(self, kv_cache_dtype: str) -> int:
+        """Bytes per token of a packed ds_mla cache row."""
+        return DS_MLA_STATE_CONTENT_BYTES[kv_cache_dtype]
+
+    def latent_rotation(self, device: torch.device) -> torch.Tensor | None:
+        """FP32 orthogonal `[L, L]` basis the cache stores latents in
+        (`kv @ R`); the layer absorbs it into its query and value
+        up-projections. None stores latents as computed."""
+        return None
 
     @abstractmethod
     def __init__(

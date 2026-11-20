@@ -131,6 +131,12 @@ class InputBatch:
     # adaptive verification with batch-sharded sampling, when the budget binds.
     num_admitted_draft_tokens: "AdmittedDraftCounts | None" = None
 
+    # Row of this batch's first request in the step's batch. Nonzero only for
+    # a DBO microbatch after the first.
+    req_offset: int = 0
+    # Tokens of a DBO microbatch's last request that later microbatches run.
+    last_req_tokens_after: int = 0
+
     @classmethod
     def make_dummy(
         cls,

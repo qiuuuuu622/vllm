@@ -138,20 +138,23 @@ def _mask_candidates_kernel(
     ROW_REPEAT: tl.constexpr,
     TILE: tl.constexpr,
 ):
+    # Stops at each row's end: the logits are max_model_len wide (CUDA-graph
+    # static) and every top-k bounds its scan by the same row ends.
     row = tl.program_id(0).to(tl.int64)
-    cols = tl.program_id(1) * TILE + tl.arange(0, TILE)
     start = tl.load(starts + row // ROW_REPEAT * stride_start) if HAS_STARTS else 0
-    end = tl.load(ends + row // ROW_REPEAT * stride_end)
-    valid = (cols >= start) & (cols < end) & (cols < width)
-    block = (cols - start) // BLOCK_SIZE
-    keep = tl.load(flags + row * (nblocks + 1) + block, valid, other=0)
+    end = tl.minimum(tl.load(ends + row // ROW_REPEAT * stride_end), width)
     edge = tl.load(flags + row * (nblocks + 1) + nblocks)
-    keep = (keep != 0) | ((cols == width - 1) & (edge != 0))
-    tl.store(
-        logits + row * stride_row + cols * stride_col,
-        -float("inf"),
-        (cols < width) & ~(valid & keep),
-    )
+    for tile in range(tl.program_id(1), tl.cdiv(end, TILE), tl.num_programs(1)):
+        cols = tile * TILE + tl.arange(0, TILE)
+        valid = (cols >= start) & (cols < end)
+        block = (cols - start) // BLOCK_SIZE
+        keep = tl.load(flags + row * (nblocks + 1) + block, valid, other=0)
+        keep = (keep != 0) | ((cols == width - 1) & (edge != 0))
+        tl.store(
+            logits + row * stride_row + cols * stride_col,
+            -float("inf"),
+            (cols < end) & ~(valid & keep),
+        )
 
 
 def select_candidate_blocks(
@@ -235,7 +238,8 @@ def apply_candidate_mask(
     block_size: int,
     row_repeat: int = 1,
 ) -> None:
-    """Mask packed logits outside causal bounds and request-local candidates."""
+    """Mask packed logits outside causal bounds and request-local candidates
+    up to each row's end, where the top-k selectors stop."""
     assert logits.is_cuda
     rows, width = logits.shape
     if not rows or not width:
@@ -256,7 +260,7 @@ def apply_candidate_mask(
         row_ks is not None,
         row_repeat,
     )
-    _mask_candidates_kernel[(rows, triton.cdiv(width, 1024))](
+    _mask_candidates_kernel[(rows, min(triton.cdiv(width, 1024), 32))](
         logits,
         row_ks,
         row_ke,

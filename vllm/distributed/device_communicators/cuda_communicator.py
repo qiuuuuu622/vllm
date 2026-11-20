@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+from typing import TYPE_CHECKING
+
 import torch
 from torch.distributed import ProcessGroup
 
@@ -24,6 +26,9 @@ from vllm.platforms import current_platform
 from ..utils import StatelessProcessGroup
 from .aiter_custom_all_reduce import AiterCustomAllreduce
 from .base_device_communicator import DeviceCommunicatorBase
+
+if TYPE_CHECKING:
+    from .int8_ring_all_reduce import Int8RingAllReduce
 
 logger = init_logger(__name__)
 
@@ -61,6 +66,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             use_flashinfer_allreduce = False
             use_flashinfer_pcie_ipc_allreduce = False
             use_aiter_allreduce = False
+            int8_allreduce_min_mb = 0
         else:
             from vllm.distributed.parallel_state import _ENABLE_CUSTOM_ALL_REDUCE
 
@@ -73,6 +79,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
             use_flashinfer_pcie_ipc_allreduce = (
                 envs.VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC
                 and not envs.VLLM_BATCH_INVARIANT
+            )
+            int8_allreduce_min_mb = (
+                0 if envs.VLLM_BATCH_INVARIANT else envs.VLLM_ALLREDUCE_INT8_MIN_MB
             )
             # Neither AITER nor QuickReduce all-reduce has a fixed reduction order.
             use_aiter_allreduce = (
@@ -117,6 +126,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         self.symm_mem_comm: SymmMemCommunicator | None = None
         self.fi_ar_comm: FlashInferAllReduce | None = None
         self.fi_pcie_ipc_ar_comm: FlashInferPcieIpcAllReduce | None = None
+        self.int8_ar_comm: Int8RingAllReduce | None = None
         self.aiter_ar_comm: AiterCustomAllreduce | None = None
         self.use_aiter_ag_rs: bool = False
         self.use_aiter_tp_all_gather: bool = False
@@ -146,6 +156,30 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 group=self.device_group,
                 tune_group=self.cpu_group,
                 device=self.device,
+                all_gather_reduce_scatter=envs.VLLM_TP_AG_RS_USE_FLASHINFER_PCIE_IPC,
+            )
+
+        if (
+            int8_allreduce_min_mb > 0
+            and current_platform.is_cuda()
+            and self.world_size > 1
+            and self.device_group is not None
+        ):
+            from vllm.distributed.device_communicators import int8_ring_all_reduce
+
+            replay_numels: tuple[int, ...] = ()
+            if config is not None and config.model_config is not None:
+                hidden = config.model_config.get_hidden_size()
+                tokens = config.scheduler_config.max_num_batched_tokens
+                replay_numels = tuple(
+                    hidden * (1 << i) for i in range(tokens.bit_length())
+                ) + (hidden * tokens,)
+            self.int8_ar_comm = int8_ring_all_reduce.Int8RingAllReduce(
+                group=self.device_group,
+                device=self.device,
+                min_bytes=int8_allreduce_min_mb << 20,
+                max_bytes=256 << 20,
+                replay_numels=replay_numels,
             )
 
         if self.use_aiter_allreduce and self.world_size > 1:
@@ -328,6 +362,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             "AITER_CUSTOM",
             "CUSTOM",
             "SYMM_MEM",
+            "INT8_RING",
             "PYNCCL",
         ]
         enabled_ar_backends: list[str] = []
@@ -374,6 +409,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
             enabled_ar_backends.append("CUSTOM")
         if self.symm_mem_comm is not None and not self.symm_mem_comm.disabled:
             enabled_ar_backends.append("SYMM_MEM")
+        if self.int8_ar_comm is not None and not self.int8_ar_comm.disabled:
+            enabled_ar_backends.append("INT8_RING")
         if self.pynccl_comm is not None and not self.pynccl_comm.disabled:
             enabled_ar_backends.append("PYNCCL")
 
@@ -456,6 +493,16 @@ class CudaCommunicator(DeviceCommunicatorBase):
             out = symm_mem_comm.all_reduce(input_)
             assert out is not None
             return out
+        int8_ar_comm = self.int8_ar_comm
+        if int8_ar_comm is not None and int8_ar_comm.should_use(input_):
+            from vllm.v1.worker.ubatching import dbo_enabled
+
+            return int8_ar_comm.all_reduce(
+                input_,
+                use_eager_replay=(
+                    dbo_enabled() or int8_ar_comm.should_use_eager_replay(input_)
+                ),
+            )
         pynccl_comm = self.pynccl_comm
         if pynccl_comm is None or pynccl_comm.disabled:
             out = input_.clone()
@@ -473,16 +520,30 @@ class CudaCommunicator(DeviceCommunicatorBase):
         return out
 
     def custom_all_gather(self, input_: torch.Tensor) -> torch.Tensor | None:
+        input_ = input_.contiguous()
         ca_comm = self.ca_comm
-        if ca_comm is None:
-            return None
-        return ca_comm.custom_all_gather(input_.contiguous())
+        output = None if ca_comm is None else ca_comm.custom_all_gather(input_)
+        pcie_comm = self.fi_pcie_ipc_ar_comm
+        if (
+            output is None
+            and pcie_comm is not None
+            and pcie_comm.should_use_all_gather(input_)
+        ):
+            output = pcie_comm.all_gather(input_)
+        return output
 
     def custom_reduce_scatter(self, input_: torch.Tensor) -> torch.Tensor | None:
+        input_ = input_.contiguous()
         ca_comm = self.ca_comm
-        if ca_comm is None:
-            return None
-        return ca_comm.custom_reduce_scatter(input_.contiguous())
+        output = None if ca_comm is None else ca_comm.custom_reduce_scatter(input_)
+        pcie_comm = self.fi_pcie_ipc_ar_comm
+        if (
+            output is None
+            and pcie_comm is not None
+            and pcie_comm.should_use_reduce_scatter(input_)
+        ):
+            output = pcie_comm.reduce_scatter(input_)
+        return output
 
     def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
         # Route uniform dim-0 all-gathers through NVLS symmetric memory when
@@ -862,6 +923,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
             raise ValueError("No PyNCCL communicator found")
 
     def destroy(self):
+        if self.int8_ar_comm is not None:
+            self.int8_ar_comm.destroy()
+            self.int8_ar_comm = None
         if self.pynccl_comm is not None:
             self.pynccl_comm.destroy()
             self.pynccl_comm = None

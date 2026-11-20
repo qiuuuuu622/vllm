@@ -377,18 +377,8 @@ class BaseRenderer(ABC, Generic[_T]):
             future.result()
             self._mm_warmup_future = None
 
-    def warmup(self, chat_params: ChatParams) -> None:
-        """Warm up this renderer to avoid first-request latency.
-
-        For chat requests:
-        - Jinja2 template compilation
-
-        If a background multimodal warmup was launched (to overlap
-        engine-core init) it is joined first so it is not still touching the
-        mm_processor_cache. warmup_mm is idempotent, so the call below is a
-        no-op if the background warmup — or a prior reset_mm_cache that joined
-        it — already ran it.
-        """
+    def warmup_chat_template(self, chat_params: ChatParams) -> None:
+        """Compile the chat template before the first request."""
         from vllm.exceptions import ChatTemplateResolutionError
 
         # prevent MM processor hangs
@@ -406,11 +396,10 @@ class BaseRenderer(ABC, Generic[_T]):
             except Exception:
                 logger.warning("Chat template warmup failed", exc_info=True)
 
-        if self._mm_warmup_future is not None:
-            # Join a background MM warmup launched to overlap engine-core init.
-            self._join_mm_warmup()
-        # Idempotent: no-op if the background warmup (or a prior reset_mm_cache)
-        # already ran the MM warmup.
+    def warmup(self, chat_params: ChatParams) -> None:
+        """Warm up chat and multimodal processing before serving."""
+        self.warmup_chat_template(chat_params)
+        self._join_mm_warmup()
         self.warmup_mm()
 
     async def clear_mm_cache_async(self) -> None:

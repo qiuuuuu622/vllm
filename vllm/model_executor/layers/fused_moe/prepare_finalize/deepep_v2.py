@@ -154,7 +154,9 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             token_data = (tokens, token_scales)
 
         # Bound worst-case receive rows by the largest DP batch, sharded for SP.
-        # Power-of-two buckets limit DeepEP's per-capacity JIT specializations.
+        # Buckets of 16 rows limit DeepEP's per-capacity JIT specializations; a
+        # power-of-two bucket doubles the receive capacity just past 32 rows,
+        # which slows cross-host dispatch at decode batch sizes.
         dp_meta = (
             get_forward_context().dp_metadata
             if is_forward_context_available()
@@ -165,9 +167,13 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             n = cdiv(n, self.sp_size)
         else:
             n = tokens.shape[0]
-        num_max_tokens_per_rank = min(
-            1 << max(n - 1, 0).bit_length(), self.buffer.num_max_tokens_per_rank
-        )
+        capacity = self.buffer.num_max_tokens_per_rank
+        if n > capacity:
+            raise ValueError(
+                f"DeepEP v2 dispatch of {n} tokens per rank exceeds the "
+                f"ElasticBuffer capacity ({capacity})."
+            )
+        num_max_tokens_per_rank = min(round_up(max(n, 1), 16), capacity)
 
         (
             recv_x,

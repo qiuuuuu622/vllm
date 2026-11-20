@@ -12,6 +12,10 @@ from vllm.distributed import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_reduce_scatter,
 )
+from vllm.v1.worker.ubatching import (
+    dbo_switch_to_comm_sync,
+    dbo_yield_and_switch_from_comm_to_compute,
+)
 
 
 def _custom_collective(name: str, x: torch.Tensor) -> torch.Tensor | None:
@@ -36,11 +40,41 @@ def is_sequence_parallel_active(
     )
 
 
-def sp_all_gather(x: torch.Tensor) -> torch.Tensor:
+def _tp_handoff(collective, x: torch.Tensor) -> torch.Tensor:
+    """Run a sequence-parallel TP collective as a DBO all-reduce-overlap hand-off.
+
+    The all-gather and reduce-scatter replace the TP all-reduce, so like it
+    (`GroupCoordinator._all_reduce_out_place`) they run on the comm stream
+    while the other microbatch computes. No-ops outside a microbatch and in
+    graph capture.
+    """
+    if torch.cuda.is_current_stream_capturing():
+        return collective(x)
+    # Launch before yielding: the comm stream then waits on a compute event
+    # recorded after every read of whichever freed block the output reuses.
+    dbo_switch_to_comm_sync("all-reduce-overlap")
+    output = collective(x)
+    dbo_yield_and_switch_from_comm_to_compute("all-reduce-overlap")
+    return output
+
+
+def tp_all_gather(x: torch.Tensor) -> torch.Tensor:
+    """Dim-0 TP all-gather that prefers the custom (CUDA IPC) collective."""
     output = _custom_collective("custom_all_gather", x)
     if output is not None:
         return output
     return tensor_model_parallel_all_gather(x, 0)
+
+
+def _reduce_scatter(x: torch.Tensor) -> torch.Tensor:
+    output = _custom_collective("custom_reduce_scatter", x)
+    if output is not None:
+        return output
+    return tensor_model_parallel_reduce_scatter(x, 0)
+
+
+def sp_all_gather(x: torch.Tensor) -> torch.Tensor:
+    return _tp_handoff(tp_all_gather, x)
 
 
 # Below this many tokens per rank the pipelined copy-engine all-gather costs
@@ -85,10 +119,7 @@ def sp_reduce_scatter(x: torch.Tensor) -> torch.Tensor:
     sp_pad = (-x.shape[0]) % tp_size
     if sp_pad > 0:
         x = torch.nn.functional.pad(x, (0, 0, 0, sp_pad))
-    output = _custom_collective("custom_reduce_scatter", x)
-    if output is not None:
-        return output
-    return tensor_model_parallel_reduce_scatter(x, 0)
+    return _tp_handoff(_reduce_scatter, x)
 
 
 def sp_shard(x: torch.Tensor) -> torch.Tensor:

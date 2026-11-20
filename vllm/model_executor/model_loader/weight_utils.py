@@ -971,7 +971,7 @@ def _prefetch_checkpoint(
             pass
 
 
-def _prefetch_all_checkpoints(
+def prefetch_checkpoint_files(
     sorted_files: list[str],
     num_prefetch_threads: int = DEFAULT_SAFETENSORS_PREFETCH_NUM_THREADS,
     block_size: int = DEFAULT_SAFETENSORS_PREFETCH_BLOCK_SIZE,
@@ -1126,7 +1126,7 @@ def safetensors_weights_iterator(
         )
 
     if should_prefetch:
-        _prefetch_all_checkpoints(
+        prefetch_checkpoint_files(
             sorted_files,
             num_prefetch_threads=safetensors_prefetch_num_threads,
             block_size=safetensors_prefetch_block_size,

@@ -9,7 +9,11 @@ import torch
 import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import get_current_vllm_config_or_none
-from vllm.distributed import get_dcp_group
+from vllm.distributed import (
+    get_dcp_group,
+    get_tensor_model_parallel_rank,
+    get_tensor_model_parallel_world_size,
+)
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp
@@ -25,12 +29,14 @@ from vllm.model_executor.layers.sparse_attn_indexer import (
     _merge_dcp_topk_global,
     as_fp32_logits,
 )
+from vllm.models.common.ops.sequence_parallel import tp_all_gather
 from vllm.models.glm5next.common.sparse_indexer import (
     RADIX_TOPK_WORKSPACE_SIZE,
     _build_decode_scatter_indices,
     _decode_topk_seq_lens,
     _fill_causal_indices,
     _fill_short_decode_causal_indices,
+    _gather_kpool_prefill,
     _gather_workspace_shapes,
     _scatter_decode_tokens_by_request,
     kv_cache_as_quant_view,
@@ -40,11 +46,14 @@ from vllm.platforms import current_platform
 from vllm.utils.deep_gemm import (
     fp8_fp4_mqa_logits,
     fp8_fp4_paged_mqa_logits,
+    get_paged_mqa_logits_metadata,
     has_deep_gemm,
     mqa_logits_mx_inputs,
     mqa_logits_use_mx_scales,
 )
 from vllm.utils.import_utils import has_cutedsl
+from vllm.utils.math_utils import cdiv
+from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import (
     STR_DTYPE_TO_TORCH_DTYPE,
     LayerNameType,
@@ -80,6 +89,9 @@ def _kpool_compress_insert(
     kpool: int,
     head_dim: int,
     round_scale: bool,
+    positions: torch.Tensor | None = None,
+    tail_kv_cache: torch.Tensor | None = None,
+    tail_slot_mapping: torch.Tensor | None = None,
 ) -> None:
     """Pool `kpool` consecutive tokens into one fp8 K and write at pool slots.
 
@@ -88,24 +100,24 @@ def _kpool_compress_insert(
     intra-pool tokens are -1. Every position is treated as a pool-completion
     candidate and non-completions are masked off inside the kernel. Compacting
     the valid rows first costs two device syncs on the eager prefill path and
-    buys nothing numerically. Assumes pool-aligned chunk starts.
+    buys nothing numerically. Pools crossing a chunk boundary use the tail.
     """
     n = slot_mapping.shape[0]
-    # No pool can complete in a batch smaller than one pool; also keeps the
-    # clamped gather indices below in bounds.
-    if n < kpool:
+    if n == 0:
         return
-    pos = torch.arange(n, device=k.device)
-    valid = slot_mapping >= 0
-    # Drop pools whose start falls before the batch (leading padding); their
-    # gate/k data is undefined anyway.
-    write_mask = valid & (pos >= kpool - 1)
-    offs = torch.arange(kpool, device=k.device)
-    idx = (pos - (kpool - 1)).clamp_min(0)[:, None] + offs[None, :]
+    keys, scores, write_mask = _gather_kpool_prefill(
+        k,
+        gate_score,
+        slot_mapping,
+        kpool,
+        positions,
+        tail_kv_cache,
+        tail_slot_mapping,
+    )
     kpool_ops.kpool_compress_and_write_cache(
         kv_cache,
-        k[idx],  # [n, kpool, head_dim]
-        gate_score[idx],
+        keys,
+        scores,
         ape,
         slot_mapping.to(torch.int64),
         pool_size=kpool,
@@ -115,6 +127,71 @@ def _kpool_compress_insert(
         write_cache=True,
         return_compressed=False,
     )
+
+
+def _decode_topk_tp_split(
+    q: tuple[torch.Tensor, torch.Tensor | None],
+    kv_cache: torch.Tensor,
+    weights: torch.Tensor,
+    seq_lens: torch.Tensor,
+    block_table: torch.Tensor,
+    topk_dst: torch.Tensor,
+    select_k: int,
+    max_pool_len: int,
+    max_seq_len: int,
+    logits_dtype: torch.dtype,
+    topk_backend: str,
+) -> None:
+    """Decode logits and top-k with the requests split across TP ranks.
+
+    The index K cache and the indexer inputs are replicated over the TP group,
+    so each rank scores a contiguous share of the requests and one all-gather
+    assembles every row's selection. Rows are scored independently, so the
+    result equals every rank scoring every request.
+    """
+    q_values, q_scale = q
+    batch_size, next_n = q_values.shape[:2]
+    tp_size = get_tensor_model_parallel_world_size()
+    per_rank = cdiv(batch_size, tp_size)
+    start = min(get_tensor_model_parallel_rank() * per_rank, batch_size)
+    end = min(start + per_rank, batch_size)
+    local = torch.full(
+        (per_rank * next_n, select_k), -1, dtype=torch.int32, device=q_values.device
+    )
+    if end > start:
+        local_seq_lens = seq_lens[start:end]
+        schedule = get_paged_mqa_logits_metadata(
+            local_seq_lens, kv_cache.shape[1], num_compute_units(q_values.device.index)
+        )
+        logits = as_fp32_logits(
+            fp8_fp4_paged_mqa_logits(
+                (
+                    q_values[start:end],
+                    None if q_scale is None else q_scale[start:end],
+                ),
+                kv_cache,
+                weights[start * next_n : end * next_n],
+                local_seq_lens,
+                block_table[start:end],
+                schedule,
+                max_model_len=max_pool_len,
+                logits_dtype=logits_dtype,
+            ),
+            local_seq_lens.view(-1),
+        )
+        get_indexer_topk(topk_backend)(
+            logits,
+            local_seq_lens,
+            next_n,
+            local[: (end - start) * next_n],
+            select_k,
+            max_seq_len,
+        )
+    # Every rank before the last non-empty one is full, so the real rows are
+    # the gathered prefix.
+    topk_dst[: batch_size * next_n, :select_k] = tp_all_gather(local)[
+        : batch_size * next_n
+    ]
 
 
 @eager_break_during_capture
@@ -256,6 +333,11 @@ def sparse_attn_indexer_kpool(
             if n_prefill > 0:
                 # decode tokens are batched first; prefill tokens follow.
                 prefill_slice = slice(num_decode_tokens, num_tokens)
+                tail_meta = None
+                if tail_kv_cache is not None and tail_prefix is not None:
+                    tail_meta = attn_metadata.get(_resolve_layer_name(tail_prefix))
+                if tail_meta is not None:
+                    assert isinstance(tail_meta, DeepseekV32IndexerMetadata)
                 _kpool_compress_insert(
                     k[prefill_slice],
                     gate_score[prefill_slice],
@@ -265,24 +347,28 @@ def sparse_attn_indexer_kpool(
                     index_kpool,
                     head_dim,
                     round_scale=(scale_fmt is not None),
+                    positions=positions[prefill_slice]
+                    if positions is not None
+                    else None,
+                    tail_kv_cache=tail_kv_cache,
+                    tail_slot_mapping=(
+                        tail_meta.slot_mapping[prefill_slice]
+                        if tail_meta is not None
+                        else None
+                    ),
                 )
-                # Persist each request's incomplete prefill pool so decode can
-                # finish it, including after PD transfer. Tail slots use
-                # ``pos % kpool`` within the request's tail block. Processing
-                # only the batch's trailing tokens would miss all but the last
-                # request in a multi-request prefill.
-                if tail_kv_cache is not None and tail_prefix is not None:
-                    tail_meta = attn_metadata.get(_resolve_layer_name(tail_prefix))
-                    if tail_meta is not None:
-                        assert isinstance(tail_meta, DeepseekV32IndexerMetadata)
-                        kpool_ops.kpool_seed_tail_cache(
-                            tail_kv_cache,
-                            k[prefill_slice],
-                            gate_score[prefill_slice],
-                            tail_meta.slot_mapping[prefill_slice],
-                            index_kpool,
-                            head_dim,
-                        )
+                # Seed only after compression has consumed the previous tail.
+                # Persist the incomplete pool for the next local step.
+                # External starts require this history in the transferred tail.
+                if tail_meta is not None:
+                    kpool_ops.kpool_seed_tail_cache(
+                        tail_kv_cache,
+                        k[prefill_slice],
+                        gate_score[prefill_slice],
+                        tail_meta.slot_mapping[prefill_slice],
+                        index_kpool,
+                        head_dim,
+                    )
         else:
             # standard: per-token fp8 quant + scatter (all tokens).
             assert scale_fmt is not None
@@ -691,59 +777,80 @@ def sparse_attn_indexer_kpool(
             padded_weights[:num_padded_tokens],
             logits_dtype,
         )
-        # SM100 decode is varlen: one row and context length per token.
-        logits = (as_fp32_logits if kpool_stage is None else kpool_stage.upcast)(
-            fp8_fp4_paged_mqa_logits(
-                (padded_q_quant_cast, padded_q_scale),
-                kv_cache,
-                decode_weights,
-                seq_lens,
-                decode_metadata.block_table,
-                decode_metadata.schedule_metadata,
-                max_model_len=max_pool_len,
-                logits_dtype=logits_dtype,
-                indices=decode_metadata.indices,
-            ),
-            seq_lens.view(-1),
-        )
-        num_rows = logits.shape[0]
         # kpool: logits are pool-granular -> select topk_tokens//kpool pools,
         # then expand each pool back to its kpool tokens.
         select_k = topk_tokens // index_kpool if index_kpool > 1 else topk_tokens
+        num_rows = num_padded_tokens
         if defer_topk:
             assert num_rows == num_decode_tokens
             pool_topk = kpool_stage.pool_ids(num_rows, select_k)
             topk_dst = pool_topk
         elif index_kpool > 1:
             pool_topk = torch.empty(
-                (num_rows, select_k), dtype=torch.int32, device=logits.device
+                (num_rows, select_k), dtype=torch.int32, device=q_quant.device
             )
             topk_dst = pool_topk
         else:
             topk_dst = topk_indices_buffer[:num_padded_tokens, :topk_tokens]
 
-        # Shared dispatcher with the DSA sparse indexer, so the kpool select
-        # honors kernel_config.sparse_indexer_topk_backend and picks between
-        # cooperative/persistent by batch size instead of always taking the
-        # same kernel.
-        get_indexer_topk(topk_backend)(
-            logits,
-            seq_lens,
-            next_n,
-            topk_dst,
-            select_k,
-            attn_metadata_narrowed.max_seq_len,
-        )
-        _merge_dcp_topk_global(
-            logits,
-            topk_dst,
-            select_k,
-            dcp_rank,
-            dcp_world_size,
-            pool_cp_interleave,
-            logits_dtype=logits_dtype,
-            num_positions=max_pool_len,
-        )
+        if (
+            envs.VLLM_SPARSE_INDEXER_TP_SPLIT
+            and kpool_stage is None
+            and dcp_world_size == 1
+            and decode_metadata.indices is None
+            and get_tensor_model_parallel_world_size() > 1
+        ):
+            _decode_topk_tp_split(
+                (padded_q_quant_cast, padded_q_scale),
+                kv_cache,
+                decode_weights,
+                seq_lens,
+                decode_metadata.block_table,
+                topk_dst,
+                select_k,
+                max_pool_len,
+                attn_metadata_narrowed.max_seq_len,
+                logits_dtype,
+                topk_backend,
+            )
+        else:
+            # SM100 decode is varlen: one row and context length per token.
+            logits = (as_fp32_logits if kpool_stage is None else kpool_stage.upcast)(
+                fp8_fp4_paged_mqa_logits(
+                    (padded_q_quant_cast, padded_q_scale),
+                    kv_cache,
+                    decode_weights,
+                    seq_lens,
+                    decode_metadata.block_table,
+                    decode_metadata.schedule_metadata,
+                    max_model_len=max_pool_len,
+                    logits_dtype=logits_dtype,
+                    indices=decode_metadata.indices,
+                ),
+                seq_lens.view(-1),
+            )
+            # Shared dispatcher with the DSA sparse indexer, so the kpool select
+            # honors kernel_config.sparse_indexer_topk_backend and picks between
+            # cooperative/persistent by batch size instead of always taking the
+            # same kernel.
+            get_indexer_topk(topk_backend)(
+                logits,
+                seq_lens,
+                next_n,
+                topk_dst,
+                select_k,
+                attn_metadata_narrowed.max_seq_len,
+            )
+            _merge_dcp_topk_global(
+                logits,
+                topk_dst,
+                select_k,
+                dcp_rank,
+                dcp_world_size,
+                pool_cp_interleave,
+                logits_dtype=logits_dtype,
+                num_positions=max_pool_len,
+            )
 
         # Resolve to token-level indices in the output buffer.
         if index_kpool > 1:

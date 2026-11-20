@@ -139,6 +139,24 @@ def test_mla_dcp_source_ranks(
     assert mapping.all_source_ranks == expected_ranks
 
 
+@pytest.mark.parametrize("tp_rank", range(4))
+def test_hybrid_dcp_prefill_reads_ssm_from_the_matching_rank(tp_rank):
+    """A non-DCP decode reads a DCP prefill's MLA shards from every rank, but
+    its TP-sharded SSM state only from the rank holding the same heads."""
+    mapping = _compute_mapping(
+        tp_rank=tp_rank,
+        tp_size=4,
+        remote_tp_size=4,
+        is_mla=True,
+        num_kv_heads=1,
+        group_spec_types=(AttentionSpec, MambaSpec),
+        remote_dcp_size=4,
+    )
+
+    assert mapping.source_ranks_per_group == ((0, 1, 2, 3), (tp_rank,))
+    assert mapping.all_source_ranks == (0, 1, 2, 3)
+
+
 @pytest.mark.parametrize(
     "tp_size,remote_tp_size,dcp_size,remote_dcp_size",
     [
@@ -274,6 +292,31 @@ class TestMambaPlanSplitHandles:
             [2000, 200, 0, 200, 1],
             [3200, 200, 0, 400, 1],
         ]
+
+    def test_dcp_attention_sources_keep_ssm_chunks(self):
+        """A DCP remote serves attention from every rank. Local rank 1 of TP2
+        pulling from TP4 takes its SSM halves from remote ranks 2 and 3, which
+        must land in chunks 0 and 1 of its state, not 2 and 3."""
+        plan = TPMapping(
+            source_ranks_per_group=((0, 1, 2, 3), (2, 3)),
+            all_source_ranks=(0, 1, 2, 3),
+            rank_to_attention_slot={0: 0, 1: 0, 2: 0, 3: 0},
+            rank_offset_factor=0,
+        )
+
+        worker = _make_mock_worker_for_splits((AttentionSpec, MambaSpec))
+        src_blocks_data = np.array(
+            [
+                (1000, 400, 0, 400, 1),  # FA desc
+                (3000, 400, 0, 400, 1),  # SSM desc
+            ],
+            dtype=np.uint64,
+        )
+
+        splits = list(worker._build_local_splits_from_plan(plan, src_blocks_data, 1))
+
+        ssm_rows = [split[1].tolist() for split in splits]
+        assert ssm_rows[2:] == [[3000, 200, 0, 400, 1], [3200, 200, 0, 400, 1]]
 
     def test_hetero_block_size_splits(self):
         """With a block-size ratio, single-source FA sub-block descs pass

@@ -1974,6 +1974,28 @@ def test_long_prefill_threshold_ignored_when_alone():
     assert output.num_scheduled_tokens[request.request_id] == 1024
 
 
+@pytest.mark.parametrize(
+    "threshold,adaptive,expected",
+    [(400, False, 400), (100, True, 1024 // 4)],
+)
+def test_long_prefill_threshold_splits_lone_prefill_under_pp(
+    threshold: int, adaptive: bool, expected: int
+):
+    """With pipeline parallelism a lone prefill is still chunked (adaptive: at
+    least the budget over the stages), so its chunks occupy every stage."""
+    scheduler = create_scheduler(
+        max_num_batched_tokens=1024,
+        long_prefill_token_threshold=threshold,
+        long_prefill_token_threshold_adaptive=adaptive,
+        pipeline_parallel_size=4,
+    )
+    request = create_requests(num_requests=1, num_tokens=2000)[0]
+    scheduler.add_request(request)
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens[request.request_id] == expected
+
+
 def test_long_prefill_threshold_applies_with_other_requests():
     """The threshold caps the prefill as soon as another request is queued."""
     scheduler = create_scheduler(

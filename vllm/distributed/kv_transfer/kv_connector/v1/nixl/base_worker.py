@@ -326,7 +326,7 @@ class NixlBaseConnectorWorker:
         num_fa_descs is the boundary between FA and SSM descriptors.
         Split counts are derived from source_ranks_per_group lengths.
         FA uses rank_to_attention_slot for the slot offset;
-        SSM uses the rank's positional index.
+        SSM uses the rank's position among the SSM sources.
         Each Nx5 strided desc covers one region, so slicing it slices every block.
         """
         fa_idx = next(
@@ -366,14 +366,22 @@ class NixlBaseConnectorWorker:
         fa_split[is_fa] = ~fa_replicated
         ssm_split = ~is_fa & (starts < sharded_desc_end)
 
-        for p_idx, p_rank in enumerate(plan.all_source_ranks):
+        # Under DCP the attention sources span every remote rank, so a source's
+        # SSM chunk is its position among the SSM sources only.
+        ssm_sources = (
+            plan.source_ranks_per_group[ssm_idx]
+            if ssm_num_splits and ssm_idx is not None
+            else ()
+        )
+        for p_rank in plan.all_source_ranks:
             fa_slot = plan.rank_to_attention_slot.get(p_rank, 0)
             handle = src_blocks_data.copy()
             handle[fa_split, 1] //= fa_num_splits
             handle[fa_split, 0] += fa_slot * handle[fa_split, 1]
             if ssm_num_splits:
+                ssm_slot = ssm_sources.index(p_rank) if p_rank in ssm_sources else 0
                 handle[ssm_split, 1] //= ssm_num_splits
-                handle[ssm_split, 0] += p_idx * handle[ssm_split, 1]
+                handle[ssm_split, 0] += ssm_slot * handle[ssm_split, 1]
             yield handle
 
     def _needs_split_local_xfer_handles(self, tp_ratio: int, plan: TPMapping) -> bool:
@@ -427,7 +435,7 @@ class NixlBaseConnectorWorker:
         """Total KV heads of a non-MLA draft under an MLA target, else None.
 
         Such a draft's KV is head-sharded while the target's is replicated."""
-        if not self.use_mla or self._has_mamba or self._is_csa_linear:
+        if not self.use_mla:
             return None
         spec_config = self.vllm_config.speculative_config
         draft_config = spec_config.draft_model_config if spec_config else None
@@ -485,8 +493,10 @@ class NixlBaseConnectorWorker:
         backends = [b for b in self.attn_backends if b not in indexer_backends]
         if self._supports_pp_hma and self._has_packed_cache:
             # PP can reorder the same backends across stages of a packed model.
-            return ",".join(sorted({backend.get_name() for backend in backends}))
-        return backends[0].get_name()
+            return ",".join(
+                sorted({backend.get_kv_transfer_name() for backend in backends})
+            )
+        return backends[0].get_kv_transfer_name()
 
     def _set_region_layers(self, region_layers: list[list[str]]) -> None:
         self.region_members: list[list[str]] = region_layers
@@ -1036,14 +1046,18 @@ class NixlBaseConnectorWorker:
                     "hybrid KV cache layouts (HMA) only for attention KV without "
                     "MLA or CSA-linear caches; use NixlPushConnector for those."
                 )
-            # Mamba/SSM hybrid PP stages are not validated yet.
-            if self._has_mamba:
+            # Mamba/SSM hybrid PP stages: push only (each stage writes the
+            # states of its own layers into the PP=1 consumer's regions).
+            if self._has_mamba and self._TRANSFER_MODE != "push":
                 raise NotImplementedError(
-                    "NIXL connectors do not support pipeline_parallel_size > 1 "
-                    "with Mamba/SSM hybrid KV cache layouts yet."
+                    "NIXL supports pipeline_parallel_size > 1 with Mamba/SSM "
+                    "hybrid KV cache layouts only in push mode "
+                    "(NixlPushConnector)."
                 )
         # Keep heartbeat handshakes to a PP-sharded producer notif-only.
         self._hb_handshake_notif_only = False
+        # Pipeline stages of each remote engine, as its metadata advertises.
+        self._remote_pp_sizes: dict[EngineId, int] = {}
 
         # nixl_prepped_dlist_handle.
         self.src_xfer_handles_by_block_size: dict[int, int] = {}
@@ -1308,9 +1322,15 @@ class NixlBaseConnectorWorker:
         best_offset: float | None = None
 
         with zmq_ctx(zmq.REQ, path) as sock:
-            for remote_pp_rank, remote_rank in itertools.product(
-                range(remote_pp_size), p_remote_ranks
-            ):
+            # The producer's own metadata sets how many stages to query: the
+            # request's transfer params may omit pp_size (routers that rebuild
+            # them drop it), and a stage holds only its slice of the layers.
+            stage_ranks = (
+                (pp, rank) for pp in itertools.count() for rank in p_remote_ranks
+            )
+            for remote_pp_rank, remote_rank in stage_ranks:
+                if remote_pp_rank >= remote_pp_size:
+                    break
                 logger.debug(
                     "Querying metadata on path: %s at remote pp rank %s, tp rank %s",
                     path,
@@ -1390,6 +1410,10 @@ class NixlBaseConnectorWorker:
                     ) from e
 
                 self._validate_remote_parallel_config(metadata)
+                if metadata.pp_size > remote_pp_size:
+                    remote_pp_size = metadata.pp_size
+                    # A PP-sharded producer only takes notifications here.
+                    notif_agents_only |= self._hb_handshake_notif_only
 
                 # Ensure engine id matches.
                 if metadata.engine_id != expected_engine_id:
@@ -1423,6 +1447,7 @@ class NixlBaseConnectorWorker:
                 remote_rank_to_agent_name[remote_ranks] = remote_agent_name
 
         assert best_offset is not None
+        self._remote_pp_sizes[expected_engine_id] = remote_pp_size
         return remote_rank_to_agent_name, best_offset
 
     def _add_notif_only_remote_agent(
@@ -2010,6 +2035,15 @@ class NixlBaseConnectorWorker:
             for group_id in range(len(self.kv_cache_config.transfer_groups))
         ]
         self._head_sharded_draft_regions = self._get_head_sharded_draft_regions()
+        if self.use_mla:
+            # Beside an MLA target, the other attention pages but a draft's
+            # (e.g. an indexer's ring of pooled keys, stored as two "heads")
+            # hold the same content on every TP rank.
+            for i, name in enumerate(self.region_names):
+                if i not in self._head_sharded_draft_regions and isinstance(
+                    self._layer_specs.get(name), AttentionSpec
+                ):
+                    self._region_is_mla[i] = True
 
         self.kv_caches_base_addr[self.engine_id][self.tp_rank] = seen_base_addresses
         self.num_regions = len(seen_base_addresses)
@@ -2093,6 +2127,7 @@ class NixlBaseConnectorWorker:
             region_mem_types=self.region_mem_types,
             dcp_size=self.dcp_size,
             pcp_size=self.pcp_size,
+            pp_size=self.pp_size,
             region_members=self.region_members,
             layer_group_ids={
                 name: self.kv_cache_config.transfer_group_index_by_layer[name]
@@ -2940,10 +2975,18 @@ class NixlBaseConnectorWorker:
             f"DCP sizes must divide one another: local={self.dcp_size}, "
             f"remote={remote_dcp_size} (engine {remote_engine_id})."
         )
-        if self._has_mamba and self.dcp_size != remote_dcp_size:
+        # A non-DCP decode pulls a DCP prefill's MLA shards from every rank and
+        # its TP-sharded SSM state from the matching rank.
+        if (
+            self._has_mamba
+            and self.dcp_size != remote_dcp_size
+            and (self.dcp_size > 1 or self._TRANSFER_MODE != "pull")
+        ):
             raise RuntimeError(
-                "Hybrid MLA+Mamba NIXL transfers require matching DCP sizes, "
-                f"got local={self.dcp_size}, remote={remote_dcp_size}."
+                "Hybrid MLA+Mamba NIXL transfers with different DCP sizes only "
+                "support pulling from a DCP prefill into a non-DCP decode: "
+                f"local DCP={self.dcp_size}, remote DCP={remote_dcp_size}, "
+                f"transfer_mode={self._TRANSFER_MODE}."
             )
         if self._dcp_replicated_groups and (
             self.dcp_size > 1 or (remote_dcp_size > 1 and self._TRANSFER_MODE != "pull")
@@ -3140,13 +3183,20 @@ class NixlBaseConnectorWorker:
             # match up to the kernel block size ratio even under
             # heterogeneous TP (remote kernel blocks may be smaller).
             # SSM geometry is validated via ssm_sizes/conv offsets instead.
+            # A head-sharded draft's page scales with its per-rank KV heads.
             local_lens = [self.block_len_per_layer[r] for r in local_regions]
             assert local_lens == [
-                block_len * block_size_ratio for block_len in nixl_agent_meta.block_lens
+                block_len * block_size_ratio * draft_local_heads // draft_remote_heads
+                if region_idx in self._head_sharded_draft_regions
+                else block_len * block_size_ratio
+                for region_idx, block_len in zip(
+                    local_regions, nixl_agent_meta.block_lens, strict=True
+                )
             ], (
                 "Hybrid MLA kernel-granularity block lengths must match "
                 f"between P and D (block_size_ratio={block_size_ratio}): "
-                f"local={local_lens}, remote={nixl_agent_meta.block_lens}."
+                f"local={local_lens}, remote={nixl_agent_meta.block_lens}, "
+                f"regions={[self.region_names[r] for r in local_regions]}."
             )
         elif not self._has_mamba:
             assert len(local_regions) == len(nixl_agent_meta.block_lens), (

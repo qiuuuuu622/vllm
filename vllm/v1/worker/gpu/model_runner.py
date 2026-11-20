@@ -35,7 +35,7 @@ from vllm.compilation.breakable_cudagraph import (
     is_breakable_cudagraph_enabled,
 )
 from vllm.compilation.counter import compilation_counter
-from vllm.compilation.cuda_graph import CUDAGraphStat, CUDAGraphWrapper
+from vllm.compilation.cuda_graph import CUDAGraphWrapper
 from vllm.compilation.wrapper import (
     compile_model_with_stock_torch,
     remove_bytecode_hooks,
@@ -57,10 +57,7 @@ from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_ma
 from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
     initialize_mamba_ssu_backend,
 )
-from vllm.model_executor.layers.quantization.online.lm_head import (
-    refresh_quantized_lm_heads,
-)
-from vllm.model_executor.model_loader import get_model_loader
+from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.model_loader.reload.inplace import reload_weights
 from vllm.model_executor.model_loader.utils import log_layer_backends
 from vllm.model_executor.models.interfaces import requires_raw_input_tokens
@@ -85,6 +82,7 @@ from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, async_tensor_h2d
 from vllm.v1.conf_compute_utils import install as install_conf_compute_copy_patches
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
+from vllm.v1.metrics.cudagraph import CUDAGraphStat
 from vllm.v1.outputs import (
     DraftTokenIds,
     ECConnectorOutput,
@@ -156,7 +154,7 @@ from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.mm.lora import set_active_mm_loras
 from vllm.v1.worker.gpu.model_states import init_model_state
 from vllm.v1.worker.gpu.pool.pooling_runner import PoolingRunner
-from vllm.v1.worker.gpu.pp_utils import PPHandler
+from vllm.v1.worker.gpu.pp_utils import PP_POSITIONS_KEY, PPHandler
 from vllm.v1.worker.gpu.sample.batch_shard import (
     BatchSharder,
     all_to_all_vocab_shards,
@@ -192,6 +190,8 @@ from vllm.v1.worker.gpu.ubatch_utils import (
     UBatchRunner,
     UBatchState,
     maybe_build_ubatch_runner,
+    recurrent_split_point,
+    splittable_prefills,
 )
 from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
 from vllm.v1.worker.replayssm_utils import get_replayssm_block_copy_tensors
@@ -216,7 +216,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.load_config = vllm_config.load_config
         self.parallel_config = vllm_config.parallel_config
         self.scheduler_config = vllm_config.scheduler_config
-        self.speculative_config = vllm_config.speculative_config
+        self.speculative_config = vllm_config.runner_speculative_config
         self._draft_workspace_lane = int(
             self.speculative_config is not None
             and self.speculative_config.uses_separate_workspace_lane
@@ -289,7 +289,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.encoder_cache = EncoderCache()
         self.ec_connector = get_ec_connector(vllm_config, self.encoder_cache)
 
-        self.num_speculative_steps = vllm_config.num_speculative_tokens
+        self.num_speculative_steps = vllm_config.uniform_decode_query_len - 1
         num_prefill_lookahead = max(1, vllm_config.num_prefill_lookahead_tokens)
         use_dense_all_token_ids = (
             self.speculative_config is not None
@@ -411,14 +411,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.eplb.prepare_load()
         eplb_models_added = False
         with DeviceMemoryProfiler() as m:
-            model_loader = get_model_loader(self.vllm_config.load_config)
             logger.info_once("Loading model from scratch...")
 
             # Capture warmup providers selected while constructing the model.
             with self.jit_warmup_registry.activate():
-                self.model = model or model_loader.load_model(
-                    vllm_config=self.vllm_config,
-                    model_config=self.vllm_config.model_config,
+                self.model = (
+                    model
+                    if model is not None
+                    else get_model(vllm_config=self.vllm_config)
                 )
             log_layer_backends(self.model, self.vllm_config.model_config)
             if self.lora_config:
@@ -634,6 +634,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # transfer), so draft weights derived from them must follow.
         draft_model = self.get_draft_model()
         if draft_model is not None:
+            from vllm.model_executor.layers.quantization.online.lm_head import (
+                refresh_quantized_lm_heads,
+            )
+
             with set_current_vllm_config(self.vllm_config):
                 refresh_quantized_lm_heads(draft_model)
                 # Drafts that precompute weights from the target's (e.g. a
@@ -903,6 +907,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_blocks=self.kv_cache_config.num_blocks,
         )
 
+    def _pp_rows(self, key: str, num_tokens: int) -> int:
+        """Rows of a PP boundary tensor for `num_tokens` tokens: this TP rank's
+        token shard under sequence-parallel MoE; relayed positions stay whole."""
+        if self.parallel_config.use_sequence_parallel_moe and key != PP_POSITIONS_KEY:
+            return cdiv(num_tokens, self.parallel_config.tensor_parallel_size)
+        return num_tokens
+
+    def _pp_slice(self, num_tokens: int) -> IntermediateTensors:
+        assert self.intermediate_tensors is not None
+        return IntermediateTensors(
+            {
+                key: tensor[: self._pp_rows(key, num_tokens)]
+                for key, tensor in self.intermediate_tensors.tensors.items()
+            }
+        )
+
     @torch.inference_mode()
     @step_eplb_after(is_dummy=True)
     def _dummy_run(
@@ -973,7 +993,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         intermediate_tensors = None
         if not self.is_first_pp_rank:
             assert self.intermediate_tensors is not None
-            intermediate_tensors = self.intermediate_tensors[:num_tokens]
+            intermediate_tensors = self._pp_slice(num_tokens)
 
         if num_active_loras is None:
             num_active_loras = (
@@ -1933,7 +1953,25 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_active_loras=num_active_loras,
             parallel_config=self.parallel_config,
             allow_ubatching=(
-                self.ubatch_runner is not None and not skip_attn_for_dummy_run
+                self.ubatch_runner is not None
+                and not skip_attn_for_dummy_run
+                # A single DP rank splits where recurrent state can pass.
+                and (
+                    self.dp_size > 1
+                    or (
+                        batch_req_state is not None
+                        and recurrent_split_point(
+                            batch_req_state.num_scheduled_tokens,
+                            batch_req_state.num_computed_prefill_tokens_np,
+                            splittable_prefills(
+                                batch_req_state.is_prefilling_np,
+                                batch_req_state.prefill_runs_as_decode_np,
+                            ),
+                            self.ubatch_runner.recurrent_alignment,
+                        )
+                        is not None
+                    )
+                )
             ),
             uniform_decode=uniform_tok_count == self.decode_query_len,
             allow_skip_drafts=scheduler_output.skip_drafts,
@@ -2139,13 +2177,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 for k, v in self.intermediate_tensors.tensors.items():
                     # Some PP transports receive into the persistent tensors.
                     if received[k].data_ptr() != v.data_ptr():
-                        v[:num_tokens].copy_(received[k][:num_tokens])
+                        rows = self._pp_rows(k, num_tokens)
+                        v[:rows].copy_(received[k][:rows])
                 assert self.pp_handler is not None
                 self.pp_handler.receive_positions(
                     intermediate_tensors, model_inputs["positions"], num_tokens
                 )
             n = input_batch.num_tokens_after_padding
-            model_inputs["intermediate_tensors"] = self.intermediate_tensors[:n]
+            model_inputs["intermediate_tensors"] = self._pp_slice(n)
             del intermediate_tensors
 
         # Update the EPLB meta.

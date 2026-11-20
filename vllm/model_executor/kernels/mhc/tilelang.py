@@ -1,8 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import functools
+
 import torch
 
 from vllm.utils.torch_utils import direct_register_custom_op
+
+
+@functools.cache
+def _l2_token_chunk(device: torch.device, row_bytes: int) -> int:
+    """Tokens per pass of the unfused post + pre kernels.
+
+    The pre-norm GEMM and the big-fuse kernel each read the residual streams the
+    post kernel has just written. Passes whose new residual fills half the L2
+    serve both reads from L2, so DRAM carries the residual once instead of
+    three times.
+    """
+    l2_bytes = torch.cuda.get_device_properties(device).L2_cache_size
+    return max(256, l2_bytes // (2 * row_bytes) // 256 * 256)
 
 
 def _hc_prenorm_gemm_outputs(
@@ -931,38 +946,44 @@ def _mhc_fused_post_pre_tilelang_impl(
         residual_cur = (
             residual_flat if reuse_residual else torch.empty_like(residual_flat)
         )
-        _MHC_POST_TILELANG_KERNEL(
-            comb_res_mix_flat,
-            residual_flat,
-            post_layer_mix_flat,
-            x_flat,
-            residual_cur,
-            residual.shape[-2],
-            residual.shape[-1],
+        chunk = _l2_token_chunk(
+            residual.device, hc_hidden_size * residual.element_size()
         )
-        gemm_out_mul, gemm_out_sqrsum = _hc_prenorm_gemm_outputs(
-            residual_cur.view(num_tokens, hc_mult * hidden_size),
-            fn,
-            hidden_size=hidden_size,
-            hc_mult=hc_mult,
-        )
-        _MHC_PRE_BIG_FUSE_TILELANG_KERNEL(
-            gemm_out_mul,
-            gemm_out_sqrsum,
-            hc_scale,
-            hc_base,
-            residual_cur,
-            post_mix_cur,
-            comb_mix_cur,
-            layer_input_cur,
-            rms_eps,
-            hc_pre_eps,
-            hc_sinkhorn_eps,
-            hc_post_mult_value,
-            sinkhorn_repeat,
-            norm_weight=norm_weight,
-            norm_eps=norm_eps,
-        )
+        for start in range(0, num_tokens, chunk):
+            end = min(start + chunk, num_tokens)
+            residual_part = residual_cur[start:end]
+            _MHC_POST_TILELANG_KERNEL(
+                comb_res_mix_flat[start:end],
+                residual_flat[start:end],
+                post_layer_mix_flat[start:end],
+                x_flat[start:end],
+                residual_part,
+                hc_mult,
+                hidden_size,
+            )
+            gemm_out_mul, gemm_out_sqrsum = _hc_prenorm_gemm_outputs(
+                residual_part.view(end - start, hc_hidden_size),
+                fn,
+                hidden_size=hidden_size,
+                hc_mult=hc_mult,
+            )
+            _MHC_PRE_BIG_FUSE_TILELANG_KERNEL(
+                gemm_out_mul,
+                gemm_out_sqrsum,
+                hc_scale,
+                hc_base,
+                residual_part,
+                post_mix_cur[start:end],
+                comb_mix_cur[start:end],
+                layer_input_cur[start:end],
+                rms_eps,
+                hc_pre_eps,
+                hc_sinkhorn_eps,
+                hc_post_mult_value,
+                sinkhorn_repeat,
+                norm_weight=norm_weight,
+                norm_eps=norm_eps,
+            )
 
     return (
         residual_cur.view(*outer_shape, hc_mult, hidden_size),

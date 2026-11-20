@@ -150,6 +150,11 @@ class FlashInferMLASparseTRTLLMBackend(_FlashInferMLASparseBackendBase):
         if kv_cache_dtype == "fp8_ds_mla":
             return f"{cls.get_name()} SM10 does not support fp8_ds_mla kv-cache dtype"
         if kv_cache_dtype == "nvfp4_ds_mla":
+            if parallel_config.decode_context_parallel_size > 1:
+                return (
+                    f"{cls.get_name()} reads nvfp4_ds_mla without DCP: its "
+                    "chunked-context prefill gather is not validated under DCP"
+                )
             if vllm_config.kernel_config.flashinfer_sparse_mla_kernel == "trtllm":
                 return (
                     f"{cls.get_name()} reads nvfp4_ds_mla only with the prims_ts "
@@ -198,6 +203,8 @@ class FlashInferMLASparseSM120Backend(_FlashInferMLASparseBackendBase):
         "fp8",
         "fp8_e4m3",
         "fp8_ds_mla",
+        "nvfp4_ds_mla",
+        "mxfp6_ds_mla",
     ]
 
     @staticmethod
@@ -253,6 +260,8 @@ class FlashInferMLASparseSM120Backend(_FlashInferMLASparseBackendBase):
             "fp8",
             "fp8_e4m3",
             "fp8_ds_mla",
+            "nvfp4_ds_mla",
+            "mxfp6_ds_mla",
         ):
             return "kv_cache_dtype not supported"
         vllm_config = get_current_vllm_config()

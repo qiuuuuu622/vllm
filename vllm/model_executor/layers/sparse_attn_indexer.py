@@ -23,6 +23,8 @@ from vllm.config import (
 from vllm.distributed import (
     get_dcp_group,
     get_pcp_group,
+    get_tensor_model_parallel_rank,
+    get_tensor_model_parallel_world_size,
 )
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
@@ -39,6 +41,9 @@ from vllm.model_executor.kernels.attention.dsa.fused_mqa_topk import (
     fused_mqa_topk_prefill,
     get_fused_mqa_topk_workspaces,
     use_fused_mqa_topk,
+)
+from vllm.model_executor.kernels.attention.dsa.sparse_decode_sm120 import (
+    sparse_decode_topk,
 )
 from vllm.model_executor.layers.indexer_topk import (
     RADIX_TOPK_WORKSPACE_SIZE,
@@ -68,7 +73,7 @@ from vllm.utils.deep_gemm import (
     mqa_logits_use_mx_scales,
 )
 from vllm.utils.import_utils import has_cutedsl
-from vllm.utils.math_utils import round_up
+from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import (
     STR_DTYPE_TO_TORCH_DTYPE,
@@ -85,6 +90,7 @@ from vllm.v1.attention.backends.mla.indexer import (
 from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
 from vllm.v1.attention.ops.pcp import maybe_gather_indexer_k
+from vllm.v1.worker.ubatching import dbo_token_rows
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if TYPE_CHECKING:
@@ -581,6 +587,73 @@ def should_skip_indexer_scoring(
 
 
 @eager_break_during_capture
+def _decode_topk_tp_split(
+    q: tuple[torch.Tensor, torch.Tensor | None],
+    weights: torch.Tensor,
+    kv_cache: torch.Tensor,
+    seq_lens: torch.Tensor,
+    block_table: torch.Tensor,
+    topk_dst: torch.Tensor,
+    topk_tokens: int,
+    max_model_len: int,
+    max_seq_len: int,
+    logits_dtype: torch.dtype,
+    topk_backend: str,
+) -> None:
+    """Decode logits and top-k with the requests split across TP ranks.
+
+    The indexer and its K cache are replicated over the TP group, so each rank
+    scores a contiguous share of the requests and one all-gather assembles
+    every row's selection. Rows are scored independently, so the result equals
+    every rank scoring every request.
+    """
+    from vllm.models.common.ops.sequence_parallel import tp_all_gather
+
+    q_values, q_scale = q
+    batch_size, next_n = q_values.shape[:2]
+    per_rank = cdiv(batch_size, get_tensor_model_parallel_world_size())
+    start = min(get_tensor_model_parallel_rank() * per_rank, batch_size)
+    end = min(start + per_rank, batch_size)
+    local = torch.full(
+        (per_rank * next_n, topk_tokens),
+        -1,
+        dtype=topk_dst.dtype,
+        device=q_values.device,
+    )
+    if end > start:
+        local_seq_lens = seq_lens[start:end]
+        schedule = get_paged_mqa_logits_metadata(
+            local_seq_lens, kv_cache.shape[1], num_compute_units(q_values.device.index)
+        )
+        logits = fp8_fp4_paged_mqa_logits(
+            (q_values[start:end], None if q_scale is None else q_scale[start:end]),
+            kv_cache,
+            weights[start * next_n : end * next_n],
+            local_seq_lens,
+            block_table[start:end],
+            schedule,
+            max_model_len=max_model_len,
+            logits_dtype=logits_dtype,
+        )
+        if not get_indexer_topk(topk_backend).takes_bf16_logits(
+            logits, topk_tokens, logits.shape[0]
+        ):
+            logits = as_fp32_logits(logits, local_seq_lens.view(-1))
+        get_indexer_topk(topk_backend)(
+            logits,
+            local_seq_lens,
+            next_n,
+            local[: (end - start) * next_n],
+            topk_tokens,
+            max_seq_len,
+        )
+    # Every rank before the last non-empty one is full, so the real rows are
+    # the gathered prefix.
+    topk_dst[: batch_size * next_n, :topk_tokens] = tp_all_gather(local)[
+        : batch_size * next_n
+    ]
+
+
 def sparse_attn_indexer(
     hidden_states: torch.Tensor,
     k_cache_prefix: LayerNameType,
@@ -1165,6 +1238,51 @@ def sparse_attn_indexer(
                 weights[:num_padded_tokens],
                 logits_dtype,
             )
+            if (
+                envs.VLLM_SPARSE_INDEXER_TP_SPLIT
+                and get_tensor_model_parallel_world_size() > 1
+                and dcp_world_size == 1
+                and candidate_blocks is None
+                and not needs_padded_path
+                and decode_metadata.indices is None
+            ):
+                _decode_topk_tp_split(
+                    (padded_q_quant_cast, padded_q_scale),
+                    decode_weights,
+                    kv_cache,
+                    seq_lens,
+                    decode_metadata.block_table,
+                    topk_indices_buffer,
+                    topk_tokens,
+                    max_model_len,
+                    attn_metadata_narrowed.max_seq_len,
+                    logits_dtype,
+                    topk_backend,
+                )
+                return topk_indices_buffer
+            if (
+                candidate_blocks is not None
+                and not candidate_write
+                and padded_q_scale is None
+                and dcp_world_size == 1
+                and not needs_padded_path
+                and current_platform.is_device_capability_family(120)
+            ):
+                # Candidate consumers on SM120 score only the candidate tokens.
+                num_rows = num_padded_tokens
+                sparse_decode_topk(
+                    padded_q_quant_cast.view(num_rows, *padded_q_quant_cast.shape[2:]),
+                    decode_weights,
+                    kv_cache,
+                    decode_metadata.block_table[:batch_size],
+                    get_indexer_topk(topk_backend)._row_ends(
+                        seq_lens, next_n, num_rows
+                    ),
+                    candidate_blocks[:num_rows],
+                    candidate_block_size,
+                    topk_indices_buffer[:num_rows, :topk_tokens],
+                )
+                return topk_indices_buffer
             logits = fp8_fp4_paged_mqa_logits(
                 (padded_q_quant_cast, padded_q_scale),
                 kv_cache,
@@ -1468,7 +1586,7 @@ class SparseAttnIndexer(CustomOp):
             self.head_dim,
             self.max_model_len,
             self.max_total_seq_len,
-            self.topk_indices_buffer,
+            dbo_token_rows(self.topk_indices_buffer),
             self.skip_k_cache_insert,
             self.use_pcp,
             self.pcp_shard_decode_requests,
@@ -1478,7 +1596,11 @@ class SparseAttnIndexer(CustomOp):
             self.dcp_world_size,
             self._parallel_config.cp_kv_cache_interleave_size,
             self.skip_topk_buffer_clear,
-            candidate_blocks=self.candidate_blocks,
+            candidate_blocks=(
+                None
+                if self.candidate_blocks is None
+                else dbo_token_rows(self.candidate_blocks)
+            ),
             candidate_block_size=self.candidate_block_size,
             candidate_write=self.candidate_write,
             topk_backend=self.topk_backend,
@@ -1529,10 +1651,14 @@ class SparseAttnIndexer(CustomOp):
                 self.head_dim,
                 self.max_model_len,
                 self.max_total_seq_len,
-                self.topk_indices_buffer,
+                dbo_token_rows(self.topk_indices_buffer),
                 skip_k_cache_insert=self.skip_k_cache_insert,
                 compress_ratio=self.compress_ratio,
-                candidate_blocks=self.candidate_blocks,
+                candidate_blocks=(
+                    None
+                    if self.candidate_blocks is None
+                    else dbo_token_rows(self.candidate_blocks)
+                ),
                 candidate_block_size=self.candidate_block_size,
                 candidate_write=self.candidate_write,
                 use_pcp=self.use_pcp,
@@ -1591,7 +1717,7 @@ class SparseAttnIndexer(CustomOp):
 
         kv_cache = self.k_cache.kv_cache
         topk_tokens = self.topk_tokens
-        topk_indices_buffer = self.topk_indices_buffer
+        topk_indices_buffer = dbo_token_rows(self.topk_indices_buffer)
         slot_mapping = attn_metadata_narrowed.slot_mapping
         has_decode = attn_metadata_narrowed.num_decodes > 0
         has_prefill = attn_metadata_narrowed.num_prefills > 0

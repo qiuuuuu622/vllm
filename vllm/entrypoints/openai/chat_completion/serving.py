@@ -11,6 +11,7 @@ from typing import Any, Final, cast
 
 from fastapi import Request
 
+import vllm.envs as envs
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.generate.base.protocol import (
     DeltaMessage,
@@ -754,11 +755,15 @@ class OpenAIServingChat(GenerateBaseServing):
                     if delta_message is None:
                         # NOTE: If return_token_ids or logprobs are enabled, we
                         # still need to send a chunk even if delta_message is None
-                        # to ensure all tokens are included in the response
+                        # to ensure all tokens are included in the response.
+                        # VLLM_STREAM_EMPTY_DELTAS also sends one per step that
+                        # generated tokens, so a stream stays live while the
+                        # parser withholds text.
                         if (
                             output.finish_reason is None
                             and logprobs is None
                             and (not request.return_token_ids or hide_stream_metadata)
+                            and not (envs.VLLM_STREAM_EMPTY_DELTAS and output.token_ids)
                         ):
                             continue
                         delta_message = DeltaMessage()
