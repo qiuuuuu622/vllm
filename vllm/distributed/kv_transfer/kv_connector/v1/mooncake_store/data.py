@@ -211,11 +211,16 @@ class MooncakeLookupResult:
         tail_key_boundaries: Hash boundary used to store each cache group's
             tail block when `hit_length` does not identify its store key.
             There is one entry per group for every nonzero hit.
+        shared_prefix_boundary: Longest single-group hit when a
+            sparse-retention group (Mamba, sliding window) cut `hit_length`,
+            else 0. The scheduler pins it as the request's shared-prefix
+            junction so the recompute retains that group's state there.
 
     """
 
     hit_length: int
     tail_key_boundaries: tuple[TailKeyBoundary, ...] = ()
+    shared_prefix_boundary: int = 0
 
 
 @dataclass(slots=True)

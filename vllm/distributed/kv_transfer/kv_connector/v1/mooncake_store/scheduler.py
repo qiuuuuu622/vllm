@@ -248,6 +248,11 @@ class MooncakeStoreScheduler:
             # Lookup not ready yet; scheduler will retry on a later step.
             return None, False
         num_external_hit_tokens = lookup_result.hit_length
+        self._pin_shared_prefix_junction(
+            request,
+            lookup_result.shared_prefix_boundary,
+            max(num_computed_tokens, num_external_hit_tokens),
+        )
 
         if num_external_hit_tokens < num_computed_tokens:
             need_to_allocate = 0
@@ -273,6 +278,21 @@ class MooncakeStoreScheduler:
         )
 
         return need_to_allocate, self.load_async
+
+    def _pin_shared_prefix_junction(
+        self, request: Request, junction: int, hit_end: int
+    ) -> None:
+        """Pin a junction where a sparse group cut the store hit.
+
+        Core's `get_computed_blocks` does the same for a local hit, so the
+        recompute retains the Mamba / sliding-window state at the full-attention
+        hit boundary and the next request sharing the prefix can load it.
+        """
+        coord = self._store_coord
+        if coord is None or coord.retention_interval is None or junction <= hit_end:
+            return
+        # Never lower a junction the local prefix cache already set.
+        request.shared_prefix_boundary = max(request.shared_prefix_boundary, junction)
 
     def update_state_after_alloc(
         self,

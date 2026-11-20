@@ -1156,6 +1156,38 @@ def test_get_num_new_matched_tokens_async_defers_then_reports():
     assert sched.load_specs["r1"].tail_key_boundaries == (boundary,)
 
 
+def test_get_num_new_matched_tokens_pins_store_junction():
+    """A store hit cut by a sparse group pins the junction, even with nothing
+    to load, and never lowers one the local prefix cache set."""
+    vllm_config = create_vllm_config(
+        kv_connector="MooncakeStoreConnector", kv_role="kv_both"
+    )
+    kv_cache_config = _make_kv_cache_config()
+    kv_cache_config.prefix_cache_retention_interval = 0
+    with (
+        set_current_vllm_config(vllm_config),
+        patch(
+            "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store."
+            "scheduler.LookupKeyClient"
+        ) as mock_client_cls,
+    ):
+        sched = scheduler.MooncakeStoreScheduler(vllm_config, kv_cache_config)
+    block_size = sched._block_size
+    request = MagicMock()
+    request.num_tokens = 8 * block_size
+    request.shared_prefix_boundary = 0
+    mock_client_cls.return_value.lookup.return_value = MooncakeLookupResult(
+        0, shared_prefix_boundary=6 * block_size
+    )
+
+    assert sched.get_num_new_matched_tokens(request, 0) == (0, False)
+    assert request.shared_prefix_boundary == 6 * block_size
+
+    request.shared_prefix_boundary = 7 * block_size
+    sched.get_num_new_matched_tokens(request, 0)
+    assert request.shared_prefix_boundary == 7 * block_size
+
+
 def test_protocol_tags_are_distinct_and_non_empty():
     """Protocol tags must be unique and non-empty to avoid collision."""
     tags = {protocol.LOOKUP_MSG, protocol.RESET_MSG}
@@ -1173,6 +1205,7 @@ def test_lookup_response_round_trip_preserves_tail_keys():
             TailKeyBoundary(group_id=0, num_tokens=24),
             TailKeyBoundary(group_id=1, num_tokens=20),
         ),
+        shared_prefix_boundary=32,
     )
 
     assert protocol.decode_lookup_response(protocol.encode_lookup_response(result)) == (

@@ -2651,20 +2651,21 @@ class MooncakeStoreWorker:
             self.hash_block_size,
             exists_set,
         )
-        load_masks, hit_length = self.coord.find_longest_cache_hit(
+        load_masks, hit_length, junction = self.coord.find_cache_hit_and_junction(
             block_hashes,
             token_len,
             cached_block_pool,
         )
+        usable_length = self.coord.align_lookup_length(num_tokens - 1)
         if hit_length >= num_tokens:
-            usable_length = self.coord.align_lookup_length(num_tokens - 1)
             if usable_length <= 0:
                 return MooncakeLookupResult(0), ()
-            load_masks, hit_length = self.coord.find_longest_cache_hit(
+            load_masks, hit_length, junction = self.coord.find_cache_hit_and_junction(
                 block_hashes,
                 usable_length,
                 cached_block_pool,
             )
+        junction = min(junction, usable_length)
         return (
             MooncakeLookupResult(
                 hit_length,
@@ -2674,6 +2675,7 @@ class MooncakeStoreWorker:
                     cached_block_pool,
                     load_masks,
                 ),
+                junction if junction > hit_length else 0,
             ),
             load_masks,
         )
