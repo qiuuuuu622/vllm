@@ -1190,6 +1190,16 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             )
 
         shardq_exchanges = 0
+        # A pure-prefill DCP step attends the all-gathered context with this
+        # rank's heads: no query all-gather and no LSE combine.
+        dcp_gather = (
+            getattr(attn_metadata, "dcp_prefill_gather", None)
+            if self.impl.dcp_world_size > 1
+            and not self.use_pcp
+            and mqa_q_prepared is None
+            and q_dcp_replicated is None
+            else None
+        )
         if num_mqa_tokens > 0:
             has_mla_lora = hasattr(self.kv_b_proj, "apply_mla_absorbed_kv_b_lora")
             use_fused_v_up_proj = self.W_UV_dcp is not None and not has_mla_lora
@@ -1205,6 +1215,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     q[:num_mqa_tokens],
                     qrep_decode=False,
                     fused_q_heads=self._fused_decode_query_heads(attn_metadata),
+                    gather_dcp_query=dcp_gather is None,
                 )
             shardq = getattr(attn_metadata, "shardq", None)
             mqa_metadata = attn_metadata
@@ -1223,14 +1234,21 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             # call decode attn
             if not self.impl.is_sparse:
                 assert attn_metadata.decode is not None
-            attn_out, lse = self.impl.forward_mqa(mqa_q, kv_cache, mqa_metadata, self)  # type: ignore[attr-defined]
+            impl = cast(Any, self.impl)
+            if dcp_gather is not None:
+                attn_out = impl.forward_mqa_dcp_gathered(
+                    mqa_q, kv_cache, mqa_metadata, dcp_gather, self
+                )
+                lse = None
+            else:
+                attn_out, lse = impl.forward_mqa(mqa_q, kv_cache, mqa_metadata, self)
             if shardq is not None:
                 with shardq_exchange_handoff(attn_out):
                     attn_out = unshard_out(attn_out, shardq, decode_out)
                 shardq_exchanges += 1
 
             # correct dcp attn_out with lse.
-            if self.impl.dcp_world_size > 1:
+            if self.impl.dcp_world_size > 1 and dcp_gather is None:
                 assert lse is not None
                 assert self.dcp_manager is not None
                 decode_metadata = getattr(attn_metadata, "decode", None)
@@ -1279,7 +1297,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     attn_out = finalize_mla_pcp_decode(attn_out, self.num_heads)
 
             # v_up projection, unless the DCP merge already applied it
-            if not use_fused_v_up_proj:
+            if not use_fused_v_up_proj or dcp_gather is not None:
                 self._v_up_proj(attn_out, out=mqa_output_slice)
 
         if self.use_shardq:
@@ -1388,6 +1406,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         mqa_q: torch.Tensor,
         qrep_decode: bool,
         fused_q_heads: int | None = None,
+        gather_dcp_query: bool = True,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         fp8_attention = is_quantized_kv_cache(self.kv_cache_dtype)
         mqa_q_nope, mqa_q_pe = mqa_q.split(
@@ -1501,7 +1520,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 if isinstance(mqa_q, tuple):
                     # concatenate mqa_ql_nope and mqa_q_pe -> (B, N, L + P)
                     mqa_q = torch.cat(mqa_q, dim=-1)
-                if not qrep_decode:
+                if not qrep_decode and gather_dcp_query:
                     assert self.dcp_manager.query_gather is not None
                     mqa_q = self.dcp_manager.query_gather(mqa_q)
         return mqa_q

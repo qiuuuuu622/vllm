@@ -262,6 +262,41 @@ class SparseMLAPrefillMetadata(MLACommonPrefillMetadata):
     route: SparseMLAPrefillRoute = field(kw_only=True)
 
 
+# The sparse kernels read KV as 64-row pages.
+DCP_GATHER_PAGE_ROWS = 64
+
+
+@dataclass(frozen=True)
+class DCPPrefillGather:
+    """Layout of a pure-prefill DCP step's context, all-gathered per layer.
+
+    Each rank packs its shard of every request's context (a whole number of
+    interleave groups per request, from `workspace_starts[r]`) into `shard_rows`
+    rows, read from the paged cache at `local_blocks` / `local_offsets`. The
+    all-gather concatenates the shards rank-major, so the whole context is
+    addressable as `owner * shard_rows + workspace_starts[r] + local_index`, the
+    de-interleave of `triton_convert_req_index_to_global_index`.
+    """
+
+    workspace_starts: torch.Tensor  # int32 [num_reqs]
+    local_blocks: torch.Tensor  # int32 [num_rows]
+    local_offsets: torch.Tensor  # int32 [num_rows]
+    num_rows: int
+    shard_rows: int
+
+
+def dcp_prefill_gather_shard_rows(vllm_config: "VllmConfig") -> int:
+    """Rows of one rank's shard the DCP prefill gather workspace holds: a
+    max-length request in whole interleave groups, plus slack for the rounding of
+    the other requests of a step. Steps beyond it keep the query all-gather."""
+    parallel_config = vllm_config.parallel_config
+    interleave = parallel_config.cp_kv_cache_interleave_size
+    group = interleave * parallel_config.decode_context_parallel_size
+    rows = math.ceil(vllm_config.model_config.max_model_len / group) * interleave
+    rows += 16 * interleave
+    return math.ceil(rows / DCP_GATHER_PAGE_ROWS) * DCP_GATHER_PAGE_ROWS
+
+
 @dataclass(kw_only=True)
 class SparseMLACommonMetadata(MLACommonMetadata[MLACommonDecodeMetadata]):
     block_table: torch.Tensor
@@ -280,6 +315,8 @@ class SparseMLACommonMetadata(MLACommonMetadata[MLACommonDecodeMetadata]):
     shardq: ShardQMetadata | None = None
     # Index of the first query token's top-k in the top-k buffer.
     topk_start: int = 0
+    # Set on pure-prefill DCP steps whose context fits the gather workspace.
+    dcp_prefill_gather: DCPPrefillGather | None = None
 
 
 T = TypeVar("T", bound=SparseMLACommonMetadata)
@@ -410,6 +447,13 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         layers = vllm_config.compilation_config.static_forward_context
         self.use_shardq = any(
             getattr(layers[name], "use_shardq", False) for name in layer_names
+        )
+        self.dcp_gather_shard_rows = (
+            dcp_prefill_gather_shard_rows(vllm_config)
+            if self.dcp_world_size > 1
+            and not self.use_pcp
+            and getattr(attention_layer.impl, "supports_dcp_prefill_gather", False)
+            else 0
         )
 
     def _init_reorder_batch_threshold(
@@ -594,7 +638,48 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         )
         if shardq_split is not None:
             metadata.shardq = build_shardq_metadata(shardq_split, metadata, self.device)
+        if self.dcp_gather_shard_rows and num_prefills and not num_decode_tokens:
+            metadata.dcp_prefill_gather = self._build_dcp_prefill_gather(
+                common_attn_metadata
+            )
         return metadata
+
+    def _build_dcp_prefill_gather(
+        self, common_attn_metadata: "CommonAttentionMetadata"
+    ) -> DCPPrefillGather | None:
+        seq_lens = common_attn_metadata.seq_lens_cpu_upper_bound
+        if seq_lens is None:
+            return None
+        interleave = self.cp_kv_cache_interleave_size
+        group = interleave * self.dcp_world_size
+        capacity = (seq_lens[: common_attn_metadata.num_reqs] + group - 1) // group
+        capacity = (capacity * interleave).to(torch.int32)
+        num_rows = int(capacity.sum())
+        shard_rows = triton.cdiv(num_rows, DCP_GATHER_PAGE_ROWS) * DCP_GATHER_PAGE_ROWS
+        if shard_rows > self.dcp_gather_shard_rows:
+            return None
+        starts = torch.cumsum(capacity, 0, dtype=torch.int32) - capacity
+        workspace_starts = async_tensor_h2d(starts, device=self.device)
+        req = torch.repeat_interleave(
+            torch.arange(len(capacity), device=self.device),
+            async_tensor_h2d(capacity, device=self.device),
+            output_size=num_rows,
+        )
+        local = (
+            torch.arange(num_rows, dtype=torch.int32, device=self.device)
+            - workspace_starts[req]
+        )
+        block_size = self.kv_cache_spec.block_size
+        block_table = common_attn_metadata.block_table_tensor
+        # Rows past a request's KV never appear in its top-k; any slot will do.
+        block_idx = (local // block_size).clamp_(max=block_table.shape[1] - 1)
+        return DCPPrefillGather(
+            workspace_starts=workspace_starts,
+            local_blocks=block_table[req, block_idx].clamp_(min=0),
+            local_offsets=local % block_size,
+            num_rows=num_rows,
+            shard_rows=shard_rows,
+        )
 
     def _prefill_route(
         self,

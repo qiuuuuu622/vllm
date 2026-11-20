@@ -2,14 +2,20 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """SM120 implementation variant for `FLASHINFER_MLA_SPARSE_SM120`."""
 
+import functools
 from typing import TYPE_CHECKING, ClassVar, cast
 
 import torch
+import torch.distributed as dist
 
 import vllm.envs as envs
 from vllm.config import get_current_vllm_config
+from vllm.distributed import get_dcp_group
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
+    DCP_GATHER_PAGE_ROWS,
+    DCPPrefillGather,
     SparseMLACommonImpl,
+    dcp_prefill_gather_shard_rows,
 )
 from vllm.v1.attention.backend import AttentionLayer, AttentionType
 from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import (
@@ -22,9 +28,27 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
     flat_kv_row_view,
     triton_convert_req_index_to_global_index,
 )
+from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 if TYPE_CHECKING:
     from vllm.model_executor.models.deepseek_v2 import Indexer
+
+
+@functools.cache
+def _dcp_gather_workspace(
+    shard_rows: int, world_size: int, row_bytes: int, slots: int, device: int
+) -> tuple[tuple[torch.Tensor, torch.Tensor], ...]:
+    """Per-microbatch (shard, gathered) row buffers shared by every layer. They
+    are allocated with the model, so the KV cache is sized around them."""
+    return tuple(
+        (
+            torch.empty((shard_rows, row_bytes), dtype=torch.uint8, device=device),
+            torch.empty(
+                (world_size * shard_rows, row_bytes), dtype=torch.uint8, device=device
+            ),
+        )
+        for _ in range(slots)
+    )
 
 
 def _kv_scale_format_for_model(model_type: str | None) -> str:
@@ -43,6 +67,9 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
     supports_shardq: ClassVar[bool] = True
     can_return_lse_for_decode = True
     supports_dcp = True
+    # Pure-prefill DCP steps attend the all-gathered context
+    # (`forward_mqa_dcp_gathered`).
+    supports_dcp_prefill_gather: ClassVar[bool] = True
     # FlashInfer SM120 sparse MLA returns base-2 softmax LSE.
     lse_base_on_e = False
     # The kernel reads explicit top-k rows; the DCP index conversion maps them
@@ -119,6 +146,19 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
         assert self.topk_indices_buffer is not None
 
         self.supports_quant_query_input = False
+        parallel_config = vllm_config.parallel_config
+        self.dcp_gather_workspace: tuple[tuple[torch.Tensor, ...], ...] = ()
+        if (
+            self.dcp_world_size > 1
+            and parallel_config.prefill_context_parallel_size == 1
+        ):
+            self.dcp_gather_workspace = _dcp_gather_workspace(
+                dcp_prefill_gather_shard_rows(vllm_config),
+                self.dcp_world_size,
+                self.get_fp8_ds_mla_row_bytes(),
+                2 if parallel_config.use_ubatching else 1,
+                torch.accelerator.current_device_index(),
+            )
 
     def forward_mqa(
         self,
@@ -204,6 +244,63 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
             output = torch.cat(outputs) if len(outputs) > 1 else outputs[0]
             return output, None
 
+    def forward_mqa_dcp_gathered(
+        self,
+        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        kv_c_and_k_pe_cache: torch.Tensor,
+        attn_metadata: FlashInferMLASparseMetadata,
+        gather: DCPPrefillGather,
+        layer: AttentionLayer,
+    ) -> torch.Tensor:
+        """Attend a pure-prefill DCP step's queries, this rank's heads, over the
+        whole context: every rank's shard of it all-gathered rank-major."""
+        if isinstance(q, tuple):
+            q = torch.cat(q, dim=-1)
+        num_tokens = q.shape[0]
+        block_size = attn_metadata.block_size
+        kv_rows, block_stride_rows = flat_kv_row_view(kv_c_and_k_pe_cache, block_size)
+        shard, gathered = self.dcp_gather_workspace[dbo_current_ubatch_id()]
+        shard = shard[: gather.shard_rows]
+        gathered = gathered[: self.dcp_world_size * gather.shard_rows]
+        local_rows = (
+            gather.local_blocks.to(torch.int64) * block_stride_rows
+            + gather.local_offsets
+        )
+        torch.index_select(
+            kv_rows.view(torch.uint8), 0, local_rows, out=shard[: gather.num_rows]
+        )
+        dist.all_gather_into_tensor(gathered, shard, group=get_dcp_group().device_group)
+
+        assert self.topk_indices_buffer is not None
+        topk_start = attn_metadata.topk_start
+        topk = self.topk_indices_buffer[topk_start : topk_start + num_tokens]
+        req_ids = attn_metadata.req_id_per_token[:num_tokens]
+        gathered_topk = cast(
+            torch.Tensor,
+            triton_convert_req_index_to_global_index(
+                req_ids,
+                attn_metadata.block_table,
+                topk,
+                BLOCK_SIZE=block_size,
+                BLOCK_STRIDE_ROWS=block_stride_rows,
+                NUM_TOPK_TOKENS=topk.shape[1],
+                HAS_PREFILL_WORKSPACE=True,
+                prefill_workspace_request_ids=req_ids,
+                prefill_workspace_starts=gather.workspace_starts,
+                prefill_workspace_rank_stride=gather.shard_rows,
+                dcp_size=self.dcp_world_size,
+                dcp_rank=self.dcp_rank,
+                cp_kv_cache_interleave_size=attn_metadata.cp_kv_cache_interleave_size,
+            ),
+        )
+        output, _ = self._run_sparse_kernel(
+            q,
+            gathered.view(-1, DCP_GATHER_PAGE_ROWS, gathered.shape[-1]),
+            gathered_topk,
+            return_lse=False,
+        )
+        return output
+
     def _forward_mqa_kernel(
         self,
         q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
@@ -241,6 +338,7 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
         kv_cache: torch.Tensor,
         topk_indices_physical: torch.Tensor,
         valid_counts: torch.Tensor | None = None,
+        return_lse: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         num_actual_toks = q.shape[0]
 
@@ -250,7 +348,7 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
         )
 
         lse = None
-        if self.need_to_return_lse_for_decode:
+        if return_lse and self.need_to_return_lse_for_decode:
             # Outputs must outlive scratch reuse by another layer or launch.
             lse = q.new_empty((num_actual_toks, q.shape[1]), dtype=torch.float32)
 
