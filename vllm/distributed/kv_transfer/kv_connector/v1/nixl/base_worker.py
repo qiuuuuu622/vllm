@@ -12,7 +12,7 @@ import threading
 import time
 import uuid
 from collections import defaultdict
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
@@ -184,14 +184,31 @@ class _RemoteStage:
 
 
 def _spans_block_rows(
-    layout: str, block_lens: Sequence[int], block_strides: Sequence[int] | None
+    layout: str,
+    block_lens: Sequence[int],
+    block_strides: Sequence[int] | None,
+    region_members: Sequence[Sequence[str]] = (),
+    packed_member_layouts: Mapping[str, tuple[int, int]] | None = None,
+    layer_group_ids: Mapping[str, int] | None = None,
 ) -> bool:
     """Whether a block-outermost KV cache registers regions over whole block
-    rows (every layer's page) rather than one layer's page each."""
+    rows (multiple layers' pages in one region) rather than one layer's page
+    each."""
+    if not KVCacheLayout[layout].is_block_outermost:
+        return False
+    if packed_member_layouts:
+        return True
     strides = block_strides or block_lens
-    return KVCacheLayout[layout].is_block_outermost and any(
-        length >= stride for length, stride in zip(block_lens, strides)
-    )
+    if not region_members:
+        return any(length >= stride for length, stride in zip(block_lens, strides))
+    for length, stride, members in zip(block_lens, strides, region_members):
+        if length < stride or len(members) <= 1:
+            continue
+        if not layer_group_ids:
+            return True
+        if len({layer_group_ids.get(m) for m in members}) < len(members):
+            return True
+    return False
 
 
 class NixlBaseConnectorWorker:
@@ -2044,6 +2061,9 @@ class NixlBaseConnectorWorker:
                 self.kv_cache_layout,
                 self.block_len_per_layer,
                 self.block_stride_per_layer,
+                self.region_members,
+                self._packed_member_layouts,
+                self.kv_cache_config.transfer_group_index_by_layer,
             )
         ):
             # A stage's row holds other layers than the puller's row.
@@ -2922,11 +2942,19 @@ class NixlBaseConnectorWorker:
         draft's group on the stages before the last); it then has no pair of
         that group, so its reads skip the group."""
         if _spans_block_rows(
-            self.kv_cache_layout, self.block_len_per_layer, self.block_stride_per_layer
+            self.kv_cache_layout,
+            self.block_len_per_layer,
+            self.block_stride_per_layer,
+            self.region_members,
+            self._packed_member_layouts,
+            self.kv_cache_config.transfer_group_index_by_layer,
         ) or _spans_block_rows(
             nixl_agent_meta.kv_cache_layout,
             nixl_agent_meta.block_lens,
             nixl_agent_meta.block_strides,
+            nixl_agent_meta.region_members,
+            nixl_agent_meta.packed_member_layouts,
+            nixl_agent_meta.layer_group_ids,
         ):
             # A stage's row holds other layers than this worker's row.
             raise NotImplementedError(
@@ -4200,7 +4228,9 @@ class NixlBaseConnectorWorker:
                 num_decode_blocks = len(decode_block_ids[i])
                 assert num_decode_blocks <= len(prefill_group)
                 if num_decode_blocks < len(prefill_group):
-                    prefill_block_ids[i] = prefill_group[-num_decode_blocks:]
+                    prefill_block_ids[i] = (
+                        prefill_group[-num_decode_blocks:] if num_decode_blocks else []
+                    )
         else:
             # (NOTE: ZhanqiuHu) HeteroTP can cause different kernel block counts
             # due to logical block rounding.
@@ -4235,7 +4265,9 @@ class NixlBaseConnectorWorker:
                     )
                     num_blocks = min(num_decode_blocks, num_prefill_blocks)
                     if num_decode_blocks < num_prefill_blocks:
-                        prefill_block_ids[i] = prefill_group[-num_blocks:]
+                        prefill_block_ids[i] = (
+                            prefill_group[-num_blocks:] if num_blocks else []
+                        )
                     else:
                         decode_block_ids[i] = decode_block_ids[i][:num_blocks]
                 elif (
@@ -4243,7 +4275,9 @@ class NixlBaseConnectorWorker:
                     and num_decode_blocks < num_prefill_blocks
                 ):
                     # Partial prefix cache hit for FA group.
-                    prefill_block_ids[i] = prefill_group[-num_decode_blocks:]
+                    prefill_block_ids[i] = (
+                        prefill_group[-num_decode_blocks:] if num_decode_blocks else []
+                    )
                 else:
                     # TODO Handle prefix caching with different block_sizes
                     # Allocation rounding legitimately leaves up to
