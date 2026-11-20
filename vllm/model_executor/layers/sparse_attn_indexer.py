@@ -94,6 +94,7 @@ from vllm.v1.worker.ubatching import (
     dbo_comm_handoff,
     dbo_handoff_slot,
     dbo_token_rows,
+    dbo_yield_count,
 )
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -926,13 +927,19 @@ def sparse_attn_indexer(
             prefill_q, prefill_weights = q_quant[indices], weights[indices]
             if q_scale is not None:
                 prefill_q_scale = q_scale[indices]
+        # A chunk continuing a request reuses the K its first chunk gathered,
+        # unless this microbatch yielded since (a DBO hand-off at the DCP
+        # merge): the other microbatch gathers into the same workspace.
+        k_gathered_at = None
         for chunk in prefill_metadata.chunks:
             cu_seqlen_ks = chunk.cu_seqlen_ks
             cu_seqlen_ke = chunk.cu_seqlen_ke
             assert chunk.local_cu_seq_lens is not None
             k_quant = k_quant_full[: chunk.max_local_total_seq_lens]
             k_scale = k_scale_full[: chunk.max_local_total_seq_lens]
-            if not chunk.skip_kv_gather and chunk.local_total_seq_lens > 0:
+            if chunk.local_total_seq_lens > 0 and (
+                not chunk.skip_kv_gather or k_gathered_at != dbo_yield_count()
+            ):
                 ops.cp_gather_indexer_k_quant_cache(
                     kv_cache,
                     k_quant,
@@ -940,6 +947,7 @@ def sparse_attn_indexer(
                     chunk.block_table,
                     chunk.local_cu_seq_lens,
                 )
+                k_gathered_at = dbo_yield_count()
 
             row_start, row_end = chunk.token_start, chunk.token_end
 

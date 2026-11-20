@@ -52,6 +52,8 @@ class UBatchContext:
         # `dbo_handoff_slot` state: None outside a slot, else whether the
         # slot's hand-off was taken.
         self.handoff_taken: bool | None = None
+        # Times this microbatch has yielded to its peer (`dbo_yield_count`).
+        self.num_yields = 0
 
     def __enter__(self):
         global _CURRENT_CONTEXTS, _THREAD_ID_TO_CONTEXT
@@ -106,6 +108,7 @@ class UBatchContext:
         # forward may run under one of its own (a sub-batch's, see
         # override_forward_context).
         self.forward_context = forward_context._forward_context
+        self.num_yields += 1
 
         self.cpu_signal_event.set()
         self.cpu_wait_event.wait()
@@ -217,6 +220,18 @@ dbo_switch_to_comm_sync = _register_ubatch_function(UBatchContext.switch_to_comm
 dbo_switch_to_compute_sync = _register_ubatch_function(
     UBatchContext.switch_to_compute_sync
 )
+
+
+def dbo_yield_count() -> int:
+    """Times the calling microbatch has yielded to its peer; 0 without DBO.
+
+    Data a microbatch writes to a buffer both microbatches share (the
+    workspace under all-reduce-overlap) stays valid only until its next
+    yield: the peer may overwrite it meanwhile.
+    """
+    if len(_THREAD_ID_TO_CONTEXT) == 0:
+        return 0
+    return _current_ubatch_context().num_yields
 
 
 def _current_ubatch_context() -> UBatchContext:
