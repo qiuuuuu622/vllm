@@ -139,6 +139,24 @@ def test_mla_dcp_source_ranks(
     assert mapping.all_source_ranks == expected_ranks
 
 
+@pytest.mark.parametrize("tp_rank", range(4))
+def test_hybrid_dcp_prefill_reads_ssm_from_the_matching_rank(tp_rank):
+    """A non-DCP decode reads a DCP prefill's MLA shards from every rank, but
+    its TP-sharded SSM state only from the rank holding the same heads."""
+    mapping = _compute_mapping(
+        tp_rank=tp_rank,
+        tp_size=4,
+        remote_tp_size=4,
+        is_mla=True,
+        num_kv_heads=1,
+        group_spec_types=(AttentionSpec, MambaSpec),
+        remote_dcp_size=4,
+    )
+
+    assert mapping.source_ranks_per_group == ((0, 1, 2, 3), (tp_rank,))
+    assert mapping.all_source_ranks == (0, 1, 2, 3)
+
+
 @pytest.mark.parametrize(
     "tp_size,remote_tp_size,dcp_size,remote_dcp_size",
     [

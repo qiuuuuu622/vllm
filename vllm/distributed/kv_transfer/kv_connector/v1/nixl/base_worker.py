@@ -2953,10 +2953,18 @@ class NixlBaseConnectorWorker:
             f"DCP sizes must divide one another: local={self.dcp_size}, "
             f"remote={remote_dcp_size} (engine {remote_engine_id})."
         )
-        if self._has_mamba and self.dcp_size != remote_dcp_size:
+        # A non-DCP decode pulls a DCP prefill's MLA shards from every rank and
+        # its TP-sharded SSM state from the matching rank.
+        if (
+            self._has_mamba
+            and self.dcp_size != remote_dcp_size
+            and (self.dcp_size > 1 or self._TRANSFER_MODE != "pull")
+        ):
             raise RuntimeError(
-                "Hybrid MLA+Mamba NIXL transfers require matching DCP sizes, "
-                f"got local={self.dcp_size}, remote={remote_dcp_size}."
+                "Hybrid MLA+Mamba NIXL transfers with different DCP sizes only "
+                "support pulling from a DCP prefill into a non-DCP decode: "
+                f"local DCP={self.dcp_size}, remote DCP={remote_dcp_size}, "
+                f"transfer_mode={self._TRANSFER_MODE}."
             )
         if self._dcp_replicated_groups and (
             self.dcp_size > 1 or (remote_dcp_size > 1 and self._TRANSFER_MODE != "pull")
