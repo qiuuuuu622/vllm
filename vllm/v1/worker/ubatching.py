@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import threading
+from contextlib import contextmanager
 
 import torch
 
@@ -48,6 +49,9 @@ class UBatchContext:
         self.schedule = schedule
         self.token_offset = token_offset
         self.recv_hook = None
+        # `dbo_handoff_slot` state: None outside a slot, else whether the
+        # slot's hand-off was taken.
+        self.handoff_taken: bool | None = None
 
     def __enter__(self):
         global _CURRENT_CONTEXTS, _THREAD_ID_TO_CONTEXT
@@ -213,6 +217,68 @@ dbo_switch_to_comm_sync = _register_ubatch_function(UBatchContext.switch_to_comm
 dbo_switch_to_compute_sync = _register_ubatch_function(
     UBatchContext.switch_to_compute_sync
 )
+
+
+def _current_ubatch_context() -> UBatchContext:
+    return _CURRENT_CONTEXTS[_THREAD_ID_TO_CONTEXT[threading.get_ident()]]
+
+
+def dbo_comm_handoff(collective, *args, schedule: str = "all-reduce-overlap", **kwargs):
+    """Run `collective` on the DBO comm stream while the other microbatch computes.
+
+    The comm stream first waits on the compute stream, so the collective sees
+    every earlier write of its inputs and runs after every earlier read of the
+    blocks its output reuses; the compute stream waits for it before this
+    microbatch resumes. Inputs must stay referenced until this returns. Runs
+    inline outside `schedule` and during graph capture. Inside a
+    `dbo_handoff_slot` whose hand-off was taken, it runs on the comm stream
+    without yielding.
+    """
+    if torch.cuda.is_current_stream_capturing() or not dbo_enabled(schedule):
+        return collective(*args, **kwargs)
+    ctx = _current_ubatch_context()
+    ctx.switch_to_comm_sync(schedule)
+    output = collective(*args, **kwargs)
+    if ctx.handoff_taken:
+        ctx.switch_to_compute_sync()
+        return output
+    ctx.yield_and_switch_from_comm_to_compute(schedule)
+    if ctx.handoff_taken is False:
+        ctx.handoff_taken = True
+    return output
+
+
+@contextmanager
+def dbo_handoff_slot(enabled: bool = True, schedule: str = "all-reduce-overlap"):
+    """Make each microbatch take exactly one `dbo_comm_handoff` inside the block.
+
+    Microbatches yield to each other in lockstep, so they must take the same
+    hand-offs; a microbatch with one more ends waiting for a peer that has
+    finished. Code whose collectives depend on the microbatch's data (planned
+    chunks, optional paths) runs inside a slot: its first collective is handed
+    off, later ones stay on the comm stream without yielding, and a microbatch
+    that ran none takes an empty hand-off when the block ends.
+    """
+    if (
+        not enabled
+        or torch.cuda.is_current_stream_capturing()
+        or not dbo_enabled(schedule)
+    ):
+        yield
+        return
+    ctx = _current_ubatch_context()
+    assert ctx.handoff_taken is None, "DBO hand-off slots do not nest"
+    ctx.handoff_taken = False
+    try:
+        yield
+    finally:
+        taken, ctx.handoff_taken = ctx.handoff_taken, None
+    if not taken:
+        dbo_comm_handoff(_no_collective, schedule=schedule)
+
+
+def _no_collective() -> None:
+    return None
 
 
 def dbo_register_recv_hook(recv_hook):

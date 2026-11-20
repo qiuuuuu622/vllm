@@ -34,7 +34,11 @@ from vllm.v1.attention.ops.packed_mla_cache import (
     write_mxfp6_mla_cache,
     write_nvfp4_mla_cache,
 )
-from vllm.v1.worker.ubatching import dbo_current_ubatch_id
+from vllm.v1.worker.ubatching import (
+    dbo_comm_handoff,
+    dbo_current_ubatch_id,
+    dbo_token_rows,
+)
 
 if TYPE_CHECKING:
     from vllm.model_executor.models.deepseek_v2 import Indexer
@@ -262,7 +266,7 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
         num_actual_toks = q.shape[0]
 
         assert self.topk_indices_buffer is not None
-        topk_indices = self.topk_indices_buffer[:num_actual_toks]
+        topk_indices = dbo_token_rows(self.topk_indices_buffer)[:num_actual_toks]
         index_group = self.index_group
         if isinstance(index_group, HiSparseMLAIndexGroup):
             num_decode_tokens = attn_metadata.num_decode_tokens
@@ -355,11 +359,19 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
         torch.index_select(
             kv_rows.view(torch.uint8), 0, local_rows, out=shard[: gather.num_rows]
         )
-        dist.all_gather_into_tensor(gathered, shard, group=get_dcp_group().device_group)
+        # Per-microbatch buffers: the other microbatch computes during the gather.
+        dbo_comm_handoff(
+            dist.all_gather_into_tensor,
+            gathered,
+            shard,
+            group=get_dcp_group().device_group,
+        )
 
         assert self.topk_indices_buffer is not None
         topk_start = attn_metadata.topk_start
-        topk = self.topk_indices_buffer[topk_start : topk_start + num_tokens]
+        topk = dbo_token_rows(self.topk_indices_buffer)[
+            topk_start : topk_start + num_tokens
+        ]
         req_ids = attn_metadata.req_id_per_token[:num_tokens]
         gathered_topk = cast(
             torch.Tensor,

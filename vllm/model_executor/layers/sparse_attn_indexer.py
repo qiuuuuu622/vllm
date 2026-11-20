@@ -90,7 +90,11 @@ from vllm.v1.attention.backends.mla.indexer import (
 from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
 from vllm.v1.attention.ops.pcp import maybe_gather_indexer_k
-from vllm.v1.worker.ubatching import dbo_token_rows
+from vllm.v1.worker.ubatching import (
+    dbo_comm_handoff,
+    dbo_handoff_slot,
+    dbo_token_rows,
+)
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if TYPE_CHECKING:
@@ -234,7 +238,7 @@ def _merge_dcp_topk_global(
     # Gather along dim 0 and let the selector read the rank-major
     # [world_size, rows, topk, 2] result: a dim-1 gather would reorder it into
     # [rows, world_size * topk, 2] with a full extra copy.
-    gathered = get_dcp_group().all_gather(packed, dim=0)
+    gathered = dbo_comm_handoff(get_dcp_group().all_gather, packed, dim=0)
     stable_topk_from_gathered_candidates_cutedsl(
         gathered.view(dcp_world_size, *packed.shape),
         topk_tokens,
@@ -1572,41 +1576,42 @@ class SparseAttnIndexer(CustomOp):
             q_values, q_scale = q_quant
         else:
             q_values, q_scale = q_quant, None
-        return torch.ops.vllm.sparse_attn_indexer(
-            hidden_states,
-            _encode_layer_name(self.k_cache.prefix),
-            self.k_cache.kv_cache,
-            q_values,
-            q_scale,
-            k,
-            weights,
-            self.quant_block_size,
-            self.scale_fmt,
-            self.topk_tokens,
-            self.head_dim,
-            self.max_model_len,
-            self.max_total_seq_len,
-            dbo_token_rows(self.topk_indices_buffer),
-            self.skip_k_cache_insert,
-            self.use_pcp,
-            self.pcp_shard_decode_requests,
-            _encode_layer_name(self.dense_mha_metadata_layer_name),
-            self.use_fp4_cache,
-            self.dcp_rank,
-            self.dcp_world_size,
-            self._parallel_config.cp_kv_cache_interleave_size,
-            self.skip_topk_buffer_clear,
-            candidate_blocks=(
-                None
-                if self.candidate_blocks is None
-                else dbo_token_rows(self.candidate_blocks)
-            ),
-            candidate_block_size=self.candidate_block_size,
-            candidate_write=self.candidate_write,
-            topk_backend=self.topk_backend,
-            logits_dtype=self.logits_dtype,
-            dcp_direct_topk_max_rows=self.dcp_direct_topk_max_rows,
-        )
+        with dbo_handoff_slot(self.dcp_world_size > 1):
+            return torch.ops.vllm.sparse_attn_indexer(
+                hidden_states,
+                _encode_layer_name(self.k_cache.prefix),
+                self.k_cache.kv_cache,
+                q_values,
+                q_scale,
+                k,
+                weights,
+                self.quant_block_size,
+                self.scale_fmt,
+                self.topk_tokens,
+                self.head_dim,
+                self.max_model_len,
+                self.max_total_seq_len,
+                dbo_token_rows(self.topk_indices_buffer),
+                self.skip_k_cache_insert,
+                self.use_pcp,
+                self.pcp_shard_decode_requests,
+                _encode_layer_name(self.dense_mha_metadata_layer_name),
+                self.use_fp4_cache,
+                self.dcp_rank,
+                self.dcp_world_size,
+                self._parallel_config.cp_kv_cache_interleave_size,
+                self.skip_topk_buffer_clear,
+                candidate_blocks=(
+                    None
+                    if self.candidate_blocks is None
+                    else dbo_token_rows(self.candidate_blocks)
+                ),
+                candidate_block_size=self.candidate_block_size,
+                candidate_write=self.candidate_write,
+                topk_backend=self.topk_backend,
+                logits_dtype=self.logits_dtype,
+                dcp_direct_topk_max_rows=self.dcp_direct_topk_max_rows,
+            )
 
     def forward_xpu(
         self,

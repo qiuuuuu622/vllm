@@ -63,6 +63,7 @@ from vllm.v1.hisparse.runtime import (
     hisparse_staging_block_capacity,
 )
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
+from vllm.v1.worker.ubatching import dbo_token_rows
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -1083,7 +1084,9 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
         assert self.topk_indices_buffer is not None
         num_tokens = q[0].shape[0] if isinstance(q, tuple) else q.shape[0]
         topk_start = attn_metadata.topk_start
-        topk = self.topk_indices_buffer[topk_start : topk_start + num_tokens]
+        topk = dbo_token_rows(self.topk_indices_buffer)[
+            topk_start : topk_start + num_tokens
+        ]
         num_decode_tokens = attn_metadata.num_decode_tokens
         block_size = attn_metadata.block_size
         index_group = self.index_group
@@ -1491,7 +1494,7 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
 
         q_lens = prefill_metadata.query_lens_cpu.tolist()
         num_decode_tokens = attn_metadata.num_decode_tokens
-        topk_all = self.topk_indices_buffer[
+        topk_all = dbo_token_rows(self.topk_indices_buffer)[
             num_decode_tokens : num_decode_tokens + q.shape[0]
         ]
         topk_per_req = self._slice_topk_per_req(topk_all, q_lens)
