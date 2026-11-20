@@ -293,6 +293,31 @@ class TestMambaPlanSplitHandles:
             [3200, 200, 0, 400, 1],
         ]
 
+    def test_dcp_attention_sources_keep_ssm_chunks(self):
+        """A DCP remote serves attention from every rank. Local rank 1 of TP2
+        pulling from TP4 takes its SSM halves from remote ranks 2 and 3, which
+        must land in chunks 0 and 1 of its state, not 2 and 3."""
+        plan = TPMapping(
+            source_ranks_per_group=((0, 1, 2, 3), (2, 3)),
+            all_source_ranks=(0, 1, 2, 3),
+            rank_to_attention_slot={0: 0, 1: 0, 2: 0, 3: 0},
+            rank_offset_factor=0,
+        )
+
+        worker = _make_mock_worker_for_splits((AttentionSpec, MambaSpec))
+        src_blocks_data = np.array(
+            [
+                (1000, 400, 0, 400, 1),  # FA desc
+                (3000, 400, 0, 400, 1),  # SSM desc
+            ],
+            dtype=np.uint64,
+        )
+
+        splits = list(worker._build_local_splits_from_plan(plan, src_blocks_data, 1))
+
+        ssm_rows = [split[1].tolist() for split in splits]
+        assert ssm_rows[2:] == [[3000, 200, 0, 400, 1], [3200, 200, 0, 400, 1]]
+
     def test_hetero_block_size_splits(self):
         """With a block-size ratio, single-source FA sub-block descs pass
         through whole; SSM descs are unexpanded and split per source."""

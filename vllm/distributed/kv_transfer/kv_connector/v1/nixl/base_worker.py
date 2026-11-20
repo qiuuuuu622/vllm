@@ -326,7 +326,7 @@ class NixlBaseConnectorWorker:
         num_fa_descs is the boundary between FA and SSM descriptors.
         Split counts are derived from source_ranks_per_group lengths.
         FA uses rank_to_attention_slot for the slot offset;
-        SSM uses the rank's positional index.
+        SSM uses the rank's position among the SSM sources.
         Each Nx5 strided desc covers one region, so slicing it slices every block.
         """
         fa_idx = next(
@@ -366,14 +366,22 @@ class NixlBaseConnectorWorker:
         fa_split[is_fa] = ~fa_replicated
         ssm_split = ~is_fa & (starts < sharded_desc_end)
 
-        for p_idx, p_rank in enumerate(plan.all_source_ranks):
+        # Under DCP the attention sources span every remote rank, so a source's
+        # SSM chunk is its position among the SSM sources only.
+        ssm_sources = (
+            plan.source_ranks_per_group[ssm_idx]
+            if ssm_num_splits and ssm_idx is not None
+            else ()
+        )
+        for p_rank in plan.all_source_ranks:
             fa_slot = plan.rank_to_attention_slot.get(p_rank, 0)
             handle = src_blocks_data.copy()
             handle[fa_split, 1] //= fa_num_splits
             handle[fa_split, 0] += fa_slot * handle[fa_split, 1]
             if ssm_num_splits:
+                ssm_slot = ssm_sources.index(p_rank) if p_rank in ssm_sources else 0
                 handle[ssm_split, 1] //= ssm_num_splits
-                handle[ssm_split, 0] += p_idx * handle[ssm_split, 1]
+                handle[ssm_split, 0] += ssm_slot * handle[ssm_split, 1]
             yield handle
 
     def _needs_split_local_xfer_handles(self, tp_ratio: int, plan: TPMapping) -> bool:
