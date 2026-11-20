@@ -770,7 +770,7 @@ def test_lookup_key_client_lookup_prepends_typed_tag():
         client = worker.LookupKeyClient(vllm_config)
 
     fake_socket = mock_make_socket.return_value
-    fake_socket.recv.return_value = (5).to_bytes(4, "big")
+    fake_socket.recv.return_value = _lookup_reply(5)
 
     # Blocking lookup (non_block defaults to False) runs on the executor and
     # returns the resolved hit length.
@@ -816,13 +816,17 @@ def _poll_lookup(client, req_id, num_tokens=128, block_hashes=(), timeout=5.0):
     return None
 
 
+def _lookup_reply(hit_length: int) -> bytes:
+    return protocol.encode_lookup_response(MooncakeLookupResult(hit_length))
+
+
 def _gated_recv(gate: threading.Event, value: int):
     """Mock recv side-effect that blocks until `gate` is set, so the
     executor's lookup can be held pending deterministically."""
 
     def recv(flags: int = 0) -> bytes:
         gate.wait()
-        return value.to_bytes(4, "big")
+        return _lookup_reply(value)
 
     return recv
 
@@ -851,7 +855,7 @@ def test_admission_lookup_retains_completed_result_until_scheduled():
         block_hashes=[b"h0", b"h1", b"h2"],
         skip_reading_external_kv=False,
     )
-    mock_make_socket.return_value.recv.return_value = (32).to_bytes(4, "big")
+    mock_make_socket.return_value.recv.return_value = _lookup_reply(32)
     try:
         connector.on_new_request(request)
         sched = connector.connector_scheduler
@@ -970,7 +974,7 @@ def _wait_completed(state: worker.LookupState) -> None:
 @pytest.mark.parametrize("change", ["tokens", "hash", "expired", "cached_expired"])
 def test_lookup_client_refreshes_changed_or_expired_query(monkeypatch, change):
     client, sock = _make_lookup_client({"lookup_prefetch_limit": 1})
-    sock.recv.return_value = (32).to_bytes(4, "big")
+    sock.recv.return_value = _lookup_reply(32)
     clock = [0.0]
     monkeypatch.setattr(worker.time, "monotonic", lambda: clock[0])
     num_tokens, hashes = 48, [b"h0", b"h1", b"h2"]
@@ -1042,7 +1046,7 @@ def test_prefetch_after_close_starts_nothing():
 
 def test_reset_clears_cached_async_results():
     client, sock = _make_lookup_client()
-    sock.recv.return_value = (32).to_bytes(4, "big")
+    sock.recv.return_value = _lookup_reply(32)
     try:
         client.lookup("req", 48, [], non_block=True)
         assert client._lookups["req"].future.result(timeout=5).hit_length == 32
