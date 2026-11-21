@@ -12,6 +12,11 @@ from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
+# Above the default compute priority: every ring step needs SMs for its flag and
+# reduce kernels, and at equal priority a compute grid that fills the register
+# file (SM120 sparse MLA prefill) holds them until it drains.
+_RING_STREAM_PRIORITY = -1
+
 
 class Int8RingAllReduce:
     """Prepared FlashInfer B12X DMA transport for large BF16 collectives."""
@@ -52,7 +57,11 @@ class Int8RingAllReduce:
         self.device = device
         self.alignment = self.world_size * FP8_QUANT_BLOCK
         self.runtime = pcie.DmaAllReduce(
-            exchange_group=group, device=device, max_bytes=max_bytes, fp8="i8"
+            exchange_group=group,
+            device=device,
+            max_bytes=max_bytes,
+            fp8="i8",
+            stream_priority=_RING_STREAM_PRIORITY,
         )
         self.session = PreparationSession(device=device, autotune=False)
         query = pcie.query_from_runtime(
@@ -86,7 +95,7 @@ class Int8RingAllReduce:
                 torch.bfloat16, plan=self.plan, extra_elements=exact_sizes
             )
         torch.accelerator.synchronize(device)
-        self.stream = torch.cuda.Stream(device=device)
+        self.stream = torch.cuda.Stream(device=device, priority=_RING_STREAM_PRIORITY)
         self.disabled = False
 
     def should_use(self, inp: torch.Tensor) -> bool:
