@@ -17,6 +17,10 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
 )
 from vllm.logger import init_logger
+from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
+    low_batch_bf16_gemm,
+    register_low_batch_shape,
+)
 from vllm.model_executor.layers.layernorm import LayerNorm, RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -24,6 +28,7 @@ from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.mla import MLAModules, MultiHeadLatentAttentionWrapper
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
@@ -210,10 +215,25 @@ class Glm5NextIndexerWkWeightsLinear(MergedColumnParallelLinear):
     """Fused `wk`/`weights_proj`: returns `k` and the FP32 head gate.
 
     BF16 error in the gate can change near-tie pool rankings on long-context
-    tasks, so it is recomputed in FP32 from a copy built after loading.
+    tasks, so the gate accumulates and outputs in FP32 (`low_batch_bf16_gemm`
+    with FP32 accumulation on SM12x decode batches, or `torch.mm` against an
+    FP32 weight copy built after loading). For the standard unquantized BF16
+    path, `wk` projects only its own rows instead of computing and discarding
+    the BF16 gate columns.
     """
 
     _gate_weight_fp32: torch.Tensor | None = None
+
+    def __init__(self, input_size: int, output_sizes: list[int], **kwargs) -> None:
+        super().__init__(input_size, output_sizes, **kwargs)
+        if (
+            len(output_sizes) == 2
+            and isinstance(self.quant_method, UnquantizedLinearMethod)
+            and self.bias is None
+            and self.tp_size == 1
+        ):
+            register_low_batch_shape(input_size, output_sizes[0], torch.bfloat16)
+            register_low_batch_shape(input_size, output_sizes[1], torch.float32)
 
     def process_weights_after_loading(self) -> None:
         """Build the FP32 gate weight from the loaded weights; reloads refill it
@@ -224,7 +244,23 @@ class Glm5NextIndexerWkWeightsLinear(MergedColumnParallelLinear):
 
     def forward(self, input_: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         head_dim = self.output_sizes[0]
+        if (
+            isinstance(self.quant_method, UnquantizedLinearMethod)
+            and self.bias is None
+            and self.tp_size == 1
+        ):
+            wk_weight = self.weight[:head_dim]
+            gate_weight = self.weight[head_dim:]
+            k = low_batch_bf16_gemm(input_, wk_weight, input_.dtype)
+            if k is None:
+                k = F.linear(input_, wk_weight)
+            weights = low_batch_bf16_gemm(input_, gate_weight, torch.float32)
+            if weights is None:
+                assert self._gate_weight_fp32 is not None
+                weights = torch.mm(input_.float(), self._gate_weight_fp32)
+            return k, weights
         kw, _ = super().forward(input_)
+        assert self._gate_weight_fp32 is not None
         return kw[:, :head_dim], torch.mm(input_.float(), self._gate_weight_fp32)
 
 
@@ -268,6 +304,7 @@ class Indexer(nn.Module):
         self.index_kpool_compress_gate = nn.Parameter(
             torch.empty(self.head_dim, hidden_size, dtype=torch.bfloat16)
         )
+        register_low_batch_shape(hidden_size, self.head_dim, torch.bfloat16)
 
         # no tensor parallel, just replicated
         self.wq_b = ReplicatedLinear(
@@ -351,7 +388,11 @@ class Indexer(nn.Module):
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         k, weights = self.wk_weights_proj(hidden_states)
-        gate_score = F.linear(hidden_states, self.index_kpool_compress_gate)
+        gate_score = low_batch_bf16_gemm(
+            hidden_states, self.index_kpool_compress_gate, hidden_states.dtype
+        )
+        if gate_score is None:
+            gate_score = F.linear(hidden_states, self.index_kpool_compress_gate)
         return k, weights, gate_score
 
     def forward(
