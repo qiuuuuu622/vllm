@@ -17,18 +17,21 @@ matched pushes whose P→D handshake has finished so the writer can
 (re-)issue the WRITE without ever blocking on the network.
 
 Wake model: the writer self-polls every
-`_PUSH_WRITER_POLL_INTERVAL_MS` only while it has unmatched
-`_push_finished_blocks` (i.e. P-side blocks waiting for a D PUSH_REG
-notif that has no other wake source). All other progress is
-event-driven: the engine main thread sets `_push_writer_wake` from
-`start_load_kv` (when handing it new work) and from `get_finished`
-(so each engine step gives the writer a chance to drain NIXL notifs);
-the handshake-completion callback sets the same event after a deferred
-PUSH_REG send or a deferred push WRITE has been queued. When a request's
-lease expires (the base worker reports it via `done_sending`) or the WRITE completes,
-`get_finished` enqueues an eviction onto `_evict_finished_inbox` so
-the writer drops any leftover `_push_finished_blocks` /
-`_pending_d_registrations` and stops self-polling.
+`_PUSH_WRITER_POLL_INTERVAL_MS` while there is active push/recv state that
+needs UCX progress under `num_threads=0`: unmatched `_push_finished_blocks`
+(waiting for a D PUSH_REG notif), in-flight outbound WRITE handles in
+`_sending_transfers`, or active D-side receives (`_has_active_recvs`). All
+other wakeups are event-driven: the engine main thread sets
+`_push_writer_wake` from `start_load_kv` (when handing it new work) and from
+`get_transfer_results` (so each engine step gives the writer a chance to drain
+NIXL notifs); the handshake-completion callback sets the same event after a
+deferred PUSH_REG send or a deferred push WRITE has been queued. Completed
+WRITE handles are polled on the writer thread and forwarded to the main thread
+via `_completed_push_inbox` so `xfer_stats` mutations remain main-thread-only.
+When a request's lease expires (the base worker reports it via `done_sending`)
+or the WRITE completes, `get_transfer_results` enqueues an eviction onto
+`_evict_finished_inbox` so the writer drops any leftover
+`_push_finished_blocks` / `_pending_d_registrations` and parks when idle.
 """
 
 import queue
@@ -108,8 +111,8 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         # Push-specific state.
         # P-side: outgoing WRITE handles awaiting completion, keyed by
         # request_id. Mutated by writer (submit) and main thread
-        # (``_pop_done_transfers``); guarded by
-        # ``_sending_transfers_lock``.
+        # (`_pop_done_transfers`); guarded by
+        # `_sending_transfers_lock`.
         self._sending_transfers = defaultdict[ReqId, list[TransferHandle]](list)
         self._send_failures: set[ReqId] = set()
         self._sending_transfers_lock = threading.Lock()
@@ -122,7 +125,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         # not yet been matched with a finished P request.
         self._pending_d_registrations: dict[ReqId, dict[str, Any]] = {}
         # Requests being submitted or with WRITEs in flight -> destination
-        # engine. Guarded by ``_sending_transfers_lock``.
+        # engine. Guarded by `_sending_transfers_lock`.
         self._inflight_pushes: dict[ReqId, EngineId] = {}
         self._next_held_lease_check = 0.0
 
@@ -132,11 +135,20 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         self._pending_completion_notifs: queue.Queue[bytes] = queue.Queue()
         # Main thread → writer: req_ids whose lease has expired or whose
         # WRITE has completed. Writer drops them from
-        # ``_push_finished_blocks`` so an unmatched entry doesn't keep the
+        # `_push_finished_blocks` so an unmatched entry doesn't keep the
         # writer busy-polling forever.
         self._evict_finished_inbox: queue.Queue[str] = queue.Queue()
         # Handshakes that have just completed and are ready for the WRITE on wthread
         self._deferred_push_inbox = queue.Queue[tuple[str, BlockIds, dict[str, Any]]]()
+        # Writer → main thread: completed/failed WRITE batches whose telemetry
+        # and xfer_stats updates must run on the main thread (xfer_stats is not
+        # synchronized with get_kv_connector_stats).
+        self._completed_push_inbox: queue.Queue[
+            tuple[set[ReqId], set[ReqId], list[Any], int]
+        ] = queue.Queue()
+        # True while D-side receives await completion notifs so the writer
+        # keeps driving UCX progress with num_threads=0.
+        self._has_active_recvs: bool = False
 
         # Wake signal from engine main thread (start_load_kv / get_finished).
         # Writer self-polls at _PUSH_WRITER_POLL_INTERVAL_MS while it has
@@ -206,6 +218,12 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         if self._push_writer_thread is not None:
             self._push_writer_thread.join(timeout=2)
             self._push_writer_thread = None
+        self._has_active_recvs = False
+        while True:
+            try:
+                self._completed_push_inbox.get_nowait()
+            except queue.Empty:
+                break
         with self._sending_transfers_lock:
             for handles in self._sending_transfers.values():
                 for handle in handles:
@@ -244,6 +262,9 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 len(meta.remote.block_ids),
             )
             self._recving_metadata[req_id] = meta
+        if metadata.reqs_to_recv:
+            self._has_active_recvs = True
+            self._push_writer_wake.set()
 
         # --- D-side: registrations to send to P via NIXL ---
         if metadata.push_registrations:
@@ -280,10 +301,79 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
 
     # --- Writer thread ------------------------------------------------- #
 
+    def _poll_sending_transfers_on_writer(self) -> bool:
+        """Poll in-flight WRITE handles on the writer thread so UCX progresses
+        outbound RDMA WRITEs even while the engine main thread is busy in a
+        forward step (required under `_DEFAULT_NUM_THREADS = 0`).
+
+        Completed requests remain in `_inflight_pushes` until
+        `get_transfer_results` drains `_completed_push_inbox` on the main
+        thread, preventing lease reaping or engine eviction from racing ahead
+        of completion reporting.
+
+        Returns True while any WRITE handles remain in flight.
+        """
+        done_req_ids: set[ReqId] = set()
+        failed_req_ids: set[ReqId] = set()
+        telemetries: list[Any] = []
+        failed_transfers = 0
+
+        with self._sending_transfers_lock:
+            if not self._sending_transfers:
+                return False
+            for req_id, handles in list(self._sending_transfers.items()):
+                in_progress: list[TransferHandle] = []
+                for handle in handles:
+                    try:
+                        xfer_state = self.nixl_wrapper.check_xfer_state(handle)
+                        if xfer_state == "DONE":
+                            telemetries.append(
+                                self.nixl_wrapper.get_xfer_telemetry(handle)
+                            )
+                            self.nixl_wrapper.release_xfer_handle(handle)
+                        elif xfer_state == "PROC":
+                            in_progress.append(handle)
+                        else:
+                            self._log_failure(
+                                failure_type="transfer_failed",
+                                req_id=req_id,
+                                xfer_state=xfer_state,
+                            )
+                            failed_transfers += 1
+                            failed_req_ids.add(req_id)
+                            if not self._try_release_xfer_handle(req_id, handle):
+                                in_progress.append(handle)
+                    except Exception as e:
+                        self._log_failure(
+                            failure_type="transfer_exception",
+                            req_id=req_id,
+                            error=e,
+                        )
+                        failed_transfers += 1
+                        failed_req_ids.add(req_id)
+                        if not self._try_release_xfer_handle(req_id, handle):
+                            in_progress.append(handle)
+
+                if not in_progress:
+                    done_req_ids.add(req_id)
+                    del self._sending_transfers[req_id]
+                else:
+                    self._sending_transfers[req_id] = in_progress
+
+            if done_req_ids or failed_req_ids or telemetries or failed_transfers:
+                self._completed_push_inbox.put(
+                    (done_req_ids, failed_req_ids, telemetries, failed_transfers)
+                )
+            return bool(self._sending_transfers)
+
     def _push_writer_loop(self) -> None:
         sleep_s = _PUSH_WRITER_POLL_INTERVAL_MS / 1000.0
 
         while not self._push_writer_stop.is_set():
+            # Clear before draining so a concurrent producer setting the event
+            # after we drain an inbox wakes the next wait instead of being lost.
+            self._push_writer_wake.clear()
+            has_inflight_writes = False
             try:
                 # 1. D registrations to send.
                 while True:
@@ -332,17 +422,24 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                             self._handle_push_reg_notif(notif)
                         else:
                             self._pending_completion_notifs.put(notif)
+
+                # 5. Drive UCX progress and reap completed outbound WRITEs.
+                has_inflight_writes = self._poll_sending_transfers_on_writer()
             except Exception:
                 logger.exception("nixl-push-writer error; continuing")
+                with self._sending_transfers_lock:
+                    has_inflight_writes = bool(self._sending_transfers)
 
-            # Self-poll only while there is no other wake source: P-side
-            # finished blocks waiting for a D PUSH_REG match. All other
-            # progress is event-driven (see module docstring).
-            if self._push_finished_blocks:
+            # Self-poll while unmatched P blocks, in-flight WRITEs, or active
+            # D receives require UCX progress under num_threads=0; park when idle.
+            if (
+                self._push_finished_blocks
+                or has_inflight_writes
+                or self._has_active_recvs
+            ):
                 self._push_writer_stop.wait(timeout=sleep_s)
-            else:
+            elif not self._push_writer_stop.is_set():
                 self._push_writer_wake.wait()
-                self._push_writer_wake.clear()
 
     def _handle_push_reg_notif(self, notif: bytes) -> None:
         try:
@@ -499,7 +596,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             )
 
     def _has_inflight_send(self, req_id: str) -> bool:
-        # Called by the reaper above, under ``_sending_transfers_lock``.
+        # Called by the reaper above, under `_sending_transfers_lock`.
         return req_id in self._inflight_pushes
 
     def _evict_stale_engines(self) -> None:
@@ -509,7 +606,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             super()._evict_stale_engines()
 
     def _engines_with_inflight_transfers(self) -> set[EngineId]:
-        # Called by the eviction above, under ``_sending_transfers_lock``.
+        # Called by the eviction above, under `_sending_transfers_lock`.
         busy = super()._engines_with_inflight_transfers()
         return busy | set(self._inflight_pushes.values())
 
@@ -553,7 +650,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             logger.warning("No local blocks to push for request %s", request_id)
             return
 
-        # ``local_block_ids`` are P's logical block IDs; ``remote_block_ids``
+        # `local_block_ids` are P's logical block IDs; `remote_block_ids`
         # (D's, from the PUSH_REG notif) are also logical.
         decode_engine_id = registration_data["decode_engine_id"]
         remote_block_ids = registration_data["local_block_ids"]
@@ -639,8 +736,8 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         tp_ratio = self.transfer_topo.tp_ratio(remote_info.remote_tp_size)
 
         # Expand D's logical IDs using the ratio learned during the
-        # NIXL handshake. ``meta`` is freshly built by
-        # ``_do_start_push_kv`` so mutating it here is safe.
+        # NIXL handshake. `meta` is freshly built by
+        # `_do_start_push_kv` so mutating it here is safe.
         meta.remote.block_ids = self._logical_to_kernel_block_ids(
             meta.remote.block_ids,
             remote_info.remote_physical_blocks_per_logical,
@@ -725,7 +822,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 handles.append(handle)
 
         # Publish all the request's WRITE handles in one locked update: a
-        # partial set would let ``_pop_done_transfers`` finish the request
+        # partial set would let `_pop_done_transfers` finish the request
         # early, then double-report it as the remaining writes land.
         if handles:
             with self._sending_transfers_lock:
@@ -829,7 +926,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 remote_rank=remote_rank,
             )
             # On the P side this WRITE failure is purely outbound; we
-            # don't have a ``_recving_metadata`` entry to invalidate, so
+            # don't have a `_recving_metadata` entry to invalidate, so
             # we just release the handle and let the engine reschedule
             # via the lease / watchdog.
             with self._sending_transfers_lock:
@@ -882,8 +979,8 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 continue
             del self.consumer_notification_counts_by_req[req_id]
             # P drove the transfer (we own no NIXL handle), so
-            # materialise an empty ``_recving_transfers`` entry for
-            # ``_pop_done_transfers`` to report done.
+            # materialise an empty `_recving_transfers` entry for
+            # `_pop_done_transfers` to report done.
             self._recving_transfers.setdefault(req_id, [])
         return set()
 
@@ -894,14 +991,35 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         self._push_writer_wake.set()
 
         results = super().get_transfer_results()
+        self._has_active_recvs = bool(self._recving_metadata)
         done_sending = results.finished_sending
 
-        # ``_pop_done_transfers`` mutates ``_sending_transfers``; the
-        # writer thread also appends to it, so guard the pop.
+        # `_pop_done_transfers` and the writer's `_poll_sending_transfers_on_writer`
+        # both consume `_sending_transfers` under `_sending_transfers_lock`.
+        # Draining `_completed_push_inbox` under the same lock keeps completion
+        # accounting atomic with `_inflight_pushes` and `_sending_transfers`.
+        telemetries: list[Any] = []
+        failed_transfers = 0
         with self._sending_transfers_lock:
-            done_pushing, failed_pushing = self._pop_done_transfers(
+            done_pushing: set[ReqId] = set()
+            failed_pushing: set[ReqId] = set()
+            while True:
+                try:
+                    done_batch, failed_batch, t_batch, f_count = (
+                        self._completed_push_inbox.get_nowait()
+                    )
+                except queue.Empty:
+                    break
+                done_pushing.update(done_batch)
+                failed_pushing.update(failed_batch)
+                telemetries.extend(t_batch)
+                failed_transfers += f_count
+
+            popped_done, popped_failed = self._pop_done_transfers(
                 self._sending_transfers
             )
+            done_pushing.update(popped_done)
+            failed_pushing.update(popped_failed)
             for req_id in done_pushing:
                 self._inflight_pushes.pop(req_id, None)
             # Remember failures until the final sibling WRITE completes.
@@ -912,6 +1030,10 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 if req_id in self._reqs_to_send or req_id in self._reqs_to_process
             }
             self._send_failures.difference_update(done_pushing | done_sending)
+        for telemetry in telemetries:
+            self.xfer_stats.record_transfer(telemetry)
+        for _ in range(failed_transfers):
+            self.xfer_stats.record_failed_transfer()
         # Expired requests were already reported, even if their WRITEs finish later.
         done_pushing = successful
         for req_id in done_pushing:
