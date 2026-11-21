@@ -455,6 +455,24 @@ def has_flashinfer_rdma_moe_alltoall() -> bool:
 
 
 @functools.cache
+def has_flashinfer_sm120_dsa_indexer() -> bool:
+    """Return whether FlashInfer exposes the SM120 fused DSA indexer backend."""
+    if not (
+        has_flashinfer()
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability_family(120)
+    ):
+        return False
+    dsa_mod = _get_submodule("flashinfer.dsa_indexer")
+    sm120_mod = _get_submodule("flashinfer.experimental.sm120_dsa_indexer")
+    return (
+        dsa_mod is not None
+        and hasattr(dsa_mod, "dsa_indexer_det_topk")
+        and sm120_mod is not None
+    )
+
+
+@functools.cache
 def has_flashinfer_moe() -> bool:
     """Return `True` if FlashInfer MoE module is available."""
     return (
@@ -1517,6 +1535,7 @@ __all__ = [
     "has_flashinfer_nvlink_two_sided",
     "has_flashinfer_nvlink_one_sided",
     "has_flashinfer_rdma_moe_alltoall",
+    "has_flashinfer_sm120_dsa_indexer",
     "has_flashinfer_cutlass_fused_moe",
     "has_flashinfer_cutedsl_grouped_gemm_nt_masked",
     "has_flashinfer_recurrent_kda",

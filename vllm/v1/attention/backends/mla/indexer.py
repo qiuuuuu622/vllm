@@ -15,6 +15,9 @@ from vllm.model_executor.kernels.attention.dsa.fused_mqa_topk import (
     FUSED_MQA_TOPK_MAX_ROWS,
     use_fused_mqa_topk,
 )
+from vllm.model_executor.kernels.attention.dsa.sm120_dsa_indexer import (
+    use_sm120_dsa_indexer,
+)
 from vllm.model_executor.warmup.jit_warmup import kernel_launcher, zip_inputs
 from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     LaunchSpec,
@@ -433,6 +436,10 @@ class DeepseekV32IndexerPrefillChunkMetadata:
     max_local_total_seq_lens: int = 0
 
     pcp_deinterleave_idx: torch.Tensor | None = None
+    # Per-segment query bounds for fused SM120 ragged prefill
+    # (cu_seqlens_q: [num_reqs + 1] int32, q_causal_offsets: [num_reqs] int64).
+    cu_seqlens_q: torch.Tensor | None = None
+    q_causal_offsets: torch.Tensor | None = None
 
 
 class BuildPrefillChunkMetadataKernel(
@@ -1061,6 +1068,14 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             fp4_cache=self.indexer_uses_fp4,
             full_context=self.dcp_world_size == 1,
         )
+        self.sm120_dsa_indexer_eligible = cfg is not None and use_sm120_dsa_indexer(
+            self.vllm_config.kernel_config.sparse_indexer_topk_backend,
+            num_heads=getattr(cfg, "index_n_heads", 0),
+            head_dim=getattr(cfg, "index_head_dim", 0),
+            topk=getattr(cfg, "index_topk", 0)
+            // (getattr(cfg, "index_kpool", None) or 1),
+            full_context=self.dcp_world_size == 1 and not self.use_shardq,
+        )
 
         next_n = self.num_speculative_tokens + 1
         self.decode_threshold = next_n
@@ -1666,7 +1681,9 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     self.max_prefill_buffer_size,
                     max_logits_bytes,
                     request_offset=num_decodes,
-                    fused_mqa_topk_eligible=self.fused_mqa_topk_eligible,
+                    fused_mqa_topk_eligible=(
+                        self.fused_mqa_topk_eligible or self.sm120_dsa_indexer_eligible
+                    ),
                 )
 
             chunks = []
@@ -1698,6 +1715,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     cp_kv_cache_interleave_size=self.compressed_cp_interleave_size,
                     pcp_plan=pcp_plan,
                     positions=positions,
+                    compute_segment_bounds=self.sm120_dsa_indexer_eligible,
                 )
                 # Skip when total_seq_lens is 0 (i.e., no compressed token).
                 if metadata is not None:
@@ -1987,6 +2005,7 @@ def build_prefill_chunk_metadata(
     cp_kv_cache_interleave_size: int = 1,
     pcp_plan: PCPGlobalChunkPlan | None = None,
     positions: torch.Tensor | None = None,
+    compute_segment_bounds: bool = False,
 ) -> DeepseekV32IndexerPrefillChunkMetadata | None:
     if pcp_plan is not None:
         total_seq_lens = pcp_plan.total
@@ -2082,6 +2101,26 @@ def build_prefill_chunk_metadata(
 
     pcp_deinterleave_idx = pcp_plan.deinterleave_idx if pcp_plan is not None else None
 
+    cu_seqlens_q: torch.Tensor | None = None
+    q_causal_offsets: torch.Tensor | None = None
+    if (
+        compute_segment_bounds
+        and pcp_plan is None
+        and dcp_world_size == 1
+        and positions is None
+    ):
+        req_q_start = query_start_loc[:-1]
+        req_q_end = query_start_loc[1:]
+        req_q_len = req_q_end - req_q_start
+        slice_start = req_q_start.clamp(min=qs_start, max=qs_stop)
+        slice_end = req_q_end.clamp(min=qs_start, max=qs_stop)
+        seg_q_lens = (slice_end - slice_start).to(torch.int32)
+        cu_seqlens_q = torch.empty(num_reqs + 1, dtype=torch.int32, device=device)
+        cu_seqlens_q[:1] = 0
+        torch.cumsum(seg_q_lens, dim=0, out=cu_seqlens_q[1:])
+        start_pos = uncompressed_seq_lens[start_idx:end_idx] - req_q_len
+        q_causal_offsets = (start_pos + (slice_start - req_q_start)).to(torch.int64)
+
     token_start = query_start_loc_cpu[start_idx].item()
     if query_slice is not None:
         token_end = token_start + qs_stop
@@ -2092,6 +2131,8 @@ def build_prefill_chunk_metadata(
 
     return DeepseekV32IndexerPrefillChunkMetadata(
         pcp_deinterleave_idx=pcp_deinterleave_idx,
+        cu_seqlens_q=cu_seqlens_q,
+        q_causal_offsets=q_causal_offsets,
         cu_seqlen_ks=cu_seq_len_ks,
         cu_seqlen_ke=cu_seq_len_ke,
         cu_seq_lens=cu_seq_lens,

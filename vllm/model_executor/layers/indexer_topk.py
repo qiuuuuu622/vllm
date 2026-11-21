@@ -200,7 +200,7 @@ class SparseIndexerTopk(torch.nn.Module):
         """Resolve the decode top-k implementation from the configured
         backend ("auto" = the pre-existing chain, or a validated explicit
         value)."""
-        if self._backend == "auto":
+        if self._backend in ("auto", "flashinfer_sm120"):
             return self._resolve_auto(logits, topk_tokens, num_rows)
 
         failures: list[str] = []

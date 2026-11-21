@@ -184,6 +184,7 @@ SparseIndexerTopkBackend = Literal[
     "per_row",
     "flashinfer",
     "flashinfer_gvr2",
+    "flashinfer_sm120",
     "torch",
     "aiter",
 ]
@@ -405,6 +406,10 @@ class KernelConfig:
       {512, 1024, 2048}. Also routes prefill chunks of >= 1024 row-relative
       rows to gvr_2. Its latency depends on the logit distribution (rows with
       strong position skew or many ties at the k-th value are slower)
+    - "flashinfer_sm120": Use FlashInfer's SM120 fused DSA indexer scoring +
+      exact top-k (`dsa_indexer_det_topk(..., backend="sm120")`) for both
+      ragged prefill and paged decode on SM12x GPUs; falls back to auto top-k
+      on dense-logits paths (such as DCP or ShardQ)
     - "torch": Use a plain torch.topk implementation (debug reference)
     - "aiter": Use AITER's top_k_per_row_decode kernel (ROCm gfx950 only,
       requires VLLM_ROCM_USE_AITER)
