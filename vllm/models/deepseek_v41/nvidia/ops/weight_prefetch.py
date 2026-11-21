@@ -1,0 +1,150 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""L2 prefetch of a DeepSeek-V4.1 decoder layer's projection weights in its
+decode steps of up to `MAX_ROWS` rows.
+
+There the projections run on the FP8 GEMV (`kernels/linear/decode_gemv.py`),
+which reads its weight copy from L2 about 1.7 times as fast as from DRAM
+(RTX PRO 6000, 6 rows: fused_wqa_wkv 9.0 -> 5.3 us, wo_b 5.2 -> 2.9 us),
+while each mHC boundary's all-reduce leaves DRAM idle. So a layer, on a side
+stream, prefetches its attention projections as its first boundary starts and
+its MoE front (router gate and shared expert) as its second does, and joins
+the side stream before it returns.
+
+A module's resident weights are its decode GEMV copy where it has one (the
+weight such a step reads), else its parameters and buffers; routed experts (a
+step reads only the selected ones), memory mapped from the host and regions
+above `MAX_REGION_BYTES` stay out.
+"""
+
+from collections.abc import Iterator
+from dataclasses import fields, is_dataclass
+
+import torch
+from torch import nn
+
+from vllm.logger import init_logger
+from vllm.model_executor.kernels.l2_prefetch import L2Prefetch
+from vllm.model_executor.kernels.linear.decode_gemv import SM12X_DECODE_GEMV
+from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+from vllm.utils.torch_utils import current_stream
+
+logger = init_logger(__name__)
+
+MAX_ROWS = SM12X_DECODE_GEMV.max_rows
+MAX_REGION_BYTES = 64 << 20
+
+
+class LayerWeightPrefetch:
+    """The prefetch tables of one decoder layer, `attention` and `ffn` (its
+    MoE front), each over its modules' resident weights in the order given;
+    built on the first call outside CUDA graph capture."""
+
+    max_rows = MAX_ROWS
+
+    def __init__(
+        self,
+        attention: list[nn.Module | None],
+        ffn_front: list[nn.Module | None],
+    ):
+        self.modules = {
+            "attention": [m for m in attention if m is not None],
+            "ffn": [m for m in ffn_front if m is not None],
+        }
+        self.tables: dict[str, L2Prefetch] | None = None
+        self.stream: torch.cuda.Stream | None = None
+
+    def launch(self, part: str) -> None:
+        """Prefetch `part`'s weights on the side stream, after this stream's
+        work so far."""
+        if self.tables is None:
+            if torch.cuda.is_current_stream_capturing():
+                return
+            self._build()
+        assert self.tables is not None and self.stream is not None
+        self.stream.wait_stream(current_stream())
+        with torch.cuda.stream(self.stream):
+            self.tables[part].launch()
+
+    def join(self) -> None:
+        if self.stream is not None:
+            current_stream().wait_stream(self.stream)
+
+    def _build(self) -> None:
+        device = torch.accelerator.current_device_index()
+        self.tables = {
+            part: L2Prefetch(_resident(modules), torch.device("cuda", device))
+            for part, modules in self.modules.items()
+        }
+        self.stream = _side_stream(device)
+        logger.info_once(
+            "DSV4.1 decode L2 prefetch: %.1f MiB attention, %.1f MiB MoE front "
+            "a layer.",
+            self.tables["attention"].nbytes / 2**20,
+            self.tables["ffn"].nbytes / 2**20,
+        )
+
+
+_streams: dict[int, torch.cuda.Stream] = {}
+
+
+def _side_stream(device: int) -> torch.cuda.Stream:
+    if device not in _streams:
+        _streams[device] = torch.cuda.Stream(device=device)
+    return _streams[device]
+
+
+def _resident(modules: list[nn.Module]) -> Iterator[torch.Tensor]:
+    """The resident weights of `modules`, in the order the modules were
+    defined (about the order a step reads them)."""
+    for module in modules:
+        yield from _resident_tree(module)
+
+
+def _resident_tree(module: nn.Module) -> Iterator[torch.Tensor]:
+    if isinstance(module, RoutedExperts):
+        return
+    yield from _module_weights(module)
+    for child in module.children():
+        yield from _resident_tree(child)
+
+
+def _module_weights(module: nn.Module) -> Iterator[torch.Tensor]:
+    gemv = getattr(module, "decode_gemv", None)
+    values = (
+        [gemv.blocks, gemv.scales]
+        if gemv is not None
+        else [*module._parameters.values(), *module._buffers.values()]
+    )
+    for tensor in _tensors(values):
+        storage = tensor.untyped_storage()
+        if (
+            tensor.is_cuda
+            and 0 < storage.nbytes() <= MAX_REGION_BYTES
+            and _in_device_memory(storage.data_ptr())
+        ):
+            yield tensor
+
+
+def _tensors(value: object) -> Iterator[torch.Tensor]:
+    if isinstance(value, torch.Tensor):
+        yield value
+    elif is_dataclass(value) and not isinstance(value, type):
+        for field in fields(value):
+            yield from _tensors(getattr(value, field.name))
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _tensors(item)
+
+
+def _in_device_memory(address: int) -> bool:
+    """Whether `address` is device memory, not host memory mapped for the
+    device (offloaded weights read over PCIe)."""
+    import cuda.bindings.driver as driver
+
+    err, kind = driver.cuPointerGetAttribute(
+        driver.CUpointer_attribute.CU_POINTER_ATTRIBUTE_MEMORY_TYPE, address
+    )
+    return err == driver.CUresult.CUDA_SUCCESS and int(kind) == int(
+        driver.CUmemorytype.CU_MEMORYTYPE_DEVICE
+    )

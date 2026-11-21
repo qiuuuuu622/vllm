@@ -777,16 +777,25 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                 raise RuntimeError(
                     "Compressed-layer decode requires top-k indices from the indexer."
                 )
-            # Local indices filled by the index-source layer's indexer.
-            is_valid = swa_metadata.is_valid_token[:num_decode_tokens]
-            block_size = attn_metadata.block_size // self.compress_ratio
-            global_indices, extra_sparse_lengths = compute_global_topk_indices_and_lens(
-                dbo_token_rows(self.topk_indices_buffer)[:num_decode_tokens],
-                swa_metadata.token_to_req_indices,
-                attn_metadata.block_table[:num_decodes],
-                block_size,
-                is_valid,
+            # Local indices filled by the index-source layer's indexer, mapped
+            # once for every layer of this cache group that reuses them.
+            topk_indices = dbo_token_rows(self.topk_indices_buffer)[:num_decode_tokens]
+            key = (
+                self.index_source_layer_id,
+                self.compress_ratio,
+                topk_indices.data_ptr(),
+                num_decode_tokens,
             )
+            cache = attn_metadata.decode_global_topk
+            if key not in cache:
+                cache[key] = compute_global_topk_indices_and_lens(
+                    topk_indices,
+                    swa_metadata.token_to_req_indices,
+                    attn_metadata.block_table[:num_decodes],
+                    attn_metadata.block_size // self.compress_ratio,
+                    swa_metadata.is_valid_token[:num_decode_tokens],
+                )
+            global_indices, extra_sparse_lengths = cache[key]
             extra_sparse_indices = global_indices.view(num_decode_tokens, 1, -1)
 
         swa_indices = swa_metadata.decode_swa_indices

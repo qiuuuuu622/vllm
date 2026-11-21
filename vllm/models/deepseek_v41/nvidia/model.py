@@ -131,10 +131,11 @@ from .ops.mhc import (
     supports_ampere_mhc_overlap,
     supports_mhc_all_reduce,
     supports_mhc_overlap,
+    supports_moe_all_reduce,
     use_ampere_mhc,
 )
 from .pipeline import PipelineBoundary, PipelineRelay, get_pipeline_boundaries
-from .quantization import DeferringMarlinExperts
+from .quantization import DeferringHummingExperts, DeferringMarlinExperts
 from .specialized_decode import records_decode_metadata, specialized_decode_config
 from .specialized_decode.ampere import is_ampere
 from .specialized_decode.hopper import is_hopper
@@ -201,6 +202,7 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
                 TrtLlmMxfp4ExpertsModular,
                 TrtLlmMxfp4Mxfp8ExpertsModular,
                 DeferringMarlinExperts,
+                DeferringHummingExperts,
             )
             and self.experts.routed_scaling_factor == 1.0
         ):
@@ -447,6 +449,30 @@ class DeepseekV4DecoderLayer(nn.Module):
             reduce_results=not fuse_mhc_all_reduce,
         )
 
+        # SM12x decode steps of a few rows prefetch the projections' weights
+        # into L2 during the boundaries' all-reduces (ops/weight_prefetch.py).
+        self.weight_prefetch = None
+        if current_platform.is_cuda() and current_platform.is_device_capability_family(
+            120
+        ):
+            from .ops.weight_prefetch import LayerWeightPrefetch
+
+            attn = self.attn
+            # In the order a step reads them.
+            self.weight_prefetch = LayerWeightPrefetch(
+                [
+                    attn.fused_wqa_wkv,
+                    attn.compressor,
+                    attn.indexer,
+                    attn.q_norm,
+                    attn.kv_norm,
+                    attn.wq_b,
+                    attn.wo_a,
+                    attn.wo_b,
+                ],
+                [self.ffn.gate, self.ffn.shared_experts],
+            )
+
         self.attn_norm = RMSNorm(self.hidden_size, self.rms_norm_eps)
         self.ffn_norm = RMSNorm(self.hidden_size, self.rms_norm_eps)
         self.hc_mult = config.hc_mult
@@ -623,6 +649,11 @@ class DeepseekV4DecoderLayer(nn.Module):
         torch.Tensor | None,
     ]:
         previous_aux: torch.Tensor | None = None
+        prefetch = self.weight_prefetch
+        if prefetch is not None and not 0 < positions.shape[0] <= prefetch.max_rows:
+            prefetch = None
+        if prefetch is not None:
+            prefetch.launch("attention")
         mhc_stream = self.mhc_stream
         if mhc_stream is not None and (
             in_piecewise_cudagraph()
@@ -758,6 +789,8 @@ class DeepseekV4DecoderLayer(nn.Module):
 
         if mhc_stream is not None:
             torch.cuda.current_stream().wait_stream(mhc_stream)
+        if prefetch is not None:
+            prefetch.launch("ffn")
         residual, post_mix, res_mix, x, ffn_pre, _ = mhc_shifted_post_pre(
             x,
             residual,
@@ -778,13 +811,15 @@ class DeepseekV4DecoderLayer(nn.Module):
             reduce_results=self.fuse_mhc_all_reduce,
             boundary_weight=self.hc_ffn_boundary_weight,
         )
-        if self.fuse_mhc_all_reduce and self.ffn.defers_finalize(x.shape[0]):
+        if self.ffn.defers_finalize(x.shape[0]):
             # The next layer's first boundary finalizes it with the all-reduce.
             x = self.ffn.forward_unfinalized(x, input_ids)
         else:
             x = self.ffn(x, input_ids, mega_gate_metadata)
         if mhc_stream is not None:
             torch.cuda.current_stream().wait_stream(mhc_stream)
+        if prefetch is not None:
+            prefetch.join()
         return x, residual, post_mix, res_mix, ffn_pre, previous_aux
 
     def write_kv(
@@ -1069,11 +1104,13 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             self.column_gathers = supports_column_gathers(vllm_config)
         if self.column_gathers:
             self._init_engram_column_gathers(vllm_config)
-        if self.fuse_mhc_all_reduce and vllm_config.lora_config is None:
+        if (
+            self.fuse_mhc_all_reduce or supports_moe_all_reduce(vllm_config)
+        ) and vllm_config.lora_config is None:
             # A MoE's top-k finalize folds into the next layer's first mHC
-            # boundary, which the last local layer lacks and an engram layer
-            # replaces with its own all-reduce. Experts with LoRA always
-            # finalize themselves.
+            # boundary (its all-reduce on SM12x), which the last local layer
+            # lacks and an engram layer replaces with its own all-reduce.
+            # Experts with LoRA always finalize themselves.
             local_layers = list(islice(self.layers, self.start_layer, self.end_layer))
             for layer, successor in zip(local_layers, local_layers[1:]):
                 assert isinstance(layer, DeepseekV4DecoderLayer)

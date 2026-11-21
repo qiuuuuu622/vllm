@@ -30,8 +30,8 @@ from vllm.model_executor.layers.fused_moe import (
 )
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
+    ColumnParallelLinear,
     MergedColumnParallelLinear,
-    ReplicatedLinear,
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -76,6 +76,7 @@ from .ops.mhc import (
     boundary_all_reduce,
     mhc_all_reduce_ready,
     supports_ampere_mhc_overlap,
+    supports_moe_all_reduce,
 )
 from .specialized_decode import decode_backend, register_draft
 from .specialized_decode.ampere import is_ampere
@@ -121,13 +122,17 @@ class DSparkDeepseekV4Model(nn.Module):
             prefix=maybe_prefix(prefix, "embed_tokens"),
         )
 
-        self.main_proj = ReplicatedLinear(
+        # Each rank projects its slice of the output and the slices are
+        # gathered; under sequence parallelism the ranks hold different rows.
+        self.main_proj = ColumnParallelLinear(
             config.hidden_size * len(self.target_layer_ids),
             config.hidden_size,
             bias=False,
+            gather_output=True,
             return_bias=False,
             quant_config=vllm_config.quant_config,
             prefix=maybe_prefix(prefix, "main_proj"),
+            disable_tp=self.use_sequence_parallel,
         )
         self.main_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
@@ -152,8 +157,8 @@ class DSparkDeepseekV4Model(nn.Module):
         )
         # The draft layers' boundaries take the TP all-reduce with the
         # target's kernel: SM80's two-shot one, and SM90's fused one up to its
-        # rows. Their MoE (top-3) finalizes itself: the kernels' fused top-k
-        # finalize is built for the target's top-6.
+        # rows. Their MoE (top-3) finalizes itself there: those kernels' fused
+        # top-k finalize is built for the target's top-6.
         self.fuse_mhc_all_reduce = (
             mhc_stream is not None
             and not self.use_sequence_parallel
@@ -189,6 +194,15 @@ class DSparkDeepseekV4Model(nn.Module):
             )
             else quant_config
         )
+        # On SM12x a layer's MoE top-k finalize folds into the next boundary's
+        # all-reduce, as in the target model.
+        if (
+            supports_moe_all_reduce(current_vllm_config)
+            and vllm_config.lora_config is None
+        ):
+            for layer, successor in zip(self.layers, self.layers[1:]):
+                if successor.engram is None:
+                    layer.ffn.defer_finalize()
         self.context_wkv_proj = MergedColumnParallelLinear(
             config.hidden_size,
             [config.head_dim] * self.num_dspark_layers,

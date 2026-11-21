@@ -478,7 +478,9 @@ class PostCollapse:
             aux,
             eps,
             Storage,
-        ).launch(grid=(rows, 1, 1), block=[self.threads, 1, 1], stream=stream)
+        ).launch(
+            grid=(rows, 1, 1), block=[self.threads, 1, 1], stream=stream, use_pdl=True
+        )
 
     @cute.kernel
     def kernel(
@@ -496,12 +498,17 @@ class PostCollapse:
         eps: Float32,
         Storage: cutlass.Constexpr,
     ):
+        # The next kernel (a projection under PDL) may start loading its
+        # weights now; it waits for this one before reading the layer input.
+        cute.arch.griddepcontrol_launch_dependents()
         tid, _, _ = cute.arch.thread_idx()
         row, _, _ = cute.arch.block_idx()
         smem = cutlass.utils.SmemAllocator()
         storage = smem.allocate(Storage)
         sSums = storage.sums.get_tensor(cute.make_layout(self.warps))
         loaded = self.load_row(residual, post, comb, pre, pre_stride, weight, row, tid)
+        # Under PDL the sublayer output is the previous kernel's.
+        cute.arch.griddepcontrol_wait()
         xs = None
         if cutlass.const_expr(self.has_post):
             xs = unpack(
