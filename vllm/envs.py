@@ -244,6 +244,14 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_ALLREDUCE_BACKEND: Literal["auto", "trtllm", "mnnvl"] = "auto"
     VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE: int = 394 * 1024 * 1024
     VLLM_FLASHINFER_MOE_A2A_LOW_PRECISION_COMBINE: bool = False
+    VLLM_FLASHINFER_RDMA_DISPATCH_DTYPE: Literal["fp8", "nvfp4", "bf16"] = "fp8"
+    VLLM_FLASHINFER_RDMA_COMBINE_DTYPE: Literal["bf16", "fp8", "nvfp4"] = "bf16"
+    VLLM_FLASHINFER_RDMA_COMM_MODE: Literal["auto", "legacy", "coalesced"] = "auto"
+    VLLM_FLASHINFER_RDMA_COMBINE_REDUCTION: Literal[
+        "fp32", "bf16_local_partial", "bf16_local_partial_planned"
+    ] = "fp32"
+    VLLM_FLASHINFER_RDMA_TRAFFIC_CLASS: int | None = None
+    VLLM_FLASHINFER_RDMA_NVFP4_GLOBAL_SCALE: float = 256.0
     VLLM_XGRAMMAR_CACHE_MB: int = 512
     VLLM_REGEX_COMPILATION_TIMEOUT_S: int = 5
     VLLM_MSGPACK_ZERO_COPY_THRESHOLD: int = 256
@@ -2006,6 +2014,38 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # when the installed FlashInfer MoeAlltoAll kernel supports it.
     "VLLM_FLASHINFER_MOE_A2A_LOW_PRECISION_COMBINE": lambda: bool(
         int(os.getenv("VLLM_FLASHINFER_MOE_A2A_LOW_PRECISION_COMBINE", "0"))
+    ),
+    # Wire codec for FlashInfer SM120 pure-RDMA MoE AlltoAll dispatch
+    # ("fp8", "nvfp4", or "bf16").
+    "VLLM_FLASHINFER_RDMA_DISPATCH_DTYPE": lambda: os.getenv(
+        "VLLM_FLASHINFER_RDMA_DISPATCH_DTYPE", "fp8"
+    ).lower(),
+    # Wire codec for FlashInfer SM120 pure-RDMA MoE AlltoAll combine
+    # ("bf16", "fp8", or "nvfp4").
+    "VLLM_FLASHINFER_RDMA_COMBINE_DTYPE": lambda: os.getenv(
+        "VLLM_FLASHINFER_RDMA_COMBINE_DTYPE", "bf16"
+    ).lower(),
+    # Launch mode for FlashInfer SM120 pure-RDMA MoE AlltoAll
+    # ("auto", "legacy", or "coalesced").
+    "VLLM_FLASHINFER_RDMA_COMM_MODE": lambda: os.getenv(
+        "VLLM_FLASHINFER_RDMA_COMM_MODE", "auto"
+    ).lower(),
+    # Reduction scheme for FlashInfer SM120 pure-RDMA MoE AlltoAll combine
+    # ("fp32", "bf16_local_partial", or "bf16_local_partial_planned").
+    "VLLM_FLASHINFER_RDMA_COMBINE_REDUCTION": lambda: os.getenv(
+        "VLLM_FLASHINFER_RDMA_COMBINE_REDUCTION", "fp32"
+    ).lower(),
+    # Optional RoCE/IB Traffic Class for FlashInfer RDMA MoE AlltoAll GIN
+    # communicator (isolates MoE RDMA traffic from KV transfer traffic).
+    "VLLM_FLASHINFER_RDMA_TRAFFIC_CLASS": lambda: (
+        int(os.environ["VLLM_FLASHINFER_RDMA_TRAFFIC_CLASS"])
+        if os.environ.get("VLLM_FLASHINFER_RDMA_TRAFFIC_CLASS") not in (None, "")
+        else None
+    ),
+    # Global scale used when FlashInfer RDMA MoE AlltoAll quantizes BF16 to
+    # NVFP4 on dispatch or combine.
+    "VLLM_FLASHINFER_RDMA_NVFP4_GLOBAL_SCALE": lambda: float(
+        os.getenv("VLLM_FLASHINFER_RDMA_NVFP4_GLOBAL_SCALE", "256.0")
     ),
     # Control the maximum number of tokens per expert supported by the
     # NVFP4 MoE CUTLASS Kernel. This value is used to create a buffer for

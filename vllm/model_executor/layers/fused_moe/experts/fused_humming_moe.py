@@ -127,6 +127,8 @@ def get_humming_moe_gemm_type(moe_config: FusedMoEConfig | None = None) -> str:
             gemm_type = "grouped_contiguous"
         else:
             gemm_type = env_gemm_type
+    elif moe_config is not None and moe_config.use_batched_activation_format:
+        gemm_type = "grouped_masked"
     elif moe_config is not None and moe_config.moe_parallel_config.use_ep:
         gemm_type = "grouped_contiguous"
     else:

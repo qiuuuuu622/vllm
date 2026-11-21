@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+import vllm.envs as envs
 from vllm.config import get_current_vllm_config
 from vllm.distributed import (
     GroupCoordinator,
@@ -154,6 +155,13 @@ def maybe_roundup_layer_hidden_size(
         from .prepare_finalize.nixl_ep import NixlEPPrepareAndFinalize
 
         hidden_size = NixlEPPrepareAndFinalize.maybe_roundup_layer_hidden_size(
+            hidden_size
+        )
+
+    if moe_parallel_config.use_fi_rdma_kernels:
+        from .prepare_finalize.flashinfer_rdma import FlashInferRdmaPrepareAndFinalize
+
+        hidden_size = FlashInferRdmaPrepareAndFinalize.maybe_roundup_layer_hidden_size(
             hidden_size
         )
 
@@ -446,6 +454,46 @@ def maybe_make_prepare_finalize(
             num_dispatchers=all2all_manager.world_size,
             dispatch_format=dispatch_layout.dispatch_format,
             extra_payload_bytes_per_token=dispatch_layout.extra_payload_bytes_per_token,
+        )
+
+    elif moe.use_fi_rdma_kernels:
+        from .prepare_finalize.flashinfer_rdma import FlashInferRdmaPrepareAndFinalize
+
+        global_to_physical = physical_to_global = local_expert_global_ids = None
+        if routing_tables is not None:
+            (
+                global_to_physical,
+                physical_to_global,
+                local_expert_global_ids,
+            ) = routing_tables
+
+        sp_size = moe.moe_parallel_config.sp_size
+        raw_capacity = cdiv(moe.max_num_tokens, sp_size)
+        capacity = FlashInferRdmaPrepareAndFinalize.align_capacity(
+            raw_capacity, all2all_manager.world_size
+        )
+        base_args = dict(
+            num_max_dispatch_tokens_per_rank=capacity,
+            hidden=moe.hidden_dim,
+            num_experts=moe.num_experts,
+        )
+        use_ubatching = get_current_vllm_config().parallel_config.use_ubatching
+        if use_ubatching:
+            buffers: Any = (
+                all2all_manager.get_handle({**base_args, "slot_id": 0}),
+                all2all_manager.get_handle({**base_args, "slot_id": 1}),
+            )
+        else:
+            buffers = all2all_manager.get_handle({**base_args, "slot_id": 0})
+
+        prepare_finalize = FlashInferRdmaPrepareAndFinalize(
+            buffers=buffers,
+            max_tokens_per_rank=capacity,
+            num_dispatchers=all2all_manager.world_size,
+            nvfp4_global_scale=envs.VLLM_FLASHINFER_RDMA_NVFP4_GLOBAL_SCALE,
+            global_to_physical=global_to_physical,
+            physical_to_global=physical_to_global,
+            local_expert_global_ids=local_expert_global_ids,
         )
 
     elif moe.use_alltoall_batched_kernels and allow_new_interface:
