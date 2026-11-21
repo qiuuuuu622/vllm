@@ -2,9 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The FP8 GEMV (`cute_dsl/fp8_gemv.py`) beside a linear layer's own kernel.
 
-A layer whose MXFP8 weight the GEMV takes keeps a GEMV-packed copy of it
-(`N x K` bytes, taken from the KV cache) and runs decode steps of a few rows
-on the GEMV, larger steps on its own kernel. The choice depends on the row
+A layer whose FP8 weight the GEMV takes (MXFP8 with block-uniform scales,
+or 128 x 128 block-FP8) keeps a GEMV-packed copy of it (`N x K` bytes, taken
+from the KV cache) and runs decode steps of a few rows on the GEMV, larger
+steps on its own kernel. The choice depends on the row
 count, so it is made at run time in a custom op, which compiled graphs keep
 whole.
 """
@@ -41,8 +42,8 @@ class DecodeGemvPolicy:
     )
 
 
-# RTX PRO 6000 against b12x, graph replay, per call: wq_b 7.1 -> 3.3 us at
-# 6 rows and 8.6 -> 5.3 us at 24, a 576 x 5120 weight 5.2 -> 3.1 us at 6.
+# RTX PRO 6000 against b12x MXFP8, graph replay, per call: wq_b 7.1 -> 3.3 us
+# at 6 rows and 8.6 -> 5.3 us at 24, a 576 x 5120 weight 5.2 -> 3.1 us at 6.
 # Larger weights keep b12x alone: it streams them near full bandwidth (a
 # 157 MB weight at 1.4 TB/s). The splits beat `default_config` on SM12x; past
 # their last bound b12x is faster (1792 x 5120: 10.9 vs 11.6 us at 24 rows).
@@ -56,13 +57,22 @@ SM12X_DECODE_GEMV = DecodeGemvPolicy(
 )
 
 
+# RTX PRO 6000 against b12x block-FP8 (activation quantization and GEMM),
+# graph replay, per call at 6 rows: 1152 x 4096 13.2 -> 3.8 us, 1024 x 3072
+# 10.7 -> 3.5 us, 1792 x 5120 19.7 -> 9.1 us, 5120 x 1536 10.4 -> 7.7 us;
+# ahead on every shape up to 24 rows, `default_config` within 5% of the best
+# split on most.
+SM12X_BLOCK_FP8_DECODE_GEMV = DecodeGemvPolicy(max_rows=24, max_weight_bytes=32 << 20)
+
+
 @dataclass
 class _DecodeGemv:
     """A layer's packed copy, its own ticket counters (projections of one
     layer can run on several streams at once) and its policy."""
 
     blocks: torch.Tensor
-    factors: torch.Tensor
+    # The int32 factors of 32 x 32 blocks or the FP32 scales of 128 x 128.
+    scales: torch.Tensor
     counters: torch.Tensor
     policy: DecodeGemvPolicy
     fallback: Fallback
@@ -96,13 +106,13 @@ class _DecodeGemv:
         return False, None
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
-        from .cute_dsl.fp8_gemv import GemvConfig, mxfp8_gemv
+        from .cute_dsl.fp8_gemv import GemvConfig, fp8_gemv
 
         takes, split = self.split(x)
         if takes:
             config = None if split is None else GemvConfig(*split)
-            return mxfp8_gemv(
-                x, self.blocks, self.factors, config=config, counters=self.counters
+            return fp8_gemv(
+                x, self.blocks, self.scales, config=config, counters=self.counters
             )
         layer = self.layer()
         assert layer is not None
@@ -134,6 +144,22 @@ def pack_mxfp8_weight(
     return pack_weight(weight, codes)
 
 
+def pack_block_fp8_weight(
+    weight: torch.Tensor, scales: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """The GEMV's copy of a block-FP8 weight `[N, K]` with FP32 scales
+    `[N / 128, K / 128]`, or None for a shape that is not whole blocks."""
+    from .cute_dsl.fp8_gemv import SCALE_BLOCK, pack_codes
+
+    n, k = weight.shape
+    blocks = (n // SCALE_BLOCK, k // SCALE_BLOCK)
+    if weight.element_size() != 1 or n % SCALE_BLOCK or k % SCALE_BLOCK:
+        return None
+    if tuple(scales.shape) != blocks or scales.dtype != torch.float32:
+        return None
+    return pack_codes(weight), scales.clone(memory_format=torch.contiguous_format)
+
+
 def attach_decode_gemv(
     layer: torch.nn.Module,
     weight: torch.Tensor,
@@ -141,26 +167,34 @@ def attach_decode_gemv(
     policy: DecodeGemvPolicy,
     fallback: Fallback,
 ) -> None:
-    """Give `layer` the GEMV for its MXFP8 weight, if the GEMV takes it. Call
-    at load, before the layer's kernel converts or drops the weight. A reload
-    writes the new weights into the first copy, which captured CUDA graphs
-    read by its address."""
+    """Give `layer` the GEMV for its FP8 weight, if the GEMV takes it: UE8M0
+    `scales` `[N, K / 32]` for MXFP8, FP32 `[N / 128, K / 128]` for
+    block-FP8. Call at load, before the layer's kernel converts or drops the
+    weight. A reload writes the new weights into the first copy, which
+    captured CUDA graphs read by its address."""
     if not weight.is_cuda:
         return
+    pack = pack_block_fp8_weight if scales.dtype == torch.float32 else pack_mxfp8_weight
     packed = None
     if policy.max_weight_bytes is None or weight.nbytes <= policy.max_weight_bytes:
-        packed = pack_mxfp8_weight(weight, scales)
+        packed = pack(weight, scales)
     gemv: _DecodeGemv | None = getattr(layer, "decode_gemv", None)
     if gemv is not None:
         if packed is None:
             raise RuntimeError("reloaded MXFP8 weights no longer fit the FP8 GEMV")
         gemv.blocks.copy_(packed[0])
-        gemv.factors.copy_(packed[1])
+        gemv.scales.copy_(packed[1])
     elif packed is not None:
-        blocks, factors = packed
+        blocks, block_scales = packed
         counters = torch.zeros(blocks.shape[0], dtype=torch.int32, device=blocks.device)
         gemv = _DecodeGemv(
-            blocks, factors, counters, policy, fallback, weakref.ref(layer), len(_GEMVS)
+            blocks,
+            block_scales,
+            counters,
+            policy,
+            fallback,
+            weakref.ref(layer),
+            len(_GEMVS),
         )
         _GEMVS.append(weakref.ref(gemv))
         layer.decode_gemv = gemv
