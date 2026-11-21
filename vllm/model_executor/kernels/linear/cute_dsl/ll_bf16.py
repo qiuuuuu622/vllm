@@ -386,15 +386,47 @@ _LOW_BATCH_MAX_MN = 16 * 1024
 _LOW_BATCH_MAX_M = 64
 # `(K, N)` of the layers that call `low_batch_bf16_gemm`, compiled at warmup.
 _low_batch_shapes: set[tuple[int, int]] = set()
+_low_batch_shape_dtypes: dict[tuple[int, int], set[torch.dtype]] = {}
 
 
-def register_low_batch_shape(k: int, n: int) -> None:
-    """Have the kernel warmup compile `low_batch_bf16_gemm` for `(K, N)`."""
-    _low_batch_shapes.add((k, n))
+def register_low_batch_shape(
+    k: int,
+    n: int,
+    output_dtype: torch.dtype | None = None,
+) -> None:
+    """Have the kernel warmup compile `low_batch_bf16_gemm` for `(K, N)`.
+
+    When `output_dtype` is omitted, both FP32 and BF16 output variants are
+    queued for warmup so callers using either dtype avoid first-call JIT.
+    """
+    shape = (k, n)
+    _low_batch_shapes.add(shape)
+    dtypes = _low_batch_shape_dtypes.setdefault(shape, set())
+    if output_dtype is None:
+        dtypes.update((torch.float32, torch.bfloat16))
+    else:
+        dtypes.add(output_dtype)
 
 
 def low_batch_shapes() -> tuple[tuple[int, int], ...]:
     return tuple(sorted(_low_batch_shapes)) if _low_batch_supported() else ()
+
+
+def low_batch_warmup_shapes_by_dtype() -> dict[
+    torch.dtype, tuple[tuple[int, int], ...]
+]:
+    """Registered low-batch `(K, N)` shapes grouped by requested output dtype."""
+    if not _low_batch_supported():
+        return {}
+    by_dtype: dict[torch.dtype, set[tuple[int, int]]] = {}
+    for shape in _low_batch_shapes:
+        dtypes = _low_batch_shape_dtypes.get(shape) or (
+            torch.float32,
+            torch.bfloat16,
+        )
+        for dtype in dtypes:
+            by_dtype.setdefault(dtype, set()).add(shape)
+    return {dtype: tuple(sorted(shapes)) for dtype, shapes in by_dtype.items()}
 
 
 @functools.cache
