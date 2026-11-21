@@ -66,6 +66,7 @@ All2AllBackend = Literal[
     "flashinfer_all2allv",  # temporary alias for flashinfer_nvlink_two_sided
     "flashinfer_nvlink_two_sided",
     "flashinfer_nvlink_one_sided",
+    "flashinfer_rdma",
     "passthrough",
     "auto",
 ]
@@ -163,6 +164,23 @@ def _resolve_all2all_backend(config: "ParallelConfig") -> All2AllBackend:
                 "back to the 'allgather_reducescatter' all2all backend."
             )
             return "allgather_reducescatter"
+
+    if requested == "flashinfer_rdma":
+        if not config.enable_expert_parallel:
+            logger.debug(
+                "Expert parallel is disabled; using the "
+                "'allgather_reducescatter' all2all backend instead of "
+                "'flashinfer_rdma'."
+            )
+            return "allgather_reducescatter"
+        from vllm.utils.flashinfer import has_flashinfer_rdma_moe_alltoall
+
+        if not has_flashinfer_rdma_moe_alltoall():
+            raise ValueError(
+                "The 'flashinfer_rdma' all2all backend requires "
+                "flashinfer.comm.RdmaMoeAlltoAll (SM120 pure-RDMA MoE "
+                "AlltoAll with NCCL >= 2.30.7 GDAKI)."
+            )
 
     return requested
 
@@ -354,6 +372,8 @@ class ParallelConfig:
     - "nixl_ep": Use nixl-ep kernels
     - "flashinfer_nvlink_one_sided": Use flashinfer high-throughput a2a kernels
     - "flashinfer_nvlink_two_sided": Use flashinfer two-sided kernels for mnnvl
+    - "flashinfer_rdma": Use flashinfer SM120 pure-RDMA GIN/GDAKI MoE all2all
+      kernels in batched activation format
     - "passthrough": No all2all at all: the MoE backend dispatches and combines
       itself (e.g. the FlashInfer MoE-EP megakernels). Bound automatically for
       such MoE backends; not selectable from the CLI."""
@@ -986,6 +1006,7 @@ class ParallelConfig:
                 "deepep_low_latency",
                 "deepep_v2",
                 "flashinfer_nvlink_one_sided",
+                "flashinfer_rdma",
                 "passthrough",
                 "mori_high_throughput",
                 "mori_low_latency",
@@ -1012,6 +1033,7 @@ class ParallelConfig:
             self.all2all_backend
             in (
                 "deepep_low_latency",
+                "flashinfer_rdma",
                 "nixl_ep",
                 "alltoall_batched",
             )

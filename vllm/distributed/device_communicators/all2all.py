@@ -20,6 +20,7 @@ from vllm.logger import init_logger
 from vllm.utils.flashinfer import (
     has_flashinfer_nvlink_one_sided,
     has_flashinfer_nvlink_two_sided,
+    has_flashinfer_rdma_moe_alltoall,
 )
 from vllm.utils.import_utils import (
     check_moonep_system_support,
@@ -1379,3 +1380,76 @@ class MoonEPAll2AllManager(All2AllManagerBase):
             for _, handle in self.handle_cache._cache.items():
                 handle.destroy()
             self.handle_cache._cache.clear()
+
+
+class FlashInferRdmaAll2AllManager(All2AllManagerBase):
+    """All2All communication using FlashInfer SM120 pure-RDMA MoE AlltoAll.
+
+    Uses NCCL GIN/GDAKI via `flashinfer.comm.RdmaMoeAlltoAll` with a Gloo
+    control group for collective setup and teardown. Buffers are shared across
+    MoE layers via `handle_cache`, with an optional `slot_id` dimension so DBO
+    microbatches each own an independent buffer without pending-hook conflicts.
+    """
+
+    def __init__(self, cpu_group, tcp_store_group=None):
+        assert has_flashinfer_rdma_moe_alltoall(), (
+            "FlashInfer SM120 pure-RDMA MoE AlltoAll API not found. "
+            "Install a FlashInfer build containing flashinfer.comm.RdmaMoeAlltoAll."
+        )
+        super().__init__(cpu_group, tcp_store_group)
+        self.handle_cache = Cache()
+
+    @staticmethod
+    def _build_config() -> Any:
+        from flashinfer.comm import RdmaMoeAlltoAllConfig
+
+        dispatch_dtype = envs.VLLM_FLASHINFER_RDMA_DISPATCH_DTYPE
+        combine_dtype = envs.VLLM_FLASHINFER_RDMA_COMBINE_DTYPE
+        comm_mode = envs.VLLM_FLASHINFER_RDMA_COMM_MODE
+        combine_reduction = envs.VLLM_FLASHINFER_RDMA_COMBINE_REDUCTION
+        traffic_class = envs.VLLM_FLASHINFER_RDMA_TRAFFIC_CLASS
+        return RdmaMoeAlltoAllConfig(
+            communication_dtype=combine_dtype,
+            communication_mode=comm_mode,
+            traffic_class=traffic_class,
+            combine_reduction=combine_reduction,
+            dispatch_dtype=(
+                None if dispatch_dtype == combine_dtype else dispatch_dtype
+            ),
+        )
+
+    def get_handle(self, kwargs: dict[str, Any]) -> Any:
+        from flashinfer.comm import RdmaMoeAlltoAll
+
+        config = kwargs.get("config") or self._build_config()
+        capacity = int(kwargs["num_max_dispatch_tokens_per_rank"])
+        hidden = int(kwargs["hidden"])
+        num_experts = int(kwargs["num_experts"])
+        slot_id = int(kwargs.get("slot_id", 0))
+
+        cache_kwargs = dict(
+            num_max_dispatch_tokens_per_rank=capacity,
+            hidden=hidden,
+            num_experts=num_experts,
+            config=config,
+            slot_id=slot_id,
+        )
+        logger.debug("FlashInfer RDMA all2all args %s", cache_kwargs)
+
+        def _create(**kw: Any) -> Any:
+            return RdmaMoeAlltoAll(
+                group=self.cpu_group,
+                num_max_dispatch_tokens_per_rank=kw["num_max_dispatch_tokens_per_rank"],
+                hidden=kw["hidden"],
+                num_experts=kw["num_experts"],
+                config=kw["config"],
+            )
+
+        return self.handle_cache.get_or_create(cache_kwargs, _create)
+
+    def destroy(self) -> None:
+        with self.handle_cache._lock:
+            handles = list(self.handle_cache._cache.values())
+            self.handle_cache._cache.clear()
+        for handle in handles:
+            handle.close()

@@ -106,6 +106,7 @@ class SharedExperts(torch.nn.Module):
             "allgather_reducescatter",
             "deepep_v2",
             "flashinfer_nvlink_one_sided",
+            "flashinfer_rdma",
         )
 
         parallel_config = self._moe_config.moe_parallel_config

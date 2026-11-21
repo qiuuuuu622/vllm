@@ -2288,6 +2288,7 @@ class VllmConfig:
                 supported_backends = [
                     "deepep_low_latency",
                     "deepep_high_throughput",
+                    "flashinfer_rdma",
                     "nixl_ep",
                 ]
             assert a2a_backend in supported_backends, (
