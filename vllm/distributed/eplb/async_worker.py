@@ -107,6 +107,19 @@ def transfer_run_periodically(
             )
 
 
+def _restart_policy_process(state: "EplbState") -> None:
+    """Replace a failed policy process; compute in-process if that fails too."""
+    if state.policy_process is not None:
+        state.policy_process.close()
+    try:
+        state.policy_process = EplbPolicyProcess(state.policy)
+    except Exception:
+        logger.exception(
+            "EPLB policy process restart failed; computing the policy in-process"
+        )
+        state.policy_process = None
+
+
 def _transfer_cycle(
     state: "EplbState",
     stream: torch.Stream,
@@ -184,9 +197,20 @@ def _transfer_cycle(
             )
             torch.distributed.all_reduce(flag, group=eplb_cpu_group)
             if int(flag[1].item()):
-                raise EplbPolicyProcessError(
-                    "EPLB policy process failed on at least one rank"
-                ) from policy_error
+                # Every rank cancels this rebalance; a failed rank restarts its
+                # policy process for the next one.
+                logger.error(
+                    "async worker (rank=%d): EPLB policy process failed on at "
+                    "least one rank; skipping this rebalance",
+                    ep_rank,
+                    exc_info=policy_error,
+                )
+                if policy_error is not None:
+                    _restart_policy_process(state)
+                if state.ft_reset_epoch == reset_epoch:
+                    for cancelled_model in state.model_states.values():
+                        cancelled_model.rebalanced = False
+                return
             if int(flag[0].item()) != eplb_cpu_group.size():
                 logger.warning(
                     "async worker (rank=%d): layer %d coordinated stop "

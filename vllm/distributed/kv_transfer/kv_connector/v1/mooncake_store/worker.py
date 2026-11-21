@@ -2916,11 +2916,19 @@ class _SocketLoop:
                         next_s = None
                     if next_s is not None:
                         timeout_s = min(timeout_s, max(next_s, 0.0))
-                events = dict(poller.poll(math.ceil(timeout_s * 1000)))
-                if self._outbox_reader in events:
-                    self._flush_outbox()
-                if self._sock in events:
-                    self._drain_socket()
+                try:
+                    events = dict(poller.poll(math.ceil(timeout_s * 1000)))
+                    if self._outbox_reader in events:
+                        self._flush_outbox()
+                    if self._sock in events:
+                        self._drain_socket()
+                except zmq.ContextTerminated:
+                    return
+                except Exception:
+                    # Nothing restarts this thread: keep serving, and back off
+                    # so a persistent socket error does not spin.
+                    logger.exception("Mooncake lookup socket loop error")
+                    time.sleep(self._POLL_S)
         finally:
             # Only this thread touches the sockets, so it also closes them.
             with self._outbox_lock:

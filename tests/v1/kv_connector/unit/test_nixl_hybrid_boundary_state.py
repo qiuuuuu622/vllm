@@ -288,6 +288,31 @@ def test_boundary_state_needs_flag_on_both_sides(p_xfer, d_xfer):
     assert pool.get_num_free_blocks() == num_free
 
 
+def test_decoder_without_boundary_slot_drops_it_from_the_remote_list():
+    """P sends a boundary state D keeps no slot for (flag off on D): D drops
+    it from the remote list, so local and remote SSM lists pair slot for slot
+    on every read path, not only the ones that trim from the tail."""
+    prefiller = _make_scheduler("kv_producer")
+    decoder = _make_scheduler("kv_consumer", ssm_boundary_state_xfer=False)
+    prompt = _turn1_prompt(58)
+
+    _, params = _run_prefill(prefiller, prompt)
+    sent = list(params["remote_block_ids"][MAMBA_GROUP])
+    assert len(sent) == 2
+
+    request = _make_request("d-1", prompt, max_tokens=2)
+    request.kv_transfer_params = dict(
+        params, do_remote_prefill=True, do_remote_decode=False
+    )
+    decoder.add_request(request)
+    recv = decoder.schedule().kv_connector_metadata.reqs_to_recv["d-1"]
+    assert list(recv.local_block_ids[MAMBA_GROUP]) == [
+        recv.local_block_ids[MAMBA_GROUP][0]
+    ]
+    assert recv.remote is not None
+    assert list(recv.remote.block_ids[MAMBA_GROUP]) == sent[1:]
+
+
 def test_prompt_ending_on_boundary_sends_running_state_only():
     """49 tokens: P computes exactly 48, so its running state is the boundary
     state and one slot is enough."""
