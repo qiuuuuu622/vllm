@@ -100,6 +100,34 @@ def test_decode_bitwise():
         assert torch.equal(got.float(), dequantized[:, columns].t().float())
 
 
+def test_pdl_graph_chain_bitwise():
+    """Under programmatic dependent launch, a CUDA graph of GEMVs that each
+    read the previous one's output returns the plain launches' bits."""
+    from vllm.model_executor.kernels.linear.cute_dsl import fp8_gemv as gemv
+
+    n = k = 1024
+    weights = [gemv.pack_weight(*_weight(n, k, 115, 122, seed=s)) for s in range(4)]
+    x = torch.randn(
+        6, k, generator=torch.Generator(DEVICE).manual_seed(1), device=DEVICE
+    ).bfloat16()
+
+    def chain(pdl: bool) -> torch.Tensor:
+        y = x
+        for weight, scales in weights:
+            y = gemv.fp8_gemv(y, weight, scales, pdl=pdl) * 0.03
+        return y
+
+    plain = chain(False)
+    graph = torch.cuda.CUDAGraph()
+    chain(True)
+    torch.accelerator.synchronize()
+    with torch.cuda.graph(graph):
+        out = chain(True)
+    graph.replay()
+    torch.accelerator.synchronize()
+    assert torch.equal(out, plain)
+
+
 @pytest.mark.parametrize("rows", [1, 6, 24, 48])
 @pytest.mark.parametrize("n,k", SHAPES)
 def test_shapes(n: int, k: int, rows: int):

@@ -76,6 +76,7 @@ def test_bf16_mxfp8_linear_method_takes_emulation(monkeypatch):
         (80, quantization.MarlinMxfp4MoEMethod),
         (90, quantization.MarlinMxfp4MoEMethod),
         (100, Mxfp4MoEMethod),
+        (120, quantization.HummingMxfp4MoEMethod),
     ],
 )
 def test_mxfp4_moe_method(monkeypatch, capability, expected):
