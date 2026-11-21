@@ -162,9 +162,27 @@ class B12xMxfp8LinearKernel(Mxfp8LinearKernel):
         return _apply_b12x_mxfp8_packed_linear(layer, x, bias)
 
 
+def _apply_b12x_mxfp8_bmm(
+    layer: torch.nn.Module,
+    x: torch.Tensor,
+    bias: torch.Tensor | None,
+) -> torch.Tensor:
+    """Project `[T, G, K]` BF16 input to `[T, G, N]`."""
+    assert bias is None
+    mxfp8 = _import_b12x_mxfp8()
+    assert mxfp8 is not None
+    tokens = int(x.shape[0])
+    outputs = [
+        mxfp8.mm(x[:, g].contiguous(), packed, expected_m=max(1, tokens))
+        for g, packed in enumerate(layer.b12x_mxfp8_packed_groups)
+    ]
+    return torch.stack(outputs, dim=1) if len(outputs) > 1 else outputs[0][:, None]
+
+
 class B12xMxfp8BmmLinearKernel(Mxfp8LinearKernel):
     """Grouped MXFP8 projection (`[T, G, K] -> [T, G, N]`) as one native b12x
-    SM120 dense GEMM per group, instead of BF16 emulation."""
+    SM120 dense GEMM per group, instead of BF16 emulation, with decode steps
+    of a few rows on the FP8 GEMV (`decode_gemv.py`)."""
 
     is_supported = B12xMxfp8LinearKernel.is_supported
 
@@ -187,6 +205,14 @@ class B12xMxfp8BmmLinearKernel(Mxfp8LinearKernel):
         assert in_features % MXFP8_BLOCK_SIZE == 0
         n = rows // groups
         scale_k = in_features // MXFP8_BLOCK_SIZE
+        attach_decode_gemv(
+            layer,
+            weight,
+            weight_scale,
+            SM12X_DECODE_GEMV,
+            _apply_b12x_mxfp8_bmm,
+            groups=groups,
+        )
         mxfp8 = _import_b12x_mxfp8()
         assert mxfp8 is not None
         current = getattr(layer, "b12x_mxfp8_packed_groups", None) or [None] * groups
@@ -249,12 +275,6 @@ class B12xMxfp8BmmLinearKernel(Mxfp8LinearKernel):
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Project `[T, G, K]` BF16 input to `[T, G, N]`."""
-        assert bias is None
-        mxfp8 = _import_b12x_mxfp8()
-        assert mxfp8 is not None
-        tokens = int(x.shape[0])
-        outputs = [
-            mxfp8.mm(x[:, g].contiguous(), packed, expected_m=max(1, tokens))
-            for g, packed in enumerate(layer.b12x_mxfp8_packed_groups)
-        ]
-        return torch.stack(outputs, dim=1) if len(outputs) > 1 else outputs[0][:, None]
+        if bias is None and (out := apply_decode_gemv(layer, x)) is not None:
+            return out
+        return _apply_b12x_mxfp8_bmm(layer, x, bias)
