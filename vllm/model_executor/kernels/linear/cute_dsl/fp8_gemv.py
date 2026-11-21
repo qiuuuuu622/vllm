@@ -1,28 +1,29 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""MXFP8 linear layers at decode batch sizes on SM80, in CuTe DSL.
+"""FP8 linear layers at decode batch sizes, in CuTe DSL (SM80 and newer).
 
-DeepSeek-V4.1's dense projections are MXFP8: FP8 E4M3 weights `W [N, K]`
-with one UE8M0 scale (`2^(s - 127)`) per 32 x 32 weight block. Before SM100
-they run as BF16 cuBLAS GEMMs on weights dequantized once at load. A decode
-step multiplies them by a handful of rows (`M` = 1..48: up to eight
-requests of six tokens), where a GEMM reads its weights once and does almost
-no arithmetic per byte, so its time is the weight read plus fixed costs.
-This kernel computes `y [M, N] = x [M, K] . dequant(W)^T` (`x` and `y`
-BF16) reading the FP8 weights, half the bytes of the BF16 copy.
+The weights are FP8 E4M3 `W [N, K]` with one UE8M0 scale (`2^(s - 127)`)
+per 32 x 32 block: MXFP8 checkpoints whose scales are uniform over 32-row
+blocks, such as DeepSeek-V4.1's dense projections. A decode step multiplies
+them by a handful of rows (`M` = 1..48), where a GEMM reads its weights once
+and does almost no arithmetic per byte, so its time is the weight read plus
+fixed costs. This kernel computes `y [M, N] = x [M, K] . dequant(W)^T` (`x`
+and `y` BF16) from the FP8 weights in one launch of few CTAs: half the bytes
+of a BF16 copy on GPUs without FP8 GEMMs, and a fraction of the fixed costs
+of the block-scaled GEMMs on SM12x.
 
 Products. The kernel decodes each FP8 weight to BF16 in registers and
 multiplies on BF16 tensor cores (`mma.sync` m16n8k16, FP32 accumulation):
 weight rows are the MMA's M (16 per tile) and the rows of `x` its N (8 per
-tile, up to six tiles), as the sparse MLA kernel does with keys and heads.
-An E4M3 code `s eeee mmm` placed as the BF16 `s | eeeemmm << 4` is its
-value times `2^-120` (subnormal codes included, see codecs.py); one
-`fma.rn.bf16x2` by `2^(s - 7)` (the block scale times `2^120`) gives the
-dequantized weight. That product is exact whenever the result is a normal
-BF16, so every weight equals the one the load-time dequantization produces,
-and the result differs from the cuBLAS path only in the FP32 summation
-order. The combined factor must itself be a BF16, which holds for scale
-bytes up to 134 (scales up to `2^7`); `pack_weight` checks it.
+tile, up to six tiles). An E4M3 code `s eeee mmm` placed as the BF16
+`s | eeeemmm << 4` is its value times `2^-120` (subnormal codes included,
+see `vllm/cute_utils/codecs.py`); one `fma.rn.bf16x2` by `2^(s - 7)` (the
+block scale times `2^120`) gives the dequantized weight. That product is
+exact whenever the result is a normal BF16, so every weight equals the one
+the load-time dequantization produces, and the result differs from a GEMM on
+the dequantized weights only in the FP32 summation order. The combined
+factor must itself be a BF16, which holds for scale bytes up to 134 (scales
+up to `2^7`); `pack_weight` checks it.
 
 Weight layout. `pack_weight` reorders the weights once, at load, into
 512-byte blocks of 16 rows x 32 columns (one scale block's column range), in
@@ -75,10 +76,9 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cute.runtime import make_fake_stream
 from cutlass.cutlass_dsl import T, dsl_user_op
 
-from vllm.models.common.ops.moe_tail_fusion.primitives import current_cu_stream
-
-from .codecs import NEGATIVE_ZERO_BF16X2, fma_bf16x2, store_u32
-from .mhc import fence_gpu, pack_bf16x2, ticket
+from vllm.cute_utils.codecs import NEGATIVE_ZERO_BF16X2, fma_bf16x2, store_u32, ticket
+from vllm.cute_utils.cvt import fp32x2_to_bf16x2
+from vllm.utils.torch_utils import current_stream
 
 TILE_ROWS = 16  # weight rows of one MMA tile (its M)
 GROUP = 32  # columns of a scale block and of a packed weight block
@@ -514,8 +514,8 @@ class Mxfp8Gemv:
                 if cutlass.const_expr(self.splits == 1):
                     store_pair(
                         y + (Int64(r) * Int64(y_stride) + Int64(n0 + v)) * 2,
-                        pack_bf16x2(sums[0], sums[1]),
-                        pack_bf16x2(sums[2], sums[3]),
+                        fp32x2_to_bf16x2(sums[0], sums[1]),
+                        fp32x2_to_bf16x2(sums[2], sums[3]),
                     )
                 else:
                     store_partials(
@@ -532,7 +532,7 @@ class Mxfp8Gemv:
             # barrier and each thread's fence order the other CTAs' sums
             # before its reads.
             last = storage.last.get_tensor(cute.make_layout(1))
-            fence_gpu()
+            cute.arch.fence_acq_rel_gpu()
             cute.arch.barrier()
             counter = counters + Int64(block) * 4
             if tid == 0:
@@ -541,7 +541,7 @@ class Mxfp8Gemv:
                     last[0] = Int32(1)
             cute.arch.barrier()
             if last[0] == 1:
-                fence_gpu()
+                cute.arch.fence_acq_rel_gpu()
                 for it in cutlass.range_constexpr(trips):
                     c = tid + it * self.threads
                     r = c // quads
@@ -558,8 +558,8 @@ class Mxfp8Gemv:
                                 sums[e] = sums[e] + loaded[s][e]
                         store_pair(
                             y + (Int64(r) * Int64(y_stride) + Int64(n0 + v)) * 2,
-                            pack_bf16x2(sums[0], sums[1]),
-                            pack_bf16x2(sums[2], sums[3]),
+                            fp32x2_to_bf16x2(sums[0], sums[1]),
+                            fp32x2_to_bf16x2(sums[2], sums[3]),
                         )
                 if tid == 0:
                     store_u32(counter, Uint32(0))
@@ -734,6 +734,6 @@ def mxfp8_gemv(
         Int32(rows),
         Int32(x.stride(0)),
         Int32(out.stride(0)),
-        current_cu_stream(),
+        cuda.CUstream(current_stream().cuda_stream),
     )
     return out

@@ -31,7 +31,10 @@ The modules:
 | `all_reduce.py` | The boundaries' two-shot Lamport all-reduce |
 | `all_gather.py` | The Lamport all-gather (indexer rows; logits and Engram columns) |
 | `columns.py` | The logits and Engram gathers along the last dimension |
-| `codecs.py` | Device helpers: FP8/FP4 decoding and encoding, raw loads/stores |
+
+The FP8/FP4 decoders and raw memory helpers are in `vllm/cute_utils/codecs.py`,
+the MXFP8 linear layers' decode GEMV in
+`vllm/model_executor/kernels/linear/decode_gemv.py`.
 
 Each kernel is specified by a PyTorch function of
 `tests/models/deepseek_v41/nvidia/specialized_decode/ampere/reference.py`,
