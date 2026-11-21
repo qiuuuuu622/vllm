@@ -476,6 +476,9 @@ def maybe_make_prepare_finalize(
             num_max_dispatch_tokens_per_rank=capacity,
             hidden=moe.hidden_dim,
             num_experts=moe.num_experts,
+            dispatch_dtype=FlashInferRdmaPrepareAndFinalize.resolve_dispatch_dtype(
+                envs.VLLM_FLASHINFER_RDMA_DISPATCH_DTYPE, quant_config
+            ),
         )
         use_ubatching = get_current_vllm_config().parallel_config.use_ubatching
         if use_ubatching:

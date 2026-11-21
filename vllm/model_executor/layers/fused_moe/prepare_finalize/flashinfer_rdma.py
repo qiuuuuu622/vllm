@@ -32,6 +32,15 @@ RDMA_FP8_QUANT_BLOCK_SHAPE = [128, 128]
 _PLANNED_REDUCTION = "bf16_local_partial_planned"
 
 
+def _takes_fp8_block_input(quant_config: FusedMoEQuantConfig | None) -> bool:
+    """Whether the experts quantize activations the way the FP8 wire does."""
+    return (
+        quant_config is not None
+        and quant_config.quant_dtype == current_platform.fp8_dtype()
+        and quant_config.block_shape == RDMA_FP8_QUANT_BLOCK_SHAPE
+    )
+
+
 class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
     """Prepare/Finalize using FlashInfer SM120 pure-RDMA MoE AlltoAll.
 
@@ -53,6 +62,15 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             f"maximum supported hidden size "
             f"{FlashInferRdmaPrepareAndFinalize.SUPPORTED_HIDDEN_SIZES[-1]}."
         )
+
+    @staticmethod
+    def resolve_dispatch_dtype(
+        requested: str, quant_config: FusedMoEQuantConfig | None
+    ) -> str:
+        """Dispatch wire codec; "auto" keeps the experts' input precision."""
+        if requested != "auto":
+            return requested
+        return "fp8" if _takes_fp8_block_input(quant_config) else "bf16"
 
     @staticmethod
     def align_capacity(max_tokens_per_rank: int, world_size: int) -> int:
@@ -134,8 +152,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         return (
             not defer_input_quant
             and dispatch_dtype == "fp8"
-            and quant_config.quant_dtype == current_platform.fp8_dtype()
-            and quant_config.block_shape == RDMA_FP8_QUANT_BLOCK_SHAPE
+            and _takes_fp8_block_input(quant_config)
         )
 
     def _get_combine_global_scale(

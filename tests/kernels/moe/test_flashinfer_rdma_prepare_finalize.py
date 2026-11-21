@@ -358,6 +358,28 @@ def test_fp8_block128_wire_passthrough():
     assert expert_scales is not None and expert_scales.shape == (8, 32, 32)
 
 
+def test_auto_dispatch_dtype_keeps_expert_input_precision():
+    resolve = FlashInferRdmaPrepareAndFinalize.resolve_dispatch_dtype
+    fp8_dtype = torch.float8_e4m3fn
+    fp8_block = FusedMoEQuantConfig.make(
+        quant_dtype=fp8_dtype, block_shape=RDMA_FP8_QUANT_BLOCK_SHAPE
+    )
+    fp8_per_token = FusedMoEQuantConfig.make(
+        quant_dtype=fp8_dtype, per_act_token_quant=True
+    )
+    with mock.patch(
+        "vllm.model_executor.layers.fused_moe.prepare_finalize.flashinfer_rdma."
+        "current_platform.fp8_dtype",
+        return_value=fp8_dtype,
+    ):
+        assert resolve("auto", fp8_block) == "fp8"
+        assert resolve("auto", fp8_per_token) == "bf16"
+        assert resolve("auto", FUSED_MOE_UNQUANTIZED_CONFIG) == "bf16"
+        assert resolve("auto", None) == "bf16"
+        assert resolve("fp8", FUSED_MOE_UNQUANTIZED_CONFIG) == "fp8"
+        assert resolve("nvfp4", fp8_block) == "nvfp4"
+
+
 def test_eplb_global_to_physical_preserves_negative_sentinels():
     buf = _FakeRdmaBuffer(world_size=4, capacity=4, hidden=4096, num_experts=16)
     g2p = torch.arange(15, -1, -1, dtype=torch.int64)
@@ -469,7 +491,6 @@ def test_manager_config_caching_and_destroy(monkeypatch):
     fake_comm.RdmaMoeAlltoAll = _FakeAlltoAll
     fake_comm.RdmaMoeAlltoAllConfig = _FakeConfig
 
-    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_DISPATCH_DTYPE", "fp8")
     monkeypatch.setenv("VLLM_FLASHINFER_RDMA_COMBINE_DTYPE", "bf16")
     monkeypatch.setenv("VLLM_FLASHINFER_RDMA_COMM_MODE", "auto")
     monkeypatch.setenv("VLLM_FLASHINFER_RDMA_TRAFFIC_CLASS", "106")
@@ -491,33 +512,14 @@ def test_manager_config_caching_and_destroy(monkeypatch):
         ),
     ):
         mgr = FlashInferRdmaAll2AllManager(fake_group)
-        h0 = mgr.get_handle(
-            dict(
-                num_max_dispatch_tokens_per_rank=64,
-                hidden=4096,
-                num_experts=288,
-                slot_id=0,
-            )
-        )
-        h0_again = mgr.get_handle(
-            dict(
-                num_max_dispatch_tokens_per_rank=64,
-                hidden=4096,
-                num_experts=288,
-                slot_id=0,
-            )
-        )
-        h1 = mgr.get_handle(
-            dict(
-                num_max_dispatch_tokens_per_rank=64,
-                hidden=4096,
-                num_experts=288,
-                slot_id=1,
-            )
-        )
+        args = dict(num_max_dispatch_tokens_per_rank=64, hidden=4096, num_experts=288)
+        h0 = mgr.get_handle({**args, "dispatch_dtype": "fp8", "slot_id": 0})
+        h0_again = mgr.get_handle({**args, "dispatch_dtype": "fp8", "slot_id": 0})
+        h1 = mgr.get_handle({**args, "dispatch_dtype": "fp8", "slot_id": 1})
+        h_bf16 = mgr.get_handle({**args, "dispatch_dtype": "bf16", "slot_id": 0})
         assert h0 is h0_again
-        assert h0 is not h1
-        assert len(created) == 2
+        assert len({id(h) for h in (h0, h1, h_bf16)}) == 3
+        assert len(created) == 3
         assert h0.kw["config"] == _FakeConfig(
             communication_dtype="bf16",
             communication_mode="auto",
@@ -525,8 +527,9 @@ def test_manager_config_caching_and_destroy(monkeypatch):
             combine_reduction="fp32",
             dispatch_dtype="fp8",
         )
+        assert h_bf16.kw["config"].dispatch_dtype is None
         mgr.destroy()
-        assert h0.closed and h1.closed
+        assert all(h.closed for h in created)
 
 
 def test_fused_moe_config_uses_batched_format_for_flashinfer_rdma():
@@ -565,7 +568,7 @@ def test_fused_moe_config_uses_batched_format_for_flashinfer_rdma():
     assert moe_cfg.activation_format == mk.FusedMoEActivationFormat.BatchedExperts
 
 
-def test_parallel_config_and_maybe_make_prepare_finalize():
+def test_parallel_config_and_maybe_make_prepare_finalize(monkeypatch):
     from vllm.config.parallel import ParallelConfig, _resolve_all2all_backend
     from vllm.model_executor.layers.fused_moe.all2all_utils import (
         maybe_make_prepare_finalize,
@@ -645,6 +648,7 @@ def test_parallel_config_and_maybe_make_prepare_finalize():
 
     fake_vllm_cfg = mock.MagicMock()
     fake_vllm_cfg.parallel_config.use_ubatching = True
+    monkeypatch.delenv("VLLM_FLASHINFER_RDMA_DISPATCH_DTYPE", raising=False)
     with mock.patch(
         "vllm.model_executor.layers.fused_moe.all2all_utils.get_current_vllm_config",
         return_value=fake_vllm_cfg,
@@ -659,8 +663,9 @@ def test_parallel_config_and_maybe_make_prepare_finalize():
     assert pf.max_num_tokens_per_rank() == 64
     assert pf.buffers == (buf0, buf1)
     assert fake_mgr.get_handle.call_count == 2
-    assert fake_mgr.get_handle.call_args_list[0].args[0]["slot_id"] == 0
-    assert fake_mgr.get_handle.call_args_list[1].args[0]["slot_id"] == 1
+    handle_args = [call.args[0] for call in fake_mgr.get_handle.call_args_list]
+    assert [a["slot_id"] for a in handle_args] == [0, 1]
+    assert all(a["dispatch_dtype"] == "bf16" for a in handle_args)
 
 
 def test_nvfp4_oracle_selects_batched_humming_for_flashinfer_rdma():

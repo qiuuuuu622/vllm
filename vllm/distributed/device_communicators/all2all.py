@@ -1400,10 +1400,9 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
         self.handle_cache = Cache()
 
     @staticmethod
-    def _build_config() -> Any:
+    def _build_config(dispatch_dtype: str) -> Any:
         from flashinfer.comm import RdmaMoeAlltoAllConfig
 
-        dispatch_dtype = envs.VLLM_FLASHINFER_RDMA_DISPATCH_DTYPE
         combine_dtype = envs.VLLM_FLASHINFER_RDMA_COMBINE_DTYPE
         comm_mode = envs.VLLM_FLASHINFER_RDMA_COMM_MODE
         combine_reduction = envs.VLLM_FLASHINFER_RDMA_COMBINE_REDUCTION
@@ -1421,7 +1420,7 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
     def get_handle(self, kwargs: dict[str, Any]) -> Any:
         from flashinfer.comm import RdmaMoeAlltoAll
 
-        config = kwargs.get("config") or self._build_config()
+        config = kwargs.get("config") or self._build_config(kwargs["dispatch_dtype"])
         capacity = int(kwargs["num_max_dispatch_tokens_per_rank"])
         hidden = int(kwargs["hidden"])
         num_experts = int(kwargs["num_experts"])

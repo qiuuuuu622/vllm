@@ -244,7 +244,9 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_ALLREDUCE_BACKEND: Literal["auto", "trtllm", "mnnvl"] = "auto"
     VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE: int = 394 * 1024 * 1024
     VLLM_FLASHINFER_MOE_A2A_LOW_PRECISION_COMBINE: bool = False
-    VLLM_FLASHINFER_RDMA_DISPATCH_DTYPE: Literal["fp8", "nvfp4", "bf16"] = "fp8"
+    VLLM_FLASHINFER_RDMA_DISPATCH_DTYPE: Literal["auto", "fp8", "nvfp4", "bf16"] = (
+        "auto"
+    )
     VLLM_FLASHINFER_RDMA_COMBINE_DTYPE: Literal["bf16", "fp8", "nvfp4"] = "bf16"
     VLLM_FLASHINFER_RDMA_COMM_MODE: Literal["auto", "legacy", "coalesced"] = "auto"
     VLLM_FLASHINFER_RDMA_COMBINE_REDUCTION: Literal[
@@ -2016,9 +2018,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
         int(os.getenv("VLLM_FLASHINFER_MOE_A2A_LOW_PRECISION_COMBINE", "0"))
     ),
     # Wire codec for FlashInfer SM120 pure-RDMA MoE AlltoAll dispatch
-    # ("fp8", "nvfp4", or "bf16").
+    # ("auto", "fp8", "nvfp4", or "bf16"). "auto" keeps the experts' input
+    # precision: FP8 for FP8 block-128 experts, BF16 otherwise. "fp8" and
+    # "nvfp4" quantize BF16 activations on the wire for any experts.
     "VLLM_FLASHINFER_RDMA_DISPATCH_DTYPE": lambda: os.getenv(
-        "VLLM_FLASHINFER_RDMA_DISPATCH_DTYPE", "fp8"
+        "VLLM_FLASHINFER_RDMA_DISPATCH_DTYPE", "auto"
     ).lower(),
     # Wire codec for FlashInfer SM120 pure-RDMA MoE AlltoAll combine
     # ("bf16", "fp8", or "nvfp4").
