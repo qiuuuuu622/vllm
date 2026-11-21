@@ -2732,56 +2732,51 @@ def _pp_stage_metadata(stage, pp_rank):
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("layout", [KVCacheLayout.BLHNC, KVCacheLayout.BHLNC])
 @pytest.mark.parametrize("hma", [False, True])
-def test_pull_pp_rejects_packed_layout_before_registering(layout, hma):
-    """Reject packed PP before cache registration, independently of HMA."""
-    wrapper = _RecordingNixl()
-    with pytest.raises(NotImplementedError, match="pull.*packed.*" + layout.name):
-        _make_pp_attn_worker(
-            "prefill",
-            _PP_TARGET_LAYERS[:2],
-            pp_stage=(0, 2),
-            hma=hma,
-            layout=layout,
-            nixl_wrapper=lambda *args, **kwargs: wrapper,
-        )
+def test_pull_pp_stage_registers_packed_pages_per_layer(layout, hma):
+    """A packed PP stage registers each layer's page of a row, not the row."""
+    stage = _make_pp_attn_worker(
+        "prefill", _PP_TARGET_LAYERS[:2], pp_stage=(0, 2), hma=hma, layout=layout
+    )
 
-    assert wrapper.registered == []
-    assert wrapper.dlists == {}
-    assert wrapper.xfers == []
+    assert all(
+        length < stride
+        for length, stride in zip(
+            stage.block_len_per_layer, stage.block_stride_per_layer
+        )
+    )
 
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("layout", [KVCacheLayout.BLHNC, KVCacheLayout.BHLNC])
 @pytest.mark.parametrize("packed_endpoint", ["local", "remote", "both"])
-def test_pull_pp_rejects_packed_peer_before_pairing(layout, packed_endpoint):
-    """A packed PP peer fails capability checks before descriptor setup.
-
-    PP1 construction supplies real packed rows for a peer running older code;
-    the advertised PP topology is a separate handshake argument.
-    """
+def test_pull_pp_pairs_packed_pages_per_layer(layout, packed_endpoint):
+    """Packed endpoints pair a PP stage's layers page by page."""
     decode = _make_pp_attn_worker(
         "decode",
         _PP_TARGET_LAYERS,
         hma=False,
         layout=layout if packed_endpoint in ("local", "both") else KVCacheLayout.LBHNC,
     )
-    peer = _make_pp_attn_worker(
-        "prefill",
-        _PP_TARGET_LAYERS[:2],
-        hma=False,
-        layout=layout if packed_endpoint in ("remote", "both") else KVCacheLayout.LBHNC,
-    )
-    wrapper = decode.nixl_wrapper
-    registrations = list(wrapper.registered)
-    handles = set(wrapper.dlists)
+    stages = [
+        _make_pp_attn_worker(
+            "prefill",
+            names,
+            hma=False,
+            pp_stage=(pp_rank, 2),
+            layout=(
+                layout if packed_endpoint in ("remote", "both") else KVCacheLayout.LBHNC
+            ),
+        )
+        for pp_rank, names in enumerate((_PP_TARGET_LAYERS[:2], _PP_TARGET_LAYERS[2:]))
+    ]
 
-    with pytest.raises(NotImplementedError, match="pull.*packed.*" + layout.name):
-        decode.add_remote_agent(_pp_stage_metadata(peer, 0), remote_pp_size=2)
+    _add_prefill_stages(decode, stages)
 
-    assert wrapper.registered == registrations
-    assert set(wrapper.dlists) == handles
-    assert wrapper.xfers == []
-    assert "prefill" not in decode._remote_stages
+    assert sorted(
+        name
+        for stage in decode._remote_stages["prefill"].values()
+        for name in stage.layers
+    ) == sorted(_PP_TARGET_LAYERS)
 
 
 def _add_prefill_stages(decode, stages):
