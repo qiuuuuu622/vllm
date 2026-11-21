@@ -162,6 +162,10 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
                         keep_ssm_boundary=self._ssm_boundary_transfer
                         and "remote_ssm_boundary_tokens" in params,
                     )
+                    if "remote_ssm_boundary_tokens" in params:
+                        self._drop_unkept_remote_boundaries(
+                            params, unhashed_local_block_ids, local_block_ids
+                        )
                     # Blocks covered by the local prefix cache, per KV cache group.
                     # Each count fixes where that group's DCP slice starts, which the
                     # worker needs to line up with the remote's slice.

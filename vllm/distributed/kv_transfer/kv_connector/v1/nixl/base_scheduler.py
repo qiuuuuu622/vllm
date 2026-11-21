@@ -678,6 +678,30 @@ class NixlBaseConnectorScheduler:
         self._release_boundary_pins(request.request_id)
         return block_ids, None
 
+    def _drop_unkept_remote_boundaries(
+        self,
+        params: dict[str, Any],
+        unhashed_local_block_ids: BlockIds,
+        local_block_ids: BlockIds,
+    ) -> None:
+        """D side: the prefiller put a boundary state ahead of each SSM group's
+        running state. Where this side keeps no slot for it (boundary transfer
+        off here, no reservation, or a local hit covers it), drop it from the
+        remote list so both lists pair slot for slot on every read path,
+        including DCP ones that do not trim SSM lists from the tail."""
+        if not local_block_ids:
+            return  # Full local prefix hit: nothing is read.
+        state_only = self.get_exchange_clipped_blocks(unhashed_local_block_ids)
+        remote = list(params["remote_block_ids"])
+        for i, ids in enumerate(remote):
+            if (
+                self._ssm_spec_blocks[i] is not None
+                and ids
+                and len(local_block_ids[i]) == len(state_only[i])
+            ):
+                remote[i] = list(ids[1:])
+        params["remote_block_ids"] = remote
+
     def _maybe_reserve_boundary_state(
         self, request: "Request", num_loaded_tokens: int, num_computed_tokens: int
     ) -> None:
