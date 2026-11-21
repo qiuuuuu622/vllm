@@ -2,9 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """FP8 linear layers at decode batch sizes, in CuTe DSL (SM80 and newer).
 
-The weights are FP8 E4M3 `W [N, K]` with one UE8M0 scale (`2^(s - 127)`)
-per 32 x 32 block: MXFP8 checkpoints whose scales are uniform over 32-row
-blocks, such as DeepSeek-V4.1's dense projections. A decode step multiplies
+The weights are FP8 E4M3 `W [N, K]` with either one UE8M0 scale
+(`2^(s - 127)`) per 32 x 32 block -- MXFP8 checkpoints whose scales are
+uniform over 32-row blocks, such as DeepSeek-V4.1's dense projections -- or
+one FP32 scale per 128 x 128 block (block-FP8 checkpoints). A decode step multiplies
 them by a handful of rows (`M` = 1..48), where a GEMM reads its weights once
 and does almost no arithmetic per byte, so its time is the weight read plus
 fixed costs. This kernel computes `y [M, N] = x [M, K] . dequant(W)^T` (`x`
@@ -23,7 +24,10 @@ exact whenever the result is a normal BF16, so every weight equals the one
 the load-time dequantization produces, and the result differs from a GEMM on
 the dequantized weights only in the FP32 summation order. The combined
 factor must itself be a BF16, which holds for scale bytes up to 134 (scales
-up to `2^7`); `pack_weight` checks it.
+up to `2^7`); `pack_weight` checks it. FP32 block scales are not powers of
+two: the factor is then `2^120` alone, which leaves each weight its exact
+E4M3 value, and a warp adds its MMA sums of each 128-column block times the
+block's scale in FP32, as block-scaled GEMMs do.
 
 Weight layout. `pack_weight` reorders the weights once, at load, into
 512-byte blocks of 16 rows x 32 columns (one scale block's column range), in
@@ -61,7 +65,7 @@ time; a caller whose launches can overlap on several streams gives each
 weight its own counters.
 
 `default_config` picks the split for a shape and device (its docstring
-gives the model); `mxfp8_gemv` takes an explicit one too.
+gives the model); `fp8_gemv` takes an explicit one too.
 """
 
 from dataclasses import dataclass
@@ -76,12 +80,21 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cute.runtime import make_fake_stream
 from cutlass.cutlass_dsl import T, dsl_user_op
 
-from vllm.cute_utils.codecs import NEGATIVE_ZERO_BF16X2, fma_bf16x2, store_u32, ticket
+from vllm.cute_utils.codecs import (
+    E4M3_SCALE_BF16X2,
+    NEGATIVE_ZERO_BF16X2,
+    f32_from_bits,
+    fma_bf16x2,
+    store_u32,
+    ticket,
+)
 from vllm.cute_utils.cvt import fp32x2_to_bf16x2
 from vllm.utils.torch_utils import current_stream
 
 TILE_ROWS = 16  # weight rows of one MMA tile (its M)
 GROUP = 32  # columns of a scale block and of a packed weight block
+SCALE_BLOCK = 128  # rows and columns of an FP32 scale block
+BLOCK_GROUPS = SCALE_BLOCK // GROUP
 BLOCK_BYTES = TILE_ROWS * GROUP
 LANE_BYTES = BLOCK_BYTES // 32
 X_TILE = 8  # rows of x per MMA tile (its N)
@@ -296,13 +309,25 @@ class GemvConfig:
         return k // GROUP // (self.warps_k * self.groups)
 
 
-class Mxfp8Gemv:
+class Fp8Gemv:
     """`y = x . dequant(W)^T` for one weight shape and `x_tiles` x 8 rows
     of `x`; see the module docstring."""
 
-    def __init__(self, n: int, k: int, x_tiles: int, config: GemvConfig):
+    def __init__(
+        self,
+        n: int,
+        k: int,
+        x_tiles: int,
+        config: GemvConfig,
+        block_scales: bool = False,
+    ):
         assert n % TILE_ROWS == 0 and k % GROUP == 0
         assert 1 <= x_tiles <= MAX_ROWS // X_TILE
+        # FP32 scales of 128 x 128 blocks instead of UE8M0 factors of 32 x 32.
+        self.block_scales = block_scales
+        assert not block_scales or (
+            n % SCALE_BLOCK == 0 and config.groups % BLOCK_GROUPS == 0
+        )
         self.n = n
         self.k = k
         self.x_tiles = x_tiles
@@ -326,8 +351,11 @@ class Mxfp8Gemv:
         self.x_words = self.x_rows * self.row_words
         # Each warp's weight blocks follow the x tile.
         self.w_words = self.threads // 32 * self.groups * (BLOCK_BYTES // 4)
-        # Scale rows the CTA's tiles touch (an odd first tile starts mid-row).
-        self.scale_rows = self.warps_n // 2 + 1
+        # Scale rows the CTA's tiles touch (a first tile can start mid-row),
+        # and scale columns per CTA.
+        scale_rows = SCALE_BLOCK if block_scales else GROUP
+        self.scale_rows = self.cta_rows // scale_rows + 1
+        self.scale_cols = self.cta_groups // (BLOCK_GROUPS if block_scales else 1)
         # Partial sums [warps_k][x row][weight row], padded against conflicts;
         # they reuse the x tile and weight space after the products.
         self.red_stride = self.cta_rows + 4
@@ -338,7 +366,7 @@ class Mxfp8Gemv:
 
     def smem_bytes(self) -> int:
         """Shared memory of one CTA (alignment padding included)."""
-        return (self.buf_words + self.scale_rows * self.cta_groups) * 4 + 64
+        return (self.buf_words + self.scale_rows * self.scale_cols) * 4 + 64
 
     @cute.jit
     def __call__(
@@ -358,7 +386,7 @@ class Mxfp8Gemv:
         class Storage:
             buf: cute.struct.Align[cute.struct.MemRange[Uint32, self.buf_words], 16]
             scale: cute.struct.Align[
-                cute.struct.MemRange[Uint32, self.scale_rows * self.cta_groups], 16
+                cute.struct.MemRange[Uint32, self.scale_rows * self.scale_cols], 16
             ]
             last: cute.struct.MemRange[Int32, 1]
 
@@ -425,17 +453,21 @@ class Mxfp8Gemv:
                     )
                     size = Int32(16)
                 copy_async(x_base + (r * self.row_words + v * 4) * 4, source, size)
-        # Factors [scale row - first scale row][CTA group].
-        scale_row0 = block * self.warps_n // 2
-        total = self.scale_rows * self.cta_groups
+        # Factors or FP32 scales [scale row - first scale row][CTA column].
+        scale_size = SCALE_BLOCK if cutlass.const_expr(self.block_scales) else GROUP
+        scale_row0 = block * self.cta_rows // scale_size
+        scale_k = self.k // scale_size
+        total = self.scale_rows * self.scale_cols
         for it in cutlass.range_constexpr((total + self.threads - 1) // self.threads):
             c = tid + it * self.threads
             if c < total:
-                r = cutlass.min(scale_row0 + c // self.cta_groups, self.n // GROUP - 1)
-                column = split * self.cta_groups + c % self.cta_groups
+                r = cutlass.min(
+                    scale_row0 + c // self.scale_cols, self.n // scale_size - 1
+                )
+                column = split * self.scale_cols + c % self.scale_cols
                 copy_async_word(
                     scale_base + c * 4,
-                    scales + (Int64(r) * k_groups + Int64(column)) * 4,
+                    scales + (Int64(r) * scale_k + Int64(column)) * 4,
                 )
         cute.arch.cp_async_commit_group()
 
@@ -460,12 +492,20 @@ class Mxfp8Gemv:
         # ---- decode and multiply, one 32-column group at a time ----
         acc = cute.make_rmem_tensor(cute.make_layout((self.x_tiles, 4)), Float32)
         acc.fill(0.0)
-        scale_row = (tile // 2 - scale_row0) * self.cta_groups + wk * groups
+        # A 128-column block's sums before its FP32 scale.
+        block_acc = cute.make_rmem_tensor(cute.make_layout((self.x_tiles, 4)), Float32)
+        block_acc.fill(0.0)
+        scale_row = (tile * TILE_ROWS // scale_size - scale_row0) * self.scale_cols
         for i in cutlass.range_constexpr(groups):
             # Only this lane's copies of blocks 0..i must have landed.
             cute.arch.cp_async_wait_group(groups - 1 - i)
             raw = load_shared(w_lane + i * BLOCK_BYTES)
-            scale = load_shared_word(scale_base + (scale_row + i) * 4)
+            into = acc
+            if cutlass.const_expr(self.block_scales):
+                scale = Uint32(E4M3_SCALE_BF16X2)
+                into = block_acc
+            else:
+                scale = load_shared_word(scale_base + (scale_row + wk * groups + i) * 4)
             a = []
             for j in cutlass.range_constexpr(4):
                 even, odd = decode_pairs(raw[j], scale)
@@ -476,11 +516,21 @@ class Mxfp8Gemv:
                 b = load_shared(
                     x_base + ((t * X_TILE + g) * self.row_words + column) * 4
                 )
-                c = [acc[t, j] for j in range(4)]
+                c = [into[t, j] for j in range(4)]
                 c = mma_bf16(c, a[0:4], b[0:2])
                 c = mma_bf16(c, a[4:8], b[2:4])
                 for j in cutlass.range_constexpr(4):
-                    acc[t, j] = c[j]
+                    into[t, j] = c[j]
+            if cutlass.const_expr(self.block_scales and i % BLOCK_GROUPS == 3):
+                block_scale = f32_from_bits(
+                    load_shared_word(
+                        scale_base + (scale_row + (wk * groups + i) // BLOCK_GROUPS) * 4
+                    )
+                )
+                for t in cutlass.range_constexpr(self.x_tiles):
+                    for j in cutlass.range_constexpr(4):
+                        acc[t, j] = acc[t, j] + block_acc[t, j] * block_scale
+                        block_acc[t, j] = Float32(0.0)
         cute.arch.barrier()
 
         # ---- the warps' partial sums, [warps_k][x row][weight row] ----
@@ -579,7 +629,6 @@ def pack_weight(
     """
     n, k = weight.shape
     assert n % (2 * TILE_ROWS) == 0 and k % GROUP == 0
-    codes = weight.contiguous().view(torch.uint8)
     blocks = scales.view(torch.uint8)
     if blocks.shape[0] == n:
         expanded = blocks.view(n // GROUP, GROUP, k // GROUP)
@@ -589,18 +638,27 @@ def pack_weight(
         )
     assert blocks.shape == (n // GROUP, k // GROUP)
     assert int(blocks.max()) <= MAX_SCALE_CODE, "a weight scale exceeds 2^7"
+    # The BF16 exponent field of 2^(s - 7) is s + 120.
+    factors = (blocks.to(torch.int32) + 120) * 0x00800080
+    return pack_codes(weight), factors.contiguous()
+
+
+def pack_codes(weight: torch.Tensor) -> torch.Tensor:
+    """The kernel's layout of the E4M3 weight `[N, K]` alone: the packed
+    weights `[N / 16, K / 32, 512]` (uint8; module docstring). Block-FP8
+    weights take it with their FP32 scales `[N / 128, K / 128]` as they are."""
+    n, k = weight.shape
+    assert n % (2 * TILE_ROWS) == 0 and k % GROUP == 0
+    codes = weight.contiguous().view(torch.uint8)
     # [tile, half, g, group, q, word, byte pair] -> [tile, group, g, q, word,
     # column of the pair, half]: lane 4g + q's 16 bytes, rows g and g + 8
     # interleaved byte by byte.
-    packed = (
+    return (
         codes.view(n // TILE_ROWS, 2, 8, k // GROUP, 4, 4, 2)
         .permute(0, 3, 2, 4, 5, 6, 1)
         .contiguous()
         .view(n // TILE_ROWS, k // GROUP, BLOCK_BYTES)
     )
-    # The BF16 exponent field of 2^(s - 7) is s + 120.
-    factors = (blocks.to(torch.int32) + 120) * 0x00800080
-    return packed, factors.contiguous()
 
 
 @cache
@@ -624,11 +682,14 @@ MAX_SPLIT_READ = 96 << 10
 
 
 @cache
-def default_config(n: int, k: int, rows: int, device: torch.device) -> GemvConfig:
+def default_config(
+    n: int, k: int, rows: int, device: torch.device, block_scales: bool = False
+) -> GemvConfig:
     """The work split of a shape (module docstring).
 
     Candidates: CTAs of 1 to 16 warps (a power of two) that fit the
-    device's shared memory, at most 16 blocks per warp, between half and
+    device's shared memory, at most 16 blocks per warp (whole 128-column
+    scale blocks with `block_scales`), between half and
     four times as many CTAs as SMs (when any split allows it), and column
     splits whose last CTA reads at most `MAX_SPLIT_READ`. It takes the
     one whose busiest SM has the least modeled cost (the constants above,
@@ -644,10 +705,12 @@ def default_config(n: int, k: int, rows: int, device: torch.device) -> GemvConfi
             if tiles % warps_n or warps_n * warps_k > 16:
                 continue
             for groups in range(1, 17):
-                if k_groups % (warps_k * groups):
+                if k_groups % (warps_k * groups) or (
+                    block_scales and groups % BLOCK_GROUPS
+                ):
                     continue
                 config = GemvConfig(warps_n, warps_k, groups)
-                kernel = Mxfp8Gemv(n, k, x_tiles, config)
+                kernel = Fp8Gemv(n, k, x_tiles, config, block_scales)
                 split_read = kernel.splits * kernel.cta_rows * kernel.x_rows * 4
                 if kernel.smem_bytes() > smem_limit or (
                     kernel.splits > 1 and split_read > MAX_SPLIT_READ
@@ -669,11 +732,18 @@ def default_config(n: int, k: int, rows: int, device: torch.device) -> GemvConfi
 
 
 @cache
-def _kernel(device_index: int, n: int, k: int, x_tiles: int, config: GemvConfig):
-    """`Mxfp8Gemv` compiled for a device."""
+def _kernel(
+    device_index: int,
+    n: int,
+    k: int,
+    x_tiles: int,
+    config: GemvConfig,
+    block_scales: bool,
+):
+    """`Fp8Gemv` compiled for a device."""
     with torch.accelerator.device_index(device_index):
         return cute.compile(
-            Mxfp8Gemv(n, k, x_tiles, config),
+            Fp8Gemv(n, k, x_tiles, config, block_scales),
             *(Int64(0),) * 6,
             *(Int32(1),) * 3,
             make_fake_stream(),
@@ -686,7 +756,7 @@ def _counters(device_index: int) -> torch.Tensor:
     return torch.zeros(COUNTERS, dtype=torch.int32, device=f"cuda:{device_index}")
 
 
-def mxfp8_gemv(
+def fp8_gemv(
     x: torch.Tensor,
     weight: torch.Tensor,
     scales: torch.Tensor,
@@ -696,17 +766,20 @@ def mxfp8_gemv(
 ) -> torch.Tensor:
     """`x [M, K] . dequant(W)^T` as BF16 `[M, N]`, for `M <= 48`.
 
-    `weight` and `scales` come from `pack_weight`; `x` is BF16 with
-    16-byte aligned rows. `config` overrides `default_config`.
-    `counters` (int32, zero, at least `N / 16`) replaces the device's
-    shared ticket counters.
+    `weight` and `scales` come from `pack_weight` (int32 factors of 32 x 32
+    blocks), or `weight` from `pack_codes` with the FP32 scales
+    `[N / 128, K / 128]` of 128 x 128 blocks; `x` is BF16 with 16-byte
+    aligned rows. `config` overrides `default_config`. `counters` (int32,
+    zero, at least `N / 16`) replaces the device's shared ticket counters.
     """
     rows, k = x.shape
     n = weight.shape[0] * TILE_ROWS
+    block_scales = scales.dtype == torch.float32
+    scale_size = SCALE_BLOCK if block_scales else GROUP
     assert weight.shape == (n // TILE_ROWS, k // GROUP, BLOCK_BYTES)
     assert weight.dtype == torch.uint8 and weight.is_contiguous()
-    assert scales.shape == (n // GROUP, k // GROUP) and scales.is_contiguous()
-    assert scales.dtype == torch.int32
+    assert scales.shape == (n // scale_size, k // scale_size)
+    assert scales.is_contiguous() and scales.dtype in (torch.int32, torch.float32)
     assert 1 <= rows <= MAX_ROWS and x.dtype == torch.bfloat16
     assert x.stride(1) == 1 and x.stride(0) % 8 == 0 and x.data_ptr() % 16 == 0
     if out is None:
@@ -714,7 +787,7 @@ def mxfp8_gemv(
     assert out.shape == (rows, n) and out.stride(1) == 1
     assert out.stride(0) % 4 == 0 and out.data_ptr() % 8 == 0
     if config is None:
-        config = default_config(n, k, rows, x.device)
+        config = default_config(n, k, rows, x.device, block_scales)
     x_tiles = (rows + X_TILE - 1) // X_TILE
     splits = config.splits(k)
     device = x.device.index
@@ -724,7 +797,7 @@ def mxfp8_gemv(
     assert n // TILE_ROWS // config.warps_n <= counters.numel()
     work = splits * X_TILE * x_tiles * n if splits > 1 else 0
     partials = torch.empty(work, dtype=torch.float32, device=x.device)
-    _kernel(device, n, k, x_tiles, config)(
+    _kernel(device, n, k, x_tiles, config, block_scales)(
         Int64(weight.data_ptr()),
         Int64(scales.data_ptr()),
         Int64(x.data_ptr()),
