@@ -1937,6 +1937,9 @@ class MambaManager(SingleTypeKVCacheManager):
             self.enable_caching and self.retention_interval is not None
         )
         self.cached_blocks_this_step: set[BlockHashWithGroupId] = set()
+        # See `reserve_external_boundary_block`.
+        self._external_boundary_reqs: dict[str, int] = {}
+        self._pending_external_partial_boundaries: dict[str, tuple[int, int]] = {}
         if self.prefix_caching:
             # Mapping from request ID to the index of the block
             # allocated in the previous step
@@ -2267,7 +2270,9 @@ class MambaManager(SingleTypeKVCacheManager):
                 prefill_end,
             ):
                 checkpoint_position = 0
-            checkpoint_block = int(checkpoint_position > 0)
+            checkpoint_block = int(checkpoint_position > 0) + int(
+                request_id in self._external_boundary_reqs
+            )
             if not apply_admission_cap:
                 self._req_chunk_ranges[request_id] = (total_computed_tokens, num_tokens)
                 if checkpoint_position > 0:
@@ -2417,6 +2422,71 @@ class MambaManager(SingleTypeKVCacheManager):
                 returned_blocks.extend(new_blocks)
                 return returned_blocks
 
+    def reserve_external_boundary_block(
+        self, request_id: str, boundary_tokens: int | None = None
+    ) -> None:
+        """Keep a real block for the prompt boundary state of an external load,
+        for a KV connector that also loads the state there, so it gets cached
+        with the loaded prefix. Call before the request's first allocation."""
+        if self.prefix_caching and not self.req_to_blocks.get(request_id):
+            self._external_boundary_reqs[request_id] = boundary_tokens or 0
+
+    def allocate_external_computed_blocks(
+        self,
+        request_id: str,
+        num_local_computed_tokens: int,
+        num_external_computed_tokens: int,
+        record_for_zeroing: bool = True,
+        num_tokens_main_model: int = 0,
+    ) -> None:
+        boundary_tokens = self._external_boundary_reqs.pop(request_id, None)
+        super().allocate_external_computed_blocks(
+            request_id,
+            num_local_computed_tokens,
+            num_external_computed_tokens,
+            record_for_zeroing=record_for_zeroing,
+            num_tokens_main_model=num_tokens_main_model,
+        )
+        if boundary_tokens is None:
+            return
+        num_computed = num_local_computed_tokens + num_external_computed_tokens
+        req_blocks = self.req_to_blocks[request_id]
+        if boundary_tokens == 0:
+            boundary_tokens = num_computed // self.block_size * self.block_size
+        # At a block multiple the running state is the boundary state.
+        if boundary_tokens <= 0 or boundary_tokens >= num_computed:
+            return
+        if boundary_tokens % self.block_size == 0:
+            if num_computed % self.block_size == 0:
+                return
+            boundary_idx = boundary_tokens // self.block_size - 1
+        else:
+            if boundary_tokens % self.block_pool.hash_block_size != 0:
+                return
+            boundary_idx = len(req_blocks) - 2
+        if (
+            not 0 <= boundary_idx < len(req_blocks) - 1
+            or not req_blocks[boundary_idx].is_null
+        ):
+            return
+        (boundary_block,) = self.block_pool.get_new_blocks(1)
+        req_blocks[boundary_idx] = boundary_block
+        if self._record_new_block_ids and record_for_zeroing:
+            self.new_block_ids.append(boundary_block.block_id)
+        if boundary_tokens % self.block_size == 0:
+            # Let cache_blocks() hash the loaded state.
+            self.num_cached_block[request_id] = min(
+                self.num_cached_block.get(request_id, 0), boundary_idx
+            )
+        else:
+            self._mid_block_states.setdefault(request_id, {})[boundary_idx] = (
+                boundary_tokens
+            )
+            self._pending_external_partial_boundaries[request_id] = (
+                boundary_idx,
+                boundary_tokens,
+            )
+
     def _relocate_speculative_block(
         self, req_blocks: list[KVCacheBlock], block_idx: int
     ) -> None:
@@ -2453,6 +2523,8 @@ class MambaManager(SingleTypeKVCacheManager):
             self._req_chunk_ranges.pop(request_id, None)
             self._mid_block_states.pop(request_id, None)
             self._producer_partial_tail_reqs.pop(request_id, None)
+            self._external_boundary_reqs.pop(request_id, None)
+            self._pending_external_partial_boundaries.pop(request_id, None)
             # An offer is only guaranteed to hold committed bytes until the end
             # of the pass that made it. This request's blocks are going back to
             # the pool now, so drop its not-yet-offered hand-offs rather than
@@ -2495,6 +2567,27 @@ class MambaManager(SingleTypeKVCacheManager):
         num_cached_blocks_after = self.num_cached_block.get(request.request_id, 0)
         partial_hash = None
         if self.prefix_caching:
+            ext_partial = self._pending_external_partial_boundaries.pop(
+                request.request_id, None
+            )
+            if ext_partial is not None:
+                ext_idx, ext_boundary = ext_partial
+                blocks = self.req_to_blocks[request.request_id]
+                if (
+                    num_tokens >= ext_boundary
+                    and 0 <= ext_idx < len(blocks)
+                    and not blocks[ext_idx].is_null
+                ):
+                    ext_hash = self.block_pool.cache_partial_block(
+                        request=request,
+                        block=blocks[ext_idx],
+                        num_tokens=ext_boundary,
+                        kv_cache_group_id=self.kv_cache_group_id,
+                        block_size=self.block_size,
+                        replace_existing_hashes=True,
+                    )
+                    if ext_hash is not None:
+                        self.cached_blocks_this_step.add(ext_hash)
             partial_hash = self._cache_partial_tail_block(
                 request, num_tokens, retention_interval=retention_interval
             )
