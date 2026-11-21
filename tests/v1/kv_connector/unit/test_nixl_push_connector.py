@@ -167,7 +167,7 @@ class TestPushScheduler:
 
         assert request.request_id in sched._push_pending_registrations
         reg = sched._push_pending_registrations[request.request_id]
-        # ``request_id`` is D's own vLLM request id; plus our own (D) coords.
+        # `request_id` is D's own vLLM request id; plus our own (D) coords.
         assert reg["request_id"] == request.request_id
         assert reg["decode_engine_id"] == sched.engine_id
         assert reg["decode_host"] == sched.side_channel_host
@@ -356,6 +356,8 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w._pending_completion_notifs = queue.Queue()
         w._evict_finished_inbox = queue.Queue()
         w._deferred_push_inbox = queue.Queue()
+        w._completed_push_inbox = queue.Queue()
+        w._has_active_recvs = False
         w._push_writer_wake = threading.Event()
         w._push_writer_stop = threading.Event()
         w._push_writer_thread = None
@@ -380,6 +382,7 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w.pcp_dcp_sharded = False
         w.world_size = 1
         w.pp_size = 1
+        w._remote_pp_sizes = {}
         w.engine_id = "test-decode-engine"
         w._remote_agents = {}
         w._failed_remote_engines = set()
@@ -563,7 +566,7 @@ class TestPushWriterMatching:
         """
         w = _StubWriterWorker.fresh()
         # Same base id + completion index; differ only in the trailing
-        # ``-<8 hex>`` randomization suffix.
+        # `-<8 hex>` randomization suffix.
         p_id = "cmpl-12345678-aaaa-bbbb-cccc-1234567890ab-0-aaaaaaaa"
         d_id = "cmpl-12345678-aaaa-bbbb-cccc-1234567890ab-0-bbbbbbbb"
         # Sanity: same base id under the helper used by the connector.
@@ -672,9 +675,9 @@ class TestPushWriterStartLoadKv:
 
 
 # The P→D handshake must run on the base worker's background executor, never
-# blocking the writer thread: ``_do_start_push_kv`` defers the WRITE until the
-# handshake resolves, then re-drives via ``_deferred_push_inbox``. These call
-# the *real* ``_do_start_push_kv`` (the stub overrides it for matching tests).
+# blocking the writer thread: `_do_start_push_kv` defers the WRITE until the
+# handshake resolves, then re-drives via `_deferred_push_inbox`. These call
+# the *real* `_do_start_push_kv` (the stub overrides it for matching tests).
 def _real_do_start_push_kv(w, *args):
     return NixlPushConnectorWorker._start_push_kv(w, *args)
 
@@ -1293,7 +1296,7 @@ class TestPushWriterNegative:
         does NOT match the lookup request_id must not be popped."""
         w = _StubWriterWorker.fresh()
         # Two unrelated requests: different base UUIDs, so stripping the
-        # trailing ``-<8 hex>`` suffix still yields different base ids.
+        # trailing `-<8 hex>` suffix still yields different base ids.
         unrelated_d = "cmpl-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa-0-11111111"
         lookup = "cmpl-bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb-0-22222222"
         assert get_base_request_id(unrelated_d) != get_base_request_id(lookup)
@@ -1446,8 +1449,8 @@ class TestPushWriterNegative:
         leases of tracked P-side requests on the engine main thread, and
         ignore request IDs that aren't being tracked."""
         w = _StubWriterWorker.fresh()
-        # _handle_heartbeat reads ``self._lease_extension`` (set in the
-        # real ``__init__``).
+        # _handle_heartbeat reads `self._lease_extension` (set in the
+        # real `__init__`).
         w._lease_extension = 10
 
         # Tracked P-side requests with a lease about to expire.
@@ -2227,3 +2230,168 @@ def test_push_handshake_rejects_different_block_sizes(
 
     with pytest.raises(NotImplementedError, match="identical P/D block sizes"):
         worker._validate_remote_parallel_config(metadata)
+
+
+class TestPushWriterUcxProgress:
+    """With `_DEFAULT_NUM_THREADS = 0`, the writer thread must keep polling
+    in-flight WRITE handles and active D receives so UCX progresses transfers
+    while the engine main thread is busy in forward()."""
+
+    def test_writer_loop_polls_inflight_writes_without_unmatched_blocks(self):
+        """When PUSH_REG arrived early (`_push_finished_blocks` empty),
+        the writer must still poll `check_xfer_state` until DONE instead of
+        blocking on `_push_writer_wake.wait()`."""
+        w = _StubWriterWorker.fresh()
+        w.nixl_wrapper = MagicMock()
+        w.nixl_wrapper.get_new_notifs.return_value = {}
+
+        poll_count = 0
+        done_seen = threading.Event()
+        telemetry = MagicMock(xferDuration=1200, totalBytes=65536, postDuration=20)
+
+        def _check_state(handle):
+            nonlocal poll_count
+            poll_count += 1
+            if poll_count < 3:
+                return "PROC"
+            done_seen.set()
+            return "DONE"
+
+        w.nixl_wrapper.check_xfer_state.side_effect = _check_state
+        w.nixl_wrapper.get_xfer_telemetry.return_value = telemetry
+
+        w._reqs_to_send["req-fast"] = time.perf_counter() + 30.0
+        w._reqs_to_process.add("req-fast")
+        w._inflight_pushes["req-fast"] = "decode-engine"
+        w._sending_transfers["req-fast"] = [42]
+        assert not w._push_finished_blocks
+
+        w._push_writer_wake.set()
+        t = threading.Thread(target=w._push_writer_loop, daemon=True)
+        t.start()
+        try:
+            assert done_seen.wait(timeout=2.0), (
+                "writer stalled instead of polling in-flight WRITE"
+            )
+            # Wait for the writer to release handle & enqueue completion.
+            deadline = time.perf_counter() + 2.0
+            while w._completed_push_inbox.empty() and time.perf_counter() < deadline:
+                time.sleep(0.002)
+            assert not w._completed_push_inbox.empty()
+            # Writer must NOT mutate xfer_stats directly (main-thread-only).
+            assert w.xfer_stats.is_empty()
+            assert "req-fast" not in w._sending_transfers
+            # Request stays in _inflight_pushes until get_transfer_results drains it.
+            assert "req-fast" in w._inflight_pushes
+        finally:
+            w._push_writer_stop.set()
+            w._push_writer_wake.set()
+            t.join(timeout=2)
+
+        assert poll_count == 3
+        w.nixl_wrapper.release_xfer_handle.assert_called_once_with(42)
+
+        with patch.object(
+            NixlPushConnectorWorker.__mro__[1],
+            "get_transfer_results",
+            return_value=KVConnectorTransferResults(),
+        ):
+            results = w.get_transfer_results()
+
+        assert results.finished_sending == {"req-fast"}
+        assert "req-fast" not in w._inflight_pushes
+        assert "req-fast" not in w._reqs_to_send
+        assert not w.xfer_stats.is_empty()
+
+    def test_writer_completed_push_not_falsely_expired_before_get_results(self):
+        """A WRITE that finished on the writer thread after its lease passed
+        must still be reported as sent rather than reaped as expired."""
+        w = _StubWriterWorker.fresh()
+        w.nixl_wrapper = MagicMock()
+        w.nixl_wrapper.check_xfer_state.return_value = "DONE"
+        w.nixl_wrapper.get_xfer_telemetry.return_value = MagicMock(
+            xferDuration=500, totalBytes=4096, postDuration=10
+        )
+        w.transfer_topo = MagicMock()
+        w._replicated_pcp_done_sending = set()
+        w._cleanup_remote_engines = lambda: None
+        w._sync_device_after_direct_recv = lambda done: None
+
+        w._reqs_to_send["req-late"] = time.perf_counter() - 1.0
+        w._reqs_to_process.add("req-late")
+        w._inflight_pushes["req-late"] = "decode-engine"
+        w._sending_transfers["req-late"] = [77]
+
+        assert w._poll_sending_transfers_on_writer() is False
+        assert "req-late" in w._inflight_pushes
+
+        results = w.get_transfer_results()
+        assert results.finished_sending == {"req-late"}
+        assert w.xfer_stats.data["num_kv_expired_reqs"] == []
+        assert "req-late" not in w._inflight_pushes
+
+    def test_writer_loop_polls_notifs_while_recvs_active(self):
+        """On decode, active receives keep the writer polling `get_new_notifs`
+        until the main thread drains the completed receive."""
+        w = _StubWriterWorker.fresh()
+        w._send_heartbeats = lambda metadata: None
+        w._logical_to_kernel_block_ids = lambda blocks, ratio: blocks
+        w.nixl_wrapper = MagicMock()
+
+        notif_calls = 0
+        delivered = threading.Event()
+
+        def _get_notifs():
+            nonlocal notif_calls
+            notif_calls += 1
+            if notif_calls >= 3:
+                delivered.set()
+                return {"p": [b"req-recv:1"]}
+            return {}
+
+        w.nixl_wrapper.get_new_notifs.side_effect = _get_notifs
+
+        meta = NixlConnectorMetadata()
+        meta.add_new_req_to_recv(
+            request_id="req-recv",
+            local_block_ids=([1, 2],),
+            kv_transfer_params={
+                "remote_block_ids": ([1, 2],),
+                "remote_engine_id": "prefill-engine",
+                "remote_request_id": "req-recv",
+                "remote_host": "10.0.0.1",
+                "remote_port": 5601,
+                "tp_size": 1,
+            },
+        )
+        w.start_load_kv(meta)
+        assert w._has_active_recvs is True
+        assert w._push_writer_wake.is_set()
+
+        t = threading.Thread(target=w._push_writer_loop, daemon=True)
+        t.start()
+        try:
+            assert delivered.wait(timeout=2.0), (
+                "D-side writer stalled instead of polling notifs for active recv"
+            )
+            deadline = time.perf_counter() + 2.0
+            while (
+                w._pending_completion_notifs.empty() and time.perf_counter() < deadline
+            ):
+                time.sleep(0.002)
+            assert w._pending_completion_notifs.get_nowait() == b"req-recv:1"
+        finally:
+            w._push_writer_stop.set()
+            w._push_writer_wake.set()
+            t.join(timeout=2)
+
+        assert notif_calls >= 3
+        # Once _recving_metadata drains, _has_active_recvs resets to False.
+        w._recving_metadata.clear()
+        with patch.object(
+            NixlPushConnectorWorker.__mro__[1],
+            "get_transfer_results",
+            return_value=KVConnectorTransferResults(finished_recving={"req-recv"}),
+        ):
+            w.get_transfer_results()
+        assert w._has_active_recvs is False
