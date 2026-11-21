@@ -71,6 +71,8 @@ AMPERE_MHC_MAX_TOKENS = 256
 # beat the stock boundary, whose projection runs on DeepGEMM's tensor-core
 # kernel, at 48 rows and lost from 96.
 SM90_MHC_MAX_TOKENS = 48
+# SM12x runs them up to this many rows, with the coefficients on CUDA cores.
+SM12X_MHC_MAX_TOKENS = 48
 # The fused all-reduce is one-shot, as FlashInfer's MNNVL one-shot kernel,
 # which vLLM's all-reduce leaves for its two-shot one above 1 MiB of all
 # ranks' rows (MNNVL_ONE_SHOT_THRESHOLD): 12 rows of DSV4.1 at TP8. On H100 at
@@ -82,7 +84,8 @@ SM90_MHC_ALL_REDUCE_MAX_TOKENS = 12
 @cache
 def ampere_mhc_max_tokens() -> int:
     """The most rows an mHC boundary takes the SM80 CuTe DSL kernels for:
-    all of them on SM80, small decode batches on SM90, none elsewhere."""
+    all of them on SM80, small decode batches on SM90 and SM12x, none
+    elsewhere."""
     # Imported here: the specialized_decode package imports this module.
     from ..specialized_decode.ampere import is_ampere
 
@@ -90,6 +93,8 @@ def ampere_mhc_max_tokens() -> int:
         return AMPERE_MHC_MAX_TOKENS
     if current_platform.is_cuda() and current_platform.is_device_capability(90):
         return SM90_MHC_MAX_TOKENS
+    if current_platform.is_cuda() and current_platform.is_device_capability_family(120):
+        return SM12X_MHC_MAX_TOKENS
     return 0
 
 
@@ -99,7 +104,7 @@ def use_ampere_mhc() -> bool:
 
 
 def supports_ampere_mhc_overlap(vllm_config: VllmConfig) -> bool:
-    """Whether FULL graphs on SM80 and SM90 compute the mHC coefficients on
+    """Whether FULL graphs on SM80, SM90 and SM12x compute the mHC coefficients on
     a side stream: only for a hidden size the SM80 kernels take (otherwise
     the TileLang kernels run in order), and not with micro-batching, which
     the single ticket workspace rules out."""
