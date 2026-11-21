@@ -26,6 +26,7 @@ from vllm.model_executor.layers.fused_moe.fused_globalize_align_block_size impor
     fused_globalize_align_block_size,
 )
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
+    RoutingAlignment,
     moe_align_block_size,
 )
 from vllm.model_executor.layers.fused_moe.moe_fused_mul_sum import moe_fused_mul_sum
@@ -140,6 +141,9 @@ def get_humming_moe_gemm_type(moe_config: FusedMoEConfig | None = None) -> str:
 
 class HummingExpertsBase(mk.FusedMoEExpertsModular):
     quant_config: "HummingMoEQuantConfig"
+    # The alignment of the next call's top-k ids from a fused routing kernel
+    # (`routing_alignment_block_size`), consumed by that call.
+    routing_alignment: RoutingAlignment | None = None
 
     def __init__(
         self,
@@ -705,6 +709,27 @@ class HummingIndexedExperts(HummingExpertsBase):
 
         return HummingGemmType.INDEXED
 
+    def _w13_block_size(self, valid_shape_m: int) -> int:
+        """GEMM1's tuned token block for `valid_shape_m` routed rows."""
+        for min_shape_m, max_shape_m, config in self.w13_tuning_config:
+            if valid_shape_m > min_shape_m and valid_shape_m <= max_shape_m:
+                return config["block_shape"][0]
+        logger.warning_once(
+            "No tuning config found for shape %s, using default block_size=64",
+            valid_shape_m,
+        )
+        return 64
+
+    def routing_alignment_block_size(self, num_tokens: int, top_k: int) -> int | None:
+        """The block of the alignment a fused routing kernel may hand these
+        experts for `num_tokens` x `top_k` slots (`routing_alignment`); None
+        with an expert map or DP, whose alignment differs."""
+        if self.num_experts != self.global_num_experts:
+            return None
+        if get_forward_context().dp_metadata is not None:
+            return None
+        return self._w13_block_size(num_tokens * top_k)
+
     def prepare_humming_moe_kwargs(
         self,
         topk_ids: torch.Tensor,
@@ -712,19 +737,10 @@ class HummingIndexedExperts(HummingExpertsBase):
         expert_tokens_meta: mk.ExpertTokensMetadata | None,
     ) -> tuple[dict[str, Any], dict[str, Any], torch.Tensor | None]:
         valid_shape_m = self.estimate_local_valid_shape_m(topk_ids)
-
-        moe_block_size = None
-        for min_shape_m, max_shape_m, config in self.w13_tuning_config:
-            if valid_shape_m > min_shape_m and valid_shape_m <= max_shape_m:
-                moe_block_size = config["block_shape"][0]
-                break
-
-        if moe_block_size is None:
-            logger.warning_once(
-                "No tuning config found for shape %s, using default block_size=64",
-                valid_shape_m,
-            )
-            moe_block_size = 64
+        moe_block_size = self._w13_block_size(valid_shape_m)
+        # A fused routing kernel's alignment of these very ids, used once.
+        given: RoutingAlignment | None = self.routing_alignment
+        self.routing_alignment = None
 
         use_scatter = False
         if expert_map is not None:
@@ -744,6 +760,19 @@ class HummingIndexedExperts(HummingExpertsBase):
             else None
         )
         if (
+            given is not None
+            and given.topk_ids is topk_ids
+            and given.block_size == moe_block_size
+            and expert_map is None
+            and not use_scatter
+        ):
+            sorted_ids, expert_ids, num_tokens_padded = (
+                given.sorted_ids,
+                given.expert_ids,
+                given.num_tokens_post_padded,
+            )
+            scatter_idx = None
+        elif (
             current_platform.is_cuda()
             and rank_expert_offset is not None
             and psum is not None

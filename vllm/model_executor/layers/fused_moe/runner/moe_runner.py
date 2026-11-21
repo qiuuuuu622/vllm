@@ -67,6 +67,12 @@ from vllm.utils.torch_utils import (
 
 logger = init_logger(__name__)
 
+# See `MoERunner.routing_front`.
+RoutingFront = Callable[
+    ["MoERunner", torch.Tensor, torch.Tensor, torch.Tensor | None],
+    tuple[torch.Tensor, torch.Tensor] | None,
+]
+
 
 def register_layer_for_moe_forward_op(
     vllm_config: VllmConfig,
@@ -285,6 +291,10 @@ class MoERunner(MoERunnerInterface):
         self.shared_expert_gate = shared_expert_gate
         self.routed_experts = routed_experts
         self.enable_dbo = enable_dbo
+        # A model's fused replacement of the router's top-k for the modular
+        # experts: `(runner, hidden_states, router_logits, input_ids)` ->
+        # `(topk_weights, topk_ids)`, or None where it does not apply.
+        self.routing_front: RoutingFront | None = None
 
         # When both gates are present and FSE is enabled, fuse their
         # weight matrices into [num_experts + num_shared, hidden] so one
@@ -675,12 +685,19 @@ class MoERunner(MoERunnerInterface):
         else:
             assert hidden_states_scale is None
             # Modular kernels: select experts first, then call routed_experts
-            topk_weights, topk_ids = self.router.select_experts(
-                hidden_states=hidden_states,
-                router_logits=router_logits,
-                topk_indices_dtype=self._quant_method.topk_indices_dtype,
-                input_ids=input_ids,
+            routed = (
+                self.routing_front(self, hidden_states, router_logits, input_ids)
+                if self.routing_front is not None
+                else None
             )
+            if routed is None:
+                routed = self.router.select_experts(
+                    hidden_states=hidden_states,
+                    router_logits=router_logits,
+                    topk_indices_dtype=self._quant_method.topk_indices_dtype,
+                    input_ids=input_ids,
+                )
+            topk_weights, topk_ids = routed
 
             fused_out = self.routed_experts.forward_modular(
                 x=hidden_states,

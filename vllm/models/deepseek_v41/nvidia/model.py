@@ -175,6 +175,14 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
             reduce_results=reduce_results,
             image_sentinel_lo=IMAGE_SENTINEL_BASE_ID,
         )
+        if (
+            current_platform.is_cuda()
+            and current_platform.is_device_capability_family(120)
+            and not self.use_native_mega_moe
+        ):
+            from .ops.routing_front import RoutingFront
+
+            self.experts.routing_front = RoutingFront()
 
     def defer_finalize(self) -> None:
         """Leave the routed top-k reduction to the next fused all-reduce + mHC.
