@@ -28,7 +28,7 @@ def get_prefill_token_limits(
     running: list[Request],
     waiting: Iterable[Request],
     cost_fn: Callable[[Request], int],
-    block_size: int,
+    residual_tokens_fn: Callable[[Request], int],
     max_wait_ms: int,
     token_budget: int,
     input_budget: int,
@@ -38,8 +38,10 @@ def get_prefill_token_limits(
 ) -> tuple[dict[str, int], bool]:
     """Share prefill budget at chunk boundaries while keeping resident KV.
 
-    Called after eligible running decodes have claimed their budgets. Waiting
-    demand is estimated from residual blocks; normal admission still checks KV
+    Called after eligible running decodes have claimed their budgets. Requests
+    are ranked by residual blocks, and a waiting request reserves its residual
+    tokens: rounding the reservation up to a block would hold back up to a block
+    of budget per request with large blocks. Normal admission still checks KV
     availability. The boolean signals that budget was reserved for waiting
     requests so a failed admission triggers a resident-only retry on the next
     step.
@@ -74,7 +76,7 @@ def get_prefill_token_limits(
         demand = (
             request.num_tokens - request.num_computed_tokens
             if is_running
-            else max(1, cost_fn(request) * block_size)
+            else max(1, residual_tokens_fn(request))
         )
         if chunk_limit > 0:
             demand = min(demand, chunk_limit)

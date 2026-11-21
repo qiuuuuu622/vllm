@@ -255,9 +255,9 @@ class ResidualSJFRequestQueue(RequestQueue):
         return request
 
     def peek_request(self) -> Request:
-        if self._selected_request is None:
-            request, _ = self.get_best_request()
-            self._selected_request = request
+        # Re-rank on every peek, since aging and cache hits change between
+        # steps; the next pop returns the request peeked last.
+        self._selected_request, _ = self.get_best_request()
         return self._selected_request
 
     def prepend_request(self, request: Request) -> None:

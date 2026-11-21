@@ -834,7 +834,7 @@ class Scheduler(SchedulerInterface):
                     self.running,
                     candidates,
                     self._get_residual_sjf_cost,
-                    self.block_size,
+                    self._get_residual_sjf_tokens,
                     self.scheduler_config.residual_sjf_max_wait_ms,
                     token_budget,
                     input_budget,
@@ -2906,14 +2906,19 @@ class Scheduler(SchedulerInterface):
             residual_sjf_max_wait_ms=self.scheduler_config.residual_sjf_max_wait_ms,
         )
 
-    def _get_residual_sjf_cost(self, request: Request) -> int:
+    def _get_residual_sjf_tokens(self, request: Request) -> int:
+        """Tokens left to prefill after the local prefix-cache hit."""
         hit = request.num_computed_tokens
         if request.status != RequestStatus.RUNNING:
             local_hit = self.kv_cache_manager.get_num_cached_tokens(request)
             if request.prefix_cache_hit_limit is not None:
                 local_hit = min(local_hit, request.prefix_cache_hit_limit)
             hit = max(hit, local_hit)
-        return cdiv(max(0, request.num_tokens - hit), self.block_size)
+        return max(0, request.num_tokens - hit)
+
+    def _get_residual_sjf_cost(self, request: Request) -> int:
+        """Residual-SJF rank: residual tokens rounded up to blocks."""
+        return cdiv(self._get_residual_sjf_tokens(request), self.block_size)
 
     def _enqueue_waiting_request(self, request: Request) -> None:
         if self._is_blocked_waiting_status(request.status):
