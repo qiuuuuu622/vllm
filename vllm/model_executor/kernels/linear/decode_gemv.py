@@ -124,6 +124,7 @@ class _DecodeGemv:
                     self.scales[0],
                     config=config,
                     counters=self.counters[0],
+                    pdl=True,
                 )
             out = x.new_empty((x.shape[0], groups, self.out_features))
             for g in range(groups):
@@ -134,6 +135,7 @@ class _DecodeGemv:
                     out=out[:, g],
                     config=config,
                     counters=self.counters[g],
+                    pdl=True,
                 )
             return out
         layer = self.layer()

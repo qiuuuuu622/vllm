@@ -320,8 +320,12 @@ class Fp8Gemv:
         x_tiles: int,
         config: GemvConfig,
         block_scales: bool = False,
+        pdl: bool = False,
     ):
         assert n % TILE_ROWS == 0 and k % GROUP == 0
+        # Programmatic dependent launch: let the next kernel launch at once and
+        # load the weights and scales before waiting for the previous kernel.
+        self.pdl = pdl
         assert 1 <= x_tiles <= MAX_ROWS // X_TILE
         # FP32 scales of 128 x 128 blocks instead of UE8M0 factors of 32 x 32.
         self.block_scales = block_scales
@@ -398,6 +402,7 @@ class Fp8Gemv:
             # cute.struct adds size_in_bytes to the class at runtime.
             smem=Storage.size_in_bytes(),  # type: ignore[attr-defined]
             stream=stream,
+            use_pdl=self.pdl,
         )
 
     @cute.kernel
@@ -432,7 +437,46 @@ class Fp8Gemv:
         x_base = Int32(storage.buf.data_ptr().toint())
         scale_base = Int32(storage.scale.data_ptr().toint())
 
-        # ---- copy group 0: the CTA's columns of x and its scale factors ----
+        if cutlass.const_expr(self.pdl):
+            cute.arch.griddepcontrol_launch_dependents()
+        # The weights and scale factors (independent of the previous kernel)
+        # are copied first under PDL: groups 0..groups-1 the weights, then
+        # the scales, then x after the wait. Otherwise group 0 holds x and the
+        # scales and groups 1..groups the weights.
+        w_lane = (
+            x_base
+            + (self.x_words + warp * groups * (BLOCK_BYTES // 4)) * 4
+            + lane * LANE_BYTES
+        )
+        address = (
+            weight
+            + (Int64(tile) * k_groups + Int64(first)) * BLOCK_BYTES
+            + Int64(lane * LANE_BYTES)
+        )
+        if cutlass.const_expr(self.pdl):
+            for i in cutlass.range_constexpr(groups):
+                copy_async_weights(w_lane + i * BLOCK_BYTES, address + i * BLOCK_BYTES)
+                cute.arch.cp_async_commit_group()
+        # Factors or FP32 scales [scale row - first scale row][CTA column].
+        scale_size = SCALE_BLOCK if cutlass.const_expr(self.block_scales) else GROUP
+        scale_row0 = block * self.cta_rows // scale_size
+        scale_k = self.k // scale_size
+        total = self.scale_rows * self.scale_cols
+        for it in cutlass.range_constexpr((total + self.threads - 1) // self.threads):
+            c = tid + it * self.threads
+            if c < total:
+                r = cutlass.min(
+                    scale_row0 + c // self.scale_cols, self.n // scale_size - 1
+                )
+                column = split * self.scale_cols + c % self.scale_cols
+                copy_async_word(
+                    scale_base + c * 4,
+                    scales + (Int64(r) * scale_k + Int64(column)) * 4,
+                )
+        if cutlass.const_expr(self.pdl):
+            cute.arch.cp_async_commit_group()
+            cute.arch.griddepcontrol_wait()
+        # The CTA's columns of x.
         vectors = self.cta_cols // 8  # 16-byte vectors per row
         total = self.x_rows * vectors
         for it in cutlass.range_constexpr((total + self.threads - 1) // self.threads):
@@ -453,40 +497,15 @@ class Fp8Gemv:
                     )
                     size = Int32(16)
                 copy_async(x_base + (r * self.row_words + v * 4) * 4, source, size)
-        # Factors or FP32 scales [scale row - first scale row][CTA column].
-        scale_size = SCALE_BLOCK if cutlass.const_expr(self.block_scales) else GROUP
-        scale_row0 = block * self.cta_rows // scale_size
-        scale_k = self.k // scale_size
-        total = self.scale_rows * self.scale_cols
-        for it in cutlass.range_constexpr((total + self.threads - 1) // self.threads):
-            c = tid + it * self.threads
-            if c < total:
-                r = cutlass.min(
-                    scale_row0 + c // self.scale_cols, self.n // scale_size - 1
-                )
-                column = split * self.scale_cols + c % self.scale_cols
-                copy_async_word(
-                    scale_base + c * 4,
-                    scales + (Int64(r) * scale_k + Int64(column)) * 4,
-                )
         cute.arch.cp_async_commit_group()
-
-        # ---- copy groups 1..groups: this lane's 16 bytes of each block ----
-        # Every block of the warp is in flight before any is used.
-        w_lane = (
-            x_base
-            + (self.x_words + warp * groups * (BLOCK_BYTES // 4)) * 4
-            + lane * LANE_BYTES
-        )
-        address = (
-            weight
-            + (Int64(tile) * k_groups + Int64(first)) * BLOCK_BYTES
-            + Int64(lane * LANE_BYTES)
-        )
-        for i in cutlass.range_constexpr(groups):
-            copy_async_weights(w_lane + i * BLOCK_BYTES, address + i * BLOCK_BYTES)
-            cute.arch.cp_async_commit_group()
-        cute.arch.cp_async_wait_group(groups)
+        if cutlass.const_expr(self.pdl):
+            cute.arch.cp_async_wait_group(0)
+        else:
+            # Every weight block of the warp is in flight before any is used.
+            for i in cutlass.range_constexpr(groups):
+                copy_async_weights(w_lane + i * BLOCK_BYTES, address + i * BLOCK_BYTES)
+                cute.arch.cp_async_commit_group()
+            cute.arch.cp_async_wait_group(groups)
         cute.arch.barrier()
 
         # ---- decode and multiply, one 32-column group at a time ----
@@ -498,7 +517,8 @@ class Fp8Gemv:
         scale_row = (tile * TILE_ROWS // scale_size - scale_row0) * self.scale_cols
         for i in cutlass.range_constexpr(groups):
             # Only this lane's copies of blocks 0..i must have landed.
-            cute.arch.cp_async_wait_group(groups - 1 - i)
+            if cutlass.const_expr(not self.pdl):
+                cute.arch.cp_async_wait_group(groups - 1 - i)
             raw = load_shared(w_lane + i * BLOCK_BYTES)
             into = acc
             if cutlass.const_expr(self.block_scales):
@@ -739,11 +759,12 @@ def _kernel(
     x_tiles: int,
     config: GemvConfig,
     block_scales: bool,
+    pdl: bool,
 ):
     """`Fp8Gemv` compiled for a device."""
     with torch.accelerator.device_index(device_index):
         return cute.compile(
-            Fp8Gemv(n, k, x_tiles, config, block_scales),
+            Fp8Gemv(n, k, x_tiles, config, block_scales, pdl),
             *(Int64(0),) * 6,
             *(Int32(1),) * 3,
             make_fake_stream(),
@@ -763,6 +784,7 @@ def fp8_gemv(
     out: torch.Tensor | None = None,
     config: GemvConfig | None = None,
     counters: torch.Tensor | None = None,
+    pdl: bool = False,
 ) -> torch.Tensor:
     """`x [M, K] . dequant(W)^T` as BF16 `[M, N]`, for `M <= 48`.
 
@@ -797,7 +819,7 @@ def fp8_gemv(
     assert n // TILE_ROWS // config.warps_n <= counters.numel()
     work = splits * X_TILE * x_tiles * n if splits > 1 else 0
     partials = torch.empty(work, dtype=torch.float32, device=x.device)
-    _kernel(device, n, k, x_tiles, config, block_scales)(
+    _kernel(device, n, k, x_tiles, config, block_scales, pdl)(
         Int64(weight.data_ptr()),
         Int64(scales.data_ptr()),
         Int64(x.data_ptr()),
