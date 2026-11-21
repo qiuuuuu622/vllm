@@ -155,7 +155,11 @@ def _warmup_ll_bf16_router_gemm(model: torch.nn.Module) -> None:
     if not is_ll_bf16_gemm_available():
         return
 
-    shapes = _ll_bf16_router_shapes_from_model(model)
+    from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import low_batch_shapes
+
+    shapes = tuple(
+        sorted({*_ll_bf16_router_shapes_from_model(model), *low_batch_shapes()})
+    )
     if not shapes:
         logger.debug_once(
             "Skipping ll_bf16 router GEMM warmup: no bf16 GateLinear shapes found."

@@ -59,6 +59,10 @@ from vllm.config.cache import CacheDType
 from vllm.distributed import get_pcp_group, get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
+from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
+    low_batch_bf16_gemm,
+    register_low_batch_shape,
+)
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -98,6 +102,22 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.worker.ubatching import dbo_token_rows
 
 logger = init_logger(__name__)
+
+
+class _LowBatchReplicatedLinear(ReplicatedLinear):
+    """Unquantized BF16 projection that takes the ll_bf16 GEMM at decode
+    sizes (see `low_batch_bf16_gemm`)."""
+
+    def __init__(self, input_size: int, output_size: int, **kwargs) -> None:
+        super().__init__(input_size, output_size, **kwargs)
+        register_low_batch_shape(input_size, output_size)
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, None]:
+        out = low_batch_bf16_gemm(x, self.weight, x.dtype)
+        if out is None:
+            return super().forward(x)
+        return out, None
+
 
 # From this many tokens, a layer with shard_fused_wqa_wkv set projects one token
 # shard per TP rank and all-gathers the result.
@@ -1494,7 +1514,7 @@ class DeepseekV4Indexer(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.wq_b",
         )
-        self.weights_proj = ReplicatedLinear(
+        self.weights_proj = _LowBatchReplicatedLinear(
             hidden_size,
             self.n_head,
             bias=False,
@@ -1520,7 +1540,7 @@ class DeepseekV4Indexer(nn.Module):
         if owns_k:
             # wk maps the main compressor's (pre-RoPE) latent to index keys.
             # The checkpoint stores it in bf16 with no quantization scales.
-            self.wk = ReplicatedLinear(
+            self.wk = _LowBatchReplicatedLinear(
                 main_head_dim,
                 self.head_dim,
                 bias=False,
