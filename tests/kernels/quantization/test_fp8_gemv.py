@@ -16,8 +16,8 @@
   FP64 product of the unrounded dequantized weights, over shapes and splits.
 * A linear layer's copy (`decode_gemv.py`): the row-count dispatch in eager
   mode and in a compiled graph, the policy's split bounds, the weights and
-  steps it declines, reloads under a captured graph, and the b12x MXFP8
-  kernel on SM12x.
+  steps it declines, reloads under a captured graph, grouped layers, and the
+  b12x kernels on SM12x.
 
 The kernel uses SM80 instructions only, so any SM80-or-newer GPU runs it.
 """
@@ -292,7 +292,7 @@ def test_layer_dispatch(compiled: bool):
     for rows in (6, 24, 25, 64):
         x = torch.randn(rows, k, device=DEVICE).to(torch.bfloat16)
         if rows <= 24:
-            want = gemv.fp8_gemv(x, copy.blocks, copy.scales)
+            want = gemv.fp8_gemv(x, copy.blocks[0], copy.scales[0])
         else:
             want = _cublas(layer, x, None)
         assert torch.equal(apply(x), want)
@@ -309,7 +309,9 @@ def test_layer_split_bounds():
     _attach(layer, max_rows=24, splits={(n, k): ((6, (2, 2, 4)),)})
     copy = layer.decode_gemv
     x = torch.randn(6, k, device=DEVICE).to(torch.bfloat16)
-    want = gemv.fp8_gemv(x, copy.blocks, copy.scales, config=gemv.GemvConfig(2, 2, 4))
+    want = gemv.fp8_gemv(
+        x, copy.blocks[0], copy.scales[0], config=gemv.GemvConfig(2, 2, 4)
+    )
     assert torch.equal(decode_gemv.apply_decode_gemv(layer, x), want)
     x = torch.randn(7, k, device=DEVICE).to(torch.bfloat16)
     assert torch.equal(decode_gemv.apply_decode_gemv(layer, x), _cublas(layer, x, None))
@@ -373,6 +375,93 @@ def test_layer_reload():
         _attach(layer, max_rows=24)
 
 
+def test_layer_groups():
+    """A grouped layer (`[T, G, K] -> [T, G, N]`) runs steps of up to
+    `max_rows` rows on each group's copy, larger ones on its own kernel."""
+    from vllm.model_executor.kernels.linear import decode_gemv
+    from vllm.model_executor.kernels.linear.cute_dsl import fp8_gemv as gemv
+
+    n, k, groups = 576, 1024, 2
+    parts = [_layer(n, k, seed=10 + g) for g in range(groups)]
+    dequantized = torch.stack([p.dequantized for p in parts])
+
+    def own_kernel(layer, x, bias):
+        return torch.einsum("tgk,gnk->tgn", x, dequantized)
+
+    layer = torch.nn.Module()
+    decode_gemv.attach_decode_gemv(
+        layer,
+        torch.cat([p.weight.data for p in parts]),
+        torch.cat([p.weight_scale.data for p in parts]),
+        decode_gemv.DecodeGemvPolicy(max_rows=24),
+        own_kernel,
+        groups=groups,
+    )
+    copy = layer.decode_gemv
+    for rows in (6, 64):
+        x = torch.randn(rows, groups, k, device=DEVICE).to(torch.bfloat16)
+        if rows <= 24:
+            want = torch.stack(
+                [
+                    gemv.fp8_gemv(x[:, g].contiguous(), copy.blocks[g], copy.scales[g])
+                    for g in range(groups)
+                ],
+                dim=1,
+            )
+        else:
+            want = own_kernel(layer, x, None)
+        assert torch.equal(decode_gemv.apply_decode_gemv(layer, x), want)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(120),
+    reason="b12x runs on SM12x",
+)
+def test_b12x_mxfp8_bmm_layer():
+    """On SM12x the grouped b12x MXFP8 kernel runs steps of up to 24 rows on
+    the groups' GEMV copies and larger ones on b12x."""
+    from vllm.model_executor.kernels.linear.cute_dsl import fp8_gemv as gemv
+    from vllm.model_executor.kernels.linear.mxfp8 import b12x
+    from vllm.model_executor.kernels.linear.mxfp8.Mxfp8LinearKernel import (
+        Mxfp8LinearLayerConfig,
+    )
+
+    if not b12x.B12xMxfp8BmmLinearKernel.is_supported()[0]:
+        pytest.skip("b12x MXFP8 is not available")
+    n, k, groups = 1024, 4096, 2
+    parts = [_layer(n, k, seed=20 + g) for g in range(groups)]
+    layer = torch.nn.Module()
+    layer.weight = torch.nn.Parameter(
+        torch.cat([p.weight.data for p in parts]), requires_grad=False
+    )
+    layer.weight_scale = torch.nn.Parameter(
+        torch.cat([p.weight_scale.data for p in parts]), requires_grad=False
+    )
+    kernel = b12x.B12xMxfp8BmmLinearKernel(
+        Mxfp8LinearLayerConfig(weight_shape=(groups * n, k), bmm_batch_size=groups)
+    )
+    kernel.process_weights_after_loading(layer)
+    copy = layer.decode_gemv
+    for rows in (6, 64):
+        x = torch.randn(rows, groups, k, device=DEVICE).to(torch.bfloat16)
+        if rows <= 24:
+            want = torch.stack(
+                [
+                    gemv.fp8_gemv(
+                        x[:, g].contiguous(),
+                        copy.blocks[g],
+                        copy.scales[g],
+                        config=gemv.GemvConfig(2, 8, 4),
+                    )
+                    for g in range(groups)
+                ],
+                dim=1,
+            )
+        else:
+            want = b12x._apply_b12x_mxfp8_bmm(layer, x, None)
+        assert torch.equal(kernel.apply_weights(layer, x), want)
+
+
 @pytest.mark.skipif(
     not current_platform.is_device_capability_family(120),
     reason="b12x runs on SM12x",
@@ -393,7 +482,9 @@ def test_b12x_mxfp8_layer():
     for rows in (6, 64):
         x = torch.randn(rows, k, device=DEVICE).to(torch.bfloat16)
         if rows <= 24:
-            want = gemv.fp8_gemv(x, copy.blocks, copy.scales, counters=copy.counters)
+            want = gemv.fp8_gemv(
+                x, copy.blocks[0], copy.scales[0], counters=copy.counters[0]
+            )
         else:
             want = b12x._apply_b12x_mxfp8_packed_linear(layer, x, None)
         assert torch.equal(kernel.apply_weights(layer, x), want)
@@ -442,7 +533,9 @@ def test_b12x_block_fp8_layer(default_vllm_config):
     for rows in (6, 64):
         x = torch.randn(rows, k, device=DEVICE).to(torch.bfloat16)
         if rows <= 24:
-            want = gemv.fp8_gemv(x, copy.blocks, copy.scales, counters=copy.counters)
+            want = gemv.fp8_gemv(
+                x, copy.blocks[0], copy.scales[0], counters=copy.counters[0]
+            )
         else:
             want = Fp8BlockScaledMMLinearKernel.apply_weights(kernel, layer, x)
         assert torch.equal(kernel.apply_weights(layer, x), want)

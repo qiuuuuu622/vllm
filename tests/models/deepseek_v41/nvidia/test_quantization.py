@@ -184,7 +184,7 @@ def test_gemv_linear_dispatch(monkeypatch, rows):
     got = kernel.apply_weights(layer, x)
     if rows <= quantization.GEMV_MAX_ROWS:
         copy = layer.decode_gemv
-        assert torch.equal(got, fp8_gemv.fp8_gemv(x, copy.blocks, copy.scales))
+        assert torch.equal(got, fp8_gemv.fp8_gemv(x, copy.blocks[0], copy.scales[0]))
     else:
         assert torch.equal(got, torch.nn.functional.linear(x, layer.weight))
     want = x.double() @ layer.weight.double().t()
