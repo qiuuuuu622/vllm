@@ -9,6 +9,10 @@ from torch import nn
 
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.forward_context import get_forward_context
+from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
+    low_batch_bf16_gemm,
+    register_low_batch_shape,
+)
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear
@@ -202,7 +206,14 @@ class DeepseekV4CompressorKVScoreLinear(MergedColumnParallelLinear):
     """Fused `wkv`/`wgate` projection with the FP32 output the compressor
     state accumulates in."""
 
+    def __init__(self, input_size: int, output_sizes: list[int], **kwargs) -> None:
+        super().__init__(input_size, output_sizes, **kwargs)
+        register_low_batch_shape(input_size, sum(output_sizes))
+
     def forward(self, input_: torch.Tensor) -> torch.Tensor:
+        out = low_batch_bf16_gemm(input_, self.weight, torch.float32)
+        if out is not None:
+            return out
         return torch.mm(input_, self.weight.T, out_dtype=torch.float32)
 
 

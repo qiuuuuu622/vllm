@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 import math
 from collections.abc import Iterable
@@ -54,6 +55,18 @@ _SM100F_TUNED_SPLITK_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, int]]] 
     (7168, 384): {M: (7, 5) for M in (13, 16)},
 }
 
+# SM12x tuned configs (RTX PRO 6000). Six-stage split-K exceeds the SM12x
+# shared memory, and splits that overflow the SM count lose to two.
+_SM120F_DEFAULT_SPLITK_CONFIG = (2, 4)
+_SM120F_TUNED_DOTPROD_BS: dict[tuple[int, int], dict[int, int]] = {
+    (5120, 32): {M: 128 for M in range(5, 9)},
+}
+_SM120F_TUNED_SPLITK_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, int]]] = {
+    (5120, 32): {M: (4, 4) for M in range(9, 65)},
+    (5120, 384): {M: (4, 4) for M in range(9, 17)},
+    (512, 128): {M: (1, 4) for M in range(9, 65)},
+}
+
 # SM90-specific tuned configs
 _SM90_TUNED_DOTPROD_BS: dict[tuple[int, int], dict[int, int]] = {
     (4096, 256): {M: 256 for M in (1, 3)},
@@ -78,20 +91,31 @@ _SM90_TUNED_SPLITK_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, int]]] = 
 def _arch_tuned_configs() -> tuple[
     dict[tuple[int, int], dict[int, int]],
     dict[tuple[int, int], dict[int, tuple[int, int]]],
+    tuple[int, int],
 ]:
+    """Tuned dot-product block sizes, tuned split-K configs and the default
+    split-K config of the current GPU."""
     from vllm.platforms import current_platform
 
     if current_platform.is_device_capability_family(100):
         return (
             _SM100F_TUNED_DOTPROD_BS,
             _SM100F_TUNED_SPLITK_CONFIGS,
+            _DEFAULT_SPLITK_CONFIG,
         )
     if current_platform.is_device_capability(90):
         return (
             _SM90_TUNED_DOTPROD_BS,
             _SM90_TUNED_SPLITK_CONFIGS,
+            _DEFAULT_SPLITK_CONFIG,
         )
-    return {}, {}
+    if current_platform.is_device_capability_family(120):
+        return (
+            _SM120F_TUNED_DOTPROD_BS,
+            _SM120F_TUNED_SPLITK_CONFIGS,
+            _SM120F_DEFAULT_SPLITK_CONFIG,
+        )
+    return {}, {}, _DEFAULT_SPLITK_CONFIG
 
 
 class LLBf16Gemm:
@@ -115,16 +139,22 @@ class LLBf16Gemm:
     def dispatch(
         self, *, M: int, K: int, N: int, output_dtype: torch.dtype = torch.float32
     ) -> CompileKey:
-        tuned_bs, tuned_splitk = _arch_tuned_configs()
-        if M <= _DEFAULT_DOTPROD_MAX_M or K < 2048:
-            bs = tuned_bs.get((K, N), {}).get(M, _DEFAULT_DOTPROD_BS)
+        tuned_bs, tuned_splitk, default_splitk = _arch_tuned_configs()
+        splitk = tuned_splitk.get((K, N), {}).get(M)
+        bs = tuned_bs.get((K, N), {}).get(M)
+        # A tuned config of either kernel takes precedence over the defaults.
+        if splitk is None and (
+            bs is not None or M <= _DEFAULT_DOTPROD_MAX_M or K < 2048
+        ):
             return self.CompileKey(
-                backend="dotprod", M=M, K=K, bs=bs, output_dtype=output_dtype
+                backend="dotprod",
+                M=M,
+                K=K,
+                bs=bs or _DEFAULT_DOTPROD_BS,
+                output_dtype=output_dtype,
             )
 
-        split_k, num_stages = tuned_splitk.get((K, N), {}).get(
-            M, _DEFAULT_SPLITK_CONFIG
-        )
+        split_k, num_stages = splitk or default_splitk
         return self.CompileKey(
             backend="splitk",
             split_k=split_k,
@@ -348,3 +378,57 @@ def ll_bf16_gemm(
         else ll_bf16_gemm_kernel
     )
     return kernel(hidden_states, router_weight, output_dtype)
+
+
+# Largest `M * N` (and M) of a decode GEMM that `low_batch_bf16_gemm` takes;
+# above it cuBLAS catches up on SM12x.
+_LOW_BATCH_MAX_MN = 16 * 1024
+_LOW_BATCH_MAX_M = 64
+# `(K, N)` of the layers that call `low_batch_bf16_gemm`, compiled at warmup.
+_low_batch_shapes: set[tuple[int, int]] = set()
+
+
+def register_low_batch_shape(k: int, n: int) -> None:
+    """Have the kernel warmup compile `low_batch_bf16_gemm` for `(K, N)`."""
+    _low_batch_shapes.add((k, n))
+
+
+def low_batch_shapes() -> tuple[tuple[int, int], ...]:
+    return tuple(sorted(_low_batch_shapes)) if _low_batch_supported() else ()
+
+
+@functools.cache
+def _low_batch_supported() -> bool:
+    import vllm.envs as envs
+    from vllm.platforms import current_platform
+
+    return (
+        current_platform.is_cuda()
+        and current_platform.is_device_capability_family(120)
+        and not envs.VLLM_BATCH_INVARIANT
+        and is_available()
+    )
+
+
+def low_batch_bf16_gemm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    output_dtype: torch.dtype,
+) -> torch.Tensor | None:
+    """`x @ weight.T` with FP32 accumulation for decode-sized BF16 projections
+    on SM12x, where cuBLAS runs SM80 WMMA split-K kernels several times slower;
+    None when the shape or the inputs do not fit the ll_bf16 kernels."""
+    M, K = x.shape if x.dim() == 2 else (0, 0)
+    N = weight.shape[0]
+    if (
+        not 0 < M <= _LOW_BATCH_MAX_M
+        or M * N > _LOW_BATCH_MAX_MN
+        or K % 8
+        or x.dtype != torch.bfloat16
+        or weight.dtype != torch.bfloat16
+        or not x.is_contiguous()
+        or not weight.is_contiguous()
+        or not _low_batch_supported()
+    ):
+        return None
+    return ll_bf16_gemm(x, weight, output_dtype)

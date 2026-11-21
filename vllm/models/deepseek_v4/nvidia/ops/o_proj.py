@@ -62,6 +62,20 @@ def deep_gemm_fp8_o_proj(
     kernel, one `wo_a` group per slot with the live groups first, so only
     the padding groups are sliced off.
     """
+    if getattr(wo_a, "b12x_mxfp8_packed_groups", None) is not None:
+        # SM12x: BF16 inverse-RoPE groups through the native MXFP8 GEMMs.
+        assert not isinstance(o, QuantizedActivation)
+        x, _ = fused_inv_rope_fp8_quant(
+            o,
+            positions,
+            cos_sin_cache,
+            n_groups=n_groups,
+            heads_per_group=heads_per_group,
+            nope_dim=nope_dim,
+            rope_dim=rope_dim,
+            quantize=False,
+        )
+        return wo_b(wo_a.quant_method.apply(wo_a, x).flatten(1))
     use_fp8 = wo_a.weight.dtype == torch.float8_e4m3fn
     if isinstance(o, QuantizedActivation):
         assert use_fp8
