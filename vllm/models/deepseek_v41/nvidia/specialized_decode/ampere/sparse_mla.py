@@ -68,9 +68,7 @@ from cutlass import BFloat16, Float32, Int32, Int64, Uint32
 from cutlass.cute.nvgpu import cpasync, warp
 from cutlass.cute.runtime import make_fake_stream, make_ptr
 
-from vllm.models.common.ops.moe_tail_fusion.primitives import current_cu_stream
-
-from .codecs import (
+from vllm.cute_utils.codecs import (
     e2m1x2_bf16,
     e4m3_bf16x2,
     e4m3x2_bf16,
@@ -79,6 +77,7 @@ from .codecs import (
     load_s32,
     ue8m0_bf16x2,
 )
+from vllm.models.common.ops.moe_tail_fusion.primitives import current_cu_stream
 
 DIM = 512
 ROPE_DIM = 64

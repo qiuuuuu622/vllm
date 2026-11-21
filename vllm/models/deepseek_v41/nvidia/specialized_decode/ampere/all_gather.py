@@ -73,6 +73,7 @@ import torch.distributed._symmetric_memory as symm_mem
 from cutlass import Int32, Int64, Uint32
 from cutlass.cute.runtime import make_fake_stream
 
+from vllm.cute_utils.codecs import load_s32, store_u32
 from vllm.models.common.ops.moe_tail_fusion.primitives import (
     LAMPORT_GENERATIONS,
     NEGATIVE_ZERO_F32_BITS,
@@ -83,7 +84,6 @@ from vllm.models.common.ops.moe_tail_fusion.primitives import (
 from vllm.platforms import current_platform
 
 from .all_reduce import FRAGMENT_BYTES, load_fragment, load_u64
-from .codecs import load_s32, store_u32
 
 # int32 values per fragment.
 WORDS = 4

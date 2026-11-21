@@ -32,9 +32,7 @@ import torch
 from cutlass import BFloat16, Float32, Int32, Int64, Uint32
 from cutlass.cute.runtime import make_fake_stream, make_ptr
 
-from vllm.models.common.ops.moe_tail_fusion.primitives import current_cu_stream
-
-from .codecs import (
+from vllm.cute_utils.codecs import (
     ceil_log2,
     e4m3,
     store_u8,
@@ -44,6 +42,7 @@ from .codecs import (
     to_e4m3,
     ue8m0,
 )
+from vllm.models.common.ops.moe_tail_fusion.primitives import current_cu_stream
 
 THREADS = 256
 WARPS = THREADS // 32

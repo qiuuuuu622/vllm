@@ -67,8 +67,8 @@ def mxfp8_linear_as_bf16() -> bool:
 
 
 # Decode steps of at most this many rows run the MXFP8 linear layers on the
-# FP8 GEMV kernel (``specialized_decode/ampere/gemv.py``), which reads the FP8
-# weights, half the bytes of the BF16 copy. Larger steps and prefill keep
+# FP8 GEMV (`model_executor/kernels/linear/decode_gemv.py`), which reads the
+# FP8 weights, half the bytes of the BF16 copy. Larger steps and prefill keep
 # cuBLAS on the BF16 copy. On H100 at TP8 a layer's dense GEMMs take 0.65x
 # cuBLAS's time at 6 rows, 0.71x at 12 and 0.77x at 24, and about the same
 # time at 48. The packed copy costs N x K bytes per layer (about 29 MB per
@@ -76,32 +76,16 @@ def mxfp8_linear_as_bf16() -> bool:
 GEMV_MAX_ROWS = 24
 
 
-def pack_for_gemv(
-    weight: torch.Tensor, scales: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """The GEMV kernel's copy of an MXFP8 weight `[N, K]` with row-expanded
-    UE8M0 scales `[N, K / 32]`, or None for a weight it cannot take: a
-    shape that is not whole 32 x 32 blocks, scales that differ within a block's
-    rows, or a scale above `2^7`."""
-    from .specialized_decode.ampere.gemv import GROUP, MAX_SCALE_CODE, pack_weight
-
-    n, k = weight.shape
-    if weight.element_size() != 1 or n % GROUP or k % GROUP:
-        return None
-    codes = scales[:n, : k // GROUP].contiguous().view(torch.uint8)
-    blocks = codes.view(n // GROUP, GROUP, k // GROUP)
-    if not torch.equal(blocks, blocks[:, :1].expand_as(blocks)):
-        return None
-    if int(codes.max()) > MAX_SCALE_CODE:
-        return None
-    return pack_weight(weight, codes)
-
-
 @functools.cache
 def bf16_mxfp8_linear_method_cls() -> type[ModelOptLinearMethod]:
     """`ModelOptLinearMethod` with the MXFP8 weights dequantized to BF16 at
     load (the emulation kernel) instead of the platform's MXFP8 kernel, and
     decode steps of at most `GEMV_MAX_ROWS` rows on the FP8 GEMV kernel."""
+    from vllm.model_executor.kernels.linear.decode_gemv import (
+        DecodeGemvPolicy,
+        apply_decode_gemv,
+        attach_decode_gemv,
+    )
     from vllm.model_executor.kernels.linear.mxfp8.emulation import (
         EmulationMxfp8LinearKernel,
     )
@@ -112,43 +96,21 @@ def bf16_mxfp8_linear_method_cls() -> type[ModelOptLinearMethod]:
         ModelOptLinearMethod,
     )
 
-    from .specialized_decode.ampere.gemv import mxfp8_gemv
+    policy = DecodeGemvPolicy(max_rows=GEMV_MAX_ROWS)
 
     class DecodeGemvMxfp8LinearKernel(EmulationMxfp8LinearKernel):
         """BF16 cuBLAS on the weights dequantized at load, and the FP8 GEMV
         on a packed copy of the FP8 weights for small decode steps."""
 
-        # The packed weights, their scale factors and their own ticket
-        # counters (one per 16 rows; projections of one layer run on several
-        # streams at once), or None when the GEMV cannot take the weight.
-        gemv: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
-
         def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
             weight, scales = layer.weight, layer.weight_scale
             assert isinstance(weight, torch.Tensor)
             assert isinstance(scales, torch.Tensor)
-            packed = None
             if self.config.bmm_batch_size is None:
-                packed = pack_for_gemv(weight.data, scales.data)
-            super().process_weights_after_loading(layer)
-            if self.gemv is not None:
-                # A reload of the weights (reload_weights, a weight update in
-                # RL) runs this again, and captured CUDA graphs read the first
-                # packed copy by its address: write the new one into it. (A
-                # reload in the kernel's own format copies only the layer's
-                # parameters and leaves the packed copy as it was.)
-                if packed is None:
-                    raise RuntimeError(
-                        "reloaded MXFP8 weights no longer fit the FP8 GEMV"
-                    )
-                self.gemv[0].copy_(packed[0])
-                self.gemv[1].copy_(packed[1])
-            elif packed is not None:
-                blocks, factors = packed
-                counters = torch.zeros(
-                    blocks.shape[0], dtype=torch.int32, device=blocks.device
+                attach_decode_gemv(
+                    layer, weight.data, scales.data, policy, super().apply_weights
                 )
-                self.gemv = (blocks, factors, counters)
+            super().process_weights_after_loading(layer)
 
         def apply_weights(
             self,
@@ -156,18 +118,8 @@ def bf16_mxfp8_linear_method_cls() -> type[ModelOptLinearMethod]:
             x: torch.Tensor,
             bias: torch.Tensor | None = None,
         ) -> torch.Tensor:
-            if (
-                self.gemv is not None
-                and bias is None
-                and x.dim() == 2
-                and 0 < x.shape[0] <= GEMV_MAX_ROWS
-                and x.dtype == torch.bfloat16
-                and x.stride(1) == 1
-                and x.stride(0) % 8 == 0
-                and x.data_ptr() % 16 == 0
-            ):
-                blocks, factors, counters = self.gemv
-                return mxfp8_gemv(x, blocks, factors, counters=counters)
+            if bias is None and (out := apply_decode_gemv(layer, x)) is not None:
+                return out
             return super().apply_weights(layer, x, bias)
 
     class BF16Mxfp8LinearMethod(ModelOptLinearMethod):

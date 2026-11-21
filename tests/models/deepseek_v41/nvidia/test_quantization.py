@@ -173,19 +173,18 @@ def test_gemv_linear_dispatch(monkeypatch, rows):
     """Decode steps of up to GEMV_MAX_ROWS rows take the GEMV on the packed
     FP8 copy, larger ones cuBLAS on the BF16 copy; both compute the product
     of the load-time dequantized weights."""
-    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import gemv
+    from vllm.model_executor.kernels.linear.cute_dsl import fp8_gemv
 
     n, k = 576, 1024
     layer = _mxfp8_layer(n, k, seed=rows)
     kernel = _linear_kernel(monkeypatch, layer)
     kernel.process_weights_after_loading(layer)
     assert layer.weight.dtype == torch.bfloat16
-    assert kernel.gemv is not None
     x = torch.randn(rows, k, dtype=torch.bfloat16, device="cuda")
     got = kernel.apply_weights(layer, x)
     if rows <= quantization.GEMV_MAX_ROWS:
-        blocks, factors, _ = kernel.gemv
-        assert torch.equal(got, gemv.mxfp8_gemv(x, blocks, factors))
+        copy = layer.decode_gemv
+        assert torch.equal(got, fp8_gemv.mxfp8_gemv(x, copy.blocks, copy.factors))
     else:
         assert torch.equal(got, torch.nn.functional.linear(x, layer.weight))
     want = x.double() @ layer.weight.double().t()
@@ -195,83 +194,17 @@ def test_gemv_linear_dispatch(monkeypatch, rows):
 
 
 @needs_sm80
-def test_gemv_linear_unaligned_rows(monkeypatch):
-    """Rows that are not 16-byte aligned keep cuBLAS."""
-    n, k = 576, 1024
-    layer = _mxfp8_layer(n, k, seed=0)
-    kernel = _linear_kernel(monkeypatch, layer)
-    kernel.process_weights_after_loading(layer)
-    x = torch.randn(6, k + 8, dtype=torch.bfloat16, device="cuda")[:, 1 : k + 1]
-    got = kernel.apply_weights(layer, x)
-    assert torch.equal(got, torch.nn.functional.linear(x, layer.weight))
-
-
-@needs_sm80
-@pytest.mark.parametrize("case", ["row scales differ", "scale above 2^7", "bmm"])
-def test_gemv_linear_declines(monkeypatch, case):
-    """Weights the GEMV cannot take stay on cuBLAS alone, with no packed copy."""
+def test_gemv_linear_skips_bmm(monkeypatch):
+    """A batched layer (wo_a) gets no packed copy and stays on cuBLAS; its
+    2-D weight here only stands in for the real [B, N, K] one."""
     n, k = 576, 1024
     layer = _mxfp8_layer(n, k, seed=1)
-    if case == "row scales differ":
-        layer.weight_scale.data[1, 0] += 1
-    elif case == "scale above 2^7":
-        layer.weight_scale.data[:32, 0] = 135
-    if case != "bmm":
-        packed = quantization.pack_for_gemv(layer.weight.data, layer.weight_scale.data)
-        assert packed is None
-    # A batched layer (wo_a) never gets a packed copy; its 2-D weight here
-    # only stands in for the real [B, N, K] one.
-    kernel = _linear_kernel(
-        monkeypatch, layer, bmm_batch_size=2 if case == "bmm" else None
-    )
+    kernel = _linear_kernel(monkeypatch, layer, bmm_batch_size=2)
     kernel.process_weights_after_loading(layer)
-    assert kernel.gemv is None
+    assert not hasattr(layer, "decode_gemv")
     x = torch.randn(6, k, dtype=torch.bfloat16, device="cuda")
     got = kernel.apply_weights(layer, x)
     assert torch.equal(got, torch.nn.functional.linear(x, layer.weight))
-
-
-@needs_sm80
-def test_gemv_linear_reload(monkeypatch):
-    """A reload of the weights (reload_weights: the FP8 parameters again,
-    `process_weights_after_loading` again, the processed parameters copied
-    into the first ones) writes the new packed copy into the first one, which
-    a captured CUDA graph reads."""
-    n, k, rows = 576, 1024, 6
-    layer = _mxfp8_layer(n, k, seed=0)
-    kernel = _linear_kernel(monkeypatch, layer)
-    kernel.process_weights_after_loading(layer)
-    first = kernel.gemv
-    x = torch.randn(rows, k, dtype=torch.bfloat16, device="cuda")
-    out = torch.empty(rows, n, dtype=torch.bfloat16, device="cuda")
-    out.copy_(kernel.apply_weights(layer, x))
-    before = out.clone()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        out.copy_(kernel.apply_weights(layer, x))
-
-    weight = layer.weight
-    fresh = _mxfp8_layer(n, k, seed=1)
-    layer.weight, layer.weight_scale = fresh.weight, fresh.weight_scale
-    kernel.process_weights_after_loading(layer)
-    weight.data.copy_(layer.weight.data)
-    layer.weight = weight
-    assert kernel.gemv is first
-
-    graph.replay()
-    assert torch.equal(out, kernel.apply_weights(layer, x))
-    assert not torch.equal(out, before)
-    want = x.double() @ layer.weight.double().t()
-    magnitude = x.double().abs() @ layer.weight.double().abs().t()
-    bound = want.abs() * 2.0**-7 + magnitude * 2.0**-12
-    assert ((out.double() - want).abs() <= bound).all()
-
-    # Weights a reload can no longer pack fail loudly.
-    stale = _mxfp8_layer(n, k, seed=2)
-    stale.weight_scale.data[:32, 0] = 135
-    layer.weight, layer.weight_scale = stale.weight, stale.weight_scale
-    with pytest.raises(RuntimeError, match="no longer fit"):
-        kernel.process_weights_after_loading(layer)
 
 
 @pytest.mark.parametrize(

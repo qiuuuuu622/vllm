@@ -1,0 +1,345 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""The FP8 decode GEMV (`cute_dsl/fp8_gemv.py`) against an FP64 reference.
+
+* Weight decoding, exact: rows of `x` that select single columns return
+  the load-time BF16 dequantization of those weight columns exactly (as
+  values; a negative-zero weight comes back as +0), over every E4M3 code
+  and random scale bytes from 1 to 134.
+* Decode-step shapes at 1, 6, 24 and 48 rows: within one BF16 ulp of the
+  FP64 product of the dequantized weights plus an FP32-accumulation term
+  (only the summation order differs); bitwise repeatable.
+* Column splits over warps and CTAs (the ticket path), which change only
+  the FP32 summation order, and the self-resetting ticket counters.
+* The row-expanded scale copy the loader keeps, and CUDA-graph replay.
+* A linear layer's copy (`decode_gemv.py`): the row-count dispatch in eager
+  mode and in a compiled graph, the policy's split bounds, the weights and
+  steps it declines, reloads under a captured graph, and the b12x MXFP8
+  kernel on SM12x.
+
+The kernel uses SM80 instructions only, so any SM80-or-newer GPU runs it.
+"""
+
+import pytest
+import torch
+
+from vllm.platforms import current_platform
+
+pytestmark = pytest.mark.skipif(
+    not current_platform.is_cuda() or not current_platform.has_device_capability(80),
+    reason="needs an SM80-or-newer CUDA GPU",
+)
+
+DEVICE = "cuda"
+
+# DeepSeek-V4.1-Flash per-rank [N, K] at TP8: fused qkv (q_a, kv, index
+# key), q_b without and with the indexer's query projection, wo_b, the shared
+# expert's w13 and w2.
+SHAPES = [
+    (1792, 5120),
+    (4096, 1280),
+    (8192, 1280),
+    (5120, 1024),
+    (576, 5120),
+    (5120, 288),
+]
+
+
+def _weight(
+    n: int, k: int, low: int, high: int, seed: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Random E4M3 bytes (no NaN codes) and UE8M0 bytes in `[low, high]`."""
+    g = torch.Generator(device=DEVICE).manual_seed(seed)
+    codes = torch.randint(0, 256, (n, k), dtype=torch.uint8, device=DEVICE, generator=g)
+    codes[(codes & 0x7F) == 0x7F] -= 1
+    scales = torch.randint(
+        low, high + 1, (n // 32, k // 32), dtype=torch.uint8, device=DEVICE, generator=g
+    )
+    return codes, scales
+
+
+def _dequantize(codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    """The weight as BF16, as the load-time dequantization computes it: the
+    FP32 product of each E4M3 value and its 32 x 32 block's `2^(s - 127)`,
+    which is exact, rounded to BF16."""
+    factors = torch.exp2(scales.float() - 127.0)
+    factors = factors.repeat_interleave(32, 0).repeat_interleave(32, 1)
+    return (codes.view(torch.float8_e4m3fn).float() * factors).to(torch.bfloat16)
+
+
+def _reference(x: torch.Tensor, codes: torch.Tensor, scales: torch.Tensor):
+    """`x . dequant(W)^T` in FP64."""
+    return x.double() @ _dequantize(codes, scales).double().t()
+
+
+def _bound(x: torch.Tensor, weight: torch.Tensor, want: torch.Tensor) -> torch.Tensor:
+    """One BF16 ulp of `want` plus 2^-16 of the sum of absolute products."""
+    magnitude = x.double().abs() @ weight.double().abs().t()
+    ulp = torch.exp2(torch.floor(torch.log2(want.abs().clamp_min(2.0**-100))) - 7)
+    return ulp + magnitude * 2.0**-16
+
+
+def test_decode_bitwise():
+    """Single-column rows of x return dequantized weights exactly."""
+    from vllm.model_executor.kernels.linear.cute_dsl import fp8_gemv as gemv
+
+    n, k = 576, 1024
+    codes, scales = _weight(n, k, 1, 134, seed=0)
+    # Every byte value b at column b of each row of the first 32-row block.
+    codes[:32, :256] = torch.arange(256, device=DEVICE, dtype=torch.uint8).view(1, 256)
+    codes[(codes & 0x7F) == 0x7F] -= 1
+    weight, block_scales = gemv.pack_weight(codes, scales)
+    dequantized = _dequantize(codes, scales)
+    for start in range(0, k, 48):
+        columns = torch.arange(start, min(start + 48, k), device=DEVICE)
+        x = torch.zeros(columns.numel(), k, dtype=torch.bfloat16, device=DEVICE)
+        x[torch.arange(columns.numel()), columns] = 1.0
+        got = gemv.mxfp8_gemv(x, weight, block_scales)
+        assert torch.equal(got.float(), dequantized[:, columns].t().float())
+
+
+@pytest.mark.parametrize("rows", [1, 6, 24, 48])
+@pytest.mark.parametrize("n,k", SHAPES)
+def test_shapes(n: int, k: int, rows: int):
+    from vllm.model_executor.kernels.linear.cute_dsl import fp8_gemv as gemv
+
+    codes, scales = _weight(n, k, 112, 122, seed=n + k)
+    weight, block_scales = gemv.pack_weight(codes, scales)
+    g = torch.Generator(device=DEVICE).manual_seed(rows)
+    x = torch.randn(rows, k, device=DEVICE, generator=g).to(torch.bfloat16)
+    got = gemv.mxfp8_gemv(x, weight, block_scales)
+    want = _reference(x, codes, scales)
+    dequantized = _dequantize(codes, scales)
+    bound = _bound(x, dequantized, want)
+    assert ((got.double() - want).abs() <= bound).all()
+    again = gemv.mxfp8_gemv(x, weight, block_scales)
+    assert torch.equal(got, again)
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        (1, 8, 1),  # 8 warps over K, 20 CTAs per row block
+        (2, 4, 4),  # 10 splits
+        (4, 2, 10),  # 8 splits, 10 blocks in flight per warp
+        (6, 1, 10),  # 16 splits, one warp per tile
+        (3, 2, 8),  # odd tiles per CTA: CTAs start mid scale block
+        (2, 8, 4),  # 16 warps, 5 splits
+    ],
+)
+def test_splits(config: tuple[int, int, int]):
+    """Every split of the columns gives the reference within the bound;
+    the counters are back at zero after each launch."""
+    from vllm.model_executor.kernels.linear.cute_dsl import fp8_gemv as gemv
+
+    n, k, rows = 576, 5120, 24
+    codes, scales = _weight(n, k, 112, 122, seed=3)
+    weight, block_scales = gemv.pack_weight(codes, scales)
+    x = torch.randn(rows, k, device=DEVICE).to(torch.bfloat16)
+    want = _reference(x, codes, scales)
+    bound = _bound(x, _dequantize(codes, scales), want)
+    split = gemv.GemvConfig(*config)
+    for _ in range(3):
+        got = gemv.mxfp8_gemv(x, weight, block_scales, config=split)
+        assert ((got.double() - want).abs() <= bound).all()
+    torch.accelerator.synchronize()
+    assert not gemv._counters(torch.device(DEVICE).index or 0).any()
+
+
+def test_expanded_scales_and_graph():
+    """The row-expanded scales pack to the same layout; a captured launch
+    replays on new inputs."""
+    from vllm.model_executor.kernels.linear.cute_dsl import fp8_gemv as gemv
+
+    n, k, rows = 1792, 5120, 6
+    codes, scales = _weight(n, k, 112, 122, seed=4)
+    weight, block_scales = gemv.pack_weight(codes, scales)
+    weight2, block_scales2 = gemv.pack_weight(
+        codes.view(torch.float8_e4m3fn), scales.repeat_interleave(32, 0)
+    )
+    assert torch.equal(weight, weight2) and torch.equal(block_scales, block_scales2)
+
+    x = torch.randn(rows, k, device=DEVICE).to(torch.bfloat16)
+    out = torch.empty(rows, n, dtype=torch.bfloat16, device=DEVICE)
+    gemv.mxfp8_gemv(x, weight, block_scales, out=out)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        gemv.mxfp8_gemv(x, weight, block_scales, out=out)
+    for _ in range(2):
+        x.copy_(torch.randn(rows, k, device=DEVICE))
+        out.zero_()
+        graph.replay()
+        assert torch.equal(out, gemv.mxfp8_gemv(x, weight, block_scales))
+
+
+def _layer(n: int, k: int, seed: int) -> torch.nn.Module:
+    """A linear layer as the MXFP8 loader leaves it: E4M3 weights and UE8M0
+    scales of 32 x 32 blocks expanded to one row of scales per weight row,
+    with its BF16 dequantization for the stand-in kernel."""
+    codes, scales = _weight(n, k, 112, 122, seed)
+    layer = torch.nn.Module()
+    layer.weight = torch.nn.Parameter(
+        codes.view(torch.float8_e4m3fn), requires_grad=False
+    )
+    layer.weight_scale = torch.nn.Parameter(
+        scales.repeat_interleave(32, 0), requires_grad=False
+    )
+    layer.dequantized = _dequantize(codes, scales)
+    return layer
+
+
+def _cublas(layer: torch.nn.Module, x: torch.Tensor, bias) -> torch.Tensor:
+    """The layer's own kernel in these tests: cuBLAS on the BF16 weights."""
+    return torch.nn.functional.linear(x, layer.dequantized, bias)
+
+
+def _attach(layer: torch.nn.Module, **policy) -> None:
+    from vllm.model_executor.kernels.linear import decode_gemv
+
+    decode_gemv.attach_decode_gemv(
+        layer,
+        layer.weight.data,
+        layer.weight_scale.data,
+        decode_gemv.DecodeGemvPolicy(**policy),
+        _cublas,
+    )
+
+
+@pytest.mark.parametrize("compiled", [False, True])
+def test_layer_dispatch(compiled: bool):
+    """Steps of up to `max_rows` rows run on the GEMV, larger ones on the
+    layer's own kernel, also in a graph compiled as vLLM compiles models: a
+    dynamic row count and no guards, which freeze a Python branch on the row
+    count at the traced size."""
+    from vllm.model_executor.kernels.linear import decode_gemv
+    from vllm.model_executor.kernels.linear.cute_dsl import fp8_gemv as gemv
+
+    n, k = 576, 1024
+    layer = _layer(n, k, seed=0)
+    _attach(layer, max_rows=24)
+    copy = layer.decode_gemv
+
+    def apply(x):
+        return decode_gemv.apply_decode_gemv(layer, x)
+
+    if compiled:
+        skip_guards = getattr(
+            torch.compiler, "skip_all_guards_unsafe", lambda g: [False] * len(g)
+        )
+        apply = torch.compile(
+            apply,
+            backend="eager",
+            dynamic=True,
+            fullgraph=True,
+            options={"guard_filter_fn": skip_guards},
+        )
+    for rows in (6, 24, 25, 64):
+        x = torch.randn(rows, k, device=DEVICE).to(torch.bfloat16)
+        if rows <= 24:
+            want = gemv.mxfp8_gemv(x, copy.blocks, copy.factors)
+        else:
+            want = _cublas(layer, x, None)
+        assert torch.equal(apply(x), want)
+
+
+def test_layer_split_bounds():
+    """A shape's bounds pick the split up to their last row count; past it
+    the layer's own kernel runs."""
+    from vllm.model_executor.kernels.linear import decode_gemv
+    from vllm.model_executor.kernels.linear.cute_dsl import fp8_gemv as gemv
+
+    n, k = 576, 1024
+    layer = _layer(n, k, seed=1)
+    _attach(layer, max_rows=24, splits={(n, k): ((6, (2, 2, 4)),)})
+    copy = layer.decode_gemv
+    x = torch.randn(6, k, device=DEVICE).to(torch.bfloat16)
+    want = gemv.mxfp8_gemv(
+        x, copy.blocks, copy.factors, config=gemv.GemvConfig(2, 2, 4)
+    )
+    assert torch.equal(decode_gemv.apply_decode_gemv(layer, x), want)
+    x = torch.randn(7, k, device=DEVICE).to(torch.bfloat16)
+    assert torch.equal(decode_gemv.apply_decode_gemv(layer, x), _cublas(layer, x, None))
+
+
+@pytest.mark.parametrize(
+    "case", ["row scales differ", "scale above 2^7", "weight too large", "unaligned"]
+)
+def test_layer_declines(case: str):
+    """Weights the GEMV cannot take get no copy; rows it cannot read run on
+    the layer's own kernel."""
+    from vllm.model_executor.kernels.linear import decode_gemv
+
+    n, k = 576, 1024
+    layer = _layer(n, k, seed=2)
+    if case == "row scales differ":
+        layer.weight_scale.data[1, 0] += 1
+    elif case == "scale above 2^7":
+        layer.weight_scale.data[:32, 0] = 135
+    _attach(
+        layer,
+        max_rows=24,
+        max_weight_bytes=n * k - 1 if case == "weight too large" else None,
+    )
+    x = torch.randn(6, k + 8, device=DEVICE).to(torch.bfloat16)[:, 1 : k + 1]
+    if case != "unaligned":
+        assert not hasattr(layer, "decode_gemv")
+        assert decode_gemv.apply_decode_gemv(layer, x) is None
+    else:
+        got = decode_gemv.apply_decode_gemv(layer, x)
+        assert torch.equal(got, _cublas(layer, x, None))
+
+
+def test_layer_reload():
+    """A reload writes the new packed copy into the first one, which a
+    captured CUDA graph reads; weights it can no longer pack fail loudly."""
+    from vllm.model_executor.kernels.linear import decode_gemv
+
+    n, k, rows = 576, 1024, 6
+    layer = _layer(n, k, seed=3)
+    _attach(layer, max_rows=24)
+    first = layer.decode_gemv
+    x = torch.randn(rows, k, device=DEVICE).to(torch.bfloat16)
+    out = torch.empty(rows, n, dtype=torch.bfloat16, device=DEVICE)
+    out.copy_(decode_gemv.apply_decode_gemv(layer, x))
+    before = out.clone()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out.copy_(decode_gemv.apply_decode_gemv(layer, x))
+
+    fresh = _layer(n, k, seed=4)
+    layer.weight, layer.weight_scale = fresh.weight, fresh.weight_scale
+    _attach(layer, max_rows=24)
+    assert layer.decode_gemv is first
+    graph.replay()
+    want = decode_gemv.apply_decode_gemv(layer, x)
+    assert torch.equal(out, want) and not torch.equal(out, before)
+
+    layer.weight_scale.data[:32, 0] = 135
+    with pytest.raises(RuntimeError, match="no longer fit"):
+        _attach(layer, max_rows=24)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(120),
+    reason="b12x runs on SM12x",
+)
+def test_b12x_mxfp8_layer():
+    """On SM12x the b12x MXFP8 kernel runs steps of up to 24 rows on its
+    layer's GEMV copy and larger ones on b12x."""
+    from vllm.model_executor.kernels.linear.cute_dsl import fp8_gemv as gemv
+    from vllm.model_executor.kernels.linear.mxfp8 import b12x
+
+    if not b12x.B12xMxfp8LinearKernel.is_supported()[0]:
+        pytest.skip("b12x MXFP8 is not available")
+    n, k = 576, 1024
+    layer = _layer(n, k, seed=5)
+    kernel = object.__new__(b12x.B12xMxfp8LinearKernel)
+    kernel.process_weights_after_loading(layer)
+    copy = layer.decode_gemv
+    for rows in (6, 64):
+        x = torch.randn(rows, k, device=DEVICE).to(torch.bfloat16)
+        if rows <= 24:
+            want = gemv.mxfp8_gemv(x, copy.blocks, copy.factors, counters=copy.counters)
+        else:
+            want = b12x._apply_b12x_mxfp8_packed_linear(layer, x, None)
+        assert torch.equal(kernel.apply_weights(layer, x), want)
