@@ -24,6 +24,13 @@ from vllm.model_executor.kernels.attention.dsa.fused_mqa_topk import (
     get_fused_mqa_topk_workspaces,
     use_fused_mqa_topk,
 )
+from vllm.model_executor.kernels.attention.dsa.sm120_dsa_indexer import (
+    SM120_DSA_INDEXER_MAX_NEXT_N,
+    sm120_dsa_indexer_decode,
+    sm120_dsa_indexer_prefill,
+    use_sm120_dsa_indexer,
+    warmup_sm120_dsa_indexer_decode,
+)
 from vllm.model_executor.layers.indexer_topk import get_indexer_topk
 from vllm.model_executor.layers.sparse_attn_indexer import (
     _merge_dcp_topk_global,
@@ -146,6 +153,7 @@ def _decode_topk_tp_split(
     max_seq_len: int,
     logits_dtype: torch.dtype,
     topk_backend: str,
+    use_sm120: bool = False,
 ) -> None:
     """Decode logits and top-k with the requests split across TP ranks.
 
@@ -165,33 +173,46 @@ def _decode_topk_tp_split(
     )
     if end > start:
         local_seq_lens = seq_lens[start:end]
-        schedule = get_paged_mqa_logits_metadata(
-            local_seq_lens, kv_cache.shape[1], num_compute_units(q_values.device.index)
-        )
-        logits = as_fp32_logits(
-            fp8_fp4_paged_mqa_logits(
-                (
-                    q_values[start:end],
-                    None if q_scale is None else q_scale[start:end],
-                ),
+        if use_sm120:
+            sm120_dsa_indexer_decode(
+                q_values[start:end],
                 kv_cache,
                 weights[start * next_n : end * next_n],
                 local_seq_lens,
                 block_table[start:end],
-                schedule,
-                max_model_len=max_pool_len,
-                logits_dtype=logits_dtype,
-            ),
-            local_seq_lens.view(-1),
-        )
-        get_indexer_topk(topk_backend)(
-            logits,
-            local_seq_lens,
-            next_n,
-            local[: (end - start) * next_n],
-            select_k,
-            max_seq_len,
-        )
+                local[: (end - start) * next_n],
+                q_scale=None if q_scale is None else q_scale[start:end],
+            )
+        else:
+            schedule = get_paged_mqa_logits_metadata(
+                local_seq_lens,
+                kv_cache.shape[1],
+                num_compute_units(q_values.device.index),
+            )
+            logits = as_fp32_logits(
+                fp8_fp4_paged_mqa_logits(
+                    (
+                        q_values[start:end],
+                        None if q_scale is None else q_scale[start:end],
+                    ),
+                    kv_cache,
+                    weights[start * next_n : end * next_n],
+                    local_seq_lens,
+                    block_table[start:end],
+                    schedule,
+                    max_model_len=max_pool_len,
+                    logits_dtype=logits_dtype,
+                ),
+                local_seq_lens.view(-1),
+            )
+            get_indexer_topk(topk_backend)(
+                logits,
+                local_seq_lens,
+                next_n,
+                local[: (end - start) * next_n],
+                select_k,
+                max_seq_len,
+            )
     # Every rank before the last non-empty one is full, so the real rows are
     # the gathered prefix.
     topk_dst[: batch_size * next_n, :select_k] = tp_all_gather(local)[
@@ -240,11 +261,20 @@ def sparse_attn_indexer_kpool(
     fp8_dtype = current_platform.fp8_dtype()
     k_cache_prefix = _resolve_layer_name(k_cache_prefix)
 
+    select_k_global = topk_tokens // max(index_kpool, 1)
     fused_mqa_topk = use_fused_mqa_topk(
         query_shape=q_quant.shape[1:],
-        topk=topk_tokens // max(index_kpool, 1),
+        topk=select_k_global,
         fp4_cache=use_fp4_cache,
         full_context=dcp_world_size == 1,
+    )
+    sm120_dsa_indexer = use_sm120_dsa_indexer(
+        topk_backend,
+        num_heads=q_quant.shape[1],
+        head_dim=head_dim,
+        topk=select_k_global,
+        full_context=dcp_world_size == 1,
+        use_mx_scales=(not use_fp4_cache and mqa_logits_use_mx_scales()),
     )
 
     # assert isinstance(attn_metadata, dict)
@@ -278,6 +308,11 @@ def sparse_attn_indexer_kpool(
             worst_decode_tokens = min(
                 sched.max_num_seqs * (num_spec + 1),
                 sched.max_num_batched_tokens,
+            )
+        if sm120_dsa_indexer:
+            warmup_sm120_dsa_indexer_decode(
+                hidden_states.device,
+                max(worst_decode_tokens, q_quant.shape[0]),
             )
         # FP32 logits, plus DeepGEMM's output when it emits BF16; uint8
         # sentinel so elems == bytes.
@@ -526,6 +561,26 @@ def sparse_attn_indexer_kpool(
             if chunk.local_total_seq_lens == 0:
                 logits = q_slice.new_empty((num_rows, 0), dtype=torch.float32)
                 topk_dst.fill_(-1)
+            elif (
+                sm120_dsa_indexer
+                and chunk.cu_seqlens_q is not None
+                and chunk.q_causal_offsets is not None
+                and prefill_metadata.shardq_gather_indices is None
+            ):
+                sm120_dsa_indexer_prefill(
+                    q_slice_cast,
+                    k_quant_cast,
+                    k_scale_cast,
+                    prefill_weights[row_start:row_end],
+                    chunk.cu_seqlens_q,
+                    chunk.cu_seq_lens,
+                    chunk.q_causal_offsets,
+                    index_kpool,
+                    chunk.max_seqlen_k,
+                    topk_dst,
+                    q_scale=q_scale_slice,
+                )
+                logits = q_slice.new_empty((num_rows, 0), dtype=torch.float32)
             elif fused_mqa_topk and fused_mqa_topk_chunk(
                 chunk.max_seqlen_k, k_quant.shape[0], select_k, num_rows, dense_rows
             ):
@@ -805,6 +860,11 @@ def sparse_attn_indexer_kpool(
         else:
             topk_dst = topk_indices_buffer[:num_padded_tokens, :topk_tokens]
 
+        use_sm120_decode = (
+            sm120_dsa_indexer
+            and decode_metadata.indices is None
+            and 1 <= next_n <= SM120_DSA_INDEXER_MAX_NEXT_N
+        )
         if (
             envs.VLLM_SPARSE_INDEXER_TP_SPLIT
             and kpool_stage is None
@@ -824,6 +884,17 @@ def sparse_attn_indexer_kpool(
                 attn_metadata_narrowed.max_seq_len,
                 logits_dtype,
                 topk_backend,
+                use_sm120=use_sm120_decode,
+            )
+        elif use_sm120_decode:
+            sm120_dsa_indexer_decode(
+                padded_q_quant_cast,
+                kv_cache,
+                decode_weights,
+                seq_lens,
+                decode_metadata.block_table,
+                topk_dst,
+                q_scale=padded_q_scale,
             )
         else:
             # SM100 decode is varlen: one row and context length per token.
