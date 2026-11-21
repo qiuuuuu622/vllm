@@ -39,7 +39,7 @@ class UBatchContext:
         self.id = id
         self.comm_stream = comm_stream
         self.compute_stream = compute_stream
-        self.forward_context = forward_context
+        self.forward_context: ForwardContext | None = forward_context
         self.ready_barrier = ready_barrier
         self.cpu_wait_event = cpu_wait_event
         self.cpu_signal_event = cpu_signal_event
@@ -358,8 +358,6 @@ def make_ubatch_contexts(
 
 
 def dbo_comm_stream_priority() -> int:
-    """High on ROCm: at the default priority comm and compute can share one
-    hardware queue and serialize."""
-    from vllm.platforms import current_platform
-
-    return -1 if current_platform.is_rocm() else 0
+    """Above compute: comm kernels then take SMs as compute CTAs retire, and on
+    ROCm comm and compute stay off one serializing hardware queue."""
+    return -1
