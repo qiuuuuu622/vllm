@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """DeepSeek-V4.1 FlashMLA sparse backend, metadata, and metadata builders."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
 import torch
@@ -166,6 +166,11 @@ class DeepseekV4FlashMLAMetadata(AttentionMetadata):
     req_id_per_token: torch.Tensor
     block_size: int
     topk_tokens: int
+    # The decode top-k's global slots and counts of this step, computed once
+    # for each index source and shared by the layers that reuse its top-k.
+    decode_global_topk: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = field(
+        default_factory=dict
+    )
 
 
 class DeepseekV4SparseMLAMetadataBuilder(

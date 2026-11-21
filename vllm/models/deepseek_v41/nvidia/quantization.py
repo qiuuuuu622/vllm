@@ -25,6 +25,9 @@ import torch
 
 from vllm.config import get_current_vllm_config
 from vllm.logger import init_logger
+from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
+    HummingIndexedExperts,
+)
 from vllm.model_executor.layers.fused_moe.experts.marlin_moe import (
     MarlinExperts,
     fused_marlin_moe,
@@ -277,6 +280,108 @@ class DeferringMarlinExperts(MarlinExperts):
         )
 
 
+class DeferringHummingExperts(HummingIndexedExperts):
+    """Humming's indexed experts that can leave the top-k reduction to the
+    next mHC boundary's all-reduce on SM12x, FlashInfer's PCIe IPC
+    all-reduce with the MoE output formed in it (`ops/mhc.py`,
+    `moe_all_reduce`): when the layer's config defers a call, the GEMM2 rows,
+    one per route and unweighted, go to the boundary with the routing weights
+    and ids, and the all-reduce weights, sums and adds the shared output. The
+    rows are in route order (`DeferringMarlinExperts`)."""
+
+    route_index: torch.Tensor | None = None
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        """Take the deferred calls' row index, outside any CUDA graph."""
+        super().process_weights_after_loading(layer)
+        if self.moe_config.use_deferred_moe_finalize:
+            max_num_tokens = self.moe_config.defer_moe_finalize_max_num_tokens
+            assert max_num_tokens > 0
+            self.route_index = _identity_index(
+                torch.device(self.moe_config.device),
+                max_num_tokens * self.moe_config.experts_per_token,
+            )
+
+    def apply(
+        self,
+        output: torch.Tensor,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        activation: MoEActivation,
+        global_num_experts: int,
+        expert_map: torch.Tensor | None,
+        a1q_scale: torch.Tensor | None,
+        a2_scale: torch.Tensor | None,
+        workspace13: torch.Tensor,
+        workspace2: torch.Tensor,
+        expert_tokens_meta: ExpertTokensMetadata | None,
+        apply_router_weight_on_input: bool,
+    ) -> UnfinalizedMoEOutput | None:
+        # The layer routes the output by the same answer, so a call it defers
+        # must defer.
+        if not self.moe_config.should_defer_moe_finalize(hidden_states.shape[0]):
+            super().apply(
+                output,
+                hidden_states,
+                w1,
+                w2,
+                topk_weights,
+                topk_ids,
+                activation,
+                global_num_experts,
+                expert_map,
+                a1q_scale,
+                a2_scale,
+                workspace13,
+                workspace2,
+                expert_tokens_meta,
+                apply_router_weight_on_input,
+            )
+            return None
+        if expert_map is not None or apply_router_weight_on_input:
+            raise NotImplementedError(
+                "A deferred Humming call takes no expert map or router weights "
+                "on the input."
+            )
+        assert self.route_index is not None
+        routes = self.routes(
+            hidden_states,
+            w1,
+            w2,
+            topk_ids,
+            activation,
+            expert_map,
+            a1q_scale,
+            workspace13,
+            workspace2,
+            expert_tokens_meta,
+            apply_router_weight_on_input,
+        )
+        num_routes = topk_ids.numel()
+        return UnfinalizedMoEOutput(
+            gemm2_permuted=routes.view(num_routes, -1),
+            expert_weights=topk_weights,
+            expanded_idx_to_permuted_idx=self.route_index[:num_routes].view_as(
+                topk_ids
+            ),
+            route_major=True,
+            route_ids=topk_ids,
+        )
+
+
+class HummingMxfp4MoEMethod(Mxfp4MoEMethod):
+    """The MXFP4 routed experts on SM12x: Humming's indexed experts that can
+    defer their top-k reduction (`DeferringHummingExperts`)."""
+
+    def __init__(self, moe: FusedMoEConfig, activation_key: QuantKey | None = None):
+        super().__init__(moe, activation_key=activation_key)
+        if self.experts_cls is HummingIndexedExperts:
+            self.experts_cls = DeferringHummingExperts
+
+
 class MarlinMxfp4MoEMethod(Mxfp4MoEMethod):
     """The MXFP4 routed experts on SM80 and SM90: with the Marlin backend, the
     per-rank intermediate size is padded to a multiple of 64 instead of 128.
@@ -322,12 +427,13 @@ class MarlinMxfp4MoEMethod(Mxfp4MoEMethod):
 
 def mxfp4_moe_method(moe: FusedMoEConfig) -> Mxfp4MoEMethod:
     """The method of the MXFP4 routed experts: `MarlinMxfp4MoEMethod`
-    on A100 (SM80) and H100 (SM90), the stock method elsewhere, with the
-    checkpoint's MXFP8 activation."""
-    method_cls = (
-        MarlinMxfp4MoEMethod
-        if current_platform.is_device_capability(80)
-        or current_platform.is_device_capability(90)
-        else Mxfp4MoEMethod
-    )
+    on A100 (SM80) and H100 (SM90), `HummingMxfp4MoEMethod` on SM12x, the
+    stock method elsewhere, with the checkpoint's MXFP8 activation."""
+    method_cls: type[Mxfp4MoEMethod] = Mxfp4MoEMethod
+    if current_platform.is_device_capability(
+        80
+    ) or current_platform.is_device_capability(90):
+        method_cls = MarlinMxfp4MoEMethod
+    elif current_platform.is_device_capability_family(120):
+        method_cls = HummingMxfp4MoEMethod
     return method_cls(moe, activation_key=kMxfp8Dynamic)

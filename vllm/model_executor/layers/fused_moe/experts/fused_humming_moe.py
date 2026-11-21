@@ -30,6 +30,7 @@ from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     moe_align_block_size,
 )
 from vllm.model_executor.layers.fused_moe.moe_fused_mul_sum import moe_fused_mul_sum
+from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
 from vllm.model_executor.layers.fused_moe.moe_permute_unpermute import (
     MoEPermuteScratch,
     get_moe_permute_scratch,
@@ -852,7 +853,7 @@ class HummingIndexedExperts(HummingExpertsBase):
         workspace2: torch.Tensor,
         expert_tokens_meta: mk.ExpertTokensMetadata | None,
         apply_router_weight_on_input: bool,
-    ) -> None:
+    ) -> UnfinalizedMoEOutput | None:
         """Standard apply implementation for Humming indexed experts.
 
         Note: Humming kernels handle weights internally through the layer
@@ -862,6 +863,53 @@ class HummingIndexedExperts(HummingExpertsBase):
         process_input so Humming skips the redundant w13 quantization. The
         output is written into workspace13 via the buffer management.
         """
+        routes = self.routes(
+            hidden_states,
+            w1,
+            w2,
+            topk_ids,
+            activation,
+            expert_map,
+            a1q_scale,
+            workspace13,
+            workspace2,
+            expert_tokens_meta,
+            apply_router_weight_on_input,
+        )
+        # expert_map masks any non-local id; num_valid_tokens bounds the
+        # persistent kernel to the real token rows [0, num_recv) so the padding
+        # tail is never iterated (CUDA-graph-safe device scalar).
+        valid_tokens = None
+        if expert_tokens_meta and expert_tokens_meta.psum_recv_per_rank is not None:
+            valid_tokens = expert_tokens_meta.psum_recv_per_rank[-1:]
+
+        moe_fused_mul_sum(
+            inputs=routes,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            expert_map=expert_map,
+            outputs=output,
+            num_valid_tokens=valid_tokens,
+        )
+        return None
+
+    def routes(
+        self,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_ids: torch.Tensor,
+        activation: MoEActivation,
+        expert_map: torch.Tensor | None,
+        a1q_scale: torch.Tensor | None,
+        workspace13: torch.Tensor,
+        workspace2: torch.Tensor,
+        expert_tokens_meta: mk.ExpertTokensMetadata | None,
+        apply_router_weight_on_input: bool,
+    ) -> torch.Tensor:
+        """GEMM1 and GEMM2 of `apply`: the unweighted GEMM2 rows
+        `[num_tokens, top_k, hidden]`, route `(t, k)` at `[t, k]`; a skipped
+        route's row is left unwritten."""
         assert not apply_router_weight_on_input
 
         hidden_states = hidden_states.view(-1, hidden_states.size(-1))
@@ -872,7 +920,6 @@ class HummingIndexedExperts(HummingExpertsBase):
             topk_ids.size(1),
             activation,
         )
-        buffers["output"] = output
 
         moe_kwargs1, moe_kwargs2, scatter_idx = self.prepare_humming_moe_kwargs(
             topk_ids=topk_ids,
@@ -914,22 +961,7 @@ class HummingIndexedExperts(HummingExpertsBase):
             outputs=buffers["down_output"].view(-1, hidden_states.size(-1)),
             **moe_kwargs2,
         )
-
-        # expert_map masks any non-local id; num_valid_tokens bounds the
-        # persistent kernel to the real token rows [0, num_recv) so the padding
-        # tail is never iterated (CUDA-graph-safe device scalar).
-        valid_tokens = None
-        if expert_tokens_meta and expert_tokens_meta.psum_recv_per_rank is not None:
-            valid_tokens = expert_tokens_meta.psum_recv_per_rank[-1:]
-
-        moe_fused_mul_sum(
-            inputs=buffers["down_output"].view(*topk_ids.shape, -1),
-            topk_weights=topk_weights,
-            topk_ids=topk_ids,
-            expert_map=expert_map,
-            outputs=output,
-            num_valid_tokens=valid_tokens,
-        )
+        return buffers["down_output"].view(*topk_ids.shape, -1)
 
 
 class HummingGroupedExperts(HummingExpertsBase):

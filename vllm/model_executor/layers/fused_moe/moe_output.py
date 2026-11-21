@@ -35,6 +35,9 @@ class UnfinalizedMoEOutput:
     # Row t * top_k + k holds route (t, k): the permute map is the identity apart
     # from its -1 slots, and the row count is num_tokens * top_k on every rank.
     route_major: bool = False
+    # [num_tokens, top_k] int32 expert ids of a route-major output whose GEMM2
+    # writes no row for a negative id (padding rows' and skipped routes).
+    route_ids: torch.Tensor | None = None
 
 
 def route_major_moe_output(
