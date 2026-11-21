@@ -183,9 +183,14 @@ def test_residual_sjf_chunk_yield_keeps_kv_and_resumes(enabled, async_scheduling
 
     output = scheduler.schedule()
     if enabled:
-        assert output.num_scheduled_tokens == {"short": 17}
-        assert long_req.num_computed_tokens == 32
-        assert scheduler.kv_cache_manager.get_block_ids("long") == blocks
+        # The short prefill gets all it needs first; the long one keeps its KV
+        # and takes only the budget left over.
+        assert output.num_scheduled_tokens == {"short": 17, "long": 15}
+        assert long_req.num_computed_tokens == 47
+        assert (
+            scheduler.kv_cache_manager.get_block_ids("long")[0][: len(blocks[0])]
+            == (blocks[0])
+        )
         _finish_step(scheduler, output)
         assert scheduler.schedule().num_scheduled_tokens == {"long": 32}
     else:
@@ -333,6 +338,61 @@ def test_cached_short_delta_cuts_ahead_of_multiple_long_cold_chunks():
     assert all(req.num_preemptions == 0 for req in cold_reqs)
     _finish_step(scheduler, second_step)
     assert turn_cached.is_finished()
+
+
+def test_waiting_reservation_uses_residual_tokens_not_blocks():
+    """A cached turn with 5 uncached tokens reserves 5 tokens of the chunk
+    budget, not a whole block, so the long cold prefills fill the rest."""
+    scheduler = create_scheduler(
+        scheduling_policy="residual_sjf",
+        residual_sjf_preempt_prefills=True,
+        enable_prefix_caching=True,
+        enable_chunked_prefill=True,
+        long_prefill_token_threshold=16,
+        max_num_batched_tokens=64,
+        max_num_seqs=8,
+        max_model_len=256,
+        num_blocks=128,
+        block_size=16,
+    )
+    warm, turn_cached = create_requests(
+        2,
+        num_tokens=53,
+        max_tokens=1,
+        same_prompt=True,
+        req_ids=["warm", "turn_cached"],
+    )
+    scheduler.add_request(warm)
+    while not warm.is_finished():
+        _finish_step(scheduler, scheduler.schedule())
+    cold_reqs = create_requests(
+        4, num_tokens=160, max_tokens=1, req_ids=["cold0", "cold1", "cold2", "cold3"]
+    )
+    for req in cold_reqs:
+        scheduler.add_request(req)
+    _finish_step(scheduler, scheduler.schedule())
+
+    scheduler.add_request(turn_cached)
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens["turn_cached"] == 5
+    assert sum(output.num_scheduled_tokens.values()) == 64
+
+
+def test_residual_sjf_queue_reranks_on_every_peek():
+    requests = create_requests(num_requests=2, req_ids=["a", "b"])
+    for request in requests:
+        request.arrival_time = 100.0
+    costs = {"a": 10, "b": 20}
+    queue = ResidualSJFRequestQueue(
+        lambda request: costs[request.request_id], max_wait_ms=60_000, clock=lambda: 100
+    )
+    for request in requests:
+        queue.add_request(request)
+
+    assert queue.peek_request() is requests[0]
+    costs["b"] = 1
+    assert queue.peek_request() is requests[1]
+    assert queue.pop_request() is requests[1]
 
 
 def test_residual_sjf_subblock_hit_counts_remaining_block():

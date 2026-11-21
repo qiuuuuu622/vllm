@@ -149,6 +149,10 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         # True while D-side receives await completion notifs so the writer
         # keeps driving UCX progress with num_threads=0.
         self._has_active_recvs: bool = False
+        # WRITE handles the writer saw fail but could not release. The main
+        # thread's per-step `_pop_done_transfers` retries their release; the
+        # writer skips them so a failure is not recounted every poll.
+        self._writer_failed_handles: set[TransferHandle] = set()
 
         # Wake signal from engine main thread (start_load_kv / get_finished).
         # Writer self-polls at _PUSH_WRITER_POLL_INTERVAL_MS while it has
@@ -320,10 +324,17 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
 
         with self._sending_transfers_lock:
             if not self._sending_transfers:
+                self._writer_failed_handles.clear()
                 return False
+            self._writer_failed_handles.intersection_update(
+                h for hs in self._sending_transfers.values() for h in hs
+            )
             for req_id, handles in list(self._sending_transfers.items()):
                 in_progress: list[TransferHandle] = []
                 for handle in handles:
+                    if handle in self._writer_failed_handles:
+                        in_progress.append(handle)
+                        continue
                     try:
                         xfer_state = self.nixl_wrapper.check_xfer_state(handle)
                         if xfer_state == "DONE":
@@ -342,6 +353,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                             failed_transfers += 1
                             failed_req_ids.add(req_id)
                             if not self._try_release_xfer_handle(req_id, handle):
+                                self._writer_failed_handles.add(handle)
                                 in_progress.append(handle)
                     except Exception as e:
                         self._log_failure(
@@ -352,6 +364,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                         failed_transfers += 1
                         failed_req_ids.add(req_id)
                         if not self._try_release_xfer_handle(req_id, handle):
+                            self._writer_failed_handles.add(handle)
                             in_progress.append(handle)
 
                 if not in_progress:

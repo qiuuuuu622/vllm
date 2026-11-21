@@ -358,6 +358,7 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w._deferred_push_inbox = queue.Queue()
         w._completed_push_inbox = queue.Queue()
         w._has_active_recvs = False
+        w._writer_failed_handles = set()
         w._push_writer_wake = threading.Event()
         w._push_writer_stop = threading.Event()
         w._push_writer_thread = None
@@ -2329,6 +2330,27 @@ class TestPushWriterUcxProgress:
         assert results.finished_sending == {"req-late"}
         assert w.xfer_stats.data["num_kv_expired_reqs"] == []
         assert "req-late" not in w._inflight_pushes
+
+    def test_writer_counts_an_unreleasable_failed_write_once(self):
+        """A failed WRITE whose handle cannot be released stays outstanding;
+        later writer polls leave it to the main thread instead of recounting
+        the failure every millisecond."""
+        w = _StubWriterWorker.fresh()
+        w.nixl_wrapper = MagicMock()
+        w.nixl_wrapper.check_xfer_state.return_value = "ERR"
+        w.nixl_wrapper.release_xfer_handle.side_effect = RuntimeError("busy")
+        w._log_failure = MagicMock()
+        w._inflight_pushes["req-bad"] = "decode-engine"
+        w._sending_transfers["req-bad"] = [9]
+
+        for _ in range(3):
+            assert w._poll_sending_transfers_on_writer() is True
+
+        assert w.nixl_wrapper.check_xfer_state.call_count == 1
+        failed = [w._completed_push_inbox.get_nowait()]
+        assert w._completed_push_inbox.empty()
+        assert failed[0][1] == {"req-bad"} and failed[0][3] == 1
+        assert w._sending_transfers["req-bad"] == [9]
 
     def test_writer_loop_polls_notifs_while_recvs_active(self):
         """On decode, active receives keep the writer polling `get_new_notifs`
