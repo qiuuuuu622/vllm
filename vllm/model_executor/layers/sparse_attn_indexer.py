@@ -88,7 +88,7 @@ from vllm.v1.attention.backends.mla.indexer import (
     dense_logits_rows,
 )
 from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
-from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
+from vllm.v1.attention.ops.common import pack_seq_triton
 from vllm.v1.attention.ops.pcp import maybe_gather_indexer_k
 from vllm.v1.worker.ubatching import (
     dbo_comm_handoff,
@@ -1321,7 +1321,26 @@ def sparse_attn_indexer(
             ).takes_bf16_logits(logits, topk_tokens, logits.shape[0]):
                 logits = as_fp32_logits(logits, seq_lens.view(-1))
         num_rows = logits.shape[0]
+        # A padded batch scores [batch_size, next_n] rows. Its top-k and
+        # candidates go through rows of their own; only the real tokens' rows
+        # land in the buffers, whose later rows hold this step's prefill (or
+        # the next microbatch's) results.
+        topk_rows = topk_indices_buffer
+        candidate_rows = candidate_blocks
+        padded_rows = None
+        if needs_padded_path:
+            padded_rows = _padded_decode_rows(decode_lens, next_n, num_decode_tokens)
+            topk_rows = topk_indices_buffer.new_empty(
+                (num_padded_tokens, topk_indices_buffer.shape[1])
+            )
+            if candidate_blocks is not None:
+                candidate_rows = candidate_blocks.new_zeros(
+                    (num_padded_tokens, candidate_blocks.shape[1])
+                )
+                if not candidate_write:
+                    candidate_rows[padded_rows] = candidate_blocks[:num_decode_tokens]
         if candidate_blocks is not None:
+            assert candidate_rows is not None
             # Two-level selection (v4.1) on the decode logits; columns are
             # request-local compressed positions. seq_lens is (B, next_n)
             # for native spec decode (per-row effective lens) and (B, 1)
@@ -1329,7 +1348,7 @@ def sparse_attn_indexer(
             vis = seq_lens.reshape(-1)
             row_repeat = next_n if vis.numel() != num_rows else 1
             vis = vis[:num_rows]
-            decode_candidates = candidate_blocks[:num_rows]
+            decode_candidates = candidate_rows[:num_rows]
             if candidate_write:
                 _select_candidate_blocks(
                     logits,
@@ -1354,7 +1373,7 @@ def sparse_attn_indexer(
                     candidate_block_size,
                     row_repeat,
                 )
-        topk_indices = topk_indices_buffer[:num_padded_tokens, :topk_tokens]
+        topk_indices = topk_rows[:num_padded_tokens, :topk_tokens]
 
         # The backend comes from the layer (config is only readable at model
         # construction); dispatchers are cached per backend.
@@ -1380,18 +1399,30 @@ def sparse_attn_indexer(
                 direct_max_rows=dcp_direct_topk_max_rows,
             )
 
-        if needs_padded_path:
-            # if padded, we need to unpack
-            # the topk indices removing padded tokens
-            topk_indices = unpack_seq_triton(
-                topk_indices.reshape(batch_size, -1, topk_indices.shape[-1]),
-                decode_lens,
-            )
-            topk_indices_buffer[: topk_indices.shape[0], : topk_indices.shape[-1]] = (
-                topk_indices
-            )
+        if padded_rows is not None:
+            topk_indices_buffer[:num_decode_tokens, :topk_tokens] = topk_indices[
+                padded_rows
+            ]
+            if candidate_blocks is not None and candidate_write:
+                assert candidate_rows is not None
+                candidate_blocks[:num_decode_tokens] = candidate_rows[padded_rows]
 
     return topk_indices_buffer
+
+
+def _padded_decode_rows(
+    decode_lens: torch.Tensor, next_n: int, num_tokens: int
+) -> torch.Tensor:
+    """The row of each decode token in the `[len(decode_lens), next_n]` layout
+    of `pack_seq_triton`, which left-aligns each request's tokens."""
+    device = decode_lens.device
+    lens = decode_lens.long()
+    requests = torch.repeat_interleave(
+        torch.arange(lens.shape[0], device=device), lens, output_size=num_tokens
+    )
+    starts = torch.cumsum(lens, 0) - lens
+    tokens = torch.arange(num_tokens, device=device)
+    return requests * next_n + tokens - starts[requests]
 
 
 def sparse_attn_indexer_fake(
