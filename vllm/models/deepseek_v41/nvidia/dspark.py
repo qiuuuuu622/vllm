@@ -240,7 +240,8 @@ class DSparkDeepseekV4Model(nn.Module):
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         x = self.embed_tokens(input_ids)
-        # The target's embedding leaves the shards' sum to its caller on SM80.
+        # The target's embedding leaves the shards' sum to its caller on SM80
+        # and under token parallelism.
         if not self.embed_tokens.reduce_results:
             x = boundary_all_reduce(x)
         return x

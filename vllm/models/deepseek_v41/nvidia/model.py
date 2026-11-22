@@ -907,6 +907,25 @@ class DeepseekV4DecoderLayer(nn.Module):
         self.attn.forward_kv(positions, x, group)
 
 
+def _per_dtype(
+    tensors: tuple[torch.Tensor, ...],
+    collective: Callable[[torch.Tensor], torch.Tensor],
+) -> list[torch.Tensor]:
+    """Run `collective` once per dtype on the tensors' rows packed side by side.
+
+    Dtypes go in the tensors' order, the same on every rank, so the ranks
+    issue the same collectives in the same order.
+    """
+    outputs: list[torch.Tensor] = [torch.empty(0)] * len(tensors)
+    for dtype in dict.fromkeys(t.dtype for t in tensors):
+        picked = [i for i, t in enumerate(tensors) if t.dtype == dtype]
+        packed = collective(torch.cat([tensors[i].flatten(1) for i in picked], dim=1))
+        widths = [tensors[i][0].numel() for i in picked]
+        for i, part in zip(picked, packed.split(widths, dim=1)):
+            outputs[i] = part.contiguous().view(-1, *tensors[i].shape[1:])
+    return outputs
+
+
 class DeepseekV4Model(nn.Module, EagleModelMixin):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
@@ -1057,11 +1076,15 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             # On SM80 embed_input_ids sums the vocabulary shards with the
             # two-shot kernel too (and so does the DSpark draft model, which
             # shares this module).
+            # Token-parallel layers take their rows of the sum: the forward
+            # reduce-scatters the shards' partial embeddings itself.
             self.embed_tokens = VocabParallelEmbedding(
                 config.vocab_size,
                 config.hidden_size,
                 quant_config=quant_config,
-                reduce_results=not ampere_all_reduce,
+                reduce_results=not (
+                    ampere_all_reduce or _token_parallel_end(vllm_config)
+                ),
                 prefix=f"{prefix}.embed_tokens",
             )
         else:
@@ -1349,11 +1372,16 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             else None
         )
         streams: torch.Tensor | None = None
+        # Whether hidden_states already holds only this rank's token rows.
+        embedded_rows = False
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
             elif embedding is not None and embedding.accepts(input_ids):
                 hidden_states, streams = embedding(input_ids)
+            elif self.token_parallel_end:
+                hidden_states = sp_reduce_scatter(self.embed_tokens(input_ids))
+                embedded_rows = True
             else:
                 hidden_states = self.embed_input_ids(input_ids)
         else:
@@ -1455,7 +1483,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 streams=streams,
             )
 
-        if self.token_parallel_end:
+        if self.token_parallel_end and not embedded_rows:
             # The experts take every row, so input_ids stay whole.
             hidden_states = sp_shard(hidden_states)
 
@@ -1489,9 +1517,9 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         if self.token_parallel_end and not shard_write:
             # The bounded replay starts from every row.
             assert isinstance(hidden_states, torch.Tensor)
-            hidden_states, residual, post_mix, res_mix, pre_mix = (
-                sp_all_gather(t)[:full_num_tokens]
-                for t in (hidden_states, residual, post_mix, res_mix, pre_mix)
+            hidden_states, residual, post_mix, res_mix, pre_mix = _per_dtype(
+                (hidden_states, residual, post_mix, res_mix, pre_mix),
+                lambda t: sp_all_gather(t)[:full_num_tokens],
             )
         late_aux: list[torch.Tensor] = []
         if shard_write:
@@ -1692,16 +1720,18 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         pynccl = getattr(get_tp_group().device_communicator, "pynccl_comm", None)
         assert pynccl is not None
 
-        def gather_rows(t: torch.Tensor) -> torch.Tensor:
-            # Every row has one owner, so summing the ranks' rows gathers it
-            # exactly; one hand-off per tensor, like the gather of every row.
+        def owned_rows(t: torch.Tensor) -> torch.Tensor:
             picked = t.index_select(0, local)
-            picked = torch.where(owned.view(-1, *[1] * (t.dim() - 1)), picked, 0)
-            return dbo_comm_handoff(pynccl.all_reduce, picked)
+            return torch.where(owned.view(-1, *[1] * (t.dim() - 1)), picked, 0)
 
-        hidden, pre, post, res_m, resid = (
-            gather_rows(t)
-            for t in (hidden_states, pre_mix, post_mix, res_mix, residual)
+        # Every row has one owner, so summing the ranks' rows gathers them
+        # exactly. One hand-off per dtype, like the gather of every row.
+        hidden, resid, post, res_m, pre = _per_dtype(
+            tuple(
+                owned_rows(t)
+                for t in (hidden_states, residual, post_mix, res_mix, pre_mix)
+            ),
+            lambda t: dbo_comm_handoff(pynccl.all_reduce, t),
         )
         return replay.run_rows(
             [
