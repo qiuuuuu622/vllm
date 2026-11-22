@@ -989,6 +989,29 @@ def _use_flattening(vllm_config: VllmConfig) -> bool:
     )
 
 
+def padded_decode_seq_lens(
+    seq_lens: torch.Tensor,
+    decode_lens: torch.Tensor,
+    offsets: torch.Tensor,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """Per-token KV lengths of native spec decode in the `(B, max_decode_len)`
+    layout of `pack_seq_triton`, which left-aligns each request's tokens:
+    token `j` of a request with `L` KV tokens and `d` decode tokens attends to
+    `L - d + j + 1` of them, and the padding slots past `d` to none.
+
+    `offsets` is `arange(max_decode_len)`; writes into and returns `out`.
+    """
+    lens = decode_lens.unsqueeze(1)
+    # Clamp at 0: padding requests have seq_len == 0, which would otherwise
+    # make token 0 negative (next_n=2 gives 0-2+1+0 = -1). Downstream kernels
+    # read these as uint32, turning -1 into ~4e9.
+    out[:] = torch.where(
+        offsets < lens, (seq_lens.unsqueeze(1) - lens + 1 + offsets).clamp_(min=0), 0
+    )
+    return out
+
+
 class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
     # The indexer opts out of the shared reorder-threshold vote (see __init__),
     # so this is None; its own split uses self.decode_threshold.
@@ -1344,21 +1367,14 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             requires_padding = min_decode_len != max_decode_len
             if use_native and next_n > 1:
                 assert self.decode_seq_lens_buffer.dim() == 1
-                # (B, max_decode_len): token j attends to
-                # L - max_decode_len + j + 1 KV tokens.
-                seq_lens_buffer = self.decode_seq_lens_buffer[
-                    : num_decodes * max_decode_len
-                ].view(num_decodes, max_decode_len)
-                # Clamp at 0: padding requests have seq_len == 0, which would
-                # otherwise make token 0 negative (next_n=2 gives 0-2+1+0 = -1).
-                # Downstream kernels read these as uint32, turning -1 into ~4e9.
-                seq_lens_buffer[:] = (
-                    seq_lens.unsqueeze(1)
-                    - max_decode_len
-                    + 1
-                    + self.offsets_buffer[:max_decode_len]
-                ).clamp_(min=0)
-                seq_lens = seq_lens_buffer
+                seq_lens = padded_decode_seq_lens(
+                    seq_lens,
+                    decode_lens,
+                    self.offsets_buffer[:max_decode_len],
+                    self.decode_seq_lens_buffer[: num_decodes * max_decode_len].view(
+                        num_decodes, max_decode_len
+                    ),
+                )
             return seq_lens, block_table, decode_lens, num_decodes, requires_padding
 
     def _prepare_global_decode_seq_lens(

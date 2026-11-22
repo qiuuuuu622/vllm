@@ -21,6 +21,7 @@ from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerMetadata,
     DeepseekV32IndexerPrefillChunkMetadata,
     DeepseekV32IndexerPrefillMetadata,
+    padded_decode_seq_lens,
 )
 from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
 
@@ -569,6 +570,165 @@ def test_padded_decode_packs_weights_like_q(monkeypatch: pytest.MonkeyPatch) -> 
     torch.testing.assert_close(
         row_tokens[valid] / num_heads, padded_q[..., 0, 0][valid]
     )
+
+
+def test_padded_decode_seq_lens_follow_each_request() -> None:
+    """Each request's tokens sit left-aligned in the padded layout: token j of
+    a request with L KV tokens and d decode tokens attends to L - d + j + 1,
+    and the padding slots after d attend to none."""
+    seq_lens = torch.tensor([100, 50, 3], dtype=torch.int32)
+    decode_lens = torch.tensor([1, 6, 5], dtype=torch.int32)
+    out = torch.full((3, 6), -7, dtype=torch.int32)
+    padded_decode_seq_lens(
+        seq_lens, decode_lens, torch.arange(6, dtype=torch.int32), out
+    )
+    assert out.tolist() == [
+        [100, 0, 0, 0, 0, 0],
+        [45, 46, 47, 48, 49, 50],
+        # Shorter context than decode tokens clamps at 0 (padding requests).
+        [0, 0, 1, 2, 3, 0],
+    ]
+
+
+@pytest.mark.parametrize("candidate_write", [True, False])
+def test_padded_decode_writes_only_its_tokens_rows(
+    monkeypatch: pytest.MonkeyPatch, candidate_write: bool
+) -> None:
+    """The padded decode scores B * next_n rows, more than its tokens. Its
+    top-k and candidates must land on the decode tokens' rows only: the rows
+    after them belong to the step's prefill or to the next microbatch."""
+    decode_lens = torch.tensor([1, 3, 2], dtype=torch.int32)
+    num_decode_tokens, num_heads, head_dim, topk = int(decode_lens.sum()), 4, 8, 16
+    # One prefill row; the padded decode (3 x 3 rows) reaches past the step.
+    num_tokens = num_decode_tokens + 1
+    num_padded, num_candidates = 3 * 3, 5
+    metadata = make_indexer_metadata(
+        num_decodes=decode_lens.numel(),
+        num_decode_tokens=num_decode_tokens,
+        num_prefills=0,
+        num_prefill_tokens=0,
+        slot_mapping=torch.zeros(num_decode_tokens, dtype=torch.long),
+    )
+    metadata.decode = DeepSeekV32IndexerDecodeMetadata(
+        block_table=torch.zeros(decode_lens.numel(), 1, dtype=torch.int32),
+        seq_lens=torch.full((decode_lens.numel(), 3), 64, dtype=torch.int32),
+        decode_lens=decode_lens,
+        requires_padding=True,
+        schedule_metadata=torch.empty(0, dtype=torch.int32),
+    )
+    monkeypatch.setattr(
+        sparse_indexer,
+        "get_forward_context",
+        lambda: SimpleNamespace(
+            attn_metadata={INDEXER_LAYER: metadata},
+            cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE,
+        ),
+    )
+    monkeypatch.setattr(
+        sparse_indexer.current_platform, "fp8_dtype", lambda: torch.float16
+    )
+    monkeypatch.setattr(
+        sparse_indexer.current_platform,
+        "is_device_capability_family",
+        lambda *_: False,
+    )
+    monkeypatch.setattr(sparse_indexer.current_platform, "is_xpu", lambda: False)
+    monkeypatch.setattr(
+        sparse_indexer, "kv_cache_as_quant_view", lambda kv_cache, *_: kv_cache
+    )
+    monkeypatch.setattr(
+        sparse_indexer,
+        "mqa_logits_mx_inputs",
+        lambda q, q_scale, weights, logits_dtype: (q_scale, weights),
+    )
+    monkeypatch.setattr(sparse_indexer, "pack_seq_triton", _pack_reference)
+    monkeypatch.setattr(
+        sparse_indexer,
+        "fp8_fp4_paged_mqa_logits",
+        lambda *args, **kwargs: torch.zeros(num_padded, 64),
+    )
+    monkeypatch.setattr(sparse_indexer, "as_fp32_logits", lambda logits, _: logits)
+
+    def mark_rows(rows: torch.Tensor) -> None:
+        # Padded row r of the [B, next_n] layout gets r + 1000.
+        rows.copy_(1000 + torch.arange(rows.shape[0]).unsqueeze(1).expand_as(rows))
+
+    consumed: dict[str, torch.Tensor] = {}
+
+    def select(logits, _, vis, width, block_size, candidates, *args, **kwargs):
+        mark_rows(candidates)
+
+    def mask(logits, _, vis, candidates, *args, **kwargs):
+        consumed["candidates"] = candidates.clone()
+
+    monkeypatch.setattr(sparse_indexer, "_select_candidate_blocks", select)
+    monkeypatch.setattr(sparse_indexer, "_apply_candidate_mask", mask)
+
+    class FakeTopk:
+        def takes_bf16_logits(self, *args) -> bool:
+            return True
+
+        def __call__(self, logits, seq_lens, next_n, topk_indices, *args) -> None:
+            mark_rows(topk_indices)
+
+    monkeypatch.setattr(sparse_indexer, "get_indexer_topk", lambda _: FakeTopk())
+
+    # The step's rows (decode, then prefill), then the next microbatch's.
+    topk_buffer = torch.full((num_tokens + 4, topk), -5, dtype=torch.int32)
+    candidates = torch.full((num_tokens + 4, num_candidates), -9, dtype=torch.int32)
+    # A consumer layer reads the candidates its source layer wrote per token.
+    candidates[:num_decode_tokens] = torch.arange(num_decode_tokens).unsqueeze(1)
+    sparse_indexer.sparse_attn_indexer(
+        torch.empty(num_tokens, 1),
+        INDEXER_LAYER,
+        torch.empty(1),
+        torch.zeros(num_tokens, num_heads, head_dim),
+        None,
+        None,
+        torch.zeros(num_tokens, num_heads),
+        128,
+        "ue8m0",
+        topk,
+        head_dim,
+        4096,
+        4096,
+        topk_buffer,
+        True,
+        False,
+        False,
+        "",
+        candidate_blocks=candidates,
+        candidate_block_size=64,
+        candidate_write=candidate_write,
+    )
+
+    # Token rows in the padded layout: request 0 row 0, request 1 rows 3-5,
+    # request 2 rows 6-7.
+    padded_rows = torch.tensor([0, 3, 4, 5, 6, 7])
+    expected = (1000 + padded_rows).unsqueeze(1)
+    assert torch.equal(topk_buffer[:num_decode_tokens], expected.expand(-1, topk))
+    # The step's own rows are cleared first; the next microbatch's stay.
+    assert torch.all(topk_buffer[num_decode_tokens:num_tokens] == -1)
+    assert torch.all(topk_buffer[num_tokens:] == -5)
+    assert torch.all(candidates[num_decode_tokens:] == -9)
+    if candidate_write:
+        assert torch.equal(
+            candidates[:num_decode_tokens], expected.expand(-1, num_candidates)
+        )
+    else:
+        # The consumer sees each token's candidates on its padded row and
+        # zeros on the padding rows.
+        packed = torch.zeros(num_padded, num_candidates, dtype=torch.int32)
+        packed[padded_rows] = torch.arange(num_decode_tokens, dtype=torch.int32)[
+            :, None
+        ].expand(-1, num_candidates)
+        assert torch.equal(consumed["candidates"], packed)
+        assert torch.equal(
+            candidates[:num_decode_tokens],
+            torch.arange(num_decode_tokens, dtype=torch.int32)[:, None].expand(
+                -1, num_candidates
+            ),
+        )
 
 
 @pytest.mark.parametrize("fp8_query", [False, True])
