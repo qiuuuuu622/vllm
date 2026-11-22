@@ -1241,23 +1241,43 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         slot_mapping = swa_metadata.slot_mapping
         if self.use_pcp:
             assert self.cp_group is not None
-            cache_kv = self.cp_group.all_gather(kv.contiguous(), dim=0)
-            assert swa_metadata.cache_slot_mapping is not None
-            assert swa_metadata.cache_positions is not None
-            torch.ops._C.fused_deepseek_v4_kv_rope_insert(
-                cache_kv,
-                swa_kv_cache,
-                swa_metadata.cache_slot_mapping,
-                swa_metadata.cache_positions,
-                cos_sin_cache,
-                swa_metadata.block_size,
+            kv_scale = (
                 self._flashinfer_fp8_kv_scale
                 if cache_dtype == torch.float8_e4m3fn
-                else None,
-                self.kv_mxfp8,
+                else None
             )
-            # The fused op now only prepares the rank-local queries.
-            slot_mapping = slot_mapping[:0]
+            window_rows = swa_metadata.token_parallel_rows
+            if window_rows is not None:
+                # Token parallel: the other ranks' rows that this rank's
+                # windows (and the requests' next windows) read; the local
+                # rows go in with the queries below.
+                export_rows, import_slots, import_positions = window_rows
+                torch.ops._C.fused_deepseek_v4_kv_rope_insert(
+                    self.cp_group.all_gather(kv.index_select(0, export_rows), dim=0),
+                    swa_kv_cache,
+                    import_slots,
+                    import_positions,
+                    cos_sin_cache,
+                    swa_metadata.block_size,
+                    kv_scale,
+                    self.kv_mxfp8,
+                )
+            else:
+                cache_kv = self.cp_group.all_gather(kv.contiguous(), dim=0)
+                assert swa_metadata.cache_slot_mapping is not None
+                assert swa_metadata.cache_positions is not None
+                torch.ops._C.fused_deepseek_v4_kv_rope_insert(
+                    cache_kv,
+                    swa_kv_cache,
+                    swa_metadata.cache_slot_mapping,
+                    swa_metadata.cache_positions,
+                    cos_sin_cache,
+                    swa_metadata.block_size,
+                    kv_scale,
+                    self.kv_mxfp8,
+                )
+                # The fused op now only prepares the rank-local queries.
+                slot_mapping = slot_mapping[:0]
 
         # kv is unchanged; attention reads kv solely via swa_kv_cache.
         if cache_dtype == torch.uint8:

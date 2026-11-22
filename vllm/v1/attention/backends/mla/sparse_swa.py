@@ -226,6 +226,9 @@ class DeepseekSparseSWAMetadata:
     # PCP cache writes use the gathered slots; queries use rank-local slots.
     cache_slot_mapping: torch.Tensor | None = None
     cache_positions: torch.Tensor | None = None
+    # Token parallel: the rank-local rows other ranks' windows read, and the
+    # slots and positions of the rows the ranks send (this rank's own padded).
+    token_parallel_rows: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
 
     # Number of decode/prefill requests/tokens (batch is reordered: decodes first)
     num_decodes: int = 0
