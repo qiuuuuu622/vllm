@@ -17,6 +17,7 @@ from vllm.model_executor.layers.attention.mla_attention import (
 from vllm.models.deepseek_v32 import attention as deepseek_v32_attention
 from vllm.models.deepseek_v32.attention import DeepseekV32Attention
 from vllm.v1.attention.backends.mla.indexer import (
+    DeepSeekV32IndexerDecodeMetadata,
     DeepseekV32IndexerMetadata,
     DeepseekV32IndexerPrefillChunkMetadata,
     DeepseekV32IndexerPrefillMetadata,
@@ -455,6 +456,119 @@ def test_skipped_k_cache_insert_accepts_no_k(
 
     assert result is topk_indices
     assert torch.all(topk_indices == -1)
+
+
+def _pack_reference(x, lengths, pad_value=float("-inf")):
+    out = x.new_full((lengths.numel(), int(lengths.max()), *x.shape[1:]), pad_value)
+    start = 0
+    for row, length in enumerate(lengths.tolist()):
+        out[row, :length] = x[start : start + length]
+        start += length
+    return out
+
+
+def test_padded_decode_packs_weights_like_q(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A prefill chunk shorter than the decode threshold is counted as a
+    decode, so the decode rows are ragged and Q is packed to (B, next_n). The
+    paged logits kernel reads weights by the same padded row, so the weights
+    must be packed with Q rather than sliced to B * next_n real tokens."""
+    decode_lens = torch.tensor([1, 3, 2], dtype=torch.int32)
+    num_decode_tokens, num_heads, head_dim = int(decode_lens.sum()), 4, 8
+    # The step is padded past the decode tokens (e.g. to a CUDA graph size).
+    num_tokens = num_decode_tokens + 3
+    # Token t has Q filled with t and weights t * num_heads + head.
+    q = torch.arange(num_tokens, dtype=torch.float32)
+    q = q.view(-1, 1, 1).expand(-1, num_heads, head_dim).contiguous()
+    weights = torch.arange(num_tokens * num_heads, dtype=torch.float32)
+    weights = weights.view(num_tokens, num_heads)
+    metadata = make_indexer_metadata(
+        num_decodes=decode_lens.numel(),
+        num_decode_tokens=num_decode_tokens,
+        num_prefills=0,
+        num_prefill_tokens=0,
+        slot_mapping=torch.zeros(num_decode_tokens, dtype=torch.long),
+    )
+    metadata.decode = DeepSeekV32IndexerDecodeMetadata(
+        block_table=torch.zeros(decode_lens.numel(), 1, dtype=torch.int32),
+        seq_lens=torch.full((decode_lens.numel(), 3), 64, dtype=torch.int32),
+        decode_lens=decode_lens,
+        requires_padding=True,
+        schedule_metadata=torch.empty(0, dtype=torch.int32),
+    )
+    monkeypatch.setattr(
+        sparse_indexer,
+        "get_forward_context",
+        lambda: SimpleNamespace(
+            attn_metadata={INDEXER_LAYER: metadata},
+            cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE,
+        ),
+    )
+    monkeypatch.setattr(
+        sparse_indexer.current_platform, "fp8_dtype", lambda: torch.float16
+    )
+    monkeypatch.setattr(
+        sparse_indexer.current_platform,
+        "is_device_capability_family",
+        lambda *_: False,
+    )
+    monkeypatch.setattr(sparse_indexer.current_platform, "is_xpu", lambda: False)
+    monkeypatch.setattr(
+        sparse_indexer, "kv_cache_as_quant_view", lambda kv_cache, *_: kv_cache
+    )
+    monkeypatch.setattr(
+        sparse_indexer,
+        "mqa_logits_mx_inputs",
+        lambda q, q_scale, weights, logits_dtype: (q_scale, weights),
+    )
+    monkeypatch.setattr(sparse_indexer, "pack_seq_triton", _pack_reference)
+
+    class LogitsReached(Exception):
+        pass
+
+    observed: dict[str, torch.Tensor] = {}
+
+    def record_logits_inputs(q_and_scale, kv_cache, weights, *args, **kwargs):
+        observed.update(q=q_and_scale[0], weights=weights)
+        raise LogitsReached
+
+    monkeypatch.setattr(
+        sparse_indexer, "fp8_fp4_paged_mqa_logits", record_logits_inputs
+    )
+
+    with pytest.raises(LogitsReached):
+        sparse_indexer.sparse_attn_indexer(
+            torch.empty(num_tokens, 1),
+            INDEXER_LAYER,
+            torch.empty(1),
+            q,
+            None,
+            None,
+            weights,
+            128,
+            "ue8m0",
+            2048,
+            head_dim,
+            4096,
+            4096,
+            torch.empty(num_tokens, 2048, dtype=torch.int32),
+            True,
+            False,
+            False,
+            "",
+        )
+
+    padded_q, padded_weights = observed["q"], observed["weights"]
+    batch_size, next_n = padded_q.shape[:2]
+    assert padded_weights.shape == (batch_size * next_n, num_heads)
+    torch.testing.assert_close(
+        padded_weights.view(batch_size, next_n, num_heads),
+        _pack_reference(weights[:num_decode_tokens], decode_lens, pad_value=0),
+    )
+    valid = torch.arange(next_n) < decode_lens.unsqueeze(1)
+    row_tokens = padded_weights.view(batch_size, next_n, num_heads)[..., 0]
+    torch.testing.assert_close(
+        row_tokens[valid] / num_heads, padded_q[..., 0, 0][valid]
+    )
 
 
 @pytest.mark.parametrize("fp8_query", [False, True])
