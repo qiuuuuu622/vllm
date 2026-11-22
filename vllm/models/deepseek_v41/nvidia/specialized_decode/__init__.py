@@ -175,8 +175,8 @@ def specialized_decode_config(vllm_config: VllmConfig) -> DecodeConfig | None:
 
 
 def records_decode_metadata(vllm_config: VllmConfig) -> bool:
-    """Whether SM80 or SM90 records the attention metadata builds of FULL
-    decode steps (`runtime/metadata_graphs.py`): with FULL decode CUDA
+    """Whether SM80, SM90 or SM12x records the attention metadata builds of
+    FULL decode steps (`runtime/metadata_graphs.py`): with FULL decode CUDA
     graphs, without micro-batching or context parallelism."""
     from .ampere import is_ampere
     from .hopper import is_hopper
@@ -184,7 +184,14 @@ def records_decode_metadata(vllm_config: VllmConfig) -> bool:
     parallel = vllm_config.parallel_config
     cudagraph_mode = vllm_config.compilation_config.cudagraph_mode
     return (
-        (is_ampere() or is_hopper())
+        (
+            is_ampere()
+            or is_hopper()
+            or (
+                current_platform.is_cuda()
+                and current_platform.is_device_capability_family(120)
+            )
+        )
         and cudagraph_mode is not None
         and cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
         and not parallel.use_ubatching

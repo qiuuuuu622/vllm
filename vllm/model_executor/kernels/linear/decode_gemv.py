@@ -46,13 +46,15 @@ class DecodeGemvPolicy:
 # RTX PRO 6000 against b12x MXFP8, graph replay, per call: wq_b 7.1 -> 3.3 us
 # at 6 rows and 8.6 -> 5.3 us at 24, a 576 x 5120 weight 5.2 -> 3.1 us at 6.
 # Larger weights keep b12x alone: it streams them near full bandwidth (a
-# 157 MB weight at 1.4 TB/s). The splits beat `default_config` on SM12x; past
-# their last bound b12x is faster (1792 x 5120: 10.9 vs 11.6 us at 24 rows).
+# 157 MB weight at 1.4 TB/s). The splits beat `default_config` on SM12x. From
+# DRAM, b12x edges out the GEMV on 1792 x 5120 at 24 rows (10.9 vs 11.6 us),
+# but DeepSeek-V4.1 decode prefetches the GEMV copy into L2 for every step up
+# to `max_rows`, where the GEMV wins (C4 decode step 13.84 -> 13.67 ms).
 SM12X_DECODE_GEMV = DecodeGemvPolicy(
     max_rows=24,
     max_weight_bytes=32 << 20,
     splits={
-        (1792, 5120): ((6, (2, 4, 8)), (12, (4, 4, 8))),
+        (1792, 5120): ((6, (2, 4, 8)), (12, (4, 4, 8)), (24, None)),
         (576, 5120): ((6, (2, 2, 10)), (12, (2, 4, 4)), (24, None)),
         (1024, 4096): ((6, (2, 8, 4)), (12, (2, 4, 8)), (24, None)),
     },

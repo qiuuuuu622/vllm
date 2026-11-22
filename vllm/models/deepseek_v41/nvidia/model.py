@@ -472,6 +472,16 @@ class DeepseekV4DecoderLayer(nn.Module):
                 ],
                 [self.ffn.gate, self.ffn.shared_experts],
             )
+        # The attention output's all-reduce runs in the second boundary instead
+        # of wo_b, after the MoE front's prefetch is launched, so that prefetch
+        # streams during the all-reduce rather than beside the boundary's mHC.
+        self.reduce_attn_in_boundary = (
+            self.weight_prefetch is not None
+            and self.attn.wo_b.reduce_results
+            and self.attn.wo_b.tp_size > 1
+        )
+        if self.reduce_attn_in_boundary:
+            self.attn.wo_b.reduce_results = False
 
         self.attn_norm = RMSNorm(self.hidden_size, self.rms_norm_eps)
         self.ffn_norm = RMSNorm(self.hidden_size, self.rms_norm_eps)
@@ -808,7 +818,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             norm_weight=self.ffn_norm.weight,
             norm_eps=self.ffn_norm.variance_epsilon,
             stream=mhc_stream,
-            reduce_results=self.fuse_mhc_all_reduce,
+            reduce_results=self.fuse_mhc_all_reduce or self.reduce_attn_in_boundary,
             boundary_weight=self.hc_ffn_boundary_weight,
         )
         if self.ffn.defers_finalize(x.shape[0]):
