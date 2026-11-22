@@ -605,6 +605,11 @@ def test_prefill_replays_only_the_prompt_tail(state):
         ({"long_prefill_token_threshold": 640}, None),
         ({"supports_multimodal_inputs": True}, None),
         ({"policy": "priority"}, None),
+        (
+            {"supports_multimodal_inputs": True, "cudagraph_mode": CUDAGraphMode.NONE},
+            2 * WINDOW,
+        ),
+        ({"policy": "priority", "cudagraph_mode": CUDAGraphMode.NONE}, 2 * WINDOW),
         ({"max_num_new_slots_for_drafting": 63}, None),  # taken per request
         ({"num_speculative_tokens": 64}, None),  # adaptive verification drops all
     ],

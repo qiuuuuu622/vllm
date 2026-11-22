@@ -205,17 +205,19 @@ def _skip_tail_min_remaining(vllm_config: VllmConfig, window: int) -> int | None
     none before them. A chunk whose window reaches back past them must miss every
     CUDA graph (only the replay batch's metadata hides those rows): the last chunk
     then holds over max_graph_tokens + window tokens, and a chunk cut short shares
-    its step with the smallest prefill cap. Encoder inputs can cut one anywhere and
-    priority preemption can return its step's budget. The second window covers the
-    few tokens MTP lookahead or max_model_len shave off a chunk."""
-    if (
+    its step with the smallest prefill cap. With graphs, encoder inputs can cut one
+    anywhere and priority preemption can return its step's budget; eager steps hide
+    those rows through the replay batch's metadata alone. The second window covers
+    the few tokens MTP lookahead or max_model_len shave off a chunk."""
+    compilation = vllm_config.compilation_config
+    graphs = compilation.cudagraph_mode != CUDAGraphMode.NONE
+    if graphs and (
         vllm_config.model_config.supports_multimodal_inputs
         or vllm_config.scheduler_config.policy == "priority"
     ):
         return None
-    compilation = vllm_config.compilation_config
     max_graph_tokens = 0
-    if compilation.cudagraph_mode != CUDAGraphMode.NONE:
+    if graphs:
         max_graph_tokens = compilation.max_cudagraph_capture_size or 0
     scheduler = vllm_config.scheduler_config
     spec = vllm_config.speculative_config
