@@ -4,7 +4,7 @@
 
 import functools
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import ExitStack
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
@@ -75,6 +75,7 @@ def recurrent_split_point(
     num_computed_tokens: np.ndarray,
     splittable: np.ndarray,
     alignment: int | None,
+    spans: Sequence[Sequence[tuple[int, int]]] | None = None,
 ) -> int | None:
     """Token index where a single DP rank splits a batch with recurrent layers.
 
@@ -84,6 +85,9 @@ def recurrent_split_point(
     mode): the later microbatch continues that request from the state the
     earlier one stores at that position, as a chunked prefill continues across
     steps. `splittable` marks the requests that may be divided this way.
+    `spans[i]` holds request i's bidirectional ranges (inclusive positions,
+    e.g. image tokens): a split never separates two positions of one range,
+    since the earlier microbatch would attend to KV the later one writes.
     """
     split = request_boundary_split(num_scheduled_tokens)
     if split is not None or alignment is None:
@@ -101,6 +105,9 @@ def recurrent_split_point(
     # prompt's prefix-cache checkpoint.
     last = (computed + int(num_scheduled_tokens[req])) // alignment * alignment
     positions = np.arange(first, last, alignment)
+    if spans is not None:
+        for lo, hi in spans[req]:
+            positions = positions[(positions <= lo) | (positions > hi)]
     if positions.size == 0:
         return None
     candidates = positions - computed + start
