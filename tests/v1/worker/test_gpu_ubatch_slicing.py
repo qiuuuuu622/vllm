@@ -1027,6 +1027,41 @@ def test_recurrent_split_divides_a_lone_prefill_on_a_block_boundary():
     )
 
 
+def test_recurrent_split_point_keeps_bidirectional_spans_whole():
+    """A single-request split never lands inside an image span: the earlier
+    microbatch's image tokens would read SWA KV the later one writes."""
+    prefill = np.array([True])
+    # The midpoint (8000) falls inside the span: the split moves to the nearer
+    # of the span's start (the later microbatch takes the whole span) and the
+    # position past its end (the earlier one does).
+    assert (
+        recurrent_split_point(
+            np.array([16000]), np.array([0]), prefill, 1, spans=[[(7000, 8500)]]
+        )
+        == 8501
+    )
+    assert (
+        recurrent_split_point(
+            np.array([16000]), np.array([0]), prefill, 1, spans=[[(7600, 9900)]]
+        )
+        == 7600
+    )
+    # A span covering every allowed position leaves the step unsplit.
+    assert (
+        recurrent_split_point(
+            np.array([16000]), np.array([0]), prefill, 1, spans=[[(0, 15999)]]
+        )
+        is None
+    )
+    # Positions are absolute: a chunk after 4000 computed tokens.
+    assert (
+        recurrent_split_point(
+            np.array([16000]), np.array([4000]), prefill, 1, spans=[[(11000, 13000)]]
+        )
+        == 7000
+    )
+
+
 def test_microbatch_continuing_a_request_counts_its_computed_tokens():
     input_batch = _make_input_batch([16], [16], _make_buffers())
     buffers = _make_ubatch_buffers()

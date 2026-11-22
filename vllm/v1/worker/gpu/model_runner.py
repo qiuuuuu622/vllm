@@ -1966,11 +1966,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     and current_platform.is_device_capability_family(120)
                 )
                 alignment = 1 if split_single_request else None
+            mm_ranges = getattr(self.model_state, "mm_prefix_ranges", None)
             split_point = recurrent_split_point(
                 batch_req_state.num_scheduled_tokens,
                 batch_req_state.num_computed_prefill_tokens_np,
                 splittable,
                 alignment,
+                spans=None
+                if mm_ranges is None
+                else [mm_ranges.get(req_id, ()) for req_id in batch_req_state.req_ids],
             )
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
