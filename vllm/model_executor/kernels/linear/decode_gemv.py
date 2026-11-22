@@ -5,8 +5,7 @@
 A layer whose FP8 weight the GEMV takes (MXFP8 with block-uniform scales,
 or 128 x 128 block-FP8) keeps a GEMV-packed copy of it (`N x K` bytes, taken
 from the KV cache) and runs decode steps of a few rows on the GEMV, larger
-steps on its own kernel; a grouped layer (`[T, G, K] -> [T, G, N]`) keeps
-one copy per group. The choice depends on the row
+steps on its own kernel. The choice depends on the row
 count, so it is made at run time in a custom op, which compiled graphs keep
 whole.
 """
@@ -71,16 +70,13 @@ SM12X_BLOCK_FP8_DECODE_GEMV = DecodeGemvPolicy(max_rows=24, max_weight_bytes=32 
 
 @dataclass
 class _DecodeGemv:
-    """A layer's packed copies (one per group, stacked), their own ticket
-    counters (projections of one layer can run on several streams at once)
-    and its policy."""
+    """A layer's packed copy, its own ticket counters (projections of one
+    layer can run on several streams at once) and its policy."""
 
     blocks: torch.Tensor
     # The int32 factors of 32 x 32 blocks or the FP32 scales of 128 x 128.
     scales: torch.Tensor
     counters: torch.Tensor
-    # Whether the layer is grouped: `x [T, G, K]`, output `[T, G, N]`.
-    grouped: bool
     policy: DecodeGemvPolicy
     fallback: Fallback
     layer: weakref.ref[torch.nn.Module]
@@ -91,7 +87,7 @@ class _DecodeGemv:
     def out_features(self) -> int:
         from .cute_dsl.fp8_gemv import TILE_ROWS
 
-        return self.blocks.shape[1] * TILE_ROWS
+        return self.blocks.shape[0] * TILE_ROWS
 
     def split(self, x: torch.Tensor) -> tuple[bool, Split]:
         """Whether the GEMV takes the step `x`, and its split."""
@@ -115,31 +111,17 @@ class _DecodeGemv:
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         from .cute_dsl.fp8_gemv import GemvConfig, fp8_gemv
 
-        groups = self.blocks.shape[0]
-        takes, split = self.split(x[:, 0] if self.grouped else x)
-        if takes and (not self.grouped or x.stride(1) % 8 == 0):
+        takes, split = self.split(x)
+        if takes:
             config = None if split is None else GemvConfig(*split)
-            if not self.grouped:
-                return fp8_gemv(
-                    x,
-                    self.blocks[0],
-                    self.scales[0],
-                    config=config,
-                    counters=self.counters[0],
-                    pdl=True,
-                )
-            out = x.new_empty((x.shape[0], groups, self.out_features))
-            for g in range(groups):
-                fp8_gemv(
-                    x[:, g],
-                    self.blocks[g],
-                    self.scales[g],
-                    out=out[:, g],
-                    config=config,
-                    counters=self.counters[g],
-                    pdl=True,
-                )
-            return out
+            return fp8_gemv(
+                x,
+                self.blocks,
+                self.scales,
+                config=config,
+                counters=self.counters,
+                pdl=True,
+            )
         layer = self.layer()
         assert layer is not None
         return self.fallback(layer, x, None)
@@ -186,43 +168,24 @@ def pack_block_fp8_weight(
     return pack_codes(weight), scales.clone(memory_format=torch.contiguous_format)
 
 
-def _pack_groups(
-    weight: torch.Tensor, scales: torch.Tensor, groups: int
-) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """The GEMV's copies of a weight whose rows hold `groups` stacked `[N, K]`
-    weights (and so do the scales' rows), stacked; None if any is declined."""
-    pack = pack_block_fp8_weight if scales.dtype == torch.float32 else pack_mxfp8_weight
-    if weight.shape[0] % groups or scales.shape[0] % groups:
-        return None
-    n, s = weight.shape[0] // groups, scales.shape[0] // groups
-    packed = []
-    for g in range(groups):
-        copy = pack(weight[g * n : (g + 1) * n], scales[g * s : (g + 1) * s])
-        if copy is None:
-            return None
-        packed.append(copy)
-    return torch.stack([p[0] for p in packed]), torch.stack([p[1] for p in packed])
-
-
 def attach_decode_gemv(
     layer: torch.nn.Module,
     weight: torch.Tensor,
     scales: torch.Tensor,
     policy: DecodeGemvPolicy,
     fallback: Fallback,
-    groups: int | None = None,
 ) -> None:
     """Give `layer` the GEMV for its FP8 weight, if the GEMV takes it: UE8M0
     `scales` `[N, K / 32]` for MXFP8, FP32 `[N / 128, K / 128]` for
-    block-FP8; with `groups`, the rows of both hold that many stacked groups
-    of a grouped layer. Call at load, before the layer's kernel converts or
-    drops the weight. A reload writes the new weights into the first copy,
-    which captured CUDA graphs read by its address."""
+    block-FP8. Call at load, before the layer's kernel converts or drops the
+    weight. A reload writes the new weights into the first copy, which
+    captured CUDA graphs read by its address."""
     if not weight.is_cuda:
         return
+    pack = pack_block_fp8_weight if scales.dtype == torch.float32 else pack_mxfp8_weight
     packed = None
     if policy.max_weight_bytes is None or weight.nbytes <= policy.max_weight_bytes:
-        packed = _pack_groups(weight, scales, groups or 1)
+        packed = pack(weight, scales)
     gemv: _DecodeGemv | None = getattr(layer, "decode_gemv", None)
     if gemv is not None:
         if packed is None:
@@ -231,14 +194,11 @@ def attach_decode_gemv(
         gemv.scales.copy_(packed[1])
     elif packed is not None:
         blocks, block_scales = packed
-        counters = torch.zeros(
-            blocks.shape[:2], dtype=torch.int32, device=blocks.device
-        )
+        counters = torch.zeros(blocks.shape[0], dtype=torch.int32, device=blocks.device)
         gemv = _DecodeGemv(
             blocks,
             block_scales,
             counters,
-            groups is not None,
             policy,
             fallback,
             weakref.ref(layer),
@@ -254,8 +214,6 @@ def apply_decode_gemv(layer: torch.nn.Module, x: torch.Tensor) -> torch.Tensor |
     gemv: _DecodeGemv | None = getattr(layer, "decode_gemv", None)
     if gemv is None:
         return None
-    if gemv.grouped:
-        return _decode_gemv_linear(x, gemv.index)
     out = _decode_gemv_linear(x.reshape(-1, x.shape[-1]), gemv.index)
     return out.view(*x.shape[:-1], out.shape[-1])
 
@@ -271,7 +229,7 @@ def _decode_gemv_linear_impl(x: torch.Tensor, index: int) -> torch.Tensor:
 
 
 def _decode_gemv_linear_fake(x: torch.Tensor, index: int) -> torch.Tensor:
-    return x.new_empty((*x.shape[:-1], _gemv(index).out_features))
+    return x.new_empty((x.shape[0], _gemv(index).out_features))
 
 
 direct_register_custom_op(

@@ -1101,10 +1101,13 @@ def init_mxfp8_linear_kernel(
     platform = current_platform._enum
     possible: list[type[Mxfp8LinearKernel]]
     if bmm_batch_size is not None:
+        # Before --linear-backend filtering: a b12x request must not leave a
+        # multi-group layer without the emulation kernel.
+        b12x_bmm = [B12xMxfp8BmmLinearKernel] if bmm_batch_size == 1 else []
         possible = (
             [
                 DeepGemmMxfp8BmmLinearKernel,
-                B12xMxfp8BmmLinearKernel,
+                *b12x_bmm,
                 EmulationMxfp8LinearKernel,
             ]
             if current_platform.is_cuda()
