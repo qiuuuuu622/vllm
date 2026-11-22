@@ -9,6 +9,7 @@ import torch
 import vllm.envs as envs
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import get_dcp_group, get_pcp_group
+from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.attention.dsa.fused_mqa_topk import (
     FUSED_MQA_TOPK_MAX_KEYS,
@@ -1036,7 +1037,8 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         self.dcp_rank = get_dcp_group().rank_in_group if self.dcp_world_size > 1 else 0
         self.pcp_world_size = parallel_config.prefill_context_parallel_size
         self.use_pcp = self.pcp_world_size > 1
-        self.pcp_rank = get_pcp_group().rank_in_group if self.use_pcp else 0
+        self.cp_group = get_pcp_group() if self.use_pcp else None
+        self.pcp_rank = self.cp_group.rank_in_group if self.cp_group else 0
         self.cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
         # Whether a main MLA layer reads these indexers' top-k token-sharded.
         layers = self.vllm_config.compilation_config.static_forward_context
@@ -1223,6 +1225,14 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             )
         # DCP not supported yet
         self.supports_draft_decode_metadata_update = self.dcp_world_size == 1
+
+    def set_token_parallel_group(self, group: GroupCoordinator) -> None:
+        """Build metadata for this rank's token shard, with cache writes for
+        every row: the batch's slot mapping holds the shards in rank order."""
+        self.pcp_world_size = group.world_size
+        self.use_pcp = True
+        self.cp_group = group
+        self.pcp_rank = group.rank_in_group
 
     def _dcp_localize_decode_seq_lens(
         self,
@@ -1569,7 +1579,8 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 cp_interleave=self.cp_kv_cache_interleave_size,
             )
             if self.pcp_world_size > 1:
-                compressed_slot_mapping = get_pcp_group().all_gather(
+                assert self.cp_group is not None
+                compressed_slot_mapping = self.cp_group.all_gather(
                     self.compressed_slot_mapping_buffer[:padded_num_tokens],
                     dim=0,
                 )

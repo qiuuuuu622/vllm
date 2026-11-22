@@ -657,7 +657,8 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         swa_only: bool,
     ) -> None:
         num_decode_tokens = swa_metadata.num_decode_tokens
-        if swa_metadata.num_prefills > 0:
+        # Trimming and token sharding can leave requests with no local tokens.
+        if swa_metadata.num_prefill_tokens > 0:
             self._forward_prefill(
                 q=q[num_decode_tokens:],
                 compressed_k_cache=self_kv_cache,
@@ -666,7 +667,7 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                 attn_metadata=flashmla_metadata,
                 swa_metadata=swa_metadata,
             )
-        if swa_metadata.num_decodes > 0:
+        if num_decode_tokens > 0:
             self._forward_decode(
                 q=q[:num_decode_tokens],
                 kv_cache=self_kv_cache,
@@ -720,6 +721,18 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             attn_metadata.get(self.swa_cache_layer.prefix),
         )
         assert swa_metadata is not None
+
+        if self.use_pcp:
+            # The token shard is padded to the group's shape; attend its real
+            # tokens only.
+            num_tokens = (
+                swa_metadata.num_decode_tokens + swa_metadata.num_prefill_tokens
+            )
+            output[num_tokens:].zero_()
+            if num_tokens == 0:
+                return
+            q = q[:num_tokens]
+            output = output[:num_tokens]
 
         swa_only = self.compress_ratio == 0
         # SWA-only layers have no compressed KV cache; consumers read the kv
@@ -905,6 +918,8 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             query_end = (
                 query_start_loc_cpu[num_decodes + chunk_end] - prefill_token_base
             )
+            if query_end == query_start:
+                continue
 
             extra_sparse_indices_chunk = (
                 extra_sparse_indices[query_start:query_end]

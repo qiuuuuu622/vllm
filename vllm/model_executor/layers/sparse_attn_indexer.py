@@ -26,6 +26,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
+from vllm.distributed.parallel_state import GroupCoordinator, get_group_by_name
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp
@@ -689,12 +690,18 @@ def sparse_attn_indexer(
     topk_backend: str = "auto",
     logits_dtype: torch.dtype = torch.float32,
     dcp_direct_topk_max_rows: int = 0,
+    cp_group_name: str | None = None,
 ) -> torch.Tensor:
     # careful! this will be None in dummy run
     forward_context = get_forward_context()
     attn_metadata = forward_context.attn_metadata
     fp8_dtype = current_platform.fp8_dtype()
     k_cache_prefix = _resolve_layer_name(k_cache_prefix)
+    cp_group = (
+        get_group_by_name(cp_group_name)
+        if cp_group_name
+        else (get_pcp_group() if use_pcp else None)
+    )
 
     if candidate_blocks is not None:
         # Candidate blocks are request-local; the DCP-sharded logits layout
@@ -842,7 +849,8 @@ def sparse_attn_indexer(
     if k is not None:
         # MTP draft decodes are replicated and use an unexpanded slot mapping.
         if use_pcp and num_tokens > k.shape[0]:
-            num_tokens //= get_pcp_group().world_size
+            assert cp_group is not None
+            num_tokens //= cp_group.world_size
         k = k[:num_tokens]
 
     if not skip_k_cache_insert:
@@ -853,6 +861,7 @@ def sparse_attn_indexer(
             num_decode_tokens,
             use_pcp,
             pcp_shard_decode_requests=pcp_shard_decode_requests,
+            group=cp_group,
         )
         # scale_fmt can be None, but the function expects str
         assert scale_fmt is not None
@@ -1455,6 +1464,7 @@ def sparse_attn_indexer_fake(
     topk_backend: str = "auto",
     logits_dtype: torch.dtype = torch.float32,
     dcp_direct_topk_max_rows: int = 0,
+    cp_group_name: str | None = None,
 ) -> torch.Tensor:
     return topk_indices_buffer
 
@@ -1541,6 +1551,7 @@ class SparseAttnIndexer(CustomOp):
         self.dcp_rank = get_dcp_group().rank_in_group if self.dcp_world_size > 1 else 0
         self.use_pcp = parallel_config.prefill_context_parallel_size > 1
         self.pcp_shard_decode_requests = parallel_config.pcp_shard_decode_requests
+        self.cp_group_name: str | None = None
         self.dcp_direct_topk_max_rows = 0
         if (
             self.dcp_world_size > 1
@@ -1610,6 +1621,12 @@ class SparseAttnIndexer(CustomOp):
                 "CUDA, ROCm, XPU and CPU platforms."
             )
 
+    def set_token_parallel_group(self, group: GroupCoordinator) -> None:
+        """Index this rank's token shard against keys gathered over `group`."""
+        self.use_pcp = True
+        self.pcp_shard_decode_requests = True
+        self.cp_group_name = group.unique_name
+
     def forward_cuda(
         self,
         hidden_states: torch.Tensor,
@@ -1658,6 +1675,7 @@ class SparseAttnIndexer(CustomOp):
                 topk_backend=self.topk_backend,
                 logits_dtype=self.logits_dtype,
                 dcp_direct_topk_max_rows=self.dcp_direct_topk_max_rows,
+                cp_group_name=self.cp_group_name,
             )
 
     def forward_xpu(

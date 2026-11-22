@@ -3,6 +3,7 @@
 import torch
 
 from vllm.distributed.parallel_state import (
+    GroupCoordinator,
     get_pcp_group,
     get_tp_group,
 )
@@ -13,6 +14,7 @@ def _gather_prefill_cache_inputs(
     slot_mapping: torch.Tensor,
     num_decode_tokens: int,
     shard_decode_requests: bool = False,
+    group: GroupCoordinator | None = None,
 ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
     """Gather PCP cache inputs while preserving replicated KV-cache state.
 
@@ -32,7 +34,7 @@ def _gather_prefill_cache_inputs(
             slot_mapping[:num_decode_tokens],
         )
 
-    pcp_group = get_pcp_group()
+    pcp_group = group if group is not None else get_pcp_group()
     pcp_size = pcp_group.world_size
     gathered_slot_mapping = slot_mapping[: pcp_size * local_num_tokens]
     if shard_decode_requests:
@@ -94,11 +96,12 @@ def maybe_gather_indexer_k(
     num_decode_tokens: int,
     use_pcp: bool,
     pcp_shard_decode_requests: bool = False,
+    group: GroupCoordinator | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if not use_pcp:
         return k, slot_mapping
     (cache_k,), cache_slot_mapping = _gather_prefill_cache_inputs(
-        (k,), slot_mapping, num_decode_tokens, pcp_shard_decode_requests
+        (k,), slot_mapping, num_decode_tokens, pcp_shard_decode_requests, group
     )
     return cache_k, cache_slot_mapping
 

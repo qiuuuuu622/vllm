@@ -56,7 +56,14 @@ from vllm.config import (
     get_current_vllm_config,
 )
 from vllm.config.cache import CacheDType
-from vllm.distributed import get_pcp_group, get_tensor_model_parallel_world_size
+from vllm.distributed import (
+    get_pcp_group,
+    get_tensor_model_parallel_world_size,
+)
+from vllm.distributed.parallel_state import (
+    GroupCoordinator,
+    get_token_parallel_group,
+)
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
@@ -402,17 +409,20 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         topk_indices_buffer: torch.Tensor | None = None,
         aux_stream_list: list[torch.cuda.Stream] | None = None,
         candidate_block_buffer: torch.Tensor | None = None,
+        token_parallel: bool = False,
     ) -> None:
         super().__init__()
         config = vllm_config.model_config.hf_config
         quant_config = vllm_config.quant_config
         cache_config = vllm_config.cache_config
-        tp_size = get_tensor_model_parallel_world_size()
+        # A token-parallel layer runs every head on this rank's token shard.
+        tp_size = 1 if token_parallel else get_tensor_model_parallel_world_size()
         layer_id = extract_layer_index(prefix)
         self.layer_id = layer_id
 
         self.prefix = prefix  # Alias for compatibility with compressor
         self.use_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
+        self.cp_group = get_pcp_group() if self.use_pcp else None
         self.hidden_size = config.hidden_size
         self.n_heads = config.num_attention_heads
         assert self.n_heads % tp_size == 0
@@ -482,7 +492,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         self.padded_heads = self.get_padded_num_q_heads(self.n_local_heads)
         # Sink padded to the same head count, initialized to -inf (no sink
         # effect). Weight loading fills the first n_local_heads slots.
-        self.attn_sink = make_attention_sink(self.padded_heads, torch.float32)
+        self.attn_sink = make_attention_sink(
+            self.padded_heads, torch.float32, disable_tp=token_parallel
+        )
 
         self.fused_wqa_wkv = MergedColumnParallelLinear(
             self.hidden_size,
@@ -500,6 +512,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             quant_config=quant_config,
             return_bias=False,
             prefix=f"{prefix}.wq_b",
+            disable_tp=token_parallel,
         )
 
         self.kv_norm = RMSNorm(self.head_dim, self.eps)
@@ -511,6 +524,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             quant_config=quant_config,
             return_bias=False,
             prefix=f"{prefix}.wo_a",
+            disable_tp=token_parallel,
         )
         self.wo_a.is_bmm = True
         self.wo_a.bmm_batch_size = self.n_local_groups
@@ -524,6 +538,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             quant_config=quant_config,
             return_bias=False,
             prefix=f"{prefix}.wo_b",
+            disable_tp=token_parallel,
         )
         # Set by ``bind_gemm_rs`` when the decoder layer runs sequence
         # parallel and the fused GEMM + reduce-scatter kernel accepts wo_b.
@@ -793,6 +808,19 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
 
                 _COMBINE_TOPK_SWA_INDICES_KERNEL.register_warmup()
 
+        if token_parallel:
+            self.set_token_parallel_group(get_token_parallel_group())
+
+    def set_token_parallel_group(self, group: GroupCoordinator) -> None:
+        """Attend this rank's token shard; the KV, compressor rows and index
+        keys every rank caches are gathered over `group`."""
+        self.use_pcp = True
+        self.cp_group = group
+        if self.compressor is not None:
+            self.compressor.set_token_parallel_group(group)
+        if self.indexer is not None:
+            self.indexer.set_token_parallel_group(group)
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -823,9 +851,17 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         )
         return self._o_proj(attn_out, positions)
 
-    def forward_kv(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> None:
+    def forward_kv(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        group: GroupCoordinator | None = None,
+    ) -> None:
         """Write only the KV `forward` writes (SWA KV, compressed KV, index K),
-        skipping wq_b, the indexer's top-k and attention."""
+        skipping wq_b, the indexer's top-k and attention. With `group`, the rows
+        are this rank's shard of it and every row's KV gathers over it."""
+        if group is None and self.use_pcp:
+            group = self.cp_group
         attn_metadata = get_forward_context().attn_metadata
         qr_kv, kv_score, _ = self._run_parallel_input_projections(hidden_states)
         _, _, kv = self._split_qkv_and_norm(qr_kv)
@@ -838,8 +874,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 "DeepseekSparseSWAMetadata", attn_metadata[self.swa_cache_layer.prefix]
             )
             cache_kv, slot_mapping = kv, swa_metadata.slot_mapping
-            if self.use_pcp:
-                cache_kv = get_pcp_group().all_gather(kv.contiguous(), dim=0)
+            if group is not None:
+                cache_kv = group.all_gather(kv.contiguous(), dim=0)
                 assert swa_metadata.cache_slot_mapping is not None
                 assert swa_metadata.cache_positions is not None
                 slot_mapping = swa_metadata.cache_slot_mapping
@@ -857,9 +893,11 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 self.kv_mxfp8,
             )
         if self.compressor is not None:
-            latent = self.compressor(kv_score, positions)
-            if self.use_pcp and latent is not None:
-                latent = get_pcp_group().all_gather(latent, dim=0)
+            latent = self.compressor(
+                kv_score, positions, group=None if self.use_pcp else group
+            )
+            if group is not None and latent is not None:
+                latent = group.all_gather(latent, dim=0)
             self.compressor.insert_cache(latent, cache_positions, self.rotary_emb)
             if self.indexer is not None and self.indexer.owns_k:
                 self.indexer._produce_k(
@@ -1013,7 +1051,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 "DeepseekSparseSWAMetadata", attn_metadata[self.swa_cache_layer.prefix]
             )
             assert swa_metadata.cache_positions is not None
-            cache_latent = get_pcp_group().all_gather(latent, dim=0)
+            assert self.cp_group is not None
+            cache_latent = self.cp_group.all_gather(latent, dim=0)
             cache_positions = swa_metadata.cache_positions
 
         def prepare_indexer():
@@ -1198,7 +1237,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         cache_dtype = swa_kv_cache.dtype
         slot_mapping = swa_metadata.slot_mapping
         if self.use_pcp:
-            cache_kv = get_pcp_group().all_gather(kv.contiguous(), dim=0)
+            assert self.cp_group is not None
+            cache_kv = self.cp_group.all_gather(kv.contiguous(), dim=0)
             assert swa_metadata.cache_slot_mapping is not None
             assert swa_metadata.cache_positions is not None
             torch.ops._C.fused_deepseek_v4_kv_rope_insert(
@@ -1618,6 +1658,15 @@ class DeepseekV4Indexer(nn.Module):
             if use_sparse_logits and self.use_fp4_kv
             else torch.float32
         )
+
+    def set_token_parallel_group(self, group: GroupCoordinator) -> None:
+        """Score this rank's token shard against keys gathered over `group`."""
+        set_group = getattr(self.indexer_op, "set_token_parallel_group", None)
+        if set_group is None:
+            raise NotImplementedError(
+                f"{type(self.indexer_op).__name__} has no token-parallel mode."
+            )
+        set_group(group)
 
     def _produce_k(
         self,

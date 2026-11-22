@@ -1895,6 +1895,9 @@ class Engram(nn.Module):
             num_kv_tokens = min(shard_size, num_kv_tokens - start)
             if token_mask is not None:
                 token_mask = token_mask[start : start + num_kv_tokens]
+            if kv.shape[0] > shard_size:
+                # A batched lookup (EngramBatch) yields every token's rows.
+                kv = kv[start : start + num_kv_tokens]
 
         return self._post_wkv(hidden_states, kv, token_mask, num_kv_tokens)
 

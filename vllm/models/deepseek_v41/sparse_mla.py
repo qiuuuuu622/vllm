@@ -10,6 +10,7 @@ import torch
 from vllm.config import VllmConfig
 from vllm.config.cache import CacheDType
 from vllm.distributed import get_pcp_group
+from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
 from vllm.v1.attention.backend import (
@@ -64,7 +65,9 @@ class DeepseekV41SparseSWAMetadataBuilder(DeepseekSparseSWAMetadataBuilder):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.pcp_size = self.vllm_config.parallel_config.prefill_context_parallel_size
-        self.pcp_rank = get_pcp_group().rank_in_group if self.pcp_size > 1 else 0
+        self.cp_group = get_pcp_group() if self.pcp_size > 1 else None
+        self.pcp_rank = self.cp_group.rank_in_group if self.cp_group else 0
+        self.treat_short_extends_as_decodes = self.pcp_size == 1
         if self.pcp_size > 1:
             self.no_replay_start = self.no_replay_start.new_zeros(
                 2 * self.vllm_config.scheduler_config.max_num_seqs + 1
@@ -75,6 +78,14 @@ class DeepseekV41SparseSWAMetadataBuilder(DeepseekSparseSWAMetadataBuilder):
         self._layer_types = {
             deepseek_v41_layer_type(int(ratio)) for ratio in compress_ratios
         }
+
+    def set_token_parallel_group(self, group: GroupCoordinator) -> None:
+        """Build metadata for this rank's token shard, with cache writes for
+        every row: the batch's slot mapping holds the shards in rank order."""
+        self.pcp_size = group.world_size
+        self.pcp_rank = group.rank_in_group
+        self.cp_group = group
+        self.treat_short_extends_as_decodes = False
 
     def build(
         self,
@@ -91,7 +102,8 @@ class DeepseekV41SparseSWAMetadataBuilder(DeepseekSparseSWAMetadataBuilder):
         if self.pcp_size > 1:
             metadata.cache_slot_mapping = common_attn_metadata.slot_mapping
             assert cm.positions is not None
-            metadata.cache_positions = get_pcp_group().all_gather(cm.positions, dim=0)
+            assert self.cp_group is not None
+            metadata.cache_positions = self.cp_group.all_gather(cm.positions, dim=0)
         return metadata
 
 
@@ -188,7 +200,8 @@ class DeepseekV4SparseMLAMetadataBuilder(
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self.model_config = vllm_config.model_config
         self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
-        self.pcp_rank = get_pcp_group().rank_in_group if self.pcp_size > 1 else 0
+        self.cp_group = get_pcp_group() if self.pcp_size > 1 else None
+        self.pcp_rank = self.cp_group.rank_in_group if self.cp_group else 0
         # Classify single-token queries (plus num_speculative_tokens via
         # supports_spec_as_decode=True) as decodes; longer queries go to prefill.
         self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
@@ -216,6 +229,13 @@ class DeepseekV4SparseMLAMetadataBuilder(
                 max_num_batched_tokens, dtype=torch.int64, device=device
             )
 
+    def set_token_parallel_group(self, group: GroupCoordinator) -> None:
+        """Build metadata for this rank's token shard, with cache writes for
+        every row: the batch's slot mapping holds the shards in rank order."""
+        self.pcp_size = group.world_size
+        self.pcp_rank = group.rank_in_group
+        self.cp_group = group
+
     def build(
         self,
         common_prefix_len: int,
@@ -241,7 +261,8 @@ class DeepseekV4SparseMLAMetadataBuilder(
                 out=self.compressed_slot_mapping_buffer,
             )
             if self.pcp_size > 1:
-                slot_mapping = get_pcp_group().all_gather(
+                assert self.cp_group is not None
+                slot_mapping = self.cp_group.all_gather(
                     self.compressed_slot_mapping_buffer[: local_slots.numel()], dim=0
                 )
 

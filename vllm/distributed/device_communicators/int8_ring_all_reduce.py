@@ -28,6 +28,7 @@ class Int8RingAllReduce:
         min_bytes: int,
         max_bytes: int,
         replay_numels: Sequence[int] = (),
+        shard_numels: Sequence[int] = (),
     ):
         self.disabled = True
         self.world_size = dist.get_world_size(group)
@@ -90,10 +91,21 @@ class Int8RingAllReduce:
         self._small_replay_numels = frozenset(
             n for n in exact_sizes if n * 2 <= (40 << 20)
         )
+        # Dim-0 reduce-scatter and all-gather replay one graph per covering
+        # shard capacity instead of launching every ring step from the host.
+        shard_sizes = tuple(
+            n
+            for n in shard_numels
+            if min_bytes <= n * self.world_size * 2 <= max_bytes and n % 8 == 0
+        )
         with self.session.capture():
             self.runtime.prepare_eager_replay(
                 torch.bfloat16, plan=self.plan, extra_elements=exact_sizes
             )
+            if shard_sizes:
+                self.runtime.prepare_sharded_replay(
+                    torch.bfloat16, plan=self.plan, shard_elements=shard_sizes
+                )
         torch.accelerator.synchronize(device)
         self.stream = torch.cuda.Stream(device=device, priority=_RING_STREAM_PRIORITY)
         self.disabled = False
@@ -124,6 +136,42 @@ class Int8RingAllReduce:
         current.wait_stream(self.stream)
         if eager:
             out.record_stream(current)
+        return out
+
+    def should_use_sharded(self, inp: torch.Tensor, full_numel: int) -> bool:
+        """Whether a dim-0 reduce-scatter or all-gather of `full_numel`
+        gathered values runs on the ring."""
+        return (
+            not self.disabled
+            and inp.dtype == torch.bfloat16
+            and inp.device == self.device
+            and inp.is_contiguous()
+            and self.min_bytes <= full_numel * 2 <= self.max_numel * 2
+            and full_numel % (self.world_size * 8) == 0
+        )
+
+    def reduce_scatter(self, inp: torch.Tensor) -> torch.Tensor:
+        """BF16 dim-0 reduce-scatter; `inp` holds partial sums afterwards."""
+        assert self.runtime is not None
+        out = inp.new_empty((inp.shape[0] // self.world_size, *inp.shape[1:]))
+        return self._run_sharded(self.runtime.reduce_scatter, inp, out)
+
+    def all_gather(self, inp: torch.Tensor) -> torch.Tensor:
+        """BF16 dim-0 all-gather."""
+        assert self.runtime is not None
+        out = inp.new_empty((inp.shape[0] * self.world_size, *inp.shape[1:]))
+        return self._run_sharded(self.runtime.all_gather, inp, out)
+
+    def _run_sharded(self, op, inp: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+        current = torch.accelerator.current_stream(self.device)
+        eager = not torch.cuda.is_current_stream_capturing()
+        self.stream.wait_stream(current)
+        with torch.cuda.stream(self.stream):
+            op(inp, plan=self.plan, out=out)
+            if eager:
+                inp.record_stream(self.stream)
+                out.record_stream(self.stream)
+        current.wait_stream(self.stream)
         return out
 
     def should_use_eager_replay(self, inp: torch.Tensor) -> bool:
