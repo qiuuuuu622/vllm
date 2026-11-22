@@ -107,7 +107,16 @@ def test_make_attention_sink_registers_loader_and_padding(num_heads, dtype):
     assert sink.dtype == (dtype or torch.get_default_dtype())
     assert sink.requires_grad is False
     assert torch.isinf(sink).all() and (sink < 0).all()
-    assert sink.weight_loader is load_attention_sink
+    assert sink.weight_loader.func is load_attention_sink
+
+
+def test_attention_sink_without_tp_loads_every_head(monkeypatch):
+    """A layer that runs every head on each TP rank loads the whole sink."""
+    monkeypatch.setattr(weight_utils, "get_tensor_model_parallel_world_size", lambda: 8)
+    monkeypatch.setattr(weight_utils, "get_tensor_model_parallel_rank", lambda: 3)
+    sink = weight_utils.make_attention_sink(16, torch.float32, disable_tp=True)
+    sink.weight_loader(sink, torch.arange(16, dtype=torch.float32))
+    assert torch.equal(sink.data, torch.arange(16, dtype=torch.float32))
 
 
 def test_download_weights_from_hf():

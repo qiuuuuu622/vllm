@@ -207,6 +207,7 @@ if TYPE_CHECKING:
     VLLM_HUMMING_MOE_GEMM_TYPE: Literal["indexed", "grouped", "auto"] | None = None
     VLLM_B12X_MOE_FP4_FORCE_A16: bool = False
     VLLM_SP_MOE_WITHOUT_DP: bool = False
+    VLLM_DSV41_TOKEN_PARALLEL: bool = False
     VLLM_STRICT_QUANT_SCHEME: bool = False
     VLLM_DEEPEPLL_NVFP4_DISPATCH: bool = False
     VLLM_V1_USE_OUTLINES_CACHE: bool = False
@@ -1826,6 +1827,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # parallelism and an all2all backend that supports sequence-parallel MoE.
     "VLLM_SP_MOE_WITHOUT_DP": lambda: bool(
         int(os.getenv("VLLM_SP_MOE_WITHOUT_DP", "0"))
+    ),
+    # DeepSeek-V4.1 with tensor-parallel experts: shard the token rows of the
+    # layers before the SWA bounded replay across the TP ranks. Their mHC and
+    # projections run once per token, attention runs every head on the local
+    # rows over KV gathered from all ranks, and the MoE all-gathers its input
+    # and reduce-scatters its output.
+    "VLLM_DSV41_TOKEN_PARALLEL": lambda: bool(
+        int(os.getenv("VLLM_DSV41_TOKEN_PARALLEL", "0"))
     ),
     # Forbid kernels that run a different activation quantization than the
     # checkpoint or quantization config requests (e.g. Marlin running FP8 W8A8

@@ -168,18 +168,25 @@ class CudaCommunicator(DeviceCommunicatorBase):
             from vllm.distributed.device_communicators import int8_ring_all_reduce
 
             replay_numels: tuple[int, ...] = ()
+            shard_numels: tuple[int, ...] = ()
             if config is not None and config.model_config is not None:
                 hidden = config.model_config.get_hidden_size()
                 tokens = config.scheduler_config.max_num_batched_tokens
                 replay_numels = tuple(
                     hidden * (1 << i) for i in range(tokens.bit_length())
                 ) + (hidden * tokens,)
+                # Hidden-state shards of up to every batch token, 64 rows apart.
+                shard_rows = -(-tokens // self.world_size)
+                shard_numels = tuple(
+                    hidden * rows for rows in range(64, shard_rows + 64, 64)
+                )
             self.int8_ar_comm = int8_ring_all_reduce.Int8RingAllReduce(
                 group=self.device_group,
                 device=self.device,
                 min_bytes=int8_allreduce_min_mb << 20,
                 max_bytes=256 << 20,
                 replay_numels=replay_numels,
+                shard_numels=shard_numels,
             )
 
         if self.use_aiter_allreduce and self.world_size > 1:
@@ -558,6 +565,13 @@ class CudaCommunicator(DeviceCommunicatorBase):
         # gather-before-GEMM uses dim=0 with tp-aligned (uniform) shards.
         if dim < 0:
             dim += input_.dim()
+        dma_comm = self.int8_ar_comm
+        if (
+            dim == 0
+            and dma_comm is not None
+            and dma_comm.should_use_sharded(input_, input_.numel() * self.world_size)
+        ):
+            return dma_comm.all_gather(input_)
         if dim == 0 and should_nccl_symm_mem_ag_rs():
             return self._all_gather_symm_mem(input_.contiguous())
 
@@ -617,7 +631,15 @@ class CudaCommunicator(DeviceCommunicatorBase):
         )
 
     def reduce_scatter(self, input_: torch.Tensor, dim: int = -1):
+        """The DMA ring's dim-0 reduce-scatter leaves partial sums in `input_`."""
         world_size = self.world_size
+        dma_comm = self.int8_ar_comm
+        if (
+            dim in (0, -input_.dim())
+            and dma_comm is not None
+            and dma_comm.should_use_sharded(input_, input_.numel())
+        ):
+            return dma_comm.reduce_scatter(input_)
         pynccl_comm = self.pynccl_comm
         if pynccl_comm is None or pynccl_comm.disabled:
             # Fall back when pynccl is unavailable, e.g. an old NCCL version.

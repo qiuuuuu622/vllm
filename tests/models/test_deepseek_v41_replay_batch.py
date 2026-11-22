@@ -20,7 +20,10 @@ from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
     RoutedExpertsCapturer,
 )
 from vllm.models.deepseek_v41.decoder_replay_layers import DecoderReplayLayers
-from vllm.models.deepseek_v41.nvidia.model_state import DeepseekV41ModelState
+from vllm.models.deepseek_v41.nvidia.model_state import (
+    DeepseekV41ModelState,
+    token_parallel_shard,
+)
 from vllm.sampling_params import SamplingParams
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
@@ -636,3 +639,38 @@ def test_skipped_tails_stay_out_of_graphs(override, min_remaining):
     parts = ("model", "compilation", "scheduler", "speculative")
     cfg = SimpleNamespace(**{f"{part}_config": config for part in parts})
     assert model_state._skip_tail_min_remaining(cfg, WINDOW) == min_remaining
+
+
+@pytest.mark.parametrize(
+    ("query_lens", "num_padded"),
+    [
+        ([2278, 2278, 2278, 2280, 3174, 4096], 16384),  # requests cross shards
+        ([5, 3], 8),  # fewer rows than ranks: later shards hold none
+        ([700, 9], 712),  # padding rows past the last request
+    ],
+)
+def test_token_parallel_shards_cover_every_row_once(query_lens, num_padded):
+    """Each rank's share cuts requests to their rows inside it; together the
+    shares hold every row once, and a request's rows before, inside and past a
+    share add up to its query length."""
+    tp_size = 8
+    query_start_loc = np.concatenate(([0], np.cumsum(query_lens)))
+    num_tokens = int(query_start_loc[-1])
+    rows_seen = np.zeros(num_tokens, dtype=np.int64)
+    for rank in range(tp_size):
+        selected, local_lens, later, shard = token_parallel_shard(
+            query_start_loc, num_tokens, num_padded, tp_size, rank
+        )
+        assert shard == -(-num_padded // tp_size)
+        lo = rank * shard
+        if not local_lens.any():
+            # An empty share keeps one request with no rows.
+            assert selected.tolist() == [0] and local_lens.tolist() == [0]
+            continue
+        assert (local_lens > 0).all()
+        for req, n, past in zip(selected, local_lens, later):
+            start = max(lo, int(query_start_loc[req]))
+            rows_seen[start : start + n] += 1
+            before = start - int(query_start_loc[req])
+            assert before + n + past == query_lens[req]
+    assert (rows_seen == 1).all()

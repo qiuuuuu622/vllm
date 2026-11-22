@@ -164,6 +164,14 @@ def _register_group(group: "GroupCoordinator") -> None:
     _groups[group.unique_name] = weakref.ref(group)
 
 
+def get_group_by_name(group_name: str) -> "GroupCoordinator":
+    """The live group with `unique_name`, for ops that take groups by name."""
+    group = _groups[group_name]() if group_name in _groups else None
+    if group is None:
+        raise ValueError(f"Group {group_name} is not found or destroyed.")
+    return group
+
+
 def _apply_to_device_comms(
     action: Callable[[DeviceCommunicatorBase], None],
 ) -> None:
@@ -1618,6 +1626,17 @@ def get_tp_group() -> GroupCoordinator:
     return _TP
 
 
+_TPC: GroupCoordinator | None = None
+
+
+def get_token_parallel_group() -> GroupCoordinator:
+    """The TP ranks on their own communicator, for the small gathers of
+    token-parallel layers: they run in place on the compute stream instead of
+    handing off between dual-batch-overlap microbatches like TP collectives."""
+    assert _TPC is not None, "token-parallel group is not initialized"
+    return _TPC
+
+
 _ETP: GroupCoordinator | None = None
 
 
@@ -2235,6 +2254,13 @@ def initialize_model_parallel(
         group_name="tp",
     )
 
+    global _TPC
+    assert _TPC is None, "token-parallel group is already initialized"
+    if envs.VLLM_DSV41_TOKEN_PARALLEL and tensor_model_parallel_size > 1:
+        _TPC = init_model_parallel_group(
+            group_ranks, get_world_group().local_rank, backend, group_name="tpc"
+        )
+
     global _ETP
     assert _ETP is None, "Engram tensor-parallel group is already initialized"
     engram_tensor_parallel_size = (
@@ -2571,7 +2597,11 @@ def get_node_count() -> int:
 
 def destroy_model_parallel():
     """Set the groups to none and destroy them."""
-    global _TP, _ETP
+    global _TP, _ETP, _TPC
+
+    if _TPC:
+        _TPC.destroy()
+    _TPC = None
 
     if _ETP and _ETP is not _TP:
         _ETP.destroy()
