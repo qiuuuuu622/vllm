@@ -480,6 +480,10 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
         # the prefill path and the decode/prefill split stays at the widest
         # decode.
         self.decode_threshold = max_decode_query_len(self.vllm_config)
+        # Context parallelism (and token parallelism) cuts prefills at rank
+        # boundaries, leaving short extends that must keep the prefill path
+        # (bidirectional image spans), as the indexer's split does.
+        self.treat_short_extends_as_decodes = True
         self.reorder_batch_threshold = None
 
         hf_config = self.vllm_config.model_config.hf_config
@@ -618,7 +622,9 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
         # Split into decode and prefill portions using configurable threshold
         (num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens) = (
             split_decodes_and_prefills(
-                common_attn_metadata, decode_threshold=self.decode_threshold
+                common_attn_metadata,
+                decode_threshold=self.decode_threshold,
+                treat_short_extends_as_decodes=self.treat_short_extends_as_decodes,
             )
         )
 

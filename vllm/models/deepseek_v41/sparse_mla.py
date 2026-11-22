@@ -67,6 +67,7 @@ class DeepseekV41SparseSWAMetadataBuilder(DeepseekSparseSWAMetadataBuilder):
         self.pcp_size = self.vllm_config.parallel_config.prefill_context_parallel_size
         self.cp_group = get_pcp_group() if self.pcp_size > 1 else None
         self.pcp_rank = self.cp_group.rank_in_group if self.cp_group else 0
+        self.treat_short_extends_as_decodes = self.pcp_size == 1
         if self.pcp_size > 1:
             self.no_replay_start = self.no_replay_start.new_zeros(
                 2 * self.vllm_config.scheduler_config.max_num_seqs + 1
@@ -84,6 +85,7 @@ class DeepseekV41SparseSWAMetadataBuilder(DeepseekSparseSWAMetadataBuilder):
         self.pcp_size = group.world_size
         self.pcp_rank = group.rank_in_group
         self.cp_group = group
+        self.treat_short_extends_as_decodes = False
 
     def build(
         self,
