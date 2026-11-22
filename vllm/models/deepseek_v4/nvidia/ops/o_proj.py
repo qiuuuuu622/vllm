@@ -62,8 +62,8 @@ def deep_gemm_fp8_o_proj(
     kernel, one `wo_a` group per slot with the live groups first, so only
     the padding groups are sliced off.
     """
-    if getattr(wo_a, "b12x_mxfp8_packed_groups", None) is not None:
-        # SM12x: BF16 inverse-RoPE groups through the native MXFP8 GEMMs.
+    if getattr(wo_a, "b12x_mxfp8_packed_weight", None) is not None:
+        # SM12x: the BF16 inverse-RoPE group through the native MXFP8 GEMM.
         assert not isinstance(o, QuantizedActivation)
         x, _ = fused_inv_rope_fp8_quant(
             o,

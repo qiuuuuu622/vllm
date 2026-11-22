@@ -162,119 +162,14 @@ class B12xMxfp8LinearKernel(Mxfp8LinearKernel):
         return _apply_b12x_mxfp8_packed_linear(layer, x, bias)
 
 
-def _apply_b12x_mxfp8_bmm(
-    layer: torch.nn.Module,
-    x: torch.Tensor,
-    bias: torch.Tensor | None,
-) -> torch.Tensor:
-    """Project `[T, G, K]` BF16 input to `[T, G, N]`."""
-    assert bias is None
-    mxfp8 = _import_b12x_mxfp8()
-    assert mxfp8 is not None
-    tokens = int(x.shape[0])
-    outputs = [
-        mxfp8.mm(x[:, g].contiguous(), packed, expected_m=max(1, tokens))
-        for g, packed in enumerate(layer.b12x_mxfp8_packed_groups)
-    ]
-    return torch.stack(outputs, dim=1) if len(outputs) > 1 else outputs[0][:, None]
-
-
-class B12xMxfp8BmmLinearKernel(Mxfp8LinearKernel):
-    """Grouped MXFP8 projection (`[T, G, K] -> [T, G, N]`) as one native b12x
-    SM120 dense GEMM per group, instead of BF16 emulation, with decode steps
-    of a few rows on the FP8 GEMV (`decode_gemv.py`)."""
-
-    is_supported = B12xMxfp8LinearKernel.is_supported
+class B12xMxfp8BmmLinearKernel(B12xMxfp8LinearKernel):
+    """Grouped MXFP8 projection (`[T, G, K] -> [T, G, N]`) holding one group,
+    as the b12x linear. A layer holding several groups takes the emulation
+    kernel's single BF16 BMM: b12x would launch one GEMM per group, host-bound
+    at ~120 us each."""
 
     @classmethod
     def can_implement(cls, c: Mxfp8LinearLayerConfig) -> tuple[bool, str | None]:
-        if not c.bmm_batch_size or c.bmm_batch_size <= 0:
-            return False, "b12x MXFP8 BMM requires a positive batch size"
-        if c.weight_shape[0] % c.bmm_batch_size:
-            return False, "b12x MXFP8 BMM requires N divisible by the batch size"
+        if c.bmm_batch_size != 1:
+            return False, "b12x MXFP8 BMM holds a single group"
         return True, None
-
-    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        weight = layer.weight.data
-        weight_scale = layer.weight_scale.data
-        assert weight.dtype == MXFP8_VALUE_DTYPE and weight.ndim == 2
-        assert weight_scale.dtype == MXFP8_SCALE_DTYPE
-        groups = self.config.bmm_batch_size
-        assert groups is not None
-        rows, in_features = map(int, weight.shape)
-        assert in_features % MXFP8_BLOCK_SIZE == 0
-        n = rows // groups
-        scale_k = in_features // MXFP8_BLOCK_SIZE
-        attach_decode_gemv(
-            layer,
-            weight,
-            weight_scale,
-            SM12X_DECODE_GEMV,
-            _apply_b12x_mxfp8_bmm,
-            groups=groups,
-        )
-        mxfp8 = _import_b12x_mxfp8()
-        assert mxfp8 is not None
-        current = getattr(layer, "b12x_mxfp8_packed_groups", None) or [None] * groups
-        layer.b12x_mxfp8_packed_groups = [
-            reuse_packed_weight_storage(
-                current[g],
-                mxfp8.pack_weight(
-                    weight[g * n : (g + 1) * n].detach(),
-                    weight_scale[g * n : (g + 1) * n, :scale_k].detach(),
-                ),
-            )
-            for g in range(groups)
-        ]
-        replace_parameter(layer, "weight", weight.new_empty((0,)))
-        replace_parameter(layer, "weight_scale", weight_scale.new_empty((0,)))
-        layer.b12x_warmup_provider = self
-
-    def get_b12x_warmup_unit(
-        self,
-        layer: torch.nn.Module,
-        token_counts: tuple[int, ...],
-        output_dtype: torch.dtype,
-    ) -> B12xWarmupUnit:
-        packed_weight = layer.b12x_mxfp8_packed_groups[0]
-        device = torch.device(packed_weight.weight.values.device)
-
-        def compile() -> None:
-            mxfp8 = _import_b12x_mxfp8()
-            assert mxfp8 is not None
-            for tokens in token_counts:
-                source = torch.zeros(
-                    (tokens, int(packed_weight.in_features)),
-                    dtype=output_dtype,
-                    device=device,
-                )
-                mxfp8.mm(
-                    source,
-                    packed_weight,
-                    expected_m=max(1, int(tokens)),
-                    stream=current_stream().cuda_stream,
-                )
-
-        return B12xWarmupUnit(
-            name="MXFP8",
-            key=(
-                B12xMxfp8LinearKernel,
-                device,
-                int(packed_weight.in_features),
-                int(packed_weight.padded_in_features),
-                int(packed_weight.out_features),
-                output_dtype,
-            ),
-            compile=compile,
-        )
-
-    def apply_weights(
-        self,
-        layer: torch.nn.Module,
-        x: torch.Tensor,
-        bias: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Project `[T, G, K]` BF16 input to `[T, G, N]`."""
-        if bias is None and (out := apply_decode_gemv(layer, x)) is not None:
-            return out
-        return _apply_b12x_mxfp8_bmm(layer, x, bias)
