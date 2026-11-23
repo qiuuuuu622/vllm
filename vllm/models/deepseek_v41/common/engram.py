@@ -49,7 +49,7 @@ from vllm.distributed.parallel_state import GroupCoordinator, in_the_same_node_a
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
-from vllm.model_executor.layers.linear import ColumnParallelLinear
+from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.model_executor.utils import set_weight_attrs
@@ -76,6 +76,13 @@ ENGRAM_A2A_MIN_SLOT = 128
 
 # Cache value for tokens that take no part in an n-gram (image spans).
 DEAD_ID = -1
+
+# Most rows of a step that runs `Engram.wkv_row`; larger steps gather the heads
+# into the replicated `wkv`. RTX PRO 6000 TP8 decode: the all-reduce of the
+# 25600-wide output takes 26 us at 6 rows but 144-646 us at 24 rows (inside a
+# C4 step, beside the host-table lookups), against 125 us for the replicated
+# weight read plus a 27 us head gather.
+ROW_PARALLEL_WKV_MAX_ROWS = 12
 
 
 def _engram_lookup_thresholds(device: torch.device) -> tuple[int | None, int | None]:
@@ -1696,6 +1703,7 @@ class Engram(nn.Module):
         use_sequence_parallel: bool,
         prefix: str,
         prefetch_stream: torch.cuda.Stream | None = None,
+        row_parallel_wkv: bool = False,
     ) -> None:
         super().__init__()
         # Layers sharing one stream serialize their offloaded lookups, so they
@@ -1715,6 +1723,13 @@ class Engram(nn.Module):
         n_hash_cols = (layout.max_ngram_size - 1) * layout.n_heads
         self.wkv = self._create_wkv(
             n_hash_cols * layout.head_dim, quant_config, f"{prefix}.wkv"
+        )
+        self.wkv_row = (
+            self._create_wkv_row(
+                n_hash_cols * layout.head_dim, quant_config, f"{prefix}.wkv"
+            )
+            if row_parallel_wkv
+            else None
         )
         self.q_weight = nn.Parameter(
             torch.empty(self.hc_mult, self.dim, dtype=torch.bfloat16),
@@ -1742,6 +1757,34 @@ class Engram(nn.Module):
             return_bias=False,
             prefix=prefix,
             disable_tp=True,
+        )
+
+    def _create_wkv_row(
+        self, input_size: int, quant_config: QuantizationConfig | None, prefix: str
+    ) -> RowParallelLinear | None:
+        """`wkv` split by input rows over the TP ranks that hold the heads.
+
+        A step of up to `ROW_PARALLEL_WKV_MAX_ROWS` rows multiplies each
+        rank's own heads by its rows of the weight and all-reduces the
+        result: it reads 1/TP of the weight and gathers no heads. The model
+        loads the checkpoint's `wkv` into both layers.
+        """
+        table = self.embed_tokens
+        if (
+            table.tp_size == 1
+            or table.dp_size > 1
+            or self.use_sequence_parallel
+            or table.n_hash_cols % table.tp_size
+        ):
+            return None
+        return RowParallelLinear(
+            input_size,
+            self.dim * (self.hc_mult + 1),
+            bias=False,
+            input_is_parallel=True,
+            quant_config=quant_config,
+            return_bias=False,
+            prefix=prefix,
         )
 
     def _create_embedding(
@@ -1878,13 +1921,15 @@ class Engram(nn.Module):
         """hidden_states: [T, hc_mult, dim]; hash_ids: [T, n_hash_cols] (all
         tokens, pre sequence-parallel shard); token_mask: [T], False shuts
         the gate so those positions pass through untouched."""
+        num_kv_tokens = hash_ids.shape[0]
         if self._batch is not None:
-            kv = self.wkv(self._batch.wkv_input(self, hash_ids.shape[0]))
+            kv = self.wkv(self._batch.wkv_input(self, num_kv_tokens))
+        elif self.wkv_row is not None and num_kv_tokens <= ROW_PARALLEL_WKV_MAX_ROWS:
+            kv = self.wkv_row(self._ready_rows(num_kv_tokens).flatten(1))
         else:
             kv = self.wkv(self.embed(hash_ids).flatten(-2))
-        if self._gather_columns is not None:
-            kv = self._gather_columns(kv)
-        num_kv_tokens = hash_ids.shape[0]
+            if self._gather_columns is not None:
+                kv = self._gather_columns(kv)
         assert token_mask is None or token_mask.shape == (num_kv_tokens,)
         if self.use_sequence_parallel:
             tp_size = get_tensor_model_parallel_world_size()

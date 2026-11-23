@@ -129,6 +129,7 @@ class FlashInferPcieIpcAllReduce:
         self.ag_workspace: Any | None = None
         self.rs_workspace: Any | None = None
         self.hidden_dim = 0
+        self.widths: frozenset[int] = frozenset()
         self.dtype: torch.dtype | None = None
         # Setup is deferred until kernel_warmup, where the model hidden size and
         # exact CUDA Graph buckets are known. Until then dispatch falls through.
@@ -147,8 +148,11 @@ class FlashInferPcieIpcAllReduce:
         dtype: torch.dtype,
         capture_sizes: Sequence[int],
         tune_cache: Path,
+        widths: Iterable[int] = (),
     ) -> None:
-        """Allocate, tune, and prepare the exact graph-capture shapes."""
+        """Allocate, tune, and prepare the exact graph-capture shapes: every
+        capture size of `hidden_dim` and of the other `widths`, up to the rows
+        of the workspace sized for `hidden_dim`."""
         if self.disabled or self.workspace is not None:
             return
         if dtype not in _SUPPORTED_DTYPES:
@@ -172,6 +176,13 @@ class FlashInferPcieIpcAllReduce:
         self.hidden_dim = int(hidden_dim)
         self.dtype = dtype
         max_numel = batches[-1] * self.hidden_dim
+        shapes = [
+            (batch, width)
+            for width in sorted({self.hidden_dim, *(int(w) for w in widths)})
+            for batch in batches
+            if batch * width <= max_numel
+        ]
+        self.widths = frozenset(width for _, width in shapes)
         workspace = flashinfer_comm.PcieIpcAllReduceWorkspace(
             group=self.group,
             max_numel=max_numel,
@@ -187,20 +198,20 @@ class FlashInferPcieIpcAllReduce:
         torch.accelerator.synchronize(self.device)
         workspace.rebind_stream()
         workspace.tune(
-            [self.hidden_dim],
+            sorted(self.widths),
             dtype=dtype,
             tune_group=self.tune_group,
         )
-        workspace.prepare([(batch, self.hidden_dim) for batch in batches], dtype=dtype)
+        workspace.prepare(shapes, dtype=dtype)
         torch.accelerator.synchronize(self.device)
         workspace.rebind_stream()
         if self.ag_rs_requested:
             self._setup_all_gather_reduce_scatter(batches, tune_cache)
         logger.info_once(
-            "Initialized FlashInfer PCIe IPC all-reduce for TP%d, hidden_dim=%d, "
+            "Initialized FlashInfer PCIe IPC all-reduce for TP%d, widths=%s, "
             "dtype=%s, max_tokens=%d.",
             self.world_size,
-            self.hidden_dim,
+            tuple(sorted(self.widths)),
             dtype,
             batches[-1],
         )
@@ -292,7 +303,7 @@ class FlashInferPcieIpcAllReduce:
             and inp.is_cuda
             and inp.is_contiguous()
             and inp.dim() == 2
-            and inp.shape[1] == self.hidden_dim
+            and inp.shape[1] in self.widths
             and inp.dtype == self.dtype
             and workspace.supports(inp)
         )
@@ -450,6 +461,21 @@ def all_gather_widths(models: Iterable[torch.nn.Module]) -> set[int]:
     return widths
 
 
+def all_reduce_widths(models: Iterable[torch.nn.Module]) -> set[int]:
+    """Output widths of the models' row-parallel linears that all-reduce
+    their own output."""
+    from vllm.model_executor.layers.linear import RowParallelLinear
+
+    return {
+        module.output_size_per_partition
+        for model in models
+        for module in model.modules()
+        if isinstance(module, RowParallelLinear)
+        and module.reduce_results
+        and module.tp_size > 1
+    }
+
+
 def warmup_flashinfer_pcie_ipc(worker: "Worker") -> None:
     """Initialize the TP PCIe IPC collectives immediately before graph capture."""
     from vllm.distributed.device_communicators.cuda_communicator import (
@@ -485,20 +511,21 @@ def warmup_flashinfer_pcie_ipc(worker: "Worker") -> None:
     base_cache = resolve_flashinfer_autotune_file(worker.model_runner)
     ranks = "-".join(str(rank) for rank in tp_group.ranks)
     dtype = worker.model_config.dtype
+    runner = worker.model_runner
+    # The draft model of speculative decoding runs collectives too.
+    draft = getattr(getattr(runner, "speculator", None), "model", None)
+    models = [runner.model]
+    if isinstance(draft, torch.nn.Module):
+        models.append(draft)
     if ar_comm is not None:
         ar_comm.setup(
             hidden_dim=worker.model_config.get_hidden_size(),
             dtype=dtype,
             capture_sizes=capture_sizes,
             tune_cache=base_cache.with_name(f"pcie_ipc_allreduce_tp_{ranks}.json"),
+            widths=all_reduce_widths(models),
         )
     if ag_comm is not None:
-        runner = worker.model_runner
-        # The draft model of speculative decoding gathers too.
-        draft = getattr(getattr(runner, "speculator", None), "model", None)
-        models = [runner.model]
-        if isinstance(draft, torch.nn.Module):
-            models.append(draft)
         ag_comm.setup(
             widths=all_gather_widths(models),
             dtype=dtype,
