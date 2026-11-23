@@ -46,6 +46,7 @@ from vllm.v1.worker.gpu.ubatch_utils import (
     UBatchRunner,
     UBatchState,
     _slice_input_batch,
+    continued_tokens,
     create_ubatch_slices,
     merge_ubatch_outputs,
     recurrent_split_point,
@@ -459,6 +460,7 @@ def _make_ubatch_state(
         forward_contexts=[
             create_forward_context(None, vllm_config) for _ in ubatch_slices
         ],
+        continued_tokens=[0] * len(ubatch_slices),
     )
 
 
@@ -1027,6 +1029,69 @@ def test_recurrent_split_divides_a_lone_prefill_on_a_block_boundary():
     )
 
 
+def test_recurrent_split_divides_the_middle_prefill_of_a_lopsided_batch():
+    prefill = np.array([True, True, True])
+    # Three fair shares of a 16384-token budget: the boundaries fall at a
+    # third and two thirds, so the middle prefill splits at the midpoint...
+    assert (
+        recurrent_split_point(np.array([5504, 5440, 5440]), np.zeros(3), prefill, 1)
+        == 8192
+    )
+    # ...unless it may not be divided.
+    middle_whole = np.array([True, False, True])
+    assert (
+        recurrent_split_point(
+            np.array([5504, 5440, 5440]), np.zeros(3), middle_whole, 1
+        )
+        == 5504
+    )
+    # A boundary within 45-55% stays.
+    assert (
+        recurrent_split_point(np.array([7600, 8784]), np.zeros(2), prefill[:2], 1)
+        == 7600
+    )
+
+
+def test_continued_tokens_count_the_straddling_request():
+    three = np.array([5504, 5440, 5440])
+    inside = [
+        UBatchSlice(slice(0, 2), slice(0, 8192)),
+        UBatchSlice(slice(1, 3), slice(8192, 16384)),
+    ]
+    assert continued_tokens(three, inside) == [0, 2688]
+    boundary = [
+        UBatchSlice(slice(0, 1), slice(0, 5504)),
+        UBatchSlice(slice(1, 3), slice(5504, 16384)),
+    ]
+    assert continued_tokens(three, boundary) == [0, 0]
+    lone = [
+        UBatchSlice(slice(0, 1), slice(0, 8000)),
+        UBatchSlice(slice(0, 1), slice(8000, 16000)),
+    ]
+    assert continued_tokens(np.array([16000]), lone) == [0, 8000]
+
+
+def test_continuation_rebases_only_the_continued_request():
+    inputs = {
+        "input_ids": torch.arange(16, dtype=torch.int32),
+        "inputs_embeds": None,
+        "positions": torch.arange(16),
+        "lookback_token_ids": torch.tensor(
+            [[40, 41, 42], [50, 51, 52], [60, 61, 62]], dtype=torch.int32
+        ),
+        "intermediate_tensors": None,
+    }
+    # Request 1 holds tokens 4-11; the microbatch starts at its sixth token.
+    sliced = slice_model_inputs(
+        inputs,
+        UBatchSlice(slice(1, 3), slice(9, 16)),
+        ("lookback_token_ids",),
+        ("lookback_token_ids",),
+        continued_tokens=5,
+    )
+    assert sliced["lookback_token_ids"].tolist() == [[8, 7, 6], [60, 61, 62]]
+
+
 def test_recurrent_split_point_keeps_bidirectional_spans_whole():
     """A single-request split never lands inside an image span: the earlier
     microbatch's image tokens would read SWA KV the later one writes."""
@@ -1139,7 +1204,7 @@ def test_single_request_continuation_rebases_token_history(
         UBatchSlice(slice(0, 1), slice(offset, 16)),
         ("lookback_token_ids",),
         ("lookback_token_ids",),
-        continues_single_request=True,
+        continued_tokens=offset,
     )
     assert sliced["lookback_token_ids"].tolist() == [expected]
     assert inputs["lookback_token_ids"].tolist() == [[40, 41, 42]]
