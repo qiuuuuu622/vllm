@@ -8,14 +8,15 @@ three kernels: the DSv4 top-k (`dsv4_topk.py`) and `moe_align_block_size`'s
 two (expert counts with the padded prefix sum, then the sorted token ids).
 `TopkAlign` replaces them with one launch of 1,024 threads:
 
-1. the top-k, bitwise that of the Triton kernel: with the fused front's
-   helpers (`specialized_decode/moe/routed_expert_front_cute.py`), each row
-   takes 1, 2 or 4 warps (up to 32, 16 or 8 rows), each warp the top-6 of
-   its share of the experts, and one warp per row merges the candidates and
+1. the top-k, bitwise that of the Triton kernel where it has one (top-6
+   of 256 or 384 experts): with the fused front's helpers
+   (`specialized_decode/moe/routed_expert_front_cute.py`), each row takes
+   1, 2 or 4 warps (up to 32, 16 or 8 rows), each warp the top-k of its
+   share of the experts, and one warp per row merges the candidates and
    normalizes; a CUDA graph padding row gets ids -1 and weights 0;
 2. the alignment, `moe_align_block_size`'s outputs without an expert map,
    ignoring invalid ids: experts in ascending id order, each one's slots
-   padded to a multiple of `block`, `numel` (rows x 6) in the padding and
+   padded to a multiple of `block`, `numel` (rows x top-k) in the padding and
    past the last expert, expert -1 for the blocks past it. A slot's place in
    its expert's segment is the number of earlier rows that chose the expert
    (a row mask per expert), so the token order within an expert is ascending
@@ -36,7 +37,6 @@ from vllm.utils.torch_utils import current_stream
 
 from ..specialized_decode.moe.routed_expert_front_cute import (
     MAX_PARTS,
-    TOP_K,
     merge_row,
     part_top_k,
 )
@@ -48,20 +48,24 @@ WIDTHS = (8, 16, 32)  # the row counts kernels are built for
 
 
 class TopkAlign:
-    """The kernel (module docstring) for `experts` experts, alignment blocks
-    of `block` rows and calls of up to `max_rows` rows; `image`: whether
-    image sentinel tokens select with `bias_vl`."""
+    """The kernel (module docstring) for `experts` experts, `top_k` of them
+    a row, alignment blocks of `block` rows and calls of up to `max_rows`
+    rows; `image`: whether image sentinel tokens select with `bias_vl`."""
 
-    def __init__(self, experts: int, image: bool, block: int, max_rows: int):
+    def __init__(
+        self, experts: int, image: bool, block: int, max_rows: int, top_k: int
+    ):
         assert max_rows in WIDTHS and experts <= THREADS
         self.experts = experts
+        self.top_k = top_k
         self.image = image
         self.block = block
         self.max_rows = max_rows
         self.parts = min(THREADS // 32 // max_rows, MAX_PARTS)
         assert experts % (32 * self.parts) == 0
         self.per_lane = experts // 32 // self.parts
-        self.candidates = self.parts * TOP_K
+        self.candidates = self.parts * top_k
+        assert self.candidates <= 32
 
     @cute.jit
     def __call__(
@@ -89,10 +93,10 @@ class TopkAlign:
         [experts]; `input_ids`: [rows] int32, or int64 if `ids_are_64bit`,
         as Int32 words (read only with image routing); `is_padding`: bool
         [rows], read only if `has_padding`; outputs: `topk_ids` int32 /
-        `topk_weights` FP32 [rows, 6], `sorted_ids` int32 [max_padded],
+        `topk_weights` FP32 [rows, top_k], `sorted_ids` int32 [max_padded],
         `expert_ids` int32 [max_blocks], `total` int32 [1]."""
         experts = self.experts
-        slots = cute.make_layout(rows * TOP_K)
+        slots = cute.make_layout(rows * self.top_k)
         self.kernel(
             cute.make_tensor(logits_ptr, cute.make_layout(rows * experts)),
             cute.make_tensor(bias_ptr, cute.make_layout(experts)),
@@ -134,7 +138,7 @@ class TopkAlign:
         max_padded: Int32,
         max_blocks: Int32,
     ):
-        experts, block = self.experts, self.block
+        experts, block, top_k = self.experts, self.block, self.top_k
         parts, per_lane, candidates = self.parts, self.per_lane, self.candidates
         held = self.max_rows * candidates
 
@@ -191,9 +195,9 @@ class TopkAlign:
                 if token >= low and token < low + 5:
                     for j in cutlass.range_constexpr(per_lane):
                         row_bias[j] = row_bias_vl[j]
-            key, expert, score = part_top_k(logit, row_bias, base, lane)
-            if lane < TOP_K:
-                slot = row * candidates + part * TOP_K + lane
+            key, expert, score = part_top_k(logit, row_bias, base, lane, top_k)
+            if lane < top_k:
+                slot = row * candidates + part * top_k + lane
                 candidate_key[slot] = key
                 candidate_id[slot] = expert
                 candidate_score[slot] = score
@@ -210,10 +214,12 @@ class TopkAlign:
             padding = Int32(0)
             if has_padding != 0:
                 padding = Int32(is_padding[row])
-            slot_id, slot_weight = merge_row(key, expert, score, scale, lane, padding)
-            if lane < TOP_K:
-                topk_ids[row * TOP_K + lane] = slot_id
-                topk_weights[row * TOP_K + lane] = slot_weight
+            slot_id, slot_weight = merge_row(
+                key, expert, score, scale, lane, padding, top_k
+            )
+            if lane < top_k:
+                topk_ids[row * top_k + lane] = slot_id
+                topk_weights[row * top_k + lane] = slot_weight
                 if slot_id >= 0:
                     cute.arch.atomic_or(
                         rows_of.iterator + slot_id, Uint32(1) << Uint32(row)
@@ -253,7 +259,7 @@ class TopkAlign:
         cute.arch.sync_threads()
 
         # ---- the padding and expert ids, then each slot at its place ----
-        numel = rows * TOP_K
+        numel = rows * top_k
         for i in cutlass.range(thread, max_padded, THREADS):
             sorted_ids[i] = numel
         if thread < experts:
@@ -265,10 +271,10 @@ class TopkAlign:
         for b in cutlass.range(first_unused + thread, max_blocks, THREADS):
             expert_ids[b] = Int32(-1)
         cute.arch.sync_threads()
-        if row < rows and part == 0 and lane < TOP_K and slot_id >= 0:
+        if row < rows and part == 0 and lane < top_k and slot_id >= 0:
             earlier = (Uint32(1) << Uint32(row)) - Uint32(1)
             place = offset[slot_id] + Int32(cute.arch.popc(rows_of[slot_id] & earlier))
-            sorted_ids[place] = row * TOP_K + lane
+            sorted_ids[place] = row * top_k + lane
 
 
 def _pointer(dtype: type[cutlass.Numeric], tensor: torch.Tensor, align: int):
@@ -284,11 +290,13 @@ def _fake(dtype: type[cutlass.Numeric], align: int):
 
 
 @cache
-def _kernel(device_index: int, experts: int, image: bool, block: int, max_rows: int):
+def _kernel(
+    device_index: int, experts: int, image: bool, block: int, max_rows: int, top_k: int
+):
     """`TopkAlign` compiled for a device and variant."""
     with torch.accelerator.device_index(device_index):
         return cute.compile(
-            TopkAlign(experts, image, block, max_rows),
+            TopkAlign(experts, image, block, max_rows, top_k),
             _fake(cutlass.Float32, 16),
             _fake(cutlass.Float32, 16),
             _fake(cutlass.Float32, 16),
@@ -323,18 +331,19 @@ def topk_align(
     input_ids: torch.Tensor | None = None,
     is_padding: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """The DSv4 top-k of `logits` (FP32 [rows, experts], rows <= 32) and
-    `moe_align_block_size(topk_ids, block, experts, ignore_invalid_experts=
-    True)`'s outputs: `(topk_weights, topk_ids, sorted_ids, expert_ids,
-    num_tokens_post_padded)`."""
+    """The DSv4 top-`config.top_k` of `logits` (FP32 [rows, experts],
+    rows <= 32) and `moe_align_block_size(topk_ids, block, experts,
+    ignore_invalid_experts=True)`'s outputs: `(topk_weights, topk_ids,
+    sorted_ids, expert_ids, num_tokens_post_padded)`."""
     rows, experts = logits.shape
     assert 1 <= rows <= MAX_ROWS and logits.dtype == torch.float32
     assert logits.is_contiguous()
     device = logits.device
-    max_padded = max_padded_rows(rows * TOP_K, experts, block)
+    top_k = config.top_k
+    max_padded = max_padded_rows(rows * top_k, experts, block)
     max_blocks = (max_padded + block - 1) // block
-    topk_ids = torch.empty((rows, TOP_K), dtype=torch.int32, device=device)
-    topk_weights = torch.empty((rows, TOP_K), dtype=torch.float32, device=device)
+    topk_ids = torch.empty((rows, top_k), dtype=torch.int32, device=device)
+    topk_weights = torch.empty((rows, top_k), dtype=torch.float32, device=device)
     sorted_ids = torch.empty(max_padded, dtype=torch.int32, device=device)
     expert_ids = torch.empty(max_blocks, dtype=torch.int32, device=device)
     total = torch.empty(1, dtype=torch.int32, device=device)
@@ -344,7 +353,7 @@ def topk_align(
         assert input_ids is not None
         ids = input_ids
     width = next(w for w in WIDTHS if rows <= w)
-    _kernel(device.index, experts, image, block, width)(
+    _kernel(device.index, experts, image, block, width, top_k)(
         _pointer(cutlass.Float32, logits, 16),
         _pointer(cutlass.Float32, config.bias, 16),
         _pointer(cutlass.Float32, config.bias_vl if image else config.bias, 16),

@@ -70,3 +70,50 @@ def test_matches_stock(experts: int, rows: int, block: int, variant: str):
         want = sorted(want_sorted[start : start + block].tolist())
         assert got == want
     assert bool((sorted_ids[padded:] == rows * 6).all())
+
+
+def _reference_topk(logits, bias, top_k: int, scale: float):
+    """The DSv4 sqrt-softplus top-k: experts by score + bias (lowest id on a
+    tie), weights the selected scores renormalized and scaled."""
+    scores = torch.nn.functional.softplus(logits.double()).sqrt()
+    keys = scores + bias.double()
+    order = torch.sort(keys, dim=-1, descending=True, stable=True).indices
+    ids = order[:, :top_k]
+    weights = scores.gather(1, ids)
+    weights = weights / weights.sum(-1, keepdim=True) * scale
+    return weights, ids.to(torch.int32)
+
+
+@pytest.mark.parametrize(("experts", "top_k"), [(128, 3), (128, 8), (256, 4)])
+@pytest.mark.parametrize("rows", [1, 6, 18, 32])
+def test_other_router_shapes(experts: int, top_k: int, rows: int):
+    """Shapes without a Triton top-k (the DSpark draft's top-3 of 128): the
+    ids of the reference selection, its weights to FP32 rounding, and the
+    alignment `moe_align_block_size` gives those ids."""
+    from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
+        moe_align_block_size,
+    )
+    from vllm.models.deepseek_v41.nvidia.ops.topk_align import topk_align
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.moe.routed_expert_gemm import (  # noqa: E501
+        FrontConfig,
+    )
+
+    block = 16
+    g = torch.Generator(device="cuda").manual_seed(rows * experts + top_k)
+    logits = torch.randn(rows, experts, device="cuda", generator=g) * 2
+    bias = torch.randn(experts, device="cuda", generator=g) * 0.3
+    config = FrontConfig(bias, None, 0, 2.5, top_k=top_k)
+    weights, ids, sorted_ids, expert_ids, total = topk_align(logits, config, block)
+    want_weights, want_ids = _reference_topk(logits, bias, top_k, 2.5)
+    assert torch.equal(ids, want_ids)
+    torch.testing.assert_close(weights.double(), want_weights, rtol=2e-6, atol=0)
+    want_sorted, want_experts, want_total = moe_align_block_size(
+        want_ids, block, experts, ignore_invalid_experts=True
+    )
+    assert torch.equal(total, want_total) and torch.equal(expert_ids, want_experts)
+    padded = int(total.item())
+    for start in range(0, padded, block):
+        got = sorted(sorted_ids[start : start + block].tolist())
+        want = sorted(want_sorted[start : start + block].tolist())
+        assert got == want
+    assert bool((sorted_ids[padded:] == rows * top_k).all())

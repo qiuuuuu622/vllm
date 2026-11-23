@@ -5,7 +5,8 @@
 
 The runner asks the front for a call's routing (`MoERunner.routing_front`);
 it applies to calls of up to `topk_align.MAX_ROWS` rows whose router is the
-plain DSv4 top-k the fused front computes (`_front_config`) and whose experts
+plain DSv4 top-k (`_front_config`; any expert count and top-k that
+`topk_align` builds, e.g. the DSpark draft's top-3 of 128) and whose experts
 take a precomputed alignment (the Humming experts'
 `routing_alignment_block_size`). It hands the experts the alignment of the
 ids it returns, which they use instead of `moe_align_block_size`.
@@ -22,7 +23,7 @@ from ..specialized_decode.moe.routed_expert_gemm import (
     _front_config,
     padding_mask,
 )
-from .topk_align import MAX_ROWS, TOP_K, topk_align
+from .topk_align import MAX_ROWS, topk_align
 
 
 class RoutingFront:
@@ -69,7 +70,7 @@ class RoutingFront:
         config = self._router_config(runner)
         if experts is None or block_size is None or config is None:
             return None
-        block = block_size(rows, TOP_K)
+        block = block_size(rows, config.top_k)
         if block is None or (config.bias_vl is not None and input_ids is None):
             return None
         weights, ids, sorted_ids, expert_ids, total = topk_align(
