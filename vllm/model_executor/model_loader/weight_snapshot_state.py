@@ -37,11 +37,35 @@ def _walk(
             yield from _walk(item, f"{key}.{attr}", depth - 1, seen)
 
 
+def _byte_span(tensor: torch.Tensor) -> tuple[int, int]:
+    extent = 1 + sum(
+        (size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride())
+    )
+    start = tensor.data_ptr()
+    return start, start + extent * tensor.element_size()
+
+
+def _distinct_memory(tensors: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Each byte once: a tensor inside another's bytes (a view of it, or the
+    unified-address device alias of pinned host memory) restores with it."""
+    spans = {key: _byte_span(tensor) for key, tensor in tensors.items()}
+    kept: dict[str, torch.Tensor] = {}
+    reach = -1
+    for key in sorted(spans, key=lambda k: (spans[k][0], -spans[k][1], k)):
+        start, end = spans[key]
+        # Every kept span starts at or before this one, so the one reaching
+        # furthest contains it whenever it reaches past its end.
+        if end <= reach:
+            continue
+        kept[key] = tensors[key]
+        reach = end
+    return kept
+
+
 def collect_state(model: nn.Module) -> SnapshotState:
     tensors: dict[str, torch.Tensor] = {}
     scales: dict[str, dict[str, float]] = {}
     seen: set[int] = set()
-    views: set[tuple] = set()
     for name, module in model.named_modules():
         for attr, value in vars(module).items():
             if attr == "_modules" or attr.startswith("__"):
@@ -49,22 +73,10 @@ def collect_state(model: nn.Module) -> SnapshotState:
             if attr.endswith("_scale_float") and isinstance(value, float):
                 scales.setdefault(name, {})[attr] = value
             for key, tensor in _walk(value, f"{name}/{attr}", 6, seen):
-                if not tensor.numel():
-                    continue
-                if not (tensor.is_cuda or tensor.is_pinned()):
-                    continue
-                identity = (
-                    tensor.device,
-                    tensor.data_ptr(),
-                    tensor.dtype,
-                    tuple(tensor.shape),
-                    tensor.stride(),
-                )
-                if identity not in views:
-                    views.add(identity)
+                if tensor.numel() and (tensor.is_cuda or tensor.is_pinned()):
                     tensors[key] = tensor
 
-    return SnapshotState(dict(sorted(tensors.items())), scales)
+    return SnapshotState(dict(sorted(_distinct_memory(tensors).items())), scales)
 
 
 def describe_state(state: SnapshotState) -> list[dict[str, Any]]:

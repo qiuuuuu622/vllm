@@ -5,7 +5,10 @@ import hashlib
 
 import msgspec
 import pytest
+import torch
+from torch import nn
 
+from vllm.model_executor.model_loader.weight_snapshot_state import collect_state
 from vllm.model_executor.model_loader.weight_snapshot_store import (
     SCHEMA,
     SnapshotManifest,
@@ -14,6 +17,7 @@ from vllm.model_executor.model_loader.weight_snapshot_store import (
     payload_path,
     read_manifest,
 )
+from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 
 
 def test_snapshot_rejects_a_truncated_rank_file(tmp_path):
@@ -54,3 +58,25 @@ def test_snapshot_reuses_the_payload_inode_across_configuration_keys(tmp_path):
     for key in ("a", "b"):
         _, restored = read_manifest(directory / f"{key}.json")
         assert restored.stat().st_ino == inode
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA memory")
+def test_snapshot_keeps_each_byte_once():
+    """A packed table and the views a module exposes over it (and the device
+    alias of pinned host memory) are one span: only the containing tensor is
+    saved and restored."""
+    table = nn.Module()
+    table._packed = torch.zeros(96, dtype=torch.uint8, device="cuda")
+    table.weight = nn.Parameter(table._packed[:64].view(8, 8), requires_grad=False)
+    table.scale = nn.Parameter(table._packed[64:].view(8, 4), requires_grad=False)
+    table.other = torch.zeros(16, device="cuda")
+    table.host = torch.zeros(32, dtype=torch.uint8, pin_memory=True)
+    table.host_on_device = get_accelerator_view_from_cpu_tensor(table.host)
+    model = nn.Module()
+    model.table = table
+
+    assert sorted(collect_state(model).tensors) == [
+        "table/_packed",
+        "table/host",
+        "table/other",
+    ]
