@@ -345,6 +345,7 @@ class DeepseekV41ModelState(DefaultModelState):
         # The replay window and the indices of the prefix-cacheable groups, from
         # the KV cache config on first use; None until then.
         self._replay: tuple[int, torch.Tensor] | None = None
+        self._replay_kernels_warm = False
 
         self.decoder_replay_layers: DecoderReplayLayers | None = getattr(
             model, "decoder_replay_layers", None
@@ -472,24 +473,10 @@ class DeepseekV41ModelState(DefaultModelState):
         model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
     ) -> dict[str, Any]:
         if self._replay is None:
-            groups = kv_cache_config.kv_cache_groups
-            self._replay = (
-                max(group.prefix_replay_tokens for group in groups),
-                torch.tensor(
-                    [i for i, group in enumerate(groups) if group.prefix_cacheable],
-                    dtype=torch.int32,
-                    device=self.device,
-                ),
-            )
-            if self.decoder_replay_layers is not None:
-                for buffers in self._replay_batch_buffers:
-                    buffers.slot_mappings = torch.zeros(
-                        len(groups),
-                        self.max_num_tokens,
-                        dtype=torch.int64,
-                        device=self.device,
-                    )
+            self._replay = self._init_replay(kv_cache_config)
+        if not self._replay_kernels_warm:
             self._warm_up_replay_kernels(input_batch, slot_mappings)
+            self._replay_kernels_warm = True
         if self.decoder_replay_layers is not None and self._replay_attn_groups is None:
             # Builder init uploads to the device: build on the first (warmup) batch.
             self._init_replay_attn_groups(attn_groups, kv_cache_config)
@@ -697,6 +684,27 @@ class DeepseekV41ModelState(DefaultModelState):
     def _build_attn_metadata(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
         """The step's attention-metadata build (`DefaultModelState.prepare_attn`)."""
         return super().prepare_attn(*args, **kwargs)
+
+    def _init_replay(self, kv_cache_config: KVCacheConfig) -> tuple[int, torch.Tensor]:
+        """The replay window and the prefix-cacheable groups of the KV cache
+        config; allocates the replay batches' slot mappings."""
+        groups = kv_cache_config.kv_cache_groups
+        if self.decoder_replay_layers is not None:
+            for buffers in self._replay_batch_buffers:
+                buffers.slot_mappings = torch.zeros(
+                    len(groups),
+                    self.max_num_tokens,
+                    dtype=torch.int64,
+                    device=self.device,
+                )
+        return (
+            max(group.prefix_replay_tokens for group in groups),
+            torch.tensor(
+                [i for i, group in enumerate(groups) if group.prefix_cacheable],
+                dtype=torch.int32,
+                device=self.device,
+            ),
+        )
 
     def _warm_up_replay_kernels(
         self, input_batch: InputBatch, slot_mappings: torch.Tensor
@@ -954,6 +962,9 @@ class DeepseekV41ModelState(DefaultModelState):
         if self.decoder_replay_layers is not None:
             # profile_only captures use pre-KV-cache groups: rebuild the copies.
             self._init_replay_attn_groups(attn_groups, kv_cache_config)
+        if self._replay is None:
+            # An eager model captures these before its first step.
+            self._replay = self._init_replay(kv_cache_config)
         for cudagraphs in self.replay_cudagraphs:
             cudagraphs.capture_replay_graphs(
                 partial(prepare, ubatch_idx=cudagraphs.ubatch_idx), stream
