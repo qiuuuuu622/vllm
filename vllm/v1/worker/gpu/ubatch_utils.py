@@ -51,6 +51,8 @@ logger = init_logger(__name__)
 # A request-boundary split leaves each microbatch at least this share of the
 # tokens; a lopsided split has nothing to overlap and runs as one batch.
 _MIN_UBATCH_TOKEN_SHARE = 0.25
+# A request boundary this balanced is taken over a split inside a request.
+_BALANCED_UBATCH_TOKEN_SHARE = 0.45
 
 
 def request_boundary_split(num_scheduled_tokens: np.ndarray) -> int | None:
@@ -79,19 +81,44 @@ def recurrent_split_point(
 ) -> int | None:
     """Token index where a single DP rank splits a batch with recurrent layers.
 
-    The balanced request boundary nearest the midpoint when there is one.
-    Otherwise a position inside the prefill holding the midpoint where its
-    sequence reaches a multiple of `alignment` (the Mamba block size in align
-    mode): the later microbatch continues that request from the state the
-    earlier one stores at that position, as a chunked prefill continues across
-    steps. `splittable` marks the requests that may be divided this way.
+    The request boundary nearest the midpoint when it leaves each microbatch
+    `_BALANCED_UBATCH_TOKEN_SHARE` of the tokens. Otherwise the more balanced
+    of that boundary and a position inside the prefill holding the midpoint
+    where its sequence reaches a multiple of `alignment` (the Mamba block size
+    in align mode): the later microbatch continues that request from the state
+    the earlier one stores at that position, as a chunked prefill continues
+    across steps. `splittable` marks the requests that may be divided this way.
     `spans[i]` holds request i's bidirectional ranges (inclusive positions,
     e.g. image tokens): a split never separates two positions of one range,
     since the earlier microbatch would attend to KV the later one writes.
     """
     split = request_boundary_split(num_scheduled_tokens)
-    if split is not None or alignment is None:
+    if alignment is None:
         return split
+    cu_num_tokens = np.cumsum(num_scheduled_tokens)
+    total = int(cu_num_tokens[-1])
+    mid = total / 2
+    if split is not None and min(split, total - split) >= (
+        _BALANCED_UBATCH_TOKEN_SHARE * total
+    ):
+        return split
+    inner = _split_inside_request(
+        num_scheduled_tokens, num_computed_tokens, splittable, alignment, spans
+    )
+    if inner is None or (split is not None and abs(split - mid) <= abs(inner - mid)):
+        return split
+    return inner
+
+
+def _split_inside_request(
+    num_scheduled_tokens: np.ndarray,
+    num_computed_tokens: np.ndarray,
+    splittable: np.ndarray,
+    alignment: int,
+    spans: Sequence[Sequence[tuple[int, int]]] | None,
+) -> int | None:
+    """The aligned position nearest the midpoint inside the request holding
+    it (`recurrent_split_point`), or None."""
     cu_num_tokens = np.cumsum(num_scheduled_tokens)
     total = int(cu_num_tokens[-1])
     mid = total / 2
@@ -154,6 +181,8 @@ class UBatchState(NamedTuple):
 
     slices: UBatchSlices
     forward_contexts: list[ForwardContext]
+    # Per microbatch: tokens of its first request that earlier ones run.
+    continued_tokens: list[int]
 
 
 def create_ubatch_slices(
@@ -202,6 +231,18 @@ def create_ubatch_slices(
             ),
             s.token_slice,
         )
+        for s in ubatch_slices
+    ]
+
+
+def continued_tokens(
+    num_scheduled_tokens: np.ndarray, ubatch_slices: UBatchSlices
+) -> list[int]:
+    """Per microbatch, the tokens of its first request that earlier
+    microbatches run."""
+    starts = np.concatenate(([0], np.cumsum(num_scheduled_tokens)))
+    return [
+        max(0, s.token_slice.start - int(starts[s.request_slice.start]))
         for s in ubatch_slices
     ]
 
@@ -404,17 +445,21 @@ def slice_model_inputs(
     request_inputs: tuple[str, ...] = (),
     request_history_inputs: tuple[str, ...] = (),
     *,
-    continues_single_request: bool = False,
+    continued_tokens: int = 0,
 ) -> dict[str, Any]:
     """Narrow the model's per-token inputs, and the `request_inputs` indexed
-    by request, to one microbatch."""
+    by request, to one microbatch.
+
+    `continued_tokens` of the microbatch's first request run in earlier
+    microbatches: its `request_history_inputs` row then ends at the
+    microbatch's first token instead of the chunk's."""
     token_slice = ubatch_slice.token_slice
     sliced = dict(model_inputs)
     for key in request_inputs:
         value = model_inputs.get(key)
         if value is not None:
             sliced[key] = value[ubatch_slice.request_slice]
-    if continues_single_request and request_history_inputs:
+    if continued_tokens and request_history_inputs:
         input_ids = model_inputs["input_ids"]
         assert input_ids is not None
         start = token_slice.start
@@ -422,11 +467,10 @@ def slice_model_inputs(
             window = sliced.get(key)
             if window is not None:
                 depth = window.shape[1]
-                available = min(depth, start)
+                available = min(depth, continued_tokens)
                 previous = input_ids[start - available : start].flip(0)
-                sliced[key] = torch.cat(
-                    (previous.unsqueeze(0), window[:, : depth - available]), dim=1
-                )
+                first = torch.cat((previous, window[0, : depth - available]))
+                sliced[key] = torch.cat((first.unsqueeze(0), window[1:]))
     for key in ("input_ids", "inputs_embeds"):
         value = model_inputs.get(key)
         if value is not None:
@@ -615,6 +659,9 @@ class UBatchRunner:
             forward_contexts=self._make_forward_contexts(
                 ubatch_slices, attn_metadata, slot_mappings_by_layer, is_padding
             ),
+            continued_tokens=continued_tokens(
+                input_batch.num_scheduled_tokens, ubatch_slices
+            ),
         )
 
     def _make_forward_contexts(
@@ -734,16 +781,10 @@ class UBatchRunner:
         stack.enter_context(override_forward_context(None))
         stack.enter_context(self.sm_control)
 
-        single_request_split = (
-            self.parallel_config.data_parallel_size == 1
-            and len(ubatch_slices) == 2
-            and ubatch_slices[0].request_slice == ubatch_slices[1].request_slice
-            and ubatch_slices[0].request_slice.stop
-            - ubatch_slices[0].request_slice.start
-            == 1
-        )
         threads = []
-        for ubatch_context, ubatch_slice in zip(ubatch_contexts, ubatch_slices):
+        for ubatch_context, ubatch_slice, continued_tokens in zip(
+            ubatch_contexts, ubatch_slices, ubatch_state.continued_tokens
+        ):
             thread = threading.Thread(
                 target=run_ubatch,
                 args=(
@@ -753,9 +794,7 @@ class UBatchRunner:
                         ubatch_slice,
                         self.model_state.request_inputs,
                         self.model_state.request_history_inputs,
-                        continues_single_request=(
-                            single_request_split and ubatch_context.id > 0
-                        ),
+                        continued_tokens=continued_tokens,
                     ),
                 ),
             )
