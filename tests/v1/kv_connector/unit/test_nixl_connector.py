@@ -4817,6 +4817,18 @@ def test_speculative_config_compatibility_hash(
 
 
 @pytest.mark.skip_global_cleanup
+@pytest.mark.skip_global_cleanup
+def test_dsv41_kv_record_changes_compatibility_hash(monkeypatch):
+    """Engines writing different DeepSeek-V4.1 KV records refuse each other."""
+    config = create_vllm_config()
+    monkeypatch.setenv("VLLM_DSV41_MXFP8_KV", "0")
+    v4_hash = compute_nixl_compatibility_hash(config, "FLASH_ATTN")
+    monkeypatch.setenv("VLLM_DSV41_MXFP8_KV", "1")
+    v41_hash = compute_nixl_compatibility_hash(config, "FLASH_ATTN")
+
+    assert v4_hash != v41_hash
+
+
 def test_missing_speculative_config_changes_compatibility_hash():
     regular_config = create_vllm_config()
     speculative_config = create_vllm_config()
