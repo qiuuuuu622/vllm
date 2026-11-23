@@ -33,7 +33,19 @@ from vllm.v1.worker.encoder_cudagraph_defs import (
     EncoderItemSpec,
 )
 
-from .mm_preprocess import IMAGE, IMAGE_END, IMAGE_NEW_LINE, IMAGE_START
+from .mm_preprocess import IMAGE, IMAGE_END, IMAGE_NEW_LINE
+
+
+def _span_source_index(types: torch.Tensor, n_rows: int) -> torch.Tensor:
+    """Per span slot, its row in `_span_source`: the next aligner row at IMAGE
+    slots, else `n_rows` + 0 / 1 / 2 for START / NEW_LINE / END."""
+    is_image = types == IMAGE
+    return torch.where(
+        is_image,
+        is_image.cumsum(0) - 1,
+        n_rows + (types == IMAGE_NEW_LINE).long() + 2 * (types == IMAGE_END).long(),
+    )
+
 
 if TYPE_CHECKING:
     from vllm.config.multimodal import MultiModalConfig
@@ -67,15 +79,17 @@ class DeepseekV4VLEncoderCudaGraphMixin:
         self, image_embeds: torch.Tensor, types: torch.Tensor
     ) -> torch.Tensor:
         """Full image span: aligner rows at IMAGE slots, the learned
-        delimiter vectors at IMAGE_START/IMAGE_NEW_LINE/IMAGE_END."""
-        types = types.to(image_embeds.device)
-        span = image_embeds.new_empty(types.numel(), image_embeds.shape[-1])
-        dtype = image_embeds.dtype
-        span[types == IMAGE_START] = self.image_start.to(dtype)
-        span[types == IMAGE_END] = self.image_end.to(dtype)
-        span[types == IMAGE_NEW_LINE] = self.image_newline.to(dtype)
-        span[types == IMAGE] = image_embeds
-        return span
+        delimiter vectors at IMAGE_START/IMAGE_NEW_LINE/IMAGE_END. One gather
+        whose index comes from the host-side `types`, so nothing syncs."""
+        src_idx = _span_source_index(types, image_embeds.shape[0])
+        if not src_idx.is_cuda:
+            src_idx = async_tensor_h2d(src_idx, image_embeds.device)
+        return self._span_source(image_embeds)[src_idx]
+
+    def _span_source(self, rows: torch.Tensor) -> torch.Tensor:
+        """Aligner rows followed by the START, NEW_LINE and END vectors."""
+        delims = torch.stack([self.image_start, self.image_newline, self.image_end])
+        return torch.cat([rows, delims.to(rows.dtype)])
 
     @staticmethod
     def _get_grid_list(mm_kwargs: dict[str, Any], key: str) -> list[list[int]]:
@@ -333,15 +347,10 @@ class DeepseekV4VLEncoderCudaGraphMixin:
         # Batched span assembly: one gather over [aligner rows, START,
         # NEW_LINE, END] for all items. The index is built from the host-side
         # ``types`` so that neither the copy nor the gather syncs.
-        is_image = types == IMAGE
-        src_idx = torch.where(
-            is_image,
-            is_image.cumsum(0) - 1,
-            n_rows + (types == IMAGE_NEW_LINE).long() + 2 * (types == IMAGE_END).long(),
-        )
-        delims = torch.stack([self.image_start, self.image_newline, self.image_end])
-        src = torch.cat([aligner_out[:n_rows], delims.to(aligner_out.dtype)])
-        span = src[async_tensor_h2d(src_idx, aligner_out.device)]
+        src_idx = _span_source_index(types, n_rows)
+        span = self._span_source(aligner_out[:n_rows])[
+            async_tensor_h2d(src_idx, aligner_out.device)
+        ]
 
         # Freshly allocated, so later replays cannot clobber the results.
         offset = 0

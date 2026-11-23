@@ -501,18 +501,20 @@ def run_dp_sharded_vision_tower(
         sum(rows_per_image[i] for i in rank_image_idxs(g)) for g in range(tp_size)
     )
 
-    local_embeds = [
-        aligner(
-            vision_model(
-                patches[cum_patches[i] : cum_patches[i + 1]],
-                vit_grid[i][0],
-                vit_grid[i][1],
+    # This rank's images in one packed pass, as the tensor-parallel path does.
+    local_idxs = rank_image_idxs(tp_rank)
+    local_embeds = (
+        encode_images(
+            vision_model,
+            aligner,
+            torch.cat(
+                [patches[cum_patches[i] : cum_patches[i + 1]] for i in local_idxs]
             ),
-            vit_grid[i][0],
-            vit_grid[i][1],
+            [vit_grid[i] for i in local_idxs],
         )
-        for i in rank_image_idxs(tp_rank)
-    ]
+        if local_idxs
+        else []
+    )
     if local_embeds:
         embeds_local = torch.cat(local_embeds, dim=0)
     else:
