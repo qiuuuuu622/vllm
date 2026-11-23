@@ -831,9 +831,9 @@ def test_select_candidate_blocks_tolerates_empty_rows():
     )
 
     assert out[1].tolist() == [-1, -1, -1]
-    assert out[0, 0].item() == 4 and 0 in out[0].tolist()  # newest block pinned
-    assert out[2, 0].item() == 2 and 1 in out[2].tolist()
-    assert (out[0] >= 0).all() and (out[2, :2] >= 0).all()
+    assert {4, 0} <= set(out[0].tolist())  # newest block pinned
+    assert {2, 1} <= set(out[2].tolist())
+    assert (out[0] >= 0).all() and (out[2] >= 0).sum() >= 2
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -866,11 +866,13 @@ def test_candidate_selection_keeps_valid_blocks_with_nan_scores(score, start):
         (32768, 8, 2048, True),
     ],
 )
+@pytest.mark.parametrize("strided", [True, False])
 def test_candidate_kernels_preserve_packed_bounds_and_padding(
-    width, block_size, k, decode
+    width, block_size, k, decode, strided
 ):
     """Preserve top-k ties, newest blocks, empty rows and candidate clamping;
-    the mask stops at each row's end."""
+    the mask stops at each row's end. A contiguous output may list a row's
+    candidates in any order."""
     from vllm.model_executor.kernels.attention.dsa.candidate_blocks import (
         apply_candidate_mask,
         select_candidate_blocks,
@@ -907,9 +909,16 @@ def test_candidate_kernels_preserve_packed_bounds_and_padding(
     expected[:, : top.indices.shape[1]] = torch.where(
         top.values != -torch.inf, top.indices, -1
     ).int()
-    actual = torch.empty(rows, k * 2, device="cuda", dtype=torch.int32)[:, ::2]
-    select_candidate_blocks(logits, starts, ends, k, block_size, actual, repeat)
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    if strided:
+        actual = torch.empty(rows, k * 2, device="cuda", dtype=torch.int32)[:, ::2]
+        select_candidate_blocks(logits, starts, ends, k, block_size, actual, repeat)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    else:
+        actual = torch.empty(rows, k, device="cuda", dtype=torch.int32)
+        select_candidate_blocks(logits, starts, ends, k, block_size, actual, repeat)
+        torch.testing.assert_close(
+            actual.sort(dim=1).values, expected.sort(dim=1).values, rtol=0, atol=0
+        )
 
     candidates = actual.clone()
     candidates[:, 0] = nblocks + 10
