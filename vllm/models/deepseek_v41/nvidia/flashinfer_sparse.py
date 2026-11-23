@@ -874,23 +874,30 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                 raise RuntimeError(
                     "Compressed-layer prefill validity metadata is missing."
                 )
-            # Local indices filled by the index-source layer's indexer.
+            # Local indices filled by the index-source layer's indexer, mapped
+            # once for every layer of this cache group that reuses them.
             local_topk_indices = dbo_token_rows(self.topk_indices_buffer)[
                 num_decode_tokens : num_decode_tokens + num_prefill_tokens
             ]
             prefill_token_slice = slice(
                 num_decode_tokens, num_decode_tokens + num_prefill_tokens
             )
-            block_size = attn_metadata.block_size // self.compress_ratio
-            extra_sparse_indices, extra_sparse_lengths = (
-                compute_global_topk_indices_and_lens(
+            key = (
+                self.index_source_layer_id,
+                self.compress_ratio,
+                local_topk_indices.data_ptr(),
+                num_prefill_tokens,
+            )
+            cache = attn_metadata.prefill_global_topk
+            if key not in cache:
+                cache[key] = compute_global_topk_indices_and_lens(
                     local_topk_indices,
                     swa_metadata.token_to_req_indices[prefill_token_slice],
                     attn_metadata.block_table,
-                    block_size,
+                    attn_metadata.block_size // self.compress_ratio,
                     swa_metadata.is_valid_token[prefill_token_slice],
                 )
-            )
+            extra_sparse_indices, extra_sparse_lengths = cache[key]
 
         assert swa_metadata.prefill_swa_indices is not None
         assert swa_metadata.prefill_swa_lens is not None

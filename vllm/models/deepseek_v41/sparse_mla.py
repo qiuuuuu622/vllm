@@ -178,9 +178,13 @@ class DeepseekV4FlashMLAMetadata(AttentionMetadata):
     req_id_per_token: torch.Tensor
     block_size: int
     topk_tokens: int
-    # The decode top-k's global slots and counts of this step, computed once
-    # for each index source and shared by the layers that reuse its top-k.
+    # The decode and prefill top-k's global slots and counts of this step,
+    # computed once for each index source and shared by the layers that reuse
+    # its top-k.
     decode_global_topk: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = field(
+        default_factory=dict
+    )
+    prefill_global_topk: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = field(
         default_factory=dict
     )
 
