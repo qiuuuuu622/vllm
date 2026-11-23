@@ -17,13 +17,21 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
     BatchExecutionDescriptor,
     CudaGraphManager,
 )
+from vllm.v1.worker.ubatching import dbo_wait_comm_stream
 
 
 class DecoderReplayCudaGraphManager(CudaGraphManager):
     """Breakable PIECEWISE graphs of the replay layers keyed by the replay batch's
-    padded size. They read the layer inputs from static buffers."""
+    padded size, for microbatch `ubatch_idx`'s replay batch. They read the layer
+    inputs from static buffers."""
 
-    def __init__(self, vllm_config: VllmConfig, device, layers: DecoderReplayLayers):
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        device,
+        layers: DecoderReplayLayers,
+        ubatch_idx: int = 0,
+    ):
         compilation = copy(vllm_config.compilation_config)
         scheduler = vllm_config.scheduler_config
         sizes = compilation.decoder_replay_cudagraph_capture_sizes
@@ -59,6 +67,7 @@ class DecoderReplayCudaGraphManager(CudaGraphManager):
             replay_config, device, CUDAGraphMode.PIECEWISE, {1: scheduler.max_num_seqs}
         )
         self.layers = layers
+        self.ubatch_idx = ubatch_idx
         self.max_num_tokens = max(sizes)
         self.breakable_cg_runner: BreakableCUDAGraphWrapper = BreakableCUDAGraphWrapper(
             layers.run_layers, replay_config, runtime_mode=CUDAGraphMode.PIECEWISE
@@ -96,8 +105,9 @@ class DecoderReplayCudaGraphManager(CudaGraphManager):
 
         def create_forward_fn(desc: BatchExecutionDescriptor, warmup: bool):
             prepare(desc)
-            assert self.layers.replay_batch is not None
-            context = self.layers.replay_batch.forward_context
+            replay_batch = self.layers.get_replay_batch(self.ubatch_idx)
+            assert replay_batch is not None
+            context = replay_batch.forward_context
             inputs = [buf[: desc.num_tokens] for buf in self.input_buffers]
 
             def forward_fn(cg_mode: CUDAGraphMode) -> None:
@@ -109,7 +119,7 @@ class DecoderReplayCudaGraphManager(CudaGraphManager):
             return forward_fn
 
         self.capture(create_forward_fn, "Capturing decoder replay CUDA graphs", stream)
-        self.layers.replay_batch = None
+        self.layers.set_replay_batch(None, self.ubatch_idx)
 
     def run(
         self, inputs: Sequence[torch.Tensor], rows: torch.Tensor | None = None
@@ -125,6 +135,7 @@ class DecoderReplayCudaGraphManager(CudaGraphManager):
         batch_descriptor = get_forward_context().batch_descriptor
         assert batch_descriptor is not None
         num_tokens = batch_descriptor.num_tokens
+        dbo_wait_comm_stream()
         outputs = self.breakable_cg_runner(
             *(buf[:num_tokens] for buf in self.input_buffers)
         )

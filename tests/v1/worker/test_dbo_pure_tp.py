@@ -209,3 +209,32 @@ def test_all_reduce_uses_device_communicator_outside_a_microbatch(
     monkeypatch.setattr(parallel_state, "_TP", group if is_tp_group else None)
     x = torch.ones(2)
     assert torch.equal(group._all_reduce_out_place(x), x + 1)
+
+
+def test_tp_all_reduces_take_one_hand_off_per_slot(monkeypatch):
+    """Inside a hand-off slot only the first TP all-reduce yields to the peer, so
+    a microbatch running a slot's code eagerly takes the hand-offs of one running
+    it in a CUDA graph."""
+    yields = []
+    ctx = SimpleNamespace(
+        schedule="all-reduce-overlap",
+        handoff_taken=None,
+        switch_to_comm_sync=lambda schedule=None: None,
+        switch_to_compute_sync=lambda: None,
+        yield_and_switch_from_comm_to_compute=lambda schedule=None: yields.append(1),
+    )
+    monkeypatch.setattr(ubatching, "_THREAD_ID_TO_CONTEXT", {threading.get_ident(): 0})
+    monkeypatch.setattr(ubatching, "_CURRENT_CONTEXTS", [ctx])
+    monkeypatch.setattr(ubatching, "_SCHEDULE", "all-reduce-overlap")
+    # The streams are stand-ins: only the hand-offs are counted.
+    monkeypatch.setattr(ubatching, "dbo_switch_to_comm_sync", lambda schedule: None)
+    group = parallel_state.GroupCoordinator.__new__(parallel_state.GroupCoordinator)
+    group.device_communicator = SimpleNamespace(all_reduce=lambda x: x + 1)
+    monkeypatch.setattr(parallel_state, "_TP", group)
+    x = torch.ones(2)
+    group._all_reduce_out_place(x)
+    assert len(yields) == 1
+    with ubatching.dbo_handoff_slot():
+        for _ in range(3):
+            assert torch.equal(group._all_reduce_out_place(x), x + 1)
+    assert len(yields) == 2

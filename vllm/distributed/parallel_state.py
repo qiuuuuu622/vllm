@@ -766,7 +766,8 @@ class GroupCoordinator:
     def _on_dbo_comm_stream(
         self, collective: Callable[..., torch.Tensor], *args: Any
     ) -> torch.Tensor:
-        """Hand off TP collectives between microbatches in issue order."""
+        """Hand off TP collectives between microbatches in issue order, one per
+        `dbo_handoff_slot`."""
         from vllm.v1.worker import ubatching
 
         if self is not _TP or not ubatching.dbo_enabled("all-reduce-overlap"):
@@ -774,7 +775,7 @@ class GroupCoordinator:
         # Record the compute dependency and launch before the other batch runs.
         ubatching.dbo_switch_to_comm_sync("all-reduce-overlap")
         output = collective(*args)
-        ubatching.dbo_yield_and_switch_from_comm_to_compute("all-reduce-overlap")
+        ubatching.dbo_resume_compute("all-reduce-overlap")
         return output
 
     def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
