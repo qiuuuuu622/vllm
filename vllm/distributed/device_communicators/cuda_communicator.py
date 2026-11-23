@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+from contextlib import ExitStack, contextmanager
 from typing import TYPE_CHECKING
 
 import torch
@@ -104,6 +105,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             FlashInferAllReduce,
         )
         from vllm.distributed.device_communicators.flashinfer_pcie_ipc_all_reduce import (  # noqa: E501
+            FlashInferPcieIpcAllGather,
             FlashInferPcieIpcAllReduce,
         )
         from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
@@ -126,6 +128,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         self.symm_mem_comm: SymmMemCommunicator | None = None
         self.fi_ar_comm: FlashInferAllReduce | None = None
         self.fi_pcie_ipc_ar_comm: FlashInferPcieIpcAllReduce | None = None
+        self.fi_pcie_ipc_ag_comm: FlashInferPcieIpcAllGather | None = None
         self.int8_ar_comm: Int8RingAllReduce | None = None
         self.aiter_ar_comm: AiterCustomAllreduce | None = None
         self.use_aiter_ag_rs: bool = False
@@ -157,6 +160,11 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 tune_group=self.cpu_group,
                 device=self.device,
                 all_gather_reduce_scatter=envs.VLLM_TP_AG_RS_USE_FLASHINFER_PCIE_IPC,
+            )
+            self.fi_pcie_ipc_ag_comm = FlashInferPcieIpcAllGather(
+                group=self.device_group,
+                tune_group=self.cpu_group,
+                device=self.device,
             )
 
         if (
@@ -590,12 +598,18 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 return out
             return super().all_gather(input_, dim)
 
+        input_ = input_.contiguous()
         input_size = input_.size()
         output_size = (input_size[0] * self.world_size,) + input_size[1:]
-        output_tensor = torch.empty(
-            output_size, dtype=input_.dtype, device=input_.device
-        )
-        pynccl_comm.all_gather(output_tensor, input_.contiguous())
+        fi_pcie_ipc_ag_comm = self.fi_pcie_ipc_ag_comm
+        shard = input_.view(input_size[0], -1) if input_.numel() else input_
+        if fi_pcie_ipc_ag_comm is not None and fi_pcie_ipc_ag_comm.should_use(shard):
+            output_tensor = fi_pcie_ipc_ag_comm.all_gather(shard)
+        else:
+            output_tensor = torch.empty(
+                output_size, dtype=input_.dtype, device=input_.device
+            )
+            pynccl_comm.all_gather(output_tensor, input_)
         output_tensor = output_tensor.reshape((self.world_size,) + input_size)
         output_tensor = output_tensor.movedim(0, dim)
         return output_tensor.reshape(
@@ -950,6 +964,15 @@ class CudaCommunicator(DeviceCommunicatorBase):
         else:
             raise ValueError("No PyNCCL communicator found")
 
+    @contextmanager
+    def flashinfer_pcie_ipc_capture(self):
+        """Move the PCIe IPC workspaces to and from the capture stream."""
+        with ExitStack() as stack:
+            for comm in (self.fi_pcie_ipc_ar_comm, self.fi_pcie_ipc_ag_comm):
+                if comm is not None:
+                    stack.enter_context(comm.capture())
+            yield
+
     def destroy(self):
         if self.int8_ar_comm is not None:
             self.int8_ar_comm.destroy()
@@ -968,6 +991,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if self.fi_pcie_ipc_ar_comm is not None:
             self.fi_pcie_ipc_ar_comm.destroy()
             self.fi_pcie_ipc_ar_comm = None
+        if self.fi_pcie_ipc_ag_comm is not None:
+            self.fi_pcie_ipc_ag_comm.destroy()
+            self.fi_pcie_ipc_ag_comm = None
         if self.all2all_manager is not None:
             self.all2all_manager.destroy()
             self.all2all_manager = None  # type: ignore[assignment]

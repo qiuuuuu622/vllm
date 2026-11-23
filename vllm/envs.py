@@ -2203,7 +2203,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ALLREDUCE_USE_FLASHINFER": lambda: bool(
         int(os.getenv("VLLM_ALLREDUCE_USE_FLASHINFER", "1"))
     ),
-    # Whether to use FlashInfer's single-node PCIe CUDA-IPC all-reduce.
+    # Whether to use FlashInfer's single-node PCIe CUDA-IPC all-reduce, and its
+    # all-gather for the logits and gathering column-parallel linears.
     # This backend has a strict single-stream contract and is opt-in while its
     # integration is being qualified.
     "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": lambda: bool(

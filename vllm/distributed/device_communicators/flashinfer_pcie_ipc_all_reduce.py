@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""FlashInfer PCIe CUDA-IPC all-reduce integration.
+"""FlashInfer PCIe CUDA-IPC collectives for tensor parallelism.
 
-This backend targets small tensor-parallel all-reduces on a single PCIe-only
-node.  Its workspace has a stricter lifetime and stream contract than the
-existing FlashInfer MNNVL/TRT-LLM all-reduce implementation, so it intentionally
-lives behind a separate wrapper and an opt-in environment variable.  With
-`VLLM_TP_AG_RS_USE_FLASHINFER_PCIE_IPC` the same wrapper also owns all-gather
-and reduce-scatter workspaces for the sequence-parallel hand-offs, sized to the
-CUDA Graph buckets split across the ranks.
+This backend targets small tensor-parallel all-reduces and all-gathers on a
+single PCIe-only node.  Its workspaces have a stricter lifetime and stream
+contract than the existing FlashInfer MNNVL/TRT-LLM all-reduce implementation,
+so they intentionally live behind separate wrappers and an opt-in environment
+variable.  With `VLLM_TP_AG_RS_USE_FLASHINFER_PCIE_IPC` the all-reduce wrapper
+also owns all-gather and reduce-scatter workspaces for the sequence-parallel
+hand-offs, sized to the CUDA Graph buckets split across the ranks.
 """
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -32,6 +32,9 @@ logger = init_logger(__name__)
 
 _SUPPORTED_WORLD_SIZES = (2, 4, 8)
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16)
+# Largest rank-local shard the tensor-parallel all-gather is tuned for and
+# takes. Larger gathers are bandwidth-bound, and tuning time grows with it.
+_ALL_GATHER_MAX_SHARD_BYTES = 2 << 20
 
 try:
     import flashinfer.comm as flashinfer_comm
@@ -44,6 +47,65 @@ except ImportError:
     flashinfer_comm = None  # type: ignore[assignment]
     _pcie_ipc_available = False
     _pcie_ipc_ag_rs_available = False
+
+
+def _eligible(
+    collective: str, available: bool, world_size: int, tune_group: ProcessGroup
+) -> bool:
+    """Whether this FlashInfer build, platform and TP group can run the
+    PCIe IPC `collective` at all."""
+    if not available:
+        logger.warning_once(
+            "FlashInfer PCIe IPC %s was requested but this FlashInfer build "
+            "does not provide it; falling back to another backend.",
+            collective,
+        )
+        return False
+    if not current_platform.is_cuda():
+        logger.warning_once(
+            "FlashInfer PCIe IPC %s requires the CUDA platform.", collective
+        )
+        return False
+    if world_size not in _SUPPORTED_WORLD_SIZES:
+        logger.warning_once(
+            "FlashInfer PCIe IPC %s does not support world_size=%d; "
+            "supported sizes are %s.",
+            collective,
+            world_size,
+            _SUPPORTED_WORLD_SIZES,
+        )
+        return False
+    if not all(in_the_same_node_as(tune_group, source_rank=0)):
+        logger.warning_once(
+            "FlashInfer PCIe IPC %s requires every rank in the TP group to be "
+            "on one node.",
+            collective,
+        )
+        return False
+    return True
+
+
+@contextmanager
+def _rebind_around(device: torch.device, workspaces: list[Any]):
+    """Move single-stream workspaces to and from the capture stream.
+
+    The caller orders graph capture against normal execution. A device sync
+    makes that assertion explicit before relaxing FlashInfer's single-stream
+    guard. Captured launches themselves are exempt from the guard, while
+    capture warmups execute and bind to the capture stream.
+    """
+    if not workspaces:
+        yield
+        return
+    torch.accelerator.synchronize(device)
+    for workspace in workspaces:
+        workspace.rebind_stream()
+    try:
+        yield
+    finally:
+        torch.accelerator.synchronize(device)
+        for workspace in workspaces:
+            workspace.rebind_stream()
 
 
 class FlashInferPcieIpcAllReduce:
@@ -68,37 +130,11 @@ class FlashInferPcieIpcAllReduce:
         self.rs_workspace: Any | None = None
         self.hidden_dim = 0
         self.dtype: torch.dtype | None = None
-
-        if not _pcie_ipc_available:
-            logger.warning_once(
-                "FlashInfer PCIe IPC all-reduce was requested but this "
-                "FlashInfer build does not provide PcieIpcAllReduceWorkspace; "
-                "falling back to another all-reduce backend."
-            )
-            return
-        if not current_platform.is_cuda():
-            logger.warning_once(
-                "FlashInfer PCIe IPC all-reduce requires the CUDA platform."
-            )
-            return
-        if self.world_size not in _SUPPORTED_WORLD_SIZES:
-            logger.warning_once(
-                "FlashInfer PCIe IPC all-reduce does not support world_size=%d; "
-                "supported sizes are %s.",
-                self.world_size,
-                _SUPPORTED_WORLD_SIZES,
-            )
-            return
-        if not all(in_the_same_node_as(tune_group, source_rank=0)):
-            logger.warning_once(
-                "FlashInfer PCIe IPC all-reduce requires every rank in the TP "
-                "group to be on one node."
-            )
-            return
-
         # Setup is deferred until kernel_warmup, where the model hidden size and
         # exact CUDA Graph buckets are known. Until then dispatch falls through.
-        self.disabled = False
+        self.disabled = not _eligible(
+            "all-reduce", _pcie_ipc_available, self.world_size, tune_group
+        )
 
     @property
     def initialized(self) -> bool:
@@ -272,27 +308,9 @@ class FlashInferPcieIpcAllReduce:
             if ws is not None
         ]
 
-    @contextmanager
     def capture(self):
         """Move the single-stream workspaces to and from the capture stream."""
-        workspaces = self._workspaces()
-        if not workspaces:
-            yield
-            return
-
-        # The caller orders graph capture against normal execution. A device
-        # sync makes that assertion explicit before relaxing FlashInfer's
-        # single-stream guard. Captured launches themselves are exempt from the
-        # guard, while capture warmups execute and bind to the capture stream.
-        torch.accelerator.synchronize(self.device)
-        for workspace in workspaces:
-            workspace.rebind_stream()
-        try:
-            yield
-        finally:
-            torch.accelerator.synchronize(self.device)
-            for workspace in workspaces:
-                workspace.rebind_stream()
+        return _rebind_around(self.device, self._workspaces())
 
     def destroy(self) -> None:
         for workspace in self._workspaces():
@@ -300,8 +318,140 @@ class FlashInferPcieIpcAllReduce:
         self.workspace = self.ag_workspace = self.rs_workspace = None
 
 
-def warmup_flashinfer_pcie_ipc_allreduce(worker: "Worker") -> None:
-    """Initialize the TP PCIe IPC backend immediately before graph capture."""
+class FlashInferPcieIpcAllGather:
+    """vLLM lifecycle wrapper for FlashInfer's PCIe IPC all-gather.
+
+    It takes the tensor-parallel all-gathers of the shard widths tuned at
+    setup, of every row count up to the largest CUDA Graph batch whose shard
+    of the widest width fits `_ALL_GATHER_MAX_SHARD_BYTES` (a speculative
+    decode step's draft rows are no graph batch): the vocabulary-parallel
+    logits and the outputs of column-parallel linears that gather them.
+    """
+
+    def __init__(
+        self,
+        group: ProcessGroup,
+        tune_group: ProcessGroup,
+        device: int | str | torch.device,
+    ) -> None:
+        self.group = group
+        self.tune_group = tune_group
+        self.device = torch.device(device)
+        self.world_size = dist.get_world_size(group)
+        self.rank = dist.get_rank(group)
+        self.workspace: Any | None = None
+        self.dtype: torch.dtype | None = None
+        self.widths: frozenset[int] = frozenset()
+        self.batches: frozenset[int] = frozenset()
+        self.disabled = not _eligible(
+            "all-gather", _pcie_ipc_ag_rs_available, self.world_size, tune_group
+        )
+
+    @property
+    def initialized(self) -> bool:
+        return not self.disabled and self.workspace is not None
+
+    def setup(
+        self,
+        *,
+        widths: Iterable[int],
+        dtype: torch.dtype,
+        capture_sizes: Sequence[int],
+        tune_cache: Path,
+    ) -> None:
+        """Allocate the workspace and tune every `(rows, width)` pair."""
+        if self.disabled or self.workspace is not None:
+            return
+        widths = sorted({int(w) for w in widths if w * dtype.itemsize % 16 == 0})
+        sizes = [int(size) for size in capture_sizes if size > 0]
+        if dtype not in _SUPPORTED_DTYPES or not widths or not sizes:
+            self.disabled = True
+            return
+        max_rows = min(
+            max(sizes), _ALL_GATHER_MAX_SHARD_BYTES // (widths[-1] * dtype.itemsize)
+        )
+        if max_rows < 1:
+            self.disabled = True
+            return
+        batches = tuple(range(1, max_rows + 1))
+
+        self.dtype = dtype
+        workspace = flashinfer_comm.PcieIpcAllGatherWorkspace(
+            group=self.group,
+            max_numel=max_rows * widths[-1],
+            dtype=dtype,
+            tune_batches=batches,
+            tune_cache=str(tune_cache),
+        )
+        self.workspace = workspace
+        torch.accelerator.synchronize(self.device)
+        workspace.rebind_stream()
+        workspace.tune(widths)
+        torch.accelerator.synchronize(self.device)
+        workspace.rebind_stream()
+        self.widths = frozenset(widths)
+        self.batches = frozenset(batches)
+        logger.info_once(
+            "Initialized FlashInfer PCIe IPC all-gather for TP%d, widths=%s, "
+            "dtype=%s, max_tokens=%d.",
+            self.world_size,
+            tuple(widths),
+            dtype,
+            max_rows,
+        )
+
+    def should_use(self, inp: torch.Tensor) -> bool:
+        """Whether `inp`, a `[rows, width]` shard, is a tuned shape."""
+        return bool(
+            not self.disabled
+            and self.workspace is not None
+            and inp.is_cuda
+            and inp.dim() == 2
+            and inp.is_contiguous()
+            and inp.dtype == self.dtype
+            and inp.shape[1] in self.widths
+            and inp.shape[0] in self.batches
+            and inp.data_ptr() % 16 == 0
+        )
+
+    def all_gather(self, inp: torch.Tensor) -> torch.Tensor:
+        """The `[world_size * rows, width]` rank-major gather of `inp`."""
+        assert self.workspace is not None
+        config = self.workspace.tuned_launch_config(inp)
+        return self.workspace.all_gather(inp, config=config)
+
+    def capture(self):
+        return _rebind_around(
+            self.device, [] if self.workspace is None else [self.workspace]
+        )
+
+    def destroy(self) -> None:
+        if self.workspace is not None:
+            self.workspace.destroy()
+            self.workspace = None
+
+
+def all_gather_widths(models: Iterable[torch.nn.Module]) -> set[int]:
+    """Shard widths of the tensor-parallel all-gathers of the models' forward:
+    their vocabulary-parallel LM heads and gathering column-parallel linears."""
+    from vllm.model_executor.layers.linear import ColumnParallelLinear
+    from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+
+    widths = set()
+    for module in (m for model in models for m in model.modules()):
+        if isinstance(module, ParallelLMHead) and module.tp_size > 1:
+            widths.add(module.num_embeddings_per_partition)
+        elif (
+            isinstance(module, ColumnParallelLinear)
+            and module.gather_output
+            and module.tp_size > 1
+        ):
+            widths.add(module.output_size_per_partition)
+    return widths
+
+
+def warmup_flashinfer_pcie_ipc(worker: "Worker") -> None:
+    """Initialize the TP PCIe IPC collectives immediately before graph capture."""
     from vllm.distributed.device_communicators.cuda_communicator import (
         CudaCommunicator,
     )
@@ -314,15 +464,18 @@ def warmup_flashinfer_pcie_ipc_allreduce(worker: "Worker") -> None:
     communicator = tp_group.device_communicator
     if not isinstance(communicator, CudaCommunicator):
         return
-    pcie_comm = communicator.fi_pcie_ipc_ar_comm
-    if pcie_comm is None or pcie_comm.disabled:
+    ar_comm = communicator.fi_pcie_ipc_ar_comm
+    ag_comm = communicator.fi_pcie_ipc_ag_comm
+    comms = [c for c in (ar_comm, ag_comm) if c is not None and not c.disabled]
+    if not comms:
         return
     if worker.vllm_config.parallel_config.use_ubatching:
         logger.warning_once(
-            "FlashInfer PCIe IPC all-reduce does not yet support DBO or "
-            "multi-ubatch execution; falling back to another backend."
+            "FlashInfer PCIe IPC collectives do not yet support DBO or "
+            "multi-ubatch execution; falling back to other backends."
         )
-        pcie_comm.disabled = True
+        for comm in comms:
+            comm.disabled = True
         return
 
     capture_sizes = worker.vllm_config.compilation_config.cudagraph_capture_sizes
@@ -331,10 +484,24 @@ def warmup_flashinfer_pcie_ipc_allreduce(worker: "Worker") -> None:
 
     base_cache = resolve_flashinfer_autotune_file(worker.model_runner)
     ranks = "-".join(str(rank) for rank in tp_group.ranks)
-    tune_cache = base_cache.with_name(f"pcie_ipc_allreduce_tp_{ranks}.json")
-    pcie_comm.setup(
-        hidden_dim=worker.model_config.get_hidden_size(),
-        dtype=worker.model_config.dtype,
-        capture_sizes=capture_sizes,
-        tune_cache=tune_cache,
-    )
+    dtype = worker.model_config.dtype
+    if ar_comm is not None:
+        ar_comm.setup(
+            hidden_dim=worker.model_config.get_hidden_size(),
+            dtype=dtype,
+            capture_sizes=capture_sizes,
+            tune_cache=base_cache.with_name(f"pcie_ipc_allreduce_tp_{ranks}.json"),
+        )
+    if ag_comm is not None:
+        runner = worker.model_runner
+        # The draft model of speculative decoding gathers too.
+        draft = getattr(getattr(runner, "speculator", None), "model", None)
+        models = [runner.model]
+        if isinstance(draft, torch.nn.Module):
+            models.append(draft)
+        ag_comm.setup(
+            widths=all_gather_widths(models),
+            dtype=dtype,
+            capture_sizes=capture_sizes,
+            tune_cache=base_cache.with_name(f"pcie_ipc_tp_allgather_{ranks}.json"),
+        )
