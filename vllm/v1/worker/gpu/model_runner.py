@@ -1240,6 +1240,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                             lora_capture_hook=create_lora_capture_hook(
                                 self.lora_config, self
                             ),
+                            capture_logits=self.batch_sharder is None
+                            and self.pcp_manager is None
+                            and self.lora_config is None,
                         )
                     self.model_state.capture_inner_cudagraphs(
                         input_buffers,
@@ -1773,6 +1776,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         hidden_states: torch.Tensor,
         input_batch: InputBatch,
         grammar_output: GrammarOutput | None,
+        token_logits: torch.Tensor | None = None,
     ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
         shard_metadata = None
         global_input_batch = input_batch
@@ -1793,6 +1797,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 shard_metadata.num_local_logits,
             )
             logits = logits[:, : self.vocab_size]
+        elif (
+            token_logits is not None
+            and int(input_batch.cu_num_logits_np[-1]) == input_batch.num_tokens
+        ):
+            # Every token is sampled, in order: the graph computed their logits.
+            logits = token_logits[: input_batch.num_tokens]
         else:
             sample_hidden_states = hidden_states[input_batch.logits_indices]
             logits = self.model_state.compute_sample_logits(sample_hidden_states)
@@ -2249,7 +2259,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 scheduler_output, input_batch, attn_metadata=attn_metadata
             )
             model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
+            logits = self.cudagraph_manager.captured_logits(batch_desc)
         else:
+            logits = None
             # For piecewise and eager mode, just call model().
             batch_descriptor = BatchDescriptor(
                 num_tokens=input_batch.num_tokens_after_padding,
@@ -2330,6 +2342,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_spec_tokens_to_schedule=(
                 0 if skip_drafts else scheduler_output.num_spec_tokens_to_schedule
             ),
+            logits=logits,
         )
 
         if not self.is_last_pp_rank:
@@ -2364,6 +2377,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         ec_connector_output = self.execute_model_state.ec_connector_output
         cudagraph_stats = self.execute_model_state.cudagraph_stats
         num_spec_tokens = self.execute_model_state.num_spec_tokens_to_schedule
+        token_logits = self.execute_model_state.logits
         self.execute_model_state = None
 
         if not self.is_last_pp_rank:
@@ -2399,7 +2413,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
         sampler_output, num_sampled, num_rejected = self.sample(
-            hidden_states, input_batch, grammar_output
+            hidden_states, input_batch, grammar_output, token_logits
         )
 
         if self.pp_handler is not None:
@@ -2719,6 +2733,8 @@ class ExecuteModelState(NamedTuple):
     ec_connector_output: ECConnectorOutput | None
     cudagraph_stats: CUDAGraphStat | None
     num_spec_tokens_to_schedule: int
+    # Every token's logits, when the FULL graph computed them.
+    logits: torch.Tensor | None = None
 
 
 class BatchReqState(NamedTuple):

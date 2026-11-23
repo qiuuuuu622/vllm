@@ -84,3 +84,22 @@ def test_sparse_decode_matches_dense(seqs, next_n, context):
             rtol=1e-3,
             atol=1e-4,
         )
+
+    # Later consumer layers of a step reuse the first one's expanded candidates.
+    expansions: dict = {}
+    reused = torch.empty_like(sparse)
+    for out in (torch.empty_like(sparse), reused):
+        sparse_decode_topk(
+            q.view(rows, H, D),
+            weights,
+            kv,
+            table,
+            row_ends,
+            candidates,
+            BLOCK,
+            out,
+            expansions,
+        )
+    assert len(expansions) == 1
+    # The per-row top-k lists its picks in no fixed order.
+    assert torch.equal(reused.sort(dim=1).values, sparse.sort(dim=1).values)
