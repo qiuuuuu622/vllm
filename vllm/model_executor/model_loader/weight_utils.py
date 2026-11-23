@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Utilities for downloading and initializing model weights."""
 
-import asyncio
 import concurrent.futures
 import fnmatch
 import functools
@@ -1019,79 +1018,123 @@ def _prefetch_checkpoint(
             pass
 
 
-def prefetch_checkpoint_files(
-    sorted_files: list[str],
-    num_prefetch_threads: int = DEFAULT_SAFETENSORS_PREFETCH_NUM_THREADS,
-    block_size: int = DEFAULT_SAFETENSORS_PREFETCH_BLOCK_SIZE,
-) -> None:
-    """Start prefetching checkpoint files into page cache in a background thread."""
-    if num_prefetch_threads < 1:
-        raise ValueError("safetensors prefetch num threads must be >= 1")
-    if block_size < 1:
-        raise ValueError("safetensors prefetch block size must be >= 1")
+class CheckpointPrefetch:
+    """A rank's background prefetch of its share of a checkpoint's files into
+    the page cache (`prefetch_checkpoint_files`), in file order and at most
+    `budget` bytes of files past what the loader has read (`advance`).
 
-    if torch.distributed.is_initialized():
-        # The page cache is per node and every rank reads every file, so split
-        # the files among the ranks of each node rather than across all ranks.
-        local_rank, local_world_size = _node_rank()
-    else:
-        local_rank, local_world_size = 0, 1
-    paths_to_prefetch = sorted_files[local_rank::local_world_size]
-    total_for_rank = len(paths_to_prefetch)
+    Prefetching a checkpoint near the size of the free memory all at once
+    makes the kernel reclaim the pages read first, which are the files read
+    next, while the files already loaded stay cached; reading them again
+    through page faults then dominates the load. Within the budget the next
+    files are the most recently read, so reclaim takes the loaded ones."""
 
-    async def _prefetch_all() -> None:
-        loop = asyncio.get_running_loop()
-        completed = 0
-        next_log_pct = 10
+    def __init__(
+        self,
+        files: list[str],
+        num_threads: int,
+        block_size: int,
+        budget: int | None,
+    ) -> None:
+        if num_threads < 1:
+            raise ValueError("safetensors prefetch num threads must be >= 1")
+        if block_size < 1:
+            raise ValueError("safetensors prefetch block size must be >= 1")
+        if torch.distributed.is_initialized():
+            # The page cache is per node and every rank reads every file, so
+            # split the files among the ranks of each node, not across all ranks.
+            local_rank, local_world_size = _node_rank()
+        else:
+            local_rank, local_world_size = 0, 1
+        ends = np.cumsum([os.path.getsize(f) for f in files]).tolist()
+        # (file, its end offset in the checkpoint) for this rank's share.
+        self._share = list(zip(files, ends))[local_rank::local_world_size]
+        self._block_size = block_size
+        self._budget = budget
+        self._read = 0
+        self._done = 0
+        self._next = 0
+        self._cond = threading.Condition()
+        self._num_threads = num_threads
 
-        async def prefetch_one(
-            path: str,
-            executor: concurrent.futures.ThreadPoolExecutor,
-        ) -> None:
-            nonlocal completed, next_log_pct
+    def start(self) -> "CheckpointPrefetch":
+        logger.info(
+            "Prefetching checkpoint files into page cache started "
+            "(in background, num_threads=%d, block_size=%d bytes, budget=%s)",
+            self._num_threads,
+            self._block_size,
+            "none" if self._budget is None else f"{self._budget / 1024**3:.0f} GiB",
+        )
+        threading.Thread(target=self._run, daemon=True).start()
+        return self
+
+    def advance(self, read_bytes: int) -> None:
+        """The loader has read (or is reading) the checkpoint's first
+        `read_bytes` bytes of files."""
+        with self._cond:
+            self._read = max(self._read, read_bytes)
+            self._cond.notify_all()
+
+    def _take(self) -> tuple[str, int] | None:
+        """The next file of the share once the budget admits it."""
+        with self._cond:
+            if self._next >= len(self._share):
+                return None
+            path, end = self._share[self._next]
+            self._next += 1
+            if self._budget is not None:
+                self._cond.wait_for(lambda: end - self._read <= self._budget)
+            return path, end
+
+    def _worker(self) -> None:
+        while (item := self._take()) is not None:
+            path = item[0]
             try:
-                await loop.run_in_executor(
-                    executor, _prefetch_checkpoint, path, block_size
-                )
-                completed += 1
-                if total_for_rank > 0 and next_log_pct <= 100:
-                    pct = 100 * completed / total_for_rank
-                    if pct >= next_log_pct:
-                        logger.info(
-                            "Prefetching checkpoint files: %d%% (%d/%d)",
-                            next_log_pct,
-                            completed,
-                            total_for_rank,
-                        )
-                        next_log_pct += 10
+                _prefetch_checkpoint(path, self._block_size)
             except Exception:
                 logger.warning(
                     "Failed to prefetch checkpoint file %r.", path, exc_info=True
                 )
+            with self._cond:
+                self._done += 1
+                done = self._done
+            total = len(self._share)
+            if done == total or done * 10 // total != (done - 1) * 10 // total:
+                logger.info(
+                    "Prefetching checkpoint files: %d%% (%d/%d)",
+                    100 * done // total,
+                    done,
+                    total,
+                )
 
-        with concurrent.futures.ThreadPoolExecutor(
-            max_workers=num_prefetch_threads
-        ) as executor:
-            await asyncio.gather(
-                *(prefetch_one(p, executor) for p in paths_to_prefetch)
-            )
-
-    def _run_prefetch() -> None:
+    def _run(self) -> None:
         start = time.perf_counter()
-        asyncio.run(_prefetch_all())
-        elapsed = time.perf_counter() - start
+        workers = [
+            threading.Thread(target=self._worker, daemon=True)
+            for _ in range(self._num_threads)
+        ]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join()
         logger.info(
             "Prefetching checkpoint files into page cache finished in %.2fs",
-            elapsed,
+            time.perf_counter() - start,
         )
 
-    logger.info(
-        "Prefetching checkpoint files into page cache started "
-        "(in background, num_threads=%d, block_size=%d bytes)",
-        num_prefetch_threads,
-        block_size,
-    )
-    threading.Thread(target=_run_prefetch, daemon=True).start()
+
+def prefetch_checkpoint_files(
+    sorted_files: list[str],
+    num_prefetch_threads: int = DEFAULT_SAFETENSORS_PREFETCH_NUM_THREADS,
+    block_size: int = DEFAULT_SAFETENSORS_PREFETCH_BLOCK_SIZE,
+    budget: int | None = None,
+) -> CheckpointPrefetch:
+    """Start prefetching checkpoint files into page cache in background
+    threads, at most `budget` bytes past what the returned prefetch's
+    `advance` reports read (unbounded without a budget)."""
+    return CheckpointPrefetch(
+        sorted_files, num_prefetch_threads, block_size, budget
+    ).start()
 
 
 def safetensors_weights_iterator(
@@ -1173,23 +1216,30 @@ def safetensors_weights_iterator(
             avail_bytes / 1024**3,
         )
 
+    prefetch = None
     if should_prefetch:
-        prefetch_checkpoint_files(
+        # Past half the free memory the prefetch keeps pace with the loader.
+        prefetch = prefetch_checkpoint_files(
             sorted_files,
             num_prefetch_threads=safetensors_prefetch_num_threads,
             block_size=safetensors_prefetch_block_size,
+            budget=avail_bytes // 2 if total_bytes > avail_bytes // 2 else None,
         )
 
     if shuffle_safetensors_files:
         sorted_files = _shuffle_files(sorted_files)
 
     leftover_state_dict: dict[str, torch.Tensor] = {}
+    read_bytes = 0
     for st_file in tqdm(
         sorted_files,
         desc=loading_desc,
         disable=not enable_tqdm(use_tqdm_on_load),
         bar_format=_BAR_FORMAT,
     ):
+        if prefetch is not None:
+            read_bytes += os.path.getsize(st_file)
+            prefetch.advance(read_bytes)
         if safetensors_load_strategy == "eager":
             with open(st_file, "rb") as f:
                 state_dict = load(f.read())
