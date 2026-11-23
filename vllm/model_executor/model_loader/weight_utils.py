@@ -859,7 +859,11 @@ def drop_checkpoint_cache(
     model_name_or_path: str,
     revision: str | None = None,
     cache_dir: str | None = None,
+    keep_weights: Callable[[str], bool] | None = None,
 ) -> None:
+    """Evict a local checkpoint's shards from the page cache. Shards holding a
+    weight that `keep_weights` accepts stay cached (e.g. for a drafter that
+    loads from the same checkpoint next)."""
     if sys.platform != "linux":
         return
     checkpoint_dirs: list[Path] = []
@@ -900,6 +904,8 @@ def drop_checkpoint_cache(
             index_files = None
         paths.update(Path(f) for f in index_files or () if os.path.isfile(f))
         for path in paths:
+            if keep_weights is not None and _holds_weight(path, keep_weights):
+                continue
             try:
                 with path.open("rb") as file:
                     os.posix_fadvise(file.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
@@ -914,6 +920,14 @@ def drop_checkpoint_cache(
             dropped_bytes / 1024**3,
             checkpoint_dir,
         )
+
+
+def _holds_weight(path: Path, wanted: Callable[[str], bool]) -> bool:
+    """Whether safetensors shard `path` holds a weight `wanted` accepts."""
+    if path.suffix != ".safetensors":
+        return False
+    with safe_open(str(path), framework="pt") as f:
+        return any(wanted(name) for name in f.keys())  # noqa: SIM118
 
 
 def _get_checkpoints_size_bytes(files: list[str]) -> int:
