@@ -162,10 +162,11 @@ class CudaGraphManager:
     Uniform decode batches of query length `q` take graphs of `n` requests, for
     each `q` in `decode_query_lens` and `n` in `decode_request_sizes` (default
     `decode_cudagraph_capture_request_sizes`) up to the requests `q` maps to.
-    With `varlen_decode` (adaptive verification) they take token-keyed graphs of
-    `get_varlen_decode_cudagraph_token_sizes` instead. Other batches, and all
-    batches when one routine runs every batch, take token-keyed graphs of
-    `prefill_cudagraph_capture_token_sizes`.
+    With `varlen_decode` (adaptive verification), decode batches that mix query
+    lengths take token-keyed graphs of `get_varlen_decode_cudagraph_token_sizes`;
+    uniform ones, which verify every draft, keep the graphs above. Other
+    batches, and all batches when one routine runs every batch, take token-keyed
+    graphs of `prefill_cudagraph_capture_token_sizes`.
     """
 
     def __init__(
@@ -340,7 +341,7 @@ class CudaGraphManager:
                         num_active_loras=num_active_loras,
                     )
                 )
-        elif capture_decode:
+        if capture_decode:
             # Attention backends size CUDA graph buffers and pick graph-compatible
             # paths by the recorded max (e.g. FA3 max_num_splits, FlashInfer's
             # CUDA graph decode wrappers), so a wider graph would compute wrongly.
@@ -558,9 +559,14 @@ class CudaGraphManager:
         self._graphs_captured = True
 
     def captured_token_counts(self) -> list[int]:
-        """Sorted token counts with a captured graph, ignoring LoRA variants."""
+        """Sorted token counts of the token-keyed graphs, which mixed batches
+        pad to, ignoring LoRA variants."""
         return sorted(
-            {desc.num_tokens for desc in self.graphs if desc.num_active_loras == 0}
+            {
+                desc.num_tokens
+                for desc in self.graphs
+                if desc.num_active_loras == 0 and desc.uniform_token_count is None
+            }
         )
 
     def dispatch(
