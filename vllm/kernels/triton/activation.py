@@ -108,3 +108,66 @@ def gelu_and_mul_sparse_triton(
 ) -> Tensor:
     assert approximate == "tanh"
     return _gelu_and_mul_sparse_triton_op(x, std_multiplier)
+
+
+# Rows up to which `silu_and_mul_with_clamp` takes the kernel below: decode
+# steps, where the launch chain dominates the cost.
+SILU_AND_MUL_CLAMP_PDL_MAX_ROWS = 64
+
+
+@triton.jit
+def _silu_and_mul_clamp_kernel(
+    x_ptr,
+    out_ptr,
+    x_stride,
+    out_stride,
+    limit,
+    alpha,
+    beta,
+    d: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    launch_pdl: tl.constexpr,
+):
+    """`(clamp(g, max=limit) * sigmoid(alpha * g)) * (clamp(u, +-limit) +
+    beta)` per row, with the rounding of `_C.silu_and_mul_with_clamp`: the
+    activation rounds to the input dtype before the product."""
+    row = tl.program_id(0).to(tl.int64)
+    offsets = tl.program_id(1) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < d
+    if launch_pdl:
+        # The consumer may start (and fetch its weights) now; the producer's
+        # output is read only after it completes.
+        tl.extra.cuda.gdc_launch_dependents()
+        tl.extra.cuda.gdc_wait()
+    gate = tl.load(x_ptr + row * x_stride + offsets, mask=mask, other=0.0)
+    up = tl.load(x_ptr + row * x_stride + d + offsets, mask=mask, other=0.0)
+    gate = tl.minimum(gate.to(tl.float32), limit)
+    up = tl.maximum(tl.minimum(up.to(tl.float32), limit), -limit)
+    sigmoid_denominator = 1.0 + tl.extra.cuda.libdevice.exp(-gate * alpha)
+    activated = tl.math.div_rn(gate, sigmoid_denominator)
+    activated = activated.to(out_ptr.dtype.element_ty).to(tl.float32)
+    out = activated * (up + beta)
+    tl.store(out_ptr + row * out_stride + offsets, out, mask=mask)
+
+
+def silu_and_mul_clamp_pdl(
+    out: Tensor, x: Tensor, limit: float, alpha: float, beta: float
+) -> None:
+    """`_C.silu_and_mul_with_clamp` for decode-sized 2-D inputs, launched with
+    programmatic dependent launch so that it chains between PDL producers and
+    consumers (the decode GEMVs) instead of draining the stream."""
+    rows, d = out.shape
+    block = min(triton.next_power_of_2(d), 1024)
+    _silu_and_mul_clamp_kernel[(rows, triton.cdiv(d, block))](
+        x,
+        out,
+        x.stride(0),
+        out.stride(0),
+        limit,
+        alpha,
+        beta,
+        d=d,
+        BLOCK_SIZE=block,
+        launch_pdl=True,
+        num_warps=max(1, min(8, block // 256)),
+    )
