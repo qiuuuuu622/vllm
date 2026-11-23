@@ -205,6 +205,7 @@ if TYPE_CHECKING:
     VLLM_HUMMING_INPUT_QUANT_CONFIG: dict[str, Any] | None = None
     VLLM_HUMMING_USE_F16_ACCUM: bool = False
     VLLM_HUMMING_MOE_PAD_N: int = 256
+    VLLM_HUMMING_MOE_PAD_K: int = 0
     VLLM_HUMMING_MOE_GEMM_TYPE: Literal["indexed", "grouped", "auto"] | None = None
     VLLM_B12X_MOE_FP4_FORCE_A16: bool = False
     VLLM_SP_MOE_WITHOUT_DP: bool = False
@@ -1715,6 +1716,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # decode engines take 64, prefill engines 128 at most.
     "VLLM_HUMMING_MOE_PAD_N": lambda: int(
         os.environ.get("VLLM_HUMMING_MOE_PAD_N", "256")
+    ),
+    # K multiple of that padding when N is padded below 256; 0 takes one warp K
+    # step (512 activation bits). The kernels' 128-deep K tiles need 128.
+    "VLLM_HUMMING_MOE_PAD_K": lambda: int(
+        os.environ.get("VLLM_HUMMING_MOE_PAD_K", "0")
     ),
     # Whether to use indexed gemm for humming moe
     # if 1, force use indexed gemm
