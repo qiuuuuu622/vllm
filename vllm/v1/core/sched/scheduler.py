@@ -62,7 +62,7 @@ from vllm.v1.core.sched.residual_sjf import (
     get_prefill_token_limits,
     residual_sjf_key,
 )
-from vllm.v1.core.sched.utils import check_stop, remove_all
+from vllm.v1.core.sched.utils import check_stop, fair_shares, remove_all
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.engine import (
     EngineCoreEventType,
@@ -553,6 +553,34 @@ class Scheduler(SchedulerInterface):
         # Reaching max_tokens finishes the request, so no step verifies the drafts.
         return min_num_output_tokens >= request.max_tokens
 
+    def _finishes_in_flight(self, request: Request) -> bool:
+        """Async scheduling: whether the steps in flight are sure to reach the
+        request's max_tokens even if all drafts are rejected, so no further
+        step takes it."""
+        return (
+            request.num_output_placeholders > 0
+            # Placeholders are included in num_computed_tokens; subtract them
+            # and add the tokens in-flight steps are sure to produce.
+            and request.num_computed_tokens
+            + (1 + self._min_in_flight_output_tokens(request))
+            - request.num_output_placeholders
+            >= request.num_prompt_tokens + request.max_tokens
+        )
+
+    def _fair_prefill_caps(self, input_budget: int, threshold: int) -> dict[str, int]:
+        """Each request's chunk cap: `threshold` floored by its max-min fair
+        share of the input budget over the requests that take tokens this
+        step, in KV blocks (`fair_shares`)."""
+        requests = [r for r in self.running if not self._finishes_in_flight(r)]
+        for queue in (self.waiting, self.kv_holding_waiting, self.async_kv_waiting):
+            requests.extend(queue)
+        demands = [
+            r.num_tokens_with_spec + r.num_output_placeholders - r.num_computed_tokens
+            for r in requests
+        ]
+        shares = fair_shares(demands, input_budget, self.block_size)
+        return {r.request_id: max(threshold, s) for r, s in zip(requests, shares)}
+
     def _min_in_flight_output_tokens(self, request: Request) -> int:
         """Min output tokens added by in-flight steps, even if all drafts are
         rejected. At least one, for diffusion (no bonus token per step)."""
@@ -785,7 +813,14 @@ class Scheduler(SchedulerInterface):
             if self.scheduler_config.enable_chunked_prefill and num_chunk_slots > 1
             else 0
         )
+        prefill_caps: dict[str, int] = {}
         if long_prefill_token_threshold > 0 and self.adaptive_long_prefill_threshold:
+            if not self.use_pp:
+                # Floor each request's cap at its fair share of the input
+                # budget, so the requests that take tokens use all of it.
+                prefill_caps = self._fair_prefill_caps(
+                    input_budget, long_prefill_token_threshold
+                )
             # Floor the cap at a fair share of the input budget so it never
             # cuts a request below max_num_batched_tokens / chunk slots.
             long_prefill_token_threshold = max(
@@ -845,16 +880,7 @@ class Scheduler(SchedulerInterface):
                     draft_slots,
                 )
 
-            if (
-                request.num_output_placeholders > 0
-                # Placeholders are included in num_computed_tokens; subtract them
-                # and add the tokens in-flight steps are sure to produce, so no
-                # further steps are needed even if all drafts are rejected.
-                and request.num_computed_tokens
-                + (1 + self._min_in_flight_output_tokens(request))
-                - request.num_output_placeholders
-                >= request.num_prompt_tokens + request.max_tokens
-            ):
+            if self._finishes_in_flight(request):
                 # Async scheduling: Avoid scheduling an extra step when we are sure that
                 # the in-flight steps reach request.max_tokens. We don't schedule
                 # partial draft tokens since this prevents uniform decode optimizations.
@@ -889,8 +915,9 @@ class Scheduler(SchedulerInterface):
                 + request.num_output_placeholders
                 - request.num_computed_tokens
             )
-            if 0 < long_prefill_token_threshold < num_new_tokens:
-                num_new_tokens = long_prefill_token_threshold
+            cap = prefill_caps.get(request.request_id, long_prefill_token_threshold)
+            if 0 < cap < num_new_tokens:
+                num_new_tokens = cap
             num_new_tokens = min(
                 num_new_tokens, token_budget, input_budget - draft_slots
             )
@@ -1443,8 +1470,11 @@ class Scheduler(SchedulerInterface):
                             num_new_tokens = padded_num_tokens
                             pad_spec_decode = True
 
-                    if 0 < long_prefill_token_threshold < num_new_tokens:
-                        num_new_tokens = long_prefill_token_threshold
+                    cap = prefill_caps.get(
+                        request.request_id, long_prefill_token_threshold
+                    )
+                    if 0 < cap < num_new_tokens:
+                        num_new_tokens = cap
 
                     # chunked prefill has to be enabled explicitly to allow
                     # pooling requests to be chunked
