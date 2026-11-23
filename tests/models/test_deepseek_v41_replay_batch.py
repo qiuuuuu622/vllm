@@ -461,6 +461,30 @@ def test_eager_steps_replay_graphs_trimmed_or_not(state):
     assert _prepare(state, dummy, CUDAGraphMode.NONE) == (None, None)
 
 
+def test_replay_graphs_capture_before_the_first_step(state):
+    """An eager model captures its replay graphs before any step has read the
+    KV cache config, as memory profiling does with a KV connector."""
+    descs = []
+
+    def capture_replay_graphs(prepare, stream):
+        desc = BatchExecutionDescriptor(CUDAGraphMode.PIECEWISE, 256, None)
+        prepare(desc)
+        descs.append(state.decoder_replay_layers.replay_batch)
+
+    graphs = MagicMock(max_num_tokens=512, ubatch_idx=0)
+    graphs.capture_replay_graphs.side_effect = capture_replay_graphs
+    state.replay_cudagraphs = [graphs]
+    block_tables = MagicMock()
+    block_tables.get_dummy_block_tables.return_value = BLOCK_TABLES
+    block_tables.get_dummy_slot_mappings.return_value = _slot_mappings(256)
+    state.capture_inner_cudagraphs(
+        InputBuffers(16, 1024, DEVICE), block_tables, [], GROUPS, None
+    )
+    (replay,) = descs
+    assert replay.run_graph is graphs.run
+    assert replay.forward_context.batch_descriptor.num_tokens == 256
+
+
 @pytest.fixture
 def dp_state(state, monkeypatch):
     """`state` on DP rank 0 of 2; `state.other` sets what rank 1 reports
