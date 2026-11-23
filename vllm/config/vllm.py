@@ -1385,17 +1385,22 @@ class VllmConfig:
         # expandable_segments off around its pool (see #40812), so the KV
         # cache allocated within that context lands on stable physical pages
         # even when the env var is set.
-        if "expandable_segments:True" not in os.environ.get(
-            "PYTORCH_CUDA_ALLOC_CONF", ""
-        ):
+        from vllm.device_allocator.alloc_conf import (
+            EXPANDABLE_SEGMENTS,
+            alloc_conf_from_env,
+            conf_flag_enabled,
+        )
+
+        if not conf_flag_enabled(alloc_conf_from_env(), EXPANDABLE_SEGMENTS):
             return
         if self.model_config is not None and (self.model_config.enable_cumem_allocator):
             return
 
         raise ValueError(
             f"KV connector {self.kv_transfer_config.kv_connector} is "
-            "incompatible with PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True "
-            "unless enable_cumem_allocator is also enabled. PyTorch's CUDA VMM "
+            "incompatible with expandable_segments:True (PYTORCH_ALLOC_CONF or "
+            "PYTORCH_CUDA_ALLOC_CONF) unless enable_cumem_allocator is also "
+            "enabled. PyTorch's CUDA VMM "
             "allocator can remap KV cache virtual addresses to different "
             "physical pages, invalidating any pinned/registered KV memory "
             "(e.g. IB memory regions registered by NIXL or Mooncake). Either "
