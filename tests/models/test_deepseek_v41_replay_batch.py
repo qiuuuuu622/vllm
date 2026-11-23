@@ -23,6 +23,7 @@ from vllm.models.deepseek_v41.decoder_replay_layers import DecoderReplayLayers
 from vllm.models.deepseek_v41.nvidia.model_state import (
     DeepseekV41ModelState,
     token_parallel_shard,
+    token_parallel_window_rows,
 )
 from vllm.sampling_params import SamplingParams
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
@@ -562,6 +563,9 @@ def test_zero_prefix_window_warms_gather_and_skips_pad(monkeypatch):
     cfg.model_config.is_multimodal_model = False
     cfg.scheduler_config.max_num_seqs = 16
     cfg.scheduler_config.max_num_batched_tokens = 1024
+    cfg.scheduler_config.max_num_scheduled_tokens = None
+    cfg.scheduler_config.long_prefill_token_threshold = 0
+    cfg.speculative_config = None
     cfg.parallel_config.data_parallel_size = 1
     cfg.parallel_config.prefill_context_parallel_size = 1
     cfg.compilation_config.fast_moe_cold_start = False
@@ -719,3 +723,38 @@ def test_token_parallel_shards_cover_every_row_once(query_lens, num_padded):
             before = start - int(query_start_loc[req])
             assert before + n + past == query_lens[req]
     assert (rows_seen == 1).all()
+
+
+@pytest.mark.parametrize(
+    ("query_lens", "window"),
+    [
+        ([700, 9], 128),
+        ([3000, 50, 4000], 128),
+        ([2048] * 3, 128),
+        ([100] * 10, 128),  # shares shorter than the window
+        ([5, 300, 7], 64),
+    ],
+)
+def test_token_parallel_window_rows_cover_every_cross_rank_read(query_lens, window):
+    """The rows a rank exports are every row another rank's window reads in
+    this step and every request's last window rows, which its next chunk or
+    the decoder reads; only those."""
+    tp_size = 8
+    query_start_loc = np.concatenate(([0], np.cumsum(query_lens)))
+    num_tokens = int(query_start_loc[-1])
+    shard = -(-num_tokens // tp_size)
+    per_rank = token_parallel_window_rows(
+        query_start_loc, num_tokens, shard, tp_size, window
+    )
+    exported = np.zeros(tp_size * shard, dtype=bool)
+    for rank, rows in enumerate(per_rank):
+        assert (rows < shard).all() and (np.diff(rows) > 0).all()
+        exported[rank * shard + rows] = True
+    needed = np.zeros_like(exported)
+    owner = np.arange(num_tokens) // shard
+    for start, end in zip(query_start_loc[:-1], query_start_loc[1:]):
+        needed[max(start, end - window) : end] = True
+        for q in range(start, end):
+            reads = np.arange(max(start, q - window), q)
+            needed[reads[owner[reads] != owner[q]]] = True
+    assert (exported == needed).all()

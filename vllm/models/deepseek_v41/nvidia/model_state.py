@@ -27,7 +27,10 @@ from vllm.models.deepseek_v41.nvidia.decoder_replay_cudagraph import (
     DecoderReplayCudaGraphManager,
 )
 from vllm.triton_utils import tl, triton
-from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadataBuilder
+from vllm.v1.attention.backends.mla.sparse_swa import (
+    DeepseekSparseSWAMetadata,
+    DeepseekSparseSWAMetadataBuilder,
+)
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -283,6 +286,37 @@ def token_parallel_shard(
         later[selected].astype(np.int32),
         shard,
     )
+
+
+def token_parallel_window_rows(
+    query_start_loc: np.ndarray,
+    num_tokens: int,
+    shard: int,
+    tp_size: int,
+    window: int,
+) -> list[np.ndarray]:
+    """Per rank, the rows of its share whose SWA KV the other ranks cache too.
+
+    Each request's last `window` rows feed its next chunk's window (or the
+    decoder's), and the `window` rows before a share's first row, within that
+    row's request, feed the window of that share's first queries. The rows are
+    local to the share, in order.
+    """
+    need = np.zeros(tp_size * shard + 1, dtype=np.int32)
+    starts, ends = query_start_loc[:-1], query_start_loc[1:]
+    np.add.at(need, np.maximum(starts, ends - window), 1)
+    np.add.at(need, ends, -1)
+    for rank in range(1, tp_size):
+        first = rank * shard
+        if first >= num_tokens:
+            break
+        req = int(np.searchsorted(ends, first, side="right"))
+        lo = max(int(starts[req]), first - window)
+        if lo < first:
+            need[lo] += 1
+            need[first] -= 1
+    rows = np.cumsum(need[:-1]) > 0
+    return [np.flatnonzero(rows[r * shard : (r + 1) * shard]) for r in range(tp_size)]
 
 
 class DeepseekV41ModelState(DefaultModelState):
@@ -671,7 +705,67 @@ class DeepseekV41ModelState(DefaultModelState):
             if replay_start is None
             else ReplayAttnMetadata(replay_start[selected_gpu]),
         )
+        self._attach_window_rows(input_batch, metadata, shard, tp_group)
         return {prefix: metadata[prefix] for prefix in prefixes}
+
+    def _attach_window_rows(
+        self,
+        input_batch: InputBatch,
+        metadata: dict[str, Any],
+        shard: int,
+        tp_group: Any,
+    ) -> None:
+        """Have the token-parallel layers exchange only the SWA rows that the
+        other ranks' windows read (`token_parallel_window_rows`) instead of
+        gathering every row. Steps with image spans, whose windows widen
+        inside the span, keep the full gather."""
+        layers = self.decoder_replay_layers
+        if layers is None or (
+            self.mm_prefix_ranges is not None
+            and any(
+                self.mm_prefix_ranges.get(req_id)
+                for req_id in input_batch.req_ids[: input_batch.num_reqs]
+            )
+        ):
+            return
+        tp_size, rank = tp_group.world_size, tp_group.rank_in_group
+        per_rank = token_parallel_window_rows(
+            input_batch.query_start_loc_np[: input_batch.num_reqs + 1],
+            input_batch.num_tokens,
+            shard,
+            tp_size,
+            layers.window,
+        )
+        width = max(8, -(-max(rows.size for rows in per_rank) // 8) * 8)
+        if width >= shard:
+            return
+        export_rows = np.zeros(width, dtype=np.int64)
+        export_rows[: per_rank[rank].size] = per_rank[rank]
+        import_rows = np.zeros(tp_size * width, dtype=np.int64)
+        valid = np.zeros(tp_size * width, dtype=bool)
+        for r, rows in enumerate(per_rank):
+            import_rows[r * width : r * width + rows.size] = r * shard + rows
+            # This rank's own rows go into its cache with its queries.
+            valid[r * width : r * width + rows.size] = r != rank
+        export_gpu = torch.from_numpy(export_rows).to(self.device, non_blocking=True)
+        import_gpu = torch.from_numpy(import_rows).to(self.device, non_blocking=True)
+        valid_gpu = torch.from_numpy(valid).to(self.device, non_blocking=True)
+        built: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+        for prefix in self.token_parallel_prefixes:
+            md = metadata.get(prefix)
+            if not isinstance(md, DeepseekSparseSWAMetadata) or (
+                md.cache_slot_mapping is None or md.cache_positions is None
+            ):
+                continue
+            if id(md) not in built:
+                slots = torch.where(
+                    valid_gpu,
+                    md.cache_slot_mapping.index_select(0, import_gpu),
+                    PAD_SLOT_ID,
+                )
+                positions = md.cache_positions.index_select(0, import_gpu)
+                built[id(md)] = (export_gpu, slots, positions)
+            md.token_parallel_rows = built[id(md)]
 
     def _upload_replay_start(
         self, values: np.ndarray, num_reqs: int, ubatch_idx: int = 0
