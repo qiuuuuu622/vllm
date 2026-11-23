@@ -343,9 +343,11 @@ class FlashInferPcieIpcAllGather:
 
     It takes the tensor-parallel all-gathers of the shard widths tuned at
     setup, of every row count up to the largest CUDA Graph batch whose shard
-    of the widest width fits `_ALL_GATHER_MAX_SHARD_BYTES` (a speculative
-    decode step's draft rows are no graph batch): the vocabulary-parallel
-    logits and the outputs of column-parallel linears that gather them.
+    of the widest width fits `_ALL_GATHER_MAX_SHARD_BYTES`: the
+    vocabulary-parallel logits, the outputs of column-parallel linears that
+    gather them and modules' `tp_all_gather_width` shards. Setup tunes the
+    graph batches and a ladder of row counts (`_tune_batches`); a count in
+    between launches with the next larger tuned batch's configuration.
     """
 
     def __init__(
@@ -362,7 +364,7 @@ class FlashInferPcieIpcAllGather:
         self.workspace: Any | None = None
         self.dtype: torch.dtype | None = None
         self.widths: frozenset[int] = frozenset()
-        self.batches: frozenset[int] = frozenset()
+        self.max_rows = 0
         self.disabled = not _eligible(
             "all-gather", _pcie_ipc_ag_rs_available, self.world_size, tune_group
         )
@@ -379,7 +381,8 @@ class FlashInferPcieIpcAllGather:
         capture_sizes: Sequence[int],
         tune_cache: Path,
     ) -> None:
-        """Allocate the workspace and tune every `(rows, width)` pair."""
+        """Allocate the workspace and tune the `_tune_batches` row counts at
+        every width."""
         if self.disabled or self.workspace is not None:
             return
         widths = sorted({int(w) for w in widths if w * dtype.itemsize % 16 == 0})
@@ -393,7 +396,7 @@ class FlashInferPcieIpcAllGather:
         if max_rows < 1:
             self.disabled = True
             return
-        batches = tuple(range(1, max_rows + 1))
+        batches = _tune_batches(max_rows, sizes)
 
         self.dtype = dtype
         workspace = flashinfer_comm.PcieIpcAllGatherWorkspace(
@@ -410,7 +413,7 @@ class FlashInferPcieIpcAllGather:
         torch.accelerator.synchronize(self.device)
         workspace.rebind_stream()
         self.widths = frozenset(widths)
-        self.batches = frozenset(batches)
+        self.max_rows = max_rows
         logger.info_once(
             "Initialized FlashInfer PCIe IPC all-gather for TP%d, widths=%s, "
             "dtype=%s, max_tokens=%d.",
@@ -421,7 +424,8 @@ class FlashInferPcieIpcAllGather:
         )
 
     def should_use(self, inp: torch.Tensor) -> bool:
-        """Whether `inp`, a `[rows, width]` shard, is a tuned shape."""
+        """Whether `inp`, a `[rows, width]` shard, has a tuned width and at
+        most the tuned rows."""
         return bool(
             not self.disabled
             and self.workspace is not None
@@ -430,7 +434,7 @@ class FlashInferPcieIpcAllGather:
             and inp.is_contiguous()
             and inp.dtype == self.dtype
             and inp.shape[1] in self.widths
-            and inp.shape[0] in self.batches
+            and 0 < inp.shape[0] <= self.max_rows
             and inp.data_ptr() % 16 == 0
         )
 
@@ -451,9 +455,21 @@ class FlashInferPcieIpcAllGather:
             self.workspace = None
 
 
+def _tune_batches(max_rows: int, graph_batches: Sequence[int]) -> tuple[int, ...]:
+    """The all-gather row counts to tune: the CUDA graph batches and a ladder
+    (every count up to 8, then about 1.25x apart) up to `max_rows`."""
+    batches = {rows for rows in graph_batches if rows <= max_rows}
+    rows = 0
+    while rows < max_rows:
+        rows = min(max_rows, rows + 1 if rows < 8 else (5 * rows + 3) // 4)
+        batches.add(rows)
+    return tuple(sorted(batches))
+
+
 def all_gather_widths(models: Iterable[torch.nn.Module]) -> set[int]:
     """Shard widths of the tensor-parallel all-gathers of the models' forward:
-    their vocabulary-parallel LM heads and gathering column-parallel linears."""
+    their vocabulary-parallel LM heads, gathering column-parallel linears and
+    the `tp_all_gather_width` of modules that gather their own shards."""
     from vllm.model_executor.layers.linear import ColumnParallelLinear
     from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 
@@ -467,6 +483,8 @@ def all_gather_widths(models: Iterable[torch.nn.Module]) -> set[int]:
             and module.tp_size > 1
         ):
             widths.add(module.output_size_per_partition)
+        elif getattr(module, "tp_all_gather_width", None):
+            widths.add(module.tp_all_gather_width)
     return widths
 
 

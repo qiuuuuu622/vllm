@@ -189,11 +189,11 @@ def _uninitialized_ag_comm() -> pcie_ipc.FlashInferPcieIpcAllGather:
     comm.workspace = None
     comm.dtype = None
     comm.widths = frozenset()
-    comm.batches = frozenset()
+    comm.max_rows = 0
     return comm
 
 
-def test_all_gather_setup_tunes_every_row_count_up_to_the_largest_shard(
+def test_all_gather_setup_tunes_graph_batches_and_a_ladder_up_to_the_largest_shard(
     monkeypatch, tmp_path
 ):
     workspace = Mock()
@@ -220,28 +220,38 @@ def test_all_gather_setup_tunes_every_row_count_up_to_the_largest_shard(
         group=comm.group,
         max_numel=64 * 16160,
         dtype=torch.bfloat16,
-        tune_batches=tuple(range(1, 65)),
+        # Every count up to 8, the ladder past it and the graph batches.
+        tune_batches=(*range(1, 9), 10, 12, 13, 17, 22, 24, 28, 35, 44, 55, 64),
         tune_cache=str(cache),
     )
     workspace.tune.assert_called_once_with([640, 16160])
-    assert comm.widths == {640, 16160} and comm.batches == set(range(1, 65))
+    assert comm.widths == {640, 16160} and comm.max_rows == 64
+
+
+def test_all_gather_widths_include_modules_that_gather_their_own_shards():
+    class Gathering(torch.nn.Module):
+        tp_all_gather_width = 768
+
+    model = torch.nn.Sequential(Gathering(), torch.nn.Linear(2, 2))
+    assert pcie_ipc.all_gather_widths([model]) == {768}
 
 
 @pytest.mark.parametrize(
     ("shape", "dtype", "expected"),
     [
         ((5, 16160), torch.bfloat16, True),
+        ((3, 16160), torch.bfloat16, True),
         ((6, 16160), torch.bfloat16, False),
         ((6, 2048), torch.bfloat16, False),
         ((6, 16160), torch.float32, False),
     ],
 )
-def test_all_gather_takes_only_tuned_shapes(shape, dtype, expected):
+def test_all_gather_takes_tuned_widths_up_to_the_tuned_rows(shape, dtype, expected):
     comm = _uninitialized_ag_comm()
     comm.workspace = Mock()
     comm.dtype = torch.bfloat16
     comm.widths = frozenset({16160})
-    comm.batches = frozenset(range(1, 6))
+    comm.max_rows = 5
     inp = SimpleNamespace(
         is_cuda=True,
         is_contiguous=lambda: True,
