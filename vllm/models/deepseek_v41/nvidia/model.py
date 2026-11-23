@@ -118,6 +118,7 @@ from ..common.engram import (
     gather_engram_hashes,
 )
 from ..common.mm_preprocess import IMAGE_SENTINEL_BASE_ID, image_sentinel_mask
+from .dspark_checkpoint import is_dspark_checkpoint_weight, shared_dspark_checkpoint
 from .ops.mhc import (
     MHC_OVERLAP_MAX_TOKENS,
     ampere_mhc_max_tokens,
@@ -2329,12 +2330,17 @@ class DeepseekV41LLMForCausalLM(
         self.model.finalize_mhc_broadcast_weights()
         config = self.model.vllm_config
         if config.engram_config and config.engram_config.use_thp:
-            # Loading weights refills the file cache; release it before MADV_COLLAPSE.
+            # Loading weights refills the file cache; release it before
+            # MADV_COLLAPSE. A DSpark drafter loads from this checkpoint next:
+            # its shards stay cached until it has read them.
             model_config = config.model_config
             drop_checkpoint_cache(
                 model_config.model_weights or model_config.model,
                 revision=model_config.revision,
                 cache_dir=config.load_config.download_dir,
+                keep_weights=is_dspark_checkpoint_weight
+                if shared_dspark_checkpoint(config)
+                else None,
             )
             for layer in islice(
                 self.model.layers, self.model.start_layer, self.model.end_layer

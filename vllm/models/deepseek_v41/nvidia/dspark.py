@@ -42,7 +42,10 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
     VocabParallelEmbedding,
 )
-from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+from vllm.model_executor.model_loader.weight_utils import (
+    default_weight_loader,
+    drop_checkpoint_cache,
+)
 from vllm.model_executor.models.qwen3_dspark import (
     DSparkConfidenceHead,
     DSparkMarkovHead,
@@ -60,6 +63,7 @@ from vllm.models.deepseek_v4.nvidia.dspark import (
 )
 
 from ..common.mm_preprocess import IMAGE_SENTINEL_BASE_ID
+from .dspark_checkpoint import shared_dspark_checkpoint
 from .model import (
     DeepseekV4DecoderLayer,
     DeepseekV4MixtureOfExperts,
@@ -386,6 +390,7 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         assert vllm_config.speculative_config is not None
+        self.vllm_config = vllm_config
         self.draft_model_config = vllm_config.speculative_config.draft_model_config
         self.config = self.draft_model_config.hf_config
         self.quant_config = vllm_config.quant_config
@@ -586,6 +591,24 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
         return torch.sigmoid(self.model.confidence_head(head_hidden, markov_embed))
 
     # --- Weight loading ----------------------------------------------------
+
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        """Whether the shared checkpoint's weight `name` is the target's: the
+        loader reads only the shards that hold draft weights."""
+        return self._remap_dspark_name(name) is None
+
+    def process_weights_after_loading(self) -> None:
+        # The target left the shards holding draft weights in the page cache
+        # for this load (`DeepseekV41LLMForCausalLM.process_weights_after_loading`).
+        engram_config = self.vllm_config.engram_config
+        if engram_config and engram_config.use_thp:
+            checkpoint = shared_dspark_checkpoint(self.vllm_config)
+            if checkpoint is not None:
+                drop_checkpoint_cache(
+                    checkpoint,
+                    revision=self.draft_model_config.revision,
+                    cache_dir=self.vllm_config.load_config.download_dir,
+                )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Load the `mtp.{0,1,2}.*` draft weights from the target checkpoint.
