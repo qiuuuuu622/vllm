@@ -407,7 +407,7 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
 
         minimax_m3_msa_warmup(worker)
 
-    # Allocate the exact decode-sized workspace, autotune cache misses, and
+    # Allocate the exact decode-sized workspaces, autotune cache misses, and
     # resolve every CUDA Graph bucket before capture begins.
     # Lazy import: flashinfer_pcie_ipc_all_reduce imports flashinfer.comm,
     # which initializes CUDA at import time and must not run at module scope.
@@ -416,7 +416,7 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
             flashinfer_pcie_ipc_all_reduce,
         )
 
-        flashinfer_pcie_ipc_all_reduce.warmup_flashinfer_pcie_ipc_allreduce(worker)
+        flashinfer_pcie_ipc_all_reduce.warmup_flashinfer_pcie_ipc(worker)
 
     enable_flashinfer_autotune = (
         worker.vllm_config.kernel_config.enable_flashinfer_autotune

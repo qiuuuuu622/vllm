@@ -712,9 +712,9 @@ class GroupCoordinator:
             if ca_comm is not None:
                 maybe_ca_context = ca_comm.capture()  # type: ignore
             if isinstance(self.device_communicator, CudaCommunicator):
-                fi_pcie_ipc_ar_comm = self.device_communicator.fi_pcie_ipc_ar_comm
-                if fi_pcie_ipc_ar_comm is not None:
-                    maybe_fi_pcie_ipc_context = fi_pcie_ipc_ar_comm.capture()
+                maybe_fi_pcie_ipc_context = (
+                    self.device_communicator.flashinfer_pcie_ipc_capture()
+                )
 
             # Capture each group's own comm. A global lookup would double-capture
             aiter_ar_comm = getattr(self.device_communicator, "aiter_ar_comm", None)
