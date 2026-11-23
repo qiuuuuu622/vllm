@@ -8,10 +8,11 @@ it (which own only SWA KV) run on each request's last `window` rows only.
 metadata and a forward context of its own, like a microbatch;
 `DecoderReplayLayers` gathers the layer inputs by its rows, runs the layers
 under that context and scatters the outputs back to batch rows. FULL graphs and
-small PIECEWISE ones keep the layers on the whole batch; larger PIECEWISE graphs
-break out to the replay batch, which may run in a graph of its own
-(decoder_replay_cudagraph.py). Each microbatch of a dual-batch-overlap step has
-a replay batch of its own.
+small PIECEWISE ones keep the layers on the whole batch; eager steps and larger
+PIECEWISE graphs break out to the replay batch, which may run in a graph of its
+own (decoder_replay_cudagraph.py). Each microbatch of a dual-batch-overlap step
+has a replay batch and graphs of its own, and takes one hand-off in the layers
+whether they run in a graph or eagerly, so microbatches stay in lockstep.
 """
 
 from collections.abc import Callable
@@ -27,7 +28,7 @@ from vllm.forward_context import (
     override_forward_context,
 )
 from vllm.model_executor.layers.fused_moe.moe_output import MoEOutput
-from vllm.v1.worker.ubatching import dbo_current_ubatch_id
+from vllm.v1.worker.ubatching import dbo_current_ubatch_id, dbo_handoff_slot
 
 
 @dataclass(slots=True)
@@ -89,7 +90,8 @@ class DecoderReplayLayers:
             self.write_batch_kv(hidden_states, *states)
             if in_piecewise_cudagraph():
                 return self._run_in_graph_break(hidden_states, *states)
-        return self._run(hidden_states, *states)
+        with dbo_handoff_slot():
+            return self._run(hidden_states, *states)
 
     @property
     def replay_batch(self) -> ReplayBatch | None:
@@ -146,17 +148,27 @@ class DecoderReplayLayers:
         inputs = (hidden_states, *states)
         if replay_batch.run_graph is not None:
             with override_forward_context(replay_batch.forward_context):
-                row_outputs = replay_batch.run_graph(rows, inputs)
+                row_outputs = replay_batch.run_graph(inputs, rows)
             return self._scatter(row_outputs, hidden_states.shape[0])
         row_inputs = [None if t is None else t.index_select(0, rows) for t in inputs]
-        return self.run_rows(row_inputs, hidden_states.shape[0])
+        return self._run_rows(row_inputs, hidden_states.shape[0])
 
     def run_rows(
         self, row_inputs: list[torch.Tensor | None], num_tokens: int
     ) -> tuple[torch.Tensor, ...]:
         """Run the replay batch on its rows' layer inputs; returns batch rows."""
+        with dbo_handoff_slot():
+            return self._run_rows(row_inputs, num_tokens)
+
+    def _run_rows(
+        self, row_inputs: list[torch.Tensor | None], num_tokens: int
+    ) -> tuple[torch.Tensor, ...]:
         replay_batch = self.replay_batch
-        assert replay_batch is not None and replay_batch.run_graph is None
+        assert replay_batch is not None
+        if replay_batch.run_graph is not None:
+            with override_forward_context(replay_batch.forward_context):
+                row_outputs = replay_batch.run_graph(row_inputs)
+            return self._scatter(row_outputs, num_tokens)
         if replay_batch.num_padded is not None:
             padding = replay_batch.num_padded - replay_batch.rows.numel()
             row_inputs = [

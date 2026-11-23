@@ -441,6 +441,26 @@ def test_whole_batch_forwards_get_no_replay_batch(state):
     assert _prepare(state, dummy, CUDAGraphMode.NONE) == (None, None)
 
 
+def test_eager_steps_replay_graphs_trimmed_or_not(state):
+    """An eager step runs the replay layers in a graph when one fits, trimmed or
+    not; a batch no graph fits keeps them on its rows eagerly."""
+    graphs = MagicMock(max_num_tokens=512)
+    state.replay_cudagraphs = [graphs]
+    graphs.dispatch.return_value = BatchExecutionDescriptor(
+        CUDAGraphMode.PIECEWISE, 256, None
+    )
+    short = _input_batch([100, 100], [100, 100], [True, True])
+    replay, _ = _prepare(state, short, CUDAGraphMode.NONE)
+    assert replay.rows.tolist() == list(range(200))
+    assert replay.run_graph is graphs.run
+    assert replay.forward_context.batch_descriptor.num_tokens == 256
+    graphs.max_num_tokens = 128  # no graph fits the untrimmed batch
+    assert _prepare(state, short, CUDAGraphMode.NONE) == (None, None)
+    # Dummy batches keep their rows, as profiling measures them.
+    dummy = _input_batch(QUERY_LENS, SEQ_LENS, [False] * 3)
+    assert _prepare(state, dummy, CUDAGraphMode.NONE) == (None, None)
+
+
 @pytest.fixture
 def dp_state(state, monkeypatch):
     """`state` on DP rank 0 of 2; `state.other` sets what rank 1 reports
@@ -561,14 +581,15 @@ def test_zero_prefix_window_warms_gather_and_skips_pad(monkeypatch):
 
 def test_dp_ranks_pad_to_one_replay_graph(dp_state):
     """Every rank pads its replay batch to the graph fitting the largest rank's."""
-    dp_state.replay_cudagraphs = MagicMock()
-    dp_state.replay_cudagraphs.dispatch.return_value = BatchExecutionDescriptor(
+    graphs = MagicMock(max_num_tokens=512)
+    dp_state.replay_cudagraphs = [graphs]
+    graphs.dispatch.return_value = BatchExecutionDescriptor(
         CUDAGraphMode.PIECEWISE, 512, None
     )
     dp_state.other = (True, 300)
     batch = _input_batch(QUERY_LENS, SEQ_LENS, PREFILLING)
     replay, _ = _prepare(dp_state, batch, CUDAGraphMode.NONE)
-    assert dp_state.replay_cudagraphs.dispatch.call_args.args[:2] == (3, 300)
+    assert graphs.dispatch.call_args.args[:2] == (3, 300)
     assert replay.forward_context.batch_descriptor.num_tokens == 512
     is_padding = replay.forward_context.is_padding
     assert is_padding.shape == (512,)

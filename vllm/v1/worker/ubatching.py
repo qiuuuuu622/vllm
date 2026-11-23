@@ -238,6 +238,16 @@ def _current_ubatch_context() -> UBatchContext:
     return _CURRENT_CONTEXTS[_THREAD_ID_TO_CONTEXT[threading.get_ident()]]
 
 
+def dbo_wait_comm_stream() -> None:
+    """Make the calling microbatch's compute stream wait for every collective
+    queued on the comm stream so far, its peer's included; no-op without DBO.
+    Collectives captured in a CUDA graph then never run beside a peer's."""
+    if len(_THREAD_ID_TO_CONTEXT) == 0:
+        return
+    ctx = _current_ubatch_context()
+    ctx.compute_stream.wait_stream(ctx.comm_stream)
+
+
 def dbo_comm_handoff(collective, *args, schedule: str = "all-reduce-overlap", **kwargs):
     """Run `collective` on the DBO comm stream while the other microbatch computes.
 
@@ -254,13 +264,23 @@ def dbo_comm_handoff(collective, *args, schedule: str = "all-reduce-overlap", **
     ctx = _current_ubatch_context()
     ctx.switch_to_comm_sync(schedule)
     output = collective(*args, **kwargs)
+    _resume_compute(ctx, schedule)
+    return output
+
+
+def _resume_compute(ctx: UBatchContext, schedule: str) -> None:
+    """End a hand-off begun on the comm stream: yield to the peer, or just
+    wait for the comm stream inside a `dbo_handoff_slot` whose hand-off was
+    taken."""
     if ctx.handoff_taken:
         ctx.switch_to_compute_sync()
-        return output
+        return
     ctx.yield_and_switch_from_comm_to_compute(schedule)
     if ctx.handoff_taken is False:
         ctx.handoff_taken = True
-    return output
+
+
+dbo_resume_compute = _register_ubatch_function(_resume_compute)
 
 
 @contextmanager

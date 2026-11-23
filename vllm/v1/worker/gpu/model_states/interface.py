@@ -149,6 +149,11 @@ class ModelState(ABC):
         """Hook run after the KV cache tensors are allocated and bound."""
         return None
 
+    def has_inner_cudagraphs(self) -> bool:
+        """Whether `capture_inner_cudagraphs` captures graphs of its own, which
+        eager model steps run too."""
+        return False
+
     def capture_inner_cudagraphs(
         self,
         input_buffers: InputBuffers,
@@ -158,7 +163,7 @@ class ModelState(ABC):
         stream: torch.cuda.Stream | None = None,
     ) -> None:
         """Capture the CUDA graphs this state runs inside the model's forward,
-        on `stream`: the model graphs' capture stream."""
+        on `stream`: the model graphs' capture stream, if any."""
         return None
 
     def get_additional_cg_support(self) -> tuple[AttentionCGSupport, str | None]:
