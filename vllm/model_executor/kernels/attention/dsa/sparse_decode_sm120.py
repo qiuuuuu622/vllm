@@ -80,6 +80,7 @@ def sparse_decode_topk(
     candidate_blocks: torch.Tensor,
     candidate_block_size: int,
     topk_indices: torch.Tensor,
+    expansions: dict | None = None,
 ) -> None:
     """Top-k request-local positions of each decode row among its candidates.
 
@@ -93,6 +94,8 @@ def sparse_decode_topk(
         candidate_blocks: [rows, K] int32 candidate block ids, -1 padded.
         candidate_block_size: Positions per candidate block.
         topk_indices: [rows, topk] int32 output, -1 padded.
+        expansions: A step's cache of the expanded candidate blocks, shared
+            by the layers that read the same candidates and row ends.
 
     """
     rows, heads, head_dim = q.shape
@@ -100,10 +103,23 @@ def sparse_decode_topk(
     page_kv = kv_cache.shape[1]
     assert kv_cache.dtype == torch.uint8 and kv_cache.stride(0) % 4 == 0
     assert page_kv % candidate_block_size == 0 and rows % block_table.shape[0] == 0
-    zeros = torch.zeros(rows, dtype=torch.int32, device=q.device)
-    sparse_indices, end = candidate_blocks_to_sparse_indices(
-        candidate_blocks, zeros, row_ends, candidate_block_size, candidate_block_size
-    )
+    key = (candidate_blocks.data_ptr(), rows, row_ends.data_ptr())
+    cached = None if expansions is None else expansions.get(key)
+    if cached is None:
+        zeros = torch.zeros(rows, dtype=torch.int32, device=q.device)
+        cached = (
+            zeros,
+            *candidate_blocks_to_sparse_indices(
+                candidate_blocks,
+                zeros,
+                row_ends,
+                candidate_block_size,
+                candidate_block_size,
+            ),
+        )
+        if expansions is not None:
+            expansions[key] = cached
+    zeros, sparse_indices, end = cached
     width = sparse_indices.shape[1] * candidate_block_size
     assert width >= topk and width % _TILE == 0
     logits = torch.empty(rows, width, dtype=torch.float32, device=q.device)

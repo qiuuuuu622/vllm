@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
@@ -717,6 +717,9 @@ class DeepSeekV32IndexerDecodeMetadata:
     write_max_decode_len: int = 0
     indices: torch.Tensor | None = None
     query_start_loc: torch.Tensor | None = None
+    # The candidate consumers' expanded candidate blocks of this step, by
+    # `sparse_decode_topk`'s key: the source writes them once per step.
+    candidate_expansions: dict = field(default_factory=dict)
 
 
 @dataclass
