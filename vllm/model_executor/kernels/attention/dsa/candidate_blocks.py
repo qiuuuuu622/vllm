@@ -3,12 +3,14 @@
 
 import torch
 
+from vllm import _custom_ops as ops
 from vllm.model_executor.kernels.attention.dsa.sparse_mqa_logits import has_deep_select
 from vllm.model_executor.layers.indexer_topk import (
     deep_select_topk,
     get_deep_select_stride_requirement,
     is_deep_select_supported,
 )
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import round_up
 
@@ -182,7 +184,8 @@ def select_candidate_blocks(
     nblocks = triton.cdiv(width, block_size)
     score_dtype = score_dtype or logits.dtype
     # Logits are max_model_len wide (CUDA-graph static) but rows are shorter:
-    # DeepSelect stops at each row's valid block count. Order does not matter.
+    # DeepSelect, or else the per-row top-k, stops at each row's valid block
+    # count. Order does not matter.
     use_deep_select = has_deep_select() and nblocks >= topk_blocks
     if use_deep_select:
         in_align, out_align = get_deep_select_stride_requirement()
@@ -195,6 +198,14 @@ def select_candidate_blocks(
         )
     else:
         scores = logits.new_empty((rows, nblocks), dtype=score_dtype)
+    use_per_row = (
+        not use_deep_select
+        and current_platform.is_cuda()
+        and score_dtype == torch.float32
+        and out.dtype == torch.int32
+        and out.shape[1] == topk_blocks
+        and out.is_contiguous()
+    )
     valid_blocks = torch.empty(rows, dtype=torch.int32, device=logits.device)
     _block_scores_kernel[(rows, 32)](
         logits,
@@ -212,10 +223,22 @@ def select_candidate_blocks(
         row_ks is not None,
         row_repeat,
         TILE=128,
-        FULL_WIDTH=not use_deep_select,
+        FULL_WIDTH=not (use_deep_select or use_per_row),
     )
     if use_deep_select:
         deep_select_topk(scores, topk_blocks, end=valid_blocks, output_idx=out)
+        return
+    if use_per_row:
+        ops.top_k_per_row_prefill(
+            scores,
+            torch.zeros_like(valid_blocks),
+            valid_blocks,
+            out,
+            rows,
+            scores.stride(0),
+            scores.stride(1),
+            topk_blocks,
+        )
         return
     # Keep the existing top-k tie behavior.
     top = scores.topk(min(topk_blocks, nblocks), dim=-1)
