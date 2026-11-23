@@ -14,6 +14,7 @@ from vllm.model_executor.custom_op import CustomOp
 from vllm.platforms import CpuArchEnum, current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.collection_utils import LazyDict
+from vllm.utils.torch_utils import direct_register_custom_op, eager_bypass_custom_op
 
 logger = init_logger(__name__)
 
@@ -243,11 +244,26 @@ class SiluAndMulWithClamp(CustomOp):
         return gate * torch.sigmoid(self.alpha * gate) * (up + self.beta)
 
     def forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
+        if self.chains_launches(x):
+            return _silu_and_mul_clamp_pdl(x, self.swiglu_limit, self.alpha, self.beta)
         d = x.shape[-1] // 2
         output_shape = x.shape[:-1] + (d,)
         out = torch.empty(output_shape, dtype=x.dtype, device=x.device)
         self.op(out, x, self.swiglu_limit, self.alpha, self.beta)
         return out
+
+    @staticmethod
+    def chains_launches(x: torch.Tensor) -> bool:
+        """Whether `x` goes through `vllm::silu_and_mul_clamp_pdl`, which
+        chains decode-sized batches between PDL producers and consumers (the
+        decode GEMVs). Only static properties are checked here; the op reads
+        the row count at run time, so a compiled graph keeps the choice."""
+        return (
+            x.ndim == 2
+            and x.stride(-1) == 1
+            and x.dtype in (torch.bfloat16, torch.float16)
+            and current_platform.is_arch_support_pdl()
+        )
 
     def forward_hip(self, x: torch.Tensor) -> torch.Tensor:
         # Limit the ROCm _C path to the default case to avoid the
@@ -261,6 +277,38 @@ class SiluAndMulWithClamp(CustomOp):
             f"swiglu_limit={self.swiglu_limit!r}, "
             f"alpha={self.alpha!r}, beta={self.beta!r}"
         )
+
+
+def _silu_and_mul_clamp_pdl_impl(
+    x: torch.Tensor, limit: float, alpha: float, beta: float
+) -> torch.Tensor:
+    from vllm.kernels.triton.activation import (
+        SILU_AND_MUL_CLAMP_PDL_MAX_ROWS,
+        silu_and_mul_clamp_pdl,
+    )
+
+    out = x.new_empty((x.shape[0], x.shape[1] // 2))
+    if 0 < x.shape[0] <= SILU_AND_MUL_CLAMP_PDL_MAX_ROWS:
+        silu_and_mul_clamp_pdl(out, x, limit, alpha, beta)
+    else:
+        torch.ops._C.silu_and_mul_with_clamp(out, x, limit, alpha, beta)
+    return out
+
+
+def _silu_and_mul_clamp_pdl_fake(
+    x: torch.Tensor, limit: float, alpha: float, beta: float
+) -> torch.Tensor:
+    return x.new_empty((x.shape[0], x.shape[1] // 2))
+
+
+direct_register_custom_op(
+    op_name="silu_and_mul_clamp_pdl",
+    op_func=_silu_and_mul_clamp_pdl_impl,
+    fake_impl=_silu_and_mul_clamp_pdl_fake,
+)
+_silu_and_mul_clamp_pdl = eager_bypass_custom_op(
+    "silu_and_mul_clamp_pdl", _silu_and_mul_clamp_pdl_impl
+)
 
 
 # --8<-- [start:mul_and_silu]
