@@ -66,6 +66,12 @@ weight its own counters.
 
 `default_config` picks the split for a shape and device (its docstring
 gives the model); `fp8_gemv` takes an explicit one too.
+
+Inverse RoPE. With `InverseRope`, `x` is heads of `head_dim` columns whose
+last `rope_dim` hold GPT-J pairs rotated by the row's position, as attention
+outputs them; the CTA rotates its pairs back in shared memory once the x
+tile has landed (FP32, rounded to BF16 as a separate rotation kernel would),
+having read the positions and cos/sin rows before the grid dependency wait.
 """
 
 from dataclasses import dataclass
@@ -88,7 +94,7 @@ from vllm.cute_utils.codecs import (
     store_u32,
     ticket,
 )
-from vllm.cute_utils.cvt import fp32x2_to_bf16x2
+from vllm.cute_utils.cvt import bf16x2_to_fp32x2, fp32x2_to_bf16x2
 from vllm.utils.torch_utils import current_stream
 
 TILE_ROWS = 16  # weight rows of one MMA tile (its M)
@@ -173,6 +179,74 @@ def load_shared_word(shared: Int32, *, loc=None, ip=None) -> Uint32:
             "ld.shared.u32 $0, [$1];",
             "=r,r",
             True,
+            loc,
+            ip,
+        )
+    )
+
+
+@dsl_user_op
+def store_shared_word(shared: Int32, value: Uint32, *, loc=None, ip=None) -> None:
+    """Store one word of shared memory."""
+    _asm(
+        None,
+        [
+            Int32(shared).ir_value(loc=loc, ip=ip),
+            Uint32(value).ir_value(loc=loc, ip=ip),
+        ],
+        "st.shared.u32 [$0], $1;",
+        "r,r",
+        True,
+        loc,
+        ip,
+    )
+
+
+@dsl_user_op
+def load_global_i64(address: Int64, *, loc=None, ip=None) -> Int64:
+    """One int64 of global memory."""
+    return Int64(
+        _asm(
+            T.i64(),
+            [Int64(address).ir_value(loc=loc, ip=ip)],
+            "ld.global.s64 $0, [$1];",
+            "=l,l",
+            True,
+            loc,
+            ip,
+        )
+    )
+
+
+@dsl_user_op
+def load_global_f32(address: Int64, *, loc=None, ip=None) -> Float32:
+    """One FP32 of global memory."""
+    return Float32(
+        _asm(
+            T.f32(),
+            [Int64(address).ir_value(loc=loc, ip=ip)],
+            "ld.global.f32 $0, [$1];",
+            "=f,l",
+            True,
+            loc,
+            ip,
+        )
+    )
+
+
+@dsl_user_op
+def rope_fma(value, cos, other, sin, *, subtract=False, loc=None, ip=None):
+    """`value * cos + other * sin` (or `- other * sin`) with the product
+    `other * sin` rounded first, as the Triton rotation contracts it."""
+    return Float32(
+        _asm(
+            T.f32(),
+            [Float32(v).ir_value(loc=loc, ip=ip) for v in (value, cos, other, sin)],
+            "{ .reg .f32 product; mul.rn.f32 product, $3, $4; "
+            + ("neg.f32 product, product; " if subtract else "")
+            + "fma.rn.f32 $0, $1, $2, product; }",
+            "=f,f,f,f,f",
+            False,
             loc,
             ip,
         )
@@ -309,6 +383,16 @@ class GemvConfig:
         return k // GROUP // (self.warps_k * self.groups)
 
 
+@dataclass(frozen=True)
+class InverseRope:
+    """GPT-J inverse RoPE on `x`: the last `rope_dim` columns of every
+    `head_dim` are pairs rotated back by the row's position, with
+    `cos_sin_cache[position] = cos (rope_dim / 2) || sin (rope_dim / 2)`."""
+
+    head_dim: int
+    rope_dim: int
+
+
 class Fp8Gemv:
     """`y = x . dequant(W)^T` for one weight shape and `x_tiles` x 8 rows
     of `x`; see the module docstring."""
@@ -321,6 +405,7 @@ class Fp8Gemv:
         config: GemvConfig,
         block_scales: bool = False,
         pdl: bool = False,
+        rope: InverseRope | None = None,
     ):
         assert n % TILE_ROWS == 0 and k % GROUP == 0
         # Programmatic dependent launch: let the next kernel launch at once and
@@ -367,6 +452,17 @@ class Fp8Gemv:
             self.x_words + self.w_words,
             self.warps_k * self.x_rows * self.red_stride,
         )
+        self.rope = rope
+        if rope is not None:
+            # A CTA's columns hold whole heads or lie inside one head.
+            assert k % rope.head_dim == 0 and rope.rope_dim % 2 == 0
+            assert (
+                self.cta_cols % rope.head_dim == 0 or rope.head_dim % self.cta_cols == 0
+            )
+            self.rope_head_dim = rope.head_dim
+            self.rope_dim = rope.rope_dim
+            self.rope_heads = max(1, self.cta_cols // rope.head_dim)
+            self.rope_pairs = rope.rope_dim // 2
 
     def smem_bytes(self) -> int:
         """Shared memory of one CTA (alignment padding included)."""
@@ -381,6 +477,8 @@ class Fp8Gemv:
         y: Int64,
         partials: Int64,
         counters: Int64,
+        positions: Int64,
+        cos_sin: Int64,
         rows: Int32,
         x_stride: Int32,
         y_stride: Int32,
@@ -395,7 +493,18 @@ class Fp8Gemv:
             last: cute.struct.MemRange[Int32, 1]
 
         self.kernel(
-            weight, scales, x, y, partials, counters, rows, x_stride, y_stride, Storage
+            weight,
+            scales,
+            x,
+            y,
+            partials,
+            counters,
+            positions,
+            cos_sin,
+            rows,
+            x_stride,
+            y_stride,
+            Storage,
         ).launch(
             grid=(self.row_blocks, self.splits, 1),
             block=[self.threads, 1, 1],
@@ -414,6 +523,8 @@ class Fp8Gemv:
         y: Int64,
         partials: Int64,
         counters: Int64,
+        positions: Int64,
+        cos_sin: Int64,
         rows: Int32,
         x_stride: Int32,
         y_stride: Int32,
@@ -473,6 +584,41 @@ class Fp8Gemv:
                     scale_base + c * 4,
                     scales + (Int64(r) * scale_k + Int64(column)) * 4,
                 )
+        # Inverse RoPE: this thread's pairs, with their cos/sin read now.
+        rope_pairs = []
+        if cutlass.const_expr(self.rope is not None):
+            head_dim = self.rope_head_dim
+            rope_dim = self.rope_dim
+            pairs = self.rope_pairs
+            per_row = self.rope_heads * pairs
+            rope_total = self.x_rows * per_row
+            rope_col0 = split * self.cta_cols
+            rope_head0 = rope_col0 // head_dim
+            for it in cutlass.range_constexpr(
+                (rope_total + self.threads - 1) // self.threads
+            ):
+                rope_c = tid + it * self.threads
+                rope_r = rope_c // per_row
+                rope_p = rope_c % pairs
+                rope_local = (
+                    (rope_head0 + rope_c % per_row // pairs) * head_dim
+                    + (head_dim - rope_dim)
+                    + 2 * rope_p
+                    - rope_col0
+                )
+                rope_cos = Float32(1.0)
+                rope_sin = Float32(0.0)
+                if (
+                    rope_c < rope_total
+                    and rope_r < rows
+                    and rope_local >= 0
+                    and rope_local < self.cta_cols
+                ):
+                    position = load_global_i64(positions + Int64(rope_r) * 8)
+                    row = cos_sin + position * (rope_dim * 4)
+                    rope_cos = load_global_f32(row + Int64(rope_p) * 4)
+                    rope_sin = load_global_f32(row + Int64(pairs + rope_p) * 4)
+                rope_pairs.append((rope_c, rope_r, rope_local, rope_cos, rope_sin))
         if cutlass.const_expr(self.pdl):
             cute.arch.cp_async_commit_group()
             cute.arch.griddepcontrol_wait()
@@ -507,6 +653,24 @@ class Fp8Gemv:
                 cute.arch.cp_async_commit_group()
             cute.arch.cp_async_wait_group(groups)
         cute.arch.barrier()
+        if cutlass.const_expr(self.rope is not None):
+            for rope_c, rope_r, rope_local, rope_cos, rope_sin in rope_pairs:
+                if (
+                    rope_c < rope_total
+                    and rope_r < rows
+                    and rope_local >= 0
+                    and rope_local < self.cta_cols
+                ):
+                    word = x_base + (rope_r * self.row_words + rope_local // 2) * 4
+                    even, odd = bf16x2_to_fp32x2(load_shared_word(word))
+                    store_shared_word(
+                        word,
+                        fp32x2_to_bf16x2(
+                            rope_fma(even, rope_cos, odd, rope_sin),
+                            rope_fma(odd, rope_cos, even, rope_sin, subtract=True),
+                        ),
+                    )
+            cute.arch.barrier()
 
         # ---- decode and multiply, one 32-column group at a time ----
         acc = cute.make_rmem_tensor(cute.make_layout((self.x_tiles, 4)), Float32)
@@ -760,12 +924,13 @@ def _kernel(
     config: GemvConfig,
     block_scales: bool,
     pdl: bool,
+    rope: InverseRope | None = None,
 ):
     """`Fp8Gemv` compiled for a device."""
     with torch.accelerator.device_index(device_index):
         return cute.compile(
-            Fp8Gemv(n, k, x_tiles, config, block_scales, pdl),
-            *(Int64(0),) * 6,
+            Fp8Gemv(n, k, x_tiles, config, block_scales, pdl, rope),
+            *(Int64(0),) * 8,
             *(Int32(1),) * 3,
             make_fake_stream(),
         )
@@ -785,6 +950,9 @@ def fp8_gemv(
     config: GemvConfig | None = None,
     counters: torch.Tensor | None = None,
     pdl: bool = False,
+    rope: InverseRope | None = None,
+    positions: torch.Tensor | None = None,
+    cos_sin_cache: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """`x [M, K] . dequant(W)^T` as BF16 `[M, N]`, for `M <= 48`.
 
@@ -793,6 +961,8 @@ def fp8_gemv(
     `[N / 128, K / 128]` of 128 x 128 blocks; `x` is BF16 with 16-byte
     aligned rows. `config` overrides `default_config`. `counters` (int32,
     zero, at least `N / 16`) replaces the device's shared ticket counters.
+    `rope` rotates `x` back first, by int64 `positions [M]` and the FP32
+    `cos_sin_cache [max_position, rope_dim]`.
     """
     rows, k = x.shape
     n = weight.shape[0] * TILE_ROWS
@@ -819,13 +989,23 @@ def fp8_gemv(
     assert n // TILE_ROWS // config.warps_n <= counters.numel()
     work = splits * X_TILE * x_tiles * n if splits > 1 else 0
     partials = torch.empty(work, dtype=torch.float32, device=x.device)
-    _kernel(device, n, k, x_tiles, config, block_scales, pdl)(
+    rope_args = (0, 0)
+    if rope is not None:
+        assert positions is not None and cos_sin_cache is not None
+        assert positions.dtype == torch.int64 and positions.shape[0] >= rows
+        assert positions.stride(0) == 1
+        assert cos_sin_cache.dtype == torch.float32 and cos_sin_cache.is_contiguous()
+        assert cos_sin_cache.shape[1] == rope.rope_dim
+        rope_args = (positions.data_ptr(), cos_sin_cache.data_ptr())
+    _kernel(device, n, k, x_tiles, config, block_scales, pdl, rope)(
         Int64(weight.data_ptr()),
         Int64(scales.data_ptr()),
         Int64(x.data_ptr()),
         Int64(out.data_ptr()),
         Int64(partials.data_ptr()),
         Int64(counters.data_ptr()),
+        Int64(rope_args[0]),
+        Int64(rope_args[1]),
         Int32(rows),
         Int32(x.stride(0)),
         Int32(out.stride(0)),
