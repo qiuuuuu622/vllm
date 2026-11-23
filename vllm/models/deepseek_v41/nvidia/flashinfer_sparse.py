@@ -594,6 +594,35 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             return kv_cache
         return kv_cache.unsqueeze(-2)
 
+    @property
+    def _kv_cache_format(self) -> str:
+        return "fp8_dsv41_inline" if self.kv_mxfp8 else "fp8"
+
+    @staticmethod
+    def _row_span(cache: torch.Tensor) -> int:
+        """Rows between blocks of a `(blocks, block_size, 1, record)` cache."""
+        return cache.stride(0) // cache.stride(1)
+
+    def _swa_record_rows(
+        self, metadata: "DeepseekSparseSWAMetadata", phase: str, cache: torch.Tensor
+    ) -> torch.Tensor:
+        """The phase's SWA slots, as FlashInfer reads inline records: rows of
+        the whole cache (`row * record bytes`), whose blocks sit `_row_span`
+        rows apart in the packed layout."""
+        slots = getattr(metadata, f"{phase}_swa_indices")
+        if not self.kv_mxfp8:
+            return slots
+        rows = metadata.record_rows.get(phase)
+        if rows is None:
+            block_size = metadata.block_size
+            rows = torch.where(
+                slots >= 0,
+                slots // block_size * self._row_span(cache) + slots % block_size,
+                slots,
+            )
+            metadata.record_rows[phase] = rows
+        return rows
+
     @classmethod
     def get_padded_num_q_heads(cls, num_heads: int) -> int:
         return pad_to_supported_q_heads(num_heads)
@@ -801,22 +830,26 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             )
             cache = attn_metadata.decode_global_topk
             if key not in cache:
+                assert kv_cache is not None
                 cache[key] = compute_global_topk_indices_and_lens(
                     topk_indices,
                     swa_metadata.token_to_req_indices,
                     attn_metadata.block_table[:num_decodes],
                     attn_metadata.block_size // self.compress_ratio,
                     swa_metadata.is_valid_token[:num_decode_tokens],
+                    row_span=self._row_span(self._as_sparse_cache(kv_cache))
+                    if self.kv_mxfp8
+                    else None,
                 )
             global_indices, extra_sparse_lengths = cache[key]
             extra_sparse_indices = global_indices.view(num_decode_tokens, 1, -1)
 
-        swa_indices = swa_metadata.decode_swa_indices
+        swa_cache = self._as_sparse_cache(self.swa_cache_layer.kv_cache)
+        assert swa_metadata.decode_swa_indices is not None
+        swa_indices = self._swa_record_rows(swa_metadata, "decode", swa_cache)
         swa_lens = swa_metadata.decode_swa_lens
-        assert swa_indices is not None
         assert swa_lens is not None
         q = self._prepare_query(q, output)
-        swa_cache = self._as_sparse_cache(self.swa_cache_layer.kv_cache)
         extra_cache = self._as_sparse_cache(kv_cache) if kv_cache is not None else None
         if extra_cache is not None and extra_sparse_indices is None:
             raise RuntimeError(
@@ -835,6 +868,7 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             swa_topk_lens=swa_lens,
             extra_sparse_indices=extra_sparse_indices,
             extra_sparse_topk_lens=extra_sparse_lengths,
+            kv_cache_format=self._kv_cache_format,
         )
 
     def _forward_prefill(
@@ -896,6 +930,9 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                     attn_metadata.block_table,
                     attn_metadata.block_size // self.compress_ratio,
                     swa_metadata.is_valid_token[prefill_token_slice],
+                    row_span=self._row_span(self._as_sparse_cache(compressed_k_cache))
+                    if self.kv_mxfp8 and compressed_k_cache is not None
+                    else None,
                 )
             extra_sparse_indices, extra_sparse_lengths = cache[key]
 
@@ -904,6 +941,9 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
 
         q = self._prepare_query(q, output)
         swa_kv_paged = self._as_sparse_cache(swa_k_cache)
+        prefill_swa_indices = self._swa_record_rows(
+            swa_metadata, "prefill", swa_kv_paged
+        )
         if swa_only:
             extra_kv_paged = None
         else:
@@ -940,7 +980,7 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             )
 
             q_chunk = q[query_start:query_end]
-            swa_indices_chunk = swa_metadata.prefill_swa_indices[query_start:query_end]
+            swa_indices_chunk = prefill_swa_indices[query_start:query_end]
             swa_lens_chunk = swa_metadata.prefill_swa_lens[query_start:query_end]
             if extra_kv_paged is not None and extra_sparse_indices_chunk is None:
                 raise RuntimeError(
@@ -959,4 +999,5 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                 swa_topk_lens=swa_lens_chunk,
                 extra_sparse_indices=extra_sparse_indices_chunk,
                 extra_sparse_topk_lens=extra_sparse_lengths_chunk,
+                kv_cache_format=self._kv_cache_format,
             )

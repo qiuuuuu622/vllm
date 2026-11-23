@@ -227,12 +227,15 @@ def _indexer_k_cache_head_dim(index_head_dim: int, use_fp4_kv: bool) -> int:
 # bytes -- only in its SM100 sparse-decode kernels. Every other arch keeps the
 # V4 record: 448 fp8 NoPE + 64 bf16 RoPE plus 7 UE8M0 scales of 64 dims and a
 # pad byte (584 B, 576 B pages). The Ampere kernels decode the V4.1 records
-# too (nvidia/specialized_decode/ampere).
+# too (nvidia/specialized_decode/ampere), and SM12x does through FlashInfer's
+# inline records with VLLM_DSV41_MXFP8_KV.
 def _use_v41_mxfp8_kv_record() -> bool:
     if current_platform.is_device_capability_family(100):
         return True
     if not current_platform.is_cuda():
         return False
+    if current_platform.is_device_capability_family(120):
+        return envs.VLLM_DSV41_MXFP8_KV
     from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import is_ampere
 
     return is_ampere()
