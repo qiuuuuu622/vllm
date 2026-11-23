@@ -483,6 +483,22 @@ def test_drop_checkpoint_cache_keeps_shards_with_wanted_weights(tmp_path, monkey
     assert released == ["target.safetensors"]
 
 
+@pytest.mark.parametrize("node_rank", [0, 1])
+def test_drop_checkpoint_cache_evicts_once_per_node(tmp_path, monkeypatch, node_rank):
+    """Under torch.distributed, one rank per node evicts between two world
+    barriers: no rank evicts shards another rank is still reading."""
+    (tmp_path / "weights.safetensors").touch()
+    events = []
+    world = Mock(barrier=lambda: events.append("barrier"))
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(weight_utils, "get_world_group", lambda: world)
+    monkeypatch.setattr(weight_utils, "_node_rank", lambda: (node_rank, 8))
+    monkeypatch.setattr("os.posix_fadvise", lambda *_: events.append("evict"))
+    drop_checkpoint_cache(str(tmp_path))
+    evictions = ["evict"] if node_rank == 0 else []
+    assert events == ["barrier", *evictions, "barrier"]
+
+
 @pytest.mark.parametrize(
     "dtype",
     [
