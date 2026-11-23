@@ -16,7 +16,13 @@ pytestmark = pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA onl
 VOCAB, RANK, N_SPEC, REQS = 129280, 256, 5, 64
 
 
-def _sample(fused: bool, temps: torch.Tensor, base: torch.Tensor, seed: int):
+def _sample(
+    fused: bool,
+    temps: torch.Tensor,
+    base: torch.Tensor,
+    seed: int,
+    confidence: bool = False,
+):
     from vllm.models.deepseek_v41.nvidia.ops.fused_markov import FusedMarkovSampler
     from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 
@@ -32,10 +38,13 @@ def _sample(fused: bool, temps: torch.Tensor, base: torch.Tensor, seed: int):
         compute_draft_logits=lambda h: base,
         markov_embed=lambda ids: F.embedding(ids, w1),
         markov_bias=lambda e: F.linear(e, w2),
+        compute_confidence=lambda h, e: e.float().sum(-1).sigmoid(),
     )
     s.num_speculative_steps, s.temperature = N_SPEC, temps
     s._draft_topk = s.acceptance_estimator = s.draft_watermarker = None
-    s._d2t_scatter_index, s.use_confidence_head, s.use_fp64_gumbel = None, False, False
+    s._d2t_scatter_index, s.use_fp64_gumbel = None, False
+    s.use_confidence_head = confidence
+    s.draft_token_confidence_probs = torch.zeros(REQS, N_SPEC, device="cuda")
     s._fuse_markov_bias = False
     cache = torch.zeros(REQS, N_SPEC, VOCAB, dtype=base.dtype, device="cuda")
     s.draft_logits = SimpleNamespace(values=cache, row_mapping=None)
@@ -52,11 +61,12 @@ def _sample(fused: bool, temps: torch.Tensor, base: torch.Tensor, seed: int):
     hidden = torch.empty(REQS * N_SPEC, 1, device="cuda")
     if fused:
         with torch.device("cuda"):
-            sampler = FusedMarkovSampler(REQS, VOCAB, RANK, base.dtype)
+            sampler = FusedMarkovSampler(REQS, VOCAB, RANK, base.dtype, N_SPEC)
         assert sampler(s, REQS, hidden)
     else:
         DSparkSpeculator._sample_sequential(s, REQS, hidden)
-    return s.draft_tokens, cache, s.sample_idx_mapping[::N_SPEC]
+    out = s.draft_token_confidence_probs if confidence else cache
+    return s.draft_tokens, out, s.sample_idx_mapping[::N_SPEC]
 
 
 def test_greedy_and_cache_match_loop():
@@ -69,6 +79,19 @@ def test_greedy_and_cache_match_loop():
     assert torch.equal(cache[temps == 0], ref_cache[temps == 0])
     # Sampled requests draw other tokens than Gumbel-max, so only step 0 agrees.
     assert torch.equal(cache[:, 0], ref_cache[:, 0])
+
+
+def test_confidences_match_loop():
+    """The fused chain feeds the confidence head every step's Markov embedding."""
+    base = (torch.randn(REQS * N_SPEC, VOCAB, device="cuda") * 3).to(torch.bfloat16)
+    temps = torch.tensor([0.0, 1.0], device="cuda").repeat(REQS // 2)
+    ref_tok, ref_conf, slots = _sample(False, temps, base, 1, confidence=True)
+    tok, conf, _ = _sample(True, temps, base, 1, confidence=True)
+    greedy = temps[slots] == 0
+    assert torch.equal(tok[greedy], ref_tok[greedy])
+    assert torch.equal(conf[greedy], ref_conf[greedy])
+    # Step 0 reads the anchor's embedding on every row.
+    assert torch.equal(conf[:, 0], ref_conf[:, 0])
 
 
 def test_sampled_tokens_follow_softmax():

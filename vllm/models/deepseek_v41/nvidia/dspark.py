@@ -434,6 +434,7 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
         # sample a full draft-logits cache with plain Gumbel noise. SM80 and
         # SM90 replace it unless the option is false.
         spec_config = vllm_config.speculative_config
+        self.adaptive_verification = spec_config.enable_adaptive_verification
         extra = vllm_config.additional_config
         if not isinstance(extra, dict):
             extra = {}
@@ -443,7 +444,13 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
                 or extra.get("dspark_fused_markov", is_ampere() or is_hopper())
             )
             and spec_config.draft_sample_method == "probabilistic"
-            and not spec_config.enable_adaptive_verification
+            # Adaptive verification reads the confidence head (the sampler
+            # feeds it every step's Markov embedding); without the head it
+            # fits an estimator on draft logits this sampler does not return.
+            and (
+                not spec_config.enable_adaptive_verification
+                or self.model.confidence_head is not None
+            )
             and not vllm_config.model_config.use_fp64_gumbel
             and getattr(vllm_config, "watermark_config", None) is None
             and not vllm_config.parallel_config.enable_batch_sharded_sampling
@@ -454,6 +461,7 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
                 self.config.vocab_size,
                 self.config.dspark_markov_rank,
                 self.draft_model_config.dtype,
+                spec_config.num_speculative_tokens,
             )
             # The sharded chain's settings, for build_specialized_decode.
             self.markov_cache_dtype = vllm_config.model_config.head_dtype
@@ -481,7 +489,9 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
         self.specialized_decode = target.for_draft(self.model)
         self.logits_processor = SpecializedDecodeLogitsProcessor(self.config.vocab_size)
         fused = getattr(self, "sample_sequential", None)
-        if isinstance(fused, FusedMarkovSampler):
+        # The sharded chain feeds no confidence head, which adaptive
+        # verification reads.
+        if isinstance(fused, FusedMarkovSampler) and not self.adaptive_verification:
             from .specialized_decode.sampling.sharded_markov import (
                 build_sharded_markov_sampling,
             )
