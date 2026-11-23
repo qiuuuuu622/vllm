@@ -418,7 +418,7 @@ class DeepseekCompressor(nn.Module):
         if rotary_emb is not None and pcp_size == 1:
             main_cache = self._static_forward_context[self.k_cache_prefix].kv_cache
             main_slots = cast(Any, attn_metadata[self.k_cache_prefix]).slot_mapping
-            if main_cache.dtype == torch.uint8 and main_cache.shape[-1] == 584:
+            if main_cache.dtype == torch.uint8 and main_cache.shape[-1] in (584, 528):
                 kv_cache, kv_slot_mapping = main_cache, main_slots
                 cos_sin_cache = rotary_emb.cos_sin_cache
 

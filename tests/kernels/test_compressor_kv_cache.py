@@ -1301,8 +1301,11 @@ def test_v41_compressor_metadata_maps_tokens_to_their_ring():
 
 
 @pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="Triton kernel")
+@pytest.mark.parametrize("row_bytes", [584, 528])
 @pytest.mark.parametrize("compress_ratio", [1, 2])
-def test_v41_compressor_inserts_main_cache_in_compression_launch(compress_ratio):
+def test_v41_compressor_inserts_main_cache_in_compression_launch(
+    compress_ratio, row_bytes
+):
     from vllm.forward_context import ForwardContext, override_forward_context
     from vllm.models.deepseek_v41.compressor import (
         CompressorMetadata,
@@ -1342,7 +1345,7 @@ def test_v41_compressor_inserts_main_cache_in_compression_launch(compress_ratio)
     norm = torch.randn(512, dtype=torch.bfloat16, device=device)
     angles = torch.randn(max(starts) + max(lengths), 32, device=device) * 3
     rotary = SimpleNamespace(cos_sin_cache=torch.cat((angles.cos(), angles.sin()), -1))
-    cache_stride = math.ceil(cache_block * 584 / 576) * 576
+    cache_stride = math.ceil(cache_block * row_bytes / 576) * 576
     state = torch.randn(num_reqs + 1, capacity, 1024, device=device)
     cache = torch.randint(
         256, (2 * num_reqs, cache_stride), dtype=torch.uint8, device=device
@@ -1370,7 +1373,8 @@ def test_v41_compressor_inserts_main_cache_in_compression_launch(compress_ratio)
             _static_forward_context={
                 "k_cache": SimpleNamespace(
                     kv_cache=kv_cache.as_strided(
-                        (2 * num_reqs, cache_block, 584), (cache_stride, 584, 1)
+                        (2 * num_reqs, cache_block, row_bytes),
+                        (cache_stride, row_bytes, 1),
                     )
                 )
             },
