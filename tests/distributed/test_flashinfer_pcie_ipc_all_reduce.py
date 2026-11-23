@@ -31,6 +31,7 @@ def _uninitialized_comm() -> pcie_ipc.FlashInferPcieIpcAllReduce:
     comm.hidden_dim = 0
     comm.widths = frozenset()
     comm.dtype = None
+    comm.max_bytes = None
     return comm
 
 
@@ -93,6 +94,28 @@ def test_should_use_only_prepared_hidden_shape(shape, dtype, contiguous, expecte
         dim=lambda: len(shape),
         shape=shape,
         dtype=dtype,
+    )
+
+    assert comm.should_use(inp) is expected
+
+
+@pytest.mark.parametrize(("rows", "expected"), [(144, True), (192, False)])
+def test_should_use_leaves_large_inputs_to_the_next_backend(rows, expected):
+    comm = _uninitialized_comm()
+    comm.world_size = 8
+    comm.max_bytes = pcie_ipc._ALL_REDUCE_MAX_BYTES[8]
+    comm.widths = frozenset({5120})
+    comm.dtype = torch.bfloat16
+    comm.workspace = Mock()
+    comm.workspace.supports.return_value = True
+    inp = SimpleNamespace(
+        is_cuda=True,
+        is_contiguous=lambda: True,
+        dim=lambda: 2,
+        shape=(rows, 5120),
+        dtype=torch.bfloat16,
+        numel=lambda: rows * 5120,
+        element_size=lambda: 2,
     )
 
     assert comm.should_use(inp) is expected

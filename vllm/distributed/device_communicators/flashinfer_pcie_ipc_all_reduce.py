@@ -35,6 +35,10 @@ _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16)
 # Largest rank-local shard the tensor-parallel all-gather is tuned for and
 # takes. Larger gathers are bandwidth-bound, and tuning time grows with it.
 _ALL_GATHER_MAX_SHARD_BYTES = 2 << 20
+# Largest all-reduce input, by TP size, the all-reduce takes; larger ones go to
+# the next backend (NCCL). RTX PRO 6000 TP8, BF16 [rows, 5120] in graph replay:
+# 90 vs 95 us at 144 rows, 129 vs 116 us at 192 and 323 vs 179 us at 384.
+_ALL_REDUCE_MAX_BYTES = {8: 3 << 19}
 
 try:
     import flashinfer.comm as flashinfer_comm
@@ -131,6 +135,7 @@ class FlashInferPcieIpcAllReduce:
         self.hidden_dim = 0
         self.widths: frozenset[int] = frozenset()
         self.dtype: torch.dtype | None = None
+        self.max_bytes = _ALL_REDUCE_MAX_BYTES.get(self.world_size)
         # Setup is deferred until kernel_warmup, where the model hidden size and
         # exact CUDA Graph buckets are known. Until then dispatch falls through.
         self.disabled = not _eligible(
@@ -305,6 +310,10 @@ class FlashInferPcieIpcAllReduce:
             and inp.dim() == 2
             and inp.shape[1] in self.widths
             and inp.dtype == self.dtype
+            and (
+                self.max_bytes is None
+                or inp.numel() * inp.element_size() <= self.max_bytes
+            )
             and workspace.supports(inp)
         )
 
