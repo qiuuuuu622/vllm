@@ -145,6 +145,11 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
     # The alignment of the next call's top-k ids from a fused routing kernel
     # (`routing_alignment_block_size`), consumed by that call.
     routing_alignment: RoutingAlignment | None = None
+    # Programmatic dependent launch for every Humming kernel; None leaves it to
+    # Humming's per-shape heuristic. Humming's scheduler reads the routing
+    # before its dependency wait, so only routing kernels that never trigger
+    # their dependents early may feed a PDL launch.
+    use_pdl: bool | None = None
 
     def __init__(
         self,
@@ -253,6 +258,7 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             expert_tokens=expert_tokens if layout == "grouped_mask" else None,
             scatter_idx=scatter_idx,
             num_valid_tokens=num_valid_tokens,
+            use_pdl=self.use_pdl,
             **activation_kwargs,
         )
         input_scale = group_scales if mode.has_group_scale else token_scales
@@ -272,6 +278,7 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         from vllm.utils.humming import humming_forward
 
         index = 1 if sublayer_name == "w13" else 2
+        kwargs.setdefault("use_pdl", self.use_pdl)
         return humming_forward(
             self.humming_configs[sublayer_name],
             inputs=inputs,
