@@ -563,6 +563,9 @@ def test_zero_prefix_window_warms_gather_and_skips_pad(monkeypatch):
     cfg.model_config.is_multimodal_model = False
     cfg.scheduler_config.max_num_seqs = 16
     cfg.scheduler_config.max_num_batched_tokens = 1024
+    cfg.scheduler_config.max_num_scheduled_tokens = None
+    cfg.scheduler_config.long_prefill_token_threshold = 0
+    cfg.speculative_config = None
     cfg.parallel_config.data_parallel_size = 1
     cfg.parallel_config.prefill_context_parallel_size = 1
     cfg.compilation_config.fast_moe_cold_start = False
