@@ -746,6 +746,8 @@ def compute_global_topk_indices_and_lens(
 
     With `row_span`, the ids are rows of the whole cache whose blocks are
     `row_span` rows apart (`block * row_span + offset`) instead of slots.
+    Local indices past the block table count as invalid: a top-k over
+    non-finite scores can emit them, and the lookup must not read past it.
     """
     num_tokens = topk_indices.shape[0]
     global_topk_indices = torch.empty_like(topk_indices)
@@ -760,6 +762,7 @@ def compute_global_topk_indices_and_lens(
         token_to_req_indices,
         block_table,
         block_table.stride(0),
+        block_table.shape[-1] * block_size,
         block_size,
         block_size if row_span is None else row_span,
         is_valid_token,
@@ -779,6 +782,7 @@ def _compute_global_topk_indices_and_lens_kernel(
     token_to_req_indices_ptr,
     block_table_ptr,
     block_table_stride: tl.constexpr,
+    num_local_indices: tl.constexpr,
     block_size: tl.constexpr,
     row_span: tl.constexpr,
     is_valid_token_ptr,
@@ -798,7 +802,7 @@ def _compute_global_topk_indices_and_lens_kernel(
             mask=mask,
             other=-1,
         )
-        is_valid = local_idx >= 0
+        is_valid = (local_idx >= 0) & (local_idx < num_local_indices)
 
         block_indices = local_idx // block_size
         block_numbers = tl.load(
