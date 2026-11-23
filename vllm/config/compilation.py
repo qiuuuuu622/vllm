@@ -821,11 +821,11 @@ class CompilationConfig:
     None (default): the request-count grid up to
     `max_decode_cudagraph_capture_requests`.
 
-    With adaptive verification, the target model's decode batches mix query
-    lengths, so they take token-keyed FULL graphs instead: the token-count grid
-    up to `max_decode_cudagraph_capture_requests * (1 + num_speculative_tokens)`
-    tokens, within `max_decode_cudagraph_capture_tokens`. These request counts
-    then set the draft decode graphs alone."""
+    With adaptive verification, the target model's decode batches that mix
+    query lengths take token-keyed FULL graphs instead: the token-count grid up
+    to `max_decode_cudagraph_capture_requests * (1 + num_speculative_tokens)`
+    tokens, within `max_decode_cudagraph_capture_tokens`. Its uniform decode
+    batches, which verify every draft, still take these request counts."""
     max_decode_cudagraph_capture_requests: int | None = Field(default=None, ge=0)
     """Largest request count of a decode CUDA graph; with adaptive verification
     it also bounds the verify graphs' tokens (see

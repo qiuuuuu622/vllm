@@ -38,6 +38,7 @@ def make_manager(
         prefill_len=SimpleNamespace(np=np.ones(num_reqs, dtype=np.int32)),
     )
     manager.cost_tables = (np.zeros(num_reqs + 1), verify_cost_ms)
+    manager.uniform_verify_cost = None
     manager._max_total_logits = 1 << 30
     manager.num_bonus_tokens = 1
     return manager
@@ -359,6 +360,26 @@ def test_budget_verifies_every_draft_unless_trimming_saves_enough():
     assert manager._batch_budget[2] == 4
 
 
+def test_full_budget_is_priced_on_the_uniform_decode_graph():
+    # Token-keyed graphs pad 6 tokens to 8, so dropping two drafts looks 20%
+    # cheaper; the uniform graph runs all 6 at the 4-token cost: keep them.
+    manager = make_manager(
+        np.array([[0.9, 0.9, 0.5, 0.5, 0.5]], dtype=np.float32),
+        np.array([1.0, 1.0, 1.0, 1.0, 1.0, 1.25, 1.25, 1.25, 1.25]),
+    )
+    manager.req_states.req_id_to_index = {"r": 0}
+    num_tokens = {"r": 6}
+    drafts = {"r": [1, 2, 3, 4, 5]}
+
+    manager.get_num_tokens(num_tokens, drafts)
+    assert manager._batch_budget is not None
+    assert manager._batch_budget[2] == 3
+
+    manager.uniform_verify_cost = np.array([np.nan, 1.0])
+    manager.get_num_tokens(num_tokens, drafts)
+    assert manager._batch_budget[2] == 5
+
+
 def test_profiled_batches_seed_cost_curves_via_consumer(monkeypatch):
     manager = AdaptiveVerificationManager.__new__(AdaptiveVerificationManager)
     manager.req_states = SimpleNamespace(max_num_batched_tokens=4096, max_num_reqs=64)
@@ -368,19 +389,23 @@ def test_profiled_batches_seed_cost_curves_via_consumer(monkeypatch):
     monkeypatch.setattr(
         manager,
         "set_cost_curves",
-        lambda draft, verify: curves.update(draft=draft, verify=verify),
+        lambda draft, verify, uniform: curves.update(
+            draft=draft, verify=verify, uniform=uniform
+        ),
     )
 
     timings = [
         StepTimingSample(
-            forward_ms=float(batch["num_tokens"]),
+            forward_ms=float(batch["num_tokens"]) / (2 if uniform else 1),
             drafter_ms=1.0,
             num_target_tokens=batch["num_tokens"],
             num_reqs=batch["num_tokens"] // 8,
             # Only the captured sizes replay a graph; the tail sizes run eager.
             full_cudagraph=batch["num_tokens"] <= 1024,
+            uniform_token_count=8 if uniform else None,
         )
-        for batch in manager.batches_to_profile([8, 1024])
+        for batch in manager.batches_to_profile([8, 1024], [1, 4])
+        for uniform in (bool(batch.get("uniform_decode")),)
     ]
     manager.set_initial_cost_curves(timings)
 
@@ -395,7 +420,9 @@ def test_profiled_batches_seed_cost_curves_via_consumer(monkeypatch):
     # Eager batches must not contribute to the draft curve: keyed by request
     # count they would land inside the captured range and, once made monotonic,
     # smear that eager cost across every larger request count.
-    assert curves["draft"] == [(1, 1.0), (128, 1.0)]
+    assert curves["draft"] == [(1, 1.0), (4, 1.0), (128, 1.0)]
+    # Uniform decode graphs: 1 and 4 requests of 8 tokens, keyed by requests.
+    assert curves["uniform"] == [(1, 4.0), (4, 16.0)]
 
 
 def test_compact_batch_preserves_totals_and_bounds():

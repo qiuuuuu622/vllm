@@ -33,6 +33,8 @@ class StepTimingSample:
     num_target_tokens: int
     num_reqs: int
     full_cudagraph: bool
+    # Query length of the uniform decode graph the step replayed, if any.
+    uniform_token_count: int | None = None
 
 
 def _timing_event() -> torch.Event:
@@ -57,8 +59,10 @@ class StepTimingCollector:
     def __init__(self):
         self._collecting = False
         self._step: StepTimingEvents | None = None
-        self._batch = (False, 0, 0)
-        self._timed: list[tuple[StepTimingEvents, tuple[bool, int, int]]] = []
+        self._batch: tuple[bool, int, int, int | None] = (False, 0, 0, None)
+        self._timed: list[
+            tuple[StepTimingEvents, tuple[bool, int, int, int | None]]
+        ] = []
 
     @contextlib.contextmanager
     def collect(self) -> Generator[list[StepTimingSample]]:
@@ -85,13 +89,29 @@ class StepTimingCollector:
                 num_target_tokens,
                 num_reqs,
                 full_cudagraph,
+                uniform_token_count,
             )
-            for events, (full_cudagraph, num_target_tokens, num_reqs) in timed
+            for events, (
+                full_cudagraph,
+                num_target_tokens,
+                num_reqs,
+                uniform_token_count,
+            ) in timed
         )
 
-    def record_batch(self, input_batch: "InputBatch", full_cudagraph: bool) -> None:
+    def record_batch(
+        self,
+        input_batch: "InputBatch",
+        full_cudagraph: bool,
+        uniform_token_count: int | None = None,
+    ) -> None:
         """Costs from different execution modes must not share a cost curve."""
-        self._batch = (full_cudagraph, input_batch.num_tokens, input_batch.num_reqs)
+        self._batch = (
+            full_cudagraph,
+            input_batch.num_tokens,
+            input_batch.num_reqs,
+            uniform_token_count,
+        )
 
     def forward_start(self) -> None:
         if self._collecting:
