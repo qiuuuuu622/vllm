@@ -1294,7 +1294,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         assert self.cudagraph_manager is not None
         with self.step_timing.collect() as timings:
             for batch in self.adaptive_verification.batches_to_profile(
-                self.cudagraph_manager.captured_token_counts()
+                self.cudagraph_manager.captured_token_counts(),
+                self.cudagraph_manager.captured_decode_request_counts(
+                    self.decode_query_len
+                ),
             ):
                 self._dummy_run(**batch, skip_eplb=True)
         self.adaptive_verification.set_initial_cost_curves(timings)
@@ -2243,7 +2246,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
 
         self.step_timing.record_batch(
-            input_batch, batch_desc.cg_mode == CUDAGraphMode.FULL
+            input_batch,
+            batch_desc.cg_mode == CUDAGraphMode.FULL,
+            batch_desc.uniform_token_count,
         )
         self.step_timing.forward_start()
 

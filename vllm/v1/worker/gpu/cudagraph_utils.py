@@ -569,6 +569,19 @@ class CudaGraphManager:
             }
         )
 
+    def captured_decode_request_counts(self, query_len: int) -> list[int]:
+        """Sorted request counts of the uniform decode graphs of `query_len`,
+        ignoring LoRA variants."""
+        return sorted(
+            {
+                desc.num_reqs
+                for desc in self.graphs
+                if desc.num_active_loras == 0
+                and desc.uniform_token_count == query_len
+                and desc.num_reqs is not None
+            }
+        )
+
     def dispatch(
         self,
         num_reqs: int,

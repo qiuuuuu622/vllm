@@ -251,6 +251,8 @@ class AdaptiveVerificationManager:
         self._max_total_logits = max_total_logits
         self.query_start_loc = query_start_loc
         self.cost_tables: tuple[np.ndarray, np.ndarray] | None = None
+        # Verify cost by request count of batches that verify every draft.
+        self.uniform_verify_cost: np.ndarray | None = None
         # Largest cudagraph-captured token count; above it nothing pads.
         self._cudagraph_limit = 0
         self._batch_budget: tuple[dict[str, int], dict[str, int], int] | None = None
@@ -315,8 +317,12 @@ class AdaptiveVerificationManager:
                 resets.append(req_idx)
         self._confidence_probs[req_idx].fill_(1.0)
 
-    def batches_to_profile(self, capture_sizes: list[int]) -> Iterator[dict[str, int]]:
-        """Dummy-run kwargs whose step timings seed the cost tables.
+    def batches_to_profile(
+        self, capture_sizes: list[int], decode_request_counts: Iterable[int] = ()
+    ) -> Iterator[dict[str, int | bool]]:
+        """Dummy-run kwargs whose step timings seed the cost tables: the
+        token-keyed graph sizes `capture_sizes` and the uniform decode graphs of
+        `decode_request_counts` requests, which verify every draft.
 
         Run these inside StepTimingCollector.collect(), then hand the block's
         timings to set_initial_cost_curves."""
@@ -332,11 +338,17 @@ class AdaptiveVerificationManager:
                 size = min(size * 2, max_num_tokens)
                 tail_sizes.add(size)
             tail_sizes -= set(capture_sizes)
+        context_len = envs.VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN
         for num_tokens in capture_sizes + sorted(tail_sizes):
             for _ in range(_PROFILE_REPLAYS):
+                yield {"num_tokens": num_tokens, "context_len": context_len}
+        query_len = self.num_speculative_steps + self.num_bonus_tokens
+        for num_reqs in decode_request_counts:
+            for _ in range(_PROFILE_REPLAYS):
                 yield {
-                    "num_tokens": num_tokens,
-                    "context_len": envs.VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN,
+                    "num_tokens": num_reqs * query_len,
+                    "uniform_decode": True,
+                    "context_len": context_len,
                 }
 
     def set_initial_cost_curves(self, samples: list[StepTimingSample]) -> None:
@@ -356,17 +368,27 @@ class AdaptiveVerificationManager:
             (s.num_reqs, s.drafter_ms) for s in samples if s.full_cudagraph
         )
         verify_curve = median_curve(
-            (s.num_target_tokens, s.forward_ms) for s in samples
+            (s.num_target_tokens, s.forward_ms)
+            for s in samples
+            if s.uniform_token_count is None
         )
-        self.set_cost_curves(draft_curve, verify_curve)
+        # A batch that verifies every draft replays its uniform decode graph.
+        query_len = self.num_speculative_steps + self.num_bonus_tokens
+        uniform_curve = median_curve(
+            (s.num_reqs, s.forward_ms)
+            for s in samples
+            if s.uniform_token_count == query_len
+        )
+        self.set_cost_curves(draft_curve, verify_curve, uniform_curve)
 
     def set_cost_curves(
         self,
         draft_curve: list[tuple[int, float]],
         verify_curve: list[tuple[int, float]],
+        uniform_curve: list[tuple[int, float]] | None = None,
     ) -> None:
-        draft_curve, verify_curve = get_tp_group().broadcast_object(
-            (draft_curve, verify_curve), src=0
+        draft_curve, verify_curve, uniform_curve = get_tp_group().broadcast_object(
+            (draft_curve, verify_curve, uniform_curve), src=0
         )
         if not draft_curve or not verify_curve:
             raise RuntimeError(
@@ -381,7 +403,22 @@ class AdaptiveVerificationManager:
             self.req_states.max_num_batched_tokens,
             self._cudagraph_limit,
         )
-        logger.debug("DSpark cost tables: %s", self.cost_tables)
+        self.uniform_verify_cost = None
+        if uniform_curve:
+            # A uniform batch pads to the next captured request count; batches
+            # past the largest take the token-keyed graphs instead.
+            sizes, costs = np.asarray(uniform_curve, dtype=np.float64).T
+            costs = np.maximum.accumulate(costs)
+            num_reqs = np.arange(self.req_states.max_num_reqs + 1)
+            index = np.searchsorted(sizes, num_reqs, side="left")
+            self.uniform_verify_cost = np.where(
+                index < len(sizes), costs[np.minimum(index, len(sizes) - 1)], np.nan
+            )
+        logger.debug(
+            "DSpark cost tables: %s, uniform decode: %s",
+            self.cost_tables,
+            self.uniform_verify_cost,
+        )
 
     def record_confidences(
         self, confidence_probs: torch.Tensor, input_batch: "InputBatch"
@@ -463,6 +500,15 @@ class AdaptiveVerificationManager:
                 + 1
             ]
         )
+        if (
+            self.uniform_verify_cost is not None
+            and num_non_draft_tokens_total == num_reqs
+            and max_draft_budget == num_reqs * self.num_speculative_steps
+            and bool((scheduled_drafts == self.num_speculative_steps).all())
+            and np.isfinite(self.uniform_verify_cost[num_reqs])
+        ):
+            # Every draft verified: the batch replays its uniform decode graph.
+            costs[-1] = draft_cost_ms[num_reqs] + self.uniform_verify_cost[num_reqs]
         num_drafts_per_req = {
             req_id: int(num_drafts)
             for req_id, num_drafts in zip(req_ids, scheduled_drafts, strict=True)
