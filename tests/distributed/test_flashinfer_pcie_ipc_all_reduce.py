@@ -29,6 +29,7 @@ def _uninitialized_comm() -> pcie_ipc.FlashInferPcieIpcAllReduce:
     comm.ag_workspace = None
     comm.rs_workspace = None
     comm.hidden_dim = 0
+    comm.widths = frozenset()
     comm.dtype = None
     return comm
 
@@ -50,6 +51,7 @@ def test_setup_uses_exact_graph_capacity(monkeypatch, tmp_path):
         dtype=torch.bfloat16,
         capture_sizes=[32, 8, 16, 32],
         tune_cache=cache,
+        widths=[4096, 16384],
     )
 
     factory.assert_called_once_with(
@@ -59,11 +61,12 @@ def test_setup_uses_exact_graph_capacity(monkeypatch, tmp_path):
         tune_batches=(8, 16, 32),
         tune_cache=str(cache),
     )
+    # A wider output takes the capture sizes that fit the workspace.
     workspace.tune.assert_called_once_with(
-        [4096], dtype=torch.bfloat16, tune_group=comm.tune_group
+        [4096, 16384], dtype=torch.bfloat16, tune_group=comm.tune_group
     )
     workspace.prepare.assert_called_once_with(
-        [(8, 4096), (16, 4096), (32, 4096)], dtype=torch.bfloat16
+        [(8, 4096), (16, 4096), (32, 4096), (8, 16384)], dtype=torch.bfloat16
     )
     assert workspace.rebind_stream.call_count == 2
 
@@ -80,6 +83,7 @@ def test_setup_uses_exact_graph_capacity(monkeypatch, tmp_path):
 def test_should_use_only_prepared_hidden_shape(shape, dtype, contiguous, expected):
     comm = _uninitialized_comm()
     comm.hidden_dim = 4096
+    comm.widths = frozenset({4096})
     comm.dtype = torch.bfloat16
     comm.workspace = Mock()
     comm.workspace.supports.return_value = True

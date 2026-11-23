@@ -460,6 +460,7 @@ class DeepseekV4DecoderLayer(nn.Module):
                     use_sequence_parallel=self.use_sequence_parallel,
                     prefix=f"{prefix}.engram",
                     prefetch_stream=engram_prefetch_stream,
+                    row_parallel_wkv=True,
                 )
 
         self.rms_norm_eps = config.rms_norm_eps
@@ -1997,6 +1998,12 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                     )
                     weight_loader(param, loaded_weight)
                     loaded_params.add(name)
+                    # Engram.wkv_row: this rank's input rows of the same wkv.
+                    row_name = name.replace(".engram.wkv.", ".engram.wkv_row.")
+                    if row_name != name and row_name in params_dict:
+                        row_param = params_dict[row_name]
+                        row_param.weight_loader(row_param, loaded_weight)
+                        loaded_params.add(row_name)
                     continue
 
         return loaded_params

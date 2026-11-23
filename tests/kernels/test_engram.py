@@ -346,6 +346,110 @@ def test_sharded_engram_loads_and_matches_tp1(tp_size, quantized, monkeypatch):
                 torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
 
 
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
+@pytest.mark.parametrize("quantized", [False, True])
+def test_row_parallel_wkv_matches_replicated(quantized, monkeypatch):
+    """Small steps all-reduce each rank's heads times its rows of `wkv_row`,
+    loaded from the checkpoint's `wkv` like the replicated layer, and update
+    the stream like the replicated `wkv` on the gathered heads."""
+    from vllm.model_executor.layers import linear
+
+    tp_size, num_tokens, hc_mult, dim = 4, 6, 4, 256
+    config = SimpleNamespace(hidden_size=dim, hc_mult=hc_mult, rms_norm_eps=1e-6)
+    # Each rank's heads span one 128-wide weight block, as in the model.
+    layout = SimpleNamespace(max_ngram_size=3, n_heads=2, head_dim=128)
+    n_hash_cols = (layout.max_ngram_size - 1) * layout.n_heads
+    local_heads = n_hash_cols // tp_size
+    quant_config = None
+    if quantized:
+        quant_config = DeepseekV4FP8Config.from_config(
+            {
+                "quant_method": "fp8",
+                "activation_scheme": "dynamic",
+                "weight_block_size": [32, 32],
+                "scale_fmt": "ue8m0",
+            }
+        )
+
+    torch.manual_seed(0)
+    hidden_states = torch.randn(
+        num_tokens, hc_mult, dim, dtype=torch.bfloat16, device="cuda"
+    )
+    rows = torch.randn(
+        num_tokens, n_hash_cols, layout.head_dim, dtype=torch.bfloat16, device="cuda"
+    )
+    q_weight = torch.randn(hc_mult, dim, dtype=torch.bfloat16, device="cuda")
+    k_weight = torch.randn(hc_mult, dim, dtype=torch.bfloat16, device="cuda")
+    hash_ids = torch.zeros(num_tokens, n_hash_cols, dtype=torch.int32, device="cuda")
+    rank = 0
+
+    def table(*args):
+        return SimpleNamespace(tp_size=tp_size, dp_size=1, n_hash_cols=n_hash_cols)
+
+    monkeypatch.setattr(Engram, "_create_embedding", table)
+    monkeypatch.setattr(Engram, "_init_staging", lambda *args: None)
+    monkeypatch.setattr(Engram, "embed", lambda self, hash_ids: rows)
+    monkeypatch.setattr(
+        Engram,
+        "_ready_rows",
+        lambda self, n: rows[:n, rank * local_heads : (rank + 1) * local_heads],
+    )
+    tp = SimpleNamespace(world_size=tp_size, rank_in_group=0)
+    monkeypatch.setattr(parallel_state, "_TP", tp)
+
+    checkpoint: dict[str, torch.Tensor] = {}
+    ranks = []
+    for rank in range(tp_size):
+        tp.rank_in_group = rank
+        with (
+            set_current_vllm_config(VllmConfig()),
+            set_default_torch_dtype(torch.bfloat16),
+            torch.device("cuda"),
+        ):
+            engram = Engram(
+                config, quant_config, layout, 0, False, "engram", row_parallel_wkv=True
+            )
+        assert engram.wkv_row is not None
+        for name, param in engram.wkv.named_parameters():
+            if name not in checkpoint:
+                tensor = _checkpoint_tensor(param)
+                if name.startswith("weight_scale"):
+                    # MXFP8 checkpoints store a scale per 32 x 32 block; the
+                    # loader repeats it over the block's rows.
+                    tensor = tensor[::32].contiguous()
+                checkpoint[name] = tensor.cuda()
+            param.weight_loader(param, checkpoint[name])
+            row_param = engram.wkv_row.get_parameter(name)
+            row_param.weight_loader(row_param, checkpoint[name])
+        for layer in (engram.wkv, engram.wkv_row):
+            layer.quant_method.process_weights_after_loading(layer)
+        engram.q_weight.data.copy_(q_weight)
+        engram.k_weight.data.copy_(k_weight)
+        ranks.append(engram)
+
+    monkeypatch.setattr(engram_ops, "ROW_PARALLEL_WKV_MAX_ROWS", 0)
+    expected = ranks[0](hidden_states, hash_ids)
+    monkeypatch.setattr(engram_ops, "ROW_PARALLEL_WKV_MAX_ROWS", num_tokens)
+
+    partials: list[torch.Tensor] = []
+
+    def record(x):
+        partials.append(x.clone())
+        return x
+
+    def reduce(x):
+        return torch.stack(partials).float().sum(0).to(x.dtype)
+
+    for all_reduce in (record, reduce):
+        monkeypatch.setattr(linear, "tensor_model_parallel_all_reduce", all_reduce)
+        for rank, engram in enumerate(ranks):
+            tp.rank_in_group = rank
+            actual = engram(hidden_states, hash_ids)
+            if all_reduce is reduce:
+                # Each rank's partial output is rounded to BF16 before the sum.
+                torch.testing.assert_close(actual, expected, rtol=2e-2, atol=4e-2)
+
+
 def _hash_state() -> NgramHashState:
     state = NgramHashState.__new__(NgramHashState)
     torch.nn.Module.__init__(state)
