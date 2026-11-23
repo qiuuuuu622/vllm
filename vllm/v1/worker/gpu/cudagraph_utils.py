@@ -66,6 +66,10 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+# Most bytes of the persistent logits rows that FULL uniform-decode graphs
+# compute in-graph; wider decode graphs leave the LM head to the sampler.
+CAPTURED_LOGITS_MAX_BYTES = 64 << 20
+
 
 class AttentionState(NamedTuple):
     attn_metadata: dict[str, Any] | None
@@ -665,6 +669,9 @@ class ModelCudaGraphManager(CudaGraphManager):
         self.aux_hidden_states: list[torch.Tensor] = []
         self.use_aux_hidden_state_outputs = False
         self.intermediate_tensors: IntermediateTensors | None = None
+        # Logits rows of the FULL uniform-decode graphs that compute them.
+        self.logits: torch.Tensor | None = None
+        self.logits_descs: set[BatchExecutionDescriptor] = set()
 
     def capture(
         self,
@@ -679,8 +686,15 @@ class ModelCudaGraphManager(CudaGraphManager):
         use_aux_hidden_state_outputs: bool = False,
         lora_capture_hook: Callable[[int, int, int], None] | None = None,
         progress_bar_desc: str = "Capturing CUDA graphs",
+        capture_logits: bool = False,
     ) -> None:
-        """Capture CUDA graphs for model forward pass."""
+        """Capture CUDA graphs for model forward pass.
+
+        With `capture_logits`, FULL uniform-decode graphs whose logits rows fit
+        `CAPTURED_LOGITS_MAX_BYTES` also compute the sampler's logits of every
+        token (`captured_logits`), so the LM head and its gather replay with
+        the forward instead of launching after it.
+        """
         self.use_aux_hidden_state_outputs = use_aux_hidden_state_outputs
         if self.use_breakable_cg:
             self.init_breakable_cg_runner(model)
@@ -740,6 +754,40 @@ class ModelCudaGraphManager(CudaGraphManager):
                     )
                 for k, v in intermediate_tensors.tensors.items():
                     self.intermediate_tensors[k][:num_tokens] = v
+
+        decode_tokens = [
+            d.num_tokens
+            for d in self._capture_descs.get(CUDAGraphMode.FULL, [])
+            if d.uniform_token_count is not None
+        ]
+
+        def store_capture_logits(desc: BatchExecutionDescriptor) -> None:
+            """Compute the logits of a FULL uniform-decode graph's tokens into
+            the persistent rows, allocated by the first (eager) warmup."""
+            num_tokens = desc.num_tokens
+            if not (
+                capture_logits
+                and self.is_last_pp_rank
+                and desc.cg_mode == CUDAGraphMode.FULL
+                and desc.uniform_token_count is not None
+                and desc.num_ubatches == 1
+            ):
+                return
+            assert self.hidden_states is not None
+            if self.logits is None:
+                if torch.cuda.is_current_stream_capturing():
+                    return
+                row = model_state.compute_sample_logits(self.hidden_states[:1])
+                row_bytes = row.shape[1] * row.element_size()
+                rows = min(max(decode_tokens), CAPTURED_LOGITS_MAX_BYTES // row_bytes)
+                self.logits = row.new_empty((rows, row.shape[1]))
+            if num_tokens > self.logits.shape[0]:
+                return
+            self.logits[:num_tokens] = model_state.compute_sample_logits(
+                self.hidden_states[:num_tokens]
+            )
+            if torch.cuda.is_current_stream_capturing():
+                self.logits_descs.add(desc)
 
         def create_forward_fn(
             desc: BatchExecutionDescriptor, warmup: bool
@@ -854,6 +902,7 @@ class ModelCudaGraphManager(CudaGraphManager):
                     return None
 
                 store_capture_output(num_tokens, model_output)
+                store_capture_logits(desc)
 
             return forward_fn
 
@@ -873,6 +922,14 @@ class ModelCudaGraphManager(CudaGraphManager):
         if not self.use_aux_hidden_state_outputs:
             return hidden_states
         return hidden_states, [x[: desc.num_tokens] for x in self.aux_hidden_states]
+
+    def captured_logits(self, desc: BatchExecutionDescriptor) -> torch.Tensor | None:
+        """The logits of every token that the FULL graph of `desc` computed,
+        or None when it leaves them to the sampler."""
+        if desc not in self.logits_descs:
+            return None
+        assert self.logits is not None
+        return self.logits[: desc.num_tokens]
 
 
 def set_dcp_capture_context(
