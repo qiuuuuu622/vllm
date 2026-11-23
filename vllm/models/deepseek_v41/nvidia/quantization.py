@@ -290,6 +290,10 @@ class DeferringHummingExperts(HummingIndexedExperts):
     rows are in route order (`DeferringMarlinExperts`)."""
 
     route_index: torch.Tensor | None = None
+    # TopkAlign and moe_align finish writing the routing before any dependent
+    # launches, so each Humming kernel (input processing, GEMM1, activation,
+    # GEMM2) can start during its producer's tail.
+    use_pdl = True
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         """Take the deferred calls' row index, outside any CUDA graph."""
