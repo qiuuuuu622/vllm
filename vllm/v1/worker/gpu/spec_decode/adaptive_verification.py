@@ -26,6 +26,11 @@ from vllm.v1.worker.gpu.attn_utils import (
 
 logger = init_logger(__name__)
 _PROFILE_REPLAYS = 5
+# The least share of a step's modeled cost a trimmed draft budget must save
+# over verifying every draft; below it the acceptance estimate's error
+# outweighs the saving (RTX PRO 6000 DeepSeek-V4.1, one request: trimming
+# saved 0.6% of the step and lost 6% of the accepted tokens).
+MIN_TRIM_SAVING = 0.05
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -467,6 +472,8 @@ class AdaptiveVerificationManager:
             for req_id, num_tokens in zip(req_ids, num_non_draft_tokens, strict=True)
         }
         draft_budget = int(np.argmax(num_tokens_to_estimated_accepted_tokens / costs))
+        if costs[draft_budget] > (1 - MIN_TRIM_SAVING) * costs[-1]:
+            draft_budget = max_draft_budget
         # Rank-local confidences must not select different TP execution sizes.
         draft_budget = get_tp_group().broadcast_object(draft_budget, src=0)
         self._batch_budget = (

@@ -343,6 +343,22 @@ def test_budget_stops_where_marginal_drafts_stop_paying_for_themselves():
     assert num_non_draft_tokens == {"low": 1, "high": 1}
 
 
+def test_budget_verifies_every_draft_unless_trimming_saves_enough():
+    # Low-confidence drafts would raise the modeled rate, but dropping them
+    # saves under MIN_TRIM_SAVING of the step: verify them all.
+    manager = make_manager(
+        np.array([[0.1, 0.1], [0.9, 0.9]], dtype=np.float32),
+        np.array([10.0, 10.0, 10.0, 10.1, 10.2, 10.3, 10.4]),
+    )
+
+    manager.get_num_tokens(
+        {"low": 3, "high": 3},
+        {"low": [1, 2], "high": [3, 4]},
+    )
+    assert manager._batch_budget is not None
+    assert manager._batch_budget[2] == 4
+
+
 def test_profiled_batches_seed_cost_curves_via_consumer(monkeypatch):
     manager = AdaptiveVerificationManager.__new__(AdaptiveVerificationManager)
     manager.req_states = SimpleNamespace(max_num_batched_tokens=4096, max_num_reqs=64)
