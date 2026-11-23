@@ -735,6 +735,7 @@ def compute_global_topk_indices_and_lens(
     block_table: torch.Tensor,
     block_size: int,
     is_valid_token: torch.Tensor,
+    row_span: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Map local topk indices to global KV cache slots and count valid entries.
 
@@ -742,6 +743,9 @@ def compute_global_topk_indices_and_lens(
     1. Block-table lookup (local index → global slot id)
     2. Valid-entry counting (topk_lens per token)
     3. Masking padding tokens to length 0
+
+    With `row_span`, the ids are rows of the whole cache whose blocks are
+    `row_span` rows apart (`block * row_span + offset`) instead of slots.
     """
     num_tokens = topk_indices.shape[0]
     global_topk_indices = torch.empty_like(topk_indices)
@@ -757,6 +761,7 @@ def compute_global_topk_indices_and_lens(
         block_table,
         block_table.stride(0),
         block_size,
+        block_size if row_span is None else row_span,
         is_valid_token,
         TRITON_BLOCK_SIZE=1024,
     )
@@ -775,6 +780,7 @@ def _compute_global_topk_indices_and_lens_kernel(
     block_table_ptr,
     block_table_stride: tl.constexpr,
     block_size: tl.constexpr,
+    row_span: tl.constexpr,
     is_valid_token_ptr,
     TRITON_BLOCK_SIZE: tl.constexpr,
 ):
@@ -801,7 +807,7 @@ def _compute_global_topk_indices_and_lens_kernel(
         )
         block_offsets = local_idx % block_size
 
-        slot_ids = block_numbers * block_size + block_offsets
+        slot_ids = block_numbers * row_span + block_offsets
         slot_ids = tl.where(is_valid, slot_ids, -1)
         tl.store(
             global_topk_indices_ptr + token_idx * global_topk_indices_stride + offset,

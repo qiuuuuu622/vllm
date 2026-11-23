@@ -187,6 +187,7 @@ def compute_nixl_compatibility_hash(
 
     """
     from vllm import __version__ as vllm_version
+    from vllm import envs
     from vllm.config.utils import hash_factors
 
     model_config = vllm_config.model_config
@@ -210,6 +211,8 @@ def compute_nixl_compatibility_hash(
         "speculative_config": _get_speculative_compatibility_factors(vllm_config),
         # push (WRITE) and pull (READ) connectors are protocol-incompatible
         "transfer_mode": transfer_mode,
+        # DeepSeek-V4.1 on SM12x: V4 (584 B) or V4.1 (528 B) KV records
+        "dsv41_mxfp8_kv": envs.VLLM_DSV41_MXFP8_KV,
     }
 
     compat_hash = hash_factors(factors)
