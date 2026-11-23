@@ -83,6 +83,8 @@ steps:
   - tests/models/test_deepseek_v41_pipeline.py
   - tests/models/deepseek_v41/nvidia/test_fused_markov.py
   - tests/models/deepseek_v41/test_vl_image_span.py
+  - vllm/models/deepseek_v41/common/ops/cache_utils.py
+  - tests/models/deepseek_v41/test_global_topk_indices.py
   - tests/models/transformers/test_layer_registry_e2e.py
   - tests/models/test_deepseek_v41_replay_start.py
   - tests/models/test_muse_spark_rocm_loading.py
@@ -108,6 +110,7 @@ steps:
       models/test_deepseek_v41_pipeline.py
       models/deepseek_v41/nvidia/test_fused_markov.py
       models/deepseek_v41/test_vl_image_span.py
+      models/deepseek_v41/test_global_topk_indices.py
       models/test_muse_spark_rocm_loading.py
       models/test_muse_spark_nvidia_shared_rope.py
       models/test_muse_spark_logits_local.py
