@@ -43,6 +43,11 @@ static inline __device__ bool isPartialMatch(float x, uint32_t pattern) {
   return (bits ^ pattern) >> shift == 0;
 }
 
+// NaN ranks as -inf: the bin keys and the final sort need a strict order.
+static inline __device__ float orderedLogit(float x) {
+  return isnan(x) ? -INFINITY : x;
+}
+
 /**
  * Map a Func over the input data, using vectorized load instructions if
  * possible.
@@ -144,7 +149,8 @@ __device__ bool processHistogramStep(
   }
 
   int negativeInfinityCount = 0;
-  auto distributeToBins = [&](float logit, int /* idx */ = 0) {
+  auto distributeToBins = [&](float rawLogit, int /* idx */ = 0) {
+    const float logit = orderedLogit(rawLogit);
     if (isPartialMatch<patternShift>(logit, logitPattern)) {
       uint32_t binIdx = extractBinIdx<step>(logit);
       if (useTopK512Optimization && __float_as_uint(logit) == 0xff800000u) {
@@ -235,7 +241,8 @@ __device__ bool processHistogramStep(
         isPartialMatch<patternShift>(-INFINITY, logitPattern) &&
         thresholdBinIdx == extractBinIdx<step>(-INFINITY));
 
-  auto processBins = [&](float logit, int idx) {
+  auto processBins = [&](float rawLogit, int idx) {
+    const float logit = orderedLogit(rawLogit);
     if (isPartialMatch<patternShift>(logit, logitPattern)) {
       uint32_t binIdx = extractBinIdx<step>(logit);
       // Only write elements with binIdx < thresholdBinIdx when:
@@ -374,7 +381,7 @@ static __device__ void topKPerRowJob(const int* indices, const float* logits,
          rowIt += kNumThreadsPerBlock) {
       if constexpr (multipleBlocksPerRow) {
         outIndices[rowIt] = rowIt + rowStart;
-        outLogits[rowIt] = logits[rowIt + rowStart];
+        outLogits[rowIt] = orderedLogit(logits[rowIt + rowStart]);
       } else {
         outIndices[rowIt] = rowIt;
       }
