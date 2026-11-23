@@ -855,6 +855,14 @@ def _local_snapshot_dirs(model_name_or_path: str, cache_dir: str | None) -> list
     return [path for path in snapshots.iterdir() if path.is_dir()]
 
 
+def _node_rank() -> tuple[int, int]:
+    """This rank's index among the world group's ranks on its node, and their
+    count: the ranks that share the node's page cache."""
+    world = get_world_group()
+    local_world_size = max(world.world_size // get_node_count(), 1)
+    return world.local_rank % local_world_size, local_world_size
+
+
 def drop_checkpoint_cache(
     model_name_or_path: str,
     revision: str | None = None,
@@ -863,9 +871,33 @@ def drop_checkpoint_cache(
 ) -> None:
     """Evict a local checkpoint's shards from the page cache. Shards holding a
     weight that `keep_weights` accepts stay cached (e.g. for a drafter that
-    loads from the same checkpoint next)."""
+    loads from the same checkpoint next).
+
+    Under torch.distributed every rank of the world group calls it: one rank
+    per node evicts once all ranks are done reading the checkpoint, and every
+    rank returns after the eviction, so no rank evicts shards that another is
+    still loading or prefetching."""
     if sys.platform != "linux":
         return
+    if not torch.distributed.is_initialized():
+        _evict_checkpoint(model_name_or_path, revision, cache_dir, keep_weights)
+        return
+    world = get_world_group()
+    world.barrier()
+    try:
+        if _node_rank()[0] == 0:
+            _evict_checkpoint(model_name_or_path, revision, cache_dir, keep_weights)
+    finally:
+        world.barrier()
+
+
+def _evict_checkpoint(
+    model_name_or_path: str,
+    revision: str | None,
+    cache_dir: str | None,
+    keep_weights: Callable[[str], bool] | None,
+) -> None:
+    """`drop_checkpoint_cache`'s eviction on this rank alone."""
     checkpoint_dirs: list[Path] = []
     if os.path.isdir(model_name_or_path):
         checkpoint_dirs = [Path(model_name_or_path)]
@@ -1001,9 +1033,7 @@ def prefetch_checkpoint_files(
     if torch.distributed.is_initialized():
         # The page cache is per node and every rank reads every file, so split
         # the files among the ranks of each node rather than across all ranks.
-        world = get_world_group()
-        local_world_size = max(world.world_size // get_node_count(), 1)
-        local_rank = world.local_rank % local_world_size
+        local_rank, local_world_size = _node_rank()
     else:
         local_rank, local_world_size = 0, 1
     paths_to_prefetch = sorted_files[local_rank::local_world_size]
