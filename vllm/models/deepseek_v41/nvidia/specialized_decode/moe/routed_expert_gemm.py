@@ -92,6 +92,11 @@ TOP_K = 6
 # MAX_EXPERTS, and any top-k whose 8 rows fit the route kernel.
 MAX_EXPERTS = 384
 MAX_TOP_K = 8
+# The routers `ops/topk_align.py` serves: up to four warps a row over a
+# multiple of 128 experts (at most its 1024 threads), and a top-k whose
+# candidates fit one merging warp.
+MAX_FRONT_EXPERTS = 1024
+MAX_FRONT_TOP_K = 8
 TILE = 8
 MAX_ROWS = 192
 # The row counts the route kernel and the front are built for.
@@ -136,10 +141,11 @@ def route_words(ctas: int) -> int:
 class FrontConfig:
     """The router's DSv4 top-k parameters the fused front applies."""
 
-    bias: torch.Tensor  # FP32 [384] score correction bias
-    bias_vl: torch.Tensor | None  # FP32 [384] image-token bias, None without
+    bias: torch.Tensor  # FP32 [experts] score correction bias
+    bias_vl: torch.Tensor | None  # FP32 [experts] image-token bias, None without
     image_sentinel_lo: int  # first of the five image sentinel token ids
     scale: float  # routed scaling factor of the normalized weights
+    top_k: int = TOP_K  # experts a token selects
 
 
 @dataclass(slots=True)
@@ -589,8 +595,13 @@ def _front_config(runner: torch.nn.Module) -> FrontConfig | str:
         return f"router {type(router).__name__}"
     if router.scoring_func != "sqrtsoftplus" or not router.renormalize:
         return "routing is not renormalized sqrt-softplus"
-    if router.top_k != TOP_K or router.global_num_experts != EXPERTS:
-        return f"top-{router.top_k} of {router.global_num_experts} experts"
+    experts, top_k = router.global_num_experts, router.top_k
+    if (
+        experts % 128
+        or experts > MAX_FRONT_EXPERTS
+        or not 1 <= top_k <= MAX_FRONT_TOP_K
+    ):
+        return f"top-{top_k} of {experts} experts"
     if router._hash_indices_table is not None or router.num_fused_shared_experts:
         return "hash routing or fused shared experts"
     if runner.gate is None or runner._fse_fuse_gate:
@@ -599,10 +610,10 @@ def _front_config(runner: torch.nn.Module) -> FrontConfig | str:
     for tensor in (bias, bias_vl):
         if tensor is not None and (
             tensor.dtype != torch.float32
-            or tuple(tensor.shape) != (EXPERTS,)
+            or tuple(tensor.shape) != (experts,)
             or not tensor.is_contiguous()
         ):
-            return f"bias is not FP32 [{EXPERTS}]"
+            return f"bias is not FP32 [{experts}]"
     if bias is None:
         return "no score correction bias"
     if router.image_sentinel_lo <= 0:
@@ -612,6 +623,7 @@ def _front_config(runner: torch.nn.Module) -> FrontConfig | str:
         bias_vl=None if bias_vl is None else bias_vl.data,
         image_sentinel_lo=0 if bias_vl is None else router.image_sentinel_lo,
         scale=float(router.routed_scaling_factor),
+        top_k=top_k,
     )
 
 
@@ -672,6 +684,10 @@ def build_routed_expert_gemms(
                 reasons[str(error)] += 1
         if gemm is not None and fused_front:
             front = _front_config(runner)
+            if not isinstance(front, str) and (
+                front.top_k != TOP_K or front.bias.shape[0] != EXPERTS
+            ):
+                front = f"top-{front.top_k} of {front.bias.shape[0]} experts"
             if isinstance(front, str):
                 reasons[f"fused front: {front}"] += 1
             else:
