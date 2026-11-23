@@ -136,6 +136,8 @@ class InputBatch:
     req_offset: int = 0
     # Tokens of a DBO microbatch's last request that later microbatches run.
     last_req_tokens_after: int = 0
+    # Whether this is a DBO microbatch's sub-batch.
+    is_microbatch: bool = False
 
     @classmethod
     def make_dummy(

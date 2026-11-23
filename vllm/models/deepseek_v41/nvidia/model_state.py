@@ -377,15 +377,12 @@ class DeepseekV41ModelState(DefaultModelState):
         if (
             layers is not None
             and compilation_config.cudagraph_decoder_replay
-            and compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
+            and not vllm_config.model_config.enforce_eager
             and is_breakable_cudagraph_enabled(compilation_config)
             and get_pp_group().is_first_rank
             # The graphs' fixed inputs hold no LoRA mapping and no None input ids.
             and vllm_config.lora_config is None
             and not vllm_config.model_config.enable_prompt_embeds
-            # The graphs read one microbatch's inputs, and microbatches hand off
-            # inside the replay layers.
-            and not vllm_config.parallel_config.use_ubatching
         ):
             threshold = compilation_config.decoder_replay_trim_threshold
             if threshold <= layers.window:
@@ -749,10 +746,10 @@ class DeepseekV41ModelState(DefaultModelState):
         ubatch_idx: int = 0,
     ) -> None:
         """Set the replay layers' batch for this forward (microbatch), or none.
-        Eager steps trim; captures and PIECEWISE graphs at the trim threshold or
-        above break out to a replay batch, trimmed or not; FULL and smaller
-        PIECEWISE graphs keep the whole batch. Under DP every rank replays if any
-        does."""
+        Eager steps trim, or break out untrimmed when a replay graph fits;
+        captures and PIECEWISE graphs at the trim threshold or above break out
+        to a replay batch, trimmed or not; FULL and smaller PIECEWISE graphs keep
+        the whole batch. Under DP every rank replays if any does."""
         layers = self.decoder_replay_layers
         assert layers is not None
         layers.set_replay_batch(None, ubatch_idx)
@@ -762,6 +759,8 @@ class DeepseekV41ModelState(DefaultModelState):
         )
         if cudagraph_mode != CUDAGraphMode.NONE and not force_replay_batch:
             return
+        # Microbatches hand off inside the replay layers, and share the graphs.
+        cudagraphs = None if input_batch.is_microbatch else self.replay_cudagraphs
 
         num_reqs = input_batch.num_reqs
         prefilling = input_batch.is_prefilling_np[:num_reqs]
@@ -820,6 +819,9 @@ class DeepseekV41ModelState(DefaultModelState):
             needs_replay_batch = force_replay_batch or bool(
                 ((kept_lens < query_lens) | floored)[prefilling].any()
             )
+            if cudagraphs is not None and not is_dummy:
+                # A real batch that trims nothing still runs the layers in a graph.
+                needs_replay_batch |= int(kept_lens.sum()) <= cudagraphs.max_num_tokens
         num_tokens = int(kept_lens.sum())
         if num_padded is None:
             num_padded = num_tokens
@@ -831,7 +833,7 @@ class DeepseekV41ModelState(DefaultModelState):
         if not needs_replay_batch:
             return
 
-        cudagraphs, run_graph = self.replay_cudagraphs, None
+        run_graph = None
         cg_mode = CUDAGraphMode.NONE
         if cudagraphs is not None:
             # Every rank runs the graph that fits the largest rank's batch.
@@ -910,6 +912,9 @@ class DeepseekV41ModelState(DefaultModelState):
             num_padded if self.pcp_size > 1 else None,
         )
         layers.set_replay_batch(replay_batch, ubatch_idx)
+
+    def has_inner_cudagraphs(self) -> bool:
+        return self.replay_cudagraphs is not None
 
     def capture_inner_cudagraphs(
         self,

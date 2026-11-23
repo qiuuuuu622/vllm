@@ -356,6 +356,7 @@ def _slice_input_batch(
         ),
         req_offset=input_batch.req_offset + req_start,
         last_req_tokens_after=tokens_truncated if num_reqs else 0,
+        is_microbatch=True,
     )
 
 

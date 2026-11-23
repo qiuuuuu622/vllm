@@ -101,6 +101,27 @@ def test_run_gathers_states():
     assert outputs[0][1:173].abs().sum() == 0
 
 
+def test_gathered_rows_replay_the_graph():
+    """Rows the caller gathered (token-parallel shards) run in the replay graph
+    under the replay batch's context and scatter back to batch rows."""
+    seen = []
+
+    def run_graph(row_inputs):
+        seen.append((row_inputs, get_forward_context().attn_metadata))
+        return (row_inputs[0] * 2,)
+
+    layers = DecoderReplayLayers(WINDOW, MagicMock(), MagicMock(), set(), "swa")
+    rows = torch.tensor(REPLAY_ROWS, device=DEVICE)
+    sub = ForwardContext(no_compile_layers={}, attn_metadata=object(), slot_mapping={})
+    layers.replay_batch = ReplayBatch(rows, sub, run_graph)
+    states = _states(NUM_TOKENS)
+    row_inputs = [None if t is None else t[rows] for t in states]
+    (output,) = layers.run_rows(row_inputs, NUM_TOKENS)
+    assert seen == [(row_inputs, sub.attn_metadata)]
+    assert torch.equal(output[rows], states[0][rows] * 2)
+    assert output[1:173].abs().sum() == 0
+
+
 def test_no_replay_batch_runs_the_whole_batch():
     seen = {}
 
@@ -199,7 +220,11 @@ def test_replay_graph_matches_eager(monkeypatch, moe_backend, ids_dtype):
     states[2] = torch.arange(12, device=DEVICE, dtype=ids_dtype)  # input_ids
     rows = torch.tensor([11, 2, 7], device=DEVICE)
     desc = manager.dispatch(2, 3, None, 0)
+    expected = run_layers(*(t[rows] for t in states))
     with override_forward_context(_graph_context(desc.num_tokens)):
-        actual = manager.run(rows, states)
-    for a, e in zip(actual, run_layers(*(t[rows] for t in states))):
+        actual = [out.clone() for out in manager.run(states, rows)]
+        # Rows the caller gathered already (token-parallel shards).
+        gathered = manager.run([t[rows] for t in states])
+    for a, g, e in zip(actual, gathered, expected):
         torch.testing.assert_close(a, e, rtol=0, atol=0)
+        torch.testing.assert_close(g, e, rtol=0, atol=0)

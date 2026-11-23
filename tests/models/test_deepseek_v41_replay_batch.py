@@ -441,6 +441,32 @@ def test_whole_batch_forwards_get_no_replay_batch(state):
     assert _prepare(state, dummy, CUDAGraphMode.NONE) == (None, None)
 
 
+def test_eager_steps_replay_graphs_outside_microbatches(state):
+    """An eager step runs the replay layers in a graph when one fits, trimmed or
+    not; a DBO microbatch hands off inside the layers and runs them eagerly."""
+    graphs = state.replay_cudagraphs = MagicMock(max_num_tokens=512)
+    graphs.dispatch.return_value = BatchExecutionDescriptor(
+        CUDAGraphMode.PIECEWISE, 256, None
+    )
+    short = _input_batch([100, 100], [100, 100], [True, True])
+    replay, _ = _prepare(state, short, CUDAGraphMode.NONE)
+    assert replay.rows.tolist() == list(range(200))
+    assert replay.run_graph is graphs.run
+    assert replay.forward_context.batch_descriptor.num_tokens == 256
+    assert _prepare(state, replace(short, is_microbatch=True), CUDAGraphMode.NONE) == (
+        None,
+        None,
+    )
+    batch = replace(_input_batch(QUERY_LENS, SEQ_LENS, PREFILLING), is_microbatch=True)
+    replay, _ = _prepare(state, batch, CUDAGraphMode.NONE)
+    assert replay.rows.tolist() == REPLAY_ROWS and replay.run_graph is None
+    graphs.max_num_tokens = 128  # no graph fits the untrimmed batch
+    assert _prepare(state, short, CUDAGraphMode.NONE) == (None, None)
+    # Dummy batches keep their rows, as profiling measures them.
+    dummy = _input_batch(QUERY_LENS, SEQ_LENS, [False] * 3)
+    assert _prepare(state, dummy, CUDAGraphMode.NONE) == (None, None)
+
+
 @pytest.fixture
 def dp_state(state, monkeypatch):
     """`state` on DP rank 0 of 2; `state.other` sets what rank 1 reports

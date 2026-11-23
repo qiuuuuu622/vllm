@@ -493,17 +493,19 @@ def _no_dummy_loras(
 
 
 def _make_capture_runner(
-    monkeypatch: pytest.MonkeyPatch, captured: bool
+    monkeypatch: pytest.MonkeyPatch, captured: bool, inner: bool = False
 ) -> GPUModelRunner:
     """Minimal V2 runner for capture_model: fakes everything except the
-    cudagraph_manager's needs_capture decision."""
+    cudagraph_manager's needs_capture and the model state's inner graphs."""
     runner = GPUModelRunner.__new__(GPUModelRunner)
     runner.model_state = SimpleNamespace(
-        supports_mm_inputs=False, capture_inner_cudagraphs=Mock()
+        supports_mm_inputs=False,
+        capture_inner_cudagraphs=Mock(),
+        has_inner_cudagraphs=lambda: inner,
     )
     runner.cudagraph_manager = SimpleNamespace(
         needs_capture=lambda: captured,
-        capture=lambda *args, **kwargs: None,
+        capture=Mock(),
         capture_stream=object(),
     )
     runner.lora_config = None
@@ -522,11 +524,13 @@ def _make_capture_runner(
     return runner
 
 
-def test_capture_model_locks_workspace_after_capture(monkeypatch):
+@pytest.mark.parametrize(("captured", "inner"), [(True, False), (False, True)])
+def test_capture_model_locks_workspace_after_capture(monkeypatch, captured, inner):
     """A workspace resize after capture frees the buffer the captured graphs
     baked in, so capture_model must lock the workspace before returning
-    (https://github.com/vllm-project/vllm/issues/55336)."""
-    runner = _make_capture_runner(monkeypatch, captured=True)
+    (https://github.com/vllm-project/vllm/issues/55336). Graphs the model state
+    runs inside eager steps are captured without model graphs too."""
+    runner = _make_capture_runner(monkeypatch, captured=captured, inner=inner)
     monkeypatch.setattr(
         model_runner_module, "freeze_gc_for_cudagraph_capture", contextlib.nullcontext
     )
@@ -543,6 +547,8 @@ def test_capture_model_locks_workspace_after_capture(monkeypatch):
 
     assert lock_calls == ["lock"]
     assert runner.cudagraph_manager is not None
+    capture = runner.cudagraph_manager.capture
+    assert isinstance(capture, Mock) and capture.called == captured
     capture_inner_cudagraphs = runner.model_state.capture_inner_cudagraphs
     assert isinstance(capture_inner_cudagraphs, Mock)
     capture_inner_cudagraphs.assert_called_once_with(
