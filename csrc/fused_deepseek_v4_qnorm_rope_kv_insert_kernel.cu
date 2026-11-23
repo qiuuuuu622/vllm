@@ -180,6 +180,40 @@ __device__ __forceinline__ float warpSum(float val) {
   return val;
 }
 
+// A lane's RoPE coefficients and its token's cache slot.  Positions, slot
+// mapping and the cos/sin table are written before the forward pass, never by
+// the kernel this one overlaps under PDL, so they load before the dependency
+// wait and their two dependent round trips leave the critical path.
+struct TokenInputs {
+  float4 cos0, cos1, sin0, sin1;
+  int64_t slot_id;
+};
+
+__device__ __forceinline__ TokenInputs loadTokenInputs(
+    int64_t const* __restrict__ position_ids,
+    int64_t const* __restrict__ slot_mapping,
+    float const* __restrict__ cos_sin_cache, int const tokenIdx,
+    int const dim_base, bool const needs_rope, bool const needs_slot) {
+  TokenInputs in{};
+  if (needs_rope) {
+    float const* cos_ptr = cos_sin_cache + position_ids[tokenIdx] * kRopeDim;
+    float const* sin_ptr = cos_ptr + kRopeDim / 2;
+    int const half_base = (dim_base - kNopeDim) >> 1;
+    in.cos0 = *reinterpret_cast<float4 const*>(cos_ptr + half_base);
+    in.cos1 = *reinterpret_cast<float4 const*>(cos_ptr + half_base + 4);
+    in.sin0 = *reinterpret_cast<float4 const*>(sin_ptr + half_base);
+    in.sin1 = *reinterpret_cast<float4 const*>(sin_ptr + half_base + 4);
+  }
+  in.slot_id = needs_slot ? slot_mapping[tokenIdx] : -1;
+  return in;
+}
+
+// UE8M0 exponent ceil(log2(x)) of a positive normal float, from its bits.
+__device__ __forceinline__ int ceilLog2(float const x) {
+  uint32_t const bits = __float_as_uint(x);
+  return static_cast<int>(bits >> 23) - 127 + ((bits & 0x7fffffu) != 0);
+}
+
 // Offset of the 16 elements a lane owns inside a Q tensor of `num_heads`
 // heads.  The default layout is head-major: a head's 512 dims are contiguous.
 // `Q_INTERLEAVED` is FlashMLA's mega-attention layout, 32 chunks of
@@ -236,10 +270,9 @@ __device__ __forceinline__ void processDeepseekV4Slot(
     uint4 v0, uint4 v1, int const tokenIdx, int const slotIdx,
     int const dim_base, int const laneId, int const num_heads_q,
     float const eps, scalar_t_in* __restrict__ q_out,
-    uint8_t* __restrict__ k_cache, int64_t const* __restrict__ slot_mapping,
-    int64_t const* __restrict__ position_ids,
-    float const* __restrict__ cos_sin_cache, int const cache_block_size,
-    int const kv_block_stride, bool const kv_mxfp8, bool const apply_q_rope) {
+    uint8_t* __restrict__ k_cache, TokenInputs const& in,
+    int const cache_block_size, int const kv_block_stride, bool const kv_mxfp8,
+    bool const apply_q_rope) {
   using Converter = vllm::_typeConvert<scalar_t_in>;
   bool const isKV = (slotIdx == kNumHeadsQPadded);
   bool const isPadQ = !isKV && (slotIdx >= num_heads_q);
@@ -302,21 +335,10 @@ __device__ __forceinline__ void processDeepseekV4Slot(
   // rotated elsewhere (the mega-attention kernel does its own).
   bool const is_rope_lane = dim_base >= kNopeDim && (isKV || apply_q_rope);
   if (is_rope_lane) {
-    int64_t const pos = position_ids[tokenIdx];
-    constexpr int kHalfRope = kRopeDim / 2;
-    float const* cos_ptr = cos_sin_cache + pos * kRopeDim;
-    float const* sin_ptr = cos_ptr + kHalfRope;
-
-    int const rope_local_base = dim_base - kNopeDim;
-    int const half_base = rope_local_base >> 1;
-
-    // Load phase: 4 vectorized LDGs issue back-to-back.
-    float4 const c0 = *reinterpret_cast<float4 const*>(cos_ptr + half_base);
-    float4 const c1 = *reinterpret_cast<float4 const*>(cos_ptr + half_base + 4);
-    float4 const s0 = *reinterpret_cast<float4 const*>(sin_ptr + half_base);
-    float4 const s1 = *reinterpret_cast<float4 const*>(sin_ptr + half_base + 4);
-    float const cos_arr[8] = {c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w};
-    float const sin_arr[8] = {s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w};
+    float const cos_arr[8] = {in.cos0.x, in.cos0.y, in.cos0.z, in.cos0.w,
+                              in.cos1.x, in.cos1.y, in.cos1.z, in.cos1.w};
+    float const sin_arr[8] = {in.sin0.x, in.sin0.y, in.sin0.z, in.sin0.w,
+                              in.sin1.x, in.sin1.y, in.sin1.z, in.sin1.w};
 
 #pragma unroll
     for (int p = 0; p < kElemsPerLane / 2; p++) {
@@ -357,7 +379,7 @@ __device__ __forceinline__ void processDeepseekV4Slot(
   } else {
     // ── KV: FP8 quant + cache insert.  V4 keeps the RoPE dims in bf16;
     // V4.1 (kv_mxfp8) quantizes them too.
-    int64_t const slot_id = slot_mapping[tokenIdx];
+    int64_t const slot_id = in.slot_id;
     if (slot_id >= 0) {
       int64_t const block_idx = slot_id / cache_block_size;
       int64_t const pos_in_block = slot_id % cache_block_size;
@@ -374,9 +396,11 @@ __device__ __forceinline__ void processDeepseekV4Slot(
                     static_cast<int64_t>(cache_block_size) * kTokenDataBytes +
                     pos_in_block * kScaleBytesPerToken;
 
+      if (is_rope_lane) {
 #pragma unroll
-      for (int i = 0; i < kElemsPerLane; i++) {
-        elements[i] = Converter::convert(Converter::convert(elements[i]));
+        for (int i = 0; i < kElemsPerLane; i++) {
+          elements[i] = Converter::convert(Converter::convert(elements[i]));
+        }
       }
 
       float local_absmax = 0.0f;
@@ -387,8 +411,10 @@ __device__ __forceinline__ void processDeepseekV4Slot(
       float const absmax = fmaxf(
           kv_mxfp8 ? warp2MaxAbs(local_absmax) : warp4MaxAbs(local_absmax),
           1e-4f);
-      float const exponent = ceilf(log2f(absmax / kFp8Max));
-      float const inv_scale = exp2f(-exponent);
+      // absmax >= 1e-4 keeps the exponent in [-22, 120]: both 2^-exponent
+      // and the biased code are normal.
+      int const exponent = ceilLog2(absmax / kFp8Max);
+      float const inv_scale = __int_as_float((127 - exponent) << 23);
 
       if (kv_mxfp8 || !is_rope_lane) {
         uint8_t out_bytes[kElemsPerLane];
@@ -407,15 +433,15 @@ __device__ __forceinline__ void processDeepseekV4Slot(
         *reinterpret_cast<uint4*>(token_fp8_ptr + dim_base) =
             *reinterpret_cast<uint4 const*>(out_bytes);
 
-        float const encoded = fmaxf(fminf(exponent + 127.0f, 255.0f), 0.0f);
+        uint8_t const encoded = static_cast<uint8_t>(exponent + 127);
         if (kv_mxfp8) {
           // One scale per 32 dims = one per lane pair.
           if ((laneId & 1) == 0) {
-            token_scale_ptr[laneId >> 1] = static_cast<uint8_t>(encoded);
+            token_scale_ptr[laneId >> 1] = encoded;
           }
         } else {
           if ((laneId & 3) == 0) {
-            token_scale_ptr[laneId >> 2] = static_cast<uint8_t>(encoded);
+            token_scale_ptr[laneId >> 2] = encoded;
           }
           if (laneId == 0) {
             token_scale_ptr[kNumQuantBlocks] = 0;
@@ -516,16 +542,19 @@ __global__ void fusedDeepseekV4QNormRopeKVRopeQuantInsertKernel(
     // KV branch: skip DP-padded tokens (no slot reserved for them).
     if (isKV && tokenIdx >= num_tokens_insert) return;
 
+    // Dim range this lane owns within the 512-wide head.
+    int const dim_base = laneId * kElemsPerLane;  // in [0, 512) step 16
+    TokenInputs const in = loadTokenInputs(
+        position_ids, slot_mapping, cos_sin_cache, tokenIdx, dim_base,
+        !isPadQ && dim_base >= kNopeDim && (isKV || apply_q_rope), isKV);
+
     // PDL: wait for predecessor kernel (upstream q/kv producer) to signal
-    // before touching any global memory.  No-op when PDL is not enabled on
-    // the launch.  The CUDA runtime wrapper emits the griddepcontrol.wait
-    // PTX with the required memory clobber internally.
+    // before reading its outputs.  No-op when PDL is not enabled on the
+    // launch.  The CUDA runtime wrapper emits the griddepcontrol.wait PTX
+    // with the required memory clobber internally.
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     cudaGridDependencySynchronize();
 #endif
-
-    // Dim range this lane owns within the 512-wide head.
-    int const dim_base = laneId * kElemsPerLane;  // in [0, 512) step 16
 
     // Load only for live-Q and KV slots; pad-Q skips the read (q_in beyond
     // num_heads_q is out of bounds) and the helper zero-fills its output.
@@ -545,8 +574,7 @@ __global__ void fusedDeepseekV4QNormRopeKVRopeQuantInsertKernel(
     processDeepseekV4Slot<scalar_t_in, kNumHeadsQPadded, APPLY_Q_NORM,
                           Q_INTERLEAVED>(
         v0, v1, tokenIdx, slotIdx, dim_base, laneId, num_heads_q, eps, q_out,
-        k_cache, slot_mapping, position_ids, cos_sin_cache, cache_block_size,
-        kv_block_stride, kv_mxfp8, apply_q_rope);
+        k_cache, in, cache_block_size, kv_block_stride, kv_mxfp8, apply_q_rope);
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     cudaTriggerProgrammaticLaunchCompletion();
@@ -589,15 +617,18 @@ __global__ void fusedDeepseekV4QNormRopeKVRopeQuantInsertKernelReducedGrid(
     int const tokenIdx = blockIdx.x;
     if (tokenIdx >= num_tokens_full) return;
 
+    int const dim_base = laneId * kElemsPerLane;  // in [0, 512) step 16
+    bool const inserts = tokenIdx < num_tokens_insert;
+    TokenInputs const in = loadTokenInputs(
+        position_ids, slot_mapping, cos_sin_cache, tokenIdx, dim_base,
+        dim_base >= kNopeDim && (inserts || apply_q_rope), inserts);
+
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     cudaGridDependencySynchronize();
 #endif
 
-    int const dim_base = laneId * kElemsPerLane;  // in [0, 512) step 16
     // Slot enumeration: live-Q + pad-Q + (KV if this token has a slot).
-    int const slot_end = (tokenIdx >= num_tokens_insert)
-                             ? kNumHeadsQPadded
-                             : (kNumHeadsQPadded + 1);
+    int const slot_end = inserts ? (kNumHeadsQPadded + 1) : kNumHeadsQPadded;
 
     auto load_slot = [&](int s, uint4& va, uint4& vb) {
       // pad-Q slots skip the load — q_in beyond num_heads_q is OOB.
@@ -631,9 +662,8 @@ __global__ void fusedDeepseekV4QNormRopeKVRopeQuantInsertKernelReducedGrid(
         processDeepseekV4Slot<scalar_t_in, kNumHeadsQPadded, APPLY_Q_NORM,
                               Q_INTERLEAVED>(
             v0_curr, v1_curr, tokenIdx, curr_slot, dim_base, laneId,
-            num_heads_q, eps, q_out, k_cache, slot_mapping, position_ids,
-            cos_sin_cache, cache_block_size, kv_block_stride, kv_mxfp8,
-            apply_q_rope);
+            num_heads_q, eps, q_out, k_cache, in, cache_block_size,
+            kv_block_stride, kv_mxfp8, apply_q_rope);
 
         // ── Buffer rotation: hand the prefetched LDGs to the next iter.
         v0_curr = v0_next;
