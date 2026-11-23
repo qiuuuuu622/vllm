@@ -126,6 +126,45 @@ class _DecodeGemv:
         assert layer is not None
         return self.fallback(layer, x, None)
 
+    def inverse_rope(
+        self,
+        o: torch.Tensor,
+        positions: torch.Tensor,
+        cos_sin_cache: torch.Tensor,
+        rope_dim: int,
+        rotate: Callable[[], torch.Tensor],
+    ) -> torch.Tensor:
+        """`x . W^T` for `x` the heads of `o [M, heads, head_dim]` with each
+        head's last `rope_dim` GPT-J pairs rotated back by `positions`: in
+        the GEMV for steps it takes, otherwise the layer's own kernel on
+        `rotate()`, the rotated `x [M, K]`."""
+        from .cute_dsl.fp8_gemv import GemvConfig, InverseRope, fp8_gemv
+
+        rows, heads, head_dim = o.shape
+        x = o.as_strided((rows, heads * head_dim), (o.stride(0), 1))
+        takes, split = self.split(x)
+        if (
+            takes
+            and o.stride(2) == 1
+            and o.stride(1) == head_dim
+            and positions.dtype == torch.int64
+            and cos_sin_cache.dtype == torch.float32
+        ):
+            return fp8_gemv(
+                x,
+                self.blocks,
+                self.scales,
+                config=None if split is None else GemvConfig(*split),
+                counters=self.counters,
+                pdl=True,
+                rope=InverseRope(head_dim, rope_dim),
+                positions=positions,
+                cos_sin_cache=cos_sin_cache,
+            )
+        layer = self.layer()
+        assert layer is not None
+        return self.fallback(layer, rotate(), None)
+
 
 # The layers' copies, by `_DecodeGemv.index`; each layer holds its own.
 _GEMVS: list[weakref.ref[_DecodeGemv]] = []
@@ -216,6 +255,12 @@ def apply_decode_gemv(layer: torch.nn.Module, x: torch.Tensor) -> torch.Tensor |
         return None
     out = _decode_gemv_linear(x.reshape(-1, x.shape[-1]), gemv.index)
     return out.view(*x.shape[:-1], out.shape[-1])
+
+
+def decode_gemv_of(index: int) -> _DecodeGemv:
+    """The layer copy at `index` (`layer.decode_gemv.index`), for a custom op
+    that takes the index in place of the layer."""
+    return _gemv(index)
 
 
 def _gemv(index: int) -> _DecodeGemv:

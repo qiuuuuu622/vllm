@@ -128,6 +128,52 @@ def test_pdl_graph_chain_bitwise():
     assert torch.equal(out, plain)
 
 
+@pytest.mark.parametrize("pdl", [False, True])
+@pytest.mark.parametrize(
+    "rows,config", [(1, (2, 8, 4)), (6, (2, 8, 4)), (12, (2, 4, 8)), (24, None)]
+)
+def test_inverse_rope_matches_rotated_input(rows: int, config, pdl: bool):
+    """With `InverseRope`, the GEMV on attention heads (inside a padded head
+    buffer) returns the bits of the GEMV on the heads the inverse-RoPE kernel
+    rotates, for DeepSeek-V4.1's TP8 `wo_a` (8 heads of 512, RoPE on 64)."""
+    from vllm.model_executor.kernels.linear.cute_dsl import fp8_gemv as gemv
+    from vllm.models.deepseek_v4.common.ops.fused_inv_rope_fp8_quant import (
+        fused_inv_rope_fp8_quant,
+    )
+
+    heads, head_dim, rope_dim, n = 8, 512, 64, 1024
+    g = torch.Generator(DEVICE).manual_seed(rows)
+    weight, scales = gemv.pack_weight(*_weight(n, heads * head_dim, 115, 122, seed=3))
+    padded = torch.randn(rows, 2 * heads, head_dim, generator=g, device=DEVICE)
+    o = padded.bfloat16()[:, :heads]
+    angles = torch.rand(4096, rope_dim // 2, generator=g, device=DEVICE) * 6.3
+    cos_sin_cache = torch.cat([angles.cos(), angles.sin()], dim=1)
+    positions = torch.randint(0, 4096, (rows,), generator=g, device=DEVICE)
+    rotated, _ = fused_inv_rope_fp8_quant(
+        o,
+        positions,
+        cos_sin_cache,
+        n_groups=1,
+        heads_per_group=heads,
+        nope_dim=head_dim - rope_dim,
+        rope_dim=rope_dim,
+        quantize=False,
+    )
+    split = None if config is None else gemv.GemvConfig(*config)
+    want = gemv.fp8_gemv(rotated.flatten(1), weight, scales, config=split)
+    got = gemv.fp8_gemv(
+        o.as_strided((rows, heads * head_dim), (o.stride(0), 1)),
+        weight,
+        scales,
+        config=split,
+        pdl=pdl,
+        rope=gemv.InverseRope(head_dim, rope_dim),
+        positions=positions,
+        cos_sin_cache=cos_sin_cache,
+    )
+    assert torch.equal(got, want)
+
+
 @pytest.mark.parametrize("rows", [1, 6, 24, 48])
 @pytest.mark.parametrize("n,k", SHAPES)
 def test_shapes(n: int, k: int, rows: int):
@@ -287,6 +333,48 @@ def _attach(layer: torch.nn.Module, **policy) -> None:
         decode_gemv.DecodeGemvPolicy(**policy),
         _cublas,
     )
+
+
+def test_layer_inverse_rope_dispatch():
+    """`inverse_rope` runs GEMV-sized steps on the GEMV with the rotation in
+    its x load and larger steps on the layer's own kernel after `rotate`."""
+    from vllm.model_executor.kernels.linear import decode_gemv
+    from vllm.model_executor.kernels.linear.cute_dsl import fp8_gemv as gemv
+
+    heads, head_dim, rope_dim = 8, 512, 64
+    layer = _layer(1024, heads * head_dim, seed=5)
+    _attach(layer, max_rows=6)
+    g = torch.Generator(DEVICE).manual_seed(5)
+    angles = torch.rand(256, rope_dim // 2, generator=g, device=DEVICE)
+    cos_sin_cache = torch.cat([angles.cos(), angles.sin()], dim=1)
+    for rows, on_gemv in ((6, True), (7, False)):
+        o = torch.randn(rows, 2 * heads, head_dim, generator=g, device=DEVICE)
+        o = o.bfloat16()[:, :heads]
+        positions = torch.randint(0, 256, (rows,), generator=g, device=DEVICE)
+        x = o.reshape(rows, -1)
+        rotated: list[bool] = []
+
+        def rotate(x=x, rotated=rotated) -> torch.Tensor:
+            rotated.append(True)
+            return x
+
+        got = layer.decode_gemv.inverse_rope(
+            o, positions, cos_sin_cache, rope_dim, rotate
+        )
+        assert bool(rotated) is not on_gemv
+        if on_gemv:
+            want = gemv.fp8_gemv(
+                o.as_strided(x.shape, (o.stride(0), 1)),
+                layer.decode_gemv.blocks,
+                layer.decode_gemv.scales,
+                rope=gemv.InverseRope(head_dim, rope_dim),
+                positions=positions,
+                cos_sin_cache=cos_sin_cache,
+            )
+            assert torch.equal(got, want)
+        else:
+            assert torch.equal(got, _cublas(layer, x, None))
+    assert decode_gemv.decode_gemv_of(layer.decode_gemv.index) is layer.decode_gemv
 
 
 @pytest.mark.parametrize("compiled", [False, True])
