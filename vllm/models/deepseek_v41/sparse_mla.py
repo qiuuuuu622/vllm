@@ -93,7 +93,10 @@ class DeepseekV41SparseSWAMetadataBuilder(DeepseekSparseSWAMetadataBuilder):
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
         replay_start: torch.Tensor | None = None,
+        cache_positions: torch.Tensor | None = None,
     ) -> DeepseekSparseSWAMetadata:
+        """`cache_positions`: the positions of every rank's rows, when the
+        caller holds them (token parallel); gathered otherwise."""
         cm = common_attn_metadata
         if self.pcp_size > 1:
             local_slots = cm.slot_mapping.chunk(self.pcp_size)[self.pcp_rank]
@@ -101,9 +104,11 @@ class DeepseekV41SparseSWAMetadataBuilder(DeepseekSparseSWAMetadataBuilder):
         metadata = super().build(common_prefix_len, cm, fast_build, replay_start)
         if self.pcp_size > 1:
             metadata.cache_slot_mapping = common_attn_metadata.slot_mapping
-            assert cm.positions is not None
-            assert self.cp_group is not None
-            metadata.cache_positions = self.cp_group.all_gather(cm.positions, dim=0)
+            if cache_positions is None:
+                assert cm.positions is not None
+                assert self.cp_group is not None
+                cache_positions = self.cp_group.all_gather(cm.positions, dim=0)
+            metadata.cache_positions = cache_positions
         return metadata
 
 
@@ -245,12 +250,17 @@ class DeepseekV4SparseMLAMetadataBuilder(
         common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
+        cache_slot_mapping: torch.Tensor | None = None,
     ) -> DeepseekV4FlashMLAMetadata:
+        """`cache_slot_mapping`: the compressed slot mapping of every rank's
+        rows, when the caller holds it (token parallel); gathered otherwise."""
         cm = common_attn_metadata
         req_id_per_token = cm.token_to_req_indices(self.req_id_per_token_buffer)
 
         slot_mapping = cm.slot_mapping
-        if self.compress_ratio > 1:
+        if cache_slot_mapping is not None:
+            slot_mapping = cache_slot_mapping
+        elif self.compress_ratio > 1:
             local_slots = slot_mapping
             if self.pcp_size > 1:
                 local_slots = slot_mapping.chunk(self.pcp_size)[self.pcp_rank]

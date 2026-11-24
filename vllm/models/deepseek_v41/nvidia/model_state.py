@@ -26,7 +26,12 @@ from vllm.models.deepseek_v41.decoder_replay_layers import (
 from vllm.models.deepseek_v41.nvidia.decoder_replay_cudagraph import (
     DecoderReplayCudaGraphManager,
 )
+from vllm.models.deepseek_v41.sparse_mla import (
+    DeepseekV4SparseMLAMetadataBuilder,
+    DeepseekV41SparseSWAMetadataBuilder,
+)
 from vllm.triton_utils import tl, triton
+from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_mapping
 from vllm.v1.attention.backends.mla.sparse_swa import (
     DeepseekSparseSWAMetadata,
     DeepseekSparseSWAMetadataBuilder,
@@ -48,7 +53,7 @@ from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.gpu.states import RequestState
 from vllm.v1.worker.ubatch_utils import get_num_ubatches
-from vllm.v1.worker.utils import AttentionGroup
+from vllm.v1.worker.utils import AttentionGroup, groups_with_metadata_builders
 
 
 @triton.jit
@@ -210,6 +215,76 @@ class ReplayAttnMetadata(ModelSpecificAttnMetadata):
         if isinstance(attn_metadata_builder, DeepseekSparseSWAMetadataBuilder):
             return {"replay_start": self.replay_start[:num_reqs]}
         return {}
+
+
+class TokenParallelAttnMetadata(ModelSpecificAttnMetadata):
+    """Hands the token-parallel builders the metadata of every rank's rows
+    that each rank can compute itself (the positions and the compressed slot
+    mappings, which the builders would gather otherwise), and the batch's
+    replay starts."""
+
+    def __init__(
+        self,
+        replay_start: torch.Tensor | None,
+        cache_positions: torch.Tensor,
+        cache_slot_mappings: dict[int, torch.Tensor],
+    ) -> None:
+        self.replay_start = replay_start
+        self.cache_positions = cache_positions
+        # By builder id.
+        self.cache_slot_mappings = cache_slot_mappings
+
+    def get_extra_attn_kwargs(
+        self, attn_metadata_builder: Any, num_reqs: int
+    ) -> dict[str, Any]:
+        if isinstance(attn_metadata_builder, DeepseekV41SparseSWAMetadataBuilder):
+            kwargs: dict[str, Any] = {"cache_positions": self.cache_positions}
+            if self.replay_start is not None:
+                kwargs["replay_start"] = self.replay_start[:num_reqs]
+            return kwargs
+        slot_mapping = self.cache_slot_mappings.get(id(attn_metadata_builder))
+        return {} if slot_mapping is None else {"cache_slot_mapping": slot_mapping}
+
+
+def token_parallel_cache_slot_mappings(
+    attn_groups: list[list[AttentionGroup]],
+    ubatch_idx: int,
+    input_batch: InputBatch,
+    block_tables: tuple[torch.Tensor, ...],
+    slot_mappings: torch.Tensor,
+) -> dict[int, torch.Tensor]:
+    """By builder id, the compressed slot mappings of every rank's rows
+    (`slot_mappings`, padded to the ranks' shards) that the compressed-KV
+    builders write: one kernel over the whole batch per KV cache group and
+    ratio, the same values the ranks' shards would gather."""
+    by_builder: dict[int, torch.Tensor] = {}
+    by_key: dict[tuple[int, int, int], torch.Tensor] = {}
+    num_reqs = input_batch.num_reqs_after_padding
+    for group_idx, groups in enumerate(attn_groups):
+        for attn_group in groups_with_metadata_builders(groups):
+            builder = attn_group.get_metadata_builder(ubatch_idx)
+            if (
+                not isinstance(builder, DeepseekV4SparseMLAMetadataBuilder)
+                or builder.compress_ratio <= 1
+            ):
+                continue
+            key = (
+                group_idx,
+                builder.compress_ratio,
+                int(builder.kv_cache_spec.num_states),
+            )
+            if key not in by_key:
+                by_key[key] = get_compressed_slot_mapping(
+                    slot_mappings.shape[1],
+                    slot_mappings[group_idx],
+                    input_batch.query_start_loc[: num_reqs + 1],
+                    input_batch.seq_lens[:num_reqs],
+                    block_tables[group_idx][:num_reqs].clamp(min=0),
+                    key[2],
+                    key[1],
+                )
+            by_builder[id(builder)] = by_key[key]
+    return by_builder
 
 
 def _skip_tail_min_remaining(vllm_config: VllmConfig, window: int) -> int | None:
@@ -701,9 +776,20 @@ class DeepseekV41ModelState(DefaultModelState):
             else prompt_lens[torch.from_numpy(selected).to(prompt_lens.device)],
             req_idx=input_batch.idx_mapping_np[selected],
             ubatch_idx=ubatch_idx,
-            model_specific_attn_metadata=None
-            if replay_start is None
-            else ReplayAttnMetadata(replay_start[selected_gpu]),
+            model_specific_attn_metadata=TokenParallelAttnMetadata(
+                None if replay_start is None else replay_start[selected_gpu],
+                torch.nn.functional.pad(
+                    input_batch.positions[: input_batch.num_tokens_after_padding],
+                    (0, tp_size * shard - input_batch.num_tokens_after_padding),
+                ),
+                token_parallel_cache_slot_mappings(
+                    self._token_parallel_attn_groups,
+                    ubatch_idx,
+                    input_batch,
+                    block_tables,
+                    padded_slot_mappings,
+                ),
+            ),
         )
         self._attach_window_rows(input_batch, metadata, shard, tp_group)
         return {prefix: metadata[prefix] for prefix in prefixes}

@@ -22,10 +22,14 @@ from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
 from vllm.models.deepseek_v41.decoder_replay_layers import DecoderReplayLayers
 from vllm.models.deepseek_v41.nvidia.model_state import (
     DeepseekV41ModelState,
+    token_parallel_cache_slot_mappings,
     token_parallel_shard,
     token_parallel_window_rows,
 )
+from vllm.models.deepseek_v41.sparse_mla import DeepseekV4FlashMLAMetadataBuilder
 from vllm.sampling_params import SamplingParams
+from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_mapping
+from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
@@ -758,3 +762,74 @@ def test_token_parallel_window_rows_cover_every_cross_rank_read(query_lens, wind
             reads = np.arange(max(start, q - window), q)
             needed[reads[owner[reads] != owner[q]]] = True
     assert (exported == needed).all()
+
+
+@pytest.mark.parametrize(
+    ("query_lens", "num_padded"),
+    [
+        ([2278, 2278, 2278, 2280, 3174, 4096], 16384),
+        ([5, 3], 8),
+        ([700, 9], 712),
+    ],
+)
+@pytest.mark.parametrize("ratio", [2, 4])
+def test_token_parallel_compressed_slots_match_the_shards(
+    query_lens, num_padded, ratio
+):
+    """The compressed slot mapping each rank computes over the whole batch is
+    the ranks' shard mappings in rank order, which the builders used to
+    gather: positions, replayed (PAD) rows and padding included."""
+    tp_size, num_states = 8, 16
+    num_reqs = len(query_lens)
+    query_start_loc = np.concatenate(([0], np.cumsum(query_lens))).astype(np.int32)
+    num_tokens = int(query_start_loc[-1])
+    seq_lens = np.array(query_lens, dtype=np.int32) + np.arange(num_reqs) * 37
+    # Blocks of `num_states` compressed states each.
+    max_blocks = -(-int(seq_lens.max()) // (ratio * num_states)) + 1
+    block_table = torch.randperm(num_reqs * max_blocks, dtype=torch.int32).view(
+        num_reqs, max_blocks
+    )
+    block_table[0, -1] = -1  # unallocated tail
+    shard = -(-num_padded // tp_size)
+    slots = torch.full((1, tp_size * shard), PAD_SLOT_ID, dtype=torch.int64)
+    slots[0, :num_tokens] = torch.arange(num_tokens) + 1000
+    slots[0, 3:num_tokens:11] = PAD_SLOT_ID  # replayed rows
+    slots = slots.to(DEVICE)
+    qsl_gpu = torch.from_numpy(query_start_loc).to(DEVICE)
+    seq_lens_gpu = torch.from_numpy(seq_lens).to(DEVICE)
+    block_table = block_table.to(DEVICE)
+
+    builder = object.__new__(DeepseekV4FlashMLAMetadataBuilder)
+    builder.compress_ratio = ratio
+    builder.kv_cache_spec = SimpleNamespace(num_states=num_states)
+    group = SimpleNamespace(
+        metadata_builders=[builder], get_metadata_builder=lambda ubatch_idx: builder
+    )
+    batch = SimpleNamespace(
+        num_reqs_after_padding=num_reqs,
+        query_start_loc=qsl_gpu,
+        seq_lens=seq_lens_gpu,
+    )
+    full = token_parallel_cache_slot_mappings(
+        [[group]], 0, batch, (block_table,), slots
+    )[id(builder)]
+
+    shards = []
+    for rank in range(tp_size):
+        selected, local_lens, later, _ = token_parallel_shard(
+            query_start_loc, num_tokens, num_padded, tp_size, rank
+        )
+        local_qsl = np.concatenate(([0], np.cumsum(local_lens))).astype(np.int32)
+        out = torch.empty(shard, dtype=torch.int64, device=DEVICE)
+        get_compressed_slot_mapping(
+            int(local_lens.sum()),
+            slots[0, rank * shard : (rank + 1) * shard],
+            torch.from_numpy(local_qsl).to(DEVICE),
+            torch.from_numpy(seq_lens[selected] - later).to(DEVICE),
+            block_table[torch.from_numpy(selected).to(DEVICE)].clamp(min=0),
+            num_states,
+            ratio,
+            out=out,
+        )
+        shards.append(out)
+    assert torch.equal(full, torch.cat(shards))
