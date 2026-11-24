@@ -7,7 +7,9 @@ or 128 x 128 block-FP8) keeps a GEMV-packed copy of it (`N x K` bytes, taken
 from the KV cache) and runs decode steps of a few rows on the GEMV, larger
 steps on its own kernel. The choice depends on the row
 count, so it is made at run time in a custom op, which compiled graphs keep
-whole.
+whole. A merged `[gate; up]` projection followed by `SiluAndMulWithClamp`
+can keep its copy in gate/up pairs (`pair_gate_up`), so that the GEMV writes
+the activation (`apply_gated_silu`).
 """
 
 from __future__ import annotations
@@ -15,10 +17,14 @@ from __future__ import annotations
 import weakref
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 import torch
 
 from vllm.utils.torch_utils import direct_register_custom_op, eager_bypass_custom_op
+
+if TYPE_CHECKING:
+    from .cute_dsl.fp8_gemv import GatedSilu
 
 # A work split `(warps_n, warps_k, groups)`, None for `default_config`.
 Split = tuple[int, int, int] | None
@@ -32,12 +38,16 @@ class DecodeGemvPolicy:
 
     `splits` maps a weight shape `(N, K)` to `(most rows, split)` bounds in
     increasing rows; rows past a shape's last bound stay on the layer's own
-    kernel.
+    kernel. `gated_splits` holds the bounds of paired copies, whose splits
+    have a multiple of 4 in `warps_n`.
     """
 
     max_rows: int
     max_weight_bytes: int | None = None
     splits: dict[tuple[int, int], tuple[tuple[int, Split], ...]] = field(
+        default_factory=dict
+    )
+    gated_splits: dict[tuple[int, int], tuple[tuple[int, Split], ...]] = field(
         default_factory=dict
     )
 
@@ -82,6 +92,8 @@ class _DecodeGemv:
     layer: weakref.ref[torch.nn.Module]
     # The custom op's argument: this copy's slot in `_GEMVS`.
     index: int
+    # Rows in gate/up pairs (`pair_gate_up`): only `gated_silu` reads them.
+    pairs: bool = False
 
     @property
     def out_features(self) -> int:
@@ -89,7 +101,7 @@ class _DecodeGemv:
 
         return self.blocks.shape[0] * TILE_ROWS
 
-    def split(self, x: torch.Tensor) -> tuple[bool, Split]:
+    def split(self, x: torch.Tensor, gated: bool = False) -> tuple[bool, Split]:
         """Whether the GEMV takes the step `x`, and its split."""
         rows = x.shape[0]
         if not (
@@ -100,7 +112,8 @@ class _DecodeGemv:
             and x.data_ptr() % 16 == 0
         ):
             return False, None
-        bounds = self.policy.splits.get((self.out_features, x.shape[1]))
+        splits = self.policy.gated_splits if gated else self.policy.splits
+        bounds = splits.get((self.out_features, x.shape[1]))
         if bounds is None:
             return True, None
         for max_rows, split in bounds:
@@ -112,7 +125,7 @@ class _DecodeGemv:
         from .cute_dsl.fp8_gemv import GemvConfig, fp8_gemv
 
         takes, split = self.split(x)
-        if takes:
+        if takes and not self.pairs:
             config = None if split is None else GemvConfig(*split)
             return fp8_gemv(
                 x,
@@ -145,6 +158,7 @@ class _DecodeGemv:
         takes, split = self.split(x)
         if (
             takes
+            and not self.pairs
             and o.stride(2) == 1
             and o.stride(1) == head_dim
             and positions.dtype == torch.int64
@@ -164,6 +178,30 @@ class _DecodeGemv:
         layer = self.layer()
         assert layer is not None
         return self.fallback(layer, rotate(), None)
+
+    def gated_silu(self, x: torch.Tensor, act: GatedSilu) -> torch.Tensor:
+        """`act` of `x . W^T`: in the GEMV's output stage for steps it takes
+        (a paired copy), otherwise the layer's own kernel and the activation
+        kernel."""
+        from vllm.model_executor.layers.activation import silu_and_mul_with_clamp
+
+        from .cute_dsl.fp8_gemv import GemvConfig, fp8_gemv
+
+        takes, split = self.split(x, gated=True)
+        if takes and self.pairs:
+            return fp8_gemv(
+                x,
+                self.blocks,
+                self.scales,
+                config=None if split is None else GemvConfig(*split),
+                counters=self.counters,
+                pdl=True,
+                gated=act,
+            )
+        layer = self.layer()
+        assert layer is not None
+        gate_up = self.fallback(layer, x, None)
+        return silu_and_mul_with_clamp(gate_up, act.limit, act.alpha, act.beta)
 
 
 # The layers' copies, by `_DecodeGemv.index`; each layer holds its own.
@@ -231,6 +269,8 @@ def attach_decode_gemv(
             raise RuntimeError("reloaded FP8 weights no longer fit the FP8 GEMV")
         gemv.blocks.copy_(packed[0])
         gemv.scales.copy_(packed[1])
+        # The new copy is in weight order until `pair_gate_up` runs again.
+        gemv.pairs = False
     elif packed is not None:
         blocks, block_scales = packed
         counters = torch.zeros(blocks.shape[0], dtype=torch.int32, device=blocks.device)
@@ -257,6 +297,41 @@ def apply_decode_gemv(layer: torch.nn.Module, x: torch.Tensor) -> torch.Tensor |
     return out.view(*x.shape[:-1], out.shape[-1])
 
 
+def pair_gate_up(layer: torch.nn.Module) -> bool:
+    """Keep `layer`'s copy of a merged `[gate; up]` MXFP8 weight in gate/up
+    pairs for `apply_gated_silu`; call after each load. Returns whether the
+    layer has such a copy (two halves of whole 32-row blocks)."""
+    from .cute_dsl.fp8_gemv import GROUP, pair_rows
+
+    gemv: _DecodeGemv | None = getattr(layer, "decode_gemv", None)
+    if (
+        gemv is None
+        or gemv.scales.dtype != torch.int32
+        or gemv.out_features % (2 * GROUP)
+    ):
+        return False
+    if not gemv.pairs:
+        blocks, scales = pair_rows(gemv.blocks, gemv.scales)
+        gemv.blocks.copy_(blocks)
+        gemv.scales.copy_(scales)
+        gemv.pairs = True
+    return True
+
+
+def apply_gated_silu(
+    layer: torch.nn.Module,
+    x: torch.Tensor,
+    limit: float,
+    alpha: float = 1.0,
+    beta: float = 0.0,
+) -> torch.Tensor:
+    """`SiluAndMulWithClamp(limit, alpha, beta)` of `x . W^T` for a layer
+    `pair_gate_up` accepted."""
+    gemv: _DecodeGemv = layer.decode_gemv
+    out = _decode_gemv_gated(x.reshape(-1, x.shape[-1]), gemv.index, limit, alpha, beta)
+    return out.view(*x.shape[:-1], out.shape[-1])
+
+
 def decode_gemv_of(index: int) -> _DecodeGemv:
     """The layer copy at `index` (`layer.decode_gemv.index`), for a custom op
     that takes the index in place of the layer."""
@@ -277,6 +352,20 @@ def _decode_gemv_linear_fake(x: torch.Tensor, index: int) -> torch.Tensor:
     return x.new_empty((x.shape[0], _gemv(index).out_features))
 
 
+def _decode_gemv_gated_impl(
+    x: torch.Tensor, index: int, limit: float, alpha: float, beta: float
+) -> torch.Tensor:
+    from .cute_dsl.fp8_gemv import GatedSilu
+
+    return _gemv(index).gated_silu(x, GatedSilu(limit, alpha, beta))
+
+
+def _decode_gemv_gated_fake(
+    x: torch.Tensor, index: int, limit: float, alpha: float, beta: float
+) -> torch.Tensor:
+    return x.new_empty((x.shape[0], _gemv(index).out_features // 2))
+
+
 direct_register_custom_op(
     op_name="decode_gemv_linear",
     op_func=_decode_gemv_linear_impl,
@@ -284,4 +373,12 @@ direct_register_custom_op(
 )
 _decode_gemv_linear = eager_bypass_custom_op(
     "decode_gemv_linear", _decode_gemv_linear_impl
+)
+direct_register_custom_op(
+    op_name="decode_gemv_gated",
+    op_func=_decode_gemv_gated_impl,
+    fake_impl=_decode_gemv_gated_fake,
+)
+_decode_gemv_gated = eager_bypass_custom_op(
+    "decode_gemv_gated", _decode_gemv_gated_impl
 )
