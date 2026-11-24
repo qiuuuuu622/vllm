@@ -203,6 +203,24 @@ class _ReplayBatchBuffers:
         )
 
 
+@dataclass
+class _TokenParallelStaging:
+    """Pinned host buffers of a microbatch's token-parallel request arrays: an
+    upload from pageable memory waits for the stream to drain."""
+
+    selected: UvaBufferPool
+    query_start_loc: UvaBufferPool
+    later: UvaBufferPool
+
+    @classmethod
+    def allocate(cls, max_reqs: int) -> "_TokenParallelStaging":
+        return cls(
+            selected=UvaBufferPool(max_reqs, torch.int64),
+            query_start_loc=UvaBufferPool(max_reqs + 1, torch.int32),
+            later=UvaBufferPool(max_reqs, torch.int32),
+        )
+
+
 class ReplayAttnMetadata(ModelSpecificAttnMetadata):
     """Hands the batch's replay starts to the sliding-window builders."""
 
@@ -453,6 +471,10 @@ class DeepseekV41ModelState(DefaultModelState):
 
         self.token_parallel_min_tokens = token_parallel_min_tokens(vllm_config)
         self._token_parallel_attn_groups: list[list[AttentionGroup]] | None = None
+        self._token_parallel_staging = [
+            _TokenParallelStaging.allocate(max_local_reqs)
+            for _ in range(num_ubatches if self.token_parallel_prefixes else 0)
+        ]
         if self.decoder_replay_layers is not None:
             if self.pcp_size > 1:
                 assert self.decoder_replay_layers.window >= 2 * self.pcp_size, (
@@ -749,7 +771,8 @@ class DeepseekV41ModelState(DefaultModelState):
             tp_size,
             tp_group.rank_in_group,
         )
-        selected_gpu = torch.from_numpy(selected).to(self.device)
+        staging = self._token_parallel_staging[ubatch_idx]
+        selected_gpu = staging.selected.copy_to_gpu(selected)
         local_query_start_loc = np.zeros(selected.size + 1, dtype=np.int32)
         np.cumsum(local_lens, out=local_query_start_loc[1:])
         query_start_loc_cpu = torch.from_numpy(local_query_start_loc)
@@ -772,11 +795,13 @@ class DeepseekV41ModelState(DefaultModelState):
             attn_groups=self._token_parallel_attn_groups,
             num_reqs=selected.size,
             num_tokens=int(local_lens.sum()),
-            query_start_loc_gpu=query_start_loc_cpu.to(self.device),
+            query_start_loc_gpu=staging.query_start_loc.copy_to_gpu(
+                local_query_start_loc
+            ),
             query_start_loc_cpu=query_start_loc_cpu,
             max_query_len=int(local_lens.max()),
             seq_lens=input_batch.seq_lens[selected_gpu]
-            - torch.from_numpy(later).to(self.device),
+            - staging.later.copy_to_gpu(later),
             max_seq_len=int(seq_lens_cpu.max()),
             block_tables=tuple(table[selected_gpu] for table in block_tables),
             slot_mappings=padded_slot_mappings,
@@ -789,7 +814,7 @@ class DeepseekV41ModelState(DefaultModelState):
             mm_req_doc_ranges=mm_req_doc_ranges,
             rswa_prefix_lens=None
             if prompt_lens is None
-            else prompt_lens[torch.from_numpy(selected).to(prompt_lens.device)],
+            else prompt_lens[selected_gpu.to(prompt_lens.device)],
             req_idx=input_batch.idx_mapping_np[selected],
             ubatch_idx=ubatch_idx,
             model_specific_attn_metadata=TokenParallelAttnMetadata(
