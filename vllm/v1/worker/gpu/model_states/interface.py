@@ -3,6 +3,7 @@
 from abc import ABC, abstractmethod
 from typing import Any, ClassVar, cast
 
+import numpy as np
 import torch
 import torch.nn as nn
 
@@ -130,6 +131,16 @@ class ModelState(ABC):
             supported_tasks.append("realtime")
         return tuple(supported_tasks)
 
+    def requires_eager(
+        self,
+        prefill_len: np.ndarray,
+        num_computed_prefill_tokens: np.ndarray,
+        is_prefilling: np.ndarray,
+    ) -> bool:
+        """Whether a step of requests with these prompt lengths and progress
+        must run eager rather than replay a CUDA graph."""
+        return False
+
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         return None
 
@@ -202,8 +213,10 @@ class ModelState(ABC):
         scheduled_encoder_inputs: dict[str, list[int]],
         input_batch: InputBatch,
         req_states: RequestState,
+        cudagraph_mode: CUDAGraphMode,
     ) -> torch.Tensor | None:
-        """Prepare the `inputs_embeds` tensor for the current forward pass."""
+        """Prepare the `inputs_embeds` tensor for the current forward pass, which
+        runs with `cudagraph_mode`."""
         raise NotImplementedError
 
     def dummy_inputs_embeds(

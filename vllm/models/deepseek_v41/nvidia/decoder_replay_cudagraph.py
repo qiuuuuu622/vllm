@@ -36,13 +36,12 @@ class DecoderReplayCudaGraphManager(CudaGraphManager):
         scheduler = vllm_config.scheduler_config
         sizes = compilation.decoder_replay_cudagraph_capture_sizes
         if not sizes:
-            # The largest replay batch, within the model graphs' sizes if any.
+            # The largest replay batch: eager steps, larger than any model
+            # graph, replay theirs through these graphs too.
             bound = min(
                 scheduler.max_num_seqs * layers.window,
                 scheduler.max_num_batched_tokens,
             )
-            if compilation.cudagraph_mode != CUDAGraphMode.NONE:
-                bound = min(bound, compilation.max_cudagraph_capture_size)
             # Step by window, or by 1/8 of the power-of-two interval once wider
             # (256 in [2048, 4096)).
             sizes, s = [bound], layers.window

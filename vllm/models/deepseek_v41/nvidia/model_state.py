@@ -291,22 +291,9 @@ def _skip_tail_min_remaining(vllm_config: VllmConfig, window: int) -> int | None
     """How many of a prompt's last tokens replay; None turns this off. A chunk ending
     before them replays one row (DeepInfer's clip_prefix), and rows they hold read
     none before them. A chunk whose window reaches back past them must miss every
-    CUDA graph (only the replay batch's metadata hides those rows): the last chunk
-    then holds over max_graph_tokens + window tokens, and a chunk cut short shares
-    its step with the smallest prefill cap. With graphs, encoder inputs can cut one
-    anywhere and priority preemption can return its step's budget; eager steps hide
-    those rows through the replay batch's metadata alone. The second window covers
-    the few tokens MTP lookahead or max_model_len shave off a chunk."""
-    compilation = vllm_config.compilation_config
-    graphs = compilation.cudagraph_mode != CUDAGraphMode.NONE
-    if graphs and (
-        vllm_config.model_config.supports_multimodal_inputs
-        or vllm_config.scheduler_config.policy == "priority"
-    ):
-        return None
-    max_graph_tokens = 0
-    if graphs:
-        max_graph_tokens = compilation.max_cudagraph_capture_size or 0
+    CUDA graph, as only an eager step's replay batch hides those rows
+    (`requires_eager`). The second window covers the few tokens MTP lookahead or
+    max_model_len shave off a chunk."""
     scheduler = vllm_config.scheduler_config
     spec = vllm_config.speculative_config
     draft_slots = dropped_drafts = 0
@@ -326,9 +313,9 @@ def _skip_tail_min_remaining(vllm_config: VllmConfig, window: int) -> int | None
     )
     if scheduler.long_prefill_token_threshold > 0:
         min_cut_step = min(min_cut_step, scheduler.long_prefill_token_threshold)
-    if min_cut_step <= max_graph_tokens + window:
+    if min_cut_step <= window:
         return None
-    return max_graph_tokens + 2 * window
+    return 2 * window
 
 
 def token_parallel_shard(
@@ -462,6 +449,9 @@ class DeepseekV41ModelState(DefaultModelState):
         self.token_parallel_prefixes: set[str] = getattr(
             model, "token_parallel_prefixes", set()
         )
+        from .model import token_parallel_min_tokens
+
+        self.token_parallel_min_tokens = token_parallel_min_tokens(vllm_config)
         self._token_parallel_attn_groups: list[list[AttentionGroup]] | None = None
         if self.decoder_replay_layers is not None:
             if self.pcp_size > 1:
@@ -519,6 +509,30 @@ class DeepseekV41ModelState(DefaultModelState):
             self._skip_tail_min_remaining = _skip_tail_min_remaining(
                 vllm_config, layers.window
             )
+
+    def requires_eager(
+        self,
+        prefill_len: np.ndarray,
+        num_computed_prefill_tokens: np.ndarray,
+        is_prefilling: np.ndarray,
+    ) -> bool:
+        """A continuation chunk that starts before its prompt's tail ends its
+        first window reads replay rows earlier chunks skipped
+        (`_skip_tail_min_remaining`), which only an eager step's replay batch
+        hides."""
+        remaining = self._skip_tail_min_remaining
+        if remaining is None:
+            return False
+        assert self.decoder_replay_layers is not None
+        window = self.decoder_replay_layers.window
+        return bool(
+            (
+                is_prefilling
+                & (num_computed_prefill_tokens > 0)
+                & (prefill_len > remaining)
+                & (num_computed_prefill_tokens < prefill_len - remaining + window)
+            ).any()
+        )
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         super().add_request(req_index, new_req_data)
@@ -643,11 +657,13 @@ class DeepseekV41ModelState(DefaultModelState):
             model_specific_attn_metadata=model_specific_attn_metadata,
         )
         shard_metadata: dict[str, Any] = {}
-        if self.token_parallel_prefixes:
-            if cudagraph_mode != CUDAGraphMode.NONE or for_capture:
-                raise NotImplementedError(
-                    "DeepSeek-V4.1 token-parallel layers run eager steps only."
-                )
+        if (
+            self.token_parallel_prefixes
+            and input_batch.num_tokens_after_padding >= self.token_parallel_min_tokens
+        ):
+            # Steps a CUDA graph covers run the token-parallel layers on every
+            # row (DeepseekV4Model.token_parallel_min_tokens).
+            assert cudagraph_mode == CUDAGraphMode.NONE and not for_capture
             shard_metadata = self._token_parallel_attn_metadata(
                 input_batch,
                 block_tables,

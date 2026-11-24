@@ -361,10 +361,11 @@ class DeepseekCompressor(nn.Module):
             vllm_config.compilation_config.static_forward_context
         )
 
-    def set_token_parallel_group(self, group: GroupCoordinator) -> None:
-        """Pool this rank's token shard; close groups split across shards."""
-        self.pcp_size = group.world_size
-        self.pcp_rank = group.rank_in_group
+    def set_token_parallel_group(self, group: GroupCoordinator | None) -> None:
+        """Pool this rank's token shard; close groups split across shards. None
+        pools every row."""
+        self.pcp_size = 1 if group is None else group.world_size
+        self.pcp_rank = 0 if group is None else group.rank_in_group
         self.cp_group = group
 
     def forward(

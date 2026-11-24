@@ -10,13 +10,14 @@ import torch
 import torch.nn as nn
 
 import vllm.envs as envs
-from vllm.config import VllmConfig
+from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.config.kernel import MEGA_MOE_BACKENDS, NATIVE_MEGA_MOE_BACKENDS
 from vllm.distributed import (
     get_pcp_group,
     get_pp_group,
     get_tensor_model_parallel_world_size,
     get_tp_group,
+    tensor_model_parallel_all_reduce,
 )
 from vllm.distributed.parallel_state import (
     GroupCoordinator,
@@ -435,6 +436,21 @@ def _token_parallel_end(vllm_config: VllmConfig) -> int:
     return max(vllm_config.model_config.hf_config.kv_source_layer_ids)
 
 
+def token_parallel_min_tokens(vllm_config: VllmConfig) -> int:
+    """The fewest tokens a step shards across the token-parallel layers.
+
+    Steps a CUDA graph covers run those layers on every row on every rank
+    instead: the layers hold whole attention weights, so a rank attends every
+    head of every row, skips the token-parallel gathers, and all-reduces the
+    MoE output; such a step needs no per-shard metadata and replays from a
+    graph.
+    """
+    compilation = vllm_config.compilation_config
+    if compilation.cudagraph_mode == CUDAGraphMode.NONE:
+        return 0
+    return (compilation.max_cudagraph_capture_size or 0) + 1
+
+
 def _shard_fused_wqa_wkv(vllm_config: VllmConfig) -> bool:
     """Whether large batches shard fused_wqa_wkv by token and all-gather the output."""
     ca_comm = getattr(get_tp_group().device_communicator, "ca_comm", None)
@@ -511,6 +527,8 @@ class DeepseekV4DecoderLayer(nn.Module):
         # A token-parallel layer keeps its rows sharded: it gathers the
         # tensor-parallel experts' input and reduce-scatters their output.
         self.token_parallel = extract_layer_index(prefix) < token_parallel_end
+        # Whether this step shards the layer's rows (see token_parallel_min_tokens).
+        self.token_parallel_step = self.token_parallel
         self.use_sequence_parallel = (
             _use_sequence_parallel(vllm_config) or self.token_parallel
         )
@@ -905,9 +923,12 @@ class DeepseekV4DecoderLayer(nn.Module):
             if capture_previous_aux:
                 previous_aux = aux
 
-        if self.token_parallel:
+        if self.token_parallel_step:
             # Every head on the local rows: the output is this rank's shard.
             x = self.attn(sp_shard(positions), x, None)
+        elif self.token_parallel:
+            # Every head on every row.
+            x = self.attn(positions, x, None)
         else:
             if self.use_sequence_parallel:
                 x = sp_all_gather(x)[: positions.shape[0]]
@@ -941,11 +962,15 @@ class DeepseekV4DecoderLayer(nn.Module):
             reduce_results=self.fuse_mhc_all_reduce or self.reduce_attn_in_boundary,
             boundary_weight=self.hc_ffn_boundary_weight,
         )
-        if self.token_parallel:
+        if self.token_parallel_step:
             x = sp_reduce_scatter(
                 self.ffn.forward_token_parallel(
                     x, positions.shape[0], input_ids, mega_gate_metadata
                 )
+            )
+        elif self.token_parallel:
+            x = tensor_model_parallel_all_reduce(
+                self.ffn(x, input_ids, mega_gate_metadata)
             )
         elif self.ffn.defers_finalize(x.shape[0]):
             # The next layer's first boundary finalizes it with the all-reduce.
@@ -957,6 +982,19 @@ class DeepseekV4DecoderLayer(nn.Module):
         if prefetch is not None:
             prefetch.join()
         return x, residual, post_mix, res_mix, ffn_pre, previous_aux
+
+    def set_token_parallel_step(self, active: bool) -> None:
+        """Shard this token-parallel layer's rows this step, or run every row
+        on every rank."""
+        assert self.token_parallel
+        if self.token_parallel_step == active:
+            return
+        self.token_parallel_step = active
+        self.attn.set_token_parallel_group(
+            get_token_parallel_group() if active else None
+        )
+        if self.engram is not None:
+            self.engram.use_sequence_parallel = active
 
     def write_kv(
         self,
@@ -1210,6 +1248,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         self.run_gemm_rs = maybe_init_gemm_rs(vllm_config, self.use_sequence_parallel)
 
         self.token_parallel_end = _token_parallel_end(vllm_config)
+        self.token_parallel_min_tokens = token_parallel_min_tokens(vllm_config)
+        self.token_parallel_step = bool(self.token_parallel_end)
         if self.token_parallel_end and self.fuse_mhc_all_reduce:
             raise NotImplementedError(
                 "DeepSeek-V4.1 token-parallel layers reduce-scatter outside "
@@ -1469,6 +1509,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             else None
         )
         streams: torch.Tensor | None = None
+        if self.token_parallel_end:
+            self._set_token_parallel_step(
+                positions.shape[0] >= self.token_parallel_min_tokens
+            )
         # Whether hidden_states already holds only this rank's token rows.
         embedded_rows = False
         if get_pp_group().is_first_rank:
@@ -1476,7 +1520,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 hidden_states = inputs_embeds
             elif embedding is not None and embedding.accepts(input_ids):
                 hidden_states, streams = embedding(input_ids)
-            elif self.token_parallel_end:
+            elif self.token_parallel_step:
                 hidden_states = sp_reduce_scatter(self.embed_tokens(input_ids))
                 embedded_rows = True
             else:
@@ -1580,7 +1624,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 streams=streams,
             )
 
-        if self.token_parallel_end and not embedded_rows:
+        if self.token_parallel_step and not embedded_rows:
             # The experts take every row, so input_ids stay whole.
             hidden_states = sp_shard(hidden_states)
 
@@ -1611,7 +1655,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             else self.decoder_replay_layers.replay_batch
         )
         shard_write = replay_batch is not None and replay_batch.shard_write
-        if self.token_parallel_end and not shard_write:
+        if self.token_parallel_step and not shard_write:
             # The bounded replay starts from every row.
             assert isinstance(hidden_states, torch.Tensor)
             hidden_states, residual, post_mix, res_mix, pre_mix = _per_dtype(
@@ -1755,7 +1799,9 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             )
             if previous_aux is not None:
                 # idx is the one-based id of the layer whose post this is.
-                if self.use_sequence_parallel or idx < self.token_parallel_end:
+                if self.use_sequence_parallel or (
+                    self.token_parallel_step and idx < self.token_parallel_end
+                ):
                     previous_aux = sp_all_gather(previous_aux)[:full_num_tokens]
                 aux_hidden_by_layer[idx] = previous_aux
         assert residual is not None and post_mix is not None
@@ -1783,6 +1829,13 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 final_aux = sp_all_gather(final_aux)[:full_num_tokens]
             aux_hidden_by_layer[self.end_layer] = final_aux
         return hidden_states
+
+    def _set_token_parallel_step(self, active: bool) -> None:
+        if self.token_parallel_step == active:
+            return
+        self.token_parallel_step = active
+        for layer in islice(self.layers, self.start_layer, self.token_parallel_end):
+            typing.cast(DeepseekV4DecoderLayer, layer).set_token_parallel_step(active)
 
     def _replay_from_shards(
         self,
