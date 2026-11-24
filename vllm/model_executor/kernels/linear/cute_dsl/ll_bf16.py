@@ -62,6 +62,13 @@ _SM120F_TUNED_DOTPROD_BS: dict[tuple[int, int], dict[int, int]] = {
     (5120, 32): {M: 128 for M in range(5, 9)},
 }
 _SM120F_TUNED_SPLITK_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, int]]] = {
+    # DSv4.1-Flash router: without a K split from 81 rows, with two stages
+    # (three CTAs an SM) from 177; 13-33% faster than (2, 4) there.
+    (5120, 256): {
+        **{M: (4, 4) for M in range(9, 17)},
+        **{M: (1, 5) for M in range(81, 177)},
+        **{M: (1, 2) for M in range(177, 369)},
+    },
     (5120, 32): {M: (4, 4) for M in range(9, 65)},
     (5120, 384): {M: (4, 4) for M in range(9, 17)},
     (512, 128): {M: (1, 4) for M in range(9, 65)},
