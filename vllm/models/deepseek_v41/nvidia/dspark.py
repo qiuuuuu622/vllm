@@ -10,7 +10,7 @@ To implement non-causal attention, we leverage the sparse attention implementati
 include the future query tokens in the top-k indices for each query token.
 """
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING
 
 import regex as re
@@ -19,6 +19,7 @@ import torch.nn as nn
 
 import vllm.envs as envs
 from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.mhc.tilelang import (
@@ -101,6 +102,12 @@ logger = init_logger(__name__)
 _EXPERT_SCALE_RE = re.compile(r"\.experts\.\d+\.w[123]\.scale$")
 
 
+# Below this many tokens a context-K/V-only drafter projects every row itself:
+# the whole-row GEMMs cost less than the gather, and the per-rank shards would
+# take the small-row kernels.
+_SPLIT_CONTEXT_ROWS_MIN_TOKENS = 2048
+
+
 class DSparkDeepseekV4Model(nn.Module):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
@@ -129,6 +136,15 @@ class DSparkDeepseekV4Model(nn.Module):
             prefix=maybe_prefix(prefix, "embed_tokens"),
         )
 
+        # A drafter that only stores its context K/V (a prefill instance) splits
+        # the rows across the TP ranks: each rank projects its rows with the
+        # whole main_proj and context_wkv_proj, and the normalized K/V rows
+        # gather, a third of the bytes of main_proj's output.
+        self.split_context_rows = (
+            vllm_config.speculative_config.prefill_context_kv_only
+            and get_tensor_model_parallel_world_size() > 1
+            and not self.use_sequence_parallel
+        )
         # Each rank projects its slice of the output and the slices are
         # gathered; under sequence parallelism the ranks hold different rows.
         self.main_proj = ColumnParallelLinear(
@@ -139,7 +155,7 @@ class DSparkDeepseekV4Model(nn.Module):
             return_bias=False,
             quant_config=vllm_config.quant_config,
             prefix=maybe_prefix(prefix, "main_proj"),
-            disable_tp=self.use_sequence_parallel,
+            disable_tp=self.use_sequence_parallel or self.split_context_rows,
         )
         self.main_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
@@ -276,20 +292,62 @@ class DSparkDeepseekV4Model(nn.Module):
         place draft layers in different groups). `None` (or a `None` entry)
         runs the projection to reserve workspace but writes nothing (profiling).
         """
+        self._insert_context_kv(
+            self._context_kv(main_x), context_positions, context_slot_mappings
+        )
+
+    @torch.inference_mode()
+    def store_context_kv(
+        self,
+        aux_hidden_states: torch.Tensor,
+        context_positions: torch.Tensor,
+        context_slot_mappings: list[torch.Tensor | None] | None = None,
+    ) -> None:
+        """`precompute_and_store_context_kv` of the target's aux hidden states,
+        on this rank's rows when `split_context_rows` and the step is large."""
+        if (
+            not self.split_context_rows
+            or aux_hidden_states.shape[0] < _SPLIT_CONTEXT_ROWS_MIN_TOKENS
+        ):
+            self.precompute_and_store_context_kv(
+                self.combine_hidden_states(aux_hidden_states),
+                context_positions,
+                context_slot_mappings,
+            )
+            return
+        num_tokens = aux_hidden_states.shape[0]
+        rows = self._context_kv(self.combine_hidden_states(sp_shard(aux_hidden_states)))
+        all_kv = sp_all_gather(torch.cat(rows, dim=1))[:num_tokens]
+        # One copy turns the gathered [T, layers * D] rows into each layer's
+        # contiguous [T, D], as the cache insert takes them.
+        all_kv = all_kv.view(num_tokens, len(rows), -1).transpose(0, 1).contiguous()
+        self._insert_context_kv(
+            all_kv.unbind(0), context_positions, context_slot_mappings
+        )
+
+    def _context_kv(self, main_x: torch.Tensor) -> list[torch.Tensor]:
+        """Each draft layer's normalized context KV `[T, head_dim]`."""
         all_kv = self.context_wkv_proj(main_x).view(
             main_x.shape[0], self.num_dspark_layers, self.config.head_dim
         )
-        for i, (layer, kv) in enumerate(
-            zip(self.layers, all_kv.unbind(1), strict=True)
+        return [
+            layer.attn.kv_norm(kv)
+            for layer, kv in zip(self.layers, all_kv.unbind(1), strict=True)
+        ]
+
+    def _insert_context_kv(
+        self,
+        layer_kv: Sequence[torch.Tensor],
+        context_positions: torch.Tensor,
+        context_slot_mappings: list[torch.Tensor | None] | None,
+    ) -> None:
+        if context_slot_mappings is None:
+            return
+        for layer, kv, slot_mapping in zip(
+            self.layers, layer_kv, context_slot_mappings, strict=True
         ):
-            slot_mapping = (
-                None if context_slot_mappings is None else context_slot_mappings[i]
-            )
-            attn = layer.attn
-            kv = attn.kv_norm(kv)
-            if slot_mapping is None:
-                continue
-            _insert_context_kv(attn, kv, context_positions, slot_mapping)
+            if slot_mapping is not None:
+                _insert_context_kv(layer.attn, kv, context_positions, slot_mapping)
 
     def forward(
         self,
@@ -523,6 +581,16 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
     ) -> None:
         self.model.precompute_and_store_context_kv(
             context_states, context_positions, context_slot_mappings
+        )
+
+    def store_context_kv(
+        self,
+        aux_hidden_states: torch.Tensor,
+        context_positions: torch.Tensor,
+        context_slot_mappings: list[torch.Tensor | None] | None = None,
+    ) -> None:
+        self.model.store_context_kv(
+            aux_hidden_states, context_positions, context_slot_mappings
         )
 
     def forward(
