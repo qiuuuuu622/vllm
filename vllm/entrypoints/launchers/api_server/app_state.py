@@ -44,7 +44,9 @@ def prepare_online_renderer(args: Namespace, renderer: BaseRenderer) -> OnlineRe
         tool_parser=args.tool_call_parser,
         tool_strict_level=args.tool_strict_level,
         reasoning_parser=args.structured_outputs_config.reasoning_parser,
-        default_chat_template_kwargs=resolve_default_chat_template_kwargs(args),
+        default_chat_template_kwargs=resolve_default_chat_template_kwargs(
+            args, tokenizer_mode=config.model_config.tokenizer_mode
+        ),
         reasoning_effort_map=args.reasoning_effort_map,
         log_error_stack=args.log_error_stack,
     )

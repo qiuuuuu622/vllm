@@ -194,6 +194,10 @@ class MooncakeStoreScheduler:
         self._request_trackers: dict[str, RequestTracker] = {}
         self._unfinished_requests: dict[str, tuple[Request, tuple[list[int], ...]]] = {}
         self._unfinished_request_ids: set[str] = set()
+        # Requests whose store load failed. The lookup may keep reporting the
+        # hit while the GET keeps failing, so they skip the store from then on
+        # and recompute locally instead of reloading in a loop.
+        self._load_failed_req_ids: set[str] = set()
         self._finished_partial_tail_metas: dict[str, ReqMeta] = {}
         self._finished_lookahead_metas: dict[str, ReqMeta] = {}
 
@@ -223,7 +227,11 @@ class MooncakeStoreScheduler:
         )
 
     def _looks_up(self, request: Request) -> bool:
-        return self.enable_lookup and request.num_tokens >= self._lookup_align()
+        return (
+            self.enable_lookup
+            and request.request_id not in self._load_failed_req_ids
+            and request.num_tokens >= self._lookup_align()
+        )
 
     def is_lookup_pending(self, request: Request) -> bool:
         """Whether `get_num_new_matched_tokens` would return None now."""
@@ -356,6 +364,7 @@ class MooncakeStoreScheduler:
             self._request_trackers.pop(finished_req_id, None)
             self._unfinished_requests.pop(finished_req_id, None)
             self._unfinished_request_ids.discard(finished_req_id)
+            self._load_failed_req_ids.discard(finished_req_id)
 
         preempted_ids = scheduler_output.preempted_req_ids or set()
         for req_id in preempted_ids:
@@ -802,7 +811,16 @@ class MooncakeStoreScheduler:
             )
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
-        """Drop the block references of store jobs every rank has finished."""
+        """Record failed loads and drop the block references of store jobs
+        every rank has finished."""
+        # Every load error is reported per request in failed_recving, so the
+        # block-level invalid_block_ids are not needed here. A request aborted
+        # mid-load is cleaned up before its failure arrives; skip it so the
+        # entry is not leaked.
+        self._load_failed_req_ids |= (
+            connector_output.failed_recving & self._unfinished_request_ids
+        )
+
         meta = connector_output.kv_connector_worker_meta
         if not isinstance(meta, MooncakeStoreWorkerMetadata):
             return
