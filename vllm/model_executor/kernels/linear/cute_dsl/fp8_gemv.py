@@ -72,6 +72,15 @@ last `rope_dim` hold GPT-J pairs rotated by the row's position, as attention
 outputs them; the CTA rotates its pairs back in shared memory once the x
 tile has landed (FP32, rounded to BF16 as a separate rotation kernel would),
 having read the positions and cos/sin rows before the grid dependency wait.
+
+Clamped SwiGLU. With `GatedSilu`, the weight is a merged `[gate; up]`
+projection whose rows `pair_rows` reorders into 32-row pairs, each gate
+block followed by the up block of the same rows. A CTA owns whole pairs
+(`warps_n` a multiple of 4), and its output stage writes
+`SiluAndMulWithClamp` of each pair: `N / 2` columns, from the gate and up
+sums rounded to BF16 as the plain GEMV stores them, with the instruction
+sequence of the Triton activation kernel (libdevice `expf`, IEEE division),
+so the result equals the two launches bit for bit.
 """
 
 from dataclasses import dataclass
@@ -254,6 +263,57 @@ def rope_fma(value, cos, other, sin, *, subtract=False, loc=None, ip=None):
 
 
 @dsl_user_op
+def clamped_swiglu(
+    gate: Float32,
+    up: Float32,
+    limit: Float32,
+    alpha: Float32,
+    beta: Float32,
+    *,
+    loc=None,
+    ip=None,
+) -> Float32:
+    """`a * (clamp(up, +-limit) + beta)` with `g = min(gate, limit)` and the
+    activation `a = g / (1 + exp(-alpha g))` rounded to BF16: the PTX that
+    `_silu_and_mul_clamp_kernel` (vllm/kernels/triton/activation.py) compiles
+    to, whose `exp` is libdevice `__nv_expf` with flush-to-zero."""
+    return Float32(
+        _asm(
+            T.f32(),
+            [
+                Float32(v).ir_value(loc=loc, ip=ip)
+                for v in (gate, up, limit, alpha, beta)
+            ],
+            "{ .reg .f32 sg_g, sg_t, sg_a, sg_j, sg_k, sg_f, sg_r, sg_s, sg_d, sg_act, "
+            "sg_u, sg_lo; .reg .b32 sg_bits; "
+            "min.f32 sg_g, $1, $3; neg.f32 sg_t, sg_g; mul.f32 sg_t, $4, sg_t; "
+            # exp(t): 2^n from a rounded-down t log2(e) / 256 window, then
+            # ex2.approx of the remainder; the 2^n factor and the 1 + exp
+            # addition contract into one FMA.
+            "fma.rn.ftz.f32 sg_a, sg_t, 0f3BBB989D, 0f3F000000; "
+            "cvt.ftz.sat.f32.f32 sg_a, sg_a; "
+            "fma.rm.ftz.f32 sg_j, sg_a, 0f437C0000, 0f4B400001; "
+            "add.f32 sg_k, sg_j, 0fCB40007F; neg.f32 sg_k, sg_k; "
+            "fma.rn.ftz.f32 sg_f, sg_t, 0f3FB8AA3B, sg_k; "
+            "fma.rn.ftz.f32 sg_f, sg_t, 0f32A57060, sg_f; "
+            "ex2.approx.ftz.f32 sg_r, sg_f; "
+            "mov.b32 sg_bits, sg_j; shl.b32 sg_bits, sg_bits, 23; "
+            "mov.b32 sg_s, sg_bits; "
+            "fma.rn.f32 sg_d, sg_r, sg_s, 0f3F800000; "
+            "div.rn.f32 sg_act, sg_g, sg_d; "
+            "cvt.rn.bf16x2.f32 sg_bits, sg_act, sg_act; "
+            "and.b32 sg_bits, sg_bits, 0xFFFF0000; mov.b32 sg_act, sg_bits; "
+            "neg.f32 sg_lo, $3; min.f32 sg_u, $2, $3; max.f32 sg_u, sg_u, sg_lo; "
+            "add.f32 sg_u, $5, sg_u; mul.f32 $0, sg_u, sg_act; }",
+            "=f,f,f,f,f,f",
+            False,
+            loc,
+            ip,
+        )
+    )
+
+
+@dsl_user_op
 def copy_async(shared: Int32, address: Int64, size: Int32, *, loc=None, ip=None):
     """`cp.async` of 16 bytes to shared memory, of which the first `size`
     (16 or 0) come from `address` and the rest are zeros."""
@@ -393,6 +453,28 @@ class InverseRope:
     rope_dim: int
 
 
+@dataclass(frozen=True)
+class GatedSilu:
+    """`SiluAndMulWithClamp(limit, alpha, beta)` on the output of a weight
+    whose rows `pair_rows` ordered (module docstring)."""
+
+    limit: float
+    alpha: float = 1.0
+    beta: float = 0.0
+
+
+def gated_words(gate: list, up: list, act: tuple) -> tuple:
+    """Two BF16x2 words of the activation (`act` = limit, alpha, beta) of four
+    gate and up sums, each sum first rounded to BF16 as the plain GEMV stores
+    it."""
+    g = [*bf16x2_to_fp32x2(fp32x2_to_bf16x2(gate[0], gate[1]))]
+    g += [*bf16x2_to_fp32x2(fp32x2_to_bf16x2(gate[2], gate[3]))]
+    u = [*bf16x2_to_fp32x2(fp32x2_to_bf16x2(up[0], up[1]))]
+    u += [*bf16x2_to_fp32x2(fp32x2_to_bf16x2(up[2], up[3]))]
+    out = [clamped_swiglu(g[e], u[e], *act) for e in range(4)]
+    return fp32x2_to_bf16x2(out[0], out[1]), fp32x2_to_bf16x2(out[2], out[3])
+
+
 class Fp8Gemv:
     """`y = x . dequant(W)^T` for one weight shape and `x_tiles` x 8 rows
     of `x`; see the module docstring."""
@@ -406,6 +488,7 @@ class Fp8Gemv:
         block_scales: bool = False,
         pdl: bool = False,
         rope: InverseRope | None = None,
+        gated: bool = False,
     ):
         assert n % TILE_ROWS == 0 and k % GROUP == 0
         # Programmatic dependent launch: let the next kernel launch at once and
@@ -463,6 +546,9 @@ class Fp8Gemv:
             self.rope_dim = rope.rope_dim
             self.rope_heads = max(1, self.cta_cols // rope.head_dim)
             self.rope_pairs = rope.rope_dim // 2
+        # GatedSilu: a CTA owns whole gate/up pairs of 32-row blocks.
+        self.gated = gated
+        assert not gated or (not block_scales and self.cta_rows % (2 * GROUP) == 0)
 
     def smem_bytes(self) -> int:
         """Shared memory of one CTA (alignment padding included)."""
@@ -482,6 +568,9 @@ class Fp8Gemv:
         rows: Int32,
         x_stride: Int32,
         y_stride: Int32,
+        limit: Float32,
+        alpha: Float32,
+        beta: Float32,
         stream: cuda.CUstream,
     ):
         @cute.struct
@@ -504,6 +593,9 @@ class Fp8Gemv:
             rows,
             x_stride,
             y_stride,
+            limit,
+            alpha,
+            beta,
             Storage,
         ).launch(
             grid=(self.row_blocks, self.splits, 1),
@@ -528,6 +620,9 @@ class Fp8Gemv:
         rows: Int32,
         x_stride: Int32,
         y_stride: Int32,
+        limit: Float32,
+        alpha: Float32,
+        beta: Float32,
         Storage: cutlass.Constexpr,
     ):
         tid, _, _ = cute.arch.thread_idx()
@@ -736,28 +831,59 @@ class Fp8Gemv:
         total = self.x_rows * quads
         trips = (total + self.threads - 1) // self.threads
         n0 = block * self.cta_rows
-        for it in cutlass.range_constexpr(trips):
-            c = tid + it * self.threads
-            r = c // quads
-            v = (c % quads) * 4
-            if c < total and r < rows:
-                sums = [red[0, r, v + e] for e in range(4)]
-                for w in cutlass.range_constexpr(1, self.warps_k):
-                    for e in cutlass.range_constexpr(4):
-                        sums[e] = sums[e] + red[w, r, v + e]
-                if cutlass.const_expr(self.splits == 1):
+        # GatedSilu: a thread takes a gate quad and the up quad GROUP rows on,
+        # and writes 4 of the CTA's cta_rows / 2 output columns.
+        act = (limit, alpha, beta)
+        gate_quads = quads // 2
+        gate_total = self.x_rows * gate_quads
+        gate_trips = (gate_total + self.threads - 1) // self.threads
+        quads_per_block = GROUP // 4
+        if cutlass.const_expr(self.gated and self.splits == 1):
+            for it in cutlass.range_constexpr(gate_trips):
+                c = tid + it * self.threads
+                r = c // gate_quads
+                q = c % gate_quads
+                column = q // quads_per_block * GROUP + q % quads_per_block * 4
+                v = column + q // quads_per_block * GROUP
+                if c < gate_total and r < rows:
+                    gate = [red[0, r, v + e] for e in range(4)]
+                    up = [red[0, r, v + GROUP + e] for e in range(4)]
+                    for w in cutlass.range_constexpr(1, self.warps_k):
+                        for e in cutlass.range_constexpr(4):
+                            gate[e] = gate[e] + red[w, r, v + e]
+                            up[e] = up[e] + red[w, r, v + GROUP + e]
+                    low, high = gated_words(gate, up, act)
                     store_pair(
-                        y + (Int64(r) * Int64(y_stride) + Int64(n0 + v)) * 2,
-                        fp32x2_to_bf16x2(sums[0], sums[1]),
-                        fp32x2_to_bf16x2(sums[2], sums[3]),
+                        y + (Int64(r) * Int64(y_stride) + Int64(n0 // 2 + column)) * 2,
+                        low,
+                        high,
                     )
-                else:
-                    store_partials(
-                        partials
-                        + ((Int64(split) * self.x_rows + r) * self.n + Int64(n0 + v))
-                        * 4,
-                        sums,
-                    )
+        else:
+            for it in cutlass.range_constexpr(trips):
+                c = tid + it * self.threads
+                r = c // quads
+                v = (c % quads) * 4
+                if c < total and r < rows:
+                    sums = [red[0, r, v + e] for e in range(4)]
+                    for w in cutlass.range_constexpr(1, self.warps_k):
+                        for e in cutlass.range_constexpr(4):
+                            sums[e] = sums[e] + red[w, r, v + e]
+                    if cutlass.const_expr(self.splits == 1):
+                        store_pair(
+                            y + (Int64(r) * Int64(y_stride) + Int64(n0 + v)) * 2,
+                            fp32x2_to_bf16x2(sums[0], sums[1]),
+                            fp32x2_to_bf16x2(sums[2], sums[3]),
+                        )
+                    else:
+                        store_partials(
+                            partials
+                            + (
+                                (Int64(split) * self.x_rows + r) * self.n
+                                + Int64(n0 + v)
+                            )
+                            * 4,
+                            sums,
+                        )
 
         if cutlass.const_expr(self.splits > 1):
             # The last CTA of the row block adds the splits' sums in split
@@ -776,25 +902,58 @@ class Fp8Gemv:
             cute.arch.barrier()
             if last[0] == 1:
                 cute.arch.fence_acq_rel_gpu()
-                for it in cutlass.range_constexpr(trips):
-                    c = tid + it * self.threads
-                    r = c // quads
-                    v = (c % quads) * 4
-                    if c < total and r < rows:
-                        base = partials + (Int64(r) * self.n + Int64(n0 + v)) * 4
-                        loaded = [
-                            load_partials(base + Int64(s * self.x_rows * self.n * 4))
-                            for s in range(self.splits)
-                        ]
-                        sums = loaded[0]
-                        for s in cutlass.range_constexpr(1, self.splits):
-                            for e in cutlass.range_constexpr(4):
-                                sums[e] = sums[e] + loaded[s][e]
-                        store_pair(
-                            y + (Int64(r) * Int64(y_stride) + Int64(n0 + v)) * 2,
-                            fp32x2_to_bf16x2(sums[0], sums[1]),
-                            fp32x2_to_bf16x2(sums[2], sums[3]),
-                        )
+                split_bytes = self.x_rows * self.n * 4
+                if cutlass.const_expr(self.gated):
+                    for it in cutlass.range_constexpr(gate_trips):
+                        c = tid + it * self.threads
+                        r = c // gate_quads
+                        q = c % gate_quads
+                        column = q // quads_per_block * GROUP + q % quads_per_block * 4
+                        v = column + q // quads_per_block * GROUP
+                        if c < gate_total and r < rows:
+                            base = partials + (Int64(r) * self.n + Int64(n0 + v)) * 4
+                            gates = [
+                                load_partials(base + Int64(s * split_bytes))
+                                for s in range(self.splits)
+                            ]
+                            ups = [
+                                load_partials(base + Int64(s * split_bytes + GROUP * 4))
+                                for s in range(self.splits)
+                            ]
+                            gate = gates[0]
+                            up = ups[0]
+                            for s in cutlass.range_constexpr(1, self.splits):
+                                for e in cutlass.range_constexpr(4):
+                                    gate[e] = gate[e] + gates[s][e]
+                                    up[e] = up[e] + ups[s][e]
+                            low, high = gated_words(gate, up, act)
+                            store_pair(
+                                y
+                                + (Int64(r) * Int64(y_stride) + Int64(n0 // 2 + column))
+                                * 2,
+                                low,
+                                high,
+                            )
+                else:
+                    for it in cutlass.range_constexpr(trips):
+                        c = tid + it * self.threads
+                        r = c // quads
+                        v = (c % quads) * 4
+                        if c < total and r < rows:
+                            base = partials + (Int64(r) * self.n + Int64(n0 + v)) * 4
+                            loaded = [
+                                load_partials(base + Int64(s * split_bytes))
+                                for s in range(self.splits)
+                            ]
+                            sums = loaded[0]
+                            for s in cutlass.range_constexpr(1, self.splits):
+                                for e in cutlass.range_constexpr(4):
+                                    sums[e] = sums[e] + loaded[s][e]
+                            store_pair(
+                                y + (Int64(r) * Int64(y_stride) + Int64(n0 + v)) * 2,
+                                fp32x2_to_bf16x2(sums[0], sums[1]),
+                                fp32x2_to_bf16x2(sums[2], sums[3]),
+                            )
                 if tid == 0:
                     store_u32(counter, Uint32(0))
 
@@ -845,6 +1004,20 @@ def pack_codes(weight: torch.Tensor) -> torch.Tensor:
     )
 
 
+def pair_rows(
+    weight: torch.Tensor, factors: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`pack_weight`'s copy of a merged `[gate; up]` weight (two halves of
+    whole 32-row blocks) reordered for `GatedSilu`: each 32-row gate block
+    followed by the up block of the same rows."""
+    half = factors.shape[0] // 2
+    assert factors.dtype == torch.int32 and factors.shape[0] == 2 * half
+    assert weight.shape[0] == 2 * factors.shape[0]
+    order = torch.arange(2 * half, device=factors.device).view(2, half).t()
+    tiles = order.reshape(-1, 1) * 2 + torch.arange(2, device=factors.device)
+    return weight[tiles.reshape(-1)], factors[order.reshape(-1)]
+
+
 @cache
 def _device_limits(device_index: int) -> tuple[int, int]:
     """(SM count, opt-in shared memory per CTA in bytes) of a device."""
@@ -867,7 +1040,12 @@ MAX_SPLIT_READ = 96 << 10
 
 @cache
 def default_config(
-    n: int, k: int, rows: int, device: torch.device, block_scales: bool = False
+    n: int,
+    k: int,
+    rows: int,
+    device: torch.device,
+    block_scales: bool = False,
+    gated: bool = False,
 ) -> GemvConfig:
     """The work split of a shape (module docstring).
 
@@ -877,7 +1055,8 @@ def default_config(
     four times as many CTAs as SMs (when any split allows it), and column
     splits whose last CTA reads at most `MAX_SPLIT_READ`. It takes the
     one whose busiest SM has the least modeled cost (the constants above,
-    fitted to sweeps of the DeepSeek-V4.1 shapes).
+    fitted to sweeps of the DeepSeek-V4.1 shapes). `gated` CTAs own whole
+    64-row gate/up pairs.
     """
     sms, smem_limit = _device_limits(device.index)
     x_tiles = (rows + X_TILE - 1) // X_TILE
@@ -886,7 +1065,7 @@ def default_config(
     candidates: list[tuple[bool, float, GemvConfig]] = []
     for warps_n in (1, 2, 4, 8, 16):
         for warps_k in (1, 2, 4, 8, 16):
-            if tiles % warps_n or warps_n * warps_k > 16:
+            if tiles % warps_n or warps_n * warps_k > 16 or (gated and warps_n % 4):
                 continue
             for groups in range(1, 17):
                 if k_groups % (warps_k * groups) or (
@@ -925,13 +1104,15 @@ def _kernel(
     block_scales: bool,
     pdl: bool,
     rope: InverseRope | None = None,
+    gated: bool = False,
 ):
     """`Fp8Gemv` compiled for a device."""
     with torch.accelerator.device_index(device_index):
         return cute.compile(
-            Fp8Gemv(n, k, x_tiles, config, block_scales, pdl, rope),
+            Fp8Gemv(n, k, x_tiles, config, block_scales, pdl, rope, gated),
             *(Int64(0),) * 8,
             *(Int32(1),) * 3,
+            *(Float32(0.0),) * 3,
             make_fake_stream(),
         )
 
@@ -953,6 +1134,7 @@ def fp8_gemv(
     rope: InverseRope | None = None,
     positions: torch.Tensor | None = None,
     cos_sin_cache: torch.Tensor | None = None,
+    gated: GatedSilu | None = None,
 ) -> torch.Tensor:
     """`x [M, K] . dequant(W)^T` as BF16 `[M, N]`, for `M <= 48`.
 
@@ -962,7 +1144,8 @@ def fp8_gemv(
     aligned rows. `config` overrides `default_config`. `counters` (int32,
     zero, at least `N / 16`) replaces the device's shared ticket counters.
     `rope` rotates `x` back first, by int64 `positions [M]` and the FP32
-    `cos_sin_cache [max_position, rope_dim]`.
+    `cos_sin_cache [max_position, rope_dim]`. `gated` returns the activation
+    `[M, N / 2]` of a weight packed by `pair_rows`.
     """
     rows, k = x.shape
     n = weight.shape[0] * TILE_ROWS
@@ -974,12 +1157,14 @@ def fp8_gemv(
     assert scales.is_contiguous() and scales.dtype in (torch.int32, torch.float32)
     assert 1 <= rows <= MAX_ROWS and x.dtype == torch.bfloat16
     assert x.stride(1) == 1 and x.stride(0) % 8 == 0 and x.data_ptr() % 16 == 0
+    assert gated is None or (not block_scales and rope is None)
+    columns = n // 2 if gated is not None else n
     if out is None:
-        out = torch.empty((rows, n), dtype=torch.bfloat16, device=x.device)
-    assert out.shape == (rows, n) and out.stride(1) == 1
+        out = torch.empty((rows, columns), dtype=torch.bfloat16, device=x.device)
+    assert out.shape == (rows, columns) and out.stride(1) == 1
     assert out.stride(0) % 4 == 0 and out.data_ptr() % 8 == 0
     if config is None:
-        config = default_config(n, k, rows, x.device, block_scales)
+        config = default_config(n, k, rows, x.device, block_scales, gated is not None)
     x_tiles = (rows + X_TILE - 1) // X_TILE
     splits = config.splits(k)
     device = x.device.index
@@ -997,7 +1182,8 @@ def fp8_gemv(
         assert cos_sin_cache.dtype == torch.float32 and cos_sin_cache.is_contiguous()
         assert cos_sin_cache.shape[1] == rope.rope_dim
         rope_args = (positions.data_ptr(), cos_sin_cache.data_ptr())
-    _kernel(device, n, k, x_tiles, config, block_scales, pdl, rope)(
+    act = gated if gated is not None else GatedSilu(0.0)
+    _kernel(device, n, k, x_tiles, config, block_scales, pdl, rope, gated is not None)(
         Int64(weight.data_ptr()),
         Int64(scales.data_ptr()),
         Int64(x.data_ptr()),
@@ -1009,6 +1195,9 @@ def fp8_gemv(
         Int32(rows),
         Int32(x.stride(0)),
         Int32(out.stride(0)),
+        Float32(act.limit),
+        Float32(act.alpha),
+        Float32(act.beta),
         cuda.CUstream(current_stream().cuda_stream),
     )
     return out

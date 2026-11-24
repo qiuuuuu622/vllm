@@ -14,10 +14,12 @@
 * The row-expanded scale copy the loader keeps, and CUDA-graph replay.
 * FP32 scales of 128 x 128 blocks (block-FP8): the same bound against the
   FP64 product of the unrounded dequantized weights, over shapes and splits.
+* Clamped SwiGLU on a gate/up-paired copy: bitwise the plain GEMV of the same
+  split followed by the Triton activation kernel, in both output stages.
 * A linear layer's copy (`decode_gemv.py`): the row-count dispatch in eager
   mode and in a compiled graph, the policy's split bounds, the weights and
-  steps it declines, reloads under a captured graph, and the b12x kernels
-  on SM12x.
+  steps it declines, reloads under a captured graph, gate/up pairing, and the
+  b12x kernels on SM12x.
 
 The kernel uses SM80 instructions only, so any SM80-or-newer GPU runs it.
 """
@@ -246,6 +248,41 @@ def test_expanded_scales_and_graph():
         out.zero_()
         graph.replay()
         assert torch.equal(out, gemv.fp8_gemv(x, weight, block_scales))
+
+
+@pytest.mark.parametrize("rows", [1, 6, 24])
+@pytest.mark.parametrize(
+    "n,k,config",
+    [
+        (576, 5120, (4, 2, 10)),  # 8 splits: the last CTA activates
+        (1152, 5120, (8, 1, 4)),  # 40 splits, two pairs per CTA
+        (576, 512, (4, 2, 8)),  # one CTA per row block
+        (1152, 512, (8, 2, 8)),  # one CTA per row block, two pairs
+    ],
+)
+@pytest.mark.parametrize("alpha,beta", [(1.0, 0.0), (1.702, 1.0)])
+def test_gated_silu(n: int, k: int, config, rows: int, alpha: float, beta: float):
+    """The activation of a paired copy equals the plain GEMV of the same
+    split followed by the Triton activation kernel, bit for bit."""
+    from vllm.kernels.triton.activation import silu_and_mul_clamp_pdl
+    from vllm.model_executor.kernels.linear.cute_dsl import fp8_gemv as gemv
+
+    codes, scales = _weight(n, k, 116, 121, seed=7)
+    weight, factors = gemv.pack_weight(codes, scales)
+    g = torch.Generator(DEVICE).manual_seed(7)
+    x = torch.randn(rows, k, generator=g, device=DEVICE).bfloat16()
+    split = gemv.GemvConfig(*config)
+    gate_up = gemv.fp8_gemv(x, weight, factors, config=split)
+    # About half the gate and up values clamp.
+    act = gemv.GatedSilu(float(gate_up.float().abs().median()), alpha, beta)
+    want = torch.empty(rows, n // 2, dtype=torch.bfloat16, device=DEVICE)
+    silu_and_mul_clamp_pdl(want, gate_up, act.limit, act.alpha, act.beta)
+    paired = gemv.pair_rows(weight, factors)
+    for pdl in (False, True):
+        got = gemv.fp8_gemv(x, *paired, config=split, pdl=pdl, gated=act)
+        assert torch.equal(got, want)
+    torch.accelerator.synchronize()
+    assert not gemv._counters(torch.device(DEVICE).index or 0).any()
 
 
 # Per-rank [N, K] of block-FP8 checkpoints at TP8: Qwen3-235B-A22B qkv and o,
@@ -487,6 +524,64 @@ def test_layer_reload():
     layer.weight_scale.data[:32, 0] = 135
     with pytest.raises(RuntimeError, match="no longer fit"):
         _attach(layer, max_rows=24)
+
+
+@pytest.mark.parametrize("compiled", [False, True])
+def test_layer_gated_silu(compiled: bool):
+    """A paired copy activates steps of up to `max_rows` rows in the GEMV and
+    runs larger ones on the layer's own kernel and the activation kernel; its
+    plain call takes the layer's own kernel; a reload is paired again."""
+    from vllm.model_executor.kernels.linear import decode_gemv
+    from vllm.model_executor.kernels.linear.cute_dsl import fp8_gemv as gemv
+    from vllm.model_executor.layers.activation import silu_and_mul_with_clamp
+
+    n, k, limit = 576, 1024, 3.0
+    # The same K split for both copies: the rows' sums match bit for bit.
+    policy = dict(
+        max_rows=24,
+        splits={(n, k): ((24, (2, 4, 4)),)},
+        gated_splits={(n, k): ((24, (4, 4, 4)),)},
+    )
+    layer = _layer(n, k, seed=8)
+    _attach(layer, **policy)
+    copy = layer.decode_gemv
+    plain = (copy.blocks.clone(), copy.scales.clone())
+    assert decode_gemv.pair_gate_up(layer) and decode_gemv.pair_gate_up(layer)
+    assert copy.pairs
+
+    def apply(x):
+        return decode_gemv.apply_gated_silu(layer, x, limit)
+
+    if compiled:
+        skip_guards = getattr(
+            torch.compiler, "skip_all_guards_unsafe", lambda g: [False] * len(g)
+        )
+        apply = torch.compile(
+            apply,
+            backend="eager",
+            dynamic=True,
+            fullgraph=True,
+            options={"guard_filter_fn": skip_guards},
+        )
+    for rows in (6, 24, 25):
+        x = torch.randn(rows, k, device=DEVICE).to(torch.bfloat16)
+        if rows <= 24:
+            split = gemv.GemvConfig(2, 4, 4)
+            gate_up = gemv.fp8_gemv(x, *plain, config=split)
+        else:
+            gate_up = _cublas(layer, x, None)
+        assert torch.equal(apply(x), silu_and_mul_with_clamp(gate_up, limit))
+    x = torch.randn(6, k, device=DEVICE).to(torch.bfloat16)
+    assert torch.equal(decode_gemv.apply_decode_gemv(layer, x), _cublas(layer, x, None))
+
+    fresh = _layer(n, k, seed=9)
+    layer.weight, layer.weight_scale = fresh.weight, fresh.weight_scale
+    _attach(layer, **policy)
+    assert layer.decode_gemv is copy and not copy.pairs
+    plain = (copy.blocks.clone(), copy.scales.clone())
+    assert decode_gemv.pair_gate_up(layer)
+    gate_up = gemv.fp8_gemv(x, *plain, config=gemv.GemvConfig(2, 4, 4))
+    assert torch.equal(apply(x), silu_and_mul_with_clamp(gate_up, limit))
 
 
 @pytest.mark.skipif(

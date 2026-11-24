@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The SM120 candidate-only decode indexer selects what the dense path does:
-DeepGEMM paged MQA logits over the whole context, the candidate mask and the
-per-row top-k."""
+"""The SM120 decode indexers select what the dense path does: DeepGEMM paged
+MQA logits over the whole context, the candidate mask or block selection and
+the per-row top-k. Covers the candidate-only path and FlashInfer's fused
+indexer (plain rows, candidate sources and consumers)."""
 
 import pytest
 import torch
@@ -14,11 +15,16 @@ if not current_platform.is_device_capability_family(120):
 
 from vllm.model_executor.kernels.attention.dsa.candidate_blocks import (  # noqa: E402
     apply_candidate_mask,
+    select_candidate_blocks,
 )
 from vllm.model_executor.kernels.attention.dsa.sparse_decode_sm120 import (  # noqa: E402
     sparse_decode_topk,
 )
 from vllm.model_executor.layers.indexer_topk import get_indexer_topk  # noqa: E402
+from vllm.model_executor.layers.sparse_attn_indexer import (  # noqa: E402
+    _fused_sm120_decode_topk,
+    _fused_sm120_indexer,
+)
 from vllm.utils.deep_gemm import (  # noqa: E402
     fp8_fp4_paged_mqa_logits,
     get_paged_mqa_logits_metadata,
@@ -103,3 +109,66 @@ def test_sparse_decode_matches_dense(seqs, next_n, context):
     assert len(expansions) == 1
     # The per-row top-k lists its picks in no fixed order.
     assert torch.equal(reused.sort(dim=1).values, sparse.sort(dim=1).values)
+
+
+@pytest.mark.parametrize("mode", ["plain", "source", "consumer"])
+@pytest.mark.parametrize(
+    "seqs,next_n,context", [(2, 6, 20000), (3, 1, 9000), (1, 6, 300)]
+)
+def test_fused_decode_matches_dense(mode, seqs, next_n, context):
+    """The fused indexer picks the dense path's top-k keys and, for a
+    candidate source, its candidate blocks."""
+    if not _fused_sm120_indexer():
+        pytest.skip("FlashInfer's fused SM120 indexer sources are not installed")
+    torch.manual_seed(1)
+    rows = seqs * next_n
+    pages_per_seq = -(-context // PAGE)
+    kv = _paged_cache(seqs * pages_per_seq)
+    table = torch.randperm(seqs * pages_per_seq, device="cuda", dtype=torch.int32)
+    table = table.view(seqs, pages_per_seq)
+    q = (torch.randn(seqs, next_n, H, D, device="cuda") * 0.5).to(torch.float8_e4m3fn)
+    weights = torch.randn(rows, H, device="cuda")
+    offsets = torch.arange(next_n, device="cuda", dtype=torch.int32)
+    lens = (context - next_n + 1 + offsets).repeat(seqs, 1)
+    row_ends = lens.reshape(-1)
+    nblocks = -(-context // BLOCK)
+    candidates = torch.full((rows, CANDIDATES), -1, dtype=torch.int32, device="cuda")
+    if mode == "consumer":
+        for r in range(rows):
+            picked = torch.randperm(nblocks, device="cuda")[: min(CANDIDATES, nblocks)]
+            candidates[r, : picked.numel()] = picked.int()
+
+    width = 2 * pages_per_seq * PAGE
+    schedule = get_paged_mqa_logits_metadata(lens, PAGE, 188)
+    logits = fp8_fp4_paged_mqa_logits(
+        (q, None), kv, weights, lens, table, schedule, width, torch.float32
+    )
+    want_blocks = torch.full_like(candidates, -1)
+    if mode == "source":
+        select_candidate_blocks(logits, None, row_ends, CANDIDATES, BLOCK, want_blocks)
+    elif mode == "consumer":
+        apply_candidate_mask(logits, None, row_ends, candidates, BLOCK)
+    dense = torch.empty(rows, TOPK, dtype=torch.int32, device="cuda")
+    get_indexer_topk("per_row")(logits, lens, next_n, dense, TOPK, context)
+
+    fused = torch.full((rows, TOPK), -2, dtype=torch.int32, device="cuda")
+    got_blocks = candidates.clone()
+    _fused_sm120_decode_topk(
+        q,
+        None,
+        weights,
+        kv,
+        table,
+        lens,
+        fused,
+        TOPK,
+        None if mode == "plain" else got_blocks,
+        BLOCK,
+        mode == "source",
+    )
+    # The per-row top-k lists its picks in no fixed order.
+    assert torch.equal(fused.sort(dim=1).values, dense.sort(dim=1).values)
+    if mode == "source":
+        assert torch.equal(
+            got_blocks.sort(dim=1).values, want_blocks.sort(dim=1).values
+        )

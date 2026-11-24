@@ -3,7 +3,8 @@
 """Custom Sparse Attention Indexer layers."""
 
 import math
-from functools import partial
+from functools import cache, partial
+from importlib import resources
 from typing import TYPE_CHECKING
 
 import torch
@@ -94,6 +95,7 @@ from vllm.v1.attention.ops.common import pack_seq_triton
 from vllm.v1.attention.ops.pcp import maybe_gather_indexer_k
 from vllm.v1.worker.ubatching import (
     dbo_comm_handoff,
+    dbo_enabled,
     dbo_handoff_slot,
     dbo_token_rows,
     dbo_yield_count,
@@ -1307,6 +1309,47 @@ def sparse_attn_indexer(
                 logits_dtype,
             )
             if (
+                dcp_world_size == 1
+                and decode_metadata.indices is None
+                and seq_lens.shape[1] == next_n
+                and not dbo_enabled()
+                and _fused_sm120_indexer()
+            ):
+                topk_rows, candidate_rows, padded_rows = _decode_output_rows(
+                    topk_indices_buffer,
+                    candidate_blocks,
+                    candidate_write,
+                    needs_padded_path,
+                    decode_lens,
+                    next_n,
+                    num_decode_tokens,
+                    num_padded_tokens,
+                )
+                _fused_sm120_decode_topk(
+                    padded_q_quant_cast,
+                    padded_q_scale,
+                    decode_weights,
+                    kv_cache,
+                    decode_metadata.block_table[:batch_size],
+                    seq_lens,
+                    topk_rows,
+                    topk_tokens,
+                    candidate_rows,
+                    candidate_block_size,
+                    candidate_write,
+                )
+                _unpack_decode_rows(
+                    topk_indices_buffer,
+                    topk_rows,
+                    candidate_blocks,
+                    candidate_rows,
+                    candidate_write,
+                    padded_rows,
+                    topk_tokens,
+                    num_decode_tokens,
+                )
+                return topk_indices_buffer
+            if (
                 envs.VLLM_SPARSE_INDEXER_TP_SPLIT
                 and get_tensor_model_parallel_world_size() > 1
                 and dcp_world_size == 1
@@ -1376,24 +1419,16 @@ def sparse_attn_indexer(
             ).takes_bf16_logits(logits, topk_tokens, logits.shape[0]):
                 logits = as_fp32_logits(logits, seq_lens.view(-1))
         num_rows = logits.shape[0]
-        # A padded batch scores [batch_size, next_n] rows. Its top-k and
-        # candidates go through rows of their own; only the real tokens' rows
-        # land in the buffers, whose later rows hold this step's prefill (or
-        # the next microbatch's) results.
-        topk_rows = topk_indices_buffer
-        candidate_rows = candidate_blocks
-        padded_rows = None
-        if needs_padded_path:
-            padded_rows = _padded_decode_rows(decode_lens, next_n, num_decode_tokens)
-            topk_rows = topk_indices_buffer.new_empty(
-                (num_padded_tokens, topk_indices_buffer.shape[1])
-            )
-            if candidate_blocks is not None:
-                candidate_rows = candidate_blocks.new_zeros(
-                    (num_padded_tokens, candidate_blocks.shape[1])
-                )
-                if not candidate_write:
-                    candidate_rows[padded_rows] = candidate_blocks[:num_decode_tokens]
+        topk_rows, candidate_rows, padded_rows = _decode_output_rows(
+            topk_indices_buffer,
+            candidate_blocks,
+            candidate_write,
+            needs_padded_path,
+            decode_lens,
+            next_n,
+            num_decode_tokens,
+            num_padded_tokens,
+        )
         if candidate_blocks is not None:
             assert candidate_rows is not None
             # Two-level selection (v4.1) on the decode logits; columns are
@@ -1454,15 +1489,132 @@ def sparse_attn_indexer(
                 direct_max_rows=dcp_direct_topk_max_rows,
             )
 
-        if padded_rows is not None:
-            topk_indices_buffer[:num_decode_tokens, :topk_tokens] = topk_indices[
-                padded_rows
-            ]
-            if candidate_blocks is not None and candidate_write:
-                assert candidate_rows is not None
-                candidate_blocks[:num_decode_tokens] = candidate_rows[padded_rows]
+        _unpack_decode_rows(
+            topk_indices_buffer,
+            topk_rows,
+            candidate_blocks,
+            candidate_rows,
+            candidate_write,
+            padded_rows,
+            topk_tokens,
+            num_decode_tokens,
+        )
 
     return topk_indices_buffer
+
+
+@cache
+def _fused_sm120_indexer() -> bool:
+    """Whether decode runs FlashInfer's fused SM120 indexer: an experimental
+    backend whose kernel sources release wheels leave out."""
+    if not current_platform.is_device_capability_family(120):
+        return False
+    try:
+        from flashinfer.dsa_indexer import dsa_indexer_det_topk  # noqa: F401
+
+        package = resources.files("flashinfer.experimental.sm120_dsa_indexer")
+    except ImportError:
+        return False
+    sources = package / "csrc"
+    return sources.is_dir() and any(sources.iterdir())
+
+
+def _decode_output_rows(
+    topk_indices_buffer: torch.Tensor,
+    candidate_blocks: torch.Tensor | None,
+    candidate_write: bool,
+    needs_padded_path: bool,
+    decode_lens: torch.Tensor,
+    next_n: int,
+    num_decode_tokens: int,
+    num_padded_tokens: int,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    """The top-k and candidate rows a decode batch's selection writes, and the
+    row of each real token in them. A padded batch scores `[batch_size,
+    next_n]` rows: its top-k and candidates go through rows of their own, and
+    only the real tokens' rows land in the buffers, whose later rows hold this
+    step's prefill (or the next microbatch's) results."""
+    if not needs_padded_path:
+        return topk_indices_buffer, candidate_blocks, None
+    padded_rows = _padded_decode_rows(decode_lens, next_n, num_decode_tokens)
+    topk_rows = topk_indices_buffer.new_empty(
+        (num_padded_tokens, topk_indices_buffer.shape[1])
+    )
+    candidate_rows = None
+    if candidate_blocks is not None:
+        candidate_rows = candidate_blocks.new_zeros(
+            (num_padded_tokens, candidate_blocks.shape[1])
+        )
+        if not candidate_write:
+            candidate_rows[padded_rows] = candidate_blocks[:num_decode_tokens]
+    return topk_rows, candidate_rows, padded_rows
+
+
+def _unpack_decode_rows(
+    topk_indices_buffer: torch.Tensor,
+    topk_rows: torch.Tensor,
+    candidate_blocks: torch.Tensor | None,
+    candidate_rows: torch.Tensor | None,
+    candidate_write: bool,
+    padded_rows: torch.Tensor | None,
+    topk_tokens: int,
+    num_decode_tokens: int,
+) -> None:
+    """Copy a padded batch's real-token rows into the buffers."""
+    if padded_rows is None:
+        return
+    topk_indices_buffer[:num_decode_tokens, :topk_tokens] = topk_rows[
+        padded_rows, :topk_tokens
+    ]
+    if candidate_blocks is not None and candidate_write:
+        assert candidate_rows is not None
+        candidate_blocks[:num_decode_tokens] = candidate_rows[padded_rows]
+
+
+def _fused_sm120_decode_topk(
+    q: torch.Tensor,
+    q_scale: torch.Tensor | None,
+    weights: torch.Tensor,
+    kv_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    topk_rows: torch.Tensor,
+    topk_tokens: int,
+    candidate_rows: torch.Tensor | None,
+    candidate_block_size: int,
+    candidate_write: bool,
+) -> None:
+    """Score the `[batch_size, next_n]` decode rows and select their top-k, and
+    a candidate source layer's top blocks, in FlashInfer's fused SM120 indexer.
+    It reads the paged cache in place with DeepGEMM's paged MQA logits bit for
+    bit, ranks as the logits path does (score, then the larger id), and never
+    writes the `[rows, max_model_len]` logits. A candidate consumer row ranks
+    only the keys of its listed blocks."""
+    from flashinfer.dsa_indexer import dsa_indexer_det_topk
+
+    rows = q.shape[0] * q.shape[1]
+    candidates = None if candidate_rows is None else candidate_rows[:rows]
+    indices = topk_rows[:rows, :topk_tokens]
+    out = indices if indices.is_contiguous() else torch.empty_like(indices)
+    dsa_indexer_det_topk(
+        q,
+        kv_cache,
+        weights,
+        None,
+        None,
+        top_k=topk_tokens,
+        backend="sm120",
+        q_scale=q_scale,
+        block_table=block_table,
+        context_lens=seq_lens,
+        indices=out,
+        return_scores=False,
+        candidate_blocks=None if candidate_write else candidates,
+        candidate_out=candidates if candidate_write else None,
+        candidate_block_size=candidate_block_size if candidates is not None else 8,
+    )
+    if out is not indices:
+        indices.copy_(out)
 
 
 def _padded_decode_rows(

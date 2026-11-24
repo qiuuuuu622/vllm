@@ -891,6 +891,54 @@ def test_device_name_per_gpu_rejects_invalid_config(tmp_path, store_config):
         mooncake_store.MooncakeStoreConfig.from_file(str(path))
 
 
+@pytest.mark.parametrize(
+    "field", ["local_hostname_per_gpu", "preferred_segment_per_gpu"]
+)
+@pytest.mark.parametrize("value", [[], ["10.0.0.7:1", " "], "10.0.0.7:1"])
+def test_per_gpu_endpoints_reject_invalid_config(tmp_path, field, value):
+    path = tmp_path / "mooncake_config.json"
+    path.write_text(json.dumps({field: value}))
+    with pytest.raises(ValueError, match=field):
+        mooncake_store.MooncakeStoreConfig.from_file(str(path))
+
+
+@pytest.mark.parametrize(
+    ("physical_gpu", "expected"), [(0, "10.0.0.7"), (1, "10.0.1.7")]
+)
+def test_per_gpu_endpoints_follow_the_physical_gpu(
+    monkeypatch, tmp_path, physical_gpu, expected
+):
+    import vllm.platforms
+
+    path = tmp_path / "mooncake_config.json"
+    path.write_text(
+        json.dumps(
+            {
+                "local_hostname_per_gpu": ["10.0.0.7", "10.0.1.7"],
+                "preferred_segment_per_gpu": ["10.0.0.7:19852", "10.0.1.7:19852"],
+            }
+        )
+    )
+    config = mooncake_store.MooncakeStoreConfig.from_file(str(path))
+    platform = MagicMock()
+    platform.visible_device_id_to_physical_device_id.return_value = physical_gpu
+    monkeypatch.setattr(vllm.platforms, "current_platform", platform)
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    assert (
+        mooncake_store.for_current_gpu(
+            config.local_hostname_per_gpu, "local_hostname_per_gpu"
+        )
+        == expected
+    )
+    assert (
+        mooncake_store.for_current_gpu(
+            config.preferred_segment_per_gpu, "preferred_segment_per_gpu"
+        )
+        == f"{expected}:19852"
+    )
+    assert mooncake_store.for_current_gpu(None, "local_hostname_per_gpu") is None
+
+
 def test_get_requester_local_hostname_prefers_override(monkeypatch):
     monkeypatch.setenv("MOONCAKE_REQUESTER_LOCAL_HOSTNAME", "worker-a:50053")
 

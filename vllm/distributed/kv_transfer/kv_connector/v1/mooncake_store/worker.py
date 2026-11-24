@@ -40,6 +40,7 @@ from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    mooncake_store,
 )
 from vllm.distributed.kv_events import BlockStored
 from vllm.distributed.kv_transfer.kv_connector.utils import CircuitBreaker
@@ -1687,7 +1688,9 @@ class MooncakeStoreWorker:
                 shared.protocol,
             )
         else:
-            local_hostname = rdma_utils.get_requester_local_hostname(get_ip())
+            local_hostname = mooncake_store.for_current_gpu(
+                store_config.local_hostname_per_gpu, "local_hostname_per_gpu"
+            ) or rdma_utils.get_requester_local_hostname(get_ip())
 
         self.store = MooncakeDistributedStore()
         self.store_service = MooncakeStoreService(self.store)
@@ -1695,7 +1698,11 @@ class MooncakeStoreWorker:
             self.store, store_config, local_hostname, engine=shared_engine
         )
 
-        preferred_segment = rdma_utils.get_configured_preferred_segment(extra_config)
+        preferred_segment = rdma_utils.get_configured_preferred_segment(
+            extra_config
+        ) or mooncake_store.for_current_gpu(
+            store_config.preferred_segment_per_gpu, "preferred_segment_per_gpu"
+        )
         self.preferred_segment = preferred_segment
         self.store_replicate_config = ReplicateConfig()
         self.enable_group_semantics = (
