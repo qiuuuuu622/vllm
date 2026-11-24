@@ -510,7 +510,7 @@ def warmup_flashinfer_pcie_ipc(worker: "Worker") -> None:
     )
     from vllm.distributed.parallel_state import get_tp_group
     from vllm.model_executor.warmup.flashinfer_autotune_cache import (
-        resolve_flashinfer_autotune_file,
+        flashinfer_autotune_root,
     )
 
     tp_group = get_tp_group()
@@ -535,7 +535,11 @@ def warmup_flashinfer_pcie_ipc(worker: "Worker") -> None:
     if not capture_sizes:
         return
 
-    base_cache = resolve_flashinfer_autotune_file(worker.model_runner)
+    # The tuned launches depend on the GPUs, the group and the workspace, which
+    # FlashInfer keys each entry by, not on the model configuration: one
+    # directory per cache root, so a new release or configuration reuses them.
+    tune_dir = flashinfer_autotune_root() / "pcie_ipc"
+    tune_dir.mkdir(parents=True, exist_ok=True)
     ranks = "-".join(str(rank) for rank in tp_group.ranks)
     dtype = worker.model_config.dtype
     runner = worker.model_runner
@@ -549,7 +553,7 @@ def warmup_flashinfer_pcie_ipc(worker: "Worker") -> None:
             hidden_dim=worker.model_config.get_hidden_size(),
             dtype=dtype,
             capture_sizes=capture_sizes,
-            tune_cache=base_cache.with_name(f"pcie_ipc_allreduce_tp_{ranks}.json"),
+            tune_cache=tune_dir / f"pcie_ipc_allreduce_tp_{ranks}.json",
             widths=all_reduce_widths(models),
         )
     if ag_comm is not None:
@@ -557,5 +561,5 @@ def warmup_flashinfer_pcie_ipc(worker: "Worker") -> None:
             widths=all_gather_widths(models),
             dtype=dtype,
             capture_sizes=capture_sizes,
-            tune_cache=base_cache.with_name(f"pcie_ipc_tp_allgather_{ranks}.json"),
+            tune_cache=tune_dir / f"pcie_ipc_tp_allgather_{ranks}.json",
         )
