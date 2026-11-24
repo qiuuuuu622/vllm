@@ -674,6 +674,16 @@ class KVConnectorBase_V1(ABC):
         """
         return
 
+    def is_lookup_pending(self, request: "Request") -> bool:
+        """Whether `get_num_new_matched_tokens` would return None for this
+        request now, an asynchronous prefix lookup still being in flight.
+
+        The scheduler skips such a request this step, so it takes no share of
+        the step's token budget. Called for every waiting request on each
+        step: must be cheap and free of side effects.
+        """
+        return False
+
     def may_load_async(self, request: "Request") -> bool:
         """Whether `get_num_new_matched_tokens` may return
         `load_kv_async=True` for this request. With --max-num-inflight-kv-loads,

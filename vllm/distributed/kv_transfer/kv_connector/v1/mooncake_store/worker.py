@@ -3461,13 +3461,7 @@ class LookupKeyClient:
         now = time.monotonic()
         signature = _lookup_signature(num_tokens, block_hashes)
         state = self._lookups.get(req_id)
-        if state is not None and (
-            state.signature != signature
-            or (
-                state.completed_at is not None
-                and now - state.completed_at > self._lookup_ttl_s
-            )
-        ):
+        if state is not None and self._is_stale(state, signature, now):
             self.discard(req_id)
             state = None
         if state is None:
@@ -3505,6 +3499,30 @@ class LookupKeyClient:
         if not non_block:
             self.discard(req_id)
         return result
+
+    def _is_stale(
+        self, state: LookupState, signature: tuple[int, int, bytes], now: float
+    ) -> bool:
+        """A request's lookup that a new lookup replaces: its tokens changed,
+        or its result is older than the TTL."""
+        return state.signature != signature or (
+            state.completed_at is not None
+            and now - state.completed_at > self._lookup_ttl_s
+        )
+
+    def is_pending(
+        self, req_id: str, num_tokens: int, block_hashes: list[BlockHash]
+    ) -> bool:
+        """Whether `lookup(..., non_block=True)` would return None now."""
+        if self._closed:
+            return False
+        now = time.monotonic()
+        state = self._lookups.get(req_id)
+        signature = _lookup_signature(num_tokens, block_hashes)
+        if state is None or self._is_stale(state, signature, now):
+            # A lookup would start now, unless the open breaker skips it.
+            return not self.circuit_breaker.is_open
+        return state.result is None and not state.future.done() and state.deadline > now
 
     def prefetch(
         self, req_id: str, num_tokens: int, block_hashes: list[BlockHash]

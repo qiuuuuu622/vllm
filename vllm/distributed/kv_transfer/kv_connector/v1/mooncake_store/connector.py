@@ -265,6 +265,10 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
             request, num_computed_tokens
         )
 
+    def is_lookup_pending(self, request: Request) -> bool:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.is_lookup_pending(request)
+
     def update_state_after_alloc(
         self,
         request: Request,
