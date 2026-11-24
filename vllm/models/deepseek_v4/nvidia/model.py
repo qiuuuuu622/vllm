@@ -224,10 +224,14 @@ class DeepseekV4MoE(nn.Module):
         n_routed_experts: int | None = None,
         n_activated_experts: int | None = None,
         image_sentinel_lo: int = IMAGE_SENTINEL_BASE_ID,
+        gate_outside_runner: bool = False,
     ):
+        """`gate_outside_runner`: the caller computes the router logits (the
+        fused experts take them instead of applying the gate)."""
         super().__init__()
 
         self.tp_size = get_tensor_model_parallel_world_size()
+        self.gate_outside_runner = gate_outside_runner
         config = vllm_config.model_config.hf_config
         quant_config = vllm_config.quant_config
         self.prefix = prefix
@@ -435,7 +439,7 @@ class DeepseekV4MoE(nn.Module):
         self.experts = FusedMoEFactory(
             reduce_results=self.reduce_results,
             shared_experts=self.shared_experts,
-            gate=self.gate,
+            gate=None if self.gate_outside_runner else self.gate,
             num_experts=self.n_routed_experts,
             top_k=self.n_activated_experts,
             hidden_size=config.hidden_size,
@@ -536,9 +540,12 @@ class DeepseekV4MoE(nn.Module):
         self, hidden_states: torch.Tensor, input_ids: torch.Tensor | None = None
     ) -> torch.Tensor:
         org_shape = hidden_states.shape
+        router_logits = hidden_states
+        if self.gate_outside_runner:
+            router_logits, _ = self.gate(hidden_states)
         final_hidden_states = self.experts(
             hidden_states=hidden_states,
-            router_logits=hidden_states,
+            router_logits=router_logits,
             input_ids=input_ids,
         )
 

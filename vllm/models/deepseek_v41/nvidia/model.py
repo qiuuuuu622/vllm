@@ -99,6 +99,11 @@ from vllm.models.deepseek_v41.nvidia.flashinfer_sparse import (
     DeepseekV4FlashInferSM120Attention,
 )
 from vllm.models.deepseek_v41.nvidia.flashmla import DeepseekV4FlashMLAAttention
+from vllm.models.deepseek_v41.nvidia.ops.mxfp8_row_gather import (
+    gathers_on_ring,
+    pack_rows,
+    unpack_rows,
+)
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
@@ -161,6 +166,7 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
         prefix: str = "",
         use_sequence_parallel: bool = False,
         reduce_results: bool = True,
+        gate_outside_runner: bool = False,
     ):
         config = vllm_config.model_config.hf_config
         n_routed_experts = config.n_routed_experts
@@ -181,6 +187,7 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
             num_hash_layers=0,
             reduce_results=reduce_results,
             image_sentinel_lo=IMAGE_SENTINEL_BASE_ID,
+            gate_outside_runner=gate_outside_runner,
         )
         if (
             current_platform.is_cuda()
@@ -225,6 +232,37 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
         return (
             not self.use_native_mega_moe
             and self.experts.moe_config.should_defer_moe_finalize(num_tokens)
+        )
+
+    def forward_token_parallel(
+        self,
+        x: torch.Tensor,
+        num_tokens: int,
+        input_ids: torch.Tensor | None,
+        mega_gate_metadata: MegaGateRoutingMetadata | None = None,
+    ) -> torch.Tensor:
+        """The TP-partial MoE output of all `num_tokens` rows of a token-parallel
+        layer from this rank's rows `x`. When the gather runs on the DMA ring,
+        the rows travel as MXFP8 codes and scales with their router logits,
+        computed here on the BF16 rows (`mxfp8_row_gather`)."""
+        experts = self.gate.weight.shape[0]
+        if not (
+            self.gate_outside_runner
+            and not self.use_native_mega_moe
+            and gathers_on_ring(x, experts)
+        ):
+            return self(sp_all_gather(x)[:num_tokens], input_ids, mega_gate_metadata)
+        logger.info_once(
+            "DSV4.1 token-parallel MoE: rows gathered as MXFP8 with their router "
+            "logits on the DMA ring."
+        )
+        router_logits, _ = self.gate(x)
+        packed = sp_all_gather(pack_rows(x, router_logits))[:num_tokens]
+        hidden_states, router_logits = unpack_rows(packed, x.shape[1], experts)
+        return self.experts(
+            hidden_states=hidden_states,
+            router_logits=router_logits,
+            input_ids=input_ids,
         )
 
     def forward_unfinalized(
@@ -490,6 +528,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             use_sequence_parallel=self.use_sequence_parallel
             and not self.token_parallel,
             reduce_results=not (fuse_mhc_all_reduce or self.token_parallel),
+            gate_outside_runner=self.token_parallel,
         )
 
         # SM12x decode steps of a few rows prefetch the projections' weights
@@ -871,8 +910,11 @@ class DeepseekV4DecoderLayer(nn.Module):
             boundary_weight=self.hc_ffn_boundary_weight,
         )
         if self.token_parallel:
-            x = sp_all_gather(x)[: positions.shape[0]]
-            x = sp_reduce_scatter(self.ffn(x, input_ids, mega_gate_metadata))
+            x = sp_reduce_scatter(
+                self.ffn.forward_token_parallel(
+                    x, positions.shape[0], input_ids, mega_gate_metadata
+                )
+            )
         elif self.ffn.defers_finalize(x.shape[0]):
             # The next layer's first boundary finalizes it with the all-reduce.
             x = self.ffn.forward_unfinalized(x, input_ids)
