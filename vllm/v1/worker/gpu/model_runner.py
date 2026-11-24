@@ -1973,6 +1973,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.lora_config, self.lora_state, req_ids, dummy_run
             )
 
+        requires_eager = (
+            batch_req_state is not None
+            and self.model_state.requires_eager(
+                batch_req_state.prefill_len_np,
+                batch_req_state.num_computed_prefill_tokens_np,
+                batch_req_state.is_prefilling_np,
+            )
+        )
         skip_compiled = False
         if self.is_encoder_decoder and scheduler_output.scheduled_encoder_inputs:
             # Encoder-decoder models such as Whisper should run eager/non-compiled
@@ -2021,7 +2029,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.dp_size,
             self.dp_rank,
             max_query_len=max_query_len,
-            need_eager=is_profile or skip_compiled,
+            need_eager=is_profile or skip_compiled or requires_eager,
             num_active_loras=num_active_loras,
             parallel_config=self.parallel_config,
             allow_ubatching=(
@@ -2204,7 +2212,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     scheduler_output
                 ) as ec_connector_output:
                     inputs_embeds = self.model_state.prepare_inputs_embeds(
-                        scheduled_encoder_inputs, input_batch, self.req_states
+                        scheduled_encoder_inputs,
+                        input_batch,
+                        self.req_states,
+                        batch_desc.cg_mode,
                     )
             if inputs_embeds is not None and not requires_raw_input_tokens(self.model):
                 input_ids = None

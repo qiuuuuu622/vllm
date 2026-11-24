@@ -153,6 +153,7 @@ class DefaultModelState(ModelState):
         scheduled_encoder_inputs: dict[str, list[int]],
         input_batch: InputBatch,
         req_states: RequestState,
+        cudagraph_mode: CUDAGraphMode,
     ) -> torch.Tensor | None:
         # Use unpadded input_ids to match is_mm_embed size (num_tokens).
         # input_batch.input_ids may be padded for CUDA graphs.
@@ -165,8 +166,7 @@ class DefaultModelState(ModelState):
             if (
                 not mm_embeds
                 and self.prompt_embeds_state is None
-                and self.vllm_config.compilation_config.cudagraph_mode
-                == CUDAGraphMode.NONE
+                and cudagraph_mode == CUDAGraphMode.NONE
             ):
                 # Text only, eager: the model embeds its ids itself, inside each
                 # dual-batch-overlap microbatch and per its own parallelism.

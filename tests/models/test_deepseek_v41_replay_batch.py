@@ -657,22 +657,20 @@ def test_prefill_replays_only_the_prompt_tail(state):
 @pytest.mark.parametrize(
     ("override", "min_remaining"),
     [
-        ({}, 512 + 2 * WINDOW),
-        ({"long_prefill_token_threshold": 640}, None),
-        ({"supports_multimodal_inputs": True}, None),
-        ({"policy": "priority"}, None),
-        (
-            {"supports_multimodal_inputs": True, "cudagraph_mode": CUDAGraphMode.NONE},
-            2 * WINDOW,
-        ),
-        ({"policy": "priority", "cudagraph_mode": CUDAGraphMode.NONE}, 2 * WINDOW),
-        ({"max_num_new_slots_for_drafting": 63}, None),  # taken per request
+        ({}, 2 * WINDOW),
+        # Graphs and chunks cut anywhere keep the tail: requires_eager keeps
+        # the continuations that read skipped rows out of graphs.
+        ({"supports_multimodal_inputs": True}, 2 * WINDOW),
+        ({"policy": "priority"}, 2 * WINDOW),
+        ({"cudagraph_mode": CUDAGraphMode.NONE}, 2 * WINDOW),
+        ({"long_prefill_token_threshold": WINDOW}, None),  # a cut within a window
+        ({"max_num_new_slots_for_drafting": 64}, None),  # taken per request
         ({"num_speculative_tokens": 64}, None),  # adaptive verification drops all
     ],
 )
 def test_skipped_tails_stay_out_of_graphs(override, min_remaining):
-    """Chunks whose window reaches past the replayed tail must miss CUDA graphs: a
-    chunk cut short runs with at least its prefill cap less every draft."""
+    """The replayed tail is two windows unless a chunk cut short (its prefill
+    cap less every draft) can fall within one."""
     from vllm.models.deepseek_v41.nvidia import model_state
 
     config = SimpleNamespace(
@@ -833,3 +831,46 @@ def test_token_parallel_compressed_slots_match_the_shards(
         )
         shards.append(out)
     assert torch.equal(full, torch.cat(shards))
+
+
+@pytest.mark.parametrize(
+    "mode,max_size,expected",
+    [
+        (CUDAGraphMode.NONE, 512, 0),
+        (CUDAGraphMode.FULL_AND_PIECEWISE, 512, 513),
+        (CUDAGraphMode.PIECEWISE, 64, 65),
+    ],
+)
+def test_graph_covered_steps_leave_token_parallelism(mode, max_size, expected):
+    """Steps a CUDA graph covers run the token-parallel layers on every row."""
+    from vllm.models.deepseek_v41.nvidia.model import token_parallel_min_tokens
+
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=mode, max_cudagraph_capture_size=max_size
+        )
+    )
+    assert token_parallel_min_tokens(config) == expected
+
+
+@pytest.mark.parametrize(
+    "computed,expected",
+    [
+        (0, False),  # a prompt's first chunk replays every row it computes
+        (1000, True),  # a continuation before the tail reads skipped rows
+        (3800, True),  # inside the tail's first window
+        (3900, False),  # past it: every row in its window replayed
+    ],
+)
+def test_continuations_reading_skipped_rows_run_eager(computed, expected):
+    from vllm.models.deepseek_v41.nvidia.model_state import DeepseekV41ModelState
+
+    state = object.__new__(DeepseekV41ModelState)
+    state._skip_tail_min_remaining = 1000  # tail starts at token 3000
+    state.decoder_replay_layers = SimpleNamespace(window=900)
+    assert (
+        state.requires_eager(
+            np.array([4000, 50]), np.array([computed, 0]), np.array([True, True])
+        )
+        is expected
+    )

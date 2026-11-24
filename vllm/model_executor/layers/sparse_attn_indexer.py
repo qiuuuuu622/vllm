@@ -1628,11 +1628,17 @@ class SparseAttnIndexer(CustomOp):
                 "CUDA, ROCm, XPU and CPU platforms."
             )
 
-    def set_token_parallel_group(self, group: GroupCoordinator) -> None:
-        """Index this rank's token shard against keys gathered over `group`."""
-        self.use_pcp = True
-        self.pcp_shard_decode_requests = True
-        self.cp_group_name = group.unique_name
+    def set_token_parallel_group(self, group: GroupCoordinator | None) -> None:
+        """Index this rank's token shard against keys gathered over `group`, or
+        every row with None (token parallelism rules out prefill context
+        parallelism)."""
+        self.use_pcp = group is not None
+        self.pcp_shard_decode_requests = (
+            True
+            if group is not None
+            else self._parallel_config.pcp_shard_decode_requests
+        )
+        self.cp_group_name = None if group is None else group.unique_name
 
     def forward_cuda(
         self,

@@ -814,10 +814,11 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         if token_parallel:
             self.set_token_parallel_group(get_token_parallel_group())
 
-    def set_token_parallel_group(self, group: GroupCoordinator) -> None:
+    def set_token_parallel_group(self, group: GroupCoordinator | None) -> None:
         """Attend this rank's token shard; the KV, compressor rows and index
-        keys every rank caches are gathered over `group`."""
-        self.use_pcp = True
+        keys every rank caches are gathered over `group`. None attends every
+        row (token parallelism rules out prefill context parallelism)."""
+        self.use_pcp = group is not None
         self.cp_group = group
         if self.compressor is not None:
             self.compressor.set_token_parallel_group(group)
@@ -1724,8 +1725,9 @@ class DeepseekV4Indexer(nn.Module):
             else torch.float32
         )
 
-    def set_token_parallel_group(self, group: GroupCoordinator) -> None:
-        """Score this rank's token shard against keys gathered over `group`."""
+    def set_token_parallel_group(self, group: GroupCoordinator | None) -> None:
+        """Score this rank's token shard against keys gathered over `group`, or
+        every row with None."""
         set_group = getattr(self.indexer_op, "set_token_parallel_group", None)
         if set_group is None:
             raise NotImplementedError(
