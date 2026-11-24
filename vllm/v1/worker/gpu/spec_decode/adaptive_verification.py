@@ -529,6 +529,18 @@ class AdaptiveVerificationManager:
         )
         return sum(num_non_draft_tokens_per_req.values()) + draft_budget
 
+    def verifies_every_draft(self) -> bool:
+        """Whether the chosen budget verifies every scheduled draft. Such a
+        budget is dropped: the batch runs as scheduled, without the device-side
+        draft reallocation and with exact host query lengths."""
+        batch_budget = self._batch_budget
+        assert batch_budget is not None
+        num_drafts_per_req, _, draft_budget = batch_budget
+        if draft_budget != sum(num_drafts_per_req.values()):
+            return False
+        self._batch_budget = None
+        return True
+
     def compact_batch(
         self,
         num_draft_tokens_per_req: np.ndarray,

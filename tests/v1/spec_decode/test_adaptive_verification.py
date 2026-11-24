@@ -360,6 +360,25 @@ def test_budget_verifies_every_draft_unless_trimming_saves_enough():
     assert manager._batch_budget[2] == 4
 
 
+def test_verify_all_budget_leaves_the_batch_as_scheduled():
+    """A budget verifying every draft is dropped, so the runner skips the
+    device reallocation; a trimmed budget stays for compaction."""
+    costs = np.array([10.0, 10.0, 10.0, 10.1, 10.2, 10.3, 10.4])
+    manager = make_manager(np.array([[0.1, 0.1], [0.9, 0.9]], dtype=np.float32), costs)
+    manager.get_num_tokens({"low": 3, "high": 3}, {"low": [1, 2], "high": [3, 4]})
+    assert manager.verifies_every_draft()
+    assert manager._batch_budget is None
+
+    trimming = np.array([10.0, 10.0, 10.0, 20.0, 30.0, 40.0, 50.0])
+    manager = make_manager(
+        np.array([[0.1, 0.1], [0.9, 0.9]], dtype=np.float32), trimming
+    )
+    manager.get_num_tokens({"low": 3, "high": 3}, {"low": [1, 2], "high": [3, 4]})
+    assert manager._batch_budget is not None and manager._batch_budget[2] < 4
+    assert not manager.verifies_every_draft()
+    assert manager._batch_budget is not None
+
+
 def test_full_budget_is_priced_on_the_uniform_decode_graph():
     # Token-keyed graphs pad 6 tokens to 8, so dropping two drafts looks 20%
     # cheaper; the uniform graph runs all 6 at the 4-token cost: keep them.

@@ -1587,6 +1587,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # The general branch also serves a no-draft batch with k != 1, and
         # compact_batch's budget is only primed when drafts are scheduled.
         adaptive_verification = self.adaptive_verification if draft_tokens else None
+        if (
+            adaptive_verification is not None
+            and adaptive_verification.verifies_every_draft()
+        ):
+            adaptive_verification = None
         num_scheduled_tokens_upper_bound = num_scheduled_tokens_np
         num_admitted_draft_tokens = None
         if adaptive_verification is not None:
