@@ -10,7 +10,14 @@ plain DSv4 top-k (`_front_config`; any expert count and top-k that
 take a precomputed alignment (the Humming experts'
 `routing_alignment_block_size`). It hands the experts the alignment of the
 ids it returns, which they use instead of `moe_align_block_size`.
+
+A caller that routed the rows itself (`given`) has the runner calls inside the
+block take that top-k.
 """
+
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 import torch
 
@@ -32,6 +39,36 @@ class RoutingFront:
     def __init__(self) -> None:
         # The router's top-k parameters, or why it is not the DSv4 top-k.
         self.config: FrontConfig | str | None = None
+        # Per thread: dual-batch-overlap microbatches run on their own threads.
+        self._given = threading.local()
+
+    @staticmethod
+    def takes_given(runner: torch.nn.Module) -> bool:
+        """Whether `runner` routes the rows it is called with through the front
+        (modular experts taking int32 ids, no dispatch) with a router whose
+        top-k a caller may compute: no capture or replay hook records it."""
+        router = runner.router
+        quant_method = runner.routed_experts.quant_method
+        return (
+            not quant_method.is_monolithic
+            and quant_method.topk_indices_dtype in (None, torch.int32)
+            and not runner.do_naive_dispatch_combine
+            and runner.moe_config.pcp_size == 1
+            and router.capture_fn is None
+            and router._routing_replay_out is None
+        )
+
+    @contextmanager
+    def given(
+        self, topk_weights: torch.Tensor, topk_ids: torch.Tensor
+    ) -> Iterator[None]:
+        """Route the runner call inside the block with this top-k (computed
+        by the router's `select_experts`), for a runner `takes_given`."""
+        self._given.routing = (topk_weights, topk_ids)
+        try:
+            yield
+        finally:
+            self._given.routing = None
 
     def _router_config(self, runner: torch.nn.Module) -> FrontConfig | None:
         """The router's parameters if this call may replace its top-k: the
@@ -61,6 +98,10 @@ class RoutingFront:
         router_logits: torch.Tensor,
         input_ids: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        given = getattr(self._given, "routing", None)
+        if given is not None:
+            self._given.routing = None
+            return given
         rows = router_logits.shape[0]
         if not 1 <= rows <= MAX_ROWS or router_logits.dtype != torch.float32:
             return None
