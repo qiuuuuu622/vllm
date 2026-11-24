@@ -234,8 +234,6 @@ class SiluAndMulWithClamp(CustomOp):
         self.swiglu_limit = float(swiglu_limit)
         self.alpha = float(alpha)
         self.beta = float(beta)
-        if current_platform.is_cuda_alike():
-            self.op = torch.ops._C.silu_and_mul_with_clamp
 
     def forward_native(self, x: torch.Tensor) -> torch.Tensor:
         d = x.shape[-1] // 2
@@ -244,13 +242,7 @@ class SiluAndMulWithClamp(CustomOp):
         return gate * torch.sigmoid(self.alpha * gate) * (up + self.beta)
 
     def forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
-        if self.chains_launches(x):
-            return _silu_and_mul_clamp_pdl(x, self.swiglu_limit, self.alpha, self.beta)
-        d = x.shape[-1] // 2
-        output_shape = x.shape[:-1] + (d,)
-        out = torch.empty(output_shape, dtype=x.dtype, device=x.device)
-        self.op(out, x, self.swiglu_limit, self.alpha, self.beta)
-        return out
+        return silu_and_mul_with_clamp(x, self.swiglu_limit, self.alpha, self.beta)
 
     @staticmethod
     def chains_launches(x: torch.Tensor) -> bool:
@@ -277,6 +269,17 @@ class SiluAndMulWithClamp(CustomOp):
             f"swiglu_limit={self.swiglu_limit!r}, "
             f"alpha={self.alpha!r}, beta={self.beta!r}"
         )
+
+
+def silu_and_mul_with_clamp(
+    x: torch.Tensor, limit: float, alpha: float = 1.0, beta: float = 0.0
+) -> torch.Tensor:
+    """`SiluAndMulWithClamp(limit, alpha, beta)` on CUDA and ROCm."""
+    if SiluAndMulWithClamp.chains_launches(x):
+        return _silu_and_mul_clamp_pdl(x, limit, alpha, beta)
+    out = x.new_empty((*x.shape[:-1], x.shape[-1] // 2))
+    torch.ops._C.silu_and_mul_with_clamp(out, x, limit, alpha, beta)
+    return out
 
 
 def _silu_and_mul_clamp_pdl_impl(

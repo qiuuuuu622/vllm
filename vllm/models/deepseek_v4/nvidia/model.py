@@ -18,6 +18,10 @@ from vllm.distributed import (
 )
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
+from vllm.model_executor.kernels.linear.decode_gemv import (
+    apply_gated_silu,
+    pair_gate_up,
+)
 from vllm.model_executor.kernels.mhc.tilelang import (
     hc_head_fused_kernel_tilelang,
     mhc_fused_post_pre_tilelang,
@@ -185,10 +189,22 @@ class DeepseekV4MLP(nn.Module):
             self.act_fn = SiluAndMulWithClamp(swiglu_limit)
         else:
             self.act_fn = SiluAndMul()
+        # (limit, alpha, beta) when the FP8 decode GEMV of gate_up_proj writes
+        # the activation.
+        self.gated_silu: tuple[float, float, float] | None = None
+
+    def process_weights_after_loading(self) -> None:
+        act = self.act_fn
+        self.gated_silu = None
+        if isinstance(act, SiluAndMulWithClamp) and pair_gate_up(self.gate_up_proj):
+            self.gated_silu = (act.swiglu_limit, act.alpha, act.beta)
 
     def forward(self, x):
-        gate_up, _ = self.gate_up_proj(x)
-        x = self.act_fn(gate_up)
+        if self.gated_silu is not None:
+            x = apply_gated_silu(self.gate_up_proj, x, *self.gated_silu)
+        else:
+            gate_up, _ = self.gate_up_proj(x)
+            x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
         return x
 
