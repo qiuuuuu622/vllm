@@ -428,23 +428,50 @@ class DFlashSpeculator(DraftModelSpeculator):
         # Context rows a captured draft step stores: one full verify per request.
         return min(num_reqs * (self.num_speculative_steps + 1), self.max_num_tokens)
 
-    def _precompute_context_kv(
-        self, start: int, end: int, dummy_run: bool = False
-    ) -> None:
+    def _context_slots(
+        self, start: int, end: int, dummy_run: bool
+    ) -> torch.Tensor | list[torch.Tensor | None] | None:
         if dummy_run:
-            context_slots: torch.Tensor | list[torch.Tensor | None] | None = None
-        elif self._layer_group_idx is not None:
-            context_slots = [
+            return None
+        if self._layer_group_idx is not None:
+            return [
                 self._context_slot_mappings[gidx][start:end]
                 for gidx in self._layer_group_idx
             ]
-        else:
-            context_slots = self._context_slot_mappings[0][start:end]
+        return self._context_slot_mappings[0][start:end]
+
+    def _precompute_context_kv(
+        self, start: int, end: int, dummy_run: bool = False
+    ) -> None:
         self.model.precompute_and_store_context_kv(
             self.hidden_states[start:end],
             self.context_positions[start:end],
-            context_slots,
+            self._context_slots(start, end, dummy_run),
         )
+
+    def _store_context_kv(
+        self,
+        num_tokens: int,
+        last_hidden_states: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor] | None,
+        dummy_run: bool,
+    ) -> None:
+        """Store the drafter's context K/V of the target's tokens. A drafter that
+        only stores its context K/V and has `store_context_kv` projects it from
+        the aux hidden states itself, in its own parallel layout."""
+        if (
+            self.context_kv_only
+            and aux_hidden_states
+            and hasattr(self.model, "store_context_kv")
+        ):
+            self.model.store_context_kv(
+                torch.cat([h[:num_tokens] for h in aux_hidden_states], dim=-1),
+                self.context_positions[:num_tokens],
+                self._context_slots(0, num_tokens, dummy_run),
+            )
+            return
+        self._store_hidden_states(num_tokens, last_hidden_states, aux_hidden_states)
+        self._precompute_context_kv(0, num_tokens, dummy_run)
 
     def _store_hidden_states(
         self,
@@ -612,10 +639,9 @@ class DFlashSpeculator(DraftModelSpeculator):
         if num_speculative_tokens == 0:
             # No drafts are needed: store the context K/V to keep the drafter in
             # sync, and skip the query pass.
-            self._store_hidden_states(
-                num_target_tokens, last_hidden_states, aux_hidden_states
+            self._store_context_kv(
+                num_target_tokens, last_hidden_states, aux_hidden_states, dummy_run
             )
-            self._precompute_context_kv(0, num_target_tokens, dummy_run)
             return self.draft_tokens[:num_reqs]
 
         batch_sync, num_batch_tokens = (
