@@ -146,6 +146,8 @@ steps:
   - vllm/v1/attention/backends/mla/indexer.py
   - tests/model_executor/layers/test_mla_short_prefill_indexer.py
   - tests/models/deepseek_v41/nvidia/test_candidate_indexer.py
+  - vllm/models/deepseek_v41/nvidia/ops/mxfp8_row_gather.py
+  - tests/models/deepseek_v41/nvidia/test_mxfp8_row_gather.py
   commands:
     - pytest -v -s kernels/test_fused_deepseek_v4_qnorm_rope_kv_insert.py
     - pytest -v -s kernels/test_top_k_per_row.py
@@ -154,6 +156,7 @@ steps:
       model_executor/layers/test_mla_short_prefill_indexer.py
       models/deepseek_v41/nvidia/test_candidate_indexer.py
       -k "candidate_logits or candidate_indexer"
+    - pytest -v -s models/deepseek_v41/nvidia/test_mxfp8_row_gather.py
   mirror:
     amd:
       label: ":amd: (MI355 DPX) DeepSeek V4 Fused Kernels"
