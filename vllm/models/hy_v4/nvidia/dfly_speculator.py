@@ -116,12 +116,13 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
                 "omit speculative_config.kv_cache_dtype to inherit the target"
             )
         # Local CPU offload reloads this engine's own target blocks, which DFly
-        # reads as it reads prefix-cache hits; PD leaves the decode engine
-        # without the target hidden states of the transferred prompt.
+        # reads as it reads prefix-cache hits, and the decode bench connector
+        # moves no KV; PD leaves the decode engine without the target hidden
+        # states of the transferred prompt.
         kv_transfer = vllm_config.kv_transfer_config
-        if (
-            kv_transfer is not None
-            and kv_transfer.kv_connector != "SimpleCPUOffloadConnector"
+        if kv_transfer is not None and kv_transfer.kv_connector not in (
+            "SimpleCPUOffloadConnector",
+            "DecodeBenchConnector",
         ):
             raise ValueError("DFly does not support PD disaggregation")
         if (

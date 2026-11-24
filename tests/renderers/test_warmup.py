@@ -368,7 +368,7 @@ class TestEngineStartWarmupHook:
                 asyncio_mode=False,
                 vllm_config=self._config(),
                 executor_class=MagicMock(),
-                log_stats=False,
+                collect_stats=False,
                 on_cores_started=hook,
             )
         assert client is mock_client.return_value
@@ -395,7 +395,7 @@ class TestEngineStartWarmupHook:
             cc.EngineCoreClient.make_async_mp_client(
                 self._config(dp_size, external_lb),
                 executor_class=MagicMock(),
-                log_stats=False,
+                collect_stats=False,
                 on_cores_started=hook,
             )
         assert mock_client.call_args.kwargs["on_cores_started"] is hook
