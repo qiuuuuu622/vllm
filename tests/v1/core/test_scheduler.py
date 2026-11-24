@@ -2071,6 +2071,27 @@ def test_adaptive_threshold_skips_requests_finishing_in_flight():
     assert output.num_scheduled_tokens == {"long": 1024}
 
 
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_requests_with_pending_lookups_take_no_share(adaptive: bool):
+    """Waiting requests whose external prefix lookup is still in flight are
+    skipped this step, so the request whose lookup returned takes the whole
+    budget."""
+    scheduler = create_scheduler(
+        max_num_batched_tokens=1024,
+        long_prefill_token_threshold=256,
+        long_prefill_token_threshold_adaptive=adaptive,
+        use_kv_connector=mock_kv(matched_tokens=0, is_async=False),
+    )
+    for request in create_requests(
+        num_requests=3, num_tokens=2000, req_ids=["ready", "a", "b"]
+    ):
+        scheduler.add_request(request)
+    scheduler.connector._defers_left.update(a=1, b=1)
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {"ready": 1024}
+
+
 @pytest.mark.parametrize(
     "demands,budget,shares",
     [

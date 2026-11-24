@@ -189,10 +189,11 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         )
 
         self._connectors: list[KVConnectorBase_V1] = []
-        self._ktc_kv_transfer_config = []
+        self._ktc_kv_transfer_config: list[KVTransferConfig] = []
         for connector_cls, temp_config in self._get_connector_classes_and_configs(
             vllm_config
         ):
+            assert temp_config.kv_transfer_config is not None
             self._connectors.append(connector_cls(temp_config, role, kv_cache_config))
             self._ktc_kv_transfer_config.append(temp_config.kv_transfer_config)
 
@@ -572,6 +573,9 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     def on_new_request(self, request: "Request") -> None:
         for c in self._connectors:
             c.on_new_request(request)
+
+    def is_lookup_pending(self, request: "Request") -> bool:
+        return any(c.is_lookup_pending(request) for c in self._connectors)
 
     def may_load_async(self, request: "Request") -> bool:
         return any(c.may_load_async(request) for c in self._connectors)

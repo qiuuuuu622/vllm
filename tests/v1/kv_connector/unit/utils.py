@@ -513,6 +513,12 @@ class MockKVConnector(KVConnectorBase_V1):
             return (None, False)
         return (self.config.matched_tokens, self.config.is_async)
 
+    def is_lookup_pending(self, request: Request) -> bool:
+        defers = self._defers_left.get(
+            request.request_id, self.config.num_defers_before_matching
+        )
+        return defers > 0
+
     def update_state_after_alloc(
         self,
         request: Request,

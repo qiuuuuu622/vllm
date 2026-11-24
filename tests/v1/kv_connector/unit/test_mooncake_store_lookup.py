@@ -124,6 +124,26 @@ def test_lookups_are_in_flight_together_and_matched_by_id(
     assert not client.circuit_breaker.is_open
 
 
+def test_lookup_is_pending_until_its_reply(
+    lookup_service: tuple[worker.LookupKeyClient, LookupPeer],
+) -> None:
+    client, peer = lookup_service
+    # Without a lookup in flight, the next lookup call would start one.
+    assert client.is_pending("a", 128, [])
+    assert client.prefetch("a", 128, [])
+    assert client.is_pending("a", 128, [])
+    [request] = peer.wait_for_requests(1)
+    peer.reply_hit(request, 16)
+    deadline = time.monotonic() + 5
+    while client.is_pending("a", 128, []):
+        assert time.monotonic() < deadline
+        threading.Event().wait(0.001)
+    assert client.lookup("a", 128, [], non_block=True).hit_length == 16
+    # An open breaker answers new lookups with a miss at once.
+    client.circuit_breaker.record_failure()
+    assert not client.is_pending("b", 128, [])
+
+
 @pytest.mark.parametrize(
     "status,counts_as_failure",
     [(protocol.RESP_ERR, True), (protocol.RESP_EXPIRED, False)],

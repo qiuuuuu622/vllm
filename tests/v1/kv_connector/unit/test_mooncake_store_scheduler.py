@@ -1027,6 +1027,9 @@ class _StubLookupClient:
         self.prefetched.append((req_id, num_tokens))
         return True
 
+    def is_pending(self, req_id: str, num_tokens: int, block_hashes: list[bytes]):
+        return True
+
     def lookup(
         self,
         req_id: str,
@@ -1084,6 +1087,23 @@ def test_admission_lookup_skips_ineligible_requests(option):
 
     scheduler.start_lookup_prefetch(request)
     assert scheduler.client.prefetched == []
+
+
+@pytest.mark.parametrize(
+    "option,pending",
+    [("async", True), ("sync", False), ("disabled", False), ("short", False)],
+)
+def test_lookup_pending_only_for_async_lookups(option, pending):
+    """Only an async lookup the scheduler would wait for is pending; a sync
+    lookup blocks instead, and ineligible requests are not looked up."""
+    scheduler = _make_bare_scheduler()
+    scheduler.lookup_async = option != "sync"
+    scheduler.enable_lookup = option != "disabled"
+    request = _make_admission_request()
+    if option == "short":
+        request.num_tokens = 12
+
+    assert scheduler.is_lookup_pending(request) is pending
 
 
 def test_admission_lookup_is_discarded_on_preemption():
