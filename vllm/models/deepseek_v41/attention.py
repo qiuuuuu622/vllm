@@ -1019,10 +1019,24 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         aux_streams = self.aux_stream_list
 
         def project_query_and_cache_kv() -> torch.Tensor:
-            q = self._wq_b_proj(qr, qr_scale).view(
-                -1, self.n_local_heads, self.head_dim
+            window_kv = None
+            export_rows = self._token_parallel_export_rows(attn_metadata)
+            if export_rows is None:
+                q = self._wq_b_proj(qr, qr_scale)
+            else:
+                # The other ranks' window rows gather on aux stream 0 under
+                # wq_b; the insert joins them before the next PCP collective.
+                q, window_kv = maybe_execute_in_parallel(
+                    lambda: self._wq_b_proj(qr, qr_scale),
+                    lambda: self._gather_window_rows(kv, export_rows),
+                    self.ln_events[2],
+                    self.ln_events[3],
+                    aux_streams[0] if aux_streams is not None else None,
+                )
+            q = q.view(-1, self.n_local_heads, self.head_dim)
+            return self._fused_qnorm_rope_kv_insert(
+                q, kv, positions, attn_metadata, window_kv
             )
-            return self._fused_qnorm_rope_kv_insert(q, kv, positions, attn_metadata)
 
         index_q: torch.Tensor | None = None
         index_q_scale: torch.Tensor | None = None
@@ -1192,6 +1206,30 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         # ([num_tokens, padded_heads, head_dim]).
         self.forward_mqa(q, kv, positions, out)
 
+    def _token_parallel_export_rows(
+        self,
+        attn_metadata: (
+            dict[str, AttentionMetadata] | list[dict[str, AttentionMetadata]] | None
+        ),
+    ) -> torch.Tensor | None:
+        """This rank's rows the other ranks' SWA windows read, on a token
+        parallel step."""
+        if not self.use_pcp or not isinstance(attn_metadata, dict):
+            return None
+        swa_metadata = cast(
+            "DeepseekSparseSWAMetadata | None",
+            attn_metadata.get(self.swa_cache_layer.prefix),
+        )
+        if swa_metadata is None or swa_metadata.token_parallel_rows is None:
+            return None
+        return swa_metadata.token_parallel_rows[0]
+
+    def _gather_window_rows(
+        self, kv: torch.Tensor, export_rows: torch.Tensor
+    ) -> torch.Tensor:
+        assert self.cp_group is not None
+        return self.cp_group.all_gather(kv.index_select(0, export_rows), dim=0)
+
     def _fused_qnorm_rope_kv_insert(
         self,
         q: torch.Tensor,
@@ -1200,6 +1238,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         attn_metadata: (
             dict[str, AttentionMetadata] | list[dict[str, AttentionMetadata]] | None
         ),
+        window_kv: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Ready `q` for the attention kernel and publish this step's KV.
 
@@ -1208,7 +1247,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         chunk-interleaved layout, so the Q half of the launch is a zero-pad to
         `padded_heads` -- and nothing at all once the shard is that wide.
         On large eager steps of a `_pads_q_by_copy` layer, a KV-only launch
-        leaves that pad to `_pad_interleaved_q`.
+        leaves that pad to `_pad_interleaved_q`. `window_kv` holds the
+        token-parallel window rows already gathered by the caller.
         """
         if not isinstance(attn_metadata, dict):
             # Profile run: kernel doesn't fire; produce a padded tensor so
@@ -1252,8 +1292,10 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 # windows (and the requests' next windows) read; the local
                 # rows go in with the queries below.
                 export_rows, import_slots, import_positions = window_rows
+                if window_kv is None:
+                    window_kv = self._gather_window_rows(kv, export_rows)
                 torch.ops._C.fused_deepseek_v4_kv_rope_insert(
-                    self.cp_group.all_gather(kv.index_select(0, export_rows), dim=0),
+                    window_kv,
                     swa_kv_cache,
                     import_slots,
                     import_positions,
