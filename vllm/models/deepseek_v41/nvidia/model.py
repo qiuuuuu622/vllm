@@ -154,6 +154,7 @@ from .specialized_decode.hopper import is_hopper
 if typing.TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
 
+    from .ops.routing_front import RoutingFront
     from .specialized_decode.runtime.decode import DecodeStep, SpecializedDecode
 
 logger = init_logger(__name__)
@@ -189,14 +190,16 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
             image_sentinel_lo=IMAGE_SENTINEL_BASE_ID,
             gate_outside_runner=gate_outside_runner,
         )
+        self.routing_front: RoutingFront | None = None
         if (
             current_platform.is_cuda()
             and current_platform.is_device_capability_family(120)
             and not self.use_native_mega_moe
         ):
-            from .ops.routing_front import RoutingFront
+            from .ops import routing_front
 
-            self.experts.routing_front = RoutingFront()
+            self.routing_front = routing_front.RoutingFront()
+            self.experts.routing_front = self.routing_front
 
     def defer_finalize(self) -> None:
         """Leave the routed top-k reduction to the next fused all-reduce + mHC.
@@ -243,27 +246,56 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
     ) -> torch.Tensor:
         """The TP-partial MoE output of all `num_tokens` rows of a token-parallel
         layer from this rank's rows `x`. When the gather runs on the DMA ring,
-        the rows travel as MXFP8 codes and scales with their router logits,
-        computed here on the BF16 rows (`mxfp8_row_gather`)."""
-        experts = self.gate.weight.shape[0]
+        the rows are routed here and travel as MXFP8 codes and scales with
+        their top-k (`mxfp8_row_gather`)."""
+        top_k = self.experts.router.top_k
+        front = self.routing_front
         if not (
             self.gate_outside_runner
-            and not self.use_native_mega_moe
-            and gathers_on_ring(x, experts)
+            and front is not None
+            and front.takes_given(self.experts)
+            and gathers_on_ring(x, top_k)
         ):
             return self(sp_all_gather(x)[:num_tokens], input_ids, mega_gate_metadata)
         logger.info_once(
-            "DSV4.1 token-parallel MoE: rows gathered as MXFP8 with their router "
-            "logits on the DMA ring."
+            "DSV4.1 token-parallel MoE: rows routed locally and gathered as MXFP8 "
+            "with their top-k on the DMA ring."
         )
         router_logits, _ = self.gate(x)
-        packed = sp_all_gather(pack_rows(x, router_logits))[:num_tokens]
-        hidden_states, router_logits = unpack_rows(packed, x.shape[1], experts)
-        return self.experts(
-            hidden_states=hidden_states,
-            router_logits=router_logits,
-            input_ids=input_ids,
+        # The router reads the padding mask from the forward context; hand it
+        # this rank's rows of it.
+        forward_context = (
+            get_forward_context()
+            if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available()
+            else None
         )
+        is_padding = None if forward_context is None else forward_context.is_padding
+        if (
+            forward_context is not None
+            and is_padding is not None
+            and is_padding.shape[0] >= num_tokens
+        ):
+            forward_context.is_padding = sp_shard(is_padding[:num_tokens])
+        try:
+            topk_weights, topk_ids = self.experts.router.select_experts(
+                hidden_states=x,
+                router_logits=router_logits,
+                topk_indices_dtype=torch.int32,
+                input_ids=None if input_ids is None else sp_shard(input_ids),
+            )
+        finally:
+            if forward_context is not None:
+                forward_context.is_padding = is_padding
+        packed = pack_rows(x, topk_weights, topk_ids)
+        hidden_states, topk_weights, topk_ids = unpack_rows(
+            sp_all_gather(packed)[:num_tokens], x.shape[1], topk_ids.shape[1]
+        )
+        with front.given(topk_weights, topk_ids):
+            return self.experts(
+                hidden_states=hidden_states,
+                router_logits=topk_weights,
+                input_ids=input_ids,
+            )
 
     def forward_unfinalized(
         self, hidden_states: torch.Tensor, input_ids: torch.Tensor | None
