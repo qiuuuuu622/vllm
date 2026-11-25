@@ -151,7 +151,7 @@ class Int8RingAllReduce:
         )
 
     def reduce_scatter(self, inp: torch.Tensor) -> torch.Tensor:
-        """BF16 dim-0 reduce-scatter; `inp` holds partial sums afterwards."""
+        """BF16 dim-0 reduce-scatter."""
         assert self.runtime is not None
         out = inp.new_empty((inp.shape[0] // self.world_size, *inp.shape[1:]))
         return self._run_sharded(self.runtime.reduce_scatter, inp, out)

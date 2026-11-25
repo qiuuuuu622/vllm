@@ -645,7 +645,6 @@ class CudaCommunicator(DeviceCommunicatorBase):
         )
 
     def reduce_scatter(self, input_: torch.Tensor, dim: int = -1):
-        """The DMA ring's dim-0 reduce-scatter leaves partial sums in `input_`."""
         world_size = self.world_size
         dma_comm = self.int8_ar_comm
         if (
