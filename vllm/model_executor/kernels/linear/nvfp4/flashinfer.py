@@ -240,11 +240,10 @@ class FlashInferCuteDslNvFp4LinearKernel(NvFp4LinearKernel):
         )
         padded_weight, _ = pad_nvfp4_weight_for_cutlass(layer.weight.data)
         replace_parameter(layer, "weight", padded_weight)
-        if self.is_sm120:
-            n, k = padded_weight.shape[0], padded_weight.shape[1] * 2
-            layer.sm120_use_cutedsl = _sm120_cutedsl_supports_shape(n, k)
-            if layer.sm120_use_cutedsl:
-                _compile_sm120_cutedsl(layer)
+        if self.is_sm120 and _sm120_cutedsl_supports_shape(
+            padded_weight.shape[0], padded_weight.shape[1] * 2
+        ):
+            _compile_sm120_cutedsl(layer)
 
     def apply_weights(
         self,
@@ -255,10 +254,14 @@ class FlashInferCuteDslNvFp4LinearKernel(NvFp4LinearKernel):
         output_size = layer.output_size_per_partition
         qa = self.prepare_input(layer, x)
 
-        if self.is_sm120 and layer.sm120_use_cutedsl:
+        # IPC restores the packed tensors without running the kernel's load hook.
+        weight = layer.weight
+        if self.is_sm120 and _sm120_cutedsl_supports_shape(
+            weight.shape[0], weight.shape[1] * 2
+        ):
             out = sm120_cutedsl_nvfp4_mm(
                 qa.data,
-                layer.weight,
+                weight,
                 qa.scale,
                 layer.weight_scale,
                 layer.alpha,
@@ -267,7 +270,7 @@ class FlashInferCuteDslNvFp4LinearKernel(NvFp4LinearKernel):
         else:
             out = flashinfer_scaled_fp4_mm(
                 qa.data,
-                layer.weight,
+                weight,
                 qa.scale,
                 layer.weight_scale,
                 layer.alpha,

@@ -271,7 +271,7 @@ def test_sm120_cutedsl_nvfp4_linear_matches_cutlass(n: int, k: int, m: int) -> N
 
 
 @torch.inference_mode()
-def test_sm120_cutedsl_nvfp4_linear_fullgraph_compile() -> None:
+def test_sm120_cutedsl_nvfp4_preprocessed_weights_fullgraph_compile() -> None:
     if not (
         current_platform.is_device_capability_family(120)
         and FlashInferCuteDslNvFp4LinearKernel.is_supported()[0]
@@ -283,8 +283,10 @@ def test_sm120_cutedsl_nvfp4_linear_fullgraph_compile() -> None:
     weight = torch.randn((n, k), dtype=torch.bfloat16, device="cuda")
     x_gs = (FLOAT8_E4M3_MAX * FLOAT4_E2M1_MAX / x.abs().max()).to(torch.float32)
     layer = _make_nvfp4_linear_layer(weight, x_gs)
-    kernel = FlashInferCuteDslNvFp4LinearKernel(NvFp4LinearLayerConfig())
-    kernel.process_weights_after_loading(layer)
+    config = NvFp4LinearLayerConfig()
+    # The IPC loader installs the same packed layout as the CUTLASS kernel.
+    FlashInferCutlassNvFp4LinearKernel(config).process_weights_after_loading(layer)
+    kernel = FlashInferCuteDslNvFp4LinearKernel(config)
 
     compiled = torch.compile(
         lambda a: kernel.apply_weights(layer, a), fullgraph=True, backend="eager"
