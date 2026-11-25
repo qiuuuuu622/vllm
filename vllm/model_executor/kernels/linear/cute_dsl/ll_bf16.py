@@ -38,6 +38,7 @@ _DEFAULT_SPLITK_CONFIG = (6, 4)
 # (6144, 256)  # GLM5.2
 # (7168, 256)  # DSV3.2
 # (7168, 384)  # DSV4-Pro
+# (4096, 288)  # GLM5.3-Flash
 
 # SM100f-specific tuned configs
 _SM100F_TUNED_DOTPROD_BS: dict[tuple[int, int], dict[int, int]] = {
@@ -71,6 +72,9 @@ _SM120F_TUNED_SPLITK_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, int]]] 
     },
     (5120, 32): {M: (4, 4) for M in range(9, 65)},
     (5120, 384): {M: (4, 4) for M in range(9, 17)},
+    # GLM-5.3-Flash router (RTX 6000D): one K split above 64 rows (7.1 vs 9.6 us
+    # for (2, 4) at 96); cuBLAS wins from 128 rows, so the table stops at 96.
+    (4096, 288): {M: (1, 4) for M in range(65, 97)},
     (512, 128): {M: (1, 4) for M in range(9, 65)},
 }
 
