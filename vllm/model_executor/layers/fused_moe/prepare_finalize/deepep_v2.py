@@ -70,6 +70,63 @@ def _unpack_mxfp8_scale(
     return scale
 
 
+# Channels per float32 scale of the FP8 wire codec (DeepEP's block-FP8 layout).
+FP8_WIRE_GROUP = 128
+
+
+@triton.jit
+def _fp8_wire_decode_kernel(
+    x_ptr,
+    scale_ptr,
+    out_ptr,
+    num_valid_ptr,
+    x_stride,
+    scale_stride,
+    out_stride,
+    hidden,
+    GROUP: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    # Rows past the received count are padding the experts never read.
+    if row >= tl.load(num_valid_ptr):
+        return
+    offs = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < hidden
+    x = tl.load(x_ptr + row * x_stride + offs, mask=mask, other=0.0).to(tl.float32)
+    scale = tl.load(
+        scale_ptr + row * scale_stride + offs // GROUP, mask=mask, other=0.0
+    )
+    tl.store(out_ptr + row * out_stride + offs, x * scale, mask=mask)
+
+
+def _fp8_wire_decode(
+    x: torch.Tensor, scale: torch.Tensor, num_valid: torch.Tensor
+) -> torch.Tensor:
+    """BF16 rows from the FP8 wire codec: `x` FP8 `[rows, hidden]` times one
+    float32 scale per 128 channels; rows from `num_valid[0]` on stay
+    uninitialized, as the dispatch leaves them."""
+    rows, hidden = x.shape
+    out = torch.empty(rows, hidden, dtype=torch.bfloat16, device=x.device)
+    if rows == 0:
+        return out
+    block = min(triton.next_power_of_2(hidden), 2048)
+    _fp8_wire_decode_kernel[(rows, triton.cdiv(hidden, block))](
+        x,
+        scale,
+        out,
+        num_valid,
+        x.stride(0),
+        scale.stride(0),
+        out.stride(0),
+        hidden,
+        GROUP=FP8_WIRE_GROUP,
+        BLOCK=block,
+        num_warps=4,
+    )
+    return out
+
+
 class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
     """Prepare/Finalize using DeepEP v2 ElasticBuffer (unified API).
 
@@ -103,6 +160,7 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         num_topk: int,
         use_fp8_dispatch: bool = False,
         sp_size: int = 1,
+        fp8_wire: bool = False,
     ):
         super().__init__()
         self.buffer = buffer
@@ -113,6 +171,9 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         self.num_topk = num_topk
         self.use_fp8_dispatch = use_fp8_dispatch
         self.sp_size = sp_size
+        # BF16 activations travel as FP8 with a float32 scale per 128 channels
+        # and are restored to BF16 on receive (VLLM_DEEPEP_V2_DISPATCH_DTYPE).
+        self.fp8_wire = fp8_wire
 
         # Set by FusedMoEKernelModularImpl when the experts globalize
         # recv_topk_idx themselves, letting the decode path skip the standalone
@@ -224,6 +285,12 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             expert_x, expert_x_scale = recv_x
         else:
             expert_x, expert_x_scale = recv_x, None
+        if self.fp8_wire:
+            assert expert_x_scale is not None
+            expert_x = _fp8_wire_decode(
+                expert_x, expert_x_scale, psum_recv_per_rank[-1:]
+            )
+            expert_x_scale = None
 
         # Dispatch leaves padding rows uninitialized. Convert local expert IDs
         # to global IDs and mask padding unless the expert backend handles it.
@@ -297,7 +364,16 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             )
             a1 = a1 * topk_weights.to(a1.dtype)
 
-        if _quantize_before_dispatch(quant_config, defer_input_quant):
+        if self.fp8_wire:
+            from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+                per_token_group_quant_fp8,
+            )
+
+            a1q, a1q_scale = per_token_group_quant_fp8(
+                a1, FP8_WIRE_GROUP, column_major_scales=False, use_ue8m0=False
+            )
+            a1_post_scale = None
+        elif _quantize_before_dispatch(quant_config, defer_input_quant):
             # Scales must be row-major [num_tokens, ...] here so each token's
             # scales can be shuffled with it; any swizzling the expert kernel
             # wants is applied post-dispatch in `_receiver`.

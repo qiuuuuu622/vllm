@@ -279,6 +279,8 @@ def maybe_make_prepare_finalize(
             and quant_config.quant_dtype == current_platform.fp8_dtype()
             and quant_config.is_block_quantized
         )
+        fp8_wire = not use_fp8_dispatch and envs.VLLM_DEEPEP_V2_DISPATCH_DTYPE == "fp8"
+        use_fp8_dispatch = use_fp8_dispatch or fp8_wire
         # With sequence parallelism, each EP rank dispatches at most a
         # ceil(max_num_tokens / sp_size) shard of its DP rank's batch.
         sp_size = moe.moe_parallel_config.sp_size
@@ -300,6 +302,7 @@ def maybe_make_prepare_finalize(
             num_topk=moe.experts_per_token,
             use_fp8_dispatch=use_fp8_dispatch,
             sp_size=sp_size,
+            fp8_wire=fp8_wire,
         )
 
     elif moe.use_moonep_kernels:
