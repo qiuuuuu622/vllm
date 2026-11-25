@@ -27,6 +27,7 @@ from vllm.model_executor.layers.fused_moe.flashinfer_moe_ep import (
     FlashInferMoeEpWeightFormat,
     FlashInferMoeEpWeights,
     apply_topk_in_fc1,
+    flashinfer_moe_ep_backend_spec,
     flashinfer_moe_ep_unsupported_reasons,
     is_sm107_device,
     sm90_weight_format,
@@ -141,6 +142,7 @@ class FlashInferMoeEpExperts(mk.FusedMoEExpertsModular):
         (`sm107_nvfp4_epilogue`); MXFP4 experts have no such scales.
         """
         validate_flashinfer_moe_ep_layer(layer)  # type: ignore[arg-type]
+        spec = flashinfer_moe_ep_backend_spec(self.moe_config.moe_backend)
         sm90_format = sm90_weight_format(self.quant_config)
         if sm90_format is not None and layer.apply_router_weight_on_input:
             # The SM90 kernels weight the activation before fc2, which is not
@@ -148,6 +150,11 @@ class FlashInferMoeEpExperts(mk.FusedMoEExpertsModular):
             raise ValueError(
                 f"{self.moe_config.moe_backend} with {sm90_format} weights on "
                 "Hopper does not support apply_router_weight_on_input"
+            )
+        if spec.kernel == "cake" and layer.apply_router_weight_on_input:
+            raise ValueError(
+                f"{self.moe_config.moe_backend} applies routing weights before "
+                "fc2 and does not support apply_router_weight_on_input"
             )
         weight_format: FlashInferMoeEpWeightFormat = (
             "fp8_block"
@@ -169,6 +176,20 @@ class FlashInferMoeEpExperts(mk.FusedMoEExpertsModular):
                     getattr(layer, "w2_input_scale", None),
                 )
             layer._experts_sm107_loaded = True
+        elif spec.kernel == "cake":
+            if getattr(layer, "_experts_cake_loaded", False):
+                raise NotImplementedError(
+                    "reloading weights is not supported with "
+                    f"{self.moe_config.moe_backend} on SM120"
+                )
+            if weight_format == "nvfp4":
+                epilogue = calibrated_nvfp4_epilogue(
+                    epilogue,
+                    getattr(layer, "w13_input_scale", None),
+                    getattr(layer, "w2_input_scale", None),
+                    label="SM120 Cake",
+                )
+            layer._experts_cake_loaded = True
         # Alias kernel buffers so supported EPLB paths permute the live weights.
         # Block-FP8 layers may name their scales weight_scale_inv.
         scale = (
@@ -186,9 +207,13 @@ class FlashInferMoeEpExperts(mk.FusedMoEExpertsModular):
                 w2_scale=getattr(layer, names[3], None),
             ),
             epilogue,
-            apply_topk_in_fc1=apply_topk_in_fc1(
-                self.moe_config,
-                apply_router_weight_on_input=layer.apply_router_weight_on_input,
+            apply_topk_in_fc1=(
+                True
+                if spec.kernel == "cake"
+                else apply_topk_in_fc1(
+                    self.moe_config,
+                    apply_router_weight_on_input=layer.apply_router_weight_on_input,
+                )
             ),
             weight_format=weight_format,
         )
@@ -246,13 +271,14 @@ def epilogue_from_quant_config(
     )
 
 
-def sm107_nvfp4_epilogue(
+def calibrated_nvfp4_epilogue(
     epilogue: FlashInferMoeEpEpilogue,
     w13_input_scale: torch.Tensor | None,
     w2_input_scale: torch.Tensor | None,
+    *,
+    label: str = "SM107",
 ) -> FlashInferMoeEpEpilogue:
-    """NVFP4 epilogue of the SM107 megakernel from the checkpoint's activation
-    scales.
+    """Calibrate NVFP4 megakernel epilogue scales from checkpoint input scales.
 
     With unit norm constants small activations can underflow the E4M3 block scales.
     Tokens are quantized on their source rank, so the activation grid is the
@@ -262,7 +288,8 @@ def sm107_nvfp4_epilogue(
     """
     if w13_input_scale is None or w2_input_scale is None:
         raise ValueError(
-            "the SM107 megakernel needs the checkpoint's NVFP4 activation input scales"
+            f"the {label} megakernel needs the checkpoint's NVFP4 activation "
+            "input scales"
         )
     assert epilogue.fc1_alpha is not None and epilogue.fc2_alpha is not None
     amax = torch.stack((w13_input_scale.amax(), w2_input_scale.amax())).float()
@@ -278,7 +305,7 @@ def sm107_nvfp4_epilogue(
     w13_amax, w2_amax = amax.tolist()
     if not (0.0 < w13_amax < math.inf and 0.0 < w2_amax < math.inf):
         raise ValueError(
-            "the SM107 megakernel needs finite NVFP4 activation input scales with "
+            f"the {label} megakernel needs finite NVFP4 activation input scales with "
             f"a positive maximum per MoE layer over the EP group; got {w13_amax} "
             f"(w13) and {w2_amax} (w2); inf means a non-finite entry on some rank"
         )
@@ -289,4 +316,15 @@ def sm107_nvfp4_epilogue(
         fc1_alpha=epilogue.fc1_alpha,
         fc2_alpha=epilogue.fc2_alpha,
         fc1_norm_const=torch.full_like(epilogue.fc2_alpha, 1.0 / w2_amax),
+    )
+
+
+def sm107_nvfp4_epilogue(
+    epilogue: FlashInferMoeEpEpilogue,
+    w13_input_scale: torch.Tensor | None,
+    w2_input_scale: torch.Tensor | None,
+) -> FlashInferMoeEpEpilogue:
+    """NVFP4 epilogue of the SM107 megakernel from checkpoint activation scales."""
+    return calibrated_nvfp4_epilogue(
+        epilogue, w13_input_scale, w2_input_scale, label="SM107"
     )

@@ -250,6 +250,8 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_ALLREDUCE_BACKEND: Literal["auto", "trtllm", "mnnvl"] = "auto"
     VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE: int = 394 * 1024 * 1024
     VLLM_FLASHINFER_MOE_A2A_LOW_PRECISION_COMBINE: bool = False
+    VLLM_FLASHINFER_MOE_EP_COMBINE_DTYPE: Literal["bf16", "int8"] | None = None
+    VLLM_FLASHINFER_MOE_EP_CAKE_TRANSPORT_TABLE: str | None = None
     VLLM_FLASHINFER_RDMA_DISPATCH_DTYPE: Literal["auto", "fp8", "nvfp4", "bf16"] = (
         "auto"
     )
@@ -2048,6 +2050,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # when the installed FlashInfer MoeAlltoAll kernel supports it.
     "VLLM_FLASHINFER_MOE_A2A_LOW_PRECISION_COMBINE": lambda: bool(
         int(os.getenv("VLLM_FLASHINFER_MOE_A2A_LOW_PRECISION_COMBINE", "0"))
+    ),
+    # Override the combine wire codec for FlashInfer MoE-EP Cake MegaMoE
+    # ("bf16" or "int8"). Unset defers to kernel_config / additional_config.
+    "VLLM_FLASHINFER_MOE_EP_COMBINE_DTYPE": lambda: (
+        os.getenv("VLLM_FLASHINFER_MOE_EP_COMBINE_DTYPE", "").strip().lower() or None
+    ),
+    # Override the transport table for FlashInfer SM120 Cake MegaMoE
+    # (e.g. "auto", "tuned", "all_gin", "all_lsa", "lsa_intra_gin_inter").
+    "VLLM_FLASHINFER_MOE_EP_CAKE_TRANSPORT_TABLE": lambda: (
+        os.getenv("VLLM_FLASHINFER_MOE_EP_CAKE_TRANSPORT_TABLE", "").strip() or None
     ),
     # Wire codec for FlashInfer SM120 pure-RDMA MoE AlltoAll dispatch
     # ("auto", "fp8", "nvfp4", or "bf16"). "auto" keeps the experts' input
