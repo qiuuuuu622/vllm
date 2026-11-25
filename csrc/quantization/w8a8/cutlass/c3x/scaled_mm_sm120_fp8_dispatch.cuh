@@ -4,6 +4,7 @@
 
 #include "scaled_mm.cuh"
 #include "cutlass_gemm_caller.cuh"
+#include "torch_utils.h"
 
 /**
  * This file defines Gemm kernel configurations for SM120 (fp8) based on the
@@ -124,22 +125,13 @@ struct sm120_fp8_config_small_m {
                                    EpilogueSchedule, Shape<Int<TM>, _32>>;
 };
 
-inline int sm120_fp8_sm_count(int device) {
-  static int counts[64] = {};
-  int& count = counts[device];
-  if (count == 0) {
-    cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device);
-  }
-  return count;
-}
-
 // 32-row tiles for 32 < M <= 128 unless 64-row tiles fit in fewer waves. The
 // 64x64 tile is roughly twice as slow per tile at these sizes (RTX 6000D, N =
 // 2048: 19 us against 10 us up to M = 96), so it only wins when the 32-row
 // tiles spill into a second wave that the 64-row tiles avoid.
-inline bool sm120_fp8_use_32_row_tile(int m, int n, int device) {
+inline bool sm120_fp8_use_32_row_tile(int m, int n) {
   if (m <= 64) return true;
-  const int sms = sm120_fp8_sm_count(device);
+  const int sms = get_device_prop()->multiProcessorCount;
   const int n_tiles = (n + 63) / 64;
   const int tiles_32 = (m + 31) / 32 * n_tiles;
   const int tiles_64 = (m + 63) / 64 * n_tiles;
@@ -176,8 +168,7 @@ inline void cutlass_gemm_sm120_fp8_dispatch(torch::stable::Tensor& out,
     return cutlass_gemm_caller<Cutlass3xGemmM32>(
         out, a, b, std::forward<EpilogueArgs>(args)...);
   }
-  if (M <= 128 &&
-      sm120_fp8_use_32_row_tile(M, b.size(1), a.get_device_index())) {
+  if (M <= 128 && sm120_fp8_use_32_row_tile(M, b.size(1))) {
     using Cutlass3xGemm32Rows =
         typename sm120_fp8_config_small_m<InType, OutType, Epilogue, 32,
                                           64>::Cutlass3xGemm;
