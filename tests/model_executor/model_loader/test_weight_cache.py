@@ -41,7 +41,7 @@ from vllm.model_executor.model_loader.weight_cache.warmup_cache.flashinfer_autot
     FlashInferWarmupCache,
 )
 from vllm.platforms import current_platform
-from vllm.utils.flashinfer import has_flashinfer
+from vllm.utils.flashinfer import has_flashinfer, has_flashinfer_sm12x_cutedsl_fp4_gemm
 from vllm.utils.import_utils import has_mooncake
 from vllm.utils.network_utils import get_open_port
 
@@ -812,36 +812,53 @@ def test_ipc_cache_compressed_block_fp8(vllm_runner, tmp_path, monkeypatch):
     run_cold_start_and_warm_restart(vllm_runner, COMPRESSED_BLOCK_FP8_CASE, tmp_path)
 
 
-NVFP4_CASE = ModelCase(
-    model="nvidia/Qwen3-30B-A3B-NVFP4",
-    prompts=["The capital of France is", "Hello, my name is"],
-    llm_kwargs=dict(
-        dtype="bfloat16",
-        gpu_memory_utilization=0.3,
-        enforce_eager=True,
-        max_model_len=512,
-        attention_config={"backend": "TRITON_ATTN"},
-        kernel_config={"moe_backend": "cutlass", "linear_backend": "cutlass"},
-    ),
-    daemon_args=[
-        "--dtype",
-        "bfloat16",
-        "--attention-backend",
-        "TRITON_ATTN",
-        "--kernel-config",
-        '{"moe_backend": "cutlass", "linear_backend": "cutlass"}',
-    ],
-)
-
-
 @pytest.mark.skipif(
     not (current_platform.is_cuda() and current_platform.has_device_capability(100)),
     reason="NVFP4 CUTLASS MoE requires SM100+",
 )
-def test_ipc_cache_nvfp4_cutlass(vllm_runner, tmp_path, monkeypatch):
-    """Repeated IPC attachment must not fuse the shared MoE scales again."""
-    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
-    run_cold_start_and_warm_restart(vllm_runner, NVFP4_CASE, tmp_path)
+@pytest.mark.parametrize(
+    "linear_backend",
+    [
+        "cutlass",
+        pytest.param(
+            "flashinfer_cutedsl",
+            marks=pytest.mark.skipif(
+                not (
+                    current_platform.is_device_capability_family(120)
+                    and has_flashinfer_sm12x_cutedsl_fp4_gemm()
+                ),
+                reason="Requires SM12x with the FlashInfer CuTe-DSL NVFP4 runner",
+            ),
+        ),
+    ],
+)
+def test_ipc_cache_nvfp4(vllm_runner, tmp_path, monkeypatch, linear_backend):
+    """Disk and IPC loads agree with the same NVFP4 linear backend."""
+    monkeypatch.setenv(
+        "VLLM_BATCH_INVARIANT", "1" if linear_backend == "cutlass" else "0"
+    )
+    kernel_config = {"moe_backend": "cutlass", "linear_backend": linear_backend}
+    case = ModelCase(
+        model="nvidia/Qwen3-30B-A3B-NVFP4",
+        prompts=["The capital of France is", "Hello, my name is"],
+        llm_kwargs=dict(
+            dtype="bfloat16",
+            gpu_memory_utilization=0.3,
+            enforce_eager=True,
+            max_model_len=512,
+            attention_config={"backend": "TRITON_ATTN"},
+            kernel_config=kernel_config,
+        ),
+        daemon_args=[
+            "--dtype",
+            "bfloat16",
+            "--attention-backend",
+            "TRITON_ATTN",
+            "--kernel-config",
+            json.dumps(kernel_config),
+        ],
+    )
+    run_cold_start_and_warm_restart(vllm_runner, case, tmp_path)
 
 
 @pytest.mark.skipif(
