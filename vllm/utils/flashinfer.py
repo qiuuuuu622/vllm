@@ -532,6 +532,20 @@ def has_flashinfer_sparse_mla_sm120() -> bool:
 
 
 @functools.cache
+def has_flashinfer_sparse_mla_glm_packed_sm120() -> bool:
+    """Return `True` if FlashInfer exposes the SM120 GLM packed-KV sparse MLA
+    wrapper (`nvfp4_ds_mla` and `mxfp6_ds_mla`)."""
+    if not has_flashinfer():
+        return False
+    mod = _get_submodule("flashinfer.mla._sparse_mla_glm_nvfp4_sm120")
+    return (
+        mod is not None
+        and hasattr(mod, "SparseMLAGlmNvfp4Sm120Wrapper")
+        and callable(getattr(mod, "_automatic_decode_cpb", None))
+    )
+
+
+@functools.cache
 def has_flashinfer_prims_ts_sparse_mla() -> bool:
     """Return `True` if FlashInfer ships the task-scheduled (prims_ts) sparse
     MLA decode wrapper with the plan API vLLM calls. Its quantized formats are
@@ -1557,6 +1571,7 @@ __all__ = [
     "has_flashinfer_nvlink_one_sided",
     "has_flashinfer_rdma_moe_alltoall",
     "has_flashinfer_sm120_dsa_indexer",
+    "has_flashinfer_sparse_mla_glm_packed_sm120",
     "has_flashinfer_cutlass_fused_moe",
     "has_flashinfer_cutedsl_grouped_gemm_nt_masked",
     "has_flashinfer_recurrent_kda",

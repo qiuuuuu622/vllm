@@ -546,10 +546,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 kv_cache_dtype,
             )
 
-        if sliding_window is not None and kv_cache_dtype in (
-            "fp8_ds_mla",
-            "nvfp4_ds_mla",
-        ):
+        if sliding_window is not None and kv_cache_dtype in DS_MLA_STATE_CONTENT_BYTES:
             raise ValueError(
                 f"Sliding-window MLA does not support kv_cache_dtype={kv_cache_dtype}."
             )
@@ -1165,11 +1162,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         k_c_normed = k_c_normed[:num_actual_toks, ...]
         k_pe = k_pe[:num_actual_toks, ...]
 
-        if fp8_attention and self.kv_cache_dtype not in (
-            # Opaque per-token byte formats stay as raw uint8
-            "fp8_ds_mla",
-            "nvfp4_ds_mla",
-        ):
+        if fp8_attention and self.kv_cache_dtype not in DS_MLA_STATE_CONTENT_BYTES:
             kv_cache = kv_cache.view(current_platform.fp8_dtype())
 
         assert (

@@ -206,6 +206,16 @@ class AttentionBackend(ABC):
         return False
 
     @classmethod
+    def get_ds_mla_row_bytes(
+        cls,
+        kv_cache_dtype: str,
+        kv_lora_rank: int,
+        qk_rope_head_dim: int,
+    ) -> int | None:
+        """Bytes per token for packed `*_ds_mla` cache layouts, or None."""
+        return DS_MLA_STATE_CONTENT_BYTES.get(kv_cache_dtype)
+
+    @classmethod
     def supports_per_head_quant_scales(cls) -> bool:
         return False
 

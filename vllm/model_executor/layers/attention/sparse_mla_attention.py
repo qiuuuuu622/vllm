@@ -64,7 +64,7 @@ from vllm.v1.hisparse.runtime import (
     build_hisparse_prefill_staging_plan,
     hisparse_staging_block_capacity,
 )
-from vllm.v1.kv_cache_interface import is_quantized_kv_cache
+from vllm.v1.kv_cache_interface import DS_MLA_STATE_CONTENT_BYTES, is_quantized_kv_cache
 from vllm.v1.worker.ubatching import dbo_token_rows
 
 if TYPE_CHECKING:
@@ -1059,7 +1059,7 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
                     vllm_config if sliding_window is None else None,
                     row_width=(
                         self.get_ds_mla_row_bytes(kv_cache_dtype)
-                        if kv_cache_dtype == "fp8_ds_mla"
+                        if kv_cache_dtype in DS_MLA_STATE_CONTENT_BYTES
                         else head_size
                     ),
                     kv_cache_dtype=kv_cache_dtype,
@@ -1095,9 +1095,16 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
             and kv_transfer_config.kv_role == "kv_consumer"
         )
         # The attention layer decides whether to use ShardQ.
+        # SM120 MXFP4 indexer runs FlashInfer's sm120_dsa_indexer_prefill,
+        # which needs unsharded per-request segments.
+        sm120_mxfp4_indexer = (
+            current_platform.is_device_capability_family(120)
+            and vllm_config.attention_config.resolve_indexer_kv_dtype("fp8") == "mxfp4"
+        )
         self.use_shardq = (
             self.supports_shardq
             and vllm_config.attention_config.sparse_mla_shard_q
+            and not sm120_mxfp4_indexer
             and vllm_config.attention_config.hisparse_config is None
             and parallel_config.tensor_parallel_size > 1
             and (

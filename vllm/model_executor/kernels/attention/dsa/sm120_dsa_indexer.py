@@ -23,10 +23,14 @@ def use_sm120_dsa_indexer(
     topk: int,
     full_context: bool,
     use_mx_scales: bool = False,
+    use_fp4_cache: bool = False,
 ) -> bool:
     """Whether the FlashInfer SM120 fused DSA indexer backend is eligible."""
+    backend_ok = topk_backend == "flashinfer_sm120" or (
+        use_fp4_cache and topk_backend == "auto"
+    )
     return (
-        topk_backend == "flashinfer_sm120"
+        backend_ok
         and full_context
         and not use_mx_scales
         and num_heads in SM120_DSA_INDEXER_HEADS
