@@ -170,6 +170,11 @@ NIXL pull transfers with `--decode-context-parallel-size` greater than 1 require
     - Applies to hybrid Mamba models with prefix caching enabled. Set on both P and D instances. Pull mode only; requires decode context parallel size 1 (DCP = 1).
     - Example: `--kv-transfer-config '{"kv_connector_extra_config": {"ssm_boundary_state_xfer": true}}'`
 
+- `enable_chunked_push` (via `kv_connector_extra_config`, `NixlPushConnector` prefiller only): Write each prefill step's completed KV blocks to the decoder while the request is still running, instead of after its prefill finishes. (Optional)
+    - Default: `false`
+    - Supported on device KV buffers with PP=1, PCP=1, DCP=1, matching P/D TP, and full-attention transfer groups alongside Mamba, sliding-window, or circular-buffer state groups. Other configurations fall back to whole-request push with a warning. See [Chunked prefill push](../design/nixl_kv_push_connector.md#chunked-prefill-push).
+    - Example: `--kv-transfer-config '{"kv_connector": "NixlPushConnector", "kv_role": "kv_producer", "kv_connector_extra_config": {"enable_chunked_push": true}}'`
+
 ## Bidirectional KV Transfer (Multi-turn)
 
 In standard disaggregated prefilling, KV cache flows in one direction: Prefill (P) computes the KV cache and Decode (D) reads from P. For multi-turn conversations this is wasteful — D already holds the KV cache corresponding to the generated tokens from prior turns, yet P must recompute it from scratch on every new turn. Bidirectional KV transfer lets P **pull** existing KV blocks from D via RDMA before computing only the new tokens, significantly reducing Time-To-First-Token (TTFT) for long-prefill such as **multi-turn heavy scenarios**.
