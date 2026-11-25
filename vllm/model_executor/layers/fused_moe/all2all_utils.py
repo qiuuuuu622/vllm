@@ -270,7 +270,10 @@ def maybe_make_prepare_finalize(
             local_expert_global_ids=local_expert_global_ids,
         )
     elif moe.use_deepep_v2_kernels:
-        from .prepare_finalize.deepep_v2 import DeepEPV2PrepareAndFinalize
+        from .prepare_finalize.deepep_v2 import (
+            FP8_WIRE_GROUP,
+            DeepEPV2PrepareAndFinalize,
+        )
 
         assert moe.dp_size == all2all_manager.dp_world_size
 
@@ -279,6 +282,14 @@ def maybe_make_prepare_finalize(
             and quant_config.quant_dtype == current_platform.fp8_dtype()
             and quant_config.is_block_quantized
         )
+        fp8_wire = (
+            envs.VLLM_DEEPEP_V2_DISPATCH_DTYPE == "fp8"
+            and (input_dtype or moe.in_dtype) == torch.bfloat16
+            and moe.hidden_dim % FP8_WIRE_GROUP == 0
+            and quant_config is not None
+            and not quant_config.is_quantized
+        )
+        use_fp8_dispatch = use_fp8_dispatch or fp8_wire
         # With sequence parallelism, each EP rank dispatches at most a
         # ceil(max_num_tokens / sp_size) shard of its DP rank's batch.
         sp_size = moe.moe_parallel_config.sp_size
@@ -300,6 +311,7 @@ def maybe_make_prepare_finalize(
             num_topk=moe.experts_per_token,
             use_fp8_dispatch=use_fp8_dispatch,
             sp_size=sp_size,
+            fp8_wire=fp8_wire,
         )
 
     elif moe.use_moonep_kernels:

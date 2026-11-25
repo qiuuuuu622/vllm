@@ -251,6 +251,7 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_RDMA_DISPATCH_DTYPE: Literal["auto", "fp8", "nvfp4", "bf16"] = (
         "auto"
     )
+    VLLM_DEEPEP_V2_DISPATCH_DTYPE: Literal["auto", "fp8"] = "auto"
     VLLM_FLASHINFER_RDMA_COMBINE_DTYPE: Literal["bf16", "fp8", "nvfp4"] = "bf16"
     VLLM_FLASHINFER_RDMA_COMM_MODE: Literal["auto", "legacy", "coalesced"] = "auto"
     VLLM_FLASHINFER_RDMA_COMBINE_REDUCTION: Literal[
@@ -2049,6 +2050,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_FLASHINFER_RDMA_DISPATCH_DTYPE": lambda: os.getenv(
         "VLLM_FLASHINFER_RDMA_DISPATCH_DTYPE", "auto"
     ).lower(),
+    # "fp8" sends BF16 expert inputs as FP8 with one FP32 scale per 128
+    # channels and restores BF16 on receive. "auto" uses native dispatch.
+    "VLLM_DEEPEP_V2_DISPATCH_DTYPE": env_with_choices(
+        "VLLM_DEEPEP_V2_DISPATCH_DTYPE", "auto", ["auto", "fp8"]
+    ),
     # Wire codec for FlashInfer SM120 pure-RDMA MoE AlltoAll combine
     # ("bf16", "fp8", or "nvfp4").
     "VLLM_FLASHINFER_RDMA_COMBINE_DTYPE": lambda: os.getenv(
