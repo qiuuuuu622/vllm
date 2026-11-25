@@ -1073,6 +1073,7 @@ def test_cuda_fused_kda_decode_mtp_multislot_parity(
 @pytest.mark.parametrize("has_bias", [False, True], ids=["nobias", "bias"])
 @torch.inference_mode()
 def test_cuda_fused_kda_decode_recoverssm_verify_and_commit_parity(
+    monkeypatch: pytest.MonkeyPatch,
     num_heads: int,
     state_dtype: torch.dtype,
     conv_layout: str,
@@ -1299,7 +1300,12 @@ def test_cuda_fused_kda_decode_recoverssm_verify_and_commit_parity(
         )
 
     from vllm.model_executor.layers.mamba import mamba_utils
+    from vllm.models.kimi_k3.nvidia.ops import recoverssm
 
+    # The commit context reads the stored conv state in the process-wide layout.
+    monkeypatch.setattr(
+        recoverssm, "is_conv_state_dim_first", lambda: conv_layout == "DS"
+    )
     orig_layout = mamba_utils.get_conv_state_layout
     try:
         ctx_ref = KDARecoverSSMCommitContext.create(
