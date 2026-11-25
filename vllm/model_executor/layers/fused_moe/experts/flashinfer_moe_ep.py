@@ -90,6 +90,10 @@ class FlashInferMoeEpExperts(mk.FusedMoEExpertsModular):
         return mk.FusedMoEActivationFormat.Standard
 
     @staticmethod
+    def uses_passthrough_all2all() -> bool:
+        return True
+
+    @staticmethod
     def _supports_current_device() -> bool:
         return supports_current_device()
 
