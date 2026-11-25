@@ -17,6 +17,51 @@ Explicit `NixlPullConnector` and `NixlPushConnector` names ignore this option.
 Under `MultiConnector`, set `transfer_mode` in the NIXL child's
 `kv_connector_extra_config`.
 
+## Chunked prefill push
+
+`NixlPushConnector` can send completed prompt blocks after each prefill chunk
+instead of waiting for the request to finish. Enable it on the producer with:
+
+```json
+{
+  "kv_connector": "NixlPushConnector",
+  "kv_role": "kv_producer",
+  "kv_buffer_device": "cuda",
+  "kv_connector_extra_config": {
+    "enable_chunked_push": true
+  }
+}
+```
+
+The option is off by default. Chunked push applies to device KV buffers with
+PP=1, PCP=1, DCP=1, matching P/D TP, and full-attention transfer groups
+alongside Mamba, sliding-window, or circular-buffer state groups. Other
+configurations log a warning and push requests whole.
+
+Chunked push changes only when blocks are written. Block lifetimes match
+whole-request push: a running request owns its blocks, preemption and abort
+release them, and a finished request holds them under the KV lease
+(`kv_lease_duration`), which D's heartbeats extend.
+
+- While the request runs, each step's newly computed prompt blocks are written
+  to D once the step's event completes. The completion notification rides on
+  the WRITE of the last prompt block, submitted only after all earlier WRITEs
+  of the request succeed. Each full-attention group splits by its own block
+  size. State groups (Mamba/KDA, sliding window, and circular-buffer tail
+  caches) are complete only after the final prefill step, so their blocks ride
+  solely on the last WRITE, clipped and paired as in whole-request push.
+- When the request finishes, the existing whole-request path reports it once
+  its last chunk WRITE completes. If any chunk fails or the peer is
+  incompatible, the whole request is pushed on completion; if D has not
+  registered yet, the request waits as in whole-request push.
+- When the request is preempted or aborted, `handle_preemptions` drops its
+  queued chunk jobs and waits for in-flight WRITEs before blocks can be
+  reused. A preempted request pushes again from the first block once
+  recomputed unless its last chunk already handed off to D.
+
+D reads its blocks only after the completion notification, so the D-side
+scheduler and decode admission path remain unchanged.
+
 This document describes the threading, queues, and scheduling
 interactions specific to the push design. The pull-mode design is
 unchanged; the push connector reuses the same handshake, NIXL agent
@@ -84,10 +129,10 @@ sequenceDiagram
 thread per worker (i.e. per TP rank), named ``nixl-push-writer``.
 Each owns the new push-specific NIXL operations on its rank:
 
-* ``nixl_wrapper.get_new_notifs()`` — receive notifications.
-* ``nixl_wrapper.send_notif(...)`` for the ``PUSH_REG:<msgpack>`` (D
+- ``nixl_wrapper.get_new_notifs()`` — receive notifications.
+- ``nixl_wrapper.send_notif(...)`` for the ``PUSH_REG:<msgpack>`` (D
   side) and for the per-WRITE completion notif (P side).
-* ``nixl_wrapper.make_prepped_xfer(...) / transfer(...)`` — submit the
+- ``nixl_wrapper.make_prepped_xfer(...) / transfer(...)`` — submit the
   WRITE itself.
 
 Heartbeats continue to go out from the engine main thread via the
@@ -116,9 +161,9 @@ event:
    writer; their done-callbacks re-enqueue the deferred op and set the
    wake, since neither ``send_notif`` nor the NIXL WRITE may run off the
    writer thread:
-    * the **D→P** handshake (before sending ``PUSH_REG``) re-enqueues the
+    - the **D→P** handshake (before sending ``PUSH_REG``) re-enqueues the
       registration onto ``_reg_send_inbox``;
-    * the **P→D** handshake (before a WRITE) re-enqueues the matched
+    - the **P→D** handshake (before a WRITE) re-enqueues the matched
       ``(req_id, blocks, reg_data)`` onto ``_deferred_push_inbox``.
 
    On this second pass ``_ensure_handshake`` returns ``None`` (the agent
@@ -197,10 +242,10 @@ accounting code is unchanged.
 A peer's KV regions do not line up with the local ones by index under
 pipeline parallelism (PP) or a hybrid (HMA) KV layout:
 
-* a PP-sharded prefiller (**P**) holds only a slice of the model's
+- a PP-sharded prefiller (**P**) holds only a slice of the model's
   layers while the `PP=1` decoder (**D**) holds them all, so region
   counts differ;
-* with HMA, layers of several cache groups can share one region, and
+- with HMA, layers of several cache groups can share one region, and
   which layers share a region can differ between P and D.
 
 Both connectors therefore pair regions **by layer**, for every peer. Each
@@ -251,19 +296,19 @@ per-layer regions, remain unvalidated for pull PP.
 
 Invariants enforced when pairing:
 
-* for push, the remote D must hold every layer of the local P stage; remote
+- for push, the remote D must hold every layer of the local P stage; remote
   layers owned by other P stages are skipped;
-* for pull from a PP1 peer, the remote must hold every required local layer;
-* for pull from a PP producer, each remote stage holds a subset of the local
+- for pull from a PP1 peer, the remote must hold every required local layer;
+- for pull from a PP producer, each remote stage holds a subset of the local
   D's layers. `_add_remote_stage` checks that all stages together hold every
   required local KV layer exactly once when all stages are known. A missing or
   duplicated layer fails the handshake instead of leaving stale KV;
-* a remote that does not advertise its layers fails the handshake
+- a remote that does not advertise its layers fails the handshake
   instead of falling back to pairing by index;
-* a layer must span the same number of regions on both sides;
-* TP ranks within one remote stage must pair the same way; different stages
+- a layer must span the same number of regions on both sides;
+- TP ranks within one remote stage must pair the same way; different stages
   hold different layer subsets, recorded separately in `_remote_stages`;
-* a layer in different cache groups on P and D is refused by push. Each
+- a layer in different cache groups on P and D is refused by push. Each
   worker advertises every layer's cache group
   (`NixlAgentMetadata.layer_group_ids`), so this is caught even when the
   layer's region is shared by several groups.
@@ -300,29 +345,29 @@ D recomputes locally; this does not retry the network READ.
 
 `NixlPushConnectorScheduler` extends the base scheduler with:
 
-* **D side** — `update_state_after_alloc` stashes registration data in
+- **D side** — `update_state_after_alloc` stashes registration data in
   `_push_pending_registrations` and arms a soft watchdog
   (`_push_registration_deadlines`). `build_connector_meta` drains the
   stash into `meta.push_registrations` and any expired entries are
   dropped with a warning.
-* **P side** — `request_finished` stashes block IDs in
+- **P side** — `request_finished` stashes block IDs in
   `_finished_request_blocks` (for the lease and for
   `has_pending_push_work`) and `_newly_finished_push_blocks` (for the
   next worker step via `meta.push_finished_blocks`).
-* **Both sides** — `has_pending_push_work` keeps the engine main loop
+- **Both sides** — `has_pending_push_work` keeps the engine main loop
   stepping while there is in-flight push state, so the writer always
   gets at least one wake per step.
 
 `update_connector_output`:
 
-* `finished_sending` (P side) clears the lease entry.
-* `finished_recving` (D side) clears the watchdog deadline.
+- `finished_sending` (P side) clears the lease entry.
+- `finished_recving` (D side) clears the watchdog deadline.
 
 ## Timeouts and watchdogs
 
 Two per-request timers are armed on the scheduler:
 
-* **D-side registration watchdog** — ``_push_registration_deadlines``.
+- **D-side registration watchdog** — ``_push_registration_deadlines``.
   If a registered request does not see a push completion within
   ``push_registration_timeout`` seconds (defaults to
   ``decoder_kv_blocks_ttl``), ``build_connector_meta`` drops the stale
@@ -331,7 +376,7 @@ Two per-request timers are armed on the scheduler:
   in ``_reqs_need_recv``; it is the engine's request-level abort path
   (or the user / proxy timing out the HTTP call) that ultimately fails
   the request.
-* **P-side block lease** — same ``_kv_lease_duration`` used by pull
+- **P-side block lease** — same ``_kv_lease_duration`` used by pull
   mode. ``request_finished`` sets the expiration in ``_reqs_need_send``
   and ``update_connector_output(finished_sending=...)`` clears it on
   successful WRITE. Stale leases are reaped by ``get_finished`` in the
@@ -340,22 +385,22 @@ Two per-request timers are armed on the scheduler:
 
 ## Failure handling
 
-* **D-side handshake failure (P→D handshake before sending PUSH_REG)** —
+- **D-side handshake failure (P→D handshake before sending PUSH_REG)** —
   the future's done-callback calls ``_handle_failed_transfer(rid, None)``,
   which marks D's pre-allocated blocks invalid and enqueues onto
   ``_failed_recv_reqs`` so the next ``get_finished`` reports the
   request as a failed recv. Same recv-side accounting as pull mode.
-* **D-side ``send_notif`` failure when shipping the PUSH_REG to P** —
+- **D-side ``send_notif`` failure when shipping the PUSH_REG to P** —
   identical handling: ``_handle_failed_transfer`` marks the recv as
   failed.
-* **P-side handshake failure (P→D handshake before a WRITE)** — the
+- **P-side handshake failure (P→D handshake before a WRITE)** — the
   future's done-callback logs ``push_handshake_failed`` and drops the
   request without re-queuing. It deliberately does *not* call
   ``_handle_failed_transfer`` (there is no ``_recving_metadata`` entry to
   invalidate on the producer side, same reasoning as the WRITE-submission
   failure below). P's blocks are reclaimed by the ``_kv_lease_duration``
   lease and D's stale registration by its watchdog.
-* **P-side WRITE submission failure** — the WRITE handle (if any) is
+- **P-side WRITE submission failure** — the WRITE handle (if any) is
   released and ``xfer_stats.record_failed_transfer()`` bumps the
   failure counter. We deliberately do not call
   ``_handle_failed_transfer`` here: ``req_id`` on the P side has no
@@ -370,16 +415,16 @@ Two per-request timers are armed on the scheduler:
 The push design is a small, well-contained extension on top of the
 existing NIXL connector:
 
-* one new connector class, one new scheduler class, one new worker
+- one new connector class, one new scheduler class, one new worker
   class — all subclasses of the existing base classes;
-* one dedicated background thread per worker;
-* a few cross-thread queues, each with a single consumer (the writer);
+- one dedicated background thread per worker;
+- a few cross-thread queues, each with a single consumer (the writer);
   most have one producer, except the two replay queues fed by both the
   engine main thread and a handshake-completion callback:
   ``_reg_send_inbox`` (registrations replayed after their D→P handshake)
   and ``_deferred_push_inbox`` (matched pushes replayed after their P→D
   handshake);
-* one new notification type (`PUSH_REG:<msgpack>`).
+- one new notification type (`PUSH_REG:<msgpack>`).
 
 Behavior on the engine main thread is otherwise unchanged. The writer
 thread is event-driven and idle when there is no push work.
