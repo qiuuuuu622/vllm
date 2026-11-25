@@ -107,35 +107,45 @@ struct sm120_fp8_config_M64 {
                             KernelSchedule, EpilogueSchedule>;
 };
 
+// Decode-size tile [TM, TN] with a 128-deep K step and a [TM, 32] epilogue
+// tile.
 template <typename InType, typename OutType,
-          template <typename, typename, typename> typename Epilogue>
-struct sm120_fp8_config_M32 {
+          template <typename, typename, typename> typename Epilogue, int TM,
+          int TN>
+struct sm120_fp8_config_small_m {
   static_assert(std::is_same<InType, cutlass::float_e4m3_t>());
   using KernelSchedule = cutlass::gemm::KernelTmaWarpSpecializedPingpong;
   using EpilogueSchedule = cutlass::epilogue::collective::EpilogueScheduleAuto;
-  using TileShape = Shape<_32, _64, _128>;
+  using TileShape = Shape<Int<TM>, Int<TN>, _128>;
   using ClusterShape = Shape<_1, _1, _1>;
-  // Use custom gemm to specify EpilogueTile M=32
   using Cutlass3xGemm =
       cutlass_3x_gemm_sm120_custom<InType, OutType, Epilogue, TileShape,
                                    ClusterShape, KernelSchedule,
-                                   EpilogueSchedule, Shape<_32, _32>>;
+                                   EpilogueSchedule, Shape<Int<TM>, _32>>;
 };
 
-template <typename InType, typename OutType,
-          template <typename, typename, typename> typename Epilogue>
-struct sm120_fp8_config_M16 {
-  static_assert(std::is_same<InType, cutlass::float_e4m3_t>());
-  using KernelSchedule = cutlass::gemm::KernelTmaWarpSpecializedPingpong;
-  using EpilogueSchedule = cutlass::epilogue::collective::EpilogueScheduleAuto;
-  using TileShape = Shape<_16, _64, _128>;
-  using ClusterShape = Shape<_1, _1, _1>;
-  // Use custom gemm to specify EpilogueTile M=16
-  using Cutlass3xGemm =
-      cutlass_3x_gemm_sm120_custom<InType, OutType, Epilogue, TileShape,
-                                   ClusterShape, KernelSchedule,
-                                   EpilogueSchedule, Shape<_16, _32>>;
-};
+inline int sm120_fp8_sm_count(int device) {
+  static int counts[64] = {};
+  int& count = counts[device];
+  if (count == 0) {
+    cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device);
+  }
+  return count;
+}
+
+// 32-row tiles for 32 < M <= 128 unless 64-row tiles fit in fewer waves. The
+// 64x64 tile is roughly twice as slow per tile at these sizes (RTX 6000D, N =
+// 2048: 19 us against 10 us up to M = 96), so it only wins when the 32-row
+// tiles spill into a second wave that the 64-row tiles avoid.
+inline bool sm120_fp8_use_32_row_tile(int m, int n, int device) {
+  if (m <= 64) return true;
+  const int sms = sm120_fp8_sm_count(device);
+  const int n_tiles = (n + 63) / 64;
+  const int tiles_32 = (m + 31) / 32 * n_tiles;
+  const int tiles_64 = (m + 63) / 64 * n_tiles;
+  if (m <= 96) return tiles_32 <= sms || tiles_64 > sms;
+  return tiles_32 <= sms;
+}
 
 template <typename InType, typename OutType,
           template <typename, typename, typename> typename Epilogue,
@@ -154,14 +164,24 @@ inline void cutlass_gemm_sm120_fp8_dispatch(torch::stable::Tensor& out,
 
   if (M <= 16) {
     using Cutlass3xGemmM16 =
-        typename sm120_fp8_config_M16<InType, OutType, Epilogue>::Cutlass3xGemm;
+        typename sm120_fp8_config_small_m<InType, OutType, Epilogue, 16,
+                                          32>::Cutlass3xGemm;
     return cutlass_gemm_caller<Cutlass3xGemmM16>(
         out, a, b, std::forward<EpilogueArgs>(args)...);
   }
   if (M <= 32) {
     using Cutlass3xGemmM32 =
-        typename sm120_fp8_config_M32<InType, OutType, Epilogue>::Cutlass3xGemm;
+        typename sm120_fp8_config_small_m<InType, OutType, Epilogue, 32,
+                                          32>::Cutlass3xGemm;
     return cutlass_gemm_caller<Cutlass3xGemmM32>(
+        out, a, b, std::forward<EpilogueArgs>(args)...);
+  }
+  if (M <= 128 &&
+      sm120_fp8_use_32_row_tile(M, b.size(1), a.get_device_index())) {
+    using Cutlass3xGemm32Rows =
+        typename sm120_fp8_config_small_m<InType, OutType, Epilogue, 32,
+                                          64>::Cutlass3xGemm;
+    return cutlass_gemm_caller<Cutlass3xGemm32Rows>(
         out, a, b, std::forward<EpilogueArgs>(args)...);
   }
 
