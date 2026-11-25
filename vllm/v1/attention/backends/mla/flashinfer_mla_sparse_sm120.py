@@ -20,6 +20,7 @@ from vllm.model_executor.layers.attention.sparse_mla_attention import (
 from vllm.v1.attention.backend import AttentionLayer, AttentionType
 from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import (
     FlashInferMLASparseMetadata,
+    FlashInferMLASparseSM120Backend,
     _finish_dcp_partials,
     _get_workspace_buffer,
 )
@@ -30,7 +31,6 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
 )
 from vllm.v1.attention.ops.packed_mla_cache import (
     latent_rotation,
-    packed_mla_row_bytes,
     write_mxfp6_mla_cache,
     write_nvfp4_mla_cache,
 )
@@ -98,6 +98,31 @@ def _packed_decode_scratch(
     )
 
 
+def _packed_decode_scratch_numel(
+    num_heads_candidates: tuple[int, ...],
+    topk: int,
+    sm_count: int,
+    automatic_decode_cpb,
+    max_cluster_splits: int = 0,
+) -> int:
+    """Worst-case `rows * heads * splits` requiring external FP32 merge scratch.
+
+    When FlashInfer provides in-kernel `Merge::Direct` / SM120 cluster DSMEM
+    merge (`_MAX_CLUSTER_SPLITS`, e.g. 8), launches with `splits <= max_cluster_splits`
+    need no scratch buffer; returning 0 skips scratch allocation completely.
+    """
+    numel = 0
+    for heads in dict.fromkeys(num_heads_candidates):
+        tile = 32 if heads == 8 else 64
+        chunks = -(-topk // tile)
+        for t in range(1, _PACKED_DECODE_ROWS + 1):
+            cpb = automatic_decode_cpb(t, heads, chunks, sm_count)
+            splits = -(-chunks // cpb)
+            if splits > max_cluster_splits:
+                numel = max(numel, t * heads * splits)
+    return numel
+
+
 def _kv_scale_format_for_model(model_type: str | None) -> str:
     if model_type is not None and model_type.startswith("glm"):
         return "arbitrary_fp32"
@@ -129,11 +154,11 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
         return latent_rotation(self.kv_lora_rank, device)
 
     def get_ds_mla_row_bytes(self, kv_cache_dtype: str) -> int:
-        if kv_cache_dtype in _PACKED_KV_FORMATS:
-            return packed_mla_row_bytes(kv_cache_dtype, self.qk_rope_head_dim)
-        if self.kv_lora_rank == 512 and self.qk_rope_head_dim == 0:
-            # FP8 NoPE latent and its four FP32 scales.
-            return 528
+        row_bytes = FlashInferMLASparseSM120Backend.get_ds_mla_row_bytes(
+            kv_cache_dtype, self.kv_lora_rank, self.qk_rope_head_dim
+        )
+        if row_bytes is not None:
+            return row_bytes
         return super().get_ds_mla_row_bytes(kv_cache_dtype)
 
     def __init__(
@@ -226,29 +251,27 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
                 torch.accelerator.current_device_index(),
             )
         self.packed_decode_scratch: tuple[tuple[torch.Tensor, torch.Tensor], ...] = ()
+        self._packed_decode_heads = (
+            self.num_heads,
+            self.num_heads * self.dcp_world_size,
+        )
         if kv_cache_dtype in _PACKED_KV_FORMATS:
-            from flashinfer.mla._sparse_mla_glm_nvfp4_sm120 import (
-                _automatic_decode_cpb,
-            )
+            from flashinfer.mla import _sparse_mla_glm_nvfp4_sm120 as glm_nvfp4_mod
 
             device = torch.accelerator.current_device_index()
-            tile = 32 if self.num_heads == 8 else 64
-            chunks = -(-self.topk_indices_buffer.shape[1] // tile)
             sm_count = torch.cuda.get_device_properties(device).multi_processor_count
-            # Split outputs of the largest decode call: max over row counts of
-            # rows * heads * splits under FlashInfer's split heuristic.
-            numel = max(
-                t
-                * self.num_heads
-                * -(
-                    -chunks
-                    // _automatic_decode_cpb(t, self.num_heads, chunks, sm_count)
+            max_cluster_splits = int(getattr(glm_nvfp4_mod, "_MAX_CLUSTER_SPLITS", 0))
+            numel = _packed_decode_scratch_numel(
+                self._packed_decode_heads,
+                self.topk_indices_buffer.shape[1],
+                sm_count,
+                glm_nvfp4_mod._automatic_decode_cpb,
+                max_cluster_splits=max_cluster_splits,
+            )
+            if numel > 0:
+                self.packed_decode_scratch = _packed_decode_scratch(
+                    numel, 2 if parallel_config.use_ubatching else 1, device
                 )
-                for t in range(1, _PACKED_DECODE_ROWS + 1)
-            )
-            self.packed_decode_scratch = _packed_decode_scratch(
-                numel, 2 if parallel_config.use_ubatching else 1, device
-            )
 
     def forward_mqa(
         self,
@@ -480,9 +503,12 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
         output = q.new_empty((num_actual_toks, num_heads, self.kv_lora_rank))
         # The kernels always write the base-2 LSE.
         lse = q.new_empty((num_actual_toks, num_heads), dtype=torch.float32)
-        mid_out, mid_lse = self.packed_decode_scratch[
-            dbo_current_ubatch_id() if len(self.packed_decode_scratch) > 1 else 0
-        ]
+        if self.packed_decode_scratch:
+            mid_out, mid_lse = self.packed_decode_scratch[
+                dbo_current_ubatch_id() if len(self.packed_decode_scratch) > 1 else 0
+            ]
+        else:
+            mid_out = mid_lse = None
         wrapper = _packed_kv_wrapper(q.device.index)
         kv_pages = kv_cache.view(torch.uint8).view(
             -1, 64, self.get_ds_mla_row_bytes(self.kv_cache_dtype)
@@ -494,12 +520,15 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
             rows = slice(start, min(start + chunk, num_actual_toks))
             decode = (
                 rows.stop - rows.start <= _PACKED_DECODE_ROWS
-                and num_heads == self.num_heads
+                and num_heads in self._packed_decode_heads
             )
+            indices_slice = topk_indices_physical[rows]
+            if not decode:
+                indices_slice = indices_slice.contiguous()
             wrapper.run(
                 q[rows],
                 kv_pages,
-                topk_indices_physical[rows],
+                indices_slice,
                 output[rows],
                 self.scale,
                 kv_global_scale=_packed_kv_global_scale(q.device.index),

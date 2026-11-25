@@ -47,12 +47,21 @@ from vllm.model_executor.models.deepseek_v2 import (
 from vllm.model_executor.utils import maybe_disable_graph_partition, refill_derived
 from vllm.models.common.ops import fused_q_kv_rmsnorm
 from vllm.models.common.ops.sequence_parallel import sp_all_gather
-from vllm.models.glm5next.common.sparse_indexer import _gather_kpool_prefill_kernel
-from vllm.models.glm5next.nvidia.ops.kpool_compress import fwht128_quant_fp8
+from vllm.models.glm5next.common.sparse_indexer import (
+    MXFP4_BLOCK_SIZE,
+    _gather_kpool_prefill_kernel,
+)
+from vllm.models.glm5next.nvidia.ops.kpool_compress import (
+    fwht128_quant_fp8,
+    fwht128_quant_mxfp4,
+)
 from vllm.models.glm5next.sparse_indexer import SparseAttnIndexerKpool
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv, next_power_of_2
-from vllm.v1.attention.backends.mla.indexer import Glm5NextIndexerBackend
+from vllm.v1.attention.backends.mla.indexer import (
+    Glm5NextIndexerBackend,
+    dsa_indexer_uses_fp4,
+)
 from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -89,6 +98,15 @@ def _fused_indexer_weight_scale(
     # Fuse the weight-scaling muls (was 2 kernels) into one. `scale` folds
     # softmax_scale (head_dim**-0.5) and n_head**-0.5 into a single constant.
     return (weights.unsqueeze(-1) * q_scale * scale).squeeze(-1)
+
+
+@torch.compile(**_INDEXER_COMPILE)
+def _fused_indexer_weight_scale_fp4(
+    weights: torch.Tensor, scale: float
+) -> torch.Tensor:
+    # MXFP4 applies per-32 UE8M0 Q/K scales inside the MMA, so weights carry
+    # only softmax_scale * n_head**-0.5.
+    return weights * scale
 
 
 @torch.compile(**_INDEXER_COMPILE)
@@ -330,14 +348,21 @@ class Indexer(nn.Module):
         # quant (see forward: fwht128_quant_fp8) -- no precomputed matrix.
 
         self.scale_fmt = "ue8m0"
-        self.quant_block_size = 128  # TODO: get from config
+        self.use_fp4_cache = dsa_indexer_uses_fp4(vllm_config)
+        if self.use_fp4_cache:
+            self.quant_block_size = MXFP4_BLOCK_SIZE
+            k_cache_head_dim = self.head_dim // 2 + self.head_dim // MXFP4_BLOCK_SIZE
+        else:
+            self.quant_block_size = 128  # TODO: get from config
+            k_cache_head_dim = (
+                self.head_dim + self.head_dim // self.quant_block_size * 4
+            )
         self.topk_indices_buffer = topk_indices_buffer
 
-        # NOTE: (zyongye) we use fp8 naive cache,
-        #       where we store value in fp8 and scale in fp32
-        #       per self.quant_block_size element
+        # FP8: head_dim bytes e4m3 + 4 bytes fp32 scale = 132 B/pool.
+        # MXFP4: head_dim/2 bytes e2m1 + head_dim/32 bytes ue8m0 = 68 B/pool.
         self.k_cache = Glm5NextIndexerCache(
-            head_dim=self.head_dim + self.head_dim // self.quant_block_size * 4,
+            head_dim=k_cache_head_dim,
             dtype=torch.uint8,
             prefix=f"{prefix}.k_cache",
             cache_config=cache_config,
@@ -370,6 +395,7 @@ class Indexer(nn.Module):
             self.max_pool_len,
             self.max_total_seq_len,
             self.topk_indices_buffer,
+            use_fp4_cache=self.use_fp4_cache,
             tail_cache=self.tail_cache,
         )
         _gather_kpool_prefill_kernel.register_warmup(
@@ -439,33 +465,53 @@ class Indexer(nn.Module):
         # nope), so skip the rope split / rotary / cat entirely; otherwise the
         # split/reshape would build 0-element tensors (breaks dynamo tracing).
 
-        # Rotate Q into the cached K basis before computing fp8 MQA logits.
+        # Rotate Q into the cached K basis before computing MQA logits.
         # Fusing the fp32 FWHT and quantization avoids an intermediate HBM
         # round-trip and bf16 matrix-rounding bias.
-        assert self.head_dim == 128 and self.quant_block_size == 128
+        assert self.head_dim == 128
         assert self.scale_fmt == "ue8m0"
         q = q.view(-1, self.head_dim)
-        q_fp8, q_scale = fwht128_quant_fp8(q)
-        q_fp8 = q_fp8.view(-1, self.n_head, self.head_dim)
-        q_scale = q_scale.view(-1, self.n_head, 1)
+        if self.use_fp4_cache:
+            assert self.quant_block_size == MXFP4_BLOCK_SIZE
+            q_fp4, q_scale = fwht128_quant_mxfp4(q)
+            q_fp4 = q_fp4.view(-1, self.n_head, self.head_dim // 2)
+            q_scale = q_scale.view(-1, self.n_head, self.head_dim // MXFP4_BLOCK_SIZE)
+            weights = _fused_indexer_weight_scale_fp4(
+                weights, self.softmax_scale * self.n_head**-0.5
+            )
+            if self.n_head < 32:
+                pad = 32 - self.n_head
+                q_fp4 = _pad_indexer_heads(q_fp4, pad)
+                q_scale = _pad_indexer_heads(q_scale, pad)
+                weights = _pad_indexer_heads(weights, pad)
+            q_quant: torch.Tensor | tuple[torch.Tensor, torch.Tensor] = (
+                q_fp4,
+                q_scale,
+            )
+        else:
+            assert self.quant_block_size == 128
+            q_fp8, q_scale = fwht128_quant_fp8(q)
+            q_fp8 = q_fp8.view(-1, self.n_head, self.head_dim)
+            q_scale = q_scale.view(-1, self.n_head, 1)
 
-        weights = _fused_indexer_weight_scale(
-            weights, q_scale, self.softmax_scale * self.n_head**-0.5
-        )
+            weights = _fused_indexer_weight_scale(
+                weights, q_scale, self.softmax_scale * self.n_head**-0.5
+            )
 
-        # DeepGEMM's MQA-logits kernels (fp8_mqa_logits /
-        # fp8_fp4_paged_mqa_logits) require num_heads in {32, 64}; this
-        # checkpoint uses index_n_heads=16. Zero-pad q and the per-head
-        # weights: logits are a weights-weighted sum over heads, so
-        # zero-weight padded heads contribute exactly nothing.
-        if self.n_head < 32:
-            pad = 32 - self.n_head
-            q_fp8 = _pad_indexer_heads(q_fp8, pad)
-            weights = _pad_indexer_heads(weights, pad)
+            # DeepGEMM's MQA-logits kernels (fp8_mqa_logits /
+            # fp8_fp4_paged_mqa_logits) require num_heads in {32, 64}; this
+            # checkpoint uses index_n_heads=16. Zero-pad q and the per-head
+            # weights: logits are a weights-weighted sum over heads, so
+            # zero-weight padded heads contribute exactly nothing.
+            if self.n_head < 32:
+                pad = 32 - self.n_head
+                q_fp8 = _pad_indexer_heads(q_fp8, pad)
+                weights = _pad_indexer_heads(weights, pad)
+            q_quant = q_fp8
 
         return self.indexer_op(
             hidden_states,
-            q_fp8,
+            q_quant,
             k,
             weights,
             gate_score=gate_score,

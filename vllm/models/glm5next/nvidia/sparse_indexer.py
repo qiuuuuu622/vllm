@@ -104,8 +104,9 @@ def _kpool_compress_insert(
     positions: torch.Tensor | None = None,
     tail_kv_cache: torch.Tensor | None = None,
     tail_slot_mapping: torch.Tensor | None = None,
+    use_fp4_cache: bool = False,
 ) -> None:
-    """Pool `kpool` consecutive tokens into one fp8 K and write at pool slots.
+    """Pool `kpool` consecutive tokens into one quantized K and write at pool slots.
 
     `slot_mapping` is pool-granular (compress_ratio == kpool on the spec):
     only the *last* token of each complete pool carries a valid (>=0) slot;
@@ -138,6 +139,7 @@ def _kpool_compress_insert(
         round_scale=round_scale,
         write_cache=True,
         return_compressed=False,
+        use_fp4_cache=use_fp4_cache,
     )
 
 
@@ -275,6 +277,7 @@ def sparse_attn_indexer_kpool(
         topk=select_k_global,
         full_context=dcp_world_size == 1,
         use_mx_scales=(not use_fp4_cache and mqa_logits_use_mx_scales()),
+        use_fp4_cache=use_fp4_cache,
     )
 
     # assert isinstance(attn_metadata, dict)
@@ -361,10 +364,9 @@ def sparse_attn_indexer_kpool(
         k = k[:num_tokens]
 
     if not skip_k_cache_insert:
-        assert not use_fp4_cache, "Unfused FP4 Insert is not supported yet"
         if index_kpool > 1 and gate_score is not None and compress_ape is not None:
             # kpool prefill write: pool kpool consecutive prefill tokens via
-            # softmax(gate+ape)-weighted sum -> Hadamard -> fp8 -> pool slots.
+            # softmax(gate+ape)-weighted sum -> Hadamard -> quant -> pool slots.
             # Decode tokens (the first num_decode_tokens in the batch) cannot be
             # pooled here — their pool's earlier tokens are not in this batch —
             # so they are deferred to the tail-buffer kernel in has_decode.
@@ -396,6 +398,7 @@ def sparse_attn_indexer_kpool(
                         if tail_meta is not None
                         else None
                     ),
+                    use_fp4_cache=use_fp4_cache,
                 )
                 # Seed only after compression has consumed the previous tail.
                 # Persist the incomplete pool for the next local step.
@@ -410,6 +413,7 @@ def sparse_attn_indexer_kpool(
                         head_dim,
                     )
         else:
+            assert not use_fp4_cache, "Unfused FP4 Insert is not supported yet"
             # standard: per-token fp8 quant + scatter (all tokens).
             assert scale_fmt is not None
             ops.indexer_k_quant_and_cache(
@@ -421,7 +425,7 @@ def sparse_attn_indexer_kpool(
             )
 
     kpool_stage = SPECIALIZED_KPOOL
-    if kpool_stage is not None and not kpool_stage.active():
+    if kpool_stage is not None and (use_fp4_cache or not kpool_stage.active()):
         kpool_stage = None
     # Uniform kpool decode rows can leave their expansion to the layer's index
     # remap (the stage's fused kernel), which needs no -1 filled logical rows.
@@ -530,12 +534,19 @@ def sparse_attn_indexer_kpool(
                 if prefill_q_scale is not None
                 else None
             )
-            # DeepGEMM scalar-type tags (zero-copy): MXFP4 values → int8
-            # (kPackedFP4), scales → int32 squeezed to 1-D kv_sf / 2-D q_sf.
+            # DeepGEMM & FlashInfer SM120 scalar-type tags (zero-copy): MXFP4
+            # values → int8 (kPackedFP4), scales → int32 squeezed to 1-D kv_sf /
+            # 2-D q_sf.
             if use_fp4_cache:
                 q_slice_cast = q_slice.view(torch.int8)
                 k_quant_cast = k_quant.view(torch.int8)
                 k_scale_cast = k_scale.view(torch.int32).squeeze(-1)
+                assert q_scale_slice is not None
+                q_scale_slice = (
+                    q_scale_slice.contiguous()
+                    .view(torch.int32)
+                    .reshape(q_slice.shape[0], q_slice.shape[1])
+                )
             else:
                 q_slice_cast = q_slice
                 k_quant_cast = k_quant
@@ -770,23 +781,35 @@ def sparse_attn_indexer_kpool(
                 # provided. Inputs are already grouped per request (uniform:
                 # view; non-uniform: _scatter_decode_tokens_by_request padded to
                 # [B, lmax]) — no per-token .contiguous() copies needed.
-                (
-                    kpool_ops.kpool_decode_update_and_maybe_write_cache_batched
-                    if kpool_stage is None
-                    else kpool_stage.update
-                )(
-                    kv_cache_raw,
-                    tail_kv_cache,
-                    dec_tail_slot,
-                    dec_k,
-                    dec_gate,
-                    compress_ape,
-                    dec_slot,
-                    dec_pos,
-                    index_kpool,
-                    head_dim,
-                    round_scale=(scale_fmt is not None),
-                )
+                if kpool_stage is None:
+                    kpool_ops.kpool_decode_update_and_maybe_write_cache_batched(
+                        kv_cache_raw,
+                        tail_kv_cache,
+                        dec_tail_slot,
+                        dec_k,
+                        dec_gate,
+                        compress_ape,
+                        dec_slot,
+                        dec_pos,
+                        index_kpool,
+                        head_dim,
+                        round_scale=(scale_fmt is not None),
+                        use_fp4_cache=use_fp4_cache,
+                    )
+                else:
+                    kpool_stage.update(
+                        kv_cache_raw,
+                        tail_kv_cache,
+                        dec_tail_slot,
+                        dec_k,
+                        dec_gate,
+                        compress_ape,
+                        dec_slot,
+                        dec_pos,
+                        index_kpool,
+                        head_dim,
+                        round_scale=(scale_fmt is not None),
+                    )
         if current_platform.is_cuda_alike() and _fill_short_decode_causal_indices(
             topk_indices_buffer,
             positions,
@@ -803,9 +826,12 @@ def sparse_attn_indexer_kpool(
                 padded_q_quant_decode_tokens = pack_seq_triton(
                     q_quant[:num_decode_tokens], decode_lens, pad_value=0
                 )
-                padded_q_scale = pack_seq_triton(
-                    q_scale[:num_decode_tokens], decode_lens, pad_value=0
+                q_scale_u8 = (
+                    q_scale[:num_decode_tokens]
+                    if q_scale.dtype == torch.uint8
+                    else q_scale[:num_decode_tokens].contiguous().view(torch.uint8)
                 )
+                padded_q_scale = pack_seq_triton(q_scale_u8, decode_lens, pad_value=0)
             else:
                 padded_q_quant_decode_tokens = pack_seq_triton(
                     q_quant[:num_decode_tokens], decode_lens
@@ -829,6 +855,12 @@ def sparse_attn_indexer_kpool(
         batch_size = padded_q_quant_decode_tokens.shape[0]
         next_n = padded_q_quant_decode_tokens.shape[1]
         num_padded_tokens = batch_size * next_n
+        if padded_q_scale is not None:
+            padded_q_scale = (
+                padded_q_scale.contiguous()
+                .view(torch.int32)
+                .reshape(batch_size, next_n, padded_q_quant_decode_tokens.shape[2])
+            )
         seq_lens = decode_metadata.seq_lens[:batch_size]
         # seq_lens is always 2D: (B, next_n) for native spec decode, (B, 1)
         # otherwise. deep_gemm fp8_fp4_paged_mqa_logits requires 2D context_lens;

@@ -105,11 +105,48 @@ def dsa_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
                 "aiter with VLLM_ROCM_USE_AITER=1."
             )
         return True
+    if use_fp4 and current_platform.is_device_capability_family(120):
+        from vllm.utils.flashinfer import has_flashinfer_sm120_dsa_indexer
+
+        model_config = vllm_config.model_config
+        model_type = (
+            getattr(model_config.hf_text_config, "model_type", None)
+            if model_config is not None
+            else None
+        )
+        if model_type not in ("glm5_next", "glm5_next_text"):
+            raise ValueError(
+                "indexer_kv_dtype='mxfp4' on SM120 is only supported for "
+                "GLM-5.3 (glm5_next) via FlashInfer's sm120_dsa_indexer."
+            )
+        if not has_flashinfer_sm120_dsa_indexer():
+            raise ValueError(
+                "indexer_kv_dtype='mxfp4' on SM120 requires FlashInfer's "
+                "sm120_dsa_indexer (flashinfer.experimental.sm120_dsa_indexer)."
+            )
+        if vllm_config.parallel_config.decode_context_parallel_size > 1:
+            raise ValueError(
+                "indexer_kv_dtype='mxfp4' on SM120 does not support "
+                "decode context parallelism (DCP > 1)."
+            )
+        kernel_config = getattr(vllm_config, "kernel_config", None)
+        topk_backend = (
+            kernel_config.sparse_indexer_topk_backend
+            if kernel_config is not None
+            else "auto"
+        )
+        if topk_backend not in ("auto", "flashinfer_sm120"):
+            raise ValueError(
+                f"indexer_kv_dtype='mxfp4' on SM120 requires "
+                f"sparse_indexer_topk_backend in ('auto', 'flashinfer_sm120'), "
+                f"got {topk_backend!r}."
+            )
+        return True
     if use_fp4 and not current_platform.is_device_capability_family(100):
         raise ValueError(
             "indexer_kv_dtype='mxfp4' requires Blackwell datacenter GPUs "
-            "(sm_10x, e.g. B200/GB200); sm_120 (consumer Blackwell) and "
-            "earlier architectures are not supported."
+            "(sm_10x, e.g. B200/GB200), or sm_120 for GLM-5.3 with "
+            "FlashInfer sm120_dsa_indexer."
         )
     return use_fp4
 
@@ -1103,13 +1140,21 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             fp4_cache=self.indexer_uses_fp4,
             full_context=self.dcp_world_size == 1,
         )
+        raw_index_heads = getattr(cfg, "index_n_heads", 0)
+        # GLM-5.3-Flash zero-pads index_n_heads < 32 to 32 before scoring.
+        effective_index_heads = (
+            max(raw_index_heads, 32)
+            if raw_index_heads > 0 and getattr(cfg, "index_kpool", None)
+            else raw_index_heads
+        )
         self.sm120_dsa_indexer_eligible = cfg is not None and use_sm120_dsa_indexer(
             self.vllm_config.kernel_config.sparse_indexer_topk_backend,
-            num_heads=getattr(cfg, "index_n_heads", 0),
+            num_heads=effective_index_heads,
             head_dim=getattr(cfg, "index_head_dim", 0),
             topk=getattr(cfg, "index_topk", 0)
             // (getattr(cfg, "index_kpool", None) or 1),
             full_context=self.dcp_world_size == 1 and not self.use_shardq,
+            use_fp4_cache=self.indexer_uses_fp4,
         )
 
         next_n = self.num_speculative_tokens + 1

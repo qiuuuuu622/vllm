@@ -1115,21 +1115,35 @@ class Platform:
             from vllm.v1.attention.ops.mxfp4_mla import row_bytes as mxfp4_row_bytes
             from vllm.v1.kv_cache_interface import DS_MLA_STATE_CONTENT_BYTES
 
+            head_size = model_config.get_head_size()
+            hf_text_config = getattr(model_config, "hf_text_config", None)
+            qk_rope_head_dim = int(getattr(hf_text_config, "qk_rope_head_dim", 0) or 0)
+            kv_lora_rank = int(
+                getattr(hf_text_config, "kv_lora_rank", head_size - qk_rope_head_dim)
+                or (head_size - qk_rope_head_dim)
+            )
+            if cache_config.cache_dtype == "mxfp4_mla":
+                mla_state_content_bytes: int | None = mxfp4_row_bytes(head_size)
+            elif hasattr(backend_cls, "get_ds_mla_row_bytes"):
+                mla_state_content_bytes = backend_cls.get_ds_mla_row_bytes(
+                    cache_config.cache_dtype, kv_lora_rank, qk_rope_head_dim
+                )
+            else:
+                mla_state_content_bytes = DS_MLA_STATE_CONTENT_BYTES.get(
+                    cache_config.cache_dtype
+                )
+
             attn_page_size_1_token = MLAAttentionSpec(
                 block_size=1,
                 num_kv_heads=model_config.get_num_kv_heads(parallel_config),
-                head_size=model_config.get_head_size(),
+                head_size=head_size,
                 dtype=kv_cache_dtype,
                 cache_dtype_str=cache_config.cache_dtype,
                 kv_quant_mode=kv_quant_mode,
                 # Must match MLAAttention.get_kv_cache_spec, else the mamba
                 # state no longer fits the real (smaller) MLA page.
                 # test_hybrid_block_size_matches_the_layer_page checks both.
-                state_content_bytes=(
-                    mxfp4_row_bytes(model_config.get_head_size())
-                    if cache_config.cache_dtype == "mxfp4_mla"
-                    else DS_MLA_STATE_CONTENT_BYTES.get(cache_config.cache_dtype)
-                ),
+                state_content_bytes=mla_state_content_bytes,
             ).page_size_bytes
         elif (
             cache_config.cache_dtype.startswith("turboquant_")
