@@ -2050,9 +2050,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_FLASHINFER_RDMA_DISPATCH_DTYPE": lambda: os.getenv(
         "VLLM_FLASHINFER_RDMA_DISPATCH_DTYPE", "auto"
     ).lower(),
-    # Wire codec for DeepEP v2 dispatch. "auto" keeps the experts' input
-    # precision; "fp8" sends BF16 activations as FP8 with a float32 scale per
-    # 128 channels and restores BF16 on receive, halving the dispatch bytes.
+    # "fp8" sends BF16 expert inputs as FP8 with one FP32 scale per 128
+    # channels and restores BF16 on receive. "auto" uses native dispatch.
     "VLLM_DEEPEP_V2_DISPATCH_DTYPE": env_with_choices(
         "VLLM_DEEPEP_V2_DISPATCH_DTYPE", "auto", ["auto", "fp8"]
     ),
