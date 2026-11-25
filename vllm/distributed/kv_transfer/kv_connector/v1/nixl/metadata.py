@@ -160,6 +160,7 @@ def compute_nixl_compatibility_hash(
     vllm_config: VllmConfig,
     attn_backend_name: str,
     transfer_mode: str = "pull",
+    ssm_conv_state_layout: str | None = None,
 ) -> str:
     """Compute compatibility hash for NIXL KV transfer.
 
@@ -173,6 +174,7 @@ def compute_nixl_compatibility_hash(
     - Attention backend
     - EAGLE/MTP configuration that affects transferred state
     - Transfer mode (push vs pull)
+    - SSM conv state layout (DS vs SD) when the model carries SSM state
 
     The transfer mode is included because the push (WRITE) and pull (READ)
     connectors use incompatible transfer protocols; a push connector and a
@@ -217,6 +219,9 @@ def compute_nixl_compatibility_hash(
         # DeepSeek-V4.1 on SM12x: V4 (584 B) or V4.1 (528 B) KV records
         "dsv41_mxfp8_kv": envs.VLLM_DSV41_MXFP8_KV,
     }
+    if ssm_conv_state_layout is not None:
+        # SSM conv state layout (SD vs DS) affects conv descriptor geometry
+        factors["ssm_conv_state_layout"] = ssm_conv_state_layout
 
     compat_hash = hash_factors(factors)
     logger.debug(
