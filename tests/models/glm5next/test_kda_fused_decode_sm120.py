@@ -86,7 +86,8 @@ def _mock_platform(
             raising=False,
         )
     else:
-        monkeypatch.delattr(torch.ops._C, "fused_kda_decode", raising=False)
+        # A registered op re-resolves after delattr; hide the namespace instead.
+        monkeypatch.setattr(torch.ops, "_C", SimpleNamespace())
 
 
 @pytest.mark.parametrize("num_heads", [8, 12, 16, 24, 32, 48, 64, 96])
