@@ -93,7 +93,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.selective_lease
     SelectiveLookupLease,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.store_service import (
+    MOONCAKE_MASTER_METRICS_PORT,
     MooncakeStoreService,
+    StagePlacement,
 )
 from vllm.distributed.mooncake_store import MooncakeStoreConfig, setup_mooncake_store
 from vllm.logger import init_logger
@@ -160,14 +162,12 @@ def _group_layer_specs(group: KVCacheGroup) -> tuple[KVCacheSpec, ...]:
 def resolve_store_tp_size(extra_config: dict[str, Any]) -> int | None:
     """Resolve the common Store TP requested by connector config."""
     if extra_config.get("enable_store_tp_lcm") is True:
-        prefill_tp_sizes = extra_config.get("prefill_tp_sizes")
-        if not isinstance(prefill_tp_sizes, list) or not prefill_tp_sizes:
+        tp_sizes = extra_config.get("tp_sizes", extra_config.get("prefill_tp_sizes"))
+        if not isinstance(tp_sizes, list) or not tp_sizes:
             return None
-        if any(
-            type(tp_size) is not int or tp_size <= 0 for tp_size in prefill_tp_sizes
-        ):
+        if any(type(tp_size) is not int or tp_size <= 0 for tp_size in tp_sizes):
             return None
-        return math.lcm(*prefill_tp_sizes)
+        return math.lcm(*tp_sizes)
 
     store_tp_size = extra_config.get("store_tp_size")
     return store_tp_size if type(store_tp_size) is int and store_tp_size > 0 else None
@@ -1693,7 +1693,6 @@ class MooncakeStoreWorker:
             ) or rdma_utils.get_requester_local_hostname(get_ip())
 
         self.store = MooncakeDistributedStore()
-        self.store_service = MooncakeStoreService(self.store)
         setup_mooncake_store(
             self.store, store_config, local_hostname, engine=shared_engine
         )
@@ -1704,6 +1703,22 @@ class MooncakeStoreWorker:
             store_config.preferred_segment_per_gpu, "preferred_segment_per_gpu"
         )
         self.preferred_segment = preferred_segment
+        # A pipeline-parallel chunk is one object per stage; keep the stages on
+        # one segment so they are evicted together (StagePlacement).
+        placement = None
+        if (
+            self.pp_size > 1
+            and preferred_segment is None
+            and extra_config.get("colocate_pipeline_stages", True)
+        ):
+            master_host = store_config.master_server_address.rpartition(":")[0]
+            placement = StagePlacement(
+                extra_config.get(
+                    "master_metrics_url",
+                    f"http://{master_host}:{MOONCAKE_MASTER_METRICS_PORT}/metrics",
+                )
+            )
+        self.store_service = MooncakeStoreService(self.store, placement)
         self.store_replicate_config = ReplicateConfig()
         self.enable_group_semantics = (
             str(extra_config.get("enable_group_semantics", "False")).strip().lower()
@@ -1951,7 +1966,7 @@ class MooncakeStoreWorker:
             f"rank_local_tp{self.tp_size}_layout_{cache_layout.name}"
         )
         requested_topology = (
-            extra_config.get("prefill_tp_sizes")
+            extra_config.get("tp_sizes", extra_config.get("prefill_tp_sizes"))
             if lcm_store_tp_enabled
             else extra_config.get("store_tp_size")
         )

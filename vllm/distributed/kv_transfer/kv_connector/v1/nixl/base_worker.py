@@ -288,10 +288,12 @@ class NixlBaseConnectorWorker:
             ssm_regions_per_layer = len(self._conv_decomp.local_conv_offsets) + 1
             # Count only the regions that actually hold SSM state; must match
             # the descriptors emitted by _build_mamba_local.
-            num_ssm_regions = (
-                len(self._ssm_region_indices or self.block_len_per_layer)
-                * ssm_regions_per_layer
+            ssm_region_count = (
+                len(self.block_len_per_layer)
+                if self._ssm_region_indices is None
+                else len(self._ssm_region_indices)
             )
+            num_ssm_regions = ssm_region_count * ssm_regions_per_layer
 
         num_blocks = dst_num_blocks
         if block_size_ratio is not None:
@@ -329,8 +331,10 @@ class NixlBaseConnectorWorker:
         # ratio-expanded since state blocks are indivisible).
         logical_blocks = dst_num_blocks // physical_blocks_per_logical
         if ssm_regions is None:
-            ssm_regions = self._ssm_region_indices or range(
-                len(self.block_len_per_layer)
+            ssm_regions = (
+                range(len(self.block_len_per_layer))
+                if self._ssm_region_indices is None
+                else self._ssm_region_indices
             )
         ssm_slot = {region: slot for slot, region in enumerate(ssm_regions)}
         # NOTE (NickLucche) SSM and Attention block regions can be exchanged
@@ -718,10 +722,22 @@ class NixlBaseConnectorWorker:
         paired_regions = sorted({remote for remote, _, _ in triples})
         position = {region: i for i, region in enumerate(paired_regions)}
         partner = [-1] * len(paired_regions)
-        for remote, local, _ in triples:
-            first = partner[position[remote]]
+        attn_partner = [-1] * len(paired_regions)
+        for remote, local, group in triples:
+            pos = position[remote]
+            # Attention descriptors read `partner[pos]` for block_len and
+            # replication; SSM transfers pair separately via `_pair_ssm_regions`.
+            # Under PP, a remote overlaid [MLA, SSM] region can pair its MLA
+            # layer with a local overlaid MLA region and its SSM layer with a
+            # local SSM-only region, so attention pairs take priority here.
+            if _is_ssm_spec(self._group_spec_types[group]):
+                if partner[pos] < 0:
+                    partner[pos] = local
+                continue
+            first = attn_partner[pos]
             if first < 0:
-                partner[position[remote]] = local
+                attn_partner[pos] = local
+                partner[pos] = local
             elif self.block_len_per_layer[first] != self.block_len_per_layer[
                 local
             ] or self._is_region_replicated(first) != self._is_region_replicated(local):
@@ -755,7 +771,11 @@ class NixlBaseConnectorWorker:
                 "cache groups than this worker; use the same KV cache plan on P "
                 "and D."
             )
-        local_ssm = self._ssm_region_indices or range(len(self.block_len_per_layer))
+        local_ssm = (
+            range(len(self.block_len_per_layer))
+            if self._ssm_region_indices is None
+            else self._ssm_region_indices
+        )
         ssm_slot = {region: slot for slot, region in enumerate(local_ssm)}
         ssm_pairs: list[tuple[int, int]] = []
         ple_regions: set[int] = set()
@@ -873,12 +893,14 @@ class NixlBaseConnectorWorker:
         # ---- Model state (derived from model config) ----
         mamba_ssm_size = (0, 0)
         # Conv state sub-projection decomposition (None when no Mamba).
-        # The transfer requires DS (dim, state_len) conv layout so that
-        # conv sub-projections are contiguous in memory.
+        # Supports both DS (dim, state_len) and SD (state_len, dim) layouts.
         self._conv_decomp: MambaConvSplitInfo | None = None
-        self._has_mamba = any(
-            isinstance(spec, MambaSpec) for spec in self._layer_specs.values()
-        )
+        transfer_specs = [
+            spec
+            for group in kv_cache_config.transfer_groups
+            for spec in group.distinct_specs
+        ]
+        self._has_mamba = any(isinstance(spec, MambaSpec) for spec in transfer_specs)
         self._is_csa_linear = any(
             issubclass(group.manager_cls, CircularBufferManager)
             for group in kv_cache_config.kv_cache_groups
@@ -904,23 +926,16 @@ class NixlBaseConnectorWorker:
 
         if self._has_mamba:
             assert self._is_hma_required
-            from vllm.model_executor.layers.mamba.mamba_utils import (
-                is_conv_state_dim_first,
-            )
-
-            assert is_conv_state_dim_first(), (
-                "3-read Mamba conv transfer requires DS conv state layout. "
-                "Set VLLM_SSM_CONV_STATE_LAYOUT=DS"
-            )
             mamba_spec = next(
                 spec
-                for spec in self._layer_specs.values()
+                for spec in transfer_specs
                 if isinstance(spec, MambaSpec)
                 and (not self._is_csa_linear or not spec.tp_replicated)
             )
             self._conv_decomp = derive_mamba_conv_split(
                 mamba_spec,
                 vllm_config.parallel_config.tensor_parallel_size,
+                require_dim_first=False,
             )
             mamba_ssm_size = self._conv_decomp.ssm_sizes
         self._mamba_ssm_size = mamba_ssm_size
@@ -1212,7 +1227,7 @@ class NixlBaseConnectorWorker:
         # combining both (e.g. GQA main + MLA Eagle-3 draft).
         self._region_is_mla = list[bool]()
         self._head_sharded_draft_regions = set[int]()
-        self._ssm_region_indices = list[int]()
+        self._ssm_region_indices: list[int] | None = None
         # Per transfer group, the regions holding its layers (None: all). Tracked
         # explicitly because aliased layers share a region keyed by address, so
         # e.g. a scratch page lands in the region of the page it overlays.
@@ -1739,10 +1754,16 @@ class NixlBaseConnectorWorker:
             else None,
             is_mamba=self._has_mamba,
         )
+        ssm_conv_state_layout = (
+            ("DS" if self._conv_decomp.dim_first else "SD")
+            if self._conv_decomp is not None
+            else None
+        )
         self.compat_hash = compute_nixl_compatibility_hash(
             self.vllm_config,
             self._compat_backend_name(),
             transfer_mode=self._TRANSFER_MODE,
+            ssm_conv_state_layout=ssm_conv_state_layout,
         )
 
         if self._is_csa_linear and self.use_host_buffer:
@@ -2249,7 +2270,7 @@ class NixlBaseConnectorWorker:
 
     def _build_mamba_local(self, base_addresses: list[int]) -> np.ndarray:
         """Build desc regions (conv sub-projections + ssm) per layer for
-        local mamba blocks with DS conv layout, as Nx5 uint64 strided descs.
+        local mamba blocks (DS or SD conv layout), as Nx5 uint64 strided descs.
 
         A Mamba block interleaves conv and SSM state, which crucially differ in
         size, so the two are indexed as separate sub-regions. Attention blocks
@@ -2289,7 +2310,11 @@ class NixlBaseConnectorWorker:
         device_id = self.device_id
         strided_descs: list[tuple[int, int, int, int, int]] = []
 
-        region_indices = self._ssm_region_indices or range(len(base_addresses))
+        region_indices = (
+            range(len(base_addresses))
+            if self._ssm_region_indices is None
+            else self._ssm_region_indices
+        )
         for i in region_indices:
             base_addr = base_addresses[i]
             block_stride = self.block_stride_per_layer[i] * physical_per_logical
