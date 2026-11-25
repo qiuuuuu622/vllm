@@ -94,6 +94,7 @@ from vllm.model_executor.models.utils import (
     make_layers,
     maybe_prefix,
     sequence_parallel_chunk,
+    spec_decode_needs_target_embed,
 )
 from vllm.models.common.ops.sequence_parallel import (
     sp_all_gather,
@@ -922,6 +923,8 @@ class Glm5NextDecoderLayer(nn.Module):
 
 
 class Glm5NextModel(nn.Module, EagleModelMixin):
+    supports_aux_hidden_states_over_pp = True
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
 
@@ -947,7 +950,7 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
             # Full-MLA config (no kpool sparse indexer): no topk buffer.
             topk_indices_buffer = None
 
-        if get_pp_group().is_first_rank:
+        if get_pp_group().is_first_rank or spec_decode_needs_target_embed(vllm_config):
             self.embed_tokens = VocabParallelEmbedding(
                 config.vocab_size,
                 config.hidden_size,
@@ -1053,7 +1056,9 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         `hidden_size`. Non-mHC layers already return the summed stream.
         """
         if post is None:
-            return hidden_states
+            # Non-mHC layers alias `residual = hidden_states` and update it
+            # in place in fused_add_rms_norm; clone to isolate the capture.
+            return hidden_states.clone()
         assert residual is not None and comb is not None
         completed = self._aux_post_op(hidden_states, residual, post, comb)
         return hc_contract(completed, self.config.hc_mult)
@@ -1083,36 +1088,37 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
             comb = intermediate_tensors.tensors.get("comb")
 
         full_num_tokens = positions.shape[0]
+        aux_hidden_states: list[torch.Tensor] = []
+        if get_pp_group().is_first_rank and 0 in self.aux_hidden_state_layers:
+            aux_hidden_states.append(hidden_states.clone())
+
         # Later PP stages receive the previous stage's SP shards.
         if self.is_sequence_parallel and get_pp_group().is_first_rank:
             hidden_states = sp_shard(hidden_states)
 
-        aux_hidden_states: list[torch.Tensor] = []
         for idx, layer in enumerate(self._active_layers, start=self.start_layer):
-            if idx in self.aux_hidden_state_layers:
+            hidden_states, residual, post, comb = layer(
+                positions, hidden_states, residual, post, comb
+            )
+            if idx + 1 in self.aux_hidden_state_layers:
                 aux_hidden_state = self._aux_hidden_state(
                     hidden_states, residual, post, comb
                 )
                 if self.is_sequence_parallel:
                     aux_hidden_state = sp_all_gather(aux_hidden_state)[:full_num_tokens]
                 aux_hidden_states.append(aux_hidden_state)
-            hidden_states, residual, post, comb = layer(
-                positions, hidden_states, residual, post, comb
-            )
 
         if not get_pp_group().is_last_rank:
-            tensors = {"hidden_states": hidden_states, "residual": residual}
+            tensors = {
+                "hidden_states": hidden_states,
+                "residual": residual,
+                **self.pack_local_aux_hidden_states(aux_hidden_states),
+            }
             if post is not None:
                 assert comb is not None
                 tensors["post"] = post
                 tensors["comb"] = comb
             return IntermediateTensors(tensors)
-
-        if self.end_layer in self.aux_hidden_state_layers:
-            final_aux = self._aux_hidden_state(hidden_states, residual, post, comb)
-            if self.is_sequence_parallel:
-                final_aux = sp_all_gather(final_aux)[:full_num_tokens]
-            aux_hidden_states.append(final_aux)
 
         if self.is_sequence_parallel:
             hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
