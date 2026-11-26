@@ -45,6 +45,8 @@ from vllm.models.glm5next.common.sparse_indexer import (
     _fill_short_decode_causal_indices,
     _gather_kpool_prefill,
     _gather_workspace_shapes,
+    _is_short_prefill,
+    _resolve_kpool_decode_layout,
     _scatter_decode_tokens_by_request,
     kv_cache_as_quant_view,
 )
@@ -456,25 +458,14 @@ def sparse_attn_indexer_kpool(
         # Short sequences select every pool, so skip sparse scoring and fill
         # the top-k buffer with all causal token indices. The index-K cache was
         # already written above.
-        n_prefill_sf = num_tokens - num_decode_tokens
-        # Host-side short-prefill predicate: max_prefill_seq_len is computed
-        # in the metadata builder (exact for prefill rows) and equals
-        # positions[prefill_slice].max() + 1, so this replaces a
-        # positions.max().item() device sync per layer. -1 (unknown metadata)
-        # falls back to the device-side check.
-        if prefill_metadata.max_prefill_seq_len >= 0:
-            short_prefill = (
-                n_prefill_sf > 0
-                and positions is not None
-                and prefill_metadata.max_prefill_seq_len <= topk_tokens
-            )
-        else:
-            short_prefill = (
-                n_prefill_sf > 0
-                and positions is not None
-                and int(positions[num_decode_tokens:num_tokens].max().item()) + 1
-                <= topk_tokens
-            )
+        short_prefill = _is_short_prefill(
+            prefill_metadata,
+            attn_metadata_narrowed.max_seq_len,
+            positions,
+            num_decode_tokens,
+            num_tokens,
+            topk_tokens,
+        )
         if short_prefill:
             # short_prefill is only True when positions is not None (above),
             # but narrow explicitly for the indexer below.
@@ -692,22 +683,11 @@ def sparse_attn_indexer_kpool(
             # Kpool writes must recover the original request grouping after the
             # indexer's flattened decode path. Host metadata avoids a CUDA graph
             # sync when choosing the uniform or padded layout.
-            per_req_lens = decode_metadata.per_req_decode_lens
-            if per_req_lens is not None:
-                use_uniform = (
-                    decode_metadata.decode_is_uniform
-                    and num_decode_tokens
-                    == num_requests * decode_metadata.write_max_decode_len
-                )
-                group_lens = per_req_lens
-                lmax = decode_metadata.write_max_decode_len
-            else:
-                # Legacy metadata without per-request lens: fall back to the
-                # host-side requires_padding flag. Unreached now (per-request
-                # lens is always populated for decode), kept defensive.
-                use_uniform = not decode_metadata.requires_padding
-                group_lens = decode_metadata.decode_lens
-                lmax = int(decode_metadata.decode_lens.max().item())
+            use_uniform, group_lens, lmax = _resolve_kpool_decode_layout(
+                decode_metadata,
+                num_requests,
+                num_decode_tokens,
+            )
             if not use_uniform:
                 # Non-uniform decode_lens (mixed plain-decode + spec-verify, or
                 # a variable MTP-verify batch): scatter actual tokens into a

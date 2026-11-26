@@ -430,6 +430,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                     spec_sequence_masks_cpu, device=query_start_loc.device
                 )
 
+        non_spec_req_indices_gpu: torch.Tensor | None = None
         if spec_sequence_masks is None:
             # V2 already excludes prefills from full decode graphs via
             # has_prefill. Classify first chunks as prefills to mask recycled
@@ -541,12 +542,25 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 non_spec_token_indx = index[:num_non_spec_tokens]
                 spec_token_indx = index[num_non_spec_tokens:]
 
+                # Compute row index tensors on CPU and transfer asynchronously
+                # once to avoid repeated synchronous CPU-mask GPU indexing.
+                spec_req_indices_gpu = async_tensor_h2d(
+                    spec_sequence_masks_cpu.nonzero(as_tuple=True)[0],
+                    dtype=torch.int64,
+                    device=query_start_loc.device,
+                )
+                non_spec_req_indices_gpu = async_tensor_h2d(
+                    non_spec_sequence_masks_cpu.nonzero(as_tuple=True)[0],
+                    dtype=torch.int64,
+                    device=query_start_loc.device,
+                )
+
                 spec_state_indices_tensor = block_table_tensor[
-                    spec_sequence_masks_cpu, : self.num_spec + 1
-                ]
-                non_spec_state_indices_tensor = block_table_tensor[
-                    non_spec_sequence_masks_cpu, 0
-                ]
+                    :, : self.num_spec + 1
+                ].index_select(0, spec_req_indices_gpu)
+                non_spec_state_indices_tensor = block_table_tensor[:, 0].index_select(
+                    0, non_spec_req_indices_gpu
+                )
 
                 spec_query_start_loc = torch.zeros(
                     num_spec_decodes + 1,
@@ -554,7 +568,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                     device=query_start_loc.device,
                 )
                 torch.cumsum(
-                    query_lens[spec_sequence_masks_cpu],
+                    query_lens.index_select(0, spec_req_indices_gpu),
                     dim=0,
                     out=spec_query_start_loc[1:],
                 )
@@ -564,7 +578,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                     device=query_start_loc.device,
                 )
                 torch.cumsum(
-                    query_lens[non_spec_sequence_masks_cpu],
+                    query_lens.index_select(0, non_spec_req_indices_gpu),
                     dim=0,
                     out=non_spec_query_start_loc[1:],
                 )
@@ -582,7 +596,9 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             if num_prefills == 0 and num_decodes == 0:
                 num_accepted_tokens = num_accepted_tokens[:num_spec_decodes]
             else:
-                num_accepted_tokens = num_accepted_tokens[spec_sequence_masks_cpu]
+                num_accepted_tokens = num_accepted_tokens.index_select(
+                    0, spec_req_indices_gpu
+                )
 
         chunk_indices: torch.Tensor | None = None
         chunk_offsets: torch.Tensor | None = None
@@ -637,7 +653,10 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             context_lens_tensor = m.compute_num_computed_tokens()
             has_initial_state = context_lens_tensor > 0
             if spec_sequence_masks_cpu is not None:
-                has_initial_state = has_initial_state[~spec_sequence_masks_cpu]
+                assert non_spec_req_indices_gpu is not None
+                has_initial_state = has_initial_state.index_select(
+                    0, non_spec_req_indices_gpu
+                )
                 assert non_spec_query_start_loc_cpu is not None
             nums_dict, batch_ptr, token_chunk_offset_ptr = (
                 compute_causal_conv1d_metadata(

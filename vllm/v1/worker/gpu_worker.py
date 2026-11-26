@@ -131,6 +131,7 @@ from vllm.v1.worker.extensible_kv_cache import (
     pad_kv_cache_segments,
     registers_kv_cache_memory,
 )
+from vllm.v1.worker.gc_controller import WorkerGCController
 from vllm.v1.worker.iteration_timing import (
     finish_iteration_timing,
     make_iteration_timer,
@@ -302,6 +303,7 @@ class Worker(WorkerBase):
 
         # Set on the worker that times engine iterations.
         self.iteration_timer = make_iteration_timer(vllm_config, rank)
+        self.gc_controller = WorkerGCController.from_env()
 
     def _validate_profiler_config(self) -> None:
         validate_worker_profiler_config(self.profiler_config)
@@ -362,6 +364,10 @@ class Worker(WorkerBase):
     def sleep(self, level: int = 1) -> None:
         if loader := _bound_model_loader(self.model_runner):
             loader.on_sleep(level)
+        if (
+            gc_controller := getattr(self, "gc_controller", None)
+        ) is not None and gc_controller.is_active:
+            gc_controller.collect_now()
 
         torch.accelerator.synchronize()
         free_bytes_before_sleep = torch.accelerator.get_memory_info()[0]
@@ -1283,10 +1289,14 @@ class Worker(WorkerBase):
         self._maybe_activate_jit_monitor()
 
         # Unfreeze and run GC (also frees cyclic garbage objects since init_device),
-        # then refreeze so that GC won't scan static objects (model weights, KV caches,
-        # CUDA graphs) during inference.
-        gc.unfreeze()
-        freeze_gc_heap()
+        # then refreeze so that GC skips static objects (model weights, KV caches,
+        # CUDA graphs) during inference. When VLLM_WORKER_GC_FREEZE or
+        # VLLM_WORKER_GC_INTERVAL_STEPS is enabled, also disable automatic GC.
+        if self.gc_controller.freeze_enabled:
+            self.gc_controller.activate()
+        else:
+            gc.unfreeze()
+            freeze_gc_heap()
         maybe_attach_gc_debug_callback()
 
         # Warmup / first-compile is done — activate the `VLLM_GPU_SYNC_CHECK`
@@ -1516,7 +1526,9 @@ class Worker(WorkerBase):
     def sample_tokens(
         self, grammar_output: "GrammarOutput | None"
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
-        return self.model_runner.sample_tokens(grammar_output)
+        output = self.model_runner.sample_tokens(grammar_output)
+        self.gc_controller.step()
+        return output
 
     @torch.inference_mode()
     @with_gpu_sync_check
@@ -1558,6 +1570,7 @@ class Worker(WorkerBase):
             )
             if self.model_runner.is_pooling_model and output is None:
                 output = self.model_runner.pool()
+                self.gc_controller.step()
             if isinstance(
                 output, ModelRunnerOutput | AsyncModelRunnerOutput | NoneType
             ):
@@ -1583,7 +1596,9 @@ class Worker(WorkerBase):
             self._pp_send_work = handles[1:]
 
         if self.model_runner.is_pooling_model:
-            return self.model_runner.pool()
+            output = self.model_runner.pool()
+            self.gc_controller.step()
+            return output
         return None
 
     def _pp_all_gather_group(self):
@@ -1674,6 +1689,7 @@ class Worker(WorkerBase):
             randomize_inputs=self.randomize_dummy_inputs,
             num_active_loras=0,
         )
+        self.gc_controller.step()
 
     def probe_forward(self) -> str | None:
         try:
@@ -1924,7 +1940,10 @@ class Worker(WorkerBase):
         ) is not None:
             eplb_state.stop_async_loop()
 
-        gc.unfreeze()
+        if (gc_controller := getattr(self, "gc_controller", None)) is not None:
+            gc_controller.restore()
+        else:
+            gc.unfreeze()
 
         # has_kv_transfer_group can be None during interpreter shutdown.
         if ensure_kv_transfer_shutdown is not None:

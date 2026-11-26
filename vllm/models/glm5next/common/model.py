@@ -1363,6 +1363,44 @@ class Glm5NextForCausalLM(
         # self.model, built by the model state once the weights are loaded.
         self.specialized_decode_config = specialized_decode_config(vllm_config)
         self.specialized_decode: SpecializedDecode | None = None
+        self.set_moe_parameters()
+
+    def set_moe_parameters(self) -> None:
+        self.moe_mlp_layers = [
+            layer.mlp
+            for layer in self.model.layers
+            if isinstance(layer, Glm5NextDecoderLayer)
+            and isinstance(layer.mlp, Glm5NextMoE)
+        ]
+        self.moe_layers = [moe.experts for moe in self.moe_mlp_layers]
+        self.num_moe_layers = len(self.moe_layers)
+        if not self.num_moe_layers:
+            return
+        example_moe = self.moe_mlp_layers[0]
+        self.num_expert_groups = getattr(self.config, "n_group", None) or 1
+        self.num_logical_experts = example_moe.n_logical_experts
+        self.num_physical_experts = example_moe.n_physical_experts
+        self.num_local_physical_experts = example_moe.n_local_physical_experts
+        self.num_routed_experts = example_moe.n_routed_experts
+        self.num_shared_experts = example_moe.n_shared_experts
+        self.num_redundant_experts = example_moe.n_redundant_experts
+
+    def update_physical_experts_metadata(
+        self,
+        num_physical_experts: int,
+        num_local_physical_experts: int,
+    ) -> None:
+        if not self.num_moe_layers:
+            return
+        assert self.num_local_physical_experts == num_local_physical_experts
+        self.num_physical_experts = num_physical_experts
+        self.num_local_physical_experts = num_local_physical_experts
+        self.num_redundant_experts = num_physical_experts - self.num_logical_experts
+        for moe in self.moe_mlp_layers:
+            moe.n_local_physical_experts = num_local_physical_experts
+            moe.n_physical_experts = num_physical_experts
+            moe.n_redundant_experts = self.num_redundant_experts
+            moe.experts.update_expert_map()
 
     def build_specialized_decode(self) -> None:
         from ..nvidia.specialized_decode.runtime.decode import SpecializedDecode
@@ -1600,39 +1638,34 @@ class Glm5NextForConditionalGeneration(
         )
 
     def set_moe_parameters(self) -> None:
-        self.moe_mlp_layers = [
-            layer.mlp
-            for layer in self.language_model.model.layers
-            if isinstance(layer, Glm5NextDecoderLayer)
-            and isinstance(layer.mlp, Glm5NextMoE)
-        ]
-        self.moe_layers = [moe.experts for moe in self.moe_mlp_layers]
-        self.num_moe_layers = len(self.moe_layers)
+        self.language_model.set_moe_parameters()
+        self.moe_mlp_layers = self.language_model.moe_mlp_layers
+        self.moe_layers = self.language_model.moe_layers
+        self.num_moe_layers = self.language_model.num_moe_layers
         if not self.num_moe_layers:
             return
-        example_moe = self.moe_mlp_layers[0]
-        self.num_expert_groups = self.config.text_config.n_group
-        self.num_logical_experts = example_moe.n_logical_experts
-        self.num_physical_experts = example_moe.n_physical_experts
-        self.num_local_physical_experts = example_moe.n_local_physical_experts
-        self.num_routed_experts = example_moe.n_routed_experts
-        self.num_shared_experts = example_moe.n_shared_experts
-        self.num_redundant_experts = example_moe.n_redundant_experts
+        self.num_expert_groups = self.language_model.num_expert_groups
+        self.num_logical_experts = self.language_model.num_logical_experts
+        self.num_physical_experts = self.language_model.num_physical_experts
+        self.num_local_physical_experts = self.language_model.num_local_physical_experts
+        self.num_routed_experts = self.language_model.num_routed_experts
+        self.num_shared_experts = self.language_model.num_shared_experts
+        self.num_redundant_experts = self.language_model.num_redundant_experts
 
     def update_physical_experts_metadata(
         self,
         num_physical_experts: int,
         num_local_physical_experts: int,
     ) -> None:
+        self.language_model.update_physical_experts_metadata(
+            num_physical_experts,
+            num_local_physical_experts,
+        )
         if not self.num_moe_layers:
             return
-        assert self.num_local_physical_experts == num_local_physical_experts
-        self.num_physical_experts = num_physical_experts
-        self.num_redundant_experts = num_physical_experts - self.num_logical_experts
-        for moe in self.moe_mlp_layers:
-            moe.n_physical_experts = num_physical_experts
-            moe.n_redundant_experts = self.num_redundant_experts
-            moe.experts.update_expert_map()
+        self.num_physical_experts = self.language_model.num_physical_experts
+        self.num_local_physical_experts = self.language_model.num_local_physical_experts
+        self.num_redundant_experts = self.language_model.num_redundant_experts
 
     def process_weights_after_loading(self) -> None:
         # The loader calls only the outermost model's hook.

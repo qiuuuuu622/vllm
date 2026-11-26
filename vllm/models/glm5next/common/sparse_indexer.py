@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Shared helpers for the glm5next sparse attention indexer (kpool) layers."""
 
+from typing import Any
+
 import torch
 
 from vllm.model_executor.warmup.jit_warmup_triton_helper import (
@@ -321,6 +323,51 @@ def _fill_short_decode_causal_indices(
         topk_indices_buffer[:num_decode_tokens], positions[:num_decode_tokens]
     )
     return True
+
+
+def _is_short_prefill(
+    prefill_metadata: Any,
+    max_seq_len: int,
+    positions: torch.Tensor | None,
+    num_decode_tokens: int,
+    num_tokens: int,
+    topk_tokens: int,
+) -> bool:
+    """Check whether prefill rows fit within topk_tokens using host metadata."""
+    if num_tokens - num_decode_tokens <= 0 or positions is None:
+        return False
+    max_prefill_seq_len = getattr(prefill_metadata, "max_prefill_seq_len", -1)
+    if max_prefill_seq_len >= 0:
+        return max_prefill_seq_len <= topk_tokens
+    if 0 <= max_seq_len <= topk_tokens:
+        return True
+    return int(positions[num_decode_tokens:num_tokens].max().item()) + 1 <= topk_tokens
+
+
+def _resolve_kpool_decode_layout(
+    decode_metadata: Any,
+    num_requests: int,
+    num_decode_tokens: int,
+) -> tuple[bool, torch.Tensor, int]:
+    """Resolve kpool decode grouping layout without unnecessary device syncs."""
+    per_req_lens = getattr(decode_metadata, "per_req_decode_lens", None)
+    write_max_decode_len = getattr(decode_metadata, "write_max_decode_len", 0)
+    if per_req_lens is not None:
+        use_uniform = (
+            bool(getattr(decode_metadata, "decode_is_uniform", False))
+            and num_decode_tokens == num_requests * write_max_decode_len
+        )
+        return use_uniform, per_req_lens, write_max_decode_len
+
+    use_uniform = not bool(getattr(decode_metadata, "requires_padding", False))
+    group_lens = decode_metadata.decode_lens
+    if use_uniform:
+        lmax = num_decode_tokens // num_requests if num_requests > 0 else 0
+    elif write_max_decode_len > 0:
+        lmax = write_max_decode_len
+    else:
+        lmax = int(group_lens.max().item())
+    return use_uniform, group_lens, lmax
 
 
 def _gather_workspace_shapes(

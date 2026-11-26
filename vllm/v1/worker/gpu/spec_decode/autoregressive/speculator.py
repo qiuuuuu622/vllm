@@ -209,6 +209,9 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         )
 
         self.on_multi_step_decode_begin(num_reqs)
+        # Update unpadded token count before CUDA graph replay so every draft
+        # decode step records only real request rows into EPLB load counters.
+        self._prepare_eplb_forward(num_reqs)
         multi_step_decode_fn = (
             self._run_fused_multi_step_decode
             if self.supports_decode_metadata_update

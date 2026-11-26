@@ -268,8 +268,6 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
         )
 
     def set_moe_parameters(self):
-        self.num_moe_layers = self.config.num_nextn_predict_layers
-        self.num_expert_groups = self.config.n_group
         self.moe_layers = []
         self.moe_mlp_layers = []
         example_moe = None
@@ -279,6 +277,8 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
                 example_moe = mlp
                 self.moe_mlp_layers.append(mlp)
                 self.moe_layers.append(mlp.experts)
+        self.num_moe_layers = len(self.moe_layers)
+        self.num_expert_groups = getattr(self.config, "n_group", None) or 1
         self.extract_moe_parameters(example_moe)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
