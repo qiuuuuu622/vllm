@@ -1307,6 +1307,22 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         return loaded_params
 
 
+_GLM53_PACKED_MODULES_MAPPING: dict[str, list[str]] = {
+    "gate_up_proj": ["gate_proj", "up_proj"],
+    "in_proj_qkvbfg_a": [
+        "q_proj",
+        "k_proj",
+        "v_proj",
+        "b_proj",
+        "f_a_proj",
+        "g_a_proj",
+    ],
+    "fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa"],
+    "wk_weights_proj": ["wk", "weights_proj"],
+    "qkv": ["qkv"],
+}
+
+
 class Glm5NextForCausalLM(
     nn.Module,
     HasInnerState,
@@ -1316,6 +1332,8 @@ class Glm5NextForCausalLM(
     SupportsEagle3,
     SupportsReplaySSM,
 ):
+    packed_modules_mapping = _GLM53_PACKED_MODULES_MAPPING
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         self.model_config = vllm_config.model_config
@@ -1466,21 +1484,8 @@ class Glm5NextForConditionalGeneration(
     is_hybrid: ClassVar[Literal[True]] = True
     supports_mm_device_do_normalize = False
 
-    # Fused projections for LoRA
-    packed_modules_mapping = {
-        "gate_up_proj": ["gate_proj", "up_proj"],
-        "in_proj_qkvbfg_a": [
-            "q_proj",
-            "k_proj",
-            "v_proj",
-            "b_proj",
-            "f_a_proj",
-            "g_a_proj",
-        ],
-        "fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa"],
-        "wk_weights_proj": ["wk", "weights_proj"],
-        "qkv": ["qkv"],
-    }
+    # Fused projections for LoRA and quantization target matching
+    packed_modules_mapping = _GLM53_PACKED_MODULES_MAPPING
 
     embedding_modules = {"lm_head": "output_embeddings"}
 

@@ -34,6 +34,9 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.mla import MLAModules, MultiHeadLatentAttentionWrapper
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.model_executor.layers.quantization.dequant_linear import bf16_linear
+from vllm.model_executor.layers.quantization.online.base import (
+    OnlineQuantizationConfig,
+)
 from vllm.model_executor.layers.quantization.online.fp8 import OnlineLinearBase
 from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding, get_rope
 from vllm.model_executor.layers.sparse_attn_indexer import (
@@ -325,13 +328,28 @@ class Indexer(nn.Module):
         )
         register_low_batch_shape(hidden_size, self.head_dim, torch.bfloat16)
 
-        # no tensor parallel, just replicated
+        # No tensor parallel, replicated. Forward online quantization targets
+        # when the MLA layer suppresses the checkpoint quant_config (FP8/Quark).
+        wq_b_prefix = f"{prefix}.wq_b"
+        wq_b_quant_config = quant_config
+        if wq_b_quant_config is None and vllm_config.quant_config is not None:
+            online_cfg = (
+                vllm_config.quant_config
+                if isinstance(vllm_config.quant_config, OnlineQuantizationConfig)
+                else vllm_config.quant_config.online_quantization_config
+            )
+            if (
+                online_cfg is not None
+                and online_cfg.resolve_quant_method_cls(ReplicatedLinear, wq_b_prefix)
+                is not None
+            ):
+                wq_b_quant_config = vllm_config.quant_config
         self.wq_b = ReplicatedLinear(
             self.q_lora_rank,
             self.head_dim * self.n_head,
             bias=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.wq_b",
+            quant_config=wq_b_quant_config,
+            prefix=wq_b_prefix,
         )
         # wk + weights_proj run as one BF16 GEMM (wk_weights_proj); unlike the
         # rest of the indexer, wk may be block-FP8 in the checkpoint
