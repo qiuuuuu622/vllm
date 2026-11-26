@@ -94,8 +94,9 @@ class WorkerGCController:
 
     def restore(self) -> None:
         """Unfreeze the heap and restore the pre-activation GC enabled state."""
+        if not self._active:
+            return
         gc.unfreeze()
-        if self._active:
-            self._active = False
-            if self._gc_was_enabled:
-                gc.enable()
+        self._active = False
+        if self._gc_was_enabled:
+            gc.enable()

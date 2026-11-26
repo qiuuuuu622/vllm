@@ -34,6 +34,13 @@ def test_gc_controller_default_disabled():
     assert controller.total_collections == 0
 
 
+def test_inactive_restore_preserves_host_freeze():
+    gc.freeze()
+    controller = WorkerGCController()
+    controller.restore()
+    assert gc.get_freeze_count() > 0
+
+
 def test_gc_controller_freeze_only_disables_automatic_gc(monkeypatch):
     collect_calls: list[tuple] = []
     orig_collect = gc.collect
