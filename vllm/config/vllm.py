@@ -815,19 +815,16 @@ class VllmConfig:
             or num_new_sampled_tokens <= 0
         ):
             return {decode_query_len: max_num_seqs}
-        from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
-
-        dense_schedule = build_dynamic_sd_schedule_lookup(
-            speculative_config.num_speculative_tokens_per_batch_size,
-            vllm_max_batch_size=max_num_seqs,
-            vllm_num_speculative_tokens=self.num_speculative_tokens,
+        from vllm.v1.spec_decode.dynamic.utils import (
+            get_dynamic_sd_cudagraph_query_lens,
         )
-        # By ascending batch size, so each query length keeps its widest batch.
-        return {
-            k + num_new_sampled_tokens: batch_size
-            for batch_size, k in enumerate(dense_schedule)
-            if batch_size > 0
-        }
+
+        return get_dynamic_sd_cudagraph_query_lens(
+            speculative_config,
+            max_batch_size=max_num_seqs,
+            max_k=self.num_speculative_tokens,
+            num_new_sampled_tokens=num_new_sampled_tokens,
+        )
 
     def get_draft_decode_cudagraph_request_sizes(self) -> list[int]:
         """Request counts of the FULL graphs of one-token draft decodes (see
@@ -1230,7 +1227,10 @@ class VllmConfig:
         speculative_config = self.speculative_config
         if (
             speculative_config is None
-            or not speculative_config.uses_dynamic_speculative_decoding()
+            or (
+                not speculative_config.uses_dynamic_speculative_decoding()
+                and speculative_config.draft_confidence_threshold is None
+            )
             or self.parallel_config.data_parallel_size <= 1
             # Non-MoE DP ranks run as independent engines with no DP
             # collectives, so each rank can pick its own K.
@@ -1242,11 +1242,13 @@ class VllmConfig:
             "Dynamic speculative decoding is not supported with data "
             "parallelism for MoE models because data-parallel ranks can select "
             "different speculative-token counts, causing DP divergence and "
-            "deadlocks. Disabling num_speculative_tokens_per_batch_size and "
-            "falling back to static num_speculative_tokens=%d.",
+            "deadlocks. Disabling dynamic draft depth and confidence-based early "
+            "exit; using static num_speculative_tokens=%d.",
             speculative_config.num_speculative_tokens,
         )
         speculative_config.num_speculative_tokens_per_batch_size = None
+        speculative_config.dynamic_speculative_tokens = False
+        speculative_config.draft_confidence_threshold = None
 
     def _normalize_piecewise_cudagraph_mode(
         self, *, breakable_cudagraph_enabled: bool

@@ -8,6 +8,7 @@ import torch
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import init_logger
+from vllm.v1.spec_decode.dynamic.early_exit import should_early_exit_draft_step
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
@@ -32,6 +33,10 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         )
         self.prefill_cudagraph_manager: SpeculatorCudaGraphManager | None = None
         self.decode_cudagraph_manager: SpeculatorCudaGraphManager | None = None
+        if self.draft_confidence_threshold is not None:
+            self.step_draft_confidence = torch.ones(
+                self.max_num_reqs, dtype=torch.float32, device=device
+            )
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         # Subclasses create prefill_cudagraph_manager before calling this.
@@ -97,10 +102,35 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         return None
 
     def _configure_decode_metadata_update(self) -> None:
-        if self.num_speculative_steps == 1:
+        if (
+            self.num_speculative_steps == 1
+            or self.draft_confidence_threshold is not None
+        ):
             self.supports_decode_metadata_update = False
             return
         super()._configure_decode_metadata_update()
+
+    def _should_early_exit(
+        self,
+        num_reqs: int,
+        completed_steps: int,
+        *,
+        dummy_run: bool = False,
+        is_profile: bool = False,
+    ) -> bool:
+        if (
+            self.draft_confidence_threshold is None
+            or self.step_draft_confidence is None
+            or dummy_run
+            or is_profile
+        ):
+            return False
+        return should_early_exit_draft_step(
+            self.step_draft_confidence[:num_reqs],
+            self.draft_confidence_threshold,
+            completed_steps=completed_steps,
+            min_steps=self.min_speculative_steps,
+        )
 
     def on_prefill_begin(self, num_reqs: int) -> None: ...
 
@@ -174,6 +204,7 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         seq_lens_cpu_upper_bound: torch.Tensor,
         is_profile: bool,
         num_speculative_steps: int,
+        allow_early_exit: bool = True,
     ) -> None:
         decode_batch_sync, num_batch_tokens = None, num_reqs
         if dp_sync_state is not None:
@@ -212,19 +243,26 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         # Update unpadded token count before CUDA graph replay so every draft
         # decode step records only real request rows into EPLB load counters.
         self._prepare_eplb_forward(num_reqs)
-        multi_step_decode_fn = (
-            self._run_fused_multi_step_decode
-            if self.supports_decode_metadata_update
-            else self._multi_step_decode
-        )
-        multi_step_decode_fn(
-            num_reqs,
-            skip_attn,
-            decode_batch_desc,
-            num_tokens_across_dp,
-            seq_lens_cpu_upper_bound,
-            num_speculative_steps,
-        )
+        if self.supports_decode_metadata_update:
+            self._run_fused_multi_step_decode(
+                num_reqs,
+                skip_attn,
+                decode_batch_desc,
+                num_tokens_across_dp,
+                seq_lens_cpu_upper_bound,
+                num_speculative_steps,
+            )
+            self.last_num_proposed_tokens = num_speculative_steps
+        else:
+            self._multi_step_decode(
+                num_reqs,
+                skip_attn,
+                decode_batch_desc,
+                num_tokens_across_dp,
+                seq_lens_cpu_upper_bound,
+                num_speculative_steps,
+                allow_early_exit=allow_early_exit and not is_profile,
+            )
         self.on_multi_step_decode_end(num_reqs)
 
     def _multi_step_decode(
@@ -235,6 +273,7 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         num_tokens_across_dp: torch.Tensor | None,
         seq_lens_cpu_upper_bound: torch.Tensor,
         num_speculative_steps: int,
+        allow_early_exit: bool = True,
     ) -> None:
         positions = self.input_buffers.positions[:num_reqs]
         query_start_loc = self.input_buffers.query_start_loc[: num_reqs + 1]
@@ -242,6 +281,7 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
 
         attn_metadata = None
         slot_mappings_by_layer = None
+        completed_steps = 1
         for step in range(1, num_speculative_steps):
             if not skip_attn and (self.advance_draft_positions or step == 1):
                 slot_mappings = self.block_tables.compute_slot_mappings(
@@ -275,6 +315,17 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
                     batch_desc.cg_mode,
                     num_speculative_steps,
                 )
+            completed_steps = step + 1
+            if (
+                allow_early_exit
+                and completed_steps < num_speculative_steps
+                and self._should_early_exit(num_reqs, completed_steps)
+            ):
+                self.draft_tokens[
+                    :num_reqs, completed_steps:num_speculative_steps
+                ].fill_(-1)
+                break
+        self.last_num_proposed_tokens = completed_steps
 
     def _run_fused_multi_step_decode(
         self,

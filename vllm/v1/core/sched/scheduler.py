@@ -95,6 +95,7 @@ from vllm.v1.metrics.stats import (
 )
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
+from vllm.v1.spec_decode.dynamic.controller import DynamicSpeculationController
 from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
 from vllm.v1.structured_output import StructuredOutputManager
@@ -376,15 +377,22 @@ class Scheduler(SchedulerInterface):
         # lookahead slots.
         self.can_skip_drafts = self.num_lookahead_tokens > 0
         self.dynamic_sd_lookup: list[int] | None = None
-        if (
-            speculative_config is not None
-            and speculative_config.num_speculative_tokens_per_batch_size
-        ):
-            self.dynamic_sd_lookup = build_dynamic_sd_schedule_lookup(
-                speculative_config.num_speculative_tokens_per_batch_size,
-                vllm_max_batch_size=self.scheduler_config.max_num_seqs,
-                vllm_num_speculative_tokens=self.num_spec_tokens,
-            )
+        self.dynamic_spec_controller: DynamicSpeculationController | None = None
+        if speculative_config is not None and self.num_spec_tokens > 0:
+            if getattr(speculative_config, "dynamic_speculative_tokens", False) is True:
+                self.dynamic_spec_controller = (
+                    DynamicSpeculationController.from_speculative_config(
+                        speculative_config,
+                        max_batch_size=self.scheduler_config.max_num_seqs,
+                        max_k=self.num_spec_tokens,
+                    )
+                )
+            elif speculative_config.num_speculative_tokens_per_batch_size:
+                self.dynamic_sd_lookup = build_dynamic_sd_schedule_lookup(
+                    speculative_config.num_speculative_tokens_per_batch_size,
+                    vllm_max_batch_size=self.scheduler_config.max_num_seqs,
+                    vllm_num_speculative_tokens=self.num_spec_tokens,
+                )
 
         self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
 
@@ -1512,7 +1520,11 @@ class Scheduler(SchedulerInterface):
                     # preserve full cudagraph for this step.
                     # Not for diffusion where draft tokens can't be padded.
                     if (
-                        (self.num_spec_tokens > 0 and self.dynamic_sd_lookup is None)
+                        (
+                            self.num_spec_tokens > 0
+                            and self.dynamic_sd_lookup is None
+                            and self.dynamic_spec_controller is None
+                        )
                         and self.num_sampled_tokens_per_step > 0
                         and num_new_tokens == 1
                         and not prefill_scheduled
@@ -1929,10 +1941,17 @@ class Scheduler(SchedulerInterface):
 
         # Dynamic speculative decoding: compute optimal K
         num_spec_tokens_to_schedule = self.num_spec_tokens
-        if self.dynamic_sd_lookup is not None and len(num_scheduled_tokens) > 0:
-            num_spec_tokens_to_schedule = self.dynamic_sd_lookup[
-                len(num_scheduled_tokens)
-            ]
+        if len(num_scheduled_tokens) > 0:
+            if self.dynamic_spec_controller is not None:
+                num_spec_tokens_to_schedule = (
+                    self.dynamic_spec_controller.select_num_spec_tokens(
+                        len(num_scheduled_tokens)
+                    )
+                )
+            elif self.dynamic_sd_lookup is not None:
+                num_spec_tokens_to_schedule = self.dynamic_sd_lookup[
+                    len(num_scheduled_tokens)
+                ]
 
         scheduler_output = SchedulerOutput(
             scheduled_new_reqs=new_reqs_data,
@@ -2577,6 +2596,8 @@ class Scheduler(SchedulerInterface):
         # Updates dropped on arrival precede outputs of any later update.
         self._emit_dropped_streaming_updates(outputs)
         spec_decoding_stats: SpecDecodingStats | None = None
+        step_accepted_spec_tokens = 0
+        step_verified_spec_tokens = 0
 
         failed_kv_load_req_ids: set[str] = set()
         if kv_connector_output and kv_connector_output.failed_recving:
@@ -2672,6 +2693,9 @@ class Scheduler(SchedulerInterface):
                         request.num_computed_tokens -= num_rejected
                     if request.num_output_placeholders > 0:
                         request.num_output_placeholders -= num_rejected
+                    if num_verified > 0:
+                        step_accepted_spec_tokens += min(num_accepted, num_verified)
+                        step_verified_spec_tokens += num_verified
 
                 spec_decoding_stats = self.make_spec_decoding_stats(
                     spec_decoding_stats,
@@ -2860,6 +2884,12 @@ class Scheduler(SchedulerInterface):
                 # Invariant: EngineCore returns no partial prefill outputs.
                 assert not prompt_logprobs_tensors
                 assert prompt_token_id_logprobs is None
+
+        if self.dynamic_spec_controller is not None and step_verified_spec_tokens > 0:
+            self.dynamic_spec_controller.observe_acceptance(
+                num_accepted=step_accepted_spec_tokens,
+                num_drafted=step_verified_spec_tokens,
+            )
 
         # Remove stopped requests from their queues, then enqueue the ones
         # that continue, so each ends up in exactly one queue.
