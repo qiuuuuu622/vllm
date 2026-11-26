@@ -131,6 +131,8 @@ def _build_worker_with_dict_store(vllm_config, kv_cache_config, store):
         sc.protocol = "tcp"
         sc.device_name = ""
         sc.device_name_per_gpu = None
+        sc.local_hostname_per_gpu = None
+        sc.preferred_segment_per_gpu = None
         sc.master_server_address = ""
         sc.mode = "embedded"
         sc.enable_offload = False
@@ -397,6 +399,58 @@ def test_hybrid_mamba_values_hold_only_group_states():
     for addr, data in zip(addrs, saved):
         ctypes.memmove(addr, data, len(data))
     assert torch.equal(raw, expected)
+
+
+def test_decoupled_ssm_pool_registers_its_own_block_count():
+    """With decoupled SSM/KV pages the state group indexes its own pool, with
+    fewer blocks than the attention pool: each group's values address the
+    blocks of its own pool."""
+    attn = AttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=16, dtype=torch.float16
+    )
+    mamba = mamba_layer(
+        block_size=16,
+        shapes=((4, 8),),
+        dtypes=(torch.float32,),
+        enable_prefix_caching=True,
+    )
+    page, state_page = attn.page_size_bytes, mamba.spec.page_size_bytes
+    num_blocks, ssm_num_blocks = 4, 2
+    cfg = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=num_blocks * page,
+                layers=["A0"],
+                layer_stride=num_blocks * page,
+                block_stride=page,
+            ),
+            KVCacheTensor(
+                size=ssm_num_blocks * state_page,
+                layers=["M0"],
+                layer_stride=ssm_num_blocks * state_page,
+                block_stride=state_page,
+                ssm_state_pool=True,
+            ),
+        ],
+        kv_cache_groups=[
+            make_kv_cache_group(["A0"], attn),
+            make_kv_cache_group(["M0"], mamba, ssm_state_pool=True),
+        ],
+        ssm_num_blocks=ssm_num_blocks,
+    )
+    worker = _build_worker_with_dict_store(
+        _minimal_vllm_config(cache_block_size=16), cfg, _DictStore()
+    )
+    kv_caches = allocate_kv_cache(cfg, torch.device("cpu"), KVCacheLayout.LBNHC)
+    _register_with_fake_threads(worker, kv_caches)
+
+    attn_layout, mamba_layout = (db.store_layout for db in worker.token_dbs)
+    assert attn_layout.kv_caches_base_addr == [kv_caches["A0"].data_ptr()]
+    assert attn_layout.block_stride == [page]
+    assert mamba_layout.kv_caches_base_addr == [kv_caches["M0"].data_ptr()]
+    assert mamba_layout.block_stride == [state_page]
+    assert mamba_layout.block_len == [state_page]
 
 
 _ATTN = AttentionSpec(block_size=16, num_kv_heads=2, head_size=16, dtype=torch.float16)

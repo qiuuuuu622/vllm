@@ -970,12 +970,12 @@ class KVCacheConfig:
     def has_decoupled_ssm_pool(self) -> bool:
         return self.ssm_num_blocks is not None and bool(self.ssm_pool_group_ids)
 
-    def num_blocks_of(self, tensor: KVCacheTensor) -> int:
-        """Number of blocks addressable by the pool backing `tensor`."""
-        if tensor.host_resident:
+    def num_blocks_of(self, item: KVCacheTensor | KVCacheGroup) -> int:
+        """Number of blocks addressable by the pool backing `item`."""
+        if item.host_resident:
             assert self.hisparse_host_num_blocks is not None
             return self.hisparse_host_num_blocks
-        if tensor.ssm_state_pool:
+        if item.ssm_state_pool:
             assert self.ssm_num_blocks is not None
             return self.ssm_num_blocks
         return self.num_blocks
