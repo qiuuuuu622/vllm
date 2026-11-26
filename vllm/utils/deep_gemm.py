@@ -40,10 +40,10 @@ _DEEPGEMM_BLACKWELL_EXCLUDED_MODEL_TYPES: dict[str, tuple[int, ...]] = {
 }
 
 
-def get_paged_mqa_page_sizes() -> tuple[int, ...]:
-    """KV page sizes (in cache entries) the paged-MQA logits kernels take (only
-    64 on SM120); larger storage blocks are split into one of these."""
-    return (64,) if current_platform.is_device_capability_family(120) else (32, 64)
+def supports_paged_mqa_block_size(arch_major: int, block_kv: int) -> bool:
+    """Query the loaded native library; older builds omit the capability."""
+    probe = getattr(_import_deep_gemm(), "supports_paged_mqa_block_size", None)
+    return probe is not None and probe(arch_major, block_kv)
 
 
 def should_auto_disable_deep_gemm(model_type: str | None) -> bool:

@@ -46,6 +46,12 @@ and 288-byte NVFP4 compressed rows. Use a FlashInfer build with
 `fp8_dsv41_inline_fp4_ca` support. Set the same format on prefill and decode
 workers and give each format its own Mooncake cache prefix (or use `auto`).
 
+On GLM-5.3-Flash with an SM12x GPU and DCP=1, the FP8 DeepGEMM indexer can
+use 32 pooled rows per kernel page when an explicit cache block size requires
+it and the loaded DeepGEMM build advertises that page size. With
+`index_kpool=4`, 32 and 64 rows address 128 and 256 input tokens respectively.
+Automatic block-size selection retains the 64-row geometry on SM12x.
+
 ### Skipping Specific Layers from KV-Cache Quantization
 
 Some attention layer types (e.g. sliding-window) are more sensitive to KV-cache quantization. The `--kv-cache-dtype-skip-layers` flag leaves the specified layers at the model's native dtype while keeping the rest of the layers under the chosen quantized dtype. The flag accepts either layer indices or layer-type names:

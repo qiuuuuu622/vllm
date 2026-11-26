@@ -158,6 +158,12 @@ steps:
   - vllm/v1/attention/ops/dcp.py
   - vllm/v1/attention/ops/packed_mla_cache.py
   - vllm/triton_utils/hadamard.py
+  - vllm/utils/deep_gemm.py
+  - vllm/models/glm5next/common/attention.py
+  - vllm/models/glm5next/nvidia/ops/kpool_compress.py
+  - vllm/v1/attention/backends/mla/indexer.py
+  - tests/models/glm5next/test_sm120_dsa_indexer.py
+  - tests/v1/attention/test_kpool_indexer_block_sizes.py
   - tests/v1/attention/test_flashinfer_sparse_mla_sm120_api.py
   - tests/v1/attention/test_packed_mla_cache.py
   commands:
@@ -165,3 +171,5 @@ steps:
     pytest -v -s
     v1/attention/test_flashinfer_sparse_mla_sm120_api.py
     v1/attention/test_packed_mla_cache.py
+    v1/attention/test_kpool_indexer_block_sizes.py
+    models/glm5next/test_sm120_dsa_indexer.py::test_deepgemm_fp8_kpool_pages_read_written_keys

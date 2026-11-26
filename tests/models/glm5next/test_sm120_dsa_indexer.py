@@ -16,6 +16,62 @@ from vllm.models.glm5next.nvidia.sparse_indexer import (
     _decode_topk_tp_split,
     sparse_attn_indexer_kpool,
 )
+from vllm.platforms import current_platform
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(120), reason="SM120 DeepGEMM"
+)
+def test_deepgemm_fp8_kpool_pages_read_written_keys():
+    from vllm.models.glm5next.common.sparse_indexer import kv_cache_as_quant_view
+    from vllm.models.glm5next.nvidia.ops.kpool_compress import (
+        kpool_compress_and_write_cache,
+    )
+    from vllm.utils.deep_gemm import (
+        fp8_fp4_paged_mqa_logits,
+        get_paged_mqa_logits_metadata,
+    )
+
+    # A pool repeated with its neighbor gives ties at the selection boundary.
+    pos = torch.arange(65, device="cuda")
+    keys = torch.zeros(65, 4, 128, device="cuda", dtype=torch.bfloat16)
+    keys[:, :, 0] = (pos // 2 + 1)[:, None]
+    scores, ape = torch.zeros_like(keys), torch.zeros(4, 128, device="cuda")
+    q = torch.ones(1, 3, 32, 128, device="cuda").to(torch.float8_e4m3fn)
+    weights = torch.zeros(3, 32, device="cuda")
+    weights[:, 0] = 1
+    lens = torch.tensor([[63, 64, 65]], dtype=torch.int32, device="cuda")
+    sms = torch.cuda.get_device_properties(q.device).multi_processor_count
+    for page in (32, 64):
+        blocks = 128 // page
+        table = torch.arange(blocks, 0, -1, device="cuda", dtype=torch.int32).view(
+            1, -1
+        )
+        cache = torch.zeros(blocks + 1, 2, page, 132, device="cuda", dtype=torch.uint8)[
+            :, 0
+        ]
+        slots = table[0, pos // page].long() * page + pos % page
+        k, scale = kpool_compress_and_write_cache(
+            cache, keys, scores, ape, slots, 4, return_compressed=True
+        )
+        meta = get_paged_mqa_logits_metadata(lens, page, sms)
+        logits = fp8_fp4_paged_mqa_logits(
+            (q, None),
+            kv_cache_as_quant_view(cache, 128, False),
+            weights,
+            lens,
+            table,
+            meta,
+            max_model_len=128,
+        )
+        ref = k.float().sum(dim=-1) * scale
+        for row, length in enumerate((63, 64, 65)):
+            valid = logits[row, :length]
+            torch.testing.assert_close(valid, ref[:length], rtol=0, atol=0)
+            ids = valid.topk(4).indices
+            torch.testing.assert_close(
+                ref[ids], ref[:length].topk(4).values, rtol=0, atol=0
+            )
 
 
 def _compute_segment_bounds_reference(

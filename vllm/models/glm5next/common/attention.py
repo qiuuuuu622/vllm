@@ -12,6 +12,7 @@ from transformers import Glm5NextTextConfig
 from vllm.config import (
     CacheConfig,
     VllmConfig,
+    get_current_vllm_config,
 )
 from vllm.distributed import (
     get_tensor_model_parallel_world_size,
@@ -131,8 +132,7 @@ class Glm5NextIndexerCache(DeepseekV32IndexerCache):
     The indexer shares one block with the co-located MLA (a single
     `MLAAttentionSpec` / block_table), so `block_size` is the model-wide
     `cache_config.block_size`. DeepGEMM's paged-MQA kernel takes 32- or
-    64-state pages (only 64 on SM120), which `Glm5NextIndexerBackend`
-    declares as its kernel block sizes.
+    64-state pages. The indexer backend declares the sizes its reader supports.
     """
 
     def __init__(
@@ -149,6 +149,7 @@ class Glm5NextIndexerCache(DeepseekV32IndexerCache):
         )
         assert index_kpool > 1, "Glm5NextIndexerCache expects index_kpool > 1"
         self._index_kpool = index_kpool
+        self._backend = Glm5NextIndexerBackend.for_config(get_current_vllm_config())
 
     def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
         from dataclasses import replace
@@ -163,7 +164,7 @@ class Glm5NextIndexerCache(DeepseekV32IndexerCache):
         )
 
     def get_attn_backend(self):
-        return Glm5NextIndexerBackend
+        return self._backend
 
 
 class Glm5NextTailCache(DeepseekV32IndexerCache):
