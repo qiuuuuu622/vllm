@@ -9,6 +9,7 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import Glm5NextTextConfig
 
+import vllm.envs as envs
 from vllm.config import (
     CacheConfig,
     VllmConfig,
@@ -417,6 +418,19 @@ class Indexer(nn.Module):
             use_fp4_cache=self.use_fp4_cache,
             tail_cache=self.tail_cache,
         )
+        parallel_config = vllm_config.parallel_config
+        if (
+            envs.VLLM_SPARSE_INDEXER_TP_SPLIT
+            and parallel_config.tensor_parallel_size > 1
+            and parallel_config.decode_context_parallel_size == 1
+        ):
+            # The TP-split decode all-gathers each rank's int32 pool top-k
+            # rows; declare them so the PCIe IPC all-gather tunes their width.
+            kpool = self.index_kpool
+            self.tp_all_gather_width = (
+                self.topk_tokens // kpool if kpool > 1 else self.topk_tokens
+            )
+            self.tp_all_gather_dtype = torch.int32
         _gather_kpool_prefill_kernel.register_warmup(
             tail_cache=self.tail_cache,
             head_dim=self.head_dim,
