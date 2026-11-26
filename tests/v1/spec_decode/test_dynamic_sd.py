@@ -5,6 +5,7 @@
 import pytest
 
 from tests.v1.core.utils import create_requests, create_scheduler
+from vllm.config import SpeculativeConfig
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 from vllm.v1.structured_output import StructuredOutputManager
@@ -252,3 +253,25 @@ def test_scheduler_passes_max_num_seqs_as_dsd_runtime_batch_limit():
     assert len(scheduler.dynamic_sd_lookup) == 17
     assert len(output.num_scheduled_tokens) == 16
     assert output.num_spec_tokens_to_schedule == 3
+
+
+@pytest.mark.parametrize("with_schedule", [False, True])
+@pytest.mark.parametrize(
+    "model,keep", [("facebook/opt-125m", True), ("ibm-research/PowerMoE-3b", False)]
+)
+def test_dp_confidence_early_exit(model: str, keep: bool, with_schedule: bool):
+    spec = SpeculativeConfig(
+        model="ngram",
+        num_speculative_tokens=3,
+        num_speculative_tokens_per_batch_size=[(1, 16, 3)] if with_schedule else None,
+        draft_confidence_threshold=0.5,
+    )
+    scheduler = create_scheduler(
+        model=model,
+        data_parallel_size=2,
+        skip_tokenizer_init=True,
+        speculative_config=spec,
+    )
+    config = scheduler.vllm_config.speculative_config
+    assert config is not None
+    assert config.draft_confidence_threshold == (0.5 if keep else None)

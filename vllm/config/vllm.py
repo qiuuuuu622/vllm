@@ -1227,7 +1227,10 @@ class VllmConfig:
         speculative_config = self.speculative_config
         if (
             speculative_config is None
-            or not speculative_config.uses_dynamic_speculative_decoding()
+            or (
+                not speculative_config.uses_dynamic_speculative_decoding()
+                and speculative_config.draft_confidence_threshold is None
+            )
             or self.parallel_config.data_parallel_size <= 1
             # Non-MoE DP ranks run as independent engines with no DP
             # collectives, so each rank can pick its own K.
@@ -1239,12 +1242,13 @@ class VllmConfig:
             "Dynamic speculative decoding is not supported with data "
             "parallelism for MoE models because data-parallel ranks can select "
             "different speculative-token counts, causing DP divergence and "
-            "deadlocks. Disabling num_speculative_tokens_per_batch_size and "
-            "falling back to static num_speculative_tokens=%d.",
+            "deadlocks. Disabling dynamic draft depth and confidence-based early "
+            "exit; using static num_speculative_tokens=%d.",
             speculative_config.num_speculative_tokens,
         )
         speculative_config.num_speculative_tokens_per_batch_size = None
         speculative_config.dynamic_speculative_tokens = False
+        speculative_config.draft_confidence_threshold = None
 
     def _normalize_piecewise_cudagraph_mode(
         self, *, breakable_cudagraph_enabled: bool
