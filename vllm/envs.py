@@ -354,6 +354,7 @@ if TYPE_CHECKING:
     VLLM_WORKER_GC_INTERVAL_STEPS: int = 0
     VLLM_DEBUG_WORKSPACE: bool = False
     VLLM_DISABLE_SHARED_EXPERTS_STREAM: bool = False
+    VLLM_MOE_L2_PREFETCH: bool = False
     VLLM_DISABLE_DSV4_MEGAMOE_SHARED_EXPERT_FUSION: bool = False
     VLLM_SKINNY_GEMM_MAX_WEIGHT_BYTES: int = 0
     VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD: int = 256
@@ -2420,6 +2421,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DISABLE_SHARED_EXPERTS_STREAM": lambda: bool(
         int(os.getenv("VLLM_DISABLE_SHARED_EXPERTS_STREAM", "0"))
     ),
+    # During EP all-to-all dispatch and combine, prefetch the leading bytes of
+    # the next MoE GEMM's weights into L2 from a side stream (SM90+).
+    "VLLM_MOE_L2_PREFETCH": lambda: bool(int(os.getenv("VLLM_MOE_L2_PREFETCH", "0"))),
     # Emergency rollback for the DeepSeek-V4 NVIDIA MegaMoE path. By default,
     # DeepGEMM computes replicated FP8 shared experts in the same persistent
     # SM100 kernel as the routed FP4 experts.
