@@ -226,8 +226,9 @@ def run_case(
         dcp_size,
         lookahead,
         sampling_params,
+        kv_config.ssm_num_blocks if kv_config.has_decoupled_ssm_pool else None,
     )
-    zero_kv_blocks(kv_caches, attn_groups, batch, kv_config.num_blocks)
+    zero_kv_blocks(kv_caches, attn_groups, batch)
     profile_prefix = None
     if args.profile_dir:
         from vllm.distributed.parallel_state import get_world_group
@@ -249,7 +250,6 @@ def run_case(
             kv_caches,
             attn_groups,
             batch,
-            kv_config.num_blocks,
             dcp_size,
             lookahead,
         ),

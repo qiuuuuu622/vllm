@@ -2417,9 +2417,22 @@ class MooncakeStoreWorker:
                         )
                     else:
                         self._device_regions[base_addr] = region_len
+            # Each block pool (device, HiSparse host, decoupled SSM state) has
+            # its own block count; a group without local layers falls back to
+            # the tensors of its own pool.
+            pool_tensors: dict[tuple[bool, bool], list[torch.Tensor]] = {}
+            for group in self._kv_cache_groups:
+                pool_tensors.setdefault(
+                    (group.host_resident, group.ssm_state_pool), []
+                ).extend(
+                    cache
+                    for name in group.layer_names
+                    for cache in cache_by_layer.get(name, ())
+                )
             for group_id, (group, db) in enumerate(
                 zip(self._kv_cache_groups, self.token_dbs, strict=True)
             ):
+                num_blocks = self._kv_cache_config.num_blocks_of(group)
                 group_views = [
                     cache_by_layer[name]
                     for name in group.layer_names
@@ -2434,13 +2447,15 @@ class MooncakeStoreWorker:
                     group_tensors = [views[0] for views in group_views]
                 else:
                     group_tensors = [cache for views in group_views for cache in views]
-                group_tensors = group_tensors or cache_tensors
+                group_tensors = group_tensors or pool_tensors.get(
+                    (group.host_resident, group.ssm_state_pool), []
+                )
                 if not isinstance(db.store_layout, RankLocalStoreLayout):
                     group_tensors = [
-                        group_kernel_blocks(cache, self.num_blocks)
+                        group_kernel_blocks(cache, num_blocks)
                         for cache in group_tensors
                     ]
-                db.store_layout.register_kv_caches(group_tensors, self.num_blocks)
+                db.store_layout.register_kv_caches(group_tensors, num_blocks)
 
             (
                 self._handshake_metadata,
@@ -2492,11 +2507,7 @@ class MooncakeStoreWorker:
             for layer_name, value in group_caches:
                 cache = _layer_views(value)[0]
                 is_host_resident = group.host_resident
-                if is_host_resident:
-                    num_blocks = self._kv_cache_config.hisparse_host_num_blocks
-                    assert num_blocks is not None
-                else:
-                    num_blocks = self._kv_cache_config.num_blocks
+                num_blocks = self._kv_cache_config.num_blocks_of(group)
                 cache, block_compact = group_compact_kernel_blocks(cache, num_blocks)
                 cache_storage = cache.untyped_storage()
                 if is_host_resident:

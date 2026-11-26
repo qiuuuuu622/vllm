@@ -602,7 +602,7 @@ def test_bench_packed_kv_blocks():
         np.random.default_rng(0),
     )
     caches = {"cache": kernel_view}
-    zero_kv_blocks(caches, [group], batch, 16)
+    zero_kv_blocks(caches, [group], batch)
     allocated = torch.zeros(storage.shape[0], dtype=torch.bool)
     for begin, end in batch.group_block_ranges[0]:
         allocated[begin:end] = True
@@ -655,8 +655,8 @@ def test_bench_speculative_mamba_blocks():
         MambaAttentionBackendEnum.MAMBA2.get_class(), ["state"], spec, 0
     )
     caches = {"state": [torch.ones(13, *shape) for shape in spec.shapes]}
-    zero_kv_blocks(caches, [group], batch, 13)
-    views = touched_kv_views(caches, [group], batch, 13, 1)
+    zero_kv_blocks(caches, [group], batch)
+    views = touched_kv_views(caches, [group], batch, 1)
     snapshots = [view.clone() for view in views]
     for state in caches["state"]:
         state[1:].fill_(7)
@@ -665,6 +665,33 @@ def test_bench_speculative_mamba_blocks():
     for state in caches["state"]:
         assert torch.equal(state[0], torch.ones_like(state[0]))
         assert torch.count_nonzero(state[1:]) == 0
+
+
+def test_bench_decoupled_ssm_pool():
+    """With decoupled SSM/KV pages, state groups index their own pool."""
+    attn_spec = MLAAttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float32
+    )
+    state_spec = MambaSpec(block_size=16, shapes=((4,),), dtypes=(torch.float32,))
+    groups = [
+        new_kv_cache_group(["cache"], attn_spec),
+        new_kv_cache_group(["state"], state_spec, ssm_state_pool=True),
+    ]
+    case = parse_case("decode=2*1@129")
+    batch = build_batch(
+        case, groups, 32, 1000, np.random.default_rng(0), ssm_num_blocks=3
+    )
+    assert batch.group_block_ranges == [[(1, 10), (10, 19)], [(1, 2), (2, 3)]]
+    assert batch.group_num_blocks == [32, 3]
+    with pytest.raises(ValueError, match="SSM state blocks"):
+        build_batch(case, groups, 32, 1000, np.random.default_rng(0), ssm_num_blocks=2)
+
+    group = AttentionGroup(
+        MambaAttentionBackendEnum.MAMBA2.get_class(), ["state"], state_spec, 1
+    )
+    caches = {"state": [torch.ones(3, 4)]}
+    zero_kv_blocks(caches, [group], batch)
+    assert caches["state"][0].sum(dim=1).tolist() == [4, 0, 0]
 
 
 @pytest.mark.parametrize("capacity", [0, 2])
