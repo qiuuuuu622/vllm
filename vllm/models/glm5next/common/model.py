@@ -790,7 +790,10 @@ class Glm5NextDecoderLayer(nn.Module):
 
         # MLA can gather its narrower input projections; KDA needs full tokens.
         if self.is_sequence_parallel and not self.sequence_parallel_attention:
-            x = sp_all_gather(x)[: positions.shape[0]]
+            if self.layer_kind == "kda":
+                x = self.self_attn.gather_sequence_parallel_input(x, positions.shape[0])
+            else:
+                x = sp_all_gather(x)[: positions.shape[0]]
 
         x = self.self_attn(
             hidden_states=x,

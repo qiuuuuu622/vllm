@@ -12,6 +12,7 @@ from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import divide
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
@@ -49,6 +50,12 @@ from vllm.model_executor.utils import (
     maybe_disable_graph_partition,
     refill_derived,
     set_weight_attrs,
+)
+from vllm.models.common.ops.sequence_parallel import (
+    FP8_ROW_SCALE_BYTES,
+    fp8_token_quant_runs_cuda_kernel,
+    sp_all_gather_input,
+    takes_fp8_token_rows,
 )
 from vllm.models.glm5next.nvidia.ops.kda_prefill_conv import (
     causal_conv1d_planar,
@@ -613,6 +620,14 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             prefix=f"{prefix}.o_proj",
         )
 
+        # Gather the sequence-parallel input as FP8 rows when the input
+        # projection quantizes it with the CUDA kernel (sp_all_gather_input).
+        self.sequence_parallel_fp8_rows = (
+            vllm_config.parallel_config.use_sequence_parallel_moe
+            and self.tp_size > 1
+            and fp8_token_quant_runs_cuda_kernel()
+        )
+
         compilation_config = get_current_vllm_config().compilation_config
         if prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
@@ -900,12 +915,39 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         q, k, v = qkv.split(self.local_projection_size, dim=-1)
         return q, k, v
 
+    @property
+    def tp_all_gather_width(self) -> int | None:
+        """Bytes per row of the sequence-parallel input gather when it carries
+        FP8 rows (`sp_all_gather_input`), for the PCIe IPC all-gather setup."""
+        if self.sequence_parallel_fp8_rows and takes_fp8_token_rows(
+            self.in_proj_qkvbfg_a
+        ):
+            return self.hidden_size + FP8_ROW_SCALE_BYTES
+        return None
+
+    tp_all_gather_dtype = torch.uint8
+
+    def gather_sequence_parallel_input(
+        self, hidden_states: torch.Tensor, num_tokens: int
+    ) -> "torch.Tensor | QuantizedActivation":
+        """All-gather the sequence-parallel shard of the layer input."""
+        return sp_all_gather_input(
+            hidden_states,
+            self.in_proj_qkvbfg_a,
+            num_tokens,
+            self.sequence_parallel_fp8_rows,
+        )
+
     def forward(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: "torch.Tensor | QuantizedActivation",
         positions: torch.Tensor,
     ) -> torch.Tensor:
-        num_tokens = hidden_states.size(0)
+        num_tokens = (
+            hidden_states.orig_shape[0]
+            if isinstance(hidden_states, QuantizedActivation)
+            else hidden_states.size(0)
+        )
         # One merged GEMM for q, k, v, b, f_a, g_a (replaces 6 separate GEMMs).
         projected = self.in_proj_qkvbfg_a(hidden_states)[0]
         qkv, beta_raw, f_a, g_a = projected.split(
@@ -933,8 +975,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
 
         core_attn_out = torch.empty(
             (1, num_tokens, self.local_num_heads, self.head_dim),
-            dtype=hidden_states.dtype,
-            device=hidden_states.device,
+            dtype=projected.dtype,
+            device=projected.device,
         )
         # Call the decorated eager break directly so host-side prefill branches
         # are not captured by PIECEWISE CUDA graphs.
