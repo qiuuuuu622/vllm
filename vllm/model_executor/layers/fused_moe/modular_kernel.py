@@ -22,6 +22,7 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEQuantConfig,
     RoutingMethodType,
 )
+from vllm.model_executor.layers.fused_moe.l2_prefetch import get_l2_prefetcher
 from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
 from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
     RoutedExpertsSink,
@@ -1263,6 +1264,12 @@ class FusedMoEKernelModularImpl:
         self.shared_experts: SharedExperts | None = None
         moe_parallel_config = fused_experts.moe_config.moe_parallel_config
         self.moe_parallel_config = moe_parallel_config
+        # Fill L2 with the next GEMM's weights while the EP all-to-all runs.
+        self.l2_prefetcher = (
+            get_l2_prefetcher()
+            if envs.VLLM_MOE_L2_PREFETCH and prepare_finalize.num_dispatchers() > 1
+            else None
+        )
         self.is_dp_ep = (
             moe_parallel_config is not None
             and moe_parallel_config.dp_size > 1
@@ -1606,6 +1613,9 @@ class FusedMoEKernelModularImpl:
                 self.fused_experts.finalize_weight_and_reduce_impl(),
             )
         else:
+            prefetching = shared_experts is not None and self._l2_prefetch(
+                shared_experts.weights()
+            )
             finalize_ret = self.prepare_finalize.finalize_async(
                 output,
                 fused_out,
@@ -1636,8 +1646,21 @@ class FusedMoEKernelModularImpl:
                     hook()
 
             receiver()
+            if prefetching:
+                self._l2_prefetch_join()
 
         return output
+
+    def _l2_prefetch(self, tensors) -> bool:
+        """Start prefetching `tensors` into L2 on a side stream; DBO keeps its
+        own stream schedule, so it is left alone."""
+        if self.l2_prefetcher is None or dbo_enabled():
+            return False
+        return self.l2_prefetcher.fork(tensors)
+
+    def _l2_prefetch_join(self) -> None:
+        assert self.l2_prefetcher is not None
+        self.l2_prefetcher.join()
 
     def apply(
         self,
@@ -1699,6 +1722,11 @@ class FusedMoEKernelModularImpl:
             apply_router_weight_on_input
             and self.router_weight_application == RouterWeightApplication.PREPARE
         )
+        # The experts read w1 first: fetch its leading bytes during dispatch.
+        quant_config = self.fused_experts.quant_config
+        prefetching = self._l2_prefetch(
+            (w1, quant_config.w1_scale if quant_config is not None else None)
+        )
         a1q, a1q_scale, expert_tokens_meta, topk_ids, topk_weights = self._prepare(
             hidden_states,
             topk_weights,
@@ -1734,6 +1762,8 @@ class FusedMoEKernelModularImpl:
 
         if lora_ctx is not None:
             lora_ctx.original_hidden_states = None
+        if prefetching:
+            self._l2_prefetch_join()
 
         if isinstance(fused_out, UnfinalizedMoEOutput):
             # Nothing below can run on an unfinalized output: finalize is the
