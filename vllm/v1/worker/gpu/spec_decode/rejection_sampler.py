@@ -149,6 +149,18 @@ def gather_draft_sampled(
     return draft_sampled, pos
 
 
+def _draft_allowed(logits: torch.Tensor, draft_sampled: torch.Tensor) -> torch.Tensor:
+    """Whether the draft verified at each logits row keeps a finite logit.
+
+    Row k verifies the draft token of row k + 1. `logits` carry the hard
+    masks (grammar bitmask, banned tokens) but not the sampling filters, so
+    top-k/top-p do not change synthetic acceptance. A request's last row has
+    no draft; its value is unused.
+    """
+    next_draft = torch.roll(draft_sampled, -1).clamp(min=0)
+    return logits.gather(1, next_draft.unsqueeze(1)).squeeze(1) > float("-inf")
+
+
 class RejectionSampler:
     def __init__(
         self,
@@ -273,6 +285,9 @@ class RejectionSampler:
         expanded_local_pos: torch.Tensor,
         seq_lens_upper_bound_np: np.ndarray,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        draft_allowed = None
+        if self.synthetic_conditional_rates is not None:
+            draft_allowed = _draft_allowed(logits, draft_sampled)
         processed_logits = self.sampler.apply_sampling_params(
             logits,
             expanded_idx_mapping,
@@ -296,6 +311,7 @@ class RejectionSampler:
             self.sampler.sampling_states.seeds.gpu,
             self.num_speculative_steps,
             self.synthetic_conditional_rates,
+            synthetic_draft_allowed=draft_allowed,
             use_fp64=self.sampler.use_fp64_gumbel,
             use_block_verification=self.use_block_verification,
             fly_window_size=self.fly_window_size,
