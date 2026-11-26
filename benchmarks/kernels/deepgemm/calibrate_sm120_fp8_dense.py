@@ -10,7 +10,11 @@ import warnings
 import torch
 from benchmark_fp8_block_dense_gemm import native_fp8_operands
 
-from vllm.utils.deep_gemm import fp8_gemm_nt, transform_sf_into_required_layout
+from vllm.utils.deep_gemm import (
+    fp8_gemm_nt,
+    get_sm120_fp8_calibration_policy,
+    transform_sf_into_required_layout,
+)
 
 
 def run(m, n, k, stride, packed, rounds):
@@ -19,6 +23,11 @@ def run(m, n, k, stride, packed, rounds):
     props = torch.cuda.get_device_properties(0)
     if props.major != 12:
         raise ValueError("expected an SM12x GPU")
+    expected = (
+        int(os.getenv("DG_SM120_FP8_SWAP_AB_MAX_M", "16")),
+        int(os.getenv("DG_SM120_FP8_SPLIT_K", "0")),
+    )
+    policy = get_sm120_fp8_calibration_policy(expected)
     torch.manual_seed(42)
     x, w = native_fp8_operands(
         torch.randn(m, k, device="cuda", dtype=torch.bfloat16),
@@ -86,8 +95,11 @@ def run(m, n, k, stride, packed, rounds):
         d_stride=d.stride(),
         scale_dtype=str(w[1].dtype),
         scale_strides=[x[1].stride(), w[1].stride()],
-        requested_swap_max_m=os.getenv("DG_SM120_FP8_SWAP_AB_MAX_M", "16"),
-        requested_split_k=os.getenv("DG_SM120_FP8_SPLIT_K", "0"),
+        requested_swap_max_m=expected[0],
+        requested_split_k=expected[1],
+        native_policy=policy,
+        swap_ab=(m <= policy[0]) if policy is not None else None,
+        forced_split_k=(policy[1] or None) if policy is not None else None,
         temp_peak_bytes=temp_bytes,
         sampled_rel_l2=rel_l2,
         rounds=rounds,
