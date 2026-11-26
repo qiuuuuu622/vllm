@@ -201,6 +201,7 @@ def test_scheduler_falls_back_to_static_k_when_dsd_not_configured():
 def test_dynamic_sd_with_data_parallel(model: str, keeps_schedule: bool):
     scheduler = create_scheduler(
         model=model,
+        skip_tokenizer_init=True,
         max_num_seqs=256,
         max_num_batched_tokens=2560,
         num_speculative_tokens=3,
