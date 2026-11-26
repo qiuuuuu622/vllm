@@ -31,6 +31,8 @@ if TYPE_CHECKING:
 MOONCAKE_DIRECT_DECODE_CONFIG_KEY = "mooncake_direct_decode_load"
 MOONCAKE_DIRECT_DECODE_TOKENS_KEY = "mooncake_direct_decode_tokens"
 MOONCAKE_DIRECT_DECODE_SKIP_BLOCKS_KEY = "mooncake_direct_decode_skip_blocks"
+MOONCAKE_DIRECT_DECODE_REMOTE_COMPLETE_KEY = "mooncake_direct_decode_remote_complete"
+MOONCAKE_DIRECT_DECODE_DESCRIPTOR_KEY = "mooncake_direct_decode_descriptor"
 
 
 @dataclass(slots=True)
@@ -194,14 +196,43 @@ def slice_prefill_blocks_for_nixl(
     return tuple(sliced_groups), effective_tokens, skip_per_transfer_group
 
 
+def parse_optional_positive_int(raw: Any) -> int | None:
+    """Parse a positive integer, tolerating exact whole-number floats from
+    JSON/protobuf Struct round-trips."""
+    if type(raw) is int and raw > 0:
+        return raw
+    if isinstance(raw, float) and math.isfinite(raw) and raw.is_integer() and raw > 0:
+        return int(raw)
+    return None
+
+
 def parse_direct_decode_tokens(kv_transfer_params: dict[str, Any] | None) -> int:
     """Parse positive `mooncake_direct_decode_tokens` from kv_transfer_params."""
     if not kv_transfer_params:
         return 0
-    raw = kv_transfer_params.get(MOONCAKE_DIRECT_DECODE_TOKENS_KEY)
-    if type(raw) is int and raw > 0:
-        return raw
-    return 0
+    return (
+        parse_optional_positive_int(
+            kv_transfer_params.get(MOONCAKE_DIRECT_DECODE_TOKENS_KEY)
+        )
+        or 0
+    )
+
+
+def is_remote_blocks_complete(kv_transfer_params: dict[str, Any] | None) -> bool:
+    """Return True when Prefill retained full remote_block_ids for NIXL fallback."""
+    if not kv_transfer_params:
+        return False
+    return bool(kv_transfer_params.get(MOONCAKE_DIRECT_DECODE_REMOTE_COMPLETE_KEY))
+
+
+def parse_direct_decode_descriptor(
+    kv_transfer_params: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Parse optional Mooncake direct-read layout descriptor from params."""
+    if not kv_transfer_params:
+        return None
+    raw = kv_transfer_params.get(MOONCAKE_DIRECT_DECODE_DESCRIPTOR_KEY)
+    return raw if isinstance(raw, dict) else None
 
 
 def build_decode_skip_blocks(
