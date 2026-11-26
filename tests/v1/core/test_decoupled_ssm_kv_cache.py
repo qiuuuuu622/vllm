@@ -507,7 +507,7 @@ def _build_decoupled_nixl_worker(
 # ---------------------------------------------------------------------------
 
 
-def test_decouple_ssm_kv_pages_env_and_cli_activation(monkeypatch):
+def test_decouple_ssm_kv_pages_env_and_cli_activation(monkeypatch, tmp_path):
     monkeypatch.delenv("VLLM_DECOUPLE_SSM_KV_PAGES", raising=False)
     default_cfg = CacheConfig()
     assert default_cfg.decouple_ssm_kv_pages is False
@@ -524,7 +524,7 @@ def test_decouple_ssm_kv_pages_env_and_cli_activation(monkeypatch):
     parsed = parser.parse_args(
         [
             "--model",
-            "dummy",
+            str(tmp_path),
             "--decouple-ssm-kv-pages",
             "--ssm-state-pool-checkpoint-slots",
             "128",
@@ -867,6 +867,14 @@ def test_decoupled_kv_cache_manager_separate_pools_and_admission():
     hit_blocks, hit_tokens, _ = mgr.get_computed_blocks(sibling)
     assert hit_tokens == 128
     assert len(hit_blocks.blocks[0]) == 2
+
+    # The dirty SSM slot of r1 overlaps the numeric ID of an unrelated MLA page.
+    ssm_slot = mgr.coordinator.single_type_managers[1].req_to_blocks["r1"][-1]
+    other_mla = mgr.block_pool.blocks[ssm_slot.block_id]
+    assert other_mla.block_hash is not None and ssm_slot.block_hash is not None
+    mgr.coordinator.evict_written_blocks("r1", 127, 128)
+    assert other_mla.block_hash is not None
+    assert ssm_slot.block_hash is None
 
 
 # ---------------------------------------------------------------------------

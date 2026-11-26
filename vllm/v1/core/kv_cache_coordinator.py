@@ -420,6 +420,18 @@ class KVCacheCoordinator(ABC):
                     group_idx,
                 )
 
+    def evict_written_blocks(self, request_id: str, start: int, end: int) -> None:
+        """Invalidate blocks touched by the failed token interval [start, end)."""
+        for manager in self.single_type_managers:
+            blocks = manager.req_to_blocks.get(request_id)
+            if blocks:
+                touched = blocks[
+                    start // manager.block_size : cdiv(end, manager.block_size)
+                ]
+                manager.block_pool.evict_blocks(
+                    {b.block_id for b in touched if not b.is_null}
+                )
+
     def reset_prefix_cache(self) -> bool:
         """Reset each manager's pool once."""
         pools = dict.fromkeys(
