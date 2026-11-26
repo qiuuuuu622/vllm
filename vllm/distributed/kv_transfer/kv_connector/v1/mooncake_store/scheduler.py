@@ -187,6 +187,9 @@ class MooncakeStoreScheduler:
 
         # Per-request state
         self.load_specs: dict[str, LoadSpec] = {}  # to be loaded
+        # Last verified store hit length per request (used by MultiConnector
+        # direct-decode bypass even when local HBM already covers the prefix).
+        self._last_lookup_hit_tokens: dict[str, int] = {}
         # Save progress starts when a request is scheduled for compute.
         self._request_trackers: dict[str, RequestTracker] = {}
         self._unfinished_requests: dict[str, tuple[Request, tuple[list[int], ...]]] = {}
@@ -263,6 +266,7 @@ class MooncakeStoreScheduler:
             # Lookup not ready yet; scheduler will retry on a later step.
             return None, False
         num_external_hit_tokens = lookup_result.hit_length
+        self._lookup_hit_cache()[request.request_id] = num_external_hit_tokens
         self._pin_shared_prefix_junction(
             request,
             lookup_result.shared_prefix_boundary,
@@ -292,6 +296,45 @@ class MooncakeStoreScheduler:
             tail_key_boundaries=lookup_result.tail_key_boundaries,
         )
 
+        return need_to_allocate, self.load_async
+
+    def _lookup_hit_cache(self) -> dict[str, int]:
+        return self.__dict__.setdefault("_last_lookup_hit_tokens", {})
+
+    def get_last_lookup_hit_tokens(self, req_id: str) -> int:
+        """Return the last verified store hit length for `req_id`."""
+        return self._lookup_hit_cache().get(req_id, 0)
+
+    def prepare_direct_load(
+        self,
+        request: Request,
+        *,
+        vllm_cached_tokens: int,
+        target_tokens: int,
+        group_ids: tuple[int, ...] | None = None,
+    ) -> tuple[int, bool]:
+        """Stage a direct prefix load for `[vllm_cached_tokens, target_tokens)`.
+
+        Used by MultiConnector on Decode when Prefill has already confirmed
+        the prefix resides in Mooncake Store, bypassing an extra lookup RPC
+        and restricting the load to full-attention groups.
+        """
+        if (
+            self._capacity_only
+            or request.skip_reading_external_kv
+            or request.request_id in self._load_failed_req_ids
+            or target_tokens <= vllm_cached_tokens
+            or not request.block_hashes
+        ):
+            return 0, False
+        self.client.discard(request.request_id)
+        need_to_allocate = target_tokens - vllm_cached_tokens
+        self.load_specs[request.request_id] = LoadSpec(
+            vllm_cached_tokens=vllm_cached_tokens,
+            kvpool_cached_tokens=target_tokens,
+            can_load=False,
+            group_ids=group_ids,
+        )
         return need_to_allocate, self.load_async
 
     def _pin_shared_prefix_junction(
@@ -356,8 +399,10 @@ class MooncakeStoreScheduler:
         is_consumer = self.kv_role == "kv_consumer"
         can_process_cached = not is_consumer or self.save_decode_cache
 
+        lookup_hits = self._lookup_hit_cache()
         for finished_req_id in scheduler_output.finished_req_ids:
             self.load_specs.pop(finished_req_id, None)
+            lookup_hits.pop(finished_req_id, None)
             self._request_trackers.pop(finished_req_id, None)
             self._unfinished_requests.pop(finished_req_id, None)
             self._unfinished_request_ids.discard(finished_req_id)
@@ -370,6 +415,7 @@ class MooncakeStoreScheduler:
                 continue  # Already re-admitted; the state is the new attempt's.
             self.client.discard(req_id)
             self.load_specs.pop(req_id, None)
+            lookup_hits.pop(req_id, None)
             self._request_trackers.pop(req_id, None)
             self._unfinished_requests.pop(req_id, None)
 
@@ -814,9 +860,12 @@ class MooncakeStoreScheduler:
         # block-level invalid_block_ids are not needed here. A request aborted
         # mid-load is cleaned up before its failure arrives; skip it so the
         # entry is not leaked.
-        self._load_failed_req_ids |= (
-            connector_output.failed_recving & self._unfinished_request_ids
-        )
+        failed = connector_output.failed_recving & self._unfinished_request_ids
+        self._load_failed_req_ids |= failed
+        if failed:
+            lookup_hits = self._lookup_hit_cache()
+            for req_id in failed:
+                lookup_hits.pop(req_id, None)
 
         meta = connector_output.kv_connector_worker_meta
         if not isinstance(meta, MooncakeStoreWorkerMetadata):

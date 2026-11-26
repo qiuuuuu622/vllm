@@ -52,6 +52,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer_engine_regis
     get_shared_transfer_engine,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import rdma_utils
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coalescing import (
+    CoalesceConfig,
+    coalesce_block_spans,
+    pack_coalesced_batches,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coordinator import (  # noqa: E501
     ExternalCachedBlockPool,
     MooncakeStoreCoordinator,
@@ -127,6 +132,7 @@ from .metrics import MooncakeStoreConnectorStats
 logger = init_logger(__name__)
 
 MOONCAKE_NO_AVAILABLE_HANDLE = -200
+_STOP_SENTINEL = object()
 _T = TypeVar("_T")
 
 
@@ -474,8 +480,9 @@ class KVTransferThread(threading.Thread):
         self.kv_event_lock = threading.Lock()
         self.kv_events: list[BlockStored] = []
 
-    def add_request(self, request: ReqMeta) -> None:
+    def add_request(self, request: ReqMeta) -> bool:
         self.request_queue.put(request)
+        return True
 
     def get_and_clear_finished_requests(self) -> set[str]:
         with self.done_task_lock:
@@ -487,12 +494,25 @@ class KVTransferThread(threading.Thread):
         with self.done_task_lock:
             self.finished_requests.add(req_id)
 
+    def stop(self, timeout: float | None = 5.0) -> None:
+        """Signal the transfer thread to stop after draining queued items."""
+        self._stopping = True
+        try:
+            self.request_queue.put(_STOP_SENTINEL, timeout=timeout)
+        except queue.Full:
+            return
+        if self.is_alive() and threading.current_thread() is not self:
+            self.join(timeout=timeout)
+
     def run(self):
         self.ready_event.set()
         while True:
             request_data = None
             try:
                 request_data = self.request_queue.get()
+                if request_data is _STOP_SENTINEL:
+                    self.request_queue.task_done()
+                    return
                 if request_data is None:
                     logger.warning("Received a None request!")
                     self.request_queue.task_done()
@@ -597,6 +617,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
         # Pause store requests when CPU/disk offloading is under pressure.
         self._store_pressure_active = False
         self._skip_store_requests: set[str] = set()
+        self._dropped_backpressure_count = 0
 
         # Per-request high-water mark of complete hybrid checkpoints.
         self._saved_offset: dict[str, int] = {}
@@ -604,14 +625,43 @@ class KVCacheStoreSendingThread(KVTransferThread):
         # token suffix without full snapshots on the normal path.
         self._retry_token_ids: dict[str, tuple[int, list[int]]] = {}
 
-    def add_request(self, request: ReqMeta) -> None:
+    @property
+    def dropped_backpressure_count(self) -> int:
+        with self.done_task_lock:
+            return self._dropped_backpressure_count
+
+    def add_request(self, request: ReqMeta) -> bool:
         # Register before enqueueing so a job is never picked up unledgered.
         assert request.store_job_id is not None
         with self.done_task_lock:
             self.stored_requests.setdefault(request.req_id, set()).add(
                 request.store_job_id
             )
+        if self.request_queue.maxsize > 0:
+            try:
+                self.request_queue.put_nowait(request)
+                return True
+            except queue.Full:
+                with self.done_task_lock:
+                    self._dropped_backpressure_count += 1
+                # Retire immediately so the scheduler releases pinned GPU blocks
+                # without stalling the Prefill critical path.
+                self.finish_store_job(request)
+                self._record_operation(
+                    "save_put",
+                    time.perf_counter(),
+                    0,
+                    status="dropped_backpressure",
+                )
+                logger.warning_once(
+                    "Mooncake async save queue full (maxsize=%d); dropping "
+                    "writeback job off the Prefill critical path and releasing "
+                    "pinned blocks.",
+                    self.request_queue.maxsize,
+                )
+                return False
         super().add_request(request)
+        return True
 
     def is_live_store_job(self, req_meta: ReqMeta) -> bool:
         with self.done_task_lock:
@@ -1371,12 +1421,15 @@ class KVCacheStoreRecvingThread(KVTransferThread):
             )
         }
 
+        load_group_ids = req_meta.load_spec.group_ids  # type: ignore[union-attr]
         addr_list: list[list[int]] = []
         size_list: list[list[int]] = []
         key_list: list[str] = []
         block_id_list: list[int] = []
         for g_idx, db in enumerate(self.token_databases):
             if not self.group_participates[g_idx]:
+                continue
+            if load_group_ids is not None and g_idx not in load_group_ids:
                 continue
             mask = load_mask_per_group[g_idx]
             chunks: list[tuple[int, int]] = []
@@ -1412,21 +1465,51 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         if not key_list:
             return
 
-        # Rotate aligned lists by tp_rank for load balancing.
-        rotation = self.tp_rank % len(key_list)
-        key_list_c = _rotate_list(key_list, rotation)
-        addr_list_c = _rotate_list(addr_list, rotation)
-        size_list_c = _rotate_list(size_list, rotation)
-        block_id_list_c = _rotate_list(block_id_list, rotation)
-
-        load_batches = [
-            (
-                key_list_c,
-                addr_list_c,
-                size_list_c,
-                block_id_list_c,
+        coalesce_cfg = getattr(self.store_service, "coalesce_config", CoalesceConfig())
+        pre_coalesced = False
+        if coalesce_cfg.enabled:
+            spans = coalesce_block_spans(
+                key_list,
+                addr_list,
+                size_list,
+                block_ids=block_id_list,
+                max_coalesce_bytes=coalesce_cfg.max_coalesce_bytes,
+                sort_by_address=coalesce_cfg.sort_by_address,
             )
-        ]
+            # Rotate intact contiguous spans across TP ranks so load balancing
+            # preserves physical contiguity inside every span.
+            rotation = self.tp_rank % len(spans)
+            spans = _rotate_list(spans, rotation)
+            key_list_c = [k for span in spans for k in span.keys]
+            addr_list_c = [a for span in spans for a in span.entry_addrs]
+            size_list_c = [s for span in spans for s in span.entry_sizes]
+            block_id_list_c = [b for span in spans for b in span.block_ids]
+            packed = pack_coalesced_batches(
+                spans,
+                min_coalesce_bytes=coalesce_cfg.min_coalesce_bytes,
+                max_batch_bytes=coalesce_cfg.max_batch_bytes,
+            )
+            load_batches = [
+                (batch.keys, batch.addrs, batch.sizes, batch.block_ids)
+                for batch in packed
+            ]
+            pre_coalesced = True
+        else:
+            # Rotate aligned lists by tp_rank for load balancing.
+            rotation = self.tp_rank % len(key_list)
+            key_list_c = _rotate_list(key_list, rotation)
+            addr_list_c = _rotate_list(addr_list, rotation)
+            size_list_c = _rotate_list(size_list, rotation)
+            block_id_list_c = _rotate_list(block_id_list, rotation)
+
+            load_batches = [
+                (
+                    key_list_c,
+                    addr_list_c,
+                    size_list_c,
+                    block_id_list_c,
+                )
+            ]
         if self.usable_disk_offload_buffer_budget_bytes is not None:
             total_staging_bytes = sum(
                 _estimate_disk_offload_staging_bytes(size) for size in size_list_c
@@ -1493,7 +1576,12 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                     tiers_by_key = _get_replica_tiers_by_key(self.store, batch_keys)
                 # Reset so the recorded RPC duration excludes tier lookup.
                 load_get_start = time.perf_counter()
-                res = self.store_service.get(batch_keys, batch_addrs, batch_sizes)
+                res = self.store_service.get(
+                    batch_keys,
+                    batch_addrs,
+                    batch_sizes,
+                    pre_coalesced=pre_coalesced,
+                )
                 if tiers_by_key is not None:
                     _log_mooncake_load_tier_summary(
                         req_id, batch_keys, res, tiers_by_key
@@ -1692,6 +1780,20 @@ class MooncakeStoreWorker:
                 store_config.local_hostname_per_gpu, "local_hostname_per_gpu"
             ) or rdma_utils.get_requester_local_hostname(get_ip())
 
+        self.coalesce_config = CoalesceConfig.from_extra_config(extra_config)
+        raw_save_queue_maxsize = extra_config.get("async_save_queue_maxsize", 0)
+        if type(raw_save_queue_maxsize) is not int or raw_save_queue_maxsize < 0:
+            raise ValueError(
+                "async_save_queue_maxsize must be a non-negative integer, "
+                f"got {raw_save_queue_maxsize!r}"
+            )
+        self._save_queue_maxsize = raw_save_queue_maxsize
+        if (
+            extra_config.get("enable_dest_device_affinity") is True
+            and store_config.protocol == "rdma"
+        ):
+            os.environ.setdefault("MC_ENABLE_DEST_DEVICE_AFFINITY", "1")
+
         self.store = MooncakeDistributedStore()
         setup_mooncake_store(
             self.store, store_config, local_hostname, engine=shared_engine
@@ -1718,7 +1820,12 @@ class MooncakeStoreWorker:
                     f"http://{master_host}:{MOONCAKE_MASTER_METRICS_PORT}/metrics",
                 )
             )
-        self.store_service = MooncakeStoreService(self.store, placement)
+        self.store_service = MooncakeStoreService(
+            self.store,
+            placement,
+            save_queue_maxsize=self._save_queue_maxsize,
+            coalesce_config=self.coalesce_config,
+        )
         self.store_replicate_config = ReplicateConfig()
         self.enable_group_semantics = (
             str(extra_config.get("enable_group_semantics", "False")).strip().lower()

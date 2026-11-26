@@ -265,6 +265,25 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
             request, num_computed_tokens
         )
 
+    def get_last_lookup_hit_tokens(self, req_id: str) -> int:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.get_last_lookup_hit_tokens(req_id)
+
+    def prepare_direct_load(
+        self,
+        request: Request,
+        vllm_cached_tokens: int,
+        target_tokens: int,
+        group_ids: tuple[int, ...] | None = None,
+    ) -> tuple[int, bool]:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.prepare_direct_load(
+            request,
+            vllm_cached_tokens=vllm_cached_tokens,
+            target_tokens=target_tokens,
+            group_ids=group_ids,
+        )
+
     def is_lookup_pending(self, request: Request) -> bool:
         assert self.connector_scheduler is not None
         return self.connector_scheduler.is_lookup_pending(request)

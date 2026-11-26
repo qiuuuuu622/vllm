@@ -232,6 +232,8 @@ class LoadSpec:
     can_load: bool
     token_len: int = 0
     tail_key_boundaries: tuple[TailKeyBoundary, ...] = ()
+    # Optional subset of store group indices to load (None loads all store groups).
+    group_ids: tuple[int, ...] | None = None
 
 
 @dataclass(slots=True)
