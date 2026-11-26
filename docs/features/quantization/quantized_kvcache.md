@@ -40,6 +40,12 @@ You can configure how the quantization scales are computed in vLLM using three d
 - `kv_cache_dtype="fp8_e4m3"`: Supported on CUDA 11.8+ and ROCm (AMD GPUs)
 - `kv_cache_dtype="fp8_e5m2"`: Supported on CUDA 11.8+
 
+For DeepSeek-V4.1 on SM120/SM121, `VLLM_DSV41_MXFP8_KV=1` with
+`--kv-cache-dtype nvfp4_ds_mla` selects 528-byte MXFP8 sliding-window rows
+and 288-byte NVFP4 compressed rows. Use a FlashInfer build with
+`fp8_dsv41_inline_fp4_ca` support. Set the same format on prefill and decode
+workers and give each format its own Mooncake cache prefix (or use `auto`).
+
 ### Skipping Specific Layers from KV-Cache Quantization
 
 Some attention layer types (e.g. sliding-window) are more sensitive to KV-cache quantization. The `--kv-cache-dtype-skip-layers` flag leaves the specified layers at the model's native dtype while keeping the rest of the layers under the chosen quantized dtype. The flag accepts either layer indices or layer-type names:
