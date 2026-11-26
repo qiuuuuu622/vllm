@@ -1924,13 +1924,20 @@ class Scheduler(SchedulerInterface):
         kv_cache_block_copies, cow_retained_blocks = (
             self.kv_cache_manager.take_kv_cache_block_copies()
         )
-        if kv_cache_block_copies:
+        ssm_kv_cache_block_copies, ssm_cow_retained_blocks = (
+            self.kv_cache_manager.take_ssm_kv_cache_block_copies()
+        )
+        all_cow_retained_blocks = cow_retained_blocks + ssm_cow_retained_blocks
+        if all_cow_retained_blocks:
             # The copies run with this step's execution; the first non-empty
             # step at or after it gets seq `sched_step_seq + 1` (0-token steps
             # do not advance the seq), and its completion implies the copies
             # have run.
-            self._free_cow_retained_blocks(cow_retained_blocks, self.sched_step_seq + 1)
+            self._free_cow_retained_blocks(
+                all_cow_retained_blocks, self.sched_step_seq + 1
+            )
         pending_kv_cache_block_copies = kv_cache_block_copies or None
+        pending_ssm_kv_cache_block_copies = ssm_kv_cache_block_copies or None
 
         # Dynamic speculative decoding: compute optimal K
         num_spec_tokens_to_schedule = self.num_spec_tokens
@@ -1969,6 +1976,7 @@ class Scheduler(SchedulerInterface):
             new_block_ids_to_zero=self._get_new_block_ids_to_zero(),
             has_sync_kv_loads=has_sync_kv_loads,
             kv_cache_block_copies=pending_kv_cache_block_copies,
+            ssm_kv_cache_block_copies=pending_ssm_kv_cache_block_copies,
             kv_connector_block_state=kv_connector_block_state,
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
             skip_drafts=not drafts_needed,

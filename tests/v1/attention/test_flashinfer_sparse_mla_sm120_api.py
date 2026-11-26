@@ -96,6 +96,126 @@ def test_sm120_dsv4_required_topk_tracks_dspark_width() -> None:
     assert required_sm120_sparse_topk(dspark, 128) == 192
 
 
+@pytest.mark.parametrize(
+    "cc,inline,reader,accepted",
+    [
+        (12, True, True, True),
+        (12, False, True, False),
+        (12, True, False, False),
+        (10, True, True, False),
+    ],
+)
+def test_dsv41_mixed_cache_selection(cc, inline, reader, accepted, monkeypatch):
+    from vllm.models.deepseek_v41.nvidia.flashinfer_sparse import (
+        DeepseekV4FlashInferMLASparseBackend,
+    )
+
+    monkeypatch.setenv("VLLM_DSV41_MXFP8_KV", str(int(inline)))
+    monkeypatch.setattr(fi_utils, "has_flashinfer_sparse_mla_sm120", lambda: True)
+    monkeypatch.setattr(fi_utils, "has_flashinfer_dsv41_inline_fp4_ca", lambda: reader)
+    error = DeepseekV4FlashInferMLASparseBackend.supports_combination(
+        512,
+        torch.bfloat16,
+        "nvfp4_ds_mla",
+        64,
+        True,
+        True,
+        True,
+        False,
+        DeviceCapability(cc, 0),
+    )
+    assert (error is None) == accepted
+
+
+@pytest.mark.parametrize("tokens", [64, 256])
+def test_dsv41_mixed_compressed_cache_block_stride(tokens, monkeypatch):
+    from vllm.models.deepseek_v41.nvidia.flashinfer_sparse import (
+        DeepseekV4FlashInferMLASparseBackend as backend,
+    )
+    from vllm.utils.math_utils import round_up
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
+    from vllm.v1.worker.utils import AttentionGroup, customize_attention_spec
+
+    monkeypatch.setattr(
+        current_platform, "is_device_capability_family", lambda n: n == 120
+    )
+    spec = customize_attention_spec(
+        backend,
+        MLAAttentionSpec(
+            block_size=tokens,
+            tokens_per_state=2,
+            num_kv_heads=1,
+            head_size=512,
+            dtype=torch.uint8,
+            state_content_bytes=288,
+            cache_dtype_str="nvfp4_ds_mla",
+            alignment=512,
+        ),
+        "attn",
+    )
+    stride = round_up(spec.page_size_bytes + 512, spec.get_block_stride_alignment())
+    cache = torch.empty_strided(
+        (2, 1, tokens // 2, 288), (stride, 288, 288, 1), dtype=torch.uint8
+    )
+    group = AttentionGroup(backend, ["attn"], spec, 0, kernel_block_size=64)
+    pages = group.map_kv_cache_to_kernel_blocks(cache)
+    page_id = group.kernel_block_stride or 1
+    pages[page_id, 0, 0].fill_(3)
+    assert pages.stride(0) % 288 == 0
+    assert torch.all(cache[1, 0, 0] == 3)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(120), reason="SM120 sparse MLA"
+)
+def test_dsv41_mixed_cache_reads_vllm_writer():
+    from vllm.models.deepseek_v41.common.ops.fused_compress_quant_cache import (
+        rope_quant_insert,
+    )
+    from vllm.models.deepseek_v41.nvidia.flashinfer_sparse import (
+        DeepseekV4FlashInferSM120Attention,
+        _sm120_kv_format,
+    )
+
+    # Both values go to slot 64 (block 1), with different interleaved block strides.
+    swa, ca = [
+        torch.zeros(2, layers, 64, width, device="cuda", dtype=torch.uint8)[:, 0]
+        for layers, width in ((2, 528), (3, 288))
+    ]
+    q = torch.zeros(8, 1, 16, 512, device="cuda", dtype=torch.bfloat16)
+    slot = torch.tensor([64], device="cuda")
+    position = torch.ones_like(slot)
+    cs = torch.zeros(2, 64, device="cuda")
+    cs[:, :32] = 1
+    for cache, value, ratio in ((swa, 0.0, 1), (ca, 6.0, 2)):
+        rope_quant_insert(
+            torch.full_like(q[0, :, 0], value), position, cs, cache, slot, ratio
+        )
+
+    def indices(cache, width):
+        out = torch.full((len(q), width), -1, device="cuda", dtype=torch.int32)
+        out[:, 0] = DeepseekV4FlashInferSM120Attention._row_span(cache)
+        return out
+
+    lengths = torch.ones(len(q), device="cuda", dtype=torch.int32)
+    out = fi_utils.flashinfer_trtllm_batch_decode_sparse_mla_dsv4(
+        query=q,
+        swa_kv_cache=swa.unsqueeze(2),
+        compressed_kv_cache=ca.unsqueeze(2),
+        sparse_indices=indices(swa, 128),
+        extra_sparse_indices=indices(ca, 64),
+        swa_topk_lens=lengths,
+        extra_sparse_topk_lens=lengths,
+        kv_cache_format=_sm120_kv_format(True, "nvfp4_ds_mla"),
+        backend="sparse",
+        workspace_buffer=torch.empty(1, dtype=torch.int8, device="cuda"),
+        bmm1_scale=512**-0.5,
+        kv_layout="NHD",
+    )
+    # Q=0 gives equal weight to one zero SWA value and one exactly representable 6.
+    torch.testing.assert_close(out, torch.full_like(out, 3), atol=0.03125, rtol=0)
+
+
 @torch.inference_mode()
 def _check_sm120_sparse_dcp(
     config, rope_dim: int, block_size: int, interleave: int, tokens: int = 4
@@ -385,17 +505,8 @@ def test_sm120_sparse_dcp(tmp_path):
     mp.spawn(_sm120_dcp_worker, args=(2, f"file://{tmp_path / 'dist'}"), nprocs=2)
 
 
-@pytest.mark.skipif(
-    not current_platform.is_device_capability_family(120)
-    or torch.accelerator.device_count() < 2,
-    reason="Two SM120/SM121 GPUs required for DCP generation",
-)
-def test_sm120_sparse_dcp_generation(tmp_path, vllm_runner):
-    """Exercise model dispatch, chunked prefill and decode through LLM.generate."""
-    from vllm import SamplingParams
-
-    _sm120_sparse_config(tmp_path, "deepseek", 2)
-    overrides = dict(
+def _tiny_sparse_overrides():
+    return dict(
         hidden_size=256,
         intermediate_size=512,
         num_hidden_layers=2,
@@ -420,6 +531,69 @@ def test_sm120_sparse_dcp_generation(tmp_path, vllm_runner):
         moe_intermediate_size=128,
         num_nextn_predict_layers=0,
     )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(120), reason="SM120 packed MLA"
+)
+def test_glm_nvfp4_generation_writes_bf16_rope(tmp_path, vllm_runner):
+    from vllm import SamplingParams
+    from vllm.models.deepseek_v32.attention import DeepseekV32Attention
+
+    def cache(model):
+        return next(
+            m.kv_cache for m in model.modules() if isinstance(m, DeepseekV32Attention)
+        )
+
+    def reset(model):
+        cache(model).zero_()
+
+    def written_rope(model):
+        rows = cache(model).reshape(-1, 416)
+        live = rows[rows.any(dim=1).bool()]
+        # The 352 B writer never touched the last 32 BF16 RoPE channels.
+        tail = live[:, 352:].contiguous().view(torch.bfloat16)
+        return len(live), bool(tail.isfinite().all() and tail.ne(0).any(dim=1).all())
+
+    _sm120_sparse_config(tmp_path, "glm", 1)
+    with vllm_runner(
+        str(tmp_path),
+        hf_overrides=_tiny_sparse_overrides(),
+        load_format="dummy",
+        skip_tokenizer_init=True,
+        dtype="bfloat16",
+        enforce_eager=True,
+        attention_config={"backend": "FLASHINFER_MLA_SPARSE_SM120"},
+        kernel_config={"enable_jit_warmup": False, "enable_flashinfer_autotune": False},
+        kv_cache_dtype="nvfp4_ds_mla",
+        block_size=64,
+        max_model_len=256,
+        max_num_batched_tokens=64,
+        max_num_seqs=1,
+        enable_prefix_caching=False,
+        kv_cache_memory_bytes=16 * 1024 * 1024,
+        seed=17,
+    ) as runner:
+        runner.llm.apply_model(reset)
+        runner.llm.generate(
+            [{"prompt_token_ids": list(range(2, 74))}],
+            SamplingParams(temperature=0, max_tokens=3, ignore_eos=True),
+            use_tqdm=False,
+        )
+        [(count, valid)] = runner.llm.apply_model(written_rope)
+        assert count >= 72 and valid
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(120)
+    or torch.accelerator.device_count() < 2,
+    reason="Two SM120/SM121 GPUs required for DCP generation",
+)
+def test_sm120_sparse_dcp_generation(tmp_path, vllm_runner):
+    """Exercise model dispatch, chunked prefill and decode through LLM.generate."""
+    from vllm import SamplingParams
+
+    _sm120_sparse_config(tmp_path, "deepseek", 2)
     prompts = [
         {"prompt_token_ids": [2 + (j * 17 + i * 13) % 250 for j in range(n)]}
         for i, n in enumerate((33, 257))
@@ -431,7 +605,7 @@ def test_sm120_sparse_dcp_generation(tmp_path, vllm_runner):
     for dcp in (1, 2):
         with vllm_runner(
             str(tmp_path),
-            hf_overrides=overrides,
+            hf_overrides=_tiny_sparse_overrides(),
             load_format="dummy",
             skip_tokenizer_init=True,
             dtype="bfloat16",

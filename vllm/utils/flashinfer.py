@@ -602,6 +602,15 @@ def prims_ts_sparse_mla_format_error(kv_cache_format: str) -> str | None:
 
 
 @functools.cache
+def has_flashinfer_dsv41_inline_fp4_ca() -> bool:
+    """Whether the installed sparse MLA API can read inline 288-byte CA rows."""
+    core = _get_submodule("flashinfer.mla._core")
+    return "fp8_dsv41_inline_fp4_ca" in getattr(
+        core, "_DSV41_INLINE_KV_CACHE_FORMATS", ()
+    )
+
+
+@functools.cache
 def has_flashinfer_sparse_mla_sm120_config(num_q_heads: int, top_k: int) -> bool:
     """Return whether FlashInfer ships an SM120 DSV4 decode specialization.
 

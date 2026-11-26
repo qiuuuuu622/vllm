@@ -22,6 +22,7 @@ import functools
 import torch
 
 from vllm.triton_utils import tl, triton
+from vllm.triton_utils.hadamard import normalized_fwht
 
 NVFP4_MLA_LATENT_BYTES = 288
 MXFP6_MLA_LATENT_BYTES = 400
@@ -59,6 +60,7 @@ def _write_nvfp4_mla_rows(
     block_size,
     KV_DIM: tl.constexpr,
     ROPE_DIM: tl.constexpr,
+    ROTATE: tl.constexpr,
 ):
     tok = tl.program_id(0)
     slot = tl.load(slot_ptr + tok).to(tl.int64)
@@ -70,6 +72,8 @@ def _write_nvfp4_mla_rows(
         + (slot % block_size) * (KV_DIM // 2 + KV_DIM // 16 + 2 * ROPE_DIM)
     )
     x = tl.load(kv_ptr + tok * kv_stride + tl.arange(0, KV_DIM)).to(tl.float32)
+    if ROTATE:
+        x = normalized_fwht(x, 1, 9)
     x = tl.reshape(x, (KV_DIM // 16, 16))
     amax = tl.max(tl.abs(x), axis=1, keep_dims=True)
     # sf = e4m3(max(amax / 6, 2^-9)), round to nearest; a block of zeros keeps
@@ -103,7 +107,8 @@ def write_nvfp4_mla_cache(
     k_pe: torch.Tensor,  # [num_tokens, rope_dim]; rope_dim may be 0
     kv_cache: torch.Tensor,  # [num_blocks, block_size, row_bytes] uint8
     slot_mapping: torch.Tensor,  # [num_tokens]; negative slots are skipped
-    rotation: torch.Tensor | None = None,  # FP32 [512, 512]: stores kv_c @ R
+    *,
+    rotate: bool = False,
 ) -> None:
     # kv_c may carry padded rows past the scheduled tokens (CUDA graphs).
     num_tokens, kv_dim = slot_mapping.numel(), kv_c.shape[1]
@@ -115,8 +120,6 @@ def write_nvfp4_mla_cache(
     assert kv_cache.shape[2] == row_bytes and kv_cache.stride(1) == row_bytes
     if num_tokens == 0:
         return
-    if rotation is not None:
-        kv_c = torch.matmul(kv_c[:num_tokens].float(), rotation)
     _write_nvfp4_mla_rows[(num_tokens,)](
         kv_c,
         kv_c.stride(0),
@@ -127,6 +130,7 @@ def write_nvfp4_mla_cache(
         slot_mapping,
         kv_cache.shape[1],
         KV_DIM=kv_dim,
+        ROTATE=rotate,
         ROPE_DIM=rope_dim,
         num_warps=4,
     )
@@ -141,6 +145,7 @@ def _write_mxfp6_mla_rows(
     slot_ptr,
     block_size,
     KV_DIM: tl.constexpr,
+    ROTATE: tl.constexpr,
 ):
     tok = tl.program_id(0)
     slot = tl.load(slot_ptr + tok).to(tl.int64)
@@ -152,6 +157,8 @@ def _write_mxfp6_mla_rows(
         + (slot % block_size) * (KV_DIM * 6 // 8 + KV_DIM // 32)
     )
     x = tl.load(kv_ptr + tok * kv_stride + tl.arange(0, KV_DIM)).to(tl.float32)
+    if ROTATE:
+        x = normalized_fwht(x, 1, 9)
     x = tl.reshape(x, (KV_DIM // 32, 32))
     amax = tl.max(tl.abs(x), axis=1, keep_dims=True)
     # Smallest k with amax <= 7.5 * 2^k = 1.875 * 2^(k + 2), read off the FP32
@@ -189,7 +196,8 @@ def write_mxfp6_mla_cache(
     kv_c: torch.Tensor,  # [num_tokens, 512]
     kv_cache: torch.Tensor,  # [num_blocks, block_size, 400] uint8
     slot_mapping: torch.Tensor,  # [num_tokens]; negative slots are skipped
-    rotation: torch.Tensor | None = None,  # FP32 [512, 512]: stores kv_c @ R
+    *,
+    rotate: bool = False,
 ) -> None:
     num_tokens, kv_dim = slot_mapping.numel(), kv_c.shape[1]
     assert kv_dim == 512 and kv_c.stride(1) == 1 and kv_c.shape[0] >= num_tokens
@@ -198,8 +206,6 @@ def write_mxfp6_mla_cache(
     assert kv_cache.stride(1) == MXFP6_MLA_LATENT_BYTES
     if num_tokens == 0:
         return
-    if rotation is not None:
-        kv_c = torch.matmul(kv_c[:num_tokens].float(), rotation)
     _write_mxfp6_mla_rows[(num_tokens,)](
         kv_c,
         kv_c.stride(0),
@@ -208,5 +214,6 @@ def write_mxfp6_mla_cache(
         slot_mapping,
         kv_cache.shape[1],
         KV_DIM=kv_dim,
+        ROTATE=rotate,
         num_warps=4,
     )

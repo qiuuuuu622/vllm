@@ -1114,7 +1114,7 @@ def test_cuda_sm120_nvfp4_ds_mla_nope_direct_merge_parity():
     cache = torch.zeros((num_rows // 64, 64, 288), dtype=torch.uint8, device=dev)
     rot = latent_rotation(512, dev)
     write_nvfp4_mla_cache(
-        latent, k_pe, cache, torch.arange(num_rows, device=dev), rotation=rot
+        latent, k_pe, cache, torch.arange(num_rows, device=dev), rotate=True
     )
 
     q = torch.randn((tokens, heads, 512), dtype=torch.bfloat16, device=dev)

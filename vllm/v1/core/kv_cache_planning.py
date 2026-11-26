@@ -9,6 +9,7 @@ from dataclasses import replace
 from functools import reduce
 from typing import TYPE_CHECKING, Any
 
+from vllm import envs
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_up
@@ -165,14 +166,181 @@ def _bucket_layers(
     return buckets
 
 
+def is_decoupled_ssm_kv_pages(vllm_config: VllmConfig) -> bool:
+    """Whether hybrid models allocate a dedicated fixed-size SSM state pool
+    decoupled from fine-grained attention KV cache pages."""
+    cache_config = getattr(vllm_config, "cache_config", None)
+    scheduler_config = getattr(vllm_config, "scheduler_config", None)
+    attention_config = getattr(vllm_config, "attention_config", None)
+    if cache_config is None:
+        return False
+    if scheduler_config is not None and getattr(
+        scheduler_config, "disable_hybrid_kv_cache_manager", False
+    ):
+        return False
+    if (
+        attention_config is not None
+        and getattr(attention_config, "hisparse_config", None) is not None
+    ):
+        return False
+    return bool(
+        getattr(cache_config, "decouple_ssm_kv_pages", False)
+        or envs.VLLM_DECOUPLE_SSM_KV_PAGES
+    )
+
+
+def _has_decoupled_ssm_groups(kv_cache_groups: Sequence[KVCacheGroup]) -> bool:
+    return any(group.ssm_state_pool for group in kv_cache_groups)
+
+
+def _primary_device_groups(
+    kv_cache_groups: Sequence[KVCacheGroup],
+) -> list[KVCacheGroup]:
+    return [
+        group
+        for group in kv_cache_groups
+        if not group.host_resident and not group.ssm_state_pool
+    ]
+
+
+def _ssm_pool_groups(
+    kv_cache_groups: Sequence[KVCacheGroup],
+) -> list[KVCacheGroup]:
+    return [
+        group
+        for group in kv_cache_groups
+        if not group.host_resident and group.ssm_state_pool
+    ]
+
+
 def _pool_bytes_per_block(
     vllm_config: VllmConfig, kv_cache_groups: list[KVCacheGroup]
 ) -> int:
     """Bytes consumed by one block in the worker's shared device KV cache pool."""
+    primary_groups = [
+        group
+        for group in _primary_device_groups(kv_cache_groups)
+        if group.kv_cache_specs
+    ]
+    if not primary_groups:
+        return 0
     return _get_kv_cache_bytes_per_block(
-        [group for group in kv_cache_groups if not group.host_resident],
+        primary_groups,
         vllm_config.cache_config.get_resolved_kv_cache_layout(),
     )
+
+
+def _ssm_pool_bytes_per_block(
+    vllm_config: VllmConfig, kv_cache_groups: Sequence[KVCacheGroup]
+) -> int:
+    """Bytes consumed by one state slot in the decoupled SSM state pool."""
+    ssm_groups = [
+        group for group in _ssm_pool_groups(kv_cache_groups) if group.kv_cache_specs
+    ]
+    if not ssm_groups:
+        return 0
+    return _get_kv_cache_bytes_per_block(
+        ssm_groups,
+        vllm_config.cache_config.get_resolved_kv_cache_layout(),
+    )
+
+
+def _resolve_ssm_checkpoint_slots(vllm_config: VllmConfig, max_num_seqs: int) -> int:
+    cache_config = vllm_config.cache_config
+    explicit = getattr(cache_config, "ssm_state_pool_checkpoint_slots", None)
+    if explicit is not None:
+        return explicit
+    if getattr(cache_config, "enable_prefix_caching", False):
+        return max_num_seqs
+    return 0
+
+
+def _desired_ssm_num_blocks(
+    vllm_config: VllmConfig, ssm_groups: Sequence[KVCacheGroup]
+) -> tuple[int, int]:
+    """Return `(min_ssm_blocks, desired_ssm_blocks)` including the null slot."""
+    ssm_blocks_per_req = sum(
+        group.max_allocated_blocks_per_request(vllm_config) for group in ssm_groups
+    )
+    min_ssm_blocks = 1 + ssm_blocks_per_req
+    scheduler_config = getattr(vllm_config, "scheduler_config", None)
+    max_num_seqs = max(1, getattr(scheduler_config, "max_num_seqs", 1))
+    checkpoint_slots = _resolve_ssm_checkpoint_slots(vllm_config, max_num_seqs)
+    desired_ssm_blocks = 1 + max_num_seqs * ssm_blocks_per_req + checkpoint_slots
+    return min_ssm_blocks, max(min_ssm_blocks, desired_ssm_blocks)
+
+
+# Upper share of total KV memory automatically devoted to the decoupled SSM
+# state pool when sizing for short-sequence concurrency and checkpoints. Keeps
+# compact-memory configs (e.g. PP2xTP2 prefill with large max_num_seqs) from
+# starving primary MLA KV pages while still guaranteeing equilibrium
+# full-context concurrency and letting large-KV deployments allocate their full
+# desired SSM slot count.
+_MAX_DECOUPLED_SSM_MEMORY_FRACTION = 0.35
+
+
+def _plan_decoupled_ssm_pool_blocks(
+    vllm_config: VllmConfig,
+    kv_cache_groups: Sequence[KVCacheGroup],
+    available_memory: int,
+) -> tuple[int, int]:
+    """Split `available_memory` between the fixed-size SSM state pool and
+    the fine-grained attention KV cache pool.
+
+    Returns `(attn_num_blocks, ssm_num_blocks)`.
+    """
+    primary_groups = _primary_device_groups(kv_cache_groups)
+    ssm_groups = _ssm_pool_groups(kv_cache_groups)
+    assert ssm_groups
+    attn_bytes_per_block = _pool_bytes_per_block(vllm_config, list(kv_cache_groups))
+    ssm_bytes_per_block = _ssm_pool_bytes_per_block(vllm_config, kv_cache_groups)
+    min_ssm_blocks, desired_ssm_blocks = _desired_ssm_num_blocks(
+        vllm_config, ssm_groups
+    )
+    min_attn_blocks = 1 + sum(
+        group.max_allocated_blocks_per_request(vllm_config) for group in primary_groups
+    )
+    min_attn_bytes = min_attn_blocks * attn_bytes_per_block
+
+    if ssm_bytes_per_block == 0:
+        ssm_num_blocks = desired_ssm_blocks
+        remaining_memory = available_memory
+    else:
+        usable_mem = max(
+            0, available_memory - attn_bytes_per_block - ssm_bytes_per_block
+        )
+        full_req_bytes = (min_attn_blocks - 1) * attn_bytes_per_block + (
+            min_ssm_blocks - 1
+        ) * ssm_bytes_per_block
+        if full_req_bytes > 0 and usable_mem > 0:
+            eq_ssm_blocks = 1 + (usable_mem * (min_ssm_blocks - 1)) // full_req_bytes
+        else:
+            eq_ssm_blocks = min_ssm_blocks
+        fraction_ssm_blocks = (
+            int(available_memory * _MAX_DECOUPLED_SSM_MEMORY_FRACTION)
+            // ssm_bytes_per_block
+        )
+        budgeted_ssm_blocks = max(min_ssm_blocks, eq_ssm_blocks, fraction_ssm_blocks)
+        max_ssm_blocks = (
+            (available_memory - min_attn_bytes) // ssm_bytes_per_block
+            if available_memory > min_attn_bytes
+            else min_ssm_blocks
+        )
+        ssm_num_blocks = max(
+            min_ssm_blocks,
+            min(desired_ssm_blocks, max_ssm_blocks, budgeted_ssm_blocks),
+        )
+        remaining_memory = max(
+            0, available_memory - ssm_num_blocks * ssm_bytes_per_block
+        )
+
+    if attn_bytes_per_block == 0:
+        attn_num_blocks = max(min_attn_blocks, 1)
+    else:
+        attn_num_blocks = remaining_memory // attn_bytes_per_block
+    if (override := vllm_config.cache_config.num_gpu_blocks_override) is not None:
+        attn_num_blocks = override
+    return attn_num_blocks, ssm_num_blocks
 
 
 def _pool_bytes_per_block_from_builder(
@@ -192,6 +360,8 @@ def _pool_bytes_per_block_from_builder(
         return 0
     if vllm_config.attention_config.hisparse_config is not None:
         return _pool_bytes_per_block(vllm_config, kv_cache_groups)
+    if _has_decoupled_ssm_groups(kv_cache_groups):
+        return _pool_bytes_per_block(vllm_config, kv_cache_groups)
     pool_bytes = builder._get_pool_bytes_per_block(vllm_config, kv_cache_groups)
     if pool_bytes is not None:
         return pool_bytes
@@ -199,7 +369,9 @@ def _pool_bytes_per_block_from_builder(
         vllm_config, kv_cache_groups, num_blocks=1
     )
     backing_sizes = {
-        tensor.size for tensor in probe.kv_cache_tensors if not tensor.host_resident
+        tensor.size
+        for tensor in probe.kv_cache_tensors
+        if not tensor.host_resident and not tensor.ssm_state_pool
     }
     if len(backing_sizes) != 1:
         raise ValueError(
@@ -209,6 +381,20 @@ def _pool_bytes_per_block_from_builder(
             "with several device allocations."
         )
     return backing_sizes.pop()
+
+
+def _null_block_reserve_bytes(
+    builder: KVCacheConfigBuilder,
+    vllm_config: VllmConfig,
+    kv_cache_groups: list[KVCacheGroup],
+) -> int:
+    """Bytes held back for permanent null block(s) across device pools."""
+    if not kv_cache_groups:
+        return 0
+    reserve = _pool_bytes_per_block_from_builder(builder, vllm_config, kv_cache_groups)
+    if _has_decoupled_ssm_groups(kv_cache_groups):
+        reserve += _ssm_pool_bytes_per_block(vllm_config, kv_cache_groups)
+    return reserve
 
 
 def unify_kv_cache_spec_page_size(
@@ -510,6 +696,93 @@ def validate_kv_cache_layout(
         )
 
 
+def _build_pool_kv_cache_tensors(
+    kv_cache_groups: Sequence[KVCacheGroup],
+    num_blocks: int,
+    layout: KVCacheLayout,
+    *,
+    ssm_state_pool: bool = False,
+) -> list[KVCacheTensor]:
+    """Materialize KVCacheTensors for one device backing pool."""
+    active_groups = [group for group in kv_cache_groups if group.kv_cache_specs]
+    if not active_groups:
+        return []
+    validate_kv_cache_layout(layout, active_groups)
+    bytes_per_block = _get_kv_cache_bytes_per_block(active_groups, layout)
+    interleaved_block_stride = bytes_per_block if layout.is_block_outermost else None
+    size = bytes_per_block * num_blocks
+
+    # Groups alias from byte 0. Spec regions are laid out differently:
+    #
+    # block-outer (the same packing repeats for every block):
+    # group 0: | blk 0 [ A | B  | pad ] | blk 1 [ A | B  | pad ] | ...
+    # group 1: | blk 0 [  C  |    D   ] | blk 1 [  C  |    D   ] | ...
+    #          |<--- bytes_per_block -->|
+    #
+    # layer-outer (overlaid layers must have equal block strides):
+    # group 0: | A [ blk 0 | blk 1 | ... ] | B [ blk 0 | blk 1 | ... ] |
+    # group 1: | C [ blk 0 | blk 1 | ... ] | D [ blk 0 | blk 1 | ... ] |
+
+    kv_cache_tensors = []
+    for group in active_groups:
+        byte_offset = 0
+        for spec, layer_names in _group_layers_by_spec(group).items():
+            block_stride = interleaved_block_stride
+            padded_page = _get_layer_block_stride(spec)
+            if block_stride is None and padded_page != spec.page_size_bytes:
+                assert layout.is_block_compact, f"{layout.name} cannot pad pages"
+                block_stride = padded_page
+            layer_stride, block_stride, _, _, _ = compute_layout_strides(
+                spec,
+                num_blocks,
+                len(layer_names),
+                layout,
+                fixed_strides=(None, block_stride, None, None, None),
+            )
+            kv_cache_tensors.append(
+                KVCacheTensor(
+                    size=size,
+                    layers=layer_names,
+                    layer_stride=layer_stride,
+                    block_stride=block_stride,
+                    offset=byte_offset,
+                    ssm_state_pool=ssm_state_pool,
+                )
+            )
+            # Block-outer layers share each block; layer-outer ones own regions.
+            byte_offset += len(layer_names) * (
+                spec.page_size_bytes if layout.is_block_outermost else layer_stride
+            )
+    return kv_cache_tensors
+
+
+def _build_decoupled_ssm_kv_cache_config(
+    vllm_config: VllmConfig,
+    kv_cache_groups: list[KVCacheGroup],
+    attn_num_blocks: int,
+    ssm_num_blocks: int,
+) -> KVCacheConfig:
+    """Materialize a dual-pool KVCacheConfig with separate attention and SSM
+    device backing allocations."""
+    layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+    primary_groups = _primary_device_groups(kv_cache_groups)
+    ssm_groups = _ssm_pool_groups(kv_cache_groups)
+    kv_cache_tensors = _build_pool_kv_cache_tensors(
+        primary_groups, attn_num_blocks, layout, ssm_state_pool=False
+    ) + _build_pool_kv_cache_tensors(
+        ssm_groups, ssm_num_blocks, layout, ssm_state_pool=True
+    )
+    return KVCacheConfig(
+        num_blocks=attn_num_blocks,
+        ssm_num_blocks=ssm_num_blocks,
+        kv_cache_tensors=kv_cache_tensors,
+        kv_cache_groups=kv_cache_groups,
+        prefix_cache_retention_interval=(
+            vllm_config.cache_config.prefix_cache_retention_interval
+        ),
+    )
+
+
 def get_kv_cache_config_from_groups(
     vllm_config: VllmConfig,
     kv_cache_groups: list[KVCacheGroup],
@@ -535,52 +808,18 @@ def get_kv_cache_config_from_groups(
             vllm_config, kv_cache_groups, num_blocks, host_budget
         )
 
+    if _has_decoupled_ssm_groups(kv_cache_groups):
+        _, ssm_num_blocks = _desired_ssm_num_blocks(
+            vllm_config, _ssm_pool_groups(kv_cache_groups)
+        )
+        return _build_decoupled_ssm_kv_cache_config(
+            vllm_config, kv_cache_groups, num_blocks, ssm_num_blocks
+        )
+
     layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
-    validate_kv_cache_layout(layout, kv_cache_groups)
-    bytes_per_block = _get_kv_cache_bytes_per_block(kv_cache_groups, layout)
-    interleaved_block_stride = bytes_per_block if layout.is_block_outermost else None
-    size = bytes_per_block * num_blocks
-
-    # Groups alias from byte 0. Spec regions are laid out differently:
-    #
-    # block-outer (the same packing repeats for every block):
-    # group 0: | blk 0 [ A | B  | pad ] | blk 1 [ A | B  | pad ] | ...
-    # group 1: | blk 0 [  C  |    D   ] | blk 1 [  C  |    D   ] | ...
-    #          |<--- bytes_per_block -->|
-    #
-    # layer-outer (overlaid layers must have equal block strides):
-    # group 0: | A [ blk 0 | blk 1 | ... ] | B [ blk 0 | blk 1 | ... ] |
-    # group 1: | C [ blk 0 | blk 1 | ... ] | D [ blk 0 | blk 1 | ... ] |
-
-    kv_cache_tensors = []
-    for group in kv_cache_groups:
-        byte_offset = 0
-        for spec, layer_names in _group_layers_by_spec(group).items():
-            block_stride = interleaved_block_stride
-            padded_page = _get_layer_block_stride(spec)
-            if block_stride is None and padded_page != spec.page_size_bytes:
-                assert layout.is_block_compact, f"{layout.name} cannot pad pages"
-                block_stride = padded_page
-            layer_stride, block_stride, _, _, _ = compute_layout_strides(
-                spec,
-                num_blocks,
-                len(layer_names),
-                layout,
-                fixed_strides=(None, block_stride, None, None, None),
-            )
-            kv_cache_tensors.append(
-                KVCacheTensor(
-                    size=size,
-                    layers=layer_names,
-                    layer_stride=layer_stride,
-                    block_stride=block_stride,
-                    offset=byte_offset,
-                )
-            )
-            # Block-outer layers share each block; layer-outer ones own regions.
-            byte_offset += len(layer_names) * (
-                spec.page_size_bytes if layout.is_block_outermost else layer_stride
-            )
+    kv_cache_tensors = _build_pool_kv_cache_tensors(
+        kv_cache_groups, num_blocks, layout, ssm_state_pool=False
+    )
 
     return KVCacheConfig(
         num_blocks=num_blocks,
@@ -924,30 +1163,11 @@ def _ensure_min_page_size(
     return scaled, common_page
 
 
-def get_kv_cache_groups(
+def _get_coupled_kv_cache_groups(
     vllm_config: VllmConfig,
     layer_configs: dict[str, KVCacheLayerConfig],
 ) -> list[KVCacheGroup]:
-    """Split the layers in the model into groups that share a block table.
-
-    Args:
-        vllm_config: The global VllmConfig
-        layer_configs: The KV cache config of each attention layer in the model
-
-    Returns:
-        The generated KVCacheGroups
-
-    """
-    if vllm_config.scheduler_config.disable_hybrid_kv_cache_manager:
-        unify_hybrid_kv_cache_specs(layer_configs)
-
-    if not layer_configs:
-        # Attention-free models have no KV cache groups.
-        return []
-
-    if hisparse_groups := get_hisparse_kv_cache_groups(vllm_config, layer_configs):
-        return hisparse_groups
-
+    """Group layers sharing one physical KV cache pool."""
     if can_share_block_table(layer_configs):
         # All layers need the same number of token slots (e.g., all layers are
         # full attention, or all layers are sliding window attention with the
@@ -1016,6 +1236,60 @@ def get_kv_cache_groups(
     return groups
 
 
+def get_kv_cache_groups(
+    vllm_config: VllmConfig,
+    layer_configs: dict[str, KVCacheLayerConfig],
+) -> list[KVCacheGroup]:
+    """Split the layers in the model into groups that share a block table.
+
+    Args:
+        vllm_config: The global VllmConfig
+        layer_configs: The KV cache config of each attention layer in the model
+
+    Returns:
+        The generated KVCacheGroups
+
+    """
+    if vllm_config.scheduler_config.disable_hybrid_kv_cache_manager:
+        unify_hybrid_kv_cache_specs(layer_configs)
+
+    if not layer_configs:
+        return []
+
+    if hisparse_groups := get_hisparse_kv_cache_groups(vllm_config, layer_configs):
+        return hisparse_groups
+
+    if is_decoupled_ssm_kv_pages(vllm_config):
+        ssm_layers = {
+            k: v for k, v in layer_configs.items() if isinstance(v.spec, MambaSpec)
+        }
+        attn_layers = {
+            k: v for k, v in layer_configs.items() if not isinstance(v.spec, MambaSpec)
+        }
+        if ssm_layers and attn_layers:
+            attn_groups = _get_coupled_kv_cache_groups(vllm_config, attn_layers)
+            # Strip alignment-era padding on decoupled SSM specs so each state
+            # slot stores its exact compact state payload.
+            compact_ssm_layers = {
+                name: (
+                    replace(lc, spec=replace(lc.spec, page_size_padded=None))
+                    if isinstance(lc.spec, MambaSpec)
+                    and lc.spec.page_size_padded is not None
+                    else lc
+                )
+                for name, lc in ssm_layers.items()
+            }
+            ssm_groups = [
+                replace(group, ssm_state_pool=True)
+                for group in _get_coupled_kv_cache_groups(
+                    vllm_config, compact_ssm_layers
+                )
+            ]
+            return [*attn_groups, *ssm_groups]
+
+    return _get_coupled_kv_cache_groups(vllm_config, layer_configs)
+
+
 def get_kv_cache_groups_from_builder(
     builder: KVCacheConfigBuilder,
     vllm_config: VllmConfig,
@@ -1080,18 +1354,25 @@ def _max_memory_usage_bytes_from_groups(
     Each group independently claims blocks from the shared pool, so a request consumes
     the sum of the per-group block counts, i.e. `bytes_per_block * total_blocks`.
     """
-    kv_cache_groups = [group for group in kv_cache_groups if not group.host_resident]
-    if not kv_cache_groups:
-        return 0
-
-    bytes_per_block = _pool_bytes_per_block_from_builder(
-        builder, vllm_config, kv_cache_groups
-    )
-    total_blocks = sum(
-        group.max_allocated_blocks_per_request(vllm_config) for group in kv_cache_groups
-    )
-
-    return bytes_per_block * total_blocks
+    primary_groups = _primary_device_groups(kv_cache_groups)
+    ssm_groups = _ssm_pool_groups(kv_cache_groups)
+    total_bytes = 0
+    if primary_groups:
+        bytes_per_block = _pool_bytes_per_block_from_builder(
+            builder, vllm_config, kv_cache_groups
+        )
+        total_blocks = sum(
+            group.max_allocated_blocks_per_request(vllm_config)
+            for group in primary_groups
+        )
+        total_bytes += bytes_per_block * total_blocks
+    if ssm_groups:
+        ssm_bytes_per_block = _ssm_pool_bytes_per_block(vllm_config, kv_cache_groups)
+        ssm_blocks = sum(
+            group.max_allocated_blocks_per_request(vllm_config) for group in ssm_groups
+        )
+        total_bytes += ssm_bytes_per_block * ssm_blocks
+    return total_bytes
 
 
 def _estimate_max_model_len_from_groups(
@@ -1384,6 +1665,10 @@ def get_kv_cache_configs(
         for worker_spec in layer_configs
     ]
 
+    is_decoupled = any(
+        _has_decoupled_ssm_groups(groups) for groups in projected_groups_per_worker
+    )
+
     # If `num_gpu_blocks_override` is set, the cache size that will actually
     # be allocated is decoupled from the profiled `available_memory`. Reflect
     # that in `available_memory` here so auto-fit, the admission check, and
@@ -1399,12 +1684,29 @@ def get_kv_cache_configs(
             bytes_per_block = _pool_bytes_per_block_from_builder(
                 builder, vllm_config, groups
             )
-            logger.info(
-                "Overriding num_gpu_blocks=%d with num_gpu_blocks_override=%d",
-                avail_mem // bytes_per_block,
-                override,
-            )
-            adjusted_memory.append(override * bytes_per_block)
+            if is_decoupled and _has_decoupled_ssm_groups(groups):
+                _, desired_ssm = _desired_ssm_num_blocks(
+                    vllm_config, _ssm_pool_groups(groups)
+                )
+                ssm_bytes = desired_ssm * _ssm_pool_bytes_per_block(vllm_config, groups)
+                profiled_blocks = (
+                    max(0, avail_mem - ssm_bytes) // bytes_per_block
+                    if bytes_per_block > 0
+                    else override
+                )
+                logger.info(
+                    "Overriding num_gpu_blocks=%d with num_gpu_blocks_override=%d",
+                    profiled_blocks,
+                    override,
+                )
+                adjusted_memory.append(override * bytes_per_block + ssm_bytes)
+            else:
+                logger.info(
+                    "Overriding num_gpu_blocks=%d with num_gpu_blocks_override=%d",
+                    avail_mem // bytes_per_block,
+                    override,
+                )
+                adjusted_memory.append(override * bytes_per_block)
         available_memory = adjusted_memory
 
     # Reserve the null block BlockPool permanently holds back, so auto-fit and
@@ -1412,7 +1714,7 @@ def get_kv_cache_configs(
     # still uses the full memory.
     check_memory = [
         (
-            avail_mem - _pool_bytes_per_block_from_builder(builder, vllm_config, groups)
+            avail_mem - _null_block_reserve_bytes(builder, vllm_config, groups)
             if groups
             else avail_mem
         )
@@ -1431,40 +1733,103 @@ def get_kv_cache_configs(
         _check_enough_kv_cache_memory(builder, vllm_config, groups, avail_mem)
 
     kv_cache_configs: list[KVCacheConfig] = []
-    for projected_groups, layer_configs_one_worker, available_memory_one_worker in zip(
-        projected_groups_per_worker, layer_configs, available_memory
-    ):
-        assert sum(len(group.layer_names) for group in projected_groups) == len(
-            layer_configs_one_worker
-        ), "Some layers are not assigned to any group."
-        bytes_per_block = _pool_bytes_per_block_from_builder(
-            builder, vllm_config, projected_groups
-        )
-        num_blocks = (
-            available_memory_one_worker // bytes_per_block if projected_groups else 1
-        )
-        kv_cache_configs.append(
-            builder.get_kv_cache_config_from_groups(
-                vllm_config, projected_groups, num_blocks
+    if is_decoupled:
+        worker_plans: list[tuple[int, int, bool, bool]] = []
+        for (
+            projected_groups,
+            layer_configs_one_worker,
+            available_memory_one_worker,
+        ) in zip(projected_groups_per_worker, layer_configs, available_memory):
+            assert sum(len(group.layer_names) for group in projected_groups) == len(
+                layer_configs_one_worker
+            ), "Some layers are not assigned to any group."
+            attn_num_blocks, ssm_num_blocks = _plan_decoupled_ssm_pool_blocks(
+                vllm_config, projected_groups, available_memory_one_worker
             )
+            has_local_attn = any(
+                g.kv_cache_specs for g in _primary_device_groups(projected_groups)
+            )
+            has_local_ssm = any(
+                g.kv_cache_specs for g in _ssm_pool_groups(projected_groups)
+            )
+            worker_plans.append(
+                (attn_num_blocks, ssm_num_blocks, has_local_attn, has_local_ssm)
+            )
+        min_ssm_num_blocks = min(
+            (ssm_n for _, ssm_n, _, has_ssm in worker_plans if has_ssm),
+            default=min(ssm_n for _, ssm_n, *_ in worker_plans),
         )
+        # Recompute each worker's primary block count against the converged
+        # `min_ssm_num_blocks` so PP stages with fewer SSM layers reclaim freed
+        # SSM memory for primary attention pages.
+        recomputed_attn: list[int] = []
+        for projected_groups, avail_mem, (attn_n, _, has_attn, _) in zip(
+            projected_groups_per_worker, available_memory, worker_plans
+        ):
+            if not has_attn:
+                continue
+            if override is not None:
+                recomputed_attn.append(attn_n)
+                continue
+            ssm_bytes = min_ssm_num_blocks * _ssm_pool_bytes_per_block(
+                vllm_config, projected_groups
+            )
+            attn_bpb = _pool_bytes_per_block(vllm_config, projected_groups)
+            recomputed_attn.append(
+                max(0, avail_mem - ssm_bytes) // attn_bpb if attn_bpb > 0 else attn_n
+            )
+        min_num_blocks = min(
+            recomputed_attn,
+            default=min(attn_n for attn_n, *_ in worker_plans),
+        )
+        for projected_groups in projected_groups_per_worker:
+            kv_cache_configs.append(
+                _build_decoupled_ssm_kv_cache_config(
+                    vllm_config,
+                    projected_groups,
+                    min_num_blocks,
+                    min_ssm_num_blocks,
+                )
+            )
+    else:
+        for (
+            projected_groups,
+            layer_configs_one_worker,
+            available_memory_one_worker,
+        ) in zip(projected_groups_per_worker, layer_configs, available_memory):
+            assert sum(len(group.layer_names) for group in projected_groups) == len(
+                layer_configs_one_worker
+            ), "Some layers are not assigned to any group."
+            bytes_per_block = _pool_bytes_per_block_from_builder(
+                builder, vllm_config, projected_groups
+            )
+            num_blocks = (
+                available_memory_one_worker // bytes_per_block
+                if projected_groups
+                else 1
+            )
+            kv_cache_configs.append(
+                builder.get_kv_cache_config_from_groups(
+                    vllm_config, projected_groups, num_blocks
+                )
+            )
 
-    # Change the num_blocks of each rank to the smallest among all ranks.
-    # We also need to shrink the tensor size proportionally to avoid
-    # allocating unused memory.
-    min_num_blocks = min(
-        kv_cache_config.num_blocks for kv_cache_config in kv_cache_configs
-    )
-    for i, kv_cache_config in enumerate(kv_cache_configs):
-        if kv_cache_config.num_blocks == min_num_blocks:
-            continue
-        # Re-plan with exactly the smallest rank's block count, so strides and
-        # offsets stay consistent with the shrunken allocation.
-        kv_cache_configs[i] = builder.get_kv_cache_config_from_groups(
-            vllm_config,
-            kv_cache_config.kv_cache_groups,
-            min_num_blocks,
+        # Change the num_blocks of each rank to the smallest among all ranks.
+        # We also need to shrink the tensor size proportionally to avoid
+        # allocating unused memory.
+        min_num_blocks = min(
+            kv_cache_config.num_blocks for kv_cache_config in kv_cache_configs
         )
+        for i, kv_cache_config in enumerate(kv_cache_configs):
+            if kv_cache_config.num_blocks == min_num_blocks:
+                continue
+            # Re-plan with exactly the smallest rank's block count, so strides and
+            # offsets stay consistent with the shrunken allocation.
+            kv_cache_configs[i] = builder.get_kv_cache_config_from_groups(
+                vllm_config,
+                kv_cache_config.kv_cache_groups,
+                min_num_blocks,
+            )
 
     for kv_cache_config in kv_cache_configs:
         kv_cache_config.kv_tp_replicas = kv_cache_groups_tp_replicas(
@@ -1599,36 +1964,84 @@ class DefaultKVCacheConfigBuilder(KVCacheConfigBuilder):
 
 
 def shrink_kv_cache_configs(
-    vllm_config: VllmConfig, kv_cache_configs: list[KVCacheConfig], num_blocks: int
+    vllm_config: VllmConfig,
+    kv_cache_configs: list[KVCacheConfig],
+    num_blocks: int,
+    *,
+    ssm_num_blocks: int | None = None,
 ) -> None:
-    """Lower num_blocks of every config in place after measured sizing. The
-    tensors' size follows (their strides and offsets keep describing the
-    reservation). Raises if max_model_len no longer fits.
+    """Lower num_blocks (and optionally ssm_num_blocks) of every config in place
+    after measured sizing. The tensors' size follows (their strides and offsets
+    keep describing the reservation). Raises if max_model_len no longer fits.
     """
     builder = get_kv_cache_config_builder(vllm_config)
     for kv_cache_config in kv_cache_configs:
         assert num_blocks <= kv_cache_config.num_blocks
-        kv_cache_config.kv_cache_tensors = [
-            tensor
-            if tensor.host_resident
-            else replace(
-                tensor, size=num_blocks * tensor.size // kv_cache_config.num_blocks
-            )
-            for tensor in kv_cache_config.kv_cache_tensors
-        ]
+        resolved_ssm = (
+            ssm_num_blocks
+            if ssm_num_blocks is not None
+            else kv_cache_config.ssm_num_blocks
+        )
+        if resolved_ssm is not None and kv_cache_config.ssm_num_blocks is not None:
+            assert resolved_ssm <= kv_cache_config.ssm_num_blocks
+        new_tensors: list[KVCacheTensor] = []
+        for tensor in kv_cache_config.kv_cache_tensors:
+            if tensor.host_resident:
+                new_tensors.append(tensor)
+            elif tensor.ssm_state_pool:
+                if (
+                    resolved_ssm is not None
+                    and kv_cache_config.ssm_num_blocks is not None
+                    and kv_cache_config.ssm_num_blocks > 0
+                ):
+                    new_tensors.append(
+                        replace(
+                            tensor,
+                            size=(
+                                resolved_ssm
+                                * tensor.size
+                                // kv_cache_config.ssm_num_blocks
+                            ),
+                        )
+                    )
+                else:
+                    new_tensors.append(tensor)
+            else:
+                new_tensors.append(
+                    replace(
+                        tensor,
+                        size=num_blocks * tensor.size // kv_cache_config.num_blocks,
+                    )
+                )
+        kv_cache_config.kv_cache_tensors = new_tensors
         groups = kv_cache_config.kv_cache_groups
         if groups:
-            # The null block is held back by the BlockPool, as in the capacity
-            # check of `get_kv_cache_configs`.
-            _check_enough_kv_cache_memory(
-                builder,
-                vllm_config,
-                groups,
-                (num_blocks - 1)
-                * _pool_bytes_per_block_from_builder(builder, vllm_config, groups),
-                after_warmup=True,
-            )
+            decoupled = _has_decoupled_ssm_groups(groups)
+            if decoupled:
+                # Validate the decoupled SSM pool separately and check primary
+                # usable bytes against primary groups only.
+                min_ssm_blocks, _ = _desired_ssm_num_blocks(
+                    vllm_config, _ssm_pool_groups(groups)
+                )
+                if resolved_ssm is None or resolved_ssm < min_ssm_blocks:
+                    raise ValueError(
+                        f"Decoupled SSM state pool has {resolved_ssm} slots, "
+                        f"which is smaller than the minimum {min_ssm_blocks} "
+                        "slots required to serve one request."
+                    )
+                groups = _primary_device_groups(groups)
+            if not decoupled or any(group.kv_cache_specs for group in groups):
+                _check_enough_kv_cache_memory(
+                    builder,
+                    vllm_config,
+                    groups,
+                    (num_blocks - 1)
+                    * _pool_bytes_per_block_from_builder(builder, vllm_config, groups),
+                    after_warmup=True,
+                )
         kv_cache_config.num_blocks = num_blocks
+        if resolved_ssm is not None and kv_cache_config.ssm_num_blocks is not None:
+            kv_cache_config.ssm_num_blocks = resolved_ssm
 
 
 def finalize_extensible_kv_cache(
@@ -1640,7 +2053,8 @@ def finalize_extensible_kv_cache(
     """Settle the KV cache size from the memory workers measured after warmup.
 
     Every rank must agree on one block count, so the minimum becomes the
-    scheduler's num_blocks; the caller commits it on the workers.
+    scheduler's num_blocks (and ssm_num_blocks for decoupled SSM pools); the
+    caller commits them on the workers.
     """
     # No measurements: the elastic-EP scale-up path skips warmup. Elastic EP
     # leaves the extensible KV cache off, so this branch is not reached; it
@@ -1652,11 +2066,36 @@ def finalize_extensible_kv_cache(
     )
     num_blocks = min(block_counts, default=scheduler_kv_cache_config.num_blocks)
     num_blocks = min(num_blocks, scheduler_kv_cache_config.num_blocks)
+
+    ssm_num_blocks = scheduler_kv_cache_config.ssm_num_blocks
+    if scheduler_kv_cache_config.has_decoupled_ssm_pool and ssm_num_blocks is not None:
+        ssm_block_counts = (
+            ssm_blocks
+            for times in compilation_times
+            if (ssm_blocks := getattr(times, "ssm_num_kv_blocks", None)) is not None
+        )
+        measured_ssm = min(ssm_block_counts, default=ssm_num_blocks)
+        ssm_num_blocks = min(measured_ssm, ssm_num_blocks)
+
     if vllm_config.model_config.original_max_model_len == -1:
         # The context length was fitted to the reserved capacity, before CUDA
         # graphs and warmup took their share; fit it again to the measured one.
         builder = get_kv_cache_config_builder(vllm_config)
-        groups_per_worker = [config.kv_cache_groups for config in kv_cache_configs]
+        groups_per_worker: list[list[KVCacheGroup]] = []
+        for config in kv_cache_configs:
+            groups = config.kv_cache_groups
+            if _has_decoupled_ssm_groups(groups):
+                # Fixed/decoupled SSM state slots live in their own pool, so
+                # auto-fit evaluates primary groups against primary usable
+                # bytes alone.
+                primary_groups = _primary_device_groups(groups)
+                groups_per_worker.append(
+                    primary_groups
+                    if any(g.kv_cache_specs for g in primary_groups)
+                    else []
+                )
+            else:
+                groups_per_worker.append(groups)
         available_memory = [
             (num_blocks - 1)
             * _pool_bytes_per_block_from_builder(builder, vllm_config, groups)
@@ -1668,7 +2107,10 @@ def finalize_extensible_kv_cache(
             builder, vllm_config, groups_per_worker, available_memory, after_warmup=True
         )
     shrink_kv_cache_configs(
-        vllm_config, kv_cache_configs + [scheduler_kv_cache_config], num_blocks
+        vllm_config,
+        kv_cache_configs + [scheduler_kv_cache_config],
+        num_blocks,
+        ssm_num_blocks=ssm_num_blocks,
     )
     vllm_config.cache_config.num_gpu_blocks = num_blocks
     if scheduler_kv_cache_config.kv_cache_groups:

@@ -1371,7 +1371,7 @@ class SpeculativeConfig:
             hf_config.update(
                 {"n_predict": n_predict, "architectures": ["MiniMaxM3MTP"]}
             )
-        if hf_config.model_type == "glm5_next":
+        if hf_config.model_type in ("glm5_next", "glm5_next_text"):
             hf_config.model_type = "glm5_next_mtp"
             text_config = hf_config.get_text_config()
             share_mtp_indices = getattr(

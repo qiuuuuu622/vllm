@@ -12,6 +12,7 @@ from transformers import Glm5NextTextConfig
 from vllm.config import (
     CacheConfig,
     VllmConfig,
+    get_current_vllm_config,
 )
 from vllm.distributed import (
     get_tensor_model_parallel_world_size,
@@ -33,6 +34,9 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.mla import MLAModules, MultiHeadLatentAttentionWrapper
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.model_executor.layers.quantization.dequant_linear import bf16_linear
+from vllm.model_executor.layers.quantization.online.base import (
+    OnlineQuantizationConfig,
+)
 from vllm.model_executor.layers.quantization.online.fp8 import OnlineLinearBase
 from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding, get_rope
 from vllm.model_executor.layers.sparse_attn_indexer import (
@@ -131,8 +135,7 @@ class Glm5NextIndexerCache(DeepseekV32IndexerCache):
     The indexer shares one block with the co-located MLA (a single
     `MLAAttentionSpec` / block_table), so `block_size` is the model-wide
     `cache_config.block_size`. DeepGEMM's paged-MQA kernel takes 32- or
-    64-state pages (only 64 on SM120), which `Glm5NextIndexerBackend`
-    declares as its kernel block sizes.
+    64-state pages. The indexer backend declares the sizes its reader supports.
     """
 
     def __init__(
@@ -149,6 +152,7 @@ class Glm5NextIndexerCache(DeepseekV32IndexerCache):
         )
         assert index_kpool > 1, "Glm5NextIndexerCache expects index_kpool > 1"
         self._index_kpool = index_kpool
+        self._backend = Glm5NextIndexerBackend.for_config(get_current_vllm_config())
 
     def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
         from dataclasses import replace
@@ -163,7 +167,7 @@ class Glm5NextIndexerCache(DeepseekV32IndexerCache):
         )
 
     def get_attn_backend(self):
-        return Glm5NextIndexerBackend
+        return self._backend
 
 
 class Glm5NextTailCache(DeepseekV32IndexerCache):
@@ -324,13 +328,28 @@ class Indexer(nn.Module):
         )
         register_low_batch_shape(hidden_size, self.head_dim, torch.bfloat16)
 
-        # no tensor parallel, just replicated
+        # No tensor parallel, replicated. Forward online quantization targets
+        # when the MLA layer suppresses the checkpoint quant_config (FP8/Quark).
+        wq_b_prefix = f"{prefix}.wq_b"
+        wq_b_quant_config = quant_config
+        if wq_b_quant_config is None and vllm_config.quant_config is not None:
+            online_cfg = (
+                vllm_config.quant_config
+                if isinstance(vllm_config.quant_config, OnlineQuantizationConfig)
+                else vllm_config.quant_config.online_quantization_config
+            )
+            if (
+                online_cfg is not None
+                and online_cfg.resolve_quant_method_cls(ReplicatedLinear, wq_b_prefix)
+                is not None
+            ):
+                wq_b_quant_config = vllm_config.quant_config
         self.wq_b = ReplicatedLinear(
             self.q_lora_rank,
             self.head_dim * self.n_head,
             bias=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.wq_b",
+            quant_config=wq_b_quant_config,
+            prefix=wq_b_prefix,
         )
         # wk + weights_proj run as one BF16 GEMM (wk_weights_proj); unlike the
         # rest of the indexer, wk may be block-FP8 in the checkpoint

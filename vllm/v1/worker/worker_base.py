@@ -46,6 +46,10 @@ class CompilationTimes(NamedTuple):
     num_kv_blocks: int | None = None
     """KV cache blocks that fit in the memory measured after warmup, reported
     by workers with an extensible KV cache."""
+    ssm_num_kv_blocks: int | None = None
+    """Decoupled SSM state pool slots that fit in the memory measured after
+    warmup, reported alongside `num_kv_blocks` when decoupled SSM pools are
+    active."""
 
 
 class WorkerBase:
@@ -146,7 +150,9 @@ class WorkerBase:
     def disable_extensible_kv_cache(self) -> None:
         self.vllm_config.cache_config.enable_extensible_kv_cache = False
 
-    def extend_kv_cache(self, num_blocks: int) -> None:
+    def extend_kv_cache(
+        self, num_blocks: int, ssm_num_blocks: int | None = None
+    ) -> None:
         """Commit the final size of an extensible KV cache."""
         raise NotImplementedError(
             f"{type(self).__name__} does not support the extensible KV cache."
@@ -400,11 +406,16 @@ class WorkerWrapperBase:
         with set_current_vllm_config(self.vllm_config):
             self.worker.initialize_from_config(kv_cache_config)  # type: ignore
 
-    def extend_kv_cache(self, num_blocks: int) -> None:
+    def extend_kv_cache(
+        self, num_blocks: int, ssm_num_blocks: int | None = None
+    ) -> None:
         # The KV connector created here reads the current config.
         assert self.vllm_config is not None
         with set_current_vllm_config(self.vllm_config):
-            self.worker.extend_kv_cache(num_blocks)  # type: ignore
+            if ssm_num_blocks is None:
+                self.worker.extend_kv_cache(num_blocks)  # type: ignore
+            else:
+                self.worker.extend_kv_cache(num_blocks, ssm_num_blocks)  # type: ignore
 
     def init_device(self):
         assert self.vllm_config is not None

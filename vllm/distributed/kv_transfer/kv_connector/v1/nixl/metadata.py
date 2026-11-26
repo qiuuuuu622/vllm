@@ -95,6 +95,8 @@ class NixlAgentMetadata:
     layer_group_ids: dict[str, int] = field(default_factory=dict)
     # Packed member -> (byte offset in its region's block, bytes per page).
     packed_member_layouts: dict[str, tuple[int, int]] = field(default_factory=dict)
+    # Capacity in state slots of a decoupled SSM state pool (None when coupled).
+    ssm_num_blocks: int | None = None
 
 
 @dataclass

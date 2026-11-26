@@ -212,6 +212,7 @@ if TYPE_CHECKING:
     VLLM_SP_MOE_WITHOUT_DP: bool = False
     VLLM_DSV41_TOKEN_PARALLEL: bool = False
     VLLM_DSV41_MXFP8_KV: bool = False
+    VLLM_MHC_TILELANG_L2_CHUNK_TOKENS: int = 0
     VLLM_STRICT_QUANT_SCHEME: bool = False
     VLLM_DEEPEPLL_NVFP4_DISPATCH: bool = False
     VLLM_V1_USE_OUTLINES_CACHE: bool = False
@@ -294,6 +295,7 @@ if TYPE_CHECKING:
         | None
     ) = None
     VLLM_SSM_CONV_STATE_LAYOUT: Literal["SD", "DS"] | None = None
+    VLLM_DECOUPLE_SSM_KV_PAGES: bool = False
     VLLM_COMPUTE_NANS_IN_LOGITS: bool = False
     VLLM_RAISE_ON_LOGIT_NANS: bool = False
     VLLM_CONFIDENTIAL_COMPUTE: str | None = None
@@ -348,6 +350,8 @@ if TYPE_CHECKING:
     VLLM_USE_NCCL_SYMM_MEM: bool = False
     VLLM_NCCL_INCLUDE_PATH: str | None = None
     VLLM_GC_DEBUG: str = ""
+    VLLM_WORKER_GC_FREEZE: bool = False
+    VLLM_WORKER_GC_INTERVAL_STEPS: int = 0
     VLLM_DEBUG_WORKSPACE: bool = False
     VLLM_DISABLE_SHARED_EXPERTS_STREAM: bool = False
     VLLM_DISABLE_DSV4_MEGAMOE_SHARED_EXPERT_FUSION: bool = False
@@ -1846,6 +1850,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # instead of the V4 ones (584 B). Prefill and decode engines that share KV
     # must agree.
     "VLLM_DSV41_MXFP8_KV": lambda: bool(int(os.getenv("VLLM_DSV41_MXFP8_KV", "0"))),
+    # Opt-in token chunk size for L2-resident TileLang + DeepGEMM mHC prefill
+    # passes (`mhc_pre_tilelang` and `_mhc_fused_post_pre_tilelang_impl`).
+    # 0 keeps the default policy; a positive integer chunks batches larger than
+    # the configured token count.
+    "VLLM_MHC_TILELANG_L2_CHUNK_TOKENS": lambda: int(
+        os.getenv("VLLM_MHC_TILELANG_L2_CHUNK_TOKENS", "0")
+    ),
     # Forbid kernels that run a different activation quantization than the
     # checkpoint or quantization config requests (e.g. Marlin running FP8 W8A8
     # layers as W8A16). Otherwise such fallbacks are allowed with a warning.
@@ -2140,6 +2151,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_SSM_CONV_STATE_LAYOUT": env_with_choices(
         "VLLM_SSM_CONV_STATE_LAYOUT", None, ["SD", "DS"]
     ),
+    # Allocate a dedicated fixed-size SSM/Mamba state pool decoupled from
+    # fine-grained attention KV cache pages in hybrid models.
+    "VLLM_DECOUPLE_SSM_KV_PAGES": lambda: (
+        os.getenv("VLLM_DECOUPLE_SSM_KV_PAGES", "0").strip().lower() in ("1", "true")
+    ),
     # Enable checking whether the generated logits contain NaNs,
     # indicating corrupted output. Useful for debugging low level bugs
     # or bad hardware but it may add compute overhead.
@@ -2389,6 +2405,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # - VLLM_GC_DEBUG='{"top_objects":5}': enable GC debugger with
     #                                      top 5 collected objects
     "VLLM_GC_DEBUG": lambda: os.getenv("VLLM_GC_DEBUG", ""),
+    # Freeze the post-warmup heap and disable automatic generational GC in
+    # GPU workers to prevent unsynchronized per-rank pauses across EP/DP ranks.
+    "VLLM_WORKER_GC_FREEZE": lambda: bool(int(os.getenv("VLLM_WORKER_GC_FREEZE", "0"))),
+    # Deterministic step interval for coordinated manual gc.collect() across
+    # worker ranks when > 0 (implies VLLM_WORKER_GC_FREEZE behavior).
+    "VLLM_WORKER_GC_INTERVAL_STEPS": lambda: int(
+        os.getenv("VLLM_WORKER_GC_INTERVAL_STEPS", "0")
+    ),
     # Debug workspace allocations.
     # logging of workspace resize operations.
     "VLLM_DEBUG_WORKSPACE": lambda: bool(int(os.getenv("VLLM_DEBUG_WORKSPACE", "0"))),

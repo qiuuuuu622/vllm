@@ -36,6 +36,32 @@ def _decode(rows: torch.Tensor) -> torch.Tensor:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("fmt", ["nvfp4_ds_mla", "mxfp6_ds_mla"])
+def test_fused_rotation_preserves_packed_basis_rows(fmt):
+    # A signed basis selects one Hadamard row; compare the full wire record.
+    width = 512
+    x = torch.eye(width, device="cuda", dtype=torch.bfloat16)
+    x[::2] *= -8
+    x[0].zero_()
+    ref = latent_rotation(width, x.device).clone()
+    ref[::2] *= -8
+    ref[0].zero_()
+    slots = torch.arange(width - 1, -1, -1, device=x.device)
+    slots[1] = -1
+    row_bytes = packed_mla_row_bytes(fmt, 0)
+    packed = torch.full((8, 64, row_bytes), 0xA5, dtype=torch.uint8, device=x.device)
+    expected = torch.full_like(packed, 0xA5)
+    if fmt == "nvfp4_ds_mla":
+        pe = x[:, :0]
+        write_nvfp4_mla_cache(x, pe, packed, slots, rotate=True)
+        write_nvfp4_mla_cache(ref, pe, expected, slots)
+    else:
+        write_mxfp6_mla_cache(x, packed, slots, rotate=True)
+        write_mxfp6_mla_cache(ref, expected, slots)
+    assert torch.equal(packed, expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("rope_dim", [0, 64])
 def test_rows_match_reference_quantizer(rope_dim: int):
     torch.manual_seed(0)
@@ -90,7 +116,7 @@ def test_flashinfer_sm120_reads_written_rows(rope_dim: int, route: str, rotate: 
     cache = torch.zeros(num_rows // 64, 64, row_bytes, dtype=torch.uint8, device="cuda")
     rotation = latent_rotation(512, torch.device("cuda")) if rotate else None
     slots = torch.arange(num_rows, device="cuda")
-    write_nvfp4_mla_cache(latent, k_pe, cache, slots, rotation)
+    write_nvfp4_mla_cache(latent, k_pe, cache, slots, rotate=rotate)
 
     stored = _decode(cache.view(-1, row_bytes))
     # The reference attends the stored latents in the original basis.
@@ -190,7 +216,7 @@ def test_flashinfer_sm120_reads_mxfp6_rows(route: str):
     cache = torch.zeros(num_rows // 64, 64, 400, dtype=torch.uint8, device="cuda")
     rotation = latent_rotation(512, torch.device("cuda"))
     write_mxfp6_mla_cache(
-        latent, cache, torch.arange(num_rows, device="cuda"), rotation
+        latent, cache, torch.arange(num_rows, device="cuda"), rotate=True
     )
 
     kv = _decode_mxfp6(cache.view(-1, 400)) @ rotation.T

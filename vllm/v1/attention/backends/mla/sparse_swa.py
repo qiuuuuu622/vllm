@@ -238,9 +238,8 @@ class DeepseekSparseSWAMetadata:
     max_decode_query_len: int = 1
     flashinfer_decode_topk_lens: torch.Tensor | None = None
     flashinfer_decode_seq_lens: torch.Tensor | None = None
-    # The SWA indices as rows of a cache of inline records, by phase: mapped by
-    # the first layer that reads them in a step, then shared.
-    record_rows: dict[str, torch.Tensor] = field(default_factory=dict)
+    # Physical inline-record indices shared by phase and block stride in rows.
+    record_rows: dict[tuple[str, int], torch.Tensor] = field(default_factory=dict)
 
     # Pre-computed prefill metadata shared across all DeepseekV4 attention layers.
     prefill_seq_lens: torch.Tensor | None = None

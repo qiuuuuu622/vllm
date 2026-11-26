@@ -118,6 +118,7 @@ class SchedulerConfig:
     pp_microbatch_min_tokens: int = Field(default=4096, ge=0)
     """Pipeline parallelism only. Size prefill chunks at the uncached prefill
     backlog / pp_size, but not below this value, so they fill every stage.
+    Hybrid models with Mamba prefix caching floor it at the KV block size.
     0 disables."""
 
     max_num_queued_reqs: int | None = Field(default=None, ge=0)
