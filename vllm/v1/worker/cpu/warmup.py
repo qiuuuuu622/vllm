@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -26,6 +26,44 @@ from vllm.v1.request import Request
 
 if TYPE_CHECKING:
     from vllm.v1.worker.cpu.standalone_model_runner import StandaloneCPUModelRunner
+
+
+def _group_pool(group: KVCacheGroup) -> str:
+    if group.ssm_state_pool:
+        return "ssm"
+    if group.host_resident:
+        return "host"
+    return "primary"
+
+
+def _sum_blocks_by_pool(
+    groups: Sequence[KVCacheGroup], counts: Sequence[int]
+) -> dict[str, int]:
+    totals = {"primary": 0, "ssm": 0, "host": 0}
+    for group, count in zip(groups, counts, strict=True):
+        totals[_group_pool(group)] += count
+    return totals
+
+
+class _WarmupBlockAllocator:
+    """Assigns distinct non-null block IDs per independent KV cache pool."""
+
+    def __init__(self) -> None:
+        self._next_block_id: dict[str, int] = {}
+
+    def alloc(self, group: KVCacheGroup, num_blocks: int) -> list[int]:
+        pool = _group_pool(group)
+        start = self._next_block_id.get(pool, 1)
+        self._next_block_id[pool] = start + num_blocks
+        return list(range(start, start + num_blocks))
+
+    def alloc_groups(
+        self, groups: Sequence[KVCacheGroup], counts: Sequence[int]
+    ) -> tuple[list[int], ...]:
+        return tuple(
+            self.alloc(group, count)
+            for group, count in zip(groups, counts, strict=True)
+        )
 
 
 def _reserved_block_count(
@@ -101,7 +139,17 @@ def warmup_kernels(
     block_count = _warmup_block_counter(model_runner)
     prefill_block_counts = [block_count(prompt_len, g) for g in kv_cache_groups]
     decode_block_counts = [block_count(decode_len, g) for g in kv_cache_groups]
-    max_blocks_per_req = sum(decode_block_counts)
+    per_req_by_pool = _sum_blocks_by_pool(kv_cache_groups, decode_block_counts)
+    kv_cache_config = model_runner.kv_cache_config
+    has_ssm = bool(
+        getattr(kv_cache_config, "has_decoupled_ssm_pool", False)
+        and getattr(kv_cache_config, "ssm_num_blocks", None) is not None
+    )
+    capacities: dict[str, int | None] = {
+        "primary": kv_cache_config.num_blocks,
+        "ssm": kv_cache_config.ssm_num_blocks if has_ssm else None,
+        "host": getattr(kv_cache_config, "hisparse_host_num_blocks", None),
+    }
 
     num_reqs = min(
         model_runner.scheduler_config.max_num_seqs,
@@ -109,11 +157,11 @@ def warmup_kernels(
         // max(prompt_len, decode_query_len),
     )
     null_blocks = model_runner.block_tables.redirect_writes_to_null_block
-    if max_blocks_per_req > 0 and not null_blocks:
-        num_reqs = min(
-            num_reqs,
-            max(1, (model_runner.kv_cache_config.num_blocks - 1) // max_blocks_per_req),
-        )
+    if any(per_req_by_pool.values()) and not null_blocks:
+        for pool, per_req in per_req_by_pool.items():
+            cap = capacities[pool]
+            if per_req > 0 and cap is not None:
+                num_reqs = min(num_reqs, max(1, (cap - 1) // per_req))
 
     req_ids = [f"_warmup_{i}_" for i in range(num_reqs)]
     if model_runner.is_pooling_model:
@@ -127,11 +175,7 @@ def warmup_kernels(
         sampling_params = SamplingParams.for_sampler_warmup()
         pooling_params = None
 
-    next_block_id = 1
-
-    def _alloc_blocks(num_blocks: int) -> list[int]:
-        nonlocal next_block_id
-        return list(range(next_block_id, next_block_id := next_block_id + num_blocks))
+    allocator = _WarmupBlockAllocator()
 
     if model_runner.kv_block_zeroer is not None:
         model_runner.kv_block_zeroer.warmup(model_runner.kv_cache_config.num_blocks)
@@ -145,7 +189,7 @@ def warmup_kernels(
                 pooling_params,
                 mm_features=warmup_mm_features,
             ),
-            block_ids=tuple(_alloc_blocks(n) for n in prefill_block_counts),
+            block_ids=allocator.alloc_groups(kv_cache_groups, prefill_block_counts),
             prefill_token_ids=prompt_token_ids,
         )
         for i in range(num_reqs)
@@ -193,7 +237,9 @@ def warmup_kernels(
                         for group, held in zip(kv_cache_groups, req_blocks[i])
                     ]
                     cached_req_data.new_block_ids.append(
-                        tuple(_alloc_blocks(n) for n in deltas) if any(deltas) else None
+                        allocator.alloc_groups(kv_cache_groups, deltas)
+                        if any(deltas)
+                        else None
                     )
                     req_blocks[i] = [
                         held + delta for held, delta in zip(req_blocks[i], deltas)

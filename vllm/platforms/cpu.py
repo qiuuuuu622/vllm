@@ -576,7 +576,10 @@ class CpuPlatform(Platform):
 
         # reconcile attention and mamba page sizes
         pre_block_size = cache_config.block_size
-        cls._align_hybrid_block_size(vllm_config, backend_classes[0])
+        if cls._use_decoupled_ssm_kv_pages(vllm_config):
+            cls._configure_decoupled_ssm_block_size(vllm_config, backend_classes)
+        else:
+            cls._align_hybrid_block_size(vllm_config, backend_classes[0])
         cls._check_aligned_block_size(vllm_config, backend_classes, pre_block_size)
 
     @classmethod

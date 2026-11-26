@@ -231,28 +231,13 @@ class EngineCoreSentinel:
     def _clear_contaminated_blocks(self) -> None:
         """Evict KV blocks possibly contaminated by the failed step."""
         scheduler = cast("Scheduler", self.engine.scheduler)
-        kv_cache_manager = scheduler.kv_cache_manager
-        dirty_block_ids: set[int] = set()
-
         for request in scheduler.running:
-            num_written = request.num_in_flight_tokens
-            if num_written <= 0:
-                continue
-            start = max(request.num_computed_tokens - num_written, 0)
-            end = request.num_computed_tokens - 1
-
-            for mgr in kv_cache_manager.coordinator.single_type_managers:
-                blocks = mgr.req_to_blocks.get(request.request_id)
-                if not blocks:
-                    continue
-                blk_start = start // mgr.block_size
-                blk_end = end // mgr.block_size
-                for blk in blocks[blk_start : blk_end + 1]:
-                    if not blk.is_null:
-                        dirty_block_ids.add(blk.block_id)
-
-        if dirty_block_ids:
-            kv_cache_manager.evict_blocks(dirty_block_ids)
+            if request.num_in_flight_tokens > 0:
+                end = request.num_computed_tokens
+                start = max(end - request.num_in_flight_tokens, 0)
+                scheduler.kv_cache_manager.coordinator.evict_written_blocks(
+                    request.request_id, start, end
+                )
 
     def _install_executor_failure_callback(self) -> None:
         """Report executor failure to the sentinel as well.

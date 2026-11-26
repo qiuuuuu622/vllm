@@ -124,9 +124,11 @@ from vllm.v1.outputs import (
 )
 from vllm.v1.utils import report_usage_stats
 from vllm.v1.worker.extensible_kv_cache import (
+    committable_decoupled_blocks,
     extend_kv_cache,
     kv_cache_export_handle_types,
     kv_cache_lent_for_weight_update,
+    measure_decoupled_kv_cache_blocks,
     measure_kv_cache_blocks,
     pad_kv_cache_segments,
     registers_kv_cache_memory,
@@ -385,6 +387,11 @@ class Worker(WorkerBase):
         extensible_kv_cache = getattr(self.model_runner, "extensible_kv_cache", None)
         if extensible_kv_cache is not None:
             extensible_kv_cache.release_physical()
+        ssm_extensible_kv_cache = getattr(
+            self.model_runner, "ssm_extensible_kv_cache", None
+        )
+        if ssm_extensible_kv_cache is not None:
+            ssm_extensible_kv_cache.release_physical()
         self.sleep_mode_backend.suspend(discardable)
         if self.vllm_config.model_config.enable_nccl_comm_suspend:
             suspend_device_comms()
@@ -413,6 +420,11 @@ class Worker(WorkerBase):
         extensible_kv_cache = getattr(self.model_runner, "extensible_kv_cache", None)
         if extensible_kv_cache is not None and wake_kv_cache:
             extensible_kv_cache.recommit()
+        ssm_extensible_kv_cache = getattr(
+            self.model_runner, "ssm_extensible_kv_cache", None
+        )
+        if ssm_extensible_kv_cache is not None and wake_kv_cache:
+            ssm_extensible_kv_cache.recommit()
         if has_kv_transfer_group() and wake_kv_cache:
             get_kv_transfer_group().restore_kv_caches()
         if self.vllm_config.model_config.enable_nccl_comm_suspend:
@@ -430,6 +442,11 @@ class Worker(WorkerBase):
         extensible_kv_cache = getattr(self.model_runner, "extensible_kv_cache", None)
         if extensible_kv_cache is not None and "kv_cache" in tags:
             extensible_kv_cache.release_physical()
+        ssm_extensible_kv_cache = getattr(
+            self.model_runner, "ssm_extensible_kv_cache", None
+        )
+        if ssm_extensible_kv_cache is not None and "kv_cache" in tags:
+            ssm_extensible_kv_cache.release_physical()
         self.sleep_mode_backend.discard(tags)
 
     def checkpoint_prepare(self) -> None:
@@ -733,6 +750,9 @@ class Worker(WorkerBase):
                 self.model_runner.get_model(),
                 reclaimable=self._kv_cache_reclaimable,
                 fail_if_short=True,
+                ssm_kv_cache=getattr(
+                    self.model_runner, "ssm_extensible_kv_cache", None
+                ),
             )
             if is_checkpoint_format
             else nullcontext()
@@ -1020,14 +1040,40 @@ class Worker(WorkerBase):
                 # Warmup commits blocks as it goes; keep the profiled activation
                 # peak free for the steps it runs.
                 kv_cache = self.model_runner.extensible_kv_cache
-                assert kv_cache is not None
-                kv_cache.reserved_headroom_bytes = getattr(
-                    self, "peak_activation_memory", 0
+                ssm_kv_cache = getattr(
+                    self.model_runner, "ssm_extensible_kv_cache", None
                 )
+                assert kv_cache is not None or ssm_kv_cache is not None
+                peak_activation = getattr(self, "peak_activation_memory", 0)
+                if kv_cache is not None:
+                    kv_cache.reserved_headroom_bytes = peak_activation
+                if ssm_kv_cache is not None:
+                    ssm_kv_cache.reserved_headroom_bytes = peak_activation
                 # Every rank must warm up the same shapes.
-                kv_cache.warmup_committable_blocks = _min_across_ranks(
-                    kv_cache.committable_blocks()
-                )
+                if kv_cache_config.has_decoupled_ssm_pool:
+                    primary_committable, ssm_committable = committable_decoupled_blocks(
+                        kv_cache, ssm_kv_cache
+                    )
+                    if kv_cache is not None:
+                        assert primary_committable is not None
+                        kv_cache.warmup_committable_blocks = _min_across_ranks(
+                            primary_committable
+                        )
+                    else:
+                        _min_across_ranks(kv_cache_config.num_blocks)
+                    if ssm_kv_cache is not None:
+                        assert ssm_committable is not None
+                        ssm_kv_cache.warmup_committable_blocks = _min_across_ranks(
+                            ssm_committable
+                        )
+                    else:
+                        assert kv_cache_config.ssm_num_blocks is not None
+                        _min_across_ranks(kv_cache_config.ssm_num_blocks)
+                else:
+                    assert kv_cache is not None
+                    kv_cache.warmup_committable_blocks = _min_across_ranks(
+                        kv_cache.committable_blocks()
+                    )
             else:
                 self.model_runner.initialize_kv_cache(
                     kv_cache_config, kv_cache_allocation_context=allocation_context
@@ -1070,9 +1116,16 @@ class Worker(WorkerBase):
             self._external_weight_charges.current_bytes,
         )
 
-    def extend_kv_cache(self, num_blocks: int) -> None:
+    def extend_kv_cache(
+        self, num_blocks: int, ssm_num_blocks: int | None = None
+    ) -> None:
         """Commit the final size of an extensible KV cache."""
-        extend_kv_cache(self.model_runner, self._kv_cache_config, num_blocks)
+        extend_kv_cache(
+            self.model_runner,
+            self._kv_cache_config,
+            num_blocks,
+            ssm_num_blocks=ssm_num_blocks,
+        )
         self.cache_config.num_gpu_blocks = num_blocks
         if getattr(self.model_runner, "adaptive_verification", None) is not None:
             # Capture profiled step costs with only a block or two committed,
@@ -1145,11 +1198,16 @@ class Worker(WorkerBase):
             warmup_kernels(self.model_runner, self.execute_model, self.sample_tokens)
         if self.cache_config.enable_extensible_kv_cache:
             kv_cache = self.model_runner.extensible_kv_cache
-            assert kv_cache is not None
+            ssm_kv_cache = getattr(self.model_runner, "ssm_extensible_kv_cache", None)
+            anchor_kv_cache = kv_cache or ssm_kv_cache
+            assert anchor_kv_cache is not None
             # The blocks warmup_kernels committed hold garbage and can take
             # nearly all the memory warmup may commit: release them, so the
             # sizing steps run beside only the blocks they address.
-            kv_cache.commit(kv_cache.min_committed_blocks, shrink=True)
+            if kv_cache is not None:
+                kv_cache.commit(kv_cache.min_committed_blocks, shrink=True)
+            if ssm_kv_cache is not None:
+                ssm_kv_cache.commit(ssm_kv_cache.min_committed_blocks, shrink=True)
             # Null stale ids past each row's last block, which the shrink unmapped:
             # some kernels load whole KV tiles (e.g. AITER on gfx950, ROCm/aiter#8033).
             self.model_runner.block_tables.clear_input_block_tables()
@@ -1158,13 +1216,16 @@ class Worker(WorkerBase):
             )
             # Measure before capture, whose persistent allocations would
             # hide part of the peak from a later peak - current.
-            kv_cache.record_transient_peak()
+            anchor_kv_cache.record_transient_peak()
             if not self.model_config.enforce_eager:
                 # Warmup's blocks hold garbage and capture addresses only the
                 # null block: release them so the graphs fit (encoder graphs
                 # can take GiBs). extend_kv_cache commits the size measured
                 # after capture.
-                kv_cache.commit(kv_cache.min_committed_blocks, shrink=True)
+                if kv_cache is not None:
+                    kv_cache.commit(kv_cache.min_committed_blocks, shrink=True)
+                if ssm_kv_cache is not None:
+                    ssm_kv_cache.commit(ssm_kv_cache.min_committed_blocks, shrink=True)
 
         cuda_graph_memory_bytes = 0
         if not self.model_config.enforce_eager:
@@ -1304,24 +1365,39 @@ class Worker(WorkerBase):
         enable_gpu_sync_check()
 
         num_kv_blocks = None
+        ssm_num_kv_blocks = None
         if self.cache_config.enable_extensible_kv_cache:
             kv_cache = self.model_runner.extensible_kv_cache
-            assert kv_cache is not None
-            # Every rank must size the KV cache identically.
-            num_kv_blocks = _min_across_ranks(
-                measure_kv_cache_blocks(
+            ssm_kv_cache = getattr(self.model_runner, "ssm_extensible_kv_cache", None)
+            if self.model_runner.kv_cache_config.has_decoupled_ssm_pool:
+                num_kv_blocks, ssm_num_kv_blocks = measure_decoupled_kv_cache_blocks(
                     kv_cache,
+                    ssm_kv_cache,
+                    self.model_runner.kv_cache_config,
                     self.vllm_config,
                     self.device,
                     init_free_memory=self.init_free_memory,
                     requested_memory=int(self.requested_memory),
+                    min_across_ranks=_min_across_ranks,
                 )
-            )
+            else:
+                assert kv_cache is not None
+                # Every rank must size the KV cache identically.
+                num_kv_blocks = _min_across_ranks(
+                    measure_kv_cache_blocks(
+                        kv_cache,
+                        self.vllm_config,
+                        self.device,
+                        init_free_memory=self.init_free_memory,
+                        requested_memory=int(self.requested_memory),
+                    )
+                )
 
         return CompilationTimes(
             language_model=self.compilation_config.compilation_time,
             encoder=self.compilation_config.encoder_compilation_time,
             num_kv_blocks=num_kv_blocks,
+            ssm_num_kv_blocks=ssm_num_kv_blocks,
         )
 
     def _maybe_activate_jit_monitor(self) -> None:
@@ -1852,6 +1928,9 @@ class Worker(WorkerBase):
                 draft_model or self.model_runner.get_model(),
                 reclaimable=self._kv_cache_reclaimable,
                 fail_if_short=False,
+                ssm_kv_cache=getattr(
+                    self.model_runner, "ssm_extensible_kv_cache", None
+                ),
             )
         )
         self._weight_update_active = True

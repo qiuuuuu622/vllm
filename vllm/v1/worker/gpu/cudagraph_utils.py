@@ -1210,7 +1210,11 @@ def _extrapolate_full_graph_memory(mem_samples: list[int], total_graphs: int) ->
 def _init_minimal_kv_cache_for_profiling(runner: "GPUModelRunner") -> None:
     """Allocate the smallest KV cache that still lets every graph be captured."""
     from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
-    from vllm.v1.core.kv_cache_planning import get_kv_cache_groups_from_builder
+    from vllm.v1.core.kv_cache_planning import (
+        _build_decoupled_ssm_kv_cache_config,
+        _has_decoupled_ssm_groups,
+        get_kv_cache_groups_from_builder,
+    )
 
     builder = get_kv_cache_config_builder(runner.vllm_config)
     kv_cache_groups = get_kv_cache_groups_from_builder(
@@ -1221,9 +1225,19 @@ def _init_minimal_kv_cache_for_profiling(runner: "GPUModelRunner") -> None:
         min(runner.max_num_reqs, runner.compilation_config.max_cudagraph_capture_size)
         or 1
     )
-    minimal_config = builder.get_kv_cache_config_from_groups(
-        runner.vllm_config, kv_cache_groups, num_blocks=min_blocks
-    )
+    if _has_decoupled_ssm_groups(kv_cache_groups):
+        # Profiling captures throwaway graphs only; avoid allocating the full
+        # production SSM state pool during CUDA graph memory estimation.
+        minimal_config = _build_decoupled_ssm_kv_cache_config(
+            runner.vllm_config,
+            kv_cache_groups,
+            attn_num_blocks=min_blocks,
+            ssm_num_blocks=min_blocks + 1,
+        )
+    else:
+        minimal_config = builder.get_kv_cache_config_from_groups(
+            runner.vllm_config, kv_cache_groups, num_blocks=min_blocks
+        )
 
     runner.initialize_kv_cache(minimal_config, is_profiling=True)
     runner.cache_config.num_gpu_blocks = minimal_config.num_blocks
@@ -1237,6 +1251,10 @@ def _teardown_profiling_state(runner: "GPUModelRunner") -> None:
         runner.model_state._mamba_ctx = None
     if hasattr(runner, "kv_caches"):
         runner.kv_caches.clear()
+    if hasattr(runner, "primary_kv_caches"):
+        runner.primary_kv_caches.clear()
+    if hasattr(runner, "ssm_kv_caches"):
+        runner.ssm_kv_caches.clear()
     if hasattr(runner, "attn_groups"):
         runner.attn_groups.clear()
     if hasattr(runner, "kv_cache_config"):

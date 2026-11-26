@@ -1166,18 +1166,26 @@ def get_max_concurrency_for_kv_cache_config(
     """
     num_blocks_per_request = 0
     host_blocks_per_request = 0
+    ssm_blocks_per_request = 0
     for group in kv_cache_config.kv_cache_groups:
         required = group.max_allocated_blocks_per_request(vllm_config)
         if group.host_resident:
             host_blocks_per_request += required
+        elif group.ssm_state_pool:
+            ssm_blocks_per_request += required
         else:
             num_blocks_per_request += required
-    limits = [kv_cache_config.num_blocks / num_blocks_per_request]
+    limits = []
+    if num_blocks_per_request:
+        limits.append(kv_cache_config.num_blocks / num_blocks_per_request)
     if host_blocks_per_request:
         assert kv_cache_config.hisparse_host_num_blocks is not None
         limits.append(
             kv_cache_config.hisparse_host_num_blocks / host_blocks_per_request
         )
+    if ssm_blocks_per_request:
+        assert kv_cache_config.ssm_num_blocks is not None
+        limits.append(kv_cache_config.ssm_num_blocks / ssm_blocks_per_request)
     return min(limits)
 
 
@@ -1190,6 +1198,10 @@ def generate_scheduler_kv_cache_config(
     )
     assert all(
         cfg.hisparse_host_num_blocks == kv_cache_configs[0].hisparse_host_num_blocks
+        for cfg in kv_cache_configs
+    )
+    assert all(
+        cfg.ssm_num_blocks == kv_cache_configs[0].ssm_num_blocks
         for cfg in kv_cache_configs
     )
     # Worker configs share scheduler geometry and the resolved zeroing

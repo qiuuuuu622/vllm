@@ -1307,6 +1307,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             region_num_blocks=stage.region_num_blocks,
             pairs=(pairs.remote, pairs.group),
             ssm_regions=pairs.remote_ssm_regions,
+            ssm_num_blocks=stage.ssm_num_blocks,
         )
         local_block_descs_ids = self._compute_desc_ids(
             block_ids=local_block_ids,
@@ -1315,6 +1316,10 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             physical_blocks_per_logical=self._physical_blocks_per_logical_kv_block,
             region_num_blocks=self.region_num_blocks,
             pairs=(pairs.local, pairs.group),
+            ssm_num_blocks=(
+                self._ssm_num_blocks if self._has_decoupled_ssm_pool else None
+            ),
+            ssm_only_regions=self._decoupled_ssm_only_regions or None,
         )
 
         assert len(local_block_descs_ids) == len(remote_block_descs_ids)
