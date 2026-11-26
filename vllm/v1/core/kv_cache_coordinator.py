@@ -139,13 +139,30 @@ class KVCacheCoordinator(ABC):
             metrics_collector=metrics_collector,
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
         )
+        self.ssm_block_pool: BlockPool | None = (
+            BlockPool(
+                num_gpu_blocks=kv_cache_config.ssm_num_blocks,
+                enable_caching=enable_caching,
+                hash_block_size=hash_block_size,
+                enable_kv_cache_events=enable_kv_cache_events,
+                metrics_collector=None,
+                num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+            )
+            if kv_cache_config.has_decoupled_ssm_pool
+            and kv_cache_config.ssm_num_blocks is not None
+            else None
+        )
 
         self.single_type_managers = tuple(
             create_single_type_manager(
                 kv_cache_group,
                 max_in_flight_tokens=max_in_flight_tokens,
                 max_model_len=max_model_len,
-                block_pool=self.block_pool,
+                block_pool=(
+                    self.ssm_block_pool
+                    if kv_cache_group.ssm_state_pool and self.ssm_block_pool is not None
+                    else self.block_pool
+                ),
                 enable_caching=enable_caching,
                 kv_cache_group_id=i,
                 dcp_world_size=dcp_world_size,
@@ -166,6 +183,58 @@ class KVCacheCoordinator(ABC):
         _validate_prefix_cache_retention_interval(
             self.retention_interval, self.scheduler_block_size, kv_cache_config
         )
+
+    def get_num_blocks_to_allocate_by_pool(
+        self,
+        request_id: str,
+        num_tokens: int,
+        new_computed_blocks: tuple[Sequence[KVCacheBlock], ...],
+        num_encoder_tokens: int,
+        total_computed_tokens: int,
+        num_local_computed_tokens: int,
+        num_tokens_main_model: int,
+        apply_admission_cap: bool = False,
+        prefill_end: int = 0,
+    ) -> dict[BlockPool, int]:
+        """Get the number of blocks to allocate grouped by owning BlockPool."""
+        blocks_by_pool: dict[BlockPool, int] = {self.block_pool: 0}
+        if self.ssm_block_pool is not None:
+            blocks_by_pool[self.ssm_block_pool] = 0
+        if self.retention_interval != 0:
+            prefill_end = 0
+        for i, manager in enumerate(self.single_type_managers):
+            pool = manager.block_pool
+            if isinstance(manager, CrossAttentionManager):
+                needed = manager.get_num_blocks_to_allocate(
+                    request_id,
+                    num_encoder_tokens,
+                    [],
+                    0,
+                    0,
+                    num_encoder_tokens,
+                    apply_admission_cap=apply_admission_cap,
+                )
+            else:
+                reservation = (
+                    manager.get_num_blocks_to_reserve(request_id, num_tokens)
+                    if apply_admission_cap
+                    else None
+                )
+                if reservation is not None:
+                    needed = reservation
+                else:
+                    needed = manager.get_num_blocks_to_allocate(
+                        request_id,
+                        num_tokens,
+                        new_computed_blocks[i],
+                        total_computed_tokens,
+                        num_local_computed_tokens,
+                        num_tokens_main_model,
+                        apply_admission_cap=apply_admission_cap,
+                        prefill_end=prefill_end,
+                    )
+            blocks_by_pool[pool] = blocks_by_pool.get(pool, 0) + needed
+        return blocks_by_pool
 
     def get_num_blocks_to_allocate(
         self,
@@ -209,41 +278,17 @@ class KVCacheCoordinator(ABC):
             The number of blocks to allocate.
 
         """
-        num_blocks_to_allocate = 0
-        if self.retention_interval != 0:
-            prefill_end = 0
-        for i, manager in enumerate(self.single_type_managers):
-            if isinstance(manager, CrossAttentionManager):
-                # For cross-attention, we issue a single static allocation
-                # of blocks based on the number of encoder input tokens.
-                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
-                    request_id,
-                    num_encoder_tokens,
-                    [],
-                    0,
-                    0,
-                    num_encoder_tokens,
-                    apply_admission_cap=apply_admission_cap,
-                )
-            else:
-                if apply_admission_cap:
-                    reservation = manager.get_num_blocks_to_reserve(
-                        request_id, num_tokens
-                    )
-                    if reservation is not None:
-                        num_blocks_to_allocate += reservation
-                        continue
-                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
-                    request_id,
-                    num_tokens,
-                    new_computed_blocks[i],
-                    total_computed_tokens,
-                    num_local_computed_tokens,
-                    num_tokens_main_model,
-                    apply_admission_cap=apply_admission_cap,
-                    prefill_end=prefill_end,
-                )
-        return num_blocks_to_allocate
+        return self.get_num_blocks_to_allocate_by_pool(
+            request_id=request_id,
+            num_tokens=num_tokens,
+            new_computed_blocks=new_computed_blocks,
+            num_encoder_tokens=num_encoder_tokens,
+            total_computed_tokens=total_computed_tokens,
+            num_local_computed_tokens=num_local_computed_tokens,
+            num_tokens_main_model=num_tokens_main_model,
+            apply_admission_cap=apply_admission_cap,
+            prefill_end=prefill_end,
+        )[self.block_pool]
 
     def allocate_new_computed_blocks(
         self,

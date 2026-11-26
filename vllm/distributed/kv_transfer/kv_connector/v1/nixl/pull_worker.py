@@ -576,6 +576,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     awaiting_kvs=meta.awaiting_kvs,
                     region_pairs=stage.pairs,
                     remote_region_num_blocks=stage.region_num_blocks,
+                    remote_ssm_num_blocks=stage.ssm_num_blocks,
                     remote_agent=self._remote_agents[engine_id][
                         (stage.pp_rank, spec.remote_rank)
                     ],
@@ -621,6 +622,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         region_pairs: _RegionPairs,
         remote_region_num_blocks: list[int],
         remote_agent: str,
+        remote_ssm_num_blocks: int | None = None,
     ) -> bool:
         """Post a READ point-to-point xfer request from a single local worker to
         a single remote worker.
@@ -717,6 +719,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             region_num_blocks=remote_region_num_blocks,
             pairs=(pairs.remote, pairs.remote if by_region else pairs.group),
             ssm_regions=pairs.remote_ssm_regions,
+            ssm_num_blocks=remote_ssm_num_blocks,
         )
         local_block_descs_ids = self._compute_desc_ids(
             block_ids=local_block_ids,
@@ -725,6 +728,10 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             physical_blocks_per_logical=self._physical_blocks_per_logical_kv_block,
             region_num_blocks=self.region_num_blocks or None,
             pairs=(pairs.local, pairs.local if by_region else pairs.group),
+            ssm_num_blocks=(
+                self._ssm_num_blocks if self._has_decoupled_ssm_pool else None
+            ),
+            ssm_only_regions=self._decoupled_ssm_only_regions or None,
         )
 
         assert len(local_block_descs_ids) == len(remote_block_descs_ids)

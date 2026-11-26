@@ -39,7 +39,11 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.gpu.attn_utils import bind_kv_caches
 from vllm.v1.worker.gpu.kv_connector import get_kv_connector
-from vllm.v1.worker.utils import layer_kernel_block_size, layer_spec_for_tensor
+from vllm.v1.worker.utils import (
+    layer_kernel_block_size,
+    layer_spec_for_tensor,
+    split_device_kv_caches_by_pool,
+)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -83,7 +87,8 @@ class ExtensibleKVCache:
     allocation splits into segments holding num_blocks blocks each: one per
     layer for block-compact layer-outermost layouts (sized by that layer's
     block stride, possibly padded apart by `pad_kv_cache_segments`), one
-    overall for block-outermost. Host-resident tensors live outside it.
+    overall for block-outermost. Host-resident and decoupled SSM-pool tensors
+    live outside it.
     """
 
     def __init__(
@@ -96,7 +101,7 @@ class ExtensibleKVCache:
         tensors = [
             tensor
             for tensor in kv_cache_config.kv_cache_tensors
-            if not tensor.host_resident
+            if not tensor.host_resident and not tensor.ssm_state_pool
         ]
         assert tensors, "Extensible KV cache requires at least one KV cache tensor."
         sizes = {tensor.size for tensor in tensors}
@@ -231,15 +236,15 @@ class ExtensibleKVCache:
 
         `kv_cache_config.num_blocks` must equal the committed count. Connectors
         derive extents from `untyped_storage().nbytes()`, so they must not see the
-        reservation. Host-resident layers are omitted. None for layouts whose
-        layers span several segments.
+        reservation. Host-resident and decoupled SSM-pool layers are omitted.
+        None for layouts whose layers span several segments.
         """
         if not layout.is_block_compact:
             return None
         assert kv_cache_config.num_blocks == self.num_committed_blocks
         kv_caches: dict[str, torch.Tensor] = {}
         for tensor in kv_cache_config.kv_cache_tensors:
-            if tensor.host_resident:
+            if tensor.host_resident or tensor.ssm_state_pool:
                 continue
             group_id, spec = layer_spec_for_tensor(kv_cache_config, tensor)
             if not spec.has_layer_views:
@@ -336,14 +341,16 @@ class ExtensibleKVCache:
         """
         size = num_blocks * self.bytes_per_block
         tensors = [
-            tensor if tensor.host_resident else replace(tensor, size=size)
+            tensor
+            if tensor.host_resident or tensor.ssm_state_pool
+            else replace(tensor, size=size)
             for tensor in kv_cache_config.kv_cache_tensors
         ]
         if layout.is_block_outermost:
             return tensors
         committed: list[KVCacheTensor] = []
         for tensor in tensors:
-            if tensor.host_resident:
+            if tensor.host_resident or tensor.ssm_state_pool:
                 committed.append(tensor)
                 continue
             _, spec = layer_spec_for_tensor(kv_cache_config, tensor)
@@ -442,12 +449,17 @@ def pad_kv_cache_segments(
         assert not registers_memory, f"{layout.name} has no per-layer segments."
         return kv_cache_config
     num_blocks = kv_cache_config.num_blocks
-    tensors = kv_cache_config.kv_cache_tensors
-    assert all(t.layer_stride == num_blocks * t.block_stride for t in tensors)
+    all_tensors = kv_cache_config.kv_cache_tensors
+    primary_tensors = [
+        t for t in all_tensors if not t.host_resident and not t.ssm_state_pool
+    ]
+    if not primary_tensors:
+        return kv_cache_config
+    assert all(t.layer_stride == num_blocks * t.block_stride for t in primary_tensors)
     # Cache groups alias each other's layer regions.
     regions = {
         tensor.offset + layer_idx * tensor.layer_stride: tensor.layer_stride
-        for tensor in tensors
+        for tensor in primary_tensors
         for layer_idx in range(len(tensor.layers))
     }
     padded_offsets: dict[int, int] = {}
@@ -459,13 +471,15 @@ def pad_kv_cache_segments(
         padded_end += round_up(regions[offset], granule)
     padded = copy.copy(kv_cache_config)
     padded.kv_cache_tensors = [
-        replace(
+        tensor
+        if tensor.host_resident or tensor.ssm_state_pool
+        else replace(
             tensor,
             size=padded_end,
             offset=padded_offsets[tensor.offset],
             layer_stride=round_up(tensor.layer_stride, granule),
         )
-        for tensor in tensors
+        for tensor in all_tensors
     ]
     return padded
 
@@ -558,16 +572,17 @@ def extend_kv_cache(
             + getattr(runner.speculator, "attn_groups", [])
             for group in groups
         ]
-        # Host-resident layers do not move: they stay bound as at allocation,
-        # and their views resolve the layers sharing their KV.
-        host_resident_layers: set[str] = set()
+        # Host-resident and decoupled SSM-pool layers do not move: they stay
+        # bound as at allocation, and their views resolve the layers sharing
+        # their KV.
+        fixed_layers: set[str] = set()
         for tensor in runner.kv_cache_config.kv_cache_tensors:
-            if tensor.host_resident:
-                host_resident_layers.update(tensor.layers)
+            if tensor.host_resident or tensor.ssm_state_pool:
+                fixed_layers.update(tensor.layers)
         layers_to_rebind = {
             name: layer
             for name, layer in forward_context.items()
-            if name not in host_resident_layers
+            if name not in fixed_layers
         }
         runner.kv_caches_by_layer = bind_kv_caches(
             runner.kv_caches_by_layer | committed,
@@ -576,11 +591,15 @@ def extend_kv_cache(
             runner.vllm_config,
             attn_groups,
         )
-        runner.kv_caches = [
-            cache
-            for cache in runner.kv_caches_by_layer.values()
-            if cache.device == runner.device
-        ]
+        (
+            runner.kv_caches,
+            runner.primary_kv_caches,
+            runner.ssm_kv_caches,
+        ) = split_device_kv_caches_by_pool(
+            runner.kv_caches_by_layer,
+            runner.kv_cache_config,
+            runner.device,
+        )
         if runner.vllm_config.cache_config.use_replayssm:
             from vllm.v1.worker.replayssm_utils import (
                 get_replayssm_block_copy_tensors,

@@ -703,7 +703,7 @@ class NixlBaseConnectorScheduler:
         block_state = scheduler_output.kv_connector_block_state
         if block_state is None or self._kv_cache_manager is None:
             return
-        pool = self._kv_cache_manager.block_pool
+        managers = self._kv_cache_manager.coordinator.single_type_managers
         transfer_index = {
             group_id: i
             for i, group_id in enumerate(self.kv_cache_config.transfer_group_ids)
@@ -721,6 +721,7 @@ class NixlBaseConnectorScheduler:
                     or block_id == NULL_BLOCK_ID
                 ):
                     continue
+                pool = managers[group_id].block_pool
                 block = pool.blocks[block_id]
                 pool.touch([block])
                 pins[group] = block

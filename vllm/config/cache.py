@@ -321,6 +321,16 @@ class CacheConfig:
     where a sibling request was observed to resume -- instead of only at the
     prompt tail. Off by default; only takes effect with prefix caching enabled
     and a prefix match unit smaller than the Mamba block size."""
+    decouple_ssm_kv_pages: bool = False
+    """Allocate a dedicated fixed-size SSM/Mamba state pool decoupled from
+    fine-grained attention KV cache pages in hybrid models. Keeps attention
+    blocks at their fine-grained size (for example 64 or 128 tokens) and sizes
+    the SSM state pool for concurrent sequences plus prefix-cache checkpoint
+    slots."""
+    ssm_state_pool_checkpoint_slots: int | None = Field(default=None, ge=0)
+    """Optional number of extra prefix-cache checkpoint slots reserved in the
+    decoupled SSM state pool beyond active sequence slots. When unset, scales
+    automatically with max_num_seqs when prefix caching is enabled."""
     replayssm_buffer_len: int = Field(default=16, gt=0)
     """ReplaySSM logical history length B. Mamba2 Triton standard decode and
     Gated DeltaNet (Qwen3.5, Qwen4Exp) use B physical rows, at most 32 for Gated
@@ -437,6 +447,8 @@ class CacheConfig:
             # Prefix-caching implementation detail (doesn't affect compiled graph).
             "prefix_match_unit",
             "enable_mamba_shared_prefix_checkpoint",
+            "decouple_ssm_kv_pages",
+            "ssm_state_pool_checkpoint_slots",
             "mamba_page_size_padded",
             "skip_page_size_padded",
             "user_specified_block_size",
@@ -488,6 +500,10 @@ class CacheConfig:
             self.block_size = self.DEFAULT_BLOCK_SIZE
         else:
             self.user_specified_block_size = True
+        import vllm.envs as envs
+
+        if not self.decouple_ssm_kv_pages and envs.VLLM_DECOUPLE_SSM_KV_PAGES:
+            self.decouple_ssm_kv_pages = True
         return self
 
     @property

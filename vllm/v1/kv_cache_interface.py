@@ -655,6 +655,7 @@ class KVCacheTensor:
     block_stride: int
     offset: int = 0  # byte offset of layers[0]'s block 0
     host_resident: bool = False
+    ssm_state_pool: bool = False
 
 
 class KVCacheGroupRole(StrEnum):
@@ -703,6 +704,8 @@ class KVCacheGroup:
     dcp_sharded: bool = False
     # Host groups use the dedicated HiSparse pool; others share the device pool.
     host_resident: bool = False
+    # Decoupled SSM groups use a dedicated fixed-size device state pool.
+    ssm_state_pool: bool = False
     # Whether this group is part of the externally transferable KV state.
     # Ephemeral accelerator-side replicas are rebuilt from their transferable
     # source group after a connector load.
@@ -873,6 +876,9 @@ class KVCacheConfig:
     hisparse_shared_host_pool: bool = False
     """Whether local TP ranks share one physical HiSparse host pool."""
 
+    ssm_num_blocks: int | None = None
+    """Capacity in state slots of the dedicated decoupled SSM state pool."""
+
     kv_tp_replicas: int = 1
     """Consecutive TP ranks holding identical KV for every layer (1: none)."""
 
@@ -952,12 +958,27 @@ class KVCacheConfig:
             if group.host_resident
         )
 
+    @property
+    def ssm_pool_group_ids(self) -> tuple[int, ...]:
+        return tuple(
+            group_id
+            for group_id, group in enumerate(self.kv_cache_groups)
+            if group.ssm_state_pool
+        )
+
+    @property
+    def has_decoupled_ssm_pool(self) -> bool:
+        return self.ssm_num_blocks is not None and bool(self.ssm_pool_group_ids)
+
     def num_blocks_of(self, tensor: KVCacheTensor) -> int:
         """Number of blocks addressable by the pool backing `tensor`."""
-        if not tensor.host_resident:
-            return self.num_blocks
-        assert self.hisparse_host_num_blocks is not None
-        return self.hisparse_host_num_blocks
+        if tensor.host_resident:
+            assert self.hisparse_host_num_blocks is not None
+            return self.hisparse_host_num_blocks
+        if tensor.ssm_state_pool:
+            assert self.ssm_num_blocks is not None
+            return self.ssm_num_blocks
+        return self.num_blocks
 
     @property
     def has_mamba_layers(self) -> bool:

@@ -3,7 +3,7 @@
 
 import gc
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from typing import Any
 
@@ -35,6 +35,57 @@ from vllm.v1.worker.extensible_kv_cache import (
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 logger = init_logger(__name__)
+
+
+def _group_pool(group: KVCacheGroup) -> str:
+    if group.ssm_state_pool:
+        return "ssm"
+    if group.host_resident:
+        return "host"
+    return "primary"
+
+
+def _sum_blocks_by_pool(
+    groups: Sequence[KVCacheGroup], counts: Sequence[int]
+) -> dict[str, int]:
+    totals = {"primary": 0, "ssm": 0, "host": 0}
+    for group, count in zip(groups, counts, strict=True):
+        totals[_group_pool(group)] += count
+    return totals
+
+
+def _pool_capacities(model_runner: GPUModelRunner) -> dict[str, int | None]:
+    kv_cache_config = model_runner.kv_cache_config
+    has_ssm = bool(
+        getattr(kv_cache_config, "has_decoupled_ssm_pool", False)
+        and getattr(kv_cache_config, "ssm_num_blocks", None) is not None
+    )
+    return {
+        "primary": num_committable_kv_blocks(model_runner),
+        "ssm": kv_cache_config.ssm_num_blocks if has_ssm else None,
+        "host": getattr(kv_cache_config, "hisparse_host_num_blocks", None),
+    }
+
+
+class _WarmupBlockAllocator:
+    """Assigns distinct non-null block IDs per independent KV cache pool."""
+
+    def __init__(self) -> None:
+        self._next_block_id: dict[str, int] = {}
+
+    def alloc(self, group: KVCacheGroup, num_blocks: int) -> list[int]:
+        pool = _group_pool(group)
+        start = self._next_block_id.get(pool, 1)
+        self._next_block_id[pool] = start + num_blocks
+        return list(range(start, start + num_blocks))
+
+    def alloc_groups(
+        self, groups: Sequence[KVCacheGroup], counts: Sequence[int]
+    ) -> tuple[list[int], ...]:
+        return tuple(
+            self.alloc(group, count)
+            for group, count in zip(groups, counts, strict=True)
+        )
 
 
 def _reserved_block_count(
@@ -247,33 +298,43 @@ def run_mixed_prefill_decode_warmup(
         [block_count(prefill_len, s) for s in kv_cache_groups]
         for prefill_len in prefill_lens
     ]
-    required_blocks = sum(decode_block_counts) + sum(map(sum, prefill_block_counts))
-    num_blocks = num_committable_kv_blocks(model_runner)
-    # Drop extra prefill requests the committable blocks cannot hold.
-    while num_blocks <= required_blocks and len(prefill_lens) > 1:
+    required_by_pool = _sum_blocks_by_pool(kv_cache_groups, decode_block_counts)
+    for req_counts in prefill_block_counts:
+        for pool, count in _sum_blocks_by_pool(kv_cache_groups, req_counts).items():
+            required_by_pool[pool] += count
+    capacities = _pool_capacities(model_runner)
+
+    def _fits(req_by_pool: dict[str, int]) -> bool:
+        for pool, req in req_by_pool.items():
+            cap = capacities[pool]
+            if cap is not None and (req > 0 or pool == "primary") and cap <= req:
+                return False
+        return True
+
+    # Drop extra prefill requests that any pool's committable blocks cannot hold.
+    while not _fits(required_by_pool) and len(prefill_lens) > 1:
         prefill_lens.pop()
-        required_blocks -= sum(prefill_block_counts.pop())
+        dropped = _sum_blocks_by_pool(kv_cache_groups, prefill_block_counts.pop())
+        for pool, count in dropped.items():
+            required_by_pool[pool] -= count
     num_tokens = decode_scheduled_tokens + sum(prefill_lens)
     prefill_req_ids = [
         f"{req_id_prefix}_prefill_{i}_" for i in range(len(prefill_lens))
     ]
-    if num_blocks <= required_blocks:
+    if not _fits(required_by_pool):
         logger.warning(
-            "Skipping V2 mixed prefill+decode warmup because only %d KV blocks "
-            "are available for %d required warmup blocks.",
-            num_blocks,
-            required_blocks,
+            "Skipping V2 mixed prefill+decode warmup because available KV blocks "
+            "(primary=%s, ssm=%s) cannot hold required warmup blocks "
+            "(primary=%d, ssm=%d).",
+            capacities["primary"],
+            capacities["ssm"],
+            required_by_pool["primary"],
+            required_by_pool["ssm"],
         )
         return False
-    ensure_kv_cache_blocks(model_runner, 1 + required_blocks)
+    ensure_kv_cache_blocks(model_runner, 1 + required_by_pool["primary"])
 
-    next_block_id = 1
-
-    def _alloc_blocks(num_blocks: int) -> list[int]:
-        nonlocal next_block_id
-        block_ids = list(range(next_block_id, next_block_id + num_blocks))
-        next_block_id += num_blocks
-        return block_ids
+    allocator = _WarmupBlockAllocator()
 
     sampling_params = SamplingParams(
         max_tokens=2,
@@ -292,7 +353,9 @@ def run_mixed_prefill_decode_warmup(
             mm_features=[],
             sampling_params=sampling_params,
             pooling_params=None,
-            block_ids=tuple(_alloc_blocks(n) for n in decode_prefill_block_counts),
+            block_ids=allocator.alloc_groups(
+                kv_cache_groups, decode_prefill_block_counts
+            ),
             num_computed_tokens=0,
             lora_request=None,
             prefill_token_ids=decode_token_ids,
@@ -303,7 +366,7 @@ def run_mixed_prefill_decode_warmup(
     }
     decode_prefill_output.total_num_scheduled_tokens = decode_prompt_len
 
-    decode_new_blocks = tuple(_alloc_blocks(n) for n in decode_block_deltas)
+    decode_new_blocks = allocator.alloc_groups(kv_cache_groups, decode_block_deltas)
     cached_decode_req = CachedRequestData.make_empty()
     cached_decode_req.req_ids = [decode_req_id]
     cached_decode_req.num_computed_tokens = [decode_prompt_len]
@@ -343,7 +406,7 @@ def run_mixed_prefill_decode_warmup(
                 mm_features=[],
                 sampling_params=prefill_sampling_params,
                 pooling_params=None,
-                block_ids=tuple(_alloc_blocks(n) for n in block_counts),
+                block_ids=allocator.alloc_groups(kv_cache_groups, block_counts),
                 num_computed_tokens=0,
                 lora_request=None,
                 prefill_token_ids=prefill_token_ids,
@@ -394,23 +457,26 @@ def run_context_prefill_warmup(
         return False
 
     kv_cache_groups = model_runner.kv_cache_config.kv_cache_groups
+    if not kv_cache_groups:
+        return False
     block_count = _warmup_block_counter(model_runner)
     block_counts = [block_count(context_len + query_len, g) for g in kv_cache_groups]
-    blocks_per_req = max(sum(block_counts), 1)
+    per_req_by_pool = _sum_blocks_by_pool(kv_cache_groups, block_counts)
+    capacities = _pool_capacities(model_runner)
     num_reqs = min(
         cdiv(num_context_tokens, context_len),
         _cap_num_warmup_reqs(model_runner, model_runner.max_num_reqs, query_len),
-        (num_committable_kv_blocks(model_runner) - 1) // blocks_per_req,
     )
+    for pool, per_req in per_req_by_pool.items():
+        cap = capacities[pool]
+        if per_req > 0 and cap is not None:
+            num_reqs = min(num_reqs, max(cap - 1, 0) // per_req)
     if num_reqs < 1:
         return False
-    ensure_kv_cache_blocks(model_runner, 1 + num_reqs * blocks_per_req)
+    if per_req_by_pool["primary"] > 0:
+        ensure_kv_cache_blocks(model_runner, 1 + num_reqs * per_req_by_pool["primary"])
 
-    next_block_id = 1
-
-    def _alloc_blocks(num_blocks: int) -> list[int]:
-        nonlocal next_block_id
-        return list(range(next_block_id, next_block_id := next_block_id + num_blocks))
+    allocator = _WarmupBlockAllocator()
 
     req_ids = [f"_context_warmup_{i}_" for i in range(num_reqs)]
     token_ids = _warmup_token_ids(model_runner, context_len + query_len)
@@ -426,7 +492,7 @@ def run_context_prefill_warmup(
             mm_features=[],
             sampling_params=sampling_params,
             pooling_params=None,
-            block_ids=tuple(_alloc_blocks(n) for n in block_counts),
+            block_ids=allocator.alloc_groups(kv_cache_groups, block_counts),
             num_computed_tokens=context_len,
             lora_request=None,
             prefill_token_ids=token_ids,
@@ -633,7 +699,8 @@ def _warmup_kernels(
     block_count = _warmup_block_counter(model_runner)
     prefill_block_counts = [block_count(prompt_len, s) for s in kv_cache_groups]
     decode_block_counts = [block_count(decode_len, s) for s in kv_cache_groups]
-    max_blocks_per_req = sum(decode_block_counts)
+    per_req_by_pool = _sum_blocks_by_pool(kv_cache_groups, decode_block_counts)
+    capacities = _pool_capacities(model_runner)
 
     num_reqs = _cap_num_warmup_reqs(
         model_runner,
@@ -644,14 +711,18 @@ def _warmup_kernels(
     null_blocks = block_tables is not None and (
         block_tables.redirect_writes_to_null_block
     )
-    if max_blocks_per_req > 0 and not null_blocks:
-        # Reserve block 0 (null block) and ensure we have enough blocks.
+    if any(per_req_by_pool.values()) and not null_blocks:
+        # Reserve block 0 (null block) in each pool and ensure we have enough
+        # blocks across all independent pools.
         # Encoder-only models allocate no KV blocks, so this cap doesn't apply.
-        num_reqs = min(
-            num_reqs,
-            max(1, (num_committable_kv_blocks(model_runner) - 1) // max_blocks_per_req),
-        )
-        ensure_kv_cache_blocks(model_runner, 1 + num_reqs * max_blocks_per_req)
+        for pool, per_req in per_req_by_pool.items():
+            cap = capacities[pool]
+            if per_req > 0 and cap is not None:
+                num_reqs = min(num_reqs, max(1, (cap - 1) // per_req))
+        if per_req_by_pool["primary"] > 0:
+            ensure_kv_cache_blocks(
+                model_runner, 1 + num_reqs * per_req_by_pool["primary"]
+            )
 
     req_ids = [f"_warmup_{i}_" for i in range(num_reqs)]
 
@@ -671,12 +742,9 @@ def _warmup_kernels(
         )
         pooling_params = None
 
-    # Assign distinct block IDs per request per group. 0 null block, start from 1.
-    next_block_id = 1
-
-    def _alloc_blocks(num_blocks: int) -> list[int]:
-        nonlocal next_block_id
-        return list(range(next_block_id, next_block_id := next_block_id + num_blocks))
+    # Assign distinct block IDs per request per group within each owning pool.
+    # Block 0 is the null block; allocate starting from 1 per pool.
+    allocator = _WarmupBlockAllocator()
 
     # The KV-block zeroing kernel is driven by the scheduler's
     # new_block_ids_to_zero, so none of the steps below reach it.
@@ -693,7 +761,7 @@ def _warmup_kernels(
                 pooling_params,
                 mm_features=warmup_mm_features,
             ),
-            block_ids=tuple(_alloc_blocks(n) for n in prefill_block_counts),
+            block_ids=allocator.alloc_groups(kv_cache_groups, prefill_block_counts),
             prefill_token_ids=prompt_token_ids,
         )
         for i in range(num_reqs)
@@ -751,7 +819,9 @@ def _warmup_kernels(
                     for spec, held in zip(kv_cache_groups, req_blocks[i])
                 ]
                 cached_req_data.new_block_ids.append(
-                    tuple(_alloc_blocks(n) for n in deltas) if any(deltas) else None
+                    allocator.alloc_groups(kv_cache_groups, deltas)
+                    if any(deltas)
+                    else None
                 )
                 req_blocks[i] = [
                     held + delta for held, delta in zip(req_blocks[i], deltas)

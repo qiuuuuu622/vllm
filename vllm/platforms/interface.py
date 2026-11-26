@@ -17,6 +17,8 @@ from vllm.logger import init_logger
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from torch.distributed import PrefixStore, ProcessGroup
 
     from vllm.config import ParallelConfig, VllmConfig
@@ -825,7 +827,12 @@ class Platform:
             cls._use_packed_hybrid_kv_cache(vllm_config, backend)
             for backend in backend_classes
         )
-        if model_config.is_hybrid and not use_packed_hybrid_cache:
+        use_decoupled_ssm_pool = (
+            not use_packed_hybrid_cache and cls._use_decoupled_ssm_kv_pages(vllm_config)
+        )
+        if model_config.is_hybrid and use_decoupled_ssm_pool:
+            cls._configure_decoupled_ssm_block_size(vllm_config, backend_classes)
+        elif model_config.is_hybrid and not use_packed_hybrid_cache:
             cls._align_hybrid_block_size(vllm_config, backend_classes[0])
 
         if use_packed_hybrid_cache:
@@ -964,6 +971,135 @@ class Platform:
 
         return supported_layouts is None or any(
             layout.is_block_outermost for layout in supported_layouts
+        )
+
+    @classmethod
+    def _use_decoupled_ssm_kv_pages(cls, vllm_config: "VllmConfig") -> bool:
+        """Whether to allocate SSM/Mamba states in a dedicated fixed-size pool
+        decoupled from fine-grained attention KV cache pages."""
+        import vllm.envs as envs
+
+        model_config = vllm_config.model_config
+        cache_config = vllm_config.cache_config
+        scheduler_config = getattr(vllm_config, "scheduler_config", None)
+        attention_config = getattr(vllm_config, "attention_config", None)
+        if (
+            model_config is None
+            or not model_config.is_hybrid
+            or (
+                scheduler_config is not None
+                and scheduler_config.disable_hybrid_kv_cache_manager
+            )
+            or (
+                attention_config is not None
+                and attention_config.hisparse_config is not None
+            )
+        ):
+            return False
+        return bool(
+            getattr(cache_config, "decouple_ssm_kv_pages", False)
+            or envs.VLLM_DECOUPLE_SSM_KV_PAGES
+        )
+
+    @classmethod
+    def _configure_decoupled_ssm_block_size(
+        cls,
+        vllm_config: "VllmConfig",
+        backend_classes: "Sequence[type[AttentionBackend]] | None" = None,
+    ) -> None:
+        """Keep attention block_size fine-grained, raise it to the smallest
+        common size supported by all non-SSM attention backends when needed,
+        and configure unpadded SSM state pages for decoupled hybrid allocation."""
+        from math import lcm
+
+        from vllm.config.vllm import set_current_vllm_config
+        from vllm.model_executor.layers.mamba.abstract import (
+            get_mamba_prefill_checkpoint_alignment,
+        )
+        from vllm.utils.math_utils import cdiv
+        from vllm.v1.attention.backend import MultipleOf
+
+        cache_config = vllm_config.cache_config
+        model_config = vllm_config.model_config
+
+        if backend_classes:
+            requested = cache_config.block_size
+            with set_current_vllm_config(vllm_config):
+                rejecting = [
+                    b.get_name()
+                    for b in backend_classes
+                    if not b.supports_block_size(requested)
+                ]
+                if rejecting:
+                    per_backend_sizes = [
+                        [
+                            s.base if isinstance(s, MultipleOf) else s
+                            for s in b.get_supported_kernel_block_sizes()
+                        ]
+                        or [1]
+                        for b in backend_classes
+                    ]
+                    bases = {
+                        math.lcm(*sizes)
+                        for sizes in itertools.product(*per_backend_sizes)
+                    }
+                    candidates = sorted(
+                        {cdiv(requested, base) * base for base in bases}
+                    )
+                    resolved = next(
+                        (
+                            candidate
+                            for candidate in candidates
+                            if all(
+                                b.supports_block_size(candidate)
+                                for b in backend_classes
+                            )
+                        ),
+                        None,
+                    )
+                    if resolved is None:
+                        raise ValueError(
+                            f"KV cache block size {requested} is not supported "
+                            "by all attention backends and no common block size "
+                            f">= {requested} exists ("
+                            + "; ".join(
+                                f"{b.get_name()}: "
+                                f"{b.get_supported_kernel_block_sizes()}"
+                                for b in backend_classes
+                            )
+                            + ")."
+                        )
+                    logger.warning(
+                        "Requested KV cache block_size=%d is not supported by "
+                        "attention backend(s) (%s); raising block_size to %d.",
+                        requested,
+                        ", ".join(rejecting),
+                        resolved,
+                    )
+                    cache_config.block_size = resolved
+
+        cache_config.mamba_page_size_padded = None
+        if cache_config.enable_prefix_caching:
+            checkpoint_alignment = (
+                get_mamba_prefill_checkpoint_alignment(vllm_config) or 1
+            )
+            if cache_config.mamba_block_size is None:
+                cache_config.mamba_block_size = lcm(
+                    cache_config.block_size, checkpoint_alignment
+                )
+            elif cache_config.mamba_block_size % cache_config.block_size != 0:
+                raise ValueError(
+                    f"mamba_block_size ({cache_config.mamba_block_size}) must be a "
+                    f"multiple of attention block_size ({cache_config.block_size}) "
+                    "when decouple_ssm_kv_pages is enabled."
+                )
+        elif cache_config.mamba_block_size is None and model_config is not None:
+            cache_config.mamba_block_size = model_config.max_model_len
+        logger.info(
+            "Decoupling SSM state pool from %d-token attention KV cache pages "
+            "(mamba_block_size=%s).",
+            cache_config.block_size,
+            cache_config.mamba_block_size,
         )
 
     @classmethod
