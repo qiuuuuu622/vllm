@@ -205,12 +205,12 @@ class SchedulerConfig:
       of arrival.
     - "priority" means requests are handled based on given priority (lower
       value means earlier handling) and time of arrival deciding any ties.
-    - "residual_sjf" means requests to decoder-only models are handled by
-      their remaining local prefill work, with FCFS max-wait aging."""
+    - "residual_sjf" ranks decoder-only prefills by remaining uncached tokens,
+      with oldest-waiter priority after the aging threshold."""
 
     residual_sjf_max_wait_ms: int = Field(default=10_000, gt=0)
-    """Maximum wait in milliseconds before a residual-SJF request receives
-    FCFS aging priority."""
+    """Promote a residual-SJF prefill after this many milliseconds without
+    service. With chunk yielding, the wait restarts after each completed chunk."""
 
     residual_sjf_preempt_prefills: bool = False
     """Let running chunked prefills yield token budget to shorter waiting
