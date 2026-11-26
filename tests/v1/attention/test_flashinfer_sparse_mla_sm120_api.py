@@ -385,17 +385,8 @@ def test_sm120_sparse_dcp(tmp_path):
     mp.spawn(_sm120_dcp_worker, args=(2, f"file://{tmp_path / 'dist'}"), nprocs=2)
 
 
-@pytest.mark.skipif(
-    not current_platform.is_device_capability_family(120)
-    or torch.accelerator.device_count() < 2,
-    reason="Two SM120/SM121 GPUs required for DCP generation",
-)
-def test_sm120_sparse_dcp_generation(tmp_path, vllm_runner):
-    """Exercise model dispatch, chunked prefill and decode through LLM.generate."""
-    from vllm import SamplingParams
-
-    _sm120_sparse_config(tmp_path, "deepseek", 2)
-    overrides = dict(
+def _tiny_sparse_overrides():
+    return dict(
         hidden_size=256,
         intermediate_size=512,
         num_hidden_layers=2,
@@ -420,6 +411,69 @@ def test_sm120_sparse_dcp_generation(tmp_path, vllm_runner):
         moe_intermediate_size=128,
         num_nextn_predict_layers=0,
     )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(120), reason="SM120 packed MLA"
+)
+def test_glm_nvfp4_generation_writes_bf16_rope(tmp_path, vllm_runner):
+    from vllm import SamplingParams
+    from vllm.models.deepseek_v32.attention import DeepseekV32Attention
+
+    def cache(model):
+        return next(
+            m.kv_cache for m in model.modules() if isinstance(m, DeepseekV32Attention)
+        )
+
+    def reset(model):
+        cache(model).zero_()
+
+    def written_rope(model):
+        rows = cache(model).reshape(-1, 416)
+        live = rows[rows.any(dim=1).bool()]
+        # The 352 B writer never touched the last 32 BF16 RoPE channels.
+        tail = live[:, 352:].contiguous().view(torch.bfloat16)
+        return len(live), bool(tail.isfinite().all() and tail.ne(0).any(dim=1).all())
+
+    _sm120_sparse_config(tmp_path, "glm", 1)
+    with vllm_runner(
+        str(tmp_path),
+        hf_overrides=_tiny_sparse_overrides(),
+        load_format="dummy",
+        skip_tokenizer_init=True,
+        dtype="bfloat16",
+        enforce_eager=True,
+        attention_config={"backend": "FLASHINFER_MLA_SPARSE_SM120"},
+        kernel_config={"enable_jit_warmup": False, "enable_flashinfer_autotune": False},
+        kv_cache_dtype="nvfp4_ds_mla",
+        block_size=64,
+        max_model_len=256,
+        max_num_batched_tokens=64,
+        max_num_seqs=1,
+        enable_prefix_caching=False,
+        kv_cache_memory_bytes=16 * 1024 * 1024,
+        seed=17,
+    ) as runner:
+        runner.llm.apply_model(reset)
+        runner.llm.generate(
+            [{"prompt_token_ids": list(range(2, 74))}],
+            SamplingParams(temperature=0, max_tokens=3, ignore_eos=True),
+            use_tqdm=False,
+        )
+        [(count, valid)] = runner.llm.apply_model(written_rope)
+        assert count >= 72 and valid
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(120)
+    or torch.accelerator.device_count() < 2,
+    reason="Two SM120/SM121 GPUs required for DCP generation",
+)
+def test_sm120_sparse_dcp_generation(tmp_path, vllm_runner):
+    """Exercise model dispatch, chunked prefill and decode through LLM.generate."""
+    from vllm import SamplingParams
+
+    _sm120_sparse_config(tmp_path, "deepseek", 2)
     prompts = [
         {"prompt_token_ids": [2 + (j * 17 + i * 13) % 250 for j in range(n)]}
         for i, n in enumerate((33, 257))
@@ -431,7 +485,7 @@ def test_sm120_sparse_dcp_generation(tmp_path, vllm_runner):
     for dcp in (1, 2):
         with vllm_runner(
             str(tmp_path),
-            hf_overrides=overrides,
+            hf_overrides=_tiny_sparse_overrides(),
             load_format="dummy",
             skip_tokenizer_init=True,
             dtype="bfloat16",

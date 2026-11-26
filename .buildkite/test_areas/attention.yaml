@@ -148,6 +148,7 @@ steps:
   - arm64-image-build
   source_file_dependencies:
   - vllm/model_executor/layers/attention/sparse_mla_attention.py
+  - vllm/models/deepseek_v32/attention.py
   - vllm/v1/attention/backends/mla/flashinfer_mla_sparse.py
   - vllm/v1/attention/backends/mla/flashinfer_mla_sparse_sm120.py
   - vllm/v1/attention/backends/mla/sparse_utils.py

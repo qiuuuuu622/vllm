@@ -52,6 +52,7 @@ logger = init_logger(__name__)
 
 # CUDA's gridDim.z limit; trtllm-gen MLA decode launches one z-slice per request.
 _TRTLLM_GEN_MAX_REQUESTS = 65535
+SM120_PACKED_KV_FORMATS = {"nvfp4_ds_mla": "nvfp4", "mxfp6_ds_mla": "mxfp6"}
 
 
 class _FlashInferMLASparseBackendBase(AttentionBackend):
@@ -212,6 +213,10 @@ class FlashInferMLASparseSM120Backend(_FlashInferMLASparseBackendBase):
         return "FLASHINFER_MLA_SPARSE_SM120"
 
     @classmethod
+    def uses_standard_mla_cache_layout(cls, kv_cache_dtype: str) -> bool:
+        return kv_cache_dtype not in SM120_PACKED_KV_FORMATS
+
+    @classmethod
     def supports_hisparse(cls) -> bool:
         return False
 
@@ -238,7 +243,7 @@ class FlashInferMLASparseSM120Backend(_FlashInferMLASparseBackendBase):
         kv_lora_rank: int,
         qk_rope_head_dim: int,
     ) -> int | None:
-        if kv_cache_dtype in ("nvfp4_ds_mla", "mxfp6_ds_mla"):
+        if kv_cache_dtype in SM120_PACKED_KV_FORMATS:
             from vllm.v1.attention.ops.packed_mla_cache import packed_mla_row_bytes
 
             return packed_mla_row_bytes(kv_cache_dtype, qk_rope_head_dim)
@@ -289,7 +294,7 @@ class FlashInferMLASparseSM120Backend(_FlashInferMLASparseBackendBase):
             "mxfp6_ds_mla",
         ):
             return "kv_cache_dtype not supported"
-        if kv_cache_dtype in ("nvfp4_ds_mla", "mxfp6_ds_mla"):
+        if kv_cache_dtype in SM120_PACKED_KV_FORMATS:
             if not has_flashinfer_sparse_mla_glm_packed_sm120():
                 return (
                     f"FLASHINFER_MLA_SPARSE_SM120 with {kv_cache_dtype} requires "

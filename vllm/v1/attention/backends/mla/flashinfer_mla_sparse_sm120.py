@@ -19,6 +19,7 @@ from vllm.model_executor.layers.attention.sparse_mla_attention import (
 )
 from vllm.v1.attention.backend import AttentionLayer, AttentionType
 from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import (
+    SM120_PACKED_KV_FORMATS,
     FlashInferMLASparseMetadata,
     FlashInferMLASparseSM120Backend,
     _finish_dcp_partials,
@@ -61,8 +62,6 @@ def _dcp_gather_workspace(
     )
 
 
-# Packed latent rows FlashInfer's SM120 kernels expand to FP8, by cache dtype.
-_PACKED_KV_FORMATS = {"nvfp4_ds_mla": "nvfp4", "mxfp6_ds_mla": "mxfp6"}
 # FlashInfer's packed-row decode kernels serve calls of at most this many rows;
 # larger calls take its single-group prefill kernel.
 _PACKED_DECODE_ROWS = 64
@@ -149,7 +148,7 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
     supports_mtp_with_cp_non_trivial_interleave_size = True
 
     def latent_rotation(self, device: torch.device) -> torch.Tensor | None:
-        if self.kv_cache_dtype not in _PACKED_KV_FORMATS:
+        if self.kv_cache_dtype not in SM120_PACKED_KV_FORMATS:
             return None
         return latent_rotation(self.kv_lora_rank, device)
 
@@ -186,7 +185,10 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
                 "FLASHINFER_MLA_SPARSE_SM120 only supports decoder self-attention"
             )
 
-        if kv_cache_dtype != "fp8_ds_mla" and kv_cache_dtype not in _PACKED_KV_FORMATS:
+        if (
+            kv_cache_dtype != "fp8_ds_mla"
+            and kv_cache_dtype not in SM120_PACKED_KV_FORMATS
+        ):
             raise NotImplementedError(
                 "FLASHINFER_MLA_SPARSE_SM120 requires a packed fp8_ds_mla, "
                 "nvfp4_ds_mla or mxfp6_ds_mla KV cache; got "
@@ -255,7 +257,7 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
             self.num_heads,
             self.num_heads * self.dcp_world_size,
         )
-        if kv_cache_dtype in _PACKED_KV_FORMATS:
+        if kv_cache_dtype in SM120_PACKED_KV_FORMATS:
             from flashinfer.mla import _sparse_mla_glm_nvfp4_sm120 as glm_nvfp4_mod
 
             device = torch.accelerator.current_device_index()
@@ -463,7 +465,7 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
         k_scale: torch.Tensor,
         skip_scale: bool = False,
     ) -> None:
-        if kv_cache_dtype not in _PACKED_KV_FORMATS:
+        if kv_cache_dtype not in SM120_PACKED_KV_FORMATS:
             super().do_kv_cache_update(
                 kv_c_normed,
                 k_pe,
@@ -537,7 +539,7 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
                 mid_out=mid_out if decode else None,
                 mid_lse=mid_lse if decode else None,
                 kernel_variant="decode" if decode else "sg",
-                kv_format=_PACKED_KV_FORMATS[self.kv_cache_dtype],
+                kv_format=SM120_PACKED_KV_FORMATS[self.kv_cache_dtype],
             )
         if return_lse and self.need_to_return_lse_for_decode:
             assert valid_counts is not None
@@ -553,7 +555,7 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
         valid_counts: torch.Tensor | None = None,
         return_lse: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        if self.kv_cache_dtype in _PACKED_KV_FORMATS:
+        if self.kv_cache_dtype in SM120_PACKED_KV_FORMATS:
             return self._run_packed_kernel(
                 q, kv_cache, topk_indices_physical, valid_counts, return_lse
             )

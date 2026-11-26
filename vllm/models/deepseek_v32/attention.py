@@ -241,6 +241,10 @@ class DeepseekV32Attention(MLAAttention):
         self._fp8_kv_needs_view = fp8_attention and not self.kv_cache_dtype.endswith(
             "_ds_mla"
         )
+        self._fuse_mla_cache_write = (
+            self.hisparse_cache is None
+            and self.attn_backend.uses_standard_mla_cache_layout(self.kv_cache_dtype)
+        )
 
         self._index_rope_interleave = getattr(config, "indexer_rope_interleave", False)
 
@@ -353,7 +357,6 @@ class DeepseekV32Attention(MLAAttention):
             if self.indexer is not None
             else None
         )
-        hisparse_cache = self.hisparse_cache
         layer_attn_metadata, _, _, _ = get_attention_context(self.layer_name)
         self.impl.prepare_for_batch(layer_attn_metadata)
 
@@ -390,7 +393,7 @@ class DeepseekV32Attention(MLAAttention):
             mla_slot = None
             indexer_slot = None
         else:
-            mla_kv_cache = None if hisparse_cache is not None else self.kv_cache
+            mla_kv_cache = self.kv_cache if self._fuse_mla_cache_write else None
             mla_k_scale = self._k_scale
 
         kv_c_out = torch.empty_like(kv_c)
@@ -426,7 +429,7 @@ class DeepseekV32Attention(MLAAttention):
             index_k_out=index_k_out,
         )
 
-        if hisparse_cache is not None and mla_slot is not None:
+        if not self._fuse_mla_cache_write and mla_slot is not None:
             self.update_kv_cache(
                 kv_c_out,
                 k_pe_out,
