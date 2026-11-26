@@ -19,6 +19,19 @@ from vllm.utils.deep_gemm import (
 from vllm.utils.torch_utils import set_random_seed
 
 
+def native_fp8_operands(a, b, *, use_ue8m0=None):
+    return (
+        per_token_group_quant_fp8(
+            a,
+            128,
+            column_major_scales=True,
+            tma_aligned_scales=True,
+            use_ue8m0=use_ue8m0,
+        ),
+        per_block_cast_to_fp8(b, [128, 128], use_ue8m0=True),
+    )
+
+
 def benchmark_shape(
     m: int,
     n: int,
@@ -41,16 +54,15 @@ def benchmark_shape(
 
     # Pre-quantize B for all implementations
     # (weights can be pre-quantized offline)
-    B_deepgemm, B_scale_deepgemm = per_block_cast_to_fp8(B, [128, 128], use_ue8m0=True)
-    B_vllm, B_scale_vllm = per_block_cast_to_fp8(B, [128, 128], use_ue8m0=True)
+    (A_deepgemm, A_scale_deepgemm), (B_deepgemm, B_scale_deepgemm) = (
+        native_fp8_operands(A, B)
+    )
+    B_vllm, B_scale_vllm = B_deepgemm, B_scale_deepgemm
 
     # Block size configuration
     block_size = [128, 128]
 
     # Pre-quantize A for all implementations
-    A_deepgemm, A_scale_deepgemm = per_token_group_quant_fp8(
-        A, block_size[1], column_major_scales=True, tma_aligned_scales=True
-    )
     C_deepgemm = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
     A_vllm, A_scale_vllm = per_token_group_quant_fp8(A, block_size[1])
     A_vllm_cutlass, A_scale_vllm_cutlass = per_token_group_quant_fp8(
