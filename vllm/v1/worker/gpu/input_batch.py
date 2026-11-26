@@ -238,7 +238,7 @@ def set_dummy_context(
     input_batch: InputBatch,
     block_tables: "BlockTables",
     context_len: int,
-    num_kv_blocks: int,
+    num_kv_blocks: int | Sequence[int],
     max_model_len: int,
     input_block_tables: Sequence[torch.Tensor] | None = None,
 ) -> None:
@@ -268,13 +268,20 @@ def set_dummy_context(
 
     seq_len = context_len + query_len
     groups = list(zip(input_block_tables, block_tables.block_sizes))
+    if isinstance(num_kv_blocks, int):
+        per_group_num_blocks = [num_kv_blocks] * len(groups)
+    else:
+        assert len(num_kv_blocks) == len(groups)
+        per_group_num_blocks = list(num_kv_blocks)
     # Cache groups overlay one another's bytes block by block, so each group
     # takes its own block ids (after the null block): with shared ids a group
     # would read what another wrote in its format. Within a group, spans are
     # disjoint until its ids run out, then they wrap and share blocks:
     # profiling only needs the reads to be realistic, not distinct.
-    group_blocks = (num_kv_blocks - 1) // len(groups)
-    for group, (block_table, block_size) in enumerate(groups):
+    for group, ((block_table, block_size), group_cap) in enumerate(
+        zip(groups, per_group_num_blocks, strict=True)
+    ):
+        group_blocks = (group_cap - 1) // len(groups)
         num_blocks = min(cdiv(seq_len, block_size), block_table.shape[1])
         block_ids = torch.arange(
             num_reqs * num_blocks, dtype=block_table.dtype, device=block_table.device
@@ -282,7 +289,7 @@ def set_dummy_context(
         if group_blocks:
             block_ids = 1 + group * group_blocks + block_ids % group_blocks
         else:
-            block_ids %= num_kv_blocks
+            block_ids %= group_cap
         block_table[:num_reqs, :num_blocks] = block_ids.view(num_reqs, num_blocks)
 
 

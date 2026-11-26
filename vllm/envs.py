@@ -294,6 +294,7 @@ if TYPE_CHECKING:
         | None
     ) = None
     VLLM_SSM_CONV_STATE_LAYOUT: Literal["SD", "DS"] | None = None
+    VLLM_DECOUPLE_SSM_KV_PAGES: bool = False
     VLLM_COMPUTE_NANS_IN_LOGITS: bool = False
     VLLM_RAISE_ON_LOGIT_NANS: bool = False
     VLLM_CONFIDENTIAL_COMPUTE: str | None = None
@@ -2139,6 +2140,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     #   consistent with SSM temporal state and LBHNC KV cache layout.
     "VLLM_SSM_CONV_STATE_LAYOUT": env_with_choices(
         "VLLM_SSM_CONV_STATE_LAYOUT", None, ["SD", "DS"]
+    ),
+    # Allocate a dedicated fixed-size SSM/Mamba state pool decoupled from
+    # fine-grained attention KV cache pages in hybrid models.
+    "VLLM_DECOUPLE_SSM_KV_PAGES": lambda: (
+        os.getenv("VLLM_DECOUPLE_SSM_KV_PAGES", "0").strip().lower() in ("1", "true")
     ),
     # Enable checking whether the generated logits contain NaNs,
     # indicating corrupted output. Useful for debugging low level bugs
