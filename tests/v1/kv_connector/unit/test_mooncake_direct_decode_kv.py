@@ -521,6 +521,41 @@ class TestMultiConnectorDirectDecodeBypass:
             [52],
         )
 
+    @pytest.mark.parametrize("nixl", ["NixlConnector", "NixlPushConnector"])
+    def test_refused_direct_load_recomputes_and_releases_prefill(self, nixl):
+        decode, _ = _make_multi_connector_scheduler(
+            nixl_connector=nixl,
+            nixl_role="kv_consumer",
+            mooncake_role="kv_consumer",
+            direct_decode=True,
+            block_size=64,
+            kv_cache_config=_make_hybrid_kv_cache_config(64),
+        )
+        req = _make_request(
+            "refused",
+            640,
+            kv_transfer_params={
+                "do_remote_prefill": True,
+                "remote_block_ids": ([18, 19], [43]),
+                "remote_engine_id": "p-engine",
+                "remote_request_id": "producer",
+                "remote_host": "127.0.0.1",
+                "remote_port": 5555,
+                "tp_size": 1,
+                MOONCAKE_DIRECT_DECODE_TOKENS_KEY: 512,
+            },
+        )
+        req.skip_reading_external_kv = True
+        assert decode.get_num_new_matched_tokens(req, 0) == (0, False)
+        blocks = _make_kv_blocks(fa_ids=list(range(10)), ssm_ids=[51])
+        decode.update_state_after_alloc(req, blocks, 0)
+        scheduler = decode.sub_connectors[
+            decode._nixl_connector_idx
+        ].connector_scheduler
+        _, target_ids, _, waits = scheduler._reqs_need_recv[req.request_id]
+        assert not target_ids and not waits
+        assert not req.kv_transfer_params["do_remote_prefill"]
+
     def test_prefill_local_hit_plus_mooncake_hit_and_failure_fallback(self):
         """Prefill advertises Mooncake bypass even when local HBM already held
         the prefix, and clears bypass metadata if Mooncake load fails."""

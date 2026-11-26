@@ -229,8 +229,7 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             return
 
         if num_external_tokens <= 0:
-            # Nothing to receive: full prefix-cache hit on D, no
-            # registration to stage.
+            self._release_remote_prefill(request, params)
             return
 
         # First-pass D path: stash registration data the worker will
@@ -275,6 +274,12 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
         # doesn't re-stage the registration.
         params["do_remote_prefill"] = False
 
+    def _release_remote_prefill(self, request: Request, params: dict[str, Any]) -> None:
+        """Send the existing empty-receive notification to release P's blocks."""
+        params["remote_block_ids"] = ()
+        self._reqs_need_recv[request.request_id] = (request, [], (), False)
+        params["do_remote_prefill"] = False
+
     def request_finished(
         self,
         request: Request,
@@ -310,9 +315,7 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             # stranding the prefill blocks, we still register an empty
             # recv so the worker emits a notif that lets P free them.
             # Seed remote_block_ids so add_new_req_to_recv won't KeyError.
-            params["remote_block_ids"] = ()
-            self._reqs_need_recv[request.request_id] = (request, [], (), False)
-            params["do_remote_prefill"] = False
+            self._release_remote_prefill(request, params)
             return False, None
 
         # Push connector only acts on the P-side terminal path; D-side

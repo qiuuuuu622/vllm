@@ -721,22 +721,14 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             )
             if mc_toks is None:
                 return (None, False)
-            if mc_toks > 0:
-                prefix_target = align_direct_decode_tokens(
-                    min(num_computed_tokens + mc_toks, prefix_target),
-                    actual,
-                    self._kv_cache_config,
-                    self._fallback_block_size(),
-                )
-                mc_toks = max(0, prefix_target - num_computed_tokens)
-                fa_gids, fa_store_gids, skip_by_group = build_decode_skip_blocks(
-                    prefix_target, self._kv_cache_config, self._fallback_block_size()
-                )
 
-        if mc_toks <= 0:
+        if mc_toks < prefix_target - num_computed_tokens:
+            # P handed NIXL only the suffix. A gap before it makes the entire
+            # external match unusable; the normal zero-token path releases P.
             self._split_load_plans.pop(request.request_id, None)
-            self._requests_to_connector[request.request_id] = self._nixl_connector_idx
-            return (nixl_toks, nixl_async)
+            self._requests_to_connector.pop(request.request_id, None)
+            return (0, False)
+        mc_toks = prefix_target - num_computed_tokens
 
         nixl_suffix_tokens = actual - prefix_target
         self._split_load_plans[request.request_id] = DirectDecodeSplitPlan(
