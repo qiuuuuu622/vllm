@@ -578,6 +578,33 @@ class SpeculativeConfig:
     inclusive batch-size range.
     """
 
+    dynamic_speculative_tokens: bool = False
+    """Enable adaptive speculative decoding depth controlled by active batch
+    size and an EMA of recent acceptance rate. The configured
+    `num_speculative_tokens` remains the static upper bound for KV/slot
+    allocation and CUDA Graph capture."""
+
+    min_speculative_tokens: int = Field(default=1, ge=1)
+    """Lower bound `min_k` for adaptive speculative decoding depth."""
+
+    dynamic_spec_batch_thresholds: list[tuple[int, int]] | None = None
+    """Optional `(batch_size_threshold, max_k)` pairs capping speculative depth
+    once the active batch size reaches each threshold."""
+
+    dynamic_spec_ema_alpha: float = Field(default=0.2, gt=0.0, le=1.0)
+    """EMA smoothing factor for tracking recent draft acceptance rate."""
+
+    dynamic_spec_cooldown_steps: int = Field(default=4, ge=0)
+    """Minimum scheduler steps between consecutive adaptive depth updates."""
+
+    dynamic_spec_hysteresis: float = Field(default=0.05, ge=0.0, lt=0.5)
+    """Acceptance-rate hysteresis margin around discrete depth thresholds."""
+
+    draft_confidence_threshold: float | None = Field(default=None, gt=0.0, lt=1.0)
+    """Optional minimum draft max-softmax probability in `(0, 1)`. When set,
+    autoregressive drafting stops early once step confidence drops below this
+    threshold."""
+
     narrow_dflash_draft_block: bool = False
     """With a dynamic schedule, run the DFlash/DFlash2 draft pass on 1 + K
     query positions per request, where K is the step's scheduled number of
@@ -760,6 +787,13 @@ class SpeculativeConfig:
             "target_model_config",
             "target_parallel_config",
             "num_speculative_tokens_per_batch_size",
+            "dynamic_speculative_tokens",
+            "min_speculative_tokens",
+            "dynamic_spec_batch_thresholds",
+            "dynamic_spec_ema_alpha",
+            "dynamic_spec_cooldown_steps",
+            "dynamic_spec_hysteresis",
+            "draft_confidence_threshold",
             "draft_parallel_config",
             "suffix_decoding_max_tree_depth",
             "suffix_decoding_max_cached_requests",
@@ -1571,6 +1605,8 @@ class SpeculativeConfig:
                 )
                 self.enable_adaptive_verification = False
                 self.num_speculative_tokens_per_batch_size = None
+                self.dynamic_speculative_tokens = False
+                self.draft_confidence_threshold = None
 
         if (
             config_cls.adaptive_verification_uses_draft_logits
@@ -1990,6 +2026,44 @@ class SpeculativeConfig:
                 f"than zero ({self.num_speculative_tokens})."
             )
 
+        if self.min_speculative_tokens > self.num_speculative_tokens:
+            raise ValueError(
+                f"min_speculative_tokens ({self.min_speculative_tokens}) "
+                "must be <= num_speculative_tokens "
+                f"({self.num_speculative_tokens})."
+            )
+
+        if (
+            self.dynamic_spec_batch_thresholds is not None
+            and self.num_speculative_tokens_per_batch_size is not None
+        ):
+            raise ValueError(
+                "Specify at most one of num_speculative_tokens_per_batch_size "
+                "and dynamic_spec_batch_thresholds."
+            )
+
+        if self.dynamic_spec_batch_thresholds is not None:
+            from vllm.v1.spec_decode.dynamic.utils import (
+                validate_and_normalize_batch_thresholds,
+            )
+
+            self.dynamic_spec_batch_thresholds = list(
+                validate_and_normalize_batch_thresholds(
+                    self.dynamic_spec_batch_thresholds,
+                    min_k=self.min_speculative_tokens,
+                    max_k=self.num_speculative_tokens,
+                )
+            )
+
+        if (
+            self.draft_confidence_threshold is not None
+            and self.use_local_argmax_reduction
+        ):
+            raise ValueError(
+                "draft_confidence_threshold requires full draft logits and "
+                "cannot be combined with use_local_argmax_reduction."
+            )
+
         if self.rejection_sample_method == "synthetic":
             # Consolidate to per-position rates
             self.synthetic_acceptance_rates = self._resolve_synthetic_acceptance_rates(
@@ -2115,7 +2189,10 @@ class SpeculativeConfig:
         return self.method == "dspark"
 
     def uses_dynamic_speculative_decoding(self) -> bool:
-        return self.num_speculative_tokens_per_batch_size is not None
+        return (
+            self.num_speculative_tokens_per_batch_size is not None
+            or self.dynamic_speculative_tokens
+        )
 
     def num_mtp_modules(self) -> int:
         """Number of MTP modules the drafter selects among by draft step."""

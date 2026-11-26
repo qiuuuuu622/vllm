@@ -18,7 +18,7 @@ from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
 )
-from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
+from vllm.v1.spec_decode.dynamic.utils import get_dynamic_sd_candidate_depths
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.gpu.block_table import BlockTables, make_slot_mappings
 from vllm.v1.worker.gpu.cp_utils import cp_local_slot
@@ -160,16 +160,16 @@ class DFlashSpeculator(DraftModelSpeculator):
             )
         if not speculative_config.uses_dynamic_speculative_decoding():
             logger.warning(
-                "narrow_dflash_draft_block has no effect without "
-                "num_speculative_tokens_per_batch_size."
+                "narrow_dflash_draft_block requires dynamic_speculative_tokens "
+                "or num_speculative_tokens_per_batch_size."
             )
             return [num_steps]
-        dense_schedule = build_dynamic_sd_schedule_lookup(
-            speculative_config.num_speculative_tokens_per_batch_size,
-            vllm_max_batch_size=self.max_num_reqs,
-            vllm_num_speculative_tokens=num_steps,
+        candidate_depths = get_dynamic_sd_candidate_depths(
+            speculative_config,
+            max_batch_size=self.max_num_reqs,
+            max_k=num_steps,
         )
-        return sorted({num_steps} | {k for k in dense_schedule if k > 0})
+        return sorted({num_steps} | set(candidate_depths))
 
     def _draft_decode_query_lens(self) -> dict[int, int]:
         """Query length -> most requests, per draft width. Like the target's,

@@ -21,6 +21,7 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.models import supports_multimodal_embeddings
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.spec_decode.dynamic.early_exit import compute_draft_max_probs
 from vllm.v1.watermarking import create_watermarker
 from vllm.v1.watermarking.gpu_sampler import GPUWatermarkSampler
 from vllm.v1.watermarking.spec_decode import (
@@ -257,6 +258,16 @@ class DraftModelSpeculator(BaseSpeculator):
         )
         self.use_acceptance_estimator = self.enable_adaptive_verification
         self.acceptance_estimator: OnlineAcceptanceEstimator | None = None
+        self.draft_confidence_threshold: float | None = (
+            self.speculative_config.draft_confidence_threshold
+        )
+        self.min_speculative_steps: int = (
+            self.speculative_config.min_speculative_tokens
+            if self.speculative_config.dynamic_speculative_tokens
+            else 1
+        )
+        self.last_num_proposed_tokens: int = self.num_speculative_steps
+        self.step_draft_confidence: torch.Tensor | None = None
 
         # Pre-temperature logits, cached from the previous decode step.
         # Allocated in load_model. See _init_draft_logits.
@@ -656,6 +667,10 @@ class DraftModelSpeculator(BaseSpeculator):
         else:
             sampled = greedy_argmax(logits)
         self._maybe_predict_acceptance(logits, idx_mapping, draft_step)
+        if self.step_draft_confidence is not None:
+            probs = compute_draft_max_probs(logits)
+            n = min(probs.shape[0], self.step_draft_confidence.shape[0])
+            self.step_draft_confidence[:n].copy_(probs[:n])
         return sampled
 
     def _maybe_predict_acceptance(

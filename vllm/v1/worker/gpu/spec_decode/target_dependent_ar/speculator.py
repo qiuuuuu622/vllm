@@ -131,6 +131,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         num_reqs = input_batch.num_reqs
         if num_speculative_tokens is None:
             num_speculative_tokens = self.num_speculative_steps
+        self.last_num_proposed_tokens = num_speculative_tokens
         num_tokens = input_batch.num_tokens
         num_tokens_padded = input_batch.num_tokens_after_padding
         max_query_len = input_batch.num_scheduled_tokens.max()
@@ -251,6 +252,13 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
                 self.draft_tokens[:num_reqs].fill_(-1)
             return self.draft_tokens[:num_reqs]
 
+        if self._should_early_exit(
+            num_reqs, completed_steps=1, dummy_run=dummy_run, is_profile=is_profile
+        ):
+            self.draft_tokens[:num_reqs, 1:num_speculative_tokens].fill_(-1)
+            self.last_num_proposed_tokens = 1
+            return self.draft_tokens[:num_reqs]
+
         if self.pcp_manager is not None and not dummy_run:
             self.block_tables.gather_block_tables(
                 input_batch.idx_mapping, num_reqs_padded=num_reqs
@@ -265,6 +273,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             input_batch.seq_lens_cpu_upper_bound,
             is_profile,
             num_speculative_tokens,
+            allow_early_exit=not dummy_run and not is_profile,
         )
 
         return self.draft_tokens[:num_reqs]
