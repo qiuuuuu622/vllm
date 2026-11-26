@@ -348,6 +348,8 @@ if TYPE_CHECKING:
     VLLM_USE_NCCL_SYMM_MEM: bool = False
     VLLM_NCCL_INCLUDE_PATH: str | None = None
     VLLM_GC_DEBUG: str = ""
+    VLLM_WORKER_GC_FREEZE: bool = False
+    VLLM_WORKER_GC_INTERVAL_STEPS: int = 0
     VLLM_DEBUG_WORKSPACE: bool = False
     VLLM_DISABLE_SHARED_EXPERTS_STREAM: bool = False
     VLLM_DISABLE_DSV4_MEGAMOE_SHARED_EXPERT_FUSION: bool = False
@@ -2389,6 +2391,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # - VLLM_GC_DEBUG='{"top_objects":5}': enable GC debugger with
     #                                      top 5 collected objects
     "VLLM_GC_DEBUG": lambda: os.getenv("VLLM_GC_DEBUG", ""),
+    # Freeze the post-warmup heap and disable automatic generational GC in
+    # GPU workers to prevent unsynchronized per-rank pauses across EP/DP ranks.
+    "VLLM_WORKER_GC_FREEZE": lambda: bool(int(os.getenv("VLLM_WORKER_GC_FREEZE", "0"))),
+    # Deterministic step interval for coordinated manual gc.collect() across
+    # worker ranks when > 0 (implies VLLM_WORKER_GC_FREEZE behavior).
+    "VLLM_WORKER_GC_INTERVAL_STEPS": lambda: int(
+        os.getenv("VLLM_WORKER_GC_INTERVAL_STEPS", "0")
+    ),
     # Debug workspace allocations.
     # logging of workspace resize operations.
     "VLLM_DEBUG_WORKSPACE": lambda: bool(int(os.getenv("VLLM_DEBUG_WORKSPACE", "0"))),

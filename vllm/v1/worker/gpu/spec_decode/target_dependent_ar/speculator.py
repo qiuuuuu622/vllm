@@ -398,8 +398,6 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         cudagraph_runtime_mode: CUDAGraphMode,
         num_speculative_steps: int,
     ) -> None:
-        self._prepare_eplb_forward(num_reqs)
-
         idx_mapping = self.idx_mapping[:num_reqs]
         # Run the draft model forward pass.
         last_hidden_states, hidden_states = self._run_model(
