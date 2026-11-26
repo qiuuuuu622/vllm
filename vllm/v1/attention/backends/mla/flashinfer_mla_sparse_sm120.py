@@ -478,10 +478,9 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
             return
         if not kv_cache.numel():
             return
-        rotation = latent_rotation(self.kv_lora_rank, kv_c_normed.device)
         if kv_cache_dtype == "mxfp6_ds_mla":
             write_mxfp6_mla_cache(
-                kv_c_normed, kv_cache, slot_mapping.flatten(), rotation
+                kv_c_normed, kv_cache, slot_mapping.flatten(), rotate=True
             )
         else:
             write_nvfp4_mla_cache(
@@ -489,7 +488,7 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
                 k_pe.flatten(1),
                 kv_cache,
                 slot_mapping.flatten(),
-                rotation,
+                rotate=True,
             )
 
     def _run_packed_kernel(

@@ -156,6 +156,12 @@ steps:
   - vllm/v1/attention/backends/mla/index_group.py
   - vllm/v1/worker/workspace.py
   - vllm/v1/attention/ops/dcp.py
+  - vllm/v1/attention/ops/packed_mla_cache.py
+  - vllm/triton_utils/hadamard.py
   - tests/v1/attention/test_flashinfer_sparse_mla_sm120_api.py
+  - tests/v1/attention/test_packed_mla_cache.py
   commands:
-  - pytest -v -s v1/attention/test_flashinfer_sparse_mla_sm120_api.py
+  - >-
+    pytest -v -s
+    v1/attention/test_flashinfer_sparse_mla_sm120_api.py
+    v1/attention/test_packed_mla_cache.py
