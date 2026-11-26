@@ -608,8 +608,13 @@ class CudaCommunicator(DeviceCommunicatorBase):
         input_size = input_.size()
         output_size = (input_size[0] * self.world_size,) + input_size[1:]
         fi_pcie_ipc_ag_comm = self.fi_pcie_ipc_ag_comm
+        # Hidden-width shards (sequence-parallel hand-offs gathered through
+        # this generic path) take the workspace tuned for them.
+        sp_comm = self.fi_pcie_ipc_ar_comm
         shard = input_.view(input_size[0], -1) if input_.numel() else input_
-        if fi_pcie_ipc_ag_comm is not None and fi_pcie_ipc_ag_comm.should_use(shard):
+        if sp_comm is not None and sp_comm.should_use_all_gather(shard):
+            output_tensor = sp_comm.all_gather(shard)
+        elif fi_pcie_ipc_ag_comm is not None and fi_pcie_ipc_ag_comm.should_use(shard):
             output_tensor = fi_pcie_ipc_ag_comm.all_gather(shard)
         else:
             output_tensor = torch.empty(

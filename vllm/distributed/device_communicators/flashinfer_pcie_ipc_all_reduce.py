@@ -342,12 +342,13 @@ class FlashInferPcieIpcAllGather:
     """vLLM lifecycle wrapper for FlashInfer's PCIe IPC all-gather.
 
     It takes the tensor-parallel all-gathers of the shard widths tuned at
-    setup, of every row count up to the largest CUDA Graph batch whose shard
-    of the widest width fits `_ALL_GATHER_MAX_SHARD_BYTES`: the
-    vocabulary-parallel logits, the outputs of column-parallel linears that
-    gather them and modules' `tp_all_gather_width` shards. Setup tunes the
-    graph batches and a ladder of row counts (`_tune_batches`); a count in
-    between launches with the next larger tuned batch's configuration.
+    setup: the vocabulary-parallel logits, the outputs of column-parallel
+    linears that gather them and modules' `tp_all_gather_width` shards. The
+    widest width's rows up to the largest CUDA Graph batch that fit
+    `_ALL_GATHER_MAX_SHARD_BYTES` size the workspace; each width takes as many
+    rows as fit it, up to the largest graph batch. Setup tunes the graph
+    batches and a ladder of row counts (`_tune_batches`); a count in between
+    launches with the next larger tuned batch's configuration.
     """
 
     def __init__(
@@ -364,7 +365,8 @@ class FlashInferPcieIpcAllGather:
         self.workspace: Any | None = None
         self.dtype: torch.dtype | None = None
         self.widths: frozenset[int] = frozenset()
-        self.max_rows = 0
+        # Width -> the most rows a shard of that width may have.
+        self.max_rows: dict[int, int] = {}
         self.disabled = not _eligible(
             "all-gather", _pcie_ipc_ag_rs_available, self.world_size, tune_group
         )
@@ -390,18 +392,21 @@ class FlashInferPcieIpcAllGather:
         if dtype not in _SUPPORTED_DTYPES or not widths or not sizes:
             self.disabled = True
             return
-        max_rows = min(
+        widest_rows = min(
             max(sizes), _ALL_GATHER_MAX_SHARD_BYTES // (widths[-1] * dtype.itemsize)
         )
-        if max_rows < 1:
+        if widest_rows < 1:
             self.disabled = True
             return
-        batches = _tune_batches(max_rows, sizes)
+        max_numel = widest_rows * widths[-1]
+        max_rows = {width: min(max(sizes), max_numel // width) for width in widths}
+        # FlashInfer tunes each width only at the batches that fit max_numel.
+        batches = _tune_batches(max(max_rows.values()), sizes)
 
         self.dtype = dtype
         workspace = flashinfer_comm.PcieIpcAllGatherWorkspace(
             group=self.group,
-            max_numel=max_rows * widths[-1],
+            max_numel=max_numel,
             dtype=dtype,
             tune_batches=batches,
             tune_cache=str(tune_cache),
@@ -416,33 +421,46 @@ class FlashInferPcieIpcAllGather:
         self.max_rows = max_rows
         logger.info_once(
             "Initialized FlashInfer PCIe IPC all-gather for TP%d, widths=%s, "
-            "dtype=%s, max_tokens=%d.",
+            "dtype=%s, max rows per width=%s.",
             self.world_size,
             tuple(widths),
             dtype,
-            max_rows,
+            tuple(max_rows.values()),
         )
+
+    def _workspace_width(self, inp: torch.Tensor) -> int | None:
+        """The width of `inp`'s rows in workspace elements. The gather only
+        moves bytes, so any dtype whose rows are whole workspace elements
+        (e.g. int32 indices) reuses the tuned widths."""
+        if self.dtype is None:
+            return None
+        if inp.dtype == self.dtype:
+            return inp.shape[1]
+        row_bytes = inp.shape[1] * inp.dtype.itemsize
+        if row_bytes % self.dtype.itemsize:
+            return None
+        return row_bytes // self.dtype.itemsize
 
     def should_use(self, inp: torch.Tensor) -> bool:
         """Whether `inp`, a `[rows, width]` shard, has a tuned width and at
-        most the tuned rows."""
+        most the rows tuned for it."""
+        if self.disabled or self.workspace is None or inp.dim() != 2:
+            return False
+        width = self._workspace_width(inp)
         return bool(
-            not self.disabled
-            and self.workspace is not None
+            width is not None
             and inp.is_cuda
-            and inp.dim() == 2
             and inp.is_contiguous()
-            and inp.dtype == self.dtype
-            and inp.shape[1] in self.widths
-            and 0 < inp.shape[0] <= self.max_rows
+            and 0 < inp.shape[0] <= self.max_rows.get(width, 0)
             and inp.data_ptr() % 16 == 0
         )
 
     def all_gather(self, inp: torch.Tensor) -> torch.Tensor:
         """The `[world_size * rows, width]` rank-major gather of `inp`."""
-        assert self.workspace is not None
-        config = self.workspace.tuned_launch_config(inp)
-        return self.workspace.all_gather(inp, config=config)
+        assert self.workspace is not None and self.dtype is not None
+        shard = inp.view(self.dtype)
+        config = self.workspace.tuned_launch_config(shard)
+        return self.workspace.all_gather(shard, config=config).view(inp.dtype)
 
     def capture(self):
         return _rebind_around(
@@ -466,10 +484,15 @@ def _tune_batches(max_rows: int, graph_batches: Sequence[int]) -> tuple[int, ...
     return tuple(sorted(batches))
 
 
-def all_gather_widths(models: Iterable[torch.nn.Module]) -> set[int]:
+def all_gather_widths(
+    models: Iterable[torch.nn.Module], dtype: torch.dtype | None = None
+) -> set[int]:
     """Shard widths of the tensor-parallel all-gathers of the models' forward:
     their vocabulary-parallel LM heads, gathering column-parallel linears and
-    the `tp_all_gather_width` of modules that gather their own shards."""
+    the `tp_all_gather_width` of modules that gather their own shards.
+
+    A module whose shards have another element type than `dtype` names it in
+    `tp_all_gather_dtype`; its width is converted to `dtype` elements."""
     from vllm.model_executor.layers.linear import ColumnParallelLinear
     from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 
@@ -484,7 +507,14 @@ def all_gather_widths(models: Iterable[torch.nn.Module]) -> set[int]:
         ):
             widths.add(module.output_size_per_partition)
         elif getattr(module, "tp_all_gather_width", None):
-            widths.add(module.tp_all_gather_width)
+            width = module.tp_all_gather_width
+            payload = getattr(module, "tp_all_gather_dtype", None)
+            if payload is not None and dtype is not None and payload != dtype:
+                row_bytes = width * payload.itemsize
+                if row_bytes % dtype.itemsize:
+                    continue
+                width = row_bytes // dtype.itemsize
+            widths.add(width)
     return widths
 
 
@@ -558,7 +588,7 @@ def warmup_flashinfer_pcie_ipc(worker: "Worker") -> None:
         )
     if ag_comm is not None:
         ag_comm.setup(
-            widths=all_gather_widths(models),
+            widths=all_gather_widths(models, dtype),
             dtype=dtype,
             capture_sizes=capture_sizes,
             tune_cache=tune_dir / f"pcie_ipc_tp_allgather_{ranks}.json",

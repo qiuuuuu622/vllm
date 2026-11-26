@@ -1779,6 +1779,15 @@ class SparseAttnIndexer(CustomOp):
         self._parallel_config = parallel_config
         self.dcp_world_size = parallel_config.decode_context_parallel_size
         self.dcp_rank = get_dcp_group().rank_in_group if self.dcp_world_size > 1 else 0
+        if (
+            envs.VLLM_SPARSE_INDEXER_TP_SPLIT
+            and parallel_config.tensor_parallel_size > 1
+            and self.dcp_world_size == 1
+        ):
+            # The TP-split decode all-gathers each rank's int32 top-k rows;
+            # declare them so the PCIe IPC all-gather tunes their width.
+            self.tp_all_gather_width = topk_tokens
+            self.tp_all_gather_dtype = torch.int32
         self.use_pcp = parallel_config.prefill_context_parallel_size > 1
         self.pcp_shard_decode_requests = parallel_config.pcp_shard_decode_requests
         self.cp_group_name: str | None = None

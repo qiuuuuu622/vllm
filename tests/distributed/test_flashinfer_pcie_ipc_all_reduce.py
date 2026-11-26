@@ -189,7 +189,7 @@ def _uninitialized_ag_comm() -> pcie_ipc.FlashInferPcieIpcAllGather:
     comm.workspace = None
     comm.dtype = None
     comm.widths = frozenset()
-    comm.max_rows = 0
+    comm.max_rows = {}
     return comm
 
 
@@ -208,7 +208,8 @@ def test_all_gather_setup_tunes_graph_batches_and_a_ladder_up_to_the_largest_sha
     comm = _uninitialized_ag_comm()
     cache = tmp_path / "tp8.json"
     # 7 BF16 columns are not whole 16-byte packs, and more than 64 rows of
-    # 16160 BF16 columns exceed the largest shard: left to NCCL.
+    # 16160 BF16 columns exceed the largest shard: left to NCCL. The narrower
+    # 640 columns take every row up to the largest graph batch.
     comm.setup(
         widths={16160, 640, 7},
         dtype=torch.bfloat16,
@@ -221,11 +222,11 @@ def test_all_gather_setup_tunes_graph_batches_and_a_ladder_up_to_the_largest_sha
         max_numel=64 * 16160,
         dtype=torch.bfloat16,
         # Every count up to 8, the ladder past it and the graph batches.
-        tune_batches=(*range(1, 9), 10, 12, 13, 17, 22, 24, 28, 35, 44, 55, 64),
+        tune_batches=(*range(1, 9), 10, 12, 13, 17, 22, 24, 28, 35, 44, 55, 69, 72),
         tune_cache=str(cache),
     )
     workspace.tune.assert_called_once_with([640, 16160])
-    assert comm.widths == {640, 16160} and comm.max_rows == 64
+    assert comm.widths == {640, 16160} and comm.max_rows == {640: 72, 16160: 64}
 
 
 def test_all_gather_widths_include_modules_that_gather_their_own_shards():
@@ -234,6 +235,22 @@ def test_all_gather_widths_include_modules_that_gather_their_own_shards():
 
     model = torch.nn.Sequential(Gathering(), torch.nn.Linear(2, 2))
     assert pcie_ipc.all_gather_widths([model]) == {768}
+
+
+def test_all_gather_widths_convert_other_shard_dtypes():
+    """int32 index rows count in workspace elements; rows that are not whole
+    workspace elements are left to NCCL."""
+
+    class Indices(torch.nn.Module):
+        tp_all_gather_width = 512
+        tp_all_gather_dtype = torch.int32
+
+    class Bytes(torch.nn.Module):
+        tp_all_gather_width = 3
+        tp_all_gather_dtype = torch.uint8
+
+    model = torch.nn.Sequential(Indices(), Bytes())
+    assert pcie_ipc.all_gather_widths([model], torch.bfloat16) == {1024}
 
 
 @pytest.mark.parametrize(
@@ -251,7 +268,7 @@ def test_all_gather_takes_tuned_widths_up_to_the_tuned_rows(shape, dtype, expect
     comm.workspace = Mock()
     comm.dtype = torch.bfloat16
     comm.widths = frozenset({16160})
-    comm.max_rows = 5
+    comm.max_rows = {16160: 5}
     inp = SimpleNamespace(
         is_cuda=True,
         is_contiguous=lambda: True,
@@ -262,6 +279,60 @@ def test_all_gather_takes_tuned_widths_up_to_the_tuned_rows(shape, dtype, expect
     )
 
     assert comm.should_use(inp) is expected
+
+
+def test_all_gather_moves_other_dtypes_as_workspace_elements():
+    """An int32 shard whose rows are a tuned bf16 width is gathered bit for
+    bit through the bf16 workspace."""
+    comm = _uninitialized_ag_comm()
+    comm.world_size = 2
+    comm.dtype = torch.bfloat16
+    comm.widths = frozenset({1024})
+    comm.max_rows = {1024: 8}
+    shards = [torch.randint(-1, 1 << 20, (3, 512), dtype=torch.int32) for _ in range(2)]
+    comm.workspace = Mock()
+    comm.workspace.all_gather.side_effect = lambda inp, config: torch.cat(
+        [shard.view(torch.bfloat16) for shard in shards]
+    )
+    inp = SimpleNamespace(
+        is_cuda=True,
+        is_contiguous=lambda: True,
+        dim=lambda: 2,
+        shape=(3, 512),
+        dtype=torch.int32,
+        data_ptr=lambda: 256,
+    )
+    assert comm.should_use(inp)
+    assert not comm.should_use(SimpleNamespace(**{**vars(inp), "shape": (3, 511)}))
+
+    out = comm.all_gather(shards[0])
+
+    assert out.dtype == torch.int32
+    assert torch.equal(out, torch.cat(shards))
+    (shard,), _ = comm.workspace.tuned_launch_config.call_args
+    assert shard.dtype == torch.bfloat16 and shard.shape == (3, 1024)
+
+
+def test_cuda_all_gather_takes_the_hidden_width_workspace():
+    """A hidden-width shard gathered through the generic path uses the
+    sequence-parallel workspace, like `tp_all_gather`."""
+    communicator = cuda_communicator.CudaCommunicator.__new__(
+        cuda_communicator.CudaCommunicator
+    )
+    communicator.world_size = 4
+    communicator.int8_ar_comm = None
+    communicator.pynccl_comm = Mock(disabled=False)
+    communicator.fi_pcie_ipc_ag_comm = Mock()
+    communicator.fi_pcie_ipc_ar_comm = Mock()
+    communicator.fi_pcie_ipc_ar_comm.should_use_all_gather.return_value = True
+    gathered = torch.arange(4 * 6 * 8, dtype=torch.float32).view(24, 8)
+    communicator.fi_pcie_ipc_ar_comm.all_gather.return_value = gathered
+
+    out = communicator.all_gather(torch.zeros(6, 8), dim=0)
+
+    torch.testing.assert_close(out, gathered, rtol=0, atol=0)
+    communicator.fi_pcie_ipc_ag_comm.should_use.assert_not_called()
+    communicator.pynccl_comm.all_gather.assert_not_called()
 
 
 def test_cuda_all_gather_lays_out_pcie_ipc_gather_like_nccl():
@@ -278,6 +349,7 @@ def test_cuda_all_gather_lays_out_pcie_ipc_gather_like_nccl():
     communicator.world_size = world
     communicator.int8_ar_comm = None
     communicator.pynccl_comm = Mock(disabled=False)
+    communicator.fi_pcie_ipc_ar_comm = None
     communicator.fi_pcie_ipc_ag_comm = Mock()
     communicator.fi_pcie_ipc_ag_comm.should_use.return_value = True
     communicator.fi_pcie_ipc_ag_comm.all_gather.return_value = torch.cat(shards)
