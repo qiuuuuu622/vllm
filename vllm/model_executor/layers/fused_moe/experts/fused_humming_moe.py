@@ -217,6 +217,10 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         from vllm.model_executor.layers.quantization.utils.humming.activation import (
             get_humming_activation,
         )
+        from vllm.model_executor.layers.quantization.utils.humming.masked_activation import (  # noqa: E501
+            masked_activation_params,
+            masked_gated_activation,
+        )
         from vllm.utils.humming import may_process_input
 
         quant_config = self.quant_config
@@ -241,26 +245,48 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             layout = "scatter"
 
         hadamard_block_size = getattr(quant_config, f"{prefix}_hadamard_block_size")
+        has_transform = hadamard_block_size is not None and hadamard_block_size > 1
         has_input_processing = (
             mode.should_quantize
-            or (hadamard_block_size is not None and hadamard_block_size > 1)
+            or has_transform
             or activation is not None
             or scatter_idx is not None
             or num_valid_tokens is not None
         )
-        inputs, group_scales, token_scales = may_process_input(
-            config,
-            inputs=inputs,
-            outputs=quanted_input if has_input_processing else None,
-            token_scales=scale2 if mode.has_secondary_scale else scale,
-            hadamard_block_size=hadamard_block_size,
-            layout=layout,
-            expert_tokens=expert_tokens if layout == "grouped_mask" else None,
-            scatter_idx=scatter_idx,
-            num_valid_tokens=num_valid_tokens,
-            use_pdl=self.use_pdl,
-            **activation_kwargs,
-        )
+        token_scales = scale2 if mode.has_secondary_scale else scale
+        masked_params = None
+        if (
+            layout == "grouped_mask"
+            and activation is not None
+            and quanted_input is not None
+            and expert_tokens is not None
+            and num_valid_tokens is None
+            and not mode.should_quantize
+            and not has_transform
+        ):
+            # Activation only: process each expert's valid rows, not the
+            # whole batched capacity Humming's kernel launches CTAs for.
+            masked_params = masked_activation_params(activation, self.activation_config)
+        if masked_params is not None:
+            assert expert_tokens is not None and quanted_input is not None
+            inputs = masked_gated_activation(
+                inputs, quanted_input, expert_tokens, masked_params
+            )
+            group_scales = None
+        else:
+            inputs, group_scales, token_scales = may_process_input(
+                config,
+                inputs=inputs,
+                outputs=quanted_input if has_input_processing else None,
+                token_scales=token_scales,
+                hadamard_block_size=hadamard_block_size,
+                layout=layout,
+                expert_tokens=expert_tokens if layout == "grouped_mask" else None,
+                scatter_idx=scatter_idx,
+                num_valid_tokens=num_valid_tokens,
+                use_pdl=self.use_pdl,
+                **activation_kwargs,
+            )
         input_scale = group_scales if mode.has_group_scale else token_scales
         input_scale_2 = token_scales if mode.has_secondary_scale else None
         return inputs, input_scale, input_scale_2
