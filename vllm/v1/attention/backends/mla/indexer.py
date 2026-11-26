@@ -32,9 +32,9 @@ from vllm.transformers_utils.deepseek_v4_utils import get_compress_ratios
 from vllm.triton_utils import tl, triton
 from vllm.utils.deep_gemm import (
     get_paged_mqa_logits_metadata,
-    get_paged_mqa_page_sizes,
     has_deep_gemm,
     native_next_n_supported,
+    supports_paged_mqa_block_size,
 )
 from vllm.utils.math_utils import round_down
 from vllm.utils.platform_utils import num_compute_units
@@ -291,8 +291,25 @@ class DeepseekV32IndexerBackend(AttentionBackend):
 
 
 class Glm5NextIndexerBackend(DeepseekV32IndexerBackend):
-    @staticmethod
-    def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int | MultipleOf]:
+    sm120_page_sizes: tuple[int, ...] = (64,)
+
+    @classmethod
+    def for_config(cls, config: VllmConfig) -> type["Glm5NextIndexerBackend"]:
+        if (
+            current_platform.is_device_capability_family(120)
+            and config.cache_config.user_specified_block_size
+            and config.parallel_config.decode_context_parallel_size == 1
+            and config.attention_config.resolve_indexer_kv_dtype("fp8") == "fp8"
+            and config.kernel_config.sparse_indexer_topk_backend != "flashinfer_sm120"
+            and supports_paged_mqa_block_size(12, 32)
+        ):
+            return Glm5NextDeepGemmFP8IndexerBackend
+        return cls
+
+    @classmethod
+    def get_supported_kernel_block_sizes(
+        cls, kv_cache_spec=None
+    ) -> list[int | MultipleOf]:
         if kv_cache_spec is not None:
             # Worker get_kv_cache_layer_configs: runs without the current config.
             index_kpool = int(kv_cache_spec.tokens_per_state)
@@ -300,7 +317,16 @@ class Glm5NextIndexerBackend(DeepseekV32IndexerBackend):
             # Platform block-size selection: no spec yet, under the current config.
             model_config = get_current_vllm_config().model_config
             index_kpool = model_config.hf_text_config.index_kpool
-        return [index_kpool * n for n in get_paged_mqa_page_sizes()]
+        sizes = (
+            cls.sm120_page_sizes
+            if current_platform.is_device_capability_family(120)
+            else (32, 64)
+        )
+        return [index_kpool * n for n in sizes]
+
+
+class Glm5NextDeepGemmFP8IndexerBackend(Glm5NextIndexerBackend):
+    sm120_page_sizes = (32, 64)
 
 
 class KpoolTailBackend(DeepseekV32IndexerBackend):
