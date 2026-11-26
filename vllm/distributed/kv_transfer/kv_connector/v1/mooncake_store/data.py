@@ -15,6 +15,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
     KVConnectorWorkerMetadata,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.direct_read import (
+    RemoteDirectReadSpec,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (
     KeyMetadata,
     RankLocalStoreLayout,
@@ -232,6 +235,10 @@ class LoadSpec:
     can_load: bool
     token_len: int = 0
     tail_key_boundaries: tuple[TailKeyBoundary, ...] = ()
+    # Optional subset of store group indices to load (None loads all store groups).
+    group_ids: tuple[int, ...] | None = None
+    # Validated cross-topology direct-read plan (None uses local store layouts).
+    remote_direct_read: RemoteDirectReadSpec | None = None
 
 
 @dataclass(slots=True)

@@ -6,9 +6,13 @@
 """Scheduler-side logic for MooncakeStoreConnector."""
 
 from collections.abc import Sequence
+from typing import Any
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import get_max_offload_tokens
+from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+    KVConnectorHandshakeMetadata,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coordinator import (
     MooncakeStoreCoordinator,
 )
@@ -19,6 +23,16 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  
     MooncakeStoreWorkerMetadata,
     ReqMeta,
     RequestTracker,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.direct_read import (  # noqa: E501
+    DirectProbeGroup,
+    MooncakeStoreHandshakeMetadata,
+    RemoteDirectReadSpec,
+    ResolvedDirectReadPlan,
+    build_local_probe_groups,
+    compile_direct_read_descriptor,
+    descriptor_cache_key,
+    resolve_remote_direct_read,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker import (  # noqa: E501
     LookupKeyClient,
@@ -181,12 +195,24 @@ class MooncakeStoreScheduler:
 
         self._gpu_block_pool: BlockPool | None = None
         self._num_workers = vllm_config.parallel_config.world_size
+        self._tp_size = getattr(vllm_config.parallel_config, "tensor_parallel_size", 1)
+        self._pp_size = getattr(
+            vllm_config.parallel_config, "pipeline_parallel_size", 1
+        )
+        self._handshake_stages: dict[int, MooncakeStoreHandshakeMetadata] = {}
+        self._direct_read_descriptor: dict[str, Any] | None = None
+        self._resolved_direct_read_cache: dict[
+            tuple[str, tuple[int, ...] | None], ResolvedDirectReadPlan | None
+        ] = {}
         self._next_store_job_id = 0
         # store_job_id -> (referenced block ids, ranks yet to report completion)
         self._pinned_saves: dict[int, tuple[list[int], int]] = {}
 
         # Per-request state
         self.load_specs: dict[str, LoadSpec] = {}  # to be loaded
+        # Last verified store hit length per request (used by MultiConnector
+        # direct-decode bypass even when local HBM already covers the prefix).
+        self._last_lookup_hit_tokens: dict[str, int] = {}
         # Save progress starts when a request is scheduled for compute.
         self._request_trackers: dict[str, RequestTracker] = {}
         self._unfinished_requests: dict[str, tuple[Request, tuple[list[int], ...]]] = {}
@@ -263,6 +289,7 @@ class MooncakeStoreScheduler:
             # Lookup not ready yet; scheduler will retry on a later step.
             return None, False
         num_external_hit_tokens = lookup_result.hit_length
+        self._lookup_hit_cache()[request.request_id] = num_external_hit_tokens
         self._pin_shared_prefix_junction(
             request,
             lookup_result.shared_prefix_boundary,
@@ -292,6 +319,164 @@ class MooncakeStoreScheduler:
             tail_key_boundaries=lookup_result.tail_key_boundaries,
         )
 
+        return need_to_allocate, self.load_async
+
+    def _lookup_hit_cache(self) -> dict[str, int]:
+        return self.__dict__.setdefault("_last_lookup_hit_tokens", {})
+
+    def _handshake_stage_map(self) -> dict[int, MooncakeStoreHandshakeMetadata]:
+        return self.__dict__.setdefault("_handshake_stages", {})
+
+    def _direct_read_plan_cache(
+        self,
+    ) -> dict[tuple[str, tuple[int, ...] | None], ResolvedDirectReadPlan | None]:
+        return self.__dict__.setdefault("_resolved_direct_read_cache", {})
+
+    def set_xfer_handshake_metadata(
+        self, metadata: dict[int, KVConnectorHandshakeMetadata]
+    ) -> None:
+        self.set_xfer_handshake_metadata_pp_aware(
+            {(0, tp_rank): meta for tp_rank, meta in metadata.items()}
+        )
+
+    def set_xfer_handshake_metadata_pp_aware(
+        self, metadata: dict[tuple[int, int], KVConnectorHandshakeMetadata]
+    ) -> None:
+        stages = self._handshake_stage_map()
+        stages.clear()
+        self._direct_read_plan_cache().clear()
+        for (pp_rank, tp_rank), meta in metadata.items():
+            if not isinstance(meta, MooncakeStoreHandshakeMetadata):
+                continue
+            if tp_rank == 0 or pp_rank not in stages:
+                stages[pp_rank] = meta
+        expected_pp = getattr(self, "_pp_size", 1)
+        self._direct_read_descriptor = compile_direct_read_descriptor(
+            stages, expected_pp
+        )
+
+    def get_direct_read_descriptor(self) -> dict[str, Any] | None:
+        return getattr(self, "_direct_read_descriptor", None)
+
+    def cancel_direct_load(self, req_id: str) -> None:
+        self.load_specs.pop(req_id, None)
+
+    def get_last_lookup_hit_tokens(self, req_id: str) -> int:
+        """Return the last verified store hit length for `req_id`."""
+        return self._lookup_hit_cache().get(req_id, 0)
+
+    def prepare_direct_load(
+        self,
+        request: Request,
+        *,
+        vllm_cached_tokens: int,
+        target_tokens: int,
+        group_ids: tuple[int, ...] | None = None,
+        remote_descriptor: dict[str, Any] | None = None,
+        remote_tp_size: int | None = None,
+        remote_pp_size: int | None = None,
+    ) -> tuple[int, bool]:
+        """Validate, verify, and stage a direct prefix load for
+        `[vllm_cached_tokens, aligned_target)`.
+
+        Supports both same-topology and validated cross-PP/cross-TP/cross-block-size
+        reads using Prefill's `remote_descriptor`, and verifies key presence on
+        rank 0 before scheduling any RDMA GET.
+        """
+        if (
+            self._capacity_only
+            or request.skip_reading_external_kv
+            or request.request_id in self._load_failed_req_ids
+            or not request.block_hashes
+        ):
+            self.load_specs.pop(request.request_id, None)
+            return 0, False
+
+        max_hashed_tokens = len(request.block_hashes) * self._hash_block_size
+        capped_target = min(target_tokens, max_hashed_tokens)
+        if capped_target <= vllm_cached_tokens:
+            self.load_specs.pop(request.request_id, None)
+            return 0, False
+
+        local_stages = self._handshake_stage_map()
+        remote_spec: RemoteDirectReadSpec | None = None
+        probe_groups: tuple[DirectProbeGroup, ...] = ()
+        align_tokens = self._hash_block_size
+        start_align = self._hash_block_size
+
+        if remote_descriptor is not None:
+            if not local_stages:
+                self.load_specs.pop(request.request_id, None)
+                return 0, False
+            cache_key = (descriptor_cache_key(remote_descriptor), group_ids)
+            plan_cache = self._direct_read_plan_cache()
+            if cache_key not in plan_cache:
+                plan_cache[cache_key] = resolve_remote_direct_read(
+                    local_stages,
+                    self.kv_cache_config,
+                    remote_descriptor,
+                    group_ids,
+                )
+            resolved = plan_cache[cache_key]
+            if resolved is None:
+                self.load_specs.pop(request.request_id, None)
+                return 0, False
+            remote_spec = resolved.remote_spec
+            probe_groups = resolved.probe_groups
+            align_tokens = resolved.align_tokens
+            start_align = resolved.start_align_tokens
+        else:
+            local_pp = getattr(self, "_pp_size", 1)
+            local_tp = getattr(self, "_tp_size", 1)
+            if remote_pp_size is not None and remote_pp_size != local_pp:
+                self.load_specs.pop(request.request_id, None)
+                return 0, False
+            if remote_tp_size is not None and remote_tp_size != local_tp:
+                self.load_specs.pop(request.request_id, None)
+                return 0, False
+            if local_stages:
+                probe_groups, align_tokens, start_align = build_local_probe_groups(
+                    local_stages, group_ids
+                )
+                if not probe_groups:
+                    self.load_specs.pop(request.request_id, None)
+                    return 0, False
+
+        if vllm_cached_tokens % start_align != 0:
+            self.load_specs.pop(request.request_id, None)
+            return 0, False
+
+        aligned_target = (capped_target // align_tokens) * align_tokens
+        if aligned_target <= vllm_cached_tokens:
+            self.load_specs.pop(request.request_id, None)
+            return 0, False
+
+        if probe_groups:
+            verified_end = self.client.probe_direct_prefix(
+                request.request_id,
+                vllm_cached_tokens,
+                aligned_target,
+                self._hash_block_size,
+                align_tokens,
+                [(g.chunk_size, g.key_prefixes) for g in probe_groups],
+                request.block_hashes,
+            )
+            aligned_target = (
+                min(verified_end, aligned_target) // align_tokens
+            ) * align_tokens
+            if aligned_target <= vllm_cached_tokens:
+                self.load_specs.pop(request.request_id, None)
+                return 0, False
+
+        self.client.discard(request.request_id)
+        need_to_allocate = aligned_target - vllm_cached_tokens
+        self.load_specs[request.request_id] = LoadSpec(
+            vllm_cached_tokens=vllm_cached_tokens,
+            kvpool_cached_tokens=aligned_target,
+            can_load=False,
+            group_ids=group_ids,
+            remote_direct_read=remote_spec,
+        )
         return need_to_allocate, self.load_async
 
     def _pin_shared_prefix_junction(
@@ -356,8 +541,10 @@ class MooncakeStoreScheduler:
         is_consumer = self.kv_role == "kv_consumer"
         can_process_cached = not is_consumer or self.save_decode_cache
 
+        lookup_hits = self._lookup_hit_cache()
         for finished_req_id in scheduler_output.finished_req_ids:
             self.load_specs.pop(finished_req_id, None)
+            lookup_hits.pop(finished_req_id, None)
             self._request_trackers.pop(finished_req_id, None)
             self._unfinished_requests.pop(finished_req_id, None)
             self._unfinished_request_ids.discard(finished_req_id)
@@ -370,6 +557,7 @@ class MooncakeStoreScheduler:
                 continue  # Already re-admitted; the state is the new attempt's.
             self.client.discard(req_id)
             self.load_specs.pop(req_id, None)
+            lookup_hits.pop(req_id, None)
             self._request_trackers.pop(req_id, None)
             self._unfinished_requests.pop(req_id, None)
 
@@ -814,9 +1002,12 @@ class MooncakeStoreScheduler:
         # block-level invalid_block_ids are not needed here. A request aborted
         # mid-load is cleaned up before its failure arrives; skip it so the
         # entry is not leaked.
-        self._load_failed_req_ids |= (
-            connector_output.failed_recving & self._unfinished_request_ids
-        )
+        failed = connector_output.failed_recving & self._unfinished_request_ids
+        self._load_failed_req_ids |= failed
+        if failed:
+            lookup_hits = self._lookup_hit_cache()
+            for req_id in failed:
+                lookup_hits.pop(req_id, None)
 
         meta = connector_output.kv_connector_worker_meta
         if not isinstance(meta, MooncakeStoreWorkerMetadata):

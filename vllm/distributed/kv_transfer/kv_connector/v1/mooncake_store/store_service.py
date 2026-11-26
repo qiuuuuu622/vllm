@@ -13,6 +13,11 @@ from typing import Any
 
 import regex as re
 
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coalescing import (
+    CoalesceConfig,
+    coalesce_block_spans,
+    pack_coalesced_batches,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import ReqMeta
 from vllm.logger import init_logger
 
@@ -95,10 +100,24 @@ class StagePlacement:
 class MooncakeStoreService:
     """Own cache I/O queues; transfer threads retain CUDA buffer ownership."""
 
-    def __init__(self, store: Any, placement: StagePlacement | None = None) -> None:
+    def __init__(
+        self,
+        store: Any,
+        placement: StagePlacement | None = None,
+        *,
+        save_queue_maxsize: int = 0,
+        coalesce_config: CoalesceConfig | None = None,
+    ) -> None:
+        if save_queue_maxsize < 0:
+            raise ValueError(
+                f"save_queue_maxsize must be non-negative, got {save_queue_maxsize}"
+            )
         self.store = store
         self.placement = placement
-        self.save_queue: queue.Queue[ReqMeta | None] = queue.Queue()
+        self.coalesce_config = coalesce_config or CoalesceConfig()
+        self.save_queue: queue.Queue[ReqMeta | None] = queue.Queue(
+            maxsize=save_queue_maxsize
+        )
         self.load_queue: queue.Queue[ReqMeta] = queue.Queue()
 
     @staticmethod
@@ -114,6 +133,43 @@ class MooncakeStoreService:
             results if self._validate_results(results, len(keys)) else [-1] * len(keys)
         )
 
+    def _put_batches(
+        self,
+        keys: list[str],
+        addrs: list[list[int]],
+        sizes: list[list[int]],
+        replicate_config: Any,
+    ) -> list[int]:
+        if not self.coalesce_config.enabled or not keys:
+            return self._put(keys, addrs, sizes, replicate_config)
+        spans = coalesce_block_spans(
+            keys,
+            addrs,
+            sizes,
+            max_coalesce_bytes=self.coalesce_config.max_coalesce_bytes,
+            sort_by_address=self.coalesce_config.sort_by_address,
+        )
+        batches = pack_coalesced_batches(
+            spans,
+            min_coalesce_bytes=self.coalesce_config.min_coalesce_bytes,
+            max_batch_bytes=self.coalesce_config.max_batch_bytes,
+        )
+        group_ids = getattr(replicate_config, "group_ids", None)
+        results = [0] * len(keys)
+        try:
+            for batch in batches:
+                if group_ids is not None:
+                    replicate_config.group_ids = [
+                        group_ids[i] for i in batch.original_indices
+                    ]
+                part = self._put(batch.keys, batch.addrs, batch.sizes, replicate_config)
+                for orig_idx, value in zip(batch.original_indices, part, strict=True):
+                    results[orig_idx] = value
+        finally:
+            if group_ids is not None:
+                replicate_config.group_ids = group_ids
+        return results
+
     def put(
         self,
         keys: list[str],
@@ -122,7 +178,7 @@ class MooncakeStoreService:
         replicate_config: Any,
     ) -> list[int]:
         if self.placement is None:
-            return self._put(keys, addrs, sizes, replicate_config)
+            return self._put_batches(keys, addrs, sizes, replicate_config)
         # One put per target segment; keys end with their chunk hash.
         by_segment: dict[str | None, list[int]] = defaultdict(list)
         for i, key in enumerate(keys):
@@ -134,7 +190,7 @@ class MooncakeStoreService:
                 replicate_config.preferred_segments = [segment] if segment else []
                 if group_ids is not None:
                     replicate_config.group_ids = [group_ids[i] for i in idx]
-                part = self._put(
+                part = self._put_batches(
                     [keys[i] for i in idx],
                     [addrs[i] for i in idx],
                     [sizes[i] for i in idx],
@@ -162,13 +218,42 @@ class MooncakeStoreService:
             results if self._validate_results(results, len(keys)) else [-1] * len(keys)
         )
 
-    def get(
+    def _get(
         self, keys: list[str], addrs: list[list[int]], sizes: list[list[int]]
     ) -> list[int]:
         results = self.store.batch_get_into_multi_buffers(keys, addrs, sizes)
         return (
             results if self._validate_results(results, len(keys)) else [-1] * len(keys)
         )
+
+    def get(
+        self,
+        keys: list[str],
+        addrs: list[list[int]],
+        sizes: list[list[int]],
+        *,
+        pre_coalesced: bool = False,
+    ) -> list[int]:
+        if not self.coalesce_config.enabled or pre_coalesced or not keys:
+            return self._get(keys, addrs, sizes)
+        spans = coalesce_block_spans(
+            keys,
+            addrs,
+            sizes,
+            max_coalesce_bytes=self.coalesce_config.max_coalesce_bytes,
+            sort_by_address=self.coalesce_config.sort_by_address,
+        )
+        batches = pack_coalesced_batches(
+            spans,
+            min_coalesce_bytes=self.coalesce_config.min_coalesce_bytes,
+            max_batch_bytes=self.coalesce_config.max_batch_bytes,
+        )
+        results = [0] * len(keys)
+        for batch in batches:
+            part = self._get(batch.keys, batch.addrs, batch.sizes)
+            for orig_idx, value in zip(batch.original_indices, part, strict=True):
+                results[orig_idx] = value
+        return results
 
     def lookup_exists(
         self, keys: list[str], exists_fn: Callable[[list[str]], list[int]]

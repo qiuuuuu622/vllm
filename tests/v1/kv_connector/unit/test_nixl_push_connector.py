@@ -2528,6 +2528,7 @@ def _layer_routing_worker(
     worker._has_mamba = False
     worker._is_hma_required = True
     worker.kv_cache_config = MagicMock(transfer_group_index_by_layer=group_by_layer)
+    worker._group_spec_types = (AttentionSpec,) * (max(group_by_layer.values()) + 1)
     worker.transfer_topo = MagicMock()
     worker.region_group_ids = [
         groups.pop() if len(groups := {group_by_layer[n] for n in layers}) == 1 else -1

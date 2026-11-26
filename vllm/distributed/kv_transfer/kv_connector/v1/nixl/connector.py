@@ -480,6 +480,11 @@ class NixlPushConnector(NixlBaseConnector):
         assert isinstance(self._connector_metadata, NixlConnectorMetadata)
         self.connector_worker.finish_chunk_step(self._connector_metadata)
 
+    def set_direct_bypass_prefix_tokens(self, req_id: str, num_tokens: int) -> None:
+        """Advance chunked-push start past prefix tokens bypassed via Mooncake."""
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.set_direct_bypass_prefix_tokens(req_id, num_tokens)
+
 
 # Backward compatibility: NixlConnector is the pull-based connector.
 NixlConnector = NixlPullConnector

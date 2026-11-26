@@ -28,11 +28,29 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
     PromMetric,
     PromMetricT,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_direct_bypass import (
+    MOONCAKE_DIRECT_DECODE_CONFIG_KEY,
+    MOONCAKE_DIRECT_DECODE_DESCRIPTOR_KEY,
+    MOONCAKE_DIRECT_DECODE_REMOTE_COMPLETE_KEY,
+    MOONCAKE_DIRECT_DECODE_SKIP_BLOCKS_KEY,
+    MOONCAKE_DIRECT_DECODE_TOKENS_KEY,
+    DirectDecodeSplitPlan,
+    align_direct_decode_tokens,
+    build_decode_skip_blocks,
+    find_direct_bypass_connector_indices,
+    is_remote_blocks_complete,
+    parse_direct_decode_descriptor,
+    parse_direct_decode_tokens,
+    parse_optional_positive_int,
+    slice_decode_blocks_for_nixl,
+    slice_prefill_blocks_for_nixl,
+)
 from vllm.logger import init_logger
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
+from vllm.v1.request import RequestStatus
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_events import KVCacheEvent
@@ -51,6 +69,7 @@ _K = TypeVar("_K")
 class MultiKVConnectorMetadata(KVConnectorMetadata):
     metadata: tuple[KVConnectorMetadata, ...]
     extra_async_saves: dict[str, int] | None = None
+    extra_async_loads: dict[str, int] | None = None
 
 
 @dataclass
@@ -210,11 +229,49 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         # load the request from (if any).
         self._requests_to_connector: dict[str, int] = {}
 
-        # Keeps track of *additional* remaining async saves (beyond 1) to be
-        # finished per request. Not needed for async loads since we only allow
-        # a single connector to load.
-        # Propagated from scheduler to worker side via the connector metadata.
+        # Keeps track of *additional* remaining async saves/loads (beyond 1) to
+        # be finished per request. Propagated from scheduler to worker side via
+        # the connector metadata.
         self._extra_async_saves: dict[str, int] = {}
+        self._extra_async_loads: dict[str, int] = {}
+        self._pending_failed_recving: set[str] = set()
+        self._deferred_failed_recving: set[str] = set()
+
+        # Opt-in Mooncake-to-Decode direct block bypass coordination.
+        extra_cfg = vllm_config.kv_transfer_config.kv_connector_extra_config
+        want_direct_decode = bool(
+            extra_cfg.get(MOONCAKE_DIRECT_DECODE_CONFIG_KEY, False)
+        )
+        self._nixl_connector_idx: int | None = None
+        self._mooncake_connector_idx: int | None = None
+        self._mooncake_direct_decode_load = False
+        if want_direct_decode:
+            p_cfg = vllm_config.parallel_config
+            if (
+                p_cfg.decode_context_parallel_size > 1
+                or p_cfg.prefill_context_parallel_size > 1
+            ):
+                logger.warning(
+                    "mooncake_direct_decode_load requires DCP=1 and PCP=1; disabling."
+                )
+            else:
+                nixl_idx, mc_idx = find_direct_bypass_connector_indices(
+                    self._connectors
+                )
+                if nixl_idx is not None and mc_idx is not None:
+                    self._nixl_connector_idx = nixl_idx
+                    self._mooncake_connector_idx = mc_idx
+                    self._mooncake_direct_decode_load = True
+                else:
+                    logger.warning(
+                        "mooncake_direct_decode_load requires both a NIXL and "
+                        "a MooncakeStore sub-connector; disabling."
+                    )
+
+        # Prefill side: verified Mooncake hit length per request.
+        self._prefill_mooncake_hit_tokens: dict[str, int] = {}
+        # Decode side: active split-load plan per request.
+        self._split_load_plans: dict[str, DirectDecodeSplitPlan] = {}
 
     @property
     def sub_connectors(self) -> list[KVConnectorBase_V1]:
@@ -357,6 +414,8 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         assert isinstance(connector_metadata, MultiKVConnectorMetadata)
         if connector_metadata.extra_async_saves:
             self._extra_async_saves.update(connector_metadata.extra_async_saves)
+        if connector_metadata.extra_async_loads:
+            self._extra_async_loads.update(connector_metadata.extra_async_loads)
         for c, cm in zip(self._connectors, connector_metadata.metadata):
             c.bind_connector_metadata(cm)
         super().bind_connector_metadata(connector_metadata)
@@ -445,14 +504,50 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             results.finished_recving or None,
         )
 
+    def _record_recv_completion(
+        self, req_id: str, *, failed: bool
+    ) -> tuple[bool, bool]:
+        """Join concurrent async loads across sub-connectors for `req_id`.
+
+        Returns `(is_fully_done, any_failed)`. A failure is withheld until every
+        sibling loader finishes so the scheduler never frees blocks while an
+        in-flight RDMA transfer is still writing into them.
+        """
+        if failed:
+            self._pending_failed_recving.add(req_id)
+        extra_pending = self._extra_async_loads.get(req_id)
+        if extra_pending is None:
+            any_failed = req_id in self._pending_failed_recving
+            self._pending_failed_recving.discard(req_id)
+            return True, any_failed
+        assert extra_pending > 0
+        if extra_pending == 1:
+            del self._extra_async_loads[req_id]
+        else:
+            self._extra_async_loads[req_id] = extra_pending - 1
+        return False, False
+
     def get_transfer_results(
         self, finished_req_ids: set[str]
     ) -> KVConnectorTransferResults:
         results = KVConnectorTransferResults()
+        if self._deferred_failed_recving:
+            results.finished_recving.update(self._deferred_failed_recving)
+            results.failed_recving.update(self._deferred_failed_recving)
+            self._deferred_failed_recving.clear()
+
         for connector in self._connectors:
             child_results = connector.get_transfer_results(finished_req_ids)
-            results.finished_recving.update(child_results.finished_recving)
-            results.failed_recving.update(child_results.failed_recving)
+            for req_id in child_results.finished_recving:
+                done, any_failed = self._record_recv_completion(
+                    req_id, failed=req_id in child_results.failed_recving
+                )
+                if done:
+                    results.finished_recving.add(req_id)
+                    if any_failed:
+                        results.failed_recving.add(req_id)
+            for req_id in child_results.failed_recving - child_results.finished_recving:
+                self._pending_failed_recving.add(req_id)
             for req_id in child_results.finished_sending:
                 extra_pending = self._extra_async_saves.get(req_id)
                 if extra_pending is None:
@@ -479,7 +574,15 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     def poll_finished_recving(self) -> set[str]:
         finished_recving: set[str] = set()
         for c in self._early_recv_connectors():
-            finished_recving |= c.poll_finished_recving()
+            for req_id in c.poll_finished_recving():
+                done, any_failed = self._record_recv_completion(req_id, failed=False)
+                if done:
+                    if any_failed:
+                        # A sibling already failed; emit with failed_recving
+                        # through get_transfer_results().
+                        self._deferred_failed_recving.add(req_id)
+                    else:
+                        finished_recving.add(req_id)
         return finished_recving
 
     def get_block_ids_with_load_errors(self) -> set[int]:
@@ -534,16 +637,208 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     # ==============================
     # Scheduler-side methods
     # ==============================
+    def _fallback_block_size(self) -> int:
+        return self._vllm_config.cache_config.block_size
+
+    def _sync_prefill_chunked_push_offset(self, request: "Request") -> None:
+        """Advance NixlPushConnector chunked-push start past Mooncake prefix."""
+        if (
+            not self._mooncake_direct_decode_load
+            or self._nixl_connector_idx is None
+            or not (request.kv_transfer_params or {}).get("do_remote_decode")
+        ):
+            return
+        nixl_conn = self._connectors[self._nixl_connector_idx]
+        set_bypass = getattr(nixl_conn, "set_direct_bypass_prefix_tokens", None)
+        if set_bypass is None:
+            return
+        hit_tokens = self._prefill_mooncake_hit_tokens.get(request.request_id, 0)
+        direct_tokens = align_direct_decode_tokens(
+            hit_tokens,
+            request.num_prompt_tokens,
+            self._kv_cache_config,
+            self._fallback_block_size(),
+        )
+        set_bypass(request.request_id, direct_tokens)
+
     def get_loaded_kv_cache_group_ids(self, request: "Request") -> tuple[int, ...]:
+        if request.request_id in self._split_load_plans:
+            assert self._nixl_connector_idx is not None
+            assert self._mooncake_connector_idx is not None
+            mc_groups = self._connectors[
+                self._mooncake_connector_idx
+            ].get_loaded_kv_cache_group_ids(request)
+            nixl_groups = self._connectors[
+                self._nixl_connector_idx
+            ].get_loaded_kv_cache_group_ids(request)
+            return tuple(dict.fromkeys((*mc_groups, *nixl_groups)))
         connector = self._connectors[self._requests_to_connector[request.request_id]]
         return connector.get_loaded_kv_cache_group_ids(request)
+
+    def _should_trim_prefill_blocks_for_nixl(self) -> bool:
+        """Trim Prefill's NIXL block list only when chunked push already
+        started sending from the bypass offset. Pull and whole-request push
+        retain full remote blocks so Decode can fall back cleanly to NIXL."""
+        if self._nixl_connector_idx is None:
+            return False
+        nixl_conn = self._connectors[self._nixl_connector_idx]
+        nixl_sched = getattr(nixl_conn, "connector_scheduler", None)
+        return bool(getattr(nixl_sched, "_chunked_push", False))
+
+    def _cancel_mooncake_direct_load(self, req_id: str) -> None:
+        if self._mooncake_connector_idx is None:
+            return
+        cancel_fn = getattr(
+            self._connectors[self._mooncake_connector_idx],
+            "cancel_direct_load",
+            None,
+        )
+        if cancel_fn is not None:
+            cancel_fn(req_id)
+
+    def _match_direct_decode_split(
+        self,
+        request: "Request",
+        num_computed_tokens: int,
+        direct_tokens: int,
+    ) -> tuple[int | None, bool]:
+        assert self._nixl_connector_idx is not None
+        assert self._mooncake_connector_idx is not None
+        nixl_conn = self._connectors[self._nixl_connector_idx]
+        mc_conn = self._connectors[self._mooncake_connector_idx]
+        req_id = request.request_id
+        params = request.kv_transfer_params or {}
+        remote_complete = is_remote_blocks_complete(params)
+
+        nixl_toks, nixl_async = nixl_conn.get_num_new_matched_tokens(
+            request, num_computed_tokens
+        )
+        if nixl_toks is None:
+            return (None, False)
+        if nixl_toks <= 0:
+            self._split_load_plans.pop(req_id, None)
+            self._cancel_mooncake_direct_load(req_id)
+            return (0, False)
+
+        actual = num_computed_tokens + nixl_toks
+        prefix_target = align_direct_decode_tokens(
+            direct_tokens,
+            actual,
+            self._kv_cache_config,
+            self._fallback_block_size(),
+        )
+        if not remote_complete:
+            if num_computed_tokens >= direct_tokens:
+                self._split_load_plans.pop(req_id, None)
+                self._cancel_mooncake_direct_load(req_id)
+                self._requests_to_connector[req_id] = self._nixl_connector_idx
+                return (nixl_toks, nixl_async)
+            if prefix_target < direct_tokens:
+                # Prefill trimmed [0, direct_tokens) and Decode's block size
+                # cannot cover the trimmed boundary without a gap.
+                self._split_load_plans.pop(req_id, None)
+                self._cancel_mooncake_direct_load(req_id)
+                self._requests_to_connector.pop(req_id, None)
+                return (0, False)
+        elif prefix_target <= num_computed_tokens:
+            self._split_load_plans.pop(req_id, None)
+            self._cancel_mooncake_direct_load(req_id)
+            self._requests_to_connector[req_id] = self._nixl_connector_idx
+            return (nixl_toks, nixl_async)
+
+        fa_gids, fa_store_gids, _ = build_decode_skip_blocks(
+            prefix_target, self._kv_cache_config, self._fallback_block_size()
+        )
+        prepare_direct = getattr(mc_conn, "prepare_direct_load", None)
+        if prepare_direct is not None:
+            mc_toks, mc_async = prepare_direct(
+                request,
+                vllm_cached_tokens=num_computed_tokens,
+                target_tokens=prefix_target,
+                group_ids=fa_store_gids,
+                remote_descriptor=parse_direct_decode_descriptor(params),
+                remote_tp_size=parse_optional_positive_int(params.get("tp_size")),
+                remote_pp_size=parse_optional_positive_int(params.get("pp_size")),
+            )
+        else:
+            mc_toks, mc_async = mc_conn.get_num_new_matched_tokens(
+                request, num_computed_tokens
+            )
+            if mc_toks is None:
+                return (None, False)
+            mc_toks = min(mc_toks, prefix_target - num_computed_tokens)
+
+        verified_prefix_end = num_computed_tokens + mc_toks
+        if mc_toks <= 0:
+            self._split_load_plans.pop(req_id, None)
+            self._cancel_mooncake_direct_load(req_id)
+            if remote_complete:
+                self._requests_to_connector[req_id] = self._nixl_connector_idx
+                return (nixl_toks, nixl_async)
+            # P handed NIXL only the suffix. A gap before it makes the entire
+            # external match unusable; the normal zero-token path releases P.
+            self._requests_to_connector.pop(req_id, None)
+            return (0, False)
+
+        if verified_prefix_end < direct_tokens and not remote_complete:
+            self._split_load_plans.pop(req_id, None)
+            self._cancel_mooncake_direct_load(req_id)
+            self._requests_to_connector.pop(req_id, None)
+            return (0, False)
+
+        fa_gids, fa_store_gids, skip_by_group = build_decode_skip_blocks(
+            verified_prefix_end, self._kv_cache_config, self._fallback_block_size()
+        )
+        nixl_suffix_tokens = actual - verified_prefix_end
+        self._split_load_plans[req_id] = DirectDecodeSplitPlan(
+            vllm_cached_tokens=num_computed_tokens,
+            mooncake_prefix_end_tokens=verified_prefix_end,
+            mooncake_external_tokens=mc_toks,
+            nixl_external_tokens=nixl_suffix_tokens,
+            mooncake_async=mc_async,
+            nixl_async=nixl_async,
+            full_attn_group_ids=fa_gids,
+            full_attn_store_group_ids=fa_store_gids,
+            skip_blocks_per_group=skip_by_group,
+        )
+        self._requests_to_connector[req_id] = self._nixl_connector_idx
+        return (nixl_toks, mc_async or nixl_async)
+
+    def _is_direct_decode_request(self, request: "Request") -> bool:
+        if not self._mooncake_direct_decode_load:
+            return False
+        params = getattr(request, "kv_transfer_params", None)
+        return bool(
+            params
+            and params.get("do_remote_prefill")
+            and parse_direct_decode_tokens(params) > 0
+        )
+
+    def _skips_decode_mooncake_lookup(self, request: "Request") -> bool:
+        return (
+            self._is_direct_decode_request(request)
+            and self._mooncake_connector_idx is not None
+            and hasattr(
+                self._connectors[self._mooncake_connector_idx],
+                "prepare_direct_load",
+            )
+        )
 
     def get_num_new_matched_tokens(
         self,
         request: "Request",
         num_computed_tokens: int,
     ) -> tuple[int | None, bool]:
+        params = getattr(request, "kv_transfer_params", None)
+        if self._is_direct_decode_request(request):
+            return self._match_direct_decode_split(
+                request,
+                num_computed_tokens,
+                parse_direct_decode_tokens(params),
+            )
+
         to_return = (0, False)
+        mooncake_matched_toks = 0
         for i, c in enumerate(self._connectors):
             toks, load_async = c.get_num_new_matched_tokens(
                 request, num_computed_tokens
@@ -552,11 +847,31 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             # we return None to indicate that we are not done yet.
             if toks is None:
                 return (None, False)
+            if i == self._mooncake_connector_idx and toks > 0:
+                mooncake_matched_toks = toks
             # The first connector that has new matched tokens will be assigned
             # to this request.
             if to_return[0] == 0 and toks > 0:
                 self._requests_to_connector[request.request_id] = i
                 to_return = (toks, load_async)
+
+        if (
+            self._mooncake_direct_decode_load
+            and self._mooncake_connector_idx is not None
+            and params
+            and params.get("do_remote_decode")
+        ):
+            mc_conn = self._connectors[self._mooncake_connector_idx]
+            get_last_hit = getattr(mc_conn, "get_last_lookup_hit_tokens", None)
+            last_hit = get_last_hit(request.request_id) if get_last_hit else 0
+            hit_end = max(
+                num_computed_tokens + mooncake_matched_toks
+                if mooncake_matched_toks > 0
+                else 0,
+                last_hit,
+            )
+            if hit_end > 0:
+                self._prefill_mooncake_hit_tokens[request.request_id] = hit_end
         return to_return
 
     def get_external_cache_hit_sources(
@@ -564,6 +879,25 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         request: "Request",
         num_external_tokens: int,
     ) -> dict[CacheHitSource, int]:
+        if (plan := self._split_load_plans.get(request.request_id)) is not None:
+            assert self._nixl_connector_idx is not None
+            assert self._mooncake_connector_idx is not None
+            mc_tokens = min(plan.mooncake_external_tokens, num_external_tokens)
+            nixl_tokens = max(0, num_external_tokens - mc_tokens)
+            combined: dict[CacheHitSource, int] = {}
+            for idx, tokens in (
+                (self._mooncake_connector_idx, mc_tokens),
+                (self._nixl_connector_idx, nixl_tokens),
+            ):
+                if tokens <= 0:
+                    continue
+                for src, count in (
+                    self._connectors[idx]
+                    .get_external_cache_hit_sources(request, tokens)
+                    .items()
+                ):
+                    combined[src] = combined.get(src, 0) + count
+            return combined
         chosen_connector = self._requests_to_connector.get(request.request_id)
         if chosen_connector is None:
             return super().get_external_cache_hit_sources(request, num_external_tokens)
@@ -574,6 +908,43 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     def update_state_after_alloc(
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
     ):
+        plan = self._split_load_plans.get(request.request_id)
+        if plan is not None and num_external_tokens > 0:
+            assert self._nixl_connector_idx is not None
+            assert self._mooncake_connector_idx is not None
+            mc_tokens = min(plan.mooncake_external_tokens, num_external_tokens)
+            nixl_tokens = num_external_tokens - mc_tokens
+            if mc_tokens == plan.mooncake_external_tokens and nixl_tokens > 0:
+                nixl_blocks = slice_decode_blocks_for_nixl(
+                    blocks, plan.skip_blocks_per_group
+                )
+                for i, c in enumerate(self._connectors):
+                    if i == self._mooncake_connector_idx:
+                        c.update_state_after_alloc(request, blocks, mc_tokens)
+                    elif i == self._nixl_connector_idx:
+                        c.update_state_after_alloc(request, nixl_blocks, nixl_tokens)
+                    else:
+                        c.update_state_after_alloc(request, blocks, 0)
+                async_loaders = int(plan.mooncake_async and mc_tokens > 0) + int(
+                    plan.nixl_async and nixl_tokens > 0
+                )
+                if async_loaders > 1:
+                    self._extra_async_loads[request.request_id] = async_loaders - 1
+                return
+            # Scheduler capped num_external_tokens below the split boundary:
+            # cancel the partial Mooncake load and fall back cleanly.
+            self._split_load_plans.pop(request.request_id, None)
+            self._cancel_mooncake_direct_load(request.request_id)
+            if not is_remote_blocks_complete(
+                getattr(request, "kv_transfer_params", None)
+            ):
+                num_external_tokens = 0
+                self._requests_to_connector.pop(request.request_id, None)
+
+        if num_external_tokens == 0:
+            self._split_load_plans.pop(request.request_id, None)
+            self._cancel_mooncake_direct_load(request.request_id)
+
         chosen_connector = self._requests_to_connector.get(request.request_id, -1)
         for i, c in enumerate(self._connectors):
             if i == chosen_connector:
@@ -582,13 +953,22 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             else:
                 # Other connectors still receive the request's real blocks
                 c.update_state_after_alloc(request, blocks, 0)
+        self._sync_prefill_chunked_push_offset(request)
 
     def on_new_request(self, request: "Request") -> None:
-        for c in self._connectors:
+        skip_mc = self._skips_decode_mooncake_lookup(request)
+        for i, c in enumerate(self._connectors):
+            if skip_mc and i == self._mooncake_connector_idx:
+                continue
             c.on_new_request(request)
 
     def is_lookup_pending(self, request: "Request") -> bool:
-        return any(c.is_lookup_pending(request) for c in self._connectors)
+        skip_mc = self._skips_decode_mooncake_lookup(request)
+        return any(
+            c.is_lookup_pending(request)
+            for i, c in enumerate(self._connectors)
+            if not (skip_mc and i == self._mooncake_connector_idx)
+        )
 
     def may_load_async(self, request: "Request") -> bool:
         return any(c.may_load_async(request) for c in self._connectors)
@@ -596,6 +976,13 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> MultiKVConnectorMetadata:
+        for req_id in scheduler_output.finished_req_ids or ():
+            self._split_load_plans.pop(req_id, None)
+            self._prefill_mooncake_hit_tokens.pop(req_id, None)
+        for req_id in scheduler_output.preempted_req_ids or ():
+            self._split_load_plans.pop(req_id, None)
+            self._prefill_mooncake_hit_tokens.pop(req_id, None)
+
         metadata = MultiKVConnectorMetadata(
             metadata=tuple(
                 c.build_connector_meta(scheduler_output) for c in self._connectors
@@ -604,9 +991,28 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         if self._extra_async_saves:
             metadata.extra_async_saves = self._extra_async_saves
             self._extra_async_saves = {}
+        if self._extra_async_loads:
+            metadata.extra_async_loads = self._extra_async_loads
+            self._extra_async_loads = {}
         return metadata
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
+        if connector_output.failed_recving:
+            nixl_set_bypass = (
+                getattr(
+                    self._connectors[self._nixl_connector_idx],
+                    "set_direct_bypass_prefix_tokens",
+                    None,
+                )
+                if self._nixl_connector_idx is not None
+                else None
+            )
+            for req_id in connector_output.failed_recving:
+                self._prefill_mooncake_hit_tokens.pop(req_id, None)
+                self._split_load_plans.pop(req_id, None)
+                if nixl_set_bypass is not None:
+                    nixl_set_bypass(req_id, 0)
+
         multi_connector_worker_meta: MultiKVConnectorWorkerMetadata | None = None
         if connector_output.kv_connector_worker_meta is not None:
             assert isinstance(
@@ -668,17 +1074,60 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 self._sub_connector_handshake_metadata(metadata, i)
             )
 
+    def _prepare_prefill_direct_bypass(
+        self,
+        request: "Request",
+        block_ids: tuple[list[int], ...],
+    ) -> tuple[tuple[list[int], ...], int, list[int], bool]:
+        """Compute Mooncake-covered direct-decode prefix metadata on Prefill.
+
+        Returns `(nixl_block_ids, direct_tokens, skip_blocks, remote_complete)`.
+        In Pull and whole-request Push modes `remote_complete=True` keeps full
+        `remote_block_ids` on Prefill so Decode can fall back cleanly to NIXL
+        while still pulling only the suffix when direct Mooncake reads succeed.
+        """
+        mc_hit_tokens = self._prefill_mooncake_hit_tokens.pop(request.request_id, 0)
+        params = getattr(request, "kv_transfer_params", None)
+        if (
+            not self._mooncake_direct_decode_load
+            or mc_hit_tokens <= 0
+            or not params
+            or not params.get("do_remote_decode")
+            or request.status
+            not in (
+                RequestStatus.FINISHED_LENGTH_CAPPED,
+                RequestStatus.FINISHED_STOPPED,
+            )
+        ):
+            return block_ids, 0, [], True
+        sliced_blocks, direct_tokens, skip_blocks = slice_prefill_blocks_for_nixl(
+            block_ids=block_ids,
+            hit_tokens=mc_hit_tokens,
+            num_computed_tokens=request.num_computed_tokens,
+            kv_cache_config=self._kv_cache_config,
+            fallback_block_size=self._fallback_block_size(),
+        )
+        if direct_tokens <= 0:
+            return block_ids, 0, [], True
+        if self._should_trim_prefill_blocks_for_nixl():
+            return sliced_blocks, direct_tokens, skip_blocks, False
+        return block_ids, direct_tokens, skip_blocks, True
+
     def _aggregate_request_finished(
         self,
         request: "Request",
         per_connector_fn: Callable[
-            [KVConnectorBase_V1], tuple[bool, dict[str, Any] | None]
+            [int, KVConnectorBase_V1], tuple[bool, dict[str, Any] | None]
         ],
+        *,
+        direct_decode_tokens: int = 0,
+        direct_decode_skip_blocks: list[int] | None = None,
+        direct_decode_remote_complete: bool = True,
     ) -> tuple[bool, dict[str, Any] | None]:
         async_saves = 0
         kv_txfer_params = None
-        for c in self._connectors:
-            async_save, txfer_params = per_connector_fn(c)
+        for i, c in enumerate(self._connectors):
+            async_save, txfer_params = per_connector_fn(i, c)
             if async_save:
                 async_saves += 1
             if txfer_params is not None:
@@ -692,10 +1141,33 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                     kv_txfer_params.update(txfer_params)
                 else:
                     kv_txfer_params = txfer_params
+        if (
+            direct_decode_tokens > 0
+            and kv_txfer_params is not None
+            and kv_txfer_params.get("do_remote_prefill")
+        ):
+            kv_txfer_params[MOONCAKE_DIRECT_DECODE_TOKENS_KEY] = direct_decode_tokens
+            kv_txfer_params[MOONCAKE_DIRECT_DECODE_REMOTE_COMPLETE_KEY] = (
+                direct_decode_remote_complete
+            )
+            if not direct_decode_remote_complete and direct_decode_skip_blocks:
+                kv_txfer_params[MOONCAKE_DIRECT_DECODE_SKIP_BLOCKS_KEY] = (
+                    direct_decode_skip_blocks
+                )
+            if self._mooncake_connector_idx is not None:
+                get_desc = getattr(
+                    self._connectors[self._mooncake_connector_idx],
+                    "get_direct_read_descriptor",
+                    None,
+                )
+                if get_desc is not None and (desc := get_desc()) is not None:
+                    kv_txfer_params[MOONCAKE_DIRECT_DECODE_DESCRIPTOR_KEY] = desc
         if async_saves > 1:
             self._extra_async_saves[request.request_id] = async_saves - 1
 
         self._requests_to_connector.pop(request.request_id, None)
+        self._split_load_plans.pop(request.request_id, None)
+        self._prefill_mooncake_hit_tokens.pop(request.request_id, None)
 
         return async_saves > 0, kv_txfer_params
 
@@ -704,9 +1176,22 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         request: "Request",
         blocks: list[int],
     ) -> tuple[bool, dict[str, Any] | None]:
+        nixl_block_ids, direct_tokens, skip_blocks, remote_complete = (
+            self._prepare_prefill_direct_bypass(request, (blocks,))
+        )
         return self._aggregate_request_finished(
             request,
-            lambda c: c.request_finished(request, blocks),
+            lambda i, c: c.request_finished(
+                request,
+                nixl_block_ids[0]
+                if i == self._nixl_connector_idx
+                and direct_tokens > 0
+                and not remote_complete
+                else blocks,
+            ),
+            direct_decode_tokens=direct_tokens,
+            direct_decode_skip_blocks=skip_blocks,
+            direct_decode_remote_complete=remote_complete,
         )
 
     def register_finished_partial_tail(
@@ -733,11 +1218,22 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             )
             return self.request_finished(request, block_ids[0])
 
+        nixl_block_ids, direct_tokens, skip_blocks, remote_complete = (
+            self._prepare_prefill_direct_bypass(request, block_ids)
+        )
         return self._aggregate_request_finished(
             request,
-            lambda c: cast(SupportsHMA, c).request_finished_all_groups(
-                request, block_ids
+            lambda i, c: cast(SupportsHMA, c).request_finished_all_groups(
+                request,
+                nixl_block_ids
+                if i == self._nixl_connector_idx
+                and direct_tokens > 0
+                and not remote_complete
+                else block_ids,
             ),
+            direct_decode_tokens=direct_tokens,
+            direct_decode_skip_blocks=skip_blocks,
+            direct_decode_remote_complete=remote_complete,
         )
 
     def take_events(self) -> Iterable["KVCacheEvent"]:
