@@ -255,6 +255,24 @@ _get_k_grouped_mn_major_tma_aligned_packed_ue8m0_tensor_impl: (
 ) = None
 
 
+def get_sm120_fp8_calibration_policy(
+    requested: tuple[int, int],
+) -> tuple[int, int] | None:
+    """Verify calibration overrides against the native library used by fp8_gemm_nt."""
+    probe = getattr(_import_deep_gemm(), "get_sm120_fp8_calibration_policy", None)
+    policy = None
+    if probe is not None:
+        swap, split = probe()
+        policy = (swap, split)
+    if (policy is None and requested != (16, 0)) or (
+        policy is not None and policy != requested
+    ):
+        raise RuntimeError(
+            f"Requested SM120 FP8 policy {requested}, loaded DeepGEMM reports {policy}"
+        )
+    return policy
+
+
 @functools.cache
 def _import_deep_gemm():
     """Import the deep_gemm module.
