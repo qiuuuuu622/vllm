@@ -868,6 +868,14 @@ def test_decoupled_kv_cache_manager_separate_pools_and_admission():
     assert hit_tokens == 128
     assert len(hit_blocks.blocks[0]) == 2
 
+    # The dirty SSM slot of r1 overlaps the numeric ID of an unrelated MLA page.
+    ssm_slot = mgr.coordinator.single_type_managers[1].req_to_blocks["r1"][-1]
+    other_mla = mgr.block_pool.blocks[ssm_slot.block_id]
+    assert other_mla.block_hash is not None and ssm_slot.block_hash is not None
+    mgr.coordinator.evict_written_blocks("r1", 127, 128)
+    assert other_mla.block_hash is not None
+    assert ssm_slot.block_hash is None
+
 
 # ---------------------------------------------------------------------------
 # 3. Quantified Fragmentation & Capacity Accounting (6000D 83.05 GiB, 200 seqs)
