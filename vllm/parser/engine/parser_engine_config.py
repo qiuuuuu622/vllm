@@ -144,6 +144,10 @@ class ParserEngineConfig:
     # Reject tool calls whose names are absent from the request tools.
     validate_tool_names: bool = False
 
+    # With validate_tool_names, return a rejected call's raw text as content,
+    # streamed as soon as its name segment can no longer be a tool name.
+    rejected_tool_calls_as_content: bool = False
+
     def __post_init__(self) -> None:
         if self.arg_value_extender is not None and (
             self.arg_converter is None or not self.stream_arg_deltas
@@ -155,6 +159,11 @@ class ParserEngineConfig:
         if self.stream_json_arg_values and self.arg_value_extender is None:
             raise ValueError(
                 f"{self.name}: stream_json_arg_values requires arg_value_extender"
+            )
+        if self.rejected_tool_calls_as_content and not self.validate_tool_names:
+            raise ValueError(
+                f"{self.name}: rejected_tool_calls_as_content requires "
+                "validate_tool_names"
             )
 
     def terminal_literal(self, name: str) -> str | None:

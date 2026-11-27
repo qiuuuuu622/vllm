@@ -37,6 +37,7 @@ from vllm.tool_parsers.utils import (
     extract_types_from_schema,
     find_tool_name,
     find_tool_properties,
+    iter_tool_names,
 )
 from vllm.v1.token_buffer import rfind_tokens
 
@@ -115,6 +116,8 @@ class ToolCallSlot:
         "_name_window",
         "_name_parts_seen",
         "_json_name",
+        "open_text",
+        "as_content",
     )
 
     def __init__(self) -> None:
@@ -135,6 +138,10 @@ class ToolCallSlot:
         self._name_window = ""
         self._name_parts_seen = 0
         self._json_name: str | None = None
+        # The call's opening tag, and whether the rejected call streams as
+        # content.
+        self.open_text = ""
+        self.as_content = False
 
     @property
     def args(self) -> str:
@@ -578,6 +585,20 @@ class ParserEngine(Parser):
     def _accept_tool_name(self, name: str) -> bool:
         return bool(name) and self._is_valid_tool_name(name)
 
+    def _tool_name_possible(self, segment: str) -> bool:
+        """Whether a name segment that may still grow can become a tool name."""
+        name = segment.lstrip()
+        if not name or self._is_valid_tool_name(name.rstrip()):
+            return True
+        return any(tool.startswith(name) for tool in iter_tool_names(self._tools))
+
+    def _reject_as_content(self, slot: ToolCallSlot) -> bool:
+        return (
+            self.parser_engine_config.rejected_tool_calls_as_content
+            and bool(self._tools)
+            and not slot.name_sent
+        )
+
     # ── Private helpers ─────────────────────────────────────────────
 
     def _check_skip_tool_parsing(
@@ -985,12 +1006,10 @@ class ParserEngine(Parser):
         seen_tool_event = False
         suppress = self._suppress_tool_calls
         for event in events:
+            text = None
             match event.type:
                 case EventType.TEXT_CHUNK:
-                    if seen_tool_event:
-                        self._deferred_content += event.value
-                    else:
-                        content_parts.append(event.value)
+                    text = event.value
                 case EventType.REASONING_CHUNK:
                     reasoning_parts.append(event.value)
                 case EventType.REASONING_END:
@@ -999,20 +1018,26 @@ class ParserEngine(Parser):
                     if not suppress:
                         seen_tool_event = True
                         self._ensure_slot(event.tool_index)
+                        self._tool_slots[event.tool_index].open_text = event.value
                 case EventType.TOOL_NAME:
                     if not suppress:
                         seen_tool_event = True
-                        self._handle_tool_name(event)
+                        text = self._handle_tool_name(event)
                 case EventType.ARG_VALUE_CHUNK:
                     if not suppress:
                         seen_tool_event = True
-                        self._handle_arg_chunk(event, tool_call_deltas)
+                        text = self._handle_arg_chunk(event, tool_call_deltas)
                 case EventType.TOOL_CALL_END:
                     if not suppress:
                         seen_tool_event = True
-                        self._handle_tool_end(event, tool_call_deltas)
+                        text = self._handle_tool_end(event, tool_call_deltas)
                 case EventType.REASONING_START:
                     pass  # no delta-level effect
+            if text:
+                if seen_tool_event:
+                    self._deferred_content += text
+                else:
+                    content_parts.append(text)
 
         if len(tool_call_deltas) > 1:
             tool_call_deltas = self._coalesce_tool_call_deltas(tool_call_deltas)
@@ -1071,9 +1096,20 @@ class ParserEngine(Parser):
             )
             state.history_tool_call_cnt += 1
 
-    def _handle_tool_name(self, event: SemanticEvent) -> None:
-        idx = event.tool_index
-        self._tool_slots[idx].name += event.value
+    def _handle_tool_name(self, event: SemanticEvent) -> str | None:
+        """Accumulate the name; return content text once the call is rejected."""
+        slot = self._tool_slots[event.tool_index]
+        if slot.as_content:
+            return event.value
+        slot.name += event.value
+        if self._reject_as_content(slot) and not self._tool_name_possible(slot.name):
+            return self._stream_as_content(slot)
+        return None
+
+    @staticmethod
+    def _stream_as_content(slot: ToolCallSlot) -> str:
+        slot.as_content = True
+        return slot.open_text + slot.name + slot.args
 
     def _emit_name_delta(
         self,
@@ -1103,15 +1139,20 @@ class ParserEngine(Parser):
         self,
         event: SemanticEvent,
         deltas: list[DeltaToolCall],
-    ) -> None:
+    ) -> str | None:
         idx = event.tool_index
         slot = self._tool_slots[idx]
+        if slot.as_content:
+            return event.value
         if event.value:
             slot.append_args(event.value)
 
         if not slot.name_sent:
             if slot.name:
                 self._emit_name_delta(idx, deltas, slot.name)
+                if not slot.name_sent and self._reject_as_content(slot):
+                    # The name segment closed without naming a tool.
+                    return self._stream_as_content(slot)
             elif event.value:
                 # Name not yet known — try to extract from accumulated args
                 name = self._try_extract_name(idx)
@@ -1126,18 +1167,21 @@ class ParserEngine(Parser):
                         function=DeltaFunctionCall(arguments=arg_delta),
                     )
                 )
+        return None
 
     def _handle_tool_end(
         self,
         event: SemanticEvent,
         deltas: list[DeltaToolCall],
-    ) -> None:
+    ) -> str | None:
         idx = event.tool_index
         if idx >= len(self._tool_slots):
-            return
+            return None
+        slot = self._tool_slots[idx]
+        if slot.as_content:
+            return event.value
 
         remaining = self._flush_arg_converter(idx) if self._emit_arg_deltas else None
-        slot = self._tool_slots[idx]
 
         if not slot.name_sent:
             name = slot.name or self._try_extract_name(idx) or ""
@@ -1160,6 +1204,8 @@ class ParserEngine(Parser):
                     )
                 )
                 remaining = None
+            elif self._reject_as_content(slot):
+                return self._stream_as_content(slot) + event.value
 
         if remaining and slot.name_sent:
             deltas.append(
@@ -1168,6 +1214,7 @@ class ParserEngine(Parser):
                     function=DeltaFunctionCall(arguments=remaining),
                 )
             )
+        return None
 
     # ── Tool-call delta coalescing ──────────────────────────────────────
 
@@ -1371,7 +1418,7 @@ class ParserEngine(Parser):
 
         tool_calls: list[ToolCall] = []
         for slot in self._tool_slots:
-            if not slot.name and not slot.args:
+            if slot.as_content or (not slot.name and not slot.args):
                 continue
 
             name = slot.name.strip()

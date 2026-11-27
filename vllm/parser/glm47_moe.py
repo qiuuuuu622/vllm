@@ -296,6 +296,7 @@ def glm47_moe_config(thinking: bool = True) -> ParserEngineConfig:
         stream_arg_deltas=True,
         tool_args_json=False,
         validate_tool_names=True,
+        rejected_tool_calls_as_content=True,
     )
 
 
@@ -344,11 +345,18 @@ class Glm47MoeParser(ParserEngine):
             name = name.strip()
         super()._emit_name_delta(idx, deltas, name)
 
-    def _handle_tool_end(self, event, deltas) -> None:
+    def _handle_tool_end(self, event, deltas) -> str | None:
         idx = event.tool_index
         if 0 <= idx < len(self._tool_slots):
-            self._tool_slots[idx].name = self._tool_slots[idx].name.strip()
-        super()._handle_tool_end(event, deltas)
+            slot = self._tool_slots[idx]
+            name = slot.name.strip()
+            # A rejected call keeps its raw text for the content.
+            if (
+                self._accept_tool_name(name)
+                or not self.parser_engine_config.rejected_tool_calls_as_content
+            ):
+                slot.name = name
+        return super()._handle_tool_end(event, deltas)
 
     def extract_reasoning(
         self,

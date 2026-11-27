@@ -6,7 +6,7 @@ import json
 import keyword as _python_keyword
 import math
 import warnings
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from json import JSONDecodeError, JSONDecoder
 from typing import Any, TypeAlias
@@ -353,25 +353,23 @@ def find_tool_properties(
     return {}
 
 
+def iter_tool_names(tools: list[Tool] | None) -> Iterator[str]:
+    """Yield the names of the function tools in *tools*."""
+    for tool in tools or ():
+        if isinstance(tool, (FunctionTool, NamespaceTool, CustomTool)):
+            for name, _ in iter_response_function_tool_info(tool):
+                yield name
+            continue
+        if _is_function_tool(tool):
+            yield _extract_tool_info(tool)[0]
+
+
 def find_tool_name(
     tools: list[Tool] | None,
     tool_name: str,
 ) -> bool:
     """Return whether a function tool with *tool_name* exists."""
-    if not tools:
-        return False
-    for tool in tools:
-        if isinstance(tool, (FunctionTool, NamespaceTool, CustomTool)):
-            for name, _ in iter_response_function_tool_info(tool):
-                if name == tool_name:
-                    return True
-            continue
-        if not _is_function_tool(tool):
-            continue
-        name, _ = _extract_tool_info(tool)
-        if name == tool_name:
-            return True
-    return False
+    return any(name == tool_name for name in iter_tool_names(tools))
 
 
 def _params_or_empty_object(params: dict[str, Any] | None) -> dict[str, Any]:
