@@ -9,6 +9,9 @@ import pytest
 import torch
 
 from vllm.model_executor.layers.fused_moe.config import FUSED_MOE_UNQUANTIZED_CONFIG
+from vllm.model_executor.layers.fused_moe.prepare_finalize import (
+    flashinfer_ep_ll as ep_ll,
+)
 from vllm.model_executor.layers.fused_moe.prepare_finalize.flashinfer_ep_ll import (
     FlashInferEPLLPrepareAndFinalize,
 )
@@ -63,13 +66,16 @@ class _FakeHandle:
         self.updates.append(params.topk_ids.clone())
 
     def dispatch(self, params: DispatchInputParams) -> SimpleNamespace:
-        self.dispatched.append(params.x[0].clone())
+        x = params.x[0]
+        assert x.shape[0] == self.bound_ids.shape[0]
+        self.dispatched.append(x)
         return SimpleNamespace(
             expert_tensors=torch.zeros(LOCAL_EXPERTS, CAP * WORLD, HIDDEN),
             expert_counts=torch.arange(LOCAL_EXPERTS, dtype=torch.int32),
         )
 
     def combine(self, params: CombineInputParams) -> None:
+        assert params.out.shape[0] == self.bound_ids.shape[0]
         valid = (self.bound_ids >= 0).to(self.bound_weights.dtype)
         scale = (self.bound_weights * valid).sum(-1, keepdim=True)
         x = self.dispatched[-1]
@@ -105,18 +111,18 @@ def moe_ep(monkeypatch):
     ):
         setattr(module, cls.__name__, cls)
     monkeypatch.setitem(sys.modules, "flashinfer.moe_ep", module)
+    stream = SimpleNamespace(cuda_stream=0)
     with (
-        mock.patch("torch.cuda.is_current_stream_capturing", return_value=False),
         mock.patch(
-            "torch.cuda.current_stream", return_value=SimpleNamespace(cuda_stream=0)
-        ),
+            "torch.cuda.is_current_stream_capturing", return_value=False
+        ) as capturing,
+        mock.patch("torch.cuda.current_stream", return_value=stream),
     ):
-        yield module
+        yield capturing
 
 
-def _make() -> tuple[FlashInferEPLLPrepareAndFinalize, _FakeFleet]:
-    fleet = _FakeFleet()
-    pf = FlashInferEPLLPrepareAndFinalize(
+def _make(fleet: _FakeFleet) -> FlashInferEPLLPrepareAndFinalize:
+    return FlashInferEPLLPrepareAndFinalize(
         fleet=fleet,
         max_tokens_per_rank=CAP,
         num_dispatchers=WORLD,
@@ -124,7 +130,6 @@ def _make() -> tuple[FlashInferEPLLPrepareAndFinalize, _FakeFleet]:
         hidden=HIDDEN,
         device=torch.device("cpu"),
     )
-    return pf, fleet
 
 
 def _step(pf, num_tokens: int, seed: int):
@@ -137,39 +142,49 @@ def _step(pf, num_tokens: int, seed: int):
     )
     out = torch.empty(num_tokens, HIDDEN, dtype=torch.bfloat16)
     pf.finalize(out, expert_x, weights, ids, False, TopKWeightAndReduceDelegate())
-    return a1, ids, weights, expert_x, scale, meta, out
+    ref = (a1.float() * weights.sum(-1, keepdim=True)).to(torch.bfloat16)
+    return a1, ids, expert_x, scale, meta, out, ref
 
 
-def test_one_handle_pads_rows_past_the_batch(moe_ep):
-    pf, fleet = _make()
-    a1, ids, weights, expert_x, scale, meta, out = _step(pf, 5, seed=0)
-
-    assert len(fleet.handles) == 1
-    handle = fleet.handles[0]
-    assert handle.bound_ids is pf.topk_ids and handle.bound_weights is pf.topk_weights
-    # One update at creation, outside any capture, then the step's own.
-    assert len(handle.updates) == 2
-    assert torch.equal(handle.updates[-1][:5], ids)
-    assert bool((handle.updates[-1][5:] == -1).all())
-    assert torch.equal(handle.dispatched[-1][:5], a1)
+def test_exact_size_dispatches_in_place_on_a_shared_handle(moe_ep):
+    fleet = _FakeFleet()
+    layers = [_make(fleet), _make(fleet)]
+    for i, pf in enumerate(layers):
+        a1, ids, expert_x, scale, meta, out, ref = _step(pf, 5, seed=i)
+        # The capacity handle comes first, then one sized for these 5 tokens.
+        assert [h.bound_ids.shape[0] for h in fleet.handles] == [CAP, 5]
+        handle = fleet.handles[1]
+        assert handle.dispatched[-1] is a1
+        assert handle.combines[-1].out is out
+        assert torch.equal(handle.updates[-1], ids)
+        assert torch.equal(out, ref)
     assert scale is None and expert_x.shape == (LOCAL_EXPERTS, CAP * WORLD, HIDDEN)
     assert torch.equal(meta.expert_num_tokens, torch.arange(LOCAL_EXPERTS))
-    combine = handle.combines[-1]
-    assert combine.out is pf.out and combine.out_is_stable
-    assert handle.completes == 1
-    ref = (a1.float() * weights.sum(-1, keepdim=True)).to(torch.bfloat16)
-    assert torch.equal(out, ref)
+    # One update at creation outside any capture, then one per layer.
+    assert len(handle.updates) == 3 and handle.completes == 2
 
-    # A smaller batch reuses the handle; rows past it are masked again.
-    a1, ids, weights, *_, out = _step(pf, 3, seed=1)
-    assert len(fleet.handles) == 1 and len(handle.updates) == 3
-    assert bool((handle.updates[-1][3:] == -1).all())
-    ref = (a1.float() * weights.sum(-1, keepdim=True)).to(torch.bfloat16)
-    assert torch.equal(out, ref)
+
+def test_capacity_handle_pads_when_no_exact_handle_is_allowed(moe_ep, monkeypatch):
+    fleet = _FakeFleet()
+    pf = _make(fleet)
+    monkeypatch.setattr(ep_ll, "MAX_EXACT_HANDLES", 1)
+    for num_tokens, seed in ((3, 0), (6, 1)):
+        a1, ids, *_, out, ref = _step(pf, num_tokens, seed)
+        handle = fleet.handles[0]
+        assert torch.equal(handle.updates[-1][:num_tokens], ids)
+        assert bool((handle.updates[-1][num_tokens:] == -1).all())
+        assert torch.equal(out, ref)
+    assert len(fleet.handles) == 1
+
+    # A size first seen during capture cannot create its handle there.
+    monkeypatch.setattr(ep_ll, "MAX_EXACT_HANDLES", 64)
+    moe_ep.return_value = True
+    *_, out, ref = _step(pf, 5, seed=2)
+    assert len(fleet.handles) == 1 and torch.equal(out, ref)
 
 
 def test_prepare_rejects_overflow_and_non_bf16(moe_ep):
-    pf, _ = _make()
+    pf = _make(_FakeFleet())
     ids = torch.zeros(CAP + 1, TOP_K, dtype=torch.int32)
     weights = torch.ones(CAP + 1, TOP_K)
     with pytest.raises(ValueError, match="exceed"):

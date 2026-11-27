@@ -7,16 +7,25 @@ The low-latency EXPERT_MAJOR layout hands each local expert a padded block of
 
 A NCCL-EP handle fixes its token count, top-k and topk-weights address at
 creation, and only `Handle.update` (the routing values) can be recorded in a
-CUDA graph. One handle sized for `max_tokens_per_rank` rows therefore serves
-every layer and batch size: each forward copies its tokens and routing into
-the handle's static buffers and marks the rows past the batch with expert -1,
-which dispatch skips.
+CUDA graph. The handles therefore persist and are shared by every MoE layer of
+a Fleet, which run in stream order and each rebind the routing before their
+own dispatch. A token count seen outside capture gets a handle of exactly its
+size, so dispatch reads the layer's tokens and combine writes its output in
+place; vLLM warms each CUDA graph size up eagerly before capturing it. Other
+sizes use the capacity handle, padded with rows of expert -1, which dispatch
+skips.
 
-Outside capture the handle issues its transport work on the stream it was
+Creating a handle may reallocate the group's transport buffers collectively.
+The capacity handle is created first, by the first forward that every rank
+runs, so later handles (same layout and top-k, fewer tokens) never do and ranks
+may create them independently.
+
+Outside capture a handle issues its transport work on the stream it was
 created on, while vLLM warms up and captures on another one; every eager call
 therefore orders the two streams around the transport.
 """
 
+from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -28,8 +37,80 @@ from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
 )
 
 
+@dataclass
+class _BoundHandle:
+    handle: Any
+    # Buffers bound at creation; each forward overwrites their contents.
+    topk_ids: torch.Tensor
+    topk_weights: torch.Tensor
+    stream: torch.cuda.Stream
+
+
+class _HandlePool:
+    """Persistent handles of one Fleet, keyed by token count."""
+
+    def __init__(
+        self,
+        fleet: Any,
+        capacity: int,
+        top_k: int,
+        hidden: int,
+        device: torch.device,
+    ):
+        self.fleet = fleet
+        self.capacity = capacity
+        self.top_k = top_k
+        self.handles: dict[int, _BoundHandle] = {}
+        self.padded_hidden_states = torch.zeros(
+            (capacity, hidden), dtype=torch.bfloat16, device=device
+        )
+        self.padded_out = torch.empty_like(self.padded_hidden_states)
+        self.device = device
+
+    def get(self, num_tokens: int) -> _BoundHandle:
+        """The handle for `num_tokens` rows, created (with the first update
+        NCCL-EP requires outside capture) on first use."""
+        bound = self.handles.get(num_tokens)
+        if bound is not None:
+            return bound
+        from flashinfer.moe_ep import (
+            HandleAlgoKnobTopKWeights,
+            HandleAlgoKnobUserStream,
+            HandleParams,
+        )
+
+        assert not torch.cuda.is_current_stream_capturing(), (
+            "NCCL-EP handles must be created by an eager forward before CUDA "
+            "graph capture."
+        )
+        topk_ids = torch.full(
+            (num_tokens, self.top_k), -1, dtype=torch.int64, device=self.device
+        )
+        topk_weights = torch.zeros(
+            (num_tokens, self.top_k), dtype=torch.float32, device=self.device
+        )
+        stream = torch.cuda.current_stream()
+        handle = self.fleet.create_handle(
+            HandleParams(topk_ids=topk_ids),
+            algo_knobs=[
+                HandleAlgoKnobUserStream(stream=stream.cuda_stream),
+                HandleAlgoKnobTopKWeights(weights=topk_weights),
+            ],
+        )
+        handle.update(HandleParams(topk_ids=topk_ids))
+        bound = _BoundHandle(handle, topk_ids, topk_weights, stream)
+        self.handles[num_tokens] = bound
+        return bound
+
+
+# One pool per Fleet, shared by all layers that dispatch over it.
+_POOLS: dict[int, _HandlePool] = {}
+# Distinct token counts that get a handle of their own size.
+MAX_EXACT_HANDLES = 64
+
+
 class FlashInferEPLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
-    """BF16 dispatch and combine over one persistent NCCL-EP LL handle."""
+    """BF16 dispatch and combine over persistent NCCL-EP LL handles."""
 
     # Hidden sizes NCCL-EP instantiates its low-latency kernels for.
     SUPPORTED_HIDDEN_SIZES = (2048, 2560, 4096, 5120, 6144, 7168, 8192)
@@ -54,22 +135,15 @@ class FlashInferEPLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         device: torch.device,
     ):
         super().__init__()
-        self.fleet = fleet
+        pool = _POOLS.get(id(fleet))
+        if pool is None:
+            pool = _HandlePool(fleet, max_tokens_per_rank, top_k, hidden, device)
+            _POOLS[id(fleet)] = pool
+        assert pool.capacity == max_tokens_per_rank and pool.top_k == top_k
+        self.pool = pool
         self.max_tokens_per_rank = max_tokens_per_rank
         self.num_dispatchers_ = num_dispatchers
-        # Static buffers the handle binds; contents change per forward.
-        self.topk_ids = torch.full(
-            (max_tokens_per_rank, top_k), -1, dtype=torch.int64, device=device
-        )
-        self.topk_weights = torch.zeros(
-            (max_tokens_per_rank, top_k), dtype=torch.float32, device=device
-        )
-        self.hidden_states = torch.zeros(
-            (max_tokens_per_rank, hidden), dtype=torch.bfloat16, device=device
-        )
-        self.out = torch.empty_like(self.hidden_states)
-        self.handle: Any | None = None
-        self.handle_stream: torch.cuda.Stream | None = None
+        self._step: tuple[_BoundHandle, int, bool] | None = None
 
     def num_dispatchers(self) -> int:
         return self.num_dispatchers_
@@ -90,48 +164,22 @@ class FlashInferEPLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
     def supports_async(self) -> bool:
         return False
 
-    def _handle(self) -> Any:
-        """Create the handle on the first (eager) forward, outside any capture,
-        and run its first update there as NCCL-EP requires."""
-        if self.handle is None:
-            from flashinfer.moe_ep import (
-                HandleAlgoKnobTopKWeights,
-                HandleAlgoKnobUserStream,
-                HandleParams,
-            )
-
-            assert not torch.cuda.is_current_stream_capturing(), (
-                "The NCCL-EP handle must be created by an eager forward before "
-                "CUDA graph capture."
-            )
-            self.handle_stream = torch.cuda.current_stream()
-            handle = self.fleet.create_handle(
-                HandleParams(topk_ids=self.topk_ids),
-                algo_knobs=[
-                    HandleAlgoKnobUserStream(stream=self.handle_stream.cuda_stream),
-                    HandleAlgoKnobTopKWeights(weights=self.topk_weights),
-                ],
-            )
-            handle.update(HandleParams(topk_ids=self.topk_ids))
-            self.handle = handle
-        return self.handle
-
-    def _enter_transport(self) -> torch.cuda.Stream | None:
+    @staticmethod
+    def _enter_transport(bound: _BoundHandle) -> torch.cuda.Stream | None:
         """Order the handle's eager transport work after this stream's work;
         returns the stream to resume on, or None when they are the same."""
         if torch.cuda.is_current_stream_capturing():
             return None
         current = torch.cuda.current_stream()
-        assert self.handle_stream is not None
-        if current == self.handle_stream:
+        if current == bound.stream:
             return None
-        self.handle_stream.wait_stream(current)
+        bound.stream.wait_stream(current)
         return current
 
-    def _exit_transport(self, current: torch.cuda.Stream | None) -> None:
+    @staticmethod
+    def _exit_transport(bound: _BoundHandle, current: torch.cuda.Stream | None) -> None:
         if current is not None:
-            assert self.handle_stream is not None
-            current.wait_stream(self.handle_stream)
+            current.wait_stream(bound.stream)
 
     def prepare(
         self,
@@ -168,16 +216,31 @@ class FlashInferEPLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             a1 = a1 * topk_weights.to(a1.dtype)
             topk_weights = torch.ones_like(topk_weights)
 
-        self.hidden_states[:num_tokens].copy_(a1)
-        self.topk_ids[:num_tokens].copy_(topk_ids)
-        self.topk_ids[num_tokens:].fill_(-1)
-        self.topk_weights[:num_tokens].copy_(topk_weights)
+        pool = self.pool
+        capturing = torch.cuda.is_current_stream_capturing()
+        if not capturing:
+            pool.get(pool.capacity)
+        exact = num_tokens in pool.handles or (
+            not capturing and len(pool.handles) < MAX_EXACT_HANDLES
+        )
+        if exact:
+            bound = pool.get(num_tokens)
+            bound.topk_ids.copy_(topk_ids)
+            bound.topk_weights.copy_(topk_weights)
+            hidden_states = a1.contiguous()
+        else:
+            bound = pool.get(pool.capacity)
+            bound.topk_ids[:num_tokens].copy_(topk_ids)
+            bound.topk_ids[num_tokens:].fill_(-1)
+            bound.topk_weights[:num_tokens].copy_(topk_weights)
+            pool.padded_hidden_states[:num_tokens].copy_(a1)
+            hidden_states = pool.padded_hidden_states
+        self._step = (bound, num_tokens, exact)
 
-        handle = self._handle()
-        current = self._enter_transport()
-        handle.update(HandleParams(topk_ids=self.topk_ids))
-        dispatched = handle.dispatch(DispatchInputParams(x=[self.hidden_states]))
-        self._exit_transport(current)
+        current = self._enter_transport(bound)
+        bound.handle.update(HandleParams(topk_ids=bound.topk_ids))
+        dispatched = bound.handle.dispatch(DispatchInputParams(x=[hidden_states]))
+        self._exit_transport(bound, current)
         expert_tokens_meta = mk.ExpertTokensMetadata(
             expert_num_tokens=dispatched.expert_counts, expert_num_tokens_cpu=None
         )
@@ -197,13 +260,21 @@ class FlashInferEPLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         assert isinstance(weight_and_reduce_impl, TopKWeightAndReduceDelegate), (
             "NCCL-EP low-latency combine applies the router weights and reduces."
         )
-        assert self.handle is not None, "finalize() called before prepare()"
-        current = self._enter_transport()
-        self.handle.combine(
+        assert self._step is not None, "finalize() called before prepare()"
+        bound, num_tokens, exact = self._step
+        self._step = None
+        exact = exact and output.is_contiguous()
+        out = output if exact else self.pool.padded_out[: bound.topk_ids.size(0)]
+        current = self._enter_transport(bound)
+        bound.handle.combine(
             CombineInputParams(
-                x=[fused_expert_output], out=self.out, out_is_stable=True
+                x=[fused_expert_output],
+                out=out,
+                # A graph replays one address; eager outputs are fresh tensors.
+                out_is_stable=not exact or torch.cuda.is_current_stream_capturing(),
             )
         )
-        self.handle.complete()
-        self._exit_transport(current)
-        output.copy_(self.out[: output.size(0)])
+        bound.handle.complete()
+        self._exit_transport(bound, current)
+        if not exact:
+            output.copy_(out[:num_tokens])
