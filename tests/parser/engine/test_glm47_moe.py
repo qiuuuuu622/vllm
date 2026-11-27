@@ -11,6 +11,7 @@ non-streaming parse, without converting the whole argument on every delta.
 """
 
 import dataclasses
+import json
 
 import pytest
 
@@ -164,6 +165,126 @@ def _stream_arguments(parser, request, chunks: list[str]) -> str:
             if tool_call.function and tool_call.function.arguments:
                 args.append(tool_call.function.arguments)
     return "".join(args)
+
+
+TODO_TOOL = ChatCompletionToolsParam(
+    type="function",
+    function={
+        "name": "TodoWrite",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "todos": {"type": "array", "items": {"type": "object"}},
+                "meta": {"type": ["object", "null"]},
+                "note": {"type": "string"},
+            },
+        },
+    },
+)
+# Raw JSON as a model writes it: indentation, escapes, a surrogate pair,
+# tag-like text and numbers whose serialisation json.dumps normalises.
+TODOS = (
+    '[\n  {"content": "a\\"b <x> </div>", "status": "pending", "n": 1.50},\n'
+    '  {"content": "\\u00e9\\ud83d\\ude00", "status": "done",'
+    ' "v": [1e2, -0, true, null]}\n]'
+)
+NOTE = "<arg_key>note</arg_key><arg_value>x</arg_value>\n"
+
+
+def _todo_call(*args: tuple[str, str]) -> str:
+    pairs = "".join(
+        f"<arg_key>{k}</arg_key><arg_value>{v}</arg_value>\n" for k, v in args
+    )
+    return f"{THINK_END}{TOOL_CALL_START}TodoWrite\n{pairs}{TOOL_CALL_END}"
+
+
+def _stream_until(parser, request, chunks: list[str], marker: str) -> tuple[str, str]:
+    """All streamed arguments, and those streamed once the text holds
+    `marker`."""
+    args, at_marker, text = [], None, ""
+    for i, chunk in enumerate(chunks):
+        delta = parser.parse_delta(chunk, [], request, finished=i == len(chunks) - 1)
+        for tool_call in (delta and delta.tool_calls) or []:
+            if tool_call.function and tool_call.function.arguments:
+                args.append(tool_call.function.arguments)
+        text += chunk
+        if at_marker is None and marker in text:
+            at_marker = "".join(args)
+    return "".join(args), at_marker or ""
+
+
+class TestStreamedJsonArguments:
+    @pytest.mark.parametrize("size", [1, 3, 7])
+    @pytest.mark.parametrize(
+        "tail", [[], [("note", "x")], [("meta", '{"k": [ ]}'), ("note", "x")]]
+    )
+    def test_array_streams_while_open(self, mock_request, size, tail):
+        mock_request.tools = [TODO_TOOL]
+        text = _todo_call(("todos", TODOS), *tail)
+
+        streamed, open_args = _stream_until(
+            Glm47MoeParser(make_mock_tokenizer(VOCAB)),
+            mock_request,
+            _pieces(text, size),
+            '"status": "done"',
+        )
+        result = Glm47MoeParser(make_mock_tokenizer(VOCAB)).extract_tool_calls(
+            text, mock_request
+        )
+
+        assert streamed == result.tool_calls[0].function.arguments
+        # The first element is out before the array closes.
+        assert open_args.startswith('{"todos": [{"content": "a\\"b <x> </div>"')
+        assert '"n": 1.5}, {"content": "\u00e9\U0001f600"' in open_args
+
+    def test_repeated_key_completes_from_raw_text(self, mock_request):
+        mock_request.tools = [TODO_TOOL]
+        text = _todo_call(("todos", '[{"a": 1, "a": 2}]'), ("note", "x"))
+
+        streamed, _ = _stream_until(
+            Glm47MoeParser(make_mock_tokenizer(VOCAB)),
+            mock_request,
+            _pieces(text, 2),
+            "\0",
+        )
+        result = Glm47MoeParser(make_mock_tokenizer(VOCAB)).extract_tool_calls(
+            text, mock_request
+        )
+
+        assert streamed == '{"todos": [{"a": 1, "a": 2}], "note": "x"}'
+        assert json.loads(streamed) == json.loads(
+            result.tool_calls[0].function.arguments
+        )
+
+    def test_invalid_json_completes_from_raw_text(self, mock_request):
+        mock_request.tools = [TODO_TOOL]
+        text = _todo_call(("todos", "[1, 2"))
+
+        streamed, _ = _stream_until(
+            Glm47MoeParser(make_mock_tokenizer(VOCAB)),
+            mock_request,
+            _pieces(text, 3),
+            "\0",
+        )
+
+        assert streamed == '{"todos": [1, 2}'
+
+    def test_string_value_of_array_key_is_held(self, mock_request):
+        mock_request.tools = [TODO_TOOL]
+        text = _todo_call(("todos", '"[1]"'))
+
+        streamed, open_args = _stream_until(
+            Glm47MoeParser(make_mock_tokenizer(VOCAB)),
+            mock_request,
+            _pieces(text, 1),
+            '"[1]',
+        )
+        result = Glm47MoeParser(make_mock_tokenizer(VOCAB)).extract_tool_calls(
+            text, mock_request
+        )
+
+        assert open_args == '{"todos": '
+        assert streamed == result.tool_calls[0].function.arguments
 
 
 class TestStreamedToolArguments:
