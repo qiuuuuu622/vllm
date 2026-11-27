@@ -501,6 +501,13 @@ class Scheduler(SchedulerInterface):
             self.mamba_partial_cache_hit
             and self.kv_cache_manager.mamba_shared_prefix_checkpoint
         )
+        # Periodic Mamba checkpoints keep only states at multiples of this many
+        # tokens (`None` keeps every block, so no chunk needs to stop for them).
+        self.mamba_retention_interval = (
+            self.kv_cache_manager.coordinator.retention_interval or 0
+            if self.need_mamba_block_aligned_split
+            else 0
+        )
 
         # Counts of non-empty steps scheduled / processed. update_from_output
         # is called once per scheduled step in FIFO order, so these stay in sync.
@@ -738,12 +745,17 @@ class Scheduler(SchedulerInterface):
             and junction <= request.num_prompt_tokens
             else block_floored
         )
+        interval = self.mamba_retention_interval
+        # States land at chunk ends, so a chunk spanning retained checkpoints
+        # ends at the last of them; sibling prompts then hit up to it.
+        retention_stop = end // interval * interval if interval else 0
         stops = (
             # Same invariant: a chunk starting mid-block stops at the boundary
             # rather than running past it.
             next_block_boundary
             if start % block_size != 0 and not use_internal_checkpoint
             else 0,
+            retention_stop,
             # Never run past the last cacheable block boundary mid-chunk.
             last_cache_position,
             # Stop at the prompt checkpoint unless the backend saves it internally.

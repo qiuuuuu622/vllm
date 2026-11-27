@@ -194,6 +194,7 @@ def test_dcp_fine_hit_retention_uses_hash_alignment(
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
         num_hash_lookahead_tokens=1,
         mamba_partial_cache_hit=True,
+        mamba_retention_interval=0,
         mamba_shared_prefix_checkpoint=False,
         mamba_has_prefill_checkpoint_blocks=bool(checkpoint_blocks),
         mamba_prefill_checkpoint_alignment=16,
@@ -270,6 +271,7 @@ def test_resend_hits_when_attention_block_is_coarser_than_mamba(
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
         num_hash_lookahead_tokens=0,
         mamba_partial_cache_hit=mamba_partial_cache_hit,
+        mamba_retention_interval=0,
         mamba_shared_prefix_checkpoint=False,
         mamba_has_prefill_checkpoint_blocks=False,
         mamba_prefill_checkpoint_alignment=None,
@@ -315,6 +317,7 @@ def test_mamba_align_split_partial_tail_schedule(dcp_world_size: int):
         dcp_world_size=dcp_world_size,
         scheduler_block_size=scheduler_block_size,
         mamba_partial_cache_hit=True,
+        mamba_retention_interval=0,
         mamba_shared_prefix_checkpoint=False,
         mamba_has_prefill_checkpoint_blocks=False,
     )
@@ -363,6 +366,7 @@ def test_mamba_align_split_when_block_exceeds_scheduling_budget():
         num_hash_lookahead_tokens=0,
         hash_block_size=32,
         mamba_partial_cache_hit=False,
+        mamba_retention_interval=0,
         mamba_shared_prefix_checkpoint=False,
         mamba_has_prefill_checkpoint_blocks=False,
     )
@@ -404,6 +408,7 @@ def test_mamba_align_split_when_block_exceeds_long_prefill_threshold():
         num_hash_lookahead_tokens=0,
         hash_block_size=32,
         mamba_partial_cache_hit=False,
+        mamba_retention_interval=0,
         mamba_shared_prefix_checkpoint=False,
         mamba_has_prefill_checkpoint_blocks=False,
     )
@@ -699,6 +704,7 @@ def _mamba_split(request, num_new_tokens, num_local_computed_tokens):
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
         num_hash_lookahead_tokens=0,
         mamba_partial_cache_hit=True,
+        mamba_retention_interval=0,
         mamba_shared_prefix_checkpoint=False,
         mamba_has_prefill_checkpoint_blocks=True,
         mamba_prefill_checkpoint_alignment=16,
@@ -1098,6 +1104,7 @@ def test_mid_block_resume_running_past_block_end_does_not_cache_it(case):
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
         num_hash_lookahead_tokens=0,
         mamba_partial_cache_hit=True,
+        mamba_retention_interval=0,
         mamba_shared_prefix_checkpoint=False,
         mamba_has_prefill_checkpoint_blocks=True,
         mamba_prefill_checkpoint_alignment=16,
@@ -2180,6 +2187,7 @@ def test_mamba_align_split_stops_at_hash_ready_boundary():
         num_hash_lookahead_tokens=1,
         hash_block_size=hash_block_size,
         mamba_partial_cache_hit=True,
+        mamba_retention_interval=0,
         mamba_shared_prefix_checkpoint=False,
         mamba_has_prefill_checkpoint_blocks=False,
     )
