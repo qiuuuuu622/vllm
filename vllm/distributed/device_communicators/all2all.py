@@ -1390,13 +1390,22 @@ class FlashInferEPLLAll2AllManager(All2AllManagerBase):
     NCCL communicator spans vLLM's EP group. The Fleet draws its transport
     buffers from the torch caching allocator, so they count against vLLM's
     memory budget.
+
+    A NCCL-EP receive that waits longer than `NCCL_EP_TIMEOUT_MS` traps the
+    kernel on every waiting rank. Its built-in default (about 80 s) is shorter
+    than a peer's first-use kernel compilation can take, so it defaults to
+    10 minutes here; only a peer that never arrives reaches it.
     """
+
+    DEFAULT_TIMEOUT_MS = 10 * 60 * 1000
 
     def __init__(self, cpu_group, tcp_store_group=None):
         assert has_flashinfer_moe_ep_nccl(), (
             "flashinfer_ep_low_latency requires flashinfer.moe_ep with the "
             "NCCL-EP transport (nccl.ep from the nccl-extensions wheel)."
         )
+        # Read by nccl.ep when the Fleet creates its EP group.
+        os.environ.setdefault("NCCL_EP_TIMEOUT_MS", str(self.DEFAULT_TIMEOUT_MS))
         super().__init__(cpu_group, tcp_store_group)
         self.handle_cache = Cache()
 
