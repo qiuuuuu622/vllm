@@ -24,6 +24,7 @@ from vllm.entrypoints.generate.base.protocol import (
 from vllm.logger import init_logger
 from vllm.parser.abstract_parser import Parser, StreamState
 from vllm.parser.engine.events import EventType, SemanticEvent
+from vllm.parser.engine.json_prefix import CanonicalJsonPrefix
 from vllm.parser.engine.parser_engine_config import (
     ArgValueExtender,
     ParserEngineConfig,
@@ -57,6 +58,45 @@ class ReasoningEnd(NamedTuple):
     implicit: bool  # the end token is also content, e.g. a tool-call start
 
 
+class JsonArgStream:
+    """An open array/object argument streamed in its final serialisation.
+
+    The converter keeps an open value as its raw text; once it closes,
+    `ParserEngine._fix_arg_types` coerces it with `json.loads` and the
+    arguments are serialised with `json.dumps`. `CanonicalJsonPrefix` emits
+    that serialisation as the raw text arrives. `closes` is the config's
+    value extender, used only to detect the delta that closes the value.
+    """
+
+    __slots__ = ("key", "base", "closes", "pending", "canonical", "scalar")
+
+    def __init__(self, key: str, base: int, closes: ArgValueExtender, raw: str) -> None:
+        self.key = key
+        # Length of the streamed arguments before this value.
+        self.base = base
+        self.closes = closes
+        self.pending = raw
+        self.canonical: CanonicalJsonPrefix | None = None
+        # A string or scalar raw value: its serialisation changes on coercion.
+        self.scalar = False
+
+    def extend(self, raw: str) -> str:
+        """Feed raw value text; return the newly streamable JSON."""
+        if self.canonical is not None:
+            return self.canonical.feed(raw)
+        if self.scalar:
+            return ""
+        self.pending += raw
+        body = self.pending.lstrip()
+        if not body:
+            return ""
+        if body[0] not in "[{":
+            self.scalar = True
+            return ""
+        self.canonical = CanonicalJsonPrefix()
+        return self.canonical.feed(body)
+
+
 class ToolCallSlot:
     __slots__ = (
         "id",
@@ -65,6 +105,9 @@ class ToolCallSlot:
         "_args_joined",
         "name_sent",
         "string_keys",
+        "json_keys",
+        "json_arg",
+        "json_last",
         "_streamed_parts",
         "_streamed_joined",
         "extend_open_value",
@@ -81,6 +124,10 @@ class ToolCallSlot:
         self._args_joined: str | None = ""
         self.name_sent: bool = False
         self.string_keys: set[str] | None = None
+        # Array/object arguments streamed as canonical JSON while open.
+        self.json_keys: set[str] = set()
+        self.json_arg: JsonArgStream | None = None
+        self.json_last: JsonArgStream | None = None
         self._streamed_parts: list[str] = []
         self._streamed_joined: str | None = ""
         self.extend_open_value: ArgValueExtender | None = None
@@ -477,6 +524,22 @@ class ParserEngine(Parser):
             if set(extract_types_from_schema(schema)) == {"string"}:
                 streamable.add(key)
         return streamable
+
+    def _streamable_json_keys(self, properties: dict) -> set[str]:
+        """Return keys whose array/object values stream as canonical JSON.
+
+        Only for configs that opt in, and only when the schema leaves the
+        value no string form: a raw value that fails `json.loads` would then
+        serialise as a string.
+        """
+        if not self.parser_engine_config.stream_json_arg_values or not properties:
+            return set()
+        keys: set[str] = set()
+        for key, schema in properties.items():
+            types = set(extract_types_from_schema(schema))
+            if types & {"array", "object"} and types <= {"array", "object", "null"}:
+                keys.add(key)
+        return keys
 
     def _fix_arg_types(self, args_json: str, func_name: str) -> str:
         """Correct parameter types using the tool schema.
@@ -1023,9 +1086,9 @@ class ParserEngine(Parser):
         slot = self._tool_slots[idx]
         slot.name = name
         slot.name_sent = True
-        slot.string_keys = self._streamable_string_keys(
-            find_tool_properties(self._tools, name)
-        )
+        properties = find_tool_properties(self._tools, name)
+        slot.string_keys = self._streamable_string_keys(properties)
+        slot.json_keys = self._streamable_json_keys(properties)
         self._ensure_tool_id(slot, name)
         deltas.append(
             DeltaToolCall(
@@ -1157,7 +1220,18 @@ class ParserEngine(Parser):
 
         slot = self._tool_slots[idx]
         structural = self._arg_structural_chars
-        if slot.extend_open_value is not None:
+        json_arg = slot.json_arg
+        if json_arg is not None:
+            if json_arg.closes(raw_delta) is not None:
+                text = json_arg.extend(raw_delta)
+                if not text:
+                    return None
+                slot.append_streamed(text)
+                return text
+            # The delta closes the value: convert below.
+            slot.json_arg = None
+            slot.extend_open_value = None
+        elif slot.extend_open_value is not None:
             diff = slot.extend_open_value(raw_delta)
             if diff is not None:
                 if not diff or not slot.open_value_streams:
@@ -1169,15 +1243,16 @@ class ParserEngine(Parser):
             return None
 
         try:
-            current_json = converter(slot.args, True)
+            raw_json = converter(slot.args, True)
         except (json.JSONDecodeError, ValueError, TypeError):
             logger.debug("arg converter failed (streaming): %s", slot.args[:80])
             return None
 
-        if not current_json:
+        if not raw_json:
             self._hold_open_value(slot)
             return None
 
+        current_json = raw_json
         if slot.name:
             current_json = self._fix_arg_types(current_json, slot.name)
 
@@ -1200,7 +1275,35 @@ class ParserEngine(Parser):
             # Deltas that only extend the open value skip the conversion above.
             slot.extend_open_value = self._arg_value_extender(slot.args)
             slot.open_value_streams = value_streams
-        return safe_json[len(prev) :] or None
+            if not value_streams and slot.json_keys:
+                text = self._open_json_arg(slot, raw_json)
+                if text:
+                    slot.append_streamed(text)
+        return slot.streamed_json[len(prev) :] or None
+
+    def _open_json_arg(self, slot: ToolCallSlot, raw_json: str) -> str:
+        """Start streaming an open array/object argument; return its JSON.
+
+        The open value must be the last one (the extender exists) and the
+        streamed prefix must end right after its key.
+        """
+        closes = slot.extend_open_value
+        if closes is None:
+            return ""
+        try:
+            raw_args = json.loads(raw_json)
+        except (json.JSONDecodeError, ValueError):
+            return ""
+        if not isinstance(raw_args, dict) or not raw_args:
+            return ""
+        key, raw = next(reversed(raw_args.items()))
+        if key not in slot.json_keys or not isinstance(raw, str):
+            return ""
+        if not slot.streamed_json.endswith(json.dumps(key, ensure_ascii=False) + ": "):
+            return ""
+        json_arg = JsonArgStream(key, len(slot.streamed_json), closes, "")
+        slot.json_arg = slot.json_last = json_arg
+        return json_arg.extend(raw)
 
     def _flush_arg_converter(self, idx: int) -> str | None:
         converter = self._arg_converter
@@ -1218,13 +1321,37 @@ class ParserEngine(Parser):
             final_json = self._fix_arg_types(final_json, slot.name)
 
         prev = slot.streamed_json
+        if final_json and prev and not final_json.startswith(prev):
+            return self._finish_json_arg(slot, final_json)
         if final_json and len(final_json) > len(prev):
-            if prev and not final_json.startswith(prev):
-                return None
             diff = final_json[len(prev) :]
             slot.streamed_json = final_json
             return diff
         return None
+
+    def _finish_json_arg(self, slot: ToolCallSlot, final_json: str) -> str | None:
+        """Complete arguments whose streamed array/object value the final
+        serialisation does not extend (the raw value was not valid JSON, or
+        repeated a key): append the value's remaining raw text and the final
+        serialisation of the arguments after it."""
+        json_arg = slot.json_last
+        prev = slot.streamed_json
+        converter = self._arg_converter
+        if converter is None or json_arg is None or json_arg.canonical is None:
+            return None
+        if final_json[: json_arg.base] != prev[: json_arg.base]:
+            return None
+        try:
+            raw_args = json.loads(converter(slot.args, False))
+            _, end = json.JSONDecoder().raw_decode(final_json, json_arg.base)
+        except (json.JSONDecodeError, ValueError, TypeError):
+            return None
+        raw = raw_args.get(json_arg.key) if isinstance(raw_args, dict) else None
+        if not isinstance(raw, str):
+            return None
+        diff = raw.lstrip()[json_arg.canonical.consumed :] + final_json[end:]
+        slot.streamed_json = prev + diff
+        return diff or None
 
     _NAME_RE = re.compile(r'"name"\s*:\s*"([^"]*)"')
 
