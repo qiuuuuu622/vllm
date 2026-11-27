@@ -165,11 +165,6 @@ NIXL pull transfers with `--decode-context-parallel-size` greater than 1 require
     - In bidirectional mode, the decoder caches KV blocks for multi-turn conversations. This TTL controls how long those blocks are held before being released. Unlike the prefiller lease, this TTL is not renewed via heartbeats.
     - Example: `--kv-transfer-config '{"kv_connector_extra_config": {"decoder_kv_blocks_ttl": 600}}'`
 
-- `ssm_boundary_state_xfer` (via `kv_connector_extra_config`): Also send the Mamba state at the prompt's reusable prefix boundary so the decoder can reuse the transferred prefix from its own prefix cache. (Optional)
-    - Default: false
-    - Applies to hybrid Mamba models with prefix caching enabled. Set on both P and D instances. Pull mode only; requires decode context parallel size 1 (DCP = 1).
-    - Example: `--kv-transfer-config '{"kv_connector_extra_config": {"ssm_boundary_state_xfer": true}}'`
-
 - `enable_chunked_push` (via `kv_connector_extra_config`, `NixlPushConnector` prefiller only): Write each prefill step's completed KV blocks to the decoder while the request is still running, instead of after its prefill finishes. (Optional)
     - Default: `false`
     - Supported on device KV buffers with PP=1, PCP=1, DCP=1, matching P/D TP, and full-attention transfer groups alongside Mamba, sliding-window, or circular-buffer state groups. Other configurations fall back to whole-request push with a warning. See [Chunked prefill push](../design/nixl_kv_push_connector.md#chunked-prefill-push).

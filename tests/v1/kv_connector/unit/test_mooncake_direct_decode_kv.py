@@ -178,15 +178,12 @@ def _make_multi_connector_scheduler(
     mooncake_role: str = "kv_both",
     order: tuple[str, str] = ("nixl", "mooncake"),
     direct_decode: bool = True,
-    ssm_boundary_state_xfer: bool = False,
     enable_chunked_push: bool = False,
     block_size: int = 64,
     kv_cache_config: KVCacheConfig | None = None,
 ) -> tuple[MultiConnector, MagicMock]:
     kv_cache_config = kv_cache_config or _make_hybrid_kv_cache_config(block_size)
     nixl_extra: dict = {}
-    if ssm_boundary_state_xfer:
-        nixl_extra["ssm_boundary_state_xfer"] = True
     if enable_chunked_push:
         nixl_extra["enable_chunked_push"] = True
     nixl_cfg = {
@@ -257,7 +254,19 @@ def _make_multi_connector_scheduler(
             role=KVConnectorRole.SCHEDULER,
             kv_cache_config=kv_cache_config,
         )
+    connector.bind_kv_cache_manager(_fake_kv_cache_manager())
     return connector, lookup_client
+
+
+def _fake_kv_cache_manager() -> SimpleNamespace:
+    """Stand-in for the scheduler's KVCacheManager. No Mamba checkpoint: P
+    backs off only the decoder's recompute window."""
+    return SimpleNamespace(
+        block_pool=BlockPool(
+            num_gpu_blocks=64, enable_caching=True, hash_block_size=64
+        ),
+        get_state_checkpoint_tokens=lambda num_tokens: 0,
+    )
 
 
 def _make_kv_blocks(
@@ -315,9 +324,9 @@ class TestDirectBypassHelpers:
 
 class TestMultiConnectorDirectDecodeBypass:
     @pytest.mark.parametrize("order", [("nixl", "mooncake"), ("mooncake", "nixl")])
-    def test_prefill_to_decode_hybrid_split_with_ssm_boundary(self, order):
+    def test_prefill_to_decode_hybrid_split(self, order):
         """End-to-end scheduler handoff across Prefill and Decode MultiConnectors
-        with hybrid FullAttention + Mamba and `ssm_boundary_state_xfer=True`."""
+        with hybrid FullAttention + Mamba."""
         block_size = 64
         kv_cache_config = _make_hybrid_kv_cache_config(block_size)
 
@@ -328,22 +337,13 @@ class TestMultiConnectorDirectDecodeBypass:
             mooncake_role="kv_both",
             order=order,
             direct_decode=True,
-            ssm_boundary_state_xfer=True,
             block_size=block_size,
             kv_cache_config=kv_cache_config,
         )
         assert prefill_mc._mooncake_direct_decode_load is True
 
-        # Bind a real BlockPool for SSM boundary pinning on Prefill NIXL.
-        pool = BlockPool(num_gpu_blocks=64, enable_caching=True, hash_block_size=64)
-        fake_kv_mgr = SimpleNamespace(
-            block_pool=pool,
-            reserve_external_boundary_blocks=MagicMock(),
-        )
-        prefill_mc.bind_kv_cache_manager(fake_kv_mgr)
-
         # Prompt has 640 tokens; NIXL Mamba backoff truncates P to 639 tokens
-        # (10 FA blocks, boundary target = 576).
+        # (10 FA blocks).
         prefill_req = _make_request(
             "req-1",
             num_tokens=640,
@@ -357,26 +357,6 @@ class TestMultiConnectorDirectDecodeBypass:
         prefill_lookup.lookup.return_value = MooncakeLookupResult(hit_length=512)
         matched, load_async = prefill_mc.get_num_new_matched_tokens(prefill_req, 0)
         assert (matched, load_async) == (512, True)
-
-        # Simulate Prefill pinning SSM boundary block 42 at token 576.
-        nixl_p = prefill_mc.sub_connectors[prefill_mc._nixl_connector_idx]
-        assert isinstance(nixl_p, NixlPullConnector)
-        assert nixl_p.connector_scheduler is not None
-        sched_out_pin = SimpleNamespace(
-            finished_req_ids=set(),
-            preempted_req_ids=set(),
-            scheduled_new_reqs=[],
-            scheduled_cached_reqs=SimpleNamespace(
-                req_ids=[], new_block_ids=[], num_computed_tokens=[]
-            ),
-            num_scheduled_tokens={},
-            kv_connector_block_state=KVConnectorBlockState(
-                req_ids=set(),
-                resolve_block_ids={}.__getitem__,
-                boundary_state_offloads={"req-1": [(1, 42, 576)]},
-            ),
-        )
-        nixl_p.connector_scheduler._pin_boundary_states(sched_out_pin)
 
         # Prefill finishes computing delta [512..639); FA has 10 blocks, SSM has
         # running state block 43.
@@ -396,9 +376,8 @@ class TestMultiConnectorDirectDecodeBypass:
         # Decode still slices local_block_ids so NIXL pulls only [18, 19] + SSM.
         assert transfer_params["remote_block_ids"] == (
             [10, 11, 12, 13, 14, 15, 16, 17, 18, 19],
-            [42, 43],
+            [43],
         )
-        assert transfer_params["remote_ssm_boundary_tokens"] == 576
 
         # ---- Decode side ----
         decode_mc, decode_lookup = _make_multi_connector_scheduler(
@@ -407,17 +386,9 @@ class TestMultiConnectorDirectDecodeBypass:
             mooncake_role="kv_consumer",
             order=order,
             direct_decode=True,
-            ssm_boundary_state_xfer=True,
             block_size=block_size,
             kv_cache_config=kv_cache_config,
         )
-        decode_kv_mgr = SimpleNamespace(
-            block_pool=BlockPool(
-                num_gpu_blocks=64, enable_caching=True, hash_block_size=64
-            ),
-            reserve_external_boundary_blocks=MagicMock(),
-        )
-        decode_mc.bind_kv_cache_manager(decode_kv_mgr)
 
         decode_req = _make_request(
             "req-1-d",
@@ -434,18 +405,15 @@ class TestMultiConnectorDirectDecodeBypass:
         assert decode_mc.is_lookup_pending(decode_req) is False
 
         # Decode matches full remote prefill count (639 tokens after Mamba backoff)
-        # and splits into Mooncake [0..512) + NIXL [512..639) + SSM boundary.
+        # and splits into Mooncake [0..512) + NIXL [512..639) + SSM state.
         ext_tokens, is_async = decode_mc.get_num_new_matched_tokens(decode_req, 0)
         assert (ext_tokens, is_async) == (639, True)
-        decode_kv_mgr.reserve_external_boundary_blocks.assert_called_once_with(
-            "req-1-d", 576
-        )
         assert decode_mc.get_loaded_kv_cache_group_ids(decode_req) == (0, 1)
 
-        # Allocate 10 FA blocks + 2 SSM blocks (boundary=50, running=51).
+        # Allocate 10 FA blocks + the SSM running-state block.
         decode_blocks = _make_kv_blocks(
             fa_ids=[30, 31, 32, 33, 34, 35, 36, 37, 38, 39],
-            ssm_ids=[50, 51],
+            ssm_ids=[51],
             num_hashed_fa=0,
         )
         decode_mc.update_state_after_alloc(decode_req, decode_blocks, 639)
@@ -465,14 +433,14 @@ class TestMultiConnectorDirectDecodeBypass:
         assert load_spec.can_load is True
         assert load_spec.group_ids == (0,)
 
-        # Verify NixlPullConnectorScheduler staged ONLY suffix [38, 39] + SSM [50, 51].
+        # Verify NixlPullConnectorScheduler staged ONLY suffix [38, 39] + SSM [51].
         nixl_d = decode_mc.sub_connectors[decode_mc._nixl_connector_idx]
         assert isinstance(nixl_d, NixlPullConnector)
         assert nixl_d.connector_scheduler is not None
         _, local_ids, _, awaiting_kvs = nixl_d.connector_scheduler._reqs_need_recv[
             "req-1-d"
         ]
-        assert local_ids == ([38, 39], [50, 51])
+        assert local_ids == ([38, 39], [51])
         assert awaiting_kvs is True
 
         # Verify metadata carries extra_async_loads={req: 1} for worker join.

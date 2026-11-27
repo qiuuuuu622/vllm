@@ -9,8 +9,8 @@ Covers:
   - Independent `KVCacheManager` block pools for MLA pages and SSM state slots
   - Quantified tail-fragmentation and usable-capacity comparison on 83.05 GiB
     6000D at 200 concurrent sequences (`block_size=3584` vs decoupled `64`/`128`)
-  - NIXL hetero-TP decoupled geometry handshake, `ssm_boundary_state_xfer`
-    pinning, and bit-exact Pull/Push KV + KDA state transfer
+  - NIXL hetero-TP decoupled geometry handshake and bit-exact Pull/Push KV +
+    KDA state transfer
 """
 
 from __future__ import annotations
@@ -31,9 +31,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker as bw
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     NixlAgentMetadata,
     NixlConnectorMetadata,
-)
-from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_scheduler import (
-    NixlPullConnectorScheduler,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_worker import (
     NixlPullConnectorWorker,
@@ -377,7 +374,6 @@ def _build_decoupled_nixl_worker(
     conv_rows: int = 3,
     mla_head_size: int = 16,
     enable_prefix_caching: bool = True,
-    ssm_boundary_state_xfer: bool = True,
     worker_cls: type[bw.NixlBaseConnectorWorker] = NixlPullConnectorWorker,
     kv_role: str = "kv_consumer",
 ) -> tuple[bw.NixlBaseConnectorWorker, dict[str, torch.Tensor], MambaSpec]:
@@ -462,9 +458,6 @@ def _build_decoupled_nixl_worker(
     vllm_config.cache_config.decouple_ssm_kv_pages = True
     vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = False
     vllm_config.kv_transfer_config.kv_buffer_device = "cuda"
-    vllm_config.kv_transfer_config.kv_connector_extra_config[
-        "ssm_boundary_state_xfer"
-    ] = ssm_boundary_state_xfer
     vllm_config.parallel_config.tensor_parallel_size = tp_size
     vllm_config.parallel_config.pipeline_parallel_size = pp_size
 
@@ -1413,87 +1406,6 @@ def test_nixl_decoupled_handshake_rejects_mismatched_geometry(monkeypatch):
     bad_ssm_meta.ssm_sizes = (bad_ssm_meta.ssm_sizes[0], bad_ssm_meta.ssm_sizes[1] // 2)
     with pytest.raises(AssertionError, match="Decoupled SSM state size mismatch"):
         d_worker.add_remote_agent(bad_ssm_meta, remote_tp_rank=0, remote_tp_size=1)
-
-
-def test_nixl_boundary_state_pinning_uses_ssm_block_pool():
-    """`ssm_boundary_state_xfer` pins/releases boundary states on the decoupled
-    SSM BlockPool rather than the primary MLA BlockPool."""
-    block_size = 64
-    mla_spec = MLAAttentionSpec(
-        block_size=block_size, num_kv_heads=1, head_size=64, dtype=torch.bfloat16
-    )
-    kda_spec = MambaSpec(
-        block_size=block_size,
-        shapes=((3, 24), (4, 8, 8)),
-        dtypes=(torch.bfloat16, torch.float32),
-        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
-    )
-    kv_cfg = KVCacheConfig(
-        num_blocks=32,
-        ssm_num_blocks=6,
-        kv_cache_tensors=[],
-        kv_cache_groups=[
-            KVCacheGroup(
-                {"layer.0.mla": mla_spec},
-                FullAttentionManager.config(),
-                block_size,
-                ssm_state_pool=False,
-            ),
-            KVCacheGroup(
-                {"layer.1.kda": kda_spec},
-                MambaManager.config(enable_prefix_caching=True),
-                block_size,
-                ssm_state_pool=True,
-            ),
-        ],
-    )
-    vllm_cfg = create_vllm_config(block_size=block_size, kv_role="kv_producer")
-    assert vllm_cfg.kv_transfer_config is not None
-    vllm_cfg.cache_config.enable_prefix_caching = True
-    vllm_cfg.cache_config.decouple_ssm_kv_pages = True
-    vllm_cfg.scheduler_config.disable_hybrid_kv_cache_manager = False
-    vllm_cfg.kv_transfer_config.kv_connector_extra_config["ssm_boundary_state_xfer"] = (
-        True
-    )
-
-    kv_mgr = KVCacheManager(
-        kv_cache_config=kv_cfg,
-        max_model_len=1024,
-        scheduler_block_size=block_size,
-        hash_block_size=block_size,
-        enable_caching=True,
-    )
-    assert kv_mgr.ssm_block_pool is not None
-
-    scheduler = NixlPullConnectorScheduler(vllm_cfg, "prefill-0", kv_cfg)
-    scheduler.bind_kv_cache_manager(kv_mgr)
-    assert scheduler._ssm_boundary_transfer is True
-
-    # Pin block_id=3 from group 1 (decoupled SSM pool).
-    scheduler._boundary_pins["req-1"] = (128, {})
-    sched_out = SimpleNamespace(
-        kv_connector_block_state=SimpleNamespace(
-            boundary_state_offloads={"req-1": [(1, 3, 128)]}
-        )
-    )
-    mla_free_before = kv_mgr.block_pool.get_num_free_blocks()
-    ssm_free_before = kv_mgr.ssm_block_pool.get_num_free_blocks()
-
-    scheduler._pin_boundary_states(sched_out)
-    assert kv_mgr.block_pool.get_num_free_blocks() == mla_free_before
-    assert kv_mgr.ssm_block_pool.get_num_free_blocks() == ssm_free_before - 1
-    assert kv_mgr.ssm_block_pool.blocks[3].ref_cnt == 1
-    assert kv_mgr.block_pool.blocks[3].ref_cnt == 0
-
-    scheduler._release_boundary_pins("req-1")
-    assert kv_mgr.ssm_block_pool.get_num_free_blocks() == ssm_free_before
-    assert kv_mgr.ssm_block_pool.blocks[3].ref_cnt == 0
-
-
-# ---------------------------------------------------------------------------
-# 5. Regression Tests: Sparse Indexer Block Size, Warmup / Dummy Pool Bounds,
-#    CoW Isolation, Minimal Profiling SSM Sizing, and Extensible KV Cache
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
