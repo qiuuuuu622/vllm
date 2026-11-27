@@ -119,7 +119,7 @@ class NixlBaseConnectorScheduler:
         )
 
         # Set by `bind_kv_cache_manager`, see `_num_prefill_backoff_tokens`.
-        self._kv_cache_manager: KVCacheManager
+        self._kv_cache_manager: KVCacheManager | None = None
 
         logger.info("Initializing NIXL Scheduler %s", engine_id)
         if vllm_config.scheduler_config.disable_hybrid_kv_cache_manager:
@@ -213,7 +213,6 @@ class NixlBaseConnectorScheduler:
             # DCP matches block lists from the head, misaligning the extra slot.
             and parallel_config.decode_context_parallel_size == 1
         )
-        self._kv_cache_manager: KVCacheManager | None = None
         # P side: req -> (boundary tokens, pinned state block per align group).
         self._boundary_pins: dict[ReqId, tuple[int, dict[int, KVCacheBlock]]] = {}
 
@@ -457,9 +456,6 @@ class NixlBaseConnectorScheduler:
             self.vllm_config.num_reprefillable_tokens,
         )
 
-    def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
-        self._kv_cache_manager = kv_cache_manager
-
     def _num_prefill_backoff_tokens(self, num_prompt_tokens: int) -> int:
         """Trailing prompt tokens the prefiller skips and the decoder
         recomputes: `_prefill_backoff()`, widened for a prefix-cached Mamba
@@ -472,6 +468,7 @@ class NixlBaseConnectorScheduler:
             return 0
         # A prefill of n tokens checkpoints at or below n - 1; shift n so the
         # cut also clears a wider backoff window (multi-module MTP).
+        assert self._kv_cache_manager is not None
         checkpoint = self._kv_cache_manager.get_state_checkpoint_tokens(
             num_prompt_tokens - backoff + 1
         )

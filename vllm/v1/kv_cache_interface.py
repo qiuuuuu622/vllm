@@ -67,13 +67,13 @@ class KVQuantMode(IntEnum):
     OCTAVE_K3V4 = 12
     OCTAVE_K3V3 = 13
     OCTAVE_K3V3_COMPACT = 14
-    MXFP6_DS_MLA = 15  # opaque-bytes MXFP6 DS-MLA layout (FlashInfer SM120)
 
     # Backend self-manages kernel dispatch. Reads as quantized but matches no
     # generic kernel mode (is_per_token_head / is_nvfp4 / is_turboquant all
     # False). Registered handlers return this when they own kernel selection
     # rather than reusing an upstream kernel path. See KVCacheDTypeHandler.
     CUSTOM = 15
+    MXFP6_DS_MLA = 16  # opaque-bytes MXFP6 DS-MLA layout (FlashInfer SM120)
 
     @property
     def is_per_token_head(self) -> bool:

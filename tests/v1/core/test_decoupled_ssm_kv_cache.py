@@ -1471,8 +1471,9 @@ def test_platform_decoupled_block_size_respects_glm5_indexer(
     with (
         patch.object(Platform, "_find_non_ssm_backends", return_value=backends),
         patch(
-            "vllm.v1.attention.backends.mla.indexer.get_paged_mqa_page_sizes",
-            return_value=[64],
+            "vllm.v1.attention.backends.mla.indexer.current_platform."
+            "is_device_capability_family",
+            side_effect=lambda family: family == 120,
         ),
         patch(
             "vllm.model_executor.layers.mamba.abstract."
@@ -2292,8 +2293,9 @@ def test_platform_decoupled_block_size_syncs_mamba_model_config_auto_value():
         with (
             patch.object(Platform, "_find_non_ssm_backends", return_value=backends),
             patch(
-                "vllm.v1.attention.backends.mla.indexer.get_paged_mqa_page_sizes",
-                return_value=[64],
+                "vllm.v1.attention.backends.mla.indexer.current_platform."
+                "is_device_capability_family",
+                side_effect=lambda family: family == 120,
             ),
             patch(
                 "vllm.model_executor.layers.mamba.abstract."

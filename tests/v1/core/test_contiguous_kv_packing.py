@@ -682,9 +682,7 @@ class TestDensePacking:
         assert all(group.block_size == 64 for group in groups)
 
         available_memory = bytes_per_block * 32
-        kv_cache_config = get_kv_cache_config_from_groups(
-            config, groups, available_memory
-        )
+        kv_cache_config = get_kv_cache_config_from_groups(config, groups, num_blocks=32)
         assert kv_cache_config.num_blocks == 32
         assert resolve_kv_cache_block_sizes(kv_cache_config, config) == (64, 64)
         assert available_memory // padded_attention_bytes == 25

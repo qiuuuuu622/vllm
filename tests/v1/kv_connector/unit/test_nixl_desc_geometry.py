@@ -3694,9 +3694,9 @@ def test_pull_from_pp_stages_hybrid_mla_mamba_blhnc_with_single_layer_draft(
     # 1D flat Mamba view (conv + ssm) whose page size matches mla_spec.
     mamba_spec = MambaSpec(
         block_size=block_size,
-        shapes=((8, 4), (8, 4)),
+        shapes=((8, 4), (4, 1, 8)),
         dtypes=(torch.uint8, torch.uint8),
-        mamba_type=MambaAttentionBackendEnum.MAMBA1,
+        mamba_type=MambaAttentionBackendEnum.MAMBA2,
     )
     assert mla_spec.page_size_bytes == mamba_spec.page_size_bytes == 64
     page = mla_spec.page_size_bytes
@@ -3780,6 +3780,7 @@ def test_pull_from_pp_stages_hybrid_mla_mamba_blhnc_with_single_layer_draft(
         )
         config.cache_config.kv_cache_layout = KVCacheLayout.BLHNC.name
         config.scheduler_config.disable_hybrid_kv_cache_manager = False
+        assert config.kv_transfer_config is not None
         config.kv_transfer_config.kv_buffer_device = "cuda"
         if pp_stage:
             config.parallel_config.pipeline_parallel_size = pp_stage[1]
@@ -3866,67 +3867,25 @@ def test_pull_from_pp_stages_hybrid_mla_mamba_blhnc_with_single_layer_draft(
             actual_transfers.add((pp_rank, local_addr, remote_addr, local_len))
 
     expected_transfers = {
-        # Stage 0 MLA (blocks 1,2 <- 5,6) and Mamba conv+SSM (block 3 <- 7).
         (
-            0,
-            _page_addr(decode, "model.layers.1.attn", 1),
-            _page_addr(stages[0], "model.layers.1.attn", 5),
+            pp_rank,
+            _page_addr(decode, layer, local),
+            _page_addr(stages[pp_rank], layer, remote),
             page,
-        ),
-        (
-            0,
-            _page_addr(decode, "model.layers.1.attn", 2),
-            _page_addr(stages[0], "model.layers.1.attn", 6),
-            page,
-        ),
-        (
-            0,
-            decode.device_kv_caches["model.layers.0.mamba"].data_ptr() + 3 * page,
-            stages[0].device_kv_caches["model.layers.0.mamba"].data_ptr() + 7 * page,
-            32,
-        ),
-        (
-            0,
-            decode.device_kv_caches["model.layers.0.mamba"].data_ptr() + 3 * page + 32,
-            stages[0].device_kv_caches["model.layers.0.mamba"].data_ptr()
-            + 7 * page
-            + 32,
-            32,
-        ),
-        # Stage 1 MLA, Mamba conv+SSM, and 1-layer draft (block 4 <- 2).
-        (
-            1,
-            _page_addr(decode, "model.layers.3.attn", 1),
-            _page_addr(stages[1], "model.layers.3.attn", 5),
-            page,
-        ),
-        (
-            1,
-            _page_addr(decode, "model.layers.3.attn", 2),
-            _page_addr(stages[1], "model.layers.3.attn", 6),
-            page,
-        ),
-        (
-            1,
-            decode.device_kv_caches["model.layers.2.mamba"].data_ptr() + 3 * page,
-            stages[1].device_kv_caches["model.layers.2.mamba"].data_ptr() + 7 * page,
-            32,
-        ),
-        (
-            1,
-            decode.device_kv_caches["model.layers.2.mamba"].data_ptr() + 3 * page + 32,
-            stages[1].device_kv_caches["model.layers.2.mamba"].data_ptr()
-            + 7 * page
-            + 32,
-            32,
-        ),
-        (
-            1,
-            _page_addr(decode, "draft_model.layers.0.attn", 4),
-            _page_addr(stages[1], "draft_model.layers.0.attn", 2),
-            page,
-        ),
+        )
+        for pp_rank, layer, local, remote in (
+            (0, "model.layers.1.attn", 1, 5),
+            (0, "model.layers.1.attn", 2, 6),
+            (1, "model.layers.3.attn", 1, 5),
+            (1, "model.layers.3.attn", 2, 6),
+            (1, "draft_model.layers.0.attn", 4, 2),
+        )
     }
+    for pp_rank, layer in enumerate(("model.layers.0.mamba", "model.layers.2.mamba")):
+        local = decode.device_kv_caches[layer].data_ptr() + 3 * page
+        remote = stages[pp_rank].device_kv_caches[layer].data_ptr() + 7 * page
+        for offset, size in ((0, 16), (16, 8), (24, 8), (32, 32)):
+            expected_transfers.add((pp_rank, local + offset, remote + offset, size))
     assert actual_transfers == expected_transfers
 
     # Draft-only blocks (prefix hit on main MLA & Mamba): stage 0 lacks the
@@ -3970,20 +3929,20 @@ def test_pull_from_pp_stages_hybrid_mla_mamba_hetero_tp_blhnc(monkeypatch):
     mla_spec = MLAAttentionSpec(
         block_size=block_size, num_kv_heads=1, head_size=16, dtype=torch.uint8
     )
-    # P (TP=1): conv (8, 4)=32B + ssm (8, 4)=32B = 64B (fits in 64B MLA page).
-    # D (TP=2): conv (4, 4)=16B + ssm (4, 4)=16B = 32B, padded to 64B page.
+    # P (TP=1): conv (8, 4)=32B + ssm (4, 1, 8)=32B = 64B (fits in 64B MLA page).
+    # D (TP=2): conv (4, 4)=16B + ssm (2, 1, 8)=16B = 32B, padded to 64B page.
     p_mamba_spec = MambaSpec(
         block_size=block_size,
-        shapes=((8, 4), (8, 4)),
+        shapes=((8, 4), (4, 1, 8)),
         dtypes=(torch.uint8, torch.uint8),
-        mamba_type=MambaAttentionBackendEnum.MAMBA1,
+        mamba_type=MambaAttentionBackendEnum.MAMBA2,
     )
     d_mamba_spec = MambaSpec(
         block_size=block_size,
-        shapes=((4, 4), (4, 4)),
+        shapes=((4, 4), (2, 1, 8)),
         dtypes=(torch.uint8, torch.uint8),
         page_size_padded=mla_spec.page_size_bytes,
-        mamba_type=MambaAttentionBackendEnum.MAMBA1,
+        mamba_type=MambaAttentionBackendEnum.MAMBA2,
     )
     page = mla_spec.page_size_bytes
     assert p_mamba_spec.page_size_bytes == d_mamba_spec.page_size_bytes == page == 64
@@ -4073,6 +4032,7 @@ def test_pull_from_pp_stages_hybrid_mla_mamba_hetero_tp_blhnc(monkeypatch):
         )
         config.cache_config.kv_cache_layout = KVCacheLayout.BLHNC.name
         config.scheduler_config.disable_hybrid_kv_cache_manager = False
+        assert config.kv_transfer_config is not None
         config.kv_transfer_config.kv_buffer_device = "cuda"
         if pp_stage:
             config.parallel_config.pipeline_parallel_size = pp_stage[1]
@@ -4163,64 +4123,25 @@ def test_pull_from_pp_stages_hybrid_mla_mamba_hetero_tp_blhnc(monkeypatch):
                 ra, rl = nixl.dlists[rh][rd, :2].tolist()
                 assert ll == rl
                 actual.add((pp_rank, la, ra, ll))
-        # D rank 0 reads [0:16] of conv and [32:48] of ssm;
-        # D rank 1 reads [16:32] and [48:64].
-        conv_off = d_rank * 16
-        ssm_off = 32 + d_rank * 16
         expected = {
             (
-                0,
-                _page_addr(decode, "model.layers.1.attn", 1),
-                _page_addr(stages[0], "model.layers.1.attn", 4),
+                pp_rank,
+                _page_addr(decode, layer, local),
+                _page_addr(stages[pp_rank], layer, remote),
                 page,
-            ),
-            (
-                0,
-                decode.device_kv_caches["model.layers.0.mamba"].data_ptr() + 2 * page,
-                stages[0].device_kv_caches["model.layers.0.mamba"].data_ptr()
-                + 5 * page
-                + conv_off,
-                16,
-            ),
-            (
-                0,
-                decode.device_kv_caches["model.layers.0.mamba"].data_ptr()
-                + 2 * page
-                + 16,
-                stages[0].device_kv_caches["model.layers.0.mamba"].data_ptr()
-                + 5 * page
-                + ssm_off,
-                16,
-            ),
-            (
-                1,
-                _page_addr(decode, "model.layers.3.attn", 1),
-                _page_addr(stages[1], "model.layers.3.attn", 4),
-                page,
-            ),
-            (
-                1,
-                decode.device_kv_caches["model.layers.2.mamba"].data_ptr() + 2 * page,
-                stages[1].device_kv_caches["model.layers.2.mamba"].data_ptr()
-                + 5 * page
-                + conv_off,
-                16,
-            ),
-            (
-                1,
-                decode.device_kv_caches["model.layers.2.mamba"].data_ptr()
-                + 2 * page
-                + 16,
-                stages[1].device_kv_caches["model.layers.2.mamba"].data_ptr()
-                + 5 * page
-                + ssm_off,
-                16,
-            ),
-            (
-                1,
-                _page_addr(decode, "draft_model.layers.0.attn", 3),
-                _page_addr(stages[1], "draft_model.layers.0.attn", 6),
-                page,
-            ),
+            )
+            for pp_rank, layer, local, remote in (
+                (0, "model.layers.1.attn", 1, 4),
+                (1, "model.layers.3.attn", 1, 4),
+                (1, "draft_model.layers.0.attn", 3, 6),
+            )
         }
+        for pp_rank, layer in enumerate(
+            ("model.layers.0.mamba", "model.layers.2.mamba")
+        ):
+            local = decode.device_kv_caches[layer].data_ptr() + 2 * page
+            remote = stages[pp_rank].device_kv_caches[layer].data_ptr() + 5 * page
+            # Each rank takes its half of x, B, C and the recurrent state.
+            for dst, src, size in ((0, 0, 8), (8, 16, 4), (12, 24, 4), (16, 32, 16)):
+                expected.add((pp_rank, local + dst, remote + src + d_rank * size, size))
         assert actual == expected

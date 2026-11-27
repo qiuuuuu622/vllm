@@ -238,7 +238,7 @@ def test_layerwise_hybrid_without_prefix_caching_keeps_legacy_layout(hybrid_conf
             KVCacheGroup.from_layers({"attention": attn_layer}),
             KVCacheGroup.from_layers({"mamba": mamba_layer}),
         ],
-        8 * (attn_layer.spec.page_size_bytes + mamba_spec.page_size_bytes),
+        num_blocks=8,
     )
     pages = allocate_kv_cache(
         kv_config,
