@@ -12,9 +12,10 @@ as they arrive, numbers and literals once terminated), so the streamed text is
 always a prefix of the final serialisation.
 
 It stops emitting at the first input whose canonical form would not be a
-prefix of the final one: invalid JSON, a duplicate object key (`json.loads`
-keeps the last value at the first key's position), a non-finite number or a
-lone surrogate. `consumed` is then the raw offset the emitted text covers.
+prefix of the final one: invalid JSON, a non-finite number or a lone
+surrogate. Object keys stream as they arrive too; a repeated key (`json.loads`
+keeps the last value at the first key's position) stops the stream when it
+closes. `consumed` is then the raw offset the emitted text covers.
 """
 
 import json
@@ -98,7 +99,6 @@ class CanonicalJsonPrefix:
     def _emit_char(self, ch: str, out: list[str]) -> None:
         if self._key is not None:
             self._key.append(ch)
-            return
         out.append(_canonical_char(ch))
         self._mark()
 
@@ -156,10 +156,9 @@ class CanonicalJsonPrefix:
                 return self._fail()
             frame[2].add(key)
             frame[1] = "colon"
-            out.append(json.dumps(key, ensure_ascii=False))
         else:
-            out.append('"')
             self._value_done()
+        out.append('"')
         self._mark()
 
     # ── Structure ─────────────────────────────────────────────────────
@@ -232,6 +231,8 @@ class CanonicalJsonPrefix:
             if ch == '"':
                 self._string = True
                 self._key = []
+                out.append('"')
+                self._mark()
             elif ch == "}" and state == "first":
                 self._close(out)
             else:
