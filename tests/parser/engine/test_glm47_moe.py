@@ -287,6 +287,85 @@ class TestStreamedJsonArguments:
         assert streamed == result.tool_calls[0].function.arguments
 
 
+def _stream_text(parser, request, chunks: list[str], marker: str):
+    """Streamed content and arguments, and the content streamed once the
+    text holds `marker`."""
+    content, args, at_marker, text = [], [], None, ""
+    for i, chunk in enumerate(chunks):
+        delta = parser.parse_delta(chunk, [], request, finished=i == len(chunks) - 1)
+        if delta and delta.content:
+            content.append(delta.content)
+        for tool_call in (delta and delta.tool_calls) or []:
+            if tool_call.function and tool_call.function.arguments:
+                args.append(tool_call.function.arguments)
+        text += chunk
+        if at_marker is None and marker in text:
+            at_marker = "".join(content)
+    return "".join(content), "".join(args), at_marker or ""
+
+
+WRITE_CALL = (
+    f"{TOOL_CALL_START}Write\n"
+    "<arg_key>file_path</arg_key><arg_value>/b</arg_value>\n"
+    f"{TOOL_CALL_END}"
+)
+
+
+class TestRejectedToolCalls:
+    """A call naming no request tool streams back as content as soon as its
+    name segment cannot become a tool name, so a long malformed call holds
+    nothing back and the calls after it keep streaming."""
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            'Write\n{"file_path": "/a", "content": "long body"}',
+            "Wrote\n<arg_key>file_path</arg_key><arg_value>/a long body</arg_value>\n",
+            "Write ls -la /a && echo long body\n",
+        ],
+    )
+    def test_streams_as_content(self, mock_request, body):
+        mock_request.tools = [WRITE_TOOL]
+        rejected = f"{TOOL_CALL_START}{body}{TOOL_CALL_END}"
+        text = f"{THINK_END}{rejected}{WRITE_CALL}"
+
+        content, args, open_content = _stream_text(
+            Glm47MoeParser(make_mock_tokenizer(VOCAB)),
+            mock_request,
+            _pieces(text, 2),
+            "long body",
+        )
+        result = Glm47MoeParser(make_mock_tokenizer(VOCAB)).extract_tool_calls(
+            text, mock_request
+        )
+
+        assert content == result.content == rejected
+        assert open_content.startswith(rejected[: rejected.index("/a")])
+        assert [tc.function.name for tc in result.tool_calls] == ["Write"]
+        assert (
+            args == result.tool_calls[0].function.arguments == ('{"file_path": "/b"}')
+        )
+
+    def test_name_prefix_rejected_when_segment_closes(self, mock_request):
+        mock_request.tools = [WRITE_TOOL]
+        rejected = f"{TOOL_CALL_START}Wri\n<arg_key>a</arg_key>{TOOL_CALL_END}"
+        text = f"{THINK_END}{rejected}"
+
+        content, args, _ = _stream_text(
+            Glm47MoeParser(make_mock_tokenizer(VOCAB)),
+            mock_request,
+            _pieces(text, 3),
+            "\0",
+        )
+        result = Glm47MoeParser(make_mock_tokenizer(VOCAB)).extract_tool_calls(
+            text, mock_request
+        )
+
+        assert content == result.content == rejected
+        assert args == ""
+        assert not result.tools_called
+
+
 class TestStreamedToolArguments:
     @pytest.mark.parametrize(
         "tools, line_count",
