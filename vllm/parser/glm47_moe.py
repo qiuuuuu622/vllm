@@ -54,6 +54,8 @@ GLM_TURN_BOUNDARIES = frozenset(
 )
 
 _VALUE_START_RE = re.compile(r"\s*" + re.escape(ARG_VALUE_START))
+# Characters no parameter name contains.
+_NOT_A_KEY = re.compile(r"[\s<>\"'=\\{}\[\]`]")
 
 
 def _find_arg(text: str, pos: int) -> tuple[int, int, int] | None:
@@ -174,6 +176,62 @@ def _glm47_arg_value_extender(
         return json.dumps(delta, ensure_ascii=False)[1:-1]
 
     return extend
+
+
+class _CallBody:
+    """Scans call arguments against `(<arg_key>K</arg_key><arg_value>V</arg_value>)*`.
+
+    Whitespace may separate the tags. The arguments leave the grammar at text
+    outside a pair, a key not followed by `<arg_value>`, a key that is no
+    parameter name (inner whitespace, quotes, brackets, `<`, `=`, or longer
+    than `MAX_KEY`), or a repeated key; the offset is then the end of the last
+    closed pair. Each call resumes where the previous one ended.
+    """
+
+    MAX_KEY = 64
+    __slots__ = ("pos", "end", "state", "keys", "key")
+
+    def __init__(self) -> None:
+        self.pos = 0  # scanned up to here
+        self.end = 0  # end of the last closed pair
+        self.state = "between"
+        self.keys: set[str] = set()
+        self.key = ""
+
+    def __call__(self, text: str) -> int | None:
+        while True:
+            if self.state in ("between", "after_key"):
+                i = self.pos
+                while i < len(text) and text[i].isspace():
+                    i += 1
+                self.pos = i
+                if i == len(text):
+                    return None
+                tag = ARG_KEY_START if self.state == "between" else ARG_VALUE_START
+                if not text.startswith(tag, i):
+                    return self.end
+                self.pos = i + len(tag)
+                self.state = "key" if self.state == "between" else "value"
+            elif self.state == "key":
+                close = text.find(ARG_KEY_END, self.pos)
+                key = text[self.pos : len(text) if close < 0 else close]
+                if _NOT_A_KEY.search(key.strip()) or len(key) > self.MAX_KEY:
+                    return self.end
+                if close < 0:
+                    return None
+                if key.strip() in self.keys:
+                    return self.end
+                self.key = key.strip()
+                self.pos = close + len(ARG_KEY_END)
+                self.state = "after_key"
+            else:
+                close = text.find(ARG_VALUE_END, self.pos)
+                if close < 0:
+                    self.pos = max(self.pos, len(text) - len(ARG_VALUE_END) + 1)
+                    return None
+                self.keys.add(self.key)
+                self.end = self.pos = close + len(ARG_VALUE_END)
+                self.state = "between"
 
 
 def _glm53_always_thinks(tokenizer: TokenizerLike) -> bool:
@@ -297,6 +355,7 @@ def glm47_moe_config(thinking: bool = True) -> ParserEngineConfig:
         tool_args_json=False,
         validate_tool_names=True,
         rejected_tool_calls_as_content=True,
+        arg_grammar=_CallBody,
     )
 
 

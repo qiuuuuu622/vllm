@@ -26,6 +26,7 @@ from vllm.parser.abstract_parser import Parser, StreamState
 from vllm.parser.engine.events import EventType, SemanticEvent
 from vllm.parser.engine.json_prefix import CanonicalJsonPrefix
 from vllm.parser.engine.parser_engine_config import (
+    ArgGrammar,
     ArgValueExtender,
     ParserEngineConfig,
     ParserState,
@@ -38,6 +39,7 @@ from vllm.tool_parsers.utils import (
     find_tool_name,
     find_tool_properties,
     iter_tool_names,
+    may_coerce_to_schema_type,
 )
 from vllm.v1.token_buffer import rfind_tokens
 
@@ -50,6 +52,9 @@ if TYPE_CHECKING:
     from vllm.tool_parsers.abstract_tool_parser import Tool
 
 logger = init_logger(__name__)
+
+# Types whose raw text keeps its string form when coercion fails.
+_SCALAR_TYPES = frozenset(("string", "integer", "number", "boolean", "null"))
 
 
 class ReasoningEnd(NamedTuple):
@@ -69,7 +74,16 @@ class JsonArgStream:
     value extender, used only to detect the delta that closes the value.
     """
 
-    __slots__ = ("key", "base", "closes", "pending", "canonical", "scalar")
+    __slots__ = (
+        "key",
+        "base",
+        "closes",
+        "pending",
+        "canonical",
+        "scalar",
+        "body",
+        "raw_sent",
+    )
 
     def __init__(self, key: str, base: int, closes: ArgValueExtender, raw: str) -> None:
         self.key = key
@@ -80,22 +94,39 @@ class JsonArgStream:
         self.canonical: CanonicalJsonPrefix | None = None
         # A string or scalar raw value: its serialisation changes on coercion.
         self.scalar = False
+        # Raw value text fed to the canonicaliser, and how much of it has
+        # streamed verbatim after it stopped.
+        self.body = ""
+        self.raw_sent = 0
 
     def extend(self, raw: str) -> str:
         """Feed raw value text; return the newly streamable JSON."""
-        if self.canonical is not None:
-            return self.canonical.feed(raw)
-        if self.scalar:
-            return ""
-        self.pending += raw
-        body = self.pending.lstrip()
-        if not body:
-            return ""
-        if body[0] not in "[{":
-            self.scalar = True
-            return ""
-        self.canonical = CanonicalJsonPrefix()
-        return self.canonical.feed(body)
+        if self.canonical is None:
+            if self.scalar:
+                return ""
+            self.pending += raw
+            raw = self.pending.lstrip()
+            if not raw:
+                return ""
+            if raw[0] not in "[{":
+                self.scalar = True
+                return ""
+            self.canonical = CanonicalJsonPrefix()
+        self.body += raw
+        text = self.canonical.feed(raw)
+        if self.canonical.ok:
+            return text
+        # A value that is not canonical JSON completes from its raw text
+        # (`ParserEngine._finish_json_arg`), so that text streams as it comes.
+        start = self.raw_end
+        self.raw_sent = len(self.body)
+        return text + self.body[start:]
+
+    @property
+    def raw_end(self) -> int:
+        """Raw offset of the value text already streamed."""
+        consumed = self.canonical.consumed if self.canonical is not None else 0
+        return max(consumed, self.raw_sent)
 
 
 class ToolCallSlot:
@@ -118,6 +149,11 @@ class ToolCallSlot:
         "_json_name",
         "open_text",
         "as_content",
+        "grammar",
+        "ended",
+        "properties",
+        "text_keys",
+        "open_scalar",
     )
 
     def __init__(self) -> None:
@@ -142,6 +178,16 @@ class ToolCallSlot:
         # content.
         self.open_text = ""
         self.as_content = False
+        # Scanner of the call grammar; once the arguments leave it the call
+        # has ended and the rest of its block is content.
+        self.grammar: ArgGrammar | None = None
+        self.ended = False
+        self.properties: dict | None = None
+        # Keys outside the schema string keys whose open value serialises as
+        # a string: unknown keys, and scalars that can no longer coerce.
+        self.text_keys: set[str] = set()
+        # Open scalar value held until it closes: (key, types, raw text).
+        self.open_scalar: tuple[str, list[str], str] | None = None
 
     @property
     def args(self) -> str:
@@ -151,6 +197,10 @@ class ToolCallSlot:
 
     def append_args(self, value: str) -> None:
         self._args_parts.append(value)
+        self._args_joined = None
+
+    def truncate_args(self, end: int) -> None:
+        self._args_parts = [self.args[:end]]
         self._args_joined = None
 
     def search_name(self, pattern: re.Pattern[str]) -> str | None:
@@ -1123,8 +1173,11 @@ class ParserEngine(Parser):
         slot.name = name
         slot.name_sent = True
         properties = find_tool_properties(self._tools, name)
+        slot.properties = properties
         slot.string_keys = self._streamable_string_keys(properties)
         slot.json_keys = self._streamable_json_keys(properties)
+        if self.parser_engine_config.arg_grammar is not None:
+            slot.grammar = self.parser_engine_config.arg_grammar()
         self._ensure_tool_id(slot, name)
         deltas.append(
             DeltaToolCall(
@@ -1142,7 +1195,7 @@ class ParserEngine(Parser):
     ) -> str | None:
         idx = event.tool_index
         slot = self._tool_slots[idx]
-        if slot.as_content:
+        if slot.as_content or slot.ended:
             return event.value
         if event.value:
             slot.append_args(event.value)
@@ -1157,6 +1210,8 @@ class ParserEngine(Parser):
                 # Name not yet known — try to extract from accumulated args
                 name = self._try_extract_name(idx)
                 self._emit_name_delta(idx, deltas, name)
+        elif slot.grammar is not None and (cut := slot.grammar(slot.args)) is not None:
+            return self._end_call(idx, slot, cut, deltas)
         elif event.value and self._emit_arg_deltas:
             # Name already sent — emit arg delta
             arg_delta = self._compute_arg_delta(idx, event.value)
@@ -1169,6 +1224,23 @@ class ParserEngine(Parser):
                 )
         return None
 
+    def _end_call(
+        self, idx: int, slot: ToolCallSlot, cut: int, deltas: list[DeltaToolCall]
+    ) -> str:
+        """End a call whose arguments left the grammar at `cut`; return the
+        rest of its raw text, which streams as content."""
+        rest = slot.args[cut:]
+        slot.truncate_args(cut)
+        slot.ended = True
+        remaining = self._flush_arg_converter(idx) if self._emit_arg_deltas else None
+        if remaining:
+            deltas.append(
+                DeltaToolCall(
+                    index=idx, function=DeltaFunctionCall(arguments=remaining)
+                )
+            )
+        return rest
+
     def _handle_tool_end(
         self,
         event: SemanticEvent,
@@ -1178,7 +1250,7 @@ class ParserEngine(Parser):
         if idx >= len(self._tool_slots):
             return None
         slot = self._tool_slots[idx]
-        if slot.as_content:
+        if slot.as_content or slot.ended:
             return event.value
 
         remaining = self._flush_arg_converter(idx) if self._emit_arg_deltas else None
@@ -1280,7 +1352,7 @@ class ParserEngine(Parser):
             slot.extend_open_value = None
         elif slot.extend_open_value is not None:
             diff = slot.extend_open_value(raw_delta)
-            if diff is not None:
+            if diff is not None and not self._scalar_turns_text(slot, raw_delta):
                 if not diff or not slot.open_value_streams:
                     return None
                 slot.append_streamed(diff)
@@ -1304,7 +1376,9 @@ class ParserEngine(Parser):
             current_json = self._fix_arg_types(current_json, slot.name)
 
         prev = slot.streamed_json
-        safe_json, value_streams = self._safe_arg_prefix(current_json, slot.string_keys)
+        safe_json, value_streams = self._safe_arg_prefix(
+            current_json, self._text_keys(slot)
+        )
 
         if not safe_json:
             self._hold_open_value(slot)
@@ -1322,11 +1396,73 @@ class ParserEngine(Parser):
             # Deltas that only extend the open value skip the conversion above.
             slot.extend_open_value = self._arg_value_extender(slot.args)
             slot.open_value_streams = value_streams
+            slot.open_scalar = None
             if not value_streams and slot.json_keys:
                 text = self._open_json_arg(slot, raw_json)
                 if text:
                     slot.append_streamed(text)
+            if (
+                not value_streams
+                and slot.json_arg is None
+                and slot.extend_open_value is not None
+                and self._open_value_is_text(slot, raw_json)
+            ):
+                safe_json, value_streams = self._safe_arg_prefix(
+                    current_json, self._text_keys(slot)
+                )
+                if safe_json.startswith(slot.streamed_json):
+                    slot.streamed_json = safe_json
+                    slot.open_value_streams = value_streams
         return slot.streamed_json[len(prev) :] or None
+
+    @staticmethod
+    def _text_keys(slot: ToolCallSlot) -> set[str] | None:
+        if slot.string_keys is None or not slot.text_keys:
+            return slot.string_keys
+        return slot.string_keys | slot.text_keys
+
+    def _open_value_is_text(self, slot: ToolCallSlot, raw_json: str) -> bool:
+        """Whether the open value keeps its raw text through type correction:
+        its key is outside the schema, or a scalar that can no longer coerce.
+        Otherwise a scalar is tracked so its deltas can decide it later."""
+        if not slot.properties:
+            return False
+        try:
+            raw_args = json.loads(raw_json)
+        except (json.JSONDecodeError, ValueError):
+            return False
+        if not isinstance(raw_args, dict) or not raw_args:
+            return False
+        key, raw = next(reversed(raw_args.items()))
+        if not isinstance(raw, str):
+            return False
+        schema = slot.properties.get(key)
+        if not isinstance(schema, dict):
+            slot.text_keys.add(key)
+            return True
+        types = extract_types_from_schema(schema)
+        if not set(types) <= _SCALAR_TYPES:
+            return False
+        if may_coerce_to_schema_type(raw, types):
+            slot.open_scalar = (key, types, raw)
+            return False
+        slot.text_keys.add(key)
+        return True
+
+    @staticmethod
+    def _scalar_turns_text(slot: ToolCallSlot, raw_delta: str) -> bool:
+        """Extend a held scalar; once it can no longer coerce, its key streams
+        as text and the caller converts again."""
+        if slot.open_scalar is None or slot.open_value_streams:
+            return False
+        key, types, raw = slot.open_scalar
+        raw += raw_delta
+        if may_coerce_to_schema_type(raw, types):
+            slot.open_scalar = (key, types, raw)
+            return False
+        slot.open_scalar = None
+        slot.text_keys.add(key)
+        return True
 
     def _open_json_arg(self, slot: ToolCallSlot, raw_json: str) -> str:
         """Start streaming an open array/object argument; return its JSON.
@@ -1396,7 +1532,7 @@ class ParserEngine(Parser):
         raw = raw_args.get(json_arg.key) if isinstance(raw_args, dict) else None
         if not isinstance(raw, str):
             return None
-        diff = raw.lstrip()[json_arg.canonical.consumed :] + final_json[end:]
+        diff = raw.lstrip()[json_arg.raw_end :] + final_json[end:]
         slot.streamed_json = prev + diff
         return diff or None
 

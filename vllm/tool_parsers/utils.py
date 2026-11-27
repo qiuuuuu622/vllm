@@ -12,6 +12,7 @@ from json import JSONDecodeError, JSONDecoder
 from typing import Any, TypeAlias
 
 import partial_json_parser
+import regex as re
 from openai.types.responses import (
     CustomTool,
     FunctionTool,
@@ -1148,6 +1149,50 @@ _TYPE_ALIASES: dict[str, str] = {
 }
 
 
+def _normalized_types(schema_type: str | list[str]) -> set[str]:
+    if isinstance(schema_type, str):
+        schema_type = [schema_type]
+    return {
+        _TYPE_ALIASES.get(key, key) for t in schema_type for key in [t.strip().lower()]
+    }
+
+
+_DIGITS = r"(?:\d(?:_?\d)*_?)?"
+# Every prefix of a string `int()` / a finite `float()` accepts matches these.
+_INT_PREFIX = re.compile(rf"\s*[+-]?{_DIGITS}\s*")
+_NUMBER_PREFIX = re.compile(
+    rf"\s*[+-]?{_DIGITS}(?:\.{_DIGITS})?(?:[eE][+-]?{_DIGITS})?\s*"
+)
+_BOOLEAN_WORDS = ("true", "false", "1", "0")
+
+
+def may_coerce_to_schema_type(prefix: str, schema_type: str | list[str]) -> bool:
+    """Whether a raw value starting with *prefix* may coerce to a non-string
+    type of *schema_type* in `coerce_to_schema_type`.
+
+    `False` means every completion of the value stays the original string.
+    """
+    for candidate in _normalized_types(schema_type):
+        if candidate == "null" and "null".startswith(prefix.lower()):
+            return True
+        if candidate == "integer" and _INT_PREFIX.fullmatch(prefix):
+            return True
+        if candidate == "number" and _NUMBER_PREFIX.fullmatch(prefix):
+            return True
+        if candidate == "boolean":
+            word = prefix.lower().lstrip()
+            core = word.rstrip()
+            if (
+                core in _BOOLEAN_WORDS
+                if core != word
+                else any(w.startswith(core) for w in _BOOLEAN_WORDS)
+            ):
+                return True
+        if candidate in ("object", "array"):
+            return True
+    return False
+
+
 def coerce_to_schema_type(value: str, schema_type: str | list[str]) -> Any:
     """Best-effort coercion of a raw string value to a JSON Schema type.
 
@@ -1161,12 +1206,7 @@ def coerce_to_schema_type(value: str, schema_type: str | list[str]) -> Any:
             (e.g. `"string"` or `["string", "null"]`).
 
     """
-    if isinstance(schema_type, str):
-        schema_type = [schema_type]
-
-    normalized_types = {
-        _TYPE_ALIASES.get(key, key) for t in schema_type for key in [t.strip().lower()]
-    }
+    normalized_types = _normalized_types(schema_type)
 
     # Priority: null > integer > number > boolean > object > array > string
     type_priority = [
