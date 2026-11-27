@@ -462,6 +462,19 @@ def has_flashinfer_rdma_moe_alltoall() -> bool:
 
 
 @functools.cache
+def has_flashinfer_moe_ep_nccl() -> bool:
+    """Return whether FlashInfer `moe_ep` can run the NCCL-EP transport."""
+    if not has_flashinfer():
+        return False
+    mod = _get_submodule("flashinfer.moe_ep")
+    return (
+        mod is not None
+        and all(hasattr(mod, name) for name in ("create_fleet", "HandleParams"))
+        and importlib.util.find_spec("nccl.ep") is not None
+    )
+
+
+@functools.cache
 def has_flashinfer_sm120_dsa_indexer() -> bool:
     """Return whether FlashInfer exposes the SM120 fused DSA indexer backend."""
     if not (
@@ -1592,6 +1605,7 @@ __all__ = [
     "has_flashinfer_comm",
     "has_flashinfer_nvlink_two_sided",
     "has_flashinfer_nvlink_one_sided",
+    "has_flashinfer_moe_ep_nccl",
     "has_flashinfer_rdma_moe_alltoall",
     "has_flashinfer_sm120_dsa_indexer",
     "has_flashinfer_sparse_mla_glm_packed_sm120",
