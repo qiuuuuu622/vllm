@@ -1569,7 +1569,7 @@ def test_index_group_convert_during_piecewise_capture():
         capture.replay()
         capture_stream.synchronize()
 
-    result = group.conversion_buffers()[0][:num_tokens]
+    result = group.physical_topk_indices[:num_tokens]
     torch.testing.assert_close(result, expected, rtol=0, atol=0)
 
 
@@ -2713,8 +2713,8 @@ def test_sparse_mla_index_groups_own_distinct_physical_buffers():
 
     assert follower is first
     assert second is not first
-    assert first.conversion_buffers()[0][:2].shape == (2, 128)
-    assert second.conversion_buffers()[0][:2].shape == (2, 128)
+    assert first.physical_topk_indices[:2].shape == (2, 128)
+    assert second.physical_topk_indices[:2].shape == (2, 128)
     assert first.physical_topk_indices.data_ptr() != (
         second.physical_topk_indices.data_ptr()
     )
@@ -2727,19 +2727,16 @@ def test_sparse_mla_index_group_converts_each_microbatch_into_its_own_rows(
     later microbatch's conversion must not overwrite the rows an earlier
     microbatch's attention still reads."""
     device = torch.device(DEVICE_TYPE)
-    monkeypatch.setattr(
-        index_group_module,
-        "get_current_vllm_config_or_none",
-        lambda: SimpleNamespace(parallel_config=SimpleNamespace(num_ubatches=2)),
-    )
     logical = torch.full((2, 128), -1, dtype=torch.int32, device=device)
     logical[:, :2] = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32, device=device)
-    group, leader_index = SparseMLAIndexGroupBuilder(logical).register_layer(True)
+    builder = SparseMLAIndexGroupBuilder(logical, max_decode_rows=4)
+    group, leader_index = builder.register_layer(True)
 
     results = []
+    # Microbatch u's two tokens sit at rows [2u, 2u + 2) of the step.
     for ubatch in (0, 1):
         monkeypatch.setattr(
-            index_group_module, "dbo_current_ubatch_id", lambda u=ubatch: u
+            index_group_module, "dbo_token_rows", lambda t, u=ubatch: t[2 * u :]
         )
         metadata = SimpleNamespace(
             block_table=torch.tensor([[2 + ubatch]], dtype=torch.int32, device=device),
@@ -3149,7 +3146,7 @@ def test_hisparse_resolver_reads_current_request_ids():
     index_group = object.__new__(HiSparseMLAIndexGroup)
     index_group.caches = [cache]
     index_group.physical_topk_indices = torch.empty(
-        (1, 4 * num_reqs + 1, top_k), dtype=torch.int32, device=device
+        (4 * num_reqs + 1, top_k), dtype=torch.int32, device=device
     )
 
     # Four rows per request, then one per request plus a CUDA-graph padding
@@ -4674,7 +4671,7 @@ def test_hisparse_fp8_decode_resolves_rows_once_then_runs_batched_attention():
     index_group = object.__new__(HiSparseMLAIndexGroup)
     index_group.caches = [cache]
     index_group.physical_topk_indices = torch.empty(
-        (1, num_tokens + 1, 4), dtype=torch.int32, device=device
+        (num_tokens + 1, 4), dtype=torch.int32, device=device
     )
     impl = SimpleNamespace(
         kv_lora_rank=1,
@@ -5078,8 +5075,8 @@ def test_hisparse_resident_prefill_reads_residency_by_state_row(
     cache.block_table = residency[1]
     group = HiSparseMLAIndexGroup(
         logical_topk_indices=topk,
-        physical_topk_indices=torch.empty_like(topk)[None],
-        valid_topk_counts=torch.empty(1, 3, dtype=torch.int32, device=DEVICE_TYPE),
+        physical_topk_indices=torch.empty_like(topk),
+        valid_topk_counts=torch.empty(3, dtype=torch.int32, device=DEVICE_TYPE),
         side_stream=torch.Stream(),
         logical_topk_ready=torch.Event(),
         physical_topk_ready=torch.Event(),
