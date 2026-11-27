@@ -159,7 +159,9 @@ class FlashInferEPLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         return self.max_tokens_per_rank
 
     def topk_indices_dtype(self) -> torch.dtype | None:
-        return torch.int64
+        # The router and EPLB map int32 ids in one kernel; copying them into
+        # the handle's int64 buffer converts them.
+        return torch.int32
 
     def supports_async(self) -> bool:
         return False
