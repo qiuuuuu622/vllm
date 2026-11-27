@@ -7,8 +7,7 @@ When enabled (`mooncake_direct_decode_load: true` in MultiConnector's
 bypass the Prefill -> Decode NIXL transfer:
 - Prefill attaches the aligned Mooncake-covered prefix length to
   `kv_transfer_params` and trims those leading full-attention blocks from its
-  NIXL transfer set while preserving delta suffix blocks and SSM/SWA state
-  (including `ssm_boundary_state_xfer` blocks).
+  NIXL transfer set while preserving delta suffix blocks and SSM/SWA state.
 - Decode splits the load: MooncakeStoreConnector reads the full-attention
   prefix directly from Mooncake DRAM while NixlConnector transfers only the
   newly computed delta suffix and boundary states.

@@ -1247,11 +1247,6 @@ class NixlBaseConnectorWorker:
         self._physical_blocks_per_logical_kv_block = 1
         self._sync_block_size_with_kernel()
         self._has_decoupled_ssm_pool = kv_cache_config.has_decoupled_ssm_pool
-        self._ssm_boundary_state_xfer = bool(
-            vllm_config.kv_transfer_config.get_from_extra_config(
-                "ssm_boundary_state_xfer", False
-            )
-        )
         self._ssm_num_blocks: int = (
             kv_cache_config.ssm_num_blocks
             if self._has_decoupled_ssm_pool
@@ -3287,11 +3282,7 @@ class NixlBaseConnectorWorker:
             and remote_physical_per_logical
             != self._physical_blocks_per_logical_kv_block
             and self.vllm_config.cache_config.enable_prefix_caching
-            and not (
-                self._has_decoupled_ssm_pool
-                and remote_decoupled_ssm
-                and self._ssm_boundary_state_xfer
-            )
+            and not (self._has_decoupled_ssm_pool and remote_decoupled_ssm)
         ):
             raise RuntimeError(
                 "Prefix caching with heterogeneous physical_blocks_per_logical "
@@ -3416,7 +3407,7 @@ class NixlBaseConnectorWorker:
                 # (e.g. 64/128 tokens) and only require matching MLA page
                 # lengths up to block_size_ratio, independent of each side's
                 # TP-dependent SSM state row stride (transferred via the
-                # dedicated SSM descriptor channel / ssm_boundary_state_xfer).
+                # dedicated SSM descriptor channel).
                 attn_local_lens: list[int] = []
                 attn_expected_lens: list[int] = []
                 attn_region_names: list[str] = []

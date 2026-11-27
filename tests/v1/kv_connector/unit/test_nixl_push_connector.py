@@ -548,13 +548,10 @@ class TestChunkedPushScheduler:
         sched, request, output = self._scheduler_with_request(
             KVCacheConfig(num_blocks=64, kv_cache_tensors=[], kv_cache_groups=groups),
             block_ids=block_ids,
-            extra_config={"ssm_boundary_state_xfer": True},
             num_tokens=41,
             run_on_new_request=True,
         )
         assert sched._chunked_push is True
-        # Push mode keeps ssm_boundary_state_xfer inactive (pull-only).
-        assert sched._ssm_boundary_transfer is False
         assert request.num_prompt_tokens == 40
 
         # Chunk 1 (tokens 0..16): MLA + Indexer block 0 only; Tail & KDA empty.
