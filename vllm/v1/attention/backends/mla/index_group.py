@@ -9,7 +9,7 @@ from typing import Any
 import torch
 
 from vllm import _custom_ops as ops
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, get_current_vllm_config_or_none
 from vllm.forward_context import in_piecewise_cudagraph
 from vllm.utils.torch_utils import current_stream
 from vllm.v1.attention.backend import max_decode_query_len
@@ -21,6 +21,7 @@ from vllm.v1.hisparse.runtime import (
     HiSparsePrefillStagingPlan,
     create_hisparse_cache_handle,
 )
+from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 
 @dataclass
@@ -28,6 +29,8 @@ class SparseMLAIndexGroup:
     """Layers that consume one sparse-indexer result."""
 
     logical_topk_indices: torch.Tensor
+    # `[num_ubatches, rows, topk]` and `[num_ubatches, rows]`: one slot per
+    # microbatch, see `conversion_buffers`.
     physical_topk_indices: torch.Tensor
     valid_topk_counts: torch.Tensor
     side_stream: torch.Stream
@@ -38,6 +41,15 @@ class SparseMLAIndexGroup:
 
     def _current_stream(self) -> Any:
         return current_stream()
+
+    def conversion_buffers(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """The calling microbatch's physical top-k and valid-count rows.
+
+        The side stream converts one microbatch's indices while the other
+        microbatch's attention may still read its own on the compute stream.
+        """
+        ubatch = dbo_current_ubatch_id()
+        return self.physical_topk_indices[ubatch], self.valid_topk_counts[ubatch]
 
     def register_layer(
         self,
@@ -118,7 +130,7 @@ class SparseMLAIndexGroup:
         idx_mapping: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         num_tokens = logical_topk_indices.shape[0]
-        if num_tokens > self.physical_topk_indices.shape[0]:
+        if num_tokens > self.physical_topk_indices.shape[1]:
             return triton_convert_req_index_to_global_index(
                 req_id_per_token,
                 block_table,
@@ -130,8 +142,9 @@ class SparseMLAIndexGroup:
                 idx_mapping=idx_mapping,
             )
 
-        physical_topk_indices = self.physical_topk_indices[:num_tokens]
-        valid_topk_counts = self.valid_topk_counts[:num_tokens]
+        physical_rows, count_rows = self.conversion_buffers()
+        physical_topk_indices = physical_rows[:num_tokens]
+        valid_topk_counts = count_rows[:num_tokens]
         compute_stream = self._current_stream()
         if layer_index == 0:
             if self.has_indexer and not in_piecewise_cudagraph():
@@ -334,6 +347,10 @@ class SparseMLAIndexGroupBuilder:
             if max_decode_rows is None
             else max_decode_rows
         )
+        vllm_config = get_current_vllm_config_or_none()
+        self.num_ubatches = (
+            max(vllm_config.parallel_config.num_ubatches, 1) if vllm_config else 1
+        )
         self.current_group: SparseMLAIndexGroup | None = None
 
     def register_layer(
@@ -351,9 +368,9 @@ class SparseMLAIndexGroupBuilder:
                 and vllm_config.attention_config.hisparse_config is not None
                 else SparseMLAIndexGroup
             )
-            workspace_rows = self.max_decode_rows
+            slots = (self.num_ubatches, self.max_decode_rows + 1)
             physical_topk_indices = torch.empty(
-                (workspace_rows + 1, self.logical_topk_indices.shape[1]),
+                (*slots, self.logical_topk_indices.shape[1]),
                 dtype=self.logical_topk_indices.dtype,
                 device=self.logical_topk_indices.device,
             )
@@ -361,7 +378,7 @@ class SparseMLAIndexGroupBuilder:
                 logical_topk_indices=self.logical_topk_indices,
                 physical_topk_indices=physical_topk_indices,
                 valid_topk_counts=torch.empty(
-                    workspace_rows + 1,
+                    slots,
                     dtype=torch.int32,
                     device=self.logical_topk_indices.device,
                 ),

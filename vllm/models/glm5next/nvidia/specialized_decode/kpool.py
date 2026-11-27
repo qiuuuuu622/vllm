@@ -639,14 +639,15 @@ class FusedRemap:
         if (
             layer_index != 0
             or not return_valid_counts
-            or rows > group.physical_topk_indices.shape[0]
+            or rows > group.physical_topk_indices.shape[1]
         ):
             self.stage.materialize(pending, logical)
             return self.stock(
                 layer_index, logical, req_ids, block_table, block_size, **kwargs
             )
-        out = group.physical_topk_indices[:rows]
-        counts = group.valid_topk_counts[:rows]
+        out_rows, count_rows = group.conversion_buffers()
+        out = out_rows[:rows]
+        counts = count_rows[:rows]
         compute_stream = current_stream()
         if not in_piecewise_cudagraph():
             group.side_stream.wait_event(group.logical_topk_ready)
