@@ -3558,8 +3558,21 @@ class Scheduler(SchedulerInterface):
         delay_free_blocks |= connector_delay_free_blocks
         if not delay_free_blocks:
             self._free_blocks(request)
+        elif connector_delay_free_blocks:
+            self._free_speculative_blocks(request)
 
         return kv_xfer_params, ec_xfer_params
+
+    def _free_speculative_blocks(self, request: Request) -> None:
+        """Free a request's speculative scratch blocks while a connector holds
+        its other blocks: a transfer reads the running states, not those."""
+        blocks = self.kv_cache_manager.release_speculative_blocks(request.request_id)
+        if not blocks:
+            return
+        if self._request_blocks_can_be_freed(request):
+            self.kv_cache_manager.block_pool.free_blocks(blocks)
+        else:
+            self.deferred_frees.append((self.sched_step_seq, blocks))
 
     def _free_blocks(self, request: Request):
         assert request.is_finished()

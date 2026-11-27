@@ -759,6 +759,31 @@ def test_decoupled_kv_cache_configs_pp_convergence():
     assert sched_cfg.ssm_num_blocks == configs[0].ssm_num_blocks
 
 
+def _make_req(req_id: str, seed: int, n_tokens: int, block_size: int) -> Request:
+    req = MagicMock(spec=Request)
+    req.request_id = req_id
+    req.num_tokens = n_tokens
+    req.num_prompt_tokens = n_tokens
+    req.num_computed_tokens = 0
+    req.num_in_flight_tokens = 0
+    req.status = MagicMock()
+    req.prefix_cache_hit_limit = None
+    req.shared_prefix_boundary = 0
+    req.mm_features = []
+    req.lora_request = None
+    req.cache_salt = None
+    req.prompt_embeds = None
+    req.all_token_ids = list(range(seed, seed + n_tokens))
+    req._all_token_ids = req.all_token_ids
+    req.block_hashes = [
+        BlockHash(f"{seed}-{i}".encode()) for i in range(n_tokens // block_size)
+    ]
+    req.get_max_cache_hit_length = lambda limit=None: (
+        n_tokens - 1 if limit is None else min(limit, n_tokens - 1)
+    )
+    return req
+
+
 def test_decoupled_kv_cache_manager_separate_pools_and_admission():
     """KVCacheManager enforces independent capacity on MLA and SSM block pools."""
     block_size = 64
@@ -811,32 +836,8 @@ def test_decoupled_kv_cache_manager_separate_pools_and_admission():
     assert mgr.block_pool.get_num_free_blocks() == 63
     assert mgr.ssm_block_pool.get_num_free_blocks() == 4
 
-    def _make_req(req_id: str, seed: int, n_tokens: int) -> Request:
-        req = MagicMock(spec=Request)
-        req.request_id = req_id
-        req.num_tokens = n_tokens
-        req.num_prompt_tokens = n_tokens
-        req.num_computed_tokens = 0
-        req.num_in_flight_tokens = 0
-        req.status = MagicMock()
-        req.prefix_cache_hit_limit = None
-        req.shared_prefix_boundary = 0
-        req.mm_features = []
-        req.lora_request = None
-        req.cache_salt = None
-        req.prompt_embeds = None
-        req.all_token_ids = list(range(seed, seed + n_tokens))
-        req._all_token_ids = req.all_token_ids
-        req.block_hashes = [
-            BlockHash(f"{seed}-{i}".encode()) for i in range(n_tokens // block_size)
-        ]
-        req.get_max_cache_hit_length = lambda limit=None: (
-            n_tokens - 1 if limit is None else min(limit, n_tokens - 1)
-        )
-        return req
-
     # Allocate 4 requests consuming 1 SSM slot + 2 MLA blocks each -> fills SSM pool.
-    reqs = [_make_req(f"r{i}", seed=i * 1000, n_tokens=128) for i in range(5)]
+    reqs = [_make_req(f"r{i}", i * 1000, 128, block_size) for i in range(5)]
     for i in range(4):
         blks = mgr.allocate_slots(reqs[i], num_new_tokens=128)
         assert blks is not None
@@ -858,7 +859,7 @@ def test_decoupled_kv_cache_manager_separate_pools_and_admission():
     assert mgr.block_pool.get_num_free_blocks() == 63 - 6
 
     # Prefix-cache lookup matches fine-grained 64-token boundary from freed req0.
-    sibling = _make_req("r0-sibling", seed=0, n_tokens=192)
+    sibling = _make_req("r0-sibling", 0, 192, block_size)
     sibling.block_hashes = [
         reqs[0].block_hashes[0],
         reqs[0].block_hashes[1],
@@ -875,6 +876,81 @@ def test_decoupled_kv_cache_manager_separate_pools_and_admission():
     mgr.coordinator.evict_written_blocks("r1", 127, 128)
     assert other_mla.block_hash is not None
     assert ssm_slot.block_hash is None
+
+
+def test_held_request_releases_speculative_ssm_slots():
+    """A request held for a KV transfer keeps only its running SSM state: its
+    speculative scratch slots return to the SSM pool, so held requests no
+    longer crowd out new ones."""
+    block_size = 64
+    mla_spec = MLAAttentionSpec(
+        block_size=block_size, num_kv_heads=1, head_size=64, dtype=torch.bfloat16
+    )
+    kda_spec = MambaSpec(
+        block_size=block_size,
+        shapes=((3, 24), (4, 8, 8)),
+        dtypes=(torch.bfloat16, torch.float32),
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    num_spec = 2
+    kv_cfg = KVCacheConfig(
+        num_blocks=64,
+        ssm_num_blocks=7,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroup(
+                {"layer.0.mla": mla_spec},
+                FullAttentionManager.config(),
+                block_size,
+                ssm_state_pool=False,
+            ),
+            KVCacheGroup(
+                {"layer.1.kda": kda_spec},
+                MambaManager.config(
+                    enable_prefix_caching=True, num_speculative_blocks=num_spec
+                ),
+                block_size,
+                ssm_state_pool=True,
+            ),
+        ],
+    )
+    vllm_cfg = _make_planning_config(
+        block_size=block_size,
+        max_model_len=1024,
+        max_num_seqs=4,
+        decouple_ssm_kv_pages=True,
+    )
+    sched_bs, hash_bs = resolve_kv_cache_block_sizes(kv_cfg, vllm_cfg)
+    mgr = KVCacheManager(
+        kv_cache_config=kv_cfg,
+        max_model_len=1024,
+        scheduler_block_size=sched_bs,
+        hash_block_size=hash_bs,
+        enable_caching=True,
+    )
+    assert mgr.ssm_block_pool is not None
+    ssm = mgr.coordinator.single_type_managers[1]
+
+    reqs = [_make_req(f"r{i}", i * 1000, 128, block_size) for i in range(3)]
+    for req in reqs[:2]:
+        assert mgr.allocate_slots(req, num_new_tokens=128) is not None
+    assert mgr.allocate_slots(reqs[2], num_new_tokens=128) is None
+
+    # r0 and r1 finish and wait for their transfers.
+    for req in reqs[:2]:
+        running = [b for b in ssm.req_to_blocks[req.request_id] if not b.is_null][0]
+        released = mgr.release_speculative_blocks(req.request_id)
+        assert len(released) == num_spec and running not in released
+        mgr.block_pool.free_blocks(released)
+        live = [b for b in ssm.req_to_blocks[req.request_id] if not b.is_null]
+        assert live == [running]
+    assert mgr.allocate_slots(reqs[2], num_new_tokens=128) is not None
+
+    # The final free returns the running states once, nothing twice.
+    free_before = mgr.ssm_block_pool.get_num_free_blocks()
+    for req in reqs[:2]:
+        mgr.free(req)
+    assert mgr.ssm_block_pool.get_num_free_blocks() == free_before + 2
 
 
 # ---------------------------------------------------------------------------

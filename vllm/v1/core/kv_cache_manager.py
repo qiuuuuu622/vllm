@@ -777,6 +777,11 @@ class KVCacheManager:
         """
         return self.coordinator.pop_blocks_for_free(request)
 
+    def release_speculative_blocks(self, request_id: str) -> list[KVCacheBlock]:
+        """Detach a finished request's speculative scratch blocks while its
+        other blocks stay held, without returning them to the block pool."""
+        return self.coordinator.release_speculative_blocks(request_id)
+
     def evict_blocks(self, block_ids: set[int]) -> None:
         """Evict blocks from the prefix cache by their block IDs.
 

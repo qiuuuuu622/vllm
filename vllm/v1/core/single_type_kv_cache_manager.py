@@ -747,6 +747,11 @@ class SingleTypeKVCacheManager(ABC):
         """Reset any per-manager prefix-cache metadata."""
         return None
 
+    def release_speculative_blocks(self, request_id: str) -> list[KVCacheBlock]:
+        """Detach a finished request's speculative scratch blocks, for the
+        caller to free while the request's other blocks stay held."""
+        return []
+
     @classmethod
     @abstractmethod
     def find_longest_cache_hit(
@@ -2541,6 +2546,20 @@ class MambaManager(SingleTypeKVCacheManager):
         if num_in_flight_tokens != 0 or num_computed_tokens != boundary_tokens:
             return None
         return self.kv_cache_group_id, source_block, boundary_tokens
+
+    def release_speculative_blocks(self, request_id: str) -> list[KVCacheBlock]:
+        # Transfers read only the running state (`clip_ssm_state_blocks`), so a
+        # finished request's trailing scratch slots hold nothing they need.
+        blocks = self.req_to_blocks.get(request_id)
+        if not blocks:
+            return []
+        released = []
+        num_scratch = min(self.num_speculative_blocks, len(blocks) - 1)
+        for i in range(len(blocks) - num_scratch, len(blocks)):
+            if not blocks[i].is_null:
+                released.append(blocks[i])
+                blocks[i] = self._null_block
+        return released
 
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
         if self.prefix_caching:

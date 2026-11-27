@@ -48,6 +48,7 @@ def _make_scheduler(
     hash_block_size: int | None = None,
     num_prefill_checkpoint_blocks: int = 0,
     use_multi_connector: bool = False,
+    num_speculative_blocks: int = 0,
 ):
     resolved_hash_block_size = hash_block_size or block_size
     nixl_extra = {"ssm_boundary_state_xfer": ssm_boundary_state_xfer}
@@ -78,7 +79,7 @@ def _make_scheduler(
     if hash_block_size is not None and hash_block_size < block_size:
         vllm_config.cache_config.prefix_match_unit = hash_block_size
 
-    if num_prefill_checkpoint_blocks > 0:
+    if num_prefill_checkpoint_blocks > 0 or num_speculative_blocks > 0:
         kv_cache_groups = [
             make_kv_cache_group(
                 ["layer0", "layer2"],
@@ -99,6 +100,7 @@ def _make_scheduler(
                 MambaManager,
                 MambaManager.config(
                     enable_prefix_caching=True,
+                    num_speculative_blocks=num_speculative_blocks,
                     num_prefill_checkpoint_blocks=num_prefill_checkpoint_blocks,
                     prefill_checkpoint_alignment=resolved_hash_block_size,
                 ),
@@ -345,6 +347,36 @@ def test_prefiller_holds_boundary_state_until_sent():
     prefiller.schedule()
     assert boundary.ref_cnt == 0
     assert boundary.block_hash is not None
+
+
+@pytest.mark.parametrize("num_prefill_checkpoint_blocks", [0, 1])
+def test_prefiller_holds_only_the_sent_ssm_blocks(num_prefill_checkpoint_blocks):
+    """A finished P/D request returns its speculative SSM scratch slots at once
+    and holds the states D reads until they are sent."""
+    prefiller = _make_scheduler(
+        "kv_producer",
+        num_prefill_checkpoint_blocks=num_prefill_checkpoint_blocks,
+        num_speculative_blocks=2,
+    )
+    pool = prefiller.kv_cache_manager.block_pool
+    num_free = pool.get_num_free_blocks()
+    request, params = _run_prefill(prefiller, _turn1_prompt(58))
+    mamba = prefiller.kv_cache_manager.coordinator.single_type_managers[MAMBA_GROUP]
+    held = {
+        b.block_id for b in mamba.req_to_blocks[request.request_id] if not b.is_null
+    }
+    sent = params["remote_block_ids"][MAMBA_GROUP]
+    assert len(sent) == 2
+    assert held <= set(sent)
+    assert all(pool.blocks[block_id].ref_cnt > 0 for block_id in sent)
+
+    scheduler_output = prefiller.schedule()
+    prefiller.update_from_output(
+        scheduler_output,
+        create_model_runner_output([], finished_sending={request.request_id}),
+    )
+    prefiller.schedule()
+    assert pool.get_num_free_blocks() == num_free
 
 
 def test_aborted_prefill_releases_boundary_pin():

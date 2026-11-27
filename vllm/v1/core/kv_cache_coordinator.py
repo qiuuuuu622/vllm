@@ -483,6 +483,15 @@ class KVCacheCoordinator(ABC):
             )
         return merge_blocks_head_first(groups)
 
+    def release_speculative_blocks(self, request_id: str) -> list[KVCacheBlock]:
+        """Detach the request's speculative scratch blocks from every group,
+        without returning them to their block pools."""
+        return [
+            block
+            for manager in self.single_type_managers
+            for block in manager.release_speculative_blocks(request_id)
+        ]
+
     def remove_skipped_blocks(
         self,
         request_id: str,
