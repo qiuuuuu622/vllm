@@ -1120,6 +1120,13 @@ class FusedMoEParallelConfig:
         return self.use_all2all_kernels and self.all2all_backend == "flashinfer_rdma"
 
     @property
+    def use_fi_ep_ll_kernels(self):
+        return (
+            self.use_all2all_kernels
+            and self.all2all_backend == "flashinfer_ep_low_latency"
+        )
+
+    @property
     def needs_round_robin_routing_tables(self):
         return (
             self.use_deepep_ll_kernels
@@ -1514,6 +1521,7 @@ class FusedMoEConfig:
         if (
             conf.use_deepep_ll_kernels
             or conf.use_fi_rdma_kernels
+            or conf.use_fi_ep_ll_kernels
             or conf.use_nixl_ep_kernels
             or conf.use_mooncake_ep_kernels
             or conf.use_alltoall_batched_kernels
@@ -1682,6 +1690,10 @@ class FusedMoEConfig:
     @property
     def use_fi_rdma_kernels(self):
         return self.moe_parallel_config.use_fi_rdma_kernels
+
+    @property
+    def use_fi_ep_ll_kernels(self):
+        return self.moe_parallel_config.use_fi_ep_ll_kernels
 
     @property
     def use_ag_rs_all2all_kernels(self):

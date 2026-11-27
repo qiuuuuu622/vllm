@@ -165,6 +165,15 @@ def maybe_roundup_layer_hidden_size(
             hidden_size
         )
 
+    if moe_parallel_config.use_fi_ep_ll_kernels:
+        from .prepare_finalize.flashinfer_ep_ll import (
+            FlashInferEPLLPrepareAndFinalize,
+        )
+
+        hidden_size = FlashInferEPLLPrepareAndFinalize.maybe_roundup_layer_hidden_size(
+            hidden_size
+        )
+
     return hidden_size
 
 
@@ -466,6 +475,26 @@ def maybe_make_prepare_finalize(
             num_dispatchers=all2all_manager.world_size,
             dispatch_format=dispatch_layout.dispatch_format,
             extra_payload_bytes_per_token=dispatch_layout.extra_payload_bytes_per_token,
+        )
+
+    elif moe.use_fi_ep_ll_kernels:
+        from .prepare_finalize.flashinfer_ep_ll import FlashInferEPLLPrepareAndFinalize
+
+        max_tokens_per_rank = cdiv(moe.max_num_tokens, moe.moe_parallel_config.sp_size)
+        fleet = all2all_manager.get_handle(
+            dict(
+                num_experts=moe.num_experts,
+                max_tokens_per_rank=max_tokens_per_rank,
+                hidden=moe.hidden_dim,
+            )
+        )
+        prepare_finalize = FlashInferEPLLPrepareAndFinalize(
+            fleet=fleet,
+            max_tokens_per_rank=max_tokens_per_rank,
+            num_dispatchers=all2all_manager.world_size,
+            top_k=moe.experts_per_token,
+            hidden=moe.hidden_dim,
+            device=torch.device("cuda", torch.accelerator.current_device_index()),
         )
 
     elif moe.use_fi_rdma_kernels:

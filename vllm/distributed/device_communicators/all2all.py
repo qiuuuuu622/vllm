@@ -18,6 +18,7 @@ from vllm.distributed.utils import StatelessProcessGroup
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.utils.flashinfer import (
+    has_flashinfer_moe_ep_nccl,
     has_flashinfer_nvlink_one_sided,
     has_flashinfer_nvlink_two_sided,
     has_flashinfer_rdma_moe_alltoall,
@@ -1380,6 +1381,66 @@ class MoonEPAll2AllManager(All2AllManagerBase):
             for _, handle in self.handle_cache._cache.items():
                 handle.destroy()
             self.handle_cache._cache.clear()
+
+
+class FlashInferEPLLAll2AllManager(All2AllManagerBase):
+    """All2All over FlashInfer `moe_ep` NCCL-EP low-latency dispatch.
+
+    `get_handle` returns a `flashinfer.moe_ep` Fleet, one per MoE sizing, whose
+    NCCL communicator spans vLLM's EP group. The Fleet draws its transport
+    buffers from the torch caching allocator, so they count against vLLM's
+    memory budget.
+    """
+
+    def __init__(self, cpu_group, tcp_store_group=None):
+        assert has_flashinfer_moe_ep_nccl(), (
+            "flashinfer_ep_low_latency requires flashinfer.moe_ep with the "
+            "NCCL-EP transport (nccl.ep from the nccl-extensions wheel)."
+        )
+        super().__init__(cpu_group, tcp_store_group)
+        self.handle_cache = Cache()
+
+    def get_handle(self, kwargs: dict[str, Any]) -> Any:
+        def _create(**kw: Any) -> Any:
+            from flashinfer.moe_ep import (
+                BootstrapConfig,
+                EpAlgorithm,
+                EpLayout,
+                FleetAlgoKnobAllocator,
+                FleetParams,
+                create_fleet,
+            )
+
+            bootstrap = BootstrapConfig(
+                world_size=self.world_size,
+                rank=self.rank,
+                process_group=get_ep_group().device_group,
+                device=torch.accelerator.current_device_index(),
+            )
+            params = FleetParams(
+                num_experts=kw["num_experts"],
+                max_tokens_per_rank=kw["max_tokens_per_rank"],
+                token_hidden_size=kw["hidden"],
+                dtype_bytes=2,
+                algorithm=EpAlgorithm.LOW_LATENCY,
+                layout=EpLayout.EXPERT_MAJOR,
+            )
+            return create_fleet(
+                bootstrap,
+                params,
+                [FleetAlgoKnobAllocator(torch_caching=True)],
+                backend="nccl_ep",
+            )
+
+        return self.handle_cache.get_or_create(kwargs, _create)
+
+    def destroy(self) -> None:
+        with self.handle_cache._lock:
+            fleets = list(self.handle_cache._cache.values())
+            self.handle_cache._cache.clear()
+        for fleet in fleets:
+            with suppress(Exception):
+                fleet.destroy()
 
 
 class FlashInferRdmaAll2AllManager(All2AllManagerBase):

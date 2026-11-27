@@ -68,6 +68,7 @@ All2AllBackend = Literal[
     "flashinfer_nvlink_two_sided",
     "flashinfer_nvlink_one_sided",
     "flashinfer_rdma",
+    "flashinfer_ep_low_latency",
     "passthrough",
     "auto",
 ]
@@ -181,6 +182,17 @@ def _resolve_all2all_backend(config: "ParallelConfig") -> All2AllBackend:
                 "The 'flashinfer_rdma' all2all backend requires "
                 "flashinfer.comm.RdmaMoeAlltoAll (SM120 pure-RDMA MoE "
                 "AlltoAll with NCCL >= 2.30.7 GDAKI)."
+            )
+
+    if requested == "flashinfer_ep_low_latency":
+        if not config.enable_expert_parallel:
+            return "allgather_reducescatter"
+        from vllm.utils.flashinfer import has_flashinfer_moe_ep_nccl
+
+        if not has_flashinfer_moe_ep_nccl():
+            raise ValueError(
+                "The 'flashinfer_ep_low_latency' all2all backend requires "
+                "flashinfer.moe_ep with the NCCL-EP transport (nccl.ep)."
             )
 
     return requested
@@ -376,6 +388,8 @@ class ParallelConfig:
     - "flashinfer_nvlink_two_sided": Use flashinfer two-sided kernels for mnnvl
     - "flashinfer_rdma": Use flashinfer SM120 pure-RDMA GIN/GDAKI MoE all2all
       kernels in batched activation format
+    - "flashinfer_ep_low_latency": Use flashinfer moe_ep NCCL-EP low-latency
+      kernels (BF16) in batched activation format
     - "passthrough": No all2all at all: the MoE backend dispatches and combines
       itself (e.g. the FlashInfer MoE-EP megakernels). Bound automatically for
       such MoE backends; not selectable from the CLI."""
@@ -1009,6 +1023,7 @@ class ParallelConfig:
                 "deepep_v2",
                 "flashinfer_nvlink_one_sided",
                 "flashinfer_rdma",
+                "flashinfer_ep_low_latency",
                 "passthrough",
                 "mori_high_throughput",
                 "mori_low_latency",
@@ -1037,6 +1052,7 @@ class ParallelConfig:
             in (
                 "deepep_low_latency",
                 "flashinfer_rdma",
+                "flashinfer_ep_low_latency",
                 "nixl_ep",
                 "mooncake_ep",
                 "alltoall_batched",
