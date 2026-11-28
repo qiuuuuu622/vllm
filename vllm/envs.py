@@ -323,6 +323,7 @@ if TYPE_CHECKING:
     VLLM_STREAM_EMPTY_DELTAS: bool = False
     VLLM_SPARSE_MLA_SM120_DECODE_CHUNK: int = 0
     VLLM_ALLREDUCE_INT8_MIN_MB: int = 0
+    VLLM_AG_RS_PCIE_DMA_MIN_MB: int = 0
     VLLM_TUNED_CONFIG_FOLDER: str | None = None
     VLLM_ENABLE_STARTUP_PLAN: bool = False
     VLLM_GPT_OSS_SYSTEM_TOOL_MCP_LABELS: set[str] = set()
@@ -2267,6 +2268,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # at the cost of INT8 rounding at every hop; 0 disables it.
     "VLLM_ALLREDUCE_INT8_MIN_MB": lambda: int(
         os.getenv("VLLM_ALLREDUCE_INT8_MIN_MB", "0")
+    ),
+    # Dim-0 BF16 reduce-scatters and all-gathers of the tensor-parallel group
+    # (sequence-parallel hand-offs and, with one DP rank, sequence-parallel MoE)
+    # whose gathered size is at least this many MiB run on the FlashInfer B12X
+    # PCIe DMA ring, which moves them with copy engines; 0 disables it.
+    "VLLM_AG_RS_PCIE_DMA_MIN_MB": lambda: int(
+        os.getenv("VLLM_AG_RS_PCIE_DMA_MIN_MB", "0")
     ),
     # Experimental: use this to enable MCP tool calling for non harmony models
     "VLLM_USE_EXPERIMENTAL_PARSER_CONTEXT": lambda: bool(

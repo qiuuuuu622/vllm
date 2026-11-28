@@ -67,6 +67,10 @@ class AgRsAll2AllManager(All2AllManagerBase):
 
     def _get_comm_group(self, is_sequence_parallel: bool) -> Any:
         if is_sequence_parallel:
+            # With one DP and PCP rank the EP group is the TP group, whose
+            # communicator also holds the TP-only PCIe DMA ring.
+            if self.dp_world_size == 1 and get_pcp_group().world_size == 1:
+                return self.tp_group
             return get_ep_group()
         if self.dp_world_size > 1:
             if self.use_ep and get_pcp_group().world_size > 1:
