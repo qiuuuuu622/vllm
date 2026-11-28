@@ -1849,6 +1849,25 @@ def test_mamba_checkpoint_cut(num_tokens, expected, push):
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize("push", [False, True], ids=["pull", "push"])
+def test_mamba_checkpoint_cut_disabled(push):
+    """With `mamba_checkpoint_cut` off, P stops at N-1 past a checkpoint and D
+    recomputes only the last prompt token."""
+    make = make_nixl_push_scheduler if push else make_nixl_scheduler
+    p_sched, d_sched = make(has_mamba=True), make(has_mamba=True)
+    for sched in (p_sched, d_sched):
+        _bind_mamba_checkpoints(sched)
+        sched._mamba_checkpoint_cut = False
+
+    p_req = create_request(num_tokens=50, do_remote_decode=True)
+    p_sched.on_new_request(p_req)
+    assert p_req.num_prompt_tokens == 49
+
+    d_req = create_request(num_tokens=50, do_remote_prefill=True)
+    assert d_sched.get_num_new_matched_tokens(d_req, 0) == (49, True)
+
+
+@pytest.mark.cpu_test
 @pytest.mark.parametrize(
     "remote_num_tokens,expected",
     [(48, 48), (32, 32), (49, 49), (50, 0)],

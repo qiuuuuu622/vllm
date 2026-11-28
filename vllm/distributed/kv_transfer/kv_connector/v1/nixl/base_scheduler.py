@@ -108,6 +108,13 @@ class NixlBaseConnectorScheduler:
 
         # Set by `bind_kv_cache_manager`, see `_num_prefill_backoff_tokens`.
         self._kv_cache_manager: KVCacheManager | None = None
+        # Whether P/D loads of a prefix-cached Mamba model stop at the state
+        # checkpoint. P and D must agree on it.
+        self._mamba_checkpoint_cut: bool = bool(
+            vllm_config.kv_transfer_config.get_from_extra_config(
+                "mamba_checkpoint_cut", True
+            )
+        )
 
         logger.info("Initializing NIXL Scheduler %s", engine_id)
         if vllm_config.scheduler_config.disable_hybrid_kv_cache_manager:
@@ -423,10 +430,15 @@ class NixlBaseConnectorScheduler:
         model down to the last checkpoint a local prefill would cache. P then
         backs off up to one block and sends a state that sits on a checkpoint;
         D recomputes the tail and caches that state, so later D-local turns of
-        the conversation hit it."""
+        the conversation hit it. The tail is a prefill on D, which takes a
+        data-parallel decode group off FULL decode CUDA graphs for that step;
+        `mamba_checkpoint_cut: false` keeps the cut at `_prefill_backoff()` for
+        deployments without D-local turns."""
         backoff = self._prefill_backoff()
         if backoff and num_prompt_tokens <= backoff:
             return 0
+        if not self._mamba_checkpoint_cut:
+            return backoff
         # A prefill of n tokens checkpoints at or below n - 1; shift n so the
         # cut also clears a wider backoff window (multi-module MTP).
         assert self._kv_cache_manager is not None
