@@ -371,6 +371,7 @@ steps:
   num_devices: 4
   optional: true
   source_file_dependencies:
+  - csrc/kimi_k3/attn_res_kernel.cu
   - tests/evals/gsm8k/configs/DeepSeek-V4-Flash-DSpark-confidence-TEP4.yaml
   - tests/evals/gsm8k/configs/DeepSeek-V4.1-Flash-NVFP4-DSpark-TP4.yaml
   - tests/evals/gsm8k/configs/DeepSeek-V4-Flash-EPLB-TEP4.yaml

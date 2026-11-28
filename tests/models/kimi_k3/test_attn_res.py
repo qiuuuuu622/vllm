@@ -155,6 +155,34 @@ def test_attn_res(
     assert actual.is_contiguous()
 
 
+def test_sm100_attn_res_identical_rows():
+    if not current_platform.is_device_capability_family(100) or not hasattr(
+        torch.ops._C, "kimi_k3_attn_res"
+    ):
+        pytest.skip("native AttnRes requires an SM100 build")
+
+    device = current_platform.device_type
+    generator = torch.Generator(device=device).manual_seed(17)
+
+    def row(*shape):
+        return torch.randn(
+            *shape, device=device, dtype=torch.bfloat16, generator=generator
+        )
+
+    num_tokens = 1152
+    prefix = row(1, HIDDEN_SIZE).repeat(num_tokens, 1)
+    delta = row(1, HIDDEN_SIZE).repeat(num_tokens, 1)
+    blocks = row(1, MAX_BLOCKS, HIDDEN_SIZE).repeat(num_tokens, 1, 1)
+    norm_weight = torch.ones_like(prefix[0])
+    qk_weight = row(HIDDEN_SIZE) / HIDDEN_SIZE**0.5
+    actual = attn_res(
+        prefix, delta, blocks, norm_weight, qk_weight, norm_weight, 6, -1, EPS, EPS
+    )
+
+    # Each row has the same operands and reduction order.
+    torch.testing.assert_close(actual, actual[:1].expand_as(actual), atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("num_blocks", range(MAX_BLOCKS + 1))
 def test_attn_res_block_counts(num_blocks: int):
     _skip_on_old_rocm(num_blocks)
