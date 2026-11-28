@@ -552,6 +552,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
                     dbo_enabled() or dma_ring.should_use_eager_replay(input_)
                 ),
             )
+        if (reduced := self._dma_sharded_all_reduce(input_)) is not None:
+            return reduced
         pynccl_comm = self.pynccl_comm
         if pynccl_comm is None or pynccl_comm.disabled:
             out = input_.clone()
@@ -671,6 +673,20 @@ class CudaCommunicator(DeviceCommunicatorBase):
             + (self.world_size * input_size[dim],)
             + input_size[dim + 1 :]
         )
+
+    def _dma_sharded_all_reduce(self, input_: torch.Tensor) -> torch.Tensor | None:
+        """BF16 all-reduce as the PCIe DMA ring's reduce-scatter then all-gather
+        (the two phases of a ring all-reduce), in eager steps such as prefill;
+        None when the ring does not apply."""
+        dma_comm = self.pcie_dma_ring
+        if (
+            dma_comm is None
+            or torch.cuda.is_current_stream_capturing()
+            or not dma_comm.should_use_sharded(input_, input_.numel())
+        ):
+            return None
+        shard = dma_comm.reduce_scatter(input_.reshape(-1))
+        return dma_comm.all_gather(shard).view(input_.shape)
 
     def _dma_all_gather(
         self, input_: torch.Tensor, output: torch.Tensor | None = None
