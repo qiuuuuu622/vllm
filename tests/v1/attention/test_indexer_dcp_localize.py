@@ -213,6 +213,7 @@ def _merge_local_topks_global_with_fake_dcp(
     world: int,
     interleave: int,
     row_starts: list[torch.Tensor | None] | None = None,
+    ordered: bool = False,
 ) -> list[torch.Tensor]:
     """Run `_merge_dcp_topk_global` for every rank against a faked
     all-gather and return each rank's global-index result (all ranks should
@@ -257,12 +258,33 @@ def _merge_local_topks_global_with_fake_dcp(
                 world,
                 interleave,
                 row_starts=None if row_starts is None else row_starts[rank],
+                ordered=ordered,
             )
             assert result is None
             merged.append(rank_indices)
         return merged
     finally:
         sparse_indexer.get_dcp_group = original_get_dcp_group
+
+
+@requires_accelerator
+def test_dcp_topk_publishes_same_order_from_permuted_candidates():
+    world, k = 2, 512
+    local_ids = torch.arange(k, device=DEVICE_TYPE, dtype=torch.int32)
+    short = local_ids.masked_fill(local_ids >= 11, -1)
+    local = torch.stack((local_ids, short))
+    logits = [torch.ones(2, k, device=DEVICE_TYPE) for _ in range(world)]
+    full = local_ids.flip(0)
+    padded = torch.full_like(full, -1)
+    padded[:22] = full[:22] - (k - 22)
+    expected = torch.stack((full, padded))
+
+    for candidates in (local, local.flip(1)):
+        results = _merge_local_topks_global_with_fake_dcp(
+            logits, [candidates] * world, k, world, interleave=1, ordered=True
+        )
+        for actual in results:
+            assert torch.equal(actual, expected)
 
 
 @pytest.mark.parametrize("world", [1, 2, 4, 8])

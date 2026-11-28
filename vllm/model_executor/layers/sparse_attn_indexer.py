@@ -167,6 +167,7 @@ def _merge_dcp_topk_global(
     logits_dtype: torch.dtype = torch.float32,
     num_positions: int | None = None,
     direct_max_rows: int = 0,
+    ordered: bool = False,
 ) -> None:
     """Merge each DCP rank's local top-K into the global top-K.
 
@@ -224,33 +225,37 @@ def _merge_dcp_topk_global(
         workspace.merge(
             logits, topk_indices, cp_interleave, row_starts, score_bits, id_bits
         )
-        return
+    else:
+        packed = torch.empty(
+            (*topk_indices.shape, 2),
+            dtype=torch.float32,
+            device=topk_indices.device,
+        )
+        pack_dcp_topk_candidates_cutedsl(
+            logits,
+            topk_indices,
+            packed,
+            dcp_rank,
+            dcp_world_size,
+            cp_interleave,
+            row_starts,
+        )
+        # Gather along dim 0 and let the selector read the rank-major
+        # [world_size, rows, topk, 2] result: a dim-1 gather would reorder it into
+        # [rows, world_size * topk, 2] with a full extra copy.
+        gathered = dbo_comm_handoff(get_dcp_group().all_gather, packed, dim=0)
+        stable_topk_from_gathered_candidates_cutedsl(
+            gathered.view(dcp_world_size, *packed.shape),
+            topk_tokens,
+            out=topk_indices,
+            score_bits=score_bits,
+            id_bits=id_bits,
+        )
 
-    packed = torch.empty(
-        (*topk_indices.shape, 2),
-        dtype=torch.float32,
-        device=topk_indices.device,
-    )
-    pack_dcp_topk_candidates_cutedsl(
-        logits,
-        topk_indices,
-        packed,
-        dcp_rank,
-        dcp_world_size,
-        cp_interleave,
-        row_starts,
-    )
-    # Gather along dim 0 and let the selector read the rank-major
-    # [world_size, rows, topk, 2] result: a dim-1 gather would reorder it into
-    # [rows, world_size * topk, 2] with a full extra copy.
-    gathered = dbo_comm_handoff(get_dcp_group().all_gather, packed, dim=0)
-    stable_topk_from_gathered_candidates_cutedsl(
-        gathered.view(dcp_world_size, *packed.shape),
-        topk_tokens,
-        out=topk_indices,
-        score_bits=score_bits,
-        id_bits=id_bits,
-    )
+    if ordered:
+        # The stable key fixes membership; atomic writers can permute the slots.
+        # Descending IDs keep the -1 padding at the end.
+        topk_indices.copy_(topk_indices.sort(dim=-1, descending=True).values)
 
 
 def dcp_gather_kv_rows(
@@ -1192,6 +1197,9 @@ def sparse_attn_indexer(
                     logits_dtype=logits_dtype,
                     num_positions=max_model_len,
                     direct_max_rows=dcp_direct_topk_max_rows,
+                    ordered=get_indexer_topk(topk_backend).uses_deterministic_topk(
+                        topk_tokens
+                    ),
                 )
             # Free this chunk's logits before the next chunk allocates its own.
             del logits
@@ -1499,14 +1507,23 @@ def sparse_attn_indexer(
 
         # The backend comes from the layer (config is only readable at model
         # construction); dispatchers are cached per backend.
-        get_indexer_topk(topk_backend)(
-            logits,
-            seq_lens,
-            next_n,
-            topk_indices,
-            topk_tokens,
-            attn_metadata_narrowed.max_seq_len,
+        selector = get_indexer_topk(topk_backend)
+        ordered_dcp = (
+            decode_metadata.global_seq_lens is not None
+            and selector.uses_deterministic_topk(topk_tokens)
         )
+        if ordered_dcp:
+            row_ends = selector._row_ends(seq_lens, next_n, num_padded_tokens)
+            selector.forward_prefill(logits, None, row_ends, topk_indices, topk_tokens)
+        else:
+            selector(
+                logits,
+                seq_lens,
+                next_n,
+                topk_indices,
+                topk_tokens,
+                attn_metadata_narrowed.max_seq_len,
+            )
 
         if decode_metadata.global_seq_lens is not None:
             _merge_dcp_topk_global(
@@ -1519,6 +1536,7 @@ def sparse_attn_indexer(
                 logits_dtype=logits_dtype,
                 num_positions=max_model_len,
                 direct_max_rows=dcp_direct_topk_max_rows,
+                ordered=ordered_dcp,
             )
 
         _unpack_decode_rows(

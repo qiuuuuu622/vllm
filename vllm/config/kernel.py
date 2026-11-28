@@ -421,7 +421,8 @@ class KernelConfig:
     - "flashinfer": Use FlashInfer's top_k_ragged_transform kernel. On the
       SM100 family, dense-logits prefill also uses deterministic FlashInfer
       selection when the row width exceeds k and k <= 2048. Ties favor smaller
-      sequence-local indices. Short rows keep their sequence order.
+      sequence-local indices. Short rows keep their sequence order. Generic DCP
+      also uses this selector for local decode and orders merged global IDs.
     - "flashinfer_gvr2": Use FlashInfer's self-sampling GVR V2 top-k
       (`top_k_varlen(backend="gvr_2")`). SM100 family, fp32 logits, topk in
       {512, 1024, 2048}. Also routes prefill chunks of >= 1024 row-relative
