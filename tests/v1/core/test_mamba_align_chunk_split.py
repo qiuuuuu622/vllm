@@ -184,6 +184,21 @@ def test_internal_checkpoint_split(
     )
 
 
+@pytest.mark.parametrize("tail,expected", [(1, 3216), (2, 3218), (8, 3224)])
+def test_internal_checkpoint_keeps_one_token_logit_shape(tail, expected) -> None:
+    prompt_len = 3216 + tail
+    (request,) = create_requests(1, num_tokens=prompt_len, block_size=ATTN_BLOCK_SIZE)
+
+    def split(budget):
+        return _split(
+            request, budget, partial_hit=True, num_prefill_checkpoint_blocks=1
+        )
+
+    assert split(prompt_len) == expected
+    request.num_computed_tokens = 3216
+    assert split(tail) == tail
+
+
 def test_partial_checkpoint_resume_stops_at_mamba_block_boundary() -> None:
     prompt_len = 3602
     resume_at = 1984

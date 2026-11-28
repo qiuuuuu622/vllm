@@ -190,13 +190,26 @@ class DepKda:
         self.wide = batches
         self.projection = DepProjection(weight, DEP_PROJECTION, batches)
         self.output = DepProjection(attention.o_proj.weight, DEP_OPROJ, batches)
-        pitch, q = weight.shape[0], runtime.q
+        pitch = weight.shape[0]
         # Gate mode 0 (the F_B GEMM inside the core) at TP1; verify keys are
         # (requests, q), decode keys the batch.
         policies = {b: (pitch, 0) for b in batches}
-        if q > 1:
-            policies.update({(b // q, q): (pitch, 0) for b in batches if b % q == 0})
-        self.core = PreparedKda(attention, policies, is_conv_state_dim_first())
+        for q in runtime.queries:
+            if q > 1:
+                policies.update(
+                    {
+                        (b // q, q): (pitch, 0)
+                        for b in batches
+                        if b % q == 0
+                        and (
+                            runtime.verify_shapes is None
+                            or (b, q) in runtime.verify_shapes
+                        )
+                    }
+                )
+        self.core = PreparedKda(
+            attention, policies, is_conv_state_dim_first(), state_slots=runtime.q
+        )
         device, cap = runtime.device, max(batches)
         if "dep.kda.projected" not in runtime.buffers:
             runtime.buffers["dep.kda.projected"] = torch.empty(

@@ -700,6 +700,7 @@ def _decode_topk_tp_split(
     ]
 
 
+@eager_break_during_capture
 def sparse_attn_indexer(
     hidden_states: torch.Tensor,
     k_cache_prefix: LayerNameType,

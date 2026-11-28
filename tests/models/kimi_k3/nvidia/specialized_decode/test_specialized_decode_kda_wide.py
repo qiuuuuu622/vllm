@@ -253,6 +253,29 @@ def test_verify_matches_stock(kernel, heads, requests, q, record, conv_dtype):
     assert err < 1e-4, err.item()
 
 
+@torch.inference_mode()
+def test_dynamic_verify_keeps_allocated_slot_pitch():
+    heads, requests, q, slots = 12, 4, 3, 5
+    n = requests * slots + 1
+    attention = _attention(heads, 123, None)
+    projected, conv, state = _inputs(
+        heads, 123, requests * q, n, slots + 2, torch.float32
+    )
+    table = torch.arange(1, n, dtype=torch.int32, device=DEVICE).view(requests, slots)
+    accepted = torch.tensor([1, 5, 2, 3], dtype=torch.int32, device=DEVICE)
+    ours = torch.empty(requests * q, heads * D, device=DEVICE, dtype=torch.bfloat16)
+    caches = (conv.clone(), state.clone())
+    kda = PreparedKda(
+        attention, {(requests, q): (_pitch(heads), 1)}, True, state_slots=slots
+    )
+    kda.prepare_caches(caches).run(
+        projected, ours, caches=caches, slots=table, accepted=accepted, q=q
+    )
+    stock = _stock(attention, heads, projected, conv, state, table, accepted, q)
+    torch.testing.assert_close(caches[0], conv, atol=0, rtol=0)
+    _compare(ours, stock, caches[1], state)
+
+
 @pytest.mark.parametrize("conv_dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("heads,batch", [(12, 1), (12, 96), (96, 1), (96, 40)])
 @torch.inference_mode()

@@ -102,6 +102,20 @@ def is_uniform_verify(md, q, b):
     return full and not md.num_decodes and tokens == md.num_spec_decodes * q
 
 
+def step_query_len(rows, queries):
+    """Infer this step's uniform query length from per-layer metadata, or 0 if
+    non-uniform / outside `queries`."""
+    for md in rows:
+        n = getattr(md, "num_spec_decodes", 0)
+        if n > 0:
+            tokens = getattr(md, "num_spec_decode_tokens", 0)
+            if tokens <= 0 or tokens % n != 0:
+                return 0
+            q = tokens // n
+            return q if q in queries else 0
+    return 1
+
+
 def caches_of(attention):
     cache = getattr(attention_layer(attention), "kv_cache", ())
     return [cache] if isinstance(cache, torch.Tensor) else list(cache)
@@ -125,9 +139,22 @@ class SpecializedDecode:
         self.kv_prepared = False  # prepare_kv for the bound KV cache
         self.cache_config = get_current_vllm_config().cache_config
         q = config.q
-        # Verify steps decode q tokens per request at M = requests * q tokens; FULL
-        # verify graphs round each capture size up to whole requests.
-        rounded = {round_up(s, q) for s in config.capture_sizes}
+        decode_shapes = getattr(config, "decode_shapes", ())
+        if decode_shapes:
+            rounded = {n * s_q for n, s_q in decode_shapes}
+            verify_qs = sorted({s_q for _, s_q in decode_shapes if s_q > 1})
+            self.queries = (1, *verify_qs)
+            self.verify_shapes: set[tuple[int, int]] | None = {
+                (n * s_q, s_q) for n, s_q in decode_shapes if s_q > 1
+            }
+            wide_candidates = {n * s_q for n, s_q in decode_shapes if s_q > 1}
+        else:
+            # Verify steps decode q tokens per request at M = requests * q tokens; FULL
+            # verify graphs round each capture size up to whole requests.
+            rounded = {round_up(s, q) for s in config.capture_sizes}
+            self.queries = (1, q) if q > 1 else (1,)
+            self.verify_shapes = None
+            wide_candidates = rounded if q > 1 else set()
         verify = {m for m in rounded if m <= PREPARED_MAX}
         # Steps up to the model's specialized-vs-stock crossover (wider: stock).
         cap = step_cap(config.dsa, config.dcp > 1)
@@ -135,7 +162,7 @@ class SpecializedDecode:
         # The decode loop runs only while a CUDA graph is captured (`plan`), so only
         # the captured sizes are prepared; BATCHES when none are known.
         batches = {b for b in verify if b <= cap} or {b for b in BATCHES if b <= cap}
-        self.batches, self.q = tuple(sorted(batches)), q
+        self.batches, self.q = tuple(sorted(batches)), config.q
         # Wide verify steps (cap < rows <= ATTENTION_MAX): the stock layer loop with
         # each attention layer kind's projection and core specialized up to its own
         # crossover (providers.WIDE_ROWS); kinds and rows past it run stock.
@@ -147,10 +174,9 @@ class SpecializedDecode:
         self.wide_cap = wide_caps(config.dcp > 1, recoverssm)
         kinds = ("kda", "mla", "dsa") if config.dsa else ("kda", "mla")
         widest = max(self.wide_cap[kind] for kind in kinds)
-        wide = {m for m in rounded if q > 1 and cap < m <= min(widest, ATTENTION_MAX)}
+        wide = {m for m in wide_candidates if cap < m <= min(widest, ATTENTION_MAX)}
         self.wide = tuple(sorted(wide))
         self.attention_rows = max((*self.batches, *self.wide))
-        self.queries = (1, q) if q > 1 else (1,)
         # The longest sequence the deployment serves bounds the MLA split count.
         self.max_context, self.fi_kernels = config.max_context, config.fi_kernels
         self.prims_ts_rows = config.prims_ts_rows
@@ -441,9 +467,15 @@ class SpecializedDecode:
             return None
         by_layer = context.attn_metadata
         rows: list[Any] = list(by_layer.values()) if isinstance(by_layer, dict) else []
-        q = self.q if any(getattr(md, "num_spec_decodes", 0) for md in rows) else 1
+        q = step_query_len(rows, self.queries)
         # Wide steps verify (TP8 / TP16); DEP steps also decode one token each.
-        if b % q or (wide and q == 1 and not self.dep):
+        if q == 0 or b % q or (wide and q == 1 and not self.dep):
+            return None
+        if (
+            self.verify_shapes is not None
+            and q > 1
+            and (b, q) not in self.verify_shapes
+        ):
             return None
         metadata = [decode_metadata(d.self_attn, context, q, b) for d in self.layers]
         if any(md is None for md in metadata):

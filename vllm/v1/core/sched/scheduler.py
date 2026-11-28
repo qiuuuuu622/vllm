@@ -706,7 +706,14 @@ class Scheduler(SchedulerInterface):
             )
         )
         if use_internal_checkpoint:
-            last_cache_position = 0
+            # A full prefix hit evaluates a one-token prompt tail as decode.
+            # Keep that shape on a miss as well: folding the logit row into
+            # the bulk prefill selects different projection and attention kernels.
+            last_cache_position = (
+                checkpoint_position
+                if end == request.num_prompt_tokens == checkpoint_position + 1
+                else 0
+            )
         # Invariant: slot p holds the state after exactly (p + 1) * block_size
         # tokens. State is written at chunk ends, so chunk ends must be block
         # aligned. Exempt: the prompt's last chunk, whose slot decode advances
