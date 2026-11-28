@@ -169,8 +169,8 @@ def test_fused_indexer_decode_metadata(query_lens, padding):
     assert torch.count_nonzero(out_bt[n:tokens, :65]) == 0
     torch.testing.assert_close(indices[:n], expected_req.int(), rtol=0, atol=0)
     torch.testing.assert_close(
-        indices[n:tokens],
-        torch.arange(reqs, reqs + padding, device=device, dtype=torch.int32),
+        indices[n:],
+        torch.arange(reqs, reqs + capacity - n, device=device, dtype=torch.int32),
     )
     assert torch.all(out_lens[:tokens] == 1)
     torch.testing.assert_close(per_req[:reqs], lengths)

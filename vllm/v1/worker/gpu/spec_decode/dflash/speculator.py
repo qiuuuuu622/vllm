@@ -1008,9 +1008,10 @@ def _prepare_dflash_inputs_kernel(
         mask=is_query,
         other=0,
     ).to(tl.int64)
-    # A null block is never a writable cache slot. This can occur when a
-    # sliding-window block table contains evicted/global padding entries.
-    q_resident = is_query & (q_block_id != 0)
+    # A null block or a query position at/past max_model_len is never a
+    # writable cache slot. Clamping q_block_num above can otherwise alias an
+    # out-of-range query position onto the request's final context block.
+    q_resident = is_query & (q_block_id != 0) & (query_pos < max_model_len)
     local_q_slot = cp_local_slot(
         query_pos,
         q_block_id,
