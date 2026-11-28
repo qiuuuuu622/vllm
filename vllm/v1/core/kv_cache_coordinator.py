@@ -483,6 +483,13 @@ class KVCacheCoordinator(ABC):
             )
         return merge_blocks_head_first(groups)
 
+    def skip_speculative_blocks(self, request_id: str) -> None:
+        """Lay `request_id` out without speculative scratch slots in every
+        Mamba group: it never verifies drafts."""
+        for manager in self.single_type_managers:
+            if isinstance(manager, MambaManager):
+                manager.skip_speculative_blocks(request_id)
+
     def release_speculative_blocks(self, request_id: str) -> list[KVCacheBlock]:
         """Detach the request's speculative scratch blocks from every group,
         without returning them to their block pools."""

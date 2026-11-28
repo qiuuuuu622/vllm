@@ -333,6 +333,10 @@ class CacheConfig:
     """Optional number of extra prefix-cache checkpoint slots reserved in the
     decoupled SSM state pool beyond active sequence slots. When unset, scales
     automatically with max_num_seqs when prefix caching is enabled."""
+    ssm_state_pool_memory_fraction: float | None = Field(default=None, gt=0, lt=1)
+    """Share of the KV cache memory given to the decoupled SSM state pool. When
+    unset, the pool is sized for max_num_seqs and checkpoint slots, bounded by
+    the full-context equilibrium and 35% of the memory."""
     replayssm_buffer_len: int = Field(default=16, gt=0)
     """ReplaySSM logical history length B. Mamba2 Triton standard decode and
     Gated DeltaNet (Qwen3.5, Qwen4Exp) use B physical rows, at most 32 for Gated
@@ -451,6 +455,7 @@ class CacheConfig:
             "enable_mamba_shared_prefix_checkpoint",
             "decouple_ssm_kv_pages",
             "ssm_state_pool_checkpoint_slots",
+            "ssm_state_pool_memory_fraction",
             "mamba_page_size_padded",
             "skip_page_size_padded",
             "user_specified_block_size",

@@ -820,6 +820,9 @@ class EngineArgs:
     ssm_state_pool_checkpoint_slots: int | None = get_field(
         CacheConfig, "ssm_state_pool_checkpoint_slots"
     )
+    ssm_state_pool_memory_fraction: float | None = get_field(
+        CacheConfig, "ssm_state_pool_memory_fraction"
+    )
     replayssm_buffer_len: int = CacheConfig.replayssm_buffer_len
     use_replayssm: bool = CacheConfig.use_replayssm
 
@@ -1459,6 +1462,10 @@ class EngineArgs:
         cache_group.add_argument(
             "--ssm-state-pool-checkpoint-slots",
             **cache_kwargs["ssm_state_pool_checkpoint_slots"],
+        )
+        cache_group.add_argument(
+            "--ssm-state-pool-memory-fraction",
+            **cache_kwargs["ssm_state_pool_memory_fraction"],
         )
         cache_group.add_argument(
             "--replayssm-buffer-len", **cache_kwargs["replayssm_buffer_len"]
@@ -2375,6 +2382,7 @@ class EngineArgs:
             ),
             decouple_ssm_kv_pages=self.decouple_ssm_kv_pages,
             ssm_state_pool_checkpoint_slots=self.ssm_state_pool_checkpoint_slots,
+            ssm_state_pool_memory_fraction=self.ssm_state_pool_memory_fraction,
             replayssm_buffer_len=self.replayssm_buffer_len,
             use_replayssm=self.use_replayssm,
             kv_offloading_size=self.kv_offloading_size,

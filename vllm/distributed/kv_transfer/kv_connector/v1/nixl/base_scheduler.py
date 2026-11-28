@@ -281,6 +281,7 @@ class NixlBaseConnectorScheduler:
     def get_exchange_clipped_blocks(
         self,
         block_ids: BlockIds,
+        request: "Request",
         clip_ssm: bool = True,
     ) -> BlockIds:
         """Clip a request's block lists down to the transferable blocks.
@@ -319,7 +320,7 @@ class NixlBaseConnectorScheduler:
                 and blocks
                 and (n_spec_blocks := self._ssm_spec_blocks[i]) is not None
             ):
-                blocks = clip_ssm_state_blocks(blocks, n_spec_blocks)
+                blocks = clip_ssm_state_blocks(blocks, n_spec_blocks, request)
             clipped.append(blocks)
         return tuple(clipped)
 
@@ -559,7 +560,7 @@ class NixlBaseConnectorScheduler:
 
             assert req.kv_transfer_params is not None
             clipped_block_id_groups = self.get_exchange_clipped_blocks(
-                new_block_id_groups, clip_ssm=False
+                new_block_id_groups, req, clip_ssm=False
             )
             meta.add_new_req_to_save(
                 request_id=req_id,

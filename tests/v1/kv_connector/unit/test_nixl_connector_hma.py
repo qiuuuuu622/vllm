@@ -2263,35 +2263,46 @@ def test_exchange_clipped_blocks_ssm_single_state():
     """SSM lists are reduced to the running state slot: speculative scratch
     slots, null placeholders and the previous step's state carry nothing.
     Attention groups pass through untouched."""
+    decoding = SimpleNamespace(single_token_output=False)
     sched = make_nixl_scheduler(has_mamba=True, is_hma_required=True)
     sched.blocks_per_sw = [0, 0]
     sched._ssm_spec_blocks = [None, 2]
 
     # Align-mode list: null placeholders, state block, 2 speculative slots.
-    clipped = sched.get_exchange_clipped_blocks(([1, 2, 3], [0, 0, 7, 8, 9]))
+    clipped = sched.get_exchange_clipped_blocks(([1, 2, 3], [0, 0, 7, 8, 9]), decoding)
     assert clipped == ([1, 2, 3], [7])
 
     # Same, still holding the previous step's state block (freed a step later).
-    assert sched.get_exchange_clipped_blocks(([1], [0, 6, 7, 8, 9]))[1] == [7]
+    assert sched.get_exchange_clipped_blocks(([1], [0, 6, 7, 8, 9]), decoding)[1] == [7]
 
     # Default (mamba_block_size=max_model_len): state block, 2 scratch slots.
-    assert sched.get_exchange_clipped_blocks(([1], [7, 8, 9]))[1] == [7]
+    assert sched.get_exchange_clipped_blocks(([1], [7, 8, 9]), decoding)[1] == [7]
 
     # Scratch slots not allocated: the state slot still survives.
-    assert sched.get_exchange_clipped_blocks(([1], [5]))[1] == [5]
+    assert sched.get_exchange_clipped_blocks(([1], [5]), decoding)[1] == [5]
 
-    assert sched.get_exchange_clipped_blocks(([1], [])) == ([1], [])
+    assert sched.get_exchange_clipped_blocks(([1], []), decoding) == ([1], [])
     # Per-step partial lists must not be interpreted as state + scratch slots.
-    assert sched.get_exchange_clipped_blocks(([1], [7, 8]), clip_ssm=False) == (
+    assert sched.get_exchange_clipped_blocks(
+        ([1], [7, 8]), decoding, clip_ssm=False
+    ) == (
         [1],
         [7, 8],
     )
     sched.blocks_per_sw = [2, 0]
-    assert sched.get_exchange_clipped_blocks(([1, 2, 3], [7, 8, 9])) == ([2, 3], [7])
+    assert sched.get_exchange_clipped_blocks(([1, 2, 3], [7, 8, 9]), decoding) == (
+        [2, 3],
+        [7],
+    )
+
+    # A request that never verifies drafts has no scratch slots to drop.
+    single = SimpleNamespace(single_token_output=True)
+    sched.blocks_per_sw = [0, 0]
+    assert sched.get_exchange_clipped_blocks(([1], [0, 0, 7]), single)[1] == [7]
 
     # Non-mamba models pass through unchanged.
     fa_sched = make_nixl_scheduler(has_mamba=False)
-    assert fa_sched.get_exchange_clipped_blocks(([1, 2],)) == ([1, 2],)
+    assert fa_sched.get_exchange_clipped_blocks(([1, 2],), decoding) == ([1, 2],)
 
 
 # ── Hybrid MLA+SSM (KimiLinear-shaped KDA+MLA) tests ─────────────────────
