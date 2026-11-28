@@ -625,6 +625,7 @@ def _make_vllm_config(
     kv_cache_layout: KVCacheLayout = KVCacheLayout.LBHNC,
     disable_hybrid_kv_cache_manager: bool = True,
     prefix_match_unit: int | None = None,
+    cp_kv_cache_interleave_size: int = 1,
 ) -> SimpleNamespace:
     cache_config = SimpleNamespace(
         block_size=16,
@@ -642,6 +643,7 @@ def _make_vllm_config(
             data_parallel_index=0,
             decode_context_parallel_size=decode_context_parallel_size,
             prefill_context_parallel_size=1,
+            cp_kv_cache_interleave_size=cp_kv_cache_interleave_size,
         ),
         kv_transfer_config=_FakeKVTransferConfig(
             kv_role=kv_role, extra_config=extra_config
@@ -4060,6 +4062,110 @@ def test_worker_scales_uniform_attention_group_under_dcp(tmp_path, monkeypatch):
     assert w.token_dbs[0].chunk_size == 64
 
 
+@pytest.mark.parametrize("dcp_size", [2, 4])
+def test_worker_dcp_block_owned_writes_the_entries_of_dcp1(
+    tmp_path, monkeypatch, dcp_size
+):
+    """With one-block DCP interleave, every TP-replicated chunk is PUT once by
+    the rank owning its block, under the keys and namespace of DCP=1, and each
+    rank loads exactly the chunks it owns."""
+    from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+    from vllm.v1.kv_cache_interface import KVCacheConfig, MLAAttentionSpec
+
+    tp_size, block = 4, 16
+    store = MagicMock()
+    store.setup.return_value = 0
+    _install_fake_mooncake(monkeypatch, store)
+    monkeypatch.setenv(
+        "MOONCAKE_CONFIG_PATH",
+        _write_mooncake_config(
+            tmp_path,
+            {
+                "metadata_server": "http://metadata/endpoint",
+                "protocol": "tcp",
+                "device_name": "",
+                "master_server_address": "10.0.0.7:50051",
+            },
+        ),
+    )
+
+    def build(tp_rank: int, dcp: int, interleave: int):
+        _patch_worker_runtime(
+            monkeypatch, tp_rank=tp_rank, tp_size=tp_size, dcp_size=dcp
+        )
+        mla = MLAAttentionSpec(
+            block_size=block, num_kv_heads=1, head_size=64, dtype=None
+        )
+        gdn = mamba_layer(
+            block_size=block,
+            shapes=((6, 3), (1, 2, 2)),
+            dtypes=(torch.uint8, torch.uint8),
+            mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+            enable_prefix_caching=True,
+        )
+        return worker.MooncakeStoreWorker(
+            _make_vllm_config(
+                rank=tp_rank,
+                tensor_parallel_size=tp_size,
+                decode_context_parallel_size=dcp,
+                cp_kv_cache_interleave_size=interleave,
+                extra_config={"store_tp_size": tp_size},
+                prefix_match_unit=block,
+            ),
+            KVCacheConfig(
+                num_blocks=10,
+                kv_cache_tensors=[],
+                kv_cache_groups=[
+                    make_kv_cache_group(["mla"], mla),
+                    make_kv_cache_group(["gdn"], gdn),
+                ],
+            ),
+        )
+
+    hashes = [f"hash-{i}".encode() for i in range(2 * dcp_size)]
+    token_len = len(hashes) * block
+    dcp1 = build(0, 1, 1).token_dbs[0]
+    expected = {
+        start: dcp1.store_layout.key_for(0, h)
+        for start, _, h in dcp1.process_tokens(token_len, hashes)
+    }
+
+    put: dict[int, str] = {}
+    for tp_rank in range(tp_size):
+        w = build(tp_rank, dcp_size, block)
+        db = w.token_dbs[0]
+        assert w._dcp_block_owned
+        assert db.metadata.store_namespace == dcp1.metadata.store_namespace
+        assert db.store_layout.block_size == block * dcp_size
+        step = w._group_tp_replication_factors[0]
+        for start, _, h in db.process_tokens(
+            token_len,
+            hashes,
+            put_step=step,
+            put_step_rank=w._dcp_owned_put_phases()[0],
+        ):
+            assert db.store_layout.holds_chunk(start)
+            assert start not in put
+            put[start] = db.store_layout.key_for(0, h)
+        held = [
+            start
+            for start, _, _ in db.process_tokens(token_len, hashes)
+            if db.store_layout.holds_chunk(start)
+        ]
+        assert held == [
+            start
+            for start in expected
+            if start // block % dcp_size == tp_rank % dcp_size
+        ]
+    assert put == expected
+
+    # A sub-block interleave keeps rank-local slices.
+    w = build(1, dcp_size, 1)
+    assert not w._dcp_block_owned
+    assert w.store_tp_size is None
+    assert "@dcp1@" in w._lookup_key_prefixes[0][1]
+
+
 @pytest.mark.parametrize("dcp_size", [1, 4])
 def test_worker_put_striding_covers_every_rank_get_namespace(
     tmp_path, monkeypatch, dcp_size
@@ -4929,6 +5035,7 @@ def _make_bare_worker(
     worker.num_kv_head = 1
     worker.pp_size = 1
     worker.pp_rank = 0
+    worker._dcp_block_owned = False
     # Minimal single-full-attention-group config so the coordinator-based
     # lookup path works (the connector no longer carries a legacy single-group
     # path; everything flows through the coordinator).

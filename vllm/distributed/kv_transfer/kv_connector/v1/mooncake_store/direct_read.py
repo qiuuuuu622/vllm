@@ -27,6 +27,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (
     ATTENTION_STORE_LAYOUTS,
     AttentionStoreLayout,
+    DcpBlockOwnedStoreLayout,
     HeadMajorStoreLayout,
     KeyMetadata,
     PoolKey,
@@ -113,6 +114,9 @@ class MooncakeStoreHandshakeMetadata(KVConnectorHandshakeMetadata):
     hash_block_size: int
     kv_cache_layout_name: str
     store_groups: tuple[WorkerDirectStoreGroupMeta, ...]
+    # Every DCP rank stores whole blocks, so the Store entries are those of the
+    # same engine without DCP.
+    dcp_block_owned: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -255,17 +259,21 @@ def build_worker_direct_read_state(
     dcp_size: int,
     hash_block_size: int,
     kv_cache_layout_name: str,
+    dcp_block_owned: bool = False,
 ) -> tuple[
     MooncakeStoreHandshakeMetadata | None,
     dict[str, LocalLayerRegion],
     dict[str, torch.Tensor],
     dict[str, AttentionSpec],
 ]:
-    """Build local layer regions and scheduler handshake metadata on a worker."""
+    """Build local layer regions and scheduler handshake metadata on a worker.
+
+    Under block-owned DCP, `kv_cache_groups` carry one rank's block size.
+    """
     local_regions: dict[str, LocalLayerRegion] = {}
     local_attn_tensors: dict[str, torch.Tensor] = {}
     local_attn_specs: dict[str, AttentionSpec] = {}
-    if pcp_size != 1 or dcp_size != 1:
+    if pcp_size != 1 or (dcp_size != 1 and not dcp_block_owned):
         return None, local_regions, local_attn_tensors, local_attn_specs
 
     prefix_cacheable_gids = kv_cache_config.prefix_cacheable_group_ids
@@ -283,6 +291,8 @@ def build_worker_direct_read_state(
             continue
         kv_gid = prefix_cacheable_gids[store_gid]
         layout = db.store_layout
+        if isinstance(layout, DcpBlockOwnedStoreLayout):
+            layout = layout.inner
         store_format = layout.store_format
         logical_tp_size = tp_size // repl_factor
         tp_replicated = repl_factor == tp_size
@@ -418,6 +428,7 @@ def build_worker_direct_read_state(
         hash_block_size=hash_block_size,
         kv_cache_layout_name=kv_cache_layout_name,
         store_groups=tuple(store_group_metas),
+        dcp_block_owned=dcp_block_owned,
     )
     return meta, local_regions, local_attn_tensors, local_attn_specs
 
@@ -436,7 +447,7 @@ def compile_direct_read_descriptor(
     stages_payload: list[dict[str, Any]] = []
     for pp_rank in range(expected_pp_size):
         meta = stages_by_pp[pp_rank]
-        if meta.pcp_size != 1 or meta.dcp_size != 1:
+        if meta.pcp_size != 1 or (meta.dcp_size != 1 and not meta.dcp_block_owned):
             return None
         for g in meta.store_groups:
             stages_payload.append(
@@ -467,7 +478,8 @@ def compile_direct_read_descriptor(
         "pp_size": stage0.pp_size,
         "tp_size": stage0.tp_size,
         "pcp_size": stage0.pcp_size,
-        "dcp_size": stage0.dcp_size,
+        # DCP of the Store entries, which block ownership makes DCP-free.
+        "dcp_size": 1,
         "hash_block_size": stage0.hash_block_size,
         "stages": stages_payload,
     }

@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_utils import resolve_dcp_kv_block_size
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 
 if TYPE_CHECKING:
@@ -78,6 +79,7 @@ def find_direct_bypass_connector_indices(
 
 def get_full_attention_bypass_groups(
     kv_cache_config: "KVCacheConfig",
+    dcp_world_size: int = 1,
 ) -> tuple[tuple[int, ...], tuple[int, ...], dict[int, int]]:
     """Return full-attention groups eligible for Mooncake direct bypass.
 
@@ -86,7 +88,8 @@ def get_full_attention_bypass_groups(
     recurrent states remain exact.
 
     Returns:
-        (fa_group_ids, fa_store_group_ids, group_block_sizes)
+        (fa_group_ids, fa_store_group_ids, group_block_sizes), where a group's
+        block spans the tokens of one block-table entry across DCP ranks.
 
     """
     transfer_ids = set(kv_cache_config.transfer_group_ids)
@@ -105,7 +108,7 @@ def get_full_attention_bypass_groups(
         ):
             fa_group_ids.append(gid)
             fa_store_group_ids.append(store_group_id_by_gid[gid])
-            group_block_sizes[gid] = group.block_size
+            group_block_sizes[gid] = resolve_dcp_kv_block_size(group, dcp_world_size)
     return tuple(fa_group_ids), tuple(fa_store_group_ids), group_block_sizes
 
 
@@ -114,12 +117,15 @@ def align_direct_decode_tokens(
     max_sequence_tokens: int,
     kv_cache_config: "KVCacheConfig",
     fallback_block_size: int,
+    dcp_world_size: int = 1,
 ) -> int:
     """Align `hit_tokens` down to full-attention block LCM, keeping at least
     the trailing delta token on NIXL."""
     if hit_tokens <= 0 or max_sequence_tokens <= 1:
         return 0
-    _, _, group_block_sizes = get_full_attention_bypass_groups(kv_cache_config)
+    _, _, group_block_sizes = get_full_attention_bypass_groups(
+        kv_cache_config, dcp_world_size
+    )
     if group_block_sizes:
         align = math.lcm(*group_block_sizes.values())
     elif kv_cache_config.kv_cache_groups:
@@ -137,6 +143,7 @@ def slice_prefill_blocks_for_nixl(
     num_computed_tokens: int,
     kv_cache_config: "KVCacheConfig",
     fallback_block_size: int,
+    dcp_world_size: int = 1,
 ) -> tuple[tuple[list[int], ...], int, list[int]]:
     """Trim Mooncake-covered leading full-attention blocks before NIXL handoff.
 
@@ -148,13 +155,17 @@ def slice_prefill_blocks_for_nixl(
 
     """
     direct_tokens = align_direct_decode_tokens(
-        hit_tokens, num_computed_tokens, kv_cache_config, fallback_block_size
+        hit_tokens,
+        num_computed_tokens,
+        kv_cache_config,
+        fallback_block_size,
+        dcp_world_size,
     )
     if direct_tokens <= 0:
         return block_ids, 0, []
 
     fa_group_ids, _, group_block_sizes = get_full_attention_bypass_groups(
-        kv_cache_config
+        kv_cache_config, dcp_world_size
     )
     fa_group_set = set(fa_group_ids)
 
@@ -238,10 +249,11 @@ def build_decode_skip_blocks(
     prefix_tokens: int,
     kv_cache_config: "KVCacheConfig",
     fallback_block_size: int,
+    dcp_world_size: int = 1,
 ) -> tuple[tuple[int, ...], tuple[int, ...], dict[int, int]]:
     """Compute per-group leading block skip counts on Decode for NIXL."""
     fa_group_ids, fa_store_group_ids, group_block_sizes = (
-        get_full_attention_bypass_groups(kv_cache_config)
+        get_full_attention_bypass_groups(kv_cache_config, dcp_world_size)
     )
     if not kv_cache_config.kv_cache_groups:
         block_size = max(1, fallback_block_size)

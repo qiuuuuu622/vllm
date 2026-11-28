@@ -489,6 +489,8 @@ def test_update_state_after_alloc_tracks_cached_blocks_per_group():
     scheduler._reqs_in_batch = set()
     scheduler._reqs_need_save = {}
     scheduler._reqs_need_recv = {}
+    scheduler._recv_fallbacks = {}
+    scheduler._direct_load_prefix_blocks = {}
     scheduler.use_host_buffer = False
     scheduler.is_bidirectional_kv_xfer_enabled = False
     scheduler._is_hma_required = False
@@ -525,6 +527,59 @@ def test_update_state_after_alloc_tracks_cached_blocks_per_group():
 
 
 @pytest.mark.cpu_test
+def test_split_load_offsets_start_past_the_mooncake_prefix():
+    """The NIXL part of a Mooncake direct-decode split load gets the blocks past
+    the Mooncake prefix; its DCP slices start there, and the whole-request
+    fallback pull starts at the local prefix-cache hit."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_scheduler import (
+        NixlPullConnectorScheduler,
+    )
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.core.kv_cache_utils import KVCacheBlock
+
+    scheduler = object.__new__(NixlPullConnectorScheduler)
+    scheduler._reqs_in_batch = set()
+    scheduler._reqs_need_save = {}
+    scheduler._reqs_need_recv = {}
+    scheduler._recv_fallbacks = {}
+    scheduler._direct_load_prefix_blocks = {}
+    scheduler.use_host_buffer = False
+    scheduler.is_bidirectional_kv_xfer_enabled = False
+    scheduler._is_hma_required = False
+    scheduler.kv_cache_config = MagicMock(
+        select_transfer_block_ids=lambda block_ids: block_ids
+    )
+
+    # Group 0 (full attention): 1 cached block, Mooncake reads blocks 1-3.
+    # Group 1 (SSM state) travels whole on NIXL.
+    full = KVCacheBlocks(
+        blocks=(
+            [KVCacheBlock(block_id=0, block_hash=object())]
+            + [KVCacheBlock(block_id=i) for i in range(1, 6)],
+            [KVCacheBlock(block_id=10)],
+        )
+    )
+    nixl_part = KVCacheBlocks(blocks=(full.blocks[0][4:], full.blocks[1]))
+    request = create_request(do_remote_prefill=True)
+
+    scheduler.set_direct_load_prefix_blocks(request.request_id, {0: 4})
+    scheduler.update_state_after_alloc(request, nixl_part, num_external_tokens=2)
+    scheduler.set_direct_load_fallback(request, full)
+
+    _, local_block_ids, local_num_computed_blocks, _ = scheduler._reqs_need_recv[
+        request.request_id
+    ]
+    assert list(local_block_ids) == [[4, 5], [10]]
+    assert local_num_computed_blocks == (4, 0)
+    fallback_block_ids, fallback_computed = scheduler._recv_fallbacks[
+        request.request_id
+    ]
+    assert list(fallback_block_ids) == [[1, 2, 3, 4, 5], [10]]
+    assert fallback_computed == (1, 0)
+    assert not scheduler._direct_load_prefix_blocks
+
+
+@pytest.mark.cpu_test
 def test_full_local_hit_is_not_awaited_by_the_scheduler():
     """A recv with num_external_tokens == 0 must not be flagged as awaited.
 
@@ -543,6 +598,8 @@ def test_full_local_hit_is_not_awaited_by_the_scheduler():
     scheduler._reqs_in_batch = set()
     scheduler._reqs_need_save = {}
     scheduler._reqs_need_recv = {}
+    scheduler._recv_fallbacks = {}
+    scheduler._direct_load_prefix_blocks = {}
     scheduler.use_host_buffer = False
     scheduler.is_bidirectional_kv_xfer_enabled = False
     scheduler._is_hma_required = False

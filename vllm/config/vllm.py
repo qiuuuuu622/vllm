@@ -3796,9 +3796,12 @@ class VllmConfig:
         if not self.parallel_config._allow_auto_resolve_cp_interleave_size:
             return
 
-        # Get the kernel block_size, but don't use resolve_kv_cache_block_size to avoid
-        # scaling by dcp_size (we need the local block_size here).
-        local_block_size = min(g.block_size for g in kv_cache_groups)
+        # The local (unscaled) block of the caches DCP shards by token position;
+        # unsharded caches keep every token on every rank.
+        sharded_block_sizes = [g.block_size for g in kv_cache_groups if g.dcp_sharded]
+        if not sharded_block_sizes:
+            return
+        local_block_size = min(sharded_block_sizes)
         if self.parallel_config.cp_kv_cache_interleave_size != local_block_size:
             interleave = self.parallel_config.cp_kv_cache_interleave_size
             self.parallel_config.cp_kv_cache_interleave_size = local_block_size

@@ -43,11 +43,13 @@ class DirectLoadHolds:
             meta,
             local_block_ids=meta.fallback_local_block_ids,
             local_physical_block_ids=meta.fallback_local_block_ids,
+            local_num_computed_blocks=meta.fallback_local_num_computed_blocks,
             remote=remote,
             awaiting_kvs=True,
             region_blocks_to_zero=None,
             covered_sub_blocks=None,
             fallback_local_block_ids=None,
+            fallback_local_num_computed_blocks=(),
         )
         self._holds[req_id] = _Hold(fallback)
 

@@ -12,6 +12,7 @@ and worker classes; the connector classes here only forward calls.
 * `NixlConnector` – backward-compatible alias for `NixlPullConnector`.
 """
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -427,6 +428,12 @@ class NixlPullConnector(NixlBaseConnector):
         return self.connector_worker.poll_finished_recving()
 
     # Mooncake direct-decode split loads (see nixl/direct_load.py).
+    def set_direct_load_prefix_blocks(
+        self, req_id: str, prefix_blocks: Mapping[int, int]
+    ) -> None:
+        assert isinstance(self.connector_scheduler, NixlPullConnectorScheduler)
+        self.connector_scheduler.set_direct_load_prefix_blocks(req_id, prefix_blocks)
+
     def set_direct_load_fallback(
         self, request: "Request", blocks: "KVCacheBlocks"
     ) -> None:

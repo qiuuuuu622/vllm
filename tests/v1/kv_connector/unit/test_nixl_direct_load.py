@@ -27,7 +27,9 @@ def _split_meta() -> ReqMeta:
             request_id="remote-req",
         ),
         awaiting_kvs=True,
+        local_num_computed_blocks=(6,),
         fallback_local_block_ids=([5, 6, 7, 8],),
+        fallback_local_num_computed_blocks=(4,),
     )
 
 
@@ -70,6 +72,7 @@ def test_mooncake_failure_pulls_the_whole_request(held_worker):
     assert worker.resolve_direct_load("req", ok=False) is True
     (fallback,) = worker.fallback_reads
     assert fallback.local_block_ids == ([5, 6, 7, 8],)
+    assert fallback.local_num_computed_blocks == (4,)
     assert fallback.remote.block_ids == ([1, 2, 3, 4],)
     # The whole-request pull carries P's notification instead.
     assert "req" not in worker._pending_recv_notifs

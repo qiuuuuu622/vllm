@@ -15,6 +15,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (  # noqa: E501
     AttentionStoreLayout,
+    DcpBlockOwnedStoreLayout,
     HeadMajorStoreLayout,
     KeyMetadata,
     MambaStoreLayout,
@@ -720,3 +721,65 @@ def test_tp_shared_layout_handles_kernel_blocked_compressed_states():
 
     assert sizes == [[8, 8, 8, 8]]
     assert _read_segments(addrs[0], sizes[0]) == bytes(range(32))
+
+
+@pytest.mark.parametrize(
+    ("cache_layout", "layout_cls"),
+    [
+        (KVCacheLayout.LBHNC, HeadMajorStoreLayout),
+        (KVCacheLayout.LBNHC, TokenMajorStoreLayout),
+    ],
+)
+@pytest.mark.cpu_test
+def test_dcp_block_owned_layout_matches_layout_without_dcp(cache_layout, layout_cls):
+    """Each DCP rank owns whole physical blocks of a logical block, and moves
+    the bytes and keys of a group that runs without DCP."""
+    block, dcp, num_chunks = 4, 2, 6
+    metadata = KeyMetadata("test-model", 0, 0, 0, 0)
+    chunks = [(c * block, (c + 1) * block) for c in range(num_chunks)]
+    chunks[-1] = (chunks[-1][0], chunks[-1][1] - 1)
+
+    def make_layout(num_blocks):
+        _, (cache,) = _physical_layer_views(cache_layout, 1, num_blocks, 1, block, 4)
+        layout = layout_cls(
+            metadata,
+            block_size=block,
+            hash_block_size=block,
+            local_tp_size=1,
+            store_tp_size=1,
+            tp_rank=0,
+            layer_specs=_attention_specs(1, block, 1),
+            store_chunk_size=block,
+        )
+        layout.register_kv_caches([cache], num_blocks=num_blocks)
+        return layout, cache
+
+    reference, ref_cache = make_layout(num_chunks)
+    ref_cache.copy_(torch.randn(ref_cache.shape).to(ref_cache.dtype))
+    addrs, sizes, _ = reference.prepare_values(
+        chunks, list(range(num_chunks)), [0] * num_chunks
+    )
+    expected = [_read_segments(a, s) for a, s in zip(addrs, sizes, strict=True)]
+
+    num_logical = cdiv(num_chunks, dcp)
+    # Logical blocks reuse one block id per rank, here in reverse order.
+    block_ids = list(range(num_logical))[::-1]
+    for rank in range(dcp):
+        inner, cache = make_layout(num_logical)
+        for logical, block_id in enumerate(block_ids):
+            if logical * dcp + rank < num_chunks:
+                cache[block_id].copy_(ref_cache[logical * dcp + rank])
+        owned = DcpBlockOwnedStoreLayout(inner, dcp, rank)
+        assert owned.block_size == block * dcp
+        held = [c for c, (start, _) in enumerate(chunks) if owned.holds_chunk(start)]
+        assert held == list(range(rank, num_chunks, dcp))
+        addrs, sizes, _ = owned.prepare_values(
+            [chunks[c] for c in held], block_ids, [0] * len(held)
+        )
+        values = [_read_segments(a, s) for a, s in zip(addrs, sizes, strict=True)]
+        assert values == [expected[c] for c in held]
+        assert owned.key_for(0, BlockHash(b"h")) == reference.key_for(
+            0, BlockHash(b"h")
+        )
+        with pytest.raises(ValueError, match="not held"):
+            owned.prepare_values([chunks[(rank + 1) % dcp]], block_ids, [0])
