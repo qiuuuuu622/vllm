@@ -108,6 +108,7 @@ from .utils import (
     EOS_TOKEN_ID,
     create_requests,
     create_scheduler,
+    mamba_layer,
     mock_kv,
     new_kv_cache_group,
     new_sliding_window_layer,
@@ -8830,6 +8831,50 @@ def test_async_load_reservation_prevents_wedge_e2e():
     assert b.request_id not in req_to_blocks
 
 
+def test_async_load_reservation_covers_the_ssm_state_pool():
+    """Parked async loads also reserve the decoupled SSM state blocks they need
+    to resume. Reserving only the primary pool let loads that each still needed
+    state blocks fill the SSM pool, so none could resume and nothing ran."""
+    block_size = 16
+    scheduler = create_scheduler(
+        block_size=block_size,
+        enable_prefix_caching=True,
+        mamba_layer_config=mamba_layer(
+            MambaSpec(block_size=block_size, shapes=((1, 1),), dtypes=(torch.float32,)),
+            enable_prefix_caching=True,
+            num_speculative_blocks=0,
+        ),
+        ssm_num_blocks=8,
+        use_kv_connector=mock_kv(matched_tokens=2 * block_size, is_async=True),
+    )
+    ssm_pool = scheduler.kv_cache_manager.ssm_block_pool
+    assert ssm_pool is not None
+    for request in create_requests(
+        num_requests=8, num_tokens=4 * block_size, block_size=block_size
+    ):
+        scheduler.add_request(request)
+
+    output = scheduler.schedule()
+    parked = list(scheduler._parked_reservations)
+    assert parked and all(
+        r.status == RequestStatus.WAITING_FOR_REMOTE_KVS for r in parked
+    )
+    # The admitted loads keep the state blocks they need to resume free.
+    assert ssm_pool.get_num_free_blocks() >= scheduler._parked_reserved_ssm_blocks > 0
+
+    scheduler.update_from_output(
+        output,
+        dataclasses.replace(
+            EMPTY_MODEL_RUNNER_OUTPUT,
+            kv_connector_output=KVConnectorOutput(
+                finished_recving={r.request_id for r in parked}
+            ),
+        ),
+    )
+    scheduler.schedule()
+    assert all(r.status == RequestStatus.RUNNING for r in parked)
+
+
 def test_async_load_admission_reads_parked_reservations_from_cache(monkeypatch):
     """Admitting an async KV load computes only its own reservation, not that of
     every load already parked, which made admissions quadratic in a burst."""
@@ -8849,7 +8894,11 @@ def test_async_load_admission_reads_parked_reservations_from_cache(monkeypatch):
 
     assert [call.args[0].request_id for call in remaining.call_args_list] == new_ids
     parked = scheduler._parked_reservations
-    assert scheduler._parked_reserved_blocks == sum(map(remaining, parked)) > 0
+    assert (
+        scheduler._parked_reserved_blocks
+        == sum(remaining(r).primary for r in parked)
+        > 0
+    )
 
 
 def test_failed_load_reservation_keeps_new_async_loads_out():
@@ -8913,7 +8962,8 @@ def _run_async_load_events(spec, num_spec_tokens, seed, on_demand):
     def check_reservations():
         parked = s._parked_reservations
         assert parked == {r: s._request_remaining_blocks(r) for r in parked}
-        assert s._parked_reserved_blocks == sum(parked.values())
+        assert s._parked_reserved_blocks == sum(b.primary for b in parked.values())
+        assert s._parked_reserved_ssm_blocks == sum(b.ssm for b in parked.values())
         if any(r.status != RequestStatus.WAITING_FOR_REMOTE_KVS for r in parked):
             events.add("promoted_load_held")
         # The queues' tally follows every transition too.

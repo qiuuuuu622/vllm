@@ -6,7 +6,7 @@ from collections import defaultdict, deque
 from collections.abc import Iterable
 from dataclasses import replace
 from math import lcm
-from typing import Any
+from typing import Any, NamedTuple
 
 from vllm.config import KVEventsConfig, VllmConfig
 from vllm.distributed.aux_output_connector.connector import (
@@ -103,6 +103,13 @@ from vllm.v1.token_buffer import extend_from_slice
 from vllm.v1.utils import record_function_or_nullcontext
 
 logger = init_logger(__name__)
+
+
+class _PoolBlocks(NamedTuple):
+    """Block counts of the primary KV pool and the decoupled SSM state pool."""
+
+    primary: int
+    ssm: int = 0
 
 
 class Scheduler(SchedulerInterface):
@@ -541,8 +548,19 @@ class Scheduler(SchedulerInterface):
         # Parked async KV loads can number thousands, so theirs are cached until
         # they are scheduled; prefill chunks are few and summed on demand.
         self._inflight_prefills: set[Request] = set()
-        self._parked_reservations: dict[Request, int] = {}
+        self._parked_reservations: dict[Request, _PoolBlocks] = {}
         self._parked_reserved_blocks = 0
+        self._parked_reserved_ssm_blocks = 0
+        # State blocks one request holds at most in the decoupled SSM pool.
+        self._ssm_blocks_per_request = (
+            sum(
+                group.max_allocated_blocks_per_request(vllm_config)
+                for group in kv_cache_config.kv_cache_groups
+                if group.ssm_state_pool
+            )
+            if kv_cache_config.has_decoupled_ssm_pool
+            else 0
+        )
 
         # Requests with an async KV load, by stage (KV_FETCH_STAGES).
         # None when not tracked (no KV connector, or no stats or load cap).
@@ -1660,37 +1678,42 @@ class Scheduler(SchedulerInterface):
                     )
 
                 reserved_blocks = 0
+                state_fits = True
                 if load_kv_async:
                     # An async load holds its blocks for the whole transfer with
                     # no forward progress and isn't preemptible here. Admit it
                     # only if it fits in (free - other in-flight reservations)
-                    # plus its own spec decode step blocks, to avoid deadlock and
-                    # predictable preemptions.
-                    reserved_blocks = (
-                        self._inflight_prefill_reserved_blocks()
-                        + self._spec_decode_step_blocks
-                    )
+                    # plus its own spec decode step blocks, and a request's whole
+                    # state footprint fits beside the SSM reservations, to avoid
+                    # deadlock and predictable preemptions.
+                    reserved = self._inflight_prefill_reserved_blocks()
+                    reserved_blocks = reserved.primary + self._spec_decode_step_blocks
+                    state_fits = self._ssm_state_fits(reserved.ssm)
 
                 # Replayed tokens are already counted in the adopted hit; a
                 # chunk that ends inside the replayed range needs no new slots.
                 num_tokens_past_hit = max(num_new_tokens - num_replay_tokens, 0)
-                new_blocks = self.kv_cache_manager.allocate_slots(
-                    request,
-                    num_tokens_past_hit,
-                    num_new_computed_tokens=num_new_local_computed_tokens,
-                    new_computed_blocks=new_computed_blocks,
-                    num_lookahead_tokens=effective_lookahead_tokens,
-                    num_external_computed_tokens=num_external_computed_tokens,
-                    delay_cache_blocks=load_kv_async,
-                    skip_zeroing_group_ids=(
-                        self.connector.get_loaded_kv_cache_group_ids(request)
-                        if load_kv_async and self.connector is not None
-                        else ()
-                    ),
-                    num_encoder_tokens=num_encoder_tokens,
-                    full_sequence_must_fit=self.scheduler_reserve_full_isl,
-                    reserved_blocks=reserved_blocks,
-                    has_scheduled_reqs=bool(self.running),
+                new_blocks = (
+                    self.kv_cache_manager.allocate_slots(
+                        request,
+                        num_tokens_past_hit,
+                        num_new_computed_tokens=num_new_local_computed_tokens,
+                        new_computed_blocks=new_computed_blocks,
+                        num_lookahead_tokens=effective_lookahead_tokens,
+                        num_external_computed_tokens=num_external_computed_tokens,
+                        delay_cache_blocks=load_kv_async,
+                        skip_zeroing_group_ids=(
+                            self.connector.get_loaded_kv_cache_group_ids(request)
+                            if load_kv_async and self.connector is not None
+                            else ()
+                        ),
+                        num_encoder_tokens=num_encoder_tokens,
+                        full_sequence_must_fit=self.scheduler_reserve_full_isl,
+                        reserved_blocks=reserved_blocks,
+                        has_scheduled_reqs=bool(self.running),
+                    )
+                    if state_fits
+                    else None
                 )
 
                 if new_blocks is None:
@@ -3952,22 +3975,29 @@ class Scheduler(SchedulerInterface):
             }
         return delay_free or partial_tail_delay, kv_xfer_params
 
-    def _request_remaining_blocks(self, request: Request) -> int:
-        """Blocks `request` still needs to hold its full sequence and be promoted."""
+    def _request_remaining_blocks(self, request: Request) -> _PoolBlocks:
+        """Blocks of each pool `request` still needs to hold its full sequence and
+        be promoted."""
         full_num_tokens = min(request.num_tokens, self.max_model_len)
         num_tokens = full_num_tokens
         if self.num_spec_tokens:
             num_tokens += 1 + self.num_spec_tokens + self.num_lookahead_tokens
-        return self.kv_cache_manager.coordinator.get_num_blocks_to_allocate(
+        kv_cache_manager = self.kv_cache_manager
+        by_pool = kv_cache_manager.coordinator.get_num_blocks_to_allocate_by_pool(
             request_id=request.request_id,
             num_tokens=num_tokens,
-            new_computed_blocks=self.kv_cache_manager.empty_kv_cache_blocks.blocks,
+            new_computed_blocks=kv_cache_manager.empty_kv_cache_blocks.blocks,
             num_encoder_tokens=0,
             total_computed_tokens=request.num_computed_tokens,
             num_local_computed_tokens=request.num_computed_tokens,
             num_tokens_main_model=full_num_tokens,
             apply_admission_cap=True,
             prefill_end=max(request.num_prompt_tokens, request.num_tokens - 1),
+        )
+        ssm_pool = kv_cache_manager.ssm_block_pool
+        return _PoolBlocks(
+            by_pool[kv_cache_manager.block_pool],
+            by_pool[ssm_pool] if ssm_pool is not None else 0,
         )
 
     def _set_kv_fetch_stage(self, request: Request, stage: str | None) -> None:
@@ -3980,10 +4010,25 @@ class Scheduler(SchedulerInterface):
                 kv_fetch_stages[request] = stage
                 self._kv_fetch_counts[stage] += 1
 
-    def _inflight_prefill_reserved_blocks(self) -> int:
-        """Num blocks in-flight prefills still need to finish (their reservation)."""
-        return self._parked_reserved_blocks + sum(
-            self._request_remaining_blocks(req) for req in self._inflight_prefills
+    def _inflight_prefill_reserved_blocks(self) -> _PoolBlocks:
+        """Blocks of each pool in-flight prefills still need to finish (their
+        reservation)."""
+        primary = self._parked_reserved_blocks
+        ssm = self._parked_reserved_ssm_blocks
+        for req in self._inflight_prefills:
+            remaining = self._request_remaining_blocks(req)
+            primary += remaining.primary
+            ssm += remaining.ssm
+        return _PoolBlocks(primary, ssm)
+
+    def _ssm_state_fits(self, reserved_ssm_blocks: int) -> bool:
+        """Whether the decoupled SSM pool keeps a request's whole state footprint
+        free beside `reserved_ssm_blocks`: a parked load holds its loaded state,
+        and resuming it allocates the rest of the footprint."""
+        ssm_pool = self.kv_cache_manager.ssm_block_pool
+        return ssm_pool is None or (
+            ssm_pool.get_num_free_blocks() - reserved_ssm_blocks
+            >= self._ssm_blocks_per_request
         )
 
     def _reserve_parked(self, request: Request) -> None:
@@ -3994,12 +4039,15 @@ class Scheduler(SchedulerInterface):
             self._inflight_prefills.add(request)
             return
         blocks = self._request_remaining_blocks(request)
-        cached = self._parked_reservations.get(request, 0)
-        self._parked_reserved_blocks += blocks - cached
+        cached = self._parked_reservations.get(request, _PoolBlocks(0))
+        self._parked_reserved_blocks += blocks.primary - cached.primary
+        self._parked_reserved_ssm_blocks += blocks.ssm - cached.ssm
         self._parked_reservations[request] = blocks
 
     def _unreserve_parked(self, request: Request) -> None:
-        self._parked_reserved_blocks -= self._parked_reservations.pop(request, 0)
+        cached = self._parked_reservations.pop(request, _PoolBlocks(0))
+        self._parked_reserved_blocks -= cached.primary
+        self._parked_reserved_ssm_blocks -= cached.ssm
 
     def _load_restores_replay_window(self, request: Request) -> bool:
         """Whether the KV connector's load for `request` restores every DSV41

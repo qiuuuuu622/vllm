@@ -89,6 +89,7 @@ def create_scheduler(
     ec_role: str | None = None,
     kv_cache_layer_config: KVCacheLayerConfig | None = None,
     mamba_layer_config: KVCacheLayerConfig | None = None,
+    ssm_num_blocks: int | None = None,
     runner: RunnerOption = "auto",
     per_request_spec_decode_metrics: str = "none",
     cache_aware_admission_window: int = 0,
@@ -116,6 +117,8 @@ def create_scheduler(
       long_prefill_token_threshold: cap on prefill chunk size
       long_prefill_token_threshold_adaptive: floor the cap at a
                              fair share of the token budget
+      ssm_num_blocks: give the Mamba group its own state pool of this
+                             many blocks (decoupled SSM/KV pages)
 
     Returns:
       {class}`Scheduler` instance
@@ -248,10 +251,17 @@ def create_scheduler(
         )
     kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,  # A large number of blocks to hold all requests
+        ssm_num_blocks=ssm_num_blocks,
         kv_cache_tensors=[],
         kv_cache_groups=[new_kv_cache_group(["layer"], kv_cache_layer_config)]
         + (
-            [new_kv_cache_group(["mamba"], mamba_layer_config)]
+            [
+                new_kv_cache_group(
+                    ["mamba"],
+                    mamba_layer_config,
+                    ssm_state_pool=ssm_num_blocks is not None,
+                )
+            ]
             if mamba_layer_config
             else []
         ),
