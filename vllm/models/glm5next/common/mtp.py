@@ -10,6 +10,7 @@ from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import VllmConfig
 from vllm.config.kernel import NATIVE_MEGA_MOE_BACKENDS
 from vllm.model_executor.layers.fused_moe import (
+    expert_params_lookup,
     fused_moe_make_expert_params_mapping,
 )
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -360,6 +361,7 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
             num_redundant_experts=self.num_redundant_experts,
             routed_experts_prefix="" if self.use_mega_moe else "routed_experts",
         )
+        expert_params_for = expert_params_lookup(expert_params_mapping)
 
         params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
@@ -419,10 +421,8 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
                 break
             else:
                 is_expert_weight = False
-                for mapping in expert_params_mapping:
+                for mapping in expert_params_for(name):
                     param_name, weight_name, expert_id, shard_id = mapping  # type: ignore[assignment]
-                    if weight_name not in name:
-                        continue
                     is_expert_weight = True
                     name_mapped = name.replace(weight_name, param_name)
                     param = params_dict[name_mapped]

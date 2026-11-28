@@ -4,6 +4,7 @@
 from collections.abc import Callable
 from typing import Any
 
+import regex as re
 import torch
 
 from vllm._aiter_ops import rocm_aiter_ops
@@ -488,6 +489,29 @@ def FusedMoEFactory(
     )
 
     return runner
+
+
+_EXPERT_WEIGHT_NAME = re.compile(r"experts\.\d+\.[^.]+\.(?:base_layer\.)?")
+
+
+def expert_params_lookup(
+    expert_params_mapping: list[tuple[str, str, int, str]],
+) -> Callable[[str], list[tuple[str, str, int, str]]]:
+    """Map a checkpoint tensor name to the mapping entries whose `weight_name` it
+    contains, in mapping order. Replaces a scan of every entry per tensor, which
+    a checkpoint with ~10^5 expert tensors and ~10^3 entries makes a multi-second
+    startup cost; names without an indexed `experts.<id>.<proj>.` part scan."""
+    by_weight_name: dict[str, list[tuple[str, str, int, str]]] = {}
+    for entry in expert_params_mapping:
+        by_weight_name.setdefault(entry[1], []).append(entry)
+
+    def lookup(name: str) -> list[tuple[str, str, int, str]]:
+        match = _EXPERT_WEIGHT_NAME.search(name)
+        if match is not None and (hit := by_weight_name.get(match.group(0))):
+            return hit
+        return [entry for entry in expert_params_mapping if entry[1] in name]
+
+    return lookup
 
 
 def fused_moe_make_expert_params_mapping(
