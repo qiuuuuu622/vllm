@@ -28,6 +28,7 @@ from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.base import KVConnectorBase
     from vllm.sampling_params import SamplingParams
+    from vllm.v1.request import Request
 
 logger = init_logger(__name__)
 
@@ -86,10 +87,15 @@ def get_max_offload_tokens(kv_transfer_params: dict[str, Any] | None) -> int | N
     return None
 
 
-def clip_ssm_state_blocks(blocks: list[int], num_spec_blocks: int) -> list[int]:
-    """Drop speculative scratch slots and keep only the running-state slot."""
+def clip_ssm_state_blocks(
+    blocks: list[int], num_spec_blocks: int, request: "Request"
+) -> list[int]:
+    """Drop speculative scratch slots and keep only the running-state slot. A
+    request that never verifies drafts is laid out without scratch slots."""
     if not blocks:
         return blocks
+    if request.single_token_output:
+        num_spec_blocks = 0
     # Keep at least the running-state slot, even before scratch allocation.
     if num_scratch := min(num_spec_blocks, len(blocks) - 1):
         blocks = blocks[:-num_scratch]

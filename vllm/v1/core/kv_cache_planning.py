@@ -326,6 +326,14 @@ def _plan_decoupled_ssm_pool_blocks(
             if available_memory > min_attn_bytes
             else min_ssm_blocks
         )
+        fraction = getattr(
+            vllm_config.cache_config, "ssm_state_pool_memory_fraction", None
+        )
+        if fraction is not None:
+            # An explicit share replaces the concurrency-based sizing.
+            desired_ssm_blocks = budgeted_ssm_blocks = (
+                int(available_memory * fraction) // ssm_bytes_per_block
+            )
         ssm_num_blocks = max(
             min_ssm_blocks,
             min(desired_ssm_blocks, max_ssm_blocks, budgeted_ssm_blocks),

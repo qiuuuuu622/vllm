@@ -381,6 +381,12 @@ class Request:
             return sp.prompt_logprob_start or 0
         return None
 
+    @property
+    def single_token_output(self) -> bool:
+        """Whether the request ends with its first sampled token and so never
+        runs a decode step: pooling, or a P/D producer's prefill."""
+        return self.max_tokens == 1
+
     def is_finished(self) -> bool:
         return RequestStatus.is_finished(self.status)
 

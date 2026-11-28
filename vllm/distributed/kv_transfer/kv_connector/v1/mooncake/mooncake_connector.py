@@ -1091,6 +1091,7 @@ class MooncakeConnectorScheduler:
     def get_sw_clipped_blocks(
         self,
         block_ids: tuple[list[int], ...] | list[list[int]],
+        request: "Request",
     ) -> list[list[int]]:
         """Clip per-group block IDs to the blocks P/D exchange.
 
@@ -1110,7 +1111,7 @@ class MooncakeConnectorScheduler:
             if n_sw := self.blocks_per_sw[i]:
                 blocks = blocks[-n_sw:]
             elif (n_spec_blocks := self._ssm_spec_blocks[i]) is not None:
-                blocks = clip_ssm_state_blocks(blocks, n_spec_blocks)
+                blocks = clip_ssm_state_blocks(blocks, n_spec_blocks, request)
             clipped.append(blocks)
         return clipped
 
@@ -1255,7 +1256,9 @@ class MooncakeConnectorScheduler:
                     if num_external_tokens > 0
                     else ()
                 )
-                local_block_ids = self.get_sw_clipped_blocks(unhashed_block_ids)
+                local_block_ids = self.get_sw_clipped_blocks(
+                    unhashed_block_ids, request
+                )
                 # Get unhashed blocks to pull from remote.
                 self._reqs_need_recv[request.request_id] = (request, local_block_ids)
                 if not any(local_block_ids):
@@ -1378,7 +1381,7 @@ class MooncakeConnectorScheduler:
         if delay_free_blocks:
             self._reqs_need_send[request.request_id] = (
                 request,
-                self.get_sw_clipped_blocks(block_ids),
+                self.get_sw_clipped_blocks(block_ids, request),
             )
 
         return delay_free_blocks, None

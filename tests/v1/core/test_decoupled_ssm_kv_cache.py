@@ -27,6 +27,7 @@ import torch
 from tests.v1.core.utils import full_layer, mamba_layer
 from tests.v1.kv_connector.unit.utils import create_vllm_config, expand_strided_descs
 from vllm.config import CacheConfig
+from vllm.distributed.kv_transfer.kv_connector.utils import clip_ssm_state_blocks
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker as bw
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     NixlAgentMetadata,
@@ -54,6 +55,7 @@ from vllm.v1.core.kv_cache_planning import (
 )
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
+    KVCacheBlock,
     KVCacheBlockCopy,
     generate_scheduler_kv_cache_config,
     get_kv_cache_capacity,
@@ -107,6 +109,7 @@ def _make_planning_config(
     enable_prefix_caching: bool = True,
     decouple_ssm_kv_pages: bool = False,
     ssm_state_pool_checkpoint_slots: int | None = None,
+    ssm_state_pool_memory_fraction: float | None = None,
     layout: KVCacheLayout = KVCacheLayout.LBNHC,
     tp_size: int = 1,
     pp_size: int = 1,
@@ -130,6 +133,7 @@ def _make_planning_config(
             prefix_match_unit=None,
             decouple_ssm_kv_pages=decouple_ssm_kv_pages,
             ssm_state_pool_checkpoint_slots=ssm_state_pool_checkpoint_slots,
+            ssm_state_pool_memory_fraction=ssm_state_pool_memory_fraction,
             mamba_block_size=block_size if enable_prefix_caching else max_model_len,
             mamba_page_size_padded=None,
             kv_cache_dtype_skip_layers=[],
@@ -670,6 +674,33 @@ def test_get_kv_cache_configs_separates_mla_and_kda_pools(mla_block_size: int):
         assert allocated[name].shape == (small_kv_cfg.ssm_num_blocks, 1, 1, kda_page)
 
 
+@pytest.mark.parametrize("fraction", [0.1, 0.5])
+def test_ssm_state_pool_memory_fraction_sets_the_split(fraction: float):
+    """An explicit SSM share sizes the state pool by memory, not by
+    max_num_seqs, and leaves the rest to attention pages. The context is short
+    enough that one full-length request never caps the share."""
+    vllm_config = _make_planning_config(
+        block_size=256,
+        max_model_len=262144,
+        max_num_seqs=128,
+        decouple_ssm_kv_pages=True,
+        ssm_state_pool_memory_fraction=fraction,
+        tp_size=4,
+    )
+    layers = _glm53_flash_layer_configs(
+        mla_block_size=256, tp_size=4, num_mla_layers=11, num_kda_layers=34
+    )
+    groups = get_global_kv_cache_groups(vllm_config, [layers])
+    avail_bytes = int(13.29 * GiB_bytes)
+    cfg = get_kv_cache_configs(vllm_config, [layers], [avail_bytes], groups)[0]
+
+    ssm_bytes = sum(t.size for t in cfg.kv_cache_tensors if t.ssm_state_pool)
+    attn_bytes = sum(t.size for t in cfg.kv_cache_tensors if not t.ssm_state_pool)
+    ssm_block_bytes = ssm_bytes // cfg.ssm_num_blocks
+    assert abs(ssm_bytes - fraction * avail_bytes) < ssm_block_bytes
+    assert ssm_bytes + attn_bytes <= avail_bytes
+
+
 def test_default_coupled_mode_remains_single_pool():
     """With decouple_ssm_kv_pages=False, existing coupled grouping is unchanged."""
     vllm_config = _make_planning_config(
@@ -752,9 +783,16 @@ def test_decoupled_kv_cache_configs_pp_convergence():
     assert sched_cfg.ssm_num_blocks == configs[0].ssm_num_blocks
 
 
-def _make_req(req_id: str, seed: int, n_tokens: int, block_size: int) -> Request:
+def _make_req(
+    req_id: str,
+    seed: int,
+    n_tokens: int,
+    block_size: int,
+    single_token_output: bool = False,
+) -> Request:
     req = MagicMock(spec=Request)
     req.request_id = req_id
+    req.single_token_output = single_token_output
     req.num_tokens = n_tokens
     req.num_prompt_tokens = n_tokens
     req.num_computed_tokens = 0
@@ -944,6 +982,89 @@ def test_held_request_releases_speculative_ssm_slots():
     for req in reqs[:2]:
         mgr.free(req)
     assert mgr.ssm_block_pool.get_num_free_blocks() == free_before + 2
+
+
+def test_single_token_request_holds_no_scratch_ssm_slots():
+    """A request that ends with its first token never verifies drafts: it is
+    laid out without speculative scratch slots in every chunk, including a
+    chunk that advances less than the scratch window, and its transferable
+    state is its running state."""
+    block_size = 64
+    mla_spec = MLAAttentionSpec(
+        block_size=block_size, num_kv_heads=1, head_size=64, dtype=torch.bfloat16
+    )
+    kda_spec = MambaSpec(
+        block_size=block_size,
+        shapes=((3, 24), (4, 8, 8)),
+        dtypes=(torch.bfloat16, torch.float32),
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    num_spec = 2
+    kv_cfg = KVCacheConfig(
+        num_blocks=64,
+        ssm_num_blocks=16,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroup(
+                {"layer.0.mla": mla_spec},
+                FullAttentionManager.config(),
+                block_size,
+                ssm_state_pool=False,
+            ),
+            KVCacheGroup(
+                {"layer.1.kda": kda_spec},
+                MambaManager.config(
+                    enable_prefix_caching=True, num_speculative_blocks=num_spec
+                ),
+                block_size,
+                ssm_state_pool=True,
+            ),
+        ],
+    )
+    vllm_cfg = _make_planning_config(
+        block_size=block_size,
+        max_model_len=1024,
+        max_num_seqs=4,
+        decouple_ssm_kv_pages=True,
+    )
+    sched_bs, hash_bs = resolve_kv_cache_block_sizes(kv_cfg, vllm_cfg)
+    mgr = KVCacheManager(
+        kv_cache_config=kv_cfg,
+        max_model_len=1024,
+        scheduler_block_size=sched_bs,
+        hash_block_size=hash_bs,
+        enable_caching=True,
+    )
+    assert mgr.ssm_block_pool is not None
+    ssm = mgr.coordinator.single_type_managers[1]
+
+    decoding = _make_req("decoding", 0, 5 * block_size, block_size)
+    single = _make_req(
+        "single", 5000, 5 * block_size, block_size, single_token_output=True
+    )
+    for req in (decoding, single):
+        # A four-block chunk, then a one-block tail.
+        assert mgr.allocate_slots(req, num_new_tokens=4 * block_size) is not None
+        req.num_computed_tokens = 4 * block_size
+        assert mgr.allocate_slots(req, num_new_tokens=block_size) is not None
+
+    def live(req: Request) -> list[KVCacheBlock]:
+        return [b for b in ssm.req_to_blocks[req.request_id] if not b.is_null]
+
+    assert len(ssm.req_to_blocks["decoding"]) == 5 + num_spec
+    assert len(ssm.req_to_blocks["single"]) == 5
+    assert len(live(decoding)) - len(live(single)) == num_spec
+    state = ssm.req_to_blocks["single"][-1]
+    assert not state.is_null
+    single_ids = [b.block_id for b in ssm.req_to_blocks["single"]]
+    assert clip_ssm_state_blocks(single_ids, num_spec, single) == [state.block_id]
+    assert mgr.release_speculative_blocks("single") == []
+
+    free_before = mgr.ssm_block_pool.get_num_free_blocks()
+    held = len(live(single))
+    mgr.free(single)
+    assert mgr.ssm_block_pool.get_num_free_blocks() == free_before + held
+    assert "single" not in ssm._no_scratch_reqs
 
 
 # ---------------------------------------------------------------------------

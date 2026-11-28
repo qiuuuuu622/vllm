@@ -164,7 +164,7 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
                         else ()
                     )
                     local_block_ids = self.get_exchange_clipped_blocks(
-                        unhashed_local_block_ids
+                        unhashed_local_block_ids, request
                     )
                     # Blocks before the pulled ones, per KV cache group: the local
                     # prefix-cache hit, or the prefix a Mooncake split load reads.
@@ -218,7 +218,7 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             return
         self._recv_fallbacks[request.request_id] = (
             self.get_exchange_clipped_blocks(
-                blocks.get_unhashed_block_ids_all_groups()
+                blocks.get_unhashed_block_ids_all_groups(), request
             ),
             _num_cached_blocks(blocks),
         )
@@ -304,7 +304,7 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             # trimming down after allocating for the whole sequence length. Empty
             # blocks are always at the start of the list.
             # Here we "unpad" blocks to send the actual remote blocks to be read.
-            block_ids = self.get_exchange_clipped_blocks(block_ids)
+            block_ids = self.get_exchange_clipped_blocks(block_ids, request)
             remote_num_tokens = request.num_computed_tokens
 
         params_out: dict[str, Any] = dict(

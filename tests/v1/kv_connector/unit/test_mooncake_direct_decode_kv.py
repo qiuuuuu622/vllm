@@ -131,6 +131,12 @@ def _make_hybrid_kv_cache_config(block_size: int = 64) -> KVCacheConfig:
     )
 
 
+class _RequestStub(SimpleNamespace):
+    @property
+    def single_token_output(self) -> bool:
+        return getattr(self, "max_tokens", None) == 1
+
+
 def _make_request(
     req_id: str,
     num_tokens: int,
@@ -141,7 +147,7 @@ def _make_request(
 ) -> SimpleNamespace:
     num_hashes = max(1, (num_tokens + block_size - 1) // block_size)
     tokens = list(range(num_tokens))
-    req = SimpleNamespace(
+    req = _RequestStub(
         request_id=req_id,
         req_id=req_id,
         num_tokens=num_tokens,

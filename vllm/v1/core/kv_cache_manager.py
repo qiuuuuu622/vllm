@@ -541,6 +541,8 @@ class KVCacheManager:
                 "num_new_tokens must be greater than 0 when there are no "
                 "computed tokens to adopt"
             )
+        if request.single_token_output:
+            self.coordinator.skip_speculative_blocks(request.request_id)
 
         if new_computed_blocks is not None:
             new_computed_block_list = new_computed_blocks.blocks

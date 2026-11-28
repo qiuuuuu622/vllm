@@ -551,15 +551,20 @@ class Scheduler(SchedulerInterface):
         self._parked_reservations: dict[Request, _PoolBlocks] = {}
         self._parked_reserved_blocks = 0
         self._parked_reserved_ssm_blocks = 0
-        # State blocks one request holds at most in the decoupled SSM pool.
-        self._ssm_blocks_per_request = (
-            sum(
-                group.max_allocated_blocks_per_request(vllm_config)
-                for group in kv_cache_config.kv_cache_groups
-                if group.ssm_state_pool
-            )
+        # State blocks one request holds at most in the decoupled SSM pool, and
+        # the speculative scratch share of them.
+        ssm_groups = (
+            [g for g in kv_cache_config.kv_cache_groups if g.ssm_state_pool]
             if kv_cache_config.has_decoupled_ssm_pool
-            else 0
+            else []
+        )
+        self._ssm_blocks_per_request = sum(
+            group.max_allocated_blocks_per_request(vllm_config) for group in ssm_groups
+        )
+        self._ssm_scratch_blocks_per_request = sum(
+            group.manager_config.params.num_speculative_blocks
+            for group in ssm_groups
+            if isinstance(group.manager_config.params, MambaManager.Params)
         )
 
         # Requests with an async KV load, by stage (KV_FETCH_STAGES).
@@ -1695,7 +1700,7 @@ class Scheduler(SchedulerInterface):
                     # deadlock and predictable preemptions.
                     reserved = self._inflight_prefill_reserved_blocks()
                     reserved_blocks = reserved.primary + self._spec_decode_step_blocks
-                    state_fits = self._ssm_state_fits(reserved.ssm)
+                    state_fits = self._ssm_state_fits(request, reserved.ssm)
 
                 # Replayed tokens are already counted in the adopted hit; a
                 # chunk that ends inside the replayed range needs no new slots.
@@ -4028,15 +4033,18 @@ class Scheduler(SchedulerInterface):
             ssm += remaining.ssm
         return _PoolBlocks(primary, ssm)
 
-    def _ssm_state_fits(self, reserved_ssm_blocks: int) -> bool:
-        """Whether the decoupled SSM pool keeps a request's whole state footprint
+    def _ssm_state_fits(self, request: Request, reserved_ssm_blocks: int) -> bool:
+        """Whether the decoupled SSM pool keeps `request`'s whole state footprint
         free beside `reserved_ssm_blocks`: a parked load holds its loaded state,
-        and resuming it allocates the rest of the footprint."""
+        and resuming it allocates the rest of the footprint. A request that
+        never verifies drafts holds no scratch slots."""
         ssm_pool = self.kv_cache_manager.ssm_block_pool
-        return ssm_pool is None or (
-            ssm_pool.get_num_free_blocks() - reserved_ssm_blocks
-            >= self._ssm_blocks_per_request
-        )
+        if ssm_pool is None:
+            return True
+        footprint = self._ssm_blocks_per_request
+        if request.single_token_output:
+            footprint -= self._ssm_scratch_blocks_per_request
+        return ssm_pool.get_num_free_blocks() - reserved_ssm_blocks >= footprint
 
     def _reserve_parked(self, request: Request) -> None:
         """Cache a parked async KV load's reservation. Set when parked and refreshed

@@ -1935,6 +1935,9 @@ class MambaManager(SingleTypeKVCacheManager):
         )
         self.prefix_caching = params.enable_prefix_caching
         self.num_speculative_blocks: int = params.num_speculative_blocks
+        # Requests that never verify drafts are laid out without the trailing
+        # scratch slots.
+        self._no_scratch_reqs: set[str] = set()
         self.prefill_checkpoint_alignment = params.prefill_checkpoint_alignment
         self.has_prefill_checkpoint_blocks = (
             self.prefix_caching and params.num_prefill_checkpoint_blocks > 0
@@ -2216,7 +2219,8 @@ class MambaManager(SingleTypeKVCacheManager):
                 or blocks[checkpoint_idx].is_null
                 or (
                     request_id in self._allocated_block_reqs
-                    and checkpoint_idx >= len(blocks) - self.num_speculative_blocks
+                    and checkpoint_idx
+                    >= len(blocks) - self.num_scratch_blocks(request_id)
                 )
             )
         )
@@ -2244,8 +2248,8 @@ class MambaManager(SingleTypeKVCacheManager):
         if not self.prefix_caching:
             # Allocate extra `num_speculative_blocks` blocks for
             # speculative decoding (MTP/EAGLE) with linear attention.
-            if self.num_speculative_blocks > 0:
-                num_tokens += self.group_block_size * self.num_speculative_blocks
+            if num_scratch := self.num_scratch_blocks(request_id):
+                num_tokens += self.group_block_size * num_scratch
             return super().get_num_blocks_to_allocate(
                 request_id,
                 num_tokens,
@@ -2266,9 +2270,9 @@ class MambaManager(SingleTypeKVCacheManager):
 
             # NOTE(tdouble): this is an over-estimate of how many blocks we need because
             # num_tokens can include draft tokens that will later be rejected.
-            num_required_blocks = (
-                cdiv(num_tokens, self.block_size) + self.num_speculative_blocks
-            )
+            num_required_blocks = cdiv(
+                num_tokens, self.block_size
+            ) + self.num_scratch_blocks(request_id)
             num_new_blocks = (
                 num_required_blocks
                 - len(new_computed_blocks)
@@ -2315,7 +2319,7 @@ class MambaManager(SingleTypeKVCacheManager):
                 blocks_allocated = request_id in self._allocated_block_reqs
                 physical_block_cap = 1 + int(has_partial_hit) + checkpoint_block
                 if not blocks_allocated:
-                    physical_block_cap += self.num_speculative_blocks
+                    physical_block_cap += self.num_scratch_blocks(request_id)
                 num_new_blocks = min(num_new_blocks, physical_block_cap)
 
             num_evictable_computed_blocks = self._get_num_evictable_blocks(
@@ -2329,8 +2333,8 @@ class MambaManager(SingleTypeKVCacheManager):
         if not self.prefix_caching:
             # Allocate extra `num_speculative_blocks` blocks for
             # speculative decoding (MTP/EAGLE) with linear attention.
-            if self.num_speculative_blocks > 0:
-                num_tokens += self.block_size * self.num_speculative_blocks
+            if num_scratch := self.num_scratch_blocks(request_id):
+                num_tokens += self.block_size * num_scratch
             return super().allocate_new_blocks(
                 request_id, num_tokens, num_tokens_main_model
             )
@@ -2342,11 +2346,10 @@ class MambaManager(SingleTypeKVCacheManager):
             # mamba layers.
             num_tokens = num_tokens_main_model
             req_blocks: list[KVCacheBlock] = self.req_to_blocks[request_id]
+            num_scratch = self.num_scratch_blocks(request_id)
             # NOTE(tdouble): this is an over-estimate of how many blocks we need because
             # num_tokens can include draft tokens that will later be rejected.
-            num_required_blocks = (
-                cdiv(num_tokens, self.block_size) + self.num_speculative_blocks
-            )
+            num_required_blocks = cdiv(num_tokens, self.block_size) + num_scratch
             checkpoint_block = int(request_id in self._checkpoints)
             partial_hit = self._partial_hit_reqs.get(request_id)
             has_partial_hit = partial_hit is not None
@@ -2365,18 +2368,16 @@ class MambaManager(SingleTypeKVCacheManager):
                 # Record the last state block
                 if blocks_allocated:
                     # We always save the running state at the last
-                    # (1 + num_speculative_blocks) block
+                    # (1 + num_scratch) block
                     self.last_state_block_idx[request_id] = (
-                        prev_block_len - 1 - self.num_speculative_blocks
+                        prev_block_len - 1 - num_scratch
                     )
                 elif prev_block_len > 0:
                     # When a new request hits the prefix cache, the last block
                     # saves the hit state.
                     self.last_state_block_idx[request_id] = prev_block_len - 1
 
-                num_skipped_blocks = (
-                    num_required_blocks - self.num_speculative_blocks - 1
-                )
+                num_skipped_blocks = num_required_blocks - num_scratch - 1
                 # null blocks
                 if prev_block_len < num_skipped_blocks:
                     # minus the internal checkpoint block
@@ -2391,7 +2392,7 @@ class MambaManager(SingleTypeKVCacheManager):
                     # behind. In a checkpoint step, one at the checkpoint index
                     # stays: the worker exports the checkpoint into that column.
                     for block_idx in range(
-                        prev_block_len - self.num_speculative_blocks, prev_block_len
+                        prev_block_len - num_scratch, prev_block_len
                     ):
                         if block_idx < num_skipped_blocks - checkpoint_block:
                             self._relocate_speculative_block(req_blocks, block_idx)
@@ -2402,7 +2403,7 @@ class MambaManager(SingleTypeKVCacheManager):
                     num_new_blocks = max(num_new_blocks, 0) + 1
                 max_new_blocks = 1 + int(has_partial_hit) + checkpoint_block
                 if not blocks_allocated:
-                    max_new_blocks += self.num_speculative_blocks
+                    max_new_blocks += num_scratch
                 assert num_new_blocks <= max_new_blocks
                 new_blocks = self.block_pool.get_new_blocks(num_new_blocks)
                 returned_blocks = req_blocks[prev_block_len:]
@@ -2484,14 +2485,27 @@ class MambaManager(SingleTypeKVCacheManager):
         if not blocks:
             return []
         released = []
-        num_scratch = min(self.num_speculative_blocks, len(blocks) - 1)
+        num_scratch = min(self.num_scratch_blocks(request_id), len(blocks) - 1)
         for i in range(len(blocks) - num_scratch, len(blocks)):
             if not blocks[i].is_null:
                 released.append(blocks[i])
                 blocks[i] = self._null_block
         return released
 
+    def skip_speculative_blocks(self, request_id: str) -> None:
+        """Lay `request_id` out without scratch slots: it never verifies drafts.
+        Call before its first allocation."""
+        if self.num_speculative_blocks:
+            self._no_scratch_reqs.add(request_id)
+
+    def num_scratch_blocks(self, request_id: str) -> int:
+        """Trailing scratch slots `request_id` holds for speculative decoding."""
+        if request_id in self._no_scratch_reqs:
+            return 0
+        return self.num_speculative_blocks
+
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
+        self._no_scratch_reqs.discard(request_id)
         if self.prefix_caching:
             self._allocated_block_reqs.discard(request_id)
             self.last_state_block_idx.pop(request_id, None)
