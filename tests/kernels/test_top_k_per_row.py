@@ -3133,6 +3133,46 @@ def test_sparse_indexer_topk_aiter_expands_mtp_row_ends(monkeypatch) -> None:
     assert recorded["row_ends"] == [99, 100, 199, 200]
 
 
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(100) or not _has_flashinfer_topk(),
+    reason="requires FlashInfer prefill top-k on SM100",
+)
+@pytest.mark.parametrize("row_relative", [True, False])
+@torch.inference_mode()
+def test_flashinfer_prefill_repeatable_ragged_topk(row_relative: bool) -> None:
+    width, k = 3131, 512
+    starts = torch.tensor([0, 3, 17, 21], device="cuda", dtype=torch.int32)
+    if row_relative:
+        starts.zero_()
+    lengths = torch.tensor([0, 16, k, 3000], device="cuda", dtype=torch.int32)
+    ends = starts + lengths
+    logits = torch.zeros(4, width + 7, device="cuda")[:, :width]
+    logits[:, ::2] = -0.0
+    logits[:, 1::16] = torch.inf
+    logits[:, 3::16] = torch.nan
+    logits[:, 5::16] = -torch.inf
+
+    selector = _make_topk("flashinfer")
+    indices = torch.empty(4, k, device="cuda", dtype=torch.int32)
+    row_starts = None if row_relative else starts
+    selector.forward_prefill(logits, row_starts, ends, indices, k)
+    first = indices.clone()
+    for i, (start, end) in enumerate(zip(starts.tolist(), ends.tolist())):
+        valid = logits[i, start:end]
+        scores = valid.masked_fill(valid.isnan(), -torch.inf)
+        expected = scores.argsort(descending=True, stable=True)[:k]
+        n = len(expected)
+        assert torch.equal(indices[i, :n].sort().values, expected.int().sort().values)
+        assert (indices[i, n:] == -1).all()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        selector.forward_prefill(logits, row_starts, ends, indices, k)
+    indices.fill_(-2)
+    graph.replay()
+    assert torch.equal(indices, first)
+
+
 @requires_flashinfer_gvr2
 @pytest.mark.parametrize("top_k", [512, 2048])
 @pytest.mark.parametrize(

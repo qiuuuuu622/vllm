@@ -582,3 +582,12 @@ With `VLLM_CUTE_DSL_AOT_CACHE=1`, workers sharing the same local cache directory
 On SM120/SM121 PCIe systems, `VLLM_ALLREDUCE_INT8_MIN_MB=16` selects FlashInfer B12X DMA for large BF16 tensor-parallel reductions. The copy-engine ring reduces in BF16 and forwards the all-gather payload as INT8 with one FP32 scale per 128 values. Each rank materializes the same payload.
 
 The transport prepares its execution plan and bounded replay capacities at startup, including exact model token buckets. Active DBO forwards use owned replay buffers. Sequential forwards replay exact model buckets up to 40 MiB and use the prepared native transport for other sizes. Exact buckets preserve the native ring's reduction order while reducing launch overhead. Collectives share an ordered CUDA transport stream that preserves the caller's current-stream state. This path requires FlashInfer's prepared DMA replay API, including `plan`, `extra_elements`, and `use_eager_replay`. Numerical validation and workload-specific latency/throughput measurements accompany backend selection.
+
+## Sparse indexer prefill on Blackwell
+
+For DSA models on SM100-family GPUs, set
+`--kernel-config '{"sparse_indexer_topk_backend":"flashinfer"}'` to request
+repeatable top-k sets and ordering in dense-logits prefill for k up to 2048.
+Equal scores prefer smaller sequence-local indices. When the row width exceeds
+k, this path materializes a packed score tensor. The same option selects the
+existing FlashInfer decode backend; DCP cross-rank merge is a separate stage.

@@ -411,14 +411,16 @@ class SparseIndexerTopk(torch.nn.Module):
         topk_tokens: int,
         row_starts: torch.Tensor | None,
     ) -> str:
-        """flashinfer_gvr2 for chunks of at least GVR2_PREFILL_MIN_ROWS
-        row-relative rows (row_starts is None) when it was requested
-        explicitly, otherwise per_row (top_k_per_row_prefill).
-
-        gvr_2 reads every row from column 0. Unmet gvr_2 constraints fall
-        back instead of raising, since the same backend setting also drives
-        decode.
-        """
+        """Choose a prefill kernel compatible with the requested decode backend."""
+        if (
+            self._backend == "flashinfer"
+            and self._is_cuda
+            and self._has_flashinfer_topk
+            and current_platform.is_device_capability_family(100)
+            and topk_tokens <= 2048
+            and logits.shape[1] > topk_tokens
+        ):
+            return "flashinfer"
         if (
             self._backend == "flashinfer_gvr2"
             and row_starts is None
@@ -443,6 +445,26 @@ class SparseIndexerTopk(torch.nn.Module):
         shorter than topk_tokens)."""
         num_rows = logits.shape[0]
         backend = self.resolve_prefill_backend(logits, topk_tokens, row_starts)
+        if backend == "flashinfer":
+            from flashinfer.topk import TopKTieBreak, top_k_ragged_transform
+
+            # FlashInfer compares radix keys: rank NaNs last and tie signed zeros.
+            scores = torch.nan_to_num(
+                logits, nan=-torch.inf, posinf=torch.inf, neginf=-torch.inf
+            ).add_(0.0)
+            lengths = row_ends if row_starts is None else row_ends - row_starts
+            indices = top_k_ragged_transform(
+                scores.contiguous(),
+                torch.zeros_like(row_ends),
+                lengths.contiguous(),
+                topk_tokens,
+                deterministic=True,
+                tie_break=TopKTieBreak.SMALL,
+                dsa_graph_safe=True,
+                row_starts=None if row_starts is None else row_starts.contiguous(),
+            )
+            topk_indices.copy_(indices)
+            return
         if backend == "flashinfer_gvr2":
             logger.info_once("Sparse indexer prefill top-k backend: flashinfer_gvr2")
             from flashinfer.topk_varlen.kernels.gvr2_topk_host import run_varlen
