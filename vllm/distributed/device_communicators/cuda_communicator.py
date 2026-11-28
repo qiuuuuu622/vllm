@@ -29,7 +29,7 @@ from .aiter_custom_all_reduce import AiterCustomAllreduce
 from .base_device_communicator import DeviceCommunicatorBase
 
 if TYPE_CHECKING:
-    from .int8_ring_all_reduce import Int8RingAllReduce
+    from .pcie_dma_ring import PcieDmaRing
 
 logger = init_logger(__name__)
 
@@ -68,6 +68,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             use_flashinfer_pcie_ipc_allreduce = False
             use_aiter_allreduce = False
             int8_allreduce_min_mb = 0
+            dma_ag_rs_min_mb = 0
         else:
             from vllm.distributed.parallel_state import _ENABLE_CUSTOM_ALL_REDUCE
 
@@ -83,6 +84,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
             )
             int8_allreduce_min_mb = (
                 0 if envs.VLLM_BATCH_INVARIANT else envs.VLLM_ALLREDUCE_INT8_MIN_MB
+            )
+            dma_ag_rs_min_mb = (
+                0 if envs.VLLM_BATCH_INVARIANT else envs.VLLM_AG_RS_PCIE_DMA_MIN_MB
             )
             # Neither AITER nor QuickReduce all-reduce has a fixed reduction order.
             use_aiter_allreduce = (
@@ -129,7 +133,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         self.fi_ar_comm: FlashInferAllReduce | None = None
         self.fi_pcie_ipc_ar_comm: FlashInferPcieIpcAllReduce | None = None
         self.fi_pcie_ipc_ag_comm: FlashInferPcieIpcAllGather | None = None
-        self.int8_ar_comm: Int8RingAllReduce | None = None
+        self.pcie_dma_ring: PcieDmaRing | None = None
         self.aiter_ar_comm: AiterCustomAllreduce | None = None
         self.use_aiter_ag_rs: bool = False
         self.use_aiter_tp_all_gather: bool = False
@@ -168,12 +172,12 @@ class CudaCommunicator(DeviceCommunicatorBase):
             )
 
         if (
-            int8_allreduce_min_mb > 0
+            (int8_allreduce_min_mb > 0 or dma_ag_rs_min_mb > 0)
             and current_platform.is_cuda()
             and self.world_size > 1
             and self.device_group is not None
         ):
-            from vllm.distributed.device_communicators import int8_ring_all_reduce
+            from vllm.distributed.device_communicators import pcie_dma_ring
 
             replay_numels: tuple[int, ...] = ()
             shard_numels: tuple[int, ...] = ()
@@ -188,10 +192,11 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 shard_numels = tuple(
                     hidden * rows for rows in range(64, shard_rows + 64, 64)
                 )
-            self.int8_ar_comm = int8_ring_all_reduce.Int8RingAllReduce(
+            self.pcie_dma_ring = pcie_dma_ring.PcieDmaRing(
                 group=self.device_group,
                 device=self.device,
-                min_bytes=int8_allreduce_min_mb << 20,
+                all_reduce_min_bytes=int8_allreduce_min_mb << 20,
+                sharded_min_bytes=dma_ag_rs_min_mb << 20,
                 max_bytes=256 << 20,
                 replay_numels=replay_numels,
                 shard_numels=shard_numels,
@@ -442,7 +447,12 @@ class CudaCommunicator(DeviceCommunicatorBase):
             enabled_ar_backends.append("CUSTOM")
         if self.symm_mem_comm is not None and not self.symm_mem_comm.disabled:
             enabled_ar_backends.append("SYMM_MEM")
-        if self.int8_ar_comm is not None and not self.int8_ar_comm.disabled:
+        dma_ring = self.pcie_dma_ring
+        if (
+            dma_ring is not None
+            and not dma_ring.disabled
+            and dma_ring.all_reduce_min_bytes
+        ):
             enabled_ar_backends.append("INT8_RING")
         if self.pynccl_comm is not None and not self.pynccl_comm.disabled:
             enabled_ar_backends.append("PYNCCL")
@@ -526,14 +536,14 @@ class CudaCommunicator(DeviceCommunicatorBase):
             out = symm_mem_comm.all_reduce(input_)
             assert out is not None
             return out
-        int8_ar_comm = self.int8_ar_comm
-        if int8_ar_comm is not None and int8_ar_comm.should_use(input_):
+        dma_ring = self.pcie_dma_ring
+        if dma_ring is not None and dma_ring.should_use(input_):
             from vllm.v1.worker.ubatching import dbo_enabled
 
-            return int8_ar_comm.all_reduce(
+            return dma_ring.all_reduce(
                 input_,
                 use_eager_replay=(
-                    dbo_enabled() or int8_ar_comm.should_use_eager_replay(input_)
+                    dbo_enabled() or dma_ring.should_use_eager_replay(input_)
                 ),
             )
         pynccl_comm = self.pynccl_comm
@@ -585,7 +595,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         # gather-before-GEMM uses dim=0 with tp-aligned (uniform) shards.
         if dim < 0:
             dim += input_.dim()
-        dma_comm = self.int8_ar_comm
+        dma_comm = self.pcie_dma_ring
         if (
             dim == 0
             and dma_comm is not None
@@ -663,7 +673,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
 
     def reduce_scatter(self, input_: torch.Tensor, dim: int = -1):
         world_size = self.world_size
-        dma_comm = self.int8_ar_comm
+        dma_comm = self.pcie_dma_ring
         if (
             dim in (0, -input_.dim())
             and dma_comm is not None
@@ -760,6 +770,15 @@ class CudaCommunicator(DeviceCommunicatorBase):
             assert output.dtype == input_tensor.dtype
             assert output.device == input_tensor.device
             assert output.is_contiguous()
+
+        dma_ring = self.pcie_dma_ring
+        if (
+            sizes is None
+            and dim == 0
+            and dma_ring is not None
+            and dma_ring.should_use_sharded(input_tensor, input_tensor.numel())
+        ):
+            return dma_ring.reduce_scatter(input_tensor, out=output)
 
         if (
             envs.VLLM_BATCH_INVARIANT
@@ -990,9 +1009,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
             yield
 
     def destroy(self):
-        if self.int8_ar_comm is not None:
-            self.int8_ar_comm.destroy()
-            self.int8_ar_comm = None
+        if self.pcie_dma_ring is not None:
+            self.pcie_dma_ring.destroy()
+            self.pcie_dma_ring = None
         if self.pynccl_comm is not None:
             self.pynccl_comm.destroy()
             self.pynccl_comm = None
@@ -1087,6 +1106,21 @@ class CudaCommunicator(DeviceCommunicatorBase):
         # shape
         if sizes is not None and all(s == sizes[0] for s in sizes):
             sizes = None
+
+        dma_ring = self.pcie_dma_ring
+        if sizes is None and dma_ring is not None:
+            tensors = [input_] if isinstance(input_, torch.Tensor) else list(input_)
+            on_ring = [
+                dma_ring.should_use_sharded(t, t.numel() * world_size) for t in tensors
+            ]
+            if any(on_ring):
+                rest = [t for t, ring in zip(tensors, on_ring) if not ring]
+                rest_out = iter(self.all_gatherv(rest) if rest else ())
+                outs = [
+                    dma_ring.all_gather(t) if ring else next(rest_out)
+                    for t, ring in zip(tensors, on_ring)
+                ]
+                return outs[0] if isinstance(input_, torch.Tensor) else outs
 
         if self._can_use_aiter_ag_rs(sizes):
             aiter_comm = self.aiter_ar_comm

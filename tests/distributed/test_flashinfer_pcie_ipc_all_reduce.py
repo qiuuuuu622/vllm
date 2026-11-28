@@ -320,7 +320,7 @@ def test_cuda_all_gather_takes_the_hidden_width_workspace():
         cuda_communicator.CudaCommunicator
     )
     communicator.world_size = 4
-    communicator.int8_ar_comm = None
+    communicator.pcie_dma_ring = None
     communicator.pynccl_comm = Mock(disabled=False)
     communicator.fi_pcie_ipc_ag_comm = Mock()
     communicator.fi_pcie_ipc_ar_comm = Mock()
@@ -347,7 +347,7 @@ def test_cuda_all_gather_lays_out_pcie_ipc_gather_like_nccl():
         cuda_communicator.CudaCommunicator
     )
     communicator.world_size = world
-    communicator.int8_ar_comm = None
+    communicator.pcie_dma_ring = None
     communicator.pynccl_comm = Mock(disabled=False)
     communicator.fi_pcie_ipc_ar_comm = None
     communicator.fi_pcie_ipc_ag_comm = Mock()

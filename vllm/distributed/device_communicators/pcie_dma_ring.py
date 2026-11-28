@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""PCIe copy-engine ring with BF16 reduction and block-INT8 all-gather."""
+"""PCIe copy-engine ring: BF16 reduce-scatter / all-gather and block-INT8 all-reduce."""
 
 from collections.abc import Sequence
 
@@ -18,26 +18,34 @@ logger = init_logger(__name__)
 _RING_STREAM_PRIORITY = -1
 
 
-class Int8RingAllReduce:
-    """Prepared FlashInfer B12X DMA transport for large BF16 collectives."""
+class PcieDmaRing:
+    """Prepared FlashInfer B12X DMA transport for large BF16 collectives.
+
+    Dim-0 reduce-scatter and all-gather keep BF16 on the wire; all-reduce sends
+    its all-gather half as block INT8. A zero minimum disables that use.
+    """
 
     def __init__(
         self,
         group: ProcessGroup,
         device: torch.device,
-        min_bytes: int,
+        all_reduce_min_bytes: int,
+        sharded_min_bytes: int,
         max_bytes: int,
         replay_numels: Sequence[int] = (),
         shard_numels: Sequence[int] = (),
     ):
         self.disabled = True
         self.world_size = dist.get_world_size(group)
-        self.min_bytes = min_bytes
+        self.all_reduce_min_bytes = all_reduce_min_bytes
+        self.sharded_min_bytes = sharded_min_bytes
         self.max_numel = max_bytes // 2
         self.runtime = None
         self._small_replay_numels: frozenset[int] = frozenset()
-        if min_bytes > max_bytes:
+        enabled = [b for b in (all_reduce_min_bytes, sharded_min_bytes) if b > 0]
+        if not enabled or min(enabled) > max_bytes:
             return
+        min_bytes = min(enabled)
         try:
             from b12x.comm import pcie
             from b12x.comm.pcie._dma_preparation import prepared_call
@@ -46,13 +54,13 @@ class Int8RingAllReduce:
                 SUPPORTED_WORLD_SIZES,
             )
             from b12x.preparation import PreparationSession
-        except ImportError:
-            logger.warning("INT8 DMA all-reduce requires FlashInfer B12X")
+        except ImportError as e:
+            logger.warning("PCIe DMA ring requires FlashInfer B12X: %s", e)
             return
         if self.world_size not in SUPPORTED_WORLD_SIZES or not pcie.is_supported(
             device
         ):
-            logger.warning("INT8 DMA all-reduce is unavailable for this GPU group")
+            logger.warning("PCIe DMA ring is unavailable for this GPU group")
             return
 
         self.device = device
@@ -61,7 +69,7 @@ class Int8RingAllReduce:
             exchange_group=group,
             device=device,
             max_bytes=max_bytes,
-            fp8="i8",
+            fp8="i8" if all_reduce_min_bytes > 0 else None,
             stream_priority=_RING_STREAM_PRIORITY,
         )
         self.session = PreparationSession(device=device, autotune=False)
@@ -74,7 +82,7 @@ class Int8RingAllReduce:
         self.prepared = self.session.prepare(
             (
                 self.plan.request(
-                    name="int8_all_reduce",
+                    name="pcie_dma_ring",
                     prepare_call=lambda state: prepared_call(
                         state, inp=prime, out=prime_out
                     ),
@@ -85,7 +93,9 @@ class Int8RingAllReduce:
         exact_sizes = tuple(
             n
             for n in replay_numels
-            if min_bytes <= n * 2 <= max_bytes and n % self.alignment == 0
+            if all_reduce_min_bytes > 0
+            and all_reduce_min_bytes <= n * 2 <= max_bytes
+            and n % self.alignment == 0
         )
         # Exact capacities preserve the native ring's reduction order.
         self._small_replay_numels = frozenset(
@@ -96,7 +106,9 @@ class Int8RingAllReduce:
         shard_sizes = tuple(
             n
             for n in shard_numels
-            if min_bytes <= n * self.world_size * 2 <= max_bytes and n % 8 == 0
+            if sharded_min_bytes > 0
+            and sharded_min_bytes <= n * self.world_size * 2 <= max_bytes
+            and n % 8 == 0
         )
         with self.session.capture():
             self.runtime.prepare_eager_replay(
@@ -109,6 +121,12 @@ class Int8RingAllReduce:
         torch.accelerator.synchronize(device)
         self.stream = torch.cuda.Stream(device=device, priority=_RING_STREAM_PRIORITY)
         self.disabled = False
+        logger.info_once(
+            "PCIe DMA ring ready: INT8 all-reduce >= %d MiB, BF16 reduce-scatter / "
+            "all-gather >= %d MiB (0 = off)",
+            all_reduce_min_bytes >> 20,
+            sharded_min_bytes >> 20,
+        )
 
     def should_use(self, inp: torch.Tensor) -> bool:
         return (
@@ -116,7 +134,7 @@ class Int8RingAllReduce:
             and inp.dtype == torch.bfloat16
             and inp.device == self.device
             and inp.is_contiguous()
-            and self.min_bytes <= inp.nbytes <= self.max_numel * 2
+            and 0 < self.all_reduce_min_bytes <= inp.nbytes <= self.max_numel * 2
             and inp.numel() % self.alignment == 0
         )
 
@@ -146,14 +164,17 @@ class Int8RingAllReduce:
             and inp.dtype == torch.bfloat16
             and inp.device == self.device
             and inp.is_contiguous()
-            and self.min_bytes <= full_numel * 2 <= self.max_numel * 2
+            and 0 < self.sharded_min_bytes <= full_numel * 2 <= self.max_numel * 2
             and full_numel % (self.world_size * 8) == 0
         )
 
-    def reduce_scatter(self, inp: torch.Tensor) -> torch.Tensor:
+    def reduce_scatter(
+        self, inp: torch.Tensor, out: torch.Tensor | None = None
+    ) -> torch.Tensor:
         """BF16 dim-0 reduce-scatter."""
         assert self.runtime is not None
-        out = inp.new_empty((inp.shape[0] // self.world_size, *inp.shape[1:]))
+        if out is None:
+            out = inp.new_empty((inp.shape[0] // self.world_size, *inp.shape[1:]))
         return self._run_sharded(self.runtime.reduce_scatter, inp, out)
 
     def all_gather(self, inp: torch.Tensor) -> torch.Tensor:
@@ -163,15 +184,11 @@ class Int8RingAllReduce:
         return self._run_sharded(self.runtime.all_gather, inp, out)
 
     def _run_sharded(self, op, inp: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
-        current = torch.accelerator.current_stream(self.device)
-        eager = not torch.cuda.is_current_stream_capturing()
-        self.stream.wait_stream(current)
-        with torch.cuda.stream(self.stream):
-            op(inp, plan=self.plan, out=out)
-            if eager:
-                inp.record_stream(self.stream)
-                out.record_stream(self.stream)
-        current.wait_stream(self.stream)
+        # On the caller's stream: under DBO that is the comm stream, which already
+        # runs above compute priority. A side stream would need record_stream on
+        # every eager hand-off tensor, and with the host running ahead each freed
+        # block then waits for the ring, growing the reserved pool by gigabytes.
+        op(inp, plan=self.plan, out=out)
         return out
 
     def should_use_eager_replay(self, inp: torch.Tensor) -> bool:

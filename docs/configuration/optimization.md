@@ -577,9 +577,12 @@ vLLM warms kernel variants before activating inference-time JIT monitoring. The 
 
 With `VLLM_CUTE_DSL_AOT_CACHE=1`, workers sharing the same local cache directory coordinate cold builds per cache key. One worker compiles and publishes a reusable entry; other workers load it once ready. Warm hits and distinct keys proceed independently. Workers compile locally when a build cannot be shared or the wait times out. The per-worker cache log reports `waited_hits`, `lock_wait_s`, and `lock_timeouts` when applicable.
 
-## PCIe INT8 All-Reduce
+## PCIe DMA Ring
 
-On SM120/SM121 PCIe systems, `VLLM_ALLREDUCE_INT8_MIN_MB=16` selects FlashInfer B12X DMA for large BF16 tensor-parallel reductions. The copy-engine ring reduces in BF16 and forwards the all-gather payload as INT8 with one FP32 scale per 128 values. Each rank materializes the same payload.
+On SM120/SM121 PCIe systems, the FlashInfer B12X DMA ring moves large BF16 tensor-parallel collectives with copy engines. Two thresholds select what runs on it:
+
+- `VLLM_AG_RS_PCIE_DMA_MIN_MB=N`: dim-0 reduce-scatters and all-gathers whose gathered size is at least N MiB, that is, sequence-parallel hand-offs and, with one DP rank, sequence-parallel MoE dispatch and combine. They stay BF16 on the wire.
+- `VLLM_ALLREDUCE_INT8_MIN_MB=N`: all-reduces of at least N MiB. The ring reduces in BF16 and forwards the all-gather payload as INT8 with one FP32 scale per 128 values. Each rank materializes the same payload.
 
 The transport prepares its execution plan and bounded replay capacities at startup, including exact model token buckets. Active DBO forwards use owned replay buffers. Sequential forwards replay exact model buckets up to 40 MiB and use the prepared native transport for other sizes. Exact buckets preserve the native ring's reduction order while reducing launch overhead. Collectives share an ordered CUDA transport stream that preserves the caller's current-stream state. This path requires FlashInfer's prepared DMA replay API, including `plan`, `extra_elements`, and `use_eager_replay`. Numerical validation and workload-specific latency/throughput measurements accompany backend selection.
 
