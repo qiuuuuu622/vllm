@@ -1321,7 +1321,7 @@ def test_hisparse_async_import_preserves_hot_transition_reservation(tmp_path):
     assert manager.block_pool.get_num_free_blocks() == 13
     second = _add_hisparse_request(scheduler, "second", 2, offset=1000)
     assert second.status == RequestStatus.WAITING
-    assert scheduler._request_remaining_blocks(first) == 14
+    assert scheduler._request_remaining_blocks(first) == (14, 0)
     assert manager.block_pool.get_num_free_blocks() == 13
     assert manager.allocate_slots(first, 2 * block, reserved_blocks=8) is None
     assert manager.block_pool.get_num_free_blocks() == 13
