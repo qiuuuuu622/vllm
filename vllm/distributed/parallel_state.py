@@ -794,6 +794,16 @@ class GroupCoordinator:
         else:
             return self._all_gather_out_place(input_, dim)
 
+    def all_gather_into(
+        self, output: torch.Tensor, input_: torch.Tensor
+    ) -> torch.Tensor:
+        """Dim-0 all-gather of `input_` into `output`."""
+        if self.world_size == 1:
+            return output.copy_(input_)
+        if self.device_communicator is None:
+            raise ValueError("No device communicator found")
+        return self.device_communicator.all_gather_into(output, input_)
+
     def _all_gather_out_place(self, input_: torch.Tensor, dim: int) -> torch.Tensor:
         if self.device_communicator is None:
             raise ValueError("No device communicator found")

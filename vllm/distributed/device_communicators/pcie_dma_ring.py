@@ -177,10 +177,13 @@ class PcieDmaRing:
             out = inp.new_empty((inp.shape[0] // self.world_size, *inp.shape[1:]))
         return self._run_sharded(self.runtime.reduce_scatter, inp, out)
 
-    def all_gather(self, inp: torch.Tensor) -> torch.Tensor:
+    def all_gather(
+        self, inp: torch.Tensor, out: torch.Tensor | None = None
+    ) -> torch.Tensor:
         """BF16 dim-0 all-gather."""
         assert self.runtime is not None
-        out = inp.new_empty((inp.shape[0] * self.world_size, *inp.shape[1:]))
+        if out is None:
+            out = inp.new_empty((inp.shape[0] * self.world_size, *inp.shape[1:]))
         return self._run_sharded(self.runtime.all_gather, inp, out)
 
     def _run_sharded(self, op, inp: torch.Tensor, out: torch.Tensor) -> torch.Tensor:

@@ -60,7 +60,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
             use_all2all=use_all2all,
         )
         # Match the group name exactly so ETP does not enable TP-only backends.
-        if unique_name.split(":")[0] != "tp":
+        group_kind = unique_name.split(":")[0]
+        if group_kind != "tp":
             # custom allreduce or torch symm mem can be used only by tp
             use_custom_allreduce = False
             use_torch_symm_mem = False
@@ -68,7 +69,12 @@ class CudaCommunicator(DeviceCommunicatorBase):
             use_flashinfer_pcie_ipc_allreduce = False
             use_aiter_allreduce = False
             int8_allreduce_min_mb = 0
-            dma_ag_rs_min_mb = 0
+            # DCP splits TP's ranks, so its gathers and scatters share the ring.
+            dma_ag_rs_min_mb = (
+                envs.VLLM_AG_RS_PCIE_DMA_MIN_MB
+                if group_kind == "dcp" and not envs.VLLM_BATCH_INVARIANT
+                else 0
+            )
         else:
             from vllm.distributed.parallel_state import _ENABLE_CUSTOM_ALL_REDUCE
 
@@ -546,6 +552,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
                     dbo_enabled() or dma_ring.should_use_eager_replay(input_)
                 ),
             )
+        if (reduced := self._dma_sharded_all_reduce(input_)) is not None:
+            return reduced
         pynccl_comm = self.pynccl_comm
         if pynccl_comm is None or pynccl_comm.disabled:
             out = input_.clone()
@@ -595,13 +603,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
         # gather-before-GEMM uses dim=0 with tp-aligned (uniform) shards.
         if dim < 0:
             dim += input_.dim()
-        dma_comm = self.pcie_dma_ring
-        if (
-            dim == 0
-            and dma_comm is not None
-            and dma_comm.should_use_sharded(input_, input_.numel() * self.world_size)
-        ):
-            return dma_comm.all_gather(input_)
+        if dim == 0 and (gathered := self._dma_all_gather(input_)) is not None:
+            return gathered
         if dim == 0 and should_nccl_symm_mem_ag_rs():
             return self._all_gather_symm_mem(input_.contiguous())
 
@@ -671,15 +674,61 @@ class CudaCommunicator(DeviceCommunicatorBase):
             + input_size[dim + 1 :]
         )
 
-    def reduce_scatter(self, input_: torch.Tensor, dim: int = -1):
-        world_size = self.world_size
+    def _dma_sharded_all_reduce(self, input_: torch.Tensor) -> torch.Tensor | None:
+        """BF16 all-reduce as the PCIe DMA ring's reduce-scatter then all-gather
+        (the two phases of a ring all-reduce), in eager steps such as prefill;
+        None when the ring does not apply."""
         dma_comm = self.pcie_dma_ring
         if (
-            dim in (0, -input_.dim())
-            and dma_comm is not None
-            and dma_comm.should_use_sharded(input_, input_.numel())
+            dma_comm is None
+            or torch.cuda.is_current_stream_capturing()
+            or not dma_comm.should_use_sharded(input_, input_.numel())
         ):
-            return dma_comm.reduce_scatter(input_)
+            return None
+        shard = dma_comm.reduce_scatter(input_.reshape(-1))
+        return dma_comm.all_gather(shard).view(input_.shape)
+
+    def _dma_all_gather(
+        self, input_: torch.Tensor, output: torch.Tensor | None = None
+    ) -> torch.Tensor | None:
+        """Dim-0 all-gather on the PCIe DMA ring, or None when it does not apply.
+        A gather only moves bytes, so any dtype rides the ring as BF16 words."""
+        dma_comm = self.pcie_dma_ring
+        if dma_comm is None or not input_.is_contiguous() or input_.nbytes % 2:
+            return None
+        words = input_.reshape(-1).view(torch.uint8).view(torch.bfloat16)
+        if not dma_comm.should_use_sharded(words, words.numel() * self.world_size):
+            return None
+        out_shape = (input_.shape[0] * self.world_size, *input_.shape[1:])
+        if output is None:
+            output = input_.new_empty(out_shape)
+        elif not output.is_contiguous() or output.shape != out_shape:
+            return None
+        dma_comm.all_gather(
+            words, out=output.reshape(-1).view(torch.uint8).view(torch.bfloat16)
+        )
+        return output
+
+    def all_gather_into(
+        self, output: torch.Tensor, input_: torch.Tensor
+    ) -> torch.Tensor:
+        if self._dma_all_gather(input_, output) is not None:
+            return output
+        pynccl_comm = self.pynccl_comm
+        if pynccl_comm is None or pynccl_comm.disabled:
+            return super().all_gather_into(output, input_)
+        pynccl_comm.all_gather(output, input_)
+        return output
+
+    def reduce_scatter(self, input_: torch.Tensor, dim: int = -1):
+        world_size = self.world_size
+        if dim < 0:
+            dim += input_.dim()
+        dma_comm = self.pcie_dma_ring
+        if dma_comm is not None and dma_comm.should_use_sharded(input_, input_.numel()):
+            # The ring scatters dim 0; other dims move there first, as for NCCL.
+            out = dma_comm.reduce_scatter(input_.movedim(0, dim).contiguous())
+            return out.movedim(0, dim).contiguous()
         pynccl_comm = self.pynccl_comm
         if pynccl_comm is None or pynccl_comm.disabled:
             # Fall back when pynccl is unavailable, e.g. an old NCCL version.

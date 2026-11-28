@@ -6,7 +6,6 @@ import functools
 from typing import TYPE_CHECKING, ClassVar, cast
 
 import torch
-import torch.distributed as dist
 
 import vllm.envs as envs
 from vllm.config import get_current_vllm_config
@@ -385,12 +384,7 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
             kv_rows.view(torch.uint8), 0, local_rows, out=shard[: gather.num_rows]
         )
         # Per-microbatch buffers: the other microbatch computes during the gather.
-        dbo_comm_handoff(
-            dist.all_gather_into_tensor,
-            gathered,
-            shard,
-            group=get_dcp_group().device_group,
-        )
+        dbo_comm_handoff(get_dcp_group().all_gather_into, gathered, shard)
 
         assert self.topk_indices_buffer is not None
         topk_start = attn_metadata.topk_start
