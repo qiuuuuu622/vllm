@@ -487,7 +487,6 @@ class SpecializedDecode:
         if not pre_ready:
             self.final.run(hidden, prefix, blocks, out, aux.get(index + 1))
         self.prefetch.join()
-        self.moe_state.join()
         return (out, aux_out) if aux_out else out
 
     def run_wide(self, step, input_ids, inputs_embeds):

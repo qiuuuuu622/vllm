@@ -17,12 +17,9 @@ class MoEScratch:
         cap, h = max(batches), 6144 // tp
         with torch.accelerator.device_index(self.device.index):
             self.stream = torch.cuda.Stream(device=self.device)
-            # ``SharedFront.gated`` batches: their tail Lamport-polls the shared rows
-            # instead of joining the side stream, so the shared expert runs at the
-            # greatest priority (its CTAs take freed SMs first) and never trails.
+            # Let the shared expert overlap the early-released routed experts.
             top = torch.cuda.Stream.priority_range()[1]
             self.urgent = torch.cuda.Stream(device=self.device, priority=top)
-            self.pending = False  # ``urgent`` work the main stream has not joined
             self.begin, self.shared_done = torch.cuda.Event(), torch.cuda.Event()
             self.gate_done = torch.cuda.Event()  # the split shared expert's front half
             f32, i32, bf16 = torch.float32, torch.int32, torch.bfloat16
@@ -39,12 +36,6 @@ class MoEScratch:
         self.views = {}
         for b in batches:
             self.views[b] = (self.latent[:b], self.expanded[: b * 16], self.experts)
-
-    def join(self):
-        """The main stream waits for the urgent side stream (once per step)."""
-        if self.pending:
-            torch.cuda.current_stream(self.device).wait_stream(self.urgent)
-            self.pending = False
 
 
 # TP8 B16: the experts start beside the split gate/up half (+1% E2E).
@@ -112,20 +103,13 @@ class PreparedMoE:
         return self.finish(b, out, latent, ids, weights, shared, consume, before)
 
     def finish(self, b, out, latent, ids, weights, shared, consume, before=False):
-        """The routed experts, the next layer's prefetch fork, then the tail once the
-        shared expert's side stream is done. Early-released batches skip that join:
-        their tail Lamport-polls the shared rows the side stream's last kernel pushes,
-        which also orders the side stream's reads of x before the next layer rewrites
-        it, so the tail keeps its single (programmatic) dependency on the experts and
-        launches as their CTAs exit; the step joins the urgent stream at its end
-        (`MoEScratch.join`)."""
+        """Overlap the experts, then join the shared publisher before the tail."""
         main = torch.cuda.current_stream(self.state.device)
         ahead = self.ahead.get(b)
         expanded = self.experts.run(latent, ids, weights, ahead)
         if ahead is None and self.prefetch is not None:
             self.prefetch.fork("next_attention", self.layer_idx, b)
-        if self.front.gated(b):
-            self.state.pending = True
-        elif not before:
+        if not before:
+            # Stream priority cannot guarantee progress once polling CTAs are resident.
             main.wait_event(self.state.shared_done)
         return self.tail.run(expanded, weights, shared, out, consume=consume)
