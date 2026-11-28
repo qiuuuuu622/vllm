@@ -101,8 +101,14 @@ class HybridAttention(Attention):
                 is_conv_state_dim_first,
             )
 
-            q = runtime.q  # hybrid steps verify (B requests x q tokens)
-            verify = {(b // q, q): (pitch, int(tp == 8)) for b in batches}
+            verify = {
+                (b // q, q): (pitch, int(tp == 8))
+                for q in runtime.queries
+                if q > 1
+                for b in batches
+                if b % q == 0
+                and (runtime.verify_shapes is None or (b, q) in runtime.verify_shapes)
+            }
             self.core = PreparedKda(attention, verify, is_conv_state_dim_first())
         cap = max(batches)
         projected = scratch(runtime, kind + ".projected", (cap, pitch))
@@ -148,7 +154,6 @@ class HybridStep:
 
         self.runtime = runtime
         runtime.batches = ()
-        q = runtime.q
         runtime.aux_layers = tuple(runtime.backbone.aux_hidden_state_layers)
         decoders = runtime.layers
         recoverssm = any(
@@ -167,11 +172,19 @@ class HybridStep:
             ),
             default=0,
         )
+        verify_qs = tuple(q for q in runtime.queries if q > 1)
         runtime.wide = tuple(
             sorted(
                 m
                 for m in rounded
-                if q > 1 and m % q == 0 and -(-m // runtime.tp) <= tokens
+                if any(
+                    m % q == 0
+                    and (
+                        runtime.verify_shapes is None or (m, q) in runtime.verify_shapes
+                    )
+                    for q in verify_qs
+                )
+                and -(-m // runtime.tp) <= tokens
             )
         )
         runtime.wide_cap = {k: caps.get(k, 0) * (k in HYBRID_KINDS) for k in caps}
