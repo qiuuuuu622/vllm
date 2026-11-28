@@ -375,13 +375,15 @@ class MooncakeStoreScheduler:
         remote_descriptor: dict[str, Any] | None = None,
         remote_tp_size: int | None = None,
         remote_pp_size: int | None = None,
+        memory_only: bool = False,
     ) -> tuple[int, bool]:
         """Validate, verify, and stage a direct prefix load for
         `[vllm_cached_tokens, aligned_target)`.
 
         Supports both same-topology and validated cross-PP/cross-TP/cross-block-size
         reads using Prefill's `remote_descriptor`, and verifies key presence on
-        rank 0 before scheduling any RDMA GET.
+        rank 0 before scheduling any RDMA GET. `memory_only` stops the load at
+        the first key without a DRAM replica.
         """
         if (
             self._capacity_only
@@ -460,6 +462,7 @@ class MooncakeStoreScheduler:
                 align_tokens,
                 [(g.chunk_size, g.key_prefixes) for g in probe_groups],
                 request.block_hashes,
+                memory_only=memory_only,
             )
             aligned_target = (
                 min(verified_end, aligned_target) // align_tokens

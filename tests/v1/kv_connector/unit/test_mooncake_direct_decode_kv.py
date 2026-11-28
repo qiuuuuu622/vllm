@@ -1452,6 +1452,8 @@ class _InMemoryMooncakeStore:
         self.data: dict[str, bytes] = {}
         self.probe_calls: list[list[str]] = []
         self.exist_calls: list[list[str]] = []
+        # Keys whose only replica is on the disk tier.
+        self.disk_only: set[str] = set()
 
     def register_buffer(self, addr: int, length: int) -> int:
         return 0
@@ -1466,6 +1468,13 @@ class _InMemoryMooncakeStore:
     def batch_probe_key(self, keys: list[str]) -> list[int]:
         self.probe_calls.append(list(keys))
         return [1 if k in self.data else 0 for k in keys]
+
+    def batch_get_replica_desc(self, keys: list[str]) -> dict[str, list]:
+        return {
+            k: [SimpleNamespace(is_memory_replica=lambda k=k: k not in self.disk_only)]
+            for k in keys
+            if k in self.data
+        }
 
     def batch_put_from_multi_buffers(
         self,
@@ -1548,6 +1557,7 @@ def _make_direct_read_worker_harness(
     w.num_kv_head = num_kv_heads
     w.store = store
     w.store_service = MooncakeStoreService(store)
+    w.disk_offload_buffer_budget_bytes = None
     w.store_replicate_config = SimpleNamespace()
     w._kv_cache_config = kv_cache_config
     w.num_blocks = kv_cache_config.num_blocks
@@ -1845,8 +1855,10 @@ class TestCrossTopologyDirectReadByteExact:
         )
         # Wire probe_direct_prefix to real d_worker.probe_direct_prefix.
         d_lookup.probe_direct_prefix.side_effect = (
-            lambda req_id, start, target, hbs, align, groups, hashes: (
-                d_worker.probe_direct_prefix(start, target, hbs, align, groups, hashes)
+            lambda req_id, start, target, hbs, align, groups, hashes, **kw: (
+                d_worker.probe_direct_prefix(
+                    start, target, hbs, align, groups, hashes, **kw
+                )
             )
         )
         mc_d = d_sched_mc.sub_connectors[d_sched_mc._mooncake_connector_idx]
@@ -2191,6 +2203,57 @@ class TestDirectProbeFallbackAndEdgeCases:
                 client.close()
                 server.close()
 
+    def test_memory_only_probe_stops_at_disk_only_keys(self):
+        """Over the probe RPC, `memory_only` ends the verified prefix at the
+        first chunk with a disk-only key once the pool has a disk tier."""
+        import tempfile
+
+        store = _InMemoryMooncakeStore()
+        hashes = [BlockHash(f"tier-h-{i}".encode()) for i in range(6)]
+        for end_tok in (32, 64, 96):
+            h_hex = hashes[end_tok // 16 - 1].hex()
+            store.data[f"s0@{h_hex}"] = b"x"
+            store.data[f"s1@{h_hex}"] = b"y"
+        store.disk_only.add(f"s1@{hashes[64 // 16 - 1].hex()}")
+
+        worker = object.__new__(MooncakeStoreWorker)
+        worker._capacity_only = False
+        worker._selective_lease = None
+        worker.store = store
+        worker.store_service = MooncakeStoreService(store)
+        worker._record_kv_connector_operation = lambda *a, **kw: None
+        worker.disk_offload_buffer_budget_bytes = 1 << 30
+
+        ipc_vllm_cfg = SimpleNamespace(
+            parallel_config=SimpleNamespace(data_parallel_index=0),
+            kv_transfer_config=KVTransferConfig(
+                kv_connector="MooncakeStoreConnector",
+                kv_role="kv_consumer",
+                kv_connector_extra_config={"lookup_rpc_port": 39124},
+            ),
+        )
+        groups = [(32, ["s0", "s1"])]
+        with (
+            tempfile.TemporaryDirectory(dir="/tmp", prefix="mc_") as ipc_dir,
+            patch(
+                "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker."
+                "envs.VLLM_RPC_BASE_PATH",
+                ipc_dir,
+            ),
+        ):
+            server = LookupKeyServer(worker, ipc_vllm_cfg)
+            client = LookupKeyClient(ipc_vllm_cfg)
+            try:
+                probe = client.probe_direct_prefix
+                assert probe("r1", 0, 96, 16, 32, groups, hashes) == 96
+                assert probe("r2", 0, 96, 16, 32, groups, hashes, True) == 32
+                # Without a disk tier the replica lookup is skipped.
+                worker.disk_offload_buffer_budget_bytes = None
+                assert probe("r3", 0, 96, 16, 32, groups, hashes, True) == 96
+            finally:
+                client.close()
+                server.close()
+
     def test_pull_fallback_on_eviction_incompatible_or_capacity_only(self):
         """With remote_complete=True (Pull mode), Mooncake miss/eviction/
         incompatibility/capacity-only falls back cleanly to full NIXL Pull
@@ -2283,6 +2346,8 @@ class TestDirectProbeFallbackAndEdgeCases:
             kv_transfer_params=dict(same_topo_params),
         )
         assert decode_mc.get_num_new_matched_tokens(req_evict, 0) == (639, True)
+        # Pull keeps the whole prompt on Prefill, so the store read stays in DRAM.
+        assert decode_lookup.probe_direct_prefix.call_args.kwargs["memory_only"]
         decode_mc.update_state_after_alloc(req_evict, blocks, 639)
         spec_ev = mc_d.connector_scheduler.load_specs["req-partial-evict"]
         assert (spec_ev.vllm_cached_tokens, spec_ev.kvpool_cached_tokens) == (0, 256)
