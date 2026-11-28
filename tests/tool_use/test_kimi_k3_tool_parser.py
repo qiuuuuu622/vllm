@@ -861,3 +861,36 @@ def test_chat_params_keeps_template_tool_choice_when_api_auto():
 
     assert chat_params.chat_template_kwargs["tool_choice"] == "required"
     assert chat_params.tool_choice == "auto"
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("copy_previous", [False, True])
+def test_streaming_appends_resume_the_scan_instead_of_rescanning(copy_previous):
+    """Deltas that complete no response-open marker are answered from the resumed
+    scan, also when the caller hands back an equal copy of the previous text
+    rather than the very string it was given."""
+    rescans = 0
+
+    class CountingParser(KimiK3ToolParser):
+        def _scan_from_start(self, text):
+            nonlocal rescans
+            rescans += 1
+            return super()._scan_from_start(text)
+
+    parser = CountingParser(_dummy_tokenizer())
+    request = _request()
+    stream = (
+        "answer " * 20
+        + RESPONSE_CLOSE
+        + _tools(_call("calc", 1, _arg("x", "number", "1")))
+        + f"{CLOSE}message{SEP}"
+    )
+    previous = ""
+    for i in range(0, len(stream), 3):
+        delta = stream[i : i + 3]
+        current = previous + delta
+        given = (previous + "x")[:-1] if copy_previous and previous else previous
+        parser.extract_tool_calls_streaming(given, current, delta, [], [], [], request)
+        previous = current
+
+    assert rescans == 0
