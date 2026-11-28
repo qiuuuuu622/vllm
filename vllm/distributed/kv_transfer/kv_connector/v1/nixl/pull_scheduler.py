@@ -193,6 +193,18 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             params["do_remote_prefill"] = False
             params["_remote_blocks_processed"] = True
 
+    def set_direct_load_fallback(
+        self, request: "Request", blocks: "KVCacheBlocks"
+    ) -> None:
+        """Arm a whole-request pull for the NIXL part of a Mooncake direct-decode
+        split load. `blocks` are all of the request's blocks; the worker pulls
+        them if the Mooncake part fails and holds P's notification until then."""
+        if request.request_id not in self._reqs_need_recv:
+            return
+        self._recv_fallback_block_ids[request.request_id] = (
+            self.get_exchange_clipped_blocks(blocks.get_unhashed_block_ids_all_groups())
+        )
+
     def request_finished(
         self,
         request: "Request",

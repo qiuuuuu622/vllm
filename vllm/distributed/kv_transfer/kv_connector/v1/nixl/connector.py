@@ -426,6 +426,21 @@ class NixlPullConnector(NixlBaseConnector):
         assert self.connector_worker is not None
         return self.connector_worker.poll_finished_recving()
 
+    # Mooncake direct-decode split loads (see nixl/direct_load.py).
+    def set_direct_load_fallback(
+        self, request: "Request", blocks: "KVCacheBlocks"
+    ) -> None:
+        assert isinstance(self.connector_scheduler, NixlPullConnectorScheduler)
+        self.connector_scheduler.set_direct_load_fallback(request, blocks)
+
+    def resolve_direct_load(self, req_id: str, ok: bool) -> bool:
+        assert isinstance(self.connector_worker, NixlPullConnectorWorker)
+        return self.connector_worker.resolve_direct_load(req_id, ok)
+
+    def pop_direct_load_fallbacks(self) -> KVConnectorTransferResults:
+        assert isinstance(self.connector_worker, NixlPullConnectorWorker)
+        return self.connector_worker.pop_direct_load_fallbacks()
+
 
 class NixlPushConnector(NixlBaseConnector):
     """Push-based (WRITE) NIXL KV transfer connector."""

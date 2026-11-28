@@ -769,6 +769,11 @@ def _make_worker_multi_connector(
     mc._extra_async_loads = {}
     mc._pending_failed_recving = set()
     mc._deferred_failed_recving = set()
+    mc._nixl_connector_idx = 0
+    mc._mooncake_connector_idx = 1
+    mc._direct_load_fallbacks = set()
+    mc._direct_load_failed = set()
+    mc._direct_load_replaced = set()
     return mc, c_nixl, c_mooncake
 
 
@@ -859,6 +864,122 @@ class TestMultiConnectorWorkerLoadJoin:
         assert res.finished_recving == {"req-fail"}
         assert res.failed_recving == {"req-fail"}
         assert mc.has_pending_recving() is False
+
+
+class _StubFallbackNixl(_StubWorkerConnector):
+    """NIXL stub that replaces failed Mooncake parts by whole-request pulls."""
+
+    def __init__(self, can_fall_back: bool = True):
+        super().__init__()
+        self.can_fall_back = can_fall_back
+        self.resolved: list[tuple[str, bool]] = []
+        self.fallback_results: list[KVConnectorTransferResults] = []
+
+    def resolve_direct_load(self, req_id: str, ok: bool) -> bool:
+        self.resolved.append((req_id, ok))
+        return not ok and self.can_fall_back
+
+    def pop_direct_load_fallbacks(self) -> KVConnectorTransferResults:
+        if self.fallback_results:
+            return self.fallback_results.pop(0)
+        return KVConnectorTransferResults()
+
+
+def _armed_multi_connector(can_fall_back: bool = True, early_recv: bool = False):
+    mc, _, c_mooncake = _make_worker_multi_connector(early_recv=early_recv)
+    c_nixl = _StubFallbackNixl(can_fall_back)
+    mc._connectors = [c_nixl, c_mooncake]
+    mc.bind_connector_metadata(
+        MultiKVConnectorMetadata(
+            metadata=(KVConnectorMetadata(), KVConnectorMetadata()),
+            extra_async_loads={"req": 1},
+            direct_load_fallbacks={"req"},
+        )
+    )
+    return mc, c_nixl, c_mooncake
+
+
+class TestDirectLoadNixlFallback:
+    def test_failed_mooncake_part_completes_through_nixl_pull(self):
+        mc, c_nixl, c_mooncake = _armed_multi_connector()
+        c_nixl._results_queue.append(
+            KVConnectorTransferResults(finished_recving={"req"})
+        )
+        c_mooncake._results_queue.append(
+            KVConnectorTransferResults(finished_recving={"req"}, failed_recving={"req"})
+        )
+        res = mc.get_transfer_results(set())
+        assert res.finished_recving == set() and res.failed_recving == set()
+        assert c_nixl.resolved == [("req", False)]
+
+        c_nixl.fallback_results.append(
+            KVConnectorTransferResults(finished_recving={"req"})
+        )
+        res = mc.get_transfer_results(set())
+        assert res.finished_recving == {"req"}
+        assert res.failed_recving == set()
+
+    def test_failure_before_finish_is_held_for_the_fallback(self):
+        mc, c_nixl, c_mooncake = _armed_multi_connector()
+        c_mooncake._results_queue.append(
+            KVConnectorTransferResults(failed_recving={"req"})
+        )
+        assert mc.get_transfer_results(set()).failed_recving == set()
+        c_mooncake._results_queue.append(
+            KVConnectorTransferResults(finished_recving={"req"})
+        )
+        mc.get_transfer_results(set())
+        assert c_nixl.resolved == [("req", False)]
+
+    def test_failed_fallback_fails_the_request(self):
+        mc, c_nixl, c_mooncake = _armed_multi_connector()
+        c_nixl._results_queue.append(
+            KVConnectorTransferResults(finished_recving={"req"})
+        )
+        c_mooncake._results_queue.append(
+            KVConnectorTransferResults(finished_recving={"req"}, failed_recving={"req"})
+        )
+        mc.get_transfer_results(set())
+        c_nixl.fallback_results.append(
+            KVConnectorTransferResults(finished_recving={"req"}, failed_recving={"req"})
+        )
+        res = mc.get_transfer_results(set())
+        assert res.finished_recving == {"req"}
+        assert res.failed_recving == {"req"}
+
+    def test_failure_without_fallback_fails_the_request(self):
+        mc, c_nixl, c_mooncake = _armed_multi_connector(can_fall_back=False)
+        c_nixl._results_queue.append(
+            KVConnectorTransferResults(finished_recving={"req"})
+        )
+        c_mooncake._results_queue.append(
+            KVConnectorTransferResults(finished_recving={"req"}, failed_recving={"req"})
+        )
+        res = mc.get_transfer_results(set())
+        assert res.finished_recving == {"req"}
+        assert res.failed_recving == {"req"}
+
+    def test_success_releases_the_held_notification(self):
+        mc, c_nixl, c_mooncake = _armed_multi_connector(early_recv=True)
+        c_mooncake._early_queue.append({"req"})
+        assert mc.poll_finished_recving() == set()
+        assert c_nixl.resolved == [("req", True)]
+        c_nixl._early_queue.append({"req"})
+        assert mc.poll_finished_recving() == {"req"}
+
+    def test_finished_request_drops_its_fallback(self):
+        mc, c_nixl, c_mooncake = _armed_multi_connector()
+        c_nixl._results_queue.append(
+            KVConnectorTransferResults(finished_recving={"req"})
+        )
+        c_mooncake._results_queue.append(
+            KVConnectorTransferResults(finished_recving={"req"}, failed_recving={"req"})
+        )
+        mc.get_transfer_results(set())
+        c_nixl.fallback_results.append(
+            KVConnectorTransferResults(finished_recving={"req"})
+        )
+        assert mc.get_transfer_results({"req"}).finished_recving == set()
 
 
 # ============================================================
