@@ -305,6 +305,7 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         remote_descriptor: dict[str, Any] | None = None,
         remote_tp_size: int | None = None,
         remote_pp_size: int | None = None,
+        memory_only: bool = False,
     ) -> tuple[int, bool]:
         assert self.connector_scheduler is not None
         return self.connector_scheduler.prepare_direct_load(
@@ -315,6 +316,7 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
             remote_descriptor=remote_descriptor,
             remote_tp_size=remote_tp_size,
             remote_pp_size=remote_pp_size,
+            memory_only=memory_only,
         )
 
     def is_lookup_pending(self, request: Request) -> bool:

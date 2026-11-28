@@ -2935,6 +2935,61 @@ class MooncakeStoreWorker:
             return None
         return self._handshake_metadata
 
+    def _memory_resident_end(
+        self,
+        candidate_keys: list[str],
+        group_entries: list[list[tuple[int, int, int]]],
+        start_tokens: int,
+        verified_end: int,
+        align_tokens: int,
+    ) -> int:
+        """Longest prefix of `[start_tokens, verified_end)` whose keys all have
+        a DRAM replica, aligned to `align_tokens`."""
+        keys = [
+            candidate_keys[pos + j]
+            for entries in group_entries
+            for chunk_end, pos, count in entries
+            if chunk_end <= verified_end
+            for j in range(count)
+        ]
+        tier_start = time.perf_counter()
+        try:
+            replicas = self.store.batch_get_replica_desc(keys)
+        except Exception as e:
+            self._record_kv_connector_operation(
+                "lookup_tier",
+                time.perf_counter() - tier_start,
+                len(keys),
+                status="error",
+                num_failed_keys=len(keys),
+            )
+            logger.warning("Mooncake replica-tier probe failed: %s", e)
+            return start_tokens
+        in_memory = {
+            key
+            for key in keys
+            if any(r.is_memory_replica() for r in replicas.get(key, ()))
+        }
+        resident_end = verified_end
+        for entries in group_entries:
+            group_end = start_tokens
+            for chunk_end, pos, count in entries:
+                if chunk_end > verified_end or not all(
+                    candidate_keys[pos + j] in in_memory for j in range(count)
+                ):
+                    break
+                group_end = chunk_end
+            resident_end = min(resident_end, group_end)
+        num_disk_only = len(keys) - len(in_memory)
+        self._record_kv_connector_operation(
+            "lookup_tier",
+            time.perf_counter() - tier_start,
+            len(keys),
+            status="partial_failure" if num_disk_only else "ok",
+            num_failed_keys=num_disk_only,
+        )
+        return (resident_end // align_tokens) * align_tokens
+
     def probe_direct_prefix(
         self,
         start_tokens: int,
@@ -2943,9 +2998,14 @@ class MooncakeStoreWorker:
         align_tokens: int,
         probe_groups: Sequence[tuple[int, Sequence[str]]],
         block_hashes: Sequence[BlockHash],
+        memory_only: bool = False,
     ) -> int | None:
         """Verify contiguous key presence for `[start_tokens, target_tokens)`
         across explicit remote or local direct-read key prefixes.
+
+        With `memory_only` and a disk tier, a key counts as present only while
+        it has a DRAM replica: the caller has another source for the rest, and
+        a disk-tier read can outlast the read lease.
 
         Returns the longest contiguous verified token boundary in
         `[start_tokens, target_tokens]` aligned to `align_tokens`, or `None`
@@ -3040,6 +3100,14 @@ class MooncakeStoreWorker:
                     break
             verified_end = min(verified_end, group_end)
         verified_end = (verified_end // align_tokens) * align_tokens
+        if (
+            memory_only
+            and self.disk_offload_buffer_budget_bytes is not None
+            and verified_end > start_tokens
+        ):
+            verified_end = self._memory_resident_end(
+                candidate_keys, group_entries, start_tokens, verified_end, align_tokens
+            )
         if verified_end <= start_tokens or self._selective_lease is None:
             return max(start_tokens, verified_end)
 
@@ -3732,6 +3800,7 @@ class LookupKeyServer:
                 align_tokens,
                 probe_groups,
                 block_hashes,
+                memory_only,
             ) = decode_probe_direct_request(
                 payload[0].bytes,
                 payload[1].bytes,
@@ -3747,6 +3816,7 @@ class LookupKeyServer:
                         align_tokens,
                         probe_groups,
                         block_hashes,
+                        memory_only=memory_only,
                     )
         except Exception:
             logger.exception("Mooncake direct-read probe failed")
@@ -4101,6 +4171,7 @@ class LookupKeyClient:
         align_tokens: int,
         probe_groups: Sequence[tuple[int, Sequence[str]]],
         block_hashes: Sequence[BlockHash],
+        memory_only: bool = False,
     ) -> int:
         """Verify contiguous existence of direct-read keys on rank 0."""
         if (
@@ -4119,6 +4190,7 @@ class LookupKeyClient:
             align_tokens,
             probe_groups,
             block_hashes,
+            memory_only,
         )
         deadline = time.monotonic() + self._lookup_timeout_s
         future, request_id = self._send(frames, decode_probe_direct_response, deadline)

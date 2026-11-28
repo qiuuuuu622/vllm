@@ -69,7 +69,8 @@ BUDGET_MS_SIZE: int = 4
 
 # group_id (u32), boundary_tokens (u32).
 TAIL_KEY_BOUNDARY_ENTRY_SIZE: int = 8
-_PROBE_HEADER_STRUCT = struct.Struct("!IIIIH")
+# start, target, hash_block_size, align (u32 each), hash_len (u16), memory_only (u8).
+_PROBE_HEADER_STRUCT = struct.Struct("!IIIIHB")
 
 
 def encode_lookup_response(result: MooncakeLookupResult) -> bytes:
@@ -104,13 +105,19 @@ def encode_probe_direct_request(
     align_tokens: int,
     probe_groups: Sequence[tuple[int, Sequence[str]]],
     block_hashes: Sequence[BlockHash],
+    memory_only: bool = False,
 ) -> tuple[bytes, bytes, bytes, bytes]:
     """Encode a `PROBE_DIRECT_MSG` request into ZMQ payload frames."""
     needed_hashes = target_tokens // hash_block_size
     used_hashes = block_hashes[:needed_hashes]
     hash_len = len(used_hashes[0]) if used_hashes else 0
     header = _PROBE_HEADER_STRUCT.pack(
-        start_tokens, target_tokens, hash_block_size, align_tokens, hash_len
+        start_tokens,
+        target_tokens,
+        hash_block_size,
+        align_tokens,
+        hash_len,
+        int(memory_only),
     )
     groups_json = json.dumps(
         [[chunk_size, list(prefixes)] for chunk_size, prefixes in probe_groups],
@@ -130,13 +137,19 @@ def decode_probe_direct_request(
     int,
     tuple[tuple[int, tuple[str, ...]], ...],
     BlobBlockHashes,
+    bool,
 ]:
     """Decode `PROBE_DIRECT_MSG` payload frames on `LookupKeyServer`."""
     if len(header_bytes) != _PROBE_HEADER_STRUCT.size:
         raise ValueError("Invalid Mooncake direct-probe header")
-    start_tokens, target_tokens, hash_block_size, align_tokens, hash_len = (
-        _PROBE_HEADER_STRUCT.unpack(header_bytes)
-    )
+    (
+        start_tokens,
+        target_tokens,
+        hash_block_size,
+        align_tokens,
+        hash_len,
+        memory_only,
+    ) = _PROBE_HEADER_STRUCT.unpack(header_bytes)
     raw_groups = json.loads(groups_bytes.decode("utf-8"))
     probe_groups = tuple(
         (int(chunk_size), tuple(str(p) for p in prefixes))
@@ -149,6 +162,7 @@ def decode_probe_direct_request(
         align_tokens,
         probe_groups,
         BlobBlockHashes(hashes_buffer, hash_len),
+        bool(memory_only),
     )
 
 

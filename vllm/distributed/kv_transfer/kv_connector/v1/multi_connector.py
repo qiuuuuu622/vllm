@@ -848,6 +848,9 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 remote_descriptor=parse_direct_decode_descriptor(params),
                 remote_tp_size=parse_optional_positive_int(params.get("tp_size")),
                 remote_pp_size=parse_optional_positive_int(params.get("pp_size")),
+                # Prefill still holds the whole prompt for NIXL, which beats a
+                # disk-tier read; a trimmed remote needs the store's full prefix.
+                memory_only=remote_complete,
             )
         else:
             mc_toks, mc_async = mc_conn.get_num_new_matched_tokens(
