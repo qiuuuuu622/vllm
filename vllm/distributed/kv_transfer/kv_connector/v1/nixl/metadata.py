@@ -293,6 +293,10 @@ class ReqMeta:
     # Worker-only, per-group range of the remote-sized sub-blocks of each local
     # group a pull covers. None derives it from the block counts.
     covered_sub_blocks: list[range] | None = None
+    # Set for the NIXL part of a Mooncake direct-decode split load: the blocks
+    # a whole-request pull needs if the Mooncake part fails. P is notified only
+    # once the split load is resolved, so its blocks stay readable until then.
+    fallback_local_block_ids: BlockIds | None = None
 
 
 @dataclass(frozen=True)
@@ -375,6 +379,7 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         kv_transfer_params: dict[str, Any],
         local_num_computed_blocks: tuple[int, ...] = (),
         awaiting_kvs: bool = False,
+        fallback_local_block_ids: BlockIds | None = None,
     ):
         req = self._add_new_req(
             local_block_ids,
@@ -382,6 +387,7 @@ class NixlConnectorMetadata(KVConnectorMetadata):
             local_num_computed_blocks,
             awaiting_kvs,
         )
+        req.fallback_local_block_ids = fallback_local_block_ids
         req.remote = RemoteMeta(
             block_ids=kv_transfer_params["remote_block_ids"],
             engine_id=kv_transfer_params["remote_engine_id"],

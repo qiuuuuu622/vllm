@@ -54,6 +54,9 @@ from vllm.v1.request import RequestStatus
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_events import KVCacheEvent
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.connector import (
+        NixlPullConnector,
+    )
     from vllm.forward_context import ForwardContext
     from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
@@ -70,6 +73,8 @@ class MultiKVConnectorMetadata(KVConnectorMetadata):
     metadata: tuple[KVConnectorMetadata, ...]
     extra_async_saves: dict[str, int] | None = None
     extra_async_loads: dict[str, int] | None = None
+    # Direct-decode split loads whose Mooncake part falls back to a NIXL pull.
+    direct_load_fallbacks: set[str] | None = None
 
 
 @dataclass
@@ -236,6 +241,14 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         self._extra_async_loads: dict[str, int] = {}
         self._pending_failed_recving: set[str] = set()
         self._deferred_failed_recving: set[str] = set()
+        # Split loads armed with a NIXL fallback: scheduler side, those armed
+        # since the last metadata; worker side, those whose Mooncake part has
+        # not resolved yet.
+        self._direct_load_fallbacks: set[str] = set()
+        # Worker side: armed loads whose Mooncake failure preceded its finish,
+        # and failed Mooncake parts replaced by a NIXL pull.
+        self._direct_load_failed: set[str] = set()
+        self._direct_load_replaced: set[str] = set()
 
         # Opt-in Mooncake-to-Decode direct block bypass coordination.
         extra_cfg = vllm_config.kv_transfer_config.kv_connector_extra_config
@@ -416,6 +429,8 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             self._extra_async_saves.update(connector_metadata.extra_async_saves)
         if connector_metadata.extra_async_loads:
             self._extra_async_loads.update(connector_metadata.extra_async_loads)
+        if connector_metadata.direct_load_fallbacks:
+            self._direct_load_fallbacks |= connector_metadata.direct_load_fallbacks
         for c, cm in zip(self._connectors, connector_metadata.metadata):
             c.bind_connector_metadata(cm)
         super().bind_connector_metadata(connector_metadata)
@@ -536,8 +551,11 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             results.failed_recving.update(self._deferred_failed_recving)
             self._deferred_failed_recving.clear()
 
-        for connector in self._connectors:
+        self._forget_direct_loads(finished_req_ids)
+        for i, connector in enumerate(self._connectors):
             child_results = connector.get_transfer_results(finished_req_ids)
+            if i == self._mooncake_connector_idx:
+                self._settle_direct_loads(child_results)
             for req_id in child_results.finished_recving:
                 done, any_failed = self._record_recv_completion(
                     req_id, failed=req_id in child_results.failed_recving
@@ -558,7 +576,63 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                         del self._extra_async_saves[req_id]
                     else:
                         self._extra_async_saves[req_id] = extra_pending - 1
+        if self._direct_load_replaced:
+            self._collect_direct_load_fallbacks(results)
         return results
+
+    def _settle_direct_loads(self, results: KVConnectorTransferResults) -> None:
+        """Hand the Mooncake outcome of armed split loads to the NIXL part. A
+        failed Mooncake part is withdrawn from `results`: the NIXL pull that
+        replaces it completes it through `_collect_direct_load_fallbacks`."""
+        armed = self._direct_load_fallbacks
+        if not armed:
+            return
+        self._direct_load_failed |= results.failed_recving & armed
+        results.failed_recving -= armed
+        nixl = self._direct_load_nixl()
+        for req_id in results.finished_recving & armed:
+            armed.discard(req_id)
+            failed = req_id in self._direct_load_failed
+            self._direct_load_failed.discard(req_id)
+            if nixl.resolve_direct_load(req_id, ok=not failed):
+                results.finished_recving.discard(req_id)
+                self._direct_load_replaced.add(req_id)
+                logger.warning_once(
+                    "Mooncake direct loads failed; pulling them from prefill."
+                )
+                logger.debug(
+                    "Pulling %s from prefill after its Mooncake load failed", req_id
+                )
+            elif failed:
+                results.failed_recving.add(req_id)
+
+    def _collect_direct_load_fallbacks(
+        self, results: KVConnectorTransferResults
+    ) -> None:
+        fallbacks = self._direct_load_nixl().pop_direct_load_fallbacks()
+        for req_id in fallbacks.finished_recving & self._direct_load_replaced:
+            self._direct_load_replaced.discard(req_id)
+            done, any_failed = self._record_recv_completion(
+                req_id, failed=req_id in fallbacks.failed_recving
+            )
+            if done:
+                results.finished_recving.add(req_id)
+                if any_failed:
+                    results.failed_recving.add(req_id)
+
+    def _direct_load_nixl(self) -> "NixlPullConnector":
+        """The NIXL connector of armed split loads; only pull mode arms them."""
+        assert self._nixl_connector_idx is not None
+        return cast("NixlPullConnector", self._connectors[self._nixl_connector_idx])
+
+    def _forget_direct_loads(self, finished_req_ids: set[str]) -> None:
+        if self._direct_load_fallbacks or self._direct_load_replaced:
+            for tracked in (
+                self._direct_load_fallbacks,
+                self._direct_load_failed,
+                self._direct_load_replaced,
+            ):
+                tracked -= finished_req_ids
 
     def _early_recv_connectors(self) -> list[KVConnectorBase_V1]:
         """The children that report loads early (those that load KV)."""
@@ -573,8 +647,20 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
 
     def poll_finished_recving(self) -> set[str]:
         finished_recving: set[str] = set()
+        mooncake = (
+            self._connectors[self._mooncake_connector_idx]
+            if self._mooncake_connector_idx is not None
+            else None
+        )
         for c in self._early_recv_connectors():
-            for req_id in c.poll_finished_recving():
+            early = c.poll_finished_recving()
+            if c is mooncake and self._direct_load_fallbacks:
+                early_results = KVConnectorTransferResults(finished_recving=early)
+                self._settle_direct_loads(early_results)
+                early = early_results.finished_recving
+                # A failure seen earlier now reports through the step output.
+                self._pending_failed_recving |= early_results.failed_recving
+            for req_id in early:
                 done, any_failed = self._record_recv_completion(req_id, failed=False)
                 if done:
                     if any_failed:
@@ -905,6 +991,28 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             request, num_external_tokens
         )
 
+    def _arm_direct_load_fallback(
+        self, request: "Request", blocks: "KVCacheBlocks"
+    ) -> None:
+        """Let a failed Mooncake part fall back to pulling the whole request
+        from P, which keeps every block while it reports them complete. Only
+        with several KV cache groups, where the Mooncake connector reports load
+        failures per request rather than per block."""
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl.connector import (
+            NixlPullConnector,
+        )
+
+        assert self._nixl_connector_idx is not None
+        nixl = self._connectors[self._nixl_connector_idx]
+        if (
+            not isinstance(nixl, NixlPullConnector)
+            or len(self._kv_cache_config.kv_cache_groups) < 2
+            or not is_remote_blocks_complete(request.kv_transfer_params)
+        ):
+            return
+        nixl.set_direct_load_fallback(request, blocks)
+        self._direct_load_fallbacks.add(request.request_id)
+
     def update_state_after_alloc(
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
     ):
@@ -930,6 +1038,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 )
                 if async_loaders > 1:
                     self._extra_async_loads[request.request_id] = async_loaders - 1
+                    self._arm_direct_load_fallback(request, blocks)
                 return
             # Scheduler capped num_external_tokens below the split boundary:
             # cancel the partial Mooncake load and fall back cleanly.
@@ -994,6 +1103,9 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         if self._extra_async_loads:
             metadata.extra_async_loads = self._extra_async_loads
             self._extra_async_loads = {}
+        if self._direct_load_fallbacks:
+            metadata.direct_load_fallbacks = self._direct_load_fallbacks
+            self._direct_load_fallbacks = set()
         return metadata
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
