@@ -213,7 +213,9 @@ struct FwdSmemPlan {
   alignas(16) uint64_t bar_ready[CHUNK_DEPTH];
   alignas(16) uint64_t bar_consumed[CHUNK_DEPTH];
   alignas(16) uint64_t bar_output_norm_ready;
-  alignas(16) float2 ws_stats[CONSUMER_WARPS][NC];
+  // A fast warp may publish the next chunk while a peer still reads this one.
+  alignas(16) float2 ws_stats[2][CONSUMER_WARPS][NC];
+  float output_sq[CONSUMER_WARPS];
   uint32_t tmem_base;
 };
 
@@ -595,7 +597,7 @@ __global__ void __launch_bounds__(BLK, 1) attn_res_fwd_online_v2_kernel(
         if (lane == 0) {
   #pragma unroll
           for (int n = 0; n < N_CHUNK; n++) {
-            plan.ws_stats[comp_wid][n] = reduce_pair[n];
+            plan.ws_stats[gci & 1][comp_wid][n] = reduce_pair[n];
           }
         }
         named_barrier_sync(CONSUMER_THREADS, 0);
@@ -606,7 +608,7 @@ __global__ void __launch_bounds__(BLK, 1) attn_res_fwd_online_v2_kernel(
         int stat_w = lane % CONSUMER_WARPS;
         float2 totals = {};
         if (stat_n < N_CHUNK) {
-          totals = plan.ws_stats[stat_w][stat_n];
+          totals = plan.ws_stats[gci & 1][stat_w][stat_n];
         }
   #pragma unroll
         for (int offset = CONSUMER_WARPS / 2; offset > 0; offset >>= 1) {
@@ -821,10 +823,10 @@ __global__ void __launch_bounds__(BLK, 1) attn_res_fwd_online_v2_kernel(
           output_sq += __shfl_xor_sync(0xffffffff, output_sq, offset);
         }
         if (lane == 0) {
-          plan.ws_stats[comp_wid][0] = make_float2(output_sq, 0.f);
+          plan.output_sq[comp_wid] = output_sq;
         }
         named_barrier_sync(CONSUMER_THREADS, 0);
-        float total_sq = lane < CONSUMER_WARPS ? plan.ws_stats[lane][0].x : 0.f;
+        float total_sq = lane < CONSUMER_WARPS ? plan.output_sq[lane] : 0.f;
   #pragma unroll
         for (int offset = CONSUMER_WARPS / 2; offset > 0; offset >>= 1) {
           total_sq +=
