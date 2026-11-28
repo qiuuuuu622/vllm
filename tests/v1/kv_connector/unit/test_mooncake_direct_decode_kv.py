@@ -311,6 +311,24 @@ class TestDirectBypassHelpers:
         assert skip_blocks == [8, 0]
         assert sliced == ([108, 109], [200, 201])
 
+    def test_dcp_prefill_slices_whole_block_table_entries(self):
+        # DCP2 over 64-token blocks: a block-table entry spans 128 tokens, and
+        # the unsharded SSM group keeps its own block.
+        cfg = _make_hybrid_kv_cache_config(block_size=64)
+        assert align_direct_decode_tokens(544, 640, cfg, 64, dcp_world_size=2) == 512
+
+        sliced, direct_tokens, skip_blocks = slice_prefill_blocks_for_nixl(
+            (list(range(100, 105)), [200, 201]),
+            hit_tokens=544,
+            num_computed_tokens=640,
+            kv_cache_config=cfg,
+            fallback_block_size=64,
+            dcp_world_size=2,
+        )
+        assert direct_tokens == 512
+        assert skip_blocks == [4, 0]
+        assert sliced == ([104], [200, 201])
+
     def test_slice_decode_blocks_for_nixl_leaves_ssm_untouched(self):
         blocks = _make_kv_blocks(
             fa_ids=list(range(10, 20)),
@@ -1535,6 +1553,7 @@ def _make_direct_read_worker_harness(
     w.pcp_size = 1
     w.dcp_rank = 0
     w.dcp_size = 1
+    w._dcp_block_owned = False
     w.kv_role = "kv_both"
     w.save_decode_cache = False
     w.can_put = True

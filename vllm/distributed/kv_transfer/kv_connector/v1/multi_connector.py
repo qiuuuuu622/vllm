@@ -258,15 +258,10 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         self._nixl_connector_idx: int | None = None
         self._mooncake_connector_idx: int | None = None
         self._mooncake_direct_decode_load = False
+        self._dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
         if want_direct_decode:
-            p_cfg = vllm_config.parallel_config
-            if (
-                p_cfg.decode_context_parallel_size > 1
-                or p_cfg.prefill_context_parallel_size > 1
-            ):
-                logger.warning(
-                    "mooncake_direct_decode_load requires DCP=1 and PCP=1; disabling."
-                )
+            if vllm_config.parallel_config.prefill_context_parallel_size > 1:
+                logger.warning("mooncake_direct_decode_load requires PCP=1; disabling.")
             else:
                 nixl_idx, mc_idx = find_direct_bypass_connector_indices(
                     self._connectors
@@ -739,11 +734,15 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         if set_bypass is None:
             return
         hit_tokens = self._prefill_mooncake_hit_tokens.get(request.request_id, 0)
-        direct_tokens = align_direct_decode_tokens(
-            hit_tokens,
-            request.num_prompt_tokens,
-            self._kv_cache_config,
-            self._fallback_block_size(),
+        direct_tokens = (
+            0
+            if self._dcp_world_size > 1
+            else align_direct_decode_tokens(
+                hit_tokens,
+                request.num_prompt_tokens,
+                self._kv_cache_config,
+                self._fallback_block_size(),
+            )
         )
         set_bypass(request.request_id, direct_tokens)
 
@@ -812,6 +811,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             actual,
             self._kv_cache_config,
             self._fallback_block_size(),
+            self._dcp_world_size,
         )
         if not remote_complete:
             if num_computed_tokens >= direct_tokens:
@@ -833,7 +833,10 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             return (nixl_toks, nixl_async)
 
         fa_gids, fa_store_gids, _ = build_decode_skip_blocks(
-            prefix_target, self._kv_cache_config, self._fallback_block_size()
+            prefix_target,
+            self._kv_cache_config,
+            self._fallback_block_size(),
+            self._dcp_world_size,
         )
         prepare_direct = getattr(mc_conn, "prepare_direct_load", None)
         if prepare_direct is not None:
@@ -873,7 +876,10 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             return (0, False)
 
         fa_gids, fa_store_gids, skip_by_group = build_decode_skip_blocks(
-            verified_prefix_end, self._kv_cache_config, self._fallback_block_size()
+            verified_prefix_end,
+            self._kv_cache_config,
+            self._fallback_block_size(),
+            self._dcp_world_size,
         )
         nixl_suffix_tokens = actual - verified_prefix_end
         self._split_load_plans[req_id] = DirectDecodeSplitPlan(
@@ -1026,6 +1032,13 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 nixl_blocks = slice_decode_blocks_for_nixl(
                     blocks, plan.skip_blocks_per_group
                 )
+                set_prefix = getattr(
+                    self._connectors[self._nixl_connector_idx],
+                    "set_direct_load_prefix_blocks",
+                    None,
+                )
+                if set_prefix is not None:
+                    set_prefix(request.request_id, plan.skip_blocks_per_group)
                 for i, c in enumerate(self._connectors):
                     if i == self._mooncake_connector_idx:
                         c.update_state_after_alloc(request, blocks, mc_tokens)
@@ -1212,16 +1225,21 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             )
         ):
             return block_ids, 0, [], True
+        trim = self._should_trim_prefill_blocks_for_nixl()
+        if trim and self._dcp_world_size > 1:
+            # DCP pairs Decode blocks from P's first block on.
+            return block_ids, 0, [], True
         sliced_blocks, direct_tokens, skip_blocks = slice_prefill_blocks_for_nixl(
             block_ids=block_ids,
             hit_tokens=mc_hit_tokens,
             num_computed_tokens=request.num_computed_tokens,
             kv_cache_config=self._kv_cache_config,
             fallback_block_size=self._fallback_block_size(),
+            dcp_world_size=self._dcp_world_size,
         )
         if direct_tokens <= 0:
             return block_ids, 0, [], True
-        if self._should_trim_prefill_blocks_for_nixl():
+        if trim:
             return sliced_blocks, direct_tokens, skip_blocks, False
         return block_ids, direct_tokens, skip_blocks, True
 

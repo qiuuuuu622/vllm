@@ -674,7 +674,22 @@ def test_pd_dcp_interleave_size_respects_explicit_settings(
             },
             manager_config=FullAttentionManager.config(),
             block_size=16,
-        )
+            dcp_sharded=True,
+        ),
+        # A cache every DCP rank keeps whole does not bound the interleave.
+        KVCacheGroup(
+            kv_cache_specs={
+                "tail.0": AttentionSpec(
+                    block_size=8,
+                    num_kv_heads=2,
+                    head_size=128,
+                    dtype=torch.float16,
+                    dcp_sharded=False,
+                )
+            },
+            manager_config=FullAttentionManager.config(),
+            block_size=8,
+        ),
     ]
     with caplog.at_level(logging.INFO):
         config.adjust_dcp_kv_cache_interleave_size(kv_cache_groups)

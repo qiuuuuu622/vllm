@@ -79,6 +79,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.direct_read imp
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (  # noqa: E501
     ATTENTION_STORE_LAYOUTS,
     AttentionStoreLayout,
+    DcpBlockOwnedStoreLayout,
     KeyMetadata,
     MambaStoreLayout,
     PoolKey,
@@ -587,6 +588,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
         supports_group_ids: bool = False,
         record_operation: Callable[..., None] | None = None,
         group_participates: Sequence[bool] | None = None,
+        group_put_phases: Sequence[int] | None = None,
     ):
         super().__init__(
             store_service.store,
@@ -601,6 +603,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
         self.store_service = store_service
         # Only ranks with identical group bytes may stripe PUTs (e.g., MLA).
         self.group_put_steps = group_put_steps
+        self.group_put_phases = group_put_phases
         self.coord = coord
         self.kv_role = kv_role
         self.group_participates = (
@@ -635,6 +638,13 @@ class KVCacheStoreSendingThread(KVTransferThread):
         # Retained only after a failed store so retry events can recover the
         # token suffix without full snapshots on the normal path.
         self._retry_token_ids: dict[str, tuple[int, list[int]]] = {}
+
+    def _put_phase(self, group_id: int) -> int:
+        """Chunk phase of this rank in the group's PUT stride; by default it
+        rotates per group to balance load across ranks."""
+        if self.group_put_phases is not None:
+            return self.group_put_phases[group_id]
+        return (self.tp_rank + group_id) % self.group_put_steps[group_id]
 
     @property
     def dropped_backpressure_count(self) -> int:
@@ -802,12 +812,14 @@ class KVCacheStoreSendingThread(KVTransferThread):
             db = self.token_databases[group_id]
             # Distribute across ranks by the same rule as normal chunks.
             put_step = self.group_put_steps[group_id]
-            put_step_rank = (self.tp_rank + group_id) % put_step
+            put_step_rank = self._put_phase(group_id)
             shard_ids = db.store_layout.local_shard_ids
             block_size = db.store_layout.block_size
             block_start = (cdiv(num_tokens, block_size) - 1) * block_size
             for start in range(block_start, num_tokens, db.chunk_size):
                 if start // db.chunk_size % put_step != put_step_rank:
+                    continue
+                if not db.store_layout.holds_chunk(start):
                     continue
                 end = min(start + db.chunk_size, num_tokens)
                 key_hash = req_meta.block_hashes[end // hash_block_size - 1]
@@ -1032,9 +1044,8 @@ class KVCacheStoreSendingThread(KVTransferThread):
             for g_idx, db in enumerate(self.token_databases):
                 if not self.group_participates[g_idx]:
                     continue
-                # Rotate the stride phase per group to balance load across ranks.
                 put_step = self.group_put_steps[g_idx]
-                put_step_rank = (self.tp_rank + g_idx) % put_step
+                put_step_rank = self._put_phase(g_idx)
                 store_mask = store_masks[g_idx]
                 group_blocks = block_ids_per_group[g_idx]
                 for start, end, block_hash in db.process_tokens(
@@ -1054,6 +1065,8 @@ class KVCacheStoreSendingThread(KVTransferThread):
                             or not store_mask[mask_idx]
                         ):
                             continue
+                    if not db.store_layout.holds_chunk(start):
+                        continue
                     if block_idx >= len(group_blocks) or (
                         group_blocks[block_idx] == NULL_BLOCK_ID
                     ):
@@ -1500,6 +1513,8 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                 ):
                     block_index = start // db.store_layout.block_size
                     if block_index >= len(mask) or not mask[block_index]:
+                        continue
+                    if not db.store_layout.holds_chunk(start):
                         continue
                     boundary_tokens = (
                         tail_key_boundaries.get(g_idx) if end == token_len else None
@@ -2001,17 +2016,26 @@ class MooncakeStoreWorker:
             kv_cache_config, vllm_config, self.block_size, self.hash_block_size
         )
         self._kv_cache_groups = self.coord.kv_cache_groups
+        self._dcp_block_owned = self._is_dcp_block_owned(
+            parallel_config.cp_kv_cache_interleave_size
+        )
         self._group_tp_replication_factors = (
             self._compute_group_tp_replication_factors()
         )
         self.store_tp_size, store_namespace, store_group_plans = (
             self._select_store_layout(extra_config)
         )
+        if store_group_plans is None and self._dcp_block_owned:
+            # Rank-local entries hold each DCP rank's own slice of a block.
+            self._dcp_block_owned = False
+            self._group_tp_replication_factors = (
+                self._compute_group_tp_replication_factors()
+            )
         metadata = KeyMetadata(
             model_name=model_config.model.rstrip("/").split("/")[-1],
             tp_rank=self.tp_rank,
             pcp_rank=self.pcp_rank,
-            dcp_rank=self.dcp_rank,
+            dcp_rank=0 if self._dcp_block_owned else self.dcp_rank,
             pp_rank=self.pp_rank,
             cache_prefix=cache_prefix,
             store_namespace=store_namespace,
@@ -2092,8 +2116,8 @@ class MooncakeStoreWorker:
             fallback_reason = "Store chunk size is not aligned to prefix_match_unit"
         elif store_layout_cls is None:
             fallback_reason = f"unsupported KV cache layout {cache_layout}"
-        elif self.pcp_size != 1 or self.dcp_size != 1:
-            fallback_reason = "PCP or DCP is enabled"
+        elif self.pcp_size != 1 or (self.dcp_size != 1 and not self._dcp_block_owned):
+            fallback_reason = "PCP or sub-block DCP interleave is enabled"
         elif str(extra_config.get("enable_cross_layers_blocks", "False")).lower() == (
             "true"
         ):
@@ -2212,6 +2236,12 @@ class MooncakeStoreWorker:
                     layer_specs=cast(tuple[AttentionSpec, ...], plan.layer_specs),
                     store_chunk_size=plan.store_chunk_size,
                 )
+                if self._dcp_block_owned and group.dcp_sharded:
+                    store_layout = DcpBlockOwnedStoreLayout(
+                        cast(AttentionStoreLayout, store_layout),
+                        self.dcp_size,
+                        self.dcp_rank,
+                    )
             else:
                 store_layout = MambaStoreLayout(
                     group_metadata,
@@ -2231,6 +2261,13 @@ class MooncakeStoreWorker:
                 )
             )
         return token_dbs
+
+    def _physical_block_size(self, group: KVCacheGroup) -> int:
+        """Tokens per block of `group` on one rank; the coordinator's block
+        spans the tokens of all DCP ranks."""
+        return (
+            group.block_size // self.dcp_size if group.dcp_sharded else group.block_size
+        )
 
     def _make_store_group_plan(
         self,
@@ -2261,9 +2298,16 @@ class MooncakeStoreWorker:
             attention_specs, logical_tp_size, store_shard_count, store_chunk_size = (
                 resolved
             )
+            local_block_size = self._physical_block_size(group)
+            if (
+                self._dcp_block_owned
+                and group.dcp_sharded
+                and store_chunk_size != local_block_size
+            ):
+                return None
             return _StoreGroupPlan(
                 layer_specs=layer_specs,
-                local_block_size=group.block_size,
+                local_block_size=local_block_size,
                 logical_tp_size=logical_tp_size,
                 store_shard_count=store_shard_count,
                 tp_rank=self.tp_rank // replication_factor,
@@ -2301,8 +2345,41 @@ class MooncakeStoreWorker:
             return None
         return torch.cuda.use_mem_pool(self._mem_pool)
 
+    def _is_dcp_block_owned(self, interleave: int) -> bool:
+        """Whether every DCP-sharded group keeps each physical block whole on
+        one DCP rank, replicates it across TP (MLA) and hashes within it, so
+        the block's Store entries equal those written without DCP."""
+        if self.dcp_size == 1 or self.pcp_size != 1:
+            return False
+        sharded = [group for group in self._kv_cache_groups if group.dcp_sharded]
+        return bool(sharded) and all(
+            group.block_size == interleave * self.dcp_size
+            and interleave % self.hash_block_size == 0
+            and all(isinstance(spec, MLAAttentionSpec) for spec in group.distinct_specs)
+            for group in sharded
+        )
+
+    def _dcp_owned_put_phases(self) -> list[int]:
+        """Chunk phase each group's PUT stride assigns to this rank. A
+        block-owned DCP group stripes by TP rank, so its phase lands on chunks
+        this rank's DCP slice holds."""
+        return [
+            (
+                self.tp_rank % step
+                if self._dcp_block_owned and group.dcp_sharded
+                else (self.tp_rank + g) % step
+            )
+            for g, (group, step) in enumerate(
+                zip(
+                    self._kv_cache_groups,
+                    self._group_tp_replication_factors,
+                    strict=True,
+                )
+            )
+        ]
+
     def _group_tp_replication_factor(self, group: KVCacheGroup) -> int:
-        if self.dcp_size > 1:
+        if self.dcp_size > 1 and not self._dcp_block_owned:
             return 1
         inner_specs = group.distinct_specs
         if any(isinstance(inner, MambaSpec) for inner in inner_specs):
@@ -2324,7 +2401,7 @@ class MooncakeStoreWorker:
 
     def _init_lookup_key_prefixes(self) -> None:
         def rank_namespaces(factor: int) -> tuple[tuple[int, int, int, int], ...]:
-            if self.dcp_size > 1:
+            if self.dcp_size > 1 and not self._dcp_block_owned:
                 # DCP is a TP subdivision: dcp_rank == tp_rank % dcp_size.
                 return tuple(
                     (tp_rank, pcp_rank, tp_rank % self.dcp_size, self.pp_rank)
@@ -2464,7 +2541,12 @@ class MooncakeStoreWorker:
                 self._local_attention_specs,
             ) = build_worker_direct_read_state(
                 kv_cache_config=self._kv_cache_config,
-                kv_cache_groups=self._kv_cache_groups,
+                kv_cache_groups=[
+                    dataclasses.replace(
+                        group, block_size=self._physical_block_size(group)
+                    )
+                    for group in self._kv_cache_groups
+                ],
                 token_dbs=self.token_dbs,
                 group_tp_replication_factors=self._group_tp_replication_factors,
                 cache_by_layer=cache_by_layer,
@@ -2479,6 +2561,7 @@ class MooncakeStoreWorker:
                 kv_cache_layout_name=(
                     self.cache_config.get_resolved_kv_cache_layout().name
                 ),
+                dcp_block_owned=self._dcp_block_owned,
             )
 
         registered_buffers: dict[int, int] = {}
@@ -2601,6 +2684,9 @@ class MooncakeStoreWorker:
                 group_participates=[
                     group.prefix_cacheable for group in self._kv_cache_groups
                 ],
+                group_put_phases=(
+                    self._dcp_owned_put_phases() if self._dcp_block_owned else None
+                ),
             )
             self.kv_send_thread.start()
 
