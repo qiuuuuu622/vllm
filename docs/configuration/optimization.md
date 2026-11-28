@@ -590,4 +590,6 @@ For DSA models on SM100-family GPUs, set
 repeatable top-k sets and ordering in dense-logits prefill for k up to 2048.
 Equal scores prefer smaller sequence-local indices. When the row width exceeds
 k, this path materializes a packed score tensor. The same option selects the
-existing FlashInfer decode backend; DCP cross-rank merge is a separate stage.
+existing FlashInfer decode backend. On the generic DCP path, local decode
+uses the same tie-breaking selector; each rank orders merged IDs from largest
+to smallest and keeps padding at the end.

@@ -405,6 +405,15 @@ class SparseIndexerTopk(torch.nn.Module):
             failures.append("logits base pointer must be 16-byte aligned")
         return failures
 
+    def uses_deterministic_topk(self, topk_tokens: int) -> bool:
+        return (
+            self._backend == "flashinfer"
+            and self._is_cuda
+            and self._has_flashinfer_topk
+            and current_platform.is_device_capability_family(100)
+            and topk_tokens <= 2048
+        )
+
     def resolve_prefill_backend(
         self,
         logits: torch.Tensor,
@@ -412,14 +421,7 @@ class SparseIndexerTopk(torch.nn.Module):
         row_starts: torch.Tensor | None,
     ) -> str:
         """Choose a prefill kernel compatible with the requested decode backend."""
-        if (
-            self._backend == "flashinfer"
-            and self._is_cuda
-            and self._has_flashinfer_topk
-            and current_platform.is_device_capability_family(100)
-            and topk_tokens <= 2048
-            and logits.shape[1] > topk_tokens
-        ):
+        if self.uses_deterministic_topk(topk_tokens) and logits.shape[1] > topk_tokens:
             return "flashinfer"
         if (
             self._backend == "flashinfer_gvr2"
