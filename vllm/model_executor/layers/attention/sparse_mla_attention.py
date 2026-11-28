@@ -492,6 +492,23 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             and getattr(attention_layer.impl, "supports_dcp_prefill_gather", False)
             else 0
         )
+        # Bytes the two DCP prefill paths move: the gather a KV cache row per
+        # context token, the default path each query token's all-head query
+        # (gathered) and output (reduce-scattered) plus its LSE.
+        self._dcp_gather_row_bytes = kv_cache_spec.page_size_bytes // (
+            kv_cache_spec.block_size
+        )
+        num_heads = self.model_config.get_num_attention_heads(parallel_config)
+        self._dcp_query_token_bytes = (
+            num_heads
+            * parallel_config.tensor_parallel_size
+            * (
+                (self.mla_dims.kv_lora_rank + self.mla_dims.qk_rope_head_dim)
+                * self.model_config.dtype.itemsize
+                + self.mla_dims.kv_lora_rank * self.model_config.dtype.itemsize
+                + 4
+            )
+        )
 
     def _init_reorder_batch_threshold(
         self,
@@ -707,6 +724,13 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         num_rows = int(capacity.sum())
         shard_rows = triton.cdiv(num_rows, DCP_GATHER_PAGE_ROWS) * DCP_GATHER_PAGE_ROWS
         if shard_rows > self.dcp_gather_shard_rows:
+            return None
+        # Short chunks over long contexts move fewer bytes as queries.
+        gather_bytes = shard_rows * self.dcp_world_size * self._dcp_gather_row_bytes
+        query_bytes = common_attn_metadata.num_actual_tokens * (
+            self._dcp_query_token_bytes
+        )
+        if query_bytes < gather_bytes:
             return None
         starts = torch.cumsum(capacity, 0, dtype=torch.int32) - capacity
         workspace_starts = async_tensor_h2d(starts, device=self.device)
