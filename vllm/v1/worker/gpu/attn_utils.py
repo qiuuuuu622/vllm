@@ -394,6 +394,26 @@ def get_varlen_cudagraph_unsupported_backend(
     return None
 
 
+def supports_varlen_decode_cudagraphs(
+    attn_groups: list[list[AttentionGroup]],
+    vllm_config: VllmConfig,
+    max_query_len: int,
+    target_layer_names: set[str] | None,
+    additional_attn_cg_support: tuple[AttentionCGSupport, str | None],
+) -> bool:
+    """Whether FULL decode cudagraphs of the target layers can replay decode
+    batches that mix 1 to max_query_len tokens per request. Groups built outside
+    init_attn_backend report only their support level, so they must be ALWAYS."""
+    if (
+        get_varlen_cudagraph_unsupported_backend(
+            attn_groups, vllm_config, max_query_len, target_layer_names
+        )
+        is not None
+    ):
+        return False
+    return additional_attn_cg_support[0] == AttentionCGSupport.ALWAYS
+
+
 def init_kv_cache(
     forward_context: dict[str, Any],
     kv_cache_config: KVCacheConfig,

@@ -112,6 +112,7 @@ from vllm.v1.worker.gpu.attn_utils import (
     get_kv_cache_layer_configs,
     init_attn_backend,
     init_kv_cache,
+    supports_varlen_decode_cudagraphs,
 )
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.buffer_utils import set_default_max_concurrency
@@ -849,6 +850,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             is_profiling=is_profiling,
             piecewise_capture_available=piecewise_capture_available,
         )
+        # Spec-decode batches mix query lengths whenever a request joins without
+        # drafts or nears its token limit; varlen graphs keep them off eager.
+        varlen_decode = self.adaptive_verification is not None or (
+            self.decode_query_len > 1
+            and supports_varlen_decode_cudagraphs(
+                self.attn_groups,
+                self.vllm_config,
+                self.decode_query_len,
+                target_attn_layer_names,
+                additional_attn_cg_support,
+            )
+        )
         self.cudagraph_manager = ModelCudaGraphManager(
             self.vllm_config,
             self.device,
@@ -857,7 +870,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.decode_query_len
             ),
             lora_capture_cases=self.lora_capture_cases,
-            varlen_decode=self.adaptive_verification is not None,
+            varlen_decode=varlen_decode,
             ubatch_runner=self.ubatch_runner,
         )
         if self.cache_config.kv_sharing_fast_prefill and self.pcp_manager is None:
