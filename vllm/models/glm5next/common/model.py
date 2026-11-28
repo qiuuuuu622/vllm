@@ -31,6 +31,7 @@ from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
     GateLinear,
     RoutedScaleMode,
+    expert_params_lookup,
     fused_moe_make_expert_params_mapping,
 )
 from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import (
@@ -1177,6 +1178,7 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
             )
         else:
             expert_params_mapping = []
+        expert_params_for = expert_params_lookup(expert_params_mapping)
         params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
 
@@ -1253,9 +1255,7 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
                     weight_name,
                     expert_id,
                     expert_shard_id,
-                ) in expert_params_mapping:
-                    if weight_name not in name:
-                        continue
+                ) in expert_params_for(name):
                     # A checkpoint expert may map to several physical replicas
                     # under EPLB; keep `name` intact and try the next entry
                     # when this physical expert is not local to the rank.
