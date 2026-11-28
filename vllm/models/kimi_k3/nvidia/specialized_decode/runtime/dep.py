@@ -207,7 +207,9 @@ class DepKda:
                         )
                     }
                 )
-        self.core = PreparedKda(attention, policies, is_conv_state_dim_first())
+        self.core = PreparedKda(
+            attention, policies, is_conv_state_dim_first(), state_slots=runtime.q
+        )
         device, cap = runtime.device, max(batches)
         if "dep.kda.projected" not in runtime.buffers:
             runtime.buffers["dep.kda.projected"] = torch.empty(

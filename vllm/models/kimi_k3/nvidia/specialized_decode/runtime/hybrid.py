@@ -109,7 +109,9 @@ class HybridAttention(Attention):
                 if b % q == 0
                 and (runtime.verify_shapes is None or (b, q) in runtime.verify_shapes)
             }
-            self.core = PreparedKda(attention, verify, is_conv_state_dim_first())
+            self.core = PreparedKda(
+                attention, verify, is_conv_state_dim_first(), state_slots=runtime.q
+            )
         cap = max(batches)
         projected = scratch(runtime, kind + ".projected", (cap, pitch))
         local = scratch(

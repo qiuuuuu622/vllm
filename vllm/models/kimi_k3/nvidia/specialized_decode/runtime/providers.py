@@ -203,7 +203,9 @@ class Attention:
                         )
                     ]
                     policies.update({(b, q): (pitch, int(tp == 8)) for b in verify})
-            self.core = PreparedKda(attention, policies, is_conv_state_dim_first())
+            self.core = PreparedKda(
+                attention, policies, is_conv_state_dim_first(), state_slots=runtime.q
+            )
         else:
             heads = attention.num_local_heads
             rows = (max(batches), heads, 576)
