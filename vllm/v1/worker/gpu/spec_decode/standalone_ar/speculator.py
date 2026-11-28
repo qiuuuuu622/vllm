@@ -67,7 +67,7 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
             self.vllm_config.get_decode_cudagraph_query_lens(
                 self.num_speculative_steps + 2
             ),
-            varlen_decode=self.enable_adaptive_verification,
+            varlen_decode=self.varlen_decode,
         )
         super().init_cudagraph_manager(cudagraph_mode)
 

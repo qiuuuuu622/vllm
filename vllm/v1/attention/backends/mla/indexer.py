@@ -1058,9 +1058,11 @@ def _supports_native_decode(next_n: int) -> bool:
 def _use_flattening(vllm_config: VllmConfig) -> bool:
     speculative_config = vllm_config.speculative_config
     next_n = 1 + vllm_config.num_speculative_tokens
+    # Flattened rows take per-token query lengths from the device, so FULL decode
+    # graphs also replay spec-decode batches that mix query lengths (a request
+    # that joins without drafts or nears its token limit).
     return not _supports_native_decode(next_n) or (
         speculative_config is not None
-        and speculative_config.enable_adaptive_verification
         and (
             _supports_flattened_device_query_lens()
             or _supports_deepseek_v4_flattened_device_query_lens(vllm_config)
@@ -1203,6 +1205,12 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         self.reorder_batch_threshold = None
         self.use_flattening = _use_flattening(self.vllm_config)
         self.supports_varlen = _supports_varlen_paged_mqa_logits()
+        # With ALWAYS support (see get_cudagraph_support), FULL varlen decode
+        # graphs replay spec-decode batches that mix 1..next_n tokens per request.
+        self.varlen_decode_graphs = self.use_adaptive_verification or (
+            self.num_speculative_tokens > 0
+            and (self.supports_varlen or self.use_flattening)
+        )
         logger.info_once(
             "DSA indexer decode path: use_flattening=%s supports_varlen=%s "
             "(next_n=%d, use_fp4_cache=%s)",
@@ -1877,14 +1885,13 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             min_decode_len = int(decode_lens_cpu.min().item())
             write_is_uniform = min_decode_len == max_decode_len
             next_n = 1 + self.num_speculative_tokens
-            if self.use_adaptive_verification:
+            if self.varlen_decode_graphs:
                 # Varlen FULL graphs are captured by distributing the graph's
                 # token bucket over as many one-token dummy requests as
-                # possible. Runtime adaptive budgets can put up to next_n
-                # tokens in one request, so the capture-time scatter width and
-                # branch must describe that upper bound rather than the dummy
-                # partition. Device per-request lengths still select the live
-                # rows at replay.
+                # possible. A replayed request can hold up to next_n tokens,
+                # so the capture-time scatter width and branch must describe
+                # that upper bound rather than the dummy partition. Device
+                # per-request lengths still select the live rows at replay.
                 max_decode_len = next_n
                 write_is_uniform = False
             # The kernel sees max_decode_len Q rows, not the configured next_n,
