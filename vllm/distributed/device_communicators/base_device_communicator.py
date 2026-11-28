@@ -291,6 +291,13 @@ class DeviceCommunicatorBase:
         )
         return output_tensor
 
+    def all_gather_into(
+        self, output: torch.Tensor, input_: torch.Tensor
+    ) -> torch.Tensor:
+        """Dim-0 all-gather of `input_` into `output`."""
+        dist.all_gather_into_tensor(output, input_, group=self.device_group)
+        return output
+
     def all_gatherv(
         self,
         input_: torch.Tensor | list[torch.Tensor],

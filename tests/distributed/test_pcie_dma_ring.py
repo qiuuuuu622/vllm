@@ -98,6 +98,17 @@ def _sharded_worker(rank: int, rendezvous: str) -> None:
         gathered = torch.empty_like(full)
         dist.all_gather_into_tensor(gathered, shard)
         torch.testing.assert_close(comm.all_gather(shard), gathered, rtol=0, atol=0)
+        # Gathers only move bytes: packed KV rows ride the ring as BF16 words.
+        rows = torch.randint(
+            0, 256, (2048, 656), generator=generator, dtype=torch.uint8, device=device
+        )
+        words = rows.reshape(-1).view(torch.bfloat16)
+        out = torch.empty(2 * rows.numel(), dtype=torch.uint8, device=device)
+        assert comm.should_use_sharded(words, 2 * words.numel())
+        comm.all_gather(words, out=out.view(torch.bfloat16))
+        expected_rows = torch.empty_like(out)
+        dist.all_gather_into_tensor(expected_rows, rows.reshape(-1))
+        assert torch.equal(out, expected_rows)
     finally:
         comm.destroy()
         dist.destroy_process_group()

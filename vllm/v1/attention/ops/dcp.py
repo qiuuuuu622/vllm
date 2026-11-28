@@ -38,7 +38,7 @@ from vllm.v1.attention.ops.cp_common import (
     direct_cp_enabled,
     direct_cp_multicast_enabled,
 )
-from vllm.v1.worker.ubatching import dbo_current_ubatch_id
+from vllm.v1.worker.ubatching import dbo_comm_handoff, dbo_current_ubatch_id
 
 logger = init_logger(__name__)
 
@@ -520,7 +520,8 @@ def cp_lse_ag_out_rs(
         seq_lens=seq_lens,
         query_start_loc=query_start_loc,
     )
-    out = _reduce_scatter_heads(out, cp_group)
+    # One hand-off for every chunk, so both microbatches yield equally often.
+    out = dbo_comm_handoff(_reduce_scatter_heads, out, cp_group)
 
     if return_lse:
         cp_num_heads = lse.shape[1] // cp_group.world_size
