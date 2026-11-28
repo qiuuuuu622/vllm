@@ -48,9 +48,14 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
                 self.num_speculative_steps + 1
             ),
             # Draft prefill shares the target's padded attention metadata.
-            varlen_decode=self.enable_adaptive_verification,
+            varlen_decode=self.varlen_decode,
         )
         super().init_cudagraph_manager(cudagraph_mode)
+
+    @property
+    def supports_varlen_target_graphs(self) -> bool:  # type: ignore[override]
+        # Varlen draft prefill graphs run on the target's attention metadata.
+        return self.can_reuse_target_attn_metadata
 
     def load_model(self, target_model: nn.Module) -> None:
         super().load_model(target_model)

@@ -852,13 +852,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         # Spec-decode batches mix query lengths whenever a request joins without
         # drafts or nears its token limit; varlen graphs keep them off eager.
+        # Draft prefill replays the same padded batch, so draft layers count too.
         varlen_decode = self.adaptive_verification is not None or (
             self.decode_query_len > 1
+            and (
+                self.speculator is None or self.speculator.supports_varlen_target_graphs
+            )
             and supports_varlen_decode_cudagraphs(
                 self.attn_groups,
                 self.vllm_config,
                 self.decode_query_len,
-                target_attn_layer_names,
                 additional_attn_cg_support,
             )
         )
@@ -889,6 +892,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.kernel_block_sizes,
             )
         if self.speculator is not None:
+            if isinstance(self.speculator, DraftModelSpeculator):
+                self.speculator.varlen_decode = varlen_decode
             # After set_attn, so the speculator can size its cudagraph mode
             # to its own attention support.
             self.speculator.init_cudagraph_manager(cudagraph_mode)

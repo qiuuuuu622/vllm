@@ -85,6 +85,9 @@ class BaseSpeculator(ABC):
 
     num_query_per_req: int = 1
     supports_mm_inputs: bool = False
+    # Whether the target may replay FULL varlen decode graphs, which pad mixed
+    # query-length batches, beside this speculator.
+    supports_varlen_target_graphs: bool = True
     # Draft logits for probabilistic rejection sampling, or None for
     # greedy-draft verification and for speculators without a draft model.
     draft_logits: DraftLogitsCache | None = None
@@ -167,6 +170,9 @@ class DraftModelSpeculator(BaseSpeculator):
     # Draft prefill runs on the target's batch, so it can reuse the target
     # forward's attention metadata. Otherwise the drafter rebuilds it.
     can_reuse_target_attn_metadata: bool = True
+    # Draft prefill takes the target's batch shape, so a drafter must capture
+    # varlen prefill graphs before the target may use them.
+    supports_varlen_target_graphs: bool = False
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         assert vllm_config.speculative_config is not None
@@ -256,6 +262,9 @@ class DraftModelSpeculator(BaseSpeculator):
         self.enable_adaptive_verification = (
             self.speculative_config.enable_adaptive_verification
         )
+        # Whether the target replays FULL varlen decode graphs; the model runner
+        # sets it before init_cudagraph_manager.
+        self.varlen_decode = self.enable_adaptive_verification
         self.use_acceptance_estimator = self.enable_adaptive_verification
         self.acceptance_estimator: OnlineAcceptanceEstimator | None = None
         self.draft_confidence_threshold: float | None = (
