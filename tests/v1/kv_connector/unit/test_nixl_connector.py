@@ -5281,8 +5281,8 @@ def test_handshake_decode_errors(default_vllm_config, dist_init, error_scenario)
 def test_mla_broadcast_notif_uses_remote_request_id(
     default_vllm_config, dist_init, tmp_path
 ):
-    """Pure MLA reads one replica but notifies every other prefill rank
-    using the prefill request ID, not the local decode request ID.
+    """Pure MLA reads one replica and, once the read completes, notifies every
+    prefill rank using the prefill request ID, not the local decode request ID.
     """
     decode_tp_size = 1
     prefill_tp_size = 4
@@ -5427,14 +5427,15 @@ def test_mla_broadcast_notif_uses_remote_request_id(
         )
         np.testing.assert_array_equal(read_call.args[4], [10, 11, 12])
 
-        # Exactly one notification per non-read rank; none to rank 0.
-        assert send_notif.call_count == prefill_tp_size - 1
+        # The READ carries no notification; every rank, the read one included,
+        # is notified exactly once.
+        assert "notif_msg" not in read_call.kwargs
+        assert send_notif.call_count == prefill_tp_size
         assert {c.args[0] for c in send_notif.call_args_list} == {
-            f"agent_p{rank}" for rank in range(1, prefill_tp_size)
+            f"agent_p{rank}" for rank in range(prefill_tp_size)
         }
         expected_notif = f"{prefill_req_id}:{decode_tp_size}".encode()
         bad_notif = f"{decode_req_id}:{decode_tp_size}".encode()
-        assert read_call.kwargs["notif_msg"] == expected_notif
         for notif_call in send_notif.call_args_list:
             notif = notif_call.kwargs["notif_msg"]
             assert notif == expected_notif, (
