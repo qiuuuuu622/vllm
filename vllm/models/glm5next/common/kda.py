@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GLM-5.3-Flash KDA layer with separate convolutions and a bounded safe gate."""
 
+from typing import Any
+
 import torch
 from torch import nn
 from transformers import Glm5NextTextConfig
@@ -1053,6 +1055,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 query_start_loc=metadata.spec_query_start_loc,
                 num_accepted_tokens=metadata.num_accepted_tokens,
                 records=self.recoverssm_records,
+                deferred=getattr(metadata, "recoverssm_deferred", None),
             )
             return n
         if self.num_spec and self.kda_decode_backend == "flashinfer":
@@ -1096,6 +1099,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         query_start_loc: torch.Tensor | None = None,
         num_accepted_tokens: torch.Tensor | None = None,
         records: "KDARecoverSSMRecords | None" = None,
+        deferred: Any = None,
     ) -> None:
         """Fused KDA decode: conv + SiLU with conv-state update, the KDA
         recurrence (or RecoverSSM verify), and optional gated RMSNorm, written
@@ -1104,6 +1108,12 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         if output_gate is not None:
             assert self._fi_norm_weight is not None
         if self.kda_decode_backend == "native":
+            state_idx_arg = (
+                state_indices[:, 0]
+                if records is not None and state_indices.ndim == 2
+                else state_indices
+            )
+            use_deferred = deferred is not None and records is not None
             ops.fused_kda_decode(
                 x=x,
                 weight=self._fi_conv_weight,
@@ -1113,11 +1123,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 raw_beta=raw_beta,
                 A_log=self.A_log.view(-1),
                 dt_bias=self.dt_bias,
-                state_indices=(
-                    state_indices[:, 0]
-                    if records is not None and state_indices.ndim == 2
-                    else state_indices
-                ),
+                state_indices=state_idx_arg,
                 state=state,
                 out=output,
                 lower_bound=self.kda_lower_bound,
@@ -1128,6 +1134,12 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 num_accepted_tokens=num_accepted_tokens,
                 correction_cache=records.correction if records is not None else None,
                 kg_cache=records.key_gate if records is not None else None,
+                record_indices=(
+                    deferred.record_rows[: state_idx_arg.shape[0]]
+                    if use_deferred
+                    else None
+                ),
+                pending_commits=deferred.pending if use_deferred else None,
             )
             return
         assert output_gate is not None
@@ -1341,6 +1353,9 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         if use_spec and not native_fused_spec_mixed:
             assert spec_state_indices_tensor is not None
             assert num_accepted_tokens is not None
+            spec_deferred = getattr(attn_metadata_narrowed, "recoverssm_deferred", None)
+            if spec_deferred is not None:
+                spec_deferred.flush()
             conv_idx = spec_state_indices_tensor[:, 0][:num_spec_decodes]
             conv_mql = (
                 self.spec_query_len
@@ -1444,24 +1459,53 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                     query_start_loc=spec_query_start_loc[: num_spec_decodes + 1],
                     num_accepted_tokens=num_accepted_tokens[:num_spec_decodes],
                     records=self.recoverssm_records,
+                    deferred=getattr(
+                        attn_metadata_narrowed, "recoverssm_deferred", None
+                    ),
                 )
             elif self.recoverssm_records is not None:
-                core_attn_out_spec = kda_recoverssm_verify(
-                    q=_rearr(q_spec),
-                    k=_rearr(k_spec),
-                    v=_rearr(v_spec),
-                    raw_g=g1_spec,
-                    raw_beta=beta_spec,
-                    A_log=self.A_log.view(-1),
-                    dt_bias=self.dt_bias,
-                    lower_bound=lower_bound,
-                    checkpoint_state=recurrent_state,
-                    records=self.recoverssm_records,
-                    query_start_loc=spec_query_start_loc[: num_spec_decodes + 1],
-                    state_indices=conv_idx,
-                    spec_query_len=self.spec_query_len,
-                    out=spec_out,
+                spec_deferred = getattr(
+                    attn_metadata_narrowed, "recoverssm_deferred", None
                 )
+                if spec_deferred is not None:
+                    from vllm.models.kimi_k3.nvidia.specialized_decode.recoverssm.kernels import (  # noqa: E501
+                        kda_recoverssm_verify as deferred_verify,
+                    )
+
+                    core_attn_out_spec = deferred_verify(
+                        q=_rearr(q_spec),
+                        k=_rearr(k_spec),
+                        v=_rearr(v_spec),
+                        raw_g=g1_spec,
+                        raw_beta=beta_spec,
+                        A_log=self.A_log.view(-1),
+                        dt_bias=self.dt_bias,
+                        lower_bound=lower_bound,
+                        checkpoint_state=recurrent_state,
+                        records=self.recoverssm_records,
+                        query_start_loc=spec_query_start_loc[: num_spec_decodes + 1],
+                        state_indices=conv_idx,
+                        spec_query_len=self.spec_query_len,
+                        out=spec_out,
+                        record_indices=spec_deferred.record_rows[:num_spec_decodes],
+                    )
+                else:
+                    core_attn_out_spec = kda_recoverssm_verify(
+                        q=_rearr(q_spec),
+                        k=_rearr(k_spec),
+                        v=_rearr(v_spec),
+                        raw_g=g1_spec,
+                        raw_beta=beta_spec,
+                        A_log=self.A_log.view(-1),
+                        dt_bias=self.dt_bias,
+                        lower_bound=lower_bound,
+                        checkpoint_state=recurrent_state,
+                        records=self.recoverssm_records,
+                        query_start_loc=spec_query_start_loc[: num_spec_decodes + 1],
+                        state_indices=conv_idx,
+                        spec_query_len=self.spec_query_len,
+                        out=spec_out,
+                    )
             else:
                 # Gate computed inside the recurrent kernel (COMPUTE_GATE) from
                 # raw g1 — replicates fused_kda_gate's arithmetic bit-for-bit

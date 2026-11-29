@@ -1487,3 +1487,355 @@ def test_cuda_glm5next_layer_mtp_and_cudagraph_replay(
     torch.testing.assert_close(graph_out[live], eager_out[live], atol=0, rtol=0)
     for c_cap, c_eager in zip(cap_layer.kv_cache, eager_layer.kv_cache, strict=True):
         torch.testing.assert_close(c_cap, c_eager, atol=0, rtol=0)
+
+
+@_requires_cuda_native_kda
+@pytest.mark.parametrize("conv_layout", ["SD", "DS"])
+@pytest.mark.parametrize(
+    "lower_bound", [LOWER_BOUND, None], ids=["bounded", "softplus"]
+)
+@torch.inference_mode()
+def test_cuda_native_deferred_recoverssm_multistep_and_cudagraph(
+    monkeypatch: pytest.MonkeyPatch,
+    conv_layout: str,
+    lower_bound: float | None,
+) -> None:
+    """Multi-step numerical parity for SM120 deferred RecoverSSM in
+    `ops.fused_kda_decode` + `KDADeferredCommitContext` vs eager RecoverSSM,
+    including shuffled request slots, variable acceptance (1..4), interspersed
+    eager commits (e.g. prefix-cache boundary), padding/rec_row=-1 rows, and
+    CUDA-graph capture + replay."""
+    from vllm.models.kimi_k3.nvidia.ops import recoverssm
+    from vllm.models.kimi_k3.nvidia.ops.recoverssm import (
+        KDARecoverSSMCommitContext,
+        KDARecoverSSMRecords,
+    )
+    from vllm.models.kimi_k3.nvidia.specialized_decode.recoverssm.context import (
+        FP32_DEFERRED,
+        KDADeferredCommitContext,
+        allocate_records,
+    )
+
+    device = torch.device("cuda")
+    gen = torch.Generator(device=device).manual_seed(20261130)
+    num_heads = 16
+    dim = num_heads * D
+    spec_qlen = 4
+    num_reqs = 6
+    max_num_reqs = 10
+    slots = 16
+
+    weight_2d = 0.2 * torch.randn(
+        3 * dim, W, dtype=torch.float32, device=device, generator=gen
+    )
+    weight_3d = weight_2d.view(3, dim, W).transpose(1, 2).contiguous()
+    bias = 0.1 * torch.randn(3 * dim, dtype=torch.float32, device=device, generator=gen)
+    a_log = 0.5 * torch.randn(
+        num_heads, dtype=torch.float32, device=device, generator=gen
+    )
+    dt_bias = 0.1 * torch.randn(dim, dtype=torch.float32, device=device, generator=gen)
+    norm_weight = 1.0 + 0.1 * torch.randn(
+        D, dtype=torch.float32, device=device, generator=gen
+    )
+    norm_eps = 1e-5
+
+    conv_seed = _make_conv_state(
+        slots, num_heads, spec_qlen + 2, conv_layout, device, gen
+    )
+    state_seed = 0.1 * torch.randn(
+        slots, num_heads, D, D, dtype=torch.float32, device=device, generator=gen
+    )
+
+    conv_eager = conv_seed.clone()
+    state_eager = state_seed.clone()
+    conv_def = conv_seed.clone()
+    state_def = state_seed.clone()
+
+    rec_eager = KDARecoverSSMRecords.allocate(
+        max_num_reqs, num_heads, spec_qlen, D, torch.bfloat16, device
+    )
+    rec_def = allocate_records(
+        max_num_reqs, num_heads, spec_qlen, D, torch.bfloat16, device
+    )
+
+    def _wrap_layer(conv_t: torch.Tensor, state_t: torch.Tensor, recs: Any) -> Any:
+        stored_conv = conv_t if conv_layout == "DS" else conv_t.transpose(-1, -2)
+        return SimpleNamespace(
+            kv_cache=(stored_conv, state_t),
+            recoverssm_records=recs,
+            A_log=a_log,
+            dt_bias=dt_bias,
+            local_num_heads=num_heads,
+            head_dim=D,
+            gate_lower_bound=lower_bound,
+        )
+
+    monkeypatch.setattr(
+        recoverssm, "is_conv_state_dim_first", lambda: conv_layout == "DS"
+    )
+    ctx_eager = KDARecoverSSMCommitContext.create(
+        [_wrap_layer(conv_eager, state_eager, rec_eager)],
+        spec_query_len=spec_qlen,
+        max_num_reqs=max_num_reqs,
+        backend="triton",
+    )
+    ctx_def = KDADeferredCommitContext.create(
+        [_wrap_layer(conv_def, state_def, rec_def)],
+        spec_query_len=spec_qlen,
+        max_num_reqs=max_num_reqs,
+        backend=FP32_DEFERRED,
+    )
+    assert ctx_def.backend == FP32_DEFERRED
+
+    pending = torch.zeros(max_num_reqs, dtype=torch.int32, device=device)
+    ones_accepted = torch.ones(num_reqs, dtype=torch.int32, device=device)
+
+    # 4 live requests mapped to persistent (state_slot, record_slot) pairs,
+    # plus 1 NULL_BLOCK_ID padding row and 1 dummy row with rec_row = -1.
+    live_pairs = [(2, 7), (5, 1), (8, 4), (11, 9)]
+    # Step schedule: (order of live_pairs, accepted counts, eager mask or None)
+    schedule = [
+        ([0, 1, 2, 3], [3, 1, 4, 2], None),
+        ([3, 1, 0, 2], [2, 4, 1, 3], None),
+        ([2, 0, 3, 1], [4, 2, 3, 1], [1, 0, 1, 0]),  # partial eager (boundary)
+        ([1, 3, 2, 0], [1, 3, 2, 4], None),
+        ([0, 2, 1, 3], [2, 2, 4, 1], [1, 1, 1, 1]),  # all eager flush at end
+    ]
+
+    for step_idx, (order, acc_live, eager_live) in enumerate(schedule):
+        # Assemble batch: 4 live + 1 null padding + 1 live-slot dummy (rec=-1)
+        batch_slots = [live_pairs[i][0] for i in order] + [NULL_BLOCK_ID, 14]
+        batch_recs = [live_pairs[i][1] for i in order] + [-1, -1]
+        batch_acc = [acc_live[i] for i in range(4)] + [2, 1]
+        q_lens = [spec_qlen, spec_qlen, spec_qlen, spec_qlen, spec_qlen, 2]
+        total_tokens = sum(q_lens)
+
+        state_indices = torch.tensor(batch_slots, dtype=torch.int32, device=device)
+        record_rows = torch.tensor(batch_recs, dtype=torch.int32, device=device)
+        qsl = torch.tensor(
+            [0, *torch.tensor(q_lens).cumsum(0).tolist()],
+            dtype=torch.int32,
+            device=device,
+        )
+        commit_accepted = torch.tensor(batch_acc, dtype=torch.int32, device=device)
+
+        x = torch.randn(
+            total_tokens, 3 * dim, dtype=torch.bfloat16, device=device, generator=gen
+        )
+        raw_g = torch.randn(
+            1,
+            total_tokens,
+            num_heads,
+            D,
+            dtype=torch.bfloat16,
+            device=device,
+            generator=gen,
+        )
+        raw_beta = torch.randn(
+            1,
+            total_tokens,
+            num_heads,
+            dtype=torch.bfloat16,
+            device=device,
+            generator=gen,
+        )
+        output_gate = torch.randn(
+            total_tokens,
+            num_heads,
+            D,
+            dtype=torch.bfloat16,
+            device=device,
+            generator=gen,
+        )
+
+        out_eager = torch.empty(
+            1, total_tokens, num_heads, D, dtype=torch.bfloat16, device=device
+        )
+        ops.fused_kda_decode(
+            x=x,
+            weight=weight_3d,
+            bias=bias,
+            conv_state=conv_eager,
+            raw_g=raw_g,
+            raw_beta=raw_beta,
+            A_log=a_log,
+            dt_bias=dt_bias,
+            state_indices=state_indices,
+            state=state_eager,
+            out=out_eager,
+            lower_bound=lower_bound,
+            output_gate=output_gate,
+            norm_weight=norm_weight,
+            norm_eps=norm_eps,
+            query_start_loc=qsl,
+            num_accepted_tokens=ones_accepted,
+            correction_cache=rec_eager.correction,
+            kg_cache=rec_eager.key_gate,
+        )
+        ctx_eager.commit(commit_accepted, state_indices, qsl)
+
+        out_def = torch.empty_like(out_eager)
+        ops.fused_kda_decode(
+            x=x,
+            weight=weight_3d,
+            bias=bias,
+            conv_state=conv_def,
+            raw_g=raw_g,
+            raw_beta=raw_beta,
+            A_log=a_log,
+            dt_bias=dt_bias,
+            state_indices=state_indices,
+            state=state_def,
+            out=out_def,
+            lower_bound=lower_bound,
+            output_gate=output_gate,
+            norm_weight=norm_weight,
+            norm_eps=norm_eps,
+            query_start_loc=qsl,
+            num_accepted_tokens=ones_accepted,
+            correction_cache=rec_def.correction,
+            kg_cache=rec_def.key_gate,
+            record_indices=record_rows,
+            pending_commits=pending,
+        )
+        eager_tensor = (
+            torch.tensor(eager_live + [0, 0], dtype=torch.int32, device=device)
+            if eager_live is not None
+            else None
+        )
+        ctx_def.commit(
+            commit_accepted,
+            state_indices,
+            qsl,
+            record_rows=record_rows,
+            pending=pending,
+            eager=eager_tensor,
+        )
+
+        # Verify step outputs for all 4 live requests match eager closely.
+        live_tok_end = 4 * spec_qlen
+        torch.testing.assert_close(
+            out_def[0, :live_tok_end],
+            out_eager[0, :live_tok_end],
+            atol=1e-2,
+            rtol=1e-2,
+            msg=f"step {step_idx} output mismatch",
+        )
+        # Padding row (index 4) must produce exact zeros.
+        pad_bos, pad_eos = qsl[4].item(), qsl[5].item()
+        torch.testing.assert_close(
+            out_def[0, pad_bos:pad_eos],
+            torch.zeros_like(out_def[0, pad_bos:pad_eos]),
+            atol=0,
+            rtol=0,
+        )
+
+    # After the final all-eager step, every live checkpoint & conv state must match!
+    for s_slot, r_slot in live_pairs:
+        assert pending[r_slot].item() == 0
+        torch.testing.assert_close(
+            state_def[s_slot], state_eager[s_slot], atol=2e-3, rtol=2e-3
+        )
+        # Compacted history taps [0..2] match bit-for-bit.
+        if conv_layout == "DS":
+            torch.testing.assert_close(
+                conv_def[s_slot, :, :3], conv_eager[s_slot, :, :3], atol=0, rtol=0
+            )
+        else:
+            torch.testing.assert_close(
+                conv_def[s_slot, :3, :], conv_eager[s_slot, :3, :], atol=0, rtol=0
+            )
+
+    # CUDA Graph capture + replay with deferred RecoverSSM static buffers.
+    cg_state_cap = state_eager.clone()
+    cg_conv_cap = conv_eager.clone()
+    cg_state_ref = state_eager.clone()
+    cg_conv_ref = conv_eager.clone()
+    cg_rec_cap = allocate_records(
+        max_num_reqs, num_heads, spec_qlen, D, torch.bfloat16, device
+    )
+    cg_rec_ref = allocate_records(
+        max_num_reqs, num_heads, spec_qlen, D, torch.bfloat16, device
+    )
+    cg_rec_cap.correction.normal_(generator=gen)
+    cg_rec_cap.key_gate.normal_(generator=gen)
+    cg_rec_ref.correction.copy_(cg_rec_cap.correction)
+    cg_rec_ref.key_gate.copy_(cg_rec_cap.key_gate)
+
+    cg_slots = torch.tensor([2, 5, NULL_BLOCK_ID, 8], dtype=torch.int32, device=device)
+    cg_rows = torch.tensor([-1, -1, -1, -1], dtype=torch.int32, device=device)
+    cg_pending = torch.zeros(max_num_reqs, dtype=torch.int32, device=device)
+    cg_qsl = torch.arange(
+        0, 4 * spec_qlen + 1, spec_qlen, dtype=torch.int32, device=device
+    )
+    cg_acc = torch.ones(4, dtype=torch.int32, device=device)
+    cg_x = torch.randn(
+        4 * spec_qlen, 3 * dim, dtype=torch.bfloat16, device=device, generator=gen
+    )
+    cg_g = torch.randn(
+        1,
+        4 * spec_qlen,
+        num_heads,
+        D,
+        dtype=torch.bfloat16,
+        device=device,
+        generator=gen,
+    )
+    cg_beta = torch.randn(
+        1, 4 * spec_qlen, num_heads, dtype=torch.bfloat16, device=device, generator=gen
+    )
+    cg_og = torch.randn(
+        4 * spec_qlen, num_heads, D, dtype=torch.bfloat16, device=device, generator=gen
+    )
+    cg_out = torch.empty(
+        1, 4 * spec_qlen, num_heads, D, dtype=torch.bfloat16, device=device
+    )
+
+    def _run_cg(st, cv, rc, out_buf):
+        ops.fused_kda_decode(
+            x=cg_x,
+            weight=weight_3d,
+            bias=bias,
+            conv_state=cv,
+            raw_g=cg_g,
+            raw_beta=cg_beta,
+            A_log=a_log,
+            dt_bias=dt_bias,
+            state_indices=cg_slots,
+            state=st,
+            out=out_buf,
+            lower_bound=lower_bound,
+            output_gate=cg_og,
+            norm_weight=norm_weight,
+            norm_eps=norm_eps,
+            query_start_loc=cg_qsl,
+            num_accepted_tokens=cg_acc,
+            correction_cache=rc.correction,
+            kg_cache=rc.key_gate,
+            record_indices=cg_rows,
+            pending_commits=cg_pending,
+        )
+
+    # Warmup & capture with rec_row = -1 (mirrors FULL CUDA-graph capture).
+    _run_cg(cg_state_cap, cg_conv_cap, cg_rec_cap, cg_out)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        _run_cg(cg_state_cap, cg_conv_cap, cg_rec_cap, cg_out)
+
+    # Reset state to identical baseline, stage live record_rows + pending > 0, replay!
+    cg_state_cap.copy_(state_eager)
+    cg_conv_cap.copy_(conv_eager)
+    cg_state_ref.copy_(state_eager)
+    cg_conv_ref.copy_(conv_eager)
+    cg_rows.copy_(torch.tensor([3, 6, -1, 2], dtype=torch.int32, device=device))
+    cg_pending.zero_()
+    cg_pending[3] = 3
+    cg_pending[6] = 2
+    cg_pending[2] = 4
+
+    graph.replay()
+    cg_out_ref = torch.empty_like(cg_out)
+    _run_cg(cg_state_ref, cg_conv_ref, cg_rec_ref, cg_out_ref)
+    torch.testing.assert_close(cg_out, cg_out_ref, atol=0, rtol=0)
+    torch.testing.assert_close(cg_state_cap, cg_state_ref, atol=0, rtol=0)
+    torch.testing.assert_close(cg_conv_cap, cg_conv_ref, atol=0, rtol=0)

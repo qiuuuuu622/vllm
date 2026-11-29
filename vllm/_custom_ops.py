@@ -2969,6 +2969,8 @@ def fused_kda_decode(
     num_accepted_tokens: torch.Tensor | None = None,
     correction_cache: torch.Tensor | None = None,
     kg_cache: torch.Tensor | None = None,
+    record_indices: torch.Tensor | None = None,
+    pending_commits: torch.Tensor | None = None,
 ) -> torch.Tensor:
     if out is None:
         out = torch.empty(
@@ -2999,6 +3001,8 @@ def fused_kda_decode(
         num_accepted_tokens,
         correction_cache,
         kg_cache,
+        record_indices,
+        pending_commits,
     )
     return out
 
@@ -3026,6 +3030,8 @@ if hasattr(torch.ops._C, "fused_kda_decode"):
         num_accepted_tokens: torch.Tensor | None = None,
         correction_cache: torch.Tensor | None = None,
         kg_cache: torch.Tensor | None = None,
+        record_indices: torch.Tensor | None = None,
+        pending_commits: torch.Tensor | None = None,
     ) -> None:
         return None
 

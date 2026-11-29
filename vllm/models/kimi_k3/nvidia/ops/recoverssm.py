@@ -432,6 +432,7 @@ def _commit_kda_state_kernel(
     stride_dt_bias_head,
     stride_dt_bias_dim,
     stride_state_indices,
+    record_rows_ptr,
     K: tl.constexpr,
     V: tl.constexpr,
     BK: tl.constexpr,
@@ -439,6 +440,7 @@ def _commit_kda_state_kernel(
     NUM_HEADS: tl.constexpr,
     USE_LOWER_BOUND: tl.constexpr,
     ALIGN_MODE: tl.constexpr,
+    HAS_RECORD_ROWS: tl.constexpr,
 ):
     pid_v = tl.program_id(0)
     pid_b = tl.program_id(1)
@@ -461,6 +463,12 @@ def _commit_kda_state_kernel(
     if final_state_idx <= null_block_id:
         return
 
+    rec_b = pid_b.to(tl.int64)
+    if HAS_RECORD_ROWS:
+        rec_b = tl.load(record_rows_ptr + pid_b).to(tl.int64)
+        if rec_b < 0:
+            return
+
     state_base_addr = tl.load(state_base_addrs_ptr + pid_l)
     state_block_stride = tl.load(state_block_strides_ptr + pid_l)
     state_ptr = state_base_addr.to(tl.pointer_type(state_ref_ptr.dtype.element_ty))
@@ -473,16 +481,16 @@ def _commit_kda_state_kernel(
     correction_cache_ptr = correction_cache_base_addr.to(
         tl.pointer_type(correction_cache_ref_ptr.dtype.element_ty)
     )
-    # The records are those of request pid_b of the step.
+    # The records are those of request pid_b of the step (or its record slot).
     correction_cache_ptr += (
-        pid_b * correction_cache_block_stride + pid_h * stride_correction_cache_head
+        rec_b * correction_cache_block_stride + pid_h * stride_correction_cache_head
     )
     kg_cache_base_addr = tl.load(kg_cache_base_addrs_ptr + pid_l)
     kg_cache_block_stride = tl.load(kg_cache_block_strides_ptr + pid_l)
     kg_cache_ptr = kg_cache_base_addr.to(
         tl.pointer_type(kg_cache_ref_ptr.dtype.element_ty)
     )
-    kg_cache_ptr += pid_b * kg_cache_block_stride + pid_h * stride_kg_cache_head
+    kg_cache_ptr += rec_b * kg_cache_block_stride + pid_h * stride_kg_cache_head
 
     offs_k = tl.arange(0, BK)
     offs_v = pid_v * BV + tl.arange(0, BV)
@@ -1037,6 +1045,7 @@ class KDARecoverSSMCommitContext:
             self.dt_bias.stride(1),
             self.dt_bias.stride(2),
             state_indices.stride(0),
+            None,
             K=key_dim,
             V=value_dim,
             BK=block_k,
@@ -1044,6 +1053,7 @@ class KDARecoverSSMCommitContext:
             NUM_HEADS=num_heads,
             USE_LOWER_BOUND=self.lower_bound is not None,
             ALIGN_MODE=block_table is not None,
+            HAS_RECORD_ROWS=False,
             num_warps=4,
             num_stages=2,
         )
