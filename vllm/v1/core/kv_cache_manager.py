@@ -946,6 +946,14 @@ class KVCacheManager:
             alignment_tokens=self.state_checkpoint_alignment,
         )
 
+    def reserve_external_boundary_blocks(
+        self, request_id: str, boundary_tokens: int | None = None
+    ) -> None:
+        """See `MambaManager.reserve_external_boundary_block`."""
+        for mgr in self.coordinator.single_type_managers:
+            if isinstance(mgr, MambaManager):
+                mgr.reserve_external_boundary_block(request_id, boundary_tokens)
+
     def take_boundary_state_offloads(
         self,
     ) -> dict[str, list[tuple[int, int, int]]]:

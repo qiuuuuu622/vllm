@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from dataclasses import dataclass
 from typing import Literal, overload
 
 import torch
@@ -8,6 +9,19 @@ import torch
 from vllm import _custom_ops as ops
 from vllm.triton_utils import triton
 from vllm.utils.math_utils import round_up
+
+
+@dataclass(frozen=True, slots=True)
+class RoutingAlignment:
+    """`moe_align_block_size(topk_ids, block_size, num_experts,
+    ignore_invalid_experts=True)`'s outputs, computed with the top-k
+    selection of `topk_ids` by a fused routing kernel."""
+
+    topk_ids: torch.Tensor
+    block_size: int
+    sorted_ids: torch.Tensor
+    expert_ids: torch.Tensor
+    num_tokens_post_padded: torch.Tensor
 
 
 @overload

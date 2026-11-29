@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 import tempfile
+from pathlib import Path
 from unittest.mock import Mock
 
 import huggingface_hub.constants
@@ -107,7 +109,16 @@ def test_make_attention_sink_registers_loader_and_padding(num_heads, dtype):
     assert sink.dtype == (dtype or torch.get_default_dtype())
     assert sink.requires_grad is False
     assert torch.isinf(sink).all() and (sink < 0).all()
-    assert sink.weight_loader is load_attention_sink
+    assert sink.weight_loader.func is load_attention_sink
+
+
+def test_attention_sink_without_tp_loads_every_head(monkeypatch):
+    """A layer that runs every head on each TP rank loads the whole sink."""
+    monkeypatch.setattr(weight_utils, "get_tensor_model_parallel_world_size", lambda: 8)
+    monkeypatch.setattr(weight_utils, "get_tensor_model_parallel_rank", lambda: 3)
+    sink = weight_utils.make_attention_sink(16, torch.float32, disable_tp=True)
+    sink.weight_loader(sink, torch.arange(16, dtype=torch.float32))
+    assert torch.equal(sink.data, torch.arange(16, dtype=torch.float32))
 
 
 def test_download_weights_from_hf():
@@ -446,6 +457,40 @@ def test_drop_checkpoint_cache_releases_local_weight_files(
     monkeypatch.setattr("os.posix_fadvise", fadvise)
     drop_checkpoint_cache(str(tmp_path))
     assert fadvise.call_count == calls
+
+
+def test_drop_checkpoint_cache_keeps_shards_with_wanted_weights(tmp_path, monkeypatch):
+    """A shard holding a weight `keep_weights` accepts stays cached."""
+    from safetensors.torch import save_file
+
+    save_file({"model.layers.0.w": torch.zeros(2)}, tmp_path / "target.safetensors")
+    save_file(
+        {"model.layers.1.w": torch.zeros(2), "mtp.0.w": torch.zeros(2)},
+        tmp_path / "shared.safetensors",
+    )
+    released = []
+    monkeypatch.setattr(
+        "os.posix_fadvise",
+        lambda fd, *_: released.append(Path(os.readlink(f"/proc/self/fd/{fd}")).name),
+    )
+    drop_checkpoint_cache(str(tmp_path), keep_weights=lambda n: n.startswith("mtp."))
+    assert released == ["target.safetensors"]
+
+
+@pytest.mark.parametrize("node_rank", [0, 1])
+def test_drop_checkpoint_cache_evicts_once_per_node(tmp_path, monkeypatch, node_rank):
+    """Under torch.distributed, one rank per node evicts between two world
+    barriers: no rank evicts shards another rank is still reading."""
+    (tmp_path / "weights.safetensors").touch()
+    events = []
+    world = Mock(barrier=lambda: events.append("barrier"))
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(weight_utils, "get_world_group", lambda: world)
+    monkeypatch.setattr(weight_utils, "_node_rank", lambda: (node_rank, 8))
+    monkeypatch.setattr("os.posix_fadvise", lambda *_: events.append("evict"))
+    drop_checkpoint_cache(str(tmp_path))
+    evictions = ["evict"] if node_rank == 0 else []
+    assert events == ["barrier", *evictions, "barrier"]
 
 
 @pytest.mark.parametrize(

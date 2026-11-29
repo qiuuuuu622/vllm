@@ -80,6 +80,30 @@ def replay_boundaries(
     return resend, num_prompt_tokens
 
 
+def merge_blocks_head_first(
+    groups: Sequence[tuple[int, list[KVCacheBlock]]],
+) -> list[KVCacheBlock]:
+    """Merge one request's per-group blocks (each in allocation order, with
+    its group's block size in tokens) so that blocks farther from the
+    request's tail come first; ties keep the group order.
+
+    Freed in reverse, every group's tail returns to the pool before any
+    group's head, so LRU eviction shortens the prefix all groups still cache
+    together. Freed group by group, eviction would empty one group first: a
+    prefix hit needs every group, so that loses the whole prefix while the
+    other groups' blocks stay cached unreachable.
+    """
+    if len(groups) == 1:
+        return groups[0][1]
+    # (signed distance from the tail in tokens, group, index): ints only.
+    order = sorted(
+        ((i - len(blocks) + 1) * block_size, g, i)
+        for g, (block_size, blocks) in enumerate(groups)
+        for i in range(len(blocks))
+    )
+    return [groups[g][1][i] for _, g, i in order]
+
+
 class KVCacheCoordinator(ABC):
     """Coordinate the KV cache of different KV cache groups."""
 
@@ -363,15 +387,21 @@ class KVCacheCoordinator(ABC):
         return True
 
     def free(self, request: Request) -> None:
-        """Free the blocks for the request.
+        """Free the blocks for the request, tail first across the groups that
+        share a block pool (see `merge_blocks_head_first`).
 
         Args:
             request: The request.
 
         """
+        per_pool: dict[BlockPool, list[tuple[int, list[KVCacheBlock]]]] = {}
         for manager in self.single_type_managers:
             manager.cache_blocks_on_free(request)
-            manager.free(request.request_id)
+            per_pool.setdefault(manager.block_pool, []).append(
+                (manager.block_size, manager.pop_blocks_for_free(request.request_id))
+            )
+        for pool, groups in per_pool.items():
+            pool.free_blocks(reversed(merge_blocks_head_first(groups)))
 
     def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
         """Pop the request's bookkeeping from all single-type managers and
@@ -384,14 +414,17 @@ class KVCacheCoordinator(ABC):
             request: The request.
 
         Returns:
-            The request's blocks in allocation order.
+            The request's blocks head first across groups
+            (`merge_blocks_head_first`).
 
         """
-        blocks: list[KVCacheBlock] = []
+        groups: list[tuple[int, list[KVCacheBlock]]] = []
         for manager in self.single_type_managers:
             manager.cache_blocks_on_free(request)
-            blocks.extend(manager.pop_blocks_for_free(request.request_id))
-        return blocks
+            groups.append(
+                (manager.block_size, manager.pop_blocks_for_free(request.request_id))
+            )
+        return merge_blocks_head_first(groups)
 
     def remove_skipped_blocks(
         self,

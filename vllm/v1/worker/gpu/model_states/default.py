@@ -153,7 +153,8 @@ class DefaultModelState(ModelState):
         scheduled_encoder_inputs: dict[str, list[int]],
         input_batch: InputBatch,
         req_states: RequestState,
-    ) -> torch.Tensor:
+        cudagraph_mode: CUDAGraphMode,
+    ) -> torch.Tensor | None:
         if self.supports_mm_inputs:
             self.execute_mm_encoder(scheduled_encoder_inputs)
 
@@ -163,13 +164,20 @@ class DefaultModelState(ModelState):
             return self.dummy_inputs_embeds(
                 input_batch.num_tokens_after_padding
             ).zero_()
-
         # Use unpadded input_ids to match is_mm_embed size (num_tokens).
         # input_batch.input_ids may be padded for CUDA graphs.
         input_ids_unpadded = input_batch.input_ids[: input_batch.num_tokens]
 
         if self.supports_mm_inputs:
             mm_embeds, is_mm_embed = super().gather_mm_embeddings(input_batch)
+            if (
+                not mm_embeds
+                and self.prompt_embeds_state is None
+                and cudagraph_mode == CUDAGraphMode.NONE
+            ):
+                # Text only, eager: the model embeds its ids itself, inside each
+                # dual-batch-overlap microbatch and per its own parallelism.
+                return None
             if self.mm_pruner is not None and mm_embeds:
                 # EVS: recompute mrope positions for pruned media.
                 mm_embeds = self.mm_pruner.recompute(mm_embeds, input_batch, req_states)

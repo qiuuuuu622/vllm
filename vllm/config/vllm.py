@@ -702,6 +702,18 @@ class VllmConfig:
         return 0
 
     @property
+    def runner_speculative_config(self) -> SpeculativeConfig | None:
+        """Speculator to execute locally. KV transfer uses the full config."""
+        spec = self.speculative_config
+        if (
+            spec is not None
+            and spec.prefill_context_kv_only
+            and spec.speculator_config.uses_only_target_kv_for_context
+        ):
+            return None
+        return spec
+
+    @property
     def num_scheduled_spec_tokens(self) -> int:
         """See `SpeculatorConfig.num_scheduled_spec_tokens`."""
         speculative_config = self.speculative_config
@@ -720,7 +732,7 @@ class VllmConfig:
         rather than re-deriving their own per-method lookahead, so the
         scheduler and warmup cannot drift apart.
         """
-        speculative_config = self.speculative_config
+        speculative_config = self.runner_speculative_config
         if speculative_config is None:
             return 0
         return speculative_config.speculator_config.num_lookahead_tokens
@@ -737,7 +749,7 @@ class VllmConfig:
         than re-deriving their own per-method lookahead, so those components
         cannot drift apart.
         """
-        speculative_config = self.speculative_config
+        speculative_config = self.runner_speculative_config
         if speculative_config is None:
             return 0
         return speculative_config.speculator_config.num_prefill_lookahead_tokens
@@ -779,6 +791,11 @@ class VllmConfig:
         from the other would under-size EAGLE by a full request width, which is
         the failure this property exists to prevent.
         """
+        if (
+            self.speculative_config is not None
+            and self.runner_speculative_config is None
+        ):
+            return 1
         return 1 + self.num_speculative_tokens
 
     def get_decode_cudagraph_query_lens(self, decode_query_len: int) -> dict[int, int]:
@@ -820,7 +837,7 @@ class VllmConfig:
         draft steps would run eagerly and pay their host launch time on every
         step, while their graphs are small. Empty without such steps or decode
         graphs."""
-        speculative_config = self.speculative_config
+        speculative_config = self.runner_speculative_config
         sizes = self.compilation_config.decode_cudagraph_capture_request_sizes
         if (
             not sizes
@@ -1374,17 +1391,22 @@ class VllmConfig:
         # expandable_segments off around its pool (see #40812), so the KV
         # cache allocated within that context lands on stable physical pages
         # even when the env var is set.
-        if "expandable_segments:True" not in os.environ.get(
-            "PYTORCH_CUDA_ALLOC_CONF", ""
-        ):
+        from vllm.device_allocator.alloc_conf import (
+            EXPANDABLE_SEGMENTS,
+            alloc_conf_from_env,
+            conf_flag_enabled,
+        )
+
+        if not conf_flag_enabled(alloc_conf_from_env(), EXPANDABLE_SEGMENTS):
             return
         if self.model_config is not None and (self.model_config.enable_cumem_allocator):
             return
 
         raise ValueError(
             f"KV connector {self.kv_transfer_config.kv_connector} is "
-            "incompatible with PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True "
-            "unless enable_cumem_allocator is also enabled. PyTorch's CUDA VMM "
+            "incompatible with expandable_segments:True (PYTORCH_ALLOC_CONF or "
+            "PYTORCH_CUDA_ALLOC_CONF) unless enable_cumem_allocator is also "
+            "enabled. PyTorch's CUDA VMM "
             "allocator can remap KV cache virtual addresses to different "
             "physical pages, invalidating any pinned/registered KV memory "
             "(e.g. IB memory regions registered by NIXL or Mooncake). Either "
@@ -1554,7 +1576,12 @@ class VllmConfig:
             )
             and getattr(model_config.hf_text_config, "engram_layer_ids", None)
             and self.parallel_config.use_ubatching
+            and (
+                model_config.architecture != "DeepseekV41ForCausalLM"
+                or self.parallel_config.data_parallel_size > 1
+            )
         ):
+            # Single-rank DeepSeek V4.1 carries the Engram lookback.
             raise ValueError(
                 f"{model_config.architecture} Engram does not support DBO or "
                 "microbatching. "
@@ -1826,6 +1853,20 @@ class VllmConfig:
                 self.scheduler_config.async_scheduling = False
             else:
                 self.scheduler_config.async_scheduling = True
+
+        if (
+            self.kv_transfer_config
+            and self.kv_transfer_config.enable_early_recv
+            and (
+                executor_backend not in ("mp", "uni")
+                or self.parallel_config.nnodes_within_dp != 1
+                or not self.kv_transfer_config.is_kv_consumer
+            )
+        ):
+            raise ValueError(
+                "enable_early_recv requires a KV consumer with the uni executor "
+                "or same-node mp workers."
+            )
 
         if self.parallel_config.disable_nccl_for_dp_synchronization is None:
             if self.scheduler_config.async_scheduling:
@@ -2313,6 +2354,7 @@ class VllmConfig:
                 supported_backends = [
                     "deepep_low_latency",
                     "deepep_high_throughput",
+                    "flashinfer_rdma",
                     "nixl_ep",
                     "mooncake_ep",
                 ]
@@ -2466,7 +2508,8 @@ class VllmConfig:
         """In most cases, the scheduler may schedule a batch with as many tokens as the
         worker is configured to handle.
         """
-        if self.speculative_config is not None:
+        spec = self.runner_speculative_config
+        if spec is not None:
             max_num_batched_tokens = self.scheduler_config.max_num_batched_tokens
             if self.scheduler_config.max_num_scheduled_tokens is None:
                 self.scheduler_config.max_num_scheduled_tokens = max_num_batched_tokens
@@ -2499,7 +2542,6 @@ class VllmConfig:
                     f" Got {max_num_batched_tokens=} and"
                     f" num_lookahead_tokens={self.num_lookahead_tokens}."
                 )
-            spec = self.speculative_config
             max_draft_seqs = spec.speculator_config.max_num_draft_seqs(
                 max_num_batched_tokens
             )
@@ -3640,8 +3682,14 @@ class VllmConfig:
             or model_config.is_encoder_decoder
         ):
             unsupported.append("dual batch overlap with multimodal models")
-        if model_config is not None and model_config.is_hybrid:
-            unsupported.append("dual batch overlap with hybrid models")
+        if (
+            model_config is not None
+            and model_config.is_hybrid
+            and parallel_config.data_parallel_size > 1
+        ):
+            # A single rank splits on request boundaries, keeping each request's
+            # recurrent state in one microbatch; DP ranks split mid-request.
+            unsupported.append("dual batch overlap with hybrid models across DP ranks")
         if self.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE:
             # DBO captures FULL graphs only.
             unsupported.append("dual batch overlap with PIECEWISE CUDA graphs")
@@ -3836,6 +3884,8 @@ class VllmConfig:
             "KimiLinearForCausalLM",
             "KimiK3ForConditionalGeneration",
             "KimiK31ForConditionalGeneration",
+            "Glm5NextForCausalLM",
+            "Glm5NextForConditionalGeneration",
         )
         is_kda_model = (
             self.model_config is not None

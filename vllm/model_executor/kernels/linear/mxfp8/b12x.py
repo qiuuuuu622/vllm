@@ -18,6 +18,7 @@ from vllm.utils.b12x import (
 )
 from vllm.utils.torch_utils import current_stream
 
+from ..decode_gemv import SM12X_DECODE_GEMV, apply_decode_gemv, attach_decode_gemv
 from .Mxfp8LinearKernel import Mxfp8LinearKernel, Mxfp8LinearLayerConfig
 
 
@@ -43,7 +44,8 @@ def _apply_b12x_mxfp8_packed_linear(
 
 
 class B12xMxfp8LinearKernel(Mxfp8LinearKernel):
-    """ModelOpt MXFP8 linear through the native b12x SM120 dense GEMM path."""
+    """ModelOpt MXFP8 linear through the native b12x SM120 dense GEMM path,
+    with decode steps of a few rows on the FP8 GEMV (`decode_gemv.py`)."""
 
     @classmethod
     def is_supported(
@@ -89,6 +91,13 @@ class B12xMxfp8LinearKernel(Mxfp8LinearKernel):
             f"b12x MXFP8 weight_scale must be 2D, got {weight_scale.ndim}D"
         )
 
+        attach_decode_gemv(
+            layer,
+            weight,
+            weight_scale,
+            SM12X_DECODE_GEMV,
+            _apply_b12x_mxfp8_packed_linear,
+        )
         mxfp8 = _import_b12x_mxfp8()
         assert mxfp8 is not None
         scale_k = in_features // MXFP8_BLOCK_SIZE
@@ -148,4 +157,19 @@ class B12xMxfp8LinearKernel(Mxfp8LinearKernel):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if bias is None and (out := apply_decode_gemv(layer, x)) is not None:
+            return out
         return _apply_b12x_mxfp8_packed_linear(layer, x, bias)
+
+
+class B12xMxfp8BmmLinearKernel(B12xMxfp8LinearKernel):
+    """Grouped MXFP8 projection (`[T, G, K] -> [T, G, N]`) holding one group,
+    as the b12x linear. A layer holding several groups takes the emulation
+    kernel's single BF16 BMM: b12x would launch one GEMM per group, host-bound
+    at ~120 us each."""
+
+    @classmethod
+    def can_implement(cls, c: Mxfp8LinearLayerConfig) -> tuple[bool, str | None]:
+        if c.bmm_batch_size != 1:
+            return False, "b12x MXFP8 BMM holds a single group"
+        return True, None

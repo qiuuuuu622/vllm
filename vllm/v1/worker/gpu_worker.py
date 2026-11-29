@@ -73,10 +73,6 @@ from vllm.distributed.weight_transfer import (
 )
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
-from vllm.model_executor.layers.quantization.online.lm_head import (
-    restore_quantized_lm_heads,
-    share_source_lm_heads,
-)
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.model_executor.model_loader.base_loader import (
     BaseModelLoader,
@@ -100,6 +96,11 @@ from vllm.sequence import IntermediateTensors
 from vllm.tasks import SupportedTask
 from vllm.tracing import instrument
 from vllm.triton_utils import HAS_TRITON
+from vllm.utils.cute_dsl_aot_cache import (
+    log_cute_dsl_cache_stats,
+    maybe_enable_cute_dsl_aot_cache,
+)
+from vllm.utils.cute_dsl_compile_cache import maybe_enable_cute_dsl_compile_cache
 from vllm.utils.extensible_tensor import granule_size
 from vllm.utils.flashinfer import warn_if_flashinfer_kernels_missing
 from vllm.utils.gc_utils import freeze_gc_heap, maybe_attach_gc_debug_callback
@@ -164,7 +165,7 @@ def _min_across_ranks(value: int) -> int:
 
 
 def _num_workspace_lanes(vllm_config: VllmConfig) -> int:
-    spec_config = vllm_config.speculative_config
+    spec_config = vllm_config.runner_speculative_config
     return (
         2 if spec_config is not None and spec_config.uses_separate_workspace_lane else 1
     )
@@ -497,6 +498,10 @@ class Worker(WorkerBase):
     @instrument(span_name="Init device")
     def init_device(self):
         if self.device_config.device_type == "cuda":
+            # Before this worker's first cute.compile (model load, profile run,
+            # warmups).
+            maybe_enable_cute_dsl_compile_cache()
+            maybe_enable_cute_dsl_aot_cache()
             # This env var set by Ray causes exceptions with graph building.
             os.environ.pop("NCCL_ASYNC_ERROR_HANDLING", None)
             parallel_config = self.parallel_config
@@ -1271,6 +1276,8 @@ class Worker(WorkerBase):
 
             trigger_inductor_lazy_init(self.device)
 
+        log_cute_dsl_cache_stats()
+
         # All warmup is done — start monitoring for unexpected JIT
         # compilations that would cause latency spikes during inference.
         self._maybe_activate_jit_monitor()
@@ -1531,7 +1538,7 @@ class Worker(WorkerBase):
         elif forward_pass and not get_pp_group().is_first_rank:
             tensor_dict, comm_handles, comm_postprocess = (
                 get_pp_group().irecv_tensor_dict(
-                    all_gather_group=get_tp_group(),
+                    all_gather_group=self._pp_all_gather_group(),
                 )
             )
             assert tensor_dict is not None
@@ -1571,13 +1578,21 @@ class Worker(WorkerBase):
             # waited at the top of the next step.
             handles = get_pp_group().isend_tensor_dict(
                 output.tensors,
-                all_gather_group=get_tp_group(),
+                all_gather_group=self._pp_all_gather_group(),
             )
             self._pp_send_work = handles[1:]
 
         if self.model_runner.is_pooling_model:
             return self.model_runner.pool()
         return None
+
+    def _pp_all_gather_group(self):
+        # Each TP rank sends a slice of a TP-replicated tensor and the receiver
+        # all-gathers it; sequence-parallel MoE shards the boundary tensors by
+        # token, so every rank sends its own shard whole.
+        if self.vllm_config.parallel_config.use_sequence_parallel_moe:
+            return None
+        return get_tp_group()
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
         return self.model_runner.take_draft_token_ids()
@@ -1766,6 +1781,11 @@ class Worker(WorkerBase):
             self._start_weight_update(is_draft=True)
 
     def _start_weight_update(self, is_draft: bool = False) -> None:
+        from vllm.model_executor.layers.quantization.online.lm_head import (
+            restore_quantized_lm_heads,
+            share_source_lm_heads,
+        )
+
         self._check_weight_transfer_engine()
         assert self.weight_transfer_engine is not None
 
@@ -1865,6 +1885,10 @@ class Worker(WorkerBase):
         if self._weight_update_is_draft and (
             (draft_model := self.get_draft_model()) is not None
         ):
+            from vllm.model_executor.layers.quantization.online.lm_head import (
+                restore_quantized_lm_heads,
+            )
+
             restore_quantized_lm_heads(draft_model, refresh=refresh)
 
     def finish_weight_update(self) -> None:

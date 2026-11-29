@@ -122,8 +122,13 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
                 "DFly draft and target must use the same MLA KV cache dtype; "
                 "omit speculative_config.kv_cache_dtype to inherit the target"
             )
+        # Local CPU offload reloads this engine's own target blocks, which DFly
+        # reads as it reads prefix-cache hits, and the decode bench connector
+        # moves no KV; PD disaggregation requires NixlConnector or
+        # MooncakeConnector to transfer DFly's target states.
         kv_transfer = vllm_config.kv_transfer_config
         if kv_transfer is not None and kv_transfer.kv_connector not in (
+            "SimpleCPUOffloadConnector",
             "DecodeBenchConnector",
             "NixlConnector",
             "MooncakeConnector",

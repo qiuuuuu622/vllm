@@ -90,6 +90,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cute.runtime import make_fake_stream
 from cutlass.cutlass_dsl import T, dsl_user_op
 
+from vllm.cute_utils.codecs import f32_from_bits, load_s32, load_u32, store_u32
 from vllm.models.common.ops.moe_tail_fusion.primitives import (
     LAMPORT_GENERATIONS,
     NEGATIVE_ZERO_BF16_PAIR,
@@ -100,7 +101,6 @@ from vllm.models.common.ops.moe_tail_fusion.primitives import (
 )
 from vllm.platforms import current_platform
 
-from .codecs import f32_from_bits, load_s32, load_u32, store_u32
 from .mhc import (
     HC,
     PostCollapse,

@@ -473,6 +473,31 @@ def _cp_lse_common(
     return out, lse
 
 
+# Bytes of partial output reduce-scattered per call. The collective needs a head-major
+# copy of its input, so a long prefill chunk (32K tokens x 64 heads x 512) would
+# otherwise allocate a second full-size copy that the memory profile never sees.
+_HEAD_REDUCE_SCATTER_CHUNK_BYTES = 256 << 20
+
+
+def _reduce_scatter_heads(
+    out: torch.Tensor, cp_group: GroupCoordinator
+) -> torch.Tensor:
+    """`cp_group.reduce_scatter(out, dim=1)` over bounded token chunks.
+
+    out: [ B, H, D ]; returns [ B, H / world_size, D ].
+    """
+    row_bytes = out[0].numel() * out.element_size()
+    rows = max(1, _HEAD_REDUCE_SCATTER_CHUNK_BYTES // row_bytes)
+    if out.shape[0] <= rows:
+        return cp_group.reduce_scatter(out, dim=1)
+    num_tokens, num_heads, head_dim = out.shape
+    result = out.new_empty(num_tokens, num_heads // cp_group.world_size, head_dim)
+    for start in range(0, num_tokens, rows):
+        end = min(start + rows, num_tokens)
+        result[start:end] = cp_group.reduce_scatter(out[start:end], dim=1)
+    return result
+
+
 def cp_lse_ag_out_rs(
     cp_attn_out: torch.Tensor,
     cp_attn_lse: torch.Tensor,
@@ -495,7 +520,7 @@ def cp_lse_ag_out_rs(
         seq_lens=seq_lens,
         query_start_loc=query_start_loc,
     )
-    out = cp_group.reduce_scatter(out, dim=1)
+    out = _reduce_scatter_heads(out, cp_group)
 
     if return_lse:
         cp_num_heads = lse.shape[1] // cp_group.world_size

@@ -173,6 +173,10 @@ def unsupported(vllm_config) -> list[str]:
             "KV cache dtypes other than FP8 E4M3",
         ),
         (
+            not boundary_only and attention.resolve_indexer_kv_dtype("fp8") != "fp8",
+            "indexer KV cache dtypes other than FP8",
+        ),
+        (
             not boundary_only and bool(cache.kv_cache_dtype_skip_layers),
             "mixed KV cache dtypes",
         ),

@@ -64,7 +64,8 @@ from vllm.v1.hisparse.runtime import (
     build_hisparse_prefill_staging_plan,
     hisparse_staging_block_capacity,
 )
-from vllm.v1.kv_cache_interface import is_quantized_kv_cache
+from vllm.v1.kv_cache_interface import DS_MLA_STATE_CONTENT_BYTES, is_quantized_kv_cache
+from vllm.v1.worker.ubatching import dbo_token_rows
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -268,6 +269,41 @@ class SparseMLAPrefillMetadata(MLACommonPrefillMetadata):
     route: SparseMLAPrefillRoute = field(kw_only=True)
 
 
+# The sparse kernels read KV as 64-row pages.
+DCP_GATHER_PAGE_ROWS = 64
+
+
+@dataclass(frozen=True)
+class DCPPrefillGather:
+    """Layout of a pure-prefill DCP step's context, all-gathered per layer.
+
+    Each rank packs its shard of every request's context (a whole number of
+    interleave groups per request, from `workspace_starts[r]`) into `shard_rows`
+    rows, read from the paged cache at `local_blocks` / `local_offsets`. The
+    all-gather concatenates the shards rank-major, so the whole context is
+    addressable as `owner * shard_rows + workspace_starts[r] + local_index`, the
+    de-interleave of `triton_convert_req_index_to_global_index`.
+    """
+
+    workspace_starts: torch.Tensor  # int32 [num_reqs]
+    local_blocks: torch.Tensor  # int32 [num_rows]
+    local_offsets: torch.Tensor  # int32 [num_rows]
+    num_rows: int
+    shard_rows: int
+
+
+def dcp_prefill_gather_shard_rows(vllm_config: "VllmConfig") -> int:
+    """Rows of one rank's shard the DCP prefill gather workspace holds: a
+    max-length request in whole interleave groups, plus slack for the rounding of
+    the other requests of a step. Steps beyond it keep the query all-gather."""
+    parallel_config = vllm_config.parallel_config
+    interleave = parallel_config.cp_kv_cache_interleave_size
+    group = interleave * parallel_config.decode_context_parallel_size
+    rows = math.ceil(vllm_config.model_config.max_model_len / group) * interleave
+    rows += 16 * interleave
+    return math.ceil(rows / DCP_GATHER_PAGE_ROWS) * DCP_GATHER_PAGE_ROWS
+
+
 @dataclass(kw_only=True)
 class SparseMLACommonMetadata(MLACommonMetadata[MLACommonDecodeMetadata]):
     block_table: torch.Tensor
@@ -284,6 +320,8 @@ class SparseMLACommonMetadata(MLACommonMetadata[MLACommonDecodeMetadata]):
     cp_kv_cache_interleave_size: int = 1
     # Index of the first query token's top-k in the top-k buffer.
     topk_start: int = 0
+    # Set on pure-prefill DCP steps whose context fits the gather workspace.
+    dcp_prefill_gather: DCPPrefillGather | None = None
     # The KV cache holds every DCP rank's KV shard (a DCP ShardQ step's
     # gathered context), so the top-k converts without the DCP filter.
     kv_gathered: bool = False
@@ -445,6 +483,14 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
                 kv_cache_spec, mla_layer, self.device
             )
             self.use_shardq = self.dcp_shardq is not None
+        self.dcp_gather_shard_rows = (
+            dcp_prefill_gather_shard_rows(vllm_config)
+            if self.dcp_world_size > 1
+            and not self.use_pcp
+            and self.dcp_shardq is None
+            and getattr(attention_layer.impl, "supports_dcp_prefill_gather", False)
+            else 0
+        )
 
     def _init_reorder_batch_threshold(
         self,
@@ -641,7 +687,48 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             metadata.shardq = build_shardq_metadata(
                 shardq_split, metadata, self.device, gathered_context
             )
+        if self.dcp_gather_shard_rows and num_prefills and not num_decode_tokens:
+            metadata.dcp_prefill_gather = self._build_dcp_prefill_gather(
+                common_attn_metadata
+            )
         return metadata
+
+    def _build_dcp_prefill_gather(
+        self, common_attn_metadata: "CommonAttentionMetadata"
+    ) -> DCPPrefillGather | None:
+        seq_lens = common_attn_metadata.seq_lens_cpu_upper_bound
+        if seq_lens is None:
+            return None
+        interleave = self.cp_kv_cache_interleave_size
+        group = interleave * self.dcp_world_size
+        capacity = (seq_lens[: common_attn_metadata.num_reqs] + group - 1) // group
+        capacity = (capacity * interleave).to(torch.int32)
+        num_rows = int(capacity.sum())
+        shard_rows = triton.cdiv(num_rows, DCP_GATHER_PAGE_ROWS) * DCP_GATHER_PAGE_ROWS
+        if shard_rows > self.dcp_gather_shard_rows:
+            return None
+        starts = torch.cumsum(capacity, 0, dtype=torch.int32) - capacity
+        workspace_starts = async_tensor_h2d(starts, device=self.device)
+        req = torch.repeat_interleave(
+            torch.arange(len(capacity), device=self.device),
+            async_tensor_h2d(capacity, device=self.device),
+            output_size=num_rows,
+        )
+        local = (
+            torch.arange(num_rows, dtype=torch.int32, device=self.device)
+            - workspace_starts[req]
+        )
+        block_size = self.kv_cache_spec.block_size
+        block_table = common_attn_metadata.block_table_tensor
+        # Rows past a request's KV never appear in its top-k; any slot will do.
+        block_idx = (local // block_size).clamp_(max=block_table.shape[1] - 1)
+        return DCPPrefillGather(
+            workspace_starts=workspace_starts,
+            local_blocks=block_table[req, block_idx].clamp_(min=0),
+            local_offsets=local % block_size,
+            num_rows=num_rows,
+            shard_rows=shard_rows,
+        )
 
     def _prefill_route(
         self,
@@ -972,8 +1059,8 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
                     indexer is not None,
                     vllm_config if sliding_window is None else None,
                     row_width=(
-                        self.get_fp8_ds_mla_row_bytes()
-                        if kv_cache_dtype == "fp8_ds_mla"
+                        self.get_ds_mla_row_bytes(kv_cache_dtype)
+                        if kv_cache_dtype in DS_MLA_STATE_CONTENT_BYTES
                         else head_size
                     ),
                     kv_cache_dtype=kv_cache_dtype,
@@ -1009,9 +1096,16 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
             and kv_transfer_config.kv_role == "kv_consumer"
         )
         # The attention layer decides whether to use ShardQ.
+        # SM120 MXFP4 indexer runs FlashInfer's sm120_dsa_indexer_prefill,
+        # which needs unsharded per-request segments.
+        sm120_mxfp4_indexer = (
+            current_platform.is_device_capability_family(120)
+            and vllm_config.attention_config.resolve_indexer_kv_dtype("fp8") == "mxfp4"
+        )
         self.use_shardq = (
             self.supports_shardq
             and vllm_config.attention_config.sparse_mla_shard_q
+            and not sm120_mxfp4_indexer
             and vllm_config.attention_config.hisparse_config is None
             and parallel_config.tensor_parallel_size > 1
             and (
@@ -1070,7 +1164,9 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
         assert self.topk_indices_buffer is not None
         num_tokens = q[0].shape[0] if isinstance(q, tuple) else q.shape[0]
         topk_start = attn_metadata.topk_start
-        topk = self.topk_indices_buffer[topk_start : topk_start + num_tokens]
+        topk = dbo_token_rows(self.topk_indices_buffer)[
+            topk_start : topk_start + num_tokens
+        ]
         num_decode_tokens = attn_metadata.num_decode_tokens
         block_size = attn_metadata.block_size
         index_group = self.index_group
@@ -1482,7 +1578,7 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
 
         q_lens = prefill_metadata.query_lens_cpu.tolist()
         num_decode_tokens = attn_metadata.num_decode_tokens
-        topk_all = self.topk_indices_buffer[
+        topk_all = dbo_token_rows(self.topk_indices_buffer)[
             num_decode_tokens : num_decode_tokens + q.shape[0]
         ]
         topk_per_req = self._slice_topk_per_req(topk_all, q_lens)

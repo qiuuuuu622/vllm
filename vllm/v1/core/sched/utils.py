@@ -62,6 +62,34 @@ def check_sequence_repetition(
     return False
 
 
+def fair_shares(demands: Sequence[int], budget: int, unit: int) -> list[int]:
+    """Max-min fair split of `budget` over `demands` (water-filling): demands
+    under the common level are met in full, the rest share what remains in
+    multiples of `unit`, and the leftover units go to the earliest of them."""
+    shares = [max(demand, 0) for demand in demands]
+    if sum(shares) <= budget:
+        return shares
+    order = sorted(range(len(shares)), key=shares.__getitem__)
+    remaining, unmet = budget, len(order)
+    for position, index in enumerate(order):
+        if shares[index] * unmet > remaining:
+            order = sorted(order[position:])
+            break
+        remaining -= shares[index]
+        unmet -= 1
+    level = remaining // unmet // unit * unit
+    for index in order:
+        shares[index] = level
+    leftover = remaining - level * unmet
+    for index in order:
+        if leftover <= 0:
+            break
+        extra = min(unit, leftover)
+        shares[index] += extra
+        leftover -= extra
+    return shares
+
+
 def remove_all(lst: list, items_to_remove: set) -> list:
     """Remove all items from a list that are in the items_to_remove set.
 

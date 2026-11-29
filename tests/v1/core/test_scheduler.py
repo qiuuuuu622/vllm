@@ -2179,6 +2179,28 @@ def test_long_prefill_threshold_ignored_when_alone():
     assert output.num_scheduled_tokens[request.request_id] == 1024
 
 
+@pytest.mark.parametrize(
+    "threshold,adaptive,expected",
+    [(400, False, 400), (100, True, 1024 // 4)],
+)
+def test_long_prefill_threshold_splits_lone_prefill_under_pp(
+    threshold: int, adaptive: bool, expected: int
+):
+    """With pipeline parallelism a lone prefill is still chunked (adaptive: at
+    least the budget over the stages), so its chunks occupy every stage."""
+    scheduler = create_scheduler(
+        max_num_batched_tokens=1024,
+        long_prefill_token_threshold=threshold,
+        long_prefill_token_threshold_adaptive=adaptive,
+        pipeline_parallel_size=4,
+    )
+    request = create_requests(num_requests=1, num_tokens=2000)[0]
+    scheduler.add_request(request)
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens[request.request_id] == expected
+
+
 def test_long_prefill_threshold_applies_with_other_requests():
     """The threshold caps the prefill as soon as another request is queued."""
     scheduler = create_scheduler(
@@ -2196,9 +2218,9 @@ def test_long_prefill_threshold_applies_with_other_requests():
 
 
 def test_long_prefill_threshold_floored_by_fair_share():
-    """With the adaptive flag, the effective threshold never falls below the
-    fair share of the token budget: max_num_batched_tokens / num queued +
-    running requests."""
+    """With the adaptive flag, the effective threshold never falls below a
+    request's max-min fair share of the token budget: the short request's
+    full demand, the rest for the long one."""
     scheduler = create_scheduler(
         max_num_batched_tokens=1024,
         long_prefill_token_threshold=100,
@@ -2210,9 +2232,86 @@ def test_long_prefill_threshold_floored_by_fair_share():
         scheduler.add_request(request)
 
     output = scheduler.schedule()
-    # 100 is below the fair share (1024 // 2 = 512), so the floor binds.
-    assert output.num_scheduled_tokens[long_req.request_id] == 512
+    assert output.num_scheduled_tokens[long_req.request_id] == 1014
     assert output.num_scheduled_tokens[short_req.request_id] == 10
+
+
+def test_adaptive_threshold_splits_the_budget_in_blocks():
+    """Equal long prefills share the whole budget in KV blocks; the leftover
+    block goes to the first."""
+    scheduler = create_scheduler(
+        max_num_batched_tokens=1024,
+        long_prefill_token_threshold=100,
+        long_prefill_token_threshold_adaptive=True,
+    )
+    requests = create_requests(num_requests=3, num_tokens=2000)
+    for request in requests:
+        scheduler.add_request(request)
+
+    output = scheduler.schedule()
+    assert [output.num_scheduled_tokens[r.request_id] for r in requests] == [
+        352,
+        336,
+        336,
+    ]
+
+
+def test_adaptive_threshold_skips_requests_finishing_in_flight():
+    """Requests whose in-flight steps finish them take no share of the budget."""
+    scheduler = create_scheduler(
+        max_num_batched_tokens=1024,
+        long_prefill_token_threshold=256,
+        long_prefill_token_threshold_adaptive=True,
+        async_scheduling=True,
+    )
+    for request in create_requests(
+        num_requests=3, num_tokens=64, max_tokens=1, req_ids=["a", "b", "c"]
+    ):
+        scheduler.add_request(request)
+    scheduler.schedule()
+    long_req = create_requests(num_requests=1, num_tokens=2000, req_ids=["long"])[0]
+    scheduler.add_request(long_req)
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {"long": 1024}
+
+
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_requests_with_pending_lookups_take_no_share(adaptive: bool):
+    """Waiting requests whose external prefix lookup is still in flight are
+    skipped this step, so the request whose lookup returned takes the whole
+    budget."""
+    scheduler = create_scheduler(
+        max_num_batched_tokens=1024,
+        long_prefill_token_threshold=256,
+        long_prefill_token_threshold_adaptive=adaptive,
+        use_kv_connector=mock_kv(matched_tokens=0, is_async=False),
+    )
+    for request in create_requests(
+        num_requests=3, num_tokens=2000, req_ids=["ready", "a", "b"]
+    ):
+        scheduler.add_request(request)
+    connector = scheduler.connector
+    assert connector is not None
+    connector._defers_left.update(a=1, b=1)  # type: ignore[attr-defined]
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {"ready": 1024}
+
+
+@pytest.mark.parametrize(
+    "demands,budget,shares",
+    [
+        ([16384] * 3, 16384, [5504, 5440, 5440]),
+        ([5376, 5504, 5504], 16384, [5376, 5504, 5504]),
+        ([100, 16384, 16384], 16384, [100, 8156, 8128]),
+        ([0, 2000], 1024, [0, 1024]),
+    ],
+)
+def test_fair_shares(demands: list[int], budget: int, shares: list[int]):
+    from vllm.v1.core.sched.utils import fair_shares
+
+    assert fair_shares(demands, budget, 64) == shares
 
 
 def test_update_from_output_routes_sampling_masks_by_request():

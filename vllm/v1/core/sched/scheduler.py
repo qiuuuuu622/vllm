@@ -8,7 +8,6 @@ from dataclasses import replace
 from math import lcm
 from typing import Any
 
-from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
 from vllm.distributed.aux_output_connector.connector import (
     AuxOutputSchedulerConnector,
@@ -62,7 +61,11 @@ from vllm.v1.core.sched.request_queue import (
     SchedulingPolicy,
     create_request_queue,
 )
-from vllm.v1.core.sched.utils import check_stop, remove_all
+from vllm.v1.core.sched.residual_sjf import (
+    get_prefill_token_limits,
+    residual_sjf_key,
+)
+from vllm.v1.core.sched.utils import check_stop, fair_shares, remove_all
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.engine import (
     EngineCoreEventType,
@@ -75,6 +78,7 @@ from vllm.v1.kv_cache_interface import (
     get_reusable_prefix_length,
     is_mamba_prefill_checkpoint_valid,
 )
+from vllm.v1.metrics.cudagraph import CUDAGraphStat
 from vllm.v1.metrics.iteration_workload import (
     QueuedWorkloadTally,
     make_scheduled_workload,
@@ -255,14 +259,15 @@ class Scheduler(SchedulerInterface):
             self.queued_workload_tally = QueuedWorkloadTally()
         tally = self.queued_workload_tally
         # Priority queues for requests.
-        self.waiting = create_request_queue(self.policy, tally)
+        self.waiting = self._create_waiting_request_queue(tally)
         # Waiting requests that hold KV blocks are always drained before
         # self.waiting: a block-holder must never sit behind a request whose
         # failed allocation would stop the scheduling scan.
-        self.kv_holding_waiting = create_request_queue(self.policy, tally)
+        self.kv_holding_waiting = self._create_waiting_request_queue(tally)
         # With either async-load limit, keep requests that may load KV async
         # separate so throttling their loads doesn't block local requests.
-        self.async_kv_waiting = create_request_queue(self.policy, tally)
+        self.async_kv_waiting = self._create_waiting_request_queue(tally)
+        self._residual_sjf_retry_running = False
         # Waiting requests that are deferred, i.e. were skipped by the scheduling
         # scan or enqueued in a blocked status.
         self.deferred_waiting: set[Request] = set()
@@ -341,7 +346,12 @@ class Scheduler(SchedulerInterface):
             self.ec_connector.bind_encoder_cache_query(
                 self.encoder_cache_manager.get_cached_num_encoder_embeds
             )
-        speculative_config = vllm_config.speculative_config
+        speculative_config = vllm_config.runner_speculative_config
+        self.max_num_new_slots_for_drafting = (
+            speculative_config.max_num_new_slots_for_drafting
+            if speculative_config is not None
+            else 0
+        )
         self.num_spec_tokens = vllm_config.num_scheduled_spec_tokens
         self.num_lookahead_tokens = vllm_config.num_lookahead_tokens
         # DSV41 SWA bounded replay: groups that declare a replay window are rebuilt
@@ -573,6 +583,52 @@ class Scheduler(SchedulerInterface):
         # Reaching max_tokens finishes the request, so no step verifies the drafts.
         return min_num_output_tokens >= request.max_tokens
 
+    def _fair_prefill_caps(
+        self, input_budget: int, threshold: int, waiting: list[Request]
+    ) -> dict[str, int]:
+        """Each request's chunk cap: `threshold` floored by its max-min fair
+        share of the input budget over the requests that take tokens this
+        step, in KV blocks (`fair_shares`)."""
+        requests = [r for r in self.running if not self._needs_no_more_steps(r)]
+        requests.extend(waiting)
+        demands = [
+            r.num_tokens_with_spec + r.num_output_placeholders - r.num_computed_tokens
+            for r in requests
+        ]
+        shares = fair_shares(demands, input_budget, self.block_size)
+        return {r.request_id: max(threshold, s) for r, s in zip(requests, shares)}
+
+    def _waiting_requests_taking_tokens(self) -> list[Request]:
+        """Waiting requests the waiting loop can schedule this step: those still
+        blocked on their input or on an external prefix lookup in flight are
+        skipped there."""
+        connector = self.connector
+        return [
+            request
+            for queue in (self.waiting, self.kv_holding_waiting, self.async_kv_waiting)
+            for request in queue
+            if not self._blocked_on_input(request)
+            and not (
+                connector is not None
+                and request.num_computed_tokens == 0
+                and connector.is_lookup_pending(request)
+            )
+        ]
+
+    def _blocked_on_input(self, request: Request) -> bool:
+        """Whether a waiting request still waits for its remote KV, grammar or
+        streaming input."""
+        if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+            return request.request_id not in self.finished_recving_kv_req_ids
+        if request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR:
+            struct_output_req = request.structured_output_request
+            return (
+                not struct_output_req
+                or struct_output_req.grammar is None
+                or isinstance(struct_output_req.grammar, Exception)
+            )
+        return request.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+
     def _min_in_flight_output_tokens(self, request: Request) -> int:
         """Min output tokens added by in-flight steps, even if all drafts are
         rejected. At least one, for diffusion (no bonus token per step)."""
@@ -756,8 +812,7 @@ class Scheduler(SchedulerInterface):
         req_to_new_blocks: dict[str, KVCacheBlocks] = {}
         num_scheduled_tokens: dict[str, int] = {}
         token_budget = self.max_num_scheduled_tokens
-        spec = self.vllm_config.speculative_config
-        draft_slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
+        draft_slots = self.max_num_new_slots_for_drafting
         input_budget = self.scheduler_config.max_num_batched_tokens
         if self._pause_state == PauseState.PAUSED_ALL:
             # Do not schedule any requests when paused.
@@ -792,20 +847,53 @@ class Scheduler(SchedulerInterface):
 
         # `long_prefill_token_threshold` exists to stop a long prefill from
         # starving other requests of the token budget. When it is the only
-        # request there is nobody to starve, so let it use the whole budget.
-        num_running, num_waiting = self.get_request_counts()
-        num_eligible_reqs = num_running + num_waiting
+        # request there is nobody to starve, so let it use the whole budget;
+        # neither do waiting requests that cannot take tokens this step.
+        # With pipeline parallelism a chunk occupies one stage at a time, so
+        # requests share the budget with the other in-flight batches: fewer
+        # requests than stages still split, letting one request's chunks
+        # pipeline across the stages instead of crossing them one by one.
+        waiting_takers: list[Request] = []
+        if (
+            self.scheduler_config.enable_chunked_prefill
+            and self.scheduler_config.long_prefill_token_threshold > 0
+        ):
+            waiting_takers = self._waiting_requests_taking_tokens()
+        num_chunk_slots = len(self.running) + len(waiting_takers)
+        if self.use_pp:
+            num_chunk_slots = max(
+                num_chunk_slots, self.parallel_config.pipeline_parallel_size
+            )
         long_prefill_token_threshold = (
             self.scheduler_config.long_prefill_token_threshold
-            if self.scheduler_config.enable_chunked_prefill and num_eligible_reqs > 1
+            if self.scheduler_config.enable_chunked_prefill and num_chunk_slots > 1
             else 0
         )
+        prefill_caps: dict[str, int] = {}
         if long_prefill_token_threshold > 0 and self.adaptive_long_prefill_threshold:
+            if not self.use_pp:
+                # Floor each request's cap at its fair share of the input
+                # budget, so the requests that take tokens use all of it.
+                prefill_caps = self._fair_prefill_caps(
+                    input_budget, long_prefill_token_threshold, waiting_takers
+                )
             # Floor the cap at a fair share of the input budget so it never
-            # cuts a request below max_num_batched_tokens / num requests.
+            # cuts a request below max_num_batched_tokens / chunk slots.
             long_prefill_token_threshold = max(
-                long_prefill_token_threshold, input_budget // num_eligible_reqs
+                long_prefill_token_threshold, input_budget // num_chunk_slots
             )
+
+        prefill_limits: dict[str, int] = {}
+        reserved_waiting = False
+        plan_prefills = (
+            self.scheduler_config.residual_sjf_preempt_prefills
+            and not defer_prefills
+            and token_budget > 0
+        )
+        if plan_prefills:
+            # Schedule decodes through the normal eligibility/allocation path
+            # before sharing the remaining budget among prefills.
+            self.running.sort(key=lambda r: r.is_prefill_chunk)
 
         # First, schedule the RUNNING requests.
         req_index = 0
@@ -813,6 +901,40 @@ class Scheduler(SchedulerInterface):
             request = self.running[req_index]
             if input_budget <= draft_slots:
                 break
+
+            if plan_prefills and request.is_prefill_chunk:
+                plan_prefills = False
+                queues: list[RequestQueue] = []
+                if not preempted_reqs and not self._residual_sjf_retry_running:
+                    queues.append(self.kv_holding_waiting)
+                    if self._pause_state == PauseState.UNPAUSED:
+                        queues.append(self.waiting)
+                        if self._admits_inflight_kv_load():
+                            queues.append(self.async_kv_waiting)
+                candidates = (
+                    r
+                    for queue in queues
+                    for r in queue
+                    if (
+                        r.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
+                        or r.request_id in self.finished_recving_kv_req_ids
+                    )
+                    and not (r.num_stale_output_tokens and not r.drop_stale_output)
+                )
+                prefill_limits, reserved_waiting = get_prefill_token_limits(
+                    self.running,
+                    candidates,
+                    self._get_residual_sjf_cost,
+                    self._get_residual_sjf_tokens,
+                    self.scheduler_config.residual_sjf_max_wait_ms,
+                    token_budget,
+                    input_budget,
+                    long_prefill_token_threshold,
+                    self.max_num_active_reqs
+                    - len(self.running)
+                    - self.num_waiting_for_streaming_input,
+                    draft_slots,
+                )
 
             if self._needs_no_more_steps(request):
                 # Async scheduling: Avoid scheduling an extra step when we are sure that
@@ -844,11 +966,17 @@ class Scheduler(SchedulerInterface):
                 + request.num_output_placeholders
                 - request.num_computed_tokens
             )
-            if 0 < long_prefill_token_threshold < num_new_tokens:
-                num_new_tokens = long_prefill_token_threshold
+            cap = prefill_caps.get(request.request_id, long_prefill_token_threshold)
+            if 0 < cap < num_new_tokens:
+                num_new_tokens = cap
             num_new_tokens = min(
                 num_new_tokens, token_budget, input_budget - draft_slots
             )
+            if prefill_limits:
+                num_new_tokens = min(
+                    num_new_tokens,
+                    prefill_limits.get(request.request_id, num_new_tokens),
+                )
 
             # Make sure the input position does not exceed the max model len.
             # This is necessary when using spec decoding.
@@ -1068,7 +1196,11 @@ class Scheduler(SchedulerInterface):
 
         # Next, schedule the WAITING requests.
         if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
-            if self.cache_aware_window and not defer_prefills:
+            if (
+                self.cache_aware_window
+                and not defer_prefills
+                and self.policy != SchedulingPolicy.RESIDUAL_SJF
+            ):
                 self._reorder_waiting_by_cached_prefix()
 
             step_skipped_waiting: deque[Request] = deque()
@@ -1400,8 +1532,11 @@ class Scheduler(SchedulerInterface):
                             num_new_tokens = padded_num_tokens
                             pad_spec_decode = True
 
-                    if 0 < long_prefill_token_threshold < num_new_tokens:
-                        num_new_tokens = long_prefill_token_threshold
+                    cap = prefill_caps.get(
+                        request.request_id, long_prefill_token_threshold
+                    )
+                    if 0 < cap < num_new_tokens:
+                        num_new_tokens = cap
 
                     # chunked prefill has to be enabled explicitly to allow
                     # pooling requests to be chunked
@@ -1697,6 +1832,10 @@ class Scheduler(SchedulerInterface):
             if not defer_prefills:
                 _, num_waiting = self.get_request_counts()
                 self.prefill_capacity_bound = num_waiting > len(self.deferred_waiting)
+
+        # Retry resident work on the next step if reserved waiting requests
+        # could not be admitted (e.g. under KV pressure).
+        self._residual_sjf_retry_running = reserved_waiting and not scheduled_new_reqs
 
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
@@ -2903,6 +3042,30 @@ class Scheduler(SchedulerInterface):
             or request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
         )
 
+    def _create_waiting_request_queue(
+        self, tally: QueuedWorkloadTally | None
+    ) -> RequestQueue:
+        return create_request_queue(
+            self.policy,
+            tally,
+            residual_cost_fn=self._get_residual_sjf_cost,
+            residual_sjf_max_wait_ms=self.scheduler_config.residual_sjf_max_wait_ms,
+        )
+
+    def _get_residual_sjf_tokens(self, request: Request) -> int:
+        """Tokens left to prefill after the local prefix-cache hit."""
+        hit = request.num_computed_tokens
+        if request.status != RequestStatus.RUNNING:
+            local_hit = self.kv_cache_manager.get_num_cached_tokens(request)
+            if request.prefix_cache_hit_limit is not None:
+                local_hit = min(local_hit, request.prefix_cache_hit_limit)
+            hit = max(hit, local_hit)
+        return max(0, request.num_tokens - hit)
+
+    def _get_residual_sjf_cost(self, request: Request) -> int:
+        """Residual-SJF rank: residual tokens rounded up to blocks."""
+        return cdiv(self._get_residual_sjf_tokens(request), self.block_size)
+
     def _refresh_queued_workload(self, request: Request) -> None:
         """Recount a request whose status or token counts changed while it may
         be in a waiting queue. The queues count what enters and leaves them."""
@@ -2976,6 +3139,16 @@ class Scheduler(SchedulerInterface):
         async_head, head = async_kv.peek_request(), self.waiting.peek_request()
         if self.policy == SchedulingPolicy.PRIORITY:
             return async_kv if async_head < head else self.waiting
+        if self.policy == SchedulingPolicy.RESIDUAL_SJF:
+            now = time.time()
+            max_wait_s = self.scheduler_config.residual_sjf_max_wait_ms / 1000
+            async_key = residual_sjf_key(
+                async_head, self._get_residual_sjf_cost, now, max_wait_s
+            )
+            wait_key = residual_sjf_key(
+                head, self._get_residual_sjf_cost, now, max_wait_s
+            )
+            return async_kv if async_key < wait_key else self.waiting
         return async_kv if async_head.arrival_time < head.arrival_time else self.waiting
 
     def _admits_inflight_kv_load(self) -> bool:
@@ -3849,12 +4022,21 @@ class Scheduler(SchedulerInterface):
     def _handle_blocked_waiting_request(self, request: Request) -> bool:
         """Returns True if scheduling of this request should proceed, False if
         it should be skipped for this step."""
+        struct_output_req = request.structured_output_request
+        if self._blocked_on_input(request):
+            if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+                logger.debug(
+                    "%s is still in WAITING_FOR_REMOTE_KVS state.", request.request_id
+                )
+            elif request.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
+                assert not request.streaming_queue
+            elif struct_output_req and isinstance(struct_output_req.grammar, Exception):
+                self.grammar_compile_error_reqs[request.request_id] = RequestError(
+                    code="validation_error",
+                    message=f"Invalid structured outputs: {struct_output_req.grammar}",
+                )
+            return False
         if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
-            # Check whether async loading requests are finished.
-            request_id = request.request_id
-            if request_id not in self.finished_recving_kv_req_ids:
-                logger.debug("%s is still in WAITING_FOR_REMOTE_KVS state.", request_id)
-                return False
             # Promote request to waiting or preempted.
             self._update_waiting_for_remote_kv(request)
             self._reserve_parked(request)
@@ -3865,25 +4047,14 @@ class Scheduler(SchedulerInterface):
             self._refresh_queued_workload(request)
 
         elif request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR:
-            # Check whether grammar compilation has finished.
-            struct_output_req = request.structured_output_request
-            if not struct_output_req or struct_output_req.grammar is None:
-                return False
-            if isinstance(struct_output_req.grammar, Exception):
-                self.grammar_compile_error_reqs[request.request_id] = RequestError(
-                    code="validation_error",
-                    message=f"Invalid structured outputs: {struct_output_req.grammar}",
-                )
-                return False
             # Grammar is ready, promote to waiting state.
             request.status = RequestStatus.WAITING
-
-        elif request.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
-            # Streaming input request waiting for more input.
-            assert not request.streaming_queue
-            return False
-
         return True
+
+    def add_finished_recving(self, request_ids: set[str]) -> None:
+        self._update_from_kv_xfer_finished(
+            KVConnectorOutput(finished_recving=request_ids)
+        )
 
     def _update_from_kv_xfer_finished(self, kv_connector_output: KVConnectorOutput):
         """KV Connector: update the scheduler state based on the output.

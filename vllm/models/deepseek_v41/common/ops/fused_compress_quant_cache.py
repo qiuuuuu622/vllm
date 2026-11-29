@@ -68,8 +68,8 @@ def fused_save_compress_norm(
             and the ring is left to `save_ring_rows`.
         prev_row_indices: [num_reqs] row in `prev_rows` holding the token
             before each chunk's first token, or -1 to read the ring.
-        kv_cache: Paged fp8_ds_mla main cache (uint8 584 B records) to insert
-            the latent into, as `rope_quant_insert` does.
+        kv_cache: Paged main cache of 584 B V4 or 528 B V4.1 MXFP8 records
+            (uint8) to insert the latent into, as `rope_quant_insert` does.
         kv_slot_mapping: Main-cache slots; at most as many as `slot_mapping`.
         cos_sin_cache: The RoPE [cos | sin] table `rope_quant_insert` reads.
 
@@ -116,7 +116,7 @@ def fused_save_compress_norm(
     if kv_cache is not None:
         assert not has_prev_rows
         assert kv_slot_mapping is not None and cos_sin_cache is not None
-        assert kv_cache.dtype == torch.uint8 and kv_cache.shape[-1] == 584
+        assert kv_cache.dtype == torch.uint8 and kv_cache.shape[-1] in (584, 528)
         assert kv_slot_mapping.is_contiguous()
         num_cache_tokens = kv_slot_mapping.numel()
         assert num_cache_tokens <= num_tokens
@@ -153,6 +153,7 @@ def fused_save_compress_norm(
         CACHE_STRIDE=cache_stride,
         CACHE_BLOCK=cache_block,
         INSERT_CACHE=kv_cache is not None,
+        MXFP8_RECORD=kv_cache is not None and kv_cache.shape[-1] == 528,
         SANITIZE_CACHE_NANS=_ON_GFX950,
         num_warps=4,
         **({"launch_pdl": False} if current_platform.is_cuda() else {}),
@@ -190,6 +191,7 @@ def _fused_save_compress_norm_kernel(
     CACHE_STRIDE: tl.constexpr,
     CACHE_BLOCK: tl.constexpr,
     INSERT_CACHE: tl.constexpr,
+    MXFP8_RECORD: tl.constexpr,
     SANITIZE_CACHE_NANS: tl.constexpr,
 ):
     pid = tl.program_id(0)
@@ -258,6 +260,7 @@ def _fused_save_compress_norm_kernel(
                         CACHE_STRIDE,
                         CACHE_BLOCK,
                         COMPRESS_RATIO,
+                        MXFP8_RECORD,
                         SANITIZE_CACHE_NANS,
                     )
             if not HAS_PREV_ROWS:
@@ -307,6 +310,7 @@ def _fused_save_compress_norm_kernel(
             CACHE_STRIDE,
             CACHE_BLOCK,
             COMPRESS_RATIO,
+            MXFP8_RECORD,
             SANITIZE_CACHE_NANS,
         )
 
@@ -379,22 +383,37 @@ def _insert_latent(
     CACHE_STRIDE: tl.constexpr,
     CACHE_BLOCK: tl.constexpr,
     COMPRESS_RATIO: tl.constexpr,
+    MXFP8_RECORD: tl.constexpr,
     SANITIZE_CACHE_NANS: tl.constexpr,
 ):
     slot = tl.load(cache_slots + t, t < num_cache_tokens, other=-1)
     if (slot >= 0) & ((position + 1) % COMPRESS_RATIO == 0):
-        _store_v4_record(
-            row.to(tl.float32),
-            position,
-            slot,
-            cos_sin,
-            cache,
-            COS_STRIDE,
-            CACHE_STRIDE,
-            CACHE_BLOCK,
-            COMPRESS_RATIO,
-            SANITIZE_CACHE_NANS,
-        )
+        if MXFP8_RECORD:
+            _store_v41_mxfp8_record(
+                row.to(tl.float32),
+                position,
+                slot,
+                cos_sin,
+                cache,
+                COS_STRIDE,
+                CACHE_STRIDE,
+                CACHE_BLOCK,
+                COMPRESS_RATIO,
+                SANITIZE_CACHE_NANS,
+            )
+        else:
+            _store_v4_record(
+                row.to(tl.float32),
+                position,
+                slot,
+                cos_sin,
+                cache,
+                COS_STRIDE,
+                CACHE_STRIDE,
+                CACHE_BLOCK,
+                COMPRESS_RATIO,
+                SANITIZE_CACHE_NANS,
+            )
 
 
 # Value bytes per packed row width. The 584-byte V4 main KV row and the FP8 and
@@ -652,11 +671,6 @@ def _rope_quant_insert_mxfp8_kernel(
     COMPRESS_RATIO: tl.constexpr,
     SANITIZE_CACHE_NANS: tl.constexpr,
 ):
-    """V4.1 record: RoPE first, then MXFP8-quantize all 512 dims.
-
-    The RoPE dims are quantized here too, so unlike the V4 kernel the rotation
-    has to happen before the scales are picked.
-    """
     t = tl.program_id(0)
     slot = tl.load(cache_slots + t)
     if slot < 0:
@@ -666,7 +680,39 @@ def _rope_quant_insert_mxfp8_kernel(
         return
     d = tl.arange(0, 512)
     normed = tl.load(latent + t.to(tl.int64) * 512 + d).to(tl.float32)
+    _store_v41_mxfp8_record(
+        normed,
+        position,
+        slot,
+        cos_sin,
+        cache,
+        COS_STRIDE,
+        CACHE_STRIDE,
+        CACHE_BLOCK,
+        COMPRESS_RATIO,
+        SANITIZE_CACHE_NANS,
+    )
 
+
+@triton.jit
+def _store_v41_mxfp8_record(
+    normed,
+    position,
+    slot,
+    cos_sin,
+    cache,
+    COS_STRIDE: tl.constexpr,
+    CACHE_STRIDE: tl.constexpr,
+    CACHE_BLOCK: tl.constexpr,
+    COMPRESS_RATIO: tl.constexpr,
+    SANITIZE_CACHE_NANS: tl.constexpr,
+):
+    """V4.1 record: RoPE first, then MXFP8-quantize all 512 dims.
+
+    The RoPE dims are quantized here too, so unlike the V4 record the rotation
+    has to happen before the scales are picked.
+    """
+    d = tl.arange(0, 512)
     # NoPE pairs load (cos, sin) = (1, 0), so the rotation is the identity there.
     even, odd = tl.split(tl.reshape(normed, (256, 2)))
     pair = tl.arange(0, 256) - 224

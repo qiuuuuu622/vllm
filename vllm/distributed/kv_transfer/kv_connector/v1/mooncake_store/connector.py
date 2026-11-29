@@ -234,12 +234,15 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         Closes the worker's MooncakeDistributedStore handle. A TransferEngine
         the store created is released with that handle. An engine borrowed from
         MooncakeConnector stays owned by that connector. Invoked from the
-        engine's explicit shutdown path and as a backstop from `__del__`;
-        a no-op on the scheduler role, which holds no store handle.
+        engine's explicit shutdown path and as a backstop from `__del__`.
+        On the scheduler role, closes the lookup client's socket and thread.
         """
         worker = getattr(self, "connector_worker", None)
         if worker is not None:
             worker.close()
+        scheduler = getattr(self, "connector_scheduler", None)
+        if scheduler is not None:
+            scheduler.client.close()
 
     def __del__(self):
         self.shutdown()
@@ -261,6 +264,10 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         return self.connector_scheduler.get_num_new_matched_tokens(
             request, num_computed_tokens
         )
+
+    def is_lookup_pending(self, request: Request) -> bool:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.is_lookup_pending(request)
 
     def update_state_after_alloc(
         self,
@@ -430,6 +437,14 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         metadata = self._get_connector_metadata()
         assert isinstance(metadata, MooncakeStoreConnectorMetadata)
         return self.connector_worker.get_transfer_results(finished_req_ids, metadata)
+
+    def has_pending_recving(self) -> bool:
+        assert self.connector_worker is not None
+        return self.connector_worker.has_pending_recving()
+
+    def poll_finished_recving(self) -> set[str]:
+        assert self.connector_worker is not None
+        return self.connector_worker.poll_finished_recving()
 
     def get_block_ids_with_load_errors(self) -> set[int]:
         assert self.connector_worker is not None

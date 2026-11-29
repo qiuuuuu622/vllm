@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Which deployments record the attention metadata builds of FULL decode steps
-on SM80 and SM90, and that every metadata builder of their layers is one the
-recording accepts."""
+on SM80, SM90 and SM12x, and that every metadata builder of their layers is one
+the recording accepts."""
 
 from types import SimpleNamespace
 
@@ -11,6 +11,9 @@ import pytest
 from vllm.config import CUDAGraphMode
 from vllm.models.deepseek_v41.compressor import CompressorBackend
 from vllm.models.deepseek_v41.nvidia import specialized_decode
+from vllm.models.deepseek_v41.nvidia.flashinfer_sparse import (
+    DeepseekV4FlashInferSM120Attention,
+)
 from vllm.models.deepseek_v41.nvidia.specialized_decode import ampere, hopper
 from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.attention import (
     DeepseekV41AmpereAttention,
@@ -38,10 +41,18 @@ def _config(mode=CUDAGraphMode.FULL_AND_PIECEWISE, ubatching=False, dcp=1, pcp=1
     )
 
 
-@pytest.mark.parametrize("arch", ["sm80", "sm90", "other"])
-def test_sm80_and_sm90_record(monkeypatch, arch):
+@pytest.mark.parametrize("arch", ["sm80", "sm90", "sm120", "other"])
+def test_sm80_sm90_and_sm12x_record(monkeypatch, arch):
     monkeypatch.setattr(ampere, "is_ampere", lambda: arch == "sm80")
     monkeypatch.setattr(hopper, "is_hopper", lambda: arch == "sm90")
+    monkeypatch.setattr(
+        specialized_decode,
+        "current_platform",
+        SimpleNamespace(
+            is_cuda=lambda: True,
+            is_device_capability_family=lambda family: arch == f"sm{family}",
+        ),
+    )
     assert specialized_decode.records_decode_metadata(_config()) == (arch != "other")
 
 
@@ -68,10 +79,12 @@ def test_other_deployments_build_eagerly(monkeypatch, config):
         AmpereIndexerBackend,
         DeepseekV41HopperAttention.backend_cls,
         DeepseekV41HopperAttention.swa_backend_cls,
-        # The SM90 indexer keeps the stock backend without sparse logits.
+        DeepseekV4FlashInferSM120Attention.backend_cls,
+        DeepseekV4FlashInferSM120Attention.swa_backend_cls,
+        # The SM90 and SM12x indexer keeps the stock backend without sparse logits.
         DeepseekV41IndexerBackend,
         CompressorBackend,
     ],
 )
-def test_sm80_and_sm90_builders_are_recordable(backend):
+def test_builders_are_recordable(backend):
     assert backend.get_builder_cls() in _recordable_builders()

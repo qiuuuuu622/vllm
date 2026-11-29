@@ -528,6 +528,11 @@ class ParserEngine(Parser):
             tool_choice = getattr(request, "tool_choice", None)
             if tool_choice == "none" and tools:
                 self._suppress_tool_calls = True
+            elif tool_choice == "none":
+                # Without tools the request has no calls to parse: tool-call
+                # markup the model emits is ordinary text of the current
+                # reasoning or content, not a call whose name never closes.
+                self.skip_tool_parsing = True
 
     def _strip_content_whitespace(
         self,

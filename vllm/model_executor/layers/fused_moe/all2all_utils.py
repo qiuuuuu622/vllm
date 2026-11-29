@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+import vllm.envs as envs
 from vllm.config import get_current_vllm_config
 from vllm.distributed import (
     GroupCoordinator,
@@ -26,24 +27,11 @@ from vllm.model_executor.layers.fused_moe.prepare_finalize import (
     make_moe_prepare_and_finalize_naive_dp_ep,
     make_moe_prepare_and_finalize_no_dp_ep,
 )
-from vllm.model_executor.layers.fused_moe.prepare_finalize.flashinfer_nvlink_one_sided import (  # noqa: E501
-    FlashInferNVLinkOneSidedPrepareAndFinalize,
-)
-from vllm.model_executor.layers.fused_moe.prepare_finalize.flashinfer_nvlink_two_sided import (  # noqa: E501
-    FlashInferNVLinkTwoSidedPrepareAndFinalize,
-)
 from vllm.model_executor.layers.fused_moe.prepare_finalize.passthrough import (
     PassThroughPrepareAndFinalize,
 )
 from vllm.platforms import current_platform
-from vllm.utils.import_utils import (
-    has_deep_ep,
-    has_deep_ep_v2,
-    has_mooncake_ep,
-    has_moonep,
-    has_mori,
-    has_nixl_ep,
-)
+from vllm.utils.math_utils import cdiv
 
 if TYPE_CHECKING:
     from flashinfer.fused_moe import QuantFormat
@@ -110,36 +98,6 @@ def flashinfer_one_sided_dispatch_layout(
 
 logger = init_logger(__name__)
 
-if current_platform.is_cuda_alike():
-    if has_deep_ep():
-        from .prepare_finalize.deepep_ht import DeepEPHTPrepareAndFinalize
-        from .prepare_finalize.deepep_ll import (
-            DEEPEP_QUANT_BLOCK_SHAPE,
-            DeepEPLLPrepareAndFinalize,
-        )
-    if has_deep_ep_v2():
-        from .prepare_finalize.deepep_v2 import DeepEPV2PrepareAndFinalize
-    if has_mori():
-        from .prepare_finalize.mori import MoriPrepareAndFinalize
-        from .prepare_finalize.mori_epv2 import MoriEPv2PrepareAndFinalize
-    if has_mooncake_ep():
-        from .prepare_finalize.mooncake_ep import (
-            MOONCAKE_EP_QUANT_BLOCK_SHAPE,
-            MooncakeEPPrepareAndFinalize,
-        )
-    if has_nixl_ep():
-        from .prepare_finalize.nixl_ep import (
-            NIXL_EP_QUANT_BLOCK_SHAPE,
-            NixlEPPrepareAndFinalize,
-        )
-    if has_moonep():
-        from .prepare_finalize.moonep import (
-            MOONEP_DEFAULT_NUM_PREFETCH_SLOTS,
-            MOONEP_DEFAULT_NUM_SMS,
-            MOONEP_DEFAULT_TOKEN_PADDING,
-            MoonEPPrepareAndFinalize,
-        )
-
 
 def get_ep_all2all_manager(
     ep_group: GroupCoordinator | None = None,
@@ -173,22 +131,37 @@ def maybe_roundup_layer_hidden_size(
 
     """
     if moe_parallel_config.use_deepep_ht_kernels:
+        from .prepare_finalize.deepep_ht import DeepEPHTPrepareAndFinalize
+
         hidden_size = DeepEPHTPrepareAndFinalize.maybe_roundup_layer_hidden_size(
             hidden_size, act_dtype
         )
 
     if moe_parallel_config.use_deepep_ll_kernels:
+        from .prepare_finalize.deepep_ll import DeepEPLLPrepareAndFinalize
+
         hidden_size = DeepEPLLPrepareAndFinalize.maybe_roundup_layer_hidden_size(
             hidden_size
         )
 
     if moe_parallel_config.use_deepep_v2_kernels:
+        from .prepare_finalize.deepep_v2 import DeepEPV2PrepareAndFinalize
+
         hidden_size = DeepEPV2PrepareAndFinalize.maybe_roundup_layer_hidden_size(
             hidden_size, act_dtype
         )
 
     if moe_parallel_config.use_nixl_ep_kernels:
+        from .prepare_finalize.nixl_ep import NixlEPPrepareAndFinalize
+
         hidden_size = NixlEPPrepareAndFinalize.maybe_roundup_layer_hidden_size(
+            hidden_size
+        )
+
+    if moe_parallel_config.use_fi_rdma_kernels:
+        from .prepare_finalize.flashinfer_rdma import FlashInferRdmaPrepareAndFinalize
+
+        hidden_size = FlashInferRdmaPrepareAndFinalize.maybe_roundup_layer_hidden_size(
             hidden_size
         )
 
@@ -244,6 +217,8 @@ def maybe_make_prepare_finalize(
     prepare_finalize: FusedMoEPrepareAndFinalize | None = None
 
     if moe.use_deepep_ht_kernels:
+        from .prepare_finalize.deepep_ht import DeepEPHTPrepareAndFinalize
+
         assert moe.dp_size == all2all_manager.dp_world_size
 
         all_to_all_args: dict[str, Any] = dict()
@@ -256,6 +231,11 @@ def maybe_make_prepare_finalize(
         )
 
     elif moe.use_deepep_ll_kernels:
+        from .prepare_finalize.deepep_ll import (
+            DEEPEP_QUANT_BLOCK_SHAPE,
+            DeepEPLLPrepareAndFinalize,
+        )
+
         assert quant_config is not None
         global_to_physical = physical_to_global = local_expert_global_ids = None
         if routing_tables is not None:
@@ -290,6 +270,11 @@ def maybe_make_prepare_finalize(
             local_expert_global_ids=local_expert_global_ids,
         )
     elif moe.use_deepep_v2_kernels:
+        from .prepare_finalize.deepep_v2 import (
+            FP8_WIRE_GROUP,
+            DeepEPV2PrepareAndFinalize,
+        )
+
         assert moe.dp_size == all2all_manager.dp_world_size
 
         use_fp8_dispatch = (
@@ -297,8 +282,20 @@ def maybe_make_prepare_finalize(
             and quant_config.quant_dtype == current_platform.fp8_dtype()
             and quant_config.is_block_quantized
         )
+        fp8_wire = (
+            envs.VLLM_DEEPEP_V2_DISPATCH_DTYPE == "fp8"
+            and (input_dtype or moe.in_dtype) == torch.bfloat16
+            and moe.hidden_dim % FP8_WIRE_GROUP == 0
+            and quant_config is not None
+            and not quant_config.is_quantized
+        )
+        use_fp8_dispatch = use_fp8_dispatch or fp8_wire
+        # With sequence parallelism, each EP rank dispatches at most a
+        # ceil(max_num_tokens / sp_size) shard of its DP rank's batch.
+        sp_size = moe.moe_parallel_config.sp_size
+        max_tokens_per_rank = cdiv(moe.max_num_tokens, sp_size)
         all_to_all_args = dict(
-            num_max_tokens_per_rank=moe.max_num_tokens,
+            num_max_tokens_per_rank=max_tokens_per_rank,
             hidden=moe.hidden_dim,
             num_topk=moe.experts_per_token,
             num_experts=moe.num_experts,
@@ -313,10 +310,18 @@ def maybe_make_prepare_finalize(
             num_experts=moe.num_experts,
             num_topk=moe.experts_per_token,
             use_fp8_dispatch=use_fp8_dispatch,
-            sp_size=moe.moe_parallel_config.sp_size,
+            sp_size=sp_size,
+            fp8_wire=fp8_wire,
         )
 
     elif moe.use_moonep_kernels:
+        from .prepare_finalize.moonep import (
+            MOONEP_DEFAULT_NUM_PREFETCH_SLOTS,
+            MOONEP_DEFAULT_NUM_SMS,
+            MOONEP_DEFAULT_TOKEN_PADDING,
+            MoonEPPrepareAndFinalize,
+        )
+
         all_to_all_args = dict(
             max_num_tokens_per_dp_rank=moe.max_num_tokens,
             token_hidden_size=moe.hidden_dim,
@@ -339,6 +344,8 @@ def maybe_make_prepare_finalize(
         )
 
     elif moe.use_mori_epv2_kernels:
+        from .prepare_finalize.mori_epv2 import MoriEPv2PrepareAndFinalize
+
         num_local_experts = moe.num_experts // all2all_manager.world_size
         # MORI EPv2 routes expert e to rank e // num_local_experts, so every rank
         # must hold the same number of experts.
@@ -363,6 +370,8 @@ def maybe_make_prepare_finalize(
         )
 
     elif moe.use_mori_epv1_kernels:
+        from .prepare_finalize.mori import MoriPrepareAndFinalize
+
         assert quant_config is not None
 
         # MXFP4 activations are dispatched as packed FP4 with their e8m0
@@ -422,6 +431,10 @@ def maybe_make_prepare_finalize(
         )
 
     elif moe.use_fi_nvl_two_sided_kernels:
+        from .prepare_finalize.flashinfer_nvlink_two_sided import (
+            FlashInferNVLinkTwoSidedPrepareAndFinalize,
+        )
+
         assert quant_config is not None
         prepare_finalize = FlashInferNVLinkTwoSidedPrepareAndFinalize(
             max_num_tokens=(
@@ -434,6 +447,10 @@ def maybe_make_prepare_finalize(
         )
 
     elif moe.use_fi_nvl_one_sided_kernels:
+        from .prepare_finalize.flashinfer_nvlink_one_sided import (
+            FlashInferNVLinkOneSidedPrepareAndFinalize,
+        )
+
         assert quant_config is not None
         max_num_tokens = (
             get_current_vllm_config().scheduler_config.max_num_batched_tokens
@@ -449,6 +466,49 @@ def maybe_make_prepare_finalize(
             num_dispatchers=all2all_manager.world_size,
             dispatch_format=dispatch_layout.dispatch_format,
             extra_payload_bytes_per_token=dispatch_layout.extra_payload_bytes_per_token,
+        )
+
+    elif moe.use_fi_rdma_kernels:
+        from .prepare_finalize.flashinfer_rdma import FlashInferRdmaPrepareAndFinalize
+
+        global_to_physical = physical_to_global = local_expert_global_ids = None
+        if routing_tables is not None:
+            (
+                global_to_physical,
+                physical_to_global,
+                local_expert_global_ids,
+            ) = routing_tables
+
+        sp_size = moe.moe_parallel_config.sp_size
+        raw_capacity = cdiv(moe.max_num_tokens, sp_size)
+        capacity = FlashInferRdmaPrepareAndFinalize.align_capacity(
+            raw_capacity, all2all_manager.world_size
+        )
+        base_args = dict(
+            num_max_dispatch_tokens_per_rank=capacity,
+            hidden=moe.hidden_dim,
+            num_experts=moe.num_experts,
+            dispatch_dtype=FlashInferRdmaPrepareAndFinalize.resolve_dispatch_dtype(
+                envs.VLLM_FLASHINFER_RDMA_DISPATCH_DTYPE, quant_config
+            ),
+        )
+        use_ubatching = get_current_vllm_config().parallel_config.use_ubatching
+        if use_ubatching:
+            buffers: Any = (
+                all2all_manager.get_handle({**base_args, "slot_id": 0}),
+                all2all_manager.get_handle({**base_args, "slot_id": 1}),
+            )
+        else:
+            buffers = all2all_manager.get_handle({**base_args, "slot_id": 0})
+
+        prepare_finalize = FlashInferRdmaPrepareAndFinalize(
+            buffers=buffers,
+            max_tokens_per_rank=capacity,
+            num_dispatchers=all2all_manager.world_size,
+            nvfp4_global_scale=envs.VLLM_FLASHINFER_RDMA_NVFP4_GLOBAL_SCALE,
+            global_to_physical=global_to_physical,
+            physical_to_global=physical_to_global,
+            local_expert_global_ids=local_expert_global_ids,
         )
 
     elif moe.use_alltoall_batched_kernels and allow_new_interface:
@@ -476,6 +536,11 @@ def maybe_make_prepare_finalize(
         )
 
     elif moe.use_mooncake_ep_kernels:
+        from .prepare_finalize.mooncake_ep import (
+            MOONCAKE_EP_QUANT_BLOCK_SHAPE,
+            MooncakeEPPrepareAndFinalize,
+        )
+
         assert quant_config is not None
         global_to_physical = physical_to_global = local_expert_global_ids = None
         if routing_tables is not None:
@@ -508,6 +573,11 @@ def maybe_make_prepare_finalize(
         )
 
     elif moe.use_nixl_ep_kernels:
+        from .prepare_finalize.nixl_ep import (
+            NIXL_EP_QUANT_BLOCK_SHAPE,
+            NixlEPPrepareAndFinalize,
+        )
+
         assert quant_config is not None
         global_to_physical = physical_to_global = local_expert_global_ids = None
         if routing_tables is not None:

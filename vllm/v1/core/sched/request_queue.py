@@ -2,11 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import heapq
+import time
 from abc import ABC, abstractmethod
 from collections import deque
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from enum import Enum
 
+from vllm.v1.core.sched.residual_sjf import residual_sjf_key
 from vllm.v1.metrics.iteration_workload import QueuedWorkloadTally
 from vllm.v1.request import Request
 
@@ -16,6 +18,7 @@ class SchedulingPolicy(Enum):
 
     FCFS = "fcfs"
     PRIORITY = "priority"
+    RESIDUAL_SJF = "residual_sjf"
 
 
 class RequestQueue(ABC):
@@ -198,6 +201,104 @@ class PriorityRequestQueue(RequestQueue):
             yield heapq.heappop(heap_copy)
 
 
+class ResidualSJFRequestQueue(RequestQueue):
+    """A dynamic queue ordered by local prefill work and bounded aging."""
+
+    def __init__(
+        self,
+        residual_cost_fn: Callable[[Request], int],
+        max_wait_ms: int,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self._requests: list[Request] = []
+        self._residual_cost_fn = residual_cost_fn
+        self._max_wait_seconds = max_wait_ms / 1000
+        self._clock = clock
+        self._selected_request: Request | None = None
+
+    def _selection_key(
+        self, request: Request, now: float
+    ) -> tuple[int, int, float, str]:
+        return residual_sjf_key(
+            request, self._residual_cost_fn, now, self._max_wait_seconds
+        )
+
+    def get_best_request(
+        self, now: float | None = None
+    ) -> tuple[Request, tuple[int, int, float, str]]:
+        """Return the best current request without changing queue state."""
+        if not self._requests:
+            raise IndexError("peek from an empty queue")
+        now = self._clock() if now is None else now
+        return min(
+            (
+                (request, self._selection_key(request, now))
+                for request in self._requests
+            ),
+            key=lambda item: item[1],
+        )
+
+    def _clear_selection(self) -> None:
+        self._selected_request = None
+
+    def add_request(self, request: Request) -> None:
+        self._clear_selection()
+        self._requests.append(request)
+
+    def pop_request(self) -> Request:
+        if not self._requests:
+            raise IndexError("pop from an empty queue")
+        request = self._selected_request
+        if request is None:
+            request, _ = self.get_best_request()
+        self._requests.remove(request)
+        self._clear_selection()
+        return request
+
+    def peek_request(self) -> Request:
+        # Re-rank on every peek, since aging and cache hits change between
+        # steps; the next pop returns the request peeked last.
+        self._selected_request, _ = self.get_best_request()
+        return self._selected_request
+
+    def prepend_request(self, request: Request) -> None:
+        self._clear_selection()
+        self._requests.insert(0, request)
+
+    def prepend_requests(self, requests: Iterable[Request]) -> None:
+        self._clear_selection()
+        for request in requests:
+            self._requests.insert(0, request)
+
+    def remove_request(self, request: Request) -> None:
+        self._requests.remove(request)
+        if self._selected_request is request:
+            self._clear_selection()
+
+    def remove_requests(self, requests: Iterable[Request]) -> None:
+        requests_to_remove = requests if isinstance(requests, set) else set(requests)
+        self._requests = [
+            request for request in self._requests if request not in requests_to_remove
+        ]
+        if self._selected_request in requests_to_remove:
+            self._clear_selection()
+
+    def __bool__(self) -> bool:
+        return bool(self._requests)
+
+    def __len__(self) -> int:
+        return len(self._requests)
+
+    def __iter__(self) -> Iterator[Request]:
+        now = self._clock()
+        return iter(
+            sorted(
+                self._requests,
+                key=lambda request: self._selection_key(request, now),
+            )
+        )
+
+
 class TalliedRequestQueue(RequestQueue):
     """A queue that reports the requests entering and leaving it to a tally."""
 
@@ -248,7 +349,11 @@ class TalliedRequestQueue(RequestQueue):
 
 
 def create_request_queue(
-    policy: SchedulingPolicy, tally: QueuedWorkloadTally | None = None
+    policy: SchedulingPolicy,
+    tally: QueuedWorkloadTally | None = None,
+    *,
+    residual_cost_fn: Callable[[Request], int] | None = None,
+    residual_sjf_max_wait_ms: int = 10_000,
 ) -> RequestQueue:
     """Create request queue based on scheduling policy.
 
@@ -259,6 +364,13 @@ def create_request_queue(
         queue = PriorityRequestQueue()
     elif policy == SchedulingPolicy.FCFS:
         queue = FCFSRequestQueue()
+    elif policy == SchedulingPolicy.RESIDUAL_SJF:
+        if residual_cost_fn is None:
+            raise ValueError("residual_sjf requires residual_cost_fn.")
+        queue = ResidualSJFRequestQueue(
+            residual_cost_fn=residual_cost_fn,
+            max_wait_ms=residual_sjf_max_wait_ms,
+        )
     else:
         raise ValueError(f"Unknown scheduling policy: {policy}")
     return queue if tally is None else TalliedRequestQueue(queue, tally)

@@ -67,6 +67,7 @@ All2AllBackend = Literal[
     "flashinfer_all2allv",  # temporary alias for flashinfer_nvlink_two_sided
     "flashinfer_nvlink_two_sided",
     "flashinfer_nvlink_one_sided",
+    "flashinfer_rdma",
     "passthrough",
     "auto",
 ]
@@ -164,6 +165,23 @@ def _resolve_all2all_backend(config: "ParallelConfig") -> All2AllBackend:
                 "back to the 'allgather_reducescatter' all2all backend."
             )
             return "allgather_reducescatter"
+
+    if requested == "flashinfer_rdma":
+        if not config.enable_expert_parallel:
+            logger.debug(
+                "Expert parallel is disabled; using the "
+                "'allgather_reducescatter' all2all backend instead of "
+                "'flashinfer_rdma'."
+            )
+            return "allgather_reducescatter"
+        from vllm.utils.flashinfer import has_flashinfer_rdma_moe_alltoall
+
+        if not has_flashinfer_rdma_moe_alltoall():
+            raise ValueError(
+                "The 'flashinfer_rdma' all2all backend requires "
+                "flashinfer.comm.RdmaMoeAlltoAll (SM120 pure-RDMA MoE "
+                "AlltoAll with NCCL >= 2.30.7 GDAKI)."
+            )
 
     return requested
 
@@ -356,6 +374,8 @@ class ParallelConfig:
     - "mooncake_ep": Use Mooncake EP low-latency kernels with elastic buffers
     - "flashinfer_nvlink_one_sided": Use flashinfer high-throughput a2a kernels
     - "flashinfer_nvlink_two_sided": Use flashinfer two-sided kernels for mnnvl
+    - "flashinfer_rdma": Use flashinfer SM120 pure-RDMA GIN/GDAKI MoE all2all
+      kernels in batched activation format
     - "passthrough": No all2all at all: the MoE backend dispatches and combines
       itself (e.g. the FlashInfer MoE-EP megakernels). Bound automatically for
       such MoE backends; not selectable from the CLI."""
@@ -410,8 +430,8 @@ class ParallelConfig:
     """What one microbatch overlaps with the other's compute:
     `dispatch-combine-overlap` its expert all-to-all, `all-reduce-overlap` its
     TP all-reduces. `all-reduce-overlap` needs tensor parallelism on one DP rank
-    without expert parallelism and is the default there; everywhere else the
-    default is `dispatch-combine-overlap`."""
+    (with or without expert parallelism) and is the default there; everywhere
+    else the default is `dispatch-combine-overlap`."""
 
     disable_nccl_for_dp_synchronization: bool | None = None
     """Forces the dp synchronization logic in vllm/v1/worker/dp_utils.py 
@@ -988,6 +1008,7 @@ class ParallelConfig:
                 "deepep_low_latency",
                 "deepep_v2",
                 "flashinfer_nvlink_one_sided",
+                "flashinfer_rdma",
                 "passthrough",
                 "mori_high_throughput",
                 "mori_low_latency",
@@ -997,7 +1018,7 @@ class ParallelConfig:
             )
             and self.enable_expert_parallel
             and self.tensor_parallel_size > 1
-            and self.data_parallel_size > 1
+            and (self.data_parallel_size > 1 or envs.VLLM_SP_MOE_WITHOUT_DP)
         )
 
     @property
@@ -1015,6 +1036,7 @@ class ParallelConfig:
             self.all2all_backend
             in (
                 "deepep_low_latency",
+                "flashinfer_rdma",
                 "nixl_ep",
                 "mooncake_ep",
                 "alltoall_batched",
@@ -1393,11 +1415,9 @@ class ParallelConfig:
                 f"be at least the number of microbatches ({self.num_ubatches})."
             )
 
-        pure_tp = (
-            self.tensor_parallel_size > 1
-            and self.data_parallel_size == 1
-            and not self.enable_expert_parallel
-        )
+        # One DP rank runs no expert all-to-all, with or without expert
+        # parallelism: its MoE layers end in the tensor-parallel all-reduce.
+        pure_tp = self.tensor_parallel_size > 1 and self.data_parallel_size == 1
         if self.dbo_schedule is None:
             self.dbo_schedule = (
                 "all-reduce-overlap" if pure_tp else "dispatch-combine-overlap"
@@ -1405,7 +1425,7 @@ class ParallelConfig:
         elif self.dbo_schedule == "all-reduce-overlap" and not pure_tp:
             raise ValueError(
                 "dbo_schedule=all-reduce-overlap needs tensor parallelism on one "
-                "DP rank without expert parallelism."
+                "DP rank."
             )
 
         return self

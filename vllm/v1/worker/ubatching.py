@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import threading
+from contextlib import contextmanager
 
 import torch
 
@@ -38,7 +39,7 @@ class UBatchContext:
         self.id = id
         self.comm_stream = comm_stream
         self.compute_stream = compute_stream
-        self.forward_context = forward_context
+        self.forward_context: ForwardContext | None = forward_context
         self.ready_barrier = ready_barrier
         self.cpu_wait_event = cpu_wait_event
         self.cpu_signal_event = cpu_signal_event
@@ -48,6 +49,11 @@ class UBatchContext:
         self.schedule = schedule
         self.token_offset = token_offset
         self.recv_hook = None
+        # `dbo_handoff_slot` state: None outside a slot, else whether the
+        # slot's hand-off was taken.
+        self.handoff_taken: bool | None = None
+        # Times this microbatch has yielded to its peer (`dbo_yield_count`).
+        self.num_yields = 0
 
     def __enter__(self):
         global _CURRENT_CONTEXTS, _THREAD_ID_TO_CONTEXT
@@ -96,9 +102,13 @@ class UBatchContext:
         # It is critical for correctness that only one thread is running
         # at a time. These asserts just make sure that this is the only
         # thread running before waking the other one up and going to sleep
-        assert forward_context._forward_context == self.forward_context
         assert current_stream() == self.current_stream
         assert not self.cpu_wait_event.is_set()
+        # Resume under the context this microbatch has installed: part of its
+        # forward may run under one of its own (a sub-batch's, see
+        # override_forward_context).
+        self.forward_context = forward_context._forward_context
+        self.num_yields += 1
 
         self.cpu_signal_event.set()
         self.cpu_wait_event.wait()
@@ -176,6 +186,16 @@ def dbo_current_ubatch_token_offset() -> int:
     return ctx.token_offset
 
 
+def dbo_token_rows(tensor: torch.Tensor) -> torch.Tensor:
+    """The calling microbatch's rows of a step-sized buffer indexed by token.
+
+    A buffer one layer writes and later layers read outlives the all-reduces
+    where microbatches hand off, so each microbatch keeps its rows at its
+    tokens' offset in the step's batch. The whole buffer without DBO.
+    """
+    return tensor[dbo_current_ubatch_token_offset() :]
+
+
 def _register_ubatch_function(func):
     def wrapper(*args, **kwargs):
         if len(_THREAD_ID_TO_CONTEXT) > 0:
@@ -200,6 +220,100 @@ dbo_switch_to_comm_sync = _register_ubatch_function(UBatchContext.switch_to_comm
 dbo_switch_to_compute_sync = _register_ubatch_function(
     UBatchContext.switch_to_compute_sync
 )
+
+
+def dbo_yield_count() -> int:
+    """Times the calling microbatch has yielded to its peer; 0 without DBO.
+
+    Data a microbatch writes to a buffer both microbatches share (the
+    workspace under all-reduce-overlap) stays valid only until its next
+    yield: the peer may overwrite it meanwhile.
+    """
+    if len(_THREAD_ID_TO_CONTEXT) == 0:
+        return 0
+    return _current_ubatch_context().num_yields
+
+
+def _current_ubatch_context() -> UBatchContext:
+    return _CURRENT_CONTEXTS[_THREAD_ID_TO_CONTEXT[threading.get_ident()]]
+
+
+def dbo_wait_comm_stream() -> None:
+    """Make the calling microbatch's compute stream wait for every collective
+    queued on the comm stream so far, its peer's included; no-op without DBO.
+    Collectives captured in a CUDA graph then never run beside a peer's."""
+    if len(_THREAD_ID_TO_CONTEXT) == 0:
+        return
+    ctx = _current_ubatch_context()
+    ctx.compute_stream.wait_stream(ctx.comm_stream)
+
+
+def dbo_comm_handoff(collective, *args, schedule: str = "all-reduce-overlap", **kwargs):
+    """Run `collective` on the DBO comm stream while the other microbatch computes.
+
+    The comm stream first waits on the compute stream, so the collective sees
+    every earlier write of its inputs and runs after every earlier read of the
+    blocks its output reuses; the compute stream waits for it before this
+    microbatch resumes. Inputs must stay referenced until this returns. Runs
+    inline outside `schedule` and during graph capture. Inside a
+    `dbo_handoff_slot` whose hand-off was taken, it runs on the comm stream
+    without yielding.
+    """
+    if torch.cuda.is_current_stream_capturing() or not dbo_enabled(schedule):
+        return collective(*args, **kwargs)
+    ctx = _current_ubatch_context()
+    ctx.switch_to_comm_sync(schedule)
+    output = collective(*args, **kwargs)
+    _resume_compute(ctx, schedule)
+    return output
+
+
+def _resume_compute(ctx: UBatchContext, schedule: str) -> None:
+    """End a hand-off begun on the comm stream: yield to the peer, or just
+    wait for the comm stream inside a `dbo_handoff_slot` whose hand-off was
+    taken."""
+    if ctx.handoff_taken:
+        ctx.switch_to_compute_sync()
+        return
+    ctx.yield_and_switch_from_comm_to_compute(schedule)
+    if ctx.handoff_taken is False:
+        ctx.handoff_taken = True
+
+
+dbo_resume_compute = _register_ubatch_function(_resume_compute)
+
+
+@contextmanager
+def dbo_handoff_slot(enabled: bool = True, schedule: str = "all-reduce-overlap"):
+    """Make each microbatch take exactly one `dbo_comm_handoff` inside the block.
+
+    Microbatches yield to each other in lockstep, so they must take the same
+    hand-offs; a microbatch with one more ends waiting for a peer that has
+    finished. Code whose collectives depend on the microbatch's data (planned
+    chunks, optional paths) runs inside a slot: its first collective is handed
+    off, later ones stay on the comm stream without yielding, and a microbatch
+    that ran none takes an empty hand-off when the block ends.
+    """
+    if (
+        not enabled
+        or torch.cuda.is_current_stream_capturing()
+        or not dbo_enabled(schedule)
+    ):
+        yield
+        return
+    ctx = _current_ubatch_context()
+    assert ctx.handoff_taken is None, "DBO hand-off slots do not nest"
+    ctx.handoff_taken = False
+    try:
+        yield
+    finally:
+        taken, ctx.handoff_taken = ctx.handoff_taken, None
+    if not taken:
+        dbo_comm_handoff(_no_collective, schedule=schedule)
+
+
+def _no_collective() -> None:
+    return None
 
 
 def dbo_register_recv_hook(recv_hook):
@@ -264,8 +378,6 @@ def make_ubatch_contexts(
 
 
 def dbo_comm_stream_priority() -> int:
-    """High on ROCm: at the default priority comm and compute can share one
-    hardware queue and serialize."""
-    from vllm.platforms import current_platform
-
-    return -1 if current_platform.is_rocm() else 0
+    """Above compute: comm kernels then take SMs as compute CTAs retire, and on
+    ROCm comm and compute stay off one serializing hardware queue."""
+    return -1

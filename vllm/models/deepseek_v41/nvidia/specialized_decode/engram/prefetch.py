@@ -75,8 +75,7 @@ class EngramPrefetch:
         """Start every layer's WKV chain once its lookup is done."""
         stream = self.stream
         for engram, (out, done) in self._buffers.items():
-            assert engram._prefetch_done is not None
-            stream.wait_event(engram._prefetch_done)
+            stream.wait_event(engram.prefetch_event())
             with torch.cuda.stream(stream):
                 heads = engram.staged_rows[:num_tokens]
                 if engram.embed_tokens.tp_size > 1:

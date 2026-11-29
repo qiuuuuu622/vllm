@@ -13,7 +13,7 @@ from pydantic import Field, SkipValidation, field_validator, model_validator
 from vllm.config import LoadConfig
 from vllm.config.cache import CacheDType
 from vllm.config.kernel import MoEBackend, validate_moe_backend
-from vllm.config.model import HfOverrides, ModelConfig
+from vllm.config.model import HfOverrides, ModelConfig, ModelDType
 from vllm.config.parallel import ParallelConfig
 from vllm.config.utils import (
     CompileFactors,
@@ -130,6 +130,7 @@ _METHOD_SPECIFIC_OPTIONS = (
     "index_share_for_mtp_iteration",
     "xpress_topc",
     "speculator_options",
+    "dtype",
 )
 
 # RoPE types for which get_rope uses max_position_embeddings only to size the
@@ -513,6 +514,14 @@ class SpeculativeConfig:
     """KV cache dtype for the draft model. When `None`, the draft inherits the
     target model's `--kv-cache-dtype`. Custom dtypes registered by platform
     backends are accepted."""
+    dtype: ModelDType | None = None
+    """Data type of the draft model's weights and activations. When `None`, the
+    draft runs in the target model's `--dtype`; `"auto"` uses the draft
+    checkpoint's own dtype. Useful when the draft must not be cast to the
+    target's dtype, e.g. a bfloat16-trained DFlash2 draft, whose activations
+    overflow in float16, next to a float16 target. Only supported by the DFlash
+    drafters. Unless `kv_cache_dtype` is set, the draft's KV cache follows this
+    dtype."""
     max_model_len: int | None = Field(default=None, ge=1)
     """The maximum model length of the draft model. Used when testing the
     ability to skip speculation for some sequences."""
@@ -530,8 +539,8 @@ class SpeculativeConfig:
 
     # Advanced control
     draft_lm_head_quantization: Literal["fp8", "nvfp4"] | None = None
-    """Quantize the drafter's copy of a target lm_head it shares (EAGLE, MTP
-    and DeepSeek-V4/V4.1 DSpark), or, with "fp8", the Muse Spark DSpark
+    """Quantize the drafter's copy of a target lm_head it shares (EAGLE, MTP,
+    DFlash and DeepSeek-V4/V4.1 DSpark), or, with "fp8", the Muse Spark DSpark
     drafter's own lm_head and Markov head on ROCm. "fp8" uses per-row weight
     and per-token activation scales on the platform's FP8 linear kernel; "nvfp4" is
     weight-only on the platform's W4A16 kernel. The target verifies with its
@@ -568,6 +577,13 @@ class SpeculativeConfig:
     Each entry is `(range_start, range_end, num_speculative_tokens)` with an
     inclusive batch-size range.
     """
+
+    narrow_dflash_draft_block: bool = False
+    """With a dynamic schedule, run the DFlash/DFlash2 draft pass on 1 + K
+    query positions per request, where K is the step's scheduled number of
+    speculative tokens, instead of 1 + num_speculative_tokens. Off by default:
+    the mask positions of a block attend to each other, so a shorter block can
+    change the drafts."""
 
     # params generated in the post-init stage
     draft_model_config: SkipValidation[ModelConfig] = None  # type: ignore
@@ -630,13 +646,14 @@ class SpeculativeConfig:
     confidence. Currently only supported for method="dspark"."""
 
     prefill_context_kv_only: bool = False
-    """Set on a P/D prefill instance (Model Runner V2, DFlash-based speculators)
-    to only store the drafter's context K/V, which the decode instance reads:
-    no drafts, no lookahead KV slots, and, for draft models that support it,
-    the draft weights only drafting reads are freed. Requests that decode there
-    run without speculation. Keep the rest of the speculative config as on the
-    decode instance; adaptive verification and dynamic speculative decoding are
-    turned off."""
+    """On a P/D prefill instance, prepare only the context needed by the
+    decode instance. DFlash-based speculators store their context K/V and
+    can release weights used only for drafting. Speculators that read all
+    prompt K/V from the target (e.g. Gemma 4 assistants) need only the
+    drafter's config: the worker runs the target alone. Both modes use Model
+    Runner V2, reserve no draft lookahead slots and run local decoding without
+    speculation. Keep the remaining speculative config the same on both
+    instances."""
 
     @staticmethod
     def _acceptance_length_to_rates(length: float, n: int) -> list[float]:
@@ -1535,7 +1552,10 @@ class SpeculativeConfig:
         config_cls.apply_options(self)
 
         if self.prefill_context_kv_only:
-            if not config_cls.projects_context_kv:
+            if not (
+                config_cls.projects_context_kv
+                or config_cls.uses_only_target_kv_for_context
+            ):
                 raise ValueError(
                     "prefill_context_kv_only is not supported with speculative "
                     f"method {self.custom_method or self.method!r}."
@@ -2056,6 +2076,9 @@ class SpeculativeConfig:
                 "masked_token_ids is not supported with "
                 f"rejection_sample_method={self.rejection_sample_method!r}."
             )
+
+        if self.narrow_dflash_draft_block and self.method != "dflash":
+            raise ValueError("narrow_dflash_draft_block requires method='dflash'.")
 
         self.verify_equal_vocab_size_if_draft_model()
         return self

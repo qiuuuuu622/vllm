@@ -23,7 +23,6 @@ from vllm.distributed.utils import (
 )
 from vllm.logger import init_logger
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine import (
     FT_STATUS_CALL_ID,
     EngineCoreOutputs,
@@ -40,6 +39,7 @@ from vllm.v1.request import RequestStatus
 from vllm.v1.serial_utils import UtilityResult, run_method
 
 if TYPE_CHECKING:
+    from vllm.v1.core.sched.scheduler import Scheduler
     from vllm.v1.engine.core import DPEngineCoreProc, EngineCoreProc
 
 logger = init_logger(__name__)
@@ -147,7 +147,7 @@ class EngineCoreSentinel:
         )
 
         engine = self.engine
-        scheduler = cast(Scheduler, engine.scheduler)
+        scheduler = cast("Scheduler", engine.scheduler)
         ft_config = self.parallel_config.fault_tolerance_config
         # Evict the KV blocks that the failed step may have partially written.
         self._clear_contaminated_blocks()
@@ -200,7 +200,7 @@ class EngineCoreSentinel:
         engine = self.engine
         if engine.batch_queue is None:
             return
-        scheduler = cast(Scheduler, engine.scheduler)
+        scheduler = cast("Scheduler", engine.scheduler)
 
         while engine.batch_queue:
             future, _, _ = engine.batch_queue.pop()
@@ -230,7 +230,7 @@ class EngineCoreSentinel:
 
     def _clear_contaminated_blocks(self) -> None:
         """Evict KV blocks possibly contaminated by the failed step."""
-        scheduler = cast(Scheduler, self.engine.scheduler)
+        scheduler = cast("Scheduler", self.engine.scheduler)
         kv_cache_manager = scheduler.kv_cache_manager
         dirty_block_ids: set[int] = set()
 

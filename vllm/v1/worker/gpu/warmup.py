@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import gc
+import time
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from typing import Any
@@ -488,6 +489,7 @@ def run_kv_cache_sizing_warmup(
     """
     if model_runner.is_encoder_decoder:
         return
+    mixed_start = time.perf_counter()
     # Profiling skipped attention; measure it on the largest possible step,
     # split across requests when max_model_len < max_num_batched_tokens.
     max_logprobs = model_runner.model_config.max_logprobs
@@ -522,6 +524,8 @@ def run_kv_cache_sizing_warmup(
         prefill_only_fallback=True,
         mixed_step_context=_measure_sizing_step(model_runner),
     )
+    mixed_s = time.perf_counter() - mixed_start
+    context_start = time.perf_counter()
     if model_runner.model_config.use_mla:
         from vllm.model_executor.layers.attention.mla_attention import (
             MLACommonMetadataBuilder,
@@ -538,6 +542,11 @@ def run_kv_cache_sizing_warmup(
             run_context_prefill_warmup(
                 model_runner, worker_execute_model, worker_sample_tokens, workspace_size
             )
+    logger.info(
+        "KV cache sizing warmup: mixed %.2f s, context %.2f s",
+        mixed_s,
+        time.perf_counter() - context_start,
+    )
 
 
 @torch.inference_mode()
@@ -552,14 +561,22 @@ def warmup_kernels(
     coordination.
     """
     with _fixed_draft_counts(model_runner):
+        sampling_start = time.perf_counter()
         _warmup_kernels(model_runner, worker_execute_model, worker_sample_tokens)
+        sampling_s = time.perf_counter() - sampling_start
+        greedy_s = 0.0
         # All PP ranks must run the same forwards to match sends and receives.
         if model_runner.speculative_config is not None:
             # Greedy batches skip logits processing, so rejection kernels
             # also see model-dtype logits instead of FP32.
+            greedy_start = time.perf_counter()
             _warmup_kernels(
                 model_runner, worker_execute_model, worker_sample_tokens, greedy=True
             )
+            greedy_s = time.perf_counter() - greedy_start
+    logger.info(
+        "Scheduled warmup: sampling %.2f s, greedy %.2f s", sampling_s, greedy_s
+    )
     adaptive_verification = model_runner.adaptive_verification
     if adaptive_verification is not None:
         adaptive_verification.warmup_budget_kernel()

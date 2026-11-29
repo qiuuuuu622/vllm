@@ -59,7 +59,7 @@ def test_bf16x2_decoders():
     import cutlass.cute as cute
     from cutlass import Int32, Int64
 
-    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import codecs
+    from vllm.cute_utils import codecs
 
     @cute.kernel
     def kernel(words: Int64, codes: Int64, out: Int64):

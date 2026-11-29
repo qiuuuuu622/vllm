@@ -165,6 +165,8 @@ class EngineCore:
 
         # Setup Model.
         self.model_executor = executor_class(vllm_config)
+        kv_config = vllm_config.kv_transfer_config
+        self._enable_early_recv = bool(kv_config and kv_config.enable_early_recv)
         self._pooler_config_logged = False
         if executor_fail_callback is not None:
             self.model_executor.register_failure_callback(executor_fail_callback)
@@ -212,7 +214,7 @@ class EngineCore:
             hash_block_size=hash_block_size,
         )
         self._initialize_effective_attention_block_size()
-        self.use_spec_decode = vllm_config.speculative_config is not None
+        self.use_spec_decode = vllm_config.runner_speculative_config is not None
         self.check_for_draft_tokens = (
             self.use_spec_decode or vllm_config.model_config.is_diffusion
         )
@@ -707,6 +709,11 @@ class EngineCore:
         interval = self.prefill_schedule_interval
         return interval > 1 and self.num_executed_steps % interval != 0
 
+    def _poll_early_finished_recving(self) -> None:
+        # Requests whose KV loads finished since the last step can run in this one.
+        if finished_recving := self.model_executor.take_early_finished_recving():
+            self.scheduler.add_finished_recving(finished_recving)
+
     def step(self) -> tuple[dict[int, EngineCoreOutputs], bool]:
         """Schedule, execute, and make output.
 
@@ -717,6 +724,8 @@ class EngineCore:
         # or finished and not yet removed from the batch.
         if not self.scheduler.has_requests():
             return {}, False
+        if self._enable_early_recv:
+            self._poll_early_finished_recving()
         scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
         if scheduler_output.total_num_scheduled_tokens > 0:
             self.num_executed_steps += 1
@@ -796,6 +805,8 @@ class EngineCore:
         model_executed = False
         # Workers need a deferred step's sample_tokens() before the next step.
         if self.deferred_step is None and self.scheduler.should_schedule():
+            if self._enable_early_recv:
+                self._poll_early_finished_recving()
             scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
             with self.log_error_detail(scheduler_output):
                 exec_future = self.model_executor.execute_model(

@@ -2801,6 +2801,44 @@ def test_prefill_hybrid_model():
     )
 
 
+def test_hybrid_free_evicts_tails_of_all_groups_first():
+    """Eviction after a free shortens the prefix every group caches together
+    instead of emptying one group's copy of it."""
+    block_size = 16
+    attention = AttentionSpec(
+        block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+    )
+    manager = make_kv_cache_manager(
+        KVCacheConfig(
+            num_blocks=11,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                new_kv_cache_group(["layer0"], attention),
+                new_kv_cache_group(["layer1"], attention),
+            ],
+        ),
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=block_size,
+    )
+    prompt = list(range(4 * block_size + 1))
+    req0 = make_request("0", prompt, block_size, sha256)
+    computed_blocks, _, _ = manager.get_computed_blocks(req0)
+    assert manager.allocate_slots(req0, len(prompt), 0, computed_blocks) is not None
+    manager.free(req0)
+
+    # Two blocks per group take the two partial tails, then one full tail block
+    # of each group.
+    other = make_request("1", [10_000] * (2 * block_size), block_size, sha256)
+    computed_blocks, _, _ = manager.get_computed_blocks(other)
+    assert manager.allocate_slots(other, 2 * block_size, 0, computed_blocks)
+
+    _, num_computed_tokens, _ = manager.get_computed_blocks(
+        make_request("2", prompt, block_size, sha256)
+    )
+    assert num_computed_tokens == 3 * block_size
+
+
 def test_prefill_hybrid_model_hash_lookahead():
     """All groups reuse only boundaries whose finalized lookahead matches."""
     block_size = 16

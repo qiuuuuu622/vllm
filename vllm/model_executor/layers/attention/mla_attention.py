@@ -312,6 +312,7 @@ from vllm.v1.attention.ops.shardq import (
     ShardQMetadata,
     allocate_shardq_buffers,
     shard_q,
+    shardq_exchange_handoff,
     unshard_out,
 )
 from vllm.v1.attention.selector import get_attn_backend
@@ -329,6 +330,7 @@ from vllm.v1.kv_cache_interface import (
     get_kv_quant_mode,
     is_quantized_kv_cache,
 )
+from vllm.v1.worker.ubatching import dbo_handoff_slot
 
 if TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.index_group import (
@@ -442,6 +444,23 @@ def split_kv_b_proj(
     ), f"kv_b_proj weight {tuple(weight.shape)} vs {kv_lora_rank=} {num_heads=}"
     weight = weight.view(kv_lora_rank, num_heads, qk_nope_head_dim + v_head_dim)
     return weight.split([qk_nope_head_dim, v_head_dim], dim=-1)
+
+
+def _dcp_gather_handoff_slot(forward_impl):
+    """Under DBO a microbatch that attends without the DCP context gather (an
+    MHA prefill, a context past the gather workspace) still takes the gather's
+    hand-off."""
+
+    @functools.wraps(forward_impl)
+    def wrapper(self, *args, **kwargs):
+        with dbo_handoff_slot(
+            self.impl.dcp_world_size > 1
+            and not self.use_pcp
+            and hasattr(self.impl, "forward_mqa_dcp_gathered")
+        ):
+            return forward_impl(self, *args, **kwargs)
+
+    return wrapper
 
 
 class MLAAttention(nn.Module, AttentionLayerBase):
@@ -881,8 +900,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
     ) -> None:
         if self.sliding_window is None:
             return
-        if served == "nvfp4_ds_mla" or (
-            served == "fp8_ds_mla" and not self.supports_fp8_ds_mla_sliding_window
+        if served in DS_MLA_STATE_CONTENT_BYTES and not (
+            served == "fp8_ds_mla" and self.supports_fp8_ds_mla_sliding_window
         ):
             alias = "" if served == requested else f" (served as {served})"
             raise ValueError(
@@ -1079,6 +1098,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             )
             return output
 
+    @_dcp_gather_handoff_slot
     def forward_impl(
         self,
         q: torch.Tensor,
@@ -1160,11 +1180,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         k_c_normed = k_c_normed[:num_actual_toks, ...]
         k_pe = k_pe[:num_actual_toks, ...]
 
-        if fp8_attention and self.kv_cache_dtype not in (
-            # Opaque per-token byte formats stay as raw uint8
-            "fp8_ds_mla",
-            "nvfp4_ds_mla",
-        ):
+        if fp8_attention and self.kv_cache_dtype not in DS_MLA_STATE_CONTENT_BYTES:
             kv_cache = kv_cache.view(current_platform.fp8_dtype())
 
         assert (
@@ -1232,6 +1248,17 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 output_scale=mha_output_scale,
             )
 
+        shardq_exchanges = 0
+        # A pure-prefill DCP step attends the all-gathered context with this
+        # rank's heads: no query all-gather and no LSE combine.
+        dcp_gather = (
+            getattr(attn_metadata, "dcp_prefill_gather", None)
+            if self.impl.dcp_world_size > 1
+            and not self.use_pcp
+            and mqa_q_prepared is None
+            and q_dcp_replicated is None
+            else None
+        )
         if num_mqa_tokens > 0:
             has_mla_lora = hasattr(self.kv_b_proj, "apply_mla_absorbed_kv_b_lora")
             use_fused_v_up_proj = (
@@ -1254,11 +1281,14 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     qrep_decode=False,
                     fused_q_heads=self._fused_decode_query_heads(attn_metadata),
                     gather_query=gathered_context is None,
+                    gather_dcp_query=dcp_gather is None,
                 )
             mqa_metadata = attn_metadata
             mqa_kv_cache = kv_cache
             if shardq is not None:
-                decode_q, mqa_q = shard_q(mqa_q, shardq)
+                with shardq_exchange_handoff(mqa_q):
+                    decode_q, mqa_q = shard_q(mqa_q, shardq)
+                shardq_exchanges += 1
                 decode_out = None
                 if decode_q.shape[0] and gathered_context is not None:
                     # Decode tokens keep the DCP path.
@@ -1277,14 +1307,27 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             # call decode attn
             if not self.impl.is_sparse:
                 assert attn_metadata.decode is not None
-            attn_out, lse = self.impl.forward_mqa(  # type: ignore[attr-defined]
-                mqa_q, mqa_kv_cache, mqa_metadata, self
-            )
+            impl = cast(Any, self.impl)
+            if dcp_gather is not None:
+                attn_out = impl.forward_mqa_dcp_gathered(
+                    mqa_q, kv_cache, mqa_metadata, dcp_gather, self
+                )
+                lse = None
+            else:
+                attn_out, lse = impl.forward_mqa(
+                    mqa_q, mqa_kv_cache, mqa_metadata, self
+                )
             if shardq is not None:
-                attn_out = unshard_out(attn_out, shardq, decode_out)
+                with shardq_exchange_handoff(attn_out):
+                    attn_out = unshard_out(attn_out, shardq, decode_out)
+                shardq_exchanges += 1
 
             # correct dcp attn_out with lse.
-            if self.impl.dcp_world_size > 1 and gathered_context is None:
+            if (
+                self.impl.dcp_world_size > 1
+                and dcp_gather is None
+                and gathered_context is None
+            ):
                 assert lse is not None
                 assert self.dcp_manager is not None
                 decode_metadata = attn_metadata.decode
@@ -1333,8 +1376,15 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     attn_out = finalize_mla_pcp_decode(attn_out, self.num_heads)
 
             # v_up projection, unless the DCP merge already applied it
-            if not use_fused_v_up_proj:
+            if not use_fused_v_up_proj or dcp_gather is not None:
                 self._v_up_proj(attn_out, out=mqa_output_slice)
+
+        if self.use_shardq:
+            # Under DBO a microbatch that ran this layer without ShardQ still
+            # takes both exchange hand-offs.
+            for _ in range(2 - shardq_exchanges):
+                with shardq_exchange_handoff():
+                    pass
 
         if quant_key is not None:
             quant_idx = num_mqa_tokens if mha_use_quant_output else num_actual_toks
@@ -1458,8 +1508,10 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         qrep_decode: bool,
         fused_q_heads: int | None = None,
         gather_query: bool = True,
+        gather_dcp_query: bool = True,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        """Absorb the MQA query (and, with `gather_query`, DCP-gather it)."""
+        """Absorb the MQA query; with `gather_query`, concatenate it and, unless
+        `gather_dcp_query` is False, DCP-gather it."""
         fp8_attention = is_quantized_kv_cache(self.kv_cache_dtype)
         mqa_q_nope, mqa_q_pe = mqa_q.split(
             [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
@@ -1574,7 +1626,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 if isinstance(mqa_q, tuple):
                     # concatenate mqa_ql_nope and mqa_q_pe -> (B, N, L + P)
                     mqa_q = torch.cat(mqa_q, dim=-1)
-                if not qrep_decode:
+                if not qrep_decode and gather_dcp_query:
                     assert self.dcp_manager.query_gather is not None
                     mqa_q = self.dcp_manager.query_gather(mqa_q)
         return mqa_q
@@ -1623,6 +1675,13 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             self.qk_nope_head_dim,
             self.v_head_dim,
         )
+        rotation = cast(MLAAttentionImpl, self.impl).latent_rotation(W_UK.device)
+        if rotation is not None:
+            # Scores and outputs see the cached latent through W_UK / W_UV
+            # ([L, N, *]); rotating both by R keeps q.k and the value
+            # projection unchanged for latents cached as kv @ R.
+            W_UK = torch.einsum("lnp,lm->mnp", W_UK.float(), rotation).to(W_UK.dtype)
+            W_UV = torch.einsum("lnv,lm->mnv", W_UV.float(), rotation).to(W_UV.dtype)
 
         # If kv_b_proj_weight is unquantized, quantize it to mxfp4 if supported
         if self.is_aiter_triton_fp4_bmm_enabled:
@@ -1742,9 +1801,11 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             state_content_bytes=(
                 mxfp4_row_bytes(self.head_size)
                 if self.kv_cache_dtype == "mxfp4_mla"
-                else cast(MLAAttentionImpl, self.impl).get_fp8_ds_mla_row_bytes()
-                if self.kv_cache_dtype == "fp8_ds_mla"
-                else DS_MLA_STATE_CONTENT_BYTES.get(self.kv_cache_dtype)
+                else cast(MLAAttentionImpl, self.impl).get_ds_mla_row_bytes(
+                    self.kv_cache_dtype
+                )
+                if self.kv_cache_dtype in DS_MLA_STATE_CONTENT_BYTES
+                else None
             ),
         )
         if self.sliding_window is not None:

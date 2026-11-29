@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CUDA graphs of the decoder replay layers on a step's replay batch."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from copy import copy
 from dataclasses import replace
 
@@ -17,20 +17,30 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
     BatchExecutionDescriptor,
     CudaGraphManager,
 )
+from vllm.v1.worker.ubatching import dbo_wait_comm_stream
 
 
 class DecoderReplayCudaGraphManager(CudaGraphManager):
     """Breakable PIECEWISE graphs of the replay layers keyed by the replay batch's
-    padded size. They read the layer inputs from static buffers."""
+    padded size, for microbatch `ubatch_idx`'s replay batch. They read the layer
+    inputs from static buffers."""
 
-    def __init__(self, vllm_config: VllmConfig, device, layers: DecoderReplayLayers):
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        device,
+        layers: DecoderReplayLayers,
+        ubatch_idx: int = 0,
+    ):
         compilation = copy(vllm_config.compilation_config)
         scheduler = vllm_config.scheduler_config
         sizes = compilation.decoder_replay_cudagraph_capture_sizes
         if not sizes:
+            # The largest replay batch: eager steps, larger than any model
+            # graph, replay theirs through these graphs too.
             bound = min(
-                compilation.max_cudagraph_capture_size,
                 scheduler.max_num_seqs * layers.window,
+                scheduler.max_num_batched_tokens,
             )
             # Step by window, or by 1/8 of the power-of-two interval once wider
             # (256 in [2048, 4096)).
@@ -56,6 +66,8 @@ class DecoderReplayCudaGraphManager(CudaGraphManager):
             replay_config, device, CUDAGraphMode.PIECEWISE, {1: scheduler.max_num_seqs}
         )
         self.layers = layers
+        self.ubatch_idx = ubatch_idx
+        self.max_num_tokens = max(sizes)
         self.breakable_cg_runner: BreakableCUDAGraphWrapper = BreakableCUDAGraphWrapper(
             layers.run_layers, replay_config, runtime_mode=CUDAGraphMode.PIECEWISE
         )
@@ -68,9 +80,9 @@ class DecoderReplayCudaGraphManager(CudaGraphManager):
         # hidden_states, positions, input_ids, pre_mix, post_mix, res_mix, residual
         shapes = [(h,), (), (), (hc,), (hc, 1), (hc, hc), (hc, h)]
         dtypes = [act, torch.int64, ids, f32, f32, f32, act]
-        n = compilation.max_cudagraph_capture_size
         self.input_buffers = [
-            torch.zeros(n, *s, dtype=d, device=device) for s, d in zip(shapes, dtypes)
+            torch.zeros(self.max_num_tokens, *s, dtype=d, device=device)
+            for s, d in zip(shapes, dtypes)
         ]
 
     def capture_replay_graphs(
@@ -92,8 +104,9 @@ class DecoderReplayCudaGraphManager(CudaGraphManager):
 
         def create_forward_fn(desc: BatchExecutionDescriptor, warmup: bool):
             prepare(desc)
-            assert self.layers.replay_batch is not None
-            context = self.layers.replay_batch.forward_context
+            replay_batch = self.layers.get_replay_batch(self.ubatch_idx)
+            assert replay_batch is not None
+            context = replay_batch.forward_context
             inputs = [buf[: desc.num_tokens] for buf in self.input_buffers]
 
             def forward_fn(cg_mode: CUDAGraphMode) -> None:
@@ -105,16 +118,23 @@ class DecoderReplayCudaGraphManager(CudaGraphManager):
             return forward_fn
 
         self.capture(create_forward_fn, "Capturing decoder replay CUDA graphs", stream)
-        self.layers.replay_batch = None
+        self.layers.set_replay_batch(None, self.ubatch_idx)
 
-    def run(self, rows: torch.Tensor, inputs: tuple) -> tuple[torch.Tensor, ...]:
-        """Replay the forward context's graph on `rows` of `inputs`."""
-        num_rows = rows.shape[0]
+    def run(
+        self, inputs: Sequence[torch.Tensor], rows: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, ...]:
+        """Replay the forward context's graph on `rows` of `inputs`, or on
+        `inputs` gathered already."""
+        num_rows = inputs[0].shape[0] if rows is None else rows.shape[0]
         for buf, t in zip(self.input_buffers, inputs):
-            torch.index_select(t, 0, rows, out=buf[:num_rows])
+            if rows is None:
+                buf[:num_rows].copy_(t)
+            else:
+                torch.index_select(t, 0, rows, out=buf[:num_rows])
         batch_descriptor = get_forward_context().batch_descriptor
         assert batch_descriptor is not None
         num_tokens = batch_descriptor.num_tokens
+        dbo_wait_comm_stream()
         outputs = self.breakable_cg_runner(
             *(buf[:num_tokens] for buf in self.input_buffers)
         )

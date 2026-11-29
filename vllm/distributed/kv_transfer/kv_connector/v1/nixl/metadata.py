@@ -58,8 +58,9 @@ HB_NOTIF_PREFIX = "HB:"
 #      region_members and the cache group of each layer
 #  17: Export remote_blocks_expiry_time for P blocks too, plus
 #      remote_lease_extension; the consumer gates every remote read on it
+#  18: Add conv_rows to NixlAgentMetadata; peers must agree on it
 #
-NIXL_CONNECTOR_VERSION: int = 17
+NIXL_CONNECTOR_VERSION: int = 18
 
 
 @dataclass(slots=True)
@@ -82,8 +83,12 @@ class NixlAgentMetadata:
     region_mem_types: list[str] | None = None
     dcp_size: int = 1
     pcp_size: int = 1
+    # Pipeline stages of the advertising engine; each serves its own metadata.
+    pp_size: int = 1
     # Page length of the PLE short-conv state (None when the model has none).
     ple_block_len: int | None = None
+    # Rows of the Mamba conv state (0 when the model has none).
+    conv_rows: int = 0
     # Layer names sharing each advertised region, in region order.
     region_members: list[list[str]] = field(default_factory=list)
     # Cache group of each layer in region_members.
@@ -155,6 +160,7 @@ def compute_nixl_compatibility_hash(
     vllm_config: VllmConfig,
     attn_backend_name: str,
     transfer_mode: str = "pull",
+    ssm_conv_state_layout: str | None = None,
 ) -> str:
     """Compute compatibility hash for NIXL KV transfer.
 
@@ -168,6 +174,7 @@ def compute_nixl_compatibility_hash(
     - Attention backend
     - EAGLE/MTP configuration that affects transferred state
     - Transfer mode (push vs pull)
+    - SSM conv state layout (DS vs SD) when the model carries SSM state
 
     The transfer mode is included because the push (WRITE) and pull (READ)
     connectors use incompatible transfer protocols; a push connector and a
@@ -185,6 +192,7 @@ def compute_nixl_compatibility_hash(
 
     """
     from vllm import __version__ as vllm_version
+    from vllm import envs
     from vllm.config.utils import hash_factors
 
     model_config = vllm_config.model_config
@@ -208,7 +216,12 @@ def compute_nixl_compatibility_hash(
         "speculative_config": _get_speculative_compatibility_factors(vllm_config),
         # push (WRITE) and pull (READ) connectors are protocol-incompatible
         "transfer_mode": transfer_mode,
+        # DeepSeek-V4.1 on SM12x: V4 (584 B) or V4.1 (528 B) KV records
+        "dsv41_mxfp8_kv": envs.VLLM_DSV41_MXFP8_KV,
     }
+    if ssm_conv_state_layout is not None:
+        # SSM conv state layout (SD vs DS) affects conv descriptor geometry
+        factors["ssm_conv_state_layout"] = ssm_conv_state_layout
 
     compat_hash = hash_factors(factors)
     logger.debug(
@@ -280,6 +293,23 @@ class ReqMeta:
     covered_sub_blocks: list[range] | None = None
 
 
+@dataclass(frozen=True)
+class NixlPushChunkJob:
+    """Prompt blocks of a running request computed in one step, per transfer
+    group. `block_ranges[i]` is `(start_block, total_blocks)` for a
+    full-attention group: its blocks from `start_block`, and the prompt's
+    block count in the group. It is `None` for the other groups, which hold
+    state that the last step completes, so their blocks ride on the `last`
+    job with the request's completion notification to D; in the other jobs
+    they are empty and no notification is sent.
+    """
+
+    request_id: ReqId
+    block_ids: BlockIds
+    block_ranges: tuple[tuple[int, int] | None, ...]
+    last: bool
+
+
 class NixlConnectorMetadata(KVConnectorMetadata):
     def __init__(self):
         self.reqs_to_recv: dict[ReqId, ReqMeta] = {}
@@ -301,6 +331,11 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         # Push mode (P side): newly finished request blocks to be matched
         # against pending D registrations on the P worker.
         self.push_finished_blocks: dict[ReqId, BlockIds] = {}
+        # Push mode (P side): computed prompt blocks to send before the request
+        # finishes, and requests preempted in this step, whose chunk WRITEs are
+        # settled before their blocks are reused.
+        self.push_chunk_jobs: list[NixlPushChunkJob] = []
+        self.push_chunk_preemptions: set[ReqId] = set()
 
     def _add_new_req(
         self,

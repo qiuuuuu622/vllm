@@ -697,15 +697,17 @@ class CompilationConfig:
 
     cudagraph_decoder_replay: bool = True
     """Run the decoder replay layers of YOCO models (e.g. DeepSeek-V4.1) in CUDA
-    graphs of their own, and trim them in PIECEWISE graph steps. Requires
-    breakable PIECEWISE graphs; off under LoRA, prompt embeddings and non-first
-    PP ranks."""
+    graphs of their own, in eager steps (DBO microbatches excepted) and
+    PIECEWISE graph steps, and trim them in PIECEWISE graph steps. Requires
+    breakable CUDA graphs; off with enforce_eager, under LoRA, prompt embeddings
+    and on non-first PP ranks."""
 
     decoder_replay_cudagraph_capture_sizes: list[int] = field(default_factory=list)
     """Decoder replay CUDA graph sizes for YOCO models (e.g. DeepSeek-V4.1), at
     most max_num_batched_tokens. If empty: the powers of two below
     sliding_window, then multiples of sliding_window up to
-    min(max_cudagraph_capture_size, max_num_seqs * sliding_window), coarser past
+    max_num_seqs * sliding_window (capped by max_num_batched_tokens, and by
+    max_cudagraph_capture_size when the model has CUDA graphs), coarser past
     16 * sliding_window. Larger replay batches run eagerly."""
 
     decoder_replay_trim_threshold: int = Field(default=768, ge=0)
@@ -834,11 +836,11 @@ class CompilationConfig:
     None (default): the request-count grid up to
     `max_decode_cudagraph_capture_requests`.
 
-    With adaptive verification, the target model's decode batches mix query
-    lengths, so they take token-keyed FULL graphs instead: the token-count grid
-    up to `max_decode_cudagraph_capture_requests * (1 + num_speculative_tokens)`
-    tokens, within `max_decode_cudagraph_capture_tokens`. These request counts
-    then set the draft decode graphs alone."""
+    With adaptive verification, the target model's decode batches that mix
+    query lengths take token-keyed FULL graphs instead: the token-count grid up
+    to `max_decode_cudagraph_capture_requests * (1 + num_speculative_tokens)`
+    tokens, within `max_decode_cudagraph_capture_tokens`. Its uniform decode
+    batches, which verify every draft, still take these request counts."""
     max_decode_cudagraph_capture_requests: int | None = Field(default=None, ge=0)
     """Largest request count of a decode CUDA graph; with adaptive verification
     it also bounds the verify graphs' tokens (see
@@ -1135,6 +1137,11 @@ class CompilationConfig:
                 InductorPass,
             )
         for k, v in self.inductor_passes.items():
+            from vllm.compilation.passes.inductor_pass import (
+                CallableInductorPass,
+                InductorPass,
+            )
+
             if not isinstance(v, str):
                 assert callable(v), f"pass {k} should be callable or a qualified name"
                 self.inductor_compile_config[k] = (

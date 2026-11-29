@@ -9,7 +9,11 @@ import torch
 import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import get_current_vllm_config_or_none
-from vllm.distributed import get_dcp_group
+from vllm.distributed import (
+    get_dcp_group,
+    get_tensor_model_parallel_rank,
+    get_tensor_model_parallel_world_size,
+)
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp
@@ -20,17 +24,26 @@ from vllm.model_executor.kernels.attention.dsa.fused_mqa_topk import (
     get_fused_mqa_topk_workspaces,
     use_fused_mqa_topk,
 )
+from vllm.model_executor.kernels.attention.dsa.sm120_dsa_indexer import (
+    SM120_DSA_INDEXER_MAX_NEXT_N,
+    sm120_dsa_indexer_decode,
+    sm120_dsa_indexer_prefill,
+    use_sm120_dsa_indexer,
+    warmup_sm120_dsa_indexer_decode,
+)
 from vllm.model_executor.layers.indexer_topk import get_indexer_topk
 from vllm.model_executor.layers.sparse_attn_indexer import (
     _merge_dcp_topk_global,
     as_fp32_logits,
 )
+from vllm.models.common.ops.sequence_parallel import tp_all_gather
 from vllm.models.glm5next.common.sparse_indexer import (
     RADIX_TOPK_WORKSPACE_SIZE,
     _build_decode_scatter_indices,
     _decode_topk_seq_lens,
     _fill_causal_indices,
     _fill_short_decode_causal_indices,
+    _gather_kpool_prefill,
     _gather_workspace_shapes,
     _scatter_decode_tokens_by_request,
     kv_cache_as_quant_view,
@@ -40,11 +53,14 @@ from vllm.platforms import current_platform
 from vllm.utils.deep_gemm import (
     fp8_fp4_mqa_logits,
     fp8_fp4_paged_mqa_logits,
+    get_paged_mqa_logits_metadata,
     has_deep_gemm,
     mqa_logits_mx_inputs,
     mqa_logits_use_mx_scales,
 )
 from vllm.utils.import_utils import has_cutedsl
+from vllm.utils.math_utils import cdiv
+from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import (
     STR_DTYPE_TO_TORCH_DTYPE,
     LayerNameType,
@@ -55,6 +71,11 @@ from vllm.v1.attention.backends.mla.indexer import (
     dense_logits_rows,
 )
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
+from vllm.v1.worker.ubatching import (
+    dbo_handoff_slot,
+    dbo_token_rows,
+    dbo_yield_count,
+)
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if current_platform.is_cuda_alike():
@@ -80,32 +101,36 @@ def _kpool_compress_insert(
     kpool: int,
     head_dim: int,
     round_scale: bool,
+    positions: torch.Tensor | None = None,
+    tail_kv_cache: torch.Tensor | None = None,
+    tail_slot_mapping: torch.Tensor | None = None,
+    use_fp4_cache: bool = False,
 ) -> None:
-    """Pool `kpool` consecutive tokens into one fp8 K and write at pool slots.
+    """Pool `kpool` consecutive tokens into one quantized K and write at pool slots.
 
     `slot_mapping` is pool-granular (compress_ratio == kpool on the spec):
     only the *last* token of each complete pool carries a valid (>=0) slot;
     intra-pool tokens are -1. Every position is treated as a pool-completion
     candidate and non-completions are masked off inside the kernel. Compacting
     the valid rows first costs two device syncs on the eager prefill path and
-    buys nothing numerically. Assumes pool-aligned chunk starts.
+    buys nothing numerically. Pools crossing a chunk boundary use the tail.
     """
     n = slot_mapping.shape[0]
-    # No pool can complete in a batch smaller than one pool; also keeps the
-    # clamped gather indices below in bounds.
-    if n < kpool:
+    if n == 0:
         return
-    pos = torch.arange(n, device=k.device)
-    valid = slot_mapping >= 0
-    # Drop pools whose start falls before the batch (leading padding); their
-    # gate/k data is undefined anyway.
-    write_mask = valid & (pos >= kpool - 1)
-    offs = torch.arange(kpool, device=k.device)
-    idx = (pos - (kpool - 1)).clamp_min(0)[:, None] + offs[None, :]
+    keys, scores, write_mask = _gather_kpool_prefill(
+        k,
+        gate_score,
+        slot_mapping,
+        kpool,
+        positions,
+        tail_kv_cache,
+        tail_slot_mapping,
+    )
     kpool_ops.kpool_compress_and_write_cache(
         kv_cache,
-        k[idx],  # [n, kpool, head_dim]
-        gate_score[idx],
+        keys,
+        scores,
         ape,
         slot_mapping.to(torch.int64),
         pool_size=kpool,
@@ -114,7 +139,87 @@ def _kpool_compress_insert(
         round_scale=round_scale,
         write_cache=True,
         return_compressed=False,
+        use_fp4_cache=use_fp4_cache,
     )
+
+
+def _decode_topk_tp_split(
+    q: tuple[torch.Tensor, torch.Tensor | None],
+    kv_cache: torch.Tensor,
+    weights: torch.Tensor,
+    seq_lens: torch.Tensor,
+    block_table: torch.Tensor,
+    topk_dst: torch.Tensor,
+    select_k: int,
+    max_pool_len: int,
+    max_seq_len: int,
+    logits_dtype: torch.dtype,
+    topk_backend: str,
+    use_sm120: bool = False,
+) -> None:
+    """Decode logits and top-k with the requests split across TP ranks.
+
+    The index K cache and the indexer inputs are replicated over the TP group,
+    so each rank scores a contiguous share of the requests and one all-gather
+    assembles every row's selection. Rows are scored independently, so the
+    result equals every rank scoring every request.
+    """
+    q_values, q_scale = q
+    batch_size, next_n = q_values.shape[:2]
+    tp_size = get_tensor_model_parallel_world_size()
+    per_rank = cdiv(batch_size, tp_size)
+    start = min(get_tensor_model_parallel_rank() * per_rank, batch_size)
+    end = min(start + per_rank, batch_size)
+    local = torch.full(
+        (per_rank * next_n, select_k), -1, dtype=torch.int32, device=q_values.device
+    )
+    if end > start:
+        local_seq_lens = seq_lens[start:end]
+        if use_sm120:
+            sm120_dsa_indexer_decode(
+                q_values[start:end],
+                kv_cache,
+                weights[start * next_n : end * next_n],
+                local_seq_lens,
+                block_table[start:end],
+                local[: (end - start) * next_n],
+                q_scale=None if q_scale is None else q_scale[start:end],
+            )
+        else:
+            schedule = get_paged_mqa_logits_metadata(
+                local_seq_lens,
+                kv_cache.shape[1],
+                num_compute_units(q_values.device.index),
+            )
+            logits = as_fp32_logits(
+                fp8_fp4_paged_mqa_logits(
+                    (
+                        q_values[start:end],
+                        None if q_scale is None else q_scale[start:end],
+                    ),
+                    kv_cache,
+                    weights[start * next_n : end * next_n],
+                    local_seq_lens,
+                    block_table[start:end],
+                    schedule,
+                    max_model_len=max_pool_len,
+                    logits_dtype=logits_dtype,
+                ),
+                local_seq_lens.view(-1),
+            )
+            get_indexer_topk(topk_backend)(
+                logits,
+                local_seq_lens,
+                next_n,
+                local[: (end - start) * next_n],
+                select_k,
+                max_seq_len,
+            )
+    # Every rank before the last non-empty one is full, so the real rows are
+    # the gathered prefix.
+    topk_dst[: batch_size * next_n, :select_k] = tp_all_gather(local)[
+        : batch_size * next_n
+    ]
 
 
 @eager_break_during_capture
@@ -158,11 +263,21 @@ def sparse_attn_indexer_kpool(
     fp8_dtype = current_platform.fp8_dtype()
     k_cache_prefix = _resolve_layer_name(k_cache_prefix)
 
+    select_k_global = topk_tokens // max(index_kpool, 1)
     fused_mqa_topk = use_fused_mqa_topk(
         query_shape=q_quant.shape[1:],
-        topk=topk_tokens // max(index_kpool, 1),
+        topk=select_k_global,
         fp4_cache=use_fp4_cache,
         full_context=dcp_world_size == 1,
+    )
+    sm120_dsa_indexer = use_sm120_dsa_indexer(
+        topk_backend,
+        num_heads=q_quant.shape[1],
+        head_dim=head_dim,
+        topk=select_k_global,
+        full_context=dcp_world_size == 1,
+        use_mx_scales=(not use_fp4_cache and mqa_logits_use_mx_scales()),
+        use_fp4_cache=use_fp4_cache,
     )
 
     # assert isinstance(attn_metadata, dict)
@@ -196,6 +311,11 @@ def sparse_attn_indexer_kpool(
             worst_decode_tokens = min(
                 sched.max_num_seqs * (num_spec + 1),
                 sched.max_num_batched_tokens,
+            )
+        if sm120_dsa_indexer:
+            warmup_sm120_dsa_indexer_decode(
+                hidden_states.device,
+                max(worst_decode_tokens, q_quant.shape[0]),
             )
         # FP32 logits, plus DeepGEMM's output when it emits BF16; uint8
         # sentinel so elems == bytes.
@@ -244,10 +364,9 @@ def sparse_attn_indexer_kpool(
         k = k[:num_tokens]
 
     if not skip_k_cache_insert:
-        assert not use_fp4_cache, "Unfused FP4 Insert is not supported yet"
         if index_kpool > 1 and gate_score is not None and compress_ape is not None:
             # kpool prefill write: pool kpool consecutive prefill tokens via
-            # softmax(gate+ape)-weighted sum -> Hadamard -> fp8 -> pool slots.
+            # softmax(gate+ape)-weighted sum -> Hadamard -> quant -> pool slots.
             # Decode tokens (the first num_decode_tokens in the batch) cannot be
             # pooled here — their pool's earlier tokens are not in this batch —
             # so they are deferred to the tail-buffer kernel in has_decode.
@@ -256,6 +375,11 @@ def sparse_attn_indexer_kpool(
             if n_prefill > 0:
                 # decode tokens are batched first; prefill tokens follow.
                 prefill_slice = slice(num_decode_tokens, num_tokens)
+                tail_meta = None
+                if tail_kv_cache is not None and tail_prefix is not None:
+                    tail_meta = attn_metadata.get(_resolve_layer_name(tail_prefix))
+                if tail_meta is not None:
+                    assert isinstance(tail_meta, DeepseekV32IndexerMetadata)
                 _kpool_compress_insert(
                     k[prefill_slice],
                     gate_score[prefill_slice],
@@ -265,25 +389,31 @@ def sparse_attn_indexer_kpool(
                     index_kpool,
                     head_dim,
                     round_scale=(scale_fmt is not None),
+                    positions=positions[prefill_slice]
+                    if positions is not None
+                    else None,
+                    tail_kv_cache=tail_kv_cache,
+                    tail_slot_mapping=(
+                        tail_meta.slot_mapping[prefill_slice]
+                        if tail_meta is not None
+                        else None
+                    ),
+                    use_fp4_cache=use_fp4_cache,
                 )
-                # Persist each request's incomplete prefill pool so decode can
-                # finish it, including after PD transfer. Tail slots use
-                # ``pos % kpool`` within the request's tail block. Processing
-                # only the batch's trailing tokens would miss all but the last
-                # request in a multi-request prefill.
-                if tail_kv_cache is not None and tail_prefix is not None:
-                    tail_meta = attn_metadata.get(_resolve_layer_name(tail_prefix))
-                    if tail_meta is not None:
-                        assert isinstance(tail_meta, DeepseekV32IndexerMetadata)
-                        kpool_ops.kpool_seed_tail_cache(
-                            tail_kv_cache,
-                            k[prefill_slice],
-                            gate_score[prefill_slice],
-                            tail_meta.slot_mapping[prefill_slice],
-                            index_kpool,
-                            head_dim,
-                        )
+                # Seed only after compression has consumed the previous tail.
+                # Persist the incomplete pool for the next local step.
+                # External starts require this history in the transferred tail.
+                if tail_meta is not None:
+                    kpool_ops.kpool_seed_tail_cache(
+                        tail_kv_cache,
+                        k[prefill_slice],
+                        gate_score[prefill_slice],
+                        tail_meta.slot_mapping[prefill_slice],
+                        index_kpool,
+                        head_dim,
+                    )
         else:
+            assert not use_fp4_cache, "Unfused FP4 Insert is not supported yet"
             # standard: per-token fp8 quant + scatter (all tokens).
             assert scale_fmt is not None
             ops.indexer_k_quant_and_cache(
@@ -295,7 +425,7 @@ def sparse_attn_indexer_kpool(
             )
 
     kpool_stage = SPECIALIZED_KPOOL
-    if kpool_stage is not None and not kpool_stage.active():
+    if kpool_stage is not None and (use_fp4_cache or not kpool_stage.active()):
         kpool_stage = None
     # Uniform kpool decode rows can leave their expansion to the layer's index
     # remap (the stage's fused kernel), which needs no -1 filled logical rows.
@@ -373,13 +503,19 @@ def sparse_attn_indexer_kpool(
             values_spec,
             scales_spec,
         )
+        # A chunk continuing a request reuses the K its first chunk gathered,
+        # unless this microbatch yielded since (a DBO hand-off at the DCP
+        # merge): the other microbatch gathers into the same workspace.
+        k_gathered_at = None
         for chunk in prefill_metadata.chunks if not short_prefill else ():
             # Under DCP this rank only gathers the pools it owns.
             assert chunk.local_cu_seq_lens is not None
             k_quant = k_quant_full[: chunk.max_local_total_seq_lens]
             k_scale = k_scale_full[: chunk.max_local_total_seq_lens]
 
-            if not chunk.skip_kv_gather and chunk.local_total_seq_lens > 0:
+            if chunk.local_total_seq_lens > 0 and (
+                not chunk.skip_kv_gather or k_gathered_at != dbo_yield_count()
+            ):
                 ops.cp_gather_indexer_k_quant_cache(
                     kv_cache,
                     k_quant,
@@ -387,6 +523,7 @@ def sparse_attn_indexer_kpool(
                     chunk.block_table,
                     chunk.local_cu_seq_lens,
                 )
+                k_gathered_at = dbo_yield_count()
 
             row_start, row_end = chunk.token_start, chunk.token_end
             cu_seqlen_ks, cu_seqlen_ke = chunk.cu_seqlen_ks, chunk.cu_seqlen_ke
@@ -397,12 +534,19 @@ def sparse_attn_indexer_kpool(
                 if prefill_q_scale is not None
                 else None
             )
-            # DeepGEMM scalar-type tags (zero-copy): MXFP4 values → int8
-            # (kPackedFP4), scales → int32 squeezed to 1-D kv_sf / 2-D q_sf.
+            # DeepGEMM & FlashInfer SM120 scalar-type tags (zero-copy): MXFP4
+            # values → int8 (kPackedFP4), scales → int32 squeezed to 1-D kv_sf /
+            # 2-D q_sf.
             if use_fp4_cache:
                 q_slice_cast = q_slice.view(torch.int8)
                 k_quant_cast = k_quant.view(torch.int8)
                 k_scale_cast = k_scale.view(torch.int32).squeeze(-1)
+                assert q_scale_slice is not None
+                q_scale_slice = (
+                    q_scale_slice.contiguous()
+                    .view(torch.int32)
+                    .reshape(q_slice.shape[0], q_slice.shape[1])
+                )
             else:
                 q_slice_cast = q_slice
                 k_quant_cast = k_quant
@@ -428,6 +572,26 @@ def sparse_attn_indexer_kpool(
             if chunk.local_total_seq_lens == 0:
                 logits = q_slice.new_empty((num_rows, 0), dtype=torch.float32)
                 topk_dst.fill_(-1)
+            elif (
+                sm120_dsa_indexer
+                and chunk.cu_seqlens_q is not None
+                and chunk.q_causal_offsets is not None
+                and prefill_metadata.shardq_gather_indices is None
+            ):
+                sm120_dsa_indexer_prefill(
+                    q_slice_cast,
+                    k_quant_cast,
+                    k_scale_cast,
+                    prefill_weights[row_start:row_end],
+                    chunk.cu_seqlens_q,
+                    chunk.cu_seq_lens,
+                    chunk.q_causal_offsets,
+                    index_kpool,
+                    chunk.max_seqlen_k,
+                    topk_dst,
+                    q_scale=q_scale_slice,
+                )
+                logits = q_slice.new_empty((num_rows, 0), dtype=torch.float32)
             elif fused_mqa_topk and fused_mqa_topk_chunk(
                 chunk.max_seqlen_k, k_quant.shape[0], select_k, num_rows, dense_rows
             ):
@@ -617,23 +781,35 @@ def sparse_attn_indexer_kpool(
                 # provided. Inputs are already grouped per request (uniform:
                 # view; non-uniform: _scatter_decode_tokens_by_request padded to
                 # [B, lmax]) — no per-token .contiguous() copies needed.
-                (
-                    kpool_ops.kpool_decode_update_and_maybe_write_cache_batched
-                    if kpool_stage is None
-                    else kpool_stage.update
-                )(
-                    kv_cache_raw,
-                    tail_kv_cache,
-                    dec_tail_slot,
-                    dec_k,
-                    dec_gate,
-                    compress_ape,
-                    dec_slot,
-                    dec_pos,
-                    index_kpool,
-                    head_dim,
-                    round_scale=(scale_fmt is not None),
-                )
+                if kpool_stage is None:
+                    kpool_ops.kpool_decode_update_and_maybe_write_cache_batched(
+                        kv_cache_raw,
+                        tail_kv_cache,
+                        dec_tail_slot,
+                        dec_k,
+                        dec_gate,
+                        compress_ape,
+                        dec_slot,
+                        dec_pos,
+                        index_kpool,
+                        head_dim,
+                        round_scale=(scale_fmt is not None),
+                        use_fp4_cache=use_fp4_cache,
+                    )
+                else:
+                    kpool_stage.update(
+                        kv_cache_raw,
+                        tail_kv_cache,
+                        dec_tail_slot,
+                        dec_k,
+                        dec_gate,
+                        compress_ape,
+                        dec_slot,
+                        dec_pos,
+                        index_kpool,
+                        head_dim,
+                        round_scale=(scale_fmt is not None),
+                    )
         if current_platform.is_cuda_alike() and _fill_short_decode_causal_indices(
             topk_indices_buffer,
             positions,
@@ -650,9 +826,12 @@ def sparse_attn_indexer_kpool(
                 padded_q_quant_decode_tokens = pack_seq_triton(
                     q_quant[:num_decode_tokens], decode_lens, pad_value=0
                 )
-                padded_q_scale = pack_seq_triton(
-                    q_scale[:num_decode_tokens], decode_lens, pad_value=0
+                q_scale_u8 = (
+                    q_scale[:num_decode_tokens]
+                    if q_scale.dtype == torch.uint8
+                    else q_scale[:num_decode_tokens].contiguous().view(torch.uint8)
                 )
+                padded_q_scale = pack_seq_triton(q_scale_u8, decode_lens, pad_value=0)
             else:
                 padded_q_quant_decode_tokens = pack_seq_triton(
                     q_quant[:num_decode_tokens], decode_lens
@@ -676,6 +855,12 @@ def sparse_attn_indexer_kpool(
         batch_size = padded_q_quant_decode_tokens.shape[0]
         next_n = padded_q_quant_decode_tokens.shape[1]
         num_padded_tokens = batch_size * next_n
+        if padded_q_scale is not None:
+            padded_q_scale = (
+                padded_q_scale.contiguous()
+                .view(torch.int32)
+                .reshape(batch_size, next_n, padded_q_quant_decode_tokens.shape[2])
+            )
         seq_lens = decode_metadata.seq_lens[:batch_size]
         # seq_lens is always 2D: (B, next_n) for native spec decode, (B, 1)
         # otherwise. deep_gemm fp8_fp4_paged_mqa_logits requires 2D context_lens;
@@ -691,59 +876,96 @@ def sparse_attn_indexer_kpool(
             padded_weights[:num_padded_tokens],
             logits_dtype,
         )
-        # SM100 decode is varlen: one row and context length per token.
-        logits = (as_fp32_logits if kpool_stage is None else kpool_stage.upcast)(
-            fp8_fp4_paged_mqa_logits(
-                (padded_q_quant_cast, padded_q_scale),
-                kv_cache,
-                decode_weights,
-                seq_lens,
-                decode_metadata.block_table,
-                decode_metadata.schedule_metadata,
-                max_model_len=max_pool_len,
-                logits_dtype=logits_dtype,
-                indices=decode_metadata.indices,
-            ),
-            seq_lens.view(-1),
-        )
-        num_rows = logits.shape[0]
         # kpool: logits are pool-granular -> select topk_tokens//kpool pools,
         # then expand each pool back to its kpool tokens.
         select_k = topk_tokens // index_kpool if index_kpool > 1 else topk_tokens
+        num_rows = num_padded_tokens
         if defer_topk:
             assert num_rows == num_decode_tokens
             pool_topk = kpool_stage.pool_ids(num_rows, select_k)
             topk_dst = pool_topk
         elif index_kpool > 1:
             pool_topk = torch.empty(
-                (num_rows, select_k), dtype=torch.int32, device=logits.device
+                (num_rows, select_k), dtype=torch.int32, device=q_quant.device
             )
             topk_dst = pool_topk
         else:
             topk_dst = topk_indices_buffer[:num_padded_tokens, :topk_tokens]
 
-        # Shared dispatcher with the DSA sparse indexer, so the kpool select
-        # honors kernel_config.sparse_indexer_topk_backend and picks between
-        # cooperative/persistent by batch size instead of always taking the
-        # same kernel.
-        get_indexer_topk(topk_backend)(
-            logits,
-            seq_lens,
-            next_n,
-            topk_dst,
-            select_k,
-            attn_metadata_narrowed.max_seq_len,
+        use_sm120_decode = (
+            sm120_dsa_indexer
+            and decode_metadata.indices is None
+            and 1 <= next_n <= SM120_DSA_INDEXER_MAX_NEXT_N
         )
-        _merge_dcp_topk_global(
-            logits,
-            topk_dst,
-            select_k,
-            dcp_rank,
-            dcp_world_size,
-            pool_cp_interleave,
-            logits_dtype=logits_dtype,
-            num_positions=max_pool_len,
-        )
+        if (
+            envs.VLLM_SPARSE_INDEXER_TP_SPLIT
+            and kpool_stage is None
+            and dcp_world_size == 1
+            and decode_metadata.indices is None
+            and get_tensor_model_parallel_world_size() > 1
+        ):
+            _decode_topk_tp_split(
+                (padded_q_quant_cast, padded_q_scale),
+                kv_cache,
+                decode_weights,
+                seq_lens,
+                decode_metadata.block_table,
+                topk_dst,
+                select_k,
+                max_pool_len,
+                attn_metadata_narrowed.max_seq_len,
+                logits_dtype,
+                topk_backend,
+                use_sm120=use_sm120_decode,
+            )
+        elif use_sm120_decode:
+            sm120_dsa_indexer_decode(
+                padded_q_quant_cast,
+                kv_cache,
+                decode_weights,
+                seq_lens,
+                decode_metadata.block_table,
+                topk_dst,
+                q_scale=padded_q_scale,
+            )
+        else:
+            # SM100 decode is varlen: one row and context length per token.
+            logits = (as_fp32_logits if kpool_stage is None else kpool_stage.upcast)(
+                fp8_fp4_paged_mqa_logits(
+                    (padded_q_quant_cast, padded_q_scale),
+                    kv_cache,
+                    decode_weights,
+                    seq_lens,
+                    decode_metadata.block_table,
+                    decode_metadata.schedule_metadata,
+                    max_model_len=max_pool_len,
+                    logits_dtype=logits_dtype,
+                    indices=decode_metadata.indices,
+                ),
+                seq_lens.view(-1),
+            )
+            # Shared dispatcher with the DSA sparse indexer, so the kpool select
+            # honors kernel_config.sparse_indexer_topk_backend and picks between
+            # cooperative/persistent by batch size instead of always taking the
+            # same kernel.
+            get_indexer_topk(topk_backend)(
+                logits,
+                seq_lens,
+                next_n,
+                topk_dst,
+                select_k,
+                attn_metadata_narrowed.max_seq_len,
+            )
+            _merge_dcp_topk_global(
+                logits,
+                topk_dst,
+                select_k,
+                dcp_rank,
+                dcp_world_size,
+                pool_cp_interleave,
+                logits_dtype=logits_dtype,
+                num_positions=max_pool_len,
+            )
 
         # Resolve to token-level indices in the output buffer.
         if index_kpool > 1:
@@ -921,32 +1143,33 @@ class SparseAttnIndexerKpool(CustomOp):
             q_values, q_scale = q_quant
         else:
             q_values, q_scale = q_quant, None
-        return sparse_attn_indexer_kpool(
-            hidden_states,
-            self.k_cache.prefix,
-            self.k_cache.kv_cache,
-            q_values,
-            q_scale,
-            k,
-            weights,
-            self.quant_block_size,
-            self.scale_fmt,
-            self.topk_tokens,
-            self.head_dim,
-            self.max_pool_len,
-            self.max_total_seq_len,
-            self.topk_indices_buffer,
-            self.skip_k_cache_insert,
-            self.use_fp4_cache,
-            gate_score,
-            compress_ape,
-            index_kpool,
-            positions,
-            self.tail_cache.kv_cache if self.tail_cache is not None else None,
-            self.tail_cache.prefix if self.tail_cache is not None else None,
-            self.topk_backend,
-            self.dcp_rank,
-            self.dcp_world_size,
-            self.cp_kv_cache_interleave_size,
-            self.logits_dtype,
-        )
+        with dbo_handoff_slot(self.dcp_world_size > 1):
+            return sparse_attn_indexer_kpool(
+                hidden_states,
+                self.k_cache.prefix,
+                self.k_cache.kv_cache,
+                q_values,
+                q_scale,
+                k,
+                weights,
+                self.quant_block_size,
+                self.scale_fmt,
+                self.topk_tokens,
+                self.head_dim,
+                self.max_pool_len,
+                self.max_total_seq_len,
+                dbo_token_rows(self.topk_indices_buffer),
+                self.skip_k_cache_insert,
+                self.use_fp4_cache,
+                gate_score,
+                compress_ape,
+                index_kpool,
+                positions,
+                self.tail_cache.kv_cache if self.tail_cache is not None else None,
+                self.tail_cache.prefix if self.tail_cache is not None else None,
+                self.topk_backend,
+                self.dcp_rank,
+                self.dcp_world_size,
+                self.cp_kv_cache_interleave_size,
+                self.logits_dtype,
+            )

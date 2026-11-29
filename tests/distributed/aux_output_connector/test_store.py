@@ -2052,11 +2052,13 @@ def _finish_empty_request(connector: AuxOutputSchedulerConnector):
 def test_retained_objects_follow_max_bytes(
     monkeypatch, max_bytes, kv_transfer_config, expected
 ):
+    from vllm.model_executor.layers.fused_moe import routed_experts_capturer
+
     monkeypatch.setattr(
         connector_module, "resolve_kv_cache_block_sizes", lambda *_: (16, 8)
     )
     monkeypatch.setattr(
-        connector_module, "get_routed_experts_bytes_per_token", lambda _: 10
+        routed_experts_capturer, "get_routed_experts_bytes_per_token", lambda _: 10
     )
     vllm_config = SimpleNamespace(
         aux_output_config=SimpleNamespace(max_bytes=max_bytes),

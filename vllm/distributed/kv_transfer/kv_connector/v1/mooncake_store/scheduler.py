@@ -223,6 +223,23 @@ class MooncakeStoreScheduler:
             request.request_id, request.num_tokens, request.block_hashes
         )
 
+    def _looks_up(self, request: Request) -> bool:
+        return (
+            self.enable_lookup
+            and request.request_id not in self._load_failed_req_ids
+            and request.num_tokens >= self._lookup_align()
+        )
+
+    def is_lookup_pending(self, request: Request) -> bool:
+        """Whether `get_num_new_matched_tokens` would return None now."""
+        return (
+            self.lookup_async
+            and self._looks_up(request)
+            and self.client.is_pending(
+                request.request_id, request.num_tokens, request.block_hashes
+            )
+        )
+
     def get_num_new_matched_tokens(
         self,
         request: Request,
@@ -233,10 +250,7 @@ class MooncakeStoreScheduler:
         Returns `(None, False)` when an async lookup is still in flight,
         signaling the scheduler to retry this request on a later step.
         """
-        if not self.enable_lookup or request.request_id in self._load_failed_req_ids:
-            return 0, False
-
-        if request.num_tokens < self._lookup_align():
+        if not self._looks_up(request):
             return 0, False
 
         lookup_result = self.client.lookup(
@@ -249,6 +263,11 @@ class MooncakeStoreScheduler:
             # Lookup not ready yet; scheduler will retry on a later step.
             return None, False
         num_external_hit_tokens = lookup_result.hit_length
+        self._pin_shared_prefix_junction(
+            request,
+            lookup_result.shared_prefix_boundary,
+            max(num_computed_tokens, num_external_hit_tokens),
+        )
 
         if num_external_hit_tokens < num_computed_tokens:
             need_to_allocate = 0
@@ -274,6 +293,21 @@ class MooncakeStoreScheduler:
         )
 
         return need_to_allocate, self.load_async
+
+    def _pin_shared_prefix_junction(
+        self, request: Request, junction: int, hit_end: int
+    ) -> None:
+        """Pin a junction where a sparse group cut the store hit.
+
+        Core's `get_computed_blocks` does the same for a local hit, so the
+        recompute retains the Mamba / sliding-window state at the full-attention
+        hit boundary and the next request sharing the prefix can load it.
+        """
+        coord = self._store_coord
+        if coord is None or coord.retention_interval is None or junction <= hit_end:
+            return
+        # Never lower a junction the local prefix cache already set.
+        request.shared_prefix_boundary = max(request.shared_prefix_boundary, junction)
 
     def update_state_after_alloc(
         self,

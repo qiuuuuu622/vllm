@@ -12,9 +12,13 @@ from vllm.distributed import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_reduce_scatter,
 )
+from vllm.v1.worker.ubatching import dbo_enabled
 
 
 def _custom_collective(name: str, x: torch.Tensor) -> torch.Tensor | None:
+    # During DBO, use the collective on the coordinator's comm stream.
+    if dbo_enabled("all-reduce-overlap"):
+        return None
     device_communicator = get_tp_group().device_communicator
     if device_communicator is None:
         return None
@@ -36,11 +40,23 @@ def is_sequence_parallel_active(
     )
 
 
-def sp_all_gather(x: torch.Tensor) -> torch.Tensor:
+def tp_all_gather(x: torch.Tensor) -> torch.Tensor:
+    """Dim-0 TP all-gather that prefers the custom (CUDA IPC) collective."""
     output = _custom_collective("custom_all_gather", x)
     if output is not None:
         return output
     return tensor_model_parallel_all_gather(x, 0)
+
+
+def _reduce_scatter(x: torch.Tensor) -> torch.Tensor:
+    output = _custom_collective("custom_reduce_scatter", x)
+    if output is not None:
+        return output
+    return tensor_model_parallel_reduce_scatter(x, 0)
+
+
+def sp_all_gather(x: torch.Tensor) -> torch.Tensor:
+    return tp_all_gather(x)
 
 
 # Below this many tokens per rank the pipelined copy-engine all-gather costs
@@ -85,10 +101,7 @@ def sp_reduce_scatter(x: torch.Tensor) -> torch.Tensor:
     sp_pad = (-x.shape[0]) % tp_size
     if sp_pad > 0:
         x = torch.nn.functional.pad(x, (0, 0, 0, sp_pad))
-    output = _custom_collective("custom_reduce_scatter", x)
-    if output is not None:
-        return output
-    return tensor_model_parallel_reduce_scatter(x, 0)
+    return _reduce_scatter(x)
 
 
 def sp_shard(x: torch.Tensor) -> torch.Tensor:

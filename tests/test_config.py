@@ -2620,7 +2620,9 @@ def test_engram_rejects_microbatching(architecture, explicit, enable_dbo, ubatch
             speculative_config=None,
             engram_config=EngramConfig(cpu_offload=False) if explicit else None,
             parallel_config=ParallelConfig(
-                enable_dbo=enable_dbo, ubatch_size=ubatch_size
+                enable_dbo=enable_dbo,
+                ubatch_size=ubatch_size,
+                data_parallel_size=2 if architecture == "DeepseekV41ForCausalLM" else 1,
             ),
         ),
     )

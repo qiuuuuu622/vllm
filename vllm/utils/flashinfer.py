@@ -451,6 +451,35 @@ def has_flashinfer_nvlink_one_sided() -> bool:
 
 
 @functools.cache
+def has_flashinfer_rdma_moe_alltoall() -> bool:
+    """Return whether FlashInfer exposes SM120 pure-RDMA MoE AlltoAll."""
+    if not has_flashinfer_comm():
+        return False
+    mod = _get_submodule("flashinfer.comm")
+    return mod is not None and all(
+        hasattr(mod, name) for name in ("RdmaMoeAlltoAll", "RdmaMoeAlltoAllConfig")
+    )
+
+
+@functools.cache
+def has_flashinfer_sm120_dsa_indexer() -> bool:
+    """Return whether FlashInfer exposes the SM120 fused DSA indexer backend."""
+    if not (
+        has_flashinfer()
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability_family(120)
+    ):
+        return False
+    dsa_mod = _get_submodule("flashinfer.dsa_indexer")
+    sm120_mod = _get_submodule("flashinfer.experimental.sm120_dsa_indexer")
+    return (
+        dsa_mod is not None
+        and hasattr(dsa_mod, "dsa_indexer_det_topk")
+        and sm120_mod is not None
+    )
+
+
+@functools.cache
 def has_flashinfer_moe() -> bool:
     """Return `True` if FlashInfer MoE module is available."""
     return (
@@ -502,6 +531,20 @@ def has_flashinfer_sparse_mla_sm120() -> bool:
         callable(trtllm_batch_decode_sparse_mla_dsv4)
         and callable(trtllm_batch_decode_with_kv_cache_mla)
         and callable(autotune)
+    )
+
+
+@functools.cache
+def has_flashinfer_sparse_mla_glm_packed_sm120() -> bool:
+    """Return `True` if FlashInfer exposes the SM120 GLM packed-KV sparse MLA
+    wrapper (`nvfp4_ds_mla` and `mxfp6_ds_mla`)."""
+    if not has_flashinfer():
+        return False
+    mod = _get_submodule("flashinfer.mla._sparse_mla_glm_nvfp4_sm120")
+    return (
+        mod is not None
+        and hasattr(mod, "SparseMLAGlmNvfp4Sm120Wrapper")
+        and callable(getattr(mod, "_automatic_decode_cpb", None))
     )
 
 
@@ -808,6 +851,21 @@ def has_flashinfer_localized_moe() -> bool:
         "localized_allow_nonlocalized",
     }
     return required <= params.keys()
+
+
+@functools.cache
+def has_flashinfer_sm12x_cutedsl_fp4_gemm() -> bool:
+    """Return `True` if FlashInfer's cute-dsl FP4 GEMM backend has the SM12x
+    runner (flashinfer-ai/flashinfer#5100) and can use it, which needs CUDA 13+."""
+    if torch.version.cuda is None or int(torch.version.cuda.split(".")[0]) < 13:
+        return False
+    if not has_flashinfer_cutedsl():
+        return False
+    try:
+        spec = importlib.util.find_spec("flashinfer.gemm.kernels.sm12x_cute")
+    except ModuleNotFoundError:
+        return False
+    return spec is not None
 
 
 @functools.cache
@@ -1525,6 +1583,9 @@ __all__ = [
     "has_flashinfer_comm",
     "has_flashinfer_nvlink_two_sided",
     "has_flashinfer_nvlink_one_sided",
+    "has_flashinfer_rdma_moe_alltoall",
+    "has_flashinfer_sm120_dsa_indexer",
+    "has_flashinfer_sparse_mla_glm_packed_sm120",
     "has_flashinfer_cutlass_fused_moe",
     "has_flashinfer_cutedsl_grouped_gemm_nt_masked",
     "has_flashinfer_recurrent_kda",

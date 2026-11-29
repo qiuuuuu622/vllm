@@ -25,8 +25,13 @@ def _uninitialized_comm() -> pcie_ipc.FlashInferPcieIpcAllReduce:
     comm.world_size = 4
     comm.rank = 0
     comm.workspace = None
+    comm.ag_rs_requested = False
+    comm.ag_workspace = None
+    comm.rs_workspace = None
     comm.hidden_dim = 0
+    comm.widths = frozenset()
     comm.dtype = None
+    comm.max_bytes = None
     return comm
 
 
@@ -47,6 +52,7 @@ def test_setup_uses_exact_graph_capacity(monkeypatch, tmp_path):
         dtype=torch.bfloat16,
         capture_sizes=[32, 8, 16, 32],
         tune_cache=cache,
+        widths=[4096, 16384],
     )
 
     factory.assert_called_once_with(
@@ -56,11 +62,12 @@ def test_setup_uses_exact_graph_capacity(monkeypatch, tmp_path):
         tune_batches=(8, 16, 32),
         tune_cache=str(cache),
     )
+    # A wider output takes the capture sizes that fit the workspace.
     workspace.tune.assert_called_once_with(
-        [4096], dtype=torch.bfloat16, tune_group=comm.tune_group
+        [4096, 16384], dtype=torch.bfloat16, tune_group=comm.tune_group
     )
     workspace.prepare.assert_called_once_with(
-        [(8, 4096), (16, 4096), (32, 4096)], dtype=torch.bfloat16
+        [(8, 4096), (16, 4096), (32, 4096), (8, 16384)], dtype=torch.bfloat16
     )
     assert workspace.rebind_stream.call_count == 2
 
@@ -77,6 +84,7 @@ def test_setup_uses_exact_graph_capacity(monkeypatch, tmp_path):
 def test_should_use_only_prepared_hidden_shape(shape, dtype, contiguous, expected):
     comm = _uninitialized_comm()
     comm.hidden_dim = 4096
+    comm.widths = frozenset({4096})
     comm.dtype = torch.bfloat16
     comm.workspace = Mock()
     comm.workspace.supports.return_value = True
@@ -86,6 +94,28 @@ def test_should_use_only_prepared_hidden_shape(shape, dtype, contiguous, expecte
         dim=lambda: len(shape),
         shape=shape,
         dtype=dtype,
+    )
+
+    assert comm.should_use(inp) is expected
+
+
+@pytest.mark.parametrize(("rows", "expected"), [(144, True), (192, False)])
+def test_should_use_leaves_large_inputs_to_the_next_backend(rows, expected):
+    comm = _uninitialized_comm()
+    comm.world_size = 8
+    comm.max_bytes = pcie_ipc._ALL_REDUCE_MAX_BYTES[8]
+    comm.widths = frozenset({5120})
+    comm.dtype = torch.bfloat16
+    comm.workspace = Mock()
+    comm.workspace.supports.return_value = True
+    inp = SimpleNamespace(
+        is_cuda=True,
+        is_contiguous=lambda: True,
+        dim=lambda: 2,
+        shape=(rows, 5120),
+        dtype=torch.bfloat16,
+        numel=lambda: rows * 5120,
+        element_size=lambda: 2,
     )
 
     assert comm.should_use(inp) is expected
@@ -144,3 +174,115 @@ def test_group_destroy_releases_communicator_before_process_groups(monkeypatch):
     coordinator.destroy()
 
     assert events == ["communicator", "process_group", "process_group"]
+
+
+def _uninitialized_ag_comm() -> pcie_ipc.FlashInferPcieIpcAllGather:
+    comm = pcie_ipc.FlashInferPcieIpcAllGather.__new__(
+        pcie_ipc.FlashInferPcieIpcAllGather
+    )
+    comm.disabled = False
+    comm.group = object()
+    comm.tune_group = object()
+    comm.device = torch.device("cuda:0")
+    comm.world_size = 8
+    comm.rank = 0
+    comm.workspace = None
+    comm.dtype = None
+    comm.widths = frozenset()
+    comm.max_rows = 0
+    return comm
+
+
+def test_all_gather_setup_tunes_graph_batches_and_a_ladder_up_to_the_largest_shard(
+    monkeypatch, tmp_path
+):
+    workspace = Mock()
+    factory = Mock(return_value=workspace)
+    monkeypatch.setattr(
+        pcie_ipc,
+        "flashinfer_comm",
+        SimpleNamespace(PcieIpcAllGatherWorkspace=factory),
+    )
+    monkeypatch.setattr(torch.accelerator, "synchronize", Mock())
+
+    comm = _uninitialized_ag_comm()
+    cache = tmp_path / "tp8.json"
+    # 7 BF16 columns are not whole 16-byte packs, and more than 64 rows of
+    # 16160 BF16 columns exceed the largest shard: left to NCCL.
+    comm.setup(
+        widths={16160, 640, 7},
+        dtype=torch.bfloat16,
+        capture_sizes=[24, 6, 72, 12],
+        tune_cache=cache,
+    )
+
+    factory.assert_called_once_with(
+        group=comm.group,
+        max_numel=64 * 16160,
+        dtype=torch.bfloat16,
+        # Every count up to 8, the ladder past it and the graph batches.
+        tune_batches=(*range(1, 9), 10, 12, 13, 17, 22, 24, 28, 35, 44, 55, 64),
+        tune_cache=str(cache),
+    )
+    workspace.tune.assert_called_once_with([640, 16160])
+    assert comm.widths == {640, 16160} and comm.max_rows == 64
+
+
+def test_all_gather_widths_include_modules_that_gather_their_own_shards():
+    class Gathering(torch.nn.Module):
+        tp_all_gather_width = 768
+
+    model = torch.nn.Sequential(Gathering(), torch.nn.Linear(2, 2))
+    assert pcie_ipc.all_gather_widths([model]) == {768}
+
+
+@pytest.mark.parametrize(
+    ("shape", "dtype", "expected"),
+    [
+        ((5, 16160), torch.bfloat16, True),
+        ((3, 16160), torch.bfloat16, True),
+        ((6, 16160), torch.bfloat16, False),
+        ((6, 2048), torch.bfloat16, False),
+        ((6, 16160), torch.float32, False),
+    ],
+)
+def test_all_gather_takes_tuned_widths_up_to_the_tuned_rows(shape, dtype, expected):
+    comm = _uninitialized_ag_comm()
+    comm.workspace = Mock()
+    comm.dtype = torch.bfloat16
+    comm.widths = frozenset({16160})
+    comm.max_rows = 5
+    inp = SimpleNamespace(
+        is_cuda=True,
+        is_contiguous=lambda: True,
+        dim=lambda: len(shape),
+        shape=shape,
+        dtype=dtype,
+        data_ptr=lambda: 256,
+    )
+
+    assert comm.should_use(inp) is expected
+
+
+def test_cuda_all_gather_lays_out_pcie_ipc_gather_like_nccl():
+    """The rank-major PCIe IPC gather of `[rows, width]` shards becomes the
+    same `[rows, world * width]` tensor as the NCCL path."""
+    world, rows, width = 4, 3, 8
+    shards = [
+        torch.full((rows, width), float(r)) + torch.arange(rows)[:, None] / 10
+        for r in range(world)
+    ]
+    communicator = cuda_communicator.CudaCommunicator.__new__(
+        cuda_communicator.CudaCommunicator
+    )
+    communicator.world_size = world
+    communicator.int8_ar_comm = None
+    communicator.pynccl_comm = Mock(disabled=False)
+    communicator.fi_pcie_ipc_ag_comm = Mock()
+    communicator.fi_pcie_ipc_ag_comm.should_use.return_value = True
+    communicator.fi_pcie_ipc_ag_comm.all_gather.return_value = torch.cat(shards)
+
+    out = communicator.all_gather(shards[0], dim=-1)
+
+    torch.testing.assert_close(out, torch.cat(shards, dim=-1), rtol=0, atol=0)
+    communicator.pynccl_comm.all_gather.assert_not_called()

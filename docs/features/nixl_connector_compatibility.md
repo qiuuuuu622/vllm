@@ -94,15 +94,22 @@ By default, a **compatibility hash** is checked during handshake. P and D instan
 - `tensor-parallel-size` (heterogeneous TP, subject to model restrictions above)
 - `block-size` (heterogeneous block size, subject to restrictions above)
 - Number of KV cache blocks (determined by available memory on each instance)
-- `num_speculative_tokens` (prefill and decode may use different draft depths)
+- `num_speculative_tokens` (prefill and decode may use different draft depths),
+  except for Mamba2, GDN and KDA hybrid models: their conv state holds
+  `conv_kernel - 1 + num_speculative_tokens` rows, and the handshake refuses a
+  peer with a different row count
 - Draft-model `attention_backend` (each instance auto-selects independently; the
   resulting KV block layout is validated at handshake time rather than via the
   compatibility hash)
 - `prefill_context_kv_only` in the speculative config, set on the prefill instance
-  only (DFlash-based drafters such as DSpark, Model Runner V2): its drafter only
-  writes the context K/V the decode instance reads, so it drafts nothing,
-  reserves no lookahead KV slots and, for draft models that support it, frees
-  the draft weights only drafting reads
+  only (Model Runner V2). DFlash-based drafters such as DSpark write the context
+  K/V needed on decode and can free weights used only for drafting. Drafters
+  that read all prompt K/V from the target, such as Gemma 4 assistants, read
+  only the drafter's config on prefill; the prefill worker loads the target
+  alone. Both modes reserve zero draft lookahead slots, and the decode worker
+  loads and runs the full drafter. Drafters that use target hidden states are
+  hashed by the connector: point the prefill instance at the same draft
+  checkpoint as the decode instance.
 
 ### KV cache layout
 

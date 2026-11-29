@@ -20,8 +20,16 @@ from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
     RoutedExpertsCapturer,
 )
 from vllm.models.deepseek_v41.decoder_replay_layers import DecoderReplayLayers
-from vllm.models.deepseek_v41.nvidia.model_state import DeepseekV41ModelState
+from vllm.models.deepseek_v41.nvidia.model_state import (
+    DeepseekV41ModelState,
+    token_parallel_cache_slot_mappings,
+    token_parallel_shard,
+    token_parallel_window_rows,
+)
+from vllm.models.deepseek_v41.sparse_mla import DeepseekV4FlashMLAMetadataBuilder
 from vllm.sampling_params import SamplingParams
+from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_mapping
+from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
@@ -438,6 +446,50 @@ def test_whole_batch_forwards_get_no_replay_batch(state):
     assert _prepare(state, dummy, CUDAGraphMode.NONE) == (None, None)
 
 
+def test_eager_steps_replay_graphs_trimmed_or_not(state):
+    """An eager step runs the replay layers in a graph when one fits, trimmed or
+    not; a batch no graph fits keeps them on its rows eagerly."""
+    graphs = MagicMock(max_num_tokens=512)
+    state.replay_cudagraphs = [graphs]
+    graphs.dispatch.return_value = BatchExecutionDescriptor(
+        CUDAGraphMode.PIECEWISE, 256, None
+    )
+    short = _input_batch([100, 100], [100, 100], [True, True])
+    replay, _ = _prepare(state, short, CUDAGraphMode.NONE)
+    assert replay.rows.tolist() == list(range(200))
+    assert replay.run_graph is graphs.run
+    assert replay.forward_context.batch_descriptor.num_tokens == 256
+    graphs.max_num_tokens = 128  # no graph fits the untrimmed batch
+    assert _prepare(state, short, CUDAGraphMode.NONE) == (None, None)
+    # Dummy batches keep their rows, as profiling measures them.
+    dummy = _input_batch(QUERY_LENS, SEQ_LENS, [False] * 3)
+    assert _prepare(state, dummy, CUDAGraphMode.NONE) == (None, None)
+
+
+def test_replay_graphs_capture_before_the_first_step(state):
+    """An eager model captures its replay graphs before any step has read the
+    KV cache config, as memory profiling does with a KV connector."""
+    descs = []
+
+    def capture_replay_graphs(prepare, stream):
+        desc = BatchExecutionDescriptor(CUDAGraphMode.PIECEWISE, 256, None)
+        prepare(desc)
+        descs.append(state.decoder_replay_layers.replay_batch)
+
+    graphs = MagicMock(max_num_tokens=512, ubatch_idx=0)
+    graphs.capture_replay_graphs.side_effect = capture_replay_graphs
+    state.replay_cudagraphs = [graphs]
+    block_tables = MagicMock()
+    block_tables.get_dummy_block_tables.return_value = BLOCK_TABLES
+    block_tables.get_dummy_slot_mappings.return_value = _slot_mappings(256)
+    state.capture_inner_cudagraphs(
+        InputBuffers(16, 1024, DEVICE), block_tables, [], GROUPS, None
+    )
+    (replay,) = descs
+    assert replay.run_graph is graphs.run
+    assert replay.forward_context.batch_descriptor.num_tokens == 256
+
+
 @pytest.fixture
 def dp_state(state, monkeypatch):
     """`state` on DP rank 0 of 2; `state.other` sets what rank 1 reports
@@ -515,16 +567,14 @@ def test_zero_prefix_window_warms_gather_and_skips_pad(monkeypatch):
     cfg.model_config.is_multimodal_model = False
     cfg.scheduler_config.max_num_seqs = 16
     cfg.scheduler_config.max_num_batched_tokens = 1024
+    cfg.scheduler_config.max_num_scheduled_tokens = None
+    cfg.scheduler_config.long_prefill_token_threshold = 0
+    cfg.speculative_config = None
     cfg.parallel_config.data_parallel_size = 1
     cfg.parallel_config.prefill_context_parallel_size = 1
     cfg.compilation_config.fast_moe_cold_start = False
     cfg.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
-    layers = SimpleNamespace(
-        window=WINDOW,
-        replay_batch=None,
-        metadata_prefixes=set(),
-        first_swa_prefix="swa",
-    )
+    layers = DecoderReplayLayers(WINDOW, MagicMock(), MagicMock(), set(), "swa")
     model = SimpleNamespace(token_lookback_depth=0, decoder_replay_layers=layers)
     groups = SimpleNamespace(
         kv_cache_groups=[
@@ -558,19 +608,20 @@ def test_zero_prefix_window_warms_gather_and_skips_pad(monkeypatch):
     )
     assert state._replay[0] == 0
     assert calls == {"pad_warmup": 0, "gather_warmup": 1, "pad_launch": 0}
-    assert state._replay_start[:1].tolist() == [16]
+    assert state._replay_start[0][:1].tolist() == [16]
 
 
 def test_dp_ranks_pad_to_one_replay_graph(dp_state):
     """Every rank pads its replay batch to the graph fitting the largest rank's."""
-    dp_state.replay_cudagraphs = MagicMock()
-    dp_state.replay_cudagraphs.dispatch.return_value = BatchExecutionDescriptor(
+    graphs = MagicMock(max_num_tokens=512)
+    dp_state.replay_cudagraphs = [graphs]
+    graphs.dispatch.return_value = BatchExecutionDescriptor(
         CUDAGraphMode.PIECEWISE, 512, None
     )
     dp_state.other = (True, 300)
     batch = _input_batch(QUERY_LENS, SEQ_LENS, PREFILLING)
     replay, _ = _prepare(dp_state, batch, CUDAGraphMode.NONE)
-    assert dp_state.replay_cudagraphs.dispatch.call_args.args[:2] == (3, 300)
+    assert graphs.dispatch.call_args.args[:2] == (3, 300)
     assert replay.forward_context.batch_descriptor.num_tokens == 512
     is_padding = replay.forward_context.is_padding
     assert is_padding.shape == (512,)
@@ -606,17 +657,20 @@ def test_prefill_replays_only_the_prompt_tail(state):
 @pytest.mark.parametrize(
     ("override", "min_remaining"),
     [
-        ({}, 512 + 2 * WINDOW),
-        ({"long_prefill_token_threshold": 640}, None),
-        ({"supports_multimodal_inputs": True}, None),
-        ({"policy": "priority"}, None),
-        ({"max_num_new_slots_for_drafting": 63}, None),  # taken per request
+        ({}, 2 * WINDOW),
+        # Graphs and chunks cut anywhere keep the tail: requires_eager keeps
+        # the continuations that read skipped rows out of graphs.
+        ({"supports_multimodal_inputs": True}, 2 * WINDOW),
+        ({"policy": "priority"}, 2 * WINDOW),
+        ({"cudagraph_mode": CUDAGraphMode.NONE}, 2 * WINDOW),
+        ({"long_prefill_token_threshold": WINDOW}, None),  # a cut within a window
+        ({"max_num_new_slots_for_drafting": 64}, None),  # taken per request
         ({"num_speculative_tokens": 64}, None),  # adaptive verification drops all
     ],
 )
 def test_skipped_tails_stay_out_of_graphs(override, min_remaining):
-    """Chunks whose window reaches past the replayed tail must miss CUDA graphs: a
-    chunk cut short runs with at least its prefill cap less every draft."""
+    """The replayed tail is two windows unless a chunk cut short (its prefill
+    cap less every draft) can fall within one."""
     from vllm.models.deepseek_v41.nvidia import model_state
 
     config = SimpleNamespace(
@@ -636,3 +690,187 @@ def test_skipped_tails_stay_out_of_graphs(override, min_remaining):
     parts = ("model", "compilation", "scheduler", "speculative")
     cfg = SimpleNamespace(**{f"{part}_config": config for part in parts})
     assert model_state._skip_tail_min_remaining(cfg, WINDOW) == min_remaining
+
+
+@pytest.mark.parametrize(
+    ("query_lens", "num_padded"),
+    [
+        ([2278, 2278, 2278, 2280, 3174, 4096], 16384),  # requests cross shards
+        ([5, 3], 8),  # fewer rows than ranks: later shards hold none
+        ([700, 9], 712),  # padding rows past the last request
+    ],
+)
+def test_token_parallel_shards_cover_every_row_once(query_lens, num_padded):
+    """Each rank's share cuts requests to their rows inside it; together the
+    shares hold every row once, and a request's rows before, inside and past a
+    share add up to its query length."""
+    tp_size = 8
+    query_start_loc = np.concatenate(([0], np.cumsum(query_lens)))
+    num_tokens = int(query_start_loc[-1])
+    rows_seen = np.zeros(num_tokens, dtype=np.int64)
+    for rank in range(tp_size):
+        selected, local_lens, later, shard = token_parallel_shard(
+            query_start_loc, num_tokens, num_padded, tp_size, rank
+        )
+        assert shard == -(-num_padded // tp_size)
+        lo = rank * shard
+        if not local_lens.any():
+            # An empty share keeps one request with no rows.
+            assert selected.tolist() == [0] and local_lens.tolist() == [0]
+            continue
+        assert (local_lens > 0).all()
+        for req, n, past in zip(selected, local_lens, later):
+            start = max(lo, int(query_start_loc[req]))
+            rows_seen[start : start + n] += 1
+            before = start - int(query_start_loc[req])
+            assert before + n + past == query_lens[req]
+    assert (rows_seen == 1).all()
+
+
+@pytest.mark.parametrize(
+    ("query_lens", "window"),
+    [
+        ([700, 9], 128),
+        ([3000, 50, 4000], 128),
+        ([2048] * 3, 128),
+        ([100] * 10, 128),  # shares shorter than the window
+        ([5, 300, 7], 64),
+    ],
+)
+def test_token_parallel_window_rows_cover_every_cross_rank_read(query_lens, window):
+    """The rows a rank exports are every row another rank's window reads in
+    this step and every request's last window rows, which its next chunk or
+    the decoder reads; only those."""
+    tp_size = 8
+    query_start_loc = np.concatenate(([0], np.cumsum(query_lens)))
+    num_tokens = int(query_start_loc[-1])
+    shard = -(-num_tokens // tp_size)
+    per_rank = token_parallel_window_rows(
+        query_start_loc, num_tokens, shard, tp_size, window
+    )
+    exported = np.zeros(tp_size * shard, dtype=bool)
+    for rank, rows in enumerate(per_rank):
+        assert (rows < shard).all() and (np.diff(rows) > 0).all()
+        exported[rank * shard + rows] = True
+    needed = np.zeros_like(exported)
+    owner = np.arange(num_tokens) // shard
+    for start, end in zip(query_start_loc[:-1], query_start_loc[1:]):
+        needed[max(start, end - window) : end] = True
+        for q in range(start, end):
+            reads = np.arange(max(start, q - window), q)
+            needed[reads[owner[reads] != owner[q]]] = True
+    assert (exported == needed).all()
+
+
+@pytest.mark.parametrize(
+    ("query_lens", "num_padded"),
+    [
+        ([2278, 2278, 2278, 2280, 3174, 4096], 16384),
+        ([5, 3], 8),
+        ([700, 9], 712),
+    ],
+)
+@pytest.mark.parametrize("ratio", [2, 4])
+def test_token_parallel_compressed_slots_match_the_shards(
+    query_lens, num_padded, ratio
+):
+    """The compressed slot mapping each rank computes over the whole batch is
+    the ranks' shard mappings in rank order, which the builders used to
+    gather: positions, replayed (PAD) rows and padding included."""
+    tp_size, num_states = 8, 16
+    num_reqs = len(query_lens)
+    query_start_loc = np.concatenate(([0], np.cumsum(query_lens))).astype(np.int32)
+    num_tokens = int(query_start_loc[-1])
+    seq_lens = np.array(query_lens, dtype=np.int32) + np.arange(num_reqs) * 37
+    # Blocks of `num_states` compressed states each.
+    max_blocks = -(-int(seq_lens.max()) // (ratio * num_states)) + 1
+    block_table = torch.randperm(num_reqs * max_blocks, dtype=torch.int32).view(
+        num_reqs, max_blocks
+    )
+    block_table[0, -1] = -1  # unallocated tail
+    shard = -(-num_padded // tp_size)
+    slots = torch.full((1, tp_size * shard), PAD_SLOT_ID, dtype=torch.int64)
+    slots[0, :num_tokens] = torch.arange(num_tokens) + 1000
+    slots[0, 3:num_tokens:11] = PAD_SLOT_ID  # replayed rows
+    slots = slots.to(DEVICE)
+    qsl_gpu = torch.from_numpy(query_start_loc).to(DEVICE)
+    seq_lens_gpu = torch.from_numpy(seq_lens).to(DEVICE)
+    block_table = block_table.to(DEVICE)
+
+    builder = object.__new__(DeepseekV4FlashMLAMetadataBuilder)
+    builder.compress_ratio = ratio
+    builder.kv_cache_spec = SimpleNamespace(num_states=num_states)
+    group = SimpleNamespace(
+        metadata_builders=[builder], get_metadata_builder=lambda ubatch_idx: builder
+    )
+    batch = SimpleNamespace(
+        num_reqs_after_padding=num_reqs,
+        query_start_loc=qsl_gpu,
+        seq_lens=seq_lens_gpu,
+    )
+    full = token_parallel_cache_slot_mappings(
+        [[group]], 0, batch, (block_table,), slots
+    )[id(builder)]
+
+    shards = []
+    for rank in range(tp_size):
+        selected, local_lens, later, _ = token_parallel_shard(
+            query_start_loc, num_tokens, num_padded, tp_size, rank
+        )
+        local_qsl = np.concatenate(([0], np.cumsum(local_lens))).astype(np.int32)
+        out = torch.empty(shard, dtype=torch.int64, device=DEVICE)
+        get_compressed_slot_mapping(
+            int(local_lens.sum()),
+            slots[0, rank * shard : (rank + 1) * shard],
+            torch.from_numpy(local_qsl).to(DEVICE),
+            torch.from_numpy(seq_lens[selected] - later).to(DEVICE),
+            block_table[torch.from_numpy(selected).to(DEVICE)].clamp(min=0),
+            num_states,
+            ratio,
+            out=out,
+        )
+        shards.append(out)
+    assert torch.equal(full, torch.cat(shards))
+
+
+@pytest.mark.parametrize(
+    "mode,max_size,expected",
+    [
+        (CUDAGraphMode.NONE, 512, 0),
+        (CUDAGraphMode.FULL_AND_PIECEWISE, 512, 513),
+        (CUDAGraphMode.PIECEWISE, 64, 65),
+    ],
+)
+def test_graph_covered_steps_leave_token_parallelism(mode, max_size, expected):
+    """Steps a CUDA graph covers run the token-parallel layers on every row."""
+    from vllm.models.deepseek_v41.nvidia.model import token_parallel_min_tokens
+
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=mode, max_cudagraph_capture_size=max_size
+        )
+    )
+    assert token_parallel_min_tokens(config) == expected
+
+
+@pytest.mark.parametrize(
+    "computed,expected",
+    [
+        (0, False),  # a prompt's first chunk replays every row it computes
+        (1000, True),  # a continuation before the tail reads skipped rows
+        (3800, True),  # inside the tail's first window
+        (3900, False),  # past it: every row in its window replayed
+    ],
+)
+def test_continuations_reading_skipped_rows_run_eager(computed, expected):
+    from vllm.models.deepseek_v41.nvidia.model_state import DeepseekV41ModelState
+
+    state = object.__new__(DeepseekV41ModelState)
+    state._skip_tail_min_remaining = 1000  # tail starts at token 3000
+    state.decoder_replay_layers = SimpleNamespace(window=900)
+    assert (
+        state.requires_eager(
+            np.array([4000, 50]), np.array([computed, 0]), np.array([True, True])
+        )
+        is expected
+    )

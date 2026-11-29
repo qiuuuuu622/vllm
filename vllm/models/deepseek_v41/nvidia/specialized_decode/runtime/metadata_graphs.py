@@ -11,9 +11,10 @@ serves, and replays it on the steps of that shape, returning the metadata
 objects captured with it. A step of a shape without a recording builds its
 metadata eagerly.
 
-The specialized decode records the builds of its FlashInfer backends; SM80 and
-SM90 record those of their own SWA and indexer backends and of the stock
-FlashMLA and indexer builders they keep (`DeepseekV41MetadataGraphModelState`).
+The specialized decode and SM12x record the builds of the FlashInfer backends;
+SM80 and SM90 record those of their own SWA and indexer backends and of the
+stock FlashMLA and indexer builders they keep
+(`DeepseekV41MetadataGraphModelState`).
 """
 
 from collections.abc import Callable, Sequence

@@ -476,6 +476,21 @@ class KVConnectorBase_V1(ABC):
             finished_recving=set(finished_recving or ()),
         )
 
+    def has_pending_recving(self) -> bool:
+        """Whether `poll_finished_recving()` may return anything."""
+        return False
+
+    def poll_finished_recving(self) -> set[str]:
+        """Pop receives that completed successfully since the last poll.
+
+        Called on the worker thread before scheduling, including between RPCs
+        with mp. Returned requests must have all writes to their KV complete,
+        since an aborted request's blocks are freed once it is reported.
+        Report each load at most once, never again through
+        `get_transfer_results()`. Failed receives stay on the regular path.
+        """
+        return set()
+
     def get_block_ids_with_load_errors(self) -> set[int]:
         """Get the set of block IDs that failed to load.
 
@@ -672,6 +687,16 @@ class KVConnectorBase_V1(ABC):
         bookkeeping. The default implementation is a no-op.
         """
         return
+
+    def is_lookup_pending(self, request: "Request") -> bool:
+        """Whether `get_num_new_matched_tokens` would return None for this
+        request now, an asynchronous prefix lookup still being in flight.
+
+        The scheduler skips such a request this step, so it takes no share of
+        the step's token budget. Called for every waiting request on each
+        step: must be cheap and free of side effects.
+        """
+        return False
 
     def may_load_async(self, request: "Request") -> bool:
         """Whether `get_num_new_matched_tokens` may return

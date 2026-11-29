@@ -17,6 +17,10 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
 )
 from vllm.logger import init_logger
+from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
+    low_batch_bf16_gemm,
+    register_low_batch_shape,
+)
 from vllm.model_executor.layers.layernorm import LayerNorm, RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -24,10 +28,12 @@ from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.mla import MLAModules, MultiHeadLatentAttentionWrapper
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.model_executor.layers.quantization.dequant_linear import bf16_linear
+from vllm.model_executor.layers.quantization.online.fp8 import OnlineLinearBase
 from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding, get_rope
 from vllm.model_executor.layers.sparse_attn_indexer import (
     fuse_indexer_wk_weights_proj,
@@ -39,11 +45,23 @@ from vllm.model_executor.models.deepseek_v2 import (
     yarn_get_mscale,
 )
 from vllm.model_executor.utils import maybe_disable_graph_partition, refill_derived
-from vllm.models.glm5next.nvidia.ops.kpool_compress import fwht128_quant_fp8
+from vllm.models.common.ops import fused_q_kv_rmsnorm
+from vllm.models.common.ops.sequence_parallel import sp_all_gather
+from vllm.models.glm5next.common.sparse_indexer import (
+    MXFP4_BLOCK_SIZE,
+    _gather_kpool_prefill_kernel,
+)
+from vllm.models.glm5next.nvidia.ops.kpool_compress import (
+    fwht128_quant_fp8,
+    fwht128_quant_mxfp4,
+)
 from vllm.models.glm5next.sparse_indexer import SparseAttnIndexerKpool
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv, next_power_of_2
-from vllm.v1.attention.backends.mla.indexer import Glm5NextIndexerBackend
+from vllm.v1.attention.backends.mla.indexer import (
+    Glm5NextIndexerBackend,
+    dsa_indexer_uses_fp4,
+)
 from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -80,6 +98,15 @@ def _fused_indexer_weight_scale(
     # Fuse the weight-scaling muls (was 2 kernels) into one. `scale` folds
     # softmax_scale (head_dim**-0.5) and n_head**-0.5 into a single constant.
     return (weights.unsqueeze(-1) * q_scale * scale).squeeze(-1)
+
+
+@torch.compile(**_INDEXER_COMPILE)
+def _fused_indexer_weight_scale_fp4(
+    weights: torch.Tensor, scale: float
+) -> torch.Tensor:
+    # MXFP4 applies per-32 UE8M0 Q/K scales inside the MMA, so weights carry
+    # only softmax_scale * n_head**-0.5.
+    return weights * scale
 
 
 @torch.compile(**_INDEXER_COMPILE)
@@ -206,10 +233,25 @@ class Glm5NextIndexerWkWeightsLinear(MergedColumnParallelLinear):
     """Fused `wk`/`weights_proj`: returns `k` and the FP32 head gate.
 
     BF16 error in the gate can change near-tie pool rankings on long-context
-    tasks, so it is recomputed in FP32 from a copy built after loading.
+    tasks, so the gate accumulates and outputs in FP32 (`low_batch_bf16_gemm`
+    with FP32 accumulation on SM12x decode batches, or `torch.mm` against an
+    FP32 weight copy built after loading). For the standard unquantized BF16
+    path, `wk` projects only its own rows instead of computing and discarding
+    the BF16 gate columns.
     """
 
     _gate_weight_fp32: torch.Tensor | None = None
+
+    def __init__(self, input_size: int, output_sizes: list[int], **kwargs) -> None:
+        super().__init__(input_size, output_sizes, **kwargs)
+        if (
+            len(output_sizes) == 2
+            and isinstance(self.quant_method, UnquantizedLinearMethod)
+            and self.bias is None
+            and self.tp_size == 1
+        ):
+            register_low_batch_shape(input_size, output_sizes[0], torch.bfloat16)
+            register_low_batch_shape(input_size, output_sizes[1], torch.float32)
 
     def process_weights_after_loading(self) -> None:
         """Build the FP32 gate weight from the loaded weights; reloads refill it
@@ -220,7 +262,23 @@ class Glm5NextIndexerWkWeightsLinear(MergedColumnParallelLinear):
 
     def forward(self, input_: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         head_dim = self.output_sizes[0]
+        if (
+            isinstance(self.quant_method, UnquantizedLinearMethod)
+            and self.bias is None
+            and self.tp_size == 1
+        ):
+            wk_weight = self.weight[:head_dim]
+            gate_weight = self.weight[head_dim:]
+            k = low_batch_bf16_gemm(input_, wk_weight, input_.dtype)
+            if k is None:
+                k = F.linear(input_, wk_weight)
+            weights = low_batch_bf16_gemm(input_, gate_weight, torch.float32)
+            if weights is None:
+                assert self._gate_weight_fp32 is not None
+                weights = torch.mm(input_.float(), self._gate_weight_fp32)
+            return k, weights
         kw, _ = super().forward(input_)
+        assert self._gate_weight_fp32 is not None
         return kw[:, :head_dim], torch.mm(input_.float(), self._gate_weight_fp32)
 
 
@@ -264,6 +322,7 @@ class Indexer(nn.Module):
         self.index_kpool_compress_gate = nn.Parameter(
             torch.empty(self.head_dim, hidden_size, dtype=torch.bfloat16)
         )
+        register_low_batch_shape(hidden_size, self.head_dim, torch.bfloat16)
 
         # no tensor parallel, just replicated
         self.wq_b = ReplicatedLinear(
@@ -289,14 +348,21 @@ class Indexer(nn.Module):
         # quant (see forward: fwht128_quant_fp8) -- no precomputed matrix.
 
         self.scale_fmt = "ue8m0"
-        self.quant_block_size = 128  # TODO: get from config
+        self.use_fp4_cache = dsa_indexer_uses_fp4(vllm_config)
+        if self.use_fp4_cache:
+            self.quant_block_size = MXFP4_BLOCK_SIZE
+            k_cache_head_dim = self.head_dim // 2 + self.head_dim // MXFP4_BLOCK_SIZE
+        else:
+            self.quant_block_size = 128  # TODO: get from config
+            k_cache_head_dim = (
+                self.head_dim + self.head_dim // self.quant_block_size * 4
+            )
         self.topk_indices_buffer = topk_indices_buffer
 
-        # NOTE: (zyongye) we use fp8 naive cache,
-        #       where we store value in fp8 and scale in fp32
-        #       per self.quant_block_size element
+        # FP8: head_dim bytes e4m3 + 4 bytes fp32 scale = 132 B/pool.
+        # MXFP4: head_dim/2 bytes e2m1 + head_dim/32 bytes ue8m0 = 68 B/pool.
         self.k_cache = Glm5NextIndexerCache(
-            head_dim=self.head_dim + self.head_dim // self.quant_block_size * 4,
+            head_dim=k_cache_head_dim,
             dtype=torch.uint8,
             prefix=f"{prefix}.k_cache",
             cache_config=cache_config,
@@ -329,7 +395,14 @@ class Indexer(nn.Module):
             self.max_pool_len,
             self.max_total_seq_len,
             self.topk_indices_buffer,
+            use_fp4_cache=self.use_fp4_cache,
             tail_cache=self.tail_cache,
+        )
+        _gather_kpool_prefill_kernel.register_warmup(
+            tail_cache=self.tail_cache,
+            head_dim=self.head_dim,
+            kpool=self.index_kpool,
+            dtype=torch.bfloat16,
         )
 
     def process_weights_after_loading(self) -> None:
@@ -337,13 +410,32 @@ class Indexer(nn.Module):
         fuse_indexer_wk_weights_proj(self)
         self.wk_weights_proj.process_weights_after_loading()
 
+    def project_inputs(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        k, weights = self.wk_weights_proj(hidden_states)
+        gate_score = low_batch_bf16_gemm(
+            hidden_states, self.index_kpool_compress_gate, hidden_states.dtype
+        )
+        if gate_score is None:
+            gate_score = F.linear(hidden_states, self.index_kpool_compress_gate)
+        return k, weights, gate_score
+
     def forward(
-        self, hidden_states: torch.Tensor, qr: torch.Tensor, positions, rotary_emb
+        self,
+        hidden_states: torch.Tensor,
+        qr: torch.Tensor,
+        positions,
+        rotary_emb,
+        projected_inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         q, _ = self.wq_b(qr)
         q = q.view(-1, self.n_head, self.head_dim)
-
-        k, weights = self.wk_weights_proj(hidden_states)
+        k, weights, gate_score = (
+            self.project_inputs(hidden_states)
+            if projected_inputs is None
+            else projected_inputs
+        )
 
         k = _fused_indexer_k_norm(
             k, self.k_norm.weight, self.k_norm.bias, self.head_dim, self.k_norm.eps
@@ -373,38 +465,53 @@ class Indexer(nn.Module):
         # nope), so skip the rope split / rotary / cat entirely; otherwise the
         # split/reshape would build 0-element tensors (breaks dynamo tracing).
 
-        # Rotate Q into the cached K basis before computing fp8 MQA logits.
+        # Rotate Q into the cached K basis before computing MQA logits.
         # Fusing the fp32 FWHT and quantization avoids an intermediate HBM
         # round-trip and bf16 matrix-rounding bias.
-        assert self.head_dim == 128 and self.quant_block_size == 128
+        assert self.head_dim == 128
         assert self.scale_fmt == "ue8m0"
         q = q.view(-1, self.head_dim)
-        q_fp8, q_scale = fwht128_quant_fp8(q)
-        q_fp8 = q_fp8.view(-1, self.n_head, self.head_dim)
-        q_scale = q_scale.view(-1, self.n_head, 1)
+        if self.use_fp4_cache:
+            assert self.quant_block_size == MXFP4_BLOCK_SIZE
+            q_fp4, q_scale = fwht128_quant_mxfp4(q)
+            q_fp4 = q_fp4.view(-1, self.n_head, self.head_dim // 2)
+            q_scale = q_scale.view(-1, self.n_head, self.head_dim // MXFP4_BLOCK_SIZE)
+            weights = _fused_indexer_weight_scale_fp4(
+                weights, self.softmax_scale * self.n_head**-0.5
+            )
+            if self.n_head < 32:
+                pad = 32 - self.n_head
+                q_fp4 = _pad_indexer_heads(q_fp4, pad)
+                q_scale = _pad_indexer_heads(q_scale, pad)
+                weights = _pad_indexer_heads(weights, pad)
+            q_quant: torch.Tensor | tuple[torch.Tensor, torch.Tensor] = (
+                q_fp4,
+                q_scale,
+            )
+        else:
+            assert self.quant_block_size == 128
+            q_fp8, q_scale = fwht128_quant_fp8(q)
+            q_fp8 = q_fp8.view(-1, self.n_head, self.head_dim)
+            q_scale = q_scale.view(-1, self.n_head, 1)
 
-        weights = _fused_indexer_weight_scale(
-            weights, q_scale, self.softmax_scale * self.n_head**-0.5
-        )
+            weights = _fused_indexer_weight_scale(
+                weights, q_scale, self.softmax_scale * self.n_head**-0.5
+            )
 
-        # kpool: per-token gate score driving the softmax-weighted pool. Computed
-        # from the same hidden_states that produced `k`, so it stays token-aligned.
-        # F.linear(x, gate) = x @ gate.T  with gate [head_dim, hidden_size].
-        gate_score = F.linear(hidden_states, self.index_kpool_compress_gate)
-
-        # DeepGEMM's MQA-logits kernels (fp8_mqa_logits /
-        # fp8_fp4_paged_mqa_logits) require num_heads in {32, 64}; this
-        # checkpoint uses index_n_heads=16. Zero-pad q and the per-head
-        # weights: logits are a weights-weighted sum over heads, so
-        # zero-weight padded heads contribute exactly nothing.
-        if self.n_head < 32:
-            pad = 32 - self.n_head
-            q_fp8 = _pad_indexer_heads(q_fp8, pad)
-            weights = _pad_indexer_heads(weights, pad)
+            # DeepGEMM's MQA-logits kernels (fp8_mqa_logits /
+            # fp8_fp4_paged_mqa_logits) require num_heads in {32, 64}; this
+            # checkpoint uses index_n_heads=16. Zero-pad q and the per-head
+            # weights: logits are a weights-weighted sum over heads, so
+            # zero-weight padded heads contribute exactly nothing.
+            if self.n_head < 32:
+                pad = 32 - self.n_head
+                q_fp8 = _pad_indexer_heads(q_fp8, pad)
+                weights = _pad_indexer_heads(weights, pad)
+            q_quant = q_fp8
 
         return self.indexer_op(
             hidden_states,
-            q_fp8,
+            q_quant,
             k,
             weights,
             gate_score=gate_score,
@@ -434,6 +541,7 @@ class Glm5NextMLAAttention(nn.Module):
         input_size: int | None = None,
         skip_rope: bool | None = False,
         shardq_eligible: bool = False,
+        sequence_parallel_input: bool = False,
     ) -> None:
         super().__init__()
         self.hidden_size = hidden_size
@@ -441,6 +549,7 @@ class Glm5NextMLAAttention(nn.Module):
         self.qk_rope_head_dim = qk_rope_head_dim
         self.qk_head_dim = qk_nope_head_dim + qk_rope_head_dim
         self.v_head_dim = v_head_dim
+        self.sequence_parallel_input = sequence_parallel_input
 
         self.q_lora_rank = q_lora_rank
         self.kv_lora_rank = kv_lora_rank
@@ -459,9 +568,13 @@ class Glm5NextMLAAttention(nn.Module):
 
         def proj(build: Callable[..., LinearBase]) -> LinearBase:
             # Without a quant_config, the model runs these projections in
-            # BF16; a quantized checkpoint may store them in FP8.
+            # BF16; a quantized checkpoint may store them in FP8. A layer that
+            # online quantization targets explicitly keeps that method.
             if quant_config is not None:
                 return build(quant_config=quant_config)
+            layer = build(quant_config=vllm_config.quant_config)
+            if isinstance(layer.quant_method, OnlineLinearBase):
+                return layer
             return bf16_linear(build, vllm_config.quant_config)
 
         if self.q_lora_rank is not None:
@@ -620,5 +733,55 @@ class Glm5NextMLAAttention(nn.Module):
     def forward(
         self, hidden_states: torch.Tensor, positions: torch.Tensor
     ) -> torch.Tensor:
+        if self.sequence_parallel_input:
+            if positions.shape[0] >= 512:
+                return self.forward_sequence_parallel(hidden_states, positions)
+            hidden_states = sp_all_gather(hidden_states)[: positions.shape[0]]
         # The wrapper also runs the sparse indexer before MLA attention.
         return self.mla_attn(positions, hidden_states)
+
+    def forward_sequence_parallel(
+        self, hidden_states: torch.Tensor, positions: torch.Tensor
+    ) -> torch.Tensor:
+        assert self.q_lora_rank is not None and self.indexer is not None
+        qkv, _ = self.fused_qkv_a_proj(hidden_states)
+        k, weights, gate_score = self.indexer.project_inputs(hidden_states)
+        # Reinterpret the FP32 head gates to preserve their precision in BF16 storage.
+        projections = (qkv, k, gate_score, weights.view(torch.bfloat16))
+        gathered = sp_all_gather(torch.cat(projections, dim=-1))[: positions.shape[0]]
+        qkv, k, gate_score, weights_bits = gathered.split(
+            [x.shape[-1] for x in projections], dim=-1
+        )
+        q_c, kv_c, k_pe = qkv.split(
+            [self.q_lora_rank, self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
+        )
+        q_c, kv_c = fused_q_kv_rmsnorm(
+            q_c,
+            kv_c,
+            self.q_a_layernorm.weight.data,
+            self.kv_a_layernorm.weight.data,
+            self.q_a_layernorm.variance_epsilon,
+        )
+        q = self.q_b_proj(q_c)[0].view(-1, self.num_local_heads, self.qk_head_dim)
+        k_pe = k_pe.unsqueeze(1)
+        if self.rotary_emb is not None:
+            q[..., self.qk_nope_head_dim :], k_pe = self.rotary_emb(
+                positions, q[..., self.qk_nope_head_dim :], k_pe
+            )
+        # The indexer op only needs a full-length tensor for its shape/device.
+        self.indexer(
+            qkv,
+            q_c,
+            positions,
+            self.indexer_rope_emb,
+            projected_inputs=(k, weights_bits.view(torch.float32), gate_score),
+        )
+        attn = self.mla_attn.mla_attn
+        attn.impl.record_logical_topk_ready()  # type: ignore[attr-defined]
+        attn_out = attn(
+            q,
+            kv_c,
+            k_pe,
+            output_shape=(positions.shape[0], self.num_local_heads * self.v_head_dim),
+        )
+        return self.o_proj(attn_out)[0]

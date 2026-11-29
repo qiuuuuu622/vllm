@@ -330,6 +330,11 @@ class Executor(ABC):
             if error is not None:
                 raise RuntimeError(f"Forward probe failed on worker {rank}: {error}")
 
+    def take_early_finished_recving(self) -> set[str] | None:
+        """Requests whose remote KV loads finished, reported by the workers
+        ahead of the step outputs (see `KVTransferConfig.enable_early_recv`)."""
+        return None
+
     def take_draft_token_ids(self) -> DraftTokenIds | None:
         output: list[DraftTokenIds] = self.collective_rpc("take_draft_token_ids")
         return output[0]

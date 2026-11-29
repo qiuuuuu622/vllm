@@ -149,24 +149,49 @@ def _warmup_ll_bf16_router_gemm(model: torch.nn.Module) -> None:
         is_available as is_ll_bf16_gemm_available,
     )
     from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
+        ll_bf16_gemm_c1_pdl_kernel,
         ll_bf16_gemm_kernel,
+        low_batch_warmup_shapes_by_dtype,
     )
 
     if not is_ll_bf16_gemm_available():
         return
 
-    shapes = _ll_bf16_router_shapes_from_model(model)
-    if not shapes:
+    shapes_by_dtype: dict[torch.dtype, set[tuple[int, int]]] = {}
+    router_shapes = _ll_bf16_router_shapes_from_model(model)
+    if router_shapes:
+        shapes_by_dtype.setdefault(torch.float32, set()).update(router_shapes)
+    for out_dtype, low_shapes in low_batch_warmup_shapes_by_dtype().items():
+        if low_shapes:
+            shapes_by_dtype.setdefault(out_dtype, set()).update(low_shapes)
+
+    if not shapes_by_dtype:
         logger.debug_once(
             "Skipping ll_bf16 router GEMM warmup: no bf16 GateLinear shapes found."
         )
         return
 
-    logger.info_once("Warming up ll_bf16 router GEMM kernels for shapes: %s.", shapes)
-    ll_bf16_gemm_kernel.warmup(
-        shapes=shapes,
-        m_values=_LL_BF16_WARMUP_M_RANGE,
-    )
+    non_c1_m_values = tuple(m for m in _LL_BF16_WARMUP_M_RANGE if m != 1)
+    warm_c1 = 1 in _LL_BF16_WARMUP_M_RANGE
+    for out_dtype, shape_set in shapes_by_dtype.items():
+        shapes = tuple(sorted(shape_set))
+        logger.info_once(
+            "Warming up ll_bf16 GEMM kernels (%s) for shapes: %s.",
+            out_dtype,
+            shapes,
+        )
+        if non_c1_m_values:
+            ll_bf16_gemm_kernel.warmup(
+                shapes=shapes,
+                m_values=non_c1_m_values,
+                output_dtype=out_dtype,
+            )
+        if warm_c1:
+            ll_bf16_gemm_c1_pdl_kernel.warmup(
+                shapes=shapes,
+                m_values=(1,),
+                output_dtype=out_dtype,
+            )
 
 
 def _warmup_skinny_gemm(model: torch.nn.Module) -> None:
@@ -383,7 +408,7 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
 
         minimax_m3_msa_warmup(worker)
 
-    # Allocate the exact decode-sized workspace, autotune cache misses, and
+    # Allocate the exact decode-sized workspaces, autotune cache misses, and
     # resolve every CUDA Graph bucket before capture begins.
     # Lazy import: flashinfer_pcie_ipc_all_reduce imports flashinfer.comm,
     # which initializes CUDA at import time and must not run at module scope.
@@ -392,7 +417,7 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
             flashinfer_pcie_ipc_all_reduce,
         )
 
-        flashinfer_pcie_ipc_all_reduce.warmup_flashinfer_pcie_ipc_allreduce(worker)
+        flashinfer_pcie_ipc_all_reduce.warmup_flashinfer_pcie_ipc(worker)
 
     enable_flashinfer_autotune = (
         worker.vllm_config.kernel_config.enable_flashinfer_autotune

@@ -2,16 +2,17 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Microbatching (DBO) helpers for the V2 GPU model runner."""
 
+import functools
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import ExitStack
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import numpy as np
 import torch
 
-from vllm.config import CUDAGraphMode, VllmConfig
+from vllm.config import CUDAGraphMode, VllmConfig, get_layers_from_vllm_config
 from vllm.distributed import get_dcp_group, get_tp_group
 from vllm.forward_context import (
     DPMetadata,
@@ -47,15 +48,149 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+# A request-boundary split leaves each microbatch at least this share of the
+# tokens; a lopsided split has nothing to overlap and runs as one batch.
+_MIN_UBATCH_TOKEN_SHARE = 0.25
+# A request boundary this balanced is taken over a split inside a request.
+_BALANCED_UBATCH_TOKEN_SHARE = 0.45
+
+
+def request_boundary_split(num_scheduled_tokens: np.ndarray) -> int | None:
+    """Token index of the request boundary nearest the batch midpoint.
+
+    None when no boundary leaves both halves `_MIN_UBATCH_TOKEN_SHARE` of the
+    tokens, including single-request batches.
+    """
+    cu_num_tokens = np.cumsum(num_scheduled_tokens)
+    if len(cu_num_tokens) < 2:
+        return None
+    total = int(cu_num_tokens[-1])
+    boundaries = cu_num_tokens[:-1]
+    split = int(boundaries[np.abs(boundaries - total / 2).argmin()])
+    if min(split, total - split) < _MIN_UBATCH_TOKEN_SHARE * total:
+        return None
+    return split
+
+
+def recurrent_split_point(
+    num_scheduled_tokens: np.ndarray,
+    num_computed_tokens: np.ndarray,
+    splittable: np.ndarray,
+    alignment: int | None,
+    spans: Sequence[Sequence[tuple[int, int]]] | None = None,
+) -> int | None:
+    """Token index where a single DP rank splits a batch with recurrent layers.
+
+    The request boundary nearest the midpoint when it leaves each microbatch
+    `_BALANCED_UBATCH_TOKEN_SHARE` of the tokens. Otherwise the more balanced
+    of that boundary and a position inside the prefill holding the midpoint
+    where its sequence reaches a multiple of `alignment` (the Mamba block size
+    in align mode): the later microbatch continues that request from the state
+    the earlier one stores at that position, as a chunked prefill continues
+    across steps. `splittable` marks the requests that may be divided this way.
+    `spans[i]` holds request i's bidirectional ranges (inclusive positions,
+    e.g. image tokens): a split never separates two positions of one range,
+    since the earlier microbatch would attend to KV the later one writes.
+    """
+    split = request_boundary_split(num_scheduled_tokens)
+    if alignment is None:
+        return split
+    cu_num_tokens = np.cumsum(num_scheduled_tokens)
+    total = int(cu_num_tokens[-1])
+    mid = total / 2
+    if split is not None and min(split, total - split) >= (
+        _BALANCED_UBATCH_TOKEN_SHARE * total
+    ):
+        return split
+    inner = _split_inside_request(
+        num_scheduled_tokens, num_computed_tokens, splittable, alignment, spans
+    )
+    if inner is None or (split is not None and abs(split - mid) <= abs(inner - mid)):
+        return split
+    return inner
+
+
+def _split_inside_request(
+    num_scheduled_tokens: np.ndarray,
+    num_computed_tokens: np.ndarray,
+    splittable: np.ndarray,
+    alignment: int,
+    spans: Sequence[Sequence[tuple[int, int]]] | None,
+) -> int | None:
+    """The aligned position nearest the midpoint inside the request holding
+    it (`recurrent_split_point`), or None."""
+    cu_num_tokens = np.cumsum(num_scheduled_tokens)
+    total = int(cu_num_tokens[-1])
+    mid = total / 2
+    req = int(np.searchsorted(cu_num_tokens, mid))
+    if req >= len(cu_num_tokens) or not splittable[req]:
+        return None
+    start = total - int(num_scheduled_tokens[req:].sum())
+    computed = int(num_computed_tokens[req])
+    first = (computed // alignment + 1) * alignment
+    # Before the chunk's last block boundary, so the later part holds the
+    # prompt's prefix-cache checkpoint.
+    last = (computed + int(num_scheduled_tokens[req])) // alignment * alignment
+    positions = np.arange(first, last, alignment)
+    if spans is not None:
+        for lo, hi in spans[req]:
+            positions = positions[(positions <= lo) | (positions > hi)]
+    if positions.size == 0:
+        return None
+    candidates = positions - computed + start
+    split = int(candidates[np.abs(candidates - mid).argmin()])
+    if min(split, total - split) < _MIN_UBATCH_TOKEN_SHARE * total:
+        return None
+    return split
+
+
+def recurrent_split_alignment(vllm_config: VllmConfig) -> int | None:
+    """Sequence positions where a recurrent state may pass between microbatches.
+
+    Without prefix caching a request keeps one running state slot, so any
+    position works. With it, the state is stored per block and only the running
+    state and prefix-cache checkpoints get real slots: both parts of a split
+    prefill run in the chunk's running slot, which layers taking it from the
+    aligned state indices share (`shares_split_prefill_slot`), and the split
+    falls on a block boundary. None: split on request boundaries only.
+    """
+    cache_config = vllm_config.cache_config
+    if not cache_config.enable_prefix_caching:
+        return 1
+    from vllm.model_executor.layers.mamba.abstract import MambaBase
+
+    layers = get_layers_from_vllm_config(vllm_config, cast(type[Any], MambaBase))
+    if layers and all(
+        getattr(layer, "shares_split_prefill_slot", False) for layer in layers.values()
+    ):
+        return cache_config.block_size
+    return None
+
+
+def splittable_prefills(
+    is_prefilling: np.ndarray, prefill_runs_as_decode: np.ndarray | None
+) -> np.ndarray:
+    """Requests a microbatch boundary may cut: prompts that run as prefills."""
+    if prefill_runs_as_decode is None:
+        return is_prefilling
+    return is_prefilling & ~prefill_runs_as_decode
+
+
 class UBatchState(NamedTuple):
     """Per-microbatch inputs for one dual-batch-overlap step."""
 
     slices: UBatchSlices
     forward_contexts: list[ForwardContext]
+    # Per microbatch: tokens of its first request that earlier ones run.
+    continued_tokens: list[int]
 
 
 def create_ubatch_slices(
-    input_batch: InputBatch, num_ubatches: int, uniform_token_count: int | None = None
+    input_batch: InputBatch,
+    num_ubatches: int,
+    uniform_token_count: int | None = None,
+    *,
+    split_point: int | None = None,
 ) -> UBatchSlices:
     """Split a DP-padded batch into the slices its microbatches run on.
 
@@ -68,9 +203,13 @@ def create_ubatch_slices(
     A uniform batch of multi-token queries (spec decode verification) is split
     on a request boundary instead, so each microbatch stays a uniform decode.
     `uniform_token_count` must be agreed across DP ranks.
+
+    A single DP rank can supply a `split_point` where request state can pass
+    from one microbatch to the next.
     """
-    split_point = None
-    if uniform_token_count is not None and uniform_token_count > 1:
+    if split_point is not None:
+        assert num_ubatches == 2 and 0 < split_point < input_batch.num_tokens
+    elif uniform_token_count is not None and uniform_token_count > 1:
         num_tokens = input_batch.num_tokens_after_padding
         reqs_per_ubatch = num_tokens // (uniform_token_count * num_ubatches)
         if reqs_per_ubatch > 0:
@@ -96,6 +235,18 @@ def create_ubatch_slices(
     ]
 
 
+def continued_tokens(
+    num_scheduled_tokens: np.ndarray, ubatch_slices: UBatchSlices
+) -> list[int]:
+    """Per microbatch, the tokens of its first request that earlier
+    microbatches run."""
+    starts = np.concatenate(([0], np.cumsum(num_scheduled_tokens)))
+    return [
+        max(0, s.token_slice.start - int(starts[s.request_slice.start]))
+        for s in ubatch_slices
+    ]
+
+
 def _slice_input_batch(
     input_batch: InputBatch,
     ubatch_slice: UBatchSlice,
@@ -117,8 +268,9 @@ def _slice_input_batch(
     inputs are views of the full batch's buffers.
 
     The sub-batch describes the forward pass only. Sampling runs once over the
-    merged batch, so `logits_indices`, `cu_num_logits` and the draft-token
+    merged batch, so `logits_indices`, `cu_num_logits` and the other draft-token
     fields are carried over unchanged and must not be read off a sub-batch.
+    Per-request draft counts are sliced: hybrid attention metadata reads them.
     """
     assert not ubatch_slice.is_empty(), f"Ubatch slice {ubatch_slice} is empty"
 
@@ -168,6 +320,26 @@ def _slice_input_batch(
     # max_query_len from this array see the microbatch's own lengths.
     num_scheduled_tokens = np.diff(query_start_loc_np)[:num_reqs]
 
+    # A request continued from the previous microbatch has computed the tokens
+    # that microbatch ran.
+    num_computed_tokens_np = input_batch.num_computed_tokens_np[req_start:req_stop]
+    num_computed_prefill_tokens_np = input_batch.num_computed_prefill_tokens_np[
+        req_start:req_stop
+    ]
+    prefill_len_np = input_batch.prefill_len_np[req_start:req_stop]
+    is_prefilling_np = input_batch.is_prefilling_np[req_start:req_stop]
+    has_prefill = input_batch.has_prefill
+    tokens_before = max(0, tok_start - int(input_batch.query_start_loc_np[req_start]))
+    if tokens_before and num_reqs:
+        num_computed_tokens_np = num_computed_tokens_np.copy()
+        num_computed_tokens_np[0] += tokens_before
+        num_computed_prefill_tokens_np = num_computed_prefill_tokens_np.copy()
+        num_computed_prefill_tokens_np[0] = min(
+            num_computed_prefill_tokens_np[0] + tokens_before, prefill_len_np[0]
+        )
+        is_prefilling_np = num_computed_prefill_tokens_np < prefill_len_np
+        has_prefill = bool(is_prefilling_np[:num_reqs].any())
+
     dcp_local_seq_lens = None
     if dcp_size > 1:
         assert dcp_local_seq_lens_buf is not None
@@ -196,12 +368,11 @@ def _slice_input_batch(
         seq_lens=seq_lens,
         seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
         dcp_local_seq_lens=dcp_local_seq_lens,
-        num_computed_tokens_np=input_batch.num_computed_tokens_np[req_start:req_stop],
-        prefill_len_np=input_batch.prefill_len_np[req_start:req_stop],
-        num_computed_prefill_tokens_np=input_batch.num_computed_prefill_tokens_np[
-            req_start:req_stop
-        ],
-        is_prefilling_np=input_batch.is_prefilling_np[req_start:req_stop],
+        num_computed_tokens_np=num_computed_tokens_np,
+        prefill_len_np=prefill_len_np,
+        num_computed_prefill_tokens_np=num_computed_prefill_tokens_np,
+        is_prefilling_np=is_prefilling_np,
+        has_prefill=has_prefill,
         prefill_runs_as_decode_np=(
             None
             if input_batch.prefill_runs_as_decode_np is None
@@ -217,6 +388,15 @@ def _slice_input_batch(
         ),
         max_seq_len_np=None,
         fast_prefill=None,
+        num_draft_tokens_per_req=(
+            None
+            if input_batch.num_draft_tokens_per_req is None
+            else input_batch.num_draft_tokens_per_req[
+                req_start : min(req_stop, input_batch.num_reqs)
+            ]
+        ),
+        req_offset=input_batch.req_offset + req_start,
+        last_req_tokens_after=tokens_truncated if num_reqs else 0,
     )
 
 
@@ -260,10 +440,37 @@ def _slice_seq_lens(
 
 
 def slice_model_inputs(
-    model_inputs: dict[str, Any], token_slice: slice
+    model_inputs: dict[str, Any],
+    ubatch_slice: UBatchSlice,
+    request_inputs: tuple[str, ...] = (),
+    request_history_inputs: tuple[str, ...] = (),
+    *,
+    continued_tokens: int = 0,
 ) -> dict[str, Any]:
-    """Narrow the model's per-token inputs to one microbatch."""
+    """Narrow the model's per-token inputs, and the `request_inputs` indexed
+    by request, to one microbatch.
+
+    `continued_tokens` of the microbatch's first request run in earlier
+    microbatches: its `request_history_inputs` row then ends at the
+    microbatch's first token instead of the chunk's."""
+    token_slice = ubatch_slice.token_slice
     sliced = dict(model_inputs)
+    for key in request_inputs:
+        value = model_inputs.get(key)
+        if value is not None:
+            sliced[key] = value[ubatch_slice.request_slice]
+    if continued_tokens and request_history_inputs:
+        input_ids = model_inputs["input_ids"]
+        assert input_ids is not None
+        start = token_slice.start
+        for key in request_history_inputs:
+            window = sliced.get(key)
+            if window is not None:
+                depth = window.shape[1]
+                available = min(depth, continued_tokens)
+                previous = input_ids[start - available : start].flip(0)
+                first = torch.cat((previous, window[0, : depth - available]))
+                sliced[key] = torch.cat((first.unsqueeze(0), window[1:]))
     for key in ("input_ids", "inputs_embeds"):
         value = model_inputs.get(key)
         if value is not None:
@@ -373,6 +580,11 @@ class UBatchRunner:
             self.num_ubatches,
         )
 
+    @functools.cached_property
+    def recurrent_alignment(self) -> int | None:
+        """Positions where a recurrent state can pass across a prefill split."""
+        return recurrent_split_alignment(self.vllm_config)
+
     def prepare(
         self,
         input_batch: InputBatch,
@@ -381,6 +593,8 @@ class UBatchRunner:
         batch_desc: "BatchExecutionDescriptor",
         dp_sync_state: "DPSyncState | None" = None,
         for_capture: bool = False,
+        *,
+        split_point: int | None = None,
     ) -> UBatchState:
         """Split the batch into the microbatches the step will run on.
 
@@ -399,7 +613,10 @@ class UBatchRunner:
             else dp_sync_state.uniform_token_count
         )
         ubatch_slices = create_ubatch_slices(
-            input_batch, self.num_ubatches, uniform_token_count
+            input_batch,
+            self.num_ubatches,
+            uniform_token_count,
+            split_point=split_point,
         )
 
         attn_metadata = []
@@ -441,6 +658,9 @@ class UBatchRunner:
             slices=ubatch_slices,
             forward_contexts=self._make_forward_contexts(
                 ubatch_slices, attn_metadata, slot_mappings_by_layer, is_padding
+            ),
+            continued_tokens=continued_tokens(
+                input_batch.num_scheduled_tokens, ubatch_slices
             ),
         )
 
@@ -562,12 +782,20 @@ class UBatchRunner:
         stack.enter_context(self.sm_control)
 
         threads = []
-        for ubatch_context, ubatch_slice in zip(ubatch_contexts, ubatch_slices):
+        for ubatch_context, ubatch_slice, continued_tokens in zip(
+            ubatch_contexts, ubatch_slices, ubatch_state.continued_tokens
+        ):
             thread = threading.Thread(
                 target=run_ubatch,
                 args=(
                     ubatch_context,
-                    slice_model_inputs(model_inputs, ubatch_slice.token_slice),
+                    slice_model_inputs(
+                        model_inputs,
+                        ubatch_slice,
+                        self.model_state.request_inputs,
+                        self.model_state.request_history_inputs,
+                        continued_tokens=continued_tokens,
+                    ),
                 ),
             )
             threads.append(thread)

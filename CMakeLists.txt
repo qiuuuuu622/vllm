@@ -1176,10 +1176,13 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     cuda_archs_loose_intersection(FUSED_GDN_DECODE_ARCHS
       "8.0;8.6;8.9;9.0a;10.0f;11.0f;12.0f" "${CUDA_ARCHS}")
   else()
-    # The fused GDN decode kernel needs only cp.async and BF16 math. Only the
-    # family-specific targets (10.0f, 11.0f, 12.0f) need CUDA >= 13.0.
+    # The fused KDA/GDN decode kernels need only cp.async and BF16 math (with
+    # PDL on SM90+). Family-specific targets (10.0f, 11.0f, 12.0f) need
+    # CUDA >= 13.0; on earlier CUDA toolkits use arch-specific suffixes.
+    cuda_archs_loose_intersection(FUSED_KDA_DECODE_ARCHS
+      "9.0a;10.0a;10.3a;12.0a;12.1a" "${CUDA_ARCHS}")
     cuda_archs_loose_intersection(FUSED_GDN_DECODE_ARCHS
-      "8.0;8.6;8.9;9.0a" "${CUDA_ARCHS}")
+      "8.0;8.6;8.9;9.0a;10.0a;10.3a;12.0a;12.1a" "${CUDA_ARCHS}")
   endif()
   if(FUSED_KDA_DECODE_ARCHS)
     set(FUSED_KDA_DECODE_SRC

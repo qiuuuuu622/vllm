@@ -317,6 +317,52 @@ def test_top_k_per_row(
     ), "CUDA top_k_per_row_prefill results don't match torch.topk"
 
 
+@pytest.mark.parametrize("op", ["prefill", "decode"])
+@pytest.mark.parametrize("top_k", [512, 2048])
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="This test requires CUDA")
+@torch.inference_mode()
+def test_top_k_per_row_ranks_nan_last(op: str, top_k: int) -> None:
+    """NaN logits rank as -inf instead of corrupting the selected indices."""
+    set_random_seed(0)
+    torch.set_default_device("cuda:0")
+    num_rows, num_cols = 540, 4100
+    logits = torch.randn(num_rows, num_cols, dtype=torch.float32)
+    logits[torch.rand_like(logits) < 1 / 3] = float("nan")
+    row_starts = torch.zeros(num_rows, dtype=torch.int32)
+    row_ends = torch.full((num_rows,), num_cols, dtype=torch.int32)
+    indices = torch.empty((num_rows, top_k), dtype=torch.int32)
+
+    if op == "prefill":
+        torch.ops._C.top_k_per_row_prefill(
+            logits,
+            row_starts,
+            row_ends,
+            indices,
+            num_rows,
+            logits.stride(0),
+            logits.stride(1),
+            top_k,
+        )
+    else:
+        torch.ops._C.top_k_per_row_decode(
+            logits,
+            1,
+            row_ends,
+            indices,
+            num_rows,
+            logits.stride(0),
+            logits.stride(1),
+            top_k,
+        )
+
+    assert ((indices >= 0) & (indices < num_cols)).all()
+    ordered = logits.nan_to_num(nan=float("-inf"))
+    expected = ordered.topk(top_k, dim=-1).indices.int()
+    assert compare_top_k_results(
+        ordered, indices, expected, row_starts, row_ends, top_k
+    )
+
+
 def _run_top_k_per_row_decode_test(
     top_k: int,
     batch_size: int,

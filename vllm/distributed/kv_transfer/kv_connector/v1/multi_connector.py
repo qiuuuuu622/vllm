@@ -4,12 +4,12 @@ import copy
 from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, TypeVar, cast
+from typing import TYPE_CHECKING, Any, TypeVar, cast, get_args
 
 import torch
 
 from vllm.config import VllmConfig
-from vllm.config.kv_transfer import KVCacheAccess, KVTransferConfig
+from vllm.config.kv_transfer import KVCacheAccess, KVConsumer, KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.base import KVConnectorBaseType
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -189,10 +189,11 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         )
 
         self._connectors: list[KVConnectorBase_V1] = []
-        self._ktc_kv_transfer_config = []
+        self._ktc_kv_transfer_config: list[KVTransferConfig] = []
         for connector_cls, temp_config in self._get_connector_classes_and_configs(
             vllm_config
         ):
+            assert temp_config.kv_transfer_config is not None
             self._connectors.append(connector_cls(temp_config, role, kv_cache_config))
             self._ktc_kv_transfer_config.append(temp_config.kv_transfer_config)
 
@@ -304,11 +305,16 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         )
         assert ktcs is not None
         ret: list[tuple[type[KVConnectorBaseType], VllmConfig]] = []
+        enable_early_recv = vllm_config.kv_transfer_config.enable_early_recv
         for ktc in ktcs:
             temp_config = copy.copy(vllm_config)
             engine_id = ktc.get("engine_id", vllm_config.kv_transfer_config.engine_id)
+            # Children that load KV follow the engine-level early receive
+            # setting; a producer-only child never receives.
+            loads = ktc.get("kv_role") in get_args(KVConsumer)
             temp_config.kv_transfer_config = KVTransferConfig(
-                **ktc, engine_id=engine_id
+                **{**ktc, "enable_early_recv": enable_early_recv and loads},
+                engine_id=engine_id,
             )
             ret.append(
                 (
@@ -459,6 +465,23 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                         self._extra_async_saves[req_id] = extra_pending - 1
         return results
 
+    def _early_recv_connectors(self) -> list[KVConnectorBase_V1]:
+        """The children that report loads early (those that load KV)."""
+        return [
+            c
+            for c, ktc in zip(self._connectors, self._ktc_kv_transfer_config)
+            if ktc.enable_early_recv
+        ]
+
+    def has_pending_recving(self) -> bool:
+        return any(c.has_pending_recving() for c in self._early_recv_connectors())
+
+    def poll_finished_recving(self) -> set[str]:
+        finished_recving: set[str] = set()
+        for c in self._early_recv_connectors():
+            finished_recving |= c.poll_finished_recving()
+        return finished_recving
+
     def get_block_ids_with_load_errors(self) -> set[int]:
         agg_block_ids: set[int] = set()
         for c in self._connectors:
@@ -563,6 +586,9 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     def on_new_request(self, request: "Request") -> None:
         for c in self._connectors:
             c.on_new_request(request)
+
+    def is_lookup_pending(self, request: "Request") -> bool:
+        return any(c.is_lookup_pending(request) for c in self._connectors)
 
     def may_load_async(self, request: "Request") -> bool:
         return any(c.may_load_async(request) for c in self._connectors)

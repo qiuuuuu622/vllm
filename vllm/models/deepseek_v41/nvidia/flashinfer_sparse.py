@@ -42,6 +42,7 @@ from vllm.v1.attention.backend import (
 )
 from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWABackend
 from vllm.v1.kv_cache_interface import KVCacheSpec
+from vllm.v1.worker.ubatching import dbo_token_rows
 
 if TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
@@ -175,9 +176,14 @@ class DeepseekSparseSWAFlashInferMetadataBuilder(DeepseekV41SparseSWAMetadataBui
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
         replay_start: torch.Tensor | None = None,
+        cache_positions: torch.Tensor | None = None,
     ) -> "DeepseekSparseSWAMetadata":
         metadata = super().build(
-            common_prefix_len, common_attn_metadata, fast_build, replay_start
+            common_prefix_len,
+            common_attn_metadata,
+            fast_build,
+            replay_start,
+            cache_positions,
         )
         if not common_attn_metadata.causal and metadata.num_decode_tokens > 0:
             self._fill_noncausal_decode_lens(metadata)
@@ -364,7 +370,7 @@ class DeepseekV4FlashInferMLAAttention(DeepseekV4Attention):
             assert self.topk_indices_buffer is not None
             compressed_kv_cache = swa_k_cache
             decode_compressed_indices = None
-            prefill_topk_indices = self.topk_indices_buffer[
+            prefill_topk_indices = dbo_token_rows(self.topk_indices_buffer)[
                 num_decode_tokens:num_tokens, :0
             ]
             compressed_block_table = None
@@ -381,18 +387,20 @@ class DeepseekV4FlashInferMLAAttention(DeepseekV4Attention):
 
             # Local indices filled by the index-source layer's indexer.
             if num_prefill_tokens > 0:
-                prefill_topk_indices = self.topk_indices_buffer[
+                prefill_topk_indices = dbo_token_rows(self.topk_indices_buffer)[
                     num_decode_tokens:num_tokens
                 ]
                 top_k = prefill_topk_indices.shape[-1]
             else:
-                prefill_topk_indices = self.topk_indices_buffer[:0, :0]
+                prefill_topk_indices = dbo_token_rows(self.topk_indices_buffer)[:0, :0]
                 top_k = 0
 
             decode_compressed_indices_are_local = True
             decode_is_valid_token = swa_metadata.is_valid_token[:num_decode_tokens]
             if num_decode_tokens > 0:
-                decode_compressed_indices = self.topk_indices_buffer[:num_decode_tokens]
+                decode_compressed_indices = dbo_token_rows(self.topk_indices_buffer)[
+                    :num_decode_tokens
+                ]
             else:
                 # Keep the logical width aligned with the mixed-batch case so
                 # pure-prefill steps reuse the same Triton specialization.
@@ -591,6 +599,35 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             return kv_cache
         return kv_cache.unsqueeze(-2)
 
+    @property
+    def _kv_cache_format(self) -> str:
+        return "fp8_dsv41_inline" if self.kv_mxfp8 else "fp8"
+
+    @staticmethod
+    def _row_span(cache: torch.Tensor) -> int:
+        """Rows between blocks of a `(blocks, block_size, 1, record)` cache."""
+        return cache.stride(0) // cache.stride(1)
+
+    def _swa_record_rows(
+        self, metadata: "DeepseekSparseSWAMetadata", phase: str, cache: torch.Tensor
+    ) -> torch.Tensor:
+        """The phase's SWA slots, as FlashInfer reads inline records: rows of
+        the whole cache (`row * record bytes`), whose blocks sit `_row_span`
+        rows apart in the packed layout."""
+        slots = getattr(metadata, f"{phase}_swa_indices")
+        if not self.kv_mxfp8:
+            return slots
+        rows = metadata.record_rows.get(phase)
+        if rows is None:
+            block_size = metadata.block_size
+            rows = torch.where(
+                slots >= 0,
+                slots // block_size * self._row_span(cache) + slots % block_size,
+                slots,
+            )
+            metadata.record_rows[phase] = rows
+        return rows
+
     @classmethod
     def get_padded_num_q_heads(cls, num_heads: int) -> int:
         return pad_to_supported_q_heads(num_heads)
@@ -654,7 +691,8 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         swa_only: bool,
     ) -> None:
         num_decode_tokens = swa_metadata.num_decode_tokens
-        if swa_metadata.num_prefills > 0:
+        # Trimming and token sharding can leave requests with no local tokens.
+        if swa_metadata.num_prefill_tokens > 0:
             self._forward_prefill(
                 q=q[num_decode_tokens:],
                 compressed_k_cache=self_kv_cache,
@@ -663,7 +701,7 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                 attn_metadata=flashmla_metadata,
                 swa_metadata=swa_metadata,
             )
-        if swa_metadata.num_decodes > 0:
+        if num_decode_tokens > 0:
             self._forward_decode(
                 q=q[:num_decode_tokens],
                 kv_cache=self_kv_cache,
@@ -717,6 +755,18 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             attn_metadata.get(self.swa_cache_layer.prefix),
         )
         assert swa_metadata is not None
+
+        if self.use_pcp:
+            # The token shard is padded to the group's shape; attend its real
+            # tokens only.
+            num_tokens = (
+                swa_metadata.num_decode_tokens + swa_metadata.num_prefill_tokens
+            )
+            output[num_tokens:].zero_()
+            if num_tokens == 0:
+                return
+            q = q[:num_tokens]
+            output = output[:num_tokens]
 
         swa_only = self.compress_ratio == 0
         # SWA-only layers have no compressed KV cache; consumers read the kv
@@ -774,24 +824,37 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                 raise RuntimeError(
                     "Compressed-layer decode requires top-k indices from the indexer."
                 )
-            # Local indices filled by the index-source layer's indexer.
-            is_valid = swa_metadata.is_valid_token[:num_decode_tokens]
-            block_size = attn_metadata.block_size // self.compress_ratio
-            global_indices, extra_sparse_lengths = compute_global_topk_indices_and_lens(
-                self.topk_indices_buffer[:num_decode_tokens],
-                swa_metadata.token_to_req_indices,
-                attn_metadata.block_table[:num_decodes],
-                block_size,
-                is_valid,
+            # Local indices filled by the index-source layer's indexer, mapped
+            # once for every layer of this cache group that reuses them.
+            topk_indices = dbo_token_rows(self.topk_indices_buffer)[:num_decode_tokens]
+            key = (
+                self.index_source_layer_id,
+                self.compress_ratio,
+                topk_indices.data_ptr(),
+                num_decode_tokens,
             )
+            cache = attn_metadata.decode_global_topk
+            if key not in cache:
+                assert kv_cache is not None
+                cache[key] = compute_global_topk_indices_and_lens(
+                    topk_indices,
+                    swa_metadata.token_to_req_indices,
+                    attn_metadata.block_table[:num_decodes],
+                    attn_metadata.block_size // self.compress_ratio,
+                    swa_metadata.is_valid_token[:num_decode_tokens],
+                    row_span=self._row_span(self._as_sparse_cache(kv_cache))
+                    if self.kv_mxfp8
+                    else None,
+                )
+            global_indices, extra_sparse_lengths = cache[key]
             extra_sparse_indices = global_indices.view(num_decode_tokens, 1, -1)
 
-        swa_indices = swa_metadata.decode_swa_indices
+        swa_cache = self._as_sparse_cache(self.swa_cache_layer.kv_cache)
+        assert swa_metadata.decode_swa_indices is not None
+        swa_indices = self._swa_record_rows(swa_metadata, "decode", swa_cache)
         swa_lens = swa_metadata.decode_swa_lens
-        assert swa_indices is not None
         assert swa_lens is not None
         q = self._prepare_query(q, output)
-        swa_cache = self._as_sparse_cache(self.swa_cache_layer.kv_cache)
         extra_cache = self._as_sparse_cache(kv_cache) if kv_cache is not None else None
         if extra_cache is not None and extra_sparse_indices is None:
             raise RuntimeError(
@@ -810,6 +873,7 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             swa_topk_lens=swa_lens,
             extra_sparse_indices=extra_sparse_indices,
             extra_sparse_topk_lens=extra_sparse_lengths,
+            kv_cache_format=self._kv_cache_format,
         )
 
     def _forward_prefill(
@@ -849,29 +913,42 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                 raise RuntimeError(
                     "Compressed-layer prefill validity metadata is missing."
                 )
-            # Local indices filled by the index-source layer's indexer.
-            local_topk_indices = self.topk_indices_buffer[
+            # Local indices filled by the index-source layer's indexer, mapped
+            # once for every layer of this cache group that reuses them.
+            local_topk_indices = dbo_token_rows(self.topk_indices_buffer)[
                 num_decode_tokens : num_decode_tokens + num_prefill_tokens
             ]
             prefill_token_slice = slice(
                 num_decode_tokens, num_decode_tokens + num_prefill_tokens
             )
-            block_size = attn_metadata.block_size // self.compress_ratio
-            extra_sparse_indices, extra_sparse_lengths = (
-                compute_global_topk_indices_and_lens(
+            key = (
+                self.index_source_layer_id,
+                self.compress_ratio,
+                local_topk_indices.data_ptr(),
+                num_prefill_tokens,
+            )
+            cache = attn_metadata.prefill_global_topk
+            if key not in cache:
+                cache[key] = compute_global_topk_indices_and_lens(
                     local_topk_indices,
                     swa_metadata.token_to_req_indices[prefill_token_slice],
                     attn_metadata.block_table,
-                    block_size,
+                    attn_metadata.block_size // self.compress_ratio,
                     swa_metadata.is_valid_token[prefill_token_slice],
+                    row_span=self._row_span(self._as_sparse_cache(compressed_k_cache))
+                    if self.kv_mxfp8 and compressed_k_cache is not None
+                    else None,
                 )
-            )
+            extra_sparse_indices, extra_sparse_lengths = cache[key]
 
         assert swa_metadata.prefill_swa_indices is not None
         assert swa_metadata.prefill_swa_lens is not None
 
         q = self._prepare_query(q, output)
         swa_kv_paged = self._as_sparse_cache(swa_k_cache)
+        prefill_swa_indices = self._swa_record_rows(
+            swa_metadata, "prefill", swa_kv_paged
+        )
         if swa_only:
             extra_kv_paged = None
         else:
@@ -893,6 +970,8 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             query_end = (
                 query_start_loc_cpu[num_decodes + chunk_end] - prefill_token_base
             )
+            if query_end == query_start:
+                continue
 
             extra_sparse_indices_chunk = (
                 extra_sparse_indices[query_start:query_end]
@@ -906,7 +985,7 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             )
 
             q_chunk = q[query_start:query_end]
-            swa_indices_chunk = swa_metadata.prefill_swa_indices[query_start:query_end]
+            swa_indices_chunk = prefill_swa_indices[query_start:query_end]
             swa_lens_chunk = swa_metadata.prefill_swa_lens[query_start:query_end]
             if extra_kv_paged is not None and extra_sparse_indices_chunk is None:
                 raise RuntimeError(
@@ -925,4 +1004,5 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                 swa_topk_lens=swa_lens_chunk,
                 extra_sparse_indices=extra_sparse_indices_chunk,
                 extra_sparse_topk_lens=extra_sparse_lengths_chunk,
+                kv_cache_format=self._kv_cache_format,
             )

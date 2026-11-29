@@ -2,13 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Mamba conv-state sub-projection decomposition for KV transfer.
 
-With DS conv state layout (dim, state_len), sub-projections are
-contiguous in memory.  Each D rank reads its slices via separate
-RDMA transfers — no P-side permutation needed.
+Supports both DS `(dim, state_len)` and SD `(state_len, dim)` conv state
+layouts. Each D rank reads its `(Q, K, V)` / `(x, B, C)` slices
+via separate RDMA transfers without P-side permutation:
+  - DS: one contiguous descriptor per sub-projection (3 for Mamba2/GDN/KDA).
+  - SD: one contiguous descriptor per `(row, sub-projection)` pair
+    (`conv_rows * num_projs`, e.g. 9 for 3-row GDN/KDA).
 
 Supported model types:
   - Mamba2: conv = [x, B, C], temporal = (num_heads, head_dim)
-  - GDN (Gated Delta Net): conv = [Q, K, V] (dim(Q)==dim(K)),
+  - GDN (Gated Delta Net / KDA): conv = [Q, K, V] (dim(Q)==dim(K)),
     temporal = (num_v_heads, v_dim, k_dim)
 """
 
@@ -18,6 +21,7 @@ from dataclasses import dataclass
 import torch
 
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import MambaSpec
 
@@ -32,13 +36,19 @@ class MambaConvSplitInfo:
     DS memory layout within one page (contiguous):
       Mamba2: |-- x --|- B -|- C -|  (B == C)
       GDN:    |- Q -|- K -|-- V --|  (dim(Q)==dim(K), V may differ)
+
+    SD memory layout within one page (contiguous per row, sub-projection):
+      row 0:  |- Q_0 -|- K_0 -|-- V_0 --|
+      row 1:  |- Q_1 -|- K_1 -|-- V_1 --|
+      ...
     """
 
-    conv_rows: int  # conv_kernel - 1 (typically 3)
+    conv_rows: int  # conv_kernel - 1 + num_spec (typically 3)
     # Per-rank column counts per sub-projection (x, B, C or Q, K, V).
     local_proj_dims: tuple[int, ...]
-    conv_dtype_size: int  # bytes per element (e.g. 2 for float16)
-    ssm_sizes: tuple[int, int]  # (conv_state_bytes, ssm_state_bytes)
+    conv_dtype_size: int  # bytes per element (e.g. 2 for float16/bfloat16)
+    ssm_sizes: tuple[int, int]  # (ssm_state_offset_bytes, ssm_state_bytes)
+    dim_first: bool = True  # True for DS (dim, rows), False for SD (rows, dim)
 
     @property
     def local_conv_dim(self) -> int:
@@ -53,16 +63,26 @@ class MambaConvSplitInfo:
 
     @property
     def local_conv_offsets(self) -> list[tuple[int, int]]:
-        """(byte_offset, byte_size) of each sub-projection within this
+        """(byte_offset, byte_size) of each sub-projection slice within this
         engine's page.
 
         Used by both P and D for local descriptor registration.
         """
         offsets: list[tuple[int, int]] = []
-        offset = 0
-        for size in self.proj_bytes:
-            offsets.append((offset, size))
-            offset += size
+        if self.dim_first:
+            offset = 0
+            for size in self.proj_bytes:
+                offsets.append((offset, size))
+                offset += size
+            return offsets
+
+        row_stride = self.local_conv_dim * self.conv_dtype_size
+        for row in range(self.conv_rows):
+            col_offset = row * row_stride
+            for dim in self.local_proj_dims:
+                size = dim * self.conv_dtype_size
+                offsets.append((col_offset, size))
+                col_offset += size
         return offsets
 
     def remote_conv_offsets(
@@ -83,21 +103,43 @@ class MambaConvSplitInfo:
 
         """
         offsets: list[tuple[int, int]] = []
+        if self.dim_first:
+            if tp_ratio >= 1:
+                remote_base = 0
+                for size in self.proj_bytes:
+                    offsets.append((remote_base + local_rank_offset * size, size))
+                    remote_base += size * tp_ratio
+            else:
+                # NOTE (ZhanqiuHu): tp_ratio < 0 means P_TP > D_TP, so P pages
+                # are smaller than D's. Local dims are D-sized, but we need
+                # P-sized offsets. Scale down by |tp_ratio|.
+                abs_ratio = -tp_ratio
+                remote_base = 0
+                for size in self.proj_bytes:
+                    remote_size = size // abs_ratio
+                    offsets.append((remote_base, remote_size))
+                    remote_base += remote_size
+            return offsets
+
         if tp_ratio >= 1:
-            remote_base = 0
-            for size in self.proj_bytes:
-                offsets.append((remote_base + local_rank_offset * size, size))
-                remote_base += size * tp_ratio
+            remote_row_stride = self.local_conv_dim * tp_ratio * self.conv_dtype_size
+            for row in range(self.conv_rows):
+                remote_base = row * remote_row_stride
+                for dim in self.local_proj_dims:
+                    size = dim * self.conv_dtype_size
+                    offsets.append((remote_base + local_rank_offset * size, size))
+                    remote_base += size * tp_ratio
         else:
-            # NOTE (ZhanqiuHu): tp_ratio < 0 means P_TP > D_TP, so P pages
-            # are smaller than D's. Local dims are D-sized, but we need
-            # P-sized offsets. Scale down by |tp_ratio|.
             abs_ratio = -tp_ratio
-            remote_base = 0
-            for size in self.proj_bytes:
-                remote_size = size // abs_ratio
-                offsets.append((remote_base, remote_size))
-                remote_base += remote_size
+            remote_row_stride = (
+                self.local_conv_dim // abs_ratio
+            ) * self.conv_dtype_size
+            for row in range(self.conv_rows):
+                remote_base = row * remote_row_stride
+                for dim in self.local_proj_dims:
+                    remote_size = (dim // abs_ratio) * self.conv_dtype_size
+                    offsets.append((remote_base, remote_size))
+                    remote_base += remote_size
         return offsets
 
 
@@ -153,7 +195,10 @@ def derive_mamba_conv_split(
         [],
         dtype=mamba_spec.dtypes[1],  # type: ignore[misc]
     ).element_size()
-    conv_state_bytes = torch.Size(mamba_spec.shapes[0]).numel() * conv_dtype_size
+    conv_state_bytes = round_up(
+        torch.Size(mamba_spec.shapes[0]).numel() * conv_dtype_size,
+        mamba_spec.state_alignment,
+    )
     ssm_state_bytes = torch.Size(mamba_spec.shapes[1]).numel() * ssm_dtype_size
 
     local_proj_dims: tuple[int, ...]
@@ -207,6 +252,7 @@ def derive_mamba_conv_split(
         local_proj_dims=local_proj_dims,
         conv_dtype_size=conv_dtype_size,
         ssm_sizes=(conv_state_bytes, ssm_state_bytes),
+        dim_first=dim_first,
     )
 
 

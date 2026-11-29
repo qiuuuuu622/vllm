@@ -90,6 +90,19 @@ def _duplicate_context_wkv_weights(
         yield f"context_wkv_proj.{match.group(2)}", stacked_weight
 
 
+def dspark_context_kv_modules(model: nn.Module) -> list[nn.Module]:
+    """The modules whose weights `combine_hidden_states` and
+    `precompute_and_store_context_kv` read. With
+    `SpeculativeConfig.prefill_context_kv_only` the other draft weights are
+    freed."""
+    return [
+        model.main_proj,
+        model.main_norm,
+        model.context_wkv_proj,
+        *(layer.attn.kv_norm for layer in model.layers),
+    ]
+
+
 class DSparkDeepseekV4Model(nn.Module):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
@@ -411,6 +424,9 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
 
     def combine_hidden_states(self, aux_hidden_states: torch.Tensor) -> torch.Tensor:
         return self.model.combine_hidden_states(aux_hidden_states)
+
+    def context_kv_modules(self) -> list[nn.Module]:
+        return dspark_context_kv_modules(self.model)
 
     def get_draft_kv_cache_layer_names(self) -> list[str]:
         # DSV4 MLA path: each draft layer's sliding-window cache is a separate

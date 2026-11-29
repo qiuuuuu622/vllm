@@ -24,7 +24,11 @@ from vllm.config import (
     ParallelConfig,
     VllmConfig,
 )
-from vllm.forward_context import create_forward_context
+from vllm.forward_context import (
+    create_forward_context,
+    get_forward_context,
+    override_forward_context,
+)
 from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
     RoutedExpertsCapturer,
 )
@@ -37,13 +41,16 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
     CudaGraphManager,
 )
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
-from vllm.v1.worker.gpu.model_states.interface import ModelState
+from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.gpu.ubatch_utils import (
     UBatchRunner,
     UBatchState,
     _slice_input_batch,
+    continued_tokens,
     create_ubatch_slices,
     merge_ubatch_outputs,
+    recurrent_split_point,
+    request_boundary_split,
     slice_model_inputs,
 )
 from vllm.v1.worker.ubatch_utils import (
@@ -53,6 +60,7 @@ from vllm.v1.worker.ubatch_utils import (
 from vllm.v1.worker.ubatching import (
     dbo_current_ubatch_id,
     dbo_register_recv_hook,
+    dbo_token_rows,
     dbo_yield,
 )
 
@@ -377,12 +385,28 @@ def test_slice_model_inputs_handles_mrope_positions():
         "inputs_embeds": None,
         "intermediate_tensors": None,
     }
-    sliced = slice_model_inputs(model_inputs, slice(4, 8))
+    sliced = slice_model_inputs(model_inputs, UBatchSlice(slice(1, 2), slice(4, 8)))
 
     torch.testing.assert_close(sliced["input_ids"], torch.arange(4, 8))
     torch.testing.assert_close(sliced["positions"], torch.arange(24).view(3, 8)[:, 4:8])
     assert sliced["inputs_embeds"] is None
     assert sliced["intermediate_tensors"] is None
+
+
+def test_slice_model_inputs_slices_request_inputs_by_request():
+    model_inputs = {
+        "input_ids": torch.arange(8),
+        "positions": torch.arange(8),
+        "lookback_token_ids": torch.arange(12).view(4, 3),
+    }
+    sliced = slice_model_inputs(
+        model_inputs, UBatchSlice(slice(2, 4), slice(5, 8)), ("lookback_token_ids",)
+    )
+
+    torch.testing.assert_close(sliced["input_ids"], torch.arange(5, 8))
+    torch.testing.assert_close(
+        sliced["lookback_token_ids"], torch.arange(12).view(4, 3)[2:4]
+    )
 
 
 def _make_dbo_config() -> VllmConfig:
@@ -413,12 +437,15 @@ def _make_execution_runner(vllm_config: VllmConfig) -> UBatchRunner:
     """A runner for the execution tests below, which never call `prepare()`.
 
     The attention-side dependencies are only read while building per-microbatch
-    metadata, so they are left out here.
+    metadata, so they are left out here; the model state only names its
+    request-indexed inputs.
     """
     return UBatchRunner(
         vllm_config,
         torch.device("cuda:0"),
-        model_state=cast(ModelState, None),
+        model_state=DefaultModelState(
+            vllm_config, torch.nn.Identity(), None, torch.device("cuda:0")
+        ),
         attn_groups=[],
         kv_cache_config=cast(KVCacheConfig, None),
         max_num_reqs=MAX_NUM_REQS,
@@ -433,6 +460,7 @@ def _make_ubatch_state(
         forward_contexts=[
             create_forward_context(None, vllm_config) for _ in ubatch_slices
         ],
+        continued_tokens=[0] * len(ubatch_slices),
     )
 
 
@@ -524,6 +552,50 @@ def test_ubatch_runner_overlaps_and_matches_single_batch():
     torch.testing.assert_close(
         capturer.device_buffer[:, 0, 0], model_inputs["input_ids"].int()
     )
+
+
+class _SubBatchModel(torch.nn.Module):
+    """Hands off inside a forward context of its own and writes a step-sized
+    buffer that it reads back after the handoff."""
+
+    def __init__(self, vllm_config: VllmConfig, rows: torch.Tensor):
+        super().__init__()
+        self.vllm_config = vllm_config
+        self.rows = rows
+        self.resumed_in_own_context: list[bool] = []
+
+    def forward(self, input_ids, positions, intermediate_tensors=None, **kwargs):
+        rows = dbo_token_rows(self.rows)[: input_ids.shape[0]]
+        rows.copy_(input_ids)
+        own = create_forward_context(None, self.vllm_config)
+        with override_forward_context(own):
+            dbo_yield()
+            self.resumed_in_own_context.append(get_forward_context() is own)
+        return rows.float().unsqueeze(-1)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="DBO needs a GPU")
+def test_microbatch_keeps_its_context_and_rows_across_a_handoff():
+    """A microbatch resumes under the context it installed, and the rows it
+    wrote to a step-sized buffer survive the other microbatch's writes."""
+    vllm_config = _make_dbo_config()
+    device = torch.device("cuda:0")
+    runner = _make_execution_runner(vllm_config)
+    model_inputs = _make_model_inputs(16, device)
+    ubatch_state = _make_ubatch_state(
+        vllm_config,
+        [
+            UBatchSlice(slice(0, 4), slice(0, 8)),
+            UBatchSlice(slice(4, 8), slice(8, 16)),
+        ],
+    )
+    model = _SubBatchModel(vllm_config, torch.full((16,), -1, device=device))
+
+    output = runner.run(model, model_inputs, ubatch_state)
+
+    assert model.resumed_in_own_context == [True, True]
+    torch.testing.assert_close(output[:, 0], model_inputs["input_ids"].float())
+    torch.testing.assert_close(model.rows, model_inputs["input_ids"])
 
 
 def test_merge_keeps_aux_hidden_states_per_layer():
@@ -911,3 +983,233 @@ def test_too_few_requests_to_align_keeps_midpoint_split():
     input_batch = _make_input_batch([4], [64], _make_buffers())
     first, _ = create_ubatch_slices(input_batch, 2, uniform_token_count=4)
     assert first.token_slice.stop == 2
+
+
+def test_request_boundary_split_takes_the_balanced_boundary():
+    assert request_boundary_split(np.array([16000, 16000, 768])) == 16000
+    assert request_boundary_split(np.array([768, 16000, 16000])) == 16768
+    # Lopsided splits and single requests leave nothing to overlap.
+    assert request_boundary_split(np.array([7, 7, 1503])) is None
+    assert request_boundary_split(np.array([4096])) is None
+
+
+def test_single_rank_split_keeps_every_request_in_one_microbatch():
+    input_batch = _make_input_batch([5, 6, 5], [5, 130, 260], _make_buffers())
+    split = request_boundary_split(input_batch.num_scheduled_tokens)
+    assert split == 5
+    first, second = create_ubatch_slices(input_batch, 2, split_point=split)
+    assert first.request_slice == slice(0, 1)
+    assert first.token_slice == slice(0, 5)
+    assert second.request_slice == slice(1, 3)
+    assert second.token_slice == slice(5, 16)
+
+
+def test_recurrent_split_divides_a_lone_prefill_on_a_block_boundary():
+    prefill = np.array([True])
+    # The block boundary nearest the midpoint of a prompt run from scratch...
+    assert (
+        recurrent_split_point(np.array([16414]), np.array([0]), prefill, 1792) == 8960
+    )
+    # ...or of one resumed at token 1000, where its sequence reaches 8960.
+    assert (
+        recurrent_split_point(np.array([16000]), np.array([1000]), prefill, 1792)
+        == 7960
+    )
+    # A balanced request boundary comes first.
+    both = np.array([True, True])
+    assert (
+        recurrent_split_point(np.array([8000, 8000]), np.zeros(2), both, 1792) == 8000
+    )
+    # Decodes stay whole, and so does everything without an alignment.
+    assert (
+        recurrent_split_point(np.array([16414]), np.array([0]), ~prefill, 1792) is None
+    )
+    assert (
+        recurrent_split_point(np.array([16414]), np.array([0]), prefill, None) is None
+    )
+
+
+def test_recurrent_split_divides_the_middle_prefill_of_a_lopsided_batch():
+    prefill = np.array([True, True, True])
+    # Three fair shares of a 16384-token budget: the boundaries fall at a
+    # third and two thirds, so the middle prefill splits at the midpoint...
+    assert (
+        recurrent_split_point(np.array([5504, 5440, 5440]), np.zeros(3), prefill, 1)
+        == 8192
+    )
+    # ...unless it may not be divided.
+    middle_whole = np.array([True, False, True])
+    assert (
+        recurrent_split_point(
+            np.array([5504, 5440, 5440]), np.zeros(3), middle_whole, 1
+        )
+        == 5504
+    )
+    # A boundary within 45-55% stays.
+    assert (
+        recurrent_split_point(np.array([7600, 8784]), np.zeros(2), prefill[:2], 1)
+        == 7600
+    )
+
+
+def test_continued_tokens_count_the_straddling_request():
+    three = np.array([5504, 5440, 5440])
+    inside = [
+        UBatchSlice(slice(0, 2), slice(0, 8192)),
+        UBatchSlice(slice(1, 3), slice(8192, 16384)),
+    ]
+    assert continued_tokens(three, inside) == [0, 2688]
+    boundary = [
+        UBatchSlice(slice(0, 1), slice(0, 5504)),
+        UBatchSlice(slice(1, 3), slice(5504, 16384)),
+    ]
+    assert continued_tokens(three, boundary) == [0, 0]
+    lone = [
+        UBatchSlice(slice(0, 1), slice(0, 8000)),
+        UBatchSlice(slice(0, 1), slice(8000, 16000)),
+    ]
+    assert continued_tokens(np.array([16000]), lone) == [0, 8000]
+
+
+def test_continuation_rebases_only_the_continued_request():
+    inputs = {
+        "input_ids": torch.arange(16, dtype=torch.int32),
+        "inputs_embeds": None,
+        "positions": torch.arange(16),
+        "lookback_token_ids": torch.tensor(
+            [[40, 41, 42], [50, 51, 52], [60, 61, 62]], dtype=torch.int32
+        ),
+        "intermediate_tensors": None,
+    }
+    # Request 1 holds tokens 4-11; the microbatch starts at its sixth token.
+    sliced = slice_model_inputs(
+        inputs,
+        UBatchSlice(slice(1, 3), slice(9, 16)),
+        ("lookback_token_ids",),
+        ("lookback_token_ids",),
+        continued_tokens=5,
+    )
+    assert sliced["lookback_token_ids"].tolist() == [[8, 7, 6], [60, 61, 62]]
+
+
+def test_recurrent_split_point_keeps_bidirectional_spans_whole():
+    """A single-request split never lands inside an image span: the earlier
+    microbatch's image tokens would read SWA KV the later one writes."""
+    prefill = np.array([True])
+    # The midpoint (8000) falls inside the span: the split moves to the nearer
+    # of the span's start (the later microbatch takes the whole span) and the
+    # position past its end (the earlier one does).
+    assert (
+        recurrent_split_point(
+            np.array([16000]), np.array([0]), prefill, 1, spans=[[(7000, 8500)]]
+        )
+        == 8501
+    )
+    assert (
+        recurrent_split_point(
+            np.array([16000]), np.array([0]), prefill, 1, spans=[[(7600, 9900)]]
+        )
+        == 7600
+    )
+    # A span covering every allowed position leaves the step unsplit.
+    assert (
+        recurrent_split_point(
+            np.array([16000]), np.array([0]), prefill, 1, spans=[[(0, 15999)]]
+        )
+        is None
+    )
+    # Positions are absolute: a chunk after 4000 computed tokens.
+    assert (
+        recurrent_split_point(
+            np.array([16000]), np.array([4000]), prefill, 1, spans=[[(11000, 13000)]]
+        )
+        == 7000
+    )
+
+
+def test_microbatch_continuing_a_request_counts_its_computed_tokens():
+    input_batch = _make_input_batch([16], [16], _make_buffers())
+    buffers = _make_ubatch_buffers()
+    first = _slice_input_batch(
+        input_batch, UBatchSlice(slice(0, 1), slice(0, 8)), *buffers[0]
+    )
+    second = _slice_input_batch(
+        input_batch, UBatchSlice(slice(0, 1), slice(8, 16)), *buffers[1]
+    )
+    assert first.last_req_tokens_after == 8
+    assert second.last_req_tokens_after == 0
+    assert first.num_computed_tokens_np[0] == input_batch.num_computed_tokens_np[0]
+    assert second.num_computed_tokens_np[0] == input_batch.num_computed_tokens_np[0] + 8
+
+
+def test_microbatch_carries_its_request_offset_and_draft_counts():
+    input_batch = replace(
+        _make_input_batch([6, 2, 4, 4], [6, 130, 260, 4], _make_buffers()),
+        num_draft_tokens_per_req=np.array([0, 1, 2, 3], dtype=np.int32),
+    )
+    query_start_loc_buf, seq_lens_buf = _make_ubatch_buffers()[1]
+    ubatch = _slice_input_batch(
+        input_batch,
+        UBatchSlice(slice(2, 4), slice(8, 16)),
+        query_start_loc_buf,
+        seq_lens_buf,
+    )
+    assert ubatch.req_offset == 2
+    np.testing.assert_array_equal(ubatch.num_draft_tokens_per_req, [2, 3])
+
+
+def test_single_request_continuation_rebases_prefill_state():
+    buffers = _make_buffers()
+    batch = _make_input_batch([16], [21], buffers)
+    batch = replace(
+        batch,
+        prefill_len_np=np.array([21], dtype=np.int32),
+        num_computed_prefill_tokens_np=np.array([5], dtype=np.int32),
+        is_prefilling_np=np.array([True]),
+        has_prefill=True,
+    )
+    slices = create_ubatch_slices(batch, num_ubatches=2)
+    ubatch_buffers = _make_ubatch_buffers()
+    first, second = (
+        _slice_input_batch(batch, item, *ubatch_buffers[index])
+        for index, item in enumerate(slices)
+    )
+    assert first.num_scheduled_tokens.tolist() == [8]
+    assert second.num_scheduled_tokens.tolist() == [8]
+    assert first.num_computed_tokens_np.tolist() == [5]
+    assert second.num_computed_tokens_np.tolist() == [13]
+    assert first.num_computed_prefill_tokens_np.tolist() == [5]
+    assert second.num_computed_prefill_tokens_np.tolist() == [13]
+    assert first.seq_lens.tolist() == [13]
+    assert second.seq_lens.tolist() == [21]
+
+
+@pytest.mark.parametrize(
+    ("offset", "expected"),
+    [(2, [1, 0, 40]), (8, [7, 6, 5])],
+)
+@pytest.mark.parametrize("with_embeddings", [False, True])
+def test_single_request_continuation_rebases_token_history(
+    offset, expected, with_embeddings
+):
+    inputs = {
+        "input_ids": torch.arange(16, dtype=torch.int32),
+        "inputs_embeds": torch.arange(64).reshape(16, 4) if with_embeddings else None,
+        "positions": torch.arange(5, 21),
+        "lookback_token_ids": torch.tensor([[40, 41, 42]], dtype=torch.int32),
+        "intermediate_tensors": None,
+    }
+    sliced = slice_model_inputs(
+        inputs,
+        UBatchSlice(slice(0, 1), slice(offset, 16)),
+        ("lookback_token_ids",),
+        ("lookback_token_ids",),
+        continued_tokens=offset,
+    )
+    assert sliced["lookback_token_ids"].tolist() == [expected]
+    assert inputs["lookback_token_ids"].tolist() == [[40, 41, 42]]
+    if with_embeddings:
+        torch.testing.assert_close(
+            sliced["inputs_embeds"], inputs["inputs_embeds"][offset:]
+        )
+        torch.testing.assert_close(sliced["input_ids"], inputs["input_ids"][offset:])

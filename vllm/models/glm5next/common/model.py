@@ -9,6 +9,7 @@ import torch
 from torch import nn
 from transformers import Glm5NextTextConfig
 
+import vllm.envs as envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import ParallelConfig, VllmConfig, get_current_vllm_config
 from vllm.config.kernel import NATIVE_MEGA_MOE_BACKENDS
@@ -79,6 +80,7 @@ from vllm.model_executor.models.interfaces import (
     MixtureOfExperts,
     SupportsEagle3,
     SupportsPP,
+    SupportsReplaySSM,
 )
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.model_executor.models.utils import (
@@ -92,6 +94,7 @@ from vllm.model_executor.models.utils import (
     make_layers,
     maybe_prefix,
     sequence_parallel_chunk,
+    spec_decode_needs_target_embed,
 )
 from vllm.models.common.ops.sequence_parallel import (
     sp_all_gather,
@@ -493,6 +496,18 @@ class Glm5NextDecoderLayer(nn.Module):
         self.layer_kind = "kda" if is_kda_layer else "mla"
         self.is_sequence_parallel = parallel_config.use_sequence_parallel_moe
 
+        self.sequence_parallel_attention = (
+            self.is_sequence_parallel
+            and self.mhc
+            and not is_mtp_layer
+            and not is_kda_layer
+            and config.q_lora_rank is not None
+            and config.index_topk is not None
+            and current_platform.is_cuda()
+            and vllm_config.model_config.dtype == torch.bfloat16
+            and vllm_config.lora_config is None
+            and not envs.VLLM_BATCH_INVARIANT
+        )
         if is_kda_layer:
             self.self_attn = Glm5NextLinearAttention(
                 config=config,
@@ -527,6 +542,7 @@ class Glm5NextDecoderLayer(nn.Module):
                 # MTP draft steps reuse each token slot's top-k, which
                 # ShardQ's compact per-rank layout would break.
                 shardq_eligible=not is_mtp_layer,
+                sequence_parallel_input=self.sequence_parallel_attention,
             )
 
         # MTP layers sit past the base model's hidden layers (layer_idx >=
@@ -653,7 +669,24 @@ class Glm5NextDecoderLayer(nn.Module):
                         self.post_attention_layernorm.variance_epsilon,
                     ),
                 )
-                if not include_pre_gemm_splits:
+                if include_pre_gemm_splits:
+                    from vllm.model_executor.kernels.mhc.warmup import (
+                        HC_PRENORM_GEMM_KERNEL,
+                        compute_mhc_num_splits,
+                    )
+
+                    # DeepGEMM JITs the pre-norm GEMM once per (n, k, splits) on first
+                    # use; the residual streams and the first layer's broadcast input.
+                    for k in (self.n * self.hidden_size, self.hidden_size):
+                        HC_PRENORM_GEMM_KERNEL.register_warmup(
+                            max_tokens=(
+                                vllm_config.scheduler_config.max_num_batched_tokens
+                            ),
+                            n=self.n * (2 + self.n),
+                            k=k,
+                            num_splits=compute_mhc_num_splits,
+                        )
+                else:
                     _HC_PRENORM_GEMM_TILELANG_KERNEL.register_warmup(
                         vllm_config,
                         hidden_size=self.hidden_size,
@@ -754,9 +787,8 @@ class Glm5NextDecoderLayer(nn.Module):
                 fn_split=self.hc_attn_fn_split,
             )
 
-        # Attention needs the full token sequence; mHC above ran on the SP
-        # shard. Gather for attention, scatter back afterward (DSv4 pattern).
-        if self.is_sequence_parallel:
+        # MLA can gather its narrower input projections; KDA needs full tokens.
+        if self.is_sequence_parallel and not self.sequence_parallel_attention:
             x = sp_all_gather(x)[: positions.shape[0]]
 
         x = self.self_attn(
@@ -885,6 +917,8 @@ class Glm5NextDecoderLayer(nn.Module):
 
 
 class Glm5NextModel(nn.Module, EagleModelMixin):
+    supports_aux_hidden_states_over_pp = True
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
 
@@ -910,7 +944,7 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
             # Full-MLA config (no kpool sparse indexer): no topk buffer.
             topk_indices_buffer = None
 
-        if get_pp_group().is_first_rank:
+        if get_pp_group().is_first_rank or spec_decode_needs_target_embed(vllm_config):
             self.embed_tokens = VocabParallelEmbedding(
                 config.vocab_size,
                 config.hidden_size,
@@ -961,6 +995,46 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
+    def make_empty_intermediate_tensors(
+        self, batch_size: int, dtype: torch.dtype, device: torch.device
+    ) -> IntermediateTensors:
+        """Buffers for the PP boundary.
+
+        mHC layers defer `hc_post` into the next layer's fused pre-op, so the
+        boundary carries the layer output, the `hc_mult` residual streams and
+        the deferred `post`/`comb` mixes.
+        """
+        hidden_size = self.config.hidden_size
+        if not self.config.mhc:
+            return IntermediateTensors(
+                {
+                    "hidden_states": torch.zeros(
+                        (batch_size, hidden_size), dtype=dtype, device=device
+                    ),
+                    "residual": torch.zeros(
+                        (batch_size, hidden_size), dtype=dtype, device=device
+                    ),
+                }
+            )
+        n = self.config.hc_mult
+        return IntermediateTensors(
+            {
+                "hidden_states": torch.zeros(
+                    (batch_size, hidden_size), dtype=dtype, device=device
+                ),
+                "residual": torch.zeros(
+                    (batch_size, n, hidden_size), dtype=dtype, device=device
+                ),
+                # The mHC ops produce the mixes in fp32.
+                "post": torch.zeros(
+                    (batch_size, n, 1), dtype=torch.float32, device=device
+                ),
+                "comb": torch.zeros(
+                    (batch_size, n, n), dtype=torch.float32, device=device
+                ),
+            }
+        )
+
     def _aux_hidden_state(
         self,
         hidden_states: torch.Tensor,
@@ -976,7 +1050,9 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         `hidden_size`. Non-mHC layers already return the summed stream.
         """
         if post is None:
-            return hidden_states
+            # Non-mHC layers alias `residual = hidden_states` and update it
+            # in place in fused_add_rms_norm; clone to isolate the capture.
+            return hidden_states.clone()
         assert residual is not None and comb is not None
         completed = self._aux_post_op(hidden_states, residual, post, comb)
         return hc_contract(completed, self.config.hc_mult)
@@ -1001,43 +1077,42 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
             assert intermediate_tensors is not None
             hidden_states = intermediate_tensors["hidden_states"]
             residual = intermediate_tensors["residual"]
-            # post/comb (deferred mHC hc_post state) are not propagated across
-            # PP ranks; the receiving rank's first mHC layer uses standalone pre.
-            post = None
-            comb = None
+            # Absent for non-mHC configs.
+            post = intermediate_tensors.tensors.get("post")
+            comb = intermediate_tensors.tensors.get("comb")
 
         full_num_tokens = positions.shape[0]
-        if self.is_sequence_parallel:
+        aux_hidden_states: list[torch.Tensor] = []
+        if get_pp_group().is_first_rank and 0 in self.aux_hidden_state_layers:
+            aux_hidden_states.append(hidden_states.clone())
+
+        # Later PP stages receive the previous stage's SP shards.
+        if self.is_sequence_parallel and get_pp_group().is_first_rank:
             hidden_states = sp_shard(hidden_states)
 
-        aux_hidden_states: list[torch.Tensor] = []
         for idx, layer in enumerate(self._active_layers, start=self.start_layer):
-            if idx in self.aux_hidden_state_layers:
+            hidden_states, residual, post, comb = layer(
+                positions, hidden_states, residual, post, comb
+            )
+            if idx + 1 in self.aux_hidden_state_layers:
                 aux_hidden_state = self._aux_hidden_state(
                     hidden_states, residual, post, comb
                 )
                 if self.is_sequence_parallel:
                     aux_hidden_state = sp_all_gather(aux_hidden_state)[:full_num_tokens]
                 aux_hidden_states.append(aux_hidden_state)
-            hidden_states, residual, post, comb = layer(
-                positions, hidden_states, residual, post, comb
-            )
 
         if not get_pp_group().is_last_rank:
-            # PP is gated off for GLM-5.3-Flash (no make_empty_intermediate_tensors),
-            # so this branch is not exercised. post/comb are the deferred
-            # hc_post state of this rank's last mHC layer; a future PP path
-            # would need to propagate them, but for now they are dropped (the
-            # receiving rank's first layer would fall back to standalone pre).
-            return IntermediateTensors(
-                {"hidden_states": hidden_states, "residual": residual}
-            )
-
-        if self.end_layer in self.aux_hidden_state_layers:
-            final_aux = self._aux_hidden_state(hidden_states, residual, post, comb)
-            if self.is_sequence_parallel:
-                final_aux = sp_all_gather(final_aux)[:full_num_tokens]
-            aux_hidden_states.append(final_aux)
+            tensors = {
+                "hidden_states": hidden_states,
+                "residual": residual,
+                **self.pack_local_aux_hidden_states(aux_hidden_states),
+            }
+            if post is not None:
+                assert comb is not None
+                tensors["post"] = post
+                tensors["comb"] = comb
+            return IntermediateTensors(tensors)
 
         if self.is_sequence_parallel:
             hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
@@ -1233,7 +1308,13 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
 
 
 class Glm5NextForCausalLM(
-    nn.Module, HasInnerState, SupportsPP, MixtureOfExperts, IsHybrid, SupportsEagle3
+    nn.Module,
+    HasInnerState,
+    SupportsPP,
+    MixtureOfExperts,
+    IsHybrid,
+    SupportsEagle3,
+    SupportsReplaySSM,
 ):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
@@ -1256,6 +1337,9 @@ class Glm5NextForCausalLM(
             self.lm_head = PPMissingLayer()
         self.logits_processor = LogitsProcessor(
             self.config.vocab_size, scale=_LOGIT_SCALE
+        )
+        self.make_empty_intermediate_tensors = (
+            self.model.make_empty_intermediate_tensors
         )
         # decode_backend=latency_specialized: a specialized decode executor over
         # self.model, built by the model state once the weights are loaded.
@@ -1372,6 +1456,7 @@ class Glm5NextForConditionalGeneration(
     IsHybrid,
     MixtureOfExperts,
     SupportsEagle3,
+    SupportsReplaySSM,
 ):
     # The text model (KDA + dense-MLA + MoE) is a hybrid mamba model. The
     # multimodal wrapper must declare the same interfaces so vLLM treats it as
@@ -1485,9 +1570,9 @@ class Glm5NextForConditionalGeneration(
 
         self.set_moe_parameters()
 
-        # Glm5NextForCausalLM does not implement make_empty_intermediate_tensors,
-        # so pipeline parallelism is gated off (consistent with the text-only
-        # model) and we intentionally do not alias it here.
+        self.make_empty_intermediate_tensors = (
+            self.language_model.make_empty_intermediate_tensors
+        )
 
     def get_model_state_cls(self) -> "type[ModelState]":
         return self.language_model.get_model_state_cls()

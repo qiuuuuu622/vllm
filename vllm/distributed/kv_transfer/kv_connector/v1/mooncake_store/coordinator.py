@@ -174,14 +174,32 @@ class MooncakeStoreCoordinator:
         group `g` populates physical block `i` (e.g. SWA and Mamba tail-only);
         recv-side callers skip False slots.
         """
-        blocks_per_group, hit_length = self._find_hit_blocks(
+        masks, hit_length, _ = self.find_cache_hit_and_junction(
+            block_hashes, max_length, cached_block_pool
+        )
+        return masks, hit_length
+
+    def find_cache_hit_and_junction(
+        self,
+        block_hashes: Sequence[BlockHash],
+        max_length: int,
+        cached_block_pool: ExternalCachedBlockPool,
+    ) -> tuple[tuple[list[bool], ...], int, int]:
+        """`find_longest_cache_hit` plus the shared-prefix junction.
+
+        The junction is the longest single-group hit when a sparse-retention
+        group (Mamba, sliding window) cut the converged hit, else 0, as core's
+        `get_computed_blocks` reports it for a local hit.
+        """
+        blocks_per_group, hit_length, longest_hit_length = self._find_hit_blocks(
             block_hashes, max_length, cached_block_pool
         )
         masks = tuple(
             [blk is not cached_block_pool.null_block for blk in blocks]
             for blocks in blocks_per_group
         )
-        return masks, hit_length
+        junction = longest_hit_length if longest_hit_length > hit_length else 0
+        return masks, hit_length, junction
 
     def load_mask(
         self,
@@ -296,8 +314,12 @@ class MooncakeStoreCoordinator:
         block_hashes: Sequence[BlockHash],
         max_length: int,
         cached_block_pool: ExternalCachedBlockPool,
-    ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
-        """Converge registered managers' hits as in HybridKVCacheCoordinator."""
+    ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
+        """Converge registered managers' hits as in HybridKVCacheCoordinator.
+
+        Returns the hit blocks per group, the converged hit length and the
+        longest single-group hit.
+        """
         alignment_tokens = (
             self.hash_block_size
             if self.enable_partial_hash_hits
@@ -319,10 +341,11 @@ class MooncakeStoreCoordinator:
             blocks_by_group: list[list[KVCacheBlock]] = [[] for _ in range(num_groups)]
             for gid, blks in zip(group_ids, hit_blocks, strict=True):
                 blocks_by_group[gid] = blks
-            return tuple(blocks_by_group), hit_length
+            return tuple(blocks_by_group), hit_length, hit_length
 
         num_groups = len(self.kv_cache_groups)
         hit_length = max_length
+        longest_hit_length = 0
         hit_blocks_by_group: list[list[KVCacheBlock] | None] = [None] * num_groups
 
         is_simple_hybrid = len(self.attention_groups) == 2 and issubclass(
@@ -351,6 +374,7 @@ class MooncakeStoreCoordinator:
                 curr_hit_length = _new_hit_length
                 for gid, blocks in zip(group_ids, hit_blocks, strict=True):
                     hit_blocks_by_group[gid] = blocks
+                longest_hit_length = max(longest_hit_length, curr_hit_length)
 
             if curr_hit_length >= hit_length:
                 break
@@ -373,6 +397,7 @@ class MooncakeStoreCoordinator:
         return (
             tuple(blks if blks is not None else [] for blks in hit_blocks_by_group),
             hit_length,
+            longest_hit_length,
         )
 
 

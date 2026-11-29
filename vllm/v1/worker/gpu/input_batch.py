@@ -131,6 +131,12 @@ class InputBatch:
     # adaptive verification with batch-sharded sampling, when the budget binds.
     num_admitted_draft_tokens: "AdmittedDraftCounts | None" = None
 
+    # Row of this batch's first request in the step's batch. Nonzero only for
+    # a DBO microbatch after the first.
+    req_offset: int = 0
+    # Tokens of a DBO microbatch's last request that later microbatches run.
+    last_req_tokens_after: int = 0
+
     @classmethod
     def make_dummy(
         cls,
@@ -261,18 +267,22 @@ def set_dummy_context(
     input_batch.positions.copy_(torch.from_numpy(local_pos + context_len))
 
     seq_len = context_len + query_len
-    for block_table, block_size in zip(input_block_tables, block_tables.block_sizes):
+    groups = list(zip(input_block_tables, block_tables.block_sizes))
+    # Cache groups overlay one another's bytes block by block, so each group
+    # takes its own block ids (after the null block): with shared ids a group
+    # would read what another wrote in its format. Within a group, spans are
+    # disjoint until its ids run out, then they wrap and share blocks:
+    # profiling only needs the reads to be realistic, not distinct.
+    group_blocks = (num_kv_blocks - 1) // len(groups)
+    for group, (block_table, block_size) in enumerate(groups):
         num_blocks = min(cdiv(seq_len, block_size), block_table.shape[1])
-        # Spans are disjoint until the pool runs out, then they wrap and share
-        # blocks: profiling only needs the reads to be realistic, not distinct.
-        block_ids = (
-            torch.arange(
-                num_reqs * num_blocks,
-                dtype=block_table.dtype,
-                device=block_table.device,
-            )
-            % num_kv_blocks
+        block_ids = torch.arange(
+            num_reqs * num_blocks, dtype=block_table.dtype, device=block_table.device
         )
+        if group_blocks:
+            block_ids = 1 + group * group_blocks + block_ids % group_blocks
+        else:
+            block_ids %= num_kv_blocks
         block_table[:num_reqs, :num_blocks] = block_ids.view(num_reqs, num_blocks)
 
 

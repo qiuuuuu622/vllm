@@ -85,10 +85,10 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cute.runtime import make_fake_stream
 from cutlass.cutlass_dsl import T, dsl_user_op
 
+from vllm.cute_utils.codecs import f32_from_bits, store_u32, ticket
 from vllm.models.common.ops.moe_tail_fusion.primitives import current_cu_stream
 
 from . import is_ampere
-from .codecs import f32_from_bits, store_u32
 
 # Residual streams and the projection's mixes: pre (4), post (4), comb (16).
 HC = 4
@@ -310,25 +310,6 @@ def fence_gpu(*, loc=None, ip=None) -> None:
 
 
 @dsl_user_op
-def ticket(address: Int64, *, loc=None, ip=None) -> Uint32:
-    """Atomically add one to the counter at `address`; the old value."""
-    return Uint32(
-        _asm(
-            T.i32(),
-            [
-                Int64(address).ir_value(loc=loc, ip=ip),
-                Uint32(1).ir_value(loc=loc, ip=ip),
-            ],
-            "atom.acq_rel.gpu.global.add.u32 $0, [$1], $2;",
-            "=r,l,r",
-            True,
-            loc,
-            ip,
-        )
-    )
-
-
-@dsl_user_op
 def fma(a: Float32, b: Float32, c: Float32, *, loc=None, ip=None) -> Float32:
     """`a * b + c` with one rounding."""
     return Float32(
@@ -497,7 +478,9 @@ class PostCollapse:
             aux,
             eps,
             Storage,
-        ).launch(grid=(rows, 1, 1), block=[self.threads, 1, 1], stream=stream)
+        ).launch(
+            grid=(rows, 1, 1), block=[self.threads, 1, 1], stream=stream, use_pdl=True
+        )
 
     @cute.kernel
     def kernel(
@@ -515,12 +498,17 @@ class PostCollapse:
         eps: Float32,
         Storage: cutlass.Constexpr,
     ):
+        # The next kernel (a projection under PDL) may start loading its
+        # weights now; it waits for this one before reading the layer input.
+        cute.arch.griddepcontrol_launch_dependents()
         tid, _, _ = cute.arch.thread_idx()
         row, _, _ = cute.arch.block_idx()
         smem = cutlass.utils.SmemAllocator()
         storage = smem.allocate(Storage)
         sSums = storage.sums.get_tensor(cute.make_layout(self.warps))
         loaded = self.load_row(residual, post, comb, pre, pre_stride, weight, row, tid)
+        # Under PDL the sublayer output is the previous kernel's.
+        cute.arch.griddepcontrol_wait()
         xs = None
         if cutlass.const_expr(self.has_post):
             xs = unpack(
