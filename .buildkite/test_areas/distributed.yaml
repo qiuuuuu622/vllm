@@ -14,6 +14,7 @@ steps:
   - vllm/v1/attention/ops/cp_common.py
   - "!vllm/distributed/kv_transfer/"
   - vllm/utils/torch_utils.py
+  - vllm/models/common/ops/sequence_parallel.py
   - tests/distributed
   commands:
   - pytest -v -s distributed/test_localization.py
@@ -26,6 +27,7 @@ steps:
   - pytest -v -s distributed/test_shm_buffer.py
   - pytest -v -s distributed/test_shm_storage.py
   - pytest -v -s distributed/test_pipeline_partition.py
+  - pytest -v -s distributed/test_sequence_parallel_fp8_gather.py
   mirror:
     amd:
       automatic_shard: true
