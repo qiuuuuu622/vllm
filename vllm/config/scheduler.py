@@ -209,13 +209,19 @@ class SchedulerConfig:
       with oldest-waiter priority after the aging threshold."""
 
     residual_sjf_max_wait_ms: int = Field(default=10_000, gt=0)
-    """Promote a residual-SJF prefill after this many milliseconds without
-    service. With chunk yielding, the wait restarts after each completed chunk."""
+    """Promote a residual-SJF prefill into the aged progress lane once its
+    total age since arrival reaches this threshold in milliseconds."""
 
     residual_sjf_preempt_prefills: bool = False
     """Let running chunked prefills yield token budget to shorter waiting
     prefills (prefill SRPT) while keeping resident KV allocated. Requires
     `policy="residual_sjf"` and `enable_chunked_prefill=True`."""
+
+    residual_sjf_aged_budget_fraction: float = Field(default=0.25, gt=0.0, le=1.0)
+    """Fraction of each step's prefill token budget reserved for aged prefills
+    when `residual_sjf_preempt_prefills` is enabled. The remaining budget serves
+    the SJF express lane so aged long prefills progress steadily without
+    blocking short cached turns; unused budget flows between lanes."""
 
     disable_chunked_mm_input: bool = False
     """If set to true and chunked prefill is enabled, we do not want to
@@ -372,6 +378,7 @@ class SchedulerConfig:
             "policy",
             "residual_sjf_max_wait_ms",
             "residual_sjf_preempt_prefills",
+            "residual_sjf_aged_budget_fraction",
             "disable_chunked_mm_input",
             "scheduler_cls",
             "disable_hybrid_kv_cache_manager",

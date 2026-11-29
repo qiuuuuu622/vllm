@@ -125,11 +125,14 @@ def test_residual_sjf_config_and_cli_validation():
             "--residual-sjf-max-wait-ms",
             "1234",
             "--residual-sjf-preempt-prefills",
+            "--residual-sjf-aged-budget-fraction",
+            "0.25",
         ]
     )
     assert args.scheduling_policy == "residual_sjf"
     assert args.residual_sjf_max_wait_ms == 1234
     assert args.residual_sjf_preempt_prefills
+    assert args.residual_sjf_aged_budget_fraction == pytest.approx(0.25)
 
     # Multimodal-capable decoder-only models are allowed.
     cfg = SchedulerConfig(
@@ -217,42 +220,146 @@ def test_residual_sjf_chunk_yield_respects_admission(guard):
     assert scheduler.schedule().num_scheduled_tokens == {"long": 32}
 
 
-def test_residual_sjf_ages_only_until_the_next_prefill_grant(monkeypatch):
+def test_residual_sjf_aged_prefill_makes_steady_progress_under_hot_flood(monkeypatch):
+    """Once a multi-chunk cold prefill ages past max_wait_ms, the aged progress
+    lane advances it on every step instead of resetting the wait after each
+    chunk, while keeping the express lane open for incoming short prefills."""
     now = time.time()
     monkeypatch.setattr(time, "time", lambda: now)
     scheduler = create_scheduler(
         scheduling_policy="residual_sjf",
         residual_sjf_preempt_prefills=True,
         residual_sjf_max_wait_ms=10_000,
-        max_num_batched_tokens=32,
-        max_num_seqs=2,
-        async_scheduling=True,
-        pipeline_parallel_size=2,
+        residual_sjf_aged_budget_fraction=0.25,
+        long_prefill_token_threshold=16,
+        max_num_batched_tokens=64,
+        max_num_seqs=16,
+        max_model_len=512,
+        num_blocks=256,
+        block_size=16,
     )
-    cold = create_requests(1, num_tokens=129, max_tokens=1, req_ids=["cold"])[0]
+    cold = create_requests(1, num_tokens=160, max_tokens=1, req_ids=["cold"])[0]
     scheduler.add_request(cold)
-    first = scheduler.schedule()
-    now += 20  # Time spent executing a chunk is not waiting time.
-    scheduler.add_request(
-        create_requests(1, num_tokens=32, max_tokens=1, req_ids=["overlap"])[0]
-    )
-    overlap = scheduler.schedule()
-    assert overlap.num_scheduled_tokens == {"overlap": 32}
-    _finish_step(scheduler, first)
-    _finish_step(scheduler, overlap)
+    _finish_step(scheduler, scheduler.schedule())
+    assert cold.num_computed_tokens == 64
 
-    # A new short request can fill every step. After 10 idle seconds the
-    # resident gets one chunk; once only one token remains it wins by size.
-    for second in range(1, 32):
+    # Before max_wait_ms, a continuous flood of short prefills takes the full
+    # budget without preempting the resident cold KV.
+    now += 5
+    short_batch = create_requests(
+        4, num_tokens=16, max_tokens=1, req_ids=[f"pre-{i}" for i in range(4)]
+    )
+    for req in short_batch:
+        scheduler.add_request(req)
+    out = scheduler.schedule()
+    assert out.num_scheduled_tokens.get("cold", 0) == 0
+    assert out.total_num_scheduled_tokens == 64
+    _finish_step(scheduler, out)
+
+    # Once aged (>=10 s since arrival), every step reserves 25% (16 tokens =
+    # 1 full chunk) for cold while the remaining 75% (48 tokens) completes
+    # three 16-token hot requests per step immediately.
+    now += 6
+    steps = 0
+    while not cold.is_finished():
         now += 1
-        hot = create_requests(1, num_tokens=32, max_tokens=1, req_ids=[str(second)])[0]
-        scheduler.add_request(hot)
+        hot_wave = create_requests(
+            3,
+            num_tokens=16,
+            max_tokens=1,
+            req_ids=[f"hot-{steps}-{i}" for i in range(3)],
+        )
+        for req in hot_wave:
+            scheduler.add_request(req)
         output = scheduler.schedule()
-        expected = {10: 32, 20: 32, 30: 32, 31: 1}.get(second, 0)
-        assert output.num_scheduled_tokens.get("cold", 0) == expected
-        assert output.total_num_scheduled_tokens == 32
+        assert output.num_scheduled_tokens["cold"] == 16
+        assert all(
+            output.num_scheduled_tokens[req.request_id] == 16 for req in hot_wave
+        )
+        assert output.total_num_scheduled_tokens == 64
         _finish_step(scheduler, output)
-    assert cold.is_finished()
+        assert all(req.is_finished() for req in hot_wave)
+        steps += 1
+    assert steps == 6
+    assert cold.num_preemptions == 0
+
+
+def test_residual_sjf_dual_lane_is_work_conserving_and_protects_short_turns(
+    monkeypatch,
+):
+    """Unused express-lane budget flows back to aged prefills, while fresh
+    cached turns still finish in one step even under multiple aged cold prompts."""
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    scheduler = create_scheduler(
+        scheduling_policy="residual_sjf",
+        residual_sjf_preempt_prefills=True,
+        residual_sjf_max_wait_ms=10_000,
+        residual_sjf_aged_budget_fraction=0.25,
+        long_prefill_token_threshold=16,
+        max_num_batched_tokens=64,
+        max_num_seqs=8,
+        max_model_len=256,
+        num_blocks=128,
+        block_size=16,
+    )
+    colds = create_requests(
+        4, num_tokens=160, max_tokens=1, req_ids=[f"c{i}" for i in range(4)]
+    )
+    for req in colds:
+        scheduler.add_request(req)
+    _finish_step(scheduler, scheduler.schedule())
+
+    now += 15
+    # Only one 5-token fresh turn arrives: it runs in the express lane while
+    # the 4 aged colds consume the remaining 59 tokens (work-conserving).
+    hot = create_requests(1, num_tokens=5, max_tokens=1, req_ids=["hot"])[0]
+    scheduler.add_request(hot)
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens["hot"] == 5
+    assert output.num_scheduled_tokens["c0"] == 16
+    assert sum(output.num_scheduled_tokens.values()) == 64
+    _finish_step(scheduler, output)
+    assert hot.is_finished()
+
+
+def test_residual_sjf_aged_lane_orders_by_srpt_not_fifo(monkeypatch):
+    """Within the aged progress lane, shorter aged prefills overtake older giant
+    prefills instead of suffering FIFO head-of-line blocking."""
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    scheduler = create_scheduler(
+        scheduling_policy="residual_sjf",
+        residual_sjf_preempt_prefills=True,
+        residual_sjf_max_wait_ms=10_000,
+        residual_sjf_aged_budget_fraction=0.25,
+        long_prefill_token_threshold=0,
+        max_num_batched_tokens=64,
+        max_num_seqs=8,
+        max_model_len=256,
+        num_blocks=128,
+        block_size=16,
+    )
+    giant = create_requests(1, num_tokens=200, max_tokens=1, req_ids=["giant"])[0]
+    scheduler.add_request(giant)
+    _finish_step(scheduler, scheduler.schedule())  # giant gets 64, 136 remaining
+
+    # Make both giant (136 rem) and aged_med (80 rem, arrived later) aged;
+    # three 16-token fresh turns keep the express lane busy at 48 tokens/step so
+    # the aged lane has 16 tokens/step and must serve aged_med before giant.
+    now += 15
+    short_aged = create_requests(1, num_tokens=80, max_tokens=1, req_ids=["aged_med"])[
+        0
+    ]
+    short_aged.arrival_time = giant.arrival_time + 1
+    scheduler.add_request(short_aged)
+    hots = create_requests(3, num_tokens=16, max_tokens=1, req_ids=["h0", "h1", "h2"])
+    for req in hots:
+        scheduler.add_request(req)
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens["aged_med"] == 16
+    assert output.num_scheduled_tokens.get("giant", 0) == 0
+    assert all(output.num_scheduled_tokens[req.request_id] == 16 for req in hots)
 
 
 @pytest.mark.parametrize("async_scheduling", [False, True])

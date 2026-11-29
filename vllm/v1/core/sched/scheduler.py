@@ -972,6 +972,7 @@ class Scheduler(SchedulerInterface):
                     - len(self.running)
                     - self.num_waiting_for_streaming_input,
                     draft_slots,
+                    self.scheduler_config.residual_sjf_aged_budget_fraction,
                 )
 
             if self._needs_no_more_steps(request):
@@ -1234,6 +1235,30 @@ class Scheduler(SchedulerInterface):
 
         # Next, schedule the WAITING requests.
         if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
+            if (
+                plan_prefills
+                and token_budget > 0
+                and input_budget > draft_slots
+                and not self._residual_sjf_retry_running
+            ):
+                plan_prefills = False
+                candidates = self._residual_sjf_waiting_candidates()
+                if candidates:
+                    prefill_limits, reserved_waiting = get_prefill_token_limits(
+                        self.running,
+                        candidates,
+                        self._get_residual_sjf_tokens,
+                        self.scheduler_config.residual_sjf_max_wait_ms,
+                        token_budget,
+                        input_budget,
+                        long_prefill_token_threshold,
+                        self.max_num_active_reqs
+                        - len(self.running)
+                        - self.num_waiting_for_streaming_input,
+                        draft_slots,
+                        self.scheduler_config.residual_sjf_aged_budget_fraction,
+                    )
+
             if (
                 self.cache_aware_window
                 and not defer_prefills
@@ -1578,6 +1603,9 @@ class Scheduler(SchedulerInterface):
                     cap = prefill_caps.get(
                         request.request_id, long_prefill_token_threshold
                     )
+                    if request.request_id in prefill_limits:
+                        limit = prefill_limits[request.request_id]
+                        cap = limit if cap <= 0 else min(cap, limit)
                     if 0 < cap < num_new_tokens:
                         num_new_tokens = cap
 
@@ -2664,7 +2692,6 @@ class Scheduler(SchedulerInterface):
         req_indices = {
             req_id: i for i, req_id in enumerate(model_runner_output.req_ids)
         }
-        prefill_finished_at = None
         for req_id, num_tokens_scheduled in num_scheduled_tokens.items():
             assert num_tokens_scheduled > 0
             request = self.requests.get(req_id)
@@ -2692,14 +2719,6 @@ class Scheduler(SchedulerInterface):
             # Drop-mode stale output (same-step resume) is discarded entirely.
             if output_is_stale and request.drop_stale_output:
                 continue
-            if (
-                request.is_prefill_chunk
-                and not output_is_stale
-                and self.policy == SchedulingPolicy.RESIDUAL_SJF
-            ):
-                if prefill_finished_at is None:
-                    prefill_finished_at = time.time()
-                request.last_prefill_chunk_finished_at = prefill_finished_at
 
             req_index = req_indices[req_id]
             generated_token_ids = (
