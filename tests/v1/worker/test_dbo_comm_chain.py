@@ -246,3 +246,43 @@ def test_comm_chain_resets_state_on_exception(monkeypatch):
 
     assert ubatching.dbo_in_comm_chain() is False
     assert ubatching.dbo_consume_finalize_comm_chain() is False
+
+
+def test_comm_chain_pins_inputs_and_outputs_across_streams(monkeypatch):
+    import weakref
+
+    in_alive_during_chain: list[bool] = []
+    in_alive_after_end: list[bool] = []
+    out_alive_during_compute: list[bool] = []
+    out_alive_after_next_comm: list[bool] = []
+
+    class _Sentinel:
+        pass
+
+    def _run(ub_id, stream_state, log):
+        inp = _Sentinel()
+        inp_ref = weakref.ref(inp)
+        ubatching.dbo_begin_comm_chain()
+        ubatching.dbo_comm_chain_keep_inputs(inp)
+        ubatching.dbo_switch_to_comm_sync("all-reduce-overlap")
+        del inp
+        in_alive_during_chain.append(inp_ref() is not None)
+
+        out = _Sentinel()
+        out_ref = weakref.ref(out)
+        ubatching.dbo_comm_chain_keep_outputs(out)
+        ubatching.dbo_end_comm_chain()
+        in_alive_after_end.append(inp_ref() is None)
+
+        del out
+        out_alive_during_compute.append(out_ref() is not None)
+
+        # Next switch_to_comm_sync waits on compute_done and releases prior outputs.
+        ubatching.dbo_comm_handoff(lambda: None)
+        out_alive_after_next_comm.append(out_ref() is None)
+
+    _run_two_ubatches(monkeypatch, "all-reduce-overlap", _run)
+    assert in_alive_during_chain == [True, True]
+    assert in_alive_after_end == [True, True]
+    assert out_alive_during_compute == [True, True]
+    assert out_alive_after_next_comm == [True, True]

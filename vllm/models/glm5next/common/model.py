@@ -109,8 +109,11 @@ from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.worker.ubatching import (
     dbo_arm_finalize_comm_chain,
     dbo_begin_comm_chain,
+    dbo_comm_chain_keep_inputs,
+    dbo_comm_chain_keep_outputs,
     dbo_enabled,
     dbo_end_comm_chain,
+    dbo_in_comm_chain,
 )
 
 from ..nvidia.specialized_decode.runtime import specialized_decode_config
@@ -787,6 +790,9 @@ class Glm5NextDecoderLayer(nn.Module):
         # hc_post with this layer's attn hc_pre into one kernel (inter-layer
         # fusion). Layer 0 has no incoming state -> standalone hc_pre.
         x = hidden_states
+        in_incoming_chain = dbo_in_comm_chain()
+        if in_incoming_chain:
+            dbo_comm_chain_keep_inputs(x, residual, post, comb)
         if post is None:
             if self.layer_idx == 0:
                 x = hc_expand(x, self.n)
@@ -812,6 +818,8 @@ class Glm5NextDecoderLayer(nn.Module):
                 norm_eps=self.input_layernorm.variance_epsilon,
                 fn_split=self.hc_attn_fn_split,
             )
+        if in_incoming_chain:
+            dbo_comm_chain_keep_outputs(residual, post, comb)
 
         # MLA can gather its narrower input projections; KDA needs full tokens.
         if self.is_sequence_parallel and not self.sequence_parallel_attention:
@@ -822,6 +830,8 @@ class Glm5NextDecoderLayer(nn.Module):
                     )
                 else:
                     x = sp_all_gather(x)[: positions.shape[0]]
+                if in_incoming_chain:
+                    dbo_comm_chain_keep_outputs(x)
             finally:
                 dbo_end_comm_chain()
 
@@ -838,6 +848,7 @@ class Glm5NextDecoderLayer(nn.Module):
         )
         if can_chain_comm:
             dbo_begin_comm_chain()
+            dbo_comm_chain_keep_inputs(x, residual, post, comb)
 
         if self.is_sequence_parallel:
             x = sp_reduce_scatter(x)
@@ -855,6 +866,8 @@ class Glm5NextDecoderLayer(nn.Module):
             norm_eps=self.post_attention_layernorm.variance_epsilon,
             fn_split=self.hc_ffn_fn_split,
         )
+        if can_chain_comm:
+            dbo_comm_chain_keep_outputs(residual, post, comb, x)
 
         if chain_after_moe and can_chain_comm:
             dbo_arm_finalize_comm_chain(True)

@@ -59,6 +59,14 @@ class UBatchContext:
         self.comm_chain_open: bool = False
         self.comm_chain_active: bool = False
         self.chain_next_finalize: bool = False
+        # Cross-stream lifetime guards for chained collectives:
+        # - `_comm_chain_inputs`: compute-stream tensors read on `comm_stream`,
+        #   released only after `end_comm_chain` waits for `gpu_comm_done_event`.
+        # - `_comm_chain_outputs`: comm-stream tensors read on `compute_stream`,
+        #   released only after the next `switch_to_comm_sync` waits for
+        #   `gpu_compute_done_event`.
+        self._comm_chain_inputs: list[object] = []
+        self._comm_chain_outputs: list[object] = []
         # Times this microbatch has yielded to its peer (`dbo_yield_count`).
         self.num_yields = 0
 
@@ -81,6 +89,8 @@ class UBatchContext:
         self.comm_chain_open = False
         self.comm_chain_active = False
         self.chain_next_finalize = False
+        self._comm_chain_inputs.clear()
+        self._comm_chain_outputs.clear()
         _CURRENT_CONTEXTS[self.id] = None
         del _THREAD_ID_TO_CONTEXT[threading.get_ident()]
         self.maybe_run_recv_hook()
@@ -142,6 +152,7 @@ class UBatchContext:
         self._signal_compute_done()
         self.update_stream(self.comm_stream)
         self._wait_compute_done()
+        self._comm_chain_outputs.clear()
 
     def begin_comm_chain(self, schedule: str = "all-reduce-overlap") -> None:
         if schedule != self.schedule:
@@ -155,6 +166,15 @@ class UBatchContext:
         if self.comm_chain_active:
             self.comm_chain_active = False
             _resume_compute(self, schedule)
+        self._comm_chain_inputs.clear()
+
+    def keep_comm_chain_inputs(self, *objs: object) -> None:
+        if self.comm_chain_open:
+            self._comm_chain_inputs.extend(o for o in objs if o is not None)
+
+    def keep_comm_chain_outputs(self, *objs: object) -> None:
+        if self.comm_chain_open or self.comm_chain_active:
+            self._comm_chain_outputs.extend(o for o in objs if o is not None)
 
     def arm_finalize_comm_chain(
         self, enabled: bool, schedule: str = "all-reduce-overlap"
@@ -322,6 +342,24 @@ def dbo_in_comm_chain(schedule: str = "all-reduce-overlap") -> bool:
     if not dbo_enabled(schedule) or torch.cuda.is_current_stream_capturing():
         return False
     return _current_ubatch_context().comm_chain_open
+
+
+def dbo_comm_chain_keep_inputs(
+    *objs: object, schedule: str = "all-reduce-overlap"
+) -> None:
+    """Pin compute-stream inputs until `dbo_end_comm_chain` syncs compute."""
+    if not dbo_enabled(schedule) or torch.cuda.is_current_stream_capturing():
+        return
+    _current_ubatch_context().keep_comm_chain_inputs(*objs)
+
+
+def dbo_comm_chain_keep_outputs(
+    *objs: object, schedule: str = "all-reduce-overlap"
+) -> None:
+    """Pin comm-stream outputs until the next `switch_to_comm_sync`."""
+    if not dbo_enabled(schedule) or torch.cuda.is_current_stream_capturing():
+        return
+    _current_ubatch_context().keep_comm_chain_outputs(*objs)
 
 
 def dbo_arm_finalize_comm_chain(

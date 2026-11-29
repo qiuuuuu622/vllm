@@ -20,6 +20,8 @@ from vllm.model_executor.layers.fused_moe.utils import (
 from vllm.platforms import current_platform
 from vllm.v1.worker.ubatching import (
     dbo_begin_comm_chain,
+    dbo_comm_chain_keep_inputs,
+    dbo_comm_chain_keep_outputs,
     dbo_consume_finalize_comm_chain,
     dbo_enabled,
     dbo_end_comm_chain,
@@ -231,6 +233,10 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
             extra_tensors.append(local_token_lora_mapping)
 
         in_chain = dbo_in_comm_chain()
+        if in_chain:
+            dbo_comm_chain_keep_inputs(
+                a1, a1q, a1q_scale_orig, topk_weights, topk_ids, *(extra_tensors or ())
+            )
         try:
             with self._comm_region():
                 res = get_ep_group().dispatch(
@@ -240,6 +246,8 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
                     is_sequence_parallel=self.is_sequence_parallel,
                     extra_tensors=extra_tensors,
                 )
+            if in_chain:
+                dbo_comm_chain_keep_outputs(*res)
         finally:
             if in_chain:
                 dbo_end_comm_chain()
@@ -301,6 +309,9 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
             and dbo_consume_finalize_comm_chain()
         ):
             dbo_begin_comm_chain()
+            dbo_comm_chain_keep_inputs(
+                out, output, fused_expert_output, topk_weights, topk_ids
+            )
         with self._comm_region():
             get_ep_group().combine_into_output(
                 out,
