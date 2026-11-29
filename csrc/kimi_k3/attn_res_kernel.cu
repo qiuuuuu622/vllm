@@ -141,6 +141,10 @@ __device__ __forceinline__ void tmem_store_wait() {
   asm volatile("tcgen05.wait::st.sync.aligned;" ::: "memory");
 }
 
+__device__ __forceinline__ void tmem_load_wait() {
+  asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
+}
+
 template <int N, typename T>
 __device__ __forceinline__ void tmem_load(uint32_t src_addr, T* dst) {
   uint32_t* values = reinterpret_cast<uint32_t*>(dst);
@@ -300,7 +304,7 @@ __global__ void __launch_bounds__(BLK, 1) attn_res_fwd_online_v2_kernel(
   #pragma unroll
     for (int i = 0; i < CHUNK_DEPTH; i++) {
       mbarrier_init(plan.bar_ready[i], 1);
-      mbarrier_init(plan.bar_consumed[i], CONSUMER_WARPS);
+      mbarrier_init(plan.bar_consumed[i], CONSUMER_THREADS);
     }
     if constexpr (HAS_OUTPUT_NORM) {
       mbarrier_init(plan.bar_output_norm_ready, 1);
@@ -324,8 +328,11 @@ __global__ void __launch_bounds__(BLK, 1) attn_res_fwd_online_v2_kernel(
     }
   }
 
-  const uint32_t my_v_tmem =
-      comp_tid >= 0 ? plan.tmem_base + group * TMEM_V_COLS_PER_GROUP : 0;
+  // Each warp accesses its own 32-lane TMEM quadrant.
+  const uint32_t my_v_tmem = comp_tid >= 0 ? plan.tmem_base +
+                                                 group * TMEM_V_COLS_PER_GROUP +
+                                                 (((wid % 4) * 32u) << 16)
+                                           : 0;
   float q_cache[ACC_PER_THREAD];
   if (comp_tid >= 0) {
   #pragma unroll
@@ -366,8 +373,8 @@ __global__ void __launch_bounds__(BLK, 1) attn_res_fwd_online_v2_kernel(
 
   if (wid == 0) {
     if (elect_one_sync()) {
+      cudaGridDependencySynchronize();
       long long gci = 0;
-      bool pdl_waited = false;
       for (int tb = blockIdx.x; tb < TB; tb += num_ctas) {
         const int t = tb / B;
         for (int ci = 0; ci < num_chunks; ci++, gci++) {
@@ -391,20 +398,12 @@ __global__ void __launch_bounds__(BLK, 1) attn_res_fwd_online_v2_kernel(
             const bf16_t* src =
                 residual_addr(block_res, layer_res, ns + n, N, t,
                               block_stride_m, block_stride_r, H);
-            if (!has_delta && ns + n == N - 1 && !pdl_waited) {
-              cudaGridDependencySynchronize();
-              pdl_waited = true;
-            }
             cp_async_bulk(buf_ptr(slot), src, H * sizeof(bf16_t),
                           plan.bar_ready[chunk_slot]);
           }
           if (has_delta) {
             int prefix_n = N - 1 - ns;
             if (prefix_n >= 0 && prefix_n < an) {
-              if (!pdl_waited) {
-                cudaGridDependencySynchronize();
-                pdl_waited = true;
-              }
               cp_async_bulk(delta_buf_ptr(chunk_slot),
                             delta + (long long)tb * H, H * sizeof(bf16_t),
                             plan.bar_ready[chunk_slot]);
@@ -573,9 +572,8 @@ __global__ void __launch_bounds__(BLK, 1) attn_res_fwd_online_v2_kernel(
               __builtin_unreachable();
           }
         }
-        if (lane == 0) {
-          mbarrier_arrive(plan.bar_consumed[chunk_slot]);
-        }
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+        mbarrier_arrive(plan.bar_consumed[chunk_slot]);
         tmem_store_wait();
 
         float2 reduce_pair[N_CHUNK];
@@ -664,6 +662,7 @@ __global__ void __launch_bounds__(BLK, 1) attn_res_fwd_online_v2_kernel(
                   tmem_load<4>(my_v_tmem + (si * N_CHUNK + n) * VEC,
                                f_cache[n]);
                 }
+                tmem_load_wait();
   #pragma unroll
                 for (int n = 0; n < AN; n++) {
                   float2 wn = make_float2(w_n[n], w_n[n]);
@@ -695,6 +694,7 @@ __global__ void __launch_bounds__(BLK, 1) attn_res_fwd_online_v2_kernel(
             for (int n = 0; n < AN; n++) {
               tmem_load<VEC>(my_v_tmem + (si * N_CHUNK + n) * VEC, f_cache[n]);
             }
+            tmem_load_wait();
   #pragma unroll
             for (int n = 0; n < AN; n++) {
               float2 wn = make_float2(w_n[n], w_n[n]);
@@ -871,8 +871,10 @@ __global__ void __launch_bounds__(BLK, 1) attn_res_fwd_online_v2_kernel(
     }
   }
 
+  asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
   __syncthreads();
   if (wid == 1) {
+    asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
     tmem_free(plan.tmem_base, TMEM_COLS_ALLOC);
   }
 #else

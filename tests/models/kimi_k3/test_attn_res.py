@@ -155,7 +155,10 @@ def test_attn_res(
     assert actual.is_contiguous()
 
 
-def test_sm100_attn_res_identical_rows():
+@pytest.mark.parametrize("num_tokens", [65, 113, 193, 297, 1152])
+@pytest.mark.parametrize("num_blocks", range(MAX_BLOCKS + 1))
+@pytest.mark.parametrize("has_output_norm", [False, True])
+def test_sm100_attn_res_identical_rows(num_tokens, num_blocks, has_output_norm):
     if not current_platform.is_device_capability_family(100) or not hasattr(
         torch.ops._C, "kimi_k3_attn_res"
     ):
@@ -169,14 +172,22 @@ def test_sm100_attn_res_identical_rows():
             *shape, device=device, dtype=torch.bfloat16, generator=generator
         )
 
-    num_tokens = 1152
     prefix = row(1, HIDDEN_SIZE).repeat(num_tokens, 1)
     delta = row(1, HIDDEN_SIZE).repeat(num_tokens, 1)
     blocks = row(1, MAX_BLOCKS, HIDDEN_SIZE).repeat(num_tokens, 1, 1)
     norm_weight = torch.ones_like(prefix[0])
     qk_weight = row(HIDDEN_SIZE) / HIDDEN_SIZE**0.5
     actual = attn_res(
-        prefix, delta, blocks, norm_weight, qk_weight, norm_weight, 6, -1, EPS, EPS
+        prefix,
+        delta,
+        blocks,
+        norm_weight,
+        qk_weight,
+        norm_weight if has_output_norm else None,
+        num_blocks,
+        -1,
+        EPS,
+        EPS,
     )
 
     # Each row has the same operands and reduction order.
@@ -230,6 +241,52 @@ def test_attn_res_block_counts(num_blocks: int):
     )
 
     torch.testing.assert_close(actual, expected, atol=8e-2, rtol=3e-2)
+
+
+def test_sm100_attn_res_graph_orders_residual_bank_updates():
+    if not current_platform.is_device_capability_family(100) or not hasattr(
+        torch.ops._C, "kimi_k3_attn_res"
+    ):
+        pytest.skip("native AttnRes requires an SM100 build")
+
+    torch.manual_seed(23)
+    initial_prefix = _randn_with_row_padding(193, HIDDEN_SIZE)
+    initial_blocks = _randn_with_row_padding(193, MAX_BLOCKS, HIDDEN_SIZE)
+    prefix, blocks = initial_prefix.clone(), initial_blocks.clone()
+    delta = torch.randn_like(prefix)
+    norm_weight = torch.ones_like(prefix[0])
+    qk_weight = torch.randn_like(norm_weight) / HIDDEN_SIZE**0.5
+
+    def forward_pair(wait):
+        prefix.copy_(initial_prefix)
+        blocks.copy_(initial_blocks)
+        for num_blocks, write_idx in ((6, 6), (7, -1)):
+            output = attn_res(
+                prefix,
+                delta,
+                blocks,
+                norm_weight,
+                qk_weight,
+                norm_weight,
+                num_blocks,
+                write_idx,
+                EPS,
+                EPS,
+            )
+            if wait:
+                torch.accelerator.synchronize()
+        return output
+
+    expected = forward_pair(True).clone()
+    expected_prefix, expected_blocks = prefix.clone(), blocks.clone()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = forward_pair(False)
+    for _ in range(3):
+        graph.replay()
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        torch.testing.assert_close(prefix, expected_prefix, atol=0, rtol=0)
+        torch.testing.assert_close(blocks, expected_blocks, atol=0, rtol=0)
 
 
 def test_attn_res_without_output_norm():
