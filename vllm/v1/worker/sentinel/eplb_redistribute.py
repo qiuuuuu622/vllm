@@ -286,3 +286,4 @@ def reset_eplb_async_state(model_runner: GPUModelRunner) -> None:
 
     eplb_state.expert_rearrangement_step = 0
     eplb_state.expert_load_window_step = 0
+    eplb_state.clear_initial_rearrangement()

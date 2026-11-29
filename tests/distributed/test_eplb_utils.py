@@ -547,7 +547,9 @@ def test_async_rearrangement_interval_starts_after_last_layer_commit(dist_init):
         interval, num_layers, num_experts, dtype=torch.int32, device=device
     )
 
-    state = EplbState(ParallelConfig(), device)
+    state = EplbState(
+        ParallelConfig(eplb_config=EPLBConfig(min_rearrange_gain=0.0)), device
+    )
     state.is_async = True
     state.expert_load_window_size = interval
     state.expert_rearrangement_step_interval = interval
@@ -780,3 +782,332 @@ def test_rocm_rearrange_gate_uses_per_layer_imbalance(
     state.rearrange()
 
     assert rearrange_weights.called == expect_rearrange
+
+
+class _TimingEvent:
+    def __init__(self, enable_timing: bool = False):
+        self.enable_timing = enable_timing
+
+    def record(self, stream: torch.Stream | None = None) -> None:
+        pass
+
+    def synchronize(self) -> None:
+        pass
+
+    def elapsed_time(self, other: "_TimingEvent") -> float:
+        return 0.0
+
+
+class _Rank0TestGroup:
+    def __init__(self, ep_size: int = 2):
+        self.device_group = self
+        self.world_size = ep_size
+        self.rank_in_group = 0
+
+    def rank(self) -> int:
+        return 0
+
+    def size(self) -> int:
+        return self.world_size
+
+    def cpu_all_reduce_(self, tensor: torch.Tensor) -> torch.Tensor:
+        return tensor
+
+
+def test_rank_load_imbalance_stats_and_edge_cases():
+    """Per-layer stats report load-weighted mean and worst-layer max/mean."""
+    stats = eplb_state_module.rank_load_imbalance_stats
+    identity = torch.arange(4).repeat(2, 1)
+
+    # Complementary hotspots across layers: global-sum rank loads are equal
+    # ([8, 8], ratio 1.0), whereas each layer is 6 vs 2 (ratio 1.5).
+    complementary = torch.tensor([[3, 3, 1, 1], [1, 1, 3, 3]])
+    global_sum_per_rank = complementary.sum(dim=0).reshape(2, 2).sum(dim=-1).float()
+    assert (global_sum_per_rank.max() / global_sum_per_rank.mean()).item() == 1.0
+    mean_imb, worst_imb = stats(identity, complementary, ep_size=2)
+    assert mean_imb == pytest.approx(1.5)
+    assert worst_imb == pytest.approx(1.5)
+
+    # One skewed layer (14 vs 2 -> 1.75) and one balanced layer (8 vs 8 -> 1.0).
+    asymmetric = torch.tensor([[7, 7, 1, 1], [4, 4, 4, 4]])
+    mean_imb, worst_imb = stats(identity, asymmetric, ep_size=2)
+    assert mean_imb == pytest.approx(22 / 16)
+    assert worst_imb == pytest.approx(1.75)
+
+    # Zero-load, single-active-layer, and empty-layer edge cases never divide by 0.
+    assert stats(identity, torch.zeros(2, 4), ep_size=2) == (1.0, 1.0)
+    assert stats(torch.empty(0, 4, dtype=torch.long), torch.empty(0, 4), ep_size=2) == (
+        1.0,
+        1.0,
+    )
+    one_active = torch.tensor([[3, 3, 1, 1], [0, 0, 0, 0]])
+    mean_imb, worst_imb = stats(identity, one_active, ep_size=2)
+    assert mean_imb == pytest.approx(1.5)
+    assert worst_imb == pytest.approx(1.5)
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize(
+    ("layer_loads", "expect_rearrange", "expected_mean", "expected_worst"),
+    [
+        # Complementary hotspots: global-sum imbalance == 1.0, per-layer == 1.5.
+        ([[3, 3, 1, 1], [1, 1, 3, 3]], True, "1.5000", "1.5000"),
+        # One skewed layer (1.75) and one balanced layer (1.0): mean == 1.375.
+        ([[7, 7, 1, 1], [4, 4, 4, 4]], True, "1.3750", "1.7500"),
+        # Balanced in every layer: skip rearrangement.
+        ([[3, 1, 3, 1], [1, 3, 1, 3]], False, "1.0000", "1.0000"),
+        # Empty / zero-load window: skip cleanly without division by zero.
+        ([[0, 0, 0, 0], [0, 0, 0, 0]], False, "1.0000", "1.0000"),
+    ],
+)
+def test_rearrange_per_layer_gating_sync_and_async_logs_stats(
+    monkeypatch,
+    use_async,
+    layer_loads,
+    expect_rearrange,
+    expected_mean,
+    expected_worst,
+):
+    """Both sync and async gating use per-layer imbalance and log mean & worst layer."""
+    monkeypatch.setattr(
+        parallel_config_module.current_platform, "supports_eplb", lambda: True
+    )
+    parallel_config = ParallelConfig(
+        tensor_parallel_size=2,
+        distributed_executor_backend="mp",
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        eplb_config=EPLBConfig(
+            window_size=4,
+            step_interval=8,
+            use_async=use_async,
+            communicator="torch_gloo",
+        ),
+    )
+    monkeypatch.setattr(eplb_state_module, "CpuGpuEvent", _RecordingEvent)
+    monkeypatch.setattr(torch, "Event", _TimingEvent)
+    _RecordingEvent.records = 0
+    state = EplbState(parallel_config, torch.device("cpu"))
+    group = _Rank0TestGroup(ep_size=2)
+    monkeypatch.setattr(eplb_state_module, "get_ep_group", lambda: group)
+    monkeypatch.setattr(eplb_state_module, "get_eplb_group", lambda: group)
+    monkeypatch.setattr(eplb_state_module, "get_node_count", lambda: 1)
+    monkeypatch.setattr(eplb_state_module, "all_reduce", lambda tensor, group: None)
+    monkeypatch.setattr(
+        eplb_state_module,
+        "create_eplb_communicator",
+        lambda *args, **kwargs: SimpleNamespace(owned_expert_buffer=None),
+    )
+    rearrange_weights = MagicMock()
+    monkeypatch.setattr(
+        eplb_state_module, "rearrange_expert_weights_inplace", rearrange_weights
+    )
+    monkeypatch.setattr(eplb_state_module, "PIN_MEMORY", False)
+
+    model = _EplbTestModel(num_experts=4, num_redundant=0)
+    model.num_moe_layers = 2
+    model.expert_weights = [
+        [torch.zeros(model.num_local_physical_experts, 1)] for _ in range(2)
+    ]
+    model_config = _EplbTestModelConfig("target")
+    state.add_model(model, model_config)
+    state.policy = _SwapMiddleExpertsPolicy()
+    model_state = state.model_states[hash_config_cached(model_config)]
+    model_state.expert_load_window.zero_()
+    model_state.expert_load_window[0] = torch.tensor(layer_loads)
+
+    records_before = _RecordingEvent.records
+    with patch.object(eplb_state_module.logger, "info") as info_log:
+        state.rearrange()
+
+    if use_async:
+        assert model_state.rebalanced is expect_rearrange
+        assert (_RecordingEvent.records > records_before) is expect_rearrange
+    else:
+        assert rearrange_weights.called is expect_rearrange
+
+    messages = [
+        call.args[0] % call.args[1:] if len(call.args) > 1 else call.args[0]
+        for call in info_log.call_args_list
+    ]
+    gate_prefix = "[EPLB] Rearrange " if expect_rearrange else "[EPLB] Skip rearrange "
+    gate_logs = [m for m in messages if m.startswith(gate_prefix)]
+    assert len(gate_logs) == 1, messages
+    assert expected_mean in gate_logs[0]
+    assert f"worst layer {expected_worst}" in gate_logs[0]
+
+
+@pytest.mark.parametrize("bad_interval", [0, -1])
+def test_initial_step_interval_must_be_positive(bad_interval):
+    with pytest.raises(ValueError, match="initial_step_interval"):
+        EPLBConfig(initial_step_interval=bad_interval)
+
+
+def _make_step_test_state(
+    monkeypatch,
+    *,
+    window_size: int,
+    step_interval: int,
+    initial_step_interval: int | None = None,
+) -> tuple[EplbState, list[int]]:
+    monkeypatch.setattr(
+        parallel_config_module.current_platform, "supports_eplb", lambda: True
+    )
+    parallel_config = ParallelConfig(
+        tensor_parallel_size=2,
+        distributed_executor_backend="mp",
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        eplb_config=EPLBConfig(
+            window_size=window_size,
+            step_interval=step_interval,
+            initial_step_interval=initial_step_interval,
+            use_async=False,
+            communicator="torch_gloo",
+        ),
+    )
+    monkeypatch.setattr(eplb_state_module, "CpuGpuEvent", _EplbTestEvent)
+    state = EplbState(parallel_config, torch.device("cpu"))
+    group = _Rank0TestGroup(ep_size=1)
+    monkeypatch.setattr(eplb_state_module, "get_ep_group", lambda: group)
+    monkeypatch.setattr(eplb_state_module, "get_eplb_group", lambda: group)
+    monkeypatch.setattr(
+        eplb_state_module,
+        "create_eplb_communicator",
+        lambda *args, **kwargs: SimpleNamespace(owned_expert_buffer=None),
+    )
+    model = _EplbTestModel(num_experts=4, num_redundant=0)
+    state.add_model(model, _EplbTestModelConfig("target"))
+    rearrange_calls: list[int] = []
+    step_counter = [0]
+
+    def fake_rearrange(*args, **kwargs):
+        rearrange_calls.append(step_counter[0])
+        if not kwargs.get("is_profile", False):
+            state.clear_initial_rearrangement()
+
+    monkeypatch.setattr(state, "rearrange", fake_rearrange)
+    state._test_step_counter = step_counter  # type: ignore[attr-defined]
+    return state, rearrange_calls
+
+
+def test_warmup_rearrangement_waits_for_active_steps_then_uses_steady_interval(
+    monkeypatch,
+):
+    """Cold-start server stays armed through idle dummy steps and short probes,
+    rearranges once `window_size` active steps complete, then uses `step_interval`."""
+    state, rearrange_calls = _make_step_test_state(
+        monkeypatch, window_size=4, step_interval=12
+    )
+    step_counter = state._test_step_counter  # type: ignore[attr-defined]
+
+    def run_step(is_dummy: bool) -> None:
+        step_counter[0] += 1
+        state.step(is_dummy=is_dummy)
+
+    # Idle for 10 dummy steps (> 2 warmup intervals): no rearrange, stays armed.
+    for _ in range(10):
+        run_step(is_dummy=True)
+    assert rearrange_calls == []
+    assert state._initial_rearrangement_step_interval == 4
+    assert state._should_record_current_step() is True
+
+    # Single readiness-probe step followed by 5 idle dummy steps: still no rearrange.
+    run_step(is_dummy=False)
+    for _ in range(5):
+        run_step(is_dummy=True)
+    assert rearrange_calls == []
+    assert state._warmup_recorded_steps == 1
+
+    # 3 more active steps complete the 4-step warmup window -> triggers at step 19.
+    for _ in range(3):
+        run_step(is_dummy=False)
+    assert rearrange_calls == [19]
+    assert state._initial_rearrangement_step_interval is None
+    assert state._should_record_current_step() is False
+
+    # Steady state waits the full step_interval=12 (next trigger at step 31).
+    for _ in range(11):
+        run_step(is_dummy=False)
+    assert rearrange_calls == [19]
+    run_step(is_dummy=False)
+    assert rearrange_calls == [19, 31]
+
+
+@pytest.mark.parametrize(
+    ("initial_step_interval", "expected_first_step", "expected_initial_record"),
+    [
+        (2, 2, True),
+        (6, 6, False),
+    ],
+)
+def test_explicit_initial_step_interval(
+    monkeypatch,
+    initial_step_interval,
+    expected_first_step,
+    expected_initial_record,
+):
+    """Explicit `initial_step_interval` works both below and above `window_size`."""
+    state, rearrange_calls = _make_step_test_state(
+        monkeypatch,
+        window_size=4,
+        step_interval=12,
+        initial_step_interval=initial_step_interval,
+    )
+    step_counter = state._test_step_counter  # type: ignore[attr-defined]
+    assert state._should_record_current_step() is expected_initial_record
+
+    for _ in range(expected_first_step + 12):
+        step_counter[0] += 1
+        state.step(is_dummy=False)
+
+    assert rearrange_calls == [expected_first_step, expected_first_step + 12]
+
+
+def _warmup_lockstep_worker(rank: int, world_size: int, port: int):
+    dist.init_process_group(
+        "gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=world_size,
+    )
+    ep_group = GroupCoordinator(
+        group_ranks=[list(range(world_size))],
+        local_rank=0,
+        torch_distributed_backend="gloo",
+        use_device_communicator=False,
+        group_name="eplb_warmup_lockstep_test",
+    )
+    ep_group.cpu_timeout = timedelta(seconds=30)
+    parallel_config = ParallelConfig(
+        eplb_config=EPLBConfig(
+            window_size=4, step_interval=12, use_async=False, communicator="torch_gloo"
+        )
+    )
+    state = EplbState(parallel_config, torch.device("cpu"))
+    state.expert_load_window_size = 4
+    state.expert_rearrangement_step_interval = 12
+    state._initial_rearrangement_step_interval = 4
+    state.expert_rearrangement_step = 0
+    rearrange_steps: list[int] = []
+
+    def fake_rearrange(*args, **kwargs):
+        rearrange_steps.append(current_step)
+        state.clear_initial_rearrangement()
+
+    state.rearrange = fake_rearrange  # type: ignore[method-assign]
+    try:
+        with patch.object(eplb_state_module, "get_ep_group", return_value=ep_group):
+            # First 6 steps are idle on both ranks; then rank 0 receives traffic
+            # while rank 1 stays dummy. Both ranks must trigger in lockstep.
+            for current_step in range(1, 25):
+                is_dummy = current_step <= 6 or rank == 1
+                state.step(is_dummy=is_dummy)
+        assert rearrange_steps == [10, 22], (rank, rearrange_steps)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_warmup_active_steps_synchronized_across_ranks():
+    """Active-step warmup stays in lockstep when ranks see different dummy patterns."""
+    mp.spawn(_warmup_lockstep_worker, args=(2, get_open_port()), nprocs=2, join=True)
