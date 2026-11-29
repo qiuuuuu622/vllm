@@ -47,7 +47,6 @@ from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
 from vllm.distributed.utils import StatelessProcessGroup
 from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces import MixtureOfExperts
-from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import PIN_MEMORY
 
@@ -352,6 +351,19 @@ class EplbModelState:
         # Reset pending_result before unblocking the async worker
         self.pending_result = None
         result.consumed_event.record()
+
+
+def rank_load_imbalance(
+    physical_to_logical_map: torch.Tensor,
+    logical_loads: torch.Tensor,
+    ep_size: int,
+) -> float:
+    """Per-layer max-to-mean rank MoE load of a placement, 1.0 without load.
+
+    `logical_loads` holds the windowed load per (layer, logical expert); a
+    logical expert's load is split evenly across its replicas.
+    """
+    return _rank_load_imbalance(logical_loads, physical_to_logical_map, ep_size)
 
 
 class EplbState:
@@ -1090,21 +1102,25 @@ class EplbState:
 
                 skip_rearrange = False
                 if (
-                    current_platform.is_rocm()
-                    and not is_profile
+                    not is_profile
                     and rank_mapping is None
+                    and not use_last_expert_load
                     and bool((old_physical_to_logical_map >= 0).all())
                 ):
-                    current_imbalance = _rank_load_imbalance(
-                        load_window_cpu, old_physical_to_logical_map, ep_group.size()
+                    ep_size = ep_group.size()
+                    current_imbalance = rank_load_imbalance(
+                        old_physical_to_logical_map, load_window_cpu, ep_size
                     )
-                    proposed_imbalance = _rank_load_imbalance(
-                        load_window_cpu, new_physical_to_logical_map, ep_group.size()
+                    proposed_imbalance = rank_load_imbalance(
+                        new_physical_to_logical_map, load_window_cpu, ep_size
                     )
                     relative_improvement = (
                         current_imbalance - proposed_imbalance
                     ) / current_imbalance
-                    skip_rearrange = relative_improvement < 0.05
+                    skip_rearrange = (
+                        relative_improvement
+                        < self.parallel_config.eplb_config.min_rearrange_gain
+                    )
                     if skip_rearrange and is_main_rank:
                         logger.info(
                             "[EPLB] Skip rearrange: imbalance %.4f -> "
@@ -1143,6 +1159,15 @@ class EplbState:
                         gpu_elapsed,
                     )
             else:
+                if (
+                    not is_profile
+                    and rank_mapping is None
+                    and not use_last_expert_load
+                    and self._async_gain_too_small(
+                        eplb_model_state, global_expert_load_window, ep_group.size()
+                    )
+                ):
+                    continue
                 eplb_model_state.eplb_stats = EplbStats(
                     # We copy the tensor to snapshot the global_expert_load_window
                     # on the main thread so that async worker can access it safely
@@ -1157,9 +1182,40 @@ class EplbState:
                 eplb_model_state.worker_progress = -1
                 eplb_model_state.rebalanced = True
         # Signal async thread to start transferring layers
-        if self.is_async and (not is_profile):
+        if (
+            self.is_async
+            and (not is_profile)
+            and self._async_rearrangement_in_progress()
+        ):
             self.rearrange_event.record()
         return None
+
+    def _async_gain_too_small(
+        self,
+        model_state: EplbModelState,
+        global_expert_load_window: torch.Tensor,
+        ep_size: int,
+    ) -> bool:
+        """Whether even a perfectly balanced placement misses the minimum gain.
+
+        Every rank decides from the all-reduced window and the shared map, so
+        the decision, and the `rebalanced` flag it gates, agree across ranks.
+        """
+        mapping = model_state.physical_to_logical_map
+        with gpu_sync_allowed():
+            if not bool((mapping >= 0).all()):
+                return False
+            imbalance = rank_load_imbalance(mapping, global_expert_load_window, ep_size)
+        best_gain = (imbalance - 1.0) / imbalance
+        skip = best_gain < self.parallel_config.eplb_config.min_rearrange_gain
+        if skip and get_ep_group().device_group.rank() == 0:
+            logger.info(
+                "[EPLB] Skip rearrange of %s: imbalance %.4f, at most %.1f%% gain",
+                model_state.model_name,
+                imbalance,
+                100 * best_gain,
+            )
+        return skip
 
     def start_async_loop(
         self,
