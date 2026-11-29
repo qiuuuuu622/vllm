@@ -142,6 +142,9 @@ def _transfer_cycle(
 
     assert state.is_async
     for model_state in state.model_states.values():
+        # Models rearrange() skipped stay unflagged on every rank.
+        if not model_state.rebalanced:
+            continue
         layer_idx = 0
         # Set the async worker's CUDA stream on the communicator
         model_state.communicator.set_stream(stream)

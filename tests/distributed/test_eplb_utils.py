@@ -331,6 +331,7 @@ def test_rearrange_handles_heterogeneous_model_topologies(monkeypatch, use_async
             step_interval=8,
             use_async=use_async,
             communicator="torch_gloo",
+            min_rearrange_gain=0.0,
         ),
     )
     monkeypatch.setattr(eplb_state_module, "CpuGpuEvent", _EplbTestEvent)
@@ -379,6 +380,82 @@ def test_rearrange_handles_heterogeneous_model_topologies(monkeypatch, use_async
         assert target_state.rebalanced and draft_state.rebalanced
     else:
         assert _TopologyEncodingPolicy.calls == [(6, 4), (8, 6)]
+
+
+def test_rank_load_imbalance():
+    """Max-to-mean rank load, with a replicated expert's load split evenly."""
+    imbalance = eplb_state_module.rank_load_imbalance
+    balanced = torch.tensor([[0, 1, 2, 3]])
+    assert imbalance(balanced, torch.tensor([[1, 1, 1, 1]]), ep_size=2) == 1.0
+    assert imbalance(balanced, torch.tensor([[4, 0, 1, 1]]), ep_size=2) == (
+        pytest.approx(4 / 3)
+    )
+    replicated = torch.tensor([[0, 1, 0, 2]])
+    assert imbalance(replicated, torch.tensor([[4, 1, 1]]), ep_size=2) == 1.0
+    assert imbalance(balanced, torch.zeros(1, 4), ep_size=2) == 1.0
+
+
+class _RecordingEvent:
+    records = 0
+
+    def record(self, stream: torch.Stream | None = None) -> None:
+        type(self).records += 1
+
+
+@pytest.mark.parametrize(
+    ("physical_loads", "expect_rebalance"),
+    [
+        # Idle engine: no load in the window.
+        ([0, 0, 0, 0, 0, 0], False),
+        # Balanced ranks: a perfect placement gains nothing.
+        ([3, 3, 3, 3, 3, 3], False),
+        # Rank 0's experts carry most of the load.
+        ([9, 9, 9, 3, 3, 3], True),
+    ],
+)
+def test_async_rearrange_skips_low_gain_windows(
+    monkeypatch, physical_loads, expect_rebalance
+):
+    """Async EPLB hands a model to the worker only when even a perfectly balanced
+    placement would clear `min_rearrange_gain`; otherwise no transfer starts."""
+    monkeypatch.setattr(
+        parallel_config_module.current_platform, "supports_eplb", lambda: True
+    )
+    parallel_config = ParallelConfig(
+        tensor_parallel_size=2,
+        distributed_executor_backend="mp",
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        eplb_config=EPLBConfig(
+            window_size=4, step_interval=8, use_async=True, communicator="torch_gloo"
+        ),
+    )
+    monkeypatch.setattr(eplb_state_module, "CpuGpuEvent", _RecordingEvent)
+    _RecordingEvent.records = 0
+    state = EplbState(parallel_config, torch.device("cpu"))
+    group = _EplbTestGroup()
+    monkeypatch.setattr(eplb_state_module, "get_ep_group", lambda: group)
+    monkeypatch.setattr(eplb_state_module, "get_eplb_group", lambda: group)
+    monkeypatch.setattr(eplb_state_module, "get_node_count", lambda: 1)
+    monkeypatch.setattr(eplb_state_module, "all_reduce", lambda tensor, group: None)
+    monkeypatch.setattr(
+        eplb_state_module,
+        "create_eplb_communicator",
+        lambda *args, **kwargs: SimpleNamespace(owned_expert_buffer=None),
+    )
+    monkeypatch.setattr(eplb_state_module, "PIN_MEMORY", False)
+    model_config = _EPLB_TEST_MODEL_CONFIGS[0]
+    state.add_model(_EplbTestModel(num_experts=4, num_redundant=2), model_config)
+    model_state = state.model_states[hash_config_cached(model_config)]
+    model_state.expert_load_window.zero_()
+    model_state.expert_load_window[0, 0] = torch.tensor(physical_loads)
+    records_before = _RecordingEvent.records
+
+    state.rearrange()
+
+    assert model_state.rebalanced is expect_rebalance
+    assert (model_state.eplb_stats is not None) is expect_rebalance
+    assert (_RecordingEvent.records > records_before) is expect_rebalance
 
 
 def test_allreduce_list_reduces_single_tensor_in_place(monkeypatch):
@@ -688,7 +765,6 @@ def test_rocm_rearrange_gate_uses_per_layer_imbalance(
         eplb_state_module, "rearrange_expert_weights_inplace", rearrange_weights
     )
     monkeypatch.setattr(eplb_state_module, "PIN_MEMORY", False)
-    monkeypatch.setattr(eplb_state_module.current_platform, "is_rocm", lambda: True)
 
     model = _EplbTestModel(num_experts=4, num_redundant=0)
     model.num_moe_layers = 2

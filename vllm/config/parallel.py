@@ -263,6 +263,13 @@ class EPLBConfig:
       on CUDA, falls back to "torch_gloo")
     """
 
+    min_rearrange_gain: float = Field(default=0.05, ge=0, lt=1)
+    """Skip a rearrangement that would cut the max-to-mean per-rank MoE load
+    ratio by less than this fraction. Async EPLB checks the gain of a perfectly
+    balanced placement before computing the new one, so it only skips
+    rearrangements that cannot reach the threshold. A window without load, as
+    on an idle engine, always skips."""
+
     enable_migration_batching: bool = False
     """Schedule expert migrations in batches where each rank communicates with
     at most one peer. This reduces per-rank network contention at the cost of
