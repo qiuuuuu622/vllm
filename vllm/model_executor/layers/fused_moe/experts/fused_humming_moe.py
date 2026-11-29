@@ -121,7 +121,11 @@ def _is_supported_wna16_weight_key(weight_key: QuantKey | None) -> bool:
     )
 
 
-def get_humming_moe_gemm_type(moe_config: FusedMoEConfig | None = None) -> str:
+def get_humming_moe_gemm_type(
+    moe_config: FusedMoEConfig | None = None,
+    *,
+    unquantized_activation: bool = False,
+) -> str:
     env_gemm_type: str | None = envs.VLLM_HUMMING_MOE_GEMM_TYPE
     if env_gemm_type is not None and env_gemm_type.lower() != "auto":
         env_gemm_type = env_gemm_type.lower()
@@ -131,7 +135,15 @@ def get_humming_moe_gemm_type(moe_config: FusedMoEConfig | None = None) -> str:
             gemm_type = env_gemm_type
     elif moe_config is not None and moe_config.use_batched_activation_format:
         gemm_type = "grouped_masked"
-    elif moe_config is not None and moe_config.moe_parallel_config.use_ep:
+    elif (
+        moe_config is not None
+        and moe_config.moe_parallel_config.use_ep
+        and not (
+            unquantized_activation
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability_family(120)
+        )
+    ):
         gemm_type = "grouped_contiguous"
     else:
         gemm_type = "indexed"
@@ -698,7 +710,12 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         if cls._supports_current_device():
             assert hasattr(cls, "humming_gemm_type")
             gemm_type = cls.humming_gemm_type().value.lower()
-            preferred_gemm_type = get_humming_moe_gemm_type(moe_config)
+            preferred_gemm_type = get_humming_moe_gemm_type(
+                moe_config,
+                unquantized_activation=(
+                    cls.executed_activation_key(weight_key, activation_key) is None
+                ),
+            )
             if preferred_gemm_type.lower() != gemm_type:
                 return False, (
                     f"preferred gemm type {preferred_gemm_type} != "

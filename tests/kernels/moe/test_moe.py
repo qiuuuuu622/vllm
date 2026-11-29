@@ -1918,6 +1918,49 @@ def test_humming_selects_gemm_from_parallelism_and_override(
 
 
 @pytest.mark.parametrize(
+    ("cc", "env_override", "use_ep", "unquantized_activation", "expected"),
+    [
+        (120, None, True, True, "indexed"),
+        (120, "auto", True, True, "indexed"),
+        (120, "grouped", True, True, "grouped_contiguous"),
+        (120, None, True, False, "grouped_contiguous"),
+        (90, None, True, True, "grouped_contiguous"),
+    ],
+)
+def test_humming_sm120_a16_ep_selects_indexed_gemm(
+    monkeypatch: pytest.MonkeyPatch,
+    cc: int,
+    env_override: str | None,
+    use_ep: bool,
+    unquantized_activation: bool,
+    expected: str,
+):
+    from types import SimpleNamespace
+
+    from vllm.model_executor.layers.fused_moe.experts import fused_humming_moe
+
+    if env_override is None:
+        monkeypatch.delenv("VLLM_HUMMING_MOE_GEMM_TYPE", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_HUMMING_MOE_GEMM_TYPE", env_override)
+
+    fake_platform = SimpleNamespace(
+        is_cuda=lambda: True,
+        is_device_capability_family=lambda family: (cc // 10) * 10 == family,
+    )
+    monkeypatch.setattr(fused_humming_moe, "current_platform", fake_platform)
+    moe_config = make_dummy_moe_config()
+    moe_config.moe_parallel_config.use_ep = use_ep
+
+    assert (
+        fused_humming_moe.get_humming_moe_gemm_type(
+            moe_config, unquantized_activation=unquantized_activation
+        )
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
     ("dp_token_counts", "topk_shape", "expected"),
     [
         pytest.param(None, (7, 3), 21, id="runtime-layout"),
