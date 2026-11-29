@@ -1365,6 +1365,7 @@ class Scheduler(SchedulerInterface):
                         # a strictly longer remote hit can supersede a local
                         # sub-block tail without racing its copy-on-write.
                         partial_tail = num_new_local_computed_tokens % self.block_size
+                        request.local_prefix_tail_tokens = partial_tail
                         block_aligned_local = (
                             num_new_local_computed_tokens - partial_tail
                         )
