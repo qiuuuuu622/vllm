@@ -38,8 +38,10 @@ from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import 
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
+    kNvfp4DynamicToken,
 )
 from vllm.model_executor.utils import move_parameter, refill_derived
+from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
 
@@ -308,11 +310,29 @@ def select_nvfp4_moe_backend(
             )
         return oracle.return_or_raise(requested_backend, AVAILABLE_BACKENDS)
 
+    # Prefer native backends that execute the requested activation scheme over
+    # W4A16 fallbacks (e.g. Humming per-token NVFP4 on SM120 over Marlin W4A16),
+    # while keeping EMULATION strictly as a last resort.
+    if activation_key is not None:
+        native = [
+            b
+            for b in AVAILABLE_BACKENDS
+            if b != NvFp4MoeBackend.EMULATION
+            and any(
+                cls.executed_activation_key(weight_key, activation_key)
+                == activation_key
+                for cls in oracle.backend_to_kernel_cls(b)
+            )
+        ]
+        candidate_backends = native + [b for b in AVAILABLE_BACKENDS if b not in native]
+    else:
+        candidate_backends = AVAILABLE_BACKENDS
+
     # Select kernels in order of backend.
-    for backend in AVAILABLE_BACKENDS:
+    for backend in candidate_backends:
         kernel_cls, _ = oracle.try_backend(backend)
         if kernel_cls is not None:
-            logger.debug_once(oracle.make_log_backend(backend, AVAILABLE_BACKENDS))
+            logger.debug_once(oracle.make_log_backend(backend, candidate_backends))
             return backend, kernel_cls
 
     raise NotImplementedError(
@@ -335,6 +355,7 @@ def convert_to_nvfp4_moe_kernel_format(
     use_a16: bool = False,
     trtllm_hidden_alignment: int = 256,
     csf_scales: bool = False,
+    per_token_activation: bool = False,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -448,7 +469,27 @@ def convert_to_nvfp4_moe_kernel_format(
         else:
             quant_config = {"quant_method": "modelopt", "quant_algo": "nvfp4"}
 
-        convert_to_humming_moe_kernel_format(layer, quant_config=quant_config)
+        input_schema = None
+        allow_input_schema_fallback = True
+        if (
+            per_token_activation
+            and not use_a16
+            and not envs.VLLM_HUMMING_INPUT_QUANT_CONFIG
+            and current_platform.is_device_capability_family(120)
+        ):
+            from vllm.model_executor.layers.quantization.utils.humming import (
+                quant_key_to_input_schema,
+            )
+
+            input_schema = quant_key_to_input_schema(kNvfp4DynamicToken)
+            allow_input_schema_fallback = False
+
+        convert_to_humming_moe_kernel_format(
+            layer,
+            quant_config=quant_config,
+            input_schema=input_schema,
+            allow_input_schema_fallback=allow_input_schema_fallback,
+        )
         a13_scale = None
         a2_scale = None
         w13 = layer.w13_weight
@@ -631,13 +672,18 @@ def make_nvfp4_moe_kernel(
         # Prepare dispatched the input unquantized, so an expert that does
         # not quantize it itself would read garbage. The backend selection
         # does not catch this: several NVFP4 experts match on the weight key
-        # alone and accept any activation key.
-        if backend not in PER_TOKEN_NVFP4_MOE_BACKENDS:
+        # alone and accept any activation key. Humming quantizes per-token
+        # inputs internally from its LayerConfig (DynamicGroupToken) and takes
+        # no extra expert kwarg.
+        if backend == NvFp4MoeBackend.HUMMING:
+            pass
+        elif backend in PER_TOKEN_NVFP4_MOE_BACKENDS:
+            extra_kwargs["per_token_activation"] = True
+        else:
             raise ValueError(
                 f"Per-token NVFP4 activation scales are not supported by "
                 f"{backend.value}."
             )
-        extra_kwargs["per_token_activation"] = True
     if csf_scales:
         extra_kwargs["csf_scales"] = True
 

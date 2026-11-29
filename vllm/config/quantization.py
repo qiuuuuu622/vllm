@@ -307,8 +307,9 @@ _ONLINE_SHORTHANDS: dict[str, QuantizationConfigArgs] = {
     "int8_per_channel_weight_only": QuantizationConfigArgs(
         moe=QuantSpec(weight=kInt8StaticChannelSym),
     ),
-    # Online NVFP4 on MoE with per-token dynamic activation scales (Blackwell +
-    # FlashInfer TRTLLM only); linear stays unquantized (no `linear` field).
+    # Online NVFP4 on MoE with per-token dynamic activation scales (Blackwell
+    # SM100 FlashInfer TRTLLM/CuteDSL and SM120 Humming); linear stays
+    # unquantized (no `linear` field).
     "nvfp4_per_token": QuantizationConfigArgs(
         moe=QuantSpec(weight=kNvfp4Static),
     ),
