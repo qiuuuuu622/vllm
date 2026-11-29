@@ -622,8 +622,8 @@ class ExpertsKernel(ExpertsGeometry):
             if group:
                 start, count = (middle, units - middle)
             per = self.tiles * 14
-            lo = cta * per * count // self.grid
-            hi = (cta + 1) * per * count // self.grid
+            lo = self.fc1_cut(count, cta)
+            hi = self.fc1_cut(count, cta + 1)
             first, last = (start + lo // per, start + (hi - 1) // per)
             if fc2:
                 lo = cta * self.jobs * count // self.grid
@@ -797,6 +797,12 @@ class ExpertsKernel(ExpertsGeometry):
                 pair = Int32(rows[index * 8])
             sources[j] = (pair >> 4) * (3584 if j < 4 else 448)
 
+    def fc1_cut(self, count, cta):
+        """Keep grouped FC1 tiles whole so repeated units use the same K sum."""
+        if cutlass.const_expr(self.grouped):
+            return cta * self.tiles * count // self.grid * 14
+        return cta * self.tiles * 14 * count // self.grid
+
     @cute.jit
     def partition(self, distinct: Int32, cta: Int32):
         """FC1(A), FC1(B), FC2(A), FC2(B) work partitions."""
@@ -809,8 +815,8 @@ class ExpertsKernel(ExpertsGeometry):
             count = end - start
             size = self.tiles * 14 * count
             ranges[group, 0], ranges[group, 1] = (start, size)
-            ranges[group, 2] = cta * size // self.grid
-            ranges[group, 3] = (cta + 1) * size // self.grid
+            ranges[group, 2] = self.fc1_cut(count, cta)
+            ranges[group, 3] = self.fc1_cut(count, cta + 1)
             n = self.jobs
             ranges[group, 4] = n * start + cta * n * count // self.grid
             ranges[group, 5] = n * start + (cta + 1) * n * count // self.grid
