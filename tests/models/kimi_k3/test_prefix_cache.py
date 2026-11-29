@@ -475,6 +475,51 @@ def test_mooncake_resend_reuses_prompt_checkpoint() -> None:
     )
 
 
+def _store_lookup_count(url: str) -> float:
+    response = requests.get(f"{url}/metrics", timeout=30)
+    response.raise_for_status()
+    return sum(
+        sample.value
+        for family in text_string_to_metric_families(response.text)
+        for sample in family.samples
+        if sample.name == "vllm:mooncake_store_operation_total"
+        and sample.labels.get("operation") == "lookup_exists"
+    )
+
+
+def _check_gpu_hot_resend_skips_store_lookup(
+    url: str, prompt: list[int], model: str = MODEL
+) -> None:
+    salt = str(uuid4())
+    cold = _complete(url, prompt, salt, model=model, max_tokens=1)
+    before = _store_lookup_count(url)
+    assert before > 0
+    resend = _complete(url, prompt, salt, model=model, max_tokens=1)
+    assert _store_lookup_count(url) == before
+    assert _cached(cold) == 0
+    assert _cached(resend) == (len(prompt) - 1) // 128 * 128
+    check_logprobs_close(
+        outputs_0_lst=[_tokens_text_logprobs(cold)],
+        outputs_1_lst=[_tokens_text_logprobs(resend)],
+        name_0="cold",
+        name_1="gpu_hot",
+    )
+
+
+@pytest.mark.usefixtures("mooncake_store")
+def test_mooncake_sync_gpu_hot_resend_skips_store_lookup() -> None:
+    extra_config = MOONCAKE["kv_connector_extra_config"]
+    assert isinstance(extra_config, dict)
+    config = MOONCAKE | {
+        "kv_connector_extra_config": extra_config | {"lookup_async": False}
+    }
+    deployment = Deployment(Instance(kv_config=config))
+    rng = random.Random(0)
+    prompt = [rng.randint(1000, 150000) for _ in range(7425)]
+    with _serve(deployment, Mode(128, True)) as servers:
+        _check_gpu_hot_resend_skips_store_lookup(servers[0].url_root, prompt)
+
+
 @pytest.mark.parametrize(
     "name, mode", [_case(name, mode) for name in DEPLOYMENTS for mode in MODES]
 )
