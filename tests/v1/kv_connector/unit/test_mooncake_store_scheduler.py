@@ -190,6 +190,7 @@ def _make_new_scheduler_output(*, hash_block_size: int = 16) -> SimpleNamespace:
         prompt_token_ids=list(range(32)),
         num_prompt_tokens=32,
         prefill_token_ids=list(range(32)),
+        num_tokens=32,
         block_ids=([0, 1],),
         block_hashes=[f"h{i}".encode() for i in range(32 // hash_block_size)],
     )
@@ -511,6 +512,7 @@ def test_fresh_consumer_first_decode_save_can_backfill_missing_prompt():
     request.block_ids = ([0, 1, 2],)
     request.block_hashes = [b"h0", b"h1", b"h2"]
     request.all_token_ids = list(range(48))
+    request.num_tokens = len(request.all_token_ids)
     request.num_output_placeholders = 0
     scheduler._unfinished_requests["req-0"] = (request, request.block_ids)
 
@@ -683,6 +685,7 @@ def _make_resumed_unfinished_request(
     request = SimpleNamespace(
         kv_transfer_params=None,
         all_token_ids=token_ids,
+        num_tokens=len(token_ids),
         num_prompt_tokens=32,
         block_hashes=block_hashes,
         num_computed_tokens=num_computed_tokens,
@@ -2473,3 +2476,35 @@ def test_failed_save_releases_hbm_only_after_every_worker_finishes():
         assert store.batch_put_from_multi_buffers.call_count == 1
         assert sender._saved_offset.get(request.req_id, 0) == 0
     assert not scheduler.has_pending_push_work()
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("prompt_len", [44, 45, 46, 47, 48])
+def test_first_decode_save_excludes_unaccepted_drafts(store_scheduler, prompt_len):
+    request = _make_offload_policy_request(None, num_tokens=prompt_len)
+    request.num_computed_tokens = prompt_len - 1
+    block_ids = ([1, 2, 3, 4], [0, 5, 6, 7])
+    store_scheduler.update_state_after_alloc(request, KVCacheBlocks(()), 0)
+    output = SchedulerOutput.make_empty()
+    output.scheduled_new_reqs = [
+        NewRequestData.from_request(request, block_ids, list(range(prompt_len)))
+    ]
+    output.num_scheduled_tokens = {request.request_id: 4}
+    output.scheduled_spec_decode_tokens = {request.request_id: [100, 101, 102]}
+    output.kv_connector_block_state = _make_connector_block_state(block_ids)
+
+    first = store_scheduler.build_connector_meta(output)
+    tracker = store_scheduler._request_trackers[request.request_id]
+    assert tracker.token_len == prompt_len
+    assert all(meta.token_len_chunk <= prompt_len for meta in first.requests)
+
+    request.num_computed_tokens = prompt_len + 3
+    request.append_output_token_ids([100, 101, 102, 103])
+    output = SchedulerOutput.make_empty()
+    output.scheduled_cached_reqs.req_ids = [request.request_id]
+    output.scheduled_cached_reqs.new_block_ids = [()]
+    output.scheduled_cached_reqs.num_computed_tokens = [prompt_len + 3]
+    output.num_scheduled_tokens = {request.request_id: 4}
+    output.kv_connector_block_state = _make_connector_block_state(block_ids)
+    store_scheduler.build_connector_meta(output)
+    assert tracker.token_len == request.num_tokens

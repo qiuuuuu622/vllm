@@ -11,6 +11,9 @@ SD methods need to verify K tokens for each sequence during decoding. As BS incr
 
 ## `--speculative-config` schema
 
+The concurrency is the number of running requests, including requests awaiting
+pipeline output. This keeps the tier stable as a prefill wave is admitted.
+
 To use Dynamic SD, add `num_speculative_tokens_per_batch_size` to the config of an SD method which is a list of list. Here, an entry is `[start_bs, end_bs, optimal_K]` which means when the concurrency is within range `[start_bs, end_bs]` then `optimal_K` number of draft tokens are used. For e.g.,
 
 ```bash

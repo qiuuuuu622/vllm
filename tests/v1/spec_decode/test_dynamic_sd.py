@@ -176,6 +176,22 @@ def test_scheduler_clamps_dsd_k_to_runtime_num_speculative_tokens():
     assert output.num_spec_tokens_to_schedule == 3
 
 
+def test_scheduler_keeps_dynamic_tier_for_running_prefill_wave():
+    scheduler = create_scheduler(
+        pipeline_parallel_size=2,
+        max_num_seqs=8,
+        max_num_batched_tokens=64,
+        num_speculative_tokens=3,
+        num_speculative_tokens_per_batch_size=[(1, 4, 3), (5, 8, 0)],
+    )
+    for request in create_requests(num_requests=5, num_tokens=8):
+        scheduler.add_request(request)
+        output = scheduler.schedule()
+        assert len(output.num_scheduled_tokens) == 1
+    assert len(scheduler.running) == 5
+    assert output.num_spec_tokens_to_schedule == 0
+
+
 def test_scheduler_falls_back_to_static_k_when_dsd_not_configured():
     scheduler = create_scheduler(
         max_num_seqs=4,
