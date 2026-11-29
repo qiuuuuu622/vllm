@@ -279,6 +279,28 @@ class MooncakeStoreScheduler:
         if not self._looks_up(request):
             return 0, False
 
+        params = getattr(request, "kv_transfer_params", None) or {}
+        coord = self._store_coord
+        local_hit = num_computed_tokens + getattr(
+            request, "local_prefix_tail_tokens", 0
+        )
+        if (
+            self.kv_role == "kv_both"
+            and not (params.get("do_remote_decode") or params.get("do_remote_prefill"))
+            and coord is not None
+            and local_hit
+            >= get_reusable_prefix_length(
+                request.num_tokens,
+                num_hash_lookahead_tokens=coord.num_hash_lookahead_tokens,
+                alignment_tokens=self._lookup_align(),
+            )
+        ):
+            # P/D still needs a verified physical Store prefix for handoff.
+            self.client.discard(request.request_id)
+            self.load_specs.pop(request.request_id, None)
+            self._lookup_hit_cache().pop(request.request_id, None)
+            return 0, False
+
         lookup_result = self.client.lookup(
             request.request_id,
             request.num_tokens,

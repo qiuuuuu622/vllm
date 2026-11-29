@@ -2086,23 +2086,30 @@ def test_worker_metadata_aggregates_completions_across_ranks():
     assert merged.completed_saves == {1: 2, 2: 1}
 
 
-@pytest.fixture
-def store_scheduler() -> MooncakeStoreScheduler:
+def _new_store_scheduler(
+    hit_tokens: int = 16,
+    kv_transfer_config: KVTransferConfig | None = None,
+    *,
+    prefix_match_unit: int | None = 4,
+    num_hash_lookahead_tokens: int = 0,
+) -> MooncakeStoreScheduler:
     config = VllmConfig(
         device_config=DeviceConfig("cpu"),
-        cache_config=CacheConfig(block_size=16, prefix_match_unit=4),
-        kv_transfer_config=KVTransferConfig(
+        cache_config=CacheConfig(block_size=16, prefix_match_unit=prefix_match_unit),
+        kv_transfer_config=kv_transfer_config
+        or KVTransferConfig(
             kv_connector="MooncakeStoreConnector",
             kv_role="kv_both",
             kv_connector_extra_config={"save_decode_cache": True},
         ),
     )
+    config.num_hash_lookahead_tokens = num_hash_lookahead_tokens
     cache = _make_mamba_hybrid_kv_cache_config()
-    cache.cache_hit_alignment_tokens = 4
+    cache.cache_hit_alignment_tokens = prefix_match_unit
     with patch(
         "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store."
         "scheduler.LookupKeyClient",
-        return_value=_StubLookupClient(hit_tokens=16),
+        return_value=_StubLookupClient(hit_tokens=hit_tokens),
     ):
         scheduler = MooncakeStoreScheduler(config, cache)
     scheduler.bind_gpu_block_pool(
@@ -2111,8 +2118,15 @@ def store_scheduler() -> MooncakeStoreScheduler:
     return scheduler
 
 
+@pytest.fixture
+def store_scheduler() -> MooncakeStoreScheduler:
+    return _new_store_scheduler()
+
+
 def _make_offload_policy_request(
-    max_offload_tokens: int | None, num_tokens: int = 30
+    max_offload_tokens: int | None,
+    num_tokens: int = 30,
+    num_hash_lookahead_tokens: int = 0,
 ) -> Request:
     init_none_hash(sha256)
     return Request(
@@ -2125,8 +2139,104 @@ def _make_offload_policy_request(
             },
         ),
         pooling_params=None,
-        block_hasher=get_request_block_hasher(4, sha256),
+        block_hasher=get_request_block_hasher(4, sha256, num_hash_lookahead_tokens),
     )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("num_tokens", "local_hit", "prefix_match_unit", "lookahead"),
+    [(17, 16, 4, 0), (20, 16, 4, 0), (16, 12, 4, 0), (31, 16, None, 0), (22, 16, 4, 5)],
+)
+def test_standalone_gpu_hit_bypasses_store_lookup(
+    num_tokens, local_hit, prefix_match_unit, lookahead
+):
+    scheduler = _new_store_scheduler(
+        hit_tokens=local_hit,
+        prefix_match_unit=prefix_match_unit,
+        num_hash_lookahead_tokens=lookahead,
+    )
+    request = _make_offload_policy_request(None, num_tokens, lookahead)
+
+    assert isinstance(scheduler.client, _StubLookupClient)
+    assert scheduler.get_num_new_matched_tokens(request, local_hit) == (0, False)
+    assert scheduler.get_last_lookup_hit_tokens(request.request_id) == 0
+    assert request.request_id not in scheduler.load_specs
+    assert scheduler.client.num_tokens == []
+
+
+@pytest.mark.cpu_test
+def test_standalone_gpu_hit_clears_superseded_store_load():
+    scheduler = _new_store_scheduler(hit_tokens=20)
+    request = _make_offload_policy_request(None, 21)
+    assert isinstance(scheduler.client, _StubLookupClient)
+    assert scheduler.get_num_new_matched_tokens(request, 16) == (4, True)
+    assert scheduler.load_specs[request.request_id].kvpool_cached_tokens == 20
+
+    assert scheduler.get_num_new_matched_tokens(request, 20) == (0, False)
+    assert request.request_id not in scheduler.load_specs
+    assert scheduler.get_last_lookup_hit_tokens(request.request_id) == 0
+    assert scheduler.client.num_tokens == [21]
+    assert scheduler.client.discarded == [request.request_id]
+
+
+@pytest.mark.cpu_test
+def test_standalone_gpu_tail_bypasses_store_lookup():
+    scheduler = _new_store_scheduler(hit_tokens=12)
+    request = _make_offload_policy_request(None, 16)
+    request.local_prefix_tail_tokens = 12
+
+    assert isinstance(scheduler.client, _StubLookupClient)
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
+    assert scheduler.get_last_lookup_hit_tokens(request.request_id) == 0
+    assert request.request_id not in scheduler.load_specs
+    assert scheduler.client.num_tokens == []
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("kv_role", ["kv_consumer", "kv_both"])
+@pytest.mark.parametrize("handoff", [None, "do_remote_decode", "do_remote_prefill"])
+def test_remote_handoff_validates_store_even_with_full_gpu_hit(kv_role, handoff):
+    scheduler = _new_store_scheduler(
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="MooncakeStoreConnector", kv_role=kv_role
+        )
+    )
+    request = _make_offload_policy_request(None, 17)
+    assert request.kv_transfer_params is not None
+    if handoff is not None:
+        request.kv_transfer_params[handoff] = True
+
+    assert isinstance(scheduler.client, _StubLookupClient)
+    assert scheduler.get_num_new_matched_tokens(request, 16) == (0, False)
+    needs_verification = kv_role == "kv_consumer" or handoff is not None
+    assert scheduler.get_last_lookup_hit_tokens(request.request_id) == (
+        16 if needs_verification else 0
+    )
+    assert scheduler.client.num_tokens == ([17] if needs_verification else [])
+
+
+@pytest.mark.cpu_test
+def test_partial_gpu_hit_preserves_fine_grained_store_load():
+    scheduler = _new_store_scheduler(hit_tokens=20)
+    request = _make_offload_policy_request(None, 21)
+
+    assert scheduler.get_num_new_matched_tokens(request, 16) == (4, True)
+    assert scheduler.load_specs[request.request_id].vllm_cached_tokens == 16
+    assert scheduler.load_specs[request.request_id].kvpool_cached_tokens == 20
+    assert scheduler.get_last_lookup_hit_tokens(request.request_id) == 20
+
+
+@pytest.mark.cpu_test
+def test_store_suffix_longer_than_gpu_tail_is_loaded_from_aligned_start():
+    scheduler = _new_store_scheduler(hit_tokens=24)
+    request = _make_offload_policy_request(None, 25)
+    request.local_prefix_tail_tokens = 4
+
+    assert scheduler.get_num_new_matched_tokens(request, 16) == (8, True)
+    assert scheduler.load_specs[request.request_id].vllm_cached_tokens == 16
+    assert scheduler.load_specs[request.request_id].kvpool_cached_tokens == 24
+    assert scheduler.get_last_lookup_hit_tokens(request.request_id) == 24
 
 
 @pytest.mark.cpu_test
