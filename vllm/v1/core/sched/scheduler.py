@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import heapq
 import itertools
 import time
 from collections import defaultdict, deque
@@ -954,27 +955,14 @@ class Scheduler(SchedulerInterface):
 
             if plan_prefills and request.is_prefill_chunk:
                 plan_prefills = False
-                queues: list[RequestQueue] = []
-                if not preempted_reqs and not self._residual_sjf_retry_running:
-                    queues.append(self.kv_holding_waiting)
-                    if self._pause_state == PauseState.UNPAUSED:
-                        queues.append(self.waiting)
-                        if self._admits_inflight_kv_load():
-                            queues.append(self.async_kv_waiting)
                 candidates = (
-                    r
-                    for queue in queues
-                    for r in queue
-                    if (
-                        r.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
-                        or r.request_id in self.finished_recving_kv_req_ids
-                    )
-                    and not (r.num_stale_output_tokens and not r.drop_stale_output)
+                    ()
+                    if preempted_reqs or self._residual_sjf_retry_running
+                    else self._residual_sjf_waiting_candidates()
                 )
                 prefill_limits, reserved_waiting = get_prefill_token_limits(
                     self.running,
                     candidates,
-                    self._get_residual_sjf_cost,
                     self._get_residual_sjf_tokens,
                     self.scheduler_config.residual_sjf_max_wait_ms,
                     token_budget,
@@ -2678,6 +2666,7 @@ class Scheduler(SchedulerInterface):
         req_indices = {
             req_id: i for i, req_id in enumerate(model_runner_output.req_ids)
         }
+        prefill_finished_at = None
         for req_id, num_tokens_scheduled in num_scheduled_tokens.items():
             assert num_tokens_scheduled > 0
             request = self.requests.get(req_id)
@@ -2705,6 +2694,14 @@ class Scheduler(SchedulerInterface):
             # Drop-mode stale output (same-step resume) is discarded entirely.
             if output_is_stale and request.drop_stale_output:
                 continue
+            if (
+                request.is_prefill_chunk
+                and not output_is_stale
+                and self.policy == SchedulingPolicy.RESIDUAL_SJF
+            ):
+                if prefill_finished_at is None:
+                    prefill_finished_at = time.time()
+                request.last_prefill_chunk_finished_at = prefill_finished_at
 
             req_index = req_indices[req_id]
             generated_token_ids = (
@@ -3134,23 +3131,47 @@ class Scheduler(SchedulerInterface):
         return create_request_queue(
             self.policy,
             tally,
-            residual_cost_fn=self._get_residual_sjf_cost,
+            residual_cost_fn=self._get_residual_sjf_tokens,
             residual_sjf_max_wait_ms=self.scheduler_config.residual_sjf_max_wait_ms,
         )
 
     def _get_residual_sjf_tokens(self, request: Request) -> int:
-        """Tokens left to prefill after the local prefix-cache hit."""
+        """Estimate from the resume position, or probe local KV before admission."""
         hit = request.num_computed_tokens
-        if request.status != RequestStatus.RUNNING:
-            local_hit = self.kv_cache_manager.get_num_cached_tokens(request)
+        if not hit and request.status != RequestStatus.RUNNING:
+            hit = self.kv_cache_manager.get_num_cached_tokens(request)
             if request.prefix_cache_hit_limit is not None:
-                local_hit = min(local_hit, request.prefix_cache_hit_limit)
-            hit = max(hit, local_hit)
+                hit = min(hit, request.prefix_cache_hit_limit)
         return max(0, request.num_tokens - hit)
 
-    def _get_residual_sjf_cost(self, request: Request) -> int:
-        """Residual-SJF rank: residual tokens rounded up to blocks."""
-        return cdiv(self._get_residual_sjf_tokens(request), self.block_size)
+    def _residual_sjf_key(
+        self, request: Request, now: float
+    ) -> tuple[int, int, float, str]:
+        return residual_sjf_key(
+            request,
+            self._get_residual_sjf_tokens,
+            now,
+            self.scheduler_config.residual_sjf_max_wait_ms / 1000,
+        )
+
+    def _residual_sjf_waiting_candidates(self) -> Iterable[Request]:
+        """Reserve in admission order: KV holders first, then the two waiting queues."""
+        candidates: Iterable[Request] = self.kv_holding_waiting
+        if self._pause_state == PauseState.UNPAUSED:
+            waiting: Iterable[Request] = self.waiting
+            if self.async_kv_waiting and self._admits_inflight_kv_load():
+                now = time.time()
+                waiting = heapq.merge(
+                    self.waiting,
+                    self.async_kv_waiting,
+                    key=lambda r: self._residual_sjf_key(r, now),
+                )
+            candidates = itertools.chain(candidates, waiting)
+        for request in candidates:
+            if not self._blocked_on_input(request) and not (
+                request.num_stale_output_tokens and not request.drop_stale_output
+            ):
+                yield request
 
     def _refresh_queued_workload(self, request: Request) -> None:
         """Recount a request whose status or token counts changed while it may
@@ -3227,13 +3248,8 @@ class Scheduler(SchedulerInterface):
             return async_kv if async_head < head else self.waiting
         if self.policy == SchedulingPolicy.RESIDUAL_SJF:
             now = time.time()
-            max_wait_s = self.scheduler_config.residual_sjf_max_wait_ms / 1000
-            async_key = residual_sjf_key(
-                async_head, self._get_residual_sjf_cost, now, max_wait_s
-            )
-            wait_key = residual_sjf_key(
-                head, self._get_residual_sjf_cost, now, max_wait_s
-            )
+            async_key = self._residual_sjf_key(async_head, now)
+            wait_key = self._residual_sjf_key(head, now)
             return async_kv if async_key < wait_key else self.waiting
         return async_kv if async_head.arrival_time < head.arrival_time else self.waiting
 

@@ -117,6 +117,15 @@ llm = LLM(model="meta-llama/Llama-3.1-8B-Instruct", max_num_batched_tokens=16384
 
 See related papers for more details (<https://arxiv.org/pdf/2401.08671> or <https://arxiv.org/pdf/2308.16369>).
 
+For a prefill instance serving mixed cold prompts and cached turns, set
+`--scheduling-policy residual_sjf --residual-sjf-preempt-prefills` to give
+shorter prefills the next chunk budget while retaining resident KV. The policy
+counts individual tokens beyond the local cache hit or known KV transfer.
+After `--residual-sjf-max-wait-ms` (default: 10,000 ms) without service, the
+oldest waiter takes precedence among eligible peers. Completing a chunk restarts
+its wait. The threshold controls priority; queue depth, KV capacity and prompt
+compute time also determine TTFT.
+
 ### GLM-5.3-Flash Kpool Indexer
 
 GLM-5.3-Flash's compressed sparse attention indexer supports chunked prefill

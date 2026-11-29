@@ -15,19 +15,19 @@ def residual_sjf_key(
     max_wait_seconds: float,
 ) -> tuple[int, int, float, str]:
     """Order requests by recovery, max-wait aging, then residual prefill cost."""
-    if request.status != RequestStatus.RUNNING and (
+    recovering = request.status != RequestStatus.RUNNING and (
         request.num_preemptions > 0 or request.num_computed_tokens > 0
-    ):
-        return 0, 0, request.arrival_time, request.request_id
-    if now - request.arrival_time >= max_wait_seconds:
-        return 1, 0, request.arrival_time, request.request_id
-    return 2, cost_fn(request), request.arrival_time, request.request_id
+    )
+    tier = 0 if recovering else 2
+    waiting_since = max(request.arrival_time, request.last_prefill_chunk_finished_at)
+    if not request.num_in_flight_tokens and now - waiting_since >= max_wait_seconds:
+        return tier, 0, waiting_since, request.request_id
+    return tier + 1, cost_fn(request), request.arrival_time, request.request_id
 
 
 def get_prefill_token_limits(
     running: list[Request],
     waiting: Iterable[Request],
-    cost_fn: Callable[[Request], int],
     residual_tokens_fn: Callable[[Request], int],
     max_wait_ms: int,
     token_budget: int,
@@ -39,12 +39,9 @@ def get_prefill_token_limits(
     """Share prefill budget at chunk boundaries while keeping resident KV.
 
     Called after eligible running decodes have claimed their budgets. Requests
-    are ranked by residual blocks, and a waiting request reserves its residual
-    tokens: rounding the reservation up to a block would hold back up to a block
-    of budget per request with large blocks. Normal admission still checks KV
-    availability. The boolean signals that budget was reserved for waiting
-    requests so a failed admission triggers a resident-only retry on the next
-    step.
+    are ranked by remaining tokens. Normal admission still checks KV availability.
+    Return whether budget was reserved for waiting work so a failed admission
+    can retry resident work on the next step.
     """
     prefills = [r for r in running if r.is_prefill_chunk]
     if not prefills:
@@ -54,7 +51,7 @@ def get_prefill_token_limits(
     max_wait_seconds = max_wait_ms / 1000
 
     def key(request: Request) -> tuple[int, int, float, str]:
-        return residual_sjf_key(request, cost_fn, now, max_wait_seconds)
+        return residual_sjf_key(request, residual_tokens_fn, now, max_wait_seconds)
 
     prefills.sort(key=key)
     running_prefills = deque(prefills)

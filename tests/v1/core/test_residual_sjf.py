@@ -13,7 +13,7 @@ from vllm.v1.core.sched.request_queue import ResidualSJFRequestQueue
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 
-from .utils import create_requests, create_scheduler
+from .utils import create_requests, create_scheduler, mock_kv
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.skip_global_cleanup]
 
@@ -91,6 +91,9 @@ def test_residual_sjf_prefers_warm_long_prompt_over_cold_short_prompt():
         max_num_batched_tokens=64,
         block_size=16,
     )
+    # Both residuals fit in one KV block. The older cold request needs
+    # 15 tokens; the longer cached turn needs just one.
+    cold = create_requests(1, num_tokens=15, req_ids=["cold"])[0]
     warm, cached = create_requests(
         num_requests=2,
         num_tokens=33,
@@ -98,15 +101,12 @@ def test_residual_sjf_prefers_warm_long_prompt_over_cold_short_prompt():
         max_tokens=1,
         req_ids=["warm", "cached"],
     )
-    _, cold = create_requests(num_requests=2, num_tokens=18, req_ids=["unused", "cold"])
 
     scheduler.add_request(warm)
     _finish_step(scheduler, scheduler.schedule())
 
     assert scheduler.kv_cache_manager.get_num_cached_tokens(cached) == 32
     assert scheduler.kv_cache_manager.get_num_cached_tokens(cold) == 0
-    assert scheduler._get_residual_sjf_cost(cached) == 1
-    assert scheduler._get_residual_sjf_cost(cold) == 2
 
     scheduler.add_request(cold)
     scheduler.add_request(cached)
@@ -170,6 +170,7 @@ def test_residual_sjf_chunk_yield_keeps_kv_and_resumes(enabled, async_scheduling
         residual_sjf_preempt_prefills=enabled,
         async_scheduling=async_scheduling,
         enable_chunked_prefill=True,
+        block_size=128,  # The resident and waiting residuals fit in the same block.
         max_num_batched_tokens=32,
         max_num_seqs=2,
     )
@@ -198,8 +199,8 @@ def test_residual_sjf_chunk_yield_keeps_kv_and_resumes(enabled, async_scheduling
     assert long_req.num_preemptions == 0
 
 
-@pytest.mark.parametrize("guard", ["full_slots", "paused_new", "aged"])
-def test_residual_sjf_chunk_yield_respects_admission_and_aging(guard):
+@pytest.mark.parametrize("guard", ["full_slots", "paused_new"])
+def test_residual_sjf_chunk_yield_respects_admission(guard):
     scheduler = create_scheduler(
         scheduling_policy="residual_sjf",
         residual_sjf_preempt_prefills=True,
@@ -208,14 +209,102 @@ def test_residual_sjf_chunk_yield_respects_admission_and_aging(guard):
         max_num_seqs=1 if guard == "full_slots" else 2,
     )
     long_req = create_requests(1, num_tokens=129, req_ids=["long"])[0]
-    if guard == "aged":
-        long_req.arrival_time = time.time() - 20
     scheduler.add_request(long_req)
     _finish_step(scheduler, scheduler.schedule())
     scheduler.add_request(create_requests(1, num_tokens=17, req_ids=["short"])[0])
     if guard == "paused_new":
         scheduler.set_pause_state(PauseState.PAUSED_NEW)
     assert scheduler.schedule().num_scheduled_tokens == {"long": 32}
+
+
+def test_residual_sjf_ages_only_until_the_next_prefill_grant(monkeypatch):
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    scheduler = create_scheduler(
+        scheduling_policy="residual_sjf",
+        residual_sjf_preempt_prefills=True,
+        residual_sjf_max_wait_ms=10_000,
+        max_num_batched_tokens=32,
+        max_num_seqs=2,
+        async_scheduling=True,
+        pipeline_parallel_size=2,
+    )
+    cold = create_requests(1, num_tokens=129, max_tokens=1, req_ids=["cold"])[0]
+    scheduler.add_request(cold)
+    first = scheduler.schedule()
+    now += 20  # Time spent executing a chunk is not waiting time.
+    scheduler.add_request(
+        create_requests(1, num_tokens=32, max_tokens=1, req_ids=["overlap"])[0]
+    )
+    overlap = scheduler.schedule()
+    assert overlap.num_scheduled_tokens == {"overlap": 32}
+    _finish_step(scheduler, first)
+    _finish_step(scheduler, overlap)
+
+    # A new short request can fill every step. After 10 idle seconds the
+    # resident gets one chunk; once only one token remains it wins by size.
+    for second in range(1, 32):
+        now += 1
+        hot = create_requests(1, num_tokens=32, max_tokens=1, req_ids=[str(second)])[0]
+        scheduler.add_request(hot)
+        output = scheduler.schedule()
+        expected = {10: 32, 20: 32, 30: 32, 31: 1}.get(second, 0)
+        assert output.num_scheduled_tokens.get("cold", 0) == expected
+        assert output.total_num_scheduled_tokens == 32
+        _finish_step(scheduler, output)
+    assert cold.is_finished()
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_residual_sjf_resident_tail_overtakes_served_aged_prefills(
+    monkeypatch, async_scheduling
+):
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    scheduler = create_scheduler(
+        scheduling_policy="residual_sjf",
+        residual_sjf_preempt_prefills=True,
+        residual_sjf_max_wait_ms=10_000,
+        long_prefill_token_threshold=16,
+        max_num_batched_tokens=64,
+        max_num_seqs=5,
+        async_scheduling=async_scheduling,
+    )
+    cold = create_requests(4, num_tokens=129, max_tokens=1)
+    for request in cold:
+        scheduler.add_request(request)
+    _finish_step(scheduler, scheduler.schedule())
+
+    now += 1
+    tail = create_requests(1, num_tokens=17, max_tokens=1, req_ids=["tail"])[0]
+    scheduler.add_request(tail)
+    partial = scheduler.schedule()
+    assert partial.num_scheduled_tokens["tail"] == 16
+
+    now += 30
+    _finish_step(scheduler, partial)
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens.get("tail", 0) == 1
+    _finish_step(scheduler, output)
+    assert tail.is_finished()
+    assert all(request.num_preemptions == 0 for request in cold)
+
+
+def test_residual_sjf_reserves_the_same_waiting_head_that_admission_will_pick():
+    scheduler = create_scheduler(
+        scheduling_policy="residual_sjf",
+        residual_sjf_preempt_prefills=True,
+        max_num_batched_tokens=32,
+        use_kv_connector=mock_kv(matched_tokens=0, is_async=False),
+    )
+    scheduler.scheduler_config.max_async_kv_loads_per_step = 1
+    scheduler.add_request(create_requests(1, num_tokens=96, req_ids=["resident"])[0])
+    _finish_step(scheduler, scheduler.schedule())
+    scheduler.add_request(create_requests(1, num_tokens=129, req_ids=["cold"])[0])
+    short = create_requests(1, num_tokens=16, req_ids=["short"])[0]
+    short.kv_transfer_params = {"do_remote_prefill": True}
+    scheduler.add_request(short)
+    assert scheduler.schedule().num_scheduled_tokens == {"short": 16, "resident": 16}
 
 
 def test_residual_sjf_yield_preserves_decode_budget():
@@ -330,7 +419,6 @@ def test_cached_short_delta_cuts_ahead_of_multiple_long_cold_chunks():
 
     # Cached turn>0 request arrives mid-chunk and cuts ahead in one step.
     assert scheduler.kv_cache_manager.get_num_cached_tokens(turn_cached) == 48
-    assert scheduler._get_residual_sjf_cost(turn_cached) == 1
     scheduler.add_request(turn_cached)
 
     second_step = scheduler.schedule()
@@ -395,18 +483,21 @@ def test_residual_sjf_queue_reranks_on_every_peek():
     assert queue.pop_request() is requests[1]
 
 
-def test_residual_sjf_subblock_hit_counts_remaining_block():
-    """Sub-block prefix hits (e.g. prefix_match_unit < block_size) still count
-    a remaining block instead of rounding cost to zero."""
+def test_residual_sjf_orders_kv_holders_by_their_uncached_tail():
     scheduler = create_scheduler(
         scheduling_policy="residual_sjf",
         enable_prefix_caching=True,
         max_num_batched_tokens=128,
+        max_num_seqs=1,
         block_size=64,
+        use_kv_connector=mock_kv(matched_tokens=80, is_async=True),
     )
-    req = create_requests(1, num_tokens=100, req_ids=["subblock"])[0]
-    req.num_computed_tokens = 80
-    assert scheduler._get_residual_sjf_cost(req) == 1
+    for name, length in (("long", 100), ("short", 81)):
+        scheduler.add_request(create_requests(1, num_tokens=length, req_ids=[name])[0])
+    loads = scheduler.schedule()
+    assert not loads.num_scheduled_tokens
+    _finish_step(scheduler, loads, finished_recving={"long", "short"})
+    assert scheduler.schedule().num_scheduled_tokens == {"short": 1}
 
 
 def test_residual_sjf_failed_reservation_does_not_stall_resident_prefill():

@@ -208,12 +208,12 @@ class ResidualSJFRequestQueue(RequestQueue):
         self,
         residual_cost_fn: Callable[[Request], int],
         max_wait_ms: int,
-        clock: Callable[[], float] = time.time,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         self._requests: list[Request] = []
         self._residual_cost_fn = residual_cost_fn
         self._max_wait_seconds = max_wait_ms / 1000
-        self._clock = clock
+        self._clock = time.time if clock is None else clock
         self._selected_request: Request | None = None
 
     def _selection_key(

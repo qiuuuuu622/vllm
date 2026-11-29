@@ -220,6 +220,8 @@ class Request:
 
         # True if this request is scheduled as a non-final prefill chunk.
         self.is_prefill_chunk = False
+        # Residual SJF ages the gap between chunks, rather than the request lifetime.
+        self.last_prefill_chunk_finished_at = 0.0
 
         # Block-aligned token position of a proven shared prefix worth pinning
         # in the (sparse) prefix cache; 0 means none. Set at admission for
