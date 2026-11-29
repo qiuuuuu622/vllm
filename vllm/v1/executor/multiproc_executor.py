@@ -31,6 +31,7 @@ from vllm.distributed import destroy_distributed_environment, destroy_model_para
 from vllm.distributed.device_communicators.shm_broadcast import Handle, MessageQueue
 from vllm.distributed.ec_transfer.ec_connector.utils import ECOutputAggregator
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
 from vllm.distributed.parallel_state import (
     get_dcp_group,
     get_dp_group,
@@ -70,6 +71,8 @@ from vllm.utils.watch_dog import get_watch_dog, start_watch_dog
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.executor.abstract import Executor, FailureCallback
 from vllm.v1.executor.early_kv_recv import (
+    EarlyKVLoadSender,
+    EarlyKVLoadWorker,
     EarlyKVOutputAggregator,
     EarlyKVRecvReceiver,
     EarlyKVRecvSender,
@@ -161,6 +164,7 @@ class MultiprocExecutor(Executor):
     def __init__(self, vllm_config: VllmConfig, monitor_workers: bool = True):
         self.monitor_workers = monitor_workers
         self.early_kv_recv: EarlyKVRecvReceiver | None = None
+        self.early_kv_load: EarlyKVLoadSender | None = None
         super().__init__(vllm_config)
 
     def _init_executor(self) -> None:
@@ -186,6 +190,7 @@ class MultiprocExecutor(Executor):
         kv_config = self.vllm_config.kv_transfer_config
         if kv_config and kv_config.enable_early_recv:
             self.early_kv_recv = EarlyKVRecvReceiver()
+            self.early_kv_load = EarlyKVLoadSender(self.local_world_size)
 
         if aiter_requires_tcp_store():
             distributed_init_method = get_distributed_init_method(
@@ -256,6 +261,11 @@ class MultiprocExecutor(Executor):
                         inherited_fds=inherited_fds,
                         early_kv_recv_path=(
                             self.early_kv_recv.path if self.early_kv_recv else None
+                        ),
+                        early_kv_load_path=(
+                            self.early_kv_load.paths[local_rank]
+                            if self.early_kv_load
+                            else None
                         ),
                     )
 
@@ -477,6 +487,10 @@ class MultiprocExecutor(Executor):
             self.kv_output_aggregator = EarlyKVOutputAggregator.from_connector(
                 connector, self.parallel_config.world_size
             )
+
+    def start_kv_loads(self, metadata: KVConnectorMetadata) -> None:
+        assert self.early_kv_load is not None
+        self.early_kv_load.send(metadata)
 
     def take_early_finished_recving(self) -> set[str] | None:
         if self.early_kv_recv is None:
@@ -711,6 +725,9 @@ class MultiprocExecutor(Executor):
         if early_kv_recv := getattr(self, "early_kv_recv", None):
             early_kv_recv.close()
             self.early_kv_recv = None
+        if early_kv_load := getattr(self, "early_kv_load", None):
+            early_kv_load.close()
+            self.early_kv_load = None
 
         logger.debug_once("[shutdown] Executor: complete")
 
@@ -784,6 +801,7 @@ class WorkerProc:
     rpc_broadcast_mq: MessageQueue | None
     worker_response_mq: MessageQueue | None
     early_kv_recv: EarlyKVRecvSender | None = None
+    early_kv_load: EarlyKVLoadWorker | None = None
 
     def _init_message_queues(
         self, input_shm_handle: Handle, vllm_config: VllmConfig
@@ -828,6 +846,7 @@ class WorkerProc:
         shared_worker_lock: LockType,
         is_driver_worker: bool,
         early_kv_recv_path: str | None = None,
+        early_kv_load_path: str | None = None,
     ):
         self.rank = rank
         wrapper = WorkerWrapperBase(rpc_rank=local_rank, global_rank=rank)
@@ -882,6 +901,13 @@ class WorkerProc:
         self.early_kv_recv = (
             EarlyKVRecvSender(early_kv_recv_path) if early_kv_recv_path else None
         )
+        if early_kv_load_path is not None:
+            assert early_kv_recv_path is not None
+            self.early_kv_load = EarlyKVLoadWorker(
+                early_kv_load_path,
+                early_kv_recv_path,
+                getattr(self.worker, "device", None),
+            )
 
         # Enable environment variable cache (e.g. assume no more
         # environment variable overrides after this point)
@@ -898,6 +924,7 @@ class WorkerProc:
         is_driver_worker: bool,
         inherited_fds: list[int] | None = None,
         early_kv_recv_path: str | None = None,
+        early_kv_load_path: str | None = None,
     ) -> UnreadyWorkerProcHandle:
         context = get_mp_context()
         # Ready pipe to communicate readiness from child to parent
@@ -920,6 +947,7 @@ class WorkerProc:
             # Have the worker close parent end of this worker's pipes too
             "inherited_fds": inherited_fds if inherited_fds is not None else [],
             "early_kv_recv_path": early_kv_recv_path,
+            "early_kv_load_path": early_kv_load_path,
         }
         # Run EngineCore busy loop in background process.
         proc = context.Process(
@@ -1008,6 +1036,8 @@ class WorkerProc:
             self.worker_response_mq.shutdown()
         if self.early_kv_recv is not None:
             self.early_kv_recv.close()
+        if self.early_kv_load is not None:
+            self.early_kv_load.close()
         self.worker.shutdown()
         self.rpc_broadcast_mq = None
         self.worker_response_mq = None

@@ -43,6 +43,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import (
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import (
     worker as mooncake_store_worker,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.connector import (
+    MooncakeStoreConnector,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  # noqa: E501
     BlobBlockHashes,
     BoundaryPut,
@@ -6051,6 +6054,32 @@ def test_start_load_kv_queues_async_load():
 
     assert req.load_spec.token_len == 32
     assert w.store_service.load_queue.get_nowait() is req
+
+
+def test_early_started_loads_skip_the_step():
+    connector = object.__new__(MooncakeStoreConnector)
+    load = _make_load_req("load", [b"h0", b"h1"], token_len=32)
+    save = _make_load_req("save", [b"h0"], token_len=16)
+    save.load_spec = None
+    meta = mooncake_store_worker.MooncakeStoreConnectorMetadata(set(), set())
+    meta.add_request(load)
+    meta.add_request(save)
+
+    early = connector.build_early_load_meta(meta)
+
+    assert isinstance(early, mooncake_store_worker.MooncakeStoreConnectorMetadata)
+    assert early.requests == [load]
+    assert meta.loads_started_early
+    w = _make_bare_worker()
+    w.start_load_kv(meta)
+    assert w.store_service.load_queue.empty()
+    w.start_early_load_kv(early)
+    assert w.store_service.load_queue.get_nowait() is load
+
+    no_loads = mooncake_store_worker.MooncakeStoreConnectorMetadata(set(), set())
+    no_loads.add_request(save)
+    assert connector.build_early_load_meta(no_loads) is None
+    assert not no_loads.loads_started_early
 
 
 @pytest.mark.cpu_test

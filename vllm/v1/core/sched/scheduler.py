@@ -4177,6 +4177,15 @@ class Scheduler(SchedulerInterface):
             request.status = RequestStatus.WAITING
         return True
 
+    def build_early_kv_load_meta(
+        self, scheduler_output: SchedulerOutput
+    ) -> KVConnectorMetadata | None:
+        if self.connector is None or scheduler_output.kv_connector_metadata is None:
+            return None
+        return self.connector.build_early_load_meta(
+            scheduler_output.kv_connector_metadata
+        )
+
     def add_finished_recving(self, request_ids: set[str]) -> None:
         self._update_from_kv_xfer_finished(
             KVConnectorOutput(finished_recving=request_ids)

@@ -117,7 +117,9 @@ class KVTransferConfig:
     enable_early_recv: bool = False
     """Report completed KV loads before the next model output. Supported by
     NixlConnector (pull) and MooncakeStoreConnector; see the NIXL connector usage
-    guide for supported configurations."""
+    guide for supported configurations. MooncakeStoreConnector, alone or as the
+    only loading child of a MultiConnector, also starts its loads as soon as
+    their step is scheduled."""
 
     kv_load_failure_policy: Literal["recompute", "fail"] = "fail"
     """Policy for handling KV cache load failures.
