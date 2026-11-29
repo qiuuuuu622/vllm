@@ -399,6 +399,16 @@ class KVConnectorBase_V1(ABC):
         """
         pass
 
+    def start_early_load_kv(self, metadata: KVConnectorMetadata) -> None:
+        """Start the loads split off by `build_early_load_meta()`.
+
+        Called as soon as their step is scheduled, before the worker runs the
+        steps already in flight. With mp it runs on a worker side thread
+        concurrently with the step methods; `has_pending_recving()` and
+        `poll_finished_recving()` are then also called from that thread.
+        """
+        raise NotImplementedError
+
     @abstractmethod
     def wait_for_layer_load(self, layer_name: str) -> None:
         """Block until the KV for a specific layer is loaded into vLLM's
@@ -679,6 +689,19 @@ class KVConnectorBase_V1(ABC):
 
         """
         pass
+
+    def build_early_load_meta(
+        self, metadata: KVConnectorMetadata
+    ) -> KVConnectorMetadata | None:
+        """Split this step's async loads off for `start_early_load_kv()`.
+
+        Called with `enable_early_recv` right after `build_connector_meta()`.
+        No in-flight step writes the blocks the loads fill (see
+        `Scheduler.defer_block_free`), so they may start before the workers
+        reach the step; the step's `start_load_kv()` then skips them. Return
+        None to keep the loads on the step.
+        """
+        return None
 
     def on_new_request(self, request: "Request") -> None:
         """Called by the scheduler when a new request is added.

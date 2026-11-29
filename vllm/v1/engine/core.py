@@ -720,6 +720,12 @@ class EngineCore:
         if finished_recving := self.model_executor.take_early_finished_recving():
             self.scheduler.add_finished_recving(finished_recving)
 
+    def _start_early_kv_loads(self, scheduler_output: SchedulerOutput) -> None:
+        # Workers start the step's loads now instead of after the in-flight steps.
+        loads = self.scheduler.build_early_kv_load_meta(scheduler_output)
+        if loads is not None:
+            self.model_executor.start_kv_loads(loads)
+
     def step(self) -> tuple[dict[int, EngineCoreOutputs], bool]:
         """Schedule, execute, and make output.
 
@@ -733,6 +739,8 @@ class EngineCore:
         if self._enable_early_recv:
             self._poll_early_finished_recving()
         scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+        if self._enable_early_recv:
+            self._start_early_kv_loads(scheduler_output)
         if scheduler_output.total_num_scheduled_tokens > 0:
             self.num_executed_steps += 1
         future = self.model_executor.execute_model(scheduler_output, non_block=True)
@@ -814,6 +822,8 @@ class EngineCore:
             if self._enable_early_recv:
                 self._poll_early_finished_recving()
             scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+            if self._enable_early_recv:
+                self._start_early_kv_loads(scheduler_output)
             with self.log_error_detail(scheduler_output):
                 exec_future = self.model_executor.execute_model(
                     scheduler_output, non_block=True

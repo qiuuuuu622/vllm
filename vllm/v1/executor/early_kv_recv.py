@@ -1,8 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Report completed KV loads between model outputs and the next schedule()."""
+"""Start KV loads when their step is scheduled and report them once complete,
+ahead of the step outputs."""
 
 import os
+import pickle
+import shutil
+import tempfile
+import threading
 import time
 from itertools import chain
 
@@ -10,10 +15,14 @@ import msgspec
 import torch
 import zmq
 
+import vllm.envs as envs
 from vllm.distributed.device_communicators.shm_broadcast import MessageQueue
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
+from vllm.distributed.kv_transfer.kv_connector.base import KVConnectorBase
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_open_zmq_ipc_path, make_zmq_socket
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 
@@ -24,6 +33,8 @@ _POLL_INTERVAL_S = 0.0002
 # Without a step RPC for this long the engine is idle or paused: stop polling
 # and let the worker block in dequeue().
 _ACTIVE_WINDOW_S = 1.0
+# Interval between polls on the early-load thread while its loads are pending.
+_EARLY_LOAD_POLL_INTERVAL_MS = 1
 
 
 class EarlyKVOutputAggregator(KVOutputAggregator):
@@ -140,3 +151,94 @@ class EarlyKVRecvSender:
 
     def close(self) -> None:
         self._socket.close(linger=0)
+
+
+class EarlyKVLoadSender:
+    """Engine end: sends each step's early loads to every local worker.
+
+    Workers unpickle the messages, so the sockets live in a directory only
+    this user can enter.
+    """
+
+    def __init__(self, num_workers: int) -> None:
+        self._dir = tempfile.mkdtemp(
+            prefix="vllm-early-kv-", dir=envs.VLLM_RPC_BASE_PATH
+        )
+        self.paths = [f"ipc://{self._dir}/{rank}" for rank in range(num_workers)]
+        context = zmq.Context.instance()
+        self._sockets = [
+            make_zmq_socket(context, path, zmq.PUSH, linger=0) for path in self.paths
+        ]
+
+    def send(self, metadata: KVConnectorMetadata) -> None:
+        message = pickle.dumps(metadata, protocol=pickle.HIGHEST_PROTOCOL)
+        for socket in self._sockets:
+            socket.send(message, copy=False)
+
+    def close(self) -> None:
+        for socket in self._sockets:
+            socket.close(linger=0)
+        shutil.rmtree(self._dir, ignore_errors=True)
+
+
+class EarlyKVLoadWorker:
+    """Worker end: a thread starts early loads and reports finished loads.
+
+    The RPC thread may still be running earlier steps' RPCs; loads started or
+    polled there would wait for them.
+    """
+
+    def __init__(
+        self, load_path: str, recv_path: str, device: torch.device | None
+    ) -> None:
+        # A private context: terminating it interrupts the thread's poll.
+        self._context = zmq.Context()
+        loads = make_zmq_socket(self._context, load_path, zmq.PULL, linger=0)
+        reports = make_zmq_socket(self._context, recv_path, zmq.PUSH, linger=0)
+        # The thread owns the sockets from here on.
+        self._thread = threading.Thread(
+            target=self._run,
+            args=(loads, reports, device),
+            daemon=True,
+            name="EarlyKVLoad",
+        )
+        self._thread.start()
+
+    @staticmethod
+    def _run(
+        loads: zmq.Socket, reports: zmq.Socket, device: torch.device | None
+    ) -> None:
+        try:
+            if device is not None:
+                current_platform.set_device(device)
+            with torch.inference_mode():
+                EarlyKVLoadWorker._serve(loads, reports)
+        except zmq.ContextTerminated:
+            pass
+        except Exception:
+            logger.exception("Early KV load failed")
+            # Loads or their reports may be lost; requests would wait forever.
+            os._exit(1)
+        finally:
+            loads.close(linger=0)
+            reports.close(linger=0)
+
+    @staticmethod
+    def _serve(loads: zmq.Socket, reports: zmq.Socket) -> None:
+        # Unset until the connector starts early loads; it then polls too.
+        connector: KVConnectorBase | None = None
+        while True:
+            pending = connector is not None and connector.has_pending_recving()
+            if loads.poll(_EARLY_LOAD_POLL_INTERVAL_MS if pending else None):
+                metadata = pickle.loads(loads.recv(copy=False).buffer)
+                connector = get_kv_transfer_group()
+                connector.start_early_load_kv(metadata)
+                pending = True
+            if pending:
+                assert connector is not None
+                if req_ids := connector.poll_finished_recving():
+                    reports.send(msgspec.msgpack.encode(list(req_ids)))
+
+    def close(self) -> None:
+        self._context.term()
+        self._thread.join()

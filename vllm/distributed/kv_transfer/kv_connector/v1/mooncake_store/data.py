@@ -440,6 +440,8 @@ class MooncakeStoreConnectorMetadata(KVConnectorMetadata):
         self.requests: list[ReqMeta] = []
         self.unfinished_request_ids = unfinished_request_ids
         self.preempted_req_ids = preempted_req_ids
+        # The loads were sent to start_early_load_kv() when the step was scheduled.
+        self.loads_started_early = False
 
     def add_request(self, req_meta: ReqMeta) -> None:
         self.requests.append(req_meta)

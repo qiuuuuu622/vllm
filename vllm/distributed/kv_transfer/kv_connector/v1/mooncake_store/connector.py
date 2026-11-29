@@ -349,6 +349,22 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         return self.connector_scheduler.build_connector_meta(scheduler_output)
 
+    def build_early_load_meta(
+        self, metadata: KVConnectorMetadata
+    ) -> KVConnectorMetadata | None:
+        assert isinstance(metadata, MooncakeStoreConnectorMetadata)
+        loads = [
+            r
+            for r in metadata.requests
+            if r.load_spec is not None and r.load_spec.can_load
+        ]
+        if not loads:
+            return None
+        early = MooncakeStoreConnectorMetadata(set(), set())
+        early.requests = loads
+        metadata.loads_started_early = True
+        return early
+
     def build_connector_worker_meta(self) -> KVConnectorWorkerMetadata | None:
         assert self.connector_worker is not None
         return self.connector_worker.build_connector_worker_meta()
@@ -455,6 +471,11 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         metadata = self._get_connector_metadata()
         assert isinstance(metadata, MooncakeStoreConnectorMetadata)
         self.connector_worker.start_load_kv(metadata)
+
+    def start_early_load_kv(self, metadata: KVConnectorMetadata) -> None:
+        assert self.connector_worker is not None
+        assert isinstance(metadata, MooncakeStoreConnectorMetadata)
+        self.connector_worker.start_early_load_kv(metadata)
 
     def wait_for_layer_load(self, layer_name: str) -> None:
         # No layerwise support - no-op

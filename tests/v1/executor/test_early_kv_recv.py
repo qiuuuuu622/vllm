@@ -2,11 +2,87 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import subprocess
 import sys
+import threading
+import time
+from dataclasses import dataclass
 
 import pytest
 
-from vllm.v1.executor.early_kv_recv import EarlyKVOutputAggregator
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
+from vllm.v1.executor import early_kv_recv
+from vllm.v1.executor.early_kv_recv import (
+    EarlyKVLoadSender,
+    EarlyKVLoadWorker,
+    EarlyKVOutputAggregator,
+    EarlyKVRecvReceiver,
+)
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
+
+
+@dataclass
+class _Loads(KVConnectorMetadata):
+    req_ids: list[str]
+
+
+class _LoadingConnector:
+    """Loads finish when the test says so."""
+
+    def __init__(self) -> None:
+        self.started: list[_Loads] = []
+        self.pending: set[str] = set()
+        self.done: set[str] = set()
+        self.lock = threading.Lock()
+
+    def start_early_load_kv(self, metadata: _Loads) -> None:
+        with self.lock:
+            self.started.append(metadata)
+            self.pending.update(metadata.req_ids)
+
+    def has_pending_recving(self) -> bool:
+        return bool(self.pending)
+
+    def poll_finished_recving(self) -> set[str]:
+        with self.lock:
+            finished = self.pending & self.done
+            self.pending -= finished
+        return finished
+
+
+def _wait_for(condition, timeout: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(0.001)
+
+
+def test_early_loads_start_and_report_off_the_rpc_thread(monkeypatch):
+    connector = _LoadingConnector()
+    monkeypatch.setattr(early_kv_recv, "get_kv_transfer_group", lambda: connector)
+    receiver = EarlyKVRecvReceiver()
+    sender = EarlyKVLoadSender(num_workers=2)
+    workers = [EarlyKVLoadWorker(path, receiver.path, None) for path in sender.paths]
+    try:
+        sender.send(_Loads(["a", "b"]))
+        # Each worker starts the step's loads once.
+        _wait_for(lambda: len(connector.started) == 2)
+        assert all(loads.req_ids == ["a", "b"] for loads in connector.started)
+        assert receiver.drain() == []
+
+        with connector.lock:
+            connector.done.add("a")
+        reports: list[set[str]] = []
+
+        def reported() -> bool:
+            reports.extend(receiver.drain())
+            return bool(reports)
+
+        _wait_for(reported)
+        assert reports == [{"a"}]
+    finally:
+        for worker in workers:
+            worker.close()
+        sender.close()
+        receiver.close()
 
 
 def test_poll_failure_exits_worker():

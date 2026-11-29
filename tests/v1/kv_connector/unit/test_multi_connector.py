@@ -35,6 +35,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
     MultiConnector,
+    MultiKVConnectorEarlyLoadMetadata,
+    MultiKVConnectorMetadata,
     MultiKVConnectorPromMetrics,
     MultiKVConnectorStats,
     MultiKVConnectorWorkerMetadata,
@@ -245,6 +247,37 @@ def test_register_finished_partial_tail_notifies_every_connector():
     second.register_finished_partial_tail.assert_called_once_with(
         request, block_ids, offloads
     )
+
+
+def test_early_loads_need_a_single_loading_child():
+    connector = object.__new__(MultiConnector)
+    producer = MagicMock(spec_set=KVConnectorBase_V1)
+    loader = MagicMock(spec_set=KVConnectorBase_V1)
+    early = MagicMock()
+    loader.build_early_load_meta.return_value = early
+    connector._connectors = [producer, loader]
+    connector._ktc_kv_transfer_config = [
+        KVTransferConfig(kv_connector="NixlConnector", kv_role="kv_producer"),
+        KVTransferConfig(
+            kv_connector="MooncakeStoreConnector",
+            kv_role="kv_both",
+            enable_early_recv=True,
+        ),
+    ]
+    children = (MagicMock(), MagicMock())
+    metadata = MultiKVConnectorMetadata(metadata=children)
+
+    split = connector.build_early_load_meta(metadata)
+
+    assert split == MultiKVConnectorEarlyLoadMetadata(1, early)
+    loader.build_early_load_meta.assert_called_once_with(children[1])
+    connector.start_early_load_kv(split)
+    loader.start_early_load_kv.assert_called_once_with(early)
+    producer.start_early_load_kv.assert_not_called()
+
+    # Loads split across two children stay on the step path.
+    connector._ktc_kv_transfer_config[0] = connector._ktc_kv_transfer_config[1]
+    assert connector.build_early_load_meta(metadata) is None
 
 
 @pytest.fixture

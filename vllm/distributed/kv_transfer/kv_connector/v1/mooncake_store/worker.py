@@ -2747,6 +2747,11 @@ class MooncakeStoreWorker:
         (SchedulerOutput.has_sync_kv_loads), keeping load submission off
         the critical path while preserving compute-I/O overlap.
         """
+        if not metadata.loads_started_early:
+            self.start_early_load_kv(metadata)
+
+    def start_early_load_kv(self, metadata: MooncakeStoreConnectorMetadata):
+        """Issue the step's async loads; see KVConnectorBase_V1.start_early_load_kv."""
         if self._capacity_only:
             return
 

@@ -78,6 +78,14 @@ class MultiKVConnectorMetadata(KVConnectorMetadata):
 
 
 @dataclass
+class MultiKVConnectorEarlyLoadMetadata(KVConnectorMetadata):
+    """Early loads of the one child that loads KV."""
+
+    connector_index: int
+    metadata: KVConnectorMetadata
+
+
+@dataclass
 class MultiKVConnectorWorkerMetadata(KVConnectorWorkerMetadata):
     metadata: tuple[KVConnectorWorkerMetadata | None, ...]
 
@@ -474,6 +482,12 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         for c in self._connectors:
             c.start_load_kv(forward_context, **kwargs)
+
+    def start_early_load_kv(self, metadata: KVConnectorMetadata) -> None:
+        assert isinstance(metadata, MultiKVConnectorEarlyLoadMetadata)
+        self._connectors[metadata.connector_index].start_early_load_kv(
+            metadata.metadata
+        )
 
     def finish_forward(self) -> None:
         for c in self._connectors:
@@ -1123,6 +1137,24 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             metadata.direct_load_fallbacks = self._direct_load_fallbacks
             self._direct_load_fallbacks = set()
         return metadata
+
+    def build_early_load_meta(
+        self, metadata: KVConnectorMetadata
+    ) -> KVConnectorMetadata | None:
+        assert isinstance(metadata, MultiKVConnectorMetadata)
+        loaders = [
+            i
+            for i, ktc in enumerate(self._ktc_kv_transfer_config)
+            if ktc.enable_early_recv
+        ]
+        # Loads split across children join per request on the step path.
+        if len(loaders) != 1:
+            return None
+        index = loaders[0]
+        early = self._connectors[index].build_early_load_meta(metadata.metadata[index])
+        if early is None:
+            return None
+        return MultiKVConnectorEarlyLoadMetadata(index, early)
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
         if connector_output.failed_recving:
