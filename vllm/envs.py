@@ -2611,7 +2611,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # If set to 1, use Python spinloop extension to poll in a more efficient
     # way when using the mp backend.
     "VLLM_USE_SPINLOOP_EXT": lambda: bool(int(os.getenv("VLLM_USE_SPINLOOP_EXT", "0"))),
-    # Comma-separated GPU_BDF=NIC_BDF pairs for RDMA NIC selection.
+    # Comma-separated GPU_BDF=NIC_BDF pairs for RDMA NIC selection; a GPU
+    # listed more than once gets all of its NICs.
     # Must be set together with VLLM_NIC_SELECTION_VARS.
     "VLLM_GPU_NIC_PCIE_MAPPING": lambda: os.getenv("VLLM_GPU_NIC_PCIE_MAPPING", ""),
     # Comma-separated list of env vars to set from the GPU-NIC mapping.
