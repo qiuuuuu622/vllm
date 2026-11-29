@@ -106,6 +106,12 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv, round_up
+from vllm.v1.worker.ubatching import (
+    dbo_arm_finalize_comm_chain,
+    dbo_begin_comm_chain,
+    dbo_enabled,
+    dbo_end_comm_chain,
+)
 
 from ..nvidia.specialized_decode.runtime import specialized_decode_config
 from .attention import Glm5NextMLAAttention
@@ -425,6 +431,12 @@ class Glm5NextMoE(nn.Module):
         if self.use_mega_moe and self.experts.weight_block_size is not None:
             self.experts.finalize_block_fp8_weights()
 
+    @property
+    def supports_comm_chain(self) -> bool:
+        return not self.use_mega_moe and getattr(
+            self.experts, "supports_comm_chain", False
+        )
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -722,6 +734,9 @@ class Glm5NextDecoderLayer(nn.Module):
         self.hc_attn_fn_split = split_mhc_fn(self.hc_attn_fn, self.hc_attn_fn_split)
         self.hc_ffn_fn_split = split_mhc_fn(self.hc_ffn_fn, self.hc_ffn_fn_split)
 
+    def _mlp_supports_comm_chain(self) -> bool:
+        return self._mlp_is_moe and getattr(self.mlp, "supports_comm_chain", False)
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -729,6 +744,8 @@ class Glm5NextDecoderLayer(nn.Module):
         residual: torch.Tensor | None = None,
         post: torch.Tensor | None = None,
         comb: torch.Tensor | None = None,
+        chain_after_moe: bool = False,
+        output_rows: torch.Tensor | None = None,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor | None,
@@ -740,10 +757,18 @@ class Glm5NextDecoderLayer(nn.Module):
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
 
-            attn_output = self.self_attn(
-                hidden_states=hidden_states,
-                positions=positions,
-            )
+            if output_rows is not None:
+                attn_output = self.self_attn(
+                    hidden_states=hidden_states,
+                    positions=positions,
+                    output_rows=output_rows,
+                )
+                residual = residual[output_rows]
+            else:
+                attn_output = self.self_attn(
+                    hidden_states=hidden_states,
+                    positions=positions,
+                )
             hidden_states, residual = self.post_attention_layernorm(
                 attn_output, residual=residual
             )
@@ -790,15 +815,29 @@ class Glm5NextDecoderLayer(nn.Module):
 
         # MLA can gather its narrower input projections; KDA needs full tokens.
         if self.is_sequence_parallel and not self.sequence_parallel_attention:
-            if self.layer_kind == "kda":
-                x = self.self_attn.gather_sequence_parallel_input(x, positions.shape[0])
-            else:
-                x = sp_all_gather(x)[: positions.shape[0]]
+            try:
+                if self.layer_kind == "kda":
+                    x = self.self_attn.gather_sequence_parallel_input(
+                        x, positions.shape[0]
+                    )
+                else:
+                    x = sp_all_gather(x)[: positions.shape[0]]
+            finally:
+                dbo_end_comm_chain()
 
         x = self.self_attn(
             hidden_states=x,
             positions=positions,
         )
+
+        can_chain_comm = (
+            self.is_sequence_parallel
+            and self._mlp_supports_comm_chain()
+            and dbo_enabled("all-reduce-overlap")
+            and not torch.cuda.is_current_stream_capturing()
+        )
+        if can_chain_comm:
+            dbo_begin_comm_chain()
 
         if self.is_sequence_parallel:
             x = sp_reduce_scatter(x)
@@ -816,6 +855,9 @@ class Glm5NextDecoderLayer(nn.Module):
             norm_eps=self.post_attention_layernorm.variance_epsilon,
             fn_split=self.hc_ffn_fn_split,
         )
+
+        if chain_after_moe and can_chain_comm:
+            dbo_arm_finalize_comm_chain(True)
 
         # Fully Connected
         if self._mlp_is_moe:
@@ -1069,9 +1111,26 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         inputs_embeds: torch.Tensor | None = None,
         **kwargs,
     ) -> torch.Tensor:
+        embed_reduced_to_sp = False
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
+            elif (
+                self.is_sequence_parallel
+                and 0 not in self.aux_hidden_state_layers
+                and type(self.embed_tokens) is VocabParallelEmbedding
+                and self.embed_tokens.tp_size > 1
+                and self.embed_tokens.reduce_results
+                and self.embed_tokens.parallel_group is None
+                and input_ids is not None
+                and input_ids.ndim == 1
+                and self.embed_tokens.weight.dtype
+                in (torch.bfloat16, torch.float16, torch.float32)
+            ):
+                hidden_states = sp_reduce_scatter(
+                    self.embed_tokens(input_ids, reduce_results=False)
+                )
+                embed_reduced_to_sp = True
             else:
                 hidden_states = self.embed_input_ids(input_ids)
             residual = None
@@ -1091,20 +1150,47 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
             aux_hidden_states.append(hidden_states.clone())
 
         # Later PP stages receive the previous stage's SP shards.
-        if self.is_sequence_parallel and get_pp_group().is_first_rank:
+        if (
+            self.is_sequence_parallel
+            and get_pp_group().is_first_rank
+            and not embed_reduced_to_sp
+        ):
             hidden_states = sp_shard(hidden_states)
 
-        for idx, layer in enumerate(self._active_layers, start=self.start_layer):
-            hidden_states, residual, post, comb = layer(
-                positions, hidden_states, residual, post, comb
-            )
-            if idx + 1 in self.aux_hidden_state_layers:
-                aux_hidden_state = self._aux_hidden_state(
-                    hidden_states, residual, post, comb
+        num_active_layers = len(self._active_layers)
+        try:
+            for i, layer in enumerate(self._active_layers):
+                idx = self.start_layer + i
+                next_layer = (
+                    self._active_layers[i + 1] if i + 1 < num_active_layers else None
                 )
-                if self.is_sequence_parallel:
-                    aux_hidden_state = sp_all_gather(aux_hidden_state)[:full_num_tokens]
-                aux_hidden_states.append(aux_hidden_state)
+                chain_after_moe = (
+                    self.is_sequence_parallel
+                    and next_layer is not None
+                    and (idx + 1) not in self.aux_hidden_state_layers
+                    and getattr(next_layer, "mhc", False)
+                    and not getattr(next_layer, "is_mtp_layer", False)
+                )
+                hidden_states, residual, post, comb = layer(
+                    positions,
+                    hidden_states,
+                    residual,
+                    post,
+                    comb,
+                    chain_after_moe=chain_after_moe,
+                )
+                if idx + 1 in self.aux_hidden_state_layers:
+                    aux_hidden_state = self._aux_hidden_state(
+                        hidden_states, residual, post, comb
+                    )
+                    if self.is_sequence_parallel:
+                        aux_hidden_state = sp_all_gather(aux_hidden_state)[
+                            :full_num_tokens
+                        ]
+                    aux_hidden_states.append(aux_hidden_state)
+        finally:
+            dbo_arm_finalize_comm_chain(False)
+            dbo_end_comm_chain()
 
         if not get_pp_group().is_last_rank:
             tensors = {

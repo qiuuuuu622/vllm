@@ -219,7 +219,27 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             else None
         )
 
-        self._prepare_eplb_forward(num_tokens)
+        skip_sample = num_speculative_tokens == 0
+        eager_single_dp = (
+            not is_profile
+            and not dummy_run
+            and self.dp_size == 1
+            and self.pcp_manager is None
+            and prefill_batch_desc.cg_mode == CUDAGraphMode.NONE
+        )
+        use_kv_cache_only = (
+            skip_sample
+            and eager_single_dp
+            and getattr(self.model, "supports_kv_cache_only_prefill", False)
+        )
+        use_sample_rows = (
+            not skip_sample
+            and eager_single_dp
+            and 0 < num_reqs < prefill_batch_desc.num_tokens
+            and getattr(self.model, "supports_prefill_row_slicing", False)
+        )
+        if not use_kv_cache_only:
+            self._prepare_eplb_forward(num_reqs if use_sample_rows else num_tokens)
 
         if not skip_attn_for_dummy_run:
             attn_metadata, slot_mappings = self._build_drafter_attn_metadata(
@@ -248,7 +268,11 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
                 num_tokens_across_dp=num_tokens_across_dp,
                 cudagraph_runtime_mode=prefill_batch_desc.cg_mode,
                 mm_inputs=mm_inputs,
-                skip_sample=num_speculative_tokens == 0,
+                skip_sample=skip_sample,
+                kv_cache_only=use_kv_cache_only,
+                sample_rows=self.last_token_indices[:num_reqs]
+                if use_sample_rows
+                else None,
             )
         self.on_prefill_end(num_reqs)
 
@@ -292,6 +316,8 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
+        kv_cache_only: bool = False,
+        sample_rows: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         input_buffers: InputBatch | InputBuffers = self.input_buffers
         is_padding = None
@@ -339,6 +365,10 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
                     self.model, model_inputs
                 )
             else:
+                if kv_cache_only:
+                    model_inputs["kv_cache_only"] = True
+                elif sample_rows is not None:
+                    model_inputs["sample_rows"] = sample_rows
                 # Eager (NONE): call the raw model directly.
                 ret_hidden_states = self.model(**model_inputs)
         # Some MTP models declare a single-tensor contract but return
@@ -360,6 +390,8 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
         skip_sample: bool = False,
+        kv_cache_only: bool = False,
+        sample_rows: torch.Tensor | None = None,
     ) -> None:
         last_token_indices = self.last_token_indices[:num_reqs]
         positions = self.input_buffers.positions[last_token_indices]
@@ -376,6 +408,8 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             num_tokens_across_dp=num_tokens_across_dp,
             cudagraph_runtime_mode=cudagraph_runtime_mode,
             mm_inputs=mm_inputs,
+            kv_cache_only=kv_cache_only,
+            sample_rows=sample_rows,
         )
         if self.pcp_manager is not None:
             last_hidden_states, hidden_states = self.pcp_manager.restore_draft_prefill(

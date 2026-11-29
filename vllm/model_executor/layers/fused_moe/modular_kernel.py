@@ -324,6 +324,11 @@ class FusedMoEPrepareAndFinalize(ABC):
         """
         return self.supports_async()
 
+    def supports_comm_chain(self) -> bool:
+        """Whether `prepare` closes an incoming DBO comm chain and `finalize`
+        can open one for the following layer's input gather."""
+        return False
+
     def supports_deferred_moe_finalize(self) -> bool:
         """Whether `finalize` can be skipped for a deferring consumer.
 
@@ -1736,6 +1741,16 @@ class FusedMoEKernelModularImpl:
             apply_router_weight_in_prepare,
         )
 
+        # When shared experts were deferred past a chained comm-stream
+        # dispatch, run them on the compute stream alongside the routed experts.
+        if (
+            shared_experts is not None
+            and not self.prepare_finalize.supports_async()
+            and not shared_experts.is_output_ready
+        ):
+            assert shared_experts_input is not None
+            shared_experts(shared_experts_input, SharedExpertsOrder.NO_OVERLAP)
+
         # Stash the original unquantized hidden states on the LoRA context
         # so apply_w13_lora sees correct-magnitude activations instead of
         # the potentially quantized values produced by _prepare().
@@ -1999,6 +2014,9 @@ class FusedMoEKernel:
         is reduced across all ranks.
         """
         return self.prepare_finalize.output_is_reduced()
+
+    def supports_comm_chain(self) -> bool:
+        return self.prepare_finalize.supports_comm_chain()
 
     def supports_deferred_moe_finalize(self) -> bool:
         return self.prepare_finalize.supports_deferred_moe_finalize()

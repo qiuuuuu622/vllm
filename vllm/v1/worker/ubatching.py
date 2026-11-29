@@ -52,6 +52,13 @@ class UBatchContext:
         # `dbo_handoff_slot` state: None outside a slot, else whether the
         # slot's hand-off was taken.
         self.handoff_taken: bool | None = None
+        # `dbo_begin_comm_chain` / `dbo_end_comm_chain` state: keeps a
+        # collective followed by tiny boundary ops and a paired collective
+        # on the comm stream in one hand-off instead of yielding twice with
+        # near-zero compute in between.
+        self.comm_chain_open: bool = False
+        self.comm_chain_active: bool = False
+        self.chain_next_finalize: bool = False
         # Times this microbatch has yielded to its peer (`dbo_yield_count`).
         self.num_yields = 0
 
@@ -71,6 +78,9 @@ class UBatchContext:
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         global _CURRENT_CONTEXTS, _THREAD_ID_TO_CONTEXT
+        self.comm_chain_open = False
+        self.comm_chain_active = False
+        self.chain_next_finalize = False
         _CURRENT_CONTEXTS[self.id] = None
         del _THREAD_ID_TO_CONTEXT[threading.get_ident()]
         self.maybe_run_recv_hook()
@@ -125,9 +135,33 @@ class UBatchContext:
         """With `schedule`, a no-op unless that schedule is running."""
         if schedule is not None and schedule != self.schedule:
             return
+        if self.comm_chain_open:
+            if self.comm_chain_active:
+                return
+            self.comm_chain_active = True
         self._signal_compute_done()
         self.update_stream(self.comm_stream)
         self._wait_compute_done()
+
+    def begin_comm_chain(self, schedule: str = "all-reduce-overlap") -> None:
+        if schedule != self.schedule:
+            return
+        self.comm_chain_open = True
+
+    def end_comm_chain(self, schedule: str = "all-reduce-overlap") -> None:
+        if schedule != self.schedule:
+            return
+        self.comm_chain_open = False
+        if self.comm_chain_active:
+            self.comm_chain_active = False
+            _resume_compute(self, schedule)
+
+    def arm_finalize_comm_chain(
+        self, enabled: bool, schedule: str = "all-reduce-overlap"
+    ) -> None:
+        if schedule != self.schedule:
+            return
+        self.chain_next_finalize = enabled
 
     def switch_to_compute_sync(self):
         self._signal_comm_done()
@@ -268,10 +302,53 @@ def dbo_comm_handoff(collective, *args, schedule: str = "all-reduce-overlap", **
     return output
 
 
+def dbo_begin_comm_chain(schedule: str = "all-reduce-overlap") -> None:
+    """Keep the next collective and trailing boundary ops on the comm stream
+    until `dbo_end_comm_chain` yields once to the peer microbatch."""
+    if not dbo_enabled(schedule) or torch.cuda.is_current_stream_capturing():
+        return
+    _current_ubatch_context().begin_comm_chain(schedule)
+
+
+def dbo_end_comm_chain(schedule: str = "all-reduce-overlap") -> None:
+    """Close an open comm chain, yielding once if any collective ran on it."""
+    if not dbo_enabled(schedule):
+        return
+    _current_ubatch_context().end_comm_chain(schedule)
+
+
+def dbo_in_comm_chain(schedule: str = "all-reduce-overlap") -> bool:
+    """Whether the calling microbatch currently has an open comm chain."""
+    if not dbo_enabled(schedule) or torch.cuda.is_current_stream_capturing():
+        return False
+    return _current_ubatch_context().comm_chain_open
+
+
+def dbo_arm_finalize_comm_chain(
+    enabled: bool, schedule: str = "all-reduce-overlap"
+) -> None:
+    """Arm the calling microbatch's next MoE finalize to open a comm chain."""
+    if not dbo_enabled(schedule) or torch.cuda.is_current_stream_capturing():
+        return
+    _current_ubatch_context().arm_finalize_comm_chain(enabled, schedule)
+
+
+def dbo_consume_finalize_comm_chain(schedule: str = "all-reduce-overlap") -> bool:
+    """Consume and return the armed finalize comm-chain flag."""
+    if not dbo_enabled(schedule) or torch.cuda.is_current_stream_capturing():
+        return False
+    ctx = _current_ubatch_context()
+    armed = ctx.chain_next_finalize
+    ctx.chain_next_finalize = False
+    return armed
+
+
 def _resume_compute(ctx: UBatchContext, schedule: str) -> None:
     """End a hand-off begun on the comm stream: yield to the peer, or just
     wait for the comm stream inside a `dbo_handoff_slot` whose hand-off was
     taken."""
+    if getattr(ctx, "comm_chain_open", False):
+        return
     if ctx.handoff_taken:
         ctx.switch_to_compute_sync()
         return

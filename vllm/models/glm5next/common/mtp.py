@@ -93,7 +93,9 @@ class Glm5NextMultiTokenPredictorLayer(nn.Module):
         previous_hidden_states: torch.Tensor,
         inputs_embeds: torch.Tensor | None = None,
         spec_step_index: int = 0,
-    ) -> torch.Tensor:
+        kv_cache_only: bool = False,
+        sample_rows: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         assert inputs_embeds is not None
         # Fused: zero pos-0 embeds + enorm(embeds) + hnorm(prev) + cat -> [N, 2H].
         eh_input = fused_eh_norm(
@@ -105,13 +107,24 @@ class Glm5NextMultiTokenPredictorLayer(nn.Module):
             self.enorm.variance_epsilon,
         )
         hidden_states = self.eh_proj(eh_input)
+        if kv_cache_only:
+            hidden_states = self.mtp_block.input_layernorm(hidden_states)
+            self.mtp_block.self_attn.forward_kv_cache_only(hidden_states, positions)
+            return previous_hidden_states, previous_hidden_states
         # Fuse the residual add and final RMSNorm. Glm5NextMoE already performs
         # its all-reduce, so no collective is needed here. The post-norm result
         # feeds both draft logits and the next recycled hidden state.
         hidden_states, residual, _, _ = self.mtp_block(
-            positions=positions, hidden_states=hidden_states, residual=None
+            positions=positions,
+            hidden_states=hidden_states,
+            residual=None,
+            output_rows=sample_rows,
         )
         hidden_states, _ = self.shared_head.norm(hidden_states, residual=residual)
+        if sample_rows is not None:
+            out = previous_hidden_states.new_empty(previous_hidden_states.shape)
+            out.index_copy_(0, sample_rows.to(torch.int64), hidden_states)
+            return out, out
         return hidden_states, hidden_states
 
 
@@ -196,20 +209,23 @@ class Glm5NextMultiTokenPredictor(nn.Module):
         previous_hidden_states: torch.Tensor,
         inputs_embeds: torch.Tensor | None = None,
         spec_step_idx: int = 0,
-    ) -> torch.Tensor:
+        kv_cache_only: bool = False,
+        sample_rows: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         current_step_idx = spec_step_idx % self.num_mtp_layers
-        decode = self._specialized_draft()
-        if decode is not None:
-            step = decode.plan(positions)
-            if step is not None:
-                return decode.run(
-                    self._mtp_layers[current_step_idx],
-                    step,
-                    input_ids,
-                    inputs_embeds,
-                    previous_hidden_states,
-                    self.prefill_rows,
-                )
+        if not kv_cache_only:
+            decode = self._specialized_draft()
+            if decode is not None:
+                step = decode.plan(positions)
+                if step is not None:
+                    return decode.run(
+                        self._mtp_layers[current_step_idx],
+                        step,
+                        input_ids,
+                        inputs_embeds,
+                        previous_hidden_states,
+                        self.prefill_rows,
+                    )
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
         return self._mtp_layers[current_step_idx](
@@ -218,6 +234,8 @@ class Glm5NextMultiTokenPredictor(nn.Module):
             previous_hidden_states,
             inputs_embeds,
             current_step_idx,
+            kv_cache_only=kv_cache_only,
+            sample_rows=sample_rows,
         )
 
     def compute_logits(
@@ -282,6 +300,23 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
         self.num_expert_groups = getattr(self.config, "n_group", None) or 1
         self.extract_moe_parameters(example_moe)
 
+    @property
+    def supports_kv_cache_only_prefill(self) -> bool:
+        if self.model.num_mtp_layers != 1:
+            return False
+        attn = self.model._mtp_layers[0].mtp_block.self_attn
+        return isinstance(attn, Glm5NextMLAAttention) and (
+            attn.indexer is None
+            or hasattr(attn.indexer.indexer_op, "write_k_cache_only")
+        )
+
+    @property
+    def supports_prefill_row_slicing(self) -> bool:
+        if self.model.num_mtp_layers != 1:
+            return False
+        attn = self.model._mtp_layers[0].mtp_block.self_attn
+        return isinstance(attn, Glm5NextMLAAttention)
+
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
 
@@ -293,9 +328,17 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
         spec_step_idx: int = 0,
-    ) -> torch.Tensor:
+        kv_cache_only: bool = False,
+        sample_rows: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         return self.model(
-            input_ids, positions, hidden_states, inputs_embeds, spec_step_idx
+            input_ids,
+            positions,
+            hidden_states,
+            inputs_embeds,
+            spec_step_idx,
+            kv_cache_only=kv_cache_only,
+            sample_rows=sample_rows,
         )
 
     def compute_logits(
