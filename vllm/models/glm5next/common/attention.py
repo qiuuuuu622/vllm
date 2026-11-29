@@ -73,11 +73,6 @@ from vllm.v1.kv_cache_interface import (
     KVCacheLayerConfig,
     MLAAttentionSpec,
 )
-from vllm.v1.worker.ubatching import (
-    dbo_comm_chain_keep_inputs,
-    dbo_comm_chain_keep_outputs,
-    dbo_end_comm_chain,
-)
 
 logger = init_logger(__name__)
 
@@ -826,12 +821,7 @@ class Glm5NextMLAAttention(nn.Module):
         if self.sequence_parallel_input:
             if positions.shape[0] >= 512:
                 return self.forward_sequence_parallel(hidden_states, positions)
-            try:
-                dbo_comm_chain_keep_inputs(hidden_states)
-                hidden_states = sp_all_gather(hidden_states)[: positions.shape[0]]
-                dbo_comm_chain_keep_outputs(hidden_states)
-            finally:
-                dbo_end_comm_chain()
+            hidden_states = sp_all_gather(hidden_states)[: positions.shape[0]]
         if output_rows is not None:
             attn_out = self.mla_attn(positions, hidden_states, skip_o_proj=True)
             return self.o_proj(attn_out[output_rows])[0]
@@ -842,18 +832,11 @@ class Glm5NextMLAAttention(nn.Module):
         self, hidden_states: torch.Tensor, positions: torch.Tensor
     ) -> torch.Tensor:
         assert self.q_lora_rank is not None and self.indexer is not None
-        dbo_comm_chain_keep_inputs(hidden_states)
         qkv, _ = self.fused_qkv_a_proj(hidden_states)
         k, weights, gate_score = self.indexer.project_inputs(hidden_states)
         # Reinterpret the FP32 head gates to preserve their precision in BF16 storage.
         projections = (qkv, k, gate_score, weights.view(torch.bfloat16))
-        try:
-            gathered = sp_all_gather(torch.cat(projections, dim=-1))[
-                : positions.shape[0]
-            ]
-            dbo_comm_chain_keep_outputs(gathered)
-        finally:
-            dbo_end_comm_chain()
+        gathered = sp_all_gather(torch.cat(projections, dim=-1))[: positions.shape[0]]
         qkv, k, gate_score, weights_bits = gathered.split(
             [x.shape[-1] for x in projections], dim=-1
         )

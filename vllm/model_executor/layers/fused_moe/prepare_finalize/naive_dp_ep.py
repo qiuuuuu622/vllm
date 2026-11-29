@@ -19,13 +19,7 @@ from vllm.model_executor.layers.fused_moe.utils import (
 )
 from vllm.platforms import current_platform
 from vllm.v1.worker.ubatching import (
-    dbo_begin_comm_chain,
-    dbo_comm_chain_keep_inputs,
-    dbo_comm_chain_keep_outputs,
-    dbo_consume_finalize_comm_chain,
     dbo_enabled,
-    dbo_end_comm_chain,
-    dbo_in_comm_chain,
     dbo_switch_to_comm_sync,
     dbo_yield_and_switch_from_comm_to_compute,
 )
@@ -160,9 +154,6 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
         # shared-expert overlap. Only validated on ROCm so far.
         return current_platform.is_rocm()
 
-    def supports_comm_chain(self) -> bool:
-        return True
-
     @contextmanager
     def _comm_region(self) -> Generator[None]:
         """Scope the dispatch/combine collective runs in.
@@ -179,13 +170,11 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
         if not dbo_enabled() or torch.cuda.is_current_stream_capturing():
             yield
             return
-        in_chain = dbo_in_comm_chain()
         dbo_switch_to_comm_sync()
         try:
             yield
         finally:
-            if not in_chain:
-                dbo_yield_and_switch_from_comm_to_compute()
+            dbo_yield_and_switch_from_comm_to_compute()
 
     def prepare(
         self,
@@ -232,25 +221,14 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
                 extra_tensors = []
             extra_tensors.append(local_token_lora_mapping)
 
-        in_chain = dbo_in_comm_chain()
-        if in_chain:
-            dbo_comm_chain_keep_inputs(
-                a1, a1q, a1q_scale_orig, topk_weights, topk_ids, *(extra_tensors or ())
+        with self._comm_region():
+            res = get_ep_group().dispatch(
+                a1q,
+                topk_weights,
+                topk_ids,
+                is_sequence_parallel=self.is_sequence_parallel,
+                extra_tensors=extra_tensors,
             )
-        try:
-            with self._comm_region():
-                res = get_ep_group().dispatch(
-                    a1q,
-                    topk_weights,
-                    topk_ids,
-                    is_sequence_parallel=self.is_sequence_parallel,
-                    extra_tensors=extra_tensors,
-                )
-            if in_chain:
-                dbo_comm_chain_keep_outputs(*res)
-        finally:
-            if in_chain:
-                dbo_end_comm_chain()
 
         if extra_tensors is None:
             assert len(res) == 3
@@ -304,14 +282,6 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
             apply_router_weight_on_input=apply_router_weight_on_input,
         )
 
-        if (
-            not torch.cuda.is_current_stream_capturing()
-            and dbo_consume_finalize_comm_chain()
-        ):
-            dbo_begin_comm_chain()
-            dbo_comm_chain_keep_inputs(
-                out, output, fused_expert_output, topk_weights, topk_ids
-            )
         with self._comm_region():
             get_ep_group().combine_into_output(
                 out,

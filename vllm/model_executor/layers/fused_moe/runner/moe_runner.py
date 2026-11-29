@@ -64,7 +64,6 @@ from vllm.utils.torch_utils import (
     LayerName,
     direct_register_custom_op,
 )
-from vllm.v1.worker.ubatching import dbo_in_comm_chain
 
 logger = init_logger(__name__)
 
@@ -655,14 +654,9 @@ class MoERunner(MoERunnerInterface):
         `hidden_states_scale` is set when `hidden_states` were quantized before
         the PCP all-gather.
         """
-        if not (
-            not shared_experts_overlapping
-            and dbo_in_comm_chain()
-            and self.supports_comm_chain
-        ):
-            self._maybe_apply_shared_experts(
-                shared_experts_input, SharedExpertsOrder.NO_OVERLAP
-            )
+        self._maybe_apply_shared_experts(
+            shared_experts_input, SharedExpertsOrder.NO_OVERLAP
+        )
 
         if (
             self.routed_experts.quant_method.is_monolithic
@@ -1076,15 +1070,6 @@ class MoERunner(MoERunnerInterface):
     @property
     def is_monolithic(self) -> bool:
         return self.routed_experts.quant_method.is_monolithic
-
-    @property
-    def supports_comm_chain(self) -> bool:
-        kernel = self._quant_method.moe_kernel
-        return (
-            kernel is not None
-            and not self._quant_method.is_monolithic
-            and kernel.supports_comm_chain()
-        )
 
     @property
     def activation(self) -> MoEActivation:
