@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import inspect
 import math
 import os
@@ -33,6 +32,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Dynamic128Sym,
     kFp8Static128BlockSym,
     kMxfp4Static,
+    kNvfp4DynamicToken,
     kNvfp4Static,
 )
 from vllm.platforms import current_platform
@@ -366,6 +366,8 @@ def flashinfer_moe_ep_unsupported_reasons(
         unsupported.append(f"{weight_format.upper()} weights on this GPU")
     if weight_key == kNvfp4Static and activation_key is None:
         unsupported.append("A16 activations with NVFP4 weights")
+    if weight_key == kNvfp4Static and activation_key == kNvfp4DynamicToken:
+        unsupported.append("per-token activations with NVFP4 weights")
     if weight_key == kFp8Static128BlockSym and activation_key != kFp8Dynamic128Sym:
         unsupported.append(f"activation scheme {activation_key} with block FP8")
     if moe.skip_final_all_reduce:
@@ -1202,8 +1204,12 @@ class FlashInferMoeEp:
         self._epilogue = None
 
     def __del__(self) -> None:
-        with contextlib.suppress(Exception):
+        # Avoid contextlib.suppress here: module globals may already be None
+        # during interpreter shutdown.
+        try:  # noqa: SIM105
             self.destroy()
+        except Exception:
+            pass
 
 
 def _expert_major_bytes(tensor: torch.Tensor, as_bytes: bool = True) -> torch.Tensor:

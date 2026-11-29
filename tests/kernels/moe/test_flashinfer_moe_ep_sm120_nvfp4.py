@@ -2047,6 +2047,136 @@ def test_glm5next_mtp_layer45_unquantized_bf16_under_cake_backend(
         )
 
 
+@pytest.mark.parametrize(
+    "backend",
+    [FLASHINFER_MOE_EP_CAKE, FLASHINFER_MOE_EP_CAKE_NVFP4],
+)
+def test_nvfp4_weight_only_falls_back_to_humming_under_cake_and_passthrough(
+    sm120_host: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    backend: str,
+) -> None:
+    """Layer 45 nvfp4_weight_only (W4A16) must fall back cleanly to Humming
+    with NaiveDPEP (AgRs) under all2all_backend='passthrough' instead of
+    crashing or forcing BF16, and nvfp4_per_token also falls through cleanly."""
+    from vllm.model_executor.layers.fused_moe import all2all_utils
+    from vllm.model_executor.layers.fused_moe.experts.flashinfer_cutedsl_moe import (
+        FlashInferCuteDSLExperts,
+    )
+    from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
+        HummingGroupedExperts,
+    )
+    from vllm.model_executor.layers.fused_moe.oracle import nvfp4 as oracle_nvfp4
+    from vllm.model_executor.layers.fused_moe.prepare_finalize.naive_dp_ep import (
+        MoEPrepareAndFinalizeNaiveDPEPModular,
+    )
+    from vllm.model_executor.layers.quantization.online.nvfp4 import (
+        Nvfp4OnlineMoEMethod,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kNvfp4DynamicToken,
+    )
+
+    del sm120_host
+    monkeypatch.setattr(
+        oracle_nvfp4,
+        "prioritize_humming",
+        lambda bs: (
+            [NvFp4MoeBackend.HUMMING] + [b for b in bs if b != NvFp4MoeBackend.HUMMING]
+        ),
+    )
+    monkeypatch.setattr(
+        HummingGroupedExperts,
+        "_supports_current_device",
+        staticmethod(lambda: True),
+    )
+    monkeypatch.setattr(
+        all2all_utils, "get_ep_all2all_manager", lambda: SimpleNamespace(world_size=12)
+    )
+
+    vllm_config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+    vllm_config.parallel_config.data_parallel_size = 3
+    vllm_config.parallel_config.tensor_parallel_size = 4
+    vllm_config.parallel_config.enable_expert_parallel = True
+    vllm_config.parallel_config.all2all_backend = PASSTHROUGH_ALL2ALL_BACKEND
+    vllm_config.kernel_config.moe_backend = backend
+
+    parallel = FusedMoEParallelConfig(
+        tp_size=4,
+        pcp_size=1,
+        dp_size=3,
+        ep_size=12,
+        tp_rank=0,
+        pcp_rank=0,
+        dp_rank=0,
+        ep_rank=0,
+        sp_size=4,
+        use_ep=True,
+        all2all_backend=PASSTHROUGH_ALL2ALL_BACKEND,
+        enable_eplb=True,
+    )
+    moe = FusedMoEConfig(
+        num_experts=300,
+        experts_per_token=8,
+        hidden_dim=4096,
+        intermediate_size=2048,
+        num_local_experts=25,
+        num_logical_experts=288,
+        activation=MoEActivation.SILU,
+        device=torch.device("cpu"),
+        routing_method=RoutingMethodType.DeepSeekV3,
+        moe_parallel_config=parallel,
+        in_dtype=torch.bfloat16,
+        max_num_tokens=16384,
+        moe_backend=backend,
+        swiglu_limit=None,
+    )
+
+    with set_current_vllm_config(vllm_config):
+        # Online nvfp4_weight_only (Layer 45 MTP) -> falls back to Humming W4A16.
+        online_method = Nvfp4OnlineMoEMethod(moe=moe, activation_quant_key=None)
+        assert online_method.nvfp4_backend == NvFp4MoeBackend.HUMMING
+        assert online_method.experts_cls is HummingGroupedExperts
+        assert not online_method.experts_cls.uses_passthrough_all2all()
+
+        pf = all2all_utils.maybe_make_prepare_finalize(
+            moe,
+            quant_config=None,
+            allow_new_interface=True,
+            use_monolithic=online_method.experts_cls.is_monolithic(),
+            use_passthrough=online_method.experts_cls.uses_passthrough_all2all(),
+        )
+        assert isinstance(pf, MoEPrepareAndFinalizeNaiveDPEPModular)
+
+        # Unsupported reasons explicitly report both A16 and per-token activations.
+        reasons_a16 = fi_ep.flashinfer_moe_ep_unsupported_reasons(
+            moe, kNvfp4Static, None
+        )
+        assert any("A16 activations" in r for r in reasons_a16)
+        reasons_tok = fi_ep.flashinfer_moe_ep_unsupported_reasons(
+            moe, kNvfp4Static, kNvfp4DynamicToken
+        )
+        assert any("per-token activations" in r for r in reasons_tok)
+
+        # Per-token NVFP4 activation (e.g. nvfp4_per_token override) falls through
+        # from FlashInfer MoE-EP rather than crashing on the explicit backend name.
+        monkeypatch.setattr(
+            FlashInferCuteDSLExperts,
+            "is_supported_config",
+            staticmethod(lambda *a, **kw: (True, None)),
+        )
+        monkeypatch.setattr(
+            HummingGroupedExperts,
+            "_supports_current_device",
+            staticmethod(lambda: False),
+        )
+        pt_backend, pt_cls = select_nvfp4_moe_backend(
+            moe, kNvfp4Static, kNvfp4DynamicToken
+        )
+        assert pt_backend == NvFp4MoeBackend.FLASHINFER_CUTEDSL
+        assert pt_cls is FlashInferCuteDSLExperts
+
+
 # ---------------------------------------------------------------------------
 # 7c. Cake workspace token budget, SP sharding, and rank-uniform chunking
 # ---------------------------------------------------------------------------
@@ -2058,6 +2188,8 @@ def test_glm5next_mtp_layer45_unquantized_bf16_under_cake_backend(
         (4, 1, 16384, 2048),
         (8, 1, 16384, 1024),
         (8, 2, 16384, 1024),
+        (12, 4, 16384, 640),
+        (12, 4, 512, 128),  # sp_max_tokens=128 < default_cap=640
         (16, 1, 16384, 512),
         (16, 4, 16384, 512),
         (32, 1, 16384, 256),
@@ -2335,18 +2467,19 @@ def test_cake_adapter_matches_real_flashinfer_api_contract(
 
 
 @pytest.mark.parametrize(
-    "ep_world_size, expected_cap",
-    [(8, 1024), (16, 512)],
+    "ep_world_size, num_experts, expected_cap",
+    [(8, 288, 1024), (12, 300, 640), (16, 288, 512)],
 )
 def test_cake_real_flashinfer_workspace_footprint_bounded_for_glm53(
     monkeypatch: pytest.MonkeyPatch,
     ep_world_size: int,
+    num_experts: int,
     expected_cap: int,
 ) -> None:
     """Verify against real FlashInfer `cake_geometry` that GLM-5.3-Flash
-    (H=4096, I=2048, E=288, K=8) stays under 4 GiB/GPU total shared workspace
-    (NCCL symmetric windows + scratch) on both EP8 and EP16, and pools a single
-    workspace across layers with distinct `input_norm_const`."""
+    (H=4096, I=2048, E=288/300, K=8) stays under 4 GiB/GPU total shared
+    workspace (NCCL symmetric windows + scratch) on EP8, EP12, and EP16, and
+    pools a single workspace across layers with distinct `input_norm_const`."""
     moe_ep = pytest.importorskip("flashinfer.moe_ep")
     cake_cfg_cls = getattr(moe_ep, "Sm120_Nvfp4_Nvfp4_Bf16_Cake_MegaMoeConfig", None)
     if cake_cfg_cls is None:
@@ -2366,8 +2499,8 @@ def test_cake_real_flashinfer_workspace_footprint_bounded_for_glm53(
     monkeypatch.delenv("VLLM_FLASHINFER_MOE_EP_CAKE_MAX_TOKENS", raising=False)
     moe = _make_cake_moe_ns(
         FLASHINFER_MOE_EP_CAKE_NVFP4,
-        num_experts=288,
-        num_local_experts=288 // ep_world_size,
+        num_experts=num_experts,
+        num_local_experts=num_experts // ep_world_size,
         experts_per_token=8,
         hidden_dim=4096,
         intermediate_size=2048,
@@ -2379,7 +2512,7 @@ def test_cake_real_flashinfer_workspace_footprint_bounded_for_glm53(
 
     params = cake_geometry.KernelParams(
         ranks=ep_world_size,
-        experts=288,
+        experts=num_experts,
         top_k=8,
         max_rows=cake_geometry.kernel_max_rows(cap),
         hidden=4096,
@@ -2403,7 +2536,7 @@ def test_cake_real_flashinfer_workspace_footprint_bounded_for_glm53(
 
     # Distinct per-layer input_norm_const must share the same workspace pool key.
     fp = moe_ep.FleetParams(
-        num_experts=288, max_tokens_per_rank=cap, token_hidden_size=4096
+        num_experts=num_experts, max_tokens_per_rank=cap, token_hidden_size=4096
     )
     boot = moe_ep.BootstrapConfig(
         world_size=ep_world_size, rank=0, process_group=None, device=0

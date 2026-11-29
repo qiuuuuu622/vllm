@@ -38,6 +38,7 @@ from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import 
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
+    kNvfp4DynamicToken,
 )
 from vllm.model_executor.utils import move_parameter, refill_derived
 
@@ -77,6 +78,14 @@ FLASHINFER_NVFP4_MOE_BACKENDS = [
     NvFp4MoeBackend.FLASHINFER_CUTEDSL_BATCHED,
     NvFp4MoeBackend.FLASHINFER_B12X,
 ]
+
+
+FLASHINFER_MOE_EP_NVFP4_BACKENDS = frozenset(
+    {
+        NvFp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL,
+        NvFp4MoeBackend.FLASHINFER_MOE_EP_CAKE,
+    }
+)
 
 
 def is_global_sf_supported_for_nvfp4_backend(backend: NvFp4MoeBackend) -> bool:
@@ -294,6 +303,23 @@ def select_nvfp4_moe_backend(
     oracle = NvFp4MoEKernelOracle(config, weight_key, activation_key)
 
     # Handle explicit moe_backend from user.
+    # FlashInfer MoE-EP NVFP4 megakernels only handle W4A4 layers with
+    # checkpoint activation scales. Layers using W4A16 weight-only (e.g.
+    # GLM-5.3-Flash MTP layer 45 under nvfp4_weight_only) or per-token NVFP4
+    # activations fall through to auto-selection (Humming/Marlin W4A16 on
+    # SM120, TRTLLM/CuteDSL on SM100) and run with NaiveDPEP or NoDPEP
+    # prepare/finalize under all2all_backend='passthrough'.
+    if requested_backend in FLASHINFER_MOE_EP_NVFP4_BACKENDS and activation_key in (
+        None,
+        kNvfp4DynamicToken,
+    ):
+        logger.info_once(
+            "NVFP4 MoE layer uses %s activations, which %s does not "
+            "support; falling back to auto NVFP4 MoE backend selection.",
+            "A16 (weight-only)" if activation_key is None else activation_key,
+            runner_backend,
+        )
+        requested_backend = None
     if requested_backend is not None:
         # For batched activation format, use batched variant if available.
         if (
