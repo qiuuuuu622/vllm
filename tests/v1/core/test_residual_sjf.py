@@ -255,6 +255,41 @@ def test_residual_sjf_ages_only_until_the_next_prefill_grant(monkeypatch):
     assert cold.is_finished()
 
 
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_residual_sjf_resident_tail_overtakes_served_aged_prefills(
+    monkeypatch, async_scheduling
+):
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    scheduler = create_scheduler(
+        scheduling_policy="residual_sjf",
+        residual_sjf_preempt_prefills=True,
+        residual_sjf_max_wait_ms=10_000,
+        long_prefill_token_threshold=16,
+        max_num_batched_tokens=64,
+        max_num_seqs=5,
+        async_scheduling=async_scheduling,
+    )
+    cold = create_requests(4, num_tokens=129, max_tokens=1)
+    for request in cold:
+        scheduler.add_request(request)
+    _finish_step(scheduler, scheduler.schedule())
+
+    now += 1
+    tail = create_requests(1, num_tokens=17, max_tokens=1, req_ids=["tail"])[0]
+    scheduler.add_request(tail)
+    partial = scheduler.schedule()
+    assert partial.num_scheduled_tokens["tail"] == 16
+
+    now += 30
+    _finish_step(scheduler, partial)
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens.get("tail", 0) == 1
+    _finish_step(scheduler, output)
+    assert tail.is_finished()
+    assert all(request.num_preemptions == 0 for request in cold)
+
+
 def test_residual_sjf_reserves_the_same_waiting_head_that_admission_will_pick():
     scheduler = create_scheduler(
         scheduling_policy="residual_sjf",
