@@ -839,20 +839,19 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     notif_id=notif_id,
                 )
                 return True
-            notif_kwargs = {"notif_msg": notif_id}
-            if self._direct_loads.holds(request_id):
-                # P is notified once the split load resolves.
-                self._pending_recv_notifs.setdefault(request_id, []).append(
-                    (remote_agent, notif_id)
-                )
-                notif_kwargs = {}
+            # P frees the blocks on this notification, sent once the request's
+            # reads finish (or its split load resolves). A notification attached
+            # to the READ keeps the transfer in progress until P's UCX worker
+            # handles it, so a busy producer would delay D's completion.
+            self._pending_recv_notifs.setdefault(request_id, []).append(
+                (remote_agent, notif_id)
+            )
             handle = self.nixl_wrapper.make_prepped_xfer(
                 "READ",
                 local_xfer_side_handle,
                 local_block_descs_ids,
                 remote_xfer_side_handle,
                 remote_block_descs_ids,
-                **notif_kwargs,
             )
 
             # Begin async xfer.
