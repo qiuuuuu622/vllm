@@ -360,15 +360,12 @@ class FlashInferCuteDSLSm12xExperts(mk.FusedMoEExpertsModular):
             _ws2_specs(m, topk, inter, e_local, fc1_mod),
         )
         if expert_map is not None:
-            if expert_map.dtype == torch.int32:
-                torch.index_select(
-                    expert_map,
-                    0,
-                    topk_ids.reshape(-1),
-                    out=ws["local_ids"].reshape(-1),
-                )
-            else:
-                ws["local_ids"].copy_(expert_map[topk_ids])
+            flat_ids = topk_ids.reshape(-1)
+            map_size = int(expert_map.shape[0])
+            valid = (flat_ids >= 0) & (flat_ids < map_size)
+            safe_ids = flat_ids.clamp(0, map_size - 1)
+            mapped = torch.index_select(expert_map, 0, safe_ids)
+            ws["local_ids"].reshape(-1).copy_(torch.where(valid, mapped, -1))
             routed_ids = ws["local_ids"]
         elif topk_ids.dtype == torch.int32 and topk_ids.is_contiguous():
             routed_ids = topk_ids

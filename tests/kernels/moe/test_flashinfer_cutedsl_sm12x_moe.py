@@ -453,6 +453,50 @@ def test_ep_expert_map_all_nonlocal_and_poisoned_workspace(m):
         )
         assert torch.count_nonzero(out_zero).item() == 0
 
+        # Out-of-bounds / sentinel topk_ids (-1 and >= e_global) from dummy or
+        # padded EP batches must not trigger index_select OOB asserts.
+        oob_ids = topk_ids.clone()
+        oob_ids[0::2, 0] = -1
+        oob_ids[1::2, 1] = e_global
+        out_oob = torch.full(
+            out_shape, float("nan"), dtype=torch.bfloat16, device="cuda"
+        )
+        experts.apply(
+            out_oob,
+            x_q,
+            sm_w1,
+            sm_w2,
+            topk_weights.float(),
+            oob_ids,
+            MoEActivation.SILU,
+            e_global,
+            expert_map,
+            x_sf,
+            None,
+            ws13,
+            ws2,
+            None,
+            False,
+        )
+        assert not torch.isnan(out_oob).any()
+        safe_oob_ids = oob_ids.clamp(0, e_global - 1)
+        mapped_oob = expert_map[safe_oob_ids]
+        mapped_oob = torch.where((oob_ids >= 0) & (oob_ids < e_global), mapped_oob, -1)
+        ref_oob = _fp32_moe_ref(
+            x,
+            w1,
+            w2,
+            mapped_oob,
+            topk_weights.float(),
+            MoEActivation.SILU,
+            None,
+            10.0,
+        )
+        cos_oob = F.cosine_similarity(
+            out_oob.float().flatten(), ref_oob.flatten(), dim=0
+        ).item()
+        assert cos_oob > 0.96, f"EP OOB sentinel topk_ids cos={cos_oob}"
+
 
 def test_apply_router_weight_on_input_and_cuda_graph_and_dbo():
     torch.manual_seed(99)
