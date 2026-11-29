@@ -575,7 +575,7 @@ class SpeculativeConfig:
     """Batch-size schedule used to dynamically choose speculative-token count.
 
     Each entry is `(range_start, range_end, num_speculative_tokens)` with an
-    inclusive batch-size range.
+    inclusive range of running-request counts.
     """
 
     dynamic_speculative_tokens: bool = False

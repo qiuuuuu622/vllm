@@ -1985,9 +1985,7 @@ class Scheduler(SchedulerInterface):
                     )
                 )
             elif self.dynamic_sd_lookup is not None:
-                num_spec_tokens_to_schedule = self.dynamic_sd_lookup[
-                    len(num_scheduled_tokens)
-                ]
+                num_spec_tokens_to_schedule = self.dynamic_sd_lookup[len(self.running)]
 
         scheduler_output = SchedulerOutput(
             scheduled_new_reqs=new_reqs_data,
