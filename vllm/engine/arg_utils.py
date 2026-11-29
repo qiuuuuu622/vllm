@@ -543,6 +543,9 @@ class EngineArgs:
     enable_batch_sharded_sampling: bool | None = (
         ParallelConfig.enable_batch_sharded_sampling
     )
+    enable_vocab_sharded_sampling: bool | None = (
+        ParallelConfig.enable_vocab_sharded_sampling
+    )
     enable_ep_weight_filter: bool = ParallelConfig.enable_ep_weight_filter
     moe_backend: MoEBackend = KernelConfig.moe_backend
     linear_backend: LinearBackend = KernelConfig.linear_backend
@@ -1322,6 +1325,10 @@ class EngineArgs:
         parallel_group.add_argument(
             "--enable-batch-sharded-sampling",
             **parallel_kwargs["enable_batch_sharded_sampling"],
+        )
+        parallel_group.add_argument(
+            "--enable-vocab-sharded-sampling",
+            **parallel_kwargs["enable_vocab_sharded_sampling"],
         )
         parallel_group.add_argument(
             "--enable-ep-weight-filter",
@@ -2646,6 +2653,7 @@ class EngineArgs:
             enable_hc_sp=self.enable_hc_sp,
             enable_expert_parallel=self.enable_expert_parallel,
             enable_batch_sharded_sampling=self.enable_batch_sharded_sampling,
+            enable_vocab_sharded_sampling=self.enable_vocab_sharded_sampling,
             enable_ep_weight_filter=self.enable_ep_weight_filter,
             all2all_backend=self.all2all_backend,
             enable_elastic_ep=self.enable_elastic_ep,

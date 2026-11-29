@@ -42,6 +42,15 @@ from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.sample.batch_shard import batch_sharded_sampling_enabled
 from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
+from vllm.v1.worker.gpu.sample.vocab_shard import (
+    VocabShardInfo,
+    get_vocab_shard_info,
+    vocab_sharded_sampling_enabled,
+)
+from vllm.v1.worker.gpu.sample.vocab_shard_ops import (
+    sharded_greedy_argmax,
+    sharded_gumbel_sample,
+)
 from vllm.v1.worker.gpu.spec_decode.acceptance_estimator import (
     OnlineAcceptanceEstimator,
 )
@@ -281,6 +290,7 @@ class DraftModelSpeculator(BaseSpeculator):
         # Pre-temperature logits, cached from the previous decode step.
         # Allocated in load_model. See _init_draft_logits.
         self.draft_logits: DraftLogitsCache | None = None
+        self.vocab_shard_info: VocabShardInfo | None = None
         self.use_draft_logits = (
             self.speculative_config.draft_sample_method == "probabilistic"
         )
@@ -329,6 +339,7 @@ class DraftModelSpeculator(BaseSpeculator):
 
         self.model = self.load_draft_model(target_model, target_attn_layer_names)
         self._validate_local_argmax_reduction()
+        self.vocab_shard_info = self._resolve_vocab_shard_info(target_model)
         if self.use_draft_logits:
             self._init_draft_logits(target_model)
 
@@ -375,15 +386,51 @@ class DraftModelSpeculator(BaseSpeculator):
         DraftLogitsCache.row_mapping."""
         return False
 
+    def _resolve_vocab_shard_info(
+        self, target_model: nn.Module
+    ) -> VocabShardInfo | None:
+        """Enable vocab-sharded drafting when target and draft share the same
+        TP vocabulary partition and no full-vocab draft consumer is active."""
+        parallel_config = self.vllm_config.parallel_config
+        if not (
+            vocab_sharded_sampling_enabled(self.vllm_config, target_model)
+            and parallel_config.prefill_context_parallel_size == 1
+            and self.draft_watermarker is None
+            and not self.use_acceptance_estimator
+            and self.draft_confidence_threshold is None
+        ):
+            return None
+        target_info = get_vocab_shard_info(target_model)
+        draft_info = get_vocab_shard_info(self.model)
+        if draft_info is None or draft_info != target_info:
+            return None
+        return draft_info
+
     def _init_draft_logits(self, target_model: nn.Module) -> None:
         """Allocate the draft logits cache.
 
-        Under batch-sharded sampling, the rank that verifies a request is the
-        only one that reads its draft logits, so each TP rank keeps just the
-        rows of the requests it owns. See DraftLogitsCache.
+        Under vocab-sharded sampling, each TP rank stores only its own
+        `[vocab_start, vocab_end)` columns for every request. Under
+        batch-sharded sampling, each rank keeps full-vocab rows for the
+        requests it owns. See DraftLogitsCache.
         """
         parallel_config = self.vllm_config.parallel_config
         dtype, fill = self.draft_logits_spec(self.vllm_config)
+        info = getattr(self, "vocab_shard_info", None)
+        if info is not None:
+            self.draft_logits = DraftLogitsCache(
+                self.max_num_reqs,
+                self.num_speculative_steps,
+                info.shard_width,
+                dtype=dtype,
+                fill=fill,
+                device=self.device,
+                vocab_sharded=True,
+                vocab_start=info.vocab_start,
+                valid_vocab_width=info.valid_width,
+                org_vocab_size=info.org_vocab_size,
+            )
+            return
         self.draft_logits = DraftLogitsCache(
             self.max_num_reqs,
             self.num_speculative_steps,
@@ -624,6 +671,11 @@ class DraftModelSpeculator(BaseSpeculator):
     ) -> torch.Tensor:
         return self.model.compute_logits(hidden_states)
 
+    def compute_draft_logits_local(
+        self, hidden_states: torch.Tensor, spec_step_idx: int
+    ) -> torch.Tensor:
+        return self.model.compute_logits_local(hidden_states)
+
     def get_draft_top_tokens(
         self, hidden_states: torch.Tensor, spec_step_idx: int
     ) -> torch.Tensor:
@@ -641,6 +693,25 @@ class DraftModelSpeculator(BaseSpeculator):
         spec_step_idx: int = 0,
         num_steps: int = 1,
     ) -> torch.Tensor:
+        if self.vocab_shard_info is not None:
+            local_logits = self.compute_draft_logits_local(hidden_states, spec_step_idx)
+            self.vocab_shard_info.mask_padding_(local_logits)
+            if draft_logits is not None:
+                return sharded_gumbel_sample(
+                    local_logits,
+                    idx_mapping,
+                    temperature,
+                    seeds,
+                    sample_src_positions,
+                    shard_info=self.vocab_shard_info,
+                    apply_temperature=True,
+                    is_drafting=True,
+                    logits_cache=draft_logits.values,
+                    logits_cache_col=draft_step,
+                    use_fp64=self.use_fp64_gumbel,
+                )
+            return sharded_greedy_argmax(local_logits, self.vocab_shard_info)
+
         if draft_logits is None and self.use_local_argmax_reduction:
             return self.get_draft_top_tokens(hidden_states, spec_step_idx)
 

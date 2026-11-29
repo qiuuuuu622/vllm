@@ -232,6 +232,17 @@ class Glm5NextMultiTokenPredictor(nn.Module):
         # second RMSNorm.
         return self.logits_processor(mtp_layer.shared_head.head, hidden_states)
 
+    def compute_logits_local(
+        self,
+        hidden_states: torch.Tensor,
+        spec_step_idx: int = 0,
+    ) -> torch.Tensor:
+        current_step_idx = spec_step_idx % self.num_mtp_layers
+        mtp_layer = self._mtp_layers[current_step_idx]
+        return self.logits_processor(
+            mtp_layer.shared_head.head, hidden_states, skip_gather=True
+        )
+
     def get_top_tokens(
         self,
         hidden_states: torch.Tensor,
@@ -304,6 +315,13 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
         spec_step_idx: int = 0,
     ) -> torch.Tensor | None:
         return self.model.compute_logits(hidden_states, spec_step_idx)
+
+    def compute_logits_local(
+        self,
+        hidden_states: torch.Tensor,
+        spec_step_idx: int = 0,
+    ) -> torch.Tensor:
+        return self.model.compute_logits_local(hidden_states, spec_step_idx)
 
     def get_top_tokens(
         self,

@@ -2257,6 +2257,7 @@ class VllmConfig:
 
         self._validate_profiler_config()
         self._validate_batch_sharded_sampling()
+        self._validate_vocab_sharded_sampling()
         self._validate_adaptive_verification()
 
         # Re-compute compile ranges after platform-specific config updates
@@ -3430,6 +3431,9 @@ class VllmConfig:
         if self.parallel_config.enable_batch_sharded_sampling:
             unsupported.append("batch-sharded sampling")
 
+        if self.parallel_config.enable_vocab_sharded_sampling:
+            unsupported.append("vocab-sharded sampling")
+
         if self.parallel_config.use_ubatching:
             unsupported.append("microbatching")
 
@@ -3634,6 +3638,37 @@ class VllmConfig:
             raise ValueError(
                 "Batch-sharded sampling was explicitly enabled via "
                 "the --enable-batch-sharded-sampling flag, but is not supported "
+                "in this configuration for the following reason(s): "
+                f"{'; '.join(blockers)}."
+            )
+
+    def _validate_vocab_sharded_sampling(self) -> None:
+        """Validate `enable_vocab_sharded_sampling` against the rest of the config."""
+        if not self.parallel_config.enable_vocab_sharded_sampling:
+            self.parallel_config.enable_vocab_sharded_sampling = False
+            return
+
+        blockers: list[str] = []
+        tp_size = self.parallel_config.tensor_parallel_size
+        if tp_size <= 1:
+            blockers.append("tensor_parallel_size is 1, so there is nothing to shard")
+        if self.parallel_config.enable_batch_sharded_sampling:
+            blockers.append("mutually exclusive with enable_batch_sharded_sampling")
+        if self.lora_config is not None:
+            target_modules = self.lora_config.target_modules
+            targets_lm_head = target_modules is None or any(
+                target == "lm_head" or target.endswith(".lm_head")
+                for target in target_modules
+            )
+            if targets_lm_head:
+                blockers.append(
+                    "does not support LoRA targeting lm_head (requires TP gather)"
+                )
+
+        if blockers:
+            raise ValueError(
+                "Vocab-sharded sampling was explicitly enabled via "
+                "the --enable-vocab-sharded-sampling flag, but is not supported "
                 "in this configuration for the following reason(s): "
                 f"{'; '.join(blockers)}."
             )

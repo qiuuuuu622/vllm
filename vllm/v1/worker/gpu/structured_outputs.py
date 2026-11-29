@@ -36,14 +36,26 @@ class StructuredOutputsWorker:
         input_batch: InputBatch,
         grammar_req_ids: list[str],
         grammar_bitmask: np.ndarray,
+        vocab_start: int = 0,
     ) -> None:
         if not grammar_req_ids:
             return
 
+        vocab_size = logits.shape[-1]
+        start_word = vocab_start // 32
+        bit_offset = vocab_start % 32
+        end_word = min(grammar_bitmask.shape[1], cdiv(vocab_start + vocab_size, 32))
+        num_words = end_word - start_word
+        if start_word > 0 or end_word < grammar_bitmask.shape[1]:
+            src_bitmask = np.ascontiguousarray(grammar_bitmask[:, start_word:end_word])
+        else:
+            src_bitmask = grammar_bitmask
+
         # Asynchronously copy the bitmask to GPU.
         with torch.cuda.stream(self.copy_stream):
             bitmask = async_tensor_h2d(
-                grammar_bitmask, out=self.grammar_bitmask[: grammar_bitmask.shape[0]]
+                src_bitmask,
+                out=self.grammar_bitmask[: src_bitmask.shape[0], :num_words],
             )
 
         # Each grammar request owns `mask_stride` bitmask rows. Key them by
@@ -71,7 +83,6 @@ class StructuredOutputsWorker:
 
         num_masks = bitmask.shape[0]
         assert num_masks == len(mapping)
-        vocab_size = logits.shape[-1]
         BLOCK_SIZE = GRAMMAR_BITMASK_BLOCK_SIZE
         grid = (num_masks, triton.cdiv(vocab_size, BLOCK_SIZE))
         _apply_grammar_bitmask_kernel[grid](
@@ -81,9 +92,11 @@ class StructuredOutputsWorker:
             input_batch.cu_num_logits,
             bitmask,
             bitmask.stride(0),
+            num_words,
             vocab_size,
             MASK_STRIDE=self.mask_stride,
             BLOCK_SIZE=BLOCK_SIZE,
+            BIT_OFFSET=bit_offset,
         )
 
         # Ensure the copy stream waits for the device tensors to finish being used
@@ -101,9 +114,11 @@ def _apply_grammar_bitmask_kernel(
     cu_num_logits_ptr,
     bitmask_ptr,
     bitmask_stride,
+    num_bitmask_words,
     vocab_size,
     MASK_STRIDE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    BIT_OFFSET: tl.constexpr = 0,
 ):
     bitmask_idx = tl.program_id(0)
     mapping_idx = tl.load(logits_indices_ptr + bitmask_idx)
@@ -114,19 +129,28 @@ def _apply_grammar_bitmask_kernel(
     logits_idx += position_idx
     position_is_active = position_idx < num_req_logits
 
-    # Load the bitmask.
     block_id = tl.program_id(1)
-    bitmask_offset = (block_id * BLOCK_SIZE) // 32 + tl.arange(0, BLOCK_SIZE // 32)
-    packed_bitmask = tl.load(
-        bitmask_ptr + bitmask_idx * bitmask_stride + bitmask_offset,
-        mask=bitmask_offset < bitmask_stride,
-    )
-    # Unpack the bitmask.
-    bitmask = ((packed_bitmask[:, None] >> (tl.arange(0, 32)[None, :])) & 1) == 0
-    bitmask = bitmask.reshape(BLOCK_SIZE)
-
-    # Apply the bitmask to the logits.
     block_offset = block_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    if BIT_OFFSET == 0:
+        bitmask_offset = (block_id * BLOCK_SIZE) // 32 + tl.arange(0, BLOCK_SIZE // 32)
+        packed_bitmask = tl.load(
+            bitmask_ptr + bitmask_idx * bitmask_stride + bitmask_offset,
+            mask=bitmask_offset < num_bitmask_words,
+            other=-1,
+        )
+        bitmask = ((packed_bitmask[:, None] >> (tl.arange(0, 32)[None, :])) & 1) == 0
+        bitmask = bitmask.reshape(BLOCK_SIZE)
+    else:
+        rel_bit = block_offset + BIT_OFFSET
+        word_idx = rel_bit >> 5
+        bit_idx = rel_bit & 31
+        packed = tl.load(
+            bitmask_ptr + bitmask_idx * bitmask_stride + word_idx,
+            mask=(block_offset < vocab_size) & (word_idx < num_bitmask_words),
+            other=-1,
+        )
+        bitmask = ((packed >> bit_idx) & 1) == 0
+
     tl.store(
         logits_ptr + logits_idx * logits_stride + block_offset,
         -float("inf"),

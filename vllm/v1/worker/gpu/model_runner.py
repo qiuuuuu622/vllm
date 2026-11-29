@@ -166,6 +166,12 @@ from vllm.v1.worker.gpu.sample.logits_processor import build_custom_logits_proce
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.sample.prompt_logprob import PromptLogprobsWorker
 from vllm.v1.worker.gpu.sample.sampler import Sampler
+from vllm.v1.worker.gpu.sample.vocab_shard import (
+    VocabShardInfo,
+    gather_full_draft_logits,
+    gather_full_logits,
+    get_vocab_shard_info,
+)
 from vllm.v1.worker.gpu.shutdown import free_before_shutdown
 from vllm.v1.worker.gpu.spec_decode import init_speculator
 from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
@@ -364,6 +370,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.sampler: Sampler | None = None
         self.rejection_sampler: RejectionSampler | None = None
         self.batch_sharder: BatchSharder | None = None
+        self.vocab_shard_info: VocabShardInfo | None = None
+        self.sharded_masked_token_ids: torch.Tensor | None = None
         self.prompt_logprobs_worker: PromptLogprobsWorker | None = None
         self.structured_outputs_worker: StructuredOutputsWorker | None = None
         self.cudagraph_manager: ModelCudaGraphManager | None = None
@@ -501,6 +509,24 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 logger.warning_once(
                     "Disabling batch-sharded sampling: %s does not implement "
                     "compute_logits_local",
+                    type(self.model).__name__,
+                )
+        elif self.parallel_config.enable_vocab_sharded_sampling:
+            shard_info = get_vocab_shard_info(self.model)
+            if shard_info is not None:
+                self.vocab_shard_info = shard_info
+                self.sharded_masked_token_ids = shard_info.slice_masked_token_ids(
+                    self.masked_token_ids
+                )
+                logger.info(
+                    "Vocab-sharded sampling enabled (shard_width=%d, tp_size=%d).",
+                    shard_info.shard_width,
+                    shard_info.tp_size,
+                )
+            else:
+                logger.warning_once(
+                    "Disabling vocab-sharded sampling: %s does not expose a "
+                    "vocab-parallel compute_logits_local head.",
                     type(self.model).__name__,
                 )
 
@@ -1295,6 +1321,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                             capture_logits=self.batch_sharder is None
                             and self.pcp_manager is None
                             and self.lora_config is None,
+                            capture_local_logits=self.vocab_shard_info is not None,
                         )
                     self.model_state.capture_inner_cudagraphs(
                         input_buffers,
@@ -1865,6 +1892,98 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         return block_tables, slot_mappings
 
+    def _sample_vocab_sharded(
+        self,
+        hidden_states: torch.Tensor,
+        input_batch: InputBatch,
+        grammar_output: GrammarOutput | None,
+        token_logits: torch.Tensor | None,
+    ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
+        assert self.vocab_shard_info is not None
+        shard_info = self.vocab_shard_info
+        if (
+            token_logits is not None
+            and int(input_batch.cu_num_logits_np[-1]) == input_batch.num_tokens
+        ):
+            local_logits = token_logits[: input_batch.num_tokens]
+        else:
+            sample_hidden_states = hidden_states[input_batch.logits_indices]
+            local_logits = self.model.compute_logits_local(sample_hidden_states)
+        shard_info.mask_padding_(local_logits)
+
+        use_rejection = (
+            input_batch.num_draft_tokens > 0 and self.rejection_sampler is not None
+        )
+        draft_logits = (
+            self.speculator.draft_logits
+            if use_rejection and self.speculator is not None
+            else None
+        )
+        if use_rejection:
+            assert self.rejection_sampler is not None
+            can_sharded = self.rejection_sampler.can_verify_vocab_sharded(
+                local_logits.shape[0], input_batch, draft_logits, shard_info
+            )
+        else:
+            assert self.sampler is not None
+            can_sharded = self.sampler.can_sample_vocab_sharded(
+                input_batch.idx_mapping_np
+            )
+
+        if can_sharded:
+            if self.sharded_masked_token_ids is not None:
+                local_logits.index_fill_(
+                    -1, self.sharded_masked_token_ids, float("-inf")
+                )
+            if grammar_output is not None and local_logits.shape[0] > 0:
+                assert self.structured_outputs_worker is not None
+                self.structured_outputs_worker.apply_grammar_bitmask(
+                    local_logits,
+                    input_batch,
+                    grammar_output.structured_output_request_ids,
+                    grammar_output.grammar_bitmask,
+                    vocab_start=shard_info.vocab_start,
+                )
+            if use_rejection:
+                assert self.rejection_sampler is not None
+                sampler_output = self.rejection_sampler.verify_vocab_sharded(
+                    local_logits, input_batch, draft_logits, shard_info
+                )
+            else:
+                assert self.sampler is not None
+                sampler_output = self.sampler.sample_vocab_sharded(
+                    local_logits, input_batch, shard_info
+                )
+            return (
+                sampler_output,
+                sampler_output.num_sampled,
+                sampler_output.num_rejected,
+            )
+
+        # Rare fallback (logprobs, logit_bias, penalties, bad_words, etc.).
+        logits = gather_full_logits(local_logits, shard_info)
+        if self.masked_token_ids is not None:
+            logits.index_fill_(-1, self.masked_token_ids, float("-inf"))
+        if grammar_output is not None and logits.shape[0] > 0:
+            assert self.structured_outputs_worker is not None
+            self.structured_outputs_worker.apply_grammar_bitmask(
+                logits,
+                input_batch,
+                grammar_output.structured_output_request_ids,
+                grammar_output.grammar_bitmask,
+            )
+        if use_rejection:
+            assert self.rejection_sampler is not None
+            if draft_logits is not None and draft_logits.vocab_sharded:
+                draft_logits = gather_full_draft_logits(
+                    draft_logits, input_batch.idx_mapping, self.max_num_reqs
+                )
+            sampler_output = self.rejection_sampler(logits, input_batch, draft_logits)
+        else:
+            assert self.sampler is not None
+            sampler_output = self.sampler(logits, input_batch)
+        return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected
+
     def sample(
         self,
         hidden_states: torch.Tensor,
@@ -1872,6 +1991,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         grammar_output: GrammarOutput | None,
         token_logits: torch.Tensor | None = None,
     ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
+        if self.vocab_shard_info is not None:
+            return self._sample_vocab_sharded(
+                hidden_states, input_batch, grammar_output, token_logits
+            )
         shard_metadata = None
         global_input_batch = input_batch
         if self.batch_sharder is not None:
