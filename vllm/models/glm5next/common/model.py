@@ -20,6 +20,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
 )
+from vllm.kernels.triton.activation import silu_and_mul_clamp_token_quant
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.mhc.flashinfer_mega import (
     MEGA_MHC_KERNEL,
@@ -41,6 +42,7 @@ from vllm.model_executor.layers.fused_moe.utils import (
     resolve_layer_fused_shared_expert,
 )
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
@@ -54,6 +56,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateShapeCalculator,
 )
 from vllm.model_executor.layers.mhc import (
+    HAS_TILELANG_MHC,
     MHCFusedPostPreOp,
     MHCPostOp,
     MHCPreOp,
@@ -62,6 +65,9 @@ from vllm.model_executor.layers.mhc import (
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kFp8DynamicTokenSym,
+)
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -98,9 +104,12 @@ from vllm.model_executor.models.utils import (
     spec_decode_needs_target_embed,
 )
 from vllm.models.common.ops.sequence_parallel import (
+    FP8_ROW_SCALE_BYTES,
+    fp8_token_quant_runs_cuda_kernel,
     sp_all_gather,
     sp_reduce_scatter,
     sp_shard,
+    takes_fp8_token_rows,
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
@@ -232,11 +241,47 @@ class Glm5NextMLP(nn.Module):
             self.act_fn = SiluAndMulWithClamp(swiglu_limit=self.swiglu_limit)
         else:
             self.act_fn = SiluAndMul()
+        self._prequant: tuple[torch.Tensor, QuantizedActivation] | None = None
 
-    def forward(self, x):
+    def set_prequant(self, src: torch.Tensor, qa: QuantizedActivation) -> None:
+        """Hand over `src` pre-quantized for the next `forward` call."""
+        self._prequant = (src, qa)
+
+    def forward(self, x: torch.Tensor | QuantizedActivation) -> torch.Tensor:
+        from vllm.models.common.ops.fp8_token_quant import can_pdl_fp8_token_quant
+
+        pre, self._prequant = self._prequant, None
+        if (
+            pre is not None
+            and isinstance(x, torch.Tensor)
+            and pre[0].data_ptr() == x.data_ptr()
+            and pre[0].shape == x.shape
+        ):
+            x = pre[1]
         gate_up, _ = self.gate_up_proj(x)
-        x = self.act_fn(gate_up)
-        x, _ = self.down_proj(x)
+        if (
+            isinstance(self.act_fn, SiluAndMulWithClamp)
+            and gate_up.ndim == 2
+            and gate_up.stride(1) == 1
+            and getattr(self.down_proj, "input_is_parallel", True)
+            and can_pdl_fp8_token_quant(self.down_proj, gate_up.shape[1] // 2)
+        ):
+            q, s = silu_and_mul_clamp_token_quant(
+                gate_up,
+                self.act_fn.swiglu_limit,
+                self.act_fn.alpha,
+                self.act_fn.beta,
+            )
+            act_out: torch.Tensor | QuantizedActivation = QuantizedActivation(
+                data=q,
+                scale=s,
+                orig_dtype=gate_up.dtype,
+                orig_shape=torch.Size((gate_up.shape[0], gate_up.shape[1] // 2)),
+                quant_key=kFp8DynamicTokenSym,
+            )
+        else:
+            act_out = self.act_fn(gate_up)
+        x, _ = self.down_proj(act_out)
         return x
 
 
@@ -429,6 +474,7 @@ class Glm5NextMoE(nn.Module):
         self,
         hidden_states: torch.Tensor,
         already_sequence_parallel: bool = False,
+        shared_prequant: QuantizedActivation | None = None,
     ) -> torch.Tensor:
         if self.use_mega_moe:
             router_logits, _ = self.gate(hidden_states)
@@ -451,6 +497,8 @@ class Glm5NextMoE(nn.Module):
         # This avoids duplicate computation in self.experts.
         if self.is_sequence_parallel and not already_sequence_parallel:
             hidden_states = sequence_parallel_chunk(hidden_states)
+        elif shared_prequant is not None and self.shared_experts is not None:
+            self.shared_experts.set_prequant(hidden_states, shared_prequant)
 
         # MoERunner holds the gate (passed to FusedMoEFactory) and computes
         # the router logits itself, so nothing is precomputed here (matches
@@ -642,12 +690,22 @@ class Glm5NextDecoderLayer(nn.Module):
             self.mhc_pre_op = MHCPreOp()
             self.mhc_post_op = MHCPostOp()
             self.mhc_fused_post_pre_op = MHCFusedPostPreOp()
+            self._mhc_fp8_capable = (
+                current_platform.is_cuda()
+                and HAS_TILELANG_MHC
+                and not envs.VLLM_BATCH_INVARIANT
+                and current_platform.fp8_dtype() == torch.float8_e4m3fn
+                and self.hidden_size % 16 == 0
+                and vllm_config.model_config.dtype == torch.bfloat16
+                and fp8_token_quant_runs_cuda_kernel()
+            )
 
             if vllm_config.kernel_config.enable_jit_warmup:
                 from vllm.model_executor.kernels.mhc.tilelang_kernels import (
                     _HC_PRENORM_GEMM_TILELANG_KERNEL,
                     _MHC_FUSED_TILELANG_KERNEL,
                     _MHC_POST_TILELANG_KERNEL,
+                    _MHC_PRE_BIG_FUSE_FP8_TILELANG_KERNEL,
                     _MHC_PRE_BIG_FUSE_TILELANG_KERNEL,
                 )
                 from vllm.utils.deep_gemm import is_deep_gemm_supported
@@ -670,6 +728,45 @@ class Glm5NextDecoderLayer(nn.Module):
                         self.post_attention_layernorm.variance_epsilon,
                     ),
                 )
+                if self._mhc_fp8_capable:
+                    if self.is_sequence_parallel and self.layer_kind == "kda":
+                        _MHC_PRE_BIG_FUSE_FP8_TILELANG_KERNEL.register_warmup(
+                            vllm_config,
+                            hidden_size=self.hidden_size,
+                            hc_mult=self.n,
+                            rms_eps=self.rms_norm_eps,
+                            hc_pre_eps=self.hc_eps,
+                            hc_sinkhorn_eps=self.hc_eps,
+                            hc_post_mult_value=self.mhc_post_mult_value,
+                            sinkhorn_repeat=self.mhc_sinkhorn_iterations,
+                            norm_eps=self.input_layernorm.variance_epsilon,
+                            fp8_stride=self.hidden_size + FP8_ROW_SCALE_BYTES,
+                            scale_stride=(self.hidden_size + FP8_ROW_SCALE_BYTES) // 4,
+                            scale_col=self.hidden_size // 4,
+                            write_bf16=False,
+                            include_pre_gemm_splits=include_pre_gemm_splits,
+                        )
+                    if (
+                        self._mlp_is_moe
+                        and self.mlp.shared_experts is not None
+                        and not self.mlp.use_mega_moe
+                    ):
+                        _MHC_PRE_BIG_FUSE_FP8_TILELANG_KERNEL.register_warmup(
+                            vllm_config,
+                            hidden_size=self.hidden_size,
+                            hc_mult=self.n,
+                            rms_eps=self.rms_norm_eps,
+                            hc_pre_eps=self.hc_eps,
+                            hc_sinkhorn_eps=self.hc_eps,
+                            hc_post_mult_value=self.mhc_post_mult_value,
+                            sinkhorn_repeat=self.mhc_sinkhorn_iterations,
+                            norm_eps=self.post_attention_layernorm.variance_epsilon,
+                            fp8_stride=self.hidden_size,
+                            scale_stride=1,
+                            scale_col=0,
+                            write_bf16=True,
+                            include_pre_gemm_splits=include_pre_gemm_splits,
+                        )
                 if include_pre_gemm_splits:
                     from vllm.model_executor.kernels.mhc.warmup import (
                         HC_PRENORM_GEMM_KERNEL,
@@ -761,39 +858,104 @@ class Glm5NextDecoderLayer(nn.Module):
         # hc_post inputs (its ffn-pre outputs); when present, fuse that
         # hc_post with this layer's attn hc_pre into one kernel (inter-layer
         # fusion). Layer 0 has no incoming state -> standalone hc_pre.
-        x = hidden_states
+        x_in: torch.Tensor = hidden_states
+        x: torch.Tensor | QuantizedActivation
+        fuse_kda_sp_fp8 = (
+            self.is_sequence_parallel
+            and not self.sequence_parallel_attention
+            and self.layer_kind == "kda"
+            and self.self_attn.uses_fp8_sp_input
+        )
         if post is None:
             if self.layer_idx == 0:
-                x = hc_expand(x, self.n)
-            residual = x
-            post, comb, x = self.hc_pre(
-                x,
-                self.hc_attn_fn,
-                self.hc_attn_scale,
-                self.hc_attn_base,
-                norm_weight=self.input_layernorm.weight.data,
-                norm_eps=self.input_layernorm.variance_epsilon,
-            )
-        else:
-            residual, post, comb, x = self.hc_fused_post_pre(
-                x,
-                residual,
-                post,
-                comb,
-                self.hc_attn_fn,
-                self.hc_attn_scale,
-                self.hc_attn_base,
-                norm_weight=self.input_layernorm.weight.data,
-                norm_eps=self.input_layernorm.variance_epsilon,
-                fn_split=self.hc_attn_fn_split,
-            )
-
-        # MLA can gather its narrower input projections; KDA needs full tokens.
-        if self.is_sequence_parallel and not self.sequence_parallel_attention:
-            if self.layer_kind == "kda":
-                x = self.self_attn.gather_sequence_parallel_input(x, positions.shape[0])
+                x_in = hc_expand(x_in, self.n)
+            residual = x_in
+            if fuse_kda_sp_fp8 and self._can_fuse_mhc_fp8(residual.shape[0]):
+                post, comb, _, packed, _ = torch.ops.vllm.mhc_pre_tilelang_fp8(
+                    residual,
+                    self.hc_attn_fn,
+                    self.hc_attn_scale,
+                    self.hc_attn_base,
+                    self.rms_norm_eps,
+                    self.hc_eps,
+                    self.hc_eps,
+                    self.mhc_post_mult_value,
+                    self.mhc_sinkhorn_iterations,
+                    self.input_layernorm.weight.data,
+                    self.input_layernorm.variance_epsilon,
+                    False,
+                    FP8_ROW_SCALE_BYTES,
+                )
+                x = self.self_attn.gather_packed_sequence_parallel_input(
+                    packed, positions.shape[0], residual.dtype
+                )
             else:
-                x = sp_all_gather(x)[: positions.shape[0]]
+                post, comb, x = self.hc_pre(
+                    x_in,
+                    self.hc_attn_fn,
+                    self.hc_attn_scale,
+                    self.hc_attn_base,
+                    norm_weight=self.input_layernorm.weight.data,
+                    norm_eps=self.input_layernorm.variance_epsilon,
+                )
+                if self.is_sequence_parallel and not self.sequence_parallel_attention:
+                    if self.layer_kind == "kda":
+                        x = self.self_attn.gather_sequence_parallel_input(
+                            x, positions.shape[0]
+                        )
+                    else:
+                        x = sp_all_gather(x)[: positions.shape[0]]
+        else:
+            assert residual is not None
+            if fuse_kda_sp_fp8 and self._can_fuse_mhc_fp8(residual.shape[0]):
+                (
+                    residual,
+                    post,
+                    comb,
+                    _,
+                    packed,
+                    _,
+                ) = torch.ops.vllm.mhc_fused_post_pre_tilelang_fp8(
+                    x_in,
+                    residual,
+                    post,
+                    comb,
+                    self.hc_attn_fn,
+                    self.hc_attn_scale,
+                    self.hc_attn_base,
+                    self.rms_norm_eps,
+                    self.hc_eps,
+                    self.hc_eps,
+                    self.mhc_post_mult_value,
+                    self.mhc_sinkhorn_iterations,
+                    self.input_layernorm.weight.data,
+                    self.input_layernorm.variance_epsilon,
+                    False,
+                    FP8_ROW_SCALE_BYTES,
+                )
+                x = self.self_attn.gather_packed_sequence_parallel_input(
+                    packed, positions.shape[0], residual.dtype
+                )
+            else:
+                residual, post, comb, x = self.hc_fused_post_pre(
+                    x_in,
+                    residual,
+                    post,
+                    comb,
+                    self.hc_attn_fn,
+                    self.hc_attn_scale,
+                    self.hc_attn_base,
+                    norm_weight=self.input_layernorm.weight.data,
+                    norm_eps=self.input_layernorm.variance_epsilon,
+                    fn_split=self.hc_attn_fn_split,
+                )
+                if self.is_sequence_parallel and not self.sequence_parallel_attention:
+                    if self.layer_kind == "kda":
+                        x = self.self_attn.gather_sequence_parallel_input(
+                            x, positions.shape[0]
+                        )
+                    else:
+                        x = sp_all_gather(x)[: positions.shape[0]]
 
         x = self.self_attn(
             hidden_states=x,
@@ -803,25 +965,75 @@ class Glm5NextDecoderLayer(nn.Module):
         if self.is_sequence_parallel:
             x = sp_reduce_scatter(x)
 
-        # Fuse post-attn hc_post + pre-FFN hc_pre (+ RMSNorm) into one kernel.
-        residual, post, comb, x = self.hc_fused_post_pre(
-            x,
-            residual,
-            post,
-            comb,
-            self.hc_ffn_fn,
-            self.hc_ffn_scale,
-            self.hc_ffn_base,
-            norm_weight=self.post_attention_layernorm.weight.data,
-            norm_eps=self.post_attention_layernorm.variance_epsilon,
-            fn_split=self.hc_ffn_fn_split,
+        # Fuse post-attn hc_post + pre-FFN hc_pre (+ RMSNorm + FP8 quant when
+        # the shared expert or dense MLP consumes dynamic per-token FP8 rows).
+        fuse_ffn_fp8 = self._can_fuse_mhc_fp8(residual.shape[0]) and (
+            (
+                self.mlp.shared_experts is not None
+                and not self.mlp.use_mega_moe
+                and takes_fp8_token_rows(self.mlp.shared_experts.gate_up_proj)
+            )
+            if self._mlp_is_moe
+            else takes_fp8_token_rows(self.mlp.gate_up_proj)
         )
-
-        # Fully Connected
-        if self._mlp_is_moe:
-            x = self.mlp(x, already_sequence_parallel=self.is_sequence_parallel)
+        if fuse_ffn_fp8:
+            (
+                residual,
+                post,
+                comb,
+                x,
+                x_fp8,
+                x_scale,
+            ) = torch.ops.vllm.mhc_fused_post_pre_tilelang_fp8(
+                x,
+                residual,
+                post,
+                comb,
+                self.hc_ffn_fn,
+                self.hc_ffn_scale,
+                self.hc_ffn_base,
+                self.rms_norm_eps,
+                self.hc_eps,
+                self.hc_eps,
+                self.mhc_post_mult_value,
+                self.mhc_sinkhorn_iterations,
+                self.post_attention_layernorm.weight.data,
+                self.post_attention_layernorm.variance_epsilon,
+                self._mlp_is_moe,
+                0,
+            )
+            qa = QuantizedActivation(
+                data=x_fp8,
+                scale=x_scale,
+                orig_dtype=residual.dtype,
+                orig_shape=torch.Size((residual.shape[0], self.hidden_size)),
+                quant_key=kFp8DynamicTokenSym,
+            )
+            if self._mlp_is_moe:
+                x = self.mlp(
+                    x,
+                    already_sequence_parallel=self.is_sequence_parallel,
+                    shared_prequant=qa,
+                )
+            else:
+                x = self.mlp(qa)
         else:
-            x = self.mlp(x)
+            residual, post, comb, x = self.hc_fused_post_pre(
+                x,
+                residual,
+                post,
+                comb,
+                self.hc_ffn_fn,
+                self.hc_ffn_scale,
+                self.hc_ffn_base,
+                norm_weight=self.post_attention_layernorm.weight.data,
+                norm_eps=self.post_attention_layernorm.variance_epsilon,
+                fn_split=self.hc_ffn_fn_split,
+            )
+            if self._mlp_is_moe:
+                x = self.mlp(x, already_sequence_parallel=self.is_sequence_parallel)
+            else:
+                x = self.mlp(x)
 
         # mHC end. The last mHC layer materializes its final hc_post (nothing
         # to fuse with) then contracts; every other layer defers its hc_post to
@@ -832,6 +1044,11 @@ class Glm5NextDecoderLayer(nn.Module):
             return x, None, None, None
 
         return x, residual, post, comb
+
+    def _can_fuse_mhc_fp8(self, num_tokens: int) -> bool:
+        return self._mhc_fp8_capable and not (
+            self.use_mega_mhc and num_tokens >= self.mega_mhc_min_tokens
+        )
 
     def hc_pre(
         self,

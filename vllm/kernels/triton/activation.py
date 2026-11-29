@@ -171,3 +171,81 @@ def silu_and_mul_clamp_pdl(
         launch_pdl=True,
         num_warps=max(1, min(8, block // 256)),
     )
+
+
+@triton.jit
+def _silu_and_mul_clamp_token_quant_kernel(
+    x_ptr,
+    q_ptr,
+    s_ptr,
+    x_stride,
+    q_stride,
+    limit,
+    alpha,
+    beta,
+    d: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+    MIN_SCALE: tl.constexpr,
+    launch_pdl: tl.constexpr,
+):
+    """Fused `silu_and_mul_with_clamp` + dynamic per-token FP8 quantization.
+
+    Preserves the exact input-dtype rounding of `_silu_and_mul_clamp_kernel`
+    before computing the per-token E4M3 scale and quantized output.
+    """
+    row = tl.program_id(0).to(tl.int64)
+    offsets = tl.arange(0, BLOCK_SIZE)
+    mask = offsets < d
+    if launch_pdl:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
+
+    input_dtype = x_ptr.dtype.element_ty
+    gate = tl.load(x_ptr + row * x_stride + offsets, mask=mask, other=0.0)
+    up = tl.load(x_ptr + row * x_stride + d + offsets, mask=mask, other=0.0)
+    gate = tl.minimum(gate.to(tl.float32), limit)
+    up = tl.maximum(tl.minimum(up.to(tl.float32), limit), -limit)
+    sigmoid_denominator = 1.0 + tl.extra.cuda.libdevice.exp(-gate * alpha)
+    activated = tl.math.div_rn(gate, sigmoid_denominator)
+    activated = activated.to(input_dtype).to(tl.float32)
+    out = (activated * (up + beta)).to(input_dtype).to(tl.float32)
+    out_masked = tl.where(mask, out, 0.0)
+
+    amax = tl.max(tl.abs(out_masked), axis=0)
+    scale = tl.maximum(tl.math.div_rn(amax, FP8_MAX), MIN_SCALE)
+    q = tl.clamp(tl.math.div_rn(out_masked, scale), -FP8_MAX, FP8_MAX).to(
+        q_ptr.dtype.element_ty
+    )
+    tl.store(q_ptr + row * q_stride + offsets, q, mask=mask)
+    tl.store(s_ptr + row, scale)
+
+
+def silu_and_mul_clamp_token_quant(
+    x: Tensor, limit: float, alpha: float = 1.0, beta: float = 0.0
+) -> tuple[Tensor, Tensor]:
+    """Fused `silu_and_mul_with_clamp` + dynamic per-token E4M3 quantization."""
+    assert x.ndim == 2 and x.stride(1) == 1
+    rows, two_d = x.shape
+    d = two_d // 2
+    q = torch.empty((rows, d), dtype=torch.float8_e4m3fn, device=x.device)
+    s = torch.empty((rows, 1), dtype=torch.float32, device=x.device)
+    if rows > 0:
+        block = max(16, triton.next_power_of_2(d))
+        _silu_and_mul_clamp_token_quant_kernel[(rows,)](
+            x,
+            q,
+            s,
+            x.stride(0),
+            q.stride(0),
+            limit,
+            alpha,
+            beta,
+            d=d,
+            BLOCK_SIZE=block,
+            FP8_MAX=448.0,
+            MIN_SCALE=1.0 / (448.0 * 512.0),
+            launch_pdl=current_platform.is_arch_support_pdl(),
+            num_warps=8 if block >= 2048 else (4 if block >= 512 else 2),
+        )
+    return q, s

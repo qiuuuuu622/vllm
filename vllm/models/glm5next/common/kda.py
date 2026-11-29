@@ -51,10 +51,16 @@ from vllm.model_executor.utils import (
     refill_derived,
     set_weight_attrs,
 )
+from vllm.models.common.ops.fp8_token_quant import (
+    can_pdl_fp8_token_quant,
+    dual_per_token_fp8_quant_pdl,
+    per_token_fp8_quant_pdl,
+)
 from vllm.models.common.ops.sequence_parallel import (
     FP8_ROW_SCALE_BYTES,
     fp8_token_quant_runs_cuda_kernel,
     sp_all_gather_input,
+    sp_all_gather_packed_fp8,
     takes_fp8_token_rows,
 )
 from vllm.models.glm5next.nvidia.ops.kda_prefill_conv import (
@@ -916,12 +922,17 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         return q, k, v
 
     @property
+    def uses_fp8_sp_input(self) -> bool:
+        """Whether `gather_sequence_parallel_input` transfers FP8-packed rows."""
+        return self.sequence_parallel_fp8_rows and takes_fp8_token_rows(
+            self.in_proj_qkvbfg_a
+        )
+
+    @property
     def tp_all_gather_width(self) -> int | None:
         """Bytes per row of the sequence-parallel input gather when it carries
         FP8 rows (`sp_all_gather_input`), for the PCIe IPC all-gather setup."""
-        if self.sequence_parallel_fp8_rows and takes_fp8_token_rows(
-            self.in_proj_qkvbfg_a
-        ):
+        if self.uses_fp8_sp_input:
             return self.hidden_size + FP8_ROW_SCALE_BYTES
         return None
 
@@ -936,6 +947,14 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             self.in_proj_qkvbfg_a,
             num_tokens,
             self.sequence_parallel_fp8_rows,
+        )
+
+    def gather_packed_sequence_parallel_input(
+        self, packed: torch.Tensor, num_tokens: int, orig_dtype: torch.dtype
+    ) -> "QuantizedActivation":
+        """All-gather pre-packed FP8+scale rows produced by fused mHC norm."""
+        return sp_all_gather_packed_fp8(
+            packed, self.hidden_size, num_tokens, orig_dtype
         )
 
     def forward(
@@ -966,10 +985,16 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # / spec-verify steps then skip the _cast_sigmoid kernel and its fp32
         # intermediate entirely.
         beta = beta_raw.unsqueeze(0)
-        g1 = self.f_b_proj(f_a)[0]
+        if can_pdl_fp8_token_quant(
+            self.f_b_proj, self.head_dim
+        ) and can_pdl_fp8_token_quant(self.g_b_proj, self.head_dim):
+            f_a_in, g_a_in = dual_per_token_fp8_quant_pdl(f_a, g_a)
+        else:
+            f_a_in, g_a_in = f_a, g_a
+        g1 = self.f_b_proj(f_a_in)[0]
         g1 = g1.reshape(1, -1, self.local_num_heads, self.head_dim)
 
-        g_proj_states = self.g_b_proj(g_a)[0]
+        g_proj_states = self.g_b_proj(g_a_in)[0]
         # Must stay 3D: rms_norm_gated reads H from g.shape[-2].
         g2 = g_proj_states.reshape(-1, self.local_num_heads, self.head_dim)
 
@@ -990,7 +1015,14 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         if not self._norm_in_forward:
             core_attn_out = self.o_norm(core_attn_out, g2)
         core_attn_out = core_attn_out.reshape(core_attn_out.size(1), -1)
-        return self.o_proj(core_attn_out)[0]
+        o_in = (
+            per_token_fp8_quant_pdl(core_attn_out)
+            if core_attn_out.stride(1) == 1
+            and getattr(self.o_proj, "input_is_parallel", True)
+            and can_pdl_fp8_token_quant(self.o_proj, core_attn_out.shape[1])
+            else core_attn_out
+        )
+        return self.o_proj(o_in)[0]
 
     @property
     def _norm_in_forward(self) -> bool:
