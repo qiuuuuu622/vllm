@@ -120,8 +120,6 @@ class Request:
             # Generative models.
             assert sampling_params.max_tokens is not None
             self.max_tokens = sampling_params.max_tokens
-            if self.structured_output_request is not None:
-                self.status = RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
 
             if sampling_params.extra_args is not None:
                 self.kv_transfer_params = sampling_params.extra_args.get(
@@ -135,6 +133,14 @@ class Request:
                 )
             else:
                 self.kv_cache_report_mode = "incremental"
+            if self.kv_transfer_params and self.kv_transfer_params.get(
+                "do_remote_decode"
+            ):
+                # A P/D prefill leg's token is discarded: the decode leg
+                # recomputes the prompt tail and samples with the grammar.
+                self.structured_output_request = None
+            if self.structured_output_request is not None:
+                self.status = RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
         else:
             raise ValueError("sampling_params and pooling_params can't both be unset")
 
