@@ -239,3 +239,59 @@ def test_sharded_grammar_bitmask_exact(org_vocab: int, pad_to: int):
         )
     merged = torch.cat(shards, dim=-1)[:, :org_vocab]
     assert torch.equal(merged, ref)
+
+
+@requires_cuda
+def test_pcie_ipc_all_gather_pack_unpack_and_width_selection(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm.v1.worker.gpu.sample import vocab_shard as vs
+
+    used: list[str] = []
+
+    def _ag(tag: str):
+        def _fn(buf: torch.Tensor) -> torch.Tensor:
+            used.append(f"{tag}:{buf.shape[1]}")
+            return torch.cat([buf + r for r in range(4)], dim=0)
+
+        return _fn
+
+    ag_comm = SimpleNamespace(
+        disabled=False,
+        workspace=object(),
+        dtype=torch.bfloat16,
+        world_size=4,
+        widths=frozenset({16, 128}),
+        max_rows={16: 4, 128: 4},
+        should_use=lambda b: (
+            b.ndim == 2 and b.shape[1] in {16, 128} and b.shape[0] <= 4
+        ),
+        all_gather=_ag("ag"),
+    )
+    ar_comm = SimpleNamespace(
+        disabled=False,
+        ag_workspace=object(),
+        hidden_dim=64,
+        dtype=torch.bfloat16,
+        world_size=4,
+        should_use_all_gather=lambda b: b.ndim == 2 and b.shape[1] == 64,
+        all_gather=_ag("ar"),
+    )
+    dev_comm = SimpleNamespace(fi_pcie_ipc_ag_comm=ag_comm, fi_pcie_ipc_ar_comm=ar_comm)
+    monkeypatch.setattr(
+        vs, "get_tp_group", lambda: SimpleNamespace(device_communicator=dev_comm)
+    )
+
+    # 40B -> ag width 16 (64B) beats ar width 64 (128B); 128B exact fit round-trips.
+    x_small = torch.arange(10, dtype=torch.int32, device=DEVICE).view(5, 2)
+    got = vs.all_gather_rank_major(x_small)
+    assert (
+        got.shape == (4, 5, 2) and torch.equal(got[0], x_small) and used[-1] == "ag:16"
+    )
+    x_exact = torch.arange(32, dtype=torch.float32, device=DEVICE)
+    assert torch.equal(vs.all_gather_rank_major(x_exact)[0], x_exact)
+
+    # Disabling ag_comm exercises fi_pcie_ipc_ar_comm fallback.
+    dev_comm.fi_pcie_ipc_ag_comm = None
+    x_ar = torch.arange(128, dtype=torch.float32, device=DEVICE)
+    assert torch.equal(vs.all_gather_rank_major(x_ar)[0], x_ar) and used[-1] == "ar:64"
