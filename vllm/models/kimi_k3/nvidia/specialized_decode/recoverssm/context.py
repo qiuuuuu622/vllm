@@ -77,9 +77,11 @@ class KDARecoverSSMDeferred:
 
 @dataclass
 class KDADeferredCommitContext(KDARecoverSSMCommitContext):
-    """`KDARecoverSSMCommitContext` with the `fp32_deferred` backend: the
-    FP32-state commit (`cutedsl.kda.commit`) and the deferred replay. Falls back
-    to the Triton commit (backend `triton`) where the FP32 commit cannot run."""
+    """`KDARecoverSSMCommitContext` with the `fp32_deferred` backend: uses
+    `cutedsl.kda.commit` on SM10x and indexed Triton `_commit_kda_state_kernel`
+    on other CUDA architectures (e.g. SM120) for eager/flush steps."""
+
+    use_cute_commit_f32: bool = False
 
     @classmethod
     def create(  # type: ignore[override]
@@ -107,6 +109,10 @@ class KDADeferredCommitContext(KDARecoverSSMCommitContext):
                     sdec_commit.compile_commit_f32(
                         state_ref, spec_query_len, layers[0].A_log.dtype, align, indexed
                     )
+            context.use_cute_commit_f32 = True
+            context.backend = FP32_DEFERRED  # type: ignore[assignment]
+        elif state_ref.is_cuda and state_ref.dtype == torch.float32:
+            context.use_cute_commit_f32 = False
             context.backend = FP32_DEFERRED  # type: ignore[assignment]
         return context
 
@@ -292,8 +298,9 @@ class KDADeferredCommitContext(KDARecoverSSMCommitContext):
 
         from ..cutedsl.kda import commit as sdec_commit
 
-        # Indexed records: only the FP32 commit reads them (deferred steps).
-        if self.backend == FP32_DEFERRED and (
+        # Indexed records: CuTeDSL FP32 commit on SM10x, indexed Triton commit
+        # on other CUDA architectures (e.g. SM120).
+        if self.use_cute_commit_f32 and (
             record_rows is not None
             or sdec_commit.use_commit_f32(
                 self.checkpoints[0].shape[1], batch, num_layers
@@ -350,6 +357,7 @@ class KDADeferredCommitContext(KDARecoverSSMCommitContext):
             self.dt_bias.stride(1),
             self.dt_bias.stride(2),
             state_indices.stride(0),
+            record_rows,
             K=key_dim,
             V=value_dim,
             BK=block_k,
@@ -357,6 +365,7 @@ class KDADeferredCommitContext(KDARecoverSSMCommitContext):
             NUM_HEADS=num_heads,
             USE_LOWER_BOUND=self.lower_bound is not None,
             ALIGN_MODE=block_table is not None,
+            HAS_RECORD_ROWS=record_rows is not None,
             num_warps=4,
             num_stages=2,
         )

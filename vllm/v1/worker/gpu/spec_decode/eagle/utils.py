@@ -8,9 +8,6 @@ import torch.nn as nn
 from vllm.config import VllmConfig, replace
 from vllm.distributed.parallel_state import in_single_pp_stage
 from vllm.lora.layers.base import BaseLayerWithLoRA
-from vllm.model_executor.layers.quantization.online.lm_head import (
-    quantized_lm_head_copy,
-)
 from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.model_executor.models.utils import PPMissingLayer
@@ -69,6 +66,10 @@ def share_target_lm_head(
         return None
     head = target_lm_head
     if quantization is not None:
+        from vllm.model_executor.layers.quantization.online.lm_head import (
+            quantized_lm_head_copy,
+        )
+
         head = quantized_lm_head_copy(target_lm_head, quantization)
     if draft_lm_head is not None:
         del draft_model.lm_head

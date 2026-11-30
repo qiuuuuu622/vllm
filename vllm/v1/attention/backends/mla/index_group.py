@@ -21,6 +21,7 @@ from vllm.v1.hisparse.runtime import (
     HiSparsePrefillStagingPlan,
     create_hisparse_cache_handle,
 )
+from vllm.v1.worker.ubatching import dbo_token_rows
 
 
 @dataclass
@@ -38,6 +39,22 @@ class SparseMLAIndexGroup:
 
     def _current_stream(self) -> Any:
         return current_stream()
+
+    def conversion_buffers(
+        self, num_tokens: int
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """`num_tokens` physical top-k and valid-count rows at the calling
+        microbatch's token offset in the step, or None when they do not fit.
+
+        The side stream converts one microbatch's indices while the other
+        microbatch's attention may still read its own on the compute stream.
+        """
+        physical = dbo_token_rows(self.physical_topk_indices)
+        if num_tokens > physical.shape[0]:
+            return None
+        return physical[:num_tokens], dbo_token_rows(self.valid_topk_counts)[
+            :num_tokens
+        ]
 
     def register_layer(
         self,
@@ -118,7 +135,8 @@ class SparseMLAIndexGroup:
         idx_mapping: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         num_tokens = logical_topk_indices.shape[0]
-        if num_tokens > self.physical_topk_indices.shape[0]:
+        buffers = self.conversion_buffers(num_tokens)
+        if buffers is None:
             return triton_convert_req_index_to_global_index(
                 req_id_per_token,
                 block_table,
@@ -130,8 +148,7 @@ class SparseMLAIndexGroup:
                 idx_mapping=idx_mapping,
             )
 
-        physical_topk_indices = self.physical_topk_indices[:num_tokens]
-        valid_topk_counts = self.valid_topk_counts[:num_tokens]
+        physical_topk_indices, valid_topk_counts = buffers
         compute_stream = self._current_stream()
         if layer_index == 0:
             if self.has_indexer and not in_piecewise_cudagraph():

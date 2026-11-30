@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""CuTe DSL device helpers of the SM80 kernels: global loads by address and
+"""CuTe DSL device helpers for kernels that decode FP8 and FP4 without
+conversion instructions: global loads, stores and tickets by address, and
 FP8/FP4 decoding with integer operations.
 
 SM80 has no instruction that converts E4M3 or E2M1 to a wider type (they
@@ -151,6 +152,27 @@ def store_u16(address: Int64, value: Uint32, *, loc=None, ip=None) -> None:
 def store_u32(address: Int64, value: Uint32, *, loc=None, ip=None) -> None:
     """Store four bytes (4-byte aligned)."""
     _store("u32", address, value, loc=loc, ip=ip)
+
+
+@dsl_user_op
+def ticket(address: Int64, *, loc=None, ip=None) -> Uint32:
+    """Atomically add one to the counter at `address`; the old value."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Int64(address).ir_value(loc=loc, ip=ip),
+                Uint32(1).ir_value(loc=loc, ip=ip),
+            ],
+            "atom.acq_rel.gpu.global.add.u32 $0, [$1], $2;",
+            "=r,l,r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
 
 
 @dsl_user_op

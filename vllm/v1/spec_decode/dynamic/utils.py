@@ -1,7 +1,86 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from vllm.config.speculative import SpeculativeConfig
+
 DynamicSDSchedule = list[tuple[int, int, int]]
+MAX_DEFAULT_CUDAGRAPH_BUCKETS = 6
+
+
+def build_candidate_depths(
+    min_k: int,
+    max_k: int,
+    *,
+    max_buckets: int = MAX_DEFAULT_CUDAGRAPH_BUCKETS,
+) -> tuple[int, ...]:
+    """Build discrete CUDA-Graph-friendly depths spanning `[min_k, max_k]`."""
+    if min_k < 1 or max_k < min_k or max_buckets < 2:
+        raise ValueError(
+            f"Expected 1 <= min_k ({min_k}) <= max_k ({max_k}) and "
+            f"max_buckets ({max_buckets}) >= 2."
+        )
+    if max_k - min_k + 1 <= max_buckets:
+        return tuple(range(min_k, max_k + 1))
+    depths = {min_k, max_k}
+    for i in range(1, max_buckets - 1):
+        depths.add(min_k + round(i * (max_k - min_k) / (max_buckets - 1)))
+    return tuple(sorted(depths))
+
+
+def validate_and_normalize_batch_thresholds(
+    batch_thresholds: object, *, min_k: int = 1, max_k: int | None = None
+) -> tuple[tuple[int, int], ...]:
+    """Validate and sort `(batch_size_threshold, max_k)` concurrency caps."""
+    if not isinstance(batch_thresholds, list | tuple) or not batch_thresholds:
+        raise ValueError(
+            "dynamic_spec_batch_thresholds must be a non-empty sequence of "
+            "(batch_size_threshold, max_k) pairs."
+        )
+    parsed: list[tuple[int, int]] = []
+    seen: set[int] = set()
+    for entry in batch_thresholds:
+        if not isinstance(entry, list | tuple) or len(entry) != 2:
+            raise ValueError(
+                "Each dynamic_spec_batch_thresholds entry must be a "
+                "(batch_size_threshold, max_k) pair."
+            )
+        raw_bs, raw_k = entry
+        if isinstance(raw_bs, bool) or isinstance(raw_k, bool):
+            raise ValueError("dynamic_spec_batch_thresholds entries must be ints.")
+        bs, cap_k = int(raw_bs), int(raw_k)
+        if bs < 1 or cap_k < 1 or bs in seen:
+            raise ValueError(
+                f"Invalid or duplicate batch threshold ({bs}, {cap_k}); "
+                "require unique batch_size >= 1 and max_k >= 1."
+            )
+        seen.add(bs)
+        parsed.append((bs, cap_k))
+
+    parsed.sort(key=lambda pair: pair[0])
+    normalized: list[tuple[int, int]] = []
+    running_cap = max_k
+    for bs, cap_k in parsed:
+        bounded = max(min_k, cap_k)
+        if running_cap is not None:
+            bounded = min(running_cap, bounded)
+        running_cap = bounded
+        normalized.append((bs, bounded))
+    return tuple(normalized)
+
+
+def build_default_batch_thresholds(
+    min_k: int, max_k: int
+) -> tuple[tuple[int, int], ...]:
+    """Construct default concurrency caps stepping down from `max_k` to `min_k`."""
+    if max_k <= min_k:
+        return ()
+    span = max_k - min_k
+    k_32 = max(min_k, max_k - max(1, round(span * 0.25)))
+    k_64 = max(min_k, min(k_32, max_k - max(1, round(span * 0.6))))
+    return ((32, k_32), (64, k_64), (128, min_k))
 
 
 def validate_and_normalize_dynamic_sd_schedule(
@@ -146,3 +225,55 @@ def build_dynamic_sd_schedule_lookup(
         )
 
     return dense_schedule
+
+
+def get_dynamic_sd_cudagraph_query_lens(
+    speculative_config: "SpeculativeConfig",
+    *,
+    max_batch_size: int,
+    max_k: int,
+    num_new_sampled_tokens: int = 1,
+) -> dict[int, int]:
+    """Return `{decode_query_len: max_reqs}` for dynamic speculative decoding."""
+    if getattr(speculative_config, "dynamic_speculative_tokens", False) is True:
+        from vllm.v1.spec_decode.dynamic.controller import (
+            DynamicSpeculationController,
+        )
+
+        controller = DynamicSpeculationController.from_speculative_config(
+            speculative_config,
+            max_batch_size=max_batch_size,
+            max_k=max_k,
+        )
+        return controller.cudagraph_query_lens(
+            max_batch_size=max_batch_size,
+            num_new_sampled_tokens=num_new_sampled_tokens,
+        )
+
+    dense_schedule = build_dynamic_sd_schedule_lookup(
+        speculative_config.num_speculative_tokens_per_batch_size,
+        vllm_max_batch_size=max_batch_size,
+        vllm_num_speculative_tokens=max_k,
+    )
+    # By ascending batch size, so each query length keeps its widest batch.
+    return {
+        k + num_new_sampled_tokens: batch_size
+        for batch_size, k in enumerate(dense_schedule)
+        if batch_size > 0
+    }
+
+
+def get_dynamic_sd_candidate_depths(
+    speculative_config: "SpeculativeConfig",
+    *,
+    max_batch_size: int,
+    max_k: int,
+) -> list[int]:
+    """Return sorted distinct positive K values reachable under dynamic SD."""
+    query_lens = get_dynamic_sd_cudagraph_query_lens(
+        speculative_config,
+        max_batch_size=max_batch_size,
+        max_k=max_k,
+        num_new_sampled_tokens=0,
+    )
+    return sorted(k for k in query_lens if k > 0)

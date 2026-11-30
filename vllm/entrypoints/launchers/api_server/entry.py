@@ -7,28 +7,51 @@ import os
 import signal
 import socket
 import tempfile
+import time
 from argparse import Namespace
-from collections.abc import AsyncGenerator, MutableSequence
+from collections.abc import AsyncGenerator, Callable, MutableSequence
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from typing import Any
+
+from fastapi import FastAPI
 
 import vllm.envs as envs
 from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.common.cli_args import init_parser_plugin
 from vllm.logger import configure_logging_from_args, init_logger
+from vllm.renderers import BaseRenderer
+from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.usage.usage_lib import UsageContext
 from vllm.utils.system_utils import decorate_logs
 
-from ..app import build_app
+from ..app import build_base_app, complete_app
 from ..launcher import serve_http, setup_server
 from ..utils.server_utils import get_uvicorn_log_config
-from .app_state import init_app_state
+from .app_state import init_app_state, prepare_online_renderer
 
 prometheus_multiproc_dir: tempfile.TemporaryDirectory
 
 # Cannot use __name__ (https://github.com/vllm-project/vllm/pull/4765)
 logger = init_logger("vllm.entrypoints.launchers.api_server.entry")
+
+
+@dataclass
+class PreparedApiApp:
+    app: FastAPI
+    renderer: OnlineRenderer
+
+
+def prepare_api_app(args: Namespace, renderer: BaseRenderer) -> PreparedApiApp:
+    start = time.perf_counter()
+    prepared = PreparedApiApp(
+        build_base_app(args), prepare_online_renderer(args, renderer)
+    )
+    logger.info(
+        "Prepared API routes and chat template in %.2f s", time.perf_counter() - start
+    )
+    return prepared
 
 
 @asynccontextmanager
@@ -37,6 +60,7 @@ async def build_async_engine_client(
     *,
     usage_context: UsageContext = UsageContext.OPENAI_API_SERVER,
     client_config: dict[str, Any] | None = None,
+    on_frontend_ready: Callable[[BaseRenderer], None] | None = None,
 ) -> AsyncGenerator[EngineClient]:
     if os.getenv("VLLM_WORKER_MULTIPROC_METHOD") == "forkserver":
         # The executor is expected to be mp.
@@ -61,6 +85,7 @@ async def build_async_engine_client(
         engine_args,
         usage_context=usage_context,
         client_config=client_config,
+        on_frontend_ready=on_frontend_ready,
     ) as engine:
         yield engine
 
@@ -71,6 +96,7 @@ async def build_async_engine_client_from_engine_args(
     *,
     usage_context: UsageContext = UsageContext.OPENAI_API_SERVER,
     client_config: dict[str, Any] | None = None,
+    on_frontend_ready: Callable[[BaseRenderer], None] | None = None,
 ) -> AsyncGenerator[EngineClient]:
     """Create EngineClient, either:
         - in-process using the AsyncLLMEngine Directly
@@ -100,6 +126,7 @@ async def build_async_engine_client_from_engine_args(
             client_addresses=client_config,
             client_count=client_count,
             client_index=client_index,
+            on_frontend_ready=on_frontend_ready,
         )
 
         # Don't keep the dummy data in memory
@@ -118,6 +145,8 @@ async def build_and_serve(
     sock: socket.socket,
     args: Namespace,
     peer_loads: tuple[MutableSequence[int], int] | None = None,
+    *,
+    prepared: PreparedApiApp,
     **uvicorn_kwargs,
 ) -> asyncio.Task:
     """Build FastAPI app, initialize state, and start serving.
@@ -133,8 +162,14 @@ async def build_and_serve(
     model_config = engine_client.model_config
 
     logger.info("Supported tasks: %s", supported_tasks)
-    app = build_app(args, supported_tasks, model_config)
-    await init_app_state(engine_client, app.state, args, supported_tasks)
+    app = complete_app(prepared.app, args, supported_tasks, model_config)
+    await init_app_state(
+        engine_client,
+        app.state,
+        args,
+        supported_tasks,
+        online_renderer=prepared.renderer,
+    )
 
     logger.info("Starting vLLM server on %s", listen_address)
 
@@ -187,12 +222,26 @@ async def run_server_worker(
         loads = client_config.pop("api_server_loads")
         peer_loads = (loads, client_config["client_index"])
 
+    prepared: PreparedApiApp | None = None
+
+    def prepare_frontend(renderer: BaseRenderer) -> None:
+        nonlocal prepared
+        prepared = prepare_api_app(args, renderer)
+
     async with build_async_engine_client(
         args,
         client_config=client_config,
+        on_frontend_ready=prepare_frontend,
     ) as engine_client:
+        assert prepared is not None
         shutdown_task = await build_and_serve(
-            engine_client, listen_address, sock, args, peer_loads, **uvicorn_kwargs
+            engine_client,
+            listen_address,
+            sock,
+            args,
+            peer_loads,
+            prepared=prepared,
+            **uvicorn_kwargs,
         )
     # NB: Await server shutdown only after the backend context is exited
     try:

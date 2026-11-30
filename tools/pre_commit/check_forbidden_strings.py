@@ -64,6 +64,7 @@ CHECK_STRINGS = {
             "vllm/transformers_utils/config.py",
             "vllm/model_executor/models/registry.py",
             "vllm/compilation/caching.py",
+            "vllm/utils/cute_dsl_aot_cache.py",
             "vllm/env_override.py",
             "vllm/compilation/piecewise_backend.py",
             "vllm/distributed/utils.py",
@@ -72,6 +73,8 @@ CHECK_STRINGS = {
             "vllm/distributed/device_communicators/shm_broadcast.py",
             "vllm/distributed/device_communicators/shm_object_storage.py",
             "vllm/distributed/device_communicators/shm_tensor_arena.py",
+            # Only this user can reach the early-load sockets (a 0700 directory).
+            "vllm/v1/executor/early_kv_recv.py",
             "vllm/distributed/weight_transfer/ipc_engine.py",
             "vllm/distributed/weight_transfer/clients.py",
             "examples/rl/rlhf_http_ipc_no_vllm.py",

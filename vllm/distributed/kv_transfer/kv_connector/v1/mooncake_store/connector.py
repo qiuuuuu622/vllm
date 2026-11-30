@@ -28,6 +28,7 @@ from vllm.distributed.kv_events import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
+    KVConnectorHandshakeMetadata,
     KVConnectorMetadata,
     KVConnectorRole,
     KVConnectorTransferResults,
@@ -234,12 +235,15 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         Closes the worker's MooncakeDistributedStore handle. A TransferEngine
         the store created is released with that handle. An engine borrowed from
         MooncakeConnector stays owned by that connector. Invoked from the
-        engine's explicit shutdown path and as a backstop from `__del__`;
-        a no-op on the scheduler role, which holds no store handle.
+        engine's explicit shutdown path and as a backstop from `__del__`.
+        On the scheduler role, closes the lookup client's socket and thread.
         """
         worker = getattr(self, "connector_worker", None)
         if worker is not None:
             worker.close()
+        scheduler = getattr(self, "connector_scheduler", None)
+        if scheduler is not None:
+            scheduler.client.close()
 
     def __del__(self):
         self.shutdown()
@@ -261,6 +265,68 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         return self.connector_scheduler.get_num_new_matched_tokens(
             request, num_computed_tokens
         )
+
+    def get_last_lookup_hit_tokens(self, req_id: str) -> int:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.get_last_lookup_hit_tokens(req_id)
+
+    def require_handoff_store_verification(self) -> None:
+        """Look up P/D legs in the Store even when HBM covers their prefix."""
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.verify_handoff_store_prefix = True
+
+    def get_handshake_metadata(self) -> KVConnectorHandshakeMetadata | None:
+        if self.connector_worker is None:
+            return None
+        return self.connector_worker.get_handshake_metadata()
+
+    def set_xfer_handshake_metadata(
+        self, metadata: dict[int, KVConnectorHandshakeMetadata]
+    ) -> None:
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.set_xfer_handshake_metadata(metadata)
+
+    def set_xfer_handshake_metadata_pp_aware(
+        self, metadata: dict[tuple[int, int], KVConnectorHandshakeMetadata]
+    ) -> None:
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.set_xfer_handshake_metadata_pp_aware(metadata)
+
+    def get_direct_read_descriptor(self) -> dict[str, Any] | None:
+        if self.connector_scheduler is None:
+            return None
+        return self.connector_scheduler.get_direct_read_descriptor()
+
+    def cancel_direct_load(self, req_id: str) -> None:
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.cancel_direct_load(req_id)
+
+    def prepare_direct_load(
+        self,
+        request: Request,
+        vllm_cached_tokens: int,
+        target_tokens: int,
+        group_ids: tuple[int, ...] | None = None,
+        remote_descriptor: dict[str, Any] | None = None,
+        remote_tp_size: int | None = None,
+        remote_pp_size: int | None = None,
+        memory_only: bool = False,
+    ) -> tuple[int, bool]:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.prepare_direct_load(
+            request,
+            vllm_cached_tokens=vllm_cached_tokens,
+            target_tokens=target_tokens,
+            group_ids=group_ids,
+            remote_descriptor=remote_descriptor,
+            remote_tp_size=remote_tp_size,
+            remote_pp_size=remote_pp_size,
+            memory_only=memory_only,
+        )
+
+    def is_lookup_pending(self, request: Request) -> bool:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.is_lookup_pending(request)
 
     def update_state_after_alloc(
         self,
@@ -287,6 +353,22 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> KVConnectorMetadata:
         assert self.connector_scheduler is not None
         return self.connector_scheduler.build_connector_meta(scheduler_output)
+
+    def build_early_load_meta(
+        self, metadata: KVConnectorMetadata
+    ) -> KVConnectorMetadata | None:
+        assert isinstance(metadata, MooncakeStoreConnectorMetadata)
+        loads = [
+            r
+            for r in metadata.requests
+            if r.load_spec is not None and r.load_spec.can_load
+        ]
+        if not loads:
+            return None
+        early = MooncakeStoreConnectorMetadata(set(), set())
+        early.requests = loads
+        metadata.loads_started_early = True
+        return early
 
     def build_connector_worker_meta(self) -> KVConnectorWorkerMetadata | None:
         assert self.connector_worker is not None
@@ -395,6 +477,11 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         assert isinstance(metadata, MooncakeStoreConnectorMetadata)
         self.connector_worker.start_load_kv(metadata)
 
+    def start_early_load_kv(self, metadata: KVConnectorMetadata) -> None:
+        assert self.connector_worker is not None
+        assert isinstance(metadata, MooncakeStoreConnectorMetadata)
+        self.connector_worker.start_early_load_kv(metadata)
+
     def wait_for_layer_load(self, layer_name: str) -> None:
         # No layerwise support - no-op
         return
@@ -430,6 +517,14 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         metadata = self._get_connector_metadata()
         assert isinstance(metadata, MooncakeStoreConnectorMetadata)
         return self.connector_worker.get_transfer_results(finished_req_ids, metadata)
+
+    def has_pending_recving(self) -> bool:
+        assert self.connector_worker is not None
+        return self.connector_worker.has_pending_recving()
+
+    def poll_finished_recving(self) -> set[str]:
+        assert self.connector_worker is not None
+        return self.connector_worker.poll_finished_recving()
 
     def get_block_ids_with_load_errors(self) -> set[int]:
         assert self.connector_worker is not None

@@ -7,6 +7,7 @@ import pytest
 
 from vllm import LLM, SamplingParams
 from vllm.exceptions import VLLMValidationError
+from vllm.inputs import TokensPrompt
 
 MODEL_NAME = "distilbert/distilgpt2"
 
@@ -46,6 +47,33 @@ def test_rejects_torch_sdpa_for_decoder(vllm_runner):
         match="only supported for multi-modal encoder attention",
     ):
         vllm_runner(MODEL_NAME, attention_backend="TORCH_SDPA")
+
+
+def test_residual_sjf_serves_cached_turn_before_older_cold_prompt(
+    vllm_runner, monkeypatch
+):
+    # Enqueue both prompts before the engine takes its first step.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    with vllm_runner(
+        MODEL_NAME,
+        scheduling_policy="residual_sjf",
+        enable_prefix_caching=True,
+        block_size=32,
+        max_model_len=64,
+        max_num_seqs=1,
+        enforce_eager=True,
+        gpu_memory_utilization=0.10,
+        disable_log_stats=False,
+    ) as runner:
+        params = SamplingParams(max_tokens=1, temperature=0)
+        turn = TokensPrompt(prompt_token_ids=[42] * 33)
+        runner.llm.generate(turn, params)
+        cold, warm = runner.llm.generate(
+            [TokensPrompt(prompt_token_ids=[7] * 16), turn], params
+        )
+        assert warm.num_cached_tokens == 32
+        assert warm.metrics is not None and cold.metrics is not None
+        assert warm.metrics.first_token_ts < cold.metrics.first_token_ts
 
 
 @pytest.mark.skip_global_cleanup

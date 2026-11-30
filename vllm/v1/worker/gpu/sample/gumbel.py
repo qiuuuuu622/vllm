@@ -235,6 +235,7 @@ def gumbel_block_argmax(
     APPLY_TEMPERATURE: tl.constexpr,
     USE_FP64: tl.constexpr,
     PER_TOKEN_COL: tl.constexpr = False,
+    vocab_start=0,
 ):
     req_state_idx = tl.load(expanded_idx_mapping_ptr + token_idx).to(tl.int64)
     is_valid_req = req_state_idx >= 0
@@ -275,7 +276,7 @@ def gumbel_block_argmax(
         seed = spec_step_seed(seed, col)
     return gumbel_noised_argmax(
         logits,
-        block,
+        block + vocab_start,
         mask,
         seed,
         pos,
@@ -310,6 +311,7 @@ def _gumbel_sample_kernel(
     pos_ptr,
     temp_ptr,
     vocab_size,
+    vocab_start,
     BLOCK_SIZE: tl.constexpr,
     IS_DRAFTING: tl.constexpr,
     APPLY_TEMPERATURE: tl.constexpr,
@@ -353,8 +355,9 @@ def _gumbel_sample_kernel(
         APPLY_TEMPERATURE=APPLY_TEMPERATURE,
         USE_FP64=USE_FP64,
         PER_TOKEN_COL=PER_TOKEN_COL,
+        vocab_start=vocab_start,
     )
-    token_id = block_idx * BLOCK_SIZE + idx
+    token_id = vocab_start + block_idx * BLOCK_SIZE + idx
     tl.store(local_argmax_ptr + token_idx * local_argmax_stride + block_idx, token_id)
     tl.store(local_max_ptr + token_idx * local_max_stride + block_idx, value)
 
@@ -404,6 +407,7 @@ def gumbel_sample(
     logits_cache_source: torch.Tensor | None = None,
     logits_cache_row_mapping: torch.Tensor | None = None,  # [max_num_reqs]
     bias: torch.Tensor | None = None,  # [num_tokens, vocab_size]
+    vocab_start: int = 0,
 ) -> torch.Tensor:
     # Enforce contiguity on non-strided input tensors
     expanded_idx_mapping = expanded_idx_mapping.contiguous()
@@ -469,6 +473,7 @@ def gumbel_sample(
         pos,
         temperature,
         vocab_size,
+        vocab_start,
         BLOCK_SIZE=BLOCK_SIZE,
         IS_DRAFTING=is_drafting,
         APPLY_TEMPERATURE=apply_temperature,

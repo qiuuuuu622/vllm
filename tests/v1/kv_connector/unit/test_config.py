@@ -139,13 +139,15 @@ def _build_config(
 @pytest.mark.parametrize(
     "kv_connector", ["NixlConnector", "MooncakeConnectorV1", "SomeOOTConnector"]
 )
-def test_kv_connector_rejects_expandable_segments(monkeypatch, kv_connector):
+@pytest.mark.parametrize("env", ["PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF"])
+def test_kv_connector_rejects_expandable_segments(monkeypatch, kv_connector, env):
     """KV connectors that pin KV cache memory (e.g. via ibv_reg_mr) are
     invalidated when expandable_segments lets the CUDA VMM allocator remap
     the underlying physical pages. We can't enumerate every connector that
     does this (especially OOT ones), so reject the combination whenever any
-    connector is configured."""
-    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    connector is configured, under either variable torch reads."""
+    monkeypatch.delenv("PYTORCH_ALLOC_CONF", raising=False)
+    monkeypatch.setenv(env, "max_split_size_mb:512,expandable_segments:True")
     with pytest.raises(ValueError, match="expandable_segments"):
         _build_config(kv_connector=kv_connector)
 

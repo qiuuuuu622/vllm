@@ -37,6 +37,31 @@ def test_nixl_side_channel_host_is_not_compile_factor(
     assert "VLLM_NIXL_SIDE_CHANNEL_HOST" not in envs.compile_factors()
 
 
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("MOONCAKE_REQUESTER_LOCAL_HOSTNAME", "10.200.3.129"),
+        ("MOONCAKE_PREFERRED_SEGMENT", "10.200.3.129:19854"),
+        ("VLLM_MOONCAKE_CONNECTOR_TIMEOUT", "90"),
+        ("VLLM_NIXL_SIDE_CHANNEL_PORT", "5558"),
+        ("VLLM_P2P_SIDE_CHANNEL_PORT", "5799"),
+        ("VLLM_ENGINE_READY_TIMEOUT_S", "3600"),
+    ],
+)
+def test_kv_transfer_runtime_env_is_not_compile_factor(
+    monkeypatch: pytest.MonkeyPatch, name: str, value: str
+):
+    # Moving a KV transfer endpoint must keep compile caches and weight
+    # snapshots, which both key on these factors.
+    monkeypatch.delenv(name, raising=False)
+    before = envs.compile_factors()
+    monkeypatch.setenv(name, value)
+
+    after = envs.compile_factors()
+    assert name not in after
+    assert after == before
+
+
 def test_api_key_is_not_compile_factor(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("VLLM_API_KEY", "sk-super-secret")
 

@@ -2,6 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+from contextlib import ExitStack, contextmanager
+from typing import TYPE_CHECKING
+
 import torch
 from torch.distributed import ProcessGroup
 
@@ -24,6 +27,9 @@ from vllm.platforms import current_platform
 from ..utils import StatelessProcessGroup
 from .aiter_custom_all_reduce import AiterCustomAllreduce
 from .base_device_communicator import DeviceCommunicatorBase
+
+if TYPE_CHECKING:
+    from .pcie_dma_ring import PcieDmaRing
 
 logger = init_logger(__name__)
 
@@ -54,13 +60,21 @@ class CudaCommunicator(DeviceCommunicatorBase):
             use_all2all=use_all2all,
         )
         # Match the group name exactly so ETP does not enable TP-only backends.
-        if unique_name.split(":")[0] != "tp":
+        group_kind = unique_name.split(":")[0]
+        if group_kind != "tp":
             # custom allreduce or torch symm mem can be used only by tp
             use_custom_allreduce = False
             use_torch_symm_mem = False
             use_flashinfer_allreduce = False
             use_flashinfer_pcie_ipc_allreduce = False
             use_aiter_allreduce = False
+            int8_allreduce_min_mb = 0
+            # DCP splits TP's ranks, so its gathers and scatters share the ring.
+            dma_ag_rs_min_mb = (
+                envs.VLLM_AG_RS_PCIE_DMA_MIN_MB
+                if group_kind == "dcp" and not envs.VLLM_BATCH_INVARIANT
+                else 0
+            )
         else:
             from vllm.distributed.parallel_state import _ENABLE_CUSTOM_ALL_REDUCE
 
@@ -73,6 +87,12 @@ class CudaCommunicator(DeviceCommunicatorBase):
             use_flashinfer_pcie_ipc_allreduce = (
                 envs.VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC
                 and not envs.VLLM_BATCH_INVARIANT
+            )
+            int8_allreduce_min_mb = (
+                0 if envs.VLLM_BATCH_INVARIANT else envs.VLLM_ALLREDUCE_INT8_MIN_MB
+            )
+            dma_ag_rs_min_mb = (
+                0 if envs.VLLM_BATCH_INVARIANT else envs.VLLM_AG_RS_PCIE_DMA_MIN_MB
             )
             # Neither AITER nor QuickReduce all-reduce has a fixed reduction order.
             use_aiter_allreduce = (
@@ -95,6 +115,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             FlashInferAllReduce,
         )
         from vllm.distributed.device_communicators.flashinfer_pcie_ipc_all_reduce import (  # noqa: E501
+            FlashInferPcieIpcAllGather,
             FlashInferPcieIpcAllReduce,
         )
         from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
@@ -117,6 +138,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
         self.symm_mem_comm: SymmMemCommunicator | None = None
         self.fi_ar_comm: FlashInferAllReduce | None = None
         self.fi_pcie_ipc_ar_comm: FlashInferPcieIpcAllReduce | None = None
+        self.fi_pcie_ipc_ag_comm: FlashInferPcieIpcAllGather | None = None
+        self._owns_fi_pcie_ipc_comms: bool = False
+        self.pcie_dma_ring: PcieDmaRing | None = None
+        self._owns_pcie_dma_ring: bool = False
         self.aiter_ar_comm: AiterCustomAllreduce | None = None
         self.use_aiter_ag_rs: bool = False
         self.use_aiter_tp_all_gather: bool = False
@@ -146,7 +171,61 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 group=self.device_group,
                 tune_group=self.cpu_group,
                 device=self.device,
+                all_gather_reduce_scatter=envs.VLLM_TP_AG_RS_USE_FLASHINFER_PCIE_IPC,
             )
+            self.fi_pcie_ipc_ag_comm = FlashInferPcieIpcAllGather(
+                group=self.device_group,
+                tune_group=self.cpu_group,
+                device=self.device,
+            )
+            self._owns_fi_pcie_ipc_comms = True
+        elif group_kind == "dcp":
+            self._maybe_share_tp_pcie_ipc()
+
+        if (
+            (int8_allreduce_min_mb > 0 or dma_ag_rs_min_mb > 0)
+            and current_platform.is_cuda()
+            and self.world_size > 1
+            and self.device_group is not None
+        ):
+            shared_dma_ring = (
+                group_kind == "dcp"
+                and int8_allreduce_min_mb == 0
+                and dma_ag_rs_min_mb > 0
+                and self._maybe_share_tp_pcie_dma_ring(dma_ag_rs_min_mb << 20)
+            )
+            if not shared_dma_ring:
+                from vllm.distributed.device_communicators import pcie_dma_ring
+
+                replay_numels: tuple[int, ...] = ()
+                shard_numels: tuple[int, ...] = ()
+                if config is not None and config.model_config is not None:
+                    hidden = config.model_config.get_hidden_size()
+                    tokens = config.scheduler_config.max_num_batched_tokens
+                    replay_numels = tuple(
+                        hidden * (1 << i) for i in range(tokens.bit_length())
+                    ) + (hidden * tokens,)
+                    # Hidden-state shards of up to every batch token, 64 rows apart.
+                    shard_rows = -(-tokens // self.world_size)
+                    shard_numels = tuple(
+                        hidden * rows for rows in range(64, shard_rows + 64, 64)
+                    )
+                dma_rs_codec = (
+                    ""
+                    if envs.VLLM_BATCH_INVARIANT or dma_ag_rs_min_mb <= 0
+                    else envs.VLLM_RS_PCIE_DMA_CODEC
+                )
+                self.pcie_dma_ring = pcie_dma_ring.PcieDmaRing(
+                    group=self.device_group,
+                    device=self.device,
+                    all_reduce_min_bytes=int8_allreduce_min_mb << 20,
+                    sharded_min_bytes=dma_ag_rs_min_mb << 20,
+                    max_bytes=256 << 20,
+                    replay_numels=replay_numels,
+                    shard_numels=shard_numels,
+                    rs_codec=dma_rs_codec,
+                )
+                self._owns_pcie_dma_ring = True
 
         if self.use_aiter_allreduce and self.world_size > 1:
             self.aiter_ar_comm = AiterCustomAllreduce(
@@ -296,6 +375,18 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 from .all2all import FlashInferNVLinkOneSidedManager
 
                 self.all2all_manager = FlashInferNVLinkOneSidedManager(self.cpu_group)
+            elif self.all2all_backend == "flashinfer_ep_low_latency":
+                from .all2all import FlashInferEPLLAll2AllManager
+
+                self.all2all_manager = FlashInferEPLLAll2AllManager(
+                    self.cpu_group, tcp_store_group
+                )
+            elif self.all2all_backend == "flashinfer_rdma":
+                from .all2all import FlashInferRdmaAll2AllManager
+
+                self.all2all_manager = FlashInferRdmaAll2AllManager(
+                    self.cpu_group, tcp_store_group
+                )
             elif self.all2all_backend == "passthrough":
                 from .all2all import PassThroughAll2AllManager
 
@@ -316,6 +407,124 @@ class CudaCommunicator(DeviceCommunicatorBase):
         config = get_current_vllm_config_or_none()
         return config is not None and bool(config.parallel_config.mori_ep_v2)
 
+    def _maybe_share_tp_pcie_ipc(self) -> None:
+        """Share TP's FlashInfer PCIe IPC workspaces when DCP spans the exact
+        same ordered ranks on the same device."""
+        if self.world_size <= 1 or self.device_group is None:
+            return
+        from vllm.distributed import parallel_state
+
+        tp_group = parallel_state._TP
+        if tp_group is None or tp_group.device_communicator is None:
+            return
+        tp_comm = tp_group.device_communicator
+        if not isinstance(tp_comm, CudaCommunicator):
+            return
+        if tp_comm.fi_pcie_ipc_ar_comm is None and tp_comm.fi_pcie_ipc_ag_comm is None:
+            return
+        if (
+            list(self.ranks) != list(tp_comm.ranks)
+            or self.rank_in_group != tp_comm.rank_in_group
+            or self.device != tp_comm.device
+        ):
+            return
+        self.fi_pcie_ipc_ar_comm = tp_comm.fi_pcie_ipc_ar_comm
+        self.fi_pcie_ipc_ag_comm = tp_comm.fi_pcie_ipc_ag_comm
+        self._owns_fi_pcie_ipc_comms = False
+        logger.info_once(
+            "Group '%s' shares FlashInfer PCIe IPC workspaces with '%s' (ranks=%s).",
+            self.unique_name or "<unnamed>",
+            tp_comm.unique_name or "tp",
+            tuple(self.ranks),
+            scope="global",
+        )
+
+    def _maybe_share_tp_pcie_dma_ring(self, sharded_min_bytes: int) -> bool:
+        """Share TP's PCIe DMA ring when DCP spans the exact same ordered ranks
+        on the same device with the same sharded threshold."""
+        if self.world_size <= 1 or self.device_group is None:
+            return False
+        from vllm.distributed import parallel_state
+
+        tp_group = parallel_state._TP
+        if tp_group is None or tp_group.device_communicator is None:
+            return False
+        tp_comm = tp_group.device_communicator
+        if not isinstance(tp_comm, CudaCommunicator):
+            return False
+        dma_ring = tp_comm.pcie_dma_ring
+        if (
+            dma_ring is None
+            or dma_ring.disabled
+            or dma_ring.sharded_min_bytes != sharded_min_bytes
+        ):
+            return False
+        if (
+            list(self.ranks) != list(tp_comm.ranks)
+            or self.rank_in_group != tp_comm.rank_in_group
+            or self.device != tp_comm.device
+        ):
+            return False
+        self.pcie_dma_ring = dma_ring
+        self._owns_pcie_dma_ring = False
+        logger.info_once(
+            "Group '%s' shares PCIe DMA ring with '%s' (ranks=%s).",
+            self.unique_name or "<unnamed>",
+            tp_comm.unique_name or "tp",
+            tuple(self.ranks),
+            scope="global",
+        )
+        return True
+
+    def _fi_pcie_ipc_all_gather(
+        self, shard: torch.Tensor, out: torch.Tensor | None = None
+    ) -> torch.Tensor | None:
+        """Rank-major 2D all-gather on FlashInfer PCIe IPC when eligible."""
+        sp_comm = getattr(self, "fi_pcie_ipc_ar_comm", None)
+        if sp_comm is not None:
+            if out is None:
+                if sp_comm.should_use_all_gather(shard):
+                    return sp_comm.all_gather(shard)
+            elif sp_comm.should_use_all_gather(shard, out):
+                return sp_comm.all_gather(shard, out)
+        ag_comm = getattr(self, "fi_pcie_ipc_ag_comm", None)
+        if ag_comm is not None:
+            if out is None:
+                if ag_comm.should_use(shard):
+                    return ag_comm.all_gather(shard)
+            elif ag_comm.should_use(shard, out):
+                return ag_comm.all_gather(shard, out)
+        return None
+
+    def _fi_pcie_ipc_reduce_scatter(
+        self, input_tensor: torch.Tensor
+    ) -> torch.Tensor | None:
+        """Dim-0 reduce-scatter on FlashInfer PCIe IPC when eligible."""
+        rs_comm = getattr(self, "fi_pcie_ipc_ar_comm", None)
+        if (
+            rs_comm is None
+            or envs.VLLM_BATCH_INVARIANT
+            or current_platform.is_rocm()
+            or input_tensor.numel() == 0
+        ):
+            return None
+        if input_tensor.dim() == 2:
+            rs_input = input_tensor
+        elif input_tensor.dim() > 2:
+            # input_tensor has shape (world_size * chunk_size, R0, R1, ...).
+            # Viewing as (world_size * R0, chunk_size * prod(R1..)) preserves
+            # each rank's contiguous block while keeping the width independent
+            # of R0 (e.g. local_heads * head_dim for MLA head reduce-scatter).
+            rs_input = input_tensor.view(self.world_size * input_tensor.shape[1], -1)
+        else:
+            return None
+        if not rs_comm.should_use_reduce_scatter(rs_input):
+            return None
+        chunk_size = input_tensor.shape[0] // self.world_size
+        return rs_comm.reduce_scatter(rs_input).view(
+            (chunk_size,) + input_tensor.shape[1:]
+        )
+
     def _log_all_reduce_backend_selection(self) -> None:
         """Log the all-reduce backends that are active for this group.
 
@@ -334,6 +543,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             "AITER_CUSTOM",
             "CUSTOM",
             "SYMM_MEM",
+            "INT8_RING",
             "PYNCCL",
         ]
         enabled_ar_backends: list[str] = []
@@ -380,6 +590,14 @@ class CudaCommunicator(DeviceCommunicatorBase):
             enabled_ar_backends.append("CUSTOM")
         if self.symm_mem_comm is not None and not self.symm_mem_comm.disabled:
             enabled_ar_backends.append("SYMM_MEM")
+        dma_ring = self.pcie_dma_ring
+        if (
+            getattr(self, "_owns_pcie_dma_ring", True)
+            and dma_ring is not None
+            and not dma_ring.disabled
+            and dma_ring.all_reduce_min_bytes
+        ):
+            enabled_ar_backends.append("INT8_RING")
         if self.pynccl_comm is not None and not self.pynccl_comm.disabled:
             enabled_ar_backends.append("PYNCCL")
 
@@ -466,6 +684,22 @@ class CudaCommunicator(DeviceCommunicatorBase):
             out = symm_mem_comm.all_reduce(input_)
             assert out is not None
             return out
+        dma_ring = self.pcie_dma_ring
+        if (
+            getattr(self, "_owns_pcie_dma_ring", True)
+            and dma_ring is not None
+            and dma_ring.should_use(input_)
+        ):
+            from vllm.v1.worker.ubatching import dbo_enabled
+
+            return dma_ring.all_reduce(
+                input_,
+                use_eager_replay=(
+                    dbo_enabled() or dma_ring.should_use_eager_replay(input_)
+                ),
+            )
+        if (reduced := self._dma_sharded_all_reduce(input_)) is not None:
+            return reduced
         pynccl_comm = self.pynccl_comm
         if pynccl_comm is None or pynccl_comm.disabled:
             out = input_.clone()
@@ -483,16 +717,34 @@ class CudaCommunicator(DeviceCommunicatorBase):
         return out
 
     def custom_all_gather(self, input_: torch.Tensor) -> torch.Tensor | None:
+        input_ = input_.contiguous()
         ca_comm = self.ca_comm
-        if ca_comm is None:
-            return None
-        return ca_comm.custom_all_gather(input_.contiguous())
+        output = None if ca_comm is None else ca_comm.custom_all_gather(input_)
+        if output is None and input_.numel() > 0:
+            shard = input_.view(input_.shape[0], -1) if input_.dim() >= 2 else input_
+            gathered = self._fi_pcie_ipc_all_gather(shard)
+            if gathered is not None:
+                output = (
+                    gathered
+                    if input_.dim() == 2
+                    else gathered.view(
+                        (input_.shape[0] * self.world_size,) + input_.shape[1:]
+                    )
+                )
+        return output
 
     def custom_reduce_scatter(self, input_: torch.Tensor) -> torch.Tensor | None:
+        input_ = input_.contiguous()
         ca_comm = self.ca_comm
-        if ca_comm is None:
-            return None
-        return ca_comm.custom_reduce_scatter(input_.contiguous())
+        output = None if ca_comm is None else ca_comm.custom_reduce_scatter(input_)
+        pcie_comm = self.fi_pcie_ipc_ar_comm
+        if (
+            output is None
+            and pcie_comm is not None
+            and pcie_comm.should_use_reduce_scatter(input_)
+        ):
+            output = pcie_comm.reduce_scatter(input_)
+        return output
 
     def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
         # Route uniform dim-0 all-gathers through NVLS symmetric memory when
@@ -501,6 +753,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
         # gather-before-GEMM uses dim=0 with tp-aligned (uniform) shards.
         if dim < 0:
             dim += input_.dim()
+        if dim == 0 and (gathered := self._dma_all_gather(input_)) is not None:
+            return gathered
         if dim == 0 and should_nccl_symm_mem_ag_rs():
             return self._all_gather_symm_mem(input_.contiguous())
 
@@ -519,15 +773,20 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 return out
             return super().all_gather(input_, dim)
 
+        input_ = input_.contiguous()
         input_size = input_.size()
         output_size = (input_size[0] * self.world_size,) + input_size[1:]
-        output_tensor = torch.empty(
-            output_size, dtype=input_.dtype, device=input_.device
-        )
-        pynccl_comm.all_gather(output_tensor, input_.contiguous())
+        shard = input_.view(input_size[0], -1) if input_.numel() else input_
+        output_tensor = self._fi_pcie_ipc_all_gather(shard)
+        if output_tensor is None:
+            output_tensor = torch.empty(
+                output_size, dtype=input_.dtype, device=input_.device
+            )
+            pynccl_comm.all_gather(output_tensor, input_)
         if dim == 0:
-            # NCCL writes rank shards in the order needed for a dim-0 gather.
-            return output_tensor
+            # Rank-major all-gather already writes shards in dim-0 order;
+            # reshape restores non-2D trailing dims from the PCIe IPC path.
+            return output_tensor.reshape(output_size)
         output_tensor = output_tensor.reshape((self.world_size,) + input_size)
         output_tensor = output_tensor.movedim(0, dim)
         return output_tensor.reshape(
@@ -562,19 +821,131 @@ class CudaCommunicator(DeviceCommunicatorBase):
             + input_size[dim + 1 :]
         )
 
+    def _dma_sharded_all_reduce(self, input_: torch.Tensor) -> torch.Tensor | None:
+        """BF16 all-reduce as the PCIe DMA ring's reduce-scatter then all-gather
+        (the two phases of a ring all-reduce), in eager steps such as prefill;
+        None when the ring does not apply."""
+        dma_comm = self.pcie_dma_ring
+        if (
+            dma_comm is None
+            or torch.cuda.is_current_stream_capturing()
+            or not dma_comm.should_use_sharded(input_, input_.numel())
+        ):
+            return None
+        shard = dma_comm.reduce_scatter(input_.reshape(-1))
+        return dma_comm.all_gather(shard).view(input_.shape)
+
+    def _dma_all_gather(
+        self, input_: torch.Tensor, output: torch.Tensor | None = None
+    ) -> torch.Tensor | None:
+        """Dim-0 all-gather on the PCIe DMA ring, or None when it does not apply.
+        A gather only moves bytes, so any dtype rides the ring as BF16 words."""
+        dma_comm = self.pcie_dma_ring
+        if (
+            dma_comm is None
+            or not input_.is_contiguous()
+            or input_.dim() == 0
+            or input_.nbytes == 0
+            or input_.nbytes % 2
+            or (input_.storage_offset() * input_.element_size()) % 2
+        ):
+            return None
+        words = input_.reshape(-1).view(torch.uint8).view(torch.bfloat16)
+        if not dma_comm.should_use_sharded(words, words.numel() * self.world_size):
+            return None
+        out_shape = (input_.shape[0] * self.world_size, *input_.shape[1:])
+        if output is None:
+            output = input_.new_empty(out_shape)
+        elif (
+            not output.is_contiguous()
+            or output.shape != out_shape
+            or output.dtype != input_.dtype
+            or (output.storage_offset() * output.element_size()) % 2
+        ):
+            return None
+        dma_comm.all_gather(
+            words, out=output.reshape(-1).view(torch.uint8).view(torch.bfloat16)
+        )
+        return output
+
+    def all_gather_into(
+        self, output: torch.Tensor, input_: torch.Tensor
+    ) -> torch.Tensor:
+        if self._dma_all_gather(input_, output) is not None:
+            return output
+        if (
+            not current_platform.is_rocm()
+            and input_.is_contiguous()
+            and output.is_contiguous()
+            and input_.numel() > 0
+            and input_.dim() >= 2
+            and output.dtype == input_.dtype
+            and output.shape == (input_.shape[0] * self.world_size, *input_.shape[1:])
+            and self._fi_pcie_ipc_all_gather(
+                input_.view(input_.shape[0], -1),
+                output.view(output.shape[0], -1),
+            )
+            is not None
+        ):
+            return output
+        pynccl_comm = self.pynccl_comm
+        if pynccl_comm is None or pynccl_comm.disabled:
+            return super().all_gather_into(output, input_)
+        pynccl_comm.all_gather(output, input_)
+        return output
+
+    def all_to_all_single(
+        self,
+        input_: torch.Tensor,
+        output_split_sizes: list[int] | None = None,
+        input_split_sizes: list[int] | None = None,
+    ) -> torch.Tensor:
+        if self.world_size == 1:
+            return input_
+        pynccl_comm = self.pynccl_comm
+        if pynccl_comm is None or pynccl_comm.disabled:
+            return super().all_to_all_single(
+                input_,
+                output_split_sizes=output_split_sizes,
+                input_split_sizes=input_split_sizes,
+            )
+        input_ = input_.contiguous()
+        if input_split_sizes is None:
+            assert input_.shape[0] % self.world_size == 0
+            in_splits = [input_.shape[0] // self.world_size] * self.world_size
+        else:
+            in_splits = input_split_sizes
+        if output_split_sizes is None:
+            out_splits = in_splits
+            output = torch.empty_like(input_)
+        else:
+            out_splits = output_split_sizes
+            output = torch.empty(
+                (sum(out_splits), *tuple(input_.shape[1:])),
+                dtype=input_.dtype,
+                device=input_.device,
+            )
+        pynccl_comm.all_to_all_single(output, input_, out_splits, in_splits)
+        return output
+
     def reduce_scatter(self, input_: torch.Tensor, dim: int = -1):
         world_size = self.world_size
+        if dim < 0:
+            dim += input_.dim()
+        dma_comm = self.pcie_dma_ring
+        if dma_comm is not None and dma_comm.should_use_sharded(input_, input_.numel()):
+            # The ring scatters dim 0; other dims move there first, as for NCCL.
+            out = dma_comm.reduce_scatter(input_.movedim(0, dim).contiguous())
+            return out.movedim(0, dim).contiguous()
         pynccl_comm = self.pynccl_comm
         if pynccl_comm is None or pynccl_comm.disabled:
             # Fall back when pynccl is unavailable, e.g. an old NCCL version.
             return super().reduce_scatter(input_, dim)
-        if dim < 0:
-            # Convert negative dim to positive.
-            dim += input_.dim()
-
         # Note: This will produce an incorrect answer if we don't make
         # the input_tensor contiguous. Possible bug in reduce_scatter_tensor?
-        input_tensor = input_.movedim(0, dim).contiguous()
+        input_tensor = (
+            input_.contiguous() if dim == 0 else input_.movedim(0, dim).contiguous()
+        )
 
         assert input_tensor.shape[0] % world_size == 0
         chunk_size = input_tensor.shape[0] // world_size
@@ -592,6 +963,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
             output = reduce_scatter_batch_invariant(input_tensor, self.device_group)
         elif should_nccl_symm_mem_ag_rs():
             output = self._reduce_scatter_symm_mem(input_tensor)
+        elif (pcie_out := self._fi_pcie_ipc_reduce_scatter(input_tensor)) is not None:
+            output = pcie_out
         else:
             output = torch.empty(
                 output_shape, dtype=input_tensor.dtype, device=input_tensor.device
@@ -599,7 +972,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             pynccl_comm.reduce_scatter(output, input_tensor)
 
         # Reshape before returning
-        return output.movedim(0, dim).contiguous()
+        return output if dim == 0 else output.movedim(0, dim).contiguous()
 
     def reduce_scatterv(
         self, input_: torch.Tensor, dim: int = -1, sizes: list[int] | None = None
@@ -654,6 +1027,15 @@ class CudaCommunicator(DeviceCommunicatorBase):
             assert output.dtype == input_tensor.dtype
             assert output.device == input_tensor.device
             assert output.is_contiguous()
+
+        dma_ring = self.pcie_dma_ring
+        if (
+            sizes is None
+            and dim == 0
+            and dma_ring is not None
+            and dma_ring.should_use_sharded(input_tensor, input_tensor.numel())
+        ):
+            return dma_ring.reduce_scatter(input_tensor, out=output)
 
         if (
             envs.VLLM_BATCH_INVARIANT
@@ -874,7 +1256,30 @@ class CudaCommunicator(DeviceCommunicatorBase):
         else:
             raise ValueError("No PyNCCL communicator found")
 
+    @contextmanager
+    def flashinfer_pcie_ipc_capture(self):
+        """Move the PCIe IPC workspaces to and from the capture stream."""
+        if not getattr(self, "_owns_fi_pcie_ipc_comms", True):
+            yield
+            return
+        with ExitStack() as stack:
+            for comm in (self.fi_pcie_ipc_ar_comm, self.fi_pcie_ipc_ag_comm):
+                if comm is not None:
+                    stack.enter_context(comm.capture())
+            yield
+
     def destroy(self):
+        unique_name = getattr(self, "unique_name", "")
+        if unique_name:
+            from vllm.distributed.device_communicators.pcie_dma_pairwise import (
+                close_pcie_dma_pairwise_exchanges,
+            )
+
+            close_pcie_dma_pairwise_exchanges(unique_name)
+        if self.pcie_dma_ring is not None:
+            if getattr(self, "_owns_pcie_dma_ring", True):
+                self.pcie_dma_ring.destroy()
+            self.pcie_dma_ring = None
         if self.pynccl_comm is not None:
             self.pynccl_comm.destroy()
             self.pynccl_comm = None
@@ -886,9 +1291,15 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if self.fi_ar_comm is not None:
             self.fi_ar_comm.destroy()
             self.fi_ar_comm = None
+        owns_pcie_ipc = getattr(self, "_owns_fi_pcie_ipc_comms", True)
         if self.fi_pcie_ipc_ar_comm is not None:
-            self.fi_pcie_ipc_ar_comm.destroy()
+            if owns_pcie_ipc:
+                self.fi_pcie_ipc_ar_comm.destroy()
             self.fi_pcie_ipc_ar_comm = None
+        if self.fi_pcie_ipc_ag_comm is not None:
+            if owns_pcie_ipc:
+                self.fi_pcie_ipc_ag_comm.destroy()
+            self.fi_pcie_ipc_ag_comm = None
         if self.all2all_manager is not None:
             self.all2all_manager.destroy()
             self.all2all_manager = None  # type: ignore[assignment]
@@ -960,13 +1371,36 @@ class CudaCommunicator(DeviceCommunicatorBase):
     ):
         if dim != 0:
             raise NotImplementedError("only dim 0 all-gatherv is supported")
-        world_size = self.world_size
 
         # 'sizes' is not needed if all inputs in the same group have the same
         # shape
         if sizes is not None and all(s == sizes[0] for s in sizes):
             sizes = None
 
+        if sizes is None and self.pcie_dma_ring is not None:
+            if isinstance(input_, torch.Tensor):
+                if (gathered := self._dma_all_gather(input_)) is not None:
+                    return gathered
+            else:
+                dma_outs = [self._dma_all_gather(t) for t in input_]
+                if any(out is not None for out in dma_outs):
+                    rest = [t for t, out in zip(input_, dma_outs) if out is None]
+                    rest_out = iter(
+                        self._all_gatherv_non_dma(rest, dim, sizes=None) if rest else ()
+                    )
+                    return [
+                        out if out is not None else next(rest_out) for out in dma_outs
+                    ]
+
+        return self._all_gatherv_non_dma(input_, dim, sizes)
+
+    def _all_gatherv_non_dma(
+        self,
+        input_: torch.Tensor | list[torch.Tensor],
+        dim: int,
+        sizes: list[int] | None,
+    ):
+        world_size = self.world_size
         if self._can_use_aiter_ag_rs(sizes):
             aiter_comm = self.aiter_ar_comm
             assert aiter_comm is not None

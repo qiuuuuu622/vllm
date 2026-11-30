@@ -37,10 +37,7 @@ from vllm.distributed.eplb.eplb_state import (
 )
 from vllm.distributed.eplb.eplb_utils import CpuGpuEvent
 from vllm.distributed.eplb.policy import DefaultEplbPolicy
-from vllm.distributed.eplb.policy_process import (
-    EplbPolicyProcess,
-    EplbPolicyProcessError,
-)
+from vllm.distributed.eplb.policy_process import EplbPolicyProcess
 from vllm.distributed.eplb.rebalance_execute import AsyncEplbLayerResult, transfer_layer
 from vllm.distributed.parallel_state import get_ep_group, get_eplb_group
 from vllm.platforms import current_platform
@@ -421,6 +418,7 @@ def _run_coordinated_stop(rank, store, reason, entered_collective, reports):
 
         try:
             with closing(EplbPolicyProcess(policy)) as state.policy_process:
+                original_process = state.policy_process
                 torch.distributed.barrier(group=get_eplb_group().cpu_group)
                 worker = threading.Thread(target=transfer, daemon=True)
                 worker.start()
@@ -460,21 +458,18 @@ def _run_coordinated_stop(rank, store, reason, entered_collective, reports):
                 torch.testing.assert_close(model.model.weight, weights)
                 assert model.pending_result is None
                 assert model.num_committed_layers == 0
-                if reason == "planner_error":
-                    assert len(errors) == 1, errors
-                    assert isinstance(errors[0], EplbPolicyProcessError), errors
-                    assert model.rebalanced
-                    state.async_worker_error = errors[0]
-                    state.expert_rearrangement_step_interval = 3000
-                    with pytest.raises(RuntimeError, match="Async EPLB worker failed"):
-                        state.step(is_dummy=True)
-                else:
-                    assert not errors, errors
-                    assert not model.rebalanced
-                    assert all(
-                        not cancelled_model.rebalanced
-                        for cancelled_model in state.model_states.values()
-                    )
+                # A planner failure on one rank cancels the rebalance on every
+                # rank, like a reset; only the failed rank restarts its process.
+                assert not errors, errors
+                assert not model.rebalanced
+                assert all(
+                    not cancelled_model.rebalanced
+                    for cancelled_model in state.model_states.values()
+                )
+                restarted = state.policy_process is not original_process
+                assert restarted == (reason == "planner_error" and rank == 1)
+                if restarted and state.policy_process is not None:
+                    state.policy_process.close()
                 reports.put(rank)
         finally:
             cleanup_dist_env_and_memory()

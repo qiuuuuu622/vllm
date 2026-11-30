@@ -15,6 +15,7 @@ from vllm.distributed.ec_transfer.ec_connector.utils import ECOutputAggregator
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorHandshakeMetadata,
+    KVConnectorMetadata,
 )
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
@@ -182,9 +183,14 @@ class Executor(ABC):
         self.vllm_config.cache_config.enable_extensible_kv_cache = False
         self.collective_rpc("disable_extensible_kv_cache")
 
-    def extend_kv_cache(self, num_blocks: int) -> None:
+    def extend_kv_cache(
+        self, num_blocks: int, ssm_num_blocks: int | None = None
+    ) -> None:
         """Commit the final size of an extensible KV cache on the workers."""
-        self.collective_rpc("extend_kv_cache", args=(num_blocks,))
+        args: tuple[int, ...] = (
+            (num_blocks,) if ssm_num_blocks is None else (num_blocks, ssm_num_blocks)
+        )
+        self.collective_rpc("extend_kv_cache", args=args)
 
     def register_failure_callback(self, callback: FailureCallback):  # noqa: B027
         """Register a function to be called if the executor enters a permanent
@@ -329,6 +335,16 @@ class Executor(ABC):
         for rank, error in enumerate(errors):
             if error is not None:
                 raise RuntimeError(f"Forward probe failed on worker {rank}: {error}")
+
+    def start_kv_loads(self, metadata: KVConnectorMetadata) -> None:
+        """Start a scheduled step's KV loads on the workers ahead of the step
+        (see `KVTransferConfig.enable_early_recv`)."""
+        raise NotImplementedError
+
+    def take_early_finished_recving(self) -> set[str] | None:
+        """Requests whose remote KV loads finished, reported by the workers
+        ahead of the step outputs (see `KVTransferConfig.enable_early_recv`)."""
+        return None
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
         output: list[DraftTokenIds] = self.collective_rpc("take_draft_token_ids")

@@ -225,8 +225,11 @@ class OnlineRenderer:
         self.supports_browsing = False
         self.supports_code_interpreter = False
 
-    def warmup(self) -> None:
-        self.renderer.warmup(
+    def warmup(self, *, multimodal: bool = True) -> None:
+        warmup = (
+            self.renderer.warmup if multimodal else self.renderer.warmup_chat_template
+        )
+        warmup(
             ChatParams(
                 chat_template=self.chat_template,
                 chat_template_content_format=self.chat_template_content_format,

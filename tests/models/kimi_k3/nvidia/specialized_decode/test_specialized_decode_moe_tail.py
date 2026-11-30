@@ -13,6 +13,7 @@
 
 from collections import Counter
 from types import SimpleNamespace
+from unittest.mock import Mock, call
 
 import pytest
 import torch
@@ -26,6 +27,44 @@ BATCHES = tuple(range(1, 65))
 def policy_on(tp, dcp, batch):
     """The shipped tables: TP16 + DCP16, MoeTail front batches 5-8."""
     return (tp, dcp) == (16, 16) and 5 <= batch <= 8
+
+
+@pytest.mark.parametrize("already_joined", [False, True])
+def test_early_route_orders_shared_publisher_before_polling_tail(
+    monkeypatch, already_joined
+):
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.moe.prepared import (
+        PreparedMoE,
+    )
+
+    ops, shared_done = Mock(), object()
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _: ops)
+    layer = SimpleNamespace(
+        state=SimpleNamespace(device=0, shared_done=shared_done),
+        front=SimpleNamespace(gated=lambda b: b == 5),
+        experts=SimpleNamespace(run=ops.routed),
+        tail=SimpleNamespace(run=ops.tail),
+        ahead={},
+        prefetch=None,
+    )
+    PreparedMoE.finish(
+        layer,
+        5,
+        "out",
+        "latent",
+        "ids",
+        "weights",
+        "shared",
+        None,
+        before=already_joined,
+    )
+    expected = [call.routed("latent", "ids", "weights", None)]
+    if not already_joined:
+        expected.append(call.wait_event(shared_done))
+    expected.append(
+        call.tail(ops.routed.return_value, "weights", "shared", "out", consume=None)
+    )
+    assert ops.method_calls == expected
 
 
 @pytest.mark.parametrize("dcp", [1, 2, 4, 8, 16])

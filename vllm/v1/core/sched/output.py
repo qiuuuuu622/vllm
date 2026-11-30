@@ -320,6 +320,8 @@ class SchedulerOutput:
 
     # CoW copies to apply after zeroing new blocks and before forward.
     kv_cache_block_copies: list[KVCacheBlockCopy] | None = None
+    # CoW copies targeting the decoupled SSM state pool, when enabled.
+    ssm_kv_cache_block_copies: list[KVCacheBlockCopy] | None = None
 
     # Scheduler-local; always None by the time this reaches a worker.
     kv_connector_block_state: KVConnectorBlockState | None = None

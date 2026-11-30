@@ -542,7 +542,7 @@ class VocabParallelEmbedding(PluggableLayer):
         copy_weight_(param[: loaded_weight.shape[0]].data, loaded_weight)
         param[loaded_weight.shape[0] :].data.fill_(0)
 
-    def forward(self, input_):
+    def forward(self, input_, reduce_results: bool | None = None):
         """Look up IDs, optionally reducing contributions from vocabulary shards."""
         if self.tp_size == 1:
             return self.quant_method.embedding(self, input_.long())
@@ -578,7 +578,10 @@ class VocabParallelEmbedding(PluggableLayer):
             output_parallel = output_parallel.view(torch.int8)
         if not self.use_fused_embedding:
             output_parallel.masked_fill_(input_mask.unsqueeze(-1), 0)
-        if self.reduce_results:
+        should_reduce = (
+            self.reduce_results if reduce_results is None else reduce_results
+        )
+        if should_reduce:
             output_parallel = (
                 self.parallel_group.all_reduce(output_parallel)
                 if self.parallel_group is not None
@@ -660,6 +663,6 @@ class ParallelLMHead(VocabParallelEmbedding):
         """Tie the weights with word embeddings."""
         return self.quant_method.tie_weights(self, embed_tokens)
 
-    def forward(self, input_):
-        del input_
+    def forward(self, input_, reduce_results: bool | None = None):
+        del input_, reduce_results
         raise RuntimeError("LMHead's weights should be used in the sampler.")

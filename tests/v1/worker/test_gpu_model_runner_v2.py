@@ -8,6 +8,7 @@ from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
 
@@ -183,6 +184,44 @@ def test_non_last_pp_rank_uses_global_batch_for_sample_feedback(monkeypatch):
     postprocess_num_computed_tokens.assert_called_once_with(global_batch)
     postprocess_state.assert_called_once_with(global_batch.idx_mapping, 0)
     restore_for_sampling.assert_not_called()
+
+
+@pytest.mark.parametrize("every_token", [True, False])
+def test_sample_reads_graph_logits_when_every_token_is_sampled(every_token):
+    """A step that samples every token, in order, takes the logits its FULL
+    graph computed; any other step projects its sampled hidden states."""
+    runner = GPUModelRunner.__new__(GPUModelRunner)
+    runner.batch_sharder = None
+    runner.masked_token_ids = None
+    runner.rejection_sampler = None
+    projected = torch.full((2, 5), 2.0)
+    project = Mock(return_value=projected)
+    runner.model_state = SimpleNamespace(compute_sample_logits=project)
+    sampled = []
+
+    def sampler(logits, batch):
+        sampled.append(logits)
+        return SimpleNamespace(num_sampled=1, num_rejected=0)
+
+    runner.sampler = sampler
+    graph_logits = torch.ones(4, 5)
+    batch = SimpleNamespace(
+        num_tokens=3,
+        num_reqs=1,
+        num_draft_tokens=0,
+        cu_num_logits_np=np.array([0, 3 if every_token else 2]),
+        logits_indices=torch.tensor([1, 2]),
+    )
+
+    runner.sample(torch.zeros(3, 8), batch, None, graph_logits)
+
+    if every_token:
+        assert sampled[0].data_ptr() == graph_logits.data_ptr()
+        assert sampled[0].shape == (3, 5)
+        project.assert_not_called()
+    else:
+        assert sampled[0] is projected
+        project.assert_called_once()
 
 
 @pytest.mark.parametrize(
@@ -493,17 +532,19 @@ def _no_dummy_loras(
 
 
 def _make_capture_runner(
-    monkeypatch: pytest.MonkeyPatch, captured: bool
+    monkeypatch: pytest.MonkeyPatch, captured: bool, inner: bool = False
 ) -> GPUModelRunner:
     """Minimal V2 runner for capture_model: fakes everything except the
-    cudagraph_manager's needs_capture decision."""
+    cudagraph_manager's needs_capture and the model state's inner graphs."""
     runner = GPUModelRunner.__new__(GPUModelRunner)
     runner.model_state = SimpleNamespace(
-        supports_mm_inputs=False, capture_inner_cudagraphs=Mock()
+        supports_mm_inputs=False,
+        capture_inner_cudagraphs=Mock(),
+        has_inner_cudagraphs=lambda: inner,
     )
     runner.cudagraph_manager = SimpleNamespace(
         needs_capture=lambda: captured,
-        capture=lambda *args, **kwargs: None,
+        capture=Mock(),
         capture_stream=object(),
     )
     runner.lora_config = None
@@ -522,11 +563,13 @@ def _make_capture_runner(
     return runner
 
 
-def test_capture_model_locks_workspace_after_capture(monkeypatch):
+@pytest.mark.parametrize(("captured", "inner"), [(True, False), (False, True)])
+def test_capture_model_locks_workspace_after_capture(monkeypatch, captured, inner):
     """A workspace resize after capture frees the buffer the captured graphs
     baked in, so capture_model must lock the workspace before returning
-    (https://github.com/vllm-project/vllm/issues/55336)."""
-    runner = _make_capture_runner(monkeypatch, captured=True)
+    (https://github.com/vllm-project/vllm/issues/55336). Graphs the model state
+    runs inside eager steps are captured without model graphs too."""
+    runner = _make_capture_runner(monkeypatch, captured=captured, inner=inner)
     monkeypatch.setattr(
         model_runner_module, "freeze_gc_for_cudagraph_capture", contextlib.nullcontext
     )
@@ -543,6 +586,8 @@ def test_capture_model_locks_workspace_after_capture(monkeypatch):
 
     assert lock_calls == ["lock"]
     assert runner.cudagraph_manager is not None
+    capture = runner.cudagraph_manager.capture
+    assert isinstance(capture, Mock) and capture.called == captured
     capture_inner_cudagraphs = runner.model_state.capture_inner_cudagraphs
     assert isinstance(capture_inner_cudagraphs, Mock)
     capture_inner_cudagraphs.assert_called_once_with(

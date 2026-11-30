@@ -164,6 +164,14 @@ def _register_group(group: "GroupCoordinator") -> None:
     _groups[group.unique_name] = weakref.ref(group)
 
 
+def get_group_by_name(group_name: str) -> "GroupCoordinator":
+    """The live group with `unique_name`, for ops that take groups by name."""
+    group = _groups[group_name]() if group_name in _groups else None
+    if group is None:
+        raise ValueError(f"Group {group_name} is not found or destroyed.")
+    return group
+
+
 def _apply_to_device_comms(
     action: Callable[[DeviceCommunicatorBase], None],
 ) -> None:
@@ -704,9 +712,9 @@ class GroupCoordinator:
             if ca_comm is not None:
                 maybe_ca_context = ca_comm.capture()  # type: ignore
             if isinstance(self.device_communicator, CudaCommunicator):
-                fi_pcie_ipc_ar_comm = self.device_communicator.fi_pcie_ipc_ar_comm
-                if fi_pcie_ipc_ar_comm is not None:
-                    maybe_fi_pcie_ipc_context = fi_pcie_ipc_ar_comm.capture()
+                maybe_fi_pcie_ipc_context = (
+                    self.device_communicator.flashinfer_pcie_ipc_capture()
+                )
 
             # Capture each group's own comm. A global lookup would double-capture
             aiter_ar_comm = getattr(self.device_communicator, "aiter_ar_comm", None)
@@ -753,22 +761,22 @@ class GroupCoordinator:
     def _all_reduce_out_place(self, input_: torch.Tensor) -> torch.Tensor:
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
-        if self is not _TP:
-            return self.device_communicator.all_reduce(input_)
-        # all-reduce-overlap: each TP all-reduce is a hand-off and runs on the comm
-        # stream while the other microbatch computes. Under the vllm.all_reduce
-        # custom op, so compiled graphs reach it too; no-ops outside a microbatch.
-        from vllm.v1.worker.ubatching import (
-            dbo_switch_to_comm_sync,
-            dbo_yield_and_switch_from_comm_to_compute,
-        )
+        return self._on_dbo_comm_stream(self.device_communicator.all_reduce, input_)
 
-        # Launch before yielding: the comm stream then waits on a compute event
-        # recorded after every read of whichever freed block the output reuses.
-        dbo_switch_to_comm_sync("all-reduce-overlap")
-        out = self.device_communicator.all_reduce(input_)
-        dbo_yield_and_switch_from_comm_to_compute("all-reduce-overlap")
-        return out
+    def _on_dbo_comm_stream(
+        self, collective: Callable[..., torch.Tensor], *args: Any
+    ) -> torch.Tensor:
+        """Hand off TP collectives between microbatches in issue order, one per
+        `dbo_handoff_slot`."""
+        from vllm.v1.worker import ubatching
+
+        if self is not _TP or not ubatching.dbo_enabled("all-reduce-overlap"):
+            return collective(*args)
+        # Record the compute dependency and launch before the other batch runs.
+        ubatching.dbo_switch_to_comm_sync("all-reduce-overlap")
+        output = collective(*args)
+        ubatching.dbo_resume_compute("all-reduce-overlap")
+        return output
 
     def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
         world_size = self.world_size
@@ -786,10 +794,39 @@ class GroupCoordinator:
         else:
             return self._all_gather_out_place(input_, dim)
 
+    def all_gather_into(
+        self, output: torch.Tensor, input_: torch.Tensor
+    ) -> torch.Tensor:
+        """Dim-0 all-gather of `input_` into `output`."""
+        if self.world_size == 1:
+            return output.copy_(input_)
+        if self.device_communicator is None:
+            raise ValueError("No device communicator found")
+        return self.device_communicator.all_gather_into(output, input_)
+
+    def all_to_all_single(
+        self,
+        input_: torch.Tensor,
+        output_split_sizes: list[int] | None = None,
+        input_split_sizes: list[int] | None = None,
+    ) -> torch.Tensor:
+        """Dim-0 all-to-all across ranks in this group."""
+        if self.world_size == 1:
+            return input_
+        if self.device_communicator is None:
+            raise ValueError("No device communicator found")
+        return self.device_communicator.all_to_all_single(
+            input_,
+            output_split_sizes=output_split_sizes,
+            input_split_sizes=input_split_sizes,
+        )
+
     def _all_gather_out_place(self, input_: torch.Tensor, dim: int) -> torch.Tensor:
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
-        return self.device_communicator.all_gather(input_, dim)
+        return self._on_dbo_comm_stream(
+            self.device_communicator.all_gather, input_, dim
+        )
 
     def all_gatherv(
         self,
@@ -840,7 +877,9 @@ class GroupCoordinator:
     def _reduce_scatter_out_place(self, input_: torch.Tensor, dim: int) -> torch.Tensor:
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
-        return self.device_communicator.reduce_scatter(input_, dim)
+        return self._on_dbo_comm_stream(
+            self.device_communicator.reduce_scatter, input_, dim
+        )
 
     def gather(
         self, input_: torch.Tensor, dst: int = 0, dim: int = -1
@@ -1615,6 +1654,17 @@ def get_tp_group() -> GroupCoordinator:
     return _TP
 
 
+_TPC: GroupCoordinator | None = None
+
+
+def get_token_parallel_group() -> GroupCoordinator:
+    """The TP ranks on their own communicator, for the small gathers of
+    token-parallel layers: they run in place on the compute stream instead of
+    handing off between dual-batch-overlap microbatches like TP collectives."""
+    assert _TPC is not None, "token-parallel group is not initialized"
+    return _TPC
+
+
 _ETP: GroupCoordinator | None = None
 
 
@@ -2232,6 +2282,13 @@ def initialize_model_parallel(
         group_name="tp",
     )
 
+    global _TPC
+    assert _TPC is None, "token-parallel group is already initialized"
+    if envs.VLLM_DSV41_TOKEN_PARALLEL and tensor_model_parallel_size > 1:
+        _TPC = init_model_parallel_group(
+            group_ranks, get_world_group().local_rank, backend, group_name="tpc"
+        )
+
     global _ETP
     assert _ETP is None, "Engram tensor-parallel group is already initialized"
     engram_tensor_parallel_size = (
@@ -2568,7 +2625,11 @@ def get_node_count() -> int:
 
 def destroy_model_parallel():
     """Set the groups to none and destroy them."""
-    global _TP, _ETP
+    global _TP, _ETP, _TPC
+
+    if _TPC:
+        _TPC.destroy()
+    _TPC = None
 
     if _ETP and _ETP is not _TP:
         _ETP.destroy()

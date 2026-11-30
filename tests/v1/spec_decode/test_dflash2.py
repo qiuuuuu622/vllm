@@ -17,7 +17,12 @@ from vllm.model_executor.models.qwen3_dflash2 import (
 from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
-from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
+from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import (
+    CandidateSampler,
+    DFlash2Speculator,
+)
+from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
+from vllm.v1.worker.gpu.spec_decode.lilicorr.speculator import LiLiCorrSpeculator
 
 
 @pytest.mark.parametrize("block_size", [5, 8])
@@ -999,3 +1004,379 @@ def test_top_k_tokens_stay_in_the_processor_vocabulary(default_vllm_config):
     _, ids = processor.get_top_k_tokens(head, hidden_states, 4)
     assert (ids < vocab_size).all()
     assert (processor.get_top_tokens(head, hidden_states) < vocab_size).all()
+
+
+def _block_steps_config(narrow: bool, schedule):
+    return SimpleNamespace(
+        narrow_dflash_draft_block=narrow,
+        num_speculative_tokens_per_batch_size=schedule,
+        uses_dynamic_speculative_decoding=lambda: schedule is not None,
+    )
+
+
+@pytest.mark.parametrize(
+    "narrow,schedule,expected",
+    [
+        (False, [(1, 8, 7), (9, 64, 3), (65, 128, 1)], [7]),
+        (True, None, [7]),
+        (True, [(1, 8, 7), (9, 64, 3), (65, 128, 1)], [1, 3, 7]),
+        (True, [(1, 128, 0)], [7]),
+    ],
+)
+def test_draft_block_steps_follow_the_schedule(narrow, schedule, expected):
+    spec = SimpleNamespace(
+        num_speculative_steps=7,
+        max_num_reqs=128,
+        _supports_narrow_draft_block=True,
+        _speculator_name="DFlash",
+    )
+    config = _block_steps_config(narrow, schedule)
+    assert DFlashSpeculator._get_draft_block_steps(spec, config) == expected
+
+
+@pytest.mark.parametrize(
+    ("sample_from_anchor", "expected_query_lens"),
+    [
+        (False, {8: 8, 4: 64, 2: 128}),
+        (True, {7: 8, 3: 64, 1: 128}),
+    ],
+)
+def test_draft_decode_query_lens_supports_anchor_first_and_fill_in(
+    sample_from_anchor, expected_query_lens
+):
+    from vllm.config.vllm import VllmConfig
+
+    schedule = [(1, 8, 7), (9, 64, 3), (65, 128, 1)]
+    fake_vllm_cfg = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=128),
+        speculative_config=_block_steps_config(True, schedule),
+        num_speculative_tokens=7,
+    )
+    fake_vllm_cfg.get_decode_cudagraph_query_lens = MethodType(
+        VllmConfig.get_decode_cudagraph_query_lens, fake_vllm_cfg
+    )
+    spec = SimpleNamespace(
+        num_speculative_steps=7,
+        num_query_per_req=7 if sample_from_anchor else 8,
+        max_num_reqs=128,
+        draft_block_steps=[1, 3, 7],
+        vllm_config=fake_vllm_cfg,
+    )
+    assert DFlashSpeculator._draft_decode_query_lens(spec) == expected_query_lens
+
+
+def test_narrow_draft_block_rejects_unsupported_speculators():
+    assert DFlash2Speculator._supports_narrow_draft_block
+    assert not LiLiCorrSpeculator._supports_narrow_draft_block
+    spec = SimpleNamespace(
+        num_speculative_steps=7,
+        max_num_reqs=8,
+        _supports_narrow_draft_block=False,
+        _speculator_name="LiLiCorr",
+    )
+    with pytest.raises(ValueError, match="not supported for LiLiCorr"):
+        DFlashSpeculator._get_draft_block_steps(
+            spec, _block_steps_config(True, [(1, 8, 3)])
+        )
+
+
+def test_padded_selector_steps_leave_leading_scores_unchanged():
+    """Narrowed DFlash2 pads the selector input to its compiled step count."""
+    torch.manual_seed(0)
+    batch, steps, num_steps, top_k, vocab, rank = 3, 5, 2, 4, 32, 6
+    predecessor = torch.randn(vocab, rank)
+    successor = torch.randn(vocab, rank)
+    candidates = torch.randint(0, vocab, (batch, num_steps, top_k))
+    unary = torch.randn(batch, num_steps, top_k)
+    hidden = torch.randn(batch, num_steps, rank)
+    anchors = torch.randint(0, vocab, (batch,))
+    pad = (0, 0, 0, steps - num_steps)
+
+    expected = _score_edges(
+        predecessor, successor, candidates, unary, hidden, anchors, top_k
+    )
+    padded = _score_edges(
+        predecessor,
+        successor,
+        torch.nn.functional.pad(candidates, pad),
+        torch.nn.functional.pad(unary, pad),
+        torch.nn.functional.pad(hidden, pad),
+        anchors,
+        top_k,
+    )
+    torch.testing.assert_close(padded[:, :num_steps], expected)
+
+
+def test_dflash_supported_options_combine_dtype_and_lm_head_quant():
+    from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
+    from vllm.v1.worker.gpu.spec_decode.dspine.config import DSpineSpeculatorConfig
+    from vllm.v1.worker.gpu.spec_decode.lilicorr.config import LiLiCorrSpeculatorConfig
+
+    assert DFlashSpeculatorConfig.supported_options == frozenset(
+        {"dtype", "draft_lm_head_quantization"}
+    )
+    assert DFlash2SpeculatorConfig.supported_options == frozenset(
+        {"dtype", "draft_lm_head_quantization"}
+    )
+    assert DSpineSpeculatorConfig.supported_options == frozenset(
+        {"draft_lm_head_quantization"}
+    )
+    assert LiLiCorrSpeculatorConfig.supported_options == frozenset({"dtype"})
+
+
+def test_load_dflash_model_shares_quantized_head_and_target_dtype(monkeypatch):
+    """Combining SpeculativeConfig.dtype with draft_lm_head_quantization
+    installs the quantized target head and sets lm_head_dtype / head_dtype to
+    the target's dtypes."""
+    import torch.nn as nn
+
+    from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
+    from vllm.v1.worker.gpu.spec_decode.dflash import utils as dflash_utils
+
+    captured: dict[str, object] = {}
+    target_head = nn.Linear(8, 16, bias=False, dtype=torch.float16)
+    quant_head = nn.Linear(8, 16, bias=False, dtype=torch.float16)
+
+    class _FakeDraft(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(has_own_lm_head=False)
+            self.model = nn.Module()
+            self.lm_head: nn.Module = nn.Linear(8, 16, bias=False, dtype=torch.bfloat16)
+            self.lm_head_dtype: torch.dtype | None = None
+            with set_current_vllm_config(VllmConfig(device_config=DeviceConfig("cpu"))):
+                self.candidate_logits_processor = LogitsProcessor(16)
+
+    fake_draft = _FakeDraft()
+    fake_target = SimpleNamespace(model=nn.Module(), lm_head=target_head)
+
+    def _fake_get_model(*, vllm_config, model_config):
+        captured["build_dtype"] = vllm_config.model_config.dtype
+        return fake_draft
+
+    def _fake_share_head(draft_model, target_lm_head, quantization, can_share=True):
+        captured["quantization"] = quantization
+        captured["can_share"] = can_share
+        draft_model.lm_head = quant_head
+        return quant_head
+
+    monkeypatch.setattr(dflash_utils, "get_model", _fake_get_model)
+    monkeypatch.setattr(dflash_utils, "maybe_share_target_embed", lambda *a: None)
+    monkeypatch.setattr(dflash_utils, "share_target_lm_head", _fake_share_head)
+    monkeypatch.setattr(
+        "vllm.model_executor.models.qwen3_dflash.dflash_has_any_non_causal",
+        lambda hf_cfg: True,
+    )
+    monkeypatch.setattr(dflash_utils, "get_draft_load_config", lambda cfg: None)
+    monkeypatch.setattr(dflash_utils, "replace", lambda obj, **kw: obj)
+
+    spec_cfg = SimpleNamespace(
+        draft_model_config=SimpleNamespace(
+            dtype=torch.bfloat16, hf_config=SimpleNamespace()
+        ),
+        attention_backend=None,
+        kv_cache_dtype=None,
+        draft_lm_head_quantization="fp8",
+        apply_draft_eplb_overrides=lambda cfg: cfg,
+    )
+    vllm_cfg = SimpleNamespace(
+        model_config=SimpleNamespace(dtype=torch.float16, head_dtype=torch.float16),
+        attention_config=SimpleNamespace(),
+        cache_config=SimpleNamespace(),
+        speculative_config=spec_cfg,
+    )
+
+    loaded = dflash_utils.load_dflash_model(fake_target, vllm_cfg)
+    assert loaded is fake_draft
+    assert captured["build_dtype"] == torch.bfloat16
+    assert captured["quantization"] == "fp8"
+    assert captured["can_share"] is True
+    assert fake_draft.lm_head is quant_head
+    assert fake_draft.lm_head_dtype == torch.float16
+    assert fake_draft.candidate_logits_processor.head_dtype == torch.float16
+
+
+@pytest.mark.parametrize(
+    "aux_layers", [(0, 2, 4), (0, 1, 2)], ids=["boundary-and-final", "all-upstream"]
+)
+def test_glm5next_dflash2_aux_isolation_and_pp_relay(monkeypatch, aux_layers):
+    """Glm5NextModel isolates non-mHC aux states from in-place residual updates
+    and matches PP=1 aux outputs across a 2-stage PP split."""
+    import torch.nn as nn
+
+    from vllm.models.glm5next.common import model as glm5_model
+    from vllm.models.glm5next.common.model import Glm5NextModel
+    from vllm.sequence import IntermediateTensors
+
+    assert Glm5NextModel.supports_aux_hidden_states_over_pp
+
+    torch.manual_seed(0)
+    num_layers, num_tokens, hidden_size = 4, 3, 8
+    embeds = torch.randn(num_tokens, hidden_size)
+    attn_deltas = [torch.randn(num_tokens, hidden_size) for _ in range(num_layers)]
+    mlp_deltas = [torch.randn(num_tokens, hidden_size) for _ in range(num_layers)]
+
+    class _FakeNonMHCLayer(nn.Module):
+        def __init__(self, idx: int):
+            super().__init__()
+            self.idx = idx
+
+        def forward(self, positions, hidden_states, residual, post, comb):
+            # Mimics Glm5NextDecoderLayer non-mHC in-place fused_add_rms_norm
+            # mutating `residual = hidden_states` in place.
+            residual = hidden_states
+            residual.add_(attn_deltas[self.idx])
+            out = residual + mlp_deltas[self.idx]
+            return out, residual, None, None
+
+    def _make_stage(start: int, end: int, pp_world: int, pp_rank: int):
+        m = object.__new__(Glm5NextModel)
+        nn.Module.__init__(m)
+        m.start_layer = start
+        m.end_layer = end
+        m._active_layers = [_FakeNonMHCLayer(i) for i in range(start, end)]
+        m.is_sequence_parallel = False
+        m.norm = lambda x: x
+        monkeypatch.setattr(m, "embed_input_ids", lambda ids: embeds.clone())
+        pp_group = SimpleNamespace(
+            world_size=pp_world,
+            is_first_rank=(pp_rank == 0),
+            is_last_rank=(pp_rank == pp_world - 1),
+        )
+        monkeypatch.setattr(glm5_model, "get_pp_group", lambda: pp_group)
+        monkeypatch.setattr(
+            "vllm.distributed.parallel_state.get_pp_group", lambda: pp_group
+        )
+        monkeypatch.setattr(
+            "vllm.distributed.parallel_state.model_parallel_is_initialized",
+            lambda: True,
+        )
+        m._set_aux_hidden_state_layers(aux_layers)
+        return m, pp_group
+
+    positions = torch.arange(num_tokens)
+    input_ids = torch.zeros(num_tokens, dtype=torch.long)
+
+    # Reference PP=1 run + check non-mHC in-place mutation did not corrupt captures.
+    pp1_model, _ = _make_stage(0, num_layers, pp_world=1, pp_rank=0)
+    pp1_out, pp1_aux = pp1_model(input_ids, positions, None)
+    expected_stream = [embeds.clone()]
+    cur = embeds.clone()
+    for i in range(num_layers):
+        cur = cur + attn_deltas[i] + mlp_deltas[i]
+        expected_stream.append(cur.clone())
+    assert len(pp1_aux) == len(aux_layers)
+    for got, layer_id in zip(pp1_aux, aux_layers):
+        torch.testing.assert_close(got, expected_stream[layer_id])
+
+    # 2-stage PP split: [0, 2) on rank 0, [2, 4) on rank 1.
+    stage0, _ = _make_stage(0, 2, pp_world=2, pp_rank=0)
+    up0, loc0 = stage0.aux_hidden_state_slot_keys()
+    assert up0 == ()
+    inter = stage0(input_ids, positions, None)
+    assert isinstance(inter, IntermediateTensors)
+    for k in loc0:
+        assert k in inter.tensors
+
+    stage1, _ = _make_stage(2, 4, pp_world=2, pp_rank=1)
+    up1, loc1 = stage1.aux_hidden_state_slot_keys()
+    assert up1 == loc0
+    assert loc1 == ()
+    stage1_out = stage1(None, positions, inter)
+    if isinstance(stage1_out, tuple):
+        pp2_out, local_aux = stage1_out
+    else:
+        pp2_out, local_aux = stage1_out, []
+    pp2_aux = [inter[k] for k in up1] + local_aux
+
+    torch.testing.assert_close(pp2_out, pp1_out)
+    assert len(pp2_aux) == len(pp1_aux)
+    for got, ref in zip(pp2_aux, pp1_aux):
+        torch.testing.assert_close(got, ref)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="This test requires CUDA")
+def test_grouped_conv_reads_block_size_at_run_time():
+    """One captured graph can serve a new block width set in place."""
+    torch.manual_seed(0)
+    taps, num_groups, group_size = 3, 4, 8
+    rows = 24
+    hidden = torch.randn(rows, num_groups * group_size, device="cuda")
+    delta = torch.randn(rows, taps, num_groups, device="cuda")
+    base = torch.randn(taps, num_groups * group_size, device="cuda")
+    block_size = torch.tensor([8], dtype=torch.int32, device="cuda")
+    output = torch.empty_like(hidden)
+
+    def run():
+        output.copy_(
+            _grouped_conv(hidden, delta, base, block_size, num_groups, group_size, taps)
+        )
+
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    for width in (8, 3, 4):
+        block_size.fill_(width)
+        graph.replay()
+        expected = _grouped_conv(
+            hidden.cpu(), delta.cpu(), base.cpu(), width, num_groups, group_size, taps
+        )
+        torch.testing.assert_close(output.cpu(), expected, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="This test requires CUDA")
+def test_narrowed_candidate_walk_keeps_full_width_cache_rows():
+    """A narrow pass writes tokens and cached logits at full-width offsets, so a
+    later full pass resets every entry the narrow pass cached."""
+    device = torch.device("cuda")
+    batch, steps, num_steps, top_k, vocab = 2, 4, 2, 4, 64
+    candidates = torch.arange(batch * steps * top_k, device=device).view(
+        batch, steps, top_k
+    )
+    scores = torch.randn(batch, steps, top_k, top_k, device=device)
+    temperature = torch.zeros(batch, device=device)
+    seeds = torch.zeros(batch, dtype=torch.int64, device=device)
+
+    def walk(sampler, cache, cand, width):
+        tokens = torch.full((batch, steps), -1, dtype=torch.long, device=device)
+        sampler.sample(
+            cand[:, :width].contiguous(),
+            scores[:, :width].contiguous(),
+            batch,
+            torch.arange(batch * width, device=device),
+            torch.arange(batch, device=device).repeat_interleave(width),
+            temperature,
+            seeds,
+            tokens,
+            cache,
+            False,
+            width,
+        )
+        return tokens
+
+    def new_cache():
+        return DraftLogitsCache(
+            batch, steps, vocab, dtype=torch.float32, fill=-float("inf"), device=device
+        )
+
+    full = walk(
+        CandidateSampler(batch, steps, top_k, device), new_cache(), candidates, steps
+    )
+
+    sampler, cache = CandidateSampler(batch, steps, top_k, device), new_cache()
+    narrow = walk(sampler, cache, candidates, num_steps)
+    torch.testing.assert_close(narrow[:, :num_steps], full[:, :num_steps])
+    assert (narrow[:, num_steps:] == -1).all()
+    for row in range(batch):
+        for step in range(num_steps):
+            assert cache.values[row, step, candidates[row, step]].isfinite().all()
+
+    # Disjoint candidates: the full pass must clear everything cached before.
+    shifted = candidates + batch * steps * top_k
+    walk(sampler, cache, shifted, steps)
+    finite = cache.values.isfinite()
+    assert finite.sum().item() == batch * steps * top_k
+    for row in range(batch):
+        for step in range(steps):
+            assert finite[row, step, shifted[row, step]].all()

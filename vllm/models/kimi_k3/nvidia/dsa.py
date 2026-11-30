@@ -798,7 +798,10 @@ class KimiK3DSAAttention(nn.Module):
         attn_metadata = forward_context.attn_metadata
         if isinstance(attn_metadata, dict) and attn.kv_cache.numel() > 0:
             assert isinstance(forward_context.slot_mapping, dict)
-            has_prefills = cast(Any, attn_metadata[attn.layer_name]).num_prefills > 0
+            has_prefills = (
+                cast(Any, attn_metadata[attn.layer_name]).num_prefills > 0
+                or forward_context.cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE
+            )
             index_metadata = attn_metadata[indexer.k_cache.prefix]
             assert isinstance(index_metadata, v32_indexer.DeepseekV32IndexerMetadata)
             caches = (

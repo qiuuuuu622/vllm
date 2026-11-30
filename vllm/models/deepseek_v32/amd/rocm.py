@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from typing import cast
+from typing import ClassVar, cast
 
 import torch
 
@@ -41,6 +41,7 @@ class DeepseekV32ROCmIndexer(DeepseekV32Indexer):
 
 class DeepseekV32MLAAttention(DeepseekV32Attention):
     indexer_cls = DeepseekV32ROCmIndexer
+    supports_dcp_q_replicate: ClassVar[bool] = False
 
     def __init__(self, vllm_config, config, prefix, topk_indices_buffer=None):
         super().__init__(

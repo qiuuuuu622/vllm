@@ -82,6 +82,10 @@ class SharedExperts(torch.nn.Module):
                 self._input_ready_event = [torch.cuda.Event(), torch.cuda.Event()]
                 self._output_ready_event = [torch.cuda.Event(), torch.cuda.Event()]
 
+    def weights(self) -> list[torch.Tensor]:
+        """The shared experts' parameters, in the order their GEMMs read them."""
+        return list(self._layer.parameters())
+
     # TODO(bnell): Hack for elastic_ep. Get rid of this
     def _set_moe_config(self, new_moe_config: FusedMoEConfig):
         self.moe_config = new_moe_config
@@ -106,6 +110,7 @@ class SharedExperts(torch.nn.Module):
             "allgather_reducescatter",
             "deepep_v2",
             "flashinfer_nvlink_one_sided",
+            "flashinfer_ep_low_latency",
         )
 
         parallel_config = self._moe_config.moe_parallel_config

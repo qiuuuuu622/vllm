@@ -58,8 +58,9 @@ HB_NOTIF_PREFIX = "HB:"
 #      region_members and the cache group of each layer
 #  17: Export remote_blocks_expiry_time for P blocks too, plus
 #      remote_lease_extension; the consumer gates every remote read on it
+#  18: Add conv_rows to NixlAgentMetadata; peers must agree on it
 #
-NIXL_CONNECTOR_VERSION: int = 17
+NIXL_CONNECTOR_VERSION: int = 18
 
 
 @dataclass(slots=True)
@@ -82,14 +83,20 @@ class NixlAgentMetadata:
     region_mem_types: list[str] | None = None
     dcp_size: int = 1
     pcp_size: int = 1
+    # Pipeline stages of the advertising engine; each serves its own metadata.
+    pp_size: int = 1
     # Page length of the PLE short-conv state (None when the model has none).
     ple_block_len: int | None = None
+    # Rows of the Mamba conv state (0 when the model has none).
+    conv_rows: int = 0
     # Layer names sharing each advertised region, in region order.
     region_members: list[list[str]] = field(default_factory=list)
     # Cache group of each layer in region_members.
     layer_group_ids: dict[str, int] = field(default_factory=dict)
     # Packed member -> (byte offset in its region's block, bytes per page).
     packed_member_layouts: dict[str, tuple[int, int]] = field(default_factory=dict)
+    # Capacity in state slots of a decoupled SSM state pool (None when coupled).
+    ssm_num_blocks: int | None = None
 
 
 @dataclass
@@ -155,6 +162,7 @@ def compute_nixl_compatibility_hash(
     vllm_config: VllmConfig,
     attn_backend_name: str,
     transfer_mode: str = "pull",
+    ssm_conv_state_layout: str | None = None,
 ) -> str:
     """Compute compatibility hash for NIXL KV transfer.
 
@@ -168,6 +176,7 @@ def compute_nixl_compatibility_hash(
     - Attention backend
     - EAGLE/MTP configuration that affects transferred state
     - Transfer mode (push vs pull)
+    - SSM conv state layout (DS vs SD) when the model carries SSM state
 
     The transfer mode is included because the push (WRITE) and pull (READ)
     connectors use incompatible transfer protocols; a push connector and a
@@ -185,6 +194,7 @@ def compute_nixl_compatibility_hash(
 
     """
     from vllm import __version__ as vllm_version
+    from vllm import envs
     from vllm.config.utils import hash_factors
 
     model_config = vllm_config.model_config
@@ -208,7 +218,12 @@ def compute_nixl_compatibility_hash(
         "speculative_config": _get_speculative_compatibility_factors(vllm_config),
         # push (WRITE) and pull (READ) connectors are protocol-incompatible
         "transfer_mode": transfer_mode,
+        # DeepSeek-V4.1 on SM12x: V4 (584 B) or V4.1 (528 B) KV records
+        "dsv41_mxfp8_kv": envs.VLLM_DSV41_MXFP8_KV,
     }
+    if ssm_conv_state_layout is not None:
+        # SSM conv state layout (SD vs DS) affects conv descriptor geometry
+        factors["ssm_conv_state_layout"] = ssm_conv_state_layout
 
     compat_hash = hash_factors(factors)
     logger.debug(
@@ -278,6 +293,29 @@ class ReqMeta:
     # Worker-only, per-group range of the remote-sized sub-blocks of each local
     # group a pull covers. None derives it from the block counts.
     covered_sub_blocks: list[range] | None = None
+    # Set for the NIXL part of a Mooncake direct-decode split load: the blocks
+    # a whole-request pull needs if the Mooncake part fails. P is notified only
+    # once the split load is resolved, so its blocks stay readable until then.
+    fallback_local_block_ids: BlockIds | None = None
+    # `local_num_computed_blocks` of that whole-request pull.
+    fallback_local_num_computed_blocks: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class NixlPushChunkJob:
+    """Prompt blocks of a running request computed in one step, per transfer
+    group. `block_ranges[i]` is `(start_block, total_blocks)` for a
+    full-attention group: its blocks from `start_block`, and the prompt's
+    block count in the group. It is `None` for the other groups, which hold
+    state that the last step completes, so their blocks ride on the `last`
+    job with the request's completion notification to D; in the other jobs
+    they are empty and no notification is sent.
+    """
+
+    request_id: ReqId
+    block_ids: BlockIds
+    block_ranges: tuple[tuple[int, int] | None, ...]
+    last: bool
 
 
 class NixlConnectorMetadata(KVConnectorMetadata):
@@ -301,6 +339,11 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         # Push mode (P side): newly finished request blocks to be matched
         # against pending D registrations on the P worker.
         self.push_finished_blocks: dict[ReqId, BlockIds] = {}
+        # Push mode (P side): computed prompt blocks to send before the request
+        # finishes, and requests preempted in this step, whose chunk WRITEs are
+        # settled before their blocks are reused.
+        self.push_chunk_jobs: list[NixlPushChunkJob] = []
+        self.push_chunk_preemptions: set[ReqId] = set()
 
     def _add_new_req(
         self,
@@ -338,6 +381,7 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         kv_transfer_params: dict[str, Any],
         local_num_computed_blocks: tuple[int, ...] = (),
         awaiting_kvs: bool = False,
+        fallback: tuple[BlockIds, tuple[int, ...]] | None = None,
     ):
         req = self._add_new_req(
             local_block_ids,
@@ -345,6 +389,11 @@ class NixlConnectorMetadata(KVConnectorMetadata):
             local_num_computed_blocks,
             awaiting_kvs,
         )
+        if fallback is not None:
+            (
+                req.fallback_local_block_ids,
+                req.fallback_local_num_computed_blocks,
+            ) = fallback
         req.remote = RemoteMeta(
             block_ids=kv_transfer_params["remote_block_ids"],
             engine_id=kv_transfer_params["remote_engine_id"],

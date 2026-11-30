@@ -165,6 +165,11 @@ NIXL pull transfers with `--decode-context-parallel-size` greater than 1 require
     - In bidirectional mode, the decoder caches KV blocks for multi-turn conversations. This TTL controls how long those blocks are held before being released. Unlike the prefiller lease, this TTL is not renewed via heartbeats.
     - Example: `--kv-transfer-config '{"kv_connector_extra_config": {"decoder_kv_blocks_ttl": 600}}'`
 
+- `enable_chunked_push` (via `kv_connector_extra_config`, `NixlPushConnector` prefiller only): Write each prefill step's completed KV blocks to the decoder while the request is still running, instead of after its prefill finishes. (Optional)
+    - Default: `false`
+    - Supported on device KV buffers with PP=1, PCP=1, DCP=1, matching P/D TP, and full-attention transfer groups alongside Mamba, sliding-window, or circular-buffer state groups. Other configurations fall back to whole-request push with a warning. See [Chunked prefill push](../design/nixl_kv_push_connector.md#chunked-prefill-push).
+    - Example: `--kv-transfer-config '{"kv_connector": "NixlPushConnector", "kv_role": "kv_producer", "kv_connector_extra_config": {"enable_chunked_push": true}}'`
+
 ## Bidirectional KV Transfer (Multi-turn)
 
 In standard disaggregated prefilling, KV cache flows in one direction: Prefill (P) computes the KV cache and Decode (D) reads from P. For multi-turn conversations this is wasteful — D already holds the KV cache corresponding to the generated tokens from prior turns, yet P must recompute it from scratch on every new turn. Bidirectional KV transfer lets P **pull** existing KV blocks from D via RDMA before computing only the new tokens, significantly reducing Time-To-First-Token (TTFT) for long-prefill such as **multi-turn heavy scenarios**.
@@ -449,6 +454,19 @@ Support use case: Prefill with `LBHNC` and decode with `LBNHC` with experimental
 ```bash
 --kv-transfer-config '{..., "enable_permute_local_kv":"True"}'
 ```
+
+## Early Receive Reporting
+
+A decoder normally learns that a NIXL pull finished from the output of a later step. Set `enable_early_recv` (disabled by default) on the decoder to report completed pulls before that output, so the request can be scheduled sooner:
+
+```bash
+--kv-transfer-config '{..., "enable_early_recv": true}'
+```
+
+- **Supported**: the `uni` executor or single-node `mp`, sync or async scheduling, and TP, with NixlConnector (pull) or MooncakeStoreConnector, used directly or inside MultiConnector. NIXL pull requires PP to be 1 regardless of the KV role; MooncakeStoreConnector also works with PP > 1.
+- **Unchanged**: a request still waits for every rank and for free KV blocks, and transfer failures and invalid blocks follow `kv_load_failure_policy`; a load with an error on any rank completes through step outputs, after the error. Unexpected polling errors stop the engine, even while it is paused.
+- **Overhead**: with `mp`, workers poll every 0.2 ms between RPCs while pulls are pending. An RPC that arrives during a poll waits for it to finish.
+- **NIXL scope**: early reporting is limited to direct receives with matching block sizes and physical block layouts, without layout conversion or padding zeroing. Receives requiring any of those operations or host-buffer staging use regular step outputs even when `enable_early_recv` is true. Transfer metrics are still reported with regular step outputs.
 
 ## Metrics Reference
 

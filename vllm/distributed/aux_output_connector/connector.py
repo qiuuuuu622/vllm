@@ -12,9 +12,6 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
-    get_routed_experts_bytes_per_token,
-)
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import (
     maybe_convert_block_hash,
@@ -41,6 +38,10 @@ def retained_objects(
     )
     max_bytes = vllm_config.aux_output_config.max_bytes
     if max_bytes is not None:
+        from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
+            get_routed_experts_bytes_per_token,
+        )
+
         object_nbytes = hash_block_size * get_routed_experts_bytes_per_token(
             vllm_config
         )

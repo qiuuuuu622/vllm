@@ -52,6 +52,7 @@ logger = init_logger(__name__)
 
 # CUDA's gridDim.z limit; trtllm-gen MLA decode launches one z-slice per request.
 _TRTLLM_GEN_MAX_REQUESTS = 65535
+SM120_PACKED_KV_FORMATS = {"nvfp4_ds_mla": "nvfp4", "mxfp6_ds_mla": "mxfp6"}
 
 
 class _FlashInferMLASparseBackendBase(AttentionBackend):
@@ -150,6 +151,11 @@ class FlashInferMLASparseTRTLLMBackend(_FlashInferMLASparseBackendBase):
         if kv_cache_dtype == "fp8_ds_mla":
             return f"{cls.get_name()} SM10 does not support fp8_ds_mla kv-cache dtype"
         if kv_cache_dtype == "nvfp4_ds_mla":
+            if parallel_config.decode_context_parallel_size > 1:
+                return (
+                    f"{cls.get_name()} reads nvfp4_ds_mla without DCP: its "
+                    "chunked-context prefill gather is not validated under DCP"
+                )
             if vllm_config.kernel_config.flashinfer_sparse_mla_kernel == "trtllm":
                 return (
                     f"{cls.get_name()} reads nvfp4_ds_mla only with the prims_ts "
@@ -198,11 +204,17 @@ class FlashInferMLASparseSM120Backend(_FlashInferMLASparseBackendBase):
         "fp8",
         "fp8_e4m3",
         "fp8_ds_mla",
+        "nvfp4_ds_mla",
+        "mxfp6_ds_mla",
     ]
 
     @staticmethod
     def get_name() -> str:
         return "FLASHINFER_MLA_SPARSE_SM120"
+
+    @classmethod
+    def uses_standard_mla_cache_layout(cls, kv_cache_dtype: str) -> bool:
+        return kv_cache_dtype not in SM120_PACKED_KV_FORMATS
 
     @classmethod
     def supports_hisparse(cls) -> bool:
@@ -225,6 +237,28 @@ class FlashInferMLASparseSM120Backend(_FlashInferMLASparseBackendBase):
         return capability.major == 12
 
     @classmethod
+    def get_ds_mla_row_bytes(
+        cls,
+        kv_cache_dtype: str,
+        kv_lora_rank: int,
+        qk_rope_head_dim: int,
+    ) -> int | None:
+        if kv_cache_dtype in SM120_PACKED_KV_FORMATS:
+            from vllm.v1.attention.ops.packed_mla_cache import packed_mla_row_bytes
+
+            return packed_mla_row_bytes(kv_cache_dtype, qk_rope_head_dim)
+        if (
+            kv_cache_dtype == "fp8_ds_mla"
+            and kv_lora_rank == 512
+            and qk_rope_head_dim == 0
+        ):
+            # FP8 NoPE latent and its four FP32 scales.
+            return 528
+        return super().get_ds_mla_row_bytes(
+            kv_cache_dtype, kv_lora_rank, qk_rope_head_dim
+        )
+
+    @classmethod
     def supports_combination(
         cls,
         head_size: int,
@@ -238,7 +272,10 @@ class FlashInferMLASparseSM120Backend(_FlashInferMLASparseBackendBase):
         device_capability: DeviceCapability,
     ) -> str | None:
         from vllm.config import get_current_vllm_config
-        from vllm.utils.flashinfer import has_flashinfer_sparse_mla_sm120
+        from vllm.utils.flashinfer import (
+            has_flashinfer_sparse_mla_glm_packed_sm120,
+            has_flashinfer_sparse_mla_sm120,
+        )
 
         if not has_flashinfer_sparse_mla_sm120():
             return (
@@ -253,8 +290,22 @@ class FlashInferMLASparseSM120Backend(_FlashInferMLASparseBackendBase):
             "fp8",
             "fp8_e4m3",
             "fp8_ds_mla",
+            "nvfp4_ds_mla",
+            "mxfp6_ds_mla",
         ):
             return "kv_cache_dtype not supported"
+        if kv_cache_dtype in SM120_PACKED_KV_FORMATS:
+            if not has_flashinfer_sparse_mla_glm_packed_sm120():
+                return (
+                    f"FLASHINFER_MLA_SPARSE_SM120 with {kv_cache_dtype} requires "
+                    "FlashInfer's SM120 GLM packed-KV sparse MLA wrapper "
+                    "(flashinfer.mla._sparse_mla_glm_nvfp4_sm120)"
+                )
+            if kv_cache_dtype == "mxfp6_ds_mla" and head_size != 512:
+                return (
+                    "FLASHINFER_MLA_SPARSE_SM120 with mxfp6_ds_mla requires "
+                    f"512-wide NoPE latents; got head_size={head_size}"
+                )
         vllm_config = get_current_vllm_config()
         if vllm_config.model_config is not None:
             hf_text_config = vllm_config.model_config.hf_text_config
@@ -285,6 +336,16 @@ class FlashInferMLASparseMetadataBuilder(
     metadata_cls = FlashInferMLASparseMetadata
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
 
+    @classmethod
+    def get_varlen_cudagraph_max_query_len(
+        cls,
+        vllm_config: VllmConfig,
+        kv_cache_spec: KVCacheSpec,
+    ) -> int | None:
+        # Decode attends each token's top-k rows, mapped to requests through the
+        # device query_start_loc; prefill metadata is not graph-safe.
+        return max_decode_query_len(vllm_config)
+
     def __init__(
         self,
         kv_cache_spec: AttentionSpec,
@@ -311,15 +372,6 @@ class FlashInferMLASparseTRTLLMMetadataBuilder(FlashInferMLASparseMetadataBuilde
     """Metadata builder for the SM100 TRT-LLM sparse MLA kernel."""
 
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
-
-    @classmethod
-    def get_varlen_cudagraph_max_query_len(
-        cls,
-        vllm_config: VllmConfig,
-        kv_cache_spec: KVCacheSpec,
-    ) -> int | None:
-        # Decode uses device request boundaries; prefill metadata is not graph-safe.
-        return max_decode_query_len(vllm_config)
 
     def __init__(
         self,

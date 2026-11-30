@@ -93,6 +93,9 @@ def make_eep_staged_quant_method(
             "MoE quant config."
         )
 
+    source_experts = moe_kernel.fused_experts
+    assert isinstance(source_experts, FusedMoEExpertsModular)
+
     prepare_finalize = maybe_make_prepare_finalize(
         moe_config,
         quant_method.moe_quant_config,
@@ -100,12 +103,10 @@ def make_eep_staged_quant_method(
         allow_new_interface=True,
         use_monolithic=quant_method.is_monolithic,
         all2all_manager=all2all_manager,
+        use_passthrough=source_experts.uses_passthrough_all2all(),
     )
     assert prepare_finalize is not None
     assert isinstance(prepare_finalize, FusedMoEPrepareAndFinalizeModular)
-
-    source_experts = moe_kernel.fused_experts
-    assert isinstance(source_experts, FusedMoEExpertsModular)
 
     experts = _make_eep_experts(
         quant_method,

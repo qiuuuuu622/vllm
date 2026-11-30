@@ -49,7 +49,7 @@ from vllm.distributed.parallel_state import GroupCoordinator, in_the_same_node_a
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
-from vllm.model_executor.layers.linear import ColumnParallelLinear
+from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.model_executor.utils import set_weight_attrs
@@ -63,6 +63,10 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.cpu_resource_utils import get_available_memory
 from vllm.utils.platform_utils import is_uva_available
 from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
+from vllm.v1.worker.ubatching import (
+    dbo_current_ubatch_id,
+    dbo_current_ubatch_token_offset,
+)
 
 logger = init_logger(__name__)
 
@@ -72,6 +76,13 @@ ENGRAM_A2A_MIN_SLOT = 128
 
 # Cache value for tokens that take no part in an n-gram (image spans).
 DEAD_ID = -1
+
+# Most rows of a step that runs `Engram.wkv_row`; larger steps gather the heads
+# into the replicated `wkv`. RTX PRO 6000 TP8 decode: the all-reduce of the
+# 25600-wide output takes 26 us at 6 rows but 144-646 us at 24 rows (inside a
+# C4 step, beside the host-table lookups), against 125 us for the replicated
+# weight read plus a 27 us head gather.
+ROW_PARALLEL_WKV_MAX_ROWS = 12
 
 
 def _engram_lookup_thresholds(device: torch.device) -> tuple[int | None, int | None]:
@@ -1075,6 +1086,10 @@ class ParallelEngramEmbedding(nn.Module):
         self.tp_size = get_tensor_model_parallel_world_size()
         num_shards, head_rank = self._get_shard_info()
         self.part_n_hash_cols = triton.cdiv(self.n_hash_cols, num_shards)
+        # The shard rows the forward all-gathers over TP (`all_gather_widths`).
+        self.tp_all_gather_width = (
+            self.part_n_hash_cols * dim if self.tp_size > 1 else None
+        )
         # TODO: Support row-wise sharding when there are too few hash heads.
         assert (num_shards - 1) * self.part_n_hash_cols < self.n_hash_cols, (
             f"Engram sharding leaves ranks without hash heads: "
@@ -1692,7 +1707,8 @@ class Engram(nn.Module):
     """
 
     _prefetch_stream: torch.cuda.Stream | None = None
-    _prefetch_done: torch.cuda.Event | None = None
+    # Per microbatch, from its first lookup on.
+    _prefetch_done: dict[int, torch.cuda.Event] | None = None
     _batch: EngramBatch | None = None
     # A model's own TP all-gather of a 2-D tensor's last dimension for the
     # TP-sharded heads and wkv output (set_column_gather); None uses the TP
@@ -1708,6 +1724,7 @@ class Engram(nn.Module):
         use_sequence_parallel: bool,
         prefix: str,
         prefetch_stream: torch.cuda.Stream | None = None,
+        row_parallel_wkv: bool = False,
     ) -> None:
         super().__init__()
         # Layers sharing one stream serialize their offloaded lookups, so they
@@ -1728,6 +1745,13 @@ class Engram(nn.Module):
         self.wkv = self._create_wkv(
             n_hash_cols * layout.head_dim, quant_config, f"{prefix}.wkv"
         )
+        self.wkv_row = (
+            self._create_wkv_row(
+                n_hash_cols * layout.head_dim, quant_config, f"{prefix}.wkv"
+            )
+            if row_parallel_wkv
+            else None
+        )
         self.q_weight = nn.Parameter(
             torch.empty(self.hc_mult, self.dim, dtype=torch.bfloat16),
             requires_grad=False,
@@ -1743,17 +1767,45 @@ class Engram(nn.Module):
     def _create_wkv(
         self, input_size: int, quant_config: QuantizationConfig | None, prefix: str
     ) -> ColumnParallelLinear:
-        # Without sequence parallelism every TP rank holds every token, so
-        # shard the output columns instead of replicating the projection.
+        # Each rank consumes the full key/value vector. Replicate this small
+        # projection to avoid gathering its much larger token activations.
         return ColumnParallelLinear(
             input_size,
             self.dim * (self.hc_mult + 1),
             bias=False,
-            gather_output=True,
+            gather_output=False,
             quant_config=quant_config,
             return_bias=False,
             prefix=prefix,
-            disable_tp=self.use_sequence_parallel,
+            disable_tp=True,
+        )
+
+    def _create_wkv_row(
+        self, input_size: int, quant_config: QuantizationConfig | None, prefix: str
+    ) -> RowParallelLinear | None:
+        """`wkv` split by input rows over the TP ranks that hold the heads.
+
+        A step of up to `ROW_PARALLEL_WKV_MAX_ROWS` rows multiplies each
+        rank's own heads by its rows of the weight and all-reduces the
+        result: it reads 1/TP of the weight and gathers no heads. The model
+        loads the checkpoint's `wkv` into both layers.
+        """
+        table = self.embed_tokens
+        if (
+            table.tp_size == 1
+            or table.dp_size > 1
+            or self.use_sequence_parallel
+            or table.n_hash_cols % table.tp_size
+        ):
+            return None
+        return RowParallelLinear(
+            input_size,
+            self.dim * (self.hc_mult + 1),
+            bias=False,
+            input_is_parallel=True,
+            quant_config=quant_config,
+            return_bias=False,
+            prefix=prefix,
         )
 
     def _create_embedding(
@@ -1773,6 +1825,7 @@ class Engram(nn.Module):
 
     def _init_staging(self, max_tokens: int, head_dim: int) -> None:
         # Persistent storage keeps lookup addresses stable across graph replays.
+        # A microbatch stages its tokens at their rows of the step's batch.
         self.staged_rows = torch.empty(
             max_tokens * self.embed_tokens.dp_size,
             self.embed_tokens.part_n_hash_cols,
@@ -1784,12 +1837,13 @@ class Engram(nn.Module):
             return
         if self._prefetch_stream is None:
             self._prefetch_stream = torch.cuda.Stream(device=self.staged_rows.device)
-        self._prefetch_done = torch.cuda.Event()
+        self._prefetch_done = {}
 
     def prepare_embeddings(self, hash_ids: torch.Tensor) -> None:
         """Look up, or prefetch from host memory, rows before the decoder layers
         consume them; DP-sharded tables take the group's gathered hash IDs."""
-        rows = self.staged_rows[: hash_ids.shape[0]]
+        start = dbo_current_ubatch_token_offset()
+        rows = self.staged_rows[start : start + hash_ids.shape[0]]
         assert rows.shape[0] == hash_ids.shape[0], "engram staging buffer too small"
         if self._prefetch_stream is None:
             self.embed_tokens.lookup(hash_ids, rows)
@@ -1817,8 +1871,16 @@ class Engram(nn.Module):
             hash_ids.record_stream(stream)
             with torch.cuda.stream(stream):
                 self.embed_tokens.lookup(hash_ids, rows, background=True)
+        self.prefetch_event().record(stream)
+
+    def prefetch_event(self) -> torch.cuda.Event:
+        """The event of the calling microbatch's host lookup."""
         assert self._prefetch_done is not None
-        self._prefetch_done.record(stream)
+        ubatch = dbo_current_ubatch_id()
+        event = self._prefetch_done.get(ubatch)
+        if event is None:
+            event = self._prefetch_done[ubatch] = torch.cuda.Event()
+        return event
 
     @eager_break_during_capture
     def _finish_prefetch(self, event: torch.cuda.Event) -> None:
@@ -1827,12 +1889,13 @@ class Engram(nn.Module):
 
     def _ready_rows(self, num_tokens: int) -> torch.Tensor:
         if self._prefetch_done is not None:
-            self._finish_prefetch(self._prefetch_done)
+            self._finish_prefetch(self.prefetch_event())
+        start = dbo_current_ubatch_token_offset()
         if self.embed_tokens.dp_size > 1:
             slot = engram_gathered_num_tokens()
-            staged = self.staged_rows[: slot * self.embed_tokens.dp_size]
+            staged = self.staged_rows[start : start + slot * self.embed_tokens.dp_size]
             return _gather_engram_rows(staged, num_tokens)
-        return self.staged_rows[:num_tokens]
+        return self.staged_rows[start : start + num_tokens]
 
     def set_column_gather(self, gather: Callable[[torch.Tensor], torch.Tensor]) -> None:
         """All-gather the TP-sharded heads and wkv output with `gather` (a
@@ -1879,13 +1942,15 @@ class Engram(nn.Module):
         """hidden_states: [T, hc_mult, dim]; hash_ids: [T, n_hash_cols] (all
         tokens, pre sequence-parallel shard); token_mask: [T], False shuts
         the gate so those positions pass through untouched."""
+        num_kv_tokens = hash_ids.shape[0]
         if self._batch is not None:
-            kv = self.wkv(self._batch.wkv_input(self, hash_ids.shape[0]))
+            kv = self.wkv(self._batch.wkv_input(self, num_kv_tokens))
+        elif self.wkv_row is not None and num_kv_tokens <= ROW_PARALLEL_WKV_MAX_ROWS:
+            kv = self.wkv_row(self._ready_rows(num_kv_tokens).flatten(1))
         else:
             kv = self.wkv(self.embed(hash_ids).flatten(-2))
-        if self._gather_columns is not None:
-            kv = self._gather_columns(kv)
-        num_kv_tokens = hash_ids.shape[0]
+            if self._gather_columns is not None:
+                kv = self._gather_columns(kv)
         assert token_mask is None or token_mask.shape == (num_kv_tokens,)
         if self.use_sequence_parallel:
             tp_size = get_tensor_model_parallel_world_size()
@@ -1896,6 +1961,9 @@ class Engram(nn.Module):
             num_kv_tokens = min(shard_size, num_kv_tokens - start)
             if token_mask is not None:
                 token_mask = token_mask[start : start + num_kv_tokens]
+            if kv.shape[0] > shard_size:
+                # A batched lookup (EngramBatch) yields every token's rows.
+                kv = kv[start : start + num_kv_tokens]
 
         return self._post_wkv(hidden_states, kv, token_mask, num_kv_tokens)
 

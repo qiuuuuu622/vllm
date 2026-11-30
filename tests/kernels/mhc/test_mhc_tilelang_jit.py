@@ -15,6 +15,26 @@ from vllm.platforms import current_platform
 from vllm.utils import import_utils
 
 
+@pytest.mark.parametrize("override", [False, True])
+def test_tilelang_cache_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, override: bool
+) -> None:
+    monkeypatch.setenv("VLLM_CACHE_ROOT", str(tmp_path))
+    if override:
+        expected = tmp_path / "custom"
+        monkeypatch.setenv("TILELANG_CACHE_DIR", str(expected))
+    else:
+        expected = tmp_path / "tilelang"
+        monkeypatch.delenv("TILELANG_CACHE_DIR", raising=False)
+    script = (
+        "import os\nimport sys\nimport vllm.tilelang_utils\n"
+        "assert os.environ['TILELANG_CACHE_DIR'] == sys.argv[1]"
+    )
+    subprocess.run(
+        [sys.executable, "-c", script, str(expected)], check=True, timeout=30
+    )
+
+
 class _PassConfigKey:
     TL_DISABLE_WARP_SPECIALIZED = "disable_warp_specialized"
     TL_DISABLE_TMA_LOWER = "disable_tma_lower"

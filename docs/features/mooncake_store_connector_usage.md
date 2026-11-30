@@ -90,6 +90,10 @@ vllm serve meta-llama/Llama-3.1-8B-Instruct \
     --kv-transfer-config '{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both"}'
 ```
 
+With GPU prefix caching and synchronous lookup, standalone `kv_both` requests
+reuse local KV directly when it covers the reusable prompt prefix. Partial GPU
+hits continue to query the Store for a longer cached prefix.
+
 ### Disaggregated Prefill-Decode (XpYd)
 
 In disaggregated prefill-decode mode, use `MultiConnector` to combine `MooncakeConnector` (point-to-point KV transfer) with `MooncakeStoreConnector` (shared KV cache pool). This enables both direct P2P transfer between prefiller and decoder, and cross-instance prefix cache sharing via the distributed store.
@@ -175,26 +179,57 @@ Store. It also covers prompt KV delivered directly by `MooncakeConnector`.
 }
 ```
 
-#### Sharing one Store across multiple Prefill TP sizes
+#### Sharing one Store across Prefill and Decode TP sizes
 
-Heterogeneous-TP sharing normally uses a fixed `store_tp_size`. When several
-prefillers use different TP sizes, opt in to a common Store TP derived from
-their least common multiple:
+Heterogeneous-TP sharing normally uses a fixed `store_tp_size`. To derive it
+from all participating Prefill and Decode TP sizes, enable LCM mode and set
+the same `tp_sizes` list on every endpoint:
 
 ```json
 {
     "kv_connector_extra_config": {
         "enable_store_tp_lcm": true,
-        "prefill_tp_sizes": [4, 2]
+        "tp_sizes": [4, 3]
     }
 }
 ```
 
-Every prefiller and decoder that shares these entries must use the same list.
-The example selects Store TP 4: a TP4 endpoint maps each rank to one Store
-shard, while TP2 endpoints map each rank to two Store shards. Runtime TP sizes
-remain unchanged. A decoder configured with `"save_decode_cache": true` uses
-the same Store TP for decode KV from every prefiller.
+The example selects Store TP 12. With 12 KV heads, a TP4 endpoint maps each
+rank to three Store shards and a TP3 endpoint maps each rank to four. Both
+P4/D3 and P3/D4 use complete Store objects; neither TP size must divide the
+other. Store TP is an object-sharding parameter, not the number of GPUs to
+allocate. A decoder configured with `"save_decode_cache": true` writes back
+the same objects, which all compatible endpoints can reuse.
+
+Include every participating TP size when choosing the common list. For
+example, `[6, 4, 3, 2]` also selects Store TP 12. For non-replicated Attention,
+if every listed TP size divides the global KV-head count, their LCM also
+divides that count. Each endpoint must still be a valid model TP configuration,
+and hybrid state tensors must independently support the resulting shards.
+
+`tp_sizes` takes precedence over the legacy `prefill_tp_sizes` list when
+present. Existing deployments can continue using `prefill_tp_sizes`, or set
+`store_tp_size` directly with LCM mode disabled. These configurations share
+entries when they resolve to the same Store TP and value schema. A new list
+that changes Store TP selects a different namespace; it does not migrate
+existing entries. Finer sharding increases object and descriptor counts,
+although it does not duplicate non-replicated Attention KV payload.
+
+To validate TP4/TP3 sharing and decode writeback with a real model, configure
+an existing Mooncake Store using `MOONCAKE_CONFIG_PATH`, make four GPUs visible,
+and run:
+
+```bash
+uv run --no-project .venv/bin/python \
+    examples/disaggregated/mooncake_store_connector/lcm_tp_sharing.py \
+    --model facebook/opt-125m --tp-sizes 4 3 --result-dir /path/to/new-results
+```
+
+The script starts fresh engines sequentially in both directions. It checks
+external prefix hits, reuse of decode-written tokens, and greedy continuations
+against cold references. It sets `ignore_eos=True` to cross the decode-writeback
+boundary and checks the actual output lengths. It is a correctness test, not
+a throughput benchmark.
 
 The list may contain positive integer TP sizes. Sharing requires a Store TP that
 is at least the local TP and divisible by it. LBHNC, LBNHC, BLHNC, BLNHC, LHBNC,
@@ -246,7 +281,9 @@ Cache groups marked `prefix_cacheable=False` are excluded from shared-layout
 validation, Store transfers, and prefix lookup. Unsupported layouts in participating
 groups use the rank-local fallback.
 
-When `enable_store_tp_lcm` is absent or false, `prefill_tp_sizes` has no effect.
+When `enable_store_tp_lcm` is absent or false, neither `tp_sizes` nor
+`prefill_tp_sizes` has any effect. An invalid active list uses the rank-local
+fallback, including when a valid legacy list is also present.
 
 **Proxy:**
 
@@ -322,6 +359,16 @@ Set `tenant_id` in the Mooncake JSON config when different vLLM deployments shou
 
 Strict isolation requires a Mooncake master started with `--enable_multi_tenants=true` and a tenant quota policy that registers each tenant. Non-default `tenant_id` also requires a Mooncake version whose `MooncakeDistributedStore.setup()` accepts the `tenant_id` parameter. In `standalone-store` mode, start the external `mooncake_client` with the matching tenant id because that process owns the real store client.
 
+### Early Receive Reporting
+
+By default, a completed load is reported to the scheduler with the output of a later step, so the request is scheduled several steps after its KV cache has been loaded, and the delay grows with the PP size. Set `enable_early_recv` to report successful loads before that output. Failed loads are still reported with the step output.
+
+```bash
+--kv-transfer-config '{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both","enable_early_recv":true}'
+```
+
+PP > 1 is supported, unlike with NixlConnector (pull). See [Early Receive Reporting](nixl_connector_usage.md#early-receive-reporting) for the other supported setups and the polling overhead.
+
 ## Environment Variables
 
 | Variable | Description | Default |
@@ -361,13 +408,16 @@ booleans, negatives, strings, and floats, are ignored with a warning.
 
 ### Lookup timeout and circuit breaker
 
-Prefix lookups (blocking, async, and arrival-time prefetch) wait at most
-`lookup_timeout_s` (see below), including time queued on the lookup executor.
-A timeout or lookup error returns a cache miss so the request computes locally.
-Only lookups that reached the store count as failures; lookups that expire
-while queued behind others do not. After 3 consecutive failures, lookups are
-skipped for 30 seconds. After the cooldown, a single probe lookup either closes
-the breaker or reopens it.
+Prefix lookups (blocking, async, and arrival-time prefetch) are sent to worker
+rank 0 as soon as they are made and run concurrently there, on
+`lookup_server_threads` workers. Each waits at most `lookup_timeout_s` (see
+below), including time queued on rank 0. A timeout or lookup error returns a
+cache miss so the request computes locally. Rank 0 drops a lookup still queued
+just before the scheduler stops waiting for it, without querying the store;
+that also returns a miss, but since it says nothing about the store it does not
+count as a failure. After 3 consecutive failures, lookups are skipped for 30
+seconds. After the cooldown, a single probe lookup either closes the breaker or
+reopens it.
 
 This bounds the scheduler's wait for prefix lookup. It does not cancel a master
 RPC already running inside the worker or apply to KV loads and saves. Store
@@ -379,7 +429,8 @@ reset waits at most 60 seconds.
 - `lookup_async` (bool): Run the external prefix-cache lookup on a background thread without waiting for its result. With a positive `lookup_prefetch_limit`, lookup starts as soon as the request is added to the scheduler, so it overlaps the time the request waits in the queue. GPU KV allocation and loading still happen through the scheduler. Default: `false`.
 - `lookup_prefetch_limit` (int): Maximum number of arrival-time lookups in flight. Beyond it, a request is looked up when the scheduler first reaches it; scheduler lookups are not capped. Set to a positive value to enable arrival-time lookup. Default: `0` (disabled).
 - `lookup_prefetch_ttl_s` (float): Maximum age of a completed async lookup result, measured from when its RPC returned. Older results are looked up again, as are lookups whose token/hash range changed. Pending lookups use the separate lookup timeout above. Default: `2.0` seconds.
-- `lookup_timeout_s` (float): Maximum wait for a prefix lookup, including executor queue time. Default: `1.0` seconds.
+- `lookup_timeout_s` (float): Maximum wait for a prefix lookup, including time queued on worker rank 0. Default: `1.0` seconds.
+- `lookup_server_threads` (int): Number of prefix lookups worker rank 0 runs at once. Default: `4`.
 - `lookup_rpc_port` (int): Custom port for the ZMQ lookup RPC socket. Default: `0`.
 - `custom_mem_pool` (str): Optional Mooncake allocator for the GPU KV cache.
   `"NVLINK"` is used in the [EGM deployment example](#standalone-egm-over-nvlink);
@@ -387,8 +438,11 @@ reset waits at most 60 seconds.
   incompatible with sleep mode and the CuMem allocator.
 - `cache_prefix` (str): Namespace prepended to every store key. Different prefixes isolate cached blocks, even for identical prompts. Set to `"auto"` to derive a deployment fingerprint automatically (see below). Other strings remain literal custom prefixes. Default: `""` (no prefix; existing key format).
 - `save_decode_cache` (bool): Enable offloading decode tokens' KV cache. A `kv_consumer` does not save during prefill; when decode starts, it fills any missing block-aligned prompt prefix before appending completed decode blocks. Default: `false`.
-- `store_tp_size` (int): Common Store TP for divisible heterogeneous-TP
-  sharing. See [Sharing one Store across multiple Prefill TP sizes](#sharing-one-store-across-multiple-prefill-tp-sizes).
+- `store_tp_size` (int): Common Store TP, divisible by every participating local TP,
+  for heterogeneous-TP
+  sharing. See [Sharing one Store across Prefill and Decode TP sizes](#sharing-one-store-across-prefill-and-decode-tp-sizes).
+- `colocate_pipeline_stages` (bool): With pipeline parallelism, put every stage's object for a chunk on the same Mooncake segment, chosen from the chunk hash and weighted by segment capacity, so the stages are offloaded to the same SSD and evicted together. Applies when `pipeline_parallel_size > 1` and no preferred segment is configured; a full segment falls back to Mooncake's own placement. Default: `true`.
+- `master_metrics_url` (str): Master metrics endpoint that `colocate_pipeline_stages` reads the segment list and capacities from, refreshed every 60 seconds. Default: `http://<master host>:9003/metrics` (the master's `--http_metrics_port`).
 
 #### Automatic cache prefix
 

@@ -577,6 +577,25 @@ def test_lookup_hybrid_full_plus_mamba_no_overrun():
     assert masks == coord.load_mask(hs, token_len=hit)
 
 
+def test_junction_marks_full_attention_hit_cut_by_mamba():
+    """A session turn shares the previous prompt's head, but the store holds
+    the Mamba state only at that prompt's end. The lookup reports the
+    full-attention hit as the junction, where the recompute must retain the
+    state; without it no later turn hits the head."""
+    groups = [_group(["L0"], _full(16)), _group(["L1"], _mamba_align(16))]
+    coord = _make_coord(groups, hash_block_size=16)
+    hs = _hashes(6)
+    head = {(0, bytes(h)) for h in hs[:4]}
+
+    cmap = ExternalCachedBlockPool(16, head)
+    _masks, hit, junction = coord.find_cache_hit_and_junction(hs, 96, cmap)
+    assert (hit, junction) == (0, 64)
+
+    cmap = ExternalCachedBlockPool(16, head | {(1, bytes(hs[3]))})
+    _masks, hit, junction = coord.find_cache_hit_and_junction(hs, 96, cmap)
+    assert (hit, junction) == (64, 0)
+
+
 @pytest.mark.cpu_test
 def test_lookup_and_store_masks_match():
     groups = [

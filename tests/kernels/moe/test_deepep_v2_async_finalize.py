@@ -2,8 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Contract tests for DeepEPV2PrepareAndFinalize.
 
-Hermetic: fake buffer/event, single process, no GPU collectives — only
-requires deep_ep to be importable.
+Uses a fake buffer and event in a single process.
 
   T1 finalize_async  -> combine is issued with async_with_compute_stream=True
                         and the join is deferred to the receiver, which waits
@@ -15,27 +14,29 @@ requires deep_ep to be importable.
 """
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 
+import vllm.model_executor.layers.fused_moe.prepare_finalize.deepep_v2 as _dv2
 from vllm.config import CUDAGraphMode
-from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
-from vllm.utils.import_utils import has_deep_ep_v2
-
-requires_deep_ep_v2 = pytest.mark.skipif(
-    not has_deep_ep_v2(),
-    reason="Requires DeepEP v2 (ElasticBuffer)",
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.all2all_utils import (
+    maybe_make_prepare_finalize,
 )
-
-if has_deep_ep_v2():
-    import vllm.model_executor.layers.fused_moe.prepare_finalize.deepep_v2 as _dv2
-    from vllm.model_executor.layers.fused_moe.prepare_finalize.deepep_v2 import (
-        DeepEPV2PrepareAndFinalize,
-    )
-    from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
-        TopKWeightAndReduceContiguous,
-    )
+from vllm.model_executor.layers.fused_moe.config import (
+    FusedMoEConfig,
+    FusedMoEParallelConfig,
+    FusedMoEQuantConfig,
+    RoutingMethodType,
+)
+from vllm.model_executor.layers.fused_moe.prepare_finalize.deepep_v2 import (
+    DeepEPV2PrepareAndFinalize,
+)
+from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
+    TopKWeightAndReduceContiguous,
+)
 
 
 class _FakeEvent:
@@ -100,7 +101,63 @@ def _run(pf, output: torch.Tensor, do_async: bool):
     return fn(output, empty, weights, ids, False, TopKWeightAndReduceContiguous())
 
 
-@requires_deep_ep_v2
+@pytest.mark.parametrize(
+    "mode,dtype,hidden,quant_dtype,block_shape,native_fp8,wire",
+    [
+        ("fp8", torch.bfloat16, 128, None, None, False, True),
+        ("auto", torch.bfloat16, 128, None, None, False, False),
+        ("fp8", torch.bfloat16, 96, None, None, False, False),
+        ("fp8", torch.float16, 128, None, None, False, False),
+        ("fp8", torch.bfloat16, 128, "mxfp8", None, False, False),
+        ("fp8", torch.bfloat16, 128, "nvfp4", None, False, False),
+        ("fp8", torch.bfloat16, 128, torch.float8_e4m3fn, [128, 128], True, False),
+    ],
+)
+def test_fp8_wire_only_replaces_bf16_dispatch(
+    monkeypatch, mode, dtype, hidden, quant_dtype, block_shape, native_fp8, wire
+):
+    monkeypatch.setenv("VLLM_DEEPEP_V2_DISPATCH_DTYPE", mode)
+    parallel = FusedMoEParallelConfig(
+        tp_size=1,
+        pcp_size=1,
+        dp_size=2,
+        ep_size=2,
+        tp_rank=0,
+        pcp_rank=0,
+        dp_rank=0,
+        ep_rank=0,
+        sp_size=1,
+        use_ep=True,
+        all2all_backend="deepep_v2",
+        enable_eplb=False,
+    )
+    moe = FusedMoEConfig(
+        num_experts=2,
+        num_logical_experts=2,
+        num_local_experts=1,
+        experts_per_token=1,
+        hidden_dim=hidden,
+        intermediate_size=128,
+        moe_parallel_config=parallel,
+        activation=MoEActivation.SILU,
+        routing_method=RoutingMethodType.TopK,
+        in_dtype=dtype,
+        device="cpu",
+        max_num_tokens=32,
+    )
+    manager = Mock(rank=0, world_size=2, dp_world_size=2)
+    manager.get_handle.return_value = _FakeBuffer(torch.empty((0, hidden), dtype=dtype))
+    quant = FusedMoEQuantConfig.make(
+        quant_dtype, block_shape=block_shape, weight_dtype="int4" if wire else None
+    )
+    pf = maybe_make_prepare_finalize(moe, quant, all2all_manager=manager)
+    assert isinstance(pf, DeepEPV2PrepareAndFinalize)
+    assert pf.fp8_wire is wire
+    assert manager.get_handle.call_args.args[0]["use_fp8_dispatch"] is (
+        native_fp8 or wire
+    )
+
+
 @pytest.mark.parametrize("defer_globalize", [False, True])
 def test_prepare_keeps_nonexpanded_layout_across_capture_transitions(
     monkeypatch, defer_globalize
@@ -154,7 +211,7 @@ def test_prepare_keeps_nonexpanded_layout_across_capture_transitions(
         call = pf.buffer.calls[-1]
         assert call["do_expand"] is False
         assert call["do_cpu_sync"] is False
-        assert call["num_max_tokens_per_rank"] == 4
+        assert call["num_max_tokens_per_rank"] == 16
 
         # The receiver may run after capture and the forward context change.
         capturing = not capturing
@@ -169,7 +226,6 @@ def test_prepare_keeps_nonexpanded_layout_across_capture_transitions(
         assert meta.rank_expert_offset == (4 if defer_globalize else None)
 
 
-@requires_deep_ep_v2
 def test_prepare_masks_tensor_wide_scale_after_nonexpanded_dispatch(monkeypatch):
     """A tensor-wide scale must ignore uninitialized rows past the receive tail."""
     tokens = torch.ones(3, 8, dtype=torch.bfloat16)
@@ -205,7 +261,6 @@ def test_prepare_masks_tensor_wide_scale_after_nonexpanded_dispatch(monkeypatch)
     assert quantize_scales[0] is masked_scale
 
 
-@requires_deep_ep_v2
 def test_finalize_async_defers_join_to_receiver():
     out_src = torch.full((4, 8), 7.0, dtype=torch.bfloat16)
     pf = _make_pf(out_src)
@@ -218,7 +273,6 @@ def test_finalize_async_defers_join_to_receiver():
     assert torch.equal(dst, out_src)
 
 
-@requires_deep_ep_v2
 def test_finalize_async_under_dbo_uses_sync_combine(monkeypatch):
     monkeypatch.setattr(_dv2, "dbo_enabled", lambda: True)
     out_src = torch.full((4, 8), 7.0, dtype=torch.bfloat16)
@@ -231,7 +285,6 @@ def test_finalize_async_under_dbo_uses_sync_combine(monkeypatch):
     assert torch.equal(dst, out_src)
 
 
-@requires_deep_ep_v2
 def test_finalize_sync():
     out_src = torch.full((4, 8), 7.0, dtype=torch.bfloat16)
     pf = _make_pf(out_src)

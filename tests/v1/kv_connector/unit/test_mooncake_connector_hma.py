@@ -8,6 +8,7 @@ send trimming, and group-count invariant checking in _build_transfer_params.
 
 import asyncio
 import ctypes
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -145,7 +146,9 @@ def test_get_sw_clipped_blocks():
     sw_blocks = list(range(100, 120))
     block_ids = (fa_blocks, sw_blocks)
 
-    clipped = scheduler.get_sw_clipped_blocks(block_ids)
+    clipped = scheduler.get_sw_clipped_blocks(
+        block_ids, SimpleNamespace(single_token_output=False)
+    )
 
     # FA: untouched (blocks_per_sw[0] = 0)
     assert clipped[0] == fa_blocks
@@ -174,7 +177,9 @@ def test_get_sw_clipped_blocks_noop_no_hma():
     assert scheduler._is_hma_required is False
 
     block_ids = ([1, 2, 3],)
-    clipped = scheduler.get_sw_clipped_blocks(block_ids)
+    clipped = scheduler.get_sw_clipped_blocks(
+        block_ids, SimpleNamespace(single_token_output=False)
+    )
     assert clipped == [[1, 2, 3]]
 
 

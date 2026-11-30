@@ -20,7 +20,10 @@ from vllm.models.glm5next.common.sparse_indexer import (
     _decode_topk_seq_lens,
     _fill_causal_indices,
     _fill_short_decode_causal_indices,
+    _gather_kpool_prefill,
     _gather_workspace_shapes,
+    _is_short_prefill,
+    _resolve_kpool_decode_layout,
     _scatter_decode_tokens_by_request,
     kv_cache_as_quant_view,
 )
@@ -65,6 +68,9 @@ def _kpool_compress_insert(
     kpool: int,
     head_dim: int,
     round_scale: bool,
+    positions: torch.Tensor | None = None,
+    tail_kv_cache: torch.Tensor | None = None,
+    tail_slot_mapping: torch.Tensor | None = None,
 ) -> None:
     """Pool `kpool` consecutive tokens into one fp8 K and write at pool slots.
 
@@ -73,24 +79,24 @@ def _kpool_compress_insert(
     intra-pool tokens are -1. Every position is treated as a pool-completion
     candidate and non-completions are masked off inside the kernel. Compacting
     the valid rows first costs two device syncs on the eager prefill path and
-    buys nothing numerically. Assumes pool-aligned chunk starts.
+    buys nothing numerically. Pools crossing a chunk boundary use the tail.
     """
     n = slot_mapping.shape[0]
-    # No pool can complete in a batch smaller than one pool; also keeps the
-    # clamped gather indices below in bounds.
-    if n < kpool:
+    if n == 0:
         return
-    pos = torch.arange(n, device=k.device)
-    valid = slot_mapping >= 0
-    # Drop pools whose start falls before the batch (leading padding); their
-    # gate/k data is undefined anyway.
-    write_mask = valid & (pos >= kpool - 1)
-    offs = torch.arange(kpool, device=k.device)
-    idx = (pos - (kpool - 1)).clamp_min(0)[:, None] + offs[None, :]
+    keys, scores, write_mask = _gather_kpool_prefill(
+        k,
+        gate_score,
+        slot_mapping,
+        kpool,
+        positions,
+        tail_kv_cache,
+        tail_slot_mapping,
+    )
     kpool_ops.kpool_compress_and_write_cache(
         kv_cache,
-        k[idx],  # [n, kpool, head_dim]
-        gate_score[idx],
+        keys,
+        scores,
         ape,
         slot_mapping.to(torch.int64),
         pool_size=kpool,
@@ -251,6 +257,11 @@ def sparse_attn_indexer_kpool(
             if n_prefill > 0:
                 # decode tokens are batched first; prefill tokens follow.
                 prefill_slice = slice(num_decode_tokens, num_tokens)
+                tail_meta = None
+                if tail_kv_cache is not None and tail_prefix is not None:
+                    tail_meta = attn_metadata.get(_resolve_layer_name(tail_prefix))
+                if tail_meta is not None:
+                    assert isinstance(tail_meta, DeepseekV32IndexerMetadata)
                 _kpool_compress_insert(
                     k[prefill_slice],
                     gate_score[prefill_slice],
@@ -260,24 +271,28 @@ def sparse_attn_indexer_kpool(
                     index_kpool,
                     head_dim,
                     round_scale=(scale_fmt is not None),
+                    positions=positions[prefill_slice]
+                    if positions is not None
+                    else None,
+                    tail_kv_cache=tail_kv_cache,
+                    tail_slot_mapping=(
+                        tail_meta.slot_mapping[prefill_slice]
+                        if tail_meta is not None
+                        else None
+                    ),
                 )
-                # Persist each request's incomplete prefill pool so decode can
-                # finish it, including after PD transfer. Tail slots use
-                # ``pos % kpool`` within the request's tail block. Processing
-                # only the batch's trailing tokens would miss all but the last
-                # request in a multi-request prefill.
-                if tail_kv_cache is not None and tail_prefix is not None:
-                    tail_meta = attn_metadata.get(_resolve_layer_name(tail_prefix))
-                    if tail_meta is not None:
-                        assert isinstance(tail_meta, DeepseekV32IndexerMetadata)
-                        kpool_ops.kpool_seed_tail_cache(
-                            tail_kv_cache,
-                            k[prefill_slice],
-                            gate_score[prefill_slice],
-                            tail_meta.slot_mapping[prefill_slice],
-                            index_kpool,
-                            head_dim,
-                        )
+                # Seed only after compression has consumed the previous tail.
+                # Persist the incomplete pool for the next local step.
+                # External starts require this history in the transferred tail.
+                if tail_meta is not None:
+                    kpool_ops.kpool_seed_tail_cache(
+                        tail_kv_cache,
+                        k[prefill_slice],
+                        gate_score[prefill_slice],
+                        tail_meta.slot_mapping[prefill_slice],
+                        index_kpool,
+                        head_dim,
+                    )
         else:
             # standard: per-token fp8 quant + scatter (all tokens).
             assert scale_fmt is not None
@@ -314,25 +329,14 @@ def sparse_attn_indexer_kpool(
         # Short sequences select every pool, so skip sparse scoring and fill
         # the top-k buffer with all causal token indices. The index-K cache was
         # already written above.
-        n_prefill_sf = num_tokens - num_decode_tokens
-        # Host-side short-prefill predicate: max_prefill_seq_len is computed
-        # in the metadata builder (exact for prefill rows) and equals
-        # positions[prefill_slice].max() + 1, so this replaces a
-        # positions.max().item() device sync per layer. -1 (unknown metadata)
-        # falls back to the device-side check.
-        if prefill_metadata.max_prefill_seq_len >= 0:
-            short_prefill = (
-                n_prefill_sf > 0
-                and positions is not None
-                and prefill_metadata.max_prefill_seq_len <= topk_tokens
-            )
-        else:
-            short_prefill = (
-                n_prefill_sf > 0
-                and positions is not None
-                and int(positions[num_decode_tokens:num_tokens].max().item()) + 1
-                <= topk_tokens
-            )
+        short_prefill = _is_short_prefill(
+            prefill_metadata,
+            attn_metadata_narrowed.max_seq_len,
+            positions,
+            num_decode_tokens,
+            num_tokens,
+            topk_tokens,
+        )
         if short_prefill:
             # short_prefill is only True when positions is not None (above),
             # but narrow explicitly for the indexer below.
@@ -487,22 +491,11 @@ def sparse_attn_indexer_kpool(
             # Kpool writes must recover the original request grouping after the
             # indexer's flattened decode path. Host metadata avoids a CUDA graph
             # sync when choosing the uniform or padded layout.
-            per_req_lens = decode_metadata.per_req_decode_lens
-            if per_req_lens is not None:
-                use_uniform = (
-                    decode_metadata.decode_is_uniform
-                    and num_decode_tokens
-                    == num_requests * decode_metadata.write_max_decode_len
-                )
-                group_lens = per_req_lens
-                lmax = decode_metadata.write_max_decode_len
-            else:
-                # Legacy metadata without per-request lens: fall back to the
-                # host-side requires_padding flag. Unreached now (per-request
-                # lens is always populated for decode), kept defensive.
-                use_uniform = not decode_metadata.requires_padding
-                group_lens = decode_metadata.decode_lens
-                lmax = int(decode_metadata.decode_lens.max().item())
+            use_uniform, group_lens, lmax = _resolve_kpool_decode_layout(
+                decode_metadata,
+                num_requests,
+                num_decode_tokens,
+            )
             if not use_uniform:
                 # Non-uniform decode_lens (mixed plain-decode + spec-verify, or
                 # a variable MTP-verify batch): scatter actual tokens into a

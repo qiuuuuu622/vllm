@@ -283,6 +283,13 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
     ) -> torch.Tensor:
         return self.model.compute_logits(hidden_states, spec_step_idx=spec_step_idx)
 
+    def compute_draft_logits_local(
+        self, hidden_states: torch.Tensor, spec_step_idx: int
+    ) -> torch.Tensor:
+        return self.model.compute_logits_local(
+            hidden_states, spec_step_idx=spec_step_idx
+        )
+
     def get_draft_top_tokens(
         self, hidden_states: torch.Tensor, spec_step_idx: int
     ) -> torch.Tensor:

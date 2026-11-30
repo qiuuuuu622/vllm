@@ -18,7 +18,7 @@ from vllm.compilation.breakable_cudagraph import (
     is_breakable_cudagraph_enabled,
 )
 from vllm.compilation.counter import compilation_counter
-from vllm.compilation.cuda_graph import CUDAGraphStat, CUDAGraphWrapper
+from vllm.compilation.cuda_graph import CUDAGraphWrapper
 from vllm.compilation.cudagraph_pool import (
     capture_outside_cumem_pool,
     capture_pool,
@@ -46,6 +46,7 @@ from vllm.utils.torch_utils import current_stream
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.hisparse.binding import unbind_hisparse_caches
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.metrics.cudagraph import CUDAGraphStat
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cp_utils import prepare_dcp_local_seq_lens
@@ -64,6 +65,10 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.ubatch_utils import UBatchRunner
 
 logger = init_logger(__name__)
+
+# Most bytes of the persistent logits rows that FULL uniform-decode graphs
+# compute in-graph; wider decode graphs leave the LM head to the sampler.
+CAPTURED_LOGITS_MAX_BYTES = 64 << 20
 
 
 class AttentionState(NamedTuple):
@@ -148,10 +153,11 @@ class CudaGraphManager:
     Uniform decode batches of query length `q` take graphs of `n` requests, for
     each `q` in `decode_query_lens` and `n` in `decode_request_sizes` (default
     `decode_cudagraph_capture_request_sizes`) up to the requests `q` maps to.
-    With `varlen_decode` (adaptive verification) they take token-keyed graphs of
-    `get_varlen_decode_cudagraph_token_sizes` instead. Other batches, and all
-    batches when one routine runs every batch, take token-keyed graphs of
-    `prefill_cudagraph_capture_token_sizes`.
+    With `varlen_decode` (adaptive verification), decode batches that mix query
+    lengths take token-keyed graphs of `get_varlen_decode_cudagraph_token_sizes`;
+    uniform ones, which verify every draft, keep the graphs above. Other
+    batches, and all batches when one routine runs every batch, take token-keyed
+    graphs of `prefill_cudagraph_capture_token_sizes`.
     """
 
     def __init__(
@@ -326,7 +332,7 @@ class CudaGraphManager:
                         num_active_loras=num_active_loras,
                     )
                 )
-        elif capture_decode:
+        if capture_decode:
             # Attention backends size CUDA graph buffers and pick graph-compatible
             # paths by the recorded max (e.g. FA3 max_num_splits, FlashInfer's
             # CUDA graph decode wrappers), so a wider graph would compute wrongly.
@@ -545,9 +551,27 @@ class CudaGraphManager:
         self._graphs_captured = True
 
     def captured_token_counts(self) -> list[int]:
-        """Sorted token counts with a captured graph, ignoring LoRA variants."""
+        """Sorted token counts of the token-keyed graphs, which mixed batches
+        pad to, ignoring LoRA variants."""
         return sorted(
-            {desc.num_tokens for desc in self.graphs if desc.num_active_loras == 0}
+            {
+                desc.num_tokens
+                for desc in self.graphs
+                if desc.num_active_loras == 0 and desc.uniform_token_count is None
+            }
+        )
+
+    def captured_decode_request_counts(self, query_len: int) -> list[int]:
+        """Sorted request counts of the uniform decode graphs of `query_len`,
+        ignoring LoRA variants."""
+        return sorted(
+            {
+                desc.num_reqs
+                for desc in self.graphs
+                if desc.num_active_loras == 0
+                and desc.uniform_token_count == query_len
+                and desc.num_reqs is not None
+            }
         )
 
     def dispatch(
@@ -656,6 +680,9 @@ class ModelCudaGraphManager(CudaGraphManager):
         self.aux_hidden_states: list[torch.Tensor] = []
         self.use_aux_hidden_state_outputs = False
         self.intermediate_tensors: IntermediateTensors | None = None
+        # Logits rows of the FULL uniform-decode graphs that compute them.
+        self.logits: torch.Tensor | None = None
+        self.logits_descs: set[BatchExecutionDescriptor] = set()
 
     def capture(
         self,
@@ -670,8 +697,16 @@ class ModelCudaGraphManager(CudaGraphManager):
         use_aux_hidden_state_outputs: bool = False,
         lora_capture_hook: Callable[[int, int, int], None] | None = None,
         progress_bar_desc: str = "Capturing CUDA graphs",
+        capture_logits: bool = False,
+        capture_local_logits: bool = False,
     ) -> None:
-        """Capture CUDA graphs for model forward pass."""
+        """Capture CUDA graphs for model forward pass.
+
+        With `capture_logits`, FULL uniform-decode graphs whose logits rows fit
+        `CAPTURED_LOGITS_MAX_BYTES` also compute the sampler's logits of every
+        token (`captured_logits`), so the LM head and its gather replay with
+        the forward instead of launching after it.
+        """
         self.use_aux_hidden_state_outputs = use_aux_hidden_state_outputs
         if self.use_breakable_cg:
             self.init_breakable_cg_runner(model)
@@ -735,6 +770,43 @@ class ModelCudaGraphManager(CudaGraphManager):
                     )
                 for k, v in intermediate_tensors.tensors.items():
                     self.intermediate_tensors[k][:num_tokens] = v
+
+        decode_tokens = [
+            d.num_tokens
+            for d in self._capture_descs.get(CUDAGraphMode.FULL, [])
+            if d.uniform_token_count is not None
+        ]
+
+        def store_capture_logits(desc: BatchExecutionDescriptor) -> None:
+            """Compute the logits of a FULL uniform-decode graph's tokens into
+            the persistent rows, allocated by the first (eager) warmup."""
+            num_tokens = desc.num_tokens
+            if not (
+                capture_logits
+                and self.is_last_pp_rank
+                and desc.cg_mode == CUDAGraphMode.FULL
+                and desc.uniform_token_count is not None
+                and desc.num_ubatches == 1
+            ):
+                return
+            assert self.hidden_states is not None
+            compute_fn = (
+                model.compute_logits_local
+                if capture_local_logits
+                else model_state.compute_sample_logits
+            )
+            if self.logits is None:
+                if torch.cuda.is_current_stream_capturing():
+                    return
+                row = compute_fn(self.hidden_states[:1])
+                row_bytes = row.shape[1] * row.element_size()
+                rows = min(max(decode_tokens), CAPTURED_LOGITS_MAX_BYTES // row_bytes)
+                self.logits = row.new_empty((rows, row.shape[1]))
+            if num_tokens > self.logits.shape[0]:
+                return
+            self.logits[:num_tokens] = compute_fn(self.hidden_states[:num_tokens])
+            if torch.cuda.is_current_stream_capturing():
+                self.logits_descs.add(desc)
 
         def create_forward_fn(
             desc: BatchExecutionDescriptor,
@@ -857,6 +929,7 @@ class ModelCudaGraphManager(CudaGraphManager):
                     return None
 
                 store_capture_output(num_tokens, model_output)
+                store_capture_logits(desc)
 
             return forward_fn
 
@@ -876,6 +949,14 @@ class ModelCudaGraphManager(CudaGraphManager):
         if not self.use_aux_hidden_state_outputs:
             return hidden_states
         return hidden_states, [x[: desc.num_tokens] for x in self.aux_hidden_states]
+
+    def captured_logits(self, desc: BatchExecutionDescriptor) -> torch.Tensor | None:
+        """The logits of every token that the FULL graph of `desc` computed,
+        or None when it leaves them to the sampler."""
+        if desc not in self.logits_descs:
+            return None
+        assert self.logits is not None
+        return self.logits[: desc.num_tokens]
 
 
 def set_dcp_capture_context(
@@ -1125,7 +1206,11 @@ def _extrapolate_full_graph_memory(mem_samples: list[int], total_graphs: int) ->
 def _init_minimal_kv_cache_for_profiling(runner: "GPUModelRunner") -> None:
     """Allocate the smallest KV cache that still lets every graph be captured."""
     from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
-    from vllm.v1.core.kv_cache_planning import get_kv_cache_groups_from_builder
+    from vllm.v1.core.kv_cache_planning import (
+        _build_decoupled_ssm_kv_cache_config,
+        _has_decoupled_ssm_groups,
+        get_kv_cache_groups_from_builder,
+    )
 
     builder = get_kv_cache_config_builder(runner.vllm_config)
     kv_cache_groups = get_kv_cache_groups_from_builder(
@@ -1136,9 +1221,19 @@ def _init_minimal_kv_cache_for_profiling(runner: "GPUModelRunner") -> None:
         min(runner.max_num_reqs, runner.compilation_config.max_cudagraph_capture_size)
         or 1
     )
-    minimal_config = builder.get_kv_cache_config_from_groups(
-        runner.vllm_config, kv_cache_groups, num_blocks=min_blocks
-    )
+    if _has_decoupled_ssm_groups(kv_cache_groups):
+        # Profiling captures throwaway graphs only; avoid allocating the full
+        # production SSM state pool during CUDA graph memory estimation.
+        minimal_config = _build_decoupled_ssm_kv_cache_config(
+            runner.vllm_config,
+            kv_cache_groups,
+            attn_num_blocks=min_blocks,
+            ssm_num_blocks=min_blocks + 1,
+        )
+    else:
+        minimal_config = builder.get_kv_cache_config_from_groups(
+            runner.vllm_config, kv_cache_groups, num_blocks=min_blocks
+        )
 
     runner.initialize_kv_cache(minimal_config, is_profiling=True)
     runner.cache_config.num_gpu_blocks = minimal_config.num_blocks
@@ -1152,6 +1247,10 @@ def _teardown_profiling_state(runner: "GPUModelRunner") -> None:
         runner.model_state._mamba_ctx = None
     if hasattr(runner, "kv_caches"):
         runner.kv_caches.clear()
+    if hasattr(runner, "primary_kv_caches"):
+        runner.primary_kv_caches.clear()
+    if hasattr(runner, "ssm_kv_caches"):
+        runner.ssm_kv_caches.clear()
     if hasattr(runner, "attn_groups"):
         runner.attn_groups.clear()
     if hasattr(runner, "kv_cache_config"):

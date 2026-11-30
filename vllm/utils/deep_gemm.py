@@ -40,10 +40,10 @@ _DEEPGEMM_BLACKWELL_EXCLUDED_MODEL_TYPES: dict[str, tuple[int, ...]] = {
 }
 
 
-def get_paged_mqa_page_sizes() -> tuple[int, ...]:
-    """KV page sizes (in cache entries) the paged-MQA logits kernels take (only
-    64 on SM120); larger storage blocks are split into one of these."""
-    return (64,) if current_platform.is_device_capability_family(120) else (32, 64)
+def supports_paged_mqa_block_size(arch_major: int, block_kv: int) -> bool:
+    """Query the loaded native library; older builds omit the capability."""
+    probe = getattr(_import_deep_gemm(), "supports_paged_mqa_block_size", None)
+    return probe is not None and probe(arch_major, block_kv)
 
 
 def should_auto_disable_deep_gemm(model_type: str | None) -> bool:
@@ -253,6 +253,24 @@ _transform_sf_into_required_layout_impl: Callable[..., Any] | None = None
 _get_k_grouped_mn_major_tma_aligned_packed_ue8m0_tensor_impl: (
     Callable[..., Any] | None
 ) = None
+
+
+def get_sm120_fp8_calibration_policy(
+    requested: tuple[int, int],
+) -> tuple[int, int] | None:
+    """Verify calibration overrides against the native library used by fp8_gemm_nt."""
+    probe = getattr(_import_deep_gemm(), "get_sm120_fp8_calibration_policy", None)
+    policy = None
+    if probe is not None:
+        swap, split = probe()
+        policy = (swap, split)
+    if (policy is None and requested != (16, 0)) or (
+        policy is not None and policy != requested
+    ):
+        raise RuntimeError(
+            f"Requested SM120 FP8 policy {requested}, loaded DeepGEMM reports {policy}"
+        )
+    return policy
 
 
 @functools.cache

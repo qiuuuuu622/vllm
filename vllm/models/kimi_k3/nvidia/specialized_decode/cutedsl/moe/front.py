@@ -530,8 +530,7 @@ class SharedFront:
         return bool(self.plans[batch][5])
 
     def gated(self, batch):
-        """`EARLY_ROUTE` batches: their split-K shared expert runs on the urgent
-        side stream and their tail does not join it (`PreparedMoE.finish`)."""
+        """Use the urgent stream alongside early-released routed experts."""
         return batch in self.early
 
     def shared_expert(self, x, tail):

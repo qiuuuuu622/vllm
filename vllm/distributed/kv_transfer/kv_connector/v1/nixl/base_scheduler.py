@@ -107,7 +107,14 @@ class NixlBaseConnectorScheduler:
         )
 
         # Set by `bind_kv_cache_manager`, see `_num_prefill_backoff_tokens`.
-        self._kv_cache_manager: KVCacheManager
+        self._kv_cache_manager: KVCacheManager | None = None
+        # Whether P/D loads of a prefix-cached Mamba model stop at the state
+        # checkpoint. P and D must agree on it.
+        self._mamba_checkpoint_cut: bool = bool(
+            vllm_config.kv_transfer_config.get_from_extra_config(
+                "mamba_checkpoint_cut", True
+            )
+        )
 
         logger.info("Initializing NIXL Scheduler %s", engine_id)
         if vllm_config.scheduler_config.disable_hybrid_kv_cache_manager:
@@ -126,6 +133,11 @@ class NixlBaseConnectorScheduler:
         self._reqs_need_recv: dict[
             ReqId, tuple[Request, BlockIds, tuple[int, ...], bool]
         ] = {}
+        # Whole-request pulls of Mooncake direct-decode split loads: the blocks
+        # and the per-group blocks before them.
+        self._recv_fallbacks: dict[ReqId, tuple[BlockIds, tuple[int, ...]]] = {}
+        # Per-group blocks a split load's Mooncake part covers, by request.
+        self._direct_load_prefix_blocks: dict[ReqId, dict[int, int]] = {}
         self._reqs_need_save: dict[ReqId, Request] = {}
         # Reqs to send and their expiration time
         self._reqs_need_send: dict[ReqId, float] = {}
@@ -204,6 +216,9 @@ class NixlBaseConnectorScheduler:
             self._nixl_handshake_listener_t.join()
             self._nixl_handshake_listener_t = None
 
+    def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
+        self._kv_cache_manager = kv_cache_manager
+
     def on_new_request(self, request: "Request") -> None:
         """Track a request that may need heartbeats."""
         params = request.kv_transfer_params
@@ -264,7 +279,10 @@ class NixlBaseConnectorScheduler:
                     del self._heartbeat_by_engine[engine_id]
 
     def get_exchange_clipped_blocks(
-        self, block_ids: BlockIds, clip_ssm: bool = True
+        self,
+        block_ids: BlockIds,
+        request: "Request",
+        clip_ssm: bool = True,
     ) -> BlockIds:
         """Clip a request's block lists down to the transferable blocks.
 
@@ -302,7 +320,7 @@ class NixlBaseConnectorScheduler:
                 and blocks
                 and (n_spec_blocks := self._ssm_spec_blocks[i]) is not None
             ):
-                blocks = clip_ssm_state_blocks(blocks, n_spec_blocks)
+                blocks = clip_ssm_state_blocks(blocks, n_spec_blocks, request)
             clipped.append(blocks)
         return tuple(clipped)
 
@@ -412,21 +430,24 @@ class NixlBaseConnectorScheduler:
             self.vllm_config.num_reprefillable_tokens,
         )
 
-    def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
-        self._kv_cache_manager = kv_cache_manager
-
     def _num_prefill_backoff_tokens(self, num_prompt_tokens: int) -> int:
         """Trailing prompt tokens the prefiller skips and the decoder
         recomputes: `_prefill_backoff()`, widened for a prefix-cached Mamba
         model down to the last checkpoint a local prefill would cache. P then
         backs off up to one block and sends a state that sits on a checkpoint;
         D recomputes the tail and caches that state, so later D-local turns of
-        the conversation hit it."""
+        the conversation hit it. The tail is a prefill on D, which takes a
+        data-parallel decode group off FULL decode CUDA graphs for that step;
+        `mamba_checkpoint_cut: false` keeps the cut at `_prefill_backoff()` for
+        deployments without D-local turns."""
         backoff = self._prefill_backoff()
         if backoff and num_prompt_tokens <= backoff:
             return 0
+        if not self._mamba_checkpoint_cut:
+            return backoff
         # A prefill of n tokens checkpoints at or below n - 1; shift n so the
         # cut also clears a wider backoff window (multi-module MTP).
+        assert self._kv_cache_manager is not None
         checkpoint = self._kv_cache_manager.get_state_checkpoint_tokens(
             num_prompt_tokens - backoff + 1
         )
@@ -539,7 +560,7 @@ class NixlBaseConnectorScheduler:
 
             assert req.kv_transfer_params is not None
             clipped_block_id_groups = self.get_exchange_clipped_blocks(
-                new_block_id_groups, clip_ssm=False
+                new_block_id_groups, req, clip_ssm=False
             )
             meta.add_new_req_to_save(
                 request_id=req_id,
@@ -573,12 +594,14 @@ class NixlBaseConnectorScheduler:
             awaiting_kvs,
         ) in self._reqs_need_recv.items():
             assert req.kv_transfer_params is not None
+            fallback = self._recv_fallbacks.pop(req_id, None)
             meta.add_new_req_to_recv(
                 request_id=req_id,
                 local_block_ids=block_ids,
                 kv_transfer_params=req.kv_transfer_params,
                 local_num_computed_blocks=cached,
                 awaiting_kvs=awaiting_kvs,
+                fallback=fallback,
             )
 
         if self.use_host_buffer:
@@ -613,6 +636,8 @@ class NixlBaseConnectorScheduler:
 
         # Clear the list once workers start the transfers
         self._reqs_need_recv.clear()
+        self._recv_fallbacks.clear()
+        self._direct_load_prefix_blocks.clear()
         self._reqs_in_batch = set()
         self._reqs_not_processed = set()
         self._reqs_need_send = {}

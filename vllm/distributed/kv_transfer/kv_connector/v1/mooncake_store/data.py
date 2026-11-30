@@ -15,6 +15,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
     KVConnectorWorkerMetadata,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.direct_read import (
+    RemoteDirectReadSpec,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (
     KeyMetadata,
     RankLocalStoreLayout,
@@ -211,11 +214,16 @@ class MooncakeLookupResult:
         tail_key_boundaries: Hash boundary used to store each cache group's
             tail block when `hit_length` does not identify its store key.
             There is one entry per group for every nonzero hit.
+        shared_prefix_boundary: Longest single-group hit when a
+            sparse-retention group (Mamba, sliding window) cut `hit_length`,
+            else 0. The scheduler pins it as the request's shared-prefix
+            junction so the recompute retains that group's state there.
 
     """
 
     hit_length: int
     tail_key_boundaries: tuple[TailKeyBoundary, ...] = ()
+    shared_prefix_boundary: int = 0
 
 
 @dataclass(slots=True)
@@ -227,6 +235,10 @@ class LoadSpec:
     can_load: bool
     token_len: int = 0
     tail_key_boundaries: tuple[TailKeyBoundary, ...] = ()
+    # Optional subset of store group indices to load (None loads all store groups).
+    group_ids: tuple[int, ...] | None = None
+    # Validated cross-topology direct-read plan (None uses local store layouts).
+    remote_direct_read: RemoteDirectReadSpec | None = None
 
 
 @dataclass(slots=True)
@@ -428,6 +440,8 @@ class MooncakeStoreConnectorMetadata(KVConnectorMetadata):
         self.requests: list[ReqMeta] = []
         self.unfinished_request_ids = unfinished_request_ids
         self.preempted_req_ids = preempted_req_ids
+        # The loads were sent to start_early_load_kv() when the step was scheduled.
+        self.loads_started_early = False
 
     def add_request(self, req_meta: ReqMeta) -> None:
         self.requests.append(req_meta)

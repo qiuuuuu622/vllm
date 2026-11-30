@@ -12,6 +12,7 @@ and worker classes; the connector classes here only forward calls.
 * `NixlConnector` – backward-compatible alias for `NixlPullConnector`.
 """
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -379,6 +380,8 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
 class NixlPullConnector(NixlBaseConnector):
     """Pull-based (READ) NIXL KV transfer connector."""
 
+    connector_worker: NixlPullConnectorWorker | None
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -415,6 +418,35 @@ class NixlPullConnector(NixlBaseConnector):
         assert isinstance(self.connector_worker, NixlPullConnectorWorker)
         assert isinstance(self._connector_metadata, NixlConnectorMetadata)
         self.connector_worker.start_load_kv(self._connector_metadata)
+
+    def has_pending_recving(self) -> bool:
+        assert self.connector_worker is not None
+        return self.connector_worker.has_pending_recving()
+
+    def poll_finished_recving(self) -> set[str]:
+        assert self.connector_worker is not None
+        return self.connector_worker.poll_finished_recving()
+
+    # Mooncake direct-decode split loads (see nixl/direct_load.py).
+    def set_direct_load_prefix_blocks(
+        self, req_id: str, prefix_blocks: Mapping[int, int]
+    ) -> None:
+        assert isinstance(self.connector_scheduler, NixlPullConnectorScheduler)
+        self.connector_scheduler.set_direct_load_prefix_blocks(req_id, prefix_blocks)
+
+    def set_direct_load_fallback(
+        self, request: "Request", blocks: "KVCacheBlocks"
+    ) -> None:
+        assert isinstance(self.connector_scheduler, NixlPullConnectorScheduler)
+        self.connector_scheduler.set_direct_load_fallback(request, blocks)
+
+    def resolve_direct_load(self, req_id: str, ok: bool) -> bool:
+        assert isinstance(self.connector_worker, NixlPullConnectorWorker)
+        return self.connector_worker.resolve_direct_load(req_id, ok)
+
+    def pop_direct_load_fallbacks(self) -> KVConnectorTransferResults:
+        assert isinstance(self.connector_worker, NixlPullConnectorWorker)
+        return self.connector_worker.pop_direct_load_fallbacks()
 
 
 class NixlPushConnector(NixlBaseConnector):
@@ -455,6 +487,25 @@ class NixlPushConnector(NixlBaseConnector):
         assert self.connector_worker is not None
         assert isinstance(self._connector_metadata, NixlConnectorMetadata)
         self.connector_worker.start_load_kv(self._connector_metadata)
+
+    def handle_preemptions(self, kv_connector_metadata: KVConnectorMetadata) -> None:
+        """Settle chunk WRITEs of preempted and aborted requests before their
+        blocks are reused."""
+        assert self.connector_worker is not None
+        assert isinstance(kv_connector_metadata, NixlConnectorMetadata)
+        self.connector_worker.handle_preemptions(kv_connector_metadata)
+
+    def wait_for_save(self) -> None:
+        """Publish chunk jobs after this step's model execution is enqueued."""
+        super().wait_for_save()
+        assert self.connector_worker is not None
+        assert isinstance(self._connector_metadata, NixlConnectorMetadata)
+        self.connector_worker.finish_chunk_step(self._connector_metadata)
+
+    def set_direct_bypass_prefix_tokens(self, req_id: str, num_tokens: int) -> None:
+        """Advance chunked-push start past prefix tokens bypassed via Mooncake."""
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.set_direct_bypass_prefix_tokens(req_id, num_tokens)
 
 
 # Backward compatibility: NixlConnector is the pull-based connector.

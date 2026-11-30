@@ -11,15 +11,17 @@ import torch
 import torch.distributed as dist
 
 import vllm.envs as envs
-from vllm.config import get_current_vllm_config
+from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.distributed import get_dp_group, get_ep_group, get_pcp_group
 from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
 from vllm.distributed.utils import StatelessProcessGroup
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.utils.flashinfer import (
+    has_flashinfer_moe_ep_nccl,
     has_flashinfer_nvlink_one_sided,
     has_flashinfer_nvlink_two_sided,
+    has_flashinfer_rdma_moe_alltoall,
 )
 from vllm.utils.import_utils import (
     check_moonep_system_support,
@@ -40,20 +42,6 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
-class PassThroughAll2AllManager(All2AllManagerBase):
-    """Placeholder for `all2all_backend="passthrough"`.
-
-    The MoE backend dispatches and combines itself, so there is no all2all to
-    manage.
-    """
-
-    def get_handle(self, kwargs):
-        raise RuntimeError(
-            "passthrough has no all2all handle: dispatch and combine run "
-            "inside the MoE backend."
-        )
-
-
 class AgRsAll2AllManager(All2AllManagerBase):
     """An implementation of all2all communication based on
     all-gather (dispatch) and reduce-scatter (combine).
@@ -61,10 +49,19 @@ class AgRsAll2AllManager(All2AllManagerBase):
 
     def __init__(self, cpu_group, tcp_store_group=None):
         super().__init__(cpu_group, tcp_store_group)
-        self.use_ep = get_current_vllm_config().parallel_config.enable_expert_parallel
+        vllm_config = get_current_vllm_config_or_none()
+        self.use_ep = (
+            vllm_config.parallel_config.enable_expert_parallel
+            if vllm_config is not None
+            else True
+        )
 
     def _get_comm_group(self, is_sequence_parallel: bool) -> Any:
         if is_sequence_parallel:
+            # With one DP and PCP rank the EP group is the TP group, whose
+            # communicator also holds the TP-only PCIe DMA ring.
+            if self.dp_world_size == 1 and get_pcp_group().world_size == 1:
+                return self.tp_group
             return get_ep_group()
         if self.dp_world_size > 1:
             if self.use_ep and get_pcp_group().world_size > 1:
@@ -200,6 +197,22 @@ class AgRsAll2AllManager(All2AllManagerBase):
 
     def destroy(self):
         pass
+
+
+class PassThroughAll2AllManager(AgRsAll2AllManager):
+    """All2All manager for `all2all_backend="passthrough"`.
+
+    Passthrough MoE backends dispatch and combine internally. Layers that fall
+    back to non-passthrough experts (such as unquantized MTP layers in a
+    quantized model) inherit AllGather/ReduceScatter collectives with zero
+    upfront buffer allocation.
+    """
+
+    def get_handle(self, kwargs):
+        raise RuntimeError(
+            "passthrough has no all2all handle: dispatch and combine run "
+            "inside the MoE backend."
+        )
 
 
 class DeepEPAll2AllManagerBase(All2AllManagerBase):
@@ -1379,3 +1392,144 @@ class MoonEPAll2AllManager(All2AllManagerBase):
             for _, handle in self.handle_cache._cache.items():
                 handle.destroy()
             self.handle_cache._cache.clear()
+
+
+class FlashInferEPLLAll2AllManager(All2AllManagerBase):
+    """All2All over FlashInfer `moe_ep` NCCL-EP low-latency dispatch.
+
+    `get_handle` returns a `flashinfer.moe_ep` Fleet, one per MoE sizing, whose
+    NCCL communicator spans vLLM's EP group. The Fleet draws its transport
+    buffers from the torch caching allocator, so they count against vLLM's
+    memory budget.
+
+    A NCCL-EP receive that waits longer than `NCCL_EP_TIMEOUT_MS` traps the
+    kernel on every waiting rank. Its built-in default (about 80 s) is shorter
+    than a peer's first-use kernel compilation can take, so it defaults to
+    10 minutes here; only a peer that never arrives reaches it.
+    """
+
+    DEFAULT_TIMEOUT_MS = 10 * 60 * 1000
+
+    def __init__(self, cpu_group, tcp_store_group=None):
+        assert has_flashinfer_moe_ep_nccl(), (
+            "flashinfer_ep_low_latency requires flashinfer.moe_ep with the "
+            "NCCL-EP transport (nccl.ep from the nccl-extensions wheel)."
+        )
+        # Read by nccl.ep when the Fleet creates its EP group.
+        os.environ.setdefault("NCCL_EP_TIMEOUT_MS", str(self.DEFAULT_TIMEOUT_MS))
+        super().__init__(cpu_group, tcp_store_group)
+        self.handle_cache = Cache()
+
+    def get_handle(self, kwargs: dict[str, Any]) -> Any:
+        def _create(**kw: Any) -> Any:
+            from flashinfer.moe_ep import (
+                BootstrapConfig,
+                EpAlgorithm,
+                EpLayout,
+                FleetAlgoKnobAllocator,
+                FleetParams,
+                create_fleet,
+            )
+
+            bootstrap = BootstrapConfig(
+                world_size=self.world_size,
+                rank=self.rank,
+                process_group=get_ep_group().device_group,
+                device=torch.accelerator.current_device_index(),
+            )
+            params = FleetParams(
+                num_experts=kw["num_experts"],
+                max_tokens_per_rank=kw["max_tokens_per_rank"],
+                token_hidden_size=kw["hidden"],
+                dtype_bytes=2,
+                algorithm=EpAlgorithm.LOW_LATENCY,
+                layout=EpLayout.EXPERT_MAJOR,
+            )
+            return create_fleet(
+                bootstrap,
+                params,
+                [FleetAlgoKnobAllocator(torch_caching=True)],
+                backend="nccl_ep",
+            )
+
+        return self.handle_cache.get_or_create(kwargs, _create)
+
+    def destroy(self) -> None:
+        with self.handle_cache._lock:
+            fleets = list(self.handle_cache._cache.values())
+            self.handle_cache._cache.clear()
+        for fleet in fleets:
+            with suppress(Exception):
+                fleet.destroy()
+
+
+class FlashInferRdmaAll2AllManager(All2AllManagerBase):
+    """All2All communication using FlashInfer SM120 pure-RDMA MoE AlltoAll.
+
+    Uses NCCL GIN/GDAKI via `flashinfer.comm.RdmaMoeAlltoAll` with a Gloo
+    control group for collective setup and teardown. Buffers are shared across
+    MoE layers via `handle_cache`, with an optional `slot_id` dimension so DBO
+    microbatches each own an independent buffer without pending-hook conflicts.
+    """
+
+    def __init__(self, cpu_group, tcp_store_group=None):
+        assert has_flashinfer_rdma_moe_alltoall(), (
+            "FlashInfer SM120 pure-RDMA MoE AlltoAll API not found. "
+            "Install a FlashInfer build containing flashinfer.comm.RdmaMoeAlltoAll."
+        )
+        super().__init__(cpu_group, tcp_store_group)
+        self.handle_cache = Cache()
+
+    @staticmethod
+    def _build_config(dispatch_dtype: str) -> Any:
+        from flashinfer.comm import RdmaMoeAlltoAllConfig
+
+        combine_dtype = envs.VLLM_FLASHINFER_RDMA_COMBINE_DTYPE
+        comm_mode = envs.VLLM_FLASHINFER_RDMA_COMM_MODE
+        combine_reduction = envs.VLLM_FLASHINFER_RDMA_COMBINE_REDUCTION
+        traffic_class = envs.VLLM_FLASHINFER_RDMA_TRAFFIC_CLASS
+        return RdmaMoeAlltoAllConfig(
+            communication_dtype=combine_dtype,
+            communication_mode=comm_mode,
+            traffic_class=traffic_class,
+            combine_reduction=combine_reduction,
+            dispatch_dtype=(
+                None if dispatch_dtype == combine_dtype else dispatch_dtype
+            ),
+        )
+
+    def get_handle(self, kwargs: dict[str, Any]) -> Any:
+        from flashinfer.comm import RdmaMoeAlltoAll
+
+        config = kwargs.get("config") or self._build_config(kwargs["dispatch_dtype"])
+        capacity = int(kwargs["num_max_dispatch_tokens_per_rank"])
+        hidden = int(kwargs["hidden"])
+        num_experts = int(kwargs["num_experts"])
+        slot_id = int(kwargs.get("slot_id", 0))
+
+        cache_kwargs = dict(
+            num_max_dispatch_tokens_per_rank=capacity,
+            hidden=hidden,
+            num_experts=num_experts,
+            config=config,
+            slot_id=slot_id,
+        )
+        logger.debug("FlashInfer RDMA all2all args %s", cache_kwargs)
+
+        def _create(**kw: Any) -> Any:
+            return RdmaMoeAlltoAll(
+                group=self.cpu_group,
+                num_max_dispatch_tokens_per_rank=kw["num_max_dispatch_tokens_per_rank"],
+                hidden=kw["hidden"],
+                num_experts=kw["num_experts"],
+                config=kw["config"],
+            )
+
+        return self.handle_cache.get_or_create(cache_kwargs, _create)
+
+    def destroy(self) -> None:
+        with self.handle_cache._lock:
+            handles = list(self.handle_cache._cache.values())
+            self.handle_cache._cache.clear()
+        for handle in handles:
+            handle.close()

@@ -23,8 +23,9 @@ def compute_mhc_num_splits(input_size: int, num_tokens: int) -> int:
 
 def compute_mhc_pre_num_splits(input_size: int, num_tokens: int) -> int:
     splits = compute_mhc_num_splits(input_size, num_tokens)
-    # Bound both GEMM and fused-normalization specializations during startup.
-    return 1 if splits == 1 else 4 if splits <= 4 else 16
+    # Bound both GEMM and fused-normalization specializations during startup; small
+    # batches whose estimate reaches 64 keep that many slices to fill the SMs.
+    return 1 if splits == 1 else 4 if splits <= 4 else 16 if splits < 64 else 64
 
 
 class MHCPreNormKernel(VllmJitKernel["MHCPreNormKernel.CompileKey"]):

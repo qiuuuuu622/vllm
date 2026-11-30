@@ -67,12 +67,11 @@ import torch
 from cutlass import Float32, Int32, Int64, Uint32
 from cutlass.cute.runtime import make_fake_stream, make_ptr
 
+from vllm.cute_utils.codecs import load_s32
 from vllm.models.common.ops.moe_tail_fusion.primitives import (
     current_cu_stream,
     load_global_u32x4,
 )
-
-from .codecs import load_s32
 
 THREADS = 1024
 WARPS = THREADS // 32

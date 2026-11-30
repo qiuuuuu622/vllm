@@ -137,9 +137,11 @@ def _split(
     num_prefill_checkpoint_blocks: int = 0,
     max_num_scheduled_tokens: int = 16384,
     num_hash_lookahead_tokens: int = 0,
+    retention_interval: int = 0,
 ) -> int:
     """Call the real `Scheduler._mamba_block_aligned_split` on a stub self."""
     stub = SimpleNamespace(
+        mamba_retention_interval=retention_interval,
         block_size=MAMBA_BLOCK_SIZE,
         cache_config=SimpleNamespace(block_size=MAMBA_BLOCK_SIZE),
         num_hash_lookahead_tokens=num_hash_lookahead_tokens,
@@ -180,6 +182,21 @@ def test_internal_checkpoint_split(
         )
         == expected
     )
+
+
+@pytest.mark.parametrize("tail,expected", [(1, 3216), (2, 3218), (8, 3224)])
+def test_internal_checkpoint_keeps_one_token_logit_shape(tail, expected) -> None:
+    prompt_len = 3216 + tail
+    (request,) = create_requests(1, num_tokens=prompt_len, block_size=ATTN_BLOCK_SIZE)
+
+    def split(budget):
+        return _split(
+            request, budget, partial_hit=True, num_prefill_checkpoint_blocks=1
+        )
+
+    assert split(prompt_len) == expected
+    request.num_computed_tokens = 3216
+    assert split(tail) == tail
 
 
 def test_partial_checkpoint_resume_stops_at_mamba_block_boundary() -> None:
@@ -427,3 +444,29 @@ def test_junction_stop_is_floored_to_the_block_grid(resume_at: int) -> None:
         num_prefill_checkpoint_blocks=1,
     )
     assert resume_at + num_new == junction // MAMBA_BLOCK_SIZE * MAMBA_BLOCK_SIZE
+
+
+@pytest.mark.parametrize(
+    ("interval", "expected_ends"),
+    [
+        (0, [16000, 19200, 20000]),
+        (3 * MAMBA_BLOCK_SIZE, [14400, 19200, 20000]),
+        (16 * MAMBA_BLOCK_SIZE, [16000, 19200, 20000]),
+    ],
+)
+def test_chunks_end_at_the_last_retained_checkpoint(interval, expected_ends) -> None:
+    """With periodic retention only states at multiples of the interval are
+    kept, so a chunk spanning one ends there and later prompts that share the
+    prefix hit up to it (#91)."""
+    prompt_len = 20000
+    (request,) = create_requests(1, num_tokens=prompt_len, block_size=ATTN_BLOCK_SIZE)
+    ends = []
+    while request.num_computed_tokens < prompt_len:
+        num_new = _split(
+            request,
+            min(16384, prompt_len - request.num_computed_tokens),
+            retention_interval=interval,
+        )
+        request.num_computed_tokens += num_new
+        ends.append(request.num_computed_tokens)
+    assert ends == expected_ends

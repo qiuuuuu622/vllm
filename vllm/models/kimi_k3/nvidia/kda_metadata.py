@@ -331,6 +331,7 @@ class KimiK3KDAMetadataBuilder(GDNAttentionMetadataBuilder):
         spec_request_indices = None
         spec_token_start = None
         non_spec_token_start = None
+        non_spec_req_indices_gpu: torch.Tensor | None = None
         if num_spec_decodes == 0:
             # V2 already excludes prefills from full decode graphs via has_prefill.
             # Classify first chunks as prefills to mask recycled state;
@@ -432,12 +433,20 @@ class KimiK3KDAMetadataBuilder(GDNAttentionMetadataBuilder):
                 spec_sequence_masks_gpu = async_tensor_h2d(
                     spec_sequence_masks_cpu, device=query_start_loc.device
                 )
+                # Compute row index tensors on CPU and transfer asynchronously
+                # once to avoid repeated synchronous CPU-mask GPU indexing.
+                spec_req_indices_gpu = async_tensor_h2d(
+                    spec_sequence_masks_cpu.nonzero(as_tuple=True)[0],
+                    dtype=torch.int64,
+                    device=query_start_loc.device,
+                )
+                non_spec_req_indices_gpu = async_tensor_h2d(
+                    active_non_spec_mask_cpu.nonzero(as_tuple=True)[0],
+                    dtype=torch.int64,
+                    device=query_start_loc.device,
+                )
                 if self.use_recoverssm:
-                    spec_request_indices = async_tensor_h2d(
-                        spec_sequence_masks_cpu.nonzero(as_tuple=True)[0],
-                        dtype=torch.int32,
-                        device=query_start_loc.device,
-                    )
+                    spec_request_indices = spec_req_indices_gpu.to(torch.int32)
                 spec_token_masks = torch.repeat_interleave(
                     spec_sequence_masks_gpu,
                     query_lens,
@@ -460,13 +469,13 @@ class KimiK3KDAMetadataBuilder(GDNAttentionMetadataBuilder):
                 # Native spec uses one state slot per step. RecoverSSM keeps
                 # only the current checkpoint slot.
                 spec_state_indices_tensor = block_table_tensor[
-                    spec_sequence_masks_cpu, : self.spec_state_slots
-                ]
-                non_spec_state_indices_tensor = block_table_tensor[
-                    active_non_spec_mask_cpu, 0
-                ]
+                    :, : self.spec_state_slots
+                ].index_select(0, spec_req_indices_gpu)
+                non_spec_state_indices_tensor = block_table_tensor[:, 0].index_select(
+                    0, non_spec_req_indices_gpu
+                )
 
-                spec_query_lens = query_lens[spec_sequence_masks_cpu]
+                spec_query_lens = query_lens.index_select(0, spec_req_indices_gpu)
                 spec_query_start_loc = torch.zeros(
                     num_spec_decodes + 1,
                     dtype=torch.int32,
@@ -478,7 +487,9 @@ class KimiK3KDAMetadataBuilder(GDNAttentionMetadataBuilder):
                     out=spec_query_start_loc[1:],
                 )
                 if num_prefills > 0:
-                    non_spec_query_lens = query_lens[active_non_spec_mask_cpu]
+                    non_spec_query_lens = query_lens.index_select(
+                        0, non_spec_req_indices_gpu
+                    )
                     non_spec_query_start_loc = torch.zeros(
                         non_spec_query_lens.size(0) + 1,
                         dtype=torch.int32,
@@ -504,7 +515,9 @@ class KimiK3KDAMetadataBuilder(GDNAttentionMetadataBuilder):
                     non_spec_query_start_loc = None
                     non_spec_query_start_loc_cpu = None
 
-                num_accepted_tokens = num_accepted_tokens[spec_sequence_masks_cpu]
+                num_accepted_tokens = num_accepted_tokens.index_select(
+                    0, spec_req_indices_gpu
+                )
 
             if self.use_recoverssm:
                 assert self.recoverssm_num_accepted_tokens is not None
@@ -518,7 +531,10 @@ class KimiK3KDAMetadataBuilder(GDNAttentionMetadataBuilder):
         if num_prefills > 0:
             has_initial_state = m.compute_num_computed_tokens() > 0
             if num_spec_decodes > 0:
-                has_initial_state = has_initial_state[active_non_spec_mask_cpu]
+                assert non_spec_req_indices_gpu is not None
+                has_initial_state = has_initial_state.index_select(
+                    0, non_spec_req_indices_gpu
+                )
                 assert non_spec_query_start_loc_cpu is not None
             nums_dict, batch_ptr, token_chunk_offset_ptr = (
                 compute_causal_conv1d_metadata(

@@ -921,6 +921,24 @@ def test_varlen_decode_graph_takes_bounded_decode_batches_only(monkeypatch):
     assert dispatch(_DECODE_QUERY_LEN + 1).cg_mode == CUDAGraphMode.PIECEWISE
 
 
+def test_varlen_decode_keeps_uniform_decode_graphs(monkeypatch):
+    """Under adaptive verification, a batch that verifies every draft is a
+    uniform decode batch: it replays the decode graph of its request count
+    rather than padding to the next token-keyed graph."""
+    manager = _make_spec_decode_manager(monkeypatch, varlen_decode=True)
+
+    desc = manager.dispatch(
+        num_reqs=1,
+        num_tokens=_DECODE_QUERY_LEN,
+        uniform_token_count=_DECODE_QUERY_LEN,
+        num_active_loras=0,
+        max_query_len=_DECODE_QUERY_LEN,
+    )
+    assert desc.cg_mode == CUDAGraphMode.FULL
+    assert desc.uniform_token_count == _DECODE_QUERY_LEN
+    assert desc.num_tokens == _DECODE_QUERY_LEN
+
+
 @pytest.mark.parametrize(
     "adaptive,num_tokens,has_prefill,decode_eligible,dp_size,peer_query_len",
     [

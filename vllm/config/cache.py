@@ -51,6 +51,7 @@ CacheDType = Literal[
     "fp8_inc",
     "fp8_ds_mla",
     "nvfp4_ds_mla",
+    "mxfp6_ds_mla",
     "turboquant_k8v4",
     "turboquant_4bit_nc",
     "turboquant_k3v4_nc",
@@ -190,6 +191,8 @@ class CacheConfig:
     Accepts None (meaning "use default"). After construction, always int."""
     user_specified_block_size: bool = field(default=False, init=False)
     """Whether block_size was explicitly provided. Derived automatically."""
+    user_specified_mamba_block_size: bool = field(default=False, init=False)
+    """Whether mamba_block_size was explicitly provided. Derived automatically."""
     kv_cache_layout: str | None = field(default=None, init=False)
     """Resolved physical KV cache layout name (a `KVCacheLayout` member).
 
@@ -320,6 +323,20 @@ class CacheConfig:
     where a sibling request was observed to resume -- instead of only at the
     prompt tail. Off by default; only takes effect with prefix caching enabled
     and a prefix match unit smaller than the Mamba block size."""
+    decouple_ssm_kv_pages: bool = False
+    """Allocate a dedicated fixed-size SSM/Mamba state pool decoupled from
+    fine-grained attention KV cache pages in hybrid models. Keeps attention
+    blocks at their fine-grained size (for example 64 or 128 tokens) and sizes
+    the SSM state pool for concurrent sequences plus prefix-cache checkpoint
+    slots."""
+    ssm_state_pool_checkpoint_slots: int | None = Field(default=None, ge=0)
+    """Optional number of extra prefix-cache checkpoint slots reserved in the
+    decoupled SSM state pool beyond active sequence slots. When unset, scales
+    automatically with max_num_seqs when prefix caching is enabled."""
+    ssm_state_pool_memory_fraction: float | None = Field(default=None, gt=0, lt=1)
+    """Share of the KV cache memory given to the decoupled SSM state pool. When
+    unset, the pool is sized for max_num_seqs and checkpoint slots, bounded by
+    the full-context equilibrium and 35% of the memory."""
     replayssm_buffer_len: int = Field(default=16, gt=0)
     """ReplaySSM logical history length B. Mamba2 Triton standard decode and
     Gated DeltaNet (Qwen3.5, Qwen4Exp) use B physical rows, at most 32 for Gated
@@ -436,9 +453,13 @@ class CacheConfig:
             # Prefix-caching implementation detail (doesn't affect compiled graph).
             "prefix_match_unit",
             "enable_mamba_shared_prefix_checkpoint",
+            "decouple_ssm_kv_pages",
+            "ssm_state_pool_checkpoint_slots",
+            "ssm_state_pool_memory_fraction",
             "mamba_page_size_padded",
             "skip_page_size_padded",
             "user_specified_block_size",
+            "user_specified_mamba_block_size",
             "_block_size_resolved",
             "_extensible_kv_cache_resolved",
             # Post-init/derived counters
@@ -487,6 +508,12 @@ class CacheConfig:
             self.block_size = self.DEFAULT_BLOCK_SIZE
         else:
             self.user_specified_block_size = True
+        if self.mamba_block_size is not None:
+            self.user_specified_mamba_block_size = True
+        import vllm.envs as envs
+
+        if not self.decouple_ssm_kv_pages and envs.VLLM_DECOUPLE_SSM_KV_PAGES:
+            self.decouple_ssm_kv_pages = True
         return self
 
     @property

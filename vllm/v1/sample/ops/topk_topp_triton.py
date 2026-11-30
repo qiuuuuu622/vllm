@@ -27,6 +27,11 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.math_utils import next_power_of_2
 from vllm.utils.platform_utils import num_compute_units
+from vllm.v1.sample.ops.topk_topp_radix import (
+    apply_top_k_top_p_radix,
+    is_radix_topk_topp_supported,
+    reset_radix_buffer_cache,
+)
 
 _TRITON_TABLE_CACHE: dict[tuple[torch.device], tuple[torch.Tensor, torch.Tensor]] = {}
 _TRITON_BUFFER_CACHE: dict[tuple[torch.device, torch.dtype, int], torch.Tensor] = {}
@@ -1664,6 +1669,15 @@ def apply_top_k_top_p_triton(
     else:
         p_ptr = logits  # Dummy pointer (won't be read)
 
+    if is_radix_topk_topp_supported(logits):
+        return apply_top_k_top_p_radix(
+            logits,
+            k_ptr if topk_enabled else None,
+            p_ptr if topp_enabled else None,
+            mask_value=mask_value,
+            has_topp_only_rows=has_topp_only_rows,
+        )
+
     num_sm = num_compute_units(logits.device.index)
 
     # At small batch sizes the monolithic kernel's standalone top-p path is
@@ -1725,4 +1739,5 @@ def reset_buffer_cache():
     _TRITON_BUFFER_CACHE.clear()
     _TRITON_TABLE_CACHE.clear()
     _TRITON_SPLIT_CACHE.clear()
+    reset_radix_buffer_cache()
     torch.accelerator.empty_cache()

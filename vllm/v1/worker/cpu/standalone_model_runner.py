@@ -85,6 +85,7 @@ from vllm.v1.worker.utils import (
     copy_kv_cache_blocks_inplace,
     get_uniform_decode_token_count,
     raise_if_nan_logits,
+    split_device_kv_caches_by_pool,
 )
 
 logger = init_logger(__name__)
@@ -424,9 +425,13 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
                 kv_cache_allocation_context=kv_cache_allocation_context,
                 attn_groups=(group for groups in self.attn_groups for group in groups),
             )
-        self.kv_caches = [
-            cache for cache in kv_caches_dict.values() if cache.device == self.device
-        ]
+        (
+            self.kv_caches,
+            self.primary_kv_caches,
+            self.ssm_kv_caches,
+        ) = split_device_kv_caches_by_pool(
+            kv_caches_dict, self.kv_cache_config, self.device
+        )
         self.model_state.initialize_kv_cache(self.kv_cache_config, self.block_tables)
         if is_profiling:
             self.kv_connector = NO_OP_KV_CONNECTOR
@@ -710,10 +715,22 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
         # Apply copy-on-write block copies for partial prefix-cache hits, after
         # zeroing new blocks and before the forward pass reads them.
         if scheduler_output.kv_cache_block_copies:
+            primary_copy_caches = (
+                self.primary_kv_caches
+                if self.kv_cache_config.has_decoupled_ssm_pool
+                else self.kv_caches
+            )
             copy_kv_cache_blocks_inplace(
-                self.kv_caches,
+                primary_copy_caches,
                 self.kv_cache_config.num_blocks,
                 scheduler_output.kv_cache_block_copies,
+            )
+        if scheduler_output.ssm_kv_cache_block_copies:
+            assert self.kv_cache_config.ssm_num_blocks is not None
+            copy_kv_cache_blocks_inplace(
+                self.ssm_kv_caches,
+                self.kv_cache_config.ssm_num_blocks,
+                scheduler_output.ssm_kv_cache_block_copies,
             )
 
     def gather_batch_req_state(
@@ -916,11 +933,23 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
     ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
         block_tables = self.block_tables.get_dummy_block_tables(input_batch.num_reqs)
         if valid_state_slots:
-            state_slots = torch.arange(
-                1, input_batch.num_reqs + 1, dtype=torch.int32, device=self.device
+            seq_idx = torch.arange(
+                input_batch.num_reqs, dtype=torch.int32, device=self.device
             )
-            for block_table in block_tables:
-                block_table[:, 0].copy_(state_slots)
+            primary_blocks = self.kv_cache_config.num_blocks
+            ssm_blocks = self.kv_cache_config.ssm_num_blocks
+            for block_table, group in zip(
+                block_tables, self.kv_cache_config.kv_cache_groups, strict=True
+            ):
+                pool_blocks = (
+                    ssm_blocks
+                    if group.ssm_state_pool and ssm_blocks is not None
+                    else primary_blocks
+                )
+                if pool_blocks > 1:
+                    block_table[:, 0].copy_(1 + (seq_idx % (pool_blocks - 1)))
+                else:
+                    block_table[:, 0].zero_()
         slot_mappings = self.block_tables.get_dummy_slot_mappings(
             input_batch.num_tokens
         )
@@ -1321,6 +1350,10 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
         self.kv_block_zeroer = None
         if hasattr(self, "kv_caches"):
             self.kv_caches.clear()
+        if hasattr(self, "primary_kv_caches"):
+            self.primary_kv_caches.clear()
+        if hasattr(self, "ssm_kv_caches"):
+            self.ssm_kv_caches.clear()
         if hasattr(self, "attn_groups"):
             self.attn_groups.clear()
         if hasattr(self, "kv_cache_config"):

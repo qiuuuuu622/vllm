@@ -5,12 +5,17 @@ from typing import Any
 
 import torch
 
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kFp8DynamicTokenSym,
+)
 from vllm.model_executor.warmup.jit_warmup import kernel_launcher
 from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     LaunchSpec,
     TritonWarmupTensor,
     VllmTritonJitKernel,
 )
+from vllm.models.common.ops.fp8_token_quant import FP8_E4M3_MAX, FP8_E4M3_MIN_SCALE
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import next_power_of_2
@@ -222,3 +227,125 @@ def fused_q_kv_rmsnorm(
 
 
 _FUSED_Q_KV_RMSNORM_KERNEL = FusedQKVRMSNormKernel()
+
+
+@triton.jit
+def _fused_q_kv_rmsnorm_fp8_quant_kernel(
+    q_ptr,
+    q_fp8_ptr,
+    q_scale_ptr,
+    q_weight_ptr,
+    q_in_stride,
+    q_out_stride,
+    kv_ptr,
+    kv_out_ptr,
+    kv_weight_ptr,
+    kv_in_stride,
+    kv_out_stride,
+    eps,
+    Q_SIZE: tl.constexpr,
+    KV_SIZE: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+    MIN_SCALE: tl.constexpr,
+    launch_pdl: tl.constexpr,
+):
+    token_idx = tl.program_id(0).to(tl.int64)
+    pid_task = tl.program_id(1)
+    block = tl.arange(0, BLOCK_SIZE)
+
+    if pid_task == 0:
+        mask = block < Q_SIZE
+        w = tl.load(q_weight_ptr + block, mask=mask, other=0.0).to(tl.float32)
+        if launch_pdl:
+            tl.extra.cuda.gdc_wait()
+            tl.extra.cuda.gdc_launch_dependents()
+        row_in = q_ptr + token_idx * q_in_stride
+        x = tl.load(row_in + block, mask=mask, other=0.0).to(tl.float32)
+        variance = tl.sum(x * x, axis=0) / Q_SIZE
+        rrms = tl.rsqrt(variance + eps)
+        # Preserve the input-dtype rounding boundary before dynamic FP8 quant.
+        yq = (x * rrms * w).to(q_ptr.dtype.element_ty).to(tl.float32)
+        yq_masked = tl.where(mask, yq, 0.0)
+        amax = tl.max(tl.abs(yq_masked), axis=0)
+        scale = tl.maximum(tl.math.div_rn(amax, FP8_MAX), MIN_SCALE)
+        q_fp8 = tl.clamp(tl.math.div_rn(yq_masked, scale), -FP8_MAX, FP8_MAX).to(
+            q_fp8_ptr.dtype.element_ty
+        )
+        tl.store(q_fp8_ptr + token_idx * q_out_stride + block, q_fp8, mask=mask)
+        tl.store(q_scale_ptr + token_idx, scale)
+    else:
+        mask = block < KV_SIZE
+        w = tl.load(kv_weight_ptr + block, mask=mask, other=0.0).to(tl.float32)
+        if launch_pdl:
+            tl.extra.cuda.gdc_wait()
+            tl.extra.cuda.gdc_launch_dependents()
+        row_in = kv_ptr + token_idx * kv_in_stride
+        x = tl.load(row_in + block, mask=mask, other=0.0).to(tl.float32)
+        variance = tl.sum(x * x, axis=0) / KV_SIZE
+        rrms = tl.rsqrt(variance + eps)
+        ykv = x * rrms * w
+        tl.store(
+            kv_out_ptr + token_idx * kv_out_stride + block,
+            ykv.to(kv_out_ptr.dtype.element_ty),
+            mask=mask,
+        )
+
+
+def fused_q_kv_rmsnorm_fp8_quant(
+    qr: torch.Tensor,
+    kv: torch.Tensor,
+    q_weight: torch.Tensor,
+    kv_weight: torch.Tensor,
+    eps: float,
+) -> tuple[QuantizedActivation, torch.Tensor]:
+    """Fused Q+KV RMSNorm that emits `qr` directly as dynamic per-token FP8.
+
+    Shared by `q_b_proj` and sparse `indexer.wq_b` so `q_c` is normalized and
+    quantized once per token.
+    """
+    assert qr.ndim == 2 and kv.ndim == 2
+    assert qr.shape[0] == kv.shape[0], (
+        f"token dim mismatch: qr={qr.shape}, kv={kv.shape}"
+    )
+    assert qr.stride(-1) == 1 and kv.stride(-1) == 1
+    assert q_weight.is_contiguous() and kv_weight.is_contiguous()
+
+    rows, q_size = qr.shape
+    kv_size = kv.shape[1]
+    q_fp8 = torch.empty((rows, q_size), dtype=torch.float8_e4m3fn, device=qr.device)
+    q_scale = torch.empty((rows, 1), dtype=torch.float32, device=qr.device)
+    kv_out = torch.empty(kv.shape, dtype=kv.dtype, device=kv.device)
+    if rows > 0:
+        block_size = next_power_of_2(max(q_size, kv_size))
+        _fused_q_kv_rmsnorm_fp8_quant_kernel[(rows, 2)](
+            qr,
+            q_fp8,
+            q_scale,
+            q_weight,
+            qr.stride(0),
+            q_fp8.stride(0),
+            kv,
+            kv_out,
+            kv_weight,
+            kv.stride(0),
+            kv_out.stride(0),
+            eps,
+            Q_SIZE=q_size,
+            KV_SIZE=kv_size,
+            BLOCK_SIZE=block_size,
+            FP8_MAX=FP8_E4M3_MAX,
+            MIN_SCALE=FP8_E4M3_MIN_SCALE,
+            launch_pdl=current_platform.is_arch_support_pdl(),
+            num_warps=8 if block_size >= 2048 else 4,
+        )
+    return (
+        QuantizedActivation(
+            data=q_fp8,
+            scale=q_scale,
+            orig_dtype=qr.dtype,
+            orig_shape=qr.shape,
+            quant_key=kFp8DynamicTokenSym,
+        ),
+        kv_out,
+    )

@@ -136,6 +136,8 @@ InTreeMoEBackend = Literal[
     "flashinfer_cutlass",
     "flashinfer_cutedsl",
     "flashinfer_moe_ep_cutedsl",
+    "flashinfer_moe_ep_cake",
+    "flashinfer_moe_ep_cake_nvfp4",
     "flashinfer_b12x",
     "b12x",
     "flashinfer_moe_ep_mega_deep_gemm",
@@ -173,12 +175,16 @@ def validate_moe_backend(moe_backend: str) -> None:
 
 FLASHINFER_MOE_EP_CUTEDSL = "flashinfer_moe_ep_cutedsl"
 FLASHINFER_MOE_EP_DEEP_GEMM = "flashinfer_moe_ep_mega_deep_gemm"
+FLASHINFER_MOE_EP_CAKE = "flashinfer_moe_ep_cake"
+FLASHINFER_MOE_EP_CAKE_NVFP4 = "flashinfer_moe_ep_cake_nvfp4"
 
 # Backends implemented by the shared FlashInfer MoE-EP adapter.
 FLASHINFER_MOE_EP_BACKENDS = frozenset(
     {
         FLASHINFER_MOE_EP_CUTEDSL,
         FLASHINFER_MOE_EP_DEEP_GEMM,
+        FLASHINFER_MOE_EP_CAKE,
+        FLASHINFER_MOE_EP_CAKE_NVFP4,
     }
 )
 # Those backends dispatch and combine themselves, so the framework must not
@@ -202,6 +208,7 @@ SparseIndexerTopkBackend = Literal[
     "per_row",
     "flashinfer",
     "flashinfer_gvr2",
+    "flashinfer_sm120",
     "torch",
     "aiter",
 ]
@@ -296,6 +303,8 @@ LinearBackend = Literal[
 
 
 RDNAHybridW4A16PrefillDequantMode = Literal["enable", "disable"]
+FlashInferMoeEpCombineDtype = Literal["bf16", "int8"]
+FlashInferMoeEpRowSchedule = Literal["auto", "m64", "m128"]
 
 
 @config
@@ -368,6 +377,12 @@ class KernelConfig:
       where MXFP4 checkpoints are requantized to NVFP4 at load, or SM107,
       where MXFP4 runs with MXFP8 activations), or with block-FP8 (128x128)
       or MXFP4 weights on Hopper; requires expert parallelism and NVSHMEM
+    - "flashinfer_moe_ep_cake": Use FlashInfer's SM120 Cake persistent
+      MoE-EP megakernel (selects W4A4 NVFP4 `sm120_nvfp4_nvfp4_bf16_cake`
+      on SM120 NVFP4 checkpoints); requires expert parallelism
+    - "flashinfer_moe_ep_cake_nvfp4": Explicitly select FlashInfer's SM120
+      W4A4 NVFP4 Cake MoE-EP megakernel (`sm120_nvfp4_nvfp4_bf16_cake`);
+      requires SM120 and expert parallelism
     - "flashinfer_b12x": Use FlashInfer CuteDSL fused MoE for SM12x
       (RTX Pro 6000 / DGX Spark)
     - "b12x": Use b12x FP4 MoE kernels on SM12x
@@ -417,12 +432,20 @@ class KernelConfig:
     - "cooperative": Use vLLM's cooperative_topk kernel
     - "persistent": Use vLLM's persistent_topk kernel (CUDA and ROCm)
     - "per_row": Use vLLM's top_k_per_row_decode kernel
-    - "flashinfer": Use FlashInfer's top_k_ragged_transform kernel
+    - "flashinfer": Use FlashInfer's top_k_ragged_transform kernel. On the
+      SM100 family, dense-logits prefill also uses deterministic FlashInfer
+      selection when the row width exceeds k and k <= 2048. Ties favor smaller
+      sequence-local indices. Short rows keep their sequence order. Generic DCP
+      also uses this selector for local decode and orders merged global IDs.
     - "flashinfer_gvr2": Use FlashInfer's self-sampling GVR V2 top-k
       (`top_k_varlen(backend="gvr_2")`). SM100 family, fp32 logits, topk in
       {512, 1024, 2048}. Also routes prefill chunks of >= 1024 row-relative
       rows to gvr_2. Its latency depends on the logit distribution (rows with
       strong position skew or many ties at the k-th value are slower)
+    - "flashinfer_sm120": Use FlashInfer's SM120 fused DSA indexer scoring +
+      exact top-k (`dsa_indexer_det_topk(..., backend="sm120")`) for both
+      ragged prefill and paged decode on SM12x GPUs; falls back to auto top-k
+      on dense-logits paths (such as DCP or ShardQ)
     - "torch": Use a plain torch.topk implementation (debug reference)
     - "aiter": Use AITER's top_k_per_row_decode kernel (ROCm gfx950 only,
       requires VLLM_ROCM_USE_AITER)
@@ -503,6 +526,15 @@ class KernelConfig:
     experts' scales on each call, which saves memory (2.57 GiB on
     Qwen3.8-Flash-Next-FP4-Local) at some latency at higher batch sizes."""
 
+    flashinfer_moe_ep_combine_dtype: FlashInferMoeEpCombineDtype = "bf16"
+    """Return wire codec for FlashInfer SM120 Cake MegaMoE (`"bf16"` lossless
+    default, or `"int8"` per-64-element block quantization for lower combine
+    bandwidth)."""
+
+    flashinfer_moe_ep_row_schedule: FlashInferMoeEpRowSchedule = "auto"
+    """Expert tile row schedule for FlashInfer SM120 Cake MegaMoE (`"auto"`
+    per-GPU tile-count model, `"m64"`, or `"m128"`)."""
+
     @field_validator("moe_backend", mode="before")
     @classmethod
     def _normalize_moe_backend(cls, value: Any) -> Any:
@@ -533,6 +565,17 @@ class KernelConfig:
     @field_validator("rdna_hybrid_w4a16_prefill_dequant", mode="before")
     @classmethod
     def _normalize_rdna_hybrid_w4a16_prefill_dequant(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.lower().replace("-", "_")
+        return value
+
+    @field_validator(
+        "flashinfer_moe_ep_combine_dtype",
+        "flashinfer_moe_ep_row_schedule",
+        mode="before",
+    )
+    @classmethod
+    def _normalize_flashinfer_moe_ep_options(cls, value: Any) -> Any:
         if isinstance(value, str):
             return value.lower().replace("-", "_")
         return value

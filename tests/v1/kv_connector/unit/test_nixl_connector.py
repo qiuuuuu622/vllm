@@ -2592,6 +2592,7 @@ def recv_worker():
     worker.transfer_topo.get_engine_info.return_value = SimpleNamespace(
         remote_block_size=16, remote_physical_blocks_per_logical=1
     )
+    worker.block_size = 16
     worker._physical_blocks_per_logical_kv_block = 1
     worker._recving_metadata = {"request": MagicMock(local_block_ids=([1, 2, 3],))}
     worker._engine_clock_offset = {}
@@ -4752,6 +4753,81 @@ def test_recv_failure_waits_for_sibling_transfer(recv_worker, sibling_state):
     assert worker.get_block_ids_with_load_errors() == set()
 
 
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("collect_in_step", [False, True])
+def test_early_recv_reports_successes_only_through_poll(recv_worker, collect_in_step):
+    worker = recv_worker
+    worker._early_recved = set()
+    worker._recving_transfers["request"] = [101]
+    worker.nixl_wrapper.check_xfer_state.return_value = "PROC"
+    assert worker.poll_finished_recving() == set()
+    worker.nixl_wrapper.check_xfer_state.return_value = "DONE"
+    if collect_in_step:
+        assert worker.get_transfer_results().finished_recving == set()
+    assert worker.poll_finished_recving() == {"request"}
+    assert worker.poll_finished_recving() == set()
+    assert worker.get_transfer_results().finished_recving == set()
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("permute,remote_block_size", [(True, 16), (False, 8)])
+def test_early_recv_leaves_post_processing_to_the_step(
+    recv_worker, permute, remote_block_size
+):
+    """Layout conversion and heterogeneous blocks finish only through step output."""
+    worker = recv_worker
+    worker._early_recved = set()
+    worker.enable_permute_local_kv = permute
+    worker.transfer_topo.get_engine_info.return_value.remote_block_size = (
+        remote_block_size
+    )
+    worker._recving_transfers["request"] = [101]
+    worker.nixl_wrapper.check_xfer_state.return_value = "DONE"
+    assert not worker.has_pending_recving()
+    assert worker.poll_finished_recving() == set()
+    assert worker.get_transfer_results().finished_recving == {"request"}
+    assert worker.poll_finished_recving() == set()
+
+
+@pytest.mark.cpu_test
+def test_early_recv_leaves_failures_to_the_step(recv_worker):
+    worker = recv_worker
+    worker._early_recved = set()
+    worker._recving_transfers["request"] = [101]
+    worker.nixl_wrapper.check_xfer_state.return_value = "ERR"
+    worker.nixl_wrapper.release_xfer_handle.side_effect = [
+        RuntimeError("release"),
+        None,
+    ]
+    assert worker.poll_finished_recving() == set()
+    assert not worker.has_pending_recving()
+    assert worker.poll_finished_recving() == set()
+    assert worker.nixl_wrapper.check_xfer_state.call_count == 1
+    results = worker.get_transfer_results()
+    assert results.finished_recving == results.failed_recving == {"request"}
+    assert worker.get_block_ids_with_load_errors() == {1, 2, 3}
+
+
+@pytest.mark.cpu_test
+def test_early_recv_leaves_lease_lapsed_reads_to_the_step(recv_worker):
+    """A read that may have outlived the remote's lease is never reported as
+    loaded early; the step output reports it failed."""
+    worker = recv_worker
+    worker._early_recved = set()
+    worker._lease_safety_margin = 0.0
+    remote = worker._recving_metadata["request"].remote
+    remote.blocks_expiry_time = 0.0
+    worker._engine_clock_offset[remote.engine_id] = 0.0
+    worker._recving_transfers["request"] = [101]
+    worker.nixl_wrapper.check_xfer_state.return_value = "DONE"
+    with patch.object(worker.xfer_stats, "record_declined_expired_read") as declined:
+        assert worker.poll_finished_recving() == set()
+        results = worker.get_transfer_results()
+    assert results.finished_recving == results.failed_recving == {"request"}
+    assert worker.get_block_ids_with_load_errors() == {1, 2, 3}
+    assert declined.call_count == 1
+
+
 def test_recv_failure_waits_for_unpollable_handle_to_be_released(recv_worker):
     """A polling exception and failed release do not prove that DMA has stopped."""
     worker = recv_worker
@@ -4832,6 +4908,18 @@ def test_speculative_config_compatibility_hash(
 
 
 @pytest.mark.skip_global_cleanup
+@pytest.mark.skip_global_cleanup
+def test_dsv41_kv_record_changes_compatibility_hash(monkeypatch):
+    """Engines writing different DeepSeek-V4.1 KV records refuse each other."""
+    config = create_vllm_config()
+    monkeypatch.setenv("VLLM_DSV41_MXFP8_KV", "0")
+    v4_hash = compute_nixl_compatibility_hash(config, "FLASH_ATTN")
+    monkeypatch.setenv("VLLM_DSV41_MXFP8_KV", "1")
+    v41_hash = compute_nixl_compatibility_hash(config, "FLASH_ATTN")
+
+    assert v4_hash != v41_hash
+
+
 def test_missing_speculative_config_changes_compatibility_hash():
     regular_config = create_vllm_config()
     speculative_config = create_vllm_config()
@@ -5193,8 +5281,8 @@ def test_handshake_decode_errors(default_vllm_config, dist_init, error_scenario)
 def test_mla_broadcast_notif_uses_remote_request_id(
     default_vllm_config, dist_init, tmp_path
 ):
-    """Pure MLA reads one replica but notifies every other prefill rank
-    using the prefill request ID, not the local decode request ID.
+    """Pure MLA reads one replica and, once the read completes, notifies every
+    prefill rank using the prefill request ID, not the local decode request ID.
     """
     decode_tp_size = 1
     prefill_tp_size = 4
@@ -5339,14 +5427,15 @@ def test_mla_broadcast_notif_uses_remote_request_id(
         )
         np.testing.assert_array_equal(read_call.args[4], [10, 11, 12])
 
-        # Exactly one notification per non-read rank; none to rank 0.
-        assert send_notif.call_count == prefill_tp_size - 1
+        # The READ carries no notification; every rank, the read one included,
+        # is notified exactly once.
+        assert "notif_msg" not in read_call.kwargs
+        assert send_notif.call_count == prefill_tp_size
         assert {c.args[0] for c in send_notif.call_args_list} == {
-            f"agent_p{rank}" for rank in range(1, prefill_tp_size)
+            f"agent_p{rank}" for rank in range(prefill_tp_size)
         }
         expected_notif = f"{prefill_req_id}:{decode_tp_size}".encode()
         bad_notif = f"{decode_req_id}:{decode_tp_size}".encode()
-        assert read_call.kwargs["notif_msg"] == expected_notif
         for notif_call in send_notif.call_args_list:
             notif = notif_call.kwargs["notif_msg"]
             assert notif == expected_notif, (
@@ -5438,10 +5527,11 @@ def test_pp_rejects_receiving_roles(
     "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
     FakeNixlWrapper,
 )
-def test_pp_rejects_mamba_with_shared_error(
+def test_pp_producers_accept_mamba(
     default_vllm_config, dist_init, connector_cls, monkeypatch
 ):
-    """Both transfer modes explain the shared Mamba PP restriction."""
+    """Both transfer modes serve Mamba/SSM states from pipeline-parallel
+    producers."""
     monkeypatch.setenv("VLLM_SSM_CONV_STATE_LAYOUT", "DS")
     block_size = maybe_update_block_size(16)
     config = create_vllm_config(kv_role="kv_producer", block_size=block_size)
@@ -5464,12 +5554,7 @@ def test_pp_rejects_mamba_with_shared_error(
         ],
     )
 
-    with pytest.raises(NotImplementedError, match="NIXL connectors.*Mamba/SSM"):
-        connector_cls(
-            config,
-            KVConnectorRole.WORKER,
-            cache,
-        )
+    connector_cls(config, KVConnectorRole.WORKER, cache)
 
 
 class _BackendRecordingNixlWrapper(FakeNixlWrapper):

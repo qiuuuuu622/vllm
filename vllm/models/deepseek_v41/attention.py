@@ -56,9 +56,20 @@ from vllm.config import (
     get_current_vllm_config,
 )
 from vllm.config.cache import CacheDType
-from vllm.distributed import get_pcp_group, get_tensor_model_parallel_world_size
+from vllm.distributed import (
+    get_pcp_group,
+    get_tensor_model_parallel_world_size,
+)
+from vllm.distributed.parallel_state import (
+    GroupCoordinator,
+    get_token_parallel_group,
+)
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
+from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
+    low_batch_bf16_gemm,
+    register_low_batch_shape,
+)
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -95,8 +106,25 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
     get_kv_quant_mode,
 )
+from vllm.v1.worker.ubatching import dbo_token_rows
 
 logger = init_logger(__name__)
+
+
+class _LowBatchReplicatedLinear(ReplicatedLinear):
+    """Unquantized BF16 projection that takes the ll_bf16 GEMM at decode
+    sizes (see `low_batch_bf16_gemm`)."""
+
+    def __init__(self, input_size: int, output_size: int, **kwargs) -> None:
+        super().__init__(input_size, output_size, **kwargs)
+        register_low_batch_shape(input_size, output_size)
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, None]:
+        out = low_batch_bf16_gemm(x, self.weight, x.dtype)
+        if out is None:
+            return super().forward(x)
+        return out, None
+
 
 # From this many tokens, a layer with shard_fused_wqa_wkv set projects one token
 # shard per TP rank and all-gathers the result.
@@ -199,12 +227,15 @@ def _indexer_k_cache_head_dim(index_head_dim: int, use_fp4_kv: bool) -> int:
 # bytes -- only in its SM100 sparse-decode kernels. Every other arch keeps the
 # V4 record: 448 fp8 NoPE + 64 bf16 RoPE plus 7 UE8M0 scales of 64 dims and a
 # pad byte (584 B, 576 B pages). The Ampere kernels decode the V4.1 records
-# too (nvidia/specialized_decode/ampere).
+# too (nvidia/specialized_decode/ampere), and SM12x does through FlashInfer's
+# inline records with VLLM_DSV41_MXFP8_KV.
 def _use_v41_mxfp8_kv_record() -> bool:
     if current_platform.is_device_capability_family(100):
         return True
     if not current_platform.is_cuda():
         return False
+    if current_platform.is_device_capability_family(120):
+        return envs.VLLM_DSV41_MXFP8_KV
     from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import is_ampere
 
     return is_ampere()
@@ -381,17 +412,20 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         topk_indices_buffer: torch.Tensor | None = None,
         aux_stream_list: list[torch.cuda.Stream] | None = None,
         candidate_block_buffer: torch.Tensor | None = None,
+        token_parallel: bool = False,
     ) -> None:
         super().__init__()
         config = vllm_config.model_config.hf_config
         quant_config = vllm_config.quant_config
         cache_config = vllm_config.cache_config
-        tp_size = get_tensor_model_parallel_world_size()
+        # A token-parallel layer runs every head on this rank's token shard.
+        tp_size = 1 if token_parallel else get_tensor_model_parallel_world_size()
         layer_id = extract_layer_index(prefix)
         self.layer_id = layer_id
 
         self.prefix = prefix  # Alias for compatibility with compressor
         self.use_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
+        self.cp_group = get_pcp_group() if self.use_pcp else None
         self.hidden_size = config.hidden_size
         self.n_heads = config.num_attention_heads
         assert self.n_heads % tp_size == 0
@@ -461,7 +495,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         self.padded_heads = self.get_padded_num_q_heads(self.n_local_heads)
         # Sink padded to the same head count, initialized to -inf (no sink
         # effect). Weight loading fills the first n_local_heads slots.
-        self.attn_sink = make_attention_sink(self.padded_heads, torch.float32)
+        self.attn_sink = make_attention_sink(
+            self.padded_heads, torch.float32, disable_tp=token_parallel
+        )
 
         self.fused_wqa_wkv = MergedColumnParallelLinear(
             self.hidden_size,
@@ -479,6 +515,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             quant_config=quant_config,
             return_bias=False,
             prefix=f"{prefix}.wq_b",
+            disable_tp=token_parallel,
         )
 
         self.kv_norm = RMSNorm(self.head_dim, self.eps)
@@ -490,6 +527,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             quant_config=quant_config,
             return_bias=False,
             prefix=f"{prefix}.wo_a",
+            disable_tp=token_parallel,
         )
         self.wo_a.is_bmm = True
         self.wo_a.bmm_batch_size = self.n_local_groups
@@ -503,6 +541,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             quant_config=quant_config,
             return_bias=False,
             prefix=f"{prefix}.wo_b",
+            disable_tp=token_parallel,
         )
         # Set by ``bind_gemm_rs`` when the decoder layer runs sequence
         # parallel and the fused GEMM + reduce-scatter kernel accepts wo_b.
@@ -772,6 +811,20 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
 
                 _COMBINE_TOPK_SWA_INDICES_KERNEL.register_warmup()
 
+        if token_parallel:
+            self.set_token_parallel_group(get_token_parallel_group())
+
+    def set_token_parallel_group(self, group: GroupCoordinator | None) -> None:
+        """Attend this rank's token shard; the KV, compressor rows and index
+        keys every rank caches are gathered over `group`. None attends every
+        row (token parallelism rules out prefill context parallelism)."""
+        self.use_pcp = group is not None
+        self.cp_group = group
+        if self.compressor is not None:
+            self.compressor.set_token_parallel_group(group)
+        if self.indexer is not None:
+            self.indexer.set_token_parallel_group(group)
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -802,9 +855,17 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         )
         return self._o_proj(attn_out, positions)
 
-    def forward_kv(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> None:
+    def forward_kv(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        group: GroupCoordinator | None = None,
+    ) -> None:
         """Write only the KV `forward` writes (SWA KV, compressed KV, index K),
-        skipping wq_b, the indexer's top-k and attention."""
+        skipping wq_b, the indexer's top-k and attention. With `group`, the rows
+        are this rank's shard of it and every row's KV gathers over it."""
+        if group is None and self.use_pcp:
+            group = self.cp_group
         attn_metadata = get_forward_context().attn_metadata
         qr_kv, kv_score, _ = self._run_parallel_input_projections(hidden_states)
         _, _, kv = self._split_qkv_and_norm(qr_kv)
@@ -817,8 +878,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 "DeepseekSparseSWAMetadata", attn_metadata[self.swa_cache_layer.prefix]
             )
             cache_kv, slot_mapping = kv, swa_metadata.slot_mapping
-            if self.use_pcp:
-                cache_kv = get_pcp_group().all_gather(kv.contiguous(), dim=0)
+            if group is not None:
+                cache_kv = group.all_gather(kv.contiguous(), dim=0)
                 assert swa_metadata.cache_slot_mapping is not None
                 assert swa_metadata.cache_positions is not None
                 slot_mapping = swa_metadata.cache_slot_mapping
@@ -836,9 +897,11 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 self.kv_mxfp8,
             )
         if self.compressor is not None:
-            latent = self.compressor(kv_score, positions)
-            if self.use_pcp and latent is not None:
-                latent = get_pcp_group().all_gather(latent, dim=0)
+            latent = self.compressor(
+                kv_score, positions, group=None if self.use_pcp else group
+            )
+            if group is not None and latent is not None:
+                latent = group.all_gather(latent, dim=0)
             self.compressor.insert_cache(latent, cache_positions, self.rotary_emb)
             if self.indexer is not None and self.indexer.owns_k:
                 self.indexer._produce_k(
@@ -957,10 +1020,24 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         aux_streams = self.aux_stream_list
 
         def project_query_and_cache_kv() -> torch.Tensor:
-            q = self._wq_b_proj(qr, qr_scale).view(
-                -1, self.n_local_heads, self.head_dim
+            window_kv = None
+            export_rows = self._token_parallel_export_rows(attn_metadata)
+            if export_rows is None:
+                q = self._wq_b_proj(qr, qr_scale)
+            else:
+                # The other ranks' window rows gather on aux stream 0 under
+                # wq_b; the insert joins them before the next PCP collective.
+                q, window_kv = maybe_execute_in_parallel(
+                    lambda: self._wq_b_proj(qr, qr_scale),
+                    lambda: self._gather_window_rows(kv, export_rows),
+                    self.ln_events[2],
+                    self.ln_events[3],
+                    aux_streams[0] if aux_streams is not None else None,
+                )
+            q = q.view(-1, self.n_local_heads, self.head_dim)
+            return self._fused_qnorm_rope_kv_insert(
+                q, kv, positions, attn_metadata, window_kv
             )
-            return self._fused_qnorm_rope_kv_insert(q, kv, positions, attn_metadata)
 
         index_q: torch.Tensor | None = None
         index_q_scale: torch.Tensor | None = None
@@ -992,7 +1069,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 "DeepseekSparseSWAMetadata", attn_metadata[self.swa_cache_layer.prefix]
             )
             assert swa_metadata.cache_positions is not None
-            cache_latent = get_pcp_group().all_gather(latent, dim=0)
+            assert self.cp_group is not None
+            cache_latent = self.cp_group.all_gather(latent, dim=0)
             cache_positions = swa_metadata.cache_positions
 
         def prepare_indexer():
@@ -1129,6 +1207,30 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         # ([num_tokens, padded_heads, head_dim]).
         self.forward_mqa(q, kv, positions, out)
 
+    def _token_parallel_export_rows(
+        self,
+        attn_metadata: (
+            dict[str, AttentionMetadata] | list[dict[str, AttentionMetadata]] | None
+        ),
+    ) -> torch.Tensor | None:
+        """This rank's rows the other ranks' SWA windows read, on a token
+        parallel step."""
+        if not self.use_pcp or not isinstance(attn_metadata, dict):
+            return None
+        swa_metadata = cast(
+            "DeepseekSparseSWAMetadata | None",
+            attn_metadata.get(self.swa_cache_layer.prefix),
+        )
+        if swa_metadata is None or swa_metadata.token_parallel_rows is None:
+            return None
+        return swa_metadata.token_parallel_rows[0]
+
+    def _gather_window_rows(
+        self, kv: torch.Tensor, export_rows: torch.Tensor
+    ) -> torch.Tensor:
+        assert self.cp_group is not None
+        return self.cp_group.all_gather(kv.index_select(0, export_rows), dim=0)
+
     def _fused_qnorm_rope_kv_insert(
         self,
         q: torch.Tensor,
@@ -1137,6 +1239,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         attn_metadata: (
             dict[str, AttentionMetadata] | list[dict[str, AttentionMetadata]] | None
         ),
+        window_kv: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Ready `q` for the attention kernel and publish this step's KV.
 
@@ -1145,7 +1248,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         chunk-interleaved layout, so the Q half of the launch is a zero-pad to
         `padded_heads` -- and nothing at all once the shard is that wide.
         On large eager steps of a `_pads_q_by_copy` layer, a KV-only launch
-        leaves that pad to `_pad_interleaved_q`.
+        leaves that pad to `_pad_interleaved_q`. `window_kv` holds the
+        token-parallel window rows already gathered by the caller.
         """
         if not isinstance(attn_metadata, dict):
             # Profile run: kernel doesn't fire; produce a padded tensor so
@@ -1177,23 +1281,46 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         cache_dtype = swa_kv_cache.dtype
         slot_mapping = swa_metadata.slot_mapping
         if self.use_pcp:
-            cache_kv = get_pcp_group().all_gather(kv.contiguous(), dim=0)
-            assert swa_metadata.cache_slot_mapping is not None
-            assert swa_metadata.cache_positions is not None
-            torch.ops._C.fused_deepseek_v4_kv_rope_insert(
-                cache_kv,
-                swa_kv_cache,
-                swa_metadata.cache_slot_mapping,
-                swa_metadata.cache_positions,
-                cos_sin_cache,
-                swa_metadata.block_size,
+            assert self.cp_group is not None
+            kv_scale = (
                 self._flashinfer_fp8_kv_scale
                 if cache_dtype == torch.float8_e4m3fn
-                else None,
-                self.kv_mxfp8,
+                else None
             )
-            # The fused op now only prepares the rank-local queries.
-            slot_mapping = slot_mapping[:0]
+            window_rows = swa_metadata.token_parallel_rows
+            if window_rows is not None:
+                # Token parallel: the other ranks' rows that this rank's
+                # windows (and the requests' next windows) read; the local
+                # rows go in with the queries below.
+                export_rows, import_slots, import_positions = window_rows
+                if window_kv is None:
+                    window_kv = self._gather_window_rows(kv, export_rows)
+                torch.ops._C.fused_deepseek_v4_kv_rope_insert(
+                    window_kv,
+                    swa_kv_cache,
+                    import_slots,
+                    import_positions,
+                    cos_sin_cache,
+                    swa_metadata.block_size,
+                    kv_scale,
+                    self.kv_mxfp8,
+                )
+            else:
+                cache_kv = self.cp_group.all_gather(kv.contiguous(), dim=0)
+                assert swa_metadata.cache_slot_mapping is not None
+                assert swa_metadata.cache_positions is not None
+                torch.ops._C.fused_deepseek_v4_kv_rope_insert(
+                    cache_kv,
+                    swa_kv_cache,
+                    swa_metadata.cache_slot_mapping,
+                    swa_metadata.cache_positions,
+                    cos_sin_cache,
+                    swa_metadata.block_size,
+                    kv_scale,
+                    self.kv_mxfp8,
+                )
+                # The fused op now only prepares the rank-local queries.
+                slot_mapping = slot_mapping[:0]
 
         # kv is unchanged; attention reads kv solely via swa_kv_cache.
         if cache_dtype == torch.uint8:
@@ -1493,7 +1620,7 @@ class DeepseekV4Indexer(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.wq_b",
         )
-        self.weights_proj = ReplicatedLinear(
+        self.weights_proj = _LowBatchReplicatedLinear(
             hidden_size,
             self.n_head,
             bias=False,
@@ -1519,7 +1646,7 @@ class DeepseekV4Indexer(nn.Module):
         if owns_k:
             # wk maps the main compressor's (pre-RoPE) latent to index keys.
             # The checkpoint stores it in bf16 with no quantization scales.
-            self.wk = ReplicatedLinear(
+            self.wk = _LowBatchReplicatedLinear(
                 main_head_dim,
                 self.head_dim,
                 bias=False,
@@ -1597,6 +1724,16 @@ class DeepseekV4Indexer(nn.Module):
             if use_sparse_logits and self.use_fp4_kv
             else torch.float32
         )
+
+    def set_token_parallel_group(self, group: GroupCoordinator | None) -> None:
+        """Score this rank's token shard against keys gathered over `group`, or
+        every row with None."""
+        set_group = getattr(self.indexer_op, "set_token_parallel_group", None)
+        if set_group is None:
+            raise NotImplementedError(
+                f"{type(self.indexer_op).__name__} has no token-parallel mode."
+            )
+        set_group(group)
 
     def _produce_k(
         self,
@@ -1697,7 +1834,7 @@ class DeepseekV4Indexer(nn.Module):
                 )
                 if num_tokens > 0:
                     fill_short_context_topk_indices[(num_tokens,)](
-                        self.topk_indices_buffer,
+                        dbo_token_rows(self.topk_indices_buffer),
                         positions,
                         TOP_K=self.topk_tokens,
                         COMPRESS_RATIO=self.compress_ratio,

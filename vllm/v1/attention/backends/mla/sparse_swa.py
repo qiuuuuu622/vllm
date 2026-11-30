@@ -226,6 +226,9 @@ class DeepseekSparseSWAMetadata:
     # PCP cache writes use the gathered slots; queries use rank-local slots.
     cache_slot_mapping: torch.Tensor | None = None
     cache_positions: torch.Tensor | None = None
+    # Token parallel: the rank-local rows other ranks' windows read, and the
+    # slots and positions of the rows the ranks send (this rank's own padded).
+    token_parallel_rows: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
 
     # Number of decode/prefill requests/tokens (batch is reordered: decodes first)
     num_decodes: int = 0
@@ -235,6 +238,8 @@ class DeepseekSparseSWAMetadata:
     max_decode_query_len: int = 1
     flashinfer_decode_topk_lens: torch.Tensor | None = None
     flashinfer_decode_seq_lens: torch.Tensor | None = None
+    # Physical inline-record indices shared by phase and block stride in rows.
+    record_rows: dict[tuple[str, int], torch.Tensor] = field(default_factory=dict)
 
     # Pre-computed prefill metadata shared across all DeepseekV4 attention layers.
     prefill_seq_lens: torch.Tensor | None = None
@@ -480,6 +485,10 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
         # the prefill path and the decode/prefill split stays at the widest
         # decode.
         self.decode_threshold = max_decode_query_len(self.vllm_config)
+        # Context parallelism (and token parallelism) cuts prefills at rank
+        # boundaries, leaving short extends that must keep the prefill path
+        # (bidirectional image spans), as the indexer's split does.
+        self.treat_short_extends_as_decodes = True
         self.reorder_batch_threshold = None
 
         hf_config = self.vllm_config.model_config.hf_config
@@ -618,7 +627,9 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
         # Split into decode and prefill portions using configurable threshold
         (num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens) = (
             split_decodes_and_prefills(
-                common_attn_metadata, decode_threshold=self.decode_threshold
+                common_attn_metadata,
+                decode_threshold=self.decode_threshold,
+                treat_short_extends_as_decodes=self.treat_short_extends_as_decodes,
             )
         )
 

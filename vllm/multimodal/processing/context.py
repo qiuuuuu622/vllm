@@ -24,7 +24,6 @@ from vllm.multimodal.parse import (
     MultiModalDataParser,
 )
 from vllm.tokenizers import TokenizerLike
-from vllm.transformers_utils.processor import cached_processor_from_config
 from vllm.utils.func_utils import get_allowed_kwarg_only_overrides
 from vllm.utils.jsontree import JSONTree, json_map_leaves
 from vllm.utils.mistral import is_mistral_tokenizer
@@ -390,6 +389,8 @@ class InputProcessingContext:
 
         merged_kwargs = self.get_merged_mm_kwargs(kwargs)
         merged_kwargs.pop("tokenizer", None)
+
+        from vllm.transformers_utils.processor import cached_processor_from_config
 
         return cached_processor_from_config(
             self.model_config,

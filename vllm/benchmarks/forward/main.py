@@ -148,6 +148,29 @@ def _make_engine_args(args: argparse.Namespace, cases: list[BenchCase]):
     return engine_args
 
 
+def _setup_tp_collectives(worker, cases: list[BenchCase]) -> None:
+    """Prepare the FlashInfer PCIe IPC TP collectives for the CUDA graph sizes a
+    server captures up to the largest case, as its kernel warmup does; without
+    them every TP collective of the bench falls back to NCCL."""
+    import vllm.envs as envs
+
+    if not envs.VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC:
+        return
+    from vllm.distributed.device_communicators import flashinfer_pcie_ipc_all_reduce
+
+    max_tokens = max(c.num_tokens for c in cases)
+    ladder = (1, 2, 4, *range(8, 256, 8), *range(256, max_tokens + 1, 16))
+    sizes = {size for size in ladder if size <= max_tokens}
+    sizes.update(c.num_tokens for c in cases)
+    compilation = worker.vllm_config.compilation_config
+    saved = compilation.cudagraph_capture_sizes
+    compilation.cudagraph_capture_sizes = sorted(sizes)
+    try:
+        flashinfer_pcie_ipc_all_reduce.warmup_flashinfer_pcie_ipc(worker)
+    finally:
+        compilation.cudagraph_capture_sizes = saved
+
+
 def _sampling_params(runner) -> SamplingParams:
     """The model's default sampling parameters, as `LLM` uses them."""
     defaults = runner.model_config.get_diff_sampling_param()
@@ -203,8 +226,9 @@ def run_case(
         dcp_size,
         lookahead,
         sampling_params,
+        kv_config.ssm_num_blocks if kv_config.has_decoupled_ssm_pool else None,
     )
-    zero_kv_blocks(kv_caches, attn_groups, batch, kv_config.num_blocks)
+    zero_kv_blocks(kv_caches, attn_groups, batch)
     profile_prefix = None
     if args.profile_dir:
         from vllm.distributed.parallel_state import get_world_group
@@ -226,7 +250,6 @@ def run_case(
             kv_caches,
             attn_groups,
             batch,
-            kv_config.num_blocks,
             dcp_size,
             lookahead,
         ),
@@ -269,7 +292,9 @@ def main(args: argparse.Namespace) -> None:
     from vllm.distributed.parallel_state import get_world_group
 
     llm = LLM.from_engine_args(_make_engine_args(args, cases))
-    runner = llm.llm_engine.model_executor.driver_worker.worker.model_runner
+    worker = llm.llm_engine.model_executor.driver_worker.worker
+    runner = worker.model_runner
+    _setup_tp_collectives(worker, cases)
     # Same draw on every rank: shapes are balanced across DP ranks.
     max_kv_len = runner.model_config.max_model_len
     cases = [

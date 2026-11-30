@@ -354,6 +354,8 @@ def test_candidate_generation_routes_scores_and_adaptive_inputs(monkeypatch, lil
         self.max_num_reqs = 3
         self.num_speculative_steps = 2
         self.num_query_per_req = 3
+        self.num_draft_steps = 2
+        self.draft_block_steps = [2]
         self.dtype = torch.float32
 
     monkeypatch.setattr(DFlashSpeculator, "__init__", init_base)
@@ -712,13 +714,18 @@ def owned_head_model(monkeypatch):
         )
         vllm_config = SimpleNamespace(
             speculative_config=SimpleNamespace(
-                draft_model_config=SimpleNamespace(hf_config=config),
+                draft_model_config=SimpleNamespace(
+                    hf_config=config, dtype=torch.bfloat16
+                ),
                 draft_load_config=None,
                 attention_backend=None,
                 kv_cache_dtype=None,
+                draft_lm_head_quantization=None,
                 apply_draft_eplb_overrides=lambda draft_config: draft_config,
             ),
             model_config=SimpleNamespace(
+                dtype=torch.bfloat16,
+                head_dtype=torch.bfloat16,
                 get_total_num_hidden_layers=lambda: 0,
                 get_vocab_size=lambda: 64,
             ),
@@ -762,6 +769,7 @@ def test_selected_lm_head_survives_dflash_and_lilicorr_sharing(
         VocabParallelEmbedding,
     )
     from vllm.v1.worker.gpu.spec_decode.dflash import utils as dflash_utils
+    from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils
 
     model, config = owned_head_model(owned)
     own_head = model.lm_head
@@ -782,11 +790,16 @@ def test_selected_lm_head_survives_dflash_and_lilicorr_sharing(
     )
     monkeypatch.setattr(dflash_utils, "get_model", lambda **kw: model)
     if owned:
+        orig_should_share = eagle_utils._should_share
 
-        def no_weight_comparison(*args):
-            raise AssertionError("Explicit ownership must bypass raw-weight comparison")
+        def no_weight_comparison(eagle, flag, draft, target_layer):
+            if flag == "has_own_lm_head":
+                raise AssertionError(
+                    "Explicit ownership must bypass raw-weight comparison"
+                )
+            return orig_should_share(eagle, flag, draft, target_layer)
 
-        monkeypatch.setattr(dflash_utils, "_should_share", no_weight_comparison)
+        monkeypatch.setattr(eagle_utils, "_should_share", no_weight_comparison)
     spec = LiLiCorrSpeculator.__new__(LiLiCorrSpeculator)
     spec.vllm_config = config
     assert spec.load_draft_model(target, set()) is model

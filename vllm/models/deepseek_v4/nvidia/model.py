@@ -18,6 +18,10 @@ from vllm.distributed import (
 )
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
+from vllm.model_executor.kernels.linear.decode_gemv import (
+    apply_gated_silu,
+    pair_gate_up,
+)
 from vllm.model_executor.kernels.mhc.tilelang import (
     hc_head_fused_kernel_tilelang,
     mhc_fused_post_pre_tilelang,
@@ -185,10 +189,22 @@ class DeepseekV4MLP(nn.Module):
             self.act_fn = SiluAndMulWithClamp(swiglu_limit)
         else:
             self.act_fn = SiluAndMul()
+        # (limit, alpha, beta) when the FP8 decode GEMV of gate_up_proj writes
+        # the activation.
+        self.gated_silu: tuple[float, float, float] | None = None
+
+    def process_weights_after_loading(self) -> None:
+        act = self.act_fn
+        self.gated_silu = None
+        if isinstance(act, SiluAndMulWithClamp) and pair_gate_up(self.gate_up_proj):
+            self.gated_silu = (act.swiglu_limit, act.alpha, act.beta)
 
     def forward(self, x):
-        gate_up, _ = self.gate_up_proj(x)
-        x = self.act_fn(gate_up)
+        if self.gated_silu is not None:
+            x = apply_gated_silu(self.gate_up_proj, x, *self.gated_silu)
+        else:
+            gate_up, _ = self.gate_up_proj(x)
+            x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
         return x
 
@@ -224,10 +240,14 @@ class DeepseekV4MoE(nn.Module):
         n_routed_experts: int | None = None,
         n_activated_experts: int | None = None,
         image_sentinel_lo: int = IMAGE_SENTINEL_BASE_ID,
+        gate_outside_runner: bool = False,
     ):
+        """`gate_outside_runner`: the caller computes the router logits (the
+        fused experts take them instead of applying the gate)."""
         super().__init__()
 
         self.tp_size = get_tensor_model_parallel_world_size()
+        self.gate_outside_runner = gate_outside_runner
         config = vllm_config.model_config.hf_config
         quant_config = vllm_config.quant_config
         self.prefix = prefix
@@ -435,7 +455,7 @@ class DeepseekV4MoE(nn.Module):
         self.experts = FusedMoEFactory(
             reduce_results=self.reduce_results,
             shared_experts=self.shared_experts,
-            gate=self.gate,
+            gate=None if self.gate_outside_runner else self.gate,
             num_experts=self.n_routed_experts,
             top_k=self.n_activated_experts,
             hidden_size=config.hidden_size,
@@ -536,9 +556,12 @@ class DeepseekV4MoE(nn.Module):
         self, hidden_states: torch.Tensor, input_ids: torch.Tensor | None = None
     ) -> torch.Tensor:
         org_shape = hidden_states.shape
+        router_logits = hidden_states
+        if self.gate_outside_runner:
+            router_logits, _ = self.gate(hidden_states)
         final_hidden_states = self.experts(
             hidden_states=hidden_states,
-            router_logits=hidden_states,
+            router_logits=router_logits,
             input_ids=input_ids,
         )
 

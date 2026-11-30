@@ -99,3 +99,24 @@ def test_set_worker_net_device_uses_pcp_aware_gpu_index(monkeypatch, pcp, pp):
         1, SimpleNamespace(parallel_config=parallel_config)
     )
     assert seen == [1 + 2 * pcp * pp]
+
+
+def test_gpu_listed_twice_gets_both_nics(monkeypatch):
+    """Repeating a GPU in the mapping selects every listed NIC, in order."""
+    monkeypatch.setenv(
+        "VLLM_GPU_NIC_PCIE_MAPPING",
+        "0000:06:00.0=0000:03:00.1,0000:06:00.0=0000:03:00.0",
+    )
+    monkeypatch.setenv("VLLM_NIC_SELECTION_VARS", "UCX_NET_DEVICES:1")
+    monkeypatch.delenv("UCX_NET_DEVICES", raising=False)
+    platform = vllm_net_devices.current_platform
+    monkeypatch.setattr(
+        platform, "get_all_gpu_pci_bus_ids", lambda: {0: "00000000:06:00.0"}
+    )
+    monkeypatch.setattr(platform, "device_id_to_physical_device_id", lambda rank: rank)
+    names = {(0, 3, 0, 1): "mlx5_1", (0, 3, 0, 0): "mlx5_2"}
+    monkeypatch.setattr(vllm_net_devices, "rdma_name_for_nic_pci", names.__getitem__)
+
+    vllm_net_devices.set_worker_gpu_nic_mapping(0)
+
+    assert vllm_net_devices.os.environ["UCX_NET_DEVICES"] == "mlx5_1:1,mlx5_2:1"

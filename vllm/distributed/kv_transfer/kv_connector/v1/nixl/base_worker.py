@@ -12,7 +12,7 @@ import threading
 import time
 import uuid
 from collections import defaultdict
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
@@ -219,8 +219,38 @@ class _RemoteStage:
     # Number of blocks and cache group of each of the stage's paired regions.
     region_num_blocks: list[int]
     region_group_ids: list[int]
+    # Capacity in state slots of the remote decoupled SSM pool, when enabled.
+    ssm_num_blocks: int | None = None
     # Remote TP rank -> prepped descriptor list of that rank's paired regions.
     xfer_side_handles: dict[int, int] = field(default_factory=dict)
+
+
+def _spans_block_rows(
+    layout: str,
+    block_lens: Sequence[int],
+    block_strides: Sequence[int] | None,
+    region_members: Sequence[Sequence[str]] = (),
+    packed_member_layouts: Mapping[str, tuple[int, int]] | None = None,
+    layer_group_ids: Mapping[str, int] | None = None,
+) -> bool:
+    """Whether a block-outermost KV cache registers regions over whole block
+    rows (multiple layers' pages in one region) rather than one layer's page
+    each."""
+    if not KVCacheLayout[layout].is_block_outermost:
+        return False
+    if packed_member_layouts:
+        return True
+    strides = block_strides or block_lens
+    if not region_members:
+        return any(length >= stride for length, stride in zip(block_lens, strides))
+    for length, stride, members in zip(block_lens, strides, region_members):
+        if length < stride or len(members) <= 1:
+            continue
+        if not layer_group_ids:
+            return True
+        if len({layer_group_ids.get(m) for m in members}) < len(members):
+            return True
+    return False
 
 
 class NixlBaseConnectorWorker:
@@ -247,6 +277,8 @@ class NixlBaseConnectorWorker:
         pairs: tuple[Sequence[int], Sequence[int]],
         region_num_blocks: list[int] | None = None,
         ssm_regions: Sequence[int] | None = None,
+        ssm_num_blocks: int | None = None,
+        ssm_only_regions: set[int] | None = None,
     ) -> np.ndarray:
         """Compute NIXL descriptor IDs for given block IDs.
 
@@ -265,10 +297,12 @@ class NixlBaseConnectorWorker:
             ssm_regions_per_layer = len(self._conv_decomp.local_conv_offsets) + 1
             # Count only the regions that actually hold SSM state; must match
             # the descriptors emitted by _build_mamba_local.
-            num_ssm_regions = (
-                len(self._ssm_region_indices or self.block_len_per_layer)
-                * ssm_regions_per_layer
+            ssm_region_count = (
+                len(self.block_len_per_layer)
+                if self._ssm_region_indices is None
+                else len(self._ssm_region_indices)
             )
+            num_ssm_regions = ssm_region_count * ssm_regions_per_layer
 
         num_blocks = dst_num_blocks
         if block_size_ratio is not None:
@@ -279,7 +313,10 @@ class NixlBaseConnectorWorker:
             )
         elif block_size_ratio is not None:
             region_num_blocks = [
-                int(count * block_size_ratio) for count in region_num_blocks
+                count
+                if (ssm_only_regions and idx in ssm_only_regions)
+                else int(count * block_size_ratio)
+                for idx, count in enumerate(region_num_blocks)
             ]
         region_offsets = np.cumsum([0, *region_num_blocks[:-1]])
         num_fa_descs = sum(region_num_blocks)
@@ -302,12 +339,19 @@ class NixlBaseConnectorWorker:
         # Compute desc ids per group using the right stride: FA descs have
         # num_blocks entries per region (kernel granularity, expanded by
         # block_size_ratio for heterogeneous block sizes), SSM descs have
-        # logical_blocks entries per region (no kernel splitting, and never
-        # ratio-expanded since state blocks are indivisible).
-        logical_blocks = dst_num_blocks // physical_blocks_per_logical
+        # logical_blocks (or decoupled ssm_num_blocks) entries per region
+        # (no kernel splitting, and never ratio-expanded since state blocks
+        # are indivisible).
+        logical_blocks = (
+            ssm_num_blocks
+            if ssm_num_blocks is not None
+            else dst_num_blocks // physical_blocks_per_logical
+        )
         if ssm_regions is None:
-            ssm_regions = self._ssm_region_indices or range(
-                len(self.block_len_per_layer)
+            ssm_regions = (
+                range(len(self.block_len_per_layer))
+                if self._ssm_region_indices is None
+                else self._ssm_region_indices
             )
         ssm_slot = {region: slot for slot, region in enumerate(ssm_regions)}
         # NOTE (NickLucche) SSM and Attention block regions can be exchanged
@@ -366,7 +410,7 @@ class NixlBaseConnectorWorker:
         num_fa_descs is the boundary between FA and SSM descriptors.
         Split counts are derived from source_ranks_per_group lengths.
         FA uses rank_to_attention_slot for the slot offset;
-        SSM uses the rank's positional index.
+        SSM uses the rank's position among the SSM sources.
         Each Nx5 strided desc covers one region, so slicing it slices every block.
         """
         fa_idx = next(
@@ -387,7 +431,7 @@ class NixlBaseConnectorWorker:
             else 0
         )
         sharded_desc_end = num_descs - (
-            self._logical_num_blocks if self._ple_region_index is not None else 0
+            self._ssm_num_blocks if self._ple_region_index is not None else 0
         )
         assert num_fa_descs <= sharded_desc_end
 
@@ -406,14 +450,22 @@ class NixlBaseConnectorWorker:
         fa_split[is_fa] = ~fa_replicated
         ssm_split = ~is_fa & (starts < sharded_desc_end)
 
-        for p_idx, p_rank in enumerate(plan.all_source_ranks):
+        # Under DCP the attention sources span every remote rank, so a source's
+        # SSM chunk is its position among the SSM sources only.
+        ssm_sources = (
+            plan.source_ranks_per_group[ssm_idx]
+            if ssm_num_splits and ssm_idx is not None
+            else ()
+        )
+        for p_rank in plan.all_source_ranks:
             fa_slot = plan.rank_to_attention_slot.get(p_rank, 0)
             handle = src_blocks_data.copy()
             handle[fa_split, 1] //= fa_num_splits
             handle[fa_split, 0] += fa_slot * handle[fa_split, 1]
             if ssm_num_splits:
+                ssm_slot = ssm_sources.index(p_rank) if p_rank in ssm_sources else 0
                 handle[ssm_split, 1] //= ssm_num_splits
-                handle[ssm_split, 0] += p_idx * handle[ssm_split, 1]
+                handle[ssm_split, 0] += ssm_slot * handle[ssm_split, 1]
             yield handle
 
     def _needs_split_local_xfer_handles(self, tp_ratio: int, plan: TPMapping) -> bool:
@@ -427,6 +479,13 @@ class NixlBaseConnectorWorker:
         """
         return tp_ratio < 0 and (not self.use_mla or len(plan.all_source_ranks) > 1)
 
+    def _count_fa_descs(self, block_size_ratio: int = 1) -> int:
+        """Total local FA descriptor slots emitted by `_build_fa_local`."""
+        return sum(
+            count if i in self._decoupled_ssm_only_regions else count * block_size_ratio
+            for i, count in enumerate(self.region_num_blocks)
+        )
+
     def _fa_desc_replicated(
         self,
         desc_starts: np.ndarray,
@@ -436,7 +495,8 @@ class NixlBaseConnectorWorker:
         """Replicate flag per FA strided desc, given each one's flat block index.
 
         _build_fa_local emits regions in order, with
-        `region_num_blocks[i] * block_size_ratio` blocks per region. A strided
+        `region_num_blocks[i] * block_size_ratio` blocks per attention region
+        and `region_num_blocks[i]` per decoupled SSM-only region. A strided
         desc never spans regions, so the region owning its first block decides.
         """
         assert self.transfer_topo is not None
@@ -445,12 +505,21 @@ class NixlBaseConnectorWorker:
             return np.zeros(len(desc_starts), dtype=bool)
         region_indices = range(n_regions)
         region_ends = np.cumsum(
-            [self.region_num_blocks[i] * block_size_ratio for i in region_indices]
+            [
+                self.region_num_blocks[i]
+                * (1 if i in self._decoupled_ssm_only_regions else block_size_ratio)
+                for i in region_indices
+            ]
         )
         assert region_ends[-1] == num_fa_descs, (
             f"FA region blocks {region_ends[-1]} != num_fa_descs {num_fa_descs}"
         )
-        replicated = np.array([self._is_region_replicated(i) for i in region_indices])
+        replicated = np.array(
+            [
+                self._is_region_replicated(i) or i in self._decoupled_ssm_only_regions
+                for i in region_indices
+            ]
+        )
         return replicated[np.searchsorted(region_ends, desc_starts, side="right")]
 
     def _is_region_replicated(self, region_idx: int) -> bool:
@@ -467,7 +536,7 @@ class NixlBaseConnectorWorker:
         """Total KV heads of a non-MLA draft under an MLA target, else None.
 
         Such a draft's KV is head-sharded while the target's is replicated."""
-        if not self.use_mla or self._has_mamba or self._is_csa_linear:
+        if not self.use_mla:
             return None
         spec_config = self.vllm_config.speculative_config
         draft_config = spec_config.draft_model_config if spec_config else None
@@ -525,8 +594,10 @@ class NixlBaseConnectorWorker:
         backends = [b for b in self.attn_backends if b not in indexer_backends]
         if self._supports_pp_hma and self._has_packed_cache:
             # PP can reorder the same backends across stages of a packed model.
-            return ",".join(sorted({backend.get_name() for backend in backends}))
-        return backends[0].get_name()
+            return ",".join(
+                sorted({backend.get_kv_transfer_name() for backend in backends})
+            )
+        return backends[0].get_kv_transfer_name()
 
     def _set_region_layers(self, region_layers: list[list[str]]) -> None:
         self.region_members: list[list[str]] = region_layers
@@ -685,10 +756,22 @@ class NixlBaseConnectorWorker:
         paired_regions = sorted({remote for remote, _, _ in triples})
         position = {region: i for i, region in enumerate(paired_regions)}
         partner = [-1] * len(paired_regions)
-        for remote, local, _ in triples:
-            first = partner[position[remote]]
+        attn_partner = [-1] * len(paired_regions)
+        for remote, local, group in triples:
+            pos = position[remote]
+            # Attention descriptors read `partner[pos]` for block_len and
+            # replication; SSM transfers pair separately via `_pair_ssm_regions`.
+            # Under PP, a remote overlaid [MLA, SSM] region can pair its MLA
+            # layer with a local overlaid MLA region and its SSM layer with a
+            # local SSM-only region, so attention pairs take priority here.
+            if _is_ssm_spec(self._group_spec_types[group]):
+                if partner[pos] < 0:
+                    partner[pos] = local
+                continue
+            first = attn_partner[pos]
             if first < 0:
-                partner[position[remote]] = local
+                attn_partner[pos] = local
+                partner[pos] = local
             elif self.block_len_per_layer[first] != self.block_len_per_layer[
                 local
             ] or self._is_region_replicated(first) != self._is_region_replicated(local):
@@ -722,7 +805,11 @@ class NixlBaseConnectorWorker:
                 "cache groups than this worker; use the same KV cache plan on P "
                 "and D."
             )
-        local_ssm = self._ssm_region_indices or range(len(self.block_len_per_layer))
+        local_ssm = (
+            range(len(self.block_len_per_layer))
+            if self._ssm_region_indices is None
+            else self._ssm_region_indices
+        )
         ssm_slot = {region: slot for slot, region in enumerate(local_ssm)}
         ssm_pairs: list[tuple[int, int]] = []
         ple_regions: set[int] = set()
@@ -840,12 +927,14 @@ class NixlBaseConnectorWorker:
         # ---- Model state (derived from model config) ----
         mamba_ssm_size = (0, 0)
         # Conv state sub-projection decomposition (None when no Mamba).
-        # The transfer requires DS (dim, state_len) conv layout so that
-        # conv sub-projections are contiguous in memory.
+        # Supports both DS (dim, state_len) and SD (state_len, dim) layouts.
         self._conv_decomp: MambaConvSplitInfo | None = None
-        self._has_mamba = any(
-            isinstance(spec, MambaSpec) for spec in self._layer_specs.values()
-        )
+        transfer_specs = [
+            spec
+            for group in kv_cache_config.transfer_groups
+            for spec in group.distinct_specs
+        ]
+        self._has_mamba = any(isinstance(spec, MambaSpec) for spec in transfer_specs)
         self._is_csa_linear = any(
             issubclass(group.manager_cls, CircularBufferManager)
             for group in kv_cache_config.kv_cache_groups
@@ -871,23 +960,16 @@ class NixlBaseConnectorWorker:
 
         if self._has_mamba:
             assert self._is_hma_required
-            from vllm.model_executor.layers.mamba.mamba_utils import (
-                is_conv_state_dim_first,
-            )
-
-            assert is_conv_state_dim_first(), (
-                "3-read Mamba conv transfer requires DS conv state layout. "
-                "Set VLLM_SSM_CONV_STATE_LAYOUT=DS"
-            )
             mamba_spec = next(
                 spec
-                for spec in self._layer_specs.values()
+                for spec in transfer_specs
                 if isinstance(spec, MambaSpec)
                 and (not self._is_csa_linear or not spec.tp_replicated)
             )
             self._conv_decomp = derive_mamba_conv_split(
                 mamba_spec,
                 vllm_config.parallel_config.tensor_parallel_size,
+                require_dim_first=False,
             )
             mamba_ssm_size = self._conv_decomp.ssm_sizes
         self._mamba_ssm_size = mamba_ssm_size
@@ -1063,27 +1145,13 @@ class NixlBaseConnectorWorker:
 
         # PP>1: this worker holds a contiguous layer slice. Push transfers it
         # into the PP=1 remote's regions that hold its layers; a PP=1 puller
-        # reads each stage's regions into the local ones holding its layers.
+        # reads each stage's regions, SSM states included, into the local ones
+        # holding its layers.
         self.pp_size = vllm_config.parallel_config.pipeline_parallel_size
-        if self.pp_size > 1:
-            if (
-                self._is_hma_required
-                and not self._supports_pp_hma
-                and (vllm_config.model_config.use_mla or self._is_csa_linear)
-            ):
-                raise NotImplementedError(
-                    "NixlConnector (pull) supports pipeline_parallel_size > 1 with "
-                    "hybrid KV cache layouts (HMA) only for attention KV without "
-                    "MLA or CSA-linear caches; use NixlPushConnector for those."
-                )
-            # Mamba/SSM hybrid PP stages are not validated yet.
-            if self._has_mamba:
-                raise NotImplementedError(
-                    "NIXL connectors do not support pipeline_parallel_size > 1 "
-                    "with Mamba/SSM hybrid KV cache layouts yet."
-                )
         # Keep heartbeat handshakes to a PP-sharded producer notif-only.
         self._hb_handshake_notif_only = False
+        # Pipeline stages of each remote engine, as its metadata advertises.
+        self._remote_pp_sizes: dict[EngineId, int] = {}
 
         # nixl_prepped_dlist_handle.
         self.src_xfer_handles_by_block_size: dict[int, int] = {}
@@ -1178,6 +1246,14 @@ class NixlBaseConnectorWorker:
 
         self._physical_blocks_per_logical_kv_block = 1
         self._sync_block_size_with_kernel()
+        self._has_decoupled_ssm_pool = kv_cache_config.has_decoupled_ssm_pool
+        self._ssm_num_blocks: int = (
+            kv_cache_config.ssm_num_blocks
+            if self._has_decoupled_ssm_pool
+            and kv_cache_config.ssm_num_blocks is not None
+            else self._logical_num_blocks
+        )
+        self._decoupled_ssm_only_regions: set[int] = set()
 
         self._group_spec_types = tuple(
             get_representative_spec_type(g)
@@ -1193,7 +1269,7 @@ class NixlBaseConnectorWorker:
         # combining both (e.g. GQA main + MLA Eagle-3 draft).
         self._region_is_mla = list[bool]()
         self._head_sharded_draft_regions = set[int]()
-        self._ssm_region_indices = list[int]()
+        self._ssm_region_indices: list[int] | None = None
         # Per transfer group, the regions holding its layers (None: all). Tracked
         # explicitly because aliased layers share a region keyed by address, so
         # e.g. a scratch page lands in the region of the page it overlays.
@@ -1218,16 +1294,6 @@ class NixlBaseConnectorWorker:
         # Block-outermost layouts (BLHNC/BHLNC) pack every layer's page into one
         # block row of a shared allocation.
         self._has_packed_cache = KVCacheLayout[self.kv_cache_layout].is_block_outermost
-        if (
-            self._TRANSFER_MODE == "pull"
-            and self.pp_size > 1
-            and self._has_packed_cache
-        ):
-            raise NotImplementedError(
-                "NixlConnector (pull) does not support PP with packed KV cache layout "
-                f"{self.kv_cache_layout}. Use a supported non-packed layout; "
-                "NixlPushConnector has separate packed PP restrictions."
-            )
         # The layers of each region, which pair regions with a peer's.
         self.region_members = []
         self._regions_by_layer = {}
@@ -1351,9 +1417,15 @@ class NixlBaseConnectorWorker:
         best_offset: float | None = None
 
         with zmq_ctx(zmq.REQ, path) as sock:
-            for remote_pp_rank, remote_rank in itertools.product(
-                range(remote_pp_size), p_remote_ranks
-            ):
+            # The producer's own metadata sets how many stages to query: the
+            # request's transfer params may omit pp_size (routers that rebuild
+            # them drop it), and a stage holds only its slice of the layers.
+            stage_ranks = (
+                (pp, rank) for pp in itertools.count() for rank in p_remote_ranks
+            )
+            for remote_pp_rank, remote_rank in stage_ranks:
+                if remote_pp_rank >= remote_pp_size:
+                    break
                 logger.debug(
                     "Querying metadata on path: %s at remote pp rank %s, tp rank %s",
                     path,
@@ -1433,6 +1505,10 @@ class NixlBaseConnectorWorker:
                     ) from e
 
                 self._validate_remote_parallel_config(metadata)
+                if metadata.pp_size > remote_pp_size:
+                    remote_pp_size = metadata.pp_size
+                    # A PP-sharded producer only takes notifications here.
+                    notif_agents_only |= self._hb_handshake_notif_only
 
                 # Ensure engine id matches.
                 if metadata.engine_id != expected_engine_id:
@@ -1466,6 +1542,7 @@ class NixlBaseConnectorWorker:
                 remote_rank_to_agent_name[remote_ranks] = remote_agent_name
 
         assert best_offset is not None
+        self._remote_pp_sizes[expected_engine_id] = remote_pp_size
         return remote_rank_to_agent_name, best_offset
 
     def _add_notif_only_remote_agent(
@@ -1722,10 +1799,16 @@ class NixlBaseConnectorWorker:
             else None,
             is_mamba=self._has_mamba,
         )
+        ssm_conv_state_layout = (
+            ("DS" if self._conv_decomp.dim_first else "SD")
+            if self._conv_decomp is not None
+            else None
+        )
         self.compat_hash = compute_nixl_compatibility_hash(
             self.vllm_config,
             self._compat_backend_name(),
             transfer_mode=self._TRANSFER_MODE,
+            ssm_conv_state_layout=ssm_conv_state_layout,
         )
 
         if self._is_csa_linear and self.use_host_buffer:
@@ -1760,6 +1843,7 @@ class NixlBaseConnectorWorker:
         seen_base_addresses: list[int] = []
         seen_region_keys: list[tuple[int, int]] = []
         self._ssm_region_indices = []
+        self._decoupled_ssm_only_regions = set()
         region_groups: list[set[int]] = []
         self._ple_block_len = None
         self._splits_padded_kernel_rows = False
@@ -1823,6 +1907,9 @@ class NixlBaseConnectorWorker:
             if group.host_resident:
                 logical_num_blocks = self.kv_cache_config.hisparse_host_num_blocks
                 assert logical_num_blocks is not None
+            elif group.ssm_state_pool:
+                logical_num_blocks = self.kv_cache_config.ssm_num_blocks
+                assert logical_num_blocks is not None
             else:
                 logical_num_blocks = self.kv_cache_config.num_blocks
             group_id = group_index
@@ -1860,17 +1947,28 @@ class NixlBaseConnectorWorker:
                 )
 
             if isinstance(layer_spec, MambaSpec):
-                physical_ratio = self._physical_blocks_per_logical_kv_block
-                block_len = physical_page_size // physical_ratio
-                block_stride = physical_page_size
-                if (self._is_csa_linear or self._has_packed_cache) and cache.ndim != 1:
-                    # CSA-linear and block-outermost layouts pack several pages
-                    # in each block row, so state views advance by the row.
-                    block_stride = cache.stride(0) * cache.element_size()
-                assert block_stride % physical_ratio == 0
-                region_specs = [
-                    (cache.data_ptr(), block_len, block_stride // physical_ratio)
-                ]
+                if group.ssm_state_pool:
+                    block_len = physical_page_size
+                    block_stride = (
+                        cache.stride(0) * cache.element_size()
+                        if cache.ndim != 1
+                        else physical_page_size
+                    )
+                    region_specs = [(cache.data_ptr(), block_len, block_stride)]
+                else:
+                    physical_ratio = self._physical_blocks_per_logical_kv_block
+                    block_len = physical_page_size // physical_ratio
+                    block_stride = physical_page_size
+                    if (
+                        self._is_csa_linear or self._has_packed_cache
+                    ) and cache.ndim != 1:
+                        # CSA-linear and block-outermost layouts pack several pages
+                        # in each block row, so state views advance by the row.
+                        block_stride = cache.stride(0) * cache.element_size()
+                    assert block_stride % physical_ratio == 0
+                    region_specs = [
+                        (cache.data_ptr(), block_len, block_stride // physical_ratio)
+                    ]
             else:
                 if cache.ndim == 1:
                     # Flat byte view: HMA tensors shared between layer types carry
@@ -1996,6 +2094,7 @@ class NixlBaseConnectorWorker:
                         self.block_len_per_layer[region_index] = block_len
                         self.block_stride_per_layer[region_index] = block_stride
                         self.region_num_blocks[region_index] = num_blocks
+                        self._decoupled_ssm_only_regions.discard(region_index)
                     if self.region_group_ids[region_index] != group_id:
                         self.region_group_ids[region_index] = _SHARED_REGION_GROUP_ID
                     region_groups[region_index].add(group_id)
@@ -2023,8 +2122,14 @@ class NixlBaseConnectorWorker:
                         assert self._ple_region_index in (None, region_index)
                         self._ple_region_index = region_index
                         self._ple_block_len = block_len
-                    elif region_index not in self._ssm_region_indices:
-                        self._ssm_region_indices.append(region_index)
+                    else:
+                        if region_index not in self._ssm_region_indices:
+                            self._ssm_region_indices.append(region_index)
+                        if (
+                            group.ssm_state_pool
+                            and not self._region_is_mla[region_index]
+                        ):
+                            self._decoupled_ssm_only_regions.add(region_index)
 
             # When there's a mismatch between kbs<>bs, we rely on HMA to ensure
             # caches are either [NB, PS] or [NB*r, PS/r] where r is bs/kbs.
@@ -2063,16 +2168,43 @@ class NixlBaseConnectorWorker:
             for group_id in range(len(self.kv_cache_config.transfer_groups))
         ]
         self._head_sharded_draft_regions = self._get_head_sharded_draft_regions()
+        if self.use_mla:
+            # Beside an MLA target, the other attention pages but a draft's
+            # (e.g. an indexer's ring of pooled keys, stored as two "heads")
+            # hold the same content on every TP rank.
+            for i, name in enumerate(self.region_names):
+                if i not in self._head_sharded_draft_regions and isinstance(
+                    self._layer_specs.get(name), AttentionSpec
+                ):
+                    self._region_is_mla[i] = True
 
         self.kv_caches_base_addr[self.engine_id][self.tp_rank] = seen_base_addresses
         self.num_regions = len(seen_base_addresses)
         self.region_mem_types = region_mem_types
         self._mixed_mem_types = len(set(region_mem_types)) > 1
-        if self._has_mamba:
+        if self._has_mamba and not self._has_decoupled_ssm_pool:
             self.region_num_blocks = [self.num_blocks] * self.num_regions
 
         self._set_region_layers(region_layers)
         self._packed_member_layouts = packed_member_layouts
+        if (
+            self._TRANSFER_MODE == "pull"
+            and self.pp_size > 1
+            and _spans_block_rows(
+                self.kv_cache_layout,
+                self.block_len_per_layer,
+                self.block_stride_per_layer,
+                self.region_members,
+                self._packed_member_layouts,
+                self.kv_cache_config.transfer_group_index_by_layer,
+            )
+        ):
+            # A stage's row holds other layers than the puller's row.
+            raise NotImplementedError(
+                "NixlConnector (pull) supports PP only with per-layer KV regions; "
+                f"this {self.kv_cache_layout} cache registers whole block rows. "
+                "NixlPushConnector has separate packed PP restrictions."
+            )
 
         # Total local FA descriptors (boundary between FA and mamba descs).
         self.num_descs = sum(self.region_num_blocks)
@@ -2136,6 +2268,7 @@ class NixlBaseConnectorWorker:
             block_size=self.block_size,
             ssm_sizes=self._mamba_ssm_size,
             ple_block_len=self._ple_block_len,
+            conv_rows=0 if self._conv_decomp is None else self._conv_decomp.conv_rows,
             attn_backend_name=self.backend_name,
             physical_blocks_per_logical_kv_block=(
                 self._physical_blocks_per_logical_kv_block
@@ -2146,6 +2279,7 @@ class NixlBaseConnectorWorker:
             region_mem_types=self.region_mem_types,
             dcp_size=self.dcp_size,
             pcp_size=self.pcp_size,
+            pp_size=self.pp_size,
             region_members=self.region_members,
             layer_group_ids={
                 name: self.kv_cache_config.transfer_group_index_by_layer[name]
@@ -2153,6 +2287,9 @@ class NixlBaseConnectorWorker:
                 for name in names
             },
             packed_member_layouts=self._packed_member_layouts,
+            ssm_num_blocks=(
+                self._ssm_num_blocks if self._has_decoupled_ssm_pool else None
+            ),
         )
         # Wrap metadata in payload with hash for defensive decoding
         assert self.compat_hash is not None
@@ -2206,7 +2343,7 @@ class NixlBaseConnectorWorker:
 
     def _build_mamba_local(self, base_addresses: list[int]) -> np.ndarray:
         """Build desc regions (conv sub-projections + ssm) per layer for
-        local mamba blocks with DS conv layout, as Nx5 uint64 strided descs.
+        local mamba blocks (DS or SD conv layout), as Nx5 uint64 strided descs.
 
         A Mamba block interleaves conv and SSM state, which crucially differ in
         size, so the two are indexed as separate sub-regions. Attention blocks
@@ -2241,15 +2378,20 @@ class NixlBaseConnectorWorker:
         assert self._conv_decomp is not None
         conv_offsets = self._conv_decomp.local_conv_offsets
         conv_size, ssm_size = self._mamba_ssm_size
-        num_blocks = self._logical_num_blocks
+        num_blocks = self._ssm_num_blocks
         physical_per_logical = self._physical_blocks_per_logical_kv_block
+        stride_mult = 1 if self._has_decoupled_ssm_pool else physical_per_logical
         device_id = self.device_id
         strided_descs: list[tuple[int, int, int, int, int]] = []
 
-        region_indices = self._ssm_region_indices or range(len(base_addresses))
+        region_indices = (
+            range(len(base_addresses))
+            if self._ssm_region_indices is None
+            else self._ssm_region_indices
+        )
         for i in region_indices:
             base_addr = base_addresses[i]
-            block_stride = self.block_stride_per_layer[i] * physical_per_logical
+            block_stride = self.block_stride_per_layer[i] * stride_mult
             for off, sz in conv_offsets:
                 strided_descs.append(
                     (base_addr + off, sz, device_id, block_stride, num_blocks)
@@ -2299,7 +2441,13 @@ class NixlBaseConnectorWorker:
             ssm_read_size = nixl_agent_meta.ssm_sizes[1]
 
         remote_physical_per_logical = transfer_info.remote_physical_blocks_per_logical
-        num_blocks = nixl_agent_meta.num_blocks // remote_physical_per_logical
+        ple_num_blocks = nixl_agent_meta.num_blocks // remote_physical_per_logical
+        if nixl_agent_meta.ssm_num_blocks is not None:
+            ssm_num_blocks = nixl_agent_meta.ssm_num_blocks
+            stride_mult = 1
+        else:
+            ssm_num_blocks = ple_num_blocks
+            stride_mult = remote_physical_per_logical
         device_id = nixl_agent_meta.device_id
 
         strided_descs: list[tuple[int, int, int, int, int]] = []
@@ -2309,21 +2457,19 @@ class NixlBaseConnectorWorker:
         ple_region = pairs.remote_ple_region
         for i in pairs.remote_ssm_regions:
             base_addr = nixl_agent_meta.kv_caches_base_addr[i]
-            block_stride = (
-                nixl_agent_meta.block_strides[i] * remote_physical_per_logical
-            )
+            block_stride = nixl_agent_meta.block_strides[i] * stride_mult
             for off, sz in conv_offsets:
                 strided_descs.append(
-                    (base_addr + off, sz, device_id, block_stride, num_blocks)
+                    (base_addr + off, sz, device_id, block_stride, ssm_num_blocks)
                 )
             # SSM temporal state is also TP-sharded on the heads dimension.
             ssm_addr = base_addr + conv_size_remote + local_offset * ssm_read_size
             strided_descs.append(
-                (ssm_addr, ssm_read_size, device_id, block_stride, num_blocks)
+                (ssm_addr, ssm_read_size, device_id, block_stride, ssm_num_blocks)
             )
 
-        if self._ple_region_index is not None:
-            assert ple_region is not None, "Remote holds no PLE region"
+        # The PLE state has one owner layer: only its PP stage holds the page.
+        if self._ple_region_index is not None and ple_region is not None:
             local_block_len = (
                 self._ple_page_len() * self._physical_blocks_per_logical_kv_block
             )
@@ -2342,7 +2488,7 @@ class NixlBaseConnectorWorker:
             )
             addr = nixl_agent_meta.kv_caches_base_addr[ple_region]
             strided_descs.append(
-                (addr, remote_block_len, device_id, remote_block_stride, num_blocks)
+                (addr, remote_block_len, device_id, remote_block_stride, ple_num_blocks)
             )
 
         return self._pack_strided_descs(strided_descs)
@@ -2405,17 +2551,19 @@ class NixlBaseConnectorWorker:
         assert self.transfer_topo is not None
         assert base_addresses, "Local KV cache base addresses must not be empty."
         device_id = self.device_id
-        parts = [
-            self._block_strided_descs(
-                base_addresses[i],
-                self.block_len_per_layer[i] // block_size_ratio,
-                self.block_stride_per_layer[i],
-                self.region_num_blocks[i],
-                block_size_ratio,
-                device_id,
+        parts = []
+        for i in range(len(base_addresses)):
+            ratio = 1 if i in self._decoupled_ssm_only_regions else block_size_ratio
+            parts.append(
+                self._block_strided_descs(
+                    base_addresses[i],
+                    self.block_len_per_layer[i] // ratio,
+                    self.block_stride_per_layer[i],
+                    self.region_num_blocks[i],
+                    ratio,
+                    device_id,
+                )
             )
-            for i in range(len(base_addresses))
-        ]
         return np.concatenate(parts)
 
     def _build_fa_remote(
@@ -2446,6 +2594,23 @@ class NixlBaseConnectorWorker:
         strided_descs: list[tuple[int, int, int, int, int]] = []
         for i, base_addr in enumerate(nixl_agent_meta.kv_caches_base_addr):
             local_region = local_region_ids[i] if local_region_ids else i
+            if local_region in self._decoupled_ssm_only_regions:
+                # Decoupled SSM-only regions transfer through the dedicated
+                # SSM descriptor section; keep a valid bounded placeholder slot.
+                placeholder_len = min(
+                    self.block_len_per_layer[local_region],
+                    nixl_agent_meta.block_lens[i],
+                )
+                strided_descs.append(
+                    (
+                        base_addr,
+                        placeholder_len,
+                        device_id,
+                        block_strides[i],
+                        region_num_blocks[i],
+                    )
+                )
+                continue
             replicated = self._is_region_replicated(local_region)
             # Read our whole local region size from remote..
             local_block_len = self.block_len_per_layer[local_region]
@@ -2502,7 +2667,7 @@ class NixlBaseConnectorWorker:
             self.device_id,
         )
         if self._has_mamba:
-            assert self.num_descs * block_size_ratio == blocks_data[:, 4].sum()
+            assert self._count_fa_descs(block_size_ratio) == blocks_data[:, 4].sum()
             # TODO (ZhanqiuHu): For homogeneous TP (tp_ratio == 1), the 3-descs split
             # is unnecessary — a single conv desc per block suffices.  Consider
             # adding a fast path that falls back to the standard 2-region
@@ -2571,7 +2736,7 @@ class NixlBaseConnectorWorker:
         differ with TP. Backends that accept any kernel block size keep them
         whole, and non-multiples cannot otherwise be paired.
         """
-        if self.block_size % meta.block_size == 0:
+        if self.block_size % meta.block_size == 0 or meta.ssm_num_blocks is not None:
             return
         unit = math.gcd(self.block_size, meta.block_size)
         split = meta.block_size // unit
@@ -2704,6 +2869,18 @@ class NixlBaseConnectorWorker:
                 "Packed KV block rows differ between P and D. Use the same "
                 "VLLM_KV_CACHE_LAYOUT and block size on both sides."
             )
+        # The remote conv sub-projection offsets come from the local row count.
+        if (
+            self._conv_decomp is not None
+            and self._conv_decomp.conv_rows != nixl_agent_meta.conv_rows
+        ):
+            raise RuntimeError(
+                "Mamba conv state rows differ between P and D: "
+                f"local={self._conv_decomp.conv_rows}, "
+                f"remote={nixl_agent_meta.conv_rows}. The conv state holds "
+                "conv_kernel - 1 + num_speculative_tokens rows, so P and D "
+                "must use the same num_speculative_tokens."
+            )
         pairs = self._pair_regions(nixl_agent_meta, remote_pp_stage=remote_pp_size > 1)
         if remote_pp_size > 1 and not pairs.groups_match:
             raise NotImplementedError(
@@ -2814,7 +2991,7 @@ class NixlBaseConnectorWorker:
             for handle_data in self._build_local_splits_from_plan(
                 plan,
                 src_blocks_data,
-                self.num_descs * block_size_ratio,
+                self._count_fa_descs(block_size_ratio),
                 block_size_ratio,
             ):
                 if self._mixed_mem_types:
@@ -2912,6 +3089,7 @@ class NixlBaseConnectorWorker:
                 if len(self.region_group_ids) == num_regions
                 else [0] * num_regions
             ),
+            ssm_num_blocks=nixl_agent_meta.ssm_num_blocks,
         )
         stages = self._remote_stages.setdefault(engine_id, {})
         # Another TP rank of the stage may have registered it already.
@@ -2941,29 +3119,37 @@ class NixlBaseConnectorWorker:
         do not support. Under HMA a stage may hold no layer of a cache group (a
         draft's group on the stages before the last); it then has no pair of
         that group, so its reads skip the group."""
-        if (
-            self._has_packed_cache
-            or KVCacheLayout[nixl_agent_meta.kv_cache_layout].is_block_outermost
+        if _spans_block_rows(
+            self.kv_cache_layout,
+            self.block_len_per_layer,
+            self.block_stride_per_layer,
+            self.region_members,
+            self._packed_member_layouts,
+            self.kv_cache_config.transfer_group_index_by_layer,
+        ) or _spans_block_rows(
+            nixl_agent_meta.kv_cache_layout,
+            nixl_agent_meta.block_lens,
+            nixl_agent_meta.block_strides,
+            nixl_agent_meta.region_members,
+            nixl_agent_meta.packed_member_layouts,
+            nixl_agent_meta.layer_group_ids,
         ):
+            # A stage's row holds other layers than this worker's row.
             raise NotImplementedError(
-                "NixlConnector (pull) does not support PP with packed KV cache layouts "
-                f"(local {self.kv_cache_layout}, "
-                f"remote {nixl_agent_meta.kv_cache_layout}). "
-                "Use supported non-packed layouts on both endpoints; "
-                "NixlPushConnector has separate packed PP restrictions."
+                "Pulling KV from a pipeline-parallel producer requires per-layer "
+                "KV regions on both sides; a whole block row registers as one "
+                f"region (local {self.kv_cache_layout}, remote "
+                f"{nixl_agent_meta.kv_cache_layout})."
             )
         if (
             self.pp_size > 1
-            or self._has_mamba
-            or (self._is_hma_required and (self.use_mla or self._is_csa_linear))
             or self.dcp_size > 1
             or nixl_agent_meta.dcp_size > 1
             or self._mixed_mem_types
         ):
             raise NotImplementedError(
                 "Pulling KV from a pipeline-parallel producer requires a PP=1 "
-                "consumer without Mamba, DCP or mixed-memory KV caches, and HMA "
-                "only for attention KV without MLA or CSA-linear caches."
+                "consumer without DCP or mixed-memory KV caches."
             )
 
     def _validate_remote_agent_handshake(
@@ -2993,10 +3179,18 @@ class NixlBaseConnectorWorker:
             f"DCP sizes must divide one another: local={self.dcp_size}, "
             f"remote={remote_dcp_size} (engine {remote_engine_id})."
         )
-        if self._has_mamba and self.dcp_size != remote_dcp_size:
+        # A non-DCP decode pulls a DCP prefill's MLA shards from every rank and
+        # its TP-sharded SSM state from the matching rank.
+        if (
+            self._has_mamba
+            and self.dcp_size != remote_dcp_size
+            and (self.dcp_size > 1 or self._TRANSFER_MODE != "pull")
+        ):
             raise RuntimeError(
-                "Hybrid MLA+Mamba NIXL transfers require matching DCP sizes, "
-                f"got local={self.dcp_size}, remote={remote_dcp_size}."
+                "Hybrid MLA+Mamba NIXL transfers with different DCP sizes only "
+                "support pulling from a DCP prefill into a non-DCP decode: "
+                f"local DCP={self.dcp_size}, remote DCP={remote_dcp_size}, "
+                f"transfer_mode={self._TRANSFER_MODE}."
             )
         if self._dcp_replicated_groups and (
             self.dcp_size > 1 or (remote_dcp_size > 1 and self._TRANSFER_MODE != "pull")
@@ -3075,11 +3269,20 @@ class NixlBaseConnectorWorker:
             != nixl_agent_meta.block_size * remote_physical_per_logical
         ):
             raise NotImplementedError("DCP requires matching P/D logical block sizes")
+        remote_decoupled_ssm = nixl_agent_meta.ssm_num_blocks is not None
+        if self._has_mamba and self._has_decoupled_ssm_pool != remote_decoupled_ssm:
+            raise RuntimeError(
+                "Both prefill and decode must agree on decoupled SSM KV pages: "
+                f"local decoupled={self._has_decoupled_ssm_pool}, "
+                f"remote decoupled={remote_decoupled_ssm} "
+                f"(engine {remote_engine_id})."
+            )
         if (
             self._has_mamba
             and remote_physical_per_logical
             != self._physical_blocks_per_logical_kv_block
             and self.vllm_config.cache_config.enable_prefix_caching
+            and not (self._has_decoupled_ssm_pool and remote_decoupled_ssm)
         ):
             raise RuntimeError(
                 "Prefix caching with heterogeneous physical_blocks_per_logical "
@@ -3199,20 +3402,92 @@ class NixlBaseConnectorWorker:
         # (issue #45330). Mamba uses the ssm_sizes counterpart, so skip here.
         local_regions = local_region_ids or range(len(self.block_len_per_layer))
         if self._has_mamba and self.use_mla:
-            # Hybrid MLA+SSM (e.g. KimiLinear's KDA+MLA): regions are
-            # kernel-granularity views of the mamba-unified page. The MLA
-            # per-token page is TP-independent, so the block lengths must
-            # match up to the kernel block size ratio even under
-            # heterogeneous TP (remote kernel blocks may be smaller).
-            # SSM geometry is validated via ssm_sizes/conv offsets instead.
-            local_lens = [self.block_len_per_layer[r] for r in local_regions]
-            assert local_lens == [
-                block_len * block_size_ratio for block_len in nixl_agent_meta.block_lens
-            ], (
-                "Hybrid MLA kernel-granularity block lengths must match "
-                f"between P and D (block_size_ratio={block_size_ratio}): "
-                f"local={local_lens}, remote={nixl_agent_meta.block_lens}."
-            )
+            if self._has_decoupled_ssm_pool and remote_decoupled_ssm:
+                # Decoupled SSM state pool: MLA KV pages stay fine-grained
+                # (e.g. 64/128 tokens) and only require matching MLA page
+                # lengths up to block_size_ratio, independent of each side's
+                # TP-dependent SSM state row stride (transferred via the
+                # dedicated SSM descriptor channel).
+                attn_local_lens: list[int] = []
+                attn_expected_lens: list[int] = []
+                attn_region_names: list[str] = []
+                ssm_pairs: list[tuple[int, int]] = []
+                for region_idx, block_len in zip(
+                    local_regions, nixl_agent_meta.block_lens, strict=True
+                ):
+                    if region_idx in self._decoupled_ssm_only_regions:
+                        ssm_pairs.append((region_idx, block_len))
+                        continue
+                    attn_local_lens.append(self.block_len_per_layer[region_idx])
+                    attn_expected_lens.append(
+                        block_len
+                        * block_size_ratio
+                        * draft_local_heads
+                        // draft_remote_heads
+                        if region_idx in self._head_sharded_draft_regions
+                        else block_len * block_size_ratio
+                    )
+                    attn_region_names.append(self.region_names[region_idx])
+                assert attn_local_lens == attn_expected_lens, (
+                    "Decoupled hybrid MLA block lengths must match "
+                    f"between P and D (block_size_ratio={block_size_ratio}): "
+                    f"local={attn_local_lens}, expected={attn_expected_lens}, "
+                    f"regions={attn_region_names}."
+                )
+                if ssm_pairs:
+                    local_conv_size, local_ssm_size = self._mamba_ssm_size
+                    remote_conv_size, remote_ssm_size = nixl_agent_meta.ssm_sizes
+                    if tp_ratio >= 1:
+                        assert remote_ssm_size == local_ssm_size * tp_ratio, (
+                            "Decoupled SSM state size mismatch for hetero-TP "
+                            f"(tp_ratio={tp_ratio}): local={local_ssm_size}, "
+                            f"remote={remote_ssm_size}."
+                        )
+                    else:
+                        assert local_ssm_size == remote_ssm_size * (-tp_ratio), (
+                            "Decoupled SSM state size mismatch for hetero-TP "
+                            f"(tp_ratio={tp_ratio}): local={local_ssm_size}, "
+                            f"remote={remote_ssm_size}."
+                        )
+                    local_min_ssm = local_conv_size + local_ssm_size
+                    remote_min_ssm = remote_conv_size + remote_ssm_size
+                    for region_idx, remote_block_len in ssm_pairs:
+                        assert self.block_len_per_layer[region_idx] >= local_min_ssm, (
+                            f"Local decoupled SSM region "
+                            f"{self.region_names[region_idx]} block_len "
+                            f"{self.block_len_per_layer[region_idx]} < "
+                            f"state payload {local_min_ssm}."
+                        )
+                        assert remote_block_len >= remote_min_ssm, (
+                            f"Remote decoupled SSM region "
+                            f"{self.region_names[region_idx]} block_len "
+                            f"{remote_block_len} < state payload {remote_min_ssm}."
+                        )
+            else:
+                # Hybrid MLA+SSM (e.g. KimiLinear's KDA+MLA): regions are
+                # kernel-granularity views of the mamba-unified page. The MLA
+                # per-token page is TP-independent, so the block lengths must
+                # match up to the kernel block size ratio even under
+                # heterogeneous TP (remote kernel blocks may be smaller).
+                # SSM geometry is validated via ssm_sizes/conv offsets instead.
+                # A head-sharded draft's page scales with its per-rank KV heads.
+                local_lens = [self.block_len_per_layer[r] for r in local_regions]
+                assert local_lens == [
+                    block_len
+                    * block_size_ratio
+                    * draft_local_heads
+                    // draft_remote_heads
+                    if region_idx in self._head_sharded_draft_regions
+                    else block_len * block_size_ratio
+                    for region_idx, block_len in zip(
+                        local_regions, nixl_agent_meta.block_lens, strict=True
+                    )
+                ], (
+                    "Hybrid MLA kernel-granularity block lengths must match "
+                    f"between P and D (block_size_ratio={block_size_ratio}): "
+                    f"local={local_lens}, remote={nixl_agent_meta.block_lens}, "
+                    f"regions={[self.region_names[r] for r in local_regions]}."
+                )
         elif not self._has_mamba:
             assert len(local_regions) == len(nixl_agent_meta.block_lens), (
                 "Number of KV layers must match between prefill and decode"
@@ -3557,6 +3832,23 @@ class NixlBaseConnectorWorker:
                 len(failed_recv_reqs),
             )
 
+        self._finish_recved(done_recving, failed_recv_reqs)
+
+        # Handle timeout to avoid stranding blocks on remote.
+        self._reap_expired_send_leases(done_sending)
+
+        self._cleanup_remote_engines()
+        return KVConnectorTransferResults(
+            finished_sending=done_sending,
+            finished_recving=done_recving,
+            failed_recving=failed_recv_reqs,
+        )
+
+    def _finish_recved(
+        self, done_recving: set[str], failed_recv_reqs: set[str]
+    ) -> None:
+        """Notify the producers and post-process the KV of finished receives."""
+        assert self.transfer_topo is not None
         block_ids_for_blocksize_post_process = defaultdict(list)
         block_ids_for_heterogeneous_attn_post_process = list[list[int]]()
         direct_device_recving = set[str]()
@@ -3641,16 +3933,6 @@ class NixlBaseConnectorWorker:
             self.post_process_device_kv_on_receive_heterogeneous_attn(block_ids)
 
         self._sync_device_after_direct_recv(direct_device_recving)
-
-        # Handle timeout to avoid stranding blocks on remote.
-        self._reap_expired_send_leases(done_sending)
-
-        self._cleanup_remote_engines()
-        return KVConnectorTransferResults(
-            finished_sending=done_sending,
-            finished_recving=done_recving,
-            failed_recving=failed_recv_reqs,
-        )
 
     def get_finished(self) -> tuple[set[str], set[str]]:
         """Compatibility wrapper for the legacy completion API."""
@@ -4213,7 +4495,9 @@ class NixlBaseConnectorWorker:
                 num_decode_blocks = len(decode_block_ids[i])
                 assert num_decode_blocks <= len(prefill_group)
                 if num_decode_blocks < len(prefill_group):
-                    prefill_block_ids[i] = prefill_group[-num_decode_blocks:]
+                    prefill_block_ids[i] = (
+                        prefill_group[-num_decode_blocks:] if num_decode_blocks else []
+                    )
         else:
             # (NOTE: ZhanqiuHu) HeteroTP can cause different kernel block counts
             # due to logical block rounding.
@@ -4248,7 +4532,9 @@ class NixlBaseConnectorWorker:
                     )
                     num_blocks = min(num_decode_blocks, num_prefill_blocks)
                     if num_decode_blocks < num_prefill_blocks:
-                        prefill_block_ids[i] = prefill_group[-num_blocks:]
+                        prefill_block_ids[i] = (
+                            prefill_group[-num_blocks:] if num_blocks else []
+                        )
                     else:
                         decode_block_ids[i] = decode_block_ids[i][:num_blocks]
                 elif (
@@ -4256,7 +4542,9 @@ class NixlBaseConnectorWorker:
                     and num_decode_blocks < num_prefill_blocks
                 ):
                     # Partial prefix cache hit for FA group.
-                    prefill_block_ids[i] = prefill_group[-num_decode_blocks:]
+                    prefill_block_ids[i] = (
+                        prefill_group[-num_decode_blocks:] if num_decode_blocks else []
+                    )
                 else:
                     # TODO Handle prefix caching with different block_sizes
                     # Allocation rounding legitimately leaves up to

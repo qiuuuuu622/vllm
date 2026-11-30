@@ -16,9 +16,11 @@ SPECIALIZED = "latency_specialized"
 class DecodeConfig:
     max_context: int
     dcp: int
-    # Tokens per request in a verify step (1 + draft tokens; 1 without speculation).
+    # Maximum verify width: one target token plus the maximum draft depth.
     q: int
     capture_sizes: tuple[int, ...]
+    # Exact (num_reqs, q) uniform decode capture shapes (multiple q under dynamic SD).
+    decode_shapes: tuple[tuple[int, int], ...] = ()
     # The FlashInfer sparse MLA kernels the DSA layers pick from per batch.
     fi_kernels: tuple[str, ...] = ()
     # The row capacities of the prims_ts plans (a batch runs on the smallest that
@@ -47,13 +49,29 @@ def specialized_decode_config(vllm_config) -> DecodeConfig | None:
         from ..drafter.model import register
 
         register()
+    from vllm.config.compilation import (
+        decode_cudagraph_capture_max_tokens,
+        decode_cudagraph_capture_shapes,
+    )
+
+    q = 1 + spec.num_speculative_tokens if spec is not None else 1
+    compilation = vllm_config.compilation_config
+    decode_req_sizes = compilation.decode_cudagraph_capture_request_sizes or ()
+    decode_shapes: tuple[tuple[int, int], ...] = ()
+    if decode_req_sizes:
+        decode_shapes = tuple(
+            decode_cudagraph_capture_shapes(
+                decode_req_sizes,
+                vllm_config.get_decode_cudagraph_query_lens(q),
+                decode_cudagraph_capture_max_tokens(compilation),
+            )
+        )
     return DecodeConfig(
         max_context=vllm_config.model_config.max_model_len,
         dcp=vllm_config.parallel_config.decode_context_parallel_size,
-        q=1 + spec.num_speculative_tokens if spec is not None else 1,
-        capture_sizes=tuple(
-            vllm_config.compilation_config.cudagraph_capture_sizes or ()
-        ),
+        q=q,
+        capture_sizes=tuple(compilation.cudagraph_capture_sizes or ()),
+        decode_shapes=decode_shapes,
         fi_kernels=dsa_fi_kernels(vllm_config),
         prims_ts_rows=prims_ts_rows(vllm_config),
         dsa=getattr(vllm_config.model_config.hf_text_config, "dsa_config", None)

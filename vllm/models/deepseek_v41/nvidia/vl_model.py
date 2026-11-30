@@ -300,6 +300,10 @@ class DeepseekV41ForCausalLM(
     def decoder_replay_layers(self) -> DecoderReplayLayers | None:
         return self.language_model.decoder_replay_layers
 
+    @property
+    def token_parallel_prefixes(self) -> set[str]:
+        return self.language_model.token_parallel_prefixes
+
     def forward(
         self,
         input_ids: torch.Tensor,

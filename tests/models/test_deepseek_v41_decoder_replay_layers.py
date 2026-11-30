@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """DecoderReplayLayers runs the replay layers on the forward's replay batch."""
 
+import threading
 from contextlib import contextmanager
 from unittest.mock import MagicMock
 
@@ -24,6 +25,7 @@ from vllm.models.deepseek_v41.decoder_replay_layers import (
 from vllm.models.deepseek_v41.nvidia.decoder_replay_cudagraph import (
     DecoderReplayCudaGraphManager,
 )
+from vllm.v1.worker import ubatching
 from vllm.v1.worker.gpu import cudagraph_utils
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
@@ -99,6 +101,76 @@ def test_run_gathers_states():
     assert len(outputs) == 2 and outputs[0].shape == residual.shape
     assert torch.equal(outputs[0][rows], residual[rows])
     assert outputs[0][1:173].abs().sum() == 0
+
+
+def test_gathered_rows_replay_the_graph():
+    """Rows the caller gathered (token-parallel shards) run in the replay graph
+    under the replay batch's context and scatter back to batch rows."""
+    seen = []
+
+    def run_graph(row_inputs):
+        seen.append((row_inputs, get_forward_context().attn_metadata))
+        return (row_inputs[0] * 2,)
+
+    layers = DecoderReplayLayers(WINDOW, MagicMock(), MagicMock(), set(), "swa")
+    rows = torch.tensor(REPLAY_ROWS, device=DEVICE)
+    sub = ForwardContext(no_compile_layers={}, attn_metadata=object(), slot_mapping={})
+    layers.replay_batch = ReplayBatch(rows, sub, run_graph)
+    states = _states(NUM_TOKENS)
+    row_inputs = [None if t is None else t[rows] for t in states]
+    (output,) = layers.run_rows(row_inputs, NUM_TOKENS)
+    assert seen == [(row_inputs, sub.attn_metadata)]
+    assert torch.equal(output[rows], states[0][rows] * 2)
+    assert output[1:173].abs().sum() == 0
+
+
+class _Microbatch:
+    """A DBO microbatch under all-reduce-overlap that counts its hand-offs."""
+
+    schedule = "all-reduce-overlap"
+
+    def __init__(self):
+        self.handoff_taken = None
+        self.num_yields = 0
+
+    def switch_to_comm_sync(self, schedule=None):
+        pass
+
+    def switch_to_compute_sync(self):
+        pass
+
+    def yield_and_switch_from_comm_to_compute(self, schedule=None):
+        self.num_yields += 1
+
+
+@pytest.mark.parametrize("path", ["graph", "eager", "whole batch"])
+def test_microbatches_take_one_handoff_in_the_layers(monkeypatch, path):
+    """Microbatches yield in lockstep, so one running the layers in a graph (no
+    collectives) and one running them eagerly (an all-reduce a layer) must take
+    the same hand-offs: one each."""
+    microbatch = _Microbatch()
+    monkeypatch.setattr(ubatching, "_THREAD_ID_TO_CONTEXT", {threading.get_ident(): 0})
+    monkeypatch.setattr(ubatching, "_CURRENT_CONTEXTS", [microbatch])
+    monkeypatch.setattr(ubatching, "_SCHEDULE", "all-reduce-overlap")
+
+    def run_layers(hidden_states, *rest):
+        for _ in range(3):
+            ubatching.dbo_comm_handoff(lambda: None)
+        return (hidden_states,)
+
+    layers = DecoderReplayLayers(WINDOW, run_layers, MagicMock(), set(), "swa")
+    if path != "whole batch":
+        run_graph = (
+            (lambda inputs, rows=None: (inputs[0],)) if path == "graph" else None
+        )
+        layers.replay_batch = ReplayBatch(
+            torch.tensor(REPLAY_ROWS, device=DEVICE),
+            ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={}),
+            run_graph,
+        )
+    with override_forward_context(_context({})):
+        layers(*_states(NUM_TOKENS))
+    assert microbatch.num_yields == 1
 
 
 def test_no_replay_batch_runs_the_whole_batch():
@@ -199,7 +271,11 @@ def test_replay_graph_matches_eager(monkeypatch, moe_backend, ids_dtype):
     states[2] = torch.arange(12, device=DEVICE, dtype=ids_dtype)  # input_ids
     rows = torch.tensor([11, 2, 7], device=DEVICE)
     desc = manager.dispatch(2, 3, None, 0)
+    expected = run_layers(*(t[rows] for t in states))
     with override_forward_context(_graph_context(desc.num_tokens)):
-        actual = manager.run(rows, states)
-    for a, e in zip(actual, run_layers(*(t[rows] for t in states))):
+        actual = [out.clone() for out in manager.run(states, rows)]
+        # Rows the caller gathered already (token-parallel shards).
+        gathered = manager.run([t[rows] for t in states])
+    for a, g, e in zip(actual, gathered, expected):
         torch.testing.assert_close(a, e, rtol=0, atol=0)
+        torch.testing.assert_close(g, e, rtol=0, atol=0)

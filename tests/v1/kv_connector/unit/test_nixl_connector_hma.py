@@ -489,6 +489,8 @@ def test_update_state_after_alloc_tracks_cached_blocks_per_group():
     scheduler._reqs_in_batch = set()
     scheduler._reqs_need_save = {}
     scheduler._reqs_need_recv = {}
+    scheduler._recv_fallbacks = {}
+    scheduler._direct_load_prefix_blocks = {}
     scheduler.use_host_buffer = False
     scheduler.is_bidirectional_kv_xfer_enabled = False
     scheduler._is_hma_required = False
@@ -525,6 +527,59 @@ def test_update_state_after_alloc_tracks_cached_blocks_per_group():
 
 
 @pytest.mark.cpu_test
+def test_split_load_offsets_start_past_the_mooncake_prefix():
+    """The NIXL part of a Mooncake direct-decode split load gets the blocks past
+    the Mooncake prefix; its DCP slices start there, and the whole-request
+    fallback pull starts at the local prefix-cache hit."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_scheduler import (
+        NixlPullConnectorScheduler,
+    )
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.core.kv_cache_utils import KVCacheBlock
+
+    scheduler = object.__new__(NixlPullConnectorScheduler)
+    scheduler._reqs_in_batch = set()
+    scheduler._reqs_need_save = {}
+    scheduler._reqs_need_recv = {}
+    scheduler._recv_fallbacks = {}
+    scheduler._direct_load_prefix_blocks = {}
+    scheduler.use_host_buffer = False
+    scheduler.is_bidirectional_kv_xfer_enabled = False
+    scheduler._is_hma_required = False
+    scheduler.kv_cache_config = MagicMock(
+        select_transfer_block_ids=lambda block_ids: block_ids
+    )
+
+    # Group 0 (full attention): 1 cached block, Mooncake reads blocks 1-3.
+    # Group 1 (SSM state) travels whole on NIXL.
+    full = KVCacheBlocks(
+        blocks=(
+            [KVCacheBlock(block_id=0, block_hash=object())]
+            + [KVCacheBlock(block_id=i) for i in range(1, 6)],
+            [KVCacheBlock(block_id=10)],
+        )
+    )
+    nixl_part = KVCacheBlocks(blocks=(full.blocks[0][4:], full.blocks[1]))
+    request = create_request(do_remote_prefill=True)
+
+    scheduler.set_direct_load_prefix_blocks(request.request_id, {0: 4})
+    scheduler.update_state_after_alloc(request, nixl_part, num_external_tokens=2)
+    scheduler.set_direct_load_fallback(request, full)
+
+    _, local_block_ids, local_num_computed_blocks, _ = scheduler._reqs_need_recv[
+        request.request_id
+    ]
+    assert list(local_block_ids) == [[4, 5], [10]]
+    assert local_num_computed_blocks == (4, 0)
+    fallback_block_ids, fallback_computed = scheduler._recv_fallbacks[
+        request.request_id
+    ]
+    assert list(fallback_block_ids) == [[1, 2, 3, 4, 5], [10]]
+    assert fallback_computed == (1, 0)
+    assert not scheduler._direct_load_prefix_blocks
+
+
+@pytest.mark.cpu_test
 def test_full_local_hit_is_not_awaited_by_the_scheduler():
     """A recv with num_external_tokens == 0 must not be flagged as awaited.
 
@@ -543,6 +598,8 @@ def test_full_local_hit_is_not_awaited_by_the_scheduler():
     scheduler._reqs_in_batch = set()
     scheduler._reqs_need_save = {}
     scheduler._reqs_need_recv = {}
+    scheduler._recv_fallbacks = {}
+    scheduler._direct_load_prefix_blocks = {}
     scheduler.use_host_buffer = False
     scheduler.is_bidirectional_kv_xfer_enabled = False
     scheduler._is_hma_required = False
@@ -1849,6 +1906,25 @@ def test_mamba_checkpoint_cut(num_tokens, expected, push):
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize("push", [False, True], ids=["pull", "push"])
+def test_mamba_checkpoint_cut_disabled(push):
+    """With `mamba_checkpoint_cut` off, P stops at N-1 past a checkpoint and D
+    recomputes only the last prompt token."""
+    make = make_nixl_push_scheduler if push else make_nixl_scheduler
+    p_sched, d_sched = make(has_mamba=True), make(has_mamba=True)
+    for sched in (p_sched, d_sched):
+        _bind_mamba_checkpoints(sched)
+        sched._mamba_checkpoint_cut = False
+
+    p_req = create_request(num_tokens=50, do_remote_decode=True)
+    p_sched.on_new_request(p_req)
+    assert p_req.num_prompt_tokens == 49
+
+    d_req = create_request(num_tokens=50, do_remote_prefill=True)
+    assert d_sched.get_num_new_matched_tokens(d_req, 0) == (49, True)
+
+
+@pytest.mark.cpu_test
 @pytest.mark.parametrize(
     "remote_num_tokens,expected",
     [(48, 48), (32, 32), (49, 49), (50, 0)],
@@ -2187,35 +2263,46 @@ def test_exchange_clipped_blocks_ssm_single_state():
     """SSM lists are reduced to the running state slot: speculative scratch
     slots, null placeholders and the previous step's state carry nothing.
     Attention groups pass through untouched."""
+    decoding = SimpleNamespace(single_token_output=False)
     sched = make_nixl_scheduler(has_mamba=True, is_hma_required=True)
     sched.blocks_per_sw = [0, 0]
     sched._ssm_spec_blocks = [None, 2]
 
     # Align-mode list: null placeholders, state block, 2 speculative slots.
-    clipped = sched.get_exchange_clipped_blocks(([1, 2, 3], [0, 0, 7, 8, 9]))
+    clipped = sched.get_exchange_clipped_blocks(([1, 2, 3], [0, 0, 7, 8, 9]), decoding)
     assert clipped == ([1, 2, 3], [7])
 
     # Same, still holding the previous step's state block (freed a step later).
-    assert sched.get_exchange_clipped_blocks(([1], [0, 6, 7, 8, 9]))[1] == [7]
+    assert sched.get_exchange_clipped_blocks(([1], [0, 6, 7, 8, 9]), decoding)[1] == [7]
 
     # Default (mamba_block_size=max_model_len): state block, 2 scratch slots.
-    assert sched.get_exchange_clipped_blocks(([1], [7, 8, 9]))[1] == [7]
+    assert sched.get_exchange_clipped_blocks(([1], [7, 8, 9]), decoding)[1] == [7]
 
     # Scratch slots not allocated: the state slot still survives.
-    assert sched.get_exchange_clipped_blocks(([1], [5]))[1] == [5]
+    assert sched.get_exchange_clipped_blocks(([1], [5]), decoding)[1] == [5]
 
-    assert sched.get_exchange_clipped_blocks(([1], [])) == ([1], [])
+    assert sched.get_exchange_clipped_blocks(([1], []), decoding) == ([1], [])
     # Per-step partial lists must not be interpreted as state + scratch slots.
-    assert sched.get_exchange_clipped_blocks(([1], [7, 8]), clip_ssm=False) == (
+    assert sched.get_exchange_clipped_blocks(
+        ([1], [7, 8]), decoding, clip_ssm=False
+    ) == (
         [1],
         [7, 8],
     )
     sched.blocks_per_sw = [2, 0]
-    assert sched.get_exchange_clipped_blocks(([1, 2, 3], [7, 8, 9])) == ([2, 3], [7])
+    assert sched.get_exchange_clipped_blocks(([1, 2, 3], [7, 8, 9]), decoding) == (
+        [2, 3],
+        [7],
+    )
+
+    # A request that never verifies drafts has no scratch slots to drop.
+    single = SimpleNamespace(single_token_output=True)
+    sched.blocks_per_sw = [0, 0]
+    assert sched.get_exchange_clipped_blocks(([1], [0, 0, 7]), single)[1] == [7]
 
     # Non-mamba models pass through unchanged.
     fa_sched = make_nixl_scheduler(has_mamba=False)
-    assert fa_sched.get_exchange_clipped_blocks(([1, 2],)) == ([1, 2],)
+    assert fa_sched.get_exchange_clipped_blocks(([1, 2],), decoding) == ([1, 2],)
 
 
 # ── Hybrid MLA+SSM (KimiLinear-shaped KDA+MLA) tests ─────────────────────
