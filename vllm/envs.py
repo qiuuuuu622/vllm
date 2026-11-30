@@ -2769,10 +2769,12 @@ def compile_factors() -> dict[str, object]:
         "VLLM_DP_MASTER_IP",
         "VLLM_DP_MASTER_PORT",
         "VLLM_NIXL_SIDE_CHANNEL_HOST",
-        # KV transfer runtime settings: connector endpoints, ports, timeouts,
-        # threads and logging change neither compiled graphs nor processed
-        # weights, and weight snapshots key on these factors too.
+        # KV transfer runtime settings: connector endpoints, NICs, ports,
+        # timeouts, threads and logging change neither compiled graphs nor
+        # processed weights, and weight snapshots key on these factors too.
         "VLLM_NIXL_SIDE_CHANNEL_PORT",
+        "VLLM_GPU_NIC_PCIE_MAPPING",
+        "VLLM_NIC_SELECTION_VARS",
         "VLLM_P2P_SIDE_CHANNEL_HOST",
         "VLLM_P2P_SIDE_CHANNEL_PORT",
         "VLLM_P2P_MAX_PEERS",
