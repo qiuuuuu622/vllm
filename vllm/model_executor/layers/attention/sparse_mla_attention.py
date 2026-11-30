@@ -299,6 +299,16 @@ def dcp_prefill_gather_shard_rows(vllm_config: "VllmConfig") -> int:
     the other requests of a step. Steps beyond it keep the query all-gather."""
     parallel_config = vllm_config.parallel_config
     interleave = parallel_config.cp_kv_cache_interleave_size
+    kv_transfer_config = vllm_config.kv_transfer_config
+    if kv_transfer_config is not None and kv_transfer_config.is_kv_transfer_instance:
+        interleave = max(interleave, parallel_config.dcp_kv_cache_interleave_size)
+        if (
+            kv_transfer_config.has_connector("NixlPullConnector")
+            and parallel_config._allow_auto_resolve_cp_interleave_size
+        ):
+            block_size = vllm_config.cache_config.block_size
+            if block_size is not None:
+                interleave = max(interleave, block_size)
     group = interleave * parallel_config.decode_context_parallel_size
     rows = math.ceil(vllm_config.model_config.max_model_len / group) * interleave
     rows += 16 * interleave
@@ -492,6 +502,11 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             and getattr(attention_layer.impl, "supports_dcp_prefill_gather", False)
             else 0
         )
+        ensure_workspace = getattr(
+            attention_layer.impl, "ensure_dcp_gather_workspace", None
+        )
+        if self.dcp_gather_shard_rows and ensure_workspace is not None:
+            ensure_workspace(self.dcp_gather_shard_rows)
         # Bytes the two DCP prefill paths move: the gather a KV cache row per
         # context token, the default path each query token's all-head query
         # (gathered) and output (reduce-scattered) plus its LSE.
@@ -499,6 +514,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             kv_cache_spec.block_size
         )
         num_heads = self.model_config.get_num_attention_heads(parallel_config)
+        assert isinstance(self.model_config.dtype, torch.dtype)
         self._dcp_query_token_bytes = (
             num_heads
             * parallel_config.tensor_parallel_size
