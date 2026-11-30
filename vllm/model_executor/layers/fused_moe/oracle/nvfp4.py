@@ -40,6 +40,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
 )
 from vllm.model_executor.utils import move_parameter, refill_derived
+from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
 
@@ -259,7 +260,15 @@ def select_nvfp4_moe_backend(
         NvFp4MoeBackend.HUMMING,
         NvFp4MoeBackend.EMULATION,
     ]
-    AVAILABLE_BACKENDS = prioritize_humming(AVAILABLE_BACKENDS)
+    # On SM120, Humming's TMA + Stream-K NVFP4 W4A16 kernels beat Marlin across
+    # all batch sizes while W4A4 backends stay ranked ahead of both.
+    if current_platform.is_cuda() and current_platform.is_device_capability_family(120):
+        marlin_idx = AVAILABLE_BACKENDS.index(NvFp4MoeBackend.MARLIN)
+        humming_idx = AVAILABLE_BACKENDS.index(NvFp4MoeBackend.HUMMING)
+        if humming_idx > marlin_idx:
+            AVAILABLE_BACKENDS.insert(marlin_idx, AVAILABLE_BACKENDS.pop(humming_idx))
+    else:
+        AVAILABLE_BACKENDS = prioritize_humming(AVAILABLE_BACKENDS)
 
     NVFP4_BACKENDS_WITH_CLAMP = {
         NvFp4MoeBackend.B12X,
