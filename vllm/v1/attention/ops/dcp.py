@@ -1722,6 +1722,7 @@ class MLADCPManager:
         self.query_dtype = query_dtype
         self.output_dtype = output_dtype
         self.is_lse_base_on_e = is_lse_base_on_e
+        self.use_pcp = use_pcp
         self.direct_a2a: DirectDCPA2AWorkspace | None = None
         # Set when the combine can merge W_UV-projected outputs instead.
         self.v_up_proj_combine: Callable[..., None] | None = None
@@ -1786,6 +1787,25 @@ class MLADCPManager:
                 query_dtype,
             )
         )
+
+    @property
+    def dcp_all_gather_widths(self) -> tuple[tuple[int, torch.dtype], ...]:
+        """Row widths gathered over the DCP group (query and `ag_rs` LSE)."""
+        if self.group.world_size <= 1:
+            return ()
+        widths: list[tuple[int, torch.dtype]] = []
+        if self.query_gather is not None and self.direct_query_gather_max_tokens == 0:
+            widths.append((self.num_heads * self.query_head_dim, self.query_dtype))
+        if not self.use_a2a:
+            widths.append((self.num_heads * self.group.world_size, torch.float32))
+        return tuple(widths)
+
+    @property
+    def dcp_reduce_scatter_widths(self) -> tuple[tuple[int, torch.dtype], ...]:
+        """Row widths reduce-scattered over the DCP group (`ag_rs` head outputs)."""
+        if self.group.world_size <= 1 or self.use_a2a or self.use_pcp:
+            return ()
+        return ((self.num_heads * self.output_head_dim, self.output_dtype),)
 
     def _init_combine(
         self,

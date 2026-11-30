@@ -439,6 +439,14 @@ class Indexer(nn.Module):
                 self.topk_tokens // kpool if kpool > 1 else self.topk_tokens
             )
             self.tp_all_gather_dtype = torch.int32
+        elif parallel_config.decode_context_parallel_size > 1:
+            kpool = self.index_kpool
+            select_k = self.topk_tokens // kpool if kpool > 1 else self.topk_tokens
+            self.dcp_all_gather_widths: tuple[tuple[int, torch.dtype], ...] = (
+                (select_k * 2, torch.float32),
+                (select_k, torch.bfloat16),
+                (select_k, torch.int32),
+            )
         _gather_kpool_prefill_kernel.register_warmup(
             tail_cache=self.tail_cache,
             head_dim=self.head_dim,
@@ -800,6 +808,19 @@ class Glm5NextMLAAttention(nn.Module):
             fuse_qkv_rmsnorm=True,
             shardq_eligible=shardq_eligible,
         )
+        if (
+            self.sequence_parallel_input
+            and tp_size > 1
+            and self.q_lora_rank is not None
+            and self.indexer is not None
+        ):
+            self.tp_all_gather_width = (
+                self.q_lora_rank
+                + self.kv_lora_rank
+                + self.qk_rope_head_dim
+                + 2 * self.indexer.head_dim
+                + 2 * self.indexer.n_head
+            )
 
     def forward_kv_cache_only(
         self, hidden_states: torch.Tensor, positions: torch.Tensor

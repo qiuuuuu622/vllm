@@ -6,6 +6,7 @@ import torch
 import torch.nn as nn
 from transformers import DeepseekV2Config, DeepseekV3Config
 
+import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CacheConfig, CUDAGraphMode, VllmConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
@@ -224,6 +225,19 @@ class DeepseekV32Attention(MLAAttention):
         self.sequence_parallel_moe = (
             current_platform.is_cuda() and parallel_config.use_sequence_parallel_moe
         )
+        if tp_size > 1 and (
+            self.sequence_parallel_moe or envs.VLLM_RESIDUAL_SP_MIN_TOKENS > 0
+        ):
+            qkv_lora_width = q_lora_rank + kv_lora_rank + qk_rope_head_dim
+            if self.indexer is None:
+                self.tp_all_gather_widths: tuple[int, ...] = (qkv_lora_width,)
+            else:
+                kw_width = self.indexer.head_dim + self.indexer.n_head
+                self.tp_all_gather_widths = (
+                    (qkv_lora_width, qkv_lora_width + kw_width)
+                    if is_mtp_layer
+                    else (qkv_lora_width + kw_width,)
+                )
 
         self.skip_topk = False
         enable_short_prefill_scoring_skip = (

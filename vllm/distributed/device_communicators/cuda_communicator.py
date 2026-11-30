@@ -139,6 +139,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         self.fi_ar_comm: FlashInferAllReduce | None = None
         self.fi_pcie_ipc_ar_comm: FlashInferPcieIpcAllReduce | None = None
         self.fi_pcie_ipc_ag_comm: FlashInferPcieIpcAllGather | None = None
+        self._owns_fi_pcie_ipc_comms: bool = False
         self.pcie_dma_ring: PcieDmaRing | None = None
         self.aiter_ar_comm: AiterCustomAllreduce | None = None
         self.use_aiter_ag_rs: bool = False
@@ -176,6 +177,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 tune_group=self.cpu_group,
                 device=self.device,
             )
+            self._owns_fi_pcie_ipc_comms = True
+        elif group_kind == "dcp":
+            self._maybe_share_tp_pcie_ipc()
 
         if (
             (int8_allreduce_min_mb > 0 or dma_ag_rs_min_mb > 0)
@@ -388,6 +392,87 @@ class CudaCommunicator(DeviceCommunicatorBase):
         config = get_current_vllm_config_or_none()
         return config is not None and bool(config.parallel_config.mori_ep_v2)
 
+    def _maybe_share_tp_pcie_ipc(self) -> None:
+        """Share TP's FlashInfer PCIe IPC workspaces when DCP spans the exact
+        same ordered ranks on the same device."""
+        if self.world_size <= 1 or self.device_group is None:
+            return
+        from vllm.distributed import parallel_state
+
+        tp_group = parallel_state._TP
+        if tp_group is None or tp_group.device_communicator is None:
+            return
+        tp_comm = tp_group.device_communicator
+        if not isinstance(tp_comm, CudaCommunicator):
+            return
+        if tp_comm.fi_pcie_ipc_ar_comm is None and tp_comm.fi_pcie_ipc_ag_comm is None:
+            return
+        if (
+            list(self.ranks) != list(tp_comm.ranks)
+            or self.rank_in_group != tp_comm.rank_in_group
+            or self.device != tp_comm.device
+        ):
+            return
+        self.fi_pcie_ipc_ar_comm = tp_comm.fi_pcie_ipc_ar_comm
+        self.fi_pcie_ipc_ag_comm = tp_comm.fi_pcie_ipc_ag_comm
+        self._owns_fi_pcie_ipc_comms = False
+        logger.info_once(
+            "Group '%s' shares FlashInfer PCIe IPC workspaces with '%s' (ranks=%s).",
+            self.unique_name or "<unnamed>",
+            tp_comm.unique_name or "tp",
+            tuple(self.ranks),
+            scope="global",
+        )
+
+    def _fi_pcie_ipc_all_gather(
+        self, shard: torch.Tensor, out: torch.Tensor | None = None
+    ) -> torch.Tensor | None:
+        """Rank-major 2D all-gather on FlashInfer PCIe IPC when eligible."""
+        sp_comm = getattr(self, "fi_pcie_ipc_ar_comm", None)
+        if sp_comm is not None:
+            if out is None:
+                if sp_comm.should_use_all_gather(shard):
+                    return sp_comm.all_gather(shard)
+            elif sp_comm.should_use_all_gather(shard, out):
+                return sp_comm.all_gather(shard, out)
+        ag_comm = getattr(self, "fi_pcie_ipc_ag_comm", None)
+        if ag_comm is not None:
+            if out is None:
+                if ag_comm.should_use(shard):
+                    return ag_comm.all_gather(shard)
+            elif ag_comm.should_use(shard, out):
+                return ag_comm.all_gather(shard, out)
+        return None
+
+    def _fi_pcie_ipc_reduce_scatter(
+        self, input_tensor: torch.Tensor
+    ) -> torch.Tensor | None:
+        """Dim-0 reduce-scatter on FlashInfer PCIe IPC when eligible."""
+        rs_comm = getattr(self, "fi_pcie_ipc_ar_comm", None)
+        if (
+            rs_comm is None
+            or envs.VLLM_BATCH_INVARIANT
+            or current_platform.is_rocm()
+            or input_tensor.numel() == 0
+        ):
+            return None
+        if input_tensor.dim() == 2:
+            rs_input = input_tensor
+        elif input_tensor.dim() > 2:
+            # input_tensor has shape (world_size * chunk_size, R0, R1, ...).
+            # Viewing as (world_size * R0, chunk_size * prod(R1..)) preserves
+            # each rank's contiguous block while keeping the width independent
+            # of R0 (e.g. local_heads * head_dim for MLA head reduce-scatter).
+            rs_input = input_tensor.view(self.world_size * input_tensor.shape[1], -1)
+        else:
+            return None
+        if not rs_comm.should_use_reduce_scatter(rs_input):
+            return None
+        chunk_size = input_tensor.shape[0] // self.world_size
+        return rs_comm.reduce_scatter(rs_input).view(
+            (chunk_size,) + input_tensor.shape[1:]
+        )
+
     def _log_all_reduce_backend_selection(self) -> None:
         """Log the all-reduce backends that are active for this group.
 
@@ -574,13 +659,17 @@ class CudaCommunicator(DeviceCommunicatorBase):
         input_ = input_.contiguous()
         ca_comm = self.ca_comm
         output = None if ca_comm is None else ca_comm.custom_all_gather(input_)
-        pcie_comm = self.fi_pcie_ipc_ar_comm
-        if (
-            output is None
-            and pcie_comm is not None
-            and pcie_comm.should_use_all_gather(input_)
-        ):
-            output = pcie_comm.all_gather(input_)
+        if output is None and input_.numel() > 0:
+            shard = input_.view(input_.shape[0], -1) if input_.dim() >= 2 else input_
+            gathered = self._fi_pcie_ipc_all_gather(shard)
+            if gathered is not None:
+                output = (
+                    gathered
+                    if input_.dim() == 2
+                    else gathered.view(
+                        (input_.shape[0] * self.world_size,) + input_.shape[1:]
+                    )
+                )
         return output
 
     def custom_reduce_scatter(self, input_: torch.Tensor) -> torch.Tensor | None:
@@ -626,16 +715,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
         input_ = input_.contiguous()
         input_size = input_.size()
         output_size = (input_size[0] * self.world_size,) + input_size[1:]
-        fi_pcie_ipc_ag_comm = self.fi_pcie_ipc_ag_comm
-        # Hidden-width shards (sequence-parallel hand-offs gathered through
-        # this generic path) take the workspace tuned for them.
-        sp_comm = self.fi_pcie_ipc_ar_comm
         shard = input_.view(input_size[0], -1) if input_.numel() else input_
-        if sp_comm is not None and sp_comm.should_use_all_gather(shard):
-            output_tensor = sp_comm.all_gather(shard)
-        elif fi_pcie_ipc_ag_comm is not None and fi_pcie_ipc_ag_comm.should_use(shard):
-            output_tensor = fi_pcie_ipc_ag_comm.all_gather(shard)
-        else:
+        output_tensor = self._fi_pcie_ipc_all_gather(shard)
+        if output_tensor is None:
             output_tensor = torch.empty(
                 output_size, dtype=input_.dtype, device=input_.device
             )
@@ -714,6 +796,21 @@ class CudaCommunicator(DeviceCommunicatorBase):
     ) -> torch.Tensor:
         if self._dma_all_gather(input_, output) is not None:
             return output
+        if (
+            not current_platform.is_rocm()
+            and input_.is_contiguous()
+            and output.is_contiguous()
+            and input_.numel() > 0
+            and input_.dim() >= 2
+            and output.dtype == input_.dtype
+            and output.shape == (input_.shape[0] * self.world_size, *input_.shape[1:])
+            and self._fi_pcie_ipc_all_gather(
+                input_.view(input_.shape[0], -1),
+                output.view(output.shape[0], -1),
+            )
+            is not None
+        ):
+            return output
         pynccl_comm = self.pynccl_comm
         if pynccl_comm is None or pynccl_comm.disabled:
             return super().all_gather_into(output, input_)
@@ -791,6 +888,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
             output = reduce_scatter_batch_invariant(input_tensor, self.device_group)
         elif should_nccl_symm_mem_ag_rs():
             output = self._reduce_scatter_symm_mem(input_tensor)
+        elif (pcie_out := self._fi_pcie_ipc_reduce_scatter(input_tensor)) is not None:
+            output = pcie_out
         else:
             output = torch.empty(
                 output_shape, dtype=input_tensor.dtype, device=input_tensor.device
@@ -1085,6 +1184,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
     @contextmanager
     def flashinfer_pcie_ipc_capture(self):
         """Move the PCIe IPC workspaces to and from the capture stream."""
+        if not getattr(self, "_owns_fi_pcie_ipc_comms", True):
+            yield
+            return
         with ExitStack() as stack:
             for comm in (self.fi_pcie_ipc_ar_comm, self.fi_pcie_ipc_ag_comm):
                 if comm is not None:
@@ -1106,11 +1208,14 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if self.fi_ar_comm is not None:
             self.fi_ar_comm.destroy()
             self.fi_ar_comm = None
+        owns_pcie_ipc = getattr(self, "_owns_fi_pcie_ipc_comms", True)
         if self.fi_pcie_ipc_ar_comm is not None:
-            self.fi_pcie_ipc_ar_comm.destroy()
+            if owns_pcie_ipc:
+                self.fi_pcie_ipc_ar_comm.destroy()
             self.fi_pcie_ipc_ar_comm = None
         if self.fi_pcie_ipc_ag_comm is not None:
-            self.fi_pcie_ipc_ag_comm.destroy()
+            if owns_pcie_ipc:
+                self.fi_pcie_ipc_ag_comm.destroy()
             self.fi_pcie_ipc_ag_comm = None
         if self.all2all_manager is not None:
             self.all2all_manager.destroy()

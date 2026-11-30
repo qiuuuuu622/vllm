@@ -253,6 +253,54 @@ def test_all_gather_widths_convert_other_shard_dtypes():
     assert pcie_ipc.all_gather_widths([model], torch.bfloat16) == {1024}
 
 
+def test_width_discovery_covers_sp_and_dcp_callsites():
+    from vllm.v1.attention.ops.dcp import MLADCPManager
+
+    mgr = MLADCPManager.__new__(MLADCPManager)
+    mgr.__dict__.update(
+        group=SimpleNamespace(world_size=8),
+        num_heads=8,
+        query_head_dim=576,
+        output_head_dim=512,
+        query_dtype=torch.bfloat16,
+        output_dtype=torch.bfloat16,
+        query_gather=object(),
+        direct_query_gather_max_tokens=0,
+        use_a2a=False,
+        use_pcp=False,
+    )
+
+    class FakeAttn(torch.nn.Module):
+        tp_all_gather_widths = (2624, 2784)
+        dcp_all_gather_widths = ((416, torch.uint8),)
+        dcp_manager = mgr
+
+    class FakeIdx(torch.nn.Module):
+        dcp_all_gather_widths = (
+            (4096, torch.float32),
+            (2048, torch.bfloat16),
+            (2048, torch.int32),
+        )
+
+    model = torch.nn.Sequential(FakeAttn(), FakeIdx())
+    assert pcie_ipc.all_gather_widths([model], torch.bfloat16) == {2624, 2784}
+    assert pcie_ipc.all_gather_widths([model], torch.bfloat16, include_dcp=True) == {
+        128,
+        208,
+        2048,
+        2624,
+        2784,
+        4096,
+        4608,
+        8192,
+    }
+    assert pcie_ipc.dcp_reduce_scatter_widths([model], torch.bfloat16) == {4096}
+    assert pcie_ipc.dcp_reduce_scatter_widths([model], torch.float16) == set()
+    mgr.use_a2a = True
+    assert mgr.dcp_all_gather_widths == ((4608, torch.bfloat16),)
+    assert mgr.dcp_reduce_scatter_widths == ()
+
+
 @pytest.mark.parametrize(
     ("shape", "dtype", "expected"),
     [
