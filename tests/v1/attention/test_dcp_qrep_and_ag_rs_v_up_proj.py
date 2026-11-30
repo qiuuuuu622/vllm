@@ -14,9 +14,11 @@ import pytest
 import torch
 
 from vllm.config import KVTransferConfig
+from vllm.distributed.device_communicators import cuda_communicator
 from vllm.distributed.device_communicators import (
     flashinfer_pcie_ipc_all_reduce as pcie_ipc,
 )
+from vllm.distributed.device_communicators.pcie_ipc_envelope import EnvelopeDecision
 from vllm.model_executor.layers.attention.sparse_mla_attention import DCPPrefillGather
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -26,6 +28,11 @@ from vllm.models.deepseek_v32 import attention as v32_attn_mod
 from vllm.models.deepseek_v32.amd.rocm import DeepseekV32MLAAttention
 from vllm.models.deepseek_v32.attention import DeepseekV32Attention
 from vllm.v1.attention.ops import dcp
+from vllm.v1.attention.ops.dcp_combine_policy import default_v_first_preferred
+from vllm.v1.attention.ops.dcp_comm_calibration import (
+    calibrate_dcp_combine_policy,
+    warmup_dcp_combine_policy,
+)
 
 
 def _cpu_correct_attn_out(
@@ -72,6 +79,7 @@ class _SimulatedDCPMesh:
         self._lse_all_ranks: list[torch.Tensor] = []
         self._rs_inputs: list[torch.Tensor] = []
         self.rs_head_dims: list[int] = []
+        self.rs_dims: list[int] = []
 
     def run_all_ranks(
         self,
@@ -110,7 +118,7 @@ class _SimulatedDCPMesh:
             def reduce_scatter(
                 self, tensor: torch.Tensor, dim: int = 1
             ) -> torch.Tensor:
-                assert dim == 1
+                assert dim in (0, 1)
                 if self._phase == 0:
                     return tensor.narrow(
                         dim, 0, tensor.shape[dim] // self.world_size
@@ -121,6 +129,7 @@ class _SimulatedDCPMesh:
                         dim, 0, tensor.shape[dim] // self.world_size
                     ).contiguous()
                 mesh.rs_head_dims.append(tensor.shape[-1])
+                mesh.rs_dims.append(dim)
                 assert all(t is not None for t in rs_buffers)
                 total = sum(t.float() for t in rs_buffers if t is not None).to(
                     tensor.dtype
@@ -285,12 +294,16 @@ def test_cp_lse_ag_out_rs_v_up_proj_matches_reference(
 
     cand_outputs = cand_mesh.run_all_ranks(outs_per_rank, lses_per_rank, _run_cand)
 
-    if batch_tokens < dcp._AG_RS_V_UP_PROJ_MIN_TOKENS:
+    if not default_v_first_preferred(
+        num_tokens=batch_tokens, head_dim_l=kv_lora_rank, v_head_dim=v_head_dim
+    ):
         assert combine_fn_calls > 0
         assert cand_mesh.rs_head_dims == [kv_lora_rank] * world_size
+        assert cand_mesh.rs_dims == [1] * world_size
     else:
         assert combine_fn_calls == 0
         assert cand_mesh.rs_head_dims == [v_head_dim] * world_size
+        assert cand_mesh.rs_dims == [0] * world_size
 
     atol = 1e-5 if dtype == torch.float32 else 2e-2
     rtol = 1e-4 if dtype == torch.float32 else 2e-2
@@ -298,6 +311,557 @@ def test_cp_lse_ag_out_rs_v_up_proj_matches_reference(
         torch.testing.assert_close(
             cand_outputs[rank], ref_outputs[rank], atol=atol, rtol=rtol
         )
+
+
+def test_ag_rs_v_up_proj_zero_copy_dim0_hits_pcie_ipc_2048_fast_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Part 3: `ag_rs_v_first` keeps BMM output contiguous `[H, B, V]`, runs
+    `CudaCommunicator.reduce_scatter(dim=0)` with ZERO input/output copy, hits
+    FlashInfer PCIe IPC `rs_widths=(2048,)`, and matches reference bit-for-bit."""
+    monkeypatch.setattr(dcp, "correct_attn_out", _cpu_correct_attn_out)
+    monkeypatch.setattr(
+        dcp, "dbo_comm_handoff", lambda fn, *args, **kwargs: fn(*args, **kwargs)
+    )
+    world_size, h_local, b, dim_l, dim_v = 8, 8, 24, 512, 256
+    total_h = world_size * h_local
+    rank = 3
+
+    gen = torch.Generator().manual_seed(77)
+    partial_out = torch.randn((b, total_h, dim_l), generator=gen, dtype=torch.bfloat16)
+    partial_lse = torch.randn((b, total_h), generator=gen, dtype=torch.float32)
+    w_uv = torch.randn((total_h, dim_l, dim_v), generator=gen, dtype=torch.bfloat16)
+
+    seen_rs_inputs: list[tuple[tuple[int, ...], int]] = []
+    rs_output_ptrs: list[int] = []
+    rs_comm = Mock()
+    rs_comm.should_use_reduce_scatter.side_effect = lambda t: (
+        tuple(t.shape) == (world_size * b, h_local * dim_v)
+    )
+
+    def _fake_ipc_rs(rs_input: torch.Tensor) -> torch.Tensor:
+        seen_rs_inputs.append((tuple(rs_input.shape), rs_input.data_ptr()))
+        # Sum identical shards across world_size ranks: rank's slice * world_size.
+        shard = (
+            rs_input.view(world_size, b, h_local * dim_v)[rank] * world_size
+        ).contiguous()
+        rs_output_ptrs.append(shard.data_ptr())
+        return shard
+
+    rs_comm.reduce_scatter.side_effect = _fake_ipc_rs
+
+    cuda_comm = cuda_communicator.CudaCommunicator.__new__(
+        cuda_communicator.CudaCommunicator
+    )
+    cuda_comm.world_size = world_size
+    cuda_comm.pcie_dma_ring = None
+    cuda_comm.pynccl_comm = Mock(disabled=False)
+    cuda_comm.fi_pcie_ipc_ar_comm = rs_comm
+
+    call_records: list[tuple[int, int, int]] = []
+
+    class _Group:
+        rank_in_group = rank
+
+        def __init__(self) -> None:
+            self.world_size = world_size
+
+        def all_gather(self, tensor: torch.Tensor, dim: int = 0) -> torch.Tensor:
+            return tensor.repeat(world_size, *([1] * (tensor.ndim - 1)))
+
+        def reduce_scatter(self, tensor: torch.Tensor, dim: int = 1) -> torch.Tensor:
+            out_t = cuda_comm.reduce_scatter(tensor, dim=dim)
+            call_records.append((dim, tensor.data_ptr(), out_t.data_ptr()))
+            return out_t
+
+    out = torch.empty((b, h_local * dim_v), dtype=torch.bfloat16)
+    dcp.cp_lse_ag_out_rs_v_up_proj(
+        partial_out,
+        partial_lse,
+        w_uv,
+        out,
+        cp_group=_Group(),  # type: ignore[arg-type]
+        is_lse_base_on_e=True,
+    )
+
+    assert len(call_records) == 1
+    rs_dim, in_ptr, out_ptr = call_records[0]
+    assert rs_dim == 0
+    assert seen_rs_inputs == [((world_size * b, h_local * dim_v), in_ptr)]
+    assert rs_output_ptrs == [out_ptr]
+    cuda_comm.pynccl_comm.reduce_scatter.assert_not_called()
+
+    # Verify bit-exact equivalence against reference: all ranks identical =>
+    # global weight = 1/world_size, summed across world_size ranks => exact
+    # (partial_out @ w_uv) scaled by (1/N) * N.
+    ref_hbv = torch.bmm(partial_out.transpose(0, 1), w_uv)
+    lses = partial_lse.unsqueeze(0).repeat(world_size, 1, 1)
+    ref_scaled, _ = _cpu_correct_attn_out(
+        ref_hbv.transpose(0, 1), lses, rank, None, is_lse_base_on_e=True
+    )
+    ref_local = (
+        ref_scaled[:, rank * h_local : (rank + 1) * h_local, :] * world_size
+    ).reshape(b, h_local * dim_v)
+    assert torch.equal(out, ref_local)
+
+
+def test_dcp_combine_policy_3way_dispatch_and_calibration_cache(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """Part 2: Calibrated `DCPCombinePolicy` unifies 3-way ag_rs dispatch
+    (`b12x_latent` / `ag_rs_v_first` / `ag_rs_latent`), eliminates B=16
+    off-by-one, persists to disk, and invalidates on env/cap changes."""
+    monkeypatch.delenv("NCCL_P2P_LEVEL", raising=False)
+    monkeypatch.setattr(dcp, "correct_attn_out", _cpu_correct_attn_out)
+    monkeypatch.setattr(
+        dcp, "dbo_comm_handoff", lambda fn, *args, **kwargs: fn(*args, **kwargs)
+    )
+    monkeypatch.setattr(dcp, "dbo_enabled", lambda _s=None: False)
+
+    world_size, h_local, dim_l, dim_v = 4, 2, 32, 16
+    total_h = world_size * h_local
+
+    class _MockB12x:
+        max_batch_size = 32
+
+        def should_combine(self, po, lse):
+            return 0 < po.shape[0] <= self.max_batch_size
+
+        def lse_reduce_scatter(self, po, lse, *, is_lse_base_on_e=True):
+            calls.append(("b12x", po.shape[0]))
+            return po[:, :h_local, :].clone()
+
+    class _MockGroup:
+        world_size = 4
+        rank_in_group = 0
+        ranks = [0, 1, 2, 3]
+        cpu_group = None
+        device_communicator = SimpleNamespace(
+            fi_pcie_ipc_ar_comm=SimpleNamespace(
+                disabled=False, rs_workspace=object(), rs_max_rows={32: 64}
+            ),
+            fi_pcie_ipc_ag_comm=None,
+        )
+
+        def all_gather(self, t, dim=0):
+            return t.repeat(self.world_size, *([1] * (t.ndim - 1)))
+
+        def reduce_scatter(self, t, dim=1):
+            calls.append((f"rs_d{dim}_w{t.shape[-1]}", t.shape[1 if dim == 0 else 0]))
+            return t.narrow(dim, 0, t.shape[dim] // self.world_size).contiguous()
+
+    calls: list[tuple[str, int]] = []
+    group = _MockGroup()
+    b12x = _MockB12x()
+    monkeypatch.setattr(dcp, "get_dcp_group", lambda: group)
+    monkeypatch.setattr(dcp, "get_b12x_pcie_dcp_a2a", lambda *a, **k: b12x)
+    monkeypatch.setattr(dcp, "get_direct_dcp_q_gather_workspace", lambda *a, **k: None)
+
+    mgr = dcp.MLADCPManager(
+        vllm_config=_make_manager_vllm_config(dcp_comm_backend="ag_rs"),  # type: ignore[arg-type]
+        device=torch.device("cpu"),
+        num_heads=h_local,
+        query_head_dim=dim_l,
+        output_head_dim=dim_l,
+        query_dtype=torch.bfloat16,
+        output_dtype=torch.bfloat16,
+        padded_num_heads=None,
+        is_lse_base_on_e=True,
+        use_pcp=False,
+        dcp_q_replicate=True,
+        v_head_dim=dim_v,
+    )
+    assert mgr.v_up_proj_combine is not None
+
+    # Synthetic timing:
+    # - B <= 16: b12x_latent wins (15 us)
+    # - 16 < B <= 48: ag_rs_v_first wins (25 us)
+    # - B > 48: ag_rs_latent wins (20 us)
+    timer_count = 0
+
+    def _timer(fn, _dev):
+        nonlocal timer_count
+        timer_count += 1
+        before = len(calls)
+        fn()
+        ran = calls[before:]
+        tag, batch = ran[-1]
+        if tag == "b12x":
+            return 15.0 if batch <= 16 else 80.0
+        if tag == f"rs_d0_w{dim_v}":
+            return 25.0 if batch <= 48 else 60.0
+        return 40.0 if batch <= 48 else 20.0
+
+    calibrate_dcp_combine_policy(
+        mgr, capture_sizes=[1, 8, 16, 24, 32, 48, 64], cache_dir=tmp_path, timer=_timer
+    )
+    assert mgr.policy.calibrated
+    assert timer_count > 0
+
+    # Verify B=16 uses b12x_latent (no off-by-one!), B=24 uses ag_rs_v_first,
+    # B=64 uses ag_rs_latent (and falls back cleanly above b12x.max_batch_size=32).
+    w_uv = torch.zeros((total_h, dim_l, dim_v), dtype=torch.bfloat16)
+    for b, expected_tag in (
+        (16, "b12x"),
+        (24, f"rs_d0_w{dim_v}"),
+        (64, f"rs_d1_w{dim_l}"),
+    ):
+        calls.clear()
+        out = torch.empty((b, h_local * dim_v), dtype=torch.bfloat16)
+        mgr.v_up_proj_combine(
+            torch.zeros((b, total_h, dim_l), dtype=torch.bfloat16),
+            torch.zeros((b, total_h), dtype=torch.float32),
+            w_uv,
+            out,
+        )
+        assert calls == [(expected_tag, b)]
+
+    # Second calibration hits disk cache with ZERO timer calls.
+    before_hit = timer_count
+    mgr2 = dcp.MLADCPManager(
+        vllm_config=_make_manager_vllm_config(dcp_comm_backend="ag_rs"),  # type: ignore[arg-type]
+        device=torch.device("cpu"),
+        num_heads=h_local,
+        query_head_dim=dim_l,
+        output_head_dim=dim_l,
+        query_dtype=torch.bfloat16,
+        output_dtype=torch.bfloat16,
+        padded_num_heads=None,
+        is_lse_base_on_e=True,
+        use_pcp=False,
+        dcp_q_replicate=True,
+        v_head_dim=dim_v,
+    )
+    calibrate_dcp_combine_policy(
+        mgr2, capture_sizes=[1, 8, 16, 24, 32, 48, 64], cache_dir=tmp_path, timer=_timer
+    )
+    assert timer_count == before_hit
+    assert mgr2.policy.select_ag_rs_v_up_proj(16) == "b12x_latent"
+    assert mgr2.policy.select_ag_rs_v_up_proj(24) == "ag_rs_v_first"
+    assert mgr2.policy.select_ag_rs_v_up_proj(64, allow_b12x=False) == "ag_rs_latent"
+
+    # Changing fi_pcie_ipc_rs_caps invalidates cache and re-runs calibration.
+    group.device_communicator.fi_pcie_ipc_ar_comm.rs_max_rows = {32: 128}
+    calibrate_dcp_combine_policy(
+        mgr2, capture_sizes=[1, 8, 16, 24, 32, 48, 64], cache_dir=tmp_path, timer=_timer
+    )
+    assert timer_count > before_hit
+
+
+def test_dcp_calibration_cudagraph_stream_nesting_v2_schema_and_logs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """CUDA-graph calibration enters `torch.cuda.stream` outside `comm.capture()`,
+    probes 20 & 40 directly, invalidates schema v1 caches, persists timings_us,
+    and emits rank-0 per-bucket timing logs."""
+    import json
+    import logging
+
+    from vllm.v1.attention.ops import dcp_comm_calibration as cal_mod
+
+    assert cal_mod.DCP_POLICY_CACHE_SCHEMA_VERSION == 2
+    assert 20 in cal_mod._DCP_PROBE_TOKENS
+    assert 40 in cal_mod._DCP_PROBE_TOKENS
+
+    monkeypatch.delenv("NCCL_P2P_LEVEL", raising=False)
+    monkeypatch.delenv("NCCL_NET_DISABLE_INTRA", raising=False)
+    monkeypatch.setattr(dcp, "correct_attn_out", _cpu_correct_attn_out)
+    monkeypatch.setattr(
+        dcp, "dbo_comm_handoff", lambda fn, *args, **kwargs: fn(*args, **kwargs)
+    )
+    monkeypatch.setattr(dcp, "dbo_enabled", lambda _s=None: False)
+
+    h_local, dim_l, dim_v = 2, 32, 16
+    order: list[str] = []
+    calls: list[tuple[str, int]] = []
+
+    @contextmanager
+    def _rec_ctx(tag: str):
+        order.append(f"enter:{tag}")
+        try:
+            yield
+        finally:
+            order.append(f"exit:{tag}")
+
+    class _MockB12x:
+        max_batch_size = 64
+
+        def should_combine(self, po, lse):
+            return 0 < po.shape[0] <= self.max_batch_size
+
+        def lse_reduce_scatter(self, po, lse, *, is_lse_base_on_e=True):
+            calls.append(("b12x", po.shape[0]))
+            return po[:, :h_local, :].clone()
+
+    class _MockGroup:
+        world_size = 4
+        rank_in_group = 0
+        ranks = [0, 1, 2, 3]
+        cpu_group = None
+        device_communicator = SimpleNamespace(
+            fi_pcie_ipc_ar_comm=SimpleNamespace(
+                disabled=False,
+                rs_workspace=object(),
+                rs_max_rows={32: 64},
+                capture=lambda: _rec_ctx("ar_capture"),
+            ),
+            fi_pcie_ipc_ag_comm=SimpleNamespace(
+                disabled=False,
+                workspace=object(),
+                max_rows={128: 64},
+                capture=lambda: _rec_ctx("ag_capture"),
+            ),
+        )
+
+        def all_gather(self, t, dim=0):
+            return t.repeat(self.world_size, *([1] * (t.ndim - 1)))
+
+        def reduce_scatter(self, t, dim=1):
+            calls.append((f"rs_d{dim}_w{t.shape[-1]}", t.shape[1 if dim == 0 else 0]))
+            return t.narrow(dim, 0, t.shape[dim] // self.world_size).contiguous()
+
+    group = _MockGroup()
+    b12x = _MockB12x()
+    monkeypatch.setattr(dcp, "get_dcp_group", lambda: group)
+    monkeypatch.setattr(dcp, "get_b12x_pcie_dcp_a2a", lambda *a, **k: b12x)
+    monkeypatch.setattr(dcp, "get_direct_dcp_q_gather_workspace", lambda *a, **k: None)
+
+    mgr = dcp.MLADCPManager(
+        vllm_config=_make_manager_vllm_config(dcp_comm_backend="ag_rs"),  # type: ignore[arg-type]
+        device=torch.device("cpu"),
+        num_heads=h_local,
+        query_head_dim=dim_l,
+        output_head_dim=dim_l,
+        query_dtype=torch.bfloat16,
+        output_dtype=torch.bfloat16,
+        padded_num_heads=None,
+        is_lse_base_on_e=True,
+        use_pcp=False,
+        dcp_q_replicate=True,
+        v_head_dim=dim_v,
+    )
+
+    # Simulate a CUDA device while allocating tensors on CPU.
+    fake_cuda = SimpleNamespace(type="cuda")
+    mgr.device = fake_cuda  # type: ignore[assignment]
+    orig_zeros = torch.zeros
+    orig_empty = torch.empty
+
+    def _cpu_zeros(*args, **kwargs):
+        if kwargs.get("device") is fake_cuda:
+            kwargs["device"] = torch.device("cpu")
+        return orig_zeros(*args, **kwargs)
+
+    def _cpu_empty(*args, **kwargs):
+        if kwargs.get("device") is fake_cuda:
+            kwargs["device"] = torch.device("cpu")
+        return orig_empty(*args, **kwargs)
+
+    fake_curr_stream = SimpleNamespace(name="curr")
+
+    class _FakeStream:
+        def __init__(self, device=None):
+            self.device = device
+
+        def wait_stream(self, other):
+            assert other is fake_curr_stream
+            order.append("wait_stream")
+
+    fake_stream_holder: list[_FakeStream] = []
+
+    def _make_stream(device=None):
+        s = _FakeStream(device=device)
+        fake_stream_holder.append(s)
+        return s
+
+    cg_calls: list[tuple[Any, Any]] = []
+
+    def _fake_cg_timer(fn, _dev, *, capture_stream=None, graph_pool=None):
+        cg_calls.append((capture_stream, graph_pool))
+        before = len(calls)
+        fn()
+        tag, batch = calls[before:][-1]
+        # Under CUDA Graph replay, ag_rs_v_first beats b12x starting at T=20.
+        if tag == "b12x":
+            return 25.0 if batch <= 16 else 45.0
+        if tag == f"rs_d0_w{dim_v}":
+            return 35.0 if batch <= 16 else 30.0
+        return 50.0
+
+    monkeypatch.setattr(torch, "zeros", _cpu_zeros)
+    monkeypatch.setattr(torch, "empty", _cpu_empty)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda _d: "Fake-6000D")
+    monkeypatch.setattr(torch.cuda, "Stream", _make_stream)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _d=None: fake_curr_stream)
+    monkeypatch.setattr(
+        torch.cuda,
+        "stream",
+        lambda s: _rec_ctx(f"cuda_stream:{s is fake_stream_holder[0]}"),
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "graph_pool_handle",
+        lambda: (_ for _ in ()).throw(
+            AssertionError("shared graph_pool_handle must not be reused across graphs")
+        ),
+    )
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda _d=None: None)
+    monkeypatch.setattr(
+        torch.accelerator, "empty_cache", lambda: order.append("empty_cache")
+    )
+    monkeypatch.setattr(cal_mod, "time_cuda_op_cudagraph", _fake_cg_timer)
+
+    # Plant a stale schema-v1 cache entry and verify schema-v2 ignores it.
+    cache_file = tmp_path / "dcp_combine_policy_0-1-2-3.json"
+    cache_file.write_text(
+        json.dumps({"dcp_combine:stale": {"key": {"schema_version": 1}, "policy": {}}}),
+        encoding="utf-8",
+    )
+
+    with caplog.at_level(logging.INFO, logger=cal_mod.__name__):
+        calibrate_dcp_combine_policy(mgr, capture_sizes=[1, 16, 48], cache_dir=tmp_path)
+
+    # Exact LIFO nesting: cuda_stream wraps comm.capture() so workspaces rebind cleanly,
+    # followed by empty_cache() once temporary calibration graphs are released.
+    assert order == [
+        "wait_stream",
+        "enter:cuda_stream:True",
+        "enter:ar_capture",
+        "enter:ag_capture",
+        "exit:ag_capture",
+        "exit:ar_capture",
+        "exit:cuda_stream:True",
+        "empty_cache",
+    ]
+    assert len(cg_calls) > 0
+    assert all(s is fake_stream_holder[0] and p is None for s, p in cg_calls)
+    assert mgr.policy.select_ag_rs_v_up_proj(16) == "b12x_latent"
+    assert mgr.policy.select_ag_rs_v_up_proj(20) == "ag_rs_v_first"
+    assert mgr.policy.select_ag_rs_v_up_proj(40) == "ag_rs_v_first"
+
+    saved = json.loads(cache_file.read_text(encoding="utf-8"))
+    v2_entries = [
+        v for v in saved.values() if v.get("key", {}).get("schema_version") == 2
+    ]
+    assert len(v2_entries) == 1
+    entry = v2_entries[0]
+    assert 20 in entry["key"]["probe_tokens"]
+    assert 40 in entry["key"]["probe_tokens"]
+    assert entry["timings_us"]["ag_rs_v_up_proj"]["20"]["winner"] == "ag_rs_v_first"
+    assert entry["timings_us"]["ag_rs_v_up_proj"]["40"]["winner"] == "ag_rs_v_first"
+    assert any(
+        "cudagraph=True" in rec.message
+        and "20: {v_first=30.0us, latent=50.0us, b12x=45.0us -> ag_rs_v_first}"
+        in rec.message
+        and "40: {v_first=30.0us, latent=50.0us, b12x=45.0us -> ag_rs_v_first}"
+        in rec.message
+        for rec in caplog.records
+    )
+
+
+def test_warmup_dcp_combine_policy_deduplicates_layers_and_calibrates_a2a(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """`warmup_dcp_combine_policy` calibrates once per unique geometry and
+    propagates the calibrated policy to all matching layers (including a2a)."""
+    group = SimpleNamespace(
+        world_size=4,
+        rank_in_group=0,
+        ranks=[0, 1, 2, 3],
+        cpu_group=None,
+        device_group=object(),
+        device_communicator=None,
+    )
+    monkeypatch.setattr(dcp, "get_dcp_group", lambda: group)
+    monkeypatch.setattr(dcp, "get_direct_dcp_a2a_workspace", lambda *a, **k: None)
+    monkeypatch.setattr(dcp, "get_direct_dcp_q_gather_workspace", lambda *a, **k: None)
+    monkeypatch.setattr(dcp, "get_b12x_pcie_dcp_a2a", lambda *a, **k: None)
+
+    seen_a2a_dims: list[tuple[int, int]] = []
+
+    def _fake_a2a(po, lse, cp_group, *, is_lse_base_on_e=True, out=None, **_kw):
+        seen_a2a_dims.append((po.shape[0], po.shape[2]))
+        if out is not None:
+            return out
+        return po[:, : po.shape[1] // cp_group.world_size, :].clone()
+
+    monkeypatch.setattr(dcp, "dcp_a2a_lse_reduce", _fake_a2a)
+
+    def _make_layer():
+        mgr = dcp.MLADCPManager(
+            vllm_config=_make_manager_vllm_config(dcp_comm_backend="a2a"),  # type: ignore[arg-type]
+            device=torch.device("cpu"),
+            num_heads=2,
+            query_head_dim=32,
+            output_head_dim=32,
+            query_dtype=torch.bfloat16,
+            output_dtype=torch.bfloat16,
+            padded_num_heads=None,
+            is_lse_base_on_e=True,
+            use_pcp=False,
+            dcp_q_replicate=True,
+            v_head_dim=16,
+        )
+
+        class _Layer(torch.nn.Module):
+            dcp_manager = mgr
+
+        return _Layer()
+
+    layer0, layer1 = _make_layer(), _make_layer()
+    # Mark device type check bypassed via monkeypatch on calibration helper.
+    cal_calls = 0
+
+    def _timer(fn, _dev):
+        before = len(seen_a2a_dims)
+        fn()
+        batch, dim = seen_a2a_dims[before]
+        # latent_first wins for B <= 8, v_first wins for B > 8.
+        if dim == 16:
+            return 30.0 if batch <= 8 else 15.0
+        return 20.0 if batch <= 8 else 40.0
+
+    from vllm.v1.attention.ops import dcp_comm_calibration as cal_mod
+
+    orig_cal = cal_mod.calibrate_dcp_combine_policy
+
+    def _wrapped_cal(mgr, **kwargs):
+        nonlocal cal_calls
+        cal_calls += 1
+        return orig_cal(mgr, cache_dir=tmp_path, timer=_timer, **kwargs)
+
+    monkeypatch.setattr(cal_mod, "calibrate_dcp_combine_policy", _wrapped_cal)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    # Pretend device.type == "cuda" only for discovery filter, keep CPU tensors.
+    layer0.dcp_manager.device = SimpleNamespace(type="cuda")  # type: ignore[assignment]
+    layer1.dcp_manager.device = SimpleNamespace(type="cuda")  # type: ignore[assignment]
+
+    def _cal_on_cpu(mgr, **kw):
+        mgr.device = torch.device("cpu")
+        return _wrapped_cal(mgr, **kw)
+
+    monkeypatch.setattr(cal_mod, "calibrate_dcp_combine_policy", _cal_on_cpu)
+
+    worker = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            compilation_config=SimpleNamespace(
+                cudagraph_capture_sizes=[1, 4, 8, 16, 32]
+            )
+        ),
+        model_runner=SimpleNamespace(
+            model=torch.nn.Sequential(layer0, layer1), speculator=None
+        ),
+    )
+    warmup_dcp_combine_policy(worker)  # type: ignore[arg-type]
+
+    assert cal_calls == 1
+    for mgr in (layer0.dcp_manager, layer1.dcp_manager):
+        assert mgr.policy.calibrated
+        assert mgr.policy.select_a2a_v_up_proj(4) == "latent_first"
+        assert mgr.policy.select_a2a_v_up_proj(8) == "latent_first"
+        assert mgr.policy.select_a2a_v_up_proj(16) == "v_first"
+        assert mgr.policy.select_a2a_v_up_proj(32) == "v_first"
 
 
 def _make_manager_vllm_config(
@@ -523,10 +1087,14 @@ def test_pcie_ipc_reduce_scatter_multi_width_2048_and_4096(
         rs_workspace=None,
         hidden_dim=0,
         widths=frozenset(),
+        ar_envelope={},
+        ar_max_rows={},
+        sp_ag_envelope=None,
+        sp_ag_max_rows=0,
         rs_widths=frozenset(),
+        rs_envelope={},
         rs_max_rows={},
         dtype=None,
-        max_bytes=None,
     )
     ar.setup(
         hidden_dim=6144,
@@ -535,10 +1103,19 @@ def test_pcie_ipc_reduce_scatter_multi_width_2048_and_4096(
         tune_cache=tmp_path / "pcie_ipc_allreduce_tp8.json",
         rs_widths=discovered_rs,
     )
-    assert ar.rs_max_rows == {2048: 128, 4096: 64, 6144: 42}
-    assert rs_factory.call_args.kwargs["max_numel"] == 128 * 2048
+    # Without pynccl calibration, pure 2 MiB VRAM safety cap sizes each width.
+    assert ar.rs_max_rows == {2048: 512, 4096: 256, 6144: 64}
+    assert rs_factory.call_args.kwargs["max_numel"] == 512 * 2048
     rs_ws.tune.assert_called_once()
     assert rs_ws.tune.call_args.args[0] == [2048, 4096, 6144]
+
+    # Calibrated per-width envelopes govern runtime admission.
+    ar.rs_envelope = {
+        2048: EnvelopeDecision.from_points([(1, True), (128, True), (160, False)]),
+        4096: EnvelopeDecision.from_points([(1, True), (64, True), (80, False)]),
+        6144: EnvelopeDecision.from_points([(1, True), (42, True), (64, False)]),
+    }
+    ar.rs_max_rows = {w: dec.max_winning_rows for w, dec in ar.rs_envelope.items()}
 
     def _fake_cuda_2d(rows: int, cols: int) -> SimpleNamespace:
         return SimpleNamespace(

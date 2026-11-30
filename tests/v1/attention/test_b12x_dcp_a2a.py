@@ -12,10 +12,11 @@ import vllm.v1.attention.ops.b12x_dcp_a2a as b12x_mod
 import vllm.v1.attention.ops.dcp as dcp_mod
 from vllm.v1.attention.ops.b12x_dcp_a2a import (
     MAX_B12X_PCIE_DCP_A2A_TOKENS,
-    TP8_LOW_BATCH_MAX_TOKENS,
     clear_b12x_pcie_dcp_a2a_cache,
     get_b12x_pcie_dcp_a2a,
 )
+from vllm.v1.attention.ops.dcp_combine_policy import StrategyCurve
+from vllm.v1.attention.ops.dcp_comm_calibration import calibrate_dcp_combine_policy
 
 
 class _FakePlan:
@@ -694,11 +695,16 @@ def test_mla_dcp_manager_b12x_handles_none_mask_and_noncontiguous_query(monkeypa
             ((8 * 512, torch.bfloat16),),
         ),
         (8, "a2a", (), ()),
-        (4, "ag_rs", (), ()),
+        (
+            4,
+            "ag_rs",
+            ((8 * 576, torch.bfloat16), (32, torch.float32)),
+            ((8 * 512, torch.bfloat16),),
+        ),
         (4, "a2a", (), ()),
     ],
 )
-def test_dcp_width_registration_keeps_tp8_ag_rs_midband_only(
+def test_dcp_width_registration_for_ag_rs_and_a2a(
     monkeypatch, world_size, backend, expect_ag, expect_rs
 ):
     fixture = _FakeB12xFixture(world_size=world_size)
@@ -733,6 +739,7 @@ def _make_routing_manager(
     monkeypatch,
     *,
     world_size: int = 8,
+    num_heads: int = 8,
     backend: str = "ag_rs",
     query_dtype: torch.dtype = torch.bfloat16,
     fi_ar_comm: object = None,
@@ -751,12 +758,12 @@ def _make_routing_manager(
     )
     fallback_rs = MagicMock(
         side_effect=lambda out, lse, **kw: torch.zeros(
-            (out.shape[0], 8, 512), dtype=out.dtype
+            (out.shape[0], num_heads, 512), dtype=out.dtype
         )
     )
     fallback_a2a = MagicMock(
         side_effect=lambda out, lse, **kw: torch.zeros(
-            (out.shape[0], 8, 512), dtype=out.dtype
+            (out.shape[0], num_heads, 512), dtype=out.dtype
         )
     )
     monkeypatch.setattr(dcp_mod, "get_dcp_group", lambda: group)
@@ -778,7 +785,7 @@ def _make_routing_manager(
             max_cudagraph_capture_size=max_tokens,
         ),
         device=torch.device("cpu"),
-        num_heads=8,
+        num_heads=num_heads,
         query_head_dim=576,
         output_head_dim=512,
         query_dtype=query_dtype,
@@ -793,9 +800,10 @@ def _make_routing_manager(
     return manager, manager.b12x_dcp_a2a, manager.query_gather, group, fallback_combine
 
 
-def test_tp8_hybrid_upper_envelope_routing_with_flashinfer_pcie_ipc(monkeypatch):
-    # GLM-5.3 TP8 caps at 512 KiB/rank: Q AG (9 KiB/row) -> 56 rows,
-    # O RS (8 KiB/row) -> 64 rows.
+def test_byte_normalized_analytical_routing_with_flashinfer_pcie_ipc(monkeypatch):
+    # Uncalibrated byte-normalized analytical fallback uses 128 KiB/rank floor:
+    # - GLM-5.3 Q AG (8*576*2 = 9 KiB/row): <=14 rows -> b12x, 15..56 -> FI IPC.
+    # - GLM-5.3 O RS (8*512*2 = 8 KiB/row): <=16 rows -> b12x, 17..64 -> FI IPC.
     ar_comm, ag_comm = _make_fi_pcie_ipc_comms(
         rs_max_rows={4096: 64}, ag_max_rows={4608: 56, 128: 256}
     )
@@ -808,12 +816,11 @@ def test_tp8_hybrid_upper_envelope_routing_with_flashinfer_pcie_ipc(monkeypatch)
     )
     rt = b12x.runtime
 
-    # Q AG: <=16 -> b12x, 17..56 -> FI PCIe IPC, 57..256 -> b12x, >256 -> fallback.
     q_cases = [
         (1, True),
         (4, True),
-        (TP8_LOW_BATCH_MAX_TOKENS, True),
-        (TP8_LOW_BATCH_MAX_TOKENS + 1, False),
+        (14, True),
+        (15, False),
         (32, False),
         (48, False),
         (56, False),
@@ -831,14 +838,11 @@ def test_tp8_hybrid_upper_envelope_routing_with_flashinfer_pcie_ipc(monkeypatch)
         assert rt.all_gather_heads.call_count == int(expect_b12x), f"Q B={num_tokens}"
         assert group.all_gather.call_count == int(not expect_b12x), f"Q B={num_tokens}"
 
-    # Combine (O RS): <=16 -> b12x, 17..64 -> FlashInferPcieIpc, 65..256 -> b12x,
-    # >256 -> fallback. Notice at B=64 (32 reqs x MTP=1): Q AG uses b12x while
-    # O RS still fits FlashInferPcieIpc 4+4 (512 KiB).
     o_cases = [
         (1, True),
         (4, True),
-        (TP8_LOW_BATCH_MAX_TOKENS, True),
-        (TP8_LOW_BATCH_MAX_TOKENS + 1, False),
+        (16, True),
+        (17, False),
         (32, False),
         (48, False),
         (64, False),
@@ -858,9 +862,35 @@ def test_tp8_hybrid_upper_envelope_routing_with_flashinfer_pcie_ipc(monkeypatch)
         assert rt.lse_reduce_scatter.call_count == int(expect_b12x), f"O B={num_tokens}"
         assert fallback_rs.call_count == int(not expect_b12x), f"O B={num_tokens}"
 
+    # DS-V3.2 (H=128 -> 16 heads/rank, 16 KiB/row O RS): byte-normalized 128 KiB
+    # floor automatically shifts crossover to 8 rows (not hardcoded 16!).
+    ar_v32, ag_v32 = _make_fi_pcie_ipc_comms(
+        rs_max_rows={8192: 32}, ag_max_rows={9216: 28, 256: 256}
+    )
+    mgr_v32, b12x_v32, _, _, fb_v32 = _make_routing_manager(
+        monkeypatch,
+        world_size=8,
+        num_heads=16,
+        backend="ag_rs",
+        fi_ar_comm=ar_v32,
+        fi_ag_comm=ag_v32,
+    )
+    for num_tokens, expect_b12x in ((8, True), (9, False), (32, False), (33, True)):
+        b12x_v32.runtime.lse_reduce_scatter.reset_mock()
+        fb_v32.reset_mock()
+        mgr_v32.combine(
+            torch.randn((num_tokens, 128, 512), dtype=torch.bfloat16),
+            torch.randn((num_tokens, 128), dtype=torch.float32),
+            seq_lens=torch.ones((num_tokens,), dtype=torch.int32),
+            query_start_loc=torch.arange(num_tokens + 1, dtype=torch.int32),
+        )
+        assert b12x_v32.runtime.lse_reduce_scatter.call_count == int(expect_b12x)
+        assert fb_v32.call_count == int(not expect_b12x)
 
-def test_tp8_hybrid_fp8_query_uses_workspace_dtype_width(monkeypatch):
-    # FP8 query [B, 8, 576] = 4608 B/row = 2304 bf16 elems -> 113 rows at 512 KiB.
+
+def test_byte_normalized_fp8_query_uses_workspace_dtype_width(monkeypatch):
+    # FP8 query [B, 8, 576] = 4.5 KiB/row = 2304 bf16 elems:
+    # 128 KiB floor -> <=28 rows on b12x, 29..113 on FI PCIe IPC, >=114 on b12x.
     ar_comm, ag_comm = _make_fi_pcie_ipc_comms(
         rs_max_rows={4096: 64}, ag_max_rows={2304: 113, 128: 256}
     )
@@ -874,7 +904,7 @@ def test_tp8_hybrid_fp8_query_uses_workspace_dtype_width(monkeypatch):
     )
     rt = b12x.runtime
 
-    for num_tokens, expect_b12x in ((16, True), (17, False), (113, False), (114, True)):
+    for num_tokens, expect_b12x in ((28, True), (29, False), (113, False), (114, True)):
         rt.all_gather_heads.reset_mock()
         group.all_gather.reset_mock()
         q = torch.zeros((num_tokens, 8, 576), dtype=torch.float8_e4m3fn)
@@ -885,6 +915,68 @@ def test_tp8_hybrid_fp8_query_uses_workspace_dtype_width(monkeypatch):
         )
 
 
+def test_calibrated_b12x_standalone_combine_and_query_gather_policy(
+    monkeypatch, tmp_path
+):
+    """Calibrated `DCPCombinePolicy` governs standalone b12x combine and
+    query_gather on any world size, overriding analytical defaults."""
+    ar_comm, ag_comm = _make_fi_pcie_ipc_comms(
+        rs_max_rows={4096: 64}, ag_max_rows={4608: 56, 128: 256}
+    )
+    manager, b12x, query_gather, group, fallback_rs = _make_routing_manager(
+        monkeypatch,
+        world_size=4,
+        backend="ag_rs",
+        fi_ar_comm=ar_comm,
+        fi_ag_comm=ag_comm,
+    )
+    rt = b12x.runtime
+
+    # Calibrate standalone b12x combine & query_gather where b12x wins everywhere
+    # on single-socket TP4, overriding the uncalibrated midband fallback.
+    def _tp4_b12x_wins_timer(fn, _dev):
+        b_c = rt.lse_reduce_scatter.call_count
+        b_q = rt.all_gather_heads.call_count
+        fn()
+        ran_b12x = (
+            rt.lse_reduce_scatter.call_count > b_c
+            or rt.all_gather_heads.call_count > b_q
+        )
+        return 12.0 if ran_b12x else 30.0
+
+    calibrate_dcp_combine_policy(
+        manager,
+        capture_sizes=[1, 16, 32, 64],
+        cache_dir=tmp_path,
+        timer=_tp4_b12x_wins_timer,
+    )
+    assert manager.policy.calibrated
+    for num_tokens in (1, 16, 32, 64, 128):
+        rt.all_gather_heads.reset_mock()
+        rt.lse_reduce_scatter.reset_mock()
+        group.all_gather.reset_mock()
+        fallback_rs.reset_mock()
+        query_gather(torch.randn((num_tokens, 8, 576), dtype=torch.bfloat16))
+        assert rt.all_gather_heads.call_count == 1
+        assert group.all_gather.call_count == 0
+        manager.combine(
+            torch.randn((num_tokens, 32, 512), dtype=torch.bfloat16),
+            torch.randn((num_tokens, 32), dtype=torch.float32),
+            seq_lens=torch.ones((num_tokens,), dtype=torch.int32),
+            query_start_loc=torch.arange(num_tokens + 1, dtype=torch.int32),
+        )
+        assert rt.lse_reduce_scatter.call_count == 1
+        assert fallback_rs.call_count == 0
+
+    # Custom calibrated midband curve selects exact measured buckets.
+    manager.policy.b12x_combine = StrategyCurve.from_items(
+        [(1, True), (12, True), (24, False), (64, False), (96, True)]
+    )
+    assert manager.policy.should_use_b12x_combine(12) is True
+    assert manager.policy.should_use_b12x_combine(24) is False
+    assert manager.policy.should_use_b12x_combine(96) is True
+
+
 @pytest.mark.parametrize(
     "case",
     [
@@ -893,13 +985,10 @@ def test_tp8_hybrid_fp8_query_uses_workspace_dtype_width(monkeypatch):
         "fi_uninitialized",
         "batch_invariant",
         "tp8_use_a2a",
-        "tp4_single_socket",
     ],
 )
-def test_all_batches_route_to_b12x_when_tp8_pcie_ipc_midband_inactive(
-    monkeypatch, case
-):
-    world_size = 4 if case == "tp4_single_socket" else 8
+def test_all_batches_route_to_b12x_when_pcie_ipc_midband_inactive(monkeypatch, case):
+    world_size = 8
     backend = "a2a" if case == "tp8_use_a2a" else "ag_rs"
     if case == "no_fi_pcie_ipc":
         ar_comm = ag_comm = None

@@ -740,12 +740,12 @@ def test_top2048_recall_against_fp32_reference():
 
 def test_dcp_all_gather_widths_registration_for_pcie_ipc(monkeypatch):
     """Compact 4B wire registers (topk * 2, bfloat16) = 4096 BF16 width in
-    `dcp_all_gather_widths` (<=512 KiB/rank up to 64 rows at TP8), falling back
-    to (topk * 2, float32) = 8192 BF16 width when opted out or unsupported."""
+    `dcp_all_gather_widths` (halving per-row wire bytes vs float32 = 8192 BF16
+    width, so 2x as many rows fit any shard byte cap)."""
     monkeypatch.delenv("VLLM_DCP_TOPK_COMPACT_WIRE", raising=False)
     topk_tokens = 2048
-    max_shard_bytes = pcie_ipc._all_gather_max_shard_bytes(8)
-    assert max_shard_bytes == 512 * 1024
+    max_shard_bytes = pcie_ipc._WORKSPACE_MAX_SHARD_BYTES
+    assert max_shard_bytes == 2 << 20
 
     for max_model_len, world_size, opt_out, expected_spec, expected_bf16_w in [
         (1048576, 8, False, (4096, torch.bfloat16), 4096),
@@ -779,9 +779,9 @@ def test_dcp_all_gather_widths_registration_for_pcie_ipc(monkeypatch):
         assert widths == {expected_bf16_w}
         max_rows = (max_shard_bytes // torch.bfloat16.itemsize) // expected_bf16_w
         if expected_bf16_w == 4096:
-            assert max_rows == 64  # fits B=10/DP x MTP4 = 40 rows!
+            assert max_rows == 256
         else:
-            assert max_rows == 32  # 40 rows spills to NCCL
+            assert max_rows == 128
 
 
 @pytest.mark.parametrize(

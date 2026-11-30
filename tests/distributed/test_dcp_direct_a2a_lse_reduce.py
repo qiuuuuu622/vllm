@@ -467,6 +467,7 @@ def test_mla_dcp_manager_selects_fallback_backends(monkeypatch):
     assert manager.v_up_proj_combine.keywords == {
         "cp_group": group,
         "is_lse_base_on_e": True,
+        "policy": manager.policy,
     }
 
 

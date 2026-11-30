@@ -11,7 +11,7 @@ also owns all-gather and reduce-scatter workspaces for the sequence-parallel
 hand-offs, sized to the CUDA Graph buckets split across the ranks.
 """
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -20,6 +20,12 @@ import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
+from vllm.distributed.device_communicators.pcie_ipc_envelope import (
+    EnvelopeDecision,
+    TimerFn,
+    calibrate_pcie_ipc_envelope,
+    time_cuda_op,
+)
 from vllm.distributed.parallel_state import in_the_same_node_as
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
@@ -32,41 +38,112 @@ logger = init_logger(__name__)
 
 _SUPPORTED_WORLD_SIZES = (2, 4, 8)
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16)
-# Largest rank-local shard the PCIe IPC all-gather is tuned for and takes.
-# Larger gathers are bandwidth-bound, and tuning time grows with it.
-# On dual-socket PCIe TP8 (6000D GLM-5.3 decode), FI IPC beats NCCL RING up to
-# 512 KiB/rank (17-30 us vs 21-37 us) and loses above 512 KiB/rank (136 vs
-# 117 us at 655 KiB, 139 vs 131 us at 737 KiB, 257 vs 221 us at 1.25 MiB).
-_ALL_GATHER_MAX_SHARD_BYTES = 2 << 20
-_ALL_GATHER_MAX_SHARD_BYTES_BY_WORLD_SIZE = {8: 512 << 10}
-# Single-socket (TP2/TP4) shared-DCP all-gather budget covering decode buckets
-# up to 256 tokens (4 MiB/shard). TP8 stays capped at 512 KiB cross-NUMA.
-_DCP_ALL_GATHER_MAX_SHARD_BYTES = 4 << 20
-# Largest rank-local output shard for multi-width PCIe IPC reduce-scatter,
-# matching the 512 KiB cross-NUMA crossover on TP8.
-_REDUCE_SCATTER_MAX_SHARD_BYTES = 2 << 20
-_REDUCE_SCATTER_MAX_SHARD_BYTES_BY_WORLD_SIZE = {8: 512 << 10}
-# Largest all-reduce input, by TP size, the all-reduce takes; larger ones go to
-# the next backend (NCCL). RTX PRO 6000 TP8, BF16 [rows, 5120] in graph replay:
-# 90 vs 95 us at 144 rows, 129 vs 116 us at 192 and 323 vs 179 us at 384.
-_ALL_REDUCE_MAX_BYTES = {8: 3 << 19}
+# Pure VRAM safety caps bounding CUDA-IPC slab allocation.
+# Exact FlashInfer PCIe IPC vs PyNccl crossover is calibrated at startup.
+_WORKSPACE_MAX_SHARD_BYTES = 2 << 20
+_DCP_WORKSPACE_MAX_SHARD_BYTES = 4 << 20
+_WORKSPACE_MAX_AR_BYTES = 3 << 20
 
 
-def _all_gather_max_shard_bytes(world_size: int, *, include_dcp: bool = False) -> int:
-    """Per-rank shard byte cap for PCIe IPC all-gather at `world_size`."""
-    capped = _ALL_GATHER_MAX_SHARD_BYTES_BY_WORLD_SIZE.get(world_size)
-    if capped is not None:
-        return capped
-    return (
-        _DCP_ALL_GATHER_MAX_SHARD_BYTES if include_dcp else _ALL_GATHER_MAX_SHARD_BYTES
+def _all_gather_workspace_max_shard_bytes(*, include_dcp: bool = False) -> int:
+    """Pure VRAM safety cap for PCIe IPC all-gather workspace allocation."""
+    return _DCP_WORKSPACE_MAX_SHARD_BYTES if include_dcp else _WORKSPACE_MAX_SHARD_BYTES
+
+
+def _can_calibrate_against_pynccl(
+    pynccl_comm: Any | None,
+    device: torch.device,
+    envelope_timer: TimerFn | None,
+) -> bool:
+    if pynccl_comm is None or getattr(pynccl_comm, "disabled", True):
+        return False
+    if envelope_timer is not None:
+        return True
+    return device.type == "cuda" and torch.cuda.is_available()
+
+
+def _calibrate_collective_envelope(
+    *,
+    op_kind: str,
+    widths_to_candidates: Mapping[int, Sequence[int]],
+    dtype: torch.dtype,
+    world_size: int,
+    rank: int,
+    device: torch.device,
+    tune_group: ProcessGroup,
+    tune_cache: Path,
+    workspace: Any,
+    pynccl_comm: Any,
+    envelope_timer: TimerFn | None,
+) -> dict[int, EnvelopeDecision]:
+    max_shard_numel = max(
+        (max(cands) * w for w, cands in widths_to_candidates.items() if cands),
+        default=0,
     )
+    if max_shard_numel <= 0:
+        return {}
+    bufs: dict[str, torch.Tensor] = {}
 
+    def _get_pair(
+        in_shape: tuple[int, int], out_shape: tuple[int, int]
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if not bufs:
+            in_cap = (
+                world_size * max_shard_numel
+                if op_kind == "reduce_scatter"
+                else max_shard_numel
+            )
+            out_cap = (
+                world_size * max_shard_numel
+                if op_kind in ("all_gather", "sp_all_gather")
+                else max_shard_numel
+            )
+            bufs["in"] = torch.zeros(in_cap, dtype=dtype, device=device)
+            bufs["out"] = torch.empty(out_cap, dtype=dtype, device=device)
+        in_n = in_shape[0] * in_shape[1]
+        out_n = out_shape[0] * out_shape[1]
+        return (
+            bufs["in"][:in_n].view(in_shape),
+            bufs["out"][:out_n].view(out_shape),
+        )
 
-def _reduce_scatter_max_shard_bytes(world_size: int) -> int:
-    """Per-rank output shard byte cap for PCIe IPC reduce-scatter."""
-    return _REDUCE_SCATTER_MAX_SHARD_BYTES_BY_WORLD_SIZE.get(
-        world_size, _REDUCE_SCATTER_MAX_SHARD_BYTES
-    )
+    def _make_ipc(rows: int, width: int):
+        if op_kind == "all_reduce":
+            inp, out = _get_pair((rows, width), (rows, width))
+            return lambda: workspace.all_reduce(inp, out=out)
+        if op_kind == "reduce_scatter":
+            inp, out = _get_pair((world_size * rows, width), (rows, width))
+            return lambda: workspace.reduce_scatter(inp, out=out)
+        inp, out = _get_pair((rows, width), (world_size * rows, width))
+        return lambda: workspace.all_gather(inp, out=out)
+
+    def _make_nccl(rows: int, width: int):
+        if op_kind == "all_reduce":
+            inp, out = _get_pair((rows, width), (rows, width))
+            return lambda: pynccl_comm.all_reduce(inp, out)
+        if op_kind == "reduce_scatter":
+            inp, out = _get_pair((world_size * rows, width), (rows, width))
+            return lambda: pynccl_comm.reduce_scatter(out, inp)
+        inp, out = _get_pair((rows, width), (world_size * rows, width))
+        return lambda: pynccl_comm.all_gather(out, inp)
+
+    try:
+        return calibrate_pcie_ipc_envelope(
+            op_kind=op_kind,
+            widths_to_candidates=widths_to_candidates,
+            dtype=dtype,
+            world_size=world_size,
+            rank=rank,
+            device=device,
+            tune_group=tune_group,
+            tune_cache=tune_cache,
+            workspace=workspace,
+            make_ipc_fn=_make_ipc,
+            make_nccl_fn=_make_nccl,
+            timer=time_cuda_op if envelope_timer is None else envelope_timer,
+        )
+    finally:
+        bufs.clear()
 
 
 def _valid_output_buffer(inp: torch.Tensor, out: torch.Tensor, world_size: int) -> bool:
@@ -226,10 +303,14 @@ class FlashInferPcieIpcAllReduce:
         self.rs_workspace: Any | None = None
         self.hidden_dim = 0
         self.widths: frozenset[int] = frozenset()
+        self.ar_envelope: dict[int, EnvelopeDecision] = {}
+        self.ar_max_rows: dict[int, int] = {}
+        self.sp_ag_envelope: EnvelopeDecision | None = None
+        self.sp_ag_max_rows = 0
         self.rs_widths: frozenset[int] = frozenset()
+        self.rs_envelope: dict[int, EnvelopeDecision] = {}
         self.rs_max_rows: dict[int, int] = {}
         self.dtype: torch.dtype | None = None
-        self.max_bytes = _ALL_REDUCE_MAX_BYTES.get(self.world_size)
         # Setup is deferred until kernel_warmup, where the model hidden size and
         # exact CUDA Graph buckets are known. Until then dispatch falls through.
         self.disabled = not _eligible(
@@ -249,10 +330,11 @@ class FlashInferPcieIpcAllReduce:
         tune_cache: Path,
         widths: Iterable[int] = (),
         rs_widths: Iterable[int] = (),
+        max_ar_bytes: int | None = None,
+        pynccl_comm: Any | None = None,
+        envelope_timer: TimerFn | None = None,
     ) -> None:
-        """Allocate, tune, and prepare the exact graph-capture shapes: every
-        capture size of `hidden_dim` and of the other `widths`, up to the rows
-        of the workspace sized for `hidden_dim`."""
+        """Allocate, tune, prepare, and calibrate the graph-capture shapes."""
         if self.disabled or self.workspace is not None:
             return
         if dtype not in _SUPPORTED_DTYPES:
@@ -275,19 +357,37 @@ class FlashInferPcieIpcAllReduce:
 
         self.hidden_dim = int(hidden_dim)
         self.dtype = dtype
-        max_numel = batches[-1] * self.hidden_dim
+        ar_cap_bytes = (
+            _WORKSPACE_MAX_AR_BYTES if max_ar_bytes is None else int(max_ar_bytes)
+        )
+        ar_cap_numel = ar_cap_bytes // dtype.itemsize
+        ar_batches = tuple(b for b in batches if b * self.hidden_dim <= ar_cap_numel)
+        if not ar_batches:
+            logger.warning_once(
+                "FlashInfer PCIe IPC all-reduce capture sizes exceed workspace "
+                "cap (%d bytes) for hidden_dim=%d; falling back to NCCL.",
+                ar_cap_bytes,
+                self.hidden_dim,
+            )
+            self.disabled = True
+            return
+
+        max_numel = ar_batches[-1] * self.hidden_dim
         shapes = [
             (batch, width)
             for width in sorted({self.hidden_dim, *(int(w) for w in widths)})
-            for batch in batches
+            for batch in ar_batches
             if batch * width <= max_numel
         ]
         self.widths = frozenset(width for _, width in shapes)
+        widths_to_batches: dict[int, list[int]] = {}
+        for batch, width in shapes:
+            widths_to_batches.setdefault(width, []).append(batch)
         workspace = flashinfer_comm.PcieIpcAllReduceWorkspace(
             group=self.group,
             max_numel=max_numel,
             dtype=dtype,
-            tune_batches=batches,
+            tune_batches=ar_batches,
             tune_cache=str(tune_cache),
         )
         self.workspace = workspace
@@ -303,20 +403,43 @@ class FlashInferPcieIpcAllReduce:
             tune_group=self.tune_group,
         )
         workspace.prepare(shapes, dtype=dtype)
+        self.ar_envelope = {}
+        self.ar_max_rows = {w: max(bs) for w, bs in widths_to_batches.items()}
+        if _can_calibrate_against_pynccl(pynccl_comm, self.device, envelope_timer):
+            self.ar_envelope = _calibrate_collective_envelope(
+                op_kind="all_reduce",
+                widths_to_candidates=widths_to_batches,
+                dtype=dtype,
+                world_size=self.world_size,
+                rank=self.rank,
+                device=self.device,
+                tune_group=self.tune_group,
+                tune_cache=tune_cache,
+                workspace=workspace,
+                pynccl_comm=pynccl_comm,
+                envelope_timer=envelope_timer,
+            )
+            self.ar_max_rows = {
+                w: dec.max_winning_rows for w, dec in self.ar_envelope.items()
+            }
         torch.accelerator.synchronize(self.device)
         workspace.rebind_stream()
         extra_rs_widths = tuple(int(w) for w in rs_widths)
         if self.ag_rs_requested or extra_rs_widths:
             self._setup_all_gather_reduce_scatter(
-                batches, tune_cache, rs_widths=extra_rs_widths
+                batches,
+                tune_cache,
+                rs_widths=extra_rs_widths,
+                pynccl_comm=pynccl_comm,
+                envelope_timer=envelope_timer,
             )
         logger.info_once(
             "Initialized FlashInfer PCIe IPC all-reduce for TP%d, widths=%s, "
-            "dtype=%s, max_tokens=%d.",
+            "dtype=%s, ar_max_rows=%s.",
             self.world_size,
             tuple(sorted(self.widths)),
             dtype,
-            batches[-1],
+            tuple(self.ar_max_rows.get(w, 0) for w in sorted(self.widths)),
         )
 
     def _setup_all_gather_reduce_scatter(
@@ -325,13 +448,16 @@ class FlashInferPcieIpcAllReduce:
         tune_cache: Path,
         *,
         rs_widths: Sequence[int] = (),
+        pynccl_comm: Any | None = None,
+        envelope_timer: TimerFn | None = None,
     ) -> None:
         """Workspaces for sequence-parallel and shared-DCP AG/RS hand-offs.
 
         A sequence-parallel step of `batch` tokens moves
         `cdiv(batch, world_size)` rows per rank. Extra `rs_widths` (such as
-        shared-DCP MLA head outputs) tune up to `_REDUCE_SCATTER_MAX_SHARD_BYTES`
-        per rank-local output shard.
+        shared-DCP MLA head outputs) allocate up to `_WORKSPACE_MAX_SHARD_BYTES`
+        per rank-local output shard and calibrate the winning envelope against
+        PyNccl at startup.
         """
         if not _pcie_ipc_ag_rs_available:
             logger.warning_once(
@@ -341,19 +467,20 @@ class FlashInferPcieIpcAllReduce:
             return
         assert self.dtype is not None
         sp_rows = tuple(sorted({cdiv(batch, self.world_size) for batch in batches}))
-        ag_max_shard_numel = (
-            _all_gather_max_shard_bytes(self.world_size) // self.dtype.itemsize
+        shard_cap_numel = _WORKSPACE_MAX_SHARD_BYTES // self.dtype.itemsize
+        can_cal = _can_calibrate_against_pynccl(
+            pynccl_comm, self.device, envelope_timer
         )
-        sp_ag_max = 0
+        self.sp_ag_envelope = None
+        self.sp_ag_max_rows = 0
         if self.ag_rs_requested:
-            sp_ag_max = min(sp_rows[-1], ag_max_shard_numel // self.hidden_dim)
+            sp_ag_max = min(sp_rows[-1], shard_cap_numel // self.hidden_dim)
             if sp_ag_max >= 1:
                 sp_ag_rows = tuple(r for r in sp_rows if r <= sp_ag_max) or (sp_ag_max,)
-                ag_cache = str(
-                    tune_cache.with_name(
-                        tune_cache.name.replace("allreduce", "allgather")
-                    )
+                ag_cache_path = tune_cache.with_name(
+                    tune_cache.name.replace("allreduce", "allgather")
                 )
+                ag_cache = str(ag_cache_path)
                 ag_ws = flashinfer_comm.PcieIpcAllGatherWorkspace(
                     group=self.group,
                     max_numel=sp_ag_max * self.hidden_dim,
@@ -365,6 +492,25 @@ class FlashInferPcieIpcAllReduce:
                 torch.accelerator.synchronize(self.device)
                 ag_ws.rebind_stream()
                 ag_ws.tune([self.hidden_dim], cache=ag_cache)
+                self.sp_ag_max_rows = sp_ag_max
+                if can_cal:
+                    envelopes = _calibrate_collective_envelope(
+                        op_kind="sp_all_gather",
+                        widths_to_candidates={self.hidden_dim: sp_ag_rows},
+                        dtype=self.dtype,
+                        world_size=self.world_size,
+                        rank=self.rank,
+                        device=self.device,
+                        tune_group=self.tune_group,
+                        tune_cache=ag_cache_path,
+                        workspace=ag_ws,
+                        pynccl_comm=pynccl_comm,
+                        envelope_timer=envelope_timer,
+                    )
+                    dec = envelopes.get(self.hidden_dim)
+                    if dec is not None:
+                        self.sp_ag_envelope = dec
+                        self.sp_ag_max_rows = dec.max_winning_rows
                 torch.accelerator.synchronize(self.device)
                 ag_ws.rebind_stream()
 
@@ -375,38 +521,34 @@ class FlashInferPcieIpcAllReduce:
                 if int(w) > 0 and int(w) * self.dtype.itemsize % 16 == 0
             }
         )
-        max_shard_numel = (
-            _reduce_scatter_max_shard_bytes(self.world_size) // self.dtype.itemsize
-        )
-        rs_max_rows: dict[int, int] = {}
+        rs_cap_rows: dict[int, int] = {}
         if self.ag_rs_requested:
-            sp_rs_max = min(sp_rows[-1], max_shard_numel // self.hidden_dim)
+            sp_rs_max = min(sp_rows[-1], shard_cap_numel // self.hidden_dim)
             if sp_rs_max >= 1:
-                rs_max_rows[self.hidden_dim] = sp_rs_max
+                rs_cap_rows[self.hidden_dim] = sp_rs_max
         for width in extra_rs:
-            rows_for_width = min(batches[-1], max_shard_numel // width)
+            rows_for_width = min(batches[-1], shard_cap_numel // width)
             if rows_for_width >= 1:
-                rs_max_rows[width] = max(rs_max_rows.get(width, 0), rows_for_width)
-        if rs_max_rows:
-            rs_widths_sorted = sorted(rs_max_rows)
-            rs_max_numel = max(rows * w for w, rows in rs_max_rows.items())
+                rs_cap_rows[width] = max(rs_cap_rows.get(width, 0), rows_for_width)
+        if rs_cap_rows:
+            rs_widths_sorted = sorted(rs_cap_rows)
+            rs_max_numel = max(rows * w for w, rows in rs_cap_rows.items())
             if extra_rs:
                 rs_graph_batches = sorted(
                     {*batches, *(sp_rows if self.ag_rs_requested else ())}
                 )
                 rs_tune_batches = _tune_batches(
-                    max(rs_max_rows.values()), rs_graph_batches
+                    max(rs_cap_rows.values()), rs_graph_batches
                 )
             else:
-                sp_rs_limit = rs_max_rows[self.hidden_dim]
+                sp_rs_limit = rs_cap_rows[self.hidden_dim]
                 rs_tune_batches = tuple(r for r in sp_rows if r <= sp_rs_limit) or (
                     sp_rs_limit,
                 )
-            rs_cache = str(
-                tune_cache.with_name(
-                    tune_cache.name.replace("allreduce", "reducescatter")
-                )
+            rs_cache_path = tune_cache.with_name(
+                tune_cache.name.replace("allreduce", "reducescatter")
             )
+            rs_cache = str(rs_cache_path)
             rs_ws = flashinfer_comm.PcieIpcReduceScatterWorkspace(
                 group=self.group,
                 max_numel=rs_max_numel,
@@ -425,18 +567,44 @@ class FlashInferPcieIpcAllReduce:
                 torch.accelerator.synchronize(self.device)
                 rs_ws.rebind_stream()
                 rs_ws.tune(rs_widths_sorted, cache=rs_cache)
+                self.rs_widths = frozenset(rs_widths_sorted)
+                self.rs_envelope = {}
+                self.rs_max_rows = dict(rs_cap_rows)
+                if can_cal:
+                    rs_candidates = {
+                        w: (
+                            [r for r in sp_rows if r <= cap] or [cap]
+                            if w == self.hidden_dim and w not in extra_rs
+                            else [r for r in rs_tune_batches if r <= cap] or [cap]
+                        )
+                        for w, cap in rs_cap_rows.items()
+                    }
+                    self.rs_envelope = _calibrate_collective_envelope(
+                        op_kind="reduce_scatter",
+                        widths_to_candidates=rs_candidates,
+                        dtype=self.dtype,
+                        world_size=self.world_size,
+                        rank=self.rank,
+                        device=self.device,
+                        tune_group=self.tune_group,
+                        tune_cache=rs_cache_path,
+                        workspace=rs_ws,
+                        pynccl_comm=pynccl_comm,
+                        envelope_timer=envelope_timer,
+                    )
+                    self.rs_max_rows = {
+                        w: dec.max_winning_rows for w, dec in self.rs_envelope.items()
+                    }
                 torch.accelerator.synchronize(self.device)
                 rs_ws.rebind_stream()
-                self.rs_widths = frozenset(rs_widths_sorted)
-                self.rs_max_rows = rs_max_rows
 
         logger.info_once(
             "Initialized FlashInfer PCIe IPC all-gather/reduce-scatter for TP%d, "
             "sp_ag_max_rows=%d, rs_widths=%s, rs_max_rows=%s.",
             self.world_size,
-            sp_ag_max if self.ag_workspace is not None else 0,
+            self.sp_ag_max_rows if self.ag_workspace is not None else 0,
             tuple(sorted(self.rs_widths)),
-            tuple(self.rs_max_rows[w] for w in sorted(self.rs_widths)),
+            tuple(self.rs_max_rows.get(w, 0) for w in sorted(self.rs_widths)),
         )
 
     def _accepts(self, inp: torch.Tensor) -> bool:
@@ -453,13 +621,23 @@ class FlashInferPcieIpcAllReduce:
         self, inp: torch.Tensor, out: torch.Tensor | None = None
     ) -> bool:
         workspace = self.ag_workspace
-        return bool(
-            workspace is not None
-            and self._accepts(inp)
-            and inp.data_ptr() % 16 == 0
-            and (out is None or _valid_output_buffer(inp, out, self.world_size))
-            and workspace.supports(inp)
-        )
+        if (
+            workspace is None
+            or not self._accepts(inp)
+            or inp.shape[0] <= 0
+            or inp.data_ptr() % 16 != 0
+            or (out is not None and not _valid_output_buffer(inp, out, self.world_size))
+        ):
+            return False
+        sp_env = getattr(self, "sp_ag_envelope", None)
+        if sp_env is not None:
+            if not sp_env.allows(inp.shape[0]):
+                return False
+        else:
+            sp_max = getattr(self, "sp_ag_max_rows", 0)
+            if sp_max > 0 and inp.shape[0] > sp_max:
+                return False
+        return bool(workspace.supports(inp))
 
     def all_gather(
         self, inp: torch.Tensor, out: torch.Tensor | None = None
@@ -485,12 +663,17 @@ class FlashInferPcieIpcAllReduce:
             return False
         width = inp.shape[1]
         local_rows = inp.shape[0] // self.world_size
-        rs_max_rows = getattr(self, "rs_max_rows", None)
-        if rs_max_rows:
-            if local_rows > rs_max_rows.get(width, 0):
+        rs_envelope = getattr(self, "rs_envelope", None)
+        if rs_envelope and (dec := rs_envelope.get(width)) is not None:
+            if not dec.allows(local_rows):
                 return False
-        elif width != self.hidden_dim:
-            return False
+        else:
+            rs_max_rows = getattr(self, "rs_max_rows", None)
+            if rs_max_rows:
+                if local_rows > rs_max_rows.get(width, 0):
+                    return False
+            elif width != self.hidden_dim:
+                return False
         return bool(workspace.supports(inp))
 
     def reduce_scatter(self, inp: torch.Tensor) -> torch.Tensor:
@@ -499,20 +682,27 @@ class FlashInferPcieIpcAllReduce:
 
     def should_use(self, inp: torch.Tensor) -> bool:
         workspace = self.workspace
-        return bool(
-            not self.disabled
-            and workspace is not None
-            and inp.is_cuda
-            and inp.is_contiguous()
-            and inp.dim() == 2
-            and inp.shape[1] in self.widths
-            and inp.dtype == self.dtype
-            and (
-                self.max_bytes is None
-                or inp.numel() * inp.element_size() <= self.max_bytes
-            )
-            and workspace.supports(inp)
-        )
+        if (
+            self.disabled
+            or workspace is None
+            or not inp.is_cuda
+            or not inp.is_contiguous()
+            or inp.dim() != 2
+            or inp.dtype != self.dtype
+        ):
+            return False
+        rows, width = inp.shape
+        if width not in self.widths or rows <= 0:
+            return False
+        ar_envelope = getattr(self, "ar_envelope", None)
+        if ar_envelope and (dec := ar_envelope.get(width)) is not None:
+            if not dec.allows(rows):
+                return False
+        else:
+            ar_max_rows = getattr(self, "ar_max_rows", None)
+            if ar_max_rows and rows > ar_max_rows.get(width, 0):
+                return False
+        return bool(workspace.supports(inp))
 
     def all_reduce(self, inp: torch.Tensor) -> torch.Tensor:
         assert self.workspace is not None
@@ -541,11 +731,9 @@ class FlashInferPcieIpcAllGather:
     It takes the tensor-parallel all-gathers of the shard widths tuned at
     setup: the vocabulary-parallel logits, the outputs of column-parallel
     linears that gather them and modules' `tp_all_gather_width` shards. The
-    widest width's rows up to the largest CUDA Graph batch that fit
-    `_ALL_GATHER_MAX_SHARD_BYTES` size the workspace; each width takes as many
-    rows as fit it, up to the largest graph batch. Setup tunes the graph
-    batches and a ladder of row counts (`_tune_batches`); a count in between
-    launches with the next larger tuned batch's configuration.
+    widest width's rows up to the largest CUDA Graph batch that fit the
+    workspace VRAM cap size the workspace; startup calibration measures the
+    exact per-width winning upper envelope against PyNccl.
     """
 
     def __init__(
@@ -562,6 +750,7 @@ class FlashInferPcieIpcAllGather:
         self.workspace: Any | None = None
         self.dtype: torch.dtype | None = None
         self.widths: frozenset[int] = frozenset()
+        self.ag_envelope: dict[int, EnvelopeDecision] = {}
         # Width -> the most rows a shard of that width may have.
         self.max_rows: dict[int, int] = {}
         self.disabled = not _eligible(
@@ -580,13 +769,14 @@ class FlashInferPcieIpcAllGather:
         capture_sizes: Sequence[int],
         tune_cache: Path,
         max_shard_bytes: int | None = None,
+        pynccl_comm: Any | None = None,
+        envelope_timer: TimerFn | None = None,
     ) -> None:
-        """Allocate the workspace and tune the `_tune_batches` row counts at
-        every width."""
+        """Allocate the workspace, tune `_tune_batches`, and calibrate vs PyNccl."""
         if self.disabled or self.workspace is not None:
             return
         if max_shard_bytes is None:
-            max_shard_bytes = _all_gather_max_shard_bytes(self.world_size)
+            max_shard_bytes = _WORKSPACE_MAX_SHARD_BYTES
         sizes = [int(size) for size in capture_sizes if size > 0]
         if dtype not in _SUPPORTED_DTYPES or not sizes or max_shard_bytes <= 0:
             self.disabled = True
@@ -602,12 +792,12 @@ class FlashInferPcieIpcAllGather:
         if not widths:
             self.disabled = True
             return
-        max_rows = {
+        cap_rows = {
             width: min(max(sizes), max_shard_numel // width) for width in widths
         }
-        max_numel = max(rows * width for width, rows in max_rows.items())
+        max_numel = max(rows * width for width, rows in cap_rows.items())
         # FlashInfer tunes each width only at the batches that fit max_numel.
-        batches = _tune_batches(max(max_rows.values()), sizes)
+        batches = _tune_batches(max(cap_rows.values()), sizes)
 
         self.dtype = dtype
         workspace = flashinfer_comm.PcieIpcAllGatherWorkspace(
@@ -621,17 +811,39 @@ class FlashInferPcieIpcAllGather:
         torch.accelerator.synchronize(self.device)
         workspace.rebind_stream()
         workspace.tune(widths)
+        self.widths = frozenset(widths)
+        self.ag_envelope = {}
+        self.max_rows = dict(cap_rows)
+        if _can_calibrate_against_pynccl(pynccl_comm, self.device, envelope_timer):
+            ag_candidates = {
+                w: [r for r in batches if r <= cap] or [cap]
+                for w, cap in cap_rows.items()
+            }
+            self.ag_envelope = _calibrate_collective_envelope(
+                op_kind="all_gather",
+                widths_to_candidates=ag_candidates,
+                dtype=dtype,
+                world_size=self.world_size,
+                rank=self.rank,
+                device=self.device,
+                tune_group=self.tune_group,
+                tune_cache=tune_cache,
+                workspace=workspace,
+                pynccl_comm=pynccl_comm,
+                envelope_timer=envelope_timer,
+            )
+            self.max_rows = {
+                w: dec.max_winning_rows for w, dec in self.ag_envelope.items()
+            }
         torch.accelerator.synchronize(self.device)
         workspace.rebind_stream()
-        self.widths = frozenset(widths)
-        self.max_rows = max_rows
         logger.info_once(
             "Initialized FlashInfer PCIe IPC all-gather for TP%d, widths=%s, "
             "dtype=%s, max rows per width=%s.",
             self.world_size,
             tuple(widths),
             dtype,
-            tuple(max_rows.values()),
+            tuple(self.max_rows.get(w, 0) for w in widths),
         )
 
     def _workspace_width(self, inp: torch.Tensor) -> int | None:
@@ -648,19 +860,23 @@ class FlashInferPcieIpcAllGather:
         return row_bytes // self.dtype.itemsize
 
     def should_use(self, inp: torch.Tensor, out: torch.Tensor | None = None) -> bool:
-        """Whether `inp`, a `[rows, width]` shard, has a tuned width and at
-        most the rows tuned for it."""
+        """Whether `inp`, a `[rows, width]` shard, falls in the winning envelope."""
         if self.disabled or self.workspace is None or inp.dim() != 2:
             return False
         width = self._workspace_width(inp)
-        return bool(
-            width is not None
-            and inp.is_cuda
-            and inp.is_contiguous()
-            and 0 < inp.shape[0] <= self.max_rows.get(width, 0)
-            and inp.data_ptr() % 16 == 0
-            and (out is None or _valid_output_buffer(inp, out, self.world_size))
-        )
+        if (
+            width is None
+            or not inp.is_cuda
+            or not inp.is_contiguous()
+            or inp.shape[0] <= 0
+            or inp.data_ptr() % 16 != 0
+            or (out is not None and not _valid_output_buffer(inp, out, self.world_size))
+        ):
+            return False
+        ag_envelope = getattr(self, "ag_envelope", None)
+        if ag_envelope and (dec := ag_envelope.get(width)) is not None:
+            return dec.allows(inp.shape[0])
+        return inp.shape[0] <= self.max_rows.get(width, 0)
 
     def all_gather(
         self, inp: torch.Tensor, out: torch.Tensor | None = None
@@ -863,6 +1079,7 @@ def warmup_flashinfer_pcie_ipc(worker: "Worker") -> None:
     if isinstance(draft, torch.nn.Module):
         models.append(draft)
     dcp_shares_tp = _dcp_shares_tp_pcie_ipc(tp_group)
+    pynccl_comm = communicator.pynccl_comm
     if ar_comm is not None:
         rs_widths = dcp_reduce_scatter_widths(models, dtype) if dcp_shares_tp else set()
         ar_comm.setup(
@@ -872,6 +1089,7 @@ def warmup_flashinfer_pcie_ipc(worker: "Worker") -> None:
             tune_cache=tune_dir / f"pcie_ipc_allreduce_tp_{ranks}.json",
             widths=all_reduce_widths(models),
             rs_widths=rs_widths,
+            pynccl_comm=pynccl_comm,
         )
     if ag_comm is not None:
         from vllm.config import CUDAGraphMode
@@ -890,7 +1108,8 @@ def warmup_flashinfer_pcie_ipc(worker: "Worker") -> None:
             dtype=dtype,
             capture_sizes=capture_sizes,
             tune_cache=tune_dir / f"pcie_ipc_tp_allgather_{ranks}.json",
-            max_shard_bytes=_all_gather_max_shard_bytes(
-                ag_comm.world_size, include_dcp=dcp_shares_tp
+            max_shard_bytes=_all_gather_workspace_max_shard_bytes(
+                include_dcp=dcp_shares_tp
             ),
+            pynccl_comm=pynccl_comm,
         )
