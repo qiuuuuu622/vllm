@@ -1463,8 +1463,13 @@ def test_deepseek_v32_attention_qrep_forward_and_v_up_proj_combine(
         lambda pos, q_c, *a, **k: q_c,
     )
 
-    def _fake_fused_q(pos, q_pe, cos_sin, idx_q, idx_cs, ql_nope, *a, **k):
+    def _fake_fused_q(
+        pos, q_pe, cos_sin, idx_q, idx_cs, ql_nope, *a, q_pe_out=None, **k
+    ):
         recorded["fused_q_shapes"].append((tuple(q_pe.shape), tuple(ql_nope.shape)))
+        if q_pe_out is not None:
+            q_pe_out.copy_(q_pe + 1.0)
+            return None, None, q_pe_out
         return None, None, q_pe + 1.0
 
     monkeypatch.setattr(v32_attn_mod, "fused_q", _fake_fused_q)
@@ -1610,3 +1615,931 @@ def test_deepseek_v32_attention_qrep_mha_prefill_uses_local_view(
     torch.testing.assert_close(
         actual_mha_q, torch.cat((expected_nope, expected_pe), dim=-1)
     )
+
+
+@pytest.mark.parametrize("mode", ["dcp_qrep", "dcp_query_gather", "single_rank"])
+def test_deepseek_v32_bf16_mqa_q_zero_copy_layout(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """BF16 MQA pre-allocates [T, H, L + R], runs bmm(out=) + fused_q(q_pe_out=),
+    and passes a single contiguous tensor downstream with zero torch.cat calls."""
+    dcp_world_size = 1 if mode == "single_rank" else 4
+    dcp_q_replicate = mode == "dcp_qrep"
+    num_local_heads = 2
+    q_heads = num_local_heads * dcp_world_size if dcp_q_replicate else num_local_heads
+    qk_nope_dim = 4
+    qk_rope_dim = 2
+    qk_head_dim = qk_nope_dim + qk_rope_dim
+    kv_lora_rank = 8
+    v_head_dim = 4
+    q_lora_rank = 6
+    num_tokens = 3
+
+    gen = torch.Generator().manual_seed(172)
+    q_proj_out = torch.randn(
+        (num_tokens, q_heads * qk_head_dim), generator=gen, dtype=torch.bfloat16
+    )
+    w_uk_t = torch.randn(
+        (q_heads, qk_nope_dim, kv_lora_rank), generator=gen, dtype=torch.bfloat16
+    )
+
+    attn = DeepseekV32Attention.__new__(DeepseekV32Attention)
+    torch.nn.Module.__init__(attn)
+    attn.layer_name = "layer0.self_attn.attn"
+    attn.num_heads = num_local_heads
+    attn.num_local_heads = num_local_heads
+    attn.qk_nope_head_dim = qk_nope_dim
+    attn.qk_rope_head_dim = qk_rope_dim
+    attn.qk_head_dim = qk_head_dim
+    attn.q_lora_rank = q_lora_rank
+    attn.kv_lora_rank = kv_lora_rank
+    attn.v_head_dim = v_head_dim
+    attn.use_pcp = False
+    attn.pcp_shard_decode_requests = False
+    attn.dcp_q_replicate = dcp_q_replicate
+    attn.sequence_parallel_moe = False
+    attn.skip_topk = True
+    attn.indexer = None
+    attn.topk_indices_buffer = torch.full((16, 4), -1, dtype=torch.int32)
+    attn.kv_cache_dtype = "auto"
+    attn._k_scale = torch.ones(1)
+    attn._k_scale_float = 1.0
+    attn._q_scale = torch.ones(1)
+    attn._fp8_query = False
+    attn._fp8_kv_needs_view = False
+    attn._fuse_mla_cache_write = True
+    attn._index_rope_interleave = False
+    attn._dense_mha_metadata_layer_name = ""
+    attn.kv_cache = torch.empty(0)
+    attn.kv_b_proj = SimpleNamespace()  # type: ignore[assignment]
+    attn.q_a_layernorm = SimpleNamespace(
+        weight=torch.ones(q_lora_rank, dtype=torch.bfloat16), variance_epsilon=1e-6
+    )  # type: ignore[assignment]
+    attn.kv_a_layernorm = SimpleNamespace(
+        weight=torch.ones(kv_lora_rank, dtype=torch.bfloat16), variance_epsilon=1e-6
+    )  # type: ignore[assignment]
+    attn.rotary_emb = SimpleNamespace(
+        cos_sin_cache=torch.ones((16, qk_rope_dim), dtype=torch.float32)
+    )  # type: ignore[assignment]
+    attn.fused_qkv_a_proj = lambda x: (  # type: ignore[assignment]
+        torch.ones(
+            (x.shape[0], q_lora_rank + kv_lora_rank + qk_rope_dim),
+            dtype=torch.bfloat16,
+        ),
+        None,
+    )
+
+    class _StubQProj:
+        group_size = dcp_world_size
+
+        def __call__(self, _q_c: torch.Tensor):
+            return q_proj_out, None
+
+    attn.q_b_proj = _StubQProj()  # type: ignore[assignment]
+    attn.W_UK_T = None if dcp_q_replicate else w_uk_t
+    attn.W_UK_T_dcp_qrep = w_uk_t if dcp_q_replicate else None
+    attn.W_UV = torch.ones(
+        (num_local_heads, kv_lora_rank, v_head_dim), dtype=torch.bfloat16
+    )
+    attn.W_UV_dcp = None
+    attn.o_proj = lambda x: (x, None)  # type: ignore[assignment]
+
+    captured: dict[str, Any] = {}
+
+    class _StubImpl:
+        dcp_world_size = 1 if mode == "single_rank" else 4
+        pcp_world_size = 1
+        dcp_kv_cache_interleave_size = 1
+        dcp_lse_base_on_e = False
+
+        def record_logical_topk_ready(self) -> None:
+            pass
+
+        def prepare_for_batch(self, _metadata: Any) -> None:
+            pass
+
+        def forward_mqa(self, q, kv_c_and_k_pe_cache, attn_metadata, layer):
+            del kv_c_and_k_pe_cache, attn_metadata, layer
+            captured["mqa_q"] = q
+            heads = q.shape[1]
+            return (
+                torch.zeros((q.shape[0], heads, kv_lora_rank), dtype=q.dtype),
+                torch.zeros((q.shape[0], heads), dtype=torch.float32),
+            )
+
+    attn.impl = _StubImpl()  # type: ignore[assignment]
+
+    if dcp_world_size > 1:
+
+        def _query_gather(q: torch.Tensor) -> torch.Tensor:
+            captured["query_gather_q"] = q
+            return q.repeat(1, dcp_world_size, 1)
+
+        attn.dcp_manager = SimpleNamespace(
+            group=SimpleNamespace(rank_in_group=0),
+            query_gather=_query_gather,
+            combine=lambda out, _lse, **_k: out[:, :num_local_heads, :],
+            v_up_proj_combine=None,
+        )  # type: ignore[assignment]
+    else:
+        attn.dcp_manager = None
+
+    attn_metadata = SimpleNamespace(
+        num_actual_tokens=num_tokens,
+        num_decodes=num_tokens,
+        num_decode_tokens=num_tokens,
+        shardq=None,
+        dcp_prefill_gather=None,
+        prefill=None,
+    )
+    fwd_ctx = SimpleNamespace(
+        slot_mapping={},
+        attn_metadata={attn.layer_name: attn_metadata},
+        cudagraph_runtime_mode=None,
+    )
+    monkeypatch.setattr(v32_attn_mod, "get_forward_context", lambda: fwd_ctx)
+    monkeypatch.setattr(
+        v32_attn_mod,
+        "get_attention_context",
+        lambda _name: (attn_metadata, attn, torch.empty(0), None),
+    )
+    monkeypatch.setattr(v32_attn_mod, "fused_norm_rope", lambda pos, q_c, *a, **k: q_c)
+
+    def _fake_fused_q(
+        pos, q_pe, cos_sin, idx_q, idx_cs, ql_nope, *a, q_pe_out=None, **k
+    ):
+        captured["q_pe_out"] = q_pe_out
+        captured["ql_nope"] = ql_nope
+        assert q_pe_out is not None
+        q_pe_out.copy_(q_pe + 1.0)
+        return None, None, q_pe_out
+
+    monkeypatch.setattr(v32_attn_mod, "fused_q", _fake_fused_q)
+
+    @contextmanager
+    def _noop_slot(*_a, **_k):
+        yield
+
+    monkeypatch.setattr(v32_attn_mod, "dbo_handoff_slot", _noop_slot)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+    orig_cat = torch.cat
+    cat_calls = 0
+
+    def _spy_cat(*args, **kwargs):
+        nonlocal cat_calls
+        cat_calls += 1
+        return orig_cat(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "cat", _spy_cat)
+
+    attn.forward(
+        torch.arange(num_tokens, dtype=torch.int64),
+        torch.ones((num_tokens, 16), dtype=torch.bfloat16),
+    )
+
+    assert cat_calls == 0
+    q_pe_out = captured["q_pe_out"]
+    ql_nope = captured["ql_nope"]
+    packed_stride = kv_lora_rank + qk_rope_dim
+    assert q_pe_out.stride() == (q_heads * packed_stride, packed_stride, 1)
+    assert ql_nope.untyped_storage().data_ptr() == q_pe_out.untyped_storage().data_ptr()
+
+    q_nope_ref, q_pe_ref = q_proj_out.view(num_tokens, q_heads, qk_head_dim).split(
+        [qk_nope_dim, qk_rope_dim], dim=-1
+    )
+    expected_mqa_q = orig_cat(
+        [
+            torch.bmm(q_nope_ref.transpose(0, 1), w_uk_t).transpose(0, 1),
+            q_pe_ref + 1.0,
+        ],
+        dim=-1,
+    )
+
+    actual_packed = (
+        captured["query_gather_q"] if mode == "dcp_query_gather" else captured["mqa_q"]
+    )
+    assert isinstance(actual_packed, torch.Tensor)
+    assert actual_packed.is_contiguous()
+    assert torch.equal(actual_packed, expected_mqa_q)
+
+
+@pytest.mark.parametrize("dcp_q_replicate", [False, True])
+def test_deepseek_v32_mha_prefill_accepts_packed_bf16_mqa_q(
+    monkeypatch: pytest.MonkeyPatch,
+    dcp_q_replicate: bool,
+) -> None:
+    """MHA prefill extracts the RoPE tail from a packed [T, H, L + R] BF16 mqa_q."""
+    dcp_world_size = 4
+    rank_in_group = 1
+    num_local_heads = 2
+    q_heads = num_local_heads * dcp_world_size if dcp_q_replicate else num_local_heads
+    qk_nope_dim = 4
+    qk_rope_dim = 2
+    kv_lora_rank = 8
+    num_tokens = 3
+
+    attn = DeepseekV32Attention.__new__(DeepseekV32Attention)
+    torch.nn.Module.__init__(attn)
+    attn.layer_name = "layer0.self_attn.attn"
+    attn.num_local_heads = num_local_heads
+    attn.qk_nope_head_dim = qk_nope_dim
+    attn.qk_rope_head_dim = qk_rope_dim
+    attn.kv_lora_rank = kv_lora_rank
+    attn.use_pcp = False
+    attn.dcp_q_replicate = dcp_q_replicate
+    attn.indexer = None
+    attn.skip_topk = True
+    attn.impl = SimpleNamespace(
+        dcp_world_size=dcp_world_size,
+        record_logical_topk_ready=lambda: None,
+        prepare_for_batch=lambda _m: None,
+    )  # type: ignore[assignment]
+
+    if dcp_q_replicate:
+
+        class _LocalViewProj:
+            group_size = dcp_world_size
+
+            def _local_view(self, t: torch.Tensor) -> torch.Tensor:
+                n = t.shape[-2] // self.group_size
+                start = rank_in_group * n
+                return t[..., start : start + n, :].contiguous()
+
+        attn.q_b_proj = _LocalViewProj()  # type: ignore[assignment]
+
+    captured_mha_q: list[torch.Tensor] = []
+    attn.forward_impl = (  # type: ignore[assignment]
+        lambda mha_q, *a, **k: captured_mha_q.append(mha_q)
+    )
+    monkeypatch.setattr(attn, "_use_sparse_mha", lambda _m: True)
+    attn_metadata = SimpleNamespace(num_actual_tokens=num_tokens)
+    monkeypatch.setattr(
+        v32_attn_mod,
+        "get_attention_context",
+        lambda _name: (attn_metadata, attn, torch.empty(0), None),
+    )
+
+    q_nope = torch.arange(
+        num_tokens * q_heads * qk_nope_dim, dtype=torch.bfloat16
+    ).view(num_tokens, q_heads, qk_nope_dim)
+    q_pe = (
+        torch.arange(num_tokens * q_heads * qk_rope_dim, dtype=torch.bfloat16).view(
+            num_tokens, q_heads, qk_rope_dim
+        )
+        + 500
+    )
+    packed_mqa_q = torch.empty(
+        (num_tokens, q_heads, kv_lora_rank + qk_rope_dim), dtype=torch.bfloat16
+    )
+    packed_mqa_q[..., :kv_lora_rank].fill_(-99.0)
+    packed_mqa_q[..., kv_lora_rank:].copy_(q_pe + 7.0)
+
+    attn._sparse_indexer_and_attn(
+        torch.arange(num_tokens, dtype=torch.int64),
+        torch.empty(num_tokens, 4),
+        q_nope,
+        q_pe,
+        None,
+        None,
+        None,
+        torch.empty(num_tokens, kv_lora_rank),
+        torch.empty(num_tokens, qk_rope_dim),
+        packed_mqa_q[..., :kv_lora_rank],
+        packed_mqa_q,
+        torch.empty(num_tokens, num_local_heads * 4),
+    )
+
+    assert len(captured_mha_q) == 1
+    if dcp_q_replicate:
+        sl = slice(
+            rank_in_group * num_local_heads, (rank_in_group + 1) * num_local_heads
+        )
+        expected = torch.cat((q_nope[:, sl, :], q_pe[:, sl, :] + 7.0), dim=-1)
+    else:
+        expected = torch.cat((q_nope, q_pe + 7.0), dim=-1)
+    assert torch.equal(captured_mha_q[0], expected)
+
+
+def test_is_fused_q_cutedsl_supported_strided_q_pe_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CuTeDSL support check accepts 16-elem/32B-aligned strided q_pe_out slices
+    and rejects misaligned or mismatched outputs."""
+    pytest.importorskip("cutlass")
+    from vllm.models.deepseek_v32.nvidia.ops import fused_q_cutedsl as fq_dsl
+
+    monkeypatch.setattr(
+        fq_dsl.current_platform, "has_device_capability", lambda cap: cap == 100
+    )
+    t, h, nope_dim, rope_dim = 4, 8, 512, 64
+    q_pe = torch.empty((t, h, rope_dim), dtype=torch.bfloat16)
+    ql_nope = torch.empty((t, h, nope_dim), dtype=torch.bfloat16)
+
+    # Contiguous [T, H, 576] tail slice [..., 512:] satisfies stride % 16 == 0
+    # and 32-byte alignment (512 * 2B = 1024B).
+    packed = torch.empty((t, h, nope_dim + rope_dim), dtype=torch.bfloat16)
+    assert packed.data_ptr() % 32 == 0
+    strided_tail = packed[..., nope_dim:]
+    assert fq_dsl.is_fused_q_cutedsl_supported(
+        q_pe,
+        ql_nope,
+        None,
+        has_indexer=False,
+        quantize_mqa=False,
+        q_pe_out=strided_tail,
+    )
+
+    # Non-multiple-of-16 head stride must fall back to Triton.
+    odd_packed = torch.empty((t, h, nope_dim + rope_dim + 2), dtype=torch.bfloat16)
+    assert not fq_dsl.is_fused_q_cutedsl_supported(
+        q_pe,
+        ql_nope,
+        None,
+        has_indexer=False,
+        quantize_mqa=False,
+        q_pe_out=odd_packed[..., :rope_dim],
+    )
+
+    # Misaligned base pointer (2B offset -> data_ptr % 32 != 0) must fall back.
+    raw = torch.empty(t * h * (nope_dim + rope_dim) + 16, dtype=torch.bfloat16)
+    misaligned = torch.as_strided(
+        raw[1:],
+        size=(t, h, rope_dim),
+        stride=(h * (nope_dim + rope_dim), nope_dim + rope_dim, 1),
+    )
+    assert misaligned.data_ptr() % 32 != 0
+    assert not fq_dsl.is_fused_q_cutedsl_supported(
+        q_pe,
+        ql_nope,
+        None,
+        has_indexer=False,
+        quantize_mqa=False,
+        q_pe_out=misaligned,
+    )
+
+    # Wrong dtype or shape must fall back.
+    assert not fq_dsl.is_fused_q_cutedsl_supported(
+        q_pe,
+        ql_nope,
+        None,
+        has_indexer=False,
+        quantize_mqa=False,
+        q_pe_out=strided_tail.float(),
+    )
+    assert not fq_dsl.is_fused_q_cutedsl_supported(
+        q_pe,
+        ql_nope,
+        None,
+        has_indexer=False,
+        quantize_mqa=False,
+        q_pe_out=torch.empty((t + 1, h, rope_dim), dtype=torch.bfloat16),
+    )
+
+
+def test_fused_q_passes_strided_q_pe_out_to_kernel_and_validates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`fused_q` validates `q_pe_out` and passes its actual strides to the kernel."""
+    from vllm.models.deepseek_v32.common import kernels as dsv32_kernels
+
+    monkeypatch.setattr(dsv32_kernels.current_platform, "is_cuda", lambda: False)
+    captured_args: dict[str, Any] = {}
+
+    class _FakeTritonKernel:
+        def __getitem__(self, grid):
+            captured_args["grid"] = grid
+
+            def _launch(*args, **kwargs):
+                captured_args["args"] = args
+                captured_args["kwargs"] = kwargs
+
+            return _launch
+
+    monkeypatch.setattr(dsv32_kernels, "_fused_q_kernel", _FakeTritonKernel())
+
+    t, h, nope_dim, rope_dim = 3, 4, 16, 4
+    pos = torch.arange(t, dtype=torch.int64)
+    q_pe = torch.randn((t, h, rope_dim), dtype=torch.bfloat16)
+    cos_sin = torch.ones((16, rope_dim), dtype=torch.float32)
+    q_scale = torch.ones(1, dtype=torch.float32)
+    packed = torch.empty((t, h, nope_dim + rope_dim), dtype=torch.bfloat16)
+    ql_nope = packed[..., :nope_dim]
+    q_pe_out = packed[..., nope_dim:]
+
+    _, _, out = dsv32_kernels.fused_q(
+        pos,
+        q_pe,
+        cos_sin,
+        None,
+        None,
+        ql_nope,
+        q_scale,
+        None,
+        0.0,
+        0.0,
+        has_indexer=False,
+        quantize_mqa=False,
+        q_pe_out=q_pe_out,
+    )
+    assert out is q_pe_out
+    # Kernel receives q_pe_out and its exact non-contiguous (H*(L+R), L+R) strides.
+    k_args = captured_args["args"]
+    assert k_args[28] is q_pe_out
+    assert k_args[29] == q_pe_out.stride(0)
+    assert k_args[30] == q_pe_out.stride(1)
+
+    with pytest.raises(AssertionError, match="quantize_mqa=False"):
+        dsv32_kernels.fused_q(
+            pos,
+            q_pe,
+            cos_sin,
+            None,
+            None,
+            ql_nope,
+            q_scale,
+            None,
+            0.0,
+            0.0,
+            has_indexer=False,
+            quantize_mqa=True,
+            q_pe_out=q_pe_out,
+        )
+
+    with pytest.raises(AssertionError):
+        dsv32_kernels.fused_q(
+            pos,
+            q_pe,
+            cos_sin,
+            None,
+            None,
+            ql_nope,
+            q_scale,
+            None,
+            0.0,
+            0.0,
+            has_indexer=False,
+            quantize_mqa=False,
+            q_pe_out=torch.empty((t + 1, h, rope_dim), dtype=torch.bfloat16),
+        )
+
+    with pytest.raises(AssertionError):
+        dsv32_kernels.fused_q(
+            pos,
+            q_pe,
+            cos_sin,
+            None,
+            None,
+            ql_nope,
+            q_scale,
+            None,
+            0.0,
+            0.0,
+            has_indexer=False,
+            quantize_mqa=False,
+            q_pe_out=torch.empty((t, rope_dim, h), dtype=torch.bfloat16).transpose(
+                1, 2
+            ),
+        )
+
+
+def test_flashattn_mla_sparse_accepts_packed_q_tensor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FlashAttnMLASparseImpl._forward_mqa_kernel splits a single packed q tensor."""
+    pytest.importorskip("vllm.vllm_flash_attn", exc_type=ImportError)
+    from vllm.v1.attention.backends.mla import flashattn_mla_sparse as fa_sparse
+
+    t, h, kv_lora_rank, qk_rope_dim, block_size = 3, 4, 8, 4, 2
+    impl = fa_sparse.FlashAttnMLASparseImpl.__new__(fa_sparse.FlashAttnMLASparseImpl)
+    impl.kv_lora_rank = kv_lora_rank
+    impl.qk_rope_head_dim = qk_rope_dim
+    impl.scale = 0.5
+    impl.cu_seqlens_q_buffer = torch.arange(t + 2, dtype=torch.int32)
+
+    recorded: dict[str, torch.Tensor] = {}
+
+    def _fake_fa_varlen(**kwargs):
+        recorded["q"] = kwargs["q"]
+        recorded["q_v"] = kwargs["q_v"]
+        return torch.zeros((t, h, kv_lora_rank), dtype=kwargs["q"].dtype)
+
+    monkeypatch.setattr(fa_sparse, "flash_attn_varlen_func", _fake_fa_varlen)
+
+    packed_q = torch.randn((t, h, kv_lora_rank + qk_rope_dim), dtype=torch.bfloat16)
+    kv_cache = torch.zeros(
+        (2, block_size, kv_lora_rank + qk_rope_dim), dtype=torch.bfloat16
+    )
+    topk = torch.zeros((t, 2), dtype=torch.int32)
+    valid = torch.full((t,), 2, dtype=torch.int32)
+
+    out, lse = impl._forward_mqa_kernel(
+        packed_q,
+        kv_cache,
+        topk,
+        valid,
+        layer=SimpleNamespace(),  # type: ignore[arg-type]
+        block_size=block_size,
+        is_decode=True,
+    )
+    assert out.shape == (t, h, kv_lora_rank)
+    assert lse is None
+    assert torch.equal(recorded["q_v"], packed_q[..., :kv_lora_rank])
+    assert torch.equal(recorded["q"], packed_q[..., kv_lora_rank:])
+
+
+def test_mla_attention_prepare_mqa_query_dcp_zero_copy_cat(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MLAAttention._prepare_mqa_query pre-concatenates BF16 DCP queries in place
+    without calling torch.cat."""
+    from vllm.model_executor.layers.attention.mla_attention import MLAAttention
+
+    b, n, p, lora, rope = 3, 2, 4, 8, 2
+    gen = torch.Generator().manual_seed(77)
+    q_nope = torch.randn((b, n, p), generator=gen, dtype=torch.bfloat16)
+    q_pe = torch.randn((b, n, rope), generator=gen, dtype=torch.bfloat16)
+    q_full = torch.cat([q_nope, q_pe], dim=-1)
+    w_uk_t = torch.randn((n, p, lora), generator=gen, dtype=torch.bfloat16)
+
+    layer = MLAAttention.__new__(MLAAttention)
+    torch.nn.Module.__init__(layer)
+    layer.qk_nope_head_dim = p
+    layer.qk_rope_head_dim = rope
+    layer.kv_lora_rank = lora
+    layer.q_pad_num_heads = None
+    layer.use_pcp = False
+    layer.dcp_q_replicate = False
+    layer.kv_cache_dtype = "auto"
+    layer.is_aiter_triton_fp4_bmm_enabled = False
+    layer.is_aiter_triton_fp8_bmm_enabled = False
+    layer.is_amx_bmm_enabled = False
+    layer.W_UK_T = w_uk_t
+    layer.W_UK_T_dcp_qrep = None
+    layer.impl = SimpleNamespace(
+        dcp_world_size=4,
+        pcp_world_size=1,
+        supports_quant_query_input=False,
+    )  # type: ignore[assignment]
+    gathered_inputs: list[torch.Tensor] = []
+
+    def _record_query_gather(q: torch.Tensor) -> torch.Tensor:
+        gathered_inputs.append(q)
+        return q
+
+    layer.dcp_manager = SimpleNamespace(query_gather=_record_query_gather)  # type: ignore[assignment]
+    layer._apply_lora_projection = lambda *_a, **_k: None  # type: ignore[assignment]
+
+    orig_cat = torch.cat
+    cat_calls = 0
+
+    def _spy_cat(*args, **kwargs):
+        nonlocal cat_calls
+        cat_calls += 1
+        return orig_cat(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "cat", _spy_cat)
+
+    result = layer._prepare_mqa_query(q_full, qrep_decode=False, gather_query=True)
+
+    assert cat_calls == 0
+    assert len(gathered_inputs) == 1
+    assert isinstance(result, torch.Tensor)
+    assert result.is_contiguous()
+    expected = orig_cat(
+        [torch.bmm(q_nope.transpose(0, 1), w_uk_t).transpose(0, 1), q_pe], dim=-1
+    )
+    assert torch.equal(result, expected)
+
+
+class _FakeCudaEnv:
+    """Minimal CPU simulator of CUDA streams & events recording launch order."""
+
+    def __init__(self) -> None:
+        self.trace: list[tuple[str, Any]] = []
+        self.created_streams: list[Any] = []
+        self.created_events: list[Any] = []
+        self.next_handle = 100
+        self.main_stream = self._make_stream("main")
+        self.active_stream = self.main_stream
+
+    def _make_stream(self, name: str | None = None):
+        env = self
+        handle = self.next_handle
+        self.next_handle += 1
+        label = name or f"pool_{len(self.created_streams)}"
+
+        class _FakeStream:
+            def __init__(self) -> None:
+                self.cuda_stream = handle
+                self.name = label
+
+            def wait_event(self, ev: Any) -> None:
+                env.trace.append(("wait_event", (self.name, ev.name)))
+
+        s = _FakeStream()
+        if name is None:
+            self.created_streams.append(s)
+        return s
+
+    def make_event(self):
+        env = self
+        label = f"ev_{len(self.created_events)}"
+
+        class _FakeEvent:
+            def __init__(self) -> None:
+                self.name = label
+
+            def record(self, stream: Any) -> None:
+                env.trace.append(("record_event", (self.name, stream.name)))
+
+        ev = _FakeEvent()
+        self.created_events.append(ev)
+        return ev
+
+    @contextmanager
+    def stream_ctx(self, stream: Any):
+        prev = self.active_stream
+        self.active_stream = stream
+        try:
+            yield
+        finally:
+            self.active_stream = prev
+
+    def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(dcp, "_DCP_LSE_OVERLAP_STATES", {})
+        monkeypatch.setattr(
+            torch.cuda, "Stream", lambda device=None: self._make_stream()
+        )
+        monkeypatch.setattr(torch.cuda, "Event", self.make_event)
+        monkeypatch.setattr(
+            torch.cuda, "current_stream", lambda device=None: self.active_stream
+        )
+        monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+        monkeypatch.setattr(torch.cuda, "stream", self.stream_ctx)
+
+
+@pytest.mark.parametrize("is_base_e", [True, False])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("with_empty_shards", [False, True])
+def test_cp_lse_ag_rs_v_first_overlapped_matches_reference_and_stream_order(
+    monkeypatch: pytest.MonkeyPatch,
+    is_base_e: bool,
+    dtype: torch.dtype,
+    with_empty_shards: bool,
+) -> None:
+    """Overlapped ag_rs_v_first matches non-overlapped bit-for-bit and issues
+    LSE all_gather on main_stream concurrently with W_UV BMM on side_stream."""
+    monkeypatch.setattr(dcp, "correct_attn_out", _cpu_correct_attn_out)
+    monkeypatch.setattr(
+        dcp, "dbo_comm_handoff", lambda fn, *args, **kwargs: fn(*args, **kwargs)
+    )
+
+    world_size = 4
+    heads_per_rank = 4
+    total_heads = world_size * heads_per_rank
+    batch_tokens = 12
+    kv_lora_rank = 32
+    v_head_dim = 16
+
+    gen = torch.Generator().manual_seed(
+        500 + (100 if is_base_e else 0) + (20 if with_empty_shards else 0)
+    )
+    outs_per_rank = [
+        torch.randn(
+            (batch_tokens, total_heads, kv_lora_rank), generator=gen, dtype=dtype
+        )
+        * 0.1
+        for _ in range(world_size)
+    ]
+    lses_per_rank = [
+        torch.randn((batch_tokens, total_heads), generator=gen, dtype=torch.float32)
+        for _ in range(world_size)
+    ]
+    w_uv = (
+        torch.randn((total_heads, kv_lora_rank, v_head_dim), generator=gen, dtype=dtype)
+        * 0.05
+    )
+
+    seq_lens_per_rank: list[torch.Tensor | None] = [None] * world_size
+    query_start_loc: torch.Tensor | None = None
+    if with_empty_shards:
+        query_start_loc = torch.arange(batch_tokens + 1, dtype=torch.int32)
+        for r in range(world_size):
+            sl = torch.full((batch_tokens,), 8 + r, dtype=torch.int32)
+            if r == 0:
+                sl[::2] = 0
+            seq_lens_per_rank[r] = sl
+
+    # Baseline: VLLM_DCP_OVERLAP_LSE_AG=0 (serialized BMM -> LSE AG -> correct -> RS).
+    monkeypatch.setattr(dcp.envs, "VLLM_DCP_OVERLAP_LSE_AG", False)
+    ref_mesh = _SimulatedDCPMesh(world_size)
+
+    def _run(rank: int, group: Any, attn_out: torch.Tensor, lse: torch.Tensor):
+        out = torch.empty((batch_tokens, heads_per_rank * v_head_dim), dtype=dtype)
+        dcp._cp_lse_ag_rs_v_first(
+            attn_out,
+            lse,
+            w_uv,
+            out,
+            group,
+            is_lse_base_on_e=is_base_e,
+            seq_lens=seq_lens_per_rank[rank],
+            query_start_loc=query_start_loc,
+            use_dbo_handoff=True,
+        )
+        return out
+
+    baseline_outputs = ref_mesh.run_all_ranks(outs_per_rank, lses_per_rank, _run)
+
+    # Candidate: overlapped path enabled via fake CUDA streams/events.
+    fake_cuda = _FakeCudaEnv()
+    fake_cuda.install(monkeypatch)
+    monkeypatch.setattr(dcp.envs, "VLLM_DCP_OVERLAP_LSE_AG", True)
+    monkeypatch.setattr(dcp, "_should_overlap_lse_ag", lambda _o, _l: True)
+
+    orig_bmm = torch.bmm
+    orig_correct = _cpu_correct_attn_out
+
+    def _traced_bmm(a, b, *, out=None):
+        fake_cuda.trace.append(
+            (
+                "bmm",
+                (fake_cuda.active_stream.name, out is not None and out.is_contiguous()),
+            )
+        )
+        return orig_bmm(a, b, out=out)
+
+    def _traced_correct(out, lses, cp_rank, ctx, is_lse_base_on_e=True):
+        fake_cuda.trace.append(("correct_attn_out", fake_cuda.active_stream.name))
+        return orig_correct(out, lses, cp_rank, ctx, is_lse_base_on_e=is_lse_base_on_e)
+
+    monkeypatch.setattr(torch, "bmm", _traced_bmm)
+    monkeypatch.setattr(dcp, "correct_attn_out", _traced_correct)
+
+    ovl_mesh = _SimulatedDCPMesh(world_size)
+
+    def _run_ovl(rank: int, group: Any, attn_out: torch.Tensor, lse: torch.Tensor):
+        orig_ag = group.all_gather
+        orig_rs = group.reduce_scatter
+
+        def _traced_ag(t, dim=0):
+            fake_cuda.trace.append(("all_gather", fake_cuda.active_stream.name))
+            return orig_ag(t, dim=dim)
+
+        def _traced_rs(t, dim=0):
+            fake_cuda.trace.append(("reduce_scatter", fake_cuda.active_stream.name))
+            return orig_rs(t, dim=dim)
+
+        group.all_gather = _traced_ag
+        group.reduce_scatter = _traced_rs
+        return _run(rank, group, attn_out, lse)
+
+    ovl_outputs = ovl_mesh.run_all_ranks(outs_per_rank, lses_per_rank, _run_ovl)
+
+    for r in range(world_size):
+        assert torch.equal(ovl_outputs[r], baseline_outputs[r])
+
+    # Cached once per device across all ranks in this process.
+    assert len(fake_cuda.created_streams) == 2
+    assert len(fake_cuda.created_events) == 2
+
+    # Check exact fork -> AG(main) -> BMM(side, contiguous out) -> join ->
+    # correct/RS(main) sequence on the first rank's invocation.
+    per_rank_events = fake_cuda.trace[:8]
+    assert per_rank_events == [
+        ("record_event", ("ev_0", "main")),
+        ("wait_event", ("pool_0", "ev_0")),
+        ("all_gather", "main"),
+        ("bmm", ("pool_0", True)),
+        ("record_event", ("ev_1", "pool_0")),
+        ("wait_event", ("main", "ev_1")),
+        ("correct_attn_out", "main"),
+        ("reduce_scatter", "main"),
+    ]
+
+
+def test_dcp_lse_overlap_toggle_cache_and_dbo_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifies VLLM_DCP_OVERLAP_LSE_AG=0, DBO guard, stream caching, and
+    stream_a/stream_b collision avoidance."""
+    fake_cuda = _FakeCudaEnv()
+    fake_cuda.install(monkeypatch)
+    monkeypatch.setattr(dcp, "correct_attn_out", _cpu_correct_attn_out)
+    monkeypatch.setattr(
+        dcp, "dbo_comm_handoff", lambda fn, *args, **kwargs: fn(*args, **kwargs)
+    )
+
+    class _FakeCudaTensor:
+        is_cuda = True
+
+    cuda_stub = _FakeCudaTensor()
+
+    # Env toggle disables overlap even for CUDA tensors.
+    monkeypatch.setattr(dcp.envs, "VLLM_DCP_OVERLAP_LSE_AG", False)
+    monkeypatch.setattr(dcp, "dbo_enabled", lambda _s=None: False)
+    assert not dcp._should_overlap_lse_ag(cuda_stub, cuda_stub)  # type: ignore[arg-type]
+
+    # Env enabled + no DBO -> overlap active; DBO all-reduce-overlap -> disabled.
+    monkeypatch.setattr(dcp.envs, "VLLM_DCP_OVERLAP_LSE_AG", True)
+    assert dcp._should_overlap_lse_ag(cuda_stub, cuda_stub)  # type: ignore[arg-type]
+    monkeypatch.setattr(
+        dcp, "dbo_enabled", lambda sched=None: sched == "all-reduce-overlap"
+    )
+    assert not dcp._should_overlap_lse_ag(cuda_stub, cuda_stub)  # type: ignore[arg-type]
+
+    # CPU tensors never overlap and allocate zero streams/events.
+    cpu_t = torch.empty((2, 4, 8))
+    monkeypatch.setattr(dcp, "dbo_enabled", lambda _s=None: False)
+    assert not dcp._should_overlap_lse_ag(cpu_t, cpu_t)
+    assert len(fake_cuda.created_streams) == 0
+    assert len(fake_cuda.created_events) == 0
+
+    # Stream/event cache allocates once per device and avoids colliding with
+    # main_stream.
+    dev = torch.device("cuda:0")
+    s1, ef1, ej1 = dcp._get_dcp_lse_overlap_state(dev, fake_cuda.main_stream)
+    s2, ef2, ej2 = dcp._get_dcp_lse_overlap_state(dev, fake_cuda.main_stream)
+    assert (s1, ef1, ej1) == (s2, ef2, ej2)
+    assert len(fake_cuda.created_streams) == 2
+    assert len(fake_cuda.created_events) == 2
+
+    # When main_stream matches stream_a's raw handle, stream_b is selected instead.
+    s_alt, ef3, ej3 = dcp._get_dcp_lse_overlap_state(dev, s1)
+    assert s_alt.cuda_stream != s1.cuda_stream
+    assert (ef3, ej3) == (ef1, ej1)
+    assert len(fake_cuda.created_streams) == 2
+
+
+def test_calibration_ag_rs_v_uses_overlap_helper_and_cache_key(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """Startup calibration exercises `_cp_lse_ag_rs_v_first` (measuring overlap)
+    and keys its disk cache by `VLLM_DCP_OVERLAP_LSE_AG`."""
+    import json
+
+    from vllm.v1.attention.ops import dcp_comm_calibration as cal_mod
+
+    group = SimpleNamespace(
+        world_size=4,
+        rank_in_group=0,
+        ranks=[0, 1, 2, 3],
+        cpu_group=None,
+        device_group=object(),
+        device_communicator=None,
+    )
+    monkeypatch.setattr(dcp, "get_dcp_group", lambda: group)
+    monkeypatch.setattr(dcp, "get_direct_dcp_a2a_workspace", lambda *a, **k: None)
+    monkeypatch.setattr(dcp, "get_direct_dcp_q_gather_workspace", lambda *a, **k: None)
+    monkeypatch.setattr(dcp, "get_b12x_pcie_dcp_a2a", lambda *a, **k: None)
+
+    v_first_calls: list[bool] = []
+
+    def _spy_v_first(*args, use_dbo_handoff: bool = True, **kwargs):
+        del args, kwargs
+        v_first_calls.append(use_dbo_handoff)
+
+    monkeypatch.setattr(dcp, "_cp_lse_ag_rs_v_first", _spy_v_first)
+    monkeypatch.setattr(
+        dcp,
+        "cp_lse_ag_out_rs",
+        lambda po, _lse, **_k: torch.zeros(
+            (po.shape[0], po.shape[1] // group.world_size, po.shape[2]),
+            dtype=po.dtype,
+        ),
+    )
+
+    def _run_timer(fn, _dev):
+        fn()
+        return 10.0
+
+    for overlap_flag in (True, False):
+        monkeypatch.setattr(cal_mod.envs, "VLLM_DCP_OVERLAP_LSE_AG", overlap_flag)
+        mgr = dcp.MLADCPManager(
+            vllm_config=_make_manager_vllm_config(dcp_comm_backend="ag_rs"),  # type: ignore[arg-type]
+            device=torch.device("cpu"),
+            num_heads=8,
+            query_head_dim=576,
+            output_head_dim=512,
+            query_dtype=torch.bfloat16,
+            output_dtype=torch.bfloat16,
+            padded_num_heads=None,
+            is_lse_base_on_e=False,
+            use_pcp=False,
+            dcp_q_replicate=True,
+            v_head_dim=256,
+        )
+        calibrate_dcp_combine_policy(
+            mgr, capture_sizes=[1, 16], cache_dir=tmp_path, timer=_run_timer
+        )
+
+    assert len(v_first_calls) >= 2
+    assert all(flag is False for flag in v_first_calls)
+
+    cache_file = tmp_path / "dcp_combine_policy_0-1-2-3.json"
+    saved = json.loads(cache_file.read_text(encoding="utf-8"))
+    overlap_flags = {v["key"]["overlap_lse_ag"] for v in saved.values()}
+    assert overlap_flags == {True, False}

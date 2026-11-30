@@ -119,8 +119,7 @@ def _benchmark_dcp_curves(
     timer: TimerFn,
 ) -> tuple[dict[str, Any], dict[str, dict[int, dict[str, Any]]], bool]:
     from vllm.v1.attention.ops.dcp import (
-        _cp_lse_common,
-        _reduce_scatter_heads_hbv,
+        _cp_lse_ag_rs_v_first,
         cp_lse_ag_out_rs,
         dcp_a2a_lse_reduce,
     )
@@ -207,15 +206,16 @@ def _benchmark_dcp_curves(
                 assert w_uv is not None and w_local is not None and out_buf is not None
                 out = out_buf[:b]
 
-                def _ag_rs_v(po=po, lse=lse, out=out, b=b, w=w_uv) -> None:
-                    v_bhv, _ = _cp_lse_common(
-                        torch.bmm(po.transpose(0, 1), w).transpose(0, 1),
+                def _ag_rs_v(po=po, lse=lse, out=out, w=w_uv) -> None:
+                    _cp_lse_ag_rs_v_first(
+                        po,
                         lse,
+                        w,
+                        out,
                         group,
                         is_lse_base_on_e=is_base_e,
+                        use_dbo_handoff=False,
                     )
-                    merged = _reduce_scatter_heads_hbv(v_bhv.transpose(0, 1), group)
-                    out.view(b, h_local, dim_v).copy_(merged.transpose(0, 1))
 
                 def _ag_rs_l(po=po, lse=lse, out=out, b=b, wl=w_local) -> None:
                     lat = cp_lse_ag_out_rs(
@@ -411,6 +411,7 @@ def calibrate_dcp_combine_policy(
         "has_query_gather": has_query_gather,
         "fi_pcie_ipc_rs_caps": sorted(rs_caps.items()),
         "fi_pcie_ipc_ag_caps": sorted(ag_caps.items()),
+        "overlap_lse_ag": bool(envs.VLLM_DCP_OVERLAP_LSE_AG),
         "probe_tokens": list(probe_tokens),
     }
     entry_id = make_cache_entry_id("dcp_combine", key_fields)

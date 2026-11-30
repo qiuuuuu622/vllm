@@ -998,6 +998,113 @@ def test_fused_q_bf16_query(
         torch.testing.assert_close(iw_out, iw_ref, rtol=1e-3, atol=1e-3)
 
 
+@pytest.mark.parametrize("cfg", MODEL_CONFIGS, ids=MODEL_IDS)
+@pytest.mark.parametrize("num_tokens", [1, 17, 48])
+@pytest.mark.parametrize("has_indexer", [True, False])
+@pytest.mark.parametrize("capture", [False, True])
+def test_fused_q_bf16_query_strided_q_pe_out(
+    num_tokens: int,
+    has_indexer: bool,
+    capture: bool,
+    cfg: ModelConfig,
+):
+    """BF16 MQA zero-copy layout: torch.bmm(out=mqa_q[..., :L].T) + fused_q
+    writing RoPE'd q_pe directly into strided mqa_q[..., L:] matches
+    torch.cat([ql_nope, q_pe_roped], dim=-1) bit-for-bit."""
+    torch.manual_seed(172)
+    dev = "cuda"
+    max_pos = 8192
+    qk_nope_dim = 128
+    pos = torch.arange(num_tokens, device=dev, dtype=torch.int64) % max_pos
+
+    q_nope = torch.randn(
+        num_tokens, cfg.num_heads, qk_nope_dim, device=dev, dtype=torch.bfloat16
+    )
+    w_uk_t = torch.randn(
+        cfg.num_heads, qk_nope_dim, cfg.kv_lora, device=dev, dtype=torch.bfloat16
+    )
+    q_pe = torch.randn(
+        num_tokens, cfg.num_heads, 4 * cfg.rope_dim, device=dev, dtype=torch.bfloat16
+    )[..., -cfg.rope_dim :]
+    q_scale = torch.tensor([0.37], device=dev, dtype=torch.float32)
+    q_cos_sin = make_cos_sin(max_pos, cfg.rope_dim, dev)
+
+    index_q = index_w = idx_cos_sin = None
+    if has_indexer:
+        index_q = torch.randn(
+            num_tokens,
+            cfg.index_heads,
+            cfg.index_head_dim,
+            device=dev,
+            dtype=torch.bfloat16,
+        )
+        index_w = torch.randn(
+            num_tokens, cfg.index_heads, device=dev, dtype=torch.float32
+        )
+        idx_cos_sin = make_cos_sin(max_pos, cfg.rope_dim, dev)
+
+    mqa_q = torch.empty(
+        (num_tokens, cfg.num_heads, cfg.kv_lora + cfg.rope_dim),
+        device=dev,
+        dtype=torch.bfloat16,
+    )
+    ql_nope_view = mqa_q[..., : cfg.kv_lora]
+    q_pe_view = mqa_q[..., cfg.kv_lora :]
+
+    def _run_zero_copy():
+        torch.bmm(q_nope.transpose(0, 1), w_uk_t, out=ql_nope_view.transpose(0, 1))
+        return K.fused_q(
+            pos,
+            q_pe,
+            q_cos_sin,
+            index_q,
+            idx_cos_sin,
+            ql_nope_view,
+            q_scale,
+            index_w,
+            cfg.index_head_dim**-0.5,
+            cfg.index_heads**-0.5,
+            has_indexer=has_indexer,
+            index_rope_interleave=True,
+            quantize_mqa=False,
+            q_pe_out=q_pe_view,
+        )
+
+    iq_fp8, iw_out, returned_pe = _run_zero_copy()
+    if capture:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            iq_fp8, iw_out, returned_pe = _run_zero_copy()
+        q_nope.mul_(0.5)
+        q_pe.mul_(0.5)
+        if index_q is not None:
+            index_q.mul_(1.5)
+        graph.replay()
+
+    assert returned_pe.data_ptr() == q_pe_view.data_ptr()
+    ql_nope_ref = torch.bmm(q_nope.transpose(0, 1), w_uk_t).transpose(0, 1)
+    iq_ref, iw_ref, q_pe_ref = K.fused_q(
+        pos,
+        q_pe,
+        q_cos_sin,
+        index_q,
+        idx_cos_sin,
+        ql_nope_ref,
+        q_scale,
+        index_w,
+        cfg.index_head_dim**-0.5,
+        cfg.index_heads**-0.5,
+        has_indexer=has_indexer,
+        index_rope_interleave=True,
+        quantize_mqa=False,
+    )
+    expected = torch.cat([ql_nope_ref, q_pe_ref], dim=-1)
+    torch.testing.assert_close(mqa_q, expected, rtol=0, atol=0)
+    if has_indexer:
+        torch.testing.assert_close(iq_fp8.view(torch.uint8), iq_ref.view(torch.uint8))
+        torch.testing.assert_close(iw_out, iw_ref, rtol=0, atol=0)
+
+
 def test_fused_q_triton_supports_large_token_count():
     """Keep the token count off CUDA grid-y in the Triton fallback.
 

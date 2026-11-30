@@ -585,6 +585,155 @@ def _run_b12x_combine(
     )
 
 
+# Per-device (stream_a, stream_b, ev_fork, ev_join) cache for overlapping the
+# W_UV_dcp BMM with LSE all_gather on `ag_rs_v_first`. Two pool streams ensure
+# a side stream distinct from `main_stream` even if a capture stream lands on
+# the same PyTorch stream-pool slot, with zero per-call allocations.
+_DCP_LSE_OVERLAP_STATES: dict[
+    int,
+    tuple[
+        torch.cuda.Stream,
+        torch.cuda.Stream,
+        torch.cuda.Event,
+        torch.cuda.Event,
+    ],
+] = {}
+
+
+def _get_dcp_lse_overlap_state(
+    device: torch.device,
+    main_stream: torch.cuda.Stream,
+) -> tuple[torch.cuda.Stream, torch.cuda.Event, torch.cuda.Event]:
+    dev_idx = (
+        device.index
+        if device.index is not None
+        else torch.accelerator.current_device_index()
+    )
+    state = _DCP_LSE_OVERLAP_STATES.get(dev_idx)
+    if state is None:
+        stream_a = torch.cuda.Stream(device=device)
+        stream_b = torch.cuda.Stream(device=device)
+        ev_fork = torch.cuda.Event()
+        ev_join = torch.cuda.Event()
+        state = (stream_a, stream_b, ev_fork, ev_join)
+        _DCP_LSE_OVERLAP_STATES[dev_idx] = state
+    stream_a, stream_b, ev_fork, ev_join = state
+    side_stream = (
+        stream_a if stream_a.cuda_stream != main_stream.cuda_stream else stream_b
+    )
+    return side_stream, ev_fork, ev_join
+
+
+def _should_overlap_lse_ag(
+    cp_attn_out: torch.Tensor,
+    cp_attn_lse: torch.Tensor,
+) -> bool:
+    return bool(
+        envs.VLLM_DCP_OVERLAP_LSE_AG
+        and cp_attn_out.is_cuda
+        and cp_attn_lse.is_cuda
+        and not dbo_enabled("all-reduce-overlap")
+    )
+
+
+def _cp_lse_v_first_overlapped(
+    cp_attn_out: torch.Tensor,
+    cp_attn_lse: torch.Tensor,
+    w_uv: torch.Tensor,
+    cp_group: GroupCoordinator,
+    *,
+    ctx: CPTritonContext | None = None,
+    is_lse_base_on_e: bool = True,
+    seq_lens: torch.Tensor | None = None,
+    query_start_loc: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if ctx is None:
+        ctx = CPTritonContext()
+    B, H, _ = cp_attn_out.shape
+    V = w_uv.shape[-1]
+    device = cp_attn_out.device
+    main_stream = torch.cuda.current_stream(device)
+    side_stream, ev_fork, ev_join = _get_dcp_lse_overlap_state(device, main_stream)
+
+    # Pre-allocate v_hbv on main_stream before forking so every temporary
+    # buffer stays in main_stream's memory pool (reused across layers inside
+    # CUDA graphs without record_stream leaks) and outlives ev_join.
+    v_hbv = cp_attn_out.new_empty((H, B, V))
+    ev_fork.record(main_stream)
+    side_stream.wait_event(ev_fork)
+
+    # Launch LSE all_gather on main_stream first:
+    # 1. Keeps single-stream FlashInfer PCIe IPC workspaces (bind_stream guard
+    #    in eager & capture warmup) and PyNccl strictly on main_stream.
+    # 2. Enqueues the small 12-CTA collective first in the DAG so it claims SMs
+    #    before the wide W_UV_dcp BMM launches concurrently on side_stream.
+    lse_buf = cp_attn_lse.contiguous()
+    mask_dcp_empty_shards_(lse_buf, seq_lens, query_start_loc)
+    lses = cp_group.all_gather(lse_buf, dim=0).reshape(
+        (cp_group.world_size,) + lse_buf.shape
+    )
+
+    with torch.cuda.stream(side_stream):
+        torch.bmm(cp_attn_out.transpose(0, 1), w_uv, out=v_hbv)
+        ev_join.record(side_stream)
+
+    main_stream.wait_event(ev_join)
+    return correct_attn_out(
+        v_hbv.transpose(0, 1),
+        lses,
+        cp_group.rank_in_group,
+        ctx,
+        is_lse_base_on_e=is_lse_base_on_e,
+    )
+
+
+def _cp_lse_ag_rs_v_first(
+    cp_attn_out: torch.Tensor,
+    cp_attn_lse: torch.Tensor,
+    w_uv: torch.Tensor,
+    out: torch.Tensor,
+    cp_group: GroupCoordinator,
+    *,
+    is_lse_base_on_e: bool = True,
+    seq_lens: torch.Tensor | None = None,
+    query_start_loc: torch.Tensor | None = None,
+    ctx: CPTritonContext | None = None,
+    use_dbo_handoff: bool = True,
+) -> None:
+    B, H, _ = cp_attn_out.shape
+    V = w_uv.shape[-1]
+    H_per_rank = H // cp_group.world_size
+    if _should_overlap_lse_ag(cp_attn_out, cp_attn_lse):
+        v_bhv, _ = _cp_lse_v_first_overlapped(
+            cp_attn_out,
+            cp_attn_lse,
+            w_uv,
+            cp_group,
+            ctx=ctx,
+            is_lse_base_on_e=is_lse_base_on_e,
+            seq_lens=seq_lens,
+            query_start_loc=query_start_loc,
+        )
+    else:
+        v_hbv = torch.bmm(cp_attn_out.transpose(0, 1), w_uv)
+        v_bhv, _ = _cp_lse_common(
+            v_hbv.transpose(0, 1),
+            cp_attn_lse,
+            cp_group,
+            ctx=ctx,
+            is_lse_base_on_e=is_lse_base_on_e,
+            seq_lens=seq_lens,
+            query_start_loc=query_start_loc,
+        )
+    if use_dbo_handoff:
+        merged_hbv = dbo_comm_handoff(
+            _reduce_scatter_heads_hbv, v_bhv.transpose(0, 1), cp_group
+        )
+    else:
+        merged_hbv = _reduce_scatter_heads_hbv(v_bhv.transpose(0, 1), cp_group)
+    out.view(B, H_per_rank, V).copy_(merged_hbv.transpose(0, 1))
+
+
 def cp_lse_ag_out_rs_v_up_proj(
     cp_attn_out: torch.Tensor,
     cp_attn_lse: torch.Tensor,
@@ -602,10 +751,11 @@ def cp_lse_ag_out_rs_v_up_proj(
 
     Dispatches across `b12x_latent`, `ag_rs_v_first`, and `ag_rs_latent` using
     the startup-calibrated `DCPCombinePolicy` (or its byte/roofline analytical
-    fallback when uncalibrated). On `ag_rs_v_first`, keeps the BMM output
-    contiguous in `[H, B, V]` layout so `reduce_scatter(dim=0)` executes with
-    zero intermediate transpose copies while preserving FlashInfer PCIe IPC
-    `rs_widths=(H/N * V,)` eligibility.
+    fallback when uncalibrated). On `ag_rs_v_first`, overlaps the LSE
+    `all_gather` with the `W_UV` BMM using a cached side stream, keeping the
+    BMM output contiguous in `[H, B, V]` layout so `reduce_scatter(dim=0)`
+    executes with zero intermediate transpose copies while preserving
+    FlashInfer PCIe IPC `rs_widths=(H/N * V,)` eligibility.
     """
     B, H, L = cp_attn_out.shape
     V = w_uv.shape[-1]
@@ -638,19 +788,17 @@ def cp_lse_ag_out_rs_v_up_proj(
         )
 
     if strategy == "ag_rs_v_first":
-        v_hbv = torch.bmm(cp_attn_out.transpose(0, 1), w_uv)
-        v_bhv, _ = _cp_lse_common(
-            v_hbv.transpose(0, 1),
+        _cp_lse_ag_rs_v_first(
+            cp_attn_out,
             cp_attn_lse,
+            w_uv,
+            out,
             cp_group,
             is_lse_base_on_e=is_lse_base_on_e,
             seq_lens=seq_lens,
             query_start_loc=query_start_loc,
+            use_dbo_handoff=True,
         )
-        merged_hbv = dbo_comm_handoff(
-            _reduce_scatter_heads_hbv, v_bhv.transpose(0, 1), cp_group
-        )
-        out.view(B, H_per_rank, V).copy_(merged_hbv.transpose(0, 1))
         return
 
     rank = cp_group.rank_in_group
