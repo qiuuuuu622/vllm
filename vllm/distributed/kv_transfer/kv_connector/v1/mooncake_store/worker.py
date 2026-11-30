@@ -2168,6 +2168,7 @@ class MooncakeStoreWorker:
         store_namespace = (
             f"@store_pp:{self.pp_size}@store_format:"
             f"rank_local_tp{self.tp_size}_layout_{cache_layout.name}"
+            f"{self._rank_local_namespace()}"
         )
         requested_topology = (
             extra_config.get("tp_sizes", extra_config.get("prefill_tp_sizes"))

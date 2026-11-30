@@ -3758,6 +3758,56 @@ def test_worker_keeps_rank_local_layout_for_unsupported_store_tp(
     assert "@store_format:rank_local_tp2_layout_LBNHC" in key
 
 
+@pytest.mark.parametrize("extra_config", [{}, {"store_tp_size": 3}])
+def test_rank_local_keys_separate_kv_record_formats(
+    tmp_path, monkeypatch, extra_config
+):
+    """Rank-local entries, also when a Store TP request falls back to them,
+    carry the page format: DeepSeek-V4.1 engines with 528 B and 288 B
+    compressed rows never read each other's pages."""
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+    store = MagicMock()
+    store.setup.return_value = 0
+    _install_fake_mooncake(monkeypatch, store)
+    _patch_worker_runtime(monkeypatch, tp_size=2)
+    monkeypatch.setenv(
+        "MOONCAKE_CONFIG_PATH",
+        _write_mooncake_config(
+            tmp_path,
+            {
+                "metadata_server": "http://metadata/endpoint",
+                "protocol": "tcp",
+                "master_server_address": "10.0.0.7:50051",
+            },
+        ),
+    )
+
+    def key(cache_dtype: str, row_bytes: int) -> str:
+        spec = MLAAttentionSpec(
+            block_size=16,
+            num_kv_heads=1,
+            head_size=512,
+            dtype=torch.uint8,
+            tokens_per_state=2,
+            state_content_bytes=row_bytes,
+            cache_dtype_str=cache_dtype,
+            alignment=512,
+        )
+        kv_cache_config = KVCacheConfig(
+            num_blocks=10,
+            kv_cache_tensors=[],
+            kv_cache_groups=[make_kv_cache_group(["layer0"], spec)],
+        )
+        w = worker.MooncakeStoreWorker(
+            _make_vllm_config(extra_config=extra_config), kv_cache_config
+        )
+        assert w.store_tp_size is None
+        return w.token_dbs[0].store_layout.key_for(0, BlockHash(b"h"))
+
+    assert key("fp8_ds_mla", 528) != key("nvfp4_ds_mla", 288)
+
+
 def test_store_tp_opt_in_isolates_different_pp_sizes(tmp_path, monkeypatch):
     store = MagicMock()
     store.setup.return_value = 0
