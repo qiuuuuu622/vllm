@@ -149,6 +149,8 @@ steps:
   source_file_dependencies:
   - vllm/model_executor/layers/attention/sparse_mla_attention.py
   - vllm/models/deepseek_v32/attention.py
+  - vllm/models/deepseek_v41/attention.py
+  - vllm/models/deepseek_v41/common/ops/fused_compress_quant_cache.py
   - vllm/models/deepseek_v41/nvidia/flashinfer_sparse.py
   - vllm/v1/attention/backends/mla/flashinfer_mla_sparse.py
   - vllm/v1/attention/backends/mla/flashinfer_mla_sparse_sm120.py
@@ -165,11 +167,13 @@ steps:
   - tests/models/glm5next/test_sm120_dsa_indexer.py
   - tests/v1/attention/test_kpool_indexer_block_sizes.py
   - tests/v1/attention/test_flashinfer_sparse_mla_sm120_api.py
+  - tests/v1/attention/test_dsv41_sm120_mixed_kv.py
   - tests/v1/attention/test_packed_mla_cache.py
   commands:
   - >-
     pytest -v -s
     v1/attention/test_flashinfer_sparse_mla_sm120_api.py
+    v1/attention/test_dsv41_sm120_mixed_kv.py
     v1/attention/test_packed_mla_cache.py
     v1/attention/test_kpool_indexer_block_sizes.py
     models/glm5next/test_sm120_dsa_indexer.py::test_deepgemm_fp8_kpool_pages_read_written_keys
