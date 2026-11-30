@@ -55,6 +55,35 @@ class VocabShardInfo:
         return local_ids if local_ids.numel() > 0 else None
 
 
+def _find_mtp_shared_head(module: object) -> VocabParallelEmbedding | None:
+    """Locate a shared vocab-parallel LM head across MTP predictor layers."""
+    mtp_layers = getattr(module, "_mtp_layers", None)
+    if not mtp_layers:
+        layers = getattr(module, "layers", None)
+        if isinstance(layers, nn.ModuleDict):
+            mtp_layers = list(layers.values())
+        elif isinstance(layers, (nn.ModuleList, list, tuple)):
+            mtp_layers = list(layers)
+    if not mtp_layers:
+        return None
+    first: VocabParallelEmbedding | None = None
+    for layer in mtp_layers:
+        sh = getattr(layer, "shared_head", None)
+        h = getattr(sh, "head", None) if sh is not None else None
+        if not isinstance(h, VocabParallelEmbedding):
+            return None
+        if first is None:
+            first = h
+        elif (
+            h.tp_rank != first.tp_rank
+            or h.tp_size != first.tp_size
+            or h.org_vocab_size != first.org_vocab_size
+            or h.shard_indices != first.shard_indices
+        ):
+            return None
+    return first
+
+
 def _find_lm_head_and_processor(
     model: nn.Module,
 ) -> tuple[VocabParallelEmbedding | None, LogitsProcessor | None]:
@@ -62,14 +91,12 @@ def _find_lm_head_and_processor(
     lm = model.get_language_model() if hasattr(model, "get_language_model") else model
     head = getattr(lm, "lm_head", None)
     processor = getattr(lm, "logits_processor", None)
-    if head is None and hasattr(lm, "model"):
-        inner = lm.model
+    inner = getattr(lm, "model", None)
+    if inner is not None:
         processor = processor or getattr(inner, "logits_processor", None)
-        mtp_layers = getattr(inner, "_mtp_layers", None)
-        if mtp_layers:
-            sh = getattr(mtp_layers[0], "shared_head", None)
-            head = getattr(sh, "head", None) if sh is not None else None
-        elif hasattr(inner, "lm_head"):
+    if head is None:
+        head = _find_mtp_shared_head(inner if inner is not None else lm)
+        if head is None and inner is not None and hasattr(inner, "lm_head"):
             head = inner.lm_head
     if not isinstance(head, VocabParallelEmbedding):
         return None, None
