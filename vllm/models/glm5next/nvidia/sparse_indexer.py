@@ -1140,12 +1140,22 @@ class SparseAttnIndexerKpool(CustomOp):
             self.dcp_rank = get_dcp_group().rank_in_group
             if current_platform.is_cuda() and has_cutedsl():
                 from vllm.model_executor.kernels.attention.dsa.dcp_indexer_cutedsl import (  # noqa: E501
+                    _PACK_DCP_TOPK_CANDIDATES_COMPACT_KERNEL,
                     _PACK_DCP_TOPK_CANDIDATES_KERNEL,
                     _STABLE_TOPK_FROM_GATHERED_CANDIDATES_KERNEL,
+                    _STABLE_TOPK_FROM_PAIR_CANDIDATES_KERNEL,
+                )
+                from vllm.model_executor.layers.sparse_attn_indexer import (
+                    _maybe_init_dcp_pairwise_exchanges,
                 )
 
+                _maybe_init_dcp_pairwise_exchanges(
+                    _cfg, topk_indices_buffer.device, self.dcp_world_size
+                )
                 _PACK_DCP_TOPK_CANDIDATES_KERNEL.register_warmup()
+                _PACK_DCP_TOPK_CANDIDATES_COMPACT_KERNEL.register_warmup()
                 _STABLE_TOPK_FROM_GATHERED_CANDIDATES_KERNEL.register_warmup()
+                _STABLE_TOPK_FROM_PAIR_CANDIDATES_KERNEL.register_warmup()
 
     @property
     def cp_kv_cache_interleave_size(self) -> int:

@@ -96,6 +96,7 @@ from vllm.v1.attention.ops.common import pack_seq_triton
 from vllm.v1.attention.ops.pcp import maybe_gather_indexer_k
 from vllm.v1.worker.ubatching import (
     dbo_comm_handoff,
+    dbo_current_ubatch_id,
     dbo_enabled,
     dbo_handoff_slot,
     dbo_token_rows,
@@ -202,27 +203,65 @@ def dcp_topk_compact_wire_spec(
     dcp_world_size: int,
     cp_interleave: int,
     logits_dtype: torch.dtype = torch.float32,
+    extra_rank_bits: int = 0,
 ) -> DCPTopkCompactWireSpec | None:
     """Return the 4-byte compact wire spec for static `num_positions`, or None
-    to fall back to the 8-byte wire."""
+    to fall back to the 8-byte wire.
+
+    `extra_rank_bits` reserves intermediate rank bits in the 32-bit wire word
+    for bit-reversed recursive-halving reduce-scatter (`log2(W) - 1`).
+    """
     if (
         not dcp_topk_compact_wire_enabled()
         or num_positions is None
         or num_positions <= 0
         or dcp_world_size <= 1
         or cp_interleave <= 0
+        or extra_rank_bits < 0
     ):
         return None
     local_max = dcp_decode_logits_width(num_positions, dcp_world_size, cp_interleave)
     local_id_bits = max(1, (local_max - 1).bit_length())
-    if local_id_bits > DCP_TOPK_COMPACT_MAX_LOCAL_ID_BITS:
+    id_and_rank_bits = local_id_bits + extra_rank_bits
+    if id_and_rank_bits > DCP_TOPK_COMPACT_MAX_LOCAL_ID_BITS:
         return None
     score_bits = 16 if logits_dtype == torch.bfloat16 else 32
-    wire_score_bits = min(score_bits, 32 - local_id_bits)
+    wire_score_bits = min(score_bits, 32 - id_and_rank_bits)
     return DCPTopkCompactWireSpec(
         wire_score_bits=wire_score_bits,
         local_id_bits=local_id_bits,
     )
+
+
+def _maybe_init_dcp_pairwise_exchanges(
+    vllm_config, device: torch.device, dcp_world_size: int
+) -> None:
+    """Pre-initialize PCIe DMA pairwise channels before KV cache profiling."""
+    if (
+        vllm_config is None
+        or dcp_world_size < 4
+        or (dcp_world_size & (dcp_world_size - 1)) != 0
+        or not current_platform.is_cuda()
+        or not has_cutedsl()
+        or device.type != "cuda"
+    ):
+        return
+    scheduler_cfg = getattr(vllm_config, "scheduler_config", None)
+    max_batched = (
+        getattr(scheduler_cfg, "max_num_batched_tokens", 0)
+        if scheduler_cfg is not None
+        else 0
+    )
+    if max_batched < _SHARDED_DCP_TOPK_MIN_ROWS:
+        return
+    from vllm.distributed.device_communicators.pcie_dma_pairwise import (
+        get_pcie_dma_pairwise_exchange,
+    )
+
+    num_channels = 2 if vllm_config.parallel_config.use_ubatching else 1
+    dcp_group = get_dcp_group()
+    for ch in range(num_channels):
+        get_pcie_dma_pairwise_exchange(dcp_group, device, channel_id=ch)
 
 
 def _merge_dcp_topk_sharded(
@@ -240,21 +279,74 @@ def _merge_dcp_topk_sharded(
     select_fn,
     *,
     compact_spec: DCPTopkCompactWireSpec | None = None,
+    select_pair_fn=None,
+    pairwise_exchange=None,
 ) -> None:
     """Owner-sharded DCP global top-k merge for large eager batches.
 
     Replaces the replicated `[world_size, rows, topk, 2]` all-gather with:
-    1. Uniform dim-0 `all_to_all_single` of packed candidates (each rank owns
-       `rows_padded // dcp_world_size` query rows; 1/W candidate traffic, halved
-       again to 4B/candidate when `compact_spec` is set).
-    2. Local CuteDSL stable top-k on the owned row shard (1/W compute).
-    3. Dim-0 `all_gather` of the winning ids (packed as 16-bit words viewed as
+    1. Candidate reduce-scatter across ranks: either bit-reversed
+       recursive-halving exact top-k over `pairwise_exchange` (PCIe DMA, 0 SMs
+       during copy, 2x-4x less uplink/UPI traffic) or flat `all_to_all_single`
+       plus local CuteDSL stable top-k on the owned row shard.
+    2. Dim-0 `all_gather` of the winning ids (packed as 16-bit words viewed as
        BF16 when all valid ids fit below 65535, else int32).
     """
     rows = topk_indices.shape[0]
     rows_padded = round_up(rows, dcp_world_size)
     shard_rows = rows_padded // dcp_world_size
-    if compact_spec is not None:
+    bits = dcp_world_size.bit_length() - 1
+    is_pow2_ge4 = dcp_world_size >= 4 and (dcp_world_size & (dcp_world_size - 1)) == 0
+    elem_bytes = 4 if compact_spec is not None else 8
+    stage0_send_bytes = (rows_padded // 2) * topk_tokens * elem_bytes
+    rh_bits_ok = (
+        compact_spec is None
+        or compact_spec.wire_score_bits + compact_spec.local_id_bits + (bits - 1) <= 32
+    )
+    use_recursive_halving = (
+        pairwise_exchange is not None
+        and select_pair_fn is not None
+        and is_pow2_ge4
+        and rh_bits_ok
+        and stage0_send_bytes <= pairwise_exchange.slot_bytes
+    )
+
+    if use_recursive_halving:
+        if compact_spec is not None:
+            packed = torch.empty(
+                (rows_padded, topk_tokens),
+                dtype=torch.int32,
+                device=topk_indices.device,
+            )
+            pack_fn(
+                logits,
+                topk_indices,
+                packed,
+                wire_score_bits=compact_spec.wire_score_bits,
+                local_id_bits=compact_spec.local_id_bits,
+                row_starts=row_starts,
+                owner_shard_rows=shard_rows,
+                bit_rev_bits=bits,
+            )
+        else:
+            packed = torch.empty(
+                (rows_padded, topk_tokens, 2),
+                dtype=torch.float32,
+                device=topk_indices.device,
+            )
+            pack_fn(
+                logits,
+                topk_indices,
+                packed,
+                dcp_rank,
+                dcp_world_size,
+                cp_interleave,
+                row_starts,
+                owner_shard_rows=shard_rows,
+                bit_rev_bits=bits,
+            )
+        packed_wire = packed
+    elif compact_spec is not None:
         packed = torch.empty(
             (rows_padded, topk_tokens),
             dtype=torch.int32,
@@ -297,25 +389,61 @@ def _merge_dcp_topk_sharded(
     use_u16_wire = num_positions is not None and num_positions <= _DCP_TOPK_U16_SENTINEL
 
     def _exchange_and_merge() -> None:
-        exchanged = dcp_group.all_to_all_single(packed_wire)
-        if compact_spec is not None:
-            local_topk = select_fn(
-                exchanged.view(torch.int32).view(
-                    dcp_world_size, shard_rows, topk_tokens
-                ),
-                topk_tokens,
-                score_bits=compact_spec.wire_score_bits,
-                id_bits=id_bits,
-                local_id_bits=compact_spec.local_id_bits,
-                cp_interleave=cp_interleave,
-            )
+        if use_recursive_halving:
+            cur = packed
+            for s in range(bits):
+                stride = 1 << s
+                partner = dcp_rank ^ stride
+                bit_r = (dcp_rank >> s) & 1
+                half = cur.shape[0] // 2
+                keep = cur[:half] if bit_r == 0 else cur[half:]
+                send = cur[half:] if bit_r == 0 else cur[:half]
+                recv, mark_consumed = pairwise_exchange.exchange(send, partner)
+                src0, src1 = (keep, recv) if bit_r == 0 else (recv, keep)
+                if compact_spec is not None:
+                    cur = select_pair_fn(
+                        src0,
+                        src1,
+                        topk_tokens,
+                        score_bits=compact_spec.wire_score_bits,
+                        id_bits=id_bits,
+                        local_id_bits=compact_spec.local_id_bits,
+                        cp_interleave=cp_interleave,
+                        prev_rank_bits=s,
+                        full_world_size=dcp_world_size,
+                        return_packed=s < bits - 1,
+                    )
+                else:
+                    cur = select_pair_fn(
+                        src0,
+                        src1,
+                        topk_tokens,
+                        score_bits=score_bits,
+                        id_bits=id_bits,
+                        return_packed=s < bits - 1,
+                    )
+                mark_consumed()
+            local_topk = cur
         else:
-            local_topk = select_fn(
-                exchanged.view(dcp_world_size, shard_rows, topk_tokens, 2),
-                topk_tokens,
-                score_bits=score_bits,
-                id_bits=id_bits,
-            )
+            exchanged = dcp_group.all_to_all_single(packed_wire)
+            if compact_spec is not None:
+                local_topk = select_fn(
+                    exchanged.view(torch.int32).view(
+                        dcp_world_size, shard_rows, topk_tokens
+                    ),
+                    topk_tokens,
+                    score_bits=compact_spec.wire_score_bits,
+                    id_bits=id_bits,
+                    local_id_bits=compact_spec.local_id_bits,
+                    cp_interleave=cp_interleave,
+                )
+            else:
+                local_topk = select_fn(
+                    exchanged.view(dcp_world_size, shard_rows, topk_tokens, 2),
+                    topk_tokens,
+                    score_bits=score_bits,
+                    id_bits=id_bits,
+                )
         if use_u16_wire:
             # View as BF16 so both PcieDmaRing and PyNccl transfer 2-byte words
             # verbatim without requiring native uint16/int16 NCCL types.
@@ -392,12 +520,16 @@ def _merge_dcp_topk_global(
     # CuteDSL-only path (no PyTorch fallback): Triton-pack each rank's
     # candidates on-device, exchange, then run the CuteDSL stable-topk selector.
     _assert_cutedsl_dcp_merge_supported(logits, topk_indices, topk_tokens)
-    from vllm.model_executor.kernels.attention.dsa.dcp_indexer_cutedsl import (
-        dcp_topk_id_bits,
-        dcp_topk_score_bits,
-        pack_dcp_topk_candidates_compact_cutedsl,
-        pack_dcp_topk_candidates_cutedsl,
-        stable_topk_from_gathered_candidates_cutedsl,
+    import vllm.model_executor.kernels.attention.dsa.dcp_indexer_cutedsl as dcp_cutedsl
+
+    dcp_topk_id_bits = dcp_cutedsl.dcp_topk_id_bits
+    dcp_topk_score_bits = dcp_cutedsl.dcp_topk_score_bits
+    pack_dcp_topk_candidates_compact_cutedsl = (
+        dcp_cutedsl.pack_dcp_topk_candidates_compact_cutedsl
+    )
+    pack_dcp_topk_candidates_cutedsl = dcp_cutedsl.pack_dcp_topk_candidates_cutedsl
+    stable_topk_from_gathered_candidates_cutedsl = (
+        dcp_cutedsl.stable_topk_from_gathered_candidates_cutedsl
     )
 
     score_bits = dcp_topk_score_bits(logits_dtype)
@@ -420,6 +552,39 @@ def _merge_dcp_topk_global(
         topk_indices.shape[0] >= _SHARDED_DCP_TOPK_MIN_ROWS
         and not torch.cuda.is_current_stream_capturing()
     ):
+        from vllm.distributed.device_communicators.pcie_dma_pairwise import (
+            get_pcie_dma_pairwise_exchange,
+        )
+
+        select_pair_fn = getattr(
+            dcp_cutedsl, "stable_topk_from_pair_candidates_cutedsl", None
+        )
+        pairwise_exchange = (
+            get_pcie_dma_pairwise_exchange(
+                get_dcp_group(),
+                topk_indices.device,
+                channel_id=dbo_current_ubatch_id(),
+            )
+            if select_pair_fn is not None
+            else None
+        )
+        sharded_compact_spec = compact_spec
+        if pairwise_exchange is not None:
+            bits = dcp_world_size.bit_length() - 1
+            rh_compact_spec = dcp_topk_compact_wire_spec(
+                num_positions,
+                dcp_world_size,
+                cp_interleave,
+                logits_dtype,
+                extra_rank_bits=bits - 1,
+            )
+            rows_padded = round_up(topk_indices.shape[0], dcp_world_size)
+            rh_elem_bytes = 4 if rh_compact_spec is not None else 8
+            rh_stage0_bytes = (rows_padded // 2) * topk_tokens * rh_elem_bytes
+            if rh_stage0_bytes <= pairwise_exchange.slot_bytes:
+                sharded_compact_spec = rh_compact_spec
+            else:
+                pairwise_exchange = None
         _merge_dcp_topk_sharded(
             logits,
             topk_indices,
@@ -433,11 +598,13 @@ def _merge_dcp_topk_global(
             u16_wire_positions,
             (
                 pack_dcp_topk_candidates_compact_cutedsl
-                if compact_spec is not None
+                if sharded_compact_spec is not None
                 else pack_dcp_topk_candidates_cutedsl
             ),
             stable_topk_from_gathered_candidates_cutedsl,
-            compact_spec=compact_spec,
+            compact_spec=sharded_compact_spec,
+            select_pair_fn=select_pair_fn,
+            pairwise_exchange=pairwise_exchange,
         )
     elif compact_spec is not None:
         packed = torch.empty(
@@ -2103,6 +2270,10 @@ class SparseAttnIndexer(CustomOp):
                 (topk_tokens, torch.bfloat16),
                 (topk_tokens, torch.int32),
             )
+        if not self.use_pcp and self.dcp_direct_topk_max_rows == 0:
+            _maybe_init_dcp_pairwise_exchanges(
+                vllm_config, topk_indices_buffer.device, self.dcp_world_size
+            )
         if current_platform.is_cuda() and not has_deep_gemm():
             raise RuntimeError(
                 "Sparse Attention Indexer CUDA op requires DeepGEMM support in "
@@ -2127,11 +2298,13 @@ class SparseAttnIndexer(CustomOp):
                     _PACK_DCP_TOPK_CANDIDATES_COMPACT_KERNEL,
                     _PACK_DCP_TOPK_CANDIDATES_KERNEL,
                     _STABLE_TOPK_FROM_GATHERED_CANDIDATES_KERNEL,
+                    _STABLE_TOPK_FROM_PAIR_CANDIDATES_KERNEL,
                 )
 
                 _PACK_DCP_TOPK_CANDIDATES_KERNEL.register_warmup()
                 _PACK_DCP_TOPK_CANDIDATES_COMPACT_KERNEL.register_warmup()
                 _STABLE_TOPK_FROM_GATHERED_CANDIDATES_KERNEL.register_warmup()
+                _STABLE_TOPK_FROM_PAIR_CANDIDATES_KERNEL.register_warmup()
 
     def forward_native(
         self,
