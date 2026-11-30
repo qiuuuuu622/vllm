@@ -5,12 +5,21 @@ import gzip
 import json
 from contextlib import nullcontext
 from datetime import timedelta
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import Mock
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+import vllm.envs as envs
+from vllm.distributed import parallel_state
+from vllm.distributed.device_communicators import (
+    cuda_communicator,
+    pcie_dma_ring,
+)
 from vllm.distributed.device_communicators.pcie_dma_ring import PcieDmaRing
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import current_stream
@@ -202,3 +211,301 @@ def test_sequential_prefill_replays_only_exact_small_buckets(
             assert all(
                 bool(event["args"].get("graph id")) == (tokens == 1024) for event in dma
             ), f"{trace.name}: unexpected native/replay dispatch"
+
+
+_CPU = torch.device("cpu")
+
+
+def _fake_dma_ring(
+    world_size: int = 4,
+    *,
+    device: torch.device = _CPU,
+    sharded_min_bytes: int = 8192,
+    all_reduce_min_bytes: int = 0,
+    disabled: bool = False,
+) -> tuple[PcieDmaRing, list[tuple[torch.Tensor, torch.Tensor]]]:
+    ring = PcieDmaRing.__new__(PcieDmaRing)
+    ring.disabled = disabled
+    ring.world_size = world_size
+    ring.device = device
+    ring.sharded_min_bytes = sharded_min_bytes
+    ring.all_reduce_min_bytes = all_reduce_min_bytes
+    ring.max_numel = 16 << 20
+    ring.alignment = world_size * 128
+    ring.runtime = None
+    ring._small_replay_numels = frozenset()
+    calls: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+    def _all_gather(inp: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
+        assert inp.dtype == torch.bfloat16 and out is not None
+        assert out.dtype == torch.bfloat16
+        calls.append((inp, out))
+        src = inp.reshape(-1).view(torch.uint8)
+        dst = out.reshape(-1).view(torch.uint8).view(world_size, -1)
+        for r in range(world_size):
+            dst[r].copy_(src ^ r)
+        return out
+
+    ring.all_gather = _all_gather  # type: ignore[method-assign]
+    ring.destroy = Mock()  # type: ignore[method-assign]
+    return ring, calls
+
+
+def _fake_cuda_comm(
+    world_size: int = 4, **overrides: Any
+) -> cuda_communicator.CudaCommunicator:
+    pynccl = Mock(disabled=False)
+
+    def _nccl_ag(output: torch.Tensor, inp: torch.Tensor) -> None:
+        src = inp.contiguous().reshape(-1).view(torch.uint8)
+        dst = output.reshape(-1).view(torch.uint8).view(world_size, -1)
+        for r in range(world_size):
+            dst[r].copy_(src ^ r)
+
+    pynccl.all_gather.side_effect = _nccl_ag
+    attrs: dict[str, Any] = {
+        "unique_name": "tp:0",
+        "world_size": world_size,
+        "device_group": object(),
+        "ranks": list(range(world_size)),
+        "rank_in_group": 0,
+        "device": torch.device("cpu"),
+        "pynccl_comm": pynccl,
+        "pcie_dma_ring": None,
+        "_owns_pcie_dma_ring": False,
+        "use_aiter_ag_rs": False,
+        "use_aiter_allreduce": False,
+        "aiter_ar_comm": None,
+        "ca_comm": None,
+        "qr_comm": None,
+        "symm_mem_comm": None,
+        "fi_ar_comm": None,
+        "fi_pcie_ipc_ar_comm": None,
+        "fi_pcie_ipc_ag_comm": None,
+        "_owns_fi_pcie_ipc_comms": False,
+        "all2all_manager": None,
+        **overrides,
+    }
+    comm = cuda_communicator.CudaCommunicator.__new__(
+        cuda_communicator.CudaCommunicator
+    )
+    comm.__dict__.update(attrs)
+    return comm
+
+
+def _assert_gathered_bytes(out: torch.Tensor, inp: torch.Tensor, ws: int) -> None:
+    assert out.dtype == inp.dtype
+    assert out.shape == (inp.shape[0] * ws, *inp.shape[1:])
+    src = inp.contiguous().reshape(-1).view(torch.uint8)
+    dst = out.reshape(-1).view(torch.uint8).view(ws, -1)
+    for r in range(ws):
+        assert torch.equal(dst[r], src ^ r)
+
+
+def test_all_gatherv_mixed_non_bf16_routes_large_to_dma_and_small_to_pynccl():
+    ws = 4
+    ring, dma_calls = _fake_dma_ring(ws, sharded_min_bytes=8192)
+    comm = _fake_cuda_comm(ws, pcie_dma_ring=ring, _owns_pcie_dma_ring=True)
+
+    # Mirrors NVFP4 MoE dispatch: [a1q(u8), topk_w(fp32), topk_i(i32), scale(fp8)].
+    a1q = torch.randint(0, 256, (32, 128), dtype=torch.uint8)  # 16 KiB -> DMA
+    topk_w = torch.randn((32, 8), dtype=torch.float32)  # 4 KiB -> PyNccl
+    topk_i = torch.randint(0, 64, (32, 8), dtype=torch.int32)  # 4 KiB -> PyNccl
+    scale = torch.randn((32, 64)).to(torch.float8_e4m3fn)  # 8 KiB -> DMA
+    inputs = [a1q, topk_w, topk_i, scale]
+
+    outs = comm.all_gatherv(inputs, dim=0, sizes=[32] * ws)
+
+    assert len(outs) == 4
+    assert len(dma_calls) == 2
+    assert comm.pynccl_comm.group_start.call_count == 1
+    assert comm.pynccl_comm.group_end.call_count == 1
+    assert comm.pynccl_comm.all_gather.call_count == 2
+    for out, inp in zip(outs, inputs):
+        _assert_gathered_bytes(out, inp, ws)
+
+    # All-DMA list skips PyNccl completely.
+    dma_calls.clear()
+    comm.pynccl_comm.reset_mock()
+    only_dma = comm.all_gatherv([a1q, scale], dim=0, sizes=[32] * ws)
+    assert len(dma_calls) == 2
+    comm.pynccl_comm.group_start.assert_not_called()
+    comm.pynccl_comm.all_gather.assert_not_called()
+    for out, inp in zip(only_dma, [a1q, scale]):
+        _assert_gathered_bytes(out, inp, ws)
+
+
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.int32, torch.float8_e4m3fn])
+def test_all_gatherv_single_non_bf16_routes_through_dma(dtype):
+    ws = 4
+    ring, dma_calls = _fake_dma_ring(ws, sharded_min_bytes=4096)
+    comm = _fake_cuda_comm(ws, pcie_dma_ring=ring, _owns_pcie_dma_ring=True)
+
+    if dtype == torch.float8_e4m3fn:
+        inp = torch.randn((32, 64)).to(dtype)
+    else:
+        inp = torch.randint(0, 127, (32, 64), dtype=dtype)
+
+    out = comm.all_gatherv(inp, dim=0, sizes=[32] * ws)
+    assert len(dma_calls) == 1
+    comm.pynccl_comm.all_gather.assert_not_called()
+    _assert_gathered_bytes(out, inp, ws)
+
+
+def test_all_gatherv_ineligible_tensors_fall_back_without_recursion():
+    ws = 4
+    ring, dma_calls = _fake_dma_ring(ws, sharded_min_bytes=8192)
+    comm = _fake_cuda_comm(ws, pcie_dma_ring=ring, _owns_pcie_dma_ring=True)
+
+    # All small -> falls back to PyNccl without re-entering DMA.
+    small = [
+        torch.zeros((8, 8), dtype=torch.int32),
+        torch.zeros((8, 8), dtype=torch.float32),
+    ]
+    outs = comm.all_gatherv(small, dim=0)
+    assert len(dma_calls) == 0 and len(outs) == 2
+    assert comm.pynccl_comm.all_gather.call_count == 2
+
+    # Non-contiguous, odd-byte, and odd-storage-offset tensors skip DMA cleanly.
+    non_contig = torch.zeros((128, 32), dtype=torch.uint8).t()
+    odd_bytes = torch.zeros((33, 65), dtype=torch.uint8)
+    odd_offset = torch.zeros(4097, dtype=torch.uint8)[1:]
+    for bad in (non_contig, odd_bytes, odd_offset):
+        comm.all_gatherv(bad, dim=0)
+    assert len(dma_calls) == 0
+
+    # Non-uniform sizes bypass DMA and use pynccl.all_gatherv.
+    large = torch.zeros((32, 128), dtype=torch.uint8)
+    comm.all_gatherv(large, dim=0, sizes=[32, 16, 32, 16])
+    assert len(dma_calls) == 0
+    assert comm.pynccl_comm.all_gatherv.call_count == 1
+
+
+@pytest.mark.parametrize(
+    ("ranks", "rank_in_group", "dev", "tp_min_bytes", "tp_disabled", "shared"),
+    [
+        ([0, 1, 2, 3], 1, torch.device("cuda:1"), 1 << 20, False, True),
+        ([0, 1], 1, torch.device("cuda:1"), 1 << 20, False, False),
+        ([1, 0, 2, 3], 1, torch.device("cuda:1"), 1 << 20, False, False),
+        ([0, 1, 2, 3], 2, torch.device("cuda:1"), 1 << 20, False, False),
+        ([0, 1, 2, 3], 1, torch.device("cuda:0"), 1 << 20, False, False),
+        ([0, 1, 2, 3], 1, torch.device("cuda:1"), 2 << 20, False, False),
+        ([0, 1, 2, 3], 1, torch.device("cuda:1"), 1 << 20, True, False),
+    ],
+)
+def test_dcp_shares_tp_pcie_dma_ring_only_on_exact_match_and_keeps_ownership(
+    monkeypatch, ranks, rank_in_group, dev, tp_min_bytes, tp_disabled, shared
+):
+    tp_ring, _ = _fake_dma_ring(
+        4,
+        device=torch.device("cuda:1"),
+        sharded_min_bytes=tp_min_bytes,
+        all_reduce_min_bytes=16 << 20,
+        disabled=tp_disabled,
+    )
+    tp_ring.all_reduce = Mock()  # type: ignore[method-assign]
+    tp = _fake_cuda_comm(
+        4,
+        unique_name="tp:0",
+        rank_in_group=1,
+        device=torch.device("cuda:1"),
+        pcie_dma_ring=tp_ring,
+        _owns_pcie_dma_ring=True,
+    )
+    monkeypatch.setattr(
+        parallel_state, "_TP", SimpleNamespace(device_communicator=tp, ranks=tp.ranks)
+    )
+    dcp = _fake_cuda_comm(
+        len(ranks),
+        unique_name="dcp:0",
+        ranks=ranks,
+        rank_in_group=rank_in_group,
+        device=dev,
+    )
+    assert dcp._maybe_share_tp_pcie_dma_ring(1 << 20) is shared
+    assert (dcp.pcie_dma_ring is tp_ring) is shared
+    assert dcp._owns_pcie_dma_ring is False
+    if shared:
+        # Borrowed ring must never run TP's INT8 all-reduce on DCP.
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+        tp_ring.should_use = Mock(return_value=True)  # type: ignore[method-assign]
+        tp_ring.should_use_sharded = Mock(return_value=False)  # type: ignore[method-assign]
+        dcp.pynccl_comm.all_reduce.return_value = torch.zeros(4, dtype=torch.bfloat16)
+        dcp.all_reduce(torch.zeros(4, dtype=torch.bfloat16))
+        tp_ring.all_reduce.assert_not_called()
+
+        # Destroying DCP clears its reference without destroying TP's ring.
+        dcp.destroy()
+        assert dcp.pcie_dma_ring is None
+        tp_ring.destroy.assert_not_called()
+        tp.destroy()
+        tp_ring.destroy.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("dcp_ranks", "expect_shared"), [([0, 1, 2, 3], True), ([0, 1], False)]
+)
+def test_dcp_init_reuses_tp_pcie_dma_ring_without_allocating_duplicate(
+    monkeypatch, dcp_ranks, expect_shared
+):
+    tp_ring, _ = _fake_dma_ring(
+        4, device=torch.device("cuda:0"), sharded_min_bytes=1 << 20
+    )
+    tp = _fake_cuda_comm(
+        4,
+        unique_name="tp:0",
+        ranks=[0, 1, 2, 3],
+        rank_in_group=0,
+        device=torch.device("cuda:0"),
+        pcie_dma_ring=tp_ring,
+        _owns_pcie_dma_ring=True,
+    )
+    monkeypatch.setattr(
+        parallel_state, "_TP", SimpleNamespace(device_communicator=tp, ranks=tp.ranks)
+    )
+    monkeypatch.setattr(envs, "VLLM_AG_RS_PCIE_DMA_MIN_MB", 1)
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
+    monkeypatch.setattr(
+        cuda_communicator, "get_current_vllm_config_or_none", lambda: None
+    )
+
+    def _fake_base_init(
+        self, cpu_group, device, device_group, unique_name, *args, **kwargs
+    ):
+        self.cpu_group = cpu_group
+        self.device_group = device_group
+        self.device = device
+        self.unique_name = unique_name
+        self.ranks = list(dcp_ranks)
+        self.world_size = len(dcp_ranks)
+        self.rank_in_group = 0
+        self.use_all2all = False
+        self.all2all_manager = None
+
+    monkeypatch.setattr(
+        cuda_communicator.DeviceCommunicatorBase, "__init__", _fake_base_init
+    )
+    monkeypatch.setattr(
+        "vllm.distributed.device_communicators.pynccl.PyNcclCommunicator",
+        Mock(return_value=Mock(disabled=False)),
+    )
+    fresh_ring = Mock(disabled=False, all_reduce_min_bytes=0, sharded_min_bytes=1 << 20)
+    ring_ctor = Mock(return_value=fresh_ring)
+    monkeypatch.setattr(pcie_dma_ring, "PcieDmaRing", ring_ctor)
+
+    dcp = cuda_communicator.CudaCommunicator(
+        cpu_group=object(),
+        device=torch.device("cuda:0"),
+        device_group=object(),
+        unique_name="dcp:0",
+    )
+    if expect_shared:
+        ring_ctor.assert_not_called()
+        assert dcp.pcie_dma_ring is tp_ring
+        assert dcp._owns_pcie_dma_ring is False
+    else:
+        ring_ctor.assert_called_once()
+        assert dcp.pcie_dma_ring is fresh_ring
+        assert dcp._owns_pcie_dma_ring is True

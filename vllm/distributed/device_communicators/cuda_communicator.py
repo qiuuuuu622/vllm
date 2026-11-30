@@ -141,6 +141,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         self.fi_pcie_ipc_ag_comm: FlashInferPcieIpcAllGather | None = None
         self._owns_fi_pcie_ipc_comms: bool = False
         self.pcie_dma_ring: PcieDmaRing | None = None
+        self._owns_pcie_dma_ring: bool = False
         self.aiter_ar_comm: AiterCustomAllreduce | None = None
         self.use_aiter_ag_rs: bool = False
         self.use_aiter_tp_all_gather: bool = False
@@ -187,30 +188,38 @@ class CudaCommunicator(DeviceCommunicatorBase):
             and self.world_size > 1
             and self.device_group is not None
         ):
-            from vllm.distributed.device_communicators import pcie_dma_ring
-
-            replay_numels: tuple[int, ...] = ()
-            shard_numels: tuple[int, ...] = ()
-            if config is not None and config.model_config is not None:
-                hidden = config.model_config.get_hidden_size()
-                tokens = config.scheduler_config.max_num_batched_tokens
-                replay_numels = tuple(
-                    hidden * (1 << i) for i in range(tokens.bit_length())
-                ) + (hidden * tokens,)
-                # Hidden-state shards of up to every batch token, 64 rows apart.
-                shard_rows = -(-tokens // self.world_size)
-                shard_numels = tuple(
-                    hidden * rows for rows in range(64, shard_rows + 64, 64)
-                )
-            self.pcie_dma_ring = pcie_dma_ring.PcieDmaRing(
-                group=self.device_group,
-                device=self.device,
-                all_reduce_min_bytes=int8_allreduce_min_mb << 20,
-                sharded_min_bytes=dma_ag_rs_min_mb << 20,
-                max_bytes=256 << 20,
-                replay_numels=replay_numels,
-                shard_numels=shard_numels,
+            shared_dma_ring = (
+                group_kind == "dcp"
+                and int8_allreduce_min_mb == 0
+                and dma_ag_rs_min_mb > 0
+                and self._maybe_share_tp_pcie_dma_ring(dma_ag_rs_min_mb << 20)
             )
+            if not shared_dma_ring:
+                from vllm.distributed.device_communicators import pcie_dma_ring
+
+                replay_numels: tuple[int, ...] = ()
+                shard_numels: tuple[int, ...] = ()
+                if config is not None and config.model_config is not None:
+                    hidden = config.model_config.get_hidden_size()
+                    tokens = config.scheduler_config.max_num_batched_tokens
+                    replay_numels = tuple(
+                        hidden * (1 << i) for i in range(tokens.bit_length())
+                    ) + (hidden * tokens,)
+                    # Hidden-state shards of up to every batch token, 64 rows apart.
+                    shard_rows = -(-tokens // self.world_size)
+                    shard_numels = tuple(
+                        hidden * rows for rows in range(64, shard_rows + 64, 64)
+                    )
+                self.pcie_dma_ring = pcie_dma_ring.PcieDmaRing(
+                    group=self.device_group,
+                    device=self.device,
+                    all_reduce_min_bytes=int8_allreduce_min_mb << 20,
+                    sharded_min_bytes=dma_ag_rs_min_mb << 20,
+                    max_bytes=256 << 20,
+                    replay_numels=replay_numels,
+                    shard_numels=shard_numels,
+                )
+                self._owns_pcie_dma_ring = True
 
         if self.use_aiter_allreduce and self.world_size > 1:
             self.aiter_ar_comm = AiterCustomAllreduce(
@@ -424,6 +433,43 @@ class CudaCommunicator(DeviceCommunicatorBase):
             scope="global",
         )
 
+    def _maybe_share_tp_pcie_dma_ring(self, sharded_min_bytes: int) -> bool:
+        """Share TP's PCIe DMA ring when DCP spans the exact same ordered ranks
+        on the same device with the same sharded threshold."""
+        if self.world_size <= 1 or self.device_group is None:
+            return False
+        from vllm.distributed import parallel_state
+
+        tp_group = parallel_state._TP
+        if tp_group is None or tp_group.device_communicator is None:
+            return False
+        tp_comm = tp_group.device_communicator
+        if not isinstance(tp_comm, CudaCommunicator):
+            return False
+        dma_ring = tp_comm.pcie_dma_ring
+        if (
+            dma_ring is None
+            or dma_ring.disabled
+            or dma_ring.sharded_min_bytes != sharded_min_bytes
+        ):
+            return False
+        if (
+            list(self.ranks) != list(tp_comm.ranks)
+            or self.rank_in_group != tp_comm.rank_in_group
+            or self.device != tp_comm.device
+        ):
+            return False
+        self.pcie_dma_ring = dma_ring
+        self._owns_pcie_dma_ring = False
+        logger.info_once(
+            "Group '%s' shares PCIe DMA ring with '%s' (ranks=%s).",
+            self.unique_name or "<unnamed>",
+            tp_comm.unique_name or "tp",
+            tuple(self.ranks),
+            scope="global",
+        )
+        return True
+
     def _fi_pcie_ipc_all_gather(
         self, shard: torch.Tensor, out: torch.Tensor | None = None
     ) -> torch.Tensor | None:
@@ -540,7 +586,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
             enabled_ar_backends.append("SYMM_MEM")
         dma_ring = self.pcie_dma_ring
         if (
-            dma_ring is not None
+            getattr(self, "_owns_pcie_dma_ring", True)
+            and dma_ring is not None
             and not dma_ring.disabled
             and dma_ring.all_reduce_min_bytes
         ):
@@ -628,7 +675,11 @@ class CudaCommunicator(DeviceCommunicatorBase):
             assert out is not None
             return out
         dma_ring = self.pcie_dma_ring
-        if dma_ring is not None and dma_ring.should_use(input_):
+        if (
+            getattr(self, "_owns_pcie_dma_ring", True)
+            and dma_ring is not None
+            and dma_ring.should_use(input_)
+        ):
             from vllm.v1.worker.ubatching import dbo_enabled
 
             return dma_ring.all_reduce(
@@ -776,7 +827,14 @@ class CudaCommunicator(DeviceCommunicatorBase):
         """Dim-0 all-gather on the PCIe DMA ring, or None when it does not apply.
         A gather only moves bytes, so any dtype rides the ring as BF16 words."""
         dma_comm = self.pcie_dma_ring
-        if dma_comm is None or not input_.is_contiguous() or input_.nbytes % 2:
+        if (
+            dma_comm is None
+            or not input_.is_contiguous()
+            or input_.dim() == 0
+            or input_.nbytes == 0
+            or input_.nbytes % 2
+            or (input_.storage_offset() * input_.element_size()) % 2
+        ):
             return None
         words = input_.reshape(-1).view(torch.uint8).view(torch.bfloat16)
         if not dma_comm.should_use_sharded(words, words.numel() * self.world_size):
@@ -784,7 +842,12 @@ class CudaCommunicator(DeviceCommunicatorBase):
         out_shape = (input_.shape[0] * self.world_size, *input_.shape[1:])
         if output is None:
             output = input_.new_empty(out_shape)
-        elif not output.is_contiguous() or output.shape != out_shape:
+        elif (
+            not output.is_contiguous()
+            or output.shape != out_shape
+            or output.dtype != input_.dtype
+            or (output.storage_offset() * output.element_size()) % 2
+        ):
             return None
         dma_comm.all_gather(
             words, out=output.reshape(-1).view(torch.uint8).view(torch.bfloat16)
@@ -1195,7 +1258,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
 
     def destroy(self):
         if self.pcie_dma_ring is not None:
-            self.pcie_dma_ring.destroy()
+            if getattr(self, "_owns_pcie_dma_ring", True):
+                self.pcie_dma_ring.destroy()
             self.pcie_dma_ring = None
         if self.pynccl_comm is not None:
             self.pynccl_comm.destroy()
@@ -1288,28 +1352,36 @@ class CudaCommunicator(DeviceCommunicatorBase):
     ):
         if dim != 0:
             raise NotImplementedError("only dim 0 all-gatherv is supported")
-        world_size = self.world_size
 
         # 'sizes' is not needed if all inputs in the same group have the same
         # shape
         if sizes is not None and all(s == sizes[0] for s in sizes):
             sizes = None
 
-        dma_ring = self.pcie_dma_ring
-        if sizes is None and dma_ring is not None:
-            tensors = [input_] if isinstance(input_, torch.Tensor) else list(input_)
-            on_ring = [
-                dma_ring.should_use_sharded(t, t.numel() * world_size) for t in tensors
-            ]
-            if any(on_ring):
-                rest = [t for t, ring in zip(tensors, on_ring) if not ring]
-                rest_out = iter(self.all_gatherv(rest) if rest else ())
-                outs = [
-                    dma_ring.all_gather(t) if ring else next(rest_out)
-                    for t, ring in zip(tensors, on_ring)
-                ]
-                return outs[0] if isinstance(input_, torch.Tensor) else outs
+        if sizes is None and self.pcie_dma_ring is not None:
+            if isinstance(input_, torch.Tensor):
+                if (gathered := self._dma_all_gather(input_)) is not None:
+                    return gathered
+            else:
+                dma_outs = [self._dma_all_gather(t) for t in input_]
+                if any(out is not None for out in dma_outs):
+                    rest = [t for t, out in zip(input_, dma_outs) if out is None]
+                    rest_out = iter(
+                        self._all_gatherv_non_dma(rest, dim, sizes=None) if rest else ()
+                    )
+                    return [
+                        out if out is not None else next(rest_out) for out in dma_outs
+                    ]
 
+        return self._all_gatherv_non_dma(input_, dim, sizes)
+
+    def _all_gatherv_non_dma(
+        self,
+        input_: torch.Tensor | list[torch.Tensor],
+        dim: int,
+        sizes: list[int] | None,
+    ):
+        world_size = self.world_size
         if self._can_use_aiter_ag_rs(sizes):
             aiter_comm = self.aiter_ar_comm
             assert aiter_comm is not None
