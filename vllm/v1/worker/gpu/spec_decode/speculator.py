@@ -182,6 +182,9 @@ class DraftModelSpeculator(BaseSpeculator):
     # Draft prefill takes the target's batch shape, so a drafter must capture
     # varlen prefill graphs before the target may use them.
     supports_varlen_target_graphs: bool = False
+    # This rank's vocabulary partition when drafting is vocab-sharded.
+    # Resolved in load_model.
+    vocab_shard_info: VocabShardInfo | None = None
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         assert vllm_config.speculative_config is not None
@@ -290,7 +293,7 @@ class DraftModelSpeculator(BaseSpeculator):
         # Pre-temperature logits, cached from the previous decode step.
         # Allocated in load_model. See _init_draft_logits.
         self.draft_logits: DraftLogitsCache | None = None
-        self.vocab_shard_info: VocabShardInfo | None = None
+        self.vocab_shard_info = None
         self.use_draft_logits = (
             self.speculative_config.draft_sample_method == "probabilistic"
         )

@@ -435,6 +435,37 @@ def _insert_context_kv(
     )
 
 
+def _uses_fused_markov(vllm_config: VllmConfig, has_confidence_head: bool) -> bool:
+    """Whether `FusedMarkovSampler` replaces the speculator's Markov loop.
+
+    additional_config={"dspark_fused_markov": true}, implied by the specialized
+    decode, replaces the loop when it would sample a full, replicated
+    draft-logits cache with plain Gumbel noise. SM80 and SM90 replace it unless
+    the option is false. Batch- and vocab-sharded sampling shard the cache.
+    """
+    spec_config = vllm_config.speculative_config
+    assert spec_config is not None
+    parallel_config = vllm_config.parallel_config
+    extra = vllm_config.additional_config
+    if not isinstance(extra, dict):
+        extra = {}
+    return bool(
+        (
+            decode_backend(vllm_config) == "latency_specialized"
+            or extra.get("dspark_fused_markov", is_ampere() or is_hopper())
+        )
+        and spec_config.draft_sample_method == "probabilistic"
+        # Adaptive verification reads the confidence head (the sampler feeds
+        # it every step's Markov embedding); without the head it fits an
+        # estimator on draft logits this sampler does not return.
+        and (not spec_config.enable_adaptive_verification or has_confidence_head)
+        and not vllm_config.model_config.use_fp64_gumbel
+        and getattr(vllm_config, "watermark_config", None) is None
+        and not parallel_config.enable_batch_sharded_sampling
+        and not parallel_config.enable_vocab_sharded_sampling
+    )
+
+
 class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
     # Draft weights ship in the target checkpoint (mtp.*) without embed/head, so
     # load_dspark_model always aliases the target's.
@@ -487,32 +518,9 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
         self.specialized_decode: DraftDecode | None = None
         if specialized_decode_requested:
             register_draft(self)
-        # additional_config={"dspark_fused_markov": true}, implied by the
-        # specialized decode, replaces the speculator's loop when it would
-        # sample a full draft-logits cache with plain Gumbel noise. SM80 and
-        # SM90 replace it unless the option is false.
         spec_config = vllm_config.speculative_config
         self.adaptive_verification = spec_config.enable_adaptive_verification
-        extra = vllm_config.additional_config
-        if not isinstance(extra, dict):
-            extra = {}
-        if (
-            (
-                specialized_decode_requested
-                or extra.get("dspark_fused_markov", is_ampere() or is_hopper())
-            )
-            and spec_config.draft_sample_method == "probabilistic"
-            # Adaptive verification reads the confidence head (the sampler
-            # feeds it every step's Markov embedding); without the head it
-            # fits an estimator on draft logits this sampler does not return.
-            and (
-                not spec_config.enable_adaptive_verification
-                or self.model.confidence_head is not None
-            )
-            and not vllm_config.model_config.use_fp64_gumbel
-            and getattr(vllm_config, "watermark_config", None) is None
-            and not vllm_config.parallel_config.enable_batch_sharded_sampling
-        ):
+        if _uses_fused_markov(vllm_config, self.model.confidence_head is not None):
             self.sample_sequential: FusedMarkovSampler | ShardedMarkovSampling
             self.sample_sequential = FusedMarkovSampler(
                 vllm_config.scheduler_config.max_num_seqs,
@@ -612,14 +620,14 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
         # Full-vocab draft: base logits, no d2t scatter.
         return self.compute_logits(hidden_states)
 
-    def compute_draft_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """This TP rank's vocab shard of compute_draft_logits, not gathered."""
+    def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """This TP rank's vocab shard of compute_logits, not gathered."""
         return self.logits_processor(
             self.lm_head, self.model.norm(hidden_states), skip_gather=True
         )
 
     def draft_logits_shard(self) -> tuple[int, int] | None:
-        """`(first column, width)` of `compute_draft_logits_local` within
+        """`(first column, width)` of `compute_logits_local` within
         the full draft logits, or None when it is not a plain slice of them
         (vocabulary padding or added vocabulary in the shard)."""
         head = self.lm_head

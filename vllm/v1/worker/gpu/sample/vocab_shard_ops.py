@@ -120,8 +120,13 @@ def sharded_gumbel_sample(
     logits_cache: torch.Tensor | None = None,
     logits_cache_col: torch.Tensor | None = None,
     use_fp64: bool = False,
+    bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Exact vocab-sharded Gumbel-max sampling matching full-vocab `gumbel_sample`."""
+    """Exact vocab-sharded Gumbel-max sampling matching full-vocab `gumbel_sample`.
+
+    `bias` (`[num_tokens, shard_width]`, the logits' dtype) is added to the
+    logits, rounded to their dtype, before they are cached and sampled.
+    """
     expanded_idx_mapping = expanded_idx_mapping.contiguous()
     pos = pos.contiguous()
     if logits_cache_col is not None:
@@ -132,6 +137,9 @@ def sharded_gumbel_sample(
     if logits_cache is not None:
         assert local_logits.dtype == logits_cache.dtype
         assert logits_cache.size(-1) >= shard_width
+    if bias is not None:
+        assert bias.dtype == local_logits.dtype and bias.stride(-1) == 1
+        assert bias.shape == local_logits.shape
     block_size = 1024
     num_blocks = triton.cdiv(shard_width, block_size)
     val_dtype = torch.float64 if use_fp64 else torch.float32
@@ -153,8 +161,8 @@ def sharded_gumbel_sample(
         None,
         local_logits,
         local_logits.stride(0),
-        None,
-        0,
+        bias,
+        bias.stride(0) if bias is not None else 0,
         expanded_idx_mapping,
         seed,
         pos,
@@ -166,7 +174,7 @@ def sharded_gumbel_sample(
         APPLY_TEMPERATURE=apply_temperature,
         USE_FP64=use_fp64,
         PER_TOKEN_COL=per_token_col,
-        HAS_BIAS=False,
+        HAS_BIAS=bias is not None,
     )
     packed = local_logits.new_empty((num_tokens, 2), dtype=pack_dtype)
     _gumbel_combine_pack_kernel[(num_tokens,)](

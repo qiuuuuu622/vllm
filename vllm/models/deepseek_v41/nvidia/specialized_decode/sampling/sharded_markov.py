@@ -500,7 +500,7 @@ class ShardedMarkovSampling:
         sharded.fork_noise(idx_mapping, spec.sample_pos[:num_sample], spec.seeds)
         sample_hidden = head_hidden[spec.sample_indices[:num_sample]]
         if self.local_logits:
-            base_logits = model.compute_draft_logits_local(sample_hidden)
+            base_logits = model.compute_logits_local(sample_hidden)
         else:
             base_logits = model.compute_draft_logits(sample_hidden)
         base_logits = base_logits.view(num_reqs, num_steps, -1)
