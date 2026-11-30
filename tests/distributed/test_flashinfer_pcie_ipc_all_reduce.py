@@ -207,9 +207,9 @@ def test_all_gather_setup_tunes_graph_batches_and_a_ladder_up_to_the_largest_sha
 
     comm = _uninitialized_ag_comm()
     cache = tmp_path / "tp8.json"
-    # 7 BF16 columns are not whole 16-byte packs, and more than 64 rows of
-    # 16160 BF16 columns exceed the largest shard: left to NCCL. The narrower
-    # 640 columns take every row up to the largest graph batch.
+    # 7 BF16 columns are not whole 16-byte packs, and at TP8 (512 KiB/rank cap)
+    # more than 16 rows of 16160 BF16 columns exceed the shard cap: left to
+    # NCCL. The narrower 640 columns take every row up to the largest batch.
     comm.setup(
         widths={16160, 640, 7},
         dtype=torch.bfloat16,
@@ -219,14 +219,14 @@ def test_all_gather_setup_tunes_graph_batches_and_a_ladder_up_to_the_largest_sha
 
     factory.assert_called_once_with(
         group=comm.group,
-        max_numel=64 * 16160,
+        max_numel=16 * 16160,
         dtype=torch.bfloat16,
         # Every count up to 8, the ladder past it and the graph batches.
         tune_batches=(*range(1, 9), 10, 12, 13, 17, 22, 24, 28, 35, 44, 55, 69, 72),
         tune_cache=str(cache),
     )
     workspace.tune.assert_called_once_with([640, 16160])
-    assert comm.widths == {640, 16160} and comm.max_rows == {640: 72, 16160: 64}
+    assert comm.widths == {640, 16160} and comm.max_rows == {640: 72, 16160: 16}
 
 
 def test_all_gather_widths_include_modules_that_gather_their_own_shards():
@@ -272,12 +272,12 @@ def test_width_discovery_covers_sp_and_dcp_callsites():
 
     class FakeAttn(torch.nn.Module):
         tp_all_gather_widths = (2624, 2784)
-        dcp_all_gather_widths = ((416, torch.uint8),)
+        dcp_prefill_all_gather_widths = ((416, torch.uint8),)
         dcp_manager = mgr
 
     class FakeIdx(torch.nn.Module):
-        dcp_all_gather_widths = (
-            (4096, torch.float32),
+        dcp_all_gather_widths = ((4096, torch.float32),)
+        dcp_prefill_all_gather_widths = (
             (2048, torch.bfloat16),
             (2048, torch.int32),
         )
@@ -294,6 +294,9 @@ def test_width_discovery_covers_sp_and_dcp_callsites():
         4608,
         8192,
     }
+    assert pcie_ipc.all_gather_widths(
+        [model], torch.bfloat16, include_dcp=True, include_dcp_prefill=False
+    ) == {128, 2624, 2784, 4608, 8192}
     assert pcie_ipc.dcp_reduce_scatter_widths([model], torch.bfloat16) == {4096}
     assert pcie_ipc.dcp_reduce_scatter_widths([model], torch.float16) == set()
     mgr.use_a2a = True

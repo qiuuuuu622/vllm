@@ -76,7 +76,9 @@ def _run_tp_dcp_pcie_ipc_worker(
             dtype=torch.bfloat16,
             capture_sizes=[batch],
             tune_cache=cache_root / "ag.json",
-            max_shard_bytes=pcie_ipc._DCP_ALL_GATHER_MAX_SHARD_BYTES,
+            max_shard_bytes=pcie_ipc._all_gather_max_shard_bytes(
+                world_size, include_dcp=True
+            ),
         )
 
         # Build deterministic per-rank inputs for all five callsites.

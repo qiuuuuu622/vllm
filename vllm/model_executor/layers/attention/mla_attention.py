@@ -822,9 +822,9 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             )
             dcp_gather_ws = getattr(self.impl, "dcp_gather_workspace", ())
             if dcp_gather_ws:
-                self.dcp_all_gather_widths: tuple[tuple[int, torch.dtype], ...] = (
-                    (dcp_gather_ws[0][0].shape[1], torch.uint8),
-                )
+                self.dcp_prefill_all_gather_widths: tuple[
+                    tuple[int, torch.dtype], ...
+                ] = ((dcp_gather_ws[0][0].shape[1], torch.uint8),)
 
         # TODO(ROCm): both BMM kernels re-quantize kv_b_proj online, ignoring
         # the precision the checkpoint asked for, so they now default to off.
