@@ -225,6 +225,7 @@ if TYPE_CHECKING:
     VLLM_USE_DIRECT_DCP_A2A: bool | None = None
     VLLM_USE_DIRECT_DCP_Q_GATHER: bool | None = None
     VLLM_USE_DIRECT_DCP_KV_GATHER: bool | None = None
+    VLLM_USE_B12X_PCIE_DCP_A2A: bool = False
     VLLM_DEEP_GEMM_WARMUP: Literal[
         "skip",
         "full",
@@ -2632,6 +2633,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_USE_DIRECT_DCP_KV_GATHER": lambda: maybe_convert_bool(
         os.getenv("VLLM_USE_DIRECT_DCP_KV_GATHER")
+    ),
+    # Opt-in b12x native PCIe IPC DCP All-to-All (fused LSE reduce-scatter and
+    # zero-transpose head all-gather) for intra-node SM12x DCP groups.
+    "VLLM_USE_B12X_PCIE_DCP_A2A": lambda: bool(
+        int(os.getenv("VLLM_USE_B12X_PCIE_DCP_A2A", "0"))
     ),
     # Whether to enable dual cuda streams for LoRA computation
     # (used by both BaseLinearLayerWithLoRA and FusedMoEWithLoRA to
