@@ -28,6 +28,7 @@ from vllm.model_executor.layers.quantization.utils.flashinfer_fp4_moe import (
     nvfp4_swizzled_scale_to_cutedsl_mma_view,
     prepare_nvfp4_moe_layer_for_fi_or_cutlass,
     prepare_nvfp4_moe_layer_for_flashinfer_cutedsl,
+    prepare_nvfp4_moe_layer_for_flashinfer_cutedsl_sm12x,
 )
 from vllm.model_executor.layers.quantization.utils.humming import prioritize_humming
 from vllm.model_executor.layers.quantization.utils.marlin_utils_fp4 import (
@@ -128,8 +129,11 @@ def backend_to_kernel_cls(
         from vllm.model_executor.layers.fused_moe.experts.flashinfer_cutedsl_moe import (  # noqa: E501
             FlashInferCuteDSLExperts,
         )
+        from vllm.model_executor.layers.fused_moe.experts.flashinfer_cutedsl_sm12x_moe import (  # noqa: E501
+            FlashInferCuteDSLSm12xExperts,
+        )
 
-        return [FlashInferCuteDSLExperts]
+        return [FlashInferCuteDSLExperts, FlashInferCuteDSLSm12xExperts]
 
     elif backend == NvFp4MoeBackend.FLASHINFER_CUTEDSL_BATCHED:
         from vllm.model_executor.layers.fused_moe.experts.flashinfer_cutedsl_batched_moe import (  # noqa: E501
@@ -436,6 +440,11 @@ def convert_to_nvfp4_moe_kernel_format(
             reorder_w13=use_a16 or csf_scales,
         )
     elif nvfp4_backend == NvFp4MoeBackend.FLASHINFER_CUTEDSL:
+        prepare_cutedsl = (
+            prepare_nvfp4_moe_layer_for_flashinfer_cutedsl_sm12x
+            if current_platform.is_device_capability_family(120)
+            else prepare_nvfp4_moe_layer_for_flashinfer_cutedsl
+        )
         (
             w13,
             w13_scale,
@@ -445,7 +454,7 @@ def convert_to_nvfp4_moe_kernel_format(
             w2_scale,
             w2_scale_2,
             a2_scale,
-        ) = prepare_nvfp4_moe_layer_for_flashinfer_cutedsl(
+        ) = prepare_cutedsl(
             layer=layer,
             w13=w13,
             w13_scale=w13_scale,
@@ -660,7 +669,10 @@ def make_nvfp4_moe_quant_config(
             gemm1_clamp_limit=swiglu_limit,
         )
 
-    if backend == NvFp4MoeBackend.FLASHINFER_CUTEDSL:
+    if (
+        backend == NvFp4MoeBackend.FLASHINFER_CUTEDSL
+        and not current_platform.is_device_capability_family(120)
+    ):
         w13_scale = nvfp4_swizzled_scale_to_cutedsl_mma_view(w13_scale)
         w2_scale = nvfp4_swizzled_scale_to_cutedsl_mma_view(w2_scale)
 
