@@ -7,10 +7,18 @@ from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
 from enum import Enum
+from typing import Generic, TypeVar
 
 from vllm.v1.core.sched.residual_sjf import residual_sjf_key
+from vllm.v1.core.sched.slack_srpt import (
+    PrefillRateEstimator,
+    SlackSRPTKey,
+    rank_requests_moore_hodgson,
+)
 from vllm.v1.metrics.iteration_workload import QueuedWorkloadTally
 from vllm.v1.request import Request
+
+_KeyT = TypeVar("_KeyT", tuple[int, int, float, str], SlackSRPTKey)
 
 
 class SchedulingPolicy(Enum):
@@ -19,6 +27,7 @@ class SchedulingPolicy(Enum):
     FCFS = "fcfs"
     PRIORITY = "priority"
     RESIDUAL_SJF = "residual_sjf"
+    SLACK_SRPT = "slack_srpt"
 
 
 class RequestQueue(ABC):
@@ -201,42 +210,24 @@ class PriorityRequestQueue(RequestQueue):
             yield heapq.heappop(heap_copy)
 
 
-class ResidualSJFRequestQueue(RequestQueue):
-    """A dynamic queue ordered by local prefill work and bounded aging."""
+class _DynamicKeyRequestQueue(RequestQueue, Generic[_KeyT]):
+    """Request queue that re-ranks entries dynamically on every peek/iteration."""
 
-    def __init__(
-        self,
-        residual_cost_fn: Callable[[Request], int],
-        max_wait_ms: int,
-        clock: Callable[[], float] | None = None,
-    ) -> None:
+    def __init__(self, clock: Callable[[], float] | None = None) -> None:
         self._requests: list[Request] = []
-        self._residual_cost_fn = residual_cost_fn
-        self._max_wait_seconds = max_wait_ms / 1000
         self._clock = time.time if clock is None else clock
         self._selected_request: Request | None = None
 
-    def _selection_key(
-        self, request: Request, now: float
-    ) -> tuple[int, int, float, str]:
-        return residual_sjf_key(
-            request, self._residual_cost_fn, now, self._max_wait_seconds
-        )
+    @abstractmethod
+    def _rank_requests(self, now: float) -> list[tuple[Request, _KeyT]]:
+        pass
 
-    def get_best_request(
-        self, now: float | None = None
-    ) -> tuple[Request, tuple[int, int, float, str]]:
+    def get_best_request(self, now: float | None = None) -> tuple[Request, _KeyT]:
         """Return the best current request without changing queue state."""
         if not self._requests:
             raise IndexError("peek from an empty queue")
         now = self._clock() if now is None else now
-        return min(
-            (
-                (request, self._selection_key(request, now))
-                for request in self._requests
-            ),
-            key=lambda item: item[1],
-        )
+        return min(self._rank_requests(now), key=lambda item: item[1])
 
     def _clear_selection(self) -> None:
         self._selected_request = None
@@ -256,8 +247,8 @@ class ResidualSJFRequestQueue(RequestQueue):
         return request
 
     def peek_request(self) -> Request:
-        # Re-rank on every peek, since aging and cache hits change between
-        # steps; the next pop returns the request peeked last.
+        # Re-rank on every peek, since aging, slack, and cache hits change
+        # between steps; the next pop returns the request peeked last.
         self._selected_request, _ = self.get_best_request()
         return self._selected_request
 
@@ -292,11 +283,81 @@ class ResidualSJFRequestQueue(RequestQueue):
     def __iter__(self) -> Iterator[Request]:
         now = self._clock()
         return iter(
-            sorted(
-                self._requests,
-                key=lambda request: self._selection_key(request, now),
-            )
+            request
+            for request, _ in sorted(self._rank_requests(now), key=lambda item: item[1])
         )
+
+
+class ResidualSJFRequestQueue(_DynamicKeyRequestQueue[tuple[int, int, float, str]]):
+    """A dynamic queue ordered by local prefill work and bounded aging."""
+
+    def __init__(
+        self,
+        residual_cost_fn: Callable[[Request], int],
+        max_wait_ms: int,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        super().__init__(clock=clock)
+        self._residual_cost_fn = residual_cost_fn
+        self._max_wait_seconds = max_wait_ms / 1000
+
+    def _rank_requests(
+        self, now: float
+    ) -> list[tuple[Request, tuple[int, int, float, str]]]:
+        return [
+            (
+                request,
+                residual_sjf_key(
+                    request, self._residual_cost_fn, now, self._max_wait_seconds
+                ),
+            )
+            for request in self._requests
+        ]
+
+
+class SlackSRPTRequestQueue(_DynamicKeyRequestQueue[SlackSRPTKey]):
+    """A dynamic queue ordered by Moore-Hodgson + Smith-Laxity."""
+
+    def __init__(
+        self,
+        residual_cost_fn: Callable[[Request], int],
+        ttft_slo_s: float,
+        rate_estimator: PrefillRateEstimator,
+        step_ranks: dict[str, int] | None = None,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        super().__init__(clock=clock)
+        self._residual_cost_fn = residual_cost_fn
+        self._ttft_slo_s = ttft_slo_s
+        self._rate_estimator = rate_estimator
+        self._step_ranks = step_ranks
+
+    def _rank_requests(self, now: float) -> list[tuple[Request, SlackSRPTKey]]:
+        if self._step_ranks:
+            fallback = len(self._step_ranks)
+            return [
+                (
+                    req,
+                    (
+                        0,
+                        float(self._step_ranks.get(req.request_id, fallback)),
+                        float(max(1, self._residual_cost_fn(req))),
+                        req.arrival_time,
+                        req.request_id,
+                    ),
+                )
+                for req in self._requests
+            ]
+        return [
+            (req, key)
+            for req, _, key in rank_requests_moore_hodgson(
+                self._requests,
+                self._residual_cost_fn,
+                now,
+                self._ttft_slo_s,
+                self._rate_estimator.total_rate,
+            )
+        ]
 
 
 class TalliedRequestQueue(RequestQueue):
@@ -354,6 +415,9 @@ def create_request_queue(
     *,
     residual_cost_fn: Callable[[Request], int] | None = None,
     residual_sjf_max_wait_ms: int = 10_000,
+    ttft_slo_s: float = 30.0,
+    rate_estimator: PrefillRateEstimator | None = None,
+    step_ranks: dict[str, int] | None = None,
 ) -> RequestQueue:
     """Create request queue based on scheduling policy.
 
@@ -370,6 +434,15 @@ def create_request_queue(
         queue = ResidualSJFRequestQueue(
             residual_cost_fn=residual_cost_fn,
             max_wait_ms=residual_sjf_max_wait_ms,
+        )
+    elif policy == SchedulingPolicy.SLACK_SRPT:
+        if residual_cost_fn is None or rate_estimator is None:
+            raise ValueError("slack_srpt requires residual_cost_fn and rate_estimator.")
+        queue = SlackSRPTRequestQueue(
+            residual_cost_fn=residual_cost_fn,
+            ttft_slo_s=ttft_slo_s,
+            rate_estimator=rate_estimator,
+            step_ranks=step_ranks,
         )
     else:
         raise ValueError(f"Unknown scheduling policy: {policy}")
