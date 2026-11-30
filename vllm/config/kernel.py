@@ -136,6 +136,8 @@ InTreeMoEBackend = Literal[
     "flashinfer_cutlass",
     "flashinfer_cutedsl",
     "flashinfer_moe_ep_cutedsl",
+    "flashinfer_moe_ep_cake",
+    "flashinfer_moe_ep_cake_nvfp4",
     "flashinfer_b12x",
     "b12x",
     "flashinfer_moe_ep_mega_deep_gemm",
@@ -173,12 +175,16 @@ def validate_moe_backend(moe_backend: str) -> None:
 
 FLASHINFER_MOE_EP_CUTEDSL = "flashinfer_moe_ep_cutedsl"
 FLASHINFER_MOE_EP_DEEP_GEMM = "flashinfer_moe_ep_mega_deep_gemm"
+FLASHINFER_MOE_EP_CAKE = "flashinfer_moe_ep_cake"
+FLASHINFER_MOE_EP_CAKE_NVFP4 = "flashinfer_moe_ep_cake_nvfp4"
 
 # Backends implemented by the shared FlashInfer MoE-EP adapter.
 FLASHINFER_MOE_EP_BACKENDS = frozenset(
     {
         FLASHINFER_MOE_EP_CUTEDSL,
         FLASHINFER_MOE_EP_DEEP_GEMM,
+        FLASHINFER_MOE_EP_CAKE,
+        FLASHINFER_MOE_EP_CAKE_NVFP4,
     }
 )
 # Those backends dispatch and combine themselves, so the framework must not
@@ -297,6 +303,8 @@ LinearBackend = Literal[
 
 
 RDNAHybridW4A16PrefillDequantMode = Literal["enable", "disable"]
+FlashInferMoeEpCombineDtype = Literal["bf16", "int8"]
+FlashInferMoeEpRowSchedule = Literal["auto", "m64", "m128"]
 
 
 @config
@@ -369,6 +377,12 @@ class KernelConfig:
       where MXFP4 checkpoints are requantized to NVFP4 at load, or SM107,
       where MXFP4 runs with MXFP8 activations), or with block-FP8 (128x128)
       or MXFP4 weights on Hopper; requires expert parallelism and NVSHMEM
+    - "flashinfer_moe_ep_cake": Use FlashInfer's SM120 Cake persistent
+      MoE-EP megakernel (selects W4A4 NVFP4 `sm120_nvfp4_nvfp4_bf16_cake`
+      on SM120 NVFP4 checkpoints); requires expert parallelism
+    - "flashinfer_moe_ep_cake_nvfp4": Explicitly select FlashInfer's SM120
+      W4A4 NVFP4 Cake MoE-EP megakernel (`sm120_nvfp4_nvfp4_bf16_cake`);
+      requires SM120 and expert parallelism
     - "flashinfer_b12x": Use FlashInfer CuteDSL fused MoE for SM12x
       (RTX Pro 6000 / DGX Spark)
     - "b12x": Use b12x FP4 MoE kernels on SM12x
@@ -512,6 +526,15 @@ class KernelConfig:
     experts' scales on each call, which saves memory (2.57 GiB on
     Qwen3.8-Flash-Next-FP4-Local) at some latency at higher batch sizes."""
 
+    flashinfer_moe_ep_combine_dtype: FlashInferMoeEpCombineDtype = "bf16"
+    """Return wire codec for FlashInfer SM120 Cake MegaMoE (`"bf16"` lossless
+    default, or `"int8"` per-64-element block quantization for lower combine
+    bandwidth)."""
+
+    flashinfer_moe_ep_row_schedule: FlashInferMoeEpRowSchedule = "auto"
+    """Expert tile row schedule for FlashInfer SM120 Cake MegaMoE (`"auto"`
+    per-GPU tile-count model, `"m64"`, or `"m128"`)."""
+
     @field_validator("moe_backend", mode="before")
     @classmethod
     def _normalize_moe_backend(cls, value: Any) -> Any:
@@ -542,6 +565,17 @@ class KernelConfig:
     @field_validator("rdna_hybrid_w4a16_prefill_dequant", mode="before")
     @classmethod
     def _normalize_rdna_hybrid_w4a16_prefill_dequant(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.lower().replace("-", "_")
+        return value
+
+    @field_validator(
+        "flashinfer_moe_ep_combine_dtype",
+        "flashinfer_moe_ep_row_schedule",
+        mode="before",
+    )
+    @classmethod
+    def _normalize_flashinfer_moe_ep_options(cls, value: Any) -> Any:
         if isinstance(value, str):
             return value.lower().replace("-", "_")
         return value

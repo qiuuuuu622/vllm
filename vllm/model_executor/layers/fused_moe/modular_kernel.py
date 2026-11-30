@@ -622,6 +622,12 @@ class FusedMoEExperts(ABC):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:  # noqa: B027
         pass
 
+    @staticmethod
+    def uses_passthrough_all2all() -> bool:
+        """Whether these experts dispatch and combine internally under
+        `all2all_backend='passthrough'`."""
+        return False
+
     # Tensors this object allocates that its kernels read.
     kept_constants: tuple[str, ...] = ()
 
@@ -1343,7 +1349,7 @@ class FusedMoEKernelModularImpl:
         # Idle collective ranks still need the workspace manager initialized.
         max_shape_size = max(1, prod(workspace13_shape), prod(fused_out_shape))
 
-        if current_platform.is_cpu():
+        if current_platform.is_cpu() or device.type == "cpu":
             # Every CPU FusedMoEExpertsModular kernel reports zero-sized
             # workspace13/workspace2 (it manages its own scratch space
             # internally) and just needs the output buffer, so skip the
@@ -1502,7 +1508,10 @@ class FusedMoEKernelModularImpl:
 
         # After dispatch, an EP rank may have no work. With passthrough,
         # dispatch happens inside the experts, so idle ranks must participate.
-        if M_full == 0 and not self.moe_parallel_config.use_passthrough_all2all:
+        if M_full == 0 and not (
+            self.moe_parallel_config.use_passthrough_all2all
+            and self.fused_experts.uses_passthrough_all2all()
+        ):
             out_dim = self.fused_experts.output_hidden_dim(a1q.size(-1))
             return a1q.new_empty((*a1q.shape[:-1], out_dim), dtype=in_dtype)
 

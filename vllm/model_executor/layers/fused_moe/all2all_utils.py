@@ -185,8 +185,9 @@ def maybe_make_prepare_finalize(
     use_monolithic: bool = False,
     all2all_manager: Any | None = None,
     input_dtype: torch.dtype | None = None,
+    use_passthrough: bool = True,
 ) -> FusedMoEPrepareAndFinalize | None:
-    if moe.moe_parallel_config.use_passthrough_all2all:
+    if moe.moe_parallel_config.use_passthrough_all2all and use_passthrough:
         # The experts dispatch and combine themselves, in every EP topology.
         return PassThroughPrepareAndFinalize()
 
@@ -557,7 +558,9 @@ def maybe_make_prepare_finalize(
                 num_dispatchers=all2all_manager.world_size,
             )
 
-    elif moe.use_ag_rs_all2all_kernels and allow_new_interface:
+    elif (
+        moe.use_ag_rs_all2all_kernels or moe.use_passthrough_all2all
+    ) and allow_new_interface:
         prepare_finalize = make_moe_prepare_and_finalize_naive_dp_ep(
             use_monolithic=use_monolithic,
             is_sequence_parallel=moe.moe_parallel_config.is_sequence_parallel,

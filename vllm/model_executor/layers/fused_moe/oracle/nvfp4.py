@@ -58,6 +58,7 @@ class NvFp4MoeBackend(Enum):
     HUMMING = "HUMMING"
     EMULATION = "EMULATION"
     FLASHINFER_MOE_EP_CUTEDSL = "FLASHINFER_MOE_EP_CUTEDSL"
+    FLASHINFER_MOE_EP_CAKE = "FLASHINFER_MOE_EP_CAKE"
     # No compute backend: requantization sources only dequantize weights.
     NONE = "NONE"
 
@@ -78,6 +79,14 @@ FLASHINFER_NVFP4_MOE_BACKENDS = [
     NvFp4MoeBackend.FLASHINFER_CUTEDSL_BATCHED,
     NvFp4MoeBackend.FLASHINFER_B12X,
 ]
+
+
+FLASHINFER_MOE_EP_NVFP4_BACKENDS = frozenset(
+    {
+        NvFp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL,
+        NvFp4MoeBackend.FLASHINFER_MOE_EP_CAKE,
+    }
+)
 
 
 def is_global_sf_supported_for_nvfp4_backend(backend: NvFp4MoeBackend) -> bool:
@@ -167,7 +176,10 @@ def backend_to_kernel_cls(
         )
 
         return [Nvfp4QuantizationEmulationTritonExperts]
-    elif backend == NvFp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL:
+    elif backend in (
+        NvFp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL,
+        NvFp4MoeBackend.FLASHINFER_MOE_EP_CAKE,
+    ):
         from vllm.model_executor.layers.fused_moe.experts.flashinfer_moe_ep import (  # noqa: E501
             FlashInferMoeEpExperts,
         )
@@ -186,6 +198,8 @@ def map_nvfp4_backend(runner_backend: MoEBackend) -> NvFp4MoeBackend:
         "flashinfer_cutlass": NvFp4MoeBackend.FLASHINFER_CUTLASS,
         "flashinfer_cutedsl": NvFp4MoeBackend.FLASHINFER_CUTEDSL,
         "flashinfer_moe_ep_cutedsl": NvFp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL,
+        "flashinfer_moe_ep_cake": NvFp4MoeBackend.FLASHINFER_MOE_EP_CAKE,
+        "flashinfer_moe_ep_cake_nvfp4": NvFp4MoeBackend.FLASHINFER_MOE_EP_CAKE,
         "flashinfer_b12x": NvFp4MoeBackend.FLASHINFER_B12X,
         "marlin": NvFp4MoeBackend.MARLIN,
         "humming": NvFp4MoeBackend.HUMMING,
@@ -277,6 +291,7 @@ def select_nvfp4_moe_backend(
         NvFp4MoeBackend.FLASHINFER_CUTLASS,
         NvFp4MoeBackend.FLASHINFER_CUTEDSL,
         NvFp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL,
+        NvFp4MoeBackend.FLASHINFER_MOE_EP_CAKE,
         NvFp4MoeBackend.VLLM_CUTLASS,
         NvFp4MoeBackend.MARLIN,
         NvFp4MoeBackend.EMULATION,
@@ -297,6 +312,23 @@ def select_nvfp4_moe_backend(
     oracle = NvFp4MoEKernelOracle(config, weight_key, activation_key)
 
     # Handle explicit moe_backend from user.
+    # FlashInfer MoE-EP NVFP4 megakernels only handle W4A4 layers with
+    # checkpoint activation scales. Layers using W4A16 weight-only (e.g.
+    # GLM-5.3-Flash MTP layer 45 under nvfp4_weight_only) or per-token NVFP4
+    # activations fall through to auto-selection (Humming/Marlin W4A16 on
+    # SM120, TRTLLM/CuteDSL on SM100) and run with NaiveDPEP or NoDPEP
+    # prepare/finalize under all2all_backend='passthrough'.
+    if requested_backend in FLASHINFER_MOE_EP_NVFP4_BACKENDS and activation_key in (
+        None,
+        kNvfp4DynamicToken,
+    ):
+        logger.info_once(
+            "NVFP4 MoE layer uses %s activations, which %s does not "
+            "support; falling back to auto NVFP4 MoE backend selection.",
+            "A16 (weight-only)" if activation_key is None else activation_key,
+            runner_backend,
+        )
+        requested_backend = None
     if requested_backend is not None:
         # For batched activation format, use batched variant if available.
         if (
@@ -554,7 +586,10 @@ def convert_to_nvfp4_moe_kernel_format(
         # for other experts - other selection strategies may be used.
         a13_scale = 1.0 / a13_scale.max().to(torch.float32)
         a2_scale = 1.0 / a2_scale.max().to(torch.float32)
-    elif nvfp4_backend == NvFp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL:
+    elif nvfp4_backend in (
+        NvFp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL,
+        NvFp4MoeBackend.FLASHINFER_MOE_EP_CAKE,
+    ):
         # The megakernel transforms the checkpoint tensors itself at init.
         pass
     else:

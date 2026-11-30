@@ -11,7 +11,7 @@ import torch
 import torch.distributed as dist
 
 import vllm.envs as envs
-from vllm.config import get_current_vllm_config
+from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.distributed import get_dp_group, get_ep_group, get_pcp_group
 from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
 from vllm.distributed.utils import StatelessProcessGroup
@@ -42,20 +42,6 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
-class PassThroughAll2AllManager(All2AllManagerBase):
-    """Placeholder for `all2all_backend="passthrough"`.
-
-    The MoE backend dispatches and combines itself, so there is no all2all to
-    manage.
-    """
-
-    def get_handle(self, kwargs):
-        raise RuntimeError(
-            "passthrough has no all2all handle: dispatch and combine run "
-            "inside the MoE backend."
-        )
-
-
 class AgRsAll2AllManager(All2AllManagerBase):
     """An implementation of all2all communication based on
     all-gather (dispatch) and reduce-scatter (combine).
@@ -63,7 +49,12 @@ class AgRsAll2AllManager(All2AllManagerBase):
 
     def __init__(self, cpu_group, tcp_store_group=None):
         super().__init__(cpu_group, tcp_store_group)
-        self.use_ep = get_current_vllm_config().parallel_config.enable_expert_parallel
+        vllm_config = get_current_vllm_config_or_none()
+        self.use_ep = (
+            vllm_config.parallel_config.enable_expert_parallel
+            if vllm_config is not None
+            else True
+        )
 
     def _get_comm_group(self, is_sequence_parallel: bool) -> Any:
         if is_sequence_parallel:
@@ -206,6 +197,22 @@ class AgRsAll2AllManager(All2AllManagerBase):
 
     def destroy(self):
         pass
+
+
+class PassThroughAll2AllManager(AgRsAll2AllManager):
+    """All2All manager for `all2all_backend="passthrough"`.
+
+    Passthrough MoE backends dispatch and combine internally. Layers that fall
+    back to non-passthrough experts (such as unquantized MTP layers in a
+    quantized model) inherit AllGather/ReduceScatter collectives with zero
+    upfront buffer allocation.
+    """
+
+    def get_handle(self, kwargs):
+        raise RuntimeError(
+            "passthrough has no all2all handle: dispatch and combine run "
+            "inside the MoE backend."
+        )
 
 
 class DeepEPAll2AllManagerBase(All2AllManagerBase):

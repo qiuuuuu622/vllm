@@ -381,6 +381,7 @@ def make_moe_kernel(
         routing_tables=routing_tables,
         allow_new_interface=True,
         use_monolithic=experts_cls.is_monolithic(),
+        use_passthrough=experts_cls.uses_passthrough_all2all(),
         **(prepare_finalize_kwargs or {}),
     )
     assert prepare_finalize is not None
