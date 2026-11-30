@@ -1927,6 +1927,16 @@ class SparseAttnIndexer(CustomOp):
             )
             if workspace is not None:
                 self.dcp_direct_topk_max_rows = max_rows
+        if self.dcp_world_size > 1 and self.dcp_direct_topk_max_rows == 0:
+            # Declare the DCP merge all-gather row widths: packed (score, id)
+            # fp32 candidates for decode and sharded-prefill bf16/int32 shards.
+            self.dcp_all_gather_widths: tuple[tuple[int, torch.dtype], ...] = (
+                (topk_tokens * 2, torch.float32),
+            )
+            self.dcp_prefill_all_gather_widths: tuple[tuple[int, torch.dtype], ...] = (
+                (topk_tokens, torch.bfloat16),
+                (topk_tokens, torch.int32),
+            )
         if current_platform.is_cuda() and not has_deep_gemm():
             raise RuntimeError(
                 "Sparse Attention Indexer CUDA op requires DeepGEMM support in "
