@@ -50,7 +50,7 @@ from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
 # Snapshot identity is versioned independently from the manifest format.
-_FINGERPRINT_VERSION = 5
+_FINGERPRINT_VERSION = 6
 # Configs whose compile factors can change the processed weights a snapshot holds
 # (sharding, quantization, kernel layouts, drafter). Scheduling, caching, KV
 # transfer, compilation and observability settings leave the weights alone, so
@@ -77,6 +77,11 @@ _SNAPSHOT_LOAD_FORMATS = {
 
 
 def _checkpoint(src: str) -> list[tuple]:
+    """Identify the checkpoint by file name, size and modification time.
+
+    The change time is left out: copies that keep modification times (tar,
+    rsync -a) share the identity, so their hosts can share snapshots.
+    """
     directory = Path(src)
     files = sorted(directory.glob("*.safetensors"))
     if not files:
@@ -89,7 +94,7 @@ def _checkpoint(src: str) -> list[tuple]:
     result = []
     for path in files:
         stat = path.stat()
-        result.append((path.name, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
+        result.append((path.name, stat.st_size, stat.st_mtime_ns))
     return result
 
 
