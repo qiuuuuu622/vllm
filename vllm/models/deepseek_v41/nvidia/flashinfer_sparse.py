@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING, ClassVar, cast
 
 import torch
 
-from vllm import envs
 from vllm.config import VllmConfig
 from vllm.config.cache import CacheDType
 from vllm.forward_context import get_forward_context
@@ -53,8 +52,6 @@ if TYPE_CHECKING:
 def _mixed_cache_error() -> str | None:
     from vllm.utils.flashinfer import has_flashinfer_dsv41_inline_fp4_ca
 
-    if not envs.VLLM_DSV41_MXFP8_KV:
-        return "SM120 nvfp4_ds_mla requires VLLM_DSV41_MXFP8_KV=1 for the SWA cache"
     if not has_flashinfer_dsv41_inline_fp4_ca():
         return "SM120 nvfp4_ds_mla requires FlashInfer's fp8_dsv41_inline_fp4_ca format"
     return None

@@ -1859,8 +1859,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         int(os.getenv("VLLM_DSV41_TOKEN_PARALLEL", "0"))
     ),
     # SM120: store DeepSeek-V4.1 KV as the V4.1 MXFP8 records (528 B a token)
-    # instead of the V4 ones (584 B). Prefill and decode engines that share KV
-    # must agree.
+    # instead of the V4 ones (584 B); `--kv-cache-dtype nvfp4_ds_mla` always
+    # does. Prefill and decode engines that share KV must agree.
     "VLLM_DSV41_MXFP8_KV": lambda: bool(int(os.getenv("VLLM_DSV41_MXFP8_KV", "0"))),
     # Opt-in token chunk size for L2-resident TileLang + DeepGEMM mHC prefill
     # passes (`mhc_pre_tilelang` and `_mhc_fused_post_pre_tilelang_impl`).

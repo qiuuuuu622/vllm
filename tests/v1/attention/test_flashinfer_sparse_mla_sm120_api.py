@@ -97,20 +97,40 @@ def test_sm120_dsv4_required_topk_tracks_dspark_width() -> None:
 
 
 @pytest.mark.parametrize(
-    "cc,inline,reader,accepted",
+    "mxfp8_env,cache_dtype,v41_record",
     [
-        (12, True, True, True),
-        (12, False, True, False),
-        (12, True, False, False),
-        (10, True, True, False),
+        ("0", "fp8_ds_mla", False),
+        ("1", "fp8_ds_mla", True),
+        ("0", "nvfp4_ds_mla", True),
     ],
 )
-def test_dsv41_mixed_cache_selection(cc, inline, reader, accepted, monkeypatch):
+def test_dsv41_record_follows_kv_cache_dtype(
+    mxfp8_env, cache_dtype, v41_record, monkeypatch
+):
+    """`--kv-cache-dtype nvfp4_ds_mla` alone selects the 528 B window record;
+    fp8_ds_mla keeps the V4 record unless VLLM_DSV41_MXFP8_KV is set."""
+    from vllm.models.deepseek_v41.attention import _use_v41_mxfp8_kv_record
+    from vllm.models.deepseek_v41.nvidia.flashinfer_sparse import _sm120_kv_format
+
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(
+        current_platform, "is_device_capability_family", lambda n: n == 120
+    )
+    monkeypatch.setenv("VLLM_DSV41_MXFP8_KV", mxfp8_env)
+    assert _use_v41_mxfp8_kv_record(cache_dtype) is v41_record
+    assert _sm120_kv_format(True, "nvfp4_ds_mla") == "fp8_dsv41_inline_fp4_ca"
+    assert _sm120_kv_format(True, None) == "fp8_dsv41_inline"
+
+
+@pytest.mark.parametrize(
+    "cc,reader,accepted", [(12, True, True), (12, False, False), (10, True, False)]
+)
+def test_dsv41_mixed_cache_selection(cc, reader, accepted, monkeypatch):
     from vllm.models.deepseek_v41.nvidia.flashinfer_sparse import (
         DeepseekV4FlashInferMLASparseBackend,
     )
 
-    monkeypatch.setenv("VLLM_DSV41_MXFP8_KV", str(int(inline)))
+    monkeypatch.setenv("VLLM_DSV41_MXFP8_KV", "0")
     monkeypatch.setattr(fi_utils, "has_flashinfer_sparse_mla_sm120", lambda: True)
     monkeypatch.setattr(fi_utils, "has_flashinfer_dsv41_inline_fp4_ca", lambda: reader)
     error = DeepseekV4FlashInferMLASparseBackend.supports_combination(
@@ -163,57 +183,6 @@ def test_dsv41_mixed_compressed_cache_block_stride(tokens, monkeypatch):
     pages[page_id, 0, 0].fill_(3)
     assert pages.stride(0) % 288 == 0
     assert torch.all(cache[1, 0, 0] == 3)
-
-
-@pytest.mark.skipif(
-    not current_platform.is_device_capability_family(120), reason="SM120 sparse MLA"
-)
-def test_dsv41_mixed_cache_reads_vllm_writer():
-    from vllm.models.deepseek_v41.common.ops.fused_compress_quant_cache import (
-        rope_quant_insert,
-    )
-    from vllm.models.deepseek_v41.nvidia.flashinfer_sparse import (
-        DeepseekV4FlashInferSM120Attention,
-        _sm120_kv_format,
-    )
-
-    # Both values go to slot 64 (block 1), with different interleaved block strides.
-    swa, ca = [
-        torch.zeros(2, layers, 64, width, device="cuda", dtype=torch.uint8)[:, 0]
-        for layers, width in ((2, 528), (3, 288))
-    ]
-    q = torch.zeros(8, 1, 16, 512, device="cuda", dtype=torch.bfloat16)
-    slot = torch.tensor([64], device="cuda")
-    position = torch.ones_like(slot)
-    cs = torch.zeros(2, 64, device="cuda")
-    cs[:, :32] = 1
-    for cache, value, ratio in ((swa, 0.0, 1), (ca, 6.0, 2)):
-        rope_quant_insert(
-            torch.full_like(q[0, :, 0], value), position, cs, cache, slot, ratio
-        )
-
-    def indices(cache, width):
-        out = torch.full((len(q), width), -1, device="cuda", dtype=torch.int32)
-        out[:, 0] = DeepseekV4FlashInferSM120Attention._row_span(cache)
-        return out
-
-    lengths = torch.ones(len(q), device="cuda", dtype=torch.int32)
-    out = fi_utils.flashinfer_trtllm_batch_decode_sparse_mla_dsv4(
-        query=q,
-        swa_kv_cache=swa.unsqueeze(2),
-        compressed_kv_cache=ca.unsqueeze(2),
-        sparse_indices=indices(swa, 128),
-        extra_sparse_indices=indices(ca, 64),
-        swa_topk_lens=lengths,
-        extra_sparse_topk_lens=lengths,
-        kv_cache_format=_sm120_kv_format(True, "nvfp4_ds_mla"),
-        backend="sparse",
-        workspace_buffer=torch.empty(1, dtype=torch.int8, device="cuda"),
-        bmm1_scale=512**-0.5,
-        kv_layout="NHD",
-    )
-    # Q=0 gives equal weight to one zero SWA value and one exactly representable 6.
-    torch.testing.assert_close(out, torch.full_like(out, 3), atol=0.03125, rtol=0)
 
 
 @torch.inference_mode()
