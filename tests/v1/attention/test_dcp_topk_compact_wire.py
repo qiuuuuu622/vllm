@@ -316,9 +316,10 @@ def test_compact_wire_bit_roundtrip_and_global_id_reconstruction(
 def test_merge_dcp_topk_global_prefill_wire_num_positions(
     monkeypatch, wire_num_positions: int, expected_u16_wire: bool
 ):
-    """Prefill passing `wire_num_positions=chunk.max_seqlen_k` enables u16
-    winning-ID wire whenever chunk max_seqlen_k <= 65535 while keeping selector
-    `id_bits` static at `max_model_len` (no runtime CuTeDSL recompiles)."""
+    """Prefill passing `wire_num_positions=chunk.max_global_seqlen_k` enables
+    u16 winning-ID wire whenever chunk max_global_seqlen_k <= 65535 while
+    keeping selector `id_bits` static at `max_model_len` (no runtime CuTeDSL
+    recompiles)."""
     import sys
 
     monkeypatch.delenv("VLLM_DCP_TOPK_COMPACT_WIRE", raising=False)
