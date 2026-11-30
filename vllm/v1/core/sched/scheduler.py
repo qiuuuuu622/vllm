@@ -66,6 +66,11 @@ from vllm.v1.core.sched.residual_sjf import (
     get_prefill_token_limits,
     residual_sjf_key,
 )
+from vllm.v1.core.sched.slack_srpt import (
+    PrefillRateEstimator,
+    get_slack_srpt_prefill_limits,
+    rank_requests_moore_hodgson,
+)
 from vllm.v1.core.sched.utils import check_stop, fair_shares, remove_all
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.engine import (
@@ -115,6 +120,7 @@ class _PoolBlocks(NamedTuple):
 
 class Scheduler(SchedulerInterface):
     _encoder_cache_epoch: int = 0
+    _pending_prefill_steps: deque[tuple[float, int]] | None = None
 
     def __init__(
         self,
@@ -267,6 +273,13 @@ class Scheduler(SchedulerInterface):
         if collect_stats and self.observability_config.enable_logging_iteration_details:
             self.queued_workload_tally = QueuedWorkloadTally()
         tally = self.queued_workload_tally
+        # Online prefill rate estimator and per-step joint rank hint for slack_srpt.
+        self._prefill_rate_estimator = PrefillRateEstimator()
+        self._slack_srpt_step_ranks: dict[str, int] = {}
+        self._pending_prefill_steps = (
+            deque() if self.policy == SchedulingPolicy.SLACK_SRPT else None
+        )
+        self._last_prefill_done_mono: float | None = None
         # Priority queues for requests.
         self.waiting = self._create_waiting_request_queue(tally)
         # Waiting requests that hold KV blocks are always drained before
@@ -276,7 +289,7 @@ class Scheduler(SchedulerInterface):
         # With either async-load limit, keep requests that may load KV async
         # separate so throttling their loads doesn't block local requests.
         self.async_kv_waiting = self._create_waiting_request_queue(tally)
-        self._residual_sjf_retry_running = False
+        self._prefill_plan_retry_running = False
         # Waiting requests that are deferred, i.e. were skipped by the scheduling
         # scan or enqueued in a blocked status.
         self.deferred_waiting: set[Request] = set()
@@ -936,8 +949,11 @@ class Scheduler(SchedulerInterface):
 
         prefill_limits: dict[str, int] = {}
         reserved_waiting = False
+        use_slack_srpt = self.policy == SchedulingPolicy.SLACK_SRPT
+        if use_slack_srpt:
+            self._slack_srpt_step_ranks.clear()
         plan_prefills = (
-            self.scheduler_config.residual_sjf_preempt_prefills
+            (self.scheduler_config.residual_sjf_preempt_prefills or use_slack_srpt)
             and not defer_prefills
             and token_budget > 0
         )
@@ -957,14 +973,11 @@ class Scheduler(SchedulerInterface):
                 plan_prefills = False
                 candidates = (
                     ()
-                    if preempted_reqs or self._residual_sjf_retry_running
-                    else self._residual_sjf_waiting_candidates()
+                    if preempted_reqs or self._prefill_plan_retry_running
+                    else self._waiting_prefill_candidates()
                 )
-                prefill_limits, reserved_waiting = get_prefill_token_limits(
-                    self.running,
+                prefill_limits, reserved_waiting = self._plan_prefill_limits(
                     candidates,
-                    self._get_residual_sjf_tokens,
-                    self.scheduler_config.residual_sjf_max_wait_ms,
                     token_budget,
                     input_budget,
                     long_prefill_token_threshold,
@@ -972,7 +985,6 @@ class Scheduler(SchedulerInterface):
                     - len(self.running)
                     - self.num_waiting_for_streaming_input,
                     draft_slots,
-                    self.scheduler_config.residual_sjf_aged_budget_fraction,
                 )
 
             if self._needs_no_more_steps(request):
@@ -1239,16 +1251,13 @@ class Scheduler(SchedulerInterface):
                 plan_prefills
                 and token_budget > 0
                 and input_budget > draft_slots
-                and not self._residual_sjf_retry_running
+                and not self._prefill_plan_retry_running
             ):
                 plan_prefills = False
-                candidates = self._residual_sjf_waiting_candidates()
+                candidates = self._waiting_prefill_candidates()
                 if candidates:
-                    prefill_limits, reserved_waiting = get_prefill_token_limits(
-                        self.running,
+                    prefill_limits, reserved_waiting = self._plan_prefill_limits(
                         candidates,
-                        self._get_residual_sjf_tokens,
-                        self.scheduler_config.residual_sjf_max_wait_ms,
                         token_budget,
                         input_budget,
                         long_prefill_token_threshold,
@@ -1256,13 +1265,13 @@ class Scheduler(SchedulerInterface):
                         - len(self.running)
                         - self.num_waiting_for_streaming_input,
                         draft_slots,
-                        self.scheduler_config.residual_sjf_aged_budget_fraction,
                     )
 
             if (
                 self.cache_aware_window
                 and not defer_prefills
-                and self.policy != SchedulingPolicy.RESIDUAL_SJF
+                and self.policy
+                not in (SchedulingPolicy.RESIDUAL_SJF, SchedulingPolicy.SLACK_SRPT)
             ):
                 self._reorder_waiting_by_cached_prefix()
 
@@ -1603,7 +1612,7 @@ class Scheduler(SchedulerInterface):
                     cap = prefill_caps.get(
                         request.request_id, long_prefill_token_threshold
                     )
-                    if request.request_id in prefill_limits:
+                    if request.request_id in prefill_limits and not pad_spec_decode:
                         limit = prefill_limits[request.request_id]
                         cap = limit if cap <= 0 else min(cap, limit)
                     if 0 < cap < num_new_tokens:
@@ -1911,7 +1920,9 @@ class Scheduler(SchedulerInterface):
 
         # Retry resident work on the next step if reserved waiting requests
         # could not be admitted (e.g. under KV pressure).
-        self._residual_sjf_retry_running = reserved_waiting and not scheduled_new_reqs
+        self._prefill_plan_retry_running = reserved_waiting and not scheduled_new_reqs
+        if use_slack_srpt:
+            self._slack_srpt_step_ranks.clear()
 
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
@@ -2073,6 +2084,14 @@ class Scheduler(SchedulerInterface):
         # write KV and have their output processed later in update_from_output).
         if self.defer_block_free and total_num_scheduled_tokens > 0:
             self.sched_step_seq += 1
+
+        if use_slack_srpt and total_num_scheduled_tokens > 0:
+            self._record_scheduled_prefill_step(
+                scheduled_timestamp,
+                scheduled_new_reqs,
+                scheduled_running_reqs,
+                num_scheduled_tokens,
+            )
 
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
@@ -2650,6 +2669,25 @@ class Scheduler(SchedulerInterface):
             self._drain_deferred_frees()
             self._drain_deferred_loads()
 
+        if (
+            self._pending_prefill_steps
+            and scheduler_output.total_num_scheduled_tokens > 0
+        ):
+            start_mono, prefill_toks = self._pending_prefill_steps.popleft()
+            now_mono = time.monotonic()
+            effective_start = (
+                start_mono
+                if self._last_prefill_done_mono is None
+                else max(start_mono, self._last_prefill_done_mono)
+            )
+            self._last_prefill_done_mono = now_mono
+            if prefill_toks > 0:
+                self._prefill_rate_estimator.record_step(
+                    prefill_toks,
+                    now_mono - effective_start,
+                    token_budget=self.max_num_scheduled_tokens,
+                )
+
         perf_stats: PerfStats | None = None
         if self.perf_metrics and self.perf_metrics.is_enabled():
             perf_stats = self.perf_metrics.get_step_perf_stats_per_gpu(scheduler_output)
@@ -3150,6 +3188,9 @@ class Scheduler(SchedulerInterface):
             tally,
             residual_cost_fn=self._get_residual_sjf_tokens,
             residual_sjf_max_wait_ms=self.scheduler_config.residual_sjf_max_wait_ms,
+            ttft_slo_s=self.scheduler_config.ttft_slo_s,
+            rate_estimator=self._prefill_rate_estimator,
+            step_ranks=self._slack_srpt_step_ranks,
         )
 
     def _get_residual_sjf_tokens(self, request: Request) -> int:
@@ -3171,18 +3212,76 @@ class Scheduler(SchedulerInterface):
             self.scheduler_config.residual_sjf_max_wait_ms / 1000,
         )
 
-    def _residual_sjf_waiting_candidates(self) -> Iterable[Request]:
+    def _plan_prefill_limits(
+        self,
+        candidates: Iterable[Request],
+        token_budget: int,
+        input_budget: int,
+        chunk_limit: int,
+        free_slots: int,
+        draft_slots: int,
+    ) -> tuple[dict[str, int], bool]:
+        if self.policy == SchedulingPolicy.SLACK_SRPT:
+            limits, reserved_waiting, step_ranks = get_slack_srpt_prefill_limits(
+                self.running,
+                candidates,
+                self._get_residual_sjf_tokens,
+                self.scheduler_config.ttft_slo_s,
+                self._prefill_rate_estimator,
+                token_budget,
+                input_budget,
+                chunk_limit,
+                free_slots,
+                draft_slots,
+            )
+            self._slack_srpt_step_ranks.clear()
+            self._slack_srpt_step_ranks.update(step_ranks)
+            return limits, reserved_waiting
+        return get_prefill_token_limits(
+            self.running,
+            candidates,
+            self._get_residual_sjf_tokens,
+            self.scheduler_config.residual_sjf_max_wait_ms,
+            token_budget,
+            input_budget,
+            chunk_limit,
+            free_slots,
+            draft_slots,
+            self.scheduler_config.residual_sjf_aged_budget_fraction,
+        )
+
+    def _record_scheduled_prefill_step(
+        self,
+        start_mono: float,
+        scheduled_new_reqs: list[Request],
+        scheduled_running_reqs: list[Request],
+        num_scheduled_tokens: dict[str, int],
+    ) -> None:
+        prefill_tokens = sum(
+            num_scheduled_tokens[req.request_id] for req in scheduled_new_reqs
+        ) + sum(
+            num_scheduled_tokens[req.request_id]
+            for req in scheduled_running_reqs
+            if req.is_prefill_chunk
+        )
+        assert self._pending_prefill_steps is not None
+        self._pending_prefill_steps.append((start_mono, prefill_tokens))
+
+    def _waiting_prefill_candidates(self) -> Iterable[Request]:
         """Reserve in admission order: KV holders first, then the two waiting queues."""
         candidates: Iterable[Request] = self.kv_holding_waiting
         if self._pause_state == PauseState.UNPAUSED:
             waiting: Iterable[Request] = self.waiting
             if self.async_kv_waiting and self._admits_inflight_kv_load():
-                now = time.time()
-                waiting = heapq.merge(
-                    self.waiting,
-                    self.async_kv_waiting,
-                    key=lambda r: self._residual_sjf_key(r, now),
-                )
+                if self.policy == SchedulingPolicy.SLACK_SRPT:
+                    waiting = itertools.chain(self.waiting, self.async_kv_waiting)
+                else:
+                    now = time.time()
+                    waiting = heapq.merge(
+                        self.waiting,
+                        self.async_kv_waiting,
+                        key=lambda r: self._residual_sjf_key(r, now),
+                    )
             candidates = itertools.chain(candidates, waiting)
         for request in candidates:
             if not self._blocked_on_input(request) and not (
@@ -3268,6 +3367,23 @@ class Scheduler(SchedulerInterface):
             async_key = self._residual_sjf_key(async_head, now)
             wait_key = self._residual_sjf_key(head, now)
             return async_kv if async_key < wait_key else self.waiting
+        if self.policy == SchedulingPolicy.SLACK_SRPT:
+            if self._slack_srpt_step_ranks:
+                fallback = len(self._slack_srpt_step_ranks)
+                async_rank = self._slack_srpt_step_ranks.get(
+                    async_head.request_id, fallback
+                )
+                wait_rank = self._slack_srpt_step_ranks.get(head.request_id, fallback)
+                if async_rank != wait_rank:
+                    return async_kv if async_rank < wait_rank else self.waiting
+            ranked = rank_requests_moore_hodgson(
+                (async_head, head),
+                self._get_residual_sjf_tokens,
+                time.time(),
+                self.scheduler_config.ttft_slo_s,
+                self._prefill_rate_estimator.total_rate,
+            )
+            return async_kv if ranked[0][0] is async_head else self.waiting
         return async_kv if async_head.arrival_time < head.arrival_time else self.waiting
 
     def _admits_inflight_kv_load(self) -> bool:

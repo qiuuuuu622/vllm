@@ -642,7 +642,7 @@ def test_residual_sjf_failed_reservation_does_not_stall_resident_prefill():
 
     out1 = scheduler.schedule()
     assert out1.num_scheduled_tokens == {"decode": 1}
-    assert scheduler._residual_sjf_retry_running
+    assert scheduler._prefill_plan_retry_running
     _finish_step(scheduler, out1)
 
     # Next step omits waiting reservations so resident long_req progresses.

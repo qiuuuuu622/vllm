@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 RunnerType = Literal["generate", "pooling", "draft"]
-SchedulerPolicy = Literal["fcfs", "priority", "residual_sjf"]
+SchedulerPolicy = Literal["fcfs", "priority", "residual_sjf", "slack_srpt"]
 
 
 @config
@@ -206,7 +206,9 @@ class SchedulerConfig:
     - "priority" means requests are handled based on given priority (lower
       value means earlier handling) and time of arrival deciding any ties.
     - "residual_sjf" ranks decoder-only prefills by remaining uncached tokens,
-      with oldest-waiter priority after the aging threshold."""
+      with oldest-waiter priority after the aging threshold.
+    - "slack_srpt" schedules decoder-only prefills via exact Moore-Hodgson
+      admission and Smith-Laxity urgency toward `ttft_slo_s`."""
 
     residual_sjf_max_wait_ms: int = Field(default=10_000, gt=0)
     """Promote a residual-SJF prefill into the aged progress lane once its
@@ -222,6 +224,9 @@ class SchedulerConfig:
     when `residual_sjf_preempt_prefills` is enabled. The remaining budget serves
     the SJF express lane so aged long prefills progress steadily without
     blocking short cached turns; unused budget flows between lanes."""
+
+    ttft_slo_s: float = Field(default=30.0, gt=0.0)
+    """Target TTFT P99 SLO in seconds for `slack_srpt` prefill scheduling."""
 
     disable_chunked_mm_input: bool = False
     """If set to true and chunked prefill is enabled, we do not want to
@@ -379,6 +384,7 @@ class SchedulerConfig:
             "residual_sjf_max_wait_ms",
             "residual_sjf_preempt_prefills",
             "residual_sjf_aged_budget_fraction",
+            "ttft_slo_s",
             "disable_chunked_mm_input",
             "scheduler_cls",
             "disable_hybrid_kv_cache_manager",
@@ -397,11 +403,14 @@ class SchedulerConfig:
         return None if value is None else handler(value)
 
     def __post_init__(self, max_model_len: int, is_encoder_decoder: bool) -> None:
-        if self.policy == "residual_sjf" and is_encoder_decoder:
-            raise ValueError("residual_sjf supports decoder-only models only.")
-        if self.policy == "residual_sjf" and self.runner_type != "generate":
+        if self.policy in ("residual_sjf", "slack_srpt") and is_encoder_decoder:
+            raise ValueError(f"{self.policy} supports decoder-only models only.")
+        if (
+            self.policy in ("residual_sjf", "slack_srpt")
+            and self.runner_type != "generate"
+        ):
             raise ValueError(
-                "residual_sjf requires the generate runner; "
+                f"{self.policy} requires the generate runner; "
                 f"runner_type={self.runner_type} is not supported."
             )
         if self.residual_sjf_preempt_prefills and self.policy != "residual_sjf":
@@ -425,6 +434,8 @@ class SchedulerConfig:
 
         if self.residual_sjf_preempt_prefills and not self.enable_chunked_prefill:
             raise ValueError("residual_sjf_preempt_prefills requires chunked prefill.")
+        if self.policy == "slack_srpt" and not self.enable_chunked_prefill:
+            raise ValueError("slack_srpt requires chunked prefill.")
 
         if self.enable_chunked_prefill:
             logger.info_once(

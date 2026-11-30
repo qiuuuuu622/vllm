@@ -98,6 +98,7 @@ def create_scheduler(
     residual_sjf_max_wait_ms: int = 10_000,
     residual_sjf_preempt_prefills: bool = False,
     residual_sjf_aged_budget_fraction: float = 0.25,
+    ttft_slo_s: float = 30.0,
     scheduler_reserve_full_isl: bool = True,
     diffusion_canvas_length: int | None = None,
     scheduler_cls: type[Scheduler] | None = None,
@@ -162,6 +163,7 @@ def create_scheduler(
         residual_sjf_max_wait_ms=residual_sjf_max_wait_ms,
         residual_sjf_preempt_prefills=residual_sjf_preempt_prefills,
         residual_sjf_aged_budget_fraction=residual_sjf_aged_budget_fraction,
+        ttft_slo_s=ttft_slo_s,
         scheduler_reserve_full_isl=scheduler_reserve_full_isl,
     )
     # Cache config, optionally force APC
