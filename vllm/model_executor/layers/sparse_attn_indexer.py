@@ -289,6 +289,57 @@ def _maybe_init_dcp_pairwise_exchanges(
         get_pcie_dma_pairwise_exchange(dcp_group, device, channel_id=ch)
 
 
+def _maybe_init_dcp_pcie_sharded_workspace(
+    vllm_config,
+    device: torch.device,
+    dcp_world_size: int,
+    topk_tokens: int,
+    compact: bool,
+) -> None:
+    """Pre-initialize PCIe IPC sharded DCP top-k workspace before KV profiling."""
+    if (
+        vllm_config is None
+        or dcp_world_size < 2
+        or topk_tokens not in (512, 1024, 2048)
+        or not current_platform.is_cuda()
+        or not has_cutedsl()
+        or device.type != "cuda"
+        or getattr(vllm_config, "scheduler_config", None) is None
+    ):
+        return
+    from vllm.model_executor.kernels.attention.dsa.dcp_topk_pcie_sharded import (
+        MAX_PCIE_SHARDED_DCP_TOPK_ROWS,
+        get_pcie_sharded_dcp_topk_workspace,
+    )
+    from vllm.v1.attention.ops.dcp import get_dcp_workspace_max_num_tokens
+
+    max_rows = min(
+        get_dcp_workspace_max_num_tokens(vllm_config),
+        MAX_PCIE_SHARDED_DCP_TOPK_ROWS,
+    )
+    if max_rows <= 0:
+        return
+    num_channels = 2 if vllm_config.parallel_config.use_ubatching else 1
+    dcp_group = get_dcp_group()
+    for ch in range(num_channels):
+        get_pcie_sharded_dcp_topk_workspace(
+            dcp_group, device, max_rows, topk_tokens, compact, channel_id=ch
+        )
+
+
+def _lookup_pcie_sharded_dcp_topk_workspace(topk_tokens: int, compact: bool):
+    from vllm.model_executor.kernels.attention.dsa.dcp_topk_pcie_sharded import (
+        lookup_pcie_sharded_dcp_topk_workspace,
+    )
+
+    return lookup_pcie_sharded_dcp_topk_workspace(
+        get_dcp_group(),
+        topk_tokens,
+        compact,
+        channel_id=dbo_current_ubatch_id(),
+    )
+
+
 def _merge_dcp_topk_sharded(
     logits: torch.Tensor,
     topk_indices: torch.Tensor,
@@ -651,6 +702,26 @@ def _merge_dcp_topk_global(
             compact_spec=sharded_compact_spec,
             select_pair_fn=select_pair_fn,
             pairwise_exchange=pairwise_exchange,
+        )
+    elif (
+        pcie_ws := _lookup_pcie_sharded_dcp_topk_workspace(
+            topk_tokens, compact_spec is not None
+        )
+    ) is not None and pcie_ws.should_use(topk_indices.shape[0]):
+        dbo_comm_handoff(
+            pcie_ws.merge,
+            logits,
+            topk_indices,
+            cp_interleave,
+            row_starts,
+            score_bits,
+            id_bits,
+            wire_score_bits=(
+                compact_spec.wire_score_bits if compact_spec is not None else 0
+            ),
+            local_id_bits=(
+                compact_spec.local_id_bits if compact_spec is not None else 0
+            ),
         )
     elif compact_spec is not None:
         packed = torch.empty(
@@ -2290,10 +2361,12 @@ class SparseAttnIndexer(CustomOp):
             )
             if workspace is not None:
                 self.dcp_direct_topk_max_rows = max_rows
+        compact_spec = None
         if self.dcp_world_size > 1 and self.dcp_direct_topk_max_rows == 0:
             # Declare the DCP merge all-gather row widths: compact 4B
-            # candidates viewed as BF16 when eligible (else 8B fp32 pairs) for
-            # decode, and sharded-prefill bf16/int32 winning-id shards.
+            # candidates viewed as BF16 when eligible (else 8B fp32 pairs) and
+            # int32 winning-id shards for owner-sharded PCIe IPC decode merge,
+            # plus sharded-prefill bf16/int32 winning-id shards.
             compact_spec = (
                 dcp_topk_compact_wire_spec(
                     self.max_model_len,
@@ -2311,6 +2384,7 @@ class SparseAttnIndexer(CustomOp):
             )
             self.dcp_all_gather_widths: tuple[tuple[int, torch.dtype], ...] = (
                 candidate_width,
+                (topk_tokens, torch.int32),
             )
             self.dcp_prefill_all_gather_widths: tuple[tuple[int, torch.dtype], ...] = (
                 (topk_tokens, torch.bfloat16),
@@ -2319,6 +2393,13 @@ class SparseAttnIndexer(CustomOp):
         if not self.use_pcp and self.dcp_direct_topk_max_rows == 0:
             _maybe_init_dcp_pairwise_exchanges(
                 vllm_config, topk_indices_buffer.device, self.dcp_world_size
+            )
+            _maybe_init_dcp_pcie_sharded_workspace(
+                vllm_config,
+                topk_indices_buffer.device,
+                self.dcp_world_size,
+                topk_tokens,
+                compact_spec is not None,
             )
         if current_platform.is_cuda() and not has_deep_gemm():
             raise RuntimeError(
@@ -2346,11 +2427,23 @@ class SparseAttnIndexer(CustomOp):
                     _STABLE_TOPK_FROM_GATHERED_CANDIDATES_KERNEL,
                     _STABLE_TOPK_FROM_PAIR_CANDIDATES_KERNEL,
                 )
+                from vllm.model_executor.kernels.attention.dsa.dcp_topk_pcie_barrier import (  # noqa: E501
+                    _PCIE_PUBLISH_AND_WAIT_KERNEL,
+                )
+                from vllm.model_executor.kernels.attention.dsa.dcp_topk_pcie_kernels import (  # noqa: E501
+                    _PACK_SCATTER_DCP_TOPK_KERNEL,
+                )
+                from vllm.model_executor.kernels.attention.dsa.dcp_topk_pingpong_cutedsl import (  # noqa: E501
+                    _STABLE_TOPK_FROM_PINGPONG_RANK_MAJOR_KERNEL,
+                )
 
                 _PACK_DCP_TOPK_CANDIDATES_KERNEL.register_warmup()
                 _PACK_DCP_TOPK_CANDIDATES_COMPACT_KERNEL.register_warmup()
                 _STABLE_TOPK_FROM_GATHERED_CANDIDATES_KERNEL.register_warmup()
                 _STABLE_TOPK_FROM_PAIR_CANDIDATES_KERNEL.register_warmup()
+                _PACK_SCATTER_DCP_TOPK_KERNEL.register_warmup()
+                _PCIE_PUBLISH_AND_WAIT_KERNEL.register_warmup()
+                _STABLE_TOPK_FROM_PINGPONG_RANK_MAJOR_KERNEL.register_warmup()
 
     def forward_native(
         self,

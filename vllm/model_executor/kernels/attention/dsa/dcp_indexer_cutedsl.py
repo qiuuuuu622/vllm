@@ -834,7 +834,10 @@ def _build_stable_topk_kernel(
     full_world_size: int = 0,
     return_packed: bool = False,
     pairwise: bool = False,
+    pingpong: bool = False,
+    use_pdl: bool = False,
 ) -> Any:
+    assert not (pairwise and pingpong), "pairwise and pingpong are mutually exclusive"
     tb_size = StableTopKFromGatheredCandidatesKernel.tb_size
     hist_bins = StableTopKFromGatheredCandidatesKernel.hist_bins
     radix_bits = StableTopKFromGatheredCandidatesKernel.radix_bits
@@ -1017,6 +1020,18 @@ def _build_stable_topk_kernel(
             ) -> Uint64:
                 return compact_word_to_key(Int32(input[row, cand]), src_rank)
 
+        elif pingpong:
+
+            @cute.jit
+            def load_key(
+                input: cute.Tensor,
+                slot_rank: Int32,
+                src_rank: Int32,
+                row: Int32,
+                cand: Int32,
+            ) -> Uint64:
+                return compact_word_to_key(Int32(input[slot_rank, row, cand]), src_rank)
+
         else:
 
             @cute.jit
@@ -1056,6 +1071,20 @@ def _build_stable_topk_kernel(
             ) -> Uint64:
                 score = Float32(input[row, cand, 0])
                 token_id = Int32(input[row, cand, 1])
+                return stable_key(score, token_id)
+
+        elif pingpong:
+
+            @cute.jit
+            def load_key(
+                input: cute.Tensor,
+                slot_rank: Int32,
+                src_rank: Int32,
+                row: Int32,
+                cand: Int32,
+            ) -> Uint64:
+                score = Float32(input[slot_rank, row, cand, 0])
+                token_id = Int32(input[slot_rank, row, cand, 1])
                 return stable_key(score, token_id)
 
         else:
@@ -1339,6 +1368,48 @@ def _build_stable_topk_kernel(
             )
 
         return pair_host_entrypoint
+
+    if pingpong:
+
+        @cute.kernel
+        def pingpong_device_kernel(
+            inboxes: cute.Tensor,
+            write_seq: cute.Tensor,
+            out: cute.Tensor,
+        ):
+            row, _, _ = cute.arch.block_idx()
+            tid, _, _ = cute.arch.thread_idx()
+            if cutlass.const_expr(use_pdl):
+                cute.arch.griddepcontrol_wait()
+            epoch = Int32(write_seq[0])
+            slot = (epoch - Int32(1)) & Int32(1)
+            slot_base = slot * Int32(world_size)
+            output_row = init_output_row(out, row, tid)
+            keys = cute.make_rmem_tensor((keys_per_thread,), Uint64)
+            for key_idx in cutlass.range_constexpr(keys_per_thread):
+                src_rank = Int32((key_idx * tb_size) // topk)
+                cand = tid + Int32((key_idx * tb_size) % topk)
+                keys[key_idx] = load_key(
+                    inboxes, slot_base + src_rank, src_rank, row, cand
+                )
+            run_radix_select(keys, output_row, tid)
+
+        @cute.jit
+        def pingpong_host_entrypoint(
+            inboxes: cute.Tensor,
+            write_seq: cute.Tensor,
+            out: cute.Tensor,
+            stream: CUstream,
+        ):
+            grid = (out.shape[0], 1, 1)
+            pingpong_device_kernel(inboxes, write_seq, out).launch(
+                grid=grid,
+                block=(tb_size, 1, 1),
+                stream=stream,
+                use_pdl=use_pdl,
+            )
+
+        return pingpong_host_entrypoint
 
     @cute.kernel
     def device_kernel(input: cute.Tensor, out: cute.Tensor):

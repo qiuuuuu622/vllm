@@ -69,6 +69,67 @@ def _wrap_bytes(ptr: int, nbytes: int, dev: torch.device) -> torch.Tensor:
     return torch.as_tensor(SimpleNamespace(__cuda_array_interface__=cai), device=dev)
 
 
+def close_cuda_ipc_slab(
+    cudart: CudaRTLibrary,
+    device: torch.device,
+    local_ptr: int,
+    opened_peers: list[int],
+) -> None:
+    """Close peer CUDA IPC mappings and free `local_ptr`."""
+    with contextlib.suppress(Exception):
+        torch.accelerator.synchronize(device)
+    ops = [(cudart.cudaIpcCloseMemHandle, p) for p in opened_peers]
+    if local_ptr:
+        ops.append((cudart.cudaFree, local_ptr))
+    for fn, ptr in ops:
+        with contextlib.suppress(Exception):
+            fn(ctypes.c_void_p(ptr))
+    opened_peers.clear()
+
+
+def open_cuda_ipc_slab(
+    cudart: CudaRTLibrary,
+    cpu_group: Any,
+    device: torch.device,
+    rank: int,
+    world_size: int,
+    total_bytes: int,
+    label: str = "PCIe IPC",
+) -> tuple[int, list[int], list[int]]:
+    """Allocate a zeroed local CUDA slab and open peer IPC handles collectively."""
+    local_ptr = 0
+    opened_peers: list[int] = []
+    hb_local = None
+    with contextlib.suppress(Exception):
+        cudart.cudaSetDevice(_dev_idx(device))
+        ptr = cudart.cudaMalloc(total_bytes)
+        local_ptr = int(ptr.value)  # type: ignore[arg-type]
+        cudart.cudaMemset(ptr, 0, total_bytes)
+        hb_local = bytes(cudart.cudaIpcGetMemHandle(ptr))
+    handles: list[Any] = [None] * world_size
+    dist.all_gather_object(handles, hb_local, group=cpu_group)
+    if not all(handles):
+        close_cuda_ipc_slab(cudart, device, local_ptr, opened_peers)
+        raise RuntimeError(f"{label} alloc failed")
+    bases, ok = [], False
+    with contextlib.suppress(Exception):
+        for peer, hb in enumerate(handles):
+            if peer == rank:
+                bases.append(local_ptr)
+            else:
+                p = cudart.cudaIpcOpenMemHandle(cudaIpcMemHandle_t.from_buffer_copy(hb))
+                val = int(p.value)  # type: ignore[arg-type]
+                opened_peers.append(val)
+                bases.append(val)
+        ok = True
+    results: list[Any] = [None] * world_size
+    dist.all_gather_object(results, ok, group=cpu_group)
+    if not all(results):
+        close_cuda_ipc_slab(cudart, device, local_ptr, opened_peers)
+        raise RuntimeError(f"{label} IPC open failed")
+    return local_ptr, opened_peers, bases
+
+
 class PCIeDmaPairwiseExchange:
     """Double-buffered CUDA IPC Copy-Engine 1-to-1 pairwise exchange."""
 
@@ -86,7 +147,15 @@ class PCIeDmaPairwiseExchange:
 
         w, s = self.world_size, self.slot_bytes
         off = (2 * w * 8 + _ALIGN - 1) & -_ALIGN
-        bases = self._setup_ipc(group.cpu_group, off + 2 * s)
+        self._local_ptr, self._opened_peers, bases = open_cuda_ipc_slab(
+            self._cudart,
+            group.cpu_group,
+            device,
+            self.rank,
+            w,
+            off + 2 * s,
+            label="PCIe DMA",
+        )
         self._peer_slots = [(b + off, b + off + s) for b in bases]
         lp = self._local_ptr
         self._local_slots = (
@@ -112,37 +181,6 @@ class PCIeDmaPairwiseExchange:
     def _flag(self, idx: int, wait: bool) -> None:
         asm = _WAIT_ASM if wait else _SIG_ASM
         _flag_sys_kernel[(1,)](self._flag_ptrs, self._counters, idx, asm, num_warps=1)
-
-    def _gather_or_abort(self, cpu_group: Any, val: Any, msg: str) -> list[Any]:
-        out: list[Any] = [None] * self.world_size
-        dist.all_gather_object(out, val, group=cpu_group)
-        if not all(out):
-            self.close()
-            raise RuntimeError(msg)
-        return out
-
-    def _setup_ipc(self, cpu_group: Any, total_bytes: int) -> list[int]:
-        rt, hb_local = self._cudart, None
-        with contextlib.suppress(Exception):
-            rt.cudaSetDevice(_dev_idx(self.device))
-            ptr = rt.cudaMalloc(total_bytes)
-            self._local_ptr = int(ptr.value)  # type: ignore[arg-type]
-            rt.cudaMemset(ptr, 0, total_bytes)
-            hb_local = bytes(rt.cudaIpcGetMemHandle(ptr))
-        handles = self._gather_or_abort(cpu_group, hb_local, "PCIe DMA alloc failed")
-        bases, ok = [], False
-        with contextlib.suppress(Exception):
-            for peer, hb in enumerate(handles):
-                if peer == self.rank:
-                    bases.append(self._local_ptr)
-                else:
-                    p = rt.cudaIpcOpenMemHandle(cudaIpcMemHandle_t.from_buffer_copy(hb))
-                    val = int(p.value)  # type: ignore[arg-type]
-                    self._opened_peers.append(val)
-                    bases.append(val)
-            ok = True
-        self._gather_or_abort(cpu_group, ok, "PCIe DMA IPC open failed")
-        return bases
 
     def exchange(
         self, send_buf: torch.Tensor, partner: int
@@ -190,15 +228,9 @@ class PCIeDmaPairwiseExchange:
         if self._closed:
             return
         self._closed = True
-        with contextlib.suppress(Exception):
-            torch.accelerator.synchronize(self.device)
-        ops = [(self._cudart.cudaIpcCloseMemHandle, p) for p in self._opened_peers]
-        if self._local_ptr:
-            ops.append((self._cudart.cudaFree, self._local_ptr))
-        for fn, ptr in ops:
-            with contextlib.suppress(Exception):
-                fn(ctypes.c_void_p(ptr))
-        self._opened_peers.clear()
+        close_cuda_ipc_slab(
+            self._cudart, self.device, self._local_ptr, self._opened_peers
+        )
         self._local_ptr = 0
 
 

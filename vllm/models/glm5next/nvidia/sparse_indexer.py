@@ -1145,17 +1145,48 @@ class SparseAttnIndexerKpool(CustomOp):
                     _STABLE_TOPK_FROM_GATHERED_CANDIDATES_KERNEL,
                     _STABLE_TOPK_FROM_PAIR_CANDIDATES_KERNEL,
                 )
+                from vllm.model_executor.kernels.attention.dsa.dcp_topk_pcie_barrier import (  # noqa: E501
+                    _PCIE_PUBLISH_AND_WAIT_KERNEL,
+                )
+                from vllm.model_executor.kernels.attention.dsa.dcp_topk_pcie_kernels import (  # noqa: E501
+                    _PACK_SCATTER_DCP_TOPK_KERNEL,
+                )
+                from vllm.model_executor.kernels.attention.dsa.dcp_topk_pingpong_cutedsl import (  # noqa: E501
+                    _STABLE_TOPK_FROM_PINGPONG_RANK_MAJOR_KERNEL,
+                )
                 from vllm.model_executor.layers.sparse_attn_indexer import (
                     _maybe_init_dcp_pairwise_exchanges,
+                    _maybe_init_dcp_pcie_sharded_workspace,
+                    dcp_topk_compact_wire_spec,
                 )
 
+                assert _cfg is not None
+                kpool = (
+                    getattr(_cfg.model_config.hf_text_config, "index_kpool", None) or 1
+                )
+                select_k = topk_tokens // kpool if kpool > 1 else topk_tokens
+                raw_il = _parallel.cp_kv_cache_interleave_size
+                pool_il = raw_il // kpool if kpool > 1 else raw_il
+                compact_spec = dcp_topk_compact_wire_spec(
+                    max_pool_len, self.dcp_world_size, pool_il, self.logits_dtype
+                )
                 _maybe_init_dcp_pairwise_exchanges(
                     _cfg, topk_indices_buffer.device, self.dcp_world_size
+                )
+                _maybe_init_dcp_pcie_sharded_workspace(
+                    _cfg,
+                    topk_indices_buffer.device,
+                    self.dcp_world_size,
+                    select_k,
+                    compact_spec is not None,
                 )
                 _PACK_DCP_TOPK_CANDIDATES_KERNEL.register_warmup()
                 _PACK_DCP_TOPK_CANDIDATES_COMPACT_KERNEL.register_warmup()
                 _STABLE_TOPK_FROM_GATHERED_CANDIDATES_KERNEL.register_warmup()
                 _STABLE_TOPK_FROM_PAIR_CANDIDATES_KERNEL.register_warmup()
+                _PACK_SCATTER_DCP_TOPK_KERNEL.register_warmup()
+                _PCIE_PUBLISH_AND_WAIT_KERNEL.register_warmup()
+                _STABLE_TOPK_FROM_PINGPONG_RANK_MAJOR_KERNEL.register_warmup()
 
     @property
     def cp_kv_cache_interleave_size(self) -> int:
