@@ -1095,14 +1095,16 @@ class ChatCompletionRequest(OpenAIBaseModel):
     @model_validator(mode="before")
     @classmethod
     def drop_prompt_token_ids_with_media(cls, data):
-        # The forwarded ids would drop media in ``messages``, so ignore them. Runs
-        # before validation, which can turn content into a one-shot iterator.
+        # Forwarded ids without `prompt_features` would drop media in
+        # ``messages``, so ignore them. Runs before validation, which can turn
+        # content into a one-shot iterator.
         if not isinstance(data, dict):
             return data
         kv_transfer_params = data.get("kv_transfer_params")
         if (
             isinstance(kv_transfer_params, dict)
             and kv_transfer_params.get("prompt_token_ids") is not None
+            and kv_transfer_params.get("prompt_features") is None
             and has_non_text_content(data.get("messages"))
         ):
             logger.debug(

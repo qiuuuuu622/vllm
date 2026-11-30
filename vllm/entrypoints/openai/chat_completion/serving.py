@@ -71,6 +71,7 @@ from vllm.renderers.chat_utils import (
 )
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.params import TokenizeParams
+from vllm.renderers.prompt_reuse import get_prompt_features, with_prompt_features
 from vllm.sampling_params import BeamSearchParams, SamplingParams
 from vllm.tokenizers import TokenizerLike
 from vllm.utils.collection_utils import as_list
@@ -351,9 +352,12 @@ class OpenAIServingChat(GenerateBaseServing):
         max_model_len = self.model_config.max_model_len
         generators: list[AsyncGenerator[RequestOutput, None]] = []
         mm_token_counts: dict[str, int] | None = None
+        prompt_features: dict[str, Any] | None = None
         for i, engine_input in enumerate(engine_inputs):
             prompt_token_ids = self._extract_prompt_components(engine_input).token_ids
             mm_token_counts = _get_mm_token_counts(engine_input)
+            if request.return_token_ids:
+                prompt_features = get_prompt_features(engine_input)
 
             # If we are creating sub requests for multiple prompts, ensure that they
             # have unique request ids.
@@ -439,6 +443,7 @@ class OpenAIServingChat(GenerateBaseServing):
                 request_metadata,
                 chat_template_kwargs=chat_template_kwargs,
                 mm_token_counts=mm_token_counts,
+                prompt_features=prompt_features,
             )
 
         return await self.chat_completion_full_generator(
@@ -451,6 +456,7 @@ class OpenAIServingChat(GenerateBaseServing):
             request_metadata,
             parser=parser,
             mm_token_counts=mm_token_counts,
+            prompt_features=prompt_features,
         )
 
     def get_chat_request_role(self, request: ChatCompletionRequest) -> str:
@@ -494,6 +500,7 @@ class OpenAIServingChat(GenerateBaseServing):
         request_metadata: RequestResponseMetadata,
         chat_template_kwargs: dict[str, Any] | None = None,
         mm_token_counts: dict[str, int] | None = None,
+        prompt_features: dict[str, Any] | None = None,
     ) -> AsyncGenerator[str, None]:
         try:
             async for chunk in self.chat_completion_stream_generator_raw(
@@ -506,6 +513,7 @@ class OpenAIServingChat(GenerateBaseServing):
                 request_metadata,
                 chat_template_kwargs=chat_template_kwargs,
                 mm_token_counts=mm_token_counts,
+                prompt_features=prompt_features,
             ):
                 if isinstance(chunk, ErrorResponse):
                     data = chunk.model_dump_json()
@@ -531,6 +539,7 @@ class OpenAIServingChat(GenerateBaseServing):
         request_metadata: RequestResponseMetadata,
         chat_template_kwargs: dict[str, Any] | None = None,
         mm_token_counts: dict[str, int] | None = None,
+        prompt_features: dict[str, Any] | None = None,
     ) -> AsyncGenerator[ChatCompletionStreamResponse | ErrorResponse, None]:
         """Yield chat chunks or errors without serializing them into SSE frames."""
         created_time = int(time.time())
@@ -852,7 +861,11 @@ class OpenAIServingChat(GenerateBaseServing):
                         choices=[choice_data],
                         model=model_name,
                         kv_transfer_params=(
-                            res.kv_transfer_params if finish_reason_sent[i] else None
+                            with_prompt_features(
+                                res.kv_transfer_params, prompt_features
+                            )
+                            if finish_reason_sent[i]
+                            else None
                         ),
                     )
                     # Stamp the fingerprint on terminal chunks only (those with
@@ -998,6 +1011,7 @@ class OpenAIServingChat(GenerateBaseServing):
         request_metadata: RequestResponseMetadata,
         parser: Parser | None = None,
         mm_token_counts: dict[str, int] | None = None,
+        prompt_features: dict[str, Any] | None = None,
     ) -> ErrorResponse | ChatCompletionResponse:
         created_time = int(time.time())
         final_res: RequestOutput | None = None
@@ -1174,7 +1188,9 @@ class OpenAIServingChat(GenerateBaseServing):
                 final_res.prompt_token_ids if request.return_token_ids else None
             ),
             prompt_text=prompt_text,
-            kv_transfer_params=final_res.kv_transfer_params,
+            kv_transfer_params=with_prompt_features(
+                final_res.kv_transfer_params, prompt_features
+            ),
             ec_transfer_params=final_res.ec_transfer_params,
             metrics=per_request_metrics,
         )
