@@ -138,6 +138,62 @@ def test_sharded_rejection_sample_bit_exact(
 
 
 @requires_cuda
+@pytest.mark.parametrize("use_block", [False, True])
+def test_sharded_rejection_adaptive_verification(use_block: bool):
+    """Adaptive verification trims each request's drafts: requests verify 0 to
+    k drafts against a draft logits cache indexed by request-state slot."""
+    torch.manual_seed(13)
+    org_vocab, tp_size, k_spec, max_reqs = 4103, 4, 5, 8
+    num_drafts = [5, 0, 3, 5, 1, 2]
+    slots = [6, 1, 4, 0, 7, 3]
+    infos, sw = make_shard_infos(org_vocab, tp_size)
+    rows = torch.tensor(num_drafts, device=DEVICE) + 1
+    m_total = int(rows.sum())
+    cu = torch.zeros(len(slots) + 1, dtype=torch.int32, device=DEVICE)
+    cu[1:] = rows.cumsum(0)
+    idx_m = torch.tensor(slots, dtype=torch.int32, device=DEVICE)
+    exp_idx = idx_m.repeat_interleave(rows)
+    exp_pos = torch.cat([torch.arange(int(n), device=DEVICE) for n in rows]).int()
+    pos = torch.arange(m_total, dtype=torch.int64, device=DEVICE) + 40
+    temp = torch.tensor(
+        [1.0, 0.0, 0.8, 1.0, 0.6, 1.0, 1.0, 0.0], dtype=torch.float32, device=DEVICE
+    )
+    seeds = torch.arange(500, 500 + max_reqs, dtype=torch.int64, device=DEVICE)
+
+    target = torch.randn(m_total, org_vocab, device=DEVICE) * 2.5
+    draft_full = torch.randn(max_reqs, k_spec, org_vocab, device=DEVICE)
+    draft_sampled = torch.zeros(m_total, dtype=torch.int32, device=DEVICE)
+    for req, (slot, n) in enumerate(zip(slots, num_drafts)):
+        start = int(cu[req])
+        draft_full[slot, :n] = target[start : start + n] + 0.35 * draft_full[slot, :n]
+        draft_sampled[start + 1 : start + 1 + n] = draft_full[slot, :n].argmax(-1)
+    draft_full = draft_full.to(torch.bfloat16)
+
+    ref_dc = DraftLogitsCache.__new__(DraftLogitsCache)
+    ref_dc.row_mapping = None
+    ref_dc.values = draft_full
+    args = (draft_sampled, cu, pos, idx_m, exp_idx, exp_pos, temp, seeds, k_spec)
+    ref_s, ref_n = rejection_sample(
+        target, ref_dc, *args, use_block_verification=use_block
+    )
+
+    t_sh = shard_logits(target, infos, sw)
+    sh_dcs = _make_sharded_draft_caches(draft_full, infos, sw)
+    res = run_tp_sim(
+        tp_size,
+        lambda r: sharded_rejection_sample(
+            t_sh[r], sh_dcs[r], *args, infos[r], use_block_verification=use_block
+        ),
+        extra_modules=(vocab_shard_rejection,),
+    )
+    for got_s, got_n in res:
+        assert torch.equal(got_n, ref_n)
+        for req in range(len(slots)):
+            n = int(ref_n[req])
+            assert torch.equal(got_s[req, :n], ref_s[req, :n])
+
+
+@requires_cuda
 def test_sharded_topk_topp_then_block_rejection_pipeline():
     """End-to-end target pipeline: top-k/top-p masking -> block rejection."""
     _topk(torch.randn(2, 64, device=DEVICE), 2)

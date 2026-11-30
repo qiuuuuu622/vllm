@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Correctness tests for vocab-sharded sampling ops using in-process TP sim."""
 
+import os
 import threading
 from unittest import mock
 
@@ -32,6 +33,11 @@ from vllm.v1.worker.gpu.sample.vocab_shard_topk import apply_sharded_top_k_top_p
 
 requires_cuda = pytest.mark.skipif(
     not current_platform.is_cuda(), reason="requires CUDA"
+)
+# Triton kernels also run on CPU tensors under the Triton interpreter.
+requires_triton = pytest.mark.skipif(
+    not (current_platform.is_cuda() or os.environ.get("TRITON_INTERPRET") == "1"),
+    reason="requires CUDA or TRITON_INTERPRET=1",
 )
 DEVICE = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
@@ -73,18 +79,25 @@ def shard_logits(
 
 
 def run_tp_sim(tp_size: int, fn, extra_modules=()):
+    """Run `fn(rank)` for each simulated TP rank on its own thread. One rank
+    runs at a time, switching at each all-gather, so kernel launches never
+    overlap (the Triton interpreter is not thread-safe)."""
     barrier = threading.Barrier(tp_size)
+    turn = threading.Lock()
     slots: list[torch.Tensor | None] = [None] * tp_size
     results: list[object] = [None] * tp_size
     errors: list[tuple[int, BaseException]] = []
     tls = threading.local()
 
     def fake_all_gather(x: torch.Tensor) -> torch.Tensor:
-        r = tls.rank
-        slots[r] = x.contiguous().clone()
-        barrier.wait()
-        out = torch.stack(slots, dim=0)  # type: ignore[arg-type]
-        barrier.wait()
+        slots[tls.rank] = x.contiguous().clone()
+        turn.release()
+        try:
+            barrier.wait()
+            out = torch.stack(slots, dim=0)  # type: ignore[arg-type]
+            barrier.wait()
+        finally:
+            turn.acquire()
         return out
 
     modules = (
@@ -104,12 +117,13 @@ def run_tp_sim(tp_size: int, fn, extra_modules=()):
     try:
 
         def worker(r: int) -> None:
-            try:
-                tls.rank = r
-                results[r] = fn(r)
-            except BaseException as exc:
-                errors.append((r, exc))
-                barrier.abort()
+            with turn:
+                try:
+                    tls.rank = r
+                    results[r] = fn(r)
+                except BaseException as exc:
+                    errors.append((r, exc))
+                    barrier.abort()
 
         threads = [threading.Thread(target=worker, args=(r,)) for r in range(tp_size)]
         for t in threads:

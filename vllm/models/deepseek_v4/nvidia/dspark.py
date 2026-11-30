@@ -460,8 +460,8 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
         # Full-vocab draft: base logits, no d2t scatter.
         return self.compute_logits(hidden_states)
 
-    def compute_draft_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """This TP rank's vocab shard of compute_draft_logits, not gathered."""
+    def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """This TP rank's vocab shard of compute_logits, not gathered."""
         return self.logits_processor(
             self.lm_head, self.model.norm(hidden_states), skip_gather=True
         )
