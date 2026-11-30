@@ -33,12 +33,20 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.import_utils import has_cutedsl
 from vllm.v1.attention.backend import max_decode_query_len
+from vllm.v1.attention.ops.b12x_dcp_a2a import (
+    B12xPcieDcpA2A,
+    get_b12x_pcie_dcp_a2a,
+)
 from vllm.v1.attention.ops.cp_common import (
     DirectCPWorkspace,
     direct_cp_enabled,
     direct_cp_multicast_enabled,
 )
-from vllm.v1.worker.ubatching import dbo_comm_handoff, dbo_current_ubatch_id
+from vllm.v1.worker.ubatching import (
+    dbo_comm_handoff,
+    dbo_current_ubatch_id,
+    dbo_enabled,
+)
 
 logger = init_logger(__name__)
 
@@ -1810,6 +1818,7 @@ class MLADCPManager:
         self.dcp_q_replicate = dcp_q_replicate
         self.v_head_dim = v_head_dim
         self.direct_a2a: DirectDCPA2AWorkspace | None = None
+        self.b12x_dcp_a2a: B12xPcieDcpA2A | None = None
         # Set when the combine can merge W_UV-projected outputs instead.
         self.v_up_proj_combine: Callable[..., None] | None = None
 
@@ -1888,9 +1897,18 @@ class MLADCPManager:
         )
 
     @property
+    def _prefer_pcie_ipc_midband(self) -> bool:
+        return self.group.world_size == 8 and not self.use_a2a
+
+    @property
     def dcp_all_gather_widths(self) -> tuple[tuple[int, torch.dtype], ...]:
         """Row widths gathered over the DCP group (query and `ag_rs` LSE)."""
         if self.group.world_size <= 1:
+            return ()
+        if (
+            getattr(self, "b12x_dcp_a2a", None) is not None
+            and not self._prefer_pcie_ipc_midband
+        ):
             return ()
         widths: list[tuple[int, torch.dtype]] = []
         if (
@@ -1906,7 +1924,15 @@ class MLADCPManager:
     @property
     def dcp_reduce_scatter_widths(self) -> tuple[tuple[int, torch.dtype], ...]:
         """Row widths reduce-scattered over the DCP group (`ag_rs` head outputs)."""
-        if self.group.world_size <= 1 or self.use_a2a or self.use_pcp:
+        if (
+            self.group.world_size <= 1
+            or self.use_a2a
+            or self.use_pcp
+            or (
+                getattr(self, "b12x_dcp_a2a", None) is not None
+                and not self._prefer_pcie_ipc_midband
+            )
+        ):
             return ()
         widths: list[tuple[int, torch.dtype]] = [
             (self.num_heads * self.output_head_dim, self.output_dtype)
@@ -1955,14 +1981,35 @@ class MLADCPManager:
             if use_pcp
             else cp_lse_ag_out_rs
         )
-        combine = functools.partial(
+        fallback = functools.partial(
             combine_fn,
             cp_group=self.group,
             is_lse_base_on_e=is_lse_base_on_e,
         )
+        combine: DCPCombine = fallback
+        if not use_pcp:
+            self.b12x_dcp_a2a = get_b12x_pcie_dcp_a2a(
+                self.group,
+                self.device,
+                total_heads=num_heads * self.group.world_size,
+                head_dim=head_dim,
+                query_head_dim=self.query_head_dim,
+                dtype=dtype,
+                query_dtype=self.query_dtype,
+                max_num_tokens=self.max_num_tokens,
+                is_lse_base_on_e=is_lse_base_on_e,
+            )
+            if self.b12x_dcp_a2a is not None:
+                logger.info_once("Using b12x PCIe DCP A2A for MLA.")
+                combine = functools.partial(
+                    self._b12x_pcie_combine,
+                    self.b12x_dcp_a2a,
+                    fallback,
+                    is_lse_base_on_e=is_lse_base_on_e,
+                )
 
         # PCP regroups the merged heads before the up-projection.
-        if self.use_a2a and not use_pcp:
+        if self.use_a2a and not use_pcp and self.b12x_dcp_a2a is None:
             self.v_up_proj_combine = functools.partial(
                 dcp_a2a_v_up_proj_lse_reduce,
                 cp_group=self.group,
@@ -1980,6 +2027,7 @@ class MLADCPManager:
                 and not use_pcp
                 and self.direct_a2a is None
                 and not is_pure_kv_producer
+                and (self.b12x_dcp_a2a is None or self._prefer_pcie_ipc_midband)
                 and self.v_head_dim is not None
                 and 0 < self.v_head_dim < head_dim
                 and (self.v_head_dim & (self.v_head_dim - 1)) == 0
@@ -1991,6 +2039,38 @@ class MLADCPManager:
                     combine_fn=combine,
                 )
         return combine
+
+    def _b12x_pcie_combine(
+        self,
+        b12x_a2a: B12xPcieDcpA2A,
+        fallback: DCPCombine,
+        partial_output: torch.Tensor,
+        partial_lse: torch.Tensor,
+        *,
+        is_lse_base_on_e: bool,
+        seq_lens: torch.Tensor | None = None,
+        query_start_loc: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if not dbo_enabled("all-reduce-overlap") and b12x_a2a.should_combine(
+            partial_output,
+            partial_lse,
+            prefer_pcie_ipc_midband=self._prefer_pcie_ipc_midband,
+        ):
+            if partial_lse.dtype != torch.float32:
+                partial_lse = partial_lse.to(torch.float32)
+            partial_lse = partial_lse.contiguous()
+            mask_dcp_empty_shards_(partial_lse, seq_lens, query_start_loc)
+            return b12x_a2a.lse_reduce_scatter(
+                partial_output,
+                partial_lse,
+                is_lse_base_on_e=is_lse_base_on_e,
+            )
+        return fallback(
+            partial_output,
+            partial_lse,
+            seq_lens=seq_lens,
+            query_start_loc=query_start_loc,
+        )
 
     def _direct_workspace_combine(
         self,
@@ -2044,7 +2124,27 @@ class MLADCPManager:
                 self._direct_workspace_query_gather,
                 direct_workspace,
             )
+        if self.b12x_dcp_a2a is not None:
+            return functools.partial(
+                self._b12x_pcie_query_gather,
+                self.b12x_dcp_a2a,
+            )
         return self._gather_query
+
+    def _b12x_pcie_query_gather(
+        self,
+        b12x_a2a: B12xPcieDcpA2A,
+        query: torch.Tensor,
+    ) -> torch.Tensor:
+        if not dbo_enabled("all-reduce-overlap") and b12x_a2a.should_gather_query(
+            query,
+            prefer_pcie_ipc_midband=self._prefer_pcie_ipc_midband,
+        ):
+            query = b12x_a2a.all_gather_heads(query)
+            if self.padded_num_heads is not None:
+                query = reserve_query_head_storage(query, self.padded_num_heads)
+            return query
+        return self._gather_query(query)
 
     def _gather_query(self, query: torch.Tensor) -> torch.Tensor:
         query = self.group.all_gather(query, dim=1)
