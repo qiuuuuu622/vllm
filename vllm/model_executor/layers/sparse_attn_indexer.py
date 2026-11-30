@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Custom Sparse Attention Indexer layers."""
 
+import importlib
 import math
 import os
 from dataclasses import dataclass
@@ -196,6 +197,30 @@ def dcp_topk_compact_wire_enabled() -> bool:
     """
     val = os.environ.get("VLLM_DCP_TOPK_COMPACT_WIRE", "1").strip().lower()
     return val not in ("0", "false", "no", "off")
+
+
+def dcp_topk_compact_max_positions(
+    dcp_world_size: int,
+    cp_interleave: int,
+    extra_rank_bits: int = 0,
+) -> int:
+    """Maximum global position count whose per-rank local ids fit in
+    `DCP_TOPK_COMPACT_MAX_LOCAL_ID_BITS - extra_rank_bits` bits."""
+    max_local_bits = DCP_TOPK_COMPACT_MAX_LOCAL_ID_BITS - extra_rank_bits
+    if (
+        dcp_world_size <= 1
+        or cp_interleave <= 0
+        or extra_rank_bits < 0
+        or max_local_bits < 1
+    ):
+        return 0
+    max_local_width = 1 << max_local_bits
+    full_cycles = max_local_width // cp_interleave
+    return (
+        full_cycles * dcp_world_size * cp_interleave
+        if full_cycles > 0
+        else max_local_width
+    )
 
 
 def dcp_topk_compact_wire_spec(
@@ -520,7 +545,9 @@ def _merge_dcp_topk_global(
     # CuteDSL-only path (no PyTorch fallback): Triton-pack each rank's
     # candidates on-device, exchange, then run the CuteDSL stable-topk selector.
     _assert_cutedsl_dcp_merge_supported(logits, topk_indices, topk_tokens)
-    import vllm.model_executor.kernels.attention.dsa.dcp_indexer_cutedsl as dcp_cutedsl
+    dcp_cutedsl = importlib.import_module(
+        "vllm.model_executor.kernels.attention.dsa.dcp_indexer_cutedsl"
+    )
 
     dcp_topk_id_bits = dcp_cutedsl.dcp_topk_id_bits
     dcp_topk_score_bits = dcp_cutedsl.dcp_topk_score_bits
@@ -571,20 +598,39 @@ def _merge_dcp_topk_global(
         sharded_compact_spec = compact_spec
         if pairwise_exchange is not None:
             bits = dcp_world_size.bit_length() - 1
-            rh_compact_spec = dcp_topk_compact_wire_spec(
-                num_positions,
-                dcp_world_size,
-                cp_interleave,
-                logits_dtype,
-                extra_rank_bits=bits - 1,
+            rh_max_positions = dcp_topk_compact_max_positions(
+                dcp_world_size, cp_interleave, extra_rank_bits=bits - 1
             )
-            rows_padded = round_up(topk_indices.shape[0], dcp_world_size)
-            rh_elem_bytes = 4 if rh_compact_spec is not None else 8
-            rh_stage0_bytes = (rows_padded // 2) * topk_tokens * rh_elem_bytes
-            if rh_stage0_bytes <= pairwise_exchange.slot_bytes:
-                sharded_compact_spec = rh_compact_spec
+            if (
+                u16_wire_positions is not None
+                and rh_max_positions > 0
+                and u16_wire_positions <= rh_max_positions
+            ):
+                rh_positions = (
+                    min(num_positions, rh_max_positions)
+                    if num_positions is not None
+                    else rh_max_positions
+                )
+                rh_compact_spec = dcp_topk_compact_wire_spec(
+                    rh_positions,
+                    dcp_world_size,
+                    cp_interleave,
+                    logits_dtype,
+                    extra_rank_bits=bits - 1,
+                )
             else:
+                rh_compact_spec = None
+            if compact_spec is not None and rh_compact_spec is None:
+                # Keep 4-byte flat all-to-all instead of downgrading to 8-byte RH.
                 pairwise_exchange = None
+            else:
+                rows_padded = round_up(topk_indices.shape[0], dcp_world_size)
+                rh_elem_bytes = 4 if rh_compact_spec is not None else 8
+                rh_stage0_bytes = (rows_padded // 2) * topk_tokens * rh_elem_bytes
+                if rh_stage0_bytes <= pairwise_exchange.slot_bytes:
+                    sharded_compact_spec = rh_compact_spec
+                else:
+                    pairwise_exchange = None
         _merge_dcp_topk_sharded(
             logits,
             topk_indices,

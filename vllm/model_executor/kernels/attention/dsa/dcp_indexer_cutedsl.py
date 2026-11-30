@@ -708,6 +708,7 @@ class PackDCPTopkCandidatesCompactKernel(
             vllm_config.attention_config.resolve_indexer_logits_dtype("float32"),
         )
         from vllm.model_executor.layers.sparse_attn_indexer import (
+            dcp_topk_compact_max_positions,
             dcp_topk_compact_wire_spec,
         )
 
@@ -728,12 +729,19 @@ class PackDCPTopkCandidatesCompactKernel(
             )
         if dcp_world_size >= 4 and (dcp_world_size & (dcp_world_size - 1)) == 0:
             bits = dcp_world_size.bit_length() - 1
-            rh_spec = dcp_topk_compact_wire_spec(
-                num_positions,
-                dcp_world_size,
-                cp_interleave,
-                logits_dtype,
-                extra_rank_bits=bits - 1,
+            rh_max_positions = dcp_topk_compact_max_positions(
+                dcp_world_size, cp_interleave, extra_rank_bits=bits - 1
+            )
+            rh_spec = (
+                dcp_topk_compact_wire_spec(
+                    min(num_positions, rh_max_positions),
+                    dcp_world_size,
+                    cp_interleave,
+                    logits_dtype,
+                    extra_rank_bits=bits - 1,
+                )
+                if rh_max_positions > 0
+                else None
             )
             if rh_spec is not None:
                 keys.extend(
@@ -1579,15 +1587,26 @@ class StableTopKFromPairCandidatesKernel(
         id_bits = dcp_topk_id_bits(num_positions)
         bits = dcp_world_size.bit_length() - 1
         from vllm.model_executor.layers.sparse_attn_indexer import (
+            dcp_topk_compact_max_positions,
             dcp_topk_compact_wire_spec,
         )
 
-        rh_spec = dcp_topk_compact_wire_spec(
-            num_positions,
-            dcp_world_size,
-            cp_interleave,
-            logits_dtype,
-            extra_rank_bits=bits - 1,
+        flat_spec = dcp_topk_compact_wire_spec(
+            num_positions, dcp_world_size, cp_interleave, logits_dtype
+        )
+        rh_max_positions = dcp_topk_compact_max_positions(
+            dcp_world_size, cp_interleave, extra_rank_bits=bits - 1
+        )
+        rh_spec = (
+            dcp_topk_compact_wire_spec(
+                min(num_positions, rh_max_positions),
+                dcp_world_size,
+                cp_interleave,
+                logits_dtype,
+                extra_rank_bits=bits - 1,
+            )
+            if rh_max_positions > 0
+            else None
         )
         keys: list[StableTopKFromPairCandidatesKernel.CompileKey] = []
         if rh_spec is not None:
@@ -1604,7 +1623,7 @@ class StableTopKFromPairCandidatesKernel(
                         return_packed=stage < bits - 1,
                     )
                 )
-        else:
+        if flat_spec is None:
             keys.extend(
                 self._trace_dispatch(self.dispatch)(
                     topk=topk,

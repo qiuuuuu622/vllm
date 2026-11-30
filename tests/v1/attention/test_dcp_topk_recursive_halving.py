@@ -884,7 +884,8 @@ def test_merge_dcp_topk_global_falls_back_when_payload_exceeds_slot_bytes(
         dcp_world_size=8,
         cp_interleave=64,
         logits_dtype=torch.float32,
-        num_positions=1048576,  # 1M: RH would need 8B, flat fallback keeps 4B!
+        num_positions=1048576,
+        wire_num_positions=160000,  # <= 512K fits compact RH, but > tiny slot_bytes
     )
     assert len(seen["a2a"]) == 1
     assert seen["pair"] == []
@@ -893,6 +894,325 @@ def test_merge_dcp_topk_global_falls_back_when_payload_exceeds_slot_bytes(
     assert seen["select"] == [
         {"score_bits": 15, "id_bits": 20, "local_id_bits": 17, "cp_interleave": 64}
     ]
+
+
+@pytest.mark.parametrize(
+    ("world_size", "cp_interleave", "extra_rank_bits", "expected"),
+    [
+        (8, 64, 2, 524288),
+        (8, 1, 2, 524288),
+        (8, 3, 2, (65536 // 3) * 8 * 3),
+        (8, 64, 0, 2097152),
+        (4, 64, 1, 524288),
+        (1, 64, 0, 0),
+        (8, 0, 2, 0),
+        (8, 64, -1, 0),
+        (8, 64, 18, 0),
+    ],
+)
+def test_dcp_topk_compact_max_positions(
+    world_size: int,
+    cp_interleave: int,
+    extra_rank_bits: int,
+    expected: int,
+):
+    got = sai.dcp_topk_compact_max_positions(
+        world_size, cp_interleave, extra_rank_bits=extra_rank_bits
+    )
+    assert got == expected
+    if got > 0:
+        max_local_bits = sai.DCP_TOPK_COMPACT_MAX_LOCAL_ID_BITS - extra_rank_bits
+        width = sai.dcp_decode_logits_width(got, world_size, cp_interleave)
+        assert width <= (1 << max_local_bits)
+        spec = sai.dcp_topk_compact_wire_spec(
+            got, world_size, cp_interleave, torch.float32, extra_rank_bits
+        )
+        assert spec is not None
+        assert spec.local_id_bits <= max_local_bits
+
+
+def _import_cutedsl_for_warmup_test(monkeypatch: pytest.MonkeyPatch):
+    import importlib
+    import types
+
+    pkg_name = "vllm.model_executor.kernels.attention.dsa"
+    mod_name = f"{pkg_name}.dcp_indexer_cutedsl"
+    if not has_cutedsl():
+        cutlass = types.ModuleType("cutlass")
+        cute = types.ModuleType("cutlass.cute")
+        cute.arch = SimpleNamespace(WARP_SIZE=32)  # type: ignore[attr-defined]
+        cutlass.cute = cute  # type: ignore[attr-defined]
+        cutlass.Float32 = object  # type: ignore[attr-defined]
+        cutlass.Int32 = object  # type: ignore[attr-defined]
+        cutlass.Uint32 = object  # type: ignore[attr-defined]
+        cutlass.Uint64 = SimpleNamespace(width=64)  # type: ignore[attr-defined]
+        cuda_mod = types.ModuleType("cuda")
+        cuda_bindings = types.ModuleType("cuda.bindings")
+        cuda_driver = types.ModuleType("cuda.bindings.driver")
+        cuda_driver.CUstream = object  # type: ignore[attr-defined]
+        quack = types.ModuleType("quack")
+        quack_cu = types.ModuleType("quack.compile_utils")
+        quack_cu.make_fake_tensor = lambda *a, **kw: None  # type: ignore[attr-defined]
+        cute_utils = types.ModuleType("vllm.cute_utils")
+        cute_utils.recast_val = lambda *a, **kw: None  # type: ignore[attr-defined]
+        for k, v in (
+            ("cutlass", cutlass),
+            ("cutlass.cute", cute),
+            ("cuda", cuda_mod),
+            ("cuda.bindings", cuda_bindings),
+            ("cuda.bindings.driver", cuda_driver),
+            ("quack", quack),
+            ("quack.compile_utils", quack_cu),
+            ("vllm.cute_utils", cute_utils),
+        ):
+            monkeypatch.setitem(sys.modules, k, v)
+        monkeypatch.setitem(sys.modules, mod_name, None)
+        sys.modules.pop(mod_name, None)
+        mod = importlib.import_module(mod_name)
+        pkg = sys.modules.get(pkg_name)
+        if pkg is not None and hasattr(pkg, "dcp_indexer_cutedsl"):
+            delattr(pkg, "dcp_indexer_cutedsl")
+        return mod
+    return importlib.import_module(mod_name)
+
+
+@pytest.mark.parametrize(
+    ("wire_num_positions", "compact_wire_env", "expect_mode"),
+    [
+        # 1M model, chunk <= 512K -> 4B compact RH (local_id_bits=16, score_bits=14)
+        (160000, "1", "rh_4b"),
+        (524288, "1", "rh_4b"),
+        # 1M model, chunk > 512K or unbounded -> no downgrade, stay on 4B flat NCCL
+        (600000, "1", "flat_4b"),
+        (None, "1", "flat_4b"),
+        # 1M model, compact wire disabled (flat is also 8B) -> 8B RH when fits slot
+        (600000, "0", "rh_8b"),
+        (160000, "0", "rh_8b"),
+    ],
+)
+def test_merge_dcp_topk_global_1m_routing_no_downgrade_and_warmup_match(
+    monkeypatch: pytest.MonkeyPatch,
+    wire_num_positions: int | None,
+    compact_wire_env: str,
+    expect_mode: str,
+):
+    """On 1M-context models (W=8, cp_interleave=64):
+    - Chunks <= 512K run 4B compact RH (`14b score, 16b local_id, 20b id`)
+      matching static startup warmup CompileKeys with zero JIT churn.
+    - Chunks > 512K (or unbounded) keep 4B flat all-to-all instead of
+      downgrading to 8B RH.
+    - When compact wire is disabled (`VLLM_DCP_TOPK_COMPACT_WIRE=0`), 8B RH
+      runs whenever Stage-0 fits in `slot_bytes`."""
+    monkeypatch.setenv("VLLM_DCP_TOPK_COMPACT_WIRE", compact_wire_env)
+    cutedsl_mod = _import_cutedsl_for_warmup_test(monkeypatch)
+    fake_cfg = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            decode_context_parallel_size=8,
+            cp_kv_cache_interleave_size=64,
+        ),
+        model_config=SimpleNamespace(
+            max_model_len=1048576,
+            hf_text_config=SimpleNamespace(index_topk=2048, index_kpool=1),
+        ),
+        attention_config=SimpleNamespace(
+            resolve_indexer_logits_dtype=lambda default: "float32",
+        ),
+    )
+    pack_warmup_keys = set(
+        cutedsl_mod._PACK_DCP_TOPK_CANDIDATES_COMPACT_KERNEL.get_warmup_keys(fake_cfg)
+    )
+    pair_warmup_keys = set(
+        cutedsl_mod._STABLE_TOPK_FROM_PAIR_CANDIDATES_KERNEL.get_warmup_keys(fake_cfg)
+    )
+
+    monkeypatch.setattr(
+        sai, "_assert_cutedsl_dcp_merge_supported", lambda *a, **kw: None
+    )
+    monkeypatch.setattr(sai, "dbo_comm_handoff", lambda fn, *a, **kw: fn(*a, **kw))
+    monkeypatch.setattr(sai.current_platform, "is_rocm", lambda: False)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+    seen: dict[str, list] = {
+        "pack_compact": [],
+        "pack_8b": [],
+        "a2a": [],
+        "flat_select": [],
+        "pair_select": [],
+    }
+
+    def _fake_pack_compact(_l, _t, packed, **kw):
+        seen["pack_compact"].append(kw)
+        packed.zero_()
+
+    def _fake_pack_8b(_l, _t, packed, *a, **kw):
+        seen["pack_8b"].append((a, kw))
+        packed[:, :, 0].fill_(float("-inf"))
+        packed[:, :, 1].fill_(-1.0)
+
+    def _fake_flat_select(gathered, topk, **kw):
+        seen["flat_select"].append(kw)
+        return torch.full((gathered.shape[1], topk), -1, dtype=torch.int32)
+
+    def _fake_pair_select(src0, src1, topk, **kw):
+        seen["pair_select"].append(kw)
+        if kw.get("return_packed") and kw.get("local_id_bits", 0) == 0:
+            return torch.zeros((src0.shape[0], topk, 2), dtype=torch.float32)
+        return torch.full((src0.shape[0], topk), -1, dtype=torch.int32)
+
+    fake_cutedsl = SimpleNamespace(
+        dcp_topk_score_bits=lambda dt: 16 if dt == torch.bfloat16 else 32,
+        dcp_topk_id_bits=lambda n: max(1, min(32, (n - 1).bit_length())),
+        pack_dcp_topk_candidates_compact_cutedsl=_fake_pack_compact,
+        pack_dcp_topk_candidates_cutedsl=_fake_pack_8b,
+        stable_topk_from_gathered_candidates_cutedsl=_fake_flat_select,
+        stable_topk_from_pair_candidates_cutedsl=_fake_pair_select,
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.model_executor.kernels.attention.dsa.dcp_indexer_cutedsl",
+        fake_cutedsl,
+    )
+
+    exchange_calls = 0
+
+    class _FakeExchange:
+        slot_bytes = 64 << 20
+
+        def exchange(
+            self, send_buf: torch.Tensor, partner: int
+        ) -> tuple[torch.Tensor, Callable[[], None]]:
+            nonlocal exchange_calls
+            exchange_calls += 1
+            return send_buf.clone(), lambda: None
+
+    monkeypatch.setattr(
+        pairwise_mod,
+        "get_pcie_dma_pairwise_exchange",
+        lambda *a, **kw: _FakeExchange(),
+    )
+
+    def _fake_a2a(x: torch.Tensor) -> torch.Tensor:
+        seen["a2a"].append((tuple(x.shape), x.dtype))
+        return x.clone()
+
+    monkeypatch.setattr(
+        sai,
+        "get_dcp_group",
+        lambda: SimpleNamespace(
+            all_to_all_single=_fake_a2a,
+            all_gather=lambda x, dim=0: x.repeat(8, *([1] * (x.dim() - 1))),
+        ),
+    )
+
+    rows, topk = 256, 2048
+    logits = torch.zeros((rows, 16), dtype=torch.float32)
+    topk_indices = torch.full((rows, topk), -1, dtype=torch.int32)
+    sai._merge_dcp_topk_global(
+        logits,
+        topk_indices,
+        topk,
+        dcp_rank=0,
+        dcp_world_size=8,
+        cp_interleave=64,
+        logits_dtype=torch.float32,
+        num_positions=1048576,
+        wire_num_positions=wire_num_positions,
+    )
+
+    PackKey = cutedsl_mod.PackDCPTopkCandidatesCompactKernel.CompileKey
+    PairKey = cutedsl_mod.StableTopKFromPairCandidatesKernel.CompileKey
+
+    if expect_mode == "rh_4b":
+        assert seen["a2a"] == []
+        assert seen["pack_8b"] == []
+        assert exchange_calls == 3
+        assert len(seen["pack_compact"]) == 1
+        pk = seen["pack_compact"][0]
+        assert pk["wire_score_bits"] == 14
+        assert pk["local_id_bits"] == 16
+        assert pk["bit_rev_bits"] == 3
+        assert (
+            PackKey(
+                wire_score_bits=pk["wire_score_bits"],
+                local_id_bits=pk["local_id_bits"],
+                has_row_starts=False,
+                topk=topk,
+                block_size=512,
+                bit_rev_bits=pk["bit_rev_bits"],
+            )
+            in pack_warmup_keys
+        )
+        assert len(seen["pair_select"]) == 3
+        for s, sk in enumerate(seen["pair_select"]):
+            assert sk == {
+                "score_bits": 14,
+                "id_bits": 20,
+                "local_id_bits": 16,
+                "cp_interleave": 64,
+                "prev_rank_bits": s,
+                "full_world_size": 8,
+                "return_packed": s < 2,
+            }
+            assert PairKey(topk=topk, **sk) in pair_warmup_keys
+        # No 8B pair keys are warmed up when 4B flat is active.
+        assert all(k.local_id_bits > 0 for k in pair_warmup_keys)
+    elif expect_mode == "flat_4b":
+        assert exchange_calls == 0
+        assert seen["pair_select"] == []
+        assert seen["pack_8b"] == []
+        assert len(seen["a2a"]) == 1
+        assert seen["flat_select"] == [
+            {"score_bits": 15, "id_bits": 20, "local_id_bits": 17, "cp_interleave": 64}
+        ]
+    else:
+        assert expect_mode == "rh_8b"
+        assert seen["a2a"] == []
+        assert seen["pack_compact"] == []
+        assert exchange_calls == 3
+        assert len(seen["pack_8b"]) == 1
+        assert seen["pack_8b"][0][1]["bit_rev_bits"] == 3
+        assert len(seen["pair_select"]) == 3
+        for s, sk in enumerate(seen["pair_select"]):
+            assert sk == {
+                "score_bits": 32,
+                "id_bits": 20,
+                "return_packed": s < 2,
+            }
+            assert (
+                PairKey(
+                    topk=topk,
+                    score_bits=sk["score_bits"],
+                    id_bits=sk["id_bits"],
+                    local_id_bits=0,
+                    cp_interleave=1,
+                    prev_rank_bits=0,
+                    full_world_size=0,
+                    return_packed=sk["return_packed"],
+                )
+                in pair_warmup_keys
+            )
+        assert pair_warmup_keys == {
+            PairKey(
+                topk=topk,
+                score_bits=32,
+                id_bits=20,
+                local_id_bits=0,
+                cp_interleave=1,
+                prev_rank_bits=0,
+                full_world_size=0,
+                return_packed=True,
+            ),
+            PairKey(
+                topk=topk,
+                score_bits=32,
+                id_bits=20,
+                local_id_bits=0,
+                cp_interleave=1,
+                prev_rank_bits=0,
+                full_world_size=0,
+                return_packed=False,
+            ),
+        }
 
 
 def test_512k_w8_compact_32bit_ceiling_zero_overlap():
