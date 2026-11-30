@@ -714,7 +714,7 @@ class CompilationConfig:
     """For YOCO models (e.g. DeepSeek-V4.1), PIECEWISE graphs with at least this
     many padded tokens trim the decoder replay batch; must exceed the replay
     window (128), below which nothing trims. Independent of the replay graph
-    capture sizes; eager steps still trim."""
+    capture sizes; eager steps and token-parallel graphs still trim."""
 
     # Inductor capture
     compile_sizes: list[int | str] | None = None

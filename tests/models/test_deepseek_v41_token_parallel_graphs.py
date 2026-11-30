@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """DeepSeek-V4.1 token-parallel steps in PIECEWISE CUDA graphs: which steps
-shard, who sets the layers' mode, and what runs in the graph breaks."""
+shard, who sets the layers' mode, what runs in the graph breaks, and which
+continuation chunks the graphs take."""
 
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 import torch
 
@@ -17,7 +19,10 @@ from vllm.models.deepseek_v41.decoder_replay_layers import (
     ReplayBatch,
 )
 from vllm.models.deepseek_v41.nvidia import model as dsv41
-from vllm.models.deepseek_v41.nvidia.model_state import DeepseekV41ModelState
+from vllm.models.deepseek_v41.nvidia.model_state import (
+    DeepseekV41ModelState,
+    graph_trim_threshold,
+)
 
 ENV = "VLLM_DSV41_TOKEN_PARALLEL_MIN_TOKENS"
 
@@ -151,3 +156,46 @@ def test_token_parallel_hand_off_gathers_what_the_replay_batch_needs(monkeypatch
     )
     assert dsv41.DeepseekV4Model._replay_token_parallel(model, *states) == ("shards",)
     model._replay_from_shards.assert_called_once_with(*states)
+
+
+@pytest.mark.parametrize(
+    "computed,num_tokens,piecewise,expected",
+    [
+        (0, 1000, True, False),  # a prompt's first chunk replays every row it computes
+        (1000, 1000, True, True),  # a continuation before the tail reads skipped rows
+        (3800, 1000, True, True),  # inside the tail's first window
+        (3900, 1000, True, False),  # past it: every row in its window replayed
+        # A PIECEWISE graph that breaks out to the replay batch hides them too.
+        (1000, 2000, True, False),
+        (1000, 2000, False, True),  # FULL prefill graphs keep every row
+    ],
+)
+def test_continuations_reading_skipped_rows_run_eager(
+    computed, num_tokens, piecewise, expected
+):
+    state = object.__new__(DeepseekV41ModelState)
+    state._skip_tail_min_remaining = 1000  # tail starts at token 3000
+    state._piecewise_prefill = piecewise
+    layers = DecoderReplayLayers(900, MagicMock(), MagicMock(), set(), "swa_first")
+    layers.trim_threshold = 2000
+    state.decoder_replay_layers = layers
+    assert (
+        state.requires_eager(
+            np.array([4000, 50]),
+            np.array([computed, 0]),
+            np.array([True, True]),
+            num_tokens,
+        )
+        is expected
+    )
+
+
+@pytest.mark.parametrize(
+    "token_parallel_min,expected", [(None, 768), (513, 513), (1025, 768)]
+)
+def test_token_parallel_graphs_break_out_to_the_replay_batch(
+    token_parallel_min, expected
+):
+    assert graph_trim_threshold(768, 128, token_parallel_min) == expected
+    with pytest.raises(ValueError, match="must exceed the replay window"):
+        graph_trim_threshold(128, 128, token_parallel_min)

@@ -2188,6 +2188,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 batch_req_state.prefill_len_np,
                 batch_req_state.num_computed_prefill_tokens_np,
                 batch_req_state.is_prefilling_np,
+                num_toks,
             )
         )
         skip_compiled = False

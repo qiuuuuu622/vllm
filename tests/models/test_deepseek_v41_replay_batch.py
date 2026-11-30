@@ -831,26 +831,3 @@ def test_token_parallel_compressed_slots_match_the_shards(
         )
         shards.append(out)
     assert torch.equal(full, torch.cat(shards))
-
-
-@pytest.mark.parametrize(
-    "computed,expected",
-    [
-        (0, False),  # a prompt's first chunk replays every row it computes
-        (1000, True),  # a continuation before the tail reads skipped rows
-        (3800, True),  # inside the tail's first window
-        (3900, False),  # past it: every row in its window replayed
-    ],
-)
-def test_continuations_reading_skipped_rows_run_eager(computed, expected):
-    from vllm.models.deepseek_v41.nvidia.model_state import DeepseekV41ModelState
-
-    state = object.__new__(DeepseekV41ModelState)
-    state._skip_tail_min_remaining = 1000  # tail starts at token 3000
-    state.decoder_replay_layers = SimpleNamespace(window=900)
-    assert (
-        state.requires_eager(
-            np.array([4000, 50]), np.array([computed, 0]), np.array([True, True])
-        )
-        is expected
-    )
