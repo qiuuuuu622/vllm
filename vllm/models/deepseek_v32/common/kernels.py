@@ -983,14 +983,16 @@ def fused_q(
     has_indexer: bool = True,
     index_rope_interleave: bool = False,
     quantize_mqa: bool = True,
+    q_pe_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fuse the MQA-query and indexer-query RoPE/quantization.
 
     Returns `(index_q_fp8, index_weights_out, mqa_q)`. When `quantize_mqa`
     is True (FlashInfer sparse, fp8 query) `mqa_q` is a single fp8 tensor
-    packing `[ql_nope; q_pe]`. When False (FlashMLA sparse, bf16 query) it is
-    the RoPE'd `q_pe` in bf16; the caller pairs it with `ql_nope` as the
-    `(ql_nope, q_pe)` tuple the backend expects.
+    packing `[ql_nope; q_pe]`. When False (bf16 query) it is the RoPE'd
+    `q_pe` in bf16; passing a pre-allocated strided tail view via `q_pe_out`
+    (e.g. `mqa_q_buf[..., kv_lora_rank:]`) writes RoPE'd `q_pe` directly into
+    a contiguous `[ql_nope; q_pe]` buffer without a subsequent `torch.cat`.
     """
     assert positions.ndim == 1
     assert positions.dtype == torch.int64
@@ -1015,6 +1017,33 @@ def fused_q(
     assert index_weights is not None
     num_index_q_heads = index_q.shape[1]
     index_q_head_dim = index_q.shape[2]
+    if quantize_mqa:
+        assert q_pe_out is None, "q_pe_out is only supported when quantize_mqa=False"
+        # fp8 path: pack [ql_nope; q_pe] into a single fp8 tensor.
+        mqa_q_fp8 = torch.empty(
+            q_pe.shape[0],
+            q_pe.shape[1],
+            ql_nope.shape[2] + q_pe.shape[2],
+            dtype=_FP8_DTYPE,
+            device=q_pe.device,
+        )
+        # Placeholder; pid 0 packs q_pe into mqa_q_fp8 instead.
+        q_pe_out_buf = mqa_q_fp8
+        mqa_q = mqa_q_fp8
+    else:
+        # bf16 path: write the RoPE'd q_pe into the caller's tail view or a
+        # standalone buffer when no pre-allocated view is supplied.
+        if q_pe_out is None:
+            q_pe_out_buf = torch.empty_like(q_pe)
+        else:
+            assert q_pe_out.shape == q_pe.shape
+            assert q_pe_out.dtype == q_pe.dtype
+            assert q_pe_out.device == q_pe.device
+            assert q_pe_out.stride(2) == 1
+            q_pe_out_buf = q_pe_out
+        mqa_q_fp8 = q_pe_out_buf  # unused placeholder for the fp8 pack pointer
+        mqa_q = q_pe_out_buf
+
     # fused_q is shared with the ROCm path, and the CuTeDSL module imports
     # cutlass at module scope, so only reach for it on CUDA.
     cutedsl_kernel: Callable[..., None] | None = None
@@ -1030,26 +1059,10 @@ def fused_q(
             ql_nope,
             has_indexer=has_indexer,
             quantize_mqa=quantize_mqa,
+            q_pe_out=None if quantize_mqa else q_pe_out_buf,
         ):
             cutedsl_kernel = fused_q_cutedsl
     grid_heads = max(mqa_grid_heads, num_index_q_heads)
-    if quantize_mqa:
-        # fp8 path: pack [ql_nope; q_pe] into a single fp8 tensor.
-        mqa_q_fp8 = torch.empty(
-            q_pe.shape[0],
-            q_pe.shape[1],
-            ql_nope.shape[2] + q_pe.shape[2],
-            dtype=_FP8_DTYPE,
-            device=q_pe.device,
-        )
-        # Placeholder; pid 0 packs q_pe into mqa_q_fp8 instead.
-        q_pe_out = mqa_q_fp8
-        mqa_q = mqa_q_fp8
-    else:
-        # bf16 path: only the RoPE'd q_pe is produced; ql_nope used directly.
-        q_pe_out = torch.empty_like(q_pe)
-        mqa_q_fp8 = q_pe_out  # unused placeholder for the fp8 pack pointer
-        mqa_q = q_pe_out
 
     index_q_fp8 = torch.empty_like(index_q, dtype=_FP8_DTYPE)
     index_weights_out = torch.empty_like(index_weights, dtype=torch.float32)
@@ -1107,9 +1120,9 @@ def fused_q(
         q_scale,
         ql_nope.shape[2],
         triton.next_power_of_2(ql_nope.shape[2]),
-        q_pe_out,
-        q_pe_out.stride(0),
-        q_pe_out.stride(1),
+        q_pe_out_buf,
+        q_pe_out_buf.stride(0),
+        q_pe_out_buf.stride(1),
         index_weights,
         index_weights.stride(0),
         index_weights_softmax_scale,

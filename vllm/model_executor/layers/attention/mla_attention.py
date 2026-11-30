@@ -1543,6 +1543,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             mqa_pe_padded.copy_(mqa_q_pe)
             mqa_q_pe = mqa_pe_padded
 
+        precat_bf16 = False
         if fused_q_heads is not None:
             mqa_q = rocm_aiter_ops.fused_bf16_bmm_cat_quant_pad_mla(
                 mqa_q_nope, self.W_UK_T, mqa_q_pe, self._q_scale, fused_q_heads
@@ -1585,6 +1586,15 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             W_UK_T = self.W_UK_T_dcp_qrep if qrep_decode else self.W_UK_T
             assert W_UK_T is not None
             _, _, L = W_UK_T.shape
+            need_cat_for_dcp = (
+                gather_query
+                and self.impl.dcp_world_size > 1
+                and (
+                    not self.use_pcp
+                    or self.impl.dcp_world_size > self.impl.pcp_world_size
+                )
+            )
+            use_quant_query = fp8_attention and self.impl.supports_quant_query_input
 
             if self.q_pad_num_heads is not None:
                 mqa_ql_nope = mqa_q_nope.new_empty((self.q_pad_num_heads, B, L))
@@ -1593,21 +1603,16 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 torch.bmm(mqa_q_nope, W_UK_T, out=mqa_ql_nope)
                 # Convert from (N, B, L) to (B, N, L)
                 mqa_ql_nope = mqa_ql_nope.transpose(0, 1)
-            elif (
-                fp8_attention
-                and self.impl.supports_quant_query_input
-                and mqa_q_pe.shape[-1] > 0
-            ):
+            elif (use_quant_query or need_cat_for_dcp) and mqa_q_pe.shape[-1] > 0:
                 # Concatenate in place: the bmm writes the NoPE columns of
                 # the token-major (B, N, L + R) query and the RoPE part is
-                # copied beside it, so the FP8 query op quantizes one
-                # contiguous tensor instead of concatenating first (that
-                # concat is ~1 ms per layer of a 32k-token prefill).
+                # copied beside it, avoiding a full (L + R) torch.cat copy.
                 R = mqa_q_pe.shape[-1]
                 mqa_q_cat = mqa_q_nope.new_empty((B, N, L + R))
                 torch.bmm(mqa_q_nope, W_UK_T, out=mqa_q_cat[..., :L].transpose(0, 1))
                 mqa_q_cat[..., L:].copy_(mqa_q_pe)
                 mqa_ql_nope, mqa_q_pe = mqa_q_cat, mqa_q_pe[..., :0]
+                precat_bf16 = not use_quant_query
             else:
                 # Write the (N, B, L) bmm result straight into a
                 # token-major (B, N, L) buffer so the MQA query is already
@@ -1626,6 +1631,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 mqa_q = self._decode_concat_quant_fp8_op(
                     mqa_ql_nope, mqa_q_pe, self._q_scale
                 )
+            elif precat_bf16:
+                mqa_q = mqa_ql_nope
             else:
                 mqa_q = (mqa_ql_nope, mqa_q_pe)
         if not gather_query:

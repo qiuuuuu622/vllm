@@ -485,10 +485,29 @@ class DeepseekV32Attention(MLAAttention):
         )
         q = self.q_b_proj(q_c)[0].view(-1, q_heads, self.qk_head_dim)
         q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
+        mqa_q_buf: torch.Tensor | None = None
+        q_pe_out: torch.Tensor | None = None
         if prepare_mqa_query:
             w_uk_t = self.W_UK_T_dcp_qrep if self.dcp_q_replicate else self.W_UK_T
             assert w_uk_t is not None
-            ql_nope = torch.bmm(q_nope.transpose(0, 1), w_uk_t).transpose(0, 1)
+            if not self._fp8_query:
+                # Pre-allocate the contiguous [T, H, L + R] MQA query so the
+                # W_UK_T BMM writes ql_nope in place and fused_q writes RoPE'd
+                # q_pe into the tail, avoiding a downstream torch.cat copy.
+                mqa_q_buf = torch.empty(
+                    (
+                        q_nope.shape[0],
+                        q_heads,
+                        self.kv_lora_rank + self.qk_rope_head_dim,
+                    ),
+                    dtype=q_nope.dtype,
+                    device=q_nope.device,
+                )
+                ql_nope = mqa_q_buf[..., : self.kv_lora_rank]
+                torch.bmm(q_nope.transpose(0, 1), w_uk_t, out=ql_nope.transpose(0, 1))
+                q_pe_out = mqa_q_buf[..., self.kv_lora_rank :]
+            else:
+                ql_nope = torch.bmm(q_nope.transpose(0, 1), w_uk_t).transpose(0, 1)
         else:
             ql_nope = q_nope
 
@@ -512,7 +531,10 @@ class DeepseekV32Attention(MLAAttention):
             has_indexer=has_indexer,
             index_rope_interleave=self._index_rope_interleave,
             quantize_mqa=self._fp8_query and prepare_mqa_query,
+            q_pe_out=q_pe_out,
         )
+        if mqa_q_buf is not None:
+            mqa_q = mqa_q_buf
 
         self._sparse_indexer_and_attn(
             positions,
@@ -625,6 +647,12 @@ class DeepseekV32Attention(MLAAttention):
         dcp_q_replicate = getattr(self, "dcp_q_replicate", False)
         if num_actual > 0 and self._use_sparse_mha(attn_metadata):
             assert kv_c is not None and k_pe is not None
+            rope_dim = q_pe.shape[-1]
+            mqa_q_pe = (
+                mqa_q[..., mqa_q.shape[-1] - rope_dim :]
+                if mqa_q.shape[-1] > rope_dim
+                else mqa_q
+            )
             mha_q_nope = q_nope
             if dcp_q_replicate:
                 q_b_proj = cast(DCPGroupColumnParallelLinear, self.q_b_proj)
@@ -632,13 +660,13 @@ class DeepseekV32Attention(MLAAttention):
                 mha_q_pe = (
                     self.rotary_emb(positions, q_b_proj._local_view(q_pe))[0]
                     if mqa_q.dtype != q_pe.dtype
-                    else q_b_proj._local_view(mqa_q)
+                    else q_b_proj._local_view(mqa_q_pe)
                 )
             else:
                 mha_q_pe = (
                     self.rotary_emb(positions, q_pe)[0]
                     if mqa_q.dtype != q_pe.dtype
-                    else mqa_q
+                    else mqa_q_pe
                 )
             mha_q = torch.cat((mha_q_nope, mha_q_pe), dim=-1)
             self.forward_impl(
@@ -662,8 +690,8 @@ class DeepseekV32Attention(MLAAttention):
 
             if self._fp8_kv_needs_view:
                 kv_cache = kv_cache.view(current_platform.fp8_dtype())
-            if self._fp8_query:
-                # FlashInfer sparse: single packed fp8 query.
+            if self._fp8_query or mqa_q.shape[-1] == ql_nope.shape[-1] + q_pe.shape[-1]:
+                # Packed [ql_nope; q_pe] (fp8 or pre-allocated zero-copy bf16).
                 mqa_q_arg: torch.Tensor | tuple[torch.Tensor, torch.Tensor] = mqa_q[
                     :num_actual
                 ]
