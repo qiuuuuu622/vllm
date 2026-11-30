@@ -10,7 +10,10 @@ from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_scheduler import (
     NixlBaseConnectorScheduler,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import ReqId
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+    NixlConnectorMetadata,
+    ReqId,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import (
     kv_lease_extension,
 )
@@ -200,6 +203,21 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             # Only trigger 1 KV transfer per request.
             params["do_remote_prefill"] = False
             params["_remote_blocks_processed"] = True
+
+    def build_early_load_meta(
+        self, metadata: NixlConnectorMetadata
+    ) -> NixlConnectorMetadata | None:
+        """Move the step's pulls, and the heartbeats that renew their leases
+        first, to a metadata the workers start once the step is scheduled."""
+        if not metadata.reqs_to_recv and not metadata.heartbeat_by_engine:
+            return None
+        early = NixlConnectorMetadata()
+        early.reqs_to_recv, metadata.reqs_to_recv = metadata.reqs_to_recv, {}
+        early.heartbeat_by_engine, metadata.heartbeat_by_engine = (
+            metadata.heartbeat_by_engine,
+            {},
+        )
+        return early
 
     def set_direct_load_prefix_blocks(
         self, req_id: ReqId, prefix_blocks: Mapping[int, int]
