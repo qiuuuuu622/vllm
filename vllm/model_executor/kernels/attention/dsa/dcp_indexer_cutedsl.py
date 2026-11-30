@@ -53,38 +53,123 @@ def dcp_topk_id_bits(num_positions: int) -> int:
     return max(1, min(32, (num_positions - 1).bit_length()))
 
 
+_COMPACT_MAX_LOCAL_ID_BITS = 18
+_COMPACT_MIN_SCORE_BITS = 32 - _COMPACT_MAX_LOCAL_ID_BITS
+
+
 def stable_topk_from_gathered_candidates_cutedsl(
     gathered: torch.Tensor,
     topk: int,
     out: torch.Tensor | None = None,
     score_bits: int = 32,
     id_bits: int = 32,
+    local_id_bits: int = 0,
+    cp_interleave: int = 1,
 ) -> torch.Tensor:
     """Select each row's global top-`topk` from all ranks' candidates.
 
-    `gathered` is rank-major `[world_size, rows, topk, 2]`, as produced by a
-    dim-0 all-gather of each rank's `[rows, topk, 2]` candidates, and is read
-    in place: a dim-1 gather into `[rows, world_size * topk, 2]` would cost a
-    full reorder copy. The key ranks only the high `score_bits` of each score
-    (see `dcp_topk_score_bits`) and the low `id_bits` of each id.
+    `gathered` is rank-major `[world_size, rows, topk, 2]` fp32 pairs (legacy
+    8-byte wire) or `[world_size, rows, topk]` int32 words when
+    `local_id_bits > 0` (compact 4-byte wire, where high `score_bits` bits hold
+    the ordered score key and low `local_id_bits` bits hold each rank's local KV
+    id, reconstructed to global id via `(src_rank, local_id, cp_interleave)`).
+    It is read in place without a dim-1 reorder copy. The key ranks only the
+    high `score_bits` of each score and the low `id_bits` of each id.
     """
-    assert gathered.dim() == 4 and gathered.shape[2:] == (topk, 2), (
-        f"Expected [world_size, rows, {topk}, 2] candidates, "
-        f"got {tuple(gathered.shape)}"
-    )
-    assert gathered.stride(-1) == 1 and gathered.stride(-2) == 2, (
-        f"Candidate pairs must be contiguous, got strides {gathered.stride()}"
-    )
+    if local_id_bits > 0:
+        assert gathered.dim() == 3 and gathered.shape[2] == topk, (
+            f"Expected [world_size, rows, {topk}] compact candidates, "
+            f"got {tuple(gathered.shape)}"
+        )
+        assert gathered.dtype == torch.int32, (
+            f"Expected torch.int32 compact candidates, got {gathered.dtype}"
+        )
+        assert gathered.stride(-1) == 1, (
+            f"Compact candidates must be contiguous in last dim, "
+            f"got strides {gathered.stride()}"
+        )
+        assert (
+            _COMPACT_MIN_SCORE_BITS <= score_bits <= 31
+            and 1 <= local_id_bits <= _COMPACT_MAX_LOCAL_ID_BITS
+            and score_bits + local_id_bits <= 32
+        ), f"Invalid compact wire layout: {score_bits=}, {local_id_bits=}"
+        assert cp_interleave > 0, f"Expected cp_interleave > 0, got {cp_interleave}"
+    else:
+        assert gathered.dim() == 4 and gathered.shape[2:] == (topk, 2), (
+            f"Expected [world_size, rows, {topk}, 2] candidates, "
+            f"got {tuple(gathered.shape)}"
+        )
+        assert gathered.stride(-1) == 1 and gathered.stride(-2) == 2, (
+            f"Candidate pairs must be contiguous, got strides {gathered.stride()}"
+        )
     if out is None:
         out = torch.empty(
             (gathered.shape[1], topk),
             dtype=torch.int32,
             device=gathered.device,
         )
+    if gathered.shape[1] == 0:
+        return out
     _STABLE_TOPK_FROM_GATHERED_CANDIDATES_KERNEL(
-        gathered, out, topk=topk, score_bits=score_bits, id_bits=id_bits
+        gathered,
+        out,
+        topk=topk,
+        score_bits=score_bits,
+        id_bits=id_bits,
+        local_id_bits=local_id_bits,
+        cp_interleave=cp_interleave,
     )
     return out
+
+
+def pack_dcp_topk_candidates_compact_cutedsl(
+    logits: torch.Tensor,
+    topk_indices: torch.Tensor,
+    packed: torch.Tensor,
+    wire_score_bits: int,
+    local_id_bits: int,
+    row_starts: torch.Tensor | None = None,
+) -> None:
+    """Pack each rank's local top-k candidates into 4-byte `int32` words.
+
+    High `wire_score_bits` bits store the order-preserving unsigned score key
+    (clamped to >=1 for valid candidates; 0 marks invalid `-1` candidates) and
+    low `local_id_bits` bits store the rank-local KV position.
+    """
+    assert packed.dim() == 2 and packed.shape == topk_indices.shape, (
+        f"Expected compact packed shape {tuple(topk_indices.shape)}, "
+        f"got {tuple(packed.shape)}"
+    )
+    assert packed.dtype == torch.int32, (
+        f"Expected torch.int32 compact packed tensor, got {packed.dtype}"
+    )
+    assert (
+        _COMPACT_MIN_SCORE_BITS <= wire_score_bits <= 31
+        and 1 <= local_id_bits <= _COMPACT_MAX_LOCAL_ID_BITS
+        and wire_score_bits + local_id_bits <= 32
+    ), f"Invalid compact wire layout: {wire_score_bits=}, {local_id_bits=}"
+    if topk_indices.shape[0] == 0:
+        return
+    topk = topk_indices.shape[1]
+    row_starts_arg = row_starts if row_starts is not None else topk_indices
+    _PACK_DCP_TOPK_CANDIDATES_COMPACT_KERNEL(
+        logits,
+        topk_indices,
+        packed,
+        row_starts_arg,
+        logits_stride0=logits.stride(0),
+        logits_stride1=logits.stride(1),
+        topk_stride0=topk_indices.stride(0),
+        topk_stride1=topk_indices.stride(1),
+        packed_stride0=packed.stride(0),
+        packed_stride1=packed.stride(1),
+        num_cols=logits.shape[1],
+        wire_score_bits=wire_score_bits,
+        local_id_bits=local_id_bits,
+        has_row_starts=row_starts is not None,
+        topk=topk,
+        block_size=512,
+    )
 
 
 def pack_dcp_topk_candidates_cutedsl(
@@ -298,6 +383,200 @@ class PackDCPTopkCandidatesKernel(
         )
 
 
+class PackDCPTopkCandidatesCompactKernel(
+    VllmTritonJitKernel["PackDCPTopkCandidatesCompactKernel.CompileKey"]
+):
+    @dataclass(frozen=True, slots=True)
+    class CompileKey:
+        wire_score_bits: int
+        local_id_bits: int
+        has_row_starts: bool
+        topk: int
+        block_size: int
+
+    @staticmethod
+    @triton.jit(
+        do_not_specialize=[
+            "logits_stride0",
+            "logits_stride1",
+            "topk_stride0",
+            "topk_stride1",
+            "packed_stride0",
+            "packed_stride1",
+            "num_cols",
+        ]
+    )
+    def kernel(
+        logits,
+        topk_indices,
+        packed,
+        row_starts,
+        logits_stride0,
+        logits_stride1,
+        topk_stride0,
+        topk_stride1,
+        packed_stride0,
+        packed_stride1,
+        num_cols,
+        WIRE_SCORE_BITS: tl.constexpr,
+        LOCAL_ID_BITS: tl.constexpr,
+        HAS_ROW_STARTS: tl.constexpr,
+        TOPK: tl.constexpr,
+        BLOCK_SIZE: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        tile = tl.program_id(1)
+        cols = tile * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = cols < TOPK
+
+        local_idx = tl.load(
+            topk_indices + row * topk_stride0 + cols * topk_stride1,
+            mask=mask,
+            other=-1,
+        )
+        valid = local_idx >= 0
+        safe_local_idx = tl.maximum(local_idx, 0)
+
+        row_start = 0
+        if HAS_ROW_STARTS:
+            row_start = tl.load(row_starts + row)
+
+        score_col = safe_local_idx + row_start
+        score_col = tl.minimum(score_col, tl.maximum(num_cols - 1, 0))
+        score = tl.load(
+            logits + row * logits_stride0 + score_col * logits_stride1,
+            mask=mask & valid,
+            other=-float("inf"),
+        )
+
+        # Convert FP32 score bits to an unsigned order-preserving uint32:
+        # invert all bits for negative floats, flip bit 31 for non-negative.
+        bits_i32 = score.to(tl.int32, bitcast=True)
+        bits_u32 = bits_i32.to(tl.uint32, bitcast=True)
+        one_u32 = tl.cast(1, tl.uint32)
+        zero_u32 = tl.cast(0, tl.uint32)
+        sign_bit = one_u32 << 31
+        all_ones = zero_u32 - one_u32
+        sign_mask = tl.where(bits_i32 < 0, all_ones, sign_bit)
+        ordered = bits_u32 ^ sign_mask
+
+        shift_u32 = tl.cast(32 - WIRE_SCORE_BITS, tl.uint32)
+        score_field = ordered >> shift_u32
+        # Reserve score_field == 0 exclusively for invalid (-1) candidates;
+        # all finite floats and +/-inf already have score_field >= 1 for
+        # WIRE_SCORE_BITS >= 10 (only negative NaNs can map to 0).
+        score_field = tl.where(score_field == zero_u32, one_u32, score_field)
+
+        local_id_mask = (1 << LOCAL_ID_BITS) - 1
+        local_id_u32 = safe_local_idx.to(tl.uint32) & tl.cast(local_id_mask, tl.uint32)
+        packed_word = (score_field << shift_u32) | local_id_u32
+        packed_word = tl.where(valid, packed_word, zero_u32)
+
+        tl.store(
+            packed + row * packed_stride0 + cols * packed_stride1,
+            packed_word.to(tl.int32, bitcast=True),
+            mask=mask,
+        )
+
+    def dispatch(
+        self,
+        *,
+        has_row_starts: bool,
+        **compile_key_fields: int,
+    ) -> CompileKey:
+        return self.CompileKey(
+            **compile_key_fields,
+            has_row_starts=has_row_starts,
+        )
+
+    def get_warmup_keys(self, vllm_config: Any) -> list[CompileKey]:
+        dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
+        if dcp_world_size <= 1:
+            return []
+        topk, cp_interleave = _dcp_merge_topk_and_interleave(vllm_config)
+        if topk <= 0:
+            return []
+        model_config = vllm_config.model_config
+        kpool = getattr(model_config.hf_text_config, "index_kpool", None) or 1
+        logits_dtype = getattr(
+            torch,
+            vllm_config.attention_config.resolve_indexer_logits_dtype("float32"),
+        )
+        from vllm.model_executor.layers.sparse_attn_indexer import (
+            dcp_topk_compact_wire_spec,
+        )
+
+        spec = dcp_topk_compact_wire_spec(
+            model_config.max_model_len // kpool,
+            dcp_world_size,
+            cp_interleave,
+            logits_dtype,
+        )
+        if spec is None:
+            return []
+        return self._trace_dispatch(self.dispatch)(
+            wire_score_bits=spec.wire_score_bits,
+            local_id_bits=spec.local_id_bits,
+            has_row_starts=(False, True),
+            topk=topk,
+            block_size=512,
+        )
+
+    def warmup_inputs(self, compile_key: CompileKey) -> dict[str, Any]:
+        fp32_ptr = TritonWarmupTensor(torch.float32)
+        int32_ptr = TritonWarmupTensor(torch.int32)
+        return dict(
+            logits=fp32_ptr,
+            topk_indices=TritonWarmupTensor(torch.int32, shape=(1, compile_key.topk)),
+            packed=int32_ptr,
+            row_starts_arg=int32_ptr,
+            logits_stride0=1,
+            logits_stride1=1,
+            topk_stride0=1,
+            topk_stride1=1,
+            packed_stride0=1,
+            packed_stride1=1,
+            num_cols=1,
+            wire_score_bits=compile_key.wire_score_bits,
+            local_id_bits=compile_key.local_id_bits,
+            has_row_starts=compile_key.has_row_starts,
+            topk=compile_key.topk,
+            block_size=compile_key.block_size,
+        )
+
+    @kernel_launcher
+    def __call__(
+        self,
+        logits: torch.Tensor,
+        topk_indices: torch.Tensor,
+        packed: torch.Tensor,
+        row_starts_arg: torch.Tensor,
+        *,
+        logits_stride0: int,
+        logits_stride1: int,
+        topk_stride0: int,
+        topk_stride1: int,
+        packed_stride0: int,
+        packed_stride1: int,
+        num_cols: int,
+        wire_score_bits: int,
+        local_id_bits: int,
+        has_row_starts: bool,
+        topk: int,
+        block_size: int,
+    ) -> LaunchSpec:
+        grid = (topk_indices.shape[0], triton.cdiv(topk, block_size))
+        return grid, dict(
+            row_starts=row_starts_arg,
+            WIRE_SCORE_BITS=wire_score_bits,
+            LOCAL_ID_BITS=local_id_bits,
+            HAS_ROW_STARTS=has_row_starts,
+            TOPK=topk,
+            BLOCK_SIZE=block_size,
+            num_warps=8,
+        )
+
+
 class StableTopKFromGatheredCandidatesKernel(
     VllmCuTeDSLJitKernel["StableTopKFromGatheredCandidatesKernel.CompileKey"]
 ):
@@ -313,10 +592,15 @@ class StableTopKFromGatheredCandidatesKernel(
         topk: int
         num_candidates: int
         # The key holds the top score_bits of the score (16 for upcast BF16
-        # logits, whose low half is zero) and the id_bits that hold every
-        # token id, so the radix never spends a pass on constant bits.
+        # logits, whose low half is zero; wire_score_bits for compact 4B wire)
+        # and the id_bits that hold every token id, so the radix never spends a
+        # pass on constant bits.
         score_bits: int = 32
         id_bits: int = 32
+        # When local_id_bits > 0, gathered is compact 4B [world_size, rows,
+        # topk] int32 words and global_id is reconstructed per rank.
+        local_id_bits: int = 0
+        cp_interleave: int = 1
 
     @staticmethod
     def kernel(compile_key: CompileKey) -> Any:
@@ -326,15 +610,27 @@ class StableTopKFromGatheredCandidatesKernel(
         key_bits = StableTopKFromGatheredCandidatesKernel.key_bits
         score_bits = compile_key.score_bits
         id_bits = compile_key.id_bits
+        local_id_bits = compile_key.local_id_bits
+        cp_interleave = compile_key.cp_interleave
+        compact = local_id_bits > 0
         assert 0 < score_bits <= 32 and 0 < id_bits <= 32
+        if compact:
+            assert (
+                _COMPACT_MIN_SCORE_BITS <= score_bits <= 31
+                and 1 <= local_id_bits <= _COMPACT_MAX_LOCAL_ID_BITS
+                and score_bits + local_id_bits <= 32
+                and cp_interleave > 0
+            )
         used_bits = score_bits + id_bits
         radix_passes = (used_bits + radix_bits - 1) // radix_bits
         final_radix_bits = used_bits - radix_bits * (radix_passes - 1)
         id_shift = key_bits - used_bits
         id_mask = (1 << id_bits) - 1
+        local_id_mask = (1 << local_id_bits) - 1 if compact else 0
         hist_chunks = StableTopKFromGatheredCandidatesKernel.hist_chunks
         warps_per_block = StableTopKFromGatheredCandidatesKernel.warps_per_block
         topk = compile_key.topk
+        world_size = compile_key.num_candidates // topk
         assert hist_bins == 1 << radix_bits
         assert compile_key.num_candidates % tb_size == 0, (
             "StableTopKFromGatheredCandidatesKernel requires candidate count "
@@ -394,20 +690,90 @@ class StableTopKFromGatheredCandidatesKernel(
 
             return prefix + warp_scratch[0, warp_id]
 
-        @cute.jit
-        def stable_key(score: Float32, token_id: Int32) -> Uint64:
-            bits = recast_val(score, Uint32)
-            mask = Uint32(0x80000000)
-            if (bits & Uint32(0x80000000)) != Uint32(0):
-                mask = Uint32(0xFFFFFFFF)
-            score_key = Uint64((bits ^ mask) >> Uint32(32 - score_bits)) << Uint64(
-                key_bits - score_bits
-            )
-            id_key = Uint64(~Uint32(token_id) & Uint32(id_mask)) << Uint64(id_shift)
-            key = score_key | id_key
-            if token_id < Int32(0):
-                key = Uint64(0)
-            return key
+        if compact:
+            if cp_interleave == 1:
+
+                @cute.jit
+                def reconstruct_global_id(
+                    local_id: Uint32, rank_offset: Uint32
+                ) -> Uint32:
+                    return local_id * Uint32(world_size) + rank_offset
+
+            elif (cp_interleave & (cp_interleave - 1)) == 0:
+                interleave_shift = cp_interleave.bit_length() - 1
+                interleave_mask = cp_interleave - 1
+
+                @cute.jit
+                def reconstruct_global_id(
+                    local_id: Uint32, rank_offset: Uint32
+                ) -> Uint32:
+                    return (
+                        (local_id >> Uint32(interleave_shift))
+                        * Uint32(world_size * cp_interleave)
+                        + rank_offset
+                        + (local_id & Uint32(interleave_mask))
+                    )
+
+            else:
+
+                @cute.jit
+                def reconstruct_global_id(
+                    local_id: Uint32, rank_offset: Uint32
+                ) -> Uint32:
+                    return (
+                        (local_id // Uint32(cp_interleave))
+                        * Uint32(world_size * cp_interleave)
+                        + rank_offset
+                        + (local_id % Uint32(cp_interleave))
+                    )
+
+            @cute.jit
+            def load_key(
+                input: cute.Tensor,
+                src_rank: Int32,
+                row: Int32,
+                cand: Int32,
+            ) -> Uint64:
+                raw_word = Int32(input[src_rank, row, cand])
+                word = recast_val(raw_word, Uint32)
+                score_field = word >> Uint32(32 - score_bits)
+                local_id = word & Uint32(local_id_mask)
+                rank_offset = Uint32(src_rank) * Uint32(cp_interleave)
+                global_id = reconstruct_global_id(local_id, rank_offset)
+                score_key = Uint64(score_field) << Uint64(key_bits - score_bits)
+                id_key = Uint64(~global_id & Uint32(id_mask)) << Uint64(id_shift)
+                key = score_key | id_key
+                if score_field == Uint32(0):
+                    key = Uint64(0)
+                return key
+
+        else:
+
+            @cute.jit
+            def stable_key(score: Float32, token_id: Int32) -> Uint64:
+                bits = recast_val(score, Uint32)
+                mask = Uint32(0x80000000)
+                if (bits & Uint32(0x80000000)) != Uint32(0):
+                    mask = Uint32(0xFFFFFFFF)
+                score_key = Uint64((bits ^ mask) >> Uint32(32 - score_bits)) << Uint64(
+                    key_bits - score_bits
+                )
+                id_key = Uint64(~Uint32(token_id) & Uint32(id_mask)) << Uint64(id_shift)
+                key = score_key | id_key
+                if token_id < Int32(0):
+                    key = Uint64(0)
+                return key
+
+            @cute.jit
+            def load_key(
+                input: cute.Tensor,
+                src_rank: Int32,
+                row: Int32,
+                cand: Int32,
+            ) -> Uint64:
+                score = Float32(input[src_rank, row, cand, 0])
+                token_id = Int32(input[src_rank, row, cand, 1])
+                return stable_key(score, token_id)
 
         @cute.jit
         def prefix_matches(
@@ -540,7 +906,8 @@ class StableTopKFromGatheredCandidatesKernel(
 
         @cute.kernel
         def device_kernel(input: cute.Tensor, out: cute.Tensor):
-            # input is rank-major [world_size, rows, topk, 2].
+            # input is rank-major [world_size, rows, topk, 2] fp32 pairs or
+            # [world_size, rows, topk] int32 words in compact 4B mode.
             row, _, _ = cute.arch.block_idx()
             tid, _, _ = cute.arch.thread_idx()
             output_row = out[row, None]
@@ -556,9 +923,7 @@ class StableTopKFromGatheredCandidatesKernel(
             for key_idx in cutlass.range_constexpr(keys_per_thread):
                 src_rank = Int32((key_idx * tb_size) // topk)
                 cand = tid + Int32((key_idx * tb_size) % topk)
-                score = Float32(input[src_rank, row, cand, 0])
-                token_id = Int32(input[src_rank, row, cand, 1])
-                keys[key_idx] = stable_key(score, token_id)
+                keys[key_idx] = load_key(input, src_rank, row, cand)
 
             if tid == Int32(0):
                 committed_count_smem.store(Int32(0))
@@ -615,39 +980,72 @@ class StableTopKFromGatheredCandidatesKernel(
         dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
         if dcp_world_size <= 1:
             return []
-        topk, _ = _dcp_merge_topk_and_interleave(vllm_config)
+        topk, cp_interleave = _dcp_merge_topk_and_interleave(vllm_config)
         # The merge only runs with topk in (512, 1024, 2048): whole tb_size
         # slices of each rank's candidates.
         if topk <= 0 or topk % self.tb_size != 0:
             return []
         model_config = vllm_config.model_config
         kpool = getattr(model_config.hf_text_config, "index_kpool", None) or 1
-        logits_dtype = vllm_config.attention_config.resolve_indexer_logits_dtype(
-            "float32"
+        num_positions = model_config.max_model_len // kpool
+        logits_dtype = getattr(
+            torch,
+            vllm_config.attention_config.resolve_indexer_logits_dtype("float32"),
         )
+        from vllm.model_executor.layers.sparse_attn_indexer import (
+            dcp_topk_compact_wire_spec,
+        )
+
+        compact_spec = dcp_topk_compact_wire_spec(
+            num_positions, dcp_world_size, cp_interleave, logits_dtype
+        )
+        if compact_spec is not None:
+            return self._trace_dispatch(self.dispatch)(
+                topk=topk,
+                num_candidates=topk * dcp_world_size,
+                score_bits=compact_spec.wire_score_bits,
+                id_bits=dcp_topk_id_bits(num_positions),
+                local_id_bits=compact_spec.local_id_bits,
+                cp_interleave=cp_interleave,
+            )
         return self._trace_dispatch(self.dispatch)(
             topk=topk,
             num_candidates=topk * dcp_world_size,
-            score_bits=dcp_topk_score_bits(getattr(torch, logits_dtype)),
+            score_bits=dcp_topk_score_bits(logits_dtype),
             # Candidate ids are positions (pool ids for kpool) in max_model_len.
-            id_bits=dcp_topk_id_bits(model_config.max_model_len // kpool),
+            id_bits=dcp_topk_id_bits(num_positions),
+            local_id_bits=0,
+            cp_interleave=1,
         )
 
     def warmup_inputs(self, compile_key: CompileKey) -> tuple[Any, ...]:
         num_rows = cute.sym_int()
-        # Rank-major [world_size, rows, topk, 2] candidates.
         world_size = compile_key.num_candidates // compile_key.topk
-        gathered = cute.runtime.make_fake_tensor(
-            Float32,
-            (world_size, num_rows, compile_key.topk, 2),
-            stride=(
-                cute.sym_int64(divisibility=2),
-                cute.sym_int64(divisibility=2),
-                2,
-                1,
-            ),
-            assumed_align=8,
-        )
+        if compile_key.local_id_bits > 0:
+            # Rank-major [world_size, rows, topk] compact 4B candidates.
+            gathered = cute.runtime.make_fake_tensor(
+                Int32,
+                (world_size, num_rows, compile_key.topk),
+                stride=(
+                    cute.sym_int64(divisibility=1),
+                    cute.sym_int64(divisibility=1),
+                    1,
+                ),
+                assumed_align=4,
+            )
+        else:
+            # Rank-major [world_size, rows, topk, 2] candidates.
+            gathered = cute.runtime.make_fake_tensor(
+                Float32,
+                (world_size, num_rows, compile_key.topk, 2),
+                stride=(
+                    cute.sym_int64(divisibility=2),
+                    cute.sym_int64(divisibility=2),
+                    2,
+                    1,
+                ),
+                assumed_align=8,
+            )
         out = make_fake_tensor(
             Int32,
             (num_rows, compile_key.topk),
@@ -664,15 +1062,20 @@ class StableTopKFromGatheredCandidatesKernel(
         topk: int,
         score_bits: int = 32,
         id_bits: int = 32,
+        local_id_bits: int = 0,
+        cp_interleave: int = 1,
     ) -> CuTeDSLLaunchSpec[CompileKey]:
         compile_key = self.dispatch(
             topk=topk,
             num_candidates=gathered.shape[0] * topk,
             score_bits=score_bits,
             id_bits=id_bits,
+            local_id_bits=local_id_bits,
+            cp_interleave=cp_interleave if local_id_bits > 0 else 1,
         )
         return compile_key, (gathered, out)
 
 
 _PACK_DCP_TOPK_CANDIDATES_KERNEL = PackDCPTopkCandidatesKernel()
+_PACK_DCP_TOPK_CANDIDATES_COMPACT_KERNEL = PackDCPTopkCandidatesCompactKernel()
 _STABLE_TOPK_FROM_GATHERED_CANDIDATES_KERNEL = StableTopKFromGatheredCandidatesKernel()
