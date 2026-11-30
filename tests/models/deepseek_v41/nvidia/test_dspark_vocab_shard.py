@@ -14,6 +14,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from tests.v1.worker.test_gpu_vocab_shard import DEVICE
 from vllm.config import set_current_vllm_config
 from vllm.model_executor import parameter as param_mod
 from vllm.model_executor.layers import logits_processor as lp_mod
@@ -41,7 +42,7 @@ VOCAB, HIDDEN, RANK, TP = 4103, 32, 16, 4
 
 
 class _DequantW4A16:
-    """The W4A16 GEMM on CPU: dequantize, then multiply."""
+    """The W4A16 GEMM as dequantize, then multiply."""
 
     def process_weights_after_loading(self, layer: nn.Module) -> None:
         pass
@@ -61,6 +62,7 @@ def _lm_head(rank: int, weight: torch.Tensor, nvfp4: bool) -> ParallelLMHead:
     """Rank `rank`'s lm_head, or the NVFP4 copy that
     draft_lm_head_quantization="nvfp4" gives the drafter."""
     with ExitStack() as stack:
+        stack.enter_context(torch.device(weight.device))
         for module in (vpe_mod, param_mod):
             for name, value in (("rank", rank), ("world_size", TP)):
                 stack.enter_context(
@@ -106,7 +108,10 @@ def _causal_lm(
     model.lm_head = head
     model.logits_processor = _processor()
     if markov_w2 is not None:
-        w2 = ParallelLMHead(VOCAB, RANK, params_dtype=markov_w2.dtype, disable_tp=True)
+        with torch.device(markov_w2.device):
+            w2 = ParallelLMHead(
+                VOCAB, RANK, params_dtype=markov_w2.dtype, disable_tp=True
+            )
         w2.weight_loader(w2.weight, markov_w2)
         model.model = SimpleNamespace(
             norm=lambda h: h * 2, markov_head=SimpleNamespace(markov_w2=w2)
@@ -131,9 +136,9 @@ def _resolve(draft: nn.Module, target: nn.Module, draft_topk: int | None = None)
 @pytest.mark.parametrize("nvfp4", [False, True])
 def test_draft_logits_local_follow_target_partition(monkeypatch, nvfp4: bool):
     torch.manual_seed(0)
-    weight = torch.randn(VOCAB, HIDDEN).to(torch.bfloat16)
-    w2 = torch.randn(VOCAB, RANK).to(torch.bfloat16)
-    hidden = torch.randn(3, HIDDEN).to(torch.bfloat16)
+    weight = torch.randn(VOCAB, HIDDEN, device=DEVICE).to(torch.bfloat16)
+    w2 = torch.randn(VOCAB, RANK, device=DEVICE).to(torch.bfloat16)
+    hidden = torch.randn(3, HIDDEN, device=DEVICE).to(torch.bfloat16)
     # Each rank's local logits are what it computes before the TP gather.
     monkeypatch.setattr(lp_mod, "tensor_model_parallel_all_gather", lambda t: t)
     shards = []
