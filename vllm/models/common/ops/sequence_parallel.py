@@ -96,6 +96,39 @@ def fp8_token_quant_runs_cuda_kernel() -> bool:
     return current_platform.is_cuda() and QuantFP8.enabled()
 
 
+def sp_all_gather_packed_fp8(
+    packed: torch.Tensor,
+    hidden: int,
+    num_tokens: int,
+    orig_dtype: torch.dtype,
+) -> "QuantizedActivation":
+    """All-gather pre-packed `[rows, hidden + FP8_ROW_SCALE_BYTES]` uint8 FP8
+    rows and unpack into a `QuantizedActivation`."""
+    from vllm import envs
+    from vllm.model_executor.layers.fusion.quant_activation import (
+        QuantizedActivation,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kFp8DynamicTokenSym,
+    )
+    from vllm.platforms import current_platform
+    from vllm.triton_utils import HAS_TRITON
+
+    gathered = tp_all_gather(packed)[:num_tokens]
+    if HAS_TRITON and current_platform.is_cuda() and not envs.VLLM_BATCH_INVARIANT:
+        from vllm.models.common.ops.fp8_token_quant import unpack_sp_fp8_rows_pdl
+
+        return unpack_sp_fp8_rows_pdl(gathered, hidden, orig_dtype)
+    fp8_dtype = current_platform.fp8_dtype()
+    return QuantizedActivation(
+        data=gathered[:, :hidden].view(fp8_dtype).contiguous(),
+        scale=gathered[:, hidden : hidden + 4].view(torch.float32).contiguous(),
+        orig_dtype=orig_dtype,
+        orig_shape=torch.Size((num_tokens, hidden)),
+        quant_key=kFp8DynamicTokenSym,
+    )
+
+
 def sp_all_gather_input(
     x: torch.Tensor,
     consumer: torch.nn.Module,
@@ -114,12 +147,6 @@ def sp_all_gather_input(
     if not (fp8_rows and takes_fp8_token_rows(consumer)):
         return sp_all_gather(x)[:num_tokens]
     from vllm import _custom_ops as ops
-    from vllm.model_executor.layers.fusion.quant_activation import (
-        QuantizedActivation,
-    )
-    from vllm.model_executor.layers.quantization.utils.quant_utils import (
-        kFp8DynamicTokenSym,
-    )
     from vllm.platforms import current_platform
 
     fp8_dtype = current_platform.fp8_dtype()
@@ -131,14 +158,7 @@ def sp_all_gather_input(
         x, use_per_token_if_dynamic=True, output=packed[:, :hidden].view(fp8_dtype)
     )
     packed[:, hidden : hidden + 4].view(torch.float32).copy_(scale)
-    gathered = tp_all_gather(packed)[:num_tokens]
-    return QuantizedActivation(
-        data=gathered[:, :hidden].view(fp8_dtype).contiguous(),
-        scale=gathered[:, hidden : hidden + 4].view(torch.float32).contiguous(),
-        orig_dtype=x.dtype,
-        orig_shape=torch.Size((num_tokens, hidden)),
-        quant_key=kFp8DynamicTokenSym,
-    )
+    return sp_all_gather_packed_fp8(packed, hidden, num_tokens, x.dtype)
 
 
 # Below this many tokens per rank the pipelined copy-engine all-gather costs

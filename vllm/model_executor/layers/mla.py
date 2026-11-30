@@ -9,7 +9,14 @@ from vllm.config import CacheConfig
 from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.layers.attention import MLAAttention
 from vllm.model_executor.layers.quantization import QuantizationConfig
-from vllm.models.common.ops import fused_q_kv_rmsnorm
+from vllm.models.common.ops import (
+    fused_q_kv_rmsnorm,
+    fused_q_kv_rmsnorm_fp8_quant,
+)
+from vllm.models.common.ops.fp8_token_quant import (
+    can_pdl_fp8_token_quant,
+    per_token_fp8_quant_pdl,
+)
 from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
@@ -183,7 +190,16 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
                 "q_b_proj is required when q_lora_rank is not None"
             )
 
-            qkv_lora = self.fused_qkv_a_proj(hidden_states)[0]
+            qkv_in = (
+                per_token_fp8_quant_pdl(hidden_states)
+                if hidden_states.ndim == 2
+                and hidden_states.stride(1) == 1
+                and can_pdl_fp8_token_quant(
+                    self.fused_qkv_a_proj, hidden_states.shape[1]
+                )
+                else hidden_states
+            )
+            qkv_lora = self.fused_qkv_a_proj(qkv_in)[0]
             q_c, kv_lora = qkv_lora.split(
                 [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
                 dim=-1,
@@ -206,15 +222,36 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
         kv_c, k_pe = kv_lora.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
         if self.fuse_qkv_rmsnorm and q_c is not None:
             # Fuse q_a + kv_a RMSNorm into one kernel launch (q_c is still the
-            # pre-norm projection output here).
+            # pre-norm projection output here). When q_b_proj (and sparse
+            # indexer.wq_b, if active) accept dynamic per-token FP8 inputs,
+            # emit q_c quantized once and share it across both projections.
             assert self.q_a_layernorm is not None
-            q_proj_input, kv_c_normed = fused_q_kv_rmsnorm(
-                q_c,
-                kv_c,
-                self.q_a_layernorm.weight.data,
-                self.kv_a_layernorm.weight.data,
-                self.q_a_layernorm.variance_epsilon,
+            use_indexer = bool(self.indexer and self.is_sparse and not self.skip_topk)
+            indexer_wq_b = getattr(self.indexer, "wq_b", None) if use_indexer else None
+            fuse_q_fp8 = can_pdl_fp8_token_quant(q_proj_layer, q_c.shape[1]) and (
+                not use_indexer
+                or (
+                    getattr(self.indexer, "accepts_quantized_qr", False)
+                    and indexer_wq_b is not None
+                    and can_pdl_fp8_token_quant(indexer_wq_b, q_c.shape[1])
+                )
             )
+            if fuse_q_fp8:
+                q_proj_input, kv_c_normed = fused_q_kv_rmsnorm_fp8_quant(
+                    q_c,
+                    kv_c,
+                    self.q_a_layernorm.weight.data,
+                    self.kv_a_layernorm.weight.data,
+                    self.q_a_layernorm.variance_epsilon,
+                )
+            else:
+                q_proj_input, kv_c_normed = fused_q_kv_rmsnorm(
+                    q_c,
+                    kv_c,
+                    self.q_a_layernorm.weight.data,
+                    self.kv_a_layernorm.weight.data,
+                    self.q_a_layernorm.variance_epsilon,
+                )
             q_c = q_proj_input
         else:
             kv_c_normed = self.kv_a_layernorm(kv_c)
@@ -257,4 +294,12 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
 
         if skip_o_proj:
             return attn_out
-        return self.o_proj(attn_out)[0]
+        o_in = (
+            per_token_fp8_quant_pdl(attn_out)
+            if attn_out.ndim == 2
+            and attn_out.stride(1) == 1
+            and getattr(self.o_proj, "input_is_parallel", True)
+            and can_pdl_fp8_token_quant(self.o_proj, attn_out.shape[1])
+            else attn_out
+        )
+        return self.o_proj(o_in)[0]

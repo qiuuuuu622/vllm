@@ -23,6 +23,7 @@ from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
     low_batch_bf16_gemm,
     register_low_batch_shape,
 )
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import LayerNorm, RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -50,7 +51,14 @@ from vllm.model_executor.models.deepseek_v2 import (
     yarn_get_mscale,
 )
 from vllm.model_executor.utils import maybe_disable_graph_partition, refill_derived
-from vllm.models.common.ops import fused_q_kv_rmsnorm
+from vllm.models.common.ops import (
+    fused_q_kv_rmsnorm,
+    fused_q_kv_rmsnorm_fp8_quant,
+)
+from vllm.models.common.ops.fp8_token_quant import (
+    can_pdl_fp8_token_quant,
+    per_token_fp8_quant_pdl,
+)
 from vllm.models.common.ops.sequence_parallel import sp_all_gather
 from vllm.models.glm5next.common.sparse_indexer import (
     MXFP4_BLOCK_SIZE,
@@ -454,10 +462,12 @@ class Indexer(nn.Module):
             gate_score = F.linear(hidden_states, self.index_kpool_compress_gate)
         return k, weights, gate_score
 
+    accepts_quantized_qr = True
+
     def forward(
         self,
         hidden_states: torch.Tensor,
-        qr: torch.Tensor,
+        qr: torch.Tensor | QuantizedActivation,
         positions,
         rotary_emb,
         projected_inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
@@ -777,7 +787,14 @@ class Glm5NextMLAAttention(nn.Module):
         self, hidden_states: torch.Tensor, positions: torch.Tensor
     ) -> torch.Tensor:
         assert self.q_lora_rank is not None and self.indexer is not None
-        qkv, _ = self.fused_qkv_a_proj(hidden_states)
+        qkv_in = (
+            per_token_fp8_quant_pdl(hidden_states)
+            if hidden_states.ndim == 2
+            and hidden_states.stride(1) == 1
+            and can_pdl_fp8_token_quant(self.fused_qkv_a_proj, hidden_states.shape[1])
+            else hidden_states
+        )
+        qkv, _ = self.fused_qkv_a_proj(qkv_in)
         k, weights, gate_score = self.indexer.project_inputs(hidden_states)
         # Reinterpret the FP32 head gates to preserve their precision in BF16 storage.
         projections = (qkv, k, gate_score, weights.view(torch.bfloat16))
@@ -788,14 +805,25 @@ class Glm5NextMLAAttention(nn.Module):
         q_c, kv_c, k_pe = qkv.split(
             [self.q_lora_rank, self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
         )
-        q_c, kv_c = fused_q_kv_rmsnorm(
-            q_c,
-            kv_c,
-            self.q_a_layernorm.weight.data,
-            self.kv_a_layernorm.weight.data,
-            self.q_a_layernorm.variance_epsilon,
-        )
-        q = self.q_b_proj(q_c)[0].view(-1, self.num_local_heads, self.qk_head_dim)
+        if can_pdl_fp8_token_quant(
+            self.q_b_proj, q_c.shape[1]
+        ) and can_pdl_fp8_token_quant(self.indexer.wq_b, q_c.shape[1]):
+            q_c_in, kv_c = fused_q_kv_rmsnorm_fp8_quant(
+                q_c,
+                kv_c,
+                self.q_a_layernorm.weight.data,
+                self.kv_a_layernorm.weight.data,
+                self.q_a_layernorm.variance_epsilon,
+            )
+        else:
+            q_c_in, kv_c = fused_q_kv_rmsnorm(
+                q_c,
+                kv_c,
+                self.q_a_layernorm.weight.data,
+                self.kv_a_layernorm.weight.data,
+                self.q_a_layernorm.variance_epsilon,
+            )
+        q = self.q_b_proj(q_c_in)[0].view(-1, self.num_local_heads, self.qk_head_dim)
         k_pe = k_pe.unsqueeze(1)
         if self.rotary_emb is not None:
             q[..., self.qk_nope_head_dim :], k_pe = self.rotary_emb(
@@ -804,7 +832,7 @@ class Glm5NextMLAAttention(nn.Module):
         # The indexer op only needs a full-length tensor for its shape/device.
         self.indexer(
             qkv,
-            q_c,
+            q_c_in,
             positions,
             self.indexer_rope_emb,
             projected_inputs=(k, weights_bits.view(torch.float32), gate_score),
@@ -817,4 +845,12 @@ class Glm5NextMLAAttention(nn.Module):
             k_pe,
             output_shape=(positions.shape[0], self.num_local_heads * self.v_head_dim),
         )
-        return self.o_proj(attn_out)[0]
+        o_in = (
+            per_token_fp8_quant_pdl(attn_out)
+            if attn_out.ndim == 2
+            and attn_out.stride(1) == 1
+            and getattr(self.o_proj, "input_is_parallel", True)
+            and can_pdl_fp8_token_quant(self.o_proj, attn_out.shape[1])
+            else attn_out
+        )
+        return self.o_proj(o_in)[0]

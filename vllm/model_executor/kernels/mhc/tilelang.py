@@ -1302,6 +1302,456 @@ direct_register_custom_op(
     fake_impl=_mhc_fused_post_pre_tilelang_fake,
 )
 
+
+def mhc_pre_tilelang_fp8(
+    residual: torch.Tensor,
+    fn: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    rms_eps: float,
+    hc_pre_eps: float,
+    hc_sinkhorn_eps: float,
+    hc_post_mult_value: float,
+    sinkhorn_repeat: int,
+    norm_weight: torch.Tensor,
+    norm_eps: float = 1e-6,
+    write_bf16: bool = True,
+    fp8_row_pad: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fused mHC pre + RMSNorm + dynamic per-token FP8 quantization.
+
+    When `fp8_row_pad > 0` (e.g. `FP8_ROW_SCALE_BYTES = 16`), `fp8_out` is a
+    `(T, H + fp8_row_pad)` uint8 tensor with each row's fp32 scale stored at
+    bytes `[H, H + 4)`, and `scale_out` is a view of that scale column.
+    """
+    from vllm.model_executor.kernels.mhc.tilelang_kernels import (
+        _MHC_PRE_BIG_FUSE_FP8_TILELANG_KERNEL,
+    )
+
+    assert residual.dtype == torch.bfloat16
+    assert norm_weight.dtype == torch.bfloat16
+    if not norm_weight.is_contiguous():
+        norm_weight = norm_weight.contiguous()
+
+    hc_mult = residual.shape[-2]
+    hidden_size = residual.shape[-1]
+    hc_hidden_size = hc_mult * hidden_size
+    hc_mult2 = hc_mult * hc_mult
+    outer_shape = residual.shape[:-2]
+    residual_flat = residual.view(-1, hc_mult, hidden_size)
+    num_tokens = residual_flat.shape[0]
+
+    post_mix = torch.empty(
+        num_tokens, hc_mult, dtype=torch.float32, device=residual.device
+    )
+    comb_mix = torch.empty(
+        num_tokens, hc_mult2, dtype=torch.float32, device=residual.device
+    )
+    layer_input = torch.empty(
+        num_tokens,
+        hidden_size if write_bf16 else 0,
+        dtype=torch.bfloat16,
+        device=residual.device,
+    )
+    if fp8_row_pad > 0:
+        assert fp8_row_pad >= 4 and (hidden_size + fp8_row_pad) % 4 == 0
+        packed = torch.empty(
+            num_tokens,
+            hidden_size + fp8_row_pad,
+            dtype=torch.uint8,
+            device=residual.device,
+        )
+        fp8_arg = packed.view(torch.float8_e4m3fn)
+        scale_arg = packed.view(torch.float32)
+        scale_col = hidden_size // 4
+        dummy_li = (
+            torch.empty(
+                num_tokens, hidden_size, dtype=torch.bfloat16, device=residual.device
+            )
+            if not write_bf16
+            else layer_input
+        )
+        fp8_ret: torch.Tensor = packed
+        scale_ret: torch.Tensor = packed[:, hidden_size : hidden_size + 4].view(
+            torch.float32
+        )
+    else:
+        fp8_arg = torch.empty(
+            num_tokens, hidden_size, dtype=torch.float8_e4m3fn, device=residual.device
+        )
+        scale_arg = torch.empty(
+            num_tokens, 1, dtype=torch.float32, device=residual.device
+        )
+        scale_col = 0
+        dummy_li = layer_input
+        fp8_ret = fp8_arg
+        scale_ret = scale_arg
+
+    if num_tokens > 0:
+        chunk = _resolve_mhc_l2_chunk_tokens(num_tokens)
+        step = max(num_tokens, 1) if chunk is None else chunk
+        for start in range(0, num_tokens, step):
+            end = num_tokens if chunk is None else min(start + chunk, num_tokens)
+            res_p = residual_flat if chunk is None else residual_flat[start:end]
+            if not res_p.is_contiguous():
+                res_p = res_p.contiguous()
+            gemm_out_mul, gemm_out_sqrsum = _hc_prenorm_gemm_outputs(
+                res_p.view(end - start, hc_hidden_size),
+                fn,
+                hidden_size=hidden_size,
+                hc_mult=hc_mult,
+            )
+            _MHC_PRE_BIG_FUSE_FP8_TILELANG_KERNEL(
+                gemm_out_mul,
+                gemm_out_sqrsum,
+                hc_scale,
+                hc_base,
+                res_p,
+                post_mix if chunk is None else post_mix[start:end],
+                comb_mix if chunk is None else comb_mix[start:end],
+                dummy_li if chunk is None else dummy_li[start:end],
+                fp8_arg if chunk is None else fp8_arg[start:end],
+                scale_arg if chunk is None else scale_arg[start:end],
+                norm_weight,
+                rms_eps,
+                hc_pre_eps,
+                hc_sinkhorn_eps,
+                hc_post_mult_value,
+                sinkhorn_repeat,
+                norm_eps,
+                scale_col=scale_col,
+                write_bf16=write_bf16,
+            )
+
+    return (
+        post_mix.view(*outer_shape, hc_mult, 1),
+        comb_mix.view(*outer_shape, hc_mult, hc_mult),
+        layer_input.view(*outer_shape, hidden_size) if write_bf16 else layer_input,
+        fp8_ret,
+        scale_ret,
+    )
+
+
+def _mhc_pre_tilelang_fp8_fake(
+    residual: torch.Tensor,
+    fn: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    rms_eps: float,
+    hc_pre_eps: float,
+    hc_sinkhorn_eps: float,
+    hc_post_mult_value: float,
+    sinkhorn_repeat: int,
+    norm_weight: torch.Tensor,
+    norm_eps: float = 1e-6,
+    write_bf16: bool = True,
+    fp8_row_pad: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    hc_mult = residual.shape[-2]
+    hidden_size = residual.shape[-1]
+    outer_shape = residual.shape[:-2]
+    num_tokens = residual.numel() // (hc_mult * hidden_size)
+    post_mix = torch.empty(
+        *outer_shape, hc_mult, 1, dtype=torch.float32, device=residual.device
+    )
+    comb_mix = torch.empty(
+        *outer_shape, hc_mult, hc_mult, dtype=torch.float32, device=residual.device
+    )
+    layer_input = torch.empty(
+        (*outer_shape, hidden_size) if write_bf16 else (num_tokens, 0),
+        dtype=torch.bfloat16,
+        device=residual.device,
+    )
+    if fp8_row_pad > 0:
+        packed = torch.empty(
+            num_tokens,
+            hidden_size + fp8_row_pad,
+            dtype=torch.uint8,
+            device=residual.device,
+        )
+        return (
+            post_mix,
+            comb_mix,
+            layer_input,
+            packed,
+            packed[:, hidden_size : hidden_size + 4].view(torch.float32),
+        )
+    fp8_out = torch.empty(
+        num_tokens, hidden_size, dtype=torch.float8_e4m3fn, device=residual.device
+    )
+    scale_out = torch.empty(num_tokens, 1, dtype=torch.float32, device=residual.device)
+    return post_mix, comb_mix, layer_input, fp8_out, scale_out
+
+
+def mhc_fused_post_pre_tilelang_fp8(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    post_layer_mix: torch.Tensor,
+    comb_res_mix: torch.Tensor,
+    fn: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    rms_eps: float,
+    hc_pre_eps: float,
+    hc_sinkhorn_eps: float,
+    hc_post_mult_value: float,
+    sinkhorn_repeat: int,
+    norm_weight: torch.Tensor,
+    norm_eps: float = 1e-6,
+    write_bf16: bool = True,
+    fp8_row_pad: int = 0,
+) -> tuple[
+    torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
+]:
+    """Fused mHC post + pre + RMSNorm + dynamic per-token FP8 quantization."""
+    from vllm.model_executor.kernels.mhc.tilelang_kernels import (
+        _MHC_FUSED_TILELANG_KERNEL,
+        _MHC_POST_TILELANG_KERNEL,
+        _MHC_PRE_BIG_FUSE_FP8_TILELANG_KERNEL,
+        mhc_fused_post_pre_split_config,
+    )
+
+    assert residual.dtype == torch.bfloat16
+    assert norm_weight.dtype == torch.bfloat16
+    if not norm_weight.is_contiguous():
+        norm_weight = norm_weight.contiguous()
+
+    hc_mult = residual.shape[-2]
+    hidden_size = residual.shape[-1]
+    hc_hidden_size = hc_mult * hidden_size
+    hc_mult2 = hc_mult * hc_mult
+    hc_mult3 = hc_mult * 2 + hc_mult2
+    outer_shape = residual.shape[:-2]
+
+    residual_flat = residual.view(-1, hc_mult, hidden_size)
+    num_tokens = residual_flat.shape[0]
+    x_flat = x.view(num_tokens, hidden_size)
+    post_layer_mix_flat = post_layer_mix.view(num_tokens, hc_mult)
+    comb_res_mix_flat = comb_res_mix.view(num_tokens, hc_mult, hc_mult)
+
+    post_mix_cur = torch.empty(
+        num_tokens, hc_mult, dtype=torch.float32, device=residual.device
+    )
+    comb_mix_cur = torch.empty(
+        num_tokens, hc_mult2, dtype=torch.float32, device=residual.device
+    )
+    layer_input_cur = torch.empty(
+        num_tokens,
+        hidden_size if write_bf16 else 0,
+        dtype=torch.bfloat16,
+        device=residual.device,
+    )
+    if fp8_row_pad > 0:
+        assert fp8_row_pad >= 4 and (hidden_size + fp8_row_pad) % 4 == 0
+        packed = torch.empty(
+            num_tokens,
+            hidden_size + fp8_row_pad,
+            dtype=torch.uint8,
+            device=residual.device,
+        )
+        fp8_arg = packed.view(torch.float8_e4m3fn)
+        scale_arg = packed.view(torch.float32)
+        scale_col = hidden_size // 4
+        # TileLang requires a valid contiguous buffer pointer even when
+        # write_bf16=False; alias contiguous x_flat (never written in that mode).
+        dummy_li = x_flat if not write_bf16 else layer_input_cur
+        fp8_ret: torch.Tensor = packed
+        scale_ret: torch.Tensor = packed[:, hidden_size : hidden_size + 4].view(
+            torch.float32
+        )
+    else:
+        fp8_arg = torch.empty(
+            num_tokens, hidden_size, dtype=torch.float8_e4m3fn, device=residual.device
+        )
+        scale_arg = torch.empty(
+            num_tokens, 1, dtype=torch.float32, device=residual.device
+        )
+        scale_col = 0
+        dummy_li = layer_input_cur
+        fp8_ret = fp8_arg
+        scale_ret = scale_arg
+
+    if num_tokens == 0:
+        residual_cur = torch.empty_like(residual_flat)
+    else:
+        fused_config = mhc_fused_post_pre_split_config(num_tokens, hidden_size, hc_mult)
+        if fused_config is not None:
+            gemm_out_mul, gemm_out_sqrsum, residual_cur = _MHC_FUSED_TILELANG_KERNEL(
+                comb_res_mix_flat,
+                residual_flat,
+                post_layer_mix_flat,
+                x_flat,
+                fn.view(hc_mult3, hc_mult, hidden_size),
+                hc_mult,
+                hidden_size,
+                hc_mult3,
+            )
+            _MHC_PRE_BIG_FUSE_FP8_TILELANG_KERNEL(
+                gemm_out_mul,
+                gemm_out_sqrsum,
+                hc_scale,
+                hc_base,
+                residual_cur,
+                post_mix_cur,
+                comb_mix_cur,
+                dummy_li,
+                fp8_arg,
+                scale_arg,
+                norm_weight,
+                rms_eps,
+                hc_pre_eps,
+                hc_sinkhorn_eps,
+                hc_post_mult_value,
+                sinkhorn_repeat,
+                norm_eps,
+                scale_col=scale_col,
+                write_bf16=write_bf16,
+            )
+        else:
+            residual_cur = torch.empty_like(residual_flat)
+            default_chunk = (
+                None
+                if envs.VLLM_MHC_TILELANG_L2_CHUNK_TOKENS > 0
+                else _l2_token_chunk(
+                    residual.device, hc_hidden_size * residual.element_size()
+                )
+            )
+            chunk = _resolve_mhc_l2_chunk_tokens(
+                num_tokens, default_chunk=default_chunk
+            )
+            step = max(num_tokens, 1) if chunk is None else chunk
+            for start in range(0, num_tokens, step):
+                end = num_tokens if chunk is None else min(start + chunk, num_tokens)
+                comb_res_p = (
+                    comb_res_mix_flat if chunk is None else comb_res_mix_flat[start:end]
+                )
+                prev_p = residual_flat if chunk is None else residual_flat[start:end]
+                post_l_p = (
+                    post_layer_mix_flat
+                    if chunk is None
+                    else post_layer_mix_flat[start:end]
+                )
+                x_p = x_flat if chunk is None else x_flat[start:end]
+                res_p = residual_cur if chunk is None else residual_cur[start:end]
+                _MHC_POST_TILELANG_KERNEL(
+                    comb_res_p,
+                    prev_p,
+                    post_l_p,
+                    x_p,
+                    res_p,
+                    hc_mult,
+                    hidden_size,
+                )
+                gemm_out_mul, gemm_out_sqrsum = _hc_prenorm_gemm_outputs(
+                    res_p.view(end - start, hc_hidden_size),
+                    fn,
+                    hidden_size=hidden_size,
+                    hc_mult=hc_mult,
+                )
+                _MHC_PRE_BIG_FUSE_FP8_TILELANG_KERNEL(
+                    gemm_out_mul,
+                    gemm_out_sqrsum,
+                    hc_scale,
+                    hc_base,
+                    res_p,
+                    post_mix_cur if chunk is None else post_mix_cur[start:end],
+                    comb_mix_cur if chunk is None else comb_mix_cur[start:end],
+                    dummy_li if chunk is None else dummy_li[start:end],
+                    fp8_arg if chunk is None else fp8_arg[start:end],
+                    scale_arg if chunk is None else scale_arg[start:end],
+                    norm_weight,
+                    rms_eps,
+                    hc_pre_eps,
+                    hc_sinkhorn_eps,
+                    hc_post_mult_value,
+                    sinkhorn_repeat,
+                    norm_eps,
+                    scale_col=scale_col,
+                    write_bf16=write_bf16,
+                )
+
+    return (
+        residual_cur.view(*outer_shape, hc_mult, hidden_size),
+        post_mix_cur.view(*outer_shape, hc_mult, 1),
+        comb_mix_cur.view(*outer_shape, hc_mult, hc_mult),
+        layer_input_cur.view(*outer_shape, hidden_size)
+        if write_bf16
+        else layer_input_cur,
+        fp8_ret,
+        scale_ret,
+    )
+
+
+def _mhc_fused_post_pre_tilelang_fp8_fake(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    post_layer_mix: torch.Tensor,
+    comb_res_mix: torch.Tensor,
+    fn: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    rms_eps: float,
+    hc_pre_eps: float,
+    hc_sinkhorn_eps: float,
+    hc_post_mult_value: float,
+    sinkhorn_repeat: int,
+    norm_weight: torch.Tensor,
+    norm_eps: float = 1e-6,
+    write_bf16: bool = True,
+    fp8_row_pad: int = 0,
+) -> tuple[
+    torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
+]:
+    hc_mult = residual.shape[-2]
+    hidden_size = residual.shape[-1]
+    outer_shape = residual.shape[:-2]
+    num_tokens = residual.numel() // (hc_mult * hidden_size)
+    residual_cur = torch.empty_like(residual)
+    post_mix = torch.empty(
+        *outer_shape, hc_mult, 1, dtype=torch.float32, device=residual.device
+    )
+    comb_mix = torch.empty(
+        *outer_shape, hc_mult, hc_mult, dtype=torch.float32, device=residual.device
+    )
+    layer_input = torch.empty(
+        (*outer_shape, hidden_size) if write_bf16 else (num_tokens, 0),
+        dtype=torch.bfloat16,
+        device=residual.device,
+    )
+    if fp8_row_pad > 0:
+        packed = torch.empty(
+            num_tokens,
+            hidden_size + fp8_row_pad,
+            dtype=torch.uint8,
+            device=residual.device,
+        )
+        return (
+            residual_cur,
+            post_mix,
+            comb_mix,
+            layer_input,
+            packed,
+            packed[:, hidden_size : hidden_size + 4].view(torch.float32),
+        )
+    fp8_out = torch.empty(
+        num_tokens, hidden_size, dtype=torch.float8_e4m3fn, device=residual.device
+    )
+    scale_out = torch.empty(num_tokens, 1, dtype=torch.float32, device=residual.device)
+    return residual_cur, post_mix, comb_mix, layer_input, fp8_out, scale_out
+
+
+direct_register_custom_op(
+    op_name="mhc_pre_tilelang_fp8",
+    op_func=mhc_pre_tilelang_fp8,
+    mutates_args=[],
+    fake_impl=_mhc_pre_tilelang_fp8_fake,
+)
+direct_register_custom_op(
+    op_name="mhc_fused_post_pre_tilelang_fp8",
+    op_func=mhc_fused_post_pre_tilelang_fp8,
+    mutates_args=[],
+    fake_impl=_mhc_fused_post_pre_tilelang_fp8_fake,
+)
 direct_register_custom_op(
     op_name="hc_head_fused_kernel_tilelang",
     op_func=hc_head_fused_kernel_tilelang,
