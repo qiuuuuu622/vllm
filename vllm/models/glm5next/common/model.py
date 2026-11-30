@@ -826,6 +826,7 @@ class Glm5NextDecoderLayer(nn.Module):
         residual: torch.Tensor | None = None,
         post: torch.Tensor | None = None,
         comb: torch.Tensor | None = None,
+        output_rows: torch.Tensor | None = None,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor | None,
@@ -837,10 +838,18 @@ class Glm5NextDecoderLayer(nn.Module):
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
 
-            attn_output = self.self_attn(
-                hidden_states=hidden_states,
-                positions=positions,
-            )
+            if output_rows is not None:
+                attn_output = self.self_attn(
+                    hidden_states=hidden_states,
+                    positions=positions,
+                    output_rows=output_rows,
+                )
+                residual = residual[output_rows]
+            else:
+                attn_output = self.self_attn(
+                    hidden_states=hidden_states,
+                    positions=positions,
+                )
             hidden_states, residual = self.post_attention_layernorm(
                 attn_output, residual=residual
             )
@@ -1286,9 +1295,26 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         inputs_embeds: torch.Tensor | None = None,
         **kwargs,
     ) -> torch.Tensor:
+        embed_reduced_to_sp = False
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
+            elif (
+                self.is_sequence_parallel
+                and 0 not in self.aux_hidden_state_layers
+                and type(self.embed_tokens) is VocabParallelEmbedding
+                and self.embed_tokens.tp_size > 1
+                and self.embed_tokens.reduce_results
+                and self.embed_tokens.parallel_group is None
+                and input_ids is not None
+                and input_ids.ndim == 1
+                and self.embed_tokens.weight.dtype
+                in (torch.bfloat16, torch.float16, torch.float32)
+            ):
+                hidden_states = sp_reduce_scatter(
+                    self.embed_tokens(input_ids, reduce_results=False)
+                )
+                embed_reduced_to_sp = True
             else:
                 hidden_states = self.embed_input_ids(input_ids)
             residual = None
@@ -1308,7 +1334,11 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
             aux_hidden_states.append(hidden_states.clone())
 
         # Later PP stages receive the previous stage's SP shards.
-        if self.is_sequence_parallel and get_pp_group().is_first_rank:
+        if (
+            self.is_sequence_parallel
+            and get_pp_group().is_first_rank
+            and not embed_reduced_to_sp
+        ):
             hidden_states = sp_shard(hidden_states)
 
         for idx, layer in enumerate(self._active_layers, start=self.start_layer):

@@ -1020,6 +1020,15 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         if cache is not None and cache.runtime.is_group_leader:
             cache.prepare_group_for_batch(attn_metadata)
 
+    def update_kv_cache_only(
+        self,
+        kv_c_normed: torch.Tensor,
+        k_pe: torch.Tensor,
+    ) -> None:
+        """Write KV cache entries (with KV connector hooks) without running
+        attention. Used when a drafter prefill only synchronizes KV state."""
+        _mla_kv_cache_update_only(self.layer_name, kv_c_normed, k_pe)
+
     def forward(
         self,
         q: torch.Tensor,
@@ -1882,6 +1891,31 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             torch.bmm(x, self.W_UV, out=out.transpose(0, 1))
 
         self._apply_lora_projection(lora_input, out, is_query=False)
+
+
+@maybe_transfer_kv_layer
+def _mla_kv_cache_update_only(
+    layer_name: LayerNameType,
+    kv_c_normed: torch.Tensor,
+    k_pe: torch.Tensor,
+) -> None:
+    resolved_name = _resolve_layer_name(layer_name)
+    attn_metadata, layer, kv_cache, layer_slot_mapping = get_attention_context(
+        resolved_name
+    )
+    layer.prepare_kv_cache_update(attn_metadata)
+    if layer.kv_sharing_target_layer_name is None and layer_slot_mapping is not None:
+        layer.update_kv_cache(
+            kv_c_normed,
+            k_pe,
+            kv_cache,
+            layer_slot_mapping,
+            attn_metadata,
+            layer.kv_cache_dtype,
+            layer._k_scale,
+        )
+    if layer.hisparse_cache is not None:
+        layer.hisparse_cache.finish_kv_update()
 
 
 def unified_mla_kv_cache_update(

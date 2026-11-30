@@ -156,6 +156,87 @@ def _get_direct_dcp_topk_workspace(
     )
 
 
+# Minimum query rows to shard DCP candidate merging across ranks via
+# all-to-all + per-rank top-k + all-gather instead of replicating the full
+# [world_size, rows, topk, 2] candidate matrix on every rank.
+_SHARDED_DCP_TOPK_MIN_ROWS = 256
+# Reserved uint16 sentinel encoding invalid (-1) token/pool ids on the wire.
+_DCP_TOPK_U16_SENTINEL = 0xFFFF
+
+
+def _merge_dcp_topk_sharded(
+    logits: torch.Tensor,
+    topk_indices: torch.Tensor,
+    topk_tokens: int,
+    dcp_rank: int,
+    dcp_world_size: int,
+    cp_interleave: int,
+    row_starts: torch.Tensor | None,
+    score_bits: int,
+    id_bits: int,
+    num_positions: int | None,
+    pack_fn,
+    select_fn,
+) -> None:
+    """Owner-sharded DCP global top-k merge for large eager batches.
+
+    Replaces the replicated `[world_size, rows, topk, 2]` all-gather with:
+    1. Uniform dim-0 `all_to_all_single` of packed candidates (each rank owns
+       `rows_padded // dcp_world_size` query rows; 1/W candidate traffic).
+    2. Local CuteDSL stable top-k on the owned row shard (1/W compute).
+    3. Dim-0 `all_gather` of the winning ids (packed as 16-bit words viewed as
+       BF16 when all valid ids fit below 65535, else int32).
+    """
+    rows = topk_indices.shape[0]
+    rows_padded = round_up(rows, dcp_world_size)
+    shard_rows = rows_padded // dcp_world_size
+    packed = torch.empty(
+        (rows_padded, topk_tokens, 2),
+        dtype=torch.float32,
+        device=topk_indices.device,
+    )
+    pack_fn(
+        logits,
+        topk_indices,
+        packed[:rows],
+        dcp_rank,
+        dcp_world_size,
+        cp_interleave,
+        row_starts,
+    )
+    if rows_padded > rows:
+        packed[rows:, :, 0].fill_(float("-inf"))
+        packed[rows:, :, 1].fill_(-1.0)
+
+    dcp_group = get_dcp_group()
+    use_u16_wire = num_positions is not None and num_positions <= _DCP_TOPK_U16_SENTINEL
+
+    def _exchange_and_merge() -> None:
+        exchanged = dcp_group.all_to_all_single(packed)
+        local_topk = select_fn(
+            exchanged.view(dcp_world_size, shard_rows, topk_tokens, 2),
+            topk_tokens,
+            score_bits=score_bits,
+            id_bits=id_bits,
+        )
+        if use_u16_wire:
+            # View as BF16 so both PcieDmaRing and PyNccl transfer 2-byte words
+            # verbatim without requiring native uint16/int16 NCCL types.
+            wire = (
+                torch.where(local_topk < 0, _DCP_TOPK_U16_SENTINEL, local_topk)
+                .to(torch.uint16)
+                .view(torch.bfloat16)
+            )
+            gathered_wire = dcp_group.all_gather(wire, dim=0)
+            topk_indices.copy_(gathered_wire[:rows].view(torch.uint16))
+            topk_indices.masked_fill_(topk_indices == _DCP_TOPK_U16_SENTINEL, -1)
+        else:
+            gathered_ids = dcp_group.all_gather(local_topk, dim=0)
+            topk_indices.copy_(gathered_ids[:rows])
+
+    dbo_comm_handoff(_exchange_and_merge)
+
+
 def _merge_dcp_topk_global(
     logits: torch.Tensor,
     topk_indices: torch.Tensor,
@@ -224,6 +305,24 @@ def _merge_dcp_topk_global(
         assert workspace is not None
         workspace.merge(
             logits, topk_indices, cp_interleave, row_starts, score_bits, id_bits
+        )
+    elif (
+        topk_indices.shape[0] >= _SHARDED_DCP_TOPK_MIN_ROWS
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        _merge_dcp_topk_sharded(
+            logits,
+            topk_indices,
+            topk_tokens,
+            dcp_rank,
+            dcp_world_size,
+            cp_interleave,
+            row_starts,
+            score_bits,
+            id_bits,
+            num_positions,
+            pack_dcp_topk_candidates_cutedsl,
+            stable_topk_from_gathered_candidates_cutedsl,
         )
     else:
         packed = torch.empty(

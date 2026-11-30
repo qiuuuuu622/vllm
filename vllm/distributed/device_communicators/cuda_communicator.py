@@ -720,6 +720,40 @@ class CudaCommunicator(DeviceCommunicatorBase):
         pynccl_comm.all_gather(output, input_)
         return output
 
+    def all_to_all_single(
+        self,
+        input_: torch.Tensor,
+        output_split_sizes: list[int] | None = None,
+        input_split_sizes: list[int] | None = None,
+    ) -> torch.Tensor:
+        if self.world_size == 1:
+            return input_
+        pynccl_comm = self.pynccl_comm
+        if pynccl_comm is None or pynccl_comm.disabled:
+            return super().all_to_all_single(
+                input_,
+                output_split_sizes=output_split_sizes,
+                input_split_sizes=input_split_sizes,
+            )
+        input_ = input_.contiguous()
+        if input_split_sizes is None:
+            assert input_.shape[0] % self.world_size == 0
+            in_splits = [input_.shape[0] // self.world_size] * self.world_size
+        else:
+            in_splits = input_split_sizes
+        if output_split_sizes is None:
+            out_splits = in_splits
+            output = torch.empty_like(input_)
+        else:
+            out_splits = output_split_sizes
+            output = torch.empty(
+                (sum(out_splits), *tuple(input_.shape[1:])),
+                dtype=input_.dtype,
+                device=input_.device,
+            )
+        pynccl_comm.all_to_all_single(output, input_, out_splits, in_splits)
+        return output
+
     def reduce_scatter(self, input_: torch.Tensor, dim: int = -1):
         world_size = self.world_size
         if dim < 0:

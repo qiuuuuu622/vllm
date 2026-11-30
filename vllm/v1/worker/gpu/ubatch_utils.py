@@ -565,13 +565,19 @@ class UBatchRunner:
         # The microbatch threads plus the thread that starts them.
         self.ready_barrier = threading.Barrier(self.num_ubatches + 1)
         if self.parallel_config.dbo_schedule == "all-reduce-overlap":
-            # The TP all-reduces run on the comm stream. Collective: every rank
-            # binds in the same order.
+            # The TP and DCP collectives run on the comm stream. Collective:
+            # every rank binds in the same order.
             pynccl_comm = getattr(
                 get_tp_group().device_communicator, "pynccl_comm", None
             )
             if pynccl_comm is not None:
                 pynccl_comm.bind_stream(self.comm_stream)
+            if self.dcp_size > 1:
+                dcp_pynccl = getattr(
+                    get_dcp_group().device_communicator, "pynccl_comm", None
+                )
+                if dcp_pynccl is not None and dcp_pynccl is not pynccl_comm:
+                    dcp_pynccl.bind_stream(self.comm_stream)
         self._pending_finish: Callable[[], Any] | None = None
         self.sm_control = create_sm_control_context(self.parallel_config)
         current_platform.prepare_ubatch_streams(

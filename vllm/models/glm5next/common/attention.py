@@ -563,6 +563,34 @@ class Indexer(nn.Module):
             positions=positions,
         )
 
+    def write_k_cache_only(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+        rotary_emb: RotaryEmbedding | None,
+    ) -> None:
+        """Project K/gate and update indexer K + tail caches without scoring."""
+        k, _, gate_score = self.project_inputs(hidden_states)
+        k = _fused_indexer_k_norm(
+            k, self.k_norm.weight, self.k_norm.bias, self.head_dim, self.k_norm.eps
+        )
+        if self.rope_dim > 0:
+            assert rotary_emb is not None
+            k_pe, k_nope = torch.split(
+                k, [self.rope_dim, self.head_dim - self.rope_dim], dim=-1
+            )
+            k_pe_3d = k_pe.unsqueeze(1)
+            # Dummy query tensor prevents in-place RoPE from rotating k_pe twice.
+            _, k_pe_rot = rotary_emb(positions, torch.empty_like(k_pe_3d), k_pe_3d)
+            k = torch.cat([k_pe_rot.reshape(-1, self.rope_dim), k_nope], dim=-1)
+        self.indexer_op.write_k_cache_only(
+            k,
+            gate_score=gate_score,
+            compress_ape=self.index_kpool_compress_ape,
+            index_kpool=self.index_kpool,
+            positions=positions,
+        )
+
 
 class Glm5NextMLAAttention(nn.Module):
     def __init__(
@@ -773,13 +801,40 @@ class Glm5NextMLAAttention(nn.Module):
             shardq_eligible=shardq_eligible,
         )
 
-    def forward(
+    def forward_kv_cache_only(
         self, hidden_states: torch.Tensor, positions: torch.Tensor
+    ) -> None:
+        """Populate indexer and MLA KV caches without Q projections or attention."""
+        if self.q_lora_rank is not None:
+            qkv_lora = self.fused_qkv_a_proj(hidden_states)[0]
+            kv_lora = qkv_lora[:, self.q_lora_rank :]
+        else:
+            kv_lora = self.kv_a_proj_with_mqa(hidden_states)[0]
+        kv_c, k_pe = kv_lora.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
+        kv_c_normed = self.kv_a_layernorm(kv_c.contiguous())
+        k_pe = k_pe.unsqueeze(1)
+        if self.rotary_emb is not None:
+            # Dummy query tensor prevents in-place RoPE from rotating k_pe twice.
+            _, k_pe = self.rotary_emb(positions, torch.empty_like(k_pe), k_pe)
+        if self.indexer is not None and self.is_v32:
+            self.indexer.write_k_cache_only(
+                hidden_states, positions, self.indexer_rope_emb
+            )
+        self.mla_attn.mla_attn.update_kv_cache_only(kv_c_normed, k_pe)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+        output_rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if self.sequence_parallel_input:
             if positions.shape[0] >= 512:
                 return self.forward_sequence_parallel(hidden_states, positions)
             hidden_states = sp_all_gather(hidden_states)[: positions.shape[0]]
+        if output_rows is not None:
+            attn_out = self.mla_attn(positions, hidden_states, skip_o_proj=True)
+            return self.o_proj(attn_out[output_rows])[0]
         # The wrapper also runs the sparse indexer before MLA attention.
         return self.mla_attn(positions, hidden_states)
 
