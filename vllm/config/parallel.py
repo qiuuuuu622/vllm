@@ -213,6 +213,15 @@ class EPLBConfig:
     With async EPLB, the interval starts when the previous rearrangement has
     committed all layers.
     """
+    initial_step_interval: int | None = Field(default=None, gt=0)
+    """
+    Interval for the initial expert rearrangement after startup.
+
+    Active steps are counted before triggering the first rearrangement so an
+    idle server stays armed until real traffic fills the warmup window;
+    subsequent rearrangements use `step_interval`. Defaults to
+    `min(window_size, step_interval)`.
+    """
 
     num_redundant_experts: int = Field(default=None, ge=0)  # type: ignore[assignment]
     """Number of redundant experts to use for expert parallelism.

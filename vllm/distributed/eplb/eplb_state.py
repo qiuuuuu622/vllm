@@ -73,24 +73,30 @@ def _compute_eplb_load_stats(
     return avg_tokens, max_tokens
 
 
-def _rank_load_imbalance(
+def _rank_load_imbalance_stats(
     logical_loads: torch.Tensor,
     physical_to_logical_map: torch.Tensor,
     ep_size: int,
-) -> float:
-    """Per-layer rank load imbalance of a placement: the sum over layers of the
-    busiest rank's load divided by the sum over layers of the mean rank load.
+) -> tuple[float, float]:
+    """Per-layer rank load imbalance stats: `(imbalance, worst_layer_imbalance)`.
 
-    Each MoE layer waits for its busiest rank, so the sum of per-layer maxima
-    tracks MoE time. Summing the load over layers before taking the max would
-    let hot spots on different ranks in different layers cancel out.
+    `imbalance` is the load-weighted mean of per-layer `max / mean` across EP
+    ranks (`sum_l max_r / sum_l mean_r`), matching `1 / balancedness`.
+    `worst_layer_imbalance` is the maximum per-layer `max / mean` across active
+    layers. Each MoE layer waits for its busiest rank, so computing per-layer
+    maxima before aggregating avoids cross-layer hotspot cancellation.
 
     Args:
         logical_loads: Load per logical expert, [num_layers, num_logical].
         physical_to_logical_map: [num_layers, num_physical], all entries valid.
         ep_size: Number of EP ranks; the physical slots split evenly over them.
 
+    Returns:
+        `(imbalance, worst_layer_imbalance)`, both `1.0` without load.
+
     """
+    if logical_loads.numel() == 0 or physical_to_logical_map.numel() == 0:
+        return 1.0, 1.0
     loads = logical_loads.float()
     mapping = physical_to_logical_map.to(device=loads.device, dtype=torch.long)
     replica_counts = torch.zeros_like(loads)
@@ -101,11 +107,29 @@ def _rank_load_imbalance(
         loads / replica_counts.clamp_min(1), dim=1, index=mapping
     )
     loads_per_rank = loads_per_replica.reshape(loads.shape[0], ep_size, -1).sum(-1)
-    mean_load = loads_per_rank.mean(dim=1).sum()
-    if mean_load == 0:
-        return 1.0
+    layer_mean = loads_per_rank.mean(dim=1)
+    layer_max = loads_per_rank.max(dim=1).values
+    ones = torch.ones_like(layer_mean)
+    safe_mean = torch.where(layer_mean > 0, layer_mean, ones)
+    layer_ratios = torch.where(layer_mean > 0, layer_max / safe_mean, ones)
+    total_mean, total_max, worst_layer = torch.stack(
+        [layer_mean.sum(), layer_max.sum(), layer_ratios.max()]
+    ).tolist()
+    if total_mean <= 0:
+        return 1.0, 1.0
 
-    return (loads_per_rank.max(dim=1).values.sum() / mean_load).item()
+    return total_max / total_mean, worst_layer
+
+
+def _rank_load_imbalance(
+    logical_loads: torch.Tensor,
+    physical_to_logical_map: torch.Tensor,
+    ep_size: int,
+) -> float:
+    """Per-layer rank load imbalance of a placement, 1.0 without load."""
+    return _rank_load_imbalance_stats(logical_loads, physical_to_logical_map, ep_size)[
+        0
+    ]
 
 
 @dataclass(slots=True)
@@ -353,6 +377,20 @@ class EplbModelState:
         result.consumed_event.record()
 
 
+def rank_load_imbalance_stats(
+    physical_to_logical_map: torch.Tensor,
+    logical_loads: torch.Tensor,
+    ep_size: int,
+) -> tuple[float, float]:
+    """Per-layer `(imbalance, worst_layer_imbalance)` of a placement, `(1.0, 1.0)`
+    without load.
+
+    `logical_loads` holds the windowed load per (layer, logical expert); a
+    logical expert's load is split evenly across its replicas.
+    """
+    return _rank_load_imbalance_stats(logical_loads, physical_to_logical_map, ep_size)
+
+
 def rank_load_imbalance(
     physical_to_logical_map: torch.Tensor,
     logical_loads: torch.Tensor,
@@ -407,6 +445,17 @@ class EplbState:
         """
         Interval for expert rearrangement steps.
         This is a constant and is taken from the config.
+        """
+        self._initial_rearrangement_step_interval: int | None = None
+        """
+        Active interval until the initial post-startup rearrangement runs,
+        cleared once warmup finishes so steady state uses
+        `expert_rearrangement_step_interval`.
+        """
+        self._warmup_recorded_steps: int = 0
+        """
+        Number of non-dummy recorded steps observed on this rank during the
+        initial warmup phase.
         """
         self.should_record_tensor: torch.Tensor | None = None
         """
@@ -606,14 +655,19 @@ class EplbState:
             device=self.device,
         )
 
-        # Set the initial progress of rearrangement to 3/4
-        eplb_step_interval = self.parallel_config.eplb_config.step_interval
-        self.expert_rearrangement_step = max(
-            0, eplb_step_interval - eplb_step_interval // 4
+        eplb_config = self.parallel_config.eplb_config
+        eplb_step_interval = eplb_config.step_interval
+        initial_step_interval = (
+            eplb_config.initial_step_interval
+            if eplb_config.initial_step_interval is not None
+            else min(self.expert_load_window_size, eplb_step_interval)
         )
+        self.expert_rearrangement_step = 0
         self.expert_rearrangement_step_interval = eplb_step_interval
+        self._initial_rearrangement_step_interval = initial_step_interval
+        self._warmup_recorded_steps = 0
 
-        policy_type = self.parallel_config.eplb_config.policy
+        policy_type = eplb_config.policy
         logger.debug("Selected EPLB policy: %s", policy_type)
 
         # num_ubatches is 0 when DBO is disabled.
@@ -629,6 +683,7 @@ class EplbState:
             logical_replica_count,
         )
         self._propagate_shared_tensors(model, num_unpadded_tokens_tensors)
+        self._update_layer_should_record(log_stats=eplb_config.log_balancedness)
 
         backend = self.parallel_config.eplb_config.communicator
         assert backend is not None, (
@@ -756,8 +811,7 @@ class EplbState:
             if ep_group.rank() == 0:
                 in_progress = self._async_rearrangement_in_progress()
                 steps_left = (
-                    self.expert_rearrangement_step_interval
-                    - self.expert_rearrangement_step
+                    self._current_step_interval() - self.expert_rearrangement_step
                 )
                 stats: list[tuple[str, str, torch.Tensor]] = []
                 for expert_load_pass, eplb_model_state in zip(
@@ -817,6 +871,8 @@ class EplbState:
                 self.expert_load_window_step += 1
                 if self.expert_load_window_step >= self.expert_load_window_size:
                     self.expert_load_window_step = 0
+                if self._initial_rearrangement_step_interval is not None:
+                    self._warmup_recorded_steps += 1
 
         # Step the expert rearrangement step
         # Note that even if this is a dummy step, we still increment the
@@ -839,23 +895,52 @@ class EplbState:
                         # the load window to fill under the new placement.
                         self.expert_rearrangement_step = 0
 
-        if self.expert_rearrangement_step >= self.expert_rearrangement_step_interval:
+        step_interval = self._current_step_interval()
+        if self.expert_rearrangement_step >= step_interval:
             if self._async_rearrangement_in_progress():
-                if (
-                    self.expert_rearrangement_step
-                    % self.expert_rearrangement_step_interval
-                    == 0
-                ):
+                if self.expert_rearrangement_step % step_interval == 0:
                     self._warn_async_rearrangement_in_progress()
                 # Still performing asynchronous rearrangement; update
                 # should_record (step > step_interval, so always True) and
                 # bail out before the step counter is reset.
                 self._update_layer_should_record(log_stats=log_stats)
                 return
+            if self._initial_rearrangement_step_interval is not None:
+                min_warmup_steps = min(
+                    self._initial_rearrangement_step_interval,
+                    self.expert_load_window_size,
+                )
+                active_steps = self._max_warmup_recorded_steps()
+                if active_steps < min_warmup_steps:
+                    remaining = min_warmup_steps - active_steps
+                    self.expert_rearrangement_step = max(
+                        0, self._initial_rearrangement_step_interval - remaining
+                    )
+                    self._update_layer_should_record(log_stats=log_stats)
+                    return
+                self.clear_initial_rearrangement()
             self.expert_rearrangement_step = 0
             self.rearrange()
 
         self._update_layer_should_record(log_stats=log_stats)
+
+    def _current_step_interval(self) -> int:
+        if self._initial_rearrangement_step_interval is not None:
+            return self._initial_rearrangement_step_interval
+        return self.expert_rearrangement_step_interval
+
+    def clear_initial_rearrangement(self) -> None:
+        """Transition from the post-startup warmup phase to steady-state intervals."""
+        self._initial_rearrangement_step_interval = None
+        self._warmup_recorded_steps = 0
+
+    def _max_warmup_recorded_steps(self) -> int:
+        """Return the maximum warmup active steps recorded across all EP ranks."""
+        ep_group = get_ep_group()
+        counts = torch.zeros(ep_group.world_size, dtype=torch.int64)
+        counts[ep_group.rank_in_group] = self._warmup_recorded_steps
+        ep_group.cpu_all_reduce_(counts)
+        return int(counts.max().item())
 
     def _async_rearrangement_in_progress(self) -> bool:
         return self.is_async and any(
@@ -920,9 +1005,7 @@ class EplbState:
         1) The next rearrangement step, so the sliding window is ready.
         2) The next balancedness logging step, when log_stats is enabled.
         """
-        steps_remaining = (
-            self.expert_rearrangement_step_interval - self.expert_rearrangement_step
-        )
+        steps_remaining = self._current_step_interval() - self.expert_rearrangement_step
         should_record_for_rearrange = steps_remaining <= self.expert_load_window_size
 
         if not log_stats:
@@ -1108,26 +1191,41 @@ class EplbState:
                     and bool((old_physical_to_logical_map >= 0).all())
                 ):
                     ep_size = ep_group.size()
-                    current_imbalance = rank_load_imbalance(
+                    current_imbalance, current_worst = rank_load_imbalance_stats(
                         old_physical_to_logical_map, load_window_cpu, ep_size
                     )
-                    proposed_imbalance = rank_load_imbalance(
+                    proposed_imbalance, proposed_worst = rank_load_imbalance_stats(
                         new_physical_to_logical_map, load_window_cpu, ep_size
                     )
                     relative_improvement = (
                         current_imbalance - proposed_imbalance
                     ) / current_imbalance
-                    skip_rearrange = (
-                        relative_improvement
-                        < self.parallel_config.eplb_config.min_rearrange_gain
-                    )
-                    if skip_rearrange and is_main_rank:
-                        logger.info(
-                            "[EPLB] Skip rearrange: imbalance %.4f -> "
-                            "%.4f (no material gain)",
-                            current_imbalance,
-                            proposed_imbalance,
-                        )
+                    min_gain = self.parallel_config.eplb_config.min_rearrange_gain
+                    skip_rearrange = relative_improvement < min_gain
+                    if is_main_rank:
+                        if skip_rearrange:
+                            logger.info(
+                                "[EPLB] Skip rearrange of %s: imbalance %.4f -> %.4f "
+                                "(worst layer %.4f -> %.4f, gain %.1f%% < %.1f%%)",
+                                eplb_model_state.model_name,
+                                current_imbalance,
+                                proposed_imbalance,
+                                current_worst,
+                                proposed_worst,
+                                100 * relative_improvement,
+                                100 * min_gain,
+                            )
+                        else:
+                            logger.info(
+                                "[EPLB] Rearrange %s: imbalance %.4f -> %.4f "
+                                "(worst layer %.4f -> %.4f, gain %.1f%%)",
+                                eplb_model_state.model_name,
+                                current_imbalance,
+                                proposed_imbalance,
+                                current_worst,
+                                proposed_worst,
+                                100 * relative_improvement,
+                            )
 
                 if not skip_rearrange:
                     # Update expert weights
@@ -1147,17 +1245,17 @@ class EplbState:
                             new_physical_to_logical_map=new_physical_to_logical_map,
                         )
 
-                if is_main_rank:
-                    assert start_event is not None
-                    assert end_event is not None
-                    end_event.record()
-                    end_event.synchronize()
-                    gpu_elapsed = start_event.elapsed_time(end_event) / 1000.0
-                    logger.info(
-                        "Rearranged experts %s in %.2f s.",
-                        " (profile) " if is_profile else " ",
-                        gpu_elapsed,
-                    )
+                    if is_main_rank:
+                        assert start_event is not None
+                        assert end_event is not None
+                        end_event.record()
+                        end_event.synchronize()
+                        gpu_elapsed = start_event.elapsed_time(end_event) / 1000.0
+                        logger.info(
+                            "Rearranged experts %s in %.2f s.",
+                            " (profile) " if is_profile else " ",
+                            gpu_elapsed,
+                        )
             else:
                 if (
                     not is_profile
@@ -1181,6 +1279,8 @@ class EplbState:
                 eplb_model_state.num_committed_layers = 0
                 eplb_model_state.worker_progress = -1
                 eplb_model_state.rebalanced = True
+        if not is_profile:
+            self.clear_initial_rearrangement()
         # Signal async thread to start transferring layers
         if (
             self.is_async
@@ -1205,16 +1305,30 @@ class EplbState:
         with gpu_sync_allowed():
             if not bool((mapping >= 0).all()):
                 return False
-            imbalance = rank_load_imbalance(mapping, global_expert_load_window, ep_size)
+            imbalance, worst_imbalance = rank_load_imbalance_stats(
+                mapping, global_expert_load_window, ep_size
+            )
         best_gain = (imbalance - 1.0) / imbalance
         skip = best_gain < self.parallel_config.eplb_config.min_rearrange_gain
-        if skip and get_ep_group().device_group.rank() == 0:
-            logger.info(
-                "[EPLB] Skip rearrange of %s: imbalance %.4f, at most %.1f%% gain",
-                model_state.model_name,
-                imbalance,
-                100 * best_gain,
-            )
+        if get_ep_group().device_group.rank() == 0:
+            if skip:
+                logger.info(
+                    "[EPLB] Skip rearrange of %s: imbalance %.4f "
+                    "(worst layer %.4f), at most %.1f%% gain",
+                    model_state.model_name,
+                    imbalance,
+                    worst_imbalance,
+                    100 * best_gain,
+                )
+            else:
+                logger.info(
+                    "[EPLB] Rearrange %s (async): imbalance %.4f "
+                    "(worst layer %.4f), up to %.1f%% gain",
+                    model_state.model_name,
+                    imbalance,
+                    worst_imbalance,
+                    100 * best_gain,
+                )
         return skip
 
     def start_async_loop(
