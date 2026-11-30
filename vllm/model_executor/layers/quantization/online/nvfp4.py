@@ -222,8 +222,8 @@ class Nvfp4OnlineMoEMethod(OnlineMoEMethodBase):
     """Online NVFP4 MoE quantization.
 
     Quantizes fp16/bf16 expert weights to NVFP4 at load time. With the default
-    per-token activation key, the FlashInfer TRTLLM kernel computes per-token
-    activation scales at runtime (Blackwell SM100 only). With no activation
+    per-token activation key, FlashInfer TRTLLM/CuteDSL (SM100) or Humming
+    (SM120) computes per-token activation scales at runtime. With no activation
     key, activations stay in the model dtype and the experts run on the
     platform's W4A16 NVFP4 MoE backend.
     """
@@ -244,9 +244,11 @@ class Nvfp4OnlineMoEMethod(OnlineMoEMethodBase):
             )
         if activation_quant_key is not None and not (
             current_platform.is_device_capability_family(100)
+            or current_platform.is_device_capability_family(120)
         ):
             raise ValueError(
-                "nvfp4_per_token online quantization requires a Blackwell (SM100) GPU."
+                "nvfp4_per_token online quantization requires a Blackwell "
+                "(SM100 or SM120) GPU."
             )
         super().__init__(moe)
         self.activation_quant_key = activation_quant_key
@@ -326,7 +328,7 @@ class Nvfp4OnlineMoEMethod(OnlineMoEMethodBase):
         replace_parameter(layer, "w2_weight_scale", w2_scale)
         replace_parameter(layer, "w2_weight_scale_2", w2_scale_2)
 
-        if self.use_a16:
+        if self.use_a16 or self.nvfp4_backend == NvFp4MoeBackend.HUMMING:
             return
         # Neutral (1.0) activation global scales: the kernel derives per-token
         # scales at runtime, so the output scalars reduce to the weight scales.
@@ -361,6 +363,7 @@ class Nvfp4OnlineMoEMethod(OnlineMoEMethodBase):
                 per_token_activation=self.per_token_activation,
                 is_act_and_mul=self.moe.is_act_and_mul,
             ),
+            per_token_activation=self.per_token_activation,
         )
 
         replace_parameter(layer, "w13_weight", w13)
@@ -369,9 +372,10 @@ class Nvfp4OnlineMoEMethod(OnlineMoEMethodBase):
         replace_parameter(layer, "w2_weight", w2)
         replace_parameter(layer, "w2_weight_scale", w2_scale)
         replace_parameter(layer, "w2_weight_scale_2", w2_scale_2)
-        # Weight-only backends (Marlin, Humming) take no activation scales.
-        if not self.use_a16:
+        # Backends without static activation scales (Marlin, Humming) return None.
+        if not self.use_a16 and a13_scale is not None:
             replace_parameter(layer, "w13_input_scale", a13_scale)
+        if not self.use_a16 and a2_scale is not None:
             replace_parameter(layer, "w2_input_scale", a2_scale)
 
         if self.moe_kernel is None:
