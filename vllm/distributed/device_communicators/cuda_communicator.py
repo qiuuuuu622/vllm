@@ -1277,9 +1277,13 @@ class CudaCommunicator(DeviceCommunicatorBase):
             from vllm.model_executor.kernels.attention.dsa.dcp_topk_pcie_sharded import (  # noqa: E501
                 close_pcie_sharded_dcp_topk_workspaces,
             )
+            from vllm.v1.attention.ops.dcp_v_first_int8_rs import (
+                close_pcie_v_first_int8_rs_workspaces,
+            )
 
             close_pcie_dma_pairwise_exchanges(unique_name)
             close_pcie_sharded_dcp_topk_workspaces(unique_name)
+            close_pcie_v_first_int8_rs_workspaces(unique_name)
         if self.pcie_dma_ring is not None:
             if getattr(self, "_owns_pcie_dma_ring", True):
                 self.pcie_dma_ring.destroy()
