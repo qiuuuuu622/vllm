@@ -3172,21 +3172,35 @@ class MooncakeStoreWorker:
         return start_tokens
 
     def lookup(
-        self, num_tokens: int, block_hashes: Sequence[BlockHash]
+        self,
+        num_tokens: int,
+        block_hashes: Sequence[BlockHash],
+        start_tokens: int = 0,
     ) -> MooncakeLookupResult | None:
         """Check how many prefix tokens exist in the store.
 
         Checks across all rank-specific key namespaces that may be loaded. A
         hit covering all `num_tokens` is re-derived below the request end so
         the last token is recomputed for sampling.
+
+        HBM holds the first `start_tokens`: the full-attention blocks there
+        count as stored, keys only a shorter hit reads are skipped, and a hit
+        that does not pass `start_tokens` is reported as none.
         """
         if self._capacity_only:
             return MooncakeLookupResult(0)
 
         token_len = self.coord.align_lookup_length(num_tokens)
-        if not block_hashes or token_len <= 0:
+        if not block_hashes or token_len <= start_tokens:
             return MooncakeLookupResult(0)
 
+        lcm_block_size = self.coord.lcm_block_size
+        local_end = (
+            min(start_tokens, len(block_hashes) * self.hash_block_size)
+            // lcm_block_size
+            * lcm_block_size
+        )
+        group_starts = self.coord.suffix_lookup_starts(local_end)
         # Build per-(group, hash) candidate keys expanded across rank namespaces.
         # candidate_meta stores (group, hash_bytes, end_token) for each key slice.
         candidate_keys: list[str] = []
@@ -3203,7 +3217,7 @@ class MooncakeStoreWorker:
             max_units = (
                 min(token_len, len(block_hashes) * self.hash_block_size) // unit_size
             )
-            for unit_id in range(max_units):
+            for unit_id in range(group_starts[g_idx] // unit_size, max_units):
                 block_id = unit_id * unit_size // spec_block_size
                 if lookup_mask is not None and (
                     block_id >= len(lookup_mask) or not lookup_mask[block_id]
@@ -3278,17 +3292,19 @@ class MooncakeStoreWorker:
                 preceding_chunks_present &= present
             pos += count
 
-        hit, load_masks = self._longest_hit(
-            num_tokens, token_len, block_hashes, exists_set
+        longest_hit = functools.partial(
+            self._longest_hit,
+            num_tokens,
+            token_len,
+            block_hashes,
+            start_tokens=start_tokens,
+            local_end=local_end,
         )
+        hit, load_masks = longest_hit(exists_set)
         if self._selective_lease is None:
             return hit
         return self._selective_lease.lease_hit(
-            block_hashes,
-            hit,
-            load_masks,
-            exists_set,
-            functools.partial(self._longest_hit, num_tokens, token_len, block_hashes),
+            block_hashes, hit, load_masks, exists_set, longest_hit
         )
 
     def _longest_hit(
@@ -3297,8 +3313,13 @@ class MooncakeStoreWorker:
         token_len: int,
         block_hashes: Sequence[BlockHash],
         exists_set: set[tuple[int, bytes]],
+        *,
+        start_tokens: int,
+        local_end: int,
     ) -> tuple[MooncakeLookupResult, tuple[list[bool], ...]]:
-        """Longest prefix hit and its load masks over the stored group/hash pairs."""
+        """Longest prefix hit past `start_tokens` and its load masks over the
+        stored group/hash pairs. HBM holds the full-attention blocks before
+        `local_end`; the masks leave out every block before it."""
         cached_block_pool = ExternalCachedBlockPool(
             self.hash_block_size,
             exists_set,
@@ -3307,6 +3328,7 @@ class MooncakeStoreWorker:
             block_hashes,
             token_len,
             cached_block_pool,
+            local_end,
         )
         usable_length = self.coord.align_lookup_length(num_tokens - 1)
         if hit_length >= num_tokens:
@@ -3326,8 +3348,15 @@ class MooncakeStoreWorker:
                 block_hashes,
                 max_length,
                 cached_block_pool,
+                local_end,
             )
         junction = min(junction, usable_length)
+        junction = junction if junction > hit_length else 0
+        if hit_length <= start_tokens:
+            return MooncakeLookupResult(0, shared_prefix_boundary=junction), ()
+        for mask, db in zip(load_masks, self.token_dbs):
+            num_local_blocks = min(local_end // db.store_layout.block_size, len(mask))
+            mask[:num_local_blocks] = [False] * num_local_blocks
         return (
             MooncakeLookupResult(
                 hit_length,
@@ -3337,7 +3366,7 @@ class MooncakeStoreWorker:
                     cached_block_pool,
                     load_masks,
                 ),
-                junction if junction > hit_length else 0,
+                junction,
             ),
             load_masks,
         )
@@ -3783,11 +3812,14 @@ class LookupKeyServer:
             num_tokens = int.from_bytes(payload[0].bytes, byteorder="big")
             hash_len = int.from_bytes(payload[1].bytes, byteorder="big")
             block_hashes = BlobBlockHashes(payload[2].buffer, hash_len)
+            start_tokens = int.from_bytes(payload[3].bytes, byteorder="big")
             with self._store_lock.shared():
                 # A reset can hold lookups here for a while; recheck after.
                 expired = time.monotonic() >= deadline
                 if not expired:
-                    result = self.store_worker.lookup(num_tokens, block_hashes)
+                    result = self.store_worker.lookup(
+                        num_tokens, block_hashes, start_tokens
+                    )
         except Exception:
             logger.exception("Mooncake prefix lookup failed")
             reply(RESP_ERR)
@@ -3911,6 +3943,9 @@ class LookupState:
     future: Future[MooncakeLookupResult]
     signature: tuple[int, int, bytes]
     deadline: float
+    # Prefix tokens HBM held when the lookup was sent; the Store was checked
+    # only past them.
+    start_tokens: int = 0
     # Wire id of the request, used to drop its reply once abandoned.
     request_id: int = -1
     # Freshness runs from when the RPC returned, not when it was sent.
@@ -4063,7 +4098,11 @@ class LookupKeyClient:
             future.set_exception(e)
 
     def _start_lookup(
-        self, num_tokens: int, block_hashes: list[BlockHash], deadline: float
+        self,
+        num_tokens: int,
+        block_hashes: list[BlockHash],
+        start_tokens: int,
+        deadline: float,
     ) -> LookupState:
         hash_len = len(block_hashes[0]) if block_hashes else 0
         frames = (
@@ -4071,12 +4110,14 @@ class LookupKeyClient:
             num_tokens.to_bytes(4, byteorder="big"),
             hash_len.to_bytes(2, byteorder="big"),
             b"".join(block_hashes),
+            start_tokens.to_bytes(4, byteorder="big"),
         )
         future, request_id = self._send(frames, decode_lookup_response, deadline)
         return LookupState(
             future=future,
             signature=_lookup_signature(num_tokens, block_hashes),
             deadline=deadline,
+            start_tokens=start_tokens,
             request_id=request_id,
         )
 
@@ -4086,15 +4127,21 @@ class LookupKeyClient:
         num_tokens: int,
         block_hashes: list[BlockHash],
         non_block: bool = False,
+        start_tokens: int = 0,
     ) -> MooncakeLookupResult | None:
         """If non_block is True, will return None until the result is ready,
-        then cache it until expiry or discard()."""
+        then cache it until expiry or discard().
+
+        HBM holds the first `start_tokens`, so the Store is checked only past
+        them. A lookup from an earlier start answers a later one too."""
         if self._closed:
             return MooncakeLookupResult(0)
         now = time.monotonic()
         signature = _lookup_signature(num_tokens, block_hashes)
         state = self._lookups.get(req_id)
-        if state is not None and self._is_stale(state, signature, now):
+        if state is not None and (
+            self._is_stale(state, signature, now) or state.start_tokens > start_tokens
+        ):
             self.discard(req_id)
             state = None
         if state is None:
@@ -4102,7 +4149,7 @@ class LookupKeyClient:
             if not self.circuit_breaker.allow():
                 return MooncakeLookupResult(0)
             state = self._start_lookup(
-                num_tokens, block_hashes, now + self._lookup_timeout_s
+                num_tokens, block_hashes, start_tokens, now + self._lookup_timeout_s
             )
             self._lookups[req_id] = state
         if state.result is None:
@@ -4158,7 +4205,11 @@ class LookupKeyClient:
         return state.result is None and not state.future.done() and state.deadline > now
 
     def prefetch(
-        self, req_id: str, num_tokens: int, block_hashes: list[BlockHash]
+        self,
+        req_id: str,
+        num_tokens: int,
+        block_hashes: list[BlockHash],
+        start_tokens: int = 0,
     ) -> bool:
         """Start a lookup for a newly added request; a later lookup(req_id)
         reuses it. At most `lookup_prefetch_limit` prefetches are in flight;
@@ -4171,7 +4222,10 @@ class LookupKeyClient:
             slots.release()
             return False
         state = self._start_lookup(
-            num_tokens, block_hashes, time.monotonic() + self._lookup_timeout_s
+            num_tokens,
+            block_hashes,
+            start_tokens,
+            time.monotonic() + self._lookup_timeout_s,
         )
         state.future.add_done_callback(lambda _: slots.release())
         self._lookups[req_id] = state

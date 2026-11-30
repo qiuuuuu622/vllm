@@ -128,6 +128,29 @@ def test_lookups_are_in_flight_together_and_matched_by_id(
     assert not client.circuit_breaker.is_open
 
 
+def test_lookup_from_earlier_start_answers_later_start(
+    lookup_service: tuple[worker.LookupKeyClient, LookupPeer],
+) -> None:
+    """A lookup sends the GPU hit it starts past. Its result also answers a
+    lookup past a longer GPU hit, not one past a shorter hit."""
+    client, peer = lookup_service
+    peer.responder = lambda _: hit(64)
+    hashes = [bytes([i]) * 4 for i in range(4)]
+    assert client.prefetch("req", 65, hashes, start_tokens=16)
+    for start_tokens in (32, 0):
+        deadline = time.monotonic() + 5
+        while (
+            result := client.lookup(
+                "req", 65, hashes, non_block=True, start_tokens=start_tokens
+            )
+        ) is None:
+            assert time.monotonic() < deadline
+            threading.Event().wait(0.001)
+        assert result.hit_length == 64
+    starts = [int.from_bytes(r.payload[3], "big") for r in peer.requests]
+    assert starts == [16, 0]
+
+
 def test_lookup_is_pending_until_its_reply(
     lookup_service: tuple[worker.LookupKeyClient, LookupPeer],
 ) -> None:
@@ -308,7 +331,7 @@ def test_server_runs_lookups_concurrently(
     # Each lookup returns only once all three are running at the same time.
     all_running = threading.Barrier(3, timeout=5)
 
-    def lookup(num_tokens, block_hashes):
+    def lookup(num_tokens, block_hashes, start_tokens):
         all_running.wait()
         return MooncakeLookupResult(num_tokens // 2)
 
@@ -339,7 +362,7 @@ def test_server_skips_lookup_queued_past_its_deadline(
     server, client, store_worker = lookup_server
     release = threading.Event()
 
-    def lookup(num_tokens, block_hashes):
+    def lookup(num_tokens, block_hashes, start_tokens):
         assert release.wait(5)
         return MooncakeLookupResult(16)
 
@@ -401,7 +424,7 @@ def test_server_close_waits_for_running_lookups(
     lookup_started, release = threading.Event(), threading.Event()
     finished = threading.Event()
 
-    def lookup(num_tokens, block_hashes):
+    def lookup(num_tokens, block_hashes, start_tokens):
         lookup_started.set()
         assert release.wait(5)
         finished.set()
@@ -427,9 +450,11 @@ def test_server_answers_after_a_failed_lookup(
     assert result is not None
     assert result.hit_length == 0
     client.circuit_breaker.record_success()
-    result = client.lookup("good", 128, [])
+    result = client.lookup("good", 128, [], start_tokens=64)
     assert result is not None
     assert result.hit_length == 8
+    num_tokens, _, start_tokens = store_worker.lookup.call_args.args
+    assert (num_tokens, start_tokens) == (128, 64)
 
 
 def test_server_reports_a_failed_store_check_as_an_error(
@@ -451,7 +476,7 @@ def test_reset_waits_for_running_lookups(
     _, client, store_worker = lookup_server
     lookup_started, release = threading.Event(), threading.Event()
 
-    def lookup(num_tokens, block_hashes):
+    def lookup(num_tokens, block_hashes, start_tokens):
         lookup_started.set()
         assert release.wait(5)
         return MooncakeLookupResult(16)

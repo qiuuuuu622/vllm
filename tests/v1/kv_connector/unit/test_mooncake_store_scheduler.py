@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -45,7 +46,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.scheduler impor
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.block_pool import BlockPool
-from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     KVCacheBlock,
@@ -1026,15 +1027,22 @@ def test_from_request_tracker_caps_save_length_without_changing_load(
 class _StubLookupClient:
     def __init__(self, hit_tokens: int) -> None:
         self._hit_tokens = hit_tokens
-        self.num_tokens: list[int] = []
-        self.prefetched: list[tuple[str, int]] = []
+        # (start_tokens, num_tokens) of each lookup.
+        self.lookup_ranges: list[tuple[int, int]] = []
+        self.prefetched: list[tuple[str, int, int]] = []
         self.discarded: list[str] = []
 
     def discard(self, req_id):
         self.discarded.append(req_id)
 
-    def prefetch(self, req_id: str, num_tokens: int, block_hashes: list[bytes]):
-        self.prefetched.append((req_id, num_tokens))
+    def prefetch(
+        self,
+        req_id: str,
+        num_tokens: int,
+        block_hashes: list[bytes],
+        start_tokens: int = 0,
+    ):
+        self.prefetched.append((req_id, num_tokens, start_tokens))
         return True
 
     def is_pending(self, req_id: str, num_tokens: int, block_hashes: list[bytes]):
@@ -1046,8 +1054,9 @@ class _StubLookupClient:
         num_tokens: int,
         block_hashes: list[bytes],
         non_block: bool = False,
+        start_tokens: int = 0,
     ) -> MooncakeLookupResult:
-        self.num_tokens.append(num_tokens)
+        self.lookup_ranges.append((start_tokens, num_tokens))
         return MooncakeLookupResult(self._hit_tokens)
 
 
@@ -1066,10 +1075,10 @@ def test_admission_lookup_waits_to_create_load_until_local_hit_is_known():
     scheduler.client = _StubLookupClient(hit_tokens=32)
     request = _make_admission_request()
 
-    scheduler.start_lookup_prefetch(request)
+    scheduler.start_lookup_prefetch(request, None)
 
     assert isinstance(scheduler.client, _StubLookupClient)
-    assert scheduler.client.prefetched == [(request.request_id, 48)]
+    assert scheduler.client.prefetched == [(request.request_id, 48, 0)]
     assert scheduler.load_specs == {}
     assert scheduler._unfinished_requests == {}
     assert scheduler.get_num_new_matched_tokens(request, 16) == (16, True)
@@ -1096,9 +1105,35 @@ def test_admission_lookup_skips_ineligible_requests(option):
     else:
         request.block_hashes = []
 
-    scheduler.start_lookup_prefetch(request)
+    scheduler.start_lookup_prefetch(request, None)
     assert isinstance(scheduler.client, _StubLookupClient)
     assert scheduler.client.prefetched == []
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("gpu_tokens", "handoff", "start"),
+    [(0, None, 0), (20, None, 16), (20, "do_remote_decode", 0), (28, None, None)],
+)
+def test_admission_lookup_starts_past_the_gpu_hit(gpu_tokens, handoff, start):
+    """The admission lookup checks the Store past the block-aligned GPU hit,
+    as the scheduler's lookup will. A GPU-hot request sends none, and a
+    handoff whose Store prefix Decode reads is checked from token 0."""
+    scheduler = _new_store_scheduler()
+    scheduler.lookup_async = True
+    scheduler.verify_handoff_store_prefix = True
+    request = _make_offload_policy_request(None, 30)
+    assert request.kv_transfer_params is not None
+    if handoff is not None:
+        request.kv_transfer_params[handoff] = True
+    gpu = SimpleNamespace(get_num_cached_tokens=lambda _: gpu_tokens)
+
+    scheduler.start_lookup_prefetch(request, cast(KVCacheManager, gpu))
+
+    assert isinstance(scheduler.client, _StubLookupClient)
+    assert scheduler.client.prefetched == (
+        [] if start is None else [(request.request_id, 30, start)]
+    )
 
 
 @pytest.mark.parametrize(
@@ -1155,7 +1190,7 @@ def test_full_external_hit_keeps_kvpool_cached_tokens_block_aligned():
     assert need_to_allocate == 16
     assert load_async is True
     load_spec = scheduler.load_specs["req-0"]
-    assert lookup_client.num_tokens == [48]
+    assert lookup_client.lookup_ranges == [(16, 48)]
     assert load_spec.vllm_cached_tokens == 16
     assert load_spec.kvpool_cached_tokens == 32
     assert load_spec.kvpool_cached_tokens % 16 == 0
@@ -1313,9 +1348,9 @@ def test_failed_load_skips_store_lookup_until_finished():
         KVConnectorOutput(failed_recving={request.request_id})
     )
 
-    num_lookups = len(lookup_client.num_tokens)
+    num_lookups = len(lookup_client.lookup_ranges)
     assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
-    assert len(lookup_client.num_tokens) == num_lookups
+    assert len(lookup_client.lookup_ranges) == num_lookups
 
     finished_output = _make_preemption_scheduler_output()
     finished_output.preempted_req_ids = set()
@@ -1358,7 +1393,7 @@ def test_disabled_lookup_reports_no_hit_without_querying_client():
 
     assert need_to_allocate == 0
     assert load_async is False
-    assert lookup_client.num_tokens == []
+    assert lookup_client.lookup_ranges == []
     assert scheduler.load_specs == {}
 
 
@@ -2165,7 +2200,7 @@ def test_standalone_gpu_hit_bypasses_store_lookup(
     assert scheduler.get_num_new_matched_tokens(request, local_hit) == (0, False)
     assert scheduler.get_last_lookup_hit_tokens(request.request_id) == 0
     assert request.request_id not in scheduler.load_specs
-    assert scheduler.client.num_tokens == []
+    assert scheduler.client.lookup_ranges == []
 
 
 @pytest.mark.cpu_test
@@ -2179,7 +2214,7 @@ def test_standalone_gpu_hit_clears_superseded_store_load():
     assert scheduler.get_num_new_matched_tokens(request, 20) == (0, False)
     assert request.request_id not in scheduler.load_specs
     assert scheduler.get_last_lookup_hit_tokens(request.request_id) == 0
-    assert scheduler.client.num_tokens == [21]
+    assert scheduler.client.lookup_ranges == [(16, 21)]
     assert scheduler.client.discarded == [request.request_id]
 
 
@@ -2193,14 +2228,14 @@ def test_standalone_gpu_tail_bypasses_store_lookup():
     assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
     assert scheduler.get_last_lookup_hit_tokens(request.request_id) == 0
     assert request.request_id not in scheduler.load_specs
-    assert scheduler.client.num_tokens == []
+    assert scheduler.client.lookup_ranges == []
 
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("verify_handoff", [False, True])
 @pytest.mark.parametrize("kv_role", ["kv_consumer", "kv_both"])
 @pytest.mark.parametrize("handoff", [None, "do_remote_decode", "do_remote_prefill"])
-def test_full_gpu_hit_validates_store_for_consumers_and_verified_handoffs(
+def test_full_gpu_hit_looks_up_store_for_consumers_and_verified_handoffs(
     kv_role, handoff, verify_handoff
 ):
     scheduler = _new_store_scheduler(
@@ -2216,13 +2251,16 @@ def test_full_gpu_hit_validates_store_for_consumers_and_verified_handoffs(
 
     assert isinstance(scheduler.client, _StubLookupClient)
     assert scheduler.get_num_new_matched_tokens(request, 16) == (0, False)
-    needs_verification = kv_role == "kv_consumer" or (
-        handoff is not None and verify_handoff
-    )
+    # Decode reads a verified handoff prefix from the Store, so it is checked
+    # from token 0; other lookups start past the GPU hit.
+    verified = handoff is not None and verify_handoff
     assert scheduler.get_last_lookup_hit_tokens(request.request_id) == (
-        16 if needs_verification else 0
+        16 if verified else 0
     )
-    assert scheduler.client.num_tokens == ([17] if needs_verification else [])
+    expected_ranges = [(0, 17)] if verified else [(16, 17)]
+    assert scheduler.client.lookup_ranges == (
+        expected_ranges if verified or kv_role == "kv_consumer" else []
+    )
 
 
 @pytest.mark.cpu_test
@@ -2233,7 +2271,8 @@ def test_partial_gpu_hit_preserves_fine_grained_store_load():
     assert scheduler.get_num_new_matched_tokens(request, 16) == (4, True)
     assert scheduler.load_specs[request.request_id].vllm_cached_tokens == 16
     assert scheduler.load_specs[request.request_id].kvpool_cached_tokens == 20
-    assert scheduler.get_last_lookup_hit_tokens(request.request_id) == 20
+    assert isinstance(scheduler.client, _StubLookupClient)
+    assert scheduler.client.lookup_ranges == [(16, 21)]
 
 
 @pytest.mark.cpu_test
@@ -2245,7 +2284,8 @@ def test_store_suffix_longer_than_gpu_tail_is_loaded_from_aligned_start():
     assert scheduler.get_num_new_matched_tokens(request, 16) == (8, True)
     assert scheduler.load_specs[request.request_id].vllm_cached_tokens == 16
     assert scheduler.load_specs[request.request_id].kvpool_cached_tokens == 24
-    assert scheduler.get_last_lookup_hit_tokens(request.request_id) == 24
+    assert isinstance(scheduler.client, _StubLookupClient)
+    assert scheduler.client.lookup_ranges == [(16, 25)]
 
 
 @pytest.mark.cpu_test

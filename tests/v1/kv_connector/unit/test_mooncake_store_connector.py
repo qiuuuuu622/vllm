@@ -844,9 +844,12 @@ def test_lookup_key_client_reset_uses_typed_protocol(lookup_peer):
         client.close()
 
 
-def test_admission_lookup_retains_completed_result_until_scheduled(lookup_peer):
-    """A lookup started by on_new_request is reused, not consumed or
-    submitted again, by the scheduler's probes."""
+@pytest.mark.parametrize("gpu_tokens", [0, 16])
+def test_admission_lookup_retains_completed_result_until_scheduled(
+    lookup_peer, gpu_tokens
+):
+    """A lookup started by on_new_request past the GPU hit it sees is reused,
+    not consumed or submitted again, by the scheduler's probes."""
     vllm_config = create_vllm_config(
         kv_connector="MooncakeStoreConnector",
         kv_role="kv_both",
@@ -857,6 +860,11 @@ def test_admission_lookup_retains_completed_result_until_scheduled(lookup_peer):
         connector = mooncake_store_connector.MooncakeStoreConnector(
             vllm_config, KVConnectorRole.SCHEDULER, _make_kv_cache_config()
         )
+    connector.bind_kv_cache_manager(
+        SimpleNamespace(
+            block_pool=MagicMock(), get_num_cached_tokens=lambda _: gpu_tokens
+        )
+    )
     request = SimpleNamespace(
         request_id="req1",
         num_tokens=48,
@@ -869,6 +877,7 @@ def test_admission_lookup_retains_completed_result_until_scheduled(lookup_peer):
         assert sched is not None
         future = sched.client._lookups[request.request_id].future
         assert future.result(timeout=5).hit_length == 32
+        assert int.from_bytes(peer.requests[0].payload[3], "big") == gpu_tokens
         assert sched.load_specs == {}
         assert connector.get_num_new_matched_tokens(request, 16) == (16, True)
         assert sched.client._lookups[request.request_id].future is future
@@ -1102,7 +1111,7 @@ def test_get_num_new_matched_tokens_async_defers_then_reports():
     mock_client = mock_client_cls.return_value
 
     block_size = sched._block_size
-    request = MagicMock()
+    request = MagicMock(kv_transfer_params=None, local_prefix_tail_tokens=0)
     request.request_id = "r1"
     request.num_tokens = 4 * block_size
     request.block_hashes = []
@@ -1140,7 +1149,7 @@ def test_get_num_new_matched_tokens_pins_store_junction():
     ):
         sched = scheduler.MooncakeStoreScheduler(vllm_config, kv_cache_config)
     block_size = sched._block_size
-    request = MagicMock()
+    request = MagicMock(kv_transfer_params=None, local_prefix_tail_tokens=0)
     request.num_tokens = 8 * block_size
     request.shared_prefix_boundary = 0
     mock_client_cls.return_value.lookup.return_value = MooncakeLookupResult(

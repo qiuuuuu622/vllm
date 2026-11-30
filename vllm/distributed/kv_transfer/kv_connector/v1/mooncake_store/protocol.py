@@ -25,6 +25,8 @@ reply with its request.
                    fixed-size block hash (0 when there are no hashes)
           frame 3: raw block hashes concatenated back-to-back (each hash_len
                    bytes); the server splits on hash_len
+          frame 4: start_tokens (u32 big-endian, 4 bytes); prefix tokens HBM
+                   holds, so the Store is checked only past them
         Reply payload (RESP_OK): hit_length (u32 big-endian, first 4 bytes),
                   shared_prefix_boundary (u32, next 4 bytes), followed by zero
                   or more 8-byte tail-key boundaries. Each entry is group_id

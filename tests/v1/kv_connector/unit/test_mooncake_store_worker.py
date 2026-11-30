@@ -6904,6 +6904,31 @@ def test_lookup_records_results_and_failure_status(results):
     assert stats.data["lookup_exists"][0]["num_keys"] == 2
 
 
+@pytest.mark.parametrize("start_tokens", [0, 128, 160, 256])
+def test_lookup_checks_only_store_suffix_past_gpu_hit(start_tokens):
+    """DeepSeek-V4.1-like attention-only layout, 64-token blocks. The Store
+    lacks the first two blocks, which HBM holds, and has the next two. A
+    lookup past the GPU hit queries only the blocks after it and hits the
+    Store suffix; one from token 0 stops at the missing first block."""
+    worker = _make_bare_worker(block_size=64)
+    hashes = _hashes(b"a0", b"a1", b"a2", b"a3")
+    stored = {h.hex() for h in hashes[2:]}
+    worker.store.batch_is_exist.side_effect = lambda keys: [
+        int(key.rsplit("@", 1)[-1] in stored) for key in keys
+    ]
+
+    result = worker.lookup(257, hashes, start_tokens)
+
+    assert result is not None
+    assert result.hit_length == (256 if 0 < start_tokens < 256 else 0)
+    queried = [
+        key.rsplit("@", 1)[-1]
+        for call in worker.store.batch_is_exist.call_args_list
+        for key in call.args[0]
+    ]
+    assert queried == [h.hex() for h in hashes[start_tokens // 64 :]]
+
+
 def test_store_worker_close_releases_store():
     worker = _make_bare_worker()
     store = worker.store
