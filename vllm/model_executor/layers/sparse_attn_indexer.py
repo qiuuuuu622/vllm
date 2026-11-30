@@ -3,6 +3,8 @@
 """Custom Sparse Attention Indexer layers."""
 
 import math
+import os
+from dataclasses import dataclass
 from functools import cache, partial
 from importlib import resources
 from typing import TYPE_CHECKING
@@ -162,6 +164,65 @@ def _get_direct_dcp_topk_workspace(
 _SHARDED_DCP_TOPK_MIN_ROWS = 256
 # Reserved uint16 sentinel encoding invalid (-1) token/pool ids on the wire.
 _DCP_TOPK_U16_SENTINEL = 0xFFFF
+# Compact 4-byte DCP candidate wire bounds: up to 18 local-id bits per rank
+# (262,144 local positions -> 2M global tokens at DCP8, 1M at DCP4; <=512K at
+# DCP8 uses <=16 local-id bits and full 16-bit BF16 score; 1M at DCP8 uses 17
+# local-id bits and 15 score bits), leaving >=14 score bits (sign + 8-bit exp +
+# >=5 mantissa bits). Above 18 local-id bits, fall back to the 8-byte wire.
+DCP_TOPK_COMPACT_MAX_LOCAL_ID_BITS = 18
+DCP_TOPK_COMPACT_MIN_SCORE_BITS = 32 - DCP_TOPK_COMPACT_MAX_LOCAL_ID_BITS
+
+
+@dataclass(frozen=True, slots=True)
+class DCPTopkCompactWireSpec:
+    """Bit split for a 4-byte (`int32`) compact DCP top-k candidate word.
+
+    High `wire_score_bits` bits store the order-preserving unsigned score key
+    (clamped to >=1 for valid candidates; 0 marks an invalid `-1` candidate).
+    Low `local_id_bits` bits store the rank-local KV position `0..local_max-1`;
+    the receiver reconstructs the exact global id from `(src_rank, local_id)`.
+    """
+
+    wire_score_bits: int
+    local_id_bits: int
+
+
+def dcp_topk_compact_wire_enabled() -> bool:
+    """Whether the 4-byte compact DCP candidate wire is enabled.
+
+    Set `VLLM_DCP_TOPK_COMPACT_WIRE=0` to force the legacy 8-byte `(fp32 score,
+    fp32 global_id)` wire.
+    """
+    val = os.environ.get("VLLM_DCP_TOPK_COMPACT_WIRE", "1").strip().lower()
+    return val not in ("0", "false", "no", "off")
+
+
+def dcp_topk_compact_wire_spec(
+    num_positions: int | None,
+    dcp_world_size: int,
+    cp_interleave: int,
+    logits_dtype: torch.dtype = torch.float32,
+) -> DCPTopkCompactWireSpec | None:
+    """Return the 4-byte compact wire spec for static `num_positions`, or None
+    to fall back to the 8-byte wire."""
+    if (
+        not dcp_topk_compact_wire_enabled()
+        or num_positions is None
+        or num_positions <= 0
+        or dcp_world_size <= 1
+        or cp_interleave <= 0
+    ):
+        return None
+    local_max = dcp_decode_logits_width(num_positions, dcp_world_size, cp_interleave)
+    local_id_bits = max(1, (local_max - 1).bit_length())
+    if local_id_bits > DCP_TOPK_COMPACT_MAX_LOCAL_ID_BITS:
+        return None
+    score_bits = 16 if logits_dtype == torch.bfloat16 else 32
+    wire_score_bits = min(score_bits, 32 - local_id_bits)
+    return DCPTopkCompactWireSpec(
+        wire_score_bits=wire_score_bits,
+        local_id_bits=local_id_bits,
+    )
 
 
 def _merge_dcp_topk_sharded(
@@ -177,12 +238,15 @@ def _merge_dcp_topk_sharded(
     num_positions: int | None,
     pack_fn,
     select_fn,
+    *,
+    compact_spec: DCPTopkCompactWireSpec | None = None,
 ) -> None:
     """Owner-sharded DCP global top-k merge for large eager batches.
 
     Replaces the replicated `[world_size, rows, topk, 2]` all-gather with:
     1. Uniform dim-0 `all_to_all_single` of packed candidates (each rank owns
-       `rows_padded // dcp_world_size` query rows; 1/W candidate traffic).
+       `rows_padded // dcp_world_size` query rows; 1/W candidate traffic, halved
+       again to 4B/candidate when `compact_spec` is set).
     2. Local CuteDSL stable top-k on the owned row shard (1/W compute).
     3. Dim-0 `all_gather` of the winning ids (packed as 16-bit words viewed as
        BF16 when all valid ids fit below 65535, else int32).
@@ -190,35 +254,68 @@ def _merge_dcp_topk_sharded(
     rows = topk_indices.shape[0]
     rows_padded = round_up(rows, dcp_world_size)
     shard_rows = rows_padded // dcp_world_size
-    packed = torch.empty(
-        (rows_padded, topk_tokens, 2),
-        dtype=torch.float32,
-        device=topk_indices.device,
-    )
-    pack_fn(
-        logits,
-        topk_indices,
-        packed[:rows],
-        dcp_rank,
-        dcp_world_size,
-        cp_interleave,
-        row_starts,
-    )
-    if rows_padded > rows:
-        packed[rows:, :, 0].fill_(float("-inf"))
-        packed[rows:, :, 1].fill_(-1.0)
+    if compact_spec is not None:
+        packed = torch.empty(
+            (rows_padded, topk_tokens),
+            dtype=torch.int32,
+            device=topk_indices.device,
+        )
+        pack_fn(
+            logits,
+            topk_indices,
+            packed[:rows],
+            wire_score_bits=compact_spec.wire_score_bits,
+            local_id_bits=compact_spec.local_id_bits,
+            row_starts=row_starts,
+        )
+        if rows_padded > rows:
+            packed[rows:].zero_()
+        # View as [rows_padded, topk * 2] BF16 so PyNccl transfers 4B words
+        # verbatim without requiring unsigned integer NCCL types.
+        packed_wire = packed.view(torch.bfloat16)
+    else:
+        packed = torch.empty(
+            (rows_padded, topk_tokens, 2),
+            dtype=torch.float32,
+            device=topk_indices.device,
+        )
+        pack_fn(
+            logits,
+            topk_indices,
+            packed[:rows],
+            dcp_rank,
+            dcp_world_size,
+            cp_interleave,
+            row_starts,
+        )
+        if rows_padded > rows:
+            packed[rows:, :, 0].fill_(float("-inf"))
+            packed[rows:, :, 1].fill_(-1.0)
+        packed_wire = packed
 
     dcp_group = get_dcp_group()
     use_u16_wire = num_positions is not None and num_positions <= _DCP_TOPK_U16_SENTINEL
 
     def _exchange_and_merge() -> None:
-        exchanged = dcp_group.all_to_all_single(packed)
-        local_topk = select_fn(
-            exchanged.view(dcp_world_size, shard_rows, topk_tokens, 2),
-            topk_tokens,
-            score_bits=score_bits,
-            id_bits=id_bits,
-        )
+        exchanged = dcp_group.all_to_all_single(packed_wire)
+        if compact_spec is not None:
+            local_topk = select_fn(
+                exchanged.view(torch.int32).view(
+                    dcp_world_size, shard_rows, topk_tokens
+                ),
+                topk_tokens,
+                score_bits=compact_spec.wire_score_bits,
+                id_bits=id_bits,
+                local_id_bits=compact_spec.local_id_bits,
+                cp_interleave=cp_interleave,
+            )
+        else:
+            local_topk = select_fn(
+                exchanged.view(dcp_world_size, shard_rows, topk_tokens, 2),
+                topk_tokens,
+                score_bits=score_bits,
+                id_bits=id_bits,
+            )
         if use_u16_wire:
             # View as BF16 so both PcieDmaRing and PyNccl transfer 2-byte words
             # verbatim without requiring native uint16/int16 NCCL types.
@@ -249,6 +346,7 @@ def _merge_dcp_topk_global(
     num_positions: int | None = None,
     direct_max_rows: int = 0,
     ordered: bool = False,
+    wire_num_positions: int | None = None,
 ) -> None:
     """Merge each DCP rank's local top-K into the global top-K.
 
@@ -263,7 +361,13 @@ def _merge_dcp_topk_global(
     rank.
     The selector keys only the score bits that `logits_dtype` (the dtype the
     MQA logits were computed in, before the FP32 upcast) carries and the id
-    bits that positions below `num_positions` use.
+    bits that positions below `num_positions` use. When `num_positions` fits
+    the 4-byte compact wire (<=18 local-id bits per rank), candidates pack into
+    one `int32` word viewed as 2×BF16 on the wire and the selector reconstructs
+    each candidate's exact global id from `(src_rank, local_id)`.
+    `wire_num_positions` (rank-invariant per-chunk global bound, defaulting to
+    `num_positions`) controls whether sharded winning-id all-gather uses 2-byte
+    uint16 wire without changing the warmed-up selector `id_bits`.
 
     Batches of at most `direct_max_rows` rows exchange the candidates over
     symmetric memory instead of an NCCL all-gather (the workspace was created
@@ -286,18 +390,24 @@ def _merge_dcp_topk_global(
         return
 
     # CuteDSL-only path (no PyTorch fallback): Triton-pack each rank's
-    # (score, global_id) candidates on-device, all-gather, then the CuteDSL
-    # stable-topk selector.
+    # candidates on-device, exchange, then run the CuteDSL stable-topk selector.
     _assert_cutedsl_dcp_merge_supported(logits, topk_indices, topk_tokens)
     from vllm.model_executor.kernels.attention.dsa.dcp_indexer_cutedsl import (
         dcp_topk_id_bits,
         dcp_topk_score_bits,
+        pack_dcp_topk_candidates_compact_cutedsl,
         pack_dcp_topk_candidates_cutedsl,
         stable_topk_from_gathered_candidates_cutedsl,
     )
 
     score_bits = dcp_topk_score_bits(logits_dtype)
     id_bits = 32 if num_positions is None else dcp_topk_id_bits(num_positions)
+    compact_spec = dcp_topk_compact_wire_spec(
+        num_positions, dcp_world_size, cp_interleave, logits_dtype
+    )
+    u16_wire_positions = (
+        num_positions if wire_num_positions is None else wire_num_positions
+    )
     if 0 < topk_indices.shape[0] <= direct_max_rows:
         workspace = _get_direct_dcp_topk_workspace(
             topk_indices.device, direct_max_rows, topk_tokens
@@ -320,9 +430,43 @@ def _merge_dcp_topk_global(
             row_starts,
             score_bits,
             id_bits,
-            num_positions,
-            pack_dcp_topk_candidates_cutedsl,
+            u16_wire_positions,
+            (
+                pack_dcp_topk_candidates_compact_cutedsl
+                if compact_spec is not None
+                else pack_dcp_topk_candidates_cutedsl
+            ),
             stable_topk_from_gathered_candidates_cutedsl,
+            compact_spec=compact_spec,
+        )
+    elif compact_spec is not None:
+        packed = torch.empty(
+            topk_indices.shape,
+            dtype=torch.int32,
+            device=topk_indices.device,
+        )
+        pack_dcp_topk_candidates_compact_cutedsl(
+            logits,
+            topk_indices,
+            packed,
+            wire_score_bits=compact_spec.wire_score_bits,
+            local_id_bits=compact_spec.local_id_bits,
+            row_starts=row_starts,
+        )
+        # View as [rows, topk * 2] BF16 so FlashInfer PCIe IPC (4096 BF16 wide,
+        # <=512 KiB/rank up to 64 rows at topk=2048), PcieDmaRing, and PyNccl
+        # transfer 4B/candidate verbatim along dim 0.
+        gathered_wire = dbo_comm_handoff(
+            get_dcp_group().all_gather, packed.view(torch.bfloat16), dim=0
+        )
+        stable_topk_from_gathered_candidates_cutedsl(
+            gathered_wire.view(torch.int32).view(dcp_world_size, *packed.shape),
+            topk_tokens,
+            out=topk_indices,
+            score_bits=compact_spec.wire_score_bits,
+            id_bits=id_bits,
+            local_id_bits=compact_spec.local_id_bits,
+            cp_interleave=cp_interleave,
         )
     else:
         packed = torch.empty(
@@ -1285,7 +1429,10 @@ def sparse_attn_indexer(
 
             if deinterleave_idx is None:
                 # Under the PCP path the top-k already ran over the whole
-                # context.
+                # context. chunk.max_seqlen_k is the rank-invariant global max
+                # compressed seqlen for this chunk, so pass it for u16 wire
+                # selection while keeping num_positions=max_model_len static for
+                # the warmed-up selector CompileKey.
                 _merge_dcp_topk_global(
                     logits,
                     topk_indices,
@@ -1300,6 +1447,7 @@ def sparse_attn_indexer(
                     ordered=get_indexer_topk(topk_backend).uses_deterministic_topk(
                         topk_tokens
                     ),
+                    wire_num_positions=max(1, min(max_model_len, chunk.max_seqlen_k)),
                 )
             # Free this chunk's logits before the next chunk allocates its own.
             del logits
@@ -1928,10 +2076,26 @@ class SparseAttnIndexer(CustomOp):
             if workspace is not None:
                 self.dcp_direct_topk_max_rows = max_rows
         if self.dcp_world_size > 1 and self.dcp_direct_topk_max_rows == 0:
-            # Declare the DCP merge all-gather row widths: packed (score, id)
-            # fp32 candidates for decode and sharded-prefill bf16/int32 shards.
+            # Declare the DCP merge all-gather row widths: compact 4B
+            # candidates viewed as BF16 when eligible (else 8B fp32 pairs) for
+            # decode, and sharded-prefill bf16/int32 winning-id shards.
+            compact_spec = (
+                dcp_topk_compact_wire_spec(
+                    self.max_model_len,
+                    self.dcp_world_size,
+                    parallel_config.cp_kv_cache_interleave_size,
+                    self.logits_dtype,
+                )
+                if current_platform.is_cuda() and has_cutedsl()
+                else None
+            )
+            candidate_width = (
+                (topk_tokens * 2, torch.bfloat16)
+                if compact_spec is not None
+                else (topk_tokens * 2, torch.float32)
+            )
             self.dcp_all_gather_widths: tuple[tuple[int, torch.dtype], ...] = (
-                (topk_tokens * 2, torch.float32),
+                candidate_width,
             )
             self.dcp_prefill_all_gather_widths: tuple[tuple[int, torch.dtype], ...] = (
                 (topk_tokens, torch.bfloat16),
@@ -1958,11 +2122,13 @@ class SparseAttnIndexer(CustomOp):
 
             if self.dcp_world_size > 1 and current_platform.is_cuda() and has_cutedsl():
                 from vllm.model_executor.kernels.attention.dsa.dcp_indexer_cutedsl import (  # noqa: E501
+                    _PACK_DCP_TOPK_CANDIDATES_COMPACT_KERNEL,
                     _PACK_DCP_TOPK_CANDIDATES_KERNEL,
                     _STABLE_TOPK_FROM_GATHERED_CANDIDATES_KERNEL,
                 )
 
                 _PACK_DCP_TOPK_CANDIDATES_KERNEL.register_warmup()
+                _PACK_DCP_TOPK_CANDIDATES_COMPACT_KERNEL.register_warmup()
                 _STABLE_TOPK_FROM_GATHERED_CANDIDATES_KERNEL.register_warmup()
 
     def forward_native(
