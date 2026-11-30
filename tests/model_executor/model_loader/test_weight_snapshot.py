@@ -2,12 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import hashlib
+import os
+import shutil
 
 import msgspec
 import pytest
 import torch
 from torch import nn
 
+from vllm.model_executor.model_loader.weight_snapshot import _checkpoint
 from vllm.model_executor.model_loader.weight_snapshot_state import collect_state
 from vllm.model_executor.model_loader.weight_snapshot_store import (
     SCHEMA,
@@ -80,3 +83,17 @@ def test_snapshot_keeps_each_byte_once():
         "table/host",
         "table/other",
     ]
+
+
+def test_checkpoint_identity_survives_copies_that_keep_mtimes(tmp_path):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    (src / "model-00001-of-00001.safetensors").write_bytes(b"weights")
+    (src / "config.json").write_text("{}")
+    shutil.copytree(src, dst)  # copy2 keeps mtimes; the copies get new ctimes
+
+    assert _checkpoint(str(dst)) == _checkpoint(str(src))
+
+    # A rewrite of the same size is caught by its modification time.
+    os.utime(dst / "config.json", ns=(0, 1))
+    assert _checkpoint(str(dst)) != _checkpoint(str(src))
