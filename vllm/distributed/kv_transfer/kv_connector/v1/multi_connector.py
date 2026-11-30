@@ -278,6 +278,14 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                     self._nixl_connector_idx = nixl_idx
                     self._mooncake_connector_idx = mc_idx
                     self._mooncake_direct_decode_load = True
+                    # Prefill hands Decode the Store prefix it verified.
+                    require = getattr(
+                        self._connectors[mc_idx],
+                        "require_handoff_store_verification",
+                        None,
+                    )
+                    if require is not None:
+                        require()
                 else:
                     logger.warning(
                         "mooncake_direct_decode_load requires both a NIXL and "

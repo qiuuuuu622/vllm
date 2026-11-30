@@ -213,6 +213,9 @@ class MooncakeStoreScheduler:
         # Last verified store hit length per request (used by MultiConnector
         # direct-decode bypass even when local HBM already covers the prefix).
         self._last_lookup_hit_tokens: dict[str, int] = {}
+        # P/D legs verify their Store prefix only for that bypass, which reads
+        # it on Decode; MultiConnector turns this on with the bypass.
+        self.verify_handoff_store_prefix = False
         # Save progress starts when a request is scheduled for compute.
         self._request_trackers: dict[str, RequestTracker] = {}
         self._unfinished_requests: dict[str, tuple[Request, tuple[list[int], ...]]] = {}
@@ -284,9 +287,10 @@ class MooncakeStoreScheduler:
         local_hit = num_computed_tokens + getattr(
             request, "local_prefix_tail_tokens", 0
         )
+        handoff = params.get("do_remote_decode") or params.get("do_remote_prefill")
         if (
             self.kv_role == "kv_both"
-            and not (params.get("do_remote_decode") or params.get("do_remote_prefill"))
+            and not (handoff and self.verify_handoff_store_prefix)
             and coord is not None
             and local_hit
             >= get_reusable_prefix_length(
@@ -295,7 +299,6 @@ class MooncakeStoreScheduler:
                 alignment_tokens=self._lookup_align(),
             )
         ):
-            # P/D still needs a verified physical Store prefix for handoff.
             self.client.discard(request.request_id)
             self.load_specs.pop(request.request_id, None)
             self._lookup_hit_cache().pop(request.request_id, None)

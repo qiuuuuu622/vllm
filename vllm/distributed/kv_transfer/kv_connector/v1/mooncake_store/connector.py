@@ -270,6 +270,11 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         return self.connector_scheduler.get_last_lookup_hit_tokens(req_id)
 
+    def require_handoff_store_verification(self) -> None:
+        """Look up P/D legs in the Store even when HBM covers their prefix."""
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.verify_handoff_store_prefix = True
+
     def get_handshake_metadata(self) -> KVConnectorHandshakeMetadata | None:
         if self.connector_worker is None:
             return None

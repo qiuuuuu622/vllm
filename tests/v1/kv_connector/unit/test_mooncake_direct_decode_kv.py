@@ -347,6 +347,22 @@ class TestDirectBypassHelpers:
 
 
 class TestMultiConnectorDirectDecodeBypass:
+    @pytest.mark.parametrize("direct_decode", [False, True])
+    def test_gpu_hot_prefill_leg_looks_up_store_only_for_bypass(self, direct_decode):
+        """A Prefill leg whose prefix HBM already holds needs a verified Store
+        prefix only when Decode reads that prefix from the Store."""
+        prefill_mc, prefill_lookup = _make_multi_connector_scheduler(
+            nixl_role="kv_producer", direct_decode=direct_decode
+        )
+        request = _make_request(
+            "req-hot", num_tokens=640, kv_transfer_params={"do_remote_decode": True}
+        )
+        prefill_mc.on_new_request(request)
+        prefill_lookup.lookup.return_value = MooncakeLookupResult(hit_length=576)
+
+        assert prefill_mc.get_num_new_matched_tokens(request, 576) == (0, False)
+        assert prefill_lookup.lookup.called is direct_decode
+
     @pytest.mark.parametrize("order", [("nixl", "mooncake"), ("mooncake", "nixl")])
     def test_prefill_to_decode_hybrid_split(self, order):
         """End-to-end scheduler handoff across Prefill and Decode MultiConnectors
