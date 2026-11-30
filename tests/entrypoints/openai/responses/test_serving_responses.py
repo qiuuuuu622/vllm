@@ -69,8 +69,9 @@ from vllm.entrypoints.openai.responses.streaming_events import (
     StreamingState,
 )
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
-from vllm.inputs import tokens_input
+from vllm.inputs import mm_input, tokens_input
 from vllm.logprobs import Logprob as SampleLogprob
+from vllm.multimodal.inputs import MultiModalKwargsItems, PlaceholderRange
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.parser.harmony import ChunkResult, HarmonyParser, Segment
 from vllm.renderers import TokenizeParams
@@ -86,6 +87,7 @@ pytestmark = pytest.mark.skip_global_cleanup
 
 def _new_online_renderer() -> OnlineRenderer:
     renderer = OnlineRenderer.__new__(OnlineRenderer)
+    renderer.model_config = MockModelConfig()
     renderer.exclude_tools_when_tool_choice_none = False
     renderer.parser = None
     renderer.trust_request_chat_template = True
@@ -427,9 +429,18 @@ _IMAGE_PART = {
 async def _render_responses_with_reuse(
     request, monkeypatch: pytest.MonkeyPatch, previous_messages=None
 ):
+    # A multimodal decode stage that receives the prompt KV.
+    renderer = MagicMock()
+    renderer.model_config = SimpleNamespace(
+        multimodal_config=SimpleNamespace(allow_missing_mm_embeddings=True),
+        uses_mrope=False,
+        is_hybrid=False,
+    )
+    renderer.config = SimpleNamespace(num_reprefillable_tokens=0)
+    renderer.get_mm_processor.return_value.info.allowed_mm_limits = {"image": 1}
     online_renderer = OnlineRenderer(
         model_config=MockModelConfig(),
-        renderer=MagicMock(),
+        renderer=renderer,
         request_logger=None,
         chat_template=None,
         chat_template_content_format="auto",
@@ -501,6 +512,87 @@ async def test_responses_kv_transfer_prompt_token_ids_ignored_with_media_in_hist
     )
 
     render_chat.assert_awaited_once()
+
+
+_PROMPT_FEATURES = {
+    "mm_hashes": {"image": ["a"]},
+    "mm_placeholders": {"image": [{"offset": 1, "length": 2}]},
+}
+
+
+@pytest.mark.asyncio
+async def test_responses_kv_transfer_prompt_reused_with_prompt_features(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """`prompt_features` let the decode stage skip rendering media."""
+    request = ResponsesRequest(
+        input=[
+            {
+                "role": "user",
+                "content": [{"type": "input_text", "text": "look"}, _IMAGE_PART],
+            }
+        ],
+        kv_transfer_params={
+            "prompt_token_ids": [7, 9, 9, 8],
+            "prompt_features": _PROMPT_FEATURES,
+        },
+    )
+
+    render_chat, engine_input = await _render_responses_with_reuse(request, monkeypatch)
+
+    render_chat.assert_not_awaited()
+    assert engine_input["prompt_token_ids"] == [7, 9, 9, 8]
+    assert engine_input["mm_hashes"] == {"image": ["a"]}
+    assert engine_input["mm_placeholders"] == {
+        "image": [PlaceholderRange(offset=1, length=2)]
+    }
+    assert request.kv_transfer_params == {}
+
+
+@pytest.mark.asyncio
+async def test_responses_prefill_returns_prompt_token_ids_and_features(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """`return_token_ids` returns the prompt ids and its multimodal items."""
+    engine_input = mm_input(
+        prompt_token_ids=[7, 9, 9, 8],
+        mm_kwargs=MultiModalKwargsItems({"image": [None]}),
+        mm_hashes={"image": ["a"]},
+        mm_placeholders={"image": [PlaceholderRange(offset=1, length=2)]},
+    )
+    output = _make_request_output("ok", [10], finish_reason="stop")
+    output.kv_transfer_params = {"remote_engine_id": "P"}
+
+    async def generate(*args, **kwargs):
+        yield output
+
+    serving = _make_serving_instance()
+    for name, mock in {
+        "_check_model": AsyncMock(return_value=None),
+        "_preflight": MagicMock(),
+        "_maybe_get_adapters": MagicMock(return_value=None),
+        "_validate_generator_input": MagicMock(return_value=None),
+        "_get_trace_headers": AsyncMock(return_value=None),
+        "_render_resolved_response_inputs": AsyncMock(
+            return_value=SimpleNamespace(messages=[], engine_input=engine_input)
+        ),
+    }.items():
+        monkeypatch.setattr(serving, name, mock)
+    monkeypatch.setattr(serving.models, "model_name", lambda lora: "test-model")
+    monkeypatch.setattr(
+        serving.online_renderer, "validate_chat_template", lambda **kwargs: None
+    )
+    monkeypatch.setattr(serving.engine_client, "generate", generate)
+    request = ResponsesRequest(input="hi", store=False, return_token_ids=True)
+
+    response = await serving._create_responses(request)
+
+    assert isinstance(response, ResponsesResponse)
+    assert response.prompt_token_ids == [7, 9, 9, 8]
+    assert response.kv_transfer_params == {
+        "remote_engine_id": "P",
+        "prompt_features": _PROMPT_FEATURES,
+    }
 
 
 @pytest.mark.asyncio

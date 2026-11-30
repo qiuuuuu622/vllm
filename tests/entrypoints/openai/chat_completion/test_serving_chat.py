@@ -46,9 +46,9 @@ from vllm.entrypoints.openai.parser.harmony_utils import get_encoding
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.entrypoints.serve.utils.tool_calls_utils import resolve_finish_reason
 from vllm.exceptions import GenerationError, QueueOverflowError, VLLMValidationError
-from vllm.inputs import TokensPrompt
+from vllm.inputs import TokensPrompt, mm_input
 from vllm.logprobs import Logprob
-from vllm.multimodal.inputs import PlaceholderRange
+from vllm.multimodal.inputs import MultiModalKwargsItems, PlaceholderRange
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.parser import HarmonyParser
 from vllm.renderers.hf import HfRenderer
@@ -3413,6 +3413,73 @@ def test_chat_kv_transfer_prompt_token_ids_allows_text_only_parts():
         kv_transfer_params={"prompt_token_ids": [10, 20, 30]},
     )
     assert request.kv_transfer_params == {"prompt_token_ids": [10, 20, 30]}
+
+
+_PROMPT_FEATURES = {
+    "mm_hashes": {"image": ["a"]},
+    "mm_placeholders": {"image": [{"offset": 1, "length": 2}]},
+}
+
+
+def test_chat_kv_transfer_prompt_token_ids_kept_with_prompt_features():
+    """With `prompt_features` the forwarded ids cover the media."""
+    kv_transfer_params = {
+        "prompt_token_ids": [10, 20, 20, 30],
+        "prompt_features": _PROMPT_FEATURES,
+    }
+    request = ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "https://a/b.png"}}
+                ],
+            }
+        ],
+        kv_transfer_params=dict(kv_transfer_params),
+    )
+    assert request.kv_transfer_params == kv_transfer_params
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("return_token_ids", [True, False])
+async def test_chat_prefill_returns_prompt_features(
+    return_token_ids, monkeypatch: pytest.MonkeyPatch
+):
+    """A prefill's KV transfer params describe its multimodal items."""
+    mock_engine = _build_mock_engine()
+    engine_input = mm_input(
+        prompt_token_ids=[10, 20, 20, 30],
+        mm_kwargs=MultiModalKwargsItems({"image": [None]}),
+        mm_hashes={"image": ["a"]},
+        mm_placeholders={"image": [PlaceholderRange(offset=1, length=2)]},
+    )
+    output = _make_metrics_request_output(metrics=None)
+    output.prompt_token_ids = engine_input["prompt_token_ids"]
+    output.kv_transfer_params = {"remote_engine_id": "P"}
+    mock_engine.generate = MagicMock(return_value=_single_request_output(output))
+    serving_chat = _build_serving_chat(mock_engine)
+    monkeypatch.setattr(
+        serving_chat,
+        "render_chat_request",
+        AsyncMock(return_value=([], [engine_input])),
+    )
+
+    response = await serving_chat.create_chat_completion(
+        ChatCompletionRequest(
+            model=MODEL_NAME,
+            messages=[{"role": "user", "content": "hi"}],
+            return_token_ids=return_token_ids,
+        )
+    )
+
+    assert isinstance(response, ChatCompletionResponse)
+    assert response.kv_transfer_params == (
+        {"remote_engine_id": "P", "prompt_features": _PROMPT_FEATURES}
+        if return_token_ids
+        else {"remote_engine_id": "P"}
+    )
 
 
 _TOOL_FINISH_REASON_TOOLS = [

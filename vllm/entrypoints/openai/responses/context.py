@@ -120,6 +120,9 @@ class ConversationContext(ABC):
     # accumulated across all turns.
     request_metrics_cover_all_generation_turns: bool = True
     first_content_token_ts: float | None = None
+    # The first turn's prompt, set for a request with `return_token_ids`.
+    prompt_token_ids: list[int] | None = None
+    prompt_features: dict[str, Any] | None = None
 
     def record_first_content_token(self, metrics: "RequestStateStats | None") -> None:
         if (

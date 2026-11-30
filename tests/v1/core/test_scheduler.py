@@ -11,7 +11,7 @@ import pytest
 import torch
 from transformers import OPTConfig
 
-from tests.v1.kv_connector.unit.utils import MockKVConnectorMetadata
+from tests.v1.kv_connector.unit.utils import MockKVConfig, MockKVConnectorMetadata
 from vllm.config import (
     CacheConfig,
     ECTransferConfig,
@@ -6266,11 +6266,17 @@ def test_ec_connector_cache_miss_fails_metadata_only_item(use_kv_connector):
     assert request.request_id not in scheduler.requests
 
 
-def test_kv_consumer_without_kv_fails_metadata_only_item():
+@pytest.mark.parametrize(
+    "metadata",
+    [{"image_grid_thw": torch.tensor([1, 10, 10])}, {}],
+    ids=["grid", "decode_prompt_reuse"],
+)
+def test_kv_consumer_without_kv_fails_metadata_only_item(metadata):
     """A KV consumer accepts metadata-only items because P's KV covers them.
 
     Without an EC connector, a prompt the KV does not cover (here, no KV at
     all, as after a recomputed load) must fail rather than reach the encoder.
+    Decode-side prompt reuse sends items without any metadata.
     """
     scheduler = create_scheduler(
         model="llava-hf/llava-1.5-7b-hf",
@@ -6283,10 +6289,12 @@ def test_kv_consumer_without_kv_fails_metadata_only_item():
         num_tokens=200,
         mm_positions=[[PlaceholderRange(offset=0, length=100)]],
     )[0]
-    grid = MultiModalFieldElem(
-        data=torch.tensor([1, 10, 10]), field=MultiModalBatchedField()
+    request.mm_features[0].data = MultiModalKwargsItem(
+        {
+            key: MultiModalFieldElem(data=value, field=MultiModalBatchedField())
+            for key, value in metadata.items()
+        }
     )
-    request.mm_features[0].data = MultiModalKwargsItem({"image_grid_thw": grid})
     resolver = PlaceholderMetadataResolver(scheduler.vllm_config.model_config)
     resolver._cache["image"] = {"image_grid_thw"}
     scheduler._ec_metadata_resolver = resolver
@@ -6298,6 +6306,28 @@ def test_kv_consumer_without_kv_fails_metadata_only_item():
 
     scheduler.update_from_output(output, make_empty_encoder_model_runner_output(output))
     assert request.status == RequestStatus.FINISHED_ERROR
+
+
+def test_kv_consumer_runs_metadata_only_item_covered_by_kv():
+    """With P's KV for all but the last prompt token, D encodes nothing."""
+    num_tokens = 200
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        use_kv_connector=MockKVConfig(matched_tokens=num_tokens - 1),
+        kv_role="kv_consumer",
+    )
+    request = create_requests(
+        num_requests=1,
+        num_tokens=num_tokens,
+        mm_positions=[[PlaceholderRange(offset=0, length=100)]],
+    )[0]
+    request.mm_features[0].data = MultiModalKwargsItem()
+
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens[request.request_id] == 1
+    assert not output.scheduled_encoder_inputs
+    assert request.status == RequestStatus.RUNNING
 
 
 @pytest.mark.parametrize("use_kv_connector", [False, True])
