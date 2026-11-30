@@ -44,6 +44,8 @@ def test_nixl_side_channel_host_is_not_compile_factor(
         ("MOONCAKE_PREFERRED_SEGMENT", "10.200.3.129:19854"),
         ("VLLM_MOONCAKE_CONNECTOR_TIMEOUT", "90"),
         ("VLLM_NIXL_SIDE_CHANNEL_PORT", "5558"),
+        ("VLLM_GPU_NIC_PCIE_MAPPING", "0000:48:00.0=0000:45:00.0"),
+        ("VLLM_NIC_SELECTION_VARS", "UCX_NET_DEVICES:1"),
         ("VLLM_P2P_SIDE_CHANNEL_PORT", "5799"),
         ("VLLM_ENGINE_READY_TIMEOUT_S", "3600"),
     ],
