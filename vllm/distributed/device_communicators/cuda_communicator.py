@@ -1261,6 +1261,13 @@ class CudaCommunicator(DeviceCommunicatorBase):
             yield
 
     def destroy(self):
+        unique_name = getattr(self, "unique_name", "")
+        if unique_name:
+            from vllm.distributed.device_communicators.pcie_dma_pairwise import (
+                close_pcie_dma_pairwise_exchanges,
+            )
+
+            close_pcie_dma_pairwise_exchanges(unique_name)
         if self.pcie_dma_ring is not None:
             if getattr(self, "_owns_pcie_dma_ring", True):
                 self.pcie_dma_ring.destroy()
