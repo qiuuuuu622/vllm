@@ -108,6 +108,25 @@ def _format_timing_summary(timings_us: dict[str, dict[int, dict[str, Any]]]) -> 
     return "; ".join(parts)
 
 
+def _resolve_v_first_int8_ws(manager: Any, has_v_up_proj: bool) -> Any | None:
+    from vllm.v1.attention.ops.dcp_v_first_int8_rs import (
+        dcp_v_first_int8_rs_enabled,
+        lookup_pcie_v_first_int8_rs_workspace,
+    )
+
+    if not has_v_up_proj or manager.use_a2a or not dcp_v_first_int8_rs_enabled():
+        return None
+    ws = getattr(manager, "v_first_int8_rs", None)
+    if ws is None:
+        h_local = manager.policy.total_heads // manager.group.world_size
+        dim_v = manager.policy.v_head_dim or 0
+        if h_local > 0 and dim_v > 0:
+            ws = lookup_pcie_v_first_int8_rs_workspace(manager.group, h_local, dim_v)
+    if ws is not None and getattr(ws, "_closed", False):
+        return None
+    return ws
+
+
 def _benchmark_dcp_curves(
     manager: Any,
     probe_tokens: tuple[int, ...],
@@ -115,6 +134,7 @@ def _benchmark_dcp_curves(
     has_v_up_proj: bool,
     has_b12x: bool,
     has_query_gather: bool,
+    int8_rs_ws: Any | None,
     sample_w_uv_dcp: torch.Tensor | None,
     timer: TimerFn,
 ) -> tuple[dict[str, Any], dict[str, dict[int, dict[str, Any]]], bool]:
@@ -215,6 +235,7 @@ def _benchmark_dcp_curves(
                         group,
                         is_lse_base_on_e=is_base_e,
                         use_dbo_handoff=False,
+                        use_int8_rs=False,
                     )
 
                 def _ag_rs_l(po=po, lse=lse, out=out, b=b, wl=w_local) -> None:
@@ -228,12 +249,32 @@ def _benchmark_dcp_curves(
                 nb_win: AgRsVUpProjStrategy = (
                     "ag_rs_v_first" if t_v <= t_l else "ag_rs_latent"
                 )
-                ag_rs_nb.append((b, nb_win))
-                best_t, best_s = min(t_v, t_l), nb_win
+                best_t = min(t_v, t_l)
                 row_t: dict[str, Any] = {
                     "v_first": round(t_v, 1),
                     "latent": round(t_l, 1),
                 }
+                if int8_rs_ws is not None and 0 < b <= int8_rs_ws.max_tokens:
+
+                    def _ag_rs_v_int8(po=po, lse=lse, out=out, w=w_uv) -> None:
+                        _cp_lse_ag_rs_v_first(
+                            po,
+                            lse,
+                            w,
+                            out,
+                            group,
+                            is_lse_base_on_e=is_base_e,
+                            use_dbo_handoff=False,
+                            use_int8_rs=True,
+                        )
+
+                    t_vi8 = _measure(_ag_rs_v_int8)
+                    row_t["v_first_int8"] = round(t_vi8, 1)
+                    if t_vi8 <= best_t:
+                        best_t = t_vi8
+                        nb_win = "ag_rs_v_first_int8"
+                ag_rs_nb.append((b, nb_win))
+                best_s: AgRsVUpProjStrategy = nb_win
                 if b12x_ok:
                     assert b12x is not None
 
@@ -391,6 +432,11 @@ def calibrate_dcp_combine_policy(
     if not probe_tokens:
         return policy
 
+    int8_rs_ws = _resolve_v_first_int8_ws(manager, has_v_up_proj)
+    if int8_rs_ws is not None:
+        policy.has_v_first_int8 = True
+        policy.v_first_int8_max_tokens = int(int8_rs_ws.max_tokens)
+
     rs_caps, ag_caps, fi_ws = _fi_pcie_ipc_caps(group)
     env_sig = build_env_signature(
         manager.device, world_size, getattr(group, "cpu_group", None), fi_ws
@@ -412,6 +458,13 @@ def calibrate_dcp_combine_policy(
         "fi_pcie_ipc_rs_caps": sorted(rs_caps.items()),
         "fi_pcie_ipc_ag_caps": sorted(ag_caps.items()),
         "overlap_lse_ag": bool(envs.VLLM_DCP_OVERLAP_LSE_AG),
+        "v_first_int8_rs": int8_rs_ws is not None,
+        "v_first_int8_rs_max_tokens": (
+            int(int8_rs_ws.max_tokens) if int8_rs_ws is not None else 0
+        ),
+        "v_first_int8_rs_4plus4": (
+            bool(int8_rs_ws.ordered_4plus4) if int8_rs_ws is not None else False
+        ),
         "probe_tokens": list(probe_tokens),
     }
     entry_id = make_cache_entry_id("dcp_combine", key_fields)
@@ -450,6 +503,7 @@ def calibrate_dcp_combine_policy(
         has_v_up_proj=has_v_up_proj,
         has_b12x=has_b12x,
         has_query_gather=has_query_gather,
+        int8_rs_ws=int8_rs_ws,
         sample_w_uv_dcp=sample_w_uv_dcp,
         timer=timer,
     )
@@ -524,6 +578,7 @@ def warmup_dcp_combine_policy(worker: Worker) -> None:
                 mgr.query_dtype,
                 mgr.use_a2a,
                 mgr.v_up_proj_combine is not None,
+                getattr(mgr, "v_first_int8_rs", None) is not None,
                 mgr.b12x_dcp_a2a is not None,
                 mgr.dcp_q_replicate,
                 mgr.is_lse_base_on_e,

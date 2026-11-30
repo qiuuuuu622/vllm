@@ -13,9 +13,16 @@ import torch
 
 import vllm.envs as envs
 
-AgRsVUpProjStrategy = Literal["b12x_latent", "ag_rs_v_first", "ag_rs_latent"]
+AgRsVUpProjStrategy = Literal[
+    "b12x_latent", "ag_rs_v_first_int8", "ag_rs_v_first", "ag_rs_latent"
+]
 A2AVUpProjStrategy = Literal["v_first", "latent_first"]
-_VALID_AG_RS = frozenset({"b12x_latent", "ag_rs_v_first", "ag_rs_latent"})
+_VALID_AG_RS = frozenset(
+    {"b12x_latent", "ag_rs_v_first_int8", "ag_rs_v_first", "ag_rs_latent"}
+)
+_VALID_AG_RS_NO_B12X = frozenset(
+    {"ag_rs_v_first_int8", "ag_rs_v_first", "ag_rs_latent"}
+)
 _VALID_A2A = frozenset({"v_first", "latent_first"})
 
 # Analytical roofline/byte fallbacks used only when startup calibration has not
@@ -124,12 +131,13 @@ def default_ag_rs_v_up_proj_strategy(
     dtype: torch.dtype,
     group: Any | None = None,
     has_b12x: bool = False,
+    has_v_first_int8: bool = False,
 ) -> AgRsVUpProjStrategy:
     """Uncalibrated physics-based strategy for `cp_lse_ag_out_rs_v_up_proj`."""
     if default_v_first_preferred(
         num_tokens=num_tokens, head_dim_l=head_dim_l, v_head_dim=v_head_dim
     ):
-        return "ag_rs_v_first"
+        return "ag_rs_v_first_int8" if has_v_first_int8 else "ag_rs_v_first"
     if has_b12x:
         h_local = total_heads // max(world_size, 1)
         if group is None or not default_pcie_ipc_midband_active(
@@ -187,6 +195,8 @@ class DCPCombinePolicy:
     use_a2a: bool
     has_b12x: bool = False
     b12x_max_batch_size: int = 0
+    has_v_first_int8: bool = False
+    v_first_int8_max_tokens: int = 0
     ag_rs_v_up_proj: StrategyCurve[AgRsVUpProjStrategy] | None = None
     ag_rs_v_up_proj_no_b12x: StrategyCurve[AgRsVUpProjStrategy] | None = None
     a2a_v_up_proj: StrategyCurve[A2AVUpProjStrategy] | None = None
@@ -211,11 +221,22 @@ class DCPCombinePolicy:
         can_b12x = (
             allow_b12x and self.has_b12x and 0 < num_tokens <= self.b12x_max_batch_size
         )
+        can_v_first_int8 = (
+            self.has_v_first_int8
+            and envs.VLLM_DCP_V_FIRST_INT8_RS
+            and not envs.VLLM_BATCH_INVARIANT
+            and 0 < num_tokens <= self.v_first_int8_max_tokens
+        )
         if self.ag_rs_v_up_proj is not None:
+            choice: AgRsVUpProjStrategy | None = None
             if can_b12x:
-                return self.ag_rs_v_up_proj.lookup(num_tokens)
-            if self.ag_rs_v_up_proj_no_b12x is not None:
-                return self.ag_rs_v_up_proj_no_b12x.lookup(num_tokens)
+                choice = self.ag_rs_v_up_proj.lookup(num_tokens)
+            elif self.ag_rs_v_up_proj_no_b12x is not None:
+                choice = self.ag_rs_v_up_proj_no_b12x.lookup(num_tokens)
+            if choice is not None:
+                if choice == "ag_rs_v_first_int8" and not can_v_first_int8:
+                    return "ag_rs_v_first"
+                return choice
         return default_ag_rs_v_up_proj_strategy(
             num_tokens=num_tokens,
             world_size=self.group.world_size,
@@ -225,6 +246,7 @@ class DCPCombinePolicy:
             dtype=self.output_dtype,
             group=self.group,
             has_b12x=can_b12x,
+            has_v_first_int8=can_v_first_int8,
         )
 
     def select_a2a_v_up_proj(self, num_tokens: int) -> A2AVUpProjStrategy:
@@ -276,7 +298,7 @@ class DCPCombinePolicy:
         )
         ag_rs_nb = _parse_curve(
             payload.get("ag_rs_v_up_proj_no_b12x"),
-            lambda v: v in ("ag_rs_v_first", "ag_rs_latent"),
+            lambda v: v in _VALID_AG_RS_NO_B12X,
         )
         a2a = _parse_curve(payload.get("a2a_v_up_proj"), lambda v: v in _VALID_A2A)
         b12x_c = _parse_curve(

@@ -47,6 +47,13 @@ from vllm.v1.attention.ops.dcp_combine_policy import (
     default_a2a_v_up_proj_strategy,
     default_ag_rs_v_up_proj_strategy,
 )
+from vllm.v1.attention.ops.dcp_v_first_int8_rs import (
+    PcieVFirstInt8RSWorkspace,
+    dcp_v_first_int8_rs_enabled,
+    get_pcie_v_first_int8_rs_workspace,
+    lookup_pcie_v_first_int8_rs_workspace,
+    register_v_first_int8_rs_warmup,
+)
 from vllm.v1.worker.ubatching import (
     dbo_comm_handoff,
     dbo_current_ubatch_id,
@@ -636,19 +643,15 @@ def _should_overlap_lse_ag(
     )
 
 
-def _cp_lse_v_first_overlapped(
+def _cp_lse_v_first_bmm_and_lse_ag(
     cp_attn_out: torch.Tensor,
     cp_attn_lse: torch.Tensor,
     w_uv: torch.Tensor,
     cp_group: GroupCoordinator,
     *,
-    ctx: CPTritonContext | None = None,
-    is_lse_base_on_e: bool = True,
     seq_lens: torch.Tensor | None = None,
     query_start_loc: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if ctx is None:
-        ctx = CPTritonContext()
     B, H, _ = cp_attn_out.shape
     V = w_uv.shape[-1]
     device = cp_attn_out.device
@@ -678,6 +681,30 @@ def _cp_lse_v_first_overlapped(
         ev_join.record(side_stream)
 
     main_stream.wait_event(ev_join)
+    return v_hbv, lses
+
+
+def _cp_lse_v_first_overlapped(
+    cp_attn_out: torch.Tensor,
+    cp_attn_lse: torch.Tensor,
+    w_uv: torch.Tensor,
+    cp_group: GroupCoordinator,
+    *,
+    ctx: CPTritonContext | None = None,
+    is_lse_base_on_e: bool = True,
+    seq_lens: torch.Tensor | None = None,
+    query_start_loc: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if ctx is None:
+        ctx = CPTritonContext()
+    v_hbv, lses = _cp_lse_v_first_bmm_and_lse_ag(
+        cp_attn_out,
+        cp_attn_lse,
+        w_uv,
+        cp_group,
+        seq_lens=seq_lens,
+        query_start_loc=query_start_loc,
+    )
     return correct_attn_out(
         v_hbv.transpose(0, 1),
         lses,
@@ -699,10 +726,52 @@ def _cp_lse_ag_rs_v_first(
     query_start_loc: torch.Tensor | None = None,
     ctx: CPTritonContext | None = None,
     use_dbo_handoff: bool = True,
+    use_int8_rs: bool = False,
 ) -> None:
     B, H, _ = cp_attn_out.shape
     V = w_uv.shape[-1]
     H_per_rank = H // cp_group.world_size
+    int8_ws = (
+        lookup_pcie_v_first_int8_rs_workspace(
+            cp_group, H_per_rank, V, channel_id=dbo_current_ubatch_id()
+        )
+        if use_int8_rs
+        else None
+    )
+    if int8_ws is not None and 0 < B <= int8_ws.max_tokens:
+        if _should_overlap_lse_ag(cp_attn_out, cp_attn_lse):
+            v_hbv, lses = _cp_lse_v_first_bmm_and_lse_ag(
+                cp_attn_out,
+                cp_attn_lse,
+                w_uv,
+                cp_group,
+                seq_lens=seq_lens,
+                query_start_loc=query_start_loc,
+            )
+        else:
+            v_hbv = torch.bmm(cp_attn_out.transpose(0, 1), w_uv)
+            lse_buf = cp_attn_lse.contiguous()
+            mask_dcp_empty_shards_(lse_buf, seq_lens, query_start_loc)
+            lses = cp_group.all_gather(lse_buf, dim=0).reshape(
+                (cp_group.world_size,) + lse_buf.shape
+            )
+        if use_dbo_handoff:
+            dbo_comm_handoff(
+                int8_ws.reduce_scatter_lse_weighted,
+                v_hbv,
+                lses,
+                out,
+                is_lse_base_on_e=is_lse_base_on_e,
+            )
+        else:
+            int8_ws.reduce_scatter_lse_weighted(
+                v_hbv,
+                lses,
+                out,
+                is_lse_base_on_e=is_lse_base_on_e,
+            )
+        return
+
     if _should_overlap_lse_ag(cp_attn_out, cp_attn_lse):
         v_bhv, _ = _cp_lse_v_first_overlapped(
             cp_attn_out,
@@ -787,7 +856,7 @@ def cp_lse_ag_out_rs_v_up_proj(
             has_b12x=can_b12x,
         )
 
-    if strategy == "ag_rs_v_first":
+    if strategy in ("ag_rs_v_first", "ag_rs_v_first_int8"):
         _cp_lse_ag_rs_v_first(
             cp_attn_out,
             cp_attn_lse,
@@ -798,6 +867,7 @@ def cp_lse_ag_out_rs_v_up_proj(
             seq_lens=seq_lens,
             query_start_loc=query_start_loc,
             use_dbo_handoff=True,
+            use_int8_rs=(strategy == "ag_rs_v_first_int8"),
         )
         return
 
@@ -2025,6 +2095,7 @@ class MLADCPManager:
         self.v_head_dim = v_head_dim
         self.direct_a2a: DirectDCPA2AWorkspace | None = None
         self.b12x_dcp_a2a: B12xPcieDcpA2A | None = None
+        self.v_first_int8_rs: PcieVFirstInt8RSWorkspace | None = None
         # Set when the combine can merge W_UV-projected outputs instead.
         self.v_up_proj_combine: Callable[..., None] | None = None
         self.policy = DCPCombinePolicy(
@@ -2046,6 +2117,33 @@ class MLADCPManager:
             is_lse_base_on_e,
             use_pcp,
         )
+        if (
+            self.v_up_proj_combine is not None
+            and not self.use_a2a
+            and self.v_head_dim is not None
+            and dcp_v_first_int8_rs_enabled()
+        ):
+            ws0 = get_pcie_v_first_int8_rs_workspace(
+                self.group,
+                self.device,
+                max_tokens=self.max_num_tokens,
+                heads_per_rank=num_heads,
+                head_dim=self.v_head_dim,
+                channel_id=0,
+            )
+            if ws0 is not None:
+                for ubatch_id in range(1, self.num_ubatches):
+                    get_pcie_v_first_int8_rs_workspace(
+                        self.group,
+                        self.device,
+                        max_tokens=self.max_num_tokens,
+                        heads_per_rank=num_heads,
+                        head_dim=self.v_head_dim,
+                        channel_id=ubatch_id,
+                    )
+                self.v_first_int8_rs = ws0
+                self.policy.has_v_first_int8 = True
+                self.policy.v_first_int8_max_tokens = ws0.max_tokens
         if vllm_config.kernel_config.enable_jit_warmup and not self.use_a2a:
             _CORRECT_ATTN_CP_OUT_KERNEL.register_warmup(
                 vllm_config,
@@ -2065,6 +2163,17 @@ class MLADCPManager:
                     num_heads=num_heads,
                     head_dim=self.v_head_dim,
                     is_base_e=is_lse_base_on_e,
+                )
+            if self.v_first_int8_rs is not None and self.v_head_dim is not None:
+                register_v_first_int8_rs_warmup(
+                    vllm_config,
+                    output_dtype=output_dtype,
+                    heads_per_rank=num_heads,
+                    head_dim=self.v_head_dim,
+                    is_base_e=is_lse_base_on_e,
+                    my_rank=self.group.rank_in_group,
+                    world_size=self.group.world_size,
+                    ordered_4plus4=self.v_first_int8_rs.ordered_4plus4,
                 )
         if (
             vllm_config.kernel_config.enable_jit_warmup
