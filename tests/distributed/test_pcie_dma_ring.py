@@ -509,3 +509,228 @@ def test_dcp_init_reuses_tp_pcie_dma_ring_without_allocating_duplicate(
         ring_ctor.assert_called_once()
         assert dcp.pcie_dma_ring is fresh_ring
         assert dcp._owns_pcie_dma_ring is True
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (None, ""),
+        ("", ""),
+        ("bf16", "bf16"),
+        ("BF16", "BF16"),
+        ("i8_ring", "i8_ring"),
+        ("i8_a2a", "i8_a2a"),
+        ("I8_A2A", "I8_A2A"),
+    ],
+)
+def test_rs_pcie_dma_codec_env_valid_values(
+    monkeypatch: pytest.MonkeyPatch, raw: str | None, expected: str
+) -> None:
+    if raw is None:
+        monkeypatch.delenv("VLLM_RS_PCIE_DMA_CODEC", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_RS_PCIE_DMA_CODEC", raw)
+    actual = envs.VLLM_RS_PCIE_DMA_CODEC
+    assert actual == expected
+
+
+def test_rs_pcie_dma_codec_env_rejects_invalid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("VLLM_RS_PCIE_DMA_CODEC", "mx_ring")
+    with pytest.raises(ValueError, match="VLLM_RS_PCIE_DMA_CODEC"):
+        _ = envs.VLLM_RS_PCIE_DMA_CODEC
+
+
+@pytest.mark.parametrize(
+    ("rs_codec", "expected_rs_fp8", "expected_label", "expected_shards"),
+    [
+        ("", None, "BF16", (131072, 131080)),
+        ("bf16", None, "BF16", (131072, 131080)),
+        ("i8_ring", "i8_ring", "i8_ring", (131072,)),
+        ("i8_a2a", "i8_a2a", "i8_a2a", (131072,)),
+    ],
+)
+def test_pcie_dma_ring_wires_rs_codec_and_shard_alignment(
+    monkeypatch: pytest.MonkeyPatch,
+    rs_codec: str,
+    expected_rs_fp8: str | None,
+    expected_label: str,
+    expected_shards: tuple[int, ...],
+) -> None:
+    import sys
+    import types
+
+    dma_calls: list[dict[str, Any]] = []
+    sharded_calls: list[tuple[int, ...]] = []
+    log_messages: list[str] = []
+
+    class FakeRuntime:
+        def __init__(self, **kwargs):
+            dma_calls.append(kwargs)
+            self.min_bytes = 0
+
+        def prepare_eager_replay(self, dtype, *, plan, extra_elements=()):
+            pass
+
+        def prepare_sharded_replay(self, dtype, *, plan, shard_elements=()):
+            sharded_calls.append(tuple(shard_elements))
+
+    class FakeSession:
+        def __init__(self, *, device, autotune):
+            pass
+
+        def prepare(self, reqs):
+            return Mock()
+
+        def capture(self):
+            return nullcontext()
+
+    fake_pcie = types.ModuleType("b12x.comm.pcie")
+    fake_pcie.is_supported = lambda dev: True  # type: ignore[attr-defined]
+    fake_pcie.DmaAllReduce = FakeRuntime  # type: ignore[attr-defined]
+    fake_pcie.query_from_runtime = lambda rt, surface, call: object()  # type: ignore[attr-defined]
+    fake_pcie.plan = lambda q, runtime: SimpleNamespace(  # type: ignore[attr-defined]
+        request=lambda name, prepare_call: object()
+    )
+
+    fake_comm = types.ModuleType("b12x.comm")
+    fake_comm.pcie = fake_pcie  # type: ignore[attr-defined]
+
+    fake_pcie_dma = types.ModuleType("b12x.comm.pcie.pcie_dma")
+    fake_pcie_dma.FP8_QUANT_BLOCK = 128  # type: ignore[attr-defined]
+    fake_pcie_dma.SUPPORTED_WORLD_SIZES = (2, 4, 6, 8, 10)  # type: ignore[attr-defined]
+
+    fake_prep = types.ModuleType("b12x.comm.pcie._dma_preparation")
+    fake_prep.prepared_call = lambda state, inp, out: object()  # type: ignore[attr-defined]
+
+    fake_preparation = types.ModuleType("b12x.preparation")
+    fake_preparation.PreparationSession = FakeSession  # type: ignore[attr-defined]
+
+    fake_b12x = types.ModuleType("b12x")
+    fake_b12x.comm = fake_comm  # type: ignore[attr-defined]
+    fake_b12x.preparation = fake_preparation  # type: ignore[attr-defined]
+
+    for mod_name, mod in (
+        ("b12x", fake_b12x),
+        ("b12x.comm", fake_comm),
+        ("b12x.comm.pcie", fake_pcie),
+        ("b12x.comm.pcie.pcie_dma", fake_pcie_dma),
+        ("b12x.comm.pcie._dma_preparation", fake_prep),
+        ("b12x.preparation", fake_preparation),
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, mod)
+
+    monkeypatch.setattr(dist, "get_world_size", lambda group: 4)
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda dev: None)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda device, priority: object())
+    monkeypatch.setattr(
+        pcie_dma_ring.logger,
+        "info_once",
+        lambda fmt, *args: log_messages.append(fmt % args),
+    )
+
+    ring = PcieDmaRing(
+        group=object(),  # type: ignore[arg-type]
+        device=_CPU,
+        all_reduce_min_bytes=0,
+        sharded_min_bytes=1 << 20,
+        max_bytes=32 << 20,
+        # 131072 * 4 * 2 = 1 MiB (% 128 == 0); 131080 (% 8 == 0, % 128 != 0)
+        shard_numels=(131072, 131080),
+        rs_codec=rs_codec,
+    )
+    assert not ring.disabled
+    assert len(dma_calls) == 1
+    if expected_rs_fp8 is None:
+        assert "rs_fp8" not in dma_calls[0]
+        assert ring.rs_codec == ""
+    else:
+        assert dma_calls[0]["rs_fp8"] == expected_rs_fp8
+        assert ring.rs_codec == expected_rs_fp8
+    assert sharded_calls == [expected_shards]
+    assert any(f"{expected_label} reduce-scatter" in m for m in log_messages)
+
+
+def test_pcie_dma_ring_rejects_invalid_rs_codec(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(dist, "get_world_size", lambda group: 4)
+    with pytest.raises(ValueError, match="Unsupported PCIe DMA reduce-scatter codec"):
+        PcieDmaRing(
+            group=object(),  # type: ignore[arg-type]
+            device=_CPU,
+            all_reduce_min_bytes=0,
+            sharded_min_bytes=1 << 20,
+            max_bytes=32 << 20,
+            rs_codec="fp8_ring",
+        )
+
+
+@pytest.mark.parametrize(
+    ("ar_min_mb", "ag_rs_min_mb", "env_codec", "expected_codec"),
+    [
+        (0, 1, "i8_ring", "i8_ring"),
+        (0, 1, "i8_a2a", "i8_a2a"),
+        (0, 1, "", ""),
+        (16, 0, "i8_ring", ""),
+    ],
+)
+def test_cuda_communicator_forwards_rs_codec_to_pcie_dma_ring(
+    monkeypatch: pytest.MonkeyPatch,
+    ar_min_mb: int,
+    ag_rs_min_mb: int,
+    env_codec: str,
+    expected_codec: str,
+) -> None:
+    monkeypatch.setattr(envs, "VLLM_ALLREDUCE_INT8_MIN_MB", ar_min_mb)
+    monkeypatch.setattr(envs, "VLLM_AG_RS_PCIE_DMA_MIN_MB", ag_rs_min_mb)
+    monkeypatch.setattr(envs, "VLLM_RS_PCIE_DMA_CODEC", env_codec)
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
+    monkeypatch.setattr(envs, "VLLM_ALLREDUCE_USE_SYMM_MEM", False)
+    monkeypatch.setattr(envs, "VLLM_ALLREDUCE_USE_FLASHINFER", False)
+    monkeypatch.setattr(envs, "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC", False)
+    monkeypatch.setattr(parallel_state, "_ENABLE_CUSTOM_ALL_REDUCE", False)
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
+    monkeypatch.setattr(
+        cuda_communicator, "get_current_vllm_config_or_none", lambda: None
+    )
+
+    def _fake_base_init(
+        self, cpu_group, device, device_group, unique_name, *args, **kwargs
+    ):
+        self.cpu_group = cpu_group
+        self.device_group = device_group
+        self.device = device
+        self.unique_name = unique_name
+        self.ranks = [0, 1, 2, 3]
+        self.world_size = 4
+        self.rank_in_group = 0
+        self.use_all2all = False
+        self.all2all_manager = None
+
+    monkeypatch.setattr(
+        cuda_communicator.DeviceCommunicatorBase, "__init__", _fake_base_init
+    )
+    monkeypatch.setattr(
+        "vllm.distributed.device_communicators.pynccl.PyNcclCommunicator",
+        Mock(return_value=Mock(disabled=False)),
+    )
+    ring_ctor = Mock(
+        return_value=Mock(
+            disabled=False,
+            all_reduce_min_bytes=ar_min_mb << 20,
+            sharded_min_bytes=ag_rs_min_mb << 20,
+        )
+    )
+    monkeypatch.setattr(pcie_dma_ring, "PcieDmaRing", ring_ctor)
+
+    cuda_communicator.CudaCommunicator(
+        cpu_group=object(),
+        device=torch.device("cuda:0"),
+        device_group=object(),
+        unique_name="tp:0",
+    )
+    ring_ctor.assert_called_once()
+    assert ring_ctor.call_args.kwargs["rs_codec"] == expected_codec
