@@ -121,10 +121,12 @@ For a prefill instance serving mixed cold prompts and cached turns, set
 `--scheduling-policy residual_sjf --residual-sjf-preempt-prefills` to give
 shorter prefills the next chunk budget while retaining resident KV. The policy
 counts individual tokens beyond the local cache hit or known KV transfer.
-After `--residual-sjf-max-wait-ms` (default: 10,000 ms) without service, the
-oldest waiter takes precedence among eligible peers. Completing a chunk restarts
-its wait. The threshold controls priority; queue depth, KV capacity and prompt
-compute time also determine TTFT.
+Once a request's age since arrival reaches `--residual-sjf-max-wait-ms`
+(default: 10,000 ms), it enters the aged progress lane, which reserves
+`--residual-sjf-aged-budget-fraction` (default: 0.25) of each step's prefill
+budget in shortest-remaining-tokens order while the remaining budget serves the
+SJF express lane for short cached turns and single-chunk resident tails. Unused
+budget flows between lanes so each step stays work-conserving.
 
 ### GLM-5.3-Flash Kpool Indexer
 
