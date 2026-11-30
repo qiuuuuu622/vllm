@@ -207,7 +207,7 @@ def test_piecewise_graphs_break_out_by_size():
     layers = DecoderReplayLayers(
         WINDOW, lambda *states: ("whole",), write_batch_kv, set(), "swa"
     )
-    layers._run_in_graph_break = lambda *states: ("break",)  # type: ignore[method-assign]
+    layers.run_in_graph_break = lambda run, *states: ("break",)  # type: ignore[method-assign]
     states = _states(NUM_TOKENS)
     with override_forward_context(_graph_context(1024)):
         assert layers(*states) == ("whole",)  # no threshold: no break

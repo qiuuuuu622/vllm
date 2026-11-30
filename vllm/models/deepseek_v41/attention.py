@@ -419,6 +419,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         quant_config = vllm_config.quant_config
         cache_config = vllm_config.cache_config
         # A token-parallel layer runs every head on this rank's token shard.
+        self.token_parallel = token_parallel
         tp_size = 1 if token_parallel else get_tensor_model_parallel_world_size()
         layer_id = extract_layer_index(prefix)
         self.layer_id = layer_id
@@ -837,13 +838,20 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         attn_out = self._alloc_attn_out(hidden_states.shape[0], hidden_states)
 
         # Keep the attention input preparation in the captured graph. Only the
-        # sparse indexer and MLA attention run in the eager break below.
+        # sparse indexer and MLA attention run in the eager break below; a
+        # token-parallel step's whole preparation reads the shard's metadata,
+        # so it joins them there.
         qr_kv, kv_score, indexer_weights = self._run_parallel_input_projections(
             hidden_states
         )
         qr, qr_scale, kv = self._split_qkv_and_norm(qr_kv)
 
-        self._prepare_and_attn(
+        prepare_and_attn = (
+            self._prepare_and_attn_in_graph_break
+            if self.token_parallel and self.use_pcp
+            else self._prepare_and_attn
+        )
+        prepare_and_attn(
             hidden_states,
             qr,
             kv,
@@ -1111,6 +1119,10 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             positions,
             attn_out,
         )
+
+    @eager_break_during_capture
+    def _prepare_and_attn_in_graph_break(self, *args: Any) -> None:
+        self._prepare_and_attn(*args)
 
     def _fused_wqa_wkv_gemm(self, hidden_states: torch.Tensor) -> torch.Tensor:
         # Override point: the ROCm layer preshuffles this weight in place, so

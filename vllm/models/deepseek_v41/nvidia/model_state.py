@@ -425,7 +425,8 @@ class DeepseekV41ModelState(DefaultModelState):
 
     request_inputs = ("lookback_token_ids",)
     request_history_inputs = request_inputs
-    split_prefill_dbo_min_tokens = 8192
+    # Any step the DBO threshold splits may split inside a prefill.
+    split_prefill_dbo_min_tokens = 0
 
     def __init__(
         self,
@@ -470,6 +471,7 @@ class DeepseekV41ModelState(DefaultModelState):
         from .model import token_parallel_min_tokens
 
         self.token_parallel_min_tokens = token_parallel_min_tokens(vllm_config)
+        self._token_parallel_step = False
         self._token_parallel_attn_groups: list[list[AttentionGroup]] | None = None
         self._token_parallel_staging = [
             _TokenParallelStaging.allocate(max_local_reqs)
@@ -679,13 +681,11 @@ class DeepseekV41ModelState(DefaultModelState):
             model_specific_attn_metadata=model_specific_attn_metadata,
         )
         shard_metadata: dict[str, Any] = {}
-        if (
-            self.token_parallel_prefixes
-            and input_batch.num_tokens_after_padding >= self.token_parallel_min_tokens
+        if self.token_parallel_prefixes and self._shards_rows(
+            input_batch.num_tokens_after_padding,
+            CUDAGraphMode.FULL if for_capture else cudagraph_mode,
+            ubatch_idx,
         ):
-            # Steps a CUDA graph covers run the token-parallel layers on every
-            # row (DeepseekV4Model.token_parallel_min_tokens).
-            assert cudagraph_mode == CUDAGraphMode.NONE and not for_capture
             shard_metadata = self._token_parallel_attn_metadata(
                 input_batch,
                 block_tables,
@@ -727,6 +727,21 @@ class DeepseekV41ModelState(DefaultModelState):
                     {prefix: shard_metadata[prefix] for prefix in layers.write_prefixes}
                 )
         return attn_metadata
+
+    def _shards_rows(
+        self, num_tokens: int, cudagraph_mode: CUDAGraphMode, ubatch_idx: int
+    ) -> bool:
+        """Whether this step shards the token-parallel layers' rows, which the
+        model's layers are set to: a graph replay runs no `forward` to set it.
+        A step's later microbatches keep its first one's choice."""
+        from .model import shards_token_parallel_rows
+
+        if ubatch_idx == 0:
+            self._token_parallel_step = shards_token_parallel_rows(
+                num_tokens, self.token_parallel_min_tokens, cudagraph_mode
+            )
+            self.model.set_token_parallel_step(self._token_parallel_step)
+        return self._token_parallel_step
 
     def _token_parallel_attn_metadata(
         self,

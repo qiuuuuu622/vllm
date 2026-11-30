@@ -834,26 +834,6 @@ def test_token_parallel_compressed_slots_match_the_shards(
 
 
 @pytest.mark.parametrize(
-    "mode,max_size,expected",
-    [
-        (CUDAGraphMode.NONE, 512, 0),
-        (CUDAGraphMode.FULL_AND_PIECEWISE, 512, 513),
-        (CUDAGraphMode.PIECEWISE, 64, 65),
-    ],
-)
-def test_graph_covered_steps_leave_token_parallelism(mode, max_size, expected):
-    """Steps a CUDA graph covers run the token-parallel layers on every row."""
-    from vllm.models.deepseek_v41.nvidia.model import token_parallel_min_tokens
-
-    config = SimpleNamespace(
-        compilation_config=SimpleNamespace(
-            cudagraph_mode=mode, max_cudagraph_capture_size=max_size
-        )
-    )
-    assert token_parallel_min_tokens(config) == expected
-
-
-@pytest.mark.parametrize(
     "computed,expected",
     [
         (0, False),  # a prompt's first chunk replays every row it computes
