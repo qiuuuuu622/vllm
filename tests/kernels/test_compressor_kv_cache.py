@@ -319,6 +319,7 @@ def test_v41_pcp_swa_cache_matches_non_pcp_writer(kv_mxfp8):
         cache_slot_mapping=cache_slots,
         cache_positions=cache_positions,
         block_size=block_size,
+        token_parallel_rows=None,
     )
     attention = SimpleNamespace(
         use_pcp=True,
@@ -1499,7 +1500,8 @@ def test_v41_pcp_compressor_latent_is_gathered_for_cache_writes():
         n_local_heads=1,
         head_dim=4,
         _wq_b_proj=lambda qr, scale: qr,
-        _fused_qnorm_rope_kv_insert=lambda q, kv, pos, meta: q,
+        _token_parallel_export_rows=lambda metadata: None,
+        _fused_qnorm_rope_kv_insert=lambda q, kv, pos, meta, window_kv=None: q,
         _sparse_indexer_and_attn=lambda *args: None,
     )
     rows = torch.zeros(2, 4)
@@ -1604,7 +1606,8 @@ def test_v41_attention_joins_cache_writes_before_consumption(use_aux, use_graph)
         n_local_heads=1,
         head_dim=512,
         _wq_b_proj=lambda qr, scale: qr.clone(),
-        _fused_qnorm_rope_kv_insert=lambda q, kv, pos, meta: q,
+        _token_parallel_export_rows=lambda metadata: None,
+        _fused_qnorm_rope_kv_insert=lambda q, kv, pos, meta, window_kv=None: q,
         _sparse_indexer_and_attn=observe,
     )
 
