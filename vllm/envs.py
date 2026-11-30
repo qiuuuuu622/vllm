@@ -327,6 +327,7 @@ if TYPE_CHECKING:
     VLLM_SPARSE_MLA_SM120_DECODE_CHUNK: int = 0
     VLLM_ALLREDUCE_INT8_MIN_MB: int = 0
     VLLM_AG_RS_PCIE_DMA_MIN_MB: int = 0
+    VLLM_RS_PCIE_DMA_CODEC: str = ""
     VLLM_TUNED_CONFIG_FOLDER: str | None = None
     VLLM_ENABLE_STARTUP_PLAN: bool = False
     VLLM_GPT_OSS_SYSTEM_TOOL_MCP_LABELS: set[str] = set()
@@ -2296,6 +2297,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # PCIe DMA ring, which moves them with copy engines; 0 disables it.
     "VLLM_AG_RS_PCIE_DMA_MIN_MB": lambda: int(
         os.getenv("VLLM_AG_RS_PCIE_DMA_MIN_MB", "0")
+    ),
+    # Wire codec for dim-0 BF16 reduce-scatter on the FlashInfer B12X PCIe DMA
+    # ring. Empty or "bf16" keeps uncompressed BF16; "i8_ring" and "i8_a2a"
+    # enable block-INT8 compressed reduce-scatter transport.
+    "VLLM_RS_PCIE_DMA_CODEC": env_with_choices(
+        "VLLM_RS_PCIE_DMA_CODEC",
+        "",
+        ["", "bf16", "i8_ring", "i8_a2a"],
+        case_sensitive=False,
     ),
     # Experimental: use this to enable MCP tool calling for non harmony models
     "VLLM_USE_EXPERIMENTAL_PARSER_CONTEXT": lambda: bool(

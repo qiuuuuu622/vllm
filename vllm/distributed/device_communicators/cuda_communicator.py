@@ -210,6 +210,11 @@ class CudaCommunicator(DeviceCommunicatorBase):
                     shard_numels = tuple(
                         hidden * rows for rows in range(64, shard_rows + 64, 64)
                     )
+                dma_rs_codec = (
+                    ""
+                    if envs.VLLM_BATCH_INVARIANT or dma_ag_rs_min_mb <= 0
+                    else envs.VLLM_RS_PCIE_DMA_CODEC
+                )
                 self.pcie_dma_ring = pcie_dma_ring.PcieDmaRing(
                     group=self.device_group,
                     device=self.device,
@@ -218,6 +223,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
                     max_bytes=256 << 20,
                     replay_numels=replay_numels,
                     shard_numels=shard_numels,
+                    rs_codec=dma_rs_codec,
                 )
                 self._owns_pcie_dma_ring = True
 

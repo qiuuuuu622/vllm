@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""PCIe copy-engine ring: BF16 reduce-scatter / all-gather and block-INT8 all-reduce."""
+"""PCIe copy-engine ring: reduce-scatter / all-gather and block-INT8 all-reduce."""
 
 from collections.abc import Sequence
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -18,11 +19,25 @@ logger = init_logger(__name__)
 _RING_STREAM_PRIORITY = -1
 
 
+def _normalize_rs_codec(rs_codec: str) -> str:
+    raw = (rs_codec or "").strip().lower()
+    if raw in ("", "bf16"):
+        return ""
+    if raw in ("i8_ring", "i8_a2a"):
+        return raw
+    raise ValueError(
+        f"Unsupported PCIe DMA reduce-scatter codec: {rs_codec!r}. "
+        "Expected '', 'bf16', 'i8_ring', or 'i8_a2a'."
+    )
+
+
 class PcieDmaRing:
     """Prepared FlashInfer B12X DMA transport for large BF16 collectives.
 
-    Dim-0 reduce-scatter and all-gather keep BF16 on the wire; all-reduce sends
-    its all-gather half as block INT8. A zero minimum disables that use.
+    Dim-0 all-gather transfers BF16 words on the wire; dim-0 reduce-scatter
+    transfers BF16 by default or block INT8 when `rs_codec` is `"i8_ring"`
+    or `"i8_a2a"`; all-reduce sends its all-gather half as block INT8.
+    A zero minimum disables that use.
     """
 
     def __init__(
@@ -34,11 +49,13 @@ class PcieDmaRing:
         max_bytes: int,
         replay_numels: Sequence[int] = (),
         shard_numels: Sequence[int] = (),
+        rs_codec: str = "",
     ):
         self.disabled = True
         self.world_size = dist.get_world_size(group)
         self.all_reduce_min_bytes = all_reduce_min_bytes
         self.sharded_min_bytes = sharded_min_bytes
+        self.rs_codec = _normalize_rs_codec(rs_codec) if sharded_min_bytes > 0 else ""
         self.max_numel = max_bytes // 2
         self.runtime = None
         self._small_replay_numels: frozenset[int] = frozenset()
@@ -65,13 +82,16 @@ class PcieDmaRing:
 
         self.device = device
         self.alignment = self.world_size * FP8_QUANT_BLOCK
-        self.runtime = pcie.DmaAllReduce(
-            exchange_group=group,
-            device=device,
-            max_bytes=max_bytes,
-            fp8="i8" if all_reduce_min_bytes > 0 else None,
-            stream_priority=_RING_STREAM_PRIORITY,
-        )
+        dma_kwargs: dict[str, Any] = {
+            "exchange_group": group,
+            "device": device,
+            "max_bytes": max_bytes,
+            "fp8": "i8" if all_reduce_min_bytes > 0 else None,
+            "stream_priority": _RING_STREAM_PRIORITY,
+        }
+        if self.rs_codec:
+            dma_kwargs["rs_fp8"] = self.rs_codec
+        self.runtime = pcie.DmaAllReduce(**dma_kwargs)
         self.session = PreparationSession(device=device, autotune=False)
         query = pcie.query_from_runtime(
             self.runtime, surface="DmaAllReduce.all_reduce", call={}
@@ -103,12 +123,13 @@ class PcieDmaRing:
         )
         # Dim-0 reduce-scatter and all-gather replay one graph per covering
         # shard capacity instead of launching every ring step from the host.
+        shard_align = FP8_QUANT_BLOCK if self.rs_codec else 8
         shard_sizes = tuple(
             n
             for n in shard_numels
             if sharded_min_bytes > 0
             and sharded_min_bytes <= n * self.world_size * 2 <= max_bytes
-            and n % 8 == 0
+            and n % shard_align == 0
         )
         with self.session.capture():
             self.runtime.prepare_eager_replay(
@@ -122,9 +143,10 @@ class PcieDmaRing:
         self.stream = torch.cuda.Stream(device=device, priority=_RING_STREAM_PRIORITY)
         self.disabled = False
         logger.info_once(
-            "PCIe DMA ring ready: INT8 all-reduce >= %d MiB, BF16 reduce-scatter / "
-            "all-gather >= %d MiB (0 = off)",
+            "PCIe DMA ring ready: INT8 all-reduce >= %d MiB, %s reduce-scatter / "
+            "BF16 all-gather >= %d MiB (0 = off)",
             all_reduce_min_bytes >> 20,
+            self.rs_codec or "BF16",
             sharded_min_bytes >> 20,
         )
 
@@ -171,7 +193,7 @@ class PcieDmaRing:
     def reduce_scatter(
         self, inp: torch.Tensor, out: torch.Tensor | None = None
     ) -> torch.Tensor:
-        """BF16 dim-0 reduce-scatter."""
+        """Dim-0 BF16 reduce-scatter (BF16 or block-INT8 wire codec)."""
         assert self.runtime is not None
         if out is None:
             out = inp.new_empty((inp.shape[0] // self.world_size, *inp.shape[1:]))
