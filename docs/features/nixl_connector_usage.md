@@ -457,7 +457,7 @@ Support use case: Prefill with `LBHNC` and decode with `LBNHC` with experimental
 
 ## Early Receive Reporting
 
-A decoder normally learns that a NIXL pull finished from the output of a later step. Set `enable_early_recv` (disabled by default) on the decoder to report completed pulls before that output, so the request can be scheduled sooner:
+A decoder normally starts a NIXL pull when its workers reach the step that scheduled it, and learns that the pull finished from the output of a later step. With async scheduling both wait for the steps in flight. Set `enable_early_recv` (disabled by default) on the decoder to start pulls as soon as their step is scheduled and to report completed pulls before that output, so the request can be scheduled sooner:
 
 ```bash
 --kv-transfer-config '{..., "enable_early_recv": true}'
@@ -465,8 +465,8 @@ A decoder normally learns that a NIXL pull finished from the output of a later s
 
 - **Supported**: the `uni` executor or single-node `mp`, sync or async scheduling, and TP, with NixlConnector (pull) or MooncakeStoreConnector, used directly or inside MultiConnector. NIXL pull requires PP to be 1 regardless of the KV role; MooncakeStoreConnector also works with PP > 1.
 - **Unchanged**: a request still waits for every rank and for free KV blocks, and transfer failures and invalid blocks follow `kv_load_failure_policy`; a load with an error on any rank completes through step outputs, after the error. Unexpected polling errors stop the engine, even while it is paused.
-- **Overhead**: with `mp`, workers poll every 0.2 ms between RPCs while pulls are pending. An RPC that arrives during a poll waits for it to finish.
-- **NIXL scope**: early reporting is limited to direct receives with matching block sizes and physical block layouts, without layout conversion or padding zeroing. Receives requiring any of those operations or host-buffer staging use regular step outputs even when `enable_early_recv` is true. Transfer metrics are still reported with regular step outputs.
+- **Overhead**: with `mp`, workers poll every 0.2 ms between RPCs while pulls are pending, and a worker thread that starts pulls early polls them every 1 ms. An RPC that arrives during a poll waits for it to finish.
+- **NIXL scope**: pulls start early with NixlConnector (pull) alone or as the only loading child of a MultiConnector; the step's lease heartbeats are sent with them. Early reporting is limited to direct receives with matching block sizes and physical block layouts, without layout conversion or padding zeroing. Receives requiring any of those operations or host-buffer staging use regular step outputs even when `enable_early_recv` is true. Transfer metrics are still reported with regular step outputs.
 
 ## Metrics Reference
 

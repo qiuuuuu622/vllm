@@ -12,6 +12,7 @@ and worker classes; the connector classes here only forward calls.
 * `NixlConnector` – backward-compatible alias for `NixlPullConnector`.
 """
 
+import threading
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
@@ -378,7 +379,12 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
 
 
 class NixlPullConnector(NixlBaseConnector):
-    """Pull-based (READ) NIXL KV transfer connector."""
+    """Pull-based (READ) NIXL KV transfer connector.
+
+    With `enable_early_recv`, a worker side thread starts pulls and polls
+    receives while the step methods run (`start_early_load_kv`), so the
+    worker-side methods that touch receive state hold `_recv_lock`.
+    """
 
     connector_worker: NixlPullConnectorWorker | None
 
@@ -389,6 +395,7 @@ class NixlPullConnector(NixlBaseConnector):
         kv_cache_config: "KVCacheConfig",
     ):
         super().__init__(vllm_config, role, kv_cache_config)
+        self._recv_lock = threading.Lock()
         if role == KVConnectorRole.SCHEDULER:
             self.connector_scheduler = NixlPullConnectorScheduler(
                 vllm_config, self.engine_id, kv_cache_config
@@ -413,19 +420,49 @@ class NixlPullConnector(NixlBaseConnector):
         assert self.connector_worker is not None
         self.connector_worker.restore_kv_caches()
 
+    def build_early_load_meta(
+        self, metadata: KVConnectorMetadata
+    ) -> KVConnectorMetadata | None:
+        assert isinstance(self.connector_scheduler, NixlPullConnectorScheduler)
+        assert isinstance(metadata, NixlConnectorMetadata)
+        return self.connector_scheduler.build_early_load_meta(metadata)
+
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
-        assert self.connector_worker is not None
         assert isinstance(self.connector_worker, NixlPullConnectorWorker)
         assert isinstance(self._connector_metadata, NixlConnectorMetadata)
-        self.connector_worker.start_load_kv(self._connector_metadata)
+        with self._recv_lock:
+            self.connector_worker.start_load_kv(self._connector_metadata)
+
+    def start_early_load_kv(self, metadata: KVConnectorMetadata) -> None:
+        assert isinstance(self.connector_worker, NixlPullConnectorWorker)
+        assert isinstance(metadata, NixlConnectorMetadata)
+        # Holds only the step's heartbeats and pulls; see build_early_load_meta.
+        with self._recv_lock:
+            self.connector_worker.start_load_kv(metadata)
 
     def has_pending_recving(self) -> bool:
         assert self.connector_worker is not None
-        return self.connector_worker.has_pending_recving()
+        with self._recv_lock:
+            return self.connector_worker.has_pending_recving()
 
     def poll_finished_recving(self) -> set[str]:
         assert self.connector_worker is not None
-        return self.connector_worker.poll_finished_recving()
+        with self._recv_lock:
+            return self.connector_worker.poll_finished_recving()
+
+    def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str], set[str]]:
+        with self._recv_lock:
+            return super().get_finished(finished_req_ids)
+
+    def get_transfer_results(
+        self, finished_req_ids: set[str]
+    ) -> KVConnectorTransferResults:
+        with self._recv_lock:
+            return super().get_transfer_results(finished_req_ids)
+
+    def get_kv_connector_stats(self) -> KVConnectorStats | None:
+        with self._recv_lock:
+            return super().get_kv_connector_stats()
 
     # Mooncake direct-decode split loads (see nixl/direct_load.py).
     def set_direct_load_prefix_blocks(
@@ -442,11 +479,13 @@ class NixlPullConnector(NixlBaseConnector):
 
     def resolve_direct_load(self, req_id: str, ok: bool) -> bool:
         assert isinstance(self.connector_worker, NixlPullConnectorWorker)
-        return self.connector_worker.resolve_direct_load(req_id, ok)
+        with self._recv_lock:
+            return self.connector_worker.resolve_direct_load(req_id, ok)
 
     def pop_direct_load_fallbacks(self) -> KVConnectorTransferResults:
         assert isinstance(self.connector_worker, NixlPullConnectorWorker)
-        return self.connector_worker.pop_direct_load_fallbacks()
+        with self._recv_lock:
+            return self.connector_worker.pop_direct_load_fallbacks()
 
 
 class NixlPushConnector(NixlBaseConnector):
