@@ -449,7 +449,9 @@ void fused_kda_decode(
     std::optional<torch::stable::Tensor> query_start_loc,
     std::optional<torch::stable::Tensor> num_accepted_tokens,
     std::optional<torch::stable::Tensor> correction_cache,
-    std::optional<torch::stable::Tensor> kg_cache);
+    std::optional<torch::stable::Tensor> kg_cache,
+    std::optional<torch::stable::Tensor> record_indices,
+    std::optional<torch::stable::Tensor> pending_commits);
 
 #endif
 

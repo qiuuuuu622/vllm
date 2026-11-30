@@ -539,8 +539,15 @@ __global__ __launch_bounds__(kThreads, 2) void kda_decode_t1_kernel(
   }
 }
 
+struct DeferredKdaSmem {
+  alignas(16) float prev_k[kMaxQueryLen][kDimK];
+  alignas(16) float prev_decay[kMaxQueryLen][kDimK];
+  alignas(16) float prev_u[kMaxQueryLen][kDimV];
+};
+
 template <typename StateT, bool kApplyOnorm, bool kUseLowerBound,
-          bool kConvStateIsDS, bool kIsRecoverSSM>
+          bool kConvStateIsDS, bool kIsRecoverSSM,
+          bool kIsDeferredRecoverSSM = false>
 __global__ __launch_bounds__(kThreads, 2) void kda_decode_mtp_kernel(
     const __nv_bfloat16* __restrict__ x_q,
     const __nv_bfloat16* __restrict__ x_k,
@@ -557,9 +564,10 @@ __global__ __launch_bounds__(kThreads, 2) void kda_decode_mtp_kernel(
     const int* __restrict__ query_start_loc,
     const int* __restrict__ num_accepted_tokens, StateT* __restrict__ state,
     float* __restrict__ correction_cache, __nv_bfloat16* __restrict__ kg_cache,
-    __nv_bfloat16* __restrict__ out, int H, int state_indices_width,
-    int conv_state_len, int max_query_len, float lower_bound, float scale,
-    float onorm_eps, KdaMtpStrides strides) {
+    const int* __restrict__ record_indices,
+    const int* __restrict__ pending_commits, __nv_bfloat16* __restrict__ out,
+    int H, int state_indices_width, int conv_state_len, int max_query_len,
+    float lower_bound, float scale, float onorm_eps, KdaMtpStrides strides) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   cudaGridDependencySynchronize();
 #endif
@@ -580,23 +588,44 @@ __global__ __launch_bounds__(kThreads, 2) void kda_decode_mtp_kernel(
     return;
   }
 
-  const int accepted = num_accepted_tokens == nullptr
-                           ? 1
-                           : num_accepted_tokens[static_cast<int64_t>(i_n) *
-                                                 strides.accepted_row];
-  const int conv_offset = accepted - 1;
   const int64_t si_base = static_cast<int64_t>(i_n) * strides.si_row;
   const int conv_slot = ssm_state_indices[si_base];
   int source_slot;
   if constexpr (kIsRecoverSSM) {
     source_slot = conv_slot;
   } else {
+    const int accepted = num_accepted_tokens == nullptr
+                             ? 1
+                             : num_accepted_tokens[static_cast<int64_t>(i_n) *
+                                                   strides.accepted_row];
     const int source_col = accepted - 1;
     source_slot =
         (source_col >= 0 && source_col < state_indices_width)
             ? ssm_state_indices[si_base + static_cast<int64_t>(source_col) *
                                               strides.si_col]
             : 0;
+  }
+
+  int64_t rec_row = i_n;
+  int pending_len = 0;
+  int conv_offset = 0;
+  if constexpr (kIsDeferredRecoverSSM) {
+    if (conv_slot > 0) {
+      rec_row = static_cast<int64_t>(record_indices[i_n]);
+      if (rec_row >= 0) {
+        int p = pending_commits[rec_row];
+        if (p > max_query_len) p = max_query_len;
+        if (p < 0) p = 0;
+        pending_len = p;
+      }
+      conv_offset = pending_len > 0 ? (pending_len - 1) : 0;
+    }
+  } else {
+    const int accepted = num_accepted_tokens == nullptr
+                             ? 1
+                             : num_accepted_tokens[static_cast<int64_t>(i_n) *
+                                                   strides.accepted_row];
+    conv_offset = accepted - 1;
   }
 
   // Null/padding rows (slot <= 0) zero output without modifying caches or
@@ -635,6 +664,9 @@ __global__ __launch_bounds__(kThreads, 2) void kda_decode_mtp_kernel(
   alignas(16) __shared__ __nv_bfloat16 s_v[kMaxQueryLen][kDimV];
   alignas(16) __shared__ float s_o[kMaxQueryLen][kDimV];
   __shared__ float s_beta[kMaxQueryLen];
+  alignas(16)
+      __shared__ std::conditional_t<kIsDeferredRecoverSSM, DeferredKdaSmem, int>
+          s_deferred;
 
   cp_async_state_chunk<StateT, kMtpChunkV>(&s_state[0][0][0], source_state_head,
                                            0);
@@ -692,6 +724,29 @@ __global__ __launch_bounds__(kThreads, 2) void kda_decode_mtp_kernel(
         __shfl_sync(0xffffffffu, lane == 0 ? __expf(a_log[i_h]) : 0.0f, 0);
     const float dt_b = dt_bias[hk];
 
+    if constexpr (kIsDeferredRecoverSSM) {
+      if (pending_len > 0) {
+        const int64_t prev_kg_head_base =
+            rec_row * strides.kg_row +
+            static_cast<int64_t>(i_h) * strides.kg_head;
+        for (int t = 0; t < pending_len; ++t) {
+          const int64_t prev_kg_base =
+              prev_kg_head_base + static_cast<int64_t>(t) * strides.kg_pos;
+          s_deferred.prev_k[t][k] =
+              __bfloat162float(kg_cache[prev_kg_base + k]);
+          const float pg_val =
+              __bfloat162float(kg_cache[prev_kg_base + kDimK + k]) + dt_b;
+          if constexpr (kUseLowerBound) {
+            s_deferred.prev_decay[t][k] =
+                __expf(lower_bound * sigmoid_fast(exp_a * pg_val));
+          } else {
+            s_deferred.prev_decay[t][k] =
+                __expf(-exp_a * softplus_fast(pg_val));
+          }
+        }
+      }
+    }
+
     float qw0 = __bfloat162float(q_hist[0]);
     float qw1 = __bfloat162float(q_hist[1]);
     float qw2 = __bfloat162float(q_hist[2]);
@@ -726,11 +781,13 @@ __global__ __launch_bounds__(kThreads, 2) void kda_decode_mtp_kernel(
         s_q[t][k] = __bfloat162float(q_bf16);
         s_k[t][k] = __bfloat162float(k_bf16);
 
-        const int64_t kg_base = static_cast<int64_t>(i_n) * strides.kg_row +
-                                static_cast<int64_t>(i_h) * strides.kg_head +
-                                static_cast<int64_t>(t) * strides.kg_pos;
-        kg_cache[kg_base + k] = k_bf16;
-        kg_cache[kg_base + kDimK + k] = g_bf16;
+        if (!kIsDeferredRecoverSSM || rec_row >= 0) {
+          const int64_t kg_base = rec_row * strides.kg_row +
+                                  static_cast<int64_t>(i_h) * strides.kg_head +
+                                  static_cast<int64_t>(t) * strides.kg_pos;
+          kg_cache[kg_base + k] = k_bf16;
+          kg_cache[kg_base + kDimK + k] = g_bf16;
+        }
       } else {
         s_q[t][k] = q_silu;
         s_k[t][k] = k_silu;
@@ -746,6 +803,19 @@ __global__ __launch_bounds__(kThreads, 2) void kda_decode_mtp_kernel(
   } else {
     const int v = tid - kDimK;
     const int hvv = h_off + v;
+
+    if constexpr (kIsDeferredRecoverSSM) {
+      if (pending_len > 0) {
+        const int64_t prev_corr_head_base =
+            rec_row * strides.corr_row +
+            static_cast<int64_t>(i_h) * strides.corr_head;
+        for (int t = 0; t < pending_len; ++t) {
+          const int64_t prev_corr_base =
+              prev_corr_head_base + static_cast<int64_t>(t) * strides.corr_pos;
+          s_deferred.prev_u[t][v] = correction_cache[prev_corr_base + v];
+        }
+      }
+    }
 
     __nv_bfloat16 v_hist[kConvStateWidth];
 #pragma unroll
@@ -822,6 +892,19 @@ __global__ __launch_bounds__(kThreads, 2) void kda_decode_mtp_kernel(
     *reinterpret_cast<float4*>(&s_k[t][k_off]) =
         make_float4(k4.x * k_inv, k4.y * k_inv, k4.z * k_inv, k4.w * k_inv);
   }
+  if constexpr (kIsDeferredRecoverSSM) {
+    if (warp < pending_len) {
+      const int t = warp;
+      const int k_off = lane * 4;
+      const float4 pk4 =
+          *reinterpret_cast<const float4*>(&s_deferred.prev_k[t][k_off]);
+      const float pk_sq =
+          pk4.x * pk4.x + pk4.y * pk4.y + pk4.z * pk4.z + pk4.w * pk4.w;
+      const float pk_inv = rsqrtf(warp_reduce_sum(pk_sq) + 1.0e-6f);
+      *reinterpret_cast<float4*>(&s_deferred.prev_k[t][k_off]) = make_float4(
+          pk4.x * pk_inv, pk4.y * pk_inv, pk4.z * pk_inv, pk4.w * pk_inv);
+    }
+  }
   __syncthreads();
 
   int dst_slots[kMaxQueryLen];
@@ -860,6 +943,31 @@ __global__ __launch_bounds__(kThreads, 2) void kda_decode_mtp_kernel(
 
     const int v0 = chunk * kMtpChunkV + v_row_a;
     const int v1 = chunk * kMtpChunkV + v_row_b;
+
+    if constexpr (kIsDeferredRecoverSSM) {
+      if (pending_len > 0) {
+        for (int t = 0; t < pending_len; ++t) {
+          const float4 pk4 =
+              *reinterpret_cast<const float4*>(&s_deferred.prev_k[t][k_base]);
+          const float4 pd4 = *reinterpret_cast<const float4*>(
+              &s_deferred.prev_decay[t][k_base]);
+          const float pu0 = s_deferred.prev_u[t][v0];
+          const float pu1 = s_deferred.prev_u[t][v1];
+          h_a[0] = fmaf(h_a[0], pd4.x, pk4.x * pu0);
+          h_a[1] = fmaf(h_a[1], pd4.y, pk4.y * pu0);
+          h_a[2] = fmaf(h_a[2], pd4.z, pk4.z * pu0);
+          h_a[3] = fmaf(h_a[3], pd4.w, pk4.w * pu0);
+          h_b[0] = fmaf(h_b[0], pd4.x, pk4.x * pu1);
+          h_b[1] = fmaf(h_b[1], pd4.y, pk4.y * pu1);
+          h_b[2] = fmaf(h_b[2], pd4.z, pk4.z * pu1);
+          h_b[3] = fmaf(h_b[3], pd4.w, pk4.w * pu1);
+        }
+        store_state4(source_state_head + v0 * kDimK + k_base,
+                     make_float4(h_a[0], h_a[1], h_a[2], h_a[3]));
+        store_state4(source_state_head + v1 * kDimK + k_base,
+                     make_float4(h_b[0], h_b[1], h_b[2], h_b[3]));
+      }
+    }
 
     for (int t = 0; t < qlen; ++t) {
       const float4 q4 = *reinterpret_cast<const float4*>(&s_q[t][k_base]);
@@ -904,12 +1012,14 @@ __global__ __launch_bounds__(kThreads, 2) void kda_decode_mtp_kernel(
         s_o[t][v0] = dot_hq.x;
         s_o[t][v1] = dot_hq.y;
         if constexpr (kIsRecoverSSM) {
-          const int64_t corr_base =
-              static_cast<int64_t>(i_n) * strides.corr_row +
-              static_cast<int64_t>(i_h) * strides.corr_head +
-              static_cast<int64_t>(t) * strides.corr_pos;
-          correction_cache[corr_base + v0] = u0;
-          correction_cache[corr_base + v1] = u1;
+          if (!kIsDeferredRecoverSSM || rec_row >= 0) {
+            const int64_t corr_base =
+                rec_row * strides.corr_row +
+                static_cast<int64_t>(i_h) * strides.corr_head +
+                static_cast<int64_t>(t) * strides.corr_pos;
+            correction_cache[corr_base + v0] = u0;
+            correction_cache[corr_base + v1] = u1;
+          }
         }
       }
 
@@ -1035,6 +1145,8 @@ struct KdaMtpLaunchParams {
   void* state;
   float* correction_cache;
   void* kg_cache;
+  const int* record_indices;
+  const int* pending_commits;
   void* out;
   int num_reqs;
   int H;
@@ -1076,10 +1188,12 @@ cudaError_t launch_t1_impl(const KdaT1LaunchParams& p) {
 }
 
 template <typename StateT, bool kApplyOnorm, bool kUseLowerBound,
-          bool kConvStateIsDS, bool kIsRecoverSSM>
+          bool kConvStateIsDS, bool kIsRecoverSSM,
+          bool kIsDeferredRecoverSSM = false>
 cudaError_t launch_mtp_impl(const KdaMtpLaunchParams& p) {
   auto kernel = &kda_decode_mtp_kernel<StateT, kApplyOnorm, kUseLowerBound,
-                                       kConvStateIsDS, kIsRecoverSSM>;
+                                       kConvStateIsDS, kIsRecoverSSM,
+                                       kIsDeferredRecoverSSM>;
   return launch_with_pdl(
       dim3(p.num_reqs, p.H), p.stream, kernel,
       reinterpret_cast<const __nv_bfloat16*>(p.x_q),
@@ -1099,10 +1213,10 @@ cudaError_t launch_mtp_impl(const KdaMtpLaunchParams& p) {
       reinterpret_cast<const __nv_bfloat16*>(p.onorm_g), p.onorm_weight,
       p.ssm_state_indices, p.query_start_loc, p.num_accepted_tokens,
       reinterpret_cast<StateT*>(p.state), p.correction_cache,
-      reinterpret_cast<__nv_bfloat16*>(p.kg_cache),
-      reinterpret_cast<__nv_bfloat16*>(p.out), p.H, p.state_indices_width,
-      p.conv_state_len, p.max_query_len, p.lower_bound, p.scale, p.onorm_eps,
-      p.strides);
+      reinterpret_cast<__nv_bfloat16*>(p.kg_cache), p.record_indices,
+      p.pending_commits, reinterpret_cast<__nv_bfloat16*>(p.out), p.H,
+      p.state_indices_width, p.conv_state_len, p.max_query_len, p.lower_bound,
+      p.scale, p.onorm_eps, p.strides);
 }
 
 template <typename StateT>
@@ -1130,7 +1244,8 @@ cudaError_t dispatch_t1(bool apply_onorm, bool use_lower_bound,
   }
 }
 
-template <typename StateT, bool kIsRecoverSSM>
+template <typename StateT, bool kIsRecoverSSM,
+          bool kIsDeferredRecoverSSM = false>
 cudaError_t dispatch_mtp_flags(bool apply_onorm, bool use_lower_bound,
                                bool conv_state_is_ds,
                                const KdaMtpLaunchParams& p) {
@@ -1138,34 +1253,47 @@ cudaError_t dispatch_mtp_flags(bool apply_onorm, bool use_lower_bound,
                    (conv_state_is_ds ? 1 : 0);
   switch (mask) {
     case 0:
-      return launch_mtp_impl<StateT, false, false, false, kIsRecoverSSM>(p);
+      return launch_mtp_impl<StateT, false, false, false, kIsRecoverSSM,
+                             kIsDeferredRecoverSSM>(p);
     case 1:
-      return launch_mtp_impl<StateT, false, false, true, kIsRecoverSSM>(p);
+      return launch_mtp_impl<StateT, false, false, true, kIsRecoverSSM,
+                             kIsDeferredRecoverSSM>(p);
     case 2:
-      return launch_mtp_impl<StateT, false, true, false, kIsRecoverSSM>(p);
+      return launch_mtp_impl<StateT, false, true, false, kIsRecoverSSM,
+                             kIsDeferredRecoverSSM>(p);
     case 3:
-      return launch_mtp_impl<StateT, false, true, true, kIsRecoverSSM>(p);
+      return launch_mtp_impl<StateT, false, true, true, kIsRecoverSSM,
+                             kIsDeferredRecoverSSM>(p);
     case 4:
-      return launch_mtp_impl<StateT, true, false, false, kIsRecoverSSM>(p);
+      return launch_mtp_impl<StateT, true, false, false, kIsRecoverSSM,
+                             kIsDeferredRecoverSSM>(p);
     case 5:
-      return launch_mtp_impl<StateT, true, false, true, kIsRecoverSSM>(p);
+      return launch_mtp_impl<StateT, true, false, true, kIsRecoverSSM,
+                             kIsDeferredRecoverSSM>(p);
     case 6:
-      return launch_mtp_impl<StateT, true, true, false, kIsRecoverSSM>(p);
+      return launch_mtp_impl<StateT, true, true, false, kIsRecoverSSM,
+                             kIsDeferredRecoverSSM>(p);
     default:
-      return launch_mtp_impl<StateT, true, true, true, kIsRecoverSSM>(p);
+      return launch_mtp_impl<StateT, true, true, true, kIsRecoverSSM,
+                             kIsDeferredRecoverSSM>(p);
   }
 }
 
 template <typename StateT>
 cudaError_t dispatch_mtp(bool apply_onorm, bool use_lower_bound,
                          bool conv_state_is_ds, bool is_recoverssm,
+                         bool is_deferred_recoverssm,
                          const KdaMtpLaunchParams& p) {
-  if (is_recoverssm) {
-    return dispatch_mtp_flags<StateT, true>(apply_onorm, use_lower_bound,
-                                            conv_state_is_ds, p);
+  if (is_deferred_recoverssm) {
+    return dispatch_mtp_flags<StateT, true, true>(apply_onorm, use_lower_bound,
+                                                  conv_state_is_ds, p);
   }
-  return dispatch_mtp_flags<StateT, false>(apply_onorm, use_lower_bound,
-                                           conv_state_is_ds, p);
+  if (is_recoverssm) {
+    return dispatch_mtp_flags<StateT, true, false>(apply_onorm, use_lower_bound,
+                                                   conv_state_is_ds, p);
+  }
+  return dispatch_mtp_flags<StateT, false, false>(apply_onorm, use_lower_bound,
+                                                  conv_state_is_ds, p);
 }
 
 }  // namespace
@@ -1183,7 +1311,9 @@ void fused_kda_decode(
     std::optional<torch::stable::Tensor> query_start_loc,
     std::optional<torch::stable::Tensor> num_accepted_tokens,
     std::optional<torch::stable::Tensor> correction_cache,
-    std::optional<torch::stable::Tensor> kg_cache) {
+    std::optional<torch::stable::Tensor> kg_cache,
+    std::optional<torch::stable::Tensor> record_indices,
+    std::optional<torch::stable::Tensor> pending_commits) {
   using torch::headeronly::ScalarType;
   constexpr int kHeadDim = kDimK;
   constexpr int kConvWidth = kKernelWidth;
@@ -1353,6 +1483,13 @@ void fused_kda_decode(
       correction_cache.has_value() || kg_cache.has_value();
   STD_TORCH_CHECK(correction_cache.has_value() == kg_cache.has_value(),
                   "correction_cache and kg_cache must be provided together");
+  bool const is_deferred_recoverssm =
+      record_indices.has_value() || pending_commits.has_value();
+  STD_TORCH_CHECK(
+      record_indices.has_value() == pending_commits.has_value(),
+      "record_indices and pending_commits must be provided together");
+  STD_TORCH_CHECK(!is_deferred_recoverssm || is_recoverssm,
+                  "deferred RecoverSSM requires correction_cache and kg_cache");
   bool const is_mtp = query_start_loc.has_value() ||
                       num_accepted_tokens.has_value() || is_recoverssm;
 
@@ -1524,6 +1661,32 @@ void fused_kda_decode(
       kg_pos_stride = kg_cache->stride(2);
     }
 
+    int const* record_indices_ptr = nullptr;
+    int const* pending_commits_ptr = nullptr;
+    if (is_deferred_recoverssm) {
+      STD_TORCH_CHECK(record_indices->is_cuda() &&
+                          record_indices->get_device_index() == device_idx &&
+                          record_indices->scalar_type() == ScalarType::Int &&
+                          record_indices->dim() == 1 &&
+                          record_indices->is_contiguous() &&
+                          record_indices->size(0) >= num_reqs,
+                      "record_indices must be a contiguous 1-D CUDA int32 "
+                      "tensor of length >= N");
+      STD_TORCH_CHECK(
+          pending_commits->is_cuda() &&
+              pending_commits->get_device_index() == device_idx &&
+              pending_commits->scalar_type() == ScalarType::Int &&
+              pending_commits->dim() == 1 && pending_commits->is_contiguous() &&
+              pending_commits->size(0) > 0 &&
+              correction_cache->size(0) >= pending_commits->size(0) &&
+              kg_cache->size(0) >= pending_commits->size(0),
+          "pending_commits must be a contiguous 1-D CUDA int32 tensor covered "
+          "by record caches");
+      record_indices_ptr = static_cast<int const*>(record_indices->data_ptr());
+      pending_commits_ptr =
+          static_cast<int const*>(pending_commits->data_ptr());
+    }
+
     KdaMtpStrides const strides{
         x.stride(0),          raw_g.stride(1),
         raw_beta.stride(1),   output_gate_row_stride,
@@ -1566,6 +1729,8 @@ void fused_kda_decode(
         state.data_ptr(),
         corr_ptr,
         kg_ptr,
+        record_indices_ptr,
+        pending_commits_ptr,
         out.data_ptr(),
         static_cast<int>(num_reqs),
         static_cast<int>(num_heads),
@@ -1579,12 +1744,13 @@ void fused_kda_decode(
         stream,
     };
     if (state_scalar_type == ScalarType::Float) {
-      error = dispatch_mtp<float>(apply_onorm, use_lower_bound,
-                                  conv_state_is_ds, is_recoverssm, params);
-    } else {
       error =
-          dispatch_mtp<__nv_bfloat16>(apply_onorm, use_lower_bound,
-                                      conv_state_is_ds, is_recoverssm, params);
+          dispatch_mtp<float>(apply_onorm, use_lower_bound, conv_state_is_ds,
+                              is_recoverssm, is_deferred_recoverssm, params);
+    } else {
+      error = dispatch_mtp<__nv_bfloat16>(apply_onorm, use_lower_bound,
+                                          conv_state_is_ds, is_recoverssm,
+                                          is_deferred_recoverssm, params);
     }
   }
 
