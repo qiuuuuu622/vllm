@@ -44,21 +44,90 @@ if TYPE_CHECKING:
     from vllm.model_executor.models.deepseek_v2 import Indexer
 
 
-@functools.cache
-def _dcp_gather_workspace(
-    shard_rows: int, world_size: int, row_bytes: int, slots: int, device: int
-) -> tuple[tuple[torch.Tensor, torch.Tensor], ...]:
-    """Per-microbatch (shard, gathered) row buffers shared by every layer. They
-    are allocated with the model, so the KV cache is sized around them."""
-    return tuple(
-        (
-            torch.empty((shard_rows, row_bytes), dtype=torch.uint8, device=device),
+class _DCPGatherWorkspace:
+    """Per-microbatch (shard, gathered) row buffers shared by every layer.
+
+    Allocated with the model so KV cache profiling accounts for them, and grown
+    in place per microbatch slot if a later interleave update increases the
+    required shard row count.
+    """
+
+    def __init__(
+        self,
+        shard_rows: int,
+        world_size: int,
+        row_bytes: int,
+        slots: int,
+        device: int | torch.device,
+    ) -> None:
+        self.world_size = world_size
+        self.row_bytes = row_bytes
+        self.device = device
+        self.slots: list[tuple[torch.Tensor, torch.Tensor]] = [
+            self._alloc(shard_rows) for _ in range(slots)
+        ]
+
+    def _alloc(self, shard_rows: int) -> tuple[torch.Tensor, torch.Tensor]:
+        return (
             torch.empty(
-                (world_size * shard_rows, row_bytes), dtype=torch.uint8, device=device
+                (shard_rows, self.row_bytes), dtype=torch.uint8, device=self.device
+            ),
+            torch.empty(
+                (self.world_size * shard_rows, self.row_bytes),
+                dtype=torch.uint8,
+                device=self.device,
             ),
         )
-        for _ in range(slots)
-    )
+
+    def __len__(self) -> int:
+        return len(self.slots)
+
+    def __getitem__(self, slot: int) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.slots[slot]
+
+    def ensure_capacity(self, shard_rows: int) -> None:
+        """Ensure every microbatch slot holds at least `shard_rows` rows."""
+        for slot, (shard, _) in enumerate(self.slots):
+            if shard_rows > shard.shape[0]:
+                self.slots[slot] = self._alloc(shard_rows)
+
+    def get_slot(self, slot: int, shard_rows: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return `(shard, gathered)` views for `slot`, growing that slot when
+        `shard_rows` exceeds its allocated rows."""
+        shard, gathered = self.slots[slot]
+        if shard_rows > shard.shape[0]:
+            shard, gathered = self._alloc(shard_rows)
+            self.slots[slot] = (shard, gathered)
+        return (
+            shard[:shard_rows],
+            gathered[: self.world_size * shard_rows],
+        )
+
+
+_DCP_GATHER_WORKSPACES: dict[
+    tuple[int, int, int, int | torch.device], _DCPGatherWorkspace
+] = {}
+
+
+def _dcp_gather_workspace(
+    shard_rows: int,
+    world_size: int,
+    row_bytes: int,
+    slots: int,
+    device: int | torch.device,
+) -> _DCPGatherWorkspace:
+    """Return the shared per-microbatch gather workspace with capacity for at
+    least `shard_rows` rows per rank."""
+    key = (world_size, row_bytes, slots, device)
+    workspace = _DCP_GATHER_WORKSPACES.get(key)
+    if workspace is None:
+        workspace = _DCPGatherWorkspace(
+            shard_rows, world_size, row_bytes, slots, device
+        )
+        _DCP_GATHER_WORKSPACES[key] = workspace
+    else:
+        workspace.ensure_capacity(shard_rows)
+    return workspace
 
 
 # FlashInfer's packed-row decode kernels serve calls of at most this many rows;
@@ -239,7 +308,7 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
 
         self.supports_quant_query_input = False
         parallel_config = vllm_config.parallel_config
-        self.dcp_gather_workspace: tuple[tuple[torch.Tensor, ...], ...] = ()
+        self.dcp_gather_workspace: _DCPGatherWorkspace | None = None
         if (
             self.dcp_world_size > 1
             and parallel_config.prefill_context_parallel_size == 1
@@ -358,6 +427,10 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
             output = torch.cat(outputs) if len(outputs) > 1 else outputs[0]
             return output, None
 
+    def ensure_dcp_gather_workspace(self, shard_rows: int) -> None:
+        if self.dcp_gather_workspace is not None:
+            self.dcp_gather_workspace.ensure_capacity(shard_rows)
+
     def forward_mqa_dcp_gathered(
         self,
         q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
@@ -373,9 +446,10 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
         num_tokens = q.shape[0]
         block_size = attn_metadata.block_size
         kv_rows, block_stride_rows = flat_kv_row_view(kv_c_and_k_pe_cache, block_size)
-        shard, gathered = self.dcp_gather_workspace[dbo_current_ubatch_id()]
-        shard = shard[: gather.shard_rows]
-        gathered = gathered[: self.dcp_world_size * gather.shard_rows]
+        assert self.dcp_gather_workspace is not None
+        shard, gathered = self.dcp_gather_workspace.get_slot(
+            dbo_current_ubatch_id(), gather.shard_rows
+        )
         local_rows = (
             gather.local_blocks.to(torch.int64) * block_stride_rows
             + gather.local_offsets
