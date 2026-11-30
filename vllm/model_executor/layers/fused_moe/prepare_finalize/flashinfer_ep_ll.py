@@ -32,9 +32,14 @@ import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
+from vllm.model_executor.layers.fused_moe.prepare_finalize.flashinfer_ep_ll_kernels import (  # noqa: E501
+    _STAGE_EP_LL_ROUTING_KERNEL,
+    stage_ep_ll_routing,
+)
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceDelegate,
 )
+from vllm.platforms import current_platform
 
 
 @dataclass
@@ -144,6 +149,9 @@ class FlashInferEPLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         self.max_tokens_per_rank = max_tokens_per_rank
         self.num_dispatchers_ = num_dispatchers
         self._step: tuple[_BoundHandle, int, bool] | None = None
+        self._launch_pdl = current_platform.is_arch_support_pdl()
+        if current_platform.is_cuda():
+            _STAGE_EP_LL_ROUTING_KERNEL.register_warmup(top_k=top_k)
 
     def num_dispatchers(self) -> int:
         return self.num_dispatchers_
@@ -227,16 +235,18 @@ class FlashInferEPLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         )
         if exact:
             bound = pool.get(num_tokens)
-            bound.topk_ids.copy_(topk_ids)
-            bound.topk_weights.copy_(topk_weights)
             hidden_states = a1.contiguous()
         else:
             bound = pool.get(pool.capacity)
-            bound.topk_ids[:num_tokens].copy_(topk_ids)
-            bound.topk_ids[num_tokens:].fill_(-1)
-            bound.topk_weights[:num_tokens].copy_(topk_weights)
             pool.padded_hidden_states[:num_tokens].copy_(a1)
             hidden_states = pool.padded_hidden_states
+        stage_ep_ll_routing(
+            topk_ids,
+            topk_weights,
+            bound.topk_ids,
+            bound.topk_weights,
+            launch_pdl=self._launch_pdl,
+        )
         self._step = (bound, num_tokens, exact)
 
         current = self._enter_transport(bound)
