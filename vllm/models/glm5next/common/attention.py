@@ -444,6 +444,7 @@ class Indexer(nn.Module):
             select_k = self.topk_tokens // kpool if kpool > 1 else self.topk_tokens
             self.dcp_all_gather_widths: tuple[tuple[int, torch.dtype], ...] = (
                 (select_k * 2, torch.float32),
+                (select_k, torch.int32),
             )
             self.dcp_prefill_all_gather_widths: tuple[tuple[int, torch.dtype], ...] = (
                 (select_k, torch.bfloat16),

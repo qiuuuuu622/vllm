@@ -787,10 +787,10 @@ def test_dcp_all_gather_widths_registration_for_pcie_ipc(monkeypatch):
 @pytest.mark.parametrize(
     ("max_model_len", "dcp_size", "opt_out", "expected_widths"),
     [
-        (1048576, 8, False, ((4096, torch.bfloat16),)),
-        (524288, 8, False, ((4096, torch.bfloat16),)),
-        (1048576, 8, True, ((4096, torch.float32),)),
-        (1048576, 2, False, ((4096, torch.float32),)),
+        (1048576, 8, False, ((4096, torch.bfloat16), (2048, torch.int32))),
+        (524288, 8, False, ((4096, torch.bfloat16), (2048, torch.int32))),
+        (1048576, 8, True, ((4096, torch.float32), (2048, torch.int32))),
+        (1048576, 2, False, ((4096, torch.float32), (2048, torch.int32))),
     ],
 )
 def test_sparse_attn_indexer_init_sets_dcp_all_gather_widths(
@@ -801,7 +801,8 @@ def test_sparse_attn_indexer_init_sets_dcp_all_gather_widths(
     expected_widths: tuple[tuple[int, torch.dtype], ...],
 ):
     """`SparseAttnIndexer.__init__` registers `(topk * 2, bfloat16)` when the
-    compact 4B wire is active on CUDA+CuTeDSL and falls back to float32."""
+    compact 4B wire is active on CUDA+CuTeDSL (else float32) alongside
+    `(topk, int32)` for owner-sharded decode winning-id all-gather."""
     if opt_out:
         monkeypatch.setenv("VLLM_DCP_TOPK_COMPACT_WIRE", "0")
     else:
