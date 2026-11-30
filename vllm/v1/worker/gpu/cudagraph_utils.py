@@ -706,6 +706,7 @@ class ModelCudaGraphManager(CudaGraphManager):
         lora_capture_hook: Callable[[int, int, int], None] | None = None,
         progress_bar_desc: str = "Capturing CUDA graphs",
         capture_logits: bool = False,
+        capture_local_logits: bool = False,
     ) -> None:
         """Capture CUDA graphs for model forward pass.
 
@@ -797,18 +798,21 @@ class ModelCudaGraphManager(CudaGraphManager):
             ):
                 return
             assert self.hidden_states is not None
+            compute_fn = (
+                model.compute_logits_local
+                if capture_local_logits
+                else model_state.compute_sample_logits
+            )
             if self.logits is None:
                 if torch.cuda.is_current_stream_capturing():
                     return
-                row = model_state.compute_sample_logits(self.hidden_states[:1])
+                row = compute_fn(self.hidden_states[:1])
                 row_bytes = row.shape[1] * row.element_size()
                 rows = min(max(decode_tokens), CAPTURED_LOGITS_MAX_BYTES // row_bytes)
                 self.logits = row.new_empty((rows, row.shape[1]))
             if num_tokens > self.logits.shape[0]:
                 return
-            self.logits[:num_tokens] = model_state.compute_sample_logits(
-                self.hidden_states[:num_tokens]
-            )
+            self.logits[:num_tokens] = compute_fn(self.hidden_states[:num_tokens])
             if torch.cuda.is_current_stream_capturing():
                 self.logits_descs.add(desc)
 

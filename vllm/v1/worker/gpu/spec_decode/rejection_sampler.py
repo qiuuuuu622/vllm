@@ -19,9 +19,13 @@ from vllm.v1.worker.gpu.metrics.logits import get_num_nans
 from vllm.v1.worker.gpu.sample.logprob import compute_topk_scores
 from vllm.v1.worker.gpu.sample.output import SamplerOutput, SamplingMaskTensors
 from vllm.v1.worker.gpu.sample.sampler import Sampler
+from vllm.v1.worker.gpu.sample.vocab_shard import VocabShardInfo
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
     rejection_sample,
+)
+from vllm.v1.worker.gpu.spec_decode.vocab_shard_rejection import (
+    sharded_rejection_sample,
 )
 
 # Cap on the FP32 target-logits buffer materialized by apply_sampling_params.
@@ -496,4 +500,86 @@ class RejectionSampler:
             num_sampled=num_sampled,
             num_rejected=num_rejected,
             sampling_mask_tensors=sampling_mask_tensors,
+        )
+
+    def can_verify_vocab_sharded(
+        self,
+        num_logits: int,
+        input_batch: InputBatch,
+        draft_logits: DraftLogitsCache | None,
+        shard_info: VocabShardInfo,
+    ) -> bool:
+        """Pure-CPU check whether speculative verification can stay vocab-sharded."""
+        return bool(
+            self.sampler.can_sample_vocab_sharded(input_batch.idx_mapping_np)
+            and self.watermark_key is None
+            and self.fly_window_size == 0
+            and self.synthetic_conditional_rates is None
+            and (draft_logits is None or draft_logits.vocab_sharded)
+            and num_logits <= get_max_chunk_logits(shard_info.shard_width)
+        )
+
+    def verify_vocab_sharded(
+        self,
+        local_logits: torch.Tensor,
+        input_batch: InputBatch,
+        draft_logits: DraftLogitsCache | None,
+        shard_info: VocabShardInfo,
+    ) -> SamplerOutput:
+        """Run speculative rejection sampling directly on `[M, shard_width]` logits."""
+        draft_sampled, pos = gather_draft_sampled(
+            input_batch.input_ids,
+            input_batch.positions,
+            input_batch.logits_indices,
+            input_batch.expanded_idx_mapping,
+            input_batch.expanded_local_pos,
+            self.sampler.req_states.prefill_len.gpu,
+        )
+        processed_logits = self.sampler.apply_sharded_sampling_params(
+            local_logits,
+            input_batch.expanded_idx_mapping,
+            input_batch.idx_mapping_np,
+            shard_info,
+        )
+        sampled, num_sampled = sharded_rejection_sample(
+            processed_logits,
+            draft_logits,
+            draft_sampled,
+            input_batch.cu_num_logits,
+            pos,
+            input_batch.idx_mapping,
+            input_batch.expanded_idx_mapping,
+            input_batch.expanded_local_pos,
+            self.sampler.sampling_states.temperature.gpu,
+            self.sampler.sampling_states.seeds.gpu,
+            self.num_speculative_steps,
+            shard_info,
+            use_fp64=self.sampler.use_fp64_gumbel,
+            use_block_verification=self.use_block_verification,
+            skip_masked_vocab_blocks=bool(
+                np.any(self.sampler.may_mask_logits[input_batch.idx_mapping_np])
+            ),
+        )
+        if self.sampler.trace_replay_state is not None:
+            self.sampler.trace_replay_state.apply_trace_to_verified(
+                sampled,
+                num_sampled,
+                draft_sampled,
+                input_batch.cu_num_logits,
+                input_batch.idx_mapping,
+            )
+        num_sampled, num_rejected = get_num_sampled_and_rejected(
+            num_sampled,
+            input_batch.seq_lens,
+            input_batch.cu_num_logits,
+            input_batch.idx_mapping,
+            self.sampler.req_states.prefill_len.gpu,
+        )
+        return SamplerOutput(
+            sampled_token_ids=sampled,
+            logprobs_tensors=None,
+            num_nans=None,
+            num_sampled=num_sampled,
+            num_rejected=num_rejected,
+            sampling_mask_tensors=None,
         )
