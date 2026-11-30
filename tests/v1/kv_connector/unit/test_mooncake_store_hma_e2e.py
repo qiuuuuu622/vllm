@@ -4,6 +4,7 @@
 (SWA + Full) attention config, using a dict-backed mock store."""
 
 import ctypes
+import random
 import sys
 import threading
 import types
@@ -1311,13 +1312,18 @@ class _LeaseTrackingStore(_DictStore):
 
 def _full_plus_mamba_worker(store, *, partial_hash_hits=False):
     """Full-attention + align-mode Mamba worker on `store`."""
-    full = AttentionSpec(block_size=16, num_kv_heads=8, head_size=64, dtype=None)
     mamba = mamba_layer(
         block_size=16,
         shapes=((1, 1),),
         dtypes=(torch.float32,),
         enable_prefix_caching=True,
     )
+    return _full_plus_worker(store, mamba, partial_hash_hits=partial_hash_hits)
+
+
+def _full_plus_worker(store, other: KVCacheLayerConfig, *, partial_hash_hits=False):
+    """Full-attention + `other` worker on `store`, 16-token blocks."""
+    full = AttentionSpec(block_size=16, num_kv_heads=8, head_size=64, dtype=None)
     cfg = KVCacheConfig(
         num_blocks=8,
         kv_cache_tensors=[
@@ -1328,15 +1334,15 @@ def _full_plus_mamba_worker(store, *, partial_hash_hits=False):
                 block_stride=full.page_size_bytes,
             ),
             KVCacheTensor(
-                size=8 * mamba.spec.page_size_bytes,
+                size=8 * other.spec.page_size_bytes,
                 layers=["L1"],
-                layer_stride=8 * mamba.spec.page_size_bytes,
-                block_stride=mamba.spec.page_size_bytes,
+                layer_stride=8 * other.spec.page_size_bytes,
+                block_stride=other.spec.page_size_bytes,
             ),
         ],
         kv_cache_groups=[
             make_kv_cache_group(["L0"], full),
-            make_kv_cache_group(["L1"], mamba),
+            make_kv_cache_group(["L1"], other),
         ],
         # The hit alignment the engine core resolves for 4-token hash units.
         **({"cache_hit_alignment_tokens": 4} if partial_hash_hits else {}),
@@ -1368,6 +1374,136 @@ def _store_full_history(worker, store):
             for key in _store_keys(worker, g_idx, h):
                 store._data[key] = b"x"
     return hs
+
+
+@pytest.mark.parametrize("earlier_state", [False, True])
+def test_exact_end_hit_keeps_attention_page_for_earlier_state(earlier_state):
+    """Storing the Mamba state at the prompt end must not hide an earlier
+    state whose attention is stored only under the end page's hash."""
+    store = _DictStore()
+    worker = _full_plus_mamba_worker(store, partial_hash_hits=True)
+    hs = [BlockHash(bytes([i + 1]) * 4) for i in range(4)]
+    for key in _store_keys(worker, 0, hs[-1]):
+        store._data[key] = b"x"
+    if earlier_state:
+        for key in _store_keys(worker, 1, hs[1]):
+            store._data[key] = b"x"
+    before = worker.lookup(16, hs)
+    for key in _store_keys(worker, 1, hs[-1]):
+        store._data[key] = b"x"
+    after = worker.lookup(16, hs)
+
+    assert before == after
+    assert after.hit_length == (8 if earlier_state else 0)
+    if earlier_state:
+        assert [(b.group_id, b.num_tokens) for b in after.tail_key_boundaries] == [
+            (0, 16),
+            (1, 8),
+        ]
+
+
+def _store_slots(store, worker, slots, hs):
+    for g_idx, unit in slots:
+        for key in _store_keys(worker, g_idx, hs[unit]):
+            store._data[key] = b"x"
+
+
+@pytest.mark.parametrize("prompt_end_state", [False, True])
+def test_lookup_past_gpu_hit_keeps_earlier_mamba_checkpoint(prompt_end_state):
+    """Kimi-K3.1-like layout (hash unit below the Mamba block). HBM holds 32
+    tokens the Store lacks; the Store holds the next attention pages and a
+    Mamba state at 56, maybe also the prompt-end state at 64. The lookup
+    checks only keys past the GPU hit and resumes Mamba at 56."""
+    store = _LeaseTrackingStore()
+    worker = _full_plus_mamba_worker(store, partial_hash_hits=True)
+    hs = [BlockHash(bytes([i + 1]) * 4) for i in range(16)]
+    _store_slots(store, worker, [(0, 11), (0, 15), (1, 13)], hs)
+    if prompt_end_state:
+        _store_slots(store, worker, [(1, 15)], hs)
+    assert worker.lookup(64, hs).hit_length == 0
+    store.lease_calls.clear()
+
+    hit = worker.lookup(64, hs, start_tokens=32)
+
+    assert hit.hit_length == 56
+    assert [(b.group_id, b.num_tokens) for b in hit.tail_key_boundaries] == [
+        (0, 64),
+        (1, 56),
+    ]
+    [queried] = store.lease_calls
+    assert sorted(queried) == sorted(
+        key for g_idx in (0, 1) for h in hs[8:] for key in _store_keys(worker, g_idx, h)
+    )
+
+
+def test_selective_lease_skips_blocks_hbm_holds(monkeypatch):
+    """A lookup past a GPU hit leases only the Store keys its load reads."""
+    monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "1")
+    store = _LeaseTrackingStore()
+    worker = _full_plus_mamba_worker(store, partial_hash_hits=True)
+    hs = [BlockHash(bytes([i + 1]) * 4) for i in range(16)]
+    _store_slots(store, worker, [(0, 11), (0, 15), (1, 13)], hs)
+
+    assert worker.lookup(64, hs, start_tokens=32).hit_length == 56
+    assert sorted(store.lease_calls[0]) == sorted(
+        key
+        for g_idx, unit in [(0, 11), (0, 15), (1, 13)]
+        for key in _store_keys(worker, g_idx, hs[unit])
+    )
+
+
+@pytest.mark.parametrize("other", ["mamba", "swa"])
+def test_lookup_past_gpu_hit_matches_lookup_with_gpu_blocks_stored(other):
+    """For any Store contents, a lookup past a GPU hit finds what a lookup
+    from token 0 finds once the GPU's full-attention blocks are stored too,
+    when that hit passes the GPU hit."""
+    rng = random.Random(0)
+    store = _DictStore()
+    if other == "mamba":
+        worker = _full_plus_mamba_worker(store, partial_hash_hits=True)
+        unit = 4
+    else:
+        swa = sliding_window_layer(
+            block_size=16,
+            num_kv_heads=8,
+            head_size=64,
+            dtype=None,
+            sliding_window=32,
+        )
+        worker = _full_plus_worker(store, swa)
+        unit = 16
+    hs = [BlockHash(bytes([i + 1]) * 4) for i in range(128 // unit)]
+    for _ in range(300):
+        store._data.clear()
+        _store_slots(
+            store,
+            worker,
+            [
+                (g_idx, i)
+                for g_idx, density in ((0, 0.9), (1, 0.5))
+                for i in range(len(hs))
+                if rng.random() < density
+            ],
+            hs,
+        )
+        num_tokens = rng.randrange(17, 130)
+        start = rng.randrange(1, 8) * 16
+        suffix = worker.lookup(num_tokens, hs, start_tokens=start)
+        _store_slots(
+            store,
+            worker,
+            [(0, (b + 1) * 16 // unit - 1) for b in range(start // 16)],
+            hs,
+        )
+        full = worker.lookup(num_tokens, hs)
+
+        expected = full.hit_length if full.hit_length > start else 0
+        assert suffix.hit_length == expected
+        if expected:
+            assert suffix.tail_key_boundaries == full.tail_key_boundaries
+        # The scheduler pins only a junction past the GPU hit.
+        junctions = (suffix.shared_prefix_boundary, full.shared_prefix_boundary)
+        assert len({j if j > start else 0 for j in junctions}) == 1
 
 
 def test_lookup_leases_every_probed_key_by_default():

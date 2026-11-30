@@ -254,7 +254,7 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
 
     def on_new_request(self, request: Request) -> None:
         assert self.connector_scheduler is not None
-        self.connector_scheduler.start_lookup_prefetch(request)
+        self.connector_scheduler.start_lookup_prefetch(request, self._kv_cache_manager)
 
     def get_num_new_matched_tokens(
         self,

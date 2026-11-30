@@ -90,9 +90,11 @@ vllm serve meta-llama/Llama-3.1-8B-Instruct \
     --kv-transfer-config '{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both"}'
 ```
 
-With GPU prefix caching and synchronous lookup, standalone `kv_both` requests
-reuse local KV directly when it covers the reusable prompt prefix. Partial GPU
-hits continue to query the Store for a longer cached prefix.
+With GPU prefix caching, `kv_both` requests reuse local KV directly when it
+covers the reusable prompt prefix. A partial GPU hit queries the Store only for
+the suffix after it, including arrival-time prefetch. P/D legs whose Store
+prefix Decode reads directly (`mooncake_direct_decode_load`) verify the Store
+from token 0.
 
 ### Disaggregated Prefill-Decode (XpYd)
 

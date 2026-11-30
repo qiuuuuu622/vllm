@@ -41,7 +41,7 @@ from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.block_pool import BlockPool
-from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import (
     is_mamba_group,
     is_mamba_prefix_caching_group,
@@ -210,8 +210,8 @@ class MooncakeStoreScheduler:
 
         # Per-request state
         self.load_specs: dict[str, LoadSpec] = {}  # to be loaded
-        # Last verified store hit length per request (used by MultiConnector
-        # direct-decode bypass even when local HBM already covers the prefix).
+        # Last Store hit verified from token 0 per request (used by
+        # MultiConnector direct-decode bypass even when HBM covers the prefix).
         self._last_lookup_hit_tokens: dict[str, int] = {}
         # P/D legs verify their Store prefix only for that bypass, which reads
         # it on Decode; MultiConnector turns this on with the bypass.
@@ -237,9 +237,12 @@ class MooncakeStoreScheduler:
             self._hash_block_size if self.enable_partial_hash_hits else self._block_size
         )
 
-    def start_lookup_prefetch(self, request: Request) -> None:
+    def start_lookup_prefetch(
+        self, request: Request, kv_cache_manager: KVCacheManager | None
+    ) -> None:
         """Start an async lookup as soon as the request is added, so it can
-        complete while the request waits to be scheduled."""
+        complete while the request waits to be scheduled. Like the scheduler's
+        lookup, it checks the Store only past the prefix HBM holds now."""
         if (
             not self.enable_lookup
             or not self.lookup_async
@@ -248,9 +251,48 @@ class MooncakeStoreScheduler:
             or not request.block_hashes
         ):
             return
-        self.client.prefetch(
-            request.request_id, request.num_tokens, request.block_hashes
+        local_hit = (
+            0
+            if kv_cache_manager is None
+            else kv_cache_manager.get_num_cached_tokens(request)
         )
+        start_tokens = self._lookup_start(
+            request, local_hit - local_hit % self._block_size, local_hit
+        )
+        if start_tokens is not None:
+            self.client.prefetch(
+                request.request_id,
+                request.num_tokens,
+                request.block_hashes,
+                start_tokens,
+            )
+
+    def _lookup_start(
+        self, request: Request, num_computed_tokens: int, local_hit: int
+    ) -> int | None:
+        """Token the Store lookup starts at, or None when HBM's `local_hit`
+        already covers the reusable prefix.
+
+        HBM holds the block-aligned `num_computed_tokens`. A P/D leg whose
+        Store prefix Decode reads directly verifies it from token 0.
+        """
+        params = getattr(request, "kv_transfer_params", None) or {}
+        handoff = params.get("do_remote_decode") or params.get("do_remote_prefill")
+        if handoff and self.verify_handoff_store_prefix:
+            return 0
+        coord = self._store_coord
+        if (
+            self.kv_role == "kv_both"
+            and coord is not None
+            and local_hit
+            >= get_reusable_prefix_length(
+                request.num_tokens,
+                num_hash_lookahead_tokens=coord.num_hash_lookahead_tokens,
+                alignment_tokens=self._lookup_align(),
+            )
+        ):
+            return None
+        return num_computed_tokens
 
     def _looks_up(self, request: Request) -> bool:
         return (
@@ -282,23 +324,11 @@ class MooncakeStoreScheduler:
         if not self._looks_up(request):
             return 0, False
 
-        params = getattr(request, "kv_transfer_params", None) or {}
-        coord = self._store_coord
         local_hit = num_computed_tokens + getattr(
             request, "local_prefix_tail_tokens", 0
         )
-        handoff = params.get("do_remote_decode") or params.get("do_remote_prefill")
-        if (
-            self.kv_role == "kv_both"
-            and not (handoff and self.verify_handoff_store_prefix)
-            and coord is not None
-            and local_hit
-            >= get_reusable_prefix_length(
-                request.num_tokens,
-                num_hash_lookahead_tokens=coord.num_hash_lookahead_tokens,
-                alignment_tokens=self._lookup_align(),
-            )
-        ):
+        start_tokens = self._lookup_start(request, num_computed_tokens, local_hit)
+        if start_tokens is None:
             self.client.discard(request.request_id)
             self.load_specs.pop(request.request_id, None)
             self._lookup_hit_cache().pop(request.request_id, None)
@@ -309,12 +339,17 @@ class MooncakeStoreScheduler:
             request.num_tokens,
             request.block_hashes,
             non_block=self.lookup_async,
+            start_tokens=start_tokens,
         )
         if lookup_result is None:
             # Lookup not ready yet; scheduler will retry on a later step.
             return None, False
         num_external_hit_tokens = lookup_result.hit_length
-        self._lookup_hit_cache()[request.request_id] = num_external_hit_tokens
+        if start_tokens:
+            # A hit past HBM's prefix is no Store prefix from token 0.
+            self._lookup_hit_cache().pop(request.request_id, None)
+        else:
+            self._lookup_hit_cache()[request.request_id] = num_external_hit_tokens
         self._pin_shared_prefix_junction(
             request,
             lookup_result.shared_prefix_boundary,
@@ -387,7 +422,7 @@ class MooncakeStoreScheduler:
         self.load_specs.pop(req_id, None)
 
     def get_last_lookup_hit_tokens(self, req_id: str) -> int:
-        """Return the last verified store hit length for `req_id`."""
+        """Return the last Store hit verified from token 0 for `req_id`."""
         return self._lookup_hit_cache().get(req_id, 0)
 
     def prepare_direct_load(

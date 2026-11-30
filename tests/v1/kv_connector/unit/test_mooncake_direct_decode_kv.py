@@ -265,12 +265,14 @@ def _make_multi_connector_scheduler(
 
 
 def _fake_kv_cache_manager() -> SimpleNamespace:
-    """Stand-in for the scheduler's KVCacheManager. No Mamba checkpoint: P
-    backs off only the decoder's recompute window."""
+    """Stand-in for the scheduler's KVCacheManager. Nothing is cached on
+    arrival, and no Mamba checkpoint: P backs off only the decoder's recompute
+    window."""
     return SimpleNamespace(
         block_pool=BlockPool(
             num_gpu_blocks=64, enable_caching=True, hash_block_size=64
         ),
+        get_num_cached_tokens=lambda request: 0,
         get_state_checkpoint_tokens=lambda num_tokens: 0,
     )
 
