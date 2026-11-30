@@ -2197,14 +2197,18 @@ def test_standalone_gpu_tail_bypasses_store_lookup():
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize("verify_handoff", [False, True])
 @pytest.mark.parametrize("kv_role", ["kv_consumer", "kv_both"])
 @pytest.mark.parametrize("handoff", [None, "do_remote_decode", "do_remote_prefill"])
-def test_remote_handoff_validates_store_even_with_full_gpu_hit(kv_role, handoff):
+def test_full_gpu_hit_validates_store_for_consumers_and_verified_handoffs(
+    kv_role, handoff, verify_handoff
+):
     scheduler = _new_store_scheduler(
         kv_transfer_config=KVTransferConfig(
             kv_connector="MooncakeStoreConnector", kv_role=kv_role
         )
     )
+    scheduler.verify_handoff_store_prefix = verify_handoff
     request = _make_offload_policy_request(None, 17)
     assert request.kv_transfer_params is not None
     if handoff is not None:
@@ -2212,7 +2216,9 @@ def test_remote_handoff_validates_store_even_with_full_gpu_hit(kv_role, handoff)
 
     assert isinstance(scheduler.client, _StubLookupClient)
     assert scheduler.get_num_new_matched_tokens(request, 16) == (0, False)
-    needs_verification = kv_role == "kv_consumer" or handoff is not None
+    needs_verification = kv_role == "kv_consumer" or (
+        handoff is not None and verify_handoff
+    )
     assert scheduler.get_last_lookup_hit_tokens(request.request_id) == (
         16 if needs_verification else 0
     )
