@@ -24,8 +24,6 @@ _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16)
 _SUPPORTED_GATHER_DTYPES = (torch.float16, torch.bfloat16, torch.float8_e4m3fn)
 # Bound per-rank PCIe IPC staging memory (~72 MiB at 512x64x576 bf16).
 MAX_B12X_PCIE_DCP_A2A_TOKENS = 512
-# Dual-socket PCIe TP8 low-batch ceiling where b12x beats 3-step FlashInfer IPC.
-TP8_LOW_BATCH_MAX_TOKENS = 16
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,35 +81,6 @@ def _is_supported_bhd_layout(tensor: torch.Tensor) -> bool:
     return (sb == heads * head_dim and sh == head_dim) or (
         sb == head_dim and sh >= batch * head_dim and sh % 8 == 0
     )
-
-
-def _in_tp8_pcie_ipc_midband(
-    group: GroupCoordinator, num_tokens: int, width: int, dtype: torch.dtype, rs: bool
-) -> bool:
-    """Whether TP8 mid-batch should route to FlashInfer 4+4 PCIe IPC."""
-    if group.world_size != 8 or num_tokens <= TP8_LOW_BATCH_MAX_TOKENS:
-        return False
-    comm_attr, ws_attr, rows_attr = (
-        ("fi_pcie_ipc_ar_comm", "rs_workspace", "rs_max_rows")
-        if rs
-        else ("fi_pcie_ipc_ag_comm", "workspace", "max_rows")
-    )
-    comm = getattr(getattr(group, "device_communicator", None), comm_attr, None)
-    ws_dtype, max_rows = getattr(comm, "dtype", None), getattr(comm, rows_attr, None)
-    if (
-        envs.VLLM_BATCH_INVARIANT
-        or comm is None
-        or getattr(comm, "disabled", True) is not False
-        or getattr(comm, ws_attr, None) is None
-        or not isinstance(ws_dtype, torch.dtype)
-        or not isinstance(max_rows, dict)
-    ):
-        return False
-    row_bytes = width * dtype.itemsize
-    if dtype != ws_dtype and (rs or row_bytes % ws_dtype.itemsize != 0):
-        return False
-    rows = max_rows.get(row_bytes // ws_dtype.itemsize, 0)
-    return isinstance(rows, int) and not isinstance(rows, bool) and num_tokens <= rows
 
 
 class B12xPcieDcpA2A:
@@ -189,41 +158,25 @@ class B12xPcieDcpA2A:
         self,
         partial_output: torch.Tensor,
         partial_lse: torch.Tensor,
-        *,
-        prefer_pcie_ipc_midband: bool = False,
     ) -> bool:
         b = partial_output.shape[0] if partial_output.ndim == 3 else 0
-        if not (
+        return bool(
             0 < b <= self.max_batch_size
             and partial_output.shape[1:] == (self.total_heads, self.head_dim)
             and partial_output.dtype == self.dtype
             and partial_output.device == self.device
             and partial_lse.device == self.device
             and partial_lse.shape == (b, self.total_heads)
-        ):
-            return False
-        w = self.heads_per_rank * self.head_dim
-        return not (
-            prefer_pcie_ipc_midband
-            and _in_tp8_pcie_ipc_midband(self.spec.group, b, w, self.dtype, True)
         )
 
-    def should_gather_query(
-        self, query: torch.Tensor, *, prefer_pcie_ipc_midband: bool = False
-    ) -> bool:
+    def should_gather_query(self, query: torch.Tensor) -> bool:
         b = query.shape[0] if query.ndim == 3 else 0
-        if not (
+        return bool(
             0 < b <= self.max_batch_size
             and query.shape[1:] == (self.heads_per_rank, self.query_head_dim)
             and query.dtype in _SUPPORTED_GATHER_DTYPES
             and (query.shape[2] * query.element_size()) % 16 == 0
             and query.device == self.device
-        ):
-            return False
-        w = self.heads_per_rank * self.query_head_dim
-        return not (
-            prefer_pcie_ipc_midband
-            and _in_tp8_pcie_ipc_midband(self.spec.group, b, w, query.dtype, False)
         )
 
     def lse_reduce_scatter(

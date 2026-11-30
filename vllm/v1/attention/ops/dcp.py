@@ -42,6 +42,11 @@ from vllm.v1.attention.ops.cp_common import (
     direct_cp_enabled,
     direct_cp_multicast_enabled,
 )
+from vllm.v1.attention.ops.dcp_combine_policy import (
+    DCPCombinePolicy,
+    default_a2a_v_up_proj_strategy,
+    default_ag_rs_v_up_proj_strategy,
+)
 from vllm.v1.worker.ubatching import (
     dbo_comm_handoff,
     dbo_current_ubatch_id,
@@ -539,9 +544,45 @@ def cp_lse_ag_out_rs(
     return out
 
 
-# Below this many tokens, reading every head's W_UV_dcp costs more than halving
-# the reduce-scatter saves (SM120 PCIe DCP8, L=512 -> V=256).
-_AG_RS_V_UP_PROJ_MIN_TOKENS = 16
+def _reduce_scatter_heads_hbv(
+    out_hbv: torch.Tensor, cp_group: GroupCoordinator
+) -> torch.Tensor:
+    """`cp_group.reduce_scatter(out_hbv, dim=0)` over bounded token chunks.
+
+    out_hbv: contiguous [ H, B, D ]; returns contiguous [ H / world_size, B, D ].
+    """
+    num_heads, num_tokens, head_dim = out_hbv.shape
+    token_bytes = num_heads * head_dim * out_hbv.element_size()
+    rows = max(1, _HEAD_REDUCE_SCATTER_CHUNK_BYTES // token_bytes)
+    if num_tokens <= rows:
+        return cp_group.reduce_scatter(out_hbv, dim=0)
+    result = out_hbv.new_empty(num_heads // cp_group.world_size, num_tokens, head_dim)
+    for start in range(0, num_tokens, rows):
+        end = min(start + rows, num_tokens)
+        result[:, start:end, :] = cp_group.reduce_scatter(
+            out_hbv[:, start:end, :].contiguous(), dim=0
+        )
+    return result
+
+
+def _run_b12x_combine(
+    b12x_a2a: B12xPcieDcpA2A,
+    partial_output: torch.Tensor,
+    partial_lse: torch.Tensor,
+    *,
+    is_lse_base_on_e: bool,
+    seq_lens: torch.Tensor | None = None,
+    query_start_loc: torch.Tensor | None = None,
+) -> torch.Tensor:
+    if partial_lse.dtype != torch.float32:
+        partial_lse = partial_lse.to(torch.float32)
+    partial_lse = partial_lse.contiguous()
+    mask_dcp_empty_shards_(partial_lse, seq_lens, query_start_loc)
+    return b12x_a2a.lse_reduce_scatter(
+        partial_output,
+        partial_lse,
+        is_lse_base_on_e=is_lse_base_on_e,
+    )
 
 
 def cp_lse_ag_out_rs_v_up_proj(
@@ -554,68 +595,97 @@ def cp_lse_ag_out_rs_v_up_proj(
     seq_lens: torch.Tensor | None = None,
     query_start_loc: torch.Tensor | None = None,
     combine_fn: DCPCombine | None = None,
+    b12x_a2a: B12xPcieDcpA2A | None = None,
+    policy: DCPCombinePolicy | None = None,
 ) -> None:
-    """Combine partial MLA outputs with AG+RS and up-project them by W_UV.
+    """Combine partial MLA outputs with AG+RS (or b12x) and up-project by W_UV.
 
-    The LSE merge is a per-head weighted sum and W_UV is linear per head, so
-    up-projecting first matches `cp_lse_ag_out_rs` followed by local W_UV
-    up-projection up to rounding while the reduce-scatter carries V instead of
-    L values per head. Below `_AG_RS_V_UP_PROJ_MIN_TOKENS` tokens it merges
-    first and projects only this rank's heads instead.
-
-    Args:
-        cp_attn_out: [B, H, L] partial latent outputs, H = total heads
-        cp_attn_lse: [B, H] floating-point log-sum-exp values
-        w_uv: [H, L, V] up-projection of all H heads, in DCP rank order
-        out: [B, H/N * V] combined output of this rank's heads
-        cp_group: GroupCoordinator for DCP communication
-        is_lse_base_on_e: If True, LSE is base e; if False, base 2
-        seq_lens: Local KV lengths. Empty shards contribute zero weight.
-        query_start_loc: Cumulative query-token offsets for each request.
-        combine_fn: Optional latent-space combine used below the token threshold.
-
+    Dispatches across `b12x_latent`, `ag_rs_v_first`, and `ag_rs_latent` using
+    the startup-calibrated `DCPCombinePolicy` (or its byte/roofline analytical
+    fallback when uncalibrated). On `ag_rs_v_first`, keeps the BMM output
+    contiguous in `[H, B, V]` layout so `reduce_scatter(dim=0)` executes with
+    zero intermediate transpose copies while preserving FlashInfer PCIe IPC
+    `rs_widths=(H/N * V,)` eligibility.
     """
-    B, H, _ = cp_attn_out.shape
+    B, H, L = cp_attn_out.shape
     V = w_uv.shape[-1]
     H_per_rank = H // cp_group.world_size
-    if B < _AG_RS_V_UP_PROJ_MIN_TOKENS:
-        rank = cp_group.rank_in_group
-        if combine_fn is not None:
-            latent = combine_fn(
-                cp_attn_out,
-                cp_attn_lse,
-                seq_lens=seq_lens,  # type: ignore[arg-type]
-                query_start_loc=query_start_loc,  # type: ignore[arg-type]
-            )
-        else:
-            latent = cp_lse_ag_out_rs(
-                cp_attn_out,
-                cp_attn_lse,
-                cp_group=cp_group,
-                is_lse_base_on_e=is_lse_base_on_e,
-                seq_lens=seq_lens,
-                query_start_loc=query_start_loc,
-            )
-        assert isinstance(latent, torch.Tensor)
+    if cp_group.world_size == 1:
         torch.bmm(
-            latent.transpose(0, 1),
-            w_uv[rank * H_per_rank : (rank + 1) * H_per_rank],
+            cp_attn_out.transpose(0, 1),
+            w_uv,
             out=out.view(B, H_per_rank, V).transpose(0, 1),
         )
         return
-    v = cp_attn_out.new_empty((B, H, V))
-    # (H, B, L) x (H, L, V) -> (H, B, V) written transposed into (B, H, V)
-    torch.bmm(cp_attn_out.transpose(0, 1), w_uv, out=v.transpose(0, 1))
-    merged = cp_lse_ag_out_rs(
-        v,
-        cp_attn_lse,
-        cp_group=cp_group,
-        is_lse_base_on_e=is_lse_base_on_e,
-        seq_lens=seq_lens,
-        query_start_loc=query_start_loc,
+
+    can_b12x = (
+        b12x_a2a is not None
+        and not dbo_enabled("all-reduce-overlap")
+        and b12x_a2a.should_combine(cp_attn_out, cp_attn_lse)
     )
-    assert isinstance(merged, torch.Tensor)
-    out.view(B, H_per_rank, V).copy_(merged)
+    if policy is not None:
+        strategy = policy.select_ag_rs_v_up_proj(B, allow_b12x=can_b12x)
+    else:
+        strategy = default_ag_rs_v_up_proj_strategy(
+            num_tokens=B,
+            world_size=cp_group.world_size,
+            total_heads=H,
+            head_dim_l=L,
+            v_head_dim=V,
+            dtype=cp_attn_out.dtype,
+            group=cp_group,
+            has_b12x=can_b12x,
+        )
+
+    if strategy == "ag_rs_v_first":
+        v_hbv = torch.bmm(cp_attn_out.transpose(0, 1), w_uv)
+        v_bhv, _ = _cp_lse_common(
+            v_hbv.transpose(0, 1),
+            cp_attn_lse,
+            cp_group,
+            is_lse_base_on_e=is_lse_base_on_e,
+            seq_lens=seq_lens,
+            query_start_loc=query_start_loc,
+        )
+        merged_hbv = dbo_comm_handoff(
+            _reduce_scatter_heads_hbv, v_bhv.transpose(0, 1), cp_group
+        )
+        out.view(B, H_per_rank, V).copy_(merged_hbv.transpose(0, 1))
+        return
+
+    rank = cp_group.rank_in_group
+    if strategy == "b12x_latent" and can_b12x:
+        assert b12x_a2a is not None
+        latent = _run_b12x_combine(
+            b12x_a2a,
+            cp_attn_out,
+            cp_attn_lse,
+            is_lse_base_on_e=is_lse_base_on_e,
+            seq_lens=seq_lens,
+            query_start_loc=query_start_loc,
+        )
+    elif combine_fn is not None:
+        latent = combine_fn(
+            cp_attn_out,
+            cp_attn_lse,
+            seq_lens=seq_lens,  # type: ignore[arg-type]
+            query_start_loc=query_start_loc,  # type: ignore[arg-type]
+        )
+    else:
+        latent = cp_lse_ag_out_rs(
+            cp_attn_out,
+            cp_attn_lse,
+            cp_group=cp_group,
+            is_lse_base_on_e=is_lse_base_on_e,
+            seq_lens=seq_lens,
+            query_start_loc=query_start_loc,
+        )
+    assert isinstance(latent, torch.Tensor)
+    torch.bmm(
+        latent.transpose(0, 1),
+        w_uv[rank * H_per_rank : (rank + 1) * H_per_rank],
+        out=out.view(B, H_per_rank, V).transpose(0, 1),
+    )
 
 
 def cp_lse_ag_out_ar(
@@ -1239,11 +1309,6 @@ def dcp_a2a_lse_reduce(
     return out
 
 
-# Below this many tokens, reading every head's W_UV costs more than the smaller
-# All-to-All saves (measured on MI355X, DCP8).
-_V_UP_PROJ_FIRST_MIN_TOKENS = 8
-
-
 def dcp_a2a_v_up_proj_lse_reduce(
     cp_attn_out: torch.Tensor,
     cp_attn_lse: torch.Tensor,
@@ -1253,29 +1318,22 @@ def dcp_a2a_v_up_proj_lse_reduce(
     is_lse_base_on_e: bool = True,
     seq_lens: torch.Tensor | None = None,
     query_start_loc: torch.Tensor | None = None,
+    policy: DCPCombinePolicy | None = None,
 ) -> None:
     """Combine partial MLA outputs with All-to-All and up-project them by W_UV.
 
-    The LSE merge is a per-head weighted sum and W_UV is linear per head, so
-    up-projecting first matches `dcp_a2a_lse_reduce` followed by the
-    up-projection up to rounding, while the All-to-All carries V instead of L
-    values per head. Below `_V_UP_PROJ_FIRST_MIN_TOKENS` tokens it merges
-    first and projects only this rank's heads instead.
-
-    Args:
-        cp_attn_out: [B, H, L] partial latent outputs, H = total heads
-        cp_attn_lse: [B, H] floating-point log-sum-exp values
-        w_uv: [H, L, V] up-projection of all H heads, in DCP rank order
-        out: [B, H/N * V] combined output of this rank's heads
-        cp_group: GroupCoordinator for DCP communication
-        is_lse_base_on_e: If True, LSE is base e; if False, base 2
-        seq_lens: Local KV lengths. Empty shards contribute zero weight.
-        query_start_loc: Cumulative query-token offsets for each request.
-
+    Selects between `v_first` (up-project before A2A) and `latent_first` (A2A
+    before local up-projection) via the startup-calibrated `DCPCombinePolicy`
+    or its roofline analytical fallback when uncalibrated.
     """
-    B, H, _ = cp_attn_out.shape
+    B, H, L = cp_attn_out.shape
     V = w_uv.shape[-1]
-    if B < _V_UP_PROJ_FIRST_MIN_TOKENS:
+    strategy = (
+        policy.select_a2a_v_up_proj(B)
+        if policy is not None
+        else default_a2a_v_up_proj_strategy(num_tokens=B, head_dim_l=L, v_head_dim=V)
+    )
+    if strategy == "latent_first":
         H_per_rank = H // cp_group.world_size
         rank = cp_group.rank_in_group
         latent = dcp_a2a_lse_reduce(
@@ -1821,6 +1879,16 @@ class MLADCPManager:
         self.b12x_dcp_a2a: B12xPcieDcpA2A | None = None
         # Set when the combine can merge W_UV-projected outputs instead.
         self.v_up_proj_combine: Callable[..., None] | None = None
+        self.policy = DCPCombinePolicy(
+            group=self.group,
+            total_heads=num_heads * self.group.world_size,
+            head_dim_l=output_head_dim,
+            v_head_dim=v_head_dim,
+            query_head_dim=query_head_dim,
+            output_dtype=output_dtype,
+            query_dtype=query_dtype,
+            use_a2a=self.use_a2a,
+        )
 
         self.combine = self._init_combine(
             vllm_config,
@@ -1897,18 +1965,11 @@ class MLADCPManager:
         )
 
     @property
-    def _prefer_pcie_ipc_midband(self) -> bool:
-        return self.group.world_size == 8 and not self.use_a2a
-
-    @property
     def dcp_all_gather_widths(self) -> tuple[tuple[int, torch.dtype], ...]:
         """Row widths gathered over the DCP group (query and `ag_rs` LSE)."""
         if self.group.world_size <= 1:
             return ()
-        if (
-            getattr(self, "b12x_dcp_a2a", None) is not None
-            and not self._prefer_pcie_ipc_midband
-        ):
+        if self.use_a2a and getattr(self, "b12x_dcp_a2a", None) is not None:
             return ()
         widths: list[tuple[int, torch.dtype]] = []
         if (
@@ -1924,15 +1985,7 @@ class MLADCPManager:
     @property
     def dcp_reduce_scatter_widths(self) -> tuple[tuple[int, torch.dtype], ...]:
         """Row widths reduce-scattered over the DCP group (`ag_rs` head outputs)."""
-        if (
-            self.group.world_size <= 1
-            or self.use_a2a
-            or self.use_pcp
-            or (
-                getattr(self, "b12x_dcp_a2a", None) is not None
-                and not self._prefer_pcie_ipc_midband
-            )
-        ):
+        if self.group.world_size <= 1 or self.use_a2a or self.use_pcp:
             return ()
         widths: list[tuple[int, torch.dtype]] = [
             (self.num_heads * self.output_head_dim, self.output_dtype)
@@ -2001,6 +2054,8 @@ class MLADCPManager:
             )
             if self.b12x_dcp_a2a is not None:
                 logger.info_once("Using b12x PCIe DCP A2A for MLA.")
+                self.policy.has_b12x = True
+                self.policy.b12x_max_batch_size = self.b12x_dcp_a2a.max_batch_size
                 combine = functools.partial(
                     self._b12x_pcie_combine,
                     self.b12x_dcp_a2a,
@@ -2014,6 +2069,7 @@ class MLADCPManager:
                 dcp_a2a_v_up_proj_lse_reduce,
                 cp_group=self.group,
                 is_lse_base_on_e=is_lse_base_on_e,
+                policy=self.policy,
             )
         else:
             kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
@@ -2027,7 +2083,6 @@ class MLADCPManager:
                 and not use_pcp
                 and self.direct_a2a is None
                 and not is_pure_kv_producer
-                and (self.b12x_dcp_a2a is None or self._prefer_pcie_ipc_midband)
                 and self.v_head_dim is not None
                 and 0 < self.v_head_dim < head_dim
                 and (self.v_head_dim & (self.v_head_dim - 1)) == 0
@@ -2036,7 +2091,9 @@ class MLADCPManager:
                     cp_lse_ag_out_rs_v_up_proj,
                     cp_group=self.group,
                     is_lse_base_on_e=is_lse_base_on_e,
-                    combine_fn=combine,
+                    combine_fn=fallback,
+                    b12x_a2a=self.b12x_dcp_a2a,
+                    policy=self.policy,
                 )
         return combine
 
@@ -2051,19 +2108,18 @@ class MLADCPManager:
         seq_lens: torch.Tensor | None = None,
         query_start_loc: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if not dbo_enabled("all-reduce-overlap") and b12x_a2a.should_combine(
-            partial_output,
-            partial_lse,
-            prefer_pcie_ipc_midband=self._prefer_pcie_ipc_midband,
+        if (
+            not dbo_enabled("all-reduce-overlap")
+            and b12x_a2a.should_combine(partial_output, partial_lse)
+            and self.policy.should_use_b12x_combine(partial_output.shape[0])
         ):
-            if partial_lse.dtype != torch.float32:
-                partial_lse = partial_lse.to(torch.float32)
-            partial_lse = partial_lse.contiguous()
-            mask_dcp_empty_shards_(partial_lse, seq_lens, query_start_loc)
-            return b12x_a2a.lse_reduce_scatter(
+            return _run_b12x_combine(
+                b12x_a2a,
                 partial_output,
                 partial_lse,
                 is_lse_base_on_e=is_lse_base_on_e,
+                seq_lens=seq_lens,
+                query_start_loc=query_start_loc,
             )
         return fallback(
             partial_output,
@@ -2136,9 +2192,10 @@ class MLADCPManager:
         b12x_a2a: B12xPcieDcpA2A,
         query: torch.Tensor,
     ) -> torch.Tensor:
-        if not dbo_enabled("all-reduce-overlap") and b12x_a2a.should_gather_query(
-            query,
-            prefer_pcie_ipc_midband=self._prefer_pcie_ipc_midband,
+        if (
+            not dbo_enabled("all-reduce-overlap")
+            and b12x_a2a.should_gather_query(query)
+            and self.policy.should_use_b12x_query_gather(query.shape[0], query.dtype)
         ):
             query = b12x_a2a.all_gather_heads(query)
             if self.padded_num_heads is not None:

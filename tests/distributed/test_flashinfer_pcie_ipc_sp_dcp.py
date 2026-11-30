@@ -79,19 +79,23 @@ def _new_ag_ar(world_size: int, *, ag_rs: bool = False):
         "widths": frozenset(),
     }
     ar_fields: dict[str, Any] = {
-        **dict.fromkeys(("ag_workspace", "rs_workspace", "max_bytes")),
+        **dict.fromkeys(("ag_workspace", "rs_workspace", "sp_ag_envelope")),
         "ag_rs_requested": ag_rs,
         "hidden_dim": 0,
+        "ar_envelope": {},
+        "ar_max_rows": {},
+        "sp_ag_max_rows": 0,
         "rs_widths": frozenset(),
+        "rs_envelope": {},
         "rs_max_rows": {},
     }
     return (
-        _new(pcie_ipc.FlashInferPcieIpcAllGather, **base, max_rows={}),
+        _new(pcie_ipc.FlashInferPcieIpcAllGather, **base, ag_envelope={}, max_rows={}),
         _new(pcie_ipc.FlashInferPcieIpcAllReduce, **base, **ar_fields),
     )
 
 
-def test_setup_enforces_tp8_512k_crossover_and_tp4_single_socket_budget(
+def test_setup_uses_pure_workspace_vram_caps_without_world_size_magic_tables(
     monkeypatch, tmp_path
 ):
     rs_ws = Mock()
@@ -117,7 +121,9 @@ def test_setup_enforces_tp8_512k_crossover_and_tp4_single_socket_budget(
             dtype=torch.bfloat16,
             capture_sizes=sizes,
             tune_cache=tmp_path / f"ag{ws}.json",
-            max_shard_bytes=pcie_ipc._all_gather_max_shard_bytes(ws, include_dcp=True),
+            max_shard_bytes=pcie_ipc._all_gather_workspace_max_shard_bytes(
+                include_dcp=True
+            ),
         )
         ar.setup(
             hidden_dim=6144,
@@ -128,18 +134,25 @@ def test_setup_enforces_tp8_512k_crossover_and_tp4_single_socket_budget(
         )
         return ag, ar
 
-    # TP8: 512 KiB/rank cap keeps small/medium shards on FI IPC and routes
-    # larger steady-state shards (e.g. B=20 80-token Q/O/Indexer) to NCCL.
+    # Pure VRAM safety caps (4 MiB shared-DCP AG, 2 MiB RS/SP-AG) apply
+    # uniformly across TP8 and TP4 when uncalibrated (no pynccl_comm).
     ag8, ar8 = _setup_pair(8, {128, 2624, 2784, 4608, 8192, 19360}, {4096, 7}, True)
-    assert ag8.max_rows == {128: 512, 2624: 99, 2784: 94, 4608: 56, 8192: 32, 19360: 13}
-    assert ag_factory.call_args_list[0].kwargs["max_numel"] == 32 * 8192
-    assert ag_factory.call_args_list[1].kwargs["max_numel"] == 42 * 6144
+    assert ag8.max_rows == {
+        128: 512,
+        2624: 512,
+        2784: 512,
+        4608: 455,
+        8192: 256,
+        19360: 108,
+    }
+    assert ag_factory.call_args_list[0].kwargs["max_numel"] == 256 * 8192
+    assert ag_factory.call_args_list[1].kwargs["max_numel"] == 64 * 6144
     assert all(
         ag8.should_use(_fake_cuda(s))
-        for s in ((56, 4608), (32, 8192), (10, 2784), (80, 128), (13, 19360))
+        for s in ((455, 4608), (256, 8192), (108, 19360), (512, 128))
     )
     assert not any(
-        ag8.should_use(_fake_cuda(s)) for s in ((80, 4608), (80, 8192), (80, 19360))
+        ag8.should_use(_fake_cuda(s)) for s in ((456, 4608), (257, 8192), (109, 19360))
     )
     inp = _fake_cuda((4, 8192), ptr=256)
     assert ag8.should_use(inp, _fake_cuda((32, 8192), ptr=1 << 20))
@@ -147,20 +160,20 @@ def test_setup_enforces_tp8_512k_crossover_and_tp4_single_socket_budget(
         ag8.should_use(inp, _fake_cuda((32, 8192), ptr=p)) for p in (256, (1 << 20) + 8)
     )
 
-    assert ar8.rs_workspace is rs_ws and ar8.rs_max_rows == {4096: 64, 6144: 42}
-    assert rs_factory.call_args.kwargs["max_numel"] == 64 * 4096
+    assert ar8.rs_workspace is rs_ws and ar8.rs_max_rows == {4096: 256, 6144: 64}
+    assert rs_factory.call_args.kwargs["max_numel"] == 256 * 4096
     rs_ws.supports.return_value = True
-    assert ar8.should_use_reduce_scatter(_fake_cuda((8 * 64, 4096)))
-    assert ar8.should_use_reduce_scatter(_fake_cuda((8 * 42, 6144)))
+    assert ar8.should_use_reduce_scatter(_fake_cuda((8 * 256, 4096)))
+    assert ar8.should_use_reduce_scatter(_fake_cuda((8 * 64, 6144)))
     bad_rs = (
-        _fake_cuda((8 * 80, 4096)),
-        _fake_cuda((8 * 43, 6144)),
+        _fake_cuda((8 * 257, 4096)),
+        _fake_cuda((8 * 65, 6144)),
         _fake_cuda((8 * 16, 4096), torch.float32),
         _fake_cuda((8 * 16, 4096), ptr=8),
     )
     assert not any(ar8.should_use_reduce_scatter(t) for t in bad_rs)
 
-    # TP4: single-socket keeps 4 MiB shared-DCP AG and 2 MiB RS budgets.
+    # TP4 shares the exact same pure VRAM safety caps (4 MiB DCP AG, 2 MiB RS).
     ag4, ar4 = _setup_pair(4, {4608, 8192}, {4096}, False)
     assert ag4.max_rows == {4608: 455, 8192: 256}
     assert ar4.ag_workspace is None and ar4.rs_max_rows == {4096: 256}
@@ -253,8 +266,8 @@ _DEC, _PW = CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.FULL_AND_PIECEWISE
 @pytest.mark.parametrize(
     ("ws", "shared", "mode", "widths", "budget"),
     [
-        (8, True, _DEC, {128, 2624, 2784, 4608}, 512 << 10),
-        (8, False, _DEC, {2624, 2784}, 512 << 10),
+        (8, True, _DEC, {128, 2624, 2784, 4608}, 4 << 20),
+        (8, False, _DEC, {2624, 2784}, 2 << 20),
         (4, True, _PW, {128, 208, 2048, 2624, 2784, 4608}, 4 << 20),
         (4, False, _PW, {2624, 2784}, 2 << 20),
     ],
@@ -296,5 +309,7 @@ def test_warmup_passes_dcp_widths_and_budget_iff_shared(
     )
     pcie_ipc.warmup_flashinfer_pcie_ipc(worker)
     assert ar_c.setup.call_args.kwargs["rs_widths"] == ({4096} if shared else set())
+    assert ar_c.setup.call_args.kwargs["pynccl_comm"] is tp.pynccl_comm
     assert ag_c.setup.call_args.kwargs["widths"] == widths
     assert ag_c.setup.call_args.kwargs["max_shard_bytes"] == budget
+    assert ag_c.setup.call_args.kwargs["pynccl_comm"] is tp.pynccl_comm

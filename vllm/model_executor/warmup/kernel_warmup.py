@@ -419,6 +419,15 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
 
         flashinfer_pcie_ipc_all_reduce.warmup_flashinfer_pcie_ipc(worker)
 
+    # Calibrate MLA DCP combine/query-gather strategies once per unique model
+    # geometry (disk-cached, rank-0 broadcast) after PCIe IPC setup and before
+    # CUDA Graph capture, independent of FlashInfer GEMM autotune.
+    from vllm.v1.attention.ops.dcp_comm_calibration import (
+        warmup_dcp_combine_policy,
+    )
+
+    warmup_dcp_combine_policy(worker)
+
     enable_flashinfer_autotune = (
         worker.vllm_config.kernel_config.enable_flashinfer_autotune
     )

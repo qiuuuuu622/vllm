@@ -1,0 +1,444 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Disk-cached startup upper-envelope calibration for PCIe IPC collectives."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import statistics
+import tempfile
+from bisect import bisect_left
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import suppress
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import torch
+import torch.distributed as dist
+from torch.distributed import ProcessGroup
+
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
+
+ENVELOPE_CACHE_SCHEMA_VERSION = 1
+_DEFAULT_WARMUP_ITERS = 5
+_DEFAULT_TIMED_ITERS = 15
+_MAX_COARSE_PROBES = 12
+_MAX_REFINE_STEPS = 3
+
+TimerFn = Callable[[Callable[[], Any], torch.device], float]
+
+
+@dataclass(frozen=True, slots=True)
+class EnvelopeDecision:
+    """Calibrated per-width decision curve mapping row count -> use PCIe IPC."""
+
+    points: tuple[tuple[int, bool], ...]
+    max_winning_rows: int
+
+    @classmethod
+    def from_points(cls, points: Iterable[tuple[int, bool]]) -> EnvelopeDecision:
+        deduped = {int(rows): bool(win) for rows, win in points if int(rows) > 0}
+        ordered = tuple(sorted(deduped.items()))
+        max_win = max((rows for rows, win in ordered if win), default=0)
+        return cls(points=ordered, max_winning_rows=max_win)
+
+    def allows(self, rows: int) -> bool:
+        """Whether `rows` should dispatch to FlashInfer PCIe IPC."""
+        if rows <= 0 or not self.points or rows > self.max_winning_rows:
+            return False
+        idx = bisect_left(self.points, (rows, False))
+        if idx < len(self.points) and self.points[idx][0] == rows:
+            return self.points[idx][1]
+        if idx == 0:
+            return self.points[0][1]
+        if idx >= len(self.points):
+            return self.points[-1][1]
+        lo_rows, lo_win = self.points[idx - 1]
+        hi_rows, hi_win = self.points[idx]
+        return lo_win if (rows - lo_rows) <= (hi_rows - rows) else hi_win
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "points": [[rows, win] for rows, win in self.points],
+            "max_winning_rows": self.max_winning_rows,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> EnvelopeDecision | None:
+        pts_raw = raw.get("points")
+        if not isinstance(pts_raw, list):
+            return None
+        parsed: list[tuple[int, bool]] = []
+        for item in pts_raw:
+            if (
+                not isinstance(item, (list, tuple))
+                or len(item) != 2
+                or not isinstance(item[0], int)
+                or isinstance(item[0], bool)
+                or not isinstance(item[1], bool)
+            ):
+                return None
+            parsed.append((item[0], item[1]))
+        return cls.from_points(parsed)
+
+
+def select_probe_buckets(
+    candidates: Sequence[int],
+    cap_rows: int,
+    *,
+    max_points: int = _MAX_COARSE_PROBES,
+) -> tuple[int, ...]:
+    """Select sorted, log-spaced probe row counts `<= cap_rows` from `candidates`."""
+    eligible = sorted({int(r) for r in candidates if 0 < int(r) <= cap_rows})
+    if not eligible or len(eligible) <= max_points:
+        return tuple(eligible)
+    selected = [eligible[0]]
+    if max_points > 2:
+        lo_log = math.log(eligible[0])
+        hi_log = math.log(eligible[-1])
+        for i in range(1, max_points - 1):
+            target = math.exp(lo_log + (hi_log - lo_log) * i / (max_points - 1))
+            idx = bisect_left(eligible, target)
+            if idx == 0:
+                cand = eligible[0]
+            elif idx >= len(eligible):
+                cand = eligible[-1]
+            else:
+                prev_v, next_v = eligible[idx - 1], eligible[idx]
+                cand = (
+                    prev_v if abs(prev_v - target) <= abs(next_v - target) else next_v
+                )
+            if cand != selected[-1]:
+                selected.append(cand)
+    if selected[-1] != eligible[-1]:
+        selected.append(eligible[-1])
+    return tuple(selected)
+
+
+def time_cuda_op(
+    fn: Callable[[], Any],
+    device: torch.device,
+    *,
+    warmup: int = _DEFAULT_WARMUP_ITERS,
+    iters: int = _DEFAULT_TIMED_ITERS,
+) -> float:
+    """Measure median eager GPU execution latency of `fn` in microseconds."""
+    for _ in range(warmup):
+        fn()
+    torch.accelerator.synchronize(device)
+    events = [
+        (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
+        for _ in range(iters)
+    ]
+    for start, end in events:
+        start.record()
+        fn()
+        end.record()
+    torch.accelerator.synchronize(device)
+    samples_us = [start.elapsed_time(end) * 1000.0 for start, end in events]
+    return float(statistics.median(samples_us))
+
+
+def time_cuda_op_cudagraph(
+    fn: Callable[[], Any],
+    device: torch.device,
+    *,
+    warmup: int = 3,
+    replay_warmup: int = 2,
+    iters: int = _DEFAULT_TIMED_ITERS,
+    capture_stream: torch.cuda.Stream | None = None,
+    graph_pool: tuple[int, int] | None = None,
+) -> float:
+    """Measure median CUDA Graph replay latency of `fn` in microseconds.
+
+    Eliminates eager Python/CUDA launch overhead so multi-op pipelines are
+    compared on the same footing as decode CUDA Graph replay.
+    """
+    if capture_stream is None:
+        curr = torch.cuda.current_stream(device)
+        if curr == torch.cuda.default_stream(device):
+            stream = torch.cuda.Stream(device=device)
+            stream.wait_stream(curr)
+        else:
+            stream = curr
+    else:
+        stream = capture_stream
+
+    with torch.cuda.stream(stream):
+        for _ in range(warmup):
+            fn()
+        torch.accelerator.synchronize(device)
+        graph = torch.cuda.CUDAGraph()
+        try:
+            with torch.cuda.graph(graph, pool=graph_pool, stream=stream):
+                fn()
+            for _ in range(replay_warmup):
+                graph.replay()
+            torch.accelerator.synchronize(device)
+            events = [
+                (
+                    torch.cuda.Event(enable_timing=True),
+                    torch.cuda.Event(enable_timing=True),
+                )
+                for _ in range(iters)
+            ]
+            for start, end in events:
+                start.record(stream)
+                graph.replay()
+                end.record(stream)
+            torch.accelerator.synchronize(device)
+            samples_us = [start.elapsed_time(end) * 1000.0 for start, end in events]
+            return float(statistics.median(samples_us))
+        finally:
+            with suppress(Exception):
+                torch.accelerator.synchronize(device)
+            with suppress(Exception):
+                graph.reset()
+            del graph
+
+
+def build_env_signature(
+    device: torch.device,
+    world_size: int,
+    group: Any,
+    workspace: Any | None = None,
+) -> dict[str, Any]:
+    """Build hardware, topology, and NCCL environment signature for cache keys."""
+    if device.type == "cuda" and torch.cuda.is_available():
+        gpu_name = torch.cuda.get_device_name(device)
+    else:
+        gpu_name = str(device)
+
+    sig_parts: list[str] = []
+    if dist.is_initialized() and isinstance(group, ProcessGroup):
+        with suppress(Exception):
+            ranks = dist.get_process_group_ranks(group)
+            sig_parts.append("ranks=" + "-".join(str(r) for r in ranks))
+    if workspace is not None:
+        fp = getattr(workspace, "placement_fingerprint", None)
+        if isinstance(fp, str) and fp:
+            sig_parts.append(f"fp={fp}")
+        ordered = getattr(workspace, "ordered_4plus4", None)
+        if isinstance(ordered, bool):
+            sig_parts.append(f"4p4={int(ordered)}")
+        profile = getattr(workspace, "profile", None)
+        if isinstance(profile, str) and profile:
+            sig_parts.append(f"profile={profile}")
+        slow_hops = getattr(workspace, "ce_slow_hops", None)
+        if isinstance(slow_hops, int) and not isinstance(slow_hops, bool):
+            sig_parts.append(f"hops={slow_hops}")
+
+    return {
+        "gpu_name": gpu_name,
+        "world_size": int(world_size),
+        "ranks_or_numa_sig": "|".join(sig_parts) if sig_parts else f"ws={world_size}",
+        "nccl_p2p_level": os.environ.get("NCCL_P2P_LEVEL", ""),
+        "nccl_net_disable_intra": os.environ.get("NCCL_NET_DISABLE_INTRA", ""),
+    }
+
+
+def make_cache_entry_id(prefix: str, key_fields: dict[str, Any]) -> str:
+    canonical = json.dumps(key_fields, sort_keys=True, separators=(",", ":"))
+    digest = hashlib.sha256(canonical.encode()).hexdigest()[:16]
+    return f"{prefix}:{digest}"
+
+
+def envelope_cache_path(tune_cache: Path) -> Path:
+    """Companion envelope calibration JSON co-located with `tune_cache`."""
+    return tune_cache.with_name(f"{tune_cache.stem}_envelope.json")
+
+
+def load_json_cache(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.warning("Ignoring unreadable calibration cache %s: %s", path, exc)
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def save_json_cache(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    contents = (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    fd, tmp_path = tempfile.mkstemp(
+        dir=path.parent, suffix=".tmp", prefix=f".{path.name}."
+    )
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(contents)
+        os.replace(tmp_path, path)
+    except BaseException:
+        with suppress(OSError):
+            os.unlink(tmp_path)
+        raise
+
+
+def broadcast_from_group_rank0(
+    obj: Any,
+    group: Any,
+    rank: int,
+    *,
+    world_size: int = 1,
+) -> Any:
+    """Broadcast `obj` from rank 0 of `group` so every rank agrees identically."""
+    if world_size <= 1 or group is None:
+        return obj
+    if dist.is_initialized() and isinstance(group, ProcessGroup):
+        ranks = dist.get_process_group_ranks(group)
+        payload = [obj if rank == 0 else None]
+        dist.broadcast_object_list(payload, src=ranks[0], group=group)
+        return payload[0]
+    from vllm.distributed.parallel_state import GroupCoordinator
+
+    if isinstance(group, GroupCoordinator):
+        return group.broadcast_object(obj, src=0)
+    return obj
+
+
+def _next_refinement_row(eligible: list[int], measured: dict[int, bool]) -> int | None:
+    """Return an unmeasured midpoint in `eligible` bracketing a Win->Loss flip."""
+    ordered = sorted(measured.items())
+    for (lo_r, lo_win), (hi_r, hi_win) in zip(ordered, ordered[1:]):
+        if lo_win and not hi_win:
+            between = [r for r in eligible if lo_r < r < hi_r and r not in measured]
+            if between:
+                return between[len(between) // 2]
+    return None
+
+
+def calibrate_pcie_ipc_envelope(
+    *,
+    op_kind: str,
+    widths_to_candidates: Mapping[int, Sequence[int]],
+    dtype: torch.dtype,
+    world_size: int,
+    rank: int,
+    device: torch.device,
+    tune_group: Any,
+    tune_cache: Path,
+    workspace: Any | None,
+    make_ipc_fn: Callable[[int, int], Callable[[], Any]],
+    make_nccl_fn: Callable[[int, int], Callable[[], Any]],
+    timer: TimerFn = time_cuda_op,
+) -> dict[int, EnvelopeDecision]:
+    """Benchmark FlashInfer PCIe IPC vs PyNccl per width with disk caching.
+
+    Rank 0 checks the companion JSON next to `tune_cache` and broadcasts cached
+    decisions before any GPU work so every rank either hits cache together or
+    runs the exact same collective timing sequence in lockstep.
+    """
+    cache_file = envelope_cache_path(tune_cache)
+    env_sig = build_env_signature(device, world_size, tune_group, workspace)
+    width_keys: dict[int, tuple[str, dict[str, Any], list[int]]] = {}
+    for width in sorted(widths_to_candidates):
+        eligible = sorted({int(r) for r in widths_to_candidates[width] if int(r) > 0})
+        if not eligible:
+            continue
+        key_fields = {
+            "schema_version": ENVELOPE_CACHE_SCHEMA_VERSION,
+            "op_kind": op_kind,
+            **env_sig,
+            "dtype": str(dtype),
+            "width": int(width),
+            "capture_buckets": eligible,
+        }
+        entry_id = make_cache_entry_id(f"{op_kind}_w{width}", key_fields)
+        width_keys[width] = (entry_id, key_fields, eligible)
+
+    if not width_keys:
+        return {}
+
+    disk_entries: dict[str, Any] = load_json_cache(cache_file) if rank == 0 else {}
+    cached_raw: dict[int, dict[str, Any]] = {}
+    if rank == 0:
+        for width, (entry_id, _, _) in width_keys.items():
+            entry = disk_entries.get(entry_id)
+            if (
+                isinstance(entry, dict)
+                and EnvelopeDecision.from_dict(entry) is not None
+            ):
+                cached_raw[width] = entry
+    cached_raw = broadcast_from_group_rank0(
+        cached_raw, tune_group, rank, world_size=world_size
+    )
+
+    decisions: dict[int, EnvelopeDecision] = {}
+    for width, raw in cached_raw.items():
+        parsed = EnvelopeDecision.from_dict(raw)
+        if parsed is not None:
+            decisions[width] = parsed
+
+    missing_widths = [w for w in sorted(width_keys) if w not in decisions]
+    if not missing_widths:
+        logger.info_once(
+            "Loaded cached PCIe IPC %s envelope from %s: max_rows=%s.",
+            op_kind,
+            str(cache_file),
+            tuple((w, decisions[w].max_winning_rows) for w in sorted(decisions)),
+        )
+        return decisions
+
+    measured_new: dict[int, dict[str, Any]] = {}
+    for width in missing_widths:
+        entry_id, key_fields, eligible = width_keys[width]
+        coarse_probes = select_probe_buckets(eligible, eligible[-1])
+        measured_wins: dict[int, bool] = {}
+
+        def _probe_row(rows: int, w: int = width) -> bool:
+            ipc_us = timer(make_ipc_fn(rows, w), device)
+            nccl_us = timer(make_nccl_fn(rows, w), device)
+            return ipc_us <= nccl_us
+
+        for rows in coarse_probes:
+            measured_wins[rows] = _probe_row(rows)
+
+        for _ in range(_MAX_REFINE_STEPS):
+            next_row = (
+                _next_refinement_row(eligible, measured_wins) if rank == 0 else None
+            )
+            next_row = broadcast_from_group_rank0(
+                next_row, tune_group, rank, world_size=world_size
+            )
+            if next_row is None:
+                break
+            measured_wins[next_row] = _probe_row(next_row)
+
+        if rank == 0:
+            decision = EnvelopeDecision.from_points(measured_wins.items())
+            measured_new[width] = {
+                "key": key_fields,
+                **decision.to_dict(),
+            }
+            disk_entries[entry_id] = measured_new[width]
+
+    measured_new = broadcast_from_group_rank0(
+        measured_new, tune_group, rank, world_size=world_size
+    )
+    for width, raw in measured_new.items():
+        parsed_dec = EnvelopeDecision.from_dict(raw)
+        assert parsed_dec is not None
+        decisions[width] = parsed_dec
+
+    if rank == 0 and measured_new:
+        try:
+            save_json_cache(cache_file, disk_entries)
+        except OSError as exc:
+            logger.warning(
+                "Failed to save PCIe IPC envelope cache %s: %s", cache_file, exc
+            )
+
+    logger.info_once(
+        "Calibrated PCIe IPC %s envelope (cache=%s): max_rows=%s.",
+        op_kind,
+        str(cache_file),
+        tuple((w, decisions[w].max_winning_rows) for w in sorted(decisions)),
+    )
+    return decisions
