@@ -1429,10 +1429,12 @@ def sparse_attn_indexer(
 
             if deinterleave_idx is None:
                 # Under the PCP path the top-k already ran over the whole
-                # context. chunk.max_seqlen_k is the rank-invariant global max
-                # compressed seqlen for this chunk, so pass it for u16 wire
-                # selection while keeping num_positions=max_model_len static for
-                # the warmed-up selector CompileKey.
+                # context. chunk.max_global_seqlen_k is the rank-invariant
+                # global max compressed seqlen for this chunk (falling back to
+                # chunk.max_seqlen_k for synthetic chunks), so pass it for u16
+                # wire selection while keeping num_positions=max_model_len
+                # static for the warmed-up selector CompileKey.
+                wire_max_seqlen = chunk.max_global_seqlen_k or chunk.max_seqlen_k
                 _merge_dcp_topk_global(
                     logits,
                     topk_indices,
@@ -1447,7 +1449,7 @@ def sparse_attn_indexer(
                     ordered=get_indexer_topk(topk_backend).uses_deterministic_topk(
                         topk_tokens
                     ),
-                    wire_num_positions=max(1, min(max_model_len, chunk.max_seqlen_k)),
+                    wire_num_positions=max(1, min(max_model_len, wire_max_seqlen)),
                 )
             # Free this chunk's logits before the next chunk allocates its own.
             del logits

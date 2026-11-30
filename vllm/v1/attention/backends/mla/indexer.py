@@ -488,7 +488,9 @@ class DeepseekV32IndexerPrefillChunkMetadata:
     token_to_seq: torch.Tensor
     total_seq_lens: int
     # Host upper bound on cu_seqlen_ke - cu_seqlen_ks, sizing the compressed
-    # DeepGEMM prefill logits.
+    # DeepGEMM prefill logits. Rank-invariant: under pure DCP
+    # (dcp_world_size > 1 and no PCP gather) this is the max local length
+    # across all DCP ranks; otherwise it equals max_global_seqlen_k.
     max_seqlen_k: int
     token_start: int
     token_end: int
@@ -505,6 +507,10 @@ class DeepseekV32IndexerPrefillChunkMetadata:
     # (cu_seqlens_q: [num_reqs + 1] int32, q_causal_offsets: [num_reqs] int64).
     cu_seqlens_q: torch.Tensor | None = None
     q_causal_offsets: torch.Tensor | None = None
+    # Rank-invariant global upper bound on compressed sequence length for this
+    # chunk, used by consumers that operate on global token/pool IDs (e.g. DCP
+    # winning-ID wire width, global key staging).
+    max_global_seqlen_k: int = 0
 
 
 class BuildPrefillChunkMetadataKernel(
@@ -1791,8 +1797,27 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     request_offset=num_decodes,
                 )
             else:
+                prefill_seq_lens_cpu = compressed_seq_lens_cpu[num_decodes:]
+                if self.dcp_world_size > 1:
+                    # Pure DCP (not use_pcp): each rank only gathers and scores
+                    # its local KV shard. Taking the max across all DCP ranks
+                    # keeps chunk_specs identical across ranks, and by
+                    # subadditivity sum_i max_r local(i, r) >=
+                    # max_r sum_i local(i, r) == max_local_total_seq_lens,
+                    # keeping both the K-gather workspace and logits budget
+                    # strictly bounded.
+                    prefill_seq_lens_cpu = (
+                        get_dcp_local_seq_lens(
+                            prefill_seq_lens_cpu,
+                            self.dcp_world_size,
+                            None,
+                            self.compressed_cp_interleave_size,
+                        )
+                        .max(dim=1)
+                        .values
+                    )
                 chunk_specs = self._split_indexer_prefill_chunks(
-                    self._prefill_split_seq_lens(compressed_seq_lens_cpu[num_decodes:]),
+                    self._prefill_split_seq_lens(prefill_seq_lens_cpu),
                     prefill_query_lens_cpu,
                     self.max_prefill_buffer_size,
                     max_logits_bytes,
@@ -2145,6 +2170,8 @@ def build_prefill_chunk_metadata(
         cu_seq_lens[:1] = 0
         torch.cumsum(compressed_seq_lens[start_idx:end_idx], dim=0, out=cu_seq_lens[1:])
 
+    max_global_seqlen_k = int(compressed_seq_lens_cpu[start_idx:end_idx].max())
+    max_seqlen_k = max_global_seqlen_k
     local_cu_seq_lens = cu_seq_lens
     local_total_seq_lens = total_seq_lens
     max_local_total_seq_lens = total_seq_lens
@@ -2176,6 +2203,9 @@ def build_prefill_chunk_metadata(
         )
         local_total_seq_lens = int(local_seq_lens_cpu[:, dcp_rank].sum())
         max_local_total_seq_lens = int(local_seq_lens_cpu.sum(dim=0).max())
+        # Rank-invariant upper bound on cu_seqlen_ke - cu_seqlen_ks across all
+        # DCP ranks, sizing this chunk's local compressed logits.
+        max_seqlen_k = int(local_seq_lens_cpu.max())
 
     query_start_loc = (
         query_start_loc[start_idx : end_idx + 1] - query_start_loc[start_idx]
@@ -2272,7 +2302,7 @@ def build_prefill_chunk_metadata(
         cu_seq_lens=cu_seq_lens,
         token_to_seq=token_to_seq,
         total_seq_lens=total_seq_lens,
-        max_seqlen_k=int(compressed_seq_lens_cpu[start_idx:end_idx].max()),
+        max_seqlen_k=max_seqlen_k,
         block_table=block_table[start_idx:end_idx],
         token_start=token_start,
         token_end=token_end,
@@ -2282,6 +2312,7 @@ def build_prefill_chunk_metadata(
         local_cu_seq_lens=local_cu_seq_lens,
         local_total_seq_lens=local_total_seq_lens,
         max_local_total_seq_lens=max_local_total_seq_lens,
+        max_global_seqlen_k=max_global_seqlen_k,
     )
 
 

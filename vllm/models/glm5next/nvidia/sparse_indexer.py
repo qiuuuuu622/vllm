@@ -795,6 +795,7 @@ def sparse_attn_indexer_kpool(
                             logits, None, row_ends, topk_dst[rows], select_k
                         )
             # Local pool ids -> request-relative global pool ids.
+            wire_max_seqlen = chunk.max_global_seqlen_k or chunk.max_seqlen_k
             _merge_dcp_topk_global(
                 logits,
                 topk_dst,
@@ -805,6 +806,7 @@ def sparse_attn_indexer_kpool(
                 row_starts=None,
                 logits_dtype=logits_dtype,
                 num_positions=max_pool_len,
+                wire_num_positions=max(1, min(max_pool_len, wire_max_seqlen)),
             )
 
             if index_kpool > 1:
