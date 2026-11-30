@@ -17,6 +17,7 @@ from vllm.model_executor.layers.attention.attention import get_attention_context
 from vllm.model_executor.layers.layernorm import LayerNorm, RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
+    DCPGroupColumnParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
 )
@@ -127,6 +128,7 @@ class DeepseekV32Attention(MLAAttention):
     indexer: "DeepseekV32Indexer | None"
     indexer_cls: "type[DeepseekV32Indexer]" = DeepseekV32Indexer
     supports_pcp_dcp: ClassVar[bool] = True
+    supports_dcp_q_replicate: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -194,6 +196,19 @@ class DeepseekV32Attention(MLAAttention):
                 prefix=f"{prefix}.indexer",
             )
 
+        # The env var predates the config field and still wins if set explicitly.
+        qrep_requested = (
+            envs.VLLM_DCP_Q_REPLICATE
+            if envs.is_set("VLLM_DCP_Q_REPLICATE")
+            else bool(vllm_config.parallel_config.dcp_q_replicate)
+        )
+        qrep_enabled = (
+            self.supports_dcp_q_replicate
+            and qrep_requested
+            and vllm_config.parallel_config.decode_context_parallel_size > 1
+            and vllm_config.parallel_config.prefill_context_parallel_size <= 1
+        )
+
         super().__init__(
             num_heads=num_local_heads,
             scale=scaling,
@@ -203,6 +218,7 @@ class DeepseekV32Attention(MLAAttention):
             q_lora_rank=q_lora_rank,
             kv_lora_rank=kv_lora_rank,
             kv_b_proj=kv_b_proj,
+            dcp_q_replicate=qrep_enabled,
             cache_config=cache_config,
             quant_config=quant_config,
             prefix=f"{prefix}.attn",
@@ -271,13 +287,18 @@ class DeepseekV32Attention(MLAAttention):
             prefix=f"{prefix}.fused_qkv_a_proj",
         )
         self.q_a_layernorm = RMSNorm(q_lora_rank, eps=config.rms_norm_eps)
-        self.q_b_proj = ColumnParallelLinear(
+        q_proj_cls = (
+            DCPGroupColumnParallelLinear if qrep_enabled else ColumnParallelLinear
+        )
+        self.q_b_proj = q_proj_cls(
             q_lora_rank,
             num_heads * qk_head_dim,
             bias=False,
             quant_config=quant_config,
             prefix=f"{prefix}.q_b_proj",
         )
+        self.dcp_q_replicate = getattr(self.q_b_proj, "qrep_active", False)
+        assert self.dcp_q_replicate == qrep_enabled
         self.kv_a_layernorm = RMSNorm(kv_lora_rank, eps=config.rms_norm_eps)
 
         self.o_proj = RowParallelLinear(
@@ -456,10 +477,18 @@ class DeepseekV32Attention(MLAAttention):
                 self._k_scale,
             )
 
-        q = self.q_b_proj(q_c)[0].view(-1, self.num_local_heads, self.qk_head_dim)
+        q_heads = (
+            self.num_local_heads
+            * cast(DCPGroupColumnParallelLinear, self.q_b_proj).group_size
+            if self.dcp_q_replicate
+            else self.num_local_heads
+        )
+        q = self.q_b_proj(q_c)[0].view(-1, q_heads, self.qk_head_dim)
         q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
         if prepare_mqa_query:
-            ql_nope = torch.bmm(q_nope.transpose(0, 1), self.W_UK_T).transpose(0, 1)
+            w_uk_t = self.W_UK_T_dcp_qrep if self.dcp_q_replicate else self.W_UK_T
+            assert w_uk_t is not None
+            ql_nope = torch.bmm(q_nope.transpose(0, 1), w_uk_t).transpose(0, 1)
         else:
             ql_nope = q_nope
 
@@ -593,14 +622,25 @@ class DeepseekV32Attention(MLAAttention):
             )
 
         num_actual = attn_metadata.num_actual_tokens  # type: ignore[attr-defined]
+        dcp_q_replicate = getattr(self, "dcp_q_replicate", False)
         if num_actual > 0 and self._use_sparse_mha(attn_metadata):
             assert kv_c is not None and k_pe is not None
-            mha_q_pe = (
-                self.rotary_emb(positions, q_pe)[0]
-                if mqa_q.dtype != q_pe.dtype
-                else mqa_q
-            )
-            mha_q = torch.cat((q_nope, mha_q_pe), dim=-1)
+            mha_q_nope = q_nope
+            if dcp_q_replicate:
+                q_b_proj = cast(DCPGroupColumnParallelLinear, self.q_b_proj)
+                mha_q_nope = q_b_proj._local_view(mha_q_nope)
+                mha_q_pe = (
+                    self.rotary_emb(positions, q_b_proj._local_view(q_pe))[0]
+                    if mqa_q.dtype != q_pe.dtype
+                    else q_b_proj._local_view(mqa_q)
+                )
+            else:
+                mha_q_pe = (
+                    self.rotary_emb(positions, q_pe)[0]
+                    if mqa_q.dtype != q_pe.dtype
+                    else mqa_q
+                )
+            mha_q = torch.cat((mha_q_nope, mha_q_pe), dim=-1)
             self.forward_impl(
                 mha_q,
                 kv_c,
@@ -638,6 +678,7 @@ class DeepseekV32Attention(MLAAttention):
                 getattr(attn_metadata, "dcp_prefill_gather", None)
                 if self.impl.dcp_world_size > 1
                 and not self.use_pcp
+                and not dcp_q_replicate
                 and shardq is None
                 and hasattr(self.impl, "forward_mqa_dcp_gathered")
                 else None
@@ -652,8 +693,9 @@ class DeepseekV32Attention(MLAAttention):
                 assert self.dcp_manager is not None
                 if isinstance(mqa_q_arg, tuple):
                     mqa_q_arg = torch.cat(mqa_q_arg, dim=-1)
-                assert self.dcp_manager.query_gather is not None
-                mqa_q_arg = self.dcp_manager.query_gather(mqa_q_arg)
+                if not dcp_q_replicate:
+                    assert self.dcp_manager.query_gather is not None
+                    mqa_q_arg = self.dcp_manager.query_gather(mqa_q_arg)
             if shardq is not None:
                 decode_q, mqa_q_arg = shard_q(mqa_q_arg, shardq)
                 decode_out = None
@@ -676,6 +718,7 @@ class DeepseekV32Attention(MLAAttention):
             if shardq is not None:
                 attn_out = unshard_out(attn_out, shardq, decode_out)
 
+            used_fused_v_up_proj = False
             if self.impl.dcp_world_size > 1 and dcp_gather is None:
                 assert lse is not None and self.dcp_manager is not None
                 seq_lens: torch.Tensor | None
@@ -702,7 +745,28 @@ class DeepseekV32Attention(MLAAttention):
                 # so only the decode rows carry an LSE and take part in the
                 # merge.
                 num_merge_rows = lse.shape[0]
-                if num_merge_rows == attn_out.shape[0]:
+                w_uv_dcp = getattr(self, "W_UV_dcp", None)
+                v_up_proj_combine = getattr(self.dcp_manager, "v_up_proj_combine", None)
+                if (
+                    not self.use_pcp
+                    and w_uv_dcp is not None
+                    and v_up_proj_combine is not None
+                    and num_merge_rows == attn_out.shape[0]
+                    and not hasattr(
+                        getattr(self, "kv_b_proj", None),
+                        "apply_mla_absorbed_kv_b_lora",
+                    )
+                ):
+                    v_up_proj_combine(
+                        attn_out,
+                        lse,
+                        w_uv_dcp,
+                        output[:num_actual],
+                        seq_lens=seq_lens,
+                        query_start_loc=query_start_loc,
+                    )
+                    used_fused_v_up_proj = True
+                elif num_merge_rows == attn_out.shape[0]:
                     attn_out = self.dcp_manager.combine(
                         attn_out,
                         lse,
@@ -719,18 +783,19 @@ class DeepseekV32Attention(MLAAttention):
                 if self.use_pcp:
                     attn_out = finalize_mla_pcp_decode(attn_out, self.num_heads)
 
-            # NOTE(woosuk): While the below does not need to be in the eager
-            # region, we put it here to avoid copying the attention output. Move
-            # this back to the captured region once forward_mqa supports `out`
-            # argument.
-            x = attn_out.view(
-                num_actual, self.num_local_heads, self.kv_lora_rank
-            ).transpose(0, 1)
-            out = (
-                output[:num_actual]
-                .view(num_actual, self.num_local_heads, self.v_head_dim)
-                .transpose(0, 1)
-            )
-            torch.bmm(x, self.W_UV, out=out)
+            if not used_fused_v_up_proj:
+                # NOTE(woosuk): While the below does not need to be in the eager
+                # region, we put it here to avoid copying the attention output.
+                # Move this back to the captured region once forward_mqa
+                # supports `out` argument.
+                x = attn_out.view(
+                    num_actual, self.num_local_heads, self.kv_lora_rank
+                ).transpose(0, 1)
+                out = (
+                    output[:num_actual]
+                    .view(num_actual, self.num_local_heads, self.v_head_dim)
+                    .transpose(0, 1)
+                )
+                torch.bmm(x, self.W_UV, out=out)
             if self.use_pcp and num_actual < output.shape[0]:
                 output[num_actual:].zero_()

@@ -531,6 +531,85 @@ def cp_lse_ag_out_rs(
     return out
 
 
+# Below this many tokens, reading every head's W_UV_dcp costs more than halving
+# the reduce-scatter saves (SM120 PCIe DCP8, L=512 -> V=256).
+_AG_RS_V_UP_PROJ_MIN_TOKENS = 16
+
+
+def cp_lse_ag_out_rs_v_up_proj(
+    cp_attn_out: torch.Tensor,
+    cp_attn_lse: torch.Tensor,
+    w_uv: torch.Tensor,
+    out: torch.Tensor,
+    cp_group: GroupCoordinator,
+    is_lse_base_on_e: bool = True,
+    seq_lens: torch.Tensor | None = None,
+    query_start_loc: torch.Tensor | None = None,
+    combine_fn: DCPCombine | None = None,
+) -> None:
+    """Combine partial MLA outputs with AG+RS and up-project them by W_UV.
+
+    The LSE merge is a per-head weighted sum and W_UV is linear per head, so
+    up-projecting first matches `cp_lse_ag_out_rs` followed by local W_UV
+    up-projection up to rounding while the reduce-scatter carries V instead of
+    L values per head. Below `_AG_RS_V_UP_PROJ_MIN_TOKENS` tokens it merges
+    first and projects only this rank's heads instead.
+
+    Args:
+        cp_attn_out: [B, H, L] partial latent outputs, H = total heads
+        cp_attn_lse: [B, H] floating-point log-sum-exp values
+        w_uv: [H, L, V] up-projection of all H heads, in DCP rank order
+        out: [B, H/N * V] combined output of this rank's heads
+        cp_group: GroupCoordinator for DCP communication
+        is_lse_base_on_e: If True, LSE is base e; if False, base 2
+        seq_lens: Local KV lengths. Empty shards contribute zero weight.
+        query_start_loc: Cumulative query-token offsets for each request.
+        combine_fn: Optional latent-space combine used below the token threshold.
+
+    """
+    B, H, _ = cp_attn_out.shape
+    V = w_uv.shape[-1]
+    H_per_rank = H // cp_group.world_size
+    if B < _AG_RS_V_UP_PROJ_MIN_TOKENS:
+        rank = cp_group.rank_in_group
+        if combine_fn is not None:
+            latent = combine_fn(
+                cp_attn_out,
+                cp_attn_lse,
+                seq_lens=seq_lens,  # type: ignore[arg-type]
+                query_start_loc=query_start_loc,  # type: ignore[arg-type]
+            )
+        else:
+            latent = cp_lse_ag_out_rs(
+                cp_attn_out,
+                cp_attn_lse,
+                cp_group=cp_group,
+                is_lse_base_on_e=is_lse_base_on_e,
+                seq_lens=seq_lens,
+                query_start_loc=query_start_loc,
+            )
+        assert isinstance(latent, torch.Tensor)
+        torch.bmm(
+            latent.transpose(0, 1),
+            w_uv[rank * H_per_rank : (rank + 1) * H_per_rank],
+            out=out.view(B, H_per_rank, V).transpose(0, 1),
+        )
+        return
+    v = cp_attn_out.new_empty((B, H, V))
+    # (H, B, L) x (H, L, V) -> (H, B, V) written transposed into (B, H, V)
+    torch.bmm(cp_attn_out.transpose(0, 1), w_uv, out=v.transpose(0, 1))
+    merged = cp_lse_ag_out_rs(
+        v,
+        cp_attn_lse,
+        cp_group=cp_group,
+        is_lse_base_on_e=is_lse_base_on_e,
+        seq_lens=seq_lens,
+        query_start_loc=query_start_loc,
+    )
+    assert isinstance(merged, torch.Tensor)
+    out.view(B, H_per_rank, V).copy_(merged)
+
+
 def cp_lse_ag_out_ar(
     cp_attn_out: torch.Tensor,
     cp_attn_lse: torch.Tensor,
@@ -1694,6 +1773,9 @@ class MLADCPManager:
     """Select and own layer-level collective implementations for MLA DCP."""
 
     _kv_gather: Callable[[torch.Tensor, torch.Tensor], object]
+    dcp_q_replicate: bool = False
+    v_head_dim: int | None = None
+    v_up_proj_combine: Callable[..., None] | None = None
 
     def __init__(
         self,
@@ -1707,6 +1789,8 @@ class MLADCPManager:
         padded_num_heads: int | None,
         is_lse_base_on_e: bool,
         use_pcp: bool,
+        dcp_q_replicate: bool = False,
+        v_head_dim: int | None = None,
     ) -> None:
         parallel_config = vllm_config.parallel_config
         self.group = get_dcp_group()
@@ -1723,11 +1807,14 @@ class MLADCPManager:
         self.output_dtype = output_dtype
         self.is_lse_base_on_e = is_lse_base_on_e
         self.use_pcp = use_pcp
+        self.dcp_q_replicate = dcp_q_replicate
+        self.v_head_dim = v_head_dim
         self.direct_a2a: DirectDCPA2AWorkspace | None = None
         # Set when the combine can merge W_UV-projected outputs instead.
         self.v_up_proj_combine: Callable[..., None] | None = None
 
         self.combine = self._init_combine(
+            vllm_config,
             num_heads,
             output_head_dim,
             output_dtype,
@@ -1742,6 +1829,18 @@ class MLADCPManager:
                 head_dim=output_head_dim,
                 is_base_e=is_lse_base_on_e,
             )
+            if (
+                self.v_up_proj_combine is not None
+                and self.v_head_dim is not None
+                and self.v_head_dim != output_head_dim
+            ):
+                _CORRECT_ATTN_CP_OUT_KERNEL.register_warmup(
+                    vllm_config,
+                    output_dtype=output_dtype,
+                    num_heads=num_heads,
+                    head_dim=self.v_head_dim,
+                    is_base_e=is_lse_base_on_e,
+                )
         if (
             vllm_config.kernel_config.enable_jit_warmup
             and self.use_a2a
@@ -1794,7 +1893,11 @@ class MLADCPManager:
         if self.group.world_size <= 1:
             return ()
         widths: list[tuple[int, torch.dtype]] = []
-        if self.query_gather is not None and self.direct_query_gather_max_tokens == 0:
+        if (
+            not self.dcp_q_replicate
+            and self.query_gather is not None
+            and self.direct_query_gather_max_tokens == 0
+        ):
             widths.append((self.num_heads * self.query_head_dim, self.query_dtype))
         if not self.use_a2a:
             widths.append((self.num_heads * self.group.world_size, torch.float32))
@@ -1805,10 +1908,20 @@ class MLADCPManager:
         """Row widths reduce-scattered over the DCP group (`ag_rs` head outputs)."""
         if self.group.world_size <= 1 or self.use_a2a or self.use_pcp:
             return ()
-        return ((self.num_heads * self.output_head_dim, self.output_dtype),)
+        widths: list[tuple[int, torch.dtype]] = [
+            (self.num_heads * self.output_head_dim, self.output_dtype)
+        ]
+        if (
+            self.v_up_proj_combine is not None
+            and self.v_head_dim is not None
+            and self.v_head_dim != self.output_head_dim
+        ):
+            widths.append((self.num_heads * self.v_head_dim, self.output_dtype))
+        return tuple(widths)
 
     def _init_combine(
         self,
+        vllm_config: VllmConfig,
         num_heads: int,
         head_dim: int,
         dtype: torch.dtype,
@@ -1835,13 +1948,6 @@ class MLADCPManager:
                 is_lse_base_on_e=is_lse_base_on_e,
             )
 
-        # PCP regroups the merged heads before the up-projection.
-        if self.use_a2a and not use_pcp:
-            self.v_up_proj_combine = functools.partial(
-                dcp_a2a_v_up_proj_lse_reduce,
-                cp_group=self.group,
-                is_lse_base_on_e=is_lse_base_on_e,
-            )
         combine_fn = (
             dcp_a2a_lse_reduce
             if self.use_a2a
@@ -1849,11 +1955,42 @@ class MLADCPManager:
             if use_pcp
             else cp_lse_ag_out_rs
         )
-        return functools.partial(
+        combine = functools.partial(
             combine_fn,
             cp_group=self.group,
             is_lse_base_on_e=is_lse_base_on_e,
         )
+
+        # PCP regroups the merged heads before the up-projection.
+        if self.use_a2a and not use_pcp:
+            self.v_up_proj_combine = functools.partial(
+                dcp_a2a_v_up_proj_lse_reduce,
+                cp_group=self.group,
+                is_lse_base_on_e=is_lse_base_on_e,
+            )
+        else:
+            kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+            is_pure_kv_producer = bool(
+                kv_transfer_config is not None
+                and kv_transfer_config.is_kv_producer
+                and not getattr(kv_transfer_config, "is_kv_consumer", False)
+            )
+            if (
+                not self.use_a2a
+                and not use_pcp
+                and self.direct_a2a is None
+                and not is_pure_kv_producer
+                and self.v_head_dim is not None
+                and 0 < self.v_head_dim < head_dim
+                and (self.v_head_dim & (self.v_head_dim - 1)) == 0
+            ):
+                self.v_up_proj_combine = functools.partial(
+                    cp_lse_ag_out_rs_v_up_proj,
+                    cp_group=self.group,
+                    is_lse_base_on_e=is_lse_base_on_e,
+                    combine_fn=combine,
+                )
+        return combine
 
     def _direct_workspace_combine(
         self,

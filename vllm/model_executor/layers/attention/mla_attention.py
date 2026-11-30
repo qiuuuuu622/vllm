@@ -819,6 +819,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 padded_num_heads=self.q_pad_num_heads,
                 is_lse_base_on_e=self.impl.lse_base_on_e,
                 use_pcp=self.use_pcp,
+                dcp_q_replicate=self.dcp_q_replicate,
+                v_head_dim=self.v_head_dim,
             )
             dcp_gather_ws = getattr(self.impl, "dcp_gather_workspace", ())
             if dcp_gather_ws:
