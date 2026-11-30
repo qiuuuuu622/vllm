@@ -408,6 +408,15 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
 
         minimax_m3_msa_warmup(worker)
 
+    # Where the PCIe DMA ring beats NCCL; the PCIe IPC envelopes below time
+    # against whichever of the two runs.
+    if current_platform.is_cuda():
+        from vllm.distributed.device_communicators.pcie_dma_ring import (
+            warmup_pcie_dma_ring,
+        )
+
+        warmup_pcie_dma_ring(worker)
+
     # Allocate the exact decode-sized workspaces, autotune cache misses, and
     # resolve every CUDA Graph bucket before capture begins.
     # Lazy import: flashinfer_pcie_ipc_all_reduce imports flashinfer.comm,

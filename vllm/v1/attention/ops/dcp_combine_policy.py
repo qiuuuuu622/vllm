@@ -4,14 +4,13 @@
 
 from __future__ import annotations
 
-from bisect import bisect_left
-from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Any, Generic, Literal, TypeVar
+from typing import Any, Literal
 
 import torch
 
 import vllm.envs as envs
+from vllm.distributed.device_communicators.pcie_ipc_envelope import StrategyCurve
 
 AgRsVUpProjStrategy = Literal[
     "b12x_latent", "ag_rs_v_first_int8", "ag_rs_v_first", "ag_rs_latent"
@@ -34,36 +33,6 @@ _DEFAULT_HBM_TO_COMM_BW_RATIO = 32
 # - b12x single-kernel latency beats multi-step FlashInfer PCIe IPC up to
 #   128 KiB/rank shard payload.
 _DEFAULT_B12X_LATENCY_SHARD_BYTES = 128 << 10
-
-_T = TypeVar("_T")
-
-
-@dataclass(frozen=True, slots=True)
-class StrategyCurve(Generic[_T]):
-    """Piecewise-constant token-bucket lookup curve (zero runtime overhead)."""
-
-    tokens: tuple[int, ...]
-    choices: tuple[_T, ...]
-
-    @classmethod
-    def from_items(cls, items: Iterable[tuple[int, _T]]) -> StrategyCurve[_T]:
-        ordered = sorted({int(k): v for k, v in items if int(k) > 0}.items())
-        return cls(tuple(k for k, _ in ordered), tuple(v for _, v in ordered))
-
-    def lookup(self, num_tokens: int) -> _T:
-        idx = bisect_left(self.tokens, num_tokens)
-        if idx == 0:
-            return self.choices[0]
-        if idx >= len(self.tokens):
-            return self.choices[-1]
-        return (
-            self.choices[idx - 1]
-            if (num_tokens - self.tokens[idx - 1]) <= (self.tokens[idx] - num_tokens)
-            else self.choices[idx]
-        )
-
-    def to_list(self) -> list[list[Any]]:
-        return [[t, c] for t, c in zip(self.tokens, self.choices)]
 
 
 def default_v_first_preferred(
@@ -162,23 +131,6 @@ def default_a2a_v_up_proj_strategy(
         )
         else "latent_first"
     )
-
-
-def _parse_curve(raw: Any, validator: Any) -> StrategyCurve[Any] | None:
-    if not isinstance(raw, list) or not raw:
-        return None
-    items: list[tuple[int, Any]] = []
-    for entry in raw:
-        if (
-            not isinstance(entry, (list, tuple))
-            or len(entry) != 2
-            or not isinstance(entry[0], int)
-            or isinstance(entry[0], bool)
-            or not validator(entry[1])
-        ):
-            return None
-        items.append((entry[0], entry[1]))
-    return StrategyCurve.from_items(items)
 
 
 @dataclass
@@ -293,18 +245,20 @@ class DCPCombinePolicy:
         )
 
     def apply_calibrated(self, payload: dict[str, Any]) -> bool:
-        ag_rs = _parse_curve(
+        ag_rs = StrategyCurve.from_list(
             payload.get("ag_rs_v_up_proj"), lambda v: v in _VALID_AG_RS
         )
-        ag_rs_nb = _parse_curve(
+        ag_rs_nb = StrategyCurve.from_list(
             payload.get("ag_rs_v_up_proj_no_b12x"),
             lambda v: v in _VALID_AG_RS_NO_B12X,
         )
-        a2a = _parse_curve(payload.get("a2a_v_up_proj"), lambda v: v in _VALID_A2A)
-        b12x_c = _parse_curve(
+        a2a = StrategyCurve.from_list(
+            payload.get("a2a_v_up_proj"), lambda v: v in _VALID_A2A
+        )
+        b12x_c = StrategyCurve.from_list(
             payload.get("b12x_combine"), lambda v: isinstance(v, bool)
         )
-        b12x_q = _parse_curve(
+        b12x_q = StrategyCurve.from_list(
             payload.get("b12x_query_gather"), lambda v: isinstance(v, bool)
         )
         if all(c is None for c in (ag_rs, a2a, b12x_c, b12x_q)):

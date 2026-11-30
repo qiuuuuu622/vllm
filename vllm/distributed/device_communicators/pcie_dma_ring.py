@@ -2,14 +2,25 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """PCIe copy-engine ring: reduce-scatter / all-gather and block-INT8 all-reduce."""
 
-from collections.abc import Sequence
-from typing import Any
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
+from vllm.distributed.device_communicators.pcie_ipc_envelope import (
+    StrategyCurve,
+    TimerFn,
+    build_env_signature,
+    calibrate_strategy_curve,
+    time_cuda_op,
+)
 from vllm.logger import init_logger
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu_worker import Worker
 
 logger = init_logger(__name__)
 
@@ -17,6 +28,12 @@ logger = init_logger(__name__)
 # reduce kernels, and at equal priority a compute grid that fills the register
 # file (SM120 sparse MLA prefill) holds them until it drains.
 _RING_STREAM_PRIORITY = -1
+# Startup calibration probes gathered sizes up to here: the ring's lead over
+# NCCL only grows with the bytes.
+_CALIBRATION_MAX_BYTES = 64 << 20
+# Successive probes are about this much larger.
+_CALIBRATION_STEP = 1.25
+SHARDED_OPS = ("all_gather", "reduce_scatter")
 
 
 def _normalize_rs_codec(rs_codec: str) -> str:
@@ -52,6 +69,8 @@ class PcieDmaRing:
         rs_codec: str = "",
     ):
         self.disabled = True
+        # Op -> where it beats NCCL, by gathered bytes (`calibrate`).
+        self.curves: dict[str, StrategyCurve[str]] = {}
         self.world_size = dist.get_world_size(group)
         self.all_reduce_min_bytes = all_reduce_min_bytes
         self.sharded_min_bytes = sharded_min_bytes
@@ -178,17 +197,109 @@ class PcieDmaRing:
             out.record_stream(current)
         return out
 
-    def should_use_sharded(self, inp: torch.Tensor, full_numel: int) -> bool:
-        """Whether a dim-0 reduce-scatter or all-gather of `full_numel`
-        gathered values runs on the ring."""
-        return (
+    def should_use_sharded(self, inp: torch.Tensor, full_numel: int, op: str) -> bool:
+        """Whether dim-0 `op` (all_gather or reduce_scatter) of `full_numel`
+        gathered values runs on the ring: from `sharded_min_bytes` on, where
+        startup calibration measured it faster than NCCL."""
+        if not (
             not self.disabled
             and inp.dtype == torch.bfloat16
             and inp.device == self.device
             and inp.is_contiguous()
             and 0 < self.sharded_min_bytes <= full_numel * 2 <= self.max_numel * 2
             and full_numel % (self.world_size * 8) == 0
-        )
+        ):
+            return False
+        curve = self.curves.get(op)
+        return curve is None or curve.lookup(full_numel * 2) == "dma_ring"
+
+    def dispatch_signature(self) -> str:
+        """What decides the sizes the ring takes, for the caches of collectives
+        that time against it."""
+        curves = {op: curve.to_list() for op, curve in sorted(self.curves.items())}
+        return f"dma_ring:{self.sharded_min_bytes}:{self.rs_codec}:{curves}"
+
+    def calibration_points(self, row_numel: int, max_rows: int) -> list[int]:
+        """Gathered bytes of the dim-0 collectives to time: batches of
+        `row_numel`-wide rows, about `_CALIBRATION_STEP` apart, from
+        `sharded_min_bytes` up to `max_rows` rows."""
+        row_bytes = 2 * row_numel
+        top = min(max_rows * row_bytes, _CALIBRATION_MAX_BYTES, self.max_numel * 2)
+        align = self.world_size * 8
+        points: list[int] = []
+        rows = -(-self.sharded_min_bytes // row_bytes)
+        while (rows := -(-rows // align) * align) * row_bytes <= top:
+            points.append(rows * row_bytes)
+            rows = max(rows + align, int(rows * _CALIBRATION_STEP))
+        return points
+
+    def calibrate(
+        self,
+        pynccl_comm: Any,
+        tune_group: ProcessGroup,
+        rank: int,
+        cache_file: Path,
+        row_numel: int,
+        max_rows: int,
+        timer: TimerFn = time_cuda_op,
+    ) -> None:
+        """Time the ring against NCCL for dim-0 all-gathers and reduce-scatters
+        of `row_numel`-wide BF16 rows, and dispatch each size to the faster.
+        Collective over `tune_group`, where this is `rank`: rank 0's cache and
+        winners rule."""
+        if self.disabled or self.sharded_min_bytes <= 0:
+            return
+        points = self.calibration_points(row_numel, max_rows)
+        if not points:
+            return
+        ws = self.world_size
+        buffers = {
+            name: torch.zeros(
+                max(points) // 2, dtype=torch.bfloat16, device=self.device
+            )
+            for name in ("in", "out")
+        }
+
+        def factory(op: str, backend: str) -> Callable[[int], Callable[[], Any]]:
+            def make(full_bytes: int) -> Callable[[], Any]:
+                full = full_bytes // 2
+                if op == "all_gather":
+                    inp, out = buffers["in"][: full // ws], buffers["out"][:full]
+                    ring, nccl = self.all_gather, pynccl_comm.all_gather
+                else:
+                    inp, out = buffers["in"][:full], buffers["out"][: full // ws]
+                    ring, nccl = self.reduce_scatter, pynccl_comm.reduce_scatter
+                if backend == "dma_ring":
+                    return lambda: ring(inp, out=out)
+                return lambda: nccl(out, inp)
+
+            return make
+
+        key_fields = {
+            **build_env_signature(self.device, ws, tune_group),
+            "rs_codec": self.rs_codec,
+            "max_bytes": self.max_numel * 2,
+        }
+        curves: dict[str, StrategyCurve[str]] = {}
+        try:
+            for op in SHARDED_OPS:
+                curve = calibrate_strategy_curve(
+                    op_kind=f"dma_ring_{op}",
+                    points=points,
+                    candidates={b: factory(op, b) for b in ("dma_ring", "nccl")},
+                    key_fields=key_fields,
+                    rank=rank,
+                    world_size=ws,
+                    device=self.device,
+                    tune_group=tune_group,
+                    cache_file=cache_file,
+                    timer=timer,
+                )
+                if curve is not None:
+                    curves[op] = curve
+        finally:
+            buffers.clear()
+        self.curves = curves
 
     def reduce_scatter(
         self, inp: torch.Tensor, out: torch.Tensor | None = None
@@ -227,3 +338,38 @@ class PcieDmaRing:
             self.session.close()
             self.runtime = None
         self.disabled = True
+
+
+def warmup_pcie_dma_ring(worker: "Worker") -> None:
+    """Calibrate the TP group's DMA ring against NCCL at the model's hidden
+    width, before CUDA graph capture and before the PCIe IPC envelopes, which
+    time against it."""
+    from vllm.distributed.parallel_state import get_tp_group
+    from vllm.model_executor.warmup.flashinfer_autotune_cache import (
+        flashinfer_autotune_root,
+    )
+
+    tp_group = get_tp_group()
+    communicator = tp_group.device_communicator
+    ring = getattr(communicator, "pcie_dma_ring", None)
+    pynccl_comm = getattr(communicator, "pynccl_comm", None)
+    if (
+        ring is None
+        or ring.disabled
+        or not getattr(communicator, "_owns_pcie_dma_ring", False)
+        or pynccl_comm is None
+        or pynccl_comm.disabled
+    ):
+        return
+    tune_dir = flashinfer_autotune_root() / "pcie_ipc"
+    tune_dir.mkdir(parents=True, exist_ok=True)
+    ranks = "-".join(str(rank) for rank in tp_group.ranks)
+    config = worker.vllm_config
+    ring.calibrate(
+        pynccl_comm,
+        tp_group.cpu_group,
+        tp_group.rank_in_group,
+        tune_dir / f"pcie_dma_ring_tp_{ranks}.json",
+        row_numel=config.model_config.get_hidden_size(),
+        max_rows=config.scheduler_config.max_num_batched_tokens,
+    )

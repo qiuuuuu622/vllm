@@ -27,7 +27,8 @@ import vllm.v1.attention.ops.dcp_v_first_int8_rs_kernels as kernels_mod
 import vllm.v1.attention.ops.dcp_v_first_int8_rs_lse as lse_mod
 import vllm.v1.attention.ops.dcp_v_first_int8_rs_reduce as reduce_mod
 import vllm.v1.attention.ops.dcp_v_first_int8_rs_topology as topo_mod
-from vllm.v1.attention.ops.dcp_combine_policy import DCPCombinePolicy, StrategyCurve
+from vllm.distributed.device_communicators.pcie_ipc_envelope import StrategyCurve
+from vllm.v1.attention.ops.dcp_combine_policy import DCPCombinePolicy
 
 
 def _ref_lse_factor_tile(

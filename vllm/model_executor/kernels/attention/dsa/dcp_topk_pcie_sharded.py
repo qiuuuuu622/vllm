@@ -19,6 +19,7 @@ from vllm.distributed.device_communicators.pcie_dma_pairwise import (
     close_cuda_ipc_slab,
     open_cuda_ipc_slab,
 )
+from vllm.distributed.device_communicators.pcie_ipc_envelope import StrategyCurve
 from vllm.distributed.parallel_state import in_the_same_node_as
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.attention.dsa.dcp_topk_pcie_barrier import (
@@ -30,7 +31,6 @@ from vllm.model_executor.kernels.attention.dsa.dcp_topk_pcie_kernels import (
 )
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
-from vllm.v1.attention.ops.dcp_combine_policy import StrategyCurve
 
 logger = init_logger(__name__)
 

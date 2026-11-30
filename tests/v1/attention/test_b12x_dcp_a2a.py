@@ -10,12 +10,12 @@ import torch
 
 import vllm.v1.attention.ops.b12x_dcp_a2a as b12x_mod
 import vllm.v1.attention.ops.dcp as dcp_mod
+from vllm.distributed.device_communicators.pcie_ipc_envelope import StrategyCurve
 from vllm.v1.attention.ops.b12x_dcp_a2a import (
     MAX_B12X_PCIE_DCP_A2A_TOKENS,
     clear_b12x_pcie_dcp_a2a_cache,
     get_b12x_pcie_dcp_a2a,
 )
-from vllm.v1.attention.ops.dcp_combine_policy import StrategyCurve
 from vllm.v1.attention.ops.dcp_comm_calibration import calibrate_dcp_combine_policy
 
 
