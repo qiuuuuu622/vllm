@@ -3312,9 +3312,19 @@ class MooncakeStoreWorker:
         if hit_length >= num_tokens:
             if usable_length <= 0:
                 return MooncakeLookupResult(0), ()
+            max_length = usable_length
+            if self.coord.enable_partial_hash_hits and self.coord.mamba_group_ids:
+                # Mamba must resume from an earlier state, while attention may
+                # still load the page stored under the prompt-end hash.
+                end_hash = bytes(block_hashes[num_tokens // self.hash_block_size - 1])
+                cached_block_pool = ExternalCachedBlockPool(
+                    self.hash_block_size,
+                    exists_set - {(g, end_hash) for g in self.coord.mamba_group_ids},
+                )
+                max_length = token_len
             load_masks, hit_length, junction = self.coord.find_cache_hit_and_junction(
                 block_hashes,
-                usable_length,
+                max_length,
                 cached_block_pool,
             )
         junction = min(junction, usable_length)
