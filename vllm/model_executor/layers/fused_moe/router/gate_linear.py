@@ -65,7 +65,10 @@ class GateLinear(ReplicatedLinear):
     # On SM12x cuBLAS runs SM80 WMMA kernels and tier 1 stays ahead longer.
     SM12X_LL_BF16_MAX_TOKENS = 32
     # (K, N) router shapes measured ahead of cuBLAS for more rows on SM12x.
-    SM12X_LL_BF16_MAX_TOKENS_BY_SHAPE = {(4096, 288): 96}  # GLM-5.3-Flash
+    SM12X_LL_BF16_MAX_TOKENS_BY_SHAPE = {
+        (4096, 288): 96,  # GLM-5.3-Flash
+        (6144, 256): 64,  # GLM-5.2
+    }
 
     def __init__(
         self,

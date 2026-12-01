@@ -595,6 +595,21 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
             and (chunk <= 0 or chunk > _PACKED_DECODE_ROWS)
         ):
             chunk = _PACKED_DECODE_ROWS
+        if chunk > 0 and num_actual_toks > chunk and topk % 64 == 0:
+            prefers_sg = getattr(wrapper, "prefers_sg", None)
+            if callable(prefers_sg) and (
+                prefers_sg(chunk, num_heads, topk, effective_topk=effective_topk)
+                or (
+                    effective_topk is not None
+                    and prefers_sg(
+                        num_actual_toks,
+                        num_heads,
+                        topk,
+                        effective_topk=effective_topk,
+                    )
+                )
+            ):
+                chunk = max(num_actual_toks, 1)
         if chunk <= 0 or num_actual_toks <= chunk:
             chunk = max(num_actual_toks, 1)
         for start in range(0, num_actual_toks, chunk):

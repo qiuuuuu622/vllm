@@ -351,7 +351,16 @@ def test_run_packed_kernel_dispatch_and_optional_scratch(
         ("nvfp4_ds_mla", 288, 8, 88, 2048, 0, True, [88], "sg", 256),
         ("nvfp4_ds_mla", 288, 8, 128, 2048, 0, True, [128], "sg", 256),
         ("mxfp6_ds_mla", 400, 8, 88, 2048, 0, True, [88], "sg", 256),
-        # Explicit DECODE_CHUNK=64 chunks large calls into <=64 auto slices.
+        # Sharded DCP with DECODE_CHUNK=64 must NOT chop sg calls into multiple
+        # launches; T=88/128/192 run as ONE single sg launch.
+        ("nvfp4_ds_mla", 288, 8, 88, 2048, 64, True, [88], "sg", 256),
+        ("nvfp4_ds_mla", 288, 8, 128, 2048, 64, True, [128], "sg", 256),
+        ("nvfp4_ds_mla", 288, 8, 192, 2048, 64, True, [192], "sg", 256),
+        ("nvfp4_ds_mla", 288, 8, 192, 2176, 64, True, [192], "sg", 272),
+        ("mxfp6_ds_mla", 400, 8, 192, 2048, 64, True, [192], "sg", 256),
+        # DCP=4 (effective_topk=512): chunk=64 uses decode, full T=192 prefers sg.
+        ("nvfp4_ds_mla", 288, 4, 192, 2048, 64, True, [192], "sg", 512),
+        # Explicit DECODE_CHUNK=64 chunks unsharded decode calls into <=64 auto slices.
         ("nvfp4_ds_mla", 288, 1, 48, 2048, 64, False, [48], "auto", None),
         ("nvfp4_ds_mla", 288, 1, 88, 2048, 64, False, [64, 24], "auto", None),
         ("nvfp4_ds_mla", 288, 1, 128, 2048, 64, False, [64, 64], "auto", None),
@@ -392,6 +401,24 @@ def test_run_packed_kernel_dcp_auto_routing_and_effective_topk(
     calls: list[dict] = []
 
     class _FakeWrapper:
+        def prefers_sg(
+            self,
+            num_tokens: int,
+            num_heads: int,
+            k: int,
+            effective_topk: int | None = None,
+        ) -> bool:
+            # Mirrors RTX 6000D (sm_count=156) routing in FlashInfer.
+            if k % 64 != 0:
+                return False
+            if num_tokens * ((num_heads + 15) // 16) >= 2 * 156:
+                return True
+            return (
+                effective_topk is not None
+                and effective_topk <= 320
+                and num_tokens >= 12
+            )
+
         def run(self, q, kv_pages, indices, output, scale, **kwargs):
             calls.append(
                 {
@@ -514,6 +541,84 @@ def test_run_packed_kernel_dcp_sg_return_lse_zero_row():
     assert torch.all(lse[0] == float("-inf"))
     assert torch.all(out[1:] == 1.0)
     assert torch.all(lse[1:] == 2.5)
+
+
+def test_run_packed_kernel_chunk_already_prefers_sg_and_legacy_wrapper():
+    tokens, heads, topk = 192, 128, 2048
+    impl = object.__new__(FlashInferMLASparseSM120Impl)
+    impl.kv_cache_dtype = "nvfp4_ds_mla"
+    impl.kv_lora_rank = 512
+    impl.qk_rope_head_dim = 0
+    impl.num_heads = heads
+    impl.dcp_world_size = 1
+    impl._packed_decode_heads = (heads,)
+    impl.scale = 512**-0.5
+    impl.need_to_return_lse_for_decode = False
+    impl.packed_decode_scratch = ()
+
+    q = torch.zeros((tokens, heads, 512), dtype=torch.bfloat16)
+    kv_cache = torch.zeros((2, 64, 288), dtype=torch.uint8)
+    indices = torch.zeros((tokens * 2, topk), dtype=torch.int32)[::2]
+
+    calls: list[dict] = []
+
+    class _ChunkSgWrapper:
+        def prefers_sg(self, num_tokens, num_heads, k, effective_topk=None):
+            return k % 64 == 0 and num_tokens * ((num_heads + 15) // 16) >= 312
+
+        def run(self, q, kv_pages, indices, output, scale, **kwargs):
+            calls.append({"rows": q.shape[0], "variant": kwargs["kernel_variant"]})
+
+    with (
+        mock.patch(
+            "vllm.v1.attention.backends.mla.flashinfer_mla_sparse_sm120._packed_kv_wrapper",
+            return_value=_ChunkSgWrapper(),
+        ),
+        mock.patch(
+            "vllm.v1.attention.backends.mla.flashinfer_mla_sparse_sm120._packed_kv_global_scale",
+            return_value=torch.ones(1, dtype=torch.float32),
+        ),
+        mock.patch(
+            "vllm.v1.attention.backends.mla.flashinfer_mla_sparse_sm120.envs."
+            "VLLM_SPARSE_MLA_SM120_DECODE_CHUNK",
+            64,
+        ),
+    ):
+        impl._run_packed_kernel(
+            q, kv_cache, indices, valid_counts=None, return_lse=False
+        )
+    assert calls == [{"rows": 192, "variant": "sg"}]
+
+    # Legacy wrapper without prefers_sg does not fail and keeps chunking.
+    calls.clear()
+
+    class _LegacyWrapper:
+        def run(self, q, kv_pages, indices, output, scale, **kwargs):
+            calls.append({"rows": q.shape[0], "variant": kwargs["kernel_variant"]})
+
+    with (
+        mock.patch(
+            "vllm.v1.attention.backends.mla.flashinfer_mla_sparse_sm120._packed_kv_wrapper",
+            return_value=_LegacyWrapper(),
+        ),
+        mock.patch(
+            "vllm.v1.attention.backends.mla.flashinfer_mla_sparse_sm120._packed_kv_global_scale",
+            return_value=torch.ones(1, dtype=torch.float32),
+        ),
+        mock.patch(
+            "vllm.v1.attention.backends.mla.flashinfer_mla_sparse_sm120.envs."
+            "VLLM_SPARSE_MLA_SM120_DECODE_CHUNK",
+            64,
+        ),
+    ):
+        impl._run_packed_kernel(
+            q, kv_cache, indices, valid_counts=None, return_lse=False
+        )
+    assert calls == [
+        {"rows": 64, "variant": "auto"},
+        {"rows": 64, "variant": "auto"},
+        {"rows": 64, "variant": "auto"},
+    ]
 
 
 def test_mooncake_schema_fingerprint_distinguishes_packed_mla_and_indexer_formats():
