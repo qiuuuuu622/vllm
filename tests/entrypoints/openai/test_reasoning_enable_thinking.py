@@ -10,8 +10,10 @@ is injected automatically.
 
 import pytest
 from openai.types.shared import Reasoning
+from pydantic import ValidationError
 
 from vllm.entrypoints.openai.chat_completion.protocol import (
+    BatchChatCompletionRequest,
     ChatCompletionRequest,
 )
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
@@ -143,3 +145,58 @@ class TestResponsesReasoningEffort:
         )
         params = request.build_chat_params(None, "auto", {"medium": "low"})
         assert params.chat_template_kwargs["reasoning_effort"] == "low"
+
+
+class TestChatCompletionThinkingConfig:
+    """Chat Completions: top-level `thinking` -> `enable_thinking`/`clear_thinking`."""
+
+    @pytest.mark.parametrize(
+        ("thinking_type", "expected"),
+        [("enabled", True), ("disabled", False)],
+    )
+    def test_thinking_type_maps_to_enable_thinking(self, thinking_type, expected):
+        request = _build_chat_request(thinking={"type": thinking_type})
+        params = request.build_chat_params(None, "auto")
+        assert params.chat_template_kwargs["enable_thinking"] is expected
+        assert "clear_thinking" not in params.chat_template_kwargs
+
+    def test_thinking_clear_thinking_propagated(self):
+        request = _build_chat_request(
+            thinking={"type": "enabled", "clear_thinking": True}
+        )
+        params = request.build_chat_params(None, "auto")
+        assert params.chat_template_kwargs["enable_thinking"] is True
+        assert params.chat_template_kwargs["clear_thinking"] is True
+
+    def test_explicit_chat_template_kwargs_take_precedence(self):
+        request = _build_chat_request(
+            thinking={"type": "enabled", "clear_thinking": True},
+            chat_template_kwargs={"enable_thinking": False, "clear_thinking": False},
+        )
+        params = request.build_chat_params(None, "auto")
+        assert params.chat_template_kwargs["enable_thinking"] is False
+        assert params.chat_template_kwargs["clear_thinking"] is False
+
+    def test_thinking_overrides_reasoning_effort_enable_thinking(self):
+        request = _build_chat_request(
+            reasoning_effort="high",
+            thinking={"type": "disabled"},
+        )
+        params = request.build_chat_params(None, "auto")
+        assert params.chat_template_kwargs["enable_thinking"] is False
+        assert params.chat_template_kwargs["reasoning_effort"] == "high"
+
+    def test_invalid_thinking_type_rejected(self):
+        with pytest.raises(ValidationError):
+            _build_chat_request(thinking={"type": "auto"})
+
+    def test_batch_chat_completion_forwards_thinking(self):
+        batch = BatchChatCompletionRequest(
+            model="test-model",
+            messages=[[{"role": "user", "content": "Hello"}]],
+            thinking={"type": "disabled", "clear_thinking": True},
+        )
+        single = batch.to_chat_completion_request(batch.messages[0])
+        params = single.build_chat_params(None, "auto")
+        assert params.chat_template_kwargs["enable_thinking"] is False
+        assert params.chat_template_kwargs["clear_thinking"] is True
