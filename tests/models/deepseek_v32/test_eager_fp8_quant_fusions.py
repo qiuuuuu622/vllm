@@ -507,6 +507,15 @@ def test_attention_shared_q_c_and_dcp_o_proj_fp8(monkeypatch):
     # and the shared QuantizedActivation plumbing with CUDA-capability mocked.
     assert attn._use_fused_dcp_o_proj_fp8(4, torch.bfloat16)
     assert not attn._use_fused_dcp_o_proj_fp8(32, torch.bfloat16)
+    # MXFP8 W_UV_dcp_mxfp8 must also enable Site (c) when W_UV_dcp is None.
+    orig_w_uv_dcp = attn.W_UV_dcp
+    attn.W_UV_dcp = None
+    attn.W_UV_dcp_mxfp8 = None
+    assert not attn._use_fused_dcp_o_proj_fp8(4, torch.bfloat16)
+    attn.W_UV_dcp_mxfp8 = object()  # type: ignore[assignment]
+    assert attn._use_fused_dcp_o_proj_fp8(4, torch.bfloat16)
+    attn.W_UV_dcp_mxfp8 = None
+    attn.W_UV_dcp = orig_w_uv_dcp
 
     x = torch.randn(4, 16, dtype=torch.bfloat16)
     qa = _make_qa(x)

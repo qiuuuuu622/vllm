@@ -78,9 +78,7 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.math_utils import next_power_of_2
 from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadata
-from vllm.v1.attention.ops.dcp_v_first_int8_rs_fp8_reduce import (
-    MAX_FP8_REDUCE_ROW_DIM,
-)
+from vllm.v1.attention.ops.dcp_v_first_int8_rs import MAX_FP8_REDUCE_ROW_DIM
 from vllm.v1.attention.ops.pcp import (
     finalize_mla_pcp_decode,
     maybe_gather_mla_latent_cache_inputs,
@@ -626,7 +624,10 @@ class DeepseekV32Attention(MLAAttention):
             self.impl.dcp_world_size <= 1
             or self.use_pcp
             or dtype not in (torch.bfloat16, torch.float16)
-            or getattr(self, "W_UV_dcp", None) is None
+            or (
+                getattr(self, "W_UV_dcp_mxfp8", None) is None
+                and getattr(self, "W_UV_dcp", None) is None
+            )
             or hasattr(getattr(self, "kv_b_proj", None), "apply_mla_absorbed_kv_b_lora")
             or not getattr(self.o_proj, "input_is_parallel", True)
             or not current_platform.has_device_capability(90)
@@ -641,12 +642,10 @@ class DeepseekV32Attention(MLAAttention):
             or num_tokens > int8_ws.max_tokens
         ):
             return False
-        padded_dim = next_power_of_2(self.num_local_heads) * self.v_head_dim
-        if padded_dim > MAX_FP8_REDUCE_ROW_DIM:
+        row_dim = self.num_local_heads * self.v_head_dim
+        if row_dim > MAX_FP8_REDUCE_ROW_DIM:
             return False
-        return can_pdl_fp8_token_quant(
-            self.o_proj, self.num_local_heads * self.v_head_dim
-        )
+        return can_pdl_fp8_token_quant(self.o_proj, row_dim)
 
     def forward(  # type: ignore[override]
         self,

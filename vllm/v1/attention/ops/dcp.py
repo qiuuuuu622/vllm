@@ -57,7 +57,6 @@ from vllm.v1.attention.ops.dcp_v_first_int8_rs import (
     dcp_v_first_int8_rs_enabled,
     get_pcie_v_first_int8_rs_workspace,
     lookup_pcie_v_first_int8_rs_workspace,
-    register_v_first_int8_rs_warmup,
 )
 from vllm.v1.worker.ubatching import (
     dbo_comm_handoff,
@@ -2196,17 +2195,6 @@ class MLADCPManager:
                     num_heads=num_heads,
                     head_dim=self.v_head_dim,
                     is_base_e=is_lse_base_on_e,
-                )
-            if self.v_first_int8_rs is not None and self.v_head_dim is not None:
-                register_v_first_int8_rs_warmup(
-                    vllm_config,
-                    output_dtype=output_dtype,
-                    heads_per_rank=num_heads,
-                    head_dim=self.v_head_dim,
-                    is_base_e=is_lse_base_on_e,
-                    my_rank=self.group.rank_in_group,
-                    world_size=self.group.world_size,
-                    ordered_4plus4=self.v_first_int8_rs.ordered_4plus4,
                 )
         if (
             vllm_config.kernel_config.enable_jit_warmup
