@@ -5,6 +5,7 @@ or 288 B NVFP4 (`nvfp4_ds_mla`) compressed rows."""
 
 import itertools
 import math
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -13,6 +14,7 @@ import torch
 from vllm.platforms import current_platform
 from vllm.utils import flashinfer as fi_utils
 from vllm.utils.math_utils import cdiv
+from vllm.v1.attention.backends.mla.sparse_utils import block_stride_rows
 
 WINDOW, SWA_BLOCK, CA_BLOCK, TOPK, HEADS = 128, 32, 64, 512, 8
 ROW_BYTES = {"fp8_ds_mla": 528, "nvfp4_ds_mla": 288}
@@ -21,34 +23,120 @@ ROW_BYTES = {"fp8_ds_mla": 528, "nvfp4_ds_mla": 288}
 LEAD = 1056
 BLOCK_STRIDE = 18 * math.lcm(528, 288)
 
+# The index kernels also run on CPU tensors under the Triton interpreter.
+requires_triton = pytest.mark.skipif(
+    not (current_platform.is_cuda() or os.environ.get("TRITON_INTERPRET") == "1"),
+    reason="requires CUDA or TRITON_INTERPRET=1",
+)
 
+
+@requires_triton
+@pytest.mark.parametrize("noncausal", [False, True])
 @pytest.mark.parametrize("row_bytes", [528, 288])
-def test_inline_rows_address_packed_pages(row_bytes):
-    """Rows of the whole cache name the record of (block, slot) when blocks
-    also hold other layers' pages; padding slots stay -1."""
-    from vllm.models.deepseek_v41.nvidia.flashinfer_sparse import (
-        DeepseekV4FlashInferSM120Attention as attn,
+def test_swa_rows_address_packed_pages(noncausal, row_bytes):
+    """SWA indices built as rows of the whole cache are bitwise the slots'
+    `block * rows_per_block + offset`, name the record of (block, slot) when
+    blocks also hold other layers' pages, and keep -1 padding."""
+    from vllm.v1.attention.backends.mla.compressor_utils import (
+        get_dspark_swa_index_width,
+    )
+    from vllm.v1.attention.backends.mla.sparse_swa import (
+        _COMPUTE_DSPARK_NONCAUSAL_SWA_INDICES_KERNEL,
+        _COMPUTE_SWA_INDICES_AND_LENS_KERNEL,
     )
 
-    storage = torch.arange(4 * BLOCK_STRIDE).view(4, BLOCK_STRIDE)
+    device = torch.device("cuda" if current_platform.is_cuda() else "cpu")
+    num_blocks = 32
+    storage = torch.arange(num_blocks * BLOCK_STRIDE).view(num_blocks, BLOCK_STRIDE)
     page = storage[:, LEAD : LEAD + SWA_BLOCK * row_bytes]
-    cache = page.view(4, SWA_BLOCK, 1, row_bytes)
-    slots = torch.tensor([[3 * SWA_BLOCK + 5, SWA_BLOCK, 2 * SWA_BLOCK - 1, -1]])
-    metadata = SimpleNamespace(
-        decode_swa_indices=slots, record_rows={}, block_size=SWA_BLOCK
-    )
-    layer = SimpleNamespace(kv_mxfp8=True, _row_span=attn._row_span)
-    rows = attn._swa_record_rows(layer, metadata, "decode", cache)
+    cache = page.view(num_blocks, SWA_BLOCK, 1, row_bytes)
+    span = block_stride_rows(cache)
+    assert span > SWA_BLOCK
 
-    valid = slots >= 0
+    seq_lens, query_lens = [1, 40, 135, 300], [1, 1, 6, 6]
+    gen = torch.Generator().manual_seed(row_bytes + noncausal)
+    free = torch.randperm(num_blocks, generator=gen).tolist()
+    table = _block_table(free, seq_lens, SWA_BLOCK)
+    query_start = torch.tensor([0, *itertools.accumulate(query_lens)]).int()
+    # A trailing padded token, as in a padded graph batch.
+    num_tokens = int(query_start[-1]) + 1
+    req = torch.repeat_interleave(torch.arange(4), torch.tensor(query_lens))
+    req = torch.cat((req, req[:1])).int()
+    valid = torch.arange(num_tokens) < num_tokens - 1
+    width = get_dspark_swa_index_width(WINDOW, 6) if noncausal else WINDOW
+    inputs = [
+        t.to(device)
+        for t in (query_start, torch.tensor(seq_lens).int(), req, valid, table)
+    ]
+
+    def indices(block_stride: int) -> tuple[torch.Tensor, torch.Tensor]:
+        out = torch.full((num_tokens, 1, width), 7, dtype=torch.int32, device=device)
+        lens = torch.zeros(num_tokens, dtype=torch.int32, device=device)
+        launch = dict(num_tokens=num_tokens, token_offset=0)
+        if noncausal:
+            _COMPUTE_DSPARK_NONCAUSAL_SWA_INDICES_KERNEL(
+                out, lens, WINDOW, width, *inputs, SWA_BLOCK, block_stride, **launch
+            )
+        else:
+            # Bounded replay drops the window below position 200 of request 3.
+            replay = torch.tensor([0, 0, 0, 200], dtype=torch.int32, device=device)
+            _COMPUTE_SWA_INDICES_AND_LENS_KERNEL(
+                *(out, lens, WINDOW, width, lens, lens, *inputs),
+                *(SWA_BLOCK, block_stride, replay),
+                **launch,
+            )
+        return out.cpu(), lens.cpu()
+
+    slots, slot_lens = indices(SWA_BLOCK)
+    rows, row_lens = indices(span)
+    assert torch.equal(row_lens, slot_lens)
+    assert torch.equal(
+        rows,
+        torch.where(slots >= 0, slots // SWA_BLOCK * span + slots % SWA_BLOCK, slots),
+    )
+    hit = slots >= 0
+    assert (~hit).any() and (rows[~hit] == -1).all()
     records = cache.as_strided((int(rows.max()) + 1, row_bytes), (row_bytes, 1))
-    pages = cache[slots[valid] // SWA_BLOCK, slots[valid] % SWA_BLOCK, 0]
-    assert torch.equal(records[rows[valid]], pages)
-    assert torch.equal(rows[~valid], slots[~valid])
-    padded = torch.empty(4, SWA_BLOCK * row_bytes + 16, dtype=torch.uint8)
-    unaligned = padded[:, : SWA_BLOCK * row_bytes].view(4, SWA_BLOCK, row_bytes)
+    pages = cache[slots[hit] // SWA_BLOCK, slots[hit] % SWA_BLOCK, 0]
+    assert torch.equal(records[rows[hit]], pages)
+
+
+def test_swa_index_stride_follows_reader():
+    """The SWA builder counts slots unless its caches' reader addresses rows,
+    then rows per block of the bound caches, which must agree."""
+    from vllm.v1.attention.backends.mla.sparse_swa import (
+        DeepseekSparseSWAMetadataBuilder,
+        DeepseekV4SWACache,
+    )
+
+    storage = torch.empty(4, BLOCK_STRIDE, dtype=torch.uint8)
+    packed = storage[:, LEAD : LEAD + SWA_BLOCK * 528].view(4, SWA_BLOCK, 528)
+    alone = torch.empty(4, SWA_BLOCK, 528, dtype=torch.uint8)
+
+    def stride(*layers: tuple[bool, torch.Tensor]) -> int:
+        context = {}
+        for i, (index_rows, kv_cache) in enumerate(layers):
+            layer = DeepseekV4SWACache.__new__(DeepseekV4SWACache)
+            torch.nn.Module.__init__(layer)
+            layer.index_rows, layer.kv_cache = index_rows, kv_cache
+            context[f"layers.{i}.swa_cache"] = layer
+        builder = DeepseekSparseSWAMetadataBuilder.__new__(
+            DeepseekSparseSWAMetadataBuilder
+        )
+        builder.vllm_config = SimpleNamespace(
+            compilation_config=SimpleNamespace(static_forward_context=context)
+        )
+        builder.layer_names, builder.block_size = list(context), SWA_BLOCK
+        builder._index_block_stride = None
+        return builder.index_block_stride
+
+    assert stride((False, packed), (False, packed)) == SWA_BLOCK
+    assert stride((True, packed), (True, packed)) == BLOCK_STRIDE // 528
+    with pytest.raises(ValueError, match="apart"):
+        stride((True, packed), (True, alone))
+    padded = torch.empty(4, SWA_BLOCK * 528 + 16, dtype=torch.uint8)
     with pytest.raises(ValueError, match="whole KV rows"):
-        attn._row_span(unaligned)
+        block_stride_rows(padded[:, : SWA_BLOCK * 528].view(4, SWA_BLOCK, 528))
 
 
 def _decode_rows(rows: torch.Tensor) -> torch.Tensor:
@@ -84,8 +172,12 @@ def _block_table(free: list[int], lengths: list[int], per_block: int) -> torch.T
     return torch.tensor([i + [0] * (width - len(i)) for i in ids], dtype=torch.int32)
 
 
-def _slots(table_row: torch.Tensor, index: torch.Tensor, per_block: int):
-    return table_row[index // per_block].long() * per_block + index % per_block
+def _slots(
+    table_row: torch.Tensor, index: torch.Tensor, per_block: int, stride: int = 0
+):
+    """Slots, or rows of a cache whose blocks are `stride` rows apart."""
+    block = table_row[index // per_block].long()
+    return block * (stride or per_block) + index % per_block
 
 
 def _records(cache: torch.Tensor, slots: torch.Tensor) -> torch.Tensor:
@@ -190,11 +282,16 @@ def test_attention_reads_written_kv(
     num_tokens = len(tokens)
     req = torch.tensor([r for r, _ in tokens], dtype=torch.int32)
     swa_index = torch.full((num_tokens, 1, WINDOW), -1, dtype=torch.int32)
+    # The builder hands the SM120 reader rows of the whole cache.
+    swa_rows = swa_index.clone()
     swa_len = torch.zeros(num_tokens, dtype=torch.int32)
     topk = torch.full((num_tokens, TOPK), -1, dtype=torch.int32)
     for t, (r, p) in enumerate(tokens):
         window = torch.arange(max(0, p - WINDOW + 1), p + 1)
         swa_index[t, 0, : len(window)] = _slots(swa_table[r], window, SWA_BLOCK)
+        swa_rows[t, 0, : len(window)] = _slots(
+            swa_table[r], window, SWA_BLOCK, block_stride_rows(swa)
+        )
         swa_len[t] = len(window)
         if ratio:
             chosen = torch.randperm((p + 1) // ratio, generator=gen)[:TOPK]
@@ -233,7 +330,7 @@ def test_attention_reads_written_kv(
         num_prefill_tokens=0 if decode else num_tokens,
         max_decode_query_len=max(query_lens) if decode else 1,
         **{
-            f"{prefix}_swa_indices": swa_index.to(device),
+            f"{prefix}_swa_indices": swa_rows.to(device),
             f"{prefix}_swa_lens": swa_len.to(device),
         },
     )

@@ -6,7 +6,12 @@ from typing import Any, ClassVar
 import torch
 from transformers import DeepseekV4Config
 
-from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
+from vllm.config import (
+    CacheConfig,
+    VllmConfig,
+    get_current_vllm_config,
+    get_layers_from_vllm_config,
+)
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.warmup.jit_warmup import (
     WarmupIntRange,
@@ -33,6 +38,7 @@ from vllm.v1.attention.backend import (
 from vllm.v1.attention.backends.mla.compressor_utils import (
     get_dspark_swa_index_width,
 )
+from vllm.v1.attention.backends.mla.sparse_utils import block_stride_rows
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.attention.ops.flashmla import FlashMLASchedMeta, get_mla_metadata
 from vllm.v1.attention.ops.metadata import compute_token_to_req_indices
@@ -112,10 +118,17 @@ class DeepseekV4SWACache(torch.nn.Module, AttentionLayerBase):
         # uint8: fp8_ds_mla UE8M0 paged layout. bfloat16 / float8_e4m3fn:
         # contiguous full-cache layout.
         assert self.dtype in (torch.uint8, torch.bfloat16, torch.float8_e4m3fn)
+        # Set by readers that address the records as rows of the whole cache.
+        self.index_rows = False
 
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
         # [B, H=1, N, C] -> [B, N, C]
         self.kv_cache = kv_cache.squeeze(1)
+
+    def index_block_stride(self, block_size: int) -> int:
+        """Units between blocks in this cache's SWA indices: slots, or rows of
+        the bound cache when its reader addresses rows."""
+        return block_stride_rows(self.kv_cache) if self.index_rows else block_size
 
     def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
         # fp8_ds_mla's UE8M0 paged layout rounds its page up to the decode
@@ -238,8 +251,6 @@ class DeepseekSparseSWAMetadata:
     max_decode_query_len: int = 1
     flashinfer_decode_topk_lens: torch.Tensor | None = None
     flashinfer_decode_seq_lens: torch.Tensor | None = None
-    # Physical inline-record indices shared by phase and block stride in rows.
-    record_rows: dict[tuple[str, int], torch.Tensor] = field(default_factory=dict)
 
     # Pre-computed prefill metadata shared across all DeepseekV4 attention layers.
     prefill_seq_lens: torch.Tensor | None = None
@@ -597,6 +608,23 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
             dtype=torch.int32,
             device=self.device,
         )
+        self._index_block_stride: int | None = None
+
+    @property
+    def index_block_stride(self) -> int:
+        """Units between blocks in the SWA indices, as the group's bound caches
+        are read: slots (`block_size`) or rows of the whole cache."""
+        if self._index_block_stride is None:
+            layers = get_layers_from_vllm_config(
+                self.vllm_config, DeepseekV4SWACache, self.layer_names
+            )
+            strides = {
+                layer.index_block_stride(self.block_size) for layer in layers.values()
+            } or {self.block_size}
+            if len(strides) > 1:
+                raise ValueError(f"SWA caches of one group index {strides} apart")
+            (self._index_block_stride,) = strides
+        return self._index_block_stride
 
     def build(
         self,
@@ -679,6 +707,7 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
                     is_valid_token,
                     block_table,
                     self.block_size,
+                    self.index_block_stride,
                     num_tokens=num_decode_tokens,
                     token_offset=0,
                 )
@@ -696,6 +725,7 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
                     is_valid_token,
                     block_table,
                     self.block_size,
+                    self.index_block_stride,
                     replay_start,
                     num_tokens=num_decode_tokens,
                     token_offset=0,
@@ -743,6 +773,7 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
                 is_valid_token,
                 block_table,
                 self.block_size,
+                self.index_block_stride,
                 replay_start,
                 num_tokens=num_prefill_tokens,
                 token_offset=num_decode_tokens,
@@ -897,6 +928,7 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
                 metadata.is_valid_token,
                 metadata.block_table,
                 self.block_size,
+                self.index_block_stride,
                 num_tokens=num_tokens,
                 token_offset=0,
             )
@@ -914,6 +946,7 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
                 metadata.is_valid_token,
                 metadata.block_table,
                 self.block_size,
+                self.index_block_stride,
                 metadata.replay_start,
                 num_tokens=metadata.num_decode_tokens,
                 token_offset=0,
@@ -1064,6 +1097,7 @@ def _compute_image_visibility_kernel(
     do_not_specialize=[
         "swa_indices_stride",
         "block_table_stride",
+        "block_stride",
         "token_offset",
     ]
 )
@@ -1082,6 +1116,7 @@ def _compute_swa_indices_and_lens_kernel(
     block_table_ptr,
     block_table_stride,
     block_size,
+    block_stride,
     replay_start_ptr,
     token_offset,
     HAS_IMAGE: tl.constexpr,
@@ -1140,7 +1175,7 @@ def _compute_swa_indices_and_lens_kernel(
             mask=pos_offset < end_pos,
         )
         block_offsets = pos_offset % block_size
-        slot_ids = block_numbers * block_size + block_offsets
+        slot_ids = block_numbers * block_stride + block_offsets
 
         slot_ids = tl.where(offset < swa_len, slot_ids, -1)
         tl.store(
@@ -1214,6 +1249,7 @@ class ComputeSWAIndicesAndLensKernel(
             is_valid_token=TritonWarmupTensor(torch.bool),
             block_table=TritonWarmupTensor(torch.int32, shape=(1, 1), strides=(1, 1)),
             block_size=compile_key.block_size,
+            block_stride=compile_key.block_size,
             replay_start=int32_ptr,
             num_tokens=1,
             token_offset=0,
@@ -1235,6 +1271,7 @@ class ComputeSWAIndicesAndLensKernel(
         is_valid_token: torch.Tensor,
         block_table: torch.Tensor,
         block_size: int,
+        block_stride: int,
         replay_start: torch.Tensor,
         *,
         num_tokens: int,
@@ -1264,6 +1301,7 @@ class ComputeDSparkNoncausalSWAIndicesKernel(
         do_not_specialize=[
             "swa_indices_stride",
             "block_table_stride",
+            "block_stride",
             "token_offset",
         ]
     )
@@ -1280,6 +1318,7 @@ class ComputeDSparkNoncausalSWAIndicesKernel(
         block_table_ptr,
         block_table_stride,
         block_size,
+        block_stride,
         token_offset,
         TRITON_BLOCK_SIZE: tl.constexpr,
     ):
@@ -1329,7 +1368,7 @@ class ComputeDSparkNoncausalSWAIndicesKernel(
                 mask=pos_offset < end_pos,
             )
             block_offsets = pos_offset % block_size
-            slot_ids = block_numbers * block_size + block_offsets
+            slot_ids = block_numbers * block_stride + block_offsets
 
             slot_ids = tl.where(offset < swa_len, slot_ids, -1)
             tl.store(
@@ -1378,6 +1417,7 @@ class ComputeDSparkNoncausalSWAIndicesKernel(
             is_valid_token=TritonWarmupTensor(torch.bool),
             block_table=TritonWarmupTensor(torch.int32, shape=(1, 1), strides=(1, 1)),
             block_size=compile_key.block_size,
+            block_stride=compile_key.block_size,
             num_tokens=1,
             token_offset=0,
         )
@@ -1395,6 +1435,7 @@ class ComputeDSparkNoncausalSWAIndicesKernel(
         is_valid_token: torch.Tensor,
         block_table: torch.Tensor,
         block_size: int,
+        block_stride: int,
         *,
         num_tokens: int,
         token_offset: int,
