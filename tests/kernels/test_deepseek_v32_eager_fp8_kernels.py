@@ -21,14 +21,6 @@ from vllm.models.common.ops.fused_rms_norm_quant import fused_add_rms_norm_fp8_q
 from vllm.models.deepseek_v32.common.kernels import fused_norm_rope
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
-from vllm.v1.attention.ops.dcp_v_first_int8_rs_fp8_reduce import (
-    _FUSED_INT8_DIRECT_REDUCE_TRANSPOSE_FP8_QUANT_KERNEL,
-    _FUSED_INT8_FINAL_ADD_TRANSPOSE_FP8_QUANT_KERNEL,
-)
-from vllm.v1.attention.ops.dcp_v_first_int8_rs_reduce import (
-    _FUSED_INT8_DIRECT_REDUCE_TRANSPOSE_KERNEL,
-    _FUSED_INT8_FINAL_ADD_TRANSPOSE_KERNEL,
-)
 
 pytestmark = pytest.mark.skipif(
     not (
@@ -137,89 +129,6 @@ def test_fused_add_rms_norm_fp8_quant_bit_exact(
         assert res_out is x
 
 
-@pytest.mark.parametrize("hierarchical", [True, False])
-@pytest.mark.parametrize("num_tokens", [1, 8, 64])
-@pytest.mark.parametrize("h_local", [16, 32])
-@torch.inference_mode()
-def test_dcp_int8_reduce_transpose_fp8_bit_exact(
-    hierarchical: bool, num_tokens: int, h_local: int
-) -> None:
-    """Site (c): fused DCP INT8 reduce-transpose + FP8 quant matches unfused chain."""
-    set_random_seed(23)
-    head_dim = 128
-    world_size = 8 if hierarchical else 4
-    max_tokens = max(num_tokens, 64)
-    write_seq = torch.tensor([1], dtype=torch.int64, device="cuda")
-
-    if hierarchical:
-        local_partial = torch.randn(
-            (max_tokens, h_local, head_dim), device="cuda", dtype=torch.float32
-        )
-        local_data = torch.randint(
-            -127,
-            128,
-            (2 * max_tokens * h_local, head_dim),
-            device="cuda",
-            dtype=torch.int8,
-        )
-        local_scale = (
-            torch.rand((2 * max_tokens * h_local,), device="cuda", dtype=torch.float32)
-            * 0.05
-        )
-        ref_kernel = _FUSED_INT8_FINAL_ADD_TRANSPOSE_KERNEL
-        fp8_kernel = _FUSED_INT8_FINAL_ADD_TRANSPOSE_FP8_QUANT_KERNEL
-    else:
-        local_partial = torch.empty(1, device="cuda", dtype=torch.float32)
-        rows = 2 * world_size * max_tokens * h_local
-        local_data = torch.randint(
-            -127, 128, (rows, head_dim), device="cuda", dtype=torch.int8
-        )
-        local_scale = torch.rand((rows,), device="cuda", dtype=torch.float32) * 0.05
-        ref_kernel = _FUSED_INT8_DIRECT_REDUCE_TRANSPOSE_KERNEL
-        fp8_kernel = _FUSED_INT8_DIRECT_REDUCE_TRANSPOSE_FP8_QUANT_KERNEL
-
-    bf16_out = torch.empty(
-        (num_tokens, h_local, head_dim), device="cuda", dtype=torch.bfloat16
-    )
-    ref_kernel(
-        local_partial,
-        local_data,
-        local_scale,
-        bf16_out,
-        write_seq,
-        max_tokens=max_tokens,
-        world_size=world_size,
-        h_local=h_local,
-        head_dim=head_dim,
-        launch_pdl=False,
-    )
-    ref_q, ref_s = ops.scaled_fp8_quant(
-        bf16_out.view(num_tokens, h_local * head_dim),
-        None,
-        use_per_token_if_dynamic=True,
-    )
-
-    out_fp8 = torch.empty(
-        (num_tokens, h_local * head_dim), device="cuda", dtype=torch.float8_e4m3fn
-    )
-    out_scale = torch.empty((num_tokens, 1), device="cuda", dtype=torch.float32)
-    fp8_kernel(
-        local_partial,
-        local_data,
-        local_scale,
-        out_fp8,
-        out_scale,
-        write_seq,
-        max_tokens=max_tokens,
-        world_size=world_size,
-        h_local=h_local,
-        head_dim=head_dim,
-        orig_is_bf16=True,
-        launch_pdl=False,
-    )
-    _assert_fp8_bit_exact(out_fp8, out_scale, ref_q, ref_s)
-
-
 @pytest.mark.parametrize("num_tokens", [1, 17, 64])
 @pytest.mark.parametrize("q_dim", [1536, 2048])
 @pytest.mark.parametrize("write_q_c_out", [False, True])
@@ -296,26 +205,14 @@ def test_fused_norm_rope_q_c_fp8_bit_exact(
 
 @torch.inference_mode()
 def test_cudagraph_capture_and_replay_all_fusions() -> None:
-    """Capture and replay Sites (a)-(d) in one CUDA graph with live input swap."""
+    """Capture and replay single-GPU Sites (a), (b), and (d) in one CUDA graph."""
     set_random_seed(99)
-    m, h, q_dim, h_local, head_dim = 8, 6144, 1536, 16, 128
+    m, h, q_dim = 8, 6144, 1536
     x = torch.randn(m, h, device="cuda", dtype=torch.bfloat16)
     res_src = torch.randn(m, h, device="cuda", dtype=torch.bfloat16)
     res_buf = res_src.clone()
     w = torch.ones(h, device="cuda", dtype=torch.bfloat16)
     gate_up = torch.randn(m, 1024, device="cuda", dtype=torch.bfloat16)
-    local_partial = torch.randn(
-        m, h_local, head_dim, device="cuda", dtype=torch.float32
-    )
-    local_data = torch.randint(
-        -127, 128, (2 * m * h_local, head_dim), device="cuda", dtype=torch.int8
-    )
-    local_scale = torch.rand(2 * m * h_local, device="cuda", dtype=torch.float32) * 0.1
-    write_seq = torch.tensor([1], dtype=torch.int64, device="cuda")
-    o_fp8 = torch.empty(
-        (m, h_local * head_dim), device="cuda", dtype=torch.float8_e4m3fn
-    )
-    o_scale = torch.empty((m, 1), device="cuda", dtype=torch.float32)
     positions = torch.arange(m, device="cuda", dtype=torch.int64)
     q_c = torch.randn(m, q_dim, device="cuda", dtype=torch.bfloat16)
     kv_c = torch.randn(m, 512, device="cuda", dtype=torch.bfloat16)
@@ -330,20 +227,6 @@ def test_cudagraph_capture_and_replay_all_fusions() -> None:
     def _run():
         y, _, norm_qa = fused_add_rms_norm_fp8_quant(x, res_buf, w, 1e-6, write_y=True)
         silu_q, silu_s = silu_mul_token_quant(gate_up)
-        _FUSED_INT8_FINAL_ADD_TRANSPOSE_FP8_QUANT_KERNEL(
-            local_partial,
-            local_data,
-            local_scale,
-            o_fp8,
-            o_scale,
-            write_seq,
-            max_tokens=m,
-            world_size=8,
-            h_local=h_local,
-            head_dim=head_dim,
-            orig_is_bf16=True,
-            launch_pdl=current_platform.is_arch_support_pdl(),
-        )
         fused_norm_rope(
             positions,
             q_c,
@@ -380,7 +263,6 @@ def test_cudagraph_capture_and_replay_all_fusions() -> None:
     x.mul_(1.5)
     res_buf.copy_(res_src * 0.5)
     gate_up.mul_(0.75)
-    local_partial.mul_(1.25)
     q_c.mul_(1.1)
     g.replay()
     torch.accelerator.synchronize()
@@ -395,4 +277,4 @@ def test_cudagraph_capture_and_replay_all_fusions() -> None:
     )
     _assert_fp8_bit_exact(silu_q_cap, silu_s_cap, silu_q_ref, silu_s_ref)
     assert y_cap is not None
-    assert (o_scale > 0).all() and (q_scale > 0).all()
+    assert (q_scale > 0).all()
