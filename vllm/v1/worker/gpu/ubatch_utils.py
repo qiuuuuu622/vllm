@@ -3,6 +3,7 @@
 """Microbatching (DBO) helpers for the V2 GPU model runner."""
 
 import functools
+import math
 import threading
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack
@@ -53,6 +54,10 @@ logger = init_logger(__name__)
 _MIN_UBATCH_TOKEN_SHARE = 0.25
 # A request boundary this balanced is taken over a split inside a request.
 _BALANCED_UBATCH_TOKEN_SHARE = 0.45
+# Under DCP, splitting inside a single request duplicates its prefix KV gather
+# across both microbatches; below this many scheduled tokens in the straddling
+# request (e.g. 64K+4096 -> 2048/ubatch), the extra gather outweighs overlap.
+_DCP_INTRA_REQ_MIN_TOKENS = 8192
 
 
 def request_boundary_split(num_scheduled_tokens: np.ndarray) -> int | None:
@@ -78,6 +83,8 @@ def recurrent_split_point(
     splittable: np.ndarray,
     alignment: int | None,
     spans: Sequence[Sequence[tuple[int, int]]] | None = None,
+    *,
+    min_intra_req_tokens: int = 0,
 ) -> int | None:
     """Token index where a single DP rank splits a batch with recurrent layers.
 
@@ -91,6 +98,8 @@ def recurrent_split_point(
     `spans[i]` holds request i's bidirectional ranges (inclusive positions,
     e.g. image tokens): a split never separates two positions of one range,
     since the earlier microbatch would attend to KV the later one writes.
+    `min_intra_req_tokens` gates splitting inside a straddling request without
+    blocking request-boundary splits.
     """
     split = request_boundary_split(num_scheduled_tokens)
     if alignment is None:
@@ -103,7 +112,12 @@ def recurrent_split_point(
     ):
         return split
     inner = _split_inside_request(
-        num_scheduled_tokens, num_computed_tokens, splittable, alignment, spans
+        num_scheduled_tokens,
+        num_computed_tokens,
+        splittable,
+        alignment,
+        spans,
+        min_req_tokens=min_intra_req_tokens,
     )
     if inner is None or (split is not None and abs(split - mid) <= abs(inner - mid)):
         return split
@@ -116,6 +130,8 @@ def _split_inside_request(
     splittable: np.ndarray,
     alignment: int,
     spans: Sequence[Sequence[tuple[int, int]]] | None,
+    *,
+    min_req_tokens: int = 0,
 ) -> int | None:
     """The aligned position nearest the midpoint inside the request holding
     it (`recurrent_split_point`), or None."""
@@ -123,7 +139,11 @@ def _split_inside_request(
     total = int(cu_num_tokens[-1])
     mid = total / 2
     req = int(np.searchsorted(cu_num_tokens, mid))
-    if req >= len(cu_num_tokens) or not splittable[req]:
+    if (
+        req >= len(cu_num_tokens)
+        or not splittable[req]
+        or int(num_scheduled_tokens[req]) < min_req_tokens
+    ):
         return None
     start = total - int(num_scheduled_tokens[req:].sum())
     computed = int(num_computed_tokens[req])
@@ -144,27 +164,57 @@ def _split_inside_request(
     return split
 
 
-def recurrent_split_alignment(vllm_config: VllmConfig) -> int | None:
-    """Sequence positions where a recurrent state may pass between microbatches.
+def prefill_split_alignment(vllm_config: VllmConfig) -> int | None:
+    """Sequence-position modulus where a single-DP-rank prefill may split
+    between microbatches, or None to split on request boundaries only.
 
-    Without prefix caching a request keeps one running state slot, so any
-    position works. With it, the state is stored per block and only the running
-    state and prefix-cache checkpoints get real slots: both parts of a split
-    prefill run in the chunk's running slot, which layers taking it from the
-    aligned state indices share (`shares_split_prefill_slot`), and the split
-    falls on a block boundary. None: split on request boundaries only.
+    Pure-attention causal models carry no per-request recurrent state, so any
+    position works. Recurrent (Mamba / linear-attention) layers without prefix
+    caching keep one running state slot per request, so any position works;
+    with prefix caching, every recurrent layer must share the running slot
+    across split microbatches (`shares_split_prefill_slot`) and the split falls
+    on a block boundary.
+
+    Under DCP, aligning to a full interleave cycle (`dcp_size * cp_interleave`)
+    gives every DCP rank an equal KV shard in the leading microbatch and avoids
+    partial-group gather padding.
     """
+    parallel_config = vllm_config.parallel_config
+    model_config = vllm_config.model_config
     cache_config = vllm_config.cache_config
-    if not cache_config.enable_prefix_caching:
-        return 1
+    if (
+        parallel_config.pipeline_parallel_size > 1
+        or getattr(parallel_config, "prefill_context_parallel_size", 1) > 1
+        or model_config.enable_prompt_embeds
+        or model_config.is_encoder_decoder
+        or model_config.is_diffusion
+        or model_config.runner_type != "generate"
+        or not getattr(getattr(model_config, "hf_text_config", None), "is_causal", True)
+    ):
+        return None
+
     from vllm.model_executor.layers.mamba.abstract import MambaBase
 
     layers = get_layers_from_vllm_config(vllm_config, cast(type[Any], MambaBase))
-    if layers and all(
-        getattr(layer, "shares_split_prefill_slot", False) for layer in layers.values()
-    ):
-        return cache_config.block_size
-    return None
+    if layers:
+        if not cache_config.enable_prefix_caching:
+            alignment = 1
+        elif all(
+            getattr(layer, "shares_split_prefill_slot", False)
+            for layer in layers.values()
+        ):
+            alignment = cache_config.block_size
+        else:
+            return None
+    else:
+        alignment = 1
+
+    dcp_size = parallel_config.decode_context_parallel_size
+    if dcp_size > 1:
+        alignment = math.lcm(
+            alignment, dcp_size * parallel_config.cp_kv_cache_interleave_size
+        )
+    return alignment
 
 
 def splittable_prefills(
@@ -587,9 +637,14 @@ class UBatchRunner:
         )
 
     @functools.cached_property
-    def recurrent_alignment(self) -> int | None:
-        """Positions where a recurrent state can pass across a prefill split."""
-        return recurrent_split_alignment(self.vllm_config)
+    def prefill_split_alignment(self) -> int | None:
+        """Sequence-position modulus for splitting a prefill between microbatches."""
+        return prefill_split_alignment(self.vllm_config)
+
+    @functools.cached_property
+    def prefill_split_min_req_tokens(self) -> int:
+        """Minimum scheduled tokens in a request before splitting inside it."""
+        return _DCP_INTRA_REQ_MIN_TOKENS if self.dcp_size > 1 else 0
 
     def prepare(
         self,

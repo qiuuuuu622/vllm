@@ -47,9 +47,6 @@ class ModelState(ABC):
     """Model inputs indexed by request, which microbatches slice by request."""
     request_history_inputs: ClassVar[tuple[str, ...]] = ()
     """Request inputs containing token history before the query start."""
-    split_prefill_dbo_min_tokens: ClassVar[int | None] = None
-    """Minimum scheduled tokens of a step that permit splitting a prefill
-    between the microbatches."""
 
     positions_depend_on_encoder: bool = False
     """Whether the positions this state prepares depend on encoder outputs.

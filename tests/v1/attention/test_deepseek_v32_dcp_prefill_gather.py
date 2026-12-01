@@ -738,3 +738,40 @@ def test_index_group_remap_cache_dcp_gathered_local_and_dbo(
     assert not group._remap_cache
     for res in f_outs[1:]:
         assert res is f_outs[0]
+
+
+def test_dcp_prefill_gather_metadata_for_512_aligned_split_ubatches() -> None:
+    """u0 and u1 of a 512-aligned DCP8 split build exact, zero-waste gather layouts."""
+    from vllm.model_executor.layers.attention.sparse_mla_attention import (
+        SparseMLACommonMetadataBuilder,
+    )
+
+    builder = SparseMLACommonMetadataBuilder.__new__(SparseMLACommonMetadataBuilder)
+    builder.device = torch.device("cpu")
+    builder.dcp_world_size = 8
+    builder.cp_kv_cache_interleave_size = 64
+    builder.dcp_gather_shard_rows = 20480
+    builder._dcp_gather_row_bytes = 656
+    builder._dcp_query_token_bytes = 64 * 2180
+    builder.kv_cache_spec = SimpleNamespace(block_size=64)  # type: ignore[assignment]
+
+    # Single request: 65536 cached + 16384 new
+    # -> u0 (8192 q, 73728 seq), u1 (8192 q, 81920 seq).
+    block_table = torch.arange(1, 161, dtype=torch.int32).unsqueeze(0)
+    for num_tokens, seq_len in ((8192, 73728), (8192, 81920)):
+        common = SimpleNamespace(
+            num_reqs=1,
+            num_actual_tokens=num_tokens,
+            seq_lens_cpu_upper_bound=torch.tensor([seq_len], dtype=torch.int32),
+            block_table_tensor=block_table,
+        )
+        gather = builder._build_dcp_prefill_gather(common)  # type: ignore[arg-type]
+        assert gather is not None
+        expected_rows = seq_len // 8
+        assert gather.num_rows == expected_rows
+        assert gather.shard_rows == expected_rows
+        assert gather.workspace_starts.tolist() == [0]
+        assert gather.local_blocks.shape == (expected_rows,)
+        assert gather.local_offsets.shape == (expected_rows,)
+        # Every block referenced belongs to the request's prefix of blocks.
+        assert gather.local_blocks[-1].item() == expected_rows // 64

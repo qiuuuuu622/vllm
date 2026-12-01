@@ -453,17 +453,12 @@ def split_kv_b_proj(
 
 
 def _dcp_gather_handoff_slot(forward_impl):
-    """Under DBO a microbatch that attends without the DCP context gather (an
-    MHA prefill, a context past the gather workspace) still takes the gather's
-    hand-off."""
+    """Under DBO a microbatch that attends without a DCP attention collective
+    (an MHA prefill, an empty slice) still takes the layer's hand-off."""
 
     @functools.wraps(forward_impl)
     def wrapper(self, *args, **kwargs):
-        with dbo_handoff_slot(
-            self.impl.dcp_world_size > 1
-            and not self.use_pcp
-            and hasattr(self.impl, "forward_mqa_dcp_gathered")
-        ):
+        with dbo_handoff_slot(self.impl.dcp_world_size > 1 and not self.use_pcp):
             return forward_impl(self, *args, **kwargs)
 
     return wrapper
