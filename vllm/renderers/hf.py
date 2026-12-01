@@ -48,6 +48,7 @@ from vllm.renderers.chat_utils import (
 from vllm.renderers.chat_utils.content_parser import (
     PROMPT_EMBEDS_PLACEHOLDER_ID_PREFIX,
 )
+from vllm.tokenizers.cached_region_encoder import CachedRegionEncoder
 from vllm.tokenizers.hf import (
     HfTokenizer,
     encode_with_special_tokens_mask,
@@ -870,6 +871,33 @@ def _template_error_reason(exc: BaseException) -> str:
     return str(exc)
 
 
+def _can_cache_chat_template_tokenize(resolved_kwargs: dict[str, Any]) -> bool:
+    """Return True when `apply_chat_template(tokenize=True)` can encode the
+    rendered prompt through `CachedRegionEncoder`."""
+    if (
+        resolved_kwargs.get("return_dict", False)
+        or resolved_kwargs.get("return_tensors") is not None
+        or resolved_kwargs.get("return_assistant_tokens_mask")
+        or resolved_kwargs.get("sanitize_control_tokens")
+        or resolved_kwargs.get("tokenizer_kwargs")
+    ):
+        return False
+    padding = resolved_kwargs.get("padding", False)
+    if padding not in (False, None, "do_not_pad"):
+        return False
+    truncation = resolved_kwargs.get("truncation", False)
+    if truncation in (False, None, "do_not_truncate"):
+        return True
+    if truncation in (True, "longest_first"):
+        max_length = resolved_kwargs.get("max_length")
+        return (
+            not isinstance(max_length, bool)
+            and isinstance(max_length, int)
+            and max_length >= 0
+        )
+    return False
+
+
 @overload
 def safe_apply_chat_template(
     model_config: ModelConfig,
@@ -879,6 +907,7 @@ def safe_apply_chat_template(
     tools: list[dict[str, Any]] | None = ...,
     chat_template: str | None = ...,
     tokenize: Literal[True] = ...,
+    region_encoder: CachedRegionEncoder | None = ...,
     **kwargs,
 ) -> list[int]: ...
 @overload
@@ -890,6 +919,7 @@ def safe_apply_chat_template(
     tools: list[dict[str, Any]] | None = ...,
     chat_template: str | None = ...,
     tokenize: Literal[False] = ...,
+    region_encoder: CachedRegionEncoder | None = ...,
     **kwargs,
 ) -> str: ...
 def safe_apply_chat_template(
@@ -900,6 +930,7 @@ def safe_apply_chat_template(
     tools: list[dict[str, Any]] | None = None,
     chat_template: str | None = None,
     tokenize: bool = True,
+    region_encoder: CachedRegionEncoder | None = None,
     **kwargs,
 ) -> str | list[int]:
     chat_template = resolve_chat_template(
@@ -937,12 +968,19 @@ def safe_apply_chat_template(
     if tokenize and "return_dict" not in resolved_kwargs:
         resolved_kwargs["return_dict"] = False
 
+    use_region_cache = (
+        tokenize
+        and region_encoder is not None
+        and region_encoder.supports_chat_template_fast_path
+        and _can_cache_chat_template_tokenize(resolved_kwargs)
+    )
+
     try:
         plain = tokenizer.apply_chat_template(
             conversation=conversation,  # type: ignore[arg-type]
             tools=tools,  # type: ignore[arg-type]
             chat_template=chat_template,
-            tokenize=tokenize,
+            tokenize=False if use_region_cache else tokenize,
             **resolved_kwargs,
         )
     except Exception as e:
@@ -953,6 +991,26 @@ def safe_apply_chat_template(
         # 500 or any generic upstream wrapper message.
         logger.warning("Chat template rejected the request: %s", e)
         raise VLLMValidationError(_template_error_reason(e)) from e
+
+    if use_region_cache and isinstance(plain, str):
+        assert region_encoder is not None
+        truncation = resolved_kwargs.get("truncation", False)
+        max_length = resolved_kwargs.get("max_length")
+        token_ids = region_encoder.try_encode(
+            tokenizer,
+            plain,
+            add_special_tokens=False,
+            truncation=truncation,
+            max_length=max_length,
+        )
+        if token_ids is not None:
+            return token_ids
+        return tokenizer(
+            plain,
+            add_special_tokens=False,
+            truncation=truncation,
+            max_length=max_length,
+        )["input_ids"]
 
     return plain
 
@@ -1067,6 +1125,7 @@ def tokenize_prompt(
     params: TokenizeParams,
     *,
     want_offsets: bool = False,
+    region_encoder: CachedRegionEncoder | None = None,
 ) -> HfTokensPrompt:
     """Tokenize text, preserving an optional mask for truncated echoes."""
     # The mask identifies truncated text inputs even when no tokens were added.
@@ -1076,6 +1135,26 @@ def tokenize_prompt(
     kwargs = params.get_encode_kwargs()
     if want_offsets:
         kwargs["return_offsets_mapping"] = True
+    if (
+        region_encoder is not None
+        and not want_offsets
+        and not want_special_tokens_mask
+        and (
+            token_ids := region_encoder.try_encode(
+                tokenizer,
+                prompt["prompt"],
+                add_special_tokens=kwargs.get("add_special_tokens", True),
+                truncation=kwargs.get("truncation", False),
+                max_length=kwargs.get("max_length"),
+                require_split=bool(kwargs.get("truncation", False)),
+            )
+        )
+        is not None
+    ):
+        return cast(
+            HfTokensPrompt,
+            BaseRenderer._build_tokens_prompt(token_ids, prompt),
+        )
     if want_special_tokens_mask:
         encoding = encode_with_special_tokens_mask(
             tokenizer, prompt["prompt"], **kwargs
@@ -1168,9 +1247,26 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
         self.use_unified_vision_chunk = getattr(
             config.model_config.hf_config, "use_unified_vision_chunk", False
         )
+        self._region_encoder = (
+            CachedRegionEncoder.try_from_tokenizer(self.tokenizer)
+            if self.tokenizer is not None
+            else None
+        )
 
         self._apply_chat_template_async = make_async(
             safe_apply_chat_template, executor=self._executor
+        )
+
+    @override
+    def _tokenize_prompt(
+        self, prompt: TextPrompt, params: TokenizeParams
+    ) -> TokensPrompt:
+        return tokenize_prompt(
+            self.get_tokenizer(),
+            prompt,
+            params,
+            want_offsets=self._wants_offsets(prompt, params),
+            region_encoder=getattr(self, "_region_encoder", None),
         )
 
     def _prepare_tokenizer(self, tokenizer: HfTokenizer) -> None:
@@ -1290,6 +1386,7 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
             model_config,
             tokenizer,
             conversation,
+            region_encoder=getattr(self, "_region_encoder", None),
             **chat_template_kwargs,
         )
 
@@ -1407,6 +1504,7 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
                 model_config,
                 tokenizer,
                 conversation,
+                region_encoder=getattr(self, "_region_encoder", None),
                 **chat_template_kwargs,
             )
         )
