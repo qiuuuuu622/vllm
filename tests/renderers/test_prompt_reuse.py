@@ -17,11 +17,15 @@ from tests.models.utils import build_model_context
 from vllm import SamplingParams
 from vllm.config import DeviceConfig, KVTransferConfig, VllmConfig
 from vllm.exceptions import VLLMValidationError
-from vllm.inputs import MultiModalInput, mm_input, tokens_input
+from vllm.inputs import MultiModalInput, TokensInput, mm_input, tokens_input
 from vllm.multimodal.inputs import MultiModalKwargsItems, PlaceholderRange
 from vllm.renderers.deepseek_v4 import DeepseekV41Renderer
 from vllm.renderers.params import ChatParams
-from vllm.renderers.prompt_reuse import get_prompt_features, pop_reused_prompt
+from vllm.renderers.prompt_reuse import (
+    encode_token_ids,
+    pop_reused_prompt,
+    with_rendered_prompt,
+)
 from vllm.tokenizers.deepseek_v41 import get_deepseek_v41_tokenizer
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
@@ -30,6 +34,7 @@ from vllm.v1.engine.core_client import _with_packed_prompt
 from vllm.v1.engine.input_processor import InputProcessor
 from vllm.v1.request import Request
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
+from vllm.v1.token_buffer import TokenBuffer
 
 pytestmark = pytest.mark.cpu_test
 
@@ -80,15 +85,21 @@ def decode_stage():
     renderer.shutdown()
 
 
-def _forwarded(ids: list[int], features: object) -> SimpleNamespace:
-    """A decode request as the router builds it from a prefill response."""
+def _forwarded(ids: list[int], features: object = None) -> SimpleNamespace:
+    """A decode request carrying a prefill's rendered prompt."""
+    prompt: dict = {"token_ids": encode_token_ids(ids)}
+    if features is not None:
+        prompt["features"] = json.loads(json.dumps(features))
     return SimpleNamespace(
-        kv_transfer_params={
-            "do_remote_prefill": True,
-            "prompt_token_ids": ids,
-            "prompt_features": json.loads(json.dumps(features)),
-        }
+        kv_transfer_params={"do_remote_prefill": True, "rendered_prompt": prompt}
     )
+
+
+def _handoff(engine_input) -> dict:
+    """The `rendered_prompt` a prefill returns for this engine input."""
+    params = with_rendered_prompt({}, engine_input)
+    assert params is not None
+    return params["rendered_prompt"]
 
 
 def _block_hashes(processor: InputProcessor, engine_input) -> list:
@@ -114,7 +125,8 @@ def test_reused_multimodal_prompt_matches_full_render(decode_stage):
         [_MESSAGES], ChatParams(chat_template_kwargs={"thinking": False})
     )
     ids = list(full["prompt_token_ids"])
-    request = _forwarded(ids, get_prompt_features(full))
+    handoff = with_rendered_prompt({"do_remote_prefill": True}, full)
+    request = SimpleNamespace(kv_transfer_params=json.loads(json.dumps(handoff)))
 
     reused = cast(MultiModalInput, pop_reused_prompt(request, renderer, _MESSAGES))
 
@@ -190,7 +202,7 @@ def test_prompt_features_round_trip_embed_masks():
             ]
         },
     )
-    features = get_prompt_features(full)
+    features = _handoff(full)["features"]
     assert features == {
         "mm_hashes": {"image": ["a", "b"]},
         "mm_placeholders": {
@@ -200,7 +212,7 @@ def test_prompt_features_round_trip_embed_masks():
             ]
         },
     }
-    assert get_prompt_features(tokens_input([1])) is None
+    assert "features" not in _handoff(tokens_input([1]))
 
     reused = cast(
         MultiModalInput,
@@ -249,5 +261,23 @@ def test_reuse_renders_messages_when_items_need_media(renderer, ids):
     ids=["not_a_dict", "missing_placeholders", "beyond_prompt"],
 )
 def test_reuse_rejects_invalid_prompt_features(features):
-    with pytest.raises(VLLMValidationError, match="prompt_features"):
+    with pytest.raises(VLLMValidationError, match="features"):
         pop_reused_prompt(_forwarded([5, 9, 9, 6], features), _renderer())
+
+
+def test_rendered_prompt_round_trips_as_int32_buffer(decode_stage):
+    """The decode stage reads the ids into an int32 buffer, which the engine
+    hashes like the list a full render produces."""
+    renderer, processor = decode_stage
+    ids = [0, 1, 128000, *range(300, 428)]
+    request = _forwarded(ids)
+
+    reused = cast(TokensInput, pop_reused_prompt(request, renderer))
+
+    assert isinstance(reused["prompt_token_ids"], TokenBuffer)
+    assert reused["prompt_token_ids"] == ids
+    assert request.kv_transfer_params == {"do_remote_prefill": True}
+    assert _block_hashes(processor, reused) == _block_hashes(
+        processor, tokens_input(ids)
+    )
+    assert with_rendered_prompt(None, tokens_input(ids)) is None

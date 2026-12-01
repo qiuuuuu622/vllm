@@ -80,6 +80,7 @@ from vllm.renderers.online_renderer import (
     OnlineRenderer,
     _extract_allowed_tools_from_mcp_requests,
 )
+from vllm.renderers.prompt_reuse import encode_token_ids
 from vllm.sampling_params import SamplingParams
 from vllm.v1.metrics.stats import RequestStateStats
 
@@ -505,6 +506,7 @@ async def test_online_renderer_tool_search_output_follows_template(
 
 
 _REUSED_IDS = [10, 20, 30]
+_REUSED_PROMPT = {"token_ids": encode_token_ids(_REUSED_IDS)}
 _IMAGE_PART = {
     "type": "input_image",
     "image_url": "https://example.com/a.png",
@@ -543,7 +545,7 @@ async def _render_responses_with_reuse(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("ids", [_REUSED_IDS, [1.5]])
+@pytest.mark.parametrize("prompt", [_REUSED_PROMPT, {"token_ids": "abc"}])
 @pytest.mark.parametrize(
     "request_input",
     [
@@ -569,12 +571,12 @@ async def _render_responses_with_reuse(
     ],
     ids=["input_image", "tool_output_image"],
 )
-async def test_responses_kv_transfer_prompt_token_ids_ignored_with_non_text_input(
-    request_input, ids, monkeypatch: pytest.MonkeyPatch
+async def test_responses_rendered_prompt_ignored_with_non_text_input(
+    request_input, prompt, monkeypatch: pytest.MonkeyPatch
 ):
     request = ResponsesRequest(
         input=request_input,
-        kv_transfer_params={"do_remote_prefill": True, "prompt_token_ids": ids},
+        kv_transfer_params={"do_remote_prefill": True, "rendered_prompt": prompt},
     )
 
     render_chat, _ = await _render_responses_with_reuse(request, monkeypatch)
@@ -584,11 +586,11 @@ async def test_responses_kv_transfer_prompt_token_ids_ignored_with_non_text_inpu
 
 
 @pytest.mark.asyncio
-async def test_responses_kv_transfer_prompt_token_ids_ignored_with_media_in_history(
+async def test_responses_rendered_prompt_ignored_with_media_in_history(
     monkeypatch: pytest.MonkeyPatch,
 ):
     request = ResponsesRequest(
-        input="next", kv_transfer_params={"prompt_token_ids": _REUSED_IDS}
+        input="next", kv_transfer_params={"rendered_prompt": _REUSED_PROMPT}
     )
 
     render_chat, _ = await _render_responses_with_reuse(
@@ -607,10 +609,10 @@ _PROMPT_FEATURES = {
 
 
 @pytest.mark.asyncio
-async def test_responses_kv_transfer_prompt_reused_with_prompt_features(
+async def test_responses_rendered_prompt_reused_with_features(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """`prompt_features` let the decode stage skip rendering media."""
+    """`features` let the decode stage skip rendering media."""
     request = ResponsesRequest(
         input=[
             {
@@ -619,8 +621,10 @@ async def test_responses_kv_transfer_prompt_reused_with_prompt_features(
             }
         ],
         kv_transfer_params={
-            "prompt_token_ids": [7, 9, 9, 8],
-            "prompt_features": _PROMPT_FEATURES,
+            "rendered_prompt": {
+                "token_ids": encode_token_ids([7, 9, 9, 8]),
+                "features": _PROMPT_FEATURES,
+            }
         },
     )
 
@@ -636,10 +640,10 @@ async def test_responses_kv_transfer_prompt_reused_with_prompt_features(
 
 
 @pytest.mark.asyncio
-async def test_responses_prefill_returns_prompt_token_ids_and_features(
+async def test_responses_prefill_returns_rendered_prompt(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """`return_token_ids` returns the prompt ids and its multimodal items."""
+    """A prefill handing its KV over returns the prompt it rendered."""
     engine_input = mm_input(
         prompt_token_ids=[7, 9, 9, 8],
         mm_kwargs=MultiModalKwargsItems({"image": [None]}),
@@ -677,12 +681,15 @@ async def test_responses_prefill_returns_prompt_token_ids_and_features(
     assert response.prompt_token_ids == [7, 9, 9, 8]
     assert response.kv_transfer_params == {
         "remote_engine_id": "P",
-        "prompt_features": _PROMPT_FEATURES,
+        "rendered_prompt": {
+            "token_ids": encode_token_ids([7, 9, 9, 8]),
+            "features": _PROMPT_FEATURES,
+        },
     }
 
 
 @pytest.mark.asyncio
-async def test_responses_kv_transfer_prompt_token_ids_kept_with_text_input(
+async def test_responses_rendered_prompt_kept_with_text_input(
     monkeypatch: pytest.MonkeyPatch,
 ):
     request = ResponsesRequest(
@@ -690,7 +697,7 @@ async def test_responses_kv_transfer_prompt_token_ids_kept_with_text_input(
             {"role": "user", "content": [{"type": "input_text", "text": "hi"}]},
             {"role": "assistant", "content": "ok"},
         ],
-        kv_transfer_params={"prompt_token_ids": _REUSED_IDS},
+        kv_transfer_params={"rendered_prompt": _REUSED_PROMPT},
     )
 
     _, engine_input = await _render_responses_with_reuse(request, monkeypatch)
