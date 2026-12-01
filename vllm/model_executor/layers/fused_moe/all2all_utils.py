@@ -496,6 +496,7 @@ def maybe_make_prepare_finalize(
             top_k=moe.experts_per_token,
             hidden=moe.hidden_dim,
             device=torch.device("cuda", torch.accelerator.current_device_index()),
+            enable_eplb=moe.moe_parallel_config.enable_eplb,
         )
 
     elif moe.use_fi_rdma_kernels:

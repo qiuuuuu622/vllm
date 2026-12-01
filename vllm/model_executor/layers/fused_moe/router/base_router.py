@@ -252,6 +252,7 @@ class BaseRouter(FusedMoERouter):
         topk_indices_dtype: torch.dtype | None = None,
         *,
         input_ids: torch.Tensor | None = None,
+        skip_eplb: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Route the input hidden states to the top-k experts based on the
         router logits.
@@ -259,7 +260,7 @@ class BaseRouter(FusedMoERouter):
         This method implements the template method pattern:
         1. Validates EPLB state
         2. Calls _compute_routing() to get topk_weights and topk_ids
-        3. Applies EPLB mapping if enabled
+        3. Applies EPLB mapping if enabled and not deferred (`skip_eplb`)
         4. Converts indices dtype if needed
 
         Returns:
@@ -284,8 +285,9 @@ class BaseRouter(FusedMoERouter):
         if self.capture_fn is not None:
             self.capture_fn(topk_ids)
 
-        # Step 3: Apply EPLB mapping
-        topk_ids = self._apply_eplb_mapping(topk_ids)
+        # Step 3: Apply EPLB mapping unless deferred to a fused prepare stage.
+        if not skip_eplb:
+            topk_ids = self._apply_eplb_mapping(topk_ids)
 
         # Step 4: Convert indices dtype
         topk_ids = self._convert_indices_dtype(topk_ids, topk_indices_dtype)
