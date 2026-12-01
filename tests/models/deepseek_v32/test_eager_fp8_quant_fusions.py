@@ -529,3 +529,65 @@ def test_attention_shared_q_c_and_dcp_o_proj_fp8(monkeypatch):
     assert v_up_calls[-1]["out"] is None
     assert v_up_calls[-1]["out_fp8"] is not None
     assert isinstance(attn.o_proj.seen[-1], QuantizedActivation)
+
+
+@pytest.mark.parametrize("has_indexer", [False, True])
+def test_attention_sp_pack_widths_and_dispatch(monkeypatch, has_indexer: bool):
+    """DeepseekV32Attention advertises packed uint8 widths and routes SP pack."""
+    from vllm.distributed.device_communicators.flashinfer_pcie_ipc_all_reduce import (
+        all_gather_widths,
+    )
+
+    attn = object.__new__(v32_attn_mod.DeepseekV32Attention)
+    torch.nn.Module.__init__(attn)
+    attn.layer_name = "layer3"
+    attn._tp_size = 8
+    attn._is_mtp_layer = False
+    attn.sequence_parallel_moe = True
+    monkeypatch.setattr(attn, "supports_dense_mha_prefill", False)
+    attn.q_lora_rank = 2048
+    attn.kv_lora_rank = 512
+    attn.qk_nope_head_dim = 192
+    attn.qk_rope_head_dim = 64
+    attn.qk_head_dim = 256
+    attn.v_head_dim = 256
+    attn.num_local_heads = 8
+    attn.dcp_q_replicate = True
+    attn.skip_topk = False
+    attn.use_pcp = False
+    attn.hisparse_cache = None
+    attn._fuse_mla_cache_write = False
+    attn.kv_cache_dtype = "nvfp4_ds_mla"
+    attn.attn_backend = SimpleNamespace(get_name=lambda: "FLASHINFER_MLA_SPARSE_SM120")
+    attn.q_a_layernorm = RMSNorm(2048)
+    attn.kv_a_layernorm = RMSNorm(512)
+    attn.q_b_proj = _DummyLinear(2048, fp8=True)
+    attn.rotary_emb = SimpleNamespace(cos_sin_cache=torch.ones((16, 64)))
+    attn.indexer = (
+        SimpleNamespace(head_dim=128, n_head=32, wq_b=_DummyLinear(4096, fp8=True))
+        if has_indexer
+        else None
+    )
+
+    monkeypatch.setattr(v32_attn_mod, "HAS_TRITON", True)
+    monkeypatch.setattr(v32_attn_mod.current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(
+        v32_attn_mod.current_platform, "has_device_capability", lambda cap: True
+    )
+    monkeypatch.setattr(
+        v32_attn_mod, "can_pdl_fp8_token_quant", lambda consumer, dim: True
+    )
+    monkeypatch.setattr(v32_attn_mod.envs, "VLLM_BATCH_INVARIANT", False)
+
+    expected_bytes = 2800 if has_indexer else 2480
+    assert attn.tp_all_gather_widths == ((expected_bytes, torch.uint8),)
+    assert all_gather_widths([attn], torch.bfloat16) == {expected_bytes // 2}
+
+    # MTP layer advertises both non-indexer and indexer packed widths.
+    if has_indexer:
+        attn._is_mtp_layer = True
+        assert attn.tp_all_gather_widths == (
+            (2480, torch.uint8),
+            (2800, torch.uint8),
+        )
+        assert all_gather_widths([attn], torch.bfloat16) == {1240, 1400}

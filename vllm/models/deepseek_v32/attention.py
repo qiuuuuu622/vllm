@@ -12,7 +12,10 @@ from vllm.compilation.breakable_cudagraph import (
     eager_break_during_capture,
 )
 from vllm.config import CacheConfig, CUDAGraphMode, VllmConfig
-from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.distributed import (
+    get_tensor_model_parallel_rank,
+    get_tensor_model_parallel_world_size,
+)
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention import MLAAttention
@@ -63,7 +66,16 @@ from vllm.models.deepseek_v32.common.kernels import (
     fused_norm_rope,
     fused_q,
 )
+from vllm.models.deepseek_v32.common.sp_pack import (
+    PACK_KV_FP8_DS_MLA,
+    PACK_KV_NONE,
+    PACK_KV_NVFP4_SM120,
+    compute_sp_qkv_pack_spec,
+    pack_sp_qkv_rows,
+    unpack_sp_qkv_and_cache,
+)
 from vllm.platforms import current_platform
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.math_utils import next_power_of_2
 from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadata
 from vllm.v1.attention.ops.dcp_v_first_int8_rs_fp8_reduce import (
@@ -300,24 +312,13 @@ class DeepseekV32Attention(MLAAttention):
         self.qk_head_dim = qk_head_dim
         self.indexer = indexer
         self.topk_indices_buffer = topk_indices_buffer
+        self._tp_size = tp_size
+        self._is_mtp_layer = is_mtp_layer
 
         parallel_config = vllm_config.parallel_config
         self.sequence_parallel_moe = (
             current_platform.is_cuda() and parallel_config.use_sequence_parallel_moe
         )
-        if tp_size > 1 and (
-            self.sequence_parallel_moe or envs.VLLM_RESIDUAL_SP_MIN_TOKENS > 0
-        ):
-            qkv_lora_width = q_lora_rank + kv_lora_rank + qk_rope_head_dim
-            if self.indexer is None:
-                self.tp_all_gather_widths: tuple[int, ...] = (qkv_lora_width,)
-            else:
-                kw_width = self.indexer.head_dim + self.indexer.n_head
-                self.tp_all_gather_widths = (
-                    (qkv_lora_width, qkv_lora_width + kw_width)
-                    if is_mtp_layer
-                    else (qkv_lora_width + kw_width,)
-                )
 
         self.skip_topk = False
         enable_short_prefill_scoring_skip = (
@@ -492,6 +493,115 @@ class DeepseekV32Attention(MLAAttention):
             ql_nope = q_nope
         return q_nope, q_pe, ql_nope, mqa_q_buf, q_pe_out
 
+    def _sp_pack_kv_mode(
+        self,
+        layer_attn_metadata: "MLACommonMetadata | None",
+    ) -> int:
+        if (
+            not HAS_TRITON
+            or not current_platform.is_cuda()
+            or envs.VLLM_BATCH_INVARIANT
+            or self.use_pcp
+            or getattr(self, "hisparse_cache", None) is not None
+            or self.kv_lora_rank != 512
+            or self.qk_rope_head_dim != 64
+            or self.kv_a_layernorm.variance_size_override is not None
+            or not self.kv_a_layernorm.weight.is_contiguous()
+            or self.rotary_emb.cos_sin_cache.stride(-1) != 1
+        ):
+            return PACK_KV_NONE
+        if layer_attn_metadata is not None and self._use_sparse_mha(
+            layer_attn_metadata
+        ):
+            return PACK_KV_NONE
+        if self.kv_cache_dtype == "nvfp4_ds_mla" and not self._fuse_mla_cache_write:
+            attn_backend = getattr(self, "attn_backend", None)
+            if (
+                attn_backend is not None
+                and attn_backend.get_name() == "FLASHINFER_MLA_SPARSE_SM120"
+            ):
+                return PACK_KV_NVFP4_SM120
+        if self.kv_cache_dtype == "fp8_ds_mla" and self._fuse_mla_cache_write:
+            return PACK_KV_FP8_DS_MLA
+        return PACK_KV_NONE
+
+    def _can_pack_sp_q_fp8(self, has_indexer: bool) -> bool:
+        q_lora_rank = self.q_lora_rank
+        if not (
+            HAS_TRITON
+            and current_platform.is_cuda()
+            and current_platform.has_device_capability(90)
+            and not envs.VLLM_BATCH_INVARIANT
+            and q_lora_rank is not None
+            and q_lora_rank % 16 == 0
+            and self.q_a_layernorm.variance_size_override is None
+            and self.q_a_layernorm.weight.is_contiguous()
+            and can_pdl_fp8_token_quant(self.q_b_proj, q_lora_rank)
+        ):
+            return False
+        if not has_indexer:
+            return True
+        return self.indexer is not None and can_pdl_fp8_token_quant(
+            self.indexer.wq_b, q_lora_rank
+        )
+
+    @property
+    def tp_all_gather_widths(self) -> tuple[int | tuple[int, torch.dtype], ...]:
+        """Shard widths of this layer's SP all-gather for PCIe IPC setup."""
+        q_lora_rank = self.q_lora_rank
+        if not (
+            q_lora_rank is not None
+            and getattr(self, "_tp_size", 1) > 1
+            and (self.sequence_parallel_moe or envs.VLLM_RESIDUAL_SP_MIN_TOKENS > 0)
+        ):
+            return ()
+        qkv_lora_width = q_lora_rank + self.kv_lora_rank + self.qk_rope_head_dim
+        if self.indexer is None:
+            idx_modes: tuple[bool, ...] = (False,)
+        elif getattr(self, "_is_mtp_layer", False):
+            idx_modes = (False, True)
+        else:
+            idx_modes = (True,)
+        pack_kv_mode = self._sp_pack_kv_mode(None)
+        widths: list[int | tuple[int, torch.dtype]] = []
+        for has_idx in idx_modes:
+            kw_dim = (
+                self.indexer.head_dim + self.indexer.n_head
+                if (has_idx and self.indexer is not None)
+                else 0
+            )
+            pack_q_fp8 = self._can_pack_sp_q_fp8(has_idx)
+            if pack_q_fp8 or pack_kv_mode != PACK_KV_NONE:
+                spec = compute_sp_qkv_pack_spec(
+                    q_dim=q_lora_rank,
+                    kv_dim=self.kv_lora_rank,
+                    pe_dim=self.qk_rope_head_dim,
+                    kw_dim=kw_dim,
+                    elem_bytes=2,
+                    pack_q_fp8=pack_q_fp8,
+                    pack_kv_mode=pack_kv_mode,
+                )
+                widths.append((spec.row_bytes, torch.uint8))
+                if pack_kv_mode != PACK_KV_NONE and getattr(
+                    self, "supports_dense_mha_prefill", False
+                ):
+                    if pack_q_fp8:
+                        no_kv_spec = compute_sp_qkv_pack_spec(
+                            q_dim=q_lora_rank,
+                            kv_dim=self.kv_lora_rank,
+                            pe_dim=self.qk_rope_head_dim,
+                            kw_dim=kw_dim,
+                            elem_bytes=2,
+                            pack_q_fp8=True,
+                            pack_kv_mode=PACK_KV_NONE,
+                        )
+                        widths.append((no_kv_spec.row_bytes, torch.uint8))
+                    else:
+                        widths.append(qkv_lora_width + kw_dim)
+            else:
+                widths.append(qkv_lora_width + kw_dim)
+        return tuple(dict.fromkeys(widths))
+
     def _should_prepare_mqa_query(
         self,
         attn_metadata: "MLACommonMetadata | None",
@@ -549,7 +659,9 @@ class DeepseekV32Attention(MLAAttention):
             hidden_states_quant if hidden_states_quant is not None else hidden_states
         )
         qkv_lora = self.fused_qkv_a_proj(qkv_in)[0]
-        if self.indexer is not None and not self.skip_topk:
+        has_indexer = self.indexer is not None and not self.skip_topk
+        if has_indexer:
+            assert self.indexer is not None
             assert isinstance(hidden_states, torch.Tensor)
             kw = self.indexer.wk_weights_proj(hidden_states)[0]
         else:
@@ -564,30 +676,140 @@ class DeepseekV32Attention(MLAAttention):
             in_dtype = hidden_states.dtype
             in_device = hidden_states.device
 
-        # SP-MoE also shards one-token batches, whose row counts are equal.
-        if self.sequence_parallel_moe or in_num_tokens < positions.shape[0]:
-            # Gather the smaller replicated projections, keeping TP weights intact.
-            projected = qkv_lora if kw is None else torch.cat((qkv_lora, kw), dim=-1)
-            projected = sp_all_gather(projected.contiguous())[: positions.shape[0]]
-            if kw is None:
-                qkv_lora = projected
-            else:
-                qkv_lora, kw = projected.split(
-                    [qkv_lora.shape[-1], kw.shape[-1]], dim=-1
-                )
-
-        q_c, kv_c, k_pe = qkv_lora.split(
-            [self.q_lora_rank, self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
+        forward_context = get_forward_context()
+        slot_mapping = forward_context.slot_mapping
+        assert isinstance(slot_mapping, dict)
+        mla_slot = slot_mapping.get(self.layer_name)
+        indexer_slot = (
+            slot_mapping.get(self.indexer.k_cache.prefix)
+            if self.indexer is not None
+            else None
         )
-        if kw is not None:
-            assert self.indexer is not None
-            index_k = kw[:, : self.indexer.head_dim]
-            index_weights = kw[:, self.indexer.head_dim :]
-        else:
-            index_k = None
-            index_weights = None
+        layer_attn_metadata, _, _, _ = get_attention_context(self.layer_name)
+        self.impl.prepare_for_batch(layer_attn_metadata)
+        prepare_mqa_query = self._should_prepare_mqa_query(
+            layer_attn_metadata, forward_context.cudagraph_runtime_mode
+        )
 
-        num_tokens = qkv_lora.shape[0]
+        # SP-MoE also shards one-token batches, whose row counts are equal.
+        sp_active = self.sequence_parallel_moe or in_num_tokens < positions.shape[0]
+        q_lora_rank = self.q_lora_rank
+        assert q_lora_rank is not None
+        q_c_can_fp8 = (
+            qkv_lora.is_cuda
+            and qkv_lora.dtype in (torch.bfloat16, torch.float16)
+            and current_platform.has_device_capability(90)
+        )
+        q_b_fp8 = q_c_can_fp8 and can_pdl_fp8_token_quant(self.q_b_proj, q_lora_rank)
+        wq_b_fp8 = (
+            q_c_can_fp8
+            and has_indexer
+            and self.indexer is not None
+            and can_pdl_fp8_token_quant(self.indexer.wq_b, q_lora_rank)
+        )
+        sp_pack_eligible = (
+            sp_active
+            and qkv_lora.is_cuda
+            and qkv_lora.dtype in (torch.bfloat16, torch.float16)
+            and qkv_lora.stride(-1) == 1
+            and (kw is None or kw.stride(-1) == 1)
+        )
+        pack_q_fp8 = (
+            sp_pack_eligible
+            and HAS_TRITON
+            and not envs.VLLM_BATCH_INVARIANT
+            and q_lora_rank % 16 == 0
+            and self.q_a_layernorm.variance_size_override is None
+            and self.q_a_layernorm.weight.is_contiguous()
+            and q_b_fp8
+            and (not has_indexer or wq_b_fp8)
+        )
+        pack_kv_mode = (
+            self._sp_pack_kv_mode(layer_attn_metadata)
+            if sp_pack_eligible
+            else PACK_KV_NONE
+        )
+
+        gathered_packed: torch.Tensor | None = None
+        pack_spec = None
+        q_c: torch.Tensor | None
+        kv_c: torch.Tensor | None
+        k_pe: torch.Tensor | None
+        index_k: torch.Tensor | None
+        index_weights: torch.Tensor | None
+        if sp_active and (pack_q_fp8 or pack_kv_mode != PACK_KV_NONE):
+            kw_dim = kw.shape[-1] if kw is not None else 0
+            pack_spec = compute_sp_qkv_pack_spec(
+                q_dim=q_lora_rank,
+                kv_dim=self.kv_lora_rank,
+                pe_dim=self.qk_rope_head_dim,
+                kw_dim=kw_dim,
+                elem_bytes=qkv_lora.element_size(),
+                pack_q_fp8=pack_q_fp8,
+                pack_kv_mode=pack_kv_mode,
+            )
+            packed = pack_sp_qkv_rows(
+                qkv_lora,
+                kw,
+                positions,
+                self.q_a_layernorm.weight,
+                self.q_a_layernorm.variance_epsilon,
+                self.kv_a_layernorm.weight,
+                self.kv_a_layernorm.variance_epsilon,
+                self.rotary_emb.cos_sin_cache,
+                get_tensor_model_parallel_rank(),
+                pack_spec,
+            )
+            gathered_packed = sp_all_gather(packed)[: positions.shape[0]]
+            num_tokens = gathered_packed.shape[0]
+            gathered_act = gathered_packed.view(qkv_lora.dtype)
+            q_c = None if pack_q_fp8 else gathered_act[:, : self.q_lora_rank]
+            if pack_kv_mode != PACK_KV_NONE:
+                kv_c = None
+                k_pe = None
+            else:
+                kv_base = pack_spec.kv_off // pack_spec.elem_bytes
+                kv_c = gathered_act[:, kv_base : kv_base + self.kv_lora_rank]
+                k_pe = gathered_act[
+                    :,
+                    kv_base + self.kv_lora_rank : kv_base
+                    + self.kv_lora_rank
+                    + self.qk_rope_head_dim,
+                ]
+            if has_indexer:
+                assert self.indexer is not None
+                kw_base = pack_spec.kw_off // pack_spec.elem_bytes
+                kw_view = gathered_act[:, kw_base : kw_base + pack_spec.kw_dim]
+                index_k = kw_view[:, : self.indexer.head_dim]
+                index_weights = kw_view[:, self.indexer.head_dim :]
+            else:
+                index_k = None
+                index_weights = None
+        else:
+            if sp_active:
+                # Gather the smaller replicated projections, keeping TP weights intact.
+                projected = (
+                    qkv_lora if kw is None else torch.cat((qkv_lora, kw), dim=-1)
+                )
+                projected = sp_all_gather(projected.contiguous())[: positions.shape[0]]
+                if kw is None:
+                    qkv_lora = projected
+                else:
+                    qkv_lora, kw = projected.split(
+                        [qkv_lora.shape[-1], kw.shape[-1]], dim=-1
+                    )
+            q_c, kv_c, k_pe = qkv_lora.split(
+                [self.q_lora_rank, self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
+            )
+            if kw is not None:
+                assert self.indexer is not None
+                index_k = kw[:, : self.indexer.head_dim]
+                index_weights = kw[:, self.indexer.head_dim :]
+            else:
+                index_k = None
+                index_weights = None
+            num_tokens = qkv_lora.shape[0]
+
         o_proj_dim = self.num_local_heads * self.v_head_dim
         output: torch.Tensor | None
         output_qa: QuantizedActivation | None
@@ -613,34 +835,27 @@ class DeepseekV32Attention(MLAAttention):
                 device=in_device,
             )
             output_qa = None
-        forward_context = get_forward_context()
-        slot_mapping = forward_context.slot_mapping
-        assert isinstance(slot_mapping, dict)
-        mla_slot = slot_mapping.get(self.layer_name)
-        indexer_slot = (
-            slot_mapping.get(self.indexer.k_cache.prefix)
-            if self.indexer is not None
-            else None
-        )
-        layer_attn_metadata, _, _, _ = get_attention_context(self.layer_name)
-        self.impl.prepare_for_batch(layer_attn_metadata)
 
-        prepare_mqa_query = self._should_prepare_mqa_query(
-            layer_attn_metadata, forward_context.cudagraph_runtime_mode
-        )
-        if self.indexer is not None and not self.skip_topk:
-            has_indexer = True
+        if has_indexer:
+            assert self.indexer is not None
             indexer_k_norm_w = self.indexer.k_norm.weight
             indexer_k_norm_bias = self.indexer.k_norm.bias
             indexer_k_norm_eps = self.indexer.k_norm.eps
             indexer_k_rope_cos_sin_cache = self.indexer_rope_emb.cos_sin_cache
             indexer_cache_shuffled = self.indexer.k_cache.uses_shuffled_layout
             indexer_k_cache = None if self.use_pcp else self.indexer.k_cache.kv_cache
-            index_k_out = torch.empty_like(index_k) if self.use_pcp else None
+            index_k_out = (
+                torch.empty(
+                    (num_tokens, self.indexer.head_dim),
+                    dtype=qkv_lora.dtype,
+                    device=in_device,
+                )
+                if self.use_pcp
+                else None
+            )
             indexer_softmax_scale = self.indexer.softmax_scale
             indexer_n_head_scale = self.indexer.n_head**-0.5
         else:
-            has_indexer = False
             indexer_k_norm_w = None
             indexer_k_norm_bias = None
             indexer_k_norm_eps = 1e-6
@@ -658,83 +873,116 @@ class DeepseekV32Attention(MLAAttention):
             mla_slot = None
             indexer_slot = None
         else:
-            mla_kv_cache = self.kv_cache if self._fuse_mla_cache_write else None
+            mla_kv_cache = (
+                self.kv_cache
+                if (self._fuse_mla_cache_write or pack_kv_mode != PACK_KV_NONE)
+                else None
+            )
             mla_k_scale = self._k_scale
 
-        q_c_dim = q_c.shape[1]
-        q_c_can_fp8 = (
-            q_c.is_cuda
-            and q_c.dtype in (torch.bfloat16, torch.float16)
-            and current_platform.has_device_capability(90)
-        )
-        q_b_fp8 = q_c_can_fp8 and can_pdl_fp8_token_quant(self.q_b_proj, q_c_dim)
-        wq_b_fp8 = (
-            q_c_can_fp8
-            and has_indexer
-            and self.indexer is not None
-            and can_pdl_fp8_token_quant(self.indexer.wq_b, q_c_dim)
-        )
-        quantize_q_c = q_b_fp8 or wq_b_fp8
-        write_q_c_bf16 = (not q_b_fp8) or (has_indexer and not wq_b_fp8)
         q_c_fp8: torch.Tensor | None = None
         q_c_qa: QuantizedActivation | None = None
-        norm_rope_extra: dict[str, Any] = {}
-        if quantize_q_c:
-            q_c_fp8 = torch.empty(
-                (num_tokens, self.q_lora_rank),
-                dtype=torch.float8_e4m3fn,
-                device=in_device,
-            )
-            q_c_scale = torch.empty(
-                (num_tokens, 1), dtype=torch.float32, device=in_device
-            )
-            q_c_qa = QuantizedActivation(
-                data=q_c_fp8,
-                scale=q_c_scale,
-                orig_dtype=q_c.dtype,
-                orig_shape=q_c.shape,
-                quant_key=kFp8DynamicTokenSym,
-            )
-            norm_rope_extra["q_c_fp8_out"] = q_c_fp8
-            norm_rope_extra["q_c_scale_out"] = q_c_scale
-            norm_rope_extra["write_q_c_out"] = write_q_c_bf16
+        q_c_bf16: torch.Tensor | None = None
+        kv_c_out: torch.Tensor | None = None
+        k_pe_out: torch.Tensor | None = None
+        wrote_mla_cache = pack_kv_mode != PACK_KV_NONE
 
-        kv_c_out = torch.empty_like(kv_c)
-        k_pe_out = torch.empty_like(k_pe)
-        assert self.topk_indices_buffer is not None
-        q_c_bf16 = fused_norm_rope(
-            positions,
-            q_c,
-            self.q_a_layernorm.weight,
-            self.q_a_layernorm.variance_epsilon,
-            kv_c,
-            self.kv_a_layernorm.weight,
-            self.kv_a_layernorm.variance_epsilon,
-            k_pe,
-            self.rotary_emb.cos_sin_cache,
-            index_k,
-            indexer_k_norm_w,
-            indexer_k_norm_bias,
-            indexer_k_norm_eps,
-            indexer_k_rope_cos_sin_cache,
-            dbo_token_rows(self.topk_indices_buffer),
-            slot_mapping=mla_slot,
-            indexer_slot_mapping=indexer_slot,
-            indexer_k_cache=indexer_k_cache,
-            indexer_cache_shuffled=indexer_cache_shuffled,
-            mla_kv_cache=mla_kv_cache,
-            mla_kv_cache_dtype=self.kv_cache_dtype,
-            mla_k_scale=mla_k_scale,
-            skip_scale=self._k_scale_float == 1.0,
-            has_indexer=has_indexer,
-            index_rope_interleave=self._index_rope_interleave,
-            kv_c_out=kv_c_out,
-            k_pe_out=k_pe_out,
-            index_k_out=index_k_out,
-            **norm_rope_extra,
-        )
+        if (
+            gathered_packed is not None
+            and pack_spec is not None
+            and not has_indexer
+            and pack_q_fp8
+            and pack_kv_mode != PACK_KV_NONE
+        ):
+            q_c_qa = unpack_sp_qkv_and_cache(
+                gathered_packed,
+                pack_spec,
+                qkv_lora.dtype,
+                mla_kv_cache,
+                mla_slot,
+            )
+            q_c_fp8 = q_c_qa.data
+        else:
+            quantize_q_c = q_b_fp8 or wq_b_fp8
+            write_q_c_bf16 = (not q_b_fp8) or (has_indexer and not wq_b_fp8)
+            norm_rope_extra: dict[str, Any] = {}
+            if quantize_q_c:
+                q_c_fp8 = torch.empty(
+                    (num_tokens, self.q_lora_rank),
+                    dtype=torch.float8_e4m3fn,
+                    device=in_device,
+                )
+                q_c_scale = torch.empty(
+                    (num_tokens, 1), dtype=torch.float32, device=in_device
+                )
+                q_c_qa = QuantizedActivation(
+                    data=q_c_fp8,
+                    scale=q_c_scale,
+                    orig_dtype=qkv_lora.dtype,
+                    orig_shape=torch.Size((num_tokens, self.q_lora_rank)),
+                    quant_key=kFp8DynamicTokenSym,
+                )
+                norm_rope_extra["q_c_fp8_out"] = q_c_fp8
+                norm_rope_extra["q_c_scale_out"] = q_c_scale
+                norm_rope_extra["write_q_c_out"] = write_q_c_bf16
+            if gathered_packed is not None and pack_spec is not None:
+                if pack_q_fp8:
+                    norm_rope_extra["prepacked_q_u8"] = gathered_packed
+                    norm_rope_extra["prepacked_q_scale_off"] = pack_spec.scale_off
+                if pack_kv_mode != PACK_KV_NONE:
+                    norm_rope_extra["prepacked_kv_u8"] = gathered_packed[
+                        :, pack_spec.kv_off : pack_spec.kv_off + pack_spec.kv_bytes
+                    ]
+            if pack_kv_mode == PACK_KV_NONE:
+                kv_c_out = torch.empty(
+                    (num_tokens, self.kv_lora_rank),
+                    dtype=qkv_lora.dtype,
+                    device=in_device,
+                )
+                k_pe_out = torch.empty(
+                    (num_tokens, self.qk_rope_head_dim),
+                    dtype=qkv_lora.dtype,
+                    device=in_device,
+                )
+            assert self.topk_indices_buffer is not None
+            q_c_bf16 = fused_norm_rope(
+                positions,
+                q_c,
+                self.q_a_layernorm.weight,
+                self.q_a_layernorm.variance_epsilon,
+                kv_c,
+                self.kv_a_layernorm.weight,
+                self.kv_a_layernorm.variance_epsilon,
+                k_pe,
+                self.rotary_emb.cos_sin_cache,
+                index_k,
+                indexer_k_norm_w,
+                indexer_k_norm_bias,
+                indexer_k_norm_eps,
+                indexer_k_rope_cos_sin_cache,
+                dbo_token_rows(self.topk_indices_buffer),
+                slot_mapping=mla_slot,
+                indexer_slot_mapping=indexer_slot,
+                indexer_k_cache=indexer_k_cache,
+                indexer_cache_shuffled=indexer_cache_shuffled,
+                mla_kv_cache=mla_kv_cache,
+                mla_kv_cache_dtype=self.kv_cache_dtype,
+                mla_k_scale=mla_k_scale,
+                skip_scale=self._k_scale_float == 1.0,
+                has_indexer=has_indexer,
+                index_rope_interleave=self._index_rope_interleave,
+                kv_c_out=kv_c_out,
+                k_pe_out=k_pe_out,
+                index_k_out=index_k_out,
+                **norm_rope_extra,
+            )
 
-        if not self._fuse_mla_cache_write and mla_slot is not None:
+        if (
+            not wrote_mla_cache
+            and not self._fuse_mla_cache_write
+            and mla_slot is not None
+        ):
+            assert kv_c_out is not None and k_pe_out is not None
             self.update_kv_cache(
                 kv_c_out,
                 k_pe_out,
