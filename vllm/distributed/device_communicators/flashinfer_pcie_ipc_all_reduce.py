@@ -11,6 +11,7 @@ also owns all-gather and reduce-scatter workspaces for the sequence-parallel
 hand-offs, sized to the CUDA Graph buckets split across the ranks.
 """
 
+import inspect
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
@@ -222,6 +223,33 @@ except ImportError:
     _pcie_ipc_ag_rs_available = False
 
 
+def _resolve_rs_codec(requested: str | None = None) -> str:
+    import vllm.envs as envs
+
+    raw = envs.VLLM_PCIE_IPC_RS_CODEC if requested is None else requested
+    codec = (raw or "bf16").strip().lower()
+    if codec == "int8" and envs.VLLM_BATCH_INVARIANT:
+        logger.warning_once(
+            "VLLM_PCIE_IPC_RS_CODEC=int8 is disabled under VLLM_BATCH_INVARIANT; "
+            "using native precision for PCIe IPC reduce-scatter."
+        )
+        return "bf16"
+    return codec
+
+
+def _rs_workspace_supports_int8() -> bool:
+    ws_cls = getattr(flashinfer_comm, "PcieIpcReduceScatterWorkspace", None)
+    if ws_cls is None:
+        return False
+    supported = getattr(ws_cls, "SUPPORTED_CODECS", ())
+    if isinstance(supported, (tuple, list, set, frozenset)) and "int8" in supported:
+        return True
+    try:
+        return "codec" in inspect.signature(ws_cls).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 def _eligible(
     collective: str, available: bool, world_size: int, tune_group: ProcessGroup
 ) -> bool:
@@ -310,6 +338,7 @@ class FlashInferPcieIpcAllReduce:
         self.rs_widths: frozenset[int] = frozenset()
         self.rs_envelope: dict[int, EnvelopeDecision] = {}
         self.rs_max_rows: dict[int, int] = {}
+        self.rs_codec: str = "bf16"
         self.dtype: torch.dtype | None = None
         # Setup is deferred until kernel_warmup, where the model hidden size and
         # exact CUDA Graph buckets are known. Until then dispatch falls through.
@@ -530,6 +559,7 @@ class FlashInferPcieIpcAllReduce:
             rows_for_width = min(batches[-1], shard_cap_numel // width)
             if rows_for_width >= 1:
                 rs_cap_rows[width] = max(rs_cap_rows.get(width, 0), rows_for_width)
+        self.rs_codec = "bf16"
         if rs_cap_rows:
             rs_widths_sorted = sorted(rs_cap_rows)
             rs_max_numel = max(rows * w for w, rows in rs_cap_rows.items())
@@ -545,17 +575,41 @@ class FlashInferPcieIpcAllReduce:
                 rs_tune_batches = tuple(r for r in sp_rows if r <= sp_rs_limit) or (
                     sp_rs_limit,
                 )
+            rs_codec = _resolve_rs_codec()
+            if rs_codec == "int8":
+                if self.world_size != 8 or self.dtype != torch.bfloat16:
+                    logger.warning_once(
+                        "VLLM_PCIE_IPC_RS_CODEC=int8 requires TP8 bfloat16 "
+                        "(got TP%d %s); using native precision for PCIe IPC "
+                        "reduce-scatter.",
+                        self.world_size,
+                        self.dtype,
+                    )
+                    rs_codec = "bf16"
+                elif not _rs_workspace_supports_int8():
+                    logger.warning_once(
+                        "VLLM_PCIE_IPC_RS_CODEC=int8 was requested, but this "
+                        "FlashInfer build does not provide INT8 PCIe IPC "
+                        "reduce-scatter; using native precision."
+                    )
+                    rs_codec = "bf16"
+            rs_cache_stem = (
+                "reducescatter_int8" if rs_codec == "int8" else "reducescatter"
+            )
             rs_cache_path = tune_cache.with_name(
-                tune_cache.name.replace("allreduce", "reducescatter")
+                tune_cache.name.replace("allreduce", rs_cache_stem)
             )
             rs_cache = str(rs_cache_path)
-            rs_ws = flashinfer_comm.PcieIpcReduceScatterWorkspace(
-                group=self.group,
-                max_numel=rs_max_numel,
-                dtype=self.dtype,
-                tune_batches=rs_tune_batches,
-                tune_cache=rs_cache,
-            )
+            rs_kwargs: dict[str, Any] = {
+                "group": self.group,
+                "max_numel": rs_max_numel,
+                "dtype": self.dtype,
+                "tune_batches": rs_tune_batches,
+                "tune_cache": rs_cache,
+            }
+            if rs_codec == "int8":
+                rs_kwargs["codec"] = "int8"
+            rs_ws = flashinfer_comm.PcieIpcReduceScatterWorkspace(**rs_kwargs)
             if self.world_size == 8 and not getattr(rs_ws, "ordered_4plus4", True):
                 logger.warning_once(
                     "FlashInfer PCIe IPC reduce-scatter requires ordered 4+4 "
@@ -564,6 +618,11 @@ class FlashInferPcieIpcAllReduce:
                 rs_ws.destroy()
             else:
                 self.rs_workspace = rs_ws
+                self.rs_codec = (
+                    "int8"
+                    if rs_codec == "int8" and getattr(rs_ws, "int8_enabled", True)
+                    else "bf16"
+                )
                 torch.accelerator.synchronize(self.device)
                 rs_ws.rebind_stream()
                 rs_ws.tune(rs_widths_sorted, cache=rs_cache)
@@ -600,9 +659,10 @@ class FlashInferPcieIpcAllReduce:
 
         logger.info_once(
             "Initialized FlashInfer PCIe IPC all-gather/reduce-scatter for TP%d, "
-            "sp_ag_max_rows=%d, rs_widths=%s, rs_max_rows=%s.",
+            "sp_ag_max_rows=%d, rs_codec=%s, rs_widths=%s, rs_max_rows=%s.",
             self.world_size,
             self.sp_ag_max_rows if self.ag_workspace is not None else 0,
+            self.rs_codec,
             tuple(sorted(self.rs_widths)),
             tuple(self.rs_max_rows.get(w, 0) for w in sorted(self.rs_widths)),
         )
