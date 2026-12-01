@@ -2,12 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from enum import Enum
 from math import prod
-from typing import Any, final
+from typing import TYPE_CHECKING, Any, final
 
 import torch
+
+if TYPE_CHECKING:
+    from vllm.distributed.eplb.eplb_state import EplbLayerState
 
 import vllm.envs as envs
 from vllm.logger import init_logger
@@ -332,6 +336,17 @@ class FusedMoEPrepareAndFinalize(ABC):
         the consumer takes over.
         """
         return False
+
+    def supports_fused_eplb(self) -> bool:
+        """Whether `prepare` fuses EPLB replica mapping and load recording
+        when an `EplbLayerState` is bound via `bind_eplb_state`."""
+        return False
+
+    def bind_eplb_state(
+        self, eplb_state: "EplbLayerState"
+    ) -> AbstractContextManager[None]:
+        """Bind `eplb_state` for the enclosed `prepare` call on this thread."""
+        raise NotImplementedError
 
 
 # TODO: pass FusedMoEParallelConfig in as ctor parameter?

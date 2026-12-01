@@ -38,6 +38,7 @@ from vllm.model_executor.layers.fused_moe.routed_experts import (
     RoutedExperts,
 )
 from vllm.model_executor.layers.fused_moe.router.base_router import (
+    BaseRouter,
     get_moe_padding_mask,
 )
 from vllm.model_executor.layers.fused_moe.router.fused_moe_router import (
@@ -694,27 +695,55 @@ class MoERunner(MoERunnerInterface):
         else:
             assert hidden_states_scale is None
             # Modular kernels: select experts first, then call routed_experts
+            moe_kernel = self._quant_method.moe_kernel
+            prepare_finalize = (
+                moe_kernel.prepare_finalize if moe_kernel is not None else None
+            )
+            eplb_state = self.router.eplb_state
             routed = (
                 self.routing_front(self, hidden_states, router_logits, input_ids)
                 if self.routing_front is not None
                 else None
             )
+            fuse_eplb = (
+                routed is None
+                and eplb_state is not None
+                and isinstance(self.router, BaseRouter)
+                and self.router._routing_replay_out is None
+                and getattr(self.routed_experts, "expert_substitution", None) is None
+                and prepare_finalize is not None
+                and prepare_finalize.supports_fused_eplb()
+            )
             if routed is None:
-                routed = self.router.select_experts(
-                    hidden_states=hidden_states,
-                    router_logits=router_logits,
-                    topk_indices_dtype=self._quant_method.topk_indices_dtype,
-                    input_ids=input_ids,
-                )
+                if fuse_eplb:
+                    routed = self.router.select_experts(
+                        hidden_states=hidden_states,
+                        router_logits=router_logits,
+                        topk_indices_dtype=self._quant_method.topk_indices_dtype,
+                        input_ids=input_ids,
+                        skip_eplb=True,
+                    )
+                else:
+                    routed = self.router.select_experts(
+                        hidden_states=hidden_states,
+                        router_logits=router_logits,
+                        topk_indices_dtype=self._quant_method.topk_indices_dtype,
+                        input_ids=input_ids,
+                    )
             topk_weights, topk_ids = routed
 
-            fused_out = self.routed_experts.forward_modular(
-                x=hidden_states,
-                topk_weights=topk_weights,
-                topk_ids=topk_ids,
-                shared_experts=self._shared_experts,
-                shared_experts_input=shared_experts_input,
-            )
+            with (
+                prepare_finalize.bind_eplb_state(eplb_state)
+                if fuse_eplb and prepare_finalize is not None and eplb_state is not None
+                else nullcontext()
+            ):
+                fused_out = self.routed_experts.forward_modular(
+                    x=hidden_states,
+                    topk_weights=topk_weights,
+                    topk_ids=topk_ids,
+                    shared_experts=self._shared_experts,
+                    shared_experts_input=shared_experts_input,
+                )
 
         if shared_experts_overlapping:
             assert self._shared_experts is not None

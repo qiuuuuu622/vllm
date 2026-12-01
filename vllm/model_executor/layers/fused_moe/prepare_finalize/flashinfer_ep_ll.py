@@ -25,12 +25,16 @@ created on, while vLLM warms up and captures on another one; every eager call
 therefore orders the two streams around the transport.
 """
 
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
 from vllm.model_executor.layers.fused_moe.prepare_finalize.flashinfer_ep_ll_kernels import (  # noqa: E501
     _STAGE_EP_LL_ROUTING_KERNEL,
@@ -138,6 +142,7 @@ class FlashInferEPLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         top_k: int,
         hidden: int,
         device: torch.device,
+        enable_eplb: bool = False,
     ):
         super().__init__()
         pool = _POOLS.get(id(fleet))
@@ -149,9 +154,12 @@ class FlashInferEPLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         self.max_tokens_per_rank = max_tokens_per_rank
         self.num_dispatchers_ = num_dispatchers
         self._step: tuple[_BoundHandle, int, bool] | None = None
+        self._eplb_tls = threading.local()
         self._launch_pdl = current_platform.is_arch_support_pdl()
         if current_platform.is_cuda():
-            _STAGE_EP_LL_ROUTING_KERNEL.register_warmup(top_k=top_k)
+            _STAGE_EP_LL_ROUTING_KERNEL.register_warmup(
+                top_k=top_k, enable_eplb=enable_eplb
+            )
 
     def num_dispatchers(self) -> int:
         return self.num_dispatchers_
@@ -167,12 +175,24 @@ class FlashInferEPLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         return self.max_tokens_per_rank
 
     def topk_indices_dtype(self) -> torch.dtype | None:
-        # The router and EPLB map int32 ids in one kernel; copying them into
-        # the handle's int64 buffer converts them.
+        # The router produces int32 ids; stage_ep_ll_routing converts them into
+        # the handle's int64 buffer and fuses EPLB mapping when enabled.
         return torch.int32
 
     def supports_async(self) -> bool:
         return False
+
+    def supports_fused_eplb(self) -> bool:
+        return True
+
+    @contextmanager
+    def bind_eplb_state(self, eplb_state: EplbLayerState) -> Iterator[None]:
+        prev = getattr(self._eplb_tls, "state", None)
+        self._eplb_tls.state = eplb_state
+        try:
+            yield
+        finally:
+            self._eplb_tls.state = prev
 
     @staticmethod
     def _enter_transport(bound: _BoundHandle) -> torch.cuda.Stream | None:
@@ -245,6 +265,7 @@ class FlashInferEPLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             topk_weights,
             bound.topk_ids,
             bound.topk_weights,
+            eplb_state=getattr(self._eplb_tls, "state", None),
             launch_pdl=self._launch_pdl,
         )
         self._step = (bound, num_tokens, exact)
