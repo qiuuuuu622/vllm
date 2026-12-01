@@ -226,12 +226,12 @@ except ImportError:
 def _resolve_rs_codec(requested: str | None = None) -> str:
     import vllm.envs as envs
 
-    raw = envs.VLLM_PCIE_IPC_RS_CODEC if requested is None else requested
-    codec = (raw or "bf16").strip().lower()
+    codec = (requested or "bf16").strip().lower()
     if codec == "int8" and envs.VLLM_BATCH_INVARIANT:
         logger.warning_once(
-            "VLLM_PCIE_IPC_RS_CODEC=int8 is disabled under VLLM_BATCH_INVARIANT; "
-            "using native precision for PCIe IPC reduce-scatter."
+            "KernelConfig.pcie_ipc_rs_codec='int8' is disabled under "
+            "VLLM_BATCH_INVARIANT; using native precision for PCIe IPC "
+            "reduce-scatter."
         )
         return "bf16"
     return codec
@@ -318,6 +318,7 @@ class FlashInferPcieIpcAllReduce:
         tune_group: ProcessGroup,
         device: int | str | torch.device,
         all_gather_reduce_scatter: bool = False,
+        rs_codec: str = "bf16",
     ) -> None:
         self.disabled = True
         self.group = group
@@ -338,6 +339,7 @@ class FlashInferPcieIpcAllReduce:
         self.rs_widths: frozenset[int] = frozenset()
         self.rs_envelope: dict[int, EnvelopeDecision] = {}
         self.rs_max_rows: dict[int, int] = {}
+        self._requested_rs_codec: str = rs_codec
         self.rs_codec: str = "bf16"
         self.dtype: torch.dtype | None = None
         # Setup is deferred until kernel_warmup, where the model hidden size and
@@ -575,22 +577,22 @@ class FlashInferPcieIpcAllReduce:
                 rs_tune_batches = tuple(r for r in sp_rows if r <= sp_rs_limit) or (
                     sp_rs_limit,
                 )
-            rs_codec = _resolve_rs_codec()
+            rs_codec = _resolve_rs_codec(getattr(self, "_requested_rs_codec", "bf16"))
             if rs_codec == "int8":
                 if self.world_size != 8 or self.dtype != torch.bfloat16:
                     logger.warning_once(
-                        "VLLM_PCIE_IPC_RS_CODEC=int8 requires TP8 bfloat16 "
-                        "(got TP%d %s); using native precision for PCIe IPC "
-                        "reduce-scatter.",
+                        "KernelConfig.pcie_ipc_rs_codec='int8' requires TP8 "
+                        "bfloat16 (got TP%d %s); using native precision for "
+                        "PCIe IPC reduce-scatter.",
                         self.world_size,
                         self.dtype,
                     )
                     rs_codec = "bf16"
                 elif not _rs_workspace_supports_int8():
                     logger.warning_once(
-                        "VLLM_PCIE_IPC_RS_CODEC=int8 was requested, but this "
-                        "FlashInfer build does not provide INT8 PCIe IPC "
-                        "reduce-scatter; using native precision."
+                        "KernelConfig.pcie_ipc_rs_codec='int8' was requested, "
+                        "but this FlashInfer build does not provide INT8 PCIe "
+                        "IPC reduce-scatter; using native precision."
                     )
                     rs_codec = "bf16"
             rs_cache_stem = (

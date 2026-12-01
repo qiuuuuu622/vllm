@@ -535,6 +535,15 @@ class KernelConfig:
     """Expert tile row schedule for FlashInfer SM120 Cake MegaMoE (`"auto"`
     per-GPU tile-count model, `"m64"`, or `"m128"`)."""
 
+    pcie_ipc_rs_codec: Literal["bf16", "int8"] = "bf16"
+    """Wire codec for FlashInfer PCIe IPC reduce-scatter (`"bf16"` native
+    precision default, or `"int8"` 4+4 hierarchical block-128 symmetric INT8
+    on TP8 BF16 shapes divisible by 128)."""
+
+    mla_kv_b_proj_mxfp8: bool = False
+    """Quantize absorbed MLA `kv_b_proj` (`W_UK` / `W_UV`) weights to
+    rowwise-MXFP8 for the SM120 `b12x.gemm` BMM kernel."""
+
     @field_validator("moe_backend", mode="before")
     @classmethod
     def _normalize_moe_backend(cls, value: Any) -> Any:
@@ -572,12 +581,13 @@ class KernelConfig:
     @field_validator(
         "flashinfer_moe_ep_combine_dtype",
         "flashinfer_moe_ep_row_schedule",
+        "pcie_ipc_rs_codec",
         mode="before",
     )
     @classmethod
     def _normalize_flashinfer_moe_ep_options(cls, value: Any) -> Any:
         if isinstance(value, str):
-            return value.lower().replace("-", "_")
+            return value.strip().lower().replace("-", "_")
         return value
 
     def compile_factors(self) -> CompileFactors:

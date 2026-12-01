@@ -1795,13 +1795,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 self.dcp_manager is not None
                 and self.dcp_manager.v_up_proj_combine is not None
             )
-            min_max_rows = max(
-                int(self._vllm_config.scheduler_config.max_num_batched_tokens),
-                int(
-                    self._vllm_config.compilation_config.max_cudagraph_capture_size or 0
-                ),
-            )
             use_b12x_mxfp8 = can_use_b12x_mla_mxfp8_bmm(
+                enabled=self._vllm_config.kernel_config.mla_kv_b_proj_mxfp8,
                 device=W_UK.device,
                 act_dtype=act_dtype,
                 num_heads=self.num_heads,
@@ -1812,7 +1807,6 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 dcp_world_size=self.impl.dcp_world_size,
                 dcp_q_replicate=self.dcp_q_replicate,
                 has_dcp_v_up_proj=has_dcp_v_up_proj,
-                min_max_rows=min_max_rows,
             )
             self.is_b12x_mxfp8_bmm_enabled = use_b12x_mxfp8
             if use_b12x_mxfp8:
@@ -1823,7 +1817,6 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     weight_bf16=W_UK.permute(1, 2, 0),
                     b_major="n",
                     dcp_group=get_dcp_group() if self.dcp_q_replicate else None,
-                    min_max_rows=min_max_rows,
                 )
                 pack_and_store_mla_mxfp8_weight(
                     self,
@@ -1832,7 +1825,6 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     weight_bf16=W_UV.transpose(0, 1),
                     b_major="k",
                     dcp_group=get_dcp_group() if has_dcp_v_up_proj else None,
-                    min_max_rows=min_max_rows,
                 )
             else:
                 # Convert from (L, N, V) to (N, L, V)
