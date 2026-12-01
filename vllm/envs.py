@@ -186,6 +186,7 @@ if TYPE_CHECKING:
     VLLM_WEIGHT_SNAPSHOT_DIR: str | None = None
     VLLM_V1_OUTPUT_PROC_CHUNK_SIZE: int = 128
     VLLM_MLA_DISABLE: bool = False
+    VLLM_MLA_KV_B_PROJ_MXFP8: bool = False
     VLLM_RAY_PER_WORKER_GPUS: float = 1.0
     VLLM_RAY_BUNDLE_INDICES: str = ""
     VLLM_CUDART_SO_PATH: str | None = None
@@ -1630,6 +1631,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # If set, vLLM will disable the MLA attention optimizations.
     "VLLM_MLA_DISABLE": lambda: bool(int(os.getenv("VLLM_MLA_DISABLE", "0"))),
+    # Opt-in SM120 b12x rowwise-MXFP8 BMM for absorbed MLA kv_b_proj (W_UK / W_UV).
+    "VLLM_MLA_KV_B_PROJ_MXFP8": lambda: bool(
+        int(os.getenv("VLLM_MLA_KV_B_PROJ_MXFP8", "0"))
+    ),
     # Number of GPUs per worker in Ray, if it is set to be a fraction,
     # it allows ray to schedule multiple actors on a single GPU,
     # so that users can colocate other actors on the same GPUs as vLLM.

@@ -16,6 +16,11 @@ import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed import get_dcp_group
 from vllm.logger import init_logger
+from vllm.model_executor.layers.attention.b12x_mla_bmm import (
+    B12xMxfp8BmmWeight,
+    mla_bmm,
+    slice_mla_bmm_weight,
+)
 from vllm.model_executor.warmup.jit_warmup import (
     WarmupChoices,
     WarmupIntRange,
@@ -646,7 +651,7 @@ def _should_overlap_lse_ag(
 def _cp_lse_v_first_bmm_and_lse_ag(
     cp_attn_out: torch.Tensor,
     cp_attn_lse: torch.Tensor,
-    w_uv: torch.Tensor,
+    w_uv: torch.Tensor | B12xMxfp8BmmWeight,
     cp_group: GroupCoordinator,
     *,
     seq_lens: torch.Tensor | None = None,
@@ -682,7 +687,7 @@ def _cp_lse_v_first_bmm_and_lse_ag(
         )
 
     with torch.cuda.stream(side_stream):
-        torch.bmm(cp_attn_out.transpose(0, 1), w_uv, out=v_hbv)
+        mla_bmm(cp_attn_out.transpose(0, 1), w_uv, out=v_hbv)
         ev_join.record(side_stream)
 
     main_stream.wait_event(ev_join)
@@ -692,7 +697,7 @@ def _cp_lse_v_first_bmm_and_lse_ag(
 def _cp_lse_v_first_overlapped(
     cp_attn_out: torch.Tensor,
     cp_attn_lse: torch.Tensor,
-    w_uv: torch.Tensor,
+    w_uv: torch.Tensor | B12xMxfp8BmmWeight,
     cp_group: GroupCoordinator,
     *,
     ctx: CPTritonContext | None = None,
@@ -723,7 +728,7 @@ def _cp_lse_v_first_overlapped(
 def _cp_lse_ag_rs_v_first(
     cp_attn_out: torch.Tensor,
     cp_attn_lse: torch.Tensor,
-    w_uv: torch.Tensor,
+    w_uv: torch.Tensor | B12xMxfp8BmmWeight,
     out: torch.Tensor | None,
     cp_group: GroupCoordinator,
     *,
@@ -757,7 +762,7 @@ def _cp_lse_ag_rs_v_first(
                 int8_ws=int8_ws,
             )
         else:
-            v_hbv = torch.bmm(cp_attn_out.transpose(0, 1), w_uv)
+            v_hbv = mla_bmm(cp_attn_out.transpose(0, 1), w_uv)
             lse_buf = cp_attn_lse.contiguous()
             mask_dcp_empty_shards_(lse_buf, seq_lens, query_start_loc)
             int8_ws.all_gather_lse_into_slot(lse_buf)
@@ -795,7 +800,7 @@ def _cp_lse_ag_rs_v_first(
             query_start_loc=query_start_loc,
         )
     else:
-        v_hbv = torch.bmm(cp_attn_out.transpose(0, 1), w_uv)
+        v_hbv = mla_bmm(cp_attn_out.transpose(0, 1), w_uv)
         v_bhv, _ = _cp_lse_common(
             v_hbv.transpose(0, 1),
             cp_attn_lse,
@@ -823,7 +828,7 @@ def _cp_lse_ag_rs_v_first(
 def cp_lse_ag_out_rs_v_up_proj(
     cp_attn_out: torch.Tensor,
     cp_attn_lse: torch.Tensor,
-    w_uv: torch.Tensor,
+    w_uv: torch.Tensor | B12xMxfp8BmmWeight,
     out: torch.Tensor | None,
     cp_group: GroupCoordinator,
     is_lse_base_on_e: bool = True,
@@ -852,7 +857,7 @@ def cp_lse_ag_out_rs_v_up_proj(
             out = torch.empty(
                 (B, H_per_rank * V), dtype=cp_attn_out.dtype, device=cp_attn_out.device
             )
-        torch.bmm(
+        mla_bmm(
             cp_attn_out.transpose(0, 1),
             w_uv,
             out=out.view(B, H_per_rank, V).transpose(0, 1),
@@ -926,9 +931,9 @@ def cp_lse_ag_out_rs_v_up_proj(
         out = torch.empty(
             (B, H_per_rank * V), dtype=cp_attn_out.dtype, device=cp_attn_out.device
         )
-    torch.bmm(
+    mla_bmm(
         latent.transpose(0, 1),
-        w_uv[rank * H_per_rank : (rank + 1) * H_per_rank],
+        slice_mla_bmm_weight(w_uv, rank * H_per_rank, (rank + 1) * H_per_rank),
         out=out.view(B, H_per_rank, V).transpose(0, 1),
     )
     return out if alloc_out else None
@@ -1558,7 +1563,7 @@ def dcp_a2a_lse_reduce(
 def dcp_a2a_v_up_proj_lse_reduce(
     cp_attn_out: torch.Tensor,
     cp_attn_lse: torch.Tensor,
-    w_uv: torch.Tensor,
+    w_uv: torch.Tensor | B12xMxfp8BmmWeight,
     out: torch.Tensor,
     cp_group: GroupCoordinator,
     is_lse_base_on_e: bool = True,
@@ -1591,15 +1596,15 @@ def dcp_a2a_v_up_proj_lse_reduce(
             query_start_loc=query_start_loc,
         )
         assert isinstance(latent, torch.Tensor)
-        torch.bmm(
+        mla_bmm(
             latent.transpose(0, 1),
-            w_uv[rank * H_per_rank : (rank + 1) * H_per_rank],
+            slice_mla_bmm_weight(w_uv, rank * H_per_rank, (rank + 1) * H_per_rank),
             out=out.view(B, H_per_rank, V).transpose(0, 1),
         )
         return
     v = cp_attn_out.new_empty((B, H, V))
     # (H, B, L) x (H, L, V) -> (H, B, V) written transposed into (B, H, V)
-    torch.bmm(cp_attn_out.transpose(0, 1), w_uv, out=v.transpose(0, 1))
+    mla_bmm(cp_attn_out.transpose(0, 1), w_uv, out=v.transpose(0, 1))
     dcp_a2a_lse_reduce(
         v,
         cp_attn_lse,

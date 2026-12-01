@@ -244,6 +244,12 @@ from vllm.model_executor.layers.attention.attention import (
     set_default_quant_scales,
     should_load_quant_weights,
 )
+from vllm.model_executor.layers.attention.b12x_mla_bmm import (
+    B12xMxfp8BmmWeight,
+    can_use_b12x_mla_mxfp8_bmm,
+    mla_bmm,
+    pack_and_store_mla_mxfp8_weight,
+)
 from vllm.model_executor.layers.attention.kv_transfer_utils import (
     maybe_transfer_kv_layer,
 )
@@ -521,6 +527,11 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         self.dcp_q_replicate = dcp_q_replicate
         self.W_UK_T_dcp_qrep: torch.Tensor | None = None
         self.W_UV_dcp: torch.Tensor | None = None
+        self.W_UK_T_mxfp8: B12xMxfp8BmmWeight | None = None
+        self.W_UK_T_dcp_qrep_mxfp8: B12xMxfp8BmmWeight | None = None
+        self.W_UV_mxfp8: B12xMxfp8BmmWeight | None = None
+        self.W_UV_dcp_mxfp8: B12xMxfp8BmmWeight | None = None
+        self.is_b12x_mxfp8_bmm_enabled: bool = False
         self.head_size = kv_lora_rank + qk_rope_head_dim
         self.layer_name = prefix
         self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
@@ -1277,10 +1288,13 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         )
         if num_mqa_tokens > 0:
             has_mla_lora = hasattr(self.kv_b_proj, "apply_mla_absorbed_kv_b_lora")
+            w_uv_dcp = (
+                self.W_UV_dcp_mxfp8
+                if self.W_UV_dcp_mxfp8 is not None
+                else self.W_UV_dcp
+            )
             use_fused_v_up_proj = (
-                self.W_UV_dcp is not None
-                and not has_mla_lora
-                and gathered_context is None
+                w_uv_dcp is not None and not has_mla_lora and gathered_context is None
             )
             mqa_output_slice = output[:num_mqa_tokens]
             if mqa_q_prepared is not None:
@@ -1369,7 +1383,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     self.dcp_manager.v_up_proj_combine(
                         attn_out,
                         lse,
-                        self.W_UV_dcp,
+                        w_uv_dcp,
                         mqa_output_slice,
                         seq_lens=seq_lens,
                         query_start_loc=query_start_loc,
@@ -1583,7 +1597,11 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         else:
             # Pads the head_dim if necessary (for the underlying kernel)
             N, B, P = mqa_q_nope.shape
-            W_UK_T = self.W_UK_T_dcp_qrep if qrep_decode else self.W_UK_T
+            W_UK_T: torch.Tensor | B12xMxfp8BmmWeight | None = (
+                (self.W_UK_T_dcp_qrep_mxfp8 or self.W_UK_T_dcp_qrep)
+                if qrep_decode
+                else (self.W_UK_T_mxfp8 or self.W_UK_T)
+            )
             assert W_UK_T is not None
             _, _, L = W_UK_T.shape
             need_cat_for_dcp = (
@@ -1600,7 +1618,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 mqa_ql_nope = mqa_q_nope.new_empty((self.q_pad_num_heads, B, L))
                 mqa_ql_nope.resize_((N, B, L))
                 # Multiply (N, B, P) x (N, P, L) -> (N, B, L)
-                torch.bmm(mqa_q_nope, W_UK_T, out=mqa_ql_nope)
+                mla_bmm(mqa_q_nope, W_UK_T, out=mqa_ql_nope)
                 # Convert from (N, B, L) to (B, N, L)
                 mqa_ql_nope = mqa_ql_nope.transpose(0, 1)
             elif (use_quant_query or need_cat_for_dcp) and mqa_q_pe.shape[-1] > 0:
@@ -1609,7 +1627,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 # copied beside it, avoiding a full (L + R) torch.cat copy.
                 R = mqa_q_pe.shape[-1]
                 mqa_q_cat = mqa_q_nope.new_empty((B, N, L + R))
-                torch.bmm(mqa_q_nope, W_UK_T, out=mqa_q_cat[..., :L].transpose(0, 1))
+                mla_bmm(mqa_q_nope, W_UK_T, out=mqa_q_cat[..., :L].transpose(0, 1))
                 mqa_q_cat[..., L:].copy_(mqa_q_pe)
                 mqa_ql_nope, mqa_q_pe = mqa_q_cat, mqa_q_pe[..., :0]
                 precat_bf16 = not use_quant_query
@@ -1619,7 +1637,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 # contiguous; a NoPE model (qk_rope_head_dim == 0) then
                 # needs no concat at all.
                 mqa_ql_nope = mqa_q_nope.new_empty((B, N, L))
-                torch.bmm(mqa_q_nope, W_UK_T, out=mqa_ql_nope.transpose(0, 1))
+                mla_bmm(mqa_q_nope, W_UK_T, out=mqa_ql_nope.transpose(0, 1))
 
         if fused_q_heads is None:
             self._apply_lora_projection(
@@ -1773,25 +1791,66 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     x, self.W_V, self.W_V_scale, group_size=128, transpose_bm=True
                 )
         else:
-            # Convert from (L, N, V) to (N, L, V)
-            replace_parameter(self, "W_UV", W_UV.transpose(0, 1))
-            # Convert from (L, N, P) to (N, P, L)
-            replace_parameter(self, "W_UK_T", W_UK.permute(1, 2, 0))
-            if self.dcp_q_replicate:
-                replace_parameter(
-                    self,
-                    "W_UK_T_dcp_qrep",
-                    get_dcp_group().all_gather(self.W_UK_T.contiguous(), dim=0),
-                )
-            if (
+            has_dcp_v_up_proj = (
                 self.dcp_manager is not None
                 and self.dcp_manager.v_up_proj_combine is not None
-            ):
-                replace_parameter(
+            )
+            min_max_rows = max(
+                int(self._vllm_config.scheduler_config.max_num_batched_tokens),
+                int(
+                    self._vllm_config.compilation_config.max_cudagraph_capture_size or 0
+                ),
+            )
+            use_b12x_mxfp8 = can_use_b12x_mla_mxfp8_bmm(
+                device=W_UK.device,
+                act_dtype=act_dtype,
+                num_heads=self.num_heads,
+                qk_nope_head_dim=self.qk_nope_head_dim,
+                kv_lora_rank=self.kv_lora_rank,
+                v_head_dim=self.v_head_dim,
+                q_pad_num_heads=self.q_pad_num_heads,
+                dcp_world_size=self.impl.dcp_world_size,
+                dcp_q_replicate=self.dcp_q_replicate,
+                has_dcp_v_up_proj=has_dcp_v_up_proj,
+                min_max_rows=min_max_rows,
+            )
+            self.is_b12x_mxfp8_bmm_enabled = use_b12x_mxfp8
+            if use_b12x_mxfp8:
+                pack_and_store_mla_mxfp8_weight(
                     self,
-                    "W_UV_dcp",
-                    get_dcp_group().all_gather(self.W_UV.contiguous(), dim=0),
+                    local_attr="W_UK_T_mxfp8",
+                    dcp_attr="W_UK_T_dcp_qrep_mxfp8",
+                    weight_bf16=W_UK.permute(1, 2, 0),
+                    b_major="n",
+                    dcp_group=get_dcp_group() if self.dcp_q_replicate else None,
+                    min_max_rows=min_max_rows,
                 )
+                pack_and_store_mla_mxfp8_weight(
+                    self,
+                    local_attr="W_UV_mxfp8",
+                    dcp_attr="W_UV_dcp_mxfp8",
+                    weight_bf16=W_UV.transpose(0, 1),
+                    b_major="k",
+                    dcp_group=get_dcp_group() if has_dcp_v_up_proj else None,
+                    min_max_rows=min_max_rows,
+                )
+            else:
+                # Convert from (L, N, V) to (N, L, V)
+                replace_parameter(self, "W_UV", W_UV.transpose(0, 1))
+                # Convert from (L, N, P) to (N, P, L)
+                replace_parameter(self, "W_UK_T", W_UK.permute(1, 2, 0))
+                if self.dcp_q_replicate:
+                    replace_parameter(
+                        self,
+                        "W_UK_T_dcp_qrep",
+                        get_dcp_group().all_gather(self.W_UK_T.contiguous(), dim=0),
+                    )
+                if has_dcp_v_up_proj:
+                    replace_parameter(
+                        self,
+                        "W_UV_dcp",
+                        get_dcp_group().all_gather(self.W_UV.contiguous(), dim=0),
+                    )
 
         # If we should not load quant weights, we initialize the scales to 1.0
         # as the default value. See [Note: Register q/k/v/prob scales in state dict]
@@ -1902,7 +1961,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             )
         else:
             # Multiply + Transpose (N, B, L) x (N, L, V)->(N, B, V)->(B, N, V)
-            torch.bmm(x, self.W_UV, out=out.transpose(0, 1))
+            w_uv = self.W_UV_mxfp8 if self.W_UV_mxfp8 is not None else self.W_UV
+            mla_bmm(x, w_uv, out=out.transpose(0, 1))
 
         self._apply_lora_projection(lora_input, out, is_query=False)
 

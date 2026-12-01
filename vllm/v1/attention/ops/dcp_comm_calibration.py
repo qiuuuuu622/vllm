@@ -23,6 +23,11 @@ from vllm.distributed.device_communicators.pcie_ipc_envelope import (
     time_cuda_op_cudagraph,
 )
 from vllm.logger import init_logger
+from vllm.model_executor.layers.attention.b12x_mla_bmm import (
+    B12xMxfp8BmmWeight,
+    mla_bmm,
+    slice_mla_bmm_weight,
+)
 from vllm.v1.attention.ops.dcp_combine_policy import (
     A2AVUpProjStrategy,
     AgRsVUpProjStrategy,
@@ -81,13 +86,13 @@ def _probe_tokens_for(max_tokens: int) -> tuple[int, ...]:
 
 def _local_bmm_into(
     latent: torch.Tensor,
-    w_local: torch.Tensor,
+    w_local: torch.Tensor | B12xMxfp8BmmWeight,
     out: torch.Tensor,
     b: int,
     h_local: int,
     dim_v: int,
 ) -> None:
-    torch.bmm(
+    mla_bmm(
         latent.transpose(0, 1),
         w_local,
         out=out.view(b, h_local, dim_v).transpose(0, 1),
@@ -135,7 +140,7 @@ def _benchmark_dcp_curves(
     has_b12x: bool,
     has_query_gather: bool,
     int8_rs_ws: Any | None,
-    sample_w_uv_dcp: torch.Tensor | None,
+    sample_w_uv_dcp: torch.Tensor | B12xMxfp8BmmWeight | None,
     timer: TimerFn,
 ) -> tuple[dict[str, Any], dict[str, dict[int, dict[str, Any]]], bool]:
     from vllm.v1.attention.ops.dcp import (
@@ -154,13 +159,18 @@ def _benchmark_dcp_curves(
 
     po_buf = torch.zeros((max_b, total_h, dim_l), dtype=policy.output_dtype, device=dev)
     lse_buf = torch.zeros((max_b, total_h), dtype=torch.float32, device=dev)
-    w_uv = w_local = out_buf = None
+    w_uv: torch.Tensor | B12xMxfp8BmmWeight | None = None
+    w_local: torch.Tensor | B12xMxfp8BmmWeight | None = None
+    out_buf = None
     if has_v_up_proj:
         reuse_w = (
             sample_w_uv_dcp is not None
             and tuple(sample_w_uv_dcp.shape) == (total_h, dim_l, dim_v)
-            and sample_w_uv_dcp.dtype == policy.output_dtype
             and sample_w_uv_dcp.device == dev
+            and (
+                isinstance(sample_w_uv_dcp, B12xMxfp8BmmWeight)
+                or sample_w_uv_dcp.dtype == policy.output_dtype
+            )
         )
         w_uv = (
             sample_w_uv_dcp
@@ -170,7 +180,7 @@ def _benchmark_dcp_curves(
             )
         )
         assert w_uv is not None
-        w_local = w_uv[rank * h_local : (rank + 1) * h_local]
+        w_local = slice_mla_bmm_weight(w_uv, rank * h_local, (rank + 1) * h_local)
         out_buf = torch.empty(
             (max_b, h_local * dim_v), dtype=policy.output_dtype, device=dev
         )
@@ -283,7 +293,7 @@ def _benchmark_dcp_curves(
                         lse: torch.Tensor = lse,
                         out: torch.Tensor = out,
                         b: int = b,
-                        wl: torch.Tensor = w_local,
+                        wl: torch.Tensor | B12xMxfp8BmmWeight = w_local,
                         ch: Any = b12x,
                     ) -> None:
                         _local_bmm_into(
@@ -308,7 +318,7 @@ def _benchmark_dcp_curves(
 
                 def _a2a_v(po=po, lse=lse, out=out, b=b, w=w_uv) -> None:
                     v = po.new_empty((b, total_h, dim_v))
-                    torch.bmm(po.transpose(0, 1), w, out=v.transpose(0, 1))
+                    mla_bmm(po.transpose(0, 1), w, out=v.transpose(0, 1))
                     dcp_a2a_lse_reduce(
                         v,
                         lse,
@@ -398,7 +408,7 @@ def calibrate_dcp_combine_policy(
     *,
     capture_sizes: Sequence[int] | None = None,
     cache_dir: Path | None = None,
-    sample_w_uv_dcp: torch.Tensor | None = None,
+    sample_w_uv_dcp: torch.Tensor | B12xMxfp8BmmWeight | None = None,
     timer: TimerFn = time_cuda_op,
 ) -> DCPCombinePolicy:
     """Calibrate (or load cached) `DCPCombinePolicy` for `manager`'s geometry."""
@@ -448,6 +458,11 @@ def calibrate_dcp_combine_policy(
         "total_heads": policy.total_heads,
         "head_dim_l": policy.head_dim_l,
         "v_head_dim": policy.v_head_dim,
+        **(
+            {"kv_b_proj_mxfp8": True}
+            if isinstance(sample_w_uv_dcp, B12xMxfp8BmmWeight)
+            else {}
+        ),
         "query_head_dim": policy.query_head_dim,
         "output_dtype": str(policy.output_dtype),
         "query_dtype": str(policy.query_dtype),
@@ -556,7 +571,10 @@ def warmup_dcp_combine_policy(worker: Worker) -> None:
     capture_sizes = getattr(
         worker.vllm_config.compilation_config, "cudagraph_capture_sizes", None
     )
-    grouped: dict[tuple[Any, ...], tuple[list[MLADCPManager], torch.Tensor | None]] = {}
+    grouped: dict[
+        tuple[Any, ...],
+        tuple[list[MLADCPManager], torch.Tensor | B12xMxfp8BmmWeight | None],
+    ] = {}
     for model in models:
         for module in model.modules():
             mgr = getattr(module, "dcp_manager", None)
@@ -568,6 +586,9 @@ def warmup_dcp_combine_policy(worker: Worker) -> None:
                 or mgr.device.type != "cuda"
             ):
                 continue
+            w_uv_dcp = getattr(module, "W_UV_dcp_mxfp8", None) or getattr(
+                module, "W_UV_dcp", None
+            )
             geom = (
                 id(mgr.group),
                 str(mgr.device),
@@ -584,8 +605,8 @@ def warmup_dcp_combine_policy(worker: Worker) -> None:
                 mgr.dcp_q_replicate,
                 mgr.is_lse_base_on_e,
                 mgr.direct_query_gather_max_tokens,
+                isinstance(w_uv_dcp, B12xMxfp8BmmWeight),
             )
-            w_uv_dcp = getattr(module, "W_UV_dcp", None)
             if geom not in grouped:
                 grouped[geom] = ([mgr], w_uv_dcp)
             else:
