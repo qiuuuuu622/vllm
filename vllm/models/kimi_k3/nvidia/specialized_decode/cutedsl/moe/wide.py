@@ -42,6 +42,7 @@ from vllm.distributed import (
     get_tp_group,
     tensor_model_parallel_all_reduce,
 )
+from vllm.model_executor.layers.fused_moe.router.base_router import get_moe_padding_mask
 
 from ..common.host import fake, stream, to_cute
 from ..common.mailbox import poll, rearm
@@ -109,6 +110,13 @@ def engine(batch, defers):
     return "spec" if defers else name
 
 
+@cute.jit
+def valid_row(is_padding, token):
+    if cutlass.const_expr(is_padding is None):
+        return cutlass.Boolean(True)
+    return is_padding[token] == 0
+
+
 class WideRoute(RouteSitu):
     """The listed wide engine's front: CTA t routes token t (`RouteSitu`'s exact
     top16 and renormalized weights) and appends its 16 (token, slot) pairs to their
@@ -129,11 +137,13 @@ class WideRoute(RouteSitu):
 
     @cute.kernel
     def kernel(self, args):
-        logits, bias, ids, weights, latent, plan, lists, workspace, scale = args
+        logits, bias, ids, weights, latent, plan, lists, workspace, scale, padding = (
+            args
+        )
         tid, _, _, cta = thread()
         if cta < self.batch:
             self.route(logits, bias, ids, weights, scale, cta, tid, None)
-            if tid < 16:  # this thread wrote ids[cta, tid] in ``publish``
+            if (tid < 16) & valid_row(padding, cta):
                 expert = ids[cta, tid]
                 generation = view(workspace.iterator, self.calls, cutlass.Int32, 1)[0]
                 column = (generation & 1) * LIST_EXPERTS + expert
@@ -167,18 +177,22 @@ class WideRouteSharded(WideRoute):
 
     @cute.kernel
     def kernel(self, args):
-        mailbox, bias, ids, weights, plan, lists, workspace, scale = args
+        mailbox, bias, ids, weights, plan, lists, workspace, scale, padding = args
         tid, _, _, cta = thread()
         if cta < self.batch:
+            # Every published mailbox row must be consumed and rearmed on replay.
             self.route(None, bias, ids, weights, scale, cta, tid, mailbox)
             if tid < 16:  # this thread wrote ids[cta, tid] in ``publish``
                 cute.arch.griddepcontrol_wait()  # the last experts call's counts
-                expert = ids[cta, tid]
-                generation = view(workspace.iterator, self.calls, cutlass.Int32, 1)[0]
-                column = (generation & 1) * LIST_EXPERTS + expert
-                slot = claim(lists.iterator + column, 1)
-                row = LIST_PAIRS + column * WIDE_ROWS + cutlass.Int32(slot)
-                lists[row] = cta * 16 + tid
+                if valid_row(padding, cta):
+                    expert = ids[cta, tid]
+                    generation = view(workspace.iterator, self.calls, cutlass.Int32, 1)[
+                        0
+                    ]
+                    column = (generation & 1) * LIST_EXPERTS + expert
+                    slot = claim(lists.iterator + column, 1)
+                    row = LIST_PAIRS + column * WIDE_ROWS + cutlass.Int32(slot)
+                    lists[row] = cta * 16 + tid
         else:
             token = cta - self.batch
             base = mailbox.iterator + token * mailbox.shape[2] + tid * 8
@@ -255,25 +269,25 @@ def compile_publish(batch, n, valid, shard, device):
 
 
 @functools.cache
-def compile_sharded_route(batch, renorm, tp, device, rows):
+def compile_sharded_route(batch, renorm, tp, device, rows, padded=False):
     f32, i32, u8 = cutlass.Float32, cutlass.Int32, cutlass.Uint8
     args: tuple = (fake((1, rows, 3584 + 1792)), fake((896,), None, f32))
     args += (fake((batch, 16), None, i32), fake((batch, 16)))
     args += (fake((plan_bytes(WIDE_ROWS),), None, u8), fake((LIST_WORDS,), None, i32))
     args += (fake((ExpertsGeometry(tp, WIDE_ROWS).workspace_bytes,), None, u8),)
-    args += (f32(1), make_fake_stream())
+    args += (f32(1), fake((batch,), None, u8) if padded else None, make_fake_stream())
     with torch.accelerator.device_index(device):
         return cute.compile(WideRouteSharded(batch, renorm, tp), *args)
 
 
 @functools.cache
-def compile_wide_route(batch, renorm, tp, device):
+def compile_wide_route(batch, renorm, tp, device, padded=False):
     f32, i32, u8 = cutlass.Float32, cutlass.Int32, cutlass.Uint8
     args: tuple = (fake((batch, 896), None, f32), fake((896,), None, f32))
     args += (fake((batch, 16), None, i32), fake((batch, 16)), fake((batch, 3584)))
     args += (fake((plan_bytes(WIDE_ROWS),), None, u8), fake((LIST_WORDS,), None, i32))
     args += (fake((ExpertsGeometry(tp, WIDE_ROWS).workspace_bytes,), None, u8),)
-    args += (f32(1), make_fake_stream())
+    args += (f32(1), fake((batch,), None, u8) if padded else None, make_fake_stream())
     with torch.accelerator.device_index(device):
         return cute.compile(WideRoute(batch, renorm, tp), *args)
 
@@ -286,38 +300,40 @@ class Finalize:
         self.batch = batch
 
     @cute.jit
-    def __call__(self, rows, weights, out, s):
-        launch(self.kernel, (rows, weights, out, s), self.batch, 448)
+    def __call__(self, rows, weights, out, padding, s):
+        launch(self.kernel, (rows, weights, out, padding, s), self.batch, 448)
 
     @cute.kernel
     def kernel(self, args):
-        rows, weights, out = args
+        rows, weights, out, padding = args
         tid = cute.arch.thread_idx()[0]
         token = cute.arch.block_idx()[0]
         cute.arch.griddepcontrol_wait()
         acc = cute.make_rmem_tensor(8, Float32)
         for i in cutlass.range_constexpr(8):
             acc[i] = Float32(0)
-        words = cute.make_rmem_tensor((16, 4), cutlass.Uint32)
-        for k in cutlass.range_constexpr(16):  # every load in flight first
-            src = rows.iterator + (token * 16 + k) * 3584 + tid * 8
-            got = load_words(src, count=4)
-            for i in cutlass.range_constexpr(4):
-                words[k, i] = got[i]
-        for k in cutlass.range_constexpr(16):
-            w = Float32(weights[token, k])
-            for i in cutlass.range_constexpr(4):
-                lo, hi = unpack_bf16(words[k, i])
-                acc[2 * i] = fma(w, lo, acc[2 * i])
-                acc[2 * i + 1] = fma(w, hi, acc[2 * i + 1])
+        if valid_row(padding, token):
+            words = cute.make_rmem_tensor((16, 4), cutlass.Uint32)
+            for k in cutlass.range_constexpr(16):  # every load in flight first
+                src = rows.iterator + (token * 16 + k) * 3584 + tid * 8
+                got = load_words(src, count=4)
+                for i in cutlass.range_constexpr(4):
+                    words[k, i] = got[i]
+            for k in cutlass.range_constexpr(16):
+                w = Float32(weights[token, k])
+                for i in cutlass.range_constexpr(4):
+                    lo, hi = unpack_bf16(words[k, i])
+                    acc[2 * i] = fma(w, lo, acc[2 * i])
+                    acc[2 * i + 1] = fma(w, hi, acc[2 * i + 1])
         packed = [pack_pair(acc[2 * i], acc[2 * i + 1], policy=None) for i in range(4)]
         store_words(out.iterator + token * 3584 + tid * 8, packed)
         cute.arch.griddepcontrol_launch_dependents()
 
 
 @functools.cache
-def compile_finalize(batch, device):
-    args = (fake((batch * 16, 3584)), fake((batch, 16)), fake((batch, 3584)))
+def compile_finalize(batch, device, padded=False):
+    args: tuple = (fake((batch * 16, 3584)), fake((batch, 16)), fake((batch, 3584)))
+    args += (fake((batch,), None, cutlass.Uint8) if padded else None,)
     with torch.accelerator.device_index(device):
         return cute.compile(Finalize(batch), *args, make_fake_stream())
 
@@ -406,7 +422,7 @@ class WideMoE:
                 continue
             expanded = state.rows(b)
             out = (to_cute(expanded), to_cute(weights), to_cute(state.latent[:b]))
-            finalize = compile_finalize(b, dev)
+            finalize = tuple(compile_finalize(b, dev, p) for p in (False, True))
             if self.routing.get(b) == "sharded":
                 if packed is None:
                     from ...runtime.providers import pack_front
@@ -416,7 +432,10 @@ class WideMoE:
                 n, valid = packed.shape[0], 896 // tp
                 publish = compile_publish(b, n, valid, 3584 // tp, dev)
                 rows = state.mailbox.buffer.shape[1]
-                route = compile_sharded_route(b, renorm, tp, dev, rows)
+                route = tuple(
+                    compile_sharded_route(b, renorm, tp, dev, rows, p)
+                    for p in (False, True)
+                )
                 buffers = state.experts
                 experts.prepare(b, buffers, expanded, planned=True, listed=True)
                 tail = tuple(map(to_cute, (buffers["plan"], buffers["lists"])))
@@ -431,7 +450,9 @@ class WideMoE:
                 self.plans[b] = "sharded", route, args, finalize, out, lists
                 continue
             if self.routing.get(b) == "listed":
-                route = compile_wide_route(b, renorm, tp, dev)
+                route = tuple(
+                    compile_wide_route(b, renorm, tp, dev, p) for p in (False, True)
+                )
                 buffers = state.experts
                 experts.prepare(b, buffers, expanded, planned=True, listed=True)
                 tail = tuple(map(to_cute, (buffers["plan"], buffers["lists"])))
@@ -455,6 +476,10 @@ class WideMoE:
         """[b, 7168] BF16 MoE output of the hidden rows `x` (all-reduced)."""
         state, b, module = self.state, x.shape[0], self.module
         plan = self.plans[b]
+        padding = get_moe_padding_mask(b)
+        # Reinterpret the runner's persistent bool storage without a graph copy.
+        padding = to_cute(padding.view(torch.uint8)) if padding is not None else None
+        padded = padding is not None
         main = torch.cuda.current_stream(state.device)
         fork, down_done, shared_done, late = state.events
         where = self.shared.get(b, "front")
@@ -482,13 +507,13 @@ class WideMoE:
                 device = stream(state.device)
                 front = torch.mm(x, self.packed.t(), out_dtype=torch.float32)
                 publish(to_cute(front), box[1], cutlass.Int32(self.rank), device)
-                route(box[0], *route_args, device)
+                route[padded](box[0], *route_args, padding, device)
                 if where == "beside":
                     shared = shared_expert(late, state.front)
                 self.experts.run(state.latent[:b], lists)
                 if where == "tail":
                     shared = shared_expert(late, state.front)
-                finalize(*out, device)
+                finalize[padded](*out, padding, device)
                 down_done.record(state.front)
             main.wait_event(down_done)
             return self.tail(state.latent[:b], shared)
@@ -508,8 +533,13 @@ class WideMoE:
             if kind == "listed":  # the plan is written from the latent: wait first
                 main.wait_event(down_done)
                 head, tail = route_args
-                route(
-                    to_cute(logits), *head, to_cute(latent), *tail, stream(state.device)
+                route[padded](
+                    to_cute(logits),
+                    *head,
+                    to_cute(latent),
+                    *tail,
+                    padding,
+                    stream(state.device),
                 )
             else:
                 route(to_cute(logits), *route_args, stream(state.device))
@@ -519,7 +549,7 @@ class WideMoE:
             self.experts.run(latent, ids)
             if where == "tail":
                 shared = shared_expert(late)
-            finalize(*out, stream(state.device))
+            finalize[padded](*out, padding, stream(state.device))
             routed = state.latent[:b]
         return self.tail(routed, shared)
 
