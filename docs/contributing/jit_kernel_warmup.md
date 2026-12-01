@@ -314,12 +314,12 @@ Deduplication happens after `dispatch(...)` is evaluated, so the warmup system r
 
 Kernels without a registered wrapper compile on their first launch, and Triton keys every compile on the 16-byte alignment of each pointer argument and on the class of each integer argument (1, a multiple of 16, other). Live batches move views of the batch buffers to batch-dependent offsets: microbatch and token-parallel shards, prefill rows behind decode rows. Startup covers both dimensions:
 
-- `vllm/v1/worker/gpu/serving_warmup.py` runs steps shaped like serving batches through the model runner: decode rows (one over a long context) ahead of prefill rows at an odd offset, a chunk just above the CUDA graph sizes, and a full-budget step with a chunked-prefill continuation and a prefix hit that replays its sliding window in the second microbatch.
-- `TritonLaunchRecorder` (`vllm/model_executor/warmup/triton_specialization_warmup.py`) records the Triton launches of the scheduled warmup and compiles, without launching, every alignment and integer class of the arguments that varied across them.
+- `vllm/v1/worker/gpu/serving_warmup.py` runs steps shaped like serving batches through the model runner: decode rows (one over a long context) ahead of prefill rows at an odd offset, a chunk just above the CUDA graph sizes, a full-budget step with a chunked-prefill continuation and a prefix hit that replays its sliding window in the second microbatch, and uniform decode rows beside a cold prompt in a step that dual batch overlap splits.
+- `TritonLaunchRecorder` (`vllm/model_executor/warmup/triton_specialization_warmup.py`) records the Triton launches of the scheduled warmup in call order (Triton's kernel cache key includes the order of the launch options) and compiles, without launching, every alignment and integer class of the arguments that varied across them on any tensor parallel rank.
 - The decode GEMV compiles every row count its policy takes for each form the steps ran.
 
 For kernel authors:
 
 - Pass sizes that follow each input's content, such as an image resolution, with `do_not_specialize`.
 - Give registered wrappers the alignment classes their runtime views take, with `TritonWarmupTensor(..., aligned=False)`.
-- Check coverage with `--jit-monitor-verbose`, which logs every compile with its constexprs and signature.
+- Check coverage with `--jit-monitor-verbose`, which logs every compile with its constexprs, signature and full key.
