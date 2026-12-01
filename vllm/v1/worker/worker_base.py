@@ -118,6 +118,9 @@ class WorkerBase:
     def set_mamba_block_size(self, mamba_block_size: int) -> None:
         """Assign the Mamba block size resolved by the core."""
         self.vllm_config.cache_config.mamba_block_size = mamba_block_size
+        model_runner = getattr(self, "model_runner", None)
+        if model_runner is not None and hasattr(model_runner, "set_mamba_block_size"):
+            model_runner.set_mamba_block_size(mamba_block_size)
 
     def get_supported_kv_cache_layouts(self) -> list[str]:
         """Layout names every attention backend supports, most preferred first."""
@@ -132,6 +135,11 @@ class WorkerBase:
         self.vllm_config.parallel_config.cp_kv_cache_interleave_size = (
             cp_kv_cache_interleave_size
         )
+        model_runner = getattr(self, "model_runner", None)
+        if model_runner is not None and hasattr(model_runner, "set_kv_cache_layout"):
+            model_runner.set_kv_cache_layout(
+                kv_cache_layout, cp_kv_cache_interleave_size
+            )
 
     def compile_or_warm_up_model(self) -> CompilationTimes:
         """Prepare model for execution through compilation/warmup.

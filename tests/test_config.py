@@ -3465,6 +3465,96 @@ def test_dspark_draft_eplb_rejects_elastic_ep_unless_disabled(
 
 
 @pytest.mark.skip_global_cleanup
+def test_apply_draft_eplb_overrides_reuses_config_when_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: True)
+    monkeypatch.setattr(current_platform, "supports_eplb", lambda: True)
+    target_model_config = _write_deepseek_v2_config(tmp_path / "target", 6)
+    draft_model_config = _write_deepseek_v2_config(tmp_path / "draft", 6)
+
+    # Matching target and draft EPLB settings must not detach parallel_config.
+    eplb_parallel = _eplb_parallel_config(6)
+    matching_spec = SpeculativeConfig(
+        method="eagle3",
+        model=draft_model_config.model,
+        num_speculative_tokens=1,
+        target_model_config=target_model_config,
+        target_parallel_config=eplb_parallel,
+    )
+    base_eplb_config = VllmConfig(
+        model_config=target_model_config,
+        parallel_config=eplb_parallel,
+        device_config=DeviceConfig(device="cpu"),
+        speculative_config=matching_spec,
+    )
+    draft_matching = matching_spec.apply_draft_eplb_overrides(base_eplb_config)
+    assert draft_matching is base_eplb_config
+    assert draft_matching.parallel_config is eplb_parallel
+
+    # Different draft redundant expert count detaches parallel_config.
+    diff_parallel = _eplb_parallel_config(6, draft_num_redundant_experts=2)
+    diff_spec = SpeculativeConfig(
+        method="eagle3",
+        model=draft_model_config.model,
+        num_speculative_tokens=1,
+        target_model_config=target_model_config,
+        target_parallel_config=diff_parallel,
+    )
+    base_diff_config = VllmConfig(
+        model_config=target_model_config,
+        parallel_config=diff_parallel,
+        device_config=DeviceConfig(device="cpu"),
+        speculative_config=diff_spec,
+    )
+    draft_diff = diff_spec.apply_draft_eplb_overrides(base_diff_config)
+    assert draft_diff is not base_diff_config
+    assert draft_diff.parallel_config is not diff_parallel
+    assert draft_diff.parallel_config.eplb_config.num_redundant_experts == 2
+    assert diff_parallel.eplb_config.num_redundant_experts == 6
+
+    # draft_enable_eplb=False detaches when target EPLB is enabled,
+    # and reuses the target config when target EPLB is already disabled.
+    opt_out_spec = SpeculativeConfig(
+        method="eagle3",
+        model=draft_model_config.model,
+        num_speculative_tokens=1,
+        target_model_config=target_model_config,
+        target_parallel_config=eplb_parallel,
+        draft_enable_eplb=False,
+    )
+    draft_opt_out = opt_out_spec.apply_draft_eplb_overrides(base_eplb_config)
+    assert draft_opt_out.parallel_config is not eplb_parallel
+    assert not draft_opt_out.parallel_config.enable_eplb
+    assert draft_opt_out.parallel_config.eplb_config.num_redundant_experts == 0
+    assert eplb_parallel.enable_eplb
+
+    no_eplb_parallel = ParallelConfig(
+        tensor_parallel_size=4,
+        enable_expert_parallel=True,
+        enable_eplb=False,
+        distributed_executor_backend="mp",
+    )
+    no_eplb_spec = SpeculativeConfig(
+        method="eagle3",
+        model=draft_model_config.model,
+        num_speculative_tokens=1,
+        target_model_config=target_model_config,
+        target_parallel_config=no_eplb_parallel,
+        draft_enable_eplb=False,
+    )
+    base_no_eplb_config = VllmConfig(
+        model_config=target_model_config,
+        parallel_config=no_eplb_parallel,
+        device_config=DeviceConfig(device="cpu"),
+        speculative_config=no_eplb_spec,
+    )
+    draft_no_eplb = no_eplb_spec.apply_draft_eplb_overrides(base_no_eplb_config)
+    assert draft_no_eplb is base_no_eplb_config
+    assert draft_no_eplb.parallel_config is no_eplb_parallel
+
+
+@pytest.mark.skip_global_cleanup
 @pytest.mark.parametrize("target_ep", [False, True], ids=["ep-off", "ep-on"])
 @pytest.mark.parametrize("pass_none", [False, True], ids=["omitted", "explicit-none"])
 def test_draft_parallel_config_preserves_ep_without_model(

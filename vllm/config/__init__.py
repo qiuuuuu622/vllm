@@ -61,6 +61,7 @@ from vllm.config.vllm import (
     get_current_vllm_config,
     get_current_vllm_config_or_none,
     get_layers_from_vllm_config,
+    record_vllm_configs,
     set_current_vllm_config,
 )
 from vllm.config.watchdog_config import WatchdogConfig
@@ -156,6 +157,7 @@ __all__ = [
     "get_cached_compilation_config",
     "get_current_vllm_config",
     "get_current_vllm_config_or_none",
+    "record_vllm_configs",
     "set_current_vllm_config",
     "get_layers_from_vllm_config",
     "WatchdogConfig",

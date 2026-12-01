@@ -403,6 +403,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.speculator is not None:
             self.speculator.update_max_model_len(max_model_len)
 
+    def set_mamba_block_size(self, mamba_block_size: int) -> None:
+        if self.speculator is not None:
+            self.speculator.set_mamba_block_size(mamba_block_size)
+
+    def set_kv_cache_layout(
+        self, kv_cache_layout: str, cp_kv_cache_interleave_size: int
+    ) -> None:
+        self.cp_interleave = cp_kv_cache_interleave_size
+        if self.speculator is not None:
+            self.speculator.set_kv_cache_layout(
+                kv_cache_layout, cp_kv_cache_interleave_size
+            )
+
     def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
         tasks: list[SupportedTask] = []
         if self.model_config.runner_type == "generate":
