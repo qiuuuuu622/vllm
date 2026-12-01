@@ -172,6 +172,11 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 tune_group=self.cpu_group,
                 device=self.device,
                 all_gather_reduce_scatter=envs.VLLM_TP_AG_RS_USE_FLASHINFER_PCIE_IPC,
+                rs_codec=(
+                    config.kernel_config.pcie_ipc_rs_codec
+                    if config is not None
+                    else "bf16"
+                ),
             )
             self.fi_pcie_ipc_ag_comm = FlashInferPcieIpcAllGather(
                 group=self.device_group,

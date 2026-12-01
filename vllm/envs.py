@@ -186,7 +186,6 @@ if TYPE_CHECKING:
     VLLM_WEIGHT_SNAPSHOT_DIR: str | None = None
     VLLM_V1_OUTPUT_PROC_CHUNK_SIZE: int = 128
     VLLM_MLA_DISABLE: bool = False
-    VLLM_MLA_KV_B_PROJ_MXFP8: bool = False
     VLLM_RAY_PER_WORKER_GPUS: float = 1.0
     VLLM_RAY_BUNDLE_INDICES: str = ""
     VLLM_CUDART_SO_PATH: str | None = None
@@ -326,7 +325,6 @@ if TYPE_CHECKING:
     VLLM_ALLREDUCE_USE_FLASHINFER: bool = True
     VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC: bool = False
     VLLM_TP_AG_RS_USE_FLASHINFER_PCIE_IPC: bool = False
-    VLLM_PCIE_IPC_RS_CODEC: str = "bf16"
     VLLM_SPARSE_INDEXER_TP_SPLIT: bool = False
     VLLM_STREAM_EMPTY_DELTAS: bool = False
     VLLM_SPARSE_MLA_SM120_DECODE_CHUNK: int = 0
@@ -1631,10 +1629,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # If set, vLLM will disable the MLA attention optimizations.
     "VLLM_MLA_DISABLE": lambda: bool(int(os.getenv("VLLM_MLA_DISABLE", "0"))),
-    # Opt-in SM120 b12x rowwise-MXFP8 BMM for absorbed MLA kv_b_proj (W_UK / W_UV).
-    "VLLM_MLA_KV_B_PROJ_MXFP8": lambda: bool(
-        int(os.getenv("VLLM_MLA_KV_B_PROJ_MXFP8", "0"))
-    ),
     # Number of GPUs per worker in Ray, if it is set to be a fraction,
     # it allows ray to schedule multiple actors on a single GPU,
     # so that users can colocate other actors on the same GPUs as vLLM.
@@ -2283,17 +2277,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # batches through FlashInfer's one-shot PCIe IPC kernels instead of NCCL.
     "VLLM_TP_AG_RS_USE_FLASHINFER_PCIE_IPC": lambda: bool(
         int(os.getenv("VLLM_TP_AG_RS_USE_FLASHINFER_PCIE_IPC", "0"))
-    ),
-    # Wire codec for FlashInfer PCIe IPC reduce-scatter (e.g. o_proj SP
-    # reduce-scatter). "bf16" (default) keeps native precision; "int8" enables
-    # 4+4 hierarchical block-128 symmetric INT8 wire compression on TP8 BF16
-    # shapes whose width is divisible by 128, with automatic fallback to native
-    # precision otherwise.
-    "VLLM_PCIE_IPC_RS_CODEC": env_with_choices(
-        "VLLM_PCIE_IPC_RS_CODEC",
-        "bf16",
-        ["bf16", "int8"],
-        case_sensitive=False,
     ),
     # Split the sparse indexer's decode logits and top-k by request across the
     # tensor-parallel ranks (the index K cache is replicated, so every rank can

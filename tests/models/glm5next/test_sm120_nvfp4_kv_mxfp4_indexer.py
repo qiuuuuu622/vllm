@@ -31,7 +31,6 @@ from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import (
 from vllm.v1.attention.backends.mla.flashinfer_mla_sparse_sm120 import (
     FlashInferMLASparseSM120Impl,
     _packed_decode_scratch_numel,
-    _should_use_packed_dcp_sg,
 )
 from vllm.v1.attention.backends.mla.indexer import (
     DeepSeekV32IndexerDecodeMetadata,
@@ -254,10 +253,10 @@ def test_packed_decode_scratch_numel_direct_merge_savings():
 @pytest.mark.parametrize(
     ("kv_cache_dtype", "expected_format", "row_bytes", "tokens", "heads", "expected_v"),
     [
-        ("nvfp4_ds_mla", "nvfp4", 288, 4, 16, "decode"),
-        ("nvfp4_ds_mla", "nvfp4", 288, 4, 32, "decode"),  # DCP=2 gathered heads
+        ("nvfp4_ds_mla", "nvfp4", 288, 4, 16, "auto"),
+        ("nvfp4_ds_mla", "nvfp4", 288, 4, 32, "auto"),  # DCP=2 gathered heads
         ("nvfp4_ds_mla", "nvfp4", 288, 80, 16, "sg"),  # prefill / large MTP verify
-        ("mxfp6_ds_mla", "mxfp6", 400, 4, 16, "decode"),
+        ("mxfp6_ds_mla", "mxfp6", 400, 4, 16, "auto"),
     ],
 )
 def test_run_packed_kernel_dispatch_and_optional_scratch(
@@ -330,50 +329,6 @@ def test_run_packed_kernel_dispatch_and_optional_scratch(
 
 
 @pytest.mark.parametrize(
-    ("tokens", "heads", "topk", "dcp_world_size", "has_valid_counts", "expected"),
-    [
-        # DCP=8, H=64, topk=2048 (effective_topk=256): threshold at T=16 (64 CTAs).
-        (0, 64, 2048, 8, True, False),
-        (1, 64, 2048, 8, True, False),
-        (4, 64, 2048, 8, True, False),
-        (8, 64, 2048, 8, True, False),
-        (15, 64, 2048, 8, True, False),
-        (16, 64, 2048, 8, True, True),
-        (48, 64, 2048, 8, True, True),
-        (64, 64, 2048, 8, True, True),
-        (88, 64, 2048, 8, True, True),
-        (128, 64, 2048, 8, True, True),
-        # GLM-5.3-Flash topk=2176 (effective_topk=272 <= 512).
-        (16, 64, 2176, 8, True, True),
-        # DCP=4, topk=2048 (effective_topk=512 <= 512) vs DCP=2 (1024 > 512).
-        (16, 64, 2048, 4, True, True),
-        (64, 64, 2048, 2, True, False),
-        # Head-group scaling across head counts.
-        (8, 128, 2048, 8, True, True),
-        (4, 128, 2048, 8, True, False),
-        (16, 32, 2048, 8, True, False),
-        (32, 32, 2048, 8, True, True),
-        # Precondition guards: DCP=1, gathered prefill, and topk % 64 != 0.
-        (64, 64, 2048, 1, True, False),
-        (64, 64, 2048, 8, False, False),
-        (64, 64, 2000, 8, True, False),
-    ],
-)
-def test_should_use_packed_dcp_sg_policy(
-    tokens: int,
-    heads: int,
-    topk: int,
-    dcp_world_size: int,
-    has_valid_counts: bool,
-    expected: bool,
-):
-    assert (
-        _should_use_packed_dcp_sg(tokens, heads, topk, dcp_world_size, has_valid_counts)
-        is expected
-    )
-
-
-@pytest.mark.parametrize(
     (
         "kv_cache_dtype",
         "row_bytes",
@@ -384,31 +339,31 @@ def test_should_use_packed_dcp_sg_policy(
         "with_valid_counts",
         "expected_chunks",
         "expected_variant",
+        "expected_effective_topk",
     ),
     [
-        # DCP=8, H=64, topk=2048 with DECODE_CHUNK=64: small T stays on decode,
-        # T>=16 routes directly to single-launch sg bypassing chunk=64.
-        ("nvfp4_ds_mla", 288, 8, 4, 2048, 64, True, [4], "decode"),
-        ("nvfp4_ds_mla", 288, 8, 16, 2048, 64, True, [16], "sg"),
-        ("nvfp4_ds_mla", 288, 8, 48, 2048, 64, True, [48], "sg"),
-        ("nvfp4_ds_mla", 288, 8, 64, 2048, 64, True, [64], "sg"),
-        ("nvfp4_ds_mla", 288, 8, 88, 2048, 64, True, [88], "sg"),
-        ("nvfp4_ds_mla", 288, 8, 128, 2048, 64, True, [128], "sg"),
-        # MXFP6 packed KV shares the same sharded DCP single-launch sg route.
-        ("mxfp6_ds_mla", 400, 8, 88, 2048, 64, True, [88], "sg"),
-        # DCP=1 preserves split-K decode and DECODE_CHUNK=64 splitting.
-        ("nvfp4_ds_mla", 288, 1, 48, 2048, 64, False, [48], "decode"),
-        ("nvfp4_ds_mla", 288, 1, 88, 2048, 64, False, [64, 24], "decode"),
-        ("nvfp4_ds_mla", 288, 1, 128, 2048, 64, False, [64, 64], "decode"),
-        # Gathered DCP prefill (valid_counts=None) attends full topk -> stays on decode.
-        ("nvfp4_ds_mla", 288, 8, 48, 2048, 64, False, [48], "decode"),
-        # topk % 64 != 0 falls back to chunked decode even when DECODE_CHUNK=0.
-        ("nvfp4_ds_mla", 288, 8, 48, 2000, 0, True, [48], "decode"),
-        ("nvfp4_ds_mla", 288, 8, 88, 2000, 0, True, [64, 24], "decode"),
-        ("nvfp4_ds_mla", 288, 8, 88, 2000, 64, True, [64, 24], "decode"),
+        # Sharded DCP (dcp=8, valid_counts present) forwards effective_topk=256
+        # to FlashInfer auto-routing for <=64 rows and sg directly for >64 rows.
+        ("nvfp4_ds_mla", 288, 8, 4, 2048, 0, True, [4], "auto", 256),
+        ("nvfp4_ds_mla", 288, 8, 16, 2048, 0, True, [16], "auto", 256),
+        ("nvfp4_ds_mla", 288, 8, 48, 2048, 0, True, [48], "auto", 256),
+        ("nvfp4_ds_mla", 288, 8, 64, 2048, 0, True, [64], "auto", 256),
+        ("nvfp4_ds_mla", 288, 8, 88, 2048, 0, True, [88], "sg", 256),
+        ("nvfp4_ds_mla", 288, 8, 128, 2048, 0, True, [128], "sg", 256),
+        ("mxfp6_ds_mla", 400, 8, 88, 2048, 0, True, [88], "sg", 256),
+        # Explicit DECODE_CHUNK=64 chunks large calls into <=64 auto slices.
+        ("nvfp4_ds_mla", 288, 1, 48, 2048, 64, False, [48], "auto", None),
+        ("nvfp4_ds_mla", 288, 1, 88, 2048, 64, False, [64, 24], "auto", None),
+        ("nvfp4_ds_mla", 288, 1, 128, 2048, 64, False, [64, 64], "auto", None),
+        # Gathered DCP prefill (valid_counts=None) passes effective_topk=None.
+        ("nvfp4_ds_mla", 288, 8, 48, 2048, 64, False, [48], "auto", None),
+        # topk % 64 != 0 clamps chunks to _PACKED_DECODE_ROWS even when chunk=0.
+        ("nvfp4_ds_mla", 288, 8, 48, 2000, 0, True, [48], "auto", 250),
+        ("nvfp4_ds_mla", 288, 8, 88, 2000, 0, True, [64, 24], "auto", 250),
+        ("nvfp4_ds_mla", 288, 8, 88, 2000, 64, True, [64, 24], "auto", 250),
     ],
 )
-def test_run_packed_kernel_dcp_sg_routing_and_chunk_bypass(
+def test_run_packed_kernel_dcp_auto_routing_and_effective_topk(
     kv_cache_dtype: str,
     row_bytes: int,
     dcp_world_size: int,
@@ -418,6 +373,7 @@ def test_run_packed_kernel_dcp_sg_routing_and_chunk_bypass(
     with_valid_counts: bool,
     expected_chunks: list[int],
     expected_variant: str,
+    expected_effective_topk: int | None,
 ):
     heads = 64
     impl = object.__new__(FlashInferMLASparseSM120Impl)
@@ -484,6 +440,7 @@ def test_run_packed_kernel_dcp_sg_routing_and_chunk_bypass(
     assert [c["q_shape"][0] for c in calls] == expected_chunks
     for c, chunk_rows in zip(calls, expected_chunks):
         assert c["kernel_variant"] == expected_variant
+        assert c["effective_topk"] == expected_effective_topk
         assert c["indices_shape"] == (chunk_rows, topk)
         assert c["output_shape"] == (chunk_rows, heads, 512)
         if with_valid_counts:
@@ -509,9 +466,9 @@ def test_run_packed_kernel_dcp_sg_return_lse_zero_row():
     impl._packed_decode_heads = (8, 64)
     impl.scale = 512**-0.5
     impl.need_to_return_lse_for_decode = True
-    impl.packed_decode_scratch = (
-        (torch.empty(16, dtype=torch.float32), torch.empty(4, dtype=torch.float32)),
-    )
+    scratch_mid_out = torch.empty(16, dtype=torch.float32)
+    scratch_mid_lse = torch.empty(4, dtype=torch.float32)
+    impl.packed_decode_scratch = ((scratch_mid_out, scratch_mid_lse),)
 
     calls: list[dict] = []
 
@@ -539,7 +496,7 @@ def test_run_packed_kernel_dcp_sg_return_lse_zero_row():
         mock.patch(
             "vllm.v1.attention.backends.mla.flashinfer_mla_sparse_sm120.envs."
             "VLLM_SPARSE_MLA_SM120_DECODE_CHUNK",
-            64,
+            0,
         ),
     ):
         out, lse = impl._run_packed_kernel(
@@ -547,9 +504,10 @@ def test_run_packed_kernel_dcp_sg_return_lse_zero_row():
         )
 
     assert len(calls) == 1
-    assert calls[0]["kernel_variant"] == "sg"
-    assert calls[0]["indices_contiguous"]
-    assert calls[0]["mid_out"] is None and calls[0]["mid_lse"] is None
+    assert calls[0]["kernel_variant"] == "auto"
+    assert calls[0]["effective_topk"] == 256
+    assert calls[0]["mid_out"] is scratch_mid_out
+    assert calls[0]["mid_lse"] is scratch_mid_lse
     assert torch.equal(calls[0]["topk_length"], valid_counts)
     assert lse is not None
     assert torch.all(out[0] == 0.0)
