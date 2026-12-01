@@ -86,14 +86,23 @@ def test_snapshot_keeps_each_byte_once():
 
 
 def test_checkpoint_identity_survives_copies_that_keep_mtimes(tmp_path):
-    src, dst = tmp_path / "src", tmp_path / "dst"
+    src, dst, tar = tmp_path / "src", tmp_path / "dst", tmp_path / "tar"
     src.mkdir()
     (src / "model-00001-of-00001.safetensors").write_bytes(b"weights")
     (src / "config.json").write_text("{}")
+    for path in src.iterdir():
+        os.utime(path, ns=(0, 1_792_241_011_908_221_187))
     shutil.copytree(src, dst)  # copy2 keeps mtimes; the copies get new ctimes
+    shutil.copytree(src, tar)
+    for path in tar.iterdir():  # tar and scp -p keep whole seconds
+        os.utime(path, (0, 1_792_241_011))
 
     assert _checkpoint(str(dst)) == _checkpoint(str(src))
+    assert _checkpoint(str(tar)) == _checkpoint(str(src))
 
-    # A rewrite of the same size is caught by its modification time.
-    os.utime(dst / "config.json", ns=(0, 1))
+    # A rewrite is caught by its size or by its modification time in seconds.
+    (tar / "config.json").write_text("{ }")
+    os.utime(tar / "config.json", (0, 1_792_241_011))
+    assert _checkpoint(str(tar)) != _checkpoint(str(src))
+    os.utime(dst / "config.json", (0, 1_792_241_012))
     assert _checkpoint(str(dst)) != _checkpoint(str(src))
