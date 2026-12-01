@@ -87,6 +87,94 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+# SM120 grouped_masked W4A16 tuning thresholds (tokens per local expert):
+# - Promote BM=8 -> BM=16 once avg tokens/expert > 3.5 so skewed/Poisson hot
+#   experts (>8 tokens) avoid 2-3x weight reloads, and keep BM=16 above that
+#   where single-MMA warp_m=16 outperforms wider BM tiles.
+# - When local expert weights exceed half of L2 capacity, keep
+#   evict_weights_first=True up to 1.5*BM tokens/expert (24 for BM=16) so
+#   single-tile TMA weight reads avoid L2 thrashing; smaller models keep 0.5*BM.
+_SM120_GROUPED_MASKED_W4A16_BM16_MIN_TOKENS_PER_EXPERT = 3.5
+_SM120_GROUPED_MASKED_W4A16_EVICT_LARGE_WEIGHT_TOKENS_PER_EXPERT = 24
+_SM120_GROUPED_MASKED_W4A16_EVICT_SMALL_WEIGHT_TOKENS_PER_EXPERT = 8
+
+
+def _refine_sm120_grouped_masked_w4a16_tuning_config(
+    layer_config: "HummingLayerConfig",
+    tuning_config: list[list[Any]],
+    *,
+    gemm_type: "HummingGemmType",
+    use_f16_accum: bool,
+    use_batch_invariant: bool,
+    l2_cache_size: int,
+) -> list[list[Any]]:
+    from vllm.utils.humming import GemmType as HummingGemmType
+
+    if (
+        not tuning_config
+        or gemm_type != HummingGemmType.GROUPED_MASKED
+        or use_f16_accum
+        or use_batch_invariant
+        or not current_platform.is_cuda()
+        or not current_platform.is_device_capability_family(120)
+        or not layer_config.num_experts
+        or not (
+            layer_config.a_dtype.is_floating_point_type
+            and layer_config.a_dtype.num_bits == 16
+            and layer_config.b_dtype.num_bits == 4
+        )
+    ):
+        return tuning_config
+
+    bm16_base = next(
+        (
+            cfg
+            for _, _, cfg in tuning_config
+            if tuple(cfg["block_shape"]) == (16, 256, 64) and cfg.get("use_tma_b")
+        ),
+        None,
+    )
+    if bm16_base is None:
+        return tuning_config
+
+    num_experts = layer_config.num_experts
+    bm16_cutoff = int(
+        _SM120_GROUPED_MASKED_W4A16_BM16_MIN_TOKENS_PER_EXPERT * num_experts
+    )
+    weight_nbytes = getattr(layer_config, "weight_nbytes", 0)
+    evict_tokens_per_expert = (
+        _SM120_GROUPED_MASKED_W4A16_EVICT_LARGE_WEIGHT_TOKENS_PER_EXPERT
+        if l2_cache_size > 0 and weight_nbytes >= l2_cache_size // 2
+        else _SM120_GROUPED_MASKED_W4A16_EVICT_SMALL_WEIGHT_TOKENS_PER_EXPERT
+    )
+    evict_cutoff = max(bm16_cutoff, evict_tokens_per_expert * num_experts)
+
+    bm16_evict = {**bm16_base, "evict_weights_first": True}
+    bm16_no_evict = {**bm16_base, "evict_weights_first": False}
+
+    # Build a fresh interval list without mutating Humming's lru_cache output.
+    refined: list[list[Any]] = []
+    max_bound = tuning_config[-1][1]
+    for lo, hi, cfg in tuning_config:
+        if lo >= bm16_cutoff:
+            break
+        clamped_hi = min(hi, bm16_cutoff)
+        if clamped_hi > lo:
+            refined.append([lo, clamped_hi, dict(cfg)])
+
+    if bm16_cutoff < evict_cutoff:
+        refined.append([bm16_cutoff, min(evict_cutoff, max_bound), bm16_evict])
+    if evict_cutoff < max_bound:
+        refined.append([evict_cutoff, max_bound, bm16_no_evict])
+
+    merged: list[list[Any]] = []
+    for lo, hi, cfg in refined:
+        if merged and merged[-1][2] == cfg and merged[-1][1] == lo:
+            merged[-1][1] = hi
+        else:
+            merged.append([lo, hi, cfg])
+    return merged
+
 
 def _is_humming_quant_method() -> bool:
     from vllm.config import get_current_vllm_config_or_none
@@ -195,22 +283,45 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
     def init_humming_moe(self):
         from vllm.utils.humming import get_heuristics_config
 
-        self.compute_config = {
-            "use_batch_invariant": envs.VLLM_BATCH_INVARIANT,
-            "use_f16_accum": envs.VLLM_HUMMING_USE_F16_ACCUM,
-            "gemm_type": self.humming_gemm_type().value,
-        }
-        self.w13_tuning_config = get_heuristics_config(
-            layer_config=self.humming_configs["w13"],
-            use_f16_accum=envs.VLLM_HUMMING_USE_F16_ACCUM,
-            use_batch_invariant=envs.VLLM_BATCH_INVARIANT,
-            gemm_type=self.humming_gemm_type(),
+        gemm_type = self.humming_gemm_type()
+        use_f16_accum = envs.VLLM_HUMMING_USE_F16_ACCUM
+        use_batch_invariant = envs.VLLM_BATCH_INVARIANT
+        l2_cache_size = (
+            torch.cuda.get_device_properties(self.locks.device).L2_cache_size
+            if self.locks.is_cuda
+            else 0
         )
-        self.w2_tuning_config = get_heuristics_config(
-            layer_config=self.humming_configs["w2"],
-            use_f16_accum=envs.VLLM_HUMMING_USE_F16_ACCUM,
-            use_batch_invariant=envs.VLLM_BATCH_INVARIANT,
-            gemm_type=self.humming_gemm_type(),
+
+        self.compute_config = {
+            "use_batch_invariant": use_batch_invariant,
+            "use_f16_accum": use_f16_accum,
+            "gemm_type": gemm_type.value,
+        }
+        self.w13_tuning_config = _refine_sm120_grouped_masked_w4a16_tuning_config(
+            self.humming_configs["w13"],
+            get_heuristics_config(
+                layer_config=self.humming_configs["w13"],
+                use_f16_accum=use_f16_accum,
+                use_batch_invariant=use_batch_invariant,
+                gemm_type=gemm_type,
+            ),
+            gemm_type=gemm_type,
+            use_f16_accum=use_f16_accum,
+            use_batch_invariant=use_batch_invariant,
+            l2_cache_size=l2_cache_size,
+        )
+        self.w2_tuning_config = _refine_sm120_grouped_masked_w4a16_tuning_config(
+            self.humming_configs["w2"],
+            get_heuristics_config(
+                layer_config=self.humming_configs["w2"],
+                use_f16_accum=use_f16_accum,
+                use_batch_invariant=use_batch_invariant,
+                gemm_type=gemm_type,
+            ),
+            gemm_type=gemm_type,
+            use_f16_accum=use_f16_accum,
+            use_batch_invariant=use_batch_invariant,
+            l2_cache_size=l2_cache_size,
         )
         self.compute_config_str = json.dumps(self.compute_config)
         self.w13_tuning_config_str = json.dumps(self.w13_tuning_config)
