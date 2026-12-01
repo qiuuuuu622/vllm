@@ -651,7 +651,8 @@ def _cp_lse_v_first_bmm_and_lse_ag(
     *,
     seq_lens: torch.Tensor | None = None,
     query_start_loc: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    int8_ws: PcieVFirstInt8RSWorkspace | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     B, H, _ = cp_attn_out.shape
     V = w_uv.shape[-1]
     device = cp_attn_out.device
@@ -666,15 +667,19 @@ def _cp_lse_v_first_bmm_and_lse_ag(
     side_stream.wait_event(ev_fork)
 
     # Launch LSE all_gather on main_stream first:
-    # 1. Keeps single-stream FlashInfer PCIe IPC workspaces (bind_stream guard
-    #    in eager & capture warmup) and PyNccl strictly on main_stream.
-    # 2. Enqueues the small 12-CTA collective first in the DAG so it claims SMs
+    # 1. Keeps single-stream PCIe IPC workspaces (bind_stream guard in eager &
+    #    capture warmup) and PyNccl strictly on main_stream.
+    # 2. Enqueues the small collective first in the DAG so it claims SMs
     #    before the wide W_UV_dcp BMM launches concurrently on side_stream.
     lse_buf = cp_attn_lse.contiguous()
     mask_dcp_empty_shards_(lse_buf, seq_lens, query_start_loc)
-    lses = cp_group.all_gather(lse_buf, dim=0).reshape(
-        (cp_group.world_size,) + lse_buf.shape
-    )
+    if int8_ws is not None:
+        int8_ws.all_gather_lse_into_slot(lse_buf)
+        lses: torch.Tensor | None = None
+    else:
+        lses = cp_group.all_gather(lse_buf, dim=0).reshape(
+            (cp_group.world_size,) + lse_buf.shape
+        )
 
     with torch.cuda.stream(side_stream):
         torch.bmm(cp_attn_out.transpose(0, 1), w_uv, out=v_hbv)
@@ -705,6 +710,7 @@ def _cp_lse_v_first_overlapped(
         seq_lens=seq_lens,
         query_start_loc=query_start_loc,
     )
+    assert lses is not None
     return correct_attn_out(
         v_hbv.transpose(0, 1),
         lses,
@@ -740,33 +746,32 @@ def _cp_lse_ag_rs_v_first(
     )
     if int8_ws is not None and 0 < B <= int8_ws.max_tokens:
         if _should_overlap_lse_ag(cp_attn_out, cp_attn_lse):
-            v_hbv, lses = _cp_lse_v_first_bmm_and_lse_ag(
+            v_hbv, _ = _cp_lse_v_first_bmm_and_lse_ag(
                 cp_attn_out,
                 cp_attn_lse,
                 w_uv,
                 cp_group,
                 seq_lens=seq_lens,
                 query_start_loc=query_start_loc,
+                int8_ws=int8_ws,
             )
         else:
             v_hbv = torch.bmm(cp_attn_out.transpose(0, 1), w_uv)
             lse_buf = cp_attn_lse.contiguous()
             mask_dcp_empty_shards_(lse_buf, seq_lens, query_start_loc)
-            lses = cp_group.all_gather(lse_buf, dim=0).reshape(
-                (cp_group.world_size,) + lse_buf.shape
-            )
+            int8_ws.all_gather_lse_into_slot(lse_buf)
         if use_dbo_handoff:
             dbo_comm_handoff(
                 int8_ws.reduce_scatter_lse_weighted,
                 v_hbv,
-                lses,
+                None,
                 out,
                 is_lse_base_on_e=is_lse_base_on_e,
             )
         else:
             int8_ws.reduce_scatter_lse_weighted(
                 v_hbv,
-                lses,
+                None,
                 out,
                 is_lse_base_on_e=is_lse_base_on_e,
             )
