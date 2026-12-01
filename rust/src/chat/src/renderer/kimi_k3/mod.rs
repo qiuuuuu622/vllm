@@ -6,6 +6,7 @@
 mod encoding;
 #[cfg(test)]
 mod tests;
+mod text;
 
 use std::collections::HashMap;
 
