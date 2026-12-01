@@ -41,6 +41,7 @@ _B12X_SUBMODULES = {
     module_name: _import_submodule(module_name)
     for module_name in (
         "b12x.attention.paged",
+        "b12x.gemm",
         "b12x.gemm.blockscaled",
         # TODO: Remove once B12X exposes the scale-swizzle API publicly.
         "b12x._lib.intrinsics",
@@ -60,6 +61,10 @@ def has_b12x() -> bool:
 
 def _get_submodule(module_name: str) -> ModuleType | None:
     return _B12X_SUBMODULES.get(module_name)
+
+
+def get_b12x_gemm() -> ModuleType | None:
+    return _get_submodule("b12x.gemm")
 
 
 def get_b12x_blockscaled() -> ModuleType | None:

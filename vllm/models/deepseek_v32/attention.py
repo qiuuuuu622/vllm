@@ -14,6 +14,7 @@ from vllm.distributed.parallel_state import get_tp_group
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention import MLAAttention
 from vllm.model_executor.layers.attention.attention import get_attention_context
+from vllm.model_executor.layers.attention.b12x_mla_bmm import mla_bmm
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import LayerNorm, RMSNorm
 from vllm.model_executor.layers.linear import (
@@ -604,7 +605,11 @@ class DeepseekV32Attention(MLAAttention):
         mqa_q_buf: torch.Tensor | None = None
         q_pe_out: torch.Tensor | None = None
         if prepare_mqa_query:
-            w_uk_t = self.W_UK_T_dcp_qrep if self.dcp_q_replicate else self.W_UK_T
+            w_uk_t = (
+                (self.W_UK_T_dcp_qrep_mxfp8 or self.W_UK_T_dcp_qrep)
+                if self.dcp_q_replicate
+                else (self.W_UK_T_mxfp8 or self.W_UK_T)
+            )
             assert w_uk_t is not None
             if not self._fp8_query:
                 # Pre-allocate the contiguous [T, H, L + R] MQA query so the
@@ -620,10 +625,10 @@ class DeepseekV32Attention(MLAAttention):
                     device=q_nope.device,
                 )
                 ql_nope = mqa_q_buf[..., : self.kv_lora_rank]
-                torch.bmm(q_nope.transpose(0, 1), w_uk_t, out=ql_nope.transpose(0, 1))
+                mla_bmm(q_nope.transpose(0, 1), w_uk_t, out=ql_nope.transpose(0, 1))
                 q_pe_out = mqa_q_buf[..., self.kv_lora_rank :]
             else:
-                ql_nope = torch.bmm(q_nope.transpose(0, 1), w_uk_t).transpose(0, 1)
+                ql_nope = mla_bmm(q_nope.transpose(0, 1), w_uk_t).transpose(0, 1)
         else:
             ql_nope = q_nope
 
@@ -926,7 +931,9 @@ class DeepseekV32Attention(MLAAttention):
                 # so only the decode rows carry an LSE and take part in the
                 # merge.
                 num_merge_rows = lse.shape[0]
-                w_uv_dcp = getattr(self, "W_UV_dcp", None)
+                w_uv_dcp = getattr(self, "W_UV_dcp_mxfp8", None) or getattr(
+                    self, "W_UV_dcp", None
+                )
                 v_up_proj_combine = getattr(self.dcp_manager, "v_up_proj_combine", None)
                 if (
                     not self.use_pcp
@@ -998,7 +1005,8 @@ class DeepseekV32Attention(MLAAttention):
                 out = bmm_out.view(
                     num_actual, self.num_local_heads, self.v_head_dim
                 ).transpose(0, 1)
-                torch.bmm(x, self.W_UV, out=out)
+                w_uv = self.W_UV_mxfp8 if self.W_UV_mxfp8 is not None else self.W_UV
+                mla_bmm(x, w_uv, out=out)
                 if output_qa is not None:
                     per_token_fp8_quant_pdl(
                         bmm_out,
