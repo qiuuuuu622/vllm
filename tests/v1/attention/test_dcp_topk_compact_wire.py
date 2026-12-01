@@ -397,14 +397,19 @@ def test_merge_dcp_topk_global_prefill_wire_num_positions(
 
 
 @pytest.mark.parametrize("rows", [256, 259])
-@pytest.mark.parametrize("wire_num_positions", [65535, 84000])
+@pytest.mark.parametrize("wire_num_positions", [65535, 84000, 2_000_000])
 @pytest.mark.parametrize("ordered", [False, True])
 def test_sharded_compact_4byte_wire_end_to_end(
     monkeypatch, rows: int, wire_num_positions: int, ordered: bool
 ):
     """End-to-end 8-rank lockstep simulation of `_merge_dcp_topk_sharded` with
     compact 4-byte wire (BF16 scores -> bit-exact with 8B FP32 reference) and
-    per-chunk `use_u16_wire`."""
+    per-chunk `u16` / `u20` / `i32` winning-ID wire."""
+    from vllm.model_executor.kernels.attention.dsa.dcp_topk_wire import (
+        dcp_topk_wire_format,
+        pack_topk_u20,
+    )
+
     monkeypatch.delenv("VLLM_DCP_TOPK_COMPACT_WIRE", raising=False)
     world_size = 8
     topk = 8
@@ -493,7 +498,7 @@ def test_sharded_compact_4byte_wire_end_to_end(
         ]
         a2a_outputs.append(torch.cat(chunks, dim=0))
 
-    use_u16 = wire_num_positions <= sai._DCP_TOPK_U16_SENTINEL
+    wire_fmt = dcp_topk_wire_format(wire_num_positions)
     ag_inputs = []
     for r in range(world_size):
         local_topk = _ref_select_compact(
@@ -504,12 +509,14 @@ def test_sharded_compact_4byte_wire_end_to_end(
             local_id_bits=spec.local_id_bits,
             cp_interleave=cp_interleave,
         )
-        if use_u16:
+        if wire_fmt == "u16":
             ag_inputs.append(
                 torch.where(local_topk < 0, sai._DCP_TOPK_U16_SENTINEL, local_topk)
                 .to(torch.uint16)
                 .view(torch.bfloat16)
             )
+        elif wire_fmt == "u20":
+            ag_inputs.append(pack_topk_u20(local_topk))
         else:
             ag_inputs.append(local_topk)
     gathered_wire_all = torch.cat(ag_inputs, dim=0)
@@ -564,7 +571,7 @@ def test_sharded_compact_4byte_wire_end_to_end(
         shape == (rows_padded, topk * 2) and dt == torch.bfloat16
         for shape, dt in a2a_shapes_dtypes
     )
-    expected_ag_dtype = torch.bfloat16 if use_u16 else torch.int32
+    expected_ag_dtype = torch.bfloat16 if wire_fmt == "u16" else torch.int32
     assert all(dt == expected_ag_dtype for dt in ag_dtypes)
 
 
@@ -851,7 +858,9 @@ def test_sparse_attn_indexer_init_sets_dcp_all_gather_widths(
     assert indexer.dcp_all_gather_widths == expected_widths
     assert indexer.dcp_prefill_all_gather_widths == (
         (2048, torch.bfloat16),
+        (1280, torch.int32),
         (2048, torch.int32),
+        (528, torch.uint8),
     )
 
 

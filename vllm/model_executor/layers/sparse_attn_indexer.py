@@ -41,12 +41,33 @@ from vllm.model_executor.kernels.attention.dsa.candidate_blocks import (
 from vllm.model_executor.kernels.attention.dsa.candidate_blocks import (
     select_candidate_blocks as _select_candidate_blocks,
 )
+from vllm.model_executor.kernels.attention.dsa.dcp_indexer_kv_gather import (
+    DCP_INDEXER_GATHER_ROW_GROUP,
+    dcp_indexer_gather_shard_rows,
+    deinterleave_indexer_kv,
+    get_indexer_dcp_gather_workspace,
+    indexer_kv_row_layout,
+    pack_local_indexer_kv,
+    register_dcp_indexer_kv_gather_warmup,
+    should_use_sm120_fused_dcp_kv_gather,
+)
+from vllm.model_executor.kernels.attention.dsa.dcp_topk_wire import (
+    DCP_TOPK_U16_SENTINEL,
+    all_gather_topk_indices,
+    dcp_all_gather_into,
+    dcp_topk_u20_packed_cols,
+    register_dcp_topk_wire_warmup,
+)
 from vllm.model_executor.kernels.attention.dsa.fused_mqa_topk import (
     fused_mqa_topk_chunk,
     fused_mqa_topk_key_scales,
     fused_mqa_topk_prefill,
     get_fused_mqa_topk_workspaces,
     use_fused_mqa_topk,
+)
+from vllm.model_executor.kernels.attention.dsa.sm120_dsa_indexer import (
+    can_use_sm120_dcp_kv_gather,
+    sm120_dsa_indexer_prefill,
 )
 from vllm.model_executor.kernels.attention.dsa.sparse_decode_sm120 import (
     sparse_decode_topk,
@@ -102,6 +123,7 @@ from vllm.v1.worker.ubatching import (
     dbo_enabled,
     dbo_handoff_slot,
     dbo_token_rows,
+    dbo_wait_comm_stream,
     dbo_yield_count,
 )
 from vllm.v1.worker.workspace import current_workspace_manager
@@ -166,7 +188,7 @@ def _get_direct_dcp_topk_workspace(
 # [world_size, rows, topk, 2] candidate matrix on every rank.
 _SHARDED_DCP_TOPK_MIN_ROWS = 256
 # Reserved uint16 sentinel encoding invalid (-1) token/pool ids on the wire.
-_DCP_TOPK_U16_SENTINEL = 0xFFFF
+_DCP_TOPK_U16_SENTINEL = DCP_TOPK_U16_SENTINEL
 # Compact 4-byte DCP candidate wire bounds: up to 18 local-id bits per rank
 # (262,144 local positions -> 2M global tokens at DCP8, 1M at DCP4; <=512K at
 # DCP8 uses <=16 local-id bits and full 16-bit BF16 score; 1M at DCP8 uses 17
@@ -463,7 +485,6 @@ def _merge_dcp_topk_sharded(
         packed_wire = packed
 
     dcp_group = get_dcp_group()
-    use_u16_wire = num_positions is not None and num_positions <= _DCP_TOPK_U16_SENTINEL
 
     def _exchange_and_merge() -> None:
         if use_recursive_halving:
@@ -521,20 +542,13 @@ def _merge_dcp_topk_sharded(
                     score_bits=score_bits,
                     id_bits=id_bits,
                 )
-        if use_u16_wire:
-            # View as BF16 so both PcieDmaRing and PyNccl transfer 2-byte words
-            # verbatim without requiring native uint16/int16 NCCL types.
-            wire = (
-                torch.where(local_topk < 0, _DCP_TOPK_U16_SENTINEL, local_topk)
-                .to(torch.uint16)
-                .view(torch.bfloat16)
-            )
-            gathered_wire = dcp_group.all_gather(wire, dim=0)
-            topk_indices.copy_(gathered_wire[:rows].view(torch.uint16))
-            topk_indices.masked_fill_(topk_indices == _DCP_TOPK_U16_SENTINEL, -1)
-        else:
-            gathered_ids = dcp_group.all_gather(local_topk, dim=0)
-            topk_indices.copy_(gathered_ids[:rows])
+        all_gather_topk_indices(
+            local_topk,
+            topk_indices,
+            num_positions,
+            dcp_group,
+            use_handoff=False,
+        )
 
     dbo_comm_handoff(_exchange_and_merge)
 
@@ -1228,6 +1242,210 @@ def _decode_topk_tp_split(
     ]
 
 
+def _run_dcp_kv_gathered_prefill_chunk(
+    *,
+    chunk,
+    kv_cache: torch.Tensor,
+    k_quant_full: torch.Tensor,
+    k_scale_full: torch.Tensor,
+    q_slice: torch.Tensor,
+    q_scale_slice: torch.Tensor | None,
+    weights_slice: torch.Tensor,
+    topk_indices: torch.Tensor,
+    quant_block_size: int,
+    topk_tokens: int,
+    head_dim: int,
+    max_model_len: int,
+    use_fp4_cache: bool,
+    dcp_world_size: int,
+    topk_backend: str,
+    logits_dtype: torch.dtype,
+    k_gathered_at: int | None,
+) -> int | None:
+    """Pure-prefill DCP 2a-shard: Indexer KV AG + M/W sharded compute + u20 AG."""
+    kv_gather = chunk.dcp_kv_gather
+    assert kv_gather is not None
+    num_rows = q_slice.shape[0]
+    if chunk.total_seq_lens == 0 or num_rows == 0:
+        topk_indices.fill_(-1)
+        return k_gathered_at
+
+    dcp_group = get_dcp_group()
+    val_bytes, scale_bytes, row_bytes = indexer_kv_row_layout(
+        head_dim, quant_block_size, use_fp4_cache
+    )
+    k_quant = k_quant_full[: chunk.total_seq_lens]
+    k_scale = k_scale_full[: chunk.total_seq_lens]
+
+    if not chunk.skip_kv_gather or k_gathered_at != dbo_yield_count():
+        ws = get_indexer_dcp_gather_workspace(
+            dcp_group,
+            kv_gather.shard_rows,
+            row_bytes,
+            2 if dbo_enabled() else 1,
+            q_slice.device,
+        )
+        shard, gathered = ws.get_slot(dbo_current_ubatch_id(), kv_gather.shard_rows)
+        assert chunk.local_cu_seq_lens is not None
+        pack_local_indexer_kv(
+            kv_cache,
+            shard,
+            chunk.block_table,
+            chunk.local_cu_seq_lens,
+            kv_gather.shard_req_starts,
+            kv_gather.num_shard_rows,
+            val_bytes,
+            scale_bytes,
+        )
+        wire_rows = kv_gather.shard_rows // DCP_INDEXER_GATHER_ROW_GROUP
+        wire_cols = row_bytes * DCP_INDEXER_GATHER_ROW_GROUP
+        shard_wire = shard.view(wire_rows, wire_cols)
+        gathered_wire = gathered.view(dcp_world_size * wire_rows, wire_cols)
+        dcp_all_gather_into(dcp_group, gathered_wire, shard_wire, use_handoff=True)
+        deinterleave_indexer_kv(
+            gathered,
+            k_quant,
+            k_scale,
+            chunk.cu_seq_lens,
+            kv_gather.shard_req_starts,
+            chunk.total_seq_lens,
+            kv_gather.shard_rows,
+            dcp_world_size,
+            kv_gather.cp_interleave,
+            val_bytes,
+            scale_bytes,
+        )
+        k_gathered_at = dbo_yield_count()
+
+    local_topk = torch.empty(
+        (kv_gather.shard_q_rows, topk_tokens),
+        dtype=torch.int32,
+        device=q_slice.device,
+    )
+    local_m = kv_gather.local_q_end - kv_gather.local_q_start
+    if local_m < kv_gather.shard_q_rows:
+        local_topk[local_m:].fill_(-1)
+
+    max_global_k = chunk.max_global_seqlen_k or chunk.max_seqlen_k
+    use_mx_scales = not use_fp4_cache and mqa_logits_use_mx_scales()
+    use_sm120_fused = (
+        kv_gather.local_cu_seqlens_q is not None
+        and kv_gather.local_q_causal_offsets is not None
+        and should_use_sm120_fused_dcp_kv_gather(
+            num_rows,
+            max_global_k,
+            topk_backend,
+            num_heads=q_slice.shape[1],
+            head_dim=head_dim,
+            topk=topk_tokens,
+            use_mx_scales=use_mx_scales,
+            use_fp4_cache=use_fp4_cache,
+        )
+    )
+
+    if local_m > 0:
+        q_local = q_slice[kv_gather.local_q_start : kv_gather.local_q_end]
+        q_scale_local = (
+            q_scale_slice[kv_gather.local_q_start : kv_gather.local_q_end]
+            if q_scale_slice is not None
+            else None
+        )
+        weights_local = weights_slice[kv_gather.local_q_start : kv_gather.local_q_end]
+        local_topk_valid = local_topk[:local_m]
+
+        if use_fp4_cache:
+            q_local_cast = q_local.view(torch.int8)
+            k_quant_cast = k_quant.view(torch.int8)
+            k_scale_cast = k_scale.view(torch.int32).squeeze(-1)
+        else:
+            q_local_cast = q_local
+            k_quant_cast = k_quant
+            k_scale_cast = k_scale.view(
+                torch.int32 if use_mx_scales else torch.float32
+            ).squeeze(-1)
+
+        if use_sm120_fused:
+            # Deadlock guard: SM120 fused DSA indexer uses a cooperative launch
+            # (`cudaLaunchAttributeCooperative`), which deadlocks if a concurrent
+            # `PcieDmaRing` collective holds SMs on `comm_stream`. Drain
+            # `comm_stream` before launch; the `dbo_comm_handoff` below ensures
+            # `comm_stream` waits for `compute_stream` before the next collective.
+            dbo_wait_comm_stream()
+            q_scale_sm120 = (
+                q_scale_local.contiguous()
+                .view(torch.int32)
+                .reshape(local_m, q_local.shape[1])
+                if use_fp4_cache and q_scale_local is not None
+                else None
+            )
+            assert kv_gather.local_cu_seqlens_q is not None
+            assert kv_gather.local_q_causal_offsets is not None
+            sm120_dsa_indexer_prefill(
+                q_local_cast,
+                k_quant_cast,
+                k_scale_cast,
+                weights_local,
+                kv_gather.local_cu_seqlens_q,
+                chunk.cu_seq_lens,
+                kv_gather.local_q_causal_offsets,
+                kv_gather.compress_ratio,
+                max_global_k,
+                local_topk_valid,
+                q_scale=q_scale_sm120,
+            )
+        else:
+            dense_rows = dense_logits_rows(max_global_k)
+            ks_local = kv_gather.local_cu_seqlen_ks
+            ke_local = kv_gather.local_cu_seqlen_ke
+            for sub in range(0, local_m, dense_rows):
+                rows = slice(sub, min(sub + dense_rows, local_m))
+                q_scale_rows, chunk_weights = mqa_logits_mx_inputs(
+                    q_local_cast[rows],
+                    q_scale_local[rows] if q_scale_local is not None else None,
+                    weights_local[rows],
+                    logits_dtype,
+                )
+                row_ends = ke_local[rows] - ks_local[rows]
+                logits = fp8_fp4_mqa_logits(
+                    (q_local_cast[rows], q_scale_rows),
+                    (k_quant_cast, k_scale_cast),
+                    chunk_weights,
+                    ks_local[rows],
+                    ke_local[rows],
+                    max_global_k,
+                    logits_dtype=logits_dtype,
+                )
+                selector = get_indexer_topk(topk_backend)
+                if selector.prefill_takes_bf16_logits(logits, topk_tokens, 1):
+                    deep_select_topk(
+                        logits,
+                        topk_tokens,
+                        end=row_ends,
+                        output_idx=local_topk_valid[rows],
+                        mask_out_of_range=True,
+                    )
+                else:
+                    logits = as_fp32_logits(logits, row_ends)
+                    selector.forward_prefill(
+                        logits,
+                        None,
+                        row_ends,
+                        local_topk_valid[rows],
+                        topk_tokens,
+                    )
+                del logits
+
+    wire_positions = max(1, min(max_model_len, max_global_k))
+    all_gather_topk_indices(
+        local_topk,
+        topk_indices,
+        wire_positions,
+        dcp_group,
+        use_handoff=True,
+    )
+    return k_gathered_at
+
+
 @eager_break_during_capture
 def sparse_attn_indexer(
     hidden_states: torch.Tensor,
@@ -1497,8 +1715,19 @@ def sparse_attn_indexer(
         # MXFP4 (head_dim/2 bytes packed + head_dim/MXFP4_BLOCK_SIZE ue8m0
         # scales) based on use_fp4_cache.
         workspace_manager = current_workspace_manager()
+        k_buf_rows = max(
+            c.total_seq_lens
+            if (
+                c.dcp_kv_gather is not None
+                and prefill_dcp_world_size > 1
+                and c.pcp_deinterleave_idx is None
+                and candidate_blocks is None
+            )
+            else c.max_local_total_seq_lens
+            for c in prefill_chunks
+        )
         values_spec, scales_spec = _gather_workspace_shapes(
-            max(c.max_local_total_seq_lens for c in prefill_chunks),
+            k_buf_rows,
             head_dim,
             fp8_dtype,
             use_fp4_cache,
@@ -1538,6 +1767,39 @@ def sparse_attn_indexer(
         # merge): the other microbatch gathers into the same workspace.
         k_gathered_at = None
         for chunk in prefill_chunks:
+            row_start, row_end = chunk.token_start, chunk.token_end
+            if (
+                chunk.dcp_kv_gather is not None
+                and prefill_dcp_world_size > 1
+                and chunk.pcp_deinterleave_idx is None
+                and candidate_blocks is None
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                k_gathered_at = _run_dcp_kv_gathered_prefill_chunk(
+                    chunk=chunk,
+                    kv_cache=prefill_kv_cache,
+                    k_quant_full=k_quant_full,
+                    k_scale_full=k_scale_full,
+                    q_slice=prefill_q[row_start:row_end],
+                    q_scale_slice=(
+                        prefill_q_scale[row_start:row_end]
+                        if prefill_q_scale is not None
+                        else None
+                    ),
+                    weights_slice=prefill_weights[row_start:row_end],
+                    topk_indices=topk_indices_buffer[row_start:row_end, :topk_tokens],
+                    quant_block_size=quant_block_size,
+                    topk_tokens=topk_tokens,
+                    head_dim=head_dim,
+                    max_model_len=max_model_len,
+                    use_fp4_cache=use_fp4_cache,
+                    dcp_world_size=prefill_dcp_world_size,
+                    topk_backend=topk_backend,
+                    logits_dtype=logits_dtype,
+                    k_gathered_at=k_gathered_at,
+                )
+                continue
+
             cu_seqlen_ks = chunk.cu_seqlen_ks
             cu_seqlen_ke = chunk.cu_seqlen_ke
             assert chunk.local_cu_seq_lens is not None
@@ -1554,8 +1816,6 @@ def sparse_attn_indexer(
                     chunk.local_cu_seq_lens,
                 )
                 k_gathered_at = dbo_yield_count()
-
-            row_start, row_end = chunk.token_start, chunk.token_end
 
             # PCP + DCP KV all-gather.
             deinterleave_idx = chunk.pcp_deinterleave_idx
@@ -2387,10 +2647,49 @@ class SparseAttnIndexer(CustomOp):
                 candidate_width,
                 (topk_tokens, torch.int32),
             )
+            _, _, kv_row_bytes = indexer_kv_row_layout(
+                head_dim, quant_block_size, use_fp4_cache
+            )
             self.dcp_prefill_all_gather_widths: tuple[tuple[int, torch.dtype], ...] = (
                 (topk_tokens, torch.bfloat16),
+                (dcp_topk_u20_packed_cols(topk_tokens), torch.int32),
                 (topk_tokens, torch.int32),
+                (DCP_INDEXER_GATHER_ROW_GROUP * kv_row_bytes, torch.uint8),
             )
+        if (
+            self.dcp_world_size > 1
+            and not self.use_pcp
+            and current_platform.is_cuda()
+            and topk_indices_buffer.device.type == "cuda"
+            and getattr(vllm_config, "model_config", None) is not None
+        ):
+            _, _, kv_row_bytes = indexer_kv_row_layout(
+                head_dim, quant_block_size, use_fp4_cache
+            )
+            get_indexer_dcp_gather_workspace(
+                get_dcp_group(),
+                dcp_indexer_gather_shard_rows(vllm_config, self.compress_ratio),
+                kv_row_bytes,
+                2 if parallel_config.use_ubatching else 1,
+                topk_indices_buffer.device,
+            )
+            cfg = vllm_config.model_config.hf_text_config
+            if can_use_sm120_dcp_kv_gather(
+                self.topk_backend,
+                num_heads=getattr(cfg, "index_n_heads", 0),
+                head_dim=head_dim,
+                topk=topk_tokens,
+                use_mx_scales=(not use_fp4_cache and mqa_logits_use_mx_scales()),
+                use_fp4_cache=use_fp4_cache,
+            ):
+                try:
+                    from flashinfer.experimental.sm120_dsa_indexer._api import _module
+
+                    _module()
+                except Exception:
+                    logger.debug(
+                        "Skipping eager SM120 DSA indexer module load.", exc_info=True
+                    )
         if not self.use_pcp and self.dcp_direct_topk_max_rows == 0:
             _maybe_init_dcp_pairwise_exchanges(
                 vllm_config, topk_indices_buffer.device, self.dcp_world_size
@@ -2420,6 +2719,10 @@ class SparseAttnIndexer(CustomOp):
                 pad_value=0 if use_fp4_cache else -float("inf"),
             )
             _UNPACK_SEQ_TRITON_KERNEL.register_warmup()
+
+            if self.dcp_world_size > 1 and current_platform.is_cuda():
+                register_dcp_topk_wire_warmup()
+                register_dcp_indexer_kv_gather_warmup()
 
             if self.dcp_world_size > 1 and current_platform.is_cuda() and has_cutedsl():
                 from vllm.model_executor.kernels.attention.dsa.dcp_indexer_cutedsl import (  # noqa: E501
