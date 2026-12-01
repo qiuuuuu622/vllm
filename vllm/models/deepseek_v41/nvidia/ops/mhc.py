@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING, cast
 
 import torch
 
-import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed import get_tp_group
 from vllm.logger import init_logger
@@ -19,6 +18,7 @@ from vllm.model_executor.kernels.mhc.tilelang import (
 from vllm.model_executor.layers.fused_moe.moe_output import (
     MoEOutput,
     UnfinalizedMoEOutput,
+    finalize_moe_output,
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
@@ -350,12 +350,10 @@ def mhc_all_reduce_max_tokens() -> int:
     """The most rows the fused all-reduce takes, and so the most a MoE may
     leave its top-k reduction to it for: `SM90_MHC_ALL_REDUCE_MAX_TOKENS`
     on SM90 (its boundaries up to `SM90_MHC_MAX_TOKENS` rows all-reduce
-    first), the two-shot kernel's on SM80, `MOE_ALL_REDUCE_MAX_TOKENS` on
-    SM12x (`moe_all_reduce`), `MHC_OVERLAP_MAX_TOKENS` on SM100."""
+    first), the two-shot kernel's on SM80, `MHC_OVERLAP_MAX_TOKENS` on SM100.
+    SM12x boundaries take any rows (`defers_every_moe_finalize`)."""
     if _ampere_all_reduce is not None:
         return min(ampere_mhc_max_tokens(), _ampere_all_reduce.capacity)
-    if current_platform.is_cuda() and current_platform.is_device_capability_family(120):
-        return MOE_ALL_REDUCE_MAX_TOKENS
     if use_ampere_mhc():
         return min(ampere_mhc_max_tokens(), SM90_MHC_ALL_REDUCE_MAX_TOKENS)
     return MHC_OVERLAP_MAX_TOKENS
@@ -438,58 +436,40 @@ def ampere_all_reduce_ready() -> bool:
     return _ampere_all_reduce is not None
 
 
-def supports_moe_all_reduce(vllm_config: VllmConfig) -> bool:
-    """Whether the SM12x mHC boundaries take a MoE output with its top-k
-    reduction open (`moe_all_reduce`): TP 8 on FlashInfer's PCIe IPC
-    all-reduce, of a FlashInfer that has `all_reduce_moe`, with Humming's
-    experts (`DeferringHummingExperts`)."""
-    parallel = vllm_config.parallel_config
-    if not (
-        current_platform.is_cuda()
-        and current_platform.is_device_capability_family(120)
-        and envs.VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC
-        and parallel.tensor_parallel_size == 8
-        and not parallel.enable_expert_parallel
-        and not parallel.use_ubatching
-    ):
-        return False
-    try:
-        from flashinfer.comm import PcieIpcAllReduceWorkspace
-    except ImportError:
-        return False
-    return hasattr(PcieIpcAllReduceWorkspace, "all_reduce_moe")
+def defers_every_moe_finalize() -> bool:
+    """Whether every MoE layer leaves its routed top-k reduction and shared add
+    open, for any number of rows: on SM12x, where the next boundary or the
+    layer's own tail finalizes them (`moe_all_reduce`)."""
+    return current_platform.is_cuda() and (
+        current_platform.is_device_capability_family(120)
+    )
 
 
 def moe_all_reduce(x: MoEOutput) -> torch.Tensor:
-    """The TP all-reduce of a MoE output with its top-k reduction open: on
-    FlashInfer's PCIe IPC workspace, which forms each rank's partial (the
-    route rows' FP32 weighted sum, rounded to BF16, plus the shared row) in
-    the kernel; else that sum and the TP group's all-reduce."""
+    """The TP all-reduce of a MoE output with its top-k reduction open: up to
+    `MOE_ALL_REDUCE_MAX_TOKENS` rows on FlashInfer's PCIe IPC workspace, which
+    forms each rank's partial (the route rows' FP32 weighted sum, rounded to
+    BF16, plus the shared row) in the kernel; else that partial in one kernel
+    (`finalize_moe_output`) and the TP group's all-reduce."""
     routed = x.routed
     assert isinstance(routed, UnfinalizedMoEOutput) and routed.route_major
-    assert routed.route_ids is not None and x.shared_output is not None
     shared = x.shared_output
+    assert shared is not None
     comm = getattr(get_tp_group().device_communicator, "fi_pcie_ipc_ar_comm", None)
-    if comm is not None and comm.should_use(shared):
+    if (
+        comm is not None
+        and routed.route_ids is not None
+        and shared.shape[0] <= MOE_ALL_REDUCE_MAX_TOKENS
+        and comm.should_use(shared)
+        and hasattr(comm.workspace, "all_reduce_moe")
+    ):
         return comm.workspace.all_reduce_moe(
             routed.gemm2_permuted,
             routed.expert_weights,
             routed.route_ids,
             shared,
         )
-    from vllm.model_executor.layers.fused_moe.moe_fused_mul_sum import (
-        moe_fused_mul_sum,
-    )
-
-    rows, hidden = shared.shape
-    summed = torch.empty_like(shared)
-    moe_fused_mul_sum(
-        routed.gemm2_permuted[: routed.route_ids.numel()].view(rows, -1, hidden),
-        routed.expert_weights,
-        summed,
-        topk_ids=routed.route_ids,
-    )
-    return get_tp_group().all_reduce(summed + shared)
+    return get_tp_group().all_reduce(finalize_moe_output(x))
 
 
 def boundary_all_reduce(x: torch.Tensor) -> torch.Tensor:

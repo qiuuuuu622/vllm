@@ -45,6 +45,7 @@ from vllm.model_executor.layers.fused_moe.experts.trtllm_mxfp4_moe import (
 from vllm.model_executor.layers.fused_moe.moe_output import (
     MoEOutput,
     UnfinalizedMoEOutput,
+    finalize_moe_output,
 )
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import _unpack
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -131,6 +132,7 @@ from .ops.mhc import (
     ampere_mhc_max_tokens,
     ampere_projection_splits,
     boundary_all_reduce,
+    defers_every_moe_finalize,
     hc_expand,
     init_ampere_all_reduce,
     init_mhc_all_reduce,
@@ -139,12 +141,12 @@ from .ops.mhc import (
     mhc_pre_delayed_ampere,
     mhc_pre_delayed_overlap,
     mhc_shifted_post_pre,
+    moe_all_reduce,
     prepare_ampere_mhc,
     supports_ampere_all_reduce,
     supports_ampere_mhc_overlap,
     supports_mhc_all_reduce,
     supports_mhc_overlap,
-    supports_moe_all_reduce,
     use_ampere_mhc,
 )
 from .pipeline import PipelineBoundary, PipelineRelay, get_pipeline_boundaries
@@ -202,13 +204,23 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
 
             self.routing_front = routing_front.RoutingFront()
             self.experts.routing_front = self.routing_front
+        self.max_num_batched_tokens = (
+            vllm_config.scheduler_config.max_num_batched_tokens
+        )
+        # Whether the layer's own tail finalizes the open output (see
+        # `defer_finalize`).
+        self.finalize_in_layer = False
 
-    def defer_finalize(self) -> None:
-        """Leave the routed top-k reduction to the next fused all-reduce + mHC.
+    def defer_finalize(self, finalize_in_layer: bool = False) -> None:
+        """Leave the routed top-k reduction and the shared-expert add open.
 
-        Only experts that can stop after GEMM2 defer: the modular TRTLLM MXFP4
-        experts (SM100) and the SM80 and SM90 Marlin experts. The fused kernel
-        takes as many tokens as its boundaries do.
+        The next layer's first mHC boundary finalizes them with its all-reduce;
+        with `finalize_in_layer`, the layer's own tail does (`moe_all_reduce`,
+        or `finalize_moe_output` before a reduce-scatter). Only experts that
+        can stop after GEMM2 defer: the modular TRTLLM MXFP4 experts (SM100),
+        the SM80 and SM90 Marlin experts and the SM12x Humming experts. On
+        SM12x the consumers take any number of rows; elsewhere the fused
+        kernel takes as many tokens as its boundaries do.
         """
         moe_config = self.experts.moe_config
         experts_cls = getattr(
@@ -224,12 +236,17 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
             )
             and self.experts.routed_scaling_factor == 1.0
         ):
-            max_num_tokens = mhc_all_reduce_max_tokens()
+            max_num_tokens = (
+                self.max_num_batched_tokens
+                if defers_every_moe_finalize()
+                else mhc_all_reduce_max_tokens()
+            )
             moe_config.defer_moe_finalize(max_num_tokens)
+            self.finalize_in_layer = finalize_in_layer
             if moe_config.use_deferred_moe_finalize:
                 logger.info_once(
-                    "DSV4.1 mHC: MoE top-k finalize fused into the all-reduce for "
-                    "up to %d tokens.",
+                    "DSV4.1: MoE top-k finalize and shared add left to the "
+                    "consumer for up to %d tokens.",
                     max_num_tokens,
                 )
 
@@ -245,11 +262,12 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
         num_tokens: int,
         input_ids: torch.Tensor | None,
         mega_gate_metadata: MegaGateRoutingMetadata | None = None,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | MoEOutput:
         """The TP-partial MoE output of all `num_tokens` rows of a token-parallel
-        layer from this rank's rows `x`. When the gather runs on the DMA ring,
-        the rows are routed here and travel as MXFP8 codes and scales with
-        their top-k (`mxfp8_row_gather`)."""
+        layer from this rank's rows `x`, open where the experts defer their
+        finalize. When the gather runs on the DMA ring, the rows are routed
+        here and travel as MXFP8 codes and scales with their top-k
+        (`mxfp8_row_gather`)."""
         top_k = self.experts.router.top_k
         front = self.routing_front
         if not (
@@ -258,7 +276,10 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
             and front.takes_given(self.experts)
             and gathers_on_ring(x, top_k)
         ):
-            return self(sp_all_gather(x)[:num_tokens], input_ids, mega_gate_metadata)
+            hidden_states = sp_all_gather(x)[:num_tokens]
+            if self.defers_finalize(num_tokens):
+                return self.forward_unfinalized(hidden_states, input_ids)
+            return self(hidden_states, input_ids, mega_gate_metadata)
         logger.info_once(
             "DSV4.1 token-parallel MoE: rows routed locally and gathered as MXFP8 "
             "with their top-k on the DMA ring."
@@ -293,6 +314,10 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
             sp_all_gather(packed)[:num_tokens], x.shape[1], topk_ids.shape[1]
         )
         with front.given(topk_weights, topk_ids):
+            if self.defers_finalize(num_tokens):
+                return self.forward_unfinalized(
+                    hidden_states, input_ids, router_logits=topk_weights
+                )
             return self.experts(
                 hidden_states=hidden_states,
                 router_logits=topk_weights,
@@ -300,13 +325,23 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
             )
 
     def forward_unfinalized(
-        self, hidden_states: torch.Tensor, input_ids: torch.Tensor | None
+        self,
+        hidden_states: torch.Tensor,
+        input_ids: torch.Tensor | None,
+        router_logits: torch.Tensor | None = None,
     ) -> MoEOutput:
-        """`forward` with the routed top-k reduction and all-reduce left open."""
+        """`forward` with the routed top-k reduction, the shared-expert add and
+        the all-reduce left open."""
+        if router_logits is None:
+            router_logits = (
+                self.gate(hidden_states)[0]
+                if self.gate_outside_runner
+                else hidden_states
+            )
         # The runner's custom op returns tensors only, so run its body directly.
         shared_output, routed = _unpack(
             self.experts._forward_impl(
-                hidden_states, hidden_states, hidden_states, input_ids
+                hidden_states, router_logits, hidden_states, input_ids
             )
         )
         assert shared_output is not None
@@ -977,18 +1012,23 @@ class DeepseekV4DecoderLayer(nn.Module):
             boundary_weight=self.hc_ffn_boundary_weight,
         )
         if self.token_parallel_step:
-            x = sp_reduce_scatter(
-                self.ffn.forward_token_parallel(
-                    x, positions.shape[0], input_ids, mega_gate_metadata
-                )
+            out = self.ffn.forward_token_parallel(
+                x, positions.shape[0], input_ids, mega_gate_metadata
             )
+            if isinstance(out, MoEOutput):
+                # Padded to the reduce-scatter's rows in the same pass.
+                out = finalize_moe_output(out, get_tensor_model_parallel_world_size())
+            x = sp_reduce_scatter(out)
+        elif self.ffn.defers_finalize(x.shape[0]):
+            # The next layer's first boundary finalizes it with the all-reduce,
+            # or this layer's tail does.
+            x = self.ffn.forward_unfinalized(x, input_ids)
+            if self.ffn.finalize_in_layer:
+                x = moe_all_reduce(x)
         elif self.token_parallel:
             x = tensor_model_parallel_all_reduce(
                 self.ffn(x, input_ids, mega_gate_metadata)
             )
-        elif self.ffn.defers_finalize(x.shape[0]):
-            # The next layer's first boundary finalizes it with the all-reduce.
-            x = self.ffn.forward_unfinalized(x, input_ids)
         else:
             x = self.ffn(x, input_ids, mega_gate_metadata)
         if mhc_stream is not None:
@@ -1065,6 +1105,35 @@ def _per_dtype(
         for i, part in zip(picked, packed.split(widths, dim=1)):
             outputs[i] = part.contiguous().view(-1, *tensors[i].shape[1:])
     return outputs
+
+
+def defer_moe_finalize(
+    layers: list[DeepseekV4DecoderLayer],
+    replay_start: DeepseekV4DecoderLayer | None,
+    fuse_mhc_all_reduce: bool,
+) -> None:
+    """Leave each layer's MoE finalize to a consumer that can take it open.
+
+    The next layer's first mHC boundary takes it, unless that layer is an
+    Engram layer (whose own all-reduce comes first) or the first replay layer
+    (the replay gathers a step's rows by index), or this layer is
+    token-parallel or the last one. With the fused boundary kernels only those
+    open outputs defer; on SM12x the other layers defer too and finalize in
+    their own tail.
+    """
+    every = defers_every_moe_finalize()
+    if not (fuse_mhc_all_reduce or every):
+        return
+    for layer, successor in zip(layers, [*layers[1:], None]):
+        if (
+            successor is not None
+            and successor.engram is None
+            and successor is not replay_start
+            and not layer.token_parallel
+        ):
+            layer.ffn.defer_finalize()
+        elif every:
+            layer.ffn.defer_finalize(finalize_in_layer=True)
 
 
 class DeepseekV4Model(nn.Module, EagleModelMixin):
@@ -1375,28 +1444,20 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 self.end_layer - 1,
                 config.sliding_window,
             )
-        if (
-            self.fuse_mhc_all_reduce or supports_moe_all_reduce(vllm_config)
-        ) and vllm_config.lora_config is None:
-            # A MoE's top-k finalize folds into the next layer's first mHC
-            # boundary (its all-reduce on SM12x), which the last local layer
-            # lacks and an engram layer replaces with its own all-reduce. The
-            # replay layers gather a step's rows by index, so the layer before
-            # them finalizes its own. Experts with LoRA always finalize
-            # themselves.
-            local_layers = list(islice(self.layers, self.start_layer, self.end_layer))
-            for layer, successor in zip(local_layers, local_layers[1:]):
-                assert isinstance(layer, DeepseekV4DecoderLayer)
-                assert isinstance(successor, DeepseekV4DecoderLayer)
-                if (
-                    successor.engram is None
-                    and not layer.token_parallel
-                    and not (
-                        self.decoder_replay_layers is not None
-                        and successor is self.layers[self.decoder_replay_start]
-                    )
-                ):
-                    layer.ffn.defer_finalize()
+        # Experts with LoRA always finalize themselves.
+        if vllm_config.lora_config is None:
+            defer_moe_finalize(
+                typing.cast(
+                    list[DeepseekV4DecoderLayer],
+                    list(islice(self.layers, self.start_layer, self.end_layer)),
+                ),
+                None
+                if self.decoder_replay_layers is None
+                else typing.cast(
+                    DeepseekV4DecoderLayer, self.layers[self.decoder_replay_start]
+                ),
+                self.fuse_mhc_all_reduce,
+            )
         if self.token_parallel_end not in (0, self.decoder_replay_start):
             raise NotImplementedError(
                 "DeepSeek-V4.1 token-parallel layers gather every row back "

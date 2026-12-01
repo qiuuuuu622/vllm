@@ -7,7 +7,7 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_tokens"])
 def moe_fused_mul_sum_kernel(
     inputs_ptr,
     topk_weights_ptr,
@@ -15,10 +15,13 @@ def moe_fused_mul_sum_kernel(
     top_ids_ptr,
     expert_map_ptr,
     num_valid_tokens_ptr,
+    residual_ptr,
+    num_tokens,
     stride_m,
     has_topk_ids: tl.constexpr,
     has_expert_map: tl.constexpr,
     has_num_valid: tl.constexpr,
+    has_residual: tl.constexpr,
     top_k: tl.constexpr,
     hidden_size: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -27,6 +30,16 @@ def moe_fused_mul_sum_kernel(
     # row (the decision is invariant over hidden tiles); the `if take` branch is
     # block-uniform, so padding slots are skipped rather than masked-and-loaded.
     pid_m = tl.program_id(0)
+    n_tiles: tl.constexpr = (hidden_size + BLOCK_K - 1) // BLOCK_K
+    out_row = outputs_ptr + pid_m.to(tl.int64) * hidden_size
+    # Output rows past the inputs pad the output to a reduce-scatter's row
+    # multiple.
+    if pid_m >= num_tokens:
+        for t in tl.range(0, n_tiles):
+            offs_k = t * BLOCK_K + tl.arange(0, BLOCK_K)
+            zeros = tl.zeros((BLOCK_K,), dtype=outputs_ptr.dtype.element_ty)
+            tl.store(out_row + offs_k, zeros, mask=offs_k < hidden_size)
+        return
     # Bound to the real recv rows [0, num_recv). Under cudagraph decode the grid
     # is the static padded token count, and padding rows past num_recv carry
     # stale ids and stale NaN in `inputs`; returning before any load leaves their
@@ -50,17 +63,16 @@ def moe_fused_mul_sum_kernel(
                 take = valid & (local_id >= 0)
             takes += (take,)  # type: ignore[assignment]
             weights += (tl.load(w_row + n).to(tl.float32),)  # type: ignore[assignment]
-        # All-padding rows early-return untouched (decode contract past num_recv).
-        if any_valid == 0:
+        # All-padding rows early-return untouched (decode contract past
+        # num_recv); with a residual they take the residual row.
+        if not has_residual and any_valid == 0:
             return
     else:
         for n in tl.static_range(top_k):
             takes += (True,)  # type: ignore[assignment]
             weights += (tl.load(w_row + n).to(tl.float32),)  # type: ignore[assignment]
 
-    n_tiles: tl.constexpr = (hidden_size + BLOCK_K - 1) // BLOCK_K
     a_row = inputs_ptr + pid_m.to(tl.int64) * stride_m
-    out_row = outputs_ptr + pid_m * hidden_size
 
     for t in tl.range(0, n_tiles):
         offs_k = t * BLOCK_K + tl.arange(0, BLOCK_K)
@@ -70,7 +82,13 @@ def moe_fused_mul_sum_kernel(
             if takes[n]:
                 a = tl.load(a_row + n * hidden_size + offs_k, mask=kmask, other=0.0)
                 acc += a.to(tl.float32) * weights[n]
-        tl.store(out_row + offs_k, acc.to(outputs_ptr.dtype.element_ty), mask=kmask)
+        out = acc.to(outputs_ptr.dtype.element_ty)
+        if has_residual:
+            # The routed sum is rounded first, as a separate add would see it.
+            res_row = residual_ptr + pid_m.to(tl.int64) * hidden_size
+            r = tl.load(res_row + offs_k, mask=kmask, other=0.0)
+            out = (out.to(tl.float32) + r.to(tl.float32)).to(out.dtype)
+        tl.store(out_row + offs_k, out, mask=kmask)
 
 
 def _heuristic_config(
@@ -99,6 +117,7 @@ def moe_fused_mul_sum(
     topk_ids: torch.Tensor | None = None,
     expert_map: torch.Tensor | None = None,
     num_valid_tokens: torch.Tensor | None = None,
+    residual: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Fused kernel for MoE (Mixture of Experts) to perform weighted summation
     of expert outputs.
@@ -108,13 +127,15 @@ def moe_fused_mul_sum(
             Shape: (num_tokens, top_k, hidden_size).
         topk_weights: The weights assigned to each expert for each token.
             Shape: (num_tokens, top_k).
-        outputs: Optional pre-allocated output tensor.
-            Shape: (num_tokens, hidden_size).
+        outputs: Optional pre-allocated contiguous output tensor. Shape:
+            (num_rows, hidden_size) with num_rows >= num_tokens; rows past
+            num_tokens are written zero, e.g. to pad a reduce-scatter's input.
         topk_ids: Optional indices of the top-k experts. Shape:
             (num_tokens, top_k). A value of -1 marks a slot the expert GEMM
             skipped; those slots are excluded from the sum. When provided, rows
             with all top ids < 0 (worst-case padding) are skipped and their
-            output rows left untouched. Required when `expert_map` is provided.
+            output rows left untouched (with `residual`, they take the residual
+            row). Required when `expert_map` is provided.
         expert_map: Optional mapping for Expert Parallelism. A value < 0
             indicates an invalid token/expert pair that will be skipped. Only
             needed when `topk_ids` may contain non-local expert ids; if every
@@ -125,10 +146,13 @@ def moe_fused_mul_sum(
             provided, rows past it are left untouched, so the static cudagraph
             grid never sums stale padding rows. Pass the token count, not
             token*top_k.
+        residual: Optional contiguous tensor added to each token's sum after
+            the sum is rounded to the output dtype, as a separate add of the
+            two would. Shape: (num_tokens, hidden_size).
 
     Returns:
-        The fused weighted sum of expert outputs.
-        Shape: (num_tokens, hidden_size).
+        The fused weighted sum of expert outputs, plus `residual` when given.
+        Shape: (num_rows, hidden_size).
 
     """
     assert inputs.ndim == 3
@@ -139,11 +163,13 @@ def moe_fused_mul_sum(
     assert topk_weights.dtype in (torch.float32, torch.float16, torch.bfloat16)
 
     num_tokens, top_k, hidden_size = inputs.shape
-    output_shape = (num_tokens, hidden_size)
     if outputs is None:
-        outputs = torch.empty(output_shape, dtype=inputs.dtype, device=inputs.device)
+        outputs = torch.empty(
+            (num_tokens, hidden_size), dtype=inputs.dtype, device=inputs.device
+        )
 
-    assert outputs.shape == output_shape
+    assert outputs.ndim == 2 and outputs.is_contiguous()
+    assert outputs.shape[0] >= num_tokens and outputs.shape[1] == hidden_size
     assert topk_weights.shape == (num_tokens, top_k)
     assert expert_map is None or topk_ids is not None, (
         "topk_ids is required to interpret expert_map"
@@ -152,14 +178,17 @@ def moe_fused_mul_sum(
         assert topk_ids.shape == (num_tokens, top_k)
         assert topk_ids.is_contiguous()
         assert topk_ids.dtype in (torch.int32, torch.int64)
+    if residual is not None:
+        assert residual.shape == (num_tokens, hidden_size)
+        assert residual.is_contiguous() and residual.dtype == outputs.dtype
 
-    if not isinstance(inputs, FakeTensor):
+    if not isinstance(inputs, FakeTensor) and outputs.shape[0] > 0:
         BLOCK_K, num_warps, num_stages = _heuristic_config(
             hidden_size,
             inputs.element_size(),
             inputs.device.index or 0,
         )
-        grid = (num_tokens,)
+        grid = (outputs.shape[0],)
         moe_fused_mul_sum_kernel[grid](
             inputs,
             topk_weights,
@@ -167,10 +196,13 @@ def moe_fused_mul_sum(
             topk_ids,
             expert_map,
             num_valid_tokens,
+            residual,
+            num_tokens,
             top_k * hidden_size,
             topk_ids is not None,
             expert_map is not None,
             num_valid_tokens is not None,
+            residual is not None,
             top_k,
             hidden_size,
             BLOCK_K,
