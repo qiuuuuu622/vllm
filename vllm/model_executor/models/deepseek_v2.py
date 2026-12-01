@@ -62,6 +62,8 @@ from vllm.model_executor.layers.fused_moe import (
 from vllm.model_executor.layers.fused_moe.utils import (
     resolve_layer_fused_shared_expert,
 )
+from vllm.model_executor.layers.fusion.fused_act_quant import maybe_fused_act_quant
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import LayerNorm, RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -115,6 +117,7 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
     SparseCacheRole,
 )
+from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 from .interfaces import (
     EagleModelMixin,
@@ -285,10 +288,35 @@ class DeepseekV2MLP(nn.Module):
                 f"Unsupported activation: {hidden_act}. Only silu is supported for now."
             )
         self.act_fn = SiluAndMul()
+        self._prequant: list[tuple[torch.Tensor, QuantizedActivation] | None] | None = (
+            None
+        )
 
-    def forward(self, x):
+    def set_prequant(self, src: torch.Tensor, qa: QuantizedActivation) -> None:
+        """Supply pre-quantized `src` for the matching `forward` call."""
+        if self._prequant is None:
+            self._prequant = [None, None]
+        self._prequant[dbo_current_ubatch_id()] = (src, qa)
+
+    def clear_prequant(self) -> None:
+        """Clear any pending pre-quantized activation for the active ubatch."""
+        if self._prequant is not None:
+            self._prequant[dbo_current_ubatch_id()] = None
+
+    def forward(self, x: torch.Tensor | QuantizedActivation) -> torch.Tensor:
+        if self._prequant is not None:
+            uid = dbo_current_ubatch_id()
+            pre = self._prequant[uid]
+            if pre is not None:
+                self._prequant[uid] = None
+                if (
+                    isinstance(x, torch.Tensor)
+                    and pre[0].data_ptr() == x.data_ptr()
+                    and pre[0].shape == x.shape
+                ):
+                    x = pre[1]
         gate_up, _ = self.gate_up_proj(x)
-        x = self.act_fn(gate_up)
+        x = maybe_fused_act_quant(self.act_fn, gate_up, self.down_proj)
         x, _ = self.down_proj(x)
         return x
 

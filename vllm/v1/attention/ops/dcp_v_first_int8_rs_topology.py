@@ -252,6 +252,10 @@ def register_v_first_int8_rs_warmup(
     from vllm.v1.attention.ops.dcp_v_first_int8_rs_barrier import (
         _PCIE_SUBGROUP_BARRIER_KERNEL,
     )
+    from vllm.v1.attention.ops.dcp_v_first_int8_rs_fp8_reduce import (
+        _FUSED_INT8_DIRECT_REDUCE_TRANSPOSE_FP8_QUANT_KERNEL,
+        _FUSED_INT8_FINAL_ADD_TRANSPOSE_FP8_QUANT_KERNEL,
+    )
     from vllm.v1.attention.ops.dcp_v_first_int8_rs_kernels import (
         _FUSED_LSE_INT8_DIRECT_SCATTER_KERNEL,
         _FUSED_LSE_INT8_SCATTER_STAGE1_KERNEL,
@@ -290,10 +294,26 @@ def register_v_first_int8_rs_warmup(
     _PCIE_SUBGROUP_BARRIER_KERNEL.register_warmup(
         vllm_config, ordered_4plus4=h4, world_size=world_size
     )
+    warm_fp8 = (
+        current_platform.fp8_dtype() == torch.float8_e4m3fn
+        and current_platform.has_device_capability(90)
+        and (
+            vllm_config is None
+            or getattr(vllm_config, "quant_config", None) is not None
+        )
+    )
     if h4:
         _FUSED_INT8_INTRA_REDUCE_CROSS_SEND_KERNEL.register_warmup(
             vllm_config, heads_per_rank=heads_per_rank, head_dim=head_dim, world_size=8
         )
         _FUSED_INT8_FINAL_ADD_TRANSPOSE_KERNEL.register_warmup(vllm_config, **kw)
+        if warm_fp8:
+            _FUSED_INT8_FINAL_ADD_TRANSPOSE_FP8_QUANT_KERNEL.register_warmup(
+                vllm_config, **kw
+            )
     else:
         _FUSED_INT8_DIRECT_REDUCE_TRANSPOSE_KERNEL.register_warmup(vllm_config, **kw)
+        if warm_fp8:
+            _FUSED_INT8_DIRECT_REDUCE_TRANSPOSE_FP8_QUANT_KERNEL.register_warmup(
+                vllm_config, **kw
+            )

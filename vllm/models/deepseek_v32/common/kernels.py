@@ -25,6 +25,7 @@ _INDEXER_CACHE_HEAD_TILE_BYTES = 16
 _FP8_DTYPE = current_platform.fp8_dtype()
 _USE_FNUZ = torch.float8_e4m3fnuz == _FP8_DTYPE
 _FP8_MAX = 224.0 if _USE_FNUZ else 448.0
+_FP8_MIN_SCALE = 1.0 / (_FP8_MAX * 512.0)
 
 
 def _dummy(shape: tuple, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
@@ -131,6 +132,12 @@ def _fused_norm_rope_kernel(
     q_c_out_stride,
     Q_DIM: tl.constexpr,
     Q_BLOCK_SIZE: tl.constexpr,
+    q_c_fp8_out_ptr,
+    q_c_fp8_out_stride,
+    q_c_scale_out_ptr,
+    WRITE_Q_C_OUT: tl.constexpr,
+    QUANTIZE_Q_C: tl.constexpr,
+    FP8_MIN_SCALE: tl.constexpr,
     # KV RMS norm
     kv_ptr,
     kv_stride,
@@ -224,17 +231,31 @@ def _fused_norm_rope_kernel(
         return
 
     if pid == 2:
-        # Q RMS norm. Runs for every row: under DCP a negative slot only
-        # means another rank owns this token's KV slot, but the query is
-        # still needed on every rank (queries are not sharded), so the
-        # slot-based skip below must not gate it. Padding rows do harmless
-        # row-local extra work (no position load, no cache write).
+        # Q RMS norm (+ optional per-token FP8 quant). Runs for every row:
+        # under DCP a negative slot only means another rank owns this token's
+        # KV slot, while the query is needed on every rank.
         q_block = tl.arange(0, Q_BLOCK_SIZE)
         q_mask = q_block < Q_DIM
         q_c = tl.load(q_c_ptr + tok_idx * q_c_stride + q_block, mask=q_mask, other=0.0)
-        q_c_rms_w = tl.load(q_rms_norm_w_ptr + q_block, mask=q_mask)
+        q_c_rms_w = tl.load(q_rms_norm_w_ptr + q_block, mask=q_mask, other=0.0)
         q_c = _rms_norm(q_c, q_c_rms_w, q_rms_eps, Q_DIM)
-        tl.store(q_c_out_ptr + tok_idx * q_c_out_stride + q_block, q_c, mask=q_mask)
+        if WRITE_Q_C_OUT:
+            tl.store(q_c_out_ptr + tok_idx * q_c_out_stride + q_block, q_c, mask=q_mask)
+        if QUANTIZE_Q_C:
+            # Round to activation dtype to match standalone RMSNorm + FP8 quant.
+            q_c_rounded = q_c.to(q_c_ptr.dtype.element_ty).to(tl.float32)
+            q_c_masked = tl.where(q_mask, q_c_rounded, 0.0)
+            amax = tl.max(tl.abs(q_c_masked), axis=0)
+            q_scale = tl.maximum(tl.div_rn(amax, FP8_MAX), FP8_MIN_SCALE)
+            q_fp8 = tl.clamp(tl.div_rn(q_c_masked, q_scale), -FP8_MAX, FP8_MAX).to(
+                fp8_dtype
+            )
+            tl.store(
+                q_c_fp8_out_ptr + tok_idx * q_c_fp8_out_stride + q_block,
+                q_fp8,
+                mask=q_mask,
+            )
+            tl.store(q_c_scale_out_ptr + tok_idx, q_scale)
         return
 
     if slot_mapping_ptr is None:
@@ -542,11 +563,14 @@ def fused_norm_rope(
     has_indexer: bool = True,
     index_rope_interleave: bool = False,
     q_c_out: torch.Tensor | None = None,
+    q_c_fp8_out: torch.Tensor | None = None,
+    q_c_scale_out: torch.Tensor | None = None,
+    write_q_c_out: bool = True,
     kv_c_out: torch.Tensor | None = None,
     k_pe_out: torch.Tensor | None = None,
     index_k_out: torch.Tensor | None = None,
     skip_scale: bool = False,
-) -> torch.Tensor:
+) -> torch.Tensor | None:
     assert positions.ndim == 1
     assert q_c.ndim == 2
     assert kv_c.ndim == 2
@@ -647,10 +671,26 @@ def fused_norm_rope(
         mla_block_size = 1
         mla_k_scale = _dummy((1,), torch.float32, device)
 
-    if q_c_out is None:
-        # empty_like's default would keep a one-token column slice's row stride;
-        # the low-latency GEMM tables behind q_b_proj and wq_b only take packed rows.
-        q_c_out = torch.empty_like(q_c, memory_format=torch.contiguous_format)
+    quantize_q_c = q_c_fp8_out is not None
+    if q_c_fp8_out is not None:
+        assert q_c_scale_out is not None
+        assert q_c_fp8_out.shape == q_c.shape and q_c_fp8_out.stride(1) == 1
+        assert q_c_fp8_out.dtype == _FP8_DTYPE
+        assert q_c_scale_out.shape == (num_tokens, 1)
+        assert q_c_scale_out.is_contiguous() and q_c_scale_out.dtype == torch.float32
+        q_c_fp8_out_stride = q_c_fp8_out.stride(0)
+    else:
+        q_c_fp8_out_stride = 0
+
+    if write_q_c_out:
+        if q_c_out is None:
+            # empty_like's default would keep a one-token column slice's row stride;
+            # low-latency GEMM tables behind q_b_proj and wq_b take packed rows.
+            q_c_out = torch.empty_like(q_c, memory_format=torch.contiguous_format)
+        q_c_out_stride = q_c_out.stride(0)
+    else:
+        q_c_out = None
+        q_c_out_stride = 0
     kv_c_out_stride = 0
     k_pe_out_stride = 0
     index_k_out_stride = 0
@@ -667,82 +707,89 @@ def fused_norm_rope(
     pdl_kwargs = (
         {"USE_PDL": use_pdl, "launch_pdl": True} if use_pdl else {"USE_PDL": use_pdl}
     )
-    _fused_norm_rope_kernel[(num_tokens, 4)](
-        positions,
-        # Q RMS norm
-        q_c,
-        q_c.stride(0),
-        q_rms_norm_w,
-        q_rms_eps,
-        q_c_out,
-        q_c_out.stride(0),
-        q_dim,
-        triton.next_power_of_2(q_dim),
-        # KV RMS norm
-        kv_c,
-        kv_c.stride(0),
-        kv_rms_norm_w,
-        kv_rms_eps,
-        kv_c_out,
-        kv_c_out_stride,
-        kv_dim,
-        # KV RoPE
-        k_pe,
-        k_pe.stride(0),
-        k_rope_cos_sin_cache,
-        k_rope_cos_sin_cache.stride(0),
-        k_pe_out,
-        k_pe_out_stride,
-        k_rope_cos_sin_cache.shape[-1] // 2,
-        # Index K layer norm + RoPE + FP8 quant
-        index_k,
-        index_k.stride(0),
-        index_k_layer_norm_w,
-        index_k_layer_norm_bias,
-        index_k_layer_norm_eps,
-        index_k_dim,
-        triton.next_power_of_2(index_k_dim),
-        index_k_rope_cos_sin_cache,
-        index_k_rope_cos_sin_cache.stride(0),
-        index_k_out,
-        index_k_out_stride,
-        index_k_rope_cos_sin_cache.shape[-1] // 2,
-        # Cache params
-        slot_mapping,
-        indexer_slot_mapping,
-        indexer_k_cache,
-        idx_cache_scale_view,
-        idx_cache_block_size,
-        idx_cache_stride,
-        idx_cache_shuffle,
-        _INDEXER_CACHE_BLOCK_TILE,
-        idx_cache_head_tile,
-        idx_cache_mx_scale,
-        # MLA KV cache (uses same slot_mapping)
-        mla_kv_cache,
-        mla_block_stride,
-        mla_entry_stride,
-        mla_block_size,
-        mla_cache_fp8,
-        mla_cache_fp8 and skip_scale,
-        mla_k_scale,
-        mla_ds_scale_view,
-        mla_ds_rope_view,
-        mla_cache_ds_mla and not mla_cache_nvfp4,
-        mla_cache_nvfp4,
-        mla_num_tiles,
-        kv_dim // mla_num_tiles if mla_cache_ds_mla else 1,
-        # Top k indices buffer
-        topk_indices_buffer,
-        topk_indices_buffer.stride(0),
-        topk,
-        TOPK_BLOCK_SIZE=1024,
-        HAS_INDEXER=has_indexer,
-        INDEX_ROPE_INTERLEAVE=index_rope_interleave,
-        FP8_MAX=_FP8_MAX,
-        USE_FNUZ=_USE_FNUZ,
-        **pdl_kwargs,
-    )
+    if num_tokens > 0:
+        _fused_norm_rope_kernel[(num_tokens, 4)](
+            positions,
+            # Q RMS norm (+ optional FP8 quant)
+            q_c,
+            q_c.stride(0),
+            q_rms_norm_w,
+            q_rms_eps,
+            q_c_out,
+            q_c_out_stride,
+            q_dim,
+            triton.next_power_of_2(q_dim),
+            q_c_fp8_out,
+            q_c_fp8_out_stride,
+            q_c_scale_out,
+            write_q_c_out,
+            quantize_q_c,
+            _FP8_MIN_SCALE,
+            # KV RMS norm
+            kv_c,
+            kv_c.stride(0),
+            kv_rms_norm_w,
+            kv_rms_eps,
+            kv_c_out,
+            kv_c_out_stride,
+            kv_dim,
+            # KV RoPE
+            k_pe,
+            k_pe.stride(0),
+            k_rope_cos_sin_cache,
+            k_rope_cos_sin_cache.stride(0),
+            k_pe_out,
+            k_pe_out_stride,
+            k_rope_cos_sin_cache.shape[-1] // 2,
+            # Index K layer norm + RoPE + FP8 quant
+            index_k,
+            index_k.stride(0),
+            index_k_layer_norm_w,
+            index_k_layer_norm_bias,
+            index_k_layer_norm_eps,
+            index_k_dim,
+            triton.next_power_of_2(index_k_dim),
+            index_k_rope_cos_sin_cache,
+            index_k_rope_cos_sin_cache.stride(0),
+            index_k_out,
+            index_k_out_stride,
+            index_k_rope_cos_sin_cache.shape[-1] // 2,
+            # Cache params
+            slot_mapping,
+            indexer_slot_mapping,
+            indexer_k_cache,
+            idx_cache_scale_view,
+            idx_cache_block_size,
+            idx_cache_stride,
+            idx_cache_shuffle,
+            _INDEXER_CACHE_BLOCK_TILE,
+            idx_cache_head_tile,
+            idx_cache_mx_scale,
+            # MLA KV cache (uses same slot_mapping)
+            mla_kv_cache,
+            mla_block_stride,
+            mla_entry_stride,
+            mla_block_size,
+            mla_cache_fp8,
+            mla_cache_fp8 and skip_scale,
+            mla_k_scale,
+            mla_ds_scale_view,
+            mla_ds_rope_view,
+            mla_cache_ds_mla and not mla_cache_nvfp4,
+            mla_cache_nvfp4,
+            mla_num_tiles,
+            kv_dim // mla_num_tiles if mla_cache_ds_mla else 1,
+            # Top k indices buffer
+            topk_indices_buffer,
+            topk_indices_buffer.stride(0),
+            topk,
+            TOPK_BLOCK_SIZE=1024,
+            HAS_INDEXER=has_indexer,
+            INDEX_ROPE_INTERLEAVE=index_rope_interleave,
+            FP8_MAX=_FP8_MAX,
+            USE_FNUZ=_USE_FNUZ,
+            **pdl_kwargs,
+        )
     return q_c_out
 
 

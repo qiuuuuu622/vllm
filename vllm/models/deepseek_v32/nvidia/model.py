@@ -19,6 +19,7 @@ from vllm.model_executor.layers.fused_moe import (
     RoutedScaleMode,
     fused_moe_make_expert_params_mapping,
 )
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.model_loader.weight_utils import (
     default_weight_loader,
@@ -41,6 +42,11 @@ from vllm.model_executor.models.utils import (
     spec_decode_needs_target_embed,
 )
 from vllm.models.common.ops.fused_allreduce_rms_norm import fused_allreduce_rms_norm
+from vllm.models.common.ops.fused_rms_norm_quant import (
+    can_fused_rms_norm_fp8_quant,
+    fused_add_rms_norm_fp8_quant,
+    fused_allreduce_rms_norm_fp8_quant,
+)
 from vllm.models.common.ops.sequence_parallel import (
     is_sequence_parallel_active,
     sp_all_gather,
@@ -120,6 +126,171 @@ class DeepseekV32DecoderLayer(torch.nn.Module):
         )
         self.routed_scaling_factor = getattr(config, "routed_scaling_factor", 1.0)
 
+    def _input_norm_step(
+        self,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor | None,
+        attn_in: torch.Tensor | None,
+        use_sequence_parallel: bool,
+    ) -> tuple[
+        torch.Tensor | QuantizedActivation,
+        torch.Tensor,
+        QuantizedActivation | None,
+    ]:
+        is_v32_attn = isinstance(self.self_attn, DeepseekV32Attention)
+        fuse_fp8 = (
+            is_v32_attn
+            and (residual is not None or attn_in is None)
+            and not getattr(
+                self.self_attn.fused_qkv_a_proj, "_use_min_latency_gemm", False
+            )
+            and can_fused_rms_norm_fp8_quant(
+                self.self_attn.fused_qkv_a_proj,
+                hidden_states,
+                self.input_layernorm,
+                residual,
+            )
+        )
+        write_y = (
+            is_v32_attn
+            and self.self_attn.indexer is not None
+            and not self.self_attn.skip_topk
+        )
+        if residual is None:
+            # First layer: hidden_states is the embedding (the residual).
+            if attn_in is not None:
+                return attn_in, hidden_states, None
+            if fuse_fp8:
+                y, res_out, qa = fused_add_rms_norm_fp8_quant(
+                    hidden_states,
+                    None,
+                    self.input_layernorm.weight,
+                    self.input_layernorm.variance_epsilon,
+                    write_y=write_y,
+                )
+                return (y, res_out, qa) if y is not None else (qa, res_out, None)
+            return self.input_layernorm(hidden_states), hidden_states, None
+
+        if use_sequence_parallel:
+            if fuse_fp8:
+                y, res_out, qa = fused_add_rms_norm_fp8_quant(
+                    hidden_states,
+                    residual,
+                    self.input_layernorm.weight,
+                    self.input_layernorm.variance_epsilon,
+                    write_y=write_y,
+                )
+                return (y, res_out, qa) if y is not None else (qa, res_out, None)
+            y, res_out = self.input_layernorm(hidden_states, residual)
+            return y, res_out, None
+
+        if fuse_fp8:
+            fused = fused_allreduce_rms_norm_fp8_quant(
+                hidden_states, residual, self.input_layernorm, write_y=write_y
+            )
+            if fused is not None:
+                y, res_out, qa = fused
+                return (y, res_out, qa) if y is not None else (qa, res_out, None)
+        # Previous layer's MLP/MoE output is un-reduced; fuse its all-reduce here.
+        y, res_out = fused_allreduce_rms_norm(
+            hidden_states, residual, self.input_layernorm
+        )
+        return y, res_out, None
+
+    def _post_attn_norm_and_mlp(
+        self,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor,
+        full_num_tokens: int,
+        use_sequence_parallel: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        residual_sp_only = use_sequence_parallel and not self.use_sequence_parallel
+        if use_sequence_parallel:
+            hidden_states = sp_reduce_scatter(hidden_states)
+
+        is_moe = isinstance(self.mlp, DeepseekV2MoE)
+        shared_mlp = (
+            self.mlp.shared_experts
+            if is_moe and isinstance(self.mlp.shared_experts, DeepseekV2MLP)
+            else None
+        )
+        dense_mlp = self.mlp if isinstance(self.mlp, DeepseekV2MLP) else None
+        post_consumer = (
+            shared_mlp.gate_up_proj
+            if shared_mlp is not None
+            else (dense_mlp.gate_up_proj if dense_mlp is not None else None)
+        )
+        fuse_fp8 = (
+            not residual_sp_only
+            and post_consumer is not None
+            and can_fused_rms_norm_fp8_quant(
+                post_consumer,
+                hidden_states,
+                self.post_attention_layernorm,
+                residual,
+            )
+        )
+        write_y = is_moe
+        post_qa: QuantizedActivation | None = None
+        normed: torch.Tensor | QuantizedActivation
+        if use_sequence_parallel:
+            if fuse_fp8:
+                y, residual, post_qa = fused_add_rms_norm_fp8_quant(
+                    hidden_states,
+                    residual,
+                    self.post_attention_layernorm.weight,
+                    self.post_attention_layernorm.variance_epsilon,
+                    write_y=write_y,
+                )
+                normed = y if y is not None else post_qa
+            else:
+                normed, residual = self.post_attention_layernorm(
+                    hidden_states, residual
+                )
+        else:
+            fused = (
+                fused_allreduce_rms_norm_fp8_quant(
+                    hidden_states,
+                    residual,
+                    self.post_attention_layernorm,
+                    write_y=write_y,
+                )
+                if fuse_fp8
+                else None
+            )
+            if fused is not None:
+                y, residual, post_qa = fused
+                normed = y if y is not None else post_qa
+            else:
+                normed, residual = fused_allreduce_rms_norm(
+                    hidden_states, residual, self.post_attention_layernorm
+                )
+
+        if residual_sp_only:
+            assert isinstance(normed, torch.Tensor)
+            normed = sp_all_gather(normed)[:full_num_tokens]
+            out = self.mlp(normed)
+            return sp_reduce_scatter(out), residual
+
+        if is_moe:
+            assert isinstance(normed, torch.Tensor)
+            if post_qa is not None and shared_mlp is not None:
+                shared_mlp.set_prequant(normed, post_qa)
+                try:
+                    if self.use_sequence_parallel:
+                        out = self.mlp(normed, already_sequence_parallel=True)
+                    else:
+                        out = self.mlp(normed)
+                finally:
+                    shared_mlp.clear_prequant()
+            elif self.use_sequence_parallel:
+                out = self.mlp(normed, already_sequence_parallel=True)
+            else:
+                out = self.mlp(normed)
+            return out, residual
+
+        return self.mlp(normed), residual
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -131,45 +302,23 @@ class DeepseekV32DecoderLayer(torch.nn.Module):
         use_sequence_parallel = (
             self.use_sequence_parallel or hidden_states.shape[0] < full_num_tokens
         )
-
-        if residual is None:
-            # First layer: hidden_states is the embedding (the residual).
-            residual = hidden_states
-            # ``attn_in`` is input_layernorm(embedding) already computed fused
-            # with the embedding gather; otherwise apply it here.
-            hidden_states = (
-                attn_in if attn_in is not None else self.input_layernorm(hidden_states)
-            )
-        elif use_sequence_parallel:
-            hidden_states, residual = self.input_layernorm(hidden_states, residual)
-        else:
-            # The previous layer's MLP/MoE output is left un-reduced; fuse its
-            # all-reduce into this input_layernorm.
-            hidden_states, residual = fused_allreduce_rms_norm(
-                hidden_states, residual, self.input_layernorm
-            )
+        attn_input, residual, attn_qa = self._input_norm_step(
+            hidden_states, residual, attn_in, use_sequence_parallel
+        )
         # self_attn's o_proj runs reduce_results=False; reduce before RMSNorm.
-        hidden_states = self.self_attn(positions=positions, hidden_states=hidden_states)
-        if use_sequence_parallel:
-            hidden_states = sp_reduce_scatter(hidden_states)
-            hidden_states, residual = self.post_attention_layernorm(
-                hidden_states, residual
+        if attn_qa is not None:
+            hidden_states = self.self_attn(
+                positions=positions,
+                hidden_states=attn_input,
+                hidden_states_quant=attn_qa,
             )
         else:
-            hidden_states, residual = fused_allreduce_rms_norm(
-                hidden_states, residual, self.post_attention_layernorm
+            hidden_states = self.self_attn(
+                positions=positions, hidden_states=attn_input
             )
-
-        if use_sequence_parallel and not self.use_sequence_parallel:
-            # These MLP/expert weights retain their existing TP/EP layout.
-            hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
-            hidden_states = self.mlp(hidden_states)
-            hidden_states = sp_reduce_scatter(hidden_states)
-        elif self.use_sequence_parallel and isinstance(self.mlp, DeepseekV2MoE):
-            hidden_states = self.mlp(hidden_states, already_sequence_parallel=True)
-        else:
-            hidden_states = self.mlp(hidden_states)
-        return hidden_states, residual
+        return self._post_attn_norm_and_mlp(
+            hidden_states, residual, full_num_tokens, use_sequence_parallel
+        )
 
 
 class DeepseekV32Model(torch.nn.Module, EagleModelMixin):

@@ -19,6 +19,7 @@ from types import FunctionType, MethodType
 
 import torch
 
+import vllm.envs as envs
 from vllm.model_executor.layers.activation import (
     GELU,
     ReLUSquaredActivation,
@@ -30,6 +31,7 @@ from vllm.model_executor.layers.fusion.act_nvfp4_quant import (
 )
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
+    consumer_quant_fp8_uses_cuda,
     get_input_quant_key,
 )
 from vllm.model_executor.layers.fusion.relu2_fp8_quant import (
@@ -39,10 +41,12 @@ from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kFp8Dynamic128Sym,
+    kFp8DynamicTokenSym,
     kFp8StaticTensorSym,
     kNvfp4Dynamic,
 )
 from vllm.platforms import current_platform
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.math_utils import round_up
 
 FP8_DTYPE = current_platform.fp8_dtype()
@@ -109,6 +113,48 @@ def _silu_and_mul_fp8_dynamic_128(
 ) -> QuantizedActivation:
     """SiluAndMul + FP8 dynamic per-group (group=128) quantization."""
     return _silu_and_mul_fp8_dynamic_block(x, linear, 128, kFp8Dynamic128Sym)
+
+
+def _silu_and_mul_fp8_dynamic_token(
+    x: torch.Tensor, linear: LinearBase
+) -> QuantizedActivation:
+    """SiluAndMul + FP8 dynamic per-token quantization."""
+    del linear
+    assert x.ndim in (2, 3), f"Input must be 2D or 3D, got {x.shape}"
+    d = x.shape[-1] // 2
+    out_shape = x.shape[:-1] + (d,)
+    x_2d = x.reshape(-1, x.shape[-1])
+    q, scale = torch.ops.vllm.silu_and_mul_fp8_token_quant(x_2d)
+    return QuantizedActivation(
+        data=q.view(out_shape),
+        scale=scale.view(out_shape[:-1] + (1,)),
+        orig_dtype=x.dtype,
+        orig_shape=out_shape,
+        quant_key=kFp8DynamicTokenSym,
+    )
+
+
+def _silu_and_mul_fp8_dynamic_token_supported(
+    act_fn: torch.nn.Module,
+    x: torch.Tensor,
+    linear: LinearBase,
+) -> bool:
+    """Whether the Triton SiluAndMul + dynamic per-token FP8 producer applies."""
+    return (
+        HAS_TRITON
+        and isinstance(act_fn, SiluAndMul)
+        and not envs.VLLM_BATCH_INVARIANT
+        and x.is_cuda
+        and x.dtype in (torch.bfloat16, torch.float16)
+        and x.ndim in (2, 3)
+        and x.stride(-1) == 1
+        and (x.ndim == 2 or x.is_contiguous())
+        and x.shape[-1] > 0
+        and x.shape[-1] % 2 == 0
+        and getattr(linear, "input_is_parallel", True)
+        and getattr(linear, "input_scale_ub", None) is None
+        and consumer_quant_fp8_uses_cuda(linear)
+    )
 
 
 def _silu_and_mul_nvfp4_dynamic(
@@ -242,10 +288,17 @@ _FUSED_ACT_QUANT_SUPPORT: dict[
 
 # This path is validated on SM90 and newer CUDA devices.
 if current_platform.is_cuda() and current_platform.has_device_capability(90):
+    import vllm.model_executor.layers.fused_moe.silu_mul_token_quant  # noqa: F401
+
     _RELU2_STATIC_FP8_KEY = (ReLUSquaredActivation, kFp8StaticTensorSym)
     _FUSED_ACT_QUANT[_RELU2_STATIC_FP8_KEY] = relu_squared_static_fp8_quant
     _FUSED_ACT_QUANT_SUPPORT[_RELU2_STATIC_FP8_KEY] = (
         _relu_squared_static_fp8_quant_supported
+    )
+    _SILU_DYNAMIC_TOKEN_FP8_KEY = (SiluAndMul, kFp8DynamicTokenSym)
+    _FUSED_ACT_QUANT[_SILU_DYNAMIC_TOKEN_FP8_KEY] = _silu_and_mul_fp8_dynamic_token
+    _FUSED_ACT_QUANT_SUPPORT[_SILU_DYNAMIC_TOKEN_FP8_KEY] = (
+        _silu_and_mul_fp8_dynamic_token_supported
     )
 
 # Add CUDA-specific entries for dynamic block quantization

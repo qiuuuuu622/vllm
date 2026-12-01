@@ -724,7 +724,7 @@ def _cp_lse_ag_rs_v_first(
     cp_attn_out: torch.Tensor,
     cp_attn_lse: torch.Tensor,
     w_uv: torch.Tensor,
-    out: torch.Tensor,
+    out: torch.Tensor | None,
     cp_group: GroupCoordinator,
     *,
     is_lse_base_on_e: bool = True,
@@ -733,7 +733,8 @@ def _cp_lse_ag_rs_v_first(
     ctx: CPTritonContext | None = None,
     use_dbo_handoff: bool = True,
     use_int8_rs: bool = False,
-) -> None:
+    out_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
+) -> torch.Tensor | None:
     B, H, _ = cp_attn_out.shape
     V = w_uv.shape[-1]
     H_per_rank = H // cp_group.world_size
@@ -760,22 +761,27 @@ def _cp_lse_ag_rs_v_first(
             lse_buf = cp_attn_lse.contiguous()
             mask_dcp_empty_shards_(lse_buf, seq_lens, query_start_loc)
             int8_ws.all_gather_lse_into_slot(lse_buf)
+        rs_kwargs: dict[str, Any] = {"is_lse_base_on_e": is_lse_base_on_e}
+        if out_fp8 is not None:
+            rs_kwargs["out_fp8"] = out_fp8[0]
+            rs_kwargs["out_fp8_scale"] = out_fp8[1]
+            rs_kwargs["out_orig_dtype"] = cp_attn_out.dtype
         if use_dbo_handoff:
             dbo_comm_handoff(
                 int8_ws.reduce_scatter_lse_weighted,
                 v_hbv,
                 None,
-                out,
-                is_lse_base_on_e=is_lse_base_on_e,
+                None if out_fp8 is not None else out,
+                **rs_kwargs,
             )
         else:
             int8_ws.reduce_scatter_lse_weighted(
                 v_hbv,
                 None,
-                out,
-                is_lse_base_on_e=is_lse_base_on_e,
+                None if out_fp8 is not None else out,
+                **rs_kwargs,
             )
-        return
+        return None
 
     if _should_overlap_lse_ag(cp_attn_out, cp_attn_lse):
         v_bhv, _ = _cp_lse_v_first_overlapped(
@@ -805,14 +811,20 @@ def _cp_lse_ag_rs_v_first(
         )
     else:
         merged_hbv = _reduce_scatter_heads_hbv(v_bhv.transpose(0, 1), cp_group)
+    alloc_out = out is None
+    if out is None:
+        out = torch.empty(
+            (B, H_per_rank * V), dtype=cp_attn_out.dtype, device=cp_attn_out.device
+        )
     out.view(B, H_per_rank, V).copy_(merged_hbv.transpose(0, 1))
+    return out if alloc_out else None
 
 
 def cp_lse_ag_out_rs_v_up_proj(
     cp_attn_out: torch.Tensor,
     cp_attn_lse: torch.Tensor,
     w_uv: torch.Tensor,
-    out: torch.Tensor,
+    out: torch.Tensor | None,
     cp_group: GroupCoordinator,
     is_lse_base_on_e: bool = True,
     seq_lens: torch.Tensor | None = None,
@@ -820,27 +832,32 @@ def cp_lse_ag_out_rs_v_up_proj(
     combine_fn: DCPCombine | None = None,
     b12x_a2a: B12xPcieDcpA2A | None = None,
     policy: DCPCombinePolicy | None = None,
-) -> None:
+    out_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
+) -> torch.Tensor | None:
     """Combine partial MLA outputs with AG+RS (or b12x) and up-project by W_UV.
 
     Dispatches across `b12x_latent`, `ag_rs_v_first`, and `ag_rs_latent` using
     the startup-calibrated `DCPCombinePolicy` (or its byte/roofline analytical
-    fallback when uncalibrated). On `ag_rs_v_first`, overlaps the LSE
-    `all_gather` with the `W_UV` BMM using a cached side stream, keeping the
-    BMM output contiguous in `[H, B, V]` layout so `reduce_scatter(dim=0)`
-    executes with zero intermediate transpose copies while preserving
-    FlashInfer PCIe IPC `rs_widths=(H/N * V,)` eligibility.
+    fallback when uncalibrated). When `out_fp8` is supplied on
+    `ag_rs_v_first_int8`, writes per-token FP8 directly into `out_fp8` and
+    returns None; when a fallback strategy runs with `out=None`, returns the
+    allocated BF16/FP16 output tensor for the caller to quantize.
     """
     B, H, L = cp_attn_out.shape
     V = w_uv.shape[-1]
     H_per_rank = H // cp_group.world_size
     if cp_group.world_size == 1:
+        alloc_out = out is None
+        if out is None:
+            out = torch.empty(
+                (B, H_per_rank * V), dtype=cp_attn_out.dtype, device=cp_attn_out.device
+            )
         torch.bmm(
             cp_attn_out.transpose(0, 1),
             w_uv,
             out=out.view(B, H_per_rank, V).transpose(0, 1),
         )
-        return
+        return out if alloc_out else None
 
     can_b12x = (
         b12x_a2a is not None
@@ -862,7 +879,7 @@ def cp_lse_ag_out_rs_v_up_proj(
         )
 
     if strategy in ("ag_rs_v_first", "ag_rs_v_first_int8"):
-        _cp_lse_ag_rs_v_first(
+        return _cp_lse_ag_rs_v_first(
             cp_attn_out,
             cp_attn_lse,
             w_uv,
@@ -873,8 +890,8 @@ def cp_lse_ag_out_rs_v_up_proj(
             query_start_loc=query_start_loc,
             use_dbo_handoff=True,
             use_int8_rs=(strategy == "ag_rs_v_first_int8"),
+            out_fp8=out_fp8 if strategy == "ag_rs_v_first_int8" else None,
         )
-        return
 
     rank = cp_group.rank_in_group
     if strategy == "b12x_latent" and can_b12x:
@@ -904,11 +921,17 @@ def cp_lse_ag_out_rs_v_up_proj(
             query_start_loc=query_start_loc,
         )
     assert isinstance(latent, torch.Tensor)
+    alloc_out = out is None
+    if out is None:
+        out = torch.empty(
+            (B, H_per_rank * V), dtype=cp_attn_out.dtype, device=cp_attn_out.device
+        )
     torch.bmm(
         latent.transpose(0, 1),
         w_uv[rank * H_per_rank : (rank + 1) * H_per_rank],
         out=out.view(B, H_per_rank, V).transpose(0, 1),
     )
+    return out if alloc_out else None
 
 
 def cp_lse_ag_out_ar(
@@ -2064,7 +2087,7 @@ class MLADCPManager:
     _kv_gather: Callable[[torch.Tensor, torch.Tensor], object]
     dcp_q_replicate: bool = False
     v_head_dim: int | None = None
-    v_up_proj_combine: Callable[..., None] | None = None
+    v_up_proj_combine: Callable[..., torch.Tensor | None] | None = None
 
     def __init__(
         self,
@@ -2102,7 +2125,7 @@ class MLADCPManager:
         self.b12x_dcp_a2a: B12xPcieDcpA2A | None = None
         self.v_first_int8_rs: PcieVFirstInt8RSWorkspace | None = None
         # Set when the combine can merge W_UV-projected outputs instead.
-        self.v_up_proj_combine: Callable[..., None] | None = None
+        self.v_up_proj_combine: Callable[..., torch.Tensor | None] | None = None
         self.policy = DCPCombinePolicy(
             group=self.group,
             total_heads=num_heads * self.group.world_size,

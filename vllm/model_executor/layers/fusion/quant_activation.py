@@ -103,3 +103,37 @@ def as_quantized_activation(
         f"input_quant_key {expected_key}"
     )
     return x
+
+
+def consumer_quant_fp8_uses_cuda(consumer: torch.nn.Module) -> bool:
+    """Whether `consumer`'s FP8 activation quantizer executes on CUDA.
+
+    Safe both during model construction (when `current_vllm_config` is set) and
+    during `forward()` (when `current_vllm_config` is unset and `QuantFP8` has
+    already resolved its `_forward_method`).
+    """
+    from vllm.config.vllm import get_current_vllm_config_or_none
+    from vllm.model_executor.layers.quantization.input_quant_fp8 import QuantFP8
+    from vllm.platforms import current_platform
+
+    if not current_platform.is_cuda():
+        return False
+    if get_current_vllm_config_or_none() is not None:
+        return QuantFP8.enabled()
+    qm = getattr(consumer, "quant_method", None)
+    for attr in ("quant_fp8", "fp8_linear", "w8a8_linear", "kernel"):
+        obj = getattr(qm, attr, None)
+        if obj is None:
+            continue
+        qop = (
+            obj
+            if hasattr(obj, "_forward_method") and hasattr(obj, "forward_native")
+            else getattr(obj, "quant_fp8", None)
+        )
+        if (
+            qop is not None
+            and hasattr(qop, "_forward_method")
+            and hasattr(qop, "forward_native")
+        ):
+            return qop._forward_method != qop.forward_native
+    return True

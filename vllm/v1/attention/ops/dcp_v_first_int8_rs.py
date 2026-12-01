@@ -18,6 +18,10 @@ from vllm.distributed.device_communicators.pcie_dma_pairwise import (
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.v1.attention.ops.dcp_v_first_int8_rs_barrier import pcie_subgroup_barrier
+from vllm.v1.attention.ops.dcp_v_first_int8_rs_fp8_reduce import (
+    _FUSED_INT8_DIRECT_REDUCE_TRANSPOSE_FP8_QUANT_KERNEL,
+    _FUSED_INT8_FINAL_ADD_TRANSPOSE_FP8_QUANT_KERNEL,
+)
 from vllm.v1.attention.ops.dcp_v_first_int8_rs_kernels import (
     _FUSED_LSE_INT8_DIRECT_SCATTER_KERNEL,
     _FUSED_LSE_INT8_SCATTER_STAGE1_KERNEL,
@@ -140,11 +144,15 @@ class PcieVFirstInt8RSWorkspace(_Int8RSSlabMixin):
         self,
         v_hbv: torch.Tensor,
         lses: torch.Tensor | None,
-        out: torch.Tensor,
+        out: torch.Tensor | None,
         *,
         is_lse_base_on_e: bool = True,
+        out_fp8: torch.Tensor | None = None,
+        out_fp8_scale: torch.Tensor | None = None,
+        out_orig_dtype: torch.dtype | None = None,
     ) -> None:
-        """Fused LSE-weighted INT8 ReduceScatter with direct `[B, H_local, V]` out."""
+        """Fused LSE-weighted INT8 ReduceScatter with direct `[B, H_local, V]`
+        or per-token FP8 `[B, H_local * V]` output."""
         if self._closed:
             raise RuntimeError("PcieVFirstInt8RSWorkspace is closed")
         total_h, num_tokens, head_dim = v_hbv.shape
@@ -160,8 +168,22 @@ class PcieVFirstInt8RSWorkspace(_Int8RSSlabMixin):
             if lses is None
             else (lses if lses.dtype == torch.float32 else lses.float())
         )
-        out_bhv = out.view(num_tokens, self.heads_per_rank, self.head_dim)
-        assert out_bhv.stride(2) == 1
+        if out_fp8 is not None:
+            assert out_fp8_scale is not None
+            assert out_fp8.shape == (num_tokens, self.heads_per_rank * self.head_dim)
+            assert out_fp8.stride(1) == 1 and out_fp8.dtype == torch.float8_e4m3fn
+            assert out_fp8_scale.shape == (num_tokens, 1)
+            assert (
+                out_fp8_scale.is_contiguous() and out_fp8_scale.dtype == torch.float32
+            )
+            orig_dt = v_hbv.dtype if out_orig_dtype is None else out_orig_dtype
+            assert orig_dt in (torch.bfloat16, torch.float16)
+            out_bhv = None
+        else:
+            assert out is not None
+            out_bhv = out.view(num_tokens, self.heads_per_rank, self.head_dim)
+            assert out_bhv.stride(2) == 1
+            orig_dt = out.dtype
         kw = dict(
             max_tokens=self.max_tokens,
             h_local=self.heads_per_rank,
@@ -208,16 +230,45 @@ class PcieVFirstInt8RSWorkspace(_Int8RSSlabMixin):
             self._barrier(
                 self.peer_s2_flag_ptrs, self.local_s2_flags, self.write_seq, 1, False
             )
-            _FUSED_INT8_FINAL_ADD_TRANSPOSE_KERNEL(
-                self.local_partial_fp32,
-                self.local_s2_data,
-                self.local_s2_scale,
-                out_bhv,
+            if out_fp8 is not None:
+                assert out_fp8_scale is not None
+                _FUSED_INT8_FINAL_ADD_TRANSPOSE_FP8_QUANT_KERNEL(
+                    self.local_partial_fp32,
+                    self.local_s2_data,
+                    self.local_s2_scale,
+                    out_fp8,
+                    out_fp8_scale,
+                    self.write_seq,
+                    world_size=8,
+                    orig_is_bf16=orig_dt == torch.bfloat16,
+                    **kw,
+                )
+            else:
+                assert out_bhv is not None
+                _FUSED_INT8_FINAL_ADD_TRANSPOSE_KERNEL(
+                    self.local_partial_fp32,
+                    self.local_s2_data,
+                    self.local_s2_scale,
+                    out_bhv,
+                    self.write_seq,
+                    world_size=8,
+                    **kw,
+                )
+        elif out_fp8 is not None:
+            assert out_fp8_scale is not None
+            _FUSED_INT8_DIRECT_REDUCE_TRANSPOSE_FP8_QUANT_KERNEL(
+                self.local_s1_scale,
+                self.local_s1_data,
+                self.local_s1_scale,
+                out_fp8,
+                out_fp8_scale,
                 self.write_seq,
-                world_size=8,
+                world_size=self.world_size,
+                orig_is_bf16=orig_dt == torch.bfloat16,
                 **kw,
             )
         else:
+            assert out_bhv is not None
             _FUSED_INT8_DIRECT_REDUCE_TRANSPOSE_KERNEL(
                 self.local_s1_scale,
                 self.local_s1_data,
