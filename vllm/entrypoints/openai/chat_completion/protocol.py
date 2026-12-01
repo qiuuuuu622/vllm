@@ -259,6 +259,13 @@ class ChatCompletionNamedToolChoiceParam(OpenAIBaseModel):
     type: Literal["function"] = "function"
 
 
+class ChatCompletionThinkingConfig(OpenAIBaseModel):
+    """Per-request thinking control (e.g. Zhipu/GLM `thinking` parameter)."""
+
+    type: Literal["enabled", "disabled"]
+    clear_thinking: bool | None = None
+
+
 class ChatCompletionRequest(OpenAIBaseModel):
     # Ordered by official OpenAI API documentation
     # https://platform.openai.com/docs/api-reference/chat/create
@@ -300,6 +307,14 @@ class ChatCompletionRequest(OpenAIBaseModel):
             "faster responses and fewer tokens used on reasoning in a response. "
             "Note that 'max' is specific to the DeepSeek V4 series and is not "
             "part of the standard OpenAI API specification."
+        ),
+    )
+    thinking: ChatCompletionThinkingConfig | None = Field(
+        default=None,
+        description=(
+            "Explicit thinking switch (`{'type': 'enabled' | 'disabled'}`) "
+            "mapped to chat template `enable_thinking` (and optional "
+            "`clear_thinking`) unless overridden in `chat_template_kwargs`."
         ),
     )
     thinking_token_budget: ThinkingTokenBudget = None
@@ -687,12 +702,20 @@ class ChatCompletionRequest(OpenAIBaseModel):
             reasoning_effort=reasoning_effort,
         )
 
-        # When reasoning is requested, activate thinking for models whose
-        # chat templates require explicit opt-in (e.g., Gemma4 defaults
-        # enable_thinking to false). For templates that don't declare the
-        # variable, resolve_chat_template_kwargs filters it out harmlessly.
+        # When thinking or reasoning is requested, propagate enable_thinking
+        # (and optional clear_thinking) for templates that declare them.
+        # For templates that don't declare a variable,
+        # resolve_chat_template_kwargs filters it out harmlessly.
         user_kwargs = self.chat_template_kwargs or {}
-        if reasoning_effort is not None and "enable_thinking" not in user_kwargs:
+        if self.thinking is not None:
+            if "enable_thinking" not in user_kwargs:
+                extra_kwargs["enable_thinking"] = self.thinking.type == "enabled"
+            if (
+                self.thinking.clear_thinking is not None
+                and "clear_thinking" not in user_kwargs
+            ):
+                extra_kwargs["clear_thinking"] = self.thinking.clear_thinking
+        elif reasoning_effort is not None and "enable_thinking" not in user_kwargs:
             extra_kwargs["enable_thinking"] = reasoning_effort != "none"
 
         return ChatParams(
@@ -1211,6 +1234,7 @@ class BatchChatCompletionRequest(OpenAIBaseModel):
     top_p: float | None = None
     user: str | None = None
     tool_choice: Literal["none"] | None = "none"
+    thinking: ChatCompletionThinkingConfig | None = None
     include_reasoning: bool = True
 
     # vLLM extensions
