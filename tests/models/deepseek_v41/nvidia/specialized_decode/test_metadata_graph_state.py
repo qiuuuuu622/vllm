@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Which deployments record the attention metadata builds of FULL decode steps
-on SM80, SM90 and SM12x, and that every metadata builder of their layers is one
-the recording accepts."""
+on SM80, SM90 and SM12x, that every metadata builder of their layers is one
+the recording accepts, and which steps replay a recording."""
 
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from vllm.config import CUDAGraphMode
@@ -25,6 +26,7 @@ from vllm.models.deepseek_v41.nvidia.specialized_decode.hopper.attention import 
     DeepseekV41HopperAttention,
 )
 from vllm.models.deepseek_v41.nvidia.specialized_decode.runtime.metadata_graphs import (  # noqa: E501
+    AttnMetadataCudaGraphs,
     _recordable_builders,
 )
 from vllm.v1.attention.backends.mla.indexer import DeepseekV41IndexerBackend
@@ -88,3 +90,45 @@ def test_other_deployments_build_eagerly(monkeypatch, config):
 )
 def test_builders_are_recordable(backend):
     assert backend.get_builder_cls() in _recordable_builders()
+
+
+def _batch(query_lens, *, has_prefill, decode_graph_eligible, max_query_len=None):
+    padded_reqs = len(query_lens) + 1
+    return SimpleNamespace(
+        num_reqs=len(query_lens),
+        num_reqs_after_padding=padded_reqs,
+        num_tokens=sum(query_lens),
+        num_tokens_after_padding=padded_reqs * max(query_lens),
+        num_scheduled_tokens=np.array(query_lens, dtype=np.int32),
+        has_prefill=has_prefill,
+        decode_graph_eligible=decode_graph_eligible,
+        max_query_len=max_query_len,
+    )
+
+
+def test_admission_step_replays_decode_metadata():
+    """A P/D decode admits a request with its prompt's last token, padded with
+    placeholder drafts to the decode query length: the step replays the FULL
+    decode graph, so it replays that shape's recorded metadata build too."""
+    batch = _batch([6, 6, 6], has_prefill=True, decode_graph_eligible=True)
+    assert AttnMetadataCudaGraphs.key(batch, CUDAGraphMode.FULL) == (3, 4, 18, 24)
+
+
+@pytest.mark.parametrize(
+    "batch, mode",
+    [
+        # A prefill chunk that does not run as a decode.
+        (_batch([6, 6], has_prefill=True, decode_graph_eligible=False), "FULL"),
+        (_batch([6, 6], has_prefill=False, decode_graph_eligible=True), "NONE"),
+        # Adaptive verification: host query lengths are only bounds.
+        (
+            _batch(
+                [6, 6], has_prefill=False, decode_graph_eligible=True, max_query_len=6
+            ),
+            "FULL",
+        ),
+        (_batch([6, 3], has_prefill=False, decode_graph_eligible=True), "FULL"),
+    ],
+)
+def test_other_steps_build_eagerly(batch, mode):
+    assert AttnMetadataCudaGraphs.key(batch, CUDAGraphMode[mode]) is None
