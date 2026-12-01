@@ -39,6 +39,9 @@ if TYPE_CHECKING:
         SharedExperts,
         SharedExpertsInput,
     )
+    from vllm.model_executor.layers.fusion.quant_activation import (
+        QuantizedActivation,
+    )
 
 
 logger = init_logger(__name__)
@@ -1438,7 +1441,7 @@ class RoutedExperts(PluggableLayer):
 
     def forward_modular(
         self,
-        x: torch.Tensor,
+        x: "torch.Tensor | QuantizedActivation",
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         shared_experts: "SharedExperts | None" = None,
@@ -1452,7 +1455,8 @@ class RoutedExperts(PluggableLayer):
         instance.
 
         Args:
-            x: Input tensor after any transforms
+            x: Input tensor after any transforms, or that input quantized by
+                the caller (the key of `moe_kernel.input_quant_key()`)
             topk_weights: Routing weights from router (for modular kernels)
             topk_ids: Selected expert IDs from router (for modular kernels)
             shared_experts: The shared experts (if any)

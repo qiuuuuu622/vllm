@@ -5,11 +5,13 @@ from __future__ import annotations
 
 import torch
 
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     MXFP8_BLOCK_SIZE,
     MXFP8_SCALE_DTYPE,
     MXFP8_VALUE_DTYPE,
 )
+from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
 from vllm.utils.b12x import B12xWarmupUnit, reuse_packed_weight_storage
@@ -43,9 +45,32 @@ def _apply_b12x_mxfp8_packed_linear(
     return output.view(*output_shape)
 
 
+def _apply_b12x_mxfp8_prequantized_linear(
+    layer: torch.nn.Module,
+    x: QuantizedActivation,
+    bias: torch.Tensor | None,
+) -> torch.Tensor:
+    assert x.quant_key == kMxfp8Dynamic and x.data.ndim == 2
+    mxfp8 = _import_b12x_mxfp8()
+    assert mxfp8 is not None
+    return mxfp8.mm(
+        (x.data, x.scale),
+        layer.b12x_mxfp8_packed_weight,
+        bias=bias,
+        expected_m=max(1, int(x.data.shape[0])),
+        out_dtype=x.orig_dtype,
+    )
+
+
 class B12xMxfp8LinearKernel(Mxfp8LinearKernel):
     """ModelOpt MXFP8 linear through the native b12x SM120 dense GEMM path,
-    with decode steps of a few rows on the FP8 GEMV (`decode_gemv.py`)."""
+    with decode steps of a few rows on the FP8 GEMV (`decode_gemv.py`).
+
+    It also takes MXFP8 rows a producer quantized (`kMxfp8Dynamic`, UE8M0
+    scales compact `[M, K / 32]` or F8_128x4-swizzled) without advertising the
+    key: producers that write other scale layouts target only the kernels
+    that declare it. A producer sets `layer.prequantized_input` so the warm-up
+    compiles the GEMM of such rows too."""
 
     @classmethod
     def is_supported(
@@ -122,14 +147,15 @@ class B12xMxfp8LinearKernel(Mxfp8LinearKernel):
         packed_weight = layer.b12x_mxfp8_packed_weight
         device = torch.device(packed_weight.weight.values.device)
 
+        prequantized = getattr(layer, "prequantized_input", False)
+        in_features = int(packed_weight.in_features)
+
         def compile() -> None:
             mxfp8 = _import_b12x_mxfp8()
             assert mxfp8 is not None
             for tokens in token_counts:
                 source = torch.zeros(
-                    (tokens, int(packed_weight.in_features)),
-                    dtype=output_dtype,
-                    device=device,
+                    (tokens, in_features), dtype=output_dtype, device=device
                 )
                 mxfp8.mm(
                     source,
@@ -137,6 +163,21 @@ class B12xMxfp8LinearKernel(Mxfp8LinearKernel):
                     expected_m=max(1, int(tokens)),
                     stream=current_stream().cuda_stream,
                 )
+                if prequantized:
+                    mxfp8.mm(
+                        (
+                            source.to(MXFP8_VALUE_DTYPE),
+                            torch.zeros(
+                                (tokens, in_features // MXFP8_BLOCK_SIZE),
+                                dtype=torch.uint8,
+                                device=device,
+                            ),
+                        ),
+                        packed_weight,
+                        expected_m=max(1, int(tokens)),
+                        out_dtype=output_dtype,
+                        stream=current_stream().cuda_stream,
+                    )
 
         return B12xWarmupUnit(
             name="MXFP8",
@@ -147,6 +188,7 @@ class B12xMxfp8LinearKernel(Mxfp8LinearKernel):
                 int(packed_weight.padded_in_features),
                 int(packed_weight.out_features),
                 output_dtype,
+                prequantized,
             ),
             compile=compile,
         )
@@ -154,9 +196,11 @@ class B12xMxfp8LinearKernel(Mxfp8LinearKernel):
     def apply_weights(
         self,
         layer: torch.nn.Module,
-        x: torch.Tensor,
+        x: torch.Tensor | QuantizedActivation,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if isinstance(x, QuantizedActivation):
+            return _apply_b12x_mxfp8_prequantized_linear(layer, x, bias)
         if bias is None and (out := apply_decode_gemv(layer, x)) is not None:
             return out
         return _apply_b12x_mxfp8_packed_linear(layer, x, bias)

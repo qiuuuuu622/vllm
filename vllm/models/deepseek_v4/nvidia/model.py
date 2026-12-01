@@ -44,6 +44,7 @@ from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
     fused_topk_bias,
 )
 from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
@@ -199,8 +200,9 @@ class DeepseekV4MLP(nn.Module):
         if isinstance(act, SiluAndMulWithClamp) and pair_gate_up(self.gate_up_proj):
             self.gated_silu = (act.swiglu_limit, act.alpha, act.beta)
 
-    def forward(self, x):
-        if self.gated_silu is not None:
+    def forward(self, x: torch.Tensor | QuantizedActivation) -> torch.Tensor:
+        # The decode GEMV takes BF16 rows; MXFP8 rows go to the GEMM.
+        if self.gated_silu is not None and isinstance(x, torch.Tensor):
             x = apply_gated_silu(self.gate_up_proj, x, *self.gated_silu)
         else:
             gate_up, _ = self.gate_up_proj(x)

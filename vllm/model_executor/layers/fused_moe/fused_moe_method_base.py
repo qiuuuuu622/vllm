@@ -25,6 +25,9 @@ if TYPE_CHECKING:
         SharedExperts,
         SharedExpertsInput,
     )
+    from vllm.model_executor.layers.fusion.quant_activation import (
+        QuantizedActivation,
+    )
 
 logger = init_logger(__name__)
 
@@ -149,7 +152,7 @@ class FusedMoEMethodBase(QuantizeMethodBase):
     def apply(
         self,
         layer: "RoutedExperts",
-        x: torch.Tensor,
+        x: "torch.Tensor | QuantizedActivation",
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         shared_experts: "SharedExperts | None",
@@ -160,7 +163,8 @@ class FusedMoEMethodBase(QuantizeMethodBase):
 
         Args:
             layer: RoutedExperts instance containing weight parameters
-            x: Input tensor
+            x: Input tensor, or that input quantized by the caller with the
+                key of `moe_kernel.input_quant_key()`
             topk_weights: Expert weights from router
             topk_ids: Selected expert IDs from router
             shared_experts_input: Input for shared experts (if any)
