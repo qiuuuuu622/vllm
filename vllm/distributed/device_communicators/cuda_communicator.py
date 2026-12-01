@@ -1466,7 +1466,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
         ):
             return False
         words = input_.reshape(-1).view(torch.uint8).view(torch.bfloat16)
-        return dma_comm.should_use_sharded(words, words.numel() * self.world_size)
+        return dma_comm.should_use_sharded(
+            words, words.numel() * self.world_size, "all_gather"
+        )
 
     @staticmethod
     def _can_pack_all_gather(inputs: list[torch.Tensor]) -> bool:
