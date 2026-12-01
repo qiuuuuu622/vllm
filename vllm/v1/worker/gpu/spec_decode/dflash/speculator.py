@@ -28,6 +28,7 @@ from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dflash.cudagraph import DFlashCudaGraphManager
 from vllm.v1.worker.gpu.spec_decode.dflash.utils import (
+    build_dflash_draft_vllm_config,
     load_dflash_model,
     with_draft_dtype,
 )
@@ -51,12 +52,18 @@ class DFlashSpeculator(DraftModelSpeculator):
         parallel_config = vllm_config.parallel_config
         speculative_config = vllm_config.speculative_config
         assert speculative_config is not None
-        vllm_config = copy.copy(vllm_config)
-        vllm_config.parallel_config = replace(
-            parallel_config,
-            prefill_context_parallel_size=1,
-            decode_context_parallel_size=speculative_config.draft_decode_context_parallel_size,
-        )
+        draft_dcp = speculative_config.draft_decode_context_parallel_size
+        if parallel_config.prefill_context_parallel_size != 1 or (
+            draft_dcp and draft_dcp != parallel_config.decode_context_parallel_size
+        ):
+            vllm_config = copy.copy(vllm_config)
+            vllm_config.parallel_config = replace(
+                parallel_config,
+                prefill_context_parallel_size=1,
+                decode_context_parallel_size=(
+                    draft_dcp or parallel_config.decode_context_parallel_size
+                ),
+            )
         super().__init__(vllm_config, device)
 
         # See SpeculativeConfig.prefill_context_kv_only.
@@ -307,7 +314,12 @@ class DFlashSpeculator(DraftModelSpeculator):
         target_model: nn.Module,
         target_attn_layer_names: set[str],
     ) -> nn.Module:
-        return load_dflash_model(target_model, self.vllm_config)
+        self._draft_vllm_config = build_dflash_draft_vllm_config(self.vllm_config)
+        return load_dflash_model(
+            target_model,
+            self.vllm_config,
+            draft_vllm_config=self._draft_vllm_config,
+        )
 
     def free_unused_weights(self, target_model: nn.Module) -> None:
         """With context_kv_only, keep only the weights of the modules that store

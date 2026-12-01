@@ -235,21 +235,13 @@ class KimiK3DSAIndexer(nn.Module):
         self._parallel_config = vllm_config.parallel_config
         self.dcp_world_size = self._parallel_config.decode_context_parallel_size
         self.dcp_rank = get_dcp_group().rank_in_group if self.dcp_world_size > 1 else 0
-        self._cp_kv_cache_interleave_size: int | None = None
         # The specialized decode merges each rank's packed local top-N in one
         # exchange (0 keeps the generic merge).
         self.dcp_local_topk = init_dcp_topk_merge(vllm_config, index_topk)
 
     @property
     def cp_kv_cache_interleave_size(self) -> int:
-        """Same lazy resolution as upstream SparseAttnIndexer: the real value
-        is finalized after block_size setup, ahead of warmup/serving."""
-        if self._cp_kv_cache_interleave_size is None:
-            value = self._parallel_config.cp_kv_cache_interleave_size
-            if isinstance(get_forward_context().attn_metadata, dict):
-                self._cp_kv_cache_interleave_size = value
-            return value
-        return self._cp_kv_cache_interleave_size
+        return self._parallel_config.cp_kv_cache_interleave_size
 
     def _apply_index_rope(
         self,

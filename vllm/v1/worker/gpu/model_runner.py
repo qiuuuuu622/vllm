@@ -403,18 +403,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.speculator is not None:
             self.speculator.update_max_model_len(max_model_len)
 
-    def set_mamba_block_size(self, mamba_block_size: int) -> None:
-        if self.speculator is not None:
-            self.speculator.set_mamba_block_size(mamba_block_size)
-
-    def set_kv_cache_layout(
-        self, kv_cache_layout: str, cp_kv_cache_interleave_size: int
-    ) -> None:
+    def set_cp_kv_cache_interleave_size(self, cp_kv_cache_interleave_size: int) -> None:
         self.cp_interleave = cp_kv_cache_interleave_size
-        if self.speculator is not None:
-            self.speculator.set_kv_cache_layout(
-                kv_cache_layout, cp_kv_cache_interleave_size
-            )
+        speculator = getattr(self, "speculator", None)
+        if speculator is not None:
+            speculator.set_cp_kv_cache_interleave_size(cp_kv_cache_interleave_size)
 
     def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
         tasks: list[SupportedTask] = []
@@ -746,7 +739,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         reserved for it but only the null block is committed before capture.
         """
         # GPUWorker finalizes the PD interleave before KV cache initialization.
-        self.cp_interleave = self.parallel_config.cp_kv_cache_interleave_size
+        self.set_cp_kv_cache_interleave_size(
+            self.parallel_config.cp_kv_cache_interleave_size
+        )
         kv_cache_config = deepcopy(kv_cache_config)
         self.kv_cache_config = kv_cache_config
         self.extensible_kv_cache: ExtensibleKVCache | None = None

@@ -8,7 +8,7 @@ import torch
 
 import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import get_current_vllm_config_or_none
+from vllm.config import VllmConfig, get_current_vllm_config_or_none
 from vllm.distributed import (
     get_dcp_group,
     get_tensor_model_parallel_rank,
@@ -1165,7 +1165,7 @@ class SparseAttnIndexerKpool(CustomOp):
                     getattr(_cfg.model_config.hf_text_config, "index_kpool", None) or 1
                 )
                 select_k = topk_tokens // kpool if kpool > 1 else topk_tokens
-                raw_il = _parallel.cp_kv_cache_interleave_size
+                raw_il = VllmConfig.estimated_cp_kv_cache_interleave_size(_cfg)
                 pool_il = raw_il // kpool if kpool > 1 else raw_il
                 compact_spec = dcp_topk_compact_wire_spec(
                     max_pool_len, self.dcp_world_size, pool_il, self.logits_dtype

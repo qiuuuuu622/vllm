@@ -791,6 +791,54 @@ def test_empty_kv_cache_groups_preserve_dcp_interleave_size():
     assert config.parallel_config.cp_kv_cache_interleave_size == 1
 
 
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    (
+        "connector",
+        "explicit_interleave",
+        "deprecated_interleave",
+        "with_spec",
+        "expected_auto",
+        "expected_estimate",
+    ),
+    [
+        ("NixlPullConnector", None, 1, False, True, 64),
+        ("NixlPullConnector", None, 1, True, True, 64),
+        ("NixlPullConnector", 1, 1, False, False, 1),
+        ("NixlPullConnector", 8, 1, False, False, 8),
+        ("MoRIIOConnector", None, 1, False, True, 64),
+        ("MoRIIOConnector", None, 1, True, False, 1),
+        ("MoRIIOConnector", None, 8, False, False, 8),
+        ("OffloadingConnector", None, 1, False, False, 1),
+    ],
+)
+def test_estimated_cp_kv_cache_interleave_size(
+    connector: str,
+    explicit_interleave: int | None,
+    deprecated_interleave: int,
+    with_spec: bool,
+    expected_auto: bool,
+    expected_estimate: int,
+):
+    cfg = SimpleNamespace(
+        cache_config=CacheConfig(block_size=64, enable_extensible_kv_cache=False),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector=connector, kv_role="kv_producer"
+        ),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=8,
+            decode_context_parallel_size=8,
+            cp_kv_cache_interleave_size=explicit_interleave or 1,
+            dcp_kv_cache_interleave_size=deprecated_interleave,
+            _allow_auto_resolve_cp_interleave_size=explicit_interleave is None,
+            distributed_executor_backend="mp",
+        ),
+        speculative_config=fake_speculative_config(method="mtp") if with_spec else None,
+    )
+    assert VllmConfig.will_auto_resolve_cp_interleave_size(cfg) is expected_auto
+    assert VllmConfig.estimated_cp_kv_cache_interleave_size(cfg) == expected_estimate
+
+
 def test_kv_offloading_does_not_skip_dcp_interleave_validation():
     config = SimpleNamespace(
         cache_config=SimpleNamespace(

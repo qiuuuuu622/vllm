@@ -11,7 +11,7 @@ import numpy as np
 import torch
 
 from vllm import _custom_ops as ops
-from vllm.config import CUDAGraphMode, get_current_vllm_config
+from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config
 from vllm.distributed import (
     get_dcp_group,
     get_tensor_model_parallel_world_size,
@@ -69,7 +69,6 @@ from vllm.v1.kv_cache_interface import DS_MLA_STATE_CONTENT_BYTES, is_quantized_
 from vllm.v1.worker.ubatching import dbo_token_rows
 
 if TYPE_CHECKING:
-    from vllm.config import VllmConfig
     from vllm.model_executor.layers.linear import ColumnParallelLinear
     from vllm.v1.attention.backend import CommonAttentionMetadata
     from vllm.v1.attention.ops.dcp_shardq.context import (
@@ -293,22 +292,12 @@ class DCPPrefillGather:
     shard_rows: int
 
 
-def dcp_prefill_gather_shard_rows(vllm_config: "VllmConfig") -> int:
+def dcp_prefill_gather_shard_rows(vllm_config: VllmConfig) -> int:
     """Rows of one rank's shard the DCP prefill gather workspace holds: a
     max-length request in whole interleave groups, plus slack for the rounding of
     the other requests of a step. Steps beyond it keep the query all-gather."""
     parallel_config = vllm_config.parallel_config
-    interleave = parallel_config.cp_kv_cache_interleave_size
-    kv_transfer_config = vllm_config.kv_transfer_config
-    if kv_transfer_config is not None and kv_transfer_config.is_kv_transfer_instance:
-        interleave = max(interleave, parallel_config.dcp_kv_cache_interleave_size)
-        if (
-            kv_transfer_config.has_connector("NixlPullConnector")
-            and parallel_config._allow_auto_resolve_cp_interleave_size
-        ):
-            block_size = vllm_config.cache_config.block_size
-            if block_size is not None:
-                interleave = max(interleave, block_size)
+    interleave = VllmConfig.estimated_cp_kv_cache_interleave_size(vllm_config)
     group = interleave * parallel_config.decode_context_parallel_size
     rows = math.ceil(vllm_config.model_config.max_model_len / group) * interleave
     rows += 16 * interleave
@@ -480,20 +469,24 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         self.use_shardq = any(
             getattr(layers[name], "use_shardq", False) for name in layer_names
         )
-        # Under DCP, ShardQ steps attend a gathered copy of their context.
+        # Under DCP, ShardQ steps attend a gathered copy of their context,
+        # which assumes interleave 1.
         self.dcp_shardq: DcpShardQPlanner | None = None
         if self.use_shardq and self.dcp_world_size > 1:
-            from vllm.v1.attention.ops.dcp_shardq.context import (
-                make_dcp_shardq_planner,
-            )
+            if self.cp_kv_cache_interleave_size != 1:
+                self.use_shardq = False
+            else:
+                from vllm.v1.attention.ops.dcp_shardq.context import (
+                    make_dcp_shardq_planner,
+                )
 
-            # Only MLAAttention layers set use_shardq.
-            mla_layer = layers[layer_names[0]]
-            assert isinstance(mla_layer, MLAAttention)
-            self.dcp_shardq = make_dcp_shardq_planner(
-                kv_cache_spec, mla_layer, self.device
-            )
-            self.use_shardq = self.dcp_shardq is not None
+                # Only MLAAttention layers set use_shardq.
+                mla_layer = layers[layer_names[0]]
+                assert isinstance(mla_layer, MLAAttention)
+                self.dcp_shardq = make_dcp_shardq_planner(
+                    kv_cache_spec, mla_layer, self.device
+                )
+                self.use_shardq = self.dcp_shardq is not None
         self.dcp_gather_shard_rows = (
             dcp_prefill_gather_shard_rows(vllm_config)
             if self.dcp_world_size > 1
@@ -1163,7 +1156,8 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
                     # The gathered context is laid out for interleave 1, in
                     # one workspace that micro-batches would share, and its
                     # exchanges need symmetric memory.
-                    and parallel_config.cp_kv_cache_interleave_size == 1
+                    and VllmConfig.estimated_cp_kv_cache_interleave_size(vllm_config)
+                    == 1
                     and not parallel_config.use_ubatching
                     and current_platform.is_device_capability_family(100)
                     and symm_mem_available

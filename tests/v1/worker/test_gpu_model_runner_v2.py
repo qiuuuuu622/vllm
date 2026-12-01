@@ -753,10 +753,14 @@ def test_standalone_draft_kv_dtype_override(
     monkeypatch.setattr(ar_module, "get_draft_load_config", lambda _: LoadConfig())
 
     speculator.load_draft_model(object(), set())
+    # Post-load layout resolution on the target config reaches attn_vllm_config
+    # even when kv_cache_dtype overrides the draft's CacheConfig.
+    target.cache_config.kv_cache_layout = "BLHNC"
 
     draft_config = get_model.call_args.kwargs["vllm_config"]
     assert draft_config.cache_config.cache_dtype == expected_dtype
     assert speculator.attn_vllm_config.cache_config.cache_dtype == expected_dtype
+    assert speculator.attn_vllm_config.cache_config.kv_cache_layout == "BLHNC"
     assert target.cache_config.cache_dtype == "fp8_e4m3"
     assert draft_config.parallel_config.data_parallel_index == data_parallel_index
     assert target.parallel_config.data_parallel_index == data_parallel_index
