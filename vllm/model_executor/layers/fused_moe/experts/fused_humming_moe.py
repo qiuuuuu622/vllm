@@ -756,6 +756,24 @@ class HummingIndexedExperts(HummingExpertsBase):
     def finalize_weight_and_reduce_impl(self) -> mk.TopKWeightAndReduce:
         return TopKWeightAndReduceNoOP()
 
+    def input_quant_key(self) -> QuantKey | None:
+        """`kMxfp8Dynamic` when GEMM1 quantizes its input to MXFP8 rows itself
+        (E4M3 codes, a UE8M0 scale of each 32 columns): the row-major scale
+        bytes are its group scales, four groups to an int32 low byte first."""
+        from vllm.utils.humming import InputQuantizationMode, dtypes
+
+        config = self.humming_configs["w13"]
+        hadamard = self.quant_config.w1_hadamard_block_size
+        if (
+            config.input_quant_mode == InputQuantizationMode.DynamicGroup
+            and config.a_dtype == dtypes.float8e4m3
+            and config.as_dtype == dtypes.float8e8m0
+            and config.input_scale_group_size == 32
+            and (hadamard is None or hadamard <= 1)
+        ):
+            return kMxfp8Dynamic
+        return None
+
     @staticmethod
     def activation_format() -> mk.FusedMoEActivationFormat:
         return mk.FusedMoEActivationFormat.PaddedStandard
@@ -983,6 +1001,9 @@ class HummingIndexedExperts(HummingExpertsBase):
             expert_tokens_meta=expert_tokens_meta,
         )
 
+        if a1q_scale is not None and a1q_scale.dtype == torch.uint8:
+            # MXFP8 rows (`input_quant_key`): their scale bytes as group scales.
+            a1q_scale = a1q_scale.view(torch.int32)
         inputs, input_scale, input_scale_2 = self.process_input(
             "w13",
             inputs=hidden_states,

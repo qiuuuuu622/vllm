@@ -222,6 +222,10 @@ class KimiLatentPrepare(MoEPrepareAndFinalizeNoDPEPModular):
     def __init__(self, projection: "KimiRoutedInputLinear"):
         self.projection = projection
 
+    def supports_prequantized_input(self) -> bool:
+        # `prepare` projects the input; it takes no quantized rows.
+        return False
+
     def prepare(
         self,
         a1,
@@ -232,7 +236,9 @@ class KimiLatentPrepare(MoEPrepareAndFinalizeNoDPEPModular):
         apply_router_weight_on_input,
         quant_config,
         defer_input_quant=False,
+        a1_scale=None,
     ):
+        assert a1_scale is None
         if a1.shape[-1] == self.projection.input_size:
             assert a1.shape[0] >= self.projection.min_sharded_tokens
             assert not apply_router_weight_on_input

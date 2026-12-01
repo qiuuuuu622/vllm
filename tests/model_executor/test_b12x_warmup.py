@@ -3,6 +3,7 @@
 
 import importlib
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 import torch
@@ -171,6 +172,46 @@ def test_b12x_mxfp8_warmup_unit(monkeypatch) -> None:
 
     assert [args[0].shape for args, _ in calls] == [(1, 128), (8, 128)]
     assert [kwargs["expected_m"] for _, kwargs in calls] == [1, 8]
+
+
+def test_b12x_mxfp8_warmup_unit_with_prequantized_rows(monkeypatch) -> None:
+    """A layer a producer hands MXFP8 rows also warms their GEMM."""
+    import vllm.model_executor.kernels.linear.mxfp8.b12x as b12x_mod
+
+    calls = []
+    monkeypatch.setattr(
+        b12x_mod,
+        "_import_b12x_mxfp8",
+        lambda: SimpleNamespace(
+            mm=lambda *args, **kwargs: calls.append((args, kwargs))
+        ),
+    )
+    monkeypatch.setattr(
+        b12x_mod,
+        "current_stream",
+        lambda: SimpleNamespace(cuda_stream=object()),
+    )
+    packed_weight = SimpleNamespace(
+        in_features=128,
+        padded_in_features=128,
+        out_features=256,
+        weight=SimpleNamespace(values=torch.empty(1)),
+    )
+    layer = SimpleNamespace(
+        b12x_mxfp8_packed_weight=packed_weight, prequantized_input=True
+    )
+    kernel = object.__new__(B12xMxfp8LinearKernel)
+
+    unit = kernel.get_b12x_warmup_unit(layer, (8,), torch.bfloat16)
+    unit.compile()
+
+    (plain, _), (rows, kwargs) = calls
+    codes, scales = rows[0]
+    assert plain[0].dtype == torch.bfloat16
+    assert codes.dtype == torch.float8_e4m3fn and codes.shape == (8, 128)
+    assert scales.dtype == torch.uint8 and scales.shape == (8, 4)
+    assert kwargs["out_dtype"] == torch.bfloat16 and kwargs["expected_m"] == 8
+    assert cast(tuple, unit.key)[-1] is True
 
 
 def test_b12x_tensor_fp8_warmup_unit(monkeypatch) -> None:

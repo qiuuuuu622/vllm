@@ -48,9 +48,11 @@ from vllm.model_executor.layers.fused_moe.moe_output import (
     finalize_moe_output,
 )
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import _unpack
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -210,6 +212,29 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
         # Whether the layer's own tail finalizes the open output (see
         # `defer_finalize`).
         self.finalize_in_layer = False
+        # Whether the experts take the token-parallel gather's MXFP8 rows (see
+        # `take_mxfp8_rows`).
+        self.takes_mxfp8_rows = False
+
+    def take_mxfp8_rows(self) -> None:
+        """Hand the token-parallel gather's MXFP8 rows to the experts as they
+        are, once loaded, if they take them: the routed experts' kernel takes
+        `kMxfp8Dynamic` input and the shared expert's gate_up is a b12x MXFP8
+        linear, which takes the rows' compact scales (marked for its warm-up).
+        Otherwise the gather keeps BF16 rows."""
+        from vllm.model_executor.kernels.linear.mxfp8.b12x import (
+            B12xMxfp8LinearKernel,
+        )
+
+        gate_up = getattr(self.shared_experts, "gate_up_proj", None)
+        kernel = getattr(getattr(gate_up, "quant_method", None), "kernel", None)
+        self.takes_mxfp8_rows = (
+            getattr(self.experts, "routed_input_quant_key", None) == kMxfp8Dynamic
+            and type(kernel) is B12xMxfp8LinearKernel
+        )
+        if self.takes_mxfp8_rows:
+            assert gate_up is not None
+            gate_up.prequantized_input = True
 
     def defer_finalize(self, finalize_in_layer: bool = False) -> None:
         """Leave the routed top-k reduction and the shared-expert add open.
@@ -267,11 +292,12 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
         layer from this rank's rows `x`, open where the experts defer their
         finalize. When the gather runs on the DMA ring, the rows are routed
         here and travel as MXFP8 codes and scales with their top-k
-        (`mxfp8_row_gather`)."""
+        (`mxfp8_row_gather`), which the experts take as their input."""
         top_k = self.experts.router.top_k
         front = self.routing_front
         if not (
             self.gate_outside_runner
+            and self.takes_mxfp8_rows
             and front is not None
             and front.takes_given(self.experts)
             and gathers_on_ring(x, top_k)
@@ -310,29 +336,31 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
             if forward_context is not None:
                 forward_context.is_padding = is_padding
         packed = pack_rows(x, topk_weights, topk_ids)
-        hidden_states, topk_weights, topk_ids = unpack_rows(
+        codes, scales, topk_weights, topk_ids = unpack_rows(
             sp_all_gather(packed)[:num_tokens], x.shape[1], topk_ids.shape[1]
         )
+        rows = QuantizedActivation(codes, scales, x.dtype, codes.shape, kMxfp8Dynamic)
         with front.given(topk_weights, topk_ids):
             if self.defers_finalize(num_tokens):
                 return self.forward_unfinalized(
-                    hidden_states, input_ids, router_logits=topk_weights
+                    rows, input_ids, router_logits=topk_weights
                 )
             return self.experts(
-                hidden_states=hidden_states,
+                hidden_states=rows,
                 router_logits=topk_weights,
                 input_ids=input_ids,
             )
 
     def forward_unfinalized(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: torch.Tensor | QuantizedActivation,
         input_ids: torch.Tensor | None,
         router_logits: torch.Tensor | None = None,
     ) -> MoEOutput:
         """`forward` with the routed top-k reduction, the shared-expert add and
         the all-reduce left open."""
         if router_logits is None:
+            assert isinstance(hidden_states, torch.Tensor)
             router_logits = (
                 self.gate(hidden_states)[0]
                 if self.gate_outside_runner
@@ -809,7 +837,10 @@ class DeepseekV4DecoderLayer(nn.Module):
 
     def process_weights_after_loading(self) -> None:
         """Lay out the mHC mixer weights for the CuTe DSL boundary kernel (see
-        ops/mhc_boundary.py), in place so captured graphs see reloads."""
+        ops/mhc_boundary.py), in place so captured graphs see reloads; a
+        token-parallel layer's experts take its gather's MXFP8 rows."""
+        if self.token_parallel:
+            self.ffn.take_mxfp8_rows()
         if self.hc_attn_boundary_weight is None:
             return
         from .ops.mhc_boundary import prepare_boundary_weight
