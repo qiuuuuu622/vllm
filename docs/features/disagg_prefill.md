@@ -49,37 +49,37 @@ Now supports 9 types of connectors:
   --kv-transfer-config '{"kv_connector":"FlexKVConnectorV1","kv_role":"kv_both"}'
   ```
 
-## Reusing prefill token ids on decode
+## Reusing the prefill render on decode
 
 !!! note
     This applies to disaggregated prefill and decode serving on the `/v1/chat/completions` and `/v1/responses` endpoints, using a KV connector configured as in the Usage example above. It is experimental and subject to change.
 
 In disaggregated serving, the prefill and decode stages both render the chat prompt from `messages` (or the Responses `input`) and tokenize it. Because the prefill stage has already produced the token ids, the decode stage can reuse them and skip its own templating, tokenization and media processing. The output is otherwise identical to a normal response: it is detokenized to text, and tool and reasoning parsing, streaming, and structured output constraints all still apply.
 
-The rendered prompt is passed to the decode stage through `kv_transfer_params`, the dict already attached to the decode request to coordinate the transfer:
+A prefill response that hands its KV to a decode stage carries the rendered prompt in its `kv_transfer_params`, as `rendered_prompt`:
 
-1. Send the prefill request with `return_token_ids` enabled, and read `prompt_token_ids` from the response. For a multimodal prompt, the response's `kv_transfer_params` also holds `prompt_features`: the hash and placeholder range of each item, in the `features` schema of the [Generate API](../serving/online_serving/token_in_token_out.md).
-2. Set `kv_transfer_params["prompt_token_ids"]` to those ids on the decode request, and keep `prompt_features` next to them. `messages` is still required, but it is not rendered when the ids are present.
+- `token_ids`: the base64 of the prompt token ids, a little-endian int32 array;
+- `features`, for a multimodal prompt: the hash and placeholder range of each item, in the `features` schema of the [Generate API](../serving/online_serving/token_in_token_out.md).
+
+A proxy that passes the prefill's `kv_transfer_params` to the decode request forwards it unchanged. `messages` is still required, but it is not rendered.
 
 ```python
 prefill = client.chat.completions.create(
     model=model,
     messages=messages,
-    extra_body={"return_token_ids": True, "kv_transfer_params": {"do_remote_decode": True}},
+    extra_body={"kv_transfer_params": {"do_remote_decode": True}},
 )
-kv_transfer_params = {**prefill.kv_transfer_params, "prompt_token_ids": prefill.prompt_token_ids}
-
 decode = client.chat.completions.create(
     model=model,
     messages=messages,
     stream=True,
-    extra_body={"kv_transfer_params": kv_transfer_params},
+    extra_body={"kv_transfer_params": prefill.kv_transfer_params},
 )
 ```
 
-The decode stage serves `prompt_features` without the media: the prompt KV comes from the prefill stage, and the item hashes keep its prefix cache keys equal to those of a full render. `messages` is rendered instead when the decode stage is not a KV consumer, the model uses M-RoPE or hybrid state, the items exceed the model's limits, or an item lies in the prompt tail that the decode stage computes itself (the last token, or the drafter's lookahead). If the decode stage has to compute an item position anyway, for example to recompute a failed KV load, the request fails instead.
+The decode stage serves `features` without the media: the prompt KV comes from the prefill stage, and the item hashes keep its prefix cache keys equal to those of a full render. `messages` is rendered instead when the decode stage is not a KV consumer, the model uses M-RoPE or hybrid state, the items exceed the model's limits, or an item lies in the prompt tail that the decode stage computes itself (the last token, or the drafter's lookahead). If the decode stage has to compute an item position anyway, for example to recompute a failed KV load, the request fails instead.
 
-If `messages` has non-text content without `prompt_features`, or `echo` or `return_prompt_text` is set, the forwarded prompt is ignored and `messages` is rendered instead, so it must match the prefill request. Otherwise `kv_transfer_params["prompt_token_ids"]` must be a non-empty list of non-negative integers and `prompt_features` must match it, or the request fails with HTTP 400. `/v1/chat/completions/batch` always rejects `prompt_token_ids`.
+If `messages` has non-text content without `features`, or `echo` or `return_prompt_text` is set, the forwarded prompt is ignored and `messages` is rendered instead, so it must match the prefill request. Otherwise `token_ids` must decode to a non-empty array of in-vocabulary ids and `features` must match it, or the request fails with HTTP 400. `/v1/chat/completions/batch` always rejects `rendered_prompt`.
 
 ## Generate API output modes
 

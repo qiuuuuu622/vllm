@@ -1094,24 +1094,26 @@ class ChatCompletionRequest(OpenAIBaseModel):
 
     @model_validator(mode="before")
     @classmethod
-    def drop_prompt_token_ids_with_media(cls, data):
-        # Forwarded ids without `prompt_features` would drop media in
-        # ``messages``, so ignore them. Runs before validation, which can turn
+    def drop_rendered_prompt_with_media(cls, data):
+        # A forwarded prompt without `features` would drop media in
+        # ``messages``, so ignore it. Runs before validation, which can turn
         # content into a one-shot iterator.
         if not isinstance(data, dict):
             return data
         kv_transfer_params = data.get("kv_transfer_params")
+        if not isinstance(kv_transfer_params, dict):
+            return data
+        prompt = kv_transfer_params.get("rendered_prompt")
         if (
-            isinstance(kv_transfer_params, dict)
-            and kv_transfer_params.get("prompt_token_ids") is not None
-            and kv_transfer_params.get("prompt_features") is None
+            isinstance(prompt, dict)
+            and prompt.get("features") is None
             and has_non_text_content(data.get("messages"))
         ):
             logger.debug(
-                "Ignoring kv_transfer_params['prompt_token_ids']: "
+                "Ignoring kv_transfer_params['rendered_prompt']: "
                 "messages have non-text content and are rendered instead."
             )
-            kv_transfer_params.pop("prompt_token_ids")
+            kv_transfer_params.pop("rendered_prompt")
         return data
 
     @model_validator(mode="before")
@@ -1259,13 +1261,13 @@ class BatchChatCompletionRequest(OpenAIBaseModel):
         kv_transfer_params = data.get("kv_transfer_params")
         if (
             isinstance(kv_transfer_params, dict)
-            and kv_transfer_params.get("prompt_token_ids") is not None
+            and kv_transfer_params.get("rendered_prompt") is not None
         ):
             raise VLLMValidationError(
                 "Batch chat completions do not support "
-                "`kv_transfer_params['prompt_token_ids']`: one pre-tokenized "
+                "`kv_transfer_params['rendered_prompt']`: one rendered "
                 "prompt cannot serve several conversations.",
-                parameter="kv_transfer_params.prompt_token_ids",
+                parameter="kv_transfer_params.rendered_prompt",
             )
         response_format = data.get("response_format")
         if response_format is not None:

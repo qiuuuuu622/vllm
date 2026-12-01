@@ -74,6 +74,7 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_kv_cache_block_sizes,
     update_kv_cache_capacity,
 )
+from vllm.v1.core.prompt_hash_cache import PromptBlockHashCache
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -253,6 +254,7 @@ class EngineCore:
         self.is_pooling_model = vllm_config.model_config.runner_type == "pooling"
 
         self.request_block_hasher: Callable[[Request], list[BlockHash]] | None = None
+        self.prompt_hash_cache: PromptBlockHashCache | None = None
         # Lets frontends hash prompt blocks; see EngineCoreRequest.block_hashes.
         self.prefix_hash_config: PrefixHashConfig | None = None
         if vllm_config.cache_config.enable_prefix_caching or kv_connector is not None:
@@ -265,6 +267,9 @@ class EngineCore:
                 hash_block_size,
                 caching_hash_fn,
                 vllm_config.num_hash_lookahead_tokens,
+            )
+            self.prompt_hash_cache = PromptBlockHashCache(
+                hash_block_size, vllm_config.num_hash_lookahead_tokens
             )
             self.prefix_hash_config = PrefixHashConfig(
                 hash_algo=vllm_config.cache_config.prefix_caching_hash_algo,
@@ -1354,9 +1359,17 @@ class EngineCore:
             params.watermarking = True
 
         frontend_hashes = frontend_block_hashes(request, self.prefix_hash_config)
-        req = Request.from_engine_core_request(
-            request, self.request_block_hasher, frontend_hashes
-        )
+        cache = self.prompt_hash_cache
+        if cache is None or frontend_hashes is not None:
+            req = Request.from_engine_core_request(
+                request, self.request_block_hasher, frontend_hashes
+            )
+        else:
+            match = cache.lookup(request)
+            req = Request.from_engine_core_request(
+                request, self.request_block_hasher, match.block_hashes
+            )
+            cache.add(request, req.block_hashes, match)
         if req.use_structured_output:
             # Note on thread safety: no race condition.
             # `grammar_init` is only invoked in input processing thread. For

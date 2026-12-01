@@ -1,19 +1,26 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Reuse of the prefill stage's rendered prompt on the decode stage.
+"""Hand-off of the prefill stage's rendered prompt to the decode stage.
 
-A prefill response requested with `return_token_ids` carries the prompt's
-token ids and, for a multimodal prompt, `kv_transfer_params["prompt_features"]`:
-each item's hash and placeholder range in the `MultiModalFeatures` schema. A
-decode request that carries both in its `kv_transfer_params` skips templating,
-tokenization and media processing. Its multimodal items stay metadata-only:
-the decode stage receives the prompt KV instead of encoding the media, and the
-hashes and ranges keep its prefix-cache block hashes equal to a full render's.
+A prefill response that hands its KV to a decode stage carries the prompt it
+rendered in its `kv_transfer_params`, as `rendered_prompt`: `token_ids` is the
+base64 of the little-endian int32 token ids, and `features`, for a multimodal
+prompt, holds each item's hash and placeholder range in the
+`MultiModalFeatures` schema. A decode request that carries `rendered_prompt`
+in its own `kv_transfer_params` skips templating, tokenization and media
+processing, and keeps the ids in an int32 buffer, without a Python int per
+token. Its multimodal items stay metadata-only: the decode stage receives the
+prompt KV instead of encoding the media, and the hashes and ranges keep its
+prefix-cache block hashes equal to a full render's.
 """
 
-from typing import Annotated, Any
+import binascii
+from array import array
+from collections.abc import Sequence
+from typing import Any
 
-import msgspec
+import numpy as np
+import pybase64
 from pydantic import ValidationError
 
 from vllm.config import ModelConfig
@@ -28,38 +35,38 @@ from vllm.logger import init_logger
 from vllm.multimodal.inputs import MultiModalKwargsItem, MultiModalKwargsItems
 from vllm.renderers.base import BaseRenderer
 from vllm.renderers.chat_utils import has_non_text_content
+from vllm.v1.token_buffer import TokenBuffer
 
 logger = init_logger(__name__)
 
-PROMPT_TOKEN_IDS = "prompt_token_ids"
-PROMPT_FEATURES = "prompt_features"
+RENDERED_PROMPT = "rendered_prompt"
 
-_TOKEN_IDS_PARAM = f"kv_transfer_params.{PROMPT_TOKEN_IDS}"
-_FEATURES_PARAM = f"kv_transfer_params.{PROMPT_FEATURES}"
-# Rejects bools, unlike an isinstance check: bool is an int subclass.
-_NON_NEGATIVE_INTS = list[Annotated[int, msgspec.Meta(ge=0)]]
+_PARAM = f"kv_transfer_params.{RENDERED_PROMPT}"
+_TOKEN_DTYPE = np.dtype("<i4")
 
 
-def get_prompt_features(engine_input: EngineInput) -> dict[str, Any] | None:
-    """The `prompt_features` of a rendered prompt, or None if it is text-only."""
-    features = extract_mm_features(engine_input, mm_payload="none")
-    if features is None:
-        return None
-    for placeholders in features.mm_placeholders.values():
-        for placeholder in placeholders:
-            if placeholder.is_embed is not None and all(placeholder.is_embed):
-                # `None` means every position, and keeps the payload small.
-                placeholder.is_embed = None
-    return features.model_dump(exclude_none=True)
-
-
-def with_prompt_features(
-    kv_transfer_params: dict[str, Any] | None, features: dict[str, Any] | None
+def with_rendered_prompt(
+    kv_transfer_params: dict[str, Any] | None, engine_input: EngineInput | None
 ) -> dict[str, Any] | None:
-    """Add a prefill's `prompt_features` to the KV transfer params it returns."""
-    if kv_transfer_params is None or features is None:
+    """Add the rendered prompt to the KV transfer params a prefill returns."""
+    if (
+        kv_transfer_params is None
+        or engine_input is None
+        or engine_input["type"] not in ("token", "multimodal")
+    ):
         return kv_transfer_params
-    return {**kv_transfer_params, PROMPT_FEATURES: features}
+    prompt: dict[str, Any] = {
+        "token_ids": encode_token_ids(engine_input["prompt_token_ids"])
+    }
+    if (features := _prompt_features(engine_input)) is not None:
+        prompt["features"] = features
+    return {**kv_transfer_params, RENDERED_PROMPT: prompt}
+
+
+def encode_token_ids(token_ids: Sequence[int]) -> str:
+    """Base64 of the little-endian int32 token ids."""
+    packed = np.frombuffer(array("i", token_ids), dtype=np.int32)
+    return pybase64.b64encode(packed.astype(_TOKEN_DTYPE, copy=False)).decode()
 
 
 def pop_reused_prompt(
@@ -67,41 +74,41 @@ def pop_reused_prompt(
 ) -> EngineInput | None:
     """Pop the prefill's rendered prompt forwarded in `kv_transfer_params`.
 
-    Both keys always leave `kv_transfer_params`, keeping them out of the
-    engine's sampling metadata. Returns None when `messages` must be rendered
-    instead: the caller wants the rendered prompt back, media in `messages`
-    comes without `prompt_features`, or this server cannot serve the items
-    without their media.
+    It always leaves `kv_transfer_params`, keeping it out of the engine's
+    sampling metadata. Returns None when `messages` must be rendered instead:
+    the caller wants the rendered prompt back, media in `messages` comes
+    without `features`, or this server cannot serve the items without their
+    media.
 
     Raises:
-        VLLMValidationError: If the token ids or features are malformed.
+        VLLMValidationError: If the rendered prompt is malformed.
 
     """
     kv = getattr(request, "kv_transfer_params", None)
-    if not isinstance(kv, dict):
-        return None
-    ids = kv.pop(PROMPT_TOKEN_IDS, None)
-    features = kv.pop(PROMPT_FEATURES, None)
-    if ids is None:
+    prompt = kv.pop(RENDERED_PROMPT, None) if isinstance(kv, dict) else None
+    if prompt is None:
         return None
     if getattr(request, "echo", False) or getattr(request, "return_prompt_text", False):
         logger.debug("Rendering messages: the request returns its prompt.")
         return None
+    if not isinstance(prompt, dict):
+        raise VLLMValidationError(f"`{_PARAM}` must be an object.", parameter=_PARAM)
     cache_salt = getattr(request, "cache_salt", None)
+    features = prompt.get("features")
     if features is None:
         if has_non_text_content(messages):
-            logger.debug("Rendering messages: media without prompt_features.")
+            logger.debug("Rendering messages: media without prompt features.")
             return None
-        return tokens_input(_token_ids(ids, renderer), cache_salt=cache_salt)
+        return tokens_input(_token_ids(prompt, renderer), cache_salt=cache_salt)
 
     if not _serves_metadata_only_items(renderer.model_config):
         logger.debug("Rendering messages: items need their media here.")
         return None
-    token_ids = _token_ids(ids, renderer)
+    token_ids = _token_ids(prompt, renderer)
     parsed = _features(features, len(token_ids))
     allowed = renderer.get_mm_processor().info.allowed_mm_limits
     if any(len(hashes) > allowed.get(m, 0) for m, hashes in parsed.mm_hashes.items()):
-        logger.debug("Rendering messages: prompt_features exceed the item limits.")
+        logger.debug("Rendering messages: prompt features exceed the item limits.")
         return None
     # The prefill stage leaves the prompt's tail to the decode stage: the last
     # token, or the drafter's lookahead that is not final yet.
@@ -129,6 +136,19 @@ def pop_reused_prompt(
     return engine_input
 
 
+def _prompt_features(engine_input: EngineInput) -> dict[str, Any] | None:
+    """Item hashes and placeholder ranges of a multimodal prompt."""
+    features = extract_mm_features(engine_input, mm_payload="none")
+    if features is None:
+        return None
+    for placeholders in features.mm_placeholders.values():
+        for placeholder in placeholders:
+            if placeholder.is_embed is not None and all(placeholder.is_embed):
+                # `None` means every position, and keeps the payload small.
+                placeholder.is_embed = None
+    return features.model_dump(exclude_none=True)
+
+
 def _serves_metadata_only_items(model_config: ModelConfig) -> bool:
     """Whether items without media are safe here.
 
@@ -146,19 +166,21 @@ def _serves_metadata_only_items(model_config: ModelConfig) -> bool:
     )
 
 
-def _token_ids(ids: object, renderer: BaseRenderer) -> list[int]:
+def _token_ids(prompt: dict[str, Any], renderer: BaseRenderer) -> TokenBuffer:
+    data = prompt.get("token_ids")
     try:
-        token_ids = msgspec.convert(ids, _NON_NEGATIVE_INTS)
-    except msgspec.ValidationError:
-        token_ids = None
-    if not isinstance(ids, list) or not token_ids:
+        raw = pybase64.b64decode(data, validate=True) if isinstance(data, str) else b""
+    except binascii.Error:
+        raw = b""
+    if not raw or len(raw) % _TOKEN_DTYPE.itemsize:
         raise VLLMValidationError(
-            f"`kv_transfer_params['{PROMPT_TOKEN_IDS}']` must be a non-empty list "
-            "of non-negative integers.",
-            parameter=_TOKEN_IDS_PARAM,
+            f"`{_PARAM}['token_ids']` must be the base64 of a non-empty "
+            "little-endian int32 array.",
+            parameter=_PARAM,
         )
+    token_ids = TokenBuffer(np.frombuffer(raw, dtype=_TOKEN_DTYPE).astype(np.int32))
     # The engine checks this too, but only after a streamed response starts.
-    renderer.validate_token_ids(token_ids, parameter=_TOKEN_IDS_PARAM)
+    renderer.validate_token_ids(token_ids, parameter=_PARAM)
     return token_ids
 
 
@@ -167,8 +189,7 @@ def _features(features: object, num_tokens: int) -> MultiModalFeatures:
         parsed = MultiModalFeatures.model_validate(features)
     except ValidationError as e:
         raise VLLMValidationError(
-            f"Invalid `kv_transfer_params['{PROMPT_FEATURES}']`: {e}",
-            parameter=_FEATURES_PARAM,
+            f"Invalid `{_PARAM}['features']`: {e}", parameter=_PARAM
         ) from e
     if any(
         p.offset + p.length > num_tokens
@@ -176,8 +197,8 @@ def _features(features: object, num_tokens: int) -> MultiModalFeatures:
         for p in placeholders
     ):
         raise VLLMValidationError(
-            f"`kv_transfer_params['{PROMPT_FEATURES}']` has a placeholder beyond "
-            f"the {num_tokens} prompt tokens.",
-            parameter=_FEATURES_PARAM,
+            f"`{_PARAM}['features']` has a placeholder beyond the {num_tokens} "
+            "prompt tokens.",
+            parameter=_PARAM,
         )
     return parsed
