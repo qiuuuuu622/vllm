@@ -35,6 +35,7 @@ from vllm.model_executor.layers.fused_moe import (
     expert_params_lookup,
     fused_moe_make_expert_params_mapping,
 )
+from vllm.model_executor.layers.fused_moe.l2_prefetch import prefetch_next_attention
 from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import (
     fused_grouped_topk,
 )
@@ -1202,6 +1203,7 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         # The active slice is fixed after construction; cache it so forward
         # doesn't rebuild the slice (a fresh list) every step.
         self._active_layers = self.layers[self.start_layer : self.end_layer]
+        prefetch_next_attention(self._active_layers)
         self.fused_shared_expert_layers = get_fused_shared_expert_layers(
             self,
             Glm5NextMoE,

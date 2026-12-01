@@ -19,6 +19,7 @@ from vllm.model_executor.layers.fused_moe import (
     RoutedScaleMode,
     fused_moe_make_expert_params_mapping,
 )
+from vllm.model_executor.layers.fused_moe.l2_prefetch import prefetch_next_attention
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.model_loader.weight_utils import (
@@ -373,6 +374,7 @@ class DeepseekV32Model(torch.nn.Module, EagleModelMixin):
             ),
             prefix=f"{prefix}.layers",
         )
+        prefetch_next_attention(self.layers[self.start_layer : self.end_layer])
         speculative_config = vllm_config.speculative_config
         attention_config = vllm_config.attention_config
         self.residual_sp_min_tokens = envs.VLLM_RESIDUAL_SP_MIN_TOKENS

@@ -9,6 +9,7 @@ import torch
 import vllm.envs as envs
 from vllm.config import get_current_vllm_config_or_none
 from vllm.logger import init_logger
+from vllm.model_executor.kernels.l2_prefetch import L2Prefetch
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
 )
@@ -61,6 +62,10 @@ class SharedExperts(torch.nn.Module):
         self._moe_config = moe_config
 
         self._mk_can_overlap_shared_experts = mk_can_overlap_shared_experts
+        # Modules executed right after this MoE layer (e.g. next layer's
+        # attention); their weights are staged in L2 during EP combine.
+        self.prefetch_after: tuple[torch.nn.Module, ...] = ()
+        self._prefetch_after_table: L2Prefetch | None = None
 
         # With fully-sharded LoRA the shared experts' LoRA layers issue TP
         # collectives themselves, so they must not run on the aux stream
@@ -89,6 +94,22 @@ class SharedExperts(torch.nn.Module):
     def weights(self) -> list[torch.Tensor]:
         """The shared experts' parameters, in the order their GEMMs read them."""
         return list(self._layer.parameters())
+
+    def prefetch_after_table(self) -> L2Prefetch | None:
+        """One-launch L2 prefetch table for `prefetch_after` weights.
+
+        Built lazily on the first eager call once weights are finalized.
+        """
+        if self._prefetch_after_table is None:
+            if not self.prefetch_after:
+                return None
+            params = [
+                p for m in self.prefetch_after for p in m.parameters() if p.is_cuda
+            ]
+            if not params or torch.cuda.is_current_stream_capturing():
+                return None
+            self._prefetch_after_table = L2Prefetch(params, params[0].device)
+        return self._prefetch_after_table
 
     # TODO(bnell): Hack for elastic_ep. Get rid of this
     def _set_moe_config(self, new_moe_config: FusedMoEConfig):

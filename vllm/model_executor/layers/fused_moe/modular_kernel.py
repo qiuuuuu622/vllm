@@ -14,6 +14,7 @@ if TYPE_CHECKING:
 
 import vllm.envs as envs
 from vllm.logger import init_logger
+from vllm.model_executor.kernels.l2_prefetch import L2Prefetch
 from vllm.model_executor.layers.fused_moe.activation import (
     ApplyMoEActivationConfig,
     MoEActivation,
@@ -1631,6 +1632,12 @@ class FusedMoEKernelModularImpl:
                 not dbo_enabled("dispatch-combine-overlap")
                 or self.prepare_finalize.supports_dbo()
             )
+            table = (
+                shared_experts.prefetch_after_table()
+                if shared_experts is not None and self._l2_prefetch_enabled()
+                else None
+            )
+            prefetching = table is not None and self._l2_prefetch((), table)
 
             self.prepare_finalize.finalize(
                 output,
@@ -1640,9 +1647,15 @@ class FusedMoEKernelModularImpl:
                 apply_router_weight_on_input,
                 self.fused_experts.finalize_weight_and_reduce_impl(),
             )
+            if prefetching:
+                self._l2_prefetch_join()
         else:
-            prefetching = shared_experts is not None and self._l2_prefetch(
-                shared_experts.weights()
+            prefetching = (
+                shared_experts is not None
+                and self._l2_prefetch_enabled()
+                and self._l2_prefetch(
+                    shared_experts.weights(), shared_experts.prefetch_after_table()
+                )
             )
             finalize_ret = self.prepare_finalize.finalize_async(
                 output,
@@ -1679,12 +1692,16 @@ class FusedMoEKernelModularImpl:
 
         return output
 
-    def _l2_prefetch(self, tensors) -> bool:
-        """Start prefetching `tensors` into L2 on a side stream; DBO keeps its
-        own stream schedule, so it is left alone."""
-        if self.l2_prefetcher is None or dbo_enabled():
+    def _l2_prefetch_enabled(self) -> bool:
+        return self.l2_prefetcher is not None and not dbo_enabled()
+
+    def _l2_prefetch(self, tensors, table: L2Prefetch | None = None) -> bool:
+        """Start prefetching `tensors` (and `table`) into L2 on a side stream;
+        DBO uses its own stream schedule."""
+        if not self._l2_prefetch_enabled():
             return False
-        return self.l2_prefetcher.fork(tensors)
+        assert self.l2_prefetcher is not None
+        return self.l2_prefetcher.fork(tensors, table)
 
     def _l2_prefetch_join(self) -> None:
         assert self.l2_prefetcher is not None
