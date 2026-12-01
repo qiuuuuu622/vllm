@@ -2288,6 +2288,59 @@ class MLADCPManager:
             widths.append((self.num_heads * self.v_head_dim, self.output_dtype))
         return tuple(widths)
 
+    def query_token_wire_bytes(self, num_tokens: int) -> int:
+        """Wire bytes moved per query token by the non-gather DCP path
+        (query all-gather + output combine + FP32 LSE)."""
+        total_heads = self.num_heads * self.group.world_size
+        q_bytes = (
+            0
+            if self.dcp_q_replicate
+            else self.query_head_dim * self.query_dtype.itemsize
+        )
+        out_dim = self.output_head_dim
+        out_elem_bytes = self.output_dtype.itemsize
+        out_scale_bytes = 0
+        if self.v_up_proj_combine is not None and self.v_head_dim is not None:
+            if self.use_a2a:
+                if self.policy.select_a2a_v_up_proj(num_tokens) == "v_first":
+                    out_dim = self.v_head_dim
+            else:
+                allow_b12x = not dbo_enabled("all-reduce-overlap")
+                strategy = self.policy.select_ag_rs_v_up_proj(
+                    num_tokens, allow_b12x=allow_b12x
+                )
+                # Only discount to INT8 v_first when the fused workspace
+                # actually covers `num_tokens`; larger batches fall back to
+                # non-fused BF16 v_first + dcp_size* W_UV BMM, whose total
+                # cost matches full latent combine rather than raw V bytes.
+                if (
+                    strategy == "ag_rs_v_first_int8"
+                    and self.v_first_int8_rs is not None
+                    and 0 < num_tokens <= self.v_first_int8_rs.max_tokens
+                ):
+                    out_dim = self.v_head_dim
+                    out_elem_bytes = 1
+                    # One FP32 per-row scale accompanies each INT8 head row.
+                    out_scale_bytes = 4
+        if out_elem_bytes > 1 and not self.use_a2a:
+            dev_comm = getattr(self.group, "device_communicator", None)
+            dma_ring = getattr(dev_comm, "pcie_dma_ring", None)
+            min_bytes = getattr(dma_ring, "sharded_min_bytes", 0)
+            rs_codec = getattr(dma_ring, "rs_codec", "")
+            if (
+                dma_ring is not None
+                and not getattr(dma_ring, "disabled", True)
+                and bool(rs_codec)
+                and min_bytes > 0
+                and num_tokens * total_heads * out_dim * out_elem_bytes >= min_bytes
+            ):
+                out_elem_bytes = 1
+                out_scale_bytes = max(out_dim // 128, 1) * 4
+        lse_bytes = 4
+        return total_heads * (
+            q_bytes + out_dim * out_elem_bytes + out_scale_bytes + lse_bytes
+        )
+
     def _init_combine(
         self,
         vllm_config: VllmConfig,

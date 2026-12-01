@@ -290,6 +290,20 @@ class DCPPrefillGather:
     local_offsets: torch.Tensor  # int32 [num_rows]
     num_rows: int
     shard_rows: int
+    _local_rows_cache: dict[int, torch.Tensor] = field(
+        default_factory=dict, repr=False, compare=False, hash=False
+    )
+
+    def local_row_indices(self, block_stride_rows: int) -> torch.Tensor:
+        """Flat int64 KV row indices for `block_stride_rows`, cached across layers."""
+        rows = self._local_rows_cache.get(block_stride_rows)
+        if rows is None:
+            rows = (
+                self.local_blocks.to(torch.int64) * block_stride_rows
+                + self.local_offsets
+            )
+            self._local_rows_cache[block_stride_rows] = rows
+        return rows
 
 
 def dcp_prefill_gather_shard_rows(vllm_config: VllmConfig) -> int:
@@ -501,16 +515,18 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         if self.dcp_gather_shard_rows and ensure_workspace is not None:
             ensure_workspace(self.dcp_gather_shard_rows)
         # Bytes the two DCP prefill paths move: the gather a KV cache row per
-        # context token, the default path each query token's all-head query
+        # context token, the default path each query token's DCP-group query
         # (gathered) and output (reduce-scattered) plus its LSE.
         self._dcp_gather_row_bytes = kv_cache_spec.page_size_bytes // (
             kv_cache_spec.block_size
         )
         num_heads = self.model_config.get_num_attention_heads(parallel_config)
         assert isinstance(self.model_config.dtype, torch.dtype)
+        # Static fallback used only when `self.dcp_manager` is absent (e.g. unit
+        # tests); live DCP steps query `self.dcp_manager.query_token_wire_bytes`.
         self._dcp_query_token_bytes = (
             num_heads
-            * parallel_config.tensor_parallel_size
+            * self.dcp_world_size
             * (
                 (self.mla_dims.kv_lora_rank + self.mla_dims.qk_rope_head_dim)
                 * self.model_config.dtype.itemsize
@@ -736,9 +752,13 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             return None
         # Short chunks over long contexts move fewer bytes as queries.
         gather_bytes = shard_rows * self.dcp_world_size * self._dcp_gather_row_bytes
-        query_bytes = common_attn_metadata.num_actual_tokens * (
-            self._dcp_query_token_bytes
+        num_tokens = common_attn_metadata.num_actual_tokens
+        query_token_bytes = (
+            self.dcp_manager.query_token_wire_bytes(num_tokens)
+            if self.dcp_manager is not None
+            else self._dcp_query_token_bytes
         )
+        query_bytes = num_tokens * query_token_bytes
         if query_bytes < gather_bytes:
             return None
         starts = torch.cumsum(capacity, 0, dtype=torch.int32) - capacity
@@ -1213,18 +1233,35 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
         if not isinstance(index_group, HiSparseMLAIndexGroup):
             _, block_stride_rows = flat_kv_row_view(kv_c_and_k_pe_cache, block_size)
             if self.dcp_world_size > 1 and not attn_metadata.kv_gathered:
-                physical_topk, valid_counts = triton_filter_and_convert_dcp_index(
-                    attn_metadata.req_id_per_token[:num_tokens],
-                    attn_metadata.block_table,
-                    topk,
-                    dcp_size=self.dcp_world_size,
-                    dcp_rank=self.dcp_rank,
-                    cp_kv_cache_interleave_size=attn_metadata.cp_kv_cache_interleave_size,
-                    BLOCK_SIZE=block_size,
-                    BLOCK_STRIDE_ROWS=block_stride_rows,
-                    NUM_TOPK_TOKENS=topk.shape[1],
-                    return_valid_counts=True,
-                )
+                req_ids = attn_metadata.req_id_per_token[:num_tokens]
+                if index_group is not None and not topk_start:
+                    physical_topk, valid_counts = (
+                        index_group.filter_and_convert_dcp_topk(
+                            self.index_group_index,
+                            req_ids,
+                            attn_metadata.block_table,
+                            topk,
+                            dcp_size=self.dcp_world_size,
+                            dcp_rank=self.dcp_rank,
+                            cp_kv_cache_interleave_size=attn_metadata.cp_kv_cache_interleave_size,
+                            block_size=block_size,
+                            block_stride_rows=block_stride_rows,
+                            return_valid_counts=True,
+                        )
+                    )
+                else:
+                    physical_topk, valid_counts = triton_filter_and_convert_dcp_index(
+                        req_ids,
+                        attn_metadata.block_table,
+                        topk,
+                        dcp_size=self.dcp_world_size,
+                        dcp_rank=self.dcp_rank,
+                        cp_kv_cache_interleave_size=attn_metadata.cp_kv_cache_interleave_size,
+                        BLOCK_SIZE=block_size,
+                        BLOCK_STRIDE_ROWS=block_stride_rows,
+                        NUM_TOPK_TOKENS=topk.shape[1],
+                        return_valid_counts=True,
+                    )
             # A mixed ShardQ step's decode tokens take the index group's
             # conversion, so its token-sharded ones convert here.
             elif (

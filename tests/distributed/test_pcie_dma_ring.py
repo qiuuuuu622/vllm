@@ -312,29 +312,51 @@ def test_all_gatherv_mixed_non_bf16_routes_large_to_dma_and_small_to_pynccl():
 
     # Mirrors NVFP4 MoE dispatch: [a1q(u8), topk_w(fp32), topk_i(i32), scale(fp8)].
     a1q = torch.randint(0, 256, (32, 128), dtype=torch.uint8)  # 16 KiB -> DMA
-    topk_w = torch.randn((32, 8), dtype=torch.float32)  # 4 KiB -> PyNccl
-    topk_i = torch.randint(0, 64, (32, 8), dtype=torch.int32)  # 4 KiB -> PyNccl
+    topk_w = torch.randn((32, 8), dtype=torch.float32)  # 4 KiB -> small
+    topk_i = torch.randint(0, 64, (32, 8), dtype=torch.int32)  # 4 KiB -> small
     scale = torch.randn((32, 64)).to(torch.float8_e4m3fn)  # 8 KiB -> DMA
     inputs = [a1q, topk_w, topk_i, scale]
 
+    # When 2+ tensors are DMA-eligible and total gathered bytes <= 32 MiB, all
+    # tensors pack into a single DMA ring collective (0 PyNccl calls).
     outs = comm.all_gatherv(inputs, dim=0, sizes=[32] * ws)
 
     assert len(outs) == 4
-    assert len(dma_calls) == 2
-    assert comm.pynccl_comm.group_start.call_count == 1
-    assert comm.pynccl_comm.group_end.call_count == 1
-    assert comm.pynccl_comm.all_gather.call_count == 2
+    assert len(dma_calls) == 1
+    comm.pynccl_comm.group_start.assert_not_called()
+    comm.pynccl_comm.all_gather.assert_not_called()
     for out, inp in zip(outs, inputs):
+        assert out.is_contiguous()
         _assert_gathered_bytes(out, inp, ws)
 
-    # All-DMA list skips PyNccl completely.
+    # All-DMA list also packs into one DMA call and skips PyNccl completely.
     dma_calls.clear()
     comm.pynccl_comm.reset_mock()
     only_dma = comm.all_gatherv([a1q, scale], dim=0, sizes=[32] * ws)
-    assert len(dma_calls) == 2
+    assert len(dma_calls) == 1
     comm.pynccl_comm.group_start.assert_not_called()
     comm.pynccl_comm.all_gather.assert_not_called()
     for out, inp in zip(only_dma, [a1q, scale]):
+        assert out.is_contiguous()
+        _assert_gathered_bytes(out, inp, ws)
+
+    # When only 1 tensor (a1q) is DMA-eligible, it runs zero-copy on DMA while
+    # the remaining small tensors pack when >= _ALL_GATHERV_PACK_NCCL_MIN_BYTES.
+    ring_hi, dma_calls_hi = _fake_dma_ring(ws, sharded_min_bytes=1 << 20)
+    comm_hi = _fake_cuda_comm(ws, pcie_dma_ring=ring_hi, _owns_pcie_dma_ring=True)
+    m_big = 256
+    big_inputs = [
+        torch.randint(0, 256, (m_big, 2048), dtype=torch.uint8),  # 2 MiB -> DMA
+        torch.randn((m_big, 8), dtype=torch.float32),  # 32 KiB
+        torch.randint(0, 64, (m_big, 8), dtype=torch.int32),  # 32 KiB
+        torch.randn((m_big, 512)).to(torch.float8_e4m3fn),  # 512 KiB -> pack >= 512 KiB
+    ]
+    outs_hi = comm_hi.all_gatherv(big_inputs, dim=0, sizes=[m_big] * ws)
+    assert len(dma_calls_hi) == 1
+    assert comm_hi.pynccl_comm.all_gather.call_count == 1
+    comm_hi.pynccl_comm.group_start.assert_not_called()
+    for out, inp in zip(outs_hi, big_inputs):
+        assert out.is_contiguous()
         _assert_gathered_bytes(out, inp, ws)
 
 
@@ -514,13 +536,15 @@ def test_all_gatherv_ineligible_tensors_fall_back_without_recursion():
     ring, dma_calls = _fake_dma_ring(ws, sharded_min_bytes=8192)
     comm = _fake_cuda_comm(ws, pcie_dma_ring=ring, _owns_pcie_dma_ring=True)
 
-    # All small -> falls back to PyNccl without re-entering DMA.
+    # Tiny tensors below both DMA and PyNccl pack thresholds bypass pack/unpack
+    # overhead and coalesce directly via pynccl group_start/group_end.
     small = [
         torch.zeros((8, 8), dtype=torch.int32),
         torch.zeros((8, 8), dtype=torch.float32),
     ]
     outs = comm.all_gatherv(small, dim=0)
     assert len(dma_calls) == 0 and len(outs) == 2
+    assert comm.pynccl_comm.group_start.call_count == 1
     assert comm.pynccl_comm.all_gather.call_count == 2
 
     # Non-contiguous, odd-byte, and odd-storage-offset tensors skip DMA cleanly.
@@ -536,6 +560,101 @@ def test_all_gatherv_ineligible_tensors_fall_back_without_recursion():
     comm.all_gatherv(large, dim=0, sizes=[32, 16, 32, 16])
     assert len(dma_calls) == 0
     assert comm.pynccl_comm.all_gatherv.call_count == 1
+
+
+def test_all_gatherv_pack_unaligned_and_multi_dtype_roundtrip(monkeypatch):
+    ws = 4
+    comm = _fake_cuda_comm(ws)
+    monkeypatch.setattr(cuda_communicator, "_ALL_GATHERV_PACK_NCCL_MIN_BYTES", 0)
+    m = 13
+    non_contig = torch.randint(0, 255, (7, m), dtype=torch.uint8).t()
+    assert not non_contig.is_contiguous()
+    inputs = [
+        torch.randint(0, 255, (m,), dtype=torch.uint8),  # 1B/row (1D)
+        torch.randint(-128, 127, (m, 3), dtype=torch.int8),  # 3B/row
+        torch.randn((m, 3), dtype=torch.float16),  # 6B/row
+        torch.randn((m, 1), dtype=torch.float32),  # 4B/row
+        torch.randn((m, 2, 3), dtype=torch.bfloat16),  # 12B/row (3D)
+        torch.randn((m, 5)).to(torch.float8_e4m3fn),  # 5B/row
+        torch.randint(0, 1000, (m, 1), dtype=torch.int64),  # 8B/row
+        non_contig,  # 7B/row (non-contiguous)
+    ]
+
+    outs = comm.all_gatherv(inputs, dim=0, sizes=[m] * ws)
+    assert len(outs) == len(inputs)
+    assert comm.pynccl_comm.all_gather.call_count == 1
+    packed_arg = comm.pynccl_comm.all_gather.call_args.args[1]
+    assert packed_arg.dtype == torch.uint8
+    assert packed_arg.shape[0] == m
+    assert packed_arg.shape[1] % 16 == 0
+    for out, inp in zip(outs, inputs):
+        assert out.is_contiguous()
+        _assert_gathered_bytes(out, inp, ws)
+
+
+def test_all_gatherv_routes_pcie_ipc_before_dma_and_respects_dbo(monkeypatch):
+    ws = 4
+    ring, dma_calls = _fake_dma_ring(ws, sharded_min_bytes=4096)
+    ipc_calls: list[torch.Tensor] = []
+
+    class _FakeIpcAg:
+        def should_use(self, shard: torch.Tensor, out=None) -> bool:
+            return shard.dim() == 2 and shard.shape[1] * shard.element_size() <= 1024
+
+        def all_gather(self, shard: torch.Tensor, out=None) -> torch.Tensor:
+            ipc_calls.append(shard)
+            src = shard.contiguous().reshape(-1).view(torch.uint8)
+            dst = torch.empty((ws, src.numel()), dtype=torch.uint8)
+            for r in range(ws):
+                dst[r].copy_(src ^ r)
+            return (
+                dst.reshape(-1)
+                .view(shard.dtype)
+                .view(shard.shape[0] * ws, shard.shape[1])
+            )
+
+    comm = _fake_cuda_comm(
+        ws,
+        pcie_dma_ring=ring,
+        _owns_pcie_dma_ring=True,
+        fi_pcie_ipc_ag_comm=_FakeIpcAg(),
+    )
+    t_small = torch.randint(0, 100, (32, 8), dtype=torch.int32)
+    t_large = torch.randint(0, 255, (32, 2048), dtype=torch.uint8)
+
+    # Non-DBO: single tensor hits PCIe IPC before DMA/PyNccl.
+    monkeypatch.setattr("vllm.v1.worker.ubatching.dbo_enabled", lambda *_a: False)
+    out = comm.all_gatherv(t_small, dim=0)
+    assert len(ipc_calls) == 1
+    assert len(dma_calls) == 0
+    comm.pynccl_comm.all_gather.assert_not_called()
+    _assert_gathered_bytes(out, t_small, ws)
+
+    # Non-DBO list: eligible tensor hits PCIe IPC; ineligible large hits DMA.
+    ipc_calls.clear()
+    dma_calls.clear()
+    outs = comm.all_gatherv([t_large, t_small], dim=0, sizes=[32] * ws)
+    assert len(ipc_calls) == 1
+    assert len(dma_calls) == 1
+    comm.pynccl_comm.all_gather.assert_not_called()
+    _assert_gathered_bytes(outs[0], t_large, ws)
+    _assert_gathered_bytes(outs[1], t_small, ws)
+
+    # DBO active: bypasses PCIe IPC completely, routes via DMA (if >= min) or PyNccl.
+    ipc_calls.clear()
+    dma_calls.clear()
+    monkeypatch.setattr("vllm.v1.worker.ubatching.dbo_enabled", lambda *_a: True)
+    out_dbo = comm.all_gatherv(t_small, dim=0)
+    assert len(ipc_calls) == 0
+    assert len(dma_calls) == 1
+    comm.pynccl_comm.all_gather.assert_not_called()
+    _assert_gathered_bytes(out_dbo, t_small, ws)
+
+    t_tiny = torch.randint(0, 100, (8, 8), dtype=torch.int32)
+    out_tiny = comm.all_gatherv(t_tiny, dim=0)
+    assert len(ipc_calls) == 0
+    assert comm.pynccl_comm.all_gather.call_count == 1
+    _assert_gathered_bytes(out_tiny, t_tiny, ws)
 
 
 @pytest.mark.parametrize(
@@ -891,3 +1010,105 @@ def test_cuda_communicator_forwards_rs_codec_to_pcie_dma_ring(
     )
     ring_ctor.assert_called_once()
     assert ring_ctor.call_args.kwargs["rs_codec"] == expected_codec
+
+
+def _all_gatherv_packed_worker(rank: int, rendezvous: str) -> None:
+    from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
+
+    device = torch.device("cuda", rank)
+    torch.accelerator.set_device_index(device)
+    dist.init_process_group(
+        "nccl",
+        init_method=f"file://{rendezvous}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=120),
+        device_id=device,
+    )
+    cpu_group = dist.new_group(backend="gloo")
+    pynccl = PyNcclCommunicator(group=cpu_group, device=device)
+    ring = PcieDmaRing(
+        dist.group.WORLD,
+        device,
+        all_reduce_min_bytes=0,
+        sharded_min_bytes=1 << 20,
+        max_bytes=32 << 20,
+    )
+    comm = _fake_cuda_comm(
+        2,
+        rank_in_group=rank,
+        device=device,
+        pynccl_comm=pynccl,
+        pcie_dma_ring=ring,
+        _owns_pcie_dma_ring=True,
+    )
+    try:
+        assert not ring.disabled
+        gen = torch.Generator(device=device).manual_seed(100 + rank)
+        # Case 1: Large + small (NVFP4 MoE shapes, exercises packed DMA & hybrid).
+        for m in (32, 512):
+            inputs = [
+                torch.randint(
+                    0, 255, (m, 3072), generator=gen, dtype=torch.uint8, device=device
+                ),
+                torch.randn((m, 8), generator=gen, dtype=torch.float32, device=device),
+                torch.randint(
+                    0, 256, (m, 8), generator=gen, dtype=torch.int32, device=device
+                ),
+                torch.randn((m, 384), generator=gen, device=device).to(
+                    torch.float8_e4m3fn
+                ),
+            ]
+            outs = comm.all_gatherv(inputs, dim=0, sizes=[m, m])
+            assert len(outs) == len(inputs)
+            for out, inp in zip(outs, inputs):
+                assert out.is_contiguous()
+                expected = torch.empty(
+                    (2 * m, *inp.shape[1:]), dtype=inp.dtype, device=device
+                )
+                dist.all_gather_into_tensor(
+                    expected.view(torch.uint8), inp.contiguous().view(torch.uint8)
+                )
+                assert torch.equal(out.view(torch.uint8), expected.view(torch.uint8))
+        # Case 2: Unaligned row-byte widths + 1D / 3D shapes (>= 512 KiB packed).
+        m_u = 4097
+        unaligned = [
+            torch.randint(
+                0, 255, (m_u,), generator=gen, dtype=torch.uint8, device=device
+            ),
+            torch.randn((m_u, 3), generator=gen, dtype=torch.float16, device=device),
+            torch.randn(
+                (m_u, 2, 3), generator=gen, dtype=torch.bfloat16, device=device
+            ),
+            torch.randint(
+                0, 999, (m_u, 1), generator=gen, dtype=torch.int64, device=device
+            ),
+        ]
+        outs_u = comm.all_gatherv(unaligned, dim=0, sizes=[m_u, m_u])
+        for out, inp in zip(outs_u, unaligned):
+            assert out.is_contiguous()
+            expected = torch.empty(
+                (2 * m_u, *inp.shape[1:]), dtype=inp.dtype, device=device
+            )
+            dist.all_gather_into_tensor(
+                expected.view(torch.uint8), inp.contiguous().view(torch.uint8)
+            )
+            assert torch.equal(out.view(torch.uint8), expected.view(torch.uint8))
+    finally:
+        ring.destroy()
+        pynccl.destroy()
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(
+    torch.accelerator.device_count() < 2
+    or not current_platform.is_device_capability_family(120),
+    reason="Requires two SM120/SM121 GPUs with FlashInfer B12X DMA",
+)
+def test_live_all_gatherv_packed_multi_dtype_2gpu(tmp_path):
+    """Live 2-GPU packed CudaCommunicator.all_gatherv matches NCCL bit-exactly."""
+    mp.spawn(
+        _all_gatherv_packed_worker,
+        args=(str(tmp_path / "rendezvous"),),
+        nprocs=2,
+    )
