@@ -133,6 +133,31 @@ def _dcp_gather_workspace(
 # FlashInfer's packed-row decode kernels serve calls of at most this many rows;
 # larger calls take its single-group prefill kernel.
 _PACKED_DECODE_ROWS = 64
+# Sharded DCP packed-KV calls whose per-rank effective top-k fits within this
+# width and whose 16-head CTA grid reaches `_PACKED_DCP_SG_MIN_HEAD_GROUPS`
+# route directly to a single `sg` launch instead of split-K `decode` + merge.
+_PACKED_DCP_SG_MAX_EFFECTIVE_TOPK = 512
+_PACKED_DCP_SG_MIN_HEAD_GROUPS = 64
+
+
+def _should_use_packed_dcp_sg(
+    num_tokens: int,
+    num_heads: int,
+    topk: int,
+    dcp_world_size: int,
+    has_valid_counts: bool,
+) -> bool:
+    """Return whether a sharded DCP packed-KV call should run as one `sg`
+    launch instead of split-K `decode`."""
+    if dcp_world_size <= 1 or not has_valid_counts:
+        return False
+    if topk <= 0 or topk % 64 != 0:
+        return False
+    effective_topk = -(-topk // dcp_world_size)
+    if effective_topk > _PACKED_DCP_SG_MAX_EFFECTIVE_TOPK:
+        return False
+    head_groups = num_tokens * ((num_heads + 15) // 16)
+    return head_groups >= _PACKED_DCP_SG_MIN_HEAD_GROUPS
 
 
 @functools.cache
@@ -582,13 +607,31 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
         kv_pages = kv_cache.view(torch.uint8).view(
             -1, 64, self.get_ds_mla_row_bytes(self.kv_cache_dtype)
         )
-        chunk = envs.VLLM_SPARSE_MLA_SM120_DECODE_CHUNK
-        if chunk <= 0 or num_actual_toks <= chunk:
+        topk = topk_indices_physical.shape[1]
+        use_dcp_sg = _should_use_packed_dcp_sg(
+            num_actual_toks,
+            num_heads,
+            topk,
+            self.dcp_world_size,
+            valid_counts is not None,
+        )
+        if use_dcp_sg:
             chunk = max(num_actual_toks, 1)
+        else:
+            chunk = envs.VLLM_SPARSE_MLA_SM120_DECODE_CHUNK
+            if (
+                topk % 64 != 0
+                and num_heads in self._packed_decode_heads
+                and (chunk <= 0 or chunk > _PACKED_DECODE_ROWS)
+            ):
+                chunk = _PACKED_DECODE_ROWS
+            if chunk <= 0 or num_actual_toks <= chunk:
+                chunk = max(num_actual_toks, 1)
         for start in range(0, num_actual_toks, chunk):
             rows = slice(start, min(start + chunk, num_actual_toks))
             decode = (
-                rows.stop - rows.start <= _PACKED_DECODE_ROWS
+                not use_dcp_sg
+                and rows.stop - rows.start <= _PACKED_DECODE_ROWS
                 and num_heads in self._packed_decode_heads
             )
             indices_slice = topk_indices_physical[rows]

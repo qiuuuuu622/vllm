@@ -2290,10 +2290,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_STREAM_EMPTY_DELTAS": lambda: bool(
         int(os.getenv("VLLM_STREAM_EMPTY_DELTAS", "0"))
     ),
-    # Rows per FlashInfer SM120 sparse-MLA call: larger batches (e.g. MTP verify
-    # rows) go in chunks of this size so they stay on the split-K decode
-    # kernels, which FlashInfer offers to calls of at most 64 rows; 0 keeps one
-    # call.
+    # Rows per FlashInfer SM120 sparse-MLA split-K decode call: larger batches
+    # (e.g. MTP verify rows) go in chunks of this size to stay on the split-K
+    # decode kernels (capped at 64 rows); 0 keeps one call. Applies to calls
+    # routed to the split-K decode path (packed-KV sharded DCP calls routed to
+    # the single-launch `sg` kernel run as one call).
     "VLLM_SPARSE_MLA_SM120_DECODE_CHUNK": lambda: int(
         os.getenv("VLLM_SPARSE_MLA_SM120_DECODE_CHUNK", "0")
     ),
