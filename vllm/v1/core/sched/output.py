@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from array import array
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import cached_property
@@ -37,6 +38,21 @@ else:
     PoolingParams = object
     SamplingParams = object
     Request = object
+
+# Shorter groups pickle, unpickle and stage faster as lists (measured break-even:
+# 40-48 ids).
+_MIN_BUFFERED_BLOCK_IDS = 48
+
+
+def _buffered_block_ids(block_ids: list[int]) -> "list[int] | array[int]":
+    """Long block-id lists as int32 arrays: they pickle as one bytes copy, and
+    a worker stages an array by reference (`StagedWriteTensor.stage_write`)
+    instead of converting a Python int per block."""
+    if len(block_ids) < _MIN_BUFFERED_BLOCK_IDS:
+        return block_ids
+    buf = array("i")
+    buf.fromlist(block_ids)
+    return buf
 
 
 @dataclass
@@ -83,10 +99,15 @@ class NewRequestData:
             replay_start=request.replay_start,
         )
 
+    def __getstate__(self) -> dict:
+        state = self.__dict__.copy()
+        state["block_ids"] = tuple(map(_buffered_block_ids, self.block_ids))
+        return state
+
     def __setstate__(self, state: dict) -> None:
         self.__dict__.update(state)
         # Workers receive these by pickle and keep them only for this step.
-        untrack_long_lists((self.prompt_is_token_ids, *self.block_ids))
+        untrack_long_lists((self.prompt_is_token_ids,))
 
     @property
     def prompt_len(self) -> int:
