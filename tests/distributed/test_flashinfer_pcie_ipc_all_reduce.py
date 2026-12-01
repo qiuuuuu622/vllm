@@ -726,3 +726,101 @@ def test_time_cuda_op_cudagraph_captures_replays_and_returns_median_us(
     assert reset_count == 2
     assert len(created_streams) == 1
     assert captured_calls[-1] == (pool, explicit)
+
+
+def test_pcie_ipc_rs_codec_int8_wiring_and_fallbacks(monkeypatch, tmp_path):
+    """VLLM_PCIE_IPC_RS_CODEC=int8 forwards codec='int8' with an isolated cache
+    on TP8 BF16 and falls back to native precision when unsupported."""
+    import vllm.envs as envs
+
+    monkeypatch.setattr(torch.accelerator, "synchronize", Mock())
+    monkeypatch.setattr(pcie_ipc, "_pcie_ipc_ag_rs_available", True)
+
+    def _run_setup(
+        *,
+        codec_env: str,
+        world_size: int = 8,
+        dtype: torch.dtype = torch.bfloat16,
+        fi_supports_int8: bool = True,
+        batch_invariant: bool = False,
+    ) -> tuple[pcie_ipc.FlashInferPcieIpcAllReduce, dict[str, Any]]:
+        monkeypatch.setenv("VLLM_PCIE_IPC_RS_CODEC", codec_env)
+        monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1" if batch_invariant else "0")
+
+        captured_rs_kwargs: dict[str, Any] = {}
+
+        def _make_ar_ag(**_kw):
+            return Mock(ordered_4plus4=True, supports=Mock(return_value=True))
+
+        def _make_rs(**kw):
+            captured_rs_kwargs.update(kw)
+            return Mock(
+                ordered_4plus4=True,
+                int8_enabled=kw.get("codec") == "int8",
+                supports=Mock(return_value=True),
+            )
+
+        rs_cls: Any = Mock(side_effect=_make_rs)
+        if fi_supports_int8:
+            rs_cls.SUPPORTED_CODECS = ("native", "bf16", "int8")
+
+        monkeypatch.setattr(
+            pcie_ipc,
+            "flashinfer_comm",
+            SimpleNamespace(
+                PcieIpcAllReduceWorkspace=Mock(side_effect=_make_ar_ag),
+                PcieIpcAllGatherWorkspace=Mock(side_effect=_make_ar_ag),
+                PcieIpcReduceScatterWorkspace=rs_cls,
+            ),
+        )
+
+        comm = _uninitialized_comm()
+        comm.world_size = world_size
+        comm.ag_rs_requested = True
+        comm.setup(
+            hidden_dim=6144,
+            dtype=dtype,
+            capture_sizes=[8, 64, 88, 96],
+            tune_cache=tmp_path / f"pcie_ipc_allreduce_tp_{world_size}.json",
+        )
+        return comm, captured_rs_kwargs
+
+    # 1. Default bf16: no codec kwarg, standard reducescatter cache.
+    comm, kwargs = _run_setup(codec_env="bf16")
+    assert comm.rs_codec == "bf16"
+    assert "codec" not in kwargs
+    assert kwargs["tune_cache"].endswith("pcie_ipc_reducescatter_tp_8.json")
+
+    # 2. Opt-in int8 (case-insensitive) on TP8 BF16 forwards codec='int8'
+    #    and isolates the tune/envelope cache path.
+    for raw_codec in ("int8", "INT8"):
+        comm, kwargs = _run_setup(codec_env=raw_codec)
+        assert comm.rs_codec == "int8"
+        assert kwargs["codec"] == "int8"
+        assert kwargs["tune_cache"].endswith("pcie_ipc_reducescatter_int8_tp_8.json")
+
+    # 3. Older FlashInfer without INT8 RS falls back cleanly to bf16.
+    comm, kwargs = _run_setup(codec_env="int8", fi_supports_int8=False)
+    assert comm.rs_codec == "bf16"
+    assert "codec" not in kwargs
+    assert kwargs["tune_cache"].endswith("pcie_ipc_reducescatter_tp_8.json")
+
+    # 4. Non-TP8 falls back to bf16.
+    comm, kwargs = _run_setup(codec_env="int8", world_size=4)
+    assert comm.rs_codec == "bf16"
+    assert "codec" not in kwargs
+
+    # 5. Non-BF16 dtype falls back to bf16.
+    comm, kwargs = _run_setup(codec_env="int8", dtype=torch.float16)
+    assert comm.rs_codec == "bf16"
+    assert "codec" not in kwargs
+
+    # 6. VLLM_BATCH_INVARIANT disables INT8 RS.
+    comm, kwargs = _run_setup(codec_env="int8", batch_invariant=True)
+    assert comm.rs_codec == "bf16"
+    assert "codec" not in kwargs
+
+    # 7. Invalid env choice fails fast.
+    monkeypatch.setenv("VLLM_PCIE_IPC_RS_CODEC", "fp8")
+    with pytest.raises(ValueError, match="VLLM_PCIE_IPC_RS_CODEC"):
+        _ = envs.VLLM_PCIE_IPC_RS_CODEC

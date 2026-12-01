@@ -325,6 +325,7 @@ if TYPE_CHECKING:
     VLLM_ALLREDUCE_USE_FLASHINFER: bool = True
     VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC: bool = False
     VLLM_TP_AG_RS_USE_FLASHINFER_PCIE_IPC: bool = False
+    VLLM_PCIE_IPC_RS_CODEC: str = "bf16"
     VLLM_SPARSE_INDEXER_TP_SPLIT: bool = False
     VLLM_STREAM_EMPTY_DELTAS: bool = False
     VLLM_SPARSE_MLA_SM120_DECODE_CHUNK: int = 0
@@ -2277,6 +2278,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # batches through FlashInfer's one-shot PCIe IPC kernels instead of NCCL.
     "VLLM_TP_AG_RS_USE_FLASHINFER_PCIE_IPC": lambda: bool(
         int(os.getenv("VLLM_TP_AG_RS_USE_FLASHINFER_PCIE_IPC", "0"))
+    ),
+    # Wire codec for FlashInfer PCIe IPC reduce-scatter (e.g. o_proj SP
+    # reduce-scatter). "bf16" (default) keeps native precision; "int8" enables
+    # 4+4 hierarchical block-128 symmetric INT8 wire compression on TP8 BF16
+    # shapes whose width is divisible by 128, with automatic fallback to native
+    # precision otherwise.
+    "VLLM_PCIE_IPC_RS_CODEC": env_with_choices(
+        "VLLM_PCIE_IPC_RS_CODEC",
+        "bf16",
+        ["bf16", "int8"],
+        case_sensitive=False,
     ),
     # Split the sparse indexer's decode logits and top-k by request across the
     # tensor-parallel ranks (the index K cache is replicated, so every rank can
