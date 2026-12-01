@@ -33,6 +33,7 @@ from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
 
 if TYPE_CHECKING:
+    from vllm.distributed.device_communicators.pcie_dma_ring import PcieDmaRing
     from vllm.v1.worker.gpu_worker import Worker
 
 logger = init_logger(__name__)
@@ -76,7 +77,10 @@ def _calibrate_collective_envelope(
     workspace: Any,
     pynccl_comm: Any,
     envelope_timer: TimerFn | None,
+    dma_ring: "PcieDmaRing | None" = None,
 ) -> dict[int, EnvelopeDecision]:
+    """PCIe IPC against what runs in its place: NCCL, or the PCIe DMA ring
+    for the all-gathers and reduce-scatters its calibrated curve takes."""
     max_shard_numel = max(
         (max(cands) * w for w, cands in widths_to_candidates.items() if cands),
         default=0,
@@ -118,14 +122,22 @@ def _calibrate_collective_envelope(
         inp, out = _get_pair((rows, width), (world_size * rows, width))
         return lambda: workspace.all_gather(inp, out=out)
 
-    def _make_nccl(rows: int, width: int):
+    def _make_baseline(rows: int, width: int):
         if op_kind == "all_reduce":
             inp, out = _get_pair((rows, width), (rows, width))
             return lambda: pynccl_comm.all_reduce(inp, out)
         if op_kind == "reduce_scatter":
             inp, out = _get_pair((world_size * rows, width), (rows, width))
+            if dma_ring is not None and dma_ring.should_use_sharded(
+                inp, inp.numel(), "reduce_scatter"
+            ):
+                return lambda: dma_ring.reduce_scatter(inp, out=out)
             return lambda: pynccl_comm.reduce_scatter(out, inp)
         inp, out = _get_pair((rows, width), (world_size * rows, width))
+        if dma_ring is not None and dma_ring.should_use_sharded(
+            inp, out.numel(), "all_gather"
+        ):
+            return lambda: dma_ring.all_gather(inp, out=out)
         return lambda: pynccl_comm.all_gather(out, inp)
 
     try:
@@ -140,11 +152,20 @@ def _calibrate_collective_envelope(
             tune_cache=tune_cache,
             workspace=workspace,
             make_ipc_fn=_make_ipc,
-            make_nccl_fn=_make_nccl,
+            make_nccl_fn=_make_baseline,
             timer=time_cuda_op if envelope_timer is None else envelope_timer,
+            baseline="nccl" if dma_ring is None else dma_ring.dispatch_signature(),
         )
     finally:
         bufs.clear()
+
+
+def _in_dbo_step() -> bool:
+    """Whether microbatches run: their collectives move to the DBO comm stream,
+    while a workspace serves the one stream it was set up on."""
+    from vllm.v1.worker.ubatching import dbo_enabled
+
+    return dbo_enabled()
 
 
 def _valid_output_buffer(inp: torch.Tensor, out: torch.Tensor, world_size: int) -> bool:
@@ -364,6 +385,7 @@ class FlashInferPcieIpcAllReduce:
         max_ar_bytes: int | None = None,
         pynccl_comm: Any | None = None,
         envelope_timer: TimerFn | None = None,
+        dma_ring: "PcieDmaRing | None" = None,
     ) -> None:
         """Allocate, tune, prepare, and calibrate the graph-capture shapes."""
         if self.disabled or self.workspace is not None:
@@ -463,6 +485,7 @@ class FlashInferPcieIpcAllReduce:
                 rs_widths=extra_rs_widths,
                 pynccl_comm=pynccl_comm,
                 envelope_timer=envelope_timer,
+                dma_ring=dma_ring,
             )
         logger.info_once(
             "Initialized FlashInfer PCIe IPC all-reduce for TP%d, widths=%s, "
@@ -481,6 +504,7 @@ class FlashInferPcieIpcAllReduce:
         rs_widths: Sequence[int] = (),
         pynccl_comm: Any | None = None,
         envelope_timer: TimerFn | None = None,
+        dma_ring: "PcieDmaRing | None" = None,
     ) -> None:
         """Workspaces for sequence-parallel and shared-DCP AG/RS hand-offs.
 
@@ -537,6 +561,7 @@ class FlashInferPcieIpcAllReduce:
                         workspace=ag_ws,
                         pynccl_comm=pynccl_comm,
                         envelope_timer=envelope_timer,
+                        dma_ring=dma_ring,
                     )
                     dec = envelopes.get(self.hidden_dim)
                     if dec is not None:
@@ -652,6 +677,7 @@ class FlashInferPcieIpcAllReduce:
                         workspace=rs_ws,
                         pynccl_comm=pynccl_comm,
                         envelope_timer=envelope_timer,
+                        dma_ring=dma_ring,
                     )
                     self.rs_max_rows = {
                         w: dec.max_winning_rows for w, dec in self.rs_envelope.items()
@@ -685,6 +711,7 @@ class FlashInferPcieIpcAllReduce:
         workspace = self.ag_workspace
         if (
             workspace is None
+            or _in_dbo_step()
             or not self._accepts(inp)
             or inp.shape[0] <= 0
             or inp.data_ptr() % 16 != 0
@@ -714,6 +741,7 @@ class FlashInferPcieIpcAllReduce:
         if (
             self.disabled
             or workspace is None
+            or _in_dbo_step()
             or not inp.is_cuda
             or not inp.is_contiguous()
             or inp.dim() != 2
@@ -747,6 +775,7 @@ class FlashInferPcieIpcAllReduce:
         if (
             self.disabled
             or workspace is None
+            or _in_dbo_step()
             or not inp.is_cuda
             or not inp.is_contiguous()
             or inp.dim() != 2
@@ -833,6 +862,7 @@ class FlashInferPcieIpcAllGather:
         max_shard_bytes: int | None = None,
         pynccl_comm: Any | None = None,
         envelope_timer: TimerFn | None = None,
+        dma_ring: "PcieDmaRing | None" = None,
     ) -> None:
         """Allocate the workspace, tune `_tune_batches`, and calibrate vs PyNccl."""
         if self.disabled or self.workspace is not None:
@@ -893,6 +923,7 @@ class FlashInferPcieIpcAllGather:
                 workspace=workspace,
                 pynccl_comm=pynccl_comm,
                 envelope_timer=envelope_timer,
+                dma_ring=dma_ring,
             )
             self.max_rows = {
                 w: dec.max_winning_rows for w, dec in self.ag_envelope.items()
@@ -923,7 +954,7 @@ class FlashInferPcieIpcAllGather:
 
     def should_use(self, inp: torch.Tensor, out: torch.Tensor | None = None) -> bool:
         """Whether `inp`, a `[rows, width]` shard, falls in the winning envelope."""
-        if self.disabled or self.workspace is None or inp.dim() != 2:
+        if self.disabled or self.workspace is None or inp.dim() != 2 or _in_dbo_step():
             return False
         width = self._workspace_width(inp)
         if (
@@ -1114,14 +1145,6 @@ def warmup_flashinfer_pcie_ipc(worker: "Worker") -> None:
     comms = [c for c in (ar_comm, ag_comm) if c is not None and not c.disabled]
     if not comms:
         return
-    if worker.vllm_config.parallel_config.use_ubatching:
-        logger.warning_once(
-            "FlashInfer PCIe IPC collectives do not yet support DBO or "
-            "multi-ubatch execution; falling back to other backends."
-        )
-        for comm in comms:
-            comm.disabled = True
-        return
 
     capture_sizes = worker.vllm_config.compilation_config.cudagraph_capture_sizes
     if not capture_sizes:
@@ -1142,6 +1165,10 @@ def warmup_flashinfer_pcie_ipc(worker: "Worker") -> None:
         models.append(draft)
     dcp_shares_tp = _dcp_shares_tp_pcie_ipc(tp_group)
     pynccl_comm = communicator.pynccl_comm
+    # The all-gathers and reduce-scatters time against the ring where it runs.
+    dma_ring = communicator.pcie_dma_ring
+    if dma_ring is not None and (dma_ring.disabled or dma_ring.sharded_min_bytes <= 0):
+        dma_ring = None
     if ar_comm is not None:
         rs_widths = dcp_reduce_scatter_widths(models, dtype) if dcp_shares_tp else set()
         ar_comm.setup(
@@ -1152,6 +1179,7 @@ def warmup_flashinfer_pcie_ipc(worker: "Worker") -> None:
             widths=all_reduce_widths(models),
             rs_widths=rs_widths,
             pynccl_comm=pynccl_comm,
+            dma_ring=dma_ring,
         )
     if ag_comm is not None:
         from vllm.config import CUDAGraphMode
@@ -1174,4 +1202,5 @@ def warmup_flashinfer_pcie_ipc(worker: "Worker") -> None:
                 include_dcp=dcp_shares_tp
             ),
             pynccl_comm=pynccl_comm,
+            dma_ring=dma_ring,
         )

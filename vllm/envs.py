@@ -2274,7 +2274,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Whether to use FlashInfer's single-node PCIe CUDA-IPC all-reduce, and its
     # all-gather for the logits and gathering column-parallel linears.
-    # This backend has a strict single-stream contract and is opt-in while its
+    # This backend has a strict single-stream contract, so dual-batch-overlap
+    # steps leave their collectives to other backends; opt-in while its
     # integration is being qualified.
     "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": lambda: bool(
         int(os.getenv("VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC", "0"))
@@ -2314,7 +2315,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Dim-0 BF16 reduce-scatters and all-gathers of the tensor-parallel group
     # (sequence-parallel hand-offs and, with one DP rank, sequence-parallel MoE)
     # whose gathered size is at least this many MiB run on the FlashInfer B12X
-    # PCIe DMA ring, which moves them with copy engines; 0 disables it.
+    # PCIe DMA ring, which moves them with copy engines, at the sizes where
+    # startup calibration measured it faster than NCCL; 0 disables it.
     "VLLM_AG_RS_PCIE_DMA_MIN_MB": lambda: int(
         os.getenv("VLLM_AG_RS_PCIE_DMA_MIN_MB", "0")
     ),

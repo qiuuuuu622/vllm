@@ -36,7 +36,7 @@ def gathers_on_ring(x: torch.Tensor, top_k: int) -> bool:
         return False
     world = get_tp_group().world_size
     return ring.should_use_sharded(
-        x, x.shape[0] * world * row_bytes(x.shape[1], top_k) // 2
+        x, x.shape[0] * world * row_bytes(x.shape[1], top_k) // 2, "all_gather"
     )
 
 

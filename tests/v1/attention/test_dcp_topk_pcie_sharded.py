@@ -24,9 +24,9 @@ import vllm.model_executor.kernels.attention.dsa.dcp_topk_pcie_calibration as ca
 import vllm.model_executor.kernels.attention.dsa.dcp_topk_pcie_kernels as kernels_mod
 import vllm.model_executor.kernels.attention.dsa.dcp_topk_pcie_sharded as sharded_mod
 import vllm.model_executor.layers.sparse_attn_indexer as sai
+from vllm.distributed.device_communicators.pcie_ipc_envelope import StrategyCurve
 from vllm.utils.import_utils import has_cutedsl
 from vllm.utils.math_utils import cdiv
-from vllm.v1.attention.ops.dcp_combine_policy import StrategyCurve
 
 
 def _reconstruct_global_id(

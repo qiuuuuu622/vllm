@@ -829,3 +829,171 @@ def test_pcie_ipc_rs_codec_int8_wiring_and_fallbacks(monkeypatch, tmp_path):
     # 7. Invalid KernelConfig choice fails fast.
     with pytest.raises(ValidationError):
         KernelConfig(pcie_ipc_rs_codec="fp8")  # type: ignore[arg-type]
+
+
+def test_pcie_ipc_leaves_dbo_steps_to_other_backends(monkeypatch):
+    """A workspace serves the one stream it was set up on, while microbatches
+    hand their collectives to the DBO comm stream."""
+    from vllm.v1.worker import ubatching
+
+    ar = _uninitialized_comm()
+    ar.hidden_dim = 4096
+    ar.widths = frozenset({4096})
+    ar.dtype = torch.bfloat16
+    ar.workspace = Mock()
+    ar.workspace.supports.return_value = True
+    ag = _uninitialized_ag_comm()
+    ag.workspace = Mock()
+    ag.dtype = torch.bfloat16
+    ag.widths = frozenset({4096})
+    ag.max_rows = {4096: 16}
+    inp = SimpleNamespace(
+        is_cuda=True,
+        is_contiguous=lambda: True,
+        dim=lambda: 2,
+        shape=(16, 4096),
+        dtype=torch.bfloat16,
+        data_ptr=lambda: 256,
+    )
+    assert ar.should_use(inp) and ag.should_use(inp)
+    monkeypatch.setattr(ubatching, "_THREAD_ID_TO_CONTEXT", {0: 0})
+    assert not ar.should_use(inp) and not ag.should_use(inp)
+
+
+def test_envelope_times_against_the_ring_where_it_runs(monkeypatch, tmp_path):
+    """Where the DMA ring takes a gather, PCIe IPC must beat the ring, not
+    NCCL; the baseline keys the cache."""
+    monkeypatch.setattr(torch.accelerator, "synchronize", Mock())
+    latency_us: dict[str, float] = {}
+    workspace = Mock()
+    workspace.supports.return_value = True
+    workspace.all_gather.side_effect = lambda inp, out=None, config=None: (
+        latency_us.__setitem__("last", 20.0 if inp.shape[0] <= 48 else 90.0)
+    )
+    monkeypatch.setattr(
+        pcie_ipc,
+        "flashinfer_comm",
+        SimpleNamespace(PcieIpcAllGatherWorkspace=Mock(return_value=workspace)),
+    )
+    pynccl = Mock(disabled=False)
+    pynccl.all_gather.side_effect = lambda out, inp: latency_us.__setitem__(
+        "last", 80.0
+    )
+    ring = Mock(disabled=False)
+    ring.should_use_sharded.side_effect = lambda inp, full, op: inp.shape[0] >= 16
+    ring.all_gather.side_effect = lambda inp, out=None: latency_us.__setitem__(
+        "last", 15.0
+    )
+    ring.dispatch_signature.return_value = "dma_ring:test"
+
+    def timer(fn, _device):
+        fn()
+        return latency_us["last"]
+
+    def calibrate(dma_ring):
+        ag = _uninitialized_ag_comm()
+        ag.device = torch.device("cpu")
+        ag.setup(
+            widths={4608},
+            dtype=torch.bfloat16,
+            capture_sizes=[1, 8, 16, 32, 48, 56, 64, 80, 128],
+            tune_cache=tmp_path / "pcie_ipc_tp_allgather.json",
+            pynccl_comm=pynccl,
+            envelope_timer=timer,
+            dma_ring=dma_ring,
+        )
+        return ag.max_rows[4608]
+
+    # Against NCCL alone IPC wins up to 48 rows; the ring beats it from 16 on
+    # (13 is the largest probe below).
+    assert calibrate(None) == 48
+    assert calibrate(ring) == 13
+
+
+def test_rs_int8_envelope_calibrates_against_dma_ring_i8(monkeypatch, tmp_path):
+    """PCIe IPC INT8 reduce-scatter calibrates against DMA i8_ring where the
+    ring runs, keeping small tensors on PCIe IPC and handing larger ones to the
+    ring with an isolated int8 envelope cache."""
+    monkeypatch.setattr(torch.accelerator, "synchronize", Mock())
+    monkeypatch.setattr(pcie_ipc, "_pcie_ipc_ag_rs_available", True)
+    latency_us: dict[str, float] = {}
+
+    ar_ws = Mock(ordered_4plus4=True, supports=Mock(return_value=True))
+    ar_ws.all_reduce.side_effect = lambda inp, out=None: latency_us.__setitem__(
+        "last", 10.0
+    )
+    ag_ws = Mock(ordered_4plus4=True, supports=Mock(return_value=True))
+    ag_ws.all_gather.side_effect = lambda inp, out=None: latency_us.__setitem__(
+        "last", 10.0
+    )
+    rs_ws = Mock(
+        ordered_4plus4=True, int8_enabled=True, supports=Mock(return_value=True)
+    )
+    # PCIe IPC int8 wins <= 64 local rows (<= 6 MiB full on TP8 x 6144 BF16),
+    # loses to DMA i8_ring at >= 96 local rows (>= 9 MiB).
+    rs_ws.reduce_scatter.side_effect = lambda inp, out=None: latency_us.__setitem__(
+        "last", 25.0 if (inp.shape[0] // 8) <= 64 else 55.0
+    )
+    rs_cls: Any = Mock(return_value=rs_ws)
+    rs_cls.SUPPORTED_CODECS = ("native", "bf16", "int8")
+    monkeypatch.setattr(
+        pcie_ipc,
+        "flashinfer_comm",
+        SimpleNamespace(
+            PcieIpcAllReduceWorkspace=Mock(return_value=ar_ws),
+            PcieIpcAllGatherWorkspace=Mock(return_value=ag_ws),
+            PcieIpcReduceScatterWorkspace=rs_cls,
+        ),
+    )
+
+    pynccl = Mock(disabled=False)
+    pynccl.all_reduce.side_effect = lambda inp, out: latency_us.__setitem__(
+        "last", 100.0
+    )
+    pynccl.all_gather.side_effect = lambda out, inp: latency_us.__setitem__(
+        "last", 100.0
+    )
+    pynccl.reduce_scatter.side_effect = lambda out, inp: latency_us.__setitem__(
+        "last", 100.0
+    )
+
+    ring = Mock(disabled=False, sharded_min_bytes=1 << 20)
+    ring.should_use_sharded.side_effect = lambda inp, full, op: (
+        op == "reduce_scatter" and full * 2 >= (1 << 20)
+    )
+    ring.reduce_scatter.side_effect = lambda inp, out=None: latency_us.__setitem__(
+        "last", 40.0
+    )
+    ring.dispatch_signature.return_value = "dma_ring:1048576:i8_ring:{}"
+
+    def timer(fn, _device):
+        fn()
+        return latency_us["last"]
+
+    def calibrate(dma_ring):
+        comm = _uninitialized_comm()
+        comm.device = torch.device("cpu")
+        comm.world_size = 8
+        comm.ag_rs_requested = True
+        comm._requested_rs_codec = "int8"
+        comm.setup(
+            hidden_dim=6144,
+            dtype=torch.bfloat16,
+            capture_sizes=[64, 128, 256, 512, 768, 1024],
+            tune_cache=tmp_path / "pcie_ipc_allreduce_tp_8.json",
+            pynccl_comm=pynccl,
+            envelope_timer=timer,
+            dma_ring=dma_ring,
+        )
+        return comm
+
+    # Against NCCL alone (100us), PCIe IPC int8 (25/55us) wins every bucket up
+    # to 128 local rows; against DMA i8_ring (40us), IPC wins <= 64 local rows
+    # and yields >= 96 local rows to the ring.
+    vs_nccl = calibrate(None)
+    vs_ring = calibrate(ring)
+    assert vs_nccl.rs_codec == "int8"
+    assert vs_nccl.rs_max_rows[6144] == 128
+    assert vs_ring.rs_codec == "int8"
+    assert vs_ring.rs_max_rows[6144] == 64
+    assert (tmp_path / "pcie_ipc_reducescatter_int8_tp_8_envelope.json").is_file()

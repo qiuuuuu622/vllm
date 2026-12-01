@@ -13,6 +13,7 @@ import torch
 
 import vllm.envs as envs
 from vllm.distributed.device_communicators.pcie_ipc_envelope import (
+    StrategyCurve,
     TimerFn,
     broadcast_from_group_rank0,
     build_env_signature,
@@ -32,7 +33,6 @@ from vllm.v1.attention.ops.dcp_combine_policy import (
     A2AVUpProjStrategy,
     AgRsVUpProjStrategy,
     DCPCombinePolicy,
-    StrategyCurve,
 )
 
 if TYPE_CHECKING:

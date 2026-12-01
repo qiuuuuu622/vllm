@@ -15,7 +15,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Generic, TypeVar
 
 import torch
 import torch.distributed as dist
@@ -32,6 +32,57 @@ _MAX_COARSE_PROBES = 12
 _MAX_REFINE_STEPS = 3
 
 TimerFn = Callable[[Callable[[], Any], torch.device], float]
+
+_T = TypeVar("_T")
+
+
+@dataclass(frozen=True, slots=True)
+class StrategyCurve(Generic[_T]):
+    """The choice measured at the probe point nearest a size (zero runtime
+    overhead): a piecewise-constant curve over token counts or bytes."""
+
+    points: tuple[int, ...]
+    choices: tuple[_T, ...]
+
+    @classmethod
+    def from_items(cls, items: Iterable[tuple[int, _T]]) -> StrategyCurve[_T]:
+        ordered = sorted({int(k): v for k, v in items if int(k) > 0}.items())
+        return cls(tuple(k for k, _ in ordered), tuple(v for _, v in ordered))
+
+    @classmethod
+    def from_list(
+        cls, raw: Any, validator: Callable[[Any], bool]
+    ) -> StrategyCurve[Any] | None:
+        """Parse `to_list` output, or None when malformed or empty."""
+        if not isinstance(raw, list) or not raw:
+            return None
+        items: list[tuple[int, Any]] = []
+        for entry in raw:
+            if (
+                not isinstance(entry, (list, tuple))
+                or len(entry) != 2
+                or not isinstance(entry[0], int)
+                or isinstance(entry[0], bool)
+                or not validator(entry[1])
+            ):
+                return None
+            items.append((entry[0], entry[1]))
+        return cls.from_items(items)
+
+    def lookup(self, size: int) -> _T:
+        idx = bisect_left(self.points, size)
+        if idx == 0:
+            return self.choices[0]
+        if idx >= len(self.points):
+            return self.choices[-1]
+        return (
+            self.choices[idx - 1]
+            if (size - self.points[idx - 1]) <= (self.points[idx] - size)
+            else self.choices[idx]
+        )
+
+    def to_list(self) -> list[list[Any]]:
+        return [[p, c] for p, c in zip(self.points, self.choices)]
 
 
 @dataclass(frozen=True, slots=True)
@@ -328,12 +379,15 @@ def calibrate_pcie_ipc_envelope(
     make_ipc_fn: Callable[[int, int], Callable[[], Any]],
     make_nccl_fn: Callable[[int, int], Callable[[], Any]],
     timer: TimerFn = time_cuda_op,
+    baseline: str = "nccl",
 ) -> dict[int, EnvelopeDecision]:
-    """Benchmark FlashInfer PCIe IPC vs PyNccl per width with disk caching.
+    """Benchmark FlashInfer PCIe IPC vs `make_nccl_fn` per width with disk caching.
 
-    Rank 0 checks the companion JSON next to `tune_cache` and broadcasts cached
-    decisions before any GPU work so every rank either hits cache together or
-    runs the exact same collective timing sequence in lockstep.
+    `baseline` names what `make_nccl_fn` dispatches to (PyNccl, or the PCIe DMA
+    ring where its curve takes over) and keys the cache. Rank 0 checks the
+    companion JSON next to `tune_cache` and broadcasts cached decisions before
+    any GPU work so every rank either hits cache together or runs the exact
+    same collective timing sequence in lockstep.
     """
     cache_file = envelope_cache_path(tune_cache)
     env_sig = build_env_signature(device, world_size, tune_group, workspace)
@@ -349,6 +403,7 @@ def calibrate_pcie_ipc_envelope(
             "dtype": str(dtype),
             "width": int(width),
             "capture_buckets": eligible,
+            "baseline": baseline,
         }
         entry_id = make_cache_entry_id(f"{op_kind}_w{width}", key_fields)
         width_keys[width] = (entry_id, key_fields, eligible)
@@ -442,3 +497,66 @@ def calibrate_pcie_ipc_envelope(
         tuple((w, decisions[w].max_winning_rows) for w in sorted(decisions)),
     )
     return decisions
+
+
+def calibrate_strategy_curve(
+    *,
+    op_kind: str,
+    points: Sequence[int],
+    candidates: Mapping[str, Callable[[int], Callable[[], Any]]],
+    key_fields: Mapping[str, Any],
+    rank: int,
+    world_size: int,
+    device: torch.device,
+    tune_group: Any,
+    cache_file: Path,
+    timer: TimerFn = time_cuda_op,
+) -> StrategyCurve[str] | None:
+    """The fastest of `candidates` at each of `points`, cached in `cache_file`.
+
+    `candidates` maps a name to the factory of its zero-argument collective at
+    a point. Rank 0 reads the cache and broadcasts it, so every rank either
+    hits it or times the same collectives in the same order; rank 0's winners
+    are broadcast, so every rank dispatches alike.
+    """
+    ordered = sorted({int(p) for p in points if int(p) > 0})
+    names = sorted(candidates)
+    if not ordered or not names:
+        return None
+    key = {
+        "schema_version": ENVELOPE_CACHE_SCHEMA_VERSION,
+        "op_kind": op_kind,
+        **key_fields,
+        "candidates": names,
+        "points": ordered,
+    }
+    entry_id = make_cache_entry_id(op_kind, key)
+    disk: dict[str, Any] = load_json_cache(cache_file) if rank == 0 else {}
+    entry = disk.get(entry_id)
+    cached = entry.get("curve") if isinstance(entry, dict) else None
+    cached = broadcast_from_group_rank0(cached, tune_group, rank, world_size=world_size)
+    curve = StrategyCurve.from_list(cached, names.__contains__)
+    if curve is not None:
+        logger.info(
+            "Loaded cached %s curve from %s: %s.", op_kind, cache_file, curve.to_list()
+        )
+        return curve
+
+    winners = []
+    for point in ordered:
+        times = {name: timer(candidates[name](point), device) for name in names}
+        winners.append([point, min(names, key=times.__getitem__)])
+    winners = broadcast_from_group_rank0(
+        winners, tune_group, rank, world_size=world_size
+    )
+    curve = StrategyCurve.from_items((p, name) for p, name in winners)
+    if rank == 0:
+        disk[entry_id] = {"key": key, "curve": curve.to_list()}
+        try:
+            save_json_cache(cache_file, disk)
+        except OSError as exc:
+            logger.warning("Failed to save %s curve %s: %s", op_kind, cache_file, exc)
+    logger.info(
+        "Calibrated %s curve (cache=%s): %s.", op_kind, cache_file, curve.to_list()
+    )
+    return curve

@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from vllm.distributed.device_communicators.pcie_ipc_envelope import (
+    StrategyCurve,
     TimerFn,
     broadcast_from_group_rank0,
     build_env_signature,
@@ -29,7 +30,6 @@ from vllm.model_executor.kernels.attention.dsa.dcp_topk_pcie_sharded import (
     dcp_topk_pcie_sharded_enabled,
     iter_pcie_sharded_dcp_topk_workspaces,
 )
-from vllm.v1.attention.ops.dcp_combine_policy import StrategyCurve, _parse_curve
 from vllm.v1.attention.ops.dcp_comm_calibration import (
     _dcp_policy_cache_dir,
     _fi_pcie_ipc_caps,
@@ -54,7 +54,7 @@ class DCPTopkMergeSpec:
 
 
 def _parse_bool_curve(raw: Any) -> StrategyCurve[bool] | None:
-    return _parse_curve(raw, lambda v: isinstance(v, bool))
+    return StrategyCurve.from_list(raw, lambda v: isinstance(v, bool))
 
 
 def _format_timings(timings_us: dict[int, dict[str, Any]]) -> str:

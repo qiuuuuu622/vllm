@@ -21,6 +21,7 @@ from vllm.distributed.device_communicators import (
     pcie_dma_ring,
 )
 from vllm.distributed.device_communicators.pcie_dma_ring import PcieDmaRing
+from vllm.distributed.device_communicators.pcie_ipc_envelope import StrategyCurve
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import current_stream
 
@@ -99,7 +100,7 @@ def _sharded_worker(rank: int, rendezvous: str) -> None:
             2048, 1024, generator=generator, dtype=torch.bfloat16, device=device
         )
         assert not comm.should_use(full)
-        assert comm.should_use_sharded(full, full.numel())
+        assert comm.should_use_sharded(full, full.numel(), "reduce_scatter")
         expected = torch.empty_like(full[:1024])
         dist.reduce_scatter_tensor(expected, full)
         torch.testing.assert_close(comm.reduce_scatter(full), expected, rtol=0, atol=0)
@@ -113,7 +114,7 @@ def _sharded_worker(rank: int, rendezvous: str) -> None:
         )
         words = rows.reshape(-1).view(torch.bfloat16)
         out = torch.empty(2 * rows.numel(), dtype=torch.uint8, device=device)
-        assert comm.should_use_sharded(words, 2 * words.numel())
+        assert comm.should_use_sharded(words, 2 * words.numel(), "all_gather")
         comm.all_gather(words, out=out.view(torch.bfloat16))
         expected_rows = torch.empty_like(out)
         dist.all_gather_into_tensor(expected_rows, rows.reshape(-1))
@@ -234,6 +235,8 @@ def _fake_dma_ring(
     ring.alignment = world_size * 128
     ring.runtime = None
     ring._small_replay_numels = frozenset()
+    ring.curves = {}
+    ring.rs_codec = ""
     calls: list[tuple[torch.Tensor, torch.Tensor]] = []
 
     def _all_gather(inp: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
@@ -333,6 +336,160 @@ def test_all_gatherv_mixed_non_bf16_routes_large_to_dma_and_small_to_pynccl():
     comm.pynccl_comm.all_gather.assert_not_called()
     for out, inp in zip(only_dma, [a1q, scale]):
         _assert_gathered_bytes(out, inp, ws)
+
+
+def test_ring_calibration_keeps_the_faster_backend_per_size(tmp_path):
+    """The ring's per-step cost loses to NCCL on small hand-offs and its
+    bandwidth wins on large ones; a later start reads the crossover back."""
+    ring, _ = _fake_dma_ring(8, sharded_min_bytes=1 << 20)
+    latency_us: dict[str, float] = {}
+
+    def ring_op(cost_us):
+        def run(inp, out=None):
+            latency_us["last"] = cost_us + max(inp.numel(), out.numel()) * 2 / 40_000
+
+        return run
+
+    def nccl_op(out, inp):
+        latency_us["last"] = 10 + max(inp.numel(), out.numel()) * 2 / 20_000
+
+    ring.all_gather = ring_op(60)  # type: ignore[method-assign]
+    ring.reduce_scatter = ring_op(70)  # type: ignore[method-assign]
+    pynccl = Mock(disabled=False)
+    pynccl.all_gather.side_effect = nccl_op
+    pynccl.reduce_scatter.side_effect = nccl_op
+    timed = []
+
+    def timer(fn, _device):
+        fn()
+        timed.append(latency_us["last"])
+        return latency_us["last"]
+
+    cache = tmp_path / "pcie_dma_ring.json"
+    ring.calibrate(pynccl, None, 0, cache, row_numel=5120, max_rows=4096, timer=timer)
+    # 60 + b / 40000 = 10 + b / 20000 at 2.0 MB; 70 + ... at 2.4 MB.
+    for op, crossover in (("all_gather", 2_000_000), ("reduce_scatter", 2_400_000)):
+        curve = ring.curves[op]
+        assert curve.points[0] >= 1 << 20 and curve.points[-1] <= 32 << 20
+        for point, choice in zip(curve.points, curve.choices):
+            assert choice == ("dma_ring" if point > crossover else "nccl")
+        small, large = curve.points[0] // 2, curve.points[-1] // 2
+        inp = torch.zeros(8, dtype=torch.bfloat16)
+        assert not ring.should_use_sharded(inp, small, op)
+        assert ring.should_use_sharded(inp, large, op)
+
+    num_timed = len(timed)
+    again, _ = _fake_dma_ring(8, sharded_min_bytes=1 << 20)
+    again.calibrate(pynccl, None, 0, cache, row_numel=5120, max_rows=4096, timer=timer)
+    assert len(timed) == num_timed and again.curves == ring.curves
+    assert again.dispatch_signature() == ring.dispatch_signature()
+
+
+def test_communicator_follows_the_ring_curve():
+    ws = 4
+    ring, dma_calls = _fake_dma_ring(ws, sharded_min_bytes=8192)
+    ring.curves = {
+        "all_gather": StrategyCurve.from_items([(16384, "nccl"), (65536, "dma_ring")])
+    }
+    comm = _fake_cuda_comm(ws, pcie_dma_ring=ring, _owns_pcie_dma_ring=True)
+    comm.all_gather(torch.zeros(32, 64, dtype=torch.bfloat16), dim=0)  # 16 KiB
+    assert not dma_calls and comm.pynccl_comm.all_gather.call_count == 1
+    comm.all_gather(torch.zeros(128, 64, dtype=torch.bfloat16), dim=0)  # 64 KiB
+    assert len(dma_calls) == 1 and comm.pynccl_comm.all_gather.call_count == 1
+
+
+def test_communicator_dispatches_pcie_ipc_before_dma_ring_and_falls_through(
+    monkeypatch,
+):
+    """PCIe IPC calibrates against the DMA ring, so dim-0 AG/RS must try IPC
+    first, fall through to the ring where IPC declines (large sizes or DBO
+    steps), and fall back to PyNccl below the ring's curve."""
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
+
+    ws = 4
+    ring, dma_ag_calls = _fake_dma_ring(ws, sharded_min_bytes=16384)
+    dma_rs_calls: list[torch.Tensor] = []
+
+    def _ring_rs(inp: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
+        dma_rs_calls.append(inp)
+        return (
+            torch.zeros((inp.shape[0] // ws, *inp.shape[1:]), dtype=inp.dtype)
+            if out is None
+            else out
+        )
+
+    ring.reduce_scatter = _ring_rs  # type: ignore[method-assign]
+    ring.curves = {
+        op: StrategyCurve.from_items([(16384, "dma_ring"), (65536, "dma_ring")])
+        for op in ("all_gather", "reduce_scatter")
+    }
+
+    ipc_enabled = True
+    ipc_ar = Mock()
+    # IPC wins <= 64 local rows (32 KiB gathered), yields > 64 to the ring.
+    ipc_ar.should_use_all_gather.side_effect = lambda inp, out=None: (
+        ipc_enabled and inp.shape[0] <= 64
+    )
+    ipc_ar.all_gather.side_effect = lambda inp, out=None: (
+        torch.zeros((inp.shape[0] * ws, inp.shape[1]), dtype=inp.dtype)
+        if out is None
+        else out
+    )
+    ipc_ar.should_use_reduce_scatter.side_effect = lambda inp: (
+        ipc_enabled and (inp.shape[0] // ws) <= 64
+    )
+    ipc_ar.reduce_scatter.side_effect = lambda inp: torch.zeros(
+        (inp.shape[0] // ws, inp.shape[1]), dtype=inp.dtype
+    )
+
+    comm = _fake_cuda_comm(
+        ws,
+        pcie_dma_ring=ring,
+        _owns_pcie_dma_ring=True,
+        fi_pcie_ipc_ar_comm=ipc_ar,
+    )
+
+    # 1. Small tensor (32 KiB full): inside BOTH IPC envelope and ring curve -> IPC.
+    small_ag = torch.zeros(64, 64, dtype=torch.bfloat16)
+    small_ag_out = torch.empty(64 * ws, 64, dtype=torch.bfloat16)
+    small_rs = torch.zeros(64 * ws, 64, dtype=torch.bfloat16)
+    comm.all_gather(small_ag, dim=0)
+    comm.all_gather_into(small_ag_out, small_ag)
+    comm.reduce_scatter(small_rs, dim=0)
+    assert ipc_ar.all_gather.call_count == 2
+    assert ipc_ar.reduce_scatter.call_count == 1
+    assert not dma_ag_calls and not dma_rs_calls
+    comm.pynccl_comm.all_gather.assert_not_called()
+    comm.pynccl_comm.reduce_scatter.assert_not_called()
+
+    # 2. Large tensor (64 KiB full): outside IPC envelope -> DMA ring.
+    large_ag = torch.zeros(128, 64, dtype=torch.bfloat16)
+    large_ag_out = torch.empty(128 * ws, 64, dtype=torch.bfloat16)
+    large_rs = torch.zeros(128 * ws, 64, dtype=torch.bfloat16)
+    comm.all_gather(large_ag, dim=0)
+    comm.all_gather_into(large_ag_out, large_ag)
+    comm.reduce_scatter(large_rs, dim=0)
+    assert ipc_ar.all_gather.call_count == 2
+    assert ipc_ar.reduce_scatter.call_count == 1
+    assert len(dma_ag_calls) == 2 and len(dma_rs_calls) == 1
+    comm.pynccl_comm.all_gather.assert_not_called()
+    comm.pynccl_comm.reduce_scatter.assert_not_called()
+
+    # 3. Small tensor when IPC declines (e.g. DBO step) -> DMA ring takes over.
+    ipc_enabled = False
+    comm.all_gather(small_ag, dim=0)
+    comm.all_gather_into(small_ag_out, small_ag)
+    comm.reduce_scatter(small_rs, dim=0)
+    assert len(dma_ag_calls) == 4 and len(dma_rs_calls) == 2
+
+    # 4. Tiny tensor below ring floor (8 KiB) with IPC off -> PyNccl.
+    tiny_ag = torch.zeros(16, 64, dtype=torch.bfloat16)
+    tiny_rs = torch.zeros(16 * ws, 64, dtype=torch.bfloat16)
+    comm.all_gather(tiny_ag, dim=0)
+    comm.reduce_scatter(tiny_rs, dim=0)
+    assert comm.pynccl_comm.all_gather.call_count == 1
+    assert comm.pynccl_comm.reduce_scatter.call_count == 1
 
 
 @pytest.mark.parametrize("dtype", [torch.uint8, torch.int32, torch.float8_e4m3fn])
