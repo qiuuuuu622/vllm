@@ -47,15 +47,22 @@ def test_varying_views_and_sizes_compile_every_class():
 def test_steady_launches_compile_nothing():
     buffer = torch.zeros(64, dtype=torch.int64)
     assert not _jobs(
-        ((buffer[2:], buffer, 5, 3), {"BLOCK": 32}),
-        ((buffer[4:], buffer, 5, 4), {"BLOCK": 64}),
+        ((buffer, buffer, 5, 3), {"BLOCK": 32}),
+        ((buffer, buffer, 5, 4), {"BLOCK": 64}),
     )
 
 
+def test_aligned_views_still_vary():
+    """A view at an aligned offset moves with the batch all the same."""
+    buffer = torch.zeros(64, dtype=torch.int64)
+    jobs = _jobs(((buffer[2:], buffer, 5, 3), {"BLOCK": 32}))
+    assert {job["view_ptr"].aligned for job in jobs} == {True, False}
+
+
 def test_combinations_stay_bounded():
-    varying = {f"ptr{i}": (True, False) for i in range(8)}
+    varying = {f"ptr{i}": (True, False) for i in range(9)}
     combinations = list(_combinations(varying))
-    assert 2**8 > _MAX_COMBINATIONS >= len(combinations)
+    assert 2**9 > _MAX_COMBINATIONS >= len(combinations)
     assert all(not value for value in combinations[-1].values())
     assert {name for c in combinations[1:-1] for name, v in c.items() if not v} == set(
         varying

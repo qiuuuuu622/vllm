@@ -11,8 +11,8 @@ live batch that moves such a view onto another alignment.
 
 `TritonLaunchRecorder` records the launches of the warmup steps. `compile()`
 then compiles, without launching, every combination of those classes over the
-arguments that varied during the warmup: pointers seen misaligned at least once
-and integers seen with more than one value.
+arguments that vary: pointers seen misaligned or as views at an offset into
+their storage, and integers seen with more than one value.
 """
 
 import itertools
@@ -35,7 +35,7 @@ logger = init_logger(__name__)
 
 # Combinations compiled per recorded launch. Beyond it, the varying arguments
 # move from their first class one at a time, then all together.
-_MAX_COMBINATIONS = 64
+_MAX_COMBINATIONS = 256
 _I32_REPS = (1, 16, 2)
 _I64_REPS = (1 << 31, (1 << 31) + 1)
 _FLOAT = object()
@@ -47,6 +47,8 @@ Launch = tuple[tuple[str, Any], ...]
 class _Pointer:
     dtype: torch.dtype
     aligned: bool
+    # A view at an offset into its storage, e.g. a microbatch's or shard's rows.
+    view: bool = False
     ptr_range: int = 0
 
 
@@ -61,7 +63,12 @@ def _is_int(value: Any) -> bool:
 def _metadata(value: Any) -> Any:
     if isinstance(value, torch.Tensor):
         ptr_range = triton_ptr_range(value) if current_platform.is_rocm() else 0
-        return _Pointer(value.dtype, value.data_ptr() % 16 == 0, ptr_range)
+        return _Pointer(
+            value.dtype,
+            value.data_ptr() % 16 == 0,
+            value.storage_offset() != 0,
+            ptr_range,
+        )
     if isinstance(value, (tuple, list)):
         return tuple(_metadata(item) for item in value)
     return value
@@ -79,8 +86,9 @@ def _warmup_value(value: Any) -> Any:
 
 def _varying_args(fn: Any, launches: set[Launch]) -> dict[str, tuple[Any, ...]]:
     """The specialized arguments the batch composition moves, with the values
-    to compile them at: both alignments of a pointer seen misaligned, every
-    class of an integer seen with more than one value (in its observed widths).
+    to compile them at: both alignments of a pointer seen misaligned or as a
+    view at an offset, every class of an integer seen with more than one value
+    (in its observed widths).
     """
     params = {param.name: param for param in fn.params}
     alignments: dict[str, set[bool]] = {}
@@ -92,7 +100,8 @@ def _varying_args(fn: Any, launches: set[Launch]) -> dict[str, tuple[Any, ...]]:
                 continue
             if isinstance(value, _Pointer):
                 if not param.do_not_specialize_on_alignment:
-                    alignments.setdefault(name, set()).add(value.aligned)
+                    seen = alignments.setdefault(name, set())
+                    seen.add(value.aligned and not value.view)
             elif _is_int(value):
                 ints.setdefault(name, set()).add(value)
     varying: dict[str, tuple[Any, ...]] = {
@@ -151,7 +160,9 @@ def _apply(launch: Launch, combination: dict[str, Any]) -> dict[str, Any]:
     for name, value in launch:
         if name in combination:
             if isinstance(value, _Pointer):
-                value = _Pointer(value.dtype, combination[name], value.ptr_range)
+                value = _Pointer(
+                    value.dtype, combination[name], value.view, value.ptr_range
+                )
             elif _is_int(value):
                 value = combination[name]
         kwargs[name] = _warmup_value(value)
