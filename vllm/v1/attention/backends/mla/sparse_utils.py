@@ -63,6 +63,15 @@ def align_blocks_to_rows(spec: AttentionSpec, rows: int = 1) -> AttentionSpec:
     return replace(spec, block_stride_alignment=rows * spec.state_content_size_bytes)
 
 
+def block_stride_rows(cache: torch.Tensor) -> int:
+    """Rows between consecutive blocks of a `[blocks, block_size, ...]` cache:
+    more than `block_size` when other layers' pages sit between its blocks."""
+    rows, remainder = divmod(cache.stride(0), cache.stride(1))
+    if remainder:
+        raise ValueError("Inline sparse MLA block stride must contain whole KV rows")
+    return rows
+
+
 def flat_kv_row_view(
     kv_cache: torch.Tensor,  # [num_blocks, block_size, head_dim]
     block_size: int,
