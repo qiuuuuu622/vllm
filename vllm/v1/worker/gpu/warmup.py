@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import gc
+import sys
 import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -13,7 +14,11 @@ import torch
 from vllm import PoolingParams, SamplingParams
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
+from vllm.model_executor.warmup.triton_specialization_warmup import (
+    TritonLaunchRecorder,
+)
 from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.sched.output import (
     CachedRequestData,
@@ -632,9 +637,16 @@ def warmup_kernels(
     """Run scheduler-realistic prefill and decode steps to JIT compile kernels.
 
     We must call the provided worker's execute_model for pipeline parallel
-    coordination.
+    coordination. With JIT warmup, serving-shaped steps follow, and the
+    Triton specializations and GEMV row counts their batches can move to are
+    compiled after them.
     """
-    with _fixed_draft_counts(model_runner):
+    from vllm.v1.worker.gpu.serving_warmup import run_serving_warmup
+
+    jit_warmup = model_runner.vllm_config.kernel_config.enable_jit_warmup
+    recorder = TritonLaunchRecorder(enabled=jit_warmup and HAS_TRITON)
+    serving_s = 0.0
+    with _fixed_draft_counts(model_runner), recorder:
         sampling_start = time.perf_counter()
         _warmup_kernels(model_runner, worker_execute_model, worker_sample_tokens)
         sampling_s = time.perf_counter() - sampling_start
@@ -648,8 +660,22 @@ def warmup_kernels(
                 model_runner, worker_execute_model, worker_sample_tokens, greedy=True
             )
             greedy_s = time.perf_counter() - greedy_start
+        if jit_warmup:
+            serving_start = time.perf_counter()
+            run_serving_warmup(model_runner, worker_execute_model, worker_sample_tokens)
+            serving_s = time.perf_counter() - serving_start
+    variants_start = time.perf_counter()
+    recorder.compile()
+    decode_gemv = sys.modules.get("vllm.model_executor.kernels.linear.decode_gemv")
+    if jit_warmup and decode_gemv is not None:
+        decode_gemv.warm_decode_gemv_rows()
     logger.info(
-        "Scheduled warmup: sampling %.2f s, greedy %.2f s", sampling_s, greedy_s
+        "Scheduled warmup: sampling %.2f s, greedy %.2f s, serving %.2f s, "
+        "specializations %.2f s",
+        sampling_s,
+        greedy_s,
+        serving_s,
+        time.perf_counter() - variants_start,
     )
     adaptive_verification = model_runner.adaptive_verification
     if adaptive_verification is not None:
@@ -753,6 +779,13 @@ def _warmup_kernels(
             else SamplingParams.for_sampler_warmup()
         )
         pooling_params = None
+    # The last request runs under a grammar: the steps that leave it out and
+    # those that hold it compile both logit-bias variants.
+    last_params = (
+        SamplingParams.for_sampler_warmup(grammar=True)
+        if sampling_params is not None and not greedy and num_reqs > 1
+        else sampling_params
+    )
 
     # Assign distinct block IDs per request per group within each owning pool.
     # Block 0 is the null block; allocate starting from 1 per pool.
@@ -769,7 +802,7 @@ def _warmup_kernels(
             Request(
                 req_ids[i],
                 prompt_token_ids,
-                sampling_params,
+                last_params if i == num_reqs - 1 else sampling_params,
                 pooling_params,
                 mm_features=warmup_mm_features,
             ),

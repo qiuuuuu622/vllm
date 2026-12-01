@@ -316,17 +316,21 @@ def test_cutedsl_compile_logs_warning():
 
 
 def test_cutedsl_compile_logs_verbose_warning():
+    class Gemv:
+        def __init__(self):
+            self.n, self.x_tiles, self.weight = 576, 2, object()
+
     with _patch_jit_modules(_make_fake_knobs(), cute_compile=_fake_cute_compile):
         import cutlass.cute as cute
 
         jit_monitor.activate(verbose=True)
         with mock.patch.object(jit_monitor.logger, "warning") as warning:
-            result = cute.compile(lambda: None, "arg", option=True)
+            result = cute.compile(Gemv(), "arg", option=True)
 
     assert result == "compiled"
     warning.assert_called_once()
     msg = warning.call_args[0][0] % warning.call_args[0][1:]
-    assert "CuTeDSL JIT compilation during inference" in msg
+    assert "CuTeDSL JIT compilation during inference: Gemv (n=576, x_tiles=2)" in msg
 
 
 def test_cutedsl_error_mode_raises():

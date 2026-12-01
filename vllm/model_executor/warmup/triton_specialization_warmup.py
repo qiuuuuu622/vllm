@@ -1,0 +1,262 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Compile the Triton specializations live batches reach from warmup launches.
+
+Triton keys a compiled kernel on the 16-byte alignment of each pointer argument
+and on the class of each integer argument (1, a multiple of 16, other). Live
+batches pass views at offsets that the batch composition decides: a
+microbatch's or token shard's rows, the prefill rows behind the decode rows.
+A kernel that the warmup steps launched therefore compiles again on the first
+live batch that moves such a view onto another alignment.
+
+`TritonLaunchRecorder` records the launches of the warmup steps. `compile()`
+then compiles, without launching, every combination of those classes over the
+arguments that varied during the warmup: pointers seen misaligned at least once
+and integers seen with more than one value.
+"""
+
+import itertools
+import time
+from collections.abc import Iterator
+from dataclasses import dataclass
+from typing import Any
+
+import torch
+
+from vllm.logger import init_logger
+from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+    TritonWarmupTensor,
+    compile_triton_warmup,
+    triton_ptr_range,
+)
+from vllm.platforms import current_platform
+
+logger = init_logger(__name__)
+
+# Combinations compiled per recorded launch. Beyond it, the varying arguments
+# move from their first class one at a time, then all together.
+_MAX_COMBINATIONS = 64
+_I32_REPS = (1, 16, 2)
+_I64_REPS = (1 << 31, (1 << 31) + 1)
+_FLOAT = object()
+
+Launch = tuple[tuple[str, Any], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _Pointer:
+    dtype: torch.dtype
+    aligned: bool
+    ptr_range: int = 0
+
+
+def _is_i32(value: int) -> bool:
+    return -(1 << 31) <= value < (1 << 31)
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _metadata(value: Any) -> Any:
+    if isinstance(value, torch.Tensor):
+        ptr_range = triton_ptr_range(value) if current_platform.is_rocm() else 0
+        return _Pointer(value.dtype, value.data_ptr() % 16 == 0, ptr_range)
+    if isinstance(value, (tuple, list)):
+        return tuple(_metadata(item) for item in value)
+    return value
+
+
+def _warmup_value(value: Any) -> Any:
+    if isinstance(value, _Pointer):
+        return TritonWarmupTensor(
+            value.dtype, aligned=value.aligned, ptr_range_bytes=value.ptr_range
+        )
+    if isinstance(value, tuple):
+        return tuple(_warmup_value(item) for item in value)
+    return value
+
+
+def _varying_args(fn: Any, launches: set[Launch]) -> dict[str, tuple[Any, ...]]:
+    """The specialized arguments the batch composition moves, with the values
+    to compile them at: both alignments of a pointer seen misaligned, every
+    class of an integer seen with more than one value (in its observed widths).
+    """
+    params = {param.name: param for param in fn.params}
+    alignments: dict[str, set[bool]] = {}
+    ints: dict[str, set[int]] = {}
+    for launch in launches:
+        for name, value in launch:
+            param = params.get(name)
+            if param is None or param.is_constexpr or param.do_not_specialize:
+                continue
+            if isinstance(value, _Pointer):
+                if not param.do_not_specialize_on_alignment:
+                    alignments.setdefault(name, set()).add(value.aligned)
+            elif _is_int(value):
+                ints.setdefault(name, set()).add(value)
+    varying: dict[str, tuple[Any, ...]] = {
+        name: (True, False) for name, seen in alignments.items() if False in seen
+    }
+    for name, values in ints.items():
+        if len(values) > 1:
+            widths = {_is_i32(value) for value in values}
+            varying[name] = tuple(
+                rep
+                for is_i32, reps in ((True, _I32_REPS), (False, _I64_REPS))
+                if is_i32 in widths
+                for rep in reps
+            )
+    return varying
+
+
+def _base(launch: Launch, varying: dict[str, tuple[Any, ...]]) -> Launch:
+    """The launch with its varying arguments and unspecialized floats masked."""
+
+    def mask(name: str, value: Any) -> Any:
+        if type(value) is float:
+            return _FLOAT
+        if name not in varying:
+            return value
+        if isinstance(value, _Pointer):
+            return value.dtype, value.ptr_range
+        return int if _is_int(value) else value
+
+    return tuple((name, mask(name, value)) for name, value in launch)
+
+
+def _combinations(
+    varying: dict[str, tuple[Any, ...]],
+) -> Iterator[dict[str, Any]]:
+    names = list(varying)
+    if not names:
+        return
+    total = 1
+    for choices in varying.values():
+        total *= len(choices)
+    if total <= _MAX_COMBINATIONS:
+        for values in itertools.product(*(varying[name] for name in names)):
+            yield dict(zip(names, values))
+        return
+    first = {name: choices[0] for name, choices in varying.items()}
+    yield first
+    for name in names:
+        for value in varying[name][1:]:
+            yield first | {name: value}
+    yield {name: choices[-1] for name, choices in varying.items()}
+
+
+def _apply(launch: Launch, combination: dict[str, Any]) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {}
+    for name, value in launch:
+        if name in combination:
+            if isinstance(value, _Pointer):
+                value = _Pointer(value.dtype, combination[name], value.ptr_range)
+            elif _is_int(value):
+                value = combination[name]
+        kwargs[name] = _warmup_value(value)
+    return kwargs
+
+
+def specialization_jobs(
+    launches_by_fn: dict[Any, set[Launch]],
+) -> list[tuple[Any, dict[str, Any]]]:
+    """The `(kernel, warmup kwargs)` of every class combination of the varying
+    arguments, once per launch that differs elsewhere."""
+    jobs: list[tuple[Any, dict[str, Any]]] = []
+    for fn, launches in launches_by_fn.items():
+        varying = _varying_args(fn, launches)
+        if varying:
+            bases = {_base(launch, varying): launch for launch in launches}
+            jobs.extend(
+                (fn, _apply(launch, combination))
+                for launch in bases.values()
+                for combination in _combinations(varying)
+            )
+    return jobs
+
+
+class TritonLaunchRecorder:
+    """Records the Triton JIT launches made inside its context, if enabled."""
+
+    def __init__(self, enabled: bool = True) -> None:
+        self.enabled = enabled
+        self._launches: dict[Any, set[Launch]] = {}
+
+    def __enter__(self) -> "TritonLaunchRecorder":
+        if not self.enabled:
+            return self
+        from triton.runtime.jit import JITFunction
+
+        self._jit_function = JITFunction
+        self._original_run = original_run = JITFunction.run
+        recorder = self
+
+        def run(fn, *args, grid, warmup, **kwargs):
+            if not warmup:
+                recorder._record(fn, args, kwargs)
+            return original_run(fn, *args, grid=grid, warmup=warmup, **kwargs)
+
+        JITFunction.run = run
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        if self.enabled:
+            self._jit_function.run = self._original_run
+
+    def _record(self, fn: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+        named = dict(zip(fn.arg_names, args))
+        named.update(kwargs)
+        try:
+            launch = tuple(
+                sorted((name, _metadata(value)) for name, value in named.items())
+            )
+            hash(launch)
+        except Exception:
+            # Arguments without a hashable or pointer form, e.g. storage-less
+            # tensors, leave the launch unrecorded.
+            return
+        self._launches.setdefault(fn, set()).add(launch)
+
+    def compile(self) -> None:
+        """Compile every class combination of the varying arguments."""
+        jobs = specialization_jobs(self._launches)
+        if not jobs:
+            return
+        from triton.runtime.driver import driver
+
+        fns = {fn for fn, _ in jobs}
+        device = driver.active.get_current_device()
+
+        def num_compiled() -> int:
+            return sum(len(fn.device_caches[device][0]) for fn in fns)
+
+        failures: list[BaseException] = []
+
+        def compile_all() -> None:
+            for fn, kwargs in jobs:
+                try:
+                    fn.run(grid=(1,), warmup=True, **kwargs)
+                except Exception as e:
+                    failures.append(e)
+
+        start, before = time.perf_counter(), num_compiled()
+        try:
+            compile_triton_warmup(compile_all, len(jobs))
+        except Exception as e:
+            failures.append(e)
+        if failures:
+            logger.warning(
+                "%d Triton specializations of warmup launches failed to compile; "
+                "the first: %r",
+                len(failures),
+                failures[0],
+            )
+        logger.info(
+            "Compiled %d Triton specializations of %d warmup-launched kernels "
+            "(%d checked) in %.2f s.",
+            num_compiled() - before,
+            len(fns),
+            len(jobs),
+            time.perf_counter() - start,
+        )

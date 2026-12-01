@@ -13,6 +13,8 @@ steps:
   - vllm/model_executor/warmup/
   - vllm/config/observability.py
   - tests/jit_monitor/test_no_runtime_jit.py
+  - tests/jit_monitor/test_serving_shapes_no_runtime_jit.py
+  - vllm/v1/worker/gpu/serving_warmup.py
   - tests/models/registry.py
   commands:
     # Boot a curated JIT-heavy model set with the JIT monitor in "error" mode
@@ -21,6 +23,7 @@ steps:
     # instead of running until the build timeout.
     - export PYTHONFAULTHANDLER=1
     - pytest -v -s jit_monitor/test_no_runtime_jit.py --timeout=900 --timeout-method=thread
+    - pytest -v -s jit_monitor/test_serving_shapes_no_runtime_jit.py --timeout=900 --timeout-method=thread
   mirror:
     amd:
       automatic_shard: true
