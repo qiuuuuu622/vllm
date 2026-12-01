@@ -775,10 +775,12 @@ def test_routed_situ_grid_matches_trtllm_gen():
 
 
 @pytest.mark.parametrize("batch", [65, 200])
-def test_wide_finalize_matches_reference(batch):
+@pytest.mark.parametrize("mask_kind", ["none", "mixed", "all"])
+def test_wide_finalize_matches_reference(batch, mask_kind):
     """The wide MoE's top16 sum: FP32 accumulation of the routing-weighted BF16
     rows in slot order, one BF16 rounding (to within the FMA-vs-mul/add rounding
-    of the FP32 partial sums)."""
+    of the FP32 partial sums). Padding preserves valid rows and zeros poisoned rows.
+    """
     from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.common.host import (
         stream,
         to_cute,
@@ -793,7 +795,7 @@ def test_wide_finalize_matches_reference(batch):
     weights = torch.rand(batch, TOPK, generator=gen, device="cuda").bfloat16()
     out = torch.empty(batch, HIDDEN, dtype=torch.bfloat16, device="cuda")
     code = compile_finalize(batch, dev.index)
-    code(to_cute(rows), to_cute(weights), to_cute(out), stream(dev))
+    code(to_cute(rows), to_cute(weights), to_cute(out), None, stream(dev))
     acc = torch.zeros(batch, HIDDEN, device="cuda")
     for k in range(TOPK):
         acc += weights[:, k : k + 1].float() * rows.view(batch, TOPK, -1)[:, k].float()
@@ -801,3 +803,23 @@ def test_wide_finalize_matches_reference(batch):
     ulp = (want.float().abs() * 2**-7).clamp_min(2**-126)
     assert ((out.float() - want.float()).abs() <= ulp).all()
     assert (out == want).float().mean() > 0.99
+    if mask_kind == "none":
+        return
+
+    reference = out.clone()
+    padding = torch.ones(batch, device=dev, dtype=torch.bool)
+    if mask_kind == "mixed":
+        padding[::3] = False
+    rows.view(batch, TOPK, HIDDEN)[padding] = float("nan")
+    out.fill_(float("nan"))
+    code = compile_finalize(batch, dev.index, padded=True)
+    code(
+        to_cute(rows),
+        to_cute(weights),
+        to_cute(out),
+        to_cute(padding.view(torch.uint8)),
+        stream(dev),
+    )
+    assert torch.isfinite(out).all()
+    assert torch.count_nonzero(out[padding]) == 0
+    assert torch.equal(out[~padding], reference[~padding])
