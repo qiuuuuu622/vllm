@@ -665,17 +665,20 @@ def warmup_kernels(
             run_serving_warmup(model_runner, worker_execute_model, worker_sample_tokens)
             serving_s = time.perf_counter() - serving_start
     variants_start = time.perf_counter()
-    recorder.compile()
+    num_triton = recorder.compile()
+    num_gemv = 0
     decode_gemv = sys.modules.get("vllm.model_executor.kernels.linear.decode_gemv")
     if jit_warmup and decode_gemv is not None:
-        decode_gemv.warm_decode_gemv_rows()
+        num_gemv = decode_gemv.warm_decode_gemv_rows()
     logger.info(
         "Scheduled warmup: sampling %.2f s, greedy %.2f s, serving %.2f s, "
-        "specializations %.2f s",
+        "specializations %.2f s (%d Triton, %d GEMV compiled)",
         sampling_s,
         greedy_s,
         serving_s,
         time.perf_counter() - variants_start,
+        num_triton,
+        num_gemv,
     )
     adaptive_verification = model_runner.adaptive_verification
     if adaptive_verification is not None:

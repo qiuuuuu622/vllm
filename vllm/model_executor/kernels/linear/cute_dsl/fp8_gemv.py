@@ -1139,6 +1139,11 @@ def prepare_fp8_gemv(
     return config, x_tiles, kernel
 
 
+def compiled_kernels() -> int:
+    """The number of GEMV kernels compiled in this process."""
+    return _kernel.cache_info().currsize
+
+
 @cache
 def _counters(device_index: int) -> torch.Tensor:
     """The ticket counters of a device (zero between launches)."""

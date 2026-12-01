@@ -19,10 +19,11 @@ from vllm.utils.b12x import B12xWarmupUnit, b12x_warmup_token_counts
 
 
 def test_b12x_warmup_token_counts_cover_serving_regimes() -> None:
+    # Graph sizes exactly, eager rows by power-of-two plan capacity.
     assert b12x_warmup_token_counts(
-        max_tokens=2048,
-        cudagraph_capture_sizes=[1, 2, 8, 128],
-    ) == (1, 2, 8, 128, 2048)
+        max_tokens=3000,
+        cudagraph_capture_sizes=[1, 2, 24, 128],
+    ) == (1, 2, 4, 8, 16, 24, 32, 64, 128, 256, 512, 1024, 2048, 3000)
 
 
 @pytest.mark.parametrize("is_embedding", [False, True])
@@ -233,8 +234,14 @@ def test_b12x_warmup_deduplicates_registered_signatures(monkeypatch) -> None:
         scans += 1
         return iter(layers)
 
+    # The drafter's layers sit outside the target model's module tree.
+    drafter_layers = [
+        SimpleNamespace(name="draft", shape=(512, 256), b12x_warmup_provider=provider),
+        SimpleNamespace(name="shared", shape=(128, 256), b12x_warmup_provider=provider),
+    ]
     worker = SimpleNamespace(
         get_model=lambda: SimpleNamespace(modules=modules),
+        get_draft_model=lambda: SimpleNamespace(modules=lambda: iter(drafter_layers)),
         scheduler_config=SimpleNamespace(
             max_num_batched_tokens=8,
             max_num_scheduled_tokens=32,
@@ -262,5 +269,6 @@ def test_b12x_warmup_deduplicates_registered_signatures(monkeypatch) -> None:
     assert calls == [
         ("first", (1, 2, 4, 8, 16, 32), torch.bfloat16),
         ("second", (1, 2, 4, 8, 16, 32), torch.bfloat16),
+        ("draft", (1, 2, 4, 8, 16, 32), torch.bfloat16),
     ]
     assert synchronized == [True]

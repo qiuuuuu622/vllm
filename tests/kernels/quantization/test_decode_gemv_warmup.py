@@ -33,7 +33,7 @@ def test_warm_rows_covers_every_row_count(monkeypatch):
     gemv.forms.add((None, False))
     monkeypatch.setattr(decode_gemv, "_GEMVS", [weakref.ref(gemv)])
 
-    decode_gemv.warm_decode_gemv_rows()
+    assert decode_gemv.warm_decode_gemv_rows() == 0
 
     max_rows = decode_gemv.SM12X_DECODE_GEMV.max_rows
     assert [rows for _, _, rows, _, _ in compiled] == list(range(1, max_rows + 1))

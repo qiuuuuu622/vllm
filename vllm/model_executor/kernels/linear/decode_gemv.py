@@ -356,14 +356,17 @@ def decode_gemv_of(index: int) -> _DecodeGemv:
     return _gemv(index)
 
 
-def warm_decode_gemv_rows() -> None:
-    """Compile each form the steps ran at every row count its policy takes.
+def warm_decode_gemv_rows() -> int:
+    """Compile each form the steps ran at every row count its policy takes;
+    returns the number of kernels compiled.
 
     Steps outside CUDA graphs reach any row count up to `max_rows`, and the
     kernel is compiled per row tile count and split.
     """
-    from .cute_dsl.fp8_gemv import GemvConfig, prepare_fp8_gemv
+    from .cute_dsl import fp8_gemv
+    from .cute_dsl.fp8_gemv import GemvConfig
 
+    before = fp8_gemv.compiled_kernels()
     for ref in _GEMVS:
         gemv = ref()
         if gemv is None:
@@ -374,7 +377,7 @@ def warm_decode_gemv_rows() -> None:
             for rows in range(1, gemv.policy.max_rows + 1):
                 takes, split = gemv.rows_split(rows, k, gated)
                 if takes:
-                    prepare_fp8_gemv(
+                    fp8_gemv.prepare_fp8_gemv(
                         n,
                         k,
                         rows,
@@ -385,6 +388,7 @@ def warm_decode_gemv_rows() -> None:
                         rope=rope,
                         gated=gated,
                     )
+    return fp8_gemv.compiled_kernels() - before
 
 
 def _gemv(index: int) -> _DecodeGemv:

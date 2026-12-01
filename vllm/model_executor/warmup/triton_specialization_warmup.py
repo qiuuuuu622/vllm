@@ -218,18 +218,19 @@ class TritonLaunchRecorder:
             return
         self._launches.setdefault(fn, set()).add(launch)
 
-    def compile(self) -> None:
-        """Compile every class combination of the varying arguments."""
+    def compile(self) -> int:
+        """Compile every class combination of the varying arguments; returns
+        the number of specializations compiled."""
         jobs = specialization_jobs(self._launches)
         if not jobs:
-            return
+            return 0
         from triton.runtime.driver import driver
 
-        fns = {fn for fn, _ in jobs}
         device = driver.active.get_current_device()
+        fns = list(dict.fromkeys(fn for fn, _ in jobs))
 
-        def num_compiled() -> int:
-            return sum(len(fn.device_caches[device][0]) for fn in fns)
+        def compiled() -> list[int]:
+            return [len(fn.device_caches[device][0]) for fn in fns]
 
         failures: list[BaseException] = []
 
@@ -240,7 +241,7 @@ class TritonLaunchRecorder:
                 except Exception as e:
                     failures.append(e)
 
-        start, before = time.perf_counter(), num_compiled()
+        start, before = time.perf_counter(), compiled()
         try:
             compile_triton_warmup(compile_all, len(jobs))
         except Exception as e:
@@ -252,11 +253,22 @@ class TritonLaunchRecorder:
                 len(failures),
                 failures[0],
             )
+        added = sorted(
+            (
+                (after - prior, fn.__qualname__)
+                for fn, prior, after in zip(fns, before, compiled())
+                if after > prior
+            ),
+            reverse=True,
+        )
+        num_added = sum(count for count, _ in added)
         logger.info(
             "Compiled %d Triton specializations of %d warmup-launched kernels "
-            "(%d checked) in %.2f s.",
-            num_compiled() - before,
+            "(%d checked) in %.2f s; most: %s",
+            num_added,
             len(fns),
             len(jobs),
             time.perf_counter() - start,
+            ", ".join(f"{name}={count}" for count, name in added[:8]),
         )
+        return num_added

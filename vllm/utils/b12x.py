@@ -118,13 +118,16 @@ def b12x_warmup_token_counts(
     max_tokens: int,
     cudagraph_capture_sizes: Iterable[int] = (),
 ) -> tuple[int, ...]:
-    # B12X deduplicates shapes that select the same internal kernel policy.
-    # Keep the complete serving shape set here rather than duplicating its
-    # policy-selection heuristics in vLLM.
-    counts = {1}
+    # Serving runs the CUDA graph sizes exactly and eager steps (chunks,
+    # microbatches, token shards) at any row count up to `max_tokens`. B12X
+    # keeps one default plan per power-of-two row capacity, so one count per
+    # capacity covers the eager rows; it deduplicates counts that share a plan.
+    max_tokens = int(max_tokens)
+    counts = {1 << bit for bit in range(max_tokens.bit_length())}
+    counts.add(1)
     counts.update(int(size) for size in cudagraph_capture_sizes if int(size) > 0)
-    if int(max_tokens) > 0:
-        counts.add(int(max_tokens))
+    if max_tokens > 0:
+        counts.add(max_tokens)
     return tuple(sorted(counts))
 
 

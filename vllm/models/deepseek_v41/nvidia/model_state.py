@@ -459,7 +459,6 @@ class DeepseekV41ModelState(DefaultModelState):
         # The replay window and the indices of the prefix-cacheable groups, from
         # the KV cache config on first use; None until then.
         self._replay: tuple[int, torch.Tensor] | None = None
-        self._replay_kernels_warm = False
 
         self.decoder_replay_layers: DecoderReplayLayers | None = getattr(
             model, "decoder_replay_layers", None
@@ -619,9 +618,6 @@ class DeepseekV41ModelState(DefaultModelState):
     ) -> dict[str, Any]:
         if self._replay is None:
             self._replay = self._init_replay(kv_cache_config)
-        if not self._replay_kernels_warm:
-            self._warm_up_replay_kernels(input_batch, slot_mappings)
-            self._replay_kernels_warm = True
         if self.decoder_replay_layers is not None and self._replay_attn_groups is None:
             # Builder init uploads to the device: build on the first (warmup) batch.
             self._init_replay_attn_groups(attn_groups, kv_cache_config)
@@ -925,51 +921,6 @@ class DeepseekV41ModelState(DefaultModelState):
                 dtype=torch.int32,
                 device=self.device,
             ),
-        )
-
-    def _warm_up_replay_kernels(
-        self, input_batch: InputBatch, slot_mappings: torch.Tensor
-    ) -> None:
-        """Compile the replay kernels on the buffers they run on: the startup
-        dummy batches never replay or trim, so they would not launch them."""
-        assert self._replay is not None
-        window, cacheable_groups = self._replay
-        # Pad warmup is prefix-cache SWA. A zero window must not skip the gather warmup.
-        if window:
-            _pad_replayed_slots_kernel.warmup(
-                slot_mappings,
-                slot_mappings.stride(0),
-                cacheable_groups,
-                input_batch.query_start_loc,
-                input_batch.positions,
-                self._replay_start[0],
-                window,
-                PAD_SLOT_ID,
-                NUM_GROUPS=cacheable_groups.numel(),
-                BLOCK=1024,
-                grid=(1,),
-            )
-        if self.decoder_replay_layers is None:
-            return
-        buffers = self._replay_batch_buffers[0]
-        assert buffers.slot_mappings is not None
-        _gather_replay_batch_kernel.warmup(
-            input_batch.query_start_loc,
-            buffers.dropped_before.copy_to_uva(np.zeros(1, dtype=np.int32)),
-            buffers.kv_floor.copy_to_uva(np.zeros(1, dtype=np.int32)),
-            self._replay_start[0],
-            input_batch.positions,
-            slot_mappings,
-            slot_mappings.stride(0),
-            buffers.rows,
-            buffers.query_start_loc,
-            buffers.positions,
-            buffers.slot_mappings,
-            buffers.slot_mappings.stride(0),
-            buffers.kv_start,
-            NUM_GROUPS=slot_mappings.shape[0],
-            BLOCK=1024,
-            grid=(1,),
         )
 
     def _prepare_replay_batch(
