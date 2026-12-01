@@ -1380,8 +1380,9 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 dtype=torch.int32,
                 device=self.device,
             )
-        # DCP not supported yet
-        self.supports_draft_decode_metadata_update = self.dcp_world_size == 1
+        self.supports_draft_decode_metadata_update = not self.use_pcp and (
+            self.dcp_world_size == 1 or self.compress_ratio == 1
+        )
 
     def set_token_parallel_group(self, group: GroupCoordinator) -> None:
         """Build metadata for this rank's token shard, with cache writes for
@@ -1390,6 +1391,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         self.use_pcp = True
         self.cp_group = group
         self.pcp_rank = group.rank_in_group
+        self.supports_draft_decode_metadata_update = False
 
     def _dcp_localize_decode_seq_lens(
         self,
@@ -2200,7 +2202,6 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         assert metadata.num_decodes == metadata.num_decode_tokens
         assert decode.seq_lens.numel() == metadata.num_decode_tokens
         assert metadata.block_table is not None
-        assert self.dcp_world_size == 1
 
         # One query token per request, so the per-token decode block table is
         # the request block table (at the indexer kernel's page size). build()
@@ -2211,7 +2212,34 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         if decode.per_req_decode_lens is not None:
             decode.per_req_decode_lens.fill_(1)
 
-        if self.compress_ratio > 1:
+        if self.dcp_world_size > 1:
+            assert self.compress_ratio == 1
+            assert decode.seq_lens.data_ptr() != metadata.seq_lens.data_ptr()
+            if (
+                decode.global_seq_lens is not None
+                and decode.global_seq_lens.data_ptr() != metadata.seq_lens.data_ptr()
+            ):
+                decode.global_seq_lens.copy_(metadata.seq_lens)
+            if metadata.seq_lens.is_cuda:
+                from vllm.v1.worker.gpu.cp_utils import prepare_dcp_local_seq_lens
+
+                prepare_dcp_local_seq_lens(
+                    decode.seq_lens.view(-1),
+                    metadata.seq_lens,
+                    metadata.num_decode_tokens,
+                    self.dcp_world_size,
+                    self.dcp_rank,
+                    self.cp_kv_cache_interleave_size,
+                )
+            else:
+                local_seq_lens = get_dcp_local_seq_lens(
+                    metadata.seq_lens,
+                    self.dcp_world_size,
+                    self.dcp_rank_tensor,
+                    self.cp_kv_cache_interleave_size,
+                )
+                decode.seq_lens.view(-1).copy_(local_seq_lens)
+        elif self.compress_ratio > 1:
             get_compressed_slot_mapping(
                 metadata.num_decode_tokens,
                 self.arange_buffer[: metadata.num_decode_tokens],

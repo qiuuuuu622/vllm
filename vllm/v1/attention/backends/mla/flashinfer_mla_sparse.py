@@ -366,6 +366,22 @@ class FlashInferMLASparseMetadataBuilder(
             supports_spec_as_decode=True,
             supports_dcp_with_varlen=True,
         )
+        self.supports_draft_decode_metadata_update = (
+            self.pcp_world_size == 1
+            and vllm_config.attention_config.hisparse_config is None
+        )
+
+    def update_draft_decode_metadata(
+        self, metadata: FlashInferMLASparseMetadata
+    ) -> None:
+        num_tokens = metadata.num_decode_tokens
+        if num_tokens:
+            compute_token_to_req_indices(
+                metadata.query_start_loc,
+                metadata.req_id_per_token,
+                num_tokens,
+                num_tokens,
+            )
 
 
 class FlashInferMLASparseTRTLLMMetadataBuilder(FlashInferMLASparseMetadataBuilder):
@@ -381,11 +397,6 @@ class FlashInferMLASparseTRTLLMMetadataBuilder(FlashInferMLASparseMetadataBuilde
         device: torch.device,
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        self.supports_draft_decode_metadata_update = (
-            self.dcp_world_size == 1
-            and self.pcp_world_size == 1
-            and vllm_config.attention_config.hisparse_config is None
-        )
 
         # trtllm-gen's buffers are baked into CUDA graphs, so they reach their
         # final size here, before the first forward/capture (no lazy regrow):
@@ -412,18 +423,6 @@ class FlashInferMLASparseTRTLLMMetadataBuilder(FlashInferMLASparseMetadataBuilde
                 device,
                 max_tokens,
                 trtllm_gen_query_heads(num_q_heads * self.dcp_world_size),
-            )
-
-    def update_draft_decode_metadata(
-        self, metadata: FlashInferMLASparseMetadata
-    ) -> None:
-        num_tokens = metadata.num_decode_tokens
-        if num_tokens:
-            compute_token_to_req_indices(
-                metadata.query_start_loc,
-                metadata.req_id_per_token,
-                num_tokens,
-                num_tokens,
             )
 
 

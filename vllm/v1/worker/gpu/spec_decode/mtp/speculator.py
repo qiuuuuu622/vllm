@@ -1,8 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from typing import Any
+
 import torch.nn as nn
 
+from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadataBuilder
+from vllm.v1.worker.gpu.cp_utils import prepare_dcp_local_seq_lens
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import (
     build_eagle_draft_vllm_config,
     load_eagle_model,
@@ -10,6 +14,7 @@ from vllm.v1.worker.gpu.spec_decode.eagle.utils import (
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
     TargetDependentARSpeculator,
 )
+from vllm.v1.worker.utils import groups_with_metadata_builders
 
 
 class MTPSpeculator(TargetDependentARSpeculator):
@@ -69,3 +74,42 @@ class MTPSpeculator(TargetDependentARSpeculator):
     def on_multi_step_decode_end(self, num_reqs: int) -> None:
         if self.share_mtp_topk_indices:
             self.model.model.set_skip_topk(False)
+
+    def _skip_indexer_group(self, group: Any) -> bool:
+        return (
+            self.share_mtp_topk_indices
+            and bool(group.metadata_builders)
+            and isinstance(
+                group.get_metadata_builder(), DeepseekV32IndexerMetadataBuilder
+            )
+        )
+
+    def _map_kernel_block_tables(self) -> None:
+        for groups in self.attn_groups:
+            for group in groups:
+                if self._skip_indexer_group(group):
+                    continue
+                group.map_to_kernel_block_table(
+                    self.block_tables.input_block_tables[group.kv_cache_group_id]
+                )
+
+    def _update_draft_decode_metadata(
+        self, attn_metadata: dict[str, Any], num_reqs: int
+    ) -> None:
+        if not self.share_mtp_topk_indices:
+            super()._update_draft_decode_metadata(attn_metadata, num_reqs)
+            return
+        if self.block_tables.cp_size > 1:
+            prepare_dcp_local_seq_lens(
+                self.input_buffers.dcp_local_seq_lens,
+                self.input_buffers.seq_lens,
+                num_reqs,
+                self.block_tables.cp_size,
+                self.block_tables.cp_rank,
+                self.block_tables.cp_interleave,
+            )
+        for groups in self.attn_groups:
+            for group in groups_with_metadata_builders(groups):
+                if self._skip_indexer_group(group):
+                    continue
+                group.update_draft_decode_metadata(attn_metadata)
