@@ -113,6 +113,7 @@ from vllm.v1.worker.ubatching import (
     dbo_comm_handoff,
     dbo_current_ubatch_id,
     dbo_current_ubatch_token_offset,
+    dbo_enabled,
 )
 
 from ..common.engram import (
@@ -437,18 +438,31 @@ def _token_parallel_end(vllm_config: VllmConfig) -> int:
 
 
 def token_parallel_min_tokens(vllm_config: VllmConfig) -> int:
-    """The fewest tokens a step shards across the token-parallel layers.
+    """The fewest tokens a step shards across the token-parallel layers
+    (`VLLM_DSV41_TOKEN_PARALLEL_MIN_TOKENS`, by default one past the largest
+    CUDA graph).
 
-    Steps a CUDA graph covers run those layers on every row on every rank
-    instead: the layers hold whole attention weights, so a rank attends every
-    head of every row, skips the token-parallel gathers, and all-reduces the
-    MoE output; such a step needs no per-shard metadata and replays from a
-    graph.
+    Smaller steps run those layers on every row on every rank instead: the
+    layers hold whole attention weights, so a rank attends every head of every
+    row, skips the token-parallel gathers, and all-reduces the MoE output. A
+    PIECEWISE graph step from this size on shards its rows and runs each
+    layer's attention, which reads the shard's metadata, in a graph break.
     """
     compilation = vllm_config.compilation_config
     if compilation.cudagraph_mode == CUDAGraphMode.NONE:
         return 0
+    if envs.VLLM_DSV41_TOKEN_PARALLEL_MIN_TOKENS is not None:
+        return envs.VLLM_DSV41_TOKEN_PARALLEL_MIN_TOKENS
     return (compilation.max_cudagraph_capture_size or 0) + 1
+
+
+def shards_token_parallel_rows(
+    num_tokens: int, min_tokens: int, cudagraph_mode: CUDAGraphMode
+) -> bool:
+    """Whether a step of `num_tokens` padded tokens shards the token-parallel
+    layers' rows: from `min_tokens` on, outside FULL graphs, which would hold
+    the shard's attention metadata in the graph."""
+    return num_tokens >= min_tokens and cudagraph_mode != CUDAGraphMode.FULL
 
 
 def _shard_fused_wqa_wkv(vllm_config: VllmConfig) -> bool:
@@ -1509,9 +1523,17 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             else None
         )
         streams: torch.Tensor | None = None
-        if self.token_parallel_end:
-            self._set_token_parallel_step(
-                positions.shape[0] >= self.token_parallel_min_tokens
+        if self.token_parallel_end and not dbo_enabled():
+            # A microbatched step keeps the mode the model state set for it,
+            # so both microbatches run alike.
+            self.set_token_parallel_step(
+                shards_token_parallel_rows(
+                    positions.shape[0],
+                    self.token_parallel_min_tokens,
+                    get_forward_context().cudagraph_runtime_mode
+                    if is_forward_context_available()
+                    else CUDAGraphMode.NONE,
+                )
             )
         # Whether hidden_states already holds only this rank's token rows.
         embedded_rows = False
@@ -1649,23 +1671,11 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             engram_hashes,
             engram_mask,
         )
-        replay_batch = (
-            None
-            if self.decoder_replay_layers is None
-            else self.decoder_replay_layers.replay_batch
-        )
-        shard_write = replay_batch is not None and replay_batch.shard_write
-        if self.token_parallel_step and not shard_write:
-            # The bounded replay starts from every row.
-            assert isinstance(hidden_states, torch.Tensor)
-            hidden_states, residual, post_mix, res_mix, pre_mix = _per_dtype(
-                (hidden_states, residual, post_mix, res_mix, pre_mix),
-                lambda t: sp_all_gather(t)[:full_num_tokens],
-            )
         late_aux: list[torch.Tensor] = []
-        if shard_write:
+        if self.token_parallel_step:
+            assert self.decoder_replay_layers is not None
             assert isinstance(hidden_states, torch.Tensor)
-            hidden_states, pre_mix, *late_aux = self._replay_from_shards(
+            states = (
                 hidden_states,
                 positions,
                 local_input_ids,
@@ -1674,6 +1684,16 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 res_mix,
                 residual,
             )
+            if in_piecewise_cudagraph():
+                # Which rows gather is the step's choice: one graph break
+                # hands the shards to the replay layers.
+                hidden_states, pre_mix, *late_aux = (
+                    self.decoder_replay_layers.run_in_graph_break(
+                        self._replay_token_parallel, *states
+                    )
+                )
+            else:
+                hidden_states, pre_mix, *late_aux = self._replay_token_parallel(*states)
         elif self.decoder_replay_layers is not None:
             hidden_states, pre_mix, *late_aux = self.decoder_replay_layers(
                 hidden_states,
@@ -1830,12 +1850,50 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             aux_hidden_by_layer[self.end_layer] = final_aux
         return hidden_states
 
-    def _set_token_parallel_step(self, active: bool) -> None:
+    def set_token_parallel_step(self, active: bool) -> None:
+        """Shard the token-parallel layers' rows this step, or run every row.
+        The model state sets it before each step: a graph replay skips
+        `forward`, and its breaks read the layers' mode."""
         if self.token_parallel_step == active:
             return
         self.token_parallel_step = active
         for layer in islice(self.layers, self.start_layer, self.token_parallel_end):
             typing.cast(DeepseekV4DecoderLayer, layer).set_token_parallel_step(active)
+
+    def _replay_token_parallel(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+        input_ids: torch.Tensor | None,
+        pre_mix: torch.Tensor,
+        post_mix: torch.Tensor,
+        res_mix: torch.Tensor,
+        residual: torch.Tensor,
+    ) -> tuple[torch.Tensor, ...]:
+        """Hand the token-parallel layers' shards to the replay layers: only
+        the replay batch's rows gather when its first layer writes every row's
+        KV from the shards, else every row gathers."""
+        replay = self.decoder_replay_layers
+        assert replay is not None
+        replay_batch = replay.replay_batch
+        if replay_batch is not None and replay_batch.shard_write:
+            return self._replay_from_shards(
+                hidden_states,
+                positions,
+                input_ids,
+                pre_mix,
+                post_mix,
+                res_mix,
+                residual,
+            )
+        num_tokens = positions.shape[0]
+        hidden_states, residual, post_mix, res_mix, pre_mix = _per_dtype(
+            (hidden_states, residual, post_mix, res_mix, pre_mix),
+            lambda t: sp_all_gather(t)[:num_tokens],
+        )
+        return replay.run_eager(
+            hidden_states, positions, input_ids, pre_mix, post_mix, res_mix, residual
+        )
 
     def _replay_from_shards(
         self,
@@ -2422,6 +2480,9 @@ class DeepseekV41LLMForCausalLM(
     @property
     def token_parallel_prefixes(self) -> set[str]:
         return self.model.token_parallel_prefixes
+
+    def set_token_parallel_step(self, active: bool) -> None:
+        self.model.set_token_parallel_step(active)
 
     def forward(
         self,

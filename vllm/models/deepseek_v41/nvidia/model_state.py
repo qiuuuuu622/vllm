@@ -305,13 +305,29 @@ def token_parallel_cache_slot_mappings(
     return by_builder
 
 
+def graph_trim_threshold(
+    configured: int, window: int, token_parallel_min_tokens: int | None
+) -> int:
+    """The smallest PIECEWISE graph that breaks out to the replay batch: the
+    configured trim threshold, or the smallest token-parallel graph, whose
+    hand-off to the replay layers is a graph break anyway."""
+    if configured <= window:
+        raise ValueError(
+            "decoder_replay_trim_threshold must exceed the replay window "
+            f"of {window} tokens: smaller graphs have nothing to trim"
+        )
+    if token_parallel_min_tokens is None:
+        return configured
+    return min(configured, token_parallel_min_tokens)
+
+
 def _skip_tail_min_remaining(vllm_config: VllmConfig, window: int) -> int | None:
     """How many of a prompt's last tokens replay; None turns this off. A chunk ending
     before them replays one row (DeepInfer's clip_prefix), and rows they hold read
-    none before them. A chunk whose window reaches back past them must miss every
-    CUDA graph, as only an eager step's replay batch hides those rows
-    (`requires_eager`). The second window covers the few tokens MTP lookahead or
-    max_model_len shave off a chunk."""
+    none before them. A chunk whose window reaches back past them must run with a
+    replay batch, which hides those rows: eager, or in a PIECEWISE graph that
+    breaks out to one (`requires_eager`). The second window covers the few tokens
+    MTP lookahead or max_model_len shave off a chunk."""
     scheduler = vllm_config.scheduler_config
     spec = vllm_config.speculative_config
     draft_slots = dropped_drafts = 0
@@ -425,7 +441,8 @@ class DeepseekV41ModelState(DefaultModelState):
 
     request_inputs = ("lookback_token_ids",)
     request_history_inputs = request_inputs
-    split_prefill_dbo_min_tokens = 8192
+    # Any step the DBO threshold splits may split inside a prefill.
+    split_prefill_dbo_min_tokens = 0
 
     def __init__(
         self,
@@ -469,6 +486,7 @@ class DeepseekV41ModelState(DefaultModelState):
         from .model import token_parallel_min_tokens
 
         self.token_parallel_min_tokens = token_parallel_min_tokens(vllm_config)
+        self._token_parallel_step = False
         self._token_parallel_attn_groups: list[list[AttentionGroup]] | None = None
         self._token_parallel_staging = [
             _TokenParallelStaging.allocate(max_local_reqs)
@@ -514,17 +532,21 @@ class DeepseekV41ModelState(DefaultModelState):
                 or parallel_config.dbo_schedule == "all-reduce-overlap"
             )
         ):
-            threshold = compilation_config.decoder_replay_trim_threshold
-            if threshold <= layers.window:
-                raise ValueError(
-                    "decoder_replay_trim_threshold must exceed the replay window "
-                    f"of {layers.window} tokens: smaller graphs have nothing to trim"
-                )
+            layers.trim_threshold = graph_trim_threshold(
+                compilation_config.decoder_replay_trim_threshold,
+                layers.window,
+                self.token_parallel_min_tokens
+                if self.token_parallel_prefixes
+                else None,
+            )
             self.replay_cudagraphs = [
                 DecoderReplayCudaGraphManager(vllm_config, device, layers, ubatch_idx)
                 for ubatch_idx in range(num_ubatches)
             ]
-            layers.trim_threshold = threshold
+        # Prefill steps replay PIECEWISE graphs (see `requires_eager`).
+        self._piecewise_prefill = (
+            compilation_config.cudagraph_mode.mixed_mode() == CUDAGraphMode.PIECEWISE
+        )
         self._skip_tail_min_remaining: int | None = None
         if layers is not None:
             self._skip_tail_min_remaining = _skip_tail_min_remaining(
@@ -536,16 +558,20 @@ class DeepseekV41ModelState(DefaultModelState):
         prefill_len: np.ndarray,
         num_computed_prefill_tokens: np.ndarray,
         is_prefilling: np.ndarray,
+        num_tokens: int,
     ) -> bool:
         """A continuation chunk that starts before its prompt's tail ends its
         first window reads replay rows earlier chunks skipped
-        (`_skip_tail_min_remaining`), which only an eager step's replay batch
-        hides."""
+        (`_skip_tail_min_remaining`), which only a replay batch hides: eager
+        steps and PIECEWISE graphs that break out to one have it."""
         remaining = self._skip_tail_min_remaining
         if remaining is None:
             return False
-        assert self.decoder_replay_layers is not None
-        window = self.decoder_replay_layers.window
+        layers = self.decoder_replay_layers
+        assert layers is not None
+        if self._piecewise_prefill and layers.graph_uses_replay_batch(num_tokens):
+            return False
+        window = layers.window
         return bool(
             (
                 is_prefilling
@@ -675,13 +701,11 @@ class DeepseekV41ModelState(DefaultModelState):
             model_specific_attn_metadata=model_specific_attn_metadata,
         )
         shard_metadata: dict[str, Any] = {}
-        if (
-            self.token_parallel_prefixes
-            and input_batch.num_tokens_after_padding >= self.token_parallel_min_tokens
+        if self.token_parallel_prefixes and self._shards_rows(
+            input_batch.num_tokens_after_padding,
+            CUDAGraphMode.FULL if for_capture else cudagraph_mode,
+            ubatch_idx,
         ):
-            # Steps a CUDA graph covers run the token-parallel layers on every
-            # row (DeepseekV4Model.token_parallel_min_tokens).
-            assert cudagraph_mode == CUDAGraphMode.NONE and not for_capture
             shard_metadata = self._token_parallel_attn_metadata(
                 input_batch,
                 block_tables,
@@ -723,6 +747,21 @@ class DeepseekV41ModelState(DefaultModelState):
                     {prefix: shard_metadata[prefix] for prefix in layers.write_prefixes}
                 )
         return attn_metadata
+
+    def _shards_rows(
+        self, num_tokens: int, cudagraph_mode: CUDAGraphMode, ubatch_idx: int
+    ) -> bool:
+        """Whether this step shards the token-parallel layers' rows, which the
+        model's layers are set to: a graph replay runs no `forward` to set it.
+        A step's later microbatches keep its first one's choice."""
+        from .model import shards_token_parallel_rows
+
+        if ubatch_idx == 0:
+            self._token_parallel_step = shards_token_parallel_rows(
+                num_tokens, self.token_parallel_min_tokens, cudagraph_mode
+            )
+            self.model.set_token_parallel_step(self._token_parallel_step)
+        return self._token_parallel_step
 
     def _token_parallel_attn_metadata(
         self,
@@ -937,9 +976,10 @@ class DeepseekV41ModelState(DefaultModelState):
     ) -> None:
         """Set the replay layers' batch for this forward (microbatch), or none.
         Eager steps trim, or break out untrimmed when a replay graph fits;
-        captures and PIECEWISE graphs at the trim threshold or above break out
-        to a replay batch, trimmed or not; FULL and smaller PIECEWISE graphs keep
-        the whole batch. Under DP every rank replays if any does."""
+        captures and PIECEWISE graphs at the trim threshold or above (every
+        token-parallel one) break out to a replay batch, trimmed or not; FULL and
+        smaller PIECEWISE graphs keep the whole batch. Under DP every rank
+        replays if any does."""
         layers = self.decoder_replay_layers
         assert layers is not None
         layers.set_replay_batch(None, ubatch_idx)

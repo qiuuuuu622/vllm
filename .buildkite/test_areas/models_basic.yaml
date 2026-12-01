@@ -81,6 +81,7 @@ steps:
   - tests/models/test_deepseek_v4_vl.py
   - tests/models/test_deepseek_v41_decoder_replay_layers.py
   - tests/models/test_deepseek_v41_replay_batch.py
+  - tests/models/test_deepseek_v41_token_parallel_graphs.py
   - tests/models/test_deepseek_v41_pcp.py
   - tests/models/test_deepseek_v41_pipeline.py
   - tests/models/deepseek_v41/nvidia/test_fused_markov.py
@@ -114,6 +115,7 @@ steps:
       models/test_deepseek_v41_replay_start.py
       models/test_deepseek_v41_decoder_replay_layers.py
       models/test_deepseek_v41_replay_batch.py
+      models/test_deepseek_v41_token_parallel_graphs.py
       models/test_deepseek_v41_pcp.py
       models/test_deepseek_v41_pipeline.py
       models/deepseek_v41/nvidia/test_fused_markov.py

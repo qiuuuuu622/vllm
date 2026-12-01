@@ -136,9 +136,10 @@ class ModelState(ABC):
         prefill_len: np.ndarray,
         num_computed_prefill_tokens: np.ndarray,
         is_prefilling: np.ndarray,
+        num_tokens: int,
     ) -> bool:
-        """Whether a step of requests with these prompt lengths and progress
-        must run eager rather than replay a CUDA graph."""
+        """Whether a step of `num_tokens` tokens of requests with these prompt
+        lengths and progress must run eager rather than replay a CUDA graph."""
         return False
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:

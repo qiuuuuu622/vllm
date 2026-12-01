@@ -10,9 +10,11 @@ metadata and a forward context of its own, like a microbatch;
 under that context and scatters the outputs back to batch rows. FULL graphs and
 small PIECEWISE ones keep the layers on the whole batch; eager steps and larger
 PIECEWISE graphs break out to the replay batch, which may run in a graph of its
-own (decoder_replay_cudagraph.py). Each microbatch of a dual-batch-overlap step
-has a replay batch and graphs of its own, and takes one hand-off in the layers
-whether they run in a graph or eagerly, so microbatches stay in lockstep.
+own (decoder_replay_cudagraph.py). A token-parallel graph step runs its whole
+hand-off, whose gathers follow the step's rows, in that break. Each microbatch
+of a dual-batch-overlap step has a replay batch and graphs of its own, and
+takes one hand-off in the layers whether they run in a graph or eagerly, so
+microbatches stay in lockstep.
 """
 
 from collections.abc import Callable
@@ -85,11 +87,19 @@ class DecoderReplayLayers:
     def __call__(
         self, hidden_states: torch.Tensor | MoEOutput, *states: torch.Tensor | None
     ) -> tuple[torch.Tensor, ...]:
-        if self.uses_replay_batch():
+        if in_piecewise_cudagraph() and self.uses_replay_batch():
             # Outside the break, so a PIECEWISE graph captures it.
             self.write_batch_kv(hidden_states, *states)
-            if in_piecewise_cudagraph():
-                return self._run_in_graph_break(hidden_states, *states)
+            return self.run_in_graph_break(self._run, hidden_states, *states)
+        return self.run_eager(hidden_states, *states)
+
+    def run_eager(
+        self, hidden_states: torch.Tensor | MoEOutput, *states: torch.Tensor | None
+    ) -> tuple[torch.Tensor, ...]:
+        """Run the layers on the replay batch, after its first layer writes
+        every row's KV, or on the batch when none is set."""
+        if self.replay_batch is not None:
+            self.write_batch_kv(hidden_states, *states)
         with dbo_handoff_slot():
             return self._run(hidden_states, *states)
 
@@ -123,11 +133,15 @@ class DecoderReplayLayers:
         return self.trim_threshold is not None and num_tokens >= self.trim_threshold
 
     @eager_break_during_capture
-    def _run_in_graph_break(
-        self, hidden_states: torch.Tensor | MoEOutput, *states: torch.Tensor | None
+    def run_in_graph_break(
+        self,
+        run: Callable[..., tuple[torch.Tensor, ...]],
+        hidden_states: torch.Tensor | MoEOutput,
+        *states: torch.Tensor | None,
     ) -> tuple[torch.Tensor, ...]:
-        """A graph break: the outputs land in fixed buffers the next segment reads."""
-        outputs = self._run(hidden_states, *states)
+        """A graph break running `run`, which returns the replay layers' batch
+        rows: they land in fixed buffers the next segment reads."""
+        outputs = run(hidden_states, *states)
         if self._break_outputs is None:
             # Sized by the first call: the largest model graph is captured first.
             self._break_outputs = [torch.empty_like(out) for out in outputs]
