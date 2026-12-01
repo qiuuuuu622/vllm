@@ -406,3 +406,46 @@ def test_num_valid_tokens_bounds_stale_padding(dtype: torch.dtype):
         topk_ids=topk_ids,
     )
     assert unbounded[num_recv:].isnan().any(), "num_valid_tokens bound is load-bearing"
+
+
+@pytest.mark.parametrize("hidden_size", [512, 5120])
+@pytest.mark.parametrize("row_multiple", [1, 8])
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_residual_matches_separate_add(hidden_size: int, row_multiple: int):
+    """The fused residual add is bitwise the separate `sum + residual` (an
+    all-padding row takes the residual row), and output rows past the inputs
+    are written zero, as a reduce-scatter's row multiple pads them."""
+    set_random_seed(0)
+    device = "cuda"
+    num_tokens, top_k = 21, 6
+    dtype = torch.bfloat16
+
+    inputs = torch.randn(num_tokens, top_k, hidden_size, dtype=dtype, device=device)
+    topk_weights = torch.rand(num_tokens, top_k, dtype=torch.float32, device=device)
+    topk_ids = torch.randint(
+        0, NUM_EXPERTS, (num_tokens, top_k), dtype=torch.int32, device=device
+    )
+    topk_ids[torch.rand(num_tokens, top_k, device=device) < 0.3] = -1
+    topk_ids[3] = -1
+    inputs[topk_ids < 0] = float("nan")
+    residual = torch.randn(num_tokens, hidden_size, dtype=dtype, device=device)
+
+    summed = moe_fused_mul_sum(
+        inputs=inputs,
+        topk_weights=topk_weights,
+        outputs=torch.zeros(num_tokens, hidden_size, dtype=dtype, device=device),
+        topk_ids=topk_ids,
+    )
+    rows = -(-num_tokens // row_multiple) * row_multiple
+    fused = moe_fused_mul_sum(
+        inputs=inputs,
+        topk_weights=topk_weights,
+        outputs=torch.full(
+            (rows, hidden_size), float("nan"), dtype=dtype, device=device
+        ),
+        topk_ids=topk_ids,
+        residual=residual,
+    )
+
+    assert torch.equal(fused[:num_tokens], summed + residual)
+    assert torch.equal(fused[num_tokens:], torch.zeros_like(fused[num_tokens:]))

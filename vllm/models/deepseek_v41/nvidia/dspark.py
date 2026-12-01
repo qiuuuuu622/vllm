@@ -11,7 +11,7 @@ include the future query tokens in the top-k indices for each query token.
 """
 
 from collections.abc import Iterable, Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import regex as re
 import torch
@@ -74,6 +74,7 @@ from .model import (
     _linear_scale_param_name,
     _use_mega_gate,
     _use_sequence_parallel,
+    defer_moe_finalize,
     make_deepseek_v4_expert_params_mapping,
     maybe_init_gemm_rs,
     prepare_mega_gate_routing_metadata,
@@ -84,7 +85,6 @@ from .ops.mhc import (
     boundary_all_reduce,
     mhc_all_reduce_ready,
     supports_ampere_mhc_overlap,
-    supports_moe_all_reduce,
 )
 from .specialized_decode import decode_backend, register_draft
 from .specialized_decode.ampere import is_ampere
@@ -217,15 +217,14 @@ class DSparkDeepseekV4Model(nn.Module):
             )
             else quant_config
         )
-        # On SM12x a layer's MoE top-k finalize folds into the next boundary's
-        # all-reduce, as in the target model.
-        if (
-            supports_moe_all_reduce(current_vllm_config)
-            and vllm_config.lora_config is None
-        ):
-            for layer, successor in zip(self.layers, self.layers[1:]):
-                if successor.engram is None:
-                    layer.ffn.defer_finalize()
+        # On SM12x the layers leave their MoE finalize open, as in the target
+        # model; elsewhere the draft's layers finalize their own.
+        if vllm_config.lora_config is None:
+            defer_moe_finalize(
+                cast(list[DeepseekV4DecoderLayer], list(self.layers)),
+                None,
+                fuse_mhc_all_reduce=False,
+            )
         self.context_wkv_proj = MergedColumnParallelLinear(
             config.hidden_size,
             [config.head_dim] * self.num_dspark_layers,
