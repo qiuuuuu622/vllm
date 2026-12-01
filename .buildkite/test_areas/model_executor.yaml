@@ -102,8 +102,12 @@ steps:
   - vllm/model_executor/model_loader/reload/
   - vllm/model_executor/model_loader/utils.py
   - vllm/model_executor/model_loader/weight_checksum.py
+  - vllm/model_executor/model_loader/base_loader.py
   - vllm/model_executor/model_loader/weight_snapshot.py
+  - vllm/model_executor/model_loader/weight_snapshot_key.py
+  - vllm/model_executor/model_loader/weight_snapshot_save.py
   - vllm/model_executor/model_loader/weight_snapshot_state.py
+  - vllm/model_executor/model_loader/weight_snapshot_store.py
   - vllm/model_executor/model_loader/weight_utils.py
   - vllm/distributed/weight_transfer/
   - vllm/model_executor/utils.py

@@ -1,67 +1,313 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import hashlib
+import errno
 import os
 import shutil
 from dataclasses import dataclass
+from types import SimpleNamespace
+from typing import Any
 
 import msgspec
 import pytest
 import torch
 from torch import nn
 
-from vllm.model_executor.model_loader.weight_snapshot import _checkpoint
-from vllm.model_executor.model_loader.weight_snapshot_state import _walk, collect_state
+from vllm.config import AttentionConfig, KernelConfig, ParallelConfig
+from vllm.model_executor.model_loader import weight_snapshot_save
+from vllm.model_executor.model_loader.weight_snapshot import explain_miss
+from vllm.model_executor.model_loader.weight_snapshot_key import (
+    checkpoint_identity,
+    code_identity,
+    config_identity,
+    env_identity,
+)
+from vllm.model_executor.model_loader.weight_snapshot_save import save_snapshot
+from vllm.model_executor.model_loader.weight_snapshot_state import (
+    SnapshotState,
+    _walk,
+    collect_state,
+)
 from vllm.model_executor.model_loader.weight_snapshot_store import (
-    SCHEMA,
-    SnapshotManifest,
-    _publish_payload,
-    aligned,
-    payload_path,
+    blob_path,
+    load_blobs,
     read_manifest,
 )
 from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 
 
-def test_snapshot_rejects_a_truncated_rank_file(tmp_path):
-    path = tmp_path / "target" / "checkpoint-rank0.json"
-    path.parent.mkdir()
-    data = bytes(aligned(19))
-    digest = hashlib.sha256(data).hexdigest()
-    manifest = SnapshotManifest(SCHEMA, path.stem, digest, [{"nbytes": 19}], {}, {})
-    payload = payload_path(path, digest)
-    payload.parent.mkdir()
-    payload.write_bytes(data)
-    path.write_bytes(msgspec.json.encode(manifest))
+class OneRank:
+    """This rank, with peers that vote `peer_ok` and plan `peer_needs`."""
 
-    assert read_manifest(path) == (manifest, payload)
+    def __init__(self, peer_ok=(), peer_needs=()) -> None:
+        self.peer_ok = list(peer_ok)
+        self.peer_needs = peer_needs
 
-    with payload.open("r+b") as file:
+    def all(self, ok: bool) -> bool:
+        return ok and (self.peer_ok.pop(0) if self.peer_ok else True)
+
+    def gather(self, item):
+        file_system, _ = item
+        return [item] + [
+            (file_system if same else ("other-host", 1), need)
+            for same, need in self.peer_needs
+        ]
+
+
+def _state(**tensors: torch.Tensor) -> SnapshotState:
+    return SnapshotState(dict(sorted(tensors.items())), {})
+
+
+def _save(root, name, state, ranks=None):
+    path = root / "target" / f"{name}-rank0.json"
+    return path, save_snapshot(path, state, {}, {"name": name}, ranks or OneRank())
+
+
+def _files(root):
+    return sorted(str(p.relative_to(root)) for p in root.rglob("*") if p.is_file())
+
+
+def _serving(model_factors: dict, **overrides) -> tuple[Any, Any]:
+    """A config whose weight settings are DeepSeek V4.1 production's."""
+    model = SimpleNamespace(convert="none", compile_factors=lambda: model_factors)
+    config = SimpleNamespace(
+        speculative_config=None,
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=16384, max_num_seqs=16),
+        parallel_config=ParallelConfig(tensor_parallel_size=8),
+        kernel_config=KernelConfig(moe_backend="humming", linear_backend="b12x"),
+        attention_config=AttentionConfig(indexer_kv_dtype="fp8"),
+        engram_config=None,
+        offload_config=None,
+        cache_config=SimpleNamespace(cache_dtype="fp8"),
+    )
+    for name, value in overrides.items():
+        setattr(config, name, value)
+    return config, model
+
+
+PRODUCTION_MODEL = {
+    "hf_config": '{"architectures": ["DeepseekV41ForCausalLM"]}',
+    "dtype": "torch.bfloat16",
+    "quantization": "deepseek_v4_fp8",
+    "max_model_len": 1048576,
+    "model": "/model",
+    "max_logprobs": 20,
+    "generation_config": "vllm",
+    # A KV consumer (Mooncake kv_both) accepts pre-computed embeddings.
+    "mm_enable_mm_embeds": True,
+}
+
+
+def test_identity_leaves_serving_settings_out():
+    """The production prefill (NIXL + Mooncake) and its test copy (NIXL only)
+    load the same weights; the KV connector only flips frontend input options."""
+    production = config_identity(*_serving(PRODUCTION_MODEL), "target", "")
+    test_model = {**PRODUCTION_MODEL, "mm_enable_mm_embeds": False, "model": "/m"}
+    serving = _serving(
+        test_model,
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=8, enable_dbo=True, dbo_prefill_token_threshold=4096
+        ),
+        attention_config=AttentionConfig(
+            indexer_kv_dtype="fp8", flash_attn_max_num_splits_for_cuda_graph=8
+        ),
+    )
+    assert config_identity(*serving, "target", "") == production
+
+
+@pytest.mark.parametrize(
+    "model_factors,overrides",
+    [
+        ({**PRODUCTION_MODEL, "quantization": "fp8"}, {}),
+        ({**PRODUCTION_MODEL, "dtype": "torch.float16"}, {}),
+        ({**PRODUCTION_MODEL, "max_model_len": 262144}, {}),
+        (PRODUCTION_MODEL, {"parallel_config": ParallelConfig(tensor_parallel_size=4)}),
+        (PRODUCTION_MODEL, {"kernel_config": KernelConfig(moe_backend="triton")}),
+        (
+            PRODUCTION_MODEL,
+            {
+                "scheduler_config": SimpleNamespace(
+                    max_num_batched_tokens=8192, max_num_seqs=16
+                )
+            },
+        ),
+        (PRODUCTION_MODEL, {"cache_config": SimpleNamespace(cache_dtype="auto")}),
+    ],
+)
+def test_identity_follows_weight_settings(model_factors, overrides):
+    production = config_identity(*_serving(PRODUCTION_MODEL), "target", "")
+    changed = config_identity(*_serving(model_factors, **overrides), "target", "")
+    assert changed != production
+
+
+def test_code_identity_covers_weight_code_only(tmp_path):
+    package = tmp_path / "vllm"
+    (package / "model_executor").mkdir(parents=True)
+    (package / "entrypoints").mkdir()
+    layer = package / "model_executor" / "layer.py"
+    layer.write_text(
+        "import os\n"
+        "from vllm import envs\n"
+        "PAD = envs.VLLM_PAD\n"
+        'FLAG = os.environ.get("FOO_FLAG")\n'
+    )
+    server = package / "entrypoints" / "server.py"
+    server.write_text("import vllm.envs as envs\nPORT = envs.VLLM_SERVER_PORT\n")
+    (package / "_C.abi3.so").write_bytes(b"\0" * 8)
+
+    def identity():
+        code_identity.cache_clear()
+        return code_identity(package)
+
+    digest, names = identity()
+    assert names == {"VLLM_PAD", "FOO_FLAG"}
+    server.write_text("PORT = 8000\n")
+    assert identity()[0] == digest
+    layer.write_text(layer.read_text() + "SCALE = 2\n")
+    assert identity()[0] != digest
+    digest = identity()[0]
+    (package / "_C.abi3.so").write_bytes(b"\0" * 9)
+    assert identity()[0] != digest
+
+
+def test_env_identity_keeps_weight_switches(monkeypatch):
+    monkeypatch.setenv("VLLM_DSV41_MXFP8_KV", "1")
+    monkeypatch.setenv("VLLM_WEIGHT_SNAPSHOT_DIR", "/snapshots")
+    monkeypatch.setenv("VLLM_TEST_RAW_SWITCH", "1")
+    monkeypatch.setenv("TRITON_CACHE_DIR", "/root/.cache/triton")
+    monkeypatch.setenv("FOO_FLAG", "x")
+    names = frozenset(
+        {
+            "VLLM_DSV41_MXFP8_KV",
+            "VLLM_WEIGHT_SNAPSHOT_DIR",
+            "VLLM_TEST_RAW_SWITCH",
+            "TRITON_CACHE_DIR",
+            "FOO_FLAG",
+        }
+    )
+    assert env_identity(names) == {
+        "VLLM_DSV41_MXFP8_KV": True,
+        "VLLM_TEST_RAW_SWITCH": "1",
+        "FOO_FLAG": "x",
+    }
+
+
+def test_snapshot_roundtrip_writes_each_tensor_content_once(tmp_path):
+    weight = torch.arange(1000, dtype=torch.float32)
+    state = _state(a=weight, b=torch.ones(7, dtype=torch.bfloat16), c=weight.clone())
+    path, saved = _save(tmp_path, "one", state)
+    assert saved == (4000 + 14 + 4000, 4014)
+    assert len(list((tmp_path / "blobs").iterdir())) == 2
+
+    manifest = read_manifest(path)
+    restored = [torch.zeros_like(t) for t in state.tensors.values()]
+    load_blobs(tmp_path, manifest, restored)
+    for got, want in zip(restored, state.tensors.values()):
+        assert torch.equal(got, want)
+
+    # A rebuild that changes one tensor writes that tensor alone and shares
+    # the other blobs, inode and all.
+    changed = _state(a=weight, b=torch.full((7,), 2, dtype=torch.bfloat16), c=weight)
+    other, saved = _save(tmp_path, "two", changed)
+    assert saved.written == 14
+    first, second = read_manifest(path), read_manifest(other)
+    assert first.tensors[0].digest == second.tensors[0].digest
+    inode = blob_path(tmp_path, first.tensors[0].digest).stat().st_ino
+    assert blob_path(tmp_path, second.tensors[2].digest).stat().st_ino == inode
+
+
+def test_snapshot_rejects_a_truncated_blob(tmp_path):
+    path, _ = _save(tmp_path, "one", _state(a=torch.ones(19, dtype=torch.uint8)))
+    blob = blob_path(tmp_path, read_manifest(path).tensors[0].digest)
+    with blob.open("r+b") as file:
         file.truncate(18)
-    with pytest.raises(ValueError, match="Invalid weight snapshot length"):
+    with pytest.raises(ValueError, match="Missing or truncated"):
         read_manifest(path)
 
 
-def test_snapshot_reuses_the_payload_inode_across_configuration_keys(tmp_path):
+def test_full_disk_leaves_no_snapshot_and_keeps_serving(tmp_path, monkeypatch):
+    _, saved = _save(tmp_path, "old", _state(a=torch.ones(64, dtype=torch.uint8)))
+    before = {p: p.stat().st_ino for p in (tmp_path / "blobs").iterdir()}
+    real = weight_snapshot_save.NamedTemporaryFile
+
+    class FullDisk:
+        def __init__(self, **kwargs):
+            self.file = real(**kwargs)
+            self.name = self.file.name
+            self.written = 0
+
+        def write(self, data):
+            self.written += len(data)
+            if self.written > 4096:
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+            return self.file.write(data)
+
+        def __getattr__(self, name):
+            return getattr(self.file, name)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return self.file.__exit__(*exc)
+
+    monkeypatch.setattr(weight_snapshot_save, "NamedTemporaryFile", FullDisk)
+    state = _state(
+        a=torch.ones(64, dtype=torch.uint8),
+        b=torch.arange(1024, dtype=torch.int32),
+        c=torch.zeros(8192, dtype=torch.uint8),
+    )
+    path, saved = _save(tmp_path, "new", state)
+    assert saved is None
+    assert not path.exists()
+    assert {p: p.stat().st_ino for p in (tmp_path / "blobs").iterdir()} == before
+    assert _files(tmp_path) == ["blobs/" + p.name for p in before] + [
+        "target/old-rank0.json"
+    ]
+
+
+def test_ranks_publish_together(tmp_path):
+    state = _state(a=torch.arange(16, dtype=torch.int64))
+    # Every rank planned, another rank failed to write: nothing is published.
+    path, saved = _save(tmp_path, "one", state, OneRank(peer_ok=(True, False)))
+    assert saved is None and not path.exists()
+    assert _files(tmp_path) == []
+
+
+def test_space_check_skips_without_writing(tmp_path, monkeypatch, caplog_vllm):
+    usage = shutil._ntuple_diskusage(total=1000, used=850, free=150)
+    monkeypatch.setattr(weight_snapshot_save.shutil, "disk_usage", lambda _: usage)
+    # 64 bytes would leave 86, below the 100-byte reserve.
+    path, saved = _save(tmp_path, "one", _state(a=torch.ones(64, dtype=torch.uint8)))
+    assert saved is None and not path.exists()
+    assert _files(tmp_path) == []
+    assert "the ranks need 0.0 GiB" in caplog_vllm.text
+
+
+def test_space_check_counts_the_ranks_on_this_file_system(tmp_path, monkeypatch):
+    usage = shutil._ntuple_diskusage(total=1000, used=500, free=500)
+    monkeypatch.setattr(weight_snapshot_save.shutil, "disk_usage", lambda _: usage)
+    state = _state(a=torch.ones(64, dtype=torch.uint8))
+    # Ranks on another host write to their own disk.
+    _, saved = _save(tmp_path, "one", state, OneRank(peer_needs=[(False, 10**6)]))
+    assert saved is not None
+    # Ranks on this host share it: 64 + 400 leaves 36 of 500, below 100.
+    _, saved = _save(
+        tmp_path,
+        "two",
+        _state(a=torch.zeros(64, dtype=torch.uint8)),
+        OneRank(peer_needs=[(True, 400)]),
+    )
+    assert saved is None
+
+
+def test_explain_miss_names_the_changed_setting(tmp_path, caplog_vllm):
     directory = tmp_path / "target"
     directory.mkdir()
-    data = bytes(aligned(19))
-    digest = hashlib.sha256(data).hexdigest()
-    payload = payload_path(directory / "a.json", digest)
-    payload.parent.mkdir()
-    for key in ("a", "b"):
-        staged = tmp_path / key
-        staged.write_bytes(data)
-        _publish_payload(staged, payload, len(data))
-        staged.unlink()
-        manifest = SnapshotManifest(SCHEMA, key, digest, [{"nbytes": 19}], {}, {})
-        (directory / f"{key}.json").write_bytes(msgspec.json.encode(manifest))
-        if key == "a":
-            inode = payload.stat().st_ino
-    for key in ("a", "b"):
-        _, restored = read_manifest(directory / f"{key}.json")
-        assert restored.stat().st_ino == inode
+    saved = {"code": "a", "env": {"VLLM_X": True}, "config": {"limits": {"m": 1}}}
+    (directory / "old-rank0.json").write_bytes(msgspec.json.encode({"identity": saved}))
+    explain_miss(directory, "new-rank0", {**saved, "env": {"VLLM_X": False}})
+    assert "old-rank0, differs in env.VLLM_X" in caplog_vllm.text
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA memory")
@@ -98,15 +344,15 @@ def test_checkpoint_identity_survives_copies_that_keep_mtimes(tmp_path):
     for path in tar.iterdir():  # tar and scp -p keep whole seconds
         os.utime(path, (0, 1_792_241_011))
 
-    assert _checkpoint(str(dst)) == _checkpoint(str(src))
-    assert _checkpoint(str(tar)) == _checkpoint(str(src))
+    assert checkpoint_identity(str(dst)) == checkpoint_identity(str(src))
+    assert checkpoint_identity(str(tar)) == checkpoint_identity(str(src))
 
     # A rewrite is caught by its size or by its modification time in seconds.
     (tar / "config.json").write_text("{ }")
     os.utime(tar / "config.json", (0, 1_792_241_011))
-    assert _checkpoint(str(tar)) != _checkpoint(str(src))
+    assert checkpoint_identity(str(tar)) != checkpoint_identity(str(src))
     os.utime(dst / "config.json", (0, 1_792_241_012))
-    assert _checkpoint(str(dst)) != _checkpoint(str(src))
+    assert checkpoint_identity(str(dst)) != checkpoint_identity(str(src))
 
 
 def test_walk_traverses_slots_inherited_slots_unset_and_cycles():

@@ -131,28 +131,38 @@ class BaseModelLoader(ABC):
         self, vllm_config: VllmConfig, model_config: ModelConfig, prefix: str = ""
     ) -> nn.Module:
         """Load a model with the given configurations."""
-        device_config = vllm_config.device_config
-        load_config = vllm_config.load_config
-        load_device = (
-            device_config.device if load_config.device is None else load_config.device
-        )
-        target_device = torch.device(load_device)
-        with set_default_torch_dtype(model_config.dtype):
-            with target_device:
-                time_before_load = time.perf_counter()
-                model = self.create_model(
-                    vllm_config=vllm_config,
-                    model_config=model_config,
-                    prefix=prefix,
-                )
-                time_after_load = time.perf_counter()
-                logger.info_once(
-                    "Initializing model took %.6f seconds",
-                    time_after_load - time_before_load,
-                )
+        model = self.initialize(vllm_config, model_config, prefix)
+        return self.load_into(model, vllm_config, model_config)
 
+    def initialize(
+        self, vllm_config: VllmConfig, model_config: ModelConfig, prefix: str = ""
+    ) -> nn.Module:
+        """Build the model on the load device, before any weights load."""
+        with (
+            set_default_torch_dtype(model_config.dtype),
+            _load_device(vllm_config),
+        ):
+            time_before_load = time.perf_counter()
+            model = self.create_model(
+                vllm_config=vllm_config,
+                model_config=model_config,
+                prefix=prefix,
+            )
+            logger.info_once(
+                "Initializing model took %.6f seconds",
+                time.perf_counter() - time_before_load,
+            )
+        return model
+
+    def load_into(
+        self, model: nn.Module, vllm_config: VllmConfig, model_config: ModelConfig
+    ) -> nn.Module:
+        """Load this loader's weights into a model from `initialize` and
+        process them into kernel format."""
+        target_device = _load_device(vllm_config)
+        with set_default_torch_dtype(model_config.dtype):
             try:
-                logger.debug("Loading weights on %s ...", load_device)
+                logger.debug("Loading weights on %s ...", target_device)
                 if direct_reload_enabled():
                     track_loaded_params(model)  # what every update must load again
                 self.load_weights(model, model_config)
@@ -190,6 +200,13 @@ class BaseModelLoader(ABC):
         model = model.eval()
         bind_model_loader(model, self)
         return model
+
+
+def _load_device(vllm_config: VllmConfig) -> torch.device:
+    load_device = vllm_config.load_config.device
+    if load_device is None:
+        load_device = vllm_config.device_config.device
+    return torch.device(load_device)
 
 
 _MODEL_LOADERS: WeakKeyDictionary[nn.Module, BaseModelLoader] = WeakKeyDictionary()
