@@ -2217,27 +2217,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 batch_req_state.is_prefilling_np,
                 batch_req_state.prefill_runs_as_decode_np,
             )
-            min_tokens = self.model_state.split_prefill_dbo_min_tokens
-            if min_tokens is None:
-                alignment = self.ubatch_runner.recurrent_alignment
-            else:
-                split_prefill = (
-                    num_toks >= min_tokens
-                    and not self.use_dcp
-                    and not self.use_pp
-                    and not self.model_config.enable_prompt_embeds
-                    and current_platform.is_device_capability_family(120)
-                )
-                alignment = 1 if split_prefill else None
             mm_ranges = getattr(self.model_state, "mm_prefix_ranges", None)
             split_point = recurrent_split_point(
                 batch_req_state.num_scheduled_tokens,
                 batch_req_state.num_computed_prefill_tokens_np,
                 splittable,
-                alignment,
+                self.ubatch_runner.prefill_split_alignment,
                 spans=None
                 if mm_ranges is None
                 else [mm_ranges.get(req_id, ()) for req_id in batch_req_state.req_ids],
+                min_intra_req_tokens=self.ubatch_runner.prefill_split_min_req_tokens,
             )
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,

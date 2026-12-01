@@ -441,8 +441,6 @@ class DeepseekV41ModelState(DefaultModelState):
 
     request_inputs = ("lookback_token_ids",)
     request_history_inputs = request_inputs
-    # Any step the DBO threshold splits may split inside a prefill.
-    split_prefill_dbo_min_tokens = 0
 
     def __init__(
         self,

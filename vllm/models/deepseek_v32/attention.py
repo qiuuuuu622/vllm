@@ -834,11 +834,7 @@ class DeepseekV32Attention(MLAAttention):
                 )
             return
 
-        with dbo_handoff_slot(
-            self.impl.dcp_world_size > 1
-            and not self.use_pcp
-            and hasattr(self.impl, "forward_mqa_dcp_gathered")
-        ):
+        with dbo_handoff_slot(self.impl.dcp_world_size > 1 and not self.use_pcp):
             if num_actual == 0:
                 if output_qa is not None:
                     output_qa.data.zero_()
