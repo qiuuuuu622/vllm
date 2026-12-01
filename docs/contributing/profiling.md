@@ -50,8 +50,8 @@ different sessions do not overwrite each other.
     Only send a few requests through vLLM when profiling, as the traces can get quite large. Also, no need to untar the traces, they can be viewed directly.
 
 !!! tip
-    To stop the profiler - it flushes out all the profile trace files to the directory. This takes time, for example for about 100 requests worth of data for a llama 70b, it takes about 10 minutes to flush out on a H100.
-    The engine client waits for this flush to complete without timing out, so simply allow the stop call to run to completion.
+    Stopping the profiler pauses the engine while each worker collects its trace, saves it as `<name>.<id>.pt.trace.json` and builds the enabled summary tables; this grows with the trace size. The engine client waits for this without timing out, so simply allow the stop call to run to completion.
+    With `torch_profiler_use_gzip`, a background process then replaces each file with `<name>.<id>.pt.trace.json.gz`, so the `.gz` files appear some seconds after the stop call returns. If compression is interrupted, the complete `.json` file remains.
 
 ### Example commands and usage
 
