@@ -127,6 +127,71 @@ def fused_q_cutedsl(
     )
 
 
+def is_fused_indexer_q_cutedsl_supported(
+    index_q: torch.Tensor,
+    idx_rope_cache: torch.Tensor,
+    idx_weights: torch.Tensor,
+) -> bool:
+    return (
+        current_platform.has_device_capability(100)
+        and index_q.dtype == torch.bfloat16
+        and index_q.ndim == 3
+        and index_q.shape[1] % 16 == 0
+        and index_q.shape[-1] == 128
+        and index_q.stride(2) == 1
+        and index_q.stride(1) % 16 == 0
+        and index_q.stride(0) % 16 == 0
+        and idx_rope_cache.shape[-1] == 64
+        and idx_rope_cache.dtype in (torch.float32, torch.bfloat16)
+        and idx_rope_cache.stride(1) == 1
+        and idx_rope_cache.stride(0) % 8 == 0
+        and idx_weights.dtype in _TORCH_TO_CUTE_DTYPE
+        and idx_weights.stride(1) == 1
+        and idx_weights.stride(0) % 8 == 0
+    )
+
+
+def fused_indexer_q_cutedsl(
+    positions: torch.Tensor,
+    idx_q: torch.Tensor,
+    idx_rope_cache: torch.Tensor,
+    idx_weights: torch.Tensor,
+    idx_weights_softmax_scale: float,
+    idx_weights_head_scale: float,
+    idx_q_fp8: torch.Tensor,
+    idx_weights_out: torch.Tensor,
+    index_rope_interleave: bool = True,
+) -> None:
+    _, num_idx_heads, idx_dim = idx_q.shape
+    idx_rope_type = _TORCH_TO_CUTE_DTYPE[idx_rope_cache.dtype]
+    idx_weights_type = _TORCH_TO_CUTE_DTYPE[idx_weights.dtype]
+    compiled = FusedQKernel.compile(
+        64,
+        0,
+        0,
+        None,
+        idx_dim,
+        num_idx_heads,
+        idx_rope_type,
+        idx_weights_type,
+        index_rope_interleave,
+    )
+    compiled(
+        positions,
+        None,
+        None,
+        None,
+        None,
+        None,
+        idx_q,
+        idx_rope_cache,
+        idx_weights,
+        idx_q_fp8,
+        idx_weights_out,
+        float(idx_weights_softmax_scale * idx_weights_head_scale),
+    )
+
+
 class FusedQKernel:
     def __init__(
         self,
@@ -175,7 +240,9 @@ class FusedQKernel:
         stream: CUstream,
     ):
         num_tokens = positions.shape[0]
-        if cutlass.const_expr(self.idx_dim == 0):
+        if cutlass.const_expr(self.num_heads == 0):
+            grid = (num_tokens, self.num_ctas_per_idx_tok, 1)
+        elif cutlass.const_expr(self.idx_dim == 0):
             grid = (num_tokens, self.num_ctas_per_tok, 1)
         else:
             num_mqa_ctas = num_tokens * self.num_ctas_per_tok
@@ -218,7 +285,20 @@ class FusedQKernel:
         idx_weights_out: cute.Tensor,
         weight_scale: Float32,
     ):
-        if cutlass.const_expr(self.idx_dim == 0):
+        if cutlass.const_expr(self.num_heads == 0):
+            token_id, group_id, _ = cute.arch.block_idx()
+            self.indexer(
+                positions,
+                idx_q,
+                idx_q_rope_cache,
+                idx_weights,
+                idx_q_fp8,
+                idx_weights_out,
+                weight_scale,
+                token_id,
+                group_id,
+            )
+        elif cutlass.const_expr(self.idx_dim == 0):
             token_id, group_id, _ = cute.arch.block_idx()
             self.mqa(
                 positions,
@@ -492,7 +572,7 @@ class FusedQKernel:
         rope_dim: int,
         nope_dim: int,
         num_heads: int,
-        rope_type: type[cutlass.Numeric],
+        rope_type: type[cutlass.Numeric] | None,
         idx_dim: int,
         num_idx_heads: int,
         idx_rope_type: type[cutlass.Numeric] | None,
@@ -503,23 +583,31 @@ class FusedQKernel:
         max_pos = cute.sym_int()
 
         positions = _make_fake_tensor(Int64, (num_tokens,), divisibility=1)
-        q_pe = _make_fake_tensor(
-            BFloat16, (num_tokens, num_heads, rope_dim), divisibility=16
-        )
-        rope_cache = _make_fake_tensor(rope_type, (max_pos, rope_dim), divisibility=8)
-        ql_nope = (
-            _make_fake_tensor(
-                BFloat16, (num_tokens, num_heads, nope_dim), divisibility=16
+        if num_heads > 0:
+            assert rope_type is not None
+            q_pe = _make_fake_tensor(
+                BFloat16, (num_tokens, num_heads, rope_dim), divisibility=16
             )
-            if nope_dim
-            else None
-        )
-        q_scale = _make_fake_tensor(Float32, (1,), divisibility=4) if nope_dim else None
-        mqa_output = _make_fake_tensor(
-            Float8E4M3FN if nope_dim else BFloat16,
-            (num_tokens, num_heads, nope_dim + rope_dim),
-            divisibility=16,
-        )
+            rope_cache = _make_fake_tensor(
+                rope_type, (max_pos, rope_dim), divisibility=8
+            )
+            ql_nope = (
+                _make_fake_tensor(
+                    BFloat16, (num_tokens, num_heads, nope_dim), divisibility=16
+                )
+                if nope_dim
+                else None
+            )
+            q_scale = (
+                _make_fake_tensor(Float32, (1,), divisibility=4) if nope_dim else None
+            )
+            mqa_output = _make_fake_tensor(
+                Float8E4M3FN if nope_dim else BFloat16,
+                (num_tokens, num_heads, nope_dim + rope_dim),
+                divisibility=16,
+            )
+        else:
+            q_pe = rope_cache = ql_nope = q_scale = mqa_output = None
 
         if idx_rope_type is not None:
             index_q = _make_fake_tensor(

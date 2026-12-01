@@ -40,7 +40,7 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu_worker import Worker
 
 logger = init_logger(__name__)
-DCP_TOPK_PCIE_CACHE_SCHEMA_VERSION = 1
+DCP_TOPK_PCIE_CACHE_SCHEMA_VERSION = 2
 _RunnerFn = Callable[[torch.Tensor, torch.Tensor, torch.Tensor], None]
 
 
@@ -51,6 +51,7 @@ class DCPTopkMergeSpec:
     id_bits: int
     wire_score_bits: int = 0
     local_id_bits: int = 0
+    owner_filtered: bool = False
 
 
 def _parse_bool_curve(raw: Any) -> StrategyCurve[bool] | None:
@@ -176,6 +177,7 @@ def _benchmark_buckets(
                     wire_score_bits=spec.wire_score_bits,
                     local_id_bits=spec.local_id_bits,
                     out=ob,
+                    owner_filtered=spec.owner_filtered,
                 )
 
             def _run_rep(
@@ -233,6 +235,7 @@ def calibrate_dcp_topk_pcie_sharded(
         "score_bits": spec.score_bits,
         "id_bits": spec.id_bits,
         "cp_interleave": spec.cp_interleave,
+        "owner_filtered": spec.owner_filtered,
         "fi_pcie_ipc_ag_caps": sorted(ag_caps.items()),
         "probe_tokens": list(probe_tokens),
     }
@@ -324,6 +327,14 @@ def warmup_dcp_topk_pcie_sharded_policy(worker: Worker) -> None:
     capture_sizes = getattr(
         worker.vllm_config.compilation_config, "cudagraph_capture_sizes", None
     )
+    use_owner_filtered = (
+        getattr(
+            getattr(worker.vllm_config, "attention_config", None),
+            "hisparse_config",
+            None,
+        )
+        is None
+    )
     seen: set[tuple[Any, ...]] = set()
     for mod in (m for model in models for m in model.modules()):
         if isinstance(mod, SparseAttnIndexer):
@@ -335,6 +346,7 @@ def warmup_dcp_topk_pcie_sharded_policy(worker: Worker) -> None:
                 continue
             select_k, num_pos = mod.topk_tokens, mod.max_model_len
             interleave = mod._parallel_config.cp_kv_cache_interleave_size
+            owner_filtered = use_owner_filtered
         elif (
             kpool_cls is not None
             and isinstance(mod, kpool_cls)
@@ -346,6 +358,7 @@ def warmup_dcp_topk_pcie_sharded_policy(worker: Worker) -> None:
             num_pos = mod.max_pool_len
             raw_il = mod.cp_kv_cache_interleave_size
             interleave = raw_il // kpool_cfg if kpool_cfg > 1 else raw_il
+            owner_filtered = False
         else:
             continue
         dcp_group = get_dcp_group()
@@ -359,6 +372,7 @@ def warmup_dcp_topk_pcie_sharded_policy(worker: Worker) -> None:
             id_bits=dcp_topk_id_bits(num_pos),
             wire_score_bits=cspec.wire_score_bits if cspec else 0,
             local_id_bits=cspec.local_id_bits if cspec else 0,
+            owner_filtered=owner_filtered,
         )
         geom = (dcp_group.unique_name, select_k, compact, spec)
         if geom in seen:

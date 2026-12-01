@@ -959,64 +959,235 @@ def _fused_q_kernel(
             return
         if head_idx >= NUM_INDEX_Q_HEADS:
             return
+        _indexer_q_rope_quant(
+            pos_ptr,
+            index_q_ptr,
+            index_q_stride0,
+            index_q_stride1,
+            index_q_cos_sin_ptr,
+            index_q_cos_sin_stride,
+            index_q_fp8_ptr,
+            index_q_fp8_stride0,
+            index_q_fp8_stride1,
+            index_weights_ptr,
+            index_weights_stride,
+            index_weights_softmax_scale,
+            index_weights_head_scale,
+            index_weights_out_ptr,
+            index_weights_out_stride,
+            tok_idx,
+            head_idx,
+            INDEX_Q_HALF_ROT_DIM=INDEX_Q_HALF_ROT_DIM,
+            INDEX_Q_HEAD_DIM=INDEX_Q_HEAD_DIM,
+            INDEX_ROPE_INTERLEAVE=INDEX_ROPE_INTERLEAVE,
+            FP8_MAX=FP8_MAX,
+            USE_FNUZ=USE_FNUZ,
+        )
 
-        pos = tl.load(pos_ptr + tok_idx)
-        index_q_block = tl.arange(0, INDEX_Q_HEAD_DIM)
-        iq_base = index_q_ptr + tok_idx * index_q_stride0 + head_idx * index_q_stride1
-        index_q = tl.load(iq_base + index_q_block).to(tl.float32)
 
-        # RoPE in registers (interleaved for GLM-5.2, NeoX for DeepSeek-V3.2),
-        # gathering the rotation partner from the read-only input.
-        in_rope = index_q_block < 2 * INDEX_Q_HALF_ROT_DIM
-        if INDEX_ROPE_INTERLEAVE:
-            cos_idx = index_q_block // 2
-            partner_offs = tl.where(in_rope, index_q_block ^ 1, index_q_block)
-            sign = tl.where(index_q_block % 2 == 0, -1.0, 1.0)
-        else:
-            cos_idx = index_q_block % INDEX_Q_HALF_ROT_DIM
-            partner_offs = tl.where(
-                in_rope, index_q_block ^ INDEX_Q_HALF_ROT_DIM, index_q_block
+@triton.jit
+def _indexer_q_rope_quant(
+    pos_ptr,
+    index_q_ptr,
+    index_q_stride0,
+    index_q_stride1,
+    index_q_cos_sin_ptr,
+    index_q_cos_sin_stride,
+    index_q_fp8_ptr,
+    index_q_fp8_stride0,
+    index_q_fp8_stride1,
+    index_weights_ptr,
+    index_weights_stride,
+    index_weights_softmax_scale,
+    index_weights_head_scale,
+    index_weights_out_ptr,
+    index_weights_out_stride,
+    tok_idx,
+    head_idx,
+    INDEX_Q_HALF_ROT_DIM: tl.constexpr,
+    INDEX_Q_HEAD_DIM: tl.constexpr,
+    INDEX_ROPE_INTERLEAVE: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+    USE_FNUZ: tl.constexpr,
+):
+    pos = tl.load(pos_ptr + tok_idx)
+    index_q_block = tl.arange(0, INDEX_Q_HEAD_DIM)
+    iq_base = index_q_ptr + tok_idx * index_q_stride0 + head_idx * index_q_stride1
+    index_q = tl.load(iq_base + index_q_block).to(tl.float32)
+
+    in_rope = index_q_block < 2 * INDEX_Q_HALF_ROT_DIM
+    if INDEX_ROPE_INTERLEAVE:
+        cos_idx = index_q_block // 2
+        partner_offs = tl.where(in_rope, index_q_block ^ 1, index_q_block)
+        sign = tl.where(index_q_block % 2 == 0, -1.0, 1.0)
+    else:
+        cos_idx = index_q_block % INDEX_Q_HALF_ROT_DIM
+        partner_offs = tl.where(
+            in_rope, index_q_block ^ INDEX_Q_HALF_ROT_DIM, index_q_block
+        )
+        sign = tl.where(index_q_block < INDEX_Q_HALF_ROT_DIM, -1.0, 1.0)
+    cos_full = tl.load(
+        index_q_cos_sin_ptr + pos * index_q_cos_sin_stride + cos_idx,
+        mask=in_rope,
+        other=1.0,
+    ).to(tl.float32)
+    sin_full = tl.load(
+        index_q_cos_sin_ptr
+        + pos * index_q_cos_sin_stride
+        + INDEX_Q_HALF_ROT_DIM
+        + cos_idx,
+        mask=in_rope,
+        other=0.0,
+    ).to(tl.float32)
+    partner = tl.load(iq_base + partner_offs).to(tl.float32)
+    roped = index_q * cos_full + sign * partner * sin_full
+    index_q = tl.where(in_rope, roped, index_q)
+
+    index_q_fp8, index_q_scale = _fp8_ue8m0_quantize(index_q, FP8_MAX, USE_FNUZ)
+    tl.store(
+        index_q_fp8_ptr
+        + tok_idx * index_q_fp8_stride0
+        + head_idx * index_q_fp8_stride1
+        + index_q_block,
+        index_q_fp8,
+    )
+
+    index_weights = tl.load(
+        index_weights_ptr + tok_idx * index_weights_stride + head_idx
+    ).to(tl.float32)
+    index_weights *= index_q_scale
+    index_weights *= index_weights_softmax_scale
+    index_weights *= index_weights_head_scale
+    tl.store(
+        index_weights_out_ptr + tok_idx * index_weights_out_stride + head_idx,
+        index_weights,
+    )
+
+
+@triton.jit
+def _fused_indexer_q_kernel(
+    pos_ptr,
+    index_q_ptr,
+    index_q_stride0,
+    index_q_stride1,
+    index_q_cos_sin_ptr,
+    index_q_cos_sin_stride,
+    INDEX_Q_HALF_ROT_DIM: tl.constexpr,
+    index_q_fp8_ptr,
+    index_q_fp8_stride0,
+    index_q_fp8_stride1,
+    INDEX_Q_HEAD_DIM: tl.constexpr,
+    index_weights_ptr,
+    index_weights_stride,
+    index_weights_softmax_scale,
+    index_weights_head_scale,
+    index_weights_out_ptr,
+    index_weights_out_stride,
+    INDEX_ROPE_INTERLEAVE: tl.constexpr,
+    USE_PDL: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+    USE_FNUZ: tl.constexpr,
+):
+    tok_idx = tl.program_id(0).to(tl.int64)
+    head_idx = tl.program_id(1).to(tl.int64)
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
+    _indexer_q_rope_quant(
+        pos_ptr,
+        index_q_ptr,
+        index_q_stride0,
+        index_q_stride1,
+        index_q_cos_sin_ptr,
+        index_q_cos_sin_stride,
+        index_q_fp8_ptr,
+        index_q_fp8_stride0,
+        index_q_fp8_stride1,
+        index_weights_ptr,
+        index_weights_stride,
+        index_weights_softmax_scale,
+        index_weights_head_scale,
+        index_weights_out_ptr,
+        index_weights_out_stride,
+        tok_idx,
+        head_idx,
+        INDEX_Q_HALF_ROT_DIM=INDEX_Q_HALF_ROT_DIM,
+        INDEX_Q_HEAD_DIM=INDEX_Q_HEAD_DIM,
+        INDEX_ROPE_INTERLEAVE=INDEX_ROPE_INTERLEAVE,
+        FP8_MAX=FP8_MAX,
+        USE_FNUZ=USE_FNUZ,
+    )
+
+
+def fused_indexer_q(
+    positions: torch.Tensor,
+    index_q: torch.Tensor,
+    index_q_cos_sin_cache: torch.Tensor,
+    index_weights: torch.Tensor,
+    index_weights_softmax_scale: float,
+    index_weights_head_scale: float,
+    *,
+    index_rope_interleave: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """RoPE + ue8m0 FP8 quantize indexer queries and scale indexer weights."""
+    assert positions.ndim == 1 and positions.dtype == torch.int64
+    assert index_q.ndim == 3
+    assert index_q_cos_sin_cache.ndim == 2
+    assert index_weights.ndim == 2
+    index_q_fp8 = torch.empty_like(index_q, dtype=_FP8_DTYPE)
+    index_weights_out = torch.empty_like(index_weights, dtype=torch.float32)
+
+    if current_platform.is_cuda():
+        from vllm.models.deepseek_v32.nvidia.ops.fused_q_cutedsl import (
+            fused_indexer_q_cutedsl,
+            is_fused_indexer_q_cutedsl_supported,
+        )
+
+        if is_fused_indexer_q_cutedsl_supported(
+            index_q, index_q_cos_sin_cache, index_weights
+        ):
+            fused_indexer_q_cutedsl(
+                positions,
+                index_q,
+                index_q_cos_sin_cache,
+                index_weights,
+                index_weights_softmax_scale,
+                index_weights_head_scale,
+                index_q_fp8,
+                index_weights_out,
+                index_rope_interleave=index_rope_interleave,
             )
-            sign = tl.where(index_q_block < INDEX_Q_HALF_ROT_DIM, -1.0, 1.0)
-        cos_full = tl.load(
-            index_q_cos_sin_ptr + pos * index_q_cos_sin_stride + cos_idx,
-            mask=in_rope,
-            other=1.0,
-        ).to(tl.float32)
-        sin_full = tl.load(
-            index_q_cos_sin_ptr
-            + pos * index_q_cos_sin_stride
-            + INDEX_Q_HALF_ROT_DIM
-            + cos_idx,
-            mask=in_rope,
-            other=0.0,
-        ).to(tl.float32)
-        partner = tl.load(iq_base + partner_offs).to(tl.float32)
-        roped = index_q * cos_full + sign * partner * sin_full
-        index_q = tl.where(in_rope, roped, index_q)
+            return index_q_fp8, index_weights_out
 
-        # Index Q Quantize (from registers)
-        index_q_fp8, index_q_scale = _fp8_ue8m0_quantize(index_q, FP8_MAX, USE_FNUZ)
-        tl.store(
-            index_q_fp8_ptr
-            + tok_idx * index_q_fp8_stride0
-            + head_idx * index_q_fp8_stride1
-            + index_q_block,
-            index_q_fp8,
-        )
-
-        # Index weights update
-        index_weights = tl.load(
-            index_weights_ptr + tok_idx * index_weights_stride + head_idx
-        )
-        index_weights = index_weights.to(tl.float32)
-        index_weights *= index_q_scale
-        index_weights *= index_weights_softmax_scale
-        index_weights *= index_weights_head_scale
-        tl.store(
-            index_weights_out_ptr + tok_idx * index_weights_out_stride + head_idx,
-            index_weights,
-        )
+    use_pdl = current_platform.is_arch_support_pdl()
+    pdl_kwargs = (
+        {"USE_PDL": use_pdl, "launch_pdl": True} if use_pdl else {"USE_PDL": use_pdl}
+    )
+    _fused_indexer_q_kernel[(positions.shape[0], index_q.shape[1])](
+        positions,
+        index_q,
+        index_q.stride(0),
+        index_q.stride(1),
+        index_q_cos_sin_cache,
+        index_q_cos_sin_cache.stride(0),
+        index_q_cos_sin_cache.shape[-1] // 2,
+        index_q_fp8,
+        index_q_fp8.stride(0),
+        index_q_fp8.stride(1),
+        index_q.shape[2],
+        index_weights,
+        index_weights.stride(0),
+        index_weights_softmax_scale,
+        index_weights_head_scale,
+        index_weights_out,
+        index_weights_out.stride(0),
+        INDEX_ROPE_INTERLEAVE=index_rope_interleave,
+        FP8_MAX=_FP8_MAX,
+        USE_FNUZ=_USE_FNUZ,
+        **pdl_kwargs,
+        num_warps=1,
+    )
+    return index_q_fp8, index_weights_out
 
 
 def fused_q(
