@@ -459,6 +459,7 @@ def calibrate_dcp_combine_policy(
         "fi_pcie_ipc_ag_caps": sorted(ag_caps.items()),
         "overlap_lse_ag": bool(envs.VLLM_DCP_OVERLAP_LSE_AG),
         "v_first_int8_rs": int8_rs_ws is not None,
+        "v_first_int8_rs_version": 2,
         "v_first_int8_rs_max_tokens": (
             int(int8_rs_ws.max_tokens) if int8_rs_ws is not None else 0
         ),

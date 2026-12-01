@@ -182,10 +182,15 @@ class PcieSubgroupBarrierKernel(
         num_peers: int | None = None,
         advance_seq: bool | None = None,
         ordered_4plus4: bool | None = None,
+        world_size: int | None = None,
     ) -> list[CompileKey]:
         import vllm.envs as envs
 
-        w = vllm_config.parallel_config.decode_context_parallel_size
+        w = (
+            int(world_size)
+            if world_size is not None
+            else int(vllm_config.parallel_config.decode_context_parallel_size)
+        )
         if w <= 1 or not envs.VLLM_DCP_V_FIRST_INT8_RS or envs.VLLM_BATCH_INVARIANT:
             return []
         pdl = current_platform.is_arch_support_pdl()
@@ -198,11 +203,11 @@ class PcieSubgroupBarrierKernel(
                 max_spins=_DEFAULT_MAX_SPINS,
                 launch_pdl=pdl,
             )
-        pairs: list[tuple[int, bool]] = []
+        # Always warm the W-peer barrier for 1-shot PCIe IPC LSE AllGather
+        # (and Direct Stage-1 RS), plus 4+4 intra-socket & partner barriers.
+        pairs: list[tuple[int, bool]] = [(w, True)]
         if w == 8 and ordered_4plus4 is not False:
             pairs.extend(((4, True), (1, False)))
-        if w != 8 or ordered_4plus4 is not True:
-            pairs.append((w, True))
         keys: list[PcieSubgroupBarrierKernel.CompileKey] = []
         for peers, adv in pairs:
             keys.extend(

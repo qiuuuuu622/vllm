@@ -56,14 +56,14 @@ def _fused_int8_reduce_transpose_kernel(
     max_t = max_tokens.to(tl.int64)
     slot = ((tl.load(write_seq) - 1) & 1).to(tl.int64)
     if HIERARCHICAL:
-        partial = tl.load(local_partial_fp32 + (h_local * max_t + b) * HEAD_DIM + d)
-        row = (slot * H_LOCAL + h_local) * max_t + b
+        partial = tl.load(local_partial_fp32 + (b * H_LOCAL + h_local) * HEAD_DIM + d)
+        row = (slot * max_t + b) * H_LOCAL + h_local
         q2 = tl.load(local_data + row * HEAD_DIM + d).to(tl.float32)
         acc = partial + q2 * tl.load(local_scale + row)
     else:
         acc = tl.zeros([HEAD_DIM], dtype=tl.float32)
         for r in tl.static_range(WORLD_SIZE):
-            row = ((slot * WORLD_SIZE + r) * H_LOCAL + h_local) * max_t + b
+            row = ((slot * WORLD_SIZE + r) * max_t + b) * H_LOCAL + h_local
             q_r = tl.load(local_data + row * HEAD_DIM + d).to(tl.float32)
             acc += q_r * tl.load(local_scale + row)
     off = b * out_stride_b.to(tl.int64) + h_local * out_stride_h.to(tl.int64) + d
@@ -107,20 +107,20 @@ class FusedInt8IntraReduceCrossSendKernel(
         slot = ((tl.load(write_seq) - 1) & 1).to(tl.int64)
         acc = tl.zeros([HEAD_DIM], dtype=tl.float32)
         for r in tl.static_range(4):
-            row = (((slot * 4 + r) * 2 + half) * H_LOCAL + h_local) * max_t + b
+            row = (((slot * 4 + r) * 2 + half) * max_t + b) * H_LOCAL + h_local
             q_r = tl.load(local_s1_data + row * HEAD_DIM + d).to(tl.float32)
             acc += q_r * tl.load(local_s1_scale + row)
         if half == 0:
-            tl.store(local_partial_fp32 + (h_local * max_t + b) * HEAD_DIM + d, acc)
+            tl.store(local_partial_fp32 + (b * H_LOCAL + h_local) * HEAD_DIM + d, acc)
         else:
             q, scale = _quantize_row_int8(acc)
-            dst = (slot * H_LOCAL + h_local) * max_t + b
+            dst = (slot * max_t + b) * H_LOCAL + h_local
             u64p = tl.pointer_type(tl.uint64)
             d_base = tl.load(partner_s2_data_ptr.to(u64p)).to(tl.pointer_type(tl.int8))
             s_base = tl.load(partner_s2_scale_ptr.to(u64p)).to(
                 tl.pointer_type(tl.float32)
             )
-            tl.store(d_base + dst * HEAD_DIM + d, q)
+            tl.store(tl.multiple_of(d_base + dst * HEAD_DIM + d, 16), q)
             tl.store(s_base + dst, scale)
         if launch_pdl:
             tl.extra.cuda.gdc_launch_dependents()

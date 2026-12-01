@@ -17,22 +17,22 @@ from vllm.distributed.device_communicators.pcie_dma_pairwise import (
 )
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.v1.attention.ops.dcp_v_first_int8_rs_barrier import pcie_subgroup_barrier
 from vllm.v1.attention.ops.dcp_v_first_int8_rs_kernels import (
+    _FUSED_LSE_INT8_DIRECT_SCATTER_KERNEL,
+    _FUSED_LSE_INT8_SCATTER_STAGE1_KERNEL,
+)
+from vllm.v1.attention.ops.dcp_v_first_int8_rs_lse import _LSE_DIRECT_AG_SCATTER_KERNEL
+from vllm.v1.attention.ops.dcp_v_first_int8_rs_reduce import (
     _FUSED_INT8_DIRECT_REDUCE_TRANSPOSE_KERNEL,
     _FUSED_INT8_FINAL_ADD_TRANSPOSE_KERNEL,
     _FUSED_INT8_INTRA_REDUCE_CROSS_SEND_KERNEL,
-    _FUSED_LSE_INT8_DIRECT_SCATTER_KERNEL,
-    _FUSED_LSE_INT8_SCATTER_STAGE1_KERNEL,
-    pcie_subgroup_barrier,
 )
 from vllm.v1.attention.ops.dcp_v_first_int8_rs_topology import (
-    _ORDERED_4PLUS4_CACHE as _ORDERED_4PLUS4_CACHE,
-)
-from vllm.v1.attention.ops.dcp_v_first_int8_rs_topology import (
-    _TOPOLOGY_CACHE as _TOPOLOGY_CACHE,
-)
-from vllm.v1.attention.ops.dcp_v_first_int8_rs_topology import (
+    _bind_slab_buffers,
+    _compute_slab_layout,
     _detect_ordered_4plus4,
+    _Int8RSSlabMixin,
     clear_topology_caches,
     dcp_v_first_int8_rs_enabled,
     is_pcie_v_first_int8_rs_topology,
@@ -44,16 +44,11 @@ from vllm.v1.attention.ops.dcp_v_first_int8_rs_topology import (
 logger = init_logger(__name__)
 
 MAX_PCIE_V_FIRST_INT8_RS_TOKENS = 512
-_ALIGN = 256
 _WORKSPACE_CACHE: dict[tuple[str, int, int, int], PcieVFirstInt8RSWorkspace | None] = {}
 
 
-def _align(n: int) -> int:
-    return (n + _ALIGN - 1) & -_ALIGN
-
-
-class PcieVFirstInt8RSWorkspace:
-    """Double-buffered CUDA IPC workspace for fused LSE-weighted INT8 RS."""
+class PcieVFirstInt8RSWorkspace(_Int8RSSlabMixin):
+    """Double-buffered CUDA IPC workspace for 1-shot LSE AG + fused INT8 RS."""
 
     def __init__(
         self,
@@ -67,39 +62,22 @@ class PcieVFirstInt8RSWorkspace:
     ) -> None:
         self.group = group
         self.rank, self.world_size = int(group.rank_in_group), int(group.world_size)
-        if (
-            self.world_size < 2
-            or max_tokens <= 0
-            or heads_per_rank <= 0
-            or head_dim < 16
-            or (head_dim & (head_dim - 1)) != 0
-        ):
-            raise ValueError(
-                f"Invalid INT8 RS args ({max_tokens=}, {heads_per_rank=}, "
-                f"{head_dim=}, W={self.world_size})"
-            )
         self.device = torch.device(device)
-        w, h, t, v = self.world_size, heads_per_rank, max_tokens, head_dim
-        self.max_tokens, self.heads_per_rank, self.head_dim = int(t), int(h), int(v)
-        self.ordered_4plus4 = self.world_size == 8 and (
+        w, h, t, v = (
+            self.world_size,
+            int(heads_per_rank),
+            int(max_tokens),
+            int(head_dim),
+        )
+        self.max_tokens, self.heads_per_rank, self.head_dim = t, h, v
+        self.ordered_4plus4 = w == 8 and (
             _detect_ordered_4plus4(group, self.device)
             if ordered_4plus4 is None
             else bool(ordered_4plus4)
         )
+        lay = _compute_slab_layout(w, h, t, v, self.ordered_4plus4)
         self.use_pdl = current_platform.is_arch_support_pdl()
         self._closed, self._cudart = False, CudaRTLibrary()
-
-        s1_peers = 4 if self.ordered_4plus4 else w
-        s2_flag_off = _align(s1_peers * 8)
-        s1_data_off = s2_flag_off + (_align(8) if self.ordered_4plus4 else 0)
-        s1_rows = (16 if self.ordered_4plus4 else 2 * w) * h * t
-        s1_data_bytes, s1_scale_bytes = s1_rows * v, s1_rows * 4
-        s1_scale_off = s1_data_off + _align(s1_data_bytes)
-        s2_data_off = s1_scale_off + _align(s1_scale_bytes)
-        s2_rows = 2 * h * t if self.ordered_4plus4 else 0
-        s2_data_bytes, s2_scale_bytes = s2_rows * v, s2_rows * 4
-        s2_scale_off = s2_data_off + _align(s2_data_bytes)
-        total_bytes = s2_scale_off + _align(s2_scale_bytes)
 
         self._local_ptr, self._opened_peers, bases = open_cuda_ipc_slab(
             self._cudart,
@@ -107,44 +85,61 @@ class PcieVFirstInt8RSWorkspace:
             self.device,
             self.rank,
             w,
-            total_bytes,
+            lay.total_bytes,
             label="PCIe v_first INT8 RS",
         )
-        lp, dev = self._local_ptr, self.device
+        _bind_slab_buffers(self, lay, bases, _wrap_bytes)
 
-        def i64(vals: list[int]) -> torch.Tensor:
-            return torch.tensor(vals, dtype=torch.int64, device=dev)
+    def _barrier(
+        self,
+        peer_flags: torch.Tensor,
+        local_flags: torch.Tensor,
+        seq: torch.Tensor,
+        num_peers: int,
+        advance_seq: bool,
+    ) -> None:
+        pcie_subgroup_barrier(
+            peer_flags,
+            local_flags,
+            seq,
+            num_peers,
+            advance_seq=advance_seq,
+            launch_pdl=self.use_pdl,
+        )
 
-        def wrap(off: int, nb: int, dt: torch.dtype) -> torch.Tensor:
-            return _wrap_bytes(lp + off, nb, dev).view(dt)
-
-        self.write_seq = torch.zeros((1,), dtype=torch.int64, device=dev)
-        self._s1_peers = s1_peers
-        self.peer_s1_data_ptrs = i64([b + s1_data_off for b in bases])
-        self.peer_s1_scale_ptrs = i64([b + s1_scale_off for b in bases])
-        self.local_s1_data = wrap(s1_data_off, s1_data_bytes, torch.int8)
-        self.local_s1_scale = wrap(s1_scale_off, s1_scale_bytes, torch.float32)
-        self.local_s1_flags = wrap(0, s1_peers * 8, torch.int64)
-        if self.ordered_4plus4:
-            sb, ml, partner = self.rank & ~3, self.rank & 3, self.rank ^ 4
-            self.peer_s1_flag_ptrs = i64([bases[sb + i] + ml * 8 for i in range(4)])
-            self.peer_s2_flag_ptrs = i64([bases[partner] + s2_flag_off])
-            self.local_s2_flags = wrap(s2_flag_off, 8, torch.int64)
-            self.partner_s2_data_ptr = i64([bases[partner] + s2_data_off])
-            self.partner_s2_scale_ptr = i64([bases[partner] + s2_scale_off])
-            self.local_s2_data = wrap(s2_data_off, s2_data_bytes, torch.int8)
-            self.local_s2_scale = wrap(s2_scale_off, s2_scale_bytes, torch.float32)
-            self.local_partial_fp32: torch.Tensor | None = torch.empty(
-                (h, t, v), dtype=torch.float32, device=dev
-            )
-        else:
-            self.peer_s1_flag_ptrs = i64([b + self.rank * 8 for b in bases])
-            self.local_partial_fp32 = None
+    def all_gather_lse_into_slot(self, lse_bh: torch.Tensor) -> None:
+        """1-shot posted PCIe IPC LSE AllGather into the active double-buffer slot."""
+        if self._closed:
+            raise RuntimeError("PcieVFirstInt8RSWorkspace is closed")
+        num_tokens, total_h = lse_bh.shape
+        if num_tokens == 0:
+            return
+        assert total_h == self.world_size * self.heads_per_rank
+        assert num_tokens <= self.max_tokens
+        if lse_bh.dtype != torch.float32 or lse_bh.stride(1) != 1:
+            lse_bh = lse_bh.to(dtype=torch.float32).contiguous()
+        _LSE_DIRECT_AG_SCATTER_KERNEL(
+            lse_bh,
+            self.peer_lse_data_ptrs,
+            self.lse_write_seq,
+            max_tokens=self.max_tokens,
+            my_rank=self.rank,
+            world_size=self.world_size,
+            total_h=total_h,
+            launch_pdl=self.use_pdl,
+        )
+        self._barrier(
+            self.peer_lse_flag_ptrs,
+            self.local_lse_flags,
+            self.lse_write_seq,
+            self.world_size,
+            True,
+        )
 
     def reduce_scatter_lse_weighted(
         self,
         v_hbv: torch.Tensor,
-        lses: torch.Tensor,
+        lses: torch.Tensor | None,
         out: torch.Tensor,
         *,
         is_lse_base_on_e: bool = True,
@@ -157,8 +152,14 @@ class PcieVFirstInt8RSWorkspace:
             return
         assert total_h == self.world_size * self.heads_per_rank
         assert head_dim == self.head_dim and num_tokens <= self.max_tokens
-        v_hbv = v_hbv if v_hbv.stride(2) == 1 else v_hbv.contiguous()
-        lses = lses if lses.dtype == torch.float32 else lses.float()
+        if v_hbv.stride(2) != 1 or v_hbv.stride(1) % 4 != 0 or v_hbv.stride(0) % 4 != 0:
+            v_hbv = v_hbv.contiguous()
+        use_ipc_lse = lses is None
+        lses_t = (
+            self.local_lse_data
+            if lses is None
+            else (lses if lses.dtype == torch.float32 else lses.float())
+        )
         out_bhv = out.view(num_tokens, self.heads_per_rank, self.head_dim)
         assert out_bhv.stride(2) == 1
         kw = dict(
@@ -174,22 +175,23 @@ class PcieVFirstInt8RSWorkspace:
         )
         scatter(
             v_hbv,
-            lses,
+            lses_t,
             self.peer_s1_data_ptrs,
             self.peer_s1_scale_ptrs,
             self.write_seq,
+            self.lse_write_seq,
             my_rank=self.rank,
             world_size=self.world_size,
             is_base_e=is_lse_base_on_e,
+            use_ipc_lse=use_ipc_lse,
             **kw,
         )
-        pcie_subgroup_barrier(
+        self._barrier(
             self.peer_s1_flag_ptrs,
             self.local_s1_flags,
             self.write_seq,
             self._s1_peers,
-            advance_seq=True,
-            launch_pdl=self.use_pdl,
+            True,
         )
         if self.ordered_4plus4:
             assert self.local_partial_fp32 is not None
@@ -203,13 +205,8 @@ class PcieVFirstInt8RSWorkspace:
                 num_tokens=num_tokens,
                 **kw,
             )
-            pcie_subgroup_barrier(
-                self.peer_s2_flag_ptrs,
-                self.local_s2_flags,
-                self.write_seq,
-                1,
-                advance_seq=False,
-                launch_pdl=self.use_pdl,
+            self._barrier(
+                self.peer_s2_flag_ptrs, self.local_s2_flags, self.write_seq, 1, False
             )
             _FUSED_INT8_FINAL_ADD_TRANSPOSE_KERNEL(
                 self.local_partial_fp32,
