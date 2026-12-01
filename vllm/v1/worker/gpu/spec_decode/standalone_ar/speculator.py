@@ -71,12 +71,6 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
         )
         super().init_cudagraph_manager(cudagraph_mode)
 
-    @property
-    def attn_vllm_config(self) -> VllmConfig:
-        if self.speculative_config.kv_cache_dtype is not None:
-            return self._draft_vllm_config
-        return self.vllm_config
-
     def set_attn(
         self,
         model_state: ModelState,

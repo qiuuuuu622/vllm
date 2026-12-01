@@ -34,8 +34,7 @@ def with_draft_dtype(vllm_config: VllmConfig, dtype: torch.dtype) -> VllmConfig:
     return vllm_config
 
 
-def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Module:
-    from vllm.compilation.backends import set_model_tag
+def build_dflash_draft_vllm_config(vllm_config: VllmConfig) -> VllmConfig:
     from vllm.model_executor.models.qwen3_dflash import (
         dflash_has_any_non_causal,
     )
@@ -65,7 +64,22 @@ def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
     draft_vllm_config = speculative_config.apply_draft_eplb_overrides(draft_vllm_config)
     # Build the draft's weights and KV cache in its own dtype
     # (SpeculativeConfig.dtype); a no-op when it matches the target's.
-    draft_vllm_config = with_draft_dtype(draft_vllm_config, draft_model_config.dtype)
+    return with_draft_dtype(draft_vllm_config, draft_model_config.dtype)
+
+
+def load_dflash_model(
+    target_model: nn.Module,
+    vllm_config: VllmConfig,
+    *,
+    draft_vllm_config: VllmConfig | None = None,
+) -> nn.Module:
+    from vllm.compilation.backends import set_model_tag
+
+    speculative_config = vllm_config.speculative_config
+    assert speculative_config is not None
+    draft_model_config = speculative_config.draft_model_config
+    if draft_vllm_config is None:
+        draft_vllm_config = build_dflash_draft_vllm_config(vllm_config)
     with set_model_tag("dflash_head"):
         dflash_model = get_model(
             vllm_config=draft_vllm_config, model_config=draft_model_config

@@ -7,7 +7,7 @@ import os
 import tempfile
 import threading
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable
 from contextlib import contextmanager
 from dataclasses import is_dataclass
 from datetime import datetime
@@ -3796,6 +3796,58 @@ class VllmConfig:
                     f"{', '.join(unsupported)}"
                 )
 
+    def will_auto_resolve_cp_interleave_size(self) -> bool:
+        """Whether `adjust_dcp_kv_cache_interleave_size` will auto-resolve
+        `cp_kv_cache_interleave_size` to the local DCP-sharded block size."""
+        kv_transfer_config = getattr(self, "kv_transfer_config", None)
+        parallel_config = getattr(self, "parallel_config", None)
+        if (
+            kv_transfer_config is None
+            or not kv_transfer_config.is_kv_transfer_instance
+            or parallel_config is None
+            or parallel_config.decode_context_parallel_size <= 1
+            or not getattr(
+                parallel_config, "_allow_auto_resolve_cp_interleave_size", True
+            )
+        ):
+            return False
+        if kv_transfer_config.has_connector("MoRIIOConnector"):
+            # MoRIIO copies each group of interleaved tokens separately. ROCm's
+            # MLA backend needs interleave 1 for speculative decoding with DCP.
+            return (
+                getattr(self, "speculative_config", None) is None
+                and getattr(parallel_config, "dcp_kv_cache_interleave_size", 1) <= 1
+            )
+        return kv_transfer_config.has_connector("NixlPullConnector")
+
+    def estimated_cp_kv_cache_interleave_size(self) -> int:
+        """Pre-resolution estimate of `cp_kv_cache_interleave_size`.
+
+        The final value is resolved post-load in
+        `adjust_dcp_kv_cache_interleave_size` once every worker's KV cache
+        groups exist. Load-time consumers that size workspaces or select
+        interleave-sensitive paths before KV cache initialization use this
+        estimate so they account for NIXL/MoRIIO P/D + DCP auto-resolution.
+        """
+        parallel_config = self.parallel_config
+        interleave = parallel_config.cp_kv_cache_interleave_size
+        kv_transfer_config = getattr(self, "kv_transfer_config", None)
+        if (
+            kv_transfer_config is not None
+            and kv_transfer_config.is_kv_transfer_instance
+            and parallel_config.decode_context_parallel_size > 1
+        ):
+            interleave = max(
+                interleave,
+                getattr(parallel_config, "dcp_kv_cache_interleave_size", 1),
+            )
+        if VllmConfig.will_auto_resolve_cp_interleave_size(self):
+            cache_config = getattr(self, "cache_config", None)
+            block_size = getattr(cache_config, "block_size", None)
+            if block_size is not None:
+                interleave = max(interleave, block_size)
+        return interleave
+
     def adjust_dcp_kv_cache_interleave_size(
         self, kv_cache_groups: list["KVCacheGroup"]
     ) -> None:
@@ -3827,22 +3879,7 @@ class VllmConfig:
                 "deprecated when PCP is fully supported."
             )
 
-        if self.kv_transfer_config.has_connector("MoRIIOConnector"):
-            # MoRIIO copies each group of interleaved tokens separately. ROCm's
-            # MLA backend needs interleave 1 for speculative decoding with DCP.
-            if (
-                self.speculative_config is not None
-                or self.parallel_config.dcp_kv_cache_interleave_size > 1
-            ):
-                return
-            # Recurrent-state groups are not split by DCP and can have block
-            # sizes that do not divide the attention block size.
-            kv_cache_groups = [g for g in kv_cache_groups if g.dcp_sharded]
-            if not kv_cache_groups:
-                return
-        elif not self.kv_transfer_config.has_connector("NixlPullConnector"):
-            return
-        if not self.parallel_config._allow_auto_resolve_cp_interleave_size:
+        if not VllmConfig.will_auto_resolve_cp_interleave_size(self):
             return
 
         # The local (unscaled) block of the caches DCP shards by token position;
@@ -4039,18 +4076,6 @@ class VllmConfig:
 
 _current_vllm_config: VllmConfig | None = None
 _current_prefix: str | None = None
-_vllm_config_recorders: list[list[VllmConfig]] = []
-
-
-@contextmanager
-def record_vllm_configs() -> Iterator[list[VllmConfig]]:
-    """Record every VllmConfig activated via set_current_vllm_config in this scope."""
-    recorded: list[VllmConfig] = []
-    _vllm_config_recorders.append(recorded)
-    try:
-        yield recorded
-    finally:
-        _vllm_config_recorders.pop()
 
 
 @contextmanager
@@ -4077,8 +4102,6 @@ def set_current_vllm_config(
 
         _current_vllm_config = vllm_config
         _current_prefix = prefix
-        for recorded in _vllm_config_recorders:
-            recorded.append(vllm_config)
         yield
     except Exception:
         raise

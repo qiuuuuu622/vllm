@@ -3,7 +3,10 @@
 
 import torch.nn as nn
 
-from vllm.v1.worker.gpu.spec_decode.eagle.utils import load_eagle_model
+from vllm.v1.worker.gpu.spec_decode.eagle.utils import (
+    build_eagle_draft_vllm_config,
+    load_eagle_model,
+)
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
     TargetDependentARSpeculator,
 )
@@ -17,7 +20,12 @@ class MTPSpeculator(TargetDependentARSpeculator):
         target_model: nn.Module,
         target_attn_layer_names: set[str],
     ) -> nn.Module:
-        draft_model = load_eagle_model(target_model, self.vllm_config)
+        self._draft_vllm_config = build_eagle_draft_vllm_config(self.vllm_config)
+        draft_model = load_eagle_model(
+            target_model,
+            self.vllm_config,
+            draft_vllm_config=self._draft_vllm_config,
+        )
         if hasattr(draft_model.model, "set_prefill_rows"):
             # bind before capture; replay reads the indices updated in place
             # by prepare_prefill_inputs, including rejected and padded rows.

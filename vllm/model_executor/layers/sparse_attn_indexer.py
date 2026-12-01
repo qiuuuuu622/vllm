@@ -21,6 +21,7 @@ from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import (
     CUDAGraphMode,
+    VllmConfig,
     get_current_vllm_config,
     get_current_vllm_config_or_none,
 )
@@ -2371,7 +2372,7 @@ class SparseAttnIndexer(CustomOp):
                 dcp_topk_compact_wire_spec(
                     self.max_model_len,
                     self.dcp_world_size,
-                    parallel_config.cp_kv_cache_interleave_size,
+                    VllmConfig.estimated_cp_kv_cache_interleave_size(vllm_config),
                     self.logits_dtype,
                 )
                 if current_platform.is_cuda() and has_cutedsl()

@@ -118,19 +118,32 @@ def maybe_share_target_embed(
         draft_inner.embed_tokens = target_embed
 
 
-def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Module:
+def build_eagle_draft_vllm_config(vllm_config: VllmConfig) -> VllmConfig:
+    speculative_config = vllm_config.speculative_config
+    assert speculative_config is not None
+    draft_vllm_config = speculative_config.apply_draft_overrides(vllm_config)
+    draft_load_config = get_draft_load_config(draft_vllm_config)
+    if draft_load_config is not draft_vllm_config.load_config:
+        draft_vllm_config = replace(draft_vllm_config, load_config=draft_load_config)
+    return draft_vllm_config
+
+
+def load_eagle_model(
+    target_model: nn.Module,
+    vllm_config: VllmConfig,
+    *,
+    draft_vllm_config: VllmConfig | None = None,
+) -> nn.Module:
     from vllm.compilation.backends import set_model_tag
 
     speculative_config = vllm_config.speculative_config
     assert speculative_config is not None
     draft_model_config = speculative_config.draft_model_config
-    vllm_config = speculative_config.apply_draft_overrides(vllm_config)
-    draft_load_config = get_draft_load_config(vllm_config)
-    if draft_load_config is not vllm_config.load_config:
-        vllm_config = replace(vllm_config, load_config=draft_load_config)
+    if draft_vllm_config is None:
+        draft_vllm_config = build_eagle_draft_vllm_config(vllm_config)
     with set_model_tag("eagle_head"):
         eagle_model = get_model(
-            vllm_config=vllm_config, model_config=draft_model_config
+            vllm_config=draft_vllm_config, model_config=draft_model_config
         )
 
     target_language_model = (
