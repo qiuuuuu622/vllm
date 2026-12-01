@@ -5,6 +5,7 @@ import os
 
 import torch
 
+from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import (
@@ -14,6 +15,7 @@ from vllm.model_executor.layers.fused_moe import (
     FusedMoEQuantConfig,
     RoutedExperts,
     SharedExperts,
+    SharedExpertsInput,
 )
 from vllm.model_executor.layers.fused_moe import modular_kernel as mk
 from vllm.model_executor.layers.fused_moe.config import (
@@ -440,7 +442,8 @@ class GptOssMxfp4MoEMethod(FusedMoEMethodBase):
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         shared_experts: SharedExperts | None,
-        shared_experts_input: torch.Tensor | None,
+        shared_experts_input: SharedExpertsInput | None,
+        eplb_state: EplbLayerState | None = None,
     ) -> torch.Tensor | UnfinalizedMoEOutput:
         assert not self.is_monolithic
         assert self.moe_kernel is not None
@@ -456,6 +459,7 @@ class GptOssMxfp4MoEMethod(FusedMoEMethodBase):
             expert_map=layer.expert_map,
             shared_experts=shared_experts,
             shared_experts_input=shared_experts_input,
+            eplb_state=eplb_state,
         )
 
     def apply_monolithic(
@@ -1112,7 +1116,8 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         shared_experts: SharedExperts | None,
-        shared_experts_input: torch.Tensor | None,
+        shared_experts_input: SharedExpertsInput | None,
+        eplb_state: EplbLayerState | None = None,
     ) -> torch.Tensor | UnfinalizedMoEOutput:
         assert not self.is_monolithic
         assert self.moe_kernel is not None
@@ -1128,6 +1133,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             expert_map=layer.expert_map,
             shared_experts=shared_experts,
             shared_experts_input=shared_experts_input,
+            eplb_state=eplb_state,
         )
 
     def apply_monolithic(

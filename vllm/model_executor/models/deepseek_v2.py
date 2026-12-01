@@ -117,7 +117,6 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
     SparseCacheRole,
 )
-from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 from .interfaces import (
     EagleModelMixin,
@@ -288,33 +287,8 @@ class DeepseekV2MLP(nn.Module):
                 f"Unsupported activation: {hidden_act}. Only silu is supported for now."
             )
         self.act_fn = SiluAndMul()
-        self._prequant: list[tuple[torch.Tensor, QuantizedActivation] | None] | None = (
-            None
-        )
-
-    def set_prequant(self, src: torch.Tensor, qa: QuantizedActivation) -> None:
-        """Supply pre-quantized `src` for the matching `forward` call."""
-        if self._prequant is None:
-            self._prequant = [None, None]
-        self._prequant[dbo_current_ubatch_id()] = (src, qa)
-
-    def clear_prequant(self) -> None:
-        """Clear any pending pre-quantized activation for the active ubatch."""
-        if self._prequant is not None:
-            self._prequant[dbo_current_ubatch_id()] = None
 
     def forward(self, x: torch.Tensor | QuantizedActivation) -> torch.Tensor:
-        if self._prequant is not None:
-            uid = dbo_current_ubatch_id()
-            pre = self._prequant[uid]
-            if pre is not None:
-                self._prequant[uid] = None
-                if (
-                    isinstance(x, torch.Tensor)
-                    and pre[0].data_ptr() == x.data_ptr()
-                    and pre[0].shape == x.shape
-                ):
-                    x = pre[1]
         gate_up, _ = self.gate_up_proj(x)
         x = maybe_fused_act_quant(self.act_fn, gate_up, self.down_proj)
         x, _ = self.down_proj(x)
@@ -445,6 +419,7 @@ class DeepseekV2MoE(nn.Module):
         self,
         hidden_states: torch.Tensor,
         already_sequence_parallel: bool = False,
+        shared_experts_input: torch.Tensor | QuantizedActivation | None = None,
     ) -> torch.Tensor:
         num_tokens, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)
@@ -452,10 +427,15 @@ class DeepseekV2MoE(nn.Module):
         # Chunk the hidden states so they aren't replicated across TP ranks.
         # This avoids duplicate computation in self.experts.
         if self.is_sequence_parallel and not already_sequence_parallel:
+            assert shared_experts_input is None, (
+                "shared_experts_input requires already_sequence_parallel=True"
+            )
             hidden_states = sequence_parallel_chunk(hidden_states)
 
         final_hidden_states = self.experts(
-            hidden_states=hidden_states, router_logits=hidden_states
+            hidden_states=hidden_states,
+            router_logits=hidden_states,
+            shared_experts_input=shared_experts_input,
         )
 
         if self.is_sequence_parallel and not already_sequence_parallel:

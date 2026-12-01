@@ -9,6 +9,10 @@ from typing import Any, ClassVar
 
 import torch
 
+from vllm.model_executor.layers.fusion.quant_activation import (
+    FP8_E4M3_MAX,
+    FP8_E4M3_MIN_SCALE,
+)
 from vllm.model_executor.warmup.jit_warmup import kernel_launcher
 from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     LaunchSpec,
@@ -20,8 +24,6 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import next_power_of_2
 from vllm.v1.attention.ops.dcp_v_first_int8_rs_barrier import _resolve_mla_warmup_dims
 
-_FP8_E4M3_MAX = 448.0
-_FP8_E4M3_MIN_SCALE = 1.0 / (448.0 * 512.0)
 _FP8_REDUCE_NUM_WARPS = 8
 MAX_FP8_REDUCE_ROW_DIM = 8192
 
@@ -191,8 +193,8 @@ class _BaseInt8ReduceTransposeFp8QuantKernel(
             HEAD_DIM=head_dim,
             HIERARCHICAL=self._HIERARCHICAL,
             ORIG_IS_BF16=orig_is_bf16,
-            FP8_MAX=_FP8_E4M3_MAX,
-            MIN_SCALE=_FP8_E4M3_MIN_SCALE,
+            FP8_MAX=FP8_E4M3_MAX,
+            MIN_SCALE=FP8_E4M3_MIN_SCALE,
             launch_pdl=launch_pdl,
             num_warps=_FP8_REDUCE_NUM_WARPS,
         )

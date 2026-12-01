@@ -10,6 +10,7 @@ import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm import _custom_ops as ops
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import get_current_vllm_config
+from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEConfig,
@@ -17,6 +18,7 @@ from vllm.model_executor.layers.fused_moe import (
     FusedMoeWeightScaleSupported,
     RoutedExperts,
     SharedExperts,
+    SharedExpertsInput,
 )
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEParallelConfig,
@@ -530,7 +532,8 @@ class QuarkW4A16Int4MoEMethod(QuarkMoEMethod):
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         shared_experts: SharedExperts | None,
-        shared_experts_input: torch.Tensor | None,
+        shared_experts_input: SharedExpertsInput | None,
+        eplb_state: EplbLayerState | None = None,
     ) -> torch.Tensor:
         assert self.moe_kernel is not None
         return self.moe_kernel.apply(
@@ -545,6 +548,7 @@ class QuarkW4A16Int4MoEMethod(QuarkMoEMethod):
             expert_map=layer.expert_map,
             shared_experts=shared_experts,
             shared_experts_input=shared_experts_input,
+            eplb_state=eplb_state,
         )
 
     def get_weight_loader(self, layer: RoutedExperts, weight_loader):
@@ -1021,7 +1025,8 @@ class QuarkW8A8Fp8MoEMethod(QuarkMoEMethod):
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         shared_experts: SharedExperts | None,
-        shared_experts_input: torch.Tensor | None,
+        shared_experts_input: SharedExpertsInput | None,
+        eplb_state: EplbLayerState | None = None,
     ) -> torch.Tensor | UnfinalizedMoEOutput:
         assert self.moe_kernel is not None
         return self.moe_kernel.apply(
@@ -1036,6 +1041,7 @@ class QuarkW8A8Fp8MoEMethod(QuarkMoEMethod):
             expert_map=layer.expert_map,
             shared_experts=shared_experts,
             shared_experts_input=shared_experts_input,
+            eplb_state=eplb_state,
         )
 
 
@@ -1376,7 +1382,8 @@ class QuarkW8A8Int8MoEMethod(QuarkMoEMethod):
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         shared_experts: SharedExperts | None,
-        shared_experts_input: torch.Tensor | None,
+        shared_experts_input: SharedExpertsInput | None,
+        eplb_state: EplbLayerState | None = None,
     ) -> torch.Tensor:
         assert self.moe_kernel is not None
         return self.moe_kernel.apply(
@@ -1391,6 +1398,7 @@ class QuarkW8A8Int8MoEMethod(QuarkMoEMethod):
             expert_map=layer.expert_map,
             shared_experts=shared_experts,
             shared_experts_input=shared_experts_input,
+            eplb_state=eplb_state,
         )
 
 
@@ -1533,7 +1541,8 @@ class QuarkW4A8Fp8MoEMethod(QuarkMoEMethod):
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         shared_experts: SharedExperts | None,
-        shared_experts_input: torch.Tensor | None,
+        shared_experts_input: SharedExpertsInput | None,
+        eplb_state: EplbLayerState | None = None,
     ) -> torch.Tensor:
         from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
             AiterQuantType,
@@ -1970,7 +1979,8 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         shared_experts: SharedExperts | None,
-        shared_experts_input: torch.Tensor | None,
+        shared_experts_input: SharedExpertsInput | None,
+        eplb_state: EplbLayerState | None = None,
     ) -> torch.Tensor | UnfinalizedMoEOutput:
         assert self.moe_kernel is not None
         return self.moe_kernel.apply(
@@ -1984,6 +1994,7 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
             apply_router_weight_on_input=layer.apply_router_weight_on_input,
             expert_map=layer.expert_map,
             shared_experts_input=shared_experts_input,
+            eplb_state=eplb_state,
         )
 
     def apply_monolithic(
@@ -2154,7 +2165,8 @@ class QuarkW8A8Mxfp8MoEMethod(QuarkMoEMethod):
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         shared_experts: SharedExperts | None,
-        shared_experts_input: torch.Tensor | None,
+        shared_experts_input: SharedExpertsInput | None,
+        eplb_state: EplbLayerState | None = None,
     ) -> torch.Tensor | UnfinalizedMoEOutput:
         assert not self.is_monolithic
         assert self.moe_kernel is not None
@@ -2170,6 +2182,7 @@ class QuarkW8A8Mxfp8MoEMethod(QuarkMoEMethod):
             apply_router_weight_on_input=layer.apply_router_weight_on_input,
             shared_experts=shared_experts,
             shared_experts_input=shared_experts_input,
+            eplb_state=eplb_state,
         )
 
     def apply_monolithic(
@@ -2434,7 +2447,8 @@ class QuarkNvfp4MoEMethod(QuarkMoEMethod):
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         shared_experts: SharedExperts | None,
-        shared_experts_input: torch.Tensor | None,
+        shared_experts_input: SharedExpertsInput | None,
+        eplb_state: EplbLayerState | None = None,
     ) -> torch.Tensor | UnfinalizedMoEOutput:
         assert self.moe_kernel is not None
         return self.moe_kernel.apply(
@@ -2449,4 +2463,5 @@ class QuarkNvfp4MoEMethod(QuarkMoEMethod):
             apply_router_weight_on_input=layer.apply_router_weight_on_input,
             shared_experts=shared_experts,
             shared_experts_input=shared_experts_input,
+            eplb_state=eplb_state,
         )

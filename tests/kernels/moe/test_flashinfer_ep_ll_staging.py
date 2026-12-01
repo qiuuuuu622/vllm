@@ -11,6 +11,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.distributed.eplb.eplb_state import EplbLayerState, compute_logical_maps
 from vllm.model_executor.layers.fused_moe.config import (
     FUSED_MOE_UNQUANTIZED_CONFIG,
@@ -781,11 +782,16 @@ def test_moe_runner_and_base_router_eplb_coordination(fake_moe_ep) -> None:
     logical_ids[5, :] = -1
     weights = torch.rand(num_tokens, top_k, generator=g, dtype=torch.float32)
 
+    # Verify implicit TLS side-channel is completely removed.
+    assert not hasattr(mk.FusedMoEPrepareAndFinalize, "bind_eplb_state")
+    assert not hasattr(FlashInferEPLLPrepareAndFinalize, "bind_eplb_state")
+
     # 1. Fusing backend (FlashInferEPLLPrepareAndFinalize) + EPLB + capture_fn.
     fleet = _FakeFleet()
     pf = FlashInferEPLLPrepareAndFinalize(
         fleet, 8, 4, top_k, hidden, torch.device("cpu"), enable_eplb=True
     )
+    assert not hasattr(pf, "_eplb_tls")
     state = _make_eplb_state(
         num_logical,
         8,
@@ -799,21 +805,29 @@ def test_moe_runner_and_base_router_eplb_coordination(fake_moe_ep) -> None:
     captured: list[torch.Tensor] = []
     router.set_capture_fn(lambda ids: captured.append(ids.clone()))
 
+    mk_impl = object.__new__(mk.FusedMoEKernelModularImpl)
+    mk_impl.prepare_finalize = pf
+    mk_impl.fused_experts = SimpleNamespace(
+        quant_config=FUSED_MOE_UNQUANTIZED_CONFIG,
+        expects_unquantized_inputs=False,
+    )
+
     def _forward_modular(
         x: torch.Tensor,
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         shared_experts: Any = None,
         shared_experts_input: Any = None,
+        eplb_state: Any = None,
     ) -> torch.Tensor:
-        expert_x, *_ = pf.prepare(
+        expert_x, *_ = mk_impl._prepare(
             x,
             topk_weights,
             topk_ids,
             num_logical + 8,
             None,
             False,
-            FUSED_MOE_UNQUANTIZED_CONFIG,
+            eplb_state=eplb_state,
         )
         out = torch.empty_like(x)
         pf.finalize(
@@ -851,8 +865,6 @@ def test_moe_runner_and_base_router_eplb_coordination(fake_moe_ep) -> None:
     assert torch.equal(handle.bound_weights, ref_weights)
     assert state.expert_load_view is not None
     assert torch.equal(state.expert_load_view, ref_load)
-    # Thread-local binding must be cleared once forward_modular returns.
-    assert getattr(pf._eplb_tls, "state", None) is None
     assert isinstance(out, torch.Tensor) and out.shape == hidden_states.shape
 
     # 2. Uninitialized EplbLayerState still fails validation even when fused.
@@ -863,11 +875,21 @@ def test_moe_runner_and_base_router_eplb_coordination(fake_moe_ep) -> None:
     with pytest.raises(ValueError, match="EPLB requires"):
         runner._apply_quant_method(hidden_states, router_logits, None)
 
-    # 3. Non-fusing backend still invokes BaseRouter._apply_eplb_mapping().
-    non_fusing_pf = SimpleNamespace(supports_fused_eplb=lambda: False)
+    # 3. Non-fusing backend still invokes BaseRouter._apply_eplb_mapping() and
+    #    receives eplb_state=None; passing eplb_state to _prepare fails loudly.
+    non_fusing_pf = SimpleNamespace(
+        supports_fused_eplb=lambda: False,
+        supports_async=lambda: False,
+    )
     non_fusing_router = _DummyBaseRouter(
         top_k, num_logical + 8, logical_ids, weights, eplb_state=state
     )
+    seen_eplb_args: list[Any] = []
+
+    def _capture_eplb_arg(**kw: Any) -> torch.Tensor:
+        seen_eplb_args.append(kw.get("eplb_state"))
+        return kw["x"]
+
     runner.router = non_fusing_router
     runner.routed_experts = SimpleNamespace(
         quant_method=SimpleNamespace(
@@ -875,10 +897,25 @@ def test_moe_runner_and_base_router_eplb_coordination(fake_moe_ep) -> None:
             topk_indices_dtype=torch.int32,
             moe_kernel=SimpleNamespace(prepare_finalize=non_fusing_pf),
         ),
-        forward_modular=lambda **kw: kw["x"],
+        forward_modular=_capture_eplb_arg,
     )
     runner._apply_quant_method(hidden_states, router_logits, None)
     assert non_fusing_router.eplb_mapping_calls == 1
+    assert seen_eplb_args == [None]
+
+    non_fusing_mk = object.__new__(mk.FusedMoEKernelModularImpl)
+    non_fusing_mk.prepare_finalize = non_fusing_pf
+    non_fusing_mk.fused_experts = mk_impl.fused_experts
+    with pytest.raises(AssertionError, match="does not support fused EPLB"):
+        non_fusing_mk._prepare(
+            hidden_states,
+            weights,
+            logical_ids,
+            num_logical + 8,
+            None,
+            False,
+            eplb_state=state,
+        )
 
     # 4. Direct BaseRouter.select_experts() without skip_eplb still maps EPLB.
     direct_router = _DummyBaseRouter(
@@ -894,11 +931,7 @@ def test_moe_runner_and_base_router_eplb_coordination(fake_moe_ep) -> None:
     replay_router._routing_replay_out = torch.empty(
         (num_tokens, top_k), dtype=torch.int16
     )
-    seen_eplb_in_pf: list[Any] = []
-
-    def _capture_pf_state(**kw: Any) -> torch.Tensor:
-        seen_eplb_in_pf.append(getattr(pf._eplb_tls, "state", None))
-        return kw["x"]
+    seen_eplb_args.clear()
 
     runner.router = replay_router
     runner.routed_experts = SimpleNamespace(
@@ -907,33 +940,15 @@ def test_moe_runner_and_base_router_eplb_coordination(fake_moe_ep) -> None:
             topk_indices_dtype=torch.int32,
             moe_kernel=SimpleNamespace(prepare_finalize=pf),
         ),
-        forward_modular=_capture_pf_state,
+        forward_modular=_capture_eplb_arg,
     )
     runner._apply_quant_method(hidden_states, router_logits, None)
     assert replay_router.eplb_mapping_calls == 1
-    assert seen_eplb_in_pf == [None]
+    assert seen_eplb_args == [None]
 
-    # 6. Exception in forward_modular still clears thread-local EPLB binding.
+    # 6. routing_front returning precomputed routes disables fused EPLB.
+    seen_eplb_args.clear()
     runner.router = router
-
-    def _raising_forward(**kw: Any) -> torch.Tensor:
-        assert getattr(pf._eplb_tls, "state", None) is state
-        raise RuntimeError("boom")
-
-    runner.routed_experts = SimpleNamespace(
-        quant_method=SimpleNamespace(
-            is_monolithic=False,
-            topk_indices_dtype=torch.int32,
-            moe_kernel=SimpleNamespace(prepare_finalize=pf),
-        ),
-        forward_modular=_raising_forward,
-    )
-    with pytest.raises(RuntimeError, match="boom"):
-        runner._apply_quant_method(hidden_states, router_logits, None)
-    assert getattr(pf._eplb_tls, "state", None) is None
-
-    # 7. routing_front returning precomputed routes disables fused EPLB.
-    seen_eplb_in_pf.clear()
     runner.routing_front = lambda *_args: (weights, logical_ids)
     runner.routed_experts = SimpleNamespace(
         quant_method=SimpleNamespace(
@@ -941,10 +956,10 @@ def test_moe_runner_and_base_router_eplb_coordination(fake_moe_ep) -> None:
             topk_indices_dtype=torch.int32,
             moe_kernel=SimpleNamespace(prepare_finalize=pf),
         ),
-        forward_modular=_capture_pf_state,
+        forward_modular=_capture_eplb_arg,
     )
     runner._apply_quant_method(hidden_states, router_logits, None)
-    assert seen_eplb_in_pf == [None]
+    assert seen_eplb_args == [None]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")

@@ -235,6 +235,7 @@ class ModelOptBlockQuantMoEMethod(FusedMoEMethodBase):
         topk_ids,
         shared_experts,
         shared_experts_input,
+        eplb_state=None,
     ):
         assert self.moe_kernel is not None
         return self.moe_kernel.apply(
@@ -249,6 +250,7 @@ class ModelOptBlockQuantMoEMethod(FusedMoEMethodBase):
             apply_router_weight_on_input=layer.apply_router_weight_on_input,
             shared_experts=shared_experts,
             shared_experts_input=shared_experts_input,
+            eplb_state=eplb_state,
         )
 
 

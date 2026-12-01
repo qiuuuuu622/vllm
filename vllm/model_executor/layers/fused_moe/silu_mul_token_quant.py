@@ -12,13 +12,14 @@ finalize never read those rows.
 
 import torch
 
+from vllm.model_executor.layers.fusion.quant_activation import fp8_min_scale
 from vllm.model_executor.layers.quantization.utils.quant_utils import get_fp8_min_max
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
 # Scale floor matching `dynamic_per_token_scaled_fp8_quant`.
-_FP8_MIN_SCALING_FACTOR = 1.0 / (get_fp8_min_max()[1] * 512.0)
+_FP8_MIN_SCALING_FACTOR = fp8_min_scale(get_fp8_min_max()[1])
 _SINGLE_TILE_MAX_H = 8192
 _TILED_BLOCK = 4096
 

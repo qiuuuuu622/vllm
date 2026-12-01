@@ -28,6 +28,7 @@ from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
 )
 from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
     SharedExperts,
+    SharedExpertsInput,
 )
 from vllm.model_executor.utils import (
     is_weights_pre_processed,
@@ -37,6 +38,7 @@ from vllm.model_executor.utils import (
 from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
+    from vllm.distributed.eplb.eplb_state import EplbLayerState
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 
 logger = init_logger(__name__)
@@ -277,7 +279,8 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, CustomOp):
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         shared_experts: SharedExperts | None,
-        shared_experts_input: torch.Tensor | None,
+        shared_experts_input: SharedExpertsInput | None,
+        eplb_state: "EplbLayerState | None" = None,
     ) -> torch.Tensor:
         return self.forward(
             layer=layer,
@@ -286,6 +289,7 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, CustomOp):
             topk_ids=topk_ids,
             shared_experts=shared_experts,
             shared_experts_input=shared_experts_input,
+            eplb_state=eplb_state,
         )
 
     def forward_native(
@@ -295,7 +299,8 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, CustomOp):
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         shared_experts: SharedExperts | None,
-        shared_experts_input: torch.Tensor | None,
+        shared_experts_input: SharedExpertsInput | None,
+        eplb_state: "EplbLayerState | None" = None,
     ) -> torch.Tensor:
         assert self.moe_kernel is not None
         return self.moe_kernel.apply(
@@ -310,6 +315,7 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, CustomOp):
             expert_map=layer.expert_map,
             shared_experts=shared_experts,
             shared_experts_input=shared_experts_input,
+            eplb_state=eplb_state,
         )
 
     def forward_cuda(
@@ -319,7 +325,8 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, CustomOp):
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         shared_experts: SharedExperts | None,
-        shared_experts_input: torch.Tensor | None,
+        shared_experts_input: SharedExpertsInput | None,
+        eplb_state: "EplbLayerState | None" = None,
     ) -> torch.Tensor:
         return self.forward_native(
             layer,
@@ -328,6 +335,7 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, CustomOp):
             topk_ids,
             shared_experts,
             shared_experts_input,
+            eplb_state=eplb_state,
         )
 
     def apply_monolithic(

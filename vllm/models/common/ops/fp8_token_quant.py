@@ -13,6 +13,8 @@ import torch
 
 from vllm import envs
 from vllm.model_executor.layers.fusion.quant_activation import (
+    FP8_E4M3_MAX,
+    FP8_E4M3_MIN_SCALE,
     QuantizedActivation,
 )
 from vllm.model_executor.layers.fusion.quant_activation import (
@@ -28,8 +30,6 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.math_utils import next_power_of_2
 
-FP8_E4M3_MAX = 448.0
-FP8_E4M3_MIN_SCALE = 1.0 / (448.0 * 512.0)
 _MAX_REGISTER_ROW_DIM = 8192
 
 

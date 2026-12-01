@@ -1496,6 +1496,12 @@ class CompilationConfig:
         # Inductor partition case
         return self.backend == "inductor" and self.mode != CompilationMode.NONE
 
+    def log_enabled_passes(self) -> None:
+        """Log enabled custom fusion passes when VllmBackend compilation runs them."""
+        if self.mode != CompilationMode.VLLM_COMPILE or self.backend == "eager":
+            return
+        self.pass_config.log_enabled_passes()
+
     def custom_op_log_check(self):
         """This method logs the enabled/disabled custom ops and checks that the
         passed custom_ops field only contains relevant ops.

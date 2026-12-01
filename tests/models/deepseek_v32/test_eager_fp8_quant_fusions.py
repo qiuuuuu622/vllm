@@ -14,13 +14,40 @@ import vllm.model_executor.layers.fusion.fused_act_quant as faq_mod
 import vllm.model_executor.models.deepseek_v2 as ds2_mod
 import vllm.models.deepseek_v32.attention as v32_attn_mod
 import vllm.models.deepseek_v32.nvidia.model as v32_model_mod
+from vllm.config import (
+    DeviceConfig,
+    VllmConfig,
+    get_current_vllm_config,
+    set_current_vllm_config,
+)
+from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.activation import SiluAndMul
-from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.config import (
+    FusedMoEConfig,
+    FusedMoEParallelConfig,
+    RoutedScaleMode,
+    RoutingMethodType,
+)
+from vllm.model_executor.layers.fused_moe.modular_kernel import (
+    FusedMoEKernelModularImpl,
+)
+from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
+from vllm.model_executor.layers.fused_moe.runner.shared_experts import SharedExperts
+from vllm.model_executor.layers.fusion.quant_activation import (
+    FP8_E4M3_MIN_SCALE,
+    QuantizedActivation,
+)
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8DynamicTokenSym,
 )
-from vllm.models.common.ops.fp8_token_quant import FP8_E4M3_MIN_SCALE
+
+
+@pytest.fixture(autouse=True)
+def _vllm_config_context():
+    with set_current_vllm_config(VllmConfig(device_config=DeviceConfig(device="cpu"))):
+        yield
 
 
 def _make_qa(x: torch.Tensor) -> QuantizedActivation:
@@ -61,14 +88,16 @@ class _DummyLinear(torch.nn.Module):
         return torch.ones((rows, self.out_dim), dtype=dtype, device=dev), None
 
 
-def test_deepseek_v2_mlp_prequant_and_act_quant(monkeypatch):
-    """DeepseekV2MLP consumes prequant per ubatch and delegates act+quant."""
+def test_deepseek_v2_mlp_explicit_quant_activation_and_act_quant(monkeypatch):
+    """DeepseekV2MLP takes QuantizedActivation directly and delegates act+quant."""
+    assert not hasattr(ds2_mod.DeepseekV2MLP, "set_prequant")
+    assert not hasattr(ds2_mod.DeepseekV2MLP, "clear_prequant")
+
     mlp = object.__new__(ds2_mod.DeepseekV2MLP)
     torch.nn.Module.__init__(mlp)
     mlp.gate_up_proj = _DummyLinear(16, fp8=True)
     mlp.down_proj = _DummyLinear(8, fp8=True)
     mlp.act_fn = SiluAndMul()
-    mlp._prequant = None
 
     act_calls: list[tuple[torch.nn.Module, torch.Tensor, torch.nn.Module]] = []
 
@@ -78,39 +107,150 @@ def test_deepseek_v2_mlp_prequant_and_act_quant(monkeypatch):
 
     monkeypatch.setattr(ds2_mod, "maybe_fused_act_quant", _fake_maybe)
 
-    uid = [0]
-    monkeypatch.setattr(ds2_mod, "dbo_current_ubatch_id", lambda: uid[0])
+    x = torch.randn(4, 8, dtype=torch.bfloat16)
+    qa = _make_qa(x)
 
-    x0 = torch.randn(4, 8, dtype=torch.bfloat16)
-    x0_other = x0.clone()
-    x1 = torch.randn(4, 8, dtype=torch.bfloat16)
-    qa0 = _make_qa(x0)
-    qa1 = _make_qa(x1)
-
-    uid[0] = 0
-    mlp.set_prequant(x0, qa0)
-    uid[0] = 1
-    mlp.set_prequant(x1, qa1)
-
-    # Ubatch 1 gets qa1 without disturbing ubatch 0's pending qa0.
-    mlp(x1)
-    assert mlp.gate_up_proj.seen[-1] is qa1
+    out_qa = mlp(qa)
+    assert out_qa.shape == (4, 8)
+    assert mlp.gate_up_proj.seen[-1] is qa
     assert isinstance(mlp.down_proj.seen[-1], QuantizedActivation)
     assert len(act_calls) == 1
 
-    # Ubatch 0 still consumes its own qa0, and a second call uses plain x0.
-    uid[0] = 0
-    mlp(x0)
-    assert mlp.gate_up_proj.seen[-1] is qa0
-    mlp(x0)
-    assert mlp.gate_up_proj.seen[-1] is x0
+    out_plain = mlp(x)
+    assert out_plain.shape == (4, 8)
+    assert mlp.gate_up_proj.seen[-1] is x
+    assert len(act_calls) == 2
 
-    # Mismatched tensor ignores prequant and clears the slot.
-    mlp.set_prequant(x0, qa0)
-    mlp(x0_other)
-    assert isinstance(mlp.gate_up_proj.seen[-1], torch.Tensor)
-    mlp(x0)
-    assert mlp.gate_up_proj.seen[-1] is x0
+
+@pytest.mark.parametrize("mk_overlap", [False, True])
+def test_moe_runner_explicit_shared_experts_quant_activation(mk_overlap):
+    """QuantizedActivation flows explicitly through DeepseekV2MoE -> MoERunner
+    -> SharedExperts (NO_OVERLAP and MK_INTERNAL_OVERLAPPED) -> DeepseekV2MLP."""
+    shared_mlp = object.__new__(ds2_mod.DeepseekV2MLP)
+    torch.nn.Module.__init__(shared_mlp)
+    shared_mlp.gate_up_proj = _DummyLinear(32, fp8=True)
+    shared_mlp.down_proj = _DummyLinear(16, fp8=True)
+    shared_mlp.act_fn = SiluAndMul()
+
+    parallel_cfg = FusedMoEParallelConfig(
+        tp_size=1,
+        tp_rank=0,
+        pcp_size=1,
+        pcp_rank=0,
+        dp_size=1,
+        dp_rank=0,
+        ep_size=1,
+        ep_rank=0,
+        sp_size=1,
+        use_ep=False,
+        all2all_backend="naive",
+        enable_eplb=False,
+    )
+    moe_cfg = FusedMoEConfig(
+        num_experts=4,
+        experts_per_token=2,
+        hidden_dim=16,
+        intermediate_size=16,
+        intermediate_size_per_partition=16,
+        num_local_experts=4,
+        num_logical_experts=4,
+        activation=MoEActivation.SILU,
+        device="cpu",
+        routing_method=RoutingMethodType.Renormalize,
+        moe_parallel_config=parallel_cfg,
+        in_dtype=torch.bfloat16,
+        max_num_tokens=16,
+        is_lora_enabled=False,
+    )
+    shared = SharedExperts(
+        shared_mlp,
+        moe_config=moe_cfg,
+        enable_dbo=False,
+        mk_can_overlap_shared_experts=lambda: mk_overlap,
+    )
+
+    mk_impl = object.__new__(FusedMoEKernelModularImpl)
+    mk_impl.prepare_finalize = SimpleNamespace(
+        supports_async=lambda: mk_overlap,
+        supports_dbo=lambda: False,
+        finalize=lambda *a, **kw: None,
+        finalize_async=lambda *a, **kw: (None, lambda: None),
+    )
+    mk_impl.fused_experts = SimpleNamespace(
+        finalize_weight_and_reduce_impl=lambda: None,
+    )
+    mk_impl.l2_prefetcher = None
+
+    def _forward_modular(
+        x,
+        topk_weights,
+        topk_ids,
+        shared_experts=None,
+        shared_experts_input=None,
+        eplb_state=None,
+    ):
+        assert eplb_state is None
+        out = torch.zeros_like(x)
+        if mk_overlap:
+            return mk_impl._finalize(
+                out,
+                out,
+                x,
+                topk_weights,
+                topk_ids,
+                False,
+                shared_experts,
+                shared_experts_input,
+            )
+        return out
+
+    runner = object.__new__(MoERunner)
+    torch.nn.Module.__init__(runner)
+    runner.moe_config = moe_cfg
+    runner.routed_input_transform = None
+    runner.routed_output_transform = None
+    runner.routed_scaling_factor = 1.0
+    runner.routed_scale_mode = RoutedScaleMode.ROUTER
+    runner.gate = None
+    runner.shared_expert_gate = None
+    runner.routing_front = None
+    runner._shared_experts = shared
+    runner.layer_name = "test.moe"
+    runner._forward_entry = lambda *a, **kw: pytest.fail(
+        "QuantizedActivation must bypass custom-op _forward_entry"
+    )
+    runner.router = SimpleNamespace(
+        eplb_state=None,
+        select_experts=lambda **kw: (
+            torch.ones((kw["hidden_states"].shape[0], 2), dtype=torch.float32),
+            torch.zeros((kw["hidden_states"].shape[0], 2), dtype=torch.int32),
+        ),
+    )
+    runner.routed_experts = SimpleNamespace(
+        _ensure_moe_quant_config_init=lambda: None,
+        quant_method=SimpleNamespace(
+            is_monolithic=False,
+            supports_internal_mk=True,
+            skip_forward_padding=True,
+            has_unpadded_output=False,
+            topk_indices_dtype=torch.int32,
+            moe_kernel=None,
+        ),
+        forward_modular=_forward_modular,
+    )
+
+    moe = object.__new__(ds2_mod.DeepseekV2MoE)
+    torch.nn.Module.__init__(moe)
+    moe.is_sequence_parallel = False
+    moe.shared_experts = shared_mlp
+    moe.experts = runner
+
+    x = torch.randn(4, 16, dtype=torch.bfloat16)
+    qa = _make_qa(x)
+    with set_forward_context(None, get_current_vllm_config()):
+        out = moe(x, shared_experts_input=qa)
+    assert out.shape == (4, 16)
+    assert shared_mlp.gate_up_proj.seen[-1] is qa
 
 
 def test_fused_act_quant_support_guards(monkeypatch):
@@ -173,16 +313,15 @@ def test_decoder_layer_input_and_post_norm_fusion(monkeypatch, skip_topk, use_sp
     shared.gate_up_proj = _DummyLinear(32, fp8=True)
     shared.down_proj = _DummyLinear(16, fp8=True)
     shared.act_fn = SiluAndMul()
-    shared._prequant = None
 
     moe = object.__new__(ds2_mod.DeepseekV2MoE)
     torch.nn.Module.__init__(moe)
     moe.shared_experts = shared
     moe_seen: list[object] = []
 
-    def _moe_forward(x, already_sequence_parallel=False):
-        moe_seen.append((x, already_sequence_parallel))
-        return shared(x)
+    def _moe_forward(x, already_sequence_parallel=False, shared_experts_input=None):
+        moe_seen.append((x, already_sequence_parallel, shared_experts_input))
+        return shared(shared_experts_input if shared_experts_input is not None else x)
 
     moe.forward = _moe_forward  # type: ignore[method-assign]
     layer.mlp = moe
@@ -220,8 +359,21 @@ def test_decoder_layer_input_and_post_norm_fusion(monkeypatch, skip_topk, use_sp
     else:
         assert isinstance(attn_calls[0][0], torch.Tensor)
         assert isinstance(attn_calls[0][1], QuantizedActivation)
-    assert isinstance(shared.gate_up_proj.seen[-1], QuantizedActivation)
-    assert shared._prequant is not None and shared._prequant[0] is None
+    assert isinstance(moe_seen[-1][2], QuantizedActivation)  # type: ignore[index]
+    assert shared.gate_up_proj.seen[-1] is moe_seen[-1][2]  # type: ignore[index]
+
+    # Dense layer passes post_qa directly to DeepseekV2MLP without writing BF16 y.
+    dense_mlp = object.__new__(ds2_mod.DeepseekV2MLP)
+    torch.nn.Module.__init__(dense_mlp)
+    dense_mlp.gate_up_proj = _DummyLinear(32, fp8=True)
+    dense_mlp.down_proj = _DummyLinear(16, fp8=True)
+    dense_mlp.act_fn = SiluAndMul()
+    layer.mlp = dense_mlp
+    norm_calls.clear()
+    out_dense, _ = layer(positions, x, residual)
+    assert out_dense.shape == (4, 16)
+    assert norm_calls[-1] == (True, False)
+    assert isinstance(dense_mlp.gate_up_proj.seen[-1], QuantizedActivation)
 
 
 def test_attention_shared_q_c_and_dcp_o_proj_fp8(monkeypatch):
@@ -240,6 +392,7 @@ def test_attention_shared_q_c_and_dcp_o_proj_fp8(monkeypatch):
     attn.sequence_parallel_moe = False
     attn.skip_topk = False
     attn.use_pcp = False
+    attn.pcp_shard_decode_requests = False
     attn._fp8_query = False
     attn._fp8_kv_needs_view = False
     attn._fuse_mla_cache_write = True
@@ -251,6 +404,7 @@ def test_attention_shared_q_c_and_dcp_o_proj_fp8(monkeypatch):
     attn.kv_cache_dtype = "auto"
     attn.kv_cache = torch.empty(0)
     attn.W_UK_T = torch.ones((2, 4, 8), dtype=torch.bfloat16)
+    attn.W_UK_T_mxfp8 = None
     attn.W_UV_dcp = torch.ones((4, 8, 8), dtype=torch.bfloat16)
     attn.topk_indices_buffer = torch.zeros((8, 4), dtype=torch.int32)
     attn.fused_qkv_a_proj = _DummyLinear(28, fp8=True)

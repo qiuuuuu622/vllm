@@ -16,6 +16,18 @@ import torch
 
 from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 
+# Dynamic per-token FP8 scale bounds matching
+# `_C.dynamic_per_token_scaled_fp8_quant` (`min_scale = 1 / (fp8_max * 512)`).
+FP8_E4M3_MAX: float = 448.0
+
+
+def fp8_min_scale(fp8_max: float = FP8_E4M3_MAX) -> float:
+    """Return the dynamic per-token FP8 minimum scale floor for `fp8_max`."""
+    return 1.0 / (fp8_max * 512.0)
+
+
+FP8_E4M3_MIN_SCALE: float = fp8_min_scale(FP8_E4M3_MAX)
+
 
 @dataclass(slots=True)
 class QuantizedActivation:
