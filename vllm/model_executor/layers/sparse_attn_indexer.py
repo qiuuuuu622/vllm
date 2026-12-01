@@ -2213,18 +2213,27 @@ def run_decode_indexer_local(
                 num_decode_tokens,
                 num_padded_tokens,
             )
+            # A request's flattened verify rows score together, reading its
+            # keys once; a candidate consumer's rows read blocks of their own.
+            grouped = decode_metadata.flattened and (
+                candidate_blocks is None or candidate_write
+            )
             _fused_sm120_decode_topk(
                 padded_q_quant_cast,
                 padded_q_scale,
                 decode_weights,
                 kv_cache,
-                decode_metadata.block_table[:batch_size],
+                attn_metadata_narrowed.block_table
+                if grouped
+                else decode_metadata.block_table[:batch_size],
                 seq_lens,
                 topk_rows,
                 topk_tokens,
                 candidate_rows,
                 candidate_block_size,
                 candidate_write,
+                decode_metadata.query_start_loc if grouped else None,
+                decode_metadata.write_max_decode_len,
             )
             _unpack_decode_rows(
                 topk_indices_buffer,
@@ -2511,25 +2520,37 @@ def _fused_sm120_decode_topk(
     candidate_rows: torch.Tensor | None,
     candidate_block_size: int,
     candidate_write: bool,
+    query_start_loc: torch.Tensor | None = None,
+    max_query_len: int = 1,
 ) -> None:
     """Score the `[batch_size, next_n]` decode rows and select their top-k, and
     a candidate source layer's top blocks, in FlashInfer's fused SM120 indexer.
     It reads the paged cache in place with DeepGEMM's paged MQA logits bit for
     bit, ranks as the logits path does (score, then the larger id), and never
     writes the `[rows, max_model_len]` logits. A candidate consumer row ranks
-    only the keys of its listed blocks."""
+    only the keys of its listed blocks.
+
+    With `query_start_loc`, the `[rows, 1]` rows are requests' flattened
+    verify rows: request b holds rows `[query_start_loc[b],
+    query_start_loc[b + 1])`, at most `max_query_len`, and `block_table` row
+    b. Its rows stream its keys together, as `next_n` rows do."""
     from flashinfer.dsa_indexer import dsa_indexer_det_topk
 
     rows = q.shape[0] * q.shape[1]
     candidates = None if candidate_rows is None else candidate_rows[:rows]
     indices = topk_rows[:rows, :topk_tokens]
     out = indices if indices.is_contiguous() else torch.empty_like(indices)
+    if query_start_loc is not None:
+        q = q.flatten(0, 1)
+        q_scale = None if q_scale is None else q_scale.flatten(0, 1)
+        seq_lens = seq_lens.reshape(rows)
     dsa_indexer_det_topk(
         q,
         kv_cache,
         weights,
+        query_start_loc,
         None,
-        None,
+        max_seqlen_q=max_query_len,
         top_k=topk_tokens,
         backend="sm120",
         q_scale=q_scale,

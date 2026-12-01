@@ -803,6 +803,10 @@ class DeepSeekV32IndexerDecodeMetadata:
     write_max_decode_len: int = 0
     indices: torch.Tensor | None = None
     query_start_loc: torch.Tensor | None = None
+    # The rows are the decode tokens, one each, of query_start_loc's requests
+    # (flattened verify rows, at most write_max_decode_len a request). False:
+    # native [B, next_n] rows, or every row a request of its own.
+    flattened: bool = False
     # The candidate consumers' expanded candidate blocks of this step, by
     # `sparse_decode_topk`'s key: the source writes them once per step.
     candidate_expansions: dict = field(default_factory=dict)
@@ -2173,6 +2177,13 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 decode_is_uniform=write_is_uniform,
                 write_max_decode_len=max_decode_len,
                 query_start_loc=common_attn_metadata.query_start_loc[: num_decodes + 1],
+                flattened=not (
+                    use_native
+                    or next_n == 1
+                    or self.supports_varlen
+                    or custom_rows
+                    or self.use_pcp
+                ),
             )
 
         attn_metadata = DeepseekV32IndexerMetadata(
@@ -2211,6 +2222,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             decode.indices.copy_(self.arange_buffer[: metadata.num_decode_tokens])
         if decode.per_req_decode_lens is not None:
             decode.per_req_decode_lens.fill_(1)
+        decode.flattened = False
 
         if self.dcp_world_size > 1:
             assert self.compress_ratio == 1
