@@ -2699,7 +2699,10 @@ def test_sparse_mla_index_group_falls_back_for_prefill_sized_batch(monkeypatch):
     )
     torch.accelerator.synchronize()
 
-    assert calls == 2
+    assert calls == 1
+    assert isinstance(leader_result, torch.Tensor)
+    assert isinstance(follower_result, torch.Tensor)
+    assert leader_result.data_ptr() != group.physical_topk_indices.data_ptr()
     torch.testing.assert_close(follower_result, leader_result)
 
 

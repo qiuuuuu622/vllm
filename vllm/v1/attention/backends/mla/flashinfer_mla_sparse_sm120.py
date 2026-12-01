@@ -450,10 +450,7 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
         shard, gathered = self.dcp_gather_workspace.get_slot(
             dbo_current_ubatch_id(), gather.shard_rows
         )
-        local_rows = (
-            gather.local_blocks.to(torch.int64) * block_stride_rows
-            + gather.local_offsets
-        )
+        local_rows = gather.local_row_indices(block_stride_rows)
         torch.index_select(
             kv_rows.view(torch.uint8), 0, local_rows, out=shard[: gather.num_rows]
         )
@@ -466,24 +463,40 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
             topk_start : topk_start + num_tokens
         ]
         req_ids = attn_metadata.req_id_per_token[:num_tokens]
-        gathered_topk = cast(
-            torch.Tensor,
-            triton_convert_req_index_to_global_index(
+        index_group = getattr(self, "index_group", None)
+        if index_group is not None and not topk_start:
+            gathered_topk = index_group.convert_dcp_gathered_topk(
+                getattr(self, "index_group_index", 0),
                 req_ids,
                 attn_metadata.block_table,
                 topk,
-                BLOCK_SIZE=block_size,
-                BLOCK_STRIDE_ROWS=block_stride_rows,
-                NUM_TOPK_TOKENS=topk.shape[1],
-                HAS_PREFILL_WORKSPACE=True,
-                prefill_workspace_request_ids=req_ids,
-                prefill_workspace_starts=gather.workspace_starts,
-                prefill_workspace_rank_stride=gather.shard_rows,
+                block_size=block_size,
+                block_stride_rows=block_stride_rows,
+                workspace_starts=gather.workspace_starts,
+                workspace_rank_stride=gather.shard_rows,
                 dcp_size=self.dcp_world_size,
                 dcp_rank=self.dcp_rank,
                 cp_kv_cache_interleave_size=attn_metadata.cp_kv_cache_interleave_size,
-            ),
-        )
+            )
+        else:
+            gathered_topk = cast(
+                torch.Tensor,
+                triton_convert_req_index_to_global_index(
+                    req_ids,
+                    attn_metadata.block_table,
+                    topk,
+                    BLOCK_SIZE=block_size,
+                    BLOCK_STRIDE_ROWS=block_stride_rows,
+                    NUM_TOPK_TOKENS=topk.shape[1],
+                    HAS_PREFILL_WORKSPACE=True,
+                    prefill_workspace_request_ids=req_ids,
+                    prefill_workspace_starts=gather.workspace_starts,
+                    prefill_workspace_rank_stride=gather.shard_rows,
+                    dcp_size=self.dcp_world_size,
+                    dcp_rank=self.dcp_rank,
+                    cp_kv_cache_interleave_size=attn_metadata.cp_kv_cache_interleave_size,
+                ),
+            )
         output, _ = self._run_sparse_kernel(
             q,
             gathered.view(-1, DCP_GATHER_PAGE_ROWS, gathered.shape[-1]),
