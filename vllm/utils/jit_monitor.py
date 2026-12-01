@@ -23,6 +23,7 @@ Currently monitors:
 """
 
 import contextlib
+import dataclasses
 import functools
 import importlib
 import os
@@ -225,7 +226,8 @@ def _format_verbose_triton_compile_details(kwargs: Mapping[str, object]) -> str:
         f"constexprs={_format_constants(fn, compile_info)}; "
         f"signature={_format_signature(compile_info)}; "
         f"extra_compile_info={_format_extra_compile_info(compile_info)}; "
-        f"key={_safe_repr(key)}"
+        # The whole key: it holds the specialization of every argument.
+        f"key={_safe_repr(key, max_len=4096)}"
     )
 
 
@@ -284,11 +286,27 @@ def _setup_triton_jit_hook() -> None:
 # ------------------------------------------------------------------
 
 
-def _log_cutedsl_jit_compile(fn_name: str) -> None:
+def _log_cutedsl_jit_compile(fn_name: str, detail: str | None = None) -> None:
     _handle_jit_event(
         backend="CuTeDSL",
         event="JIT compilation",
         fn_name=fn_name,
+        detail=detail,
+    )
+
+
+def _cutedsl_compile_details(kernel: object) -> str | None:
+    """The scalar attributes of a compiled kernel object, which hold its
+    specialization (shapes, tiles, flags)."""
+    attrs = getattr(kernel, "__dict__", None)
+    if not attrs:
+        return None
+    return ", ".join(
+        f"{name}={_safe_repr(value)}"
+        for name, value in attrs.items()
+        if value is None
+        or isinstance(value, (bool, int, float, str, tuple))
+        or dataclasses.is_dataclass(value)
     )
 
 
@@ -318,7 +336,8 @@ class _MonitoredCuteCompile:
             kernel_name = (
                 kernel.__class__.__name__ if kernel is not None else "<unknown>"
             )
-        _log_cutedsl_jit_compile(kernel_name)
+        detail = _cutedsl_compile_details(kernel) if _verbose else None
+        _log_cutedsl_jit_compile(kernel_name, detail)
         return self._inner(*args, **kwargs)
 
 

@@ -24,7 +24,7 @@ import torch
 from vllm.utils.torch_utils import direct_register_custom_op, eager_bypass_custom_op
 
 if TYPE_CHECKING:
-    from .cute_dsl.fp8_gemv import GatedSilu
+    from .cute_dsl.fp8_gemv import GatedSilu, InverseRope
 
 # A work split `(warps_n, warps_k, groups)`, None for `default_config`.
 Split = tuple[int, int, int] | None
@@ -94,6 +94,9 @@ class _DecodeGemv:
     index: int
     # Rows in gate/up pairs (`pair_gate_up`): only `gated_silu` reads them.
     pairs: bool = False
+    # The (rope, gated) forms steps ran, whose row counts `warm_decode_gemv_rows`
+    # compiles.
+    forms: set[tuple[InverseRope | None, bool]] = field(default_factory=set)
 
     @property
     def out_features(self) -> int:
@@ -101,19 +104,30 @@ class _DecodeGemv:
 
         return self.blocks.shape[0] * TILE_ROWS
 
+    @property
+    def in_features(self) -> int:
+        from .cute_dsl.fp8_gemv import GROUP
+
+        return self.blocks.shape[1] * GROUP
+
     def split(self, x: torch.Tensor, gated: bool = False) -> tuple[bool, Split]:
         """Whether the GEMV takes the step `x`, and its split."""
-        rows = x.shape[0]
         if not (
-            0 < rows <= self.policy.max_rows
-            and x.dtype == torch.bfloat16
+            x.dtype == torch.bfloat16
             and x.stride(1) == 1
             and x.stride(0) % 8 == 0
             and x.data_ptr() % 16 == 0
         ):
             return False, None
+        return self.rows_split(x.shape[0], x.shape[1], gated)
+
+    def rows_split(self, rows: int, k: int, gated: bool = False) -> tuple[bool, Split]:
+        """Whether the GEMV takes a step of `rows` rows of `k` columns, and its
+        split."""
+        if not 0 < rows <= self.policy.max_rows:
+            return False, None
         splits = self.policy.gated_splits if gated else self.policy.splits
-        bounds = splits.get((self.out_features, x.shape[1]))
+        bounds = splits.get((self.out_features, k))
         if bounds is None:
             return True, None
         for max_rows, split in bounds:
@@ -126,6 +140,7 @@ class _DecodeGemv:
 
         takes, split = self.split(x)
         if takes and not self.pairs:
+            self.forms.add((None, False))
             config = None if split is None else GemvConfig(*split)
             return fp8_gemv(
                 x,
@@ -164,6 +179,8 @@ class _DecodeGemv:
             and positions.dtype == torch.int64
             and cos_sin_cache.dtype == torch.float32
         ):
+            rope = InverseRope(head_dim, rope_dim)
+            self.forms.add((rope, False))
             return fp8_gemv(
                 x,
                 self.blocks,
@@ -171,7 +188,7 @@ class _DecodeGemv:
                 config=None if split is None else GemvConfig(*split),
                 counters=self.counters,
                 pdl=True,
-                rope=InverseRope(head_dim, rope_dim),
+                rope=rope,
                 positions=positions,
                 cos_sin_cache=cos_sin_cache,
             )
@@ -189,6 +206,7 @@ class _DecodeGemv:
 
         takes, split = self.split(x, gated=True)
         if takes and self.pairs:
+            self.forms.add((None, True))
             return fp8_gemv(
                 x,
                 self.blocks,
@@ -336,6 +354,41 @@ def decode_gemv_of(index: int) -> _DecodeGemv:
     """The layer copy at `index` (`layer.decode_gemv.index`), for a custom op
     that takes the index in place of the layer."""
     return _gemv(index)
+
+
+def warm_decode_gemv_rows() -> int:
+    """Compile each form the steps ran at every row count its policy takes;
+    returns the number of kernels compiled.
+
+    Steps outside CUDA graphs reach any row count up to `max_rows`, and the
+    kernel is compiled per row tile count and split.
+    """
+    from .cute_dsl import fp8_gemv
+    from .cute_dsl.fp8_gemv import GemvConfig
+
+    before = fp8_gemv.compiled_kernels()
+    for ref in _GEMVS:
+        gemv = ref()
+        if gemv is None:
+            continue
+        n, k = gemv.out_features, gemv.in_features
+        block_scales = gemv.scales.dtype == torch.float32
+        for rope, gated in gemv.forms:
+            for rows in range(1, gemv.policy.max_rows + 1):
+                takes, split = gemv.rows_split(rows, k, gated)
+                if takes:
+                    fp8_gemv.prepare_fp8_gemv(
+                        n,
+                        k,
+                        rows,
+                        gemv.blocks.device,
+                        None if split is None else GemvConfig(*split),
+                        block_scales,
+                        pdl=True,
+                        rope=rope,
+                        gated=gated,
+                    )
+    return fp8_gemv.compiled_kernels() - before
 
 
 def _gemv(index: int) -> _DecodeGemv:

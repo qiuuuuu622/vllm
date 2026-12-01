@@ -135,6 +135,9 @@ def test_mixed_warmup_skips_when_drafting_slots_exhaust_budget():
     )
 
 
+_NO_JIT_WARMUP = SimpleNamespace(kernel_config=SimpleNamespace(enable_jit_warmup=False))
+
+
 @pytest.mark.parametrize("fail_warmup", [False, True])
 def test_kernel_warmup_restores_uncalibrated_adaptive_manager(monkeypatch, fail_warmup):
     """Startup must warm fixed drafts before calibration and retain its manager."""
@@ -145,6 +148,7 @@ def test_kernel_warmup_restores_uncalibrated_adaptive_manager(monkeypatch, fail_
         speculator=None,
         rejection_sampler=rejection_sampler,
         speculative_config=SimpleNamespace(),
+        vllm_config=_NO_JIT_WARMUP,
     )
     budget_warmups = []
     manager.warmup_budget_kernel = lambda: budget_warmups.append(
@@ -184,6 +188,7 @@ def test_kernel_warmup_runs_same_rounds_on_every_pp_stage(monkeypatch, speculati
         runner = SimpleNamespace(
             adaptive_verification=None,
             speculator=None,
+            vllm_config=_NO_JIT_WARMUP,
             speculative_config=SimpleNamespace() if speculative else None,
             rejection_sampler=(
                 SimpleNamespace(enable_adaptive_verification=False)

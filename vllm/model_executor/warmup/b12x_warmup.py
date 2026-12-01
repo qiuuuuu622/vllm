@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Warm b12x JIT kernels used by a loaded model."""
 
+import time
 from collections import Counter
 from collections.abc import Iterable
 from typing import TYPE_CHECKING
@@ -76,14 +77,19 @@ def b12x_warmup(worker: "Worker", cudagraph_capture_sizes: list[int]) -> None:
         max_tokens=max_tokens,
         cudagraph_capture_sizes=serving_sizes,
     )
-    units = _collect_warmup_units(
-        worker.get_model(),
-        token_counts,
-        output_dtype,
-    )
-    for name, count in _compile_warmup_units(units).items():
+    units: dict[object, B12xWarmupUnit] = {}
+    # The drafter is outside the target's module tree.
+    for model in (worker.get_model(), worker.get_draft_model()):
+        if model is not None:
+            for unit in _collect_warmup_units(model, token_counts, output_dtype):
+                units.setdefault(unit.key, unit)
+    start = time.perf_counter()
+    warmed = _compile_warmup_units(units.values())
+    for name, count in warmed.items():
         logger.info_once(
-            "Warmed up %d b12x %s kernel signature(s).",
+            "Warmed up %d b12x %s kernel signature(s) at %d token counts in %.2f s.",
             count,
             name,
+            len(token_counts),
+            time.perf_counter() - start,
         )

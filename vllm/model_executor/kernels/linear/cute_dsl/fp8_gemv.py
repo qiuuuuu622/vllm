@@ -1117,6 +1117,33 @@ def _kernel(
         )
 
 
+def prepare_fp8_gemv(
+    n: int,
+    k: int,
+    rows: int,
+    device: torch.device,
+    config: GemvConfig | None = None,
+    block_scales: bool = False,
+    pdl: bool = False,
+    rope: InverseRope | None = None,
+    gated: bool = False,
+):
+    """The config, x tiles and kernel `fp8_gemv` runs on `rows` rows of an
+    `N x K` weight, compiled on first use."""
+    if config is None:
+        config = default_config(n, k, rows, device, block_scales, gated)
+    x_tiles = (rows + X_TILE - 1) // X_TILE
+    kernel = _kernel(
+        device.index, n, k, x_tiles, config, block_scales, pdl, rope, gated
+    )
+    return config, x_tiles, kernel
+
+
+def compiled_kernels() -> int:
+    """The number of GEMV kernels compiled in this process."""
+    return _kernel.cache_info().currsize
+
+
 @cache
 def _counters(device_index: int) -> torch.Tensor:
     """The ticket counters of a device (zero between launches)."""
@@ -1163,9 +1190,9 @@ def fp8_gemv(
         out = torch.empty((rows, columns), dtype=torch.bfloat16, device=x.device)
     assert out.shape == (rows, columns) and out.stride(1) == 1
     assert out.stride(0) % 4 == 0 and out.data_ptr() % 8 == 0
-    if config is None:
-        config = default_config(n, k, rows, x.device, block_scales, gated is not None)
-    x_tiles = (rows + X_TILE - 1) // X_TILE
+    config, x_tiles, kernel = prepare_fp8_gemv(
+        n, k, rows, x.device, config, block_scales, pdl, rope, gated is not None
+    )
     splits = config.splits(k)
     device = x.device.index
     if counters is None:
@@ -1183,7 +1210,7 @@ def fp8_gemv(
         assert cos_sin_cache.shape[1] == rope.rope_dim
         rope_args = (positions.data_ptr(), cos_sin_cache.data_ptr())
     act = gated if gated is not None else GatedSilu(0.0)
-    _kernel(device, n, k, x_tiles, config, block_scales, pdl, rope, gated is not None)(
+    kernel(
         Int64(weight.data_ptr()),
         Int64(scales.data_ptr()),
         Int64(x.data_ptr()),

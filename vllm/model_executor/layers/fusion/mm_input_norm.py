@@ -29,7 +29,8 @@ from vllm.transformers_utils.processor import get_processor_config
 from vllm.triton_utils import tl, triton
 
 
-@triton.jit
+# Sizes follow each input's resolution, which warmup cannot enumerate.
+@triton.jit(do_not_specialize=["numel", "L"])
 def _fused_mm_input_norm_kernel(
     x_ptr,
     y_ptr,
