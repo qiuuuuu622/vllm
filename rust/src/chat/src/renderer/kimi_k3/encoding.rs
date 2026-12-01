@@ -46,16 +46,16 @@ impl<'a> K3TokenWriter<'a> {
 
     /// Encode one trusted segment with normal added-token recognition.
     pub(super) fn control(&mut self, text: &str) -> Result<()> {
-        if !text.is_empty() {
-            self.token_ids.extend(self.tokenizer.encode(text, false)?);
+        for chunk in super::text::chunks(text) {
+            self.token_ids.extend(self.tokenizer.encode(chunk, false)?);
         }
         Ok(())
     }
 
     /// Encode one literal segment while bypassing every added-token matcher.
     pub(super) fn ordinary(&mut self, text: &str) -> Result<()> {
-        if !text.is_empty() {
-            self.token_ids.extend(self.tokenizer.encode_ordinary(text)?);
+        for chunk in super::text::chunks(text) {
+            self.token_ids.extend(self.tokenizer.encode_ordinary(chunk)?);
         }
         Ok(())
     }

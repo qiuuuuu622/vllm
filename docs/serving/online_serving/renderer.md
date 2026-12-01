@@ -34,6 +34,11 @@ request without running inference. Start the Rust render server with
 service alongside its HTTP render endpoints. The gRPC service is disabled
 unless `--grpc-port` is set.
 
+Kimi K3 and K3.1 use native XTML rendering. Their Rust renderer preserves the
+checkpoint's tokenization boundaries: 400,000-character blocks and splits after
+25,000 consecutive whitespace or non-whitespace characters. These limits count
+Unicode characters, matching the Python tokenizer.
+
 Call `Render.Render` with `api = API_CHAT` and the UTF-8 JSON request in the
 `body` bytes field. Only Chat Completions are supported by this raw RPC;
 Completions, Anthropic Messages, Responses, and an unspecified API are rejected.
