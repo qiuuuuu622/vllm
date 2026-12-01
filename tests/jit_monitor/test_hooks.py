@@ -264,6 +264,17 @@ def test_triton_hook_logs_warning():
     assert "test_kernel" in msg
 
 
+def test_triton_hook_verbose_logs_the_whole_key():
+    fake = _make_fake_knobs()
+    with _patch_jit_modules(fake):
+        jit_monitor.activate(verbose=True)
+    key = str([("*i64", "D"), ("*i64", "")] * 20)
+    with mock.patch.object(jit_monitor.logger, "warning") as warning:
+        fake.runtime.jit_post_compile_hook(**(_triton_hook_kwargs("k") | {"key": key}))
+    msg = warning.call_args[0][0] % warning.call_args[0][1:]
+    assert f"key={key!r}" in msg
+
+
 def test_triton_hook_chains_existing_hook():
     existing = mock.MagicMock(return_value="existing_result")
     fake = _make_fake_knobs(jit_hook=existing)
