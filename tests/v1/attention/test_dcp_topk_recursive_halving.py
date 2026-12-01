@@ -15,6 +15,10 @@ import torch.distributed as dist
 
 import vllm.distributed.device_communicators.pcie_dma_pairwise as pairwise_mod
 import vllm.model_executor.layers.sparse_attn_indexer as sai
+from vllm.model_executor.kernels.attention.dsa.dcp_topk_wire import (
+    dcp_topk_wire_format,
+    pack_topk_u20,
+)
 from vllm.platforms import current_platform
 from vllm.utils.import_utils import has_cutedsl
 
@@ -520,7 +524,7 @@ def test_recursive_halving_algorithm_bit_exact_against_flat_reference(
 
 @pytest.mark.parametrize("world_size", [4, 8])
 @pytest.mark.parametrize("compact", [True, False])
-@pytest.mark.parametrize("wire_num_positions", [65535, 131072])
+@pytest.mark.parametrize("wire_num_positions", [65535, 131072, 2000000])
 def test_merge_dcp_topk_sharded_drives_recursive_halving_end_to_end(
     monkeypatch: pytest.MonkeyPatch,
     world_size: int,
@@ -609,15 +613,18 @@ def test_merge_dcp_topk_sharded_drives_recursive_halving_end_to_end(
         record_log=True,
     )
 
-    use_u16 = wire_num_positions <= sai._DCP_TOPK_U16_SENTINEL
-    ag_shards = [
-        torch.where(sh < 0, sai._DCP_TOPK_U16_SENTINEL, sh)
-        .to(torch.uint16)
-        .view(torch.bfloat16)
-        if use_u16
-        else sh
-        for sh in cur_all
-    ]
+    wire_fmt = dcp_topk_wire_format(wire_num_positions)
+    if wire_fmt == "u16":
+        ag_shards = [
+            torch.where(sh < 0, sai._DCP_TOPK_U16_SENTINEL, sh)
+            .to(torch.uint16)
+            .view(torch.bfloat16)
+            for sh in cur_all
+        ]
+    elif wire_fmt == "u20":
+        ag_shards = [pack_topk_u20(sh) for sh in cur_all]
+    else:
+        ag_shards = list(cur_all)
     gathered_all = torch.cat(ag_shards, dim=0)
 
     class _FakeExchange:

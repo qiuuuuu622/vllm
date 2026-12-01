@@ -40,6 +40,26 @@ def use_sm120_dsa_indexer(
     )
 
 
+def can_use_sm120_dcp_kv_gather(
+    topk_backend: str,
+    *,
+    num_heads: int,
+    head_dim: int,
+    topk: int,
+    use_mx_scales: bool = False,
+    use_fp4_cache: bool = False,
+) -> bool:
+    """Whether the SM120 fused DSA indexer can score DCP-gathered full KV."""
+    return (
+        topk_backend in ("auto", "flashinfer_sm120")
+        and not use_mx_scales
+        and num_heads in SM120_DSA_INDEXER_HEADS
+        and head_dim == SM120_DSA_INDEXER_HEAD_DIM
+        and 1 <= topk <= SM120_DSA_INDEXER_MAX_TOPK
+        and has_flashinfer_sm120_dsa_indexer()
+    )
+
+
 def warmup_sm120_dsa_indexer_decode(
     device: torch.device,
     max_decode_rows: int,
