@@ -7,7 +7,10 @@ import torch.nn as nn
 from transformers import DeepseekV2Config, DeepseekV3Config
 
 import vllm.envs as envs
-from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+from vllm.compilation.breakable_cudagraph import (
+    BreakableCUDAGraphCapture,
+    eager_break_during_capture,
+)
 from vllm.config import CacheConfig, CUDAGraphMode, VllmConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.distributed.parallel_state import get_tp_group
@@ -32,9 +35,13 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.sparse_attn_indexer import (
+    DecodeIndexerMergeState,
     SparseAttnIndexer,
+    finish_decode_indexer_local,
     fuse_indexer_wk_weights_proj,
     init_indexer_wk_weights_proj,
+    run_decode_indexer_local,
+    should_skip_indexer_scoring,
     sparse_attn_indexer,
 )
 from vllm.model_executor.models.deepseek_v2 import (
@@ -51,9 +58,14 @@ from vllm.models.common.ops.fp8_token_quant import (
     per_token_fp8_quant_pdl,
 )
 from vllm.models.common.ops.sequence_parallel import sp_all_gather
-from vllm.models.deepseek_v32.common.kernels import fused_norm_rope, fused_q
+from vllm.models.deepseek_v32.common.kernels import (
+    fused_indexer_q,
+    fused_norm_rope,
+    fused_q,
+)
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import next_power_of_2
+from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadata
 from vllm.v1.attention.ops.dcp_v_first_int8_rs_fp8_reduce import (
     MAX_FP8_REDUCE_ROW_DIM,
 )
@@ -63,13 +75,49 @@ from vllm.v1.attention.ops.pcp import (
 )
 from vllm.v1.attention.ops.shardq import shard_q, unshard_out
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
-from vllm.v1.worker.ubatching import dbo_handoff_slot, dbo_token_rows
+from vllm.v1.worker.ubatching import dbo_enabled, dbo_handoff_slot, dbo_token_rows
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.attention.mla_attention import MLACommonMetadata
     from vllm.v1.attention.backends.mla.index_group import (
         SparseMLAIndexGroupBuilder,
     )
+
+_INDEXER_OVERLAP_STATES: dict[
+    int,
+    tuple[
+        torch.cuda.Stream,
+        torch.cuda.Stream,
+        torch.cuda.Event,
+        torch.cuda.Event,
+    ],
+] = {}
+
+
+def _get_indexer_overlap_state(
+    device: torch.device,
+    main_stream: torch.cuda.Stream,
+) -> tuple[torch.cuda.Stream, torch.cuda.Event, torch.cuda.Event]:
+    """Return a cached high-priority side stream distinct from `main_stream`."""
+    dev_idx = (
+        device.index
+        if device.index is not None
+        else torch.accelerator.current_device_index()
+    )
+    state = _INDEXER_OVERLAP_STATES.get(dev_idx)
+    if state is None:
+        # Two streams guarantee a distinct side stream even during capture.
+        stream_a = torch.cuda.Stream(device=device, priority=-1)
+        stream_b = torch.cuda.Stream(device=device, priority=-1)
+        ev_fork = torch.cuda.Event()
+        ev_join = torch.cuda.Event()
+        state = (stream_a, stream_b, ev_fork, ev_join)
+        _INDEXER_OVERLAP_STATES[dev_idx] = state
+    stream_a, stream_b, ev_fork, ev_join = state
+    side_stream = (
+        stream_a if stream_a.cuda_stream != main_stream.cuda_stream else stream_b
+    )
+    return side_stream, ev_fork, ev_join
 
 
 class DeepseekV32Indexer(nn.Module):
@@ -340,6 +388,110 @@ class DeepseekV32Attention(MLAAttention):
             is_neox_style=not getattr(config, "indexer_rope_interleave", False),
         )
 
+    def _get_overlap_decode_indexer_metadata(
+        self,
+        has_indexer: bool,
+        prepare_mqa_query: bool,
+        layer_attn_metadata: "MLACommonMetadata | None",
+        forward_context: Any,
+    ) -> DeepseekV32IndexerMetadata | None:
+        """Return decode indexer metadata when local indexer work can overlap
+        on a side stream with `q_b_proj + W_UK + query_gather`."""
+        if (
+            not has_indexer
+            or self.indexer is None
+            or not current_platform.is_cuda()
+            or self.use_pcp
+            or dbo_enabled()
+            or torch.compiler.is_compiling()
+            or not prepare_mqa_query
+            or layer_attn_metadata is None
+        ):
+            return None
+        attn_metadata_dict = forward_context.attn_metadata
+        if not isinstance(attn_metadata_dict, dict):
+            return None
+        capture = BreakableCUDAGraphCapture.current()
+        if (
+            capture is not None
+            and capture._capturing
+            and forward_context.cudagraph_runtime_mode != CUDAGraphMode.FULL
+        ):
+            return None
+        if (
+            envs.VLLM_SPARSE_INDEXER_TP_SPLIT
+            and self.impl.dcp_world_size == 1
+            and get_tensor_model_parallel_world_size() > 1
+        ):
+            return None
+        if (
+            getattr(layer_attn_metadata, "num_actual_tokens", 0) <= 0
+            or self._use_sparse_mha(layer_attn_metadata)
+            or getattr(layer_attn_metadata, "shardq", None) is not None
+            or getattr(layer_attn_metadata, "dcp_prefill_gather", None) is not None
+        ):
+            return None
+        idx_meta = attn_metadata_dict.get(self.indexer.k_cache.prefix)
+        if (
+            not isinstance(idx_meta, DeepseekV32IndexerMetadata)
+            or idx_meta.num_decodes <= 0
+            or idx_meta.num_decode_tokens <= 0
+            or idx_meta.decode is None
+            or (idx_meta.prefill is not None and bool(idx_meta.prefill.chunks))
+        ):
+            return None
+        if self._dense_mha_metadata_layer_name and should_skip_indexer_scoring(
+            attn_metadata_dict.get(self._dense_mha_metadata_layer_name),
+            forward_context.cudagraph_runtime_mode,
+        ):
+            return None
+        return idx_meta
+
+    def _project_mqa_query(
+        self,
+        q_b_in: torch.Tensor | QuantizedActivation,
+        q_heads: int,
+        prepare_mqa_query: bool,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor | None,
+        torch.Tensor | None,
+    ]:
+        q = self.q_b_proj(q_b_in)[0].view(-1, q_heads, self.qk_head_dim)
+        q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
+        mqa_q_buf: torch.Tensor | None = None
+        q_pe_out: torch.Tensor | None = None
+        if prepare_mqa_query:
+            w_uk_t = (
+                (self.W_UK_T_dcp_qrep_mxfp8 or self.W_UK_T_dcp_qrep)
+                if self.dcp_q_replicate
+                else (self.W_UK_T_mxfp8 or self.W_UK_T)
+            )
+            assert w_uk_t is not None
+            if not self._fp8_query:
+                # Pre-allocate the contiguous [T, H, L + R] MQA query so the
+                # W_UK_T BMM writes ql_nope in place and fused_q writes RoPE'd
+                # q_pe into the tail, avoiding a downstream torch.cat copy.
+                mqa_q_buf = torch.empty(
+                    (
+                        q_nope.shape[0],
+                        q_heads,
+                        self.kv_lora_rank + self.qk_rope_head_dim,
+                    ),
+                    dtype=q_nope.dtype,
+                    device=q_nope.device,
+                )
+                ql_nope = mqa_q_buf[..., : self.kv_lora_rank]
+                mla_bmm(q_nope.transpose(0, 1), w_uk_t, out=ql_nope.transpose(0, 1))
+                q_pe_out = mqa_q_buf[..., self.kv_lora_rank :]
+            else:
+                ql_nope = mla_bmm(q_nope.transpose(0, 1), w_uk_t).transpose(0, 1)
+        else:
+            ql_nope = q_nope
+        return q_nope, q_pe, ql_nope, mqa_q_buf, q_pe_out
+
     def _should_prepare_mqa_query(
         self,
         attn_metadata: "MLACommonMetadata | None",
@@ -602,67 +754,161 @@ class DeepseekV32Attention(MLAAttention):
         q_b_in: torch.Tensor | QuantizedActivation = (
             q_c_qa if (q_b_fp8 and q_c_qa is not None) else cast(torch.Tensor, q_c_bf16)
         )
-        q = self.q_b_proj(q_b_in)[0].view(-1, q_heads, self.qk_head_dim)
-        q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
-        mqa_q_buf: torch.Tensor | None = None
-        q_pe_out: torch.Tensor | None = None
-        if prepare_mqa_query:
-            w_uk_t = (
-                (self.W_UK_T_dcp_qrep_mxfp8 or self.W_UK_T_dcp_qrep)
-                if self.dcp_q_replicate
-                else (self.W_UK_T_mxfp8 or self.W_UK_T)
-            )
-            assert w_uk_t is not None
-            if not self._fp8_query:
-                # Pre-allocate the contiguous [T, H, L + R] MQA query so the
-                # W_UK_T BMM writes ql_nope in place and fused_q writes RoPE'd
-                # q_pe into the tail, avoiding a downstream torch.cat copy.
-                mqa_q_buf = torch.empty(
-                    (
-                        q_nope.shape[0],
-                        q_heads,
-                        self.kv_lora_rank + self.qk_rope_head_dim,
-                    ),
-                    dtype=q_nope.dtype,
-                    device=q_nope.device,
-                )
-                ql_nope = mqa_q_buf[..., : self.kv_lora_rank]
-                mla_bmm(q_nope.transpose(0, 1), w_uk_t, out=ql_nope.transpose(0, 1))
-                q_pe_out = mqa_q_buf[..., self.kv_lora_rank :]
-            else:
-                ql_nope = mla_bmm(q_nope.transpose(0, 1), w_uk_t).transpose(0, 1)
-        else:
-            ql_nope = q_nope
-
-        if self.indexer is not None and not self.skip_topk:
+        overlap_idx_meta = self._get_overlap_decode_indexer_metadata(
+            has_indexer,
+            prepare_mqa_query,
+            layer_attn_metadata,
+            forward_context,
+        )
+        decode_indexer_state: DecodeIndexerMergeState | None = None
+        precomputed_decode_indexer = False
+        pregathered_mqa_q: torch.Tensor | None = None
+        if overlap_idx_meta is not None:
+            assert self.indexer is not None and index_weights is not None
             wq_b_in: torch.Tensor | QuantizedActivation = (
                 q_c_qa
                 if (wq_b_fp8 and q_c_qa is not None)
                 else cast(torch.Tensor, q_c_bf16)
             )
-            index_q = self.indexer.wq_b(wq_b_in)[0]
-            index_q = index_q.view(-1, self.indexer.n_head, self.indexer.head_dim)
-        else:
-            index_q = None
+            main_stream = torch.cuda.current_stream(in_device)
+            side_stream, ev_fork, ev_join = _get_indexer_overlap_state(
+                in_device, main_stream
+            )
+            decode_budget = envs.VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB * 1024 * 1024
+            chunk_decode = (
+                decode_budget > 0
+                and current_platform.is_device_capability_family(100)
+                and self.impl.dcp_world_size == 1
+                and self.indexer.indexer_op.topk_backend in ("auto", "persistent")
+                and self.indexer.topk_tokens in (512, 1024, 2048)
+            )
+            ev_fork.record(main_stream)
+            side_stream.wait_event(ev_fork)
+            # Enqueue local indexer work on the high-priority side stream first
+            # so it overlaps with main-stream q_b_proj + W_UK + query_gather.
+            with torch.cuda.stream(side_stream):
+                index_q = self.indexer.wq_b(wq_b_in)[0].view(
+                    -1, self.indexer.n_head, self.indexer.head_dim
+                )
+                index_q_fp8, index_weights_out = fused_indexer_q(
+                    positions,
+                    index_q,
+                    self.indexer_rope_emb.cos_sin_cache,
+                    index_weights,
+                    indexer_softmax_scale,
+                    indexer_n_head_scale,
+                    index_rope_interleave=self._index_rope_interleave,
+                )
+                decode_indexer_state = run_decode_indexer_local(
+                    overlap_idx_meta,
+                    self.indexer.k_cache.kv_cache,
+                    index_q_fp8,
+                    None,
+                    index_weights_out,
+                    topk_tokens=self.indexer.topk_tokens,
+                    head_dim=self.indexer.head_dim,
+                    max_model_len=self.indexer.max_model_len,
+                    topk_indices_buffer=dbo_token_rows(self.topk_indices_buffer),
+                    dcp_world_size=(
+                        self._vllm_config.parallel_config.decode_context_parallel_size
+                    ),
+                    cp_kv_cache_interleave_size=(
+                        self._vllm_config.parallel_config.cp_kv_cache_interleave_size
+                    ),
+                    topk_backend=self.indexer.indexer_op.topk_backend,
+                    logits_dtype=self.indexer.indexer_op.logits_dtype,
+                    chunk_decode=chunk_decode,
+                    decode_budget=decode_budget,
+                )
+                ev_join.record(side_stream)
 
-        index_q_fp8, index_weights_out, mqa_q = fused_q(
-            positions,
-            q_pe,
-            self.rotary_emb.cos_sin_cache,
-            index_q,
-            self.indexer_rope_emb.cos_sin_cache if has_indexer else None,
-            ql_nope,
-            self._q_scale,
-            index_weights,
-            indexer_softmax_scale,
-            indexer_n_head_scale,
-            has_indexer=has_indexer,
-            index_rope_interleave=self._index_rope_interleave,
-            quantize_mqa=self._fp8_query and prepare_mqa_query,
-            q_pe_out=q_pe_out,
-        )
-        if mqa_q_buf is not None:
-            mqa_q = mqa_q_buf
+            q_nope, q_pe, ql_nope, mqa_q_buf, q_pe_out = self._project_mqa_query(
+                q_b_in, q_heads, True
+            )
+
+            _, _, mqa_q = fused_q(
+                positions,
+                q_pe,
+                self.rotary_emb.cos_sin_cache,
+                None,
+                None,
+                ql_nope,
+                self._q_scale,
+                None,
+                0.0,
+                0.0,
+                has_indexer=False,
+                index_rope_interleave=self._index_rope_interleave,
+                quantize_mqa=self._fp8_query,
+                q_pe_out=q_pe_out,
+            )
+            if mqa_q_buf is not None:
+                mqa_q = mqa_q_buf
+
+            if (
+                self.impl.dcp_world_size > 1
+                and not self.dcp_q_replicate
+                and self.dcp_manager is not None
+                and self.dcp_manager.query_gather is not None
+            ):
+                num_actual = layer_attn_metadata.num_actual_tokens  # type: ignore[union-attr]
+                mqa_q_for_gather = (
+                    mqa_q[:num_actual]
+                    if self._fp8_query
+                    or mqa_q.shape[-1] == ql_nope.shape[-1] + q_pe.shape[-1]
+                    else torch.cat((ql_nope[:num_actual], mqa_q[:num_actual]), dim=-1)
+                )
+                pregathered_mqa_q = self.dcp_manager.query_gather(mqa_q_for_gather)
+
+            main_stream.wait_event(ev_join)
+            if not torch.cuda.is_current_stream_capturing():
+                positions.record_stream(side_stream)
+                index_weights.record_stream(side_stream)
+                if isinstance(wq_b_in, QuantizedActivation):
+                    wq_b_in.data.record_stream(side_stream)
+                    wq_b_in.scale.record_stream(side_stream)
+                else:
+                    wq_b_in.record_stream(side_stream)
+                if decode_indexer_state is not None:
+                    decode_indexer_state.logits.record_stream(main_stream)
+                    decode_indexer_state.topk_rows.record_stream(main_stream)
+                    if decode_indexer_state.padded_rows is not None:
+                        decode_indexer_state.padded_rows.record_stream(main_stream)
+            precomputed_decode_indexer = True
+        else:
+            q_nope, q_pe, ql_nope, mqa_q_buf, q_pe_out = self._project_mqa_query(
+                q_b_in, q_heads, prepare_mqa_query
+            )
+
+            if self.indexer is not None and not self.skip_topk:
+                wq_b_in = (
+                    q_c_qa
+                    if (wq_b_fp8 and q_c_qa is not None)
+                    else cast(torch.Tensor, q_c_bf16)
+                )
+                index_q = self.indexer.wq_b(wq_b_in)[0]
+                index_q = index_q.view(-1, self.indexer.n_head, self.indexer.head_dim)
+            else:
+                index_q = None
+
+            index_q_fp8, index_weights_out, mqa_q = fused_q(
+                positions,
+                q_pe,
+                self.rotary_emb.cos_sin_cache,
+                index_q,
+                self.indexer_rope_emb.cos_sin_cache if has_indexer else None,
+                ql_nope,
+                self._q_scale,
+                index_weights,
+                indexer_softmax_scale,
+                indexer_n_head_scale,
+                has_indexer=has_indexer,
+                index_rope_interleave=self._index_rope_interleave,
+                quantize_mqa=self._fp8_query and prepare_mqa_query,
+                q_pe_out=q_pe_out,
+            )
+            if mqa_q_buf is not None:
+                mqa_q = mqa_q_buf
 
         indexer_shape_tensor = (
             q_c_bf16 if q_c_bf16 is not None else cast(torch.Tensor, q_c_fp8)
@@ -681,6 +927,9 @@ class DeepseekV32Attention(MLAAttention):
             mqa_q,
             output,
             output_qa,
+            decode_indexer_state=decode_indexer_state,
+            precomputed_decode_indexer=precomputed_decode_indexer,
+            pregathered_mqa_q=pregathered_mqa_q,
         )
         o_in: torch.Tensor | QuantizedActivation = (
             output_qa if output_qa is not None else cast(torch.Tensor, output)
@@ -703,33 +952,15 @@ class DeepseekV32Attention(MLAAttention):
         mqa_q: torch.Tensor,
         output: torch.Tensor | None,
         output_qa: QuantizedActivation | None = None,
+        *,
+        decode_indexer_state: DecodeIndexerMergeState | None = None,
+        precomputed_decode_indexer: bool = False,
+        pregathered_mqa_q: torch.Tensor | None = None,
     ) -> None:
         if self.indexer is not None and not self.skip_topk:
-            assert index_q_fp8 is not None
-            assert index_weights_out is not None
-            assert self.topk_indices_buffer is not None
-            if self.use_pcp:
-                assert index_k is not None
-            with dbo_handoff_slot(self.impl.dcp_world_size > 1):
-                sparse_attn_indexer(
-                    q_c,
-                    self.indexer.k_cache.prefix,
-                    self.indexer.k_cache.kv_cache,
-                    index_q_fp8,
-                    None,
-                    index_k,
-                    index_weights_out,
-                    self.indexer.quant_block_size,
-                    self.indexer.scale_fmt,
-                    self.indexer.topk_tokens,
-                    self.indexer.head_dim,
-                    self.indexer.max_model_len,
-                    self.indexer.max_total_seq_len,
-                    dbo_token_rows(self.topk_indices_buffer),
-                    skip_k_cache_insert=not self.use_pcp,
-                    use_pcp=self.use_pcp,
-                    pcp_shard_decode_requests=self.pcp_shard_decode_requests,
-                    dense_mha_metadata_layer_name=self._dense_mha_metadata_layer_name,
+            if precomputed_decode_indexer:
+                finish_decode_indexer_local(
+                    decode_indexer_state,
                     dcp_rank=(
                         self.dcp_manager.group.rank_in_group
                         if self.dcp_manager is not None
@@ -741,10 +972,52 @@ class DeepseekV32Attention(MLAAttention):
                     cp_kv_cache_interleave_size=(
                         self._vllm_config.parallel_config.cp_kv_cache_interleave_size
                     ),
-                    skip_topk_buffer_clear=True,
-                    topk_backend=self.indexer.indexer_op.topk_backend,
-                    logits_dtype=self.indexer.indexer_op.logits_dtype,
+                    dcp_direct_topk_max_rows=(
+                        self.indexer.indexer_op.dcp_direct_topk_max_rows
+                    ),
+                    use_pcp=self.use_pcp,
                 )
+            else:
+                assert index_q_fp8 is not None
+                assert index_weights_out is not None
+                assert self.topk_indices_buffer is not None
+                if self.use_pcp:
+                    assert index_k is not None
+                with dbo_handoff_slot(self.impl.dcp_world_size > 1):
+                    sparse_attn_indexer(
+                        q_c,
+                        self.indexer.k_cache.prefix,
+                        self.indexer.k_cache.kv_cache,
+                        index_q_fp8,
+                        None,
+                        index_k,
+                        index_weights_out,
+                        self.indexer.quant_block_size,
+                        self.indexer.scale_fmt,
+                        self.indexer.topk_tokens,
+                        self.indexer.head_dim,
+                        self.indexer.max_model_len,
+                        self.indexer.max_total_seq_len,
+                        dbo_token_rows(self.topk_indices_buffer),
+                        skip_k_cache_insert=not self.use_pcp,
+                        use_pcp=self.use_pcp,
+                        pcp_shard_decode_requests=self.pcp_shard_decode_requests,
+                        dense_mha_metadata_layer_name=self._dense_mha_metadata_layer_name,
+                        dcp_rank=(
+                            self.dcp_manager.group.rank_in_group
+                            if self.dcp_manager is not None
+                            else 0
+                        ),
+                        dcp_world_size=(
+                            self._vllm_config.parallel_config.decode_context_parallel_size
+                        ),
+                        cp_kv_cache_interleave_size=(
+                            self._vllm_config.parallel_config.cp_kv_cache_interleave_size
+                        ),
+                        skip_topk_buffer_clear=True,
+                        topk_backend=self.indexer.indexer_op.topk_backend,
+                        logits_dtype=self.indexer.indexer_op.logits_dtype,
+                    )
         self.impl.record_logical_topk_ready()  # type: ignore[attr-defined]
 
         attn_metadata, _, kv_cache, layer_slot_mapping = get_attention_context(
@@ -875,11 +1148,14 @@ class DeepseekV32Attention(MLAAttention):
                 not self.use_pcp and self.impl.dcp_world_size > 1 and dcp_gather is None
             ):
                 assert self.dcp_manager is not None
-                if isinstance(mqa_q_arg, tuple):
-                    mqa_q_arg = torch.cat(mqa_q_arg, dim=-1)
-                if not dcp_q_replicate:
-                    assert self.dcp_manager.query_gather is not None
-                    mqa_q_arg = self.dcp_manager.query_gather(mqa_q_arg)
+                if pregathered_mqa_q is not None:
+                    mqa_q_arg = pregathered_mqa_q
+                else:
+                    if isinstance(mqa_q_arg, tuple):
+                        mqa_q_arg = torch.cat(mqa_q_arg, dim=-1)
+                    if not dcp_q_replicate:
+                        assert self.dcp_manager.query_gather is not None
+                        mqa_q_arg = self.dcp_manager.query_gather(mqa_q_arg)
             if shardq is not None:
                 decode_q, mqa_q_arg = shard_q(mqa_q_arg, shardq)
                 decode_out = None

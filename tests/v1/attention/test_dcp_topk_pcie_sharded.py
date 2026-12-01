@@ -25,6 +25,9 @@ import vllm.model_executor.kernels.attention.dsa.dcp_topk_pcie_kernels as kernel
 import vllm.model_executor.kernels.attention.dsa.dcp_topk_pcie_sharded as sharded_mod
 import vllm.model_executor.layers.sparse_attn_indexer as sai
 from vllm.distributed.device_communicators.pcie_ipc_envelope import StrategyCurve
+from vllm.model_executor.kernels.attention.dsa import (
+    dcp_topk_pcie_owner_scatter as owner_scatter_mod,
+)
 from vllm.utils.import_utils import has_cutedsl
 from vllm.utils.math_utils import cdiv
 
@@ -813,10 +816,31 @@ def test_merge_dcp_topk_global_routes_sharded_ipc_and_respects_kill_switch(
         64,
         32,
         20,
-        {"wire_score_bits": 15, "local_id_bits": 17},
+        {"wire_score_bits": 15, "local_id_bits": 17, "owner_filtered": False},
     )
     # Descending sort applied when ordered=True.
     assert torch.equal(idx48[0], torch.arange(2047, -1, -1, dtype=torch.int32))
+
+    # 1b) owner_filtered=True forwards cleanly to sharded merge!
+    seen["sharded_merge"].clear()
+    sai._merge_dcp_topk_global(
+        logits48,
+        idx48,
+        2048,
+        dcp_rank=0,
+        dcp_world_size=8,
+        cp_interleave=64,
+        logits_dtype=torch.float32,
+        num_positions=1048576,
+        owner_filtered=True,
+    )
+    assert seen["sharded_merge"][0] == (
+        48,
+        64,
+        32,
+        20,
+        {"wire_score_bits": 15, "local_id_bits": 17, "owner_filtered": True},
+    )
 
     # 2) rows=1 (calibrated False bucket) -> replicated AG!
     seen["sharded_merge"].clear()
@@ -935,6 +959,11 @@ def test_warmup_compile_keys_match_runtime_glm53_1m(
     )
     monkeypatch.setattr(kernels_mod, "_current_dcp_rank", lambda: 3)
 
+    monkeypatch.setattr(
+        owner_scatter_mod.current_platform, "is_arch_support_pdl", lambda: use_pdl
+    )
+    monkeypatch.setattr(owner_scatter_mod, "_current_dcp_rank", lambda: 3)
+
     pp_mod = _import_pingpong_cutedsl_for_warmup_test(monkeypatch)
     monkeypatch.setattr(pp_mod.current_platform, "is_arch_support_pdl", lambda: use_pdl)
 
@@ -953,6 +982,16 @@ def test_warmup_compile_keys_match_runtime_glm53_1m(
     )
 
     pack_keys = set(kernels_mod._PACK_SCATTER_DCP_TOPK_KERNEL.get_warmup_keys(fake_cfg))
+    scatter_keys = set(
+        owner_scatter_mod._SCATTER_OWNER_FILTERED_DCP_TOPK_KERNEL.get_warmup_keys(
+            fake_cfg
+        )
+    )
+    unpack_keys = set(
+        owner_scatter_mod._UNPACK_OWNER_FILTERED_DCP_TOPK_KERNEL.get_warmup_keys(
+            fake_cfg
+        )
+    )
     barrier_keys = set(
         barrier_mod._PCIE_PUBLISH_AND_WAIT_KERNEL.get_warmup_keys(fake_cfg)
     )
@@ -975,6 +1014,22 @@ def test_warmup_compile_keys_match_runtime_glm53_1m(
     )
     assert expected_pack in pack_keys
     assert dataclasses.replace(expected_pack, has_row_starts=True) in pack_keys
+    assert scatter_keys == {
+        owner_scatter_mod.ScatterOwnerFilteredDCPTopkKernel.CompileKey(
+            my_rank=3,
+            world_size=8,
+            cp_interleave=64,
+            topk=2048,
+            launch_pdl=use_pdl,
+        )
+    }
+    assert unpack_keys == {
+        owner_scatter_mod.UnpackOwnerFilteredDCPTopkKernel.CompileKey(
+            topk=2048,
+            block_size=512,
+            launch_pdl=use_pdl,
+        )
+    }
 
     expected_barrier = barrier_mod.PciePublishAndWaitKernel.CompileKey(
         world_size=8,
@@ -1119,6 +1174,99 @@ def test_warmup_policy_deduplicates_layers_and_propagates_across_channels(
         id_bits=20,
         wire_score_bits=15,
         local_id_bits=17,
+        owner_filtered=True,
     )
     assert ws0.policy_curve == cal_curve
     assert ws1.policy_curve == cal_curve
+
+
+def test_workspace_owner_filtered_merge_pingpong_and_parity(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """`owner_filtered=True` uses dedicated Phase-2 ping-pong outboxes/flags
+    and bypasses `group.all_gather` cleanly across repeated calls."""
+    world_size = 4
+    _make_mock_ipc_env(monkeypatch, world_size)
+    seen_out_slots: list[tuple[str, int]] = []
+
+    monkeypatch.setattr(
+        sharded_mod, "_PACK_SCATTER_DCP_TOPK_KERNEL", lambda *a, **kw: None
+    )
+    monkeypatch.setattr(
+        sharded_mod,
+        "pcie_publish_and_wait",
+        lambda _pf, _lf, seq, _w, launch_pdl=False: seq.add_(1),
+    )
+
+    def _fake_scatter(_lt, _po, _pc, out_seq, **kw):
+        seen_out_slots.append(("scatter", int(out_seq.item()) & 1))
+        assert kw["num_rows"] == 6
+        assert kw["world_size"] == world_size
+
+    def _fake_unpack(_out_in, _cnt_in, out_seq, dst, **kw):
+        slot = (int(out_seq.item()) - 1) & 1
+        seen_out_slots.append(("unpack", slot))
+        dst.fill_(100 + slot)
+
+    monkeypatch.setattr(
+        sharded_mod, "_SCATTER_OWNER_FILTERED_DCP_TOPK_KERNEL", _fake_scatter
+    )
+    monkeypatch.setattr(
+        sharded_mod, "_UNPACK_OWNER_FILTERED_DCP_TOPK_KERNEL", _fake_unpack
+    )
+    fake_pp_mod = types.ModuleType(
+        "vllm.model_executor.kernels.attention.dsa.dcp_topk_pingpong_cutedsl"
+    )
+    setattr(  # noqa: B010
+        fake_pp_mod,
+        "stable_topk_from_pingpong_rank_major_cutedsl",
+        lambda _inb, _seq, _k, out, **_kw: out.zero_(),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.model_executor.kernels.attention.dsa.dcp_topk_pingpong_cutedsl",
+        fake_pp_mod,
+    )
+
+    ag_forbidden = Mock(side_effect=AssertionError("owner_filtered must skip AG"))
+    grp = SimpleNamespace(
+        rank_in_group=0,
+        world_size=world_size,
+        cpu_group=object(),
+        unique_name="dcp:owner_filt_test",
+        all_gather=ag_forbidden,
+    )
+    ws = sharded_mod.PCIeShardedDCPTopKWorkspace(
+        grp, torch.device("cpu"), max_rows=32, topk=16, compact=True
+    )
+    assert ws.out_inboxes.shape == (2, 32, 16)
+    assert ws.cnt_inboxes.shape == (2, 32)
+    logits = torch.zeros((6, 32), dtype=torch.float32)
+    idx = torch.arange(16, dtype=torch.int32).unsqueeze(0).expand(6, 16).clone()
+    out_buf = torch.empty_like(idx)
+    for step in range(4):
+        ws.merge(
+            logits,
+            idx,
+            cp_interleave=64,
+            row_starts=None,
+            score_bits=32,
+            id_bits=20,
+            wire_score_bits=15,
+            local_id_bits=17,
+            out=out_buf,
+            owner_filtered=True,
+        )
+        assert (out_buf == 100 + (step & 1)).all()
+    assert seen_out_slots == [
+        ("scatter", 0),
+        ("unpack", 0),
+        ("scatter", 1),
+        ("unpack", 1),
+        ("scatter", 0),
+        ("unpack", 0),
+        ("scatter", 1),
+        ("unpack", 1),
+    ]
+    ag_forbidden.assert_not_called()
+    ws.close()

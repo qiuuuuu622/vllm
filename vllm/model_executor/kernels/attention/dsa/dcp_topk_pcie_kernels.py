@@ -94,11 +94,15 @@ class PackScatterDCPTopkKernel(
         BLOCK_SIZE: tl.constexpr,
         launch_pdl: tl.constexpr,
     ):
-        row = tl.program_id(0)
+        pid0 = tl.program_id(0)
+        owner_idx = pid0 // shard_rows
+        local_r = pid0 - owner_idx * shard_rows
+        # Rotate destination rank per sender to avoid N-to-1 PCIe RX incast.
+        is_pow2: tl.constexpr = (WORLD_SIZE & (WORLD_SIZE - 1)) == 0
+        owner = owner_idx ^ MY_RANK if is_pow2 else (owner_idx + MY_RANK) % WORLD_SIZE
+        row = owner * shard_rows + local_r
         cols = tl.program_id(1) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = cols < TOPK
-        owner = row // shard_rows
-        local_r = row - owner * shard_rows
         slot = (tl.load(write_seq) & 1).to(tl.int64)
         peer_ptr_u64 = tl.load(peer_inbox_ptrs.to(tl.pointer_type(tl.uint64)) + owner)
         dst_row_idx = (slot * WORLD_SIZE + MY_RANK) * max_shard_rows + local_r

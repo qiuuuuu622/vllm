@@ -29,6 +29,10 @@ from vllm.model_executor.kernels.attention.dsa.dcp_topk_pcie_kernels import (
     _DEFAULT_BLOCK_SIZE,
     _PACK_SCATTER_DCP_TOPK_KERNEL,
 )
+from vllm.model_executor.kernels.attention.dsa.dcp_topk_pcie_owner_scatter import (
+    _SCATTER_OWNER_FILTERED_DCP_TOPK_KERNEL,
+    _UNPACK_OWNER_FILTERED_DCP_TOPK_KERNEL,
+)
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
 
@@ -104,16 +108,22 @@ class PCIeShardedDCPTopKWorkspace:
         self.policy_curve: StrategyCurve[bool] | None = None
         self._closed, self._cudart = False, CudaRTLibrary()
 
-        w, msr, k = self.world_size, self.max_shard_rows, self.topk
+        w, msr, mr, k = self.world_size, self.max_shard_rows, self.max_rows, self.topk
         flags_bytes = (w * 8 + _ALIGN - 1) & -_ALIGN
+        out_flags_off = flags_bytes
+        inbox_off = out_flags_off + flags_bytes
         inbox_bytes = 2 * w * msr * k * (4 if self.compact else 8)
+        out_inbox_off = (inbox_off + inbox_bytes + _ALIGN - 1) & -_ALIGN
+        out_inbox_bytes = 2 * mr * k * 4
+        cnt_inbox_off = (out_inbox_off + out_inbox_bytes + _ALIGN - 1) & -_ALIGN
+        cnt_inbox_bytes = 2 * mr * 4
         self._local_ptr, self._opened_peers, bases = open_cuda_ipc_slab(
             self._cudart,
             group.cpu_group,
             self.device,
             self.rank,
             w,
-            flags_bytes + inbox_bytes,
+            cnt_inbox_off + cnt_inbox_bytes,
             label="PCIe sharded DCP top-k",
         )
         lp = self._local_ptr
@@ -122,14 +132,39 @@ class PCIeShardedDCPTopKWorkspace:
         )
         self.local_flags = _wrap_bytes(lp, w * 8, self.device).view(torch.int64)
         self.write_seq = torch.zeros((1,), dtype=torch.int64, device=self.device)
-        self.peer_inbox_ptrs = torch.tensor(
-            [b + flags_bytes for b in bases], dtype=torch.int64, device=self.device
+        self.out_peer_flag_ptrs = torch.tensor(
+            [b + out_flags_off + self.rank * 8 for b in bases],
+            dtype=torch.int64,
+            device=self.device,
         )
-        raw = _wrap_bytes(lp + flags_bytes, inbox_bytes, self.device)
+        self.out_local_flags = _wrap_bytes(lp + out_flags_off, w * 8, self.device).view(
+            torch.int64
+        )
+        self.out_write_seq = torch.zeros((1,), dtype=torch.int64, device=self.device)
+        self.peer_inbox_ptrs = torch.tensor(
+            [b + inbox_off for b in bases], dtype=torch.int64, device=self.device
+        )
+        raw = _wrap_bytes(lp + inbox_off, inbox_bytes, self.device)
         self.inboxes = (
             raw.view(torch.int32).view(2, w, msr, k)
             if self.compact
             else raw.view(torch.float32).view(2, w, msr, k, 2)
+        )
+        self.peer_out_ptrs = torch.tensor(
+            [b + out_inbox_off for b in bases], dtype=torch.int64, device=self.device
+        )
+        self.out_inboxes = (
+            _wrap_bytes(lp + out_inbox_off, out_inbox_bytes, self.device)
+            .view(torch.int32)
+            .view(2, mr, k)
+        )
+        self.peer_cnt_ptrs = torch.tensor(
+            [b + cnt_inbox_off for b in bases], dtype=torch.int64, device=self.device
+        )
+        self.cnt_inboxes = (
+            _wrap_bytes(lp + cnt_inbox_off, cnt_inbox_bytes, self.device)
+            .view(torch.int32)
+            .view(2, mr)
         )
         self.local_topk_buf = torch.empty(
             (msr, k), dtype=torch.int32, device=self.device
@@ -162,8 +197,14 @@ class PCIeShardedDCPTopKWorkspace:
         wire_score_bits: int = 0,
         local_id_bits: int = 0,
         out: torch.Tensor | None = None,
+        owner_filtered: bool = False,
     ) -> None:
-        """Fused pack+scatter -> sys barrier -> sharded ping-pong top-k -> AG."""
+        """Fused pack+scatter -> sys barrier -> sharded ping-pong top-k -> broadcast.
+
+        When `owner_filtered` is True, each rank receives only the global top-k
+        winners owned by its KV shard (padded with `-1`), reducing broadcast wire
+        traffic by `world_size`x while keeping downstream DCP filtering exact.
+        """
         from vllm.model_executor.kernels.attention.dsa.dcp_topk_pingpong_cutedsl import (  # noqa: E501
             stable_topk_from_pingpong_rank_major_cutedsl,
         )
@@ -215,8 +256,43 @@ class PCIeShardedDCPTopKWorkspace:
             local_id_bits=local_id_bits if self.compact else 0,
             cp_interleave=cp_interleave if self.compact else 1,
         )
+        dst = topk_indices if out is None else out
+        if owner_filtered and (self.topk & (self.topk - 1)) == 0 and dst.stride(1) == 1:
+            _SCATTER_OWNER_FILTERED_DCP_TOPK_KERNEL(
+                local_topk,
+                self.peer_out_ptrs,
+                self.peer_cnt_ptrs,
+                self.out_write_seq,
+                num_rows=rows,
+                shard_rows=shard_rows,
+                max_rows=self.max_rows,
+                my_rank=self.rank,
+                world_size=self.world_size,
+                cp_interleave=cp_interleave,
+                topk=self.topk,
+                launch_pdl=self.use_pdl,
+            )
+            pcie_publish_and_wait(
+                self.out_peer_flag_ptrs,
+                self.out_local_flags,
+                self.out_write_seq,
+                self.world_size,
+                launch_pdl=self.use_pdl,
+            )
+            _UNPACK_OWNER_FILTERED_DCP_TOPK_KERNEL(
+                self.out_inboxes,
+                self.cnt_inboxes,
+                self.out_write_seq,
+                dst,
+                num_rows=rows,
+                max_rows=self.max_rows,
+                topk=self.topk,
+                block_size=_DEFAULT_BLOCK_SIZE,
+                launch_pdl=self.use_pdl,
+            )
+            return
         gathered = self.group.all_gather(local_topk, dim=0)
-        (topk_indices if out is None else out).copy_(gathered[:rows])
+        dst.copy_(gathered[:rows])
 
     def close(self) -> None:
         if self._closed:
