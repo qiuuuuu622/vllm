@@ -665,7 +665,7 @@ def warmup_kernels(
             run_serving_warmup(model_runner, worker_execute_model, worker_sample_tokens)
             serving_s = time.perf_counter() - serving_start
     variants_start = time.perf_counter()
-    num_triton = recorder.compile()
+    num_triton = recorder.compile(_tp_all_gather() if recorder.enabled else None)
     num_gemv = 0
     decode_gemv = sys.modules.get("vllm.model_executor.kernels.linear.decode_gemv")
     if jit_warmup and decode_gemv is not None:
@@ -688,6 +688,23 @@ def warmup_kernels(
     )
     if acceptance_estimator is not None:
         acceptance_estimator.warmup()
+
+
+def _tp_all_gather() -> Callable[[Any], list[Any]] | None:
+    """Gathers an object from the tensor parallel ranks, which run the same
+    warmup steps on their own token shards."""
+    from vllm.distributed import get_tp_group
+
+    group = get_tp_group()
+    if group.world_size == 1:
+        return None
+
+    def all_gather(obj: Any) -> list[Any]:
+        gathered: list[Any] = [None] * group.world_size
+        torch.distributed.all_gather_object(gathered, obj, group=group.cpu_group)
+        return gathered
+
+    return all_gather
 
 
 def _warmup_kernels(

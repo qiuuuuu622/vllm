@@ -10,6 +10,7 @@ from vllm.model_executor.warmup.triton_specialization_warmup import (
     _MAX_COMBINATIONS,
     TritonLaunchRecorder,
     _combinations,
+    merge_varying,
     specialization_jobs,
 )
 from vllm.triton_utils import HAS_TRITON, tl, triton
@@ -42,6 +43,32 @@ def test_varying_views_and_sizes_compile_every_class():
     # Pointers seen aligned only, constexprs and unspecialized ints stay put.
     assert all(job["base_ptr"].aligned for job in jobs)
     assert {(job["BLOCK"], job["rows"]) for job in jobs} == {(32, 3), (32, 4)}
+
+
+def test_jobs_keep_the_launch_option_order():
+    """Triton's kernel cache key holds the launch options in call order."""
+    buffer = torch.zeros(64, dtype=torch.int64)
+    jobs = _jobs(
+        ((buffer[1:], buffer, 5, 3), {"BLOCK": 32, "num_warps": 4, "launch_pdl": False})
+    )
+    assert jobs
+    for job in jobs:
+        names = list(job)
+        assert names.index("num_warps") < names.index("launch_pdl")
+
+
+def test_classes_other_ranks_saw_compile_here():
+    """The first token shard starts at offset 0: its rank never sees the views
+    move that the other ranks' shards do."""
+    buffer = torch.zeros(64, dtype=torch.int64)
+    first, other = TritonLaunchRecorder(), TritonLaunchRecorder()
+    first._record(_kernel, (buffer, buffer, 5, 3), {"BLOCK": 32})
+    other._record(_kernel, (buffer[1:], buffer, 5, 3), {"BLOCK": 32})
+    assert not specialization_jobs(first._launches, first.varying())
+    varying = merge_varying([first.varying(), other.varying()])
+    jobs = specialization_jobs(first._launches, varying)
+    assert {job["view_ptr"].aligned for _, job in jobs} == {True, False}
+    assert all(job["base_ptr"].aligned for _, job in jobs)
 
 
 def test_steady_launches_compile_nothing():

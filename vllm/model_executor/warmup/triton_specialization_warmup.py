@@ -12,12 +12,14 @@ live batch that moves such a view onto another alignment.
 `TritonLaunchRecorder` records the launches of the warmup steps. `compile()`
 then compiles, without launching, every combination of those classes over the
 arguments that vary: pointers seen misaligned or as views at an offset into
-their storage, and integers seen with more than one value.
+their storage, and integers seen with more than one value. Ranks that run the
+same steps on their own token shards share what varies: the first shard starts
+at offset 0, so its rank alone never sees those views move.
 """
 
 import itertools
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -41,6 +43,7 @@ _I64_REPS = (1 << 31, (1 << 31) + 1)
 _FLOAT = object()
 
 Launch = tuple[tuple[str, Any], ...]
+Varying = dict[str, tuple[Any, ...]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,7 +87,7 @@ def _warmup_value(value: Any) -> Any:
     return value
 
 
-def _varying_args(fn: Any, launches: set[Launch]) -> dict[str, tuple[Any, ...]]:
+def _varying_args(fn: Any, launches: set[Launch]) -> Varying:
     """The specialized arguments the batch composition moves, with the values
     to compile them at: both alignments of a pointer seen misaligned or as a
     view at an offset, every class of an integer seen with more than one value
@@ -104,7 +107,7 @@ def _varying_args(fn: Any, launches: set[Launch]) -> dict[str, tuple[Any, ...]]:
                     seen.add(value.aligned and not value.view)
             elif _is_int(value):
                 ints.setdefault(name, set()).add(value)
-    varying: dict[str, tuple[Any, ...]] = {
+    varying: Varying = {
         name: (True, False) for name, seen in alignments.items() if False in seen
     }
     for name, values in ints.items():
@@ -119,7 +122,7 @@ def _varying_args(fn: Any, launches: set[Launch]) -> dict[str, tuple[Any, ...]]:
     return varying
 
 
-def _base(launch: Launch, varying: dict[str, tuple[Any, ...]]) -> Launch:
+def _base(launch: Launch, varying: Varying) -> Launch:
     """The launch with its varying arguments and unspecialized floats masked."""
 
     def mask(name: str, value: Any) -> Any:
@@ -134,9 +137,7 @@ def _base(launch: Launch, varying: dict[str, tuple[Any, ...]]) -> Launch:
     return tuple((name, mask(name, value)) for name, value in launch)
 
 
-def _combinations(
-    varying: dict[str, tuple[Any, ...]],
-) -> Iterator[dict[str, Any]]:
+def _combinations(varying: Varying) -> Iterator[dict[str, Any]]:
     names = list(varying)
     if not names:
         return
@@ -184,14 +185,33 @@ def _settle(fns: list[Any], device: Any) -> list[BaseException]:
     return failures
 
 
+def _kernel_name(fn: Any) -> str:
+    return f"{fn.__module__}.{fn.__qualname__}"
+
+
+def merge_varying(per_rank: list[dict[str, Varying]]) -> dict[str, Varying]:
+    """The union of the varying arguments, and their classes, of each kernel."""
+    merged: dict[str, Varying] = {}
+    for kernels in per_rank:
+        for name, varying in kernels.items():
+            args = merged.setdefault(name, {})
+            for arg, choices in varying.items():
+                args[arg] = tuple(dict.fromkeys(args.get(arg, ()) + choices))
+    return merged
+
+
 def specialization_jobs(
     launches_by_fn: dict[Any, set[Launch]],
+    varying_by_name: dict[str, Varying] | None = None,
 ) -> list[tuple[Any, dict[str, Any]]]:
     """The `(kernel, warmup kwargs)` of every class combination of the varying
-    arguments, once per launch that differs elsewhere."""
+    arguments, once per launch that differs elsewhere. `varying_by_name`
+    replaces what the launches show vary, per kernel name."""
     jobs: list[tuple[Any, dict[str, Any]]] = []
     for fn, launches in launches_by_fn.items():
-        varying = _varying_args(fn, launches)
+        varying = (varying_by_name or {}).get(_kernel_name(fn)) or _varying_args(
+            fn, launches
+        )
         if varying:
             bases = {_base(launch, varying): launch for launch in launches}
             jobs.extend(
@@ -234,9 +254,9 @@ class TritonLaunchRecorder:
         named = dict(zip(fn.arg_names, args))
         named.update(kwargs)
         try:
-            launch = tuple(
-                sorted((name, _metadata(value)) for name, value in named.items())
-            )
+            # In call order: Triton keys a compiled kernel on the order of the
+            # launch options too (`num_warps`, `launch_pdl`, ...).
+            launch = tuple((name, _metadata(value)) for name, value in named.items())
             hash(launch)
         except Exception:
             # Arguments without a hashable or pointer form, e.g. storage-less
@@ -244,10 +264,25 @@ class TritonLaunchRecorder:
             return
         self._launches.setdefault(fn, set()).add(launch)
 
-    def compile(self) -> int:
+    def varying(self) -> dict[str, Varying]:
+        """The varying arguments of each recorded kernel, by kernel name."""
+        return merge_varying(
+            [
+                {_kernel_name(fn): _varying_args(fn, launches)}
+                for fn, launches in self._launches.items()
+            ]
+        )
+
+    def compile(self, all_gather: Callable[[Any], list[Any]] | None = None) -> int:
         """Compile every class combination of the varying arguments; returns
-        the number of specializations compiled."""
-        jobs = specialization_jobs(self._launches)
+        the number of specializations compiled. `all_gather` collects an
+        object from every rank that ran the same steps."""
+        if not self.enabled:
+            return 0
+        varying = self.varying()
+        if all_gather is not None:
+            varying = merge_varying(all_gather(varying))
+        jobs = specialization_jobs(self._launches, varying)
         if not jobs:
             return 0
         from triton.runtime.driver import driver
