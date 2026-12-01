@@ -7,7 +7,7 @@ import os
 import tempfile
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import is_dataclass
 from datetime import datetime
@@ -4039,6 +4039,18 @@ class VllmConfig:
 
 _current_vllm_config: VllmConfig | None = None
 _current_prefix: str | None = None
+_vllm_config_recorders: list[list[VllmConfig]] = []
+
+
+@contextmanager
+def record_vllm_configs() -> Iterator[list[VllmConfig]]:
+    """Record every VllmConfig activated via set_current_vllm_config in this scope."""
+    recorded: list[VllmConfig] = []
+    _vllm_config_recorders.append(recorded)
+    try:
+        yield recorded
+    finally:
+        _vllm_config_recorders.pop()
 
 
 @contextmanager
@@ -4065,6 +4077,8 @@ def set_current_vllm_config(
 
         _current_vllm_config = vllm_config
         _current_prefix = prefix
+        for recorded in _vllm_config_recorders:
+            recorded.append(vllm_config)
         yield
     except Exception:
         raise

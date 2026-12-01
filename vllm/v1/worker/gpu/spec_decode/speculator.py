@@ -11,7 +11,11 @@ import torch
 import torch.nn as nn
 
 from vllm.compilation.wrapper import remove_bytecode_hooks
-from vllm.config import VllmConfig, get_layers_from_vllm_config
+from vllm.config import (
+    VllmConfig,
+    get_layers_from_vllm_config,
+    record_vllm_configs,
+)
 from vllm.config import replace as replace_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.config.speculative import _DRAFT_VLLM_CONFIG_OVERRIDES
@@ -19,6 +23,7 @@ from vllm.distributed.eplb.eplb_state import EplbState
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.models import supports_multimodal_embeddings
+from vllm.v1.attention.backends.utils import record_kv_cache_layout
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.spec_decode.dynamic.early_exit import compute_draft_max_probs
@@ -166,6 +171,18 @@ class BaseSpeculator(ABC):
         when CUDA graphs no longer see Python values. No-op by default."""
         return
 
+    def set_mamba_block_size(self, mamba_block_size: int) -> None:
+        """Apply the core-resolved Mamba block size to detached draft configs.
+        No-op by default."""
+        return
+
+    def set_kv_cache_layout(
+        self, kv_cache_layout: str, cp_kv_cache_interleave_size: int
+    ) -> None:
+        """Apply the core-resolved KV cache layout and CP interleave size to
+        detached draft configs. No-op by default."""
+        return
+
     def shutdown(self) -> None:
         """Called when the model runner shuts down. Detaches a draft `model`'s
         layer KV caches and bytecode hooks, since the model object can outlive
@@ -196,6 +213,7 @@ class DraftModelSpeculator(BaseSpeculator):
                 parallel_config, decode_context_parallel_size=dcp
             )
         self.vllm_config = vllm_config
+        self._draft_vllm_configs: list[VllmConfig] = [self.vllm_config]
         self.device = device
 
         assert vllm_config.speculative_config is not None
@@ -326,6 +344,42 @@ class DraftModelSpeculator(BaseSpeculator):
     def update_max_model_len(self, max_model_len: int) -> None:
         self.max_model_len_gpu.fill_(max_model_len)
 
+    def _register_draft_vllm_config(self, config: VllmConfig) -> None:
+        configs = getattr(self, "_draft_vllm_configs", None)
+        if configs is None:
+            configs = []
+            self._draft_vllm_configs = configs
+        if all(existing is not config for existing in configs):
+            configs.append(config)
+
+    def _iter_draft_vllm_configs(self) -> tuple[VllmConfig, ...]:
+        configs = list(getattr(self, "_draft_vllm_configs", ()))
+        for attr in ("vllm_config", "_draft_vllm_config"):
+            cfg = getattr(self, attr, None)
+            if cfg is not None and all(existing is not cfg for existing in configs):
+                configs.append(cfg)
+        return tuple(configs)
+
+    def set_mamba_block_size(self, mamba_block_size: int) -> None:
+        for config in self._iter_draft_vllm_configs():
+            if config.cache_config is not None:
+                config.cache_config.mamba_block_size = mamba_block_size
+
+    def set_kv_cache_layout(
+        self, kv_cache_layout: str, cp_kv_cache_interleave_size: int
+    ) -> None:
+        for config in self._iter_draft_vllm_configs():
+            if config.cache_config is not None:
+                record_kv_cache_layout(config.cache_config, kv_cache_layout)
+            parallel_config = config.parallel_config
+            if parallel_config is not None and (
+                parallel_config.decode_context_parallel_size > 1
+                or parallel_config.prefill_context_parallel_size > 1
+            ):
+                parallel_config.cp_kv_cache_interleave_size = (
+                    cp_kv_cache_interleave_size
+                )
+
     @abstractmethod
     def load_draft_model(
         self, target_model: nn.Module, target_attn_layer_names: set[str]
@@ -340,7 +394,10 @@ class DraftModelSpeculator(BaseSpeculator):
             ).keys()
         )
 
-        self.model = self.load_draft_model(target_model, target_attn_layer_names)
+        with record_vllm_configs() as draft_configs:
+            self.model = self.load_draft_model(target_model, target_attn_layer_names)
+        for draft_config in draft_configs:
+            self._register_draft_vllm_config(draft_config)
         self._validate_local_argmax_reduction()
         self.vocab_shard_info = self._resolve_vocab_shard_info(target_model)
         if self.use_draft_logits:

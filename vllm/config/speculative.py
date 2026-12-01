@@ -1935,6 +1935,12 @@ class SpeculativeConfig:
     ) -> ParallelConfig:
         """Return the parallel config with the draft EPLB settings applied."""
         if not self.draft_enable_eplb:
+            if (
+                not parallel_config.enable_eplb
+                and not parallel_config.enable_elastic_ep
+                and parallel_config.eplb_config.num_redundant_experts == 0
+            ):
+                return parallel_config
             return replace(
                 parallel_config,
                 enable_eplb=False,
@@ -1944,7 +1950,11 @@ class SpeculativeConfig:
                     num_redundant_experts=0,
                 ),
             )
-        if self.resolved_draft_num_redundant_experts is None:
+        if (
+            self.resolved_draft_num_redundant_experts is None
+            or self.resolved_draft_num_redundant_experts
+            == parallel_config.eplb_config.num_redundant_experts
+        ):
             return parallel_config
         return replace(
             parallel_config,
@@ -1958,12 +1968,16 @@ class SpeculativeConfig:
         """Apply draft-only EPLB settings without changing the target config."""
         if self.draft_enable_eplb and self.resolved_draft_num_redundant_experts is None:
             return vllm_config
+        parallel_config = vllm_config.parallel_config
+        draft_parallel_config = SpeculativeConfig._apply_draft_eplb_override(
+            self, parallel_config
+        )
+        if draft_parallel_config is parallel_config:
+            return vllm_config
         # VllmConfig retains the target ModelConfig here. Replacing it would
         # revalidate the draft count against the target model's expert count.
         draft_vllm_config = copy.copy(vllm_config)
-        draft_vllm_config.parallel_config = self._apply_draft_eplb_override(
-            vllm_config.parallel_config
-        )
+        draft_vllm_config.parallel_config = draft_parallel_config
         return draft_vllm_config
 
     def apply_draft_overrides(self, vllm_config: VllmConfig) -> VllmConfig:

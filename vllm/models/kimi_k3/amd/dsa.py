@@ -414,7 +414,7 @@ class KimiK3DSAIndexer(nn.Module):
             index_head_dim != 128 or index_num_heads not in (16, 32, 64)
         ):
             raise ValueError("Kimi MXFP4 requires head_dim=128 and 16/32/64 heads")
-        self.cp_interleave = vllm_config.parallel_config.cp_kv_cache_interleave_size
+        self._parallel_config = vllm_config.parallel_config
         # MLAModules contract: MultiHeadLatentAttention asserts the indexer
         # exposes topk_tokens.
         self.topk_tokens = index_topk
@@ -502,6 +502,10 @@ class KimiK3DSAIndexer(nn.Module):
                 cache_layout="NORMAL",
             )
         )
+
+    @property
+    def cp_interleave(self) -> int:
+        return self._parallel_config.cp_kv_cache_interleave_size
 
     def _quantize_index_q_and_weights(
         self,
