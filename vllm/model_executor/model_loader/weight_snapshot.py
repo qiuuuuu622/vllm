@@ -50,7 +50,7 @@ from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
 # Snapshot identity is versioned independently from the manifest format.
-_FINGERPRINT_VERSION = 6
+_FINGERPRINT_VERSION = 7
 # Configs whose compile factors can change the processed weights a snapshot holds
 # (sharding, quantization, kernel layouts, drafter). Scheduling, caching, KV
 # transfer, compilation and observability settings leave the weights alone, so
