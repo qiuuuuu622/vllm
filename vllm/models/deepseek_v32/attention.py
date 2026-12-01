@@ -14,6 +14,7 @@ from vllm.distributed.parallel_state import get_tp_group
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention import MLAAttention
 from vllm.model_executor.layers.attention.attention import get_attention_context
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import LayerNorm, RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -22,6 +23,9 @@ from vllm.model_executor.layers.linear import (
     RowParallelLinear,
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kFp8DynamicTokenSym,
+)
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.sparse_attn_indexer import (
     SparseAttnIndexer,
@@ -38,9 +42,18 @@ from vllm.model_executor.models.utils import (
     compute_skip_topk_layers,
     extract_layer_index,
 )
+from vllm.models.common.ops.fp8_token_quant import (
+    FP8_E4M3_MIN_SCALE,
+    can_pdl_fp8_token_quant,
+    per_token_fp8_quant_pdl,
+)
 from vllm.models.common.ops.sequence_parallel import sp_all_gather
 from vllm.models.deepseek_v32.common.kernels import fused_norm_rope, fused_q
 from vllm.platforms import current_platform
+from vllm.utils.math_utils import next_power_of_2
+from vllm.v1.attention.ops.dcp_v_first_int8_rs_fp8_reduce import (
+    MAX_FP8_REDUCE_ROW_DIM,
+)
 from vllm.v1.attention.ops.pcp import (
     finalize_mla_pcp_decode,
     maybe_gather_mla_latent_cache_inputs,
@@ -343,20 +356,61 @@ class DeepseekV32Attention(MLAAttention):
         if self.indexer is not None:
             self.indexer.process_weights_after_loading()
 
+    def _use_fused_dcp_o_proj_fp8(self, num_tokens: int, dtype: torch.dtype) -> bool:
+        if (
+            self.impl.dcp_world_size <= 1
+            or self.use_pcp
+            or dtype not in (torch.bfloat16, torch.float16)
+            or getattr(self, "W_UV_dcp", None) is None
+            or hasattr(getattr(self, "kv_b_proj", None), "apply_mla_absorbed_kv_b_lora")
+            or not getattr(self.o_proj, "input_is_parallel", True)
+            or not current_platform.has_device_capability(90)
+        ):
+            return False
+        dcp_mgr = getattr(self, "dcp_manager", None)
+        int8_ws = getattr(dcp_mgr, "v_first_int8_rs", None)
+        if (
+            dcp_mgr is None
+            or getattr(dcp_mgr, "v_up_proj_combine", None) is None
+            or int8_ws is None
+            or num_tokens > int8_ws.max_tokens
+        ):
+            return False
+        padded_dim = next_power_of_2(self.num_local_heads) * self.v_head_dim
+        if padded_dim > MAX_FP8_REDUCE_ROW_DIM:
+            return False
+        return can_pdl_fp8_token_quant(
+            self.o_proj, self.num_local_heads * self.v_head_dim
+        )
+
     def forward(  # type: ignore[override]
         self,
         positions: torch.Tensor,
-        hidden_states: torch.Tensor,
+        hidden_states: torch.Tensor | QuantizedActivation,
+        hidden_states_quant: QuantizedActivation | None = None,
     ) -> torch.Tensor:
         # Captured: A-projections (+ indexer A-GEMM on indexer layers).
-        qkv_lora = self.fused_qkv_a_proj(hidden_states)[0]
+        qkv_in = (
+            hidden_states_quant if hidden_states_quant is not None else hidden_states
+        )
+        qkv_lora = self.fused_qkv_a_proj(qkv_in)[0]
         if self.indexer is not None and not self.skip_topk:
+            assert isinstance(hidden_states, torch.Tensor)
             kw = self.indexer.wk_weights_proj(hidden_states)[0]
         else:
             kw = None
 
+        if isinstance(hidden_states, QuantizedActivation):
+            in_num_tokens = hidden_states.orig_shape[0]
+            in_dtype = hidden_states.orig_dtype
+            in_device = hidden_states.data.device
+        else:
+            in_num_tokens = hidden_states.shape[0]
+            in_dtype = hidden_states.dtype
+            in_device = hidden_states.device
+
         # SP-MoE also shards one-token batches, whose row counts are equal.
-        if self.sequence_parallel_moe or hidden_states.shape[0] < positions.shape[0]:
+        if self.sequence_parallel_moe or in_num_tokens < positions.shape[0]:
             # Gather the smaller replicated projections, keeping TP weights intact.
             projected = qkv_lora if kw is None else torch.cat((qkv_lora, kw), dim=-1)
             projected = sp_all_gather(projected.contiguous())[: positions.shape[0]]
@@ -379,11 +433,31 @@ class DeepseekV32Attention(MLAAttention):
             index_weights = None
 
         num_tokens = qkv_lora.shape[0]
-        output = torch.empty(
-            (num_tokens, self.num_local_heads * self.v_head_dim),
-            dtype=hidden_states.dtype,
-            device=hidden_states.device,
-        )
+        o_proj_dim = self.num_local_heads * self.v_head_dim
+        output: torch.Tensor | None
+        output_qa: QuantizedActivation | None
+        if self._use_fused_dcp_o_proj_fp8(num_tokens, in_dtype):
+            output = None
+            output_qa = QuantizedActivation(
+                data=torch.empty(
+                    (num_tokens, o_proj_dim),
+                    dtype=torch.float8_e4m3fn,
+                    device=in_device,
+                ),
+                scale=torch.empty(
+                    (num_tokens, 1), dtype=torch.float32, device=in_device
+                ),
+                orig_dtype=in_dtype,
+                orig_shape=torch.Size((num_tokens, o_proj_dim)),
+                quant_key=kFp8DynamicTokenSym,
+            )
+        else:
+            output = torch.empty(
+                (num_tokens, o_proj_dim),
+                dtype=in_dtype,
+                device=in_device,
+            )
+            output_qa = None
         forward_context = get_forward_context()
         slot_mapping = forward_context.slot_mapping
         assert isinstance(slot_mapping, dict)
@@ -432,10 +506,48 @@ class DeepseekV32Attention(MLAAttention):
             mla_kv_cache = self.kv_cache if self._fuse_mla_cache_write else None
             mla_k_scale = self._k_scale
 
+        q_c_dim = q_c.shape[1]
+        q_c_can_fp8 = (
+            q_c.is_cuda
+            and q_c.dtype in (torch.bfloat16, torch.float16)
+            and current_platform.has_device_capability(90)
+        )
+        q_b_fp8 = q_c_can_fp8 and can_pdl_fp8_token_quant(self.q_b_proj, q_c_dim)
+        wq_b_fp8 = (
+            q_c_can_fp8
+            and has_indexer
+            and self.indexer is not None
+            and can_pdl_fp8_token_quant(self.indexer.wq_b, q_c_dim)
+        )
+        quantize_q_c = q_b_fp8 or wq_b_fp8
+        write_q_c_bf16 = (not q_b_fp8) or (has_indexer and not wq_b_fp8)
+        q_c_fp8: torch.Tensor | None = None
+        q_c_qa: QuantizedActivation | None = None
+        norm_rope_extra: dict[str, Any] = {}
+        if quantize_q_c:
+            q_c_fp8 = torch.empty(
+                (num_tokens, self.q_lora_rank),
+                dtype=torch.float8_e4m3fn,
+                device=in_device,
+            )
+            q_c_scale = torch.empty(
+                (num_tokens, 1), dtype=torch.float32, device=in_device
+            )
+            q_c_qa = QuantizedActivation(
+                data=q_c_fp8,
+                scale=q_c_scale,
+                orig_dtype=q_c.dtype,
+                orig_shape=q_c.shape,
+                quant_key=kFp8DynamicTokenSym,
+            )
+            norm_rope_extra["q_c_fp8_out"] = q_c_fp8
+            norm_rope_extra["q_c_scale_out"] = q_c_scale
+            norm_rope_extra["write_q_c_out"] = write_q_c_bf16
+
         kv_c_out = torch.empty_like(kv_c)
         k_pe_out = torch.empty_like(k_pe)
         assert self.topk_indices_buffer is not None
-        q_c = fused_norm_rope(
+        q_c_bf16 = fused_norm_rope(
             positions,
             q_c,
             self.q_a_layernorm.weight,
@@ -464,6 +576,7 @@ class DeepseekV32Attention(MLAAttention):
             kv_c_out=kv_c_out,
             k_pe_out=k_pe_out,
             index_k_out=index_k_out,
+            **norm_rope_extra,
         )
 
         if not self._fuse_mla_cache_write and mla_slot is not None:
@@ -483,7 +596,10 @@ class DeepseekV32Attention(MLAAttention):
             if self.dcp_q_replicate
             else self.num_local_heads
         )
-        q = self.q_b_proj(q_c)[0].view(-1, q_heads, self.qk_head_dim)
+        q_b_in: torch.Tensor | QuantizedActivation = (
+            q_c_qa if (q_b_fp8 and q_c_qa is not None) else cast(torch.Tensor, q_c_bf16)
+        )
+        q = self.q_b_proj(q_b_in)[0].view(-1, q_heads, self.qk_head_dim)
         q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
         mqa_q_buf: torch.Tensor | None = None
         q_pe_out: torch.Tensor | None = None
@@ -512,7 +628,12 @@ class DeepseekV32Attention(MLAAttention):
             ql_nope = q_nope
 
         if self.indexer is not None and not self.skip_topk:
-            index_q = self.indexer.wq_b(q_c)[0]
+            wq_b_in: torch.Tensor | QuantizedActivation = (
+                q_c_qa
+                if (wq_b_fp8 and q_c_qa is not None)
+                else cast(torch.Tensor, q_c_bf16)
+            )
+            index_q = self.indexer.wq_b(wq_b_in)[0]
             index_q = index_q.view(-1, self.indexer.n_head, self.indexer.head_dim)
         else:
             index_q = None
@@ -536,9 +657,12 @@ class DeepseekV32Attention(MLAAttention):
         if mqa_q_buf is not None:
             mqa_q = mqa_q_buf
 
+        indexer_shape_tensor = (
+            q_c_bf16 if q_c_bf16 is not None else cast(torch.Tensor, q_c_fp8)
+        )
         self._sparse_indexer_and_attn(
             positions,
-            q_c,
+            indexer_shape_tensor,
             q_nope,
             q_pe,
             index_q_fp8,
@@ -549,8 +673,12 @@ class DeepseekV32Attention(MLAAttention):
             ql_nope,
             mqa_q,
             output,
+            output_qa,
         )
-        return self.o_proj(output)[0]
+        o_in: torch.Tensor | QuantizedActivation = (
+            output_qa if output_qa is not None else cast(torch.Tensor, output)
+        )
+        return self.o_proj(o_in)[0]
 
     @eager_break_during_capture
     def _sparse_indexer_and_attn(
@@ -566,7 +694,8 @@ class DeepseekV32Attention(MLAAttention):
         k_pe: torch.Tensor | None,
         ql_nope: torch.Tensor,
         mqa_q: torch.Tensor,
-        output: torch.Tensor,
+        output: torch.Tensor | None,
+        output_qa: QuantizedActivation | None = None,
     ) -> None:
         if self.indexer is not None and not self.skip_topk:
             assert index_q_fp8 is not None
@@ -615,7 +744,12 @@ class DeepseekV32Attention(MLAAttention):
             self.layer_name
         )
         if attn_metadata is None:
-            output.zero_()
+            if output_qa is not None:
+                output_qa.data.zero_()
+                output_qa.scale.fill_(FP8_E4M3_MIN_SCALE)
+            else:
+                assert output is not None
+                output.zero_()
             return
         attn_metadata = cast("MLACommonMetadata", attn_metadata)
         self.impl.prepare_for_batch(attn_metadata)
@@ -669,14 +803,28 @@ class DeepseekV32Attention(MLAAttention):
                     else mqa_q_pe
                 )
             mha_q = torch.cat((mha_q_nope, mha_q_pe), dim=-1)
+            mha_out = (
+                torch.empty(
+                    output_qa.orig_shape,
+                    dtype=output_qa.orig_dtype,
+                    device=output_qa.data.device,
+                )
+                if output is None and output_qa is not None
+                else cast(torch.Tensor, output)
+            )
             self.forward_impl(
                 mha_q,
                 kv_c,
                 k_pe.unsqueeze(1),
                 kv_cache,
                 attn_metadata,
-                output,
+                mha_out,
             )
+            if output_qa is not None:
+                per_token_fp8_quant_pdl(
+                    mha_out[:num_actual],
+                    out=(output_qa.data[:num_actual], output_qa.scale[:num_actual]),
+                )
             return
 
         with dbo_handoff_slot(
@@ -685,7 +833,12 @@ class DeepseekV32Attention(MLAAttention):
             and hasattr(self.impl, "forward_mqa_dcp_gathered")
         ):
             if num_actual == 0:
-                output.zero_()
+                if output_qa is not None:
+                    output_qa.data.zero_()
+                    output_qa.scale.fill_(FP8_E4M3_MIN_SCALE)
+                else:
+                    assert output is not None
+                    output.zero_()
                 return
 
             if self._fp8_kv_needs_view:
@@ -785,14 +938,32 @@ class DeepseekV32Attention(MLAAttention):
                         "apply_mla_absorbed_kv_b_lora",
                     )
                 ):
-                    v_up_proj_combine(
-                        attn_out,
-                        lse,
-                        w_uv_dcp,
-                        output[:num_actual],
-                        seq_lens=seq_lens,
-                        query_start_loc=query_start_loc,
-                    )
+                    if output_qa is not None:
+                        fp8_dst = (
+                            output_qa.data[:num_actual],
+                            output_qa.scale[:num_actual],
+                        )
+                        fallback_bf16 = v_up_proj_combine(
+                            attn_out,
+                            lse,
+                            w_uv_dcp,
+                            None,
+                            seq_lens=seq_lens,
+                            query_start_loc=query_start_loc,
+                            out_fp8=fp8_dst,
+                        )
+                        if fallback_bf16 is not None:
+                            per_token_fp8_quant_pdl(fallback_bf16, out=fp8_dst)
+                    else:
+                        assert output is not None
+                        v_up_proj_combine(
+                            attn_out,
+                            lse,
+                            w_uv_dcp,
+                            output[:num_actual],
+                            seq_lens=seq_lens,
+                            query_start_loc=query_start_loc,
+                        )
                     used_fused_v_up_proj = True
                 elif num_merge_rows == attn_out.shape[0]:
                     attn_out = self.dcp_manager.combine(
@@ -812,18 +983,26 @@ class DeepseekV32Attention(MLAAttention):
                     attn_out = finalize_mla_pcp_decode(attn_out, self.num_heads)
 
             if not used_fused_v_up_proj:
-                # NOTE(woosuk): While the below does not need to be in the eager
-                # region, we put it here to avoid copying the attention output.
-                # Move this back to the captured region once forward_mqa
-                # supports `out` argument.
+                bmm_out = (
+                    torch.empty(
+                        (num_actual, self.num_local_heads * self.v_head_dim),
+                        dtype=output_qa.orig_dtype,
+                        device=output_qa.data.device,
+                    )
+                    if output is None and output_qa is not None
+                    else cast(torch.Tensor, output)[:num_actual]
+                )
                 x = attn_out.view(
                     num_actual, self.num_local_heads, self.kv_lora_rank
                 ).transpose(0, 1)
-                out = (
-                    output[:num_actual]
-                    .view(num_actual, self.num_local_heads, self.v_head_dim)
-                    .transpose(0, 1)
-                )
+                out = bmm_out.view(
+                    num_actual, self.num_local_heads, self.v_head_dim
+                ).transpose(0, 1)
                 torch.bmm(x, self.W_UV, out=out)
-            if self.use_pcp and num_actual < output.shape[0]:
+                if output_qa is not None:
+                    per_token_fp8_quant_pdl(
+                        bmm_out,
+                        out=(output_qa.data[:num_actual], output_qa.scale[:num_actual]),
+                    )
+            if self.use_pcp and output is not None and num_actual < output.shape[0]:
                 output[num_actual:].zero_()
