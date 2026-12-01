@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The serving-shaped warmup builds the batches serving schedules: decode rows
-ahead of prefill rows at an odd offset, an eager chunk, and a full-budget step
-whose dual batch overlap split puts a replaying prefix hit in the second half.
+ahead of prefill rows at an odd offset, an eager chunk, a full-budget step
+whose dual batch overlap split puts a replaying prefix hit in the second half,
+and uniform decode rows of each kind beside a cold prompt.
 """
 
 from types import SimpleNamespace
@@ -20,10 +21,10 @@ WINDOW = 32
 
 
 @pytest.mark.parametrize(
-    ("max_num_tokens", "decode_query_len", "max_graph_tokens", "window"),
-    [(16384, 4, 1024, 128), (1024, 6, 512, 0), (8192, 1, 512, 64)],
+    ("max_num_tokens", "decode_query_len", "max_graph_tokens", "split", "window"),
+    [(16384, 4, 1024, 8192, 128), (1024, 6, 384, 0, 0), (8192, 1, 512, 0, 64)],
 )
-def test_plan_shapes(max_num_tokens, decode_query_len, max_graph_tokens, window):
+def test_plan_shapes(max_num_tokens, decode_query_len, max_graph_tokens, split, window):
     plan = plan_serving_warmup(
         max_num_tokens=max_num_tokens,
         max_num_reqs=16,
@@ -31,6 +32,7 @@ def test_plan_shapes(max_num_tokens, decode_query_len, max_graph_tokens, window)
         decode_query_len=decode_query_len,
         draft_slots=decode_query_len - 1,
         max_graph_tokens=max_graph_tokens,
+        min_split_tokens=split,
         replay_window=window,
         block_size=BLOCK_SIZE,
     )
@@ -46,6 +48,9 @@ def test_plan_shapes(max_num_tokens, decode_query_len, max_graph_tokens, window)
     assert plan.second_chunk < plan.hit_query
     assert plan.context % BLOCK_SIZE == 0 and plan.context > window
     assert plan.hit_query > window
+    # Uniform-decode steps split into microbatches, above the CUDA graph sizes.
+    assert plan.uniform_total % 4 == 2
+    assert plan.uniform_total >= max(split, max_graph_tokens + 1)
 
 
 def test_plan_needs_room():
@@ -55,6 +60,7 @@ def test_plan_needs_room():
         decode_query_len=4,
         draft_slots=3,
         max_graph_tokens=1024,
+        min_split_tokens=8192,
         replay_window=128,
         block_size=BLOCK_SIZE,
     )
@@ -97,7 +103,10 @@ def _runner(steps: list) -> SimpleNamespace:
             num_lookahead_tokens=3,
             compilation_config=SimpleNamespace(max_cudagraph_capture_size=256),
             parallel_config=SimpleNamespace(
-                decode_context_parallel_size=1, pipeline_parallel_size=1
+                decode_context_parallel_size=1,
+                pipeline_parallel_size=1,
+                use_ubatching=True,
+                dbo_prefill_token_threshold=512,
             ),
             model_config=SimpleNamespace(max_model_len=8192),
         ),
@@ -115,8 +124,8 @@ def test_run_builds_serving_batches(monkeypatch):
     assert run_serving_warmup(runner, steps.append, lambda grammar_output: None)
     assert runner.connector_states == [True, False]
     *batches, cleanup = steps
-    assert len(batches) == 4 and cleanup.total_num_scheduled_tokens == 0
-    full = batches[-1]
+    assert len(batches) == 6 and cleanup.total_num_scheduled_tokens == 0
+    full = batches[3]
     (hit,) = full.scheduled_new_reqs
     # The hit recomputes its window and keeps the cached KV below it.
     assert hit.replay_start == hit.num_computed_tokens > 0
@@ -130,4 +139,13 @@ def test_run_builds_serving_batches(monkeypatch):
     ]
     assert sum(decode_rows) % 2 == 1
     assert set(full.scheduled_spec_decode_tokens) == {"_serving_warmup_decode_0_"}
-    assert cleanup.finished_req_ids == set(full.num_scheduled_tokens)
+    # One kind of decode row per step: with drafts, then without.
+    spec_step, plain_step = batches[4:]
+    assert set(spec_step.scheduled_spec_decode_tokens) == {"_serving_warmup_decode_0_"}
+    assert not plain_step.scheduled_spec_decode_tokens
+    for batch in (spec_step, plain_step):
+        lens = {n for r, n in batch.num_scheduled_tokens.items() if "decode" in r}
+        assert len(lens) == 1 and batch.total_num_scheduled_tokens % 4 == 2
+    assert cleanup.finished_req_ids == set(plain_step.num_scheduled_tokens) | {
+        "_serving_warmup_decode_0_"
+    }

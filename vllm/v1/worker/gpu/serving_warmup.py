@@ -41,7 +41,7 @@ logger = init_logger(__name__)
 # Context of the long-context decode row and of the prefix hit.
 _MAX_CONTEXT = 65536
 # Decode steps the decode rows run after their prefill.
-_DECODE_STEPS = 3
+_DECODE_STEPS = 4
 
 
 @dataclass(frozen=True)
@@ -55,6 +55,14 @@ class ServingWarmupPlan:
     first_chunk: int
     second_chunk: int
     hit_query: int
+    # Tokens of the uniform-decode steps.
+    uniform_total: int
+
+
+def _two_mod_four(tokens: int) -> int:
+    """The largest token count up to `tokens` that is `2 mod 4`: a split at its
+    midpoint is odd."""
+    return tokens - (tokens - 2) % 4
 
 
 def plan_serving_warmup(
@@ -65,16 +73,19 @@ def plan_serving_warmup(
     decode_query_len: int,
     draft_slots: int,
     max_graph_tokens: int,
+    min_split_tokens: int,
     replay_window: int,
     block_size: int,
 ) -> ServingWarmupPlan | None:
     """Size the steps, or None if the runner cannot hold them.
 
-    The decode rows lead every step and hold an odd number of tokens, so the
-    rows behind them start misaligned. The first chunk runs just above the
+    The decode rows lead the mixed steps and hold an odd number of tokens, so
+    the rows behind them start misaligned. The first chunk runs just above the
     CUDA graph sizes. The full-budget step holds `2 mod 4` tokens: the chunk's
     continuation ends at its odd midpoint, where dual batch overlap splits it,
-    and the prefix hit fills the second half.
+    and the prefix hit fills the second half. The uniform-decode steps hold
+    the fewest tokens a microbatch split takes (`min_split_tokens`), and at
+    least a step above the CUDA graph sizes.
     """
     decode_lens = [decode_query_len, 1]
     if sum(decode_lens) % 2 == 0:
@@ -82,11 +93,14 @@ def plan_serving_warmup(
     rows = sum(decode_lens)
     num_reqs = len(decode_lens) + 2
     budget = max_num_tokens - num_reqs * draft_slots
-    total = budget - (budget - 2) % 4
+    total = _two_mod_four(budget)
     hit_query = total // 2
     second_chunk = hit_query - rows
     small_prompt = decode_query_len + 2
     first_chunk = min(max(max_graph_tokens + 1 - rows, small_prompt), budget - rows)
+    uniform_total = min(
+        total, _two_mod_four(max(min_split_tokens, max_graph_tokens + 1) + 3)
+    )
     context = min(
         max_model_len - 1 - hit_query + replay_window,
         max_model_len // 2,
@@ -96,8 +110,9 @@ def plan_serving_warmup(
     if (
         max_num_reqs < num_reqs
         or min(first_chunk, second_chunk) < 1
-        or first_chunk + second_chunk >= max_model_len
+        or max(first_chunk + second_chunk, 2 * uniform_total) >= max_model_len
         or min(hit_query, context) <= replay_window
+        or uniform_total <= rows
     ):
         return None
     return ServingWarmupPlan(
@@ -108,6 +123,7 @@ def plan_serving_warmup(
         first_chunk=first_chunk,
         second_chunk=second_chunk,
         hit_query=hit_query,
+        uniform_total=uniform_total,
     )
 
 
@@ -142,6 +158,7 @@ def run_serving_warmup(
     ):
         return False
     spec_config = model_runner.speculative_config
+    parallel_config = vllm_config.parallel_config
     num_spec_tokens = vllm_config.num_scheduled_spec_tokens
     plan = plan_serving_warmup(
         max_num_tokens=model_runner.max_num_tokens,
@@ -150,6 +167,9 @@ def run_serving_warmup(
         decode_query_len=model_runner.decode_query_len,
         draft_slots=spec_config.max_num_new_slots_for_drafting if spec_config else 0,
         max_graph_tokens=vllm_config.compilation_config.max_cudagraph_capture_size or 0,
+        min_split_tokens=parallel_config.dbo_prefill_token_threshold
+        if parallel_config.use_ubatching
+        else 0,
         replay_window=max(group.prefix_replay_tokens for group in groups),
         block_size=max(group.block_size for group in groups),
     )
@@ -163,6 +183,8 @@ def run_serving_warmup(
     ]
     decodes[0].prompt_len = plan.context + 2
     decodes[0].computed = plan.context
+    decode_rows = list(zip(decodes, plan.decode_lens))
+    spec_rows, plain_rows = decode_rows[:1], decode_rows[1:]
     small = _Req("_serving_warmup_small_", prompt_len=plan.small_prompt)
     chunked = _Req(
         "_serving_warmup_chunked_", prompt_len=plan.first_chunk + plan.second_chunk
@@ -174,11 +196,15 @@ def run_serving_warmup(
         computed=hit_start,
         replay_start=hit_start if plan.replay_window else 0,
     )
+    cold_chunks = [
+        plan.uniform_total - sum(n for _, n in rows) for rows in (spec_rows, plain_rows)
+    ]
+    cold = _Req("_serving_warmup_cold_", prompt_len=sum(cold_chunks))
 
     block_count = _warmup_block_counter(model_runner)
     final_tokens = [
         req.prompt_len + _DECODE_STEPS * n for req, n in zip(decodes, plan.decode_lens)
-    ] + [req.prompt_len for req in (small, chunked, hit)]
+    ] + [req.prompt_len for req in (small, chunked, hit, cold)]
     required = {"primary": 0, "ssm": 0, "host": 0}
     for num_tokens in final_tokens:
         counts = [block_count(num_tokens, group) for group in groups]
@@ -247,15 +273,17 @@ def run_serving_warmup(
         for req, query in scheduled:
             req.computed += query
 
-    decode_rows = list(zip(decodes, plan.decode_lens))
     model_runner.kv_connector.set_disabled(True)
     try:
         step([(req, req.prompt_len - req.computed) for req in decodes], [])
         step([(small, small.prompt_len)], decode_rows)
         step([(chunked, plan.first_chunk)], decode_rows, finished=(small,))
         step([(hit, plan.hit_query)], [*decode_rows, (chunked, plan.second_chunk)])
+        # Uniform decode rows, with drafts and without, beside a cold prompt.
+        step([(cold, cold_chunks[0])], spec_rows, finished=(chunked, hit))
+        step([], [*plain_rows, (cold, cold_chunks[1])])
         cleanup = SchedulerOutput.make_empty()
-        cleanup.finished_req_ids = {req.req_id for req in (*decodes, chunked, hit)}
+        cleanup.finished_req_ids = {req.req_id for req in (*decodes, cold)}
         _run_step(worker_execute_model, None, cleanup)
     finally:
         model_runner.kv_connector.set_disabled(False)

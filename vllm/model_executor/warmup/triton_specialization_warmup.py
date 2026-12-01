@@ -158,6 +158,21 @@ def _apply(launch: Launch, combination: dict[str, Any]) -> dict[str, Any]:
     return kwargs
 
 
+def _settle(fns: list[Any], device: Any) -> list[BaseException]:
+    """Finish the compiles a parallel pool left pending and drop the failed
+    ones, so that no specialization finishes, or fails, at its first launch."""
+    from triton.runtime._async_compile import FutureKernel
+
+    failures: list[BaseException] = []
+    for fn in fns:
+        cache = fn.device_caches[device][0]
+        for key, kernel in list(cache.items()):
+            if isinstance(kernel, FutureKernel) and kernel.result(True) is None:
+                failures.append(kernel.future.exception())
+                del cache[key]
+    return failures
+
+
 def specialization_jobs(
     launches_by_fn: dict[Any, set[Launch]],
 ) -> list[tuple[Any, dict[str, Any]]]:
@@ -246,13 +261,11 @@ class TritonLaunchRecorder:
             compile_triton_warmup(compile_all, len(jobs))
         except Exception as e:
             failures.append(e)
+        failures.extend(_settle(fns, device))
         if failures:
-            logger.warning(
-                "%d Triton specializations of warmup launches failed to compile; "
-                "the first: %r",
-                len(failures),
-                failures[0],
-            )
+            # E.g. a stride specialized to 1 that the kernel casts: no launch
+            # takes such a specialization.
+            logger.debug("Rejected Triton specialization: %r", failures[0])
         added = sorted(
             (
                 (after - prior, fn.__qualname__)
@@ -264,10 +277,11 @@ class TritonLaunchRecorder:
         num_added = sum(count for count, _ in added)
         logger.info(
             "Compiled %d Triton specializations of %d warmup-launched kernels "
-            "(%d checked) in %.2f s; most: %s",
+            "(%d checked, %d rejected by the kernels) in %.2f s; most: %s",
             num_added,
             len(fns),
             len(jobs),
+            len(failures),
             time.perf_counter() - start,
             ", ".join(f"{name}={count}" for count, name in added[:8]),
         )
