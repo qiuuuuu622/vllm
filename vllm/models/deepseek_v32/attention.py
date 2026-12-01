@@ -15,7 +15,10 @@ from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention import MLAAttention
 from vllm.model_executor.layers.attention.attention import get_attention_context
 from vllm.model_executor.layers.attention.b12x_mla_bmm import mla_bmm
-from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.layers.fusion.quant_activation import (
+    FP8_E4M3_MIN_SCALE,
+    QuantizedActivation,
+)
 from vllm.model_executor.layers.layernorm import LayerNorm, RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -44,7 +47,6 @@ from vllm.model_executor.models.utils import (
     extract_layer_index,
 )
 from vllm.models.common.ops.fp8_token_quant import (
-    FP8_E4M3_MIN_SCALE,
     can_pdl_fp8_token_quant,
     per_token_fp8_quant_pdl,
 )

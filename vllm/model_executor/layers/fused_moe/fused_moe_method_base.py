@@ -19,8 +19,12 @@ from vllm.model_executor.layers.quantization.base_config import (
 )
 
 if TYPE_CHECKING:
+    from vllm.distributed.eplb.eplb_state import EplbLayerState
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
-    from vllm.model_executor.layers.fused_moe.runner.shared_experts import SharedExperts
+    from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
+        SharedExperts,
+        SharedExpertsInput,
+    )
 
 logger = init_logger(__name__)
 
@@ -149,7 +153,8 @@ class FusedMoEMethodBase(QuantizeMethodBase):
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         shared_experts: "SharedExperts | None",
-        shared_experts_input: torch.Tensor | None,
+        shared_experts_input: "SharedExpertsInput | None",
+        eplb_state: "EplbLayerState | None" = None,
     ) -> torch.Tensor | UnfinalizedMoEOutput:
         """Apply the MoE operation using modular kernels.
 
@@ -160,6 +165,7 @@ class FusedMoEMethodBase(QuantizeMethodBase):
             topk_ids: Selected expert IDs from router
             shared_experts_input: Input for shared experts (if any)
             shared_experts: The shared experts module, if any
+            eplb_state: Layer EPLB state when prepare fuses EPLB mapping
 
         Returns:
             Finalized routed states or a deferred-finalize output.

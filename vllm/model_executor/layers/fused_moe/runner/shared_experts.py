@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Callable
 from enum import IntEnum
+from typing import TypeAlias
 
 import torch
 
@@ -11,6 +12,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
 )
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import (
     aux_stream,
@@ -21,6 +23,8 @@ from vllm.v1.worker.ubatching import (
 )
 
 logger = init_logger(__name__)
+
+SharedExpertsInput: TypeAlias = torch.Tensor | QuantizedActivation
 
 
 class SharedExpertsOrder(IntEnum):
@@ -124,7 +128,7 @@ class SharedExperts(torch.nn.Module):
 
     def _determine_shared_experts_order(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: SharedExpertsInput,
     ) -> SharedExpertsOrder:
         if self._disable_shared_experts_overlap:
             return SharedExpertsOrder.NO_OVERLAP
@@ -132,11 +136,15 @@ class SharedExperts(torch.nn.Module):
         if self._mk_can_overlap_shared_experts():
             return SharedExpertsOrder.MK_INTERNAL_OVERLAPPED
 
+        num_tokens = (
+            hidden_states.orig_shape[0]
+            if isinstance(hidden_states, QuantizedActivation)
+            else hidden_states.shape[0]
+        )
         should_run_shared_in_aux_stream = (
             current_platform.is_cuda_alike()
             and self._stream is not None
-            and hidden_states.shape[0]
-            <= envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD
+            and num_tokens <= envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD
         )
 
         if should_run_shared_in_aux_stream:
@@ -144,7 +152,7 @@ class SharedExperts(torch.nn.Module):
         else:
             return SharedExpertsOrder.NO_OVERLAP
 
-    def maybe_forward_async(self, shared_experts_input: torch.Tensor) -> bool:
+    def maybe_forward_async(self, shared_experts_input: SharedExpertsInput) -> bool:
         """Enqueue shared experts on the aux stream without waiting for them.
 
         Returns true if the shared experts were enqueued, false otherwise. Call
@@ -183,7 +191,7 @@ class SharedExperts(torch.nn.Module):
 
     def forward(
         self,
-        shared_experts_input: torch.Tensor,
+        shared_experts_input: SharedExpertsInput,
         order: SharedExpertsOrder,
     ):
         experts_order = self._determine_shared_experts_order(shared_experts_input)

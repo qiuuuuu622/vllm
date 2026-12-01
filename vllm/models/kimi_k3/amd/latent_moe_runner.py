@@ -21,6 +21,10 @@ from vllm.model_executor.layers.fused_moe.prepare_finalize.no_dp_ep import (
     MoEPrepareAndFinalizeNoDPEPModular,
 )
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
+from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
+    SharedExpertsInput,
+)
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization.online.fp8 import Fp8PtpcOnlineLinearMethod
 from vllm.model_executor.layers.quantization.online.mxfp4 import Mxfp4OnlineLinearMethod
 
@@ -122,9 +126,13 @@ class ROCmLatentMoERunner(MoERunner):
         hidden_states: torch.Tensor,
         router_logits: torch.Tensor,
         input_ids: torch.Tensor | None = None,
-        shared_experts_input: torch.Tensor | None = None,
+        shared_experts_input: SharedExpertsInput | None = None,
     ) -> torch.Tensor:
-        if self._tail_shardable and not self._fused_output_is_reduced:
+        if (
+            self._tail_shardable
+            and not self._fused_output_is_reduced
+            and not isinstance(shared_experts_input, QuantizedActivation)
+        ):
             return self._fused_forward(
                 hidden_states, router_logits, input_ids, shared_experts_input
             )

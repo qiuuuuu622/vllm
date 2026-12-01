@@ -55,8 +55,10 @@ from vllm.model_executor.layers.fused_moe.runner.moe_runner_interface import (
 )
 from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
     SharedExperts,
+    SharedExpertsInput,
     SharedExpertsOrder,
 )
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.utils import dispatch_unquantized_gemm
 from vllm.model_executor.utils import refill_derived
 from vllm.platforms import current_platform
@@ -570,7 +572,7 @@ class MoERunner(MoERunnerInterface):
 
     def _maybe_pad_hidden_states(
         self,
-        shared_experts_input: torch.Tensor | None,
+        shared_experts_input: SharedExpertsInput | None,
         hidden_states: torch.Tensor,
     ) -> tuple[torch.Tensor, int | None, int | None]:
         """Pad hidden_states to moe_config.hidden_dim and compute the
@@ -582,7 +584,11 @@ class MoERunner(MoERunnerInterface):
         _maybe_reduce_final_output to strip the padding from the result.
         """
         shared_experts_hidden_dim = (
-            shared_experts_input.shape[-1] if shared_experts_input is not None else 0
+            shared_experts_input.orig_shape[-1]
+            if isinstance(shared_experts_input, QuantizedActivation)
+            else shared_experts_input.shape[-1]
+            if shared_experts_input is not None
+            else 0
         )
         transformed_hidden_dim: int | None = hidden_states.shape[-1]
         if (
@@ -629,7 +635,7 @@ class MoERunner(MoERunnerInterface):
 
     def _maybe_apply_shared_experts(
         self,
-        shared_experts_input: torch.Tensor | None,
+        shared_experts_input: SharedExpertsInput | None,
         order: SharedExpertsOrder,
     ):
         if self._shared_experts is not None:
@@ -640,7 +646,7 @@ class MoERunner(MoERunnerInterface):
         self,
         hidden_states: torch.Tensor,
         router_logits: torch.Tensor,
-        shared_experts_input: torch.Tensor | None,
+        shared_experts_input: SharedExpertsInput | None,
         input_ids: torch.Tensor | None = None,
         shared_experts_overlapping: bool = False,
         hidden_states_scale: torch.Tensor | None = None,
@@ -732,18 +738,14 @@ class MoERunner(MoERunnerInterface):
                     )
             topk_weights, topk_ids = routed
 
-            with (
-                prepare_finalize.bind_eplb_state(eplb_state)
-                if fuse_eplb and prepare_finalize is not None and eplb_state is not None
-                else nullcontext()
-            ):
-                fused_out = self.routed_experts.forward_modular(
-                    x=hidden_states,
-                    topk_weights=topk_weights,
-                    topk_ids=topk_ids,
-                    shared_experts=self._shared_experts,
-                    shared_experts_input=shared_experts_input,
-                )
+            fused_out = self.routed_experts.forward_modular(
+                x=hidden_states,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                shared_experts=self._shared_experts,
+                shared_experts_input=shared_experts_input,
+                eplb_state=eplb_state if fuse_eplb else None,
+            )
 
         if shared_experts_overlapping:
             assert self._shared_experts is not None
@@ -794,7 +796,7 @@ class MoERunner(MoERunnerInterface):
         hidden_states: torch.Tensor,
         router_logits: torch.Tensor,
         input_ids: torch.Tensor | None = None,
-        shared_experts_input: torch.Tensor | None = None,
+        shared_experts_input: SharedExpertsInput | None = None,
     ) -> torch.Tensor:
         """Invoke the fused moe layer.
 
@@ -838,16 +840,30 @@ class MoERunner(MoERunnerInterface):
             )
         )
 
-        result = self._forward_entry(
-            hidden_states,
-            router_logits,
-            shared_experts_input,
-            input_ids,
-            self._encode_layer_name(),
-            self.moe_config.hidden_dim_unpadded
-            if self._quant_method.has_unpadded_output
-            else 0,
-        )
+        if isinstance(shared_experts_input, QuantizedActivation):
+            # Custom ops only accept Tensor args; QuantizedActivation handoff
+            # runs directly via _forward_impl outside torch.compile.
+            assert not torch.compiler.is_compiling(), (
+                "QuantizedActivation shared_experts_input requires eager or "
+                "CUDA-graph execution."
+            )
+            result = self._forward_impl(
+                hidden_states,
+                router_logits,
+                shared_experts_input,
+                input_ids,
+            )
+        else:
+            result = self._forward_entry(
+                hidden_states,
+                router_logits,
+                shared_experts_input,
+                input_ids,
+                self._encode_layer_name(),
+                self.moe_config.hidden_dim_unpadded
+                if self._quant_method.has_unpadded_output
+                else 0,
+            )
 
         #
         # Note: there are two all-reduce points below. They are mutually
@@ -1013,7 +1029,7 @@ class MoERunner(MoERunnerInterface):
         self,
         hidden_states: torch.Tensor,
         router_logits: torch.Tensor,
-        shared_experts_input: torch.Tensor | None,
+        shared_experts_input: SharedExpertsInput | None,
         input_ids: torch.Tensor | None = None,
     ) -> (
         torch.Tensor
@@ -1040,6 +1056,7 @@ class MoERunner(MoERunnerInterface):
         # before routed expert dispatch.
         shared_experts_overlapping = False
         if self._shared_experts is not None:
+            assert shared_experts_input is not None
             shared_experts_overlapping = self._shared_experts.maybe_forward_async(
                 shared_experts_input
             )

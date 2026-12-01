@@ -4,6 +4,10 @@ from collections.abc import Callable
 
 import torch
 
+from vllm.model_executor.layers.fusion.quant_activation import (
+    FP8_E4M3_MAX,
+    fp8_min_scale,
+)
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.deep_gemm import mqa_logits_use_mx_scales
@@ -24,8 +28,8 @@ _INDEXER_CACHE_HEAD_TILE_BYTES = 16
 # power-of-two scale inside the FNUZ range after its ceil.
 _FP8_DTYPE = current_platform.fp8_dtype()
 _USE_FNUZ = torch.float8_e4m3fnuz == _FP8_DTYPE
-_FP8_MAX = 224.0 if _USE_FNUZ else 448.0
-_FP8_MIN_SCALE = 1.0 / (_FP8_MAX * 512.0)
+_FP8_MAX = 224.0 if _USE_FNUZ else FP8_E4M3_MAX
+_FP8_MIN_SCALE = fp8_min_scale(_FP8_MAX)
 
 
 def _dummy(shape: tuple, dtype: torch.dtype, device: torch.device) -> torch.Tensor:

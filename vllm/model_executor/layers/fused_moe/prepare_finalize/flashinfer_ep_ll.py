@@ -25,9 +25,6 @@ created on, while vLLM warms up and captures on another one; every eager call
 therefore orders the two streams around the transport.
 """
 
-import threading
-from collections.abc import Iterator
-from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -154,7 +151,6 @@ class FlashInferEPLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         self.max_tokens_per_rank = max_tokens_per_rank
         self.num_dispatchers_ = num_dispatchers
         self._step: tuple[_BoundHandle, int, bool] | None = None
-        self._eplb_tls = threading.local()
         self._launch_pdl = current_platform.is_arch_support_pdl()
         if current_platform.is_cuda():
             _STAGE_EP_LL_ROUTING_KERNEL.register_warmup(
@@ -185,15 +181,6 @@ class FlashInferEPLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
     def supports_fused_eplb(self) -> bool:
         return True
 
-    @contextmanager
-    def bind_eplb_state(self, eplb_state: EplbLayerState) -> Iterator[None]:
-        prev = getattr(self._eplb_tls, "state", None)
-        self._eplb_tls.state = eplb_state
-        try:
-            yield
-        finally:
-            self._eplb_tls.state = prev
-
     @staticmethod
     def _enter_transport(bound: _BoundHandle) -> torch.cuda.Stream | None:
         """Order the handle's eager transport work after this stream's work;
@@ -221,6 +208,7 @@ class FlashInferEPLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         apply_router_weight_on_input: bool,
         quant_config: FusedMoEQuantConfig,
         defer_input_quant: bool = False,
+        eplb_state: EplbLayerState | None = None,
     ) -> mk.PrepareResultType:
         from flashinfer.moe_ep import DispatchInputParams, HandleParams
 
@@ -265,7 +253,7 @@ class FlashInferEPLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             topk_weights,
             bound.topk_ids,
             bound.topk_weights,
-            eplb_state=getattr(self._eplb_tls, "state", None),
+            eplb_state=eplb_state,
             launch_pdl=self._launch_pdl,
         )
         self._step = (bound, num_tokens, exact)

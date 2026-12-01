@@ -274,17 +274,14 @@ class DeepseekV32DecoderLayer(torch.nn.Module):
 
         if is_moe:
             assert isinstance(normed, torch.Tensor)
-            if post_qa is not None and shared_mlp is not None:
-                shared_mlp.set_prequant(normed, post_qa)
-                try:
-                    if self.use_sequence_parallel:
-                        out = self.mlp(normed, already_sequence_parallel=True)
-                    else:
-                        out = self.mlp(normed)
-                finally:
-                    shared_mlp.clear_prequant()
-            elif self.use_sequence_parallel:
-                out = self.mlp(normed, already_sequence_parallel=True)
+            if self.use_sequence_parallel:
+                out = self.mlp(
+                    normed,
+                    already_sequence_parallel=True,
+                    shared_experts_input=post_qa,
+                )
+            elif post_qa is not None:
+                out = self.mlp(normed, shared_experts_input=post_qa)
             else:
                 out = self.mlp(normed)
             return out, residual

@@ -24,6 +24,11 @@ from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
+    from vllm.distributed.eplb.eplb_state import EplbLayerState
+    from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
+        SharedExpertsInput,
+    )
+
     from ..config_parser import INCLayerConfig
 
 logger = init_logger(__name__)
@@ -240,9 +245,10 @@ class INCARKWNA16MoEMethod(MoeWNA16Method):
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         shared_experts,
-        shared_experts_input: torch.Tensor | None,
+        shared_experts_input: "SharedExpertsInput | None",
+        eplb_state: "EplbLayerState | None" = None,
     ) -> torch.Tensor:
-        del layer, shared_experts, shared_experts_input
+        del layer, shared_experts, shared_experts_input, eplb_state
 
         num_rows, hidden_size = x.shape
         topk = topk_ids.shape[1]

@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
 from collections.abc import Callable
-from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from enum import Enum
 from math import prod
@@ -33,6 +32,7 @@ from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
 )
 from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
     SharedExperts,
+    SharedExpertsInput,
     SharedExpertsOrder,
 )
 from vllm.model_executor.layers.fused_moe.utils import (
@@ -339,14 +339,8 @@ class FusedMoEPrepareAndFinalize(ABC):
 
     def supports_fused_eplb(self) -> bool:
         """Whether `prepare` fuses EPLB replica mapping and load recording
-        when an `EplbLayerState` is bound via `bind_eplb_state`."""
+        when passed an `EplbLayerState`."""
         return False
-
-    def bind_eplb_state(
-        self, eplb_state: "EplbLayerState"
-    ) -> AbstractContextManager[None]:
-        """Bind `eplb_state` for the enclosed `prepare` call on this thread."""
-        raise NotImplementedError
 
 
 # TODO: pass FusedMoEParallelConfig in as ctor parameter?
@@ -1400,7 +1394,7 @@ class FusedMoEKernelModularImpl:
     def _maybe_apply_shared_experts(
         self,
         shared_experts: SharedExperts | None,
-        shared_experts_input: torch.Tensor | None,
+        shared_experts_input: SharedExpertsInput | None,
     ):
         if shared_experts is not None:
             assert self.prepare_finalize.supports_async()
@@ -1418,6 +1412,7 @@ class FusedMoEKernelModularImpl:
         global_num_experts: int,
         expert_map: torch.Tensor | None,
         apply_router_weight_on_input: bool,
+        eplb_state: "EplbLayerState | None" = None,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor | None,
@@ -1428,6 +1423,13 @@ class FusedMoEKernelModularImpl:
         """The _prepare method is a wrapper around self.prepare_finalize.prepare
         that handles DBO and async.
         """
+        extra: dict[str, Any] = {}
+        if eplb_state is not None:
+            assert self.prepare_finalize.supports_fused_eplb(), (
+                f"{type(self.prepare_finalize).__name__} does not support fused EPLB."
+            )
+            extra["eplb_state"] = eplb_state
+
         if not self.prepare_finalize.supports_async():
             # We shouldn't be running an a2a kernel that doesn't
             # support async prepare/finalize
@@ -1452,6 +1454,7 @@ class FusedMoEKernelModularImpl:
                 apply_router_weight_on_input,
                 self.fused_experts.quant_config,
                 defer_input_quant=self.fused_experts.expects_unquantized_inputs,
+                **extra,
             )
         else:
             # Overlap shared expert compute with all2all dispatch.
@@ -1465,6 +1468,7 @@ class FusedMoEKernelModularImpl:
                 apply_router_weight_on_input,
                 self.fused_experts.quant_config,
                 defer_input_quant=self.fused_experts.expects_unquantized_inputs,
+                **extra,
             )
 
             # TODO(lucas): refactor this in the alternative schedules followup
@@ -1601,7 +1605,7 @@ class FusedMoEKernelModularImpl:
         topk_ids: torch.Tensor,
         apply_router_weight_on_input: bool,
         shared_experts: SharedExperts | None,
-        shared_experts_input: torch.Tensor | None,
+        shared_experts_input: SharedExpertsInput | None,
     ) -> torch.Tensor:
         """The _finalize method is a wrapper around self.prepare_finalize.finalize
         that handles DBO, async and shared expert overlap.
@@ -1698,7 +1702,8 @@ class FusedMoEKernelModularImpl:
         expert_map: torch.Tensor | None = None,
         apply_router_weight_on_input: bool = False,
         shared_experts: SharedExperts | None = None,
-        shared_experts_input: torch.Tensor | None = None,
+        shared_experts_input: SharedExpertsInput | None = None,
+        eplb_state: "EplbLayerState | None" = None,
     ) -> torch.Tensor | UnfinalizedMoEOutput:
         """This function computes a Mixture of Experts (MoE) layer using two sets
         of weights, w1 and w2, and top-k gating mechanism.
@@ -1721,9 +1726,12 @@ class FusedMoEKernelModularImpl:
                 activation. The expert selects whether prepare or GEMM1 applies
                 them; GEMM2 and finalize must not apply them again.
             shared_experts: SharedExperts | None. The shared experts if any.
-            shared_experts_input (Optional[torch.Tensor]): Optional separate
+            shared_experts_input (Optional[SharedExpertsInput]): Optional separate
                 input for shared experts. For latent MoE, this is the original
-                hidden_states before latent projection.
+                hidden_states before latent projection; for fused norm-quant, a
+                pre-quantized activation.
+            eplb_state (Optional[EplbLayerState]): Layer EPLB state forwarded
+                to prepare when the backend supports fused EPLB mapping.
 
         Returns:
             torch.Tensor: The output tensor after applying the MoE layer, or
@@ -1758,6 +1766,7 @@ class FusedMoEKernelModularImpl:
             global_num_experts,
             expert_map,
             apply_router_weight_in_prepare,
+            eplb_state=eplb_state,
         )
 
         # Stash the original unquantized hidden states on the LoRA context
@@ -2111,7 +2120,8 @@ class FusedMoEKernel:
         expert_map: torch.Tensor | None,
         apply_router_weight_on_input: bool,
         shared_experts: SharedExperts | None = None,
-        shared_experts_input: torch.Tensor | None = None,
+        shared_experts_input: SharedExpertsInput | None = None,
+        eplb_state: "EplbLayerState | None" = None,
     ) -> torch.Tensor | UnfinalizedMoEOutput:
         assert isinstance(self.impl, FusedMoEKernelModularImpl)
         return self.impl.apply(
@@ -2126,4 +2136,5 @@ class FusedMoEKernel:
             apply_router_weight_on_input=apply_router_weight_on_input,
             shared_experts=shared_experts,
             shared_experts_input=shared_experts_input,
+            eplb_state=eplb_state,
         )

@@ -5,7 +5,11 @@ from typing import Any
 
 import torch
 
-from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.layers.fusion.quant_activation import (
+    FP8_E4M3_MAX,
+    FP8_E4M3_MIN_SCALE,
+    QuantizedActivation,
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8DynamicTokenSym,
 )
@@ -15,7 +19,6 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     TritonWarmupTensor,
     VllmTritonJitKernel,
 )
-from vllm.models.common.ops.fp8_token_quant import FP8_E4M3_MAX, FP8_E4M3_MIN_SCALE
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import next_power_of_2

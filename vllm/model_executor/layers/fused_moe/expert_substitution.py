@@ -25,7 +25,11 @@ from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
 )
 
 if TYPE_CHECKING:
-    from vllm.model_executor.layers.fused_moe.runner.shared_experts import SharedExperts
+    from vllm.distributed.eplb.eplb_state import EplbLayerState
+    from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
+        SharedExperts,
+        SharedExpertsInput,
+    )
 
 APPROX_VALUE_SUFFIX = ".approx_value"
 
@@ -361,13 +365,19 @@ class SubstitutedRoutedExperts(RoutedExperts):
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         shared_experts: "SharedExperts | None" = None,
-        shared_experts_input: torch.Tensor | None = None,
+        shared_experts_input: "SharedExpertsInput | None" = None,
+        eplb_state: "EplbLayerState | None" = None,
     ) -> torch.Tensor:
         constant_output = self.expert_substitution.transform_routes(
             x, topk_weights, topk_ids
         )
         output = super().forward_modular(
-            x, topk_weights, topk_ids, shared_experts, shared_experts_input
+            x,
+            topk_weights,
+            topk_ids,
+            shared_experts,
+            shared_experts_input,
+            eplb_state=eplb_state,
         )
         if isinstance(output, UnfinalizedMoEOutput):
             raise NotImplementedError(

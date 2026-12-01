@@ -19,16 +19,16 @@ from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
     _can_use_flashinfer,
     flashinfer_trtllm_fused_allreduce_norm,
 )
-from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.layers.fusion.quant_activation import (
+    FP8_E4M3_MAX,
+    FP8_E4M3_MIN_SCALE,
+    QuantizedActivation,
+)
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8DynamicTokenSym,
 )
-from vllm.models.common.ops.fp8_token_quant import (
-    FP8_E4M3_MAX,
-    FP8_E4M3_MIN_SCALE,
-    can_pdl_fp8_token_quant,
-)
+from vllm.models.common.ops.fp8_token_quant import can_pdl_fp8_token_quant
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import next_power_of_2

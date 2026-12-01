@@ -43,6 +43,7 @@ from vllm.model_executor.layers.fused_moe.runner.moe_runner import (
 )
 from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
     SharedExperts,
+    SharedExpertsInput,
 )
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
     UnquantizedFusedMoEMethod,
@@ -85,6 +86,7 @@ __all__ = [
     "RoutingMethodType",
     "RoutedExperts",
     "SharedExperts",
+    "SharedExpertsInput",
     "activation_without_mul",
     "apply_moe_activation",
     "expert_params_lookup",
