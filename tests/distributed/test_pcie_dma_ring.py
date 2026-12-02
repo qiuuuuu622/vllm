@@ -22,6 +22,12 @@ from vllm.distributed.device_communicators import (
 )
 from vllm.distributed.device_communicators.pcie_dma_ring import PcieDmaRing
 from vllm.distributed.device_communicators.pcie_ipc_envelope import StrategyCurve
+from vllm.distributed.device_communicators.pcie_transport import (
+    PcieCollectiveRouter,
+    TransportContext,
+    dma_ring_wins,
+    dma_shard_capacities,
+)
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import current_stream
 
@@ -100,7 +106,9 @@ def _sharded_worker(rank: int, rendezvous: str) -> None:
             2048, 1024, generator=generator, dtype=torch.bfloat16, device=device
         )
         assert not comm.should_use(full)
-        assert comm.should_use_sharded(full, full.numel(), "reduce_scatter")
+        assert PcieCollectiveRouter(comm.world_size, comm).use_dma(
+            full, full.numel(), "reduce_scatter", TransportContext.SM_FREE
+        )
         expected = torch.empty_like(full[:1024])
         dist.reduce_scatter_tensor(expected, full)
         torch.testing.assert_close(comm.reduce_scatter(full), expected, rtol=0, atol=0)
@@ -114,7 +122,9 @@ def _sharded_worker(rank: int, rendezvous: str) -> None:
         )
         words = rows.reshape(-1).view(torch.bfloat16)
         out = torch.empty(2 * rows.numel(), dtype=torch.uint8, device=device)
-        assert comm.should_use_sharded(words, 2 * words.numel(), "all_gather")
+        assert PcieCollectiveRouter(comm.world_size, comm).use_dma(
+            words, 2 * words.numel(), "all_gather", TransportContext.SM_FREE
+        )
         comm.all_gather(words, out=out.view(torch.bfloat16))
         expected_rows = torch.empty_like(out)
         dist.all_gather_into_tensor(expected_rows, rows.reshape(-1))
@@ -293,6 +303,12 @@ def _fake_cuda_comm(
         cuda_communicator.CudaCommunicator
     )
     comm.__dict__.update(attrs)
+    comm.pcie = PcieCollectiveRouter(
+        world_size,
+        comm.pcie_dma_ring,
+        comm.fi_pcie_ipc_ar_comm,
+        comm.fi_pcie_ipc_ag_comm,
+    )
     return comm
 
 
@@ -397,8 +413,12 @@ def test_ring_calibration_keeps_the_faster_backend_per_size(tmp_path):
             assert choice == ("dma_ring" if point > crossover else "nccl")
         small, large = curve.points[0] // 2, curve.points[-1] // 2
         inp = torch.zeros(8, dtype=torch.bfloat16)
-        assert not ring.should_use_sharded(inp, small, op)
-        assert ring.should_use_sharded(inp, large, op)
+        assert not PcieCollectiveRouter(8, ring).use_dma(
+            inp, small, op, TransportContext.SM_FREE
+        )
+        assert PcieCollectiveRouter(8, ring).use_dma(
+            inp, large, op, TransportContext.SM_FREE
+        )
 
     num_timed = len(timed)
     again, _ = _fake_dma_ring(8, sharded_min_bytes=1 << 20)
@@ -435,12 +455,16 @@ def test_dbo_bypasses_idle_ring_curve_and_packs_single_dma_all_gatherv(monkeypat
         128, 1024, dtype=torch.bfloat16
     )  # 1 MiB gathered (4*128*1024*2)
     monkeypatch.setattr("vllm.v1.worker.ubatching.dbo_enabled", lambda *_a: False)
-    assert not ring.should_use_sharded(probe, probe.numel() * ws, "all_gather")
+    assert not comm.pcie.use_dma(
+        probe, probe.numel() * ws, "all_gather", TransportContext.current()
+    )
 
     # Under DBO, concurrent compute saturates SMs so copy-engine DMA wins from
     # the floor.
     monkeypatch.setattr("vllm.v1.worker.ubatching.dbo_enabled", lambda *_a: True)
-    assert ring.should_use_sharded(probe, probe.numel() * ws, "all_gather")
+    assert comm.pcie.use_dma(
+        probe, probe.numel() * ws, "all_gather", TransportContext.current()
+    )
 
     # Mixed uniform list with only 1 DMA-eligible tensor packs into 1 DMA call under DBO
     # (0 PyNccl calls) and round-trips bit-exactly through the 8-byte aligned path.
@@ -460,62 +484,8 @@ def test_dbo_bypasses_idle_ring_curve_and_packs_single_dma_all_gatherv(monkeypat
         _assert_gathered_bytes(out, inp, ws)
 
 
-def test_cuda_communicator_builds_fine_grained_shard_numels_ladder(monkeypatch):
-    monkeypatch.setattr(envs, "VLLM_ALLREDUCE_INT8_MIN_MB", 0)
-    monkeypatch.setattr(envs, "VLLM_AG_RS_PCIE_DMA_MIN_MB", 2)
-    monkeypatch.setattr(envs, "VLLM_RS_PCIE_DMA_CODEC", "i8_ring")
-    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
-    monkeypatch.setattr(envs, "VLLM_ALLREDUCE_USE_SYMM_MEM", False)
-    monkeypatch.setattr(envs, "VLLM_ALLREDUCE_USE_FLASHINFER", False)
-    monkeypatch.setattr(envs, "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC", False)
-    monkeypatch.setattr(parallel_state, "_ENABLE_CUSTOM_ALL_REDUCE", False)
-    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
-    monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
-    fake_vllm_cfg = SimpleNamespace(
-        model_config=SimpleNamespace(get_hidden_size=lambda: 6144),
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=16384),
-        use_cumem_cudagraph_pool=False,
-    )
-    monkeypatch.setattr(
-        cuda_communicator, "get_current_vllm_config_or_none", lambda: fake_vllm_cfg
-    )
-
-    def _fake_base_init(
-        self, cpu_group, device, device_group, unique_name, *args, **kwargs
-    ):
-        self.cpu_group = cpu_group
-        self.device_group = device_group
-        self.device = device
-        self.unique_name = unique_name
-        self.ranks = list(range(8))
-        self.world_size = 8
-        self.rank_in_group = 0
-        self.use_all2all = False
-        self.all2all_manager = None
-
-    monkeypatch.setattr(
-        cuda_communicator.DeviceCommunicatorBase, "__init__", _fake_base_init
-    )
-    monkeypatch.setattr(
-        "vllm.distributed.device_communicators.pynccl.PyNcclCommunicator",
-        Mock(return_value=Mock(disabled=False)),
-    )
-    ring_ctor = Mock(
-        return_value=Mock(
-            disabled=False,
-            all_reduce_min_bytes=0,
-            sharded_min_bytes=2 << 20,
-        )
-    )
-    monkeypatch.setattr(pcie_dma_ring, "PcieDmaRing", ring_ctor)
-
-    cuda_communicator.CudaCommunicator(
-        cpu_group=object(),
-        device=torch.device("cuda:0"),
-        device_group=object(),
-        unique_name="tp:0",
-    )
-    shard_numels = ring_ctor.call_args.kwargs["shard_numels"]
+def test_dma_shard_capacities_bound_replay_padding():
+    shard_numels = dma_shard_capacities(6144, 16384, 8, 2 << 20, 256 << 20)
     assert list(shard_numels) == sorted(set(shard_numels))
     # Verify fine-grained 128 KiB (64K BF16 elems) step exists <= 4 MiB shard.
     small_shards = [n for n in shard_numels if (128 << 10) <= n <= (2 << 20)]
@@ -666,11 +636,10 @@ def test_all_gatherv_ineligible_tensors_fall_back_without_recursion():
     assert comm.pynccl_comm.all_gatherv.call_count == 1
 
 
-def test_all_gatherv_pack_unaligned_and_multi_dtype_roundtrip(monkeypatch):
+def test_all_gatherv_pack_unaligned_and_multi_dtype_roundtrip():
     ws = 4
     comm = _fake_cuda_comm(ws)
-    monkeypatch.setattr(cuda_communicator, "_ALL_GATHERV_PACK_NCCL_MIN_BYTES", 0)
-    m = 13
+    m = 1025
     non_contig = torch.randint(0, 255, (7, m), dtype=torch.uint8).t()
     assert not non_contig.is_contiguous()
     inputs = [
@@ -803,13 +772,14 @@ def test_dcp_shares_tp_pcie_dma_ring_only_on_exact_match_and_keeps_ownership(
         device=dev,
     )
     assert dcp._maybe_share_tp_pcie_dma_ring(1 << 20) is shared
+    dcp.pcie = PcieCollectiveRouter(len(ranks), dcp.pcie_dma_ring)
     assert (dcp.pcie_dma_ring is tp_ring) is shared
     assert dcp._owns_pcie_dma_ring is False
     if shared:
         # Borrowed ring must never run TP's INT8 all-reduce on DCP.
         monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
         tp_ring.should_use = Mock(return_value=True)  # type: ignore[method-assign]
-        tp_ring.should_use_sharded = Mock(return_value=False)  # type: ignore[method-assign]
+        tp_ring.supports_sharded = Mock(return_value=False)  # type: ignore[method-assign]
         dcp.pynccl_comm.all_reduce.return_value = torch.zeros(4, dtype=torch.bfloat16)
         dcp.all_reduce(torch.zeros(4, dtype=torch.bfloat16))
         tp_ring.all_reduce.assert_not_called()
@@ -1216,3 +1186,19 @@ def test_live_all_gatherv_packed_multi_dtype_2gpu(tmp_path):
         args=(str(tmp_path / "rendezvous"),),
         nprocs=2,
     )
+
+
+@pytest.mark.parametrize("context", list(TransportContext))
+@pytest.mark.parametrize("winner", ["nccl", "dma_ring"])
+@pytest.mark.parametrize("nbytes", [(128 << 10), (256 << 10), (5 << 20), (8 << 20)])
+def test_transport_small_gathers_share_the_context_policy(context, winner, nbytes):
+    """Small DMA gathers respect the floor's calibration and compute contention."""
+    curve = StrategyCurve.from_items([(8 << 20, winner)])
+    wins = context is TransportContext.SM_CONTENDED_DBO or winner == "dma_ring"
+    assert dma_ring_wins(nbytes, 8 << 20, curve, context) == (
+        nbytes >= (8 << 20) and wins
+    )
+    assert dma_ring_wins(nbytes, 8 << 20, curve, context, allow_subfloor=True) == (
+        nbytes >= (256 << 10) and wins
+    )
+    assert not dma_ring_wins(nbytes, 0, curve, context, allow_subfloor=True)

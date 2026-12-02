@@ -25,7 +25,6 @@ from vllm.model_executor.kernels.attention.dsa.dcp_topk_wire import (
     DCP_TOPK_U16_SENTINEL,
     DCP_TOPK_U20_SENTINEL,
     all_gather_topk_indices,
-    dcp_all_gather_into,
     dcp_topk_u20_packed_cols,
     dcp_topk_wire_format,
     pack_topk_u20,
@@ -629,63 +628,3 @@ def test_all_gather_topk_indices_uses_all_gather_into_and_u20():
     all_gather_topk_indices(per_rank[0], out, 81_920, grp, use_handoff=False)
     assert seen_shapes == [(shard_rows, dcp_topk_u20_packed_cols(topk))]
     assert torch.equal(out, full_ref)
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize(
-    ("curve_winner", "ipc_accepts", "full_bytes", "dbo_active", "expect_ring"),
-    [
-        ("dma_ring", False, 5 << 20, False, True),
-        ("dma_ring", False, 256 << 10, False, True),
-        ("dma_ring", False, 128 << 10, False, False),
-        ("dma_ring", False, 8 << 20, False, False),
-        ("dma_ring", True, 5 << 20, False, False),
-        ("nccl", False, 5 << 20, False, False),
-        ("nccl", False, 5 << 20, True, True),
-    ],
-)
-def test_dcp_all_gather_into_subfloor_dma_ring_routing(
-    monkeypatch: pytest.MonkeyPatch,
-    curve_winner: str,
-    ipc_accepts: bool,
-    full_bytes: int,
-    dbo_active: bool,
-    expect_ring: bool,
-):
-    """Sub-floor `PcieDmaRing` routing activates for 256 KiB..floor gathers when
-    PCIe IPC declines and either the calibrated ring beats NCCL or DBO is active."""
-    monkeypatch.setattr("vllm.v1.worker.ubatching.dbo_enabled", lambda *_a: dbo_active)
-    world = 8
-    cols = 1024
-    rows_per_rank = full_bytes // (world * cols * 4)
-    inp = torch.zeros((rows_per_rank, cols), dtype=torch.int32, device="cuda")
-    out = torch.empty((world * rows_per_rank, cols), dtype=torch.int32, device="cuda")
-    assert out.nbytes == full_bytes
-
-    calls: list[str] = []
-
-    class _FakeCurve:
-        def lookup(self, _nbytes: int) -> str:
-            return curve_winner
-
-    fake_ring = SimpleNamespace(
-        disabled=False,
-        sharded_min_bytes=8 << 20,
-        world_size=world,
-        max_numel=128 << 20,
-        curves={"all_gather": _FakeCurve()},
-        all_gather=lambda _w, out=None: calls.append("ring"),
-    )
-    fake_ipc = SimpleNamespace(should_use=lambda _i, _o=None: ipc_accepts)
-    fake_comm = SimpleNamespace(
-        pcie_dma_ring=fake_ring,
-        fi_pcie_ipc_ar_comm=None,
-        fi_pcie_ipc_ag_comm=fake_ipc,
-    )
-    fake_group = SimpleNamespace(
-        world_size=world,
-        device_communicator=fake_comm,
-        all_gather_into=lambda _o, _i: calls.append("group"),
-    )
-    dcp_all_gather_into(fake_group, out, inp, use_handoff=False)
-    assert calls == (["ring"] if expect_ring else ["group"])

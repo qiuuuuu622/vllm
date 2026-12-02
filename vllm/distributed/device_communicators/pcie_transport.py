@@ -1,0 +1,265 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""PCIe collective routing for idle and compute-contended SMs."""
+
+from enum import Enum, auto
+from typing import TYPE_CHECKING
+
+import torch
+
+import vllm.envs as envs
+from vllm.platforms import current_platform
+
+from .pcie_ipc_envelope import StrategyCurve
+
+if TYPE_CHECKING:
+    from .flashinfer_pcie_ipc_all_reduce import (
+        FlashInferPcieIpcAllGather,
+        FlashInferPcieIpcAllReduce,
+    )
+    from .pcie_dma_ring import PcieDmaRing
+
+
+class TransportContext(Enum):
+    SM_FREE = auto()
+    SM_CONTENDED_DBO = auto()
+
+    @classmethod
+    def current(cls) -> "TransportContext":
+        from vllm.v1.worker.ubatching import dbo_enabled
+
+        return cls.SM_CONTENDED_DBO if dbo_enabled() else cls.SM_FREE
+
+
+def dma_ring_wins(
+    full_bytes: int,
+    minimum_bytes: int,
+    curve: StrategyCurve[str] | None,
+    context: TransportContext,
+    *,
+    allow_subfloor: bool = False,
+) -> bool:
+    """Apply the idle calibration or the compute-contended DMA floor."""
+    floor = min(minimum_bytes, 256 << 10) if allow_subfloor else minimum_bytes
+    if minimum_bytes <= 0 or full_bytes < floor:
+        return False
+    return (
+        context is TransportContext.SM_CONTENDED_DBO
+        or curve is None
+        or curve.lookup(max(full_bytes, minimum_bytes)) == "dma_ring"
+    )
+
+
+def dma_shard_capacities(
+    hidden: int, tokens: int, world_size: int, min_bytes: int, max_bytes: int
+) -> tuple[int, ...]:
+    """BF16 replay capacities with bounded padding on every ring hop."""
+    rows = -(-tokens // world_size)
+    top = min(hidden * rows, max_bytes // (2 * world_size))
+    floor = max(256, min_bytes // (2 * world_size))
+    capacities = {hidden * n for n in range(64, rows + 64, 64)}
+    for step, limit in ((64 << 10, 2 << 20), (128 << 10, 4 << 20), (256 << 10, top)):
+        lo = max(step, -(-floor // step) * step)
+        capacities.update(range(lo, min(limit, top) + 1, step))
+    return tuple(sorted(n for n in capacities if n <= top))
+
+
+class PcieCollectiveRouter:
+    """Select IPC or copy-engine DMA; callers own the generic fallback/lifecycle."""
+
+    def __init__(
+        self,
+        world_size: int,
+        dma_ring: "PcieDmaRing | None" = None,
+        ipc_all_reduce: "FlashInferPcieIpcAllReduce | None" = None,
+        ipc_all_gather: "FlashInferPcieIpcAllGather | None" = None,
+    ) -> None:
+        self.world_size = world_size
+        self.dma_ring = dma_ring
+        self.ipc_all_reduce = ipc_all_reduce
+        self.ipc_all_gather = ipc_all_gather
+
+    @property
+    def has_ipc(self) -> bool:
+        return not current_platform.is_rocm() and (
+            self.ipc_all_reduce is not None or self.ipc_all_gather is not None
+        )
+
+    def use_dma(
+        self,
+        inp: torch.Tensor,
+        full_numel: int,
+        op: str,
+        context: TransportContext,
+        *,
+        allow_subfloor: bool = False,
+    ) -> bool:
+        ring = self.dma_ring
+        if ring is None:
+            return False
+        subfloor = (
+            allow_subfloor
+            and op == "all_gather"
+            and inp.is_cuda
+            and not torch.cuda.is_current_stream_capturing()
+        )
+        return ring.supports_sharded(inp, full_numel, min_bytes=1) and dma_ring_wins(
+            full_numel * 2,
+            ring.sharded_min_bytes,
+            ring.curves.get(op),
+            context,
+            allow_subfloor=subfloor,
+        )
+
+    def ipc_gather(
+        self,
+        inp: torch.Tensor,
+        context: TransportContext,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
+        if (
+            not self.has_ipc
+            or context is TransportContext.SM_CONTENDED_DBO
+            or not inp.is_contiguous()
+            or inp.numel() == 0
+            or inp.dim() < 2
+        ):
+            return None
+        shape = (inp.shape[0] * self.world_size, *inp.shape[1:])
+        if out is not None and (
+            not out.is_contiguous()
+            or out.shape != shape
+            or out.dtype != inp.dtype
+            or out.device != inp.device
+        ):
+            return None
+        shard = inp.view(inp.shape[0], -1)
+        target = None if out is None else out.view(out.shape[0], -1)
+        ar, ag = self.ipc_all_reduce, self.ipc_all_gather
+        if ar is not None and ar.should_use_all_gather(shard, target):
+            return ar.all_gather(shard, target).view(shape)
+        if ag is not None and ag.should_use(shard, target):
+            return ag.all_gather(shard, target).view(shape)
+        return None
+
+    def can_dma_gather(
+        self,
+        inp: torch.Tensor,
+        context: TransportContext,
+        *,
+        allow_subfloor: bool = False,
+    ) -> bool:
+        if (
+            self.dma_ring is None
+            or not inp.is_contiguous()
+            or inp.dim() == 0
+            or inp.nbytes == 0
+            or inp.nbytes % 2
+            or (inp.storage_offset() * inp.element_size()) % 2
+        ):
+            return False
+        words = inp.reshape(-1).view(torch.uint8).view(torch.bfloat16)
+        return self.use_dma(
+            words,
+            words.numel() * self.world_size,
+            "all_gather",
+            context,
+            allow_subfloor=allow_subfloor,
+        )
+
+    def dma_gather(
+        self,
+        inp: torch.Tensor,
+        context: TransportContext,
+        out: torch.Tensor | None = None,
+        *,
+        allow_subfloor: bool = False,
+    ) -> torch.Tensor | None:
+        if not self.can_dma_gather(inp, context, allow_subfloor=allow_subfloor):
+            return None
+        shape = (inp.shape[0] * self.world_size, *inp.shape[1:])
+        if out is None:
+            out = inp.new_empty(shape)
+        elif (
+            not out.is_contiguous()
+            or out.shape != shape
+            or out.dtype != inp.dtype
+            or out.device != inp.device
+            or (out.storage_offset() * out.element_size()) % 2
+        ):
+            return None
+        assert self.dma_ring is not None
+        self.dma_ring.all_gather(
+            inp.reshape(-1).view(torch.uint8).view(torch.bfloat16),
+            out=out.reshape(-1).view(torch.uint8).view(torch.bfloat16),
+        )
+        return out
+
+    def all_gather(
+        self,
+        inp: torch.Tensor,
+        context: TransportContext,
+        out: torch.Tensor | None = None,
+        *,
+        allow_subfloor: bool = False,
+    ) -> torch.Tensor | None:
+        result = self.ipc_gather(inp, context, out)
+        if result is not None:
+            return result
+        return self.dma_gather(inp, context, out, allow_subfloor=allow_subfloor)
+
+    def reduce_scatter(
+        self, inp: torch.Tensor, context: TransportContext
+    ) -> torch.Tensor | None:
+        ar = self.ipc_all_reduce
+        if (
+            ar is not None
+            and not envs.VLLM_BATCH_INVARIANT
+            and not current_platform.is_rocm()
+            and context is TransportContext.SM_FREE
+            and inp.numel() > 0
+            and inp.dim() >= 2
+        ):
+            shard = (
+                inp if inp.dim() == 2 else inp.view(self.world_size * inp.shape[1], -1)
+            )
+            if ar.should_use_reduce_scatter(shard):
+                return ar.reduce_scatter(shard).view(
+                    (inp.shape[0] // self.world_size, *inp.shape[1:])
+                )
+        return self.dma_scatter(inp, context)
+
+    def dma_scatter(
+        self,
+        inp: torch.Tensor,
+        context: TransportContext,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
+        if self.use_dma(inp, inp.numel(), "reduce_scatter", context):
+            assert self.dma_ring is not None
+            return self.dma_ring.reduce_scatter(inp, out=out)
+        return None
+
+    def all_reduce(
+        self, inp: torch.Tensor, context: TransportContext, *, allow_quantized: bool
+    ) -> torch.Tensor | None:
+        ring = self.dma_ring
+        if ring is None:
+            return None
+        if allow_quantized and ring.should_use(inp):
+            return ring.all_reduce(
+                inp,
+                use_eager_replay=(
+                    context is TransportContext.SM_CONTENDED_DBO
+                    or ring.should_use_eager_replay(inp)
+                ),
+            )
+        if inp.is_cuda and torch.cuda.is_current_stream_capturing():
+            return None
+        if all(
+            self.use_dma(inp, inp.numel(), op, context)
+            for op in ("all_gather", "reduce_scatter")
+        ):
+            shard = ring.reduce_scatter(inp.reshape(-1))
+            return ring.all_gather(shard).view(inp.shape)
+        return None

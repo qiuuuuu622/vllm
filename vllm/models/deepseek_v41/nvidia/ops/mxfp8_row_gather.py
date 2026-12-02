@@ -15,6 +15,7 @@ experts and the shared expert take as their input in place of quantizing it.
 import torch
 
 from vllm.distributed import get_tp_group
+from vllm.distributed.device_communicators.pcie_transport import TransportContext
 from vllm.triton_utils import tl, triton
 
 GROUP = 32
@@ -30,12 +31,15 @@ def gathers_on_ring(x: torch.Tensor, top_k: int) -> bool:
     """Whether the TP all-gather of `x`'s packed rows runs on the PCIe DMA ring,
     the path whose time follows the bytes. Smaller gathers keep BF16 rows, and
     with them the experts' small-batch kernels that take BF16 activations."""
-    ring = getattr(get_tp_group().device_communicator, "pcie_dma_ring", None)
-    if ring is None:
+    router = getattr(get_tp_group().device_communicator, "pcie", None)
+    if router is None:
         return False
     world = get_tp_group().world_size
-    return ring.should_use_sharded(
-        x, x.shape[0] * world * row_bytes(x.shape[1], top_k) // 2, "all_gather"
+    return router.use_dma(
+        x,
+        x.shape[0] * world * row_bytes(x.shape[1], top_k) // 2,
+        "all_gather",
+        TransportContext.current(),
     )
 
 

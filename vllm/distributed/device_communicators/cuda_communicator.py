@@ -3,6 +3,7 @@
 
 
 from contextlib import ExitStack, contextmanager
+from functools import partial
 from typing import TYPE_CHECKING
 
 import torch
@@ -27,7 +28,12 @@ from vllm.platforms import current_platform
 from ..utils import StatelessProcessGroup
 from .aiter_custom_all_reduce import AiterCustomAllreduce
 from .base_device_communicator import DeviceCommunicatorBase
-from .pcie_dma_ring import SHARDED_OPS
+from .pcie_all_gatherv import UniformAllGather
+from .pcie_transport import (
+    PcieCollectiveRouter,
+    TransportContext,
+    dma_shard_capacities,
+)
 
 if TYPE_CHECKING:
     from .pcie_dma_ring import PcieDmaRing
@@ -37,15 +43,6 @@ logger = init_logger(__name__)
 # Since NCCL 2.29.2, ncclSymkPickKernel accepts registered input with
 # non-registered output for ReduceScatter (ncclSymSendRegRecvNonreg).
 NCCL_DIRECT_SYMM_RS_OUTPUT_MIN_VERSION = 22902
-
-# 16-byte alignment keeps packed rows valid for both PCIe IPC and the DMA ring.
-_ALL_GATHERV_PACK_ALIGN_BYTES = 16
-# Below this gathered byte volume on the PyNccl fallback (no PCIe IPC / DMA),
-# ncclGroupStart/End coalescing avoids eager pack/unpack launch overhead.
-_ALL_GATHERV_PACK_NCCL_MIN_BYTES = 512 << 10
-# Above this gathered byte volume, unpack HBM copy exceeds a 2nd DMA launch,
-# so DMA-eligible tensors run zero-copy while smaller tensors pack together.
-_ALL_GATHERV_PACK_DMA_MAX_BYTES = 32 << 20
 
 
 class CudaCommunicator(DeviceCommunicatorBase):
@@ -220,35 +217,12 @@ class CudaCommunicator(DeviceCommunicatorBase):
                     replay_numels = tuple(
                         hidden * (1 << i) for i in range(tokens.bit_length())
                     ) + (hidden * tokens,)
-                    # Cover model hidden-state shards plus a fine-grained byte
-                    # ladder (128 KiB <= 4 MiB, 256 KiB <= 8 MiB, 512 KiB above)
-                    # so retargeted DMA graphs avoid over-transferring padding
-                    # on ring hops k >= 1 for packed SP/MoE and DCP KV gathers.
-                    shard_rows = -(-tokens // self.world_size)
-                    max_shard_elems = min(
-                        hidden * shard_rows, (256 << 20) // (2 * self.world_size)
-                    )
-                    min_shard_elems = max(
-                        256, (dma_ag_rs_min_mb << 20) // (2 * self.world_size)
-                    )
-                    shard_ladder: set[int] = {
-                        hidden * rows for rows in range(64, shard_rows + 64, 64)
-                    }
-                    for step_elems, limit_elems in (
-                        (64 << 10, 2 << 20),
-                        (128 << 10, 4 << 20),
-                        (256 << 10, max_shard_elems),
-                    ):
-                        hi = min(limit_elems, max_shard_elems)
-                        lo = max(
-                            step_elems,
-                            ((min_shard_elems + step_elems - 1) // step_elems)
-                            * step_elems,
-                        )
-                        if lo <= hi:
-                            shard_ladder.update(range(lo, hi + 1, step_elems))
-                    shard_numels = tuple(
-                        sorted(n for n in shard_ladder if n <= max_shard_elems)
+                    shard_numels = dma_shard_capacities(
+                        hidden,
+                        tokens,
+                        self.world_size,
+                        dma_ag_rs_min_mb << 20,
+                        256 << 20,
                     )
                 dma_rs_codec = (
                     ""
@@ -266,6 +240,13 @@ class CudaCommunicator(DeviceCommunicatorBase):
                     rs_codec=dma_rs_codec,
                 )
                 self._owns_pcie_dma_ring = True
+
+        self.pcie = PcieCollectiveRouter(
+            self.world_size,
+            self.pcie_dma_ring,
+            self.fi_pcie_ipc_ar_comm,
+            self.fi_pcie_ipc_ag_comm,
+        )
 
         if self.use_aiter_allreduce and self.world_size > 1:
             self.aiter_ar_comm = AiterCustomAllreduce(
@@ -516,55 +497,6 @@ class CudaCommunicator(DeviceCommunicatorBase):
         )
         return True
 
-    def _fi_pcie_ipc_all_gather(
-        self, shard: torch.Tensor, out: torch.Tensor | None = None
-    ) -> torch.Tensor | None:
-        """Rank-major 2D all-gather on FlashInfer PCIe IPC when eligible."""
-        sp_comm = getattr(self, "fi_pcie_ipc_ar_comm", None)
-        if sp_comm is not None:
-            if out is None:
-                if sp_comm.should_use_all_gather(shard):
-                    return sp_comm.all_gather(shard)
-            elif sp_comm.should_use_all_gather(shard, out):
-                return sp_comm.all_gather(shard, out)
-        ag_comm = getattr(self, "fi_pcie_ipc_ag_comm", None)
-        if ag_comm is not None:
-            if out is None:
-                if ag_comm.should_use(shard):
-                    return ag_comm.all_gather(shard)
-            elif ag_comm.should_use(shard, out):
-                return ag_comm.all_gather(shard, out)
-        return None
-
-    def _fi_pcie_ipc_reduce_scatter(
-        self, input_tensor: torch.Tensor
-    ) -> torch.Tensor | None:
-        """Dim-0 reduce-scatter on FlashInfer PCIe IPC when eligible."""
-        rs_comm = getattr(self, "fi_pcie_ipc_ar_comm", None)
-        if (
-            rs_comm is None
-            or envs.VLLM_BATCH_INVARIANT
-            or current_platform.is_rocm()
-            or input_tensor.numel() == 0
-        ):
-            return None
-        if input_tensor.dim() == 2:
-            rs_input = input_tensor
-        elif input_tensor.dim() > 2:
-            # input_tensor has shape (world_size * chunk_size, R0, R1, ...).
-            # Viewing as (world_size * R0, chunk_size * prod(R1..)) preserves
-            # each rank's contiguous block while keeping the width independent
-            # of R0 (e.g. local_heads * head_dim for MLA head reduce-scatter).
-            rs_input = input_tensor.view(self.world_size * input_tensor.shape[1], -1)
-        else:
-            return None
-        if not rs_comm.should_use_reduce_scatter(rs_input):
-            return None
-        chunk_size = input_tensor.shape[0] // self.world_size
-        return rs_comm.reduce_scatter(rs_input).view(
-            (chunk_size,) + input_tensor.shape[1:]
-        )
-
     def _log_all_reduce_backend_selection(self) -> None:
         """Log the all-reduce backends that are active for this group.
 
@@ -724,21 +656,13 @@ class CudaCommunicator(DeviceCommunicatorBase):
             out = symm_mem_comm.all_reduce(input_)
             assert out is not None
             return out
-        dma_ring = self.pcie_dma_ring
         if (
-            getattr(self, "_owns_pcie_dma_ring", True)
-            and dma_ring is not None
-            and dma_ring.should_use(input_)
-        ):
-            from vllm.v1.worker.ubatching import dbo_enabled
-
-            return dma_ring.all_reduce(
+            reduced := self.pcie.all_reduce(
                 input_,
-                use_eager_replay=(
-                    dbo_enabled() or dma_ring.should_use_eager_replay(input_)
-                ),
+                TransportContext.current(),
+                allow_quantized=self._owns_pcie_dma_ring,
             )
-        if (reduced := self._dma_sharded_all_reduce(input_)) is not None:
+        ) is not None:
             return reduced
         pynccl_comm = self.pynccl_comm
         if pynccl_comm is None or pynccl_comm.disabled:
@@ -762,7 +686,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         output = None if ca_comm is None else ca_comm.custom_all_gather(input_)
         if output is None and input_.numel() > 0:
             shard = input_.view(input_.shape[0], -1) if input_.dim() >= 2 else input_
-            gathered = self._fi_pcie_ipc_all_gather(shard)
+            gathered = self.pcie.ipc_gather(shard, TransportContext.current())
             if gathered is not None:
                 output = (
                     gathered
@@ -794,23 +718,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
         # ring's curve wins, so trying IPC first picks the fastest of the three.
         if dim < 0:
             dim += input_.dim()
-        tried_pcie_ipc = False
+        context = TransportContext.current()
         if dim == 0:
-            if (
-                not current_platform.is_rocm()
-                and input_.is_contiguous()
-                and input_.numel() > 0
-                and input_.dim() >= 2
-            ):
-                tried_pcie_ipc = True
-                gathered = self._fi_pcie_ipc_all_gather(
-                    input_.view(input_.shape[0], -1)
-                )
-                if gathered is not None:
-                    return gathered.reshape(
-                        (input_.shape[0] * self.world_size,) + input_.shape[1:]
-                    )
-            if (gathered := self._dma_all_gather(input_)) is not None:
+            if (gathered := self.pcie.all_gather(input_, context)) is not None:
                 return gathered
             if should_nccl_symm_mem_ag_rs():
                 return self._all_gather_symm_mem(input_.contiguous())
@@ -834,7 +744,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         input_size = input_.size()
         output_size = (input_size[0] * self.world_size,) + input_size[1:]
         shard = input_.view(input_size[0], -1) if input_.numel() else input_
-        output_tensor = None if tried_pcie_ipc else self._fi_pcie_ipc_all_gather(shard)
+        output_tensor = None if dim == 0 else self.pcie.ipc_gather(shard, context)
         if output_tensor is None:
             output_tensor = torch.empty(
                 output_size, dtype=input_.dtype, device=input_.device
@@ -878,77 +788,18 @@ class CudaCommunicator(DeviceCommunicatorBase):
             + input_size[dim + 1 :]
         )
 
-    def _dma_sharded_all_reduce(self, input_: torch.Tensor) -> torch.Tensor | None:
-        """BF16 all-reduce as the PCIe DMA ring's reduce-scatter then all-gather
-        (the two phases of a ring all-reduce), in eager steps such as prefill;
-        None when the ring does not apply."""
-        dma_comm = self.pcie_dma_ring
-        if (
-            dma_comm is None
-            or torch.cuda.is_current_stream_capturing()
-            or not all(
-                dma_comm.should_use_sharded(input_, input_.numel(), op)
-                for op in SHARDED_OPS
-            )
-        ):
-            return None
-        shard = dma_comm.reduce_scatter(input_.reshape(-1))
-        return dma_comm.all_gather(shard).view(input_.shape)
-
-    def _dma_all_gather(
-        self, input_: torch.Tensor, output: torch.Tensor | None = None
-    ) -> torch.Tensor | None:
-        """Dim-0 all-gather on the PCIe DMA ring, or None when it does not apply.
-        A gather only moves bytes, so any dtype rides the ring as BF16 words."""
-        dma_comm = self.pcie_dma_ring
-        if (
-            dma_comm is None
-            or not input_.is_contiguous()
-            or input_.dim() == 0
-            or input_.nbytes == 0
-            or input_.nbytes % 2
-            or (input_.storage_offset() * input_.element_size()) % 2
-        ):
-            return None
-        words = input_.reshape(-1).view(torch.uint8).view(torch.bfloat16)
-        if not dma_comm.should_use_sharded(
-            words, words.numel() * self.world_size, "all_gather"
-        ):
-            return None
-        out_shape = (input_.shape[0] * self.world_size, *input_.shape[1:])
-        if output is None:
-            output = input_.new_empty(out_shape)
-        elif (
-            not output.is_contiguous()
-            or output.shape != out_shape
-            or output.dtype != input_.dtype
-            or (output.storage_offset() * output.element_size()) % 2
-        ):
-            return None
-        dma_comm.all_gather(
-            words, out=output.reshape(-1).view(torch.uint8).view(torch.bfloat16)
-        )
-        return output
-
     def all_gather_into(
         self, output: torch.Tensor, input_: torch.Tensor
     ) -> torch.Tensor:
         if (
-            not current_platform.is_rocm()
-            and input_.is_contiguous()
-            and output.is_contiguous()
-            and input_.numel() > 0
-            and input_.dim() >= 2
-            and output.dtype == input_.dtype
-            and output.shape == (input_.shape[0] * self.world_size, *input_.shape[1:])
-            and self._fi_pcie_ipc_all_gather(
-                input_.view(input_.shape[0], -1),
-                output.view(output.shape[0], -1),
+            self.pcie.all_gather(
+                input_,
+                TransportContext.current(),
+                output,
+                allow_subfloor=self.unique_name.split(":")[0] == "dcp",
             )
             is not None
         ):
-            return output
-        if self._dma_all_gather(input_, output) is not None:
             return output
         pynccl_comm = self.pynccl_comm
         if pynccl_comm is None or pynccl_comm.disabled:
@@ -994,36 +845,17 @@ class CudaCommunicator(DeviceCommunicatorBase):
         world_size = self.world_size
         if dim < 0:
             dim += input_.dim()
-        dma_comm = self.pcie_dma_ring
-        input_tensor: torch.Tensor | None = None
-        if getattr(self, "fi_pcie_ipc_ar_comm", None) is not None or (
-            dma_comm is not None
-        ):
-            input_tensor = (
-                input_.contiguous() if dim == 0 else input_.movedim(0, dim).contiguous()
-            )
-            # PCIe IPC calibrates its envelope against the DMA ring where the
-            # ring's curve wins, so trying IPC first picks the faster backend
-            # across all sizes (and DBO steps fall through to the ring).
-            if (pcie_out := self._fi_pcie_ipc_reduce_scatter(input_tensor)) is not None:
-                return pcie_out if dim == 0 else pcie_out.movedim(0, dim).contiguous()
-            if dma_comm is not None and dma_comm.should_use_sharded(
-                input_tensor, input_tensor.numel(), "reduce_scatter"
-            ):
-                # The ring scatters dim 0; other dims move there first, as for NCCL.
-                out = dma_comm.reduce_scatter(input_tensor)
-                return out if dim == 0 else out.movedim(0, dim).contiguous()
+        input_tensor = (
+            input_.contiguous() if dim == 0 else input_.movedim(0, dim).contiguous()
+        )
+        if (
+            out := self.pcie.reduce_scatter(input_tensor, TransportContext.current())
+        ) is not None:
+            return out if dim == 0 else out.movedim(0, dim).contiguous()
         pynccl_comm = self.pynccl_comm
         if pynccl_comm is None or pynccl_comm.disabled:
             # Fall back when pynccl is unavailable, e.g. an old NCCL version.
             return super().reduce_scatter(input_, dim)
-        if input_tensor is None:
-            # Note: This will produce an incorrect answer if we don't make
-            # the input_tensor contiguous. Possible bug in reduce_scatter_tensor?
-            input_tensor = (
-                input_.contiguous() if dim == 0 else input_.movedim(0, dim).contiguous()
-            )
-
         assert input_tensor.shape[0] % world_size == 0
         chunk_size = input_tensor.shape[0] // world_size
         output_shape = (chunk_size,) + input_tensor.shape[1:]
@@ -1103,16 +935,17 @@ class CudaCommunicator(DeviceCommunicatorBase):
             assert output.device == input_tensor.device
             assert output.is_contiguous()
 
-        dma_ring = self.pcie_dma_ring
         if (
             sizes is None
             and dim == 0
-            and dma_ring is not None
-            and dma_ring.should_use_sharded(
-                input_tensor, input_tensor.numel(), "reduce_scatter"
+            and (
+                result := self.pcie.dma_scatter(
+                    input_tensor, TransportContext.current(), output
+                )
             )
+            is not None
         ):
-            return dma_ring.reduce_scatter(input_tensor, out=output)
+            return result
 
         if (
             envs.VLLM_BATCH_INVARIANT
@@ -1380,6 +1213,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if self.fi_ar_comm is not None:
             self.fi_ar_comm.destroy()
             self.fi_ar_comm = None
+        self.pcie = PcieCollectiveRouter(self.world_size)
         owns_pcie_ipc = getattr(self, "_owns_fi_pcie_ipc_comms", True)
         if self.fi_pcie_ipc_ar_comm is not None:
             if owns_pcie_ipc:
@@ -1452,158 +1286,6 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if self.all2all_manager is not None:
             self.all2all_manager.checkpoint_restore()
 
-    def _has_fi_pcie_ipc_ag(self) -> bool:
-        return not current_platform.is_rocm() and (
-            getattr(self, "fi_pcie_ipc_ar_comm", None) is not None
-            or getattr(self, "fi_pcie_ipc_ag_comm", None) is not None
-        )
-
-    def _try_fi_pcie_ipc_all_gather_dim0(
-        self, input_: torch.Tensor
-    ) -> torch.Tensor | None:
-        """Dim-0 FlashInfer PCIe IPC all-gather when eligible (DBO-gated)."""
-        if (
-            not self._has_fi_pcie_ipc_ag()
-            or not input_.is_contiguous()
-            or input_.numel() == 0
-            or input_.dim() < 2
-        ):
-            return None
-        from vllm.v1.worker.ubatching import dbo_enabled
-
-        if dbo_enabled():
-            return None
-        gathered = self._fi_pcie_ipc_all_gather(input_.view(input_.shape[0], -1))
-        if gathered is None:
-            return None
-        return gathered.reshape((input_.shape[0] * self.world_size,) + input_.shape[1:])
-
-    def _can_dma_all_gather(self, input_: torch.Tensor) -> bool:
-        """Whether `input_` can run dim-0 all-gather on the PCIe DMA ring."""
-        dma_comm = self.pcie_dma_ring
-        if (
-            dma_comm is None
-            or not input_.is_contiguous()
-            or input_.dim() == 0
-            or input_.nbytes == 0
-            or input_.nbytes % 2
-            or (input_.storage_offset() * input_.element_size()) % 2
-        ):
-            return False
-        words = input_.reshape(-1).view(torch.uint8).view(torch.bfloat16)
-        return dma_comm.should_use_sharded(
-            words, words.numel() * self.world_size, "all_gather"
-        )
-
-    @staticmethod
-    def _can_pack_all_gather(inputs: list[torch.Tensor]) -> bool:
-        """Whether uniform-dim-0 tensors can be row-packed into one byte buffer."""
-        if len(inputs) <= 1:
-            return False
-        first = inputs[0]
-        if first.dim() < 1 or first.shape[0] <= 0:
-            return False
-        rows = first.shape[0]
-        device = first.device
-        return all(
-            t.device == device
-            and t.dim() >= 1
-            and t.shape[0] == rows
-            and t.numel() > 0
-            and not t.dtype.is_complex
-            for t in inputs
-        )
-
-    def _packed_all_gather_total_bytes(self, inputs: list[torch.Tensor]) -> int:
-        rows = inputs[0].shape[0]
-        align = _ALL_GATHERV_PACK_ALIGN_BYTES
-        row_bytes = sum(
-            (((t.numel() // rows) * t.element_size() + align - 1) & -align)
-            for t in inputs
-        )
-        return rows * self.world_size * row_bytes
-
-    def _should_pack_non_dma(
-        self,
-        inputs: list[torch.Tensor],
-        *,
-        allow_dma: bool,
-        has_ipc: bool,
-    ) -> bool:
-        if not self._can_pack_all_gather(inputs):
-            return False
-        if has_ipc:
-            return True
-        packed_bytes = self._packed_all_gather_total_bytes(inputs)
-        if packed_bytes >= _ALL_GATHERV_PACK_NCCL_MIN_BYTES:
-            return True
-        if allow_dma and self.pcie_dma_ring is not None:
-            min_bytes = getattr(self.pcie_dma_ring, "sharded_min_bytes", 0)
-            if min_bytes > 0 and packed_bytes >= min_bytes:
-                return True
-        return False
-
-    def _packed_all_gather_dim0(
-        self, inputs: list[torch.Tensor], *, allow_dma: bool
-    ) -> list[torch.Tensor]:
-        """Pack uniform-row tensors with 16-byte row-slice alignment, run one
-        all-gather via (PCIe IPC -> DMA ring -> PyNccl), and unpack back into
-        contiguous tensors of the original shapes and dtypes."""
-        rows = inputs[0].shape[0]
-        device = inputs[0].device
-        align = _ALL_GATHERV_PACK_ALIGN_BYTES
-        row_views: list[torch.Tensor] = []
-        row_bytes: list[int] = []
-        offsets: list[int] = []
-        packed_row_bytes = 0
-        all_aligned = True
-        for t in inputs:
-            src = t if t.is_contiguous() else t.contiguous()
-            view_u8 = src.reshape(rows, -1).view(torch.uint8)
-            rb = view_u8.shape[1]
-            row_views.append(view_u8)
-            row_bytes.append(rb)
-            offsets.append(packed_row_bytes)
-            if rb % align != 0:
-                all_aligned = False
-            packed_row_bytes += (rb + align - 1) & -align
-
-        if all_aligned:
-            # 16-byte aligned rows allow 8-byte word cat/unpack instead of
-            # 1-byte uint8 elementwise copies (which stall on 8 DBO comm SMs).
-            packed = torch.cat([v.view(torch.int64) for v in row_views], dim=1).view(
-                torch.uint8
-            )
-        else:
-            packed = torch.empty(
-                (rows, packed_row_bytes), dtype=torch.uint8, device=device
-            )
-            for view_u8, off, rb in zip(row_views, offsets, row_bytes):
-                packed[:, off : off + rb].copy_(view_u8)
-
-        gathered = self._try_fi_pcie_ipc_all_gather_dim0(packed)
-        if gathered is None and allow_dma:
-            gathered = self._dma_all_gather(packed)
-        if gathered is None:
-            gathered = self._all_gatherv_non_dma(
-                packed, 0, sizes=None, try_pcie_ipc=False
-            )
-
-        out_rows = rows * self.world_size
-        gathered_i64 = gathered.view(torch.int64) if all_aligned else None
-        outputs: list[torch.Tensor] = []
-        for t, off, rb in zip(inputs, offsets, row_bytes):
-            if gathered_i64 is not None:
-                out_u8 = (
-                    gathered_i64[:, off // 8 : (off + rb) // 8]
-                    .contiguous()
-                    .view(torch.uint8)
-                )
-            else:
-                out_u8 = gathered[:, off : off + rb].contiguous()
-            outputs.append(out_u8.view(t.dtype).view((out_rows, *t.shape[1:])))
-        return outputs
-
     def all_gatherv(
         self,
         input_: torch.Tensor | list[torch.Tensor],
@@ -1612,146 +1294,35 @@ class CudaCommunicator(DeviceCommunicatorBase):
     ):
         if dim != 0:
             raise NotImplementedError("only dim 0 all-gatherv is supported")
-
-        # 'sizes' is not needed if all inputs in the same group have the same
-        # shape
         if sizes is not None and all(s == sizes[0] for s in sizes):
             sizes = None
-
-        if sizes is None:
-            if isinstance(input_, torch.Tensor):
-                if (
-                    gathered := self._try_fi_pcie_ipc_all_gather_dim0(input_)
-                ) is not None:
-                    return gathered
-                if (gathered := self._dma_all_gather(input_)) is not None:
-                    return gathered
-                return self._all_gatherv_non_dma(
-                    input_, dim, sizes=None, try_pcie_ipc=False
-                )
-
-            if (
-                not input_
-                or self._can_use_aiter_ag_rs(None)
-                or should_nccl_symm_mem_ag_rs()
-            ):
-                return self._all_gatherv_non_dma(input_, dim, sizes=None)
-
-            if len(input_) == 1:
-                return [self.all_gatherv(input_[0], dim=dim, sizes=None)]
-
-            has_ipc = self._has_fi_pcie_ipc_ag()
-            if has_ipc:
-                outs: list[torch.Tensor | None] = [
-                    self._try_fi_pcie_ipc_all_gather_dim0(t) for t in input_
-                ]
-                rem_indices = [i for i, o in enumerate(outs) if o is None]
-                if not rem_indices:
-                    return [o for o in outs if o is not None]
-                rem = [input_[i] for i in rem_indices]
-            else:
-                outs = [None] * len(input_)
-                rem_indices = list(range(len(input_)))
-                rem = input_
-
-            if len(rem) == 1:
-                t = rem[0]
-                out = self._dma_all_gather(t)
-                if out is None:
-                    out = self._all_gatherv_non_dma(
-                        t, dim, sizes=None, try_pcie_ipc=False
-                    )
-                outs[rem_indices[0]] = out
-                return [o for o in outs if o is not None]
-
-            dma_eligible = (
-                [self._can_dma_all_gather(t) for t in rem]
-                if self.pcie_dma_ring is not None
-                else [False] * len(rem)
+        if sizes is not None:
+            return self._all_gatherv_fallback(input_, dim, sizes)
+        context = TransportContext.current()
+        if isinstance(input_, torch.Tensor):
+            if (result := self.pcie.all_gather(input_, context)) is not None:
+                return result
+            return self._all_gatherv_fallback(input_, dim, sizes)
+        if self._can_use_aiter_ag_rs(None) or should_nccl_symm_mem_ag_rs():
+            outputs = [self.pcie.ipc_gather(t, context) for t in input_]
+            remaining = [t for t, out in zip(input_, outputs) if out is None]
+            fallback = iter(
+                self._all_gatherv_fallback(remaining, dim, sizes) if remaining else []
             )
-            num_dma = sum(dma_eligible)
-            if num_dma == 0:
-                if self._should_pack_non_dma(rem, allow_dma=True, has_ipc=has_ipc):
-                    packed_outs = self._packed_all_gather_dim0(rem, allow_dma=True)
-                    for idx, out in zip(rem_indices, packed_outs):
-                        outs[idx] = out
-                    return [o for o in outs if o is not None]
-                fallback_outs = self._all_gatherv_non_dma(
-                    rem, dim, sizes=None, try_pcie_ipc=False
-                )
-                for idx, out in zip(rem_indices, fallback_outs):
-                    outs[idx] = out
-                return [o for o in outs if o is not None]
+            return [out if out is not None else next(fallback) for out in outputs]
+        return UniformAllGather(
+            self.pcie,
+            context,
+            partial(self._all_gatherv_fallback, dim=0, sizes=None),
+        ).gather(input_)
 
-            from vllm.v1.worker.ubatching import dbo_enabled
-
-            pack_with_dma = num_dma >= 2 or (num_dma >= 1 and dbo_enabled())
-            if (
-                pack_with_dma
-                and self._can_pack_all_gather(rem)
-                and self._packed_all_gather_total_bytes(rem)
-                <= _ALL_GATHERV_PACK_DMA_MAX_BYTES
-            ):
-                packed_outs = self._packed_all_gather_dim0(rem, allow_dma=True)
-                for idx, out in zip(rem_indices, packed_outs):
-                    outs[idx] = out
-                return [o for o in outs if o is not None]
-
-            non_dma_indices: list[int] = []
-            non_dma_tensors: list[torch.Tensor] = []
-            for idx, t, is_dma in zip(rem_indices, rem, dma_eligible):
-                if is_dma and (dma_out := self._dma_all_gather(t)) is not None:
-                    outs[idx] = dma_out
-                else:
-                    non_dma_indices.append(idx)
-                    non_dma_tensors.append(t)
-
-            if len(non_dma_tensors) > 1 and self._should_pack_non_dma(
-                non_dma_tensors, allow_dma=False, has_ipc=has_ipc
-            ):
-                packed_outs = self._packed_all_gather_dim0(
-                    non_dma_tensors, allow_dma=False
-                )
-                for idx, out in zip(non_dma_indices, packed_outs):
-                    outs[idx] = out
-            elif non_dma_tensors:
-                fallback_outs = self._all_gatherv_non_dma(
-                    non_dma_tensors, dim, sizes=None, try_pcie_ipc=False
-                )
-                for idx, out in zip(non_dma_indices, fallback_outs):
-                    outs[idx] = out
-            return [o for o in outs if o is not None]
-
-        return self._all_gatherv_non_dma(input_, dim, sizes)
-
-    def _all_gatherv_non_dma(
+    def _all_gatherv_fallback(
         self,
         input_: torch.Tensor | list[torch.Tensor],
         dim: int,
         sizes: list[int] | None,
-        *,
-        try_pcie_ipc: bool = True,
     ):
         world_size = self.world_size
-        if try_pcie_ipc and sizes is None and dim == 0:
-            if isinstance(input_, torch.Tensor):
-                if (
-                    gathered := self._try_fi_pcie_ipc_all_gather_dim0(input_)
-                ) is not None:
-                    return gathered
-            elif input_:
-                ipc_outs = [self._try_fi_pcie_ipc_all_gather_dim0(t) for t in input_]
-                if any(o is not None for o in ipc_outs):
-                    rest = [t for t, o in zip(input_, ipc_outs) if o is None]
-                    rest_out = iter(
-                        self._all_gatherv_non_dma(
-                            rest, dim, sizes=None, try_pcie_ipc=False
-                        )
-                        if rest
-                        else ()
-                    )
-                    return [o if o is not None else next(rest_out) for o in ipc_outs]
-
         if self._can_use_aiter_ag_rs(sizes):
             aiter_comm = self.aiter_ar_comm
             assert aiter_comm is not None

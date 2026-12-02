@@ -197,28 +197,19 @@ class PcieDmaRing:
             out.record_stream(current)
         return out
 
-    def should_use_sharded(self, inp: torch.Tensor, full_numel: int, op: str) -> bool:
-        """Whether dim-0 `op` (all_gather or reduce_scatter) of `full_numel`
-        gathered values runs on the ring: from `sharded_min_bytes` on, where
-        startup calibration measured it faster than NCCL."""
-        if not (
+    def supports_sharded(
+        self, inp: torch.Tensor, full_numel: int, *, min_bytes: int
+    ) -> bool:
+        """Validate the BF16 word transport independently of routing policy."""
+        return (
             not self.disabled
             and inp.dtype == torch.bfloat16
             and inp.device == self.device
             and inp.is_contiguous()
-            and 0 < self.sharded_min_bytes <= full_numel * 2 <= self.max_numel * 2
+            and self.sharded_min_bytes > 0
+            and 0 < min_bytes <= full_numel * 2 <= self.max_numel * 2
             and full_numel % (self.world_size * 8) == 0
-        ):
-            return False
-        # Startup calibration times against NCCL on an idle GPU, where SM-copy
-        # NCCL beats the ring up to ~15 MiB. Under DBO, concurrent compute
-        # saturates SMs, so copy-engine DMA avoids SM contention from the floor.
-        from vllm.v1.worker.ubatching import dbo_enabled
-
-        if dbo_enabled():
-            return True
-        curve = self.curves.get(op)
-        return curve is None or curve.lookup(full_numel * 2) == "dma_ring"
+        )
 
     def dispatch_signature(self) -> str:
         """What decides the sizes the ring takes, for the caches of collectives

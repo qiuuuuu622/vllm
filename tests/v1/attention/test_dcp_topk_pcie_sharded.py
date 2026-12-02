@@ -1084,6 +1084,7 @@ def test_cuda_communicator_destroy_closes_sharded_workspaces(
 
     comm = object.__new__(CudaCommunicator)
     comm.unique_name = "dcp:destroy_test"
+    comm.world_size = 8
     for attr in (
         "pcie_dma_ring",
         "pynccl_comm",

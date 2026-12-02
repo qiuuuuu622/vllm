@@ -597,6 +597,13 @@ On SM120/SM121 PCIe systems, the FlashInfer B12X DMA ring moves large BF16 tenso
 
 The transport prepares its execution plan and bounded replay capacities at startup, including exact model token buckets. Active DBO forwards use owned replay buffers. Sequential forwards replay exact model buckets up to 40 MiB and use the prepared native transport for other sizes. Exact buckets preserve the native ring's reduction order while reducing launch overhead. Collectives share an ordered CUDA transport stream that preserves the caller's current-stream state. This path requires FlashInfer's prepared DMA replay API, including `plan`, `extra_elements`, and `use_eager_replay`. Numerical validation and workload-specific latency/throughput measurements accompany backend selection.
 
+`PcieCollectiveRouter` owns IPC/DMA selection using an explicit
+`TransportContext`: idle execution follows the startup calibration; DBO execution
+uses the configured copy-engine floor. Uniform multi-tensor gathers use
+`UniformAllGather` for aligned byte packing. Preallocated DCP gathers can use
+DMA from 256 KiB when the floor's calibration selects DMA, or during DBO.
+Transport preparation and stream lifetimes remain owned by the communicator.
+
 ## Sparse indexer prefill on Blackwell
 
 For DSA models on SM100-family GPUs, set

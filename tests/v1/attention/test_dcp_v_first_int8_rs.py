@@ -587,6 +587,7 @@ def test_cuda_communicator_destroy_closes_v_first_int8_rs_workspaces() -> None:
 
     comm = object.__new__(CudaCommunicator)
     comm.unique_name = "dcp:destroy_int8"
+    comm.world_size = 8
     for attr in (
         "pcie_dma_ring",
         "pynccl_comm",

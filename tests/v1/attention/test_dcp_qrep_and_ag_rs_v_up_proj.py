@@ -357,6 +357,9 @@ def test_ag_rs_v_up_proj_zero_copy_dim0_hits_pcie_ipc_2048_fast_path(
     cuda_comm.pcie_dma_ring = None
     cuda_comm.pynccl_comm = Mock(disabled=False)
     cuda_comm.fi_pcie_ipc_ar_comm = rs_comm
+    cuda_comm.pcie = cuda_communicator.PcieCollectiveRouter(
+        world_size, ipc_all_reduce=rs_comm
+    )
 
     call_records: list[tuple[int, int, int]] = []
 

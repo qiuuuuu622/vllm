@@ -1,0 +1,187 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Byte-preserving uniform all-gather packing and scatter-back."""
+
+from typing import Protocol, overload
+
+import torch
+
+from .pcie_transport import PcieCollectiveRouter, TransportContext
+
+_ALL_GATHERV_PACK_ALIGN_BYTES = 16
+_ALL_GATHERV_PACK_NCCL_MIN_BYTES = 512 << 10
+_ALL_GATHERV_PACK_DMA_MAX_BYTES = 32 << 20
+
+
+class GatherFallback(Protocol):
+    @overload
+    def __call__(self, inputs: list[torch.Tensor]) -> list[torch.Tensor]: ...
+    @overload
+    def __call__(self, inputs: torch.Tensor) -> torch.Tensor: ...
+
+
+class UniformAllGather:
+    """Pack compatible tensors when the saved launch outweighs byte copies."""
+
+    def __init__(
+        self,
+        router: PcieCollectiveRouter,
+        context: TransportContext,
+        fallback: GatherFallback,
+    ) -> None:
+        self.router = router
+        self.world_size = router.world_size
+        self.context = context
+        self.fallback = fallback
+
+    def gather(self, inputs: list[torch.Tensor]) -> list[torch.Tensor]:
+        outputs = [self.router.ipc_gather(t, self.context) for t in inputs]
+        indices = [i for i, out in enumerate(outputs) if out is None]
+        remaining = [inputs[i] for i in indices]
+        if not remaining:
+            return [out for out in outputs if out is not None]
+        eligible = [self.router.can_dma_gather(t, self.context) for t in remaining]
+        num_dma = sum(eligible)
+        pack = (
+            self._should_pack_non_dma(
+                remaining, allow_dma=True, has_ipc=self.router.has_ipc
+            )
+            if num_dma == 0
+            else (
+                (num_dma >= 2 or self.context is TransportContext.SM_CONTENDED_DBO)
+                and self._can_pack_all_gather(remaining)
+                and self._packed_all_gather_total_bytes(remaining)
+                <= _ALL_GATHERV_PACK_DMA_MAX_BYTES
+            )
+        )
+        if pack:
+            gathered = self._packed_all_gather_dim0(remaining, allow_dma=True)
+            for i, out in zip(indices, gathered):
+                outputs[i] = out
+        else:
+            fallback_indices = []
+            for i, tensor, use_dma in zip(indices, remaining, eligible):
+                if use_dma:
+                    outputs[i] = self.router.dma_gather(tensor, self.context)
+                if outputs[i] is None:
+                    fallback_indices.append(i)
+            tensors = [inputs[i] for i in fallback_indices]
+            if self._should_pack_non_dma(
+                tensors, allow_dma=False, has_ipc=self.router.has_ipc
+            ):
+                gathered = self._packed_all_gather_dim0(tensors, allow_dma=False)
+            elif len(tensors) == 1:
+                gathered = [self.fallback(tensors[0])]
+            else:
+                gathered = self.fallback(tensors) if tensors else []
+            for i, out in zip(fallback_indices, gathered):
+                outputs[i] = out
+        assert all(out is not None for out in outputs)
+        return [out for out in outputs if out is not None]
+
+    @staticmethod
+    def _can_pack_all_gather(inputs: list[torch.Tensor]) -> bool:
+        """Whether uniform-dim-0 tensors can be row-packed into one byte buffer."""
+        if len(inputs) <= 1:
+            return False
+        first = inputs[0]
+        if first.dim() < 1 or first.shape[0] <= 0:
+            return False
+        rows = first.shape[0]
+        device = first.device
+        return all(
+            t.device == device
+            and t.dim() >= 1
+            and t.shape[0] == rows
+            and t.numel() > 0
+            and not t.dtype.is_complex
+            for t in inputs
+        )
+
+    def _packed_all_gather_total_bytes(self, inputs: list[torch.Tensor]) -> int:
+        rows = inputs[0].shape[0]
+        align = _ALL_GATHERV_PACK_ALIGN_BYTES
+        row_bytes = sum(
+            (((t.numel() // rows) * t.element_size() + align - 1) & -align)
+            for t in inputs
+        )
+        return rows * self.world_size * row_bytes
+
+    def _should_pack_non_dma(
+        self,
+        inputs: list[torch.Tensor],
+        *,
+        allow_dma: bool,
+        has_ipc: bool,
+    ) -> bool:
+        if not self._can_pack_all_gather(inputs):
+            return False
+        if has_ipc:
+            return True
+        packed_bytes = self._packed_all_gather_total_bytes(inputs)
+        if packed_bytes >= _ALL_GATHERV_PACK_NCCL_MIN_BYTES:
+            return True
+        if allow_dma and self.router.dma_ring is not None:
+            min_bytes = self.router.dma_ring.sharded_min_bytes
+            if min_bytes > 0 and packed_bytes >= min_bytes:
+                return True
+        return False
+
+    def _packed_all_gather_dim0(
+        self, inputs: list[torch.Tensor], *, allow_dma: bool
+    ) -> list[torch.Tensor]:
+        """Pack uniform-row tensors with 16-byte row-slice alignment, run one
+        all-gather via (PCIe IPC -> DMA ring -> PyNccl), and unpack back into
+        contiguous tensors of the original shapes and dtypes."""
+        rows = inputs[0].shape[0]
+        device = inputs[0].device
+        align = _ALL_GATHERV_PACK_ALIGN_BYTES
+        row_views: list[torch.Tensor] = []
+        row_bytes: list[int] = []
+        offsets: list[int] = []
+        packed_row_bytes = 0
+        all_aligned = True
+        for t in inputs:
+            src = t if t.is_contiguous() else t.contiguous()
+            view_u8 = src.reshape(rows, -1).view(torch.uint8)
+            rb = view_u8.shape[1]
+            row_views.append(view_u8)
+            row_bytes.append(rb)
+            offsets.append(packed_row_bytes)
+            if rb % align != 0:
+                all_aligned = False
+            packed_row_bytes += (rb + align - 1) & -align
+
+        if all_aligned:
+            # 16-byte aligned rows allow 8-byte word cat/unpack instead of
+            # 1-byte uint8 elementwise copies (which stall on 8 DBO comm SMs).
+            packed = torch.cat([v.view(torch.int64) for v in row_views], dim=1).view(
+                torch.uint8
+            )
+        else:
+            packed = torch.empty(
+                (rows, packed_row_bytes), dtype=torch.uint8, device=device
+            )
+            for view_u8, off, rb in zip(row_views, offsets, row_bytes):
+                packed[:, off : off + rb].copy_(view_u8)
+
+        gathered = self.router.ipc_gather(packed, self.context)
+        if gathered is None and allow_dma:
+            gathered = self.router.dma_gather(packed, self.context)
+        if gathered is None:
+            gathered = self.fallback(packed)
+
+        out_rows = rows * self.world_size
+        gathered_i64 = gathered.view(torch.int64) if all_aligned else None
+        outputs: list[torch.Tensor] = []
+        for t, off, rb in zip(inputs, offsets, row_bytes):
+            if gathered_i64 is not None:
+                out_u8 = (
+                    gathered_i64[:, off // 8 : (off + rb) // 8]
+                    .contiguous()
+                    .view(torch.uint8)
+                )
+            else:
+                out_u8 = gathered[:, off : off + rb].contiguous()
+            outputs.append(out_u8.view(t.dtype).view((out_rows, *t.shape[1:])))
+        return outputs
