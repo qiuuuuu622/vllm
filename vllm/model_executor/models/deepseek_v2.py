@@ -46,6 +46,9 @@ from vllm.distributed import (
     tensor_model_parallel_reduce_scatter,
 )
 from vllm.logger import init_logger
+from vllm.model_executor.kernels.attention.dsa.indexer_quantization import (
+    fused_indexer_q_rope_quant,
+)
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.attention import (
     Attention,
@@ -83,7 +86,6 @@ from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.sparse_attn_indexer import (
     SparseAttnIndexer,
     fuse_indexer_wk_weights_proj,
-    fused_indexer_q_rope_quant,
     init_indexer_wk_weights_proj,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import (

@@ -335,7 +335,7 @@ def test_ag_rs_v_up_proj_zero_copy_dim0_hits_pcie_ipc_2048_fast_path(
     seen_rs_inputs: list[tuple[tuple[int, ...], int]] = []
     rs_output_ptrs: list[int] = []
     rs_comm = Mock()
-    rs_comm.should_use_reduce_scatter.side_effect = lambda t: (
+    rs_comm.should_use_reduce_scatter.side_effect = lambda t, **_kw: (
         tuple(t.shape) == (world_size * b, h_local * dim_v)
     )
 
@@ -357,6 +357,9 @@ def test_ag_rs_v_up_proj_zero_copy_dim0_hits_pcie_ipc_2048_fast_path(
     cuda_comm.pcie_dma_ring = None
     cuda_comm.pynccl_comm = Mock(disabled=False)
     cuda_comm.fi_pcie_ipc_ar_comm = rs_comm
+    cuda_comm.pcie = cuda_communicator.PcieCollectiveRouter(
+        world_size, ipc_all_reduce=rs_comm
+    )
 
     call_records: list[tuple[int, int, int]] = []
 
@@ -1275,6 +1278,10 @@ def test_deepseek_v32_attention_qrep_forward_and_v_up_proj_combine(
 
     attn = DeepseekV32Attention.__new__(DeepseekV32Attention)
     torch.nn.Module.__init__(attn)
+    attn.W_UK_T_mxfp8 = None
+    attn.W_UK_T_dcp_qrep_mxfp8 = None
+    attn.W_UV_mxfp8 = None
+    attn.W_UV_dcp_mxfp8 = None
     attn.layer_name = "layer0.self_attn.attn"
     attn.num_heads = num_local_heads
     attn.num_local_heads = num_local_heads
@@ -1646,6 +1653,10 @@ def test_deepseek_v32_bf16_mqa_q_zero_copy_layout(
 
     attn = DeepseekV32Attention.__new__(DeepseekV32Attention)
     torch.nn.Module.__init__(attn)
+    attn.W_UK_T_mxfp8 = None
+    attn.W_UK_T_dcp_qrep_mxfp8 = None
+    attn.W_UV_mxfp8 = None
+    attn.W_UV_dcp_mxfp8 = None
     attn.layer_name = "layer0.self_attn.attn"
     attn.num_heads = num_local_heads
     attn.num_local_heads = num_local_heads
@@ -2177,6 +2188,8 @@ def test_mla_attention_prepare_mqa_query_dcp_zero_copy_cat(
     layer.is_amx_bmm_enabled = False
     layer.W_UK_T = w_uk_t
     layer.W_UK_T_dcp_qrep = None
+    layer.W_UK_T_mxfp8 = None
+    layer.W_UK_T_dcp_qrep_mxfp8 = None
     layer.impl = SimpleNamespace(
         dcp_world_size=4,
         pcp_world_size=1,

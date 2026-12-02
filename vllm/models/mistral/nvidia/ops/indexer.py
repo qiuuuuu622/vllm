@@ -4,7 +4,7 @@
 
 Q: SSMax, optional RoPE and per-head UE8M0 FP8 quantization in one launch,
 with the quantization scale folded into the head weights (extends
-`fused_indexer_q_rope_quant` from `sparse_attn_indexer`).
+`fused_indexer_q_rope_quant` from `kernels.attention.dsa.indexer_quantization`).
 K: fp32 LayerNorm and optional RoPE in one launch, optionally quantized and
 written straight to the paged FP8 indexer cache.
 The Q launch can also clear the top-k buffer rows that the indexer fills.

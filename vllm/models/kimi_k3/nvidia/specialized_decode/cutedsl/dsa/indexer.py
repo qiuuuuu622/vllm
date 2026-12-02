@@ -2647,7 +2647,7 @@ def reserve(indexer, device, max_rows, local_topk=0, blocks=None):
     the KV cache; FusedIndexer (prepare_cache, after the KV cache is allocated)
     then takes the same buffers and allocates nothing."""
     if local_topk:
-        from vllm.model_executor.layers.sparse_attn_indexer import (
+        from vllm.model_executor.kernels.attention.dsa.indexer_layout import (
             dcp_decode_logits_width,
         )
 
@@ -2821,7 +2821,7 @@ class FusedIndexer:
             storage_offset=words.storage_offset() + PAGE * row // 4,
         )
         if local_topk:  # a rank's keys of a context (interleave 1)
-            from vllm.model_executor.layers.sparse_attn_indexer import (
+            from vllm.model_executor.kernels.attention.dsa.indexer_layout import (
                 dcp_decode_logits_width,
             )
 

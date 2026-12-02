@@ -183,7 +183,7 @@ class PackScatterDCPTopkKernel(
         from vllm.model_executor.kernels.attention.dsa.dcp_topk_pcie_sharded import (
             dcp_topk_pcie_sharded_enabled,
         )
-        from vllm.model_executor.layers.sparse_attn_indexer import (
+        from vllm.model_executor.kernels.attention.dsa.dcp_topk_plan import (
             dcp_topk_compact_wire_spec,
         )
 

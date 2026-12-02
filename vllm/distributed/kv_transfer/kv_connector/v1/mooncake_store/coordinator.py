@@ -6,6 +6,10 @@ from collections.abc import Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
+import vllm.envs as envs
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.prefix_state import (
+    PrefixStoreState,
+)
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_coordinator import replay_boundaries
@@ -81,6 +85,7 @@ class MooncakeStoreCoordinator:
         retention_interval: int | None = None,
         enable_partial_hash_hits: bool = False,
         num_hash_lookahead_tokens: int = 0,
+        reuse_verified_prefix: bool = True,
     ) -> None:
         # Match core's alignment requirements for prefix-cacheable groups.
         assert all(
@@ -111,6 +116,9 @@ class MooncakeStoreCoordinator:
         # Mirror vLLM core's KVCacheCoordinator.retention_interval.
         self.retention_interval = retention_interval
         self._verify_and_split_kv_cache_groups()
+        self._reuse_verified_prefix = reuse_verified_prefix and self.all_full_attention
+        self._pending_lookups: dict[str, PrefixStoreState] = {}
+        self._prefix_states: dict[str, PrefixStoreState] = {}
 
     @classmethod
     def from_kv_cache_config(
@@ -140,11 +148,47 @@ class MooncakeStoreCoordinator:
             scheduler_block_size,
             hash_block_size,
             num_hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
+            reuse_verified_prefix=not envs.VLLM_MOONCAKE_STORE_SELECTIVE_LEASE,
             retention_interval=kv_cache_config.prefix_cache_retention_interval,
             enable_partial_hash_hits=(
                 alignment is not None and alignment < scheduler_block_size
             ),
         )
+
+    def record_prefix_lookup(
+        self, req_id: str, hit_tokens: int, start_tokens: int
+    ) -> None:
+        state = PrefixStoreState()
+        state.record_lookup(hit_tokens, start_tokens)
+        self._pending_lookups[req_id] = state
+
+    def lookup_hit_tokens(self, req_id: str) -> int:
+        state = self._pending_lookups.get(req_id)
+        return state.lookup_hit_tokens if state is not None else 0
+
+    def begin_prefix_save(self, req_id: str, *, skip_save: bool) -> PrefixStoreState:
+        state = self._pending_lookups.pop(req_id, None) or PrefixStoreState()
+        state.begin_save(
+            self.lcm_block_size,
+            reuse_lookup=self._reuse_verified_prefix and not skip_save,
+        )
+        self._prefix_states[req_id] = state
+        return state
+
+    def discard_prefix(self, req_id: str) -> None:
+        self._pending_lookups.pop(req_id, None)
+        self._prefix_states.pop(req_id, None)
+
+    def invalidate_prefix(self, req_id: str) -> None:
+        self._pending_lookups.pop(req_id, None)
+        if (state := self._prefix_states.get(req_id)) is not None:
+            state.invalidate()
+
+    def reset_prefixes(self) -> None:
+        self._pending_lookups.clear()
+        for state in self._prefix_states.values():
+            state.invalidate()
+        self._prefix_states.clear()
 
     def align_lookup_length(self, length: int) -> int:
         alignment = (

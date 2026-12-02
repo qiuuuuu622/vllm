@@ -23,7 +23,12 @@ import vllm.model_executor.kernels.attention.dsa.dcp_topk_pcie_barrier as barrie
 import vllm.model_executor.kernels.attention.dsa.dcp_topk_pcie_calibration as cal_mod
 import vllm.model_executor.kernels.attention.dsa.dcp_topk_pcie_kernels as kernels_mod
 import vllm.model_executor.kernels.attention.dsa.dcp_topk_pcie_sharded as sharded_mod
+import vllm.model_executor.kernels.attention.dsa.dcp_topk_plan as dcp_topk_plan
 import vllm.model_executor.layers.sparse_attn_indexer as sai
+import vllm.model_executor.layers.sparse_indexer.dcp_aggregate as dcp_aggregate
+import vllm.model_executor.layers.sparse_indexer.dcp_exchange as dcp_exchange
+import vllm.model_executor.layers.sparse_indexer.dcp_workspace as dcp_workspace
+import vllm.model_executor.layers.sparse_indexer.prefill_gather as prefill_gather
 from vllm.distributed.device_communicators.pcie_ipc_envelope import StrategyCurve
 from vllm.model_executor.kernels.attention.dsa import (
     dcp_topk_pcie_owner_scatter as owner_scatter_mod,
@@ -299,13 +304,15 @@ def test_owner_sharded_merge_bit_exact_against_replicated_reference(
     monkeypatch.setenv("VLLM_DCP_TOPK_COMPACT_WIRE", compact_env)
     cp_interleave = 64
     topk = 8
-    spec = sai.dcp_topk_compact_wire_spec(
+    spec = dcp_topk_plan.dcp_topk_compact_wire_spec(
         num_positions, world_size, cp_interleave, logits_dtype
     )
     compact = spec is not None
     # Verify 1M @ W=8 stays 100% native 4B compact (zero context cap!).
     if num_positions == 1048576 and world_size == 8 and compact_env == "1":
-        assert spec == sai.DCPTopkCompactWireSpec(wire_score_bits=15, local_id_bits=17)
+        assert spec == dcp_topk_plan.DCPTopkCompactWireSpec(
+            wire_score_bits=15, local_id_bits=17
+        )
 
     score_bits = 16 if logits_dtype == torch.bfloat16 else 32
     id_bits = (num_positions - 1).bit_length()
@@ -743,9 +750,12 @@ def test_merge_dcp_topk_global_routes_sharded_ipc_and_respects_kill_switch(
     monkeypatch.delenv("VLLM_DCP_TOPK_COMPACT_WIRE", raising=False)
     monkeypatch.delenv("VLLM_DCP_TOPK_PCIE_SHARDED", raising=False)
     monkeypatch.setattr(
-        sai, "_assert_cutedsl_dcp_merge_supported", lambda *a, **kw: None
+        dcp_aggregate, "_assert_cutedsl_dcp_merge_supported", lambda *a, **kw: None
     )
-    monkeypatch.setattr(sai, "dbo_comm_handoff", lambda fn, *a, **kw: fn(*a, **kw))
+    for _indexer_module in (dcp_aggregate, dcp_exchange):
+        monkeypatch.setattr(
+            _indexer_module, "dbo_comm_handoff", lambda fn, *a, **kw: fn(*a, **kw)
+        )
     monkeypatch.setattr(sai.current_platform, "is_rocm", lambda: False)
     # Simulate CUDA Graph capture (ensures sharded decode path runs in graphs!).
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
@@ -790,7 +800,14 @@ def test_merge_dcp_topk_global_routes_sharded_ipc_and_respects_kill_switch(
         return x.repeat(8, *([1] * (x.dim() - 1)))
 
     grp = SimpleNamespace(unique_name="dcp:route_test", all_gather=_fake_ag)
-    monkeypatch.setattr(sai, "get_dcp_group", lambda: grp)
+    for _indexer_module in (
+        sai,
+        dcp_aggregate,
+        dcp_exchange,
+        dcp_workspace,
+        prefill_gather,
+    ):
+        monkeypatch.setattr(_indexer_module, "get_dcp_group", lambda: grp)
     monkeypatch.setitem(
         sharded_mod._WORKSPACE_CACHE, ("dcp:route_test", 0, 2048, True), ws
     )
@@ -798,13 +815,10 @@ def test_merge_dcp_topk_global_routes_sharded_ipc_and_respects_kill_switch(
     # 1) rows=48 (winning bucket, inside CUDA Graph capture) -> sharded IPC!
     logits48 = torch.zeros((48, 16), dtype=torch.float32)
     idx48 = torch.full((48, 2048), -1, dtype=torch.int32)
-    sai._merge_dcp_topk_global(
+    dcp_aggregate.DcpTopkAggregator(0, 8, 64).merge(
         logits48,
         idx48,
         2048,
-        dcp_rank=0,
-        dcp_world_size=8,
-        cp_interleave=64,
         logits_dtype=torch.float32,
         num_positions=1048576,
         ordered=True,
@@ -823,13 +837,10 @@ def test_merge_dcp_topk_global_routes_sharded_ipc_and_respects_kill_switch(
 
     # 1b) owner_filtered=True forwards cleanly to sharded merge!
     seen["sharded_merge"].clear()
-    sai._merge_dcp_topk_global(
+    dcp_aggregate.DcpTopkAggregator(0, 8, 64).merge(
         logits48,
         idx48,
         2048,
-        dcp_rank=0,
-        dcp_world_size=8,
-        cp_interleave=64,
         logits_dtype=torch.float32,
         num_positions=1048576,
         owner_filtered=True,
@@ -846,15 +857,8 @@ def test_merge_dcp_topk_global_routes_sharded_ipc_and_respects_kill_switch(
     seen["sharded_merge"].clear()
     logits1 = torch.zeros((1, 16), dtype=torch.float32)
     idx1 = torch.full((1, 2048), -1, dtype=torch.int32)
-    sai._merge_dcp_topk_global(
-        logits1,
-        idx1,
-        2048,
-        dcp_rank=0,
-        dcp_world_size=8,
-        cp_interleave=64,
-        logits_dtype=torch.float32,
-        num_positions=1048576,
+    dcp_aggregate.DcpTopkAggregator(0, 8, 64).merge(
+        logits1, idx1, 2048, logits_dtype=torch.float32, num_positions=1048576
     )
     assert seen["sharded_merge"] == []
     assert seen["replicated_ag"] == [(1, 4096)]
@@ -862,15 +866,8 @@ def test_merge_dcp_topk_global_routes_sharded_ipc_and_respects_kill_switch(
     # 3) VLLM_DCP_TOPK_PCIE_SHARDED=0 forces replicated AG even at rows=48!
     seen["replicated_ag"].clear()
     monkeypatch.setenv("VLLM_DCP_TOPK_PCIE_SHARDED", "0")
-    sai._merge_dcp_topk_global(
-        logits48,
-        idx48,
-        2048,
-        dcp_rank=0,
-        dcp_world_size=8,
-        cp_interleave=64,
-        logits_dtype=torch.float32,
-        num_positions=1048576,
+    dcp_aggregate.DcpTopkAggregator(0, 8, 64).merge(
+        logits48, idx48, 2048, logits_dtype=torch.float32, num_positions=1048576
     )
     assert seen["sharded_merge"] == []
     assert seen["replicated_ag"] == [(48, 4096)]
@@ -1084,6 +1081,7 @@ def test_cuda_communicator_destroy_closes_sharded_workspaces(
 
     comm = object.__new__(CudaCommunicator)
     comm.unique_name = "dcp:destroy_test"
+    comm.world_size = 8
     for attr in (
         "pcie_dma_ring",
         "pynccl_comm",

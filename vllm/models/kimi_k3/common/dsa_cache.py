@@ -9,7 +9,9 @@ from typing import Self
 import torch
 
 from vllm.config import VllmConfig
-from vllm.model_executor.layers.sparse_attn_indexer import MXFP4_BLOCK_SIZE
+from vllm.model_executor.kernels.attention.dsa.indexer_quantization import (
+    MXFP4_BLOCK_SIZE,
+)
 from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv

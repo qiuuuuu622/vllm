@@ -9,7 +9,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-import vllm.model_executor.layers.sparse_attn_indexer as sai
+import vllm.model_executor.kernels.attention.dsa.dcp_topk_wire as wire
+import vllm.model_executor.layers.sparse_indexer.prefill_gather as prefill_gather
+import vllm.model_executor.layers.sparse_indexer.scorer as scorer
 import vllm.v1.attention.backends.mla.indexer as mla_indexer
 from vllm.model_executor.kernels.attention.dsa.dcp_indexer_kv_gather import (
     DCP_INDEXER_GATHER_ROW_GROUP,
@@ -19,18 +21,17 @@ from vllm.model_executor.kernels.attention.dsa.dcp_indexer_kv_gather import (
     get_indexer_dcp_gather_workspace,
     indexer_kv_row_layout,
     pack_local_indexer_kv,
-    should_use_sm120_fused_dcp_kv_gather,
 )
 from vllm.model_executor.kernels.attention.dsa.dcp_topk_wire import (
     DCP_TOPK_U16_SENTINEL,
     DCP_TOPK_U20_SENTINEL,
     all_gather_topk_indices,
-    dcp_all_gather_into,
     dcp_topk_u20_packed_cols,
     dcp_topk_wire_format,
     pack_topk_u20,
     unpack_topk_u20,
 )
+from vllm.model_executor.layers.sparse_indexer.scorer import IndexerScorer
 from vllm.v1.attention.backends.mla.indexer import build_prefill_chunk_metadata
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 
@@ -445,17 +446,14 @@ def test_sm120_fused_vs_dense_dispatch_thresholds(
         "has_flashinfer_sm120_dsa_indexer",
         lambda: True,
     )
-    assert (
-        should_use_sm120_fused_dcp_kv_gather(
-            num_rows,
-            max_seq_len,
-            "auto",
-            num_heads=32,
-            head_dim=128,
-            topk=2048,
-        )
-        is expected_sm120
-    )
+    assert IndexerScorer.for_gathered_prefill(
+        num_rows,
+        max_seq_len,
+        "auto",
+        num_heads=32,
+        head_dim=128,
+        topk=2048,
+    ) is (IndexerScorer.SM120 if expected_sm120 else IndexerScorer.DEEP_GEMM)
 
 
 @pytest.mark.parametrize("use_sm120", [False, True])
@@ -498,14 +496,20 @@ def test_dbo_wait_comm_stream_called_only_before_sm120_fused(
 
     events: list[str] = []
     monkeypatch.setattr(
-        sai, "should_use_sm120_fused_dcp_kv_gather", lambda *a, **kw: use_sm120
+        IndexerScorer,
+        "for_gathered_prefill",
+        lambda *a, **kw: IndexerScorer.SM120 if use_sm120 else IndexerScorer.DEEP_GEMM,
     )
-    monkeypatch.setattr(sai, "dbo_wait_comm_stream", lambda: events.append("wait_comm"))
-    monkeypatch.setattr(sai, "dbo_comm_handoff", lambda fn, *a, **kw: fn(*a, **kw))
-    monkeypatch.setattr(sai, "pack_local_indexer_kv", lambda *a, **kw: None)
-    monkeypatch.setattr(sai, "deinterleave_indexer_kv", lambda *a, **kw: None)
-    monkeypatch.setattr(sai, "mqa_logits_use_mx_scales", lambda: False)
-    monkeypatch.setattr(sai, "mqa_logits_mx_inputs", lambda _q, qs, w, _dt: (qs, w))
+    monkeypatch.setattr(
+        scorer, "dbo_wait_comm_stream", lambda: events.append("wait_comm")
+    )
+    monkeypatch.setattr(wire, "dbo_comm_handoff", lambda fn, *a, **kw: fn(*a, **kw))
+    monkeypatch.setattr(prefill_gather, "pack_local_indexer_kv", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        prefill_gather, "deinterleave_indexer_kv", lambda *a, **kw: None
+    )
+    monkeypatch.setattr(prefill_gather, "mqa_logits_use_mx_scales", lambda: False)
+    monkeypatch.setattr(scorer, "mqa_logits_mx_inputs", lambda _q, qs, w, _dt: (qs, w))
 
     def _fake_sm120(*a, **kw) -> None:
         events.append("sm120_prefill")
@@ -515,9 +519,9 @@ def test_dbo_wait_comm_stream_called_only_before_sm120_fused(
         events.append("dense_logits")
         return torch.zeros((q_in[0].shape[0], 32), dtype=torch.float32)
 
-    monkeypatch.setattr(sai, "sm120_dsa_indexer_prefill", _fake_sm120)
-    monkeypatch.setattr(sai, "fp8_fp4_mqa_logits", _fake_dense)
-    monkeypatch.setattr(sai, "as_fp32_logits", lambda logits, _re: logits)
+    monkeypatch.setattr(scorer, "sm120_dsa_indexer_prefill", _fake_sm120)
+    monkeypatch.setattr(scorer, "fp8_fp4_mqa_logits", _fake_dense)
+    monkeypatch.setattr(scorer, "as_fp32_logits", lambda logits, _re: logits)
 
     class _FakeTopk:
         def prefill_takes_bf16_logits(self, *_a, **_kw) -> bool:
@@ -527,7 +531,7 @@ def test_dbo_wait_comm_stream_called_only_before_sm120_fused(
             events.append("dense_topk")
             out.fill_(0)
 
-    monkeypatch.setattr(sai, "get_indexer_topk", lambda _b: _FakeTopk())
+    monkeypatch.setattr(scorer, "get_indexer_topk", lambda _b: _FakeTopk())
 
     def _fake_ag_into(out_t: torch.Tensor, in_t: torch.Tensor) -> torch.Tensor:
         events.append("ag_into")
@@ -539,11 +543,11 @@ def test_dbo_wait_comm_stream_called_only_before_sm120_fused(
         world_size=8,
         all_gather_into=_fake_ag_into,
     )
-    monkeypatch.setattr(sai, "get_dcp_group", lambda: fake_group)
+    monkeypatch.setattr(prefill_gather, "get_dcp_group", lambda: fake_group)
 
     try:
         topk_out = torch.full((rows, topk), -1, dtype=torch.int32)
-        sai._run_dcp_kv_gathered_prefill_chunk(
+        prefill_gather._run_dcp_kv_gathered_prefill_chunk(
             chunk=chunk,
             kv_cache=torch.zeros((1, 64, 132), dtype=torch.uint8),
             k_quant_full=torch.zeros((seq_len, 128), dtype=torch.uint8),
@@ -629,63 +633,3 @@ def test_all_gather_topk_indices_uses_all_gather_into_and_u20():
     all_gather_topk_indices(per_rank[0], out, 81_920, grp, use_handoff=False)
     assert seen_shapes == [(shard_rows, dcp_topk_u20_packed_cols(topk))]
     assert torch.equal(out, full_ref)
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize(
-    ("curve_winner", "ipc_accepts", "full_bytes", "dbo_active", "expect_ring"),
-    [
-        ("dma_ring", False, 5 << 20, False, True),
-        ("dma_ring", False, 256 << 10, False, True),
-        ("dma_ring", False, 128 << 10, False, False),
-        ("dma_ring", False, 8 << 20, False, False),
-        ("dma_ring", True, 5 << 20, False, False),
-        ("nccl", False, 5 << 20, False, False),
-        ("nccl", False, 5 << 20, True, True),
-    ],
-)
-def test_dcp_all_gather_into_subfloor_dma_ring_routing(
-    monkeypatch: pytest.MonkeyPatch,
-    curve_winner: str,
-    ipc_accepts: bool,
-    full_bytes: int,
-    dbo_active: bool,
-    expect_ring: bool,
-):
-    """Sub-floor `PcieDmaRing` routing activates for 256 KiB..floor gathers when
-    PCIe IPC declines and either the calibrated ring beats NCCL or DBO is active."""
-    monkeypatch.setattr("vllm.v1.worker.ubatching.dbo_enabled", lambda *_a: dbo_active)
-    world = 8
-    cols = 1024
-    rows_per_rank = full_bytes // (world * cols * 4)
-    inp = torch.zeros((rows_per_rank, cols), dtype=torch.int32, device="cuda")
-    out = torch.empty((world * rows_per_rank, cols), dtype=torch.int32, device="cuda")
-    assert out.nbytes == full_bytes
-
-    calls: list[str] = []
-
-    class _FakeCurve:
-        def lookup(self, _nbytes: int) -> str:
-            return curve_winner
-
-    fake_ring = SimpleNamespace(
-        disabled=False,
-        sharded_min_bytes=8 << 20,
-        world_size=world,
-        max_numel=128 << 20,
-        curves={"all_gather": _FakeCurve()},
-        all_gather=lambda _w, out=None: calls.append("ring"),
-    )
-    fake_ipc = SimpleNamespace(should_use=lambda _i, _o=None: ipc_accepts)
-    fake_comm = SimpleNamespace(
-        pcie_dma_ring=fake_ring,
-        fi_pcie_ipc_ar_comm=None,
-        fi_pcie_ipc_ag_comm=fake_ipc,
-    )
-    fake_group = SimpleNamespace(
-        world_size=world,
-        device_communicator=fake_comm,
-        all_gather_into=lambda _o, _i: calls.append("group"),
-    )
-    dcp_all_gather_into(fake_group, out, inp, use_handoff=False)
-    assert calls == (["ring"] if expect_ring else ["group"])

@@ -89,6 +89,18 @@ _MY_KERNEL.register_warmup()
 
 Registration records metadata only. It does not compile or launch the kernel. Repeated registrations from equivalent layers are allowed and deduplicated later.
 
+### SM120 FP8 PTPC linear kernels
+
+`CutlassFP8ScaledMMLinearKernel` registers the loaded weight shape, output dtype,
+CUDA device, and bias mode with `fp8_ptpc_kernel`. Its `VllmJitKernel` wrapper
+expands every eligible row tile during the shared startup warmup.
+
+`linear/cute_dsl/fp8_ptpc_gemm.py` owns host eligibility and warmup keys;
+`_fp8_ptpc_config.py` and `_fp8_ptpc_layout.py` own occupancy and tile geometry.
+`_fp8_ptpc_runtime.py` compiles and launches the pure CuTe kernel, with operand
+staging, the MMA loop, and output conversion in separate modules. Batch-invariant
+mode selects the existing batch-invariant linear backend at the host boundary.
+
 ### Review Checklist
 
 - Warm actual compile keys rather than representative non-key inputs.

@@ -707,7 +707,7 @@ class PackDCPTopkCandidatesCompactKernel(
             torch,
             vllm_config.attention_config.resolve_indexer_logits_dtype("float32"),
         )
-        from vllm.model_executor.layers.sparse_attn_indexer import (
+        from vllm.model_executor.kernels.attention.dsa.dcp_topk_plan import (
             dcp_topk_compact_max_positions,
             dcp_topk_compact_wire_spec,
         )
@@ -1506,7 +1506,7 @@ class StableTopKFromGatheredCandidatesKernel(
             torch,
             vllm_config.attention_config.resolve_indexer_logits_dtype("float32"),
         )
-        from vllm.model_executor.layers.sparse_attn_indexer import (
+        from vllm.model_executor.kernels.attention.dsa.dcp_topk_plan import (
             dcp_topk_compact_wire_spec,
         )
 
@@ -1657,7 +1657,7 @@ class StableTopKFromPairCandidatesKernel(
         )
         id_bits = dcp_topk_id_bits(num_positions)
         bits = dcp_world_size.bit_length() - 1
-        from vllm.model_executor.layers.sparse_attn_indexer import (
+        from vllm.model_executor.kernels.attention.dsa.dcp_topk_plan import (
             dcp_topk_compact_max_positions,
             dcp_topk_compact_wire_spec,
         )

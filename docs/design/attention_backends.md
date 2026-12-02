@@ -251,3 +251,22 @@ default on NVIDIA is `FLASHINFER_MLA_SPARSE_DSV4` on SM12x and
 `FLASHMLA_SPARSE_DSV4` on other supported CUDA architectures.
 
 --8<-- "gen:table-mla-v4-decode"
+
+## Sparse indexer execution
+
+`model_executor/layers/sparse_attn_indexer.py` owns the model-facing indexer
+layer and custom-op registration. Its `sparse_indexer/` package separates batch
+execution (`runtime.py`), prefill/decode scoring, workspace profiling, and DCP
+candidate aggregation.
+
+- `IndexerScorer` declares backend workload preferences and cooperative-launch
+  synchronization. Gathered DCP prefill selects one scorer for each chunk.
+- `DcpTopkAggregator` binds rank topology to exact candidate exchange. Metadata
+  selects gathered-KV prefill where eligible; local-KV chunks and decode use
+  candidate aggregation with the same wire-format bounds.
+- `IndexerOverlapPlan` records batch eligibility during metadata construction.
+  The attention launch validates current DBO, compilation, capture, and query
+  layout constraints before starting side-stream decode scoring.
+
+Shared quantization, cache/logits layouts, and candidate wire specifications
+live in `model_executor/kernels/attention/dsa/` for reuse by model specializations.

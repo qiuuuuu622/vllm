@@ -19,6 +19,7 @@ from vllm.distributed.device_communicators.pcie_ipc_envelope import (
     select_probe_buckets,
     time_cuda_op_cudagraph,
 )
+from vllm.distributed.device_communicators.pcie_transport import PcieCollectiveRouter
 from vllm.distributed.parallel_state import GroupCoordinator
 
 
@@ -569,6 +570,12 @@ def test_cuda_all_gather_takes_the_hidden_width_workspace():
     gathered = torch.arange(4 * 6 * 8, dtype=torch.float32).view(24, 8)
     communicator.fi_pcie_ipc_ar_comm.all_gather.return_value = gathered
 
+    communicator.pcie = PcieCollectiveRouter(
+        communicator.world_size,
+        communicator.pcie_dma_ring,
+        communicator.fi_pcie_ipc_ar_comm,
+        communicator.fi_pcie_ipc_ag_comm,
+    )
     out = communicator.all_gather(torch.zeros(6, 8), dim=0)
 
     torch.testing.assert_close(out, gathered, rtol=0, atol=0)
@@ -595,6 +602,12 @@ def test_cuda_all_gather_lays_out_pcie_ipc_gather_like_nccl():
     communicator.fi_pcie_ipc_ag_comm.should_use.return_value = True
     communicator.fi_pcie_ipc_ag_comm.all_gather.return_value = torch.cat(shards)
 
+    communicator.pcie = PcieCollectiveRouter(
+        communicator.world_size,
+        communicator.pcie_dma_ring,
+        communicator.fi_pcie_ipc_ar_comm,
+        communicator.fi_pcie_ipc_ag_comm,
+    )
     out = communicator.all_gather(shards[0], dim=-1)
 
     torch.testing.assert_close(out, torch.cat(shards, dim=-1), rtol=0, atol=0)
@@ -879,8 +892,8 @@ def test_envelope_times_against_the_ring_where_it_runs(monkeypatch, tmp_path):
     pynccl.all_gather.side_effect = lambda out, inp: latency_us.__setitem__(
         "last", 80.0
     )
-    ring = Mock(disabled=False)
-    ring.should_use_sharded.side_effect = lambda inp, full, op: inp.shape[0] >= 16
+    ring = Mock(disabled=False, sharded_min_bytes=1, curves={})
+    ring.supports_sharded.side_effect = lambda inp, full, **kw: inp.shape[0] >= 16
     ring.all_gather.side_effect = lambda inp, out=None: latency_us.__setitem__(
         "last", 15.0
     )
@@ -957,9 +970,9 @@ def test_rs_int8_envelope_calibrates_against_dma_ring_i8(monkeypatch, tmp_path):
         "last", 100.0
     )
 
-    ring = Mock(disabled=False, sharded_min_bytes=1 << 20)
-    ring.should_use_sharded.side_effect = lambda inp, full, op: (
-        op == "reduce_scatter" and full * 2 >= (1 << 20)
+    ring = Mock(disabled=False, sharded_min_bytes=1 << 20, curves={})
+    ring.supports_sharded.side_effect = lambda inp, full, **kw: (
+        inp.numel() == full and full * 2 >= (1 << 20)
     )
     ring.reduce_scatter.side_effect = lambda inp, out=None: latency_us.__setitem__(
         "last", 40.0

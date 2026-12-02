@@ -15,7 +15,7 @@ from vllm.model_executor.kernels.attention.dsa.fused_mqa_topk import (
     fused_mqa_topk_prefill,
     get_fused_mqa_topk_workspaces,
 )
-from vllm.model_executor.layers.sparse_attn_indexer import as_fp32_logits
+from vllm.model_executor.kernels.attention.dsa.indexer_layout import as_fp32_logits
 from vllm.utils.deep_gemm import (
     fp8_fp4_mqa_logits,
     mqa_logits_mx_inputs,

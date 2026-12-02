@@ -51,11 +51,13 @@ from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
+    AttentionMetadata,
     AttentionMetadataBuilder,
     CommonAttentionMetadata,
     MultipleOf,
 )
 from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_mapping
+from vllm.v1.attention.backends.mla.indexer_overlap import IndexerOverlapPlan
 from vllm.v1.attention.backends.mla.sparse_utils import request_row_bounds
 from vllm.v1.attention.backends.utils import (
     get_dcp_local_seq_lens,
@@ -813,7 +815,7 @@ class DeepSeekV32IndexerDecodeMetadata:
 
 
 @dataclass
-class DeepseekV32IndexerMetadata:
+class DeepseekV32IndexerMetadata(AttentionMetadata):
     # FIXME (zyongye)
     # hacky way to access the data now, need to be in chunked meta
     seq_lens: torch.Tensor
@@ -831,6 +833,8 @@ class DeepseekV32IndexerMetadata:
     prefill: DeepseekV32IndexerPrefillMetadata | None = None
     positions: torch.Tensor | None = None
     block_table: torch.Tensor | None = None
+
+    overlap_plan: IndexerOverlapPlan = IndexerOverlapPlan.DISABLED
 
 
 @triton.jit(do_not_specialize=["num_reqs", "num_actual_tokens", "num_tokens"])
@@ -2197,6 +2201,24 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             prefill=prefill_metadata,
             decode=decode_metadata,
             block_table=common_attn_metadata.block_table_tensor,
+            overlap_plan=IndexerOverlapPlan.for_batch(
+                cuda=current_platform.is_cuda(),
+                use_pcp=self.use_pcp,
+                shardq_active=(
+                    prefill_metadata is not None
+                    and prefill_metadata.shardq_gather_indices is not None
+                ),
+                tensor_parallel_scoring=(
+                    envs.VLLM_SPARSE_INDEXER_TP_SPLIT
+                    and self.dcp_world_size == 1
+                    and self.vllm_config.parallel_config.tensor_parallel_size > 1
+                ),
+                num_decodes=num_decodes,
+                num_decode_tokens=num_decode_tokens,
+                has_prefill_chunks=(
+                    prefill_metadata is not None and bool(prefill_metadata.chunks)
+                ),
+            ),
         )
 
         return attn_metadata

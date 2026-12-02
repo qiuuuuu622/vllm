@@ -16,6 +16,7 @@ from vllm.distributed.device_communicators import cuda_communicator
 from vllm.distributed.device_communicators import (
     flashinfer_pcie_ipc_all_reduce as pcie_ipc,
 )
+from vllm.distributed.device_communicators.pcie_transport import PcieCollectiveRouter
 
 _NS = SimpleNamespace
 _DEV0 = torch.device("cuda:0")
@@ -49,6 +50,12 @@ def _new_cuda_comm(world_size: int = 4, **overrides: Any):
         "_owns_fi_pcie_ipc_comms": False,
         **overrides,
     }
+    attrs["pcie"] = PcieCollectiveRouter(
+        world_size,
+        attrs["pcie_dma_ring"],
+        attrs["fi_pcie_ipc_ar_comm"],
+        attrs["fi_pcie_ipc_ag_comm"],
+    )
     return _new(cuda_communicator.CudaCommunicator, **attrs)
 
 

@@ -14,7 +14,13 @@ import torch
 import torch.distributed as dist
 
 import vllm.distributed.device_communicators.pcie_dma_pairwise as pairwise_mod
+import vllm.model_executor.kernels.attention.dsa.dcp_topk_plan as dcp_topk_plan
+import vllm.model_executor.kernels.attention.dsa.indexer_layout as indexer_layout
 import vllm.model_executor.layers.sparse_attn_indexer as sai
+import vllm.model_executor.layers.sparse_indexer.dcp_aggregate as dcp_aggregate
+import vllm.model_executor.layers.sparse_indexer.dcp_exchange as dcp_exchange
+import vllm.model_executor.layers.sparse_indexer.dcp_workspace as dcp_workspace
+import vllm.model_executor.layers.sparse_indexer.prefill_gather as prefill_gather
 from vllm.model_executor.kernels.attention.dsa.dcp_topk_wire import (
     dcp_topk_wire_format,
     pack_topk_u20,
@@ -371,22 +377,22 @@ def test_invert_global_id_is_exact_bijection(world_size: int, cp_interleave: int
     [
         # W=8, extra_rank_bits=2:
         # 64K -> local_id_bits=13, +2=15 -> 16b bf16 / 17b fp32
-        (65536, 8, torch.bfloat16, 2, sai.DCPTopkCompactWireSpec(16, 13)),
-        (65536, 8, torch.float32, 2, sai.DCPTopkCompactWireSpec(17, 13)),
+        (65536, 8, torch.bfloat16, 2, dcp_topk_plan.DCPTopkCompactWireSpec(16, 13)),
+        (65536, 8, torch.float32, 2, dcp_topk_plan.DCPTopkCompactWireSpec(17, 13)),
         # 128K -> local_id_bits=14, +2=16 -> full 16b bf16 & 16b fp32
-        (131072, 8, torch.bfloat16, 2, sai.DCPTopkCompactWireSpec(16, 14)),
-        (131072, 8, torch.float32, 2, sai.DCPTopkCompactWireSpec(16, 14)),
+        (131072, 8, torch.bfloat16, 2, dcp_topk_plan.DCPTopkCompactWireSpec(16, 14)),
+        (131072, 8, torch.float32, 2, dcp_topk_plan.DCPTopkCompactWireSpec(16, 14)),
         # 256K -> local_id_bits=15, +2=17 -> 15b score
-        (262144, 8, torch.bfloat16, 2, sai.DCPTopkCompactWireSpec(15, 15)),
-        (262144, 8, torch.float32, 2, sai.DCPTopkCompactWireSpec(15, 15)),
+        (262144, 8, torch.bfloat16, 2, dcp_topk_plan.DCPTopkCompactWireSpec(15, 15)),
+        (262144, 8, torch.float32, 2, dcp_topk_plan.DCPTopkCompactWireSpec(15, 15)),
         # 512K -> local_id_bits=16, +2=18 -> 14b score (exact compact limit)
-        (524288, 8, torch.bfloat16, 2, sai.DCPTopkCompactWireSpec(14, 16)),
-        (524288, 8, torch.float32, 2, sai.DCPTopkCompactWireSpec(14, 16)),
+        (524288, 8, torch.bfloat16, 2, dcp_topk_plan.DCPTopkCompactWireSpec(14, 16)),
+        (524288, 8, torch.float32, 2, dcp_topk_plan.DCPTopkCompactWireSpec(14, 16)),
         # 1M -> local_id_bits=17, +2=19 > 18 -> clean 8B fallback
         (1048576, 8, torch.bfloat16, 2, None),
         (1048576, 8, torch.float32, 2, None),
         # W=4, extra_rank_bits=1: 512K fits (17+1=18 -> 14b), 1M falls back
-        (524288, 4, torch.bfloat16, 1, sai.DCPTopkCompactWireSpec(14, 17)),
+        (524288, 4, torch.bfloat16, 1, dcp_topk_plan.DCPTopkCompactWireSpec(14, 17)),
         (1048576, 4, torch.bfloat16, 1, None),
         # Negative extra_rank_bits declines cleanly
         (65536, 8, torch.bfloat16, -1, None),
@@ -398,10 +404,10 @@ def test_compact_wire_spec_with_extra_rank_bits(
     world_size: int,
     logits_dtype: torch.dtype,
     extra_rank_bits: int,
-    expected: sai.DCPTopkCompactWireSpec | None,
+    expected: dcp_topk_plan.DCPTopkCompactWireSpec | None,
 ):
     monkeypatch.delenv("VLLM_DCP_TOPK_COMPACT_WIRE", raising=False)
-    spec = sai.dcp_topk_compact_wire_spec(
+    spec = dcp_topk_plan.dcp_topk_compact_wire_spec(
         num_positions,
         world_size,
         cp_interleave=64,
@@ -438,7 +444,7 @@ def test_recursive_halving_algorithm_bit_exact_against_flat_reference(
     score_bits = 16 if logits_dtype == torch.bfloat16 else 32
     id_bits = (num_positions - 1).bit_length()
     spec = (
-        sai.dcp_topk_compact_wire_spec(
+        dcp_topk_plan.dcp_topk_compact_wire_spec(
             num_positions,
             world_size,
             cp_interleave,
@@ -535,7 +541,10 @@ def test_merge_dcp_topk_sharded_drives_recursive_halving_end_to_end(
     lockstep `pairwise_exchange` verifying zero `all_to_all_single` calls,
     proper `mark_consumed()` pairing, and bit-exact output."""
     monkeypatch.delenv("VLLM_DCP_TOPK_COMPACT_WIRE", raising=False)
-    monkeypatch.setattr(sai, "dbo_comm_handoff", lambda fn, *a, **kw: fn(*a, **kw))
+    for _indexer_module in (dcp_aggregate, dcp_exchange):
+        monkeypatch.setattr(
+            _indexer_module, "dbo_comm_handoff", lambda fn, *a, **kw: fn(*a, **kw)
+        )
     torch.manual_seed(2026 + world_size + int(compact) + wire_num_positions)
 
     rows, topk, cp_interleave = 259, 8, 4
@@ -545,7 +554,7 @@ def test_merge_dcp_topk_sharded_drives_recursive_halving_end_to_end(
     score_bits = 16 if compact else 32
     id_bits = (num_positions - 1).bit_length()
     spec = (
-        sai.dcp_topk_compact_wire_spec(
+        dcp_topk_plan.dcp_topk_compact_wire_spec(
             num_positions,
             world_size,
             cp_interleave,
@@ -616,7 +625,7 @@ def test_merge_dcp_topk_sharded_drives_recursive_halving_end_to_end(
     wire_fmt = dcp_topk_wire_format(wire_num_positions)
     if wire_fmt == "u16":
         ag_shards = [
-            torch.where(sh < 0, sai._DCP_TOPK_U16_SENTINEL, sh)
+            torch.where(sh < 0, dcp_topk_plan._DCP_TOPK_U16_SENTINEL, sh)
             .to(torch.uint16)
             .view(torch.bfloat16)
             for sh in cur_all
@@ -662,15 +671,22 @@ def test_merge_dcp_topk_sharded_drives_recursive_halving_end_to_end(
             assert torch.equal(inp.view(torch.uint8), _expected.view(torch.uint8))
             return gathered_all
 
-        monkeypatch.setattr(
+        for _indexer_module in (
             sai,
-            "get_dcp_group",
-            lambda _ag=_fake_ag: SimpleNamespace(
-                all_to_all_single=_forbid_a2a, all_gather=_ag
-            ),
-        )
+            dcp_aggregate,
+            dcp_exchange,
+            dcp_workspace,
+            prefill_gather,
+        ):
+            monkeypatch.setattr(
+                _indexer_module,
+                "get_dcp_group",
+                lambda _ag=_fake_ag: SimpleNamespace(
+                    all_to_all_single=_forbid_a2a, all_gather=_ag
+                ),
+            )
         out_r = local_topk_per_rank[r].clone()
-        sai._merge_dcp_topk_sharded(
+        dcp_exchange._merge_dcp_topk_sharded(
             logits_per_rank[r],
             out_r,
             topk,
@@ -825,9 +841,12 @@ def test_merge_dcp_topk_global_falls_back_when_payload_exceeds_slot_bytes(
     cleanly falls back to flat `all_to_all_single` using `extra_rank_bits=0`."""
     monkeypatch.delenv("VLLM_DCP_TOPK_COMPACT_WIRE", raising=False)
     monkeypatch.setattr(
-        sai, "_assert_cutedsl_dcp_merge_supported", lambda *a, **kw: None
+        dcp_aggregate, "_assert_cutedsl_dcp_merge_supported", lambda *a, **kw: None
     )
-    monkeypatch.setattr(sai, "dbo_comm_handoff", lambda fn, *a, **kw: fn(*a, **kw))
+    for _indexer_module in (dcp_aggregate, dcp_exchange):
+        monkeypatch.setattr(
+            _indexer_module, "dbo_comm_handoff", lambda fn, *a, **kw: fn(*a, **kw)
+        )
     monkeypatch.setattr(sai.current_platform, "is_rocm", lambda: False)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
 
@@ -871,28 +890,32 @@ def test_merge_dcp_topk_global_falls_back_when_payload_exceeds_slot_bytes(
         seen["a2a"].append(x.shape)
         return x.clone()
 
-    monkeypatch.setattr(
+    for _indexer_module in (
         sai,
-        "get_dcp_group",
-        lambda: SimpleNamespace(
-            all_to_all_single=_fake_a2a,
-            all_gather=lambda x, dim=0: x.repeat(8, *([1] * (x.dim() - 1))),
-        ),
-    )
+        dcp_aggregate,
+        dcp_exchange,
+        dcp_workspace,
+        prefill_gather,
+    ):
+        monkeypatch.setattr(
+            _indexer_module,
+            "get_dcp_group",
+            lambda: SimpleNamespace(
+                all_to_all_single=_fake_a2a,
+                all_gather=lambda x, dim=0: x.repeat(8, *([1] * (x.dim() - 1))),
+            ),
+        )
 
     rows, topk = 256, 512
     logits = torch.zeros((rows, 16), dtype=torch.float32)
     topk_indices = torch.full((rows, topk), -1, dtype=torch.int32)
-    sai._merge_dcp_topk_global(
+    dcp_aggregate.DcpTopkAggregator(0, 8, 64).merge(
         logits,
         topk_indices,
         topk,
-        dcp_rank=0,
-        dcp_world_size=8,
-        cp_interleave=64,
         logits_dtype=torch.float32,
         num_positions=1048576,
-        wire_num_positions=160000,  # <= 512K fits compact RH, but > tiny slot_bytes
+        wire_num_positions=160000,
     )
     assert len(seen["a2a"]) == 1
     assert seen["pair"] == []
@@ -923,15 +946,17 @@ def test_dcp_topk_compact_max_positions(
     extra_rank_bits: int,
     expected: int,
 ):
-    got = sai.dcp_topk_compact_max_positions(
+    got = dcp_topk_plan.dcp_topk_compact_max_positions(
         world_size, cp_interleave, extra_rank_bits=extra_rank_bits
     )
     assert got == expected
     if got > 0:
-        max_local_bits = sai.DCP_TOPK_COMPACT_MAX_LOCAL_ID_BITS - extra_rank_bits
-        width = sai.dcp_decode_logits_width(got, world_size, cp_interleave)
+        max_local_bits = (
+            dcp_topk_plan.DCP_TOPK_COMPACT_MAX_LOCAL_ID_BITS - extra_rank_bits
+        )
+        width = indexer_layout.dcp_decode_logits_width(got, world_size, cp_interleave)
         assert width <= (1 << max_local_bits)
-        spec = sai.dcp_topk_compact_wire_spec(
+        spec = dcp_topk_plan.dcp_topk_compact_wire_spec(
             got, world_size, cp_interleave, torch.float32, extra_rank_bits
         )
         assert spec is not None
@@ -1033,9 +1058,12 @@ def test_merge_dcp_topk_global_1m_routing_no_downgrade_and_warmup_match(
     )
 
     monkeypatch.setattr(
-        sai, "_assert_cutedsl_dcp_merge_supported", lambda *a, **kw: None
+        dcp_aggregate, "_assert_cutedsl_dcp_merge_supported", lambda *a, **kw: None
     )
-    monkeypatch.setattr(sai, "dbo_comm_handoff", lambda fn, *a, **kw: fn(*a, **kw))
+    for _indexer_module in (dcp_aggregate, dcp_exchange):
+        monkeypatch.setattr(
+            _indexer_module, "dbo_comm_handoff", lambda fn, *a, **kw: fn(*a, **kw)
+        )
     monkeypatch.setattr(sai.current_platform, "is_rocm", lambda: False)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
 
@@ -1102,25 +1130,29 @@ def test_merge_dcp_topk_global_1m_routing_no_downgrade_and_warmup_match(
         seen["a2a"].append((tuple(x.shape), x.dtype))
         return x.clone()
 
-    monkeypatch.setattr(
+    for _indexer_module in (
         sai,
-        "get_dcp_group",
-        lambda: SimpleNamespace(
-            all_to_all_single=_fake_a2a,
-            all_gather=lambda x, dim=0: x.repeat(8, *([1] * (x.dim() - 1))),
-        ),
-    )
+        dcp_aggregate,
+        dcp_exchange,
+        dcp_workspace,
+        prefill_gather,
+    ):
+        monkeypatch.setattr(
+            _indexer_module,
+            "get_dcp_group",
+            lambda: SimpleNamespace(
+                all_to_all_single=_fake_a2a,
+                all_gather=lambda x, dim=0: x.repeat(8, *([1] * (x.dim() - 1))),
+            ),
+        )
 
     rows, topk = 256, 2048
     logits = torch.zeros((rows, 16), dtype=torch.float32)
     topk_indices = torch.full((rows, topk), -1, dtype=torch.int32)
-    sai._merge_dcp_topk_global(
+    dcp_aggregate.DcpTopkAggregator(0, 8, 64).merge(
         logits,
         topk_indices,
         topk,
-        dcp_rank=0,
-        dcp_world_size=8,
-        cp_interleave=64,
         logits_dtype=torch.float32,
         num_positions=1048576,
         wire_num_positions=wire_num_positions,
@@ -1228,10 +1260,12 @@ def test_512k_w8_compact_32bit_ceiling_zero_overlap():
     against the flat 14-bit compact reference with zero bit collisions."""
     world_size, topk, cp_interleave, bits = 8, 8, 64, 3
     num_positions = 524288
-    spec = sai.dcp_topk_compact_wire_spec(
+    spec = dcp_topk_plan.dcp_topk_compact_wire_spec(
         num_positions, world_size, cp_interleave, torch.float32, extra_rank_bits=2
     )
-    assert spec == sai.DCPTopkCompactWireSpec(wire_score_bits=14, local_id_bits=16)
+    assert spec == dcp_topk_plan.DCPTopkCompactWireSpec(
+        wire_score_bits=14, local_id_bits=16
+    )
     id_bits = (num_positions - 1).bit_length()
     shift = 32 - spec.wire_score_bits
     rows = 16
@@ -1409,7 +1443,7 @@ def test_cutedsl_bit_reversed_pack_and_pair_select_matches_reference(
     rows_padded = ((rows + world_size - 1) // world_size) * world_size
     shard_rows = rows_padded // world_size
     logits_dtype = torch.bfloat16
-    spec = sai.dcp_topk_compact_wire_spec(
+    spec = dcp_topk_plan.dcp_topk_compact_wire_spec(
         num_positions, world_size, cp_interleave, logits_dtype, extra_rank_bits=bits - 1
     )
     id_bits = dcp_topk_id_bits(num_positions)

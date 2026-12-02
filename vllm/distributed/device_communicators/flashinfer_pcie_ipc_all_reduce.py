@@ -27,6 +27,10 @@ from vllm.distributed.device_communicators.pcie_ipc_envelope import (
     calibrate_pcie_ipc_envelope,
     time_cuda_op,
 )
+from vllm.distributed.device_communicators.pcie_transport import (
+    PcieCollectiveRouter,
+    TransportContext,
+)
 from vllm.distributed.parallel_state import in_the_same_node_as
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
@@ -122,20 +126,22 @@ def _calibrate_collective_envelope(
         inp, out = _get_pair((rows, width), (world_size * rows, width))
         return lambda: workspace.all_gather(inp, out=out)
 
+    router = PcieCollectiveRouter(world_size, dma_ring)
+
     def _make_baseline(rows: int, width: int):
         if op_kind == "all_reduce":
             inp, out = _get_pair((rows, width), (rows, width))
             return lambda: pynccl_comm.all_reduce(inp, out)
         if op_kind == "reduce_scatter":
             inp, out = _get_pair((world_size * rows, width), (rows, width))
-            if dma_ring is not None and dma_ring.should_use_sharded(
-                inp, inp.numel(), "reduce_scatter"
+            if dma_ring is not None and router.use_dma(
+                inp, inp.numel(), "reduce_scatter", TransportContext.SM_FREE
             ):
                 return lambda: dma_ring.reduce_scatter(inp, out=out)
             return lambda: pynccl_comm.reduce_scatter(out, inp)
         inp, out = _get_pair((rows, width), (world_size * rows, width))
-        if dma_ring is not None and dma_ring.should_use_sharded(
-            inp, out.numel(), "all_gather"
+        if dma_ring is not None and router.use_dma(
+            inp, out.numel(), "all_gather", TransportContext.SM_FREE
         ):
             return lambda: dma_ring.all_gather(inp, out=out)
         return lambda: pynccl_comm.all_gather(out, inp)
@@ -158,14 +164,6 @@ def _calibrate_collective_envelope(
         )
     finally:
         bufs.clear()
-
-
-def _in_dbo_step() -> bool:
-    """Whether microbatches run: their collectives move to the DBO comm stream,
-    while a workspace serves the one stream it was set up on."""
-    from vllm.v1.worker.ubatching import dbo_enabled
-
-    return dbo_enabled()
 
 
 def _valid_output_buffer(inp: torch.Tensor, out: torch.Tensor, world_size: int) -> bool:
@@ -706,12 +704,19 @@ class FlashInferPcieIpcAllReduce:
         )
 
     def should_use_all_gather(
-        self, inp: torch.Tensor, out: torch.Tensor | None = None
+        self,
+        inp: torch.Tensor,
+        out: torch.Tensor | None = None,
+        *,
+        context: TransportContext | None = None,
     ) -> bool:
         workspace = self.ag_workspace
         if (
             workspace is None
-            or _in_dbo_step()
+            or (
+                (TransportContext.current() if context is None else context)
+                is TransportContext.SM_CONTENDED_DBO
+            )
             or not self._accepts(inp)
             or inp.shape[0] <= 0
             or inp.data_ptr() % 16 != 0
@@ -736,12 +741,17 @@ class FlashInferPcieIpcAllReduce:
             return self.ag_workspace.all_gather(inp)
         return self.ag_workspace.all_gather(inp, out=out)
 
-    def should_use_reduce_scatter(self, inp: torch.Tensor) -> bool:
+    def should_use_reduce_scatter(
+        self, inp: torch.Tensor, *, context: TransportContext | None = None
+    ) -> bool:
         workspace = self.rs_workspace
         if (
             self.disabled
             or workspace is None
-            or _in_dbo_step()
+            or (
+                (TransportContext.current() if context is None else context)
+                is TransportContext.SM_CONTENDED_DBO
+            )
             or not inp.is_cuda
             or not inp.is_contiguous()
             or inp.dim() != 2
@@ -770,12 +780,17 @@ class FlashInferPcieIpcAllReduce:
         assert self.rs_workspace is not None
         return self.rs_workspace.reduce_scatter(inp)
 
-    def should_use(self, inp: torch.Tensor) -> bool:
+    def should_use(
+        self, inp: torch.Tensor, *, context: TransportContext | None = None
+    ) -> bool:
         workspace = self.workspace
         if (
             self.disabled
             or workspace is None
-            or _in_dbo_step()
+            or (
+                (TransportContext.current() if context is None else context)
+                is TransportContext.SM_CONTENDED_DBO
+            )
             or not inp.is_cuda
             or not inp.is_contiguous()
             or inp.dim() != 2
@@ -952,9 +967,23 @@ class FlashInferPcieIpcAllGather:
             return None
         return row_bytes // self.dtype.itemsize
 
-    def should_use(self, inp: torch.Tensor, out: torch.Tensor | None = None) -> bool:
+    def should_use(
+        self,
+        inp: torch.Tensor,
+        out: torch.Tensor | None = None,
+        *,
+        context: TransportContext | None = None,
+    ) -> bool:
         """Whether `inp`, a `[rows, width]` shard, falls in the winning envelope."""
-        if self.disabled or self.workspace is None or inp.dim() != 2 or _in_dbo_step():
+        if (
+            self.disabled
+            or self.workspace is None
+            or inp.dim() != 2
+            or (
+                (TransportContext.current() if context is None else context)
+                is TransportContext.SM_CONTENDED_DBO
+            )
+        ):
             return False
         width = self._workspace_width(inp)
         if (

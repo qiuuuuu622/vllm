@@ -21,9 +21,6 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
-from vllm.model_executor.kernels.attention.dsa.sm120_dsa_indexer import (
-    can_use_sm120_dcp_kv_gather,
-)
 from vllm.model_executor.warmup.jit_warmup import kernel_launcher
 from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     LaunchSpec,
@@ -38,12 +35,6 @@ logger = init_logger(__name__)
 # Minimum query rows in a prefill chunk to use Indexer KV AllGather + M/W
 # sharded scoring instead of local scoring + DCP top-k merge.
 DCP_INDEXER_KV_GATHER_MIN_ROWS = 256
-# Dispatch thresholds for FlashInfer SM120 fused DSA indexer vs dense DeepGEMM:
-# - M < 8192 and max_seq_len <= 96K: dense path (overlaps safely with DBO)
-# - M >= 8192 or max_seq_len > 96K: SM120 fused path (serialized via
-#   `dbo_wait_comm_stream()` to avoid cooperative-launch deadlock with PcieDmaRing)
-DCP_INDEXER_SM120_FUSED_MIN_ROWS = 8192
-DCP_INDEXER_SM120_FUSED_MAX_DENSE_SEQLEN = 96 * 1024
 # Pack 4 rows per wire row (4 * 132 = 528 B, 4 * 68 = 272 B -> 16-byte aligned)
 # so both PcieDmaRing and FlashInfer PCIe IPC AllGather accept the shard.
 DCP_INDEXER_GATHER_ROW_GROUP = 4
@@ -102,33 +93,6 @@ def indexer_kv_row_layout(
         val_bytes = head_dim
         scale_bytes = (head_dim // quant_block_size) * 4
     return val_bytes, scale_bytes, val_bytes + scale_bytes
-
-
-def should_use_sm120_fused_dcp_kv_gather(
-    num_query_rows: int,
-    max_global_seqlen_k: int,
-    topk_backend: str,
-    *,
-    num_heads: int,
-    head_dim: int,
-    topk: int,
-    use_mx_scales: bool = False,
-    use_fp4_cache: bool = False,
-) -> bool:
-    """Choose SM120 fused vs dense DeepGEMM for a DCP KV-gathered prefill chunk."""
-    if (
-        num_query_rows < DCP_INDEXER_SM120_FUSED_MIN_ROWS
-        and max_global_seqlen_k <= DCP_INDEXER_SM120_FUSED_MAX_DENSE_SEQLEN
-    ):
-        return False
-    return can_use_sm120_dcp_kv_gather(
-        topk_backend,
-        num_heads=num_heads,
-        head_dim=head_dim,
-        topk=topk,
-        use_mx_scales=use_mx_scales,
-        use_fp4_cache=use_fp4_cache,
-    )
 
 
 class IndexerDCPGatherWorkspace:

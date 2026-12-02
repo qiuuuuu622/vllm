@@ -67,6 +67,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.metrics import (
     MooncakeStoreConnectorStats,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.prefix_state import (
+    PrefixStoreState,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.scheduler import (  # noqa: E501
     _partial_tail_non_mamba_puts,
 )
@@ -215,10 +218,7 @@ def _store_topology_process(
                     Path(result_path).write_text(json.dumps(result))
                 finally:
                     instance.close()
-                    if instance.lookup_server is not None:
-                        instance.lookup_server.close()
-                        instance.lookup_server.thread.join(timeout=5)
-                        assert not instance.lookup_server.thread.is_alive()
+                    assert instance.lookup_server is None
             torch.distributed.barrier()
         finally:
             destroy_model_parallel()
@@ -553,7 +553,7 @@ def test_request_tracker_keeps_event_tokens_from_hybrid_checkpoint():
         req_id="r0",
         token_len=12,
         allocated_block_ids=([1, 2],),
-        num_saved_tokens=8,
+        prefix_state=PrefixStoreState(num_saved_tokens=8),
         token_ids=list(range(16)),
     )
 
@@ -564,7 +564,7 @@ def test_request_tracker_keeps_event_tokens_from_hybrid_checkpoint():
         block_hashes=_hashes(b"h0", b"h1"),
     )
     assert first is None
-    assert tracker.num_saved_tokens == 8
+    assert tracker.prefix_state.num_saved_tokens == 8
 
     tracker.token_len = 16
     second = ReqMeta.from_request_tracker(
@@ -4125,6 +4125,7 @@ def test_worker_dcp_block_owned_writes_the_entries_of_dcp1(
     from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
     from vllm.v1.kv_cache_interface import KVCacheConfig, MLAAttentionSpec
 
+    monkeypatch.setenv("VLLM_SSM_CONV_STATE_LAYOUT", "DS")
     tp_size, block = 4, 16
     store = MagicMock()
     store.setup.return_value = 0
@@ -5069,6 +5070,9 @@ def _make_bare_worker(
     worker.can_put = kv_role in ("kv_producer", "kv_both") or save_decode_cache
     worker._capacity_only = False
     worker._selective_lease = None
+    worker._local_layer_regions = {}
+    worker._local_attention_tensors = {}
+    worker._local_attention_specs = {}
     worker.block_size = block_size
     worker._is_hma_required = False
     worker.tp_rank = 0

@@ -17,7 +17,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
 )
 from vllm.distributed.parallel_state import get_tp_group
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import ForwardContext, get_forward_context
 from vllm.model_executor.layers.attention import MLAAttention
 from vllm.model_executor.layers.attention.attention import get_attention_context
 from vllm.model_executor.layers.attention.b12x_mla_bmm import mla_bmm
@@ -38,15 +38,17 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.sparse_attn_indexer import (
-    DecodeIndexerMergeState,
     SparseAttnIndexer,
-    finish_decode_indexer_local,
     fuse_indexer_wk_weights_proj,
     init_indexer_wk_weights_proj,
-    run_decode_indexer_local,
-    should_skip_indexer_scoring,
-    sparse_attn_indexer,
 )
+from vllm.model_executor.layers.sparse_indexer.batch import should_skip_indexer_scoring
+from vllm.model_executor.layers.sparse_indexer.decode import (
+    DecodeIndexerMergeState,
+    finish_decode_indexer_local,
+    run_decode_indexer_local,
+)
+from vllm.model_executor.layers.sparse_indexer.runtime import sparse_attn_indexer
 from vllm.model_executor.models.deepseek_v2 import (
     DeepSeekV2FusedQkvAProjLinear,
     DeepseekV32IndexerCache,
@@ -76,7 +78,6 @@ from vllm.models.deepseek_v32.common.sp_pack import (
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON
-from vllm.utils.math_utils import next_power_of_2
 from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadata
 from vllm.v1.attention.ops.dcp_v_first_int8_rs import MAX_FP8_REDUCE_ROW_DIM
 from vllm.v1.attention.ops.pcp import (
@@ -387,60 +388,48 @@ class DeepseekV32Attention(MLAAttention):
             is_neox_style=not getattr(config, "indexer_rope_interleave", False),
         )
 
+    @classmethod
     def _get_overlap_decode_indexer_metadata(
-        self,
-        has_indexer: bool,
+        cls,
+        indexer_prefix: str | None,
         prepare_mqa_query: bool,
         layer_attn_metadata: "MLACommonMetadata | None",
-        forward_context: Any,
+        forward_context: ForwardContext,
+        dense_mha_layer: str = "",
     ) -> DeepseekV32IndexerMetadata | None:
         """Return decode indexer metadata when local indexer work can overlap
         on a side stream with `q_b_proj + W_UK + query_gather`."""
-        if (
-            not has_indexer
-            or self.indexer is None
-            or not current_platform.is_cuda()
-            or self.use_pcp
-            or dbo_enabled()
-            or torch.compiler.is_compiling()
-            or not prepare_mqa_query
-            or layer_attn_metadata is None
-        ):
+        if indexer_prefix is None or not prepare_mqa_query:
             return None
         attn_metadata_dict = forward_context.attn_metadata
-        if not isinstance(attn_metadata_dict, dict):
+        if layer_attn_metadata is None or not isinstance(attn_metadata_dict, dict):
             return None
-        capture = BreakableCUDAGraphCapture.current()
-        if (
-            capture is not None
-            and capture._capturing
-            and forward_context.cudagraph_runtime_mode != CUDAGraphMode.FULL
-        ):
-            return None
-        if (
-            envs.VLLM_SPARSE_INDEXER_TP_SPLIT
-            and self.impl.dcp_world_size == 1
-            and get_tensor_model_parallel_world_size() > 1
-        ):
-            return None
-        if (
-            getattr(layer_attn_metadata, "num_actual_tokens", 0) <= 0
-            or self._use_sparse_mha(layer_attn_metadata)
-            or getattr(layer_attn_metadata, "shardq", None) is not None
-            or getattr(layer_attn_metadata, "dcp_prefill_gather", None) is not None
-        ):
-            return None
-        idx_meta = attn_metadata_dict.get(self.indexer.k_cache.prefix)
+        idx_meta = attn_metadata_dict.get(indexer_prefix)
         if (
             not isinstance(idx_meta, DeepseekV32IndexerMetadata)
-            or idx_meta.num_decodes <= 0
-            or idx_meta.num_decode_tokens <= 0
             or idx_meta.decode is None
             or (idx_meta.prefill is not None and bool(idx_meta.prefill.chunks))
         ):
             return None
-        if self._dense_mha_metadata_layer_name and should_skip_indexer_scoring(
-            attn_metadata_dict.get(self._dense_mha_metadata_layer_name),
+        capture = BreakableCUDAGraphCapture.current()
+        if not idx_meta.overlap_plan.permits_execution(
+            dbo_active=dbo_enabled(),
+            compiling=torch.compiler.is_compiling(),
+            piecewise_capture=(
+                capture is not None
+                and capture._capturing
+                and forward_context.cudagraph_runtime_mode != CUDAGraphMode.FULL
+            ),
+            attention_reads_sparse_indices=not cls._use_sparse_mha(layer_attn_metadata),
+            attention_has_tokens=layer_attn_metadata.num_actual_tokens > 0,
+            attention_gathers_context=(
+                layer_attn_metadata.shardq is not None
+                or getattr(layer_attn_metadata, "dcp_prefill_gather", None) is not None
+            ),
+        ):
+            return None
+        if dense_mha_layer and should_skip_indexer_scoring(
+            attn_metadata_dict.get(dense_mha_layer),
             forward_context.cudagraph_runtime_mode,
         ):
             return None
@@ -1002,10 +991,13 @@ class DeepseekV32Attention(MLAAttention):
             q_c_qa if (q_b_fp8 and q_c_qa is not None) else cast(torch.Tensor, q_c_bf16)
         )
         overlap_idx_meta = self._get_overlap_decode_indexer_metadata(
-            has_indexer,
+            self.indexer.k_cache.prefix
+            if has_indexer and self.indexer is not None
+            else None,
             prepare_mqa_query,
             layer_attn_metadata,
             forward_context,
+            self._dense_mha_metadata_layer_name,
         )
         decode_indexer_state: DecodeIndexerMergeState | None = None
         precomputed_decode_indexer = False

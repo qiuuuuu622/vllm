@@ -211,8 +211,6 @@ def _env_reads(tree: ast.Module) -> set[str]:
 
 
 _HOST_ENV_READS = {
-    # Batch-invariant mode keeps the host dispatch away from this kernel.
-    "model_executor/kernels/linear/cute_dsl/fp8_ptpc_gemm.py": {"VLLM_BATCH_INVARIANT"},
     # Only sizes the host-selected scratch buffers in _candidate_buffers.
     "models/deepseek_v41/nvidia/ops/candidate_indexer.py": {
         "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB"

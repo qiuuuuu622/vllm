@@ -24,11 +24,6 @@ from vllm.distributed.device_communicators.pcie_ipc_envelope import (
     time_cuda_op_cudagraph,
 )
 from vllm.logger import init_logger
-from vllm.model_executor.layers.attention.b12x_mla_bmm import (
-    B12xMxfp8BmmWeight,
-    mla_bmm,
-    slice_mla_bmm_weight,
-)
 from vllm.v1.attention.ops.dcp_combine_policy import (
     A2AVUpProjStrategy,
     AgRsVUpProjStrategy,
@@ -36,6 +31,9 @@ from vllm.v1.attention.ops.dcp_combine_policy import (
 )
 
 if TYPE_CHECKING:
+    from vllm.model_executor.layers.attention.b12x_mla_bmm import (
+        B12xMxfp8BmmWeight,
+    )
     from vllm.v1.worker.gpu_worker import Worker
 
 logger = init_logger(__name__)
@@ -92,6 +90,8 @@ def _local_bmm_into(
     h_local: int,
     dim_v: int,
 ) -> None:
+    from vllm.model_executor.layers.attention.b12x_mla_bmm import mla_bmm
+
     mla_bmm(
         latent.transpose(0, 1),
         w_local,
@@ -143,6 +143,11 @@ def _benchmark_dcp_curves(
     sample_w_uv_dcp: torch.Tensor | B12xMxfp8BmmWeight | None,
     timer: TimerFn,
 ) -> tuple[dict[str, Any], dict[str, dict[int, dict[str, Any]]], bool]:
+    from vllm.model_executor.layers.attention.b12x_mla_bmm import (
+        B12xMxfp8BmmWeight,
+        mla_bmm,
+        slice_mla_bmm_weight,
+    )
     from vllm.v1.attention.ops.dcp import (
         _cp_lse_ag_rs_v_first,
         cp_lse_ag_out_rs,
@@ -412,6 +417,10 @@ def calibrate_dcp_combine_policy(
     timer: TimerFn = time_cuda_op,
 ) -> DCPCombinePolicy:
     """Calibrate (or load cached) `DCPCombinePolicy` for `manager`'s geometry."""
+    from vllm.model_executor.layers.attention.b12x_mla_bmm import (
+        B12xMxfp8BmmWeight,
+    )
+
     policy: DCPCombinePolicy = manager.policy
     group = manager.group
     world_size = group.world_size
@@ -563,6 +572,9 @@ def calibrate_dcp_combine_policy(
 
 def warmup_dcp_combine_policy(worker: Worker) -> None:
     """Calibrate MLA DCP combine/query-gather policies once per unique geometry."""
+    from vllm.model_executor.layers.attention.b12x_mla_bmm import (
+        B12xMxfp8BmmWeight,
+    )
     from vllm.v1.attention.ops.dcp import MLADCPManager
 
     if not torch.cuda.is_available():

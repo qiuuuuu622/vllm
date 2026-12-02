@@ -5,7 +5,7 @@ import random
 import pytest
 import torch
 
-from vllm.model_executor.layers.sparse_attn_indexer import as_fp32_logits
+from vllm.model_executor.kernels.attention.dsa.indexer_layout import as_fp32_logits
 from vllm.platforms import current_platform
 from vllm.utils.deep_gemm import (
     _ceil_to_ue8m0,

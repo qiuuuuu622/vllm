@@ -2903,7 +2903,9 @@ def test_sparse_indexer_topk_backend_resolution() -> None:
             resolve("flashinfer_gvr2", odd_pitch)
         # A strided view whose last row ends at its width cannot be read as
         # [rows, stride]; as_fp32_logits output always can.
-        from vllm.model_executor.layers.sparse_attn_indexer import as_fp32_logits
+        from vllm.model_executor.kernels.attention.dsa.indexer_layout import (
+            as_fp32_logits,
+        )
 
         def short_tail(dtype):
             return torch.empty_strided(
@@ -3288,7 +3290,9 @@ def test_decode_chunk_ranges_cover_rows_with_bounded_balanced_slices(
 ):
     """No query is lost/duplicated; small tails share work with preceding chunks.
     The budget counts BF16 or FP32 logits bytes."""
-    from vllm.model_executor.layers.sparse_attn_indexer import _decode_chunk_ranges
+    from vllm.model_executor.layers.sparse_indexer.decode_layout import (
+        _decode_chunk_ranges,
+    )
 
     width = 1024
     ranges = _decode_chunk_ranges(rows, width, capacity * width * itemsize, itemsize)
@@ -3302,7 +3306,9 @@ def test_decode_chunk_ranges_cover_rows_with_bounded_balanced_slices(
 
 
 def test_decode_chunk_budget_disabled_fitting_and_invalid():
-    from vllm.model_executor.layers.sparse_attn_indexer import _decode_chunk_ranges
+    from vllm.model_executor.layers.sparse_indexer.decode_layout import (
+        _decode_chunk_ranges,
+    )
 
     assert _decode_chunk_ranges(8192, 1024, 0, 2) == []
     assert _decode_chunk_ranges(32, 1024, 65536, 2) == []

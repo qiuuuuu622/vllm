@@ -432,7 +432,7 @@ _MQA = SparseMLAPrefillRoute.SPARSE_MQA
 )
 def test_layer_takes_mha_for_mha_routes(route, uses_mha):
     metadata = SimpleNamespace(prefill=SimpleNamespace(route=route))
-    assert mla_attention.MLAAttention._use_sparse_mha(None, metadata) is uses_mha
+    assert mla_attention.MLAAttention._use_sparse_mha(metadata) is uses_mha
 
 
 @pytest.mark.parametrize(

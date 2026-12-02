@@ -670,11 +670,6 @@ def warmup_kernels(
     decode_gemv = sys.modules.get("vllm.model_executor.kernels.linear.decode_gemv")
     if jit_warmup and decode_gemv is not None:
         num_gemv = decode_gemv.warm_decode_gemv_rows()
-    fp8_ptpc_gemm = sys.modules.get(
-        "vllm.model_executor.kernels.linear.cute_dsl.fp8_ptpc_gemm"
-    )
-    if jit_warmup and fp8_ptpc_gemm is not None:
-        num_gemv += fp8_ptpc_gemm.warm_fp8_ptpc_gemm_rows()
     logger.info(
         "Scheduled warmup: sampling %.2f s, greedy %.2f s, serving %.2f s, "
         "specializations %.2f s (%d Triton, %d GEMV compiled)",

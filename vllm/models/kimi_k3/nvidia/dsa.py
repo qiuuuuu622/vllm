@@ -36,7 +36,7 @@ from vllm.model_executor.layers.mla import (
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
-from vllm.model_executor.layers.sparse_attn_indexer import dcp_shardq_context
+from vllm.model_executor.layers.sparse_indexer.batch import dcp_shardq_context
 from vllm.model_executor.utils import is_weights_pre_processed
 from vllm.models.kimi_k3.common.dsa_cache import (
     KimiK3IndexerCache,
@@ -211,8 +211,8 @@ class KimiK3DSAIndexer(nn.Module):
         self.max_model_len = vllm_config.model_config.max_model_len
         self.max_total_seq_len = v32_indexer.get_max_prefill_buffer_size(vllm_config)
         self.topk_indices_buffer = topk_indices_buffer
-        # Same derivation as the upstream SparseAttnIndexer
-        # (sparse_attn_indexer.py): enable the allgather-k path when prefill
+        # Same derivation as SparseAttnIndexer (sparse_attn_indexer.py):
+        # enable the allgather-k path in sparse_indexer/runtime.py when prefill
         # context parallelism is configured.
         self.use_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
         # Set by KimiK3DSAAttention to skip scoring dense-MHA prefills.
@@ -229,9 +229,9 @@ class KimiK3DSAIndexer(nn.Module):
         )
         if self.use_fp4_cache and not self.use_fused_k_insert:
             raise NotImplementedError("MXFP4 indexer keys need the fused key insert")
-        # DCP wiring, same as the upstream SparseAttnIndexer: the op merges
-        # each rank's local top-K into the global top-K only when these are
-        # passed through (sparse_attn_indexer.py:_merge_dcp_topk_global).
+        # DCP wiring, same as SparseAttnIndexer: the op merges each rank's
+        # local top-K into the global top-K only when these are passed through
+        # (sparse_indexer/dcp_aggregate.py:DcpTopkAggregator.merge).
         self._parallel_config = vllm_config.parallel_config
         self.dcp_world_size = self._parallel_config.decode_context_parallel_size
         self.dcp_rank = get_dcp_group().rank_in_group if self.dcp_world_size > 1 else 0

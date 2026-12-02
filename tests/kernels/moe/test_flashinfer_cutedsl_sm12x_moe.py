@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for FlashInferCuteDSLSm12xExperts (SM12x pre-quantized NVFP4 MoE)."""
 
+import types
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -36,7 +38,7 @@ from vllm.platforms import current_platform
 from vllm.utils.flashinfer import has_flashinfer_cutedsl_sm12x_moe_nvfp4
 from vllm.v1.worker.workspace import init_workspace_manager
 
-pytestmark = pytest.mark.skipif(
+_requires_sm12x_moe = pytest.mark.skipif(
     not (
         current_platform.is_cuda()
         and current_platform.is_device_capability_family(120)
@@ -46,7 +48,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-@pytest.fixture(autouse=True, scope="module")
+@pytest.fixture(scope="module")
 def _init_workspace():
     init_workspace_manager("cuda")
 
@@ -212,6 +214,8 @@ def _build_kernel(
     return kernel, w13, w2
 
 
+@_requires_sm12x_moe
+@pytest.mark.usefixtures("_init_workspace")
 def test_oracle_selection_and_guards():
     with set_current_vllm_config(
         VllmConfig(parallel_config=ParallelConfig(pipeline_parallel_size=1))
@@ -247,6 +251,8 @@ def test_oracle_selection_and_guards():
             assert not ok
 
 
+@_requires_sm12x_moe
+@pytest.mark.usefixtures("_init_workspace")
 @pytest.mark.parametrize("m", [1, 16, 512])
 @pytest.mark.parametrize("activation", [MoEActivation.SILU, MoEActivation.RELU2_NO_MUL])
 @pytest.mark.parametrize("swiglu_limit", [None, 10.0])
@@ -341,6 +347,8 @@ def test_sm12x_parity_vs_cutlass_and_fp32(m, activation, swiglu_limit):
     assert cos_vs_fp32 > 0.96, f"cos_vs_fp32={cos_vs_fp32}"
 
 
+@_requires_sm12x_moe
+@pytest.mark.usefixtures("_init_workspace")
 @pytest.mark.parametrize("m", [16, 512])
 def test_ep_expert_map_all_nonlocal_and_poisoned_workspace(m):
     from flashinfer import fp4_quantize
@@ -498,6 +506,8 @@ def test_ep_expert_map_all_nonlocal_and_poisoned_workspace(m):
         assert cos_oob > 0.96, f"EP OOB sentinel topk_ids cos={cos_oob}"
 
 
+@_requires_sm12x_moe
+@pytest.mark.usefixtures("_init_workspace")
 def test_apply_router_weight_on_input_and_cuda_graph_and_dbo():
     torch.manual_seed(99)
     e, h, inter, topk = 8, 512, 256, 1
@@ -699,6 +709,8 @@ def test_apply_router_weight_on_input_and_cuda_graph_and_dbo():
         )
 
 
+@_requires_sm12x_moe
+@pytest.mark.usefixtures("_init_workspace")
 def test_flashinfer_cutlass_forwards_tune_max_num_tokens(monkeypatch):
     from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
     from vllm.model_executor.layers.fused_moe.utils import fi_moe_largest_bucket
@@ -737,6 +749,8 @@ def test_flashinfer_cutlass_forwards_tune_max_num_tokens(monkeypatch):
     assert captured["tune_max_num_tokens"] >= 16384
 
 
+@_requires_sm12x_moe
+@pytest.mark.usefixtures("_init_workspace")
 def test_sm12x_dbo_reserves_comm_sms_on_persistent_grids(monkeypatch):
     """Under DBO, persistent SM12x MoE fc1/fc2 grids leave `_DBO_COMM_RESERVED_SMS`
     SMs free for comm_stream while preserving numerical parity."""
@@ -795,6 +809,7 @@ def test_sm12x_dbo_reserves_comm_sms_on_persistent_grids(monkeypatch):
         monkeypatch.setattr(fc2_mod, "compiled_kernel", _wrap_fc2)
 
         monkeypatch.setattr(sm12x_mod, "dbo_enabled", lambda *_a: False)
+        monkeypatch.delenv("FLASHINFER_MOE_RESERVED_SMS", raising=False)
         out_full = kernel.apply(
             hidden_states=x,
             w1=sm_w1,
@@ -808,6 +823,22 @@ def test_sm12x_dbo_reserves_comm_sms_on_persistent_grids(monkeypatch):
         )
         full_grids = list(seen_grids)
         seen_grids.clear()
+
+        monkeypatch.setenv("FLASHINFER_MOE_RESERVED_SMS", "8")
+        out_env = kernel.apply(
+            hidden_states=x,
+            w1=sm_w1,
+            w2=sm_w2,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            activation=MoEActivation.SILU,
+            global_num_experts=e,
+            expert_map=None,
+            apply_router_weight_on_input=False,
+        )
+        env_grids = list(seen_grids)
+        seen_grids.clear()
+        monkeypatch.delenv("FLASHINFER_MOE_RESERVED_SMS", raising=False)
 
         monkeypatch.setattr(sm12x_mod, "dbo_enabled", lambda *_a: True)
         out_dbo = kernel.apply(
@@ -825,9 +856,179 @@ def test_sm12x_dbo_reserves_comm_sms_on_persistent_grids(monkeypatch):
 
     expected_dbo_sms = experts.num_sms - sm12x_mod._DBO_COMM_RESERVED_SMS
     assert dbo_grids == [("fc1", expected_dbo_sms), ("fc2", expected_dbo_sms)]
+    assert env_grids == [("fc1", experts.num_sms - 8), ("fc2", experts.num_sms - 8)]
     assert all(g == experts.num_sms for _, g in full_grids)
+    assert not torch.isnan(out_env).any()
     assert not torch.isnan(out_dbo).any()
+    cos_env = F.cosine_similarity(
+        out_env.float().flatten(), out_full.float().flatten(), dim=0
+    ).item()
+    assert cos_env > 0.9999, f"Env reserved-SM MoE cos={cos_env}"
     cos = F.cosine_similarity(
         out_dbo.float().flatten(), out_full.float().flatten(), dim=0
     ).item()
     assert cos > 0.9999, f"DBO reserved-SM MoE cos={cos}"
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("fc1_has_param", "fc2_has_param", "expected"),
+    [
+        (True, True, True),
+        (False, True, False),
+        (True, False, False),
+        (False, False, False),
+    ],
+)
+def test_has_flashinfer_cutedsl_sm12x_moe_nvfp4_requires_reserved_sms(
+    monkeypatch: pytest.MonkeyPatch,
+    fc1_has_param: bool,
+    fc2_has_param: bool,
+    expected: bool,
+):
+    """Older FlashInfer builds without `reserved_sms` must not be selected."""
+    import vllm.utils.flashinfer as fi_utils
+
+    def _with_reserved_sms(a, reserved_sms=None): ...
+
+    def _without_reserved_sms(a): ...
+
+    def _route(a): ...
+
+    submodules = {
+        "flashinfer.fused_moe.cute_dsl.blackwell_sm12x.moe_fp4_fc1_act_q1": (
+            types.SimpleNamespace(
+                cute_dsl_sm12x_fc1_act_q1_nvfp4=(
+                    _with_reserved_sms if fc1_has_param else _without_reserved_sms
+                )
+            )
+        ),
+        "flashinfer.fused_moe.cute_dsl.blackwell_sm12x.moe_fp4_fc2_finalize": (
+            types.SimpleNamespace(
+                cute_dsl_sm12x_fc2_finalize_nvfp4=(
+                    _with_reserved_sms if fc2_has_param else _without_reserved_sms
+                )
+            )
+        ),
+        "flashinfer.fused_moe.cute_dsl.blackwell_sm12x.moe_fp4_q0_route_triton": (
+            types.SimpleNamespace(nvfp4_route_meta_triton=_route)
+        ),
+    }
+    monkeypatch.setattr(fi_utils, "has_flashinfer_cutedsl", lambda: True)
+    monkeypatch.setattr(fi_utils, "_get_submodule", submodules.get)
+    fi_utils.has_flashinfer_cutedsl_sm12x_moe_nvfp4.cache_clear()
+    try:
+        assert fi_utils.has_flashinfer_cutedsl_sm12x_moe_nvfp4() is expected
+    finally:
+        fi_utils.has_flashinfer_cutedsl_sm12x_moe_nvfp4.cache_clear()
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("dbo_on", "env_val", "expected_reserved", "expected_effective_grid"),
+    [
+        (False, None, None, 156),
+        (False, "8", None, 148),
+        (True, None, 8, 148),
+    ],
+)
+def test_sm12x_apply_forwards_none_when_dbo_disabled_so_env_applies(
+    monkeypatch: pytest.MonkeyPatch,
+    dbo_on: bool,
+    env_val: str | None,
+    expected_reserved: int | None,
+    expected_effective_grid: int,
+):
+    """When DBO is disabled, `apply()` must pass `reserved_sms=None` (not `0`)
+    so FlashInfer honors `FLASHINFER_MOE_RESERVED_SMS`."""
+    import os
+
+    from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
+    from vllm.model_executor.layers.fused_moe.experts import (
+        flashinfer_cutedsl_sm12x_moe as sm12x_mod,
+    )
+
+    if env_val is None:
+        monkeypatch.delenv("FLASHINFER_MOE_RESERVED_SMS", raising=False)
+    else:
+        monkeypatch.setenv("FLASHINFER_MOE_RESERVED_SMS", env_val)
+
+    num_sms = 156
+    recorded: list[tuple[str, int | None, int]] = []
+
+    def _effective_grid(reserved_sms: int | None) -> int:
+        res = (
+            int(os.environ.get("FLASHINFER_MOE_RESERVED_SMS", "0"))
+            if reserved_sms is None
+            else reserved_sms
+        )
+        return num_sms - res
+
+    class _ActivationType:
+        Swiglu = "swiglu"
+        Situ = "situ"
+        Relu2 = "relu2"
+
+    fc1_mod = types.SimpleNamespace(
+        ActivationType=_ActivationType,
+        out_sf_shape=lambda total_pairs, inter, e: (total_pairs, inter // 16),
+        select_tactic=lambda **_kw: ((16, 128, 128), True),
+        is_swapab=lambda _tile: False,
+        cute_dsl_sm12x_fc1_act_q1_nvfp4=lambda *args, reserved_sms=None, **kw: (
+            recorded.append(("fc1", reserved_sms, _effective_grid(reserved_sms)))
+        ),
+    )
+    fc2_mod = types.SimpleNamespace(
+        select_tile=lambda **_kw: (16, 128, 128),
+        is_swapab=lambda _tile: False,
+        cute_dsl_sm12x_fc2_finalize_nvfp4=lambda *args, reserved_sms=None, **kw: (
+            recorded.append(("fc2", reserved_sms, _effective_grid(reserved_sms)))
+        ),
+    )
+    q0_mod = types.SimpleNamespace(
+        Nvfp4RouteMetaWorkspace=lambda *args: args,
+        Nvfp4DecodeRouteMetaWorkspace=lambda *args: args,
+        nvfp4_route_meta_triton=lambda *args, **kw: None,
+        compute_padded_offset=lambda total_pairs, e, align: total_pairs,
+    )
+    monkeypatch.setattr(sm12x_mod, "_sm12x_modules", lambda: (fc1_mod, fc2_mod, q0_mod))
+    monkeypatch.setattr(sm12x_mod, "dbo_enabled", lambda *_a: dbo_on)
+
+    cfg = _make_moe_config(num_experts=4, topk=2, hidden_dim=128, inter_dim=128)
+    qcfg = FusedMoEQuantConfig.make(
+        quant_dtype="nvfp4",
+        w1_scale=torch.ones((4, 256, 8), dtype=torch.uint8),
+        w2_scale=torch.ones((4, 128, 8), dtype=torch.uint8),
+        a1_gscale=torch.ones((4,), dtype=torch.float32),
+        a2_gscale=torch.ones((4,), dtype=torch.float32),
+        g1_alphas=torch.ones((4,), dtype=torch.float32),
+        g2_alphas=torch.ones((4,), dtype=torch.float32),
+    )
+    experts = FlashInferCuteDSLSm12xExperts(cfg, qcfg)
+    experts.num_sms = num_sms
+
+    m = 4
+    ws13_shape, ws2_shape, out_shape = experts.workspace_shapes(
+        m, 256, 64, 2, 4, 4, None, MoEActivation.SILU
+    )
+    experts.apply(
+        output=torch.empty(out_shape, dtype=torch.bfloat16),
+        hidden_states=torch.zeros((m, 64), dtype=torch.uint8),
+        w1=torch.zeros((4, 256, 64), dtype=torch.uint8),
+        w2=torch.zeros((4, 128, 64), dtype=torch.uint8),
+        topk_weights=torch.ones((m, 2), dtype=torch.float32),
+        topk_ids=torch.zeros((m, 2), dtype=torch.int32),
+        activation=MoEActivation.SILU,
+        global_num_experts=4,
+        expert_map=None,
+        a1q_scale=torch.zeros((m, 8), dtype=torch.uint8),
+        a2_scale=None,
+        workspace13=torch.empty(ws13_shape, dtype=torch.bfloat16),
+        workspace2=torch.empty(ws2_shape, dtype=torch.bfloat16),
+        expert_tokens_meta=None,
+        apply_router_weight_on_input=False,
+    )
+    assert recorded == [
+        ("fc1", expected_reserved, expected_effective_grid),
+        ("fc2", expected_reserved, expected_effective_grid),
+    ]

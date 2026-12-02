@@ -167,6 +167,8 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsScheme):
                 layer.processed_weight_dims = (0, 1)
             if not self.is_static_input_scheme:
                 layer.input_scale = None
+            if isinstance(self.fp8_linear, CutlassFP8ScaledMMLinearKernel):
+                self.fp8_linear.process_weights_after_loading(layer)
             return
 
         if self.strategy == QuantizationStrategy.TENSOR:

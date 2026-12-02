@@ -19,7 +19,6 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-import vllm.model_executor.layers.attention  # noqa: F401
 import vllm.v1.attention.ops.dcp as dcp
 import vllm.v1.attention.ops.dcp_comm_calibration as cal_mod
 import vllm.v1.attention.ops.dcp_v_first_int8_rs as rs_mod
@@ -492,6 +491,7 @@ def test_int8_rs_preserves_lse_ag_overlap_and_fp8_forwarding(
         finally:
             cur_stream[0] = prev
 
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: cur_stream[0])
     monkeypatch.setattr(torch.cuda, "Stream", _mk_stream)
     monkeypatch.setattr(torch.cuda, "Event", _mk_event)
@@ -503,7 +503,9 @@ def test_int8_rs_preserves_lse_ag_overlap_and_fp8_forwarding(
         trace.append(("mla_bmm", cur_stream[0].name))
         return out if out is not None else torch.bmm(a, b)
 
-    monkeypatch.setattr(dcp, "mla_bmm", _fake_mla_bmm)
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.attention.b12x_mla_bmm.mla_bmm", _fake_mla_bmm
+    )
 
     class _FakeWs:
         max_tokens = 64
@@ -587,6 +589,7 @@ def test_cuda_communicator_destroy_closes_v_first_int8_rs_workspaces() -> None:
 
     comm = object.__new__(CudaCommunicator)
     comm.unique_name = "dcp:destroy_int8"
+    comm.world_size = 8
     for attr in (
         "pcie_dma_ring",
         "pynccl_comm",

@@ -1667,7 +1667,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     mqa_q = self.dcp_manager.query_gather(mqa_q)
         return mqa_q
 
-    def _use_sparse_mha(self, attn_metadata: "MLACommonMetadata") -> bool:
+    @staticmethod
+    def _use_sparse_mha(attn_metadata: "MLACommonMetadata") -> bool:
         prefill = attn_metadata.prefill
         return (
             prefill is not None

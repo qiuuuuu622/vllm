@@ -4,7 +4,9 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
+from contextlib import nullcontext
+from dataclasses import replace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -12,136 +14,183 @@ import torch
 import vllm.models.deepseek_v32.attention as attn_mod
 from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
 from vllm.config import CUDAGraphMode
-from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadata
+from vllm.forward_context import ForwardContext
+from vllm.model_executor.layers.attention.mla_attention import MLACommonMetadata
+from vllm.model_executor.layers.attention.sparse_mla_attention import (
+    SparseMLAPrefillMetadata,
+)
+from vllm.v1.attention.backends.mla.indexer import (
+    DeepSeekV32IndexerDecodeMetadata,
+    DeepseekV32IndexerMetadata,
+    DeepseekV32IndexerPrefillMetadata,
+)
+from vllm.v1.attention.backends.mla.indexer_overlap import IndexerOverlapPlan
+from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
 
 
-def _make_stub_attn(
-    *,
-    use_pcp: bool = False,
-    dcp_world_size: int = 8,
-    use_sparse_mha: bool = False,
-    dense_mha_layer: str = "",
-) -> attn_mod.DeepseekV32Attention:
-    attn = object.__new__(attn_mod.DeepseekV32Attention)
-    torch.nn.Module.__init__(attn)
-    attn.use_pcp = use_pcp
-    attn.indexer = SimpleNamespace(k_cache=SimpleNamespace(prefix="idx_k_0"))
-    attn.impl = SimpleNamespace(dcp_world_size=dcp_world_size)
-    attn._dense_mha_metadata_layer_name = dense_mha_layer
-    attn._use_sparse_mha = lambda _m: use_sparse_mha  # type: ignore[method-assign]
-    return attn
-
-
-def _make_decode_idx_meta(
-    *, num_decodes: int = 4, num_decode_tokens: int = 16, has_prefill: bool = False
-) -> DeepseekV32IndexerMetadata:
-    decode = SimpleNamespace()  # non-None decode stub
-    prefill = SimpleNamespace(chunks=[object()]) if has_prefill else None
-    meta = object.__new__(DeepseekV32IndexerMetadata)
-    meta.num_decodes = num_decodes
-    meta.num_decode_tokens = num_decode_tokens
-    meta.decode = decode  # type: ignore[assignment]
-    meta.prefill = prefill  # type: ignore[assignment]
-    return meta
-
-
-def test_overlap_decode_indexer_guards(monkeypatch: pytest.MonkeyPatch):
-    """Verify every safety guard for side-stream decode indexer overlap."""
-    monkeypatch.setattr(attn_mod.current_platform, "is_cuda", lambda: True)
-    monkeypatch.setattr(attn_mod, "dbo_enabled", lambda: False)
-    monkeypatch.setattr(attn_mod.envs, "VLLM_SPARSE_INDEXER_TP_SPLIT", False)
-
-    attn = _make_stub_attn()
-    idx_meta = _make_decode_idx_meta()
-    layer_meta = SimpleNamespace(
-        num_actual_tokens=16, shardq=None, dcp_prefill_gather=None
+@pytest.mark.parametrize(
+    "blocker",
+    [
+        None,
+        "cuda",
+        "use_pcp",
+        "shardq_active",
+        "tensor_parallel_scoring",
+        "num_decodes",
+        "num_decode_tokens",
+        "has_prefill_chunks",
+    ],
+)
+def test_overlap_plan_is_built_from_batch_eligibility(blocker):
+    batch = dict(
+        cuda=True,
+        use_pcp=False,
+        shardq_active=False,
+        tensor_parallel_scoring=False,
+        num_decodes=4,
+        num_decode_tokens=16,
+        has_prefill_chunks=False,
     )
-    fc = SimpleNamespace(
-        attn_metadata={"idx_k_0": idx_meta},
-        cudagraph_runtime_mode=CUDAGraphMode.FULL,
-    )
-
-    # Pure decode in FULL mode -> eligible.
-    assert (
-        attn._get_overlap_decode_indexer_metadata(True, True, layer_meta, fc)
-        is idx_meta
+    if blocker == "cuda":
+        batch[blocker] = False
+    elif blocker in ("num_decodes", "num_decode_tokens"):
+        batch[blocker] = 0
+    elif blocker is not None:
+        batch[blocker] = True
+    plan = IndexerOverlapPlan.for_batch(**batch)
+    assert plan is (
+        IndexerOverlapPlan.DECODE if blocker is None else IndexerOverlapPlan.DISABLED
     )
 
-    # Disabled on has_indexer=False, prepare_mqa_query=False, PCP, DBO, sparse_mha.
-    assert (
-        attn._get_overlap_decode_indexer_metadata(False, True, layer_meta, fc) is None
+
+@pytest.mark.parametrize(
+    "blocker",
+    [
+        None,
+        "dbo_active",
+        "compiling",
+        "piecewise_capture",
+        "attention_reads_sparse_indices",
+        "attention_has_tokens",
+        "attention_gathers_context",
+    ],
+)
+def test_overlap_plan_preserves_runtime_stream_constraints(blocker):
+    state = dict(
+        dbo_active=False,
+        compiling=False,
+        piecewise_capture=False,
+        attention_reads_sparse_indices=True,
+        attention_has_tokens=True,
+        attention_gathers_context=False,
     )
-    assert (
-        attn._get_overlap_decode_indexer_metadata(True, False, layer_meta, fc) is None
+    if blocker is not None:
+        state[blocker] = not state[blocker]
+    assert IndexerOverlapPlan.DECODE.permits_execution(**state) == (blocker is None)
+    assert not IndexerOverlapPlan.DISABLED.permits_execution(**state)
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        "planned",
+        "empty_prefill",
+        "mixed_prefill",
+        "disabled",
+        "dbo",
+        "piecewise",
+        "full_capture",
+        "mha",
+        "dense_skip",
+    ],
+)
+def test_attention_consumes_planned_decode_metadata(monkeypatch, state):
+    rows = torch.tensor([0, 1], dtype=torch.int32)
+    seq_lens = torch.tensor([16], dtype=torch.int32)
+    slots = torch.tensor([0], dtype=torch.int64)
+    blocks = torch.zeros((1, 1), dtype=torch.int32)
+    indexer = DeepseekV32IndexerMetadata(
+        seq_lens=seq_lens,
+        max_seq_len=16,
+        slot_mapping=slots,
+        num_decodes=1,
+        num_decode_tokens=1,
+        num_prefills=0,
+        num_prefill_tokens=0,
+        decode=DeepSeekV32IndexerDecodeMetadata(
+            block_table=blocks,
+            seq_lens=seq_lens,
+            decode_lens=torch.ones(1, dtype=torch.int32),
+            requires_padding=False,
+            schedule_metadata=torch.empty(0, dtype=torch.int32),
+        ),
+        overlap_plan=IndexerOverlapPlan.for_batch(
+            cuda=True,
+            use_pcp=False,
+            shardq_active=False,
+            tensor_parallel_scoring=False,
+            num_decodes=1,
+            num_decode_tokens=1,
+            has_prefill_chunks=False,
+        ),
     )
-    assert (
-        _make_stub_attn(use_pcp=True)._get_overlap_decode_indexer_metadata(
-            True, True, layer_meta, fc
+    if state == "disabled":
+        indexer = replace(indexer, overlap_plan=IndexerOverlapPlan.DISABLED)
+    elif state == "mixed_prefill":
+        indexer = replace(
+            indexer,
+            prefill=DeepseekV32IndexerPrefillMetadata(chunks=[object()]),  # type: ignore[list-item]
         )
-        is None
+    elif state == "empty_prefill":
+        indexer = replace(indexer, prefill=DeepseekV32IndexerPrefillMetadata(chunks=[]))
+    attention: MLACommonMetadata = MLACommonMetadata(
+        num_reqs=1,
+        max_query_len=1,
+        max_seq_len=16,
+        num_actual_tokens=1,
+        query_start_loc=rows,
+        slot_mapping=slots,
+        num_decodes=1,
+        num_decode_tokens=1,
+        num_prefills=0,
     )
-    assert (
-        _make_stub_attn(use_sparse_mha=True)._get_overlap_decode_indexer_metadata(
-            True, True, layer_meta, fc
-        )
-        is None
+    dense_attention = replace(
+        attention,
+        num_decodes=0,
+        num_decode_tokens=0,
+        num_prefills=1,
+        prefill=SparseMLAPrefillMetadata(
+            block_table=blocks,
+            query_start_loc=rows,
+            max_query_len=1,
+            route=SparseMLAPrefillRoute.DENSE_MHA,
+        ),
     )
-    monkeypatch.setattr(attn_mod, "dbo_enabled", lambda: True)
-    assert attn._get_overlap_decode_indexer_metadata(True, True, layer_meta, fc) is None
-    monkeypatch.setattr(attn_mod, "dbo_enabled", lambda: False)
-
-    # Disabled on prefill / mixed batch / shardq / dcp_prefill_gather / zero tokens.
-    fc_prefill = SimpleNamespace(
-        attn_metadata={"idx_k_0": _make_decode_idx_meta(has_prefill=True)},
-        cudagraph_runtime_mode=CUDAGraphMode.NONE,
+    context = ForwardContext(
+        no_compile_layers={},
+        attn_metadata={"indexer": indexer, "dense": dense_attention},
+        slot_mapping={},
+        cudagraph_runtime_mode=(
+            CUDAGraphMode.FULL if state == "full_capture" else CUDAGraphMode.PIECEWISE
+        ),
     )
-    assert (
-        attn._get_overlap_decode_indexer_metadata(True, True, layer_meta, fc_prefill)
-        is None
-    )
-    for bad_layer_meta in (
-        SimpleNamespace(num_actual_tokens=0, shardq=None, dcp_prefill_gather=None),
-        SimpleNamespace(num_actual_tokens=16, shardq=object(), dcp_prefill_gather=None),
-        SimpleNamespace(num_actual_tokens=16, shardq=None, dcp_prefill_gather=object()),
+    monkeypatch.setattr(attn_mod, "dbo_enabled", lambda: state == "dbo")
+    # Exercise vLLM's capture lifecycle with CUDA's native graph mocked.
+    capture = state in ("piecewise", "full_capture")
+    with (
+        patch("torch.cuda.CUDAGraph"),
+        patch("torch.cuda.is_current_stream_capturing", return_value=capture),
+        BreakableCUDAGraphCapture() if capture else nullcontext(),
     ):
-        assert (
-            attn._get_overlap_decode_indexer_metadata(True, True, bad_layer_meta, fc)
-            is None
+        selected = attn_mod.DeepseekV32Attention._get_overlap_decode_indexer_metadata(
+            "indexer",
+            True,
+            dense_attention if state == "mha" else attention,
+            context,
+            "dense" if state == "dense_skip" else "",
         )
-
-    # Disabled during piecewise BreakableCUDAGraphCapture, allowed in FULL capture.
-    fake_cap = SimpleNamespace(_capturing=True)
-    monkeypatch.setattr(
-        BreakableCUDAGraphCapture, "current", classmethod(lambda cls: fake_cap)
-    )
-    fc_pw = SimpleNamespace(
-        attn_metadata={"idx_k_0": idx_meta},
-        cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE,
-    )
-    assert (
-        attn._get_overlap_decode_indexer_metadata(True, True, layer_meta, fc_pw) is None
-    )
-    assert (
-        attn._get_overlap_decode_indexer_metadata(True, True, layer_meta, fc)
-        is idx_meta
-    )
-    monkeypatch.setattr(
-        BreakableCUDAGraphCapture, "current", classmethod(lambda cls: None)
-    )
-
-    # Disabled when VLLM_SPARSE_INDEXER_TP_SPLIT=1 with dcp_world_size==1 and TP>1.
-    monkeypatch.setattr(attn_mod.envs, "VLLM_SPARSE_INDEXER_TP_SPLIT", True)
-    monkeypatch.setattr(attn_mod, "get_tensor_model_parallel_world_size", lambda: 8)
-    assert (
-        _make_stub_attn(dcp_world_size=1)._get_overlap_decode_indexer_metadata(
-            True, True, layer_meta, fc
-        )
-        is None
-    )
-    # Still allowed when dcp_world_size > 1 (TP split only applies when DCP=1).
-    assert (
-        attn._get_overlap_decode_indexer_metadata(True, True, layer_meta, fc)
-        is idx_meta
+    assert selected is (
+        indexer if state in ("planned", "empty_prefill", "full_capture") else None
     )
 
 

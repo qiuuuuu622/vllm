@@ -37,10 +37,8 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     per_token_group_quant_fp8,
 )
-from vllm.model_executor.layers.sparse_attn_indexer import (
-    SparseAttnIndexer,
-    _merge_dcp_topk_global,
-)
+from vllm.model_executor.layers.sparse_attn_indexer import SparseAttnIndexer
+from vllm.model_executor.layers.sparse_indexer.dcp_aggregate import DcpTopkAggregator
 from vllm.models.kimi_k3.common.dsa_cache import KimiK3IndexerCache
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 from vllm.triton_utils import tl, triton
@@ -349,8 +347,8 @@ def _fp4_indexer(
                 _select(logits, row_ends, selected, score_rows[start:end])
             else:
                 _select(logits, row_ends, selected)
-                _merge_dcp_topk_global(
-                    logits, selected, out.shape[1], dcp_rank, dcp_world_size, interleave
+                DcpTopkAggregator(dcp_rank, dcp_world_size, interleave).merge(
+                    logits, selected, out.shape[1]
                 )
 
 

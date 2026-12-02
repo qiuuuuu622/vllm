@@ -26,12 +26,6 @@ from vllm.v1.worker.ubatching import dbo_comm_handoff
 DCP_TOPK_U16_SENTINEL = 0xFFFF
 DCP_TOPK_U20_SENTINEL = 0xFFFFF
 _U20_BLOCK_GROUPS = 64
-# Below `dma_ring.sharded_min_bytes` (e.g. 8 MiB), when PCIe IPC is unavailable
-# (e.g. DBO or `cudagraph_mode=NONE`) and the calibrated DMA ring beats NCCL at
-# its floor, route >= 256 KiB indexer KV / winning-ID gathers over the DMA ring
-# to avoid falling back to slow PCIe host-SHM NCCL.
-_DMA_RING_SUBFLOOR_MIN_BYTES = 256 << 10
-
 WireFormat = Literal["u16", "u20", "i32"]
 
 
@@ -439,67 +433,6 @@ def unpack_topk_u20(
     return out
 
 
-def _pcie_ipc_accepts_ag(comm: Any, inp: torch.Tensor, out: torch.Tensor) -> bool:
-    if inp.dim() < 2 or out.dim() < 2:
-        return False
-    inp_2d = inp.view(inp.shape[0], -1)
-    out_2d = out.view(out.shape[0], -1)
-    sp_comm = getattr(comm, "fi_pcie_ipc_ar_comm", None)
-    if sp_comm is not None and sp_comm.should_use_all_gather(inp_2d, out_2d):
-        return True
-    ag_comm = getattr(comm, "fi_pcie_ipc_ag_comm", None)
-    return bool(ag_comm is not None and ag_comm.should_use(inp_2d, out_2d))
-
-
-def _subfloor_dma_ring_all_gather(
-    dcp_group: Any,
-    out: torch.Tensor,
-    inp: torch.Tensor,
-) -> tuple[Any, torch.Tensor, torch.Tensor] | None:
-    """Return `(dma_ring.all_gather, inp_bf16, out_bf16)` for 256 KiB..floor
-    indexer gathers when PCIe IPC does not apply and the DMA ring beats NCCL."""
-    if (
-        not inp.is_cuda
-        or not out.is_cuda
-        or not inp.is_contiguous()
-        or not out.is_contiguous()
-        or torch.cuda.is_current_stream_capturing()
-    ):
-        return None
-    comm = getattr(dcp_group, "device_communicator", None)
-    if comm is None:
-        return None
-    dma_ring = getattr(comm, "pcie_dma_ring", None)
-    if dma_ring is None or getattr(dma_ring, "disabled", True):
-        return None
-    sharded_min = int(getattr(dma_ring, "sharded_min_bytes", 0))
-    world_size = int(getattr(dma_ring, "world_size", 0))
-    full_bytes = out.nbytes
-    if (
-        sharded_min <= 0
-        or world_size <= 1
-        or not (_DMA_RING_SUBFLOOR_MIN_BYTES <= full_bytes < sharded_min)
-        or full_bytes > int(getattr(dma_ring, "max_numel", 0)) * 2
-        or full_bytes != inp.nbytes * world_size
-        or full_bytes % (world_size * 16) != 0
-        or (inp.storage_offset() * inp.element_size()) % 2 != 0
-        or (out.storage_offset() * out.element_size()) % 2 != 0
-    ):
-        return None
-    if _pcie_ipc_accepts_ag(comm, inp, out):
-        return None
-    from vllm.v1.worker.ubatching import dbo_enabled
-
-    if not dbo_enabled():
-        curves = getattr(dma_ring, "curves", None)
-        curve = curves.get("all_gather") if isinstance(curves, dict) else None
-        if curve is not None and curve.lookup(sharded_min) != "dma_ring":
-            return None
-    inp_words = inp.reshape(-1).view(torch.uint8).view(torch.bfloat16)
-    out_words = out.reshape(-1).view(torch.uint8).view(torch.bfloat16)
-    return dma_ring.all_gather, inp_words, out_words
-
-
 def dcp_all_gather_into(
     dcp_group: Any,
     out: torch.Tensor,
@@ -508,14 +441,6 @@ def dcp_all_gather_into(
     use_handoff: bool = False,
 ) -> None:
     """Dim-0 `all_gather_into` over PCIe IPC, DMA ring (incl. sub-floor), or NCCL."""
-    subfloor = _subfloor_dma_ring_all_gather(dcp_group, out, inp)
-    if subfloor is not None:
-        ring_ag, inp_words, out_words = subfloor
-        if use_handoff:
-            dbo_comm_handoff(ring_ag, inp_words, out=out_words)
-        else:
-            ring_ag(inp_words, out=out_words)
-        return
     if use_handoff:
         dbo_comm_handoff(dcp_group.all_gather_into, out, inp)
     else:

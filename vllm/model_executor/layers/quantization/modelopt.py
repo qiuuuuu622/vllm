@@ -3432,6 +3432,8 @@ class ModelOptLinearMethod(LinearMethodBase):
                 )
             if self.spec.weight in (kFp8StaticTensorSym, kFp8StaticTokenSym):
                 layer.processed_weight_dims = (0, 1)
+                if isinstance(self.kernel, CutlassFP8ScaledMMLinearKernel):
+                    self.kernel.process_weights_after_loading(layer)
             elif self.spec.weight == kFp8Static128BlockSym:
                 logical_out = layer.output_size_per_partition
                 if logical_out % 128:

@@ -666,7 +666,7 @@ class StableTopKFromPingPongRankMajorKernel(
             vllm_config.attention_config.resolve_indexer_logits_dtype("float32"),
         )
         use_pdl = current_platform.is_arch_support_pdl()
-        from vllm.model_executor.layers.sparse_attn_indexer import (
+        from vllm.model_executor.kernels.attention.dsa.dcp_topk_plan import (
             dcp_topk_compact_wire_spec,
         )
 
