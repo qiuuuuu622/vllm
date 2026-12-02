@@ -4125,6 +4125,7 @@ def test_worker_dcp_block_owned_writes_the_entries_of_dcp1(
     from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
     from vllm.v1.kv_cache_interface import KVCacheConfig, MLAAttentionSpec
 
+    monkeypatch.setenv("VLLM_SSM_CONV_STATE_LAYOUT", "DS")
     tp_size, block = 4, 16
     store = MagicMock()
     store.setup.return_value = 0
@@ -5069,6 +5070,9 @@ def _make_bare_worker(
     worker.can_put = kv_role in ("kv_producer", "kv_both") or save_decode_cache
     worker._capacity_only = False
     worker._selective_lease = None
+    worker._local_layer_regions = {}
+    worker._local_attention_tensors = {}
+    worker._local_attention_specs = {}
     worker.block_size = block_size
     worker._is_hma_required = False
     worker.tp_rank = 0
