@@ -19,10 +19,6 @@ from ._fp8_ptpc_ptx import (
     store_partials,
 )
 
-_SmemAllocator = getattr(
-    getattr(cutlass, "memory", None), "SmemAllocator", cutlass.utils.SmemAllocator
-)
-
 
 @cute.kernel
 def fp8_ptpc_mainloop(
@@ -51,7 +47,7 @@ def fp8_ptpc_mainloop(
     g = lane // 4
     q = lane % 4
 
-    smem = _SmemAllocator()
+    smem = cutlass.memory.SmemAllocator()
     storage = smem.allocate(Storage)
     base_smem = Int32(storage.buf.data_ptr().toint())
 

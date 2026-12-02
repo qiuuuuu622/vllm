@@ -969,7 +969,7 @@ class DecodeTopK:
             sample: cute.struct.MemRange[Uint16, SAMPLES]
             g_key: cute.struct.MemRange[Uint16, CAPACITY]
 
-        shared = cutlass.utils.SmemAllocator().allocate(Shared)
+        shared = cutlass.memory.SmemAllocator().allocate(Shared)
 
         def view(member, size):
             return cute.make_tensor(member.data_ptr(), cute.make_layout(size))

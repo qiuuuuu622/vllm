@@ -190,6 +190,9 @@ class DraftModelSpeculator(BaseSpeculator):
     # This rank's vocabulary partition when drafting is vocab-sharded.
     # Resolved in load_model.
     vocab_shard_info: VocabShardInfo | None = None
+    # Whether the draft embeds prompt tokens, so multimodal prompt positions
+    # need the target's embeddings.
+    embeds_prompt_tokens: bool = True
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         assert vllm_config.speculative_config is not None
@@ -373,7 +376,10 @@ class DraftModelSpeculator(BaseSpeculator):
         for layer_name in self.draft_attn_layer_names:
             all_attn_layers[layer_name].is_draft_layer = True
 
-        target_supports_mm = self.vllm_config.model_config.supports_multimodal_inputs
+        target_supports_mm = (
+            self.embeds_prompt_tokens
+            and self.vllm_config.model_config.supports_multimodal_inputs
+        )
         draft_supports_mm = supports_multimodal_embeddings(self.model)
         self.supports_mm_inputs = target_supports_mm and draft_supports_mm
         if target_supports_mm and not draft_supports_mm:

@@ -235,7 +235,7 @@ class FusedAddMulticastSkinnyGemm:
             (num_rows, outputs_per_block, num_warps),
             stride=(outputs_per_block * num_warps, num_warps, 1),
         )
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         partials = smem.allocate_tensor(
             Float32,
             smem_layout,

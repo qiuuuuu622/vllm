@@ -356,9 +356,7 @@ class MuseSparkTopKWeightAndReduce(mk.TopKWeightAndReduce):
                 out[rank * per_rank : rank * per_rank + owned].copy_(out_local[:owned])
             return
         if gather_in_place:
-            dist.all_gather_into_tensor(
-                out, out_local, group=get_tp_group().device_group
-            )
+            dist.all_gather_single(out, out_local, group=get_tp_group().device_group)
             return
         gathered = tensor_model_parallel_all_gather(out_local, dim=0)
         out.copy_(gathered[:num_tokens])

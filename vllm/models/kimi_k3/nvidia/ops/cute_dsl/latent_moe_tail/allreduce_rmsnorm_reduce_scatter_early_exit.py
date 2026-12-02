@@ -621,7 +621,7 @@ class AllReduceRMSNormWithReduceScatterEarlyExit:
                 init_val=Float32(0.0),
                 reduction_profile=0,
             )
-            smem = cutlass.utils.SmemAllocator()
+            smem = cutlass.memory.SmemAllocator()
             cluster_sums = smem.allocate_tensor(
                 Float32,
                 cute.make_layout((2 * self.cluster_ctas * self.warps,)),

@@ -638,7 +638,7 @@ class Fp8Gemv:
         tile = block * self.warps_n + wn
         first = split * self.cta_groups + wk * groups
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(Storage)
         x_base = Int32(storage.buf.data_ptr().toint())
         scale_base = Int32(storage.scale.data_ptr().toint())

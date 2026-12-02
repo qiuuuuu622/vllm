@@ -256,7 +256,7 @@ class KdaFusedWS:
             count = Int32(total_items * (cta + 1) // self.ctas) - first
             stride = Int32(1)
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         page = alloc(smem, Float32, K * K, align=1024)
         conv_type: cutlass.Constexpr = conv_state.element_type
         xv_s = alloc(

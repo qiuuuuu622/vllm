@@ -27,7 +27,7 @@ import torch
 from cutlass import Float32, Int32, Int64, Uint32
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
-from cutlass.utils import SmemAllocator
+from cutlass.memory import SmemAllocator
 
 from vllm.cute_utils.cvt import fp32x2_to_bf16x2
 

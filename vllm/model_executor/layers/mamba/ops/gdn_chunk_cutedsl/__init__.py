@@ -76,7 +76,7 @@ class PrepMetaKernel:
                 cu_num_chunks += lower
 
         # cross-warp cumsum (CTA-wide)
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         warp_num_chunks = smem.allocate_array(Int32, num_warps)
         if lane_id == 31:
             warp_num_chunks[warp_id] = cu_num_chunks

@@ -1263,7 +1263,7 @@ def all_reduce_batch_invariant(
     x = input_.contiguous()
     numel = x.numel()
     gathered = torch.empty((world_size, numel), dtype=x.dtype, device=x.device)
-    dist.all_gather_into_tensor(gathered, x.view(-1), group=group)
+    dist.all_gather_single(gathered, x.view(-1), group=group)
 
     out = torch.empty_like(x)
     BLOCK_SIZE = 1024

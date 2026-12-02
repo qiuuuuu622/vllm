@@ -82,7 +82,7 @@ class OprojProducer:
     @cute.jit
     def allocate(self, batches: cutlass.Constexpr[int]):
         nt, gt, ng = self.schedule(batches)
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         red = alloc(smem, Float32, (gt, 4, self.parts, 8, 20))
         rows = nt * 8 if self.shared_x else 0
         if cutlass.const_expr(self.group_tiles):
@@ -396,7 +396,7 @@ class OprojUmma(OprojProducer):
         x, weight = args[0], args[1]
         n, stage, stages, columns = self.geometry(x.shape[0])
         tid, warp, _, cta = thread()
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         ring = alloc(smem, Uint8, stages * stage, 1024)
         bars = alloc(smem, Uint64, 2 * stages + 1, 8)
         tmem_slot = alloc(smem, Uint32, 1)

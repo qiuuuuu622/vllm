@@ -2600,7 +2600,7 @@ class MLADCPManager:
             self._kv_gather = direct_workspace.gather
         else:
             self._kv_gather = functools.partial(
-                torch.distributed.all_gather_into_tensor,
+                torch.distributed.all_gather_single,
                 group=self.group.device_group,
             )
 

@@ -227,7 +227,7 @@ class SharedUmma(SharedBase):
         tid, warp, lane, cta = thread()
         rank = cta % self.ks
         stages, stage = self.stages, self.stage
-        smem = c.utils.SmemAllocator()
+        smem = c.memory.SmemAllocator()
         ring = alloc(smem, c.Uint8, stages * stage, 1024).iterator
         received = alloc(smem, Float32, self.received // 4, 16).iterator
         staged = alloc(smem, c.BFloat16, self.n * self.width, 16)  # owned h rows
@@ -556,7 +556,7 @@ class SharedDown(SharedBase):
         h, maps = args[0:2]
         tid, warp, lane, cta = thread()
         stages, columns = self.stages, self.columns
-        smem = c.utils.SmemAllocator()
+        smem = c.memory.SmemAllocator()
         image = alloc(smem, c.Uint8, self.image, 1024).iterator
         ring = alloc(smem, c.Uint8, stages * 8192, 1024).iterator
         staging = alloc(smem, c.Uint8, self.n * 68 * 4, 16).iterator

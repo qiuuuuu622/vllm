@@ -1051,9 +1051,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             *self.workspace_specs
         )
         gathered_kv = gathered_kv_workspace[: self.dcp_world_size * shard_rows]
-        dist.all_gather_into_tensor(
-            gathered_kv, shard, group=get_dcp_group().device_group
-        )
+        dist.all_gather_single(gathered_kv, shard, group=get_dcp_group().device_group)
 
         tokens = chunk.tokens_slice
         topk_indices, topk_length = triton_convert_req_index_to_global_index(

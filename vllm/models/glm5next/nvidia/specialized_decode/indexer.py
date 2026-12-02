@@ -128,7 +128,7 @@ class _ProjectionKernel:
         rank = block % self.split
         b = cute.make_rmem_tensor(cute.make_layout((self.span // 8,)), Uint32)
         self.load_weights(w, b, cta, rank, warp, lane)
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         partial = alloc(smem, Float32, (self.warps, self.tiles, 32, 4))
         sums = alloc(smem, Float32, (self.tokens * ROWS,))
 
@@ -255,7 +255,7 @@ class _ProjectionKernel:
         threads = 32 * self.warps
         b = cute.make_rmem_tensor(cute.make_layout((self.span // 8,)), Uint32)
         self.load_weights(w, b, cta, 0, warp, lane)
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         partial = alloc(smem, Float32, (self.warps, self.tiles, 32, 4))
         scales = alloc(smem, Float32, (self.tokens,))
         values = alloc(smem, Float32, (self.tokens * ROWS,))

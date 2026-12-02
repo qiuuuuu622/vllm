@@ -276,7 +276,7 @@ class MoeTail:
         group, row_cluster = cluster // self.nc, cluster % self.nc
         token0, row0 = group * self.tokens, row_cluster * 32
         local_tokens = min(self.tokens, self.batch - token0)
-        allocator = cutlass.utils.SmemAllocator()
+        allocator = cutlass.memory.SmemAllocator()
         sw = alloc(allocator, BFloat16, 32 * self.cols, 128)
         sg = alloc(allocator, BFloat16, self.cols)
         sx = alloc(allocator, BFloat16, self.tokens * self.cols)
@@ -533,7 +533,7 @@ class WaveMoeTail(MoeTail):
         owns = lambda s: owner if s == 0 else q < lines * batch - 16 * s
         rs_lane = lambda g: (lane >= 28) & owns(g) & (rs_j < 8)
         align = 1024 if self.umma else 128
-        sm = alloc(cutlass.utils.SmemAllocator(), Uint8, self.smem, align).iterator
+        sm = alloc(cutlass.memory.SmemAllocator(), Uint8, self.smem, align).iterator
         groups = [self.group_smem(sm, g) for g in range(n)]
         owned = [self.line_smem(sm, s) for s in range(self.slots)]
         squares = view(sm, self.offsets[1], Float32, self.squares)

@@ -244,8 +244,12 @@ class RoutedExpertGemm:
         self.smem_alloc_b_dtype = (
             cutlass.Int8 if self.mxf8f6f4 and self.b_dtype.width < 8 else self.b_dtype
         )
-        self.a_major_mode = cutlass.utils.LayoutEnum.from_tensor(a).mma_major_mode()
-        self.b_major_mode = cutlass.utils.LayoutEnum.from_tensor(b).mma_major_mode()
+        self.a_major_mode = cutlass.tensor_utils.LayoutEnum.from_tensor(
+            a
+        ).mma_major_mode()
+        self.b_major_mode = cutlass.tensor_utils.LayoutEnum.from_tensor(
+            b
+        ).mma_major_mode()
         self._setup_attributes()
         tiled_mma = self._tiled_mma((self.cta_m, self.cta_n))
         tile_mnk = (self.cta_m, self.cta_n, self.cta_k)
@@ -404,7 +408,7 @@ class RoutedExpertGemm:
             # buffer per item parity.
             epi_exchange: cute.struct.MemRange[cutlass.Float32, 2 * 4 * TILE]
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(SharedStorage)
         # The A and B load warps each arrive once per stage; the MMA warp
         # releases a stage with one commit.
@@ -601,7 +605,7 @@ class RoutedExpertGemm:
             # its warp's 32 (s = lane / 4), two columns each.
             copy_atom_t2r = sm100_utils.get_tmem_load_op(
                 (self.cta_m, self.cta_n, self.cta_k),
-                cutlass.utils.LayoutEnum.COL_MAJOR,
+                cutlass.tensor_utils.LayoutEnum.COL_MAJOR,
                 cutlass.BFloat16,
                 self.acc_dtype,
                 (self.cta_m, self.cta_n),

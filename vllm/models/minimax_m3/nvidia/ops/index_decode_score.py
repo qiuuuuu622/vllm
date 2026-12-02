@@ -159,7 +159,7 @@ class IndexDecodeScoreKernel:
         Q_TILES = cute.ceil_div(BLOCK_Q, MMA_N)
         EPI_Q = Q_TILES * MMA_N
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         sK = smem.allocate_tensor(
             dtype,
             K_tma.smem_layout.outer,

@@ -84,7 +84,7 @@ class KdaCommitF32:
         tid, _, _ = cute.arch.thread_idx()
         head, request, layer = cute.arch.block_idx()
         warp, lane = tid // 32, tid % 32
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         keys = alloc(smem, Float32, (Q, K))  # kn_t
         suffix = alloc(smem, Float32, (Q + 1, K))  # P_t; row Q: D_n
         suffix_b = alloc(smem, Float32, (Q + 1, K))  # the same for S_m (align)

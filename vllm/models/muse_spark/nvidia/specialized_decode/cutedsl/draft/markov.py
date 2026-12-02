@@ -43,7 +43,6 @@ from typing import Any, NamedTuple
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-import cutlass.utils as cu_utils
 import torch
 from cutlass import Float32, Int32, Int64, Uint32, const_expr
 from cutlass._mlir.dialects import llvm
@@ -837,7 +836,7 @@ class _StepKernel:
         r, blk, _ = cute.arch.block_idx()
         warp = tidx // WARP
         lane = tidx % WARP
-        smem = cu_utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         warp_values = smem.allocate_array(Uint32, 4)
         warp_indices = smem.allocate_array(Uint32, 4)
         word = smem.allocate_array(Uint32, 4)

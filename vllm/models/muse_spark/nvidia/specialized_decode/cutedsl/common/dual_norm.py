@@ -40,7 +40,6 @@ from typing import NamedTuple
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-import cutlass.utils as cu_utils
 import torch
 from cutlass import BFloat16, Float32, Int32, Int64, const_expr
 from cutlass.cute.runtime import make_fake_compact_tensor
@@ -355,7 +354,7 @@ class _DualNormKernel:
         constants = self.constants
         tidx, _, _ = cute.arch.thread_idx()
         token, cy, _ = cute.arch.block_idx()
-        smem = cu_utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         mbar = smem.allocate_array(cutlass.Int64, num_elems=2)
         buf = smem.allocate_tensor(
             Float32, cute.make_layout((4, NSLOT * 2), stride=(1, 4)), byte_alignment=16

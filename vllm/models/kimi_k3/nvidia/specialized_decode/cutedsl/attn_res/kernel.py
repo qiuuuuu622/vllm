@@ -133,7 +133,7 @@ class ClusterAttnRes:
         delta, prefix, blocks, norm, query, out_norm, output, eps, out_eps = args[0:9]
         rank, token, _ = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()
-        bufs = self.setup(cutlass.utils.SmemAllocator())
+        bufs = self.setup(cutlass.memory.SmemAllocator())
         cute.arch.cluster_arrive_relaxed()
         cute.arch.griddepcontrol_launch_dependents()
         state = self.state()

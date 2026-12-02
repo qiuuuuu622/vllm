@@ -411,7 +411,7 @@ class DecodeTopK:
                                 gPickKeys[chunk * k + first + j] = keys[j]
                                 gPicks[chunk * k + first + j] = low + first + j
         if count > k:
-            smem = cutlass.utils.SmemAllocator()
+            smem = cutlass.memory.SmemAllocator()
             storage = smem.allocate(Storage)
             hist = storage.hist.get_tensor(cute.make_layout(BINS))
             sums = storage.sums.get_tensor(cute.make_layout(2 * WARPS))

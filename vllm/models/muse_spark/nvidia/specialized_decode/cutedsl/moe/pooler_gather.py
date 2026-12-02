@@ -352,7 +352,7 @@ class _AllGatherNormQuantDeviceKernel:
             self.enable_pdl,
         )
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         slots = smem.allocate_array(Float32, self.cluster_size * self.warps)
         x = packed_u32x4_to_bf16x8(packed.load()).to(Float32)
         cute.arch.cluster_wait()

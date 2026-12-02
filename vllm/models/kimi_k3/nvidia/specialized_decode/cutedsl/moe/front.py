@@ -209,7 +209,7 @@ class RouteSitu:
         """Exact top16 by threads [0, 256): candidates at or above the 16th largest
         lane-group maximum are compacted and ranked by an unrolled 64-way compare."""
         warp, lane = tid // 32, tid % 32
-        smem = c.utils.SmemAllocator()
+        smem = c.memory.SmemAllocator()
         km = alloc(smem, Uint32, (8, 32))
         cand, dense = (alloc(smem, Uint64, shape) for shape in ((8, 128), 64))
         sig = alloc(smem, c.Float32, 1024)

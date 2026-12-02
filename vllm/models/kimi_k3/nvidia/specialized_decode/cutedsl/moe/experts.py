@@ -1930,7 +1930,7 @@ class ExpertsKernel(ExpertsGeometry):
         if cutlass.const_expr(self.prefetch):
             table, scalars = scalars[-1], scalars[:-1]
         tid, warp, lane, cta = thread()
-        sm = alloc(cutlass.utils.SmemAllocator(), Uint8, self.smem_bytes, 1024)
+        sm = alloc(cutlass.memory.SmemAllocator(), Uint8, self.smem_bytes, 1024)
         tmem_base = self.initialize(sm, maps, batch)
         if cutlass.const_expr(not self.grouped):
             self.clear_table(sm)
@@ -2026,7 +2026,7 @@ class ExpertsGroupKernel(ExpertsKernel):
         ids, workspace, batch = args
         tid = thread()[0]
         tables = self.table_base + 20 * self.unit_cap
-        sm = alloc(cutlass.utils.SmemAllocator(), Uint8, tables + 16, 1024)
+        sm = alloc(cutlass.memory.SmemAllocator(), Uint8, tables + 16, 1024)
         units = view(sm.iterator, tables, Int32, 3)
         if cutlass.const_expr(self.early):
             cute.arch.griddepcontrol_launch_dependents()

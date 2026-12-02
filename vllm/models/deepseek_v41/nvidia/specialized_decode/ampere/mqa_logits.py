@@ -278,7 +278,7 @@ class MqaLogits:
         tile_begin = split * per_cta
         tile_end = cutlass.min(tile_begin + per_cta, tiles)
         if tile_begin < tile_end:
-            smem = cutlass.utils.SmemAllocator()
+            smem = cutlass.memory.SmemAllocator()
             storage = smem.allocate(Storage)
             sQ = storage.q.get_tensor(q_layout)
             sK = storage.k.get_tensor(k_layout)

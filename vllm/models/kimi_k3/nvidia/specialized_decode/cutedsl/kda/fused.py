@@ -146,7 +146,7 @@ class KdaFused:
                     output[token + t, head * K + row0 + tid] = BFloat16(0)
             cute.arch.griddepcontrol_launch_dependents()
         else:
-            smem = cutlass.utils.SmemAllocator()
+            smem = cutlass.memory.SmemAllocator()
             staged = alloc(smem, Float32, (RPT * KCH, THREADS, 4), align=128)
             xvec = alloc(smem, Float32, (2 * T, K))  # Gamma_t k_t, Gamma_t q_t
             kp = alloc(smem, Float32, (RQ, K))  # replay: kn_t * P_t
