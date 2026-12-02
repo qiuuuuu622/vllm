@@ -15,9 +15,9 @@ _ALL_GATHERV_PACK_DMA_MAX_BYTES = 32 << 20
 
 class GatherFallback(Protocol):
     @overload
-    def __call__(self, inputs: list[torch.Tensor]) -> list[torch.Tensor]: ...
+    def __call__(self, inputs: list[torch.Tensor], /) -> list[torch.Tensor]: ...
     @overload
-    def __call__(self, inputs: torch.Tensor) -> torch.Tensor: ...
+    def __call__(self, inputs: torch.Tensor, /) -> torch.Tensor: ...
 
 
 class UniformAllGather:
@@ -26,50 +26,71 @@ class UniformAllGather:
     def __init__(
         self,
         router: PcieCollectiveRouter,
-        context: TransportContext,
         fallback: GatherFallback,
+        *,
+        world_size: int | None = None,
     ) -> None:
         self.router = router
-        self.world_size = router.world_size
-        self.context = context
+        self.world_size = router.world_size if world_size is None else world_size
         self.fallback = fallback
 
-    def gather(self, inputs: list[torch.Tensor]) -> list[torch.Tensor]:
-        outputs = [self.router.ipc_gather(t, self.context) for t in inputs]
-        indices = [i for i, out in enumerate(outputs) if out is None]
-        remaining = [inputs[i] for i in indices]
-        if not remaining:
-            return [out for out in outputs if out is not None]
-        eligible = [self.router.can_dma_gather(t, self.context) for t in remaining]
+    def gather(
+        self, inputs: list[torch.Tensor], context: TransportContext
+    ) -> list[torch.Tensor]:
+        has_ipc = self.router.has_ipc and context is TransportContext.SM_FREE
+        if has_ipc:
+            outputs: list[torch.Tensor | None] = [
+                self.router.ipc_gather(t, context) for t in inputs
+            ]
+            indices = [i for i, out in enumerate(outputs) if out is None]
+            remaining = [inputs[i] for i in indices]
+            if not remaining:
+                return [out for out in outputs if out is not None]
+        else:
+            outputs = [None] * len(inputs)
+            indices = list(range(len(inputs)))
+            remaining = inputs
+
+        if len(remaining) == 1:
+            t = remaining[0]
+            out = self.router.dma_gather(t, context)
+            if out is None:
+                out = self.fallback(t)
+            outputs[indices[0]] = out
+            return [o for o in outputs if o is not None]
+
+        eligible = (
+            [self.router.can_dma_gather(t, context) for t in remaining]
+            if self.router.dma_ring is not None
+            else [False] * len(remaining)
+        )
         num_dma = sum(eligible)
         pack = (
-            self._should_pack_non_dma(
-                remaining, allow_dma=True, has_ipc=self.router.has_ipc
-            )
+            self._should_pack_non_dma(remaining, allow_dma=True, has_ipc=has_ipc)
             if num_dma == 0
             else (
-                (num_dma >= 2 or self.context is TransportContext.SM_CONTENDED_DBO)
+                (num_dma >= 2 or context is TransportContext.SM_CONTENDED_DBO)
                 and self._can_pack_all_gather(remaining)
                 and self._packed_all_gather_total_bytes(remaining)
                 <= _ALL_GATHERV_PACK_DMA_MAX_BYTES
             )
         )
         if pack:
-            gathered = self._packed_all_gather_dim0(remaining, allow_dma=True)
+            gathered = self._packed_all_gather_dim0(remaining, context, allow_dma=True)
             for i, out in zip(indices, gathered):
                 outputs[i] = out
         else:
             fallback_indices = []
             for i, tensor, use_dma in zip(indices, remaining, eligible):
                 if use_dma:
-                    outputs[i] = self.router.dma_gather(tensor, self.context)
+                    outputs[i] = self.router._dma_gather_unchecked(tensor)
                 if outputs[i] is None:
                     fallback_indices.append(i)
             tensors = [inputs[i] for i in fallback_indices]
-            if self._should_pack_non_dma(
-                tensors, allow_dma=False, has_ipc=self.router.has_ipc
-            ):
-                gathered = self._packed_all_gather_dim0(tensors, allow_dma=False)
+            if self._should_pack_non_dma(tensors, allow_dma=False, has_ipc=has_ipc):
+                gathered = self._packed_all_gather_dim0(
+                    tensors, context, allow_dma=False
+                )
             elif len(tensors) == 1:
                 gathered = [self.fallback(tensors[0])]
             else:
@@ -128,7 +149,11 @@ class UniformAllGather:
         return False
 
     def _packed_all_gather_dim0(
-        self, inputs: list[torch.Tensor], *, allow_dma: bool
+        self,
+        inputs: list[torch.Tensor],
+        context: TransportContext,
+        *,
+        allow_dma: bool,
     ) -> list[torch.Tensor]:
         """Pack uniform-row tensors with 16-byte row-slice alignment, run one
         all-gather via (PCIe IPC -> DMA ring -> PyNccl), and unpack back into
@@ -165,9 +190,9 @@ class UniformAllGather:
             for view_u8, off, rb in zip(row_views, offsets, row_bytes):
                 packed[:, off : off + rb].copy_(view_u8)
 
-        gathered = self.router.ipc_gather(packed, self.context)
+        gathered = self.router.ipc_gather(packed, context)
         if gathered is None and allow_dma:
-            gathered = self.router.dma_gather(packed, self.context)
+            gathered = self.router.dma_gather(packed, context)
         if gathered is None:
             gathered = self.fallback(packed)
 

@@ -22,6 +22,7 @@ from vllm.model_executor.layers.attention.sparse_mla_attention import (
 from vllm.v1.attention.backends.mla.indexer import (
     DeepSeekV32IndexerDecodeMetadata,
     DeepseekV32IndexerMetadata,
+    DeepseekV32IndexerPrefillMetadata,
 )
 from vllm.v1.attention.backends.mla.indexer_overlap import IndexerOverlapPlan
 from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
@@ -91,7 +92,17 @@ def test_overlap_plan_preserves_runtime_stream_constraints(blocker):
 
 @pytest.mark.parametrize(
     "state",
-    ["planned", "disabled", "dbo", "piecewise", "full_capture", "mha", "dense_skip"],
+    [
+        "planned",
+        "empty_prefill",
+        "mixed_prefill",
+        "disabled",
+        "dbo",
+        "piecewise",
+        "full_capture",
+        "mha",
+        "dense_skip",
+    ],
 )
 def test_attention_consumes_planned_decode_metadata(monkeypatch, state):
     rows = torch.tensor([0, 1], dtype=torch.int32)
@@ -125,6 +136,13 @@ def test_attention_consumes_planned_decode_metadata(monkeypatch, state):
     )
     if state == "disabled":
         indexer = replace(indexer, overlap_plan=IndexerOverlapPlan.DISABLED)
+    elif state == "mixed_prefill":
+        indexer = replace(
+            indexer,
+            prefill=DeepseekV32IndexerPrefillMetadata(chunks=[object()]),  # type: ignore[list-item]
+        )
+    elif state == "empty_prefill":
+        indexer = replace(indexer, prefill=DeepseekV32IndexerPrefillMetadata(chunks=[]))
     attention: MLACommonMetadata = MLACommonMetadata(
         num_reqs=1,
         max_query_len=1,
@@ -171,7 +189,9 @@ def test_attention_consumes_planned_decode_metadata(monkeypatch, state):
             context,
             "dense" if state == "dense_skip" else "",
         )
-    assert selected is (indexer if state in ("planned", "full_capture") else None)
+    assert selected is (
+        indexer if state in ("planned", "empty_prefill", "full_capture") else None
+    )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

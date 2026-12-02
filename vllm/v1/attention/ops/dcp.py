@@ -16,11 +16,6 @@ import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed import get_dcp_group
 from vllm.logger import init_logger
-from vllm.model_executor.layers.attention.b12x_mla_bmm import (
-    B12xMxfp8BmmWeight,
-    mla_bmm,
-    slice_mla_bmm_weight,
-)
 from vllm.model_executor.warmup.jit_warmup import (
     WarmupChoices,
     WarmupIntRange,
@@ -70,6 +65,23 @@ if TYPE_CHECKING:
     from torch.distributed import ProcessGroup
 
     from vllm.distributed.parallel_state import GroupCoordinator
+    from vllm.model_executor.layers.attention.b12x_mla_bmm import (
+        B12xMxfp8BmmWeight,
+    )
+
+
+_b12x_mla_bmm_mod: Any = None
+
+
+def _get_b12x_mla_bmm() -> Any:
+    """Lazy-load `b12x_mla_bmm` to break the `dcp -> layers.attention -> dcp` cycle."""
+    global _b12x_mla_bmm_mod
+    mod = _b12x_mla_bmm_mod
+    if mod is None:
+        from vllm.model_executor.layers.attention import b12x_mla_bmm as mod
+
+        _b12x_mla_bmm_mod = mod
+    return mod
 
 
 # LSE/output combine
@@ -686,7 +698,7 @@ def _cp_lse_v_first_bmm_and_lse_ag(
         )
 
     with torch.cuda.stream(side_stream):
-        mla_bmm(cp_attn_out.transpose(0, 1), w_uv, out=v_hbv)
+        _get_b12x_mla_bmm().mla_bmm(cp_attn_out.transpose(0, 1), w_uv, out=v_hbv)
         ev_join.record(side_stream)
 
     main_stream.wait_event(ev_join)
@@ -761,7 +773,7 @@ def _cp_lse_ag_rs_v_first(
                 int8_ws=int8_ws,
             )
         else:
-            v_hbv = mla_bmm(cp_attn_out.transpose(0, 1), w_uv)
+            v_hbv = _get_b12x_mla_bmm().mla_bmm(cp_attn_out.transpose(0, 1), w_uv)
             lse_buf = cp_attn_lse.contiguous()
             mask_dcp_empty_shards_(lse_buf, seq_lens, query_start_loc)
             int8_ws.all_gather_lse_into_slot(lse_buf)
@@ -799,7 +811,7 @@ def _cp_lse_ag_rs_v_first(
             query_start_loc=query_start_loc,
         )
     else:
-        v_hbv = mla_bmm(cp_attn_out.transpose(0, 1), w_uv)
+        v_hbv = _get_b12x_mla_bmm().mla_bmm(cp_attn_out.transpose(0, 1), w_uv)
         v_bhv, _ = _cp_lse_common(
             v_hbv.transpose(0, 1),
             cp_attn_lse,
@@ -856,7 +868,7 @@ def cp_lse_ag_out_rs_v_up_proj(
             out = torch.empty(
                 (B, H_per_rank * V), dtype=cp_attn_out.dtype, device=cp_attn_out.device
             )
-        mla_bmm(
+        _get_b12x_mla_bmm().mla_bmm(
             cp_attn_out.transpose(0, 1),
             w_uv,
             out=out.view(B, H_per_rank, V).transpose(0, 1),
@@ -930,9 +942,10 @@ def cp_lse_ag_out_rs_v_up_proj(
         out = torch.empty(
             (B, H_per_rank * V), dtype=cp_attn_out.dtype, device=cp_attn_out.device
         )
-    mla_bmm(
+    bmm_mod = _get_b12x_mla_bmm()
+    bmm_mod.mla_bmm(
         latent.transpose(0, 1),
-        slice_mla_bmm_weight(w_uv, rank * H_per_rank, (rank + 1) * H_per_rank),
+        bmm_mod.slice_mla_bmm_weight(w_uv, rank * H_per_rank, (rank + 1) * H_per_rank),
         out=out.view(B, H_per_rank, V).transpose(0, 1),
     )
     return out if alloc_out else None
@@ -1595,15 +1608,20 @@ def dcp_a2a_v_up_proj_lse_reduce(
             query_start_loc=query_start_loc,
         )
         assert isinstance(latent, torch.Tensor)
-        mla_bmm(
+        bmm_mod = _get_b12x_mla_bmm()
+        bmm_mod.mla_bmm(
             latent.transpose(0, 1),
-            slice_mla_bmm_weight(w_uv, rank * H_per_rank, (rank + 1) * H_per_rank),
+            bmm_mod.slice_mla_bmm_weight(
+                w_uv, rank * H_per_rank, (rank + 1) * H_per_rank
+            ),
             out=out.view(B, H_per_rank, V).transpose(0, 1),
         )
         return
     v = cp_attn_out.new_empty((B, H, V))
     # (H, B, L) x (H, L, V) -> (H, B, V) written transposed into (B, H, V)
-    mla_bmm(cp_attn_out.transpose(0, 1), w_uv, out=v.transpose(0, 1))
+    _get_b12x_mla_bmm().mla_bmm(
+        cp_attn_out.transpose(0, 1), w_uv, out=v.transpose(0, 1)
+    )
     dcp_a2a_lse_reduce(
         v,
         cp_attn_lse,

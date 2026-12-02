@@ -19,7 +19,6 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-import vllm.model_executor.layers.attention  # noqa: F401
 import vllm.v1.attention.ops.dcp as dcp
 import vllm.v1.attention.ops.dcp_comm_calibration as cal_mod
 import vllm.v1.attention.ops.dcp_v_first_int8_rs as rs_mod
@@ -504,7 +503,9 @@ def test_int8_rs_preserves_lse_ag_overlap_and_fp8_forwarding(
         trace.append(("mla_bmm", cur_stream[0].name))
         return out if out is not None else torch.bmm(a, b)
 
-    monkeypatch.setattr(dcp, "mla_bmm", _fake_mla_bmm)
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.attention.b12x_mla_bmm.mla_bmm", _fake_mla_bmm
+    )
 
     class _FakeWs:
         max_tokens = 64

@@ -524,7 +524,7 @@ def test_communicator_dispatches_pcie_ipc_before_dma_ring_and_falls_through(
     ipc_enabled = True
     ipc_ar = Mock()
     # IPC wins <= 64 local rows (32 KiB gathered), yields > 64 to the ring.
-    ipc_ar.should_use_all_gather.side_effect = lambda inp, out=None: (
+    ipc_ar.should_use_all_gather.side_effect = lambda inp, out=None, **_kw: (
         ipc_enabled and inp.shape[0] <= 64
     )
     ipc_ar.all_gather.side_effect = lambda inp, out=None: (
@@ -532,7 +532,7 @@ def test_communicator_dispatches_pcie_ipc_before_dma_ring_and_falls_through(
         if out is None
         else out
     )
-    ipc_ar.should_use_reduce_scatter.side_effect = lambda inp: (
+    ipc_ar.should_use_reduce_scatter.side_effect = lambda inp, **_kw: (
         ipc_enabled and (inp.shape[0] // ws) <= 64
     )
     ipc_ar.reduce_scatter.side_effect = lambda inp: torch.zeros(
@@ -671,7 +671,13 @@ def test_all_gatherv_routes_pcie_ipc_before_dma_and_respects_dbo(monkeypatch):
     ipc_calls: list[torch.Tensor] = []
 
     class _FakeIpcAg:
-        def should_use(self, shard: torch.Tensor, out=None) -> bool:
+        def should_use(
+            self,
+            shard: torch.Tensor,
+            out=None,
+            *,
+            context: TransportContext | None = None,
+        ) -> bool:
             return shard.dim() == 2 and shard.shape[1] * shard.element_size() <= 1024
 
         def all_gather(self, shard: torch.Tensor, out=None) -> torch.Tensor:
@@ -1202,3 +1208,194 @@ def test_transport_small_gathers_share_the_context_policy(context, winner, nbyte
         nbytes >= (256 << 10) and wins
     )
     assert not dma_ring_wins(nbytes, 0, curve, context, allow_subfloor=True)
+
+
+@pytest.mark.parametrize(
+    (
+        "unique_name",
+        "curve_winner",
+        "ipc_accepts",
+        "full_bytes",
+        "dbo_active",
+        "capturing",
+        "expected",
+    ),
+    [
+        ("dcp:0", "dma_ring", False, 5 << 20, False, False, "dma"),
+        ("dcp:0", "dma_ring", False, 256 << 10, False, False, "dma"),
+        ("dcp:0", "dma_ring", False, 128 << 10, False, False, "nccl"),
+        ("dcp:0", "dma_ring", False, 8 << 20, False, False, "dma"),
+        ("dcp:0", "dma_ring", True, 5 << 20, False, False, "ipc"),
+        ("dcp:0", "dma_ring", True, 5 << 20, True, False, "dma"),
+        ("dcp:0", "nccl", False, 5 << 20, False, False, "nccl"),
+        ("dcp:0", "nccl", False, 5 << 20, True, False, "dma"),
+        ("dcp:0", "dma_ring", False, 5 << 20, False, True, "nccl"),
+        ("dcp:0", "dma_ring", False, 8 << 20, False, True, "dma"),
+        ("tp:0", "dma_ring", False, 5 << 20, False, False, "nccl"),
+        ("tp:0", "nccl", False, 5 << 20, True, False, "nccl"),
+        ("tp:0", "dma_ring", False, 8 << 20, False, False, "dma"),
+    ],
+)
+def test_dcp_all_gather_into_subfloor_routing(
+    monkeypatch: pytest.MonkeyPatch,
+    unique_name: str,
+    curve_winner: str,
+    ipc_accepts: bool,
+    full_bytes: int,
+    dbo_active: bool,
+    capturing: bool,
+    expected: str,
+) -> None:
+    """Exercise `dcp_all_gather_into` -> `CudaCommunicator.all_gather_into` ->
+    `PcieCollectiveRouter.all_gather(..., allow_subfloor=...)` across DCP vs TP,
+    IPC precedence, DBO override, idle curve, and CUDA Graph capture."""
+    from vllm.model_executor.kernels.attention.dsa.dcp_topk_wire import (
+        dcp_all_gather_into,
+    )
+
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
+    monkeypatch.setattr("vllm.v1.worker.ubatching.dbo_enabled", lambda *_a: dbo_active)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+
+    ws = 8
+    cols = 1024
+    rows_per_rank = full_bytes // (ws * cols * 4)
+    inp = torch.randint(0, 255, (rows_per_rank, cols), dtype=torch.int32)
+    out = torch.empty((ws * rows_per_rank, cols), dtype=torch.int32)
+    assert out.nbytes == full_bytes
+
+    ring, dma_calls = _fake_dma_ring(ws, sharded_min_bytes=8 << 20)
+    ring.curves = {"all_gather": StrategyCurve.from_items([(8 << 20, curve_winner)])}
+
+    ipc_calls: list[torch.Tensor] = []
+
+    class _FakeIpcAg:
+        def should_use(
+            self,
+            shard: torch.Tensor,
+            out_buf: torch.Tensor | None = None,
+            *,
+            context: TransportContext | None = None,
+        ) -> bool:
+            return ipc_accepts and context is TransportContext.SM_FREE
+
+        def all_gather(
+            self, shard: torch.Tensor, out_buf: torch.Tensor | None = None
+        ) -> torch.Tensor:
+            ipc_calls.append(shard)
+            src = shard.contiguous().reshape(-1).view(torch.uint8)
+            assert out_buf is not None
+            dst = out_buf.reshape(-1).view(torch.uint8).view(ws, -1)
+            for r in range(ws):
+                dst[r].copy_(src ^ r)
+            return out_buf
+
+    comm = _fake_cuda_comm(
+        ws,
+        unique_name=unique_name,
+        pcie_dma_ring=ring,
+        _owns_pcie_dma_ring=True,
+        fi_pcie_ipc_ag_comm=_FakeIpcAg(),
+    )
+    group = parallel_state.GroupCoordinator.__new__(parallel_state.GroupCoordinator)
+    group.world_size = ws
+    group.device_communicator = comm
+
+    dcp_all_gather_into(group, out, inp, use_handoff=False)
+
+    assert len(ipc_calls) == (1 if expected == "ipc" else 0)
+    assert len(dma_calls) == (1 if expected == "dma" else 0)
+    assert comm.pynccl_comm.all_gather.call_count == (1 if expected == "nccl" else 0)
+    _assert_gathered_bytes(out, inp, ws)
+
+
+def test_all_gather_dim0_non_contiguous_hits_pcie_ipc_and_dma(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-contiguous dim-0 tensors materialize contiguously on CUDA so they
+    still route through PCIe IPC and the DMA ring instead of falling to NCCL."""
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
+    ws = 4
+    ring, dma_calls = _fake_dma_ring(ws, sharded_min_bytes=4096)
+    ipc_calls: list[torch.Tensor] = []
+    ipc_accepts = True
+
+    class _FakeIpcAg:
+        def should_use(
+            self,
+            shard: torch.Tensor,
+            out=None,
+            *,
+            context: TransportContext | None = None,
+        ) -> bool:
+            return ipc_accepts and shard.is_contiguous()
+
+        def all_gather(self, shard: torch.Tensor, out=None) -> torch.Tensor:
+            ipc_calls.append(shard)
+            src = shard.reshape(-1).view(torch.uint8)
+            dst = torch.empty((ws, src.numel()), dtype=torch.uint8)
+            for r in range(ws):
+                dst[r].copy_(src ^ r)
+            return (
+                dst.reshape(-1)
+                .view(shard.dtype)
+                .view(shard.shape[0] * ws, shard.shape[1])
+            )
+
+    comm = _fake_cuda_comm(
+        ws,
+        pcie_dma_ring=ring,
+        _owns_pcie_dma_ring=True,
+        fi_pcie_ipc_ag_comm=_FakeIpcAg(),
+    )
+    non_contig = torch.randn((64, 32), dtype=torch.bfloat16).t()
+    assert not non_contig.is_contiguous()
+
+    out_ipc = comm.all_gather(non_contig, dim=0)
+    assert len(ipc_calls) == 1 and not dma_calls
+    comm.pynccl_comm.all_gather.assert_not_called()
+    _assert_gathered_bytes(out_ipc, non_contig, ws)
+
+    ipc_accepts = False
+    out_dma = comm.all_gather(non_contig, dim=0)
+    assert len(dma_calls) == 1
+    comm.pynccl_comm.all_gather.assert_not_called()
+    _assert_gathered_bytes(out_dma, non_contig, ws)
+
+
+def test_all_gatherv_dbo_skips_small_packing_even_when_ipc_is_configured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Under DBO, IPC is disabled so <512 KiB non-DMA tensors coalesce via
+    PyNccl group_start/group_end instead of wasting pack/unpack copies."""
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
+    monkeypatch.setattr("vllm.v1.worker.ubatching.dbo_enabled", lambda *_a: True)
+
+    ws = 4
+    ipc_ag = Mock()
+    comm = _fake_cuda_comm(ws, fi_pcie_ipc_ag_comm=ipc_ag)
+    small = [
+        torch.randint(0, 100, (8, 8), dtype=torch.int32),
+        torch.randn((8, 8), dtype=torch.float32),
+    ]
+    outs = comm.all_gatherv(small, dim=0)
+    ipc_ag.should_use.assert_not_called()
+    assert comm.pynccl_comm.group_start.call_count == 1
+    assert comm.pynccl_comm.all_gather.call_count == 2
+    for out, inp in zip(outs, small):
+        _assert_gathered_bytes(out, inp, ws)
+
+
+def test_destroy_resets_pcie_router_before_tearing_down_dma_ring() -> None:
+    """Mid-teardown exception in `pcie_dma_ring.destroy()` must not leave a
+    stale ring reference inside `self.pcie`."""
+    ring, _ = _fake_dma_ring(4, sharded_min_bytes=8192)
+    ring.destroy = Mock(side_effect=RuntimeError("boom"))  # type: ignore[method-assign]
+    comm = _fake_cuda_comm(4, pcie_dma_ring=ring, _owns_pcie_dma_ring=True)
+    assert comm.pcie.dma_ring is ring
+
+    with pytest.raises(RuntimeError, match="boom"):
+        comm.destroy()
+
+    assert comm.pcie.dma_ring is None
+    assert not comm.pcie.enabled

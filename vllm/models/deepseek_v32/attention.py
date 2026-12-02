@@ -408,6 +408,7 @@ class DeepseekV32Attention(MLAAttention):
         if (
             not isinstance(idx_meta, DeepseekV32IndexerMetadata)
             or idx_meta.decode is None
+            or (idx_meta.prefill is not None and bool(idx_meta.prefill.chunks))
         ):
             return None
         capture = BreakableCUDAGraphCapture.current()

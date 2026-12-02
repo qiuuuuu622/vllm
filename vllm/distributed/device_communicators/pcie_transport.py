@@ -3,6 +3,7 @@
 """PCIe collective routing for idle and compute-contended SMs."""
 
 from enum import Enum, auto
+from types import ModuleType
 from typing import TYPE_CHECKING
 
 import torch
@@ -19,6 +20,16 @@ if TYPE_CHECKING:
     )
     from .pcie_dma_ring import PcieDmaRing
 
+_ubatching_mod: ModuleType | None = None
+_TORCH_IS_CAPTURING = torch.cuda.is_current_stream_capturing
+
+
+def _is_stream_capturing(inp: torch.Tensor) -> bool:
+    fn = torch.cuda.is_current_stream_capturing
+    if inp.is_cuda or fn is not _TORCH_IS_CAPTURING:
+        return bool(fn())
+    return False
+
 
 class TransportContext(Enum):
     SM_FREE = auto()
@@ -26,9 +37,14 @@ class TransportContext(Enum):
 
     @classmethod
     def current(cls) -> "TransportContext":
-        from vllm.v1.worker.ubatching import dbo_enabled
+        global _ubatching_mod
+        mod = _ubatching_mod
+        if mod is None:
+            from vllm.v1.worker import ubatching
 
-        return cls.SM_CONTENDED_DBO if dbo_enabled() else cls.SM_FREE
+            _ubatching_mod = ubatching
+            mod = ubatching
+        return cls.SM_CONTENDED_DBO if mod.dbo_enabled() else cls.SM_FREE
 
 
 def dma_ring_wins(
@@ -81,9 +97,13 @@ class PcieCollectiveRouter:
 
     @property
     def has_ipc(self) -> bool:
-        return not current_platform.is_rocm() and (
+        return (
             self.ipc_all_reduce is not None or self.ipc_all_gather is not None
-        )
+        ) and not current_platform.is_rocm()
+
+    @property
+    def enabled(self) -> bool:
+        return self.dma_ring is not None or self.has_ipc
 
     def use_dma(
         self,
@@ -98,10 +118,7 @@ class PcieCollectiveRouter:
         if ring is None:
             return False
         subfloor = (
-            allow_subfloor
-            and op == "all_gather"
-            and inp.is_cuda
-            and not torch.cuda.is_current_stream_capturing()
+            allow_subfloor and op == "all_gather" and not _is_stream_capturing(inp)
         )
         return ring.supports_sharded(inp, full_numel, min_bytes=1) and dma_ring_wins(
             full_numel * 2,
@@ -136,9 +153,9 @@ class PcieCollectiveRouter:
         shard = inp.view(inp.shape[0], -1)
         target = None if out is None else out.view(out.shape[0], -1)
         ar, ag = self.ipc_all_reduce, self.ipc_all_gather
-        if ar is not None and ar.should_use_all_gather(shard, target):
+        if ar is not None and ar.should_use_all_gather(shard, target, context=context):
             return ar.all_gather(shard, target).view(shape)
-        if ag is not None and ag.should_use(shard, target):
+        if ag is not None and ag.should_use(shard, target, context=context):
             return ag.all_gather(shard, target).view(shape)
         return None
 
@@ -167,16 +184,11 @@ class PcieCollectiveRouter:
             allow_subfloor=allow_subfloor,
         )
 
-    def dma_gather(
+    def _dma_gather_unchecked(
         self,
         inp: torch.Tensor,
-        context: TransportContext,
         out: torch.Tensor | None = None,
-        *,
-        allow_subfloor: bool = False,
     ) -> torch.Tensor | None:
-        if not self.can_dma_gather(inp, context, allow_subfloor=allow_subfloor):
-            return None
         shape = (inp.shape[0] * self.world_size, *inp.shape[1:])
         if out is None:
             out = inp.new_empty(shape)
@@ -194,6 +206,18 @@ class PcieCollectiveRouter:
             out=out.reshape(-1).view(torch.uint8).view(torch.bfloat16),
         )
         return out
+
+    def dma_gather(
+        self,
+        inp: torch.Tensor,
+        context: TransportContext,
+        out: torch.Tensor | None = None,
+        *,
+        allow_subfloor: bool = False,
+    ) -> torch.Tensor | None:
+        if not self.can_dma_gather(inp, context, allow_subfloor=allow_subfloor):
+            return None
+        return self._dma_gather_unchecked(inp, out)
 
     def all_gather(
         self,
@@ -223,7 +247,7 @@ class PcieCollectiveRouter:
             shard = (
                 inp if inp.dim() == 2 else inp.view(self.world_size * inp.shape[1], -1)
             )
-            if ar.should_use_reduce_scatter(shard):
+            if ar.should_use_reduce_scatter(shard, context=context):
                 return ar.reduce_scatter(shard).view(
                     (inp.shape[0] // self.world_size, *inp.shape[1:])
                 )
@@ -254,7 +278,7 @@ class PcieCollectiveRouter:
                     or ring.should_use_eager_replay(inp)
                 ),
             )
-        if inp.is_cuda and torch.cuda.is_current_stream_capturing():
+        if _is_stream_capturing(inp):
             return None
         if all(
             self.use_dma(inp, inp.numel(), op, context)

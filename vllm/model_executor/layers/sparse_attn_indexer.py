@@ -8,6 +8,7 @@ import torch
 from torch import nn
 
 import vllm.envs as envs
+import vllm.model_executor.layers.sparse_indexer.runtime  # noqa: F401
 from vllm import _cpu_ops as cpu_ops
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import (
@@ -55,10 +56,6 @@ from vllm.model_executor.layers.sparse_indexer.dcp_workspace import (
     _maybe_init_dcp_pairwise_exchanges,
     _maybe_init_dcp_pcie_sharded_workspace,
 )
-from vllm.model_executor.layers.sparse_indexer.runtime import (
-    sparse_attn_indexer,
-    sparse_attn_indexer_fake,
-)
 from vllm.model_executor.utils import storage_view
 from vllm.platforms import current_platform
 from vllm.utils.deep_gemm import (
@@ -69,7 +66,6 @@ from vllm.utils.import_utils import has_cutedsl
 from vllm.utils.torch_utils import (
     STR_DTYPE_TO_TORCH_DTYPE,
     _encode_layer_name,
-    direct_register_custom_op,
 )
 from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerMetadata,
@@ -80,14 +76,6 @@ from vllm.v1.worker.ubatching import (
 )
 
 logger = init_logger(__name__)
-
-direct_register_custom_op(
-    op_name="sparse_attn_indexer",
-    op_func=sparse_attn_indexer,
-    mutates_args=["topk_indices_buffer", "candidate_blocks"],
-    fake_impl=sparse_attn_indexer_fake,
-    dispatch_key=current_platform.dispatch_key,
-)
 
 
 @CustomOp.register("sparse_attn_indexer")

@@ -29,6 +29,7 @@ from vllm.utils.deep_gemm import (
 from vllm.utils.torch_utils import (
     LayerNameType,
     _resolve_layer_name,
+    direct_register_custom_op,
 )
 from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerMetadata,
@@ -314,3 +315,12 @@ def sparse_attn_indexer_fake(
     cp_group_name: str | None = None,
 ) -> torch.Tensor:
     return topk_indices_buffer
+
+
+direct_register_custom_op(
+    op_name="sparse_attn_indexer",
+    op_func=sparse_attn_indexer,
+    mutates_args=["topk_indices_buffer", "candidate_blocks"],
+    fake_impl=sparse_attn_indexer_fake,
+    dispatch_key=current_platform.dispatch_key,
+)

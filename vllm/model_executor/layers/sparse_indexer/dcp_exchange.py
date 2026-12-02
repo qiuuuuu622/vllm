@@ -19,6 +19,18 @@ from vllm.v1.worker.ubatching import (
 )
 
 
+def _rh_fits_slot_bytes(
+    rows: int,
+    topk_tokens: int,
+    dcp_world_size: int,
+    compact_spec: DCPTopkCompactWireSpec | None,
+    slot_bytes: int,
+) -> bool:
+    rows_padded = round_up(rows, dcp_world_size)
+    elem_bytes = 4 if compact_spec is not None else 8
+    return (rows_padded // 2) * topk_tokens * elem_bytes <= slot_bytes
+
+
 def _merge_dcp_topk_sharded(
     logits: torch.Tensor,
     topk_indices: torch.Tensor,
@@ -52,8 +64,6 @@ def _merge_dcp_topk_sharded(
     shard_rows = rows_padded // dcp_world_size
     bits = dcp_world_size.bit_length() - 1
     is_pow2_ge4 = dcp_world_size >= 4 and (dcp_world_size & (dcp_world_size - 1)) == 0
-    elem_bytes = 4 if compact_spec is not None else 8
-    stage0_send_bytes = (rows_padded // 2) * topk_tokens * elem_bytes
     rh_bits_ok = (
         compact_spec is None
         or compact_spec.wire_score_bits + compact_spec.local_id_bits + (bits - 1) <= 32
@@ -63,7 +73,13 @@ def _merge_dcp_topk_sharded(
         and select_pair_fn is not None
         and is_pow2_ge4
         and rh_bits_ok
-        and stage0_send_bytes <= pairwise_exchange.slot_bytes
+        and _rh_fits_slot_bytes(
+            rows,
+            topk_tokens,
+            dcp_world_size,
+            compact_spec,
+            pairwise_exchange.slot_bytes,
+        )
     )
 
     if use_recursive_halving:

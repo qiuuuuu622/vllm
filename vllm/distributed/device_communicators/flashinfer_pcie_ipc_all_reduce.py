@@ -704,12 +704,19 @@ class FlashInferPcieIpcAllReduce:
         )
 
     def should_use_all_gather(
-        self, inp: torch.Tensor, out: torch.Tensor | None = None
+        self,
+        inp: torch.Tensor,
+        out: torch.Tensor | None = None,
+        *,
+        context: TransportContext | None = None,
     ) -> bool:
         workspace = self.ag_workspace
         if (
             workspace is None
-            or TransportContext.current() is TransportContext.SM_CONTENDED_DBO
+            or (
+                (TransportContext.current() if context is None else context)
+                is TransportContext.SM_CONTENDED_DBO
+            )
             or not self._accepts(inp)
             or inp.shape[0] <= 0
             or inp.data_ptr() % 16 != 0
@@ -734,12 +741,17 @@ class FlashInferPcieIpcAllReduce:
             return self.ag_workspace.all_gather(inp)
         return self.ag_workspace.all_gather(inp, out=out)
 
-    def should_use_reduce_scatter(self, inp: torch.Tensor) -> bool:
+    def should_use_reduce_scatter(
+        self, inp: torch.Tensor, *, context: TransportContext | None = None
+    ) -> bool:
         workspace = self.rs_workspace
         if (
             self.disabled
             or workspace is None
-            or TransportContext.current() is TransportContext.SM_CONTENDED_DBO
+            or (
+                (TransportContext.current() if context is None else context)
+                is TransportContext.SM_CONTENDED_DBO
+            )
             or not inp.is_cuda
             or not inp.is_contiguous()
             or inp.dim() != 2
@@ -768,12 +780,17 @@ class FlashInferPcieIpcAllReduce:
         assert self.rs_workspace is not None
         return self.rs_workspace.reduce_scatter(inp)
 
-    def should_use(self, inp: torch.Tensor) -> bool:
+    def should_use(
+        self, inp: torch.Tensor, *, context: TransportContext | None = None
+    ) -> bool:
         workspace = self.workspace
         if (
             self.disabled
             or workspace is None
-            or TransportContext.current() is TransportContext.SM_CONTENDED_DBO
+            or (
+                (TransportContext.current() if context is None else context)
+                is TransportContext.SM_CONTENDED_DBO
+            )
             or not inp.is_cuda
             or not inp.is_contiguous()
             or inp.dim() != 2
@@ -950,13 +967,22 @@ class FlashInferPcieIpcAllGather:
             return None
         return row_bytes // self.dtype.itemsize
 
-    def should_use(self, inp: torch.Tensor, out: torch.Tensor | None = None) -> bool:
+    def should_use(
+        self,
+        inp: torch.Tensor,
+        out: torch.Tensor | None = None,
+        *,
+        context: TransportContext | None = None,
+    ) -> bool:
         """Whether `inp`, a `[rows, width]` shard, falls in the winning envelope."""
         if (
             self.disabled
             or self.workspace is None
             or inp.dim() != 2
-            or TransportContext.current() is TransportContext.SM_CONTENDED_DBO
+            or (
+                (TransportContext.current() if context is None else context)
+                is TransportContext.SM_CONTENDED_DBO
+            )
         ):
             return False
         width = self._workspace_width(inp)

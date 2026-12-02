@@ -335,7 +335,7 @@ def test_ag_rs_v_up_proj_zero_copy_dim0_hits_pcie_ipc_2048_fast_path(
     seen_rs_inputs: list[tuple[tuple[int, ...], int]] = []
     rs_output_ptrs: list[int] = []
     rs_comm = Mock()
-    rs_comm.should_use_reduce_scatter.side_effect = lambda t: (
+    rs_comm.should_use_reduce_scatter.side_effect = lambda t, **_kw: (
         tuple(t.shape) == (world_size * b, h_local * dim_v)
     )
 

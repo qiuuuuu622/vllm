@@ -3,6 +3,7 @@
 """Topology-bound DCP candidate aggregation."""
 
 import importlib
+import sys
 from dataclasses import dataclass
 
 import torch
@@ -17,6 +18,7 @@ from vllm.model_executor.kernels.attention.dsa.dcp_topk_plan import (
 )
 from vllm.model_executor.layers.sparse_indexer.dcp_exchange import (
     _merge_dcp_topk_sharded,
+    _rh_fits_slot_bytes,
 )
 from vllm.model_executor.layers.sparse_indexer.dcp_workspace import (
     _get_direct_dcp_topk_workspace,
@@ -24,11 +26,29 @@ from vllm.model_executor.layers.sparse_indexer.dcp_workspace import (
 )
 from vllm.platforms import current_platform
 from vllm.utils.import_utils import has_cutedsl
-from vllm.utils.math_utils import round_up
 from vllm.v1.worker.ubatching import (
     dbo_comm_handoff,
     dbo_current_ubatch_id,
 )
+
+_DCP_CUTEDSL_MOD = "vllm.model_executor.kernels.attention.dsa.dcp_indexer_cutedsl"
+
+
+def _load_dcp_cutedsl():
+    mod = sys.modules.get(_DCP_CUTEDSL_MOD)
+    if mod is None:
+        mod = importlib.import_module(_DCP_CUTEDSL_MOD)
+    return mod
+
+
+def _dcp_topk_score_bits(logits_dtype: torch.dtype) -> int:
+    return 16 if logits_dtype == torch.bfloat16 else 32
+
+
+def _dcp_topk_id_bits(num_positions: int | None) -> int:
+    if num_positions is None:
+        return 32
+    return max(1, min(32, (num_positions - 1).bit_length()))
 
 
 def _assert_cutedsl_dcp_merge_supported(
@@ -113,22 +133,9 @@ class DcpTopkAggregator:
         # CuteDSL-only path (no PyTorch fallback): Triton-pack each rank's
         # candidates on-device, exchange, then run the CuteDSL stable-topk selector.
         _assert_cutedsl_dcp_merge_supported(logits, topk_indices, topk_tokens)
-        dcp_cutedsl = importlib.import_module(
-            "vllm.model_executor.kernels.attention.dsa.dcp_indexer_cutedsl"
-        )
 
-        dcp_topk_id_bits = dcp_cutedsl.dcp_topk_id_bits
-        dcp_topk_score_bits = dcp_cutedsl.dcp_topk_score_bits
-        pack_dcp_topk_candidates_compact_cutedsl = (
-            dcp_cutedsl.pack_dcp_topk_candidates_compact_cutedsl
-        )
-        pack_dcp_topk_candidates_cutedsl = dcp_cutedsl.pack_dcp_topk_candidates_cutedsl
-        stable_topk_from_gathered_candidates_cutedsl = (
-            dcp_cutedsl.stable_topk_from_gathered_candidates_cutedsl
-        )
-
-        score_bits = dcp_topk_score_bits(logits_dtype)
-        id_bits = 32 if num_positions is None else dcp_topk_id_bits(num_positions)
+        score_bits = _dcp_topk_score_bits(logits_dtype)
+        id_bits = _dcp_topk_id_bits(num_positions)
         compact_spec = dcp_topk_compact_wire_spec(
             num_positions, dcp_world_size, cp_interleave, logits_dtype
         )
@@ -151,6 +158,7 @@ class DcpTopkAggregator:
                 get_pcie_dma_pairwise_exchange,
             )
 
+            dcp_cutedsl = _load_dcp_cutedsl()
             select_pair_fn = getattr(
                 dcp_cutedsl, "stable_topk_from_pair_candidates_cutedsl", None
             )
@@ -191,14 +199,16 @@ class DcpTopkAggregator:
                 if compact_spec is not None and rh_compact_spec is None:
                     # Keep 4-byte flat all-to-all instead of downgrading to 8-byte RH.
                     pairwise_exchange = None
+                elif _rh_fits_slot_bytes(
+                    topk_indices.shape[0],
+                    topk_tokens,
+                    dcp_world_size,
+                    rh_compact_spec,
+                    pairwise_exchange.slot_bytes,
+                ):
+                    sharded_compact_spec = rh_compact_spec
                 else:
-                    rows_padded = round_up(topk_indices.shape[0], dcp_world_size)
-                    rh_elem_bytes = 4 if rh_compact_spec is not None else 8
-                    rh_stage0_bytes = (rows_padded // 2) * topk_tokens * rh_elem_bytes
-                    if rh_stage0_bytes <= pairwise_exchange.slot_bytes:
-                        sharded_compact_spec = rh_compact_spec
-                    else:
-                        pairwise_exchange = None
+                    pairwise_exchange = None
             _merge_dcp_topk_sharded(
                 logits,
                 topk_indices,
@@ -211,11 +221,11 @@ class DcpTopkAggregator:
                 id_bits,
                 u16_wire_positions,
                 (
-                    pack_dcp_topk_candidates_compact_cutedsl
+                    dcp_cutedsl.pack_dcp_topk_candidates_compact_cutedsl
                     if sharded_compact_spec is not None
-                    else pack_dcp_topk_candidates_cutedsl
+                    else dcp_cutedsl.pack_dcp_topk_candidates_cutedsl
                 ),
-                stable_topk_from_gathered_candidates_cutedsl,
+                dcp_cutedsl.stable_topk_from_gathered_candidates_cutedsl,
                 compact_spec=sharded_compact_spec,
                 select_pair_fn=select_pair_fn,
                 pairwise_exchange=pairwise_exchange,
@@ -242,12 +252,13 @@ class DcpTopkAggregator:
                 owner_filtered=owner_filtered,
             )
         elif compact_spec is not None:
+            dcp_cutedsl = _load_dcp_cutedsl()
             packed = torch.empty(
                 topk_indices.shape,
                 dtype=torch.int32,
                 device=topk_indices.device,
             )
-            pack_dcp_topk_candidates_compact_cutedsl(
+            dcp_cutedsl.pack_dcp_topk_candidates_compact_cutedsl(
                 logits,
                 topk_indices,
                 packed,
@@ -261,7 +272,7 @@ class DcpTopkAggregator:
             gathered_wire = dbo_comm_handoff(
                 get_dcp_group().all_gather, packed.view(torch.bfloat16), dim=0
             )
-            stable_topk_from_gathered_candidates_cutedsl(
+            dcp_cutedsl.stable_topk_from_gathered_candidates_cutedsl(
                 gathered_wire.view(torch.int32).view(dcp_world_size, *packed.shape),
                 topk_tokens,
                 out=topk_indices,
@@ -271,12 +282,13 @@ class DcpTopkAggregator:
                 cp_interleave=cp_interleave,
             )
         else:
+            dcp_cutedsl = _load_dcp_cutedsl()
             packed = torch.empty(
                 (*topk_indices.shape, 2),
                 dtype=torch.float32,
                 device=topk_indices.device,
             )
-            pack_dcp_topk_candidates_cutedsl(
+            dcp_cutedsl.pack_dcp_topk_candidates_cutedsl(
                 logits,
                 topk_indices,
                 packed,
@@ -289,7 +301,7 @@ class DcpTopkAggregator:
             # [world_size, rows, topk, 2] result: a dim-1 gather would reorder it into
             # [rows, world_size * topk, 2] with a full extra copy.
             gathered = dbo_comm_handoff(get_dcp_group().all_gather, packed, dim=0)
-            stable_topk_from_gathered_candidates_cutedsl(
+            dcp_cutedsl.stable_topk_from_gathered_candidates_cutedsl(
                 gathered.view(dcp_world_size, *packed.shape),
                 topk_tokens,
                 out=topk_indices,
