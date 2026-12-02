@@ -9,8 +9,8 @@ from vllm import _custom_ops as ops
 from vllm.model_executor.kernels.linear.cute_dsl.fp8_ptpc_gemm import (
     can_use_fp8_ptpc_gemm,
     fp8_ptpc_gemm,
+    fp8_ptpc_kernel,
     is_fp8_ptpc_gemm_supported,
-    warm_fp8_ptpc_gemm_rows,
 )
 from vllm.model_executor.layers.fused_moe.silu_mul_token_quant import (
     silu_mul_token_quant,
@@ -139,4 +139,74 @@ def test_fp8_ptpc_gemm_cudagraph_and_pdl_chain():
         )
         assert rel < 0.015
 
-    assert warm_fp8_ptpc_gemm_rows() >= 0
+    fp8_ptpc_kernel.warmup(
+        device_index=a1.device.index,
+        n=w1.shape[1],
+        k=w1.shape[0],
+        out_dtype=torch.bfloat16,
+        has_bias=False,
+    )
+    warmed = fp8_ptpc_gemm(a_new, w1, sa_new, sb1, torch.bfloat16, counters=c1)
+    torch.testing.assert_close(
+        warmed,
+        fp8_ptpc_gemm(a_new, w1, sa_new, sb1, torch.bfloat16, counters=c1),
+        rtol=0,
+        atol=0,
+    )
+
+
+def test_registered_warmup_covers_applied_and_deferred_bias():
+    """A loaded bias can be applied by GEMM or deferred by the linear layer."""
+    from vllm.config import VllmConfig
+    from vllm.model_executor.kernels.linear.scaled_mm.cutlass import (
+        CutlassFP8ScaledMMLinearKernel,
+        FP8ScaledMMLinearLayerConfig,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kFp8DynamicTokenSym,
+        kFp8StaticChannelSym,
+    )
+    from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
+
+    a, b, sa, sb, bias = _make_inputs(32, 2624, 6144, with_bias=True)
+    layer = torch.nn.Module()
+    layer.register_parameter("weight", torch.nn.Parameter(b, requires_grad=False))
+    layer.register_parameter(
+        "weight_scale", torch.nn.Parameter(sb, requires_grad=False)
+    )
+    layer.register_parameter("bias", torch.nn.Parameter(bias, requires_grad=False))
+    config = FP8ScaledMMLinearLayerConfig(
+        weight_quant_key=kFp8StaticChannelSym,
+        activation_quant_key=kFp8DynamicTokenSym,
+        weight_shape=(b.shape[1], b.shape[0]),
+        input_dtype=torch.bfloat16,
+        out_dtype=torch.bfloat16,
+    )
+    kernel = CutlassFP8ScaledMMLinearKernel(
+        config, ("weight", "weight_scale", "input_scale", "input_scale_ub")
+    )
+    registry = JitWarmupRegistry(VllmConfig())
+    with registry.activate():
+        kernel.process_weights_after_loading(layer)
+    assert len(registry) == 2
+    registry.warmup()
+
+    for applied_bias in (None, bias):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            result = kernel.apply_scaled_mm(
+                A=a,
+                B=layer.weight,
+                As=sa,
+                Bs=layer.weight_scale,
+                out_dtype=torch.bfloat16,
+                bias=applied_bias,
+                output_shape=[a.shape[0], b.shape[1]],
+            )
+        graph.replay()
+        torch.accelerator.synchronize()
+        expected = (a.float() @ b.float()) * sa * sb
+        if applied_bias is not None:
+            expected += applied_bias.float()
+        relative_error = (result.float() - expected).abs().max() / expected.abs().max()
+        assert relative_error.item() < 0.015

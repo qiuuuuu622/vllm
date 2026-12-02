@@ -212,7 +212,7 @@ class CutlassFP8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
         pad_k = (16 - weight.shape[0] % 16) % 16
         pad_n = (16 - weight.shape[1] % 16) % 16
         if pad_k == 0 and pad_n == 0:
-            self._init_ptpc_counters(weight)
+            self._prepare_ptpc(layer)
             return
 
         # B is column-major [K, N]
@@ -232,7 +232,32 @@ class CutlassFP8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
             ).view(-1, *weight_scale.shape[1:])
             replace_parameter(layer, weight_scale_name, padded_scale.data)
             getattr(layer, weight_name).weight_loader = self.padded_weight_loader
-        self._init_ptpc_counters(getattr(layer, weight_name))
+        self._prepare_ptpc(layer)
+
+    def _prepare_ptpc(self, layer: torch.nn.Module) -> None:
+        weight = getattr(layer, self.layer_param_names[0])
+        self._init_ptpc_counters(weight)
+        out_dtype = self.config.out_dtype or self.config.input_dtype
+        if (
+            not weight.is_cuda
+            or not current_platform.is_device_capability_family(120)
+            or out_dtype not in (torch.bfloat16, torch.float16)
+        ):
+            return
+        from ..cute_dsl.fp8_ptpc_gemm import fp8_ptpc_kernel
+
+        # Tensor-parallel ranks and skip_bias_add can defer the layer's bias.
+        bias_modes = (
+            (False, True) if getattr(layer, "bias", None) is not None else (False,)
+        )
+        for has_bias in bias_modes:
+            fp8_ptpc_kernel.register_warmup(
+                device_index=weight.device.index,
+                n=weight.shape[1],
+                k=weight.shape[0],
+                out_dtype=out_dtype,
+                has_bias=has_bias,
+            )
 
     def _init_ptpc_counters(self, weight: torch.Tensor) -> None:
         if not weight.is_cuda or not current_platform.is_device_capability_family(120):
