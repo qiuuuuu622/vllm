@@ -61,6 +61,7 @@ from vllm.models.deepseek_v41.common.ops.query_quant import (
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.cpu_resource_utils import get_available_memory
+from vllm.utils.host_memory import collapse_huge_pages, pin_tensor, unpin_tensor
 from vllm.utils.platform_utils import is_uva_available
 from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 from vllm.v1.worker.ubatching import (
@@ -1017,6 +1018,8 @@ class ParallelEngramEmbedding(nn.Module):
     )
     _shared_memory: DPSharedEngramStorage | None = None
     _packed: torch.Tensor | None = None
+    # Whether huge pages back under 90% of `_packed` after collapse_huge_pages.
+    _small_host_pages: bool = False
     packed_fp4: bool = False
 
     def __init__(
@@ -1238,16 +1241,29 @@ class ParallelEngramEmbedding(nn.Module):
         self._peer_group.barrier()
 
     def collapse_huge_pages(self) -> None:
-        """Best-effort MADV_COLLAPSE (Linux >= 6.1) of pages that faulted small."""
+        """Collapse table pages that faulted small into huge pages (Linux >= 6.1).
+
+        CUDA registration pins the pages and pinned pages do not collapse, so
+        the table is unregistered for the collapse and registered again.
+        """
         if self._packed is None:
             return
-        addr, num_bytes = self._packed.data_ptr(), self._packed.nbytes
-        libc = ctypes.CDLL(None, use_errno=True)
-        libc.madvise.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
-        if libc.madvise(addr, num_bytes, 25) != 0:
+        address, num_bytes = self._packed.data_ptr(), self._packed.nbytes
+        # Pinned, only pages that are already huge succeed: this counts them.
+        huge, span = collapse_huge_pages(address, num_bytes)
+        if huge < span:
+            unpin_tensor(self._packed)
+            try:
+                huge, span = collapse_huge_pages(address, num_bytes)
+            finally:
+                pin_tensor(self._packed)
+        self._small_host_pages = huge < 0.9 * num_bytes
+        if self._small_host_pages:
             logger.warning(
-                "Engram MADV_COLLAPSE failed; keeping existing pages: %s",
-                os.strerror(ctypes.get_errno()),
+                "Engram table: huge pages back %.0f%% of %.1f GiB after "
+                "MADV_COLLAPSE; host memory is too fragmented",
+                100 * huge / num_bytes,
+                num_bytes / (1 << 30),
             )
 
     @property
@@ -1255,7 +1271,7 @@ class ParallelEngramEmbedding(nn.Module):
         """Whether the GPU maps this host table with pages too small for its TLB."""
         if self._shared_memory is not None:
             return not self._shared_memory.huge_pages
-        return self.cpu_offload and self._packed is None
+        return self.cpu_offload and (self._packed is None or self._small_host_pages)
 
     def _storage(self) -> tuple[torch.Tensor, torch.Tensor]:
         if self._shared_memory is not None:
