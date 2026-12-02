@@ -167,7 +167,7 @@ class SparseAttnCompressNormRopeStoreC4Kernel(
                 req_idx = token_to_req_indices[token_idx]
                 start = position - Int64(window - 1)
 
-                smem = cutlass.utils.SmemAllocator()
+                smem = cutlass.memory.SmemAllocator()
                 s_block_numbers = smem.allocate_tensor(
                     Int32, cute.make_layout((window,)), byte_alignment=4
                 )
@@ -670,7 +670,7 @@ class SparseAttnCompressNormRopeStoreFullC4Kernel(
                 req_idx = token_to_req_indices[token_idx]
                 start = position - Int64(window - 1)
 
-                smem = cutlass.utils.SmemAllocator()
+                smem = cutlass.memory.SmemAllocator()
                 s_block_numbers = smem.allocate_tensor(
                     Int32, cute.make_layout((window,)), byte_alignment=4
                 )
@@ -1162,7 +1162,7 @@ class SparseAttnCompressC128Block8Kernel(
             active = slot_id >= Int64(0) and has_req_idx and boundary
 
             if active:
-                smem = cutlass.utils.SmemAllocator()
+                smem = cutlass.memory.SmemAllocator()
                 s_max = smem.allocate_tensor(
                     Float32,
                     cute.make_layout(
@@ -1544,7 +1544,7 @@ class SparseAttnNormRopeStoreKernel(
                     offset = const_expr(16 >> step)
                     warp_sum += cute.arch.shuffle_sync_bfly(warp_sum, offset)
 
-                smem = cutlass.utils.SmemAllocator()
+                smem = cutlass.memory.SmemAllocator()
                 partial_sums = smem.allocate_tensor(
                     Float32, cute.make_layout((num_warps,)), byte_alignment=4
                 )
@@ -1897,7 +1897,7 @@ class SparseAttnNormRopeStoreFullKernel(
                     offset = const_expr(16 >> step)
                     warp_sum += cute.arch.shuffle_sync_bfly(warp_sum, offset)
 
-                smem = cutlass.utils.SmemAllocator()
+                smem = cutlass.memory.SmemAllocator()
                 partial_sums = smem.allocate_tensor(
                     Float32, cute.make_layout((num_warps,)), byte_alignment=4
                 )

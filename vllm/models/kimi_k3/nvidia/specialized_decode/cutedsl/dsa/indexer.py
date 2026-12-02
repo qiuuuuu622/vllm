@@ -42,7 +42,6 @@ import functools
 import cutlass
 import cutlass.cute as cute
 import cutlass.pipeline
-import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
 import torch
 from cutlass import BFloat16, Float32, Int32, Int64, Uint32, Uint64
@@ -503,8 +502,8 @@ class IndexerScore:
         ab = cutlass.Float8E4M3FN
         mma = sm100_utils.make_trivial_tiled_mma(
             ab,
-            tcgen05.OperandMajorMode.K,
-            tcgen05.OperandMajorMode.K,
+            cute.nvgpu.OperandMajorMode.K,
+            cute.nvgpu.OperandMajorMode.K,
             Float32,
             tcgen05.CtaGroup.ONE,
             self.tiler[:2],
@@ -822,7 +821,7 @@ class IndexerScore:
                 cute.struct.MemRange[Int32, 2 * 2 * SF_CHUNK], 16
             ]
 
-        smem = utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         st = smem.allocate(Storage)
         if cutlass.const_expr(self.fp4):
             sA = smem.allocate_tensor(
@@ -869,7 +868,7 @@ class IndexerScore:
             cpasync.prefetch_descriptor(tma_k)
             cpasync.prefetch_descriptor(tma_q)
 
-        tmem = utils.TmemAllocator(
+        tmem = cutlass.memory.TmemAllocator(
             st.tmem_hold.ptr,
             barrier_for_retrieve=cutlass.pipeline.NamedBarrier(
                 barrier_id=1, num_threads=self.score_threads
@@ -1489,7 +1488,7 @@ class IndexerSelect:
         lane = tid % 32
         request = row // Q
 
-        smem = utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         hist = smem.allocate_tensor(Uint32, cute.make_layout(BINS), 16)
         whist = smem.allocate_tensor(Uint32, cute.make_layout((LOW, SELECT_WARPS)), 16)
         wabove = smem.allocate_tensor(Uint32, cute.make_layout(SELECT_WARPS), 16)
@@ -2129,7 +2128,7 @@ class IndexerLocalTopk:
         """This CTA's shared memory (the same order in every CTA of a cluster:
         DSMEM peers), the accumulated parts zeroed (synchronized)."""
         N = self.n
-        smem = utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         tops = smem.allocate_tensor(Uint32, cute.make_layout(BINS), 16)
         hist = smem.allocate_tensor(Uint32, cute.make_layout(BINS), 16)
         low_hist = smem.allocate_tensor(Uint32, cute.make_layout(LOW), 16)

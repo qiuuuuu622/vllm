@@ -387,7 +387,7 @@ class StableTopKFromPingPongCandidatesKernel:
         score_keys = cute.make_rmem_tensor((self.keys_per_thread,), Uint32)
         token_ids = cute.make_rmem_tensor((self.keys_per_thread,), Int32)
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(self.shared_storage, 8)
         committed_count_smem = storage.committed_count.data_ptr()
         running_count_smem = storage.running_count.data_ptr()

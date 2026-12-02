@@ -420,7 +420,7 @@ class TwoShotAllReducePostCollapse(TwoShotAllReduce):
     ):
         tid, _, _ = cute.arch.thread_idx()
         row, _, _ = cute.arch.block_idx()
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(Storage)
         sSums = storage.sums.get_tensor(cute.make_layout(self.collapse.warps))
         ctas, _, _ = cute.arch.grid_dim()
@@ -533,7 +533,7 @@ class TwoShotAllReduceFinalizePostCollapse(TwoShotAllReducePostCollapse):
     ):
         tid, _, _ = cute.arch.thread_idx()
         row, _, _ = cute.arch.block_idx()
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(Storage)
         sSums = storage.sums.get_tensor(cute.make_layout(self.collapse.warps))
         ctas, _, _ = cute.arch.grid_dim()

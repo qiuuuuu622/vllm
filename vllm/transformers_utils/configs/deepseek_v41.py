@@ -26,12 +26,17 @@ class DeepseekV41Config(PreTrainedConfig):
         text_config = dict(text_config or {})
         vision_config = dict(vision_config or {})
 
+        # With rope_parameters set, PreTrainedConfig.__init__ converts the legacy
+        # RoPE fields, which reach it through kwargs like every property-backed
+        # field; read-only properties (e.g. is_encoder_decoder) are dropped.
+        self.rope_parameters = text_config.pop("rope_parameters", None)
         for key, value in text_config.items():
             if key == "model_type":
                 continue
-            # Skip read-only properties (e.g. is_encoder_decoder)
             attr = getattr(type(self), key, None)
-            if isinstance(attr, property) and attr.fset is None:
+            if isinstance(attr, property):
+                if attr.fset is not None:
+                    kwargs.setdefault(key, value)
                 continue
             setattr(self, key, value)
 

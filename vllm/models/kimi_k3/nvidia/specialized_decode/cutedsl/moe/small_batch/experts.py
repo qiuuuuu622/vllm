@@ -146,7 +146,7 @@ class ClusterExpertsTP16(_ClusterExperts):
         rank, j = cta % 6, cta // 6
         half, row_tile = rank % 2, rank // 2
         tile0, tiles = split(28, rank, 6)
-        sm = alloc(cutlass.utils.SmemAllocator(), Uint8, self.smem_bytes, 1024)
+        sm = alloc(cutlass.memory.SmemAllocator(), Uint8, self.smem_bytes, 1024)
         full = view(sm.iterator, self.off_misc, Uint64, 6)
         empty = view(sm.iterator, self.off_misc + 48, Uint64, 6)
         xall = view(sm.iterator, self.off_misc + 96, Uint64, 1)
@@ -375,7 +375,7 @@ class ClusterExpertsTP8(_ClusterExperts):
         x, ids, maps, s13, s2, output, counter, *situ_args = args
         tid, warp, lane, cta = thread()
         rank, j = cta % 6, cta // 6
-        sm = alloc(cutlass.utils.SmemAllocator(), Uint8, self.smem_bytes, 1024)
+        sm = alloc(cutlass.memory.SmemAllocator(), Uint8, self.smem_bytes, 1024)
         full = view(sm.iterator, self.off_bar, Uint64, 6)
         empty = view(sm.iterator, self.off_bar + 48, Uint64, 6)
         accb = view(sm.iterator, self.off_bar + 96, Uint64, 8)

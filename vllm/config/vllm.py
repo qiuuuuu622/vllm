@@ -2526,14 +2526,20 @@ class VllmConfig:
                     " to accommodate the additional draft token slots, or decrease"
                     " num_speculative_tokens."
                 )
-            if self.scheduler_config.max_num_scheduled_tokens < 8192:
+            max_num_seqs = self.scheduler_config.max_num_seqs
+            decode_len = 1 + self.num_scheduled_spec_tokens
+            if (
+                self.scheduler_config.max_num_scheduled_tokens
+                < max_num_seqs * decode_len
+            ):
                 logger.warning_once(
-                    "max_num_scheduled_tokens is set to"
-                    f" {self.scheduler_config.max_num_scheduled_tokens} based on"
-                    " the speculative decoding settings. This may lead to suboptimal"
-                    " performance. Consider increasing max_num_batched_tokens to"
-                    " accommodate the additional draft token slots, or decrease"
-                    " num_speculative_tokens.",
+                    "max_num_scheduled_tokens=%d holds fewer than max_num_seqs=%d "
+                    "decodes of %d tokens, so full decode batches are split. "
+                    "Increase max_num_batched_tokens or decrease "
+                    "num_speculative_tokens.",
+                    self.scheduler_config.max_num_scheduled_tokens,
+                    max_num_seqs,
+                    decode_len,
                 )
 
             # num_lookahead_tokens is at least every method's per-request draft

@@ -258,7 +258,7 @@ class _KdaSkinnyNGemm:
             (_FAB_NUM_WARPS, num_rows, split_n),
             stride=(num_rows * split_n, split_n, 1),
         )
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         partials = smem.allocate_tensor(
             Float32,
             partials_layout,

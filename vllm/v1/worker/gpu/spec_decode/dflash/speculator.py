@@ -43,6 +43,9 @@ logger = init_logger(__name__)
 
 
 class DFlashSpeculator(DraftModelSpeculator):
+    # Queries are the anchor and mask tokens; the prompt reaches the draft as
+    # target hidden states, so no prompt position is embedded.
+    embeds_prompt_tokens = False
     _speculator_name = "DFlash"  # For logging, so we can share methods with subclasses
     # Whether the draft pass may run on fewer mask positions than
     # num_speculative_tokens (SpeculativeConfig.narrow_dflash_draft_block).
@@ -74,9 +77,6 @@ class DFlashSpeculator(DraftModelSpeculator):
         self.hidden_states = torch.zeros(
             self.max_num_tokens, self.hidden_size, dtype=self.dtype, device=device
         )
-
-        # Multimodal inputs not currently supported.
-        self.supports_mm_inputs = False
 
         # Fill-in: bonus + N mask queries; anchor-first: N queries, the anchor
         # predicting the first draft token. See _prepare_dflash_inputs_kernel.

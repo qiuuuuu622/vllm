@@ -184,7 +184,7 @@ class _NormFinalizePublishDeviceKernel:
         if cutlass.const_expr(self.enable_pdl):
             cute.arch.griddepcontrol_wait()
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         # One slot set per route avoids a second barrier per route.
         warp_sums = smem.allocate_array(Float32, self.topk * self.warps)
         scaled = cute.make_rmem_tensor(frag_layout, Float32)
@@ -557,7 +557,7 @@ class _TpTailKernel:
         own_token = slot * self.tp + self.rank
         owner = d == Int32(0) and own_token < m
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         sums = smem.allocate_array(Float32, TOP_K * self.group_warps)
         inv_rms = smem.allocate_array(Float32, TOP_K)
         exchange = smem.allocate_array(Float32, self.split * TOP_K)

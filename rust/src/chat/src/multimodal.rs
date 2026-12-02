@@ -733,10 +733,12 @@ impl MultimodalModelInfo {
         preprocessor_config: PreProcessorConfig,
         video_preprocessor_config: PreProcessorConfig,
     ) -> Result<(Option<VisionModalitySupport>, Option<VisionModalitySupport>)> {
-        // Warn and disable the modality if the placeholder resolution fails.
+        // Skip a modality the spec does not declare, as `resolve_vision_processor`
+        // does; warn and disable it if its placeholder resolution fails.
         let resolve_placeholder =
             |modality: Modality| match ResolvedPlaceholder::resolve(raw_spec, context, modality) {
                 Ok(placeholder) => Some(placeholder),
+                Err(Error::MultimodalSpec(ModelRegistryError::UnsupportedModality { .. })) => None,
                 Err(error) => {
                     warn!(
                         model_id = context.model_id,

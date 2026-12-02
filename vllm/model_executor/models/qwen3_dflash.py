@@ -881,6 +881,8 @@ class DFlashQwen3Model(nn.Module):
 class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
     # The speculator this is a draft model of (see SpeculativeDraftModel).
     speculator_config_class = DFlashSpeculatorConfig
+    # Drafts run unpipelined: the draft parallel config has one pipeline stage.
+    supports_pp = False  # type: ignore[assignment]
 
     model_cls = DFlashQwen3Model
     # The activation dtype of a head shared with the target; set by

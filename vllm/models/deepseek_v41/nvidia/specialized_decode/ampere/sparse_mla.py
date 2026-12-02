@@ -237,7 +237,7 @@ class SparseMlaPartial:
         value_layout = cute.make_layout((1, 8))
         load_q = cute.make_tiled_copy_tv(
             cute.make_copy_atom(
-                cpasync.CopyG2SOp(cache_mode=cpasync.LoadCacheMode.GLOBAL),
+                cpasync.CopyG2SOp(cache_mode=cute.nvgpu.LoadCacheMode.GLOBAL),
                 BFloat16,
                 num_bits_per_copy=128,
             ),
@@ -435,7 +435,7 @@ class SparseMlaPartial:
         head_rows = self.head_rows
         head0 = group * head_rows
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(Storage)
         sQ = storage.q.get_tensor(q_layout)
         sK = storage.k.get_tensor(k_layout)

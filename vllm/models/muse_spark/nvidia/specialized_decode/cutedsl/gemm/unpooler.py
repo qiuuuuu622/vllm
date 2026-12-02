@@ -188,7 +188,7 @@ class UnpoolerKernel:
         g = lane // 4
         q = lane % 4
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         partials = smem.allocate_array(Float32, self.parts * self.tt * TILE_N)
         if cutlass.const_expr(self.splits > 1):
             # Peers store into rank 0's shared memory; the matching wait precedes

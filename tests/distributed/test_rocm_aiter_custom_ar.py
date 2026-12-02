@@ -295,7 +295,7 @@ def eager_ag_rs(
             expected = torch.empty(
                 (num_tokens * dp_world, hidden), dtype=dtype, device=device
             )
-            dist.all_gather_into_tensor(expected, inp, group=group)
+            dist.all_gather_single(expected, inp, group=group)
             out = aiter_comm.custom_all_gather(inp, dim=0)
             assert out is not None
             torch.testing.assert_close(out, expected)
@@ -306,7 +306,7 @@ def eager_ag_rs(
             ) * (rank + 1)
             _assert_aiter_handles_rs(aiter_comm, rs_in)
             rs_expected = torch.empty((num_tokens, hidden), dtype=dtype, device=device)
-            dist.reduce_scatter_tensor(rs_expected, rs_in, group=group)
+            dist.reduce_scatter_single(rs_expected, rs_in, group=group)
             rs_out = torch.empty((num_tokens, hidden), dtype=dtype, device=device)
             aiter_comm.custom_reduce_scatter(rs_in, rs_out, dim=0)
             torch.testing.assert_close(rs_out, rs_expected)
@@ -356,7 +356,7 @@ def graph_ag_rs(
             ag_expected = torch.empty(
                 (num_tokens * dp_world, hidden), dtype=dtype, device=device
             )
-            dist.all_gather_into_tensor(ag_expected, inp, group=group)
+            dist.all_gather_single(ag_expected, inp, group=group)
             with graph_capture(device=device) as graph_capture_context:
                 torch.accelerator.synchronize()
                 graph = torch.cuda.CUDAGraph()
@@ -371,7 +371,7 @@ def graph_ag_rs(
             ) * (rank + 1)
             _assert_aiter_handles_rs(aiter_comm, rs_in)
             rs_expected = torch.empty((num_tokens, hidden), dtype=dtype, device=device)
-            dist.reduce_scatter_tensor(rs_expected, rs_in, group=group)
+            dist.reduce_scatter_single(rs_expected, rs_in, group=group)
             rs_out = torch.empty((num_tokens, hidden), dtype=dtype, device=device)
             with graph_capture(device=device) as graph_capture_context:
                 torch.accelerator.synchronize()

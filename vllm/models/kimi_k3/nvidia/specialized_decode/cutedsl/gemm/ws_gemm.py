@@ -91,7 +91,7 @@ class WsGemm:
     @cute.kernel
     def kernel(self, args):
         x, w = args[0:2]
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         block, _, _ = cute.arch.block_idx()
         cta, kpart = block // self.ks, block % self.ks
         tid, _, _ = cute.arch.thread_idx()

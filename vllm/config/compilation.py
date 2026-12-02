@@ -952,6 +952,8 @@ class CompilationConfig:
     """custom ops that are enabled"""
     disabled_custom_ops: Counter[str] = field(default_factory=Counter, init=False)
     """custom ops that are disabled"""
+    default_custom_ops: set[str] = field(default_factory=set, init=False)
+    """custom ops that `enable_custom_op_by_default` enabled"""
     traced_files: set[Path] = field(default_factory=set, init=False)
     """files that are traced for compilation"""
     compilation_time: float = field(default=0.0, init=False)
@@ -1016,6 +1018,7 @@ class CompilationConfig:
             "encoder_compilation_time",
             "enabled_custom_ops",
             "disabled_custom_ops",
+            "default_custom_ops",
             "static_forward_context",
             "cudagraph_copy_inputs",
         }
@@ -1027,6 +1030,7 @@ class CompilationConfig:
             "static_forward_context": True,
             "enabled_custom_ops": True,
             "disabled_custom_ops": True,
+            "default_custom_ops": True,
             "compilation_time": True,
             "encoder_compilation_time": True,
             "traced_files": True,
@@ -1526,7 +1530,10 @@ class CompilationConfig:
 
             # check if op name exists in model
             op_name = op[1:]
-            if op_name not in all_ops_in_model:
+            if (
+                op_name not in all_ops_in_model
+                and op_name not in self.default_custom_ops
+            ):
                 from vllm.model_executor.custom_op import op_registry
 
                 # Does op exist at all or is it just not present in this model?
@@ -1586,6 +1593,7 @@ class CompilationConfig:
         """
         if f"+{op}" not in self.custom_ops and f"-{op}" not in self.custom_ops:
             self.custom_ops.append(f"+{op}")
+            self.default_custom_ops.add(op)
 
     def resolve_cudagraph_mode_and_sizes(
         self,

@@ -7,7 +7,6 @@ from typing import Any
 
 import cutlass
 import cutlass.cute as cute
-import cutlass.utils as utils
 import torch
 from cuda.bindings.driver import CUstream
 from cutlass import Float8E4M3FN, Float32, Int32, Int64
@@ -147,10 +146,10 @@ class CandidatePagedLogitsKernel(
             start = tile * tile_tokens
             end = valid_end[row]
             if start < end:
-                smem = utils.SmemAllocator()
+                smem = cutlass.memory.SmemAllocator()
                 k_layout = cute.slice_(
                     hopper_helpers.make_smem_layout_a(
-                        utils.LayoutEnum.ROW_MAJOR,
+                        cutlass.tensor_utils.LayoutEnum.ROW_MAJOR,
                         (tile_tokens, 32, 128),
                         Float8E4M3FN,
                         1,
@@ -159,7 +158,7 @@ class CandidatePagedLogitsKernel(
                 )
                 q_layout = cute.slice_(
                     hopper_helpers.make_smem_layout_b(
-                        utils.LayoutEnum.ROW_MAJOR,
+                        cutlass.tensor_utils.LayoutEnum.ROW_MAJOR,
                         (tile_tokens, 32, 128),
                         Float8E4M3FN,
                         1,

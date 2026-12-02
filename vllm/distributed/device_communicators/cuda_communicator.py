@@ -88,13 +88,29 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 else 0
             )
         else:
+            from vllm.distributed.device_communicators.flashinfer_all_reduce import (
+                fi_allreduce_supported,
+            )
+            from vllm.distributed.device_communicators.symm_mem import (
+                symm_mem_all_reduce_supported,
+            )
             from vllm.distributed.parallel_state import _ENABLE_CUSTOM_ALL_REDUCE
 
             use_custom_allreduce = _ENABLE_CUSTOM_ALL_REDUCE
-            use_torch_symm_mem = envs.VLLM_ALLREDUCE_USE_SYMM_MEM
+            # Default-on backends apply where the device supports them; an
+            # explicit request reaches the backend, which reports why it cannot run.
+            use_torch_symm_mem = envs.VLLM_ALLREDUCE_USE_SYMM_MEM and (
+                envs.is_set("VLLM_ALLREDUCE_USE_SYMM_MEM")
+                or symm_mem_all_reduce_supported(self.world_size)
+            )
             # FlashInfer all-reduce does not provide a fixed reduction order.
             use_flashinfer_allreduce = (
-                envs.VLLM_ALLREDUCE_USE_FLASHINFER and not envs.VLLM_BATCH_INVARIANT
+                envs.VLLM_ALLREDUCE_USE_FLASHINFER
+                and not envs.VLLM_BATCH_INVARIANT
+                and (
+                    envs.is_set("VLLM_ALLREDUCE_USE_FLASHINFER")
+                    or fi_allreduce_supported(self.world_size)
+                )
             )
             use_flashinfer_pcie_ipc_allreduce = (
                 envs.VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC
@@ -755,7 +771,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if pynccl_comm is None or pynccl_comm.disabled:
             return super().all_gather(input_, dim)
 
-        # On ROCm, the base-class all_gather (all_gather_into_tensor) is faster
+        # On ROCm, the base-class all_gather (all_gather_single) is faster
         # than the manual pynccl + torch.empty + movedim + reshape path below,
         # which adds a per-call output allocation and (for dim != 0) an extra
         # copy on every step. This is on the hot path for TP forward passes, so

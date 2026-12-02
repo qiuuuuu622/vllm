@@ -11,7 +11,6 @@ try:
     import cuda.bindings.driver as cuda
     import cutlass
     import cutlass.cute as cute
-    import cutlass.utils as utils
     from cutlass import Float32, Int32
     from cutlass.cute.runtime import make_ptr
 
@@ -145,7 +144,7 @@ if HAS_CUTEDSL:
             col_base = bidx_h * head_dim + thread_col * vec_size
             row_in_bounds = row < mX.shape[0]
 
-            smem = utils.SmemAllocator()
+            smem = cutlass.memory.SmemAllocator()
             reduction_buffer = smem.allocate_tensor(
                 Float32,
                 cute.make_layout((rows_per_block, warps_per_row)),

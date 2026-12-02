@@ -257,7 +257,7 @@ class IndexFrontMma:
         rank = cute.arch.block_idx_in_cluster()
         n, stages, split, owned = self.n, self.stages, self.split, self.owned
         B, CL = self.batch, self.cluster
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         wring = alloc(smem, Uint8, stages * WEIGHT_BLOCK, 1024).iterator
         sX = smem.allocate_tensor(
             BFloat16, x_layout.outer, 1024, swizzle=x_layout.inner

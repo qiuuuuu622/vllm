@@ -110,11 +110,11 @@ def _sharded_worker(rank: int, rendezvous: str) -> None:
             full, full.numel(), "reduce_scatter", TransportContext.SM_FREE
         )
         expected = torch.empty_like(full[:1024])
-        dist.reduce_scatter_tensor(expected, full)
+        dist.reduce_scatter_single(expected, full)
         torch.testing.assert_close(comm.reduce_scatter(full), expected, rtol=0, atol=0)
         shard = full[:1024].contiguous()
         gathered = torch.empty_like(full)
-        dist.all_gather_into_tensor(gathered, shard)
+        dist.all_gather_single(gathered, shard)
         torch.testing.assert_close(comm.all_gather(shard), gathered, rtol=0, atol=0)
         # Gathers only move bytes: packed KV rows ride the ring as BF16 words.
         rows = torch.randint(
@@ -127,16 +127,16 @@ def _sharded_worker(rank: int, rendezvous: str) -> None:
         )
         comm.all_gather(words, out=out.view(torch.bfloat16))
         expected_rows = torch.empty_like(out)
-        dist.all_gather_into_tensor(expected_rows, rows.reshape(-1))
+        dist.all_gather_single(expected_rows, rows.reshape(-1))
         assert torch.equal(out, expected_rows)
         # An all-reduce as the ring's two phases equals NCCL's reduce-scatter
         # followed by its all-gather.
         shard = comm.reduce_scatter(full)
         reduced = comm.all_gather(shard)
         nccl_shard = torch.empty_like(shard)
-        dist.reduce_scatter_tensor(nccl_shard, full)
+        dist.reduce_scatter_single(nccl_shard, full)
         nccl_reduced = torch.empty_like(full)
-        dist.all_gather_into_tensor(nccl_reduced, nccl_shard)
+        dist.all_gather_single(nccl_reduced, nccl_shard)
         torch.testing.assert_close(reduced, nccl_reduced, rtol=0, atol=0)
     finally:
         comm.destroy()
@@ -1146,7 +1146,7 @@ def _all_gatherv_packed_worker(rank: int, rendezvous: str) -> None:
                 expected = torch.empty(
                     (2 * m, *inp.shape[1:]), dtype=inp.dtype, device=device
                 )
-                dist.all_gather_into_tensor(
+                dist.all_gather_single(
                     expected.view(torch.uint8), inp.contiguous().view(torch.uint8)
                 )
                 assert torch.equal(out.view(torch.uint8), expected.view(torch.uint8))
@@ -1170,7 +1170,7 @@ def _all_gatherv_packed_worker(rank: int, rendezvous: str) -> None:
             expected = torch.empty(
                 (2 * m_u, *inp.shape[1:]), dtype=inp.dtype, device=device
             )
-            dist.all_gather_into_tensor(
+            dist.all_gather_single(
                 expected.view(torch.uint8), inp.contiguous().view(torch.uint8)
             )
             assert torch.equal(out.view(torch.uint8), expected.view(torch.uint8))

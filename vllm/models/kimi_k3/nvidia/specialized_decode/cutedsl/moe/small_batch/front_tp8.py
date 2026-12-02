@@ -96,7 +96,7 @@ class MoeSharedTP8:
         first_end = min(end, first + 37)
         second_end = min(end, first_end + 9)
         lsu_count = min(92, end - second_end)
-        storage = alloc(cutlass.utils.SmemAllocator(), Uint8, self.shared_bytes, 1024)
+        storage = alloc(cutlass.memory.SmemAllocator(), Uint8, self.shared_bytes, 1024)
         ring = storage.iterator
         xslot = ring + self.ring_bytes
         lsu = xslot + self.row_bytes
@@ -236,7 +236,7 @@ class MoeFrontTP8:
             gu_start, gu_rows = split(1536, cta - 1, self.grid - 1)
         gu_first = min(gu_rows, 7)
         gu_second = gu_rows - gu_first
-        storage = alloc(cutlass.utils.SmemAllocator(), Uint8, self.shared_bytes, 128)
+        storage = alloc(cutlass.memory.SmemAllocator(), Uint8, self.shared_bytes, 128)
         slots = storage.iterator
         activation = slots + 7 * self.row_bytes
         dst = (slots, self.row_bytes)

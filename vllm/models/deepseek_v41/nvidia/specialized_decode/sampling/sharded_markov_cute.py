@@ -629,7 +629,7 @@ class ShardedMarkovSample:
             winner: cute.struct.MemRange[Uint64, MAX_ROWS]
             count: cute.struct.MemRange[Uint32, 1]
 
-        shared = cutlass.utils.SmemAllocator().allocate(Shared)
+        shared = cutlass.memory.SmemAllocator().allocate(Shared)
         embedding = shared_address(shared.embedding.data_ptr())
         tile_words = shared.tile_logits.data_ptr()
         tile_base = shared_address(tile_words)

@@ -156,7 +156,7 @@ class QueryNorm:
         tid, _, _ = cute.arch.thread_idx()
         row, _, _ = cute.arch.block_idx()
         lane, warp = tid % 32, tid // 32
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         ss = alloc(smem, Float32, 8)
         weights = load_bf16x8(w_qa.iterator + (tid % 192) * 8)
         cute.arch.griddepcontrol_wait()

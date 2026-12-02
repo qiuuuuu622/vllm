@@ -32,7 +32,6 @@ from typing import Any, NamedTuple
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-import cutlass.utils as cu_utils
 import torch
 from cutlass import BFloat16, Float16, Float32, Int32, Int64, const_expr
 from cutlass.cute.runtime import make_fake_compact_tensor
@@ -336,7 +335,7 @@ class _DraftBoundaryKernel:
         token, _, _ = cute.arch.block_idx()
         warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         lane = cute.arch.lane_idx()
-        smem = cu_utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         # One round of warp sums per norm.
         sums = smem.allocate_array(Float32, 2 * WARPS)
         columns = [Int64(tidx) * VEC_BF16 + Int64(k * CHUNK) for k in range(FRAGMENTS)]

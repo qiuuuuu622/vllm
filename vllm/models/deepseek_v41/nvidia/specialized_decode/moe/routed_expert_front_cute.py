@@ -685,7 +685,7 @@ class RoutedExpertFront:
             candidate_id: cute.struct.MemRange[Int32, held]
             candidate_score: cute.struct.MemRange[Float32, held]
 
-        shared = cutlass.utils.SmemAllocator().allocate(Shared)
+        shared = cutlass.memory.SmemAllocator().allocate(Shared)
 
         def view(member, size):
             return cute.make_tensor(member.data_ptr(), cute.make_layout(size))

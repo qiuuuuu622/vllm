@@ -201,7 +201,7 @@ class KdaSplit:
             value_base, qk_channel = partition * self.rows, head * 128 + thread
             value_channel = head * 128 + value_base + thread
 
-            smem = cutlass.utils.SmemAllocator()
+            smem = cutlass.memory.SmemAllocator()
             shared_q, shared_k, shared_decay, shared_v, shared_o, reductions = (
                 alloc(smem, Float32, size * T)
                 for size in (128, 128, 128, self.rows, 128, 8)

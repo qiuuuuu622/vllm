@@ -213,7 +213,7 @@ class MlaAbsorb(MlaQuery):
         lane, warp = tid % 32, tid // 32
         group, quarter = lane // 4, lane % 4
         L: cutlass.Constexpr = self.latent
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         # 16 B row padding: conflict-free ldmatrix rows.
         uk = alloc(smem, BFloat16, (128, L + 8), 128)
         qn = alloc(smem, BFloat16, (T, 128 + 8), 128)
@@ -344,7 +344,7 @@ class MlaQuant(MlaAbsorb):
         tid, _, _ = cute.arch.thread_idx()
         head, split, _ = cute.arch.block_idx()
         S: cutlass.Constexpr = self.splits
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         ss = alloc(smem, Float32, (8, 2))
         self.pdl_start()
         qsi = q_scale_inv[0]

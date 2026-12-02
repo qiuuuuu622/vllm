@@ -111,7 +111,7 @@ class KdaCommit:
         warp, lane = tid // 32, tid % 32
         group, sub = tid // LANES_PER_ROW, tid % LANES_PER_ROW
         col = sub * KEYS_PER_LANE
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         tiles = alloc(smem, cutlass.BFloat16, (2, PAGE), align=128)
         bars = alloc(smem, Uint64, (2,), align=8)
         scaled = alloc(smem, Float32, (Q + 1, K))  # k_t e^{L_n - L_t}; row Q: e^{L_n}

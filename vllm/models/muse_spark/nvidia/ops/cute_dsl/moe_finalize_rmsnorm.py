@@ -13,7 +13,6 @@ try:
     import cuda.bindings.driver as cuda
     import cutlass
     import cutlass.cute as cute
-    import cutlass.utils as utils
     from cutlass import Float32, Int32, Int64
     from cutlass.cute.runtime import make_ptr
 
@@ -208,7 +207,7 @@ if HAS_CUTEDSL:
 
             tiler_mn, tv_layout = cfg.tv_layout()
 
-            smem = utils.SmemAllocator()
+            smem = cutlass.memory.SmemAllocator()
             reduction_buffer = smem.allocate_tensor(
                 Float32, cute.make_layout((1, warps_per_row)), byte_alignment=4
             )

@@ -1279,7 +1279,7 @@ def _build_stable_topk_kernel(
 
     @cute.jit
     def run_radix_select(keys: cute.Tensor, output_row: cute.Tensor, tid: Int32):
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(shared_storage, 8)
         committed_count_smem = storage.committed_count.data_ptr()
         prefix_smem = storage.prefix_s.data_ptr()

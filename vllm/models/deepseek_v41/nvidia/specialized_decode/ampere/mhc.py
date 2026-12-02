@@ -503,7 +503,7 @@ class PostCollapse:
         cute.arch.griddepcontrol_launch_dependents()
         tid, _, _ = cute.arch.thread_idx()
         row, _, _ = cute.arch.block_idx()
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(Storage)
         sSums = storage.sums.get_tensor(cute.make_layout(self.warps))
         loaded = self.load_row(residual, post, comb, pre, pre_stride, weight, row, tid)
@@ -716,7 +716,7 @@ class Coefficients:
         lane = tid % 32
         hidden = self.hidden
         streams = self.streams
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(Storage)
         # values[row][stream][w][lane]: columns 4 * lane + 2 w and + 1 of the
         # slice as a BF16 pair (the values are BF16), so that a warp's
@@ -1234,7 +1234,7 @@ class CoefficientsMma(Coefficients):
         # The fragment coordinates: rows g and g + 8, word t of a k-tile.
         g = lane // 4
         t = lane % 4
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(Storage)
         # values[row][word]: the group's streams of this CTA's columns as
         # BF16 pairs, word = stream * 160 + column / 2. After the MMAs the
