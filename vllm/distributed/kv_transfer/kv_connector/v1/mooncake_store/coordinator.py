@@ -189,6 +189,9 @@ class MooncakeStoreCoordinator:
             key=lambda g: not issubclass(g.manager_cls, FullAttentionManager)
         )
         self.attention_groups = attention_groups
+        self.all_full_attention = all(
+            g.manager_cls is FullAttentionManager for g in attention_groups
+        )
 
     def find_longest_cache_hit(
         self,

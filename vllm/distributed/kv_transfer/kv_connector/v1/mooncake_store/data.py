@@ -257,6 +257,9 @@ class RequestTracker:
     prefill_end_tokens: int = 0
     partial_tail_sent: bool = False
     max_offload_tokens: int | None = None
+    # Prefix length already verified in the external store from token 0; workers
+    # start existence checks and puts past this offset.
+    verified_store_tokens: int = 0
 
     def update(
         self,
@@ -321,6 +324,8 @@ class ReqMeta:
     # Set on the save that first covers the whole prompt, so the scheduler
     # publishes the prompt's partial tail once rather than on every save.
     publish_partial_tail: bool = False
+    # Prefix length already verified in the external store from token 0.
+    verified_store_tokens: int = 0
 
     @staticmethod
     def from_request_tracker(
@@ -409,6 +414,7 @@ class ReqMeta:
             completed_token_len=input_token_len,
             publish_partial_tail=publish_tail and not skip_save,
             max_offload_tokens=tracker.max_offload_tokens,
+            verified_store_tokens=tracker.verified_store_tokens,
         )
 
 

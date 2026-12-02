@@ -976,3 +976,71 @@ def test_slack_srpt_discrete_event_simulations():
     assert sb300["p50"] < 4.0
     assert sb300["p90"] < 12.0
     assert sb300["p99"] < 30.0
+
+
+def test_slack_srpt_step_ranks_skips_residual_cost_fn_for_ranked_requests():
+    est = _calibrated_estimator(peak_rate=10_000.0)
+    now = 100.0
+    reqs = create_requests(3, req_ids=["r0", "r1", "unranked"])
+    for r in reqs:
+        r.arrival_time = now
+    calls: list[str] = []
+
+    def cost_fn(req: Request) -> int:
+        calls.append(req.request_id)
+        return 1000
+
+    step_ranks = {"r1": 0, "r0": 1}
+    queue = SlackSRPTRequestQueue(
+        residual_cost_fn=cost_fn,
+        ttft_slo_s=30.0,
+        rate_estimator=est,
+        step_ranks=step_ranks,
+        clock=lambda: now,
+    )
+    for r in reqs:
+        queue.add_request(r)
+
+    assert queue.peek_request() is reqs[1]
+    assert calls == ["unranked"]
+    assert [r.request_id for r in queue] == ["r1", "r0", "unranked"]
+    assert calls == ["unranked", "unranked"]
+
+
+def test_kv_cache_manager_get_num_cached_tokens_memoization_and_invalidation():
+    scheduler = create_scheduler(
+        scheduling_policy="slack_srpt",
+        num_blocks=64,
+        block_size=16,
+        enable_prefix_caching=True,
+    )
+    kv_mgr = scheduler.kv_cache_manager
+    orig_find = kv_mgr.coordinator.find_longest_cache_hit
+    calls = 0
+
+    def counting_find(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig_find(*args, **kwargs)
+
+    kv_mgr.coordinator.find_longest_cache_hit = counting_find  # type: ignore[method-assign]
+
+    req = create_requests(1, num_tokens=48, block_size=16, req_ids=["p0"])[0]
+    assert kv_mgr.get_num_cached_tokens(req) == 0
+    assert kv_mgr.get_num_cached_tokens(req) == 0
+    assert kv_mgr.get_num_cached_tokens(req) == 0
+    assert calls == 1
+
+    # Populating prefix cache bumps BlockPool version and invalidates memo.
+    blocks = kv_mgr.allocate_slots(req, num_new_tokens=48)
+    assert blocks is not None
+    kv_mgr.free(req)
+    req2 = create_requests(1, num_tokens=48, block_size=16, req_ids=["p1"])[0]
+    assert kv_mgr.get_num_cached_tokens(req2) == 32
+    assert kv_mgr.get_num_cached_tokens(req2) == 32
+    assert calls == 2
+
+    # Resetting prefix cache bumps version again.
+    assert kv_mgr.reset_prefix_cache()
+    assert kv_mgr.get_num_cached_tokens(req2) == 0
+    assert calls == 3

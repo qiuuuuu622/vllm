@@ -334,13 +334,21 @@ class SlackSRPTRequestQueue(_DynamicKeyRequestQueue[SlackSRPTKey]):
 
     def _rank_requests(self, now: float) -> list[tuple[Request, SlackSRPTKey]]:
         if self._step_ranks:
-            fallback = len(self._step_ranks)
+            step_ranks = self._step_ranks
             return [
                 (
                     req,
                     (
                         0,
-                        float(self._step_ranks.get(req.request_id, fallback)),
+                        float(rank),
+                        0.0,
+                        req.arrival_time,
+                        req.request_id,
+                    )
+                    if (rank := step_ranks.get(req.request_id)) is not None
+                    else (
+                        1,
+                        0.0,
                         float(max(1, self._residual_cost_fn(req))),
                         req.arrival_time,
                         req.request_id,

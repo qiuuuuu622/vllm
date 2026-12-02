@@ -82,7 +82,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (
     DcpBlockOwnedStoreLayout,
     KeyMetadata,
     MambaStoreLayout,
-    PoolKey,
     RankLocalStoreLayout,
     StoreLayout,
     StoreShardId,
@@ -1012,8 +1011,12 @@ class KVCacheStoreSendingThread(KVTransferThread):
             if not self._maybe_offload_boundary_states(req_meta):
                 return
 
-            save_start = self._saved_offset.get(req_id, 0)
+            save_start = max(
+                self._saved_offset.get(req_id, 0),
+                req_meta.verified_store_tokens // lcm_block_size * lcm_block_size,
+            )
             if checkpoint_len <= save_start:
+                save_completed = True
                 return
 
             # Within each lcm region only per-spec relevant chunks are loaded
@@ -3043,17 +3046,18 @@ class MooncakeStoreWorker:
             ):
                 return start_tokens
             entries: list[tuple[int, int, int]] = []
+            prefixes_at = tuple(f"{p}@" for p in prefixes)
+            append_key = candidate_keys.append
+            num_prefixes = len(prefixes_at)
             for chunk_start in range(
                 start_tokens, usable_end - chunk_size + 1, chunk_size
             ):
                 chunk_end = chunk_start + chunk_size
                 hash_hex = block_hashes[chunk_end // hash_block_size - 1].hex()
                 pos = len(candidate_keys)
-                for key_prefix in prefixes:
-                    candidate_keys.append(
-                        PoolKey.build_key_string(key_prefix, hash_hex)
-                    )
-                entries.append((chunk_end, pos, len(prefixes)))
+                for key_prefix_at in prefixes_at:
+                    append_key(key_prefix_at + hash_hex)
+                entries.append((chunk_end, pos, num_prefixes))
             if not entries:
                 return start_tokens
             group_entries.append(entries)
@@ -3212,7 +3216,9 @@ class MooncakeStoreWorker:
             if not self._kv_cache_groups[g_idx].prefix_cacheable:
                 continue
             spec_block_size = self._kv_cache_groups[g_idx].block_size
-            key_prefixes = self._lookup_key_prefixes[g_idx]
+            key_prefixes_at = tuple(f"{p}@" for p in self._lookup_key_prefixes[g_idx])
+            append_key = candidate_keys.append
+            append_meta = candidate_meta.append
             lookup_mask = None if lookup_masks is None else lookup_masks[g_idx]
             unit_size = self.hash_block_size if fine_grained else db.chunk_size
             max_units = (
@@ -3227,11 +3233,9 @@ class MooncakeStoreWorker:
                 end_token = (unit_id + 1) * unit_size
                 h = block_hashes[end_token // self.hash_block_size - 1]
                 hash_hex = h.hex()
-                for key_prefix in key_prefixes:
-                    candidate_keys.append(
-                        PoolKey.build_key_string(key_prefix, hash_hex)
-                    )
-                candidate_meta.append((g_idx, bytes(h), end_token))
+                for key_prefix_at in key_prefixes_at:
+                    append_key(key_prefix_at + hash_hex)
+                append_meta((g_idx, h if type(h) is bytes else bytes(h), end_token))
 
         if not candidate_keys:
             return MooncakeLookupResult(0)
@@ -4028,6 +4032,10 @@ class LookupKeyClient:
             threading.BoundedSemaphore(prefetch_limit) if prefetch_limit > 0 else None
         )
         self._lookup_ttl_s = extra_config.get("lookup_prefetch_ttl_s", 2.0)
+
+    @property
+    def prefetch_enabled(self) -> bool:
+        return self._prefetch_slots is not None
 
     def _send(
         self,
