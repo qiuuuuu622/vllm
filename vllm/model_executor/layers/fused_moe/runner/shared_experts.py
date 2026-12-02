@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Callable
 from enum import IntEnum
-from typing import TypeAlias
+from typing import Any, TypeAlias
 
 import torch
 
@@ -65,6 +65,9 @@ class SharedExperts(torch.nn.Module):
         # Modules executed right after this MoE layer (e.g. next layer's
         # attention); their weights are staged in L2 during EP combine.
         self.prefetch_after: tuple[torch.nn.Module, ...] = ()
+        # Optional next-layer EPLB state whose lookup tables are staged
+        # alongside `prefetch_after` so routing staging hits L2.
+        self.prefetch_after_eplb: Any = None
         self._prefetch_after_table: L2Prefetch | None = None
 
         # With fully-sharded LoRA the shared experts' LoRA layers issue TP
@@ -101,11 +104,22 @@ class SharedExperts(torch.nn.Module):
         Built lazily on the first eager call once weights are finalized.
         """
         if self._prefetch_after_table is None:
-            if not self.prefetch_after:
+            eplb_state = getattr(self, "prefetch_after_eplb", None)
+            if not self.prefetch_after and eplb_state is None:
                 return None
             params = [
                 p for m in self.prefetch_after for p in m.parameters() if p.is_cuda
             ]
+            if eplb_state is not None:
+                for attr in (
+                    "logical_to_physical_map",
+                    "logical_replica_count",
+                    "expert_load_view",
+                    "should_record_tensor",
+                ):
+                    t = getattr(eplb_state, attr, None)
+                    if isinstance(t, torch.Tensor) and t.is_cuda:
+                        params.append(t)
             if not params or torch.cuda.is_current_stream_capturing():
                 return None
             self._prefetch_after_table = L2Prefetch(params, params[0].device)

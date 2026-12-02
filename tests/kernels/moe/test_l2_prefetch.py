@@ -373,3 +373,41 @@ def test_deepseek_v32_model_wires_next_attention_prefetch(
         else:
             assert next_attn.indexer is not None
             assert table.nbytes == (64 * 64 + 64 * 32) * 4
+
+
+def test_combine_prefetch_includes_next_eplb_slices():
+    """Prefetch table stages only the next layer's contiguous EPLB slices."""
+    eplb_map = torch.zeros((4, 256, 2), dtype=torch.int32, device="cuda")
+    eplb_rep = torch.ones((4, 256), dtype=torch.int32, device="cuda")
+    eplb_load = torch.zeros((4, 256), dtype=torch.int32, device="cuda")
+    eplb_state = SimpleNamespace(
+        logical_to_physical_map=eplb_map[2],
+        logical_replica_count=eplb_rep[2],
+        expert_load_view=eplb_load[2],
+        should_record_tensor=torch.tensor(True, device="cuda"),
+    )
+    shared = _make_shared_experts()
+    next_attn = torch.nn.Linear(64, 64, device="cuda")
+    layers = [
+        SimpleNamespace(
+            self_attn=torch.nn.Linear(64, 64, device="cuda"),
+            mlp=SimpleNamespace(experts=SimpleNamespace(shared_experts=shared)),
+        ),
+        SimpleNamespace(
+            self_attn=next_attn,
+            mlp=SimpleNamespace(
+                experts=SimpleNamespace(shared_experts=None, eplb_state=eplb_state)
+            ),
+        ),
+    ]
+    prefetch_next_attention(layers)
+    assert shared.prefetch_after_eplb is eplb_state
+    table = shared.prefetch_after_table()
+    assert table is not None
+    attn_bytes = sum(p.numel() * p.element_size() for p in next_attn.parameters())
+    eplb_bytes = (256 * 2 + 256 + 256) * 4
+    assert table.nbytes == attn_bytes + eplb_bytes
+    prefetcher = get_l2_prefetcher()
+    assert prefetcher is not None and prefetcher.fork((), table)
+    prefetcher.join()
+    torch.accelerator.synchronize()
