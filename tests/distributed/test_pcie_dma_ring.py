@@ -420,6 +420,110 @@ def test_communicator_follows_the_ring_curve():
     assert len(dma_calls) == 1 and comm.pynccl_comm.all_gather.call_count == 1
 
 
+def test_dbo_bypasses_idle_ring_curve_and_packs_single_dma_all_gatherv(monkeypatch):
+    ws = 4
+    ring, dma_calls = _fake_dma_ring(ws, sharded_min_bytes=1 << 20)
+    # Idle-GPU curve rejects 2 MiB (where SM-copy NCCL wins without compute overlap).
+    ring.curves = {
+        "all_gather": StrategyCurve.from_items(
+            [(2 << 20, "nccl"), (16 << 20, "dma_ring")]
+        )
+    }
+    comm = _fake_cuda_comm(ws, pcie_dma_ring=ring, _owns_pcie_dma_ring=True)
+
+    probe = torch.zeros(
+        128, 1024, dtype=torch.bfloat16
+    )  # 1 MiB gathered (4*128*1024*2)
+    monkeypatch.setattr("vllm.v1.worker.ubatching.dbo_enabled", lambda *_a: False)
+    assert not ring.should_use_sharded(probe, probe.numel() * ws, "all_gather")
+
+    # Under DBO, concurrent compute saturates SMs so copy-engine DMA wins from
+    # the floor.
+    monkeypatch.setattr("vllm.v1.worker.ubatching.dbo_enabled", lambda *_a: True)
+    assert ring.should_use_sharded(probe, probe.numel() * ws, "all_gather")
+
+    # Mixed uniform list with only 1 DMA-eligible tensor packs into 1 DMA call under DBO
+    # (0 PyNccl calls) and round-trips bit-exactly through the 8-byte aligned path.
+    m = 256
+    inputs = [
+        torch.randint(0, 256, (m, 2048), dtype=torch.uint8),  # 2 MiB -> DMA
+        torch.randn((m, 8), dtype=torch.float32),  # 32 KiB -> small
+        torch.randint(0, 64, (m, 8), dtype=torch.int32),  # 32 KiB -> small
+        torch.randn((m, 512)).to(torch.float8_e4m3fn),  # 512 KiB -> small
+    ]
+    outs = comm.all_gatherv(inputs, dim=0, sizes=[m] * ws)
+    assert len(dma_calls) == 1
+    comm.pynccl_comm.all_gather.assert_not_called()
+    comm.pynccl_comm.group_start.assert_not_called()
+    for out, inp in zip(outs, inputs):
+        assert out.is_contiguous()
+        _assert_gathered_bytes(out, inp, ws)
+
+
+def test_cuda_communicator_builds_fine_grained_shard_numels_ladder(monkeypatch):
+    monkeypatch.setattr(envs, "VLLM_ALLREDUCE_INT8_MIN_MB", 0)
+    monkeypatch.setattr(envs, "VLLM_AG_RS_PCIE_DMA_MIN_MB", 2)
+    monkeypatch.setattr(envs, "VLLM_RS_PCIE_DMA_CODEC", "i8_ring")
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
+    monkeypatch.setattr(envs, "VLLM_ALLREDUCE_USE_SYMM_MEM", False)
+    monkeypatch.setattr(envs, "VLLM_ALLREDUCE_USE_FLASHINFER", False)
+    monkeypatch.setattr(envs, "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC", False)
+    monkeypatch.setattr(parallel_state, "_ENABLE_CUSTOM_ALL_REDUCE", False)
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
+    fake_vllm_cfg = SimpleNamespace(
+        model_config=SimpleNamespace(get_hidden_size=lambda: 6144),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=16384),
+        use_cumem_cudagraph_pool=False,
+    )
+    monkeypatch.setattr(
+        cuda_communicator, "get_current_vllm_config_or_none", lambda: fake_vllm_cfg
+    )
+
+    def _fake_base_init(
+        self, cpu_group, device, device_group, unique_name, *args, **kwargs
+    ):
+        self.cpu_group = cpu_group
+        self.device_group = device_group
+        self.device = device
+        self.unique_name = unique_name
+        self.ranks = list(range(8))
+        self.world_size = 8
+        self.rank_in_group = 0
+        self.use_all2all = False
+        self.all2all_manager = None
+
+    monkeypatch.setattr(
+        cuda_communicator.DeviceCommunicatorBase, "__init__", _fake_base_init
+    )
+    monkeypatch.setattr(
+        "vllm.distributed.device_communicators.pynccl.PyNcclCommunicator",
+        Mock(return_value=Mock(disabled=False)),
+    )
+    ring_ctor = Mock(
+        return_value=Mock(
+            disabled=False,
+            all_reduce_min_bytes=0,
+            sharded_min_bytes=2 << 20,
+        )
+    )
+    monkeypatch.setattr(pcie_dma_ring, "PcieDmaRing", ring_ctor)
+
+    cuda_communicator.CudaCommunicator(
+        cpu_group=object(),
+        device=torch.device("cuda:0"),
+        device_group=object(),
+        unique_name="tp:0",
+    )
+    shard_numels = ring_ctor.call_args.kwargs["shard_numels"]
+    assert list(shard_numels) == sorted(set(shard_numels))
+    # Verify fine-grained 128 KiB (64K BF16 elems) step exists <= 4 MiB shard.
+    small_shards = [n for n in shard_numels if (128 << 10) <= n <= (2 << 20)]
+    assert small_shards and max(
+        b - a for a, b in zip(small_shards, small_shards[1:])
+    ) <= (64 << 10)
+
+
 def test_communicator_dispatches_pcie_ipc_before_dma_ring_and_falls_through(
     monkeypatch,
 ):

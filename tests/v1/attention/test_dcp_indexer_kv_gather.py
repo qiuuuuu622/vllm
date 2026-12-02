@@ -633,24 +633,28 @@ def test_all_gather_topk_indices_uses_all_gather_into_and_u20():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize(
-    ("curve_winner", "ipc_accepts", "full_bytes", "expect_ring"),
+    ("curve_winner", "ipc_accepts", "full_bytes", "dbo_active", "expect_ring"),
     [
-        ("dma_ring", False, 5 << 20, True),
-        ("dma_ring", False, 256 << 10, True),
-        ("dma_ring", False, 128 << 10, False),
-        ("dma_ring", False, 8 << 20, False),
-        ("dma_ring", True, 5 << 20, False),
-        ("nccl", False, 5 << 20, False),
+        ("dma_ring", False, 5 << 20, False, True),
+        ("dma_ring", False, 256 << 10, False, True),
+        ("dma_ring", False, 128 << 10, False, False),
+        ("dma_ring", False, 8 << 20, False, False),
+        ("dma_ring", True, 5 << 20, False, False),
+        ("nccl", False, 5 << 20, False, False),
+        ("nccl", False, 5 << 20, True, True),
     ],
 )
 def test_dcp_all_gather_into_subfloor_dma_ring_routing(
+    monkeypatch: pytest.MonkeyPatch,
     curve_winner: str,
     ipc_accepts: bool,
     full_bytes: int,
+    dbo_active: bool,
     expect_ring: bool,
 ):
-    """Sub-floor `PcieDmaRing` routing only activates for 256 KiB..floor gathers
-    when PCIe IPC does not accept the tensor and the calibrated ring beats NCCL."""
+    """Sub-floor `PcieDmaRing` routing activates for 256 KiB..floor gathers when
+    PCIe IPC declines and either the calibrated ring beats NCCL or DBO is active."""
+    monkeypatch.setattr("vllm.v1.worker.ubatching.dbo_enabled", lambda *_a: dbo_active)
     world = 8
     cols = 1024
     rows_per_rank = full_bytes // (world * cols * 4)

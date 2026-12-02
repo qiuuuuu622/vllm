@@ -34,10 +34,14 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.flashinfer import has_flashinfer_cutedsl_sm12x_moe_nvfp4
+from vllm.v1.worker.ubatching import dbo_enabled
 
 _TMA_ROWS_PER_EXPERT_THRESHOLD = 64
 _MIN_WORKLIST_BM = 8
 _ALIGN_BYTES = 16
+# SMs left free for high-priority PCIe DMA ring flag/reduce kernels when
+# persistent MoE CTAs (1 CTA/SM via 83 KB smem) overlap DBO comm_stream.
+_DBO_COMM_RESERVED_SMS = 8
 
 
 @functools.cache
@@ -165,13 +169,13 @@ class FlashInferCuteDSLSm12xExperts(mk.FusedMoEExpertsModular):
         self.gemm1_clamp_limit = quant_config.gemm1_clamp_limit
         self.situ_beta = moe_config.activation_situ_beta
         self.situ_linear_beta = moe_config.activation_situ_linear_beta
-        self.num_sms = (
-            torch.cuda.get_device_properties(
-                torch.device(moe_config.device)
-            ).multi_processor_count
-            if torch.cuda.is_available()
-            else 1
-        )
+        if torch.cuda.is_available():
+            props = torch.cuda.get_device_properties(torch.device(moe_config.device))
+            self.num_sms = props.multi_processor_count
+            self._sm_version = f"sm_{props.major}{props.minor}"
+        else:
+            self.num_sms = 1
+            self._sm_version = "sm_120"
 
     @staticmethod
     def activation_format() -> mk.FusedMoEActivationFormat:
@@ -435,34 +439,93 @@ class FlashInferCuteDSLSm12xExperts(mk.FusedMoEExpertsModular):
             )
             fc1_a_q, fc1_a_sf = s13["q_out"], s13["scale_out"]
 
-        a1_gs, a2_gs = self.a1_gscale.reshape(-1)[:1], self.a2_gscale.reshape(-1)[:1]
-        fc1_kwargs: dict[str, Any] = {
-            "token_map": ws["token_map"] if gather else None,
-            "activation": fi_act,
-            "tile": fc1_tile,
-            "out_q": ws["q_inter"],
-            "out_sf": ws["sf_inter"],
-            "worklist": ws["worklist"] if fc1_swap else None,
-            "workcount": ws["workcount"] if fc1_swap else None,
-        }
-        if activation == MoEActivation.SILU and self.gemm1_clamp_limit is not None:
-            fc1_kwargs["swiglu_limit"] = self.gemm1_clamp_limit
-        elif activation == MoEActivation.SITU:
-            fc1_kwargs["situ_beta"] = self.situ_beta
-            if self.situ_linear_beta is not None:
-                fc1_kwargs["situ_linear_beta"] = self.situ_linear_beta
-
-        fc1_mod.cute_dsl_sm12x_fc1_act_q1_nvfp4(
-            fc1_a_q,
-            fc1_a_sf,
-            w1,
-            self.w1_scale,
-            ws["offsets"],
-            self.g1_alphas,
-            a1_gs,
-            a2_gs,
-            **fc1_kwargs,
+        dbo_eff_sms = (
+            self.num_sms - _DBO_COMM_RESERVED_SMS
+            if dbo_enabled() and self.num_sms > _DBO_COMM_RESERVED_SMS + 16
+            else 0
         )
+
+        a1_gs, a2_gs = self.a1_gscale.reshape(-1)[:1], self.a2_gscale.reshape(-1)[:1]
+        if dbo_eff_sms > 0 and not fc1_swap:
+            swiglu_limit = (
+                self.gemm1_clamp_limit if activation == MoEActivation.SILU else None
+            )
+            situ_beta = (
+                self.situ_beta
+                if activation == MoEActivation.SITU and self.situ_beta is not None
+                else 4.0
+            )
+            situ_linear_beta = (
+                self.situ_linear_beta
+                if activation == MoEActivation.SITU
+                and self.situ_linear_beta is not None
+                else 25.0
+            )
+            with torch.accelerator.device_index(fc1_a_q.device.index):
+                fc1_op = fc1_mod._op(
+                    inter,
+                    hidden_dim,
+                    tuple(fc1_tile),
+                    torch.uint8,
+                    fi_act,
+                    None,
+                    False,
+                    swiglu_limit,
+                    situ_beta,
+                    situ_linear_beta,
+                    gather=gather,
+                )
+                fc1_args = fc1_mod.make_args(
+                    fc1_a_q,
+                    fc1_a_sf,
+                    w1,
+                    self.w1_scale,
+                    ws["q_inter"],
+                    ws["sf_inter"],
+                    ws["offsets"],
+                    self.g1_alphas,
+                    a1_gs,
+                    a2_gs,
+                    fc1_op.cfg.epi,
+                    fc1_op.cfg.TILE,
+                    token_map=ws["token_map"] if gather else None,
+                    worklist=None,
+                    workcount=None,
+                )
+                fc1_mod.compiled_kernel(
+                    fc1_args,
+                    op=fc1_op,
+                    grid_x=dbo_eff_sms,
+                    sm_version=self._sm_version,
+                )(*fc1_args)
+        else:
+            fc1_kwargs: dict[str, Any] = {
+                "token_map": ws["token_map"] if gather else None,
+                "activation": fi_act,
+                "tile": fc1_tile,
+                "out_q": ws["q_inter"],
+                "out_sf": ws["sf_inter"],
+                "worklist": ws["worklist"] if fc1_swap else None,
+                "workcount": ws["workcount"] if fc1_swap else None,
+            }
+            if activation == MoEActivation.SILU and self.gemm1_clamp_limit is not None:
+                fc1_kwargs["swiglu_limit"] = self.gemm1_clamp_limit
+            elif activation == MoEActivation.SITU:
+                fc1_kwargs["situ_beta"] = self.situ_beta
+                if self.situ_linear_beta is not None:
+                    fc1_kwargs["situ_linear_beta"] = self.situ_linear_beta
+
+            fc1_mod.cute_dsl_sm12x_fc1_act_q1_nvfp4(
+                fc1_a_q,
+                fc1_a_sf,
+                w1,
+                self.w1_scale,
+                ws["offsets"],
+                self.g1_alphas,
+                a1_gs,
+                a2_gs,
+                **fc1_kwargs,
+            )
 
         # Stage 2 writes `output` (which may alias `workspace13`) while reading
         # only disjoint `workspace2` tensors.
@@ -480,19 +543,51 @@ class FlashInferCuteDSLSm12xExperts(mk.FusedMoEExpertsModular):
         else:
             fc2_wl, fc2_wc = None, None
 
-        fc2_mod.cute_dsl_sm12x_fc2_finalize_nvfp4(
-            ws["q_inter"],
-            ws["sf_inter"],
-            w2,
-            self.w2_scale,
-            ws["offsets"],
-            ws["token_map"],
-            ws["token_weights"],
-            self.g2_alphas,
-            a2_gs,
-            m,
-            tile=fc2_tile,
-            out=output,
-            worklist=fc2_wl,
-            workcount=fc2_wc,
-        )
+        if dbo_eff_sms > 0 and not fc2_swap:
+            with torch.accelerator.device_index(ws["q_inter"].device.index):
+                fc2_op = fc2_mod.CuteDslSm120GroupedNvfp4Fc2FinalizeOp(
+                    hidden_dim,
+                    inter,
+                    tuple(fc2_tile),
+                    fc2_mod.EpiMethod.WG_SCATTER,
+                    False,
+                )
+                fc2_args = fc2_mod.make_args(
+                    ws["q_inter"],
+                    ws["sf_inter"],
+                    w2,
+                    self.w2_scale,
+                    output,
+                    ws["token_map"].to(torch.int32),
+                    ws["token_weights"].to(torch.float32),
+                    ws["offsets"].to(torch.int32),
+                    self.g2_alphas,
+                    a2_gs,
+                    fc2_op.cfg.epi,
+                    fc2_op.cfg.TILE,
+                    worklist=None,
+                    workcount=None,
+                )
+                fc2_mod.compiled_kernel(
+                    fc2_args,
+                    op=fc2_op,
+                    grid_x=dbo_eff_sms,
+                    sm_version=self._sm_version,
+                )(*fc2_args)
+        else:
+            fc2_mod.cute_dsl_sm12x_fc2_finalize_nvfp4(
+                ws["q_inter"],
+                ws["sf_inter"],
+                w2,
+                self.w2_scale,
+                ws["offsets"],
+                ws["token_map"],
+                ws["token_weights"],
+                self.g2_alphas,
+                a2_gs,
+                m,
+                tile=fc2_tile,
+                out=output,
+                worklist=fc2_wl,
+                workcount=fc2_wc,
+            )
