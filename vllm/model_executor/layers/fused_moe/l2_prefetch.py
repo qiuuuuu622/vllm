@@ -128,8 +128,8 @@ def get_l2_prefetcher() -> L2Prefetcher | None:
 
 
 def prefetch_next_attention(layers: Iterable[torch.nn.Module]) -> None:
-    """Stage each MoE layer's next attention projections in L2 while its EP
-    combine runs."""
+    """Stage each MoE layer's next attention projections (and EPLB routing
+    tables, when present) in L2 while its EP combine runs."""
     for layer, next_layer in pairwise(layers):
         shared = getattr(
             getattr(getattr(layer, "mlp", None), "experts", None),
@@ -139,3 +139,10 @@ def prefetch_next_attention(layers: Iterable[torch.nn.Module]) -> None:
         next_attn = getattr(next_layer, "self_attn", None)
         if shared is not None and next_attn is not None:
             shared.prefetch_after = (next_attn,)
+            next_eplb = getattr(
+                getattr(getattr(next_layer, "mlp", None), "experts", None),
+                "eplb_state",
+                None,
+            )
+            if next_eplb is not None:
+                shared.prefetch_after_eplb = next_eplb

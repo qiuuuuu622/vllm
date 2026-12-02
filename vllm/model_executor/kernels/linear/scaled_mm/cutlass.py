@@ -156,6 +156,7 @@ class CutlassFP8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
         self, c: FP8ScaledMMLinearLayerConfig, layer_param_names: Sequence[str]
     ) -> None:
         self.logical_output_size = c.weight_shape[0]
+        self._ptpc_counters: torch.Tensor | None = None
         super().__init__(c, layer_param_names)
 
     @classmethod
@@ -211,6 +212,7 @@ class CutlassFP8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
         pad_k = (16 - weight.shape[0] % 16) % 16
         pad_n = (16 - weight.shape[1] % 16) % 16
         if pad_k == 0 and pad_n == 0:
+            self._init_ptpc_counters(weight)
             return
 
         # B is column-major [K, N]
@@ -230,6 +232,16 @@ class CutlassFP8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
             ).view(-1, *weight_scale.shape[1:])
             replace_parameter(layer, weight_scale_name, padded_scale.data)
             getattr(layer, weight_name).weight_loader = self.padded_weight_loader
+        self._init_ptpc_counters(getattr(layer, weight_name))
+
+    def _init_ptpc_counters(self, weight: torch.Tensor) -> None:
+        if not weight.is_cuda or not current_platform.is_device_capability_family(120):
+            return
+        n_blocks = max(1, (weight.shape[1] + 15) // 16)
+        if self._ptpc_counters is None or self._ptpc_counters.numel() < n_blocks:
+            self._ptpc_counters = torch.zeros(
+                n_blocks, dtype=torch.int32, device=weight.device
+            )
 
     def apply_scaled_mm(
         self,
@@ -253,14 +265,49 @@ class CutlassFP8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
         if pad_n > 0 and bias is not None:
             bias = self._pad_to_alignment(bias, dim=0, alignment=16)
 
-        output = ops.cutlass_scaled_mm(
-            A, B, out_dtype=out_dtype, scale_a=As, scale_b=Bs, bias=bias
+        output = self._run_scaled_mm(
+            A=A, B=B, out_dtype=out_dtype, As=As, Bs=Bs, bias=bias
         )
 
         if pad_n > 0:
             output = output[..., :output_size].contiguous()
 
         return output.view(*output_shape[:-1], output_size)
+
+    def _run_scaled_mm(
+        self,
+        *,
+        A: torch.Tensor,
+        B: torch.Tensor,
+        out_dtype: torch.dtype,
+        As: torch.Tensor,
+        Bs: torch.Tensor,
+        bias: torch.Tensor | None,
+    ) -> torch.Tensor:
+        if current_platform.is_device_capability_family(120):
+            from ..cute_dsl.fp8_ptpc_gemm import (
+                can_use_fp8_ptpc_gemm,
+                fp8_ptpc_gemm,
+            )
+
+            if can_use_fp8_ptpc_gemm(A, B, As, Bs, out_dtype, bias):
+                if (
+                    self._ptpc_counters is None
+                    and not torch.cuda.is_current_stream_capturing()
+                ):
+                    self._init_ptpc_counters(B)
+                return fp8_ptpc_gemm(
+                    A,
+                    B,
+                    As,
+                    Bs,
+                    out_dtype=out_dtype,
+                    bias=bias,
+                    counters=self._ptpc_counters,
+                )
+        return ops.cutlass_scaled_mm(
+            A, B, out_dtype=out_dtype, scale_a=As, scale_b=Bs, bias=bias
+        )
 
 
 class CutlassFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
