@@ -130,6 +130,28 @@ HANDSHAKE_TIMEOUT_MINS = 5
 _R = TypeVar("_R")  # Return type for collective_rpc
 
 
+def _has_batch_slot(
+    batch_queue: deque,
+    batch_queue_size: int,
+    allow_idle_slot: bool,
+) -> bool:
+    """Whether `batch_queue` can accept another step.
+
+    With `batch_queue_size == 2` and free-slot admission enabled, allow one
+    0-token step alongside `batch_queue_size` compute steps so a 0-token step
+    (e.g. starting an async KV load) does not block pipelining the next
+    compute step behind the currently executing GPU step.
+    """
+    if len(batch_queue) < batch_queue_size:
+        return True
+    if not allow_idle_slot or batch_queue_size != 2 or len(batch_queue) >= 3:
+        return False
+    return (
+        sum(1 for _, so, _ in batch_queue if so.total_num_scheduled_tokens > 0)
+        < batch_queue_size
+    )
+
+
 class EngineCore:
     """Inner loop of vLLM's Engine."""
 
@@ -239,7 +261,7 @@ class EngineCore:
         ) = None
         if self.batch_queue_size > 1:
             logger.debug("Batch queue is enabled with size %d", self.batch_queue_size)
-            self.batch_queue = deque(maxlen=self.batch_queue_size)
+            self.batch_queue = deque()
         # Step awaiting prior outputs before sampling (see step_with_batch_queue).
         self.deferred_step: tuple[SchedulerOutput, Future[Any]] | None = None
         # Not with DP, whose busy loop runs a dummy batch on idle steps.
@@ -247,6 +269,13 @@ class EngineCore:
         self._pp_admission = (
             self.batch_queue_size > 1
             and parallel_config.pipeline_parallel_size > 1
+            and parallel_config.data_parallel_size == 1
+        )
+        # Wake a free async batch slot when an early KV load finishes while an
+        # earlier compute step is running on GPU.
+        self._early_recv_admission = (
+            self._enable_early_recv
+            and self.batch_queue_size > 1
             and parallel_config.data_parallel_size == 1
         )
 
@@ -720,10 +749,12 @@ class EngineCore:
         interval = self.prefill_schedule_interval
         return interval > 1 and self.num_executed_steps % interval != 0
 
-    def _poll_early_finished_recving(self) -> None:
+    def _poll_early_finished_recving(self) -> bool:
         # Requests whose KV loads finished since the last step can run in this one.
         if finished_recving := self.model_executor.take_early_finished_recving():
             self.scheduler.add_finished_recving(finished_recving)
+            return True
+        return False
 
     def _start_early_kv_loads(self, scheduler_output: SchedulerOutput) -> None:
         # Workers start the step's loads now instead of after the in-flight steps.
@@ -768,12 +799,27 @@ class EngineCore:
         return engine_core_outputs, scheduler_output.total_num_scheduled_tokens > 0
 
     def _wait_for_new_request(self, batch_queue: deque) -> bool:
-        """PP, with a free batch slot: wait on the oldest batch, but return True
-        as soon as a request is added, to schedule it into the slot."""
-        return (
-            (self._pp_admission and self.deferred_step is None)
-            and len(batch_queue) < self.batch_queue_size
-            and self._handle_inputs_while_waiting(batch_queue[-1][0], stop_on_add=True)
+        """With a free batch slot: wait on the oldest batch, returning True as
+        soon as a request is added (PP) or an early KV load finishes, to
+        schedule it into the slot."""
+        stop_on_add = self._pp_admission
+        stop_on_early_recv = getattr(self, "_early_recv_admission", False) is True
+        if (
+            not (stop_on_add or stop_on_early_recv)
+            or self.deferred_step is not None
+            or not _has_batch_slot(
+                batch_queue, self.batch_queue_size, stop_on_early_recv
+            )
+        ):
+            return False
+        if stop_on_add and not stop_on_early_recv:
+            return self._handle_inputs_while_waiting(
+                batch_queue[-1][0], stop_on_add=True
+            )
+        return self._handle_inputs_while_waiting(
+            batch_queue[-1][0],
+            stop_on_add=stop_on_add,
+            stop_on_early_recv=stop_on_early_recv,
         )
 
     def _wait_for_output(self, future: Future[Any]) -> Any:
@@ -782,10 +828,13 @@ class EngineCore:
         return future.result()
 
     def _handle_inputs_while_waiting(
-        self, future: Future[Any], stop_on_add: bool = False
+        self,
+        future: Future[Any],
+        stop_on_add: bool = False,
+        stop_on_early_recv: bool = False,
     ) -> bool:
-        """Handle inputs until the output is ready. Returns True if `stop_on_add`
-        and a request was added first."""
+        """Handle inputs until the output is ready. Returns True if waiting
+        stopped early for a new request or completed early KV receive."""
         return False
 
     def post_step(self, model_executed: bool) -> None:
@@ -819,11 +868,12 @@ class EngineCore:
         # Try to schedule a new batch if the batch queue is not full, but
         # the scheduler may return an empty batch if all requests are scheduled.
         # Note that this is not blocking.
-        assert len(batch_queue) < self.batch_queue_size
+        allow_idle_slot = getattr(self, "_early_recv_admission", False) is True
+        has_slot = _has_batch_slot(batch_queue, self.batch_queue_size, allow_idle_slot)
 
         model_executed = False
         # Workers need a deferred step's sample_tokens() before the next step.
-        if self.deferred_step is None and self.scheduler.should_schedule():
+        if self.deferred_step is None and has_slot and self.scheduler.should_schedule():
             if self._enable_early_recv:
                 self._poll_early_finished_recving()
             scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
@@ -865,9 +915,9 @@ class EngineCore:
             if self.deferred_step is None:
                 # Add this step's future to the queue.
                 batch_queue.appendleft((future, scheduler_output, exec_future))
-                if len(batch_queue) < self.batch_queue_size and (
-                    model_executed or self.scheduler.should_schedule()
-                ):
+                if _has_batch_slot(
+                    batch_queue, self.batch_queue_size, allow_idle_slot
+                ) and (model_executed or self.scheduler.should_schedule()):
                     # Don't block on next worker response unless the queue is full
                     # or there are no more requests to schedule.
                     return None, model_executed
@@ -2039,7 +2089,10 @@ class EngineCoreProc(EngineCore):
         return True
 
     def _handle_inputs_while_waiting(
-        self, future: Future[Any], stop_on_add: bool = False
+        self,
+        future: Future[Any],
+        stop_on_add: bool = False,
+        stop_on_early_recv: bool = False,
     ) -> bool:
         """Handle new requests and aborts while waiting for a step's output."""
         poll: Callable[[], bool] | None = getattr(future, "poll", None)
@@ -2048,6 +2101,9 @@ class EngineCoreProc(EngineCore):
         )
         if poll is not None and wait_briefly is not None:
             pending_inputs = self.input_queue.queue
+            poll_early_recv = stop_on_early_recv and getattr(
+                self, "_enable_early_recv", False
+            )
             spin_deadline = time.monotonic() + _INPUT_SPIN_DURATION_S
             while not self._deferred_inputs and not poll():
                 if pending_inputs:
@@ -2059,13 +2115,20 @@ class EngineCoreProc(EngineCore):
                             return True
                     else:
                         self._deferred_inputs.append(req)
-                elif time.monotonic() < spin_deadline:
+                elif poll_early_recv and self._poll_early_finished_recving():
+                    return True
+                elif (now := time.monotonic()) < spin_deadline:
                     # Spin on something cheaper than poll(), to leave the GIL
                     # free more of the time for the input and output threads.
-                    wait_briefly(pending_inputs, spin_deadline)
-                elif stop_on_add:
-                    # A new request could use the free batch slot, so keep
-                    # checking, but without holding the GIL.
+                    wait_deadline = (
+                        min(spin_deadline, now + _INPUT_POLL_INTERVAL_S)
+                        if poll_early_recv
+                        else spin_deadline
+                    )
+                    wait_briefly(pending_inputs, wait_deadline)
+                elif stop_on_add or poll_early_recv:
+                    # A new request or finished early KV load could use the
+                    # free batch slot, so keep checking without holding the GIL.
                     time.sleep(_INPUT_POLL_INTERVAL_S)
                 else:
                     # Long-running step: stop busy-looping and block until the

@@ -175,3 +175,24 @@ def test_stop_on_add_returns_at_first_add():
     assert not engine._handle_inputs_while_waiting(
         PollableFuture(ready_after=3), stop_on_add=True
     )
+
+
+def test_stop_on_add_wakes_on_early_kv_recv():
+    """With early_recv enabled and a free batch slot, completing an early KV
+    load wakes EngineCore without waiting for the in-flight GPU step."""
+    engine, _ = make_engine()
+    engine._enable_early_recv = True
+    polls = 0
+
+    def poll_early() -> bool:
+        nonlocal polls
+        polls += 1
+        return polls >= 3
+
+    engine._poll_early_finished_recving = poll_early  # type: ignore[method-assign]
+    future = PollableFuture(ready_after=1000)
+    assert engine._handle_inputs_while_waiting(
+        future, stop_on_add=False, stop_on_early_recv=True
+    )
+    assert not future.done()
+    assert polls == 3

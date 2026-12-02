@@ -234,6 +234,20 @@ class KVCacheManager:
         self.empty_kv_cache_blocks = KVCacheBlocks(
             tuple(() for _ in range(self.num_kv_cache_groups))
         )
+        # Per-version memoization for read-only prefix probes (`get_num_cached_tokens`),
+        # invalidated automatically whenever any cached block hash is inserted,
+        # evicted, or cleared.
+        self._cached_tokens_probe_version: int = -1
+        self._cached_tokens_probe_cache: dict[
+            str, tuple[int, int, bytes | None, int]
+        ] = {}
+
+    @property
+    def prefix_cache_version(self) -> int:
+        version = self.block_pool.cached_block_hash_to_block.version
+        if self.ssm_block_pool is not None:
+            version += self.ssm_block_pool.cached_block_hash_to_block.version
+        return version
 
     @property
     def usage(self) -> float:
@@ -281,9 +295,30 @@ class KVCacheManager:
         """
         if not self.prefix_cache_lookup_enabled(request):
             return 0
+        version = self.prefix_cache_version
+        if version != self._cached_tokens_probe_version:
+            self._cached_tokens_probe_version = version
+            self._cached_tokens_probe_cache.clear()
+        block_hashes = request.block_hashes
+        tail_hash = block_hashes[-1] if block_hashes else None
+        req_id = request.request_id
+        cached = self._cached_tokens_probe_cache.get(req_id)
+        if (
+            cached is not None
+            and cached[0] == request.num_tokens
+            and cached[1] == len(block_hashes)
+            and cached[2] == tail_hash
+        ):
+            return cached[3]
         # Mirrors `get_computed_blocks`: the last token is always recomputed.
         _, num_computed_tokens, _ = self.coordinator.find_longest_cache_hit(
-            request.block_hashes, request.num_tokens - 1
+            block_hashes, request.num_tokens - 1
+        )
+        self._cached_tokens_probe_cache[req_id] = (
+            request.num_tokens,
+            len(block_hashes),
+            tail_hash,
+            num_computed_tokens,
         )
         return num_computed_tokens
 
@@ -743,6 +778,7 @@ class KVCacheManager:
             request: The request to free the blocks.
 
         """
+        self._cached_tokens_probe_cache.pop(request.request_id, None)
         self.coordinator.free(request)
 
     def remove_skipped_blocks(

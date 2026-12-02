@@ -8,6 +8,7 @@
 from collections.abc import Sequence
 from typing import Any
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import get_max_offload_tokens
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -245,7 +246,10 @@ class MooncakeStoreScheduler:
         lookup, it checks the Store only past the prefix HBM holds now."""
         if (
             not self.enable_lookup
-            or not self.lookup_async
+            or (
+                not self.lookup_async
+                and not getattr(self.client, "prefetch_enabled", False)
+            )
             or request.skip_reading_external_kv
             or request.num_tokens < self._lookup_align()
             or not request.block_hashes
@@ -645,12 +649,26 @@ class MooncakeStoreScheduler:
                 request.block_ids[group_id].copy() for group_id in self._store_group_ids
             )
 
+            verified_store_tokens = 0
+            if (
+                not is_consumer
+                and self._store_coord is not None
+                and self._store_coord.all_full_attention
+                and not envs.VLLM_MOONCAKE_STORE_SELECTIVE_LEASE
+                and request.req_id not in self._load_failed_req_ids
+            ):
+                verified_store_tokens = (
+                    lookup_hits.get(request.req_id, 0)
+                    // self._block_size
+                    * self._block_size
+                )
+
             prefill_tokens = request.prefill_token_ids
             request_tracker = RequestTracker(
                 req_id=request.req_id,
                 token_len=num_tokens_to_compute,
                 allocated_block_ids=unfolded_block_ids,
-                num_saved_tokens=0,
+                num_saved_tokens=verified_store_tokens,
                 token_ids=(
                     prefill_tokens[:num_tokens_to_compute]
                     if self.enable_kv_events
@@ -660,6 +678,7 @@ class MooncakeStoreScheduler:
                 max_offload_tokens=get_max_offload_tokens(
                     request_real.kv_transfer_params
                 ),
+                verified_store_tokens=verified_store_tokens,
             )
             self._request_trackers[request.req_id] = request_tracker
 
@@ -861,12 +880,18 @@ class MooncakeStoreScheduler:
                 "A null block cannot back a boundary put"
             )
             if req_meta.token_len_chunk:
-                # Each rank may retry from an earlier successful save offset.
+                # Each rank may retry from an earlier successful save offset,
+                # starting no earlier than `verified_store_tokens`.
+                skip_tokens = (
+                    req_meta.verified_store_tokens
+                    // coord.lcm_block_size
+                    * coord.lcm_block_size
+                )
                 block_ids.extend(
                     block_id
                     for group_id, group in enumerate(req_meta.block_ids)
                     if group_id not in self._boundary_state_group_ids
-                    for block_id in group
+                    for block_id in group[skip_tokens // block_sizes[group_id] :]
                     if block_id != NULL_BLOCK_ID
                 )
             # An aligned boundary block may also be present in the request's
@@ -1124,6 +1149,7 @@ class MooncakeStoreScheduler:
         try:
             ok = self.client.reset()
             if ok:
+                self._lookup_hit_cache().clear()
                 logger.info("Mooncake store reset via remove_all succeeded.")
             else:
                 logger.warning("Mooncake store reset returned NACK from worker.")

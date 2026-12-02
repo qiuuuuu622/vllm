@@ -2554,3 +2554,87 @@ def test_first_decode_save_excludes_unaccepted_drafts(store_scheduler, prompt_le
     output.kv_connector_block_state = _make_connector_block_state(block_ids)
     store_scheduler.build_connector_meta(output)
     assert tracker.token_len == request.num_tokens
+
+
+@pytest.mark.cpu_test
+def test_start_lookup_prefetch_runs_in_sync_mode_when_prefetch_enabled():
+    scheduler = _make_bare_scheduler()
+    scheduler.lookup_async = False
+    client = _StubLookupClient(hit_tokens=32)
+    client.prefetch_enabled = True  # type: ignore[attr-defined]
+    scheduler.client = client
+    request = _make_admission_request()
+
+    scheduler.start_lookup_prefetch(request, None)
+
+    assert client.prefetched == [(request.request_id, 48, 0)]
+
+
+@pytest.mark.cpu_test
+def test_verified_store_prefix_advances_save_start_for_full_attention(monkeypatch):
+    monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "0")
+    scheduler = _make_bare_scheduler()
+    scheduler._boundary_state_group_ids = frozenset()
+    scheduler._store_coord = MooncakeStoreCoordinator(
+        [
+            make_kv_cache_group(
+                ["attention"],
+                AttentionSpec(
+                    block_size=16,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+            ),
+        ],
+        16,
+        16,
+    )
+    pool = scheduler._gpu_block_pool
+    blocks = pool.get_new_blocks(3)
+    block_ids = [b.block_id for b in blocks]
+    request = SimpleNamespace(
+        req_id="req-0",
+        request_id="req-0",
+        kv_transfer_params=None,
+        num_computed_tokens=32,
+        prompt_token_ids=list(range(48)),
+        num_prompt_tokens=48,
+        prefill_token_ids=list(range(48)),
+        num_tokens=48,
+        block_ids=(block_ids,),
+        block_hashes=[b"h0", b"h1", b"h2"],
+    )
+    scheduler._unfinished_requests["req-0"] = (request, (block_ids,))
+    scheduler._lookup_hit_cache()["req-0"] = 32
+    out = SimpleNamespace(
+        finished_req_ids=set(),
+        preempted_req_ids=set(),
+        scheduled_new_reqs=[request],
+        scheduled_cached_reqs=SimpleNamespace(
+            req_ids=[], new_block_ids=[], num_computed_tokens=[]
+        ),
+        num_scheduled_tokens={"req-0": 16},
+        scheduled_spec_decode_tokens={},
+        kv_connector_block_state=_make_connector_block_state((block_ids,)),
+    )
+
+    meta = scheduler.build_connector_meta(out)
+    tracker = scheduler._request_trackers["req-0"]
+    assert tracker.verified_store_tokens == 32
+    assert tracker.num_saved_tokens == 48
+    assert len(meta.requests) == 1
+    req_meta = meta.requests[0]
+    assert req_meta.verified_store_tokens == 32
+    # Blocks before verified_store_tokens (indices 0, 1) are not pinned.
+    assert [b.ref_cnt for b in blocks] == [1, 1, 2]
+
+    store = MagicMock()
+    store.batch_is_exist.return_value = [0]
+    store.batch_put_from_multi_buffers.return_value = [0]
+    sender = _make_store_sending_thread(store, coord=scheduler._store_coord, tp_rank=0)
+    _run_store_req(sender, req_meta)
+    # Only the 1 unverified suffix block [32, 48) is checked and put.
+    checked_keys = store.batch_is_exist.call_args.args[0]
+    assert len(checked_keys) == 1
+    assert b"h2".hex() in checked_keys[0]
