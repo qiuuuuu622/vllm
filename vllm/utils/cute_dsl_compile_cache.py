@@ -9,17 +9,23 @@ With the variable set, compile-only builds go through CuTe DSL's own caches:
 the in-memory one, then the file cache under `CUTE_DSL_CACHE_DIR` (default
 `<VLLM_CACHE_ROOT>/cute_dsl`). The key is CuTe DSL's module hash, which covers
 the traced IR, the compile-affecting environment, the compile options and the
-DSL version, so a hit is the same binary. Tracing still runs to compute the key;
-only the compilation is skipped. CuTe DSL publishes each entry with a unique
+DSL version. It does not cover the TVM-FFI argument spec attached after the
+compiler passes: calls with identical IR but different specs could reuse the
+first call's wrapper. Tracing still runs to compute the key; only compilation
+is skipped. CuTe DSL publishes each entry with a unique
 temporary directory and a rename and checks a CRC32 on load.
 `CUTE_DSL_NO_CACHE`, `CUTE_DSL_KEEP`, `CUTE_DSL_KEEP_*` and
 `CUTE_DSL_DISABLE_FILE_CACHING` keep their meaning.
 """
 
+import contextlib
 import functools
+import importlib
+import inspect
 import os
 import threading
-import time
+from collections.abc import Iterator
+from typing import Any
 
 import vllm.envs as envs
 from vllm.logger import init_logger
@@ -27,26 +33,17 @@ from vllm.logger import init_logger
 logger = init_logger(__name__)
 
 _installed: bool = False
-_stats_lock = threading.Lock()
-_stats: dict[str, float] = {}
+_compile_state = threading.local()
 
 
-def _record(name: str, value: float = 1) -> None:
-    with _stats_lock:
-        _stats[name] = _stats.get(name, 0) + value
-
-
-def get_compile_cache_stats() -> dict[str, float]:
-    """Counters of this process's CuTe DSL compile path, if the cache is on.
-
-    `traces` counts compile-only traces; `backend_compiles` the traces that
-    reached the compiler backend (the rest were in-memory hits), of which
-    `file_hits` loaded the compiled module from `CUTE_DSL_CACHE_DIR` and
-    `misses` ran the full pipeline. `backend_s` is the time spent in the
-    backend.
-    """
-    with _stats_lock:
-        return dict(_stats)
+@contextlib.contextmanager
+def _bypass_compile_cache() -> Iterator[None]:
+    previous = getattr(_compile_state, "bypass", False)
+    _compile_state.bypass = True
+    try:
+        yield
+    finally:
+        _compile_state.bypass = previous
 
 
 def _cache_opted_out(envar: object) -> bool:
@@ -67,40 +64,6 @@ def _ensure_dir(path: str) -> bool:
     return True
 
 
-def _install_counters() -> None:
-    try:
-        from cutlass.base_dsl.compile_backend import CompilerBackend
-    except Exception:
-        return
-    resolve = getattr(CompilerBackend, "_resolve_compile_cache", None)
-    compile_ = getattr(CompilerBackend, "compile", None)
-    if resolve is None or compile_ is None:
-        return
-
-    @functools.wraps(resolve)
-    def _resolve_compile_cache(self, ctx):
-        state = resolve(self, ctx)
-        if not ctx.cache_enabled:
-            _record("uncached")
-        elif state.cache_hit:
-            _record("file_hits" if state.load_from_file_cache else "memory_hits")
-        else:
-            _record("misses")
-        return state
-
-    @functools.wraps(compile_)
-    def _compile(self, ctx):
-        start = time.perf_counter()
-        try:
-            return compile_(self, ctx)
-        finally:
-            _record("backend_compiles")
-            _record("backend_s", time.perf_counter() - start)
-
-    CompilerBackend._resolve_compile_cache = _resolve_compile_cache
-    CompilerBackend.compile = _compile
-
-
 def maybe_enable_cute_dsl_compile_cache() -> bool:
     """Enable the cache in this process if VLLM_CUTE_DSL_COMPILE_CACHE is set.
 
@@ -114,9 +77,54 @@ def maybe_enable_cute_dsl_compile_cache() -> bool:
         return False
 
     try:
+        from cutlass.base_dsl.compiler import (
+            CompileOptions,
+            KeepCUBIN,
+            KeepPTX,
+            KeepSASS,
+        )
         from cutlass.base_dsl.dsl import BaseDSL
+
+        cache_helpers: Any = importlib.import_module("cutlass.base_dsl.cache_helpers")
     except Exception:
         logger.debug("CuTe DSL is not available; not caching cute.compile results.")
+        return False
+
+    try:
+        supported_options = {
+            KeepPTX,
+            KeepCUBIN,
+            KeepSASS,
+        } <= CompileOptions().options.keys()
+    except Exception:
+        supported_options = False
+    if not supported_options:
+        logger.warning(
+            "VLLM_CUTE_DSL_COMPILE_CACHE is set, but this CuTe DSL version has "
+            "no supported Keep compile options; cute.compile results are not cached."
+        )
+        return False
+
+    load_ir = getattr(cache_helpers, "load_ir", None)
+    try:
+        params = inspect.signature(load_ir).parameters if callable(load_ir) else {}
+        supported_load = (
+            tuple(params) == ("file", "asBytecode", "bytecode_reader")
+            and all(
+                p.kind == inspect.Parameter.POSITIONAL_OR_KEYWORD
+                for p in params.values()
+            )
+            and params["asBytecode"].default is False
+            and params["bytecode_reader"].default is None
+        )
+    except (TypeError, ValueError):
+        supported_load = False
+    if not supported_load or not callable(load_ir):
+        logger.warning(
+            "VLLM_CUTE_DSL_COMPILE_CACHE is set, but this CuTe DSL version has "
+            "no supported cache_helpers.load_ir hook; cute.compile results "
+            "are not cached."
+        )
         return False
 
     prepare = getattr(BaseDSL, "_prepare_compilation", None)
@@ -142,21 +150,40 @@ def maybe_enable_cute_dsl_compile_cache() -> bool:
     @functools.wraps(prepare)
     def _prepare_compilation(self, funcBody, *args, **kwargs):
         setup = prepare(self, funcBody, *args, **kwargs)
-        if setup.compile_only:
-            _record("traces")
         # cute.compile is the compile-only entry point and the only one that
         # forces no_cache; keep the cache off when CuTe DSL's own settings
         # ask for it.
         if (
             setup.compile_only
             and setup.no_cache
+            and not getattr(_compile_state, "bypass", False)
             and not _cache_opted_out(getattr(self, "envar", None))
+            and not any(
+                self.compile_options.options[option].value
+                for option in (KeepPTX, KeepCUBIN, KeepSASS)
+            )
         ):
             setup.no_cache = False
         return setup
 
+    @functools.wraps(load_ir)
+    def _load_ir(file, asBytecode=False, bytecode_reader=None):
+        # The original creates its own context, so wrapping it in a context
+        # would still leave a thread pool alive for every loaded module.
+        assert "mlir" in file
+        func_name = file.split(".mlir")[0].split("dsl_")[-1]
+        with cache_helpers.ir.Context() as ctx:
+            ctx.enable_multithreading(False)
+            with open(file, "rb" if asBytecode else "r") as f:
+                module = (
+                    bytecode_reader(f)
+                    if bytecode_reader
+                    else cache_helpers.ir.Module.parse(f.read())
+                )
+        return func_name, module
+
+    cache_helpers.load_ir = _load_ir
     BaseDSL._prepare_compilation = _prepare_compilation
-    _install_counters()
     _installed = True
     logger.info_once(
         "Caching cute.compile results in %s (VLLM_CUTE_DSL_COMPILE_CACHE).",

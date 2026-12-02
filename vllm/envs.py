@@ -2840,7 +2840,7 @@ def compile_factors() -> dict[str, object]:
         "VLLM_TUNED_CONFIG_FOLDER",
         "VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR",
         "VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS",
-        # Whether CuTe DSL results are cached; a hit is the same binary.
+        # Whether to cache CuTe DSL results; not a kernel compile option.
         "VLLM_CUTE_DSL_COMPILE_CACHE",
         "VLLM_CUTE_DSL_AOT_CACHE",
         "VLLM_HTTP_TIMEOUT_KEEP_ALIVE",
