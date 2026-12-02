@@ -210,6 +210,13 @@ class PcieDmaRing:
             and full_numel % (self.world_size * 8) == 0
         ):
             return False
+        # Startup calibration times against NCCL on an idle GPU, where SM-copy
+        # NCCL beats the ring up to ~15 MiB. Under DBO, concurrent compute
+        # saturates SMs, so copy-engine DMA avoids SM contention from the floor.
+        from vllm.v1.worker.ubatching import dbo_enabled
+
+        if dbo_enabled():
+            return True
         curve = self.curves.get(op)
         return curve is None or curve.lookup(full_numel * 2) == "dma_ring"
 

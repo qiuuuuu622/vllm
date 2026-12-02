@@ -488,10 +488,13 @@ def _subfloor_dma_ring_all_gather(
         return None
     if _pcie_ipc_accepts_ag(comm, inp, out):
         return None
-    curves = getattr(dma_ring, "curves", None)
-    curve = curves.get("all_gather") if isinstance(curves, dict) else None
-    if curve is not None and curve.lookup(sharded_min) != "dma_ring":
-        return None
+    from vllm.v1.worker.ubatching import dbo_enabled
+
+    if not dbo_enabled():
+        curves = getattr(dma_ring, "curves", None)
+        curve = curves.get("all_gather") if isinstance(curves, dict) else None
+        if curve is not None and curve.lookup(sharded_min) != "dma_ring":
+            return None
     inp_words = inp.reshape(-1).view(torch.uint8).view(torch.bfloat16)
     out_words = out.reshape(-1).view(torch.uint8).view(torch.bfloat16)
     return dma_ring.all_gather, inp_words, out_words

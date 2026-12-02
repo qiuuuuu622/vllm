@@ -735,3 +735,99 @@ def test_flashinfer_cutlass_forwards_tune_max_num_tokens(monkeypatch):
     )
     assert captured["tune_max_num_tokens"] == fi_moe_largest_bucket(cfg)
     assert captured["tune_max_num_tokens"] >= 16384
+
+
+def test_sm12x_dbo_reserves_comm_sms_on_persistent_grids(monkeypatch):
+    """Under DBO, persistent SM12x MoE fc1/fc2 grids leave `_DBO_COMM_RESERVED_SMS`
+    SMs free for comm_stream while preserving numerical parity."""
+    from vllm.model_executor.layers.fused_moe.experts import (
+        flashinfer_cutedsl_sm12x_moe as sm12x_mod,
+    )
+
+    torch.manual_seed(225)
+    e, h, inter, topk, m = 8, 512, 256, 2, 512
+    x = torch.randn((m, h), dtype=torch.bfloat16, device="cuda") * 0.5
+    w1 = torch.randn((e, 2 * inter, h), dtype=torch.bfloat16, device="cuda") * 0.1
+    w2 = torch.randn((e, h, inter), dtype=torch.bfloat16, device="cuda") * 0.1
+    w1_q, w1_sf, w1_s2 = _quantize_nvfp4_weights(w1)
+    w2_q, w2_sf, w2_s2 = _quantize_nvfp4_weights(w2)
+    a1_s = torch.full((e,), x.abs().max().float() / (448.0 * 6.0), device="cuda")
+    a2_s = torch.full((e,), 16.0 / (448.0 * 6.0), device="cuda")
+    scores = torch.randn((m, e), dtype=torch.float32, device="cuda")
+    topk_weights, topk_ids = torch.topk(torch.softmax(scores, dim=-1), topk, dim=-1)
+
+    with set_current_vllm_config(
+        VllmConfig(parallel_config=ParallelConfig(pipeline_parallel_size=1))
+    ):
+        cfg = _make_moe_config(
+            num_experts=e, topk=topk, hidden_dim=h, inter_dim=inter, swiglu_limit=10.0
+        )
+        kernel, sm_w1, sm_w2 = _build_kernel(
+            NvFp4MoeBackend.FLASHINFER_CUTEDSL,
+            FlashInferCuteDSLSm12xExperts,
+            cfg,
+            w1_q,
+            w1_sf,
+            w1_s2,
+            a1_s,
+            w2_q,
+            w2_sf,
+            w2_s2,
+            a2_s,
+        )
+        experts = kernel.fused_experts
+        assert isinstance(experts, FlashInferCuteDSLSm12xExperts)
+        fc1_mod, fc2_mod, _ = sm12x_mod._sm12x_modules()
+
+        seen_grids: list[tuple[str, int]] = []
+        orig_fc1_ck = fc1_mod.compiled_kernel
+        orig_fc2_ck = fc2_mod.compiled_kernel
+
+        def _wrap_fc1(*args, **kwargs):
+            seen_grids.append(("fc1", kwargs["grid_x"]))
+            return orig_fc1_ck(*args, **kwargs)
+
+        def _wrap_fc2(*args, **kwargs):
+            seen_grids.append(("fc2", kwargs["grid_x"]))
+            return orig_fc2_ck(*args, **kwargs)
+
+        monkeypatch.setattr(fc1_mod, "compiled_kernel", _wrap_fc1)
+        monkeypatch.setattr(fc2_mod, "compiled_kernel", _wrap_fc2)
+
+        monkeypatch.setattr(sm12x_mod, "dbo_enabled", lambda *_a: False)
+        out_full = kernel.apply(
+            hidden_states=x,
+            w1=sm_w1,
+            w2=sm_w2,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            activation=MoEActivation.SILU,
+            global_num_experts=e,
+            expert_map=None,
+            apply_router_weight_on_input=False,
+        )
+        full_grids = list(seen_grids)
+        seen_grids.clear()
+
+        monkeypatch.setattr(sm12x_mod, "dbo_enabled", lambda *_a: True)
+        out_dbo = kernel.apply(
+            hidden_states=x,
+            w1=sm_w1,
+            w2=sm_w2,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            activation=MoEActivation.SILU,
+            global_num_experts=e,
+            expert_map=None,
+            apply_router_weight_on_input=False,
+        )
+        dbo_grids = list(seen_grids)
+
+    expected_dbo_sms = experts.num_sms - sm12x_mod._DBO_COMM_RESERVED_SMS
+    assert dbo_grids == [("fc1", expected_dbo_sms), ("fc2", expected_dbo_sms)]
+    assert all(g == experts.num_sms for _, g in full_grids)
+    assert not torch.isnan(out_dbo).any()
+    cos = F.cosine_similarity(
+        out_dbo.float().flatten(), out_full.float().flatten(), dim=0
+    ).item()
+    assert cos > 0.9999, f"DBO reserved-SM MoE cos={cos}"

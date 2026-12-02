@@ -220,10 +220,35 @@ class CudaCommunicator(DeviceCommunicatorBase):
                     replay_numels = tuple(
                         hidden * (1 << i) for i in range(tokens.bit_length())
                     ) + (hidden * tokens,)
-                    # Hidden-state shards of up to every batch token, 64 rows apart.
+                    # Cover model hidden-state shards plus a fine-grained byte
+                    # ladder (128 KiB <= 4 MiB, 256 KiB <= 8 MiB, 512 KiB above)
+                    # so retargeted DMA graphs avoid over-transferring padding
+                    # on ring hops k >= 1 for packed SP/MoE and DCP KV gathers.
                     shard_rows = -(-tokens // self.world_size)
-                    shard_numels = tuple(
+                    max_shard_elems = min(
+                        hidden * shard_rows, (256 << 20) // (2 * self.world_size)
+                    )
+                    min_shard_elems = max(
+                        256, (dma_ag_rs_min_mb << 20) // (2 * self.world_size)
+                    )
+                    shard_ladder: set[int] = {
                         hidden * rows for rows in range(64, shard_rows + 64, 64)
+                    }
+                    for step_elems, limit_elems in (
+                        (64 << 10, 2 << 20),
+                        (128 << 10, 4 << 20),
+                        (256 << 10, max_shard_elems),
+                    ):
+                        hi = min(limit_elems, max_shard_elems)
+                        lo = max(
+                            step_elems,
+                            ((min_shard_elems + step_elems - 1) // step_elems)
+                            * step_elems,
+                        )
+                        if lo <= hi:
+                            shard_ladder.update(range(lo, hi + 1, step_elems))
+                    shard_numels = tuple(
+                        sorted(n for n in shard_ladder if n <= max_shard_elems)
                     )
                 dma_rs_codec = (
                     ""
@@ -1544,7 +1569,11 @@ class CudaCommunicator(DeviceCommunicatorBase):
             packed_row_bytes += (rb + align - 1) & -align
 
         if all_aligned:
-            packed = torch.cat(row_views, dim=1)
+            # 16-byte aligned rows allow 8-byte word cat/unpack instead of
+            # 1-byte uint8 elementwise copies (which stall on 8 DBO comm SMs).
+            packed = torch.cat([v.view(torch.int64) for v in row_views], dim=1).view(
+                torch.uint8
+            )
         else:
             packed = torch.empty(
                 (rows, packed_row_bytes), dtype=torch.uint8, device=device
@@ -1561,9 +1590,17 @@ class CudaCommunicator(DeviceCommunicatorBase):
             )
 
         out_rows = rows * self.world_size
+        gathered_i64 = gathered.view(torch.int64) if all_aligned else None
         outputs: list[torch.Tensor] = []
         for t, off, rb in zip(inputs, offsets, row_bytes):
-            out_u8 = gathered[:, off : off + rb].contiguous()
+            if gathered_i64 is not None:
+                out_u8 = (
+                    gathered_i64[:, off // 8 : (off + rb) // 8]
+                    .contiguous()
+                    .view(torch.uint8)
+                )
+            else:
+                out_u8 = gathered[:, off : off + rb].contiguous()
             outputs.append(out_u8.view(t.dtype).view((out_rows, *t.shape[1:])))
         return outputs
 
@@ -1646,8 +1683,11 @@ class CudaCommunicator(DeviceCommunicatorBase):
                     outs[idx] = out
                 return [o for o in outs if o is not None]
 
+            from vllm.v1.worker.ubatching import dbo_enabled
+
+            pack_with_dma = num_dma >= 2 or (num_dma >= 1 and dbo_enabled())
             if (
-                num_dma >= 2
+                pack_with_dma
                 and self._can_pack_all_gather(rem)
                 and self._packed_all_gather_total_bytes(rem)
                 <= _ALL_GATHERV_PACK_DMA_MAX_BYTES
