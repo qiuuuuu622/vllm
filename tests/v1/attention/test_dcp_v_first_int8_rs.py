@@ -492,6 +492,7 @@ def test_int8_rs_preserves_lse_ag_overlap_and_fp8_forwarding(
         finally:
             cur_stream[0] = prev
 
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: cur_stream[0])
     monkeypatch.setattr(torch.cuda, "Stream", _mk_stream)
     monkeypatch.setattr(torch.cuda, "Event", _mk_event)

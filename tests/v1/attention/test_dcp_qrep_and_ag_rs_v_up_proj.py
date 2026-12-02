@@ -1278,6 +1278,10 @@ def test_deepseek_v32_attention_qrep_forward_and_v_up_proj_combine(
 
     attn = DeepseekV32Attention.__new__(DeepseekV32Attention)
     torch.nn.Module.__init__(attn)
+    attn.W_UK_T_mxfp8 = None
+    attn.W_UK_T_dcp_qrep_mxfp8 = None
+    attn.W_UV_mxfp8 = None
+    attn.W_UV_dcp_mxfp8 = None
     attn.layer_name = "layer0.self_attn.attn"
     attn.num_heads = num_local_heads
     attn.num_local_heads = num_local_heads
@@ -1649,6 +1653,10 @@ def test_deepseek_v32_bf16_mqa_q_zero_copy_layout(
 
     attn = DeepseekV32Attention.__new__(DeepseekV32Attention)
     torch.nn.Module.__init__(attn)
+    attn.W_UK_T_mxfp8 = None
+    attn.W_UK_T_dcp_qrep_mxfp8 = None
+    attn.W_UV_mxfp8 = None
+    attn.W_UV_dcp_mxfp8 = None
     attn.layer_name = "layer0.self_attn.attn"
     attn.num_heads = num_local_heads
     attn.num_local_heads = num_local_heads
@@ -2180,6 +2188,8 @@ def test_mla_attention_prepare_mqa_query_dcp_zero_copy_cat(
     layer.is_amx_bmm_enabled = False
     layer.W_UK_T = w_uk_t
     layer.W_UK_T_dcp_qrep = None
+    layer.W_UK_T_mxfp8 = None
+    layer.W_UK_T_dcp_qrep_mxfp8 = None
     layer.impl = SimpleNamespace(
         dcp_world_size=4,
         pcp_world_size=1,
