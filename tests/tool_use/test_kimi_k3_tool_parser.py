@@ -811,6 +811,31 @@ def test_unresolved_argument_ref_keeps_permissive_grammar(ref, target):
     assert _is_grammar_accept_string(grammar, body)
 
 
+@pytest.mark.parametrize(
+    ("encoded", "decoded"), [("a~1b", "a/b"), ("a~0b", "a~b"), ("a%20b", "a b")]
+)
+@pytest.mark.parametrize(
+    ("target_type", "value", "literal_type"),
+    [("object", "{}", "array"), ("array", "[]", "object")],
+)
+def test_escaped_argument_ref_ignores_literal_name_collision(
+    encoded, decoded, target_type, value, literal_type
+):
+    request = _request()
+    assert request.tools is not None
+    request.tool_choice = "required"
+    request.tools[0].function.strict = True
+    request.tools[0].function.parameters = {
+        "type": "object",
+        "properties": {"root": {"$ref": f"#/$defs/{encoded}"}},
+        "$defs": {decoded: {"type": target_type}, encoded: {"type": literal_type}},
+    }
+    tag = KimiK3ToolParser(_dummy_tokenizer()).get_structural_tag(request)
+    grammar = Grammar.from_structural_tag(tag)
+    body = _response("") + _tools(_call("calc", 1, _arg("root", target_type, value)))
+    assert _is_grammar_accept_string(grammar, body)
+
+
 def test_adjust_request_required_uses_xtml_parser_not_json_guidance():
     parser = KimiK3ToolParser(_dummy_tokenizer())
     request = _request().model_copy(update={"tool_choice": "required"})

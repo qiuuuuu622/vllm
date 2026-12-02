@@ -105,7 +105,10 @@ def _resolve_argument_ref_types(parameters: dict[str, Any]) -> dict[str, Any]:
 
     # The builder only carries these root tables into each argument's schema.
     if not all(
-        isinstance(ref, str) and ref.startswith(("#/$defs/", "#/definitions/"))
+        isinstance(ref, str)
+        and ref.startswith(("#/$defs/", "#/definitions/"))
+        and "~" not in ref
+        and "%" not in ref
         for ref in refs(parameters)
     ):
         return parameters
