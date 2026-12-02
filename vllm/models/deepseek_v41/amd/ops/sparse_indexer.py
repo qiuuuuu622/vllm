@@ -16,9 +16,11 @@ import torch
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CUDAGraphMode
 from vllm.forward_context import get_forward_context
+from vllm.model_executor.kernels.attention.dsa.candidate_blocks import (
+    select_candidate_blocks as _select_candidate_blocks,
+)
 from vllm.model_executor.layers.sparse_attn_indexer import (
     SparseAttnIndexer,
-    _select_candidate_blocks,
 )
 from vllm.models.deepseek_v41.amd.ops import enabled, topk
 from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadata

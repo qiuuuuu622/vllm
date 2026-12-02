@@ -12,6 +12,8 @@ steps:
     - vllm/model_executor/layers/dash_attention.py
     - vllm/model_executor/layers/attention
     - vllm/model_executor/layers/sparse_attn_indexer.py
+    - vllm/model_executor/layers/sparse_indexer/
+    - vllm/model_executor/kernels/attention/dsa/
     - vllm/v1/attention
     - vllm/models/glm5next/nvidia/ops/kpool_compress.py
     - vllm/models/hy_v4/nvidia/flashmla_sparse.py
@@ -35,6 +37,8 @@ steps:
       source_file_dependencies:
       - vllm/config/attention.py
       - vllm/model_executor/layers/attention
+      - vllm/model_executor/layers/sparse_indexer/
+      - vllm/model_executor/kernels/attention/dsa/
       - vllm/model_executor/layers/dash_attention.py
       - vllm/v1/attention
       - vllm/models/glm5next/amd/ops/kpool_compress.py
@@ -81,6 +85,8 @@ steps:
     - vllm/config/attention.py
     - vllm/model_executor/layers/attention
     - vllm/model_executor/layers/sparse_attn_indexer.py
+    - vllm/model_executor/layers/sparse_indexer/
+    - vllm/model_executor/kernels/attention/dsa/
     - vllm/v1/attention
     - vllm/models/glm5next/nvidia/ops/kpool_compress.py
     - vllm/v1/hisparse/
@@ -105,6 +111,8 @@ steps:
       source_file_dependencies:
       - vllm/config/attention.py
       - vllm/model_executor/layers/attention
+      - vllm/model_executor/layers/sparse_indexer/
+      - vllm/model_executor/kernels/attention/dsa/
       - vllm/model_executor/layers/dash_attention.py
       - vllm/v1/attention
       - vllm/models/glm5next/amd/ops/kpool_compress.py

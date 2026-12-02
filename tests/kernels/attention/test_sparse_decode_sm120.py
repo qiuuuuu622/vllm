@@ -21,7 +21,7 @@ from vllm.model_executor.kernels.attention.dsa.sparse_decode_sm120 import (  # n
     sparse_decode_topk,
 )
 from vllm.model_executor.layers.indexer_topk import get_indexer_topk  # noqa: E402
-from vllm.model_executor.layers.sparse_attn_indexer import (  # noqa: E402
+from vllm.model_executor.layers.sparse_indexer.sm120_decode import (
     _fused_sm120_decode_topk,
     _fused_sm120_indexer,
 )

@@ -7,7 +7,12 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+import vllm.model_executor.kernels.attention.dsa.dcp_topk_plan as dcp_topk_plan
 import vllm.model_executor.layers.sparse_attn_indexer as sai
+import vllm.model_executor.layers.sparse_indexer.dcp_aggregate as dcp_aggregate
+import vllm.model_executor.layers.sparse_indexer.dcp_exchange as dcp_exchange
+import vllm.model_executor.layers.sparse_indexer.dcp_workspace as dcp_workspace
+import vllm.model_executor.layers.sparse_indexer.prefill_gather as prefill_gather
 from vllm.distributed.device_communicators.cuda_communicator import CudaCommunicator
 
 
@@ -193,9 +198,14 @@ def test_sharded_dcp_topk_merge_matches_unsharded_reference(
         local_topk = _ref_stable_topk_select(
             a2a_outputs[r].view(world_size, shard_rows, topk, 2), topk
         )
-        if num_positions is not None and num_positions <= sai._DCP_TOPK_U16_SENTINEL:
+        if (
+            num_positions is not None
+            and num_positions <= dcp_topk_plan._DCP_TOPK_U16_SENTINEL
+        ):
             ag_inputs[r] = (
-                torch.where(local_topk < 0, sai._DCP_TOPK_U16_SENTINEL, local_topk)
+                torch.where(
+                    local_topk < 0, dcp_topk_plan._DCP_TOPK_U16_SENTINEL, local_topk
+                )
                 .to(torch.uint16)
                 .view(torch.bfloat16)
             )
@@ -204,7 +214,10 @@ def test_sharded_dcp_topk_merge_matches_unsharded_reference(
 
     gathered_wire_all = torch.cat(ag_inputs, dim=0)
 
-    monkeypatch.setattr(sai, "dbo_comm_handoff", lambda fn, *a, **kw: fn(*a, **kw))
+    for _indexer_module in (dcp_aggregate, dcp_exchange):
+        monkeypatch.setattr(
+            _indexer_module, "dbo_comm_handoff", lambda fn, *a, **kw: fn(*a, **kw)
+        )
 
     for r in range(world_size):
         out_r = local_topk_per_rank[r].clone()
@@ -224,8 +237,17 @@ def test_sharded_dcp_topk_merge_matches_unsharded_reference(
 
             return SimpleNamespace(all_to_all_single=_a2a, all_gather=_ag)
 
-        monkeypatch.setattr(sai, "get_dcp_group", lambda _r=r: _make_group(_r))
-        sai._merge_dcp_topk_sharded(
+        for _indexer_module in (
+            sai,
+            dcp_aggregate,
+            dcp_exchange,
+            dcp_workspace,
+            prefill_gather,
+        ):
+            monkeypatch.setattr(
+                _indexer_module, "get_dcp_group", lambda _r=r: _make_group(_r)
+            )
+        dcp_exchange._merge_dcp_topk_sharded(
             logits_per_rank[r],
             out_r,
             topk,

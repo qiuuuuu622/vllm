@@ -88,7 +88,7 @@ def test_kpool_update_matches_stock(requests, tokens, padded):
 @pytest.mark.parametrize("rows", [1, 32])
 @pytest.mark.parametrize("width", [2048, 32768])
 def test_upcast_matches_stock(rows, width):
-    from vllm.model_executor.layers.sparse_attn_indexer import as_fp32_logits
+    from vllm.model_executor.kernels.attention.dsa.indexer_layout import as_fp32_logits
     from vllm.models.glm5next.nvidia.specialized_decode.kpool import upcast_logits
 
     logits = torch.randn(rows, width + 64, device="cuda").bfloat16()[:, :width]

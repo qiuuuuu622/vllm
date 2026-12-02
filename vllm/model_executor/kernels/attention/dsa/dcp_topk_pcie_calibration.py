@@ -305,10 +305,10 @@ def warmup_dcp_topk_pcie_sharded_policy(worker: Worker) -> None:
         dcp_topk_id_bits,
         dcp_topk_score_bits,
     )
-    from vllm.model_executor.layers.sparse_attn_indexer import (
-        SparseAttnIndexer,
+    from vllm.model_executor.kernels.attention.dsa.dcp_topk_plan import (
         dcp_topk_compact_wire_spec,
     )
+    from vllm.model_executor.layers.sparse_attn_indexer import SparseAttnIndexer
 
     kpool_cls = getattr(
         sys.modules.get("vllm.models.glm5next.nvidia.sparse_indexer"),

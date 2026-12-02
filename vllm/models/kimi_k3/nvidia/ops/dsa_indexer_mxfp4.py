@@ -19,7 +19,9 @@ CuTe import), so every engine of a P/D pair writes the same bytes.
 
 import torch
 
-from vllm.model_executor.layers.sparse_attn_indexer import MXFP4_BLOCK_SIZE
+from vllm.model_executor.kernels.attention.dsa.indexer_quantization import (
+    MXFP4_BLOCK_SIZE,
+)
 from vllm.models.kimi_k3.common.dsa_cache import indexer_cache_entry_bytes
 from vllm.models.kimi_k3.nvidia.ops.dsa_indexer import (
     _FP8_DTYPE,

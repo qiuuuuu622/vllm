@@ -1446,9 +1446,11 @@ def rocm_aiter_sparse_attn_indexer(
     cp_interleave: int = 1,
 ) -> torch.Tensor:
     from vllm._aiter_ops import rocm_aiter_ops
-    from vllm.model_executor.layers.sparse_attn_indexer import (
-        _merge_dcp_topk_global,
+    from vllm.model_executor.kernels.attention.dsa.indexer_layout import (
         dcp_decode_logits_width,
+    )
+    from vllm.model_executor.layers.sparse_indexer.dcp_aggregate import (
+        DcpTopkAggregator,
     )
 
     if dcp_world_size > 1 and (compress_ratio != 1 or candidate_blocks is not None):
@@ -1606,7 +1608,7 @@ def rocm_aiter_sparse_attn_indexer(
                         chunk.token_start : chunk.token_end, :topk_tokens
                     ]
                     selected.fill_(-1)
-                    _merge_dcp_topk_global(
+                    DcpTopkAggregator(dcp_rank, dcp_world_size, cp_interleave).merge(
                         torch.empty(
                             (selected.shape[0], 0),
                             dtype=torch.float32,
@@ -1614,9 +1616,6 @@ def rocm_aiter_sparse_attn_indexer(
                         ),
                         selected,
                         topk_tokens,
-                        dcp_rank,
-                        dcp_world_size,
-                        cp_interleave,
                     )
                     continue
             k_fp8 = k_fp8_full[:local_length]
@@ -1641,9 +1640,11 @@ def rocm_aiter_sparse_attn_indexer(
                 chunk.cu_seqlen_ke,
             )
             if candidate_blocks is not None:
-                from vllm.model_executor.layers.sparse_attn_indexer import (
-                    _apply_candidate_mask,
-                    _select_candidate_blocks,
+                from vllm.model_executor.kernels.attention.dsa.candidate_blocks import (
+                    apply_candidate_mask as _apply_candidate_mask,
+                )
+                from vllm.model_executor.kernels.attention.dsa.candidate_blocks import (
+                    select_candidate_blocks as _select_candidate_blocks,
                 )
 
                 chunk_candidates = candidate_blocks[chunk.token_start : chunk.token_end]
@@ -1695,14 +1696,8 @@ def rocm_aiter_sparse_attn_indexer(
                     logits.stride(1),
                     topk_tokens,
                 )
-            _merge_dcp_topk_global(
-                logits,
-                topk_indices,
-                topk_tokens,
-                dcp_rank,
-                dcp_world_size,
-                cp_interleave,
-                chunk.cu_seqlen_ks,
+            DcpTopkAggregator(dcp_rank, dcp_world_size, cp_interleave).merge(
+                logits, topk_indices, topk_tokens, row_starts=chunk.cu_seqlen_ks
             )
 
         exchange_shardq_topk(
@@ -1747,8 +1742,8 @@ def rocm_aiter_sparse_attn_indexer(
         )
 
         if candidate_blocks is not None:
-            from vllm.model_executor.layers.sparse_attn_indexer import (
-                _select_candidate_blocks,
+            from vllm.model_executor.kernels.attention.dsa.candidate_blocks import (
+                select_candidate_blocks as _select_candidate_blocks,
             )
 
             num_rows = logits.shape[0]
@@ -1818,13 +1813,8 @@ def rocm_aiter_sparse_attn_indexer(
                 topk_tokens,
             )
 
-        _merge_dcp_topk_global(
-            logits,
-            topk_indices,
-            topk_tokens,
-            dcp_rank,
-            dcp_world_size,
-            cp_interleave,
+        DcpTopkAggregator(dcp_rank, dcp_world_size, cp_interleave).merge(
+            logits, topk_indices, topk_tokens
         )
         if decode_metadata.requires_padding:
             # if padded, we need to unpack

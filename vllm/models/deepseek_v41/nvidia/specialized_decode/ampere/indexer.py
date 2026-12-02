@@ -50,15 +50,15 @@ from vllm.model_executor.kernels.attention.dsa.candidate_blocks import (
     apply_candidate_mask,
     select_candidate_blocks,
 )
+from vllm.model_executor.kernels.attention.dsa.indexer_layout import (
+    kv_cache_as_quant_view,
+)
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.indexer_topk import (
     RADIX_TOPK_WORKSPACE_SIZE,
     get_indexer_topk,
 )
-from vllm.model_executor.layers.sparse_attn_indexer import (
-    SparseAttnIndexer,
-    kv_cache_as_quant_view,
-)
+from vllm.model_executor.layers.sparse_attn_indexer import SparseAttnIndexer
 from vllm.models.common.ops.sequence_parallel import sp_all_gather
 from vllm.models.deepseek_v41.attention import (
     DeepseekV4Indexer,

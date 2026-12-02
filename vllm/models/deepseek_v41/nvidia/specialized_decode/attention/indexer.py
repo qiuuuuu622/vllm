@@ -48,15 +48,15 @@ from vllm.model_executor.kernels.attention.dsa.candidate_blocks import (
     apply_candidate_mask,
     select_candidate_blocks,
 )
+from vllm.model_executor.kernels.attention.dsa.indexer_layout import (
+    as_fp32_logits,
+    kv_cache_as_quant_view,
+)
 from vllm.model_executor.kernels.attention.dsa.sparse_mqa_logits import (
     candidate_blocks_to_sparse_indices,
 )
 from vllm.model_executor.layers.indexer_topk import get_indexer_topk
-from vllm.model_executor.layers.sparse_attn_indexer import (
-    SparseAttnIndexer,
-    as_fp32_logits,
-    kv_cache_as_quant_view,
-)
+from vllm.model_executor.layers.sparse_attn_indexer import SparseAttnIndexer
 from vllm.model_executor.layers.sparse_mqa_indexer import SparseMQAIndexer
 from vllm.models.deepseek_v41.attention import DeepseekV4Indexer
 from vllm.models.deepseek_v41.common.ops import fused_indexer_q_rope_quant

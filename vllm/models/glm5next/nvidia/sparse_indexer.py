@@ -24,6 +24,7 @@ from vllm.model_executor.kernels.attention.dsa.fused_mqa_topk import (
     get_fused_mqa_topk_workspaces,
     use_fused_mqa_topk,
 )
+from vllm.model_executor.kernels.attention.dsa.indexer_layout import as_fp32_logits
 from vllm.model_executor.kernels.attention.dsa.sm120_dsa_indexer import (
     SM120_DSA_INDEXER_MAX_NEXT_N,
     sm120_dsa_indexer_decode,
@@ -32,10 +33,7 @@ from vllm.model_executor.kernels.attention.dsa.sm120_dsa_indexer import (
     warmup_sm120_dsa_indexer_decode,
 )
 from vllm.model_executor.layers.indexer_topk import get_indexer_topk
-from vllm.model_executor.layers.sparse_attn_indexer import (
-    _merge_dcp_topk_global,
-    as_fp32_logits,
-)
+from vllm.model_executor.layers.sparse_indexer.dcp_aggregate import DcpTopkAggregator
 from vllm.models.common.ops.sequence_parallel import tp_all_gather
 from vllm.models.glm5next.common.sparse_indexer import (
     RADIX_TOPK_WORKSPACE_SIZE,
@@ -796,13 +794,10 @@ def sparse_attn_indexer_kpool(
                         )
             # Local pool ids -> request-relative global pool ids.
             wire_max_seqlen = chunk.max_global_seqlen_k or chunk.max_seqlen_k
-            _merge_dcp_topk_global(
+            DcpTopkAggregator(dcp_rank, dcp_world_size, pool_cp_interleave).merge(
                 logits,
                 topk_dst,
                 select_k,
-                dcp_rank,
-                dcp_world_size,
-                pool_cp_interleave,
                 row_starts=None,
                 logits_dtype=logits_dtype,
                 num_positions=max_pool_len,
@@ -1008,13 +1003,10 @@ def sparse_attn_indexer_kpool(
                 select_k,
                 attn_metadata_narrowed.max_seq_len,
             )
-            _merge_dcp_topk_global(
+            DcpTopkAggregator(dcp_rank, dcp_world_size, pool_cp_interleave).merge(
                 logits,
                 topk_dst,
                 select_k,
-                dcp_rank,
-                dcp_world_size,
-                pool_cp_interleave,
                 logits_dtype=logits_dtype,
                 num_positions=max_pool_len,
             )
@@ -1154,10 +1146,12 @@ class SparseAttnIndexerKpool(CustomOp):
                 from vllm.model_executor.kernels.attention.dsa.dcp_topk_pingpong_cutedsl import (  # noqa: E501
                     _STABLE_TOPK_FROM_PINGPONG_RANK_MAJOR_KERNEL,
                 )
-                from vllm.model_executor.layers.sparse_attn_indexer import (
+                from vllm.model_executor.kernels.attention.dsa.dcp_topk_plan import (
+                    dcp_topk_compact_wire_spec,
+                )
+                from vllm.model_executor.layers.sparse_indexer.dcp_workspace import (
                     _maybe_init_dcp_pairwise_exchanges,
                     _maybe_init_dcp_pcie_sharded_workspace,
-                    dcp_topk_compact_wire_spec,
                 )
 
                 assert _cfg is not None

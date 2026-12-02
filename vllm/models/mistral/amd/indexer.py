@@ -8,6 +8,9 @@ from transformers import PreTrainedConfig
 
 from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
 from vllm.forward_context import get_forward_context
+from vllm.model_executor.kernels.attention.dsa.indexer_quantization import (
+    fused_indexer_q_rope_quant,
+)
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.layernorm import LayerNorm
 from vllm.model_executor.layers.linear import (
@@ -17,10 +20,7 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     per_token_group_quant_fp8,
 )
-from vllm.model_executor.layers.sparse_attn_indexer import (
-    SparseAttnIndexer,
-    fused_indexer_q_rope_quant,
-)
+from vllm.model_executor.layers.sparse_attn_indexer import SparseAttnIndexer
 from vllm.models.deepseek_v32.common.kernels import _INDEXER_CACHE_BLOCK_TILE
 from vllm.models.mistral.amd.ops import fusion_enabled
 from vllm.models.mistral.amd.ops.indexer import (
