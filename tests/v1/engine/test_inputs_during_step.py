@@ -13,6 +13,7 @@ import pytest
 
 from vllm.v1.engine import EngineCoreRequestType
 from vllm.v1.engine import core as engine_core
+from vllm.v1.engine.async_batch_queue import BatchWakeup
 from vllm.v1.engine.core import EngineCoreProc
 
 ADD = EngineCoreRequestType.ADD
@@ -152,7 +153,7 @@ def test_stop_on_add_returns_at_first_add():
             engine.input_queue.put((ADD, "b"))
 
     future = PollableFuture(ready_after=1000, on_poll=on_poll)
-    assert engine._handle_inputs_while_waiting(future, stop_on_add=True)
+    assert engine._handle_inputs_while_waiting(future, wake_on=BatchWakeup.REQUEST)
     assert not future.done()
     assert handled == [(ABORT, ["x"]), (ADD, "a")]
     assert engine.input_queue.qsize() == 1
@@ -166,14 +167,14 @@ def test_stop_on_add_returns_at_first_add():
 
     future = PollableFuture(ready_after=1000, on_poll=on_late_poll)
     with mock.patch.object(engine_core, "_INPUT_SPIN_DURATION_S", 0.0):
-        assert engine._handle_inputs_while_waiting(future, stop_on_add=True)
+        assert engine._handle_inputs_while_waiting(future, wake_on=BatchWakeup.REQUEST)
     assert future.waits == 0
     assert handled == [(ADD, "c")]
 
     # Output ready before any request arrives.
     engine, handled = make_engine()
     assert not engine._handle_inputs_while_waiting(
-        PollableFuture(ready_after=3), stop_on_add=True
+        PollableFuture(ready_after=3), wake_on=BatchWakeup.REQUEST
     )
 
 
@@ -181,7 +182,6 @@ def test_stop_on_add_wakes_on_early_kv_recv():
     """With early_recv enabled and a free batch slot, completing an early KV
     load wakes EngineCore without waiting for the in-flight GPU step."""
     engine, _ = make_engine()
-    engine._enable_early_recv = True
     polls = 0
 
     def poll_early() -> bool:
@@ -191,8 +191,6 @@ def test_stop_on_add_wakes_on_early_kv_recv():
 
     engine._poll_early_finished_recving = poll_early  # type: ignore[method-assign]
     future = PollableFuture(ready_after=1000)
-    assert engine._handle_inputs_while_waiting(
-        future, stop_on_add=False, stop_on_early_recv=True
-    )
+    assert engine._handle_inputs_while_waiting(future, wake_on=BatchWakeup.KV_READY)
     assert not future.done()
     assert polls == 3

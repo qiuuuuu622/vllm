@@ -26,6 +26,8 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
 )
 
+pytestmark = pytest.mark.cpu_test
+
 
 def _group(layer_names, layer: KVCacheLayerConfig, **kwargs) -> KVCacheGroup:
     return KVCacheGroup.from_layers(dict.fromkeys(layer_names, layer), **kwargs)
@@ -648,3 +650,71 @@ def test_dsv4_five_group_store_lookup_round_trip():
         cached_block_pool=ExternalCachedBlockPool(coord.hash_block_size, exists),
     )
     assert hit == token_len
+
+
+@pytest.mark.parametrize("skip_save", [False, True])
+@pytest.mark.parametrize("reuse_verified_prefix", [False, True])
+@pytest.mark.parametrize("start_tokens", [0, 16])
+@pytest.mark.parametrize("full_attention", [False, True])
+def test_prefix_save_reuses_only_a_verified_full_attention_prefix(
+    skip_save, reuse_verified_prefix, start_tokens, full_attention
+):
+    group = _group(["L0"], _full(16) if full_attention else _swa(16, 32))
+    coord = MooncakeStoreCoordinator(
+        [group], 16, 4, reuse_verified_prefix=reuse_verified_prefix
+    )
+    coord.record_prefix_lookup("request", 36, start_tokens)
+    assert coord.lookup_hit_tokens("request") == (36 if start_tokens == 0 else 0)
+    state = coord.begin_prefix_save("request", skip_save=skip_save)
+    expected = (
+        32
+        if full_attention
+        and reuse_verified_prefix
+        and not skip_save
+        and not start_tokens
+        else 0
+    )
+    assert state.verified_store_tokens == state.num_saved_tokens == expected
+
+
+def test_prefix_failure_invalidates_the_active_trackers_watermarks():
+    coord = _make_coord([_group(["L0"], _full(16))], hash_block_size=16)
+    coord.record_prefix_lookup("request", 32, 0)
+    state = coord.begin_prefix_save("request", skip_save=False)
+    state.advance_save(64, 16)
+    coord.invalidate_prefix("request")
+    assert coord.lookup_hit_tokens("request") == 0
+    assert (
+        state.lookup_hit_tokens
+        == state.verified_store_tokens
+        == state.num_saved_tokens
+        == 0
+    )
+    assert coord.begin_prefix_save("request", skip_save=False) is state
+
+
+def test_prefix_cleanup_separates_preemption_and_store_reset():
+    coord = _make_coord([_group(["L0"], _full(16))], hash_block_size=16)
+    for request in ("preempted", "running"):
+        coord.record_prefix_lookup(request, 32, 0)
+    preempted = coord.begin_prefix_save("preempted", skip_save=False)
+    running = coord.begin_prefix_save("running", skip_save=False)
+    coord.discard_prefix("preempted")
+    assert coord.lookup_hit_tokens("preempted") == 0
+    assert coord.begin_prefix_save("preempted", skip_save=False) is not preempted
+    assert running.verified_store_tokens == 32
+    coord.reset_prefixes()
+    assert running.verified_store_tokens == running.num_saved_tokens == 0
+    assert coord.lookup_hit_tokens("running") == 0
+
+
+def test_prefix_save_progress_is_aligned_and_monotonic():
+    coord = _make_coord([_group(["L0"], _full(16))], hash_block_size=16)
+    coord.record_prefix_lookup("request", 32, 0)
+    state = coord.begin_prefix_save("request", skip_save=False)
+    state.advance_save(64, 16)
+    state.advance_save(48, 16)
+    assert state.num_saved_tokens == 64
+    assert state.verified_store_tokens == 32
+    with pytest.raises(AssertionError):
+        state.advance_save(65, 16)

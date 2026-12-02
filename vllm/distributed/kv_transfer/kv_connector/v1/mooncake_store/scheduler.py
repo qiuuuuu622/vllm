@@ -8,7 +8,6 @@
 from collections.abc import Sequence
 from typing import Any
 
-import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import get_max_offload_tokens
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -34,6 +33,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.direct_read imp
     compile_direct_read_descriptor,
     descriptor_cache_key,
     resolve_remote_direct_read,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.prefix_state import (
+    PrefixStoreState,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker import (  # noqa: E501
     LookupKeyClient,
@@ -211,9 +213,6 @@ class MooncakeStoreScheduler:
 
         # Per-request state
         self.load_specs: dict[str, LoadSpec] = {}  # to be loaded
-        # Last Store hit verified from token 0 per request (used by
-        # MultiConnector direct-decode bypass even when HBM covers the prefix).
-        self._last_lookup_hit_tokens: dict[str, int] = {}
         # P/D legs verify their Store prefix only for that bypass, which reads
         # it on Decode; MultiConnector turns this on with the bypass.
         self.verify_handoff_store_prefix = False
@@ -246,10 +245,7 @@ class MooncakeStoreScheduler:
         lookup, it checks the Store only past the prefix HBM holds now."""
         if (
             not self.enable_lookup
-            or (
-                not self.lookup_async
-                and not getattr(self.client, "prefetch_enabled", False)
-            )
+            or not self.client.prefetch_enabled
             or request.skip_reading_external_kv
             or request.num_tokens < self._lookup_align()
             or not request.block_hashes
@@ -335,7 +331,8 @@ class MooncakeStoreScheduler:
         if start_tokens is None:
             self.client.discard(request.request_id)
             self.load_specs.pop(request.request_id, None)
-            self._lookup_hit_cache().pop(request.request_id, None)
+            assert self._store_coord is not None
+            self._store_coord.invalidate_prefix(request.request_id)
             return 0, False
 
         lookup_result = self.client.lookup(
@@ -349,11 +346,10 @@ class MooncakeStoreScheduler:
             # Lookup not ready yet; scheduler will retry on a later step.
             return None, False
         num_external_hit_tokens = lookup_result.hit_length
-        if start_tokens:
-            # A hit past HBM's prefix is no Store prefix from token 0.
-            self._lookup_hit_cache().pop(request.request_id, None)
-        else:
-            self._lookup_hit_cache()[request.request_id] = num_external_hit_tokens
+        assert self._store_coord is not None
+        self._store_coord.record_prefix_lookup(
+            request.request_id, num_external_hit_tokens, start_tokens
+        )
         self._pin_shared_prefix_junction(
             request,
             lookup_result.shared_prefix_boundary,
@@ -384,9 +380,6 @@ class MooncakeStoreScheduler:
         )
 
         return need_to_allocate, self.load_async
-
-    def _lookup_hit_cache(self) -> dict[str, int]:
-        return self.__dict__.setdefault("_last_lookup_hit_tokens", {})
 
     def _handshake_stage_map(self) -> dict[int, MooncakeStoreHandshakeMetadata]:
         return self.__dict__.setdefault("_handshake_stages", {})
@@ -427,7 +420,8 @@ class MooncakeStoreScheduler:
 
     def get_last_lookup_hit_tokens(self, req_id: str) -> int:
         """Return the last Store hit verified from token 0 for `req_id`."""
-        return self._lookup_hit_cache().get(req_id, 0)
+        coord = self._store_coord
+        return coord.lookup_hit_tokens(req_id) if coord is not None else 0
 
     def prepare_direct_load(
         self,
@@ -608,10 +602,11 @@ class MooncakeStoreScheduler:
         is_consumer = self.kv_role == "kv_consumer"
         can_process_cached = not is_consumer or self.save_decode_cache
 
-        lookup_hits = self._lookup_hit_cache()
+        coord = self._store_coord
         for finished_req_id in scheduler_output.finished_req_ids:
             self.load_specs.pop(finished_req_id, None)
-            lookup_hits.pop(finished_req_id, None)
+            if coord is not None:
+                coord.discard_prefix(finished_req_id)
             self._request_trackers.pop(finished_req_id, None)
             self._unfinished_requests.pop(finished_req_id, None)
             self._unfinished_request_ids.discard(finished_req_id)
@@ -624,7 +619,8 @@ class MooncakeStoreScheduler:
                 continue  # Already re-admitted; the state is the new attempt's.
             self.client.discard(req_id)
             self.load_specs.pop(req_id, None)
-            lookup_hits.pop(req_id, None)
+            if coord is not None:
+                coord.discard_prefix(req_id)
             self._request_trackers.pop(req_id, None)
             self._unfinished_requests.pop(req_id, None)
 
@@ -649,26 +645,18 @@ class MooncakeStoreScheduler:
                 request.block_ids[group_id].copy() for group_id in self._store_group_ids
             )
 
-            verified_store_tokens = 0
-            if (
-                not is_consumer
-                and self._store_coord is not None
-                and self._store_coord.all_full_attention
-                and not envs.VLLM_MOONCAKE_STORE_SELECTIVE_LEASE
-                and request.req_id not in self._load_failed_req_ids
-            ):
-                verified_store_tokens = (
-                    lookup_hits.get(request.req_id, 0)
-                    // self._block_size
-                    * self._block_size
-                )
+            prefix_state = (
+                coord.begin_prefix_save(request.req_id, skip_save=is_consumer)
+                if coord is not None
+                else PrefixStoreState()
+            )
 
             prefill_tokens = request.prefill_token_ids
             request_tracker = RequestTracker(
                 req_id=request.req_id,
                 token_len=num_tokens_to_compute,
                 allocated_block_ids=unfolded_block_ids,
-                num_saved_tokens=verified_store_tokens,
+                prefix_state=prefix_state,
                 token_ids=(
                     prefill_tokens[:num_tokens_to_compute]
                     if self.enable_kv_events
@@ -678,7 +666,6 @@ class MooncakeStoreScheduler:
                 max_offload_tokens=get_max_offload_tokens(
                     request_real.kv_transfer_params
                 ),
-                verified_store_tokens=verified_store_tokens,
             )
             self._request_trackers[request.req_id] = request_tracker
 
@@ -772,7 +759,6 @@ class MooncakeStoreScheduler:
                     req_id=request_id,
                     token_len=num_tokens_to_compute,
                     allocated_block_ids=block_ids,
-                    num_saved_tokens=0,
                 )
                 req_meta = ReqMeta.from_request_tracker(
                     request_tracker,
@@ -1093,10 +1079,9 @@ class MooncakeStoreScheduler:
         # entry is not leaked.
         failed = connector_output.failed_recving & self._unfinished_request_ids
         self._load_failed_req_ids |= failed
-        if failed:
-            lookup_hits = self._lookup_hit_cache()
+        if self._store_coord is not None:
             for req_id in failed:
-                lookup_hits.pop(req_id, None)
+                self._store_coord.invalidate_prefix(req_id)
 
         meta = connector_output.kv_connector_worker_meta
         if not isinstance(meta, MooncakeStoreWorkerMetadata):
@@ -1149,7 +1134,8 @@ class MooncakeStoreScheduler:
         try:
             ok = self.client.reset()
             if ok:
-                self._lookup_hit_cache().clear()
+                if self._store_coord is not None:
+                    self._store_coord.reset_prefixes()
                 logger.info("Mooncake store reset via remove_all succeeded.")
             else:
                 logger.warning("Mooncake store reset returned NACK from worker.")

@@ -371,6 +371,18 @@ By default, a completed load is reported to the scheduler with the output of a l
 
 PP > 1 is supported, unlike with NixlConnector (pull). See [Early Receive Reporting](nixl_connector_usage.md#early-receive-reporting) for the other supported setups and the polling overhead.
 
+### Scheduler state
+
+`vllm/v1/engine/async_batch_queue.py` owns FIFO completion order and compute
+capacity. With DP=1, early receives can wake a free batch slot; a two-batch
+queue has one additional slot for zero-token KV admission steps.
+
+`mooncake_store/coordinator.py` owns each request's `PrefixStoreState`, shared
+with its save tracker. It separates token-zero lookup coverage, block-aligned
+verified coverage, and scheduled save progress. Full-attention producers reuse
+verified coverage with non-selective leases. Failed loads invalidate the shared
+watermarks; preemption and completion release the request state.
+
 ## Environment Variables
 
 | Variable | Description | Default |
@@ -429,7 +441,7 @@ reset waits at most 60 seconds.
 
 - `load_async` (bool): Enable asynchronous loading for better compute-I/O overlap. Default: `true`.
 - `lookup_async` (bool): Run the external prefix-cache lookup on a background thread without waiting for its result. With a positive `lookup_prefetch_limit`, lookup starts as soon as the request is added to the scheduler, so it overlaps the time the request waits in the queue. GPU KV allocation and loading still happen through the scheduler. Default: `false`.
-- `lookup_prefetch_limit` (int): Maximum number of arrival-time lookups in flight. Beyond it, a request is looked up when the scheduler first reaches it; scheduler lookups are not capped. Set to a positive value to enable arrival-time lookup. Default: `0` (disabled).
+- `lookup_prefetch_limit` (int): Maximum number of arrival-time lookups in flight. Beyond it, a request is looked up when the scheduler first reaches it; scheduler lookups are not capped. A positive value enables arrival-time lookup with either value of `lookup_async`. Default: `0` (disabled).
 - `lookup_prefetch_ttl_s` (float): Maximum age of a completed async lookup result, measured from when its RPC returned. Older results are looked up again, as are lookups whose token/hash range changed. Pending lookups use the separate lookup timeout above. Default: `2.0` seconds.
 - `lookup_timeout_s` (float): Maximum wait for a prefix lookup, including time queued on worker rank 0. Default: `1.0` seconds.
 - `lookup_server_threads` (int): Number of prefix lookups worker rank 0 runs at once. Default: `4`.

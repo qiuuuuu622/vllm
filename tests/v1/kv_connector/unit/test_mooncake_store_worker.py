@@ -67,6 +67,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.metrics import (
     MooncakeStoreConnectorStats,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.prefix_state import (
+    PrefixStoreState,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.scheduler import (  # noqa: E501
     _partial_tail_non_mamba_puts,
 )
@@ -215,10 +218,7 @@ def _store_topology_process(
                     Path(result_path).write_text(json.dumps(result))
                 finally:
                     instance.close()
-                    if instance.lookup_server is not None:
-                        instance.lookup_server.close()
-                        instance.lookup_server.thread.join(timeout=5)
-                        assert not instance.lookup_server.thread.is_alive()
+                    assert instance.lookup_server is None
             torch.distributed.barrier()
         finally:
             destroy_model_parallel()
@@ -553,7 +553,7 @@ def test_request_tracker_keeps_event_tokens_from_hybrid_checkpoint():
         req_id="r0",
         token_len=12,
         allocated_block_ids=([1, 2],),
-        num_saved_tokens=8,
+        prefix_state=PrefixStoreState(num_saved_tokens=8),
         token_ids=list(range(16)),
     )
 
@@ -564,7 +564,7 @@ def test_request_tracker_keeps_event_tokens_from_hybrid_checkpoint():
         block_hashes=_hashes(b"h0", b"h1"),
     )
     assert first is None
-    assert tracker.num_saved_tokens == 8
+    assert tracker.prefix_state.num_saved_tokens == 8
 
     tracker.token_len = 16
     second = ReqMeta.from_request_tracker(
