@@ -21,8 +21,15 @@ from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
     convert_to_channelwise,
     cutlass_fp8_supported,
 )
+from vllm.model_executor.utils import is_weights_pre_processed
 from vllm.platforms import current_platform
 
+from ..cute_dsl.fp8_ptpc_gemm import (
+    can_use_fp8_ptpc_gemm,
+    fp8_ptpc_gemm,
+    fp8_ptpc_kernel,
+    is_fp8_ptpc_gemm_supported,
+)
 from .BlockScaledMMLinearKernel import Fp8BlockScaledMMLinearKernel
 from .ScaledMMLinearKernel import (
     FP8ScaledMMLinearKernel,
@@ -203,6 +210,10 @@ class CutlassFP8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
             param.data.copy_(loaded_weight.view(param.shape))
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if is_weights_pre_processed():
+            self._prepare_ptpc(layer)
+            return
+
         weight_name, weight_scale_name, _, _ = self.layer_param_names
         weight = getattr(layer, weight_name)
 
@@ -231,7 +242,7 @@ class CutlassFP8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
                 flat_scale, dim=0, alignment=16, value=1.0
             ).view(-1, *weight_scale.shape[1:])
             replace_parameter(layer, weight_scale_name, padded_scale.data)
-            getattr(layer, weight_name).weight_loader = self.padded_weight_loader
+            getattr(layer, weight_scale_name).weight_loader = self.padded_weight_loader
         self._prepare_ptpc(layer)
 
     def _prepare_ptpc(self, layer: torch.nn.Module) -> None:
@@ -240,11 +251,10 @@ class CutlassFP8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
         out_dtype = self.config.out_dtype or self.config.input_dtype
         if (
             not weight.is_cuda
-            or not current_platform.is_device_capability_family(120)
+            or not is_fp8_ptpc_gemm_supported()
             or out_dtype not in (torch.bfloat16, torch.float16)
         ):
             return
-        from ..cute_dsl.fp8_ptpc_gemm import fp8_ptpc_kernel
 
         # Tensor-parallel ranks and skip_bias_add can defer the layer's bias.
         bias_modes = (
@@ -260,7 +270,7 @@ class CutlassFP8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
             )
 
     def _init_ptpc_counters(self, weight: torch.Tensor) -> None:
-        if not weight.is_cuda or not current_platform.is_device_capability_family(120):
+        if not weight.is_cuda or not is_fp8_ptpc_gemm_supported():
             return
         n_blocks = max(1, (weight.shape[1] + 15) // 16)
         if self._ptpc_counters is None or self._ptpc_counters.numel() < n_blocks:
@@ -309,27 +319,23 @@ class CutlassFP8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
         Bs: torch.Tensor,
         bias: torch.Tensor | None,
     ) -> torch.Tensor:
-        if current_platform.is_device_capability_family(120):
-            from ..cute_dsl.fp8_ptpc_gemm import (
-                can_use_fp8_ptpc_gemm,
-                fp8_ptpc_gemm,
+        if is_fp8_ptpc_gemm_supported() and can_use_fp8_ptpc_gemm(
+            A, B, As, Bs, out_dtype, bias
+        ):
+            if (
+                self._ptpc_counters is None
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                self._init_ptpc_counters(B)
+            return fp8_ptpc_gemm(
+                A,
+                B,
+                As,
+                Bs,
+                out_dtype=out_dtype,
+                bias=bias,
+                counters=self._ptpc_counters,
             )
-
-            if can_use_fp8_ptpc_gemm(A, B, As, Bs, out_dtype, bias):
-                if (
-                    self._ptpc_counters is None
-                    and not torch.cuda.is_current_stream_capturing()
-                ):
-                    self._init_ptpc_counters(B)
-                return fp8_ptpc_gemm(
-                    A,
-                    B,
-                    As,
-                    Bs,
-                    out_dtype=out_dtype,
-                    bias=bias,
-                    counters=self._ptpc_counters,
-                )
         return ops.cutlass_scaled_mm(
             A, B, out_dtype=out_dtype, scale_a=As, scale_b=Bs, bias=bias
         )

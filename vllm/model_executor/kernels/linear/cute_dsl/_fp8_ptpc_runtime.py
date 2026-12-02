@@ -14,7 +14,7 @@ from cutlass.cute.runtime import make_fake_stream
 from vllm.utils.torch_utils import current_stream
 
 from ._fp8_ptpc_kernel import Fp8PtpcGemm
-from ._fp8_ptpc_layout import TILE_M, TILE_N
+from ._fp8_ptpc_layout import TILE_M, TILE_N, PtpcConfig
 
 if TYPE_CHECKING:
     from .fp8_ptpc_gemm import PtpcCompileKey
@@ -49,7 +49,10 @@ def _default_counters(device_index: int) -> torch.Tensor:
 
 def launch(
     kernel,
-    key: "PtpcCompileKey",
+    dev_idx: int,
+    n: int,
+    x_tiles: int,
+    cfg: PtpcConfig,
     a: torch.Tensor,
     b: torch.Tensor,
     scale_a: torch.Tensor,
@@ -58,8 +61,7 @@ def launch(
     bias: torch.Tensor | None,
     counters: torch.Tensor | None,
 ) -> torch.Tensor:
-    m, n = a.shape[0], key.n
-    dev_idx, cfg, x_tiles = key.device_index, key.config, key.x_tiles
+    m = a.shape[0]
     out = torch.empty((m, n), dtype=out_dtype, device=a.device)
     if counters is None:
         n_blocks = n // (cfg.warps_n * cfg.b_tiles_n * TILE_N)

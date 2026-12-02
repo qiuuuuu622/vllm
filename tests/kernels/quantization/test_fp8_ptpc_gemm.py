@@ -120,10 +120,13 @@ def test_fp8_ptpc_gemm_cudagraph_and_pdl_chain():
 
     for seed in (10, 20, 30):
         a_new, _, sa_new, _, _ = _make_inputs(m, 4096, 6144, seed=seed)
+        caller_stream = torch.cuda.current_stream(DEVICE)
         with torch.cuda.stream(stream):
-            stream.wait_stream(torch.cuda.default_stream(DEVICE))
+            stream.wait_stream(caller_stream)
             a_buf.copy_(a_new)
             sa_buf.copy_(sa_new)
+            a_new.record_stream(stream)
+            sa_new.record_stream(stream)
             graph.replay()
         torch.accelerator.synchronize()
 
@@ -157,7 +160,7 @@ def test_fp8_ptpc_gemm_cudagraph_and_pdl_chain():
 
 def test_registered_warmup_covers_applied_and_deferred_bias():
     """A loaded bias can be applied by GEMM or deferred by the linear layer."""
-    from vllm.config import VllmConfig
+    from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.model_executor.kernels.linear.scaled_mm.cutlass import (
         CutlassFP8ScaledMMLinearKernel,
         FP8ScaledMMLinearLayerConfig,
@@ -182,31 +185,35 @@ def test_registered_warmup_covers_applied_and_deferred_bias():
         input_dtype=torch.bfloat16,
         out_dtype=torch.bfloat16,
     )
-    kernel = CutlassFP8ScaledMMLinearKernel(
-        config, ("weight", "weight_scale", "input_scale", "input_scale_ub")
-    )
-    registry = JitWarmupRegistry(VllmConfig())
-    with registry.activate():
-        kernel.process_weights_after_loading(layer)
-    assert len(registry) == 2
-    registry.warmup()
+    vllm_config = VllmConfig()
+    with set_current_vllm_config(vllm_config):
+        kernel = CutlassFP8ScaledMMLinearKernel(
+            config, ("weight", "weight_scale", "input_scale", "input_scale_ub")
+        )
+        registry = JitWarmupRegistry(vllm_config)
+        with registry.activate():
+            kernel.process_weights_after_loading(layer)
+        assert len(registry) == 2
+        registry.warmup()
 
-    for applied_bias in (None, bias):
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            result = kernel.apply_scaled_mm(
-                A=a,
-                B=layer.weight,
-                As=sa,
-                Bs=layer.weight_scale,
-                out_dtype=torch.bfloat16,
-                bias=applied_bias,
-                output_shape=[a.shape[0], b.shape[1]],
-            )
-        graph.replay()
-        torch.accelerator.synchronize()
-        expected = (a.float() @ b.float()) * sa * sb
-        if applied_bias is not None:
-            expected += applied_bias.float()
-        relative_error = (result.float() - expected).abs().max() / expected.abs().max()
-        assert relative_error.item() < 0.015
+        for applied_bias in (None, bias):
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                result = kernel.apply_scaled_mm(
+                    A=a,
+                    B=layer.weight,
+                    As=sa,
+                    Bs=layer.weight_scale,
+                    out_dtype=torch.bfloat16,
+                    bias=applied_bias,
+                    output_shape=[a.shape[0], b.shape[1]],
+                )
+            graph.replay()
+            torch.accelerator.synchronize()
+            expected = (a.float() @ b.float()) * sa * sb
+            if applied_bias is not None:
+                expected += applied_bias.float()
+            relative_error = (
+                result.float() - expected
+            ).abs().max() / expected.abs().max()
+            assert relative_error.item() < 0.015

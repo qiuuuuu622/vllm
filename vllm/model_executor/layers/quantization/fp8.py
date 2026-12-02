@@ -15,6 +15,7 @@ from vllm.model_executor.kernels.linear import (
     init_fp8_linear_kernel,
 )
 from vllm.model_executor.kernels.linear.scaled_mm import (
+    CutlassFP8ScaledMMLinearKernel,
     MarlinFP8ScaledMMLinearKernel,
 )
 from vllm.model_executor.layers.attention import Attention
@@ -377,6 +378,8 @@ class Fp8LinearMethod(LinearMethodBase):
             # registered that parameter.
             if not self.act_q_static and not hasattr(layer, "input_scale"):
                 layer.input_scale = None
+            if isinstance(self.fp8_linear, CutlassFP8ScaledMMLinearKernel):
+                self.fp8_linear.process_weights_after_loading(layer)
             return
 
         if self.use_marlin:

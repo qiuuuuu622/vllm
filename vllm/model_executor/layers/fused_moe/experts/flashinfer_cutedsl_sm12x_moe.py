@@ -440,7 +440,7 @@ class FlashInferCuteDSLSm12xExperts(mk.FusedMoEExpertsModular):
         dbo_reserved_sms = (
             _DBO_COMM_RESERVED_SMS
             if dbo_enabled() and self.num_sms > _DBO_COMM_RESERVED_SMS + 16
-            else 0
+            else None
         )
 
         a1_gs, a2_gs = self.a1_gscale.reshape(-1)[:1], self.a2_gscale.reshape(-1)[:1]

@@ -2576,12 +2576,27 @@ def test_start_lookup_prefetch_runs_in_sync_mode_when_prefetch_enabled():
 
 
 @pytest.mark.cpu_test
-def test_verified_store_prefix_advances_save_start_for_full_attention(monkeypatch):
-    monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "0")
+@pytest.mark.parametrize(
+    ("selective_lease", "expected_verified", "expected_refs", "expected_checked"),
+    [
+        ("0", 32, [1, 1, 2], [b"h2"]),
+        ("1", 0, [2, 2, 2], [b"h0", b"h1", b"h2"]),
+    ],
+)
+def test_verified_store_prefix_advances_save_start_for_full_attention(
+    monkeypatch,
+    selective_lease,
+    expected_verified,
+    expected_refs,
+    expected_checked,
+):
+    monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", selective_lease)
     scheduler = _make_bare_scheduler()
     scheduler._boundary_state_group_ids = frozenset()
-    scheduler._store_coord = MooncakeStoreCoordinator(
-        [
+    kv_cache_config = KVCacheConfig(
+        num_blocks=16,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
             make_kv_cache_group(
                 ["attention"],
                 AttentionSpec(
@@ -2592,8 +2607,12 @@ def test_verified_store_prefix_advances_save_start_for_full_attention(monkeypatc
                 ),
             ),
         ],
-        16,
-        16,
+    )
+    scheduler._store_coord = MooncakeStoreCoordinator.from_kv_cache_config(
+        kv_cache_config,
+        VllmConfig(parallel_config=ParallelConfig()),
+        scheduler_block_size=16,
+        hash_block_size=16,
     )
     pool = scheduler._gpu_block_pool
     blocks = pool.get_new_blocks(3)
@@ -2626,20 +2645,108 @@ def test_verified_store_prefix_advances_save_start_for_full_attention(monkeypatc
 
     meta = scheduler.build_connector_meta(out)
     tracker = scheduler._request_trackers["req-0"]
-    assert tracker.prefix_state.verified_store_tokens == 32
+    assert tracker.prefix_state.verified_store_tokens == expected_verified
     assert tracker.prefix_state.num_saved_tokens == 48
     assert len(meta.requests) == 1
     req_meta = meta.requests[0]
-    assert req_meta.verified_store_tokens == 32
-    # Blocks before verified_store_tokens (indices 0, 1) are not pinned.
-    assert [b.ref_cnt for b in blocks] == [1, 1, 2]
+    assert req_meta.verified_store_tokens == expected_verified
+    assert [b.ref_cnt for b in blocks] == expected_refs
 
     store = MagicMock()
-    store.batch_is_exist.return_value = [0]
-    store.batch_put_from_multi_buffers.return_value = [0]
+    store.batch_is_exist.return_value = [0] * len(expected_checked)
+    store.batch_put_from_multi_buffers.return_value = [0] * len(expected_checked)
     sender = _make_store_sending_thread(store, coord=scheduler._store_coord, tp_rank=0)
     _run_store_req(sender, req_meta)
-    # Only the 1 unverified suffix block [32, 48) is checked and put.
     checked_keys = store.batch_is_exist.call_args.args[0]
-    assert len(checked_keys) == 1
-    assert b"h2".hex() in checked_keys[0]
+    assert len(checked_keys) == len(expected_checked)
+    for key, expected_hash in zip(checked_keys, expected_checked, strict=True):
+        assert expected_hash.hex() in key
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("fresh_lookup_hit", [None, 16])
+def test_same_step_preemption_and_readmission_prefix_state_isolation(fresh_lookup_hit):
+    """Same-step preemption + re-admission must detach Attempt 1's PrefixStoreState
+    and must not inherit Attempt 1's lookup hit when Attempt 2 has no fresh lookup."""
+    scheduler = _make_bare_scheduler()
+    scheduler._boundary_state_group_ids = frozenset()
+    scheduler._store_coord = MooncakeStoreCoordinator(
+        [
+            make_kv_cache_group(
+                ["attention"],
+                AttentionSpec(
+                    block_size=16,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+            ),
+        ],
+        16,
+        16,
+    )
+    pool = scheduler._gpu_block_pool
+    blocks1 = pool.get_new_blocks(3)
+    block_ids1 = [b.block_id for b in blocks1]
+    req = SimpleNamespace(
+        req_id="req-0",
+        request_id="req-0",
+        status=RequestStatus.RUNNING,
+        kv_transfer_params=None,
+        num_computed_tokens=32,
+        prompt_token_ids=list(range(48)),
+        num_prompt_tokens=48,
+        prefill_token_ids=list(range(48)),
+        num_tokens=48,
+        block_ids=(block_ids1,),
+        block_hashes=[b"h0", b"h1", b"h2"],
+    )
+    scheduler._unfinished_requests["req-0"] = (req, (block_ids1,))
+    scheduler._store_coord.record_prefix_lookup("req-0", 32, 0)
+    step1 = SimpleNamespace(
+        finished_req_ids=set(),
+        preempted_req_ids=set(),
+        scheduled_new_reqs=[req],
+        scheduled_cached_reqs=SimpleNamespace(
+            req_ids=[], new_block_ids=[], num_computed_tokens=[]
+        ),
+        num_scheduled_tokens={"req-0": 16},
+        scheduled_spec_decode_tokens={},
+        kv_connector_block_state=_make_connector_block_state((block_ids1,)),
+    )
+    scheduler.build_connector_meta(step1)
+    tracker1 = scheduler._request_trackers["req-0"]
+    assert tracker1.prefix_state.verified_store_tokens == 32
+    assert tracker1.prefix_state.num_saved_tokens == 48
+
+    # Same step: req-0 is preempted and immediately re-admitted (status=RUNNING).
+    blocks2 = pool.get_new_blocks(3)
+    block_ids2 = [b.block_id for b in blocks2]
+    req.block_ids = (block_ids2,)
+    req.num_computed_tokens = fresh_lookup_hit or 0
+    scheduler._unfinished_requests["req-0"] = (req, (block_ids2,))
+    if fresh_lookup_hit is not None:
+        scheduler._store_coord.record_prefix_lookup("req-0", fresh_lookup_hit, 0)
+
+    step2 = SimpleNamespace(
+        finished_req_ids=set(),
+        preempted_req_ids={"req-0"},
+        scheduled_new_reqs=[req],
+        scheduled_cached_reqs=SimpleNamespace(
+            req_ids=[], new_block_ids=[], num_computed_tokens=[]
+        ),
+        num_scheduled_tokens={"req-0": 48 - req.num_computed_tokens},
+        scheduled_spec_decode_tokens={},
+        kv_connector_block_state=_make_connector_block_state((block_ids2,)),
+    )
+    meta2 = scheduler.build_connector_meta(step2)
+    tracker2 = scheduler._request_trackers["req-0"]
+    expected_verified = fresh_lookup_hit or 0
+
+    assert tracker2.prefix_state is not tracker1.prefix_state
+    assert tracker2.prefix_state.verified_store_tokens == expected_verified
+    assert tracker2.prefix_state.num_saved_tokens == 48
+    assert tracker1.prefix_state.verified_store_tokens == 32
+    assert tracker1.prefix_state.num_saved_tokens == 48
+    assert len(meta2.requests) == 1
+    assert meta2.requests[0].verified_store_tokens == expected_verified

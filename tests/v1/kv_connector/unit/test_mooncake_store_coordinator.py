@@ -21,6 +21,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    KVCacheConfig,
     KVCacheGroup,
     KVCacheLayerConfig,
     MambaSpec,
@@ -690,7 +691,60 @@ def test_prefix_failure_invalidates_the_active_trackers_watermarks():
         == state.num_saved_tokens
         == 0
     )
-    assert coord.begin_prefix_save("request", skip_save=False) is state
+    next_state = coord.begin_prefix_save("request", skip_save=False)
+    assert next_state is not state
+    assert next_state.verified_store_tokens == next_state.num_saved_tokens == 0
+
+
+def test_begin_prefix_save_detaches_previous_attempt_without_inheriting_stale_lookup():
+    coord = _make_coord([_group(["L0"], _full(16))], hash_block_size=16)
+    coord.record_prefix_lookup("request", 32, 0)
+    attempt1 = coord.begin_prefix_save("request", skip_save=False)
+    attempt1.advance_save(64, 16)
+    # Once consumed by Attempt 1, no stale lookup remains pending.
+    assert coord.lookup_hit_tokens("request") == 0
+
+    # Re-admission without a fresh lookup gets a fresh state with 0 verified tokens
+    # and detaches Attempt 1's state.
+    attempt2 = coord.begin_prefix_save("request", skip_save=False)
+    assert attempt2 is not attempt1
+    assert attempt2.lookup_hit_tokens == 0
+    assert attempt2.verified_store_tokens == 0
+    assert attempt2.num_saved_tokens == 0
+    assert attempt1.verified_store_tokens == 32
+    assert attempt1.num_saved_tokens == 64
+
+    # Invalidating the request only touches the active Attempt 2 state.
+    attempt2.advance_save(16, 16)
+    coord.invalidate_prefix("request")
+    assert attempt2.num_saved_tokens == 0
+    assert attempt1.num_saved_tokens == 64
+
+
+@pytest.mark.parametrize(
+    ("selective_lease", "expected_verified"),
+    [("0", 32), ("1", 0)],
+)
+def test_from_kv_cache_config_selective_lease_controls_prefix_reuse(
+    monkeypatch: pytest.MonkeyPatch,
+    selective_lease: str,
+    expected_verified: int,
+):
+    from vllm.config import ParallelConfig, VllmConfig
+
+    monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", selective_lease)
+    kv_cache_config = KVCacheConfig(
+        num_blocks=16,
+        kv_cache_tensors=[],
+        kv_cache_groups=[_group(["L0"], _full(16))],
+    )
+    vllm_config = VllmConfig(parallel_config=ParallelConfig())
+    coord = MooncakeStoreCoordinator.from_kv_cache_config(
+        kv_cache_config, vllm_config, scheduler_block_size=16, hash_block_size=16
+    )
+    coord.record_prefix_lookup("request", 32, 0)
+    state = coord.begin_prefix_save("request", skip_save=False)
+    assert state.verified_store_tokens == state.num_saved_tokens == expected_verified
 
 
 def test_prefix_cleanup_separates_preemption_and_store_reset():

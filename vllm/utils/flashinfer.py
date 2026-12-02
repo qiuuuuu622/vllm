@@ -850,27 +850,39 @@ def has_flashinfer_cutedsl_moe_nvfp4() -> bool:
 
 @functools.cache
 def has_flashinfer_cutedsl_sm12x_moe_nvfp4() -> bool:
-    """Return `True` if FlashInfer SM12x CuTe-DSL NVFP4 MoE kernels exist."""
+    """Return `True` if FlashInfer SM12x CuTe-DSL NVFP4 MoE kernels exist and
+    accept `reserved_sms`."""
     if not has_flashinfer_cutedsl():
         return False
     required = (
         (
             "flashinfer.fused_moe.cute_dsl.blackwell_sm12x.moe_fp4_fc1_act_q1",
             "cute_dsl_sm12x_fc1_act_q1_nvfp4",
+            True,
         ),
         (
             "flashinfer.fused_moe.cute_dsl.blackwell_sm12x.moe_fp4_fc2_finalize",
             "cute_dsl_sm12x_fc2_finalize_nvfp4",
+            True,
         ),
         (
             "flashinfer.fused_moe.cute_dsl.blackwell_sm12x.moe_fp4_q0_route_triton",
             "nvfp4_route_meta_triton",
+            False,
         ),
     )
-    return all(
-        (mod := _get_submodule(mod_name)) is not None and hasattr(mod, attr_name)
-        for mod_name, attr_name in required
-    )
+    for mod_name, attr_name, needs_reserved_sms in required:
+        mod = _get_submodule(mod_name)
+        fn = getattr(mod, attr_name, None) if mod is not None else None
+        if fn is None:
+            return False
+        if needs_reserved_sms:
+            try:
+                if "reserved_sms" not in inspect.signature(fn).parameters:
+                    return False
+            except (TypeError, ValueError):
+                return False
+    return True
 
 
 @functools.cache

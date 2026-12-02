@@ -117,6 +117,7 @@ class MooncakeStoreCoordinator:
         self.retention_interval = retention_interval
         self._verify_and_split_kv_cache_groups()
         self._reuse_verified_prefix = reuse_verified_prefix and self.all_full_attention
+        self._pending_lookups: dict[str, PrefixStoreState] = {}
         self._prefix_states: dict[str, PrefixStoreState] = {}
 
     @classmethod
@@ -157,29 +158,34 @@ class MooncakeStoreCoordinator:
     def record_prefix_lookup(
         self, req_id: str, hit_tokens: int, start_tokens: int
     ) -> None:
-        state = self._prefix_states.setdefault(req_id, PrefixStoreState())
+        state = PrefixStoreState()
         state.record_lookup(hit_tokens, start_tokens)
+        self._pending_lookups[req_id] = state
 
     def lookup_hit_tokens(self, req_id: str) -> int:
-        state = self._prefix_states.get(req_id)
+        state = self._pending_lookups.get(req_id)
         return state.lookup_hit_tokens if state is not None else 0
 
     def begin_prefix_save(self, req_id: str, *, skip_save: bool) -> PrefixStoreState:
-        state = self._prefix_states.setdefault(req_id, PrefixStoreState())
+        state = self._pending_lookups.pop(req_id, None) or PrefixStoreState()
         state.begin_save(
             self.lcm_block_size,
             reuse_lookup=self._reuse_verified_prefix and not skip_save,
         )
+        self._prefix_states[req_id] = state
         return state
 
     def discard_prefix(self, req_id: str) -> None:
+        self._pending_lookups.pop(req_id, None)
         self._prefix_states.pop(req_id, None)
 
     def invalidate_prefix(self, req_id: str) -> None:
+        self._pending_lookups.pop(req_id, None)
         if (state := self._prefix_states.get(req_id)) is not None:
             state.invalidate()
 
     def reset_prefixes(self) -> None:
+        self._pending_lookups.clear()
         for state in self._prefix_states.values():
             state.invalidate()
         self._prefix_states.clear()
