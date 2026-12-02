@@ -27,7 +27,7 @@ from vllm.model_executor.kernels.attention.dsa.dcp_topk_plan import (
 
 
 def _get_direct_dcp_topk_workspace(
-    device: torch.device, max_rows: int, topk_tokens: int
+    device: torch.device, max_rows: int, topk_tokens: int, dcp_group=None
 ) -> "DirectDCPTopKWorkspace | None":
     from vllm.model_executor.kernels.attention.dsa.dcp_topk_direct import (
         get_direct_dcp_topk_workspace,
@@ -35,7 +35,7 @@ def _get_direct_dcp_topk_workspace(
 
     # Follows the direct A2A combine it is paired with.
     return get_direct_dcp_topk_workspace(
-        get_dcp_group(),
+        get_dcp_group() if dcp_group is None else dcp_group,
         device,
         max_rows,
         topk_tokens,
@@ -112,13 +112,15 @@ def _maybe_init_dcp_pcie_sharded_workspace(
         )
 
 
-def _lookup_pcie_sharded_dcp_topk_workspace(topk_tokens: int, compact: bool):
+def _lookup_pcie_sharded_dcp_topk_workspace(
+    topk_tokens: int, compact: bool, dcp_group=None
+):
     from vllm.model_executor.kernels.attention.dsa.dcp_topk_pcie_sharded import (
         lookup_pcie_sharded_dcp_topk_workspace,
     )
 
     return lookup_pcie_sharded_dcp_topk_workspace(
-        get_dcp_group(),
+        get_dcp_group() if dcp_group is None else dcp_group,
         topk_tokens,
         compact,
         channel_id=dbo_current_ubatch_id(),

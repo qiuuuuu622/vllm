@@ -48,6 +48,7 @@ def _merge_dcp_topk_sharded(
     compact_spec: DCPTopkCompactWireSpec | None = None,
     select_pair_fn=None,
     pairwise_exchange=None,
+    dcp_group=None,
 ) -> None:
     """Owner-sharded DCP global top-k merge for large eager batches.
 
@@ -156,7 +157,8 @@ def _merge_dcp_topk_sharded(
             packed[rows:, :, 1].fill_(-1.0)
         packed_wire = packed
 
-    dcp_group = get_dcp_group()
+    if dcp_group is None:
+        dcp_group = get_dcp_group()
 
     def _exchange_and_merge() -> None:
         if use_recursive_halving:

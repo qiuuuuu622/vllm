@@ -142,9 +142,13 @@ class DcpTopkAggregator:
         u16_wire_positions = (
             num_positions if wire_num_positions is None else wire_num_positions
         )
+        dcp_group = get_dcp_group()
         if 0 < topk_indices.shape[0] <= direct_max_rows:
             workspace = _get_direct_dcp_topk_workspace(
-                topk_indices.device, direct_max_rows, topk_tokens
+                topk_indices.device,
+                direct_max_rows,
+                topk_tokens,
+                dcp_group=dcp_group,
             )
             assert workspace is not None
             workspace.merge(
@@ -164,7 +168,7 @@ class DcpTopkAggregator:
             )
             pairwise_exchange = (
                 get_pcie_dma_pairwise_exchange(
-                    get_dcp_group(),
+                    dcp_group,
                     topk_indices.device,
                     channel_id=dbo_current_ubatch_id(),
                 )
@@ -229,10 +233,13 @@ class DcpTopkAggregator:
                 compact_spec=sharded_compact_spec,
                 select_pair_fn=select_pair_fn,
                 pairwise_exchange=pairwise_exchange,
+                dcp_group=dcp_group,
             )
         elif (
             pcie_ws := _lookup_pcie_sharded_dcp_topk_workspace(
-                topk_tokens, compact_spec is not None
+                topk_tokens,
+                compact_spec is not None,
+                dcp_group=dcp_group,
             )
         ) is not None and pcie_ws.should_use(topk_indices.shape[0]):
             dbo_comm_handoff(
@@ -270,7 +277,7 @@ class DcpTopkAggregator:
             # <=512 KiB/rank up to 64 rows at topk=2048), PcieDmaRing, and PyNccl
             # transfer 4B/candidate verbatim along dim 0.
             gathered_wire = dbo_comm_handoff(
-                get_dcp_group().all_gather, packed.view(torch.bfloat16), dim=0
+                dcp_group.all_gather, packed.view(torch.bfloat16), dim=0
             )
             dcp_cutedsl.stable_topk_from_gathered_candidates_cutedsl(
                 gathered_wire.view(torch.int32).view(dcp_world_size, *packed.shape),
@@ -300,7 +307,7 @@ class DcpTopkAggregator:
             # Gather along dim 0 and let the selector read the rank-major
             # [world_size, rows, topk, 2] result: a dim-1 gather would reorder it into
             # [rows, world_size * topk, 2] with a full extra copy.
-            gathered = dbo_comm_handoff(get_dcp_group().all_gather, packed, dim=0)
+            gathered = dbo_comm_handoff(dcp_group.all_gather, packed, dim=0)
             dcp_cutedsl.stable_topk_from_gathered_candidates_cutedsl(
                 gathered.view(dcp_world_size, *packed.shape),
                 topk_tokens,
