@@ -31,6 +31,7 @@ import numpy as np
 import torch
 from torch import nn
 
+import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import (
@@ -105,6 +106,41 @@ def _engram_lookup_thresholds(device: torch.device) -> tuple[int | None, int | N
         return 32768, None
     # TODO: Add hand-tuned thresholds for other GPU families.
     return None, None
+
+
+def _engram_lookup_launch_config(
+    *,
+    rows: int,
+    num_sms: int,
+    cpu_offload: bool,
+    background: bool,
+    prefetch_max_ctas: int | None = None,
+) -> tuple[int, int, int]:
+    """Return `(grid, block_r, num_warps)` for `_engram_lookup_kernel`.
+
+    Background lookups from host-offloaded UVA tables saturate GPU L2 MSHRs
+    and stall concurrent main-stream kernels when launched across half the SMs
+    with 128-row tiles. Capping background host-table concurrency to
+    `block_r=16` and a small persistent grid keeps ~256 PCIe reads in flight
+    while leaving >90% of SMs and L2 MSHRs free for concurrent compute.
+    """
+    half_sms = max(1, num_sms // 2)
+    if background and cpu_offload:
+        cap = (
+            envs.VLLM_ENGRAM_PREFETCH_MAX_CTAS
+            if prefetch_max_ctas is None
+            else prefetch_max_ctas
+        )
+        if cap > 0:
+            max_grid = min(half_sms, cap)
+            block_r = 16
+            grid = min(triton.cdiv(rows, block_r), max_grid)
+            return grid, block_r, 4
+    max_grid = half_sms if background else max(1, num_sms)
+    block_r = 128 if rows >= 128 * max_grid else 16
+    grid = min(triton.cdiv(rows, block_r), max_grid)
+    num_warps = 8 if block_r == 128 else 4
+    return grid, block_r, num_warps
 
 
 def _is_prime(n: int) -> bool:
@@ -552,6 +588,13 @@ _SORTED_IS_CONSTEXPR = tl.constexpr(
 )
 
 
+@triton.jit
+def _triton_load_table_rows(ptr, mask, other, EVICT_FIRST: tl.constexpr):
+    if EVICT_FIRST:
+        return tl.load(ptr, mask=mask, other=other, eviction_policy="evict_first")
+    return tl.load(ptr, mask=mask, other=other)
+
+
 @triton.jit(
     do_not_specialize=[
         "vocab_start",
@@ -588,6 +631,7 @@ def _engram_lookup_kernel(
     WORD: tl.constexpr = tl.uint8,
     PACKED_FP4: tl.constexpr = False,
     SOFTWARE_FP8: tl.constexpr = False,
+    EVICT_FIRST: tl.constexpr = False,
 ):
     """Gather FP8 or MXFP4 rows as dequantized BF16, or FP8 rows as packed
     values/scales (copied WORD at a time).
@@ -597,10 +641,12 @@ def _engram_lookup_kernel(
     `ids` holds rows relative to vocab_start in table order and `sorted_dst`
     their output rows. SOFTWARE_FP8 (GPUs below SM89, which Triton gives no
     FP8 type): `weight` holds the E4M3 bytes as uint8 and they are decoded
-    with integer operations, which is exact.
+    with integer operations, which is exact. EVICT_FIRST marks streaming table
+    reads from host memory so random lookup rows avoid thrashing GPU L2.
     """
     cols = tl.arange(0, DIM)
-    scale_cols = cols // QUANT_BLOCK
+    NUM_SCALES: tl.constexpr = DIM // QUANT_BLOCK
+    scale_idx = tl.arange(0, NUM_SCALES)
     for base in tl.range(tl.program_id(0) * BLOCK_R, num_rows, GRID * BLOCK_R):
         rows = base + tl.arange(0, BLOCK_R)
         valid = rows < num_rows
@@ -635,26 +681,28 @@ def _engram_lookup_kernel(
         else:
             row_weight, row_scales = weight, scales
         row_weight += local * ROW_BYTES
-        row_scales += local * (DIM // QUANT_BLOCK)
+        row_scales += local * NUM_SCALES
         if PACKED:
             # Copy values and scales WORD at a time: one memory request a word.
             word_bytes: tl.constexpr = WORD.primitive_bitwidth // 8
             value_words = tl.arange(0, DIM // word_bytes)
-            scale_words = tl.arange(0, DIM // QUANT_BLOCK // word_bytes)
-            width: tl.constexpr = DIM + DIM // QUANT_BLOCK
+            scale_words = tl.arange(0, NUM_SCALES // word_bytes)
+            width: tl.constexpr = DIM + NUM_SCALES
             dst = dst.to(tl.int64)
             dst = dst // LOCAL_HEADS * OUT_STRIDE + dst % LOCAL_HEADS * width
             out_row = (out + dst).to(tl.pointer_type(WORD))
             # Load both first: a load after a store waits out its round trip.
-            values = tl.load(
+            values = _triton_load_table_rows(
                 row_weight.to(tl.pointer_type(WORD))[:, None] + value_words[None, :],
-                mask=owned[:, None],
-                other=0,
+                owned[:, None],
+                0,
+                EVICT_FIRST,
             )
-            scale = tl.load(
+            scale = _triton_load_table_rows(
                 row_scales.to(tl.pointer_type(WORD))[:, None] + scale_words[None, :],
-                mask=owned[:, None],
-                other=0,
+                owned[:, None],
+                0,
+                EVICT_FIRST,
             )
             tl.store(
                 out_row[:, None] + value_words[None, :], values, mask=valid[:, None]
@@ -665,42 +713,59 @@ def _engram_lookup_kernel(
             )
         else:
             if PACKED_FP4:
-                # Even column in the low nibble. E2M1 magnitude with e = bits 2:1,
-                # m = bit 0: m * 0.5 if e == 0, else (2 + m) * 2**(e - 2).
-                byte = tl.load(
-                    row_weight[:, None] + (cols // 2)[None, :],
-                    mask=owned[:, None],
-                    other=0,
+                # Even column in the low nibble. Load each packed byte once
+                # with coalesced vector reads, then interleave nibbles.
+                packed_cols = tl.arange(0, DIM // 2)
+                packed_byte = _triton_load_table_rows(
+                    row_weight[:, None] + packed_cols[None, :],
+                    owned[:, None],
+                    0,
+                    EVICT_FIRST,
                 ).to(tl.int32)
-                nib = tl.where(cols[None, :] % 2 == 0, byte & 0xF, (byte >> 4) & 0xF)
+                nib = tl.interleave(packed_byte & 0xF, (packed_byte >> 4) & 0xF)
                 e = (nib & 0x7) >> 1
                 m = (nib & 0x1).to(tl.float32)
                 pow2 = ((e - 2 + 127) << 23).to(tl.float32, bitcast=True)
                 mag = tl.where(e == 0, m * 0.5, (2.0 + m) * pow2)
-                values = tl.where((nib & 0x8) != 0, -mag, mag)
+                decoded = tl.where((nib & 0x8) != 0, -mag, mag)
             else:
-                values = tl.load(
-                    row_weight[:, None] + cols[None, :], mask=owned[:, None], other=0.0
+                values = _triton_load_table_rows(
+                    row_weight[:, None] + cols[None, :],
+                    owned[:, None],
+                    0.0,
+                    EVICT_FIRST,
                 )
-            scale = tl.load(
-                row_scales[:, None] + scale_cols[None, :], mask=owned[:, None], other=0
+                if SOFTWARE_FP8:
+                    # E4M3: a normal code's exponent and mantissa shift into the
+                    # fp32 fields (bias 7 -> 127); a subnormal code is m * 2^-9.
+                    code = values.to(tl.int32)
+                    magnitude = code & 0x7F
+                    normal = ((magnitude << 20) + (120 << 23)).to(
+                        tl.float32, bitcast=True
+                    )
+                    subnormal = (magnitude & 7).to(tl.float32) * 0.001953125
+                    decoded = tl.where(magnitude < 8, subnormal, normal)
+                    decoded = tl.where((code & 0x80) != 0, -decoded, decoded)
+                else:
+                    decoded = values.to(tl.float32)
+            # Load each block scale once (contiguous vector load) and broadcast
+            # in registers instead of repeating scalar scale loads QUANT_BLOCKx.
+            scale = _triton_load_table_rows(
+                row_scales[:, None] + scale_idx[None, :],
+                owned[:, None],
+                0,
+                EVICT_FIRST,
             )
             # ue8m0 is a power of two, so its byte *is* the fp32 exponent field.
             scale = (scale.to(tl.int32) << 23).to(tl.float32, bitcast=True)
-            if SOFTWARE_FP8:
-                # E4M3: a normal code's exponent and mantissa shift into the
-                # fp32 fields (bias 7 -> 127); a subnormal code is m * 2^-9.
-                code = values.to(tl.int32)
-                magnitude = code & 0x7F
-                normal = ((magnitude << 20) + (120 << 23)).to(tl.float32, bitcast=True)
-                subnormal = (magnitude & 7).to(tl.float32) * 0.001953125
-                decoded = tl.where(magnitude < 8, subnormal, normal)
-                decoded = tl.where((code & 0x80) != 0, -decoded, decoded)
-            else:
-                decoded = values.to(tl.float32)
+            scaled = tl.reshape(
+                tl.reshape(decoded, (BLOCK_R, NUM_SCALES, QUANT_BLOCK))
+                * scale[:, :, None],
+                (BLOCK_R, DIM),
+            )
             tl.store(
                 out + dst[:, None] * DIM + cols[None, :],
-                (decoded * scale).to(tl.bfloat16),
+                scaled.to(tl.bfloat16),
                 mask=valid[:, None],
             )
 
@@ -1358,12 +1423,12 @@ class ParallelEngramEmbedding(nn.Module):
                 local = nn.functional.pad(local, (0, pad), value=-1)
             indices, dst = local.flatten().sort()
             dst = dst.int()
-        # The table dwarfs TLB reach, so a persistent grid near the SM count
-        # beats one program per row; halve it to leave SMs for the main stream.
-        max_grid = self._num_sms // 2 if background else self._num_sms
-        # Host reads are latency bound: once the rows fill the grid with
-        # 128-row tiles, each program keeps 8x the reads in flight.
-        block_r = 128 if rows >= 128 * max_grid else 16
+        grid, block_r, num_warps = _engram_lookup_launch_config(
+            rows=rows,
+            num_sms=self._num_sms,
+            cpu_offload=self.cpu_offload,
+            background=background,
+        )
         packed = out.dtype == torch.uint8
         # Copy packed rows 8 bytes per load where their values, scales and
         # output rows are 8-byte aligned.
@@ -1372,7 +1437,6 @@ class ParallelEngramEmbedding(nn.Module):
             and self.dim // self.block_size % 8 == 0
             and (out.stride(0) | out.data_ptr()) % 8 == 0
         )
-        grid = min(triton.cdiv(rows, block_r), max_grid)
         software_fp8 = (
             not self.packed_fp4 and not current_platform.has_device_capability(89)
         )
@@ -1403,7 +1467,8 @@ class ParallelEngramEmbedding(nn.Module):
             PACKED_FP4=self.packed_fp4,
             SOFTWARE_FP8=software_fp8,
             WORD=tl.uint64 if wide else tl.uint8,
-            num_warps=8 if block_r == 128 else 4,
+            EVICT_FIRST=self.cpu_offload,
+            num_warps=num_warps,
         )
 
     def forward(self, indices: torch.Tensor) -> torch.Tensor:

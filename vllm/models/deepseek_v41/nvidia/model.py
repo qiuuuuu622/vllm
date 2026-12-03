@@ -1177,7 +1177,7 @@ def _per_dtype(
     for dtype in dict.fromkeys(t.dtype for t in tensors):
         picked = [i for i, t in enumerate(tensors) if t.dtype == dtype]
         packed = collective(torch.cat([tensors[i].flatten(1) for i in picked], dim=1))
-        widths = [tensors[i][0].numel() for i in picked]
+        widths = [tensors[i].shape[1:].numel() for i in picked]
         for i, part in zip(picked, packed.split(widths, dim=1)):
             outputs[i] = part.contiguous().view(-1, *tensors[i].shape[1:])
     return outputs
@@ -2062,27 +2062,61 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             residual,
             group,
         )
-        rows = replay.replay_batch.rows
+        replay_batch = replay.replay_batch
+        rows = replay_batch.rows
         shard = hidden_states.shape[0]
-        local = rows - group.rank_in_group * shard
-        owned = (local >= 0) & (local < shard)
-        local = local.clamp(0, shard - 1)
-        pynccl = getattr(get_tp_group().device_communicator, "pynccl_comm", None)
+        rank = group.rank_in_group
+        tp_group = get_tp_group()
+        pynccl = getattr(tp_group.device_communicator, "pynccl_comm", None)
         assert pynccl is not None
 
-        def owned_rows(t: torch.Tensor) -> torch.Tensor:
-            picked = t.index_select(0, local)
-            return torch.where(owned.view(-1, *[1] * (t.dim() - 1)), picked, 0)
+        shard_sizes = replay_batch.shard_row_sizes
+        if (
+            shard_sizes is not None
+            and replay_batch.shard_size == shard
+            and len(shard_sizes) == group.world_size
+            and list(group.ranks) == list(tp_group.ranks)
+            and sum(shard_sizes) == rows.shape[0]
+        ):
+            start = sum(shard_sizes[:rank])
+            end = start + shard_sizes[rank]
+            local_owned = rows[start:end] - rank * shard
+            total_rows = rows.shape[0]
+            sizes_list = list(shard_sizes)
 
-        # Every row has one owner, so summing the ranks' rows gathers them
-        # exactly. One hand-off per dtype, like the gather of every row.
-        hidden, resid, post, res_m, pre = _per_dtype(
-            tuple(
-                owned_rows(t)
-                for t in (hidden_states, residual, post_mix, res_mix, pre_mix)
-            ),
-            lambda t: dbo_comm_handoff(pynccl.all_reduce, t),
-        )
+            def gather_owned(t: torch.Tensor) -> torch.Tensor:
+                out = t.new_empty((total_rows, *t.shape[1:]))
+                pynccl.all_gatherv(out, t, sizes_list)
+                return out
+
+            # Rows are strictly ordered by token index, so each rank's owned
+            # subset forms a contiguous slice gathered directly without
+            # zero-padding or reduce-phase wire traffic.
+            hidden, resid, post, res_m, pre = _per_dtype(
+                tuple(
+                    t.index_select(0, local_owned)
+                    for t in (hidden_states, residual, post_mix, res_mix, pre_mix)
+                ),
+                lambda t: dbo_comm_handoff(gather_owned, t),
+            )
+        else:
+            local = rows - rank * shard
+            owned = (local >= 0) & (local < shard)
+            local = local.clamp(0, shard - 1)
+
+            def owned_rows(t: torch.Tensor) -> torch.Tensor:
+                picked = t.index_select(0, local)
+                return torch.where(owned.view(-1, *[1] * (t.dim() - 1)), picked, 0)
+
+            # Every row has one owner, so summing the ranks' rows gathers them
+            # exactly. One hand-off per dtype, like the gather of every row.
+            hidden, resid, post, res_m, pre = _per_dtype(
+                tuple(
+                    owned_rows(t)
+                    for t in (hidden_states, residual, post_mix, res_mix, pre_mix)
+                ),
+                lambda t: dbo_comm_handoff(pynccl.all_reduce, t),
+            )
         return replay.run_rows(
             [
                 hidden,

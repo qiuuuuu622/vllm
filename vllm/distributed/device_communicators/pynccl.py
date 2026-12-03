@@ -363,12 +363,19 @@ class PyNcclCommunicator:
         if stream is None:
             stream = current_stream()
         assert output_tensor.shape[0] == sum(sizes)
+        if output_tensor.numel() == 0:
+            return
         split_offset = 0
         self.nccl.ncclGroupStart()
         for root, split_size in enumerate(sizes):
+            if split_size == 0:
+                continue
             dst_slice = output_tensor[split_offset : split_offset + split_size]
+            send_ptr = (
+                input_tensor.data_ptr() if root == self.rank else dst_slice.data_ptr()
+            )
             self.nccl.ncclBroadcast(
-                buffer_type(input_tensor.data_ptr()),
+                buffer_type(send_ptr),
                 buffer_type(dst_slice.data_ptr()),
                 dst_slice.numel(),
                 ncclDataTypeEnum.from_torch(input_tensor.dtype),

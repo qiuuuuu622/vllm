@@ -173,6 +173,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_MOE_PADDING: bool = True
     VLLM_ROCM_SHUFFLE_KV_CACHE_LAYOUT: bool = False
     VLLM_ROCM_ENGRAM_HIP_VMM: bool = False
+    VLLM_ENGRAM_PREFETCH_MAX_CTAS: int = 16
     VLLM_ROCM_PARALLEL_INDEX_TOPK: bool = False
     VLLM_ENABLE_V1_MULTIPROCESSING: bool = True
     VLLM_LOG_BATCHSIZE_INTERVAL: float = -1
@@ -1546,6 +1547,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # keeps it allocated after every process exits (ROCm/rocm-systems#13573).
     "VLLM_ROCM_ENGRAM_HIP_VMM": lambda: (
         os.getenv("VLLM_ROCM_ENGRAM_HIP_VMM", "False").lower() in ("true", "1")
+    ),
+    # Maximum persistent CTAs for background host-offloaded Engram prefetch
+    # lookups. Capping background concurrency keeps PCIe UVA reads near the
+    # Little's Law knee while preventing L2 MSHR saturation on concurrent
+    # main-stream compute; 0 disables throttling.
+    "VLLM_ENGRAM_PREFETCH_MAX_CTAS": lambda: int(
+        os.getenv("VLLM_ENGRAM_PREFETCH_MAX_CTAS", "16")
     ),
     # Custom quick allreduce kernel for MI3* cards
     # Choice of quantization level: FP, INT8, INT6, INT4, INT3 or NONE
