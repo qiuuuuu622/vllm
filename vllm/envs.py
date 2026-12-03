@@ -396,6 +396,9 @@ if TYPE_CHECKING:
     VLLM_LORA_ENABLE_DUAL_STREAM: bool = False
     VLLM_GPU_NIC_PCIE_MAPPING: str = ""
     VLLM_NIC_SELECTION_VARS: str = ""
+    VLLM_WEIGHT_CACHE_RDMA_HOST: str | None = None
+    VLLM_WEIGHT_CACHE_RDMA_DEVICE: str | None = None
+    VLLM_WEIGHT_CACHE_RDMA_PROTOCOL: str | None = None
     VLLM_ENABLE_HPC_OPS: bool = False
     VLLM_REQUEST_BODY_LOG_LEVEL: str = "DEBUG"
     VLLM_TEST_FORCE_LOAD_FORMAT: str = "dummy"
@@ -2690,6 +2693,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Each entry is VAR_NAME or VAR_NAME:<suffix> (suffix appended to
     # RDMA device name). Must be set together with VLLM_GPU_NIC_PCIE_MAPPING.
     "VLLM_NIC_SELECTION_VARS": lambda: os.getenv("VLLM_NIC_SELECTION_VARS", ""),
+    # Optional RDMA endpoint overrides for weight-cache cross-node Mooncake
+    # seeding. HOST accepts a single IP/hostname, a comma/semicolon-separated
+    # per-GPU list, or gpu_id=host pairs; DEVICE accepts a single/comma-joined
+    # RDMA device list, semicolon-separated per-GPU entries, or gpu_id=dev pairs.
+    "VLLM_WEIGHT_CACHE_RDMA_HOST": lambda: os.getenv(
+        "VLLM_WEIGHT_CACHE_RDMA_HOST", None
+    ),
+    "VLLM_WEIGHT_CACHE_RDMA_DEVICE": lambda: os.getenv(
+        "VLLM_WEIGHT_CACHE_RDMA_DEVICE", None
+    ),
+    "VLLM_WEIGHT_CACHE_RDMA_PROTOCOL": lambda: os.getenv(
+        "VLLM_WEIGHT_CACHE_RDMA_PROTOCOL", None
+    ),
     # If set to 1, enable the HPC fused kernels (requires the hpc package
     # (.so) and an sm100/sm103 device). Covers:
     #   * the HY V4 iHC ops -- each of the eager HYV4HCPreLayer /
@@ -2809,6 +2825,9 @@ def compile_factors() -> dict[str, object]:
         "VLLM_NIXL_SIDE_CHANNEL_PORT",
         "VLLM_GPU_NIC_PCIE_MAPPING",
         "VLLM_NIC_SELECTION_VARS",
+        "VLLM_WEIGHT_CACHE_RDMA_HOST",
+        "VLLM_WEIGHT_CACHE_RDMA_DEVICE",
+        "VLLM_WEIGHT_CACHE_RDMA_PROTOCOL",
         "VLLM_P2P_SIDE_CHANNEL_HOST",
         "VLLM_P2P_SIDE_CHANNEL_PORT",
         "VLLM_P2P_MAX_PEERS",

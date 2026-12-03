@@ -177,6 +177,24 @@ def can_use_b12x_mla_mxfp8_bmm(
     return True
 
 
+def _mla_mxfp8_buffer_names(attr: str) -> tuple[str, str]:
+    return f"_{attr}_values", f"_{attr}_scales"
+
+
+def _register_mla_mxfp8_buffers(
+    module: torch.nn.Module,
+    attr: str,
+    weight: B12xMxfp8BmmWeight | None,
+) -> None:
+    values_name, scales_name = _mla_mxfp8_buffer_names(attr)
+    if weight is None:
+        module._buffers.pop(values_name, None)
+        module._buffers.pop(scales_name, None)
+        return
+    module.register_buffer(values_name, weight.values, persistent=False)
+    module.register_buffer(scales_name, weight.scales, persistent=False)
+
+
 @torch.no_grad()
 def pack_and_store_mla_mxfp8_weight(
     module: torch.nn.Module,
@@ -219,6 +237,8 @@ def pack_and_store_mla_mxfp8_weight(
             B12xMxfp8BmmWeight(dcp_vals, dcp_scales, dcp_prep),
         )
         setattr(module, dcp_attr, stored_dcp)
+        _register_mla_mxfp8_buffers(module, dcp_attr, stored_dcp)
+        _register_mla_mxfp8_buffers(module, local_attr, None)
         rank = int(dcp_group.rank_in_group)
         s_vals = stored_dcp.values[rank * h_local : (rank + 1) * h_local]
         s_scales = stored_dcp.scales[rank * h_local : (rank + 1) * h_local]
@@ -242,6 +262,75 @@ def pack_and_store_mla_mxfp8_weight(
     )
     setattr(module, local_attr, stored)
     setattr(module, dcp_attr, None)
+    _register_mla_mxfp8_buffers(module, local_attr, stored)
+    _register_mla_mxfp8_buffers(module, dcp_attr, None)
+
+
+def restore_mla_mxfp8_weight(
+    module: torch.nn.Module,
+    *,
+    local_attr: str,
+    dcp_attr: str,
+    batch: int,
+    in_features: int,
+    out_features: int,
+    b_major: Literal["n", "k"],
+    dcp_group: Any | None = None,
+) -> bool:
+    """Rebuild `B12xMxfp8BmmWeight` wrappers from pre-processed buffers exported
+    by a weight cache daemon, without re-quantizing or running collectives."""
+    if dcp_group is not None:
+        values_name, scales_name = _mla_mxfp8_buffer_names(dcp_attr)
+        dcp_vals = module._buffers.get(values_name)
+        dcp_scales = module._buffers.get(scales_name)
+        if dcp_vals is None or dcp_scales is None:
+            return False
+        device = dcp_vals.device
+        h_dcp = int(dcp_vals.shape[0])
+        dcp_prep = _get_or_prepare_bmm(
+            device=device,
+            batch=h_dcp,
+            in_features=in_features,
+            out_features=out_features,
+            b_major=b_major,
+        )
+        local_prep = _get_or_prepare_bmm(
+            device=device,
+            batch=batch,
+            in_features=in_features,
+            out_features=out_features,
+            b_major=b_major,
+        )
+        setattr(module, dcp_attr, B12xMxfp8BmmWeight(dcp_vals, dcp_scales, dcp_prep))
+        rank = int(dcp_group.rank_in_group)
+        setattr(
+            module,
+            local_attr,
+            B12xMxfp8BmmWeight(
+                dcp_vals[rank * batch : (rank + 1) * batch],
+                dcp_scales[rank * batch : (rank + 1) * batch],
+                local_prep,
+            ),
+        )
+        return True
+
+    values_name, scales_name = _mla_mxfp8_buffer_names(local_attr)
+    local_vals = module._buffers.get(values_name)
+    local_scales = module._buffers.get(scales_name)
+    if local_vals is None or local_scales is None:
+        return False
+    local_prep = _get_or_prepare_bmm(
+        device=local_vals.device,
+        batch=batch,
+        in_features=in_features,
+        out_features=out_features,
+        b_major=b_major,
+    )
+    setattr(
+        module, local_attr, B12xMxfp8BmmWeight(local_vals, local_scales, local_prep)
+    )
+    setattr(module, dcp_attr, None)
+    return True
 
 
 def slice_mla_bmm_weight(

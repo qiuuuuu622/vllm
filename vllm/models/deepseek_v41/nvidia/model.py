@@ -77,6 +77,7 @@ from vllm.model_executor.models.utils import (
     make_layers,
     maybe_prefix,
 )
+from vllm.model_executor.utils import is_weights_pre_processed
 from vllm.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_padding_mask,
@@ -885,7 +886,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         ops/mhc_boundary.py), in place so captured graphs see reloads; enable
         shared MXFP8 activation handoff between shared and routed experts."""
         self.ffn.take_mxfp8_rows()
-        if self.hc_attn_boundary_weight is None:
+        if is_weights_pre_processed() or self.hc_attn_boundary_weight is None:
             return
         from .ops.mhc_boundary import prepare_boundary_weight
 
@@ -1392,7 +1393,12 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         ):
             engram_config.dp_shared_memory = can_share_engram_tables(self.engram_layout)
 
-        if self.engram_layout is not None and engram_config and engram_config.use_thp:
+        if (
+            self.engram_layout is not None
+            and engram_config
+            and engram_config.use_thp
+            and torch.get_default_device().type != "meta"
+        ):
             # Release old checkpoint cache before allocating the Engram host tables.
             model_config = vllm_config.model_config
             drop_checkpoint_cache(
@@ -2380,6 +2386,33 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             num_redundant_experts=first_layer.ffn.n_redundant_experts,
         )
 
+    def process_weights_after_loading(self) -> None:
+        """Materialize plain tensor buffers created under meta init so all
+        layers sharing them see device tensors."""
+        buffers = (
+            self.topk_indices_buffer,
+            self.candidate_block_buffer,
+            self._mtp_hidden_buffer,
+        )
+        needs_buffers = any(buf is not None and buf.is_meta for buf in buffers)
+        needs_engram_batch = (
+            self.engram_batch is not None and self.engram_batch.packed_rows.is_meta
+        )
+        if not needs_buffers and not needs_engram_batch:
+            return
+        device = next((p.device for p in self.parameters() if p.is_cuda), None)
+        if device is None:
+            device = next((p.device for p in self.parameters() if not p.is_meta), None)
+        if device is None:
+            return
+        for buffer in buffers:
+            if buffer is not None and buffer.is_meta:
+                torch.utils.swap_tensors(
+                    buffer, torch.empty_like(buffer, device=device)
+                )
+        if needs_engram_batch and self.engram_batch is not None:
+            self.engram_batch.materialize(device)
+
     def finalize_mhc_broadcast_weights(self) -> None:
         if not get_pp_group().is_first_rank or self.start_layer >= self.end_layer:
             return
@@ -2656,6 +2689,8 @@ class DeepseekV41LLMForCausalLM(
         )
 
         self.model.finalize_mhc_broadcast_weights()
+        if is_weights_pre_processed():
+            return
         config = self.model.vllm_config
         if config.engram_config and config.engram_config.use_thp:
             # Loading weights refills the file cache; release it before

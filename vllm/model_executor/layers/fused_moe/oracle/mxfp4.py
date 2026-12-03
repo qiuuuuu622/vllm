@@ -1590,6 +1590,26 @@ def convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
         )
 
 
+def prepare_pre_processed_mxfp4_moe_layer(
+    mxfp4_backend: Mxfp4MoeBackend,
+    layer: torch.nn.Module,
+    activation_key: QuantKey | None = None,
+) -> None:
+    """Rebuild backend-specific metadata for pre-processed MXFP4 MoE weights
+    without converting or repacking tensors."""
+    if mxfp4_backend == Mxfp4MoeBackend.HUMMING:
+        from vllm.model_executor.layers.quantization.utils.humming import (
+            prepare_humming_moe_configs_for_pre_processed,
+        )
+
+        prepare_humming_moe_configs_for_pre_processed(
+            layer,
+            quant_config={"quant_method": "mxfp4"},
+            input_schema=_humming_input_schema(activation_key),
+            allow_input_schema_fallback=False,
+        )
+
+
 def convert_weight_to_mxfp4_moe_kernel_format(
     mxfp4_backend: Mxfp4MoeBackend,
     layer: torch.nn.Module,

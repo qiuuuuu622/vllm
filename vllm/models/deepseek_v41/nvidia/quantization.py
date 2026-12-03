@@ -40,6 +40,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kMxfp8Dynamic,
 )
+from vllm.model_executor.utils import is_weights_pre_processed
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
 
@@ -93,6 +94,7 @@ def bf16_mxfp8_linear_method_cls() -> type[ModelOptLinearMethod]:
         DecodeGemvPolicy,
         apply_decode_gemv,
         attach_decode_gemv,
+        restore_decode_gemv,
     )
     from vllm.model_executor.kernels.linear.mxfp8.emulation import (
         EmulationMxfp8LinearKernel,
@@ -110,7 +112,14 @@ def bf16_mxfp8_linear_method_cls() -> type[ModelOptLinearMethod]:
         """BF16 cuBLAS on the weights dequantized at load, and the FP8 GEMV
         on a packed copy of the FP8 weights for small decode steps."""
 
+        def restore_pre_processed_weights(self, layer: torch.nn.Module) -> None:
+            if self.config.bmm_batch_size is None:
+                restore_decode_gemv(layer, policy, super().apply_weights)
+
         def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+            if is_weights_pre_processed():
+                self.restore_pre_processed_weights(layer)
+                return
             weight, scales = layer.weight, layer.weight_scale
             assert isinstance(weight, torch.Tensor)
             assert isinstance(scales, torch.Tensor)

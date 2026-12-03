@@ -660,10 +660,25 @@ def daemon_serves_model(
 
 def get_draft_daemon_config(vllm_config: VllmConfig) -> VllmConfig | None:
     """VllmConfig for the draft daemon group"""
-    if not is_draft_model_cacheable(vllm_config.speculative_config):
+    speculative_config = vllm_config.speculative_config
+    if not is_draft_model_cacheable(speculative_config):
         return None
-    assert vllm_config.speculative_config is not None
-    return vllm_config.speculative_config.apply_draft_overrides(vllm_config)
+    assert speculative_config is not None
+    from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
+
+    if isinstance(speculative_config.speculator_config, DSparkSpeculatorConfig):
+        from vllm.v1.worker.gpu.spec_decode.dspark.utils import (
+            build_dspark_draft_vllm_config,
+        )
+
+        draft_vllm_config = build_dspark_draft_vllm_config(vllm_config)
+        draft_vllm_config.load_config = vllm_config.load_config
+        draft_vllm_config.parallel_config = replace(
+            draft_vllm_config.parallel_config,
+            pipeline_parallel_size=vllm_config.parallel_config.pipeline_parallel_size,
+        )
+        return draft_vllm_config
+    return speculative_config.apply_draft_overrides(vllm_config)
 
 
 def plan_local_ranks(parallel_config: ParallelConfig) -> range:

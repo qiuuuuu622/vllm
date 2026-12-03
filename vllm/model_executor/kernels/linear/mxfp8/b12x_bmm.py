@@ -286,12 +286,48 @@ class B12xMxfp8BmmLinearKernel(B12xMxfp8LinearKernel):
         assert weight_scale.ndim == 2
 
         packed = pack_grouped_mxfp8_weight(weight, weight_scale, num_groups=num_groups)
-        layer.b12x_mxfp8_packed_weight = reuse_packed_weight_storage(
+        packed = reuse_packed_weight_storage(
             getattr(layer, "b12x_mxfp8_packed_weight", None),
             packed,
         )
+        layer.b12x_mxfp8_packed_weight = packed
+        layer.register_buffer(
+            "_b12x_grouped_mxfp8_values", packed.values, persistent=False
+        )
+        layer.register_buffer(
+            "_b12x_grouped_mxfp8_scale_mma", packed.scale_mma, persistent=False
+        )
         replace_parameter(layer, "weight", weight.new_empty((0,)))
         replace_parameter(layer, "weight_scale", weight_scale.new_empty((0,)))
+        layer.b12x_warmup_provider = self
+
+    def restore_pre_processed_weights(self, layer: torch.nn.Module) -> None:
+        num_groups = self.config.bmm_batch_size or 1
+        if num_groups == 1:
+            super().restore_pre_processed_weights(layer)
+            return
+        values = getattr(layer, "_b12x_grouped_mxfp8_values", None)
+        scale_mma = getattr(layer, "_b12x_grouped_mxfp8_scale_mma", None)
+        if not isinstance(values, torch.Tensor) or not isinstance(
+            scale_mma, torch.Tensor
+        ):
+            raise ValueError(
+                "Pre-processed grouped b12x MXFP8 layer is missing "
+                "_b12x_grouped_mxfp8_values or _b12x_grouped_mxfp8_scale_mma."
+            )
+        if values.ndim != 3 or int(values.shape[2]) != num_groups:
+            raise ValueError(
+                f"Expected grouped b12x values with shape (N, K, {num_groups}), "
+                f"got {tuple(values.shape)}."
+            )
+        out_per_group, in_features, _ = map(int, values.shape)
+        layer.b12x_mxfp8_packed_weight = PackedGroupedMxfp8Weight(
+            values=values,
+            scale_mma=scale_mma,
+            num_groups=num_groups,
+            out_features=out_per_group,
+            in_features=in_features,
+        )
         layer.b12x_warmup_provider = self
 
     def get_b12x_warmup_unit(

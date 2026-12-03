@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from vllm.model_executor.utils import is_weights_pre_processed
 from vllm.utils.torch_utils import direct_register_custom_op, eager_bypass_custom_op
 
 if TYPE_CHECKING:
@@ -225,6 +226,33 @@ class _DecodeGemv:
 # The layers' copies, by `_DecodeGemv.index`; each layer holds its own.
 _GEMVS: list[weakref.ref[_DecodeGemv]] = []
 
+_DECODE_GEMV_BLOCKS_BUFFER = "_decode_gemv_blocks"
+_DECODE_GEMV_SCALES_BUFFER = "_decode_gemv_scales"
+
+
+def _register_decode_gemv(
+    layer: torch.nn.Module,
+    blocks: torch.Tensor,
+    block_scales: torch.Tensor,
+    policy: DecodeGemvPolicy,
+    fallback: Fallback,
+) -> _DecodeGemv:
+    layer.register_buffer(_DECODE_GEMV_BLOCKS_BUFFER, blocks, persistent=False)
+    layer.register_buffer(_DECODE_GEMV_SCALES_BUFFER, block_scales, persistent=False)
+    counters = torch.zeros(blocks.shape[0], dtype=torch.int32, device=blocks.device)
+    gemv = _DecodeGemv(
+        blocks,
+        block_scales,
+        counters,
+        policy,
+        fallback,
+        weakref.ref(layer),
+        len(_GEMVS),
+    )
+    _GEMVS.append(weakref.ref(gemv))
+    layer.decode_gemv = gemv
+    return gemv
+
 
 def pack_mxfp8_weight(
     weight: torch.Tensor, scales: torch.Tensor
@@ -291,18 +319,22 @@ def attach_decode_gemv(
         gemv.pairs = False
     elif packed is not None:
         blocks, block_scales = packed
-        counters = torch.zeros(blocks.shape[0], dtype=torch.int32, device=blocks.device)
-        gemv = _DecodeGemv(
-            blocks,
-            block_scales,
-            counters,
-            policy,
-            fallback,
-            weakref.ref(layer),
-            len(_GEMVS),
-        )
-        _GEMVS.append(weakref.ref(gemv))
-        layer.decode_gemv = gemv
+        _register_decode_gemv(layer, blocks, block_scales, policy, fallback)
+
+
+def restore_decode_gemv(
+    layer: torch.nn.Module,
+    policy: DecodeGemvPolicy,
+    fallback: Fallback,
+) -> bool:
+    """Rebuild `layer.decode_gemv` from pre-processed buffers exported by a
+    weight cache daemon, without repacking or allocating weight copies."""
+    blocks = layer._buffers.get(_DECODE_GEMV_BLOCKS_BUFFER)
+    block_scales = layer._buffers.get(_DECODE_GEMV_SCALES_BUFFER)
+    if blocks is None or block_scales is None:
+        return False
+    _register_decode_gemv(layer, blocks, block_scales, policy, fallback)
+    return True
 
 
 def apply_decode_gemv(layer: torch.nn.Module, x: torch.Tensor) -> torch.Tensor | None:
@@ -329,6 +361,9 @@ def pair_gate_up(layer: torch.nn.Module) -> bool:
     ):
         return False
     if not gemv.pairs:
+        if is_weights_pre_processed():
+            gemv.pairs = True
+            return True
         blocks, scales = pair_rows(gemv.blocks, gemv.scales)
         gemv.blocks.copy_(blocks)
         gemv.scales.copy_(scales)

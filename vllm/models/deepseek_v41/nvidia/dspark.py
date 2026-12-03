@@ -52,6 +52,7 @@ from vllm.model_executor.models.qwen3_dspark import (
     DSparkMarkovHead,
 )
 from vllm.model_executor.models.utils import extract_layer_index, maybe_prefix
+from vllm.model_executor.utils import is_weights_pre_processed
 from vllm.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_padding_mask,
@@ -256,6 +257,19 @@ class DSparkDeepseekV4Model(nn.Module):
                 config.hidden_size + config.dspark_markov_rank,
                 prefix=maybe_prefix(prefix, "confidence_head"),
             )
+
+    def process_weights_after_loading(self) -> None:
+        """Materialize plain tensor buffers created under meta init so all
+        draft layers sharing `topk_indices_buffer` see the device tensor."""
+        buffer = self.topk_indices_buffer
+        if not buffer.is_meta:
+            return
+        device = next((p.device for p in self.parameters() if p.is_cuda), None)
+        if device is None:
+            device = next((p.device for p in self.parameters() if not p.is_meta), None)
+        if device is None:
+            return
+        torch.utils.swap_tensors(buffer, torch.empty_like(buffer, device=device))
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         x = self.embed_tokens(input_ids)
@@ -683,6 +697,17 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
         return self._remap_dspark_name(name) is None
 
     def process_weights_after_loading(self) -> None:
+        sampler = getattr(self, "sample_sequential", None)
+        if isinstance(sampler, FusedMarkovSampler):
+            device = next((p.device for p in self.parameters() if p.is_cuda), None)
+            if device is None:
+                device = next(
+                    (p.device for p in self.parameters() if not p.is_meta), None
+                )
+            if device is not None:
+                sampler.materialize(device)
+        if is_weights_pre_processed():
+            return
         from vllm.model_executor.model_loader.weight_snapshot import (
             is_restoring_weight_snapshot,
         )

@@ -3420,8 +3420,16 @@ class ModelOptLinearMethod(LinearMethodBase):
 
     def process_weights_after_loading(self, layer) -> None:
         if self.spec.weight == kMxfp8Static and getattr(layer, "is_bmm", False):
+            weight_shape = (
+                (layer.weight.shape[-2], layer.weight.shape[-1])
+                if layer.weight.ndim >= 2
+                else (
+                    layer.output_size_per_partition,
+                    layer.input_size_per_partition,
+                )
+            )
             self.kernel = init_mxfp8_linear_kernel(
-                weight_shape=(layer.weight.shape[-2], layer.weight.shape[-1]),
+                weight_shape=weight_shape,
                 bmm_batch_size=layer.bmm_batch_size,
                 activation_quant_key=self.spec.activation,
             )
@@ -3438,6 +3446,8 @@ class ModelOptLinearMethod(LinearMethodBase):
                 logical_out = layer.output_size_per_partition
                 if logical_out % 128:
                     layer._pbwo_logical_out = logical_out
+            elif self.spec.weight == kMxfp8Static and self.kernel is not None:
+                self.kernel.restore_pre_processed_weights(layer)
             elif self.spec.weight == kInt8Static:
                 # Marlin requires an empty zero-point parameter for symmetric
                 # weight-only quantization. The daemon already exported the

@@ -167,6 +167,13 @@ class FusedMarkovSampler:
         # Every step's Markov embedding, which a confidence head reads.
         self.step_embeds = torch.empty(max_num_reqs, num_steps, rank, dtype=dtype)
 
+    def materialize(self, device: torch.device) -> None:
+        """Allocate scratch tensors on `device` when created under meta init."""
+        for attr in ("markov_embed", "partial_max", "partial_sum", "step_embeds"):
+            tensor = getattr(self, attr)
+            if tensor.is_meta:
+                setattr(self, attr, torch.empty_like(tensor, device=device))
+
     def __call__(self, spec, num_reqs: int, head_hidden: torch.Tensor) -> bool:
         model, n_spec = spec.model, spec.num_speculative_steps
         sample_hidden = head_hidden[spec.sample_indices[: num_reqs * n_spec]]

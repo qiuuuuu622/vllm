@@ -18,6 +18,7 @@ import torch
 from vllm.config import SpeculativeConfig, VllmConfig, replace, set_current_vllm_config
 from vllm.model_executor.models.interfaces import SupportsEagleBase
 from vllm.platforms import current_platform
+from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.eagle.config import EagleSpeculatorConfig
 
 if TYPE_CHECKING:
@@ -85,12 +86,28 @@ def export_model_attrs(model: Any) -> dict[str, bool]:
 
 def is_draft_model_cacheable(speculative_config: SpeculativeConfig | None) -> bool:
     """Whether the daemon serves the speculative draft as a separate role:
-    EAGLE-style drafts only. Other drafts keep loading from disk in the engine."""
-    return (
-        speculative_config is not None
-        and speculative_config.draft_model_config is not None
-        and isinstance(speculative_config.speculator_config, EagleSpeculatorConfig)
-    )
+    EAGLE-style drafts and DSpark drafts whose TP matches the target. Other
+    drafts keep loading from disk in the engine."""
+    if speculative_config is None or speculative_config.draft_model_config is None:
+        return False
+    speculator_config = speculative_config.speculator_config
+    if isinstance(speculator_config, EagleSpeculatorConfig):
+        return True
+    if isinstance(speculator_config, DSparkSpeculatorConfig):
+        target_pc = speculative_config.target_parallel_config
+        draft_pc = speculative_config.draft_parallel_config
+        if target_pc is not None and draft_pc is not None:
+            return draft_pc.tensor_parallel_size == target_pc.tensor_parallel_size
+        if (
+            target_pc is not None
+            and speculative_config.draft_tensor_parallel_size is not None
+        ):
+            return (
+                speculative_config.draft_tensor_parallel_size
+                == target_pc.tensor_parallel_size
+            )
+        return True
+    return False
 
 
 def format_daemon_role(is_draft: bool) -> DaemonRole:

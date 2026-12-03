@@ -39,7 +39,9 @@ from vllm.model_executor.layers.quantization.utils.humming import (
     humming_update_schema_hadamard_block_size,
     input_schema_to_quant_key,
     make_humming_moe_kernel,
+    prepare_humming_moe_configs_for_pre_processed,
     resolve_humming_layer_config,
+    retire_unused_humming_params,
     select_humming_moe_experts,
     weight_schema_to_quant_key,
 )
@@ -59,7 +61,7 @@ from vllm.model_executor.parameter import (
     PerTensorScaleParameter,
     RowvLLMParameter,
 )
-from vllm.model_executor.utils import set_weight_attrs
+from vllm.model_executor.utils import is_weights_pre_processed, set_weight_attrs
 
 if TYPE_CHECKING:
     from vllm.model_executor.models.utils import WeightsMapper
@@ -374,6 +376,8 @@ class HummingLayerQuantizationConfig(HummingConfig):
 
 
 class HummingLinearMethod(LinearMethodBase):
+    supports_pre_processed_weights = True
+
     def __init__(self, quant_config: HummingLayerQuantizationConfig):
         self.quant_config = quant_config
         self.weight_schema = quant_config.weight_schema
@@ -526,6 +530,48 @@ class HummingLinearMethod(LinearMethodBase):
         if layer.is_fallback:
             return None
 
+        if is_weights_pre_processed():
+            weight = getattr(layer, "weight", None)
+            if isinstance(weight, torch.Tensor) and weight.dtype in (
+                torch.float16,
+                torch.bfloat16,
+                torch.float32,
+            ):
+                layer.is_fallback = True
+                self.__class__ = UnquantizedLinearMethod  # type: ignore[assignment]
+                return None
+
+            self.weight_schema = (
+                self.force_weight_schema
+                or self.weight_schema.to_humming_schema(layer.param_dtype)
+            )
+            self.input_schema = check_and_fallback_input_schema(
+                weight_schema=self.weight_schema,
+                input_schema=self.input_schema,
+                param_dtype=layer.param_dtype,
+                allow_fallback=self.quant_config.allow_input_schema_fallback,
+            )
+            self.layer_config = _hm.prepare_layer_config(
+                shape_n=layer.output_partition_sizes_sum,
+                shape_k=layer.input_size_per_partition,
+                weight_schema=self.weight_schema,
+                input_schema=self.input_schema,
+                pad_n_to_multiple=256,
+                pad_k_to_multiple=128,
+                has_bias=layer.has_bias,
+                torch_dtype=layer.param_dtype,
+                device=layer.weight.device,
+            )
+            retire_unused_humming_params(
+                layer,
+                self.weight_schema,
+                self.input_schema,
+                layer_config=self.layer_config,
+            )
+            self.compute_config = get_humming_linear_compute_config()
+            self.locks = _hm.create_humming_locks(layer.weight.device)
+            return None
+
         # convert from checkpoint format to humming format
         is_humming_weight = isinstance(self.weight_schema, _hm.HummingWeightSchema)
         is_humming_input = isinstance(self.input_schema, _hm.HummingInputSchema)
@@ -624,6 +670,8 @@ class HummingLinearMethod(LinearMethodBase):
 
 
 class HummingMoEMethod(FusedMoEMethodBase):
+    supports_pre_processed_weights = True
+
     def __init__(
         self, quant_config: HummingLayerQuantizationConfig, moe: "FusedMoEConfig"
     ) -> None:
@@ -796,8 +844,14 @@ class HummingMoEMethod(FusedMoEMethodBase):
             return
         self.processed = True
 
-        # Convert weights to Humming kernel format
-        self.humming_configs = convert_to_humming_moe_kernel_format(
+        # Convert weights to Humming kernel format (or rebuild metadata only
+        # when weights are already pre-processed by a weight cache daemon).
+        prepare_fn = (
+            prepare_humming_moe_configs_for_pre_processed
+            if is_weights_pre_processed()
+            else convert_to_humming_moe_kernel_format
+        )
+        self.humming_configs = prepare_fn(
             layer=layer,
             sublayer_configs=layer.sublayer_configs,
             weight_schema=self.weight_schema,

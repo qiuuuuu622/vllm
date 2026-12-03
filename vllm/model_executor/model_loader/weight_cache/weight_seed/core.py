@@ -116,5 +116,5 @@ def get_mover(
             MooncakeMover,
         )
 
-        return MooncakeMover()
+        return MooncakeMover(device_index=device_index)
     raise ValueError(f"Unknown weight-cache seed backend {name!r}")
