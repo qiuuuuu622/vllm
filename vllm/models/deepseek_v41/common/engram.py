@@ -966,7 +966,9 @@ def can_share_engram_tables(layout: EngramLayout, block_size: int = 32) -> bool:
     return error is None
 
 
-def _allocate_huge_page_storage(num_bytes: int) -> torch.Tensor | None:
+def _allocate_huge_page_storage(
+    num_bytes: int,
+) -> tuple[torch.Tensor, int, int] | None:
     """Register prefaulted huge pages, or return None for pinned-memory fallback."""
     if sys.platform != "linux":
         return None
@@ -980,10 +982,13 @@ def _allocate_huge_page_storage(num_bytes: int) -> torch.Tensor | None:
         return None
 
     owner = np.frombuffer(mapping, dtype=np.uint8)
-    # Fault the pages in before CUDA pins them, so they can be huge.
+    # Fault the pages in before CUDA pins them, then collapse any small pages
+    # while they are still unpinned so process_weights_after_loading does not
+    # have to unregister and re-register the table.
     owner[:: mmap.PAGESIZE] = 0
     tensor = torch.from_numpy(owner)
     pointer = tensor.data_ptr()
+    huge, span = collapse_huge_pages(pointer, num_bytes)
     result = torch.cuda.cudart().cudaHostRegister(pointer, num_bytes, 0)
     if result.value != 0:
         logger.warning(
@@ -1000,7 +1005,7 @@ def _allocate_huge_page_storage(num_bytes: int) -> torch.Tensor | None:
             "CUDA did not recognize Engram registration; using pinned memory."
         )
         return None
-    return tensor
+    return tensor, huge, span
 
 
 class ParallelEngramEmbedding(nn.Module):
@@ -1018,6 +1023,7 @@ class ParallelEngramEmbedding(nn.Module):
     )
     _shared_memory: DPSharedEngramStorage | None = None
     _packed: torch.Tensor | None = None
+    _huge_page_coverage: tuple[int, int] | None = None
     # Whether huge pages back under 90% of `_packed` after collapse_huge_pages.
     _small_host_pages: bool = False
     packed_fp4: bool = False
@@ -1206,9 +1212,12 @@ class ParallelEngramEmbedding(nn.Module):
         if self.use_thp or current_platform.is_rocm():
             weight_bytes = self.part_num_embeddings * self.row_bytes
             scale_bytes = self.part_num_embeddings * scale_dim
-            packed = _allocate_huge_page_storage(weight_bytes + scale_bytes)
-            if packed is not None:
+            allocated = _allocate_huge_page_storage(weight_bytes + scale_bytes)
+            if allocated is not None:
+                packed, huge, span = allocated
                 self._packed = packed
+                self._huge_page_coverage = (huge, span)
+                self._small_host_pages = huge < 0.9 * packed.nbytes
                 return (
                     packed[:weight_bytes].view(weight_dtype).view(-1, self.row_bytes),
                     packed[weight_bytes:].view(-1, scale_dim),
@@ -1249,14 +1258,18 @@ class ParallelEngramEmbedding(nn.Module):
         if self._packed is None:
             return
         address, num_bytes = self._packed.data_ptr(), self._packed.nbytes
-        # Pinned, only pages that are already huge succeed: this counts them.
-        huge, span = collapse_huge_pages(address, num_bytes)
+        if self._huge_page_coverage is not None:
+            huge, span = self._huge_page_coverage
+        else:
+            # Pinned, only pages that are already huge succeed: this counts them.
+            huge, span = collapse_huge_pages(address, num_bytes)
         if huge < span:
             unpin_tensor(self._packed)
             try:
                 huge, span = collapse_huge_pages(address, num_bytes)
             finally:
                 pin_tensor(self._packed)
+        self._huge_page_coverage = (huge, span)
         self._small_host_pages = huge < 0.9 * num_bytes
         if self._small_host_pages:
             logger.warning(

@@ -1742,8 +1742,14 @@ class EngineCoreProc(EngineCore):
         return init_message.addresses
 
     @staticmethod
-    def run_engine_core(*args, dp_rank: int = 0, local_dp_rank: int = 0, **kwargs):
-        """Launch EngineCore busy loop in background process."""
+    def run_engine_core(
+        *args,
+        dp_rank: int = 0,
+        local_dp_rank: int = 0,
+        in_process: bool = False,
+        **kwargs,
+    ):
+        """Launch EngineCore busy loop in background process (or in-process)."""
         vllm_config: VllmConfig = kwargs["vllm_config"]
         if logging_config := getattr(vllm_config, "logging_config", None):
             configure_logging(logging_config)
@@ -1764,7 +1770,14 @@ class EngineCoreProc(EngineCore):
                 process_title = "EngineCore"
             set_process_title(process_title)
             maybe_init_worker_tracer("vllm.engine_core", "engine_core", process_title)
-            decorate_logs()
+            decorate_logs(process_title)
+            if in_process or envs.VLLM_WORKER_MULTIPROC_METHOD != "spawn":
+                numa_utils.apply_process_numa_binding(
+                    vllm_config,
+                    local_rank=0,
+                    dp_local_rank=local_dp_rank,
+                    process_kind="EngineCore",
+                )
             if parallel_config.numa_bind:
                 numa_utils.log_current_affinity_state(process_title)
 

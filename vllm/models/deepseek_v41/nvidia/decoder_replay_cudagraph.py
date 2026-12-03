@@ -5,6 +5,7 @@
 from collections.abc import Callable, Sequence
 from copy import copy
 from dataclasses import replace
+from weakref import WeakKeyDictionary
 
 import torch
 
@@ -24,6 +25,10 @@ class DecoderReplayCudaGraphManager(CudaGraphManager):
     """Breakable PIECEWISE graphs of the replay layers keyed by the replay batch's
     padded size, for microbatch `ubatch_idx`'s replay batch. They read the layer
     inputs from static buffers."""
+
+    _warmed_sizes_by_layers: WeakKeyDictionary[DecoderReplayLayers, set[int]] = (
+        WeakKeyDictionary()
+    )
 
     def __init__(
         self,
@@ -84,6 +89,19 @@ class DecoderReplayCudaGraphManager(CudaGraphManager):
             torch.zeros(self.max_num_tokens, *s, dtype=d, device=device)
             for s, d in zip(shapes, dtypes)
         ]
+
+    def _warmed_sizes(self) -> set[int]:
+        return self._warmed_sizes_by_layers.setdefault(self.layers, set())
+
+    def _should_warmup_for_capture(self, desc: BatchExecutionDescriptor) -> bool:
+        return desc.num_tokens not in self._warmed_sizes()
+
+    def _on_warmup_for_capture_complete(self, desc: BatchExecutionDescriptor) -> None:
+        self._warmed_sizes().add(desc.num_tokens)
+
+    def release_graphs(self) -> None:
+        super().release_graphs()
+        self._warmed_sizes().clear()
 
     def capture_replay_graphs(
         self,

@@ -254,6 +254,33 @@ def run_headless(args: argparse.Namespace):
         or vllm_config.observability_config.otlp_traces_endpoint is not None
     )
 
+    executor_class = Executor.get_class(vllm_config)
+    if (
+        local_engine_count == 1
+        and parallel_config.data_parallel_size == 1
+        and parallel_config.data_parallel_rank == 0
+    ):
+        from vllm.v1.engine.core import EngineCoreProc
+        from vllm.v1.engine.utils import _configure_uniproc_startup_threads
+
+        run_kwargs: dict[str, object] = {
+            "vllm_config": vllm_config,
+            "local_client": client_handshake_address is not None,
+            "handshake_address": handshake_address,
+            "executor_class": executor_class,
+            "collect_stats": collect_stats,
+            "dp_rank": 0,
+            "local_dp_rank": 0,
+            "in_process": True,
+        }
+        if client_handshake_address:
+            run_kwargs["client_handshake_address"] = client_handshake_address
+
+        with _configure_uniproc_startup_threads(executor_class, local_engine_count):
+            EngineCoreProc.run_engine_core(**run_kwargs)
+        logger.info("Shutting down.")
+        return
+
     # Create the engines.
     engine_manager = CoreEngineProcManager(
         local_engine_count=local_engine_count,
@@ -262,7 +289,7 @@ def run_headless(args: argparse.Namespace):
         vllm_config=vllm_config,
         local_client=client_handshake_address is not None,
         handshake_address=handshake_address,
-        executor_class=Executor.get_class(vllm_config),
+        executor_class=executor_class,
         collect_stats=collect_stats,
         client_handshake_address=client_handshake_address,
     )

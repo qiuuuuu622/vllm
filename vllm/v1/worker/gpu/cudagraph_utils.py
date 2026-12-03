@@ -445,6 +445,13 @@ class CudaGraphManager:
     def needs_capture(self) -> bool:
         return len(self._capture_descs) > 0
 
+    def _should_warmup_for_capture(self, desc: BatchExecutionDescriptor) -> bool:
+        """Whether to run an eager warmup pass before capturing `desc`."""
+        return True
+
+    def _on_warmup_for_capture_complete(self, desc: BatchExecutionDescriptor) -> None:
+        """Hook called after an eager warmup pass for `desc` succeeds."""
+
     def _warmup_for_capture(self, forward_fn: Callable[[CUDAGraphMode], None]) -> None:
         """Run the prepared forward eagerly before capturing this descriptor."""
         forward_fn(CUDAGraphMode.NONE)
@@ -498,9 +505,19 @@ class CudaGraphManager:
                 if is_global_first_rank():
                     descs = tqdm(descs, desc=f"{progress_bar_desc} ({mode.name})")
                 for desc in descs:
-                    # Prepare inputs and get forward function
-                    forward_fn = create_forward_fn(desc)
-                    self._warmup_for_capture(forward_fn)
+                    if self._should_warmup_for_capture(desc):
+                        # Prepare inputs and get forward function
+                        forward_fn = create_forward_fn(desc)
+                        self._warmup_for_capture(forward_fn)
+                        self._on_warmup_for_capture_complete(desc)
+                        if (
+                            desc.cg_mode != CUDAGraphMode.PIECEWISE
+                            or self.use_breakable_cg
+                        ):
+                            # Capture with fresh attention state.
+                            forward_fn = create_forward_fn(desc)
+                    else:
+                        forward_fn = create_forward_fn(desc)
 
                     # Capture
                     logger.debug(
@@ -508,45 +525,35 @@ class CudaGraphManager:
                         desc.cg_mode.name,
                         desc,
                     )
-                    if (
-                        desc.cg_mode == CUDAGraphMode.PIECEWISE
-                        and not self.use_breakable_cg
-                    ):
+                    if desc.cg_mode == CUDAGraphMode.PIECEWISE:
                         forward_fn(CUDAGraphMode.PIECEWISE)
-                    else:
-                        # Capture with fresh attention state.
-                        forward_fn = create_forward_fn(desc)
-                        if desc.cg_mode == CUDAGraphMode.PIECEWISE:
-                            forward_fn(CUDAGraphMode.PIECEWISE)
-                            continue
-                        assert desc not in self.graphs, (
-                            f"Graph already captured for {desc}"
-                        )
-                        graph = torch.cuda.CUDAGraph()
-                        # Sync offloader's copy stream before capture.
-                        # Ensure any pre-capture prefetches from offloader are complete.
-                        get_offloader().sync_prev_onload()
-                        if self._capture_mem_samples is not None:
-                            torch.accelerator.synchronize()
-                            free_before = torch.accelerator.get_memory_info()[0]
-                        with (
-                            capture_pool(self.pool, self.vllm_config) as pool,
-                            torch.cuda.graph(
-                                graph, pool, stream=self._capture_stream(desc)
-                            ),
-                        ):
-                            forward_fn(CUDAGraphMode.FULL)
-                            # Join offloader's copy stream after forward to avoid
-                            # unjoined stream error. The last layer's start_prefetch
-                            # forks copy_stream, but wait_prefetch only happens in
-                            # the next forward pass.
-                            get_offloader().join_after_forward()
-                        if self._capture_mem_samples is not None:
-                            torch.accelerator.synchronize()
-                            free_after = torch.accelerator.get_memory_info()[0]
-                            self._capture_mem_samples.append(free_before - free_after)
-                        self.graphs[desc] = graph
-                        compilation_counter.num_cudagraph_captured += 1
+                        continue
+                    assert desc not in self.graphs, f"Graph already captured for {desc}"
+                    graph = torch.cuda.CUDAGraph()
+                    # Sync offloader's copy stream before capture.
+                    # Ensure any pre-capture prefetches from offloader are complete.
+                    get_offloader().sync_prev_onload()
+                    if self._capture_mem_samples is not None:
+                        torch.accelerator.synchronize()
+                        free_before = torch.accelerator.get_memory_info()[0]
+                    with (
+                        capture_pool(self.pool, self.vllm_config) as pool,
+                        torch.cuda.graph(
+                            graph, pool, stream=self._capture_stream(desc)
+                        ),
+                    ):
+                        forward_fn(CUDAGraphMode.FULL)
+                        # Join offloader's copy stream after forward to avoid
+                        # unjoined stream error. The last layer's start_prefetch
+                        # forks copy_stream, but wait_prefetch only happens in
+                        # the next forward pass.
+                        get_offloader().join_after_forward()
+                    if self._capture_mem_samples is not None:
+                        torch.accelerator.synchronize()
+                        free_after = torch.accelerator.get_memory_info()[0]
+                        self._capture_mem_samples.append(free_before - free_after)
+                    self.graphs[desc] = graph
+                    compilation_counter.num_cudagraph_captured += 1
 
         self._graphs_captured = True
 

@@ -1290,3 +1290,99 @@ def test_cudagraph_candidates_skip_sizes_exceeding_max_model_len(monkeypatch):
     all_descs = [desc for descs in manager._capture_descs.values() for desc in descs]
     assert all(desc.num_tokens <= 448 for desc in all_descs)
     assert any(desc.num_tokens == 8 for desc in all_descs)
+
+
+def test_decoder_replay_skips_duplicate_warmup_across_ubatches(monkeypatch):
+    """Under DBO, ubatch 1 shares the same replay layers and sizes as ubatch 0
+    and skips repeating eager warmup before capturing."""
+    from vllm.models.deepseek_v41.decoder_replay_layers import (
+        DecoderReplayLayers,
+        ReplayBatch,
+    )
+    from vllm.models.deepseek_v41.nvidia.decoder_replay_cudagraph import (
+        DecoderReplayCudaGraphManager,
+    )
+
+    monkeypatch.setattr(
+        gpu_cudagraph_utils,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+    monkeypatch.setattr(
+        gpu_cudagraph_utils.current_platform,
+        "get_global_graph_pool",
+        lambda: object(),
+    )
+
+    @contextmanager
+    def fake_graph_capture(*args, **kwargs):
+        yield SimpleNamespace(stream=MagicMock())
+
+    monkeypatch.setattr(gpu_cudagraph_utils, "graph_capture", fake_graph_capture)
+    monkeypatch.setattr(gpu_cudagraph_utils, "is_global_first_rank", lambda: False)
+
+    compilation = CompilationConfig(
+        decoder_replay_cudagraph_capture_sizes=[4, 8],
+        use_breakable_cudagraph=True,
+    )
+    cfg = MagicMock(spec=VllmConfig)
+    cfg.compilation_config = compilation
+    cfg.scheduler_config = MagicMock(max_num_seqs=2, max_num_batched_tokens=64)
+    cfg.model_config.hf_config = MagicMock(hc_mult=2, hidden_size=8)
+    cfg.model_config.dtype = torch.float32
+    cfg.model_config.max_model_len = 64
+    cfg.kernel_config.moe_backend = "humming"
+    cfg.parallel_config = ParallelConfig()
+    cfg.speculative_config = None
+    cfg.num_speculative_tokens = 0
+    cfg.use_cumem_cudagraph_pool = False
+
+    calls: list[tuple[int, CUDAGraphMode, int]] = []
+    layers = DecoderReplayLayers(4, lambda *a: a, MagicMock(), set(), "swa")
+    m0 = DecoderReplayCudaGraphManager(cfg, torch.device("cpu"), layers, ubatch_idx=0)
+    m1 = DecoderReplayCudaGraphManager(cfg, torch.device("cpu"), layers, ubatch_idx=1)
+
+    for idx, mgr in enumerate((m0, m1)):
+
+        def make_runner(ubatch_idx: int):
+            def runner(*inputs):
+                from vllm.forward_context import get_forward_context
+
+                mode = get_forward_context().cudagraph_runtime_mode
+                calls.append((ubatch_idx, mode, inputs[0].shape[0]))
+                return inputs
+
+            return runner
+
+        mgr.breakable_cg_runner = make_runner(idx)  # type: ignore[assignment]
+
+    from dataclasses import dataclass
+
+    @dataclass
+    class _FakeForwardContext:
+        cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE
+
+    def prepare(desc, ubatch_idx: int):
+        fc = _FakeForwardContext(cudagraph_runtime_mode=CUDAGraphMode.NONE)
+        layers.set_replay_batch(
+            ReplayBatch(torch.arange(desc.num_tokens), fc), ubatch_idx
+        )
+
+    m0.capture_replay_graphs(lambda d: prepare(d, 0))
+    m1.capture_replay_graphs(lambda d: prepare(d, 1))
+
+    m0_warmups = [c for c in calls if c[0] == 0 and c[1] == CUDAGraphMode.NONE]
+    m0_captures = [c for c in calls if c[0] == 0 and c[1] == CUDAGraphMode.PIECEWISE]
+    m1_warmups = [c for c in calls if c[0] == 1 and c[1] == CUDAGraphMode.NONE]
+    m1_captures = [c for c in calls if c[0] == 1 and c[1] == CUDAGraphMode.PIECEWISE]
+
+    assert len(m0_warmups) == 2
+    assert len(m0_captures) == 2
+    assert m1_warmups == []
+    assert len(m1_captures) == 2
+
+    # release_graphs clears warmed sizes so a subsequent recapture re-warms.
+    m1.release_graphs()
+    calls.clear()
+    m1.capture_replay_graphs(lambda d: prepare(d, 1))
+    assert len([c for c in calls if c[1] == CUDAGraphMode.NONE]) == 2

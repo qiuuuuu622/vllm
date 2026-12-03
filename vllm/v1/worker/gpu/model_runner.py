@@ -1208,9 +1208,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.aux_output_connector = get_aux_output_connector(
                 self.model, self.vllm_config
             )
+        cache_config = getattr(self.vllm_config, "cache_config", None)
+        compilation_config = getattr(self.vllm_config, "compilation_config", None)
+        kv_memory_pinned = bool(
+            cache_config is not None and cache_config.kv_cache_memory_bytes
+        )
         if self.supports_mm_inputs and self.is_first_pp_rank:
             mm_config = self.model_config.multimodal_config
-            if mm_config is not None and not mm_config.skip_mm_profiling:
+            compile_mm_encoder = bool(
+                compilation_config is not None and compilation_config.compile_mm_encoder
+            )
+            if (
+                mm_config is not None
+                and not mm_config.skip_mm_profiling
+                and (not kv_memory_pinned or compile_mm_encoder)
+            ):
                 mm_budget = MultiModalBudget(
                     self.vllm_config, self.mm_registry, enable_cache=False
                 )

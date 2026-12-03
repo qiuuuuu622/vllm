@@ -4,6 +4,7 @@
 dump exclusion."""
 
 import ctypes
+import errno
 import math
 import mmap
 
@@ -135,9 +136,12 @@ def huge_page_bytes() -> int:
         return mmap.PAGESIZE
 
 
-def collapse_huge_pages(address: int, num_bytes: int) -> tuple[int, int]:
-    """MADV_COLLAPSE `[address, address + num_bytes)` one huge page at a time,
-    so a page that cannot collapse does not stop the rest.
+def collapse_huge_pages(
+    address: int, num_bytes: int, *, chunk_bytes: int = 256 << 20
+) -> tuple[int, int]:
+    """MADV_COLLAPSE `[address, address + num_bytes)` using chunked bisection so
+    healthy ranges take O(N/chunk) syscalls while a single uncollapsible page
+    does not stop the rest.
 
     Returns the bytes that huge pages back afterwards and the bytes of the
     aligned huge pages in the range. A page already huge succeeds as is; pinned
@@ -146,11 +150,31 @@ def collapse_huge_pages(address: int, num_bytes: int) -> tuple[int, int]:
     size = huge_page_bytes()
     first = -(-address // size) * size
     end = (address + num_bytes) // size * size
+    if end <= first:
+        return 0, 0
     libc = ctypes.CDLL(None, use_errno=True)
     libc.madvise.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
-    huge = sum(
-        size
-        for start in range(first, end, size)
-        if libc.madvise(start, size, MADV_COLLAPSE) == 0
-    )
-    return huge, max(end - first, 0)
+    step = max(size, (chunk_bytes // size) * size)
+
+    def _collapse_range(start: int, length: int) -> int:
+        if libc.madvise(start, length, MADV_COLLAPSE) == 0:
+            return length
+        if ctypes.get_errno() in (errno.EINVAL, errno.ENOSYS) or length <= size:
+            return 0
+        mid = (length // size // 2) * size
+        return _collapse_range(start, mid) + _collapse_range(start + mid, length - mid)
+
+    huge = 0
+    for start in range(first, end, step):
+        length = min(step, end - start)
+        if libc.madvise(start, length, MADV_COLLAPSE) == 0:
+            huge += length
+            continue
+        if ctypes.get_errno() in (errno.EINVAL, errno.ENOSYS):
+            break
+        if length > size:
+            mid = (length // size // 2) * size
+            huge += _collapse_range(start, mid) + _collapse_range(
+                start + mid, length - mid
+            )
+    return huge, end - first

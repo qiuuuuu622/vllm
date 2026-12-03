@@ -471,3 +471,233 @@ def test_snapshot_collects_slotted_dataclass_and_inherited_slots():
         "attn/extra.base_t",
         "attn/extra.child_t",
     ]
+
+
+def test_restore_context_and_dspark_role():
+    from vllm.model_executor.model_loader import weight_snapshot as ws
+
+    assert "dspark" in ws._SNAPSHOT_DRAFT_ROLES
+    assert not ws.is_restoring_weight_snapshot()
+    with ws.weight_snapshot_restore_context():
+        assert ws.is_restoring_weight_snapshot()
+        with ws.weight_snapshot_restore_context():
+            assert ws.is_restoring_weight_snapshot()
+        assert ws.is_restoring_weight_snapshot()
+    assert not ws.is_restoring_weight_snapshot()
+
+
+def test_dummy_loader_skip_fill_weights_zeros_online_quant_only(monkeypatch):
+    from vllm.config.load import LoadConfig
+    from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
+    from vllm.model_executor.model_loader.reload.types import LayerReloadingInfo
+
+    class FakeModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = nn.Parameter(torch.full((4, 4), 7.0))
+            self.quant_sub = nn.Module()
+            self.quant_sub.weight = nn.Parameter(torch.full((4, 4), float("nan")))
+
+    model = FakeModel()
+    filled: list[torch.Tensor] = []
+    monkeypatch.setattr(
+        "vllm.model_executor.model_loader.dummy_loader.initialize_single_dummy_weight",
+        lambda param, **kw: filled.append(param),
+    )
+
+    class FakeInfo(LayerReloadingInfo):
+        def __init__(self, can: bool):
+            self._can = can
+
+        def can_load(self) -> bool:
+            return self._can
+
+        def reset(self) -> None:
+            self._can = False
+
+    monkeypatch.setattr(
+        "vllm.model_executor.model_loader.dummy_loader.get_layerwise_info",
+        lambda layer: FakeInfo(layer is model.quant_sub),
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.model_loader.dummy_loader.materialize_layer",
+        lambda layer, info: None,
+    )
+
+    loader = DummyModelLoader(LoadConfig(), fill_weights=False)
+    loader.load_weights(model, model_config=SimpleNamespace())
+
+    assert filled == []
+    assert torch.equal(model.weight, torch.full((4, 4), 7.0))
+    assert torch.equal(model.quant_sub.weight, torch.zeros((4, 4)))
+
+    # Structural dummy fill sets explicit dummy_weight_value and non-CPU E8M0 scales.
+    from vllm.model_executor.model_loader.weight_utils import _DUMMY_E8M0_SCALE_BYTE
+
+    val_param = nn.Parameter(torch.zeros((2, 2)))
+    val_param.dummy_weight_value = 3.5  # type: ignore[attr-defined]
+    DummyModelLoader._fill_structural_dummy_tensor(val_param, name="val")
+    assert torch.equal(val_param, torch.full((2, 2), 3.5))
+
+    cpu_scale = torch.full((4, 4), 9, dtype=torch.uint8)
+    DummyModelLoader._fill_structural_dummy_tensor(cpu_scale, name="weight_scale_inv")
+    assert torch.equal(cpu_scale, torch.full((4, 4), 9, dtype=torch.uint8))
+
+    class _FakeCudaScale(torch.Tensor):
+        @property
+        def device(self):
+            return torch.device("cuda", 0)
+
+    gpu_scale = torch.full((4, 4), 255, dtype=torch.uint8).as_subclass(_FakeCudaScale)
+    DummyModelLoader._fill_structural_dummy_tensor(gpu_scale, name="weight_scale")
+    assert torch.equal(
+        gpu_scale.as_subclass(torch.Tensor),
+        torch.full((4, 4), _DUMMY_E8M0_SCALE_BYTE, dtype=torch.uint8),
+    )
+
+
+def test_evict_checkpoint_uses_safetensors_index_without_safe_open(
+    tmp_path, monkeypatch
+):
+    import json
+
+    from vllm.model_executor.model_loader import weight_utils
+
+    shard_a = tmp_path / "model-00001-of-00002.safetensors"
+    shard_b = tmp_path / "model-00002-of-00002.safetensors"
+    shard_a.write_bytes(b"a" * 16)
+    shard_b.write_bytes(b"b" * 32)
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "model.layers.0.weight": shard_a.name,
+                    "engram.table.weight": shard_b.name,
+                }
+            }
+        )
+    )
+
+    evicted_inodes: list[int] = []
+
+    def fake_fadvise(fd, offset, length, advice):
+        evicted_inodes.append(os.fstat(fd).st_ino)
+
+    monkeypatch.setattr(os, "posix_fadvise", fake_fadvise)
+    monkeypatch.setattr(
+        weight_utils,
+        "_holds_weight",
+        lambda *a, **kw: (_ for _ in ()).throw(
+            AssertionError("_holds_weight should not open indexed shards")
+        ),
+    )
+
+    weight_utils._evict_checkpoint(
+        str(tmp_path),
+        None,
+        None,
+        keep_weights=lambda name: name == "engram.table.weight",
+    )
+    assert evicted_inodes == [shard_a.stat().st_ino]
+
+
+def test_load_blobs_concurrent_cpu_and_non_contiguous(tmp_path, monkeypatch):
+    import hashlib
+
+    from vllm.model_executor.model_loader import weight_snapshot_store as store
+
+    # Force multi-chunk concurrent CPU reads.
+    monkeypatch.setattr(store, "_CPU_READ_CHUNK", 1024)
+    (tmp_path / "blobs").mkdir(parents=True, exist_ok=True)
+
+    t_contig = torch.arange(2048, dtype=torch.float32).reshape(32, 64)
+    t_strided = torch.arange(512, dtype=torch.int64).reshape(16, 32).t()
+    assert not t_strided.is_contiguous()
+
+    entries = []
+    for key, src in (("contig", t_contig), ("strided", t_strided)):
+        raw = bytes(store.byte_view(src).numpy())
+        digest = hashlib.sha256(raw).hexdigest()
+        store.blob_path(tmp_path, digest).write_bytes(raw)
+        entries.append(
+            store.SnapshotTensor(
+                key=key,
+                device="cpu",
+                shape=list(src.shape),
+                stride=list(src.stride()),
+                dtype=str(src.dtype),
+                nbytes=len(raw),
+                digest=digest,
+            )
+        )
+    manifest = store.SnapshotManifest(
+        schema=store.SCHEMA,
+        name="test",
+        tensors=entries,
+        scales={},
+        model_attrs={},
+        identity={},
+    )
+
+    dst_contig = torch.empty_like(t_contig)
+    dst_strided = torch.empty_like(t_strided)
+    store.load_blobs(tmp_path, manifest, [dst_contig, dst_strided])
+    assert torch.equal(dst_contig, t_contig)
+    assert torch.equal(dst_strided, t_strided)
+
+
+def test_collapse_huge_pages_chunked_bisection_and_einval_short_circuit(monkeypatch):
+    import ctypes
+    import errno
+
+    from vllm.utils import host_memory
+
+    huge_page = 2 << 20
+    calls: list[tuple[int, int]] = []
+
+    class FakeLibc:
+        def __init__(self, fail_offset: int | None = None, err: int = errno.ENOMEM):
+            class _Madvise:
+                def __call__(self, addr, length, advice):
+                    calls.append((addr, length))
+                    if fail_offset is not None and addr <= fail_offset < addr + length:
+                        ctypes.set_errno(err)
+                        return -1
+                    return 0
+
+            self.madvise = _Madvise()
+
+    monkeypatch.setattr(host_memory, "huge_page_bytes", lambda: huge_page)
+
+    base = huge_page * 16
+    total = huge_page * 10  # 20 MiB
+
+    # Happy path: entire region in one madvise call.
+    calls.clear()
+    monkeypatch.setattr(host_memory.ctypes, "CDLL", lambda *a, **kw: FakeLibc())
+    collapsed, total_bytes = host_memory.collapse_huge_pages(base, total)
+    assert (collapsed, total_bytes) == (total, total)
+    assert len(calls) == 1
+
+    # Single bad huge page: bisects down without scanning every page individually.
+    calls.clear()
+    bad_addr = base + huge_page * 3
+    monkeypatch.setattr(
+        host_memory.ctypes,
+        "CDLL",
+        lambda *a, **kw: FakeLibc(bad_addr, errno.ENOMEM),
+    )
+    collapsed, total_bytes = host_memory.collapse_huge_pages(base, total)
+    assert (collapsed, total_bytes) == (huge_page * 9, total)
+    assert len(calls) < 10
+
+    # EINVAL (unsupported kernel): exits immediately after first call.
+    calls.clear()
+    monkeypatch.setattr(
+        host_memory.ctypes,
+        "CDLL",
+        lambda *a, **kw: FakeLibc(base, errno.EINVAL),
+    )
+    collapsed, total_bytes = host_memory.collapse_huge_pages(base, total)
+    assert (collapsed, total_bytes) == (0, total)
+    assert len(calls) == 1

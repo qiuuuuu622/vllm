@@ -33,9 +33,10 @@ def test_unique_filepath():
     assert len(list(Path(temp_dir).glob("*.txt"))) == 10
 
 
+@pytest.mark.parametrize("in_process_numa", [True, False])
 @pytest.mark.parametrize("start_method", [None, "fork"])
 @pytest.mark.parametrize(
-    "numa_args, force_spawn",
+    "numa_args, has_numa_flag",
     [
         (["--numa-bind"], True),
         (["--numa-bind-nodes", "0"], True),
@@ -49,12 +50,19 @@ def test_unique_filepath():
         (["--no-numa-bind"], False),
     ],
 )
-def test_numa_bind_cli_start_method(monkeypatch, start_method, numa_args, force_spawn):
+def test_numa_bind_cli_start_method(
+    monkeypatch, in_process_numa, start_method, numa_args, has_numa_flag
+):
+    from vllm.utils import numa_utils
+
     if start_method is None:
         monkeypatch.delenv("VLLM_WORKER_MULTIPROC_METHOD", raising=False)
     else:
         monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", start_method)
     monkeypatch.setattr(sys, "argv", ["vllm", "serve", *numa_args])
+    monkeypatch.setattr(
+        numa_utils, "supports_in_process_numa_binding", lambda: in_process_numa
+    )
     for check in (
         "is_in_ray_actor",
         "cuda_is_initialized",
@@ -64,6 +72,7 @@ def test_numa_bind_cli_start_method(monkeypatch, start_method, numa_args, force_
         monkeypatch.setattr(system_utils, check, lambda: False)
 
     _maybe_force_spawn()
+    force_spawn = has_numa_flag and not in_process_numa
     expected_method = "spawn" if force_spawn else start_method
     assert os.environ.get("VLLM_WORKER_MULTIPROC_METHOD") == expected_method
 
