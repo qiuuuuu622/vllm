@@ -10,6 +10,9 @@ GPU copies are adapted from vllm-project/vllm#65981.
 
 import hashlib
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -68,6 +71,24 @@ _SNAPSHOT_LOAD_FORMATS = {
     "instanttensor",
     "fastsafetensors",
 }
+_SNAPSHOT_DRAFT_ROLES = ("dflash", "mtp", "dspark")
+_IN_WEIGHT_SNAPSHOT_RESTORE: ContextVar[bool] = ContextVar(
+    "vllm_in_weight_snapshot_restore", default=False
+)
+
+
+def is_restoring_weight_snapshot() -> bool:
+    """Whether the current thread is building a model skeleton for snapshot restore."""
+    return _IN_WEIGHT_SNAPSHOT_RESTORE.get()
+
+
+@contextmanager
+def weight_snapshot_restore_context() -> Iterator[None]:
+    token = _IN_WEIGHT_SNAPSHOT_RESTORE.set(True)
+    try:
+        yield
+    finally:
+        _IN_WEIGHT_SNAPSHOT_RESTORE.reset(token)
 
 
 class _WorldRanks:
@@ -168,12 +189,16 @@ def _restore(model: nn.Module, path: Path, manifest: SnapshotManifest) -> None:
     )
 
 
-def _prefetch_draft_shards(config: VllmConfig) -> None:
+def _prefetch_draft_shards(config: VllmConfig, snapshot_root: str) -> None:
     load_config = config.load_config
     if load_config.safetensors_load_strategy != "prefetch":
         return
     checkpoint = shared_dspark_checkpoint(config)
     if checkpoint is None:
+        return
+    world = get_world_group()
+    draft_dir = Path(snapshot_root) / "dspark"
+    if draft_dir.is_dir() and any(draft_dir.glob(f"*-rank{world.rank}.json")):
         return
     files = sorted(str(p) for p in Path(checkpoint).glob("*.safetensors"))
     draft_files = filter_safetensors_files_by_weight_name(
@@ -181,7 +206,7 @@ def _prefetch_draft_shards(config: VllmConfig) -> None:
     )
     if 0 < len(draft_files) < len(files):
         # Wait for all ranks to finish the checkpoint eviction in model init.
-        get_world_group().barrier()
+        world.barrier()
         logger.info_once(
             "Prefetching %d DSpark shards during target snapshot restore",
             len(draft_files),
@@ -205,7 +230,7 @@ def load_model_snapshot(
     role = str(spec.method) if is_draft and spec is not None else "target"
     if (
         loader.load_config.load_format not in _SNAPSHOT_LOAD_FORMATS
-        or (is_draft and role not in ("dflash", "mtp"))
+        or (is_draft and role not in _SNAPSHOT_DRAFT_ROLES)
         or (not is_draft and model_config is not config.model_config)
     ):
         return loader.load_model(config, model_config, prefix)
@@ -239,9 +264,10 @@ def load_model_snapshot(
     if all_reduce_int(world.cpu_group, int(manifest is not None)):
         assert manifest is not None
         start = time.perf_counter()
-        DummyModelLoader(LoadConfig(load_format="dummy")).load_into(
-            model, config, model_config
-        )
+        with weight_snapshot_restore_context():
+            DummyModelLoader(
+                LoadConfig(load_format="dummy"), fill_weights=False
+            ).load_into(model, config, model_config)
         bind_model_loader(model, loader)
         logger.info(
             "Weight snapshot %s model built in %.2f s",
@@ -249,7 +275,7 @@ def load_model_snapshot(
             time.perf_counter() - start,
         )
         if not is_draft:
-            _prefetch_draft_shards(config)
+            _prefetch_draft_shards(config, root)
         _restore(model, path, manifest)
         return model
 

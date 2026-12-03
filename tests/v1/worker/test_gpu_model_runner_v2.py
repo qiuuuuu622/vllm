@@ -27,7 +27,7 @@ from vllm.config import (
     SpeculativeConfig,
     VllmConfig,
 )
-from vllm.config.compilation import CUDAGraphMode
+from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
@@ -836,3 +836,80 @@ def test_speculator_request_hooks(gpu_model_runner_for_requests):
     runner.finish_requests(scheduler_output)
 
     assert events == [("add", "a"), ("add", "b"), ("finished", "a")]
+
+
+@pytest.mark.parametrize(
+    (
+        "kv_cache_memory_bytes",
+        "comp_mode",
+        "compile_mm_encoder",
+        "max_loras",
+        "expected_tokens",
+        "expect_mm_profile",
+    ),
+    [
+        (1024, CompilationMode.NONE, False, None, 1, False),
+        (1024, CompilationMode.NONE, False, 4, 4, False),
+        (1024, CompilationMode.NONE, True, None, 1, True),
+        (1024, CompilationMode.VLLM_COMPILE, False, None, 16384, False),
+        (None, CompilationMode.NONE, False, None, 16384, True),
+    ],
+)
+def test_profile_run_minimal_tokens_when_kv_memory_pinned(
+    monkeypatch,
+    kv_cache_memory_bytes,
+    comp_mode,
+    compile_mm_encoder,
+    max_loras,
+    expected_tokens,
+    expect_mm_profile,
+):
+    dummy_tokens: list[int] = []
+    mm_profiled: list[bool] = []
+
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    monkeypatch.setattr(
+        "vllm.v1.worker.gpu.model_runner.MultiModalBudget",
+        lambda *a, **kw: SimpleNamespace(
+            get_dummy_encoder_profile_inputs=lambda: ["img"]
+        ),
+    )
+
+    runner = GPUModelRunner.__new__(GPUModelRunner)
+    runner.vllm_config = SimpleNamespace(
+        aux_output_config=SimpleNamespace(enabled=False),
+        cache_config=SimpleNamespace(kv_cache_memory_bytes=kv_cache_memory_bytes),
+        compilation_config=SimpleNamespace(
+            mode=comp_mode, compile_mm_encoder=compile_mm_encoder
+        ),
+    )
+    runner.model_config = SimpleNamespace(
+        multimodal_config=SimpleNamespace(skip_mm_profiling=False)
+    )
+    runner.lora_config = (
+        SimpleNamespace(max_loras=max_loras) if max_loras is not None else None
+    )
+    runner.supports_mm_inputs = True
+    runner.is_first_pp_rank = True
+    runner.is_last_pp_rank = False
+    runner.max_num_tokens = 16384
+    runner.mm_registry = None
+    runner.encoder_cache = None
+    runner.pooling_runner = None
+    runner.ec_connector = NO_OP_EC_CONNECTOR
+    runner.model_state = SimpleNamespace(
+        encoder_runner=SimpleNamespace(
+            profile_encoder_cache=lambda inputs, budget: mm_profiled.append(True)
+        )
+    )
+
+    def _fake_dummy_run(num_tokens: int, **kw):
+        dummy_tokens.append(num_tokens)
+        return None, None
+
+    monkeypatch.setattr(runner, "_dummy_run", _fake_dummy_run)
+
+    runner.profile_run()
+
+    assert dummy_tokens == [expected_tokens]
+    assert bool(mm_profiled) is expect_mm_profile

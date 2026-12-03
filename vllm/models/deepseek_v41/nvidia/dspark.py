@@ -683,8 +683,15 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
         return self._remap_dspark_name(name) is None
 
     def process_weights_after_loading(self) -> None:
+        from vllm.model_executor.model_loader.weight_snapshot import (
+            is_restoring_weight_snapshot,
+        )
+
         # The target left the shards holding draft weights in the page cache
         # for this load (`DeepseekV41LLMForCausalLM.process_weights_after_loading`).
+        # On a snapshot hit, the draft shards were never read.
+        if is_restoring_weight_snapshot():
+            return
         engram_config = self.vllm_config.engram_config
         if engram_config and engram_config.use_thp:
             checkpoint = shared_dspark_checkpoint(self.vllm_config)

@@ -1208,9 +1208,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.aux_output_connector = get_aux_output_connector(
                 self.model, self.vllm_config
             )
+        cache_config = getattr(self.vllm_config, "cache_config", None)
+        compilation_config = getattr(self.vllm_config, "compilation_config", None)
+        kv_memory_pinned = bool(
+            cache_config is not None and cache_config.kv_cache_memory_bytes
+        )
         if self.supports_mm_inputs and self.is_first_pp_rank:
             mm_config = self.model_config.multimodal_config
-            if mm_config is not None and not mm_config.skip_mm_profiling:
+            compile_mm_encoder = bool(
+                compilation_config is not None and compilation_config.compile_mm_encoder
+            )
+            if (
+                mm_config is not None
+                and not mm_config.skip_mm_profiling
+                and (not kv_memory_pinned or compile_mm_encoder)
+            ):
                 mm_budget = MultiModalBudget(
                     self.vllm_config, self.mm_registry, enable_cache=False
                 )
@@ -1219,8 +1231,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     dummy_mm_inputs, mm_budget
                 )
 
+        # When KV cache memory is pinned and torch.compile is off, avoid a
+        # full max_num_tokens dummy prefill; a minimal forward still triggers
+        # lazy runtime initialization.
+        profile_num_tokens = self.max_num_tokens
+        if (
+            kv_memory_pinned
+            and compilation_config is not None
+            and compilation_config.mode == CompilationMode.NONE
+        ):
+            lora_config = getattr(self, "lora_config", None)
+            min_tokens = lora_config.max_loras if lora_config is not None else 1
+            profile_num_tokens = min(self.max_num_tokens, max(1, min_tokens))
+
         hidden_states, sample_hidden_states = self._dummy_run(
-            self.max_num_tokens,
+            profile_num_tokens,
             skip_attn=True,
             is_profile=True,
             randomize_inputs=randomize_inputs,

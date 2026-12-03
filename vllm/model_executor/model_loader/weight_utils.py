@@ -932,19 +932,33 @@ def _evict_checkpoint(
         dropped_bytes = 0
         paths = set(checkpoint_dir.glob("*.safetensors"))
         # The index may list shards in a subdirectory, like tensors/.
-        try:
-            index_files = get_safetensors_files_in_index(
-                str(checkpoint_dir), SAFE_WEIGHTS_INDEX_NAME
-            )
-        except Exception as exc:
-            logger.warning(
-                "Could not read the safetensors index in %s: %s", checkpoint_dir, exc
-            )
-            index_files = None
-        paths.update(Path(f) for f in index_files or () if os.path.isfile(f))
+        indexed_shards: set[Path] = set()
+        kept_indexed_shards: set[Path] = set()
+        index_path = checkpoint_dir / SAFE_WEIGHTS_INDEX_NAME
+        if index_path.is_file():
+            try:
+                with index_path.open("rb") as f:
+                    weight_map = json.load(f).get("weight_map")
+                if isinstance(weight_map, dict):
+                    for weight_name, shard_rel in weight_map.items():
+                        shard_path = (checkpoint_dir / shard_rel).resolve()
+                        if shard_path.is_file():
+                            indexed_shards.add(shard_path)
+                            if keep_weights is not None and keep_weights(weight_name):
+                                kept_indexed_shards.add(shard_path)
+            except Exception as exc:
+                logger.warning(
+                    "Could not read the safetensors index in %s: %s",
+                    checkpoint_dir,
+                    exc,
+                )
+        paths = {p.resolve() for p in paths} | indexed_shards
         for path in paths:
-            if keep_weights is not None and _holds_weight(path, keep_weights):
-                continue
+            if keep_weights is not None:
+                if path in kept_indexed_shards:
+                    continue
+                if path not in indexed_shards and _holds_weight(path, keep_weights):
+                    continue
             try:
                 with path.open("rb") as file:
                     os.posix_fadvise(file.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)

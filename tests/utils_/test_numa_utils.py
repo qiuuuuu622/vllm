@@ -814,13 +814,12 @@ def _raise_probe_error():
 @pytest.mark.parametrize(
     ("start_method", "detect", "assigned_gpus"),
     [
-        ("fork", lambda: [0], None),
         ("spawn", lambda: None, None),
         ("spawn", lambda: [], None),
         ("spawn", _raise_probe_error, None),
         ("spawn", lambda: [0, 1], [1]),
     ],
-    ids=["fork", "no-topology", "no-visible-gpus", "probe-raises", "device-ids"],
+    ids=["no-topology", "no-visible-gpus", "probe-raises", "device-ids"],
 )
 def test_configure_subprocess_auto_falls_back_to_unbound(
     monkeypatch, start_method, detect, assigned_gpus
@@ -1004,6 +1003,7 @@ def test_explicit_numa_requires_detectable_topology(monkeypatch):
 
 @pytest.mark.parametrize("numa_bind", [False, True])
 def test_explicit_numa_handles_missing_numactl(monkeypatch, numa_bind):
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     monkeypatch.setattr("shutil.which", lambda name: None)
     vllm_config = _make_config(numa_bind=numa_bind, numa_bind_nodes=[0])
     if numa_bind:
@@ -1015,6 +1015,87 @@ def test_explicit_numa_handles_missing_numactl(monkeypatch, numa_bind):
     else:
         with numa_utils.configure_subprocess(vllm_config, local_rank=0):
             assert numa_utils._NUMACTL_ARGS_ENV not in os.environ
+
+
+def test_configure_subprocess_fork_defers_to_in_process_binding(monkeypatch):
+    import multiprocessing
+
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "fork")
+    monkeypatch.setattr("shutil.which", lambda name: None)
+    monkeypatch.setattr(numa_utils, "supports_in_process_numa_binding", lambda: True)
+    vllm_config = _make_config(numa_bind=True, numa_bind_nodes=[0, 1])
+    before = multiprocessing.spawn.get_executable()
+    with numa_utils.configure_subprocess(vllm_config, local_rank=1):
+        assert multiprocessing.spawn.get_executable() == before
+        assert numa_utils._NUMACTL_ARGS_ENV not in os.environ
+
+
+def test_auto_numa_fork_falls_back_without_in_process_support(monkeypatch):
+    _patch_auto_numa(monkeypatch, "fork", lambda: [0])
+    monkeypatch.setattr(numa_utils, "supports_in_process_numa_binding", lambda: False)
+    vllm_config = _make_config(numa_bind=None)
+    with numa_utils.configure_subprocess(vllm_config, local_rank=0):
+        assert numa_utils._NUMACTL_ARGS_ENV not in os.environ
+    assert vllm_config.parallel_config.numa_bind is False
+
+
+def test_apply_process_numa_binding_sets_affinity_and_mempolicy(monkeypatch):
+    applied_cpus: list[tuple[int, list[int]]] = []
+    applied_mempolicy: list[tuple[int, int, int]] = []
+
+    monkeypatch.setattr(numa_utils, "supports_in_process_numa_binding", lambda: True)
+    monkeypatch.setattr(
+        numa_utils.os,
+        "sched_setaffinity",
+        lambda pid, cpus: applied_cpus.append((pid, list(cpus))),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        numa_utils,
+        "_read_numa_node_cpus",
+        lambda nodes: [c for n in nodes for c in range(n * 4, n * 4 + 4)],
+    )
+
+    def fake_set_mempolicy(mode, nodemask, maxnode):
+        applied_mempolicy.append((mode.value, nodemask[0], maxnode.value))
+        return 0
+
+    monkeypatch.setattr(
+        numa_utils,
+        "get_libnuma",
+        lambda: SimpleNamespace(
+            numa_available=lambda: 0, set_mempolicy=fake_set_mempolicy
+        ),
+    )
+
+    vllm_config = _make_config(
+        numa_bind=True,
+        numa_bind_nodes=[0, 1],
+        tensor_parallel_size=2,
+    )
+    assert numa_utils.apply_process_numa_binding(
+        vllm_config, local_rank=0, process_kind="EngineCore"
+    )
+    assert applied_cpus[-1] == (0, [0, 1, 2, 3, 4, 5, 6, 7])
+    assert applied_mempolicy[-1] == (numa_utils._MPOL_BIND, 0b11, 3)
+
+    assert numa_utils.apply_process_numa_binding(
+        vllm_config, local_rank=1, process_kind="worker"
+    )
+    assert applied_cpus[-1] == (0, [4, 5, 6, 7])
+    assert applied_mempolicy[-1] == (numa_utils._MPOL_BIND, 0b10, 3)
+
+
+def test_log_current_affinity_state_skips_subprocess_at_info(monkeypatch):
+    called = []
+    monkeypatch.setattr(numa_utils.logger, "isEnabledFor", lambda lvl: False)
+    monkeypatch.setattr(
+        numa_utils.subprocess,
+        "run",
+        lambda *a, **kw: called.append(a),
+    )
+    numa_utils.log_current_affinity_state("Worker_0")
+    assert called == []
 
 
 @pytest.mark.parametrize("affinity", [[0, 1], None, [3, 2, 1, 0]])

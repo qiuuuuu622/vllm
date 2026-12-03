@@ -2651,21 +2651,26 @@ class DeepseekV41LLMForCausalLM(
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
 
     def process_weights_after_loading(self) -> None:
+        from vllm.model_executor.model_loader.weight_snapshot import (
+            is_restoring_weight_snapshot,
+        )
+
         self.model.finalize_mhc_broadcast_weights()
         config = self.model.vllm_config
         if config.engram_config and config.engram_config.use_thp:
             # Loading weights refills the file cache; release it before
-            # MADV_COLLAPSE. A DSpark drafter loads from this checkpoint next:
-            # its shards stay cached until it has read them.
-            model_config = config.model_config
-            drop_checkpoint_cache(
-                model_config.model_weights or model_config.model,
-                revision=model_config.revision,
-                cache_dir=config.load_config.download_dir,
-                keep_weights=is_dspark_checkpoint_weight
-                if shared_dspark_checkpoint(config)
-                else None,
-            )
+            # MADV_COLLAPSE. On a weight-snapshot hit, the checkpoint shards
+            # were never read.
+            if not is_restoring_weight_snapshot():
+                model_config = config.model_config
+                drop_checkpoint_cache(
+                    model_config.model_weights or model_config.model,
+                    revision=model_config.revision,
+                    cache_dir=config.load_config.download_dir,
+                    keep_weights=is_dspark_checkpoint_weight
+                    if shared_dspark_checkpoint(config)
+                    else None,
+                )
             for layer in islice(
                 self.model.layers, self.model.start_layer, self.model.end_layer
             ):

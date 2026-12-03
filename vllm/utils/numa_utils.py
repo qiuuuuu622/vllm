@@ -27,6 +27,19 @@ logger = logging.getLogger(__name__)
 _NUMACTL_ARGS_ENV = "_VLLM_INTERNAL_NUMACTL_ARGS"
 _NUMACTL_PYTHON_EXECUTABLE_ENV = "_VLLM_INTERNAL_NUMACTL_PYTHON_EXECUTABLE"
 _MPOL_DEFAULT = 0
+_MPOL_PREFERRED = 1
+_MPOL_BIND = 2
+_MPOL_PREFERRED_MANY = 5
+_MEMPOLICY_TO_MPOL = {
+    "preferred": _MPOL_PREFERRED,
+    "membind": _MPOL_BIND,
+    "preferred-many": _MPOL_PREFERRED_MANY,
+}
+
+
+def supports_in_process_numa_binding() -> bool:
+    """Whether this platform can apply CPU affinity in-process after fork."""
+    return hasattr(os, "sched_setaffinity")
 
 
 @cache
@@ -55,6 +68,51 @@ def _get_mempolicy() -> int | None:
         return mode.value if ret == 0 else None
     except Exception:
         return None
+
+
+def _set_mempolicy(memory_policy: str, numa_nodes: list[int]) -> bool:
+    """Apply a NUMA memory policy in-process via libnuma's set_mempolicy."""
+    mode = _MEMPOLICY_TO_MPOL.get(memory_policy)
+    if mode is None or not numa_nodes:
+        return False
+    try:
+        libnuma = get_libnuma()
+        if libnuma is None or libnuma.numa_available() < 0:
+            return False
+        bits_per_ulong = ctypes.sizeof(ctypes.c_ulong) * 8
+        max_node_id = max(numa_nodes)
+        num_words = (max_node_id // bits_per_ulong) + 1
+        nodemask = (ctypes.c_ulong * num_words)()
+        for node in numa_nodes:
+            nodemask[node // bits_per_ulong] |= 1 << (node % bits_per_ulong)
+        # Linux set_mempolicy evaluates (maxnode - 1) bits from nodemask.
+        maxnode = max_node_id + 2
+        ret = libnuma.set_mempolicy(
+            ctypes.c_int(mode), nodemask, ctypes.c_ulong(maxnode)
+        )
+        return ret == 0
+    except Exception:
+        return False
+
+
+def _read_numa_node_cpus(numa_nodes: list[int]) -> list[int] | None:
+    """Read the union of logical CPU IDs belonging to `numa_nodes`."""
+    from vllm.utils.cpu_resource_utils import parse_id_list
+
+    cpus: set[int] = set()
+    for node in numa_nodes:
+        cpulist_path = Path(f"/sys/devices/system/node/node{node}/cpulist")
+        try:
+            raw = cpulist_path.read_text().strip()
+        except OSError:
+            continue
+        if not raw:
+            continue
+        try:
+            cpus.update(parse_id_list(raw))
+        except ValueError:
+            continue
+    return sorted(cpus) if cpus else None
 
 
 def _is_auto_numa_available(
@@ -151,8 +209,12 @@ def _can_auto_bind(
     """
     from shutil import which
 
-    if envs.VLLM_WORKER_MULTIPROC_METHOD != "spawn":
-        logger.debug("Automatic NUMA binding requires the spawn start method.")
+    start_method = envs.VLLM_WORKER_MULTIPROC_METHOD
+    if start_method not in ("spawn", "fork"):
+        logger.debug(
+            "Automatic NUMA binding does not support start method %r.",
+            start_method,
+        )
         return False
     if (
         parallel_config.distributed_executor_backend not in ("mp", "uni")
@@ -164,8 +226,12 @@ def _can_auto_bind(
     if parallel_config.assigned_physical_gpu_ids is not None:
         logger.debug("Automatic NUMA binding does not support --device-ids remapping.")
         return False
-    if which("numactl") is None:
-        logger.debug("Automatic NUMA binding requires numactl on PATH.")
+    if start_method == "spawn":
+        if which("numactl") is None:
+            logger.debug("Automatic NUMA binding requires numactl on PATH.")
+            return False
+    elif not supports_in_process_numa_binding():
+        logger.debug("Automatic NUMA binding under fork requires os.sched_setaffinity.")
         return False
     try:
         from vllm.platforms import current_platform
@@ -418,14 +484,46 @@ def _get_cpu_binding(
     return cpu_bindings[gpu_index]
 
 
+def _get_numa_binding_spec(
+    parallel_config,
+    local_rank: int,
+    dp_local_rank: int | None = None,
+    process_kind: str = "worker",
+) -> tuple[list[int], str | None, str]:
+    """Return `(numa_nodes, cpu_binding, memory_policy)` for a process."""
+    if process_kind == "worker":
+        gpu_index = parallel_config.get_local_gpu_index(local_rank, dp_local_rank)
+        numa_node = _get_numa_node(parallel_config, gpu_index)
+        cpu_binding = _get_cpu_binding(parallel_config, gpu_index, [numa_node])
+        memory_policy = "preferred" if parallel_config._numa_bind_auto else "membind"
+        return [numa_node], cpu_binding, memory_policy
+    if process_kind == "EngineCore":
+        shard_nodes = _get_enginecore_numa_nodes(parallel_config, dp_local_rank)
+        memory_policy = "membind"
+        if parallel_config._numa_bind_auto:
+            memory_policy = "preferred" if len(shard_nodes) == 1 else "preferred-many"
+        pct_cpus = (
+            None
+            if parallel_config.numa_bind_cpus is not None
+            else _maybe_get_pct_cpu_binding(shard_nodes)
+        )
+        cpu_binding = (
+            ",".join(str(c) for c in pct_cpus) if pct_cpus is not None else None
+        )
+        return shard_nodes, cpu_binding, memory_policy
+    raise ValueError(
+        f"Unknown process_kind {process_kind!r}; expected 'worker' or 'EngineCore'."
+    )
+
+
 def _get_numactl_worker_args(
     parallel_config, local_rank: int, dp_local_rank: int | None = None
 ) -> str:
     """Compute the numactl args for a single TP/PP worker subprocess."""
-    gpu_index = parallel_config.get_local_gpu_index(local_rank, dp_local_rank)
-    numa_node = _get_numa_node(parallel_config, gpu_index)
-    cpu_binding = _get_cpu_binding(parallel_config, gpu_index, [numa_node])
-    memory_policy = "preferred" if parallel_config._numa_bind_auto else "membind"
+    numa_nodes, cpu_binding, memory_policy = _get_numa_binding_spec(
+        parallel_config, local_rank, dp_local_rank, process_kind="worker"
+    )
+    numa_node = numa_nodes[0]
     memory_arg = f"--{memory_policy}={numa_node}"
 
     if cpu_binding is not None:
@@ -518,7 +616,95 @@ def _log_numactl_show(label: str) -> bool:
 
 def log_current_affinity_state(label: str) -> None:
     """Log the process's effective NUMA affinity state."""
+    if not logger.isEnabledFor(logging.DEBUG):
+        return
     _log_numactl_show(label)
+
+
+def apply_process_numa_binding(
+    vllm_config: "VllmConfig",
+    local_rank: int,
+    dp_local_rank: int | None = None,
+    process_kind: str = "worker",
+) -> bool:
+    """Apply CPU affinity and NUMA memory policy directly to the current process.
+
+    Used for forked workers and in-process EngineCore launches so NUMA binding
+    does not require spawning through `numactl`.
+    """
+    parallel_config = vllm_config.parallel_config
+    if parallel_config.numa_bind is None:
+        parallel_config.numa_bind = _can_auto_bind(
+            parallel_config, local_rank, dp_local_rank
+        )
+        parallel_config._numa_bind_auto = parallel_config.numa_bind
+        if not parallel_config.numa_bind:
+            logger.info(
+                "Automatic NUMA binding unavailable on this host; starting "
+                "unbound. Enable debug logging for the skip reason."
+            )
+    if not parallel_config.numa_bind:
+        return False
+
+    numa_nodes, cpu_binding, memory_policy = _get_numa_binding_spec(
+        parallel_config, local_rank, dp_local_rank, process_kind=process_kind
+    )
+    if not supports_in_process_numa_binding():
+        logger.warning(
+            "In-process NUMA binding is unsupported on this platform; "
+            "starting %s unbound.",
+            process_kind,
+        )
+        return False
+
+    from vllm.utils.cpu_resource_utils import parse_id_list
+
+    target_cpus = (
+        parse_id_list(cpu_binding)
+        if cpu_binding is not None
+        else _read_numa_node_cpus(numa_nodes)
+    )
+    cpu_bound = False
+    if target_cpus:
+        try:
+            os.sched_setaffinity(0, target_cpus)
+            cpu_bound = True
+        except OSError as e:
+            logger.warning(
+                "Failed to set CPU affinity for %s (nodes=%s): %s",
+                process_kind,
+                numa_nodes,
+                e,
+            )
+
+    mem_bound = _set_mempolicy(memory_policy, numa_nodes)
+    if not mem_bound:
+        logger.warning(
+            "NUMA memory policy %s=%s rejected for %s; continuing with %s.",
+            memory_policy,
+            ",".join(str(n) for n in numa_nodes),
+            process_kind,
+            "CPU affinity only" if cpu_bound else "no binding",
+        )
+
+    if not cpu_bound and not mem_bound:
+        if parallel_config._numa_bind_auto:
+            parallel_config.numa_bind = False
+            parallel_config.numa_bind_nodes = None
+            parallel_config._numa_bind_auto = False
+        return False
+
+    logger.info(
+        "Applied in-process NUMA binding for %s (local_rank=%s, dp_local_rank=%s): "
+        "nodes=%s, cpu_bound=%s, mem_policy=%s",
+        process_kind,
+        local_rank,
+        dp_local_rank,
+        numa_nodes,
+        cpu_bound,
+        memory_policy if mem_bound else "none",
+    )
+    return True
 
 
 def _probe_numactl_args(numactl_args: str) -> bool:
@@ -592,6 +778,21 @@ def configure_subprocess(
         raise ValueError(
             f"Unknown process_kind {process_kind!r}; expected 'worker' or 'EngineCore'."
         )
+
+    if (
+        envs.VLLM_WORKER_MULTIPROC_METHOD == "fork"
+        and supports_in_process_numa_binding()
+    ):
+        logger.info(
+            "Deferring NUMA binding for forked %s (local_rank=%s, dp_local_rank=%s) "
+            "to in-process setup (%s)",
+            process_kind,
+            local_rank,
+            dp_local_rank,
+            numactl_args,
+        )
+        yield
+        return
 
     executable, debug_str = _get_numactl_executable()
     numactl_args = _resolve_numactl_args(numactl_args)
