@@ -397,12 +397,12 @@ class MoERunner(MoERunnerInterface):
     def routed_input_quant_key(self) -> QuantKey | None:
         """The key of a pre-quantized input `forward` takes for the routed
         experts (a `QuantizedActivation`), if any: its modular kernel's,
-        without a routed input transform, the gate or a dispatch."""
+        without a routed input transform or dispatch. When the runner holds
+        `self.gate`, callers pass the unquantized tensor as `router_logits`."""
         kernel = self._quant_method.moe_kernel
         if (
             kernel is None
             or self.routed_input_transform is not None
-            or self.gate is not None
             or self.do_naive_dispatch_combine
             or self.moe_config.pcp_size > 1
         ):
@@ -1104,12 +1104,17 @@ class MoERunner(MoERunnerInterface):
         # so it can run overlapped with the
         # NOTE: in future PR, MoE runner will always hold the gate.
         if self.gate is not None:
+            gate_input = (
+                router_logits
+                if isinstance(hidden_states, QuantizedActivation)
+                else hidden_states
+            )
             if self._fse_fuse_gate:
                 router_logits = dispatch_unquantized_gemm()(
-                    self, hidden_states, self._combined_gate_weight, None
+                    self, gate_input, self._combined_gate_weight, None
                 )
             else:
-                router_logits, _ = self.gate(hidden_states)
+                router_logits, _ = self.gate(gate_input)
 
         with self._sequence_parallel_context():
             # TODO(bnell): parts of the dispatch/combine steps will go away once

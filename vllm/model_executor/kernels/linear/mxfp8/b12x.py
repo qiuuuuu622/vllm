@@ -206,14 +206,4 @@ class B12xMxfp8LinearKernel(Mxfp8LinearKernel):
         return _apply_b12x_mxfp8_packed_linear(layer, x, bias)
 
 
-class B12xMxfp8BmmLinearKernel(B12xMxfp8LinearKernel):
-    """Grouped MXFP8 projection (`[T, G, K] -> [T, G, N]`) holding one group,
-    as the b12x linear. A layer holding several groups takes the emulation
-    kernel's single BF16 BMM: b12x would launch one GEMM per group, host-bound
-    at ~120 us each."""
-
-    @classmethod
-    def can_implement(cls, c: Mxfp8LinearLayerConfig) -> tuple[bool, str | None]:
-        if c.bmm_batch_size != 1:
-            return False, "b12x MXFP8 BMM holds a single group"
-        return True, None
+from .b12x_bmm import B12xMxfp8BmmLinearKernel as B12xMxfp8BmmLinearKernel  # noqa: E402, F401

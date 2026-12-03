@@ -208,6 +208,7 @@ if TYPE_CHECKING:
     VLLM_HUMMING_MOE_PAD_N: int = 256
     VLLM_HUMMING_MOE_PAD_K: int = 0
     VLLM_HUMMING_MOE_GEMM_TYPE: Literal["indexed", "grouped", "auto"] | None = None
+    VLLM_HUMMING_FUSED_INDEXED_INPUT: bool = True
     VLLM_B12X_MOE_FP4_FORCE_A16: bool = False
     VLLM_SP_MOE_WITHOUT_DP: bool = False
     VLLM_DSV41_TOKEN_PARALLEL: bool = False
@@ -331,6 +332,7 @@ if TYPE_CHECKING:
     VLLM_SPARSE_MLA_SM120_DECODE_CHUNK: int = 0
     VLLM_ALLREDUCE_INT8_MIN_MB: int = 0
     VLLM_AG_RS_PCIE_DMA_MIN_MB: int = 0
+    VLLM_AG_PCIE_DMA_DBO_MIN_KB: int = 0
     VLLM_RS_PCIE_DMA_CODEC: str = ""
     VLLM_TUNED_CONFIG_FOLDER: str | None = None
     VLLM_ENABLE_STARTUP_PLAN: bool = False
@@ -1738,6 +1740,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_HUMMING_MOE_GEMM_TYPE": lambda: os.environ.get(
         "VLLM_HUMMING_MOE_GEMM_TYPE", None
     ),
+    # Whether SM120 Humming indexed MoE routes w2 activation/quantization
+    # through the route-masked multi-row Triton kernel.
+    "VLLM_HUMMING_FUSED_INDEXED_INPUT": lambda: maybe_convert_bool(
+        os.environ.get("VLLM_HUMMING_FUSED_INDEXED_INPUT", "1")
+    ),
     # Whether to use DeepEPLL kernels for NVFP4 quantization and dispatch method
     # only supported on Blackwell GPUs and with
     # https://github.com/deepseek-ai/DeepEP/pull/341
@@ -2319,6 +2326,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # startup calibration measured it faster than NCCL; 0 disables it.
     "VLLM_AG_RS_PCIE_DMA_MIN_MB": lambda: int(
         os.getenv("VLLM_AG_RS_PCIE_DMA_MIN_MB", "0")
+    ),
+    # Subfloor in KiB for dim-0 all-gathers under dual-batch overlap (DBO)
+    # compute contention on the FlashInfer B12X PCIe DMA ring; 0 keeps the
+    # standard VLLM_AG_RS_PCIE_DMA_MIN_MB threshold.
+    "VLLM_AG_PCIE_DMA_DBO_MIN_KB": lambda: int(
+        os.getenv("VLLM_AG_PCIE_DMA_DBO_MIN_KB", "0")
     ),
     # Wire codec for dim-0 BF16 reduce-scatter on the FlashInfer B12X PCIe DMA
     # ring. Empty or "bf16" keeps uncompressed BF16; "i8_ring" and "i8_a2a"

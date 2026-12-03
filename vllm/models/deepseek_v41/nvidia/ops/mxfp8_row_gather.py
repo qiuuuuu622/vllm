@@ -117,6 +117,56 @@ def _unpack_rows_kernel(
         tl.store(ids_ptr + row * TOP_K + k, ids, mask=k < TOP_K)
 
 
+@triton.jit
+def _quantize_mxfp8_rows_kernel(
+    x_ptr,
+    codes_ptr,
+    scales_ptr,
+    x_stride,
+    HIDDEN: tl.constexpr,
+    GROUPS: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    block = tl.program_id(1)
+    group = block * GROUPS + tl.arange(0, GROUPS)
+    in_row = group < HIDDEN // 32
+    cols = group[:, None] * 32 + tl.arange(0, 32)[None, :]
+    x = tl.load(x_ptr + row * x_stride + cols, mask=in_row[:, None], other=0.0).to(
+        tl.float32
+    )
+    amax = tl.max(tl.abs(x), axis=1)
+    raw = tl.maximum(tl.math.div_rn(amax, 448.0), 1e-30)
+    bits = (raw.to(tl.uint32, bitcast=True) + 0x007FFFFF) & 0x7F800000
+    multiplier = tl.math.div_rn(1.0, bits.to(tl.float32, bitcast=True))
+    codes = (x * multiplier[:, None]).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+    tl.store(codes_ptr + row * HIDDEN + cols, codes, mask=in_row[:, None])
+    tl.store(
+        scales_ptr + row * (HIDDEN // 32) + group,
+        (bits >> 23).to(tl.uint8),
+        mask=in_row,
+    )
+
+
+def quantize_mxfp8_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize `x [T, H]` (BF16) to contiguous E4M3 codes `[T, H]` and UE8M0
+    scale bytes `[T, H / 32]` matching Humming's MXFP8 activation rule."""
+    rows, hidden = x.shape
+    assert x.dtype == torch.bfloat16 and x.stride(1) == 1 and hidden % GROUP == 0
+    codes = torch.empty((rows, hidden), dtype=torch.float8_e4m3fn, device=x.device)
+    scales = torch.empty((rows, hidden // GROUP), dtype=torch.uint8, device=x.device)
+    if rows:
+        grid = (rows, triton.cdiv(hidden // GROUP, _GROUPS_PER_PROGRAM))
+        _quantize_mxfp8_rows_kernel[grid](
+            x,
+            codes.view(torch.uint8),
+            scales,
+            x.stride(0),
+            HIDDEN=hidden,
+            GROUPS=_GROUPS_PER_PROGRAM,
+        )
+    return codes, scales
+
+
 def pack_rows(
     x: torch.Tensor, topk_weights: torch.Tensor, topk_ids: torch.Tensor
 ) -> torch.Tensor:

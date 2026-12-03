@@ -30,6 +30,7 @@ from vllm.forward_context import (
     is_forward_context_available,
 )
 from vllm.logger import init_logger
+from vllm.model_executor.kernels.linear.decode_gemv import SM12X_DECODE_GEMV
 from vllm.model_executor.kernels.mhc.tilelang import (
     mhc_post_tilelang,
     mhc_pre_delayed_tilelang,
@@ -106,6 +107,7 @@ from vllm.models.deepseek_v41.nvidia.flashmla import DeepseekV4FlashMLAAttention
 from vllm.models.deepseek_v41.nvidia.ops.mxfp8_row_gather import (
     gathers_on_ring,
     pack_rows,
+    quantize_mxfp8_rows,
     unpack_rows,
 )
 from vllm.platforms import current_platform
@@ -351,6 +353,46 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
                 input_ids=input_ids,
             )
 
+    def _maybe_prequantize_mxfp8_rows(
+        self, hidden_states: torch.Tensor
+    ) -> QuantizedActivation | None:
+        """Quantize `[M, H]` BF16 rows once for both shared and routed experts
+        when M exceeds the BF16 decode GEMV ceiling (`SM12X_DECODE_GEMV`)."""
+        if (
+            not self.takes_mxfp8_rows
+            or torch.compiler.is_compiling()
+            or hidden_states.ndim != 2
+            or hidden_states.dtype != torch.bfloat16
+            or not hidden_states.is_contiguous()
+            or hidden_states.shape[0] <= SM12X_DECODE_GEMV.max_rows
+            or hidden_states.shape[1] % 128 != 0
+            or getattr(self.experts, "do_naive_dispatch_combine", False)
+            or getattr(getattr(self.experts, "moe_config", None), "pcp_size", 1) != 1
+        ):
+            return None
+        codes, scales = quantize_mxfp8_rows(hidden_states)
+        return QuantizedActivation(
+            codes, scales, hidden_states.dtype, codes.shape, kMxfp8Dynamic
+        )
+
+    def _forward_fused_moe(
+        self, hidden_states: torch.Tensor, input_ids: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        org_shape = hidden_states.shape
+        router_logits = hidden_states
+        if self.gate_outside_runner:
+            router_logits, _ = self.gate(hidden_states)
+        experts_input: torch.Tensor | QuantizedActivation = hidden_states
+        prequant = self._maybe_prequantize_mxfp8_rows(hidden_states)
+        if prequant is not None:
+            experts_input = prequant
+        final_hidden_states = self.experts(
+            hidden_states=experts_input,
+            router_logits=router_logits,
+            input_ids=input_ids,
+        )
+        return final_hidden_states.view(org_shape)
+
     def forward_unfinalized(
         self,
         hidden_states: torch.Tensor | QuantizedActivation,
@@ -366,6 +408,9 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
                 if self.gate_outside_runner
                 else hidden_states
             )
+            prequant = self._maybe_prequantize_mxfp8_rows(hidden_states)
+            if prequant is not None:
+                hidden_states = prequant
         # The runner's custom op returns tensors only, so run its body directly.
         shared_output, routed = _unpack(
             self.experts._forward_impl(
@@ -837,10 +882,9 @@ class DeepseekV4DecoderLayer(nn.Module):
 
     def process_weights_after_loading(self) -> None:
         """Lay out the mHC mixer weights for the CuTe DSL boundary kernel (see
-        ops/mhc_boundary.py), in place so captured graphs see reloads; a
-        token-parallel layer's experts take its gather's MXFP8 rows."""
-        if self.token_parallel:
-            self.ffn.take_mxfp8_rows()
+        ops/mhc_boundary.py), in place so captured graphs see reloads; enable
+        shared MXFP8 activation handoff between shared and routed experts."""
+        self.ffn.take_mxfp8_rows()
         if self.hc_attn_boundary_weight is None:
             return
         from .ops.mhc_boundary import prepare_boundary_weight
