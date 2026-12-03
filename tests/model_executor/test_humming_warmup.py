@@ -297,3 +297,58 @@ def test_warm_tuning_buckets_deduplicates_and_launches_w13_then_w2(
         ("w2", 45056, 1),
         ("w2", 49152, 1),
     ]
+
+
+def test_humming_warmup_skips_freed_draft_weights(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`prefill_context_kv_only` frees draft weights via `new_empty(0)` (1D,
+    0-element CUDA tensors); warmup must skip them for both Triton compilation
+    and GEMM bucket launches."""
+    freed = torch.empty(0, dtype=torch.int32)
+    live_w = torch.zeros((4, 8, 16), dtype=torch.int32)
+
+    class FakeCudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:  # type: ignore[override]
+            return True
+
+    freed_cuda = freed.as_subclass(FakeCudaTensor)
+    live_cuda = live_w.as_subclass(FakeCudaTensor)
+
+    freed_mod = SimpleNamespace(w13_weight=freed_cuda, w2_weight=freed_cuda)
+    freed_scale_mod = SimpleNamespace(w13_weight=live_cuda, w2_weight=live_cuda)
+    live_mod = SimpleNamespace(w13_weight=live_cuda, w2_weight=live_cuda)
+
+    freed_experts = SimpleNamespace(
+        moe_config=SimpleNamespace(
+            activation=MoEActivation.SILU,
+            intermediate_size_per_partition=512,
+            experts_per_token=6,
+            in_dtype=torch.bfloat16,
+        ),
+        activation_config=ApplyMoEActivationConfig(),
+        quant_config=SimpleNamespace(w2_hadamard_block_size=None),
+        humming_configs={"w2": SimpleNamespace()},
+        num_experts=64,
+        global_num_experts=64,
+    )
+    freed_scale_experts = SimpleNamespace(
+        quant_config=SimpleNamespace(w1_scale=freed_cuda),
+    )
+    live_experts = SimpleNamespace(
+        quant_config=SimpleNamespace(w1_scale=live_cuda, w2_scale=live_cuda),
+    )
+
+    assert hw._has_freed_weights(freed_mod)  # type: ignore[arg-type]
+    assert not hw._has_live_humming_weights(freed_mod, freed_experts)  # type: ignore[arg-type]
+    assert not hw._has_live_humming_weights(freed_scale_mod, freed_scale_experts)  # type: ignore[arg-type]
+    assert hw._has_live_humming_weights(live_mod, live_experts)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(
+        hw,
+        "resolve_indexed_activation_quant",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("freed layer visited")),
+    )
+    assert hw._collect_indexed_activation_specs([(freed_mod, freed_experts)]) == []  # type: ignore[list-item]
+    assert hw._warm_humming_indexed_buckets([(freed_mod, freed_experts)], 16384) == 0  # type: ignore[list-item]
