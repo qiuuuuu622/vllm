@@ -7,6 +7,18 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 
+@triton.jit
+def _load_streaming_tile(ptr, offs_k, kmask, even_k: tl.constexpr):
+    if even_k:
+        return tl.load(ptr + offs_k, eviction_policy="evict_first")
+    return tl.load(
+        ptr + offs_k,
+        mask=kmask,
+        other=0.0,
+        eviction_policy="evict_first",
+    )
+
+
 @triton.jit(do_not_specialize=["num_tokens"])
 def moe_fused_mul_sum_kernel(
     inputs_ptr,
@@ -26,68 +38,92 @@ def moe_fused_mul_sum_kernel(
     hidden_size: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
-    # One CTA owns one token's output row. Resolve which slots to sum once per
-    # row (the decision is invariant over hidden tiles); the `if take` branch is
-    # block-uniform, so padding slots are skipped rather than masked-and-loaded.
-    pid_m = tl.program_id(0)
+    # Each CTA owns one `(token, hidden_tile)` slice. Flattening the 2D grid
+    # with `pid_k` fastest co-schedules tiles of the same token (reusing
+    # topk_ids/weights in L1/L2 and keeping DRAM row streams contiguous) while
+    # scaling across all SMs for small M and large M alike.
     n_tiles: tl.constexpr = (hidden_size + BLOCK_K - 1) // BLOCK_K
-    out_row = outputs_ptr + pid_m.to(tl.int64) * hidden_size
+    even_k: tl.constexpr = (hidden_size % BLOCK_K) == 0
+    pid = tl.program_id(0)
+    pid_m = pid // n_tiles
+    pid_k = pid % n_tiles
+    pid_m_i64 = pid_m.to(tl.int64)
+
+    offs_k = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
+    kmask = offs_k < hidden_size
+    out_row = outputs_ptr + pid_m_i64 * hidden_size
+
     # Output rows past the inputs pad the output to a reduce-scatter's row
     # multiple.
     if pid_m >= num_tokens:
-        for t in tl.range(0, n_tiles):
-            offs_k = t * BLOCK_K + tl.arange(0, BLOCK_K)
-            zeros = tl.zeros((BLOCK_K,), dtype=outputs_ptr.dtype.element_ty)
-            tl.store(out_row + offs_k, zeros, mask=offs_k < hidden_size)
+        zeros = tl.zeros((BLOCK_K,), dtype=outputs_ptr.dtype.element_ty)
+        if even_k:
+            tl.store(out_row + offs_k, zeros)
+        else:
+            tl.store(out_row + offs_k, zeros, mask=kmask)
         return
+
     # Bound to the real recv rows [0, num_recv). Under cudagraph decode the grid
     # is the static padded token count, and padding rows past num_recv carry
     # stale ids and stale NaN in `inputs`; returning before any load leaves their
-    # output rows untouched instead of summing that garbage. The constexpr guard
-    # short-circuits, so num_valid_tokens_ptr is only read when it is provided.
+    # output rows untouched instead of summing that garbage.
     if has_num_valid and pid_m >= tl.load(num_valid_tokens_ptr).to(tl.int32):
         return
-    w_row = topk_weights_ptr + pid_m * top_k
 
+    w_row = topk_weights_ptr + pid_m_i64 * top_k
     takes = ()
     weights = ()
     if has_topk_ids:
         any_valid = 0
+        num_take = 0
+        id_row = top_ids_ptr + pid_m_i64 * top_k
         for n in tl.static_range(top_k):
-            id_val = tl.load(top_ids_ptr + pid_m * top_k + n)
+            id_val = tl.load(id_row + n)
             valid = id_val >= 0
             any_valid += valid.to(tl.int32)
             take = valid
             if has_expert_map:
                 local_id = tl.load(expert_map_ptr + tl.where(valid, id_val, 0))
                 take = valid & (local_id >= 0)
+            num_take += take.to(tl.int32)
             takes += (take,)  # type: ignore[assignment]
             weights += (tl.load(w_row + n).to(tl.float32),)  # type: ignore[assignment]
         # All-padding rows early-return untouched (decode contract past
         # num_recv); with a residual they take the residual row.
         if not has_residual and any_valid == 0:
             return
+        all_take = num_take == top_k
     else:
         for n in tl.static_range(top_k):
             takes += (True,)  # type: ignore[assignment]
             weights += (tl.load(w_row + n).to(tl.float32),)  # type: ignore[assignment]
+        all_take = True  # type: ignore[assignment]
 
-    a_row = inputs_ptr + pid_m.to(tl.int64) * stride_m
+    a_row = inputs_ptr + pid_m_i64 * stride_m
+    acc = tl.zeros((BLOCK_K,), dtype=tl.float32)
 
-    for t in tl.range(0, n_tiles):
-        offs_k = t * BLOCK_K + tl.arange(0, BLOCK_K)
-        kmask = offs_k < hidden_size
-        acc = tl.zeros((BLOCK_K,), dtype=tl.float32)
+    # Streaming `evict_first` reads keep read-once `inputs`/`residual` from
+    # evicting the smaller `outputs` buffer from L2 before downstream consumers.
+    if all_take:
+        for n in tl.static_range(top_k):
+            a = _load_streaming_tile(a_row + n * hidden_size, offs_k, kmask, even_k)
+            acc += a.to(tl.float32) * weights[n]
+    else:
         for n in tl.static_range(top_k):
             if takes[n]:
-                a = tl.load(a_row + n * hidden_size + offs_k, mask=kmask, other=0.0)
+                a = _load_streaming_tile(a_row + n * hidden_size, offs_k, kmask, even_k)
                 acc += a.to(tl.float32) * weights[n]
-        out = acc.to(outputs_ptr.dtype.element_ty)
-        if has_residual:
-            # The routed sum is rounded first, as a separate add would see it.
-            res_row = residual_ptr + pid_m.to(tl.int64) * hidden_size
-            r = tl.load(res_row + offs_k, mask=kmask, other=0.0)
-            out = (out.to(tl.float32) + r.to(tl.float32)).to(out.dtype)
+
+    out = acc.to(outputs_ptr.dtype.element_ty)
+    if has_residual:
+        # The routed sum is rounded first, as a separate add would see it.
+        res_row = residual_ptr + pid_m_i64 * hidden_size
+        r = _load_streaming_tile(res_row, offs_k, kmask, even_k)
+        out = (out.to(tl.float32) + r.to(tl.float32)).to(out.dtype)
+
+    if even_k:
+        tl.store(out_row + offs_k, out)
+    else:
         tl.store(out_row + offs_k, out, mask=kmask)
 
 
@@ -95,19 +131,26 @@ def _heuristic_config(
     hidden_size: int,
     element_size: int,
     device_index: int = 0,
-):
+) -> tuple[int, int, int]:
     is_fp32 = element_size > 2
     max_block_k = 256 if is_fp32 else 512
     num_warps = 4 if is_fp32 else 2
     if not is_fp32 and hidden_size >= 1024 and current_platform.is_cuda():
         capability = current_platform.get_device_capability(device_index)
         if capability is not None and capability >= (7, 5):
-            # Larger tiles reduce the serial hidden-dimension loop.
+            max_warps = 8 if capability == (7, 5) else 16
+            pow2_factor = hidden_size & -hidden_size
+            # For non-power-of-two multiples of 512 (e.g. 5120=5*1024,
+            # 7168=7*1024, 6144=3*2048), use the exact power-of-two divisor up
+            # to 2048 so every tile is 100% full with unmasked 128-bit accesses.
+            if 512 <= pow2_factor < 4096 and hidden_size > pow2_factor:
+                block_k = min(pow2_factor, 2048)
+                num_warps = max(4, min(max_warps, block_k // 256))
+                return block_k, num_warps, 1
             max_block_k = 4096
-            num_warps = 8 if capability == (7, 5) else 16
-    BLOCK_K = max(128, min(triton.next_power_of_2(hidden_size), max_block_k))
-    num_stages = 3
-    return BLOCK_K, num_warps, num_stages
+            num_warps = max_warps
+    block_k = max(128, min(triton.next_power_of_2(hidden_size), max_block_k))
+    return block_k, num_warps, 1
 
 
 def moe_fused_mul_sum(
@@ -183,12 +226,13 @@ def moe_fused_mul_sum(
         assert residual.is_contiguous() and residual.dtype == outputs.dtype
 
     if not isinstance(inputs, FakeTensor) and outputs.shape[0] > 0:
-        BLOCK_K, num_warps, num_stages = _heuristic_config(
+        block_k, num_warps, num_stages = _heuristic_config(
             hidden_size,
             inputs.element_size(),
             inputs.device.index or 0,
         )
-        grid = (outputs.shape[0],)
+        n_tiles = (hidden_size + block_k - 1) // block_k
+        grid = (outputs.shape[0] * n_tiles,)
         moe_fused_mul_sum_kernel[grid](
             inputs,
             topk_weights,
@@ -205,7 +249,7 @@ def moe_fused_mul_sum(
             residual is not None,
             top_k,
             hidden_size,
-            BLOCK_K,
+            block_k,
             num_warps=num_warps,
             num_stages=num_stages,
         )

@@ -59,6 +59,15 @@ _SM100F_TUNED_SPLITK_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, int]]] 
 # SM12x tuned configs (RTX PRO 6000). Six-stage split-K exceeds the SM12x
 # shared memory, and splits that overflow the SM count lose to two.
 _SM120F_DEFAULT_SPLITK_CONFIG = (2, 4)
+# Wide-N BF16 LM head projections (vocab shards N >= 8192) already launch
+# 512+ N-tiles across SM120's 188 SMs, so split_k=1 avoids cluster reduction
+# overhead while num_stages=2 keeps 2 CTAs/SM (~37 KiB SMEM). Capped at
+# 2 <= M <= 16 (single tile_m=16; cuBLAS is faster at M=1) so the weight
+# matrix is never streamed twice.
+SM12X_LM_HEAD_MAX_M = 16
+SM12X_LM_HEAD_MIN_N = 8192
+SM12X_LM_HEAD_MIN_K = 2048
+_SM120F_LM_HEAD_SPLITK_CONFIG = (1, 2)
 _SM120F_TUNED_DOTPROD_BS: dict[tuple[int, int], dict[int, int]] = {
     (5120, 32): {M: 128 for M in range(5, 9)},
 }
@@ -154,6 +163,8 @@ class LLBf16Gemm:
     def dispatch(
         self, *, M: int, K: int, N: int, output_dtype: torch.dtype = torch.float32
     ) -> CompileKey:
+        from vllm.platforms import current_platform
+
         tuned_bs, tuned_splitk, default_splitk = _arch_tuned_configs()
         splitk = tuned_splitk.get((K, N), {}).get(M)
         bs = tuned_bs.get((K, N), {}).get(M)
@@ -169,7 +180,16 @@ class LLBf16Gemm:
                 output_dtype=output_dtype,
             )
 
-        split_k, num_stages = splitk or default_splitk
+        if (
+            splitk is None
+            and current_platform.is_device_capability_family(120)
+            and N >= SM12X_LM_HEAD_MIN_N
+            and K >= SM12X_LM_HEAD_MIN_K
+            and M <= SM12X_LM_HEAD_MAX_M
+        ):
+            split_k, num_stages = _SM120F_LM_HEAD_SPLITK_CONFIG
+        else:
+            split_k, num_stages = splitk or default_splitk
         return self.CompileKey(
             backend="splitk",
             split_k=split_k,
@@ -476,6 +496,43 @@ def low_batch_bf16_gemm(
         or not x.is_contiguous()
         or not weight.is_contiguous()
         or not _low_batch_supported()
+    ):
+        return None
+    return ll_bf16_gemm(x, weight, output_dtype)
+
+
+def supports_sm12x_ll_bf16_lm_head(k: int, n: int) -> bool:
+    """Whether `(K, N)` is eligible for SM12x low-batch `ll_bf16` LM head."""
+    return (
+        _low_batch_supported()
+        and n >= SM12X_LM_HEAD_MIN_N
+        and n % 16 == 0
+        and k >= SM12X_LM_HEAD_MIN_K
+        and k % 256 == 0
+    )
+
+
+def low_batch_bf16_lm_head(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    output_dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor | None:
+    """SM12x low-batch unquantized BF16 LM head (`2 <= M <= 16`) via `ll_bf16`,
+    preserving cuBLAS at `M=1` while avoiding cuBLAS's SM80
+    `cutlass_80_wmma_tensorop_bf16` 32x32_64x1 fallback."""
+    M, K = x.shape if x.dim() == 2 else (0, 0)
+    N = weight.shape[0]
+    if (
+        not 2 <= M <= SM12X_LM_HEAD_MAX_M
+        or x.dtype != torch.bfloat16
+        or weight.dtype != torch.bfloat16
+        or not x.is_cuda
+        or not weight.is_cuda
+        or not x.is_contiguous()
+        or not weight.is_contiguous()
+        or x.data_ptr() % 16 != 0
+        or weight.data_ptr() % 16 != 0
+        or not supports_sm12x_ll_bf16_lm_head(K, N)
     ):
         return None
     return ll_bf16_gemm(x, weight, output_dtype)

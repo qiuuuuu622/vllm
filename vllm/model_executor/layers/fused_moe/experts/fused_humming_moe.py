@@ -1238,6 +1238,127 @@ class HummingIndexedExperts(HummingExpertsBase):
         )
         return buffers["down_output"].view(*topk_ids.shape, -1)
 
+    def warm_tuning_buckets(
+        self,
+        w13: torch.Tensor,
+        w2: torch.Tensor,
+        activation: MoEActivation,
+        expert_map: torch.Tensor | None,
+        buckets_by_sublayer: dict[str, tuple[tuple[Any, ...], list[tuple[int, int]]]],
+        seen: set[tuple[Any, ...]],
+    ) -> int:
+        """Touch each pending `(valid_shape_m, block_m)` tuning bucket with an
+        `M=1` launch so CUDA loads every reachable Humming fatbin at startup."""
+        from vllm.model_executor.layers.quantization.utils.humming.indexed_activation_quant import (  # noqa: E501
+            indexed_gated_activation_quant,
+            resolve_indexed_activation_quant,
+        )
+
+        device = w13.device
+        top_k = int(self.moe_config.experts_per_token)
+        eid = 0
+        if isinstance(expert_map, torch.Tensor) and expert_map.numel() > 0:
+            valid = (expert_map >= 0).nonzero(as_tuple=False)
+            if valid.numel() > 0:
+                eid = int(valid[0].item())
+        topk_ids = torch.full((1, top_k), eid, dtype=torch.int32, device=device)
+        ws1_s, ws2_s, _ = self._workspace_shapes(1, top_k, activation)
+        bufs = self.prepare_buffers(
+            torch.zeros(ws1_s, dtype=self.moe_config.in_dtype, device=device),
+            torch.zeros(ws2_s, dtype=self.moe_config.in_dtype, device=device),
+            1,
+            top_k,
+            activation,
+        )
+        launched = 0
+
+        def _launch(
+            sub: str,
+            weight: torch.Tensor,
+            inp: torch.Tensor,
+            sc1: torch.Tensor | None,
+            sc2: torch.Tensor | None,
+            out: torch.Tensor,
+        ) -> int:
+            key, buckets = buckets_by_sublayer[sub]
+            tuning_str = (
+                self.w13_tuning_config_str
+                if sub == "w13"
+                else self.w2_tuning_config_str
+            )
+            for rep_m, block_m in buckets:
+                seen.add((*key, (rep_m, block_m)))
+                s_ids, e_ids, n_pad = moe_align_block_size(
+                    topk_ids=topk_ids,
+                    block_size=block_m,
+                    num_experts=self.global_num_experts,
+                    expert_map=expert_map,
+                    ignore_invalid_experts=True,
+                )[:3]
+                self.humming_forward(
+                    sub,
+                    inputs=inp,
+                    weight=weight,
+                    input_scale=sc1,
+                    input_scale_2=sc2,
+                    outputs=out,
+                    sorted_ids=s_ids,
+                    expert_ids=e_ids,
+                    num_tokens_padded=n_pad,
+                    top_k=top_k if sub == "w13" else 1,
+                    compute_config=self.compute_config_str,
+                    tuning_config=tuning_str,
+                    valid_shape_m=rep_m,
+                )
+            return len(buckets)
+
+        if "w13" in buckets_by_sublayer:
+            hidden = torch.zeros(
+                (1, self.moe_config.hidden_dim),
+                dtype=self.moe_config.in_dtype,
+                device=device,
+            )
+            i1, s1, s1_2 = self.process_input(
+                "w13",
+                inputs=hidden,
+                quanted_input=bufs.get("quanted_gate_up_input"),
+                group_scales=bufs.get("w13_group_scales"),
+            )
+            launched += _launch("w13", w13, i1, s1, s1_2, bufs["gate_up_output"])
+
+        if "w2" in buckets_by_sublayer:
+            plan = resolve_indexed_activation_quant(
+                self.humming_configs["w2"],
+                activation,
+                self.activation_config,
+                hadamard_block_size=self.quant_config.w2_hadamard_block_size,
+                scatter_idx=None,
+                num_valid_tokens=None,
+                hidden_dim=bufs["quanted_down_input"].size(-1),
+            )
+            if plan is not None:
+                i2, s2 = indexed_gated_activation_quant(
+                    bufs["gate_up_output"],
+                    bufs["quanted_down_input"],
+                    topk_ids,
+                    plan,
+                    group_scales=bufs.get("w2_group_scales"),
+                    expert_map=expert_map,
+                )
+                s2_2 = None
+            else:
+                i2, s2, s2_2 = self.process_input(
+                    "w2",
+                    inputs=bufs["gate_up_output"],
+                    quanted_input=bufs["quanted_down_input"],
+                    group_scales=bufs.get("w2_group_scales"),
+                    activation=activation,
+                )
+            out2 = bufs["down_output"].view(-1, self.moe_config.hidden_dim)
+            launched += _launch("w2", w2, i2, s2, s2_2, out2)
+
+        return launched
+
 
 class HummingGroupedExperts(HummingExpertsBase):
     def finalize_weight_and_reduce_impl(self) -> mk.TopKWeightAndReduce:
