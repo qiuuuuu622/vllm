@@ -384,6 +384,28 @@ def token_parallel_shard(
     )
 
 
+def replay_shard_row_sizes(
+    query_start_loc: np.ndarray,
+    kept_lens: np.ndarray,
+    num_padded: int,
+    tp_size: int,
+) -> tuple[tuple[int, ...], int]:
+    """Per-rank owned replay row counts and token-parallel shard width."""
+    shard = -(-num_padded // tp_size)
+    ends = query_start_loc[1:]
+    starts = ends - kept_lens
+    sizes = tuple(
+        int(
+            np.maximum(
+                0,
+                np.minimum(ends, (rank + 1) * shard) - np.maximum(starts, rank * shard),
+            ).sum()
+        )
+        for rank in range(tp_size)
+    )
+    return sizes, shard
+
+
 def token_parallel_window_rows(
     query_start_loc: np.ndarray,
     num_tokens: int,
@@ -1124,6 +1146,26 @@ class DeepseekV41ModelState(DefaultModelState):
             is_padding = buffers.is_padding[:num_padded]
             is_padding[:num_real].fill_(False)
             is_padding[num_real:].fill_(True)
+        shard_row_sizes: tuple[int, ...] | None = None
+        shard_size = 0
+        spec = self.vllm_config.speculative_config
+        has_adaptive_decode = (
+            spec is not None
+            and spec.enable_adaptive_verification
+            and not bool(prefilling.all())
+        )
+        if pcp is None and not has_adaptive_decode and self._token_parallel_step:
+            tp_size = get_token_parallel_group().world_size
+            if tp_size > 1:
+                sizes, candidate_shard = replay_shard_row_sizes(
+                    input_batch.query_start_loc_np[: num_reqs + 1],
+                    kept_lens,
+                    input_batch.num_tokens_after_padding,
+                    tp_size,
+                )
+                if sum(sizes) == num_tokens:
+                    shard_row_sizes = sizes
+                    shard_size = candidate_shard
         replay_batch = ReplayBatch(
             buffers.rows[:num_tokens],
             create_forward_context(
@@ -1139,6 +1181,8 @@ class DeepseekV41ModelState(DefaultModelState):
             ),
             run_graph,
             num_padded if self.pcp_size > 1 else None,
+            shard_row_sizes=shard_row_sizes,
+            shard_size=shard_size,
         )
         layers.set_replay_batch(replay_batch, ubatch_idx)
 

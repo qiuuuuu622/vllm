@@ -44,6 +44,10 @@ class ReplayBatch:
     # Token parallel: the first replay layer writes every row's KV from each
     # rank's shard, and only these rows gather (see `write_prefixes`).
     shard_write: bool = False
+    # Per-rank owned row counts and shard width when row boundaries are exact
+    # on CPU (no GPU-side adaptive resize); enables direct all_gatherv.
+    shard_row_sizes: tuple[int, ...] | None = None
+    shard_size: int = 0
 
 
 class DecoderReplayLayers:
