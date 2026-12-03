@@ -1231,21 +1231,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     dummy_mm_inputs, mm_budget
                 )
 
-        # When KV cache memory is pinned and torch.compile is off, avoid a
-        # full max_num_tokens dummy prefill; a minimal forward still triggers
-        # lazy runtime initialization.
-        profile_num_tokens = self.max_num_tokens
-        if (
-            kv_memory_pinned
-            and compilation_config is not None
-            and compilation_config.mode == CompilationMode.NONE
-        ):
-            lora_config = getattr(self, "lora_config", None)
-            min_tokens = lora_config.max_loras if lora_config is not None else 1
-            profile_num_tokens = min(self.max_num_tokens, max(1, min_tokens))
-
         hidden_states, sample_hidden_states = self._dummy_run(
-            profile_num_tokens,
+            self.max_num_tokens,
             skip_attn=True,
             is_profile=True,
             randomize_inputs=randomize_inputs,

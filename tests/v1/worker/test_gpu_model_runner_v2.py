@@ -843,25 +843,20 @@ def test_speculator_request_hooks(gpu_model_runner_for_requests):
         "kv_cache_memory_bytes",
         "comp_mode",
         "compile_mm_encoder",
-        "max_loras",
-        "expected_tokens",
         "expect_mm_profile",
     ),
     [
-        (1024, CompilationMode.NONE, False, None, 1, False),
-        (1024, CompilationMode.NONE, False, 4, 4, False),
-        (1024, CompilationMode.NONE, True, None, 1, True),
-        (1024, CompilationMode.VLLM_COMPILE, False, None, 16384, False),
-        (None, CompilationMode.NONE, False, None, 16384, True),
+        (1024, CompilationMode.NONE, False, False),
+        (1024, CompilationMode.NONE, True, True),
+        (1024, CompilationMode.VLLM_COMPILE, False, False),
+        (None, CompilationMode.NONE, False, True),
     ],
 )
-def test_profile_run_minimal_tokens_when_kv_memory_pinned(
+def test_profile_run_skips_mm_profiling_when_kv_memory_pinned(
     monkeypatch,
     kv_cache_memory_bytes,
     comp_mode,
     compile_mm_encoder,
-    max_loras,
-    expected_tokens,
     expect_mm_profile,
 ):
     dummy_tokens: list[int] = []
@@ -886,9 +881,7 @@ def test_profile_run_minimal_tokens_when_kv_memory_pinned(
     runner.model_config = SimpleNamespace(
         multimodal_config=SimpleNamespace(skip_mm_profiling=False)
     )
-    runner.lora_config = (
-        SimpleNamespace(max_loras=max_loras) if max_loras is not None else None
-    )
+    runner.lora_config = None
     runner.supports_mm_inputs = True
     runner.is_first_pp_rank = True
     runner.is_last_pp_rank = False
@@ -911,5 +904,7 @@ def test_profile_run_minimal_tokens_when_kv_memory_pinned(
 
     runner.profile_run()
 
-    assert dummy_tokens == [expected_tokens]
+    # Keep max_num_tokens so WorkspaceManager reaches its high-water mark
+    # before CUDA graph capture locks workspace addresses.
+    assert dummy_tokens == [16384]
     assert bool(mm_profiled) is expect_mm_profile
