@@ -31,6 +31,7 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     make_mxfp4_moe_kernel,
     make_mxfp4_moe_quant_config,
     mxfp4_round_up_hidden_size_and_intermediate_size,
+    prepare_pre_processed_mxfp4_moe_layer,
     select_deepseek_v4_mxfp4_moe_backend,
     select_mxfp4_moe_backend,
     triton_weight,
@@ -652,7 +653,17 @@ def _moe_weight_override_is_int4() -> bool:
 class Mxfp4MoEMethod(FusedMoEMethodBase):
     """MXFP4 MoE quantization method."""
 
-    supports_pre_processed_weights = True
+    _PRE_PROCESSED_BACKENDS = frozenset(
+        {
+            Mxfp4MoeBackend.NONE,
+            Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8,
+            Mxfp4MoeBackend.HUMMING,
+        }
+    )
+
+    @property
+    def supports_pre_processed_weights(self) -> bool:  # type: ignore[override]
+        return self.mxfp4_backend in self._PRE_PROCESSED_BACKENDS
 
     def __init__(self, moe: FusedMoEConfig, activation_key: QuantKey | None = None):
         super().__init__(moe)
@@ -1039,11 +1050,16 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             return
 
         if is_weights_pre_processed():
-            if self.mxfp4_backend != Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8:
+            if not self.supports_pre_processed_weights:
                 raise RuntimeError(
-                    "pre-processed weights require FLASHINFER_TRTLLM_MXFP4_MXFP8 "
-                    f"moe backend, got {self.mxfp4_backend}"
+                    "pre-processed weights require FLASHINFER_TRTLLM_MXFP4_MXFP8 or "
+                    f"HUMMING moe backend, got {self.mxfp4_backend}"
                 )
+            prepare_pre_processed_mxfp4_moe_layer(
+                self.mxfp4_backend,
+                layer,
+                activation_key=self.activation_key,
+            )
             self._build_moe_kernel(layer)
             return
 

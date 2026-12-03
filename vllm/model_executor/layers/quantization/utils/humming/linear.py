@@ -221,6 +221,41 @@ def prepare_humming_linear_layer_config(
     return config
 
 
+def retire_unused_humming_params(
+    layer: torch.nn.Module,
+    weight_schema: object,
+    input_schema: object,
+    *,
+    layer_config: object | None = None,
+    prefix: str = "",
+) -> None:
+    """Re-apply `.retired` flags on pre-processed Humming parameters.
+
+    The weight cache IPC loader installs every exported parameter without
+    preserving custom Python attributes like `.retired`, so unused scale or
+    zero-point parameters must be retired again after schema resolution.
+    """
+    static_scale = getattr(input_schema, "static_tensor_scale_name", None)
+    for name in ("input_scale", "input_scale_2"):
+        param_name = f"{prefix}{name}"
+        if name != static_scale and param_name in layer._parameters:
+            retire_parameter(layer, param_name)
+    if not getattr(weight_schema, "has_zero_point", False):
+        zp_name = f"{prefix}zero_point"
+        if zp_name in layer._parameters:
+            retire_parameter(layer, zp_name)
+    if layer_config is not None:
+        scale2_type = getattr(layer_config, "weight_scale_2_type", None)
+        if (
+            scale2_type is None
+            or str(scale2_type).lower().endswith("none")
+            or getattr(scale2_type, "name", "").lower() == "none"
+        ):
+            scale2_name = f"{prefix}weight_scale_2"
+            if scale2_name in layer._parameters:
+                retire_parameter(layer, scale2_name)
+
+
 def get_humming_linear_compute_config() -> str:
     return json.dumps(
         {

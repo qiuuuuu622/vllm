@@ -66,10 +66,9 @@ class PeerModelLoader(BaseModelLoader):
             vllm_config, model_config, is_draft=self.is_draft
         )
         manifest = payload["manifest"]
-        mover = get_mover(payload["seed"]["backend"])
-        device = torch.device(
-            current_platform.device_type, torch.accelerator.current_device_index()
-        )
+        device_index = torch.accelerator.current_device_index()
+        mover = get_mover(payload["seed"]["backend"], device_index=device_index)
+        device = torch.device(current_platform.device_type, device_index)
         tensors = mover.fill(manifest, payload["seed"], device)
         acknowledge_lease(transport)
         model = build_model_from_processed_weights(

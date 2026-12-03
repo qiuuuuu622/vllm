@@ -249,6 +249,7 @@ from vllm.model_executor.layers.attention.b12x_mla_bmm import (
     can_use_b12x_mla_mxfp8_bmm,
     mla_bmm,
     pack_and_store_mla_mxfp8_weight,
+    restore_mla_mxfp8_weight,
 )
 from vllm.model_executor.layers.attention.kv_transfer_utils import (
     maybe_transfer_kv_layer,
@@ -271,7 +272,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8StaticTensorSym,
     kNvfp4Dynamic,
 )
-from vllm.model_executor.utils import replace_parameter
+from vllm.model_executor.utils import is_weights_pre_processed, replace_parameter
 from vllm.platforms import current_platform
 from vllm.transformers_utils.deepseek_v4_utils import get_compress_ratios
 from vllm.utils.flashinfer import has_flashinfer
@@ -1688,6 +1689,61 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 self.kv_b_proj, "weight", self.kv_b_proj.weight.new_empty(0)
             )
             return
+
+        if is_weights_pre_processed():
+            has_dcp_v_up_proj = (
+                self.dcp_manager is not None
+                and self.dcp_manager.v_up_proj_combine is not None
+            )
+            restored_uk = restore_mla_mxfp8_weight(
+                self,
+                local_attr="W_UK_T_mxfp8",
+                dcp_attr="W_UK_T_dcp_qrep_mxfp8",
+                batch=self.num_heads,
+                in_features=self.qk_nope_head_dim,
+                out_features=self.kv_lora_rank,
+                b_major="n",
+                dcp_group=get_dcp_group() if self.dcp_q_replicate else None,
+            )
+            restored_uv = restore_mla_mxfp8_weight(
+                self,
+                local_attr="W_UV_mxfp8",
+                dcp_attr="W_UV_dcp_mxfp8",
+                batch=self.num_heads,
+                in_features=self.kv_lora_rank,
+                out_features=self.v_head_dim,
+                b_major="k",
+                dcp_group=get_dcp_group() if has_dcp_v_up_proj else None,
+            )
+            if restored_uk and restored_uv:
+                self.is_b12x_mxfp8_bmm_enabled = True
+                quant_method = (
+                    resolve_quant_method(
+                        self.quant_config, self, prefix=self.layer_name
+                    )
+                    if self.quant_config
+                    else None
+                )
+                if not should_load_quant_weights(quant_method):
+                    set_default_quant_scales(self, register_buffer=False)
+                return
+            if (
+                hasattr(self, "W_UK_T")
+                and hasattr(self, "W_UV")
+                and not self.W_UK_T.is_meta
+                and not self.W_UV.is_meta
+            ):
+                self.is_b12x_mxfp8_bmm_enabled = False
+                quant_method = (
+                    resolve_quant_method(
+                        self.quant_config, self, prefix=self.layer_name
+                    )
+                    if self.quant_config
+                    else None
+                )
+                if not should_load_quant_weights(quant_method):
+                    set_default_quant_scales(self, register_buffer=False)
+                return
 
         if self.dcp_q_replicate:
             # qrep wired here: validate unsupported decode backends once.

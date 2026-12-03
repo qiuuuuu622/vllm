@@ -387,6 +387,7 @@ class WeightCacheKey:
         engram_cpu_offload: bool = False,
         engram_embedding_across_dp: bool = False,
         indexer_kv_dtype: str = "auto",
+        kv_cache_dtype: str | None = None,
     ) -> "WeightCacheKey":
         """Build the fingerprint for a model configuration.
 
@@ -423,7 +424,9 @@ class WeightCacheKey:
                 runtime_quant_config=model_config.quantization_config,
             ),
             rope_parameters_hash=hash_rope_parameters(model_config),
-            kv_cache_dtype=cache_config.cache_dtype,
+            kv_cache_dtype=(
+                cache_config.cache_dtype if kv_cache_dtype is None else kv_cache_dtype
+            ),
             kv_cache_dtype_skip_layers=tuple(
                 sorted(set(cache_config.kv_cache_dtype_skip_layers))
             ),

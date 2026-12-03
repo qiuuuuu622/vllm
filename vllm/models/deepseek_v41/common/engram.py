@@ -52,7 +52,7 @@ from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivati
 from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
-from vllm.model_executor.utils import set_weight_attrs
+from vllm.model_executor.utils import is_weights_pre_processed, set_weight_attrs
 from vllm.models.deepseek_v41.common.ops.query_quant import (
     can_fuse_query_quant,
     mxfp8_scale_bytes,
@@ -61,7 +61,12 @@ from vllm.models.deepseek_v41.common.ops.query_quant import (
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.cpu_resource_utils import get_available_memory
-from vllm.utils.host_memory import collapse_huge_pages, pin_tensor, unpin_tensor
+from vllm.utils.host_memory import (
+    collapse_huge_pages,
+    huge_page_bytes,
+    pin_tensor,
+    unpin_tensor,
+)
 from vllm.utils.platform_utils import is_uva_available
 from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 from vllm.v1.worker.ubatching import (
@@ -1242,7 +1247,29 @@ class ParallelEngramEmbedding(nn.Module):
 
     def process_weights_after_loading(self) -> None:
         """Peers read this table's rows directly, so serve only once every GPU
-        of the group has finished loading its own."""
+        of the group has finished loading its own. Under pre-processed loading,
+        validate pinned host storage and probe huge-page backing."""
+        if is_weights_pre_processed() and self.cpu_offload and not self.peer_rows:
+            if self.weight.numel() and not self.weight.is_pinned():
+                raise ValueError(
+                    "A cached CPU-offloaded Engram table must be pinned for UVA lookup."
+                )
+            if self.weight_scale_inv.numel() and not self.weight_scale_inv.is_pinned():
+                raise ValueError(
+                    "Cached CPU-offloaded Engram scales must be pinned for UVA lookup."
+                )
+            storage = self.weight.untyped_storage()
+            if self.use_thp and storage.nbytes() > 0:
+                packed = torch.empty(0, dtype=torch.uint8, device="cpu").set_(storage)
+                self._packed = packed
+                if sys.platform == "linux" and huge_page_bytes() > mmap.PAGESIZE:
+                    # The memfd mapping is already pinned by MemfdStorageEntry;
+                    # MADV_COLLAPSE only counts pages that are already huge.
+                    huge, _ = collapse_huge_pages(packed.data_ptr(), packed.nbytes)
+                    self._small_host_pages = huge < 0.9 * packed.nbytes
+                else:
+                    self._small_host_pages = True
+            return
         if not self.peer_rows:
             return
         assert self._peer_group is not None
@@ -1636,8 +1663,9 @@ class EngramBatch:
             device=device,
         )
         max_peer_slot = min(max_tokens, ENGRAM_A2A_MIN_SLOT - 1)
+        self._max_peer_slot = max_peer_slot
         self.peer_exchange = None
-        if table.cpu_offload:
+        if table.cpu_offload and device.type != "meta":
             from vllm.models.deepseek_v41.nvidia.ops.engram_peer import (
                 EngramPeerExchange,
             )
@@ -1648,6 +1676,29 @@ class EngramBatch:
             # The layers read this batch's staging instead of their BF16 rows.
             layer.staged_rows = layer.staged_rows.new_empty(
                 (0, *layer.staged_rows.shape[1:])
+            )
+
+    def materialize(self, device: torch.device) -> None:
+        """Materialize staging buffers created under meta init onto `device`."""
+        if self.packed_rows.is_meta:
+            self.packed_rows = torch.empty_like(self.packed_rows, device=device)
+            self.exchanged_rows = torch.empty_like(self.exchanged_rows, device=device)
+            self.fp8_values = torch.empty_like(self.fp8_values, device=device)
+            self.fp8_scales = torch.empty_like(self.fp8_scales, device=device)
+        for layer in self.layers:
+            if layer.staged_rows.is_meta:
+                layer.staged_rows = torch.empty_like(layer.staged_rows, device=device)
+        if (
+            self.peer_exchange is None
+            and self.layers[0].embed_tokens.cpu_offload
+            and device.type == "cuda"
+        ):
+            from vllm.models.deepseek_v41.nvidia.ops.engram_peer import (
+                EngramPeerExchange,
+            )
+
+            self.peer_exchange = EngramPeerExchange.create(
+                self.layers, self._max_peer_slot
             )
 
     @classmethod
@@ -1864,9 +1915,20 @@ class Engram(nn.Module):
         if not self.embed_tokens.cpu_offload:
             self._prefetch_stream = None
             return
-        if self._prefetch_stream is None:
+        if self._prefetch_stream is None and not self.staged_rows.is_meta:
             self._prefetch_stream = torch.cuda.Stream(device=self.staged_rows.device)
         self._prefetch_done = {}
+
+    def process_weights_after_loading(self) -> None:
+        if self.staged_rows.is_meta and not self.q_weight.is_meta:
+            device = self.q_weight.device
+            self.staged_rows = torch.empty_like(self.staged_rows, device=device)
+        if (
+            self.embed_tokens.cpu_offload
+            and self._prefetch_stream is None
+            and self.staged_rows.is_cuda
+        ):
+            self._prefetch_stream = torch.cuda.Stream(device=self.staged_rows.device)
 
     def prepare_embeddings(self, hash_ids: torch.Tensor) -> None:
         """Look up, or prefetch from host memory, rows before the decoder layers
