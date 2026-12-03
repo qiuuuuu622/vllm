@@ -7,6 +7,7 @@ draft is cached, or how a daemon group is named, do not have to import the
 wire format.
 """
 
+import weakref
 from collections.abc import Generator, Iterable
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -131,6 +132,35 @@ def get_engine_dp_placement(vllm_config: VllmConfig, dp_rank: int) -> tuple[int,
     return 1, 0
 
 
+# Attention layers (e.g. DeepseekV4Attention / MLAAttention) canonicalize
+# `cache_config.cache_dtype` in place during target model construction (e.g.
+# "fp8" -> "fp8_ds_mla"). The target runs first in the engine worker and
+# mutates the shared CacheConfig before the draft loader fingerprints its key,
+# whereas the draft daemon runs in its own process before any model is built.
+# Keep the first pre-load cache_dtype per CacheConfig instance so both agree.
+_INITIAL_KV_CACHE_DTYPES: dict[int, tuple[weakref.ref[Any], str]] = {}
+
+
+def _resolve_initial_kv_cache_dtype(cache_config: Any) -> str:
+    key = id(cache_config)
+    entry = _INITIAL_KV_CACHE_DTYPES.get(key)
+    if entry is not None and entry[0]() is cache_config:
+        return entry[1]
+    dtype = cache_config.cache_dtype
+
+    def _on_gc(ref_obj: weakref.ref[Any], cache_id: int = key) -> None:
+        current = _INITIAL_KV_CACHE_DTYPES.get(cache_id)
+        if current is not None and current[0] is ref_obj:
+            _INITIAL_KV_CACHE_DTYPES.pop(cache_id, None)
+
+    try:
+        ref = weakref.ref(cache_config, _on_gc)
+    except TypeError:
+        return dtype
+    _INITIAL_KV_CACHE_DTYPES[key] = (ref, dtype)
+    return dtype
+
+
 def build_weight_cache_key(
     vllm_config: VllmConfig,
     model_config: "ModelConfig",
@@ -156,9 +186,11 @@ def build_weight_cache_key(
         vllm_config, parallel_config.data_parallel_rank
     )
     engram_config = vllm_config.engram_config
+    cache_config = vllm_config.cache_config
     return WeightCacheKey.from_model_config(
         model_config,
-        cache_config=vllm_config.cache_config,
+        cache_config=cache_config,
+        kv_cache_dtype=_resolve_initial_kv_cache_dtype(cache_config),
         tp_size=tp_size,
         tp_rank=rank % tp_size,
         pp_size=1 if is_draft else parallel_config.pipeline_parallel_size,

@@ -590,11 +590,21 @@ class WeightCacheDaemon:
     def _prune_watchers(self) -> None:
         """Close the watch connections of engines that have exited."""
         alive = []
+        poll_cls = getattr(select, "poll", None)
         for watcher in self._watchers:
             # Engines never write after the request, so a readable watcher
-            # has been closed by its engine.
-            readable, _, _ = select.select([watcher], [], [], 0)
-            if readable:
+            # has been closed by its engine. Use poll() when available so high
+            # fd numbers (>= FD_SETSIZE) from imported CUDA storages do not fail.
+            if poll_cls is not None:
+                poller = poll_cls()
+                poller.register(
+                    watcher, select.POLLIN | select.POLLHUP | select.POLLERR
+                )
+                closed = bool(poller.poll(0))
+            else:
+                readable, _, _ = select.select([watcher], [], [], 0)
+                closed = bool(readable)
+            if closed:
                 watcher.close()
             else:
                 alive.append(watcher)

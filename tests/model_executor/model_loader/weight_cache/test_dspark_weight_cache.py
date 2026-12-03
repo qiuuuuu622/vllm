@@ -275,3 +275,156 @@ def test_dspark_model_and_fused_markov_materialize_meta_buffers(monkeypatch) -> 
     assert not sampler.partial_sum.is_meta
     assert not sampler.step_embeds.is_meta
     assert sampler.markov_embed.device == torch.device("cpu")
+
+
+def test_draft_key_survives_target_kv_cache_dtype_canonicalization() -> None:
+    from vllm.config import CacheConfig, replace
+
+    def _make_vllm_config(cache_config: CacheConfig) -> Any:
+        hf_config = types.SimpleNamespace(
+            model_type="deepseek_v41",
+            architectures=["DSparkV41DraftModel"],
+            quantization_config={"quant_method": "deepseek_v4_fp8"},
+        )
+        model_config = types.SimpleNamespace(
+            model="/fake/model",
+            dtype=torch.bfloat16,
+            quantization="deepseek_v4_fp8",
+            quantization_config=None,
+            hf_config=hf_config,
+            hf_text_config=hf_config,
+            revision=None,
+            multimodal_config=None,
+            is_moe=True,
+        )
+        return (
+            types.SimpleNamespace(
+                model_config=model_config,
+                parallel_config=types.SimpleNamespace(
+                    tensor_parallel_size=8,
+                    pipeline_parallel_size=1,
+                    data_parallel_size=1,
+                    data_parallel_rank=0,
+                    rank=0,
+                    enable_expert_parallel=False,
+                    expert_placement_strategy="linear",
+                ),
+                cache_config=cache_config,
+                kernel_config=None,
+                engram_config=types.SimpleNamespace(
+                    cpu_offload=True, embedding_across_dp=False
+                ),
+                attention_config=types.SimpleNamespace(indexer_kv_dtype="fp8"),
+            ),
+            model_config,
+        )
+
+    # Separate draft daemon fingerprints before any model mutates cache_dtype.
+    daemon_cc = CacheConfig(cache_dtype="fp8")
+    daemon_vc, draft_mc = _make_vllm_config(daemon_cc)
+    daemon_key = build_weight_cache_key(daemon_vc, draft_mc, is_draft=True)
+
+    # Engine worker fingerprints target first, then DeepseekV4Attention mutates
+    # shared cache_config.cache_dtype in place ("fp8" -> "fp8_ds_mla").
+    engine_cc = CacheConfig(cache_dtype="fp8")
+    engine_vc, target_mc = _make_vllm_config(engine_cc)
+    build_weight_cache_key(engine_vc, target_mc, is_draft=False)
+    engine_cc.cache_dtype = "fp8_ds_mla"
+
+    # Draft sharing engine_cc still resolves the pre-load "fp8" key.
+    engine_draft_key = build_weight_cache_key(engine_vc, draft_mc, is_draft=True)
+    assert engine_draft_key == daemon_key
+    assert engine_draft_key.kv_cache_dtype == "fp8"
+
+    # An explicit draft kv_cache_dtype override creates a distinct CacheConfig
+    # and must still take effect.
+    override_cc = replace(engine_cc, cache_dtype="auto")
+    override_vc, _ = _make_vllm_config(override_cc)
+    override_key = build_weight_cache_key(override_vc, draft_mc, is_draft=True)
+    assert override_key.kv_cache_dtype == "auto"
+
+
+def test_materialize_remaining_meta_tensors_handles_plain_attributes() -> None:
+    from vllm.model_executor.model_loader.utils import (
+        _materialize_remaining_meta_tensors,
+    )
+
+    class _Child(nn.Module):
+        def __init__(self, shared: torch.Tensor) -> None:
+            super().__init__()
+            self.kv_cache = torch.tensor([])
+            self.shared_buf = shared
+
+    class _Parent(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.shared_buf = torch.empty((4, 8), dtype=torch.int32)
+            self.child_a = _Child(self.shared_buf)
+            self.child_b = _Child(self.shared_buf)
+
+    with torch.device("meta"):
+        model = _Parent()
+
+    assert model.child_a.kv_cache.is_meta
+    assert model.shared_buf.is_meta
+    assert model.child_a.shared_buf is model.shared_buf
+    assert model.child_b.shared_buf is model.shared_buf
+
+    _materialize_remaining_meta_tensors(model, torch.device("cpu"))
+
+    assert not model.child_a.kv_cache.is_meta
+    assert model.child_a.kv_cache.device == torch.device("cpu")
+    assert model.child_a.kv_cache.numel() == 0
+    assert not model.child_b.kv_cache.is_meta
+    assert not model.shared_buf.is_meta
+    assert model.shared_buf.device == torch.device("cpu")
+    assert model.child_a.shared_buf is model.shared_buf
+    assert model.child_b.shared_buf is model.shared_buf
+
+
+def test_daemon_prune_watchers_uses_poll_for_high_fds(monkeypatch) -> None:
+    import select
+
+    from vllm.model_executor.model_loader.weight_cache.daemon import WeightCacheDaemon
+
+    class _FakeWatcher:
+        def __init__(self, fd: int, events: list[tuple[int, int]]) -> None:
+            self._fd = fd
+            self._events = events
+            self.closed = False
+
+        def fileno(self) -> int:
+            return self._fd
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _FakePoll:
+        def __init__(self) -> None:
+            self._registered: list[_FakeWatcher] = []
+
+        def register(self, watcher: _FakeWatcher, mask: int) -> None:
+            self._registered.append(watcher)
+
+        def poll(self, timeout: int) -> list[tuple[int, int]]:
+            return self._registered[0]._events
+
+    monkeypatch.setattr(select, "poll", _FakePoll)
+    monkeypatch.setattr(
+        select,
+        "select",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            ValueError("filedescriptor out of range in select()")
+        ),
+    )
+
+    daemon = WeightCacheDaemon.__new__(WeightCacheDaemon)
+    alive_watcher = _FakeWatcher(2048, [])
+    closed_watcher = _FakeWatcher(2049, [(2049, select.POLLHUP)])
+    daemon._watchers = cast(Any, [alive_watcher, closed_watcher])
+
+    daemon._prune_watchers()
+
+    assert alive_watcher.closed is False
+    assert closed_watcher.closed is True
+    assert daemon._watchers == cast(Any, [alive_watcher])
