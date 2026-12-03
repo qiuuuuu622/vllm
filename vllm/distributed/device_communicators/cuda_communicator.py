@@ -215,6 +215,13 @@ class CudaCommunicator(DeviceCommunicatorBase):
         elif group_kind == "dcp":
             self._maybe_share_tp_pcie_ipc()
 
+        dbo_ag_subfloor_bytes = (
+            envs.VLLM_AG_PCIE_DMA_DBO_MIN_KB << 10
+            if group_kind in ("tp", "dcp")
+            and not envs.VLLM_BATCH_INVARIANT
+            and envs.VLLM_AG_PCIE_DMA_DBO_MIN_KB > 0
+            else 0
+        )
         if (
             (int8_allreduce_min_mb > 0 or dma_ag_rs_min_mb > 0)
             and current_platform.is_cuda()
@@ -232,6 +239,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
 
                 replay_numels: tuple[int, ...] = ()
                 shard_numels: tuple[int, ...] = ()
+                shard_min_bytes = dma_ag_rs_min_mb << 20
+                if dbo_ag_subfloor_bytes > 0 and shard_min_bytes > 0:
+                    shard_min_bytes = min(shard_min_bytes, dbo_ag_subfloor_bytes)
                 if config is not None and config.model_config is not None:
                     hidden = config.model_config.get_hidden_size()
                     tokens = config.scheduler_config.max_num_batched_tokens
@@ -242,7 +252,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
                         hidden,
                         tokens,
                         self.world_size,
-                        dma_ag_rs_min_mb << 20,
+                        shard_min_bytes,
                         256 << 20,
                     )
                 dma_rs_codec = (
@@ -250,16 +260,29 @@ class CudaCommunicator(DeviceCommunicatorBase):
                     if envs.VLLM_BATCH_INVARIANT or dma_ag_rs_min_mb <= 0
                     else envs.VLLM_RS_PCIE_DMA_CODEC
                 )
-                self.pcie_dma_ring = pcie_dma_ring.PcieDmaRing(
-                    group=self.device_group,
-                    device=self.device,
-                    all_reduce_min_bytes=int8_allreduce_min_mb << 20,
-                    sharded_min_bytes=dma_ag_rs_min_mb << 20,
-                    max_bytes=256 << 20,
-                    replay_numels=replay_numels,
-                    shard_numels=shard_numels,
-                    rs_codec=dma_rs_codec,
-                )
+                if dbo_ag_subfloor_bytes > 0:
+                    self.pcie_dma_ring = pcie_dma_ring.PcieDmaRing(
+                        group=self.device_group,
+                        device=self.device,
+                        all_reduce_min_bytes=int8_allreduce_min_mb << 20,
+                        sharded_min_bytes=dma_ag_rs_min_mb << 20,
+                        max_bytes=256 << 20,
+                        replay_numels=replay_numels,
+                        shard_numels=shard_numels,
+                        rs_codec=dma_rs_codec,
+                        sharded_subfloor_bytes=dbo_ag_subfloor_bytes,
+                    )
+                else:
+                    self.pcie_dma_ring = pcie_dma_ring.PcieDmaRing(
+                        group=self.device_group,
+                        device=self.device,
+                        all_reduce_min_bytes=int8_allreduce_min_mb << 20,
+                        sharded_min_bytes=dma_ag_rs_min_mb << 20,
+                        max_bytes=256 << 20,
+                        replay_numels=replay_numels,
+                        shard_numels=shard_numels,
+                        rs_codec=dma_rs_codec,
+                    )
                 self._owns_pcie_dma_ring = True
 
         self.pcie = PcieCollectiveRouter(
@@ -267,6 +290,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             self.pcie_dma_ring,
             self.fi_pcie_ipc_ar_comm,
             self.fi_pcie_ipc_ag_comm,
+            dbo_ag_subfloor_bytes=dbo_ag_subfloor_bytes,
         )
         self._uniform_all_gather = UniformAllGather(
             self.pcie, self._all_gatherv_uniform_fallback

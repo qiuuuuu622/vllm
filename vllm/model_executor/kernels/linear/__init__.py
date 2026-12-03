@@ -1102,8 +1102,12 @@ def init_mxfp8_linear_kernel(
     possible: list[type[Mxfp8LinearKernel]]
     if bmm_batch_size is not None:
         # Before --linear-backend filtering: a b12x request must not leave a
-        # multi-group layer without the emulation kernel.
-        b12x_bmm = [B12xMxfp8BmmLinearKernel] if bmm_batch_size == 1 else []
+        # multi-group layer without the emulation kernel when unsupported.
+        b12x_bmm = (
+            [B12xMxfp8BmmLinearKernel]
+            if bmm_batch_size == 1 or B12xMxfp8BmmLinearKernel.can_implement(config)[0]
+            else []
+        )
         possible = (
             [
                 DeepGemmMxfp8BmmLinearKernel,

@@ -42,7 +42,9 @@ _B12X_SUBMODULES = {
     for module_name in (
         "b12x.attention.paged",
         "b12x.gemm",
+        "b12x.gemm.bf16_gemv",
         "b12x.gemm.blockscaled",
+        "b12x.gemm._shared.wo_mxfp8",
         # TODO: Remove once B12X exposes the scale-swizzle API publicly.
         "b12x._lib.intrinsics",
         # TODO: Remove once B12X exposes program retention publicly.
@@ -65,6 +67,14 @@ def _get_submodule(module_name: str) -> ModuleType | None:
 
 def get_b12x_gemm() -> ModuleType | None:
     return _get_submodule("b12x.gemm")
+
+
+def get_b12x_bf16_gemv() -> ModuleType | None:
+    return _get_submodule("b12x.gemm.bf16_gemv")
+
+
+def get_b12x_wo_mxfp8() -> ModuleType | None:
+    return _get_submodule("b12x.gemm._shared.wo_mxfp8")
 
 
 def get_b12x_blockscaled() -> ModuleType | None:

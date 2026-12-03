@@ -333,6 +333,7 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         inputs: torch.Tensor,
         quanted_input: torch.Tensor | None,
         input_scale: torch.Tensor | None = None,
+        group_scales: torch.Tensor | None = None,
         expert_tokens: torch.Tensor | None = None,
         activation: MoEActivation | None = None,
         scatter_idx: torch.Tensor | None = None,
@@ -378,6 +379,8 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             or num_valid_tokens is not None
         )
         token_scales = scale2 if mode.has_secondary_scale else scale
+        if not has_input_processing:
+            return inputs, token_scales, None
         masked_params = None
         if (
             layout == "grouped_mask"
@@ -396,12 +399,21 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             inputs = masked_gated_activation(
                 inputs, quanted_input, expert_tokens, masked_params
             )
-            group_scales = None
+            group_scales_out = None
         else:
-            inputs, group_scales, token_scales = may_process_input(
+            workspace_group_scales = (
+                group_scales
+                if mode.has_group_scale
+                and group_scales is not None
+                and quanted_input is not None
+                and group_scales.size(0) == quanted_input.size(0)
+                else None
+            )
+            inputs, group_scales_out, token_scales = may_process_input(
                 config,
                 inputs=inputs,
-                outputs=quanted_input if has_input_processing else None,
+                outputs=quanted_input,
+                group_scales=workspace_group_scales,
                 token_scales=token_scales,
                 hadamard_block_size=hadamard_block_size,
                 layout=layout,
@@ -411,7 +423,7 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
                 use_pdl=self.use_pdl,
                 **activation_kwargs,
             )
-        input_scale = group_scales if mode.has_group_scale else token_scales
+        input_scale = group_scales_out if mode.has_group_scale else token_scales
         input_scale_2 = token_scales if mode.has_secondary_scale else None
         return inputs, input_scale, input_scale_2
 
@@ -742,6 +754,22 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
                     )
                 meta["shape"] = meta["shape"][:-1] + (last_dim // 2,)
 
+        for scale_name, sub_cfg, rows, width in (
+            ("w13_group_scales", w13_config, input_shape_m, K),
+            ("w2_group_scales", w2_config, real_shape_m, intermediate_dim),
+        ):
+            if sub_cfg.input_quant_mode.has_group_scale:
+                groups = math.ceil(width / sub_cfg.input_scale_group_size)
+                is_8bit_scale = sub_cfg.as_dtype.num_bits == 8
+                scale_cols = (groups + 3) // 4 if is_8bit_scale else groups
+                scale_dtype = (
+                    torch.int32 if is_8bit_scale else torch_dtype_map[sub_cfg.as_dtype]
+                )
+                buffer_metas[scale_name] = {
+                    "shape": (rows, scale_cols),
+                    "dtype": scale_dtype,
+                }
+
         required_buffers = [
             "quanted_gate_up_input",
             "gate_up_output",
@@ -755,6 +783,15 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
 
         return buffer_metas, required_buffers
 
+    _GROUP_SCALE_COMPANION = {
+        "quanted_gate_up_input": "w13_group_scales",
+        "quanted_down_input": "w2_group_scales",
+    }
+
+    @staticmethod
+    def _align_up_16(nbytes: int) -> int:
+        return (nbytes + 15) & ~15
+
     def _workspace_shapes(self, M: int, topk: int, activation: MoEActivation):
         buffer_metas, required_buffers = self.get_buffer_metas(M, topk, activation)
 
@@ -765,6 +802,13 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             buffer_meta = buffer_metas[name]
             nelement = math.prod(buffer_meta["shape"])
             nbytes = nelement * buffer_meta["dtype"].itemsize
+            scale_name = self._GROUP_SCALE_COMPANION.get(name)
+            if scale_name is not None and scale_name in buffer_metas:
+                scale_meta = buffer_metas[scale_name]
+                scale_nbytes = (
+                    math.prod(scale_meta["shape"]) * scale_meta["dtype"].itemsize
+                )
+                nbytes = self._align_up_16(nbytes) + scale_nbytes
             if index % 2 == 0:
                 workspace1_nbytes = max(workspace1_nbytes, nbytes)
             else:
@@ -775,8 +819,8 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         elem_size = self.moe_config.in_dtype.itemsize
 
         return (
-            (workspace1_nbytes // elem_size,),
-            (workspace2_nbytes // elem_size,),
+            ((workspace1_nbytes + elem_size - 1) // elem_size,),
+            ((workspace2_nbytes + elem_size - 1) // elem_size,),
             output_shape,
         )
 
@@ -806,8 +850,24 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         for index, name in enumerate(required_buffers[::-1]):
             buffer_meta = buffer_metas[name]
             workspace = workspace1 if index % 2 == 0 else workspace2
-            workspace = workspace.view(buffer_meta["dtype"])
-            buffers[name] = _resize_cache(workspace, buffer_meta["shape"])
+            buffers[name] = _resize_cache(
+                workspace.view(buffer_meta["dtype"]), buffer_meta["shape"]
+            )
+            scale_name = self._GROUP_SCALE_COMPANION.get(name)
+            if scale_name is not None and scale_name in buffer_metas:
+                scale_meta = buffer_metas[scale_name]
+                offset = self._align_up_16(
+                    math.prod(buffer_meta["shape"]) * buffer_meta["dtype"].itemsize
+                )
+                scale_nbytes = (
+                    math.prod(scale_meta["shape"]) * scale_meta["dtype"].itemsize
+                )
+                raw = workspace.reshape(-1).view(torch.uint8)
+                buffers[scale_name] = (
+                    raw[offset : offset + scale_nbytes]
+                    .view(scale_meta["dtype"])
+                    .view(scale_meta["shape"])
+                )
 
         return buffers
 
@@ -1120,6 +1180,7 @@ class HummingIndexedExperts(HummingExpertsBase):
             inputs=hidden_states,
             input_scale=a1q_scale,
             quanted_input=buffers.get("quanted_gate_up_input", None),
+            group_scales=buffers.get("w13_group_scales", None),
         )
 
         self.humming_forward(
@@ -1132,13 +1193,39 @@ class HummingIndexedExperts(HummingExpertsBase):
             **moe_kwargs1,
         )
 
-        inputs, input_scale, input_scale_2 = self.process_input(
-            "w2",
-            inputs=buffers["gate_up_output"],
-            quanted_input=buffers["quanted_down_input"],
-            activation=activation,
-            scatter_idx=scatter_idx,
+        from vllm.model_executor.layers.quantization.utils.humming.indexed_activation_quant import (  # noqa: E501
+            indexed_gated_activation_quant,
+            resolve_indexed_activation_quant,
         )
+
+        w2_plan = resolve_indexed_activation_quant(
+            self.humming_configs["w2"],
+            activation,
+            self.activation_config,
+            hadamard_block_size=self.quant_config.w2_hadamard_block_size,
+            scatter_idx=scatter_idx,
+            num_valid_tokens=None,
+            hidden_dim=buffers["quanted_down_input"].size(-1),
+        )
+        if w2_plan is not None:
+            inputs, input_scale = indexed_gated_activation_quant(
+                buffers["gate_up_output"],
+                buffers["quanted_down_input"],
+                topk_ids,
+                w2_plan,
+                group_scales=buffers.get("w2_group_scales", None),
+                expert_map=expert_map,
+            )
+            input_scale_2 = None
+        else:
+            inputs, input_scale, input_scale_2 = self.process_input(
+                "w2",
+                inputs=buffers["gate_up_output"],
+                quanted_input=buffers["quanted_down_input"],
+                group_scales=buffers.get("w2_group_scales", None),
+                activation=activation,
+                scatter_idx=scatter_idx,
+            )
 
         self.humming_forward(
             "w2",
@@ -1240,6 +1327,7 @@ class HummingGroupedExperts(HummingExpertsBase):
             inputs=hidden_states,
             input_scale=a1q_scale,
             quanted_input=buffers.get("quanted_gate_up_input", None),
+            group_scales=buffers.get("w13_group_scales", None),
             scatter_idx=scatter_idx,
             num_valid_tokens=num_valid_tokens,
         )
@@ -1261,6 +1349,7 @@ class HummingGroupedExperts(HummingExpertsBase):
             "w2",
             inputs=buffers["gate_up_output"],
             quanted_input=buffers["quanted_down_input"],
+            group_scales=buffers.get("w2_group_scales", None),
             activation=activation,
             num_valid_tokens=expert_offsets[-1:],
         )
@@ -1353,6 +1442,7 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
             inputs=hidden_states,
             input_scale=a1q_scale,
             quanted_input=buffers.get("quanted_gate_up_input", None),
+            group_scales=buffers.get("w13_group_scales", None),
             expert_tokens=expert_num_tokens,
         )
 
@@ -1373,6 +1463,7 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
             "w2",
             inputs=buffers["gate_up_output"],
             quanted_input=buffers["quanted_down_input"],
+            group_scales=buffers.get("w2_group_scales", None),
             expert_tokens=expert_num_tokens,
             activation=activation,
         )

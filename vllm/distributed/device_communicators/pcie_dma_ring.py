@@ -67,6 +67,7 @@ class PcieDmaRing:
         replay_numels: Sequence[int] = (),
         shard_numels: Sequence[int] = (),
         rs_codec: str = "",
+        sharded_subfloor_bytes: int = 0,
     ):
         self.disabled = True
         # Op -> where it beats NCCL, by gathered bytes (`calibrate`).
@@ -143,11 +144,16 @@ class PcieDmaRing:
         # Dim-0 reduce-scatter and all-gather replay one graph per covering
         # shard capacity instead of launching every ring step from the host.
         shard_align = FP8_QUANT_BLOCK if self.rs_codec else 8
+        shard_min_bytes = (
+            min(sharded_min_bytes, sharded_subfloor_bytes)
+            if sharded_subfloor_bytes > 0
+            else sharded_min_bytes
+        )
         shard_sizes = tuple(
             n
             for n in shard_numels
             if sharded_min_bytes > 0
-            and sharded_min_bytes <= n * self.world_size * 2 <= max_bytes
+            and shard_min_bytes <= n * self.world_size * 2 <= max_bytes
             and n % shard_align == 0
         )
         with self.session.capture():

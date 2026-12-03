@@ -4,7 +4,7 @@
 
 from enum import Enum, auto
 from types import ModuleType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -54,9 +54,10 @@ def dma_ring_wins(
     context: TransportContext,
     *,
     allow_subfloor: bool = False,
+    subfloor_bytes: int = 256 << 10,
 ) -> bool:
     """Apply the idle calibration or the compute-contended DMA floor."""
-    floor = min(minimum_bytes, 256 << 10) if allow_subfloor else minimum_bytes
+    floor = min(minimum_bytes, subfloor_bytes) if allow_subfloor else minimum_bytes
     if minimum_bytes <= 0 or full_bytes < floor:
         return False
     return (
@@ -89,11 +90,16 @@ class PcieCollectiveRouter:
         dma_ring: "PcieDmaRing | None" = None,
         ipc_all_reduce: "FlashInferPcieIpcAllReduce | None" = None,
         ipc_all_gather: "FlashInferPcieIpcAllGather | None" = None,
+        *,
+        dbo_small_all_gather: Any = None,
+        dbo_ag_subfloor_bytes: int = 0,
     ) -> None:
         self.world_size = world_size
         self.dma_ring = dma_ring
         self.ipc_all_reduce = ipc_all_reduce
         self.ipc_all_gather = ipc_all_gather
+        self.dbo_small_all_gather = dbo_small_all_gather
+        self.dbo_ag_subfloor_bytes = max(0, int(dbo_ag_subfloor_bytes))
 
     @property
     def has_ipc(self) -> bool:
@@ -103,7 +109,13 @@ class PcieCollectiveRouter:
 
     @property
     def enabled(self) -> bool:
-        return self.dma_ring is not None or self.has_ipc
+        return (
+            self.dma_ring is not None
+            or self.has_ipc
+            or (
+                self.dbo_small_all_gather is not None and not current_platform.is_rocm()
+            )
+        )
 
     def use_dma(
         self,
@@ -113,6 +125,7 @@ class PcieCollectiveRouter:
         context: TransportContext,
         *,
         allow_subfloor: bool = False,
+        subfloor_bytes: int = 256 << 10,
     ) -> bool:
         ring = self.dma_ring
         if ring is None:
@@ -126,6 +139,7 @@ class PcieCollectiveRouter:
             ring.curves.get(op),
             context,
             allow_subfloor=subfloor,
+            subfloor_bytes=subfloor_bytes,
         )
 
     def ipc_gather(
@@ -159,12 +173,49 @@ class PcieCollectiveRouter:
             return ag.all_gather(shard, target).view(shape)
         return None
 
+    def dbo_small_gather(
+        self,
+        inp: torch.Tensor,
+        context: TransportContext,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
+        """Route small DBO all-gathers through a pluggable DBO-friendly
+        transport (e.g. FlashInfer small-AG workspace) without affecting SM_FREE."""
+        hook = self.dbo_small_all_gather
+        if (
+            hook is None
+            or context is not TransportContext.SM_CONTENDED_DBO
+            or current_platform.is_rocm()
+            or not inp.is_contiguous()
+            or inp.numel() == 0
+            or inp.dim() < 1
+        ):
+            return None
+        shape = (inp.shape[0] * self.world_size, *inp.shape[1:])
+        if out is not None and (
+            not out.is_contiguous()
+            or out.shape != shape
+            or out.dtype != inp.dtype
+            or out.device != inp.device
+        ):
+            return None
+        shard = inp.view(inp.shape[0], -1) if inp.dim() >= 2 else inp.unsqueeze(-1)
+        target = (
+            None
+            if out is None
+            else (out.view(out.shape[0], -1) if out.dim() >= 2 else out.unsqueeze(-1))
+        )
+        if hook.should_use(shard, target, context=context):
+            return hook.all_gather(shard, target).view(shape)
+        return None
+
     def can_dma_gather(
         self,
         inp: torch.Tensor,
         context: TransportContext,
         *,
         allow_subfloor: bool = False,
+        subfloor_bytes: int = 256 << 10,
     ) -> bool:
         if (
             self.dma_ring is None
@@ -182,6 +233,7 @@ class PcieCollectiveRouter:
             "all_gather",
             context,
             allow_subfloor=allow_subfloor,
+            subfloor_bytes=subfloor_bytes,
         )
 
     def _dma_gather_unchecked(
@@ -214,8 +266,14 @@ class PcieCollectiveRouter:
         out: torch.Tensor | None = None,
         *,
         allow_subfloor: bool = False,
+        subfloor_bytes: int = 256 << 10,
     ) -> torch.Tensor | None:
-        if not self.can_dma_gather(inp, context, allow_subfloor=allow_subfloor):
+        if not self.can_dma_gather(
+            inp,
+            context,
+            allow_subfloor=allow_subfloor,
+            subfloor_bytes=subfloor_bytes,
+        ):
             return None
         return self._dma_gather_unchecked(inp, out)
 
@@ -230,7 +288,36 @@ class PcieCollectiveRouter:
         result = self.ipc_gather(inp, context, out)
         if result is not None:
             return result
-        return self.dma_gather(inp, context, out, allow_subfloor=allow_subfloor)
+        if (
+            context is TransportContext.SM_CONTENDED_DBO
+            and self.dbo_small_all_gather is not None
+        ):
+            full_bytes = inp.nbytes * self.world_size
+            dma_floor = (
+                self.dma_ring.sharded_min_bytes if self.dma_ring is not None else 0
+            )
+            if dma_floor <= 0 or full_bytes < dma_floor:
+                result = self.dbo_small_gather(inp, context, out)
+                if result is not None:
+                    return result
+        dbo_subfloor = (
+            context is TransportContext.SM_CONTENDED_DBO
+            and self.dbo_ag_subfloor_bytes > 0
+        )
+        effective_allow = allow_subfloor or dbo_subfloor
+        if allow_subfloor and dbo_subfloor:
+            subfloor_bytes = min(256 << 10, self.dbo_ag_subfloor_bytes)
+        elif dbo_subfloor:
+            subfloor_bytes = self.dbo_ag_subfloor_bytes
+        else:
+            subfloor_bytes = 256 << 10
+        return self.dma_gather(
+            inp,
+            context,
+            out,
+            allow_subfloor=effective_allow,
+            subfloor_bytes=subfloor_bytes,
+        )
 
     def reduce_scatter(
         self, inp: torch.Tensor, context: TransportContext

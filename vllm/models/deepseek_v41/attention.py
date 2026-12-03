@@ -82,6 +82,9 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
 from vllm.models.deepseek_v4.attention import fill_short_context_topk_indices
 from vllm.models.deepseek_v4.common.grouped_wo_a import DeepseekV4GroupedWoA
 from vllm.models.deepseek_v41.common.ops.fused_layout import Q_CHUNK
+from vllm.models.deepseek_v41.common.ops.packed_all_gather import (
+    all_gather_coalesced_rows,
+)
 from vllm.models.deepseek_v41.common.rope import build_deepseek_v4_rope
 from vllm.models.deepseek_v41.compressor import DeepseekCompressor
 from vllm.platforms import current_platform
@@ -878,6 +881,11 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         qr_kv, kv_score, _ = self._run_parallel_input_projections(hidden_states)
         _, _, kv = self._split_qkv_and_norm(qr_kv)
         cache_positions = positions
+        latent: torch.Tensor | None = None
+        if self.compressor is not None:
+            latent = self.compressor(
+                kv_score, positions, group=None if self.use_pcp else group
+            )
         if isinstance(attn_metadata, dict):
             # The KV half of _fused_qnorm_rope_kv_insert, bit for bit, without
             # the unused query; same as dspark's _insert_context_kv.
@@ -887,7 +895,10 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             )
             cache_kv, slot_mapping = kv, swa_metadata.slot_mapping
             if group is not None:
-                cache_kv = group.all_gather(kv.contiguous(), dim=0)
+                if latent is not None:
+                    cache_kv, latent = all_gather_coalesced_rows(group, (kv, latent))
+                else:
+                    cache_kv = group.all_gather(kv.contiguous(), dim=0)
                 assert swa_metadata.cache_slot_mapping is not None
                 assert swa_metadata.cache_positions is not None
                 slot_mapping = swa_metadata.cache_slot_mapping
@@ -904,12 +915,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 else None,
                 self.kv_mxfp8,
             )
+        elif group is not None and latent is not None:
+            latent = group.all_gather(latent, dim=0)
         if self.compressor is not None:
-            latent = self.compressor(
-                kv_score, positions, group=None if self.use_pcp else group
-            )
-            if group is not None and latent is not None:
-                latent = group.all_gather(latent, dim=0)
             self.compressor.insert_cache(latent, cache_positions, self.rotary_emb)
             if self.indexer is not None and self.indexer.owns_k:
                 self.indexer._produce_k(
@@ -1051,12 +1059,49 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         index_q_scale: torch.Tensor | None = None
         index_weights_out: torch.Tensor | None = None
         latent: torch.Tensor | None = None
+        cache_latent: torch.Tensor | None = None
+        cache_positions = positions
         # Keep PCP collectives on one stream in the same order on every rank.
         aux_stream = (
             aux_streams[0] if aux_streams is not None and not self.use_pcp else None
         )
 
-        if compressor is not None:
+        if self.use_pcp and compressor is not None and isinstance(attn_metadata, dict):
+            # Run the compressor first so this layer's KV rows and latent pack
+            # into a single contiguous all-gather overlapped with wq_b.
+            latent = compressor(kv_score, positions)
+            if latent is not None:
+                cp_group = self.cp_group
+                assert cp_group is not None
+                swa_metadata = cast(
+                    "DeepseekSparseSWAMetadata",
+                    attn_metadata[self.swa_cache_layer.prefix],
+                )
+                assert swa_metadata.cache_positions is not None
+                export_rows = self._token_parallel_export_rows(attn_metadata)
+                kv_to_gather = (
+                    kv.index_select(0, export_rows) if export_rows is not None else kv
+                )
+                q, (gathered_kv, cache_latent) = maybe_execute_in_parallel(
+                    lambda: self._wq_b_proj(qr, qr_scale),
+                    lambda: all_gather_coalesced_rows(cp_group, (kv_to_gather, latent)),
+                    self.ln_events[2],
+                    self.ln_events[3],
+                    aux_streams[0] if aux_streams is not None else None,
+                )
+                q = q.view(-1, self.n_local_heads, self.head_dim)
+                q = self._fused_qnorm_rope_kv_insert(
+                    q,
+                    kv,
+                    positions,
+                    attn_metadata,
+                    window_kv=gathered_kv if export_rows is not None else None,
+                    cache_kv=gathered_kv if export_rows is None else None,
+                )
+                cache_positions = swa_metadata.cache_positions
+            else:
+                q = project_query_and_cache_kv()
+        elif compressor is not None:
             # Q projection / KV insertion on the default stream overlaps the
             # compressor on aux stream 0 (sequential on ROCm).
             q, latent = maybe_execute_in_parallel(
@@ -1066,20 +1111,19 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 self.ln_events[1],
                 aux_stream,
             )
+            cache_latent = latent
+            if self.use_pcp and latent is not None:
+                assert isinstance(attn_metadata, dict)
+                swa_metadata = cast(
+                    "DeepseekSparseSWAMetadata",
+                    attn_metadata[self.swa_cache_layer.prefix],
+                )
+                assert swa_metadata.cache_positions is not None
+                assert self.cp_group is not None
+                cache_latent = self.cp_group.all_gather(latent, dim=0)
+                cache_positions = swa_metadata.cache_positions
         else:
             q = project_query_and_cache_kv()
-
-        cache_latent = latent
-        cache_positions = positions
-        if self.use_pcp and latent is not None:
-            assert isinstance(attn_metadata, dict)
-            swa_metadata = cast(
-                "DeepseekSparseSWAMetadata", attn_metadata[self.swa_cache_layer.prefix]
-            )
-            assert swa_metadata.cache_positions is not None
-            assert self.cp_group is not None
-            cache_latent = self.cp_group.all_gather(latent, dim=0)
-            cache_positions = swa_metadata.cache_positions
 
         def prepare_indexer():
             if indexer is None:
@@ -1252,6 +1296,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             dict[str, AttentionMetadata] | list[dict[str, AttentionMetadata]] | None
         ),
         window_kv: torch.Tensor | None = None,
+        cache_kv: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Ready `q` for the attention kernel and publish this step's KV.
 
@@ -1318,7 +1363,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                     self.kv_mxfp8,
                 )
             else:
-                cache_kv = self.cp_group.all_gather(kv.contiguous(), dim=0)
+                if cache_kv is None:
+                    cache_kv = self.cp_group.all_gather(kv.contiguous(), dim=0)
                 assert swa_metadata.cache_slot_mapping is not None
                 assert swa_metadata.cache_positions is not None
                 torch.ops._C.fused_deepseek_v4_kv_rope_insert(
