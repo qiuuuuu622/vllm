@@ -159,11 +159,66 @@ def _iter_humming_indexed_layers(
     return found
 
 
+_QUANT_TENSOR_ATTRS: tuple[str, ...] = (
+    "w1_scale",
+    "w2_scale",
+    "w1_zp",
+    "w2_zp",
+    "w1_bias",
+    "w2_bias",
+    "g1_alphas",
+    "g2_alphas",
+    "w1_input_scale",
+    "w2_input_scale",
+    "w1_input_scale_2",
+    "w2_input_scale_2",
+)
+
+
+def _has_freed_weights(module: torch.nn.Module) -> bool:
+    """Return True when a module's MoE weights were freed to 0-element
+    tensors (e.g. DSpark `prefill_context_kv_only` draft models)."""
+    for attr in ("w13_weight", "w2_weight"):
+        t = getattr(module, attr, None)
+        if isinstance(t, torch.Tensor) and t.numel() == 0:
+            return True
+    return False
+
+
+def _has_live_humming_weights(module: torch.nn.Module, experts: Any) -> bool:
+    """Return True iff `module` holds live 3D CUDA MoE weights and intact
+    quantization tensors required by `HummingIndexedExperts`."""
+    w13 = getattr(module, "w13_weight", None)
+    w2 = getattr(module, "w2_weight", None)
+    if not (
+        isinstance(w13, torch.Tensor)
+        and isinstance(w2, torch.Tensor)
+        and w13.is_cuda
+        and w2.is_cuda
+        and not w13.is_meta
+        and not w2.is_meta
+        and w13.dim() == 3
+        and w2.dim() == 3
+        and w13.numel() > 0
+        and w2.numel() > 0
+    ):
+        return False
+    qcfg = getattr(experts, "quant_config", None)
+    if qcfg is not None:
+        for attr in _QUANT_TENSOR_ATTRS:
+            t = getattr(qcfg, attr, None)
+            if isinstance(t, torch.Tensor) and (t.is_meta or t.numel() == 0):
+                return False
+    return True
+
+
 def _collect_indexed_activation_specs(
     layers: list[tuple[torch.nn.Module, Any]],
 ) -> list[IndexedActivationWarmupSpec]:
     specs: dict[IndexedActivationWarmupSpec, None] = {}
     for module, experts in layers:
+        if _has_freed_weights(module):
+            continue
         activation = (
             getattr(module, "activation", None) or experts.moe_config.activation
         )
@@ -198,16 +253,10 @@ def _warm_humming_indexed_buckets(
     seen: set[tuple[Any, ...]] = set()
     launched = 0
     for module, experts in layers:
-        w13 = getattr(module, "w13_weight", None)
-        w2 = getattr(module, "w2_weight", None)
-        if not (
-            isinstance(w13, torch.Tensor)
-            and isinstance(w2, torch.Tensor)
-            and w13.is_cuda
-            and not w13.is_meta
-            and not w2.is_meta
-        ):
+        if not _has_live_humming_weights(module, experts):
             continue
+        w13 = module.w13_weight
+        w2 = module.w2_weight
         moe_cfg = experts.moe_config
         top_k = int(moe_cfg.experts_per_token)
         max_m = math.ceil(
