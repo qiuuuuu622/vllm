@@ -33,6 +33,12 @@ from vllm.triton_utils import tl, triton
 
 _LOG2E = tl.constexpr(1.4426950408889634)
 _MXFP8_GROUP_SIZE = 32
+INDEXED_ACTIVATION_ROWS_PER_CTA: tuple[int, ...] = (1, 2, 4)
+
+
+def select_rows_per_cta(rows: int) -> int:
+    """Pick multi-row CTA packing for indexed gated activation."""
+    return 4 if rows >= 256 else (2 if rows >= 64 else 1)
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,7 +47,7 @@ class IndexedActivationQuantPlan:
     quantize_mxfp8: bool
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_rows"])
 def _indexed_gated_activation_mxfp8_kernel(
     x_ptr,
     out_ptr,
@@ -116,7 +122,7 @@ def _indexed_gated_activation_mxfp8_kernel(
                 )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_rows"])
 def _indexed_gated_activation_bf16_kernel(
     x_ptr,
     out_ptr,
@@ -233,7 +239,7 @@ def indexed_gated_activation_quant(
     expert_map_arg = expert_map if expert_map is not None else flat_ids
 
     clamped, limit, alpha, beta = plan.params
-    rows_per_cta = 4 if rows >= 256 else (2 if rows >= 64 else 1)
+    rows_per_cta = select_rows_per_cta(rows)
 
     if plan.quantize_mxfp8:
         assert n % _MXFP8_GROUP_SIZE == 0

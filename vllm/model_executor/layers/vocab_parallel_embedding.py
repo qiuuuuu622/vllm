@@ -31,6 +31,7 @@ from vllm.model_executor.layers.quantization.utils.fp8_utils import is_fp8
 from vllm.model_executor.layers.utils import (
     dispatch_cpu_unquantized_gemm,
     dispatch_unquantized_gemm,
+    maybe_use_ll_bf16_lm_head,
     maybe_use_skinny_gemm,
 )
 from vllm.model_executor.parameter import BasevLLMParameter
@@ -74,6 +75,8 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
             layer.cpu_linear = None
         elif current_platform.is_cuda() and isinstance(layer, ParallelLMHead):
             maybe_use_skinny_gemm(layer)
+            if not getattr(layer, "use_skinny_gemm", False):
+                maybe_use_ll_bf16_lm_head(layer)
 
     def apply(
         self,
