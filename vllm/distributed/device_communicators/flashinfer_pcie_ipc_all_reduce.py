@@ -351,6 +351,7 @@ class FlashInferPcieIpcAllReduce:
         self.rs_workspace: Any | None = None
         self.hidden_dim = 0
         self.widths: frozenset[int] = frozenset()
+        self._prepared_shapes: set[tuple[int, int]] = set()
         self.ar_envelope: dict[int, EnvelopeDecision] = {}
         self.ar_max_rows: dict[int, int] = {}
         self.sp_ag_envelope: EnvelopeDecision | None = None
@@ -454,6 +455,7 @@ class FlashInferPcieIpcAllReduce:
             tune_group=self.tune_group,
         )
         workspace.prepare(shapes, dtype=dtype)
+        self._prepared_shapes = set(shapes)
         self.ar_envelope = {}
         self.ar_max_rows = {w: max(bs) for w, bs in widths_to_batches.items()}
         if _can_calibrate_against_pynccl(pynccl_comm, self.device, envelope_timer):
@@ -825,7 +827,38 @@ class FlashInferPcieIpcAllReduce:
         """Move the single-stream workspaces to and from the capture stream."""
         return _rebind_around(self.device, self._workspaces())
 
+    def cudagraph_pre_capture_key(self) -> tuple[type, int]:
+        return (type(self), id(self))
+
+    def prepare_for_cudagraph_capture(
+        self,
+        num_tokens: int,
+        attn_metadata: Any | None,
+    ) -> None:
+        """Resolve PCIe IPC all-reduce launch configs outside CUDA graph capture
+        for batch sizes not covered by initial setup (e.g. speculator shapes)."""
+        if (
+            self.disabled
+            or self.workspace is None
+            or self.dtype is None
+            or num_tokens <= 0
+        ):
+            return
+        prepare_fn = getattr(self.workspace, "prepare", None)
+        if not callable(prepare_fn):
+            return
+        missing = [
+            (num_tokens, width)
+            for width in sorted(self.widths)
+            if num_tokens <= self.ar_max_rows.get(width, 0)
+            and (num_tokens, width) not in self._prepared_shapes
+        ]
+        if missing:
+            prepare_fn(missing, dtype=self.dtype)
+            self._prepared_shapes.update(missing)
+
     def destroy(self) -> None:
+        self._prepared_shapes.clear()
         for workspace in self._workspaces():
             workspace.destroy()
         self.workspace = self.ag_workspace = self.rs_workspace = None
@@ -856,6 +889,7 @@ class FlashInferPcieIpcAllGather:
         self.workspace: Any | None = None
         self.dtype: torch.dtype | None = None
         self.widths: frozenset[int] = frozenset()
+        self._prepared_shapes: set[tuple[int, int]] = set()
         self.ag_envelope: dict[int, EnvelopeDecision] = {}
         # Width -> the most rows a shard of that width may have.
         self.max_rows: dict[int, int] = {}
@@ -1017,7 +1051,38 @@ class FlashInferPcieIpcAllGather:
             self.device, [] if self.workspace is None else [self.workspace]
         )
 
+    def cudagraph_pre_capture_key(self) -> tuple[type, int]:
+        return (type(self), id(self))
+
+    def prepare_for_cudagraph_capture(
+        self,
+        num_tokens: int,
+        attn_metadata: Any | None,
+    ) -> None:
+        """Resolve PCIe IPC all-gather launch configs outside CUDA graph capture
+        for batch sizes not covered by initial setup."""
+        if (
+            self.disabled
+            or self.workspace is None
+            or self.dtype is None
+            or num_tokens <= 0
+        ):
+            return
+        prepare_fn = getattr(self.workspace, "prepare", None)
+        if not callable(prepare_fn):
+            return
+        missing = [
+            (num_tokens, width)
+            for width in sorted(self.widths)
+            if num_tokens <= self.max_rows.get(width, 0)
+            and (num_tokens, width) not in self._prepared_shapes
+        ]
+        if missing:
+            prepare_fn(missing, dtype=self.dtype)
+            self._prepared_shapes.update(missing)
+
     def destroy(self) -> None:
+        self._prepared_shapes.clear()
         if self.workspace is not None:
             self.workspace.destroy()
             self.workspace = None

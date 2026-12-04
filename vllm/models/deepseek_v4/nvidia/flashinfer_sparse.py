@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """DeepSeek V4 FlashInfer sparse MLA backend."""
 
-from typing import TYPE_CHECKING, ClassVar, cast
+from collections.abc import Hashable, Mapping
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import torch
 
@@ -693,6 +694,82 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
     def _reserve_empty_forward_workspace(self) -> None:
         self._get_workspace(
             torch.device("cuda", torch.accelerator.current_device_index())
+        )
+
+    def cudagraph_pre_capture_key(self) -> Hashable:
+        swa_kv = self.swa_cache_layer.kv_cache
+        swa_only = self.compress_ratio <= 1
+        extra_kv = None if swa_only else self.kv_cache
+        return (
+            type(self),
+            self.swa_cache_layer.prefix.partition(".")[0],
+            self.compress_ratio,
+            self.window_size,
+            self.padded_heads,
+            self.head_dim,
+            self.kv_cache_torch_dtype,
+            None
+            if self.topk_indices_buffer is None
+            else tuple(self.topk_indices_buffer.shape[1:]),
+            (tuple(swa_kv.shape), tuple(swa_kv.stride()), swa_kv.dtype),
+            None
+            if extra_kv is None
+            else (tuple(extra_kv.shape), tuple(extra_kv.stride()), extra_kv.dtype),
+        )
+
+    def prepare_for_cudagraph_capture(
+        self,
+        num_tokens: int,
+        attn_metadata: Mapping[str, Any] | None,
+    ) -> None:
+        """Populate FlashInfer SM120 per-shape functional attention plans
+        outside CUDA graph capture when full-model eager warmup is skipped."""
+        if attn_metadata is None:
+            return
+        swa_metadata = cast(
+            "DeepseekSparseSWAMetadata | None",
+            attn_metadata.get(self.swa_cache_layer.prefix),
+        )
+        if swa_metadata is None:
+            return
+        swa_kv_cache = self.swa_cache_layer.kv_cache
+        if swa_kv_cache.numel() == 0:
+            return
+        active_tokens = swa_metadata.num_decode_tokens + swa_metadata.num_prefill_tokens
+        if active_tokens <= 0:
+            return
+        swa_only = self.compress_ratio <= 1
+        self_kv_cache = None if swa_only else self.kv_cache
+        if self_kv_cache is not None and self_kv_cache.numel() == 0:
+            return
+        flashmla_metadata = cast(
+            DeepseekV4FlashMLAMetadata | None,
+            attn_metadata.get(self.prefix),
+        )
+        q_dtype = (
+            torch.float8_e4m3fn
+            if self.kv_cache_torch_dtype == torch.float8_e4m3fn
+            else torch.bfloat16
+        )
+        device = swa_kv_cache.device
+        q = torch.empty(
+            (active_tokens, self.padded_heads, self.head_dim),
+            dtype=q_dtype,
+            device=device,
+        )
+        output = torch.empty(
+            (active_tokens, self.padded_heads, self.head_dim),
+            dtype=torch.bfloat16,
+            device=device,
+        )
+        self._forward_sparse_impl(
+            q=q,
+            output=output,
+            flashmla_metadata=flashmla_metadata,
+            swa_metadata=swa_metadata,
+            self_kv_cache=self_kv_cache,
+            swa_kv_cache=swa_kv_cache,
+            swa_only=swa_only,
         )
 
     def _forward_sparse_impl(

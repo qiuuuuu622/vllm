@@ -1749,3 +1749,115 @@ def test_speculator_full_warmup_separates_speculative_depths(monkeypatch):
         for d in warmed
         if isinstance(d, SpeculatorBatchDescriptor)
     ] == [(64, 4), (64, 2)]
+
+
+def test_full_warmup_runs_deduplicated_pre_capture_planners_on_skip(monkeypatch):
+    """Skipped FULL descriptors run deduplicated CudagraphPreCapturePlanners
+    outside CUDA graph capture, while warmed descriptors do not re-invoke them."""
+    monkeypatch.delenv("VLLM_CUDAGRAPH_WARMUP_ALL", raising=False)
+    calls: list[tuple[str, int, str]] = []
+
+    class FakePlanner(torch.nn.Module):
+        def __init__(self, key: str, tag: str) -> None:
+            super().__init__()
+            self._key = key
+            self._tag = tag
+
+        def cudagraph_pre_capture_key(self) -> str:
+            return self._key
+
+        def prepare_for_cudagraph_capture(
+            self, num_tokens: int, attn_metadata: dict[str, object] | None
+        ) -> None:
+            marker = attn_metadata["marker"] if attn_metadata is not None else "missing"
+            calls.append((self._tag, num_tokens, marker))
+
+    model = torch.nn.Sequential(
+        FakePlanner("swa", "swa-0"),
+        FakePlanner("swa", "swa-1"),  # duplicate key: must be deduplicated
+        FakePlanner("compressed", "comp-0"),
+    )
+    descs = [
+        BatchExecutionDescriptor(
+            cg_mode=CUDAGraphMode.FULL, num_tokens=t, num_reqs=t, uniform_token_count=1
+        )
+        for t in (64, 48, 32)
+    ]
+    manager = _make_warmup_test_manager(monkeypatch, full_descs=descs)
+    manager.configure_warmup_breakpoints(model=model)
+
+    events: list[tuple[str, int]] = []
+
+    def create_forward_fn(desc: BatchExecutionDescriptor):
+        manager._set_capture_attn_metadatas(
+            [(desc.num_tokens, {"marker": f"tok-{desc.num_tokens}"})]
+        )
+
+        def forward_fn(cg_mode: CUDAGraphMode) -> None:
+            events.append((cg_mode.name, desc.num_tokens))
+
+        return forward_fn
+
+    @contextmanager
+    def fake_graph_capture(*args, **kwargs):
+        yield SimpleNamespace(stream=MagicMock())
+
+    with (
+        patch.object(gpu_cudagraph_utils, "graph_capture", fake_graph_capture),
+        patch.object(gpu_cudagraph_utils, "current_stream", return_value=MagicMock()),
+        patch.object(gpu_cudagraph_utils, "get_offloader", return_value=MagicMock()),
+        patch.object(gpu_cudagraph_utils, "is_global_first_rank", return_value=False),
+        patch.object(gpu_cudagraph_utils.torch.cuda, "CUDAGraph"),
+        patch.object(
+            gpu_cudagraph_utils.torch.cuda, "graph", return_value=nullcontext()
+        ),
+    ):
+        gpu_cudagraph_utils.CudaGraphManager.capture(manager, create_forward_fn)
+
+    # 64 and 32 are warmed (interval (32, 64] vs [1..32]); 48 skips warmup and
+    # triggers each unique planner once outside capture.
+    assert events == [
+        ("NONE", 64),
+        ("FULL", 64),
+        ("FULL", 48),
+        ("NONE", 32),
+        ("FULL", 32),
+    ]
+    assert calls == [
+        ("swa-0", 48, "tok-48"),
+        ("comp-0", 48, "tok-48"),
+    ]
+    assert manager._pending_pre_capture_metadatas == ()
+
+
+def test_collect_pre_capture_planners_includes_tp_communicator(monkeypatch):
+    """TP device_communicator sub-communicators implementing
+    CudagraphPreCapturePlanner are automatically collected."""
+    from vllm.v1.worker.gpu.cudagraph_regimes import collect_pre_capture_planners
+
+    prepared: list[int] = []
+
+    class FakePcieArComm:
+        def cudagraph_pre_capture_key(self):
+            return (type(self), id(self))
+
+        def prepare_for_cudagraph_capture(self, num_tokens: int, attn_metadata) -> None:
+            prepared.append(num_tokens)
+
+    ar_comm = FakePcieArComm()
+    fake_tp_group = SimpleNamespace(
+        device_communicator=SimpleNamespace(
+            fi_pcie_ipc_ar_comm=ar_comm,
+            fi_pcie_ipc_ag_comm=None,
+        )
+    )
+
+    import vllm.distributed.parallel_state as parallel_state
+
+    monkeypatch.setattr(parallel_state, "model_parallel_is_initialized", lambda: True)
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: fake_tp_group)
+
+    planners = collect_pre_capture_planners(None, None)
+    assert planners == (ar_comm,)
+    planners[0].prepare_for_cudagraph_capture(85, None)
+    assert prepared == [85]

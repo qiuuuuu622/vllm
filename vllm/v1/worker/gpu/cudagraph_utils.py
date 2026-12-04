@@ -52,7 +52,9 @@ from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cp_utils import prepare_dcp_local_seq_lens
 from vllm.v1.worker.gpu.cudagraph_regimes import (
+    CudagraphPreCapturePlanner,
     collect_dispatch_breakpoints,
+    collect_pre_capture_planners,
     full_warmup_regime_key,
     normalize_breakpoints,
 )
@@ -208,6 +210,12 @@ class CudaGraphManager:
         self._warmup_breakpoints: tuple[int, ...] = collect_dispatch_breakpoints(
             None, vllm_config
         )
+        self._pre_capture_planners: tuple[CudagraphPreCapturePlanner, ...] = (
+            collect_pre_capture_planners(None, vllm_config)
+        )
+        self._pending_pre_capture_metadatas: Sequence[
+            tuple[int, Mapping[str, Any] | None]
+        ] = ()
         self.pool = current_platform.get_global_graph_pool() if cudagraph_mode else None
         # The stream of the last capture; graphs replayed inside these ones (in
         # their eager breaks) can capture on it to share the pool's free blocks.
@@ -450,6 +458,10 @@ class CudaGraphManager:
         self.graphs.clear()
         self._warmed_full_regimes.clear()
         self._warmup_breakpoints = collect_dispatch_breakpoints(None, self.vllm_config)
+        self._pre_capture_planners = collect_pre_capture_planners(
+            None, self.vllm_config
+        )
+        self._pending_pre_capture_metadatas = ()
         self._graphs_captured = False
         if self.breakable_cg_runner is not None:
             BreakableCUDAGraphWrapper.clear_all_graphs()
@@ -462,12 +474,31 @@ class CudaGraphManager:
         model: nn.Module | None = None,
         breakpoints: Iterable[int] | None = None,
     ) -> None:
-        """Resolve and store Common Refinement dispatch breakpoints."""
+        """Resolve and store Common Refinement dispatch breakpoints and
+        deduplicated per-shape pre-capture planners."""
         self._warmup_breakpoints = (
             normalize_breakpoints(breakpoints)
             if breakpoints is not None
             else collect_dispatch_breakpoints(model, self.vllm_config)
         )
+        self._pre_capture_planners = collect_pre_capture_planners(
+            model, self.vllm_config
+        )
+
+    def _set_capture_attn_metadatas(
+        self,
+        attn_metadatas: Sequence[tuple[int, Mapping[str, Any] | None]],
+    ) -> None:
+        self._pending_pre_capture_metadatas = attn_metadatas
+
+    def _prepare_for_skipped_warmup(self) -> None:
+        metadatas = self._pending_pre_capture_metadatas
+        self._pending_pre_capture_metadatas = ()
+        if not self._pre_capture_planners or not metadatas:
+            return
+        for num_tokens, attn_metadata in metadatas:
+            for planner in self._pre_capture_planners:
+                planner.prepare_for_cudagraph_capture(num_tokens, attn_metadata)
 
     def _warmup_regime_key(self, desc: BatchExecutionDescriptor) -> tuple[Any, ...]:
         """Equivalence-class key for FULL capture eager warmup deduplication."""
@@ -552,6 +583,7 @@ class CudaGraphManager:
                     if self._should_warmup_for_capture(desc):
                         # Prepare inputs and get forward function
                         forward_fn = create_forward_fn(desc)
+                        self._pending_pre_capture_metadatas = ()
                         self._warmup_for_capture(forward_fn)
                         self._on_warmup_for_capture_complete(desc)
                         if (
@@ -560,8 +592,10 @@ class CudaGraphManager:
                         ):
                             # Capture with fresh attention state.
                             forward_fn = create_forward_fn(desc)
+                            self._pending_pre_capture_metadatas = ()
                     else:
                         forward_fn = create_forward_fn(desc)
+                        self._prepare_for_skipped_warmup()
 
                     # Capture
                     logger.debug(
@@ -915,6 +949,19 @@ class ModelCudaGraphManager(CudaGraphManager):
                     desc,
                     for_capture=True,
                 )
+                self._set_capture_attn_metadatas(
+                    [
+                        (
+                            ctx.batch_descriptor.num_tokens
+                            if ctx.batch_descriptor is not None
+                            else num_tokens // desc.num_ubatches,
+                            ctx.attn_metadata
+                            if isinstance(ctx.attn_metadata, Mapping)
+                            else None,
+                        )
+                        for ctx in ubatch_state.forward_contexts
+                    ]
+                )
                 # Capture with dummy rows marked as padding.
                 input_buffers.is_padding.fill_(True)
                 finish = self.ubatch_runner.begin_capturable_run(
@@ -943,6 +990,7 @@ class ModelCudaGraphManager(CudaGraphManager):
                 max_query_len=desc.max_query_len or desc.uniform_token_count,
                 pcp_manager=pcp_manager,
             )
+            self._set_capture_attn_metadatas([(num_tokens, attn_metadata)])
 
             # Capture with dummy rows marked as padding.
             input_buffers.is_padding.fill_(True)

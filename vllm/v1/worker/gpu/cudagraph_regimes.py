@@ -10,7 +10,7 @@ intervals `[1..b_1]`, `(b_1..b_2]`, ..., `(b_k..inf)`.
 """
 
 from bisect import bisect_left
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Hashable, Iterable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Protocol, TypeGuard, runtime_checkable
 
 import torch
@@ -25,6 +25,7 @@ DEFAULT_DISPATCH_BREAKPOINTS: tuple[int, ...] = (32, 64, 128, 256)
 TRITON_MAX_ALIGNMENT: int = 16
 
 _DELEGATE_ATTRS = ("quant_method", "impl", "dcp_manager")
+_COMM_DELEGATE_ATTRS = ("fi_pcie_ipc_ar_comm", "fi_pcie_ipc_ag_comm")
 _MIN_TOKEN_ATTRS = ("token_parallel_min_tokens",)
 _MAX_TOKEN_ATTRS = ("direct_query_gather_max_tokens", "max_tokens_per_rank")
 
@@ -35,6 +36,21 @@ class DispatchBreakpointProvider(Protocol):
     inclusive upper-bound token-count cutoffs (`<= b` vs `> b`)."""
 
     def cudagraph_warmup_breakpoints(self) -> Iterable[int]: ...
+
+
+@runtime_checkable
+class CudagraphPreCapturePlanner(Protocol):
+    """Protocol for modules or attention backends with per-shape plans or
+    metadata caches that must be initialized outside CUDA graph capture even
+    when full-model eager warmup is skipped by equivalence-class dedup."""
+
+    def cudagraph_pre_capture_key(self) -> Hashable: ...
+
+    def prepare_for_cudagraph_capture(
+        self,
+        num_tokens: int,
+        attn_metadata: Mapping[str, Any] | None,
+    ) -> None: ...
 
 
 def _is_positive_int(value: Any) -> TypeGuard[int]:
@@ -108,6 +124,23 @@ def _iter_candidate_objects(
         for layer in static_ctx.values():
             yield from visit(layer)
 
+    try:
+        from vllm.distributed.parallel_state import (
+            get_tp_group,
+            model_parallel_is_initialized,
+        )
+
+        if model_parallel_is_initialized():
+            comm = getattr(get_tp_group(), "device_communicator", None)
+            if comm is not None:
+                yield from visit(comm)
+                for attr in _COMM_DELEGATE_ATTRS:
+                    sub = getattr(comm, attr, None)
+                    if sub is not None:
+                        yield from visit(sub)
+    except Exception:
+        pass
+
 
 def _extract_fi_allreduce_breakpoint(
     pass_config: Any, vllm_config: "VllmConfig", tp_size: int, breakpoints: set[int]
@@ -177,6 +210,22 @@ def collect_dispatch_breakpoints(
     if vllm_config is not None:
         _extract_config_breakpoints(vllm_config, breakpoints)
     return tuple(sorted(breakpoints))
+
+
+def collect_pre_capture_planners(
+    model: nn.Module | Any | None,
+    vllm_config: "VllmConfig | None" = None,
+) -> tuple[CudagraphPreCapturePlanner, ...]:
+    """Collect deduplicated per-shape pre-capture planners for `model`."""
+    planners: list[CudagraphPreCapturePlanner] = []
+    seen_keys: set[Hashable] = set()
+    for obj in _iter_candidate_objects(model, vllm_config):
+        if isinstance(obj, CudagraphPreCapturePlanner):
+            key = obj.cudagraph_pre_capture_key()
+            if key not in seen_keys:
+                seen_keys.add(key)
+                planners.append(obj)
+    return tuple(planners)
 
 
 def full_warmup_regime_key(
