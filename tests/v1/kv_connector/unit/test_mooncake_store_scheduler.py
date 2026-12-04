@@ -86,6 +86,7 @@ def _make_bare_scheduler(
     scheduler = object.__new__(_TestMooncakeStoreScheduler)
     scheduler.kv_role = kv_role
     scheduler.save_decode_cache = save_decode_cache
+    scheduler.boundary_state_offload_stride = 0
     scheduler.enable_kv_events = False
     scheduler.lookup_async = False
     scheduler.client = _StubLookupClient(hit_tokens=0)
@@ -94,6 +95,7 @@ def _make_bare_scheduler(
     scheduler._block_size = 16
     scheduler._hash_block_size = hash_block_size
     scheduler.enable_partial_hash_hits = enable_partial_hash_hits
+    scheduler._save_partial_tail = enable_partial_hash_hits
     scheduler.kv_cache_config = SimpleNamespace()
     scheduler._store_group_ids = (0,)
     scheduler._store_group_id_by_kv_cache_group_id = {0: 0, 1: 1}
@@ -2811,3 +2813,254 @@ def test_same_step_preemption_and_readmission_prefix_state_isolation(fresh_looku
     assert tracker1.prefix_state.num_saved_tokens == 48
     assert len(meta2.requests) == 1
     assert meta2.requests[0].verified_store_tokens == expected_verified
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("bad_value", [-1, "4096", 8, True, False, None, 1.5])
+def test_boundary_state_offload_stride_rejects_invalid_config(bad_value):
+    transfer = KVTransferConfig(
+        kv_connector="MooncakeStoreConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"boundary_state_offload_stride": bad_value},
+    )
+    with pytest.raises(ValueError, match="boundary_state_offload_stride"):
+        _new_store_scheduler(kv_transfer_config=transfer)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "stride, store_hit, full_lookup, num_tokens, computed, offloads, expected",
+    [
+        # Stride disabled (0): keeps existing checkpoint + partial-tail cadence.
+        (0, None, False, 101, 80, [(1, 50, 100)], [(0, 6, 100), (1, 50, 100)]),
+        # Below first stride bucket: skipped.
+        (64, None, False, 48, 0, [(1, 50, 48)], []),
+        # Enters first stride bucket: accepted.
+        (64, None, False, 64, 0, [(1, 50, 64)], [(1, 50, 64)]),
+        # Same bucket as local GPU hit (no lookup): skipped.
+        (64, None, False, 96, 80, [(1, 50, 96)], []),
+        # Crosses into new stride bucket: accepted with matching partial tail.
+        (64, None, False, 141, 80, [(1, 50, 140)], [(0, 8, 140), (1, 50, 140)]),
+        # Two offers in the new bucket: only the first (aligned) is kept.
+        (64, None, False, 141, 80, [(1, 49, 128), (1, 50, 140)], [(1, 49, 128)]),
+        # Suffix lookup (start_tokens > 0) with Store miss past HBM: watermark stays at
+        # local GPU hit (128), so same-bucket end (144) is still throttled.
+        (64, 0, False, 144, 128, [(1, 50, 144)], []),
+        # Suffix lookup with Store hit past HBM (128 > 64): watermark advances to 128.
+        (64, 128, False, 144, 64, [(1, 50, 144)], []),
+        # Full lookup from token 0 observing Store eviction (64 < 128): recovers at 144.
+        (64, 64, True, 144, 128, [(1, 50, 144)], [(1, 50, 144)]),
+        # Full lookup from token 0 observing retained checkpoint (128): throttled.
+        (64, 128, True, 144, 128, [(1, 50, 144)], []),
+    ],
+)
+def test_boundary_state_offload_stride(
+    stride, store_hit, full_lookup, num_tokens, computed, offloads, expected
+):
+    """Verify stride throttling for no-lookup, suffix-lookup, and full-lookup paths."""
+    scheduler = _new_store_scheduler(
+        hit_tokens=store_hit or 0,
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="MooncakeStoreConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"boundary_state_offload_stride": stride},
+        ),
+    )
+    if full_lookup:
+        scheduler.verify_handoff_store_prefix = True
+    pool = BlockPool(num_gpu_blocks=64, enable_caching=True, hash_block_size=4)
+    scheduler.bind_gpu_block_pool(pool)
+    attention = pool.get_new_blocks((num_tokens + 15) // 16)
+    states = pool.get_new_blocks(2)
+    state_ids = {49: states[0].block_id, 50: states[1].block_id}
+    block_ids = ([block.block_id for block in attention], [state_ids[50]])
+    request = Request(
+        request_id="req-0",
+        prompt_token_ids=list(range(num_tokens)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        block_hashes=[BlockHash(bytes([i])) for i in range(num_tokens // 4)],
+    )
+    if full_lookup:
+        request.kv_transfer_params = {"do_remote_decode": True}
+    request.num_computed_tokens = computed
+    if store_hit is not None:
+        expected_alloc = max(0, store_hit - computed)
+        assert scheduler.get_num_new_matched_tokens(request, computed) == (
+            expected_alloc,
+            expected_alloc > 0,
+        )
+    scheduler.update_state_after_alloc(
+        request, KVCacheBlocks((attention, [states[1]])), 0
+    )
+    output = SchedulerOutput.make_empty()
+    output.scheduled_new_reqs = [
+        NewRequestData.from_request(request, block_ids, request.all_token_ids)
+    ]
+    output.num_scheduled_tokens = {"req-0": num_tokens - computed}
+    output.kv_connector_block_state = _make_connector_block_state(
+        block_ids,
+        [(group, state_ids[block], boundary) for group, block, boundary in offloads],
+    )
+    meta = scheduler.build_connector_meta(output)
+    expected_puts = [
+        (group, block_ids[0][block] if group == 0 else state_ids[block], boundary)
+        for group, block, boundary in expected
+    ]
+    assert [put for item in meta.requests for put in item.boundary_puts or []] == (
+        expected_puts
+    )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "num_tokens, offloads, expected_tail",
+    [
+        # Mamba block_size=16, attention/LCM=128, hash=16, stride=64 (DCP8 K3.1).
+        # Accepted Mamba checkpoint at 64 (exact boundary) publishes attn tail.
+        (70, [(1, 50, 64)], [BoundaryPut(0, 1, 64)]),
+        # 64 accepted, 80 throttled: attn tail must still follow accepted 64.
+        (85, [(1, 49, 64), (1, 50, 80)], [BoundaryPut(0, 1, 64)]),
+        # Prompt > LCM (195, start=128): 64 in normal save, 144 publishes (128, 144].
+        (195, [(1, 49, 64), (1, 50, 144), (1, 51, 160)], [BoundaryPut(0, 2, 144)]),
+        # Prompt at LCM (130, boundary=128): 64 accepted, 128 throttled; normal save
+        # covers [0, 128), so no partial tail needed.
+        (130, [(1, 49, 64), (1, 50, 128)], []),
+    ],
+)
+def test_boundary_state_stride_publishes_partial_tail_when_mamba_smaller_than_lcm(
+    num_tokens, offloads, expected_tail
+):
+    """When Mamba block_size < lcm_block_size (e.g. DCP-sharded attention), an
+    accepted non-LCM Mamba checkpoint must still emit non-Mamba partial-tail puts."""
+    groups = [
+        make_kv_cache_group(
+            ["attention"],
+            AttentionSpec(
+                block_size=128, num_kv_heads=1, head_size=1, dtype=torch.float32
+            ),
+        ),
+        make_kv_cache_group(
+            ["mamba"],
+            mamba_layer(
+                block_size=16,
+                shapes=((1,),),
+                dtypes=(torch.float32,),
+                enable_prefix_caching=True,
+            ),
+        ),
+    ]
+    coord = MooncakeStoreCoordinator(groups, 128, 16, enable_partial_hash_hits=True)
+    scheduler = _make_bare_scheduler(hash_block_size=16, enable_partial_hash_hits=True)
+    scheduler._block_size = 128
+    scheduler.boundary_state_offload_stride = 64
+    scheduler._save_partial_tail = False
+    scheduler._store_coord = coord
+    scheduler._store_group_ids = (0, 1)
+
+    tracker = RequestTracker(
+        req_id="req-0",
+        token_len=num_tokens,
+        allocated_block_ids=([1, 2], [50]),
+        prefill_end_tokens=num_tokens,
+    )
+    accepted = scheduler._throttle_boundary_puts(
+        tracker, [BoundaryPut(g, b, n) for g, b, n in offloads]
+    )
+    req_meta = ReqMeta(
+        req_id="req-0",
+        token_len_chunk=num_tokens // 128 * 128,
+        block_ids=([1, 2], [50]),
+        block_hashes=[BlockHash(bytes([i])) for i in range(num_tokens // 16)],
+        num_prompt_tokens=num_tokens,
+        completed_token_len=num_tokens,
+        boundary_puts=accepted,
+        publish_partial_tail=False,
+    )
+    assert (
+        _partial_tail_non_mamba_puts(
+            coord,
+            req_meta,
+            [128, 16],
+            allow_earlier_mamba_tail=True,
+        )
+        == expected_tail
+    )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("computed, expect_pinned", [(80, False), (48, True)])
+def test_finished_partial_tail_throttle_pin_lifecycle(computed, expect_pinned):
+    """Throttled finish-time partial tails pin no GPU blocks; accepted ones pin
+    once and release cleanly after every worker rank reports completion."""
+    scheduler = _new_store_scheduler(
+        hit_tokens=0,
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="MooncakeStoreConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"boundary_state_offload_stride": 64},
+        ),
+    )
+    scheduler._num_workers = 4
+    pool = BlockPool(num_gpu_blocks=64, enable_caching=True, hash_block_size=4)
+    scheduler.bind_gpu_block_pool(pool)
+    attention = pool.get_new_blocks(7)
+    state_block = pool.get_new_blocks(1)[0]
+    attn_ids = [b.block_id for b in attention]
+    block_ids = (attn_ids, [state_block.block_id])
+
+    request = Request(
+        request_id="req-0",
+        prompt_token_ids=list(range(101)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        block_hashes=[BlockHash(bytes([i])) for i in range(25)],
+    )
+    request.num_computed_tokens = computed
+    scheduler.update_state_after_alloc(
+        request, KVCacheBlocks((attention, [state_block])), 0
+    )
+    # Schedule req-0 to initialize RequestTracker with watermark = computed.
+    step1 = SchedulerOutput.make_empty()
+    step1.scheduled_new_reqs = [
+        NewRequestData.from_request(request, block_ids, request.all_token_ids)
+    ]
+    step1.num_scheduled_tokens = {"req-0": 101 - computed}
+    step1.kv_connector_block_state = _make_connector_block_state(block_ids)
+    meta1 = scheduler.build_connector_meta(step1)
+    # Release any normal-save pins from step1 before checking finish-time tail.
+    for item in meta1.requests:
+        if item.store_job_id is not None:
+            scheduler.update_connector_output(
+                _make_worker_output({item.store_job_id: 4})
+            )
+    assert not scheduler._pinned_saves
+    assert not scheduler.has_pending_push_work()
+
+    request.num_computed_tokens = 100
+    pre_refs = {b.block_id: b.ref_cnt for b in [*attention, state_block]}
+    delay = scheduler.register_finished_partial_tail(
+        request, block_ids, [(1, state_block.block_id, 100)]
+    )
+    assert delay is False
+    if not expect_pinned:
+        assert not scheduler._pinned_saves
+        assert not scheduler._finished_partial_tail_metas
+        assert not scheduler.has_pending_push_work()
+        assert {b.block_id: b.ref_cnt for b in [*attention, state_block]} == pre_refs
+    else:
+        assert len(scheduler._pinned_saves) == 1
+        assert scheduler.has_pending_push_work()
+        (job_id,) = scheduler._pinned_saves.keys()
+        pinned_ids, remaining = scheduler._pinned_saves[job_id]
+        assert remaining == 4
+        assert set(pinned_ids) == {attn_ids[6], state_block.block_id}
+        for bid in pinned_ids:
+            assert pool.blocks[bid].ref_cnt == pre_refs[bid] + 1
+        for _ in range(3):
+            scheduler.update_connector_output(_make_worker_output({job_id: 1}))
+            assert scheduler.has_pending_push_work()
+        scheduler.update_connector_output(_make_worker_output({job_id: 1}))
+        assert not scheduler._pinned_saves
+        assert not scheduler.has_pending_push_work()
+        assert {b.block_id: b.ref_cnt for b in [*attention, state_block]} == pre_refs

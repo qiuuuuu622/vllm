@@ -459,6 +459,26 @@ first 100 tokens. Partial-tail attention proofs must also fit within the cap.
 Omit the option or set it to `null` for no cap. Invalid values, including
 booleans, negatives, strings, and floats, are ignored with a warning.
 
+### Stride-based boundary-state offload throttling
+
+Set `boundary_state_offload_stride` in `kv_connector_extra_config`, for example
+to `4096`, to write a hybrid model's recurrent boundary state only when it enters
+a new token bucket. The default `0` keeps the existing checkpoint cadence.
+Positive values must be at least the largest Mamba group block size.
+
+Each request counts from its observed Store hit when a full lookup from token 0
+runs, or at least its local prefix hit when lookup is disabled, bypassed by a
+full GPU hit, or restricted to the suffix past HBM. Full Store lookups allow
+later requests to recover coverage after checkpoint loss. The watermark advances
+when a write is scheduled; it represents accepted work rather than a Store
+write ACK.
+
+Local GPU prefix caching and complete attention-block saves retain their existing
+behavior. Recurrent prefixes shorter than the stride and same-bucket request-end
+states are skipped; partial attention tails follow accepted recurrent checkpoints.
+This trades external checkpoint coverage for lower write traffic. With successful,
+retained checkpoints, the skipped interval adds less than one stride of recompute.
+
 ### KV Role Options
 
 - **kv_producer**: For instances that store KV caches to the pool.
@@ -497,6 +517,7 @@ reset waits at most 60 seconds.
   incompatible with sleep mode and the CuMem allocator.
 - `cache_prefix` (str): Namespace prepended to every store key. Different prefixes isolate cached blocks, even for identical prompts. Set to `"auto"` to derive a deployment fingerprint automatically (see below). Other strings remain literal custom prefixes. Default: `""` (no prefix; existing key format).
 - `save_decode_cache` (bool): Enable offloading decode tokens' KV cache. A `kv_consumer` does not save during prefill; when decode starts, it fills any missing block-aligned prompt prefix before appending completed decode blocks. Default: `false`.
+- `boundary_state_offload_stride` (int): Token stride for [external recurrent-state checkpoint throttling](#stride-based-boundary-state-offload-throttling). Default: `0` (disabled); positive values must be at least the largest Mamba group block size.
 - `store_tp_size` (int): Common Store TP, divisible by every participating local TP,
   for heterogeneous-TP
   sharing. See [Sharing one Store across Prefill and Decode TP sizes](#sharing-one-store-across-prefill-and-decode-tp-sizes).
