@@ -172,32 +172,79 @@ def test_vocab_sharded_drafting_needs_the_plain_markov_chain():
     assert _resolve(draft(torch.float32), target) is None
     fused = draft()
     fused.sample_sequential = FusedMarkovSampler(8, VOCAB, RANK, torch.bfloat16, 5)
-    assert _resolve(fused, target) is None
+    assert _resolve(fused, target) is not None
+    # A full-vocab custom sampler without supports_vocab_sharded stays full-vocab.
+    custom = draft()
+    custom.sample_sequential = lambda spec, n, h: True
+    assert _resolve(custom, target) is None
 
 
 @pytest.mark.parametrize(
-    "vocab_sharded,batch_sharded,confidence_head,fused",
+    "vocab_sharded,batch_sharded,confidence_head,sample_method,use_fp64,fused",
     [
-        (False, False, True, True),
-        (True, False, True, False),
-        (False, True, True, False),
-        (False, False, False, False),
+        (False, False, True, "probabilistic", False, True),
+        (True, False, True, "probabilistic", False, True),
+        (True, False, True, "greedy", False, True),
+        (True, False, True, "probabilistic", True, True),
+        (False, False, True, "greedy", False, False),
+        (False, False, True, "probabilistic", True, False),
+        (False, True, True, "probabilistic", False, False),
+        (False, False, False, "probabilistic", False, False),
+        (True, False, False, "probabilistic", False, False),
     ],
 )
-def test_fused_markov_sampler_yields_to_sharded_sampling(
-    vocab_sharded: bool, batch_sharded: bool, confidence_head: bool, fused: bool
+def test_fused_markov_sampler_config_selection(
+    vocab_sharded: bool,
+    batch_sharded: bool,
+    confidence_head: bool,
+    sample_method: str,
+    use_fp64: bool,
+    fused: bool,
 ):
     """The Pro 6000 decode config (`dspark_fused_markov`, adaptive
-    verification) runs the fused sampler unless sampling is sharded."""
+    verification) runs `FusedMarkovSampler` in both full-vocab and
+    vocab-sharded modes, while yielding to batch-sharded sampling or
+    missing confidence head."""
     config = SimpleNamespace(
         speculative_config=SimpleNamespace(
-            draft_sample_method="probabilistic", enable_adaptive_verification=True
+            draft_sample_method=sample_method, enable_adaptive_verification=True
         ),
         parallel_config=SimpleNamespace(
             enable_vocab_sharded_sampling=vocab_sharded,
             enable_batch_sharded_sampling=batch_sharded,
         ),
-        model_config=SimpleNamespace(use_fp64_gumbel=False),
+        model_config=SimpleNamespace(use_fp64_gumbel=use_fp64),
         additional_config={"dspark_fused_markov": True},
     )
     assert _uses_fused_markov(config, confidence_head) == fused
+
+
+@pytest.mark.parametrize(
+    "sm120,extra,expected",
+    [
+        (True, {}, True),
+        (True, {"dspark_fused_markov": False}, False),
+        (False, {}, False),
+        (False, {"dspark_fused_markov": True}, True),
+    ],
+)
+def test_fused_markov_sm120_default(
+    monkeypatch, sm120: bool, extra: dict[str, Any], expected: bool
+):
+    from vllm.models.deepseek_v41.nvidia import dspark as dspark_mod
+
+    monkeypatch.setattr(dspark_mod, "is_ampere", lambda: False)
+    monkeypatch.setattr(dspark_mod, "is_hopper", lambda: False)
+    monkeypatch.setattr(dspark_mod, "_is_sm120", lambda: sm120)
+    config = SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            draft_sample_method="probabilistic", enable_adaptive_verification=True
+        ),
+        parallel_config=SimpleNamespace(
+            enable_vocab_sharded_sampling=True,
+            enable_batch_sharded_sampling=False,
+        ),
+        model_config=SimpleNamespace(use_fp64_gumbel=False),
+        additional_config=extra,
+    )
+    assert _uses_fused_markov(config, has_confidence_head=True) == expected

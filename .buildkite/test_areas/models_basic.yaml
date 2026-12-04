@@ -89,6 +89,7 @@ steps:
   - tests/models/deepseek_v41/nvidia/test_fused_markov.py
   - tests/models/deepseek_v41/nvidia/test_dspark_vocab_shard.py
   - tests/models/deepseek_v41/nvidia/test_dspark_vocab_shard_chain.py
+  - tests/models/deepseek_v41/nvidia/test_vocab_sharded_fused_markov.py
   - tests/models/deepseek_v41/test_vl_image_span.py
   - vllm/models/deepseek_v41/common/ops/cache_utils.py
   - tests/models/deepseek_v41/test_global_topk_indices.py
@@ -124,6 +125,7 @@ steps:
       tests/models/deepseek_v41/nvidia/test_fused_markov.py
       tests/models/deepseek_v41/nvidia/test_dspark_vocab_shard.py
       tests/models/deepseek_v41/nvidia/test_dspark_vocab_shard_chain.py
+      tests/models/deepseek_v41/nvidia/test_vocab_sharded_fused_markov.py
       tests/models/deepseek_v41/test_vl_image_span.py
       tests/models/deepseek_v41/test_global_topk_indices.py
       tests/models/test_muse_spark_rocm_loading.py

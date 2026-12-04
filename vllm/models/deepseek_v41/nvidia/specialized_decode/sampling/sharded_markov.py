@@ -481,6 +481,7 @@ class ShardedMarkovSampling:
         self.sharded = sharded
         self.fallback = fallback
         self.local_logits = local_logits
+        self.supports_vocab_sharded = getattr(fallback, "supports_vocab_sharded", False)
 
     def __call__(
         self, spec: "DSparkSpeculator", num_reqs: int, head_hidden: torch.Tensor
@@ -489,7 +490,9 @@ class ShardedMarkovSampling:
         batch, the same on every rank) into `spec.draft_tokens` and cache
         their logits; returns True, as the fused loop does."""
         sharded = self.sharded
-        if not sharded.supports_batch(num_reqs):
+        if getattr(
+            spec, "vocab_shard_info", None
+        ) is not None or not sharded.supports_batch(num_reqs):
             return self.fallback(spec, num_reqs, head_hidden)
         assert spec.draft_logits is not None
         assert spec.draft_logits.row_mapping is None
@@ -518,6 +521,20 @@ class ShardedMarkovSampling:
             spec.draft_logits.values,
             spec.draft_tokens,
         )
+        if spec.use_confidence_head:
+            anchors = spec.input_buffers.input_ids[spec._anchor_idx[:num_reqs]].to(
+                torch.int64
+            )
+            if num_steps > 1:
+                prev_tokens = torch.cat(
+                    [anchors.unsqueeze(1), spec.draft_tokens[:num_reqs, :-1]], dim=1
+                )
+            else:
+                prev_tokens = anchors.unsqueeze(1)
+            step_embeds = model.markov_embed(prev_tokens)
+            spec.draft_token_confidence_probs[:num_reqs] = spec._confidence(
+                sample_hidden, step_embeds, spec.draft_tokens[:num_reqs].shape
+            )
         return True
 
 
