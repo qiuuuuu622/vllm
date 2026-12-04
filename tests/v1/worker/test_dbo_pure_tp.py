@@ -61,7 +61,7 @@ def _parallel_config(tp=4, dp=1, ep=False, dbo=True, schedule=None):
     [
         (4, 1, False, "all-reduce-overlap"),
         (4, 2, False, "dispatch-combine-overlap"),
-        (4, 1, True, "dispatch-combine-overlap"),
+        (4, 1, True, "all-reduce-overlap"),
         (1, 1, False, "dispatch-combine-overlap"),
     ],
 )
@@ -69,7 +69,7 @@ def test_default_dbo_schedule(tp, dp, ep, schedule):
     assert _parallel_config(tp, dp, ep).dbo_schedule == schedule
 
 
-@pytest.mark.parametrize("kwargs", [dict(dp=2), dict(ep=True), dict(tp=1)])
+@pytest.mark.parametrize("kwargs", [dict(dp=2), dict(tp=1)])
 def test_all_reduce_overlap_rejected_outside_pure_tp(kwargs):
     with pytest.raises(ValueError, match="all-reduce-overlap"):
         _parallel_config(schedule="all-reduce-overlap", **kwargs)
@@ -99,9 +99,9 @@ def _config(tp=4, dp=1, ep=False, spec=False, mm=False, enc_dec=False):
         # pure TP: the vision encoder runs outside the split
         (dict(mm=True), None),
         (dict(spec=True, mm=True), None),
+        (dict(mm=True, ep=True), None),
         # anything that is not pure TP keeps the old restrictions
         (dict(mm=True, dp=2), "multimodal"),
-        (dict(mm=True, ep=True), "multimodal"),
         (dict(mm=True, tp=1), "multimodal"),
         # encoder-decoder models stay out under pure TP too
         (dict(enc_dec=True), "multimodal"),
@@ -181,9 +181,10 @@ def test_dbo_enabled_for_a_schedule(monkeypatch):
     # Checks that belong to one schedule (the MoE all-to-all hand-off) must
     # not fire under another.
     monkeypatch.setattr(ubatching, "_SCHEDULE", None)
-    _ubatch_contexts("all-reduce-overlap")
+    ctx = _ubatch_contexts("all-reduce-overlap")[0]
     assert not ubatching.dbo_enabled("all-reduce-overlap")
-    monkeypatch.setattr(ubatching, "_THREAD_ID_TO_CONTEXT", {0: 0})
+    monkeypatch.setattr(ubatching, "_THREAD_ID_TO_CONTEXT", {threading.get_ident(): 0})
+    monkeypatch.setattr(ubatching, "_CURRENT_CONTEXTS", [ctx])
     assert ubatching.dbo_enabled()
     assert ubatching.dbo_enabled("all-reduce-overlap")
     assert not ubatching.dbo_enabled("dispatch-combine-overlap")

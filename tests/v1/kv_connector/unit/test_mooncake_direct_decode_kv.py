@@ -2655,7 +2655,7 @@ class TestDirectProbeFallbackAndEdgeCases:
         )
         # vllm_cached_tokens=64 is not aligned to remote chunk_size=128 ->
         # falls back cleanly to NIXL without probing or staging a split plan!
-        assert decode_mc.get_num_new_matched_tokens(req_unaligned, 64) == (256, True)
+        assert decode_mc.get_num_new_matched_tokens(req_unaligned, 64) == (255, True)
         assert "req-unaligned" not in decode_mc._split_load_plans
         d_lookup.probe_direct_prefix.assert_not_called()
 

@@ -2390,6 +2390,7 @@ def test_nixl_keeps_device_block_count_with_hisparse_host_pool(kernel_block_size
     fake_backend = MagicMock()
     fake_backend.get_supported_kernel_block_sizes.return_value = [kernel_block_size]
     fake_backend.get_name.return_value = "FLASHMLA"
+    fake_backend.get_kv_transfer_name.return_value = "FLASHMLA"
     fake_backend.full_cls_name.return_value = "fake.FLASHMLA"
     fake_backend.get_kv_cache_shape.return_value = (1, kernel_block_size, 1, 1)
     fake_platform = MagicMock()
@@ -2467,6 +2468,7 @@ def test_register_kv_caches_hybrid_mla_dual_purpose_regions():
     fake_backend = MagicMock()
     fake_backend.get_supported_kernel_block_sizes.return_value = [4]
     fake_backend.get_name.return_value = "FLASHMLA"
+    fake_backend.get_kv_transfer_name.return_value = "FLASHMLA"
     fake_backend.full_cls_name.return_value = "fake.FLASHMLA"
     fake_platform = MagicMock()
     fake_platform.device_type = "cuda"

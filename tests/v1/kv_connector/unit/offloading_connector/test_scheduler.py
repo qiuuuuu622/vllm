@@ -7355,10 +7355,12 @@ def test_request_finished_mixed_full_attn_and_sliding_window(
     runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger: (
         generate_store_output(keys)
     )
+    # Run 2 takes run 1's sliding-window block (tail blocks free first), so the
+    # flush covers the old job's blocks in both groups.
     runner.run(
         decoded_tokens=[EOS_TOKEN_ID],
         expected_stored=((0, 0), (1, 0)),
-        expected_flushed=((1, 0),),
+        expected_flushed=((0, 0), (1, 0)),
     )
 
     # Verify fence is empty after full lifecycle (cleanup happened).

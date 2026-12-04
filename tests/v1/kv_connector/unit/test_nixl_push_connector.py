@@ -543,8 +543,9 @@ class TestChunkedPushScheduler:
             ),
         ]
         # Prompt of 41 tokens -> Mamba backoff truncates P prompt to 40 tokens
-        # (3 blocks of 16). KDA block list has [NULL, boundary_ckpt, running, spec].
-        block_ids = ([10, 11, 12], [20, 21, 22], [30], [0, 40, 41, 42])
+        # (3 blocks of 16). KDA block list has [NULL, boundary_ckpt, running]: a
+        # single-token P request holds no speculative scratch slot.
+        block_ids = ([10, 11, 12], [20, 21, 22], [30], [0, 40, 41])
         sched, request, output = self._scheduler_with_request(
             KVCacheConfig(num_blocks=64, kv_cache_tensors=[], kv_cache_groups=groups),
             block_ids=block_ids,
@@ -563,7 +564,7 @@ class TestChunkedPushScheduler:
             (([11], [21], [], []), ((1, 3), (1, 3), None, None), False)
         ]
         # Chunk 3 (tokens 32..40, last): final MLA + Indexer block + Tail + clipped
-        # KDA running state [41] (dropping NULL 0, boundary ckpt 40, spec 42).
+        # KDA running state [41] (dropping NULL 0 and boundary ckpt 40).
         assert self._jobs(sched, output, request, 32, 8) == [
             (([12], [22], [30], [41]), ((2, 3), (2, 3), None, None), True)
         ]
