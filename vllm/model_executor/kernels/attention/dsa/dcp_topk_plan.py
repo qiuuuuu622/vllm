@@ -23,9 +23,6 @@ _DCP_TOPK_U16_SENTINEL = DCP_TOPK_U16_SENTINEL
 DCP_TOPK_COMPACT_MAX_LOCAL_ID_BITS = 18
 
 
-DCP_TOPK_COMPACT_MIN_SCORE_BITS = 32 - DCP_TOPK_COMPACT_MAX_LOCAL_ID_BITS
-
-
 @dataclass(frozen=True, slots=True)
 class DCPTopkCompactWireSpec:
     """Bit split for a 4-byte (`int32`) compact DCP top-k candidate word.

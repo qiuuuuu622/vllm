@@ -213,7 +213,9 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             self._reqs_in_batch.add(request.request_id)
             if self._chunked_push:
                 # Start past any Mooncake-covered prefix bypassed to Decode.
-                start_token = self._direct_bypass_prefixes().get(request.request_id, 0)
+                start_token = self._direct_bypass_prefix_tokens.get(
+                    request.request_id, 0
+                )
                 self._chunk_trackers[request.request_id] = _ChunkPushTracker(
                     request, next_token=start_token
                 )
@@ -325,7 +327,7 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
 
         if self._chunked_push:
             self._chunk_trackers.pop(request.request_id, None)
-        self._direct_bypass_prefixes().pop(request.request_id, None)
+        self._direct_bypass_prefix_tokens.pop(request.request_id, None)
         if request.status not in (
             RequestStatus.FINISHED_LENGTH_CAPPED,
             RequestStatus.FINISHED_STOPPED,
@@ -501,12 +503,9 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             )
             tracker.next_token = computed_after
 
-    def _direct_bypass_prefixes(self) -> dict[ReqId, int]:
-        return self.__dict__.setdefault("_direct_bypass_prefix_tokens", {})
-
     def set_direct_bypass_prefix_tokens(self, req_id: ReqId, num_tokens: int) -> None:
         """Advance chunked-push start past prefix tokens bypassed via Mooncake."""
-        prefixes = self._direct_bypass_prefixes()
+        prefixes = self._direct_bypass_prefix_tokens
         if num_tokens > 0:
             prefixes[req_id] = num_tokens
             if (tracker := self._chunk_trackers.get(req_id)) is not None:

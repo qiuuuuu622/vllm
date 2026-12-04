@@ -42,17 +42,10 @@ _RADIX_MAX_SPLITS = 16
 _RADIX_MIN_SLICE = 8192
 _MAX_CHUNK_ROWS = 256
 
-# Row execution modes stored in PLAN_I[row, 0].
-_MODE_NOOP = 0
-_MODE_ARGMAX = 1
-_MODE_THRESH_BIN = 2
-_MODE_TOPK_CAND = 3
-_MODE_TOPK_TOPP_CAND = 4
-_MODE_TOPP_CAND_NOZ = 5
-_MODE_TOPP_CAND = 6
-_MODE_WIDE_TOPK = 7
-_MODE_WIDE_TOPP = 8
-_MODE_WIDE_TOPK_TOPP = 9
+# Row execution modes stored in PLAN_I[row, 0]: 0 no-op, 1 argmax, 2 threshold
+# bin, 3 top-k candidates, 4 top-k + top-p candidates, 5 top-p candidates
+# without Z, 6 top-p candidates, 7 wide top-k, 8 wide top-p, 9 wide top-k +
+# top-p.
 
 _RADIX_WS_CACHE: dict[torch.device, dict[str, Any]] = {}
 

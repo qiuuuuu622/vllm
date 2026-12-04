@@ -455,7 +455,6 @@ class DraftModelSpeculator(BaseSpeculator):
                 device=self.device,
                 vocab_sharded=True,
                 vocab_start=info.vocab_start,
-                valid_vocab_width=info.valid_width,
                 org_vocab_size=info.org_vocab_size,
             )
             return

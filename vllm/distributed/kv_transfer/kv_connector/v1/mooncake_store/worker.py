@@ -610,7 +610,6 @@ class KVTransferThread(threading.Thread):
 
     def stop(self, timeout: float | None = 5.0) -> None:
         """Signal the transfer thread to stop after draining queued items."""
-        self._stopping = True
         try:
             self.request_queue.put(_STOP_SENTINEL, timeout=timeout)
         except queue.Full:

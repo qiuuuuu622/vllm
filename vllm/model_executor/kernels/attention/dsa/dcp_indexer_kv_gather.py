@@ -20,7 +20,6 @@ from typing import Any
 import torch
 
 from vllm.config import VllmConfig
-from vllm.logger import init_logger
 from vllm.model_executor.warmup.jit_warmup import kernel_launcher
 from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     LaunchSpec,
@@ -29,8 +28,6 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
 )
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import round_up
-
-logger = init_logger(__name__)
 
 # Minimum query rows in a prefill chunk to use Indexer KV AllGather + M/W
 # sharded scoring instead of local scoring + DCP top-k merge.

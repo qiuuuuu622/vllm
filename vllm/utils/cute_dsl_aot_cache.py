@@ -1074,7 +1074,8 @@ class _LoadedKernel:
     ) -> None:
         self._name = name
         self._fn = fn
-        self._module = module
+        # Keeps the loaded object alive while `_fn` points into it.
+        self._module = module  # unref: ignore[unused-attribute]
         self._compile_fn = compile_fn
         self._compiled: Any = None
         self._lock = threading.Lock()

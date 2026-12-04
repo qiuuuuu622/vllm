@@ -522,13 +522,9 @@ def maybe_make_prepare_finalize(
     elif moe.use_fi_rdma_kernels:
         from .prepare_finalize.flashinfer_rdma import FlashInferRdmaPrepareAndFinalize
 
-        global_to_physical = physical_to_global = local_expert_global_ids = None
+        global_to_physical = None
         if routing_tables is not None:
-            (
-                global_to_physical,
-                physical_to_global,
-                local_expert_global_ids,
-            ) = routing_tables
+            global_to_physical, _, _ = routing_tables
 
         sp_size = moe.moe_parallel_config.sp_size
         raw_capacity = cdiv(moe.max_num_tokens, sp_size)
@@ -558,8 +554,6 @@ def maybe_make_prepare_finalize(
             num_dispatchers=all2all_manager.world_size,
             nvfp4_global_scale=envs.VLLM_FLASHINFER_RDMA_NVFP4_GLOBAL_SCALE,
             global_to_physical=global_to_physical,
-            physical_to_global=physical_to_global,
-            local_expert_global_ids=local_expert_global_ids,
         )
 
     elif moe.use_alltoall_batched_kernels and allow_new_interface:

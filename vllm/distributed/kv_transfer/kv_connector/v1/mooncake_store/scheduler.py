@@ -381,14 +381,6 @@ class MooncakeStoreScheduler:
 
         return need_to_allocate, self.load_async
 
-    def _handshake_stage_map(self) -> dict[int, MooncakeStoreHandshakeMetadata]:
-        return self.__dict__.setdefault("_handshake_stages", {})
-
-    def _direct_read_plan_cache(
-        self,
-    ) -> dict[tuple[str, tuple[int, ...] | None], ResolvedDirectReadPlan | None]:
-        return self.__dict__.setdefault("_resolved_direct_read_cache", {})
-
     def set_xfer_handshake_metadata(
         self, metadata: dict[int, KVConnectorHandshakeMetadata]
     ) -> None:
@@ -399,9 +391,9 @@ class MooncakeStoreScheduler:
     def set_xfer_handshake_metadata_pp_aware(
         self, metadata: dict[tuple[int, int], KVConnectorHandshakeMetadata]
     ) -> None:
-        stages = self._handshake_stage_map()
+        stages = self._handshake_stages
         stages.clear()
-        self._direct_read_plan_cache().clear()
+        self._resolved_direct_read_cache.clear()
         for (pp_rank, tp_rank), meta in metadata.items():
             if not isinstance(meta, MooncakeStoreHandshakeMetadata):
                 continue
@@ -458,7 +450,7 @@ class MooncakeStoreScheduler:
             self.load_specs.pop(request.request_id, None)
             return 0, False
 
-        local_stages = self._handshake_stage_map()
+        local_stages = self._handshake_stages
         remote_spec: RemoteDirectReadSpec | None = None
         probe_groups: tuple[DirectProbeGroup, ...] = ()
         align_tokens = self._hash_block_size
@@ -469,7 +461,7 @@ class MooncakeStoreScheduler:
                 self.load_specs.pop(request.request_id, None)
                 return 0, False
             cache_key = (descriptor_cache_key(remote_descriptor), group_ids)
-            plan_cache = self._direct_read_plan_cache()
+            plan_cache = self._resolved_direct_read_cache
             if cache_key not in plan_cache:
                 plan_cache[cache_key] = resolve_remote_direct_read(
                     local_stages,

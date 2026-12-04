@@ -290,6 +290,5 @@ def gather_full_draft_logits(
     cache.values = active_full
     cache.vocab_sharded = False
     cache.vocab_start = 0
-    cache.valid_vocab_width = active_full.shape[-1]
     cache.org_vocab_size = active_full.shape[-1]
     return cache

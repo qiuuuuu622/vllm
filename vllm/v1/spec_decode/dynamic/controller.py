@@ -127,10 +127,6 @@ class DynamicSpeculationController:
     def current_k(self) -> int:
         return self._current_k
 
-    @property
-    def acceptance_ema(self) -> float:
-        return self._acceptance_ema
-
     def _snap_depth(self, k: int) -> int:
         return next(
             (d for d in reversed(self.candidate_depths) if d <= k),

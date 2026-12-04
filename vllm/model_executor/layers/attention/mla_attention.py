@@ -528,7 +528,6 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         self.W_UK_T_dcp_qrep_mxfp8: B12xMxfp8BmmWeight | None = None
         self.W_UV_mxfp8: B12xMxfp8BmmWeight | None = None
         self.W_UV_dcp_mxfp8: B12xMxfp8BmmWeight | None = None
-        self.is_b12x_mxfp8_bmm_enabled: bool = False
         self.head_size = kv_lora_rank + qk_rope_head_dim
         self.layer_name = prefix
         self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
@@ -1722,7 +1721,6 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 dcp_group=get_dcp_group() if has_dcp_v_up_proj else None,
             )
             if restored_uk and restored_uv:
-                self.is_b12x_mxfp8_bmm_enabled = True
                 quant_method = (
                     resolve_quant_method(
                         self.quant_config, self, prefix=self.layer_name
@@ -1739,7 +1737,6 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 and not self.W_UK_T.is_meta
                 and not self.W_UV.is_meta
             ):
-                self.is_b12x_mxfp8_bmm_enabled = False
                 quant_method = (
                     resolve_quant_method(
                         self.quant_config, self, prefix=self.layer_name
@@ -1866,7 +1863,6 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 dcp_q_replicate=self.dcp_q_replicate,
                 has_dcp_v_up_proj=has_dcp_v_up_proj,
             )
-            self.is_b12x_mxfp8_bmm_enabled = use_b12x_mxfp8
             if use_b12x_mxfp8:
                 pack_and_store_mla_mxfp8_weight(
                     self,

@@ -43,7 +43,6 @@ def _make_sharded_draft_caches(
         dc.values = sh_vals[r]
         dc.vocab_sharded = True
         dc.vocab_start = info.vocab_start
-        dc.valid_vocab_width = info.valid_width
         dc.org_vocab_size = info.org_vocab_size
         caches.append(dc)
     return caches

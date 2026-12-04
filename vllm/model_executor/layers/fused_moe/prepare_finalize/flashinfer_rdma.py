@@ -7,7 +7,6 @@ from typing import Any
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
-from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceDelegate,
@@ -24,8 +23,6 @@ from vllm.v1.worker.ubatching import (
     dbo_enabled,
     dbo_maybe_run_recv_hook,
 )
-
-logger = init_logger(__name__)
 
 # RdmaMoeAlltoAll FP8 quantization uses 128-element blocks along hidden_dim.
 RDMA_FP8_QUANT_BLOCK_SHAPE = [128, 128]
@@ -85,8 +82,6 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         num_dispatchers: int,
         nvfp4_global_scale: float = 256.0,
         global_to_physical: torch.Tensor | None = None,
-        physical_to_global: torch.Tensor | None = None,
-        local_expert_global_ids: torch.Tensor | None = None,
     ):
         super().__init__()
 
@@ -110,8 +105,6 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             return tensor.to(dtype=topk_dtype)
 
         self.global_to_physical = _maybe_cast(global_to_physical)
-        self.physical_to_global = _maybe_cast(physical_to_global)
-        self.local_expert_global_ids = _maybe_cast(local_expert_global_ids)
 
     def _buffer(self, a2a_idx: int) -> Any:
         return self.buffers[a2a_idx]

@@ -94,7 +94,6 @@ class WarmPoolDaemon:
         self._active_jobs: dict[int, ActiveJob] = {}
         self._server_sock: socket.socket | None = None
         self._health_server: http.server.HTTPServer | None = None
-        self.health_address: tuple[str, int] | None = None
         self._wakeup_r = self._wakeup_w = -1
         self._pool = StandbyPool(
             pool_size, child_entrypoint or run_vllm_cli_main, self._known_daemon_fds
@@ -239,8 +238,6 @@ class WarmPoolDaemon:
                 self._health_server, _ = start_health_server(
                     self.health_host, self.health_port, lambda: self._health_state
                 )
-                addr = self._health_server.server_address
-                self.health_address = (str(addr[0]), int(addr[1]))
             self._refresh_health_state()
             _log(
                 f"Listening on {self.socket_path} (pool_size={self.pool_size}, "
