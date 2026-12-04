@@ -196,7 +196,12 @@ class KVCacheCoordinator(ABC):
         apply_admission_cap: bool = False,
         prefill_end: int = 0,
     ) -> dict[BlockPool, int]:
-        """Get the number of blocks to allocate grouped by owning BlockPool."""
+        """Get the number of blocks to allocate from the device pool and, when
+        decoupled, the SSM pool.
+
+        Managers with a private pool (HiSparse host groups) count in device-pool
+        units: they report the admission sentinel there when their pool is short.
+        """
         blocks_by_pool: dict[BlockPool, int] = {self.block_pool: 0}
         if self.ssm_block_pool is not None:
             blocks_by_pool[self.ssm_block_pool] = 0
@@ -204,6 +209,8 @@ class KVCacheCoordinator(ABC):
             prefill_end = 0
         for i, manager in enumerate(self.single_type_managers):
             pool = manager.block_pool
+            if pool is not self.ssm_block_pool:
+                pool = self.block_pool
             if isinstance(manager, CrossAttentionManager):
                 needed = manager.get_num_blocks_to_allocate(
                     request_id,
