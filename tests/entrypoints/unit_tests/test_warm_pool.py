@@ -641,3 +641,41 @@ def test_accept_client_closes_stdio_fds_before_replenish(tmp_path: Path) -> None
             )
             assert res.returncode == 0
             assert json.loads(res.stdout.strip())["argv"][1:] == ["serve", f"m{idx}"]
+
+
+def test_prefork_device_capability_reuses_subprocess_probe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`get_prefork_device_capability()` reuses the single cached subprocess
+    NVML probe during preload so full-mode imports (`oink_ops`, `w8a8_utils`)
+    never call `pynvml.nvmlInit()` in the zygote parent."""
+    import types
+
+    import vllm.entrypoints.warm_pool_preload as wpp
+
+    assert wpp.get_prefork_device_capability() is None
+    probe_calls: list[int] = []
+
+    def _fake_probe() -> tuple[bool, int, int, int]:
+        probe_calls.append(1)
+        return (True, 8, 12, 0)
+
+    monkeypatch.setattr(wpp, "_probe_nvml_in_subprocess", _fake_probe)
+    observed: dict[str, Any] = {}
+
+    orig_import = wpp.importlib.import_module
+
+    def _cap_import(name: str):
+        if name == "_fake_cap_probe_mod":
+            observed["probe"] = wpp.get_prefork_nvml_probe()
+            observed["cap"] = wpp.get_prefork_device_capability()
+            return types.ModuleType(name)
+        return orig_import(name)
+
+    monkeypatch.setattr(wpp.importlib, "import_module", _cap_import)
+    monkeypatch.setattr(wpp, "_open_nvidia_device_fds", lambda: [])
+    wpp.preload_module_list(("_fake_cap_probe_mod",))
+
+    assert probe_calls == [1]
+    assert observed == {"probe": (True, 8), "cap": (12, 0)}
+    assert wpp.get_prefork_device_capability() is None

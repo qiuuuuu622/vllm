@@ -828,8 +828,20 @@ class NvmlCudaPlatform(CudaPlatformBase):
 
     @classmethod
     @cache
-    @with_nvml_context
     def get_device_capability(cls, device_id: int = 0) -> DeviceCapability | None:
+        wp_preload = sys.modules.get("vllm.entrypoints.warm_pool_preload")
+        prefork_cap = (
+            wp_preload.get_prefork_device_capability()
+            if wp_preload is not None
+            else None
+        )
+        if prefork_cap is not None:
+            return DeviceCapability(major=prefork_cap[0], minor=prefork_cap[1])
+        return cls._get_device_capability_nvml(device_id)
+
+    @classmethod
+    @with_nvml_context
+    def _get_device_capability_nvml(cls, device_id: int = 0) -> DeviceCapability | None:
         try:
             physical_device_id = cls.visible_device_id_to_physical_device_id(device_id)
             handle = pynvml.nvmlDeviceGetHandleByIndex(physical_device_id)

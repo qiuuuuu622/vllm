@@ -21,7 +21,7 @@ _NVML_PROBE_CODE = (
     "    lib = ctypes.CDLL('libnvidia-ml.so.1')\n"
     "    init_fn = getattr(lib, 'nvmlInit_v2', lib.nvmlInit)\n"
     "    if init_fn() != 0:\n"
-    "        print('0 0')\n"
+    "        print('0 0 0 0')\n"
     "    else:\n"
     "        try:\n"
     "            cnt = ctypes.c_uint(0)\n"
@@ -29,15 +29,28 @@ _NVML_PROBE_CODE = (
     "                lib, 'nvmlDeviceGetCount_v2', lib.nvmlDeviceGetCount\n"
     "            )\n"
     "            rc = get_cnt(ctypes.byref(cnt))\n"
-    "            print(f'1 {cnt.value if rc == 0 else 0}')\n"
+    "            n = cnt.value if rc == 0 else 0\n"
+    "            maj, mn = ctypes.c_int(0), ctypes.c_int(0)\n"
+    "            if n > 0:\n"
+    "                h = ctypes.c_void_p()\n"
+    "                get_h = getattr(\n"
+    "                    lib,\n"
+    "                    'nvmlDeviceGetHandleByIndex_v2',\n"
+    "                    lib.nvmlDeviceGetHandleByIndex,\n"
+    "                )\n"
+    "                if get_h(0, ctypes.byref(h)) == 0:\n"
+    "                    lib.nvmlDeviceGetCudaComputeCapability(\n"
+    "                        h, ctypes.byref(maj), ctypes.byref(mn)\n"
+    "                    )\n"
+    "            print(f'1 {n} {maj.value} {mn.value}')\n"
     "        finally:\n"
     "            lib.nvmlShutdown()\n"
     "except Exception:\n"
-    "    print('0 0')\n"
+    "    print('0 0 0 0')\n"
 )
 
 _PRELOAD_IN_PROGRESS: bool = False
-_PRELOAD_NVML_PROBE_CACHE: tuple[bool, int] | None = None
+_PRELOAD_NVML_PROBE_CACHE: tuple[bool, int, int, int] | None = None
 
 
 def _maybe_prewarm_cute_dsl_identity(loaded: Sequence[str]) -> None:
@@ -51,9 +64,10 @@ def _maybe_prewarm_cute_dsl_identity(loaded: Sequence[str]) -> None:
         aot_mod.prewarm_code_identity()
 
 
-def _probe_nvml_in_subprocess() -> tuple[bool, int]:
-    """Query NVML availability and GPU count in a disposable subprocess so the
-    zygote parent never loads `libnvidia-ml.so.1` or opens `/dev/nvidia*`."""
+def _probe_nvml_in_subprocess() -> tuple[bool, int, int, int]:
+    """Query NVML availability, GPU count, and compute capability in a
+    disposable subprocess so the zygote parent never loads `libnvidia-ml.so.1`
+    or opens `/dev/nvidia*`."""
     try:
         res = subprocess.run(
             [sys.executable, "-S", "-c", _NVML_PROBE_CODE],
@@ -63,22 +77,39 @@ def _probe_nvml_in_subprocess() -> tuple[bool, int]:
             check=False,
         )
         parts = res.stdout.strip().split()
-        if res.returncode == 0 and len(parts) == 2:
-            return parts[0] == "1", max(0, int(parts[1]))
+        if res.returncode == 0 and len(parts) >= 2:
+            maj = int(parts[2]) if len(parts) >= 4 else 0
+            mn = int(parts[3]) if len(parts) >= 4 else 0
+            return parts[0] == "1", max(0, int(parts[1])), max(0, maj), max(0, mn)
     except Exception:
         pass
-    return False, 0
+    return False, 0, 0, 0
+
+
+def _cached_prefork_probe() -> tuple[bool, int, int, int] | None:
+    global _PRELOAD_NVML_PROBE_CACHE
+    if not _PRELOAD_IN_PROGRESS:
+        return None
+    if _PRELOAD_NVML_PROBE_CACHE is None:
+        raw = _probe_nvml_in_subprocess()
+        _PRELOAD_NVML_PROBE_CACHE = (raw[0], raw[1], 0, 0) if len(raw) == 2 else raw
+    return _PRELOAD_NVML_PROBE_CACHE
 
 
 def get_prefork_nvml_probe() -> tuple[bool, int] | None:
     """Return `(nvml_available, device_count)` from a fork-isolated probe while
     warm-pool preload is active, or `None` outside preload."""
-    global _PRELOAD_NVML_PROBE_CACHE
-    if not _PRELOAD_IN_PROGRESS:
+    probe = _cached_prefork_probe()
+    return None if probe is None else (probe[0], probe[1])
+
+
+def get_prefork_device_capability() -> tuple[int, int] | None:
+    """Return `(major, minor)` from the fork-isolated NVML probe while
+    warm-pool preload is active, or `None` outside preload or unavailable."""
+    probe = _cached_prefork_probe()
+    if probe is None or not probe[0] or probe[2] <= 0:
         return None
-    if _PRELOAD_NVML_PROBE_CACHE is None:
-        _PRELOAD_NVML_PROBE_CACHE = _probe_nvml_in_subprocess()
-    return _PRELOAD_NVML_PROBE_CACHE
+    return (probe[2], probe[3])
 
 
 def _prefork_visible_device_count(raw_count: int) -> int:
@@ -152,6 +183,13 @@ def _clear_prefork_device_caches() -> None:
     if cuda_plat is not None:
         for attr in ("_cuda_device_count_stateless", "_detect_confidential_compute"):
             _clear_cache_if_present(getattr(cuda_plat, attr, None))
+        _clear_cache_if_present(
+            getattr(
+                getattr(cuda_plat, "NvmlCudaPlatform", None),
+                "get_device_capability",
+                None,
+            )
+        )
     plat_utils = sys.modules.get("vllm.utils.platform_utils")
     if plat_utils is not None:
         _clear_cache_if_present(getattr(plat_utils, "is_uva_available", None))
