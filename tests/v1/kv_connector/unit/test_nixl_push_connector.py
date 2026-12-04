@@ -543,8 +543,9 @@ class TestChunkedPushScheduler:
             ),
         ]
         # Prompt of 41 tokens -> Mamba backoff truncates P prompt to 40 tokens
-        # (3 blocks of 16). KDA block list has [NULL, boundary_ckpt, running, spec].
-        block_ids = ([10, 11, 12], [20, 21, 22], [30], [0, 40, 41, 42])
+        # (3 blocks of 16). KDA block list has [NULL, boundary_ckpt, running]: a
+        # single-token P request holds no speculative scratch slot.
+        block_ids = ([10, 11, 12], [20, 21, 22], [30], [0, 40, 41])
         sched, request, output = self._scheduler_with_request(
             KVCacheConfig(num_blocks=64, kv_cache_tensors=[], kv_cache_groups=groups),
             block_ids=block_ids,
@@ -563,7 +564,7 @@ class TestChunkedPushScheduler:
             (([11], [21], [], []), ((1, 3), (1, 3), None, None), False)
         ]
         # Chunk 3 (tokens 32..40, last): final MLA + Indexer block + Tail + clipped
-        # KDA running state [41] (dropping NULL 0, boundary ckpt 40, spec 42).
+        # KDA running state [41] (dropping NULL 0 and boundary ckpt 40).
         assert self._jobs(sched, output, request, 32, 8) == [
             (([12], [22], [30], [41]), ((2, 3), (2, 3), None, None), True)
         ]
@@ -746,29 +747,40 @@ def _chunk_job(start_block: int, end_block: int) -> NixlPushChunkJob:
     )
 
 
-def _chunk_worker() -> _StubWriterWorker:
+class _ChunkWriterWorker(_StubWriterWorker):
     """A chunked-push worker for request "req-p", whose D side "req-d" has
-    registered blocks 100 and 101 and is handshaked. WRITEs are recorded as
-    (local blocks, remote blocks, notif_msg)."""
-    w = _StubWriterWorker.fresh()
-    w._chunked_push = True
-    w._pending_d_registrations["req-p"] = _registration_data(
-        "req-d", local_block_ids=((100, 101),)
-    )
-    w._ensure_handshake = lambda *a, **k: None
-    w._chunk_path_supported = lambda job, reg_data: True
-    w._logical_to_kernel_block_ids = lambda blocks, ratio: blocks
-    w.nixl_wrapper = MagicMock()
-    w.xfer_stats = MagicMock()
-    w._lease_extension = 20
-    w.writes = []
+    registered blocks 100 and 101 and is handshaked. WRITEs are recorded in
+    `chunk_writes` as (local blocks, remote blocks, notif_msg)."""
 
-    def xfer(req_id, meta, *, notif_msg=None, track_request=True):
-        w.writes.append((meta.local_block_ids, meta.remote.block_ids, notif_msg))
-        return [len(w.writes)]
+    chunk_writes: list[tuple[Any, Any, bytes | None]]
 
-    w._xfer_blocks_for_req = xfer
-    return w
+    @classmethod
+    def fresh(cls) -> Self:
+        w = super().fresh()
+        w._chunked_push = True
+        w._pending_d_registrations["req-p"] = _registration_data(
+            "req-d", local_block_ids=((100, 101),)
+        )
+        w.nixl_wrapper = MagicMock()
+        w.xfer_stats = MagicMock()
+        w._lease_extension = 20
+        w.chunk_writes = []
+        return w
+
+    def _ensure_handshake(self, *args, **kwargs) -> None:
+        return None
+
+    def _chunk_path_supported(self, job, reg_data) -> bool:
+        return True
+
+    def _logical_to_kernel_block_ids(self, block_ids, ratio):
+        return block_ids
+
+    def _xfer_blocks_for_req(self, req_id, meta, *, notif_msg=None, track_request=True):
+        self.chunk_writes.append(
+            (meta.local_block_ids, meta.remote.block_ids, notif_msg)
+        )
+        return [len(self.chunk_writes)]
 
 
 def _publish(w: _StubWriterWorker, *jobs: NixlPushChunkJob, ready: bool = True):
@@ -799,7 +811,7 @@ def _run_writer_until_idle(w: _StubWriterWorker) -> None:
 
 
 def test_state_groups_are_written_with_the_last_job_only():
-    w = _chunk_worker()
+    w = _ChunkWriterWorker.fresh()
     reg_data = _registration_data("req-d", local_block_ids=((100, 101), (200,)))
 
     w._submit_chunk_job(
@@ -812,7 +824,7 @@ def test_state_groups_are_written_with_the_last_job_only():
         reg_data,
         notify=True,
     )
-    assert w.writes == [
+    assert w.chunk_writes == [
         (([1], []), ([100], []), b""),
         (([2], [7]), ([101], [200]), None),
     ]
@@ -822,7 +834,7 @@ def test_glm53_hybrid_mla_kda_worker_chunked_push_ordering_and_inflight_guards()
     """Hybrid MLA+Indexer chunks push immediately with empty Tail/KDA lists and
     b'' notif; the final chunk waits for earlier chunks before pushing Tail +
     KDA state with completion notif, while guarding lease reaping & eviction."""
-    w = _chunk_worker()
+    w = _ChunkWriterWorker.fresh()
     w._pending_d_registrations["req-p"] = _registration_data(
         "req-d",
         local_block_ids=((100, 101, 102), (200, 201, 202), (300,), (400,)),
@@ -842,7 +854,7 @@ def test_glm53_hybrid_mla_kda_worker_chunked_push_ordering_and_inflight_guards()
     w._process_chunk_jobs()
 
     # Only chunks 1 and 2 are submitted; Tail and KDA are empty and no notif sent.
-    assert w.writes == [
+    assert w.chunk_writes == [
         (([10], [20], [], []), ([100], [200], [], []), b""),
         (([11], [21], [], []), ([101], [201], [], []), b""),
     ]
@@ -853,7 +865,7 @@ def test_glm53_hybrid_mla_kda_worker_chunked_push_ordering_and_inflight_guards()
     w.nixl_wrapper.check_xfer_state.return_value = "DONE"
     w._poll_chunk_transfers()
     w._process_chunk_jobs()
-    assert w.writes[2:] == [
+    assert w.chunk_writes[2:] == [
         (([12], [22], [30], [41]), ([102], [202], [300], [400]), None),
     ]
 
@@ -865,21 +877,21 @@ def test_glm53_hybrid_mla_kda_worker_chunked_push_ordering_and_inflight_guards()
 
 
 def test_last_chunk_waits_for_earlier_writes_and_carries_notification():
-    w = _chunk_worker()
+    w = _ChunkWriterWorker.fresh()
     w.nixl_wrapper.check_xfer_state.return_value = "PROC"
     _publish(w, _chunk_job(0, 1), _chunk_job(1, 2))
     w._process_chunk_jobs()
-    assert w.writes == [(([1],), ([100],), b"")]
+    assert w.chunk_writes == [(([1],), ([100],), b"")]
     assert "decode-engine" in w._engine_last_active
 
     w.nixl_wrapper.check_xfer_state.return_value = "DONE"
     w._poll_chunk_transfers()
     w._process_chunk_jobs()
-    assert w.writes[1:] == [(([2],), ([101],), None)]
+    assert w.chunk_writes[1:] == [(([2],), ([101],), None)]
 
 
 def test_handed_off_request_is_reported_once_it_finishes():
-    w = _chunk_worker()
+    w = _ChunkWriterWorker.fresh()
     w.nixl_wrapper.check_xfer_state.return_value = "DONE"
     _publish(w, _chunk_job(0, 2))
     w._process_chunk_jobs()
@@ -891,27 +903,28 @@ def test_handed_off_request_is_reported_once_it_finishes():
     w._set_chunk_finished("req-p", ([1, 2],))
     w._process_chunk_handoffs()
     assert w._sending_transfers["req-p"] == []
-    assert len(w.writes) == 1
+    assert len(w.chunk_writes) == 1
 
 
-def _fail_writes(w: _StubWriterWorker) -> None:
+def _fail_writes(w: _StubWriterWorker, monkeypatch: pytest.MonkeyPatch) -> None:
     """Make in-flight WRITEs report failure when polled."""
-    w._log_failure = MagicMock()
+    monkeypatch.setattr(w, "_log_failure", MagicMock())
     w.nixl_wrapper.check_xfer_state.return_value = "ERR"
 
 
 @pytest.mark.parametrize(
     "cause", ["failed_write", "incompatible_peer", "failed_handshake"]
 )
-def test_request_with_an_unwritten_chunk_is_pushed_whole(cause):
-    w = _chunk_worker()
+def test_request_with_an_unwritten_chunk_is_pushed_whole(cause, monkeypatch):
+    w = _ChunkWriterWorker.fresh()
     if cause == "failed_write":
-        _fail_writes(w)
+        _fail_writes(w, monkeypatch)
     elif cause == "incompatible_peer":  # e.g. a decode peer with a different TP
-        w._chunk_path_supported = lambda job, reg_data: False
+        monkeypatch.setattr(w, "_chunk_path_supported", lambda job, reg_data: False)
     else:
         handshake: Future = Future()
-        w._ensure_handshake = MagicMock(return_value=handshake)
+        ensure_handshake = MagicMock(return_value=handshake)
+        monkeypatch.setattr(w, "_ensure_handshake", ensure_handshake)
     _publish(w, _chunk_job(0, 1), _chunk_job(1, 2))
     w._process_chunk_jobs()
     if cause == "failed_handshake":
@@ -920,10 +933,10 @@ def test_request_with_an_unwritten_chunk_is_pushed_whole(cause):
     w._process_chunk_jobs()
     if cause == "failed_handshake":
         # Each job tries the handshake once, as a whole-request push does.
-        assert w._ensure_handshake.call_count == 2
+        assert ensure_handshake.call_count == 2
     w.nixl_wrapper.check_xfer_state.return_value = "DONE"
     w._poll_chunk_transfers()
-    assert all(notif_msg == b"" for _, _, notif_msg in w.writes)
+    assert all(notif_msg == b"" for _, _, notif_msg in w.chunk_writes)
 
     w._set_chunk_finished("req-p", ([1, 2],))
     w._process_chunk_handoffs()
@@ -933,7 +946,7 @@ def test_request_with_an_unwritten_chunk_is_pushed_whole(cause):
 
 
 def test_finished_request_without_registration_waits_as_whole_push():
-    w = _chunk_worker()
+    w = _ChunkWriterWorker.fresh()
     w._pending_d_registrations.clear()
     _publish(w, _chunk_job(0, 2))
     w._process_chunk_jobs()
@@ -943,7 +956,7 @@ def test_finished_request_without_registration_waits_as_whole_push():
 
     w._process_chunk_jobs()
     assert w._chunk_deferred == []
-    assert w.writes == []
+    assert w.chunk_writes == []
 
 
 def _retire(w: _StubWriterWorker, preempted: bool) -> threading.Event:
@@ -961,7 +974,7 @@ def _retire(w: _StubWriterWorker, preempted: bool) -> threading.Event:
 
 @pytest.mark.parametrize("preempted", [True, False])
 def test_retired_request_settles_its_writes_and_drops_its_jobs(preempted):
-    w = _chunk_worker()
+    w = _ChunkWriterWorker.fresh()
     w.nixl_wrapper.check_xfer_state.return_value = "PROC"
     _publish(w, _chunk_job(0, 1))
     w._process_chunk_jobs()
@@ -975,19 +988,19 @@ def test_retired_request_settles_its_writes_and_drops_its_jobs(preempted):
     w.nixl_wrapper.check_xfer_state.return_value = "DONE"
     w._poll_chunk_transfers()
     assert settled.is_set()
-    assert len(w.writes) == 1
+    assert len(w.chunk_writes) == 1
 
     if preempted:
         # The recomputed prompt is pushed again from the first block.
         _publish(w, _chunk_job(0, 2))
         w._process_chunk_jobs()
-        assert w.writes[1:] == [(([1, 2],), ([100, 101],), None)]
+        assert w.chunk_writes[1:] == [(([1, 2],), ([100, 101],), None)]
 
 
 @pytest.mark.parametrize("handed_off", [True, False])
-def test_request_preempted_during_its_handoff(handed_off):
-    w = _chunk_worker()
-    _fail_writes(w)
+def test_request_preempted_during_its_handoff(handed_off, monkeypatch):
+    w = _ChunkWriterWorker.fresh()
+    _fail_writes(w, monkeypatch)
     w.nixl_wrapper.check_xfer_state.return_value = "PROC"
     _publish(w, _chunk_job(0, 2))
     w._process_chunk_jobs()
@@ -999,11 +1012,11 @@ def test_request_preempted_during_its_handoff(handed_off):
     # Once handed off, the recomputed prompt is not pushed again.
     _publish(w, _chunk_job(0, 2))
     w._process_chunk_jobs()
-    assert len(w.writes) == (1 if handed_off else 2)
+    assert len(w.chunk_writes) == (1 if handed_off else 2)
 
 
 def test_preemption_stops_waiting_for_a_write_that_never_completes():
-    w = _chunk_worker()
+    w = _ChunkWriterWorker.fresh()
     w._lease_extension = 0
     meta = NixlConnectorMetadata()
     meta.push_chunk_preemptions = {"req-p"}
@@ -1014,10 +1027,10 @@ def test_preemption_stops_waiting_for_a_write_that_never_completes():
     mock_logger.error.assert_called_once()
 
 
-def test_evicted_request_drops_its_chunk_jobs():
+def test_evicted_request_drops_its_chunk_jobs(monkeypatch):
     # Its lease expired, e.g. because the handshake to D never completed.
-    w = _chunk_worker()
-    w._ensure_handshake = MagicMock(return_value=Future())
+    w = _ChunkWriterWorker.fresh()
+    monkeypatch.setattr(w, "_ensure_handshake", MagicMock(return_value=Future()))
     w.nixl_wrapper.get_new_notifs.return_value = {}
     _publish(w, _chunk_job(0, 2))
     w._process_chunk_jobs()
@@ -1026,7 +1039,7 @@ def test_evicted_request_drops_its_chunk_jobs():
     _run_writer_until_idle(w)
     assert w._chunk_deferred == []
     assert "req-p" not in w._chunk_states
-    assert w.writes == []
+    assert w.chunk_writes == []
 
 
 class TestPushWriterRegSend:
@@ -2966,7 +2979,9 @@ class TestPushWriterUcxProgress:
         assert "req-fast" not in w._reqs_to_send
         assert not w.xfer_stats.is_empty()
 
-    def test_writer_completed_push_not_falsely_expired_before_get_results(self):
+    def test_writer_completed_push_not_falsely_expired_before_get_results(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
         """A WRITE that finished on the writer thread after its lease passed
         must still be reported as sent rather than reaped as expired."""
         w = _StubWriterWorker.fresh()
@@ -2977,8 +2992,8 @@ class TestPushWriterUcxProgress:
         )
         w.transfer_topo = MagicMock()
         w._replicated_pcp_done_sending = set()
-        w._cleanup_remote_engines = lambda: None
-        w._sync_device_after_direct_recv = lambda done: None
+        monkeypatch.setattr(w, "_cleanup_remote_engines", lambda: None)
+        monkeypatch.setattr(w, "_sync_device_after_direct_recv", lambda done: None)
 
         w._reqs_to_send["req-late"] = time.perf_counter() - 1.0
         w._reqs_to_process.add("req-late")
@@ -2993,7 +3008,9 @@ class TestPushWriterUcxProgress:
         assert w.xfer_stats.data["num_kv_expired_reqs"] == []
         assert "req-late" not in w._inflight_pushes
 
-    def test_writer_counts_an_unreleasable_failed_write_once(self):
+    def test_writer_counts_an_unreleasable_failed_write_once(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
         """A failed WRITE whose handle cannot be released stays outstanding;
         later writer polls leave it to the main thread instead of recounting
         the failure every millisecond."""
@@ -3001,7 +3018,7 @@ class TestPushWriterUcxProgress:
         w.nixl_wrapper = MagicMock()
         w.nixl_wrapper.check_xfer_state.return_value = "ERR"
         w.nixl_wrapper.release_xfer_handle.side_effect = RuntimeError("busy")
-        w._log_failure = MagicMock()
+        monkeypatch.setattr(w, "_log_failure", MagicMock())
         w._inflight_pushes["req-bad"] = "decode-engine"
         w._sending_transfers["req-bad"] = [9]
 
@@ -3014,12 +3031,16 @@ class TestPushWriterUcxProgress:
         assert failed[0][1] == {"req-bad"} and failed[0][3] == 1
         assert w._sending_transfers["req-bad"] == [9]
 
-    def test_writer_loop_polls_notifs_while_recvs_active(self):
+    def test_writer_loop_polls_notifs_while_recvs_active(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
         """On decode, active receives keep the writer polling `get_new_notifs`
         until the main thread drains the completed receive."""
         w = _StubWriterWorker.fresh()
-        w._send_heartbeats = lambda metadata: None
-        w._logical_to_kernel_block_ids = lambda blocks, ratio: blocks
+        monkeypatch.setattr(w, "_send_heartbeats", lambda metadata: None)
+        monkeypatch.setattr(
+            w, "_logical_to_kernel_block_ids", lambda blocks, ratio: blocks
+        )
         w.nixl_wrapper = MagicMock()
 
         notif_calls = 0

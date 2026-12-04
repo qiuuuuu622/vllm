@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import threading
 from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
@@ -869,7 +870,8 @@ def test_pcie_ipc_leaves_dbo_steps_to_other_backends(monkeypatch):
         data_ptr=lambda: 256,
     )
     assert ar.should_use(inp) and ag.should_use(inp)
-    monkeypatch.setattr(ubatching, "_THREAD_ID_TO_CONTEXT", {0: 0})
+    monkeypatch.setattr(ubatching, "_THREAD_ID_TO_CONTEXT", {threading.get_ident(): 0})
+    monkeypatch.setattr(ubatching, "_CURRENT_CONTEXTS", [Mock()])
     assert not ar.should_use(inp) and not ag.should_use(inp)
 
 

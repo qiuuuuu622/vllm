@@ -1314,7 +1314,7 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
                 in (torch.bfloat16, torch.float16, torch.float32)
             ):
                 hidden_states = sp_reduce_scatter(
-                    self.embed_tokens(input_ids, reduce_results=False)
+                    self.embed_tokens.forward_unreduced(input_ids)
                 )
                 embed_reduced_to_sp = True
             else:

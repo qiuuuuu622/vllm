@@ -36,6 +36,7 @@ from vllm.config import ParallelConfig, set_current_vllm_config
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker as bw
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+    HB_NOTIF_PREFIX,
     NixlAgentMetadata,
     NixlConnectorMetadata,
 )
@@ -220,6 +221,7 @@ def _make_packed_mla_view_worker(
         backend = MagicMock()
         backend.get_supported_kernel_block_sizes.return_value = [block_size]
         backend.get_name.return_value = name
+        backend.get_kv_transfer_name.return_value = name
         backend.full_cls_name.return_value = f"fake.{name}"
         backends.append(backend)
     with (
@@ -717,6 +719,7 @@ def _make_mla_hybrid_worker(
     fake_backend = MagicMock()
     fake_backend.get_supported_kernel_block_sizes.return_value = [kernel_block_size]
     fake_backend.get_name.return_value = "FLASHMLA"
+    fake_backend.get_kv_transfer_name.return_value = "FLASHMLA"
     fake_backend.full_cls_name.return_value = "fake.FLASHMLA"
     fake_platform = MagicMock()
     fake_platform.device_type = "cuda"
@@ -897,6 +900,7 @@ def test_nixl_compressed_kernel_split(layout, kernel_block_size, raises):
     vllm_config.kv_transfer_config.kv_buffer_device = "cpu"
     backend = MagicMock()
     backend.get_name.return_value = "TEST"
+    backend.get_kv_transfer_name.return_value = "TEST"
     ctx = pytest.raises(NotImplementedError) if raises else contextlib.nullcontext()
     with (
         patch.object(bw, "NixlWrapper", _RecordingNixl),
@@ -936,6 +940,7 @@ def _register_kernel_rows_worker(layer, layout, transfer_block_size):
     vllm_config.kv_transfer_config.kv_buffer_device = "cpu"
     backend = MagicMock()
     backend.get_name.return_value = "TEST"
+    backend.get_kv_transfer_name.return_value = "TEST"
     with (
         patch.object(bw, "NixlWrapper", _RecordingNixl),
         patch.object(bw, "get_tensor_model_parallel_rank", return_value=0),
@@ -1119,6 +1124,7 @@ def _whole_row_draft_worker(
         vllm_config.parallel_config.pipeline_parallel_size = pp_stage[1]
     backend = MagicMock()
     backend.get_name.return_value = "FLASHMLA"
+    backend.get_kv_transfer_name.return_value = "FLASHMLA"
     backend.full_cls_name.return_value = "fake.FLASHMLA"
     platform = MagicMock()
     platform.device_type = "cuda"
@@ -2033,6 +2039,7 @@ def _make_csa_linear_ple_worker(
     fake_backend = MagicMock()
     fake_backend.get_supported_kernel_block_sizes.return_value = [4]
     fake_backend.get_name.return_value = "TEST_ATTN"
+    fake_backend.get_kv_transfer_name.return_value = "TEST_ATTN"
     fake_backend.full_cls_name.return_value = "test.AttentionBackend"
     fake_platform = MagicMock()
     fake_platform.device_type = "cuda"
@@ -2316,6 +2323,7 @@ def _make_ring_worker():
     fake_backend = MagicMock()
     fake_backend.get_supported_kernel_block_sizes.return_value = [4]
     fake_backend.get_name.return_value = "TEST_ATTN"
+    fake_backend.get_kv_transfer_name.return_value = "TEST_ATTN"
     fake_backend.full_cls_name.return_value = "test.AttentionBackend"
     fake_platform = MagicMock()
     fake_platform.device_type = "cuda"
@@ -2434,6 +2442,7 @@ def _make_shared_base_ring_worker():
     fake_backend = MagicMock()
     fake_backend.get_supported_kernel_block_sizes.return_value = [4]
     fake_backend.get_name.return_value = "TEST_ATTN"
+    fake_backend.get_kv_transfer_name.return_value = "TEST_ATTN"
     fake_backend.full_cls_name.return_value = "test.AttentionBackend"
     fake_platform = MagicMock()
     fake_platform.device_type = "cuda"
@@ -2777,6 +2786,7 @@ def _real_model_worker(engine_id, vllm_config, kv_cache_config, caches):
     )
     fake_backend = MagicMock()
     fake_backend.get_name.return_value = "FLASHMLA" if use_mla else "FLASH_ATTN"
+    fake_backend.get_kv_transfer_name.return_value = fake_backend.get_name.return_value
     fake_backend.full_cls_name.return_value = "fake.backend"
     fake_platform = MagicMock()
     fake_platform.device_type = "cuda"
@@ -2976,8 +2986,8 @@ class _NotifyingNixl(_RecordingNixl):
         state = self.states.get(remote, self.default_state)
         if state == "DONE" and handle not in self.notified:
             self.notified.add(handle)
-            if remote not in self.drop_notifications:
-                self.peers[remote].notifications.append(message)
+            if message is not None:
+                self._deliver(self.peers[remote], message)
         return state
 
     def release_xfer_handle(self, handle):
@@ -2985,7 +2995,15 @@ class _NotifyingNixl(_RecordingNixl):
 
     def send_notif(self, agent, notif_msg=None):
         self.sent_notifications.append(agent)
-        self.peers[agent].notifications.append(notif_msg)
+        self._deliver(self.peers[agent], notif_msg)
+
+    def _deliver(self, peer, message):
+        # A dropped peer loses transfer notifications; heartbeats still arrive.
+        if peer in self.drop_notifications and not message.startswith(
+            HB_NOTIF_PREFIX.encode()
+        ):
+            return
+        peer.notifications.append(message)
 
     def get_new_notifs(self):
         notifications, self.notifications = self.notifications, []
@@ -3401,7 +3419,7 @@ def test_pull_pp_failure_releases_blocks_after_all_workers_finish(
         nixl.peers[handle] = nixl.peers[f"prefill-pp{rank}"] = stage.nixl_wrapper
     nixl.states[remote_handles[0]] = "ERR" if failure == "read" else "DONE"
     if failure == "notification":
-        nixl.drop_notifications.add(remote_handles[1])
+        nixl.drop_notifications.add(stages[1].nixl_wrapper)
     d_req = create_request(request_id=2, num_tokens=32, do_remote_prefill=True)
     d_req.kv_transfer_params = params
     decode.add_request(d_req)

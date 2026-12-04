@@ -312,6 +312,12 @@ def _fake_cuda_comm(
     return comm
 
 
+def _as_mock(stub: object) -> Mock:
+    """A communicator or method that a fake above replaced with a Mock."""
+    assert isinstance(stub, Mock)
+    return stub
+
+
 def _assert_gathered_bytes(out: torch.Tensor, inp: torch.Tensor, ws: int) -> None:
     assert out.dtype == inp.dtype
     assert out.shape == (inp.shape[0] * ws, *inp.shape[1:])
@@ -339,19 +345,19 @@ def test_all_gatherv_mixed_non_bf16_routes_large_to_dma_and_small_to_pynccl():
 
     assert len(outs) == 4
     assert len(dma_calls) == 1
-    comm.pynccl_comm.group_start.assert_not_called()
-    comm.pynccl_comm.all_gather.assert_not_called()
+    _as_mock(comm.pynccl_comm).group_start.assert_not_called()
+    _as_mock(comm.pynccl_comm).all_gather.assert_not_called()
     for out, inp in zip(outs, inputs):
         assert out.is_contiguous()
         _assert_gathered_bytes(out, inp, ws)
 
     # All-DMA list also packs into one DMA call and skips PyNccl completely.
     dma_calls.clear()
-    comm.pynccl_comm.reset_mock()
+    _as_mock(comm.pynccl_comm).reset_mock()
     only_dma = comm.all_gatherv([a1q, scale], dim=0, sizes=[32] * ws)
     assert len(dma_calls) == 1
-    comm.pynccl_comm.group_start.assert_not_called()
-    comm.pynccl_comm.all_gather.assert_not_called()
+    _as_mock(comm.pynccl_comm).group_start.assert_not_called()
+    _as_mock(comm.pynccl_comm).all_gather.assert_not_called()
     for out, inp in zip(only_dma, [a1q, scale]):
         assert out.is_contiguous()
         _assert_gathered_bytes(out, inp, ws)
@@ -369,8 +375,8 @@ def test_all_gatherv_mixed_non_bf16_routes_large_to_dma_and_small_to_pynccl():
     ]
     outs_hi = comm_hi.all_gatherv(big_inputs, dim=0, sizes=[m_big] * ws)
     assert len(dma_calls_hi) == 1
-    assert comm_hi.pynccl_comm.all_gather.call_count == 1
-    comm_hi.pynccl_comm.group_start.assert_not_called()
+    assert _as_mock(comm_hi.pynccl_comm).all_gather.call_count == 1
+    _as_mock(comm_hi.pynccl_comm).group_start.assert_not_called()
     for out, inp in zip(outs_hi, big_inputs):
         assert out.is_contiguous()
         _assert_gathered_bytes(out, inp, ws)
@@ -435,9 +441,9 @@ def test_communicator_follows_the_ring_curve():
     }
     comm = _fake_cuda_comm(ws, pcie_dma_ring=ring, _owns_pcie_dma_ring=True)
     comm.all_gather(torch.zeros(32, 64, dtype=torch.bfloat16), dim=0)  # 16 KiB
-    assert not dma_calls and comm.pynccl_comm.all_gather.call_count == 1
+    assert not dma_calls and _as_mock(comm.pynccl_comm).all_gather.call_count == 1
     comm.all_gather(torch.zeros(128, 64, dtype=torch.bfloat16), dim=0)  # 64 KiB
-    assert len(dma_calls) == 1 and comm.pynccl_comm.all_gather.call_count == 1
+    assert len(dma_calls) == 1 and _as_mock(comm.pynccl_comm).all_gather.call_count == 1
 
 
 def test_dbo_bypasses_idle_ring_curve_and_packs_single_dma_all_gatherv(monkeypatch):
@@ -477,8 +483,8 @@ def test_dbo_bypasses_idle_ring_curve_and_packs_single_dma_all_gatherv(monkeypat
     ]
     outs = comm.all_gatherv(inputs, dim=0, sizes=[m] * ws)
     assert len(dma_calls) == 1
-    comm.pynccl_comm.all_gather.assert_not_called()
-    comm.pynccl_comm.group_start.assert_not_called()
+    _as_mock(comm.pynccl_comm).all_gather.assert_not_called()
+    _as_mock(comm.pynccl_comm).group_start.assert_not_called()
     for out, inp in zip(outs, inputs):
         assert out.is_contiguous()
         _assert_gathered_bytes(out, inp, ws)
@@ -556,8 +562,8 @@ def test_communicator_dispatches_pcie_ipc_before_dma_ring_and_falls_through(
     assert ipc_ar.all_gather.call_count == 2
     assert ipc_ar.reduce_scatter.call_count == 1
     assert not dma_ag_calls and not dma_rs_calls
-    comm.pynccl_comm.all_gather.assert_not_called()
-    comm.pynccl_comm.reduce_scatter.assert_not_called()
+    _as_mock(comm.pynccl_comm).all_gather.assert_not_called()
+    _as_mock(comm.pynccl_comm).reduce_scatter.assert_not_called()
 
     # 2. Large tensor (64 KiB full): outside IPC envelope -> DMA ring.
     large_ag = torch.zeros(128, 64, dtype=torch.bfloat16)
@@ -569,8 +575,8 @@ def test_communicator_dispatches_pcie_ipc_before_dma_ring_and_falls_through(
     assert ipc_ar.all_gather.call_count == 2
     assert ipc_ar.reduce_scatter.call_count == 1
     assert len(dma_ag_calls) == 2 and len(dma_rs_calls) == 1
-    comm.pynccl_comm.all_gather.assert_not_called()
-    comm.pynccl_comm.reduce_scatter.assert_not_called()
+    _as_mock(comm.pynccl_comm).all_gather.assert_not_called()
+    _as_mock(comm.pynccl_comm).reduce_scatter.assert_not_called()
 
     # 3. Small tensor when IPC declines (e.g. DBO step) -> DMA ring takes over.
     ipc_enabled = False
@@ -584,8 +590,8 @@ def test_communicator_dispatches_pcie_ipc_before_dma_ring_and_falls_through(
     tiny_rs = torch.zeros(16 * ws, 64, dtype=torch.bfloat16)
     comm.all_gather(tiny_ag, dim=0)
     comm.reduce_scatter(tiny_rs, dim=0)
-    assert comm.pynccl_comm.all_gather.call_count == 1
-    assert comm.pynccl_comm.reduce_scatter.call_count == 1
+    assert _as_mock(comm.pynccl_comm).all_gather.call_count == 1
+    assert _as_mock(comm.pynccl_comm).reduce_scatter.call_count == 1
 
 
 @pytest.mark.parametrize("dtype", [torch.uint8, torch.int32, torch.float8_e4m3fn])
@@ -601,7 +607,7 @@ def test_all_gatherv_single_non_bf16_routes_through_dma(dtype):
 
     out = comm.all_gatherv(inp, dim=0, sizes=[32] * ws)
     assert len(dma_calls) == 1
-    comm.pynccl_comm.all_gather.assert_not_called()
+    _as_mock(comm.pynccl_comm).all_gather.assert_not_called()
     _assert_gathered_bytes(out, inp, ws)
 
 
@@ -618,8 +624,8 @@ def test_all_gatherv_ineligible_tensors_fall_back_without_recursion():
     ]
     outs = comm.all_gatherv(small, dim=0)
     assert len(dma_calls) == 0 and len(outs) == 2
-    assert comm.pynccl_comm.group_start.call_count == 1
-    assert comm.pynccl_comm.all_gather.call_count == 2
+    assert _as_mock(comm.pynccl_comm).group_start.call_count == 1
+    assert _as_mock(comm.pynccl_comm).all_gather.call_count == 2
 
     # Non-contiguous, odd-byte, and odd-storage-offset tensors skip DMA cleanly.
     non_contig = torch.zeros((128, 32), dtype=torch.uint8).t()
@@ -633,7 +639,7 @@ def test_all_gatherv_ineligible_tensors_fall_back_without_recursion():
     large = torch.zeros((32, 128), dtype=torch.uint8)
     comm.all_gatherv(large, dim=0, sizes=[32, 16, 32, 16])
     assert len(dma_calls) == 0
-    assert comm.pynccl_comm.all_gatherv.call_count == 1
+    assert _as_mock(comm.pynccl_comm).all_gatherv.call_count == 1
 
 
 def test_all_gatherv_pack_unaligned_and_multi_dtype_roundtrip():
@@ -655,8 +661,8 @@ def test_all_gatherv_pack_unaligned_and_multi_dtype_roundtrip():
 
     outs = comm.all_gatherv(inputs, dim=0, sizes=[m] * ws)
     assert len(outs) == len(inputs)
-    assert comm.pynccl_comm.all_gather.call_count == 1
-    packed_arg = comm.pynccl_comm.all_gather.call_args.args[1]
+    assert _as_mock(comm.pynccl_comm).all_gather.call_count == 1
+    packed_arg = _as_mock(comm.pynccl_comm).all_gather.call_args.args[1]
     assert packed_arg.dtype == torch.uint8
     assert packed_arg.shape[0] == m
     assert packed_arg.shape[1] % 16 == 0
@@ -706,7 +712,7 @@ def test_all_gatherv_routes_pcie_ipc_before_dma_and_respects_dbo(monkeypatch):
     out = comm.all_gatherv(t_small, dim=0)
     assert len(ipc_calls) == 1
     assert len(dma_calls) == 0
-    comm.pynccl_comm.all_gather.assert_not_called()
+    _as_mock(comm.pynccl_comm).all_gather.assert_not_called()
     _assert_gathered_bytes(out, t_small, ws)
 
     # Non-DBO list: eligible tensor hits PCIe IPC; ineligible large hits DMA.
@@ -715,7 +721,7 @@ def test_all_gatherv_routes_pcie_ipc_before_dma_and_respects_dbo(monkeypatch):
     outs = comm.all_gatherv([t_large, t_small], dim=0, sizes=[32] * ws)
     assert len(ipc_calls) == 1
     assert len(dma_calls) == 1
-    comm.pynccl_comm.all_gather.assert_not_called()
+    _as_mock(comm.pynccl_comm).all_gather.assert_not_called()
     _assert_gathered_bytes(outs[0], t_large, ws)
     _assert_gathered_bytes(outs[1], t_small, ws)
 
@@ -726,13 +732,13 @@ def test_all_gatherv_routes_pcie_ipc_before_dma_and_respects_dbo(monkeypatch):
     out_dbo = comm.all_gatherv(t_small, dim=0)
     assert len(ipc_calls) == 0
     assert len(dma_calls) == 1
-    comm.pynccl_comm.all_gather.assert_not_called()
+    _as_mock(comm.pynccl_comm).all_gather.assert_not_called()
     _assert_gathered_bytes(out_dbo, t_small, ws)
 
     t_tiny = torch.randint(0, 100, (8, 8), dtype=torch.int32)
     out_tiny = comm.all_gatherv(t_tiny, dim=0)
     assert len(ipc_calls) == 0
-    assert comm.pynccl_comm.all_gather.call_count == 1
+    assert _as_mock(comm.pynccl_comm).all_gather.call_count == 1
     _assert_gathered_bytes(out_tiny, t_tiny, ws)
 
 
@@ -786,16 +792,18 @@ def test_dcp_shares_tp_pcie_dma_ring_only_on_exact_match_and_keeps_ownership(
         monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
         tp_ring.should_use = Mock(return_value=True)  # type: ignore[method-assign]
         tp_ring.supports_sharded = Mock(return_value=False)  # type: ignore[method-assign]
-        dcp.pynccl_comm.all_reduce.return_value = torch.zeros(4, dtype=torch.bfloat16)
+        _as_mock(dcp.pynccl_comm).all_reduce.return_value = torch.zeros(
+            4, dtype=torch.bfloat16
+        )
         dcp.all_reduce(torch.zeros(4, dtype=torch.bfloat16))
         tp_ring.all_reduce.assert_not_called()
 
         # Destroying DCP clears its reference without destroying TP's ring.
         dcp.destroy()
         assert dcp.pcie_dma_ring is None
-        tp_ring.destroy.assert_not_called()
+        _as_mock(tp_ring.destroy).assert_not_called()
         tp.destroy()
-        tp_ring.destroy.assert_called_once()
+        _as_mock(tp_ring.destroy).assert_called_once()
 
 
 @pytest.mark.parametrize(
@@ -1305,7 +1313,9 @@ def test_dcp_all_gather_into_subfloor_routing(
 
     assert len(ipc_calls) == (1 if expected == "ipc" else 0)
     assert len(dma_calls) == (1 if expected == "dma" else 0)
-    assert comm.pynccl_comm.all_gather.call_count == (1 if expected == "nccl" else 0)
+    assert _as_mock(comm.pynccl_comm).all_gather.call_count == (
+        1 if expected == "nccl" else 0
+    )
     _assert_gathered_bytes(out, inp, ws)
 
 
@@ -1353,13 +1363,13 @@ def test_all_gather_dim0_non_contiguous_hits_pcie_ipc_and_dma(
 
     out_ipc = comm.all_gather(non_contig, dim=0)
     assert len(ipc_calls) == 1 and not dma_calls
-    comm.pynccl_comm.all_gather.assert_not_called()
+    _as_mock(comm.pynccl_comm).all_gather.assert_not_called()
     _assert_gathered_bytes(out_ipc, non_contig, ws)
 
     ipc_accepts = False
     out_dma = comm.all_gather(non_contig, dim=0)
     assert len(dma_calls) == 1
-    comm.pynccl_comm.all_gather.assert_not_called()
+    _as_mock(comm.pynccl_comm).all_gather.assert_not_called()
     _assert_gathered_bytes(out_dma, non_contig, ws)
 
 
@@ -1380,8 +1390,8 @@ def test_all_gatherv_dbo_skips_small_packing_even_when_ipc_is_configured(
     ]
     outs = comm.all_gatherv(small, dim=0)
     ipc_ag.should_use.assert_not_called()
-    assert comm.pynccl_comm.group_start.call_count == 1
-    assert comm.pynccl_comm.all_gather.call_count == 2
+    assert _as_mock(comm.pynccl_comm).group_start.call_count == 1
+    assert _as_mock(comm.pynccl_comm).all_gather.call_count == 2
     for out, inp in zip(outs, small):
         _assert_gathered_bytes(out, inp, ws)
 

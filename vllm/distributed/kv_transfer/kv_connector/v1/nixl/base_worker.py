@@ -12,7 +12,7 @@ import threading
 import time
 import uuid
 from collections import defaultdict
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence, Set
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
@@ -268,6 +268,23 @@ class NixlBaseConnectorWorker:
     # pull uses the shared layer pairing without these paths.
     _supports_pp_hma = False
 
+    # State slots of the decoupled SSM pool, and the regions holding only its
+    # state. The defaults describe the coupled layout, where SSM state shares
+    # the KV cache blocks.
+    _decoupled_ssm_num_blocks: int | None = None
+    _decoupled_ssm_only_regions: Set[int] = frozenset()
+
+    @property
+    def _has_decoupled_ssm_pool(self) -> bool:
+        return self._decoupled_ssm_num_blocks is not None
+
+    @property
+    def _ssm_num_blocks(self) -> int:
+        """State slots per SSM region."""
+        if self._decoupled_ssm_num_blocks is None:
+            return self._logical_num_blocks
+        return self._decoupled_ssm_num_blocks
+
     def _compute_desc_ids(
         self,
         block_ids: BlockIds,
@@ -278,7 +295,7 @@ class NixlBaseConnectorWorker:
         region_num_blocks: list[int] | None = None,
         ssm_regions: Sequence[int] | None = None,
         ssm_num_blocks: int | None = None,
-        ssm_only_regions: set[int] | None = None,
+        ssm_only_regions: Set[int] | None = None,
     ) -> np.ndarray:
         """Compute NIXL descriptor IDs for given block IDs.
 
@@ -1260,14 +1277,8 @@ class NixlBaseConnectorWorker:
 
         self._physical_blocks_per_logical_kv_block = 1
         self._sync_block_size_with_kernel()
-        self._has_decoupled_ssm_pool = kv_cache_config.has_decoupled_ssm_pool
-        self._ssm_num_blocks: int = (
-            kv_cache_config.ssm_num_blocks
-            if self._has_decoupled_ssm_pool
-            and kv_cache_config.ssm_num_blocks is not None
-            else self._logical_num_blocks
-        )
-        self._decoupled_ssm_only_regions: set[int] = set()
+        if kv_cache_config.has_decoupled_ssm_pool:
+            self._decoupled_ssm_num_blocks = kv_cache_config.ssm_num_blocks
 
         self._group_spec_types = tuple(
             get_representative_spec_type(g)
@@ -1857,7 +1868,8 @@ class NixlBaseConnectorWorker:
         seen_base_addresses: list[int] = []
         seen_region_keys: list[tuple[int, int]] = []
         self._ssm_region_indices = []
-        self._decoupled_ssm_only_regions = set()
+        ssm_only_regions: set[int] = set()
+        self._decoupled_ssm_only_regions = ssm_only_regions
         region_groups: list[set[int]] = []
         self._ple_block_len = None
         self._splits_padded_kernel_rows = False
@@ -2108,7 +2120,7 @@ class NixlBaseConnectorWorker:
                         self.block_len_per_layer[region_index] = block_len
                         self.block_stride_per_layer[region_index] = block_stride
                         self.region_num_blocks[region_index] = num_blocks
-                        self._decoupled_ssm_only_regions.discard(region_index)
+                        ssm_only_regions.discard(region_index)
                     if self.region_group_ids[region_index] != group_id:
                         self.region_group_ids[region_index] = _SHARED_REGION_GROUP_ID
                     region_groups[region_index].add(group_id)
@@ -2143,7 +2155,7 @@ class NixlBaseConnectorWorker:
                             group.ssm_state_pool
                             and not self._region_is_mla[region_index]
                         ):
-                            self._decoupled_ssm_only_regions.add(region_index)
+                            ssm_only_regions.add(region_index)
 
             # When there's a mismatch between kbs<>bs, we rely on HMA to ensure
             # caches are either [NB, PS] or [NB*r, PS/r] where r is bs/kbs.
@@ -2301,9 +2313,7 @@ class NixlBaseConnectorWorker:
                 for name in names
             },
             packed_member_layouts=self._packed_member_layouts,
-            ssm_num_blocks=(
-                self._ssm_num_blocks if self._has_decoupled_ssm_pool else None
-            ),
+            ssm_num_blocks=self._decoupled_ssm_num_blocks,
         )
         # Wrap metadata in payload with hash for defensive decoding
         assert self.compat_hash is not None

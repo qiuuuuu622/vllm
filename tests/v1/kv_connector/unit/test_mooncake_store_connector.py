@@ -930,7 +930,8 @@ def test_finished_request_drops_in_flight_lookup(lookup_peer, all_groups):
         peer.reply_hit(dead, 32)
         peer.responder = lambda _: hit(16)
         # A later request is answered normally after the stale reply.
-        assert client.lookup("next", 48, []).hit_length == 16
+        result = client.lookup("next", 48, [])
+        assert result is not None and result.hit_length == 16
         assert request.request_id not in client._lookups
         assert client._pending == {}
     finally:

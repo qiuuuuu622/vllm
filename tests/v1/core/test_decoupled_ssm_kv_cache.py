@@ -691,6 +691,7 @@ def test_ssm_state_pool_memory_fraction_sets_the_split(fraction: float):
 
     ssm_bytes = sum(t.size for t in cfg.kv_cache_tensors if t.ssm_state_pool)
     attn_bytes = sum(t.size for t in cfg.kv_cache_tensors if not t.ssm_state_pool)
+    assert cfg.ssm_num_blocks is not None
     ssm_block_bytes = ssm_bytes // cfg.ssm_num_blocks
     assert abs(ssm_bytes - fraction * avail_bytes) < ssm_block_bytes
     assert ssm_bytes + attn_bytes <= avail_bytes
@@ -1032,6 +1033,7 @@ def test_single_token_request_holds_no_scratch_ssm_slots():
     )
     assert mgr.ssm_block_pool is not None
     ssm = mgr.coordinator.single_type_managers[1]
+    assert isinstance(ssm, MambaManager)
 
     decoding = _make_req("decoding", 0, 5 * block_size, block_size)
     single = _make_req(

@@ -69,7 +69,7 @@ def _masked_gated_activation_kernel(
     rows = tl.load(expert_tokens_ptr + expert)
     x_base = x_ptr + expert.to(tl.int64) * stride_xe
     out_base = out_ptr + expert.to(tl.int64) * stride_oe
-    for row in range(first_row, rows, ROW_PROGRAMS):
+    for row in tl.range(first_row, rows, ROW_PROGRAMS):
         gate_ptr = x_base + row.to(tl.int64) * stride_xm + cols
         a = tl.load(gate_ptr, mask=col_mask).to(tl.float32)
         b = tl.load(gate_ptr + N, mask=col_mask).to(tl.float32)
