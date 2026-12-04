@@ -928,10 +928,12 @@ def test_prompt_end_checkpoint_survives_block_aligned_cache_count(prompt_len):
 
 
 def _make_coarse_mamba_manager():
-    """Hits align to the sliding-window block (64), coarser than Mamba (16)."""
+    """Hits align to the sliding-window block (64), coarser than Mamba (16),
+    as the engine resolves without --prefix-match-unit."""
     kv_cache_config = KVCacheConfig(
         num_blocks=32,
         kv_cache_tensors=[],
+        cache_hit_alignment_tokens=64,
         kv_cache_groups=[
             new_kv_cache_group(
                 ["swa"],
