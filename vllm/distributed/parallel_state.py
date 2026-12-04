@@ -25,6 +25,7 @@ If you only need to use the distributed environment without model/pipeline
 
 import contextlib
 import gc
+import os
 import pickle
 import weakref
 from collections import deque, namedtuple
@@ -2098,6 +2099,15 @@ def init_distributed_environment(
                 "Fallback Gloo backend is not available."
             )
             backend = "gloo"
+        effective_world_size = (
+            int(os.environ.get("WORLD_SIZE", "1")) if world_size == -1 else world_size
+        )
+        if backend == "nccl" and effective_world_size > 1:
+            from vllm.distributed.device_communicators.pynccl import (
+                maybe_disable_nccl_graph_register_for_expandable_segments,
+            )
+
+            maybe_disable_nccl_graph_register_for_expandable_segments()
         store = world_pg_store
         if store is None and distributed_init_method.startswith("file://"):
             store = torch.distributed.FileStore(

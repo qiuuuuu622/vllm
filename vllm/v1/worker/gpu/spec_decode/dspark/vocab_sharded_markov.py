@@ -210,7 +210,8 @@ class VocabShardedMarkovWorkspace:
             return False
         info = spec.vocab_shard_info
         assert info is not None
-        model, n_spec = spec.model, spec.num_speculative_steps
+        model = spec.model
+        n_spec = getattr(spec, "num_draft_steps", spec.num_speculative_steps)
         num_sample = num_reqs * n_spec
         sample_hidden = head_hidden[spec.sample_indices[:num_sample]]
         base_logits = spec.compute_draft_logits_local(sample_hidden, 0)
@@ -370,7 +371,9 @@ class VocabShardedMarkovWorkspace:
             )
 
         if step_embeds is not None:
-            spec.draft_token_confidence_probs[:num_reqs] = spec._confidence(
-                sample_hidden, step_embeds, spec.draft_tokens[:num_reqs].shape
+            spec.draft_token_confidence_probs[:num_reqs, :n_spec] = spec._confidence(
+                sample_hidden,
+                step_embeds,
+                spec.draft_tokens[:num_reqs, :n_spec].shape,
             )
         return True
