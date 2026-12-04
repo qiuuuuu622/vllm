@@ -318,6 +318,7 @@ if TYPE_CHECKING:
     VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT: int = 480
     VLLM_MOONCAKE_CONNECTOR_TIMEOUT: float = 30.0
     VLLM_ENABLE_CUDAGRAPH_GC: bool = False
+    VLLM_CUDAGRAPH_WARMUP_ALL: bool = False
     VLLM_LOOPBACK_IP: str = ""
     VLLM_ALLOW_CHUNKED_LOCAL_ATTN_WITH_HYBRID_KV_CACHE: bool = True
     VLLM_ENABLE_RESPONSES_API_STORE: bool = False
@@ -2248,6 +2249,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ENABLE_CUDAGRAPH_GC": lambda: bool(
         int(os.getenv("VLLM_ENABLE_CUDAGRAPH_GC", "0"))
     ),
+    # Force an eager warmup pass before every FULL CUDA graph capture instead
+    # of deduplicating equivalent warmup regimes. Useful for debugging.
+    "VLLM_CUDAGRAPH_WARMUP_ALL": lambda: bool(
+        int(os.getenv("VLLM_CUDAGRAPH_WARMUP_ALL", "0"))
+    ),
     # Used to force set up loopback IP
     "VLLM_LOOPBACK_IP": lambda: os.getenv("VLLM_LOOPBACK_IP", ""),
     # Used to set the process name prefix for vLLM processes.
@@ -2938,6 +2944,8 @@ def compile_factors() -> dict[str, object]:
         "VLLM_RUST_FRONTEND_PATH",
         "FORCE_COLOR",
         "VLLM_REQUEST_BODY_LOG_LEVEL",
+        # Debugging flag for CUDA graph capture warmup; keeps compile caches shared.
+        "VLLM_CUDAGRAPH_WARMUP_ALL",
         # Where Engram host tables live; the GPU views and graphs are the same.
         "VLLM_ROCM_ENGRAM_HIP_VMM",
     }
