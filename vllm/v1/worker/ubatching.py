@@ -10,13 +10,14 @@ from vllm import forward_context
 from vllm.forward_context import ForwardContext
 from vllm.utils.torch_utils import current_stream
 
-_HAS_GPU_RUNTIME = torch.version.cuda is not None or torch.version.hip is not None
 _TORCH_IS_CAPTURING = torch.cuda.is_current_stream_capturing
 
 
 def _is_current_stream_capturing() -> bool:
     fn = torch.cuda.is_current_stream_capturing
-    if _HAS_GPU_RUNTIME or fn is not _TORCH_IS_CAPTURING:
+    # Capture needs an initialized device; probing without one raises on hosts
+    # without a driver.
+    if torch.cuda.is_initialized() or fn is not _TORCH_IS_CAPTURING:
         return bool(fn())
     return False
 
