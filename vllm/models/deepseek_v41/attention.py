@@ -109,7 +109,12 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
     get_kv_quant_mode,
 )
-from vllm.v1.worker.ubatching import dbo_token_rows
+from vllm.v1.worker.ubatching import (
+    dbo_handoff_slot,
+    dbo_in_handoff_slot,
+    dbo_should_serialize_comm,
+    dbo_token_rows,
+)
 
 logger = init_logger(__name__)
 
@@ -1065,8 +1070,63 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         aux_stream = (
             aux_streams[0] if aux_streams is not None and not self.use_pcp else None
         )
+        # On shared-bus interconnects (e.g. PCIe) under DBO, CP gathers
+        # serialize onto the shared comm stream. Project wq_b (and finish the
+        # compressor's local state write) on the compute stream first, then hand
+        # off the KV/latent gather inside one `dbo_handoff_slot` so it overlaps
+        # peer compute instead of stalling behind peer collectives.
+        handoff_cp_gather = (
+            self.use_pcp and dbo_should_serialize_comm() and not dbo_in_handoff_slot()
+        )
 
-        if self.use_pcp and compressor is not None and isinstance(attn_metadata, dict):
+        if handoff_cp_gather:
+            q = self._wq_b_proj(qr, qr_scale)
+            if compressor is not None and isinstance(attn_metadata, dict):
+                latent = compressor(kv_score, positions)
+            window_kv = None
+            cache_kv = None
+            export_rows = self._token_parallel_export_rows(attn_metadata)
+            with dbo_handoff_slot():
+                if isinstance(attn_metadata, dict):
+                    cp_group = self.cp_group
+                    assert cp_group is not None
+                    if latent is not None:
+                        kv_to_gather = (
+                            kv.index_select(0, export_rows)
+                            if export_rows is not None
+                            else kv
+                        )
+                        gathered_kv, cache_latent = all_gather_coalesced_rows(
+                            cp_group, (kv_to_gather, latent)
+                        )
+                        if export_rows is not None:
+                            window_kv = gathered_kv
+                        else:
+                            cache_kv = gathered_kv
+                    elif export_rows is not None:
+                        window_kv = self._gather_window_rows(kv, export_rows)
+                    else:
+                        cache_kv = cp_group.all_gather(kv.contiguous(), dim=0)
+            q = q.view(-1, self.n_local_heads, self.head_dim)
+            q = self._fused_qnorm_rope_kv_insert(
+                q,
+                kv,
+                positions,
+                attn_metadata,
+                window_kv=window_kv,
+                cache_kv=cache_kv,
+            )
+            if cache_latent is not None:
+                assert isinstance(attn_metadata, dict)
+                swa_metadata = cast(
+                    "DeepseekSparseSWAMetadata",
+                    attn_metadata[self.swa_cache_layer.prefix],
+                )
+                assert swa_metadata.cache_positions is not None
+                cache_positions = swa_metadata.cache_positions
+        elif (
+            self.use_pcp and compressor is not None and isinstance(attn_metadata, dict)
+        ):
             # Run the compressor first so this layer's KV rows and latent pack
             # into a single contiguous all-gather overlapped with wq_b.
             latent = compressor(kv_score, positions)

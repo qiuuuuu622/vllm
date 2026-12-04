@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Microbatching (DBO) helpers for the V2 GPU model runner."""
 
+import contextlib
 import functools
 import math
 import threading
@@ -12,9 +13,12 @@ from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import numpy as np
 import torch
+import torch.distributed as dist
 
 from vllm.config import CUDAGraphMode, VllmConfig, get_layers_from_vllm_config
-from vllm.distributed import get_dcp_group, get_tp_group
+from vllm.distributed import get_dcp_group, get_tp_group, parallel_state
+from vllm.distributed.device_communicators.nvlink_fabric import has_cross_node_nvlink
+from vllm.distributed.parallel_state import in_the_same_node_as
 from vllm.forward_context import (
     DPMetadata,
     ForwardContext,
@@ -562,6 +566,37 @@ def merge_ubatch_outputs(outputs: list[Any]) -> Any:
     return torch.cat(outputs, dim=0)
 
 
+def _should_serialize_dbo_comm(tp_group: Any, device: torch.device) -> bool:
+    """Whether DBO collectives must serialize onto the shared comm stream.
+
+    On shared-bus interconnects (e.g. PCIe without NVLink), concurrent
+    collectives from peer microbatches contend for the same bus and copy
+    engines. Fully-connected NVLink/XGMI domains keep independent streams."""
+    world_size = getattr(tp_group, "world_size", 1)
+    if world_size <= 1:
+        return False
+    tp_comm = getattr(tp_group, "device_communicator", None)
+    pcie = getattr(tp_comm, "pcie", None)
+    if pcie is not None and getattr(pcie, "enabled", False):
+        return True
+    cpu_group = getattr(tp_group, "cpu_group", None)
+    if not (current_platform.is_cuda() and device.type == "cuda" and cpu_group):
+        return False
+    with contextlib.suppress(Exception):
+        if all(in_the_same_node_as(cpu_group, source_rank=0)):
+            dev_idx = (
+                device.index
+                if device.index is not None
+                else torch.accelerator.current_device_index()
+            )
+            phys = current_platform.visible_device_id_to_physical_device_id(dev_idx)
+            ids: list[int] = [0] * world_size
+            dist.all_gather_object(ids, phys, group=cpu_group)
+            return not current_platform.is_fully_connected(ids)
+        return not has_cross_node_nvlink(cpu_group)
+    return False
+
+
 class UBatchRunner:
     """Runs the model on two or more microbatches that overlap each other.
 
@@ -614,20 +649,32 @@ class UBatchRunner:
         self.capture_stream = torch.cuda.Stream(device=device)
         # The microbatch threads plus the thread that starts them.
         self.ready_barrier = threading.Barrier(self.num_ubatches + 1)
+        self.serialize_dbo_comm = False
         if self.parallel_config.dbo_schedule == "all-reduce-overlap":
-            # The TP and DCP collectives run on the comm stream. Collective:
-            # every rank binds in the same order.
-            pynccl_comm = getattr(
-                get_tp_group().device_communicator, "pynccl_comm", None
-            )
-            if pynccl_comm is not None:
-                pynccl_comm.bind_stream(self.comm_stream)
+            tp_group = get_tp_group()
+            self.serialize_dbo_comm = _should_serialize_dbo_comm(tp_group, self.device)
+            # The TP and DCP collectives run on the comm stream; on shared-bus
+            # topologies (e.g. PCIe), TP-scoped auxiliary groups (token-parallel
+            # `_TPC`, `_ETP`) serialize onto it too. Collective: every rank
+            # binds in the same order.
+            groups_to_bind = [tp_group]
             if self.dcp_size > 1:
-                dcp_pynccl = getattr(
-                    get_dcp_group().device_communicator, "pynccl_comm", None
+                groups_to_bind.append(get_dcp_group())
+            if self.serialize_dbo_comm:
+                tp_ranks = list(tp_group.ranks)
+                for extra_group in (parallel_state._TPC, parallel_state._ETP):
+                    if extra_group is not None and list(extra_group.ranks) == tp_ranks:
+                        groups_to_bind.append(extra_group)
+                logger.info_once(
+                    "DBO shared-bus topology detected: serializing all "
+                    "collectives onto the shared DBO comm stream."
                 )
-                if dcp_pynccl is not None and dcp_pynccl is not pynccl_comm:
-                    dcp_pynccl.bind_stream(self.comm_stream)
+            bound_comms: set[int] = set()
+            for group in groups_to_bind:
+                pynccl_comm = getattr(group.device_communicator, "pynccl_comm", None)
+                if pynccl_comm is not None and id(pynccl_comm) not in bound_comms:
+                    pynccl_comm.bind_stream(self.comm_stream)
+                    bound_comms.add(id(pynccl_comm))
         self._pending_finish: Callable[[], Any] | None = None
         self.sm_control = create_sm_control_context(self.parallel_config)
         current_platform.prepare_ubatch_streams(
@@ -801,6 +848,7 @@ class UBatchRunner:
             ready_barrier=self.ready_barrier,
             schedule=self.parallel_config.dbo_schedule,
             token_offsets=[s.token_slice.start for s in ubatch_slices],
+            serialize_comm=self.serialize_dbo_comm,
         )
 
         outputs: dict[int, Any] = {}
