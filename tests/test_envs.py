@@ -64,6 +64,31 @@ def test_kv_transfer_runtime_env_is_not_compile_factor(
     assert after == before
 
 
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("VLLM_CONFIDENTIAL_COMPUTE", "0"),
+        ("VLLM_WSL2_ENABLE_PIN_MEMORY", "1"),
+        ("VLLM_LOOPBACK_IP", "127.0.0.1"),
+        ("VLLM_NCCL_SO_PATH", "/usr/lib/libnccl.so.2"),
+        ("VLLM_NCCL_INCLUDE_PATH", "/usr/include"),
+        ("VLLM_PROCESS_NAME_PREFIX", "vllm-decode"),
+        ("VLLM_LOG_MODEL_INSPECTION", "1"),
+        ("VLLM_FASTSAFETENSORS_QUEUE_SIZE", "4"),
+    ],
+)
+def test_runtime_probe_and_host_env_is_not_compile_factor(
+    monkeypatch: pytest.MonkeyPatch, name: str, value: str
+):
+    monkeypatch.delenv(name, raising=False)
+    before = envs.compile_factors()
+    monkeypatch.setenv(name, value)
+
+    after = envs.compile_factors()
+    assert name not in after
+    assert after == before
+
+
 def test_api_key_is_not_compile_factor(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("VLLM_API_KEY", "sk-super-secret")
 

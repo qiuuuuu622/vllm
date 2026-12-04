@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import logging
 import os
+import sys
 import traceback
 from itertools import chain
 from typing import TYPE_CHECKING
@@ -54,9 +55,41 @@ def tpu_platform_plugin() -> str | None:
         return None
 
 
+def _cuda_is_jetson() -> bool:
+    return os.path.isfile("/etc/nv_tegra_release") or os.path.exists(
+        "/sys/class/tegra-firmware"
+    )
+
+
 def cuda_platform_plugin() -> str | None:
     is_cuda = False
     logger.debug("Checking if CUDA platform is available.")
+    wp_preload = sys.modules.get("vllm.entrypoints.warm_pool_preload")
+    prefork_nvml = (
+        wp_preload.get_prefork_nvml_probe() if wp_preload is not None else None
+    )
+    if prefork_nvml is not None:
+        nvml_available, device_count = prefork_nvml
+        if nvml_available:
+            is_cuda = device_count > 0 and not vllm_version_matches_substr("cpu")
+            if device_count <= 0:
+                logger.debug("CUDA platform is not available because no GPU is found.")
+            if vllm_version_matches_substr("cpu"):
+                logger.debug(
+                    "CUDA platform is not available because vLLM is built with CPU."
+                )
+            if is_cuda:
+                logger.debug("Confirmed CUDA platform is available.")
+        elif _cuda_is_jetson():
+            logger.debug("Confirmed CUDA platform is available on Jetson.")
+            is_cuda = True
+        else:
+            logger.debug(
+                "CUDA platform is not available because NVML is unavailable "
+                "in pre-fork probe."
+            )
+        return "vllm.platforms.cuda.CudaPlatform" if is_cuda else None
+
     try:
         from vllm.utils.import_utils import import_pynvml
 
@@ -89,14 +122,7 @@ def cuda_platform_plugin() -> str | None:
             raise e
 
         # CUDA is supported on Jetson, but NVML may not be.
-        import os
-
-        def cuda_is_jetson() -> bool:
-            return os.path.isfile("/etc/nv_tegra_release") or os.path.exists(
-                "/sys/class/tegra-firmware"
-            )
-
-        if cuda_is_jetson():
+        if _cuda_is_jetson():
             logger.debug("Confirmed CUDA platform is available on Jetson.")
             is_cuda = True
         else:

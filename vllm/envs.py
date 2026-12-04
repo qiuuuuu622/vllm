@@ -2948,6 +2948,19 @@ def compile_factors() -> dict[str, object]:
         "VLLM_CUDAGRAPH_WARMUP_ALL",
         # Where Engram host tables live; the GPU views and graphs are the same.
         "VLLM_ROCM_ENGRAM_HIP_VMM",
+        # Runtime-only host/platform probes, library locations, diagnostics, and
+        # loader I/O knobs: change neither compiled graphs nor processed weights.
+        "VLLM_CONFIDENTIAL_COMPUTE",
+        "VLLM_WSL2_ENABLE_PIN_MEMORY",
+        "VLLM_LOOPBACK_IP",
+        "VLLM_NCCL_SO_PATH",
+        "VLLM_NCCL_INCLUDE_PATH",
+        "VLLM_PROCESS_NAME_PREFIX",
+        "VLLM_LOG_MODEL_INSPECTION",
+        "VLLM_GC_DEBUG",
+        "VLLM_ENABLE_CUDAGRAPH_GC",
+        "VLLM_GPU_SYNC_CHECK",
+        "VLLM_FASTSAFETENSORS_QUEUE_SIZE",
     }
 
     from vllm.config.utils import normalize_value

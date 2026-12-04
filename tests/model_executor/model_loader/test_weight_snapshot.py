@@ -21,6 +21,7 @@ from vllm.model_executor.model_loader.weight_snapshot_key import (
     code_identity,
     config_identity,
     env_identity,
+    identity_key,
 )
 from vllm.model_executor.model_loader.weight_snapshot_save import save_snapshot
 from vllm.model_executor.model_loader.weight_snapshot_state import (
@@ -190,6 +191,57 @@ def test_env_identity_keeps_weight_switches(monkeypatch):
         "VLLM_TEST_RAW_SWITCH": "1",
         "FOO_FLAG": "x",
     }
+
+
+def test_env_identity_excludes_orthogonal_transport_and_probe_envs(monkeypatch):
+    """Toggling orthogonal runtime transport/NIC/platform-probe env vars
+    (e.g. UCX_NET_DEVICES, VLLM_CONFIDENTIAL_COMPUTE) must preserve the exact
+    weight snapshot key, while weight-shaping switches still invalidate it."""
+    orthogonal = {
+        "UCX_NET_DEVICES": ("mlx5_0:1", "all"),
+        "UCX_MEMTYPE_CACHE": ("n", "y"),
+        "NCCL_IB_HCA": ("mlx5_0", "mlx5_0,mlx5_1"),
+        "NCCL_NO_CACHE": ("1", "0"),
+        "VLLM_CONFIDENTIAL_COMPUTE": ("0", "1"),
+        "VLLM_NIXL_SIDE_CHANNEL_HOST": ("10.0.0.1", "10.0.0.2"),
+        "GLOO_SOCKET_IFNAME": ("eth0", "ib0"),
+        "VLLM_LOOPBACK_IP": ("127.0.0.1", "127.0.0.2"),
+        "VLLM_NCCL_SO_PATH": ("/lib/a.so", "/lib/b.so"),
+        "CUDA_HOME": ("/usr/local/cuda-12", "/usr/local/cuda-13"),
+        "RUNAI_STREAMER_S3_ENDPOINT": ("http://s3-a", "http://s3-b"),
+        "VLLM_LOG_MODEL_INSPECTION": ("0", "1"),
+    }
+    weight_switches = (
+        "VLLM_DSV41_MXFP8_KV",
+        "VLLM_HUMMING_MOE_PAD_N",
+        "VLLM_USE_NCCL_SYMM_MEM",
+        "VLLM_BATCH_INVARIANT",
+    )
+    names = frozenset({*orthogonal, *weight_switches})
+
+    for var in orthogonal:
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("VLLM_DSV41_MXFP8_KV", "1")
+    monkeypatch.setenv("VLLM_HUMMING_MOE_PAD_N", "64")
+    monkeypatch.setenv("VLLM_USE_NCCL_SYMM_MEM", "0")
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
+
+    baseline_env = env_identity(names)
+    baseline_key = identity_key({"env": baseline_env})
+    assert orthogonal.keys().isdisjoint(baseline_env)
+    for var in weight_switches:
+        assert var in baseline_env
+
+    for idx in (0, 1):
+        for var, pair in orthogonal.items():
+            monkeypatch.setenv(var, pair[idx])
+        toggled_env = env_identity(names)
+        assert toggled_env == baseline_env
+        assert identity_key({"env": toggled_env}) == baseline_key
+
+    # Weight-shaping switches still change the snapshot key.
+    monkeypatch.setenv("VLLM_HUMMING_MOE_PAD_N", "128")
+    assert identity_key({"env": env_identity(names)}) != baseline_key
 
 
 def test_snapshot_roundtrip_writes_each_tensor_content_once(tmp_path):
