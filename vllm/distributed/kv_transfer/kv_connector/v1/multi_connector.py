@@ -180,6 +180,12 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     - Save to all connectors.
     """
 
+    # Mooncake-to-Decode direct block bypass, off unless both sub-connectors
+    # are configured.
+    _nixl_connector_idx: int | None = None
+    _mooncake_connector_idx: int | None = None
+    _mooncake_direct_decode_load: bool = False
+
     @classmethod
     def requires_piecewise_for_cudagraph(cls, extra_config: dict[str, Any]) -> bool:
         """MultiConnector requires PIECEWISE CUDA graph mode if any of its
@@ -263,9 +269,6 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         want_direct_decode = bool(
             extra_cfg.get(MOONCAKE_DIRECT_DECODE_CONFIG_KEY, False)
         )
-        self._nixl_connector_idx: int | None = None
-        self._mooncake_connector_idx: int | None = None
-        self._mooncake_direct_decode_load = False
         self._dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
         if want_direct_decode:
             if vllm_config.parallel_config.prefill_context_parallel_size > 1:
@@ -1173,15 +1176,12 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         return MultiKVConnectorEarlyLoadMetadata(index, early)
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
-        if connector_output.failed_recving:
-            nixl_set_bypass = (
-                getattr(
-                    self._connectors[self._nixl_connector_idx],
-                    "set_direct_bypass_prefix_tokens",
-                    None,
-                )
-                if self._nixl_connector_idx is not None
-                else None
+        if connector_output.failed_recving and self._mooncake_direct_decode_load:
+            assert self._nixl_connector_idx is not None
+            nixl_set_bypass = getattr(
+                self._connectors[self._nixl_connector_idx],
+                "set_direct_bypass_prefix_tokens",
+                None,
             )
             for req_id in connector_output.failed_recving:
                 self._prefill_mooncake_hit_tokens.pop(req_id, None)

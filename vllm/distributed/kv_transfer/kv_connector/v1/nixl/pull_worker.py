@@ -818,9 +818,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             physical_blocks_per_logical=self._physical_blocks_per_logical_kv_block,
             region_num_blocks=self.region_num_blocks or None,
             pairs=(pairs.local, pairs.local if by_region else pairs.group),
-            ssm_num_blocks=(
-                self._ssm_num_blocks if self._has_decoupled_ssm_pool else None
-            ),
+            ssm_num_blocks=self._decoupled_ssm_num_blocks,
             ssm_only_regions=self._decoupled_ssm_only_regions or None,
         )
 

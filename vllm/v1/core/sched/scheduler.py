@@ -120,6 +120,7 @@ class _PoolBlocks(NamedTuple):
 class Scheduler(SchedulerInterface):
     _encoder_cache_epoch: int = 0
     _pending_prefill_steps: deque[tuple[float, int]] | None = None
+    dynamic_spec_controller: DynamicSpeculationController | None = None
 
     def __init__(
         self,
@@ -397,7 +398,6 @@ class Scheduler(SchedulerInterface):
         # lookahead slots.
         self.can_skip_drafts = self.num_lookahead_tokens > 0
         self.dynamic_sd_lookup: list[int] | None = None
-        self.dynamic_spec_controller: DynamicSpeculationController | None = None
         if speculative_config is not None and self.num_spec_tokens > 0:
             if getattr(speculative_config, "dynamic_speculative_tokens", False) is True:
                 self.dynamic_spec_controller = (
