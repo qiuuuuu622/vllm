@@ -908,3 +908,108 @@ def test_profile_run_skips_mm_profiling_when_kv_memory_pinned(
     # before CUDA graph capture locks workspace addresses.
     assert dummy_tokens == [16384]
     assert bool(mm_profiled) is expect_mm_profile
+
+
+@pytest.mark.parametrize(
+    (
+        "aux_enabled",
+        "compile_mm_encoder",
+        "skip_mm_profiling",
+        "is_first_pp_rank",
+        "expect_mm_profile",
+    ),
+    [
+        (False, False, False, True, False),
+        (True, False, False, True, False),
+        (False, True, False, True, True),
+        (True, True, False, True, True),
+        (False, True, True, True, False),
+        (False, True, False, False, False),
+    ],
+)
+def test_prepare_for_pinned_kv_cache_skips_dummy_runs(
+    monkeypatch,
+    aux_enabled,
+    compile_mm_encoder,
+    skip_mm_profiling,
+    is_first_pp_rank,
+    expect_mm_profile,
+):
+    """Pinned KV cache setup initializes aux output and optionally compiles
+    the MM encoder without invoking `_dummy_run` or `_dummy_sampler_run`."""
+    events: list[str] = []
+    capturer = object()
+    model = torch.nn.Module()
+    vllm_config = SimpleNamespace(
+        aux_output_config=SimpleNamespace(enabled=aux_enabled),
+        max_concurrent_batches=1,
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=16384),
+        cache_config=SimpleNamespace(kv_cache_memory_bytes=1024),
+        compilation_config=SimpleNamespace(
+            mode=CompilationMode.NONE, compile_mm_encoder=compile_mm_encoder
+        ),
+    )
+
+    def allocate(**kwargs):
+        events.append("aux_allocate")
+        return capturer
+
+    def bind(bind_model, bind_capturer):
+        assert bind_model is model and bind_capturer is capturer
+        events.append("aux_bind")
+
+    monkeypatch.setattr(aux_output_worker, "RoutedExpertsCapturer", allocate)
+    monkeypatch.setattr(aux_output_worker, "bind_routed_experts_capturer", bind)
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: events.append("sync"))
+    monkeypatch.setattr(
+        "vllm.v1.worker.gpu.model_runner.MultiModalBudget",
+        lambda *a, **kw: SimpleNamespace(
+            get_dummy_encoder_profile_inputs=lambda: ["img"]
+        ),
+    )
+
+    runner = GPUModelRunner.__new__(GPUModelRunner)
+    runner.vllm_config = vllm_config
+    runner.model = model
+    runner.aux_output_connector = None
+    runner.model_config = SimpleNamespace(
+        multimodal_config=SimpleNamespace(skip_mm_profiling=skip_mm_profiling)
+    )
+    runner.supports_mm_inputs = True
+    runner.is_first_pp_rank = is_first_pp_rank
+    runner.is_last_pp_rank = True
+    runner.max_num_tokens = 16384
+    runner.mm_registry = None
+    runner.encoder_cache = SimpleNamespace(
+        reset_encoder_cache=lambda: events.append("reset_encoder_cache")
+    )
+    runner.pooling_runner = None
+    runner.ec_connector = NO_OP_EC_CONNECTOR
+    runner.model_state = SimpleNamespace(
+        encoder_runner=SimpleNamespace(
+            profile_encoder_cache=lambda inputs, budget: events.append("mm_profile")
+        )
+    )
+
+    def _fail(*args, **kwargs):
+        raise AssertionError("dummy forward/sampler/pooler must not run")
+
+    monkeypatch.setattr(runner, "_dummy_run", _fail)
+    monkeypatch.setattr(runner, "_dummy_sampler_run", _fail)
+    monkeypatch.setattr(runner, "_dummy_pooler_run", _fail)
+
+    runner.prepare_for_pinned_kv_cache()
+
+    expected_events: list[str] = []
+    if aux_enabled:
+        expected_events.extend(["aux_allocate", "aux_bind"])
+    if expect_mm_profile:
+        expected_events.extend(["mm_profile", "sync", "reset_encoder_cache"])
+    assert events == expected_events
+    if aux_enabled:
+        assert (
+            runner.aux_output_connector is not None
+            and runner.aux_output_connector._capturer is capturer
+        )
+    else:
+        assert runner.aux_output_connector is None

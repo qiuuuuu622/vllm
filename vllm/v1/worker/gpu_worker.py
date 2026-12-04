@@ -784,12 +784,12 @@ class Worker(WorkerBase):
         maybe_apply_startup_plan(self)
 
         if kv_cache_memory_bytes := self.cache_config.kv_cache_memory_bytes:
-            # still need a profile run which compiles the model for
-            # max_num_batched_tokens
+            # KV cache memory is pinned (explicitly or via startup_plan): run
+            # only lightweight pre-KV setup here and defer compilation and
+            # workspace sizing to compile_or_warm_up_model() so unprepared
+            # kernels do not compile in lockstep before kernel_warmup().
             with set_current_vllm_config(self.vllm_config):
-                self.model_runner.profile_run(
-                    randomize_inputs=self.randomize_dummy_inputs
-                )
+                self.model_runner.prepare_for_pinned_kv_cache()
 
             msg = (
                 f"Initial free memory {format_gib(self.init_snapshot.free_memory)} "
@@ -1145,25 +1145,27 @@ class Worker(WorkerBase):
             # does not, and `measure_kv_cache_blocks` keeps that peak free.
             # One-off autotuning is excluded by kernel_warmup.
             torch.accelerator.reset_peak_memory_stats(self.device)
+        compilation_config = self.vllm_config.compilation_config
+        kv_memory_pinned = bool(self.cache_config.kv_cache_memory_bytes)
         warmup_sizes: list[int] = []
 
         if (
-            self.vllm_config.compilation_config.mode == CompilationMode.VLLM_COMPILE
+            compilation_config.mode == CompilationMode.VLLM_COMPILE
             and has_compiled_submodule(self.model_runner.get_model())
         ):
             # warm up sizes that are not in cudagraph capture sizes,
             # but users still want to compile for better performance,
             # e.g. for the max-num-batched token size in chunked prefill.
-            compile_sizes = self.vllm_config.compilation_config.compile_sizes
+            compile_sizes = compilation_config.compile_sizes
             warmup_sizes = compile_sizes.copy() if compile_sizes is not None else []  # type: ignore[assignment]
             cg_capture_sizes: list[int] = []
 
-            if self.vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
-                cg_sizes = self.vllm_config.compilation_config.cudagraph_capture_sizes
+            if compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
+                cg_sizes = compilation_config.cudagraph_capture_sizes
                 cg_capture_sizes = [] if cg_sizes is None else cg_sizes
                 warmup_sizes = [x for x in warmup_sizes if x not in cg_capture_sizes]
 
-            compile_ranges = self.vllm_config.compilation_config.get_compile_ranges()
+            compile_ranges = compilation_config.get_compile_ranges()
             # For each compile_range, if none of the batch sizes
             # in warmup_sizes or cudagraph_capture_sizes are in the range,
             # add the end of the range to ensure compilation/warmup.
@@ -1173,20 +1175,55 @@ class Worker(WorkerBase):
                 if not any(x in compile_range for x in all_sizes):
                     warmup_sizes.append(compile_range.end)
 
-        # We skip EPLB here since we don't want to record dummy metrics
-        for size in sorted(warmup_sizes, reverse=True):
-            logger.info("Compile and warming up model for size %d", size)
-            self.model_runner._dummy_run(
-                size,
-                skip_eplb=True,
-                remove_lora=False,
-                randomize_inputs=self.randomize_dummy_inputs,
+            # When kv_cache_memory_bytes is pinned, determine_available_memory()
+            # skips profile_run(). Guarantee at least one forward runs before
+            # kernel_warmup() so torch.compile traces outside
+            # flashinfer_autotune() and never defers to the first live request.
+            if kv_memory_pinned and not warmup_sizes:
+                warmup_sizes.append(self.scheduler_config.max_num_batched_tokens)
+        elif kv_memory_pinned and (
+            compilation_config.mode == CompilationMode.STOCK_TORCH_COMPILE
+            or (
+                compilation_config.mode == CompilationMode.DYNAMO_TRACE_ONCE
+                and has_compiled_submodule(self.model_runner.get_model())
             )
+        ):
+            warmup_sizes.append(self.scheduler_config.max_num_batched_tokens)
+
+        # We skip EPLB here since we don't want to record dummy metrics
+        if warmup_sizes:
+            with set_current_vllm_config(self.vllm_config):
+                for size in sorted(warmup_sizes, reverse=True):
+                    logger.info("Compile and warming up model for size %d", size)
+                    self.model_runner._dummy_run(
+                        size,
+                        skip_eplb=True,
+                        remove_lora=False,
+                        randomize_inputs=self.randomize_dummy_inputs,
+                    )
         self.model_runner.maybe_remove_all_loras(self.model_runner.lora_config)
 
         # Warmup and tune the kernels used during model execution before
         # cuda graph capture.
         kernel_warmup(self)
+
+        # When memory profiling was skipped (kv_cache_memory_bytes pinned) and
+        # CUDA graph capture will lock WorkspaceManager, run one attention-free
+        # max-token pass on already-warm kernels so WorkspaceManager reaches its
+        # high-water mark before capture_model() locks workspace addresses.
+        if (
+            kv_memory_pinned
+            and not self.model_config.enforce_eager
+            and self.model_runner.needs_cudagraph_capture()
+        ):
+            with set_current_vllm_config(self.vllm_config):
+                self.model_runner._dummy_run(
+                    self.scheduler_config.max_num_batched_tokens,
+                    skip_attn=True,
+                    skip_eplb=True,
+                    is_profile=True,
+                    randomize_inputs=self.randomize_dummy_inputs,
+                )
 
         # An extensible KV cache is sized from the peak of these full-batch
         # steps, so they also run when JIT warmup is off (enforce_eager).

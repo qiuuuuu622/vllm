@@ -1202,34 +1202,56 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         assert self.pooling_runner is not None
         self.pooling_runner.dummy_pooler_run(hidden_states)
 
-    @torch.inference_mode()
-    def profile_run(self, randomize_inputs: bool = False) -> None:
+    def _maybe_init_aux_output_connector(self) -> None:
         if self.vllm_config.aux_output_config.enabled:
             self.aux_output_connector = get_aux_output_connector(
                 self.model, self.vllm_config
             )
-        cache_config = getattr(self.vllm_config, "cache_config", None)
+
+    def _maybe_profile_mm_encoder(self, *, kv_memory_pinned: bool) -> bool:
+        if not (self.supports_mm_inputs and self.is_first_pp_rank):
+            return False
+        mm_config = self.model_config.multimodal_config
         compilation_config = getattr(self.vllm_config, "compilation_config", None)
+        compile_mm_encoder = bool(
+            compilation_config is not None and compilation_config.compile_mm_encoder
+        )
+        if (
+            mm_config is not None
+            and not mm_config.skip_mm_profiling
+            and (not kv_memory_pinned or compile_mm_encoder)
+        ):
+            mm_budget = MultiModalBudget(
+                self.vllm_config, self.mm_registry, enable_cache=False
+            )
+            dummy_mm_inputs = mm_budget.get_dummy_encoder_profile_inputs()
+            self.model_state.encoder_runner.profile_encoder_cache(
+                dummy_mm_inputs, mm_budget
+            )
+            return True
+        return False
+
+    @torch.inference_mode()
+    def prepare_for_pinned_kv_cache(self) -> None:
+        """Prepare runner state before KV cache init when KV memory is pinned.
+
+        Skips memory-profiling dummy forwards and sampler passes before
+        `kernel_warmup()`, while preserving aux-output connector setup and
+        optional multimodal encoder compilation.
+        """
+        self._maybe_init_aux_output_connector()
+        if self._maybe_profile_mm_encoder(kv_memory_pinned=True):
+            torch.accelerator.synchronize()
+            self.reset_encoder_cache()
+
+    @torch.inference_mode()
+    def profile_run(self, randomize_inputs: bool = False) -> None:
+        self._maybe_init_aux_output_connector()
+        cache_config = getattr(self.vllm_config, "cache_config", None)
         kv_memory_pinned = bool(
             cache_config is not None and cache_config.kv_cache_memory_bytes
         )
-        if self.supports_mm_inputs and self.is_first_pp_rank:
-            mm_config = self.model_config.multimodal_config
-            compile_mm_encoder = bool(
-                compilation_config is not None and compilation_config.compile_mm_encoder
-            )
-            if (
-                mm_config is not None
-                and not mm_config.skip_mm_profiling
-                and (not kv_memory_pinned or compile_mm_encoder)
-            ):
-                mm_budget = MultiModalBudget(
-                    self.vllm_config, self.mm_registry, enable_cache=False
-                )
-                dummy_mm_inputs = mm_budget.get_dummy_encoder_profile_inputs()
-                self.model_state.encoder_runner.profile_encoder_cache(
-                    dummy_mm_inputs, mm_budget
-                )
+        self._maybe_profile_mm_encoder(kv_memory_pinned=kv_memory_pinned)
 
         hidden_states, sample_hidden_states = self._dummy_run(
             self.max_num_tokens,
