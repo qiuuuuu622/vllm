@@ -56,7 +56,6 @@ from vllm.distributed.device_communicators.shm_broadcast import (
     check_shm_free_space,
 )
 from vllm.distributed.parallel_state import GroupCoordinator, in_the_same_node_as
-from vllm.distributed.utils import all_reduce_int
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
@@ -71,6 +70,7 @@ from vllm.models.deepseek_v41.common.ops.query_quant import (
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.utils.artifact_cache import DistributedArtifactCache
 from vllm.utils.cpu_resource_utils import get_available_memory
 from vllm.utils.host_memory import (
     collapse_huge_pages,
@@ -546,39 +546,6 @@ def _decode_engram_token_map(raw: bytes) -> tuple[np.ndarray, int] | None:
     return arr, int(vocab_size)
 
 
-def _load_engram_token_map_cache(
-    cache_path: Path | None,
-) -> tuple[np.ndarray, int] | None:
-    if cache_path is None:
-        return None
-    try:
-        raw = cache_path.read_bytes()
-    except OSError:
-        return None
-    return _decode_engram_token_map(raw)
-
-
-def _save_engram_token_map_cache(cache_path: Path, raw: bytes) -> None:
-    tmp_path: str | None = None
-    try:
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_path = tempfile.mkstemp(
-            dir=cache_path.parent,
-            prefix=f".{cache_path.name}.",
-            suffix=".tmp",
-        )
-        with os.fdopen(fd, "wb") as f:
-            f.write(raw)
-        os.replace(tmp_path, cache_path)
-        tmp_path = None
-    except OSError as exc:
-        logger.debug("Could not write engram token map cache %s: %s", cache_path, exc)
-    finally:
-        if tmp_path is not None:
-            with suppress(OSError):
-                os.unlink(tmp_path)
-
-
 def _build_engram_token_map(model_config) -> tuple[np.ndarray, int]:
     from transformers import AutoTokenizer
 
@@ -623,63 +590,18 @@ def _load_or_build_engram_token_map(
     model_config,
 ) -> tuple[np.ndarray, int, bool]:
     cache_path = _engram_token_map_cache_path(model_config)
-    group = _get_engram_token_map_broadcast_group()
-
-    if group is None:
-        cached = _load_engram_token_map_cache(cache_path)
-        if cached is not None:
-            return cached[0], cached[1], True
-        token_map, vocab_size = _build_engram_token_map(model_config)
-        if cache_path is not None:
-            _save_engram_token_map_cache(
-                cache_path, _encode_engram_token_map(token_map, vocab_size)
-            )
-        return token_map, vocab_size, False
-
-    cpu_group = getattr(group, "cpu_group", None)
-    cached = _load_engram_token_map_cache(cache_path)
-    if (
-        cpu_group is not None
-        and all_reduce_int(cpu_group, int(cached is not None)) == 1
-    ):
-        assert cached is not None
-        return cached[0], cached[1], True
-
-    is_src = group.rank_in_group == 0
-    src_error: BaseException | None = None
-    payload: tuple[bool, bytes | str] | None = None
-    if is_src:
-        try:
-            if cached is not None:
-                raw = _encode_engram_token_map(cached[0], cached[1])
-            else:
-                token_map, vocab_size = _build_engram_token_map(model_config)
-                raw = _encode_engram_token_map(token_map, vocab_size)
-                if cache_path is not None:
-                    _save_engram_token_map_cache(cache_path, raw)
-            payload = (True, raw)
-        except Exception as exc:
-            src_error = exc
-            payload = (False, f"{type(exc).__name__}: {exc}")
-
-    ok, data = group.broadcast_object(payload, src=0)
-    if not ok:
-        if src_error is not None:
-            raise src_error
-        raise RuntimeError(f"Failed to build engram token map on rank 0: {data}")
-    assert isinstance(data, bytes)
-    decoded = _decode_engram_token_map(data)
-    if decoded is None:
-        raise RuntimeError("Corrupted engram token map received from rank 0")
-    if (
-        not is_src
-        and cached is None
-        and cache_path is not None
-        and getattr(group, "local_rank", -1) == 0
-        and not cache_path.is_file()
-    ):
-        _save_engram_token_map_cache(cache_path, data)
-    return decoded[0], decoded[1], cached is not None
+    cache = DistributedArtifactCache(
+        cache_path.parent if cache_path is not None else None,
+        suffix=cache_path.suffix if cache_path is not None else ".bin",
+    )
+    (token_map, vocab_size), from_cache = cache.get_or_build(
+        cache_path.stem if cache_path is not None else None,
+        build_fn=lambda: _build_engram_token_map(model_config),
+        decode_fn=_decode_engram_token_map,
+        encode_fn=lambda item: _encode_engram_token_map(item[0], item[1]),
+        dist_group=_get_engram_token_map_broadcast_group(),
+    )
+    return token_map, vocab_size, from_cache
 
 
 class NgramHashState(nn.Module):

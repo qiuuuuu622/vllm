@@ -72,7 +72,6 @@ import hashlib
 import importlib.metadata
 import importlib.util
 import inspect
-import json
 import os
 import pickle
 import platform
@@ -86,11 +85,16 @@ import time
 import types
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
-from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import vllm.envs as envs
 from vllm.logger import init_logger
+from vllm.utils.artifact_cache import (
+    DEFAULT_RACY_WINDOW_NS,
+    file_sha256,
+    scan_package_files,
+    stat_merkle_digest,
+)
 from vllm.utils.compilation_cache import load_or_compile
 from vllm.utils.cute_dsl_compile_cache import _bypass_compile_cache
 
@@ -106,11 +110,10 @@ _MAGIC = b"vLLM-CuTe-AOT\x00"
 _HEADER = struct.Struct("<14sI32sQQ32s")
 _SUFFIX = ".cuteaot"
 _CODE_IDENTITY_MANIFEST = "_code_identity_v1.json"
-_CODE_IDENTITY_MANIFEST_VERSION = 1
 # Files modified within this window of stat time are re-hashed rather than
 # trusted from the manifest, preventing stale hits when consecutive same-size
 # writes share a coarse filesystem timestamp tick.
-_MANIFEST_RACY_WINDOW_NS = 100_000_000
+_MANIFEST_RACY_WINDOW_NS = DEFAULT_RACY_WINDOW_NS
 
 _PLAIN = (bool, int, float, str, bytes, type(None))
 # Runtime pointers without ``__cache_key__``: codegen sees their dtype, address
@@ -243,8 +246,7 @@ def _format(stats: Mapping[str, float]) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _is_binary(filename: str) -> bool:
-    return filename.endswith(".so") or ".so." in filename
+_file_digest = file_sha256
 
 
 def _package_files(
@@ -252,36 +254,19 @@ def _package_files(
 ) -> list[tuple[str, str]]:
     """`(label, path)` of the package's sources (and binaries), labelled by
     their path relative to the package root."""
-    files = []
-    for root in roots:
-        for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = sorted(d for d in dirnames if d != "__pycache__")
-            rel_dir = os.path.relpath(dirpath, root)
-            for filename in filenames:
-                if filename.endswith(".py") or (binaries and _is_binary(filename)):
-                    rel = os.path.normpath(os.path.join(rel_dir, filename))
-                    label = f"{package}/{rel.replace(os.sep, '/')}"
-                    files.append((label, os.path.join(dirpath, filename)))
-    return files
-
-
-def _file_digest(path: str) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for block in iter(lambda: f.read(1 << 20), b""):
-            h.update(block)
-    return h.hexdigest()
+    return [
+        (label, path)
+        for label, path, _, _ in scan_package_files(package, roots, binaries=binaries)
+    ]
 
 
 def _files_digest(files: Iterable[tuple[str, str]]) -> str:
     """Digest of the files' labels and contents, independent of their paths."""
-    files = sorted(files)
-    with ThreadPoolExecutor(max_workers=min(32, os.cpu_count() or 1)) as pool:
-        digests = list(pool.map(lambda item: _file_digest(item[1]), files))
-    h = hashlib.sha256()
-    for (label, _), digest in zip(files, digests):
-        h.update(f"{label}\0{digest}\n".encode())
-    return h.hexdigest()
+    return stat_merkle_digest(
+        ((label, path, 0, 0) for label, path in files),
+        manifest_path=None,
+        file_digest_fn=_file_digest,
+    )
 
 
 def _runtime_libraries() -> list[tuple[str, str]]:
@@ -301,91 +286,9 @@ def _hashed_roots(package: str) -> list[str]:
     return sorted(spec.submodule_search_locations or ()) if spec else []
 
 
-def _package_files_with_stats(
-    package: str, roots: Iterable[str], binaries: bool
-) -> list[tuple[str, str, int, int]]:
-    """`(label, path, mtime_ns, size)` of a package's sources (and binaries)."""
-    files: list[tuple[str, str, int, int]] = []
-    for root in roots:
-        stack = [(root, "")]
-        while stack:
-            dirpath, rel_prefix = stack.pop()
-            try:
-                it = os.scandir(dirpath)
-            except OSError:
-                continue
-            subdirs: list[tuple[str, str]] = []
-            with it:
-                for entry in it:
-                    name = entry.name
-                    if entry.is_dir(follow_symlinks=False):
-                        if name != "__pycache__":
-                            subdirs.append((entry.path, f"{rel_prefix}{name}/"))
-                    elif name.endswith(".py") or (binaries and _is_binary(name)):
-                        st = entry.stat(follow_symlinks=True)
-                        if not stat.S_ISDIR(st.st_mode):
-                            files.append(
-                                (
-                                    f"{package}/{rel_prefix}{name}",
-                                    entry.path,
-                                    st.st_mtime_ns,
-                                    st.st_size,
-                                )
-                            )
-            if subdirs:
-                subdirs.sort(reverse=True)
-                stack.extend(subdirs)
-    return files
-
-
 def _code_identity_manifest_path() -> str:
     cache_dir = _cache_dir or os.path.join(envs.VLLM_CACHE_ROOT, "cute_dsl_aot")
     return os.path.join(cache_dir, _CODE_IDENTITY_MANIFEST)
-
-
-def _read_code_identity_manifest_raw(path: str) -> dict[str, Any] | None:
-    try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-    except (OSError, ValueError, TypeError):
-        return None
-    if (
-        not isinstance(data, dict)
-        or data.get("version") != _CODE_IDENTITY_MANIFEST_VERSION
-    ):
-        return None
-    return data
-
-
-def _save_code_identity_manifest(
-    path: str,
-    files: dict[str, list[int | str]],
-    aggregate: dict[str, str] | None,
-) -> None:
-    parent = os.path.dirname(path)
-    tmp: str | None = None
-    try:
-        os.makedirs(parent, exist_ok=True)
-        payload: dict[str, Any] = {
-            "version": _CODE_IDENTITY_MANIFEST_VERSION,
-            "files": files,
-        }
-        if aggregate is not None:
-            payload["aggregate"] = aggregate
-        encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        fd, tmp = tempfile.mkstemp(prefix="._code_identity.", suffix=".tmp", dir=parent)
-        with os.fdopen(fd, "wb") as f:
-            f.write(encoded)
-        with contextlib.suppress(OSError):
-            os.chmod(tmp, 0o644)
-        os.replace(tmp, path)
-        tmp = None
-    except OSError:
-        pass
-    finally:
-        if tmp is not None:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp)
 
 
 def _code_identity() -> str:
@@ -393,13 +296,12 @@ def _code_identity() -> str:
     file_entries: list[tuple[str, str, int, int]] = []
     for package in _SOURCE_PACKAGES + _BINARY_PACKAGES:
         roots = _hashed_roots(package)
-        file_entries += _package_files_with_stats(
-            package, roots, package in _BINARY_PACKAGES
+        file_entries += scan_package_files(
+            package, roots, binaries=package in _BINARY_PACKAGES
         )
     for label, path in _runtime_libraries():
         st = os.stat(path)
         file_entries.append((label, path, st.st_mtime_ns, st.st_size))
-    file_entries.sort(key=lambda item: (item[0], item[1]))
 
     versions = []
     for dist in _KEY_DISTRIBUTIONS:
@@ -409,82 +311,14 @@ def _code_identity() -> str:
             versions.append(f"{dist} absent")
     versions_str = ",".join(versions)
 
-    racy_cutoff_ns = stat_start_ns - _MANIFEST_RACY_WINDOW_NS
-    all_cacheable = True
-    agg_hasher = hashlib.sha256()
-    normalized: list[tuple[str, str, str, int, int]] = []
-    for label, path, mtime_ns, size in file_entries:
-        abs_path = os.path.abspath(path)
-        if mtime_ns >= racy_cutoff_ns:
-            all_cacheable = False
-        agg_hasher.update(f"{label}\0{abs_path}\0{mtime_ns}\0{size}\n".encode())
-        normalized.append((label, path, abs_path, mtime_ns, size))
-    agg_hasher.update(f"versions\0{versions_str}\n".encode())
-    agg_fingerprint = agg_hasher.hexdigest()
-
-    manifest_path = _code_identity_manifest_path()
-    raw = _read_code_identity_manifest_raw(manifest_path)
-    raw_agg = raw.get("aggregate") if raw is not None else None
-    if (
-        all_cacheable
-        and isinstance(raw_agg, dict)
-        and raw_agg.get("fingerprint") == agg_fingerprint
-        and isinstance(raw_agg.get("identity"), str)
-    ):
-        return raw_agg["identity"]
-
-    raw_files = raw.get("files") if raw is not None else None
-    cached_files = raw_files if isinstance(raw_files, dict) else {}
-    digests: list[str] = [""] * len(normalized)
-    misses: list[tuple[int, str]] = []
-    for idx, (label, path, abs_path, mtime_ns, size) in enumerate(normalized):
-        entry = (
-            cached_files.get(f"{label}\0{abs_path}")
-            if mtime_ns < racy_cutoff_ns
-            else None
-        )
-        if (
-            isinstance(entry, list)
-            and len(entry) == 3
-            and type(entry[0]) is int
-            and type(entry[1]) is int
-            and isinstance(entry[2], str)
-            and entry[0] == mtime_ns
-            and entry[1] == size
-        ):
-            digests[idx] = entry[2]
-        else:
-            misses.append((idx, path))
-
-    if len(misses) == 1:
-        digests[misses[0][0]] = _file_digest(misses[0][1])
-    elif len(misses) > 1:
-        with ThreadPoolExecutor(
-            max_workers=min(32, len(misses), os.cpu_count() or 1)
-        ) as pool:
-            missed_digests = list(pool.map(lambda item: _file_digest(item[1]), misses))
-        for (idx, _), digest in zip(misses, missed_digests):
-            digests[idx] = digest
-
-    h = hashlib.sha256()
-    for (label, _, _, _, _), digest in zip(normalized, digests):
-        h.update(f"{label}\0{digest}\n".encode())
-    identity = f"{h.hexdigest()}|{versions_str}"
-
-    new_files: dict[str, list[int | str]] = {}
-    for (label, _, abs_path, mtime_ns, size), digest in zip(normalized, digests):
-        if mtime_ns < racy_cutoff_ns:
-            new_files[f"{label}\0{abs_path}"] = [mtime_ns, size, digest]
-    new_aggregate = (
-        {"fingerprint": agg_fingerprint, "identity": identity}
-        if all_cacheable
-        else None
+    files_digest = stat_merkle_digest(
+        file_entries,
+        manifest_path=_code_identity_manifest_path(),
+        racy_window_ns=_MANIFEST_RACY_WINDOW_NS,
+        stat_time_ns=stat_start_ns,
+        file_digest_fn=_file_digest,
     )
-    if new_files and (
-        raw is None or raw_agg != new_aggregate or raw_files != new_files
-    ):
-        _save_code_identity_manifest(manifest_path, new_files, new_aggregate)
-    return identity
+    return f"{files_digest}|{versions_str}"
 
 
 def _host_identity() -> str:

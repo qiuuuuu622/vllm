@@ -10,9 +10,9 @@ import torch
 from torch import nn
 
 import vllm.envs as envs
+from vllm.model_executor.model_loader import weight_utils
 from vllm.model_executor.utils import weights_already_processed
 from vllm.models.deepseek_v41.nvidia import dspark as dspark_mod
-from vllm.models.deepseek_v41.nvidia import model as dsv41_model_mod
 from vllm.models.deepseek_v41.nvidia.dspark_checkpoint import (
     is_dspark_checkpoint_weight,
 )
@@ -49,28 +49,24 @@ def _make_vllm_config(
 
 
 def test_snapshot_root_prefix():
-    assert dsv41_model_mod._snapshot_root_prefix("model") == ""
-    assert dsv41_model_mod._snapshot_root_prefix("language_model.model") == ""
-    assert dsv41_model_mod._snapshot_root_prefix("outer.model") == "outer"
-    assert (
-        dsv41_model_mod._snapshot_root_prefix("outer.language_model.model") == "outer"
-    )
-    assert dsv41_model_mod._snapshot_root_prefix("custom") == "custom"
+    assert weight_utils._snapshot_root_prefix("model") == ""
+    assert weight_utils._snapshot_root_prefix("language_model.model") == ""
+    assert weight_utils._snapshot_root_prefix("outer.model") == "outer"
+    assert weight_utils._snapshot_root_prefix("outer.language_model.model") == "outer"
+    assert weight_utils._snapshot_root_prefix("custom") == "custom"
 
 
 def test_should_drop_checkpoint_cache_before_init_guards(monkeypatch):
     monkeypatch.setattr(envs, "VLLM_WEIGHT_SNAPSHOT_DIR", None)
     cfg = _make_vllm_config(load_format="auto")
-    assert dsv41_model_mod._should_drop_checkpoint_cache_before_init(cfg, "model")
+    assert weight_utils.should_drop_checkpoint_cache_before_init(cfg, "model")
 
     with weights_already_processed():
-        assert not dsv41_model_mod._should_drop_checkpoint_cache_before_init(
-            cfg, "model"
-        )
+        assert not weight_utils.should_drop_checkpoint_cache_before_init(cfg, "model")
 
     for load_format in ("preload", "dummy", "none", "ipc_cache", "peer_cache"):
         no_disk_cfg = _make_vllm_config(load_format=load_format)
-        assert not dsv41_model_mod._should_drop_checkpoint_cache_before_init(
+        assert not weight_utils.should_drop_checkpoint_cache_before_init(
             no_disk_cfg, "model"
         )
 
@@ -96,7 +92,7 @@ def test_should_drop_checkpoint_cache_skips_only_on_matching_snapshot_hit(
     manifest_file.write_text("{}")
 
     monkeypatch.setattr(envs, "VLLM_WEIGHT_SNAPSHOT_DIR", str(tmp_path))
-    monkeypatch.setattr(dsv41_model_mod.current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(weight_utils.current_platform, "is_cuda", lambda: True)
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
     monkeypatch.setattr(
         parallel_state,
@@ -104,7 +100,7 @@ def test_should_drop_checkpoint_cache_skips_only_on_matching_snapshot_hit(
         lambda: SimpleNamespace(rank=0, cpu_group="fake_cpu_group"),
     )
     monkeypatch.setattr(
-        dsv41_model_mod,
+        parallel_state,
         "get_tp_group",
         lambda: SimpleNamespace(world_size=8),
     )
@@ -135,7 +131,7 @@ def test_should_drop_checkpoint_cache_skips_only_on_matching_snapshot_hit(
     monkeypatch.setattr(dist_utils, "all_reduce_int", fake_all_reduce_int)
 
     cfg = _make_vllm_config(load_format="auto", model_path="/ckpt/dsv41")
-    should_drop = dsv41_model_mod._should_drop_checkpoint_cache_before_init(
+    should_drop = weight_utils.should_drop_checkpoint_cache_before_init(
         cfg, "language_model.model"
     )
     assert should_drop is expected_should_drop

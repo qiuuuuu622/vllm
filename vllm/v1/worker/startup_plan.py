@@ -30,6 +30,7 @@ from vllm.config import VllmConfig
 from vllm.config.utils import hash_config
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.utils.artifact_cache import atomic_write_json, read_json
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu_worker import Worker
@@ -94,17 +95,10 @@ def _plan_path(fingerprint: str) -> str:
 
 def _load_plan(fingerprint: str) -> dict | None:
     """Load a plan for this fingerprint; None if absent or unreadable."""
-    path = _plan_path(fingerprint)
-    try:
-        with open(path) as f:
-            plan = json.load(f)
-    except FileNotFoundError:
-        return None
-    except (OSError, json.JSONDecodeError) as e:
-        logger.warning("Ignoring unreadable startup plan %s: %s", path, e)
-        return None
+    plan = read_json(_plan_path(fingerprint), warn_on_error=True)
     if (
-        plan.get("schema") != PLAN_SCHEMA_VERSION
+        not isinstance(plan, dict)
+        or plan.get("schema") != PLAN_SCHEMA_VERSION
         or plan.get("fingerprint") != fingerprint
     ):
         return None
@@ -177,8 +171,7 @@ def maybe_apply_startup_plan(worker: "Worker") -> None:
 
 def maybe_save_startup_plan(worker: "Worker", kv_cache_memory_bytes: int) -> None:
     """Atomically persist this boot's profiling result for future boots.
-    No-op unless `VLLM_ENABLE_STARTUP_PLAN=1`; failures are logged,
-    never raised."""
+    Active when `VLLM_ENABLE_STARTUP_PLAN=1`; I/O failures log a warning."""
     if not envs.VLLM_ENABLE_STARTUP_PLAN:
         return
     fingerprint = compute_plan_fingerprint(
@@ -188,18 +181,13 @@ def maybe_save_startup_plan(worker: "Worker", kv_cache_memory_bytes: int) -> Non
         _pp_transport_in_use(worker),
     )
     path = _plan_path(fingerprint)
-    try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        payload = {
-            "schema": PLAN_SCHEMA_VERSION,
-            "fingerprint": fingerprint,
-            "kv_cache_memory_bytes": int(kv_cache_memory_bytes),
-            "free_memory_baseline": int(worker.init_snapshot.free_memory),
-        }
-        tmp = f"{path}.tmp.{os.getpid()}"
-        with open(tmp, "w") as f:
-            json.dump(payload, f)
-        os.replace(tmp, path)
+    payload = {
+        "schema": PLAN_SCHEMA_VERSION,
+        "fingerprint": fingerprint,
+        "kv_cache_memory_bytes": int(kv_cache_memory_bytes),
+        "free_memory_baseline": int(worker.init_snapshot.free_memory),
+    }
+    if atomic_write_json(path, payload):
         logger.info("Saved startup plan to %s", path)
-    except OSError as e:
-        logger.warning("Failed to save startup plan to %s: %s", path, e)
+    else:
+        logger.warning("Failed to save startup plan to %s", path)
