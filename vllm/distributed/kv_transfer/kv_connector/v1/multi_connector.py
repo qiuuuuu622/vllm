@@ -4,12 +4,12 @@ import copy
 from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, TypeVar, cast, get_args
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 import torch
 
 from vllm.config import VllmConfig
-from vllm.config.kv_transfer import KVCacheAccess, KVConsumer, KVTransferConfig
+from vllm.config.kv_transfer import KVCacheAccess, KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.base import KVConnectorBaseType
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -75,14 +75,6 @@ class MultiKVConnectorMetadata(KVConnectorMetadata):
     extra_async_loads: dict[str, int] | None = None
     # Direct-decode split loads whose Mooncake part falls back to a NIXL pull.
     direct_load_fallbacks: set[str] | None = None
-
-
-@dataclass
-class MultiKVConnectorEarlyLoadMetadata(KVConnectorMetadata):
-    """Early loads of the one child that loads KV."""
-
-    connector_index: int
-    metadata: KVConnectorMetadata
 
 
 @dataclass
@@ -254,7 +246,6 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         self._extra_async_saves: dict[str, int] = {}
         self._extra_async_loads: dict[str, int] = {}
         self._pending_failed_recving: set[str] = set()
-        self._deferred_failed_recving: set[str] = set()
         # Split loads armed with a NIXL fallback: scheduler side, those armed
         # since the last metadata; worker side, those whose Mooncake part has
         # not resolved yet.
@@ -395,18 +386,10 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         )
         assert ktcs is not None
         ret: list[tuple[type[KVConnectorBaseType], VllmConfig]] = []
-        enable_early_recv = vllm_config.kv_transfer_config.enable_early_recv
         for ktc in ktcs:
             temp_config = copy.copy(vllm_config)
-            # Children that load KV follow the engine-level early receive
-            # setting; a producer-only child never receives.
-            loads = ktc.get("kv_role") in get_args(KVConsumer)
             temp_config.kv_transfer_config = KVTransferConfig(
-                **{
-                    "engine_id": vllm_config.kv_transfer_config.engine_id,
-                    **ktc,
-                    "enable_early_recv": enable_early_recv and loads,
-                }
+                **{"engine_id": vllm_config.kv_transfer_config.engine_id, **ktc}
             )
             ret.append(
                 (
@@ -502,12 +485,6 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         for c in self._connectors:
             c.start_load_kv(forward_context, **kwargs)
 
-    def start_early_load_kv(self, metadata: KVConnectorMetadata) -> None:
-        assert isinstance(metadata, MultiKVConnectorEarlyLoadMetadata)
-        self._connectors[metadata.connector_index].start_early_load_kv(
-            metadata.metadata
-        )
-
     def finish_forward(self) -> None:
         for c in self._connectors:
             c.finish_forward()
@@ -574,11 +551,6 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         self, finished_req_ids: set[str]
     ) -> KVConnectorTransferResults:
         results = KVConnectorTransferResults()
-        if self._deferred_failed_recving:
-            results.finished_recving.update(self._deferred_failed_recving)
-            results.failed_recving.update(self._deferred_failed_recving)
-            self._deferred_failed_recving.clear()
-
         self._forget_direct_loads(finished_req_ids)
         for i, connector in enumerate(self._connectors):
             child_results = connector.get_transfer_results(finished_req_ids)
@@ -661,43 +633,6 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 self._direct_load_replaced,
             ):
                 tracked -= finished_req_ids
-
-    def _early_recv_connectors(self) -> list[KVConnectorBase_V1]:
-        """The children that report loads early (those that load KV)."""
-        return [
-            c
-            for c, ktc in zip(self._connectors, self._ktc_kv_transfer_config)
-            if ktc.enable_early_recv
-        ]
-
-    def has_pending_recving(self) -> bool:
-        return any(c.has_pending_recving() for c in self._early_recv_connectors())
-
-    def poll_finished_recving(self) -> set[str]:
-        finished_recving: set[str] = set()
-        mooncake = (
-            self._connectors[self._mooncake_connector_idx]
-            if self._mooncake_connector_idx is not None
-            else None
-        )
-        for c in self._early_recv_connectors():
-            early = c.poll_finished_recving()
-            if c is mooncake and self._direct_load_fallbacks:
-                early_results = KVConnectorTransferResults(finished_recving=early)
-                self._settle_direct_loads(early_results)
-                early = early_results.finished_recving
-                # A failure seen earlier now reports through the step output.
-                self._pending_failed_recving |= early_results.failed_recving
-            for req_id in early:
-                done, any_failed = self._record_recv_completion(req_id, failed=False)
-                if done:
-                    if any_failed:
-                        # A sibling already failed; emit with failed_recving
-                        # through get_transfer_results().
-                        self._deferred_failed_recving.add(req_id)
-                    else:
-                        finished_recving.add(req_id)
-        return finished_recving
 
     def get_block_ids_with_load_errors(self) -> set[int]:
         agg_block_ids: set[int] = set()
@@ -1156,24 +1091,6 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             metadata.direct_load_fallbacks = self._direct_load_fallbacks
             self._direct_load_fallbacks = set()
         return metadata
-
-    def build_early_load_meta(
-        self, metadata: KVConnectorMetadata
-    ) -> KVConnectorMetadata | None:
-        assert isinstance(metadata, MultiKVConnectorMetadata)
-        loaders = [
-            i
-            for i, ktc in enumerate(self._ktc_kv_transfer_config)
-            if ktc.enable_early_recv
-        ]
-        # Loads split across children join per request on the step path.
-        if len(loaders) != 1:
-            return None
-        index = loaders[0]
-        early = self._connectors[index].build_early_load_meta(metadata.metadata[index])
-        if early is None:
-            return None
-        return MultiKVConnectorEarlyLoadMetadata(index, early)
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
         if connector_output.failed_recving and self._mooncake_direct_decode_load:

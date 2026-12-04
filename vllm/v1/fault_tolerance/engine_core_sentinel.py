@@ -203,7 +203,7 @@ class EngineCoreSentinel:
         scheduler = cast("Scheduler", engine.scheduler)
 
         while engine.batch_queue:
-            future = engine.batch_queue.pop().output_future
+            future, _, _ = engine.batch_queue.pop()
             try:
                 model_output = future.result()
             except Exception as e:
