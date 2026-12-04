@@ -911,7 +911,7 @@ def test_dcp_block_owned_layout_matches_layout_without_dcp(cache_layout, layout_
     """Each DCP rank owns whole physical blocks of a logical block, and moves
     the bytes and keys of a group that runs without DCP."""
     block, dcp, num_chunks = 4, 2, 6
-    metadata = KeyMetadata("test-model", 0, 0, 0, 0)
+    metadata = KeyMetadata("test-model", 0, 0, 0, (0, 1))
     chunks = [(c * block, (c + 1) * block) for c in range(num_chunks)]
     chunks[-1] = (chunks[-1][0], chunks[-1][1] - 1)
 

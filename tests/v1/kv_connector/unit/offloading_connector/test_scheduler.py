@@ -5419,11 +5419,23 @@ def test_async_load_fences_block_writes(
     assert all(
         sources.isdisjoint(load_destinations) for sources in sources_by_job.values()
     )
+
+    def stores_reading(block_ids: tuple[list[int], ...]) -> set[int]:
+        """Pending stores reading a block the consumer writes after its load."""
+        written = set().union(*block_ids) - load_destinations - {0}
+        return {
+            store_id
+            for store_id, sources in sources_by_job.items()
+            if sources & written
+        }
+
     if sync_load:
         assert layout == "gdn-mtp"
         assert load.sync
         assert consumer.request_id in output.num_scheduled_tokens
-        assert metadata.jobs_to_flush == overlapping_stores
+        assert metadata.jobs_to_flush == stores_reading(
+            scheduler.kv_cache_manager.get_block_ids(consumer.request_id)
+        )
         return
     assert not load.sync
     assert not output.num_scheduled_tokens
@@ -5457,7 +5469,7 @@ def test_async_load_fences_block_writes(
         assert new_req.replay_start == 4
         assert reserved_blocks.issubset(new_req.block_ids[1])
     assert metadata.jobs_to_flush == (
-        set() if store_finishes_during_load else overlapping_stores
+        set() if store_finishes_during_load else stores_reading(new_req.block_ids)
     )
 
 

@@ -13,7 +13,7 @@ import torch
 
 from tests.v1.core.utils import new_kv_cache_group
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
-from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 from vllm.v1.worker.gpu.serving_warmup import plan_serving_warmup, run_serving_warmup
 
 BLOCK_SIZE = 16
@@ -96,7 +96,9 @@ def _runner(steps: list) -> SimpleNamespace:
         max_model_len=8192,
         model_config=SimpleNamespace(get_vocab_size=lambda: 64, max_model_len=8192),
         model_state=SimpleNamespace(max_encoder_len=0),
-        kv_cache_config=SimpleNamespace(kv_cache_groups=groups, num_blocks=4096),
+        kv_cache_config=KVCacheConfig(
+            num_blocks=4096, kv_cache_tensors=[], kv_cache_groups=groups
+        ),
         vllm_config=SimpleNamespace(
             is_mm_encoder_only=False,
             num_scheduled_spec_tokens=3,

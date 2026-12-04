@@ -471,12 +471,13 @@ def test_decoupled_ssm_pool_registers_its_own_block_count():
     kv_caches = allocate_kv_cache(cfg, torch.device("cpu"), KVCacheLayout.LBNHC)
     _register_with_fake_threads(worker, kv_caches)
 
-    attn_layout, mamba_layout = (db.store_layout for db in worker.token_dbs)
-    assert attn_layout.kv_caches_base_addr == [kv_caches["A0"].data_ptr()]
-    assert attn_layout.block_stride == [page]
-    assert mamba_layout.kv_caches_base_addr == [kv_caches["M0"].data_ptr()]
-    assert mamba_layout.block_stride == [state_page]
-    assert mamba_layout.block_len == [state_page]
+    # Block 1 of each group is one page of its own pool past block 0.
+    for db, name, page_bytes in zip(
+        worker.token_dbs, ("A0", "M0"), (page, state_page), strict=True
+    ):
+        addrs, sizes, _ = db.store_layout.prepare_values([(16, 32)], [0, 1], [0])
+        assert addrs == [[kv_caches[name].data_ptr() + page_bytes]]
+        assert sizes == [[page_bytes]]
 
 
 _ATTN = AttentionSpec(block_size=16, num_kv_heads=2, head_size=16, dtype=torch.float16)

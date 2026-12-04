@@ -1848,7 +1848,9 @@ def test_dummy_context_and_state_slots_respect_ssm_pool_bounds():
     )
     input_batch = SimpleNamespace(
         num_reqs=num_reqs,
+        num_reqs_after_padding=num_reqs,
         num_tokens=num_reqs,
+        num_tokens_after_padding=num_reqs,
         max_query_len=1,
         num_scheduled_tokens=np.ones(num_reqs, dtype=np.int32),
         seq_lens=torch.ones(num_reqs, dtype=torch.int32),
