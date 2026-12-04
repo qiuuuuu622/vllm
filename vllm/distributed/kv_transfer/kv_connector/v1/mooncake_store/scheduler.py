@@ -65,6 +65,8 @@ def _partial_tail_non_mamba_puts(
     coord: MooncakeStoreCoordinator,
     req_meta: ReqMeta,
     block_sizes: Sequence[int],
+    *,
+    allow_earlier_mamba_tail: bool = False,
 ) -> list[BoundaryPut]:
     """Locate the non-Mamba blocks a partial-tail save publishes.
 
@@ -83,6 +85,10 @@ def _partial_tail_non_mamba_puts(
 
     A Mamba state handed off at any other position, i.e. a shared-prefix
     junction (`--enable-mamba-shared-prefix-checkpoint`), adds no puts here.
+    When `allow_earlier_mamba_tail` is set (stride throttling), an accepted
+    non-LCM Mamba checkpoint inside the prompt's trailing partial LCM window
+    publishes the matching non-Mamba tail up to that checkpoint so it is not
+    orphaned when a finer prompt-end checkpoint is throttled.
 
     `block_sizes` are the per-group block sizes, indexed like
     `req_meta.block_ids`.
@@ -91,7 +97,7 @@ def _partial_tail_non_mamba_puts(
         put.num_tokens
         for put in req_meta.boundary_puts or []
         if put.group_id in coord.mamba_group_ids
-        and put.num_tokens % block_sizes[put.group_id]
+        and put.num_tokens % coord.lcm_block_size
     ]
     # The tail is due on the save that first covers the prompt, or when Mamba
     # hands off its checkpoint state.
@@ -108,30 +114,47 @@ def _partial_tail_non_mamba_puts(
         num_hash_lookahead_tokens=coord.num_hash_lookahead_tokens,
         alignment_tokens=hash_block_size,
     )
-    if not req_meta.publish_partial_tail and boundary not in mamba_tails:
+    start = boundary // coord.lcm_block_size * coord.lcm_block_size
+    if req_meta.publish_partial_tail:
+        tail_boundary = boundary
+    elif allow_earlier_mamba_tail:
+        tail_boundary = max(
+            (t for t in mamba_tails if start < t <= min(boundary, completed)),
+            default=0,
+        )
+        if not tail_boundary:
+            return []
+    elif boundary in mamba_tails:
+        tail_boundary = boundary
+    else:
         return []
     num_hashes = len(req_meta.block_hashes)
-    if not 0 < boundary <= completed or boundary // hash_block_size > num_hashes:
+    if (
+        not 0 < tail_boundary <= completed
+        or tail_boundary // hash_block_size > num_hashes
+    ):
         return []
-    start = boundary // coord.lcm_block_size * coord.lcm_block_size
     puts: list[BoundaryPut] = []
     for group_id, block_size in enumerate(block_sizes):
         if group_id in coord.mamba_group_ids:
             continue
         group_blocks = req_meta.block_ids[group_id]
-        for block_idx in range(start // block_size, cdiv(boundary, block_size)):
+        for block_idx in range(start // block_size, cdiv(tail_boundary, block_size)):
             if block_idx >= len(group_blocks):
                 break
             block_id = group_blocks[block_idx]
             if block_id == NULL_BLOCK_ID:
                 continue
-            num_tokens = min((block_idx + 1) * block_size, boundary)
+            num_tokens = min((block_idx + 1) * block_size, tail_boundary)
             puts.append(BoundaryPut(group_id, block_id, num_tokens))
     return puts
 
 
 class MooncakeStoreScheduler:
     """Scheduler-side component for MooncakeStoreConnector."""
+
+    boundary_state_offload_stride: int = 0
+    _save_partial_tail: bool = False
 
     def __init__(
         self,
@@ -171,6 +194,23 @@ class MooncakeStoreScheduler:
             if is_mamba_group(group)
         }
         self._boundary_state_group_ids = frozenset(mamba_groups)
+        stride = kvc_extra_config.get("boundary_state_offload_stride", 0)
+        if isinstance(stride, bool) or not isinstance(stride, int) or stride < 0:
+            raise ValueError(
+                "boundary_state_offload_stride must be a non-negative integer, "
+                f"got {stride!r}"
+            )
+        mamba_block_size = max((g.block_size for g in mamba_groups.values()), default=0)
+        if 0 < stride < mamba_block_size:
+            raise ValueError(
+                f"boundary_state_offload_stride ({stride}) must be 0 or at least "
+                f"the Mamba block size ({mamba_block_size})"
+            )
+        self.boundary_state_offload_stride = stride
+        if stride:
+            logger.info(
+                "MooncakeStoreScheduler boundary_state_offload_stride=%d", stride
+            )
         if (
             self.save_decode_cache
             and mamba_groups
@@ -195,6 +235,11 @@ class MooncakeStoreScheduler:
                 kv_cache_config, vllm_config, self._block_size, self._hash_block_size
             )
             self.enable_partial_hash_hits = self._store_coord.enable_partial_hash_hits
+        # With stride throttling a Mamba tail state may be skipped, so only an
+        # accepted Mamba tail publishes the non-Mamba tail; none is orphaned.
+        self._save_partial_tail = self.enable_partial_hash_hits and not (
+            stride and self._boundary_state_group_ids
+        )
 
         self._gpu_block_pool: BlockPool | None = None
         self._num_workers = vllm_config.parallel_config.world_size
@@ -229,6 +274,26 @@ class MooncakeStoreScheduler:
 
     def bind_gpu_block_pool(self, gpu_block_pool: BlockPool) -> None:
         self._gpu_block_pool = gpu_block_pool
+
+    def _throttle_boundary_puts(
+        self, tracker: RequestTracker, puts: list[BoundaryPut]
+    ) -> list[BoundaryPut]:
+        """Keep new stride buckets, accepting all groups at a boundary together.
+
+        The watermark tracks scheduled checkpoints rather than Store ACKs.
+        """
+        stride = self.boundary_state_offload_stride
+        if not stride:
+            return puts
+        by_boundary: dict[int, list[BoundaryPut]] = {}
+        for put in puts:
+            by_boundary.setdefault(put.num_tokens, []).append(put)
+        kept: list[BoundaryPut] = []
+        for boundary in sorted(by_boundary):
+            if boundary // stride > tracker.last_boundary_state_tokens // stride:
+                kept.extend(by_boundary[boundary])
+                tracker.last_boundary_state_tokens = boundary
+        return kept
 
     def _lookup_align(self) -> int:
         # Fine-grained hits may land on a hash boundary inside a block; without
@@ -660,6 +725,9 @@ class MooncakeStoreScheduler:
                 max_offload_tokens=get_max_offload_tokens(
                     request_real.kv_transfer_params
                 ),
+                last_boundary_state_tokens=prefix_state.initial_boundary_state_tokens(
+                    request.num_computed_tokens
+                ),
             )
             self._request_trackers[request.req_id] = request_tracker
 
@@ -673,7 +741,7 @@ class MooncakeStoreScheduler:
                 skip_save=is_consumer,
                 block_hashes=request_real.block_hashes,
                 num_prompt_tokens=request_real.num_prompt_tokens,
-                save_partial_tail=self.enable_partial_hash_hits,
+                save_partial_tail=self._save_partial_tail,
             )
             if req_meta is not None:
                 meta.add_request(req_meta)
@@ -727,7 +795,7 @@ class MooncakeStoreScheduler:
                     skip_save=False,
                     block_hashes=unfinished_req.block_hashes,
                     num_prompt_tokens=unfinished_req.num_prompt_tokens,
-                    save_partial_tail=self.enable_partial_hash_hits,
+                    save_partial_tail=self._save_partial_tail,
                 )
 
                 if req_meta is not None:
@@ -835,7 +903,12 @@ class MooncakeStoreScheduler:
             if req_meta.store_job_id is not None:
                 assert req_meta.store_job_id in self._pinned_saves
                 continue
-            if tail := _partial_tail_non_mamba_puts(coord, req_meta, block_sizes):
+            if tail := _partial_tail_non_mamba_puts(
+                coord,
+                req_meta,
+                block_sizes,
+                allow_earlier_mamba_tail=bool(self.boundary_state_offload_stride),
+            ):
                 req_meta.boundary_puts = [*tail, *(req_meta.boundary_puts or [])]
             if (
                 req_meta.max_offload_tokens is not None
@@ -959,6 +1032,8 @@ class MooncakeStoreScheduler:
             if block_id == NULL_BLOCK_ID:
                 return False
             mamba_puts.append(BoundaryPut(store_group_id, block_id, boundary))
+        if not self._throttle_boundary_puts(tracker, mamba_puts):
+            return False
         req_meta = ReqMeta(
             req_id=request.request_id,
             token_len_chunk=0,
@@ -980,6 +1055,7 @@ class MooncakeStoreScheduler:
                 coord,
                 req_meta,
                 [g.block_size for g in coord.kv_cache_groups],
+                allow_earlier_mamba_tail=bool(self.boundary_state_offload_stride),
             ),
             *mamba_puts,
         ]
@@ -1043,6 +1119,7 @@ class MooncakeStoreScheduler:
                 if store_group_id not in self._boundary_state_group_ids:
                     continue
                 accepted.append(BoundaryPut(store_group_id, block_id, boundary_tokens))
+            accepted = self._throttle_boundary_puts(tracker, accepted)
             if not accepted:
                 continue
             tracker.has_pending_offload = True

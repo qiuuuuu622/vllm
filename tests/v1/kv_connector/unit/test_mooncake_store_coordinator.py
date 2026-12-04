@@ -772,3 +772,35 @@ def test_prefix_save_progress_is_aligned_and_monotonic():
     assert state.verified_store_tokens == 32
     with pytest.raises(AssertionError):
         state.advance_save(65, 16)
+
+
+def test_prefix_state_initial_boundary_watermark():
+    coord = _make_coord([_group(["L0"], _full(16))], hash_block_size=16)
+    # No lookup -> falls back to local computed tokens.
+    no_lookup = coord.begin_prefix_save("no-lookup", skip_save=False)
+    assert no_lookup.initial_boundary_state_tokens(128) == 128
+
+    # Full lookup from token 0 -> trusts Store hit even when < local computed.
+    coord.record_prefix_lookup("full-evicted", 64, 0)
+    full_evicted = coord.begin_prefix_save("full-evicted", skip_save=False)
+    assert full_evicted.initial_boundary_state_tokens(128) == 64
+
+    coord.record_prefix_lookup("full-miss", 0, 0)
+    full_miss = coord.begin_prefix_save("full-miss", skip_save=False)
+    assert full_miss.initial_boundary_state_tokens(128) == 0
+
+    # Suffix lookup (start > 0) with Store miss past HBM -> keeps local hit.
+    coord.record_prefix_lookup("suffix-miss", 0, 128)
+    suffix_miss = coord.begin_prefix_save("suffix-miss", skip_save=False)
+    assert suffix_miss.lookup_hit_tokens == 0
+    assert suffix_miss.initial_boundary_state_tokens(128) == 128
+
+    # Suffix lookup with Store hit past HBM -> advances to Store suffix hit.
+    coord.record_prefix_lookup("suffix-hit", 192, 128)
+    suffix_hit = coord.begin_prefix_save("suffix-hit", skip_save=False)
+    assert suffix_hit.lookup_hit_tokens == 0
+    assert suffix_hit.initial_boundary_state_tokens(128) == 192
+
+    # Invalidation resets lookup provenance back to local fallback.
+    full_evicted.invalidate()
+    assert full_evicted.initial_boundary_state_tokens(128) == 128

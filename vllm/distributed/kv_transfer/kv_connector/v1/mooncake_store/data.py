@@ -260,6 +260,9 @@ class RequestTracker:
     prefill_end_tokens: int = 0
     partial_tail_sent: bool = False
     max_offload_tokens: int | None = None
+    # Scheduled checkpoint watermark, seeded from a Store or local prefix hit.
+    # Accepted puts advance it before their asynchronous completion.
+    last_boundary_state_tokens: int = 0
 
     def update(
         self,
