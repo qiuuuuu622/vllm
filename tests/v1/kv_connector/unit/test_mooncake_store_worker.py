@@ -4002,9 +4002,12 @@ def test_pp_stage_keys_name_their_layers(pp_stage_layouts):
     ]
 
     assert all(type(layout) is LayerRangeStoreLayout for layout in default)
+    namespaces = [
+        layout.range_objects.metadata[0].store_namespace for layout in default
+    ]
     assert [_layout_keys(layout) for layout in default] == [
-        [f"test-model@tp_rank:0@pcp0@dcp0@layers:{layers}@group:0@{b'h'.hex()}"]
-        for layers in ("0-2", "0-1", "1-2")
+        [f"test-model{ns}@tp_rank:0@pcp0@dcp0@layers:{layers}@group:0@{b'h'.hex()}"]
+        for ns, layers in zip(namespaces, ("0-2", "0-1", "1-2"), strict=True)
     ]
     assert [_layout_keys(layout) for layout in shared] == [
         _layout_keys(layout) for layout in default

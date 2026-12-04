@@ -2144,11 +2144,6 @@ class MooncakeStoreWorker:
         store_layer_ranges = self._resolve_store_layer_ranges(
             extra_config, num_layers, stages, store_group_plans
         )
-        store_namespace = (
-            self._store_namespace(rank_local_format) if rank_local_format else ""
-        )
-        if store_group_plans is None:
-            store_namespace += self._rank_local_namespace()
         metadata = KeyMetadata(
             model_name=model_config.model.rstrip("/").split("/")[-1],
             tp_rank=self.tp_rank,
@@ -2156,7 +2151,9 @@ class MooncakeStoreWorker:
             dcp_rank=0 if self._dcp_block_owned else self.dcp_rank,
             layer_range=stages[self.pp_rank],
             cache_prefix=cache_prefix,
-            store_namespace=store_namespace,
+            store_namespace=(
+                self._store_namespace(rank_local_format) if rank_local_format else ""
+            ),
         )
         self.token_dbs = self._build_token_databases(
             metadata,
@@ -2183,25 +2180,21 @@ class MooncakeStoreWorker:
                 self._record_kv_connector_operation,
             )
 
-    def _rank_local_namespace(self) -> str:
-        """Rank-local entries hold this rank's slice of each group's pages, so
-        only an engine with the same parallel layout and cache specs can read
-        them; keys name both (a PP stage and a TP rank of another layout would
-        otherwise share keys with different payloads)."""
+    def _rank_local_namespace(
+        self, store_namespace: str, block_size: int, specs: Sequence[KVCacheSpec]
+    ) -> str:
+        """Namespace of rank-local keys. An object holds this rank's slice of
+        its layers' pages: readers must share the TP, PCP and DCP sizes, block
+        size and layer specs fingerprinted here, and the layers its key's
+        layer range names."""
         layout = (
             self.tp_size,
-            self.pp_size,
             self.pcp_size,
             self.dcp_size,
-            tuple(
-                (
-                    group.block_size,
-                    tuple(sorted(map(repr, group.kv_cache_specs.items()))),
-                )
-                for group in self._kv_cache_groups
-            ),
+            block_size,
+            tuple(map(repr, specs)),
         )
-        return f"@rank_local:{_schema_fingerprint(layout)}"
+        return f"{store_namespace}@rank_local:{_schema_fingerprint(layout)}"
 
     def _select_store_layout(
         self, extra_config: dict[str, Any]
@@ -2414,15 +2407,21 @@ class MooncakeStoreWorker:
             )
             plan = plans[group_idx] if plans is not None else None
             if plan is None:
+                namespace = functools.partial(
+                    self._rank_local_namespace,
+                    metadata.store_namespace,
+                    group.block_size,
+                )
                 group_metadata = dataclasses.replace(
                     metadata,
                     group_id=group_idx,
                     tp_rank=(
                         self.tp_rank // self._group_tp_replication_factors[group_idx]
                     ),
+                    store_namespace=namespace(_group_layer_specs(group)),
                 )
                 range_objects = _group_range_objects(
-                    group_metadata, group, layer_ranges, draft_layers
+                    group_metadata, group, layer_ranges, draft_layers, namespace
                 )
                 token_dbs.append(
                     ChunkedTokenDatabase(
