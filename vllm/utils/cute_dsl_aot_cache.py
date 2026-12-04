@@ -72,6 +72,7 @@ import hashlib
 import importlib.metadata
 import importlib.util
 import inspect
+import json
 import os
 import pickle
 import platform
@@ -104,6 +105,12 @@ _MAGIC = b"vLLM-CuTe-AOT\x00"
 # magic, format version, key, metadata length, object length, SHA-256 of both.
 _HEADER = struct.Struct("<14sI32sQQ32s")
 _SUFFIX = ".cuteaot"
+_CODE_IDENTITY_MANIFEST = "_code_identity_v1.json"
+_CODE_IDENTITY_MANIFEST_VERSION = 1
+# Files modified within this window of stat time are re-hashed rather than
+# trusted from the manifest, preventing stale hits when consecutive same-size
+# writes share a coarse filesystem timestamp tick.
+_MANIFEST_RACY_WINDOW_NS = 100_000_000
 
 _PLAIN = (bool, int, float, str, bytes, type(None))
 # Runtime pointers without ``__cache_key__``: codegen sees their dtype, address
@@ -294,19 +301,190 @@ def _hashed_roots(package: str) -> list[str]:
     return sorted(spec.submodule_search_locations or ()) if spec else []
 
 
+def _package_files_with_stats(
+    package: str, roots: Iterable[str], binaries: bool
+) -> list[tuple[str, str, int, int]]:
+    """`(label, path, mtime_ns, size)` of a package's sources (and binaries)."""
+    files: list[tuple[str, str, int, int]] = []
+    for root in roots:
+        stack = [(root, "")]
+        while stack:
+            dirpath, rel_prefix = stack.pop()
+            try:
+                it = os.scandir(dirpath)
+            except OSError:
+                continue
+            subdirs: list[tuple[str, str]] = []
+            with it:
+                for entry in it:
+                    name = entry.name
+                    if entry.is_dir(follow_symlinks=False):
+                        if name != "__pycache__":
+                            subdirs.append((entry.path, f"{rel_prefix}{name}/"))
+                    elif name.endswith(".py") or (binaries and _is_binary(name)):
+                        st = entry.stat(follow_symlinks=True)
+                        if not stat.S_ISDIR(st.st_mode):
+                            files.append(
+                                (
+                                    f"{package}/{rel_prefix}{name}",
+                                    entry.path,
+                                    st.st_mtime_ns,
+                                    st.st_size,
+                                )
+                            )
+            if subdirs:
+                subdirs.sort(reverse=True)
+                stack.extend(subdirs)
+    return files
+
+
+def _code_identity_manifest_path() -> str:
+    cache_dir = _cache_dir or os.path.join(envs.VLLM_CACHE_ROOT, "cute_dsl_aot")
+    return os.path.join(cache_dir, _CODE_IDENTITY_MANIFEST)
+
+
+def _read_code_identity_manifest_raw(path: str) -> dict[str, Any] | None:
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError, TypeError):
+        return None
+    if (
+        not isinstance(data, dict)
+        or data.get("version") != _CODE_IDENTITY_MANIFEST_VERSION
+    ):
+        return None
+    return data
+
+
+def _save_code_identity_manifest(
+    path: str,
+    files: dict[str, list[int | str]],
+    aggregate: dict[str, str] | None,
+) -> None:
+    parent = os.path.dirname(path)
+    tmp: str | None = None
+    try:
+        os.makedirs(parent, exist_ok=True)
+        payload: dict[str, Any] = {
+            "version": _CODE_IDENTITY_MANIFEST_VERSION,
+            "files": files,
+        }
+        if aggregate is not None:
+            payload["aggregate"] = aggregate
+        encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        fd, tmp = tempfile.mkstemp(prefix="._code_identity.", suffix=".tmp", dir=parent)
+        with os.fdopen(fd, "wb") as f:
+            f.write(encoded)
+        with contextlib.suppress(OSError):
+            os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+        tmp = None
+    except OSError:
+        pass
+    finally:
+        if tmp is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+
+
 def _code_identity() -> str:
-    files = []
+    stat_start_ns = time.time_ns()
+    file_entries: list[tuple[str, str, int, int]] = []
     for package in _SOURCE_PACKAGES + _BINARY_PACKAGES:
         roots = _hashed_roots(package)
-        files += _package_files(package, roots, package in _BINARY_PACKAGES)
-    files += _runtime_libraries()
+        file_entries += _package_files_with_stats(
+            package, roots, package in _BINARY_PACKAGES
+        )
+    for label, path in _runtime_libraries():
+        st = os.stat(path)
+        file_entries.append((label, path, st.st_mtime_ns, st.st_size))
+    file_entries.sort(key=lambda item: (item[0], item[1]))
+
     versions = []
     for dist in _KEY_DISTRIBUTIONS:
         try:
             versions.append(f"{dist}=={importlib.metadata.version(dist)}")
         except importlib.metadata.PackageNotFoundError:
             versions.append(f"{dist} absent")
-    return f"{_files_digest(files)}|{','.join(versions)}"
+    versions_str = ",".join(versions)
+
+    racy_cutoff_ns = stat_start_ns - _MANIFEST_RACY_WINDOW_NS
+    all_cacheable = True
+    agg_hasher = hashlib.sha256()
+    normalized: list[tuple[str, str, str, int, int]] = []
+    for label, path, mtime_ns, size in file_entries:
+        abs_path = os.path.abspath(path)
+        if mtime_ns >= racy_cutoff_ns:
+            all_cacheable = False
+        agg_hasher.update(f"{label}\0{abs_path}\0{mtime_ns}\0{size}\n".encode())
+        normalized.append((label, path, abs_path, mtime_ns, size))
+    agg_hasher.update(f"versions\0{versions_str}\n".encode())
+    agg_fingerprint = agg_hasher.hexdigest()
+
+    manifest_path = _code_identity_manifest_path()
+    raw = _read_code_identity_manifest_raw(manifest_path)
+    raw_agg = raw.get("aggregate") if raw is not None else None
+    if (
+        all_cacheable
+        and isinstance(raw_agg, dict)
+        and raw_agg.get("fingerprint") == agg_fingerprint
+        and isinstance(raw_agg.get("identity"), str)
+    ):
+        return raw_agg["identity"]
+
+    raw_files = raw.get("files") if raw is not None else None
+    cached_files = raw_files if isinstance(raw_files, dict) else {}
+    digests: list[str] = [""] * len(normalized)
+    misses: list[tuple[int, str]] = []
+    for idx, (label, path, abs_path, mtime_ns, size) in enumerate(normalized):
+        entry = (
+            cached_files.get(f"{label}\0{abs_path}")
+            if mtime_ns < racy_cutoff_ns
+            else None
+        )
+        if (
+            isinstance(entry, list)
+            and len(entry) == 3
+            and type(entry[0]) is int
+            and type(entry[1]) is int
+            and isinstance(entry[2], str)
+            and entry[0] == mtime_ns
+            and entry[1] == size
+        ):
+            digests[idx] = entry[2]
+        else:
+            misses.append((idx, path))
+
+    if len(misses) == 1:
+        digests[misses[0][0]] = _file_digest(misses[0][1])
+    elif len(misses) > 1:
+        with ThreadPoolExecutor(
+            max_workers=min(32, len(misses), os.cpu_count() or 1)
+        ) as pool:
+            missed_digests = list(pool.map(lambda item: _file_digest(item[1]), misses))
+        for (idx, _), digest in zip(misses, missed_digests):
+            digests[idx] = digest
+
+    h = hashlib.sha256()
+    for (label, _, _, _, _), digest in zip(normalized, digests):
+        h.update(f"{label}\0{digest}\n".encode())
+    identity = f"{h.hexdigest()}|{versions_str}"
+
+    new_files: dict[str, list[int | str]] = {}
+    for (label, _, abs_path, mtime_ns, size), digest in zip(normalized, digests):
+        if mtime_ns < racy_cutoff_ns:
+            new_files[f"{label}\0{abs_path}"] = [mtime_ns, size, digest]
+    new_aggregate = (
+        {"fingerprint": agg_fingerprint, "identity": identity}
+        if all_cacheable
+        else None
+    )
+    if new_files and (
+        raw is None or raw_agg != new_aggregate or raw_files != new_files
+    ):
+        _save_code_identity_manifest(manifest_path, new_files, new_aggregate)
+    return identity
 
 
 def _host_identity() -> str:
@@ -340,15 +518,22 @@ def _gpu_identity(device: int) -> str:
     )
 
 
+@functools.lru_cache(maxsize=64)
+def _env_items_digest(items: tuple[tuple[str, str], ...]) -> str:
+    return hashlib.sha256(repr(list(items)).encode()).hexdigest()
+
+
 def _env_identity(environ: Mapping[str, str]) -> str:
     """The variables tracing reads, without the ones that only say where files
     live."""
-    env = sorted(
-        (k, v)
-        for k, v in environ.items()
-        if k.startswith(_KEY_ENV_PREFIXES) and k not in _LOCATION_ENVS
+    items = tuple(
+        sorted(
+            (k, v)
+            for k, v in environ.items()
+            if k.startswith(_KEY_ENV_PREFIXES) and k not in _LOCATION_ENVS
+        )
     )
-    return hashlib.sha256(repr(env).encode()).hexdigest()
+    return _env_items_digest(items)
 
 
 _identity_lock = threading.Lock()
@@ -373,22 +558,46 @@ def _memoized(name: str, compute: Callable[[], str]) -> str:
     return value
 
 
+def prewarm_code_identity() -> bool:
+    """Populate process-local code and host identities on CPU before fork.
+
+    Does not import or initialize CUDA. Returns True when both identities are
+    cached, or False if either is unavailable (for example when CuTe DSL or
+    TVM FFI is not installed).
+    """
+    ok = True
+    for name, compute in (("code", _code_identity), ("host", _host_identity)):
+        with _identity_lock:
+            had_entry = name in _identity
+        try:
+            _memoized(name, compute)
+        except _Uncacheable:
+            ok = False
+            if not had_entry:
+                with _identity_lock:
+                    if isinstance(_identity.get(name), _Uncacheable):
+                        _identity.pop(name, None)
+    return ok
+
+
+@functools.lru_cache(maxsize=32)
+def _combine_process_identity(code: str, host: str, gpu: str) -> str:
+    return hashlib.sha256(
+        "\n".join((f"format {_FORMAT_VERSION}", code, host, gpu)).encode()
+    ).hexdigest()
+
+
 def _process_identity() -> str:
     import torch
 
     if not torch.cuda.is_available():
         raise _Uncacheable("no CUDA device")
     device = torch.accelerator.current_device_index()
-    return hashlib.sha256(
-        "\n".join(
-            (
-                f"format {_FORMAT_VERSION}",
-                _memoized("code", _code_identity),
-                _memoized("host", _host_identity),
-                _memoized(f"gpu{device}", lambda: _gpu_identity(device)),
-            )
-        ).encode()
-    ).hexdigest()
+    return _combine_process_identity(
+        _memoized("code", _code_identity),
+        _memoized("host", _host_identity),
+        _memoized(f"gpu{device}", lambda: _gpu_identity(device)),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -588,6 +797,7 @@ class _Describer:
         return ",".join(f"{k}={self(x, depth + 1)}" for k, x in sorted(state.items()))
 
 
+@functools.cache
 def _function_code_digest(code: types.CodeType) -> str:
     def describe(value: Any) -> str:
         if isinstance(value, types.CodeType):
@@ -634,6 +844,44 @@ def _owner(func: Any) -> Any:
     return func
 
 
+def _compute_dynamic_numeric_params(
+    target: Any,
+    numeric_type: type,
+    is_constexpr: Callable[..., bool],
+) -> tuple[dict[int, type], dict[str, type]]:
+    unwrapped = inspect.unwrap(target)
+    try:
+        params = list(inspect.signature(unwrapped).parameters.values())
+    except (TypeError, ValueError):
+        return {}, {}
+    positional_kinds = (
+        inspect.Parameter.POSITIONAL_ONLY,
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+    )
+    pos_dynamic: dict[int, type] = {}
+    kw_dynamic: dict[str, type] = {}
+    for i, param in enumerate(params):
+        ann = param.annotation
+        if (
+            isinstance(ann, type)
+            and issubclass(ann, numeric_type)
+            and not is_constexpr(ann, param.name, i, unwrapped)
+        ):
+            if param.kind in positional_kinds:
+                pos_dynamic[i] = ann
+            kw_dynamic[param.name] = ann
+    return pos_dynamic, kw_dynamic
+
+
+@functools.lru_cache(maxsize=4096)
+def _dynamic_numeric_params(
+    target: Any,
+    numeric_type: type,
+    is_constexpr: Callable[..., bool],
+) -> tuple[dict[int, type], dict[str, type]]:
+    return _compute_dynamic_numeric_params(target, numeric_type, is_constexpr)
+
+
 def _normalize_args(
     func: Any, args: tuple, kwargs: dict
 ) -> tuple[list[Any], dict[str, Any]]:
@@ -647,37 +895,46 @@ def _normalize_args(
         target, offset = func, 0
     else:
         target, offset = type(func).__call__, 1
-    target = inspect.unwrap(target)
-    try:
-        params = list(inspect.signature(target).parameters.values())
-    except (TypeError, ValueError):
-        return list(args), dict(kwargs)
 
-    def normalize(index: int, param: inspect.Parameter, value: Any) -> Any:
-        ann = param.annotation
-        if (
-            type(value) in (bool, int, float)
-            and isinstance(ann, type)
-            and issubclass(ann, Numeric)
-            and not is_arg_annotation_constexpr(ann, param.name, index, target)
-        ):
-            return _DynamicScalar(ann, value)
-        return value
+    if (
+        getattr(target, "__hash__", None) is not None
+        and getattr(is_arg_annotation_constexpr, "__hash__", None) is not None
+    ):
+        pos_dynamic, kw_dynamic = _dynamic_numeric_params(
+            target, Numeric, is_arg_annotation_constexpr
+        )
+    else:
+        pos_dynamic, kw_dynamic = _compute_dynamic_numeric_params(
+            target, Numeric, is_arg_annotation_constexpr
+        )
 
-    positional = (
-        inspect.Parameter.POSITIONAL_ONLY,
-        inspect.Parameter.POSITIONAL_OR_KEYWORD,
-    )
-    out_args = []
-    for i, value in enumerate(args, start=offset):
-        if i < len(params) and params[i].kind in positional:
-            value = normalize(i, params[i], value)
-        out_args.append(value)
-    by_name = {p.name: (i, p) for i, p in enumerate(params)}
-    out_kwargs = {
-        k: normalize(*by_name[k], v) if k in by_name else v for k, v in kwargs.items()
-    }
+    if pos_dynamic:
+        out_args = [
+            _DynamicScalar(pos_dynamic[i], value)
+            if i in pos_dynamic and type(value) in (bool, int, float)
+            else value
+            for i, value in enumerate(args, start=offset)
+        ]
+    else:
+        out_args = list(args)
+
+    if kw_dynamic:
+        out_kwargs = {
+            k: (
+                _DynamicScalar(kw_dynamic[k], v)
+                if k in kw_dynamic and type(v) in (bool, int, float)
+                else v
+            )
+            for k, v in kwargs.items()
+        }
+    else:
+        out_kwargs = dict(kwargs)
     return out_args, out_kwargs
+
+
+@functools.lru_cache(maxsize=256)
+def _parse_options_cached(parser: Callable[[str], Any], options: str) -> Any:
+    return parser(options)
 
 
 def _check_options(compile_options: Any, options: Any) -> None:
@@ -688,7 +945,12 @@ def _check_options(compile_options: Any, options: Any) -> None:
 
     parsed = [compile_options]
     if isinstance(options, str) and options:
-        parsed.append(_parse_compile_options_from_str(options))
+        if getattr(_parse_compile_options_from_str, "__hash__", None) is not None:
+            parsed.append(
+                _parse_options_cached(_parse_compile_options_from_str, options)
+            )
+        else:
+            parsed.append(_parse_compile_options_from_str(options))
     elif options is not None:
         raise _Uncacheable(f"options of type {type(options).__name__}")
     for opts in parsed:

@@ -94,3 +94,82 @@ def test_combinations_stay_bounded():
     assert {name for c in combinations[1:-1] for name, v in c.items() if not v} == set(
         varying
     )
+
+
+def test_compile_rank_shards_jobs_and_preserves_single_rank_order(monkeypatch):
+    """Multi-rank compile shards specialization jobs so ranks compile disjoint
+    slices first, while single-rank preserves identity order."""
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    from vllm.distributed import parallel_state
+    from vllm.model_executor.warmup import triton_specialization_warmup as tsw
+
+    buffer = torch.zeros(64, dtype=torch.int64)
+    recorder = TritonLaunchRecorder()
+    recorder._record(_kernel, (buffer[1:], buffer, 5, 3), {"BLOCK": 32})
+    recorder._record(_kernel, (buffer[2:], buffer, 7, 4), {"BLOCK": 32})
+
+    expected_jobs = specialization_jobs(recorder._launches)
+    assert len(expected_jobs) == 12
+
+    def _job_key(kwargs: dict) -> tuple:
+        return (
+            kwargs["view_ptr"].aligned,
+            kwargs["base_ptr"].aligned,
+            kwargs["num_tokens"],
+            kwargs["rows"],
+            kwargs["BLOCK"],
+        )
+
+    expected_keys = [_job_key(kwargs) for _, kwargs in expected_jobs]
+
+    fake_driver_mod = ModuleType("triton.runtime.driver")
+    monkeypatch.setattr(
+        fake_driver_mod,
+        "driver",
+        SimpleNamespace(active=SimpleNamespace(get_current_device=lambda: 0)),
+        raising=False,
+    )
+    monkeypatch.setitem(sys.modules, "triton.runtime.driver", fake_driver_mod)
+    monkeypatch.setattr(tsw, "_settle", lambda fns, device: [])
+    monkeypatch.setattr(
+        tsw, "compile_triton_warmup", lambda compile_all, num_jobs: compile_all()
+    )
+
+    def run_for_rank(local_rank: int, world_size: int) -> list[tuple]:
+        seen: list[tuple] = []
+        cache: dict[tuple, object] = {}
+        monkeypatch.setattr(_kernel, "device_caches", {0: (cache, None)}, raising=False)
+
+        def fake_run(*, grid, warmup, **kwargs):
+            assert warmup is True
+            key = _job_key(kwargs)
+            seen.append(key)
+            cache[key] = object()
+
+        monkeypatch.setattr(_kernel, "run", fake_run)
+        monkeypatch.setattr(
+            parallel_state,
+            "_WORLD",
+            SimpleNamespace(local_rank=local_rank, world_size=world_size),
+        )
+        monkeypatch.setattr(parallel_state, "_NODE_COUNT", 1)
+        added = recorder.compile()
+        assert added == len(expected_keys)
+        return seen
+
+    # Single-rank preserves exact identity order.
+    assert run_for_rank(0, 1) == expected_keys
+
+    # Multi-rank (TP8) deterministically partitions first slices across ranks.
+    world_size = 8
+    per_rank = [run_for_rank(r, world_size) for r in range(world_size)]
+    assert run_for_rank(3, world_size) == per_rank[3]
+    first_slices: list[tuple] = []
+    for rank, ordered in enumerate(per_rank):
+        assert len(ordered) == len(expected_keys)
+        assert set(ordered) == set(expected_keys)
+        first_slices.extend(ordered[: len(expected_keys[rank::world_size])])
+    assert len(first_slices) == len(expected_keys)
+    assert set(first_slices) == set(expected_keys)

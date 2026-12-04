@@ -31,6 +31,7 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     compile_triton_warmup,
     triton_ptr_range,
 )
+from vllm.model_executor.warmup.rank_sharding import order_warmup_items_for_rank
 from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
@@ -40,7 +41,14 @@ logger = init_logger(__name__)
 _MAX_COMBINATIONS = 256
 _I32_REPS = (1, 16, 2)
 _I64_REPS = (1 << 31, (1 << 31) + 1)
-_FLOAT = object()
+
+
+class _FloatSentinel:
+    def __repr__(self) -> str:
+        return "<float>"
+
+
+_FLOAT = _FloatSentinel()
 
 Launch = tuple[tuple[str, Any], ...]
 Varying = dict[str, tuple[Any, ...]]
@@ -108,9 +116,10 @@ def _varying_args(fn: Any, launches: set[Launch]) -> Varying:
             elif _is_int(value):
                 ints.setdefault(name, set()).add(value)
     varying: Varying = {
-        name: (True, False) for name, seen in alignments.items() if False in seen
+        name: (True, False) for name in sorted(alignments) if False in alignments[name]
     }
-    for name, values in ints.items():
+    for name in sorted(ints):
+        values = ints[name]
         if len(values) > 1:
             widths = {_is_i32(value) for value in values}
             varying[name] = tuple(
@@ -214,9 +223,15 @@ def specialization_jobs(
         )
         if varying:
             bases = {_base(launch, varying): launch for launch in launches}
+            # Canonicalize set-derived base order so rank-sharded compilation
+            # partitions identical job lists across processes.
+            ordered_launches = [
+                launch
+                for _, launch in sorted(bases.items(), key=lambda item: repr(item[0]))
+            ]
             jobs.extend(
                 (fn, _apply(launch, combination))
-                for launch in bases.values()
+                for launch in ordered_launches
                 for combination in _combinations(varying)
             )
     return jobs
@@ -285,6 +300,7 @@ class TritonLaunchRecorder:
         jobs = specialization_jobs(self._launches, varying)
         if not jobs:
             return 0
+        jobs = order_warmup_items_for_rank(jobs)
         from triton.runtime.driver import driver
 
         device = driver.active.get_current_device()

@@ -198,3 +198,38 @@ def test_kernel_warmup_runs_same_rounds_on_every_pp_stage(monkeypatch, speculati
         )
         warmup.warmup_kernels(runner, _fail, _fail)
         assert rounds == ([False, True] if speculative else [False])
+
+
+@pytest.mark.parametrize("prefill_context_kv_only", [False, True])
+def test_kernel_warmup_skips_greedy_round_for_prefill_context_kv_only(
+    monkeypatch, prefill_context_kv_only
+):
+    """Prefill-context-KV-only workers never verify drafts, so all PP stages
+    skip the decode-only greedy-rejection warmup pass together."""
+    rounds = []
+    monkeypatch.setattr(
+        warmup,
+        "_warmup_kernels",
+        lambda runner, execute, sample, greedy=False: rounds.append(greedy),
+    )
+    for is_last_pp_rank in (False, True):
+        rounds.clear()
+        runner = SimpleNamespace(
+            adaptive_verification=None,
+            speculator=(
+                SimpleNamespace(context_kv_only=prefill_context_kv_only)
+                if is_last_pp_rank
+                else None
+            ),
+            vllm_config=_NO_JIT_WARMUP,
+            speculative_config=SimpleNamespace(
+                prefill_context_kv_only=prefill_context_kv_only
+            ),
+            rejection_sampler=(
+                SimpleNamespace(enable_adaptive_verification=False)
+                if is_last_pp_rank
+                else None
+            ),
+        )
+        warmup.warmup_kernels(runner, _fail, _fail)
+        assert rounds == ([False] if prefill_context_kv_only else [False, True])

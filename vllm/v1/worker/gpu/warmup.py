@@ -652,7 +652,11 @@ def warmup_kernels(
         sampling_s = time.perf_counter() - sampling_start
         greedy_s = 0.0
         # All PP ranks must run the same forwards to match sends and receives.
-        if model_runner.speculative_config is not None:
+        # Prefill-context-KV-only workers never schedule or verify draft tokens,
+        # so skip the decode-only greedy-rejection warmup pass.
+        if model_runner.speculative_config is not None and not getattr(
+            model_runner.speculative_config, "prefill_context_kv_only", False
+        ):
             # Greedy batches skip logits processing, so rejection kernels
             # also see model-dtype logits instead of FP32.
             greedy_start = time.perf_counter()

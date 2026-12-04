@@ -130,6 +130,22 @@ def bind_unix_socket(socket_path: str) -> socket.socket:
     return srv
 
 
+_FULL_PRELOAD_AOT_TRIGGERS: frozenset[str] = frozenset(
+    {"vllm.v1.worker.gpu_worker", "vllm.utils.cute_dsl_aot_cache"}
+)
+
+
+def _maybe_prewarm_cute_dsl_identity(loaded: Sequence[str]) -> None:
+    """Pre-populate CPU-only CuTe DSL AOT code/host identity before fork."""
+    if not any(mod_name in _FULL_PRELOAD_AOT_TRIGGERS for mod_name in loaded):
+        return
+    with contextlib.suppress(Exception):
+        aot_mod = sys.modules.get("vllm.utils.cute_dsl_aot_cache")
+        if aot_mod is None:
+            aot_mod = importlib.import_module("vllm.utils.cute_dsl_aot_cache")
+        aot_mod.prewarm_code_identity()
+
+
 def preload_module_list(modules: Sequence[str]) -> tuple[list[str], float]:
     """Import `modules` best-effort before any CUDA init; return `(loaded, s)`."""
     os.environ.setdefault("PYTORCH_NVML_BASED_CUDA_CHECK", "1")
@@ -139,6 +155,7 @@ def preload_module_list(modules: Sequence[str]) -> tuple[list[str], float]:
         with contextlib.suppress(ImportError):
             importlib.import_module(mod_name)
             loaded.append(mod_name)
+    _maybe_prewarm_cute_dsl_identity(loaded)
     torch_mod = sys.modules.get("torch")
     if torch_mod is not None and torch_mod.cuda.is_initialized():
         raise RuntimeError(
