@@ -480,7 +480,9 @@ def test_sharded_markov_sampling_feeds_confidence_head():
     calls to its fallback."""
     vocab, rank, reqs = 256, 16, 4
     x = _make_inputs(seed=11, vocab=vocab, rank=rank, reqs=reqs, exact_bf16=True)
-    expected_tokens = torch.randint(0, vocab, (reqs, N_SPEC), dtype=torch.int64)
+    expected_tokens = torch.randint(
+        0, vocab, (reqs, N_SPEC), dtype=torch.int64, device=DEVICE
+    )
 
     class _FakeSharded:
         def supports_batch(self, n: int) -> bool:
