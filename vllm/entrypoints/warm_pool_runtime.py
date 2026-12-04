@@ -146,6 +146,15 @@ def _maybe_prewarm_cute_dsl_identity(loaded: Sequence[str]) -> None:
         aot_mod.prewarm_code_identity()
 
 
+def _shutdown_nvml_before_fork() -> None:
+    """Release any NVML handles opened during module preload before forking."""
+    import ctypes
+
+    with contextlib.suppress(Exception):
+        nvml = ctypes.CDLL("libnvidia-ml.so.1")
+        nvml.nvmlShutdown()
+
+
 def preload_module_list(modules: Sequence[str]) -> tuple[list[str], float]:
     """Import `modules` best-effort before any CUDA init; return `(loaded, s)`."""
     os.environ.setdefault("PYTORCH_NVML_BASED_CUDA_CHECK", "1")
@@ -161,6 +170,7 @@ def preload_module_list(modules: Sequence[str]) -> tuple[list[str], float]:
         raise RuntimeError(
             "CUDA was initialized during warm-pool preload; refusing to fork"
         )
+    _shutdown_nvml_before_fork()
     return loaded, time.monotonic() - t0
 
 
