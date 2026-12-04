@@ -29,10 +29,11 @@ def _markov_sample_kernel(
     step,
     idx_mapping_ptr,
     temp_ptr,
-    cache_ptr,  # [max_num_reqs, NUM_STEPS, VOCAB], contiguous
+    cache_ptr,  # [max_num_reqs, CACHE_STEPS, VOCAB], contiguous
     partial_max_ptr,  # [max_num_reqs, BLOCK_P]
     partial_sum_ptr,
     NUM_STEPS: tl.constexpr,
+    CACHE_STEPS: tl.constexpr,
     VOCAB: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     BLOCK_P: tl.constexpr,
@@ -53,7 +54,7 @@ def _markov_sample_kernel(
 
     req_state_idx = tl.load(idx_mapping_ptr + row).to(tl.int64)
     is_valid = req_state_idx >= 0
-    cache_row = cache_ptr + (req_state_idx * NUM_STEPS + step) * VOCAB
+    cache_row = cache_ptr + (req_state_idx * CACHE_STEPS + step) * VOCAB
     tl.store(cache_row + block, logits, mask=mask & is_valid)
     temp = tl.load(temp_ptr + req_state_idx, mask=is_valid, other=0.0).to(tl.float32)
     logits = logits.to(tl.float32)
@@ -86,6 +87,7 @@ def _markov_select_kernel(
     partial_max_ptr,
     partial_sum_ptr,
     NUM_STEPS: tl.constexpr,
+    CACHE_STEPS: tl.constexpr,
     VOCAB: tl.constexpr,
     RANK: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
@@ -126,7 +128,7 @@ def _markov_select_kernel(
         )
         i = tl.arange(0, BLOCK_SIZE)
         offs = blk * BLOCK_SIZE + i
-        cache_row = cache_ptr + (req_state_idx * NUM_STEPS + step) * VOCAB
+        cache_row = cache_ptr + (req_state_idx * CACHE_STEPS + step) * VOCAB
         cached = tl.load(
             cache_row + offs, mask=(offs < VOCAB) & is_valid, other=-float("inf")
         )
@@ -153,6 +155,7 @@ class FusedMarkovSampler:
     at model init, so CUDA graphs keep the addresses."""
 
     supports_vocab_sharded = True
+    supports_narrow_draft_block: bool = True
 
     def __init__(
         self,
@@ -200,7 +203,8 @@ class FusedMarkovSampler:
             or hasattr(spec.model, "apply_output_logit_transform")
         ):
             return False
-        model, n_spec = spec.model, spec.num_speculative_steps
+        model = spec.model
+        n_spec = getattr(spec, "num_draft_steps", spec.num_speculative_steps)
         sample_hidden = head_hidden[spec.sample_indices[: num_reqs * n_spec]]
         base_logits = model.compute_draft_logits(sample_hidden)
         markov_embed = model.markov_embed(
@@ -208,10 +212,15 @@ class FusedMarkovSampler:
         )
         step_embeds = None
         if spec.use_confidence_head:
-            step_embeds = self.step_embeds[:num_reqs]
+            # Contiguous prefix view so narrowed steps keep fixed addresses and
+            # match `row = req * NUM_STEPS + step` in `_markov_select_kernel`.
+            step_embeds = self.step_embeds.view(-1, self.rank)[
+                : num_reqs * n_spec
+            ].view(num_reqs, n_spec, self.rank)
             step_embeds[:, 0] = markov_embed
         consts = dict(
             NUM_STEPS=n_spec,
+            CACHE_STEPS=spec.draft_logits.values.shape[1],
             VOCAB=self.vocab_size,
             BLOCK_SIZE=_BLOCK_SIZE,
             BLOCK_P=self.block_p,
@@ -252,7 +261,9 @@ class FusedMarkovSampler:
             )
             markov_embed = self.markov_embed[:num_reqs]
         if step_embeds is not None:
-            spec.draft_token_confidence_probs[:num_reqs] = spec._confidence(
-                sample_hidden, step_embeds, spec.draft_tokens[:num_reqs].shape
+            spec.draft_token_confidence_probs[:num_reqs, :n_spec] = spec._confidence(
+                sample_hidden,
+                step_embeds,
+                spec.draft_tokens[:num_reqs, :n_spec].shape,
             )
         return True

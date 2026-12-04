@@ -472,6 +472,8 @@ class ShardedMarkovSampling:
     vocabulary shard of the draft logits, skipping their all-gather.
     """
 
+    supports_narrow_draft_block: bool = True
+
     def __init__(
         self,
         sharded: DSparkShardedMarkovSampler,
@@ -490,9 +492,12 @@ class ShardedMarkovSampling:
         batch, the same on every rank) into `spec.draft_tokens` and cache
         their logits; returns True, as the fused loop does."""
         sharded = self.sharded
-        if getattr(
-            spec, "vocab_shard_info", None
-        ) is not None or not sharded.supports_batch(num_reqs):
+        if (
+            getattr(spec, "vocab_shard_info", None) is not None
+            or getattr(spec, "num_draft_steps", spec.num_speculative_steps)
+            != spec.num_speculative_steps
+            or not sharded.supports_batch(num_reqs)
+        ):
             return self.fallback(spec, num_reqs, head_hidden)
         assert spec.draft_logits is not None
         assert spec.draft_logits.row_mapping is None

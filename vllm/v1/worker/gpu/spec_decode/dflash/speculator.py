@@ -100,6 +100,10 @@ class DFlashSpeculator(DraftModelSpeculator):
             self.max_num_tokens, dtype=torch.int64, device=device
         )
 
+        # Mask positions per request in the current draft pass. It is below
+        # num_speculative_steps only with narrow_dflash_draft_block.
+        self.num_draft_steps = self.num_speculative_steps
+
         # Fixed-address inputs of the FULL graph's context step: the target's aux
         # hidden states and, for an anchor that reads them, the rejected counts.
         self._aux_staging: torch.Tensor | None = None
@@ -112,7 +116,9 @@ class DFlashSpeculator(DraftModelSpeculator):
             and not self.context_kv_only
         ):
             self._aux_staging = torch.zeros(
-                self._num_graph_context_tokens(self.max_num_reqs),
+                self._num_graph_context_tokens(
+                    self.max_num_reqs, self.num_speculative_steps
+                ),
                 len(aux_layers) * vllm_config.model_config.get_hidden_size(),
                 # Holds the target's hidden states, so it takes the target's
                 # dtype; combine_hidden_states casts them to the draft's.
@@ -140,9 +146,6 @@ class DFlashSpeculator(DraftModelSpeculator):
             self.num_speculative_steps, dtype=torch.int32, device=device
         ).repeat(self.max_num_reqs)
 
-        # Mask positions per request in the current draft pass. It is below
-        # num_speculative_steps only with narrow_dflash_draft_block.
-        self.num_draft_steps = self.num_speculative_steps
         self.draft_block_steps = self._get_draft_block_steps(speculative_config)
         self._sample_cols = {
             k: torch.arange(k, dtype=torch.int32, device=device).repeat(
@@ -256,6 +259,9 @@ class DFlashSpeculator(DraftModelSpeculator):
             prepare_forward=self._prepare_graph_forward,
             set_query_len=lambda q: self._set_num_draft_steps(
                 q - self.num_query_per_req + self.num_speculative_steps
+            ),
+            get_num_context_tokens=lambda num_reqs, q: self._num_graph_context_tokens(
+                num_reqs, q - self.num_query_per_req + self.num_speculative_steps
             ),
             progress_bar_desc=f"Capturing {self._speculator_name.lower()} CUDA graphs",
         )
@@ -494,9 +500,12 @@ class DFlashSpeculator(DraftModelSpeculator):
             num_reqs, num_steps
         )
 
-    def _num_graph_context_tokens(self, num_reqs: int) -> int:
+    def _num_graph_context_tokens(
+        self, num_reqs: int, num_steps: int | None = None
+    ) -> int:
         # Context rows a captured draft step stores: one full verify per request.
-        return min(num_reqs * (self.num_speculative_steps + 1), self.max_num_tokens)
+        steps = self.num_draft_steps if num_steps is None else num_steps
+        return min(num_reqs * (steps + 1), self.max_num_tokens)
 
     def _context_slots(
         self, start: int, end: int, dummy_run: bool

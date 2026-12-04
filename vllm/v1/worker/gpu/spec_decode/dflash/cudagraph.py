@@ -90,6 +90,7 @@ class DFlashCudaGraphManager(CudaGraphManager):
         prepare_forward: Callable[[int, dict[str, Any] | None], None],
         progress_bar_desc: str = "Capturing CUDA graphs",
         set_query_len: Callable[[int], None] | None = None,
+        get_num_context_tokens: Callable[[int, int], int] | None = None,
         model: nn.Module | None = None,
         breakpoints: Iterable[int] | None = None,
     ) -> None:
@@ -119,7 +120,14 @@ class DFlashCudaGraphManager(CudaGraphManager):
                 causal=causal,
             )
             attn_metadata, slot_mappings = attn_state
-            self._set_capture_attn_metadatas([(num_tokens, attn_metadata)])
+            capture_metadatas: list[tuple[int, Mapping[str, Any] | None]] = [
+                (num_tokens, attn_metadata)
+            ]
+            if get_num_context_tokens is not None:
+                num_context = get_num_context_tokens(num_reqs, num_tokens // num_reqs)
+                if num_context != num_tokens:
+                    capture_metadatas.append((num_context, None))
+            self._set_capture_attn_metadatas(capture_metadatas)
 
             def forward(cg_mode: CUDAGraphMode) -> None:
                 if set_query_len is not None:

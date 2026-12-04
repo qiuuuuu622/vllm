@@ -606,11 +606,10 @@ class SpeculativeConfig:
     threshold."""
 
     narrow_dflash_draft_block: bool = False
-    """With a dynamic schedule, run the DFlash/DFlash2 draft pass on 1 + K
-    query positions per request, where K is the step's scheduled number of
-    speculative tokens, instead of 1 + num_speculative_tokens. Off by default:
-    the mask positions of a block attend to each other, so a shorter block can
-    change the drafts."""
+    """With a dynamic schedule, run the DFlash/DFlash2/DSpark draft pass on the
+    step's scheduled K positions instead of `num_speculative_tokens`. Off by
+    default: the mask/noise positions of a non-causal block attend to each
+    other, so a shorter block can alter draft acceptance."""
 
     # params generated in the post-init stage
     draft_model_config: SkipValidation[ModelConfig] = None  # type: ignore
@@ -2168,8 +2167,10 @@ class SpeculativeConfig:
                 f"rejection_sample_method={self.rejection_sample_method!r}."
             )
 
-        if self.narrow_dflash_draft_block and self.method != "dflash":
-            raise ValueError("narrow_dflash_draft_block requires method='dflash'.")
+        if self.narrow_dflash_draft_block and self.method not in ("dflash", "dspark"):
+            raise ValueError(
+                "narrow_dflash_draft_block requires method='dflash' or method='dspark'."
+            )
 
         self.verify_equal_vocab_size_if_draft_model()
         return self

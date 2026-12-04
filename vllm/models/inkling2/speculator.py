@@ -16,6 +16,7 @@ from vllm.v1.worker.gpu.spec_decode.dspark.utils import (
 
 class Inkling2DSparkSpeculator(DSparkSpeculator):
     _speculator_name = "Inkling2 DSpark"
+    _supports_narrow_draft_block = False
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)

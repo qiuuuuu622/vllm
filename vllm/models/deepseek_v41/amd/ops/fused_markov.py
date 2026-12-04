@@ -246,7 +246,7 @@ def sample_sequential(spec, num_reqs: int, head_hidden: torch.Tensor) -> bool:
     if why is not None:
         logger.debug_once("DSpark fused Markov sampling off for a step: %s", why)
         return False
-    n_spec = spec.num_speculative_steps
+    n_spec = getattr(spec, "num_draft_steps", spec.num_speculative_steps)
     num_sample = num_reqs * n_spec
     sample_hidden = head_hidden[spec.sample_indices[:num_sample]]
     base_logits = spec.model.compute_draft_logits(sample_hidden)
@@ -328,7 +328,7 @@ def _loop_rest(spec, num_reqs, base_logits, sample_hidden) -> bool:
     """VLLM's loop from its base logits on, for a step whose base logits the
     fused launch does not take. It is the loop of _sample_sequential after
     compute_draft_logits, so the step computes them only once."""
-    n_spec = spec.num_speculative_steps
+    n_spec = getattr(spec, "num_draft_steps", spec.num_speculative_steps)
     num_sample = num_reqs * n_spec
     vocab_size = base_logits.shape[-1]
     base_logits = base_logits.view(num_reqs, n_spec, vocab_size)
