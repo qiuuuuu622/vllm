@@ -745,6 +745,8 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         swa_kv_cache = self.swa_cache_layer.kv_cache
         if swa_kv_cache.numel() == 0:
             return
+        if self.attn_sink.numel() != self.padded_heads:
+            return
         active_tokens = swa_metadata.num_decode_tokens + swa_metadata.num_prefill_tokens
         if active_tokens <= 0:
             return
