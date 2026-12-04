@@ -219,8 +219,8 @@ def test_candidate_top_k_matches_mask_and_top_k(
     candidate lists come from vLLM's own block selection over another row,
     as layer 20 writes them."""
     from vllm import _custom_ops as ops
-    from vllm.model_executor.layers.sparse_attn_indexer import (
-        _select_candidate_blocks,
+    from vllm.model_executor.kernels.attention.dsa.candidate_blocks import (
+        select_candidate_blocks as _select_candidate_blocks,
     )
     from vllm.models.deepseek_v41.amd.ops import topk
     from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
@@ -290,8 +290,8 @@ def test_select_candidates_matches_vllm(
     select_candidate_blocks. The block ids are the same, in no particular
     order. "ties" rounds the logits so that many block scores are equal, and
     "special" puts NaN and whole blocks of -inf inside the rows."""
-    from vllm.model_executor.layers.sparse_attn_indexer import (
-        _select_candidate_blocks,
+    from vllm.model_executor.kernels.attention.dsa.candidate_blocks import (
+        select_candidate_blocks as _select_candidate_blocks,
     )
     from vllm.models.deepseek_v41.amd.ops import topk
 

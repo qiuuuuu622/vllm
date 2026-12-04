@@ -3,11 +3,13 @@
 
 import torch
 
+from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEQuantConfig,
     FusedMoeWeightScaleSupported,
     RoutedExperts,
     SharedExperts,
+    SharedExpertsInput,
 )
 from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
     FusedMoEMethodBase,
@@ -206,7 +208,8 @@ class INCMxfp8MoEMethod(FusedMoEMethodBase):
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         shared_experts: SharedExperts | None,
-        shared_experts_input: torch.Tensor | None,
+        shared_experts_input: SharedExpertsInput | None,
+        eplb_state: EplbLayerState | None = None,
     ) -> torch.Tensor | UnfinalizedMoEOutput:
         assert self.moe_kernel is not None
         return self.moe_kernel.apply(
@@ -221,4 +224,5 @@ class INCMxfp8MoEMethod(FusedMoEMethodBase):
             apply_router_weight_on_input=layer.apply_router_weight_on_input,
             shared_experts=shared_experts,
             shared_experts_input=shared_experts_input,
+            eplb_state=eplb_state,
         )

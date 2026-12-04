@@ -170,7 +170,7 @@ class KdaStream(KdaWide):
         requests: cutlass.Constexpr = output.shape[0] // T
         first, count = split(H * requests, cta, self.ctas)
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         staged = alloc(smem, Float32, (ROWS * KCHUNKS, THREADS, 4), align=128)
         conv_type: cutlass.Constexpr = conv_state.element_type
         if cutlass.const_expr(self.conv_dim_first):

@@ -3,6 +3,7 @@
 
 import importlib
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 import torch
@@ -19,10 +20,11 @@ from vllm.utils.b12x import B12xWarmupUnit, b12x_warmup_token_counts
 
 
 def test_b12x_warmup_token_counts_cover_serving_regimes() -> None:
+    # Graph sizes exactly, eager rows by power-of-two plan capacity.
     assert b12x_warmup_token_counts(
-        max_tokens=2048,
-        cudagraph_capture_sizes=[1, 2, 8, 128],
-    ) == (1, 2, 8, 128, 2048)
+        max_tokens=3000,
+        cudagraph_capture_sizes=[1, 2, 24, 128],
+    ) == (1, 2, 4, 8, 16, 24, 32, 64, 128, 256, 512, 1024, 2048, 3000)
 
 
 @pytest.mark.parametrize("is_embedding", [False, True])
@@ -172,6 +174,46 @@ def test_b12x_mxfp8_warmup_unit(monkeypatch) -> None:
     assert [kwargs["expected_m"] for _, kwargs in calls] == [1, 8]
 
 
+def test_b12x_mxfp8_warmup_unit_with_prequantized_rows(monkeypatch) -> None:
+    """A layer a producer hands MXFP8 rows also warms their GEMM."""
+    import vllm.model_executor.kernels.linear.mxfp8.b12x as b12x_mod
+
+    calls = []
+    monkeypatch.setattr(
+        b12x_mod,
+        "_import_b12x_mxfp8",
+        lambda: SimpleNamespace(
+            mm=lambda *args, **kwargs: calls.append((args, kwargs))
+        ),
+    )
+    monkeypatch.setattr(
+        b12x_mod,
+        "current_stream",
+        lambda: SimpleNamespace(cuda_stream=object()),
+    )
+    packed_weight = SimpleNamespace(
+        in_features=128,
+        padded_in_features=128,
+        out_features=256,
+        weight=SimpleNamespace(values=torch.empty(1)),
+    )
+    layer = SimpleNamespace(
+        b12x_mxfp8_packed_weight=packed_weight, prequantized_input=True
+    )
+    kernel = object.__new__(B12xMxfp8LinearKernel)
+
+    unit = kernel.get_b12x_warmup_unit(layer, (8,), torch.bfloat16)
+    unit.compile()
+
+    (plain, _), (rows, kwargs) = calls
+    codes, scales = rows[0]
+    assert plain[0].dtype == torch.bfloat16
+    assert codes.dtype == torch.float8_e4m3fn and codes.shape == (8, 128)
+    assert scales.dtype == torch.uint8 and scales.shape == (8, 4)
+    assert kwargs["out_dtype"] == torch.bfloat16 and kwargs["expected_m"] == 8
+    assert cast(tuple, unit.key)[-1] is True
+
+
 def test_b12x_tensor_fp8_warmup_unit(monkeypatch) -> None:
     import vllm.model_executor.kernels.linear.scaled_mm.b12x as b12x_mod
 
@@ -233,8 +275,14 @@ def test_b12x_warmup_deduplicates_registered_signatures(monkeypatch) -> None:
         scans += 1
         return iter(layers)
 
+    # The drafter's layers sit outside the target model's module tree.
+    drafter_layers = [
+        SimpleNamespace(name="draft", shape=(512, 256), b12x_warmup_provider=provider),
+        SimpleNamespace(name="shared", shape=(128, 256), b12x_warmup_provider=provider),
+    ]
     worker = SimpleNamespace(
         get_model=lambda: SimpleNamespace(modules=modules),
+        get_draft_model=lambda: SimpleNamespace(modules=lambda: iter(drafter_layers)),
         scheduler_config=SimpleNamespace(
             max_num_batched_tokens=8,
             max_num_scheduled_tokens=32,
@@ -262,5 +310,6 @@ def test_b12x_warmup_deduplicates_registered_signatures(monkeypatch) -> None:
     assert calls == [
         ("first", (1, 2, 4, 8, 16, 32), torch.bfloat16),
         ("second", (1, 2, 4, 8, 16, 32), torch.bfloat16),
+        ("draft", (1, 2, 4, 8, 16, 32), torch.bfloat16),
     ]
     assert synchronized == [True]

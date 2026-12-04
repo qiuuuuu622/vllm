@@ -182,7 +182,7 @@ def check_global_scales(stock: StockNvfp4, group: dist.ProcessGroup) -> str | No
     world = dist.get_world_size(group)
     local = torch.cat([stock.a1_gscale, stock.a2_gscale]).view(torch.int32)
     gathered = torch.empty((world, 2), dtype=torch.int32, device=local.device)
-    dist.all_gather_into_tensor(gathered, local.contiguous(), group=group)
+    dist.all_gather_single(gathered, local.contiguous(), group=group)
     if not bool((gathered == gathered[0]).all()):
         return "the experts' global input scales differ across ranks"
     return None
@@ -226,7 +226,7 @@ def reshard_nvfp4(
     scalars = []
     for local in (stock.g1_alphas, stock.g1_scale_c, stock.g2_alphas):
         gathered = torch.empty((num_experts,), dtype=torch.float32, device=device)
-        dist.all_gather_into_tensor(gathered, local, group=group)
+        dist.all_gather_single(gathered, local, group=group)
         scalars.append(gathered)
     w13, w13_sf, w2, w2_sf = out
     g1_alphas, g1_scale_c, g2_alphas = scalars

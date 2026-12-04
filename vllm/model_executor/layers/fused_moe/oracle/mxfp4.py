@@ -972,6 +972,9 @@ def mxfp4_round_up_hidden_size_and_intermediate_size(
     ):
         intermediate_size = round_up(intermediate_size, 128)
         hidden_size = round_up(hidden_size, 128)
+    elif backend == Mxfp4MoeBackend.HUMMING and envs.VLLM_HUMMING_MOE_PAD_N < 256:
+        # Humming pads its kernel tiles itself; the weights need whole MX blocks.
+        intermediate_size = round_up(intermediate_size, OCP_MX_BLOCK_SIZE)
     elif current_platform.is_rocm():
         from vllm.platforms.rocm import get_cdna_version
 
@@ -1649,6 +1652,26 @@ def convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
         raise ValueError(
             f"Unsupported mxfp4_backend: {mxfp4_backend}: "
             f"should be one of: {list(Mxfp4MoeBackend)}."
+        )
+
+
+def prepare_pre_processed_mxfp4_moe_layer(
+    mxfp4_backend: Mxfp4MoeBackend,
+    layer: torch.nn.Module,
+    activation_key: QuantKey | None = None,
+) -> None:
+    """Rebuild backend-specific metadata for pre-processed MXFP4 MoE weights
+    without converting or repacking tensors."""
+    if mxfp4_backend == Mxfp4MoeBackend.HUMMING:
+        from vllm.model_executor.layers.quantization.utils.humming import (
+            prepare_humming_moe_configs_for_pre_processed,
+        )
+
+        prepare_humming_moe_configs_for_pre_processed(
+            layer,
+            quant_config={"quant_method": "mxfp4"},
+            input_schema=_humming_input_schema(activation_key),
+            allow_input_schema_fallback=False,
         )
 
 

@@ -335,7 +335,7 @@ class _AllGatherDualNormKernel:
         column = Int64(fragment) * VEC_BF16
         row_element = Int64(token) * HIDDEN + column
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         if const_expr(self.tree):
             mbar = smem.allocate_array(cutlass.Int64, num_elems=2)
             buf = smem.allocate_tensor(

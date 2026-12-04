@@ -4,12 +4,18 @@
 from __future__ import annotations
 
 import functools
+import os
 from collections.abc import Callable
 from functools import cache
 from typing import TYPE_CHECKING, Any
 
+import vllm.envs as envs
 from vllm.platforms import current_platform
 from vllm.utils.import_utils import has_tilelang
+
+os.environ.setdefault(
+    "TILELANG_CACHE_DIR", os.path.join(envs.VLLM_CACHE_ROOT, "tilelang")
+)
 
 if TYPE_CHECKING or current_platform.is_cuda():
     if not has_tilelang():
@@ -54,7 +60,6 @@ def _get_pass_configs() -> dict[Any, Any]:
     _ensure_tilelang_imported()
     pass_configs: dict[Any, Any] = {
         tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
-        tilelang.PassConfigKey.TL_DISABLE_TMA_LOWER: True,
     }
     if current_platform.is_cuda():
         pass_configs[tilelang.PassConfigKey.TL_PTXAS_REGISTER_USAGE_LEVEL] = 10

@@ -280,7 +280,7 @@ class Qwen3DSparkForCausalLM(DFlashQwen3ForCausalLM):
         # Markov bias in draft space, then remaps via map_draft_to_target.
         return self.logits_processor(self.lm_head, hidden_states)
 
-    def compute_draft_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """This TP rank's vocab shard of compute_draft_logits, not gathered."""
         return self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
 

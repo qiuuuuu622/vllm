@@ -2,24 +2,31 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import inspect
-from functools import partial
 from types import SimpleNamespace
 
 import pytest
 import torch
 
 import vllm.model_executor.layers.sparse_attn_indexer as sparse_indexer
+import vllm.model_executor.layers.sparse_indexer.decode as decode
+import vllm.model_executor.layers.sparse_indexer.prefill as prefill
+import vllm.model_executor.layers.sparse_indexer.runtime as runtime
 import vllm.models.deepseek_v32.attention as deepseek_attention
 from vllm.config import CUDAGraphMode
+from vllm.model_executor.kernels.attention.dsa.candidate_blocks import (
+    select_candidate_blocks,
+)
 from vllm.model_executor.layers.attention.mla_attention import (
     MLAAttention,
 )
 from vllm.models.deepseek_v32 import attention as deepseek_v32_attention
 from vllm.models.deepseek_v32.attention import DeepseekV32Attention
 from vllm.v1.attention.backends.mla.indexer import (
+    DeepSeekV32IndexerDecodeMetadata,
     DeepseekV32IndexerMetadata,
     DeepseekV32IndexerPrefillChunkMetadata,
     DeepseekV32IndexerPrefillMetadata,
+    padded_decode_seq_lens,
 )
 from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
 
@@ -175,7 +182,7 @@ def test_short_prefill_updates_k_cache_before_scoring_decision(
     observed: dict[str, object] = {}
 
     monkeypatch.setattr(
-        sparse_indexer,
+        runtime,
         "get_forward_context",
         lambda: SimpleNamespace(
             attn_metadata={
@@ -197,9 +204,7 @@ def test_short_prefill_updates_k_cache_before_scoring_decision(
     def record_cache_update(k, kv_cache, slots, block_size, scale_fmt):
         observed.update(k=k.clone(), slots=slots)
 
-    monkeypatch.setattr(
-        sparse_indexer.ops, "indexer_k_quant_and_cache", record_cache_update
-    )
+    monkeypatch.setattr(runtime.ops, "indexer_k_quant_and_cache", record_cache_update)
 
     class ScoringReached(Exception):
         pass
@@ -212,9 +217,9 @@ def test_short_prefill_updates_k_cache_before_scoring_decision(
     def scoring_decode(*args):
         raise ScoringReached
 
-    monkeypatch.setattr(sparse_indexer, "current_workspace_manager", scoring_trigger)
+    monkeypatch.setattr(prefill, "current_workspace_manager", scoring_trigger)
     monkeypatch.setattr(
-        sparse_indexer,
+        decode,
         "kv_cache_as_quant_view",
         scoring_decode,
     )
@@ -225,7 +230,7 @@ def test_short_prefill_updates_k_cache_before_scoring_decision(
 
     def run_indexer():
         assert DeepseekV32Attention.supports_dense_mha_prefill
-        return sparse_indexer.sparse_attn_indexer(
+        return runtime.sparse_attn_indexer(
             hidden_states,
             INDEXER_LAYER,
             torch.empty(1),
@@ -359,7 +364,7 @@ def test_rocm_short_prefill_skips_indexer_q_and_scoring(
         skip_topk=False,
         use_pcp=False,
         _dense_mha_metadata_layer_name="" if batch_kind == "disabled" else MLA_LAYER,
-        _use_sparse_mha=partial(MLAAttention._use_sparse_mha, None),
+        _use_sparse_mha=MLAAttention._use_sparse_mha,
         indexer_rope_emb=SimpleNamespace(cos_sin_cache=None),
         rotary_emb=SimpleNamespace(cos_sin_cache=None),
         q_a_layernorm=SimpleNamespace(weight=None, variance_epsilon=1e-6),
@@ -434,7 +439,7 @@ def test_skipped_k_cache_insert_accepts_no_k(
         slot_mapping=torch.empty(0, dtype=torch.long),
     )
     monkeypatch.setattr(
-        sparse_indexer,
+        runtime,
         "get_forward_context",
         lambda: SimpleNamespace(
             attn_metadata={INDEXER_LAYER: indexer_metadata},
@@ -446,7 +451,7 @@ def test_skipped_k_cache_insert_accepts_no_k(
     )
 
     topk_indices = torch.full((1, 2048), 17, dtype=torch.int32)
-    result = sparse_indexer.sparse_attn_indexer(
+    result = runtime.sparse_attn_indexer(
         torch.empty(1, 1),
         INDEXER_LAYER,
         torch.empty(1),
@@ -469,6 +474,273 @@ def test_skipped_k_cache_insert_accepts_no_k(
 
     assert result is topk_indices
     assert torch.all(topk_indices == -1)
+
+
+def _pack_reference(x, lengths, pad_value=float("-inf")):
+    out = x.new_full((lengths.numel(), int(lengths.max()), *x.shape[1:]), pad_value)
+    start = 0
+    for row, length in enumerate(lengths.tolist()):
+        out[row, :length] = x[start : start + length]
+        start += length
+    return out
+
+
+def test_padded_decode_packs_weights_like_q(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A prefill chunk shorter than the decode threshold is counted as a
+    decode, so the decode rows are ragged and Q is packed to (B, next_n). The
+    paged logits kernel reads weights by the same padded row, so the weights
+    must be packed with Q rather than sliced to B * next_n real tokens."""
+    decode_lens = torch.tensor([1, 3, 2], dtype=torch.int32)
+    num_decode_tokens, num_heads, head_dim = int(decode_lens.sum()), 4, 8
+    # The step is padded past the decode tokens (e.g. to a CUDA graph size).
+    num_tokens = num_decode_tokens + 3
+    # Token t has Q filled with t and weights t * num_heads + head.
+    q = torch.arange(num_tokens, dtype=torch.float32)
+    q = q.view(-1, 1, 1).expand(-1, num_heads, head_dim).contiguous()
+    weights = torch.arange(num_tokens * num_heads, dtype=torch.float32)
+    weights = weights.view(num_tokens, num_heads)
+    metadata = make_indexer_metadata(
+        num_decodes=decode_lens.numel(),
+        num_decode_tokens=num_decode_tokens,
+        num_prefills=0,
+        num_prefill_tokens=0,
+        slot_mapping=torch.zeros(num_decode_tokens, dtype=torch.long),
+    )
+    metadata.decode = DeepSeekV32IndexerDecodeMetadata(
+        block_table=torch.zeros(decode_lens.numel(), 1, dtype=torch.int32),
+        seq_lens=torch.full((decode_lens.numel(), 3), 64, dtype=torch.int32),
+        decode_lens=decode_lens,
+        requires_padding=True,
+        schedule_metadata=torch.empty(0, dtype=torch.int32),
+    )
+    monkeypatch.setattr(
+        runtime,
+        "get_forward_context",
+        lambda: SimpleNamespace(
+            attn_metadata={INDEXER_LAYER: metadata},
+            cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE,
+        ),
+    )
+    monkeypatch.setattr(
+        sparse_indexer.current_platform, "fp8_dtype", lambda: torch.float16
+    )
+    monkeypatch.setattr(
+        sparse_indexer.current_platform,
+        "is_device_capability_family",
+        lambda *_: False,
+    )
+    monkeypatch.setattr(sparse_indexer.current_platform, "is_xpu", lambda: False)
+    monkeypatch.setattr(decode, "kv_cache_as_quant_view", lambda kv_cache, *_: kv_cache)
+    monkeypatch.setattr(
+        decode,
+        "mqa_logits_mx_inputs",
+        lambda q, q_scale, weights, logits_dtype: (q_scale, weights),
+    )
+    monkeypatch.setattr(decode, "pack_seq_triton", _pack_reference)
+
+    class LogitsReached(Exception):
+        pass
+
+    observed: dict[str, torch.Tensor] = {}
+
+    def record_logits_inputs(q_and_scale, kv_cache, weights, *args, **kwargs):
+        observed.update(q=q_and_scale[0], weights=weights)
+        raise LogitsReached
+
+    monkeypatch.setattr(decode, "fp8_fp4_paged_mqa_logits", record_logits_inputs)
+
+    with pytest.raises(LogitsReached):
+        runtime.sparse_attn_indexer(
+            torch.empty(num_tokens, 1),
+            INDEXER_LAYER,
+            torch.empty(1),
+            q,
+            None,
+            None,
+            weights,
+            128,
+            "ue8m0",
+            2048,
+            head_dim,
+            4096,
+            4096,
+            torch.empty(num_tokens, 2048, dtype=torch.int32),
+            True,
+            False,
+            False,
+            "",
+        )
+
+    padded_q, padded_weights = observed["q"], observed["weights"]
+    batch_size, next_n = padded_q.shape[:2]
+    assert padded_weights.shape == (batch_size * next_n, num_heads)
+    torch.testing.assert_close(
+        padded_weights.view(batch_size, next_n, num_heads),
+        _pack_reference(weights[:num_decode_tokens], decode_lens, pad_value=0),
+    )
+    valid = torch.arange(next_n) < decode_lens.unsqueeze(1)
+    row_tokens = padded_weights.view(batch_size, next_n, num_heads)[..., 0]
+    torch.testing.assert_close(
+        row_tokens[valid] / num_heads, padded_q[..., 0, 0][valid]
+    )
+
+
+def test_padded_decode_seq_lens_follow_each_request() -> None:
+    """Each request's tokens sit left-aligned in the padded layout: token j of
+    a request with L KV tokens and d decode tokens attends to L - d + j + 1,
+    and the padding slots after d attend to none."""
+    seq_lens = torch.tensor([100, 50, 3], dtype=torch.int32)
+    decode_lens = torch.tensor([1, 6, 5], dtype=torch.int32)
+    out = torch.full((3, 6), -7, dtype=torch.int32)
+    padded_decode_seq_lens(
+        seq_lens, decode_lens, torch.arange(6, dtype=torch.int32), out
+    )
+    assert out.tolist() == [
+        [100, 0, 0, 0, 0, 0],
+        [45, 46, 47, 48, 49, 50],
+        # Shorter context than decode tokens clamps at 0 (padding requests).
+        [0, 0, 1, 2, 3, 0],
+    ]
+
+
+@pytest.mark.parametrize("candidate_write", [True, False])
+def test_padded_decode_writes_only_its_tokens_rows(
+    monkeypatch: pytest.MonkeyPatch, candidate_write: bool
+) -> None:
+    """The padded decode scores B * next_n rows, more than its tokens. Its
+    top-k and candidates must land on the decode tokens' rows only: the rows
+    after them belong to the step's prefill or to the next microbatch."""
+    decode_lens = torch.tensor([1, 3, 2], dtype=torch.int32)
+    num_decode_tokens, num_heads, head_dim, topk = int(decode_lens.sum()), 4, 8, 16
+    # One prefill row; the padded decode (3 x 3 rows) reaches past the step.
+    num_tokens = num_decode_tokens + 1
+    num_padded, num_candidates = 3 * 3, 5
+    metadata = make_indexer_metadata(
+        num_decodes=decode_lens.numel(),
+        num_decode_tokens=num_decode_tokens,
+        num_prefills=0,
+        num_prefill_tokens=0,
+        slot_mapping=torch.zeros(num_decode_tokens, dtype=torch.long),
+    )
+    metadata.decode = DeepSeekV32IndexerDecodeMetadata(
+        block_table=torch.zeros(decode_lens.numel(), 1, dtype=torch.int32),
+        seq_lens=torch.full((decode_lens.numel(), 3), 64, dtype=torch.int32),
+        decode_lens=decode_lens,
+        requires_padding=True,
+        schedule_metadata=torch.empty(0, dtype=torch.int32),
+    )
+    monkeypatch.setattr(
+        runtime,
+        "get_forward_context",
+        lambda: SimpleNamespace(
+            attn_metadata={INDEXER_LAYER: metadata},
+            cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE,
+        ),
+    )
+    monkeypatch.setattr(
+        sparse_indexer.current_platform, "fp8_dtype", lambda: torch.float16
+    )
+    monkeypatch.setattr(
+        sparse_indexer.current_platform,
+        "is_device_capability_family",
+        lambda *_: False,
+    )
+    monkeypatch.setattr(sparse_indexer.current_platform, "is_xpu", lambda: False)
+    monkeypatch.setattr(decode, "kv_cache_as_quant_view", lambda kv_cache, *_: kv_cache)
+    monkeypatch.setattr(
+        decode,
+        "mqa_logits_mx_inputs",
+        lambda q, q_scale, weights, logits_dtype: (q_scale, weights),
+    )
+    monkeypatch.setattr(decode, "pack_seq_triton", _pack_reference)
+    monkeypatch.setattr(
+        decode,
+        "fp8_fp4_paged_mqa_logits",
+        lambda *args, **kwargs: torch.zeros(num_padded, 64),
+    )
+    monkeypatch.setattr(decode, "as_fp32_logits", lambda logits, _: logits)
+
+    def mark_rows(rows: torch.Tensor) -> None:
+        # Padded row r of the [B, next_n] layout gets r + 1000.
+        rows.copy_(1000 + torch.arange(rows.shape[0]).unsqueeze(1).expand_as(rows))
+
+    consumed: dict[str, torch.Tensor] = {}
+
+    def select(logits, _, vis, width, block_size, candidates, *args, **kwargs):
+        mark_rows(candidates)
+
+    def mask(logits, _, vis, candidates, *args, **kwargs):
+        consumed["candidates"] = candidates.clone()
+
+    monkeypatch.setattr(decode, "_select_candidate_blocks", select)
+    monkeypatch.setattr(decode, "_apply_candidate_mask", mask)
+
+    class FakeTopk:
+        def takes_bf16_logits(self, *args) -> bool:
+            return True
+
+        def __call__(self, logits, seq_lens, next_n, topk_indices, *args) -> None:
+            mark_rows(topk_indices)
+
+    for _indexer_module in (prefill, decode):
+        monkeypatch.setattr(_indexer_module, "get_indexer_topk", lambda _: FakeTopk())
+
+    # The step's rows (decode, then prefill), then the next microbatch's.
+    topk_buffer = torch.full((num_tokens + 4, topk), -5, dtype=torch.int32)
+    candidates = torch.full((num_tokens + 4, num_candidates), -9, dtype=torch.int32)
+    # A consumer layer reads the candidates its source layer wrote per token.
+    candidates[:num_decode_tokens] = torch.arange(num_decode_tokens).unsqueeze(1)
+    runtime.sparse_attn_indexer(
+        torch.empty(num_tokens, 1),
+        INDEXER_LAYER,
+        torch.empty(1),
+        torch.zeros(num_tokens, num_heads, head_dim),
+        None,
+        None,
+        torch.zeros(num_tokens, num_heads),
+        128,
+        "ue8m0",
+        topk,
+        head_dim,
+        4096,
+        4096,
+        topk_buffer,
+        True,
+        False,
+        False,
+        "",
+        candidate_blocks=candidates,
+        candidate_block_size=64,
+        candidate_write=candidate_write,
+    )
+
+    # Token rows in the padded layout: request 0 row 0, request 1 rows 3-5,
+    # request 2 rows 6-7.
+    padded_rows = torch.tensor([0, 3, 4, 5, 6, 7])
+    expected = (1000 + padded_rows).unsqueeze(1)
+    assert torch.equal(topk_buffer[:num_decode_tokens], expected.expand(-1, topk))
+    # The step's own rows are cleared first; the next microbatch's stay.
+    assert torch.all(topk_buffer[num_decode_tokens:num_tokens] == -1)
+    assert torch.all(topk_buffer[num_tokens:] == -5)
+    assert torch.all(candidates[num_decode_tokens:] == -9)
+    if candidate_write:
+        assert torch.equal(
+            candidates[:num_decode_tokens], expected.expand(-1, num_candidates)
+        )
+    else:
+        # The consumer sees each token's candidates on its padded row and
+        # zeros on the padding rows.
+        packed = torch.zeros(num_padded, num_candidates, dtype=torch.int32)
+        packed[padded_rows] = torch.arange(num_decode_tokens, dtype=torch.int32)[
+            :, None
+        ].expand(-1, num_candidates)
+        assert torch.equal(consumed["candidates"], packed)
+        assert torch.equal(
+            candidates[:num_decode_tokens],
+            torch.arange(num_decode_tokens, dtype=torch.int32)[:, None].expand(
+                -1, num_candidates
+            ),
+        )
 
 
 @pytest.mark.parametrize("fp8_query", [False, True])
@@ -566,14 +838,12 @@ def test_select_candidate_blocks_tolerates_empty_rows():
     row_ke = torch.tensor([40, 0, 17], device="cuda")
     out = torch.empty(3, topk_blocks, dtype=torch.int32, device="cuda")
 
-    sparse_indexer._select_candidate_blocks(
-        logits, row_ks, row_ke, topk_blocks, block_size, out
-    )
+    select_candidate_blocks(logits, row_ks, row_ke, topk_blocks, block_size, out)
 
     assert out[1].tolist() == [-1, -1, -1]
-    assert out[0, 0].item() == 4 and 0 in out[0].tolist()  # newest block pinned
-    assert out[2, 0].item() == 2 and 1 in out[2].tolist()
-    assert (out[0] >= 0).all() and (out[2, :2] >= 0).all()
+    assert {4, 0} <= set(out[0].tolist())  # newest block pinned
+    assert {2, 1} <= set(out[2].tolist())
+    assert (out[0] >= 0).all() and (out[2] >= 0).sum() >= 2
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -586,7 +856,7 @@ def test_candidate_selection_keeps_valid_blocks_with_nan_scores(score, start):
     lengths = torch.tensor([0, 17, 35], device="cuda", dtype=torch.int32)
     out = torch.empty(3, 8, device="cuda", dtype=torch.int32)
 
-    sparse_indexer._select_candidate_blocks(logits, starts, starts + lengths, 8, 8, out)
+    select_candidate_blocks(logits, starts, starts + lengths, 8, 8, out)
 
     for row, count in enumerate([0, 3, 5]):
         valid = out[row][out[row] >= 0].sort().values
@@ -606,10 +876,13 @@ def test_candidate_selection_keeps_valid_blocks_with_nan_scores(score, start):
         (32768, 8, 2048, True),
     ],
 )
+@pytest.mark.parametrize("strided", [True, False])
 def test_candidate_kernels_preserve_packed_bounds_and_padding(
-    width, block_size, k, decode
+    width, block_size, k, decode, strided
 ):
-    """Preserve top-k ties, newest blocks, empty rows and candidate clamping."""
+    """Preserve top-k ties, newest blocks, empty rows and candidate clamping;
+    the mask stops at each row's end. A contiguous output may list a row's
+    candidates in any order."""
     from vllm.model_executor.kernels.attention.dsa.candidate_blocks import (
         apply_candidate_mask,
         select_candidate_blocks,
@@ -646,9 +919,16 @@ def test_candidate_kernels_preserve_packed_bounds_and_padding(
     expected[:, : top.indices.shape[1]] = torch.where(
         top.values != -torch.inf, top.indices, -1
     ).int()
-    actual = torch.empty(rows, k * 2, device="cuda", dtype=torch.int32)[:, ::2]
-    select_candidate_blocks(logits, starts, ends, k, block_size, actual, repeat)
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    if strided:
+        actual = torch.empty(rows, k * 2, device="cuda", dtype=torch.int32)[:, ::2]
+        select_candidate_blocks(logits, starts, ends, k, block_size, actual, repeat)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    else:
+        actual = torch.empty(rows, k, device="cuda", dtype=torch.int32)
+        select_candidate_blocks(logits, starts, ends, k, block_size, actual, repeat)
+        torch.testing.assert_close(
+            actual.sort(dim=1).values, expected.sort(dim=1).values, rtol=0, atol=0
+        )
 
     candidates = actual.clone()
     candidates[:, 0] = nblocks + 10
@@ -667,7 +947,8 @@ def test_candidate_kernels_preserve_packed_bounds_and_padding(
         reduce="amax",
         include_self=True,
     )
-    reference = logits.masked_fill((keep == 0) | ~valid, -torch.inf)
+    live = cols < ke[:, None]
+    reference = logits.masked_fill(((keep == 0) | ~valid) & live, -torch.inf)
     apply_candidate_mask(logits, starts, ends, candidates, block_size, repeat)
     torch.testing.assert_close(logits, reference, rtol=0, atol=0, equal_nan=True)
     graph = torch.cuda.CUDAGraph()
@@ -679,7 +960,7 @@ def test_candidate_kernels_preserve_packed_bounds_and_padding(
         logits.fill_(3.0)
         graph.replay()
         keep = valid & (block >= 0) & ((cols - ks[:, None]) // block_size == block)
-        reference = torch.where(keep, 3.0, -torch.inf)
+        reference = torch.where(keep | ~live, 3.0, -torch.inf)
         torch.testing.assert_close(logits, reference, rtol=0, atol=0)
 
 
@@ -1523,14 +1804,14 @@ def test_candidate_indexer_matches_dense(
             with monkeypatch.context() as memory_check:
                 if batch_kind == "full_prefill":
                     memory_check.setenv("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "1")
-                    dense_logits = sparse_indexer.fp8_fp4_mqa_logits
+                    dense_logits = prefill.fp8_fp4_mqa_logits
 
                     def record_live_memory(*args, **kwargs):
                         live_before_window.append(torch.accelerator.memory_allocated())
                         return dense_logits(*args, **kwargs)
 
                     memory_check.setattr(
-                        sparse_indexer, "fp8_fp4_mqa_logits", record_live_memory
+                        prefill, "fp8_fp4_mqa_logits", record_live_memory
                     )
                 expected = sparse_indexer.SparseAttnIndexer.forward_cuda(
                     indexer, hidden, q, None, weights

@@ -7,11 +7,16 @@ import time
 from typing import TYPE_CHECKING
 
 import numpy as np
+import torch
 
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds, EngineId
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransferResults
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
     NixlBaseConnectorWorker,
     _RegionPairs,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.direct_load import (
+    DirectLoadHolds,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     HB_NOTIF_PREFIX,
@@ -36,15 +41,150 @@ logger = init_logger(__name__)
 class NixlPullConnectorWorker(NixlBaseConnectorWorker):
     """Pull-specific (READ) worker logic."""
 
+    # Successful receives held for the next poll.
+    _early_recved: set[str] | None = None
+    _direct_loads_state: DirectLoadHolds | None = None
+
+    @property
+    def _direct_loads(self) -> DirectLoadHolds:
+        if self._direct_loads_state is None:
+            self._direct_loads_state = DirectLoadHolds()
+        return self._direct_loads_state
+
     def __init__(
         self,
         vllm_config: "VllmConfig",
         engine_id: str,
         kv_cache_config: "KVCacheConfig",
     ):
+        assert vllm_config.kv_transfer_config is not None
+        if (
+            vllm_config.kv_transfer_config.enable_early_recv
+            and vllm_config.parallel_config.pipeline_parallel_size > 1
+        ):
+            raise NotImplementedError(
+                "NixlConnector (pull) does not support enable_early_recv with "
+                "pipeline_parallel_size > 1."
+            )
         super().__init__(vllm_config, engine_id, kv_cache_config)
+        if self.kv_transfer_config.enable_early_recv:
+            self._early_recved = set()
         # Registration generation of each remote engine's loaded agent.
         self._remote_registration_generations: dict[EngineId, int] = {}
+
+    def _can_early_recv(self, req_id: str) -> bool:
+        if req_id in self._recv_failures or req_id in self._direct_loads.fallback_pulls:
+            return False
+        meta = self._recving_metadata[req_id]
+        assert meta.remote is not None and self.transfer_topo is not None
+        remote_info = self.transfer_topo.get_engine_info(meta.remote.engine_id)
+        # Receives that need post-processing are reported by the step.
+        return (
+            not self.use_host_buffer
+            and not self.enable_permute_local_kv
+            and not self.enable_heterogeneous_attn_post_process
+            and self.block_size == remote_info.remote_block_size
+            and self._physical_blocks_per_logical_kv_block
+            == remote_info.remote_physical_blocks_per_logical
+            and not any(meta.region_blocks_to_zero or ())
+        )
+
+    def _finish_recved(
+        self, done_recving: set[str], failed_recv_reqs: set[str]
+    ) -> None:
+        for req_id in failed_recv_reqs:
+            self._direct_loads.drop(req_id, report=True)
+        early = (
+            {r for r in done_recving - failed_recv_reqs if self._can_early_recv(r)}
+            if self._early_recved is not None
+            else set()
+        )
+        super()._finish_recved(done_recving, failed_recv_reqs)
+        if self._early_recved is not None:
+            self._early_recved.update(early)
+        self._post_direct_load_fallbacks()
+
+    def get_transfer_results(self) -> KVConnectorTransferResults:
+        # Pulls posted while collecting these results finish in a later step.
+        fallback_pulls = set(self._direct_loads.fallback_pulls)
+        results = super().get_transfer_results()
+        if self._early_recved is not None:
+            results.finished_recving.difference_update(self._early_recved)
+        if done := results.finished_recving & fallback_pulls:
+            self._direct_loads.finish_fallbacks(done, results.failed_recving)
+            results.finished_recving -= done
+            results.failed_recving -= done
+        return results
+
+    def resolve_direct_load(self, req_id: str, ok: bool) -> bool:
+        """Record the Mooncake outcome of a direct-decode split load. Returns
+        whether a failed Mooncake part is replaced by a whole-request pull,
+        reported by `pop_direct_load_fallbacks`."""
+        settle = self._direct_loads.resolve(req_id, ok)
+        if settle is None:
+            return False
+        self._apply_direct_load_settle(req_id, *settle)
+        self._post_direct_load_fallbacks()
+        return not ok
+
+    def pop_direct_load_fallbacks(self) -> KVConnectorTransferResults:
+        return self._direct_loads.pop_results()
+
+    def _apply_direct_load_settle(
+        self, req_id: str, settled: bool, fallback: ReqMeta | None
+    ) -> None:
+        if not settled:
+            return
+        if fallback is None:
+            super()._send_pending_recv_notifs(req_id)
+            return
+        # The whole-request pull reads the same remote ranks and carries the
+        # notifications that the NIXL part held.
+        self._pending_recv_notifs.pop(req_id, None)
+        fallback.local_physical_block_ids = self._logical_to_kernel_block_ids(
+            fallback.local_block_ids, self._physical_blocks_per_logical_kv_block
+        )
+        self._direct_loads.to_post.append((req_id, fallback))
+
+    def _post_direct_load_fallbacks(self) -> None:
+        if not self._direct_loads.to_post:
+            return
+        # The pull rewrites blocks whose receive post-processing may still run.
+        if torch.accelerator.is_available():
+            torch.accelerator.synchronize()
+        fallbacks, self._direct_loads.to_post = self._direct_loads.to_post, []
+        for req_id, meta in fallbacks:
+            self._recving_metadata[req_id] = meta
+            self._read_blocks_for_req(req_id, meta)
+
+    def _send_pending_recv_notifs(self, req_id: str) -> None:
+        if not self._direct_loads.holds(req_id):
+            super()._send_pending_recv_notifs(req_id)
+            return
+        self._apply_direct_load_settle(req_id, *self._direct_loads.on_nixl_done(req_id))
+
+    def has_pending_recving(self) -> bool:
+        return self._early_recved is not None and (
+            bool(self._early_recved)
+            or any(self._can_early_recv(r) for r in self._recving_transfers)
+        )
+
+    def poll_finished_recving(self) -> set[str]:
+        assert self._early_recved is not None
+        # Ineligible and failed requests stay untouched for ordinary collection.
+        eligible = [r for r in self._recving_transfers if self._can_early_recv(r)]
+        transfers = {r: self._recving_transfers.pop(r) for r in eligible}
+        done, failed = self._pop_done_transfers(transfers)
+        self._recving_transfers.update(transfers)
+        # Reads that may have overlapped the remote's lease expiry fail through
+        # the step output, like transfer failures.
+        failed |= self._get_lease_lapsed_recvs(done - failed)
+        self._recv_failures.update(failed)
+        if done := done - failed:
+            self._finish_recved(done, set())
+        finished = self._early_recved
+        self._early_recved = set()
+        return finished
 
     def start_load_kv(self, metadata: NixlConnectorMetadata):
         """Start loading by triggering non-blocking nixl_xfer.
@@ -59,6 +199,12 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             meta.local_physical_block_ids = self._logical_to_kernel_block_ids(
                 meta.local_block_ids, self._physical_blocks_per_logical_kv_block
             )
+            # A later entry for a held request (eg abort cleanup) supersedes it.
+            if self._direct_loads.holds(req_id):
+                self._direct_loads.drop(req_id, report=False)
+                self._pending_recv_notifs.pop(req_id, None)
+            if meta.fallback_local_block_ids is not None:
+                self._direct_loads.arm(req_id, meta)
             assert meta.remote is not None
             # Remote block IDs are kept logical here; expanded in
             # _read_blocks_for_req using the remote engine's phys ratio.
@@ -506,13 +652,21 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     awaiting_kvs=meta.awaiting_kvs,
                     region_pairs=stage.pairs,
                     remote_region_num_blocks=stage.region_num_blocks,
+                    remote_ssm_num_blocks=stage.ssm_num_blocks,
                     remote_agent=self._remote_agents[engine_id][
                         (stage.pp_rank, spec.remote_rank)
                     ],
                 ):
                     return
 
-        if self.use_mla and tp_ratio < 0 and len(read_specs) == 1:
+        if (
+            self.use_mla
+            and tp_ratio < 0
+            and len(read_specs) == 1
+            # A whole-request pull repeats a read whose sibling ranks were
+            # already notified.
+            and req_id not in self._direct_loads.fallback_pulls
+        ):
             # ..but we still need to notify the other remote ranks that we
             # have the blocks we need so they can update the request state.
             # Same thing for DCP (tp_size == dcp_size), so the raw tp_ratio already
@@ -551,6 +705,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         region_pairs: _RegionPairs,
         remote_region_num_blocks: list[int],
         remote_agent: str,
+        remote_ssm_num_blocks: int | None = None,
     ) -> bool:
         """Post a READ point-to-point xfer request from a single local worker to
         a single remote worker.
@@ -588,14 +743,17 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
 
         # Full prefix cache hit, or none of the blocks are in a cache group the
         # remote holds layers of: just notify P that we have the blocks we need.
-        read_keys = (
-            range(len(local_block_ids))
-            if self._has_mamba
-            else set(pairs.local if by_region else pairs.group)
-        )
+        read_keys = set(pairs.local if by_region else pairs.group)
         if not any(
             len(ids) > 0 and key in read_keys for key, ids in enumerate(local_block_ids)
         ):
+            if self._direct_loads.holds(request_id):
+                self._pending_recv_notifs.setdefault(request_id, []).append(
+                    (remote_agent, notif_id)
+                )
+                if awaiting_kvs:
+                    self._recving_transfers.setdefault(request_id, [])
+                return True
             # A full prefix cache hit is indicated with an empty list.
             try:
                 self.nixl_wrapper.send_notif(remote_agent, notif_msg=notif_id)
@@ -651,6 +809,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             region_num_blocks=remote_region_num_blocks,
             pairs=(pairs.remote, pairs.remote if by_region else pairs.group),
             ssm_regions=pairs.remote_ssm_regions,
+            ssm_num_blocks=remote_ssm_num_blocks,
         )
         local_block_descs_ids = self._compute_desc_ids(
             block_ids=local_block_ids,
@@ -659,6 +818,10 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             physical_blocks_per_logical=self._physical_blocks_per_logical_kv_block,
             region_num_blocks=self.region_num_blocks or None,
             pairs=(pairs.local, pairs.local if by_region else pairs.group),
+            ssm_num_blocks=(
+                self._ssm_num_blocks if self._has_decoupled_ssm_pool else None
+            ),
+            ssm_only_regions=self._decoupled_ssm_only_regions or None,
         )
 
         assert len(local_block_descs_ids) == len(remote_block_descs_ids)
@@ -679,13 +842,19 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     notif_id=notif_id,
                 )
                 return True
+            # P frees the blocks on this notification, sent once the request's
+            # reads finish (or its split load resolves). A notification attached
+            # to the READ keeps the transfer in progress until P's UCX worker
+            # handles it, so a busy producer would delay D's completion.
+            self._pending_recv_notifs.setdefault(request_id, []).append(
+                (remote_agent, notif_id)
+            )
             handle = self.nixl_wrapper.make_prepped_xfer(
                 "READ",
                 local_xfer_side_handle,
                 local_block_descs_ids,
                 remote_xfer_side_handle,
                 remote_block_descs_ids,
-                notif_msg=notif_id,
             )
 
             # Begin async xfer.

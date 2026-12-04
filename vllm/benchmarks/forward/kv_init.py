@@ -53,10 +53,10 @@ def zero_kv_blocks(
     kv_caches: dict[str, Any],
     attn_groups: list["AttentionGroup"],
     batch: BenchBatch,
-    num_blocks: int,
 ) -> None:
     for group in attn_groups:
         ranges = batch.group_block_ranges[group.kv_cache_group_id]
+        num_blocks = batch.group_num_blocks[group.kv_cache_group_id]
         for tensor in _group_tensors(kv_caches, group, num_blocks):
             dim, factor = _block_dim(tensor, num_blocks)
             for begin, end in ranges:
@@ -67,7 +67,6 @@ def touched_kv_views(
     kv_caches: dict[str, Any],
     attn_groups: list["AttentionGroup"],
     batch: BenchBatch,
-    num_blocks: int,
     dcp_size: int,
     lookahead: int = 0,
 ) -> list[torch.Tensor]:
@@ -78,6 +77,7 @@ def touched_kv_views(
     views = []
     for group in attn_groups:
         ranges = batch.group_block_ranges[group.kv_cache_group_id]
+        num_blocks = batch.group_num_blocks[group.kv_cache_group_id]
         block_size = kv_block_size(group.kv_cache_spec, dcp_size)
         for tensor in _group_tensors(kv_caches, group, num_blocks):
             dim, factor = _block_dim(tensor, num_blocks)

@@ -810,19 +810,19 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       "${CUTLASS_DIR}/examples/common"
   )
 
+  # The fused KDA and GDN decode kernels need only cp.async and BF16 math (with
+  # PDL on SM90+); their family-specific targets need CUDA 13.0.
   optional_cuda_sources(fused_kda_decode
-    ARCHS 13.0: 9.0a 10.0f 12.0f
+    ARCHS 9.0a 10.0af 10.3a 12.0af 12.1a
     SRCS "csrc/kimi_k3/fused_kda_decode_kernel.cu"
     DEFINES VLLM_ENABLE_FUSED_KDA_DECODE=1
     COMPILE_OPTIONS --use_fast_math
   )
 
-  # The fused GDN decode kernel needs only cp.async and BF16 math; only its
-  # family-specific targets need CUDA 13.0.
   optional_cuda_sources(fused_gdn_decode
     ARCHS
-      8.0 8.6 8.9 9.0a
-      13.0: 10.0f 11.0f 12.0f
+      8.0 8.6 8.9 9.0a 10.0af 10.3a 12.0af 12.1a
+      13.0: 11.0f
     SRCS
       "csrc/gdn/fused_gdn_decode_kernel.cu"
       "csrc/gdn/fused_gdn_decode_16bit_kernel.cu"

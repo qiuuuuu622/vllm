@@ -262,6 +262,8 @@ class Fp8PerTensorOnlineLinearMethod(OnlineLinearBase):
                     "Online FP8 backend cannot use pre-processed weights"
                 )
             layer.input_scale = None
+            if isinstance(self.fp8_linear, CutlassFP8ScaledMMLinearKernel):
+                self.fp8_linear.process_weights_after_loading(layer)
             layer._already_called_process_weights_after_loading = True
             return
 
@@ -520,6 +522,8 @@ class Fp8PtpcOnlineLinearMethod(OnlineLinearBase):
                     "Online FP8 backend cannot use pre-processed weights"
                 )
             layer.input_scale = None
+            if isinstance(self.fp8_linear, CutlassFP8ScaledMMLinearKernel):
+                self.fp8_linear.process_weights_after_loading(layer)
             expose_input_quant_key(layer, self.fp8_linear)
             layer._already_called_process_weights_after_loading = True
             return

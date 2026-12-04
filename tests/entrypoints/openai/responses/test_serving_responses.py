@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 import pytest_asyncio
 from openai.types.responses import (
+    ResponseErrorEvent,
     ResponseFunctionToolCall,
     ResponseOutputItemDoneEvent,
     ResponseOutputMessage,
@@ -70,8 +71,9 @@ from vllm.entrypoints.openai.responses.streaming_events import (
     StreamingState,
 )
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
-from vllm.inputs import tokens_input
+from vllm.inputs import mm_input, tokens_input
 from vllm.logprobs import Logprob as SampleLogprob
+from vllm.multimodal.inputs import MultiModalKwargsItems, PlaceholderRange
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.parser.harmony import ChunkResult, HarmonyParser, Segment
 from vllm.renderers import TokenizeParams
@@ -79,6 +81,7 @@ from vllm.renderers.online_renderer import (
     OnlineRenderer,
     _extract_allowed_tools_from_mcp_requests,
 )
+from vllm.renderers.prompt_reuse import encode_token_ids
 from vllm.sampling_params import SamplingParams
 from vllm.v1.metrics.stats import RequestStateStats
 
@@ -87,6 +90,7 @@ pytestmark = pytest.mark.skip_global_cleanup
 
 def _new_online_renderer() -> OnlineRenderer:
     renderer = OnlineRenderer.__new__(OnlineRenderer)
+    renderer.model_config = MockModelConfig()
     renderer.exclude_tools_when_tool_choice_none = False
     renderer.parser = None
     renderer.trust_request_chat_template = True
@@ -503,6 +507,7 @@ async def test_online_renderer_tool_search_output_follows_template(
 
 
 _REUSED_IDS = [10, 20, 30]
+_REUSED_PROMPT = {"token_ids": encode_token_ids(_REUSED_IDS)}
 _IMAGE_PART = {
     "type": "input_image",
     "image_url": "https://example.com/a.png",
@@ -513,9 +518,18 @@ _IMAGE_PART = {
 async def _render_responses_with_reuse(
     request, monkeypatch: pytest.MonkeyPatch, previous_messages=None
 ):
+    # A multimodal decode stage that receives the prompt KV.
+    renderer = MagicMock()
+    renderer.model_config = SimpleNamespace(
+        multimodal_config=SimpleNamespace(allow_missing_mm_embeddings=True),
+        uses_mrope=False,
+        is_hybrid=False,
+    )
+    renderer.config = SimpleNamespace(num_reprefillable_tokens=0)
+    renderer.get_mm_processor.return_value.info.allowed_mm_limits = {"image": 1}
     online_renderer = OnlineRenderer(
         model_config=MockModelConfig(),
-        renderer=MagicMock(),
+        renderer=renderer,
         request_logger=None,
         chat_template=None,
         chat_template_content_format="auto",
@@ -532,7 +546,7 @@ async def _render_responses_with_reuse(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("ids", [_REUSED_IDS, [1.5]])
+@pytest.mark.parametrize("prompt", [_REUSED_PROMPT, {"token_ids": "abc"}])
 @pytest.mark.parametrize(
     "request_input",
     [
@@ -558,12 +572,12 @@ async def _render_responses_with_reuse(
     ],
     ids=["input_image", "tool_output_image"],
 )
-async def test_responses_kv_transfer_prompt_token_ids_ignored_with_non_text_input(
-    request_input, ids, monkeypatch: pytest.MonkeyPatch
+async def test_responses_rendered_prompt_ignored_with_non_text_input(
+    request_input, prompt, monkeypatch: pytest.MonkeyPatch
 ):
     request = ResponsesRequest(
         input=request_input,
-        kv_transfer_params={"do_remote_prefill": True, "prompt_token_ids": ids},
+        kv_transfer_params={"do_remote_prefill": True, "rendered_prompt": prompt},
     )
 
     render_chat, _ = await _render_responses_with_reuse(request, monkeypatch)
@@ -573,11 +587,11 @@ async def test_responses_kv_transfer_prompt_token_ids_ignored_with_non_text_inpu
 
 
 @pytest.mark.asyncio
-async def test_responses_kv_transfer_prompt_token_ids_ignored_with_media_in_history(
+async def test_responses_rendered_prompt_ignored_with_media_in_history(
     monkeypatch: pytest.MonkeyPatch,
 ):
     request = ResponsesRequest(
-        input="next", kv_transfer_params={"prompt_token_ids": _REUSED_IDS}
+        input="next", kv_transfer_params={"rendered_prompt": _REUSED_PROMPT}
     )
 
     render_chat, _ = await _render_responses_with_reuse(
@@ -589,8 +603,94 @@ async def test_responses_kv_transfer_prompt_token_ids_ignored_with_media_in_hist
     render_chat.assert_awaited_once()
 
 
+_PROMPT_FEATURES = {
+    "mm_hashes": {"image": ["a"]},
+    "mm_placeholders": {"image": [{"offset": 1, "length": 2}]},
+}
+
+
 @pytest.mark.asyncio
-async def test_responses_kv_transfer_prompt_token_ids_kept_with_text_input(
+async def test_responses_rendered_prompt_reused_with_features(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """`features` let the decode stage skip rendering media."""
+    request = ResponsesRequest(
+        input=[
+            {
+                "role": "user",
+                "content": [{"type": "input_text", "text": "look"}, _IMAGE_PART],
+            }
+        ],
+        kv_transfer_params={
+            "rendered_prompt": {
+                "token_ids": encode_token_ids([7, 9, 9, 8]),
+                "features": _PROMPT_FEATURES,
+            }
+        },
+    )
+
+    render_chat, engine_input = await _render_responses_with_reuse(request, monkeypatch)
+
+    render_chat.assert_not_awaited()
+    assert engine_input["prompt_token_ids"] == [7, 9, 9, 8]
+    assert engine_input["mm_hashes"] == {"image": ["a"]}
+    assert engine_input["mm_placeholders"] == {
+        "image": [PlaceholderRange(offset=1, length=2)]
+    }
+    assert request.kv_transfer_params == {}
+
+
+@pytest.mark.asyncio
+async def test_responses_prefill_returns_rendered_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A prefill handing its KV over returns the prompt it rendered."""
+    engine_input = mm_input(
+        prompt_token_ids=[7, 9, 9, 8],
+        mm_kwargs=MultiModalKwargsItems({"image": [None]}),
+        mm_hashes={"image": ["a"]},
+        mm_placeholders={"image": [PlaceholderRange(offset=1, length=2)]},
+    )
+    output = _make_request_output("ok", [10], finish_reason="stop")
+    output.kv_transfer_params = {"remote_engine_id": "P"}
+
+    async def generate(*args, **kwargs):
+        yield output
+
+    serving = _make_serving_instance()
+    for name, mock in {
+        "_check_model": AsyncMock(return_value=None),
+        "_preflight": MagicMock(),
+        "_maybe_get_adapters": MagicMock(return_value=None),
+        "_validate_generator_input": MagicMock(return_value=None),
+        "_get_trace_headers": AsyncMock(return_value=None),
+        "_render_resolved_response_inputs": AsyncMock(
+            return_value=SimpleNamespace(messages=[], engine_input=engine_input)
+        ),
+    }.items():
+        monkeypatch.setattr(serving, name, mock)
+    monkeypatch.setattr(serving.models, "model_name", lambda lora: "test-model")
+    monkeypatch.setattr(
+        serving.online_renderer, "validate_chat_template", lambda **kwargs: None
+    )
+    monkeypatch.setattr(serving.engine_client, "generate", generate)
+    request = ResponsesRequest(input="hi", store=False, return_token_ids=True)
+
+    response = await serving._create_responses(request)
+
+    assert isinstance(response, ResponsesResponse)
+    assert response.prompt_token_ids == [7, 9, 9, 8]
+    assert response.kv_transfer_params == {
+        "remote_engine_id": "P",
+        "rendered_prompt": {
+            "token_ids": encode_token_ids([7, 9, 9, 8]),
+            "features": _PROMPT_FEATURES,
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_responses_rendered_prompt_kept_with_text_input(
     monkeypatch: pytest.MonkeyPatch,
 ):
     request = ResponsesRequest(
@@ -598,7 +698,7 @@ async def test_responses_kv_transfer_prompt_token_ids_kept_with_text_input(
             {"role": "user", "content": [{"type": "input_text", "text": "hi"}]},
             {"role": "assistant", "content": "ok"},
         ],
-        kv_transfer_params={"prompt_token_ids": _REUSED_IDS},
+        kv_transfer_params={"rendered_prompt": _REUSED_PROMPT},
     )
 
     _, engine_input = await _render_responses_with_reuse(request, monkeypatch)
@@ -1910,10 +2010,10 @@ async def test_responses_streaming_metrics_only_on_completed_event():
     )
 
 
-async def _stream_truncated_by_length(serving: OpenAIServingResponses):
+async def _stream_single_output(serving: OpenAIServingResponses, finish_reason: str):
     request = ResponsesRequest(input="hi", tools=[], stream=True, store=False)
     context = _make_simple_context_with_output(
-        "cut mid sen", [10, 20], finish_reason="length"
+        "cut mid sen", [10, 20], finish_reason=finish_reason
     )
 
     async def one_context():
@@ -1938,7 +2038,7 @@ async def test_responses_stream_truncated_by_length_reports_incomplete():
     """A max_output_tokens cut must end the stream with `response.incomplete`
     and mark the cut item `incomplete` in both `output_item.done` and the
     final response (#57998)."""
-    events = await _stream_truncated_by_length(_make_serving_instance())
+    events = await _stream_single_output(_make_serving_instance(), "length")
 
     item_done = [e for e in events if e.type == "response.output_item.done"]
     assert [e.item.status for e in item_done] == ["incomplete"]
@@ -1951,11 +2051,28 @@ async def test_responses_stream_truncated_by_length_reports_incomplete():
 
 
 @pytest.mark.asyncio
+async def test_responses_stream_generation_error_ends_with_error_event():
+    """A request that fails during generation must end the stream with an
+    `error` event instead of raising out of the SSE generator."""
+    events = await _stream_single_output(_make_serving_instance(), "error")
+
+    assert [e.type for e in events] == [
+        "response.created",
+        "response.in_progress",
+        "error",
+    ]
+    error = events[-1]
+    assert isinstance(error, ResponseErrorEvent)
+    assert (error.code, error.message) == ("500", "Internal server error")
+    assert error.sequence_number == 2
+
+
+@pytest.mark.asyncio
 async def test_background_stream_replay_stops_on_response_incomplete():
     """Replaying a stored background stream must end at `response.incomplete`
     as it does at `response.completed`, instead of waiting for more events."""
     serving = _make_serving_instance()
-    events = await _stream_truncated_by_length(serving)
+    events = await _stream_single_output(serving, "length")
     assert isinstance(events[-1], ResponseIncompleteEvent)
     serving.event_store["resp_bg"] = (deque(events), asyncio.Event())
 

@@ -194,6 +194,7 @@ def test_dcp_fine_hit_retention_uses_hash_alignment(
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
         num_hash_lookahead_tokens=1,
         mamba_partial_cache_hit=True,
+        mamba_retention_interval=0,
         mamba_shared_prefix_checkpoint=False,
         mamba_has_prefill_checkpoint_blocks=bool(checkpoint_blocks),
         mamba_prefill_checkpoint_alignment=16,
@@ -241,6 +242,62 @@ def test_dcp_fine_hit_retention_uses_hash_alignment(
     assert cached_states == ({expected} if expected else set())
 
 
+@pytest.mark.parametrize(
+    "full_block_size,mamba_block_size,prompt_tokens",
+    [(20, 4, 53), (960, 192, 2648), (960, 192, 1637)],
+)
+def test_resend_hits_when_attention_block_is_coarser_than_mamba(
+    full_block_size, mamba_block_size, prompt_tokens
+):
+    """A drafter with more KV per token than the target sizes the shared page,
+    so the target's attention block is a multiple of the Mamba block, which is
+    also the hash unit. Mamba state is checkpointed on its own block, never on
+    the coarse one: a resend must hit on the hash unit, not miss entirely."""
+    hash_block_size = mamba_block_size
+    manager = make_full_mamba_manager(
+        dcp_world_size=1,
+        hash_block_size=hash_block_size,
+        full_block_size=full_block_size,
+        mamba_block_size=mamba_block_size,
+        num_blocks=128,
+    )
+    # As `Scheduler.__init__` derives it.
+    mamba_partial_cache_hit = manager.coordinator.enable_partial_hash_hits
+    scheduler = SimpleNamespace(
+        block_size=full_block_size,
+        cache_config=SimpleNamespace(block_size=mamba_block_size),
+        hash_block_size=hash_block_size,
+        max_num_scheduled_tokens=8192,
+        scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
+        num_hash_lookahead_tokens=0,
+        mamba_partial_cache_hit=mamba_partial_cache_hit,
+        mamba_retention_interval=0,
+        mamba_shared_prefix_checkpoint=False,
+        mamba_has_prefill_checkpoint_blocks=False,
+        mamba_prefill_checkpoint_alignment=None,
+    )
+    tokens = list(range(prompt_tokens))
+    producer = make_request("producer", tokens, hash_block_size, sha256)
+    while producer.num_computed_tokens < prompt_tokens:
+        scheduled = Scheduler._mamba_block_aligned_split(
+            scheduler, producer, prompt_tokens - producer.num_computed_tokens
+        )
+        assert scheduled > 0
+        manager.new_step_starts()
+        assert manager.allocate_slots(producer, scheduled) is not None
+        producer.num_computed_tokens += scheduled
+    manager.free(producer)
+    manager.new_step_starts()
+
+    resend = make_request("resend", tokens, hash_block_size, sha256)
+    _, hit, _ = manager.get_computed_blocks(resend)
+    expected = get_reusable_prefix_length(
+        prompt_tokens, num_hash_lookahead_tokens=0, alignment_tokens=hash_block_size
+    )
+    assert expected % full_block_size != 0
+    assert hit == expected
+
+
 @pytest.mark.parametrize("dcp_world_size", [1, 4])
 def test_mamba_align_split_partial_tail_schedule(dcp_world_size: int):
     """Chunk ends with partial hits on: block-aligned chunks, one extra stop
@@ -260,6 +317,7 @@ def test_mamba_align_split_partial_tail_schedule(dcp_world_size: int):
         dcp_world_size=dcp_world_size,
         scheduler_block_size=scheduler_block_size,
         mamba_partial_cache_hit=True,
+        mamba_retention_interval=0,
         mamba_shared_prefix_checkpoint=False,
         mamba_has_prefill_checkpoint_blocks=False,
     )
@@ -308,6 +366,7 @@ def test_mamba_align_split_when_block_exceeds_scheduling_budget():
         num_hash_lookahead_tokens=0,
         hash_block_size=32,
         mamba_partial_cache_hit=False,
+        mamba_retention_interval=0,
         mamba_shared_prefix_checkpoint=False,
         mamba_has_prefill_checkpoint_blocks=False,
     )
@@ -349,6 +408,7 @@ def test_mamba_align_split_when_block_exceeds_long_prefill_threshold():
         num_hash_lookahead_tokens=0,
         hash_block_size=32,
         mamba_partial_cache_hit=False,
+        mamba_retention_interval=0,
         mamba_shared_prefix_checkpoint=False,
         mamba_has_prefill_checkpoint_blocks=False,
     )
@@ -644,6 +704,7 @@ def _mamba_split(request, num_new_tokens, num_local_computed_tokens):
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
         num_hash_lookahead_tokens=0,
         mamba_partial_cache_hit=True,
+        mamba_retention_interval=0,
         mamba_shared_prefix_checkpoint=False,
         mamba_has_prefill_checkpoint_blocks=True,
         mamba_prefill_checkpoint_alignment=16,
@@ -864,6 +925,92 @@ def test_prompt_end_checkpoint_survives_block_aligned_cache_count(prompt_len):
     assert num_computed == checkpoint_position
 
 
+def _make_coarse_mamba_manager():
+    """Hits align to the sliding-window block (64), coarser than Mamba (16)."""
+    kv_cache_config = KVCacheConfig(
+        num_blocks=32,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(
+                ["swa"],
+                AttentionSpec(
+                    block_size=64,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+                SlidingWindowManager.config(sliding_window=128),
+            ),
+            new_kv_cache_group(
+                ["mamba"],
+                MambaSpec(
+                    block_size=16,
+                    shapes=(1, 1),
+                    dtypes=(torch.float32,),
+                ),
+                MambaManager.config(
+                    enable_prefix_caching=True,
+                    num_prefill_checkpoint_blocks=1,
+                    prefill_checkpoint_alignment=16,
+                ),
+            ),
+        ],
+    )
+    manager = make_kv_cache_manager(
+        kv_cache_config=kv_cache_config,
+        max_model_len=8192,
+        enable_caching=True,
+        dcp_world_size=1,
+        scheduler_block_size=64,
+        hash_block_size=16,
+    )
+    assert not manager.coordinator.enable_partial_hash_hits
+    return manager
+
+
+@pytest.mark.parametrize("retention_interval", [None, 0])
+def test_coarse_prompt_end_checkpoint_is_offered_to_connector(retention_interval):
+    """`cache_blocks` gets a token count that stops at the last hit-aligned
+    boundary, below the checkpoint column. The prompt-end checkpoint keyed
+    there must still be offered to a KV connector, also when no chunk ends on
+    it.
+    """
+    manager = _make_coarse_mamba_manager()
+    manager.coordinator.retention_interval = retention_interval
+
+    request = make_request("producer", list(range(150)), 16, sha256)
+    assert manager.allocate_slots(request, request.num_tokens) is not None
+    mamba_blocks = manager.get_blocks(request.request_id).blocks[1]
+    # State@128 is exported into the column at index 8, not into block 7.
+    assert mamba_blocks[7].is_null
+    hit = manager.block_pool.get_cached_block(request.block_hashes[128 // 16 - 1], [1])
+    assert hit is not None
+    assert hit[0] is mamba_blocks[8]
+    assert drain_boundary_state_offloads(manager) == {
+        request.request_id: [(1, mamba_blocks[8].block_id, 128)]
+    }
+
+    # Offered once: the first decode step re-keys nothing.
+    request.num_computed_tokens = 150
+    request.append_output_token_ids(7)
+    manager.new_step_starts()
+    assert manager.allocate_slots(request, 1) is not None
+    assert drain_boundary_state_offloads(manager) == {}
+
+
+def test_coarse_transient_checkpoint_is_not_offered_to_connector():
+    """A mid-prompt checkpoint that sparse retention drops is evicted as
+    transient and must not reach a connector."""
+    manager = _make_coarse_mamba_manager()
+    manager.coordinator.retention_interval = 256
+
+    request = make_request("producer", list(range(400)), 16, sha256)
+    # The chunk ends mid-prompt; its checkpoint (128) is not retained.
+    assert manager.allocate_slots(request, 150) is not None
+    assert manager.block_pool.get_cached_block(request.block_hashes[7], [1]) is None
+    assert drain_boundary_state_offloads(manager) == {}
+
+
 @pytest.mark.parametrize("retention_interval,reserved", [(None, True), (0, False)])
 def test_intermediate_chunk_checkpoint_reserved_only_under_dense_retention(
     retention_interval, reserved
@@ -957,6 +1104,7 @@ def test_mid_block_resume_running_past_block_end_does_not_cache_it(case):
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
         num_hash_lookahead_tokens=0,
         mamba_partial_cache_hit=True,
+        mamba_retention_interval=0,
         mamba_shared_prefix_checkpoint=False,
         mamba_has_prefill_checkpoint_blocks=True,
         mamba_prefill_checkpoint_alignment=16,
@@ -2039,6 +2187,7 @@ def test_mamba_align_split_stops_at_hash_ready_boundary():
         num_hash_lookahead_tokens=1,
         hash_block_size=hash_block_size,
         mamba_partial_cache_hit=True,
+        mamba_retention_interval=0,
         mamba_shared_prefix_checkpoint=False,
         mamba_has_prefill_checkpoint_blocks=False,
     )

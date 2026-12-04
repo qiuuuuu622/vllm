@@ -3,11 +3,13 @@
 """Connect loaded Qwen4Exp QSA modules to their kernel-owned warmup."""
 
 import sys
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 import torch
 
 from vllm.logger import init_logger
+from vllm.model_executor.warmup.scheduler import schedule_warmup_items_for_rank
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu_worker import Worker
@@ -42,6 +44,9 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
         )
         return runner.block_tables.input_block_tables[group_id]
 
+    from vllm.models.qwen4_exp.nvidia.ops.qsa import (
+        warmup_qsa_sparse_paged_attention,
+    )
     from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import (
         qsa_prefill_logits_width,
         use_gvr2_topk,
@@ -51,22 +56,28 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
 
     k_cache = indexer.compressed_key_cache.kv_cache
     assert k_cache.numel()
-    profiles = warmup_qsa_mqa_paged_decode(
-        k_cache,
-        block_table_for(indexer.compressed_key_cache.prefix),
-        num_heads=indexer.index_n_heads,
-        head_dim=indexer.index_head_dim,
-        max_decode_query_len=runner.decode_query_len,
-        max_num_reqs=runner.max_num_reqs,
-        max_num_batched_tokens=runner.max_num_tokens,
-    )
-    logger.info("Warmed up Qwen4Exp QSA decode kernels: %s.", profiles)
+    kv_cache = owner.kv_cache
+    assert kv_cache.numel()
+    indexer_block_table = block_table_for(indexer.compressed_key_cache.prefix)
+    attn_block_table = block_table_for(owner.layer_name)
+
+    def _warm_mqa_decode() -> None:
+        profiles = warmup_qsa_mqa_paged_decode(
+            k_cache,
+            indexer_block_table,
+            num_heads=indexer.index_n_heads,
+            head_dim=indexer.index_head_dim,
+            max_decode_query_len=runner.decode_query_len,
+            max_num_reqs=runner.max_num_reqs,
+            max_num_batched_tokens=runner.max_num_tokens,
+        )
+        logger.info("Warmed up Qwen4Exp QSA decode kernels: %s.", profiles)
+
+    tasks: list[tuple[float, Callable[[], None]]] = [(2.0, _warm_mqa_decode)]
 
     # Pre-compile gvr_2 so neither CUDA-graph capture nor serving compiles it.
     block_topk = indexer.token_topk // indexer.compress_ratio
-    decode_width = (
-        block_table_for(indexer.compressed_key_cache.prefix).shape[1] * k_cache.shape[1]
-    )
+    decode_width = indexer_block_table.shape[1] * k_cache.shape[1]
     prefill_width = qsa_prefill_logits_width(
         worker.vllm_config.model_config.max_model_len,
         indexer.compress_ratio,
@@ -74,43 +85,55 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
     )
     # prefill_width is float4-aligned, so this only checks platform and k.
     if use_gvr2_topk(indexer.topk_backend, block_topk, prefill_width):
-        warmup_gvr2_topk(
-            indexer.topk_backend,
-            block_topk,
-            decode_width=decode_width,
-            max_decode_rows=runner.max_num_reqs * runner.decode_query_len,
-            prefill_width=prefill_width,
-        )
-        logger.info(
-            "Warmed up Qwen4Exp QSA gvr_2 top-k (k=%d, decode width %d, "
-            "prefill width %d).",
-            block_topk,
-            decode_width,
-            prefill_width,
-        )
 
-    from vllm.models.qwen4_exp.nvidia.ops.qsa import (
-        warmup_qsa_sparse_paged_attention,
-    )
+        def _warm_gvr2() -> None:
+            warmup_gvr2_topk(
+                indexer.topk_backend,
+                block_topk,
+                decode_width=decode_width,
+                max_decode_rows=runner.max_num_reqs * runner.decode_query_len,
+                prefill_width=prefill_width,
+            )
+            logger.info(
+                "Warmed up Qwen4Exp QSA gvr_2 top-k (k=%d, decode width %d, "
+                "prefill width %d).",
+                block_topk,
+                decode_width,
+                prefill_width,
+            )
 
-    kv_cache = owner.kv_cache
-    assert kv_cache.numel()
-    attention_profiles = warmup_qsa_sparse_paged_attention(
-        kv_cache,
-        block_table_for(owner.layer_name),
-        num_query_heads=owner.num_heads,
-        selection_width=indexer.output_width,
-    )
-    logger.info(
-        "Warmed up Qwen4Exp QSA sparse attention kernels: %s.",
-        attention_profiles,
-    )
-    if owner.index_group is not None:
-        hot_profiles = warmup_qsa_sparse_paged_attention(
-            owner.impl.kv_view(owner.index_group.physical_kv_cache(0)),
-            block_table_for(owner.layer_name),
+        tasks.append((1.0, _warm_gvr2))
+
+    def _warm_sparse_attn() -> None:
+        attention_profiles = warmup_qsa_sparse_paged_attention(
+            kv_cache,
+            attn_block_table,
             num_query_heads=owner.num_heads,
             selection_width=indexer.output_width,
-            physical_indices=True,
         )
-        logger.info("Warmed up Qwen4Exp QSA HiSparse decode kernels: %s.", hot_profiles)
+        logger.info(
+            "Warmed up Qwen4Exp QSA sparse attention kernels: %s.",
+            attention_profiles,
+        )
+
+    tasks.append((3.0, _warm_sparse_attn))
+    if owner.index_group is not None:
+
+        def _warm_hisparse_attn() -> None:
+            hot_profiles = warmup_qsa_sparse_paged_attention(
+                owner.impl.kv_view(owner.index_group.physical_kv_cache(0)),
+                attn_block_table,
+                num_query_heads=owner.num_heads,
+                selection_width=indexer.output_width,
+                physical_indices=True,
+            )
+            logger.info(
+                "Warmed up Qwen4Exp QSA HiSparse decode kernels: %s.", hot_profiles
+            )
+
+        tasks.append((2.5, _warm_hisparse_attn))
+
+    for _weight, run_task in schedule_warmup_items_for_rank(
+        tasks, weight_fn=lambda task: task[0]
+    ):
+        run_task()

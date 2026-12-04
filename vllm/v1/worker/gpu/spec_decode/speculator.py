@@ -21,6 +21,7 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.models import supports_multimodal_embeddings
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.spec_decode.dynamic.early_exit import compute_draft_max_probs
 from vllm.v1.watermarking import create_watermarker
 from vllm.v1.watermarking.gpu_sampler import GPUWatermarkSampler
 from vllm.v1.watermarking.spec_decode import (
@@ -41,6 +42,15 @@ from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.sample.batch_shard import batch_sharded_sampling_enabled
 from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
+from vllm.v1.worker.gpu.sample.vocab_shard import (
+    VocabShardInfo,
+    get_vocab_shard_info,
+    vocab_sharded_sampling_enabled,
+)
+from vllm.v1.worker.gpu.sample.vocab_shard_ops import (
+    sharded_greedy_argmax,
+    sharded_gumbel_sample,
+)
 from vllm.v1.worker.gpu.spec_decode.acceptance_estimator import (
     OnlineAcceptanceEstimator,
 )
@@ -84,6 +94,9 @@ class BaseSpeculator(ABC):
 
     num_query_per_req: int = 1
     supports_mm_inputs: bool = False
+    # Whether the target may replay FULL varlen decode graphs, which pad mixed
+    # query-length batches, beside this speculator.
+    supports_varlen_target_graphs: bool = True
     # Draft logits for probabilistic rejection sampling, or None for
     # greedy-draft verification and for speculators without a draft model.
     draft_logits: DraftLogitsCache | None = None
@@ -153,6 +166,11 @@ class BaseSpeculator(ABC):
         when CUDA graphs no longer see Python values. No-op by default."""
         return
 
+    def set_cp_kv_cache_interleave_size(self, cp_kv_cache_interleave_size: int) -> None:
+        """Apply the core-resolved CP interleave size to detached CP-sharded
+        draft configs. No-op by default."""
+        return
+
     def shutdown(self) -> None:
         """Called when the model runner shuts down. Detaches a draft `model`'s
         layer KV caches and bytecode hooks, since the model object can outlive
@@ -166,6 +184,15 @@ class DraftModelSpeculator(BaseSpeculator):
     # Draft prefill runs on the target's batch, so it can reuse the target
     # forward's attention metadata. Otherwise the drafter rebuilds it.
     can_reuse_target_attn_metadata: bool = True
+    # Draft prefill takes the target's batch shape, so a drafter must capture
+    # varlen prefill graphs before the target may use them.
+    supports_varlen_target_graphs: bool = False
+    # This rank's vocabulary partition when drafting is vocab-sharded.
+    # Resolved in load_model.
+    vocab_shard_info: VocabShardInfo | None = None
+    # Whether the draft embeds prompt tokens, so multimodal prompt positions
+    # need the target's embeddings.
+    embeds_prompt_tokens: bool = True
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         assert vllm_config.speculative_config is not None
@@ -177,6 +204,7 @@ class DraftModelSpeculator(BaseSpeculator):
                 parallel_config, decode_context_parallel_size=dcp
             )
         self.vllm_config = vllm_config
+        self._draft_vllm_config: VllmConfig | None = None
         self.device = device
 
         assert vllm_config.speculative_config is not None
@@ -210,7 +238,9 @@ class DraftModelSpeculator(BaseSpeculator):
             hc_mult = getattr(self.draft_model_config.hf_config, "hc_mult", 1)
             self.hidden_size = self.hidden_size * hc_mult
         self.vocab_size = self.draft_model_config.get_vocab_size()
-        self.dtype = vllm_config.model_config.dtype
+        # The draft's dtype. It is the target's unless SpeculativeConfig.dtype
+        # overrides it.
+        self.dtype = self.draft_model_config.dtype
         self.use_fp64_gumbel = vllm_config.model_config.use_fp64_gumbel
         self.use_local_argmax_reduction = (
             self.speculative_config.use_local_argmax_reduction
@@ -253,12 +283,26 @@ class DraftModelSpeculator(BaseSpeculator):
         self.enable_adaptive_verification = (
             self.speculative_config.enable_adaptive_verification
         )
+        # Whether the target replays FULL varlen decode graphs; the model runner
+        # sets it before init_cudagraph_manager.
+        self.varlen_decode = self.enable_adaptive_verification
         self.use_acceptance_estimator = self.enable_adaptive_verification
         self.acceptance_estimator: OnlineAcceptanceEstimator | None = None
+        self.draft_confidence_threshold: float | None = (
+            self.speculative_config.draft_confidence_threshold
+        )
+        self.min_speculative_steps: int = (
+            self.speculative_config.min_speculative_tokens
+            if self.speculative_config.dynamic_speculative_tokens
+            else 1
+        )
+        self.last_num_proposed_tokens: int = self.num_speculative_steps
+        self.step_draft_confidence: torch.Tensor | None = None
 
         # Pre-temperature logits, cached from the previous decode step.
         # Allocated in load_model. See _init_draft_logits.
         self.draft_logits: DraftLogitsCache | None = None
+        self.vocab_shard_info = None
         self.use_draft_logits = (
             self.speculative_config.draft_sample_method == "probabilistic"
         )
@@ -291,6 +335,19 @@ class DraftModelSpeculator(BaseSpeculator):
     def update_max_model_len(self, max_model_len: int) -> None:
         self.max_model_len_gpu.fill_(max_model_len)
 
+    def set_cp_kv_cache_interleave_size(self, cp_kv_cache_interleave_size: int) -> None:
+        for config in (self.vllm_config, getattr(self, "_draft_vllm_config", None)):
+            if config is None:
+                continue
+            parallel_config = config.parallel_config
+            if parallel_config is not None and (
+                parallel_config.decode_context_parallel_size > 1
+                or parallel_config.prefill_context_parallel_size > 1
+            ):
+                parallel_config.cp_kv_cache_interleave_size = (
+                    cp_kv_cache_interleave_size
+                )
+
     @abstractmethod
     def load_draft_model(
         self, target_model: nn.Module, target_attn_layer_names: set[str]
@@ -307,6 +364,7 @@ class DraftModelSpeculator(BaseSpeculator):
 
         self.model = self.load_draft_model(target_model, target_attn_layer_names)
         self._validate_local_argmax_reduction()
+        self.vocab_shard_info = self._resolve_vocab_shard_info(target_model)
         if self.use_draft_logits:
             self._init_draft_logits(target_model)
 
@@ -318,7 +376,10 @@ class DraftModelSpeculator(BaseSpeculator):
         for layer_name in self.draft_attn_layer_names:
             all_attn_layers[layer_name].is_draft_layer = True
 
-        target_supports_mm = self.vllm_config.model_config.supports_multimodal_inputs
+        target_supports_mm = (
+            self.embeds_prompt_tokens
+            and self.vllm_config.model_config.supports_multimodal_inputs
+        )
         draft_supports_mm = supports_multimodal_embeddings(self.model)
         self.supports_mm_inputs = target_supports_mm and draft_supports_mm
         if target_supports_mm and not draft_supports_mm:
@@ -353,15 +414,51 @@ class DraftModelSpeculator(BaseSpeculator):
         DraftLogitsCache.row_mapping."""
         return False
 
+    def _resolve_vocab_shard_info(
+        self, target_model: nn.Module
+    ) -> VocabShardInfo | None:
+        """Enable vocab-sharded drafting when target and draft share the same
+        TP vocabulary partition and no full-vocab draft consumer is active."""
+        parallel_config = self.vllm_config.parallel_config
+        if not (
+            vocab_sharded_sampling_enabled(self.vllm_config, target_model)
+            and parallel_config.prefill_context_parallel_size == 1
+            and self.draft_watermarker is None
+            and not self.use_acceptance_estimator
+            and self.draft_confidence_threshold is None
+        ):
+            return None
+        target_info = get_vocab_shard_info(target_model)
+        draft_info = get_vocab_shard_info(self.model)
+        if draft_info is None or draft_info != target_info:
+            return None
+        return draft_info
+
     def _init_draft_logits(self, target_model: nn.Module) -> None:
         """Allocate the draft logits cache.
 
-        Under batch-sharded sampling, the rank that verifies a request is the
-        only one that reads its draft logits, so each TP rank keeps just the
-        rows of the requests it owns. See DraftLogitsCache.
+        Under vocab-sharded sampling, each TP rank stores only its own
+        `[vocab_start, vocab_end)` columns for every request. Under
+        batch-sharded sampling, each rank keeps full-vocab rows for the
+        requests it owns. See DraftLogitsCache.
         """
         parallel_config = self.vllm_config.parallel_config
         dtype, fill = self.draft_logits_spec(self.vllm_config)
+        info = getattr(self, "vocab_shard_info", None)
+        if info is not None:
+            self.draft_logits = DraftLogitsCache(
+                self.max_num_reqs,
+                self.num_speculative_steps,
+                info.shard_width,
+                dtype=dtype,
+                fill=fill,
+                device=self.device,
+                vocab_sharded=True,
+                vocab_start=info.vocab_start,
+                valid_vocab_width=info.valid_width,
+                org_vocab_size=info.org_vocab_size,
+            )
+            return
         self.draft_logits = DraftLogitsCache(
             self.max_num_reqs,
             self.num_speculative_steps,
@@ -602,6 +699,11 @@ class DraftModelSpeculator(BaseSpeculator):
     ) -> torch.Tensor:
         return self.model.compute_logits(hidden_states)
 
+    def compute_draft_logits_local(
+        self, hidden_states: torch.Tensor, spec_step_idx: int
+    ) -> torch.Tensor:
+        return self.model.compute_logits_local(hidden_states)
+
     def get_draft_top_tokens(
         self, hidden_states: torch.Tensor, spec_step_idx: int
     ) -> torch.Tensor:
@@ -619,6 +721,25 @@ class DraftModelSpeculator(BaseSpeculator):
         spec_step_idx: int = 0,
         num_steps: int = 1,
     ) -> torch.Tensor:
+        if self.vocab_shard_info is not None:
+            local_logits = self.compute_draft_logits_local(hidden_states, spec_step_idx)
+            self.vocab_shard_info.mask_padding_(local_logits)
+            if draft_logits is not None:
+                return sharded_gumbel_sample(
+                    local_logits,
+                    idx_mapping,
+                    temperature,
+                    seeds,
+                    sample_src_positions,
+                    shard_info=self.vocab_shard_info,
+                    apply_temperature=True,
+                    is_drafting=True,
+                    logits_cache=draft_logits.values,
+                    logits_cache_col=draft_step,
+                    use_fp64=self.use_fp64_gumbel,
+                )
+            return sharded_greedy_argmax(local_logits, self.vocab_shard_info)
+
         if draft_logits is None and self.use_local_argmax_reduction:
             return self.get_draft_top_tokens(hidden_states, spec_step_idx)
 
@@ -654,6 +775,10 @@ class DraftModelSpeculator(BaseSpeculator):
         else:
             sampled = greedy_argmax(logits)
         self._maybe_predict_acceptance(logits, idx_mapping, draft_step)
+        if self.step_draft_confidence is not None:
+            probs = compute_draft_max_probs(logits)
+            n = min(probs.shape[0], self.step_draft_confidence.shape[0])
+            self.step_draft_confidence[:n].copy_(probs[:n])
         return sampled
 
     def _maybe_predict_acceptance(

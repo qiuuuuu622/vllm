@@ -18,7 +18,7 @@ from cutlass._mlir.dialects import llvm, nvvm, vector
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.runtime import make_fake_stream, make_fake_tensor, make_ptr, nullptr
 from cutlass.cutlass_dsl import dsl_user_op
-from cutlass.utils import get_smem_capacity_in_bytes
+from cutlass.memory import get_smem_capacity_in_bytes
 
 from vllm.cute_utils import _tcgen05, mbarrier, simple_tma_copy, to_cta0_smem
 from vllm.distributed import get_tp_group
@@ -187,7 +187,7 @@ class Sm100GemmRsArBF16:
         cta_rank = raw_bid % self.cta_group
         num_tmem_stages = 512 // BN
 
-        smem = utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         sA = smem.allocate_tensor(
             BFloat16,
             A_tma.smem_layout.outer,

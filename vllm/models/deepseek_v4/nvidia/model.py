@@ -15,8 +15,14 @@ from vllm.distributed import (
     get_ep_group,
     get_pp_group,
     get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_reduce,
 )
 from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.model_executor.kernels.linear.decode_gemv import (
+    apply_gated_silu,
+    apply_gated_silu_mlp,
+    pair_gate_up,
+)
 from vllm.model_executor.kernels.mhc.tilelang import (
     hc_head_fused_kernel_tilelang,
     mhc_fused_post_pre_tilelang,
@@ -25,7 +31,11 @@ from vllm.model_executor.kernels.mhc.tilelang import (
     mhc_pre_broadcast_tilelang,
     mhc_pre_tilelang,
 )
-from vllm.model_executor.layers.activation import SiluAndMul, SiluAndMulWithClamp
+from vllm.model_executor.layers.activation import (
+    SiluAndMul,
+    SiluAndMulWithClamp,
+    silu_and_mul_with_clamp,
+)
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
     fused_moe_make_expert_params_mapping,
@@ -39,6 +49,7 @@ from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
     fused_topk_bias,
 )
 from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
@@ -182,10 +193,61 @@ class DeepseekV4MLP(nn.Module):
             self.act_fn = SiluAndMulWithClamp(swiglu_limit)
         else:
             self.act_fn = SiluAndMul()
+        # (limit, alpha, beta) when the FP8 decode GEMV of gate_up_proj writes
+        # the activation.
+        self.gated_silu: tuple[float, float, float] | None = None
+        # Padded K width expected by b12x MXFP8 down_proj (0 when unpadded).
+        self._down_proj_padded_k: int = 0
+        self._fused_gated_mlp: bool = False
 
-    def forward(self, x):
-        gate_up, _ = self.gate_up_proj(x)
-        x = self.act_fn(gate_up)
+    def process_weights_after_loading(self) -> None:
+        act = self.act_fn
+        self.gated_silu = None
+        if isinstance(act, SiluAndMulWithClamp) and pair_gate_up(self.gate_up_proj):
+            self.gated_silu = (act.swiglu_limit, act.alpha, act.beta)
+        padded_k_weight = getattr(self.down_proj, "b12x_mxfp8_padded_k_weight", None)
+        self._down_proj_padded_k = (
+            int(padded_k_weight.in_features) if padded_k_weight is not None else 0
+        )
+        self._fused_gated_mlp = (
+            self.gated_silu is not None
+            and self._down_proj_padded_k > 0
+            and type(self.down_proj) is RowParallelLinear
+            and self.down_proj.input_is_parallel
+            and self.down_proj.bias is None
+            and getattr(self.down_proj, "decode_gemv", None) is not None
+        )
+
+    def forward(self, x: torch.Tensor | QuantizedActivation) -> torch.Tensor:
+        if self._fused_gated_mlp and isinstance(x, torch.Tensor):
+            assert self.gated_silu is not None
+            out = apply_gated_silu_mlp(
+                self.gate_up_proj,
+                self.down_proj,
+                x,
+                *self.gated_silu,
+                padded_width=self._down_proj_padded_k,
+            )
+            if self.down_proj.reduce_results and self.down_proj.tp_size > 1:
+                out = tensor_model_parallel_all_reduce(out)
+            return out
+        # The decode GEMV takes BF16 rows; MXFP8 rows go to the GEMM.
+        if self.gated_silu is not None and isinstance(x, torch.Tensor):
+            x = apply_gated_silu(self.gate_up_proj, x, *self.gated_silu)
+        else:
+            gate_up, _ = self.gate_up_proj(x)
+            if self._down_proj_padded_k > 0 and isinstance(
+                self.act_fn, SiluAndMulWithClamp
+            ):
+                x = silu_and_mul_with_clamp(
+                    gate_up,
+                    self.act_fn.swiglu_limit,
+                    self.act_fn.alpha,
+                    self.act_fn.beta,
+                    padded_width=self._down_proj_padded_k,
+                )
+            else:
+                x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
         return x
 
@@ -221,10 +283,14 @@ class DeepseekV4MoE(nn.Module):
         n_routed_experts: int | None = None,
         n_activated_experts: int | None = None,
         image_sentinel_lo: int = IMAGE_SENTINEL_BASE_ID,
+        gate_outside_runner: bool = False,
     ):
+        """`gate_outside_runner`: the caller computes the router logits (the
+        fused experts take them instead of applying the gate)."""
         super().__init__()
 
         self.tp_size = get_tensor_model_parallel_world_size()
+        self.gate_outside_runner = gate_outside_runner
         config = vllm_config.model_config.hf_config
         quant_config = vllm_config.quant_config
         self.prefix = prefix
@@ -432,7 +498,7 @@ class DeepseekV4MoE(nn.Module):
         self.experts = FusedMoEFactory(
             reduce_results=self.reduce_results,
             shared_experts=self.shared_experts,
-            gate=self.gate,
+            gate=None if self.gate_outside_runner else self.gate,
             num_experts=self.n_routed_experts,
             top_k=self.n_activated_experts,
             hidden_size=config.hidden_size,
@@ -533,9 +599,12 @@ class DeepseekV4MoE(nn.Module):
         self, hidden_states: torch.Tensor, input_ids: torch.Tensor | None = None
     ) -> torch.Tensor:
         org_shape = hidden_states.shape
+        router_logits = hidden_states
+        if self.gate_outside_runner:
+            router_logits, _ = self.gate(hidden_states)
         final_hidden_states = self.experts(
             hidden_states=hidden_states,
-            router_logits=hidden_states,
+            router_logits=router_logits,
             input_ids=input_ids,
         )
 

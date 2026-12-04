@@ -54,6 +54,7 @@ from vllm.utils.gc_utils import untracked_list
 if TYPE_CHECKING:
     from mcp.client import ClientSession
 
+    from vllm.inputs import EngineInput
     from vllm.parser.harmony import Segment
     from vllm.v1.metrics.stats import RequestStateStats
 
@@ -120,6 +121,10 @@ class ConversationContext(ABC):
     # accumulated across all turns.
     request_metrics_cover_all_generation_turns: bool = True
     first_content_token_ts: float | None = None
+    # The first turn's prompt ids, set for a request with `return_token_ids`.
+    prompt_token_ids: list[int] | None = None
+    # The first turn's rendered prompt, handed to a decode stage.
+    prompt_input: "EngineInput | None" = None
 
     def record_first_content_token(self, metrics: "RequestStateStats | None") -> None:
         if (

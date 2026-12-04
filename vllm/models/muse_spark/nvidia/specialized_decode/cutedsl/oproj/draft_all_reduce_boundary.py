@@ -42,7 +42,6 @@ from dataclasses import dataclass
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-import cutlass.utils as cu_utils
 import torch
 from cutlass import BFloat16, Float32, Int32, Int64, Uint32, const_expr
 from cutlass.cute.runtime import make_fake_compact_tensor
@@ -296,7 +295,7 @@ class _DraftAllReduceBoundaryKernel:
         token, cy, _ = cute.arch.block_idx()
         warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         lane = cute.arch.lane_idx()
-        smem = cu_utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         mbar = smem.allocate_array(cutlass.Int64, num_elems=2)
         stage_slot = smem.allocate_array(Int32, 4)
         # Two calls of _row_sum: 2 * THREADS pairs and CLUSTER_N sums each.

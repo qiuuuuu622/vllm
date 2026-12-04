@@ -5,7 +5,8 @@ import numpy as np
 import pytest
 import torch
 
-import vllm.model_executor.layers.sparse_attn_indexer as sparse_indexer
+import vllm.model_executor.kernels.attention.dsa.indexer_layout as indexer_layout
+import vllm.model_executor.layers.sparse_indexer.dcp_aggregate as dcp_aggregate
 from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.platforms import current_platform
 from vllm.utils.import_utils import has_cutedsl
@@ -213,6 +214,7 @@ def _merge_local_topks_global_with_fake_dcp(
     world: int,
     interleave: int,
     row_starts: list[torch.Tensor | None] | None = None,
+    ordered: bool = False,
 ) -> list[torch.Tensor]:
     """Run `_merge_dcp_topk_global` for every rank against a faked
     all-gather and return each rank's global-index result (all ranks should
@@ -242,27 +244,43 @@ def _merge_local_topks_global_with_fake_dcp(
         )
 
     fake_group = _FakeDCPGroup(torch.cat(packed_per_rank, dim=0).contiguous())
-    original_get_dcp_group = sparse_indexer.get_dcp_group
-    sparse_indexer.get_dcp_group = lambda: fake_group
+    original_get_dcp_group = dcp_aggregate.get_dcp_group
+    dcp_aggregate.get_dcp_group = lambda: fake_group
     try:
         merged = []
         for rank, (logits, indices) in enumerate(zip(local_logits, local_topks)):
             rank_indices = indices.clone()
-            # in-place merge; the None return is asserted below
-            result = sparse_indexer._merge_dcp_topk_global(  # type: ignore[func-returns-value]
+            dcp_aggregate.DcpTopkAggregator(rank, world, interleave).merge(
                 logits,
                 rank_indices,
                 topk,
-                rank,
-                world,
-                interleave,
                 row_starts=None if row_starts is None else row_starts[rank],
+                ordered=ordered,
             )
-            assert result is None
             merged.append(rank_indices)
         return merged
     finally:
-        sparse_indexer.get_dcp_group = original_get_dcp_group
+        dcp_aggregate.get_dcp_group = original_get_dcp_group
+
+
+@requires_accelerator
+def test_dcp_topk_publishes_same_order_from_permuted_candidates():
+    world, k = 2, 512
+    local_ids = torch.arange(k, device=DEVICE_TYPE, dtype=torch.int32)
+    short = local_ids.masked_fill(local_ids >= 11, -1)
+    local = torch.stack((local_ids, short))
+    logits = [torch.ones(2, k, device=DEVICE_TYPE) for _ in range(world)]
+    full = local_ids.flip(0)
+    padded = torch.full_like(full, -1)
+    padded[:22] = full[:22] - (k - 22)
+    expected = torch.stack((full, padded))
+
+    for candidates in (local, local.flip(1)):
+        results = _merge_local_topks_global_with_fake_dcp(
+            logits, [candidates] * world, k, world, interleave=1, ordered=True
+        )
+        for actual in results:
+            assert torch.equal(actual, expected)
 
 
 @pytest.mark.parametrize("world", [1, 2, 4, 8])
@@ -272,7 +290,7 @@ def test_decode_logits_width_covers_local_contexts(
     world: int, interleave: int, max_model_len: int
 ):
     """The allocation covers every KV shard, including partial interleaves."""
-    width = sparse_indexer.dcp_decode_logits_width(max_model_len, world, interleave)
+    width = indexer_layout.dcp_decode_logits_width(max_model_len, world, interleave)
     seq_lens = torch.arange(max_model_len + 1, dtype=torch.int32)
     local_max = max(
         int(get_dcp_local_seq_lens(seq_lens, world, rank, interleave).max())

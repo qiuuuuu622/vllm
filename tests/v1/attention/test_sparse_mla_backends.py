@@ -477,7 +477,7 @@ _MQA = SparseMLAPrefillRoute.SPARSE_MQA
 )
 def test_layer_takes_mha_for_mha_routes(route, uses_mha):
     metadata = SimpleNamespace(prefill=SimpleNamespace(route=route))
-    assert mla_attention.MLAAttention._use_sparse_mha(None, metadata) is uses_mha
+    assert mla_attention.MLAAttention._use_sparse_mha(metadata) is uses_mha
 
 
 @pytest.mark.parametrize(
@@ -2756,7 +2756,10 @@ def test_sparse_mla_index_group_falls_back_for_prefill_sized_batch(monkeypatch):
     )
     torch.accelerator.synchronize()
 
-    assert calls == 2
+    assert calls == 1
+    assert isinstance(leader_result, torch.Tensor)
+    assert isinstance(follower_result, torch.Tensor)
+    assert leader_result.data_ptr() != group.physical_topk_indices.data_ptr()
     torch.testing.assert_close(follower_result, leader_result)
 
 
@@ -2775,6 +2778,47 @@ def test_sparse_mla_index_groups_own_distinct_physical_buffers():
     assert first.physical_topk_indices.data_ptr() != (
         second.physical_topk_indices.data_ptr()
     )
+
+
+def test_sparse_mla_index_group_converts_each_microbatch_into_its_own_rows(
+    monkeypatch,
+):
+    """DBO microbatches share the side stream that converts their top-k: a
+    later microbatch's conversion must not overwrite the rows an earlier
+    microbatch's attention still reads."""
+    device = torch.device(DEVICE_TYPE)
+    logical = torch.full((2, 128), -1, dtype=torch.int32, device=device)
+    logical[:, :2] = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32, device=device)
+    builder = SparseMLAIndexGroupBuilder(logical, max_decode_rows=4)
+    group, leader_index = builder.register_layer(True)
+
+    results = []
+    # Microbatch u's two tokens sit at rows [2u, 2u + 2) of the step.
+    for ubatch in (0, 1):
+        monkeypatch.setattr(
+            index_group_module, "dbo_token_rows", lambda t, u=ubatch: t[2 * u :]
+        )
+        metadata = SimpleNamespace(
+            block_table=torch.tensor([[2 + ubatch]], dtype=torch.int32, device=device),
+            block_size=4,
+            req_id_per_token=torch.zeros(2, dtype=torch.int32, device=device),
+        )
+        group.set_logical_topk_ready(leader_index)
+        physical = group.convert_logical_to_physical_topk(
+            leader_index,
+            logical,
+            metadata,
+            block_stride_rows=None,
+            return_valid_counts=False,
+        )
+        assert isinstance(physical, torch.Tensor)
+        results.append(physical)
+    torch.accelerator.synchronize()
+
+    for ubatch, physical in enumerate(results):
+        torch.testing.assert_close(
+            physical[:, :2], logical[:, :2] + 4 * (2 + ubatch), rtol=0, atol=0
+        )
 
 
 @pytest.mark.parametrize(

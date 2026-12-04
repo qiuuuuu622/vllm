@@ -28,6 +28,7 @@ from vllm.model_executor.layers.quantization.utils.humming.linear import (
     get_live_param,
     kernel_parameters,
     replace_layer_parameters,
+    retire_unused_humming_params,
 )
 from vllm.model_executor.layers.quantization.utils.humming.schema import (
     humming_is_layer_skipped,
@@ -38,6 +39,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
 )
 from vllm.model_executor.utils import replace_parameter
+from vllm.platforms import current_platform
 from vllm.utils.import_utils import has_humming
 
 if TYPE_CHECKING:
@@ -387,6 +389,22 @@ def _convert_sublayer_to_humming(
     return converted_weight_schema, converted_input_schema
 
 
+def _pad_multiples(input_schema: Any) -> tuple[int, int]:
+    """N and K multiples the Humming MoE weights are padded to.
+
+    The kernels read every padded weight row. On SM120,
+    `VLLM_HUMMING_MOE_PAD_N` below 256 pads N to that multiple and K to
+    `VLLM_HUMMING_MOE_PAD_K`, else one warp K step (512 activation bits).
+    """
+    pad_n = envs.VLLM_HUMMING_MOE_PAD_N
+    if pad_n >= 256 or not current_platform.is_device_capability_family(120):
+        return 256, 128
+    if envs.VLLM_HUMMING_MOE_PAD_K:
+        return pad_n, envs.VLLM_HUMMING_MOE_PAD_K
+    a_bits = 16 if input_schema.a_dtype is None else input_schema.a_dtype.num_bits
+    return pad_n, 512 // a_bits
+
+
 def _prepare_and_transform_sublayer(
     layer: "RoutedExperts",
     sublayer_name: str,
@@ -407,12 +425,13 @@ def _prepare_and_transform_sublayer(
     for name in ("input_scale", "input_scale_2"):
         if name != input_schema.static_tensor_scale_name:
             source_tensors.pop(name, None)
+    pad_n, pad_k = _pad_multiples(input_schema)
     config, tensors = prepare_and_transform_humming_tensors(
         tensors=source_tensors,
         shape_n=shape_n,
         shape_k=shape_k,
-        pad_n_to_multiple=256,
-        pad_k_to_multiple=128,
+        pad_n_to_multiple=pad_n,
+        pad_k_to_multiple=pad_k,
         input_schema=input_schema,
         weight_schema=weight_schema,
         has_bias=has_bias,
@@ -548,6 +567,127 @@ def stage_moe_weights_for_humming(
     return scale_name
 
 
+def _resolve_moe_schemas_and_sublayers(
+    layer: "RoutedExperts",
+    quant_config: dict | None = None,
+    sublayer_configs: dict[str, Any] | None = None,
+    weight_schema: Any | None = None,
+    input_schema: Any | None = None,
+    allow_input_schema_fallback: bool = True,
+) -> tuple[Any, Any, dict[str, Any], bool]:
+    if weight_schema is None or input_schema is None:
+        if quant_config is None:
+            raise ValueError(
+                "Must provide either weight_schema/input_schema or quant_config"
+            )
+
+        from vllm.utils.humming import BaseWeightSchema, HummingInputSchema
+
+        if weight_schema is None:
+            weight_schema = BaseWeightSchema.from_config(quant_config)
+
+        if input_schema is None:
+            input_quant_config = (envs.VLLM_HUMMING_INPUT_QUANT_CONFIG or {}).copy()
+            if humming_is_layer_skipped(input_quant_config, layer.layer_name):
+                input_schema = HummingInputSchema()
+            else:
+                # TODO: read input_quant_config from quant_config
+                input_quant_config = humming_schema.resolve_humming_layer_config(
+                    input_quant_config, layer.layer_name
+                )
+                allow_input_schema_fallback = input_quant_config.pop(
+                    "allow_fallback", False
+                )
+                input_schema = HummingInputSchema.from_config(input_quant_config)
+
+    if sublayer_configs is None:
+        is_gated = layer.moe_config.activation.is_gated
+        intermediate_size = layer.moe_config.intermediate_size_per_partition
+        sublayer_configs = {
+            "w13": {
+                "shape_n": intermediate_size * (2 if is_gated else 1),
+                "shape_k": layer.moe_config.hidden_dim,
+            },
+            "w2": {
+                "shape_n": layer.moe_config.hidden_dim,
+                "shape_k": intermediate_size,
+            },
+        }
+
+    return weight_schema, input_schema, sublayer_configs, allow_input_schema_fallback
+
+
+def prepare_humming_moe_configs_for_pre_processed(
+    layer: "RoutedExperts",
+    quant_config: dict | None = None,
+    sublayer_configs: dict[str, Any] | None = None,
+    weight_schema: Any | None = None,
+    input_schema: Any | None = None,
+    force_weight_schema: Any | None = None,
+    allow_input_schema_fallback: bool = True,
+) -> dict[str, "LayerConfig"]:
+    """Rebuild Humming MoE schemas and `LayerConfig`s for pre-processed weights
+    without converting or repacking tensors."""
+    from vllm.utils.humming import prepare_layer_config
+
+    has_bias = layer.moe_config.has_bias
+    num_experts = layer.moe_config.num_local_experts
+    param_dtype = getattr(layer, "params_dtype", None) or layer.param_dtype
+
+    weight_schema, input_schema, sublayer_configs, allow_input_schema_fallback = (
+        _resolve_moe_schemas_and_sublayers(
+            layer,
+            quant_config=quant_config,
+            sublayer_configs=sublayer_configs,
+            weight_schema=weight_schema,
+            input_schema=input_schema,
+            allow_input_schema_fallback=allow_input_schema_fallback,
+        )
+    )
+
+    layer.weight_schemas = {}
+    layer.input_schemas = {}
+    humming_configs: dict[str, LayerConfig] = {}
+
+    for sublayer_name, configs in sublayer_configs.items():
+        final_weight_schema = force_weight_schema or weight_schema.to_humming_schema(
+            param_dtype
+        )
+        final_input_schema = humming_schema.check_and_fallback_input_schema(
+            weight_schema=final_weight_schema,
+            input_schema=input_schema,
+            param_dtype=param_dtype,
+            allow_fallback=allow_input_schema_fallback,
+            allow_fp8_sm100=False,
+        )
+        pad_n, pad_k = _pad_multiples(final_input_schema)
+        config = prepare_layer_config(
+            shape_n=configs["shape_n"],
+            shape_k=configs["shape_k"],
+            pad_n_to_multiple=pad_n,
+            pad_k_to_multiple=pad_k,
+            input_schema=final_input_schema,
+            weight_schema=final_weight_schema,
+            has_bias=has_bias,
+            num_experts=num_experts,
+            torch_dtype=param_dtype,
+            device=getattr(layer, f"{sublayer_name}_weight").device,
+        )
+        retire_unused_humming_params(
+            layer,
+            final_weight_schema,
+            final_input_schema,
+            layer_config=config,
+            prefix=f"{sublayer_name}_",
+        )
+        layer.weight_schemas[sublayer_name] = final_weight_schema
+        layer.input_schemas[sublayer_name] = final_input_schema
+        humming_configs[sublayer_name] = config
+
+    layer.humming_configs = humming_configs
+    return humming_configs
+
+
 def convert_to_humming_moe_kernel_format(
     layer: "RoutedExperts",
     quant_config: dict | None = None,
@@ -589,47 +729,18 @@ def convert_to_humming_moe_kernel_format(
     # Build schemas from quant_config if not provided
     has_bias = layer.moe_config.has_bias
     num_experts = layer.moe_config.num_local_experts
-    param_dtype = layer.params_dtype
+    param_dtype = getattr(layer, "params_dtype", None) or layer.param_dtype
 
-    if weight_schema is None or input_schema is None:
-        if quant_config is None:
-            raise ValueError(
-                "Must provide either weight_schema/input_schema or quant_config"
-            )
-
-        from vllm.utils.humming import BaseWeightSchema, HummingInputSchema
-
-        if weight_schema is None:
-            weight_schema = BaseWeightSchema.from_config(quant_config)
-
-        if input_schema is None:
-            input_quant_config = (envs.VLLM_HUMMING_INPUT_QUANT_CONFIG or {}).copy()
-            if humming_is_layer_skipped(input_quant_config, layer.layer_name):
-                input_schema = HummingInputSchema()
-            else:
-                # TODO: read input_quant_config from quant_config
-                input_quant_config = humming_schema.resolve_humming_layer_config(
-                    input_quant_config, layer.layer_name
-                )
-                allow_input_schema_fallback = input_quant_config.pop(
-                    "allow_fallback", False
-                )
-                input_schema = HummingInputSchema.from_config(input_quant_config)
-
-    # Build sublayer configs from layer properties if not provided
-    if sublayer_configs is None:
-        is_gated = layer.moe_config.activation.is_gated
-        intermediate_size = layer.moe_config.intermediate_size_per_partition
-        sublayer_configs = {
-            "w13": {
-                "shape_n": intermediate_size * (2 if is_gated else 1),
-                "shape_k": layer.moe_config.hidden_dim,
-            },
-            "w2": {
-                "shape_n": layer.moe_config.hidden_dim,
-                "shape_k": intermediate_size,
-            },
-        }
+    weight_schema, input_schema, sublayer_configs, allow_input_schema_fallback = (
+        _resolve_moe_schemas_and_sublayers(
+            layer,
+            quant_config=quant_config,
+            sublayer_configs=sublayer_configs,
+            weight_schema=weight_schema,
+            input_schema=input_schema,
+            allow_input_schema_fallback=allow_input_schema_fallback,
+        )
+    )
 
     layer.weight_schemas = {}
     layer.input_schemas = {}

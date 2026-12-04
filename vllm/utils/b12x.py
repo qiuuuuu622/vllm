@@ -4,12 +4,15 @@
 
 import importlib
 import importlib.util
-from collections.abc import Callable, Hashable, Iterable
+from collections.abc import Callable, Hashable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, fields, is_dataclass
 from types import ModuleType
 from typing import Any
 
 import torch
+
+from vllm.platforms import current_platform
 
 # Logical elements and encoded bytes per block.
 B12X_BLOCK_CODECS = {"iq2_xs": (256, 74), "iq2_xxs": (256, 66), "q8_0": (32, 34)}
@@ -38,9 +41,14 @@ _B12X_SUBMODULES = {
     module_name: _import_submodule(module_name)
     for module_name in (
         "b12x.attention.paged",
+        "b12x.gemm",
+        "b12x.gemm.bf16_gemv",
         "b12x.gemm.blockscaled",
+        "b12x.gemm._shared.wo_mxfp8",
         # TODO: Remove once B12X exposes the scale-swizzle API publicly.
         "b12x._lib.intrinsics",
+        # TODO: Remove once B12X exposes program retention publicly.
+        "b12x._lib.compile_plan",
         "b12x.gemm.mxfp8_linear",
         "b12x.gemm.tensor_fp8_linear",
         "b12x.moe.fused_moe",
@@ -55,6 +63,18 @@ def has_b12x() -> bool:
 
 def _get_submodule(module_name: str) -> ModuleType | None:
     return _B12X_SUBMODULES.get(module_name)
+
+
+def get_b12x_gemm() -> ModuleType | None:
+    return _get_submodule("b12x.gemm")
+
+
+def get_b12x_bf16_gemv() -> ModuleType | None:
+    return _get_submodule("b12x.gemm.bf16_gemv")
+
+
+def get_b12x_wo_mxfp8() -> ModuleType | None:
+    return _get_submodule("b12x.gemm._shared.wo_mxfp8")
 
 
 def get_b12x_blockscaled() -> ModuleType | None:
@@ -81,18 +101,48 @@ def get_b12x_paged_attention() -> ModuleType | None:
     return _get_submodule("b12x.attention.paged")
 
 
+# Retention scopes of the B12X programs launched during CUDA graph capture.
+_CUDAGRAPH_PROGRAMS: list[object] = []
+
+
+@contextmanager
+def retain_b12x_programs_for_cudagraphs() -> Iterator[None]:
+    """Keep the B12X programs launched in this scope loaded for the process.
+
+    B12X holds compiled programs weakly and their CUDA libraries are unloaded
+    once a program is garbage collected, while captured CUDA graphs keep
+    launching the kernels.
+    """
+    compile_plan = _get_submodule("b12x._lib.compile_plan")
+    # FlashInfer ships B12X on every CUDA install and the retention scope hooks
+    # Triton launches, so it is limited to SM12x, where B12X kernels run.
+    if (
+        compile_plan is None
+        or not current_platform.is_cuda()
+        or not current_platform.is_device_capability_family(120)
+    ):
+        yield
+        return
+    with compile_plan.retain_compiled_programs() as retained:
+        yield
+    _CUDAGRAPH_PROGRAMS.append(retained)
+
+
 def b12x_warmup_token_counts(
     *,
     max_tokens: int,
     cudagraph_capture_sizes: Iterable[int] = (),
 ) -> tuple[int, ...]:
-    # B12X deduplicates shapes that select the same internal kernel policy.
-    # Keep the complete serving shape set here rather than duplicating its
-    # policy-selection heuristics in vLLM.
-    counts = {1}
+    # Serving runs the CUDA graph sizes exactly and eager steps (chunks,
+    # microbatches, token shards) at any row count up to `max_tokens`. B12X
+    # keeps one default plan per power-of-two row capacity, so one count per
+    # capacity covers the eager rows; it deduplicates counts that share a plan.
+    max_tokens = int(max_tokens)
+    counts = {1 << bit for bit in range(max_tokens.bit_length())}
+    counts.add(1)
     counts.update(int(size) for size in cudagraph_capture_sizes if int(size) > 0)
-    if int(max_tokens) > 0:
-        counts.add(int(max_tokens))
+    if max_tokens > 0:
+        counts.add(max_tokens)
     return tuple(sorted(counts))
 
 

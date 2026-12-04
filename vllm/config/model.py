@@ -53,7 +53,6 @@ from vllm.transformers_utils.model_arch_config_convertor import (
     MODEL_ARCH_CONFIG_CONVERTORS,
     ModelArchConfigConvertorBase,
 )
-from vllm.transformers_utils.processor import processor_has_attr
 from vllm.transformers_utils.repo_utils import resolve_revision
 from vllm.transformers_utils.runai_utils import ObjectStorageModel, is_runai_obj_uri
 from vllm.transformers_utils.utils import maybe_model_redirect
@@ -1234,15 +1233,18 @@ class ModelConfig:
                 cls += "EmbeddingModel"
             elif task == "classify":
                 cls += "ForSequenceClassification"
-        elif cls == "TransformersMultiModal" and processor_has_attr(
-            self.model,
-            self.hf_config.model_type,
-            "apply_transcription_request",
-            revision=self.revision,
-            trust_remote_code=self.trust_remote_code,
-        ):
-            cls += "ForTranscription"
         else:
+            if cls == "TransformersMultiModal":
+                from vllm.transformers_utils.processor import processor_has_attr
+
+                if processor_has_attr(
+                    self.model,
+                    self.hf_config.model_type,
+                    "apply_transcription_request",
+                    revision=self.revision,
+                    trust_remote_code=self.trust_remote_code,
+                ):
+                    return cls + "ForTranscription"
             cls += "ForCausalLM"
         return cls
 
@@ -2669,6 +2671,8 @@ _FLOAT16_NOT_SUPPORTED_MODELS = {
     "gemma3": "Numerical instability. Please use bfloat16 or float32 instead.",
     "gemma3_text": "Numerical instability. Please use bfloat16 or float32 instead.",
     "glm4": "Numerical instability. Please use bfloat16 or float32 instead.",
+    "glm5_next": "The mHC kernels only support bfloat16.",
+    "glm5_next_text": "The mHC kernels only support bfloat16.",
     "shieldgemma2": "Numerical instability. Please use bfloat16 or float32 instead.",
 }
 

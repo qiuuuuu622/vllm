@@ -20,8 +20,8 @@ from vllm.model_executor.layers.fused_moe.utils import (
 from vllm.platforms import current_platform
 from vllm.v1.worker.ubatching import (
     dbo_enabled,
-    dbo_switch_to_compute_sync,
-    dbo_yield_and_switch_from_compute_to_comm,
+    dbo_switch_to_comm_sync,
+    dbo_yield_and_switch_from_comm_to_compute,
 )
 
 
@@ -137,9 +137,15 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
         device: torch.device,
         weight_and_reduce_impl: mk.TopKWeightAndReduce,
     ) -> torch.Tensor | None:
-        if isinstance(weight_and_reduce_impl, TopKWeightAndReduceNoOP):
-            return self._allocate_combine_input(shape, dtype, device)
-        return None
+        if not isinstance(weight_and_reduce_impl, TopKWeightAndReduceNoOP):
+            return None
+        output = self._allocate_combine_input(shape, dtype, device)
+        if output is None and dbo_enabled():
+            # The combine reads the experts' output after this microbatch
+            # yields, while the other microbatch's experts reuse the shared
+            # workspace (one set under all-reduce-overlap): own the buffer.
+            output = torch.empty(shape, dtype=dtype, device=device)
+        return output
 
     def supports_dbo(self) -> bool:
         # prepare()/finalize() hand the collective to the comm stream
@@ -153,21 +159,22 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
         """Scope the dispatch/combine collective runs in.
 
         Without DBO the collective runs on the calling stream. Under DBO it
-        runs on the comm stream so the peer ubatch can compute while it is in
-        flight, using the same compute/comm handoff as DeepEP-HT. Graph
-        capture keeps every collective on the capture stream, so overlap is
-        limited to eager steps (prefill).
+        runs on the comm stream while the peer ubatch computes. Like the TP
+        all-reduce hand-off it is launched before yielding: its outputs come
+        from the comm stream's pool, and a block there may still be read by
+        compute kernels the peer enqueued. The comm stream waits on a compute
+        event recorded at launch, after every such read. Graph capture keeps
+        every collective on the capture stream, so overlap is limited to eager
+        steps (prefill).
         """
         if not dbo_enabled() or torch.cuda.is_current_stream_capturing():
             yield
             return
-        # Release the CPU to the peer ubatch so it can enqueue compute while
-        # this ubatch's collective runs; the compute stream waits on exit.
-        dbo_yield_and_switch_from_compute_to_comm()
+        dbo_switch_to_comm_sync()
         try:
             yield
         finally:
-            dbo_switch_to_compute_sync()
+            dbo_yield_and_switch_from_comm_to_compute()
 
     def prepare(
         self,

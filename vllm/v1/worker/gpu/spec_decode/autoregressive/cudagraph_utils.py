@@ -1,14 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
+from typing import Any
 
 import torch
+import torch.nn as nn
 
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.kv_cache_interface import KVCacheConfig
-from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
+from vllm.v1.spec_decode.dynamic.utils import get_dynamic_sd_candidate_depths
 from vllm.v1.worker.gpu.block_table import BlockTables
+from vllm.v1.worker.gpu.cudagraph_regimes import resolve_model_from_capture_args
 from vllm.v1.worker.gpu.cudagraph_utils import (
     BatchExecutionDescriptor,
     CudaGraphManager,
@@ -34,6 +37,12 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
     earlier capture would execute kernels with stale buffer contents.
     """
 
+    def _warmup_regime_key(self, desc: BatchExecutionDescriptor) -> tuple[Any, ...]:
+        base_key = super()._warmup_regime_key(desc)
+        if isinstance(desc, SpeculatorBatchDescriptor):
+            return (*base_key, desc.num_speculative_tokens)
+        return base_key
+
     def specialize_spec_tokens(
         self, desc: BatchExecutionDescriptor, num_speculative_tokens: int
     ) -> BatchExecutionDescriptor:
@@ -57,20 +66,25 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
         progress_bar_desc: str = "Capturing CUDA graphs",
         specialize_spec_tokens: bool = False,
         slot_mappings_buffer: torch.Tensor | None = None,
+        model: nn.Module | None = None,
+        breakpoints: Iterable[int] | None = None,
     ) -> None:
         if specialize_spec_tokens:
             speculative_config = self.vllm_config.speculative_config
             assert speculative_config is not None
-            dense_schedule = build_dynamic_sd_schedule_lookup(
-                speculative_config.num_speculative_tokens_per_batch_size,
-                vllm_max_batch_size=self.max_num_reqs,
-                vllm_num_speculative_tokens=self.vllm_config.num_speculative_tokens,
+            candidate_depths = get_dynamic_sd_candidate_depths(
+                speculative_config,
+                max_batch_size=self.max_num_reqs,
+                max_k=self.vllm_config.num_speculative_tokens,
+            )
+            multi_step_depths = sorted(
+                (d for d in candidate_depths if d > 1), reverse=True
             )
             self._capture_descs = {
                 mode: [
                     SpeculatorBatchDescriptor(**vars(desc), num_speculative_tokens=k)
                     for desc in descs
-                    for k in sorted(set(dense_schedule) - {0, 1}, reverse=True)
+                    for k in multi_step_depths
                 ]
                 for mode, descs in self._capture_descs.items()
             }
@@ -97,6 +111,7 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
                 max_query_len=desc.max_query_len or desc.uniform_token_count,
                 slot_mappings_buffer=slot_mappings_buffer,
             )
+            self._set_capture_attn_metadatas([(num_tokens, attn_metadata)])
 
             forward_kwargs = {}
             if self.decode_query_len == 1:
@@ -115,4 +130,10 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
                 **forward_kwargs,
             )
 
+        resolved_model = (
+            model
+            if model is not None
+            else resolve_model_from_capture_args(model_state, forward_fn)
+        )
+        self.configure_warmup_breakpoints(model=resolved_model, breakpoints=breakpoints)
         super().capture(create_forward_fn, progress_bar_desc)

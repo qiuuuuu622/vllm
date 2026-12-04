@@ -74,6 +74,22 @@ dimensions in compatible FlashAttention 3 or 4 configurations. Enable it with
 `--decode-context-parallel-size`, subject to the same tensor-parallel and KV-head
 constraints described above.
 
+### Sparse MLA on SM120 and SM121
+
+`FLASHINFER_MLA_SPARSE_SM120` supports decode context parallelism on NVIDIA
+SM120 and SM121 GPUs, including DGX Spark, with BF16 queries and packed
+`fp8_ds_mla` KV cache. Enable it for a supported sparse MLA model by adding:
+
+```bash
+--tensor-parallel-size 2 --decode-context-parallel-size 2 \
+--attention-backend FLASHINFER_MLA_SPARSE_SM120 --kv-cache-dtype fp8
+```
+
+DCP defaults to 1 (disabled); its size must divide the tensor-parallel size.
+The backend uses sparse MQA for prefill as well as decode, including chunked
+prefill. RoPE and native NoPE packed cache layouts use the same DCP path.
+HiSparse host-backed KV cache does not support DCP.
+
 ## Technical Discussions
 
 The main discussions happen in the `#sig-context-parallel` channel of [vLLM Slack](https://slack.vllm.ai/).

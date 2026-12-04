@@ -9,12 +9,7 @@ from vllm.config import ModelConfig
 from vllm.tasks import POOLING_TASKS, SupportedTask
 
 
-def register_api_routers(
-    args: Namespace,
-    app: FastAPI,
-    supported_tasks: tuple["SupportedTask", ...],
-    model_config: ModelConfig | None = None,
-):
+def register_base_api_routers(app: FastAPI) -> None:
     from vllm.entrypoints.serve import register_vllm_serve_api_routers
 
     register_vllm_serve_api_routers(app)
@@ -37,6 +32,13 @@ def register_api_routers(
 
     register_decisions_api_router(app)
 
+
+def register_task_api_routers(
+    args: Namespace,
+    app: FastAPI,
+    supported_tasks: tuple["SupportedTask", ...],
+    model_config: ModelConfig | None = None,
+) -> None:
     from vllm.entrypoints.serve.sagemaker.api_router import (
         attach_router as register_sagemaker_api_router,
     )
@@ -95,3 +97,13 @@ def register_api_routers(
         )
 
         register_fault_tolerance_api_router(app)
+
+
+def register_api_routers(
+    args: Namespace,
+    app: FastAPI,
+    supported_tasks: tuple["SupportedTask", ...],
+    model_config: ModelConfig | None = None,
+) -> None:
+    register_base_api_routers(app)
+    register_task_api_routers(args, app, supported_tasks, model_config)

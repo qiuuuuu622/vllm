@@ -19,7 +19,6 @@ import vllm.envs as envs
 from vllm.config.parallel import ParallelConfig
 from vllm.utils.network_utils import get_file_store_init_method
 from vllm.utils.system_utils import update_environment_variables
-from vllm.v1.attention.ops.dcp import _V_UP_PROJ_FIRST_MIN_TOKENS
 
 mp.set_start_method("spawn", force=True)
 
@@ -702,10 +701,7 @@ def _distributed_v_up_proj_a2a_worker(env: dict[str, str]) -> None:
     torch.accelerator.device_count() < 2, reason="Need at least 2 GPUs."
 )
 @pytest.mark.parametrize("dtype_name", ["bfloat16", "float32"])
-@pytest.mark.parametrize(
-    "num_tokens",
-    [_V_UP_PROJ_FIRST_MIN_TOKENS - 1, _V_UP_PROJ_FIRST_MIN_TOKENS],
-)
+@pytest.mark.parametrize("num_tokens", [1, 2])
 def test_distributed_v_up_proj_a2a_matches_combine_then_v_up_proj(
     dtype_name: str, num_tokens: int
 ):

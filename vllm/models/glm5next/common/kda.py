@@ -2,15 +2,19 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GLM-5.3-Flash KDA layer with separate convolutions and a bounded safe gate."""
 
+from typing import Any
+
 import torch
 from torch import nn
 from transformers import Glm5NextTextConfig
 
+from vllm import _custom_ops as ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import divide
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
@@ -50,6 +54,18 @@ from vllm.model_executor.utils import (
     refill_derived,
     set_weight_attrs,
 )
+from vllm.models.common.ops.fp8_token_quant import (
+    can_pdl_fp8_token_quant,
+    dual_per_token_fp8_quant_pdl,
+    per_token_fp8_quant_pdl,
+)
+from vllm.models.common.ops.sequence_parallel import (
+    FP8_ROW_SCALE_BYTES,
+    fp8_token_quant_runs_cuda_kernel,
+    sp_all_gather_input,
+    sp_all_gather_packed_fp8,
+    takes_fp8_token_rows,
+)
 from vllm.models.glm5next.nvidia.ops.kda_prefill_conv import (
     causal_conv1d_planar,
     planar_conv_pays_off,
@@ -66,6 +82,7 @@ from vllm.utils.flashinfer import (
     has_flashinfer_packed_fused_kda_decode,
     has_flashinfer_recurrent_kda,
 )
+from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.worker.workspace import current_workspace_manager
@@ -81,6 +98,11 @@ else:
     from vllm.models.glm5next.nvidia.ops.third_party.kda import (
         chunk_kda_with_fused_gate,
         fused_recurrent_kda,
+    )
+    from vllm.models.kimi_k3.nvidia.kda_metadata import KimiK3KDAAttentionBackend
+    from vllm.models.kimi_k3.nvidia.ops.recoverssm import (
+        KDARecoverSSMRecords,
+        kda_recoverssm_verify,
     )
 
 
@@ -332,6 +354,7 @@ def _is_flashinfer_kda_decode_supported(
     conv_state_dtype: torch.dtype,
     state_dtype: torch.dtype,
     lower_bound: float | None,
+    use_recoverssm: bool = False,
 ) -> bool:
     """Whether FlashInfer's fused KDA decode (`query_len` 1) or its packed
     draft-verify decode (`query_len` 1 + num_spec) runs this layer."""
@@ -340,6 +363,8 @@ def _is_flashinfer_kda_decode_supported(
         has_kernel = has_flashinfer_fused_kda_decode()
         heads = (8, 12, 16, 24, 32, 48, 64, 96)
     else:
+        if use_recoverssm:
+            return False
         # The packed kernel supports only the SD conv-state layout.
         has_kernel = (
             has_flashinfer_packed_fused_kda_decode() and not is_conv_state_dim_first()
@@ -361,6 +386,38 @@ def _is_flashinfer_kda_decode_supported(
     )
 
 
+def _is_native_kda_decode_supported(
+    num_heads: int,
+    head_dim: int,
+    conv_size: int,
+    query_len: int,
+    dtype: torch.dtype,
+    conv_state_dtype: torch.dtype,
+    state_dtype: torch.dtype,
+    lower_bound: float | None,
+) -> bool:
+    """Whether vLLM's native CUDA fused KDA decode kernel runs this layer
+    (plain decode, multi-slot draft-verify, and RecoverSSM verify)."""
+    if (
+        not current_platform.is_cuda()
+        or not hasattr(torch.ops._C, "fused_kda_decode")
+        or num_heads <= 0
+        or head_dim != 128
+        or conv_size != 4
+        or not (1 <= query_len <= 8)
+        or dtype != torch.bfloat16
+        or conv_state_dtype != torch.bfloat16
+        or state_dtype not in (torch.float32, torch.bfloat16)
+        or (lower_bound is not None and lower_bound >= 0)
+    ):
+        return False
+    return (
+        current_platform.is_device_capability(90)
+        or current_platform.is_device_capability_family(100)
+        or current_platform.is_device_capability_family(120)
+    )
+
+
 def _resolve_kda_decode_backend(
     backend: str,
     num_heads: int,
@@ -371,19 +428,18 @@ def _resolve_kda_decode_backend(
     conv_state_dtype: torch.dtype,
     state_dtype: torch.dtype,
     lower_bound: float | None,
+    use_recoverssm: bool = False,
 ) -> str:
-    """Pick the decode kernels: FlashInfer's fused KDA decode (conv + SiLU, the
-    recurrence and the gated RMSNorm in one launch per layer) or the Triton
-    conv, recurrence and norm kernels. `backend` comes from
-    `additional_config.kda_decode_backend` (`--kda-decode-backend`: auto /
-    flashinfer / triton) and covers plain and draft-verify rows; `auto` picks
-    FlashInfer when it supports the layer. `query_len` is 1 for plain decode
-    rows and 1 + num_speculative_tokens for draft-verify rows."""
-    if backend not in ("auto", "flashinfer", "triton"):
+    """Pick the decode kernels: FlashInfer's fused KDA decode, vLLM's native
+    CUDA fused KDA decode (conv + SiLU, recurrence/RecoverSSM verify, and
+    gated RMSNorm in one launch per layer on SM90/SM10x/SM12x), or the Triton
+    kernels. `backend` comes from `additional_config.kda_decode_backend`
+    (`--kda-decode-backend`: auto / native / flashinfer / triton)."""
+    if backend not in ("auto", "native", "flashinfer", "triton"):
         raise ValueError(f"Unsupported GLM-5.3 KDA decode backend: {backend}")
     if backend == "triton":
         return "triton"
-    if _is_flashinfer_kda_decode_supported(
+    flashinfer_supported = _is_flashinfer_kda_decode_supported(
         num_heads,
         head_dim,
         conv_size,
@@ -392,7 +448,9 @@ def _resolve_kda_decode_backend(
         conv_state_dtype,
         state_dtype,
         lower_bound,
-    ):
+        use_recoverssm=use_recoverssm,
+    )
+    if backend in ("auto", "flashinfer") and flashinfer_supported:
         logger.info_once(
             "Using FlashInfer fused KDA decode (%d tokens per row).", query_len
         )
@@ -400,19 +458,55 @@ def _resolve_kda_decode_backend(
     if backend == "flashinfer":
         raise RuntimeError(
             "FlashInfer fused KDA decode requires CUDA SM10x, 8/12/16/24/32/48/"
-            "64/96 local heads (12-96 and the SD conv-state layout for "
-            "draft-verify rows, at most 7 speculative tokens), head_dim 128, "
-            "conv width 4, bfloat16 activations and conv state, a float32 or "
-            "bfloat16 recurrent state and a bounded gate."
+            "64/96 local heads (12-96, the SD conv-state layout and RecoverSSM "
+            "disabled for draft-verify rows, at most 7 speculative tokens), "
+            "head_dim 128, conv width 4, bfloat16 activations and conv state, a "
+            "float32 or bfloat16 recurrent state and a bounded gate."
+        )
+    native_supported = _is_native_kda_decode_supported(
+        num_heads,
+        head_dim,
+        conv_size,
+        query_len,
+        dtype,
+        conv_state_dtype,
+        state_dtype,
+        lower_bound,
+    )
+    if native_supported and (
+        backend == "native"
+        or not current_platform.is_device_capability_family(100)
+        or use_recoverssm
+    ):
+        logger.info_once(
+            "Using native fused KDA decode (%d tokens per row%s).",
+            query_len,
+            ", RecoverSSM" if use_recoverssm else "",
+        )
+        return "native"
+    if backend == "native":
+        raise RuntimeError(
+            "Native fused KDA decode requires CUDA SM90/SM10x/SM12x, "
+            "torch.ops._C.fused_kda_decode, head_dim 128, conv width 4, "
+            "1-8 tokens per row, bfloat16 activations and conv state, and a "
+            "float32 or bfloat16 recurrent state."
         )
     return "triton"
 
 
 class Glm5NextLinearAttention(GatedDeltaNetAttention):
+    # Its state slot comes from the aligned state indices, which both parts
+    # of a prefill split across DBO microbatches share.
+    shares_split_prefill_slot = True
     head_dim: int
     num_heads: int
     conv_size: int
     kda_prefill_conv: str
+
+    def get_attn_backend(self) -> type[AttentionBackend]:
+        if self.cache_config.use_kda_recoverssm:
+            return KimiK3KDAAttentionBackend
+        return super().get_attn_backend()
 
     def get_cache_checkpoint_alignment(self) -> int | None:
         return kda_prefill_checkpoint_alignment(self.kda_prefill_backend)
@@ -535,6 +629,14 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             prefix=f"{prefix}.o_proj",
         )
 
+        # Gather the sequence-parallel input as FP8 rows when the input
+        # projection quantizes it with the CUDA kernel (sp_all_gather_input).
+        self.sequence_parallel_fp8_rows = (
+            vllm_config.parallel_config.use_sequence_parallel_moe
+            and self.tp_size > 1
+            and fp8_token_quant_runs_cuda_kernel()
+        )
+
         compilation_config = get_current_vllm_config().compilation_config
         if prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
@@ -588,8 +690,9 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             conv_state_dtype,
             recurrent_state_dtype,
             self.kda_lower_bound,
+            use_recoverssm=self.cache_config.use_kda_recoverssm,
         )
-        # FlashInfer's [3, width, P] fp32 conv weight and fp32 norm weight,
+        # Fused decode's [3, width, P] fp32 conv weight and fp32 norm weight,
         # built in process_weights_after_loading.
         self._fi_conv_weight: torch.Tensor | None = None
         self._fi_norm_weight: torch.Tensor | None = None
@@ -683,6 +786,25 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                     (1, max_tokens, self.local_num_heads, self.head_dim),
                     vllm_config.model_config.dtype,
                 ),
+            )
+
+        # KDA RecoverSSM (--use-replayssm) verifies a speculative window from the
+        # request's checkpoint and folds the accepted tokens in after sampling
+        # (KimiK3KDAMetadata.commit_recoverssm_state), so each request keeps one
+        # state slot instead of 1 + num_spec.
+        self.gate_lower_bound = self.kda_lower_bound
+        self.spec_query_len = self.num_spec + 1
+        self.recoverssm_backend: str | None = None
+        self.recoverssm_records: KDARecoverSSMRecords | None = None
+        if self.cache_config.use_kda_recoverssm:
+            self.recoverssm_backend = "triton"
+            self.recoverssm_records = KDARecoverSSMRecords.allocate(
+                vllm_config.scheduler_config.max_num_seqs,
+                self.local_num_heads,
+                self.spec_query_len,
+                self.head_dim,
+                vllm_config.model_config.dtype,
+                self.conv1d.weight.device,
             )
 
     def _flashkda_prefill(
@@ -820,12 +942,52 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         q, k, v = qkv.split(self.local_projection_size, dim=-1)
         return q, k, v
 
+    @property
+    def uses_fp8_sp_input(self) -> bool:
+        """Whether `gather_sequence_parallel_input` transfers FP8-packed rows."""
+        return self.sequence_parallel_fp8_rows and takes_fp8_token_rows(
+            self.in_proj_qkvbfg_a
+        )
+
+    @property
+    def tp_all_gather_width(self) -> int | None:
+        """Bytes per row of the sequence-parallel input gather when it carries
+        FP8 rows (`sp_all_gather_input`), for the PCIe IPC all-gather setup."""
+        if self.uses_fp8_sp_input:
+            return self.hidden_size + FP8_ROW_SCALE_BYTES
+        return None
+
+    tp_all_gather_dtype = torch.uint8
+
+    def gather_sequence_parallel_input(
+        self, hidden_states: torch.Tensor, num_tokens: int
+    ) -> "torch.Tensor | QuantizedActivation":
+        """All-gather the sequence-parallel shard of the layer input."""
+        return sp_all_gather_input(
+            hidden_states,
+            self.in_proj_qkvbfg_a,
+            num_tokens,
+            self.sequence_parallel_fp8_rows,
+        )
+
+    def gather_packed_sequence_parallel_input(
+        self, packed: torch.Tensor, num_tokens: int, orig_dtype: torch.dtype
+    ) -> "QuantizedActivation":
+        """All-gather pre-packed FP8+scale rows produced by fused mHC norm."""
+        return sp_all_gather_packed_fp8(
+            packed, self.hidden_size, num_tokens, orig_dtype
+        )
+
     def forward(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: "torch.Tensor | QuantizedActivation",
         positions: torch.Tensor,
     ) -> torch.Tensor:
-        num_tokens = hidden_states.size(0)
+        num_tokens = (
+            hidden_states.orig_shape[0]
+            if isinstance(hidden_states, QuantizedActivation)
+            else hidden_states.size(0)
+        )
         # One merged GEMM for q, k, v, b, f_a, g_a (replaces 6 separate GEMMs).
         projected = self.in_proj_qkvbfg_a(hidden_states)[0]
         qkv, beta_raw, f_a, g_a = projected.split(
@@ -844,17 +1006,23 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # / spec-verify steps then skip the _cast_sigmoid kernel and its fp32
         # intermediate entirely.
         beta = beta_raw.unsqueeze(0)
-        g1 = self.f_b_proj(f_a)[0]
+        if can_pdl_fp8_token_quant(
+            self.f_b_proj, self.head_dim
+        ) and can_pdl_fp8_token_quant(self.g_b_proj, self.head_dim):
+            f_a_in, g_a_in = dual_per_token_fp8_quant_pdl(f_a, g_a)
+        else:
+            f_a_in, g_a_in = f_a, g_a
+        g1 = self.f_b_proj(f_a_in)[0]
         g1 = g1.reshape(1, -1, self.local_num_heads, self.head_dim)
 
-        g_proj_states = self.g_b_proj(g_a)[0]
+        g_proj_states = self.g_b_proj(g_a_in)[0]
         # Must stay 3D: rms_norm_gated reads H from g.shape[-2].
         g2 = g_proj_states.reshape(-1, self.local_num_heads, self.head_dim)
 
         core_attn_out = torch.empty(
             (1, num_tokens, self.local_num_heads, self.head_dim),
-            dtype=hidden_states.dtype,
-            device=hidden_states.device,
+            dtype=projected.dtype,
+            device=projected.device,
         )
         # Call the decorated eager break directly so host-side prefill branches
         # are not captured by PIECEWISE CUDA graphs.
@@ -868,18 +1036,25 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         if not self._norm_in_forward:
             core_attn_out = self.o_norm(core_attn_out, g2)
         core_attn_out = core_attn_out.reshape(core_attn_out.size(1), -1)
-        return self.o_proj(core_attn_out)[0]
+        o_in = (
+            per_token_fp8_quant_pdl(core_attn_out)
+            if core_attn_out.stride(1) == 1
+            and getattr(self.o_proj, "input_is_parallel", True)
+            and can_pdl_fp8_token_quant(self.o_proj, core_attn_out.shape[1])
+            else core_attn_out
+        )
+        return self.o_proj(o_in)[0]
 
     @property
     def _norm_in_forward(self) -> bool:
-        """FlashInfer's fused decode applies o_norm itself, so with it
-        `_forward` returns normed output for every step type: a breakable CUDA
-        graph replays the code after `_forward` as captured, whatever the live
-        step."""
-        return self.kda_decode_backend == "flashinfer"
+        """Fused KDA decode (FlashInfer or native CUDA) applies o_norm itself,
+        so `_forward` returns normed output for every step type: a breakable
+        CUDA graph replays the code after `_forward` as captured, whatever the
+        live step."""
+        return self.kda_decode_backend in ("flashinfer", "native")
 
     def process_weights_after_loading(self) -> None:
-        """Build FlashInfer's conv and norm weights from the loaded weights;
+        """Build fused decode's conv and norm weights from the loaded weights;
         reloads refill them in place."""
         if not self._norm_in_forward:
             return
@@ -891,7 +1066,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         )
         refill_derived(self, "_fi_norm_weight", self.o_norm.weight.float().contiguous())
 
-    def _flashinfer_decode_rows(
+    def _fused_decode_rows(
         self,
         metadata: GDNAttentionMetadata,
         qkv: torch.Tensor,
@@ -902,25 +1077,24 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         conv_state: torch.Tensor,
         state: torch.Tensor,
     ) -> int:
-        """Runs the step's leading decode rows through FlashInfer's fused
-        decode and returns their token count (0 if it runs none). Without
-        speculative decoding these are the decode rows of decode and mixed
-        steps (vLLM orders decodes first); with it, every row of a step of
-        draft-verify rows only."""
-        if self.kda_decode_backend != "flashinfer":
+        """Runs the step's leading decode rows through the fused KDA decode
+        kernel (FlashInfer or native CUDA) and returns their token count (0 if
+        it runs none). Handles plain decode, mixed decode+prefill, pure
+        multi-slot draft-verify, and pure RecoverSSM verify."""
+        if self.kda_decode_backend == "triton":
             return 0
-        if self.num_spec:
-            if (
+        if metadata.num_spec_decodes > 0:
+            if metadata.num_decodes or metadata.num_prefills:
+                return 0
+            if self.kda_decode_backend == "flashinfer" and (
                 metadata.spec_sequence_masks is None
-                or metadata.num_spec_decodes == 0
-                or metadata.num_decodes
-                or metadata.num_prefills
+                or self.recoverssm_records is not None
             ):
                 return 0
             assert metadata.spec_state_indices_tensor is not None
             assert metadata.spec_query_start_loc is not None
             n = metadata.num_actual_tokens
-            self._flashinfer_decode(
+            self._fused_decode(
                 x=qkv,
                 conv_state=conv_state,
                 raw_gate=g1,
@@ -931,14 +1105,27 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 output=out[:, :n],
                 query_start_loc=metadata.spec_query_start_loc,
                 num_accepted_tokens=metadata.num_accepted_tokens,
+                records=self.recoverssm_records,
+                deferred=getattr(metadata, "recoverssm_deferred", None),
             )
             return n
+        if self.num_spec and self.kda_decode_backend == "flashinfer":
+            return 0
         n = metadata.num_decode_tokens
-        # A mixed step with prefix-cache checkpoints runs on the chunked path.
-        if n == 0 or (metadata.num_prefills and metadata.checkpoint is not None):
+        # A mixed step with prefix-cache checkpoints (or without prefill tail
+        # metadata) runs on the chunked path.
+        if n == 0 or (
+            metadata.num_prefills
+            and (
+                metadata.checkpoint is not None
+                or metadata.prefill_query_start_loc is None
+                or metadata.prefill_state_indices is None
+                or metadata.prefill_has_initial_state is None
+            )
+        ):
             return 0
         assert metadata.non_spec_state_indices_tensor is not None
-        self._flashinfer_decode(
+        self._fused_decode(
             x=qkv[:n],
             conv_state=conv_state,
             raw_gate=g1[:, :n],
@@ -950,7 +1137,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         )
         return n
 
-    def _flashinfer_decode(
+    def _fused_decode(
         self,
         x: torch.Tensor,
         conv_state: torch.Tensor,
@@ -958,16 +1145,55 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         raw_beta: torch.Tensor,
         state_indices: torch.Tensor,
         state: torch.Tensor,
-        output_gate: torch.Tensor,
+        output_gate: torch.Tensor | None,
         output: torch.Tensor,
         query_start_loc: torch.Tensor | None = None,
         num_accepted_tokens: torch.Tensor | None = None,
+        records: "KDARecoverSSMRecords | None" = None,
+        deferred: Any = None,
     ) -> None:
-        """FlashInfer fused KDA decode: conv + SiLU with the conv-state update,
-        the recurrence and the gated RMSNorm, written into `output`. Rows
-        with a non-positive slot are null rows. With `query_start_loc` the
-        rows are draft-verify rows (`state_indices` [N, 1 + num_spec])."""
+        """Fused KDA decode: conv + SiLU with conv-state update, the KDA
+        recurrence (or RecoverSSM verify), and optional gated RMSNorm, written
+        into `output`. Rows with a non-positive slot are null rows."""
         assert self._fi_conv_weight is not None
+        if output_gate is not None:
+            assert self._fi_norm_weight is not None
+        if self.kda_decode_backend == "native":
+            state_idx_arg = (
+                state_indices[:, 0]
+                if records is not None and state_indices.ndim == 2
+                else state_indices
+            )
+            use_deferred = deferred is not None and records is not None
+            ops.fused_kda_decode(
+                x=x,
+                weight=self._fi_conv_weight,
+                bias=self.conv1d.bias,
+                conv_state=conv_state,
+                raw_g=raw_gate,
+                raw_beta=raw_beta,
+                A_log=self.A_log.view(-1),
+                dt_bias=self.dt_bias,
+                state_indices=state_idx_arg,
+                state=state,
+                out=output,
+                lower_bound=self.kda_lower_bound,
+                output_gate=output_gate,
+                norm_weight=self._fi_norm_weight if output_gate is not None else None,
+                norm_eps=self.o_norm.eps,
+                query_start_loc=query_start_loc,
+                num_accepted_tokens=num_accepted_tokens,
+                correction_cache=records.correction if records is not None else None,
+                kg_cache=records.key_gate if records is not None else None,
+                record_indices=(
+                    deferred.record_rows[: state_idx_arg.shape[0]]
+                    if use_deferred
+                    else None
+                ),
+                pending_commits=deferred.pending if use_deferred else None,
+            )
+            return
+        assert output_gate is not None
         assert self._fi_norm_weight is not None
         kwargs = dict(
             x=x,
@@ -1047,6 +1273,9 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             )
             return out
         assert self.kda_lower_bound is not None
+        # The host offsets spare FlashInfer a blocking read of `cu_seqlens`
+        # in every layer.
+        assert cu_seqlens is metadata.prefill_query_start_loc
         plan = metadata.flashinfer_checkpoint_plan if checkpoint is not None else None
         state_checkpoints: torch.Tensor | None = None
         if checkpoint is not None:
@@ -1071,6 +1300,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             use_gate_in_kernel=True,
             lower_bound=self.kda_lower_bound,
             cu_seqlens=_int64_cu_seqlens(metadata, cu_seqlens),
+            cu_seqlens_host=metadata.prefill_query_start_loc_cpu,
             ssm_state_indices=state_indices,
             output=out,
             beta_is_logit=True,
@@ -1122,14 +1352,13 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         )  # noqa: E501
         num_actual_tokens = attn_metadata_narrowed.num_actual_tokens
         # Spec-decode metadata (all None when speculative decoding is disabled).
-        spec_sequence_masks = attn_metadata_narrowed.spec_sequence_masks
         spec_query_start_loc = attn_metadata_narrowed.spec_query_start_loc
         spec_state_indices_tensor = attn_metadata_narrowed.spec_state_indices_tensor
         spec_token_indx = attn_metadata_narrowed.spec_token_indx
         non_spec_token_indx = attn_metadata_narrowed.non_spec_token_indx
         num_accepted_tokens = attn_metadata_narrowed.num_accepted_tokens
         num_spec_decodes = attn_metadata_narrowed.num_spec_decodes
-        use_spec = spec_sequence_masks is not None and num_spec_decodes > 0
+        use_spec = num_spec_decodes > 0
         # Safe-gate checkpoints use the bounded sigmoid variant.
         safe_gate = self.kda_safe_gate
         lower_bound = self.kda_lower_bound
@@ -1155,7 +1384,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         )
         conv_bias = self.conv1d.bias
 
-        num_fused_decodes = self._flashinfer_decode_rows(
+        num_fused_decodes = self._fused_decode_rows(
             attn_metadata_narrowed,
             qkv_proj_states,
             g1,
@@ -1200,11 +1429,19 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             qkv_ns, g1_ns, beta_ns = qkv_proj_states, g1, beta
 
         # --- causal conv1d: spec (draft-verify) path ---
-        if use_spec:
+        native_fused_spec_mixed = use_spec and self.kda_decode_backend == "native"
+        if use_spec and not native_fused_spec_mixed:
             assert spec_state_indices_tensor is not None
             assert num_accepted_tokens is not None
+            spec_deferred = getattr(attn_metadata_narrowed, "recoverssm_deferred", None)
+            if spec_deferred is not None:
+                spec_deferred.flush()
             conv_idx = spec_state_indices_tensor[:, 0][:num_spec_decodes]
-            conv_mql = spec_state_indices_tensor.size(-1)
+            conv_mql = (
+                self.spec_query_len
+                if self.recoverssm_records is not None
+                else spec_state_indices_tensor.size(-1)
+            )
             qkv_spec = causal_conv1d_update(
                 qkv_spec,
                 conv_state,
@@ -1278,27 +1515,99 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             assert spec_state_indices_tensor is not None
             assert num_accepted_tokens is not None
             assert spec_query_start_loc is not None
-            # Gate computed inside the recurrent kernel (COMPUTE_GATE) from
-            # raw g1 — replicates fused_kda_gate's arithmetic bit-for-bit and
-            # skips its launch + fp32 [n, H, D] intermediate per layer.
-            core_attn_out_spec, _ = fused_recurrent_kda(
-                q=_rearr(q_spec),
-                k=_rearr(k_spec),
-                v=_rearr(v_spec),
-                g=g1_spec,
-                beta=beta_spec,
-                initial_state=recurrent_state,
-                use_qk_l2norm_in_kernel=True,
-                cu_seqlens=spec_query_start_loc[: num_spec_decodes + 1],
-                ssm_state_indices=spec_state_indices_tensor,
-                num_accepted_tokens=num_accepted_tokens,
-                out=spec_out,
-                sigmoid_beta=True,
-                a_log=self.A_log,
-                g_bias=self.dt_bias,
-                compute_gate=True,
-                lower_bound=lower_bound,
-            )
+            if native_fused_spec_mixed:
+                assert qkv_spec is not None
+                assert g1_spec is not None and beta_spec is not None
+                core_attn_out_spec = (
+                    spec_out
+                    if spec_out is not None
+                    else torch.empty(
+                        (1, qkv_spec.size(0), self.local_num_heads, self.head_dim),
+                        dtype=qkv_spec.dtype,
+                        device=qkv_spec.device,
+                    )
+                )
+                self._fused_decode(
+                    x=qkv_spec,
+                    conv_state=conv_state,
+                    raw_gate=g1_spec,
+                    raw_beta=beta_spec,
+                    state_indices=spec_state_indices_tensor[:num_spec_decodes],
+                    state=recurrent_state,
+                    output_gate=None,
+                    output=core_attn_out_spec,
+                    query_start_loc=spec_query_start_loc[: num_spec_decodes + 1],
+                    num_accepted_tokens=num_accepted_tokens[:num_spec_decodes],
+                    records=self.recoverssm_records,
+                    deferred=getattr(
+                        attn_metadata_narrowed, "recoverssm_deferred", None
+                    ),
+                )
+            elif self.recoverssm_records is not None:
+                spec_deferred = getattr(
+                    attn_metadata_narrowed, "recoverssm_deferred", None
+                )
+                if spec_deferred is not None:
+                    from vllm.models.kimi_k3.nvidia.specialized_decode.recoverssm.kernels import (  # noqa: E501
+                        kda_recoverssm_verify as deferred_verify,
+                    )
+
+                    core_attn_out_spec = deferred_verify(
+                        q=_rearr(q_spec),
+                        k=_rearr(k_spec),
+                        v=_rearr(v_spec),
+                        raw_g=g1_spec,
+                        raw_beta=beta_spec,
+                        A_log=self.A_log.view(-1),
+                        dt_bias=self.dt_bias,
+                        lower_bound=lower_bound,
+                        checkpoint_state=recurrent_state,
+                        records=self.recoverssm_records,
+                        query_start_loc=spec_query_start_loc[: num_spec_decodes + 1],
+                        state_indices=conv_idx,
+                        spec_query_len=self.spec_query_len,
+                        out=spec_out,
+                        record_indices=spec_deferred.record_rows[:num_spec_decodes],
+                    )
+                else:
+                    core_attn_out_spec = kda_recoverssm_verify(
+                        q=_rearr(q_spec),
+                        k=_rearr(k_spec),
+                        v=_rearr(v_spec),
+                        raw_g=g1_spec,
+                        raw_beta=beta_spec,
+                        A_log=self.A_log.view(-1),
+                        dt_bias=self.dt_bias,
+                        lower_bound=lower_bound,
+                        checkpoint_state=recurrent_state,
+                        records=self.recoverssm_records,
+                        query_start_loc=spec_query_start_loc[: num_spec_decodes + 1],
+                        state_indices=conv_idx,
+                        spec_query_len=self.spec_query_len,
+                        out=spec_out,
+                    )
+            else:
+                # Gate computed inside the recurrent kernel (COMPUTE_GATE) from
+                # raw g1 — replicates fused_kda_gate's arithmetic bit-for-bit
+                # and skips its launch + fp32 [n, H, D] intermediate per layer.
+                core_attn_out_spec, _ = fused_recurrent_kda(
+                    q=_rearr(q_spec),
+                    k=_rearr(k_spec),
+                    v=_rearr(v_spec),
+                    g=g1_spec,
+                    beta=beta_spec,
+                    initial_state=recurrent_state,
+                    use_qk_l2norm_in_kernel=True,
+                    cu_seqlens=spec_query_start_loc[: num_spec_decodes + 1],
+                    ssm_state_indices=spec_state_indices_tensor,
+                    num_accepted_tokens=num_accepted_tokens,
+                    out=spec_out,
+                    sigmoid_beta=True,
+                    a_log=self.A_log,
+                    g_bias=self.dt_bias,
+                    compute_gate=True,
+                    lower_bound=lower_bound,
+                )
 
         # --- core attention: non-spec path (prefill or plain decode) ---
         core_attn_out_non_spec = None

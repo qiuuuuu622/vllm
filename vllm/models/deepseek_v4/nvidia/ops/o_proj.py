@@ -6,6 +6,11 @@ from typing import TYPE_CHECKING
 import torch
 import torch.nn as nn
 
+from vllm.model_executor.kernels.linear.decode_gemv import decode_gemv_of
+from vllm.model_executor.kernels.linear.mxfp8.b12x_bmm import (
+    PackedGroupedMxfp8Weight,
+    apply_grouped_mxfp8_inv_rope,
+)
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Dynamic128Sym,
@@ -15,6 +20,7 @@ from vllm.models.deepseek_v4.common.ops.fused_inv_rope_fp8_quant import (
 )
 from vllm.platforms import current_platform
 from vllm.utils.deep_gemm import fp8_einsum, get_tma_aligned_size
+from vllm.utils.torch_utils import direct_register_custom_op, eager_bypass_custom_op
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -34,6 +40,58 @@ def compute_fp8_einsum_recipe(
     einsum_recipe = (1, 128, 128) if cap.major <= 9 else (1, 1, block_size)
     tma_aligned_scales = cap.major >= 10
     return einsum_recipe, tma_aligned_scales
+
+
+def _wo_a_decode_gemv_impl(
+    o: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    index: int,
+    nope_dim: int,
+    rope_dim: int,
+    out_features: int,
+) -> torch.Tensor:
+    def rotate() -> torch.Tensor:
+        x, _ = fused_inv_rope_fp8_quant(
+            o,
+            positions,
+            cos_sin_cache,
+            n_groups=1,
+            heads_per_group=o.shape[1],
+            nope_dim=nope_dim,
+            rope_dim=rope_dim,
+            quantize=False,
+        )
+        return x.flatten(1)
+
+    return decode_gemv_of(index).inverse_rope(
+        o, positions, cos_sin_cache, rope_dim, rotate
+    )
+
+
+def _wo_a_decode_gemv_fake(
+    o: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    index: int,
+    nope_dim: int,
+    rope_dim: int,
+    out_features: int,
+) -> torch.Tensor:
+    return o.new_empty((o.shape[0], out_features))
+
+
+direct_register_custom_op(
+    op_name="dsv4_wo_a_decode_gemv",
+    op_func=_wo_a_decode_gemv_impl,
+    fake_impl=_wo_a_decode_gemv_fake,
+)
+# One wo_a group on the FP8 GEMV, whose x load does the inverse RoPE; steps
+# it does not take rotate first and run the layer's own kernel. The choice
+# depends on the row count, so it is made inside the op.
+_wo_a_decode_gemv = eager_bypass_custom_op(
+    "dsv4_wo_a_decode_gemv", _wo_a_decode_gemv_impl
+)
 
 
 def deep_gemm_fp8_o_proj(
@@ -62,6 +120,50 @@ def deep_gemm_fp8_o_proj(
     kernel, one `wo_a` group per slot with the live groups first, so only
     the padding groups are sliced off.
     """
+    packed_b12x = getattr(wo_a, "b12x_mxfp8_packed_weight", None)
+    if packed_b12x is not None:
+        # SM12x: the BF16 inverse-RoPE group(s) through the native MXFP8 GEMM.
+        assert not isinstance(o, QuantizedActivation)
+        gemv = getattr(wo_a, "decode_gemv", None)
+        if n_groups == 1 and gemv is not None:
+            return wo_b(
+                _wo_a_decode_gemv(
+                    o,
+                    positions,
+                    cos_sin_cache,
+                    gemv.index,
+                    nope_dim,
+                    rope_dim,
+                    o_lora_rank,
+                )
+            )
+        if (
+            isinstance(packed_b12x, PackedGroupedMxfp8Weight)
+            and getattr(wo_a, "bias", None) is None
+        ):
+            z = apply_grouped_mxfp8_inv_rope(
+                packed_b12x,
+                o,
+                positions,
+                cos_sin_cache,
+                heads_per_group=heads_per_group,
+                nope_dim=nope_dim,
+                rope_dim=rope_dim,
+            )
+            if z is not None:
+                return wo_b(z.flatten(1))
+        x, _ = fused_inv_rope_fp8_quant(
+            o,
+            positions,
+            cos_sin_cache,
+            n_groups=n_groups,
+            heads_per_group=heads_per_group,
+            nope_dim=nope_dim,
+            rope_dim=rope_dim,
+            quantize=False,
+            group_major=False,
+        )
+        return wo_b(wo_a.quant_method.apply(wo_a, x).flatten(1))
     use_fp8 = wo_a.weight.dtype == torch.float8_e4m3fn
     if isinstance(o, QuantizedActivation):
         assert use_fp8

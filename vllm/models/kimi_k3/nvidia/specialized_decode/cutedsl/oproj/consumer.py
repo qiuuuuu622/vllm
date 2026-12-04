@@ -160,7 +160,7 @@ class OprojConsumer:
 
     @cute.jit
     def allocate(self):
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         wpre = alloc(smem, Float32, (4, 16))
         pre = alloc(smem, Float32, (7, 16))
         blk = alloc(smem, Float32, 16)

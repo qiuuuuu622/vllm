@@ -82,8 +82,7 @@ GLM52_Q_B_PROJECTION = GLM52ProjectionSpec(
     dsv3_tokens=frozenset(range(3, 17)),
 )
 
-# The MTP eh_proj is a plain nn.Linear, so it gets its plan through
-# build_glm52_plan rather than a quant_method swap. cuBLAS wins from M=4 on SM103.
+# MTP eh_proj BF16 low-latency GEMM plan; cuBLAS wins from M=4 on SM103.
 GLM52_EH_PROJECTION = GLM52ProjectionSpec(
     n=6144,
     k=12288,

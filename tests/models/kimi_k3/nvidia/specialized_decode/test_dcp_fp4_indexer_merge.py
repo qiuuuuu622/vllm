@@ -107,7 +107,7 @@ def _global_case(world, n, max_sat):
 def _global_logits(cache, table, ends, q_rows, weights):
     """Brute force: DeepGEMM's FP4 paged MQA logits of every row over all its
     keys (BF16 [rows, max end])."""
-    from vllm.model_executor.layers.sparse_attn_indexer import (
+    from vllm.model_executor.kernels.attention.dsa.indexer_layout import (
         kv_cache_as_quant_view,
     )
     from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.dsa.index import (

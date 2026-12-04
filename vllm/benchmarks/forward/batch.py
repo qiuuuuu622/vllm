@@ -25,6 +25,9 @@ class BenchBatch:
     query_token_ids: dict[str, np.ndarray]
     # Per KV cache group: allocated (begin, end) block ranges.
     group_block_ranges: list[list[tuple[int, int]]]
+    # Per KV cache group: blocks in the pool its block IDs index.
+    group_num_blocks: list[int]
+    # Blocks used in the main pool, including the null block.
     num_blocks: int
     # req_id -> the runner's expected (scheduled, computed, is_decode).
     expected: dict[str, tuple[int, int, bool]]
@@ -77,11 +80,14 @@ def build_batch(
     dcp_size: int = 1,
     lookahead: int = 0,
     sampling_params: SamplingParams | None = None,
+    ssm_num_blocks: int | None = None,
 ) -> BenchBatch:
     """Allocate disjoint blocks and build `NewRequestData` for every request.
 
-    Groups share one block pool, so block IDs are unique across groups. Block
-    0 is the null block. Lookahead reserves space for the drafter's KV writes.
+    Groups share one block pool, so block IDs are unique across groups. With
+    `ssm_num_blocks` (decoupled SSM/KV pages), state-pool groups draw from a
+    separate pool of that size, like the scheduler. Block 0 of each pool is the
+    null block. Lookahead reserves space for the drafter's KV writes.
     Every request uses `sampling_params` (default: `SamplingParams()`).
 
     With prefix P = K - Q (KV length K, query length Q):
@@ -104,7 +110,12 @@ def build_batch(
     if sampling_params is None:
         sampling_params = SamplingParams()
     expected: dict[str, tuple[int, int, bool]] = {}
-    cursor = 1
+    pool_sizes = (num_kv_blocks, ssm_num_blocks)
+    group_pools = [
+        int(ssm_num_blocks is not None and group.ssm_state_pool)
+        for group in kv_cache_groups
+    ]
+    cursors = [1, 1]
     new_reqs = []
     query_token_ids = {}
     group_block_ranges: list[list[tuple[int, int]]] = [[] for _ in kv_cache_groups]
@@ -114,13 +125,16 @@ def build_batch(
         replay = min(replay_window, req.prefix_len) if req.prefix_hit else 0
         computed = req.prefix_len - replay
         block_ids = []
-        for group, ranges in zip(kv_cache_groups, group_block_ranges):
+        for group, pool, ranges in zip(
+            kv_cache_groups, group_pools, group_block_ranges
+        ):
             skipped, live = _num_blocks(
                 group, computed, req.kv_len + lookahead, dcp_size
             )
-            block_ids.append([0] * skipped + list(range(cursor, cursor + live)))
-            ranges.append((cursor, cursor + live))
-            cursor += live
+            begin = cursors[pool]
+            block_ids.append([0] * skipped + list(range(begin, begin + live)))
+            ranges.append((begin, begin + live))
+            cursors[pool] += live
         tokens = rng.integers(0, vocab_size, req.kv_len, dtype=np.int64)
         prompt = tokens[: req.prefix_len] if req.is_decode else tokens
         query_token_ids[req_id] = tokens[computed:]
@@ -144,11 +158,19 @@ def build_batch(
             output.scheduled_spec_decode_tokens[req_id] = tokens[
                 req.prefix_len + 1 :
             ].tolist()
-    if cursor > num_kv_blocks:
-        raise ValueError(
-            f"Case {case.name!r} needs {cursor} KV blocks, but only "
-            f"{num_kv_blocks} exist. Increase the KV cache size."
-        )
+    for name, cursor, size in zip(("KV", "SSM state"), cursors, pool_sizes):
+        if size is not None and cursor > size:
+            raise ValueError(
+                f"Case {case.name!r} needs {cursor} {name} blocks, but only "
+                f"{size} exist. Increase the KV cache size."
+            )
     output.scheduled_new_reqs = new_reqs
     output.total_num_scheduled_tokens = sum(output.num_scheduled_tokens.values())
-    return BenchBatch(output, query_token_ids, group_block_ranges, cursor, expected)
+    return BenchBatch(
+        scheduler_output=output,
+        query_token_ids=query_token_ids,
+        group_block_ranges=group_block_ranges,
+        group_num_blocks=[pool_sizes[pool] for pool in group_pools],
+        num_blocks=cursors[0],
+        expected=expected,
+    )

@@ -18,8 +18,15 @@ from vllm.model_executor.layers.quantization.base_config import (
 )
 
 if TYPE_CHECKING:
+    from vllm.distributed.eplb.eplb_state import EplbLayerState
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
-    from vllm.model_executor.layers.fused_moe.runner.shared_experts import SharedExperts
+    from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
+        SharedExperts,
+        SharedExpertsInput,
+    )
+    from vllm.model_executor.layers.fusion.quant_activation import (
+        QuantizedActivation,
+    )
 
 
 class FusedMoEMethodBase(QuantizeMethodBase):
@@ -142,21 +149,24 @@ class FusedMoEMethodBase(QuantizeMethodBase):
     def apply(
         self,
         layer: "RoutedExperts",
-        x: torch.Tensor,
+        x: "torch.Tensor | QuantizedActivation",
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         shared_experts: "SharedExperts | None",
-        shared_experts_input: torch.Tensor | None,
+        shared_experts_input: "SharedExpertsInput | None",
+        eplb_state: "EplbLayerState | None" = None,
     ) -> torch.Tensor | UnfinalizedMoEOutput:
         """Apply the MoE operation using modular kernels.
 
         Args:
             layer: RoutedExperts instance containing weight parameters
-            x: Input tensor
+            x: Input tensor, or that input quantized by the caller with the
+                key of `moe_kernel.input_quant_key()`
             topk_weights: Expert weights from router
             topk_ids: Selected expert IDs from router
             shared_experts_input: Input for shared experts (if any)
             shared_experts: The shared experts module, if any
+            eplb_state: Layer EPLB state when prepare fuses EPLB mapping
 
         Returns:
             Finalized routed states or a deferred-finalize output.

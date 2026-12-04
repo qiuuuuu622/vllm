@@ -42,7 +42,6 @@ import functools
 import cutlass
 import cutlass.cute as cute
 import cutlass.pipeline
-import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
 import torch
 from cutlass import BFloat16, Float32, Int32, Int64, Uint32, Uint64
@@ -65,7 +64,7 @@ from ..common.primitives import (
     store_shared_words,
 )
 from .index import FP4_ENTRY, fp4_query_views, is_fp4_cache
-from .topk_exchange import ll_push
+from .topk_exchange import LL64, ll_push
 
 PAGE = 64  # keys per indexer cache block
 DIM = 128
@@ -505,8 +504,8 @@ class IndexerScore:
         ab = cutlass.Float8E4M3FN
         mma = sm100_utils.make_trivial_tiled_mma(
             ab,
-            tcgen05.OperandMajorMode.K,
-            tcgen05.OperandMajorMode.K,
+            cute.nvgpu.OperandMajorMode.K,
+            cute.nvgpu.OperandMajorMode.K,
             Float32,
             tcgen05.CtaGroup.ONE,
             self.tiler[:2],
@@ -875,7 +874,7 @@ class IndexerScore:
                 cute.struct.MemRange[Int32, 2 * 2 * SF_CHUNK], 16
             ]
 
-        smem = utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         st = smem.allocate(Storage)
         if cutlass.const_expr(self.fp4):
             sA = smem.allocate_tensor(
@@ -922,7 +921,7 @@ class IndexerScore:
             cpasync.prefetch_descriptor(tma_k)
             cpasync.prefetch_descriptor(tma_q)
 
-        tmem = utils.TmemAllocator(
+        tmem = cutlass.memory.TmemAllocator(
             st.tmem_hold.ptr,
             barrier_for_retrieve=cutlass.pipeline.NamedBarrier(
                 barrier_id=1, num_threads=self.score_threads
@@ -1572,7 +1571,7 @@ class IndexerSelect:
         lane = tid % 32
         request = row // Q
 
-        smem = utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         hist = smem.allocate_tensor(Uint32, cute.make_layout(BINS), 16)
         whist = smem.allocate_tensor(Uint32, cute.make_layout((LOW, SELECT_WARPS)), 16)
         wabove = smem.allocate_tensor(Uint32, cute.make_layout(SELECT_WARPS), 16)
@@ -2100,6 +2099,7 @@ class IndexerLocalTopk:
         # exchange (W > 0): also push each row's B' words into every rank's
         # TopkExchange slot (topk_exchange.py) for ExchangeMerge.
         self.exchange = exchange
+        self.ll64 = bool(exchange) and LL64
         self.clusters = clusters
         # Every share of a split row holds more than n vectors (its own bound).
         split_from = max(split_from or LOCAL_SPLIT_FROM, LOCAL_SPLIT_FROM)
@@ -2157,7 +2157,7 @@ class IndexerLocalTopk:
                     w1 = plane[j + 1 - self.n]
             slot = (part * Int64(self.exchange) + Int64(xrank)) * Int64(xrows)
             dst = peers[p] + ((slot + Int64(row)) * Int64(pairs) + Int64(c)) * 16
-            ll_push(dst, w0, w1, tag)
+            ll_push(dst, w0, w1, tag, self.ll64)
 
     @cute.jit
     def word(self, out, row, plane, slot, index, key, remote):
@@ -2249,7 +2249,7 @@ class IndexerLocalTopk:
         """This CTA's shared memory (the same order in every CTA of a cluster:
         DSMEM peers), the accumulated parts zeroed (synchronized)."""
         N = self.n
-        smem = utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         tops = smem.allocate_tensor(Uint32, cute.make_layout(BINS), 16)
         hist = smem.allocate_tensor(Uint32, cute.make_layout(BINS), 16)
         low_hist = smem.allocate_tensor(Uint32, cute.make_layout(LOW), 16)
@@ -2767,7 +2767,7 @@ def reserve(indexer, device, max_rows, local_topk=0, blocks=None):
     the KV cache; FusedIndexer (prepare_cache, after the KV cache is allocated)
     then takes the same buffers and allocates nothing."""
     if local_topk:
-        from vllm.model_executor.layers.sparse_attn_indexer import (
+        from vllm.model_executor.kernels.attention.dsa.indexer_layout import (
             dcp_decode_logits_width,
         )
 
@@ -2942,7 +2942,7 @@ class FusedIndexer:
             storage_offset=words.storage_offset() + PAGE * row // 4,
         )
         if local_topk:  # a rank's keys of a context (interleave 1)
-            from vllm.model_executor.layers.sparse_attn_indexer import (
+            from vllm.model_executor.kernels.attention.dsa.indexer_layout import (
                 dcp_decode_logits_width,
             )
 

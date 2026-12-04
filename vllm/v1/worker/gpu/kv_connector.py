@@ -126,10 +126,12 @@ class ActiveKVConnector(KVConnector):
         self._mrope_position_deltas: dict[str, int] = {}
 
         # With polling, transfer results are held until an output takes them
-        # after its step's GPU work.
+        # after its step's GPU work. Early receive reports through its own channel.
         model_config = vllm_config.model_config
+        kv_transfer_config = vllm_config.kv_transfer_config
         self._polls = (
             self.kv_connector.supports_transfer_polling
+            and not (kv_transfer_config and kv_transfer_config.enable_early_recv)
             and vllm_config.parallel_config.pipeline_parallel_size == 1
             and (model_config is None or model_config.runner_type != "pooling")
         )

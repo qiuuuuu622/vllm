@@ -5,7 +5,7 @@
 import copy
 import gc
 from bisect import bisect_right
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import replace
 from itertools import pairwise
@@ -39,7 +39,11 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.gpu.attn_utils import bind_kv_caches
 from vllm.v1.worker.gpu.kv_connector import get_kv_connector
-from vllm.v1.worker.utils import layer_kernel_block_size, layer_spec_for_tensor
+from vllm.v1.worker.utils import (
+    layer_kernel_block_size,
+    layer_spec_for_tensor,
+    split_device_kv_caches_by_pool,
+)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -75,12 +79,13 @@ KV_CACHE_WARMUP_RESERVE_FRACTION = 0.1
 
 
 class ExtensibleKVCache:
-    """Growable backing allocation for the KV cache.
+    """Growable backing allocation for a device KV cache pool.
 
-    Reserves address space for `kv_cache_config.num_blocks` and commits a
+    Reserves address space for `kv_cache_config.num_blocks` (or
+    `kv_cache_config.ssm_num_blocks` when `ssm_state_pool=True`) and commits a
     prefix of blocks on demand. Blocks keep fixed offsets, so views over the
     reservation and captured CUDA graphs stay valid as more are committed. The
-    allocation splits into segments holding num_blocks blocks each: one per
+    allocation splits into segments holding capacity_blocks blocks each: one per
     layer for block-compact layer-outermost layouts (sized by that layer's
     block stride, possibly padded apart by `pad_kv_cache_segments`), one
     overall for block-outermost. Host-resident tensors live outside it.
@@ -92,17 +97,24 @@ class ExtensibleKVCache:
         device: torch.device,
         layout: KVCacheLayout,
         export_handle_types: int = 0,
+        *,
+        ssm_state_pool: bool = False,
     ):
+        self._ssm_state_pool = ssm_state_pool
         tensors = [
             tensor
             for tensor in kv_cache_config.kv_cache_tensors
-            if not tensor.host_resident
+            if not tensor.host_resident and tensor.ssm_state_pool == ssm_state_pool
         ]
         assert tensors, "Extensible KV cache requires at least one KV cache tensor."
         sizes = {tensor.size for tensor in tensors}
         assert len(sizes) == 1, "KV cache tensors must share one backing allocation."
         self.size = sizes.pop()
-        self.capacity_blocks = kv_cache_config.num_blocks
+        if ssm_state_pool:
+            assert kv_cache_config.ssm_num_blocks is not None
+            self.capacity_blocks = kv_cache_config.ssm_num_blocks
+        else:
+            self.capacity_blocks = kv_cache_config.num_blocks
         if self.capacity_blocks <= 0:
             raise ValueError(f"Invalid KV cache capacity {self.capacity_blocks}.")
         self._is_block_outermost = layout.is_block_outermost
@@ -229,17 +241,24 @@ class ExtensibleKVCache:
     ) -> dict[str, torch.Tensor] | None:
         """Per-layer views whose storage spans exactly the committed blocks.
 
-        `kv_cache_config.num_blocks` must equal the committed count. Connectors
-        derive extents from `untyped_storage().nbytes()`, so they must not see the
-        reservation. Host-resident layers are omitted. None for layouts whose
-        layers span several segments.
+        The pool's block count (`num_blocks` or `ssm_num_blocks`) must equal the
+        committed count. Connectors derive extents from
+        `untyped_storage().nbytes()`, so they must not see the reservation.
+        Layers from other pools and host-resident layers are omitted.
+        None for layouts whose layers span several segments.
         """
         if not layout.is_block_compact:
             return None
-        assert kv_cache_config.num_blocks == self.num_committed_blocks
+        expected_blocks = (
+            kv_cache_config.ssm_num_blocks
+            if self._ssm_state_pool
+            else kv_cache_config.num_blocks
+        )
+        assert expected_blocks is not None
+        assert expected_blocks == self.num_committed_blocks
         kv_caches: dict[str, torch.Tensor] = {}
         for tensor in kv_cache_config.kv_cache_tensors:
-            if tensor.host_resident:
+            if tensor.host_resident or tensor.ssm_state_pool != self._ssm_state_pool:
                 continue
             group_id, spec = layer_spec_for_tensor(kv_cache_config, tensor)
             if not spec.has_layer_views:
@@ -257,7 +276,7 @@ class ExtensibleKVCache:
                 (view,) = create_kv_cache_views(
                     self.buffer.segment_view(segment),
                     spec,
-                    kv_cache_config.num_blocks,
+                    expected_blocks,
                     layout,
                     replace(tensor, layers=[layer_name], offset=offset),
                     kernel_block_size=kernel_block_size,
@@ -327,23 +346,26 @@ class ExtensibleKVCache:
     ) -> list[KVCacheTensor]:
         """Tensor placements matching committed_views for num_blocks.
 
-        size is the committed total, as every device tensor describes the one
-        allocation; host-resident tensors are unchanged. Under block-outermost
-        layouts the committed blocks are one prefix of it, so the capacity
-        placements still hold. Under layer-outermost layouts each layer's view
-        has its own storage over its committed prefix: describe it as a
-        one-layer tensor placed at the start of that storage.
+        size is the committed total for tensors belonging to this pool;
+        host-resident tensors and tensors in other pools are unchanged. Under
+        block-outermost layouts the committed blocks are one prefix of it, so
+        the capacity placements still hold. Under layer-outermost layouts each
+        layer's view has its own storage over its committed prefix: describe it
+        as a one-layer tensor placed at the start of that storage.
         """
         size = num_blocks * self.bytes_per_block
         tensors = [
-            tensor if tensor.host_resident else replace(tensor, size=size)
+            replace(tensor, size=size)
+            if not tensor.host_resident
+            and tensor.ssm_state_pool == self._ssm_state_pool
+            else tensor
             for tensor in kv_cache_config.kv_cache_tensors
         ]
         if layout.is_block_outermost:
             return tensors
         committed: list[KVCacheTensor] = []
         for tensor in tensors:
-            if tensor.host_resident:
+            if tensor.host_resident or tensor.ssm_state_pool != self._ssm_state_pool:
                 committed.append(tensor)
                 continue
             _, spec = layer_spec_for_tensor(kv_cache_config, tensor)
@@ -360,6 +382,7 @@ class ExtensibleKVCache:
                         layer_stride=num_blocks * tensor.block_stride,
                         block_stride=tensor.block_stride,
                         offset=offset,
+                        ssm_state_pool=self._ssm_state_pool,
                     )
                 )
         return committed
@@ -417,6 +440,27 @@ def kv_cache_export_handle_types(vllm_config: "VllmConfig") -> int:
     return handle_types
 
 
+def _pad_pool_tensors(
+    tensors: list[KVCacheTensor], num_blocks: int, granule: int
+) -> tuple[dict[int, int], int]:
+    """Compute granule-aligned offsets and total size for one device pool."""
+    assert all(t.layer_stride == num_blocks * t.block_stride for t in tensors)
+    # Cache groups alias each other's layer regions.
+    regions = {
+        tensor.offset + layer_idx * tensor.layer_stride: tensor.layer_stride
+        for tensor in tensors
+        for layer_idx in range(len(tensor.layers))
+    }
+    padded_offsets: dict[int, int] = {}
+    end = padded_end = 0
+    for offset in sorted(regions):
+        assert offset == end, "KV cache tensors do not tile the allocation."
+        padded_offsets[offset] = padded_end
+        end += regions[offset]
+        padded_end += round_up(regions[offset], granule)
+    return padded_offsets, padded_end
+
+
 def pad_kv_cache_segments(
     kv_cache_config: KVCacheConfig,
     layout: KVCacheLayout,
@@ -441,32 +485,53 @@ def pad_kv_cache_segments(
     if not layout.is_block_compact:
         assert not registers_memory, f"{layout.name} has no per-layer segments."
         return kv_cache_config
-    num_blocks = kv_cache_config.num_blocks
-    tensors = kv_cache_config.kv_cache_tensors
-    assert all(t.layer_stride == num_blocks * t.block_stride for t in tensors)
-    # Cache groups alias each other's layer regions.
-    regions = {
-        tensor.offset + layer_idx * tensor.layer_stride: tensor.layer_stride
-        for tensor in tensors
-        for layer_idx in range(len(tensor.layers))
-    }
-    padded_offsets: dict[int, int] = {}
-    end = padded_end = 0
-    for offset in sorted(regions):
-        assert offset == end, "KV cache tensors do not tile the allocation."
-        padded_offsets[offset] = padded_end
-        end += regions[offset]
-        padded_end += round_up(regions[offset], granule)
-    padded = copy.copy(kv_cache_config)
-    padded.kv_cache_tensors = [
-        replace(
-            tensor,
-            size=padded_end,
-            offset=padded_offsets[tensor.offset],
-            layer_stride=round_up(tensor.layer_stride, granule),
-        )
-        for tensor in tensors
+    all_tensors = kv_cache_config.kv_cache_tensors
+    primary_tensors = [
+        t for t in all_tensors if not t.host_resident and not t.ssm_state_pool
     ]
+    ssm_tensors = [t for t in all_tensors if not t.host_resident and t.ssm_state_pool]
+    if not primary_tensors and not ssm_tensors:
+        return kv_cache_config
+
+    primary_offsets: dict[int, int] = {}
+    primary_end = 0
+    if primary_tensors:
+        primary_offsets, primary_end = _pad_pool_tensors(
+            primary_tensors, kv_cache_config.num_blocks, granule
+        )
+
+    ssm_offsets: dict[int, int] = {}
+    ssm_end = 0
+    if ssm_tensors:
+        assert kv_cache_config.ssm_num_blocks is not None
+        ssm_offsets, ssm_end = _pad_pool_tensors(
+            ssm_tensors, kv_cache_config.ssm_num_blocks, granule
+        )
+
+    padded = copy.copy(kv_cache_config)
+    padded_tensors: list[KVCacheTensor] = []
+    for tensor in all_tensors:
+        if tensor.host_resident:
+            padded_tensors.append(tensor)
+        elif tensor.ssm_state_pool:
+            padded_tensors.append(
+                replace(
+                    tensor,
+                    size=ssm_end,
+                    offset=ssm_offsets[tensor.offset],
+                    layer_stride=round_up(tensor.layer_stride, granule),
+                )
+            )
+        else:
+            padded_tensors.append(
+                replace(
+                    tensor,
+                    size=primary_end,
+                    offset=primary_offsets[tensor.offset],
+                    layer_stride=round_up(tensor.layer_stride, granule),
+                )
+            )
+    padded.kv_cache_tensors = padded_tensors
     return padded
 
 
@@ -479,6 +544,14 @@ def num_committable_kv_blocks(runner: "GPUModelRunner") -> int:
     return runner.kv_cache_config.num_blocks
 
 
+def num_committable_ssm_kv_blocks(runner: "GPUModelRunner") -> int | None:
+    """SSM state slots warmup may address for a decoupled SSM pool."""
+    ssm_kv_cache = getattr(runner, "ssm_extensible_kv_cache", None)
+    if ssm_kv_cache is not None:
+        return ssm_kv_cache.warmup_committable_blocks
+    return runner.kv_cache_config.ssm_num_blocks
+
+
 def ensure_kv_cache_blocks(runner: "GPUModelRunner", num_blocks: int) -> None:
     """Commit enough of an extensible KV cache to address num_blocks."""
     kv_cache = getattr(runner, "extensible_kv_cache", None)
@@ -486,27 +559,91 @@ def ensure_kv_cache_blocks(runner: "GPUModelRunner", num_blocks: int) -> None:
         kv_cache.commit(num_blocks)
 
 
+def ensure_ssm_kv_cache_blocks(runner: "GPUModelRunner", num_blocks: int) -> None:
+    """Commit enough of a decoupled extensible SSM pool to address num_blocks."""
+    ssm_kv_cache = getattr(runner, "ssm_extensible_kv_cache", None)
+    if ssm_kv_cache is not None:
+        ssm_kv_cache.commit(num_blocks)
+
+
+def committable_decoupled_blocks(
+    primary_kv_cache: ExtensibleKVCache | None,
+    ssm_kv_cache: ExtensibleKVCache | None,
+) -> tuple[int | None, int | None]:
+    """Compute warmup committable block budgets shared across decoupled pools."""
+    anchor = primary_kv_cache or ssm_kv_cache
+    assert anchor is not None
+    if primary_kv_cache is None:
+        assert ssm_kv_cache is not None
+        return None, ssm_kv_cache.committable_blocks()
+    if ssm_kv_cache is None:
+        return primary_kv_cache.committable_blocks(), None
+
+    free_memory, _ = device_memory_info(anchor.buffer.device)
+    headroom = (
+        free_memory + primary_kv_cache.physical_bytes + ssm_kv_cache.physical_bytes
+    )
+    reserved_headroom = max(
+        primary_kv_cache.reserved_headroom_bytes,
+        ssm_kv_cache.reserved_headroom_bytes,
+    )
+    reserve = max(
+        reserved_headroom,
+        int(headroom * KV_CACHE_WARMUP_RESERVE_FRACTION),
+    )
+    margin = max(KV_CACHE_MARGIN_FLOOR_BYTES, int(reserve * KV_CACHE_MARGIN_FRACTION))
+    budget = max(headroom - margin - reserve, 0)
+    ssm_cap_bytes = ssm_kv_cache.physical_bytes_for(ssm_kv_cache.capacity_blocks)
+    ssm_min_bytes = ssm_kv_cache.physical_bytes_for(ssm_kv_cache.min_committed_blocks)
+    ssm_budget = min(ssm_cap_bytes, max(ssm_min_bytes, int(budget * 0.35)))
+    ssm_blocks = max(
+        ssm_kv_cache.blocks_within(ssm_budget), ssm_kv_cache.num_committed_blocks
+    )
+    primary_budget = max(0, budget - ssm_kv_cache.physical_bytes_for(ssm_blocks))
+    primary_blocks = max(
+        primary_kv_cache.blocks_within(primary_budget),
+        primary_kv_cache.num_committed_blocks,
+    )
+    return primary_blocks, ssm_blocks
+
+
 def extend_kv_cache(
-    runner: "GPUModelRunner", kv_cache_config: KVCacheConfig, num_blocks: int
+    runner: "GPUModelRunner",
+    kv_cache_config: KVCacheConfig,
+    num_blocks: int,
+    ssm_num_blocks: int | None = None,
 ) -> None:
     """Commit the final size once post-warmup memory is known.
 
-    Afterwards the runner matches one that allocated num_blocks up front:
-    views are rebuilt over the committed bytes (same addresses) and the KV
-    connector is created against final memory. kv_cache_config is the
-    engine's config the cache was allocated from.
+    Afterwards the runner matches one that allocated num_blocks (and
+    ssm_num_blocks for decoupled SSM pools) up front: views are rebuilt over the
+    committed bytes (same addresses) and the KV connector is created against
+    final memory. kv_cache_config is the engine's config the cache was allocated
+    from.
     """
     kv_cache = runner.extensible_kv_cache
-    assert kv_cache is not None
+    ssm_kv_cache = getattr(runner, "ssm_extensible_kv_cache", None)
+    assert kv_cache is not None or ssm_kv_cache is not None
+
+    resolved_ssm_blocks = (
+        ssm_num_blocks if ssm_num_blocks is not None else kv_cache_config.ssm_num_blocks
+    )
+    layout = runner.cache_config.get_resolved_kv_cache_layout()
     kv_cache_config = copy.copy(kv_cache_config)
     kv_cache_config.num_blocks = num_blocks
+    if resolved_ssm_blocks is not None:
+        kv_cache_config.ssm_num_blocks = resolved_ssm_blocks
     # Connectors that derive geometry from the config must see the committed
     # storages the rebuilt views will have.
-    kv_cache_config.kv_cache_tensors = kv_cache.committed_kv_cache_tensors(
-        kv_cache_config,
-        runner.cache_config.get_resolved_kv_cache_layout(),
-        num_blocks,
-    )
+    if kv_cache is not None:
+        kv_cache_config.kv_cache_tensors = kv_cache.committed_kv_cache_tensors(
+            kv_cache_config, layout, num_blocks
+        )
+    if ssm_kv_cache is not None:
+        assert resolved_ssm_blocks is not None
+        kv_cache_config.kv_cache_tensors = ssm_kv_cache.committed_kv_cache_tensors(
+            kv_cache_config, layout, resolved_ssm_blocks
+        )
     ensure_kv_transfer_initialized(runner.vllm_config, kv_cache_config)
     # Config resolution rejects `custom_mem_pool`; a connector that wants the
     # KV cache in its own pool some other way cannot have it either.
@@ -519,32 +656,63 @@ def extend_kv_cache(
             "which the extensible KV cache cannot use. Disable it with "
             "--no-enable-extensible-kv-cache."
         )
-    if num_blocks < kv_cache.num_committed_blocks:
-        # Warmup committed more than the measured budget fits (its transient
-        # peak exceeded the reserve); the contents are warmup garbage.
+    defragment = registers_kv_cache_memory(runner.vllm_config)
+    if kv_cache is not None:
+        if num_blocks < kv_cache.num_committed_blocks:
+            # Warmup committed more than the measured budget fits (its transient
+            # peak exceeded the reserve); the contents are warmup garbage.
+            logger.info(
+                "Remapping the KV cache from %d to %d blocks to fit the "
+                "measured budget.",
+                kv_cache.num_committed_blocks,
+                num_blocks,
+            )
+        kv_cache.commit(num_blocks, defragment=defragment, shrink=True)
+        runner.kv_cache_config.num_blocks = kv_cache.num_committed_blocks
         logger.info(
-            "Remapping the KV cache from %d to %d blocks to fit the measured budget.",
+            "Extended KV cache to %d blocks (%.2f GiB).",
             kv_cache.num_committed_blocks,
-            num_blocks,
+            kv_cache.physical_bytes / (1 << 30),
         )
-    kv_cache.commit(
-        num_blocks,
-        defragment=registers_kv_cache_memory(runner.vllm_config),
-        shrink=True,
-    )
-    runner.kv_cache_config.num_blocks = kv_cache.num_committed_blocks
-    logger.info(
-        "Extended KV cache to %d blocks (%.2f GiB).",
-        kv_cache.num_committed_blocks,
-        kv_cache.physical_bytes / (1 << 30),
-    )
+    else:
+        runner.kv_cache_config.num_blocks = num_blocks
+
+    if ssm_kv_cache is not None:
+        assert resolved_ssm_blocks is not None
+        if resolved_ssm_blocks < ssm_kv_cache.num_committed_blocks:
+            logger.info(
+                "Remapping the decoupled SSM state pool from %d to %d slots to "
+                "fit the measured budget.",
+                ssm_kv_cache.num_committed_blocks,
+                resolved_ssm_blocks,
+            )
+        ssm_kv_cache.commit(resolved_ssm_blocks, defragment=defragment, shrink=True)
+        runner.kv_cache_config.ssm_num_blocks = ssm_kv_cache.num_committed_blocks
+        logger.info(
+            "Extended decoupled SSM state pool to %d slots (%.2f GiB).",
+            ssm_kv_cache.num_committed_blocks,
+            ssm_kv_cache.physical_bytes / (1 << 30),
+        )
+    elif resolved_ssm_blocks is not None:
+        runner.kv_cache_config.ssm_num_blocks = resolved_ssm_blocks
+
     forward_context = runner.compilation_config.static_forward_context
-    committed = kv_cache.committed_views(
-        runner.kv_cache_config,
-        runner.cache_config.get_resolved_kv_cache_layout(),
-        runner.kernel_block_sizes,
+    committed_primary = (
+        kv_cache.committed_views(
+            runner.kv_cache_config, layout, runner.kernel_block_sizes
+        )
+        if kv_cache is not None
+        else {}
     )
-    if committed is not None:
+    committed_ssm = (
+        ssm_kv_cache.committed_views(
+            runner.kv_cache_config, layout, runner.kernel_block_sizes
+        )
+        if ssm_kv_cache is not None
+        else {}
+    )
+    if committed_primary is not None and committed_ssm is not None:
+        committed = committed_primary | committed_ssm
         if runner.vllm_config.attention_config.hisparse_config is not None:
             rebind_hisparse_device_caches(
                 forward_context=forward_context,
@@ -558,16 +726,16 @@ def extend_kv_cache(
             + getattr(runner.speculator, "attn_groups", [])
             for group in groups
         ]
-        # Host-resident layers do not move: they stay bound as at allocation,
-        # and their views resolve the layers sharing their KV.
-        host_resident_layers: set[str] = set()
+        # Host-resident layers (and any fixed non-extensible SSM layers) stay
+        # bound as at allocation.
+        fixed_layers: set[str] = set()
         for tensor in runner.kv_cache_config.kv_cache_tensors:
-            if tensor.host_resident:
-                host_resident_layers.update(tensor.layers)
+            if tensor.host_resident or (tensor.ssm_state_pool and ssm_kv_cache is None):
+                fixed_layers.update(tensor.layers)
         layers_to_rebind = {
             name: layer
             for name, layer in forward_context.items()
-            if name not in host_resident_layers
+            if name not in fixed_layers
         }
         runner.kv_caches_by_layer = bind_kv_caches(
             runner.kv_caches_by_layer | committed,
@@ -576,11 +744,15 @@ def extend_kv_cache(
             runner.vllm_config,
             attn_groups,
         )
-        runner.kv_caches = [
-            cache
-            for cache in runner.kv_caches_by_layer.values()
-            if cache.device == runner.device
-        ]
+        (
+            runner.kv_caches,
+            runner.primary_kv_caches,
+            runner.ssm_kv_caches,
+        ) = split_device_kv_caches_by_pool(
+            runner.kv_caches_by_layer,
+            runner.kv_cache_config,
+            runner.device,
+        )
     runner.kv_connector = get_kv_connector(
         runner.vllm_config, runner.kv_caches_by_layer
     )
@@ -705,6 +877,154 @@ def measure_kv_cache_blocks(
     return num_blocks
 
 
+def measure_decoupled_kv_cache_blocks(
+    primary_kv_cache: ExtensibleKVCache | None,
+    ssm_kv_cache: ExtensibleKVCache | None,
+    kv_cache_config: KVCacheConfig,
+    vllm_config: "VllmConfig",
+    device: torch.device,
+    *,
+    init_free_memory: int,
+    requested_memory: int,
+    min_across_ranks: Callable[[int], int],
+) -> tuple[int, int]:
+    """Size decoupled primary and SSM extensible KV pools together from the
+    memory free after warmup and synchronize both counts across ranks.
+
+    Returns `(num_blocks, ssm_num_blocks)`.
+    """
+    from vllm.v1.core.kv_cache_planning import _plan_decoupled_ssm_pool_blocks
+
+    anchor = primary_kv_cache or ssm_kv_cache
+    assert anchor is not None
+    assert kv_cache_config.ssm_num_blocks is not None
+
+    torch.accelerator.synchronize()
+    gc.collect()
+    torch.accelerator.empty_cache()
+    free_memory = current_platform.free_device_memory(device)
+    committed_bytes = (
+        primary_kv_cache.physical_bytes if primary_kv_cache is not None else 0
+    ) + (ssm_kv_cache.physical_bytes if ssm_kv_cache is not None else 0)
+    transient_peak = max(
+        primary_kv_cache.reserved_headroom_bytes if primary_kv_cache is not None else 0,
+        ssm_kv_cache.reserved_headroom_bytes if ssm_kv_cache is not None else 0,
+    )
+    reserve_growth = max(
+        primary_kv_cache.torch_reserve_growth_bytes
+        if primary_kv_cache is not None
+        else 0,
+        ssm_kv_cache.torch_reserve_growth_bytes if ssm_kv_cache is not None else 0,
+    )
+    measured = dict(
+        init_free_memory=init_free_memory,
+        free_memory=free_memory,
+        committed_bytes=committed_bytes,
+        transient_peak_bytes=transient_peak,
+        torch_reserve_growth_bytes=reserve_growth,
+    )
+    available = measure_kv_cache_bytes(requested_memory=requested_memory, **measured)
+    utilization = vllm_config.cache_config.gpu_memory_utilization
+    if utilization is not None and 0.7 < utilization < 1.0:
+        withheld = (
+            measure_kv_cache_bytes(requested_memory=init_free_memory, **measured)
+            - available
+        )
+        if withheld >= 1 << 30:
+            logger.warning_once(
+                "gpu_memory_utilization=%s caps this instance at %s GiB, keeping "
+                "%s GiB of free device memory out of the KV cache. The "
+                "extensible KV cache is sized from the memory measured after "
+                "warmup and CUDA graph capture, so vLLM's own use needs no "
+                "headroom below 1.0. Leave gpu_memory_utilization unset unless "
+                "it leaves room for memory vLLM does not measure: other "
+                "processes sharing the GPU (including ones that allocate on it "
+                "later), the CPU on a unified-memory device, weight transfer "
+                "buffers for weight updates, or a KV connector's own device "
+                "buffers.",
+                utilization,
+                format_gib(requested_memory),
+                format_gib(withheld),
+            )
+    kv_cache_bytes = reserve_mm_ipc_gpu_memory(
+        available,
+        vllm_config.model_config.multimodal_config,
+        getattr(vllm_config.parallel_config, "_api_process_count", 1),
+    )
+
+    # Plan local SSM slots from the measured combined KV budget, then converge
+    # across ranks before sizing primary blocks from each rank's remainder.
+    if ssm_kv_cache is not None:
+        _, planned_ssm = _plan_decoupled_ssm_pool_blocks(
+            vllm_config, kv_cache_config.kv_cache_groups, kv_cache_bytes
+        )
+        local_ssm_blocks = min(
+            planned_ssm,
+            ssm_kv_cache.blocks_within(kv_cache_bytes),
+            ssm_kv_cache.capacity_blocks,
+        )
+    else:
+        local_ssm_blocks = kv_cache_config.ssm_num_blocks
+    ssm_num_blocks = min_across_ranks(local_ssm_blocks)
+
+    if primary_kv_cache is not None:
+        ssm_physical = (
+            ssm_kv_cache.physical_bytes_for(ssm_num_blocks)
+            if ssm_kv_cache is not None
+            else 0
+        )
+        primary_budget = max(0, kv_cache_bytes - ssm_physical)
+        local_primary_blocks = primary_kv_cache.blocks_within(primary_budget)
+    else:
+        local_primary_blocks = kv_cache_config.num_blocks
+    num_blocks = min_across_ranks(local_primary_blocks)
+
+    final_physical = (
+        primary_kv_cache.physical_bytes_for(num_blocks)
+        if primary_kv_cache is not None
+        else 0
+    ) + (
+        ssm_kv_cache.physical_bytes_for(ssm_num_blocks)
+        if ssm_kv_cache is not None
+        else 0
+    )
+    left_free = (
+        free_memory
+        - (final_physical - committed_bytes)
+        - (available - kv_cache_bytes)
+        - KV_CACHE_NON_TORCH_RESERVE_BYTES
+    )
+    torch_memory_limit = torch.accelerator.memory_reserved(device) + max(left_free, 0)
+    anchor.set_torch_memory_limit(torch_memory_limit)
+    primary_bytes = (
+        num_blocks * primary_kv_cache.bytes_per_block
+        if primary_kv_cache is not None
+        else 0
+    )
+    ssm_bytes = (
+        ssm_num_blocks * ssm_kv_cache.bytes_per_block if ssm_kv_cache is not None else 0
+    )
+    logger.info(
+        "Memory after warmup: %s GiB free, %s GiB committed to the KV cache, "
+        "%s GiB kept for transient activations (%s GiB allocated at peak, "
+        "%s GiB of torch reservation growth); %d primary KV blocks (%s GiB) "
+        "and %d decoupled SSM slots (%s GiB) fit within the requested %s GiB. "
+        "Torch may reserve up to %s GiB.",
+        format_gib(free_memory),
+        format_gib(committed_bytes),
+        format_gib(max(transient_peak, reserve_growth)),
+        format_gib(transient_peak),
+        format_gib(reserve_growth),
+        num_blocks,
+        format_gib(primary_bytes),
+        ssm_num_blocks,
+        format_gib(ssm_bytes),
+        format_gib(requested_memory),
+        format_gib(torch_memory_limit),
+    )
+    return num_blocks, ssm_num_blocks
+
+
 # A layerwise weight update holds a layer's checkpoint-format copy while weight
 # processing (format conversion, padding, shuffles) allocates around as much
 # again, or twice that, before the result is copied into place.
@@ -718,6 +1038,7 @@ def kv_cache_lent_for_weight_update(
     *,
     reclaimable: bool,
     fail_if_short: bool,
+    ssm_kv_cache: ExtensibleKVCache | None = None,
 ) -> Generator[None]:
     """Make room for a layerwise weight update of model within the context.
 
@@ -728,39 +1049,42 @@ def kv_cache_lent_for_weight_update(
     weight changes, when not even the largest layer fits and fail_if_short,
     or warn. Torch's memory cap is lifted for the context.
     """
-    if kv_cache is None:
+    caches = [c for c in (kv_cache, ssm_kv_cache) if c is not None]
+    if not caches:
         yield
         return
+    anchor = caches[0]
     lent = _release_for_weight_update(
-        kv_cache, model, reclaimable=reclaimable, fail_if_short=fail_if_short
+        caches, model, reclaimable=reclaimable, fail_if_short=fail_if_short
     )
     # Weight processing allocates through torch, beyond the cap sized for
     # serving.
-    torch_memory_limit = kv_cache.torch_memory_limit
+    torch_memory_limit = anchor.torch_memory_limit
     if torch_memory_limit is not None:
-        kv_cache.set_torch_memory_limit(None)
+        anchor.set_torch_memory_limit(None)
     try:
         yield
     finally:
         if lent or torch_memory_limit is not None:
             torch.accelerator.empty_cache()
         if lent:
-            kv_cache.recommit()
+            for cache in caches:
+                cache.recommit()
             if has_kv_transfer_group():
                 get_kv_transfer_group().restore_kv_caches()
         if torch_memory_limit is not None:
-            kv_cache.set_torch_memory_limit(torch_memory_limit)
+            anchor.set_torch_memory_limit(torch_memory_limit)
 
 
 def _release_for_weight_update(
-    kv_cache: ExtensibleKVCache,
+    caches: list[ExtensibleKVCache],
     model: torch.nn.Module,
     *,
     reclaimable: bool,
     fail_if_short: bool,
 ) -> bool:
-    """Whether kv_cache was released to fit the update; see the caller."""
-    if not kv_cache.buffer.physical_bytes:
+    """Whether kv caches were released to fit the update; see the caller."""
+    if not any(cache.buffer.physical_bytes for cache in caches):
         # Released by sleep or release_kv_cache_memory(), which also restores it.
         return False
     layer_bytes = max_layer_reload_bytes(model)
@@ -781,7 +1105,8 @@ def _release_for_weight_update(
         )
         if has_kv_transfer_group():
             get_kv_transfer_group().unregister_kv_caches()
-        kv_cache.release_physical()
+        for cache in caches:
+            cache.release_physical()
         return True
     message = (
         f"Updating weights layer by layer needs about {format_gib(needed)} GiB "

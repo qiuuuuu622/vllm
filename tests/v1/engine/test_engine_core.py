@@ -5,7 +5,6 @@ import copy
 import gc
 import time
 import uuid
-from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from functools import partial
 from unittest.mock import MagicMock, PropertyMock, patch
@@ -37,6 +36,7 @@ from vllm.v1.engine import (
     EngineCoreRequestType,
     FinishReason,
 )
+from vllm.v1.engine.async_batch_queue import AsyncBatchQueue
 from vllm.v1.engine.core import (
     DPEngineCoreProc,
     EngineCore,
@@ -391,7 +391,7 @@ def test_engine_core_concurrent_batches():
     # Schedule Batch 1: (10, req0)
     assert engine_core.step_with_batch_queue()[0] is None
     assert len(engine_core.batch_queue) == 1
-    scheduler_output = engine_core.batch_queue[-1][1]
+    scheduler_output = engine_core.batch_queue.oldest.scheduler_output
     assert scheduler_output.num_scheduled_tokens["0"] == 10
     # num_computed_tokens should have been updated immediately.
     assert scheduler.requests[req0.request_id].num_computed_tokens == 10
@@ -399,7 +399,7 @@ def test_engine_core_concurrent_batches():
     # Schedule Batch 2: (2, req0), (8, req1)
     assert engine_core.step_with_batch_queue()[0] == {}
     assert len(engine_core.batch_queue) == 1
-    scheduler_output = engine_core.batch_queue[-1][1]
+    scheduler_output = engine_core.batch_queue.oldest.scheduler_output
     assert scheduler_output.num_scheduled_tokens["0"] == 2
     assert scheduler_output.num_scheduled_tokens["1"] == 8
     # num_computed_tokens should have been updated immediately.
@@ -413,7 +413,7 @@ def test_engine_core_concurrent_batches():
     # because it is in the decoding stage now.
     engine_core.step_with_batch_queue()
     assert len(engine_core.batch_queue) == 1
-    scheduler_output = engine_core.batch_queue[-1][1]
+    scheduler_output = engine_core.batch_queue.oldest.scheduler_output
     assert scheduler_output.num_scheduled_tokens["1"] == 4
 
     # Finish Batch 2. Get first token of req0.
@@ -424,7 +424,7 @@ def test_engine_core_concurrent_batches():
     assert output is not None
     assert len(output.outputs) == 1
     assert scheduler.requests[req0.request_id].num_tokens == 13
-    scheduler_output = engine_core.batch_queue[-1][1]
+    scheduler_output = engine_core.batch_queue.oldest.scheduler_output
     assert scheduler_output.num_scheduled_tokens["0"] == 1
 
     # Finish Batch 3. Get first token of req1. Schedule Batch 5: (1, req1).
@@ -434,7 +434,7 @@ def test_engine_core_concurrent_batches():
     assert output is not None
     assert len(output.outputs) == 1
     assert scheduler.requests[req1.request_id].num_tokens == 13
-    scheduler_output = engine_core.batch_queue[-1][1]
+    scheduler_output = engine_core.batch_queue.oldest.scheduler_output
     assert scheduler_output.num_scheduled_tokens["1"] == 1
 
     # Loop until req0 is finished. Each step's single output belongs to one
@@ -461,11 +461,10 @@ def test_engine_core_concurrent_batches():
 def _mock_batch_queue_core() -> MagicMock:
     """A mock EngineCore for step_with_batch_queue, without PP admission."""
     core = MagicMock()
-    core.batch_queue = deque()
+    core.batch_queue = AsyncBatchQueue(2)
     core.batch_queue_size = 2
     core.deferred_step = None
-    core._pp_admission = False
-    core._wait_for_new_request = partial(EngineCore._wait_for_new_request, core)
+    core._wait_for_batch_admission = partial(EngineCore._wait_for_batch_admission, core)
     return core
 
 

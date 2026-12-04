@@ -206,7 +206,7 @@ def mhc_pre_big_fuse_tilelang(
                 mixes[j] += gemm_out_mul[i_split, i, j]
             mixes[j] *= rms[0]
         mixes_shared = T.alloc_shared(hc_mult3, T.float32)
-        T.copy(mixes, mixes_shared)
+        T.copy(mixes, mixes_shared, disable_tma=True)
 
         if T.get_thread_binding() < 32:
             ##################################################################
@@ -282,8 +282,8 @@ def mhc_pre_big_fuse_tilelang(
             for i0_h in T.Pipelined(hidden_size // hidden_block, num_stages=2):
                 xs = T.alloc_shared((hc_mult, hidden_block), T.float32)
                 xl = T.alloc_fragment((hc_mult, hidden_block), T.float32)
-                T.copy(residual[i, 0, i0_h * hidden_block], xs)
-                T.copy(xs, xl)
+                T.copy(residual[i, 0, i0_h * hidden_block], xs, disable_tma=True)
+                T.copy(xs, xl, disable_tma=True)
 
                 ol = T.alloc_fragment(hidden_block, T.float32)
                 T.clear(ol)
@@ -306,7 +306,7 @@ def mhc_pre_big_fuse_tilelang(
                             aux[i1_h] / hc_mult
                         )
 
-                T.copy(ol, layer_input[i, i0_h * hidden_block])
+                T.copy(ol, layer_input[i, i0_h * hidden_block], disable_tma=True)
 
         if ENABLE_PDL:
             T.pdl_trigger()
@@ -388,7 +388,7 @@ def mhc_pre_big_fuse_with_norm_tilelang(
                 for i_split in T.serial(n_splits):
                     mixes[j] += gemm_out_mul[i_split, i, j]
                 mixes[j] *= rms[0]
-            T.copy(mixes, mixes_shared)
+            T.copy(mixes, mixes_shared, disable_tma=True)
 
         if split_mode != "input" and _is_mix_thread():
             cm = T.alloc_fragment((hc_mult, hc_mult), T.float32)
@@ -464,8 +464,8 @@ def mhc_pre_big_fuse_with_norm_tilelang(
             for i0_h in T.Pipelined(hidden_size // hidden_block, num_stages=2):
                 xs = T.alloc_shared((hc_mult, hidden_block), T.bfloat16)
                 xl = T.alloc_fragment((hc_mult, hidden_block), T.float32)
-                T.copy(residual[i, 0, i0_h * hidden_block], xs)
-                T.copy(xs, xl)
+                T.copy(residual[i, 0, i0_h * hidden_block], xs, disable_tma=True)
+                T.copy(xs, xl, disable_tma=True)
 
                 ol = T.alloc_fragment(hidden_block, T.float32)
                 T.clear(ol)
@@ -491,7 +491,7 @@ def mhc_pre_big_fuse_with_norm_tilelang(
                 if save_pre_mix:
                     # Keep the BF16 boundary before the delayed input RMSNorm.
                     rounded = T.alloc_fragment(hidden_block, T.bfloat16)
-                    T.copy(ol, rounded)
+                    T.copy(ol, rounded, disable_tma=True)
                     for i1_h in T.Parallel(hidden_block):
                         value = T.float32(rounded[i1_h])
                         sumsq_per_pos[i1_h] += value * value
@@ -510,8 +510,8 @@ def mhc_pre_big_fuse_with_norm_tilelang(
             for i0_h in T.Pipelined(hidden_size // hidden_block, num_stages=2):
                 w_shared = T.alloc_shared(hidden_block, T.bfloat16)
                 w_local = T.alloc_fragment(hidden_block, T.float32)
-                T.copy(norm_weight[i0_h * hidden_block], w_shared)
-                T.copy(w_shared, w_local)
+                T.copy(norm_weight[i0_h * hidden_block], w_shared, disable_tma=True)
+                T.copy(w_shared, w_local, disable_tma=True)
 
                 ol = T.alloc_fragment(hidden_block, T.float32)
                 for i1_h in T.Parallel(hidden_block):
@@ -521,7 +521,192 @@ def mhc_pre_big_fuse_with_norm_tilelang(
                         * w_local[i1_h]
                     )
 
-                T.copy(ol, layer_input[i, i0_h * hidden_block])
+                T.copy(ol, layer_input[i, i0_h * hidden_block], disable_tma=True)
+
+        if ENABLE_PDL:
+            T.pdl_trigger()
+
+
+@tilelang_jit
+def mhc_pre_big_fuse_with_norm_fp8_tilelang(
+    gemm_out_mul,
+    gemm_out_sqrsum,
+    hc_scale,
+    hc_base,
+    residual,
+    post_mix,
+    comb_mix,
+    layer_input,
+    layer_input_fp8,
+    layer_input_scale,
+    norm_weight,
+    hidden_size: int,
+    fp8_stride: int,
+    scale_stride: int,
+    scale_col: int,
+    rms_eps: float,
+    hc_pre_eps: float,
+    hc_sinkhorn_eps: float,
+    hc_post_mult_value: float,
+    sinkhorn_repeat: int,
+    norm_eps: float,
+    n_splits: int = 1,
+    hc_mult: int = 4,
+    write_bf16: bool = True,
+):
+    """Fused mHC pre + RMSNorm + dynamic per-token FP8 quantization.
+
+    Writes normalized activations directly to `layer_input_fp8` and per-token
+    E4M3 scales to `layer_input_scale[:, scale_col]`, optionally also emitting
+    BF16 `layer_input` when downstream ops (e.g. MoE router/dispatch) need it.
+    Passing a padded uint8 buffer viewed as `(T, H + 16)` fp8 and
+    `(T, (H + 16) // 4)` fp32 with `scale_col = H // 4` and `write_bf16=False`
+    emits sequence-parallel packed rows directly without extra copy kernels.
+    """
+    num_tokens = T.dynamic("num_tokens")
+    hc_mult3 = hc_mult * (2 + hc_mult)
+    rms_numel = hc_mult * hidden_size
+    hidden_block = math.gcd(1024, hidden_size)
+    fp8_max = 448.0
+    fp8_min_scale = 1.0 / (448.0 * 512.0)
+
+    gemm_out_mul: T.Tensor[[n_splits, num_tokens, hc_mult3], T.float32]  # type: ignore[no-redef, valid-type]
+    gemm_out_sqrsum: T.Tensor[[n_splits, num_tokens], T.float32]  # type: ignore[no-redef, valid-type]
+    hc_scale: T.Tensor[[3], T.float32]  # type: ignore[no-redef, valid-type]
+    hc_base: T.Tensor[[hc_mult3], T.float32]  # type: ignore[no-redef, valid-type]
+    residual: T.Tensor[[num_tokens, hc_mult, hidden_size], T.bfloat16]  # type: ignore[no-redef, valid-type]
+    post_mix: T.Tensor[[num_tokens, hc_mult], T.float32]  # type: ignore[no-redef, valid-type]
+    comb_mix: T.Tensor[[num_tokens, hc_mult * hc_mult], T.float32]  # type: ignore[no-redef, valid-type]
+    layer_input: T.Tensor[[num_tokens, hidden_size], T.bfloat16]  # type: ignore[no-redef, valid-type]
+    layer_input_fp8: T.Tensor[[num_tokens, fp8_stride], T.float8_e4m3fn]  # type: ignore[no-redef, valid-type]
+    layer_input_scale: T.Tensor[[num_tokens, scale_stride], T.float32]  # type: ignore[no-redef, valid-type]
+    norm_weight: T.Tensor[[hidden_size], T.bfloat16]  # type: ignore[no-redef, valid-type]
+
+    with T.Kernel(num_tokens, threads=96) as i:
+        if ENABLE_PDL:
+            T.pdl_sync()
+        mixes_shared = T.alloc_shared(hc_mult3, T.float32)
+        rms = T.alloc_fragment(1, T.float32)
+        mixes = T.alloc_fragment(hc_mult3, T.float32)
+        T.clear(mixes)
+        rms[0] = 0
+        for i_split in T.serial(n_splits):
+            rms[0] += gemm_out_sqrsum[i_split, i]
+        rms[0] = T.rsqrt(rms[0] / rms_numel + rms_eps)
+        for j in T.Parallel(hc_mult3):
+            mixes[j] = 0
+            for i_split in T.serial(n_splits):
+                mixes[j] += gemm_out_mul[i_split, i, j]
+            mixes[j] *= rms[0]
+        T.copy(mixes, mixes_shared, disable_tma=True)
+
+        if _is_mix_thread():
+            cm = T.alloc_fragment((hc_mult, hc_mult), T.float32)
+            for j in T.Parallel(hc_mult):
+                post_mix[i, j] = (
+                    T.sigmoid(
+                        mixes_shared[j + hc_mult] * hc_scale[1] + hc_base[j + hc_mult]
+                    )
+                    * hc_post_mult_value
+                )
+            for j, k in T.Parallel(hc_mult, hc_mult):
+                cm[j, k] = (
+                    mixes_shared[j * hc_mult + k + hc_mult * 2] * hc_scale[2]
+                    + hc_base[j * hc_mult + k + hc_mult * 2]
+                )
+
+            row_sum = T.alloc_fragment(hc_mult, T.float32)
+            col_sum = T.alloc_fragment(hc_mult, T.float32)
+            row_max = T.alloc_fragment(hc_mult, T.float32)
+            T.reduce_max(cm, row_max, dim=1)
+            for j, k in T.Parallel(hc_mult, hc_mult):
+                cm[j, k] = T.exp(cm[j, k] - row_max[j])
+            T.reduce_sum(cm, row_sum, dim=1)
+            for j, k in T.Parallel(hc_mult, hc_mult):
+                cm[j, k] = cm[j, k] / row_sum[j] + hc_sinkhorn_eps
+            T.reduce_sum(cm, col_sum, dim=0)
+            for j, k in T.Parallel(hc_mult, hc_mult):
+                cm[j, k] = cm[j, k] / (col_sum[k] + hc_sinkhorn_eps)
+
+            if rms[0] >= 0.0:
+                for _ in T.serial(sinkhorn_repeat - 1):
+                    T.reduce_sum(cm, row_sum, dim=1)
+                    for j, k in T.Parallel(hc_mult, hc_mult):
+                        cm[j, k] = cm[j, k] / (row_sum[j] + hc_sinkhorn_eps)
+                    T.reduce_sum(cm, col_sum, dim=0)
+                    for j, k in T.Parallel(hc_mult, hc_mult):
+                        cm[j, k] = cm[j, k] / (col_sum[k] + hc_sinkhorn_eps)
+
+            for j, k in T.Parallel(hc_mult, hc_mult):
+                comb_mix[i, j * hc_mult + k] = cm[j, k]
+        elif _is_collapse_thread():
+            pre_mix_shared = T.alloc_shared(hc_mult, T.float32)
+            for j in T.Parallel(hc_mult):
+                pre_mix_shared[j] = (
+                    T.sigmoid(mixes_shared[j] * hc_scale[0] + hc_base[j]) + hc_pre_eps
+                )
+
+            output_shared = T.alloc_shared(hidden_size, T.bfloat16)
+            sumsq_per_pos = T.alloc_fragment(hidden_block, T.float32)
+            T.clear(sumsq_per_pos)
+
+            for i0_h in T.Pipelined(hidden_size // hidden_block, num_stages=2):
+                xs = T.alloc_shared((hc_mult, hidden_block), T.bfloat16)
+                xl = T.alloc_fragment((hc_mult, hidden_block), T.float32)
+                T.copy(residual[i, 0, i0_h * hidden_block], xs, disable_tma=True)
+                T.copy(xs, xl, disable_tma=True)
+
+                ol = T.alloc_fragment(hidden_block, T.float32)
+                T.clear(ol)
+                for i_hc in T.serial(hc_mult):
+                    pre = pre_mix_shared[i_hc]
+                    for i1_h in T.Parallel(hidden_block):
+                        ol[i1_h] += pre * xl[i_hc, i1_h]
+                for i1_h in T.Parallel(hidden_block):
+                    sumsq_per_pos[i1_h] += ol[i1_h] * ol[i1_h]
+                    output_shared[i0_h * hidden_block + i1_h] = T.bfloat16(ol[i1_h])
+
+            sumsq = T.alloc_fragment(1, T.float32)
+            T.reduce_sum(sumsq_per_pos, sumsq, dim=0)
+            rsqrt_norm = T.alloc_fragment(1, T.float32)
+            rsqrt_norm[0] = T.rsqrt(sumsq[0] / hidden_size + norm_eps)
+
+            amax_per_pos = T.alloc_fragment(hidden_block, T.float32)
+            T.clear(amax_per_pos)
+            for i0_h in T.Pipelined(hidden_size // hidden_block, num_stages=2):
+                w_shared = T.alloc_shared(hidden_block, T.bfloat16)
+                w_local = T.alloc_fragment(hidden_block, T.float32)
+                T.copy(norm_weight[i0_h * hidden_block], w_shared, disable_tma=True)
+                T.copy(w_shared, w_local, disable_tma=True)
+
+                ol = T.alloc_fragment(hidden_block, T.float32)
+                for i1_h in T.Parallel(hidden_block):
+                    val_bf16 = T.bfloat16(
+                        output_shared[i0_h * hidden_block + i1_h]
+                        * rsqrt_norm[0]
+                        * w_local[i1_h]
+                    )
+                    ol[i1_h] = T.float32(val_bf16)
+                    output_shared[i0_h * hidden_block + i1_h] = val_bf16
+                    amax_per_pos[i1_h] = T.max(amax_per_pos[i1_h], T.abs(ol[i1_h]))
+                if write_bf16:
+                    T.copy(ol, layer_input[i, i0_h * hidden_block], disable_tma=True)
+
+            amax = T.alloc_fragment(1, T.float32)
+            T.reduce_max(amax_per_pos, amax, dim=0)
+            scale = T.alloc_fragment(1, T.float32)
+            scale[0] = T.max(amax[0] / fp8_max, fp8_min_scale)
+            scale_shared = T.alloc_shared(1, T.float32)
+            T.copy(scale, scale_shared, disable_tma=True)
+            if T.get_thread_binding() == (0 if _MIX_ON_TRAILING_THREADS else 32):
+                layer_input_scale[i, scale_col] = scale_shared[0]
+
+            for i0_h in T.serial(hidden_size // hidden_block):
+                for i1_h in T.Parallel(hidden_block):
+                    v = T.float32(output_shared[i0_h * hidden_block + i1_h]) / scale[0]
+                    layer_input_fp8[i, i0_h * hidden_block + i1_h] = T.float8_e4m3fn(
+                        T.min(T.max(v, -fp8_max), fp8_max)
+                    )
 
         if ENABLE_PDL:
             T.pdl_trigger()
@@ -586,7 +771,7 @@ def mhc_pre_big_fuse_broadcast_with_norm_tilelang(
                 mixes[j] += gemm_out_mul[i_split, i, j]
             mixes[j] *= rms[0]
         mixes_shared = T.alloc_shared(hc_mult3, T.float32)
-        T.copy(mixes, mixes_shared)
+        T.copy(mixes, mixes_shared, disable_tma=True)
 
         if _is_mix_thread():
             cm = T.alloc_fragment((hc_mult, hc_mult), T.float32)
@@ -646,8 +831,8 @@ def mhc_pre_big_fuse_broadcast_with_norm_tilelang(
             for i0_h in T.Pipelined(hidden_size // hidden_block, num_stages=2):
                 xs = T.alloc_shared(hidden_block, T.bfloat16)
                 xl = T.alloc_fragment(hidden_block, T.float32)
-                T.copy(residual[i, i0_h * hidden_block], xs)
-                T.copy(xs, xl)
+                T.copy(residual[i, i0_h * hidden_block], xs, disable_tma=True)
+                T.copy(xs, xl, disable_tma=True)
 
                 for i_hc, i1_h in T.Parallel(hc_mult, hidden_block):
                     residual_out[i, i_hc, i0_h * hidden_block + i1_h] = xs[i1_h]
@@ -672,8 +857,8 @@ def mhc_pre_big_fuse_broadcast_with_norm_tilelang(
             for i0_h in T.Pipelined(hidden_size // hidden_block, num_stages=2):
                 w_shared = T.alloc_shared(hidden_block, T.bfloat16)
                 w_local = T.alloc_fragment(hidden_block, T.float32)
-                T.copy(norm_weight[i0_h * hidden_block], w_shared)
-                T.copy(w_shared, w_local)
+                T.copy(norm_weight[i0_h * hidden_block], w_shared, disable_tma=True)
+                T.copy(w_shared, w_local, disable_tma=True)
 
                 ol = T.alloc_fragment(hidden_block, T.float32)
                 for i1_h in T.Parallel(hidden_block):
@@ -683,7 +868,7 @@ def mhc_pre_big_fuse_broadcast_with_norm_tilelang(
                         * w_local[i1_h]
                     )
 
-                T.copy(ol, layer_input[i, i0_h * hidden_block])
+                T.copy(ol, layer_input[i, i0_h * hidden_block], disable_tma=True)
 
         if ENABLE_PDL:
             T.pdl_trigger()
@@ -749,8 +934,8 @@ def mhc_fused_tilelang(
         if ENABLE_PDL:
             T.pdl_sync()
 
-        T.copy(post_mix[i_n, 0], s_post)
-        T.copy(comb_mix[i_n, 0, 0], s_comb)
+        T.copy(post_mix[i_n, 0], s_post, disable_tma=True)
+        T.copy(comb_mix[i_n, 0, 0], s_comb, disable_tma=True)
 
         for j in T.unroll(hc):
             pm[j] = s_post[j]
@@ -844,21 +1029,21 @@ def mhc_post_tilelang(
         c_local = T.alloc_fragment(hc, T.float32)
         if ENABLE_PDL:
             T.pdl_sync()
-        T.copy(a[i_n, 0, 0], a_local)
-        T.copy(c[i_n, 0], c_local)
+        T.copy(a[i_n, 0, 0], a_local, disable_tma=True)
+        T.copy(c[i_n, 0], c_local, disable_tma=True)
 
         for i0_h in T.Serial(T.ceildiv(h, h_blk)):
-            T.copy(b[i_n, 0, i0_h * h_blk], b_shared)
-            T.copy(d[i_n, i0_h * h_blk], d_shared)
+            T.copy(b[i_n, 0, i0_h * h_blk], b_shared, disable_tma=True)
+            T.copy(d[i_n, i0_h * h_blk], d_shared, disable_tma=True)
 
-            T.copy(b_shared, b_local)
-            T.copy(d_shared, d_local)
+            T.copy(b_shared, b_local, disable_tma=True)
+            T.copy(d_shared, d_local, disable_tma=True)
             for i_hco, i1_h in T.Parallel(hc, h_blk):
                 x_local[i_hco, i1_h] = c_local[i_hco] * d_local[i1_h]
                 for i_hci in T.vectorized(hc):
                     x_local[i_hco, i1_h] += a_local[i_hci, i_hco] * b_local[i_hci, i1_h]
 
-            T.copy(x_local, x[i_n, 0, i0_h * h_blk])
+            T.copy(x_local, x[i_n, 0, i0_h * h_blk], disable_tma=True)
         if ENABLE_PDL:
             T.pdl_trigger()
 
@@ -1092,14 +1277,18 @@ def hc_head_fuse_tilelang(
         for m_c in T.serial(hc_mult):
             for i_h in T.serial(n_h):
                 x_local = T.alloc_fragment(h_block, T.float32)
-                T.copy(residual[i, m_c, i_h * h_block], x_local)
+                T.copy(residual[i, m_c, i_h * h_block], x_local, disable_tma=True)
 
                 for k in T.Parallel(h_block):
                     sqrsum_r[0] += x_local[k] * x_local[k]
 
                 for m_m in T.unroll(hc_mult):
                     fn_local = T.alloc_fragment(h_block, T.float32)
-                    T.copy(fn[m_m, m_c * hidden_size + i_h * h_block], fn_local)
+                    T.copy(
+                        fn[m_m, m_c * hidden_size + i_h * h_block],
+                        fn_local,
+                        disable_tma=True,
+                    )
                     for k in T.Parallel(h_block):
                         mixes_r[m_m] += x_local[k] * fn_local[k]
 
@@ -1124,7 +1313,7 @@ def hc_head_fuse_tilelang(
             xs = T.alloc_shared((hc_mult, h_block), T.bfloat16)
             xl = T.alloc_fragment((hc_mult, h_block), T.float32)
             T.copy(residual[i, 0, i0_h * h_block], xs, disable_tma=True)
-            T.copy(xs, xl)
+            T.copy(xs, xl, disable_tma=True)
 
             ol = T.alloc_fragment(h_block, T.float32)
             T.clear(ol)
@@ -1898,8 +2087,235 @@ class HcHeadFusedTileLangKernel(
         )
 
 
+class MhcPreBigFuseFp8TileLangKernel(
+    VllmTileLangJitKernel["MhcPreBigFuseFp8TileLangKernel.CompileKey"]
+):
+    @dataclass(frozen=True, slots=True)
+    class CompileKey:
+        hidden_size: int
+        fp8_stride: int
+        scale_stride: int
+        scale_col: int
+        rms_eps: float
+        hc_pre_eps: float
+        hc_sinkhorn_eps: float
+        hc_post_mult_value: float
+        sinkhorn_repeat: int
+        norm_eps: float
+        n_splits: int
+        hc_mult: int
+        write_bf16: bool
+
+    @staticmethod
+    def kernel() -> Any:
+        return mhc_pre_big_fuse_with_norm_fp8_tilelang
+
+    def dispatch(
+        self,
+        *,
+        hidden_size: int,
+        fp8_stride: int,
+        scale_stride: int,
+        scale_col: int,
+        hc_mult: int,
+        n_splits: int,
+        write_bf16: bool,
+        use_pre_gemm_splits: bool = False,
+        pre_gemm_k: int = 0,
+        sinkhorn_repeat: int,
+        norm_eps: float,
+        num_tokens: int = 1,
+        use_fused_tilelang: bool = False,
+        **compile_key_fields: float,
+    ) -> CompileKey:
+        pre_gemm_n_splits = (
+            compute_num_split(64, pre_gemm_k, (num_tokens + 63) // 64)
+            if use_pre_gemm_splits
+            else n_splits
+        )
+        fused_config = mhc_fused_post_pre_split_config(num_tokens, hidden_size, hc_mult)
+        actual_n_splits = (
+            fused_config[1]
+            if use_fused_tilelang and fused_config is not None
+            else pre_gemm_n_splits
+        )
+        return self.CompileKey(
+            **compile_key_fields,
+            hidden_size=hidden_size,
+            fp8_stride=fp8_stride,
+            scale_stride=scale_stride,
+            scale_col=scale_col,
+            hc_mult=hc_mult,
+            n_splits=actual_n_splits,
+            write_bf16=write_bf16,
+            sinkhorn_repeat=sinkhorn_repeat,
+            norm_eps=norm_eps,
+        )
+
+    def get_warmup_keys(
+        self,
+        vllm_config: Any,
+        *,
+        hidden_size: int,
+        hc_mult: int,
+        rms_eps: float,
+        hc_pre_eps: float,
+        hc_sinkhorn_eps: float,
+        hc_post_mult_value: float,
+        sinkhorn_repeat: int,
+        norm_eps: float | tuple[float, ...],
+        fp8_stride: int,
+        scale_stride: int,
+        scale_col: int,
+        write_bf16: bool,
+        include_pre_gemm_splits: bool = False,
+    ) -> list[CompileKey]:
+        max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+        if max_tokens <= 0:
+            return []
+        warmup_cases = zip_inputs(
+            dict(
+                use_pre_gemm_splits=False,
+                pre_gemm_k=0,
+                use_fused_tilelang=False,
+            ),
+            dict(
+                use_pre_gemm_splits=include_pre_gemm_splits,
+                pre_gemm_k=hc_mult * hidden_size,
+                use_fused_tilelang=False,
+            ),
+            dict(
+                use_pre_gemm_splits=False,
+                pre_gemm_k=0,
+                use_fused_tilelang=True,
+            ),
+        )
+        return self._trace_dispatch(self.dispatch)(
+            warmup_cases,
+            num_tokens=WarmupIntRange(
+                1,
+                max_tokens + 1,
+                advance=lambda value: 8 if value < 8 else cdiv(value, 64) * 64 + 1,
+            ),
+            n_splits=1,
+            hidden_size=hidden_size,
+            fp8_stride=fp8_stride,
+            scale_stride=scale_stride,
+            scale_col=scale_col,
+            hc_mult=hc_mult,
+            write_bf16=write_bf16,
+            rms_eps=rms_eps,
+            hc_pre_eps=hc_pre_eps,
+            hc_sinkhorn_eps=hc_sinkhorn_eps,
+            hc_post_mult_value=hc_post_mult_value,
+            sinkhorn_repeat=sinkhorn_repeat,
+            norm_eps=norm_eps,
+            _when=lambda *, use_fused_tilelang, num_tokens: (
+                not use_fused_tilelang or num_tokens <= 16
+            ),
+        )
+
+    def warmup_inputs(self, compile_key: CompileKey) -> dict[str, Any]:
+        hidden_size = compile_key.hidden_size
+        hc_mult = compile_key.hc_mult
+        hc_mult3 = hc_mult * (2 + hc_mult)
+        num_tokens = 1
+        return dict(
+            gemm_out_mul=make_tilelang_warmup_tensor(
+                torch.float32, compile_key.n_splits, num_tokens, hc_mult3
+            ),
+            gemm_out_sqrsum=make_tilelang_warmup_tensor(
+                torch.float32, compile_key.n_splits, num_tokens
+            ),
+            hc_scale=make_tilelang_warmup_tensor(torch.float32, 3),
+            hc_base=make_tilelang_warmup_tensor(torch.float32, hc_mult3),
+            residual=make_tilelang_warmup_tensor(
+                torch.bfloat16, num_tokens, hc_mult, hidden_size
+            ),
+            post_mix=make_tilelang_warmup_tensor(torch.float32, num_tokens, hc_mult),
+            comb_mix=make_tilelang_warmup_tensor(
+                torch.float32, num_tokens, hc_mult * hc_mult
+            ),
+            layer_input=make_tilelang_warmup_tensor(
+                torch.bfloat16, num_tokens, hidden_size
+            ),
+            layer_input_fp8=make_tilelang_warmup_tensor(
+                torch.float8_e4m3fn, num_tokens, compile_key.fp8_stride
+            ),
+            layer_input_scale=make_tilelang_warmup_tensor(
+                torch.float32, num_tokens, compile_key.scale_stride
+            ),
+            norm_weight=make_tilelang_warmup_tensor(torch.bfloat16, hidden_size),
+            rms_eps=compile_key.rms_eps,
+            hc_pre_eps=compile_key.hc_pre_eps,
+            hc_sinkhorn_eps=compile_key.hc_sinkhorn_eps,
+            hc_post_mult_value=compile_key.hc_post_mult_value,
+            sinkhorn_repeat=compile_key.sinkhorn_repeat,
+            norm_eps=compile_key.norm_eps,
+            scale_col=compile_key.scale_col,
+            write_bf16=compile_key.write_bf16,
+        )
+
+    @kernel_launcher
+    def __call__(
+        self,
+        gemm_out_mul: Any,
+        gemm_out_sqrsum: Any,
+        hc_scale: Any,
+        hc_base: Any,
+        residual: Any,
+        post_mix: Any,
+        comb_mix: Any,
+        layer_input: Any,
+        layer_input_fp8: Any,
+        layer_input_scale: Any,
+        norm_weight: Any,
+        rms_eps: float,
+        hc_pre_eps: float,
+        hc_sinkhorn_eps: float,
+        hc_post_mult_value: float,
+        sinkhorn_repeat: int,
+        norm_eps: float,
+        *,
+        scale_col: int = 0,
+        write_bf16: bool = True,
+    ) -> TileLangLaunchSpec:
+        hc_mult = residual.shape[-2]
+        hidden_size = residual.shape[-1]
+        n_splits = gemm_out_mul.shape[0]
+        fp8_stride = layer_input_fp8.shape[-1]
+        scale_stride = layer_input_scale.shape[-1]
+        return (), (
+            gemm_out_mul,
+            gemm_out_sqrsum,
+            hc_scale,
+            hc_base,
+            residual,
+            post_mix,
+            comb_mix,
+            layer_input,
+            layer_input_fp8,
+            layer_input_scale,
+            norm_weight,
+            hidden_size,
+            fp8_stride,
+            scale_stride,
+            scale_col,
+            rms_eps,
+            hc_pre_eps,
+            hc_sinkhorn_eps,
+            hc_post_mult_value,
+            sinkhorn_repeat,
+            norm_eps,
+            n_splits,
+            hc_mult,
+            write_bf16,
+        )
+
+
 _HC_PRENORM_GEMM_TILELANG_KERNEL = HcPrenormGemmTileLangKernel()
 _MHC_PRE_BIG_FUSE_TILELANG_KERNEL = MhcPreBigFuseTileLangKernel()
+_MHC_PRE_BIG_FUSE_FP8_TILELANG_KERNEL = MhcPreBigFuseFp8TileLangKernel()
 _MHC_POST_TILELANG_KERNEL = MhcPostTileLangKernel()
 _MHC_FUSED_TILELANG_KERNEL = MhcFusedTileLangKernel()
 _HC_HEAD_FUSED_TILELANG_KERNEL = HcHeadFusedTileLangKernel()

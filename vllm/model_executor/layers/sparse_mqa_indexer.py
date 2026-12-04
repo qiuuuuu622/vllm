@@ -18,14 +18,14 @@ import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm.config import get_current_vllm_config
 from vllm.forward_context import get_forward_context
+from vllm.model_executor.kernels.attention.dsa.indexer_layout import (
+    _gather_workspace_shapes,
+    kv_cache_as_quant_view,
+)
 from vllm.model_executor.kernels.attention.dsa.sparse_mqa_logits import (
     has_deep_select,
     sparse_mqa_logits_paged_decode,
     sparse_mqa_logits_prefill_chunk,
-)
-from vllm.model_executor.layers.sparse_attn_indexer import (
-    _gather_workspace_shapes,
-    kv_cache_as_quant_view,
 )
 from vllm.platforms import current_platform
 from vllm.utils.deep_gemm import has_deep_gemm_sparse_mqa, mqa_logits_mx_inputs
@@ -36,6 +36,7 @@ from vllm.v1.attention.backends.mla.indexer import (
 from vllm.v1.attention.backends.mla.sparse_indexer import (
     DeepseekV41SparseIndexerMetadata,
 )
+from vllm.v1.worker.ubatching import dbo_token_rows
 from vllm.v1.worker.workspace import current_workspace_manager
 
 
@@ -159,8 +160,9 @@ class SparseMQAIndexer(nn.Module):
         k_dtype = torch.int8 if self.use_fp4_cache else q_values.dtype
         kv_cache = self.k_cache.kv_cache
         topk_tokens = self.topk_tokens
-        topk_indices_buffer = self.topk_indices_buffer
+        topk_indices_buffer = dbo_token_rows(self.topk_indices_buffer)
         topk_indices_buffer[: hidden_states.shape[0]] = -1
+        candidate_blocks = dbo_token_rows(self.candidate_blocks)
         sparse_block_kv = metadata.sparse_block_kv
 
         if metadata.num_prefills > 0:
@@ -185,7 +187,7 @@ class SparseMQAIndexer(nn.Module):
                     weights[start:end],
                     chunk.cu_seqlen_ks,
                     chunk.cu_seqlen_ke,
-                    self.candidate_blocks[start:end],
+                    candidate_blocks[start:end],
                     self.candidate_block_size,
                     sparse_block_kv,
                     topk_tokens,
@@ -210,7 +212,7 @@ class SparseMQAIndexer(nn.Module):
                     decode_rows.row_ke,
                     decode_rows.block_table,
                     decode_rows.row_indices,
-                    self.candidate_blocks[:num_rows],
+                    candidate_blocks[:num_rows],
                     self.candidate_block_size,
                     sparse_block_kv,
                     topk_tokens,

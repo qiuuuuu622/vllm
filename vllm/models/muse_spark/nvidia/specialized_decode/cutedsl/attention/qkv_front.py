@@ -281,7 +281,7 @@ class QkvFrontKernel:
         w_map = tm_w.get_ptr().toint()
         x_map = tm_x.get_ptr().toint()
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         # The ring is 1 KiB aligned by hand: 128B-swizzled boxes need it.
         ring = smem.allocate(stages * self.stage_bytes + 1024, byte_alignment=16)
         bars = smem.allocate_array(Int64, 2 * stages + 1, byte_alignment=8)

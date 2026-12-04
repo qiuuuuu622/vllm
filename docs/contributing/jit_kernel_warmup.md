@@ -8,6 +8,7 @@ Use it when adding a warmable JIT kernel or migrating an existing warmup path.
 
 - [1. Quickstart](#1-quickstart): for contributors adding or migrating a warmable kernel.
 - [2. Search-Space Reference](#2-search-space-reference): additional details regarding warmup input expansion and traced dispatch rules.
+- [3. Serving-Shaped Warmup](#3-serving-shaped-warmup): how startup covers the batch compositions and specializations that live traffic reaches.
 
 ## 1. Quickstart
 
@@ -87,6 +88,18 @@ _MY_KERNEL.register_warmup()
 ```
 
 Registration records metadata only. It does not compile or launch the kernel. Repeated registrations from equivalent layers are allowed and deduplicated later.
+
+### SM120 FP8 PTPC linear kernels
+
+`CutlassFP8ScaledMMLinearKernel` registers the loaded weight shape, output dtype,
+CUDA device, and bias mode with `fp8_ptpc_kernel`. Its `VllmJitKernel` wrapper
+expands every eligible row tile during the shared startup warmup.
+
+`linear/cute_dsl/fp8_ptpc_gemm.py` owns host eligibility and warmup keys;
+`_fp8_ptpc_config.py` and `_fp8_ptpc_layout.py` own occupancy and tile geometry.
+`_fp8_ptpc_runtime.py` compiles and launches the pure CuTe kernel, with operand
+staging, the MMA loop, and output conversion in separate modules. Batch-invariant
+mode selects the existing batch-invariant linear backend at the host boundary.
 
 ### Review Checklist
 
@@ -308,3 +321,17 @@ For `max_tokens == 8`, the expanded inputs are `1, 2, 3, 4, 5, 6, 7, 8`, but the
 ```
 
 Deduplication happens after `dispatch(...)` is evaluated, so the warmup system removes duplicate compile keys, not duplicate input values. `CompileKey` must be hashable for this to work; using `@dataclass(frozen=True)` is the standard pattern.
+
+## 3. Serving-Shaped Warmup
+
+Kernels without a registered wrapper compile on their first launch, and Triton keys every compile on the 16-byte alignment of each pointer argument and on the class of each integer argument (1, a multiple of 16, other). Live batches move views of the batch buffers to batch-dependent offsets: microbatch and token-parallel shards, prefill rows behind decode rows. Startup covers both dimensions:
+
+- `vllm/v1/worker/gpu/serving_warmup.py` runs steps shaped like serving batches through the model runner: decode rows (one over a long context) ahead of prefill rows at an odd offset, a chunk just above the CUDA graph sizes, a full-budget step with a chunked-prefill continuation and a prefix hit that replays its sliding window in the second microbatch, and uniform decode rows beside a cold prompt in a step that dual batch overlap splits.
+- `TritonLaunchRecorder` (`vllm/model_executor/warmup/triton_specialization_warmup.py`) records the Triton launches of the scheduled warmup in call order (Triton's kernel cache key includes the order of the launch options) and compiles, without launching, every alignment and integer class of the arguments that varied across them on any tensor parallel rank.
+- The decode GEMV compiles every row count its policy takes for each form the steps ran.
+
+For kernel authors:
+
+- Pass sizes that follow each input's content, such as an image resolution, with `do_not_specialize`.
+- Give registered wrappers the alignment classes their runtime views take, with `TritonWarmupTensor(..., aligned=False)`.
+- Check coverage with `--jit-monitor-verbose`, which logs every compile with its constexprs, signature and full key.

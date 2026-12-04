@@ -274,22 +274,27 @@ def _quant_config(weight_dtype: str, activation_dtype: str | None):
     )
 
 
-def test_b12x_moe_supports_only_tensor_parallel() -> None:
+def test_b12x_moe_parallel_configs() -> None:
     parallel = FusedMoEParallelConfig.make_no_parallel()
 
     assert B12xExperts._supports_parallel_config(parallel)
-    assert not B12xExperts._supports_parallel_config(
+    # Replicated TP input: every rank skips the other ranks' routes.
+    assert B12xExperts._supports_parallel_config(
         replace(parallel, use_ep=True, ep_size=2)
     )
-    all2all = replace(parallel, use_ep=True, dp_size=2)
-    assert all2all.use_all2all_kernels
-    assert not B12xExperts._supports_parallel_config(all2all)
+    gathered = replace(parallel, use_ep=True, dp_size=2)
+    assert gathered.use_ag_rs_all2all_kernels
+    assert B12xExperts._supports_parallel_config(gathered)
+    assert not B12xExperts._supports_parallel_config(
+        replace(gathered, all2all_backend="deepep_low_latency")
+    )
     assert not B12xExperts._supports_parallel_config(
         replace(parallel, enable_eplb=True)
     )
 
 
 _SITU_REASON = "kernel supports only SiTU beta=4 and linear_beta=25"
+_EP2 = replace(FusedMoEParallelConfig.make_no_parallel(), use_ep=True, ep_size=2)
 _UNINTERLEAVED_W4A8_REASON = "kernel does not support swigluoai_uninterleave with W4A8"
 
 
@@ -368,6 +373,25 @@ _UNINTERLEAVED_W4A8_REASON = "kernel does not support swigluoai_uninterleave wit
             None,
             None,
             id="situ-standard-parameters",
+        ),
+        pytest.param(
+            {},
+            {"moe_parallel_config": _EP2},
+            kNvfp4Static,
+            kNvfp4Dynamic,
+            (
+                "expert parallelism maps routes only with BF16 activations "
+                "(VLLM_B12X_MOE_FP4_FORCE_A16=1)"
+            ),
+            id="ep-nvfp4-w4a4",
+        ),
+        pytest.param(
+            {},
+            {"moe_parallel_config": _EP2},
+            kNvfp4Static,
+            None,
+            None,
+            id="ep-nvfp4-w4a16",
         ),
     ],
 )

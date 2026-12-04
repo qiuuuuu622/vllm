@@ -188,6 +188,10 @@ NIXL pull transfers with `--decode-context-parallel-size` greater than 1 require
     - On, D recomputes the tail past the checkpoint, up to one checkpoint stride, as a prefill chunk inside its decode steps. Turn it on when follow-up turns go straight to D.
     - P and D must use the same value; in push mode the handshake rejects a mismatch, unless `enforce_handshake_compat` is `false`.
     - Example: `--kv-transfer-config '{"kv_connector_extra_config": {"mamba_checkpoint_backoff": true}}'`
+- `enable_chunked_push` (via `kv_connector_extra_config`, `NixlPushConnector` prefiller only): Write each prefill step's completed KV blocks to the decoder while the request is still running, instead of after its prefill finishes. (Optional)
+    - Default: `false`
+    - Supported on device KV buffers with PP=1, PCP=1, DCP=1, matching P/D TP, and full-attention transfer groups alongside Mamba, sliding-window, or circular-buffer state groups. Other configurations fall back to whole-request push with a warning. See [Chunked prefill push](../design/nixl_kv_push_connector.md#chunked-prefill-push).
+    - Example: `--kv-transfer-config '{"kv_connector": "NixlPushConnector", "kv_role": "kv_producer", "kv_connector_extra_config": {"enable_chunked_push": true}}'`
 
 ## Bidirectional KV Transfer (Multi-turn)
 
@@ -473,6 +477,19 @@ Support use case: Prefill with `LBHNC` and decode with `LBNHC` with experimental
 ```bash
 --kv-transfer-config '{..., "enable_permute_local_kv":"True"}'
 ```
+
+## Early Receive Reporting
+
+A decoder normally starts a NIXL pull when its workers reach the step that scheduled it, and learns that the pull finished from the output of a later step. With async scheduling both wait for the steps in flight. Set `enable_early_recv` (disabled by default) on the decoder to start pulls as soon as their step is scheduled and to report completed pulls before that output, so the request can be scheduled sooner:
+
+```bash
+--kv-transfer-config '{..., "enable_early_recv": true}'
+```
+
+- **Supported**: the `uni` executor or single-node `mp`, sync or async scheduling, and TP, with NixlConnector (pull) or MooncakeStoreConnector, used directly or inside MultiConnector. NIXL pull requires PP to be 1 regardless of the KV role; MooncakeStoreConnector also works with PP > 1.
+- **Unchanged**: a request still waits for every rank and for free KV blocks, and transfer failures and invalid blocks follow `kv_load_failure_policy`; a load with an error on any rank completes through step outputs, after the error. Unexpected polling errors stop the engine, even while it is paused.
+- **Overhead**: with `mp`, workers poll every 0.2 ms between RPCs while pulls are pending, and a worker thread that starts pulls early polls them every 1 ms. An RPC that arrives during a poll waits for it to finish.
+- **NIXL scope**: pulls start early with NixlConnector (pull) alone or as the only loading child of a MultiConnector; the step's lease heartbeats are sent with them. Early reporting is limited to direct receives with matching block sizes and physical block layouts, without layout conversion or padding zeroing. Receives requiring any of those operations or host-buffer staging use regular step outputs even when `enable_early_recv` is true. Transfer metrics are still reported with regular step outputs.
 
 ## Metrics Reference
 

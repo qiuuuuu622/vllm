@@ -199,6 +199,7 @@ async def run_vllm_snapshot_child(control: ControlArgs, args: Any) -> None:
     from vllm.entrypoints.launchers.api_server.entry import (
         build_and_serve,
         build_async_engine_client,
+        prepare_api_app,
     )
     from vllm.entrypoints.launchers.launcher import setup_server
 
@@ -234,6 +235,7 @@ async def run_vllm_snapshot_child(control: ControlArgs, args: Any) -> None:
                 listen_address,
                 sock,
                 args,
+                prepared=prepare_api_app(args, engine.renderer),
             )
             await shutdown_task
         finally:

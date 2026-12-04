@@ -569,6 +569,7 @@ class NemotronLabsDiffusionModelState(ModelState):
         scheduled_encoder_inputs: dict[str, list[int]],
         input_batch: InputBatch,
         req_states: RequestState,
+        cudagraph_mode: CUDAGraphMode,
     ) -> torch.Tensor | None:
         return None
 

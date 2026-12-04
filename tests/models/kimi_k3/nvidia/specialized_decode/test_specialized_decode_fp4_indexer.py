@@ -309,7 +309,7 @@ def fp4_inputs(contexts, q, seed, gap=GAP):
 def deepgemm_logits(x, rows, q, max_len):
     """Stock's decode logits (DeepGEMM SM100 FP4 paged MQA logits, varlen as the
     indexer metadata builds them): BF16 [rows, max_len]."""
-    from vllm.model_executor.layers.sparse_attn_indexer import (
+    from vllm.model_executor.kernels.attention.dsa.indexer_layout import (
         kv_cache_as_quant_view,
     )
     from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.dsa.index import (

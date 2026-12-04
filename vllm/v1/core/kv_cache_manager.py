@@ -187,6 +187,7 @@ class KVCacheManager:
                     manager.shared_prefix_checkpoint = True
         self.num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
         self.block_pool = self.coordinator.block_pool
+        self.ssm_block_pool = self.coordinator.ssm_block_pool
         # Called when an allocation is short; returns True only if it can now proceed.
         self.reclaim_blocks: Callable[[str, int, int], bool] | None = None
         self.retained_hit_group_ids = tuple(
@@ -233,6 +234,20 @@ class KVCacheManager:
         self.empty_kv_cache_blocks = KVCacheBlocks(
             tuple(() for _ in range(self.num_kv_cache_groups))
         )
+        # Per-version memoization for read-only prefix probes (`get_num_cached_tokens`),
+        # invalidated automatically whenever any cached block hash is inserted,
+        # evicted, or cleared.
+        self._cached_tokens_probe_version: int = -1
+        self._cached_tokens_probe_cache: dict[
+            str, tuple[int, int, bytes | None, int]
+        ] = {}
+
+    @property
+    def prefix_cache_version(self) -> int:
+        version = self.block_pool.cached_block_hash_to_block.version
+        if self.ssm_block_pool is not None:
+            version += self.ssm_block_pool.cached_block_hash_to_block.version
+        return version
 
     @property
     def usage(self) -> float:
@@ -242,7 +257,10 @@ class KVCacheManager:
             The KV cache usage (between 0.0 and 1.0).
 
         """
-        return self.block_pool.get_usage()
+        primary_usage = self.block_pool.get_usage()
+        if self.ssm_block_pool is not None:
+            return max(primary_usage, self.ssm_block_pool.get_usage())
+        return primary_usage
 
     def make_prefix_cache_stats(self) -> PrefixCacheStats | None:
         """Get (and reset) the prefix cache stats.
@@ -277,9 +295,30 @@ class KVCacheManager:
         """
         if not self.prefix_cache_lookup_enabled(request):
             return 0
+        version = self.prefix_cache_version
+        if version != self._cached_tokens_probe_version:
+            self._cached_tokens_probe_version = version
+            self._cached_tokens_probe_cache.clear()
+        block_hashes = request.block_hashes
+        tail_hash = block_hashes[-1] if block_hashes else None
+        req_id = request.request_id
+        cached = self._cached_tokens_probe_cache.get(req_id)
+        if (
+            cached is not None
+            and cached[0] == request.num_tokens
+            and cached[1] == len(block_hashes)
+            and cached[2] == tail_hash
+        ):
+            return cached[3]
         # Mirrors `get_computed_blocks`: the last token is always recomputed.
         _, num_computed_tokens, _ = self.coordinator.find_longest_cache_hit(
-            request.block_hashes, request.num_tokens - 1
+            block_hashes, request.num_tokens - 1
+        )
+        self._cached_tokens_probe_cache[req_id] = (
+            request.num_tokens,
+            len(block_hashes),
+            tail_hash,
+            num_computed_tokens,
         )
         return num_computed_tokens
 
@@ -537,6 +576,8 @@ class KVCacheManager:
                 "num_new_tokens must be greater than 0 when there are no "
                 "computed tokens to adopt"
             )
+        if request.single_token_output:
+            self.coordinator.skip_speculative_blocks(request.request_id)
 
         if new_computed_blocks is not None:
             new_computed_block_list = new_computed_blocks.blocks
@@ -581,17 +622,36 @@ class KVCacheManager:
             # First check whether the full request sequence fits.
             full_num_tokens = min(request.num_tokens, self.max_model_len)
 
-            num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
-                request_id=request.request_id,
-                num_tokens=full_num_tokens,
-                new_computed_blocks=new_computed_block_list,
-                num_encoder_tokens=num_encoder_tokens,
-                total_computed_tokens=total_computed_tokens,
-                num_local_computed_tokens=num_local_computed_tokens,
-                num_tokens_main_model=full_num_tokens,
-                apply_admission_cap=True,
-                prefill_end=prefill_end,
-            )
+            if self.ssm_block_pool is not None:
+                blocks_by_pool = self.coordinator.get_num_blocks_to_allocate_by_pool(
+                    request_id=request.request_id,
+                    num_tokens=full_num_tokens,
+                    new_computed_blocks=new_computed_block_list,
+                    num_encoder_tokens=num_encoder_tokens,
+                    total_computed_tokens=total_computed_tokens,
+                    num_local_computed_tokens=num_local_computed_tokens,
+                    num_tokens_main_model=full_num_tokens,
+                    apply_admission_cap=True,
+                    prefill_end=prefill_end,
+                )
+                if (
+                    blocks_by_pool[self.ssm_block_pool]
+                    > self.ssm_block_pool.get_num_free_blocks()
+                ):
+                    return None
+                num_blocks_to_allocate = blocks_by_pool[self.block_pool]
+            else:
+                num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
+                    request_id=request.request_id,
+                    num_tokens=full_num_tokens,
+                    new_computed_blocks=new_computed_block_list,
+                    num_encoder_tokens=num_encoder_tokens,
+                    total_computed_tokens=total_computed_tokens,
+                    num_local_computed_tokens=num_local_computed_tokens,
+                    num_tokens_main_model=full_num_tokens,
+                    apply_admission_cap=True,
+                    prefill_end=prefill_end,
+                )
             required_blocks = num_blocks_to_allocate + watermark_blocks
             full_sequence_shortfall = (
                 required_blocks - self.block_pool.get_num_free_blocks()
@@ -619,17 +679,36 @@ class KVCacheManager:
             num_prompt_tokens=request.num_prompt_tokens,
         )
 
-        num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
-            request_id=request.request_id,
-            num_tokens=num_tokens_need_slot,
-            new_computed_blocks=new_computed_block_list,
-            num_encoder_tokens=num_encoder_tokens,
-            total_computed_tokens=num_local_computed_tokens
-            + num_external_computed_tokens,
-            num_local_computed_tokens=num_local_computed_tokens,
-            num_tokens_main_model=num_tokens_main_model,
-            prefill_end=prefill_end,
-        )
+        if self.ssm_block_pool is not None:
+            blocks_by_pool = self.coordinator.get_num_blocks_to_allocate_by_pool(
+                request_id=request.request_id,
+                num_tokens=num_tokens_need_slot,
+                new_computed_blocks=new_computed_block_list,
+                num_encoder_tokens=num_encoder_tokens,
+                total_computed_tokens=num_local_computed_tokens
+                + num_external_computed_tokens,
+                num_local_computed_tokens=num_local_computed_tokens,
+                num_tokens_main_model=num_tokens_main_model,
+                prefill_end=prefill_end,
+            )
+            if (
+                blocks_by_pool[self.ssm_block_pool]
+                > self.ssm_block_pool.get_num_free_blocks()
+            ):
+                return None
+            num_blocks_to_allocate = blocks_by_pool[self.block_pool]
+        else:
+            num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
+                request_id=request.request_id,
+                num_tokens=num_tokens_need_slot,
+                new_computed_blocks=new_computed_block_list,
+                num_encoder_tokens=num_encoder_tokens,
+                total_computed_tokens=num_local_computed_tokens
+                + num_external_computed_tokens,
+                num_local_computed_tokens=num_local_computed_tokens,
+                num_tokens_main_model=num_tokens_main_model,
+                prefill_end=prefill_end,
+            )
 
         # Keep `reserved_blocks` free for other in-flight sequences, and an
         # additional watermark of headroom for waiting/preempted admissions.
@@ -699,6 +778,7 @@ class KVCacheManager:
             request: The request to free the blocks.
 
         """
+        self._cached_tokens_probe_cache.pop(request.request_id, None)
         self.coordinator.free(request)
 
     def remove_skipped_blocks(
@@ -735,6 +815,11 @@ class KVCacheManager:
         """
         return self.coordinator.pop_blocks_for_free(request)
 
+    def release_speculative_blocks(self, request_id: str) -> list[KVCacheBlock]:
+        """Detach a finished request's speculative scratch blocks while its
+        other blocks stay held, without returning them to the block pool."""
+        return self.coordinator.release_speculative_blocks(request_id)
+
     def evict_blocks(self, block_ids: set[int]) -> None:
         """Evict blocks from the prefix cache by their block IDs.
 
@@ -769,6 +854,8 @@ class KVCacheManager:
 
         """
         events = self.block_pool.take_events()
+        if self.ssm_block_pool is not None:
+            events.extend(self.ssm_block_pool.take_events())
         for event in events:
             if not isinstance(event, BlockStored):
                 continue
@@ -919,9 +1006,14 @@ class KVCacheManager:
     def take_kv_cache_block_copies(
         self,
     ) -> tuple[list[KVCacheBlockCopy], list[KVCacheBlock]]:
-        """Drain pending copies and return their retained endpoints."""
+        """Drain pending primary-pool copies and return their retained endpoints."""
         pending_copies: list[tuple[KVCacheBlock, KVCacheBlock]] = []
         for mgr in self.coordinator.single_type_managers:
+            if (
+                self.ssm_block_pool is not None
+                and mgr.block_pool is self.ssm_block_pool
+            ):
+                continue
             pending_copies.extend(mgr.take_pending_cow_copies())
         copies = [
             KVCacheBlockCopy(
@@ -945,6 +1037,27 @@ class KVCacheManager:
             num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
             alignment_tokens=self.state_checkpoint_alignment,
         )
+
+    def take_ssm_kv_cache_block_copies(
+        self,
+    ) -> tuple[list[KVCacheBlockCopy], list[KVCacheBlock]]:
+        """Drain pending decoupled-SSM-pool copies and return their retained
+        endpoints."""
+        if self.ssm_block_pool is None:
+            return [], []
+        pending_copies: list[tuple[KVCacheBlock, KVCacheBlock]] = []
+        for mgr in self.coordinator.single_type_managers:
+            if mgr.block_pool is self.ssm_block_pool:
+                pending_copies.extend(mgr.take_pending_cow_copies())
+        copies = [
+            KVCacheBlockCopy(
+                src_block_id=source_block.block_id,
+                dst_block_id=cow_block.block_id,
+            )
+            for source_block, cow_block in pending_copies
+        ]
+        retained_blocks = [block for pair in pending_copies for block in pair]
+        return copies, retained_blocks
 
     def take_boundary_state_offloads(
         self,

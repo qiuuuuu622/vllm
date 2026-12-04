@@ -7,7 +7,6 @@ from functools import cache
 
 import cutlass
 import cutlass.cute as cute
-import cutlass.utils as utils
 import torch
 from cuda.bindings.driver import CUstream
 from cutlass import Float32, Int32
@@ -114,7 +113,7 @@ class RMSNormKernel:
         )
         total = cute.arch.warp_reduction(partial, operator.add)
         if cutlass.const_expr(self.threads > 32):
-            smem = utils.SmemAllocator()
+            smem = cutlass.memory.SmemAllocator()
             sums = smem.allocate_tensor(
                 Float32, cute.make_layout(self.threads // 32), byte_alignment=4
             )

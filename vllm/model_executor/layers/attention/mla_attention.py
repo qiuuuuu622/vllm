@@ -244,6 +244,13 @@ from vllm.model_executor.layers.attention.attention import (
     set_default_quant_scales,
     should_load_quant_weights,
 )
+from vllm.model_executor.layers.attention.b12x_mla_bmm import (
+    B12xMxfp8BmmWeight,
+    can_use_b12x_mla_mxfp8_bmm,
+    mla_bmm,
+    pack_and_store_mla_mxfp8_weight,
+    restore_mla_mxfp8_weight,
+)
 from vllm.model_executor.layers.attention.kv_transfer_utils import (
     maybe_transfer_kv_layer,
 )
@@ -265,7 +272,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8StaticTensorSym,
     kNvfp4Dynamic,
 )
-from vllm.model_executor.utils import replace_parameter
+from vllm.model_executor.utils import is_weights_pre_processed, replace_parameter
 from vllm.platforms import current_platform
 from vllm.transformers_utils.deepseek_v4_utils import get_compress_ratios
 from vllm.utils.flashinfer import has_flashinfer
@@ -312,6 +319,7 @@ from vllm.v1.attention.ops.shardq import (
     ShardQMetadata,
     allocate_shardq_buffers,
     shard_q,
+    shardq_exchange_handoff,
     unshard_out,
 )
 from vllm.v1.attention.selector import get_attn_backend
@@ -329,6 +337,7 @@ from vllm.v1.kv_cache_interface import (
     get_kv_quant_mode,
     is_quantized_kv_cache,
 )
+from vllm.v1.worker.ubatching import dbo_handoff_slot
 
 if TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.index_group import (
@@ -444,6 +453,18 @@ def split_kv_b_proj(
     return weight.split([qk_nope_head_dim, v_head_dim], dim=-1)
 
 
+def _dcp_gather_handoff_slot(forward_impl):
+    """Under DBO a microbatch that attends without a DCP attention collective
+    (an MHA prefill, an empty slice) still takes the layer's hand-off."""
+
+    @functools.wraps(forward_impl)
+    def wrapper(self, *args, **kwargs):
+        with dbo_handoff_slot(self.impl.dcp_world_size > 1 and not self.use_pcp):
+            return forward_impl(self, *args, **kwargs)
+
+    return wrapper
+
+
 class MLAAttention(nn.Module, AttentionLayerBase):
     """Multi-Head Latent Attention layer.
 
@@ -503,6 +524,11 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         self.dcp_q_replicate = dcp_q_replicate
         self.W_UK_T_dcp_qrep: torch.Tensor | None = None
         self.W_UV_dcp: torch.Tensor | None = None
+        self.W_UK_T_mxfp8: B12xMxfp8BmmWeight | None = None
+        self.W_UK_T_dcp_qrep_mxfp8: B12xMxfp8BmmWeight | None = None
+        self.W_UV_mxfp8: B12xMxfp8BmmWeight | None = None
+        self.W_UV_dcp_mxfp8: B12xMxfp8BmmWeight | None = None
+        self.is_b12x_mxfp8_bmm_enabled: bool = False
         self.head_size = kv_lora_rank + qk_rope_head_dim
         self.layer_name = prefix
         self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
@@ -802,7 +828,14 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 padded_num_heads=self.q_pad_num_heads,
                 is_lse_base_on_e=self.impl.lse_base_on_e,
                 use_pcp=self.use_pcp,
+                dcp_q_replicate=self.dcp_q_replicate,
+                v_head_dim=self.v_head_dim,
             )
+            dcp_gather_ws = getattr(self.impl, "dcp_gather_workspace", ())
+            if dcp_gather_ws:
+                self.dcp_prefill_all_gather_widths: tuple[
+                    tuple[int, torch.dtype], ...
+                ] = ((dcp_gather_ws[0][0].shape[1], torch.uint8),)
 
         # TODO(ROCm): both BMM kernels re-quantize kv_b_proj online, ignoring
         # the precision the checkpoint asked for, so they now default to off.
@@ -883,8 +916,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
     ) -> None:
         if self.sliding_window is None:
             return
-        if served == "nvfp4_ds_mla" or (
-            served == "fp8_ds_mla" and not self.supports_fp8_ds_mla_sliding_window
+        if served in DS_MLA_STATE_CONTENT_BYTES and not (
+            served == "fp8_ds_mla" and self.supports_fp8_ds_mla_sliding_window
         ):
             alias = "" if served == requested else f" (served as {served})"
             raise ValueError(
@@ -1007,6 +1040,15 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         if cache is not None and cache.runtime.is_group_leader:
             cache.prepare_group_for_batch(attn_metadata)
 
+    def update_kv_cache_only(
+        self,
+        kv_c_normed: torch.Tensor,
+        k_pe: torch.Tensor,
+    ) -> None:
+        """Write KV cache entries (with KV connector hooks) without running
+        attention. Used when a drafter prefill only synchronizes KV state."""
+        _mla_kv_cache_update_only(self.layer_name, kv_c_normed, k_pe)
+
     def forward(
         self,
         q: torch.Tensor,
@@ -1085,6 +1127,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             )
             return output
 
+    @_dcp_gather_handoff_slot
     def forward_impl(
         self,
         q: torch.Tensor,
@@ -1166,11 +1209,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         k_c_normed = k_c_normed[:num_actual_toks, ...]
         k_pe = k_pe[:num_actual_toks, ...]
 
-        if fp8_attention and self.kv_cache_dtype not in (
-            # Opaque per-token byte formats stay as raw uint8
-            "fp8_ds_mla",
-            "nvfp4_ds_mla",
-        ):
+        if fp8_attention and self.kv_cache_dtype not in DS_MLA_STATE_CONTENT_BYTES:
             kv_cache = kv_cache.view(current_platform.fp8_dtype())
 
         assert (
@@ -1238,12 +1277,26 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 output_scale=mha_output_scale,
             )
 
+        shardq_exchanges = 0
+        # A pure-prefill DCP step attends the all-gathered context with this
+        # rank's heads: no query all-gather and no LSE combine.
+        dcp_gather = (
+            getattr(attn_metadata, "dcp_prefill_gather", None)
+            if self.impl.dcp_world_size > 1
+            and not self.use_pcp
+            and mqa_q_prepared is None
+            and q_dcp_replicated is None
+            else None
+        )
         if num_mqa_tokens > 0:
             has_mla_lora = hasattr(self.kv_b_proj, "apply_mla_absorbed_kv_b_lora")
+            w_uv_dcp = (
+                self.W_UV_dcp_mxfp8
+                if self.W_UV_dcp_mxfp8 is not None
+                else self.W_UV_dcp
+            )
             use_fused_v_up_proj = (
-                self.W_UV_dcp is not None
-                and not has_mla_lora
-                and gathered_context is None
+                w_uv_dcp is not None and not has_mla_lora and gathered_context is None
             )
             mqa_output_slice = output[:num_mqa_tokens]
             if mqa_q_prepared is not None:
@@ -1260,11 +1313,14 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     qrep_decode=False,
                     fused_q_heads=self._fused_decode_query_heads(attn_metadata),
                     gather_query=gathered_context is None,
+                    gather_dcp_query=dcp_gather is None,
                 )
             mqa_metadata = attn_metadata
             mqa_kv_cache = kv_cache
             if shardq is not None:
-                decode_q, mqa_q = shard_q(mqa_q, shardq)
+                with shardq_exchange_handoff(mqa_q):
+                    decode_q, mqa_q = shard_q(mqa_q, shardq)
+                shardq_exchanges += 1
                 decode_out = None
                 if decode_q.shape[0] and gathered_context is not None:
                     # Decode tokens keep the DCP path.
@@ -1283,14 +1339,27 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             # call decode attn
             if not self.impl.is_sparse:
                 assert attn_metadata.decode is not None
-            attn_out, lse = self.impl.forward_mqa(  # type: ignore[attr-defined]
-                mqa_q, mqa_kv_cache, mqa_metadata, self
-            )
+            impl = cast(Any, self.impl)
+            if dcp_gather is not None:
+                attn_out = impl.forward_mqa_dcp_gathered(
+                    mqa_q, kv_cache, mqa_metadata, dcp_gather, self
+                )
+                lse = None
+            else:
+                attn_out, lse = impl.forward_mqa(
+                    mqa_q, mqa_kv_cache, mqa_metadata, self
+                )
             if shardq is not None:
-                attn_out = unshard_out(attn_out, shardq, decode_out)
+                with shardq_exchange_handoff(attn_out):
+                    attn_out = unshard_out(attn_out, shardq, decode_out)
+                shardq_exchanges += 1
 
             # correct dcp attn_out with lse.
-            if self.impl.dcp_world_size > 1 and gathered_context is None:
+            if (
+                self.impl.dcp_world_size > 1
+                and dcp_gather is None
+                and gathered_context is None
+            ):
                 assert lse is not None
                 assert self.dcp_manager is not None
                 decode_metadata = attn_metadata.decode
@@ -1316,7 +1385,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     self.dcp_manager.v_up_proj_combine(
                         attn_out,
                         lse,
-                        self.W_UV_dcp,
+                        w_uv_dcp,
                         mqa_output_slice,
                         seq_lens=seq_lens,
                         query_start_loc=query_start_loc,
@@ -1339,8 +1408,15 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     attn_out = finalize_mla_pcp_decode(attn_out, self.num_heads)
 
             # v_up projection, unless the DCP merge already applied it
-            if not use_fused_v_up_proj:
+            if not use_fused_v_up_proj or dcp_gather is not None:
                 self._v_up_proj(attn_out, out=mqa_output_slice)
+
+        if self.use_shardq:
+            # Under DBO a microbatch that ran this layer without ShardQ still
+            # takes both exchange hand-offs.
+            for _ in range(2 - shardq_exchanges):
+                with shardq_exchange_handoff():
+                    pass
 
         if quant_key is not None:
             quant_idx = num_mqa_tokens if mha_use_quant_output else num_actual_toks
@@ -1464,8 +1540,10 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         qrep_decode: bool,
         fused_q_heads: int | None = None,
         gather_query: bool = True,
+        gather_dcp_query: bool = True,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        """Absorb the MQA query (and, with `gather_query`, DCP-gather it)."""
+        """Absorb the MQA query; with `gather_query`, concatenate it and, unless
+        `gather_dcp_query` is False, DCP-gather it."""
         fp8_attention = is_quantized_kv_cache(self.kv_cache_dtype)
         mqa_q_nope, mqa_q_pe = mqa_q.split(
             [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
@@ -1481,6 +1559,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             mqa_pe_padded.copy_(mqa_q_pe)
             mqa_q_pe = mqa_pe_padded
 
+        precat_bf16 = False
         if fused_q_heads is not None:
             mqa_q = rocm_aiter_ops.fused_bf16_bmm_cat_quant_pad_mla(
                 mqa_q_nope, self.W_UK_T, mqa_q_pe, self._q_scale, fused_q_heads
@@ -1520,39 +1599,47 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         else:
             # Pads the head_dim if necessary (for the underlying kernel)
             N, B, P = mqa_q_nope.shape
-            W_UK_T = self.W_UK_T_dcp_qrep if qrep_decode else self.W_UK_T
+            W_UK_T: torch.Tensor | B12xMxfp8BmmWeight | None = (
+                (self.W_UK_T_dcp_qrep_mxfp8 or self.W_UK_T_dcp_qrep)
+                if qrep_decode
+                else (self.W_UK_T_mxfp8 or self.W_UK_T)
+            )
             assert W_UK_T is not None
             _, _, L = W_UK_T.shape
+            need_cat_for_dcp = (
+                gather_query
+                and self.impl.dcp_world_size > 1
+                and (
+                    not self.use_pcp
+                    or self.impl.dcp_world_size > self.impl.pcp_world_size
+                )
+            )
+            use_quant_query = fp8_attention and self.impl.supports_quant_query_input
 
             if self.q_pad_num_heads is not None:
                 mqa_ql_nope = mqa_q_nope.new_empty((self.q_pad_num_heads, B, L))
                 mqa_ql_nope.resize_((N, B, L))
                 # Multiply (N, B, P) x (N, P, L) -> (N, B, L)
-                torch.bmm(mqa_q_nope, W_UK_T, out=mqa_ql_nope)
+                mla_bmm(mqa_q_nope, W_UK_T, out=mqa_ql_nope)
                 # Convert from (N, B, L) to (B, N, L)
                 mqa_ql_nope = mqa_ql_nope.transpose(0, 1)
-            elif (
-                fp8_attention
-                and self.impl.supports_quant_query_input
-                and mqa_q_pe.shape[-1] > 0
-            ):
+            elif (use_quant_query or need_cat_for_dcp) and mqa_q_pe.shape[-1] > 0:
                 # Concatenate in place: the bmm writes the NoPE columns of
                 # the token-major (B, N, L + R) query and the RoPE part is
-                # copied beside it, so the FP8 query op quantizes one
-                # contiguous tensor instead of concatenating first (that
-                # concat is ~1 ms per layer of a 32k-token prefill).
+                # copied beside it, avoiding a full (L + R) torch.cat copy.
                 R = mqa_q_pe.shape[-1]
                 mqa_q_cat = mqa_q_nope.new_empty((B, N, L + R))
-                torch.bmm(mqa_q_nope, W_UK_T, out=mqa_q_cat[..., :L].transpose(0, 1))
+                mla_bmm(mqa_q_nope, W_UK_T, out=mqa_q_cat[..., :L].transpose(0, 1))
                 mqa_q_cat[..., L:].copy_(mqa_q_pe)
                 mqa_ql_nope, mqa_q_pe = mqa_q_cat, mqa_q_pe[..., :0]
+                precat_bf16 = not use_quant_query
             else:
                 # Write the (N, B, L) bmm result straight into a
                 # token-major (B, N, L) buffer so the MQA query is already
                 # contiguous; a NoPE model (qk_rope_head_dim == 0) then
                 # needs no concat at all.
                 mqa_ql_nope = mqa_q_nope.new_empty((B, N, L))
-                torch.bmm(mqa_q_nope, W_UK_T, out=mqa_ql_nope.transpose(0, 1))
+                mla_bmm(mqa_q_nope, W_UK_T, out=mqa_ql_nope.transpose(0, 1))
 
         if fused_q_heads is None:
             self._apply_lora_projection(
@@ -1564,6 +1651,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 mqa_q = self._decode_concat_quant_fp8_op(
                     mqa_ql_nope, mqa_q_pe, self._q_scale
                 )
+            elif precat_bf16:
+                mqa_q = mqa_ql_nope
             else:
                 mqa_q = (mqa_ql_nope, mqa_q_pe)
         if not gather_query:
@@ -1580,12 +1669,13 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 if isinstance(mqa_q, tuple):
                     # concatenate mqa_ql_nope and mqa_q_pe -> (B, N, L + P)
                     mqa_q = torch.cat(mqa_q, dim=-1)
-                if not qrep_decode:
+                if not qrep_decode and gather_dcp_query:
                     assert self.dcp_manager.query_gather is not None
                     mqa_q = self.dcp_manager.query_gather(mqa_q)
         return mqa_q
 
-    def _use_sparse_mha(self, attn_metadata: "MLACommonMetadata") -> bool:
+    @staticmethod
+    def _use_sparse_mha(attn_metadata: "MLACommonMetadata") -> bool:
         prefill = attn_metadata.prefill
         return (
             prefill is not None
@@ -1605,6 +1695,61 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 self.kv_b_proj, "weight", self.kv_b_proj.weight.new_empty(0)
             )
             return
+
+        if is_weights_pre_processed():
+            has_dcp_v_up_proj = (
+                self.dcp_manager is not None
+                and self.dcp_manager.v_up_proj_combine is not None
+            )
+            restored_uk = restore_mla_mxfp8_weight(
+                self,
+                local_attr="W_UK_T_mxfp8",
+                dcp_attr="W_UK_T_dcp_qrep_mxfp8",
+                batch=self.num_heads,
+                in_features=self.qk_nope_head_dim,
+                out_features=self.kv_lora_rank,
+                b_major="n",
+                dcp_group=get_dcp_group() if self.dcp_q_replicate else None,
+            )
+            restored_uv = restore_mla_mxfp8_weight(
+                self,
+                local_attr="W_UV_mxfp8",
+                dcp_attr="W_UV_dcp_mxfp8",
+                batch=self.num_heads,
+                in_features=self.kv_lora_rank,
+                out_features=self.v_head_dim,
+                b_major="k",
+                dcp_group=get_dcp_group() if has_dcp_v_up_proj else None,
+            )
+            if restored_uk and restored_uv:
+                self.is_b12x_mxfp8_bmm_enabled = True
+                quant_method = (
+                    resolve_quant_method(
+                        self.quant_config, self, prefix=self.layer_name
+                    )
+                    if self.quant_config
+                    else None
+                )
+                if not should_load_quant_weights(quant_method):
+                    set_default_quant_scales(self, register_buffer=False)
+                return
+            if (
+                hasattr(self, "W_UK_T")
+                and hasattr(self, "W_UV")
+                and not self.W_UK_T.is_meta
+                and not self.W_UV.is_meta
+            ):
+                self.is_b12x_mxfp8_bmm_enabled = False
+                quant_method = (
+                    resolve_quant_method(
+                        self.quant_config, self, prefix=self.layer_name
+                    )
+                    if self.quant_config
+                    else None
+                )
+                if not should_load_quant_weights(quant_method):
+                    set_default_quant_scales(self, register_buffer=False)
+                return
 
         if self.dcp_q_replicate:
             # qrep wired here: validate unsupported decode backends once.
@@ -1629,6 +1774,13 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             self.qk_nope_head_dim,
             self.v_head_dim,
         )
+        rotation = cast(MLAAttentionImpl, self.impl).latent_rotation(W_UK.device)
+        if rotation is not None:
+            # Scores and outputs see the cached latent through W_UK / W_UV
+            # ([L, N, *]); rotating both by R keeps q.k and the value
+            # projection unchanged for latents cached as kv @ R.
+            W_UK = torch.einsum("lnp,lm->mnp", W_UK.float(), rotation).to(W_UK.dtype)
+            W_UV = torch.einsum("lnv,lm->mnv", W_UV.float(), rotation).to(W_UV.dtype)
 
         # If kv_b_proj_weight is unquantized, quantize it to mxfp4 if supported
         if self.is_aiter_triton_fp4_bmm_enabled:
@@ -1697,25 +1849,58 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     x, self.W_V, self.W_V_scale, group_size=128, transpose_bm=True
                 )
         else:
-            # Convert from (L, N, V) to (N, L, V)
-            replace_parameter(self, "W_UV", W_UV.transpose(0, 1))
-            # Convert from (L, N, P) to (N, P, L)
-            replace_parameter(self, "W_UK_T", W_UK.permute(1, 2, 0))
-            if self.dcp_q_replicate:
-                replace_parameter(
-                    self,
-                    "W_UK_T_dcp_qrep",
-                    get_dcp_group().all_gather(self.W_UK_T.contiguous(), dim=0),
-                )
-            if (
+            has_dcp_v_up_proj = (
                 self.dcp_manager is not None
                 and self.dcp_manager.v_up_proj_combine is not None
-            ):
-                replace_parameter(
+            )
+            use_b12x_mxfp8 = can_use_b12x_mla_mxfp8_bmm(
+                enabled=self._vllm_config.kernel_config.mla_kv_b_proj_mxfp8,
+                device=W_UK.device,
+                act_dtype=act_dtype,
+                num_heads=self.num_heads,
+                qk_nope_head_dim=self.qk_nope_head_dim,
+                kv_lora_rank=self.kv_lora_rank,
+                v_head_dim=self.v_head_dim,
+                q_pad_num_heads=self.q_pad_num_heads,
+                dcp_world_size=self.impl.dcp_world_size,
+                dcp_q_replicate=self.dcp_q_replicate,
+                has_dcp_v_up_proj=has_dcp_v_up_proj,
+            )
+            self.is_b12x_mxfp8_bmm_enabled = use_b12x_mxfp8
+            if use_b12x_mxfp8:
+                pack_and_store_mla_mxfp8_weight(
                     self,
-                    "W_UV_dcp",
-                    get_dcp_group().all_gather(self.W_UV.contiguous(), dim=0),
+                    local_attr="W_UK_T_mxfp8",
+                    dcp_attr="W_UK_T_dcp_qrep_mxfp8",
+                    weight_bf16=W_UK.permute(1, 2, 0),
+                    b_major="n",
+                    dcp_group=get_dcp_group() if self.dcp_q_replicate else None,
                 )
+                pack_and_store_mla_mxfp8_weight(
+                    self,
+                    local_attr="W_UV_mxfp8",
+                    dcp_attr="W_UV_dcp_mxfp8",
+                    weight_bf16=W_UV.transpose(0, 1),
+                    b_major="k",
+                    dcp_group=get_dcp_group() if has_dcp_v_up_proj else None,
+                )
+            else:
+                # Convert from (L, N, V) to (N, L, V)
+                replace_parameter(self, "W_UV", W_UV.transpose(0, 1))
+                # Convert from (L, N, P) to (N, P, L)
+                replace_parameter(self, "W_UK_T", W_UK.permute(1, 2, 0))
+                if self.dcp_q_replicate:
+                    replace_parameter(
+                        self,
+                        "W_UK_T_dcp_qrep",
+                        get_dcp_group().all_gather(self.W_UK_T.contiguous(), dim=0),
+                    )
+                if has_dcp_v_up_proj:
+                    replace_parameter(
+                        self,
+                        "W_UV_dcp",
+                        get_dcp_group().all_gather(self.W_UV.contiguous(), dim=0),
+                    )
 
         # If we should not load quant weights, we initialize the scales to 1.0
         # as the default value. See [Note: Register q/k/v/prob scales in state dict]
@@ -1748,9 +1933,11 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             state_content_bytes=(
                 mxfp4_row_bytes(self.head_size)
                 if self.kv_cache_dtype == "mxfp4_mla"
-                else cast(MLAAttentionImpl, self.impl).get_fp8_ds_mla_row_bytes()
-                if self.kv_cache_dtype == "fp8_ds_mla"
-                else DS_MLA_STATE_CONTENT_BYTES.get(self.kv_cache_dtype)
+                else cast(MLAAttentionImpl, self.impl).get_ds_mla_row_bytes(
+                    self.kv_cache_dtype
+                )
+                if self.kv_cache_dtype in DS_MLA_STATE_CONTENT_BYTES
+                else None
             ),
         )
         if self.sliding_window is not None:
@@ -1824,9 +2011,35 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             )
         else:
             # Multiply + Transpose (N, B, L) x (N, L, V)->(N, B, V)->(B, N, V)
-            torch.bmm(x, self.W_UV, out=out.transpose(0, 1))
+            w_uv = self.W_UV_mxfp8 if self.W_UV_mxfp8 is not None else self.W_UV
+            mla_bmm(x, w_uv, out=out.transpose(0, 1))
 
         self._apply_lora_projection(lora_input, out, is_query=False)
+
+
+@maybe_transfer_kv_layer
+def _mla_kv_cache_update_only(
+    layer_name: LayerNameType,
+    kv_c_normed: torch.Tensor,
+    k_pe: torch.Tensor,
+) -> None:
+    resolved_name = _resolve_layer_name(layer_name)
+    attn_metadata, layer, kv_cache, layer_slot_mapping = get_attention_context(
+        resolved_name
+    )
+    layer.prepare_kv_cache_update(attn_metadata)
+    if layer.kv_sharing_target_layer_name is None and layer_slot_mapping is not None:
+        layer.update_kv_cache(
+            kv_c_normed,
+            k_pe,
+            kv_cache,
+            layer_slot_mapping,
+            attn_metadata,
+            layer.kv_cache_dtype,
+            layer._k_scale,
+        )
+    if layer.hisparse_cache is not None:
+        layer.hisparse_cache.finish_kv_update()
 
 
 def unified_mla_kv_cache_update(

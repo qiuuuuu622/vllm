@@ -294,7 +294,7 @@ class KdaWS:
         first = Int32(total_items * cta // self.ctas)
         count = Int32(total_items * (cta + 1) // self.ctas) - first
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         page = alloc(smem, Float32, K * K, align=1024)
         conv_type: cutlass.Constexpr = conv_state.element_type
         # Per prep warpgroup w: its operand block, staging buffers and sums.

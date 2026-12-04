@@ -34,7 +34,14 @@ from vllm.model_executor.utils import copy_weight_, kernel_parameters
 from vllm.utils.math_utils import cdiv
 
 if TYPE_CHECKING:
-    from vllm.model_executor.layers.fused_moe.runner.shared_experts import SharedExperts
+    from vllm.distributed.eplb.eplb_state import EplbLayerState
+    from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
+        SharedExperts,
+        SharedExpertsInput,
+    )
+    from vllm.model_executor.layers.fusion.quant_activation import (
+        QuantizedActivation,
+    )
 
 
 logger = init_logger(__name__)
@@ -1451,11 +1458,12 @@ class RoutedExperts(PluggableLayer):
 
     def forward_modular(
         self,
-        x: torch.Tensor,
+        x: "torch.Tensor | QuantizedActivation",
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         shared_experts: "SharedExperts | None" = None,
-        shared_experts_input: torch.Tensor | None = None,
+        shared_experts_input: "SharedExpertsInput | None" = None,
+        eplb_state: "EplbLayerState | None" = None,
     ) -> torch.Tensor | UnfinalizedMoEOutput:
         """Execute routed experts using the quantization method's apply function.
 
@@ -1464,11 +1472,13 @@ class RoutedExperts(PluggableLayer):
         instance.
 
         Args:
-            x: Input tensor after any transforms
+            x: Input tensor after any transforms, or that input quantized by
+                the caller (the key of `moe_kernel.input_quant_key()`)
             topk_weights: Routing weights from router (for modular kernels)
             topk_ids: Selected expert IDs from router (for modular kernels)
             shared_experts: The shared experts (if any)
             shared_experts_input: Input for shared experts (if any)
+            eplb_state: Layer EPLB state when prepare fuses EPLB mapping
 
         Returns:
             Finalized routed states or a deferred-finalize output.
@@ -1484,6 +1494,7 @@ class RoutedExperts(PluggableLayer):
             topk_ids=topk_ids,
             shared_experts=shared_experts,
             shared_experts_input=shared_experts_input,
+            eplb_state=eplb_state,
         )
 
     def forward_monolithic(

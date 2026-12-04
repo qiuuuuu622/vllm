@@ -131,7 +131,7 @@ class CpuCommunicator(DeviceCommunicatorBase):
             output_size, dtype=input_.dtype, device=input_.device
         )
         # All-gather.
-        self.dist_module.all_gather_into_tensor(
+        self.dist_module.all_gather_single(
             output_tensor, input_, group=self.device_group
         )
 
@@ -289,7 +289,7 @@ class _CPUSHMDistributed:
             torch.distributed.get_group_rank(group, dst),
         )
 
-    def all_gather_into_tensor(
+    def all_gather_single(
         self,
         output: torch.Tensor,
         input: torch.Tensor,

@@ -39,6 +39,11 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
+from vllm.v1.sample.ops.topk_topp_radix import (
+    apply_top_k_top_p_radix,
+    is_radix_topk_topp_supported,
+    reset_radix_buffer_cache,
+)
 
 BLOCK = 4096  # elements per streaming step, a multiple of 256
 MAX_SPLITS = 32
@@ -113,6 +118,12 @@ def apply_top_k_top_p_triton(
         return logits
     if logits.stride(1) != 1:
         logits = logits.contiguous()
+    if is_radix_topk_topp_supported(logits):
+        return apply_top_k_top_p_radix(
+            logits,
+            None if k is None else k.to(torch.int32),
+            None if p is None else p.to(torch.float32),
+        )
     rows, vocab = logits.shape
     if rows > MAX_ROWS:
         for start in range(0, rows, MAX_ROWS):
@@ -153,6 +164,7 @@ def register_warmups() -> None:
 
 def reset_buffer_cache() -> None:
     _BUFFERS.clear()
+    reset_radix_buffer_cache()
 
 
 @functools.cache

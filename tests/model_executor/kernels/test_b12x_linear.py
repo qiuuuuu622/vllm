@@ -377,6 +377,47 @@ def test_b12x_mxfp8_can_implement_supported_config() -> None:
     assert reason is None
 
 
+def test_b12x_mxfp8_takes_prequantized_rows(monkeypatch) -> None:
+    """MXFP8 rows a producer quantized go to the GEMM with their scales, in
+    the dtype they came from, past the decode GEMV."""
+    import vllm.model_executor.kernels.linear.mxfp8.b12x as b12x_mod
+    from vllm.model_executor.layers.fusion.quant_activation import (
+        QuantizedActivation,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp8Dynamic,
+    )
+
+    calls = []
+
+    def mm(*args, **kwargs):
+        calls.append((args, kwargs))
+        return torch.zeros(3, 256)
+
+    monkeypatch.setattr(
+        b12x_mod, "_import_b12x_mxfp8", lambda: types.SimpleNamespace(mm=mm)
+    )
+    monkeypatch.setattr(
+        b12x_mod,
+        "apply_decode_gemv",
+        lambda layer, x: pytest.fail("MXFP8 rows reached the decode GEMV"),
+    )
+    layer = types.SimpleNamespace(b12x_mxfp8_packed_weight=object())
+    codes = torch.zeros(3, 128, dtype=torch.float8_e4m3fn)
+    scales = torch.zeros(3, 4, dtype=torch.uint8)
+    rows = QuantizedActivation(
+        codes, scales, torch.bfloat16, codes.shape, kMxfp8Dynamic
+    )
+
+    out = object.__new__(B12xMxfp8LinearKernel).apply_weights(layer, rows)
+
+    ((args, kwargs),) = calls
+    assert args[0][0] is codes and args[0][1] is scales
+    assert args[1] is layer.b12x_mxfp8_packed_weight
+    assert kwargs["out_dtype"] == torch.bfloat16 and kwargs["expected_m"] == 3
+    assert out.shape == (3, 256)
+
+
 def test_b12x_mxfp8_support_check_reports_missing_import(monkeypatch) -> None:
     import vllm.model_executor.kernels.linear.mxfp8.b12x as b12x_mod
 

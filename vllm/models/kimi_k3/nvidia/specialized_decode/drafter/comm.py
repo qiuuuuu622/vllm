@@ -127,7 +127,7 @@ class ArNorm:
         warp, lane = tid // 32, tid % 32
         active = tid < AR_FRAGS
         col = (cta * AR_FRAGS + tid) * 8
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         sums = alloc(smem, Float32, 4)
         parts = alloc(smem, Float32, AR_CTAS)
         square = Float32(0)

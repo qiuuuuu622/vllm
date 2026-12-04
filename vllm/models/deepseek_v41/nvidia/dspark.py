@@ -10,8 +10,8 @@ To implement non-causal attention, we leverage the sparse attention implementati
 include the future query tokens in the top-k indices for each query token.
 """
 
-from collections.abc import Iterable
-from typing import TYPE_CHECKING
+from collections.abc import Iterable, Sequence
+from typing import TYPE_CHECKING, cast
 
 import regex as re
 import torch
@@ -19,6 +19,7 @@ import torch.nn as nn
 
 import vllm.envs as envs
 from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.mhc.tilelang import (
@@ -30,8 +31,8 @@ from vllm.model_executor.layers.fused_moe import (
 )
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
+    ColumnParallelLinear,
     MergedColumnParallelLinear,
-    ReplicatedLinear,
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -42,21 +43,29 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
     VocabParallelEmbedding,
 )
-from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+from vllm.model_executor.model_loader.weight_utils import (
+    default_weight_loader,
+    drop_checkpoint_cache,
+)
 from vllm.model_executor.models.qwen3_dspark import (
     DSparkConfidenceHead,
     DSparkMarkovHead,
 )
 from vllm.model_executor.models.utils import extract_layer_index, maybe_prefix
+from vllm.model_executor.utils import is_weights_pre_processed
 from vllm.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_padding_mask,
     sp_shard,
 )
 from vllm.models.deepseek_v4.common.eplb_util import collect_moe_layers
-from vllm.models.deepseek_v4.nvidia.dspark import _duplicate_context_wkv_weights
+from vllm.models.deepseek_v4.nvidia.dspark import (
+    _duplicate_context_wkv_weights,
+    dspark_context_kv_modules,
+)
 
 from ..common.mm_preprocess import IMAGE_SENTINEL_BASE_ID
+from .dspark_checkpoint import is_dspark_checkpoint_weight, shared_dspark_checkpoint
 from .model import (
     DeepseekV4DecoderLayer,
     DeepseekV4MixtureOfExperts,
@@ -66,6 +75,7 @@ from .model import (
     _linear_scale_param_name,
     _use_mega_gate,
     _use_sequence_parallel,
+    defer_moe_finalize,
     make_deepseek_v4_expert_params_mapping,
     maybe_init_gemm_rs,
     prepare_mega_gate_routing_metadata,
@@ -74,6 +84,7 @@ from .ops.fused_markov import FusedMarkovSampler
 from .ops.mhc import (
     ampere_all_reduce_ready,
     boundary_all_reduce,
+    hc_expand,
     mhc_all_reduce_ready,
     supports_ampere_mhc_overlap,
 )
@@ -91,6 +102,12 @@ logger = init_logger(__name__)
 # MoE expert scale suffix differs by expert dtype (mirrors deepseek_v4 loaders):
 # fp4 experts register ``.weight_scale``; block-fp8 experts ``.weight_scale_inv``.
 _EXPERT_SCALE_RE = re.compile(r"\.experts\.\d+\.w[123]\.scale$")
+
+
+# Below this many tokens a context-K/V-only drafter projects every row itself:
+# the whole-row GEMMs cost less than the gather, and the per-rank shards would
+# take the small-row kernels.
+_SPLIT_CONTEXT_ROWS_MIN_TOKENS = 2048
 
 
 class DSparkDeepseekV4Model(nn.Module):
@@ -121,13 +138,26 @@ class DSparkDeepseekV4Model(nn.Module):
             prefix=maybe_prefix(prefix, "embed_tokens"),
         )
 
-        self.main_proj = ReplicatedLinear(
+        # A drafter that only stores its context K/V (a prefill instance) splits
+        # the rows across the TP ranks: each rank projects its rows with the
+        # whole main_proj and context_wkv_proj, and the normalized K/V rows
+        # gather, a third of the bytes of main_proj's output.
+        self.split_context_rows = (
+            vllm_config.speculative_config.prefill_context_kv_only
+            and get_tensor_model_parallel_world_size() > 1
+            and not self.use_sequence_parallel
+        )
+        # Each rank projects its slice of the output and the slices are
+        # gathered; under sequence parallelism the ranks hold different rows.
+        self.main_proj = ColumnParallelLinear(
             config.hidden_size * len(self.target_layer_ids),
             config.hidden_size,
             bias=False,
+            gather_output=True,
             return_bias=False,
             quant_config=vllm_config.quant_config,
             prefix=maybe_prefix(prefix, "main_proj"),
+            disable_tp=self.use_sequence_parallel or self.split_context_rows,
         )
         self.main_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
@@ -152,8 +182,8 @@ class DSparkDeepseekV4Model(nn.Module):
         )
         # The draft layers' boundaries take the TP all-reduce with the
         # target's kernel: SM80's two-shot one, and SM90's fused one up to its
-        # rows. Their MoE (top-3) finalizes itself: the kernels' fused top-k
-        # finalize is built for the target's top-6.
+        # rows. Their MoE (top-3) finalizes itself there: those kernels' fused
+        # top-k finalize is built for the target's top-6.
         self.fuse_mhc_all_reduce = (
             mhc_stream is not None
             and not self.use_sequence_parallel
@@ -189,6 +219,14 @@ class DSparkDeepseekV4Model(nn.Module):
             )
             else quant_config
         )
+        # On SM12x the layers leave their MoE finalize open, as in the target
+        # model; elsewhere the draft's layers finalize their own.
+        if vllm_config.lora_config is None:
+            defer_moe_finalize(
+                cast(list[DeepseekV4DecoderLayer], list(self.layers)),
+                None,
+                fuse_mhc_all_reduce=False,
+            )
         self.context_wkv_proj = MergedColumnParallelLinear(
             config.hidden_size,
             [config.head_dim] * self.num_dspark_layers,
@@ -221,9 +259,23 @@ class DSparkDeepseekV4Model(nn.Module):
                 prefix=maybe_prefix(prefix, "confidence_head"),
             )
 
+    def process_weights_after_loading(self) -> None:
+        """Materialize plain tensor buffers created under meta init so all
+        draft layers sharing `topk_indices_buffer` see the device tensor."""
+        buffer = self.topk_indices_buffer
+        if not buffer.is_meta:
+            return
+        device = next((p.device for p in self.parameters() if p.is_cuda), None)
+        if device is None:
+            device = next((p.device for p in self.parameters() if not p.is_meta), None)
+        if device is None:
+            return
+        torch.utils.swap_tensors(buffer, torch.empty_like(buffer, device=device))
+
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         x = self.embed_tokens(input_ids)
-        # The target's embedding leaves the shards' sum to its caller on SM80.
+        # The target's embedding leaves the shards' sum to its caller on SM80
+        # and under token parallelism.
         if not self.embed_tokens.reduce_results:
             x = boundary_all_reduce(x)
         return x
@@ -254,20 +306,62 @@ class DSparkDeepseekV4Model(nn.Module):
         place draft layers in different groups). `None` (or a `None` entry)
         runs the projection to reserve workspace but writes nothing (profiling).
         """
+        self._insert_context_kv(
+            self._context_kv(main_x), context_positions, context_slot_mappings
+        )
+
+    @torch.inference_mode()
+    def store_context_kv(
+        self,
+        aux_hidden_states: torch.Tensor,
+        context_positions: torch.Tensor,
+        context_slot_mappings: list[torch.Tensor | None] | None = None,
+    ) -> None:
+        """`precompute_and_store_context_kv` of the target's aux hidden states,
+        on this rank's rows when `split_context_rows` and the step is large."""
+        if (
+            not self.split_context_rows
+            or aux_hidden_states.shape[0] < _SPLIT_CONTEXT_ROWS_MIN_TOKENS
+        ):
+            self.precompute_and_store_context_kv(
+                self.combine_hidden_states(aux_hidden_states),
+                context_positions,
+                context_slot_mappings,
+            )
+            return
+        num_tokens = aux_hidden_states.shape[0]
+        rows = self._context_kv(self.combine_hidden_states(sp_shard(aux_hidden_states)))
+        all_kv = sp_all_gather(torch.cat(rows, dim=1))[:num_tokens]
+        # One copy turns the gathered [T, layers * D] rows into each layer's
+        # contiguous [T, D], as the cache insert takes them.
+        all_kv = all_kv.view(num_tokens, len(rows), -1).transpose(0, 1).contiguous()
+        self._insert_context_kv(
+            all_kv.unbind(0), context_positions, context_slot_mappings
+        )
+
+    def _context_kv(self, main_x: torch.Tensor) -> list[torch.Tensor]:
+        """Each draft layer's normalized context KV `[T, head_dim]`."""
         all_kv = self.context_wkv_proj(main_x).view(
             main_x.shape[0], self.num_dspark_layers, self.config.head_dim
         )
-        for i, (layer, kv) in enumerate(
-            zip(self.layers, all_kv.unbind(1), strict=True)
+        return [
+            layer.attn.kv_norm(kv)
+            for layer, kv in zip(self.layers, all_kv.unbind(1), strict=True)
+        ]
+
+    def _insert_context_kv(
+        self,
+        layer_kv: Sequence[torch.Tensor],
+        context_positions: torch.Tensor,
+        context_slot_mappings: list[torch.Tensor | None] | None,
+    ) -> None:
+        if context_slot_mappings is None:
+            return
+        for layer, kv, slot_mapping in zip(
+            self.layers, layer_kv, context_slot_mappings, strict=True
         ):
-            slot_mapping = (
-                None if context_slot_mappings is None else context_slot_mappings[i]
-            )
-            attn = layer.attn
-            kv = attn.kv_norm(kv)
-            if slot_mapping is None:
-                continue
-            _insert_context_kv(attn, kv, context_positions, slot_mapping)
+            if slot_mapping is not None:
+                _insert_context_kv(layer.attn, kv, context_positions, slot_mapping)
 
     def forward(
         self,
@@ -297,7 +391,7 @@ class DSparkDeepseekV4Model(nn.Module):
                 else None,
             )
         # Expand to hc_mult copies for hyper-connections ([T, H] -> [T, hc, H]).
-        hidden_states = inputs_embeds.unsqueeze(-2).repeat(1, self.hc_mult, 1)
+        hidden_states = hc_expand(inputs_embeds, self.hc_mult)
         if decode_step is not None:
             hidden_states = decode_step.run(hidden_states, positions, input_ids)
             assert isinstance(hidden_states, torch.Tensor)
@@ -355,6 +449,37 @@ def _insert_context_kv(
     )
 
 
+def _uses_fused_markov(vllm_config: VllmConfig, has_confidence_head: bool) -> bool:
+    """Whether `FusedMarkovSampler` replaces the speculator's Markov loop.
+
+    additional_config={"dspark_fused_markov": true}, implied by the specialized
+    decode, replaces the loop when it would sample a full, replicated
+    draft-logits cache with plain Gumbel noise. SM80 and SM90 replace it unless
+    the option is false. Batch- and vocab-sharded sampling shard the cache.
+    """
+    spec_config = vllm_config.speculative_config
+    assert spec_config is not None
+    parallel_config = vllm_config.parallel_config
+    extra = vllm_config.additional_config
+    if not isinstance(extra, dict):
+        extra = {}
+    return bool(
+        (
+            decode_backend(vllm_config) == "latency_specialized"
+            or extra.get("dspark_fused_markov", is_ampere() or is_hopper())
+        )
+        and spec_config.draft_sample_method == "probabilistic"
+        # Adaptive verification reads the confidence head (the sampler feeds
+        # it every step's Markov embedding); without the head it fits an
+        # estimator on draft logits this sampler does not return.
+        and (not spec_config.enable_adaptive_verification or has_confidence_head)
+        and not vllm_config.model_config.use_fp64_gumbel
+        and getattr(vllm_config, "watermark_config", None) is None
+        and not parallel_config.enable_batch_sharded_sampling
+        and not parallel_config.enable_vocab_sharded_sampling
+    )
+
+
 class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
     # Draft weights ship in the target checkpoint (mtp.*) without embed/head, so
     # load_dspark_model always aliases the target's.
@@ -368,6 +493,7 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         assert vllm_config.speculative_config is not None
+        self.vllm_config = vllm_config
         self.draft_model_config = vllm_config.speculative_config.draft_model_config
         self.config = self.draft_model_config.hf_config
         self.quant_config = vllm_config.quant_config
@@ -406,31 +532,16 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
         self.specialized_decode: DraftDecode | None = None
         if specialized_decode_requested:
             register_draft(self)
-        # additional_config={"dspark_fused_markov": true}, implied by the
-        # specialized decode, replaces the speculator's loop when it would
-        # sample a full draft-logits cache with plain Gumbel noise. SM80 and
-        # SM90 replace it unless the option is false.
         spec_config = vllm_config.speculative_config
-        extra = vllm_config.additional_config
-        if not isinstance(extra, dict):
-            extra = {}
-        if (
-            (
-                specialized_decode_requested
-                or extra.get("dspark_fused_markov", is_ampere() or is_hopper())
-            )
-            and spec_config.draft_sample_method == "probabilistic"
-            and not spec_config.enable_adaptive_verification
-            and not vllm_config.model_config.use_fp64_gumbel
-            and getattr(vllm_config, "watermark_config", None) is None
-            and not vllm_config.parallel_config.enable_batch_sharded_sampling
-        ):
+        self.adaptive_verification = spec_config.enable_adaptive_verification
+        if _uses_fused_markov(vllm_config, self.model.confidence_head is not None):
             self.sample_sequential: FusedMarkovSampler | ShardedMarkovSampling
             self.sample_sequential = FusedMarkovSampler(
                 vllm_config.scheduler_config.max_num_seqs,
                 self.config.vocab_size,
                 self.config.dspark_markov_rank,
                 self.draft_model_config.dtype,
+                spec_config.num_speculative_tokens,
             )
             # The sharded chain's settings, for build_specialized_decode.
             self.markov_cache_dtype = vllm_config.model_config.head_dtype
@@ -458,7 +569,9 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
         self.specialized_decode = target.for_draft(self.model)
         self.logits_processor = SpecializedDecodeLogitsProcessor(self.config.vocab_size)
         fused = getattr(self, "sample_sequential", None)
-        if isinstance(fused, FusedMarkovSampler):
+        # The sharded chain feeds no confidence head, which adaptive
+        # verification reads.
+        if isinstance(fused, FusedMarkovSampler) and not self.adaptive_verification:
             from .specialized_decode.sampling.sharded_markov import (
                 build_sharded_markov_sampling,
             )
@@ -474,6 +587,9 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
     def combine_hidden_states(self, aux_hidden_states: torch.Tensor) -> torch.Tensor:
         return self.model.combine_hidden_states(aux_hidden_states)
 
+    def context_kv_modules(self) -> list[nn.Module]:
+        return dspark_context_kv_modules(self.model)
+
     def get_draft_kv_cache_layer_names(self) -> list[str]:
         # DSV4 MLA path: each draft layer's sliding-window cache is a separate
         # layer, named by its prefix.
@@ -487,6 +603,16 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
     ) -> None:
         self.model.precompute_and_store_context_kv(
             context_states, context_positions, context_slot_mappings
+        )
+
+    def store_context_kv(
+        self,
+        aux_hidden_states: torch.Tensor,
+        context_positions: torch.Tensor,
+        context_slot_mappings: list[torch.Tensor | None] | None = None,
+    ) -> None:
+        self.model.store_context_kv(
+            aux_hidden_states, context_positions, context_slot_mappings
         )
 
     def forward(
@@ -508,14 +634,14 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
         # Full-vocab draft: base logits, no d2t scatter.
         return self.compute_logits(hidden_states)
 
-    def compute_draft_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """This TP rank's vocab shard of compute_draft_logits, not gathered."""
+    def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """This TP rank's vocab shard of compute_logits, not gathered."""
         return self.logits_processor(
             self.lm_head, self.model.norm(hidden_states), skip_gather=True
         )
 
     def draft_logits_shard(self) -> tuple[int, int] | None:
-        """`(first column, width)` of `compute_draft_logits_local` within
+        """`(first column, width)` of `compute_logits_local` within
         the full draft logits, or None when it is not a plain slice of them
         (vocabulary padding or added vocabulary in the shard)."""
         head = self.lm_head
@@ -565,6 +691,43 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
         return torch.sigmoid(self.model.confidence_head(head_hidden, markov_embed))
 
     # --- Weight loading ----------------------------------------------------
+
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        """Whether the shared checkpoint's weight `name` is the target's: the
+        loader reads only the shards that hold draft weights."""
+        return self._remap_dspark_name(name) is None
+
+    def process_weights_after_loading(self) -> None:
+        sampler = getattr(self, "sample_sequential", None)
+        if isinstance(sampler, FusedMarkovSampler):
+            device = next((p.device for p in self.parameters() if p.is_cuda), None)
+            if device is None:
+                device = next(
+                    (p.device for p in self.parameters() if not p.is_meta), None
+                )
+            if device is not None:
+                sampler.materialize(device)
+        if is_weights_pre_processed():
+            return
+        from vllm.model_executor.model_loader.weight_snapshot import (
+            is_restoring_weight_snapshot,
+        )
+
+        # The target left the shards holding draft weights in the page cache
+        # for this load (`DeepseekV41LLMForCausalLM.process_weights_after_loading`).
+        # On a snapshot hit, the draft shards were never read.
+        if is_restoring_weight_snapshot():
+            return
+        engram_config = self.vllm_config.engram_config
+        if engram_config and engram_config.use_thp:
+            checkpoint = shared_dspark_checkpoint(self.vllm_config)
+            if checkpoint is not None:
+                drop_checkpoint_cache(
+                    checkpoint,
+                    revision=self.draft_model_config.revision,
+                    cache_dir=self.vllm_config.load_config.download_dir,
+                    only_weights=is_dspark_checkpoint_weight,
+                )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Load the `mtp.{0,1,2}.*` draft weights from the target checkpoint.

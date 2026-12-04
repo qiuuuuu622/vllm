@@ -13,6 +13,7 @@ from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
 )
 from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
     SharedExperts,
+    SharedExpertsInput,
 )
 
 
@@ -35,7 +36,7 @@ class MoERunnerInterface(PluggableLayer, ABC):
         hidden_states: torch.Tensor,
         router_logits: torch.Tensor,
         input_ids: torch.Tensor | None = None,
-        shared_experts_input: torch.Tensor | None = None,
+        shared_experts_input: SharedExpertsInput | None = None,
     ) -> torch.Tensor:
         raise NotImplementedError
 

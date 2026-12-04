@@ -6,6 +6,7 @@ from collections.abc import Iterator
 
 import torch
 
+from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import (
@@ -15,6 +16,7 @@ from vllm.model_executor.layers.fused_moe import (
     FusedMoEQuantConfig,
     RoutedExperts,
     SharedExperts,
+    SharedExpertsInput,
 )
 from vllm.model_executor.layers.fused_moe import modular_kernel as mk
 from vllm.model_executor.layers.fused_moe.config import (
@@ -31,6 +33,7 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     make_mxfp4_moe_kernel,
     make_mxfp4_moe_quant_config,
     mxfp4_round_up_hidden_size_and_intermediate_size,
+    prepare_pre_processed_mxfp4_moe_layer,
     select_deepseek_v4_mxfp4_moe_backend,
     select_mxfp4_moe_backend,
     triton_weight,
@@ -450,7 +453,8 @@ class GptOssMxfp4MoEMethod(FusedMoEMethodBase):
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         shared_experts: SharedExperts | None,
-        shared_experts_input: torch.Tensor | None,
+        shared_experts_input: SharedExpertsInput | None,
+        eplb_state: EplbLayerState | None = None,
     ) -> torch.Tensor | UnfinalizedMoEOutput:
         assert not self.is_monolithic
         assert self.moe_kernel is not None
@@ -466,6 +470,7 @@ class GptOssMxfp4MoEMethod(FusedMoEMethodBase):
             expert_map=layer.expert_map,
             shared_experts=shared_experts,
             shared_experts_input=shared_experts_input,
+            eplb_state=eplb_state,
         )
 
     def apply_monolithic(
@@ -518,7 +523,17 @@ def _use_k3_situ_aiter(moe: FusedMoEConfig) -> bool:
 class Mxfp4MoEMethod(FusedMoEMethodBase):
     """MXFP4 MoE quantization method."""
 
-    supports_pre_processed_weights = True
+    _PRE_PROCESSED_BACKENDS = frozenset(
+        {
+            Mxfp4MoeBackend.NONE,
+            Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8,
+            Mxfp4MoeBackend.HUMMING,
+        }
+    )
+
+    @property
+    def supports_pre_processed_weights(self) -> bool:  # type: ignore[override]
+        return self.mxfp4_backend in self._PRE_PROCESSED_BACKENDS
 
     def __init__(self, moe: FusedMoEConfig, activation_key: QuantKey | None = None):
         super().__init__(moe)
@@ -872,11 +887,16 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             return
 
         if is_weights_pre_processed():
-            if self.mxfp4_backend != Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8:
+            if not self.supports_pre_processed_weights:
                 raise RuntimeError(
-                    "pre-processed weights require FLASHINFER_TRTLLM_MXFP4_MXFP8 "
-                    f"moe backend, got {self.mxfp4_backend}"
+                    "pre-processed weights require FLASHINFER_TRTLLM_MXFP4_MXFP8 or "
+                    f"HUMMING moe backend, got {self.mxfp4_backend}"
                 )
+            prepare_pre_processed_mxfp4_moe_layer(
+                self.mxfp4_backend,
+                layer,
+                activation_key=self.activation_key,
+            )
             self._build_moe_kernel(layer)
             return
 
@@ -947,7 +967,8 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         shared_experts: SharedExperts | None,
-        shared_experts_input: torch.Tensor | None,
+        shared_experts_input: SharedExpertsInput | None,
+        eplb_state: EplbLayerState | None = None,
     ) -> torch.Tensor | UnfinalizedMoEOutput:
         assert not self.is_monolithic
         assert self.moe_kernel is not None
@@ -963,6 +984,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             expert_map=layer.expert_map,
             shared_experts=shared_experts,
             shared_experts_input=shared_experts_input,
+            eplb_state=eplb_state,
         )
 
     def apply_monolithic(

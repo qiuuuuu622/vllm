@@ -6,6 +6,7 @@ uniformly across DP ranks."""
 
 from unittest import mock
 
+from vllm.config import ParallelConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.gpu import dp_utils
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
@@ -64,3 +65,28 @@ def test_dispatch_dp1_returns_no_sync():
         allow_skip_drafts=True,
     )
     assert sync is None
+
+
+def _dispatch_dp1(num_reqs: int, num_tokens: int, uniform_decode: bool = False):
+    desc, sync = dp_utils.dispatch_cg_and_sync_dp(
+        cudagraph_manager=None,
+        num_reqs=num_reqs,
+        num_tokens=num_tokens,
+        uniform_token_count=None,
+        dp_size=1,
+        dp_rank=0,
+        need_eager=True,
+        parallel_config=ParallelConfig(enable_dbo=True, tensor_parallel_size=2),
+        allow_ubatching=True,
+        uniform_decode=uniform_decode,
+    )
+    assert sync is None
+    return desc.num_ubatches
+
+
+def test_dispatch_dp1_microbatches_eager_prefill_batches():
+    # A single rank decides alone: no DP handshake.
+    assert _dispatch_dp1(num_reqs=2, num_tokens=32768) == 2
+    assert _dispatch_dp1(num_reqs=1, num_tokens=32768) == 2
+    assert _dispatch_dp1(num_reqs=2, num_tokens=100) == 1
+    assert _dispatch_dp1(num_reqs=8, num_tokens=4096, uniform_decode=True) == 1

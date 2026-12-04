@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -38,6 +39,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
     ReqMeta,
     RequestTracker,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.prefix_state import (
+    PrefixStoreState,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.scheduler import (
     MooncakeStoreScheduler,
     _partial_tail_non_mamba_puts,
@@ -45,7 +49,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.scheduler impor
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.block_pool import BlockPool
-from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     KVCacheBlock,
@@ -63,6 +67,8 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
+
+pytestmark = pytest.mark.cpu_test
 
 
 class _TestMooncakeStoreScheduler(MooncakeStoreScheduler):
@@ -190,9 +196,9 @@ def _make_new_scheduler_output(*, hash_block_size: int = 16) -> SimpleNamespace:
         prompt_token_ids=list(range(32)),
         num_prompt_tokens=32,
         prefill_token_ids=list(range(32)),
+        num_tokens=32,
         block_ids=([0, 1],),
         block_hashes=[f"h{i}".encode() for i in range(32 // hash_block_size)],
-        num_tokens=32,
     )
     return SimpleNamespace(
         request=request,
@@ -244,7 +250,10 @@ def test_scheduler_saves_only_at_common_hybrid_boundaries(token_len):
     meta = scheduler.build_connector_meta(out)
 
     checkpoint_len = token_len // scheduler._block_size * scheduler._block_size
-    assert scheduler._request_trackers["req-0"].num_saved_tokens == checkpoint_len
+    assert (
+        scheduler._request_trackers["req-0"].prefix_state.num_saved_tokens
+        == checkpoint_len
+    )
     if checkpoint_len:
         assert len(meta.requests) == 1
         assert meta.requests[0].token_len_chunk == checkpoint_len
@@ -299,7 +308,7 @@ def _add_unfinished_request(
         req_id="req-0",
         token_len=44,
         allocated_block_ids=([0, 1],),
-        num_saved_tokens=32,
+        prefix_state=PrefixStoreState(num_saved_tokens=32),
         token_ids=token_ids[:44],
         prefill_end_tokens=prefill_end_tokens,
     )
@@ -459,7 +468,7 @@ def test_cached_request_with_spec_decode_does_not_save_scheduled_drafts():
     assert meta.requests == []
     tracker = scheduler._request_trackers["req-0"]
     assert tracker.token_len == 44
-    assert tracker.num_saved_tokens == 32
+    assert tracker.prefix_state.num_saved_tokens == 32
     assert tracker.allocated_block_ids == ([0, 1, 2],)
 
 
@@ -483,7 +492,7 @@ def test_cached_request_without_spec_decode_keeps_current_step_save_overlap():
     assert req_meta.token_len_chunk == 48
     tracker = scheduler._request_trackers["req-0"]
     assert tracker.token_len == 48
-    assert tracker.num_saved_tokens == 48
+    assert tracker.prefix_state.num_saved_tokens == 48
 
 
 @pytest.mark.parametrize("kv_role", ["kv_consumer", "kv_both"])
@@ -496,7 +505,7 @@ def test_decode_tracking_is_skipped_by_default(kv_role):
 
     assert meta.requests == []
     assert tracker.token_len == 47
-    assert tracker.num_saved_tokens == 32
+    assert tracker.prefix_state.num_saved_tokens == 32
     assert tracker.allocated_block_ids == ([0, 1, 2],)
     assert tracker.token_ids == list(range(47))
 
@@ -521,7 +530,7 @@ def test_fresh_consumer_first_decode_save_can_backfill_missing_prompt():
     # the Store and fills any that are missing, preserving a complete prefix.
     assert scheduler.build_connector_meta(new_output).requests == []
     tracker = scheduler._request_trackers["req-0"]
-    assert tracker.num_saved_tokens == 0
+    assert tracker.prefix_state.num_saved_tokens == 0
 
     # The first decode step checks/saves the block-aligned prompt. The worker's
     # Store dedup turns this into a no-op when the producer already saved it.
@@ -545,7 +554,7 @@ def test_fresh_consumer_first_decode_save_can_backfill_missing_prompt():
     assert req_meta.token_len_chunk == 48
     assert req_meta.token_ids_start == 32
     assert req_meta.token_ids == list(range(32, 48))
-    assert tracker.num_saved_tokens == 48
+    assert tracker.prefix_state.num_saved_tokens == 48
 
 
 @pytest.mark.parametrize("token_len, saved_tokens", [(46, 32), (47, 48)])
@@ -559,7 +568,7 @@ def test_consumer_saves_only_full_decode_blocks(token_len, saved_tokens):
     )
 
     assert tracker.token_len == token_len + 1
-    assert tracker.num_saved_tokens == saved_tokens
+    assert tracker.prefix_state.num_saved_tokens == saved_tokens
     if saved_tokens == 32:
         assert meta.requests == []
     else:
@@ -750,7 +759,7 @@ def test_resumed_from_preemption_with_load_skips_save():
     assert req_meta.load_spec is not None
     assert req_meta.load_spec.can_load is True
     tracker = scheduler._request_trackers["req-0"]
-    assert tracker.num_saved_tokens == 0
+    assert tracker.prefix_state.num_saved_tokens == 0
 
 
 def test_resumed_from_preemption_without_load_still_saves():
@@ -773,7 +782,7 @@ def test_resumed_from_preemption_without_load_still_saves():
     assert req_meta.can_save is True
     assert req_meta.load_spec is None
     tracker = scheduler._request_trackers["req-0"]
-    assert tracker.num_saved_tokens == 48
+    assert tracker.prefix_state.num_saved_tokens == 48
 
 
 def test_running_request_appends_blocks():
@@ -822,7 +831,6 @@ def test_resumed_request_replaces_blocks():
         req_id="req-0",
         token_len=99,
         allocated_block_ids=([7, 8, 9],),
-        num_saved_tokens=0,
     )
 
     scheduler.build_connector_meta(
@@ -849,7 +857,6 @@ def test_from_request_tracker_load_overrides_caller_skip_save():
         req_id="req-0",
         token_len=48,
         allocated_block_ids=([0, 1, 2],),
-        num_saved_tokens=0,
     )
     load_spec = LoadSpec(vllm_cached_tokens=0, kvpool_cached_tokens=48, can_load=True)
 
@@ -865,7 +872,7 @@ def test_from_request_tracker_load_overrides_caller_skip_save():
     assert req_meta is not None
     assert req_meta.can_save is False
     assert req_meta.load_spec is load_spec
-    assert tracker.num_saved_tokens == 0
+    assert tracker.prefix_state.num_saved_tokens == 0
 
 
 def test_from_request_tracker_load_with_can_load_false_still_saves():
@@ -875,7 +882,6 @@ def test_from_request_tracker_load_with_can_load_false_still_saves():
         req_id="req-0",
         token_len=48,
         allocated_block_ids=([0, 1, 2],),
-        num_saved_tokens=0,
     )
     load_spec = LoadSpec(vllm_cached_tokens=0, kvpool_cached_tokens=48, can_load=False)
 
@@ -892,7 +898,7 @@ def test_from_request_tracker_load_with_can_load_false_still_saves():
     assert req_meta.can_save is True
     # from_request_tracker clears load_spec when can_load is False.
     assert req_meta.load_spec is None
-    assert tracker.num_saved_tokens == 48
+    assert tracker.prefix_state.num_saved_tokens == 48
 
 
 @pytest.mark.parametrize("token_len,save_partial_tail", [(48, False), (13, True)])
@@ -901,7 +907,6 @@ def test_from_request_tracker_no_load_saves_normally(token_len, save_partial_tai
         req_id="req-0",
         token_len=token_len,
         allocated_block_ids=([0, 1, 2],),
-        num_saved_tokens=0,
         prefill_end_tokens=token_len,
     )
     if save_partial_tail:
@@ -931,7 +936,7 @@ def test_from_request_tracker_no_load_saves_normally(token_len, save_partial_tai
     assert req_meta.token_len_chunk == token_len // 16 * 16
     assert req_meta.completed_token_len == token_len
     assert req_meta.boundary_puts is None
-    assert tracker.num_saved_tokens == token_len // 16 * 16
+    assert tracker.prefix_state.num_saved_tokens == token_len // 16 * 16
     assert (
         ReqMeta.from_request_tracker(
             tracker,
@@ -997,7 +1002,6 @@ def test_from_request_tracker_caps_save_length_without_changing_load(
         req_id="req-0",
         token_len=48,
         allocated_block_ids=([1, 2, 3],),
-        num_saved_tokens=0,
     )
     load_spec = LoadSpec(0, 48, can_load=True) if can_load else None
     for hash_tokens in (0, 20, 48, 64):
@@ -1014,27 +1018,39 @@ def test_from_request_tracker_caps_save_length_without_changing_load(
             assert meta.token_len_chunk == min(hash_tokens // 16 * 16, 48)
             assert meta.load_spec is not None and meta.load_spec is load_spec
             assert meta.load_spec.kvpool_cached_tokens == 48
-            assert tracker.num_saved_tokens == 0
+            assert tracker.prefix_state.num_saved_tokens == 0
         elif hash_tokens in (0, 64):
             assert meta is None
         else:
             assert meta is not None and meta.can_save
             assert meta.token_len_chunk == hash_tokens // 16 * 16
-            assert tracker.num_saved_tokens == meta.token_len_chunk
+            assert tracker.prefix_state.num_saved_tokens == meta.token_len_chunk
 
 
 class _StubLookupClient:
+    prefetch_enabled = True
+
     def __init__(self, hit_tokens: int) -> None:
         self._hit_tokens = hit_tokens
-        self.num_tokens: list[int] = []
-        self.prefetched: list[tuple[str, int]] = []
+        # (start_tokens, num_tokens) of each lookup.
+        self.lookup_ranges: list[tuple[int, int]] = []
+        self.prefetched: list[tuple[str, int, int]] = []
         self.discarded: list[str] = []
 
     def discard(self, req_id):
         self.discarded.append(req_id)
 
-    def prefetch(self, req_id: str, num_tokens: int, block_hashes: list[bytes]):
-        self.prefetched.append((req_id, num_tokens))
+    def prefetch(
+        self,
+        req_id: str,
+        num_tokens: int,
+        block_hashes: list[bytes],
+        start_tokens: int = 0,
+    ):
+        self.prefetched.append((req_id, num_tokens, start_tokens))
+        return True
+
+    def is_pending(self, req_id: str, num_tokens: int, block_hashes: list[bytes]):
         return True
 
     def lookup(
@@ -1043,8 +1059,9 @@ class _StubLookupClient:
         num_tokens: int,
         block_hashes: list[bytes],
         non_block: bool = False,
+        start_tokens: int = 0,
     ) -> MooncakeLookupResult:
-        self.num_tokens.append(num_tokens)
+        self.lookup_ranges.append((start_tokens, num_tokens))
         return MooncakeLookupResult(self._hit_tokens)
 
 
@@ -1063,10 +1080,10 @@ def test_admission_lookup_waits_to_create_load_until_local_hit_is_known():
     scheduler.client = _StubLookupClient(hit_tokens=32)
     request = _make_admission_request()
 
-    scheduler.start_lookup_prefetch(request)
+    scheduler.start_lookup_prefetch(request, None)
 
     assert isinstance(scheduler.client, _StubLookupClient)
-    assert scheduler.client.prefetched == [(request.request_id, 48)]
+    assert scheduler.client.prefetched == [(request.request_id, 48, 0)]
     assert scheduler.load_specs == {}
     assert scheduler._unfinished_requests == {}
     assert scheduler.get_num_new_matched_tokens(request, 16) == (16, True)
@@ -1075,15 +1092,16 @@ def test_admission_lookup_waits_to_create_load_until_local_hit_is_known():
 
 
 @pytest.mark.parametrize(
-    "option", ["sync", "disabled", "skip_cache", "short", "no_hash"]
+    "option", ["prefetch_disabled", "disabled", "skip_cache", "short", "no_hash"]
 )
 def test_admission_lookup_skips_ineligible_requests(option):
     scheduler = _make_bare_scheduler()
     scheduler.lookup_async = True
-    scheduler.client = _StubLookupClient(hit_tokens=32)
+    client = _StubLookupClient(hit_tokens=32)
+    scheduler.client = client
     request = _make_admission_request()
-    if option == "sync":
-        scheduler.lookup_async = False
+    if option == "prefetch_disabled":
+        client.prefetch_enabled = False
     elif option == "disabled":
         scheduler.enable_lookup = False
     elif option == "skip_cache":
@@ -1093,9 +1111,52 @@ def test_admission_lookup_skips_ineligible_requests(option):
     else:
         request.block_hashes = []
 
-    scheduler.start_lookup_prefetch(request)
+    scheduler.start_lookup_prefetch(request, None)
     assert isinstance(scheduler.client, _StubLookupClient)
     assert scheduler.client.prefetched == []
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("gpu_tokens", "handoff", "start"),
+    [(0, None, 0), (20, None, 16), (20, "do_remote_decode", 0), (28, None, None)],
+)
+def test_admission_lookup_starts_past_the_gpu_hit(gpu_tokens, handoff, start):
+    """The admission lookup checks the Store past the block-aligned GPU hit,
+    as the scheduler's lookup will. A GPU-hot request sends none, and a
+    handoff whose Store prefix Decode reads is checked from token 0."""
+    scheduler = _new_store_scheduler()
+    scheduler.lookup_async = True
+    scheduler.verify_handoff_store_prefix = True
+    request = _make_offload_policy_request(None, 30)
+    assert request.kv_transfer_params is not None
+    if handoff is not None:
+        request.kv_transfer_params[handoff] = True
+    gpu = SimpleNamespace(get_num_cached_tokens=lambda _: gpu_tokens)
+
+    scheduler.start_lookup_prefetch(request, cast(KVCacheManager, gpu))
+
+    assert isinstance(scheduler.client, _StubLookupClient)
+    assert scheduler.client.prefetched == (
+        [] if start is None else [(request.request_id, 30, start)]
+    )
+
+
+@pytest.mark.parametrize(
+    "option,pending",
+    [("async", True), ("sync", False), ("disabled", False), ("short", False)],
+)
+def test_lookup_pending_only_for_async_lookups(option, pending):
+    """Only an async lookup the scheduler would wait for is pending; a sync
+    lookup blocks instead, and ineligible requests are not looked up."""
+    scheduler = _make_bare_scheduler()
+    scheduler.lookup_async = option != "sync"
+    scheduler.enable_lookup = option != "disabled"
+    request = _make_admission_request()
+    if option == "short":
+        request.num_tokens = 12
+
+    assert scheduler.is_lookup_pending(request) is pending
 
 
 def test_admission_lookup_is_discarded_on_preemption():
@@ -1135,7 +1196,7 @@ def test_full_external_hit_keeps_kvpool_cached_tokens_block_aligned():
     assert need_to_allocate == 16
     assert load_async is True
     load_spec = scheduler.load_specs["req-0"]
-    assert lookup_client.num_tokens == [48]
+    assert lookup_client.lookup_ranges == [(16, 48)]
     assert load_spec.vllm_cached_tokens == 16
     assert load_spec.kvpool_cached_tokens == 32
     assert load_spec.kvpool_cached_tokens % 16 == 0
@@ -1293,9 +1354,9 @@ def test_failed_load_skips_store_lookup_until_finished():
         KVConnectorOutput(failed_recving={request.request_id})
     )
 
-    num_lookups = len(lookup_client.num_tokens)
+    num_lookups = len(lookup_client.lookup_ranges)
     assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
-    assert len(lookup_client.num_tokens) == num_lookups
+    assert len(lookup_client.lookup_ranges) == num_lookups
 
     finished_output = _make_preemption_scheduler_output()
     finished_output.preempted_req_ids = set()
@@ -1338,7 +1399,7 @@ def test_disabled_lookup_reports_no_hit_without_querying_client():
 
     assert need_to_allocate == 0
     assert load_async is False
-    assert lookup_client.num_tokens == []
+    assert lookup_client.lookup_ranges == []
     assert scheduler.load_specs == {}
 
 
@@ -1365,7 +1426,6 @@ def _add_pending_partial_tail_request(
         req_id="req-0",
         token_len=num_tokens,
         allocated_block_ids=block_ids,
-        num_saved_tokens=0,
         token_ids=list(range(num_tokens)),
         prefill_end_tokens=num_tokens,
     )
@@ -1417,7 +1477,7 @@ def test_pending_partial_tail_emits_offload_only_reqmeta():
     assert scheduler._gpu_block_pool.blocks[0].ref_cnt == 0
     assert scheduler._gpu_block_pool.blocks[7].ref_cnt == 1
     tracker = scheduler._request_trackers["req-0"]
-    assert tracker.num_saved_tokens == 0
+    assert tracker.prefix_state.num_saved_tokens == 0
     assert tracker.has_pending_offload is True
 
 
@@ -1667,7 +1727,7 @@ def test_decode_boundary_state_offload_dropped_unclaimed():
         req_id="req-0",
         token_len=12,
         allocated_block_ids=([0],),
-        num_saved_tokens=12,
+        prefix_state=PrefixStoreState(num_saved_tokens=12),
         token_ids=list(range(12)),
         prefill_end_tokens=12,
     )
@@ -1707,7 +1767,7 @@ def _register_offload_request(scheduler, *, prefill_end_tokens, num_prompt_token
         req_id="req-0",
         token_len=prefill_end_tokens,
         allocated_block_ids=([0],),
-        num_saved_tokens=prefill_end_tokens,
+        prefix_state=PrefixStoreState(num_saved_tokens=prefill_end_tokens),
         token_ids=list(range(prefill_end_tokens)),
         prefill_end_tokens=prefill_end_tokens,
     )
@@ -1813,7 +1873,7 @@ def test_store_job_pins_current_non_null_non_mamba_blocks():
         req_id="req-0",
         token_len=44,
         allocated_block_ids=([7, 2, 0], [21, 0, 22]),
-        num_saved_tokens=32,
+        prefix_state=PrefixStoreState(num_saved_tokens=32),
         token_ids=list(range(44)),
         prefill_end_tokens=48,
     )
@@ -1956,7 +2016,7 @@ def test_resumed_partial_tail_uses_exact_boundary():
     assert meta.requests[0].num_prompt_tokens == 13
     assert meta.requests[0].prefill_end_tokens == 20
     tracker = scheduler._request_trackers["req-0"]
-    assert tracker.num_saved_tokens == 0
+    assert tracker.prefix_state.num_saved_tokens == 0
     assert tracker.has_pending_offload is True
 
 
@@ -1980,7 +2040,7 @@ def test_resumed_partial_tail_attached_to_save_keeps_exact_boundary():
         req_id="req-0",
         token_len=44,
         allocated_block_ids=([0, 1],),
-        num_saved_tokens=32,
+        prefix_state=PrefixStoreState(num_saved_tokens=32),
         token_ids=list(range(44)),
         prefill_end_tokens=48,
     )
@@ -1996,7 +2056,7 @@ def test_resumed_partial_tail_attached_to_save_keeps_exact_boundary():
     assert meta.requests[0].prefill_end_tokens == 48
     # Ordinary saving still covers the full resumed prefill range.
     tracker = scheduler._request_trackers["req-0"]
-    assert tracker.num_saved_tokens == 48
+    assert tracker.prefix_state.num_saved_tokens == 48
     assert tracker.has_pending_offload is True
 
 
@@ -2069,23 +2129,30 @@ def test_worker_metadata_aggregates_completions_across_ranks():
     assert merged.completed_saves == {1: 2, 2: 1}
 
 
-@pytest.fixture
-def store_scheduler() -> MooncakeStoreScheduler:
+def _new_store_scheduler(
+    hit_tokens: int = 16,
+    kv_transfer_config: KVTransferConfig | None = None,
+    *,
+    prefix_match_unit: int | None = 4,
+    num_hash_lookahead_tokens: int = 0,
+) -> MooncakeStoreScheduler:
     config = VllmConfig(
         device_config=DeviceConfig("cpu"),
-        cache_config=CacheConfig(block_size=16, prefix_match_unit=4),
-        kv_transfer_config=KVTransferConfig(
+        cache_config=CacheConfig(block_size=16, prefix_match_unit=prefix_match_unit),
+        kv_transfer_config=kv_transfer_config
+        or KVTransferConfig(
             kv_connector="MooncakeStoreConnector",
             kv_role="kv_both",
             kv_connector_extra_config={"save_decode_cache": True},
         ),
     )
+    config.num_hash_lookahead_tokens = num_hash_lookahead_tokens
     cache = _make_mamba_hybrid_kv_cache_config()
-    cache.cache_hit_alignment_tokens = 4
+    cache.cache_hit_alignment_tokens = prefix_match_unit
     with patch(
         "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store."
         "scheduler.LookupKeyClient",
-        return_value=_StubLookupClient(hit_tokens=16),
+        return_value=_StubLookupClient(hit_tokens=hit_tokens),
     ):
         scheduler = MooncakeStoreScheduler(config, cache)
     scheduler.bind_gpu_block_pool(
@@ -2094,8 +2161,15 @@ def store_scheduler() -> MooncakeStoreScheduler:
     return scheduler
 
 
+@pytest.fixture
+def store_scheduler() -> MooncakeStoreScheduler:
+    return _new_store_scheduler()
+
+
 def _make_offload_policy_request(
-    max_offload_tokens: int | None, num_tokens: int = 30
+    max_offload_tokens: int | None,
+    num_tokens: int = 30,
+    num_hash_lookahead_tokens: int = 0,
 ) -> Request:
     init_none_hash(sha256)
     return Request(
@@ -2108,8 +2182,115 @@ def _make_offload_policy_request(
             },
         ),
         pooling_params=None,
-        block_hasher=get_request_block_hasher(4, sha256),
+        block_hasher=get_request_block_hasher(4, sha256, num_hash_lookahead_tokens),
     )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("num_tokens", "local_hit", "prefix_match_unit", "lookahead"),
+    [(17, 16, 4, 0), (20, 16, 4, 0), (16, 12, 4, 0), (31, 16, None, 0), (22, 16, 4, 5)],
+)
+def test_standalone_gpu_hit_bypasses_store_lookup(
+    num_tokens, local_hit, prefix_match_unit, lookahead
+):
+    scheduler = _new_store_scheduler(
+        hit_tokens=local_hit,
+        prefix_match_unit=prefix_match_unit,
+        num_hash_lookahead_tokens=lookahead,
+    )
+    request = _make_offload_policy_request(None, num_tokens, lookahead)
+
+    assert isinstance(scheduler.client, _StubLookupClient)
+    assert scheduler.get_num_new_matched_tokens(request, local_hit) == (0, False)
+    assert scheduler.get_last_lookup_hit_tokens(request.request_id) == 0
+    assert request.request_id not in scheduler.load_specs
+    assert scheduler.client.lookup_ranges == []
+
+
+@pytest.mark.cpu_test
+def test_standalone_gpu_hit_clears_superseded_store_load():
+    scheduler = _new_store_scheduler(hit_tokens=20)
+    request = _make_offload_policy_request(None, 21)
+    assert isinstance(scheduler.client, _StubLookupClient)
+    assert scheduler.get_num_new_matched_tokens(request, 16) == (4, True)
+    assert scheduler.load_specs[request.request_id].kvpool_cached_tokens == 20
+
+    assert scheduler.get_num_new_matched_tokens(request, 20) == (0, False)
+    assert request.request_id not in scheduler.load_specs
+    assert scheduler.get_last_lookup_hit_tokens(request.request_id) == 0
+    assert scheduler.client.lookup_ranges == [(16, 21)]
+    assert scheduler.client.discarded == [request.request_id]
+
+
+@pytest.mark.cpu_test
+def test_standalone_gpu_tail_bypasses_store_lookup():
+    scheduler = _new_store_scheduler(hit_tokens=12)
+    request = _make_offload_policy_request(None, 16)
+    request.local_prefix_tail_tokens = 12
+
+    assert isinstance(scheduler.client, _StubLookupClient)
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
+    assert scheduler.get_last_lookup_hit_tokens(request.request_id) == 0
+    assert request.request_id not in scheduler.load_specs
+    assert scheduler.client.lookup_ranges == []
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("verify_handoff", [False, True])
+@pytest.mark.parametrize("kv_role", ["kv_consumer", "kv_both"])
+@pytest.mark.parametrize("handoff", [None, "do_remote_decode", "do_remote_prefill"])
+def test_full_gpu_hit_looks_up_store_for_consumers_and_verified_handoffs(
+    kv_role, handoff, verify_handoff
+):
+    scheduler = _new_store_scheduler(
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="MooncakeStoreConnector", kv_role=kv_role
+        )
+    )
+    scheduler.verify_handoff_store_prefix = verify_handoff
+    request = _make_offload_policy_request(None, 17)
+    assert request.kv_transfer_params is not None
+    if handoff is not None:
+        request.kv_transfer_params[handoff] = True
+
+    assert isinstance(scheduler.client, _StubLookupClient)
+    assert scheduler.get_num_new_matched_tokens(request, 16) == (0, False)
+    # Decode reads a verified handoff prefix from the Store, so it is checked
+    # from token 0; other lookups start past the GPU hit.
+    verified = handoff is not None and verify_handoff
+    assert scheduler.get_last_lookup_hit_tokens(request.request_id) == (
+        16 if verified else 0
+    )
+    expected_ranges = [(0, 17)] if verified else [(16, 17)]
+    assert scheduler.client.lookup_ranges == (
+        expected_ranges if verified or kv_role == "kv_consumer" else []
+    )
+
+
+@pytest.mark.cpu_test
+def test_partial_gpu_hit_preserves_fine_grained_store_load():
+    scheduler = _new_store_scheduler(hit_tokens=20)
+    request = _make_offload_policy_request(None, 21)
+
+    assert scheduler.get_num_new_matched_tokens(request, 16) == (4, True)
+    assert scheduler.load_specs[request.request_id].vllm_cached_tokens == 16
+    assert scheduler.load_specs[request.request_id].kvpool_cached_tokens == 20
+    assert isinstance(scheduler.client, _StubLookupClient)
+    assert scheduler.client.lookup_ranges == [(16, 21)]
+
+
+@pytest.mark.cpu_test
+def test_store_suffix_longer_than_gpu_tail_is_loaded_from_aligned_start():
+    scheduler = _new_store_scheduler(hit_tokens=24)
+    request = _make_offload_policy_request(None, 25)
+    request.local_prefix_tail_tokens = 4
+
+    assert scheduler.get_num_new_matched_tokens(request, 16) == (8, True)
+    assert scheduler.load_specs[request.request_id].vllm_cached_tokens == 16
+    assert scheduler.load_specs[request.request_id].kvpool_cached_tokens == 24
+    assert isinstance(scheduler.client, _StubLookupClient)
+    assert scheduler.client.lookup_ranges == [(16, 25)]
 
 
 @pytest.mark.cpu_test
@@ -2439,3 +2620,194 @@ def test_new_request_save_does_not_count_scheduled_drafts(prompt_len):
         assert req_meta.token_ids == list(
             range(req_meta.token_ids_start, req_meta.token_len_chunk)
         )
+
+
+@pytest.mark.cpu_test
+def test_start_lookup_prefetch_runs_in_sync_mode_when_prefetch_enabled():
+    scheduler = _make_bare_scheduler()
+    scheduler.lookup_async = False
+    client = _StubLookupClient(hit_tokens=32)
+    client.prefetch_enabled = True  # type: ignore[attr-defined]
+    scheduler.client = client
+    request = _make_admission_request()
+
+    scheduler.start_lookup_prefetch(request, None)
+
+    assert client.prefetched == [(request.request_id, 48, 0)]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("selective_lease", "expected_verified", "expected_refs", "expected_checked"),
+    [
+        ("0", 32, [1, 1, 2], [b"h2"]),
+        ("1", 0, [2, 2, 2], [b"h0", b"h1", b"h2"]),
+    ],
+)
+def test_verified_store_prefix_advances_save_start_for_full_attention(
+    monkeypatch,
+    selective_lease,
+    expected_verified,
+    expected_refs,
+    expected_checked,
+):
+    monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", selective_lease)
+    scheduler = _make_bare_scheduler()
+    scheduler._boundary_state_group_ids = frozenset()
+    kv_cache_config = KVCacheConfig(
+        num_blocks=16,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            make_kv_cache_group(
+                ["attention"],
+                AttentionSpec(
+                    block_size=16,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+            ),
+        ],
+    )
+    scheduler._store_coord = MooncakeStoreCoordinator.from_kv_cache_config(
+        kv_cache_config,
+        VllmConfig(parallel_config=ParallelConfig()),
+        scheduler_block_size=16,
+        hash_block_size=16,
+    )
+    pool = scheduler._gpu_block_pool
+    blocks = pool.get_new_blocks(3)
+    block_ids = [b.block_id for b in blocks]
+    request = SimpleNamespace(
+        req_id="req-0",
+        request_id="req-0",
+        kv_transfer_params=None,
+        num_computed_tokens=32,
+        prompt_token_ids=list(range(48)),
+        num_prompt_tokens=48,
+        prefill_token_ids=list(range(48)),
+        num_tokens=48,
+        block_ids=(block_ids,),
+        block_hashes=[b"h0", b"h1", b"h2"],
+    )
+    scheduler._unfinished_requests["req-0"] = (request, (block_ids,))
+    scheduler._store_coord.record_prefix_lookup("req-0", 32, 0)
+    out = SimpleNamespace(
+        finished_req_ids=set(),
+        preempted_req_ids=set(),
+        scheduled_new_reqs=[request],
+        scheduled_cached_reqs=SimpleNamespace(
+            req_ids=[], new_block_ids=[], num_computed_tokens=[]
+        ),
+        num_scheduled_tokens={"req-0": 16},
+        scheduled_spec_decode_tokens={},
+        kv_connector_block_state=_make_connector_block_state((block_ids,)),
+    )
+
+    meta = scheduler.build_connector_meta(out)
+    tracker = scheduler._request_trackers["req-0"]
+    assert tracker.prefix_state.verified_store_tokens == expected_verified
+    assert tracker.prefix_state.num_saved_tokens == 48
+    assert len(meta.requests) == 1
+    req_meta = meta.requests[0]
+    assert req_meta.verified_store_tokens == expected_verified
+    assert [b.ref_cnt for b in blocks] == expected_refs
+
+    store = MagicMock()
+    store.batch_is_exist.return_value = [0] * len(expected_checked)
+    store.batch_put_from_multi_buffers.return_value = [0] * len(expected_checked)
+    sender = _make_store_sending_thread(store, coord=scheduler._store_coord, tp_rank=0)
+    _run_store_req(sender, req_meta)
+    checked_keys = store.batch_is_exist.call_args.args[0]
+    assert len(checked_keys) == len(expected_checked)
+    for key, expected_hash in zip(checked_keys, expected_checked, strict=True):
+        assert expected_hash.hex() in key
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("fresh_lookup_hit", [None, 16])
+def test_same_step_preemption_and_readmission_prefix_state_isolation(fresh_lookup_hit):
+    """Same-step preemption + re-admission must detach Attempt 1's PrefixStoreState
+    and must not inherit Attempt 1's lookup hit when Attempt 2 has no fresh lookup."""
+    scheduler = _make_bare_scheduler()
+    scheduler._boundary_state_group_ids = frozenset()
+    scheduler._store_coord = MooncakeStoreCoordinator(
+        [
+            make_kv_cache_group(
+                ["attention"],
+                AttentionSpec(
+                    block_size=16,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+            ),
+        ],
+        16,
+        16,
+    )
+    pool = scheduler._gpu_block_pool
+    blocks1 = pool.get_new_blocks(3)
+    block_ids1 = [b.block_id for b in blocks1]
+    req = SimpleNamespace(
+        req_id="req-0",
+        request_id="req-0",
+        status=RequestStatus.RUNNING,
+        kv_transfer_params=None,
+        num_computed_tokens=32,
+        prompt_token_ids=list(range(48)),
+        num_prompt_tokens=48,
+        prefill_token_ids=list(range(48)),
+        num_tokens=48,
+        block_ids=(block_ids1,),
+        block_hashes=[b"h0", b"h1", b"h2"],
+    )
+    scheduler._unfinished_requests["req-0"] = (req, (block_ids1,))
+    scheduler._store_coord.record_prefix_lookup("req-0", 32, 0)
+    step1 = SimpleNamespace(
+        finished_req_ids=set(),
+        preempted_req_ids=set(),
+        scheduled_new_reqs=[req],
+        scheduled_cached_reqs=SimpleNamespace(
+            req_ids=[], new_block_ids=[], num_computed_tokens=[]
+        ),
+        num_scheduled_tokens={"req-0": 16},
+        scheduled_spec_decode_tokens={},
+        kv_connector_block_state=_make_connector_block_state((block_ids1,)),
+    )
+    scheduler.build_connector_meta(step1)
+    tracker1 = scheduler._request_trackers["req-0"]
+    assert tracker1.prefix_state.verified_store_tokens == 32
+    assert tracker1.prefix_state.num_saved_tokens == 48
+
+    # Same step: req-0 is preempted and immediately re-admitted (status=RUNNING).
+    blocks2 = pool.get_new_blocks(3)
+    block_ids2 = [b.block_id for b in blocks2]
+    req.block_ids = (block_ids2,)
+    req.num_computed_tokens = fresh_lookup_hit or 0
+    scheduler._unfinished_requests["req-0"] = (req, (block_ids2,))
+    if fresh_lookup_hit is not None:
+        scheduler._store_coord.record_prefix_lookup("req-0", fresh_lookup_hit, 0)
+
+    step2 = SimpleNamespace(
+        finished_req_ids=set(),
+        preempted_req_ids={"req-0"},
+        scheduled_new_reqs=[req],
+        scheduled_cached_reqs=SimpleNamespace(
+            req_ids=[], new_block_ids=[], num_computed_tokens=[]
+        ),
+        num_scheduled_tokens={"req-0": 48 - req.num_computed_tokens},
+        scheduled_spec_decode_tokens={},
+        kv_connector_block_state=_make_connector_block_state((block_ids2,)),
+    )
+    meta2 = scheduler.build_connector_meta(step2)
+    tracker2 = scheduler._request_trackers["req-0"]
+    expected_verified = fresh_lookup_hit or 0
+
+    assert tracker2.prefix_state is not tracker1.prefix_state
+    assert tracker2.prefix_state.verified_store_tokens == expected_verified
+    assert tracker2.prefix_state.num_saved_tokens == 48
+    assert tracker1.prefix_state.verified_store_tokens == 32
+    assert tracker1.prefix_state.num_saved_tokens == 48
+    assert len(meta2.requests) == 1
+    assert meta2.requests[0].verified_store_tokens == expected_verified

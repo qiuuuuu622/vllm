@@ -703,6 +703,18 @@ class VllmConfig:
         return 0
 
     @property
+    def runner_speculative_config(self) -> SpeculativeConfig | None:
+        """Speculator to execute locally. KV transfer uses the full config."""
+        spec = self.speculative_config
+        if (
+            spec is not None
+            and spec.prefill_context_kv_only
+            and spec.speculator_config.uses_only_target_kv_for_context
+        ):
+            return None
+        return spec
+
+    @property
     def num_scheduled_spec_tokens(self) -> int:
         """See `SpeculatorConfig.num_scheduled_spec_tokens`."""
         speculative_config = self.speculative_config
@@ -721,7 +733,7 @@ class VllmConfig:
         rather than re-deriving their own per-method lookahead, so the
         scheduler and warmup cannot drift apart.
         """
-        speculative_config = self.speculative_config
+        speculative_config = self.runner_speculative_config
         if speculative_config is None:
             return 0
         return speculative_config.speculator_config.num_lookahead_tokens
@@ -738,7 +750,7 @@ class VllmConfig:
         than re-deriving their own per-method lookahead, so those components
         cannot drift apart.
         """
-        speculative_config = self.speculative_config
+        speculative_config = self.runner_speculative_config
         if speculative_config is None:
             return 0
         return speculative_config.speculator_config.num_prefill_lookahead_tokens
@@ -780,6 +792,11 @@ class VllmConfig:
         from the other would under-size EAGLE by a full request width, which is
         the failure this property exists to prevent.
         """
+        if (
+            self.speculative_config is not None
+            and self.runner_speculative_config is None
+        ):
+            return 1
         return 1 + self.num_speculative_tokens
 
     def get_decode_cudagraph_query_lens(self, decode_query_len: int) -> dict[int, int]:
@@ -799,19 +816,16 @@ class VllmConfig:
             or num_new_sampled_tokens <= 0
         ):
             return {decode_query_len: max_num_seqs}
-        from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
-
-        dense_schedule = build_dynamic_sd_schedule_lookup(
-            speculative_config.num_speculative_tokens_per_batch_size,
-            vllm_max_batch_size=max_num_seqs,
-            vllm_num_speculative_tokens=self.num_speculative_tokens,
+        from vllm.v1.spec_decode.dynamic.utils import (
+            get_dynamic_sd_cudagraph_query_lens,
         )
-        # By ascending batch size, so each query length keeps its widest batch.
-        return {
-            k + num_new_sampled_tokens: batch_size
-            for batch_size, k in enumerate(dense_schedule)
-            if batch_size > 0
-        }
+
+        return get_dynamic_sd_cudagraph_query_lens(
+            speculative_config,
+            max_batch_size=max_num_seqs,
+            max_k=self.num_speculative_tokens,
+            num_new_sampled_tokens=num_new_sampled_tokens,
+        )
 
     def get_draft_decode_cudagraph_request_sizes(self) -> list[int]:
         """Request counts of the FULL graphs of one-token draft decodes (see
@@ -821,7 +835,7 @@ class VllmConfig:
         draft steps would run eagerly and pay their host launch time on every
         step, while their graphs are small. Empty without such steps or decode
         graphs."""
-        speculative_config = self.speculative_config
+        speculative_config = self.runner_speculative_config
         sizes = self.compilation_config.decode_cudagraph_capture_request_sizes
         if (
             not sizes
@@ -1226,7 +1240,10 @@ class VllmConfig:
         speculative_config = self.speculative_config
         if (
             speculative_config is None
-            or not speculative_config.uses_dynamic_speculative_decoding()
+            or (
+                not speculative_config.uses_dynamic_speculative_decoding()
+                and speculative_config.draft_confidence_threshold is None
+            )
             or self.parallel_config.data_parallel_size <= 1
             # Non-MoE DP ranks run as independent engines with no DP
             # collectives, so each rank can pick its own K.
@@ -1238,11 +1255,13 @@ class VllmConfig:
             "Dynamic speculative decoding is not supported with data "
             "parallelism for MoE models because data-parallel ranks can select "
             "different speculative-token counts, causing DP divergence and "
-            "deadlocks. Disabling num_speculative_tokens_per_batch_size and "
-            "falling back to static num_speculative_tokens=%d.",
+            "deadlocks. Disabling dynamic draft depth and confidence-based early "
+            "exit; using static num_speculative_tokens=%d.",
             speculative_config.num_speculative_tokens,
         )
         speculative_config.num_speculative_tokens_per_batch_size = None
+        speculative_config.dynamic_speculative_tokens = False
+        speculative_config.draft_confidence_threshold = None
 
     def _normalize_piecewise_cudagraph_mode(
         self, *, breakable_cudagraph_enabled: bool
@@ -1403,17 +1422,22 @@ class VllmConfig:
         # expandable_segments off around its pool (see #40812), so the KV
         # cache allocated within that context lands on stable physical pages
         # even when the env var is set.
-        if "expandable_segments:True" not in os.environ.get(
-            "PYTORCH_CUDA_ALLOC_CONF", ""
-        ):
+        from vllm.device_allocator.alloc_conf import (
+            EXPANDABLE_SEGMENTS,
+            alloc_conf_from_env,
+            conf_flag_enabled,
+        )
+
+        if not conf_flag_enabled(alloc_conf_from_env(), EXPANDABLE_SEGMENTS):
             return
         if self.model_config is not None and (self.model_config.enable_cumem_allocator):
             return
 
         raise ValueError(
             f"KV connector {self.kv_transfer_config.kv_connector} is "
-            "incompatible with PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True "
-            "unless enable_cumem_allocator is also enabled. PyTorch's CUDA VMM "
+            "incompatible with expandable_segments:True (PYTORCH_ALLOC_CONF or "
+            "PYTORCH_CUDA_ALLOC_CONF) unless enable_cumem_allocator is also "
+            "enabled. PyTorch's CUDA VMM "
             "allocator can remap KV cache virtual addresses to different "
             "physical pages, invalidating any pinned/registered KV memory "
             "(e.g. IB memory regions registered by NIXL or Mooncake). Either "
@@ -1583,7 +1607,12 @@ class VllmConfig:
             )
             and getattr(model_config.hf_text_config, "engram_layer_ids", None)
             and self.parallel_config.use_ubatching
+            and (
+                model_config.architecture != "DeepseekV41ForCausalLM"
+                or self.parallel_config.data_parallel_size > 1
+            )
         ):
+            # Single-rank DeepSeek V4.1 carries the Engram lookback.
             raise ValueError(
                 f"{model_config.architecture} Engram does not support DBO or "
                 "microbatching. "
@@ -1855,6 +1884,20 @@ class VllmConfig:
                 self.scheduler_config.async_scheduling = False
             else:
                 self.scheduler_config.async_scheduling = True
+
+        if (
+            self.kv_transfer_config
+            and self.kv_transfer_config.enable_early_recv
+            and (
+                executor_backend not in ("mp", "uni")
+                or self.parallel_config.nnodes_within_dp != 1
+                or not self.kv_transfer_config.is_kv_consumer
+            )
+        ):
+            raise ValueError(
+                "enable_early_recv requires a KV consumer with the uni executor "
+                "or same-node mp workers."
+            )
 
         if self.parallel_config.disable_nccl_for_dp_synchronization is None:
             if self.scheduler_config.async_scheduling:
@@ -2243,6 +2286,7 @@ class VllmConfig:
 
         self._validate_profiler_config()
         self._validate_batch_sharded_sampling()
+        self._validate_vocab_sharded_sampling()
         self._validate_adaptive_verification()
 
         # Re-compute compile ranges after platform-specific config updates
@@ -2342,6 +2386,7 @@ class VllmConfig:
                 supported_backends = [
                     "deepep_low_latency",
                     "deepep_high_throughput",
+                    "flashinfer_rdma",
                     "nixl_ep",
                     "mooncake_ep",
                 ]
@@ -2488,14 +2533,15 @@ class VllmConfig:
                     value,
                 )
         # Log the custom passes that are enabled
-        self.compilation_config.pass_config.log_enabled_passes()
+        self.compilation_config.log_enabled_passes()
         self.num_hash_lookahead_tokens = self._resolve_num_hash_lookahead_tokens()
 
     def _set_max_num_scheduled_tokens(self):
         """In most cases, the scheduler may schedule a batch with as many tokens as the
         worker is configured to handle.
         """
-        if self.speculative_config is not None:
+        spec = self.runner_speculative_config
+        if spec is not None:
             max_num_batched_tokens = self.scheduler_config.max_num_batched_tokens
             if self.scheduler_config.max_num_scheduled_tokens is None:
                 self.scheduler_config.max_num_scheduled_tokens = max_num_batched_tokens
@@ -2509,14 +2555,20 @@ class VllmConfig:
                     " to accommodate the additional draft token slots, or decrease"
                     " num_speculative_tokens."
                 )
-            if self.scheduler_config.max_num_scheduled_tokens < 8192:
+            max_num_seqs = self.scheduler_config.max_num_seqs
+            decode_len = 1 + self.num_scheduled_spec_tokens
+            if (
+                self.scheduler_config.max_num_scheduled_tokens
+                < max_num_seqs * decode_len
+            ):
                 logger.warning_once(
-                    "max_num_scheduled_tokens is set to"
-                    f" {self.scheduler_config.max_num_scheduled_tokens} based on"
-                    " the speculative decoding settings. This may lead to suboptimal"
-                    " performance. Consider increasing max_num_batched_tokens to"
-                    " accommodate the additional draft token slots, or decrease"
-                    " num_speculative_tokens.",
+                    "max_num_scheduled_tokens=%d holds fewer than max_num_seqs=%d "
+                    "decodes of %d tokens, so full decode batches are split. "
+                    "Increase max_num_batched_tokens or decrease "
+                    "num_speculative_tokens.",
+                    self.scheduler_config.max_num_scheduled_tokens,
+                    max_num_seqs,
+                    decode_len,
                 )
 
             # num_lookahead_tokens is at least every method's per-request draft
@@ -2528,7 +2580,6 @@ class VllmConfig:
                     f" Got {max_num_batched_tokens=} and"
                     f" num_lookahead_tokens={self.num_lookahead_tokens}."
                 )
-            spec = self.speculative_config
             max_draft_seqs = spec.speculator_config.max_num_draft_seqs(
                 max_num_batched_tokens
             )
@@ -3415,6 +3466,9 @@ class VllmConfig:
         if self.parallel_config.enable_batch_sharded_sampling:
             unsupported.append("batch-sharded sampling")
 
+        if self.parallel_config.enable_vocab_sharded_sampling:
+            unsupported.append("vocab-sharded sampling")
+
         if self.parallel_config.use_ubatching:
             unsupported.append("microbatching")
 
@@ -3623,6 +3677,37 @@ class VllmConfig:
                 f"{'; '.join(blockers)}."
             )
 
+    def _validate_vocab_sharded_sampling(self) -> None:
+        """Validate `enable_vocab_sharded_sampling` against the rest of the config."""
+        if not self.parallel_config.enable_vocab_sharded_sampling:
+            self.parallel_config.enable_vocab_sharded_sampling = False
+            return
+
+        blockers: list[str] = []
+        tp_size = self.parallel_config.tensor_parallel_size
+        if tp_size <= 1:
+            blockers.append("tensor_parallel_size is 1, so there is nothing to shard")
+        if self.parallel_config.enable_batch_sharded_sampling:
+            blockers.append("mutually exclusive with enable_batch_sharded_sampling")
+        if self.lora_config is not None:
+            target_modules = self.lora_config.target_modules
+            targets_lm_head = target_modules is None or any(
+                target == "lm_head" or target.endswith(".lm_head")
+                for target in target_modules
+            )
+            if targets_lm_head:
+                blockers.append(
+                    "does not support LoRA targeting lm_head (requires TP gather)"
+                )
+
+        if blockers:
+            raise ValueError(
+                "Vocab-sharded sampling was explicitly enabled via "
+                "the --enable-vocab-sharded-sampling flag, but is not supported "
+                "in this configuration for the following reason(s): "
+                f"{'; '.join(blockers)}."
+            )
+
     def _raise_dbo_thresholds_for_spec_decode(self) -> None:
         """The speculative counterpart of ParallelConfig's DBO threshold check.
 
@@ -3669,8 +3754,14 @@ class VllmConfig:
             or model_config.is_encoder_decoder
         ):
             unsupported.append("dual batch overlap with multimodal models")
-        if model_config is not None and model_config.is_hybrid:
-            unsupported.append("dual batch overlap with hybrid models")
+        if (
+            model_config is not None
+            and model_config.is_hybrid
+            and parallel_config.data_parallel_size > 1
+        ):
+            # A single rank splits on request boundaries, keeping each request's
+            # recurrent state in one microbatch; DP ranks split mid-request.
+            unsupported.append("dual batch overlap with hybrid models across DP ranks")
         if self.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE:
             # DBO captures FULL graphs only.
             unsupported.append("dual batch overlap with PIECEWISE CUDA graphs")
@@ -3740,6 +3831,58 @@ class VllmConfig:
                     f"{', '.join(unsupported)}"
                 )
 
+    def will_auto_resolve_cp_interleave_size(self) -> bool:
+        """Whether `adjust_dcp_kv_cache_interleave_size` will auto-resolve
+        `cp_kv_cache_interleave_size` to the local DCP-sharded block size."""
+        kv_transfer_config = getattr(self, "kv_transfer_config", None)
+        parallel_config = getattr(self, "parallel_config", None)
+        if (
+            kv_transfer_config is None
+            or not kv_transfer_config.is_kv_transfer_instance
+            or parallel_config is None
+            or parallel_config.decode_context_parallel_size <= 1
+            or not getattr(
+                parallel_config, "_allow_auto_resolve_cp_interleave_size", True
+            )
+        ):
+            return False
+        if kv_transfer_config.has_connector("MoRIIOConnector"):
+            # MoRIIO copies each group of interleaved tokens separately. ROCm's
+            # MLA backend needs interleave 1 for speculative decoding with DCP.
+            return (
+                getattr(self, "speculative_config", None) is None
+                and getattr(parallel_config, "dcp_kv_cache_interleave_size", 1) <= 1
+            )
+        return kv_transfer_config.has_connector("NixlPullConnector")
+
+    def estimated_cp_kv_cache_interleave_size(self) -> int:
+        """Pre-resolution estimate of `cp_kv_cache_interleave_size`.
+
+        The final value is resolved post-load in
+        `adjust_dcp_kv_cache_interleave_size` once every worker's KV cache
+        groups exist. Load-time consumers that size workspaces or select
+        interleave-sensitive paths before KV cache initialization use this
+        estimate so they account for NIXL/MoRIIO P/D + DCP auto-resolution.
+        """
+        parallel_config = self.parallel_config
+        interleave = parallel_config.cp_kv_cache_interleave_size
+        kv_transfer_config = getattr(self, "kv_transfer_config", None)
+        if (
+            kv_transfer_config is not None
+            and kv_transfer_config.is_kv_transfer_instance
+            and parallel_config.decode_context_parallel_size > 1
+        ):
+            interleave = max(
+                interleave,
+                getattr(parallel_config, "dcp_kv_cache_interleave_size", 1),
+            )
+        if VllmConfig.will_auto_resolve_cp_interleave_size(self):
+            cache_config = getattr(self, "cache_config", None)
+            block_size = getattr(cache_config, "block_size", None)
+            if block_size is not None:
+                interleave = max(interleave, block_size)
+        return interleave
+
     def adjust_dcp_kv_cache_interleave_size(
         self, kv_cache_groups: list["KVCacheGroup"]
     ) -> None:
@@ -3771,27 +3914,15 @@ class VllmConfig:
                 "deprecated when PCP is fully supported."
             )
 
-        if self.kv_transfer_config.has_connector("MoRIIOConnector"):
-            # MoRIIO copies each group of interleaved tokens separately. ROCm's
-            # MLA backend needs interleave 1 for speculative decoding with DCP.
-            if (
-                self.speculative_config is not None
-                or self.parallel_config.dcp_kv_cache_interleave_size > 1
-            ):
-                return
-            # Recurrent-state groups are not split by DCP and can have block
-            # sizes that do not divide the attention block size.
-            kv_cache_groups = [g for g in kv_cache_groups if g.dcp_sharded]
-            if not kv_cache_groups:
-                return
-        elif not self.kv_transfer_config.has_connector("NixlPullConnector"):
-            return
-        if not self.parallel_config._allow_auto_resolve_cp_interleave_size:
+        if not VllmConfig.will_auto_resolve_cp_interleave_size(self):
             return
 
-        # Get the kernel block_size, but don't use resolve_kv_cache_block_size to avoid
-        # scaling by dcp_size (we need the local block_size here).
-        local_block_size = min(g.block_size for g in kv_cache_groups)
+        # The local (unscaled) block of the caches DCP shards by token position;
+        # unsharded caches keep every token on every rank.
+        sharded_block_sizes = [g.block_size for g in kv_cache_groups if g.dcp_sharded]
+        if not sharded_block_sizes:
+            return
+        local_block_size = min(sharded_block_sizes)
         if self.parallel_config.cp_kv_cache_interleave_size != local_block_size:
             interleave = self.parallel_config.cp_kv_cache_interleave_size
             self.parallel_config.cp_kv_cache_interleave_size = local_block_size
@@ -3879,6 +4010,8 @@ class VllmConfig:
             "KimiLinearForCausalLM",
             "KimiK3ForConditionalGeneration",
             "KimiK31ForConditionalGeneration",
+            "Glm5NextForCausalLM",
+            "Glm5NextForConditionalGeneration",
         )
         is_kda_model = (
             self.model_config is not None

@@ -8,7 +8,10 @@ import torch.nn as nn
 
 from vllm.config import VllmConfig
 from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
-from vllm.v1.worker.gpu.spec_decode.dspark.utils import load_dspark_model
+from vllm.v1.worker.gpu.spec_decode.dspark.utils import (
+    build_dspark_draft_vllm_config,
+    load_dspark_model,
+)
 
 
 class Inkling2DSparkSpeculator(DSparkSpeculator):
@@ -42,7 +45,12 @@ class Inkling2DSparkSpeculator(DSparkSpeculator):
     def load_draft_model(
         self, target_model: nn.Module, target_attn_layer_names: set[str]
     ) -> nn.Module:
-        model = load_dspark_model(target_model, self.vllm_config)
+        self._draft_vllm_config = build_dspark_draft_vllm_config(self.vllm_config)
+        model = load_dspark_model(
+            target_model,
+            self.vllm_config,
+            draft_vllm_config=self._draft_vllm_config,
+        )
         model.attach_target(target_model.get_language_model())
         return model
 

@@ -19,6 +19,11 @@ Before using EP, you need to install the necessary dependencies. We are actively
 Builds using NCCL < 2.31 require the same NCCL version at runtime. Rebuild
 DeepEP after changing that version.
 
+For BF16 expert inputs with a hidden dimension divisible by 128,
+`VLLM_DEEPEP_V2_DISPATCH_DTYPE=fp8` sends FP8 values with one FP32 scale per
+128 channels and restores BF16 on receive. Other expert input formats and
+combine use their native paths. Set the same value on every EP rank.
+
 ### DeepEP GIN barrier patch diagnostics
 
 `tools/ep_kernels/install_python_libraries.sh` automatically applies the GIN

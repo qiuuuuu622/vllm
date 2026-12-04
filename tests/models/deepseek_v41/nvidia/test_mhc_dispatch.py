@@ -5,7 +5,8 @@ of them on SM80, those of up to `SM90_MHC_MAX_TOKENS` rows on SM90, none
 elsewhere; which deployments fuse the TP all-reduce into the boundaries, and
 up to how many rows on SM90; which SM80 deployments reduce at the boundaries
 with the two-shot kernel, and up to how many rows, with the MoE's top-k
-reduction where the MoE leaves it open."""
+reduction where the MoE leaves it open; which layers leave it open, and
+which open outputs the SM12x fused all-reduce takes."""
 
 from types import SimpleNamespace
 
@@ -24,7 +25,9 @@ def capability(monkeypatch):
             mhc,
             "current_platform",
             SimpleNamespace(
-                is_cuda=lambda: cuda, is_device_capability=lambda c: c == value
+                is_cuda=lambda: cuda,
+                is_device_capability=lambda c: c == value,
+                is_device_capability_family=lambda f: f == value // 10 * 10,
             ),
         )
         mhc.ampere_mhc_max_tokens.cache_clear()
@@ -38,6 +41,7 @@ def capability(monkeypatch):
     [
         (80, True, mhc.AMPERE_MHC_MAX_TOKENS),
         (90, True, mhc.SM90_MHC_MAX_TOKENS),
+        (120, True, mhc.SM12X_MHC_MAX_TOKENS),
         (100, True, 0),
         # A ROCm GPU can also report capability 9.x.
         (90, False, 0),
@@ -49,7 +53,7 @@ def test_ampere_mhc_max_tokens(capability, value, cuda, expected):
     assert mhc.use_ampere_mhc() == (expected > 0)
 
 
-@pytest.mark.parametrize("value", [80, 90])
+@pytest.mark.parametrize("value", [80, 90, 120])
 def test_boundary_rows(capability, value):
     capability(value)
     norm_weight = torch.ones(4096)
@@ -319,3 +323,76 @@ def test_sm90_fused_all_reduce_rows(capability, monkeypatch, over):
         reduce_results=True,
     )
     assert calls == (["all_reduce", "post_pre"] if over else ["fused"])
+
+
+@pytest.mark.parametrize(
+    ("rows", "ipc", "route_ids", "fused"),
+    [
+        (mhc.MOE_ALL_REDUCE_MAX_TOKENS, True, True, True),
+        (mhc.MOE_ALL_REDUCE_MAX_TOKENS + 1, True, True, False),
+        (8, False, True, False),
+        (8, True, False, False),
+    ],
+)
+def test_moe_all_reduce_paths(monkeypatch, rows, ipc, route_ids, fused):
+    """An open MoE output all-reduces in FlashInfer's fused PCIe IPC kernel up
+    to its rows; otherwise its partial is finalized in one kernel and the TP
+    group all-reduces it."""
+    from vllm.model_executor.layers.fused_moe.moe_output import (
+        MoEOutput,
+        UnfinalizedMoEOutput,
+    )
+
+    top_k, hidden = 6, 64
+    calls: list[str] = []
+    workspace = SimpleNamespace(all_reduce_moe=lambda *a: calls.append("fused"))
+    comm = SimpleNamespace(should_use=lambda x: True, workspace=workspace)
+    monkeypatch.setattr(
+        mhc,
+        "get_tp_group",
+        lambda: SimpleNamespace(
+            device_communicator=SimpleNamespace(
+                fi_pcie_ipc_ar_comm=comm if ipc else None
+            ),
+            all_reduce=lambda x: calls.append("all_reduce"),
+        ),
+    )
+    monkeypatch.setattr(mhc, "finalize_moe_output", lambda x: calls.append("finalize"))
+    routed = UnfinalizedMoEOutput(
+        gemm2_permuted=torch.zeros(rows * top_k, hidden),
+        expert_weights=torch.zeros(rows, top_k),
+        expanded_idx_to_permuted_idx=torch.zeros(rows, top_k, dtype=torch.int32),
+        route_major=True,
+        route_ids=torch.zeros(rows, top_k, dtype=torch.int32) if route_ids else None,
+    )
+    mhc.moe_all_reduce(
+        MoEOutput(routed=routed, shared_output=torch.zeros(rows, hidden))
+    )
+    assert calls == (["fused"] if fused else ["finalize", "all_reduce"])
+
+
+@pytest.mark.parametrize("sm12x", [False, True])
+def test_defer_moe_finalize(monkeypatch, sm12x):
+    """A layer leaves its MoE finalize to the next boundary unless that layer
+    is an Engram layer or the first replay layer, or it is token-parallel or
+    the last one; on SM12x those layers leave it to their own tail, elsewhere
+    (with the fused boundary kernels) they finalize it themselves."""
+    from vllm.models.deepseek_v41.nvidia import model
+
+    monkeypatch.setattr(model, "defers_every_moe_finalize", lambda: sm12x)
+
+    def layer(engram=None, token_parallel=False):
+        calls: list[bool] = []
+        ffn = SimpleNamespace(
+            calls=calls,
+            defer_finalize=lambda finalize_in_layer=False: calls.append(
+                finalize_in_layer
+            ),
+        )
+        return SimpleNamespace(engram=engram, token_parallel=token_parallel, ffn=ffn)
+
+    layers = [layer(token_parallel=True), layer(), layer(engram=object())]
+    layers += [layer(), layer(), layer()]
+    model.defer_moe_finalize(layers, layers[4], fuse_mhc_all_reduce=not sm12x)
+    own = [True] if sm12x else []
+    assert [lyr.ffn.calls for lyr in layers] == [own, own, [False], own, [False], own]

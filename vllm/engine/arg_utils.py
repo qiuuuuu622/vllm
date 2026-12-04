@@ -546,6 +546,9 @@ class EngineArgs:
     enable_batch_sharded_sampling: bool | None = (
         ParallelConfig.enable_batch_sharded_sampling
     )
+    enable_vocab_sharded_sampling: bool | None = (
+        ParallelConfig.enable_vocab_sharded_sampling
+    )
     enable_ep_weight_filter: bool = ParallelConfig.enable_ep_weight_filter
     moe_backend: MoEBackend = KernelConfig.moe_backend
     linear_backend: LinearBackend = KernelConfig.linear_backend
@@ -761,6 +764,12 @@ class EngineArgs:
     jit_monitor_verbose: bool = ObservabilityConfig.jit_monitor_verbose
     enable_mm_processor_stats: bool = ObservabilityConfig.enable_mm_processor_stats
     scheduling_policy: SchedulerPolicy = SchedulerConfig.policy
+    residual_sjf_max_wait_ms: int = SchedulerConfig.residual_sjf_max_wait_ms
+    residual_sjf_preempt_prefills: bool = SchedulerConfig.residual_sjf_preempt_prefills
+    residual_sjf_aged_budget_fraction: float = (
+        SchedulerConfig.residual_sjf_aged_budget_fraction
+    )
+    ttft_slo_s: float = SchedulerConfig.ttft_slo_s
     scheduler_cls: str | type[object] | None = SchedulerConfig.scheduler_cls
 
     pooler_config: PoolerConfig | None = ModelConfig.pooler_config
@@ -817,6 +826,13 @@ class EngineArgs:
     prefix_match_unit: int | None = get_field(CacheConfig, "prefix_match_unit")
     enable_mamba_shared_prefix_checkpoint: bool = (
         CacheConfig.enable_mamba_shared_prefix_checkpoint
+    )
+    decouple_ssm_kv_pages: bool = CacheConfig.decouple_ssm_kv_pages
+    ssm_state_pool_checkpoint_slots: int | None = get_field(
+        CacheConfig, "ssm_state_pool_checkpoint_slots"
+    )
+    ssm_state_pool_memory_fraction: float | None = get_field(
+        CacheConfig, "ssm_state_pool_memory_fraction"
     )
     replayssm_buffer_len: int = CacheConfig.replayssm_buffer_len
     use_replayssm: bool = CacheConfig.use_replayssm
@@ -1323,6 +1339,10 @@ class EngineArgs:
             **parallel_kwargs["enable_batch_sharded_sampling"],
         )
         parallel_group.add_argument(
+            "--enable-vocab-sharded-sampling",
+            **parallel_kwargs["enable_vocab_sharded_sampling"],
+        )
+        parallel_group.add_argument(
             "--enable-ep-weight-filter",
             **parallel_kwargs["enable_ep_weight_filter"],
         )
@@ -1453,6 +1473,18 @@ class EngineArgs:
         cache_group.add_argument(
             "--enable-mamba-shared-prefix-checkpoint",
             **cache_kwargs["enable_mamba_shared_prefix_checkpoint"],
+        )
+        cache_group.add_argument(
+            "--decouple-ssm-kv-pages",
+            **cache_kwargs["decouple_ssm_kv_pages"],
+        )
+        cache_group.add_argument(
+            "--ssm-state-pool-checkpoint-slots",
+            **cache_kwargs["ssm_state_pool_checkpoint_slots"],
+        )
+        cache_group.add_argument(
+            "--ssm-state-pool-memory-fraction",
+            **cache_kwargs["ssm_state_pool_memory_fraction"],
         )
         cache_group.add_argument(
             "--replayssm-buffer-len", **cache_kwargs["replayssm_buffer_len"]
@@ -1805,6 +1837,22 @@ class EngineArgs:
         # are no longer supported.
         scheduler_group.add_argument(
             "--scheduling-policy", **scheduler_kwargs["policy"]
+        )
+        scheduler_group.add_argument(
+            "--residual-sjf-max-wait-ms",
+            **scheduler_kwargs["residual_sjf_max_wait_ms"],
+        )
+        scheduler_group.add_argument(
+            "--residual-sjf-preempt-prefills",
+            **scheduler_kwargs["residual_sjf_preempt_prefills"],
+        )
+        scheduler_group.add_argument(
+            "--residual-sjf-aged-budget-fraction",
+            **scheduler_kwargs["residual_sjf_aged_budget_fraction"],
+        )
+        scheduler_group.add_argument(
+            "--ttft-slo-s",
+            **scheduler_kwargs["ttft_slo_s"],
         )
         scheduler_group.add_argument(
             "--enable-chunked-prefill",
@@ -2362,6 +2410,9 @@ class EngineArgs:
             enable_mamba_shared_prefix_checkpoint=(
                 self.enable_mamba_shared_prefix_checkpoint
             ),
+            decouple_ssm_kv_pages=self.decouple_ssm_kv_pages,
+            ssm_state_pool_checkpoint_slots=self.ssm_state_pool_checkpoint_slots,
+            ssm_state_pool_memory_fraction=self.ssm_state_pool_memory_fraction,
             replayssm_buffer_len=self.replayssm_buffer_len,
             use_replayssm=self.use_replayssm,
             kv_offloading_size=self.kv_offloading_size,
@@ -2628,6 +2679,7 @@ class EngineArgs:
             enable_hc_sp=self.enable_hc_sp,
             enable_expert_parallel=self.enable_expert_parallel,
             enable_batch_sharded_sampling=self.enable_batch_sharded_sampling,
+            enable_vocab_sharded_sampling=self.enable_vocab_sharded_sampling,
             enable_ep_weight_filter=self.enable_ep_weight_filter,
             all2all_backend=self.all2all_backend,
             enable_elastic_ep=self.enable_elastic_ep,
@@ -2721,6 +2773,10 @@ class EngineArgs:
             is_multimodal_model=model_config.is_multimodal_model,
             is_encoder_decoder=model_config.is_encoder_decoder,
             policy=self.scheduling_policy,
+            residual_sjf_max_wait_ms=self.residual_sjf_max_wait_ms,
+            residual_sjf_preempt_prefills=self.residual_sjf_preempt_prefills,
+            residual_sjf_aged_budget_fraction=self.residual_sjf_aged_budget_fraction,
+            ttft_slo_s=self.ttft_slo_s,
             scheduler_cls=self.scheduler_cls,
             long_prefill_token_threshold=self.long_prefill_token_threshold,
             long_prefill_token_threshold_adaptive=(

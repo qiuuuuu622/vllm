@@ -122,7 +122,7 @@ class DequantGatherKCacheKernel(
             _, num_workers, _ = cute.arch.grid_dim()
 
             # Prepare smem.
-            smem = cutlass.utils.SmemAllocator()
+            smem = cutlass.memory.SmemAllocator()
             s_kdata = smem.allocate_tensor(
                 Uint32,
                 cute.make_layout((data_dim // 4, num_warps, num_stages)),

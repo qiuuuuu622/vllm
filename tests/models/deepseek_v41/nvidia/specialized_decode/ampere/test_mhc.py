@@ -80,7 +80,7 @@ def _assert_bf16_close(got: torch.Tensor, want: torch.Tensor, atol: float):
     torch.testing.assert_close(got.float(), want.float(), rtol=2**-7, atol=atol)
 
 
-@pytest.mark.parametrize("rows", [1, 6, 48, 192])
+@pytest.mark.parametrize("rows", [1, 3, 6, 16, 17, 48, 192])
 @pytest.mark.parametrize("mode", ["post", "post_aux", "collapse", "first"])
 def test_post_collapse(rows, mode):
     from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import mhc
@@ -110,7 +110,7 @@ def test_post_collapse(rows, mode):
         assert ((mean - want_mean).abs() <= bound + 1e-6).all()
 
 
-@pytest.mark.parametrize("rows", [1, 6, 17, 48, 192])
+@pytest.mark.parametrize("rows", [1, 3, 6, 16, 17, 48, 192])
 @pytest.mark.parametrize("mode", ["post", "streams", "broadcast"])
 def test_coefficients(rows, mode):
     from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import mhc
@@ -230,3 +230,24 @@ def test_matches_stock_kernels(rows):
         )
         error = (ours[index].view(rows, -1) - stock[index].view(rows, -1)).abs()
         assert error.max().item() <= bound
+
+
+@pytest.mark.parametrize("rows", [1, 15, 33, 48])
+def test_coefficients_non_320_hidden(rows):
+    """`MMA_SLICE = 128` covers hidden sizes that are multiples of 128 but not
+    320 (such as 4096) with exact two-BF16-term equivalence."""
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import mhc
+
+    hidden = 4096
+    g = torch.Generator(device=DEVICE).manual_seed(rows)
+    residual = (torch.randn(rows, 4, hidden, device=DEVICE, generator=g) * 2).bfloat16()
+    fn = torch.randn(24, 4 * hidden, device=DEVICE, generator=g) * 0.02
+    scale = torch.rand(3, device=DEVICE, generator=g) + 0.5
+    base = torch.randn(24, device=DEVICE, generator=g) * 0.5
+    tail = (fn, scale, base, EPS, *SINKHORN)
+    got = mhc.mhc_coefficients(None, residual, None, None, *tail)
+    mma = mhc._uses_mma(mhc.HC, hidden)
+    terms = _projection_terms(fn) if mma else fn
+    want = reference.mhc_coefficients(None, residual, None, None, terms, *tail[1:])
+    for g_out, w_out in zip(got, want):
+        torch.testing.assert_close(g_out, w_out, rtol=0, atol=4e-6)

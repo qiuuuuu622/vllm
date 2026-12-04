@@ -72,8 +72,10 @@ from vllm.platforms import current_platform
 logger = init_logger(__name__)
 
 if TYPE_CHECKING:
+    from vllm.distributed.eplb.eplb_state import EplbLayerState
     from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
         SharedExperts,
+        SharedExpertsInput,
     )
 
 
@@ -207,7 +209,8 @@ def apply_moe_kernel(
     topk_ids: torch.Tensor,
     activation: MoEActivation,
     shared_experts: "SharedExperts | None" = None,
-    shared_experts_input: torch.Tensor | None = None,
+    shared_experts_input: "SharedExpertsInput | None" = None,
+    eplb_state: "EplbLayerState | None" = None,
 ) -> torch.Tensor:
     """Run a modular MoE kernel, keeping the experts' accumulation dtype.
 
@@ -231,6 +234,7 @@ def apply_moe_kernel(
             apply_router_weight_on_input=False,
             shared_experts=shared_experts,
             shared_experts_input=shared_experts_input,
+            eplb_state=eplb_state,
         )
         assert isinstance(result, torch.Tensor)
         return result
@@ -432,7 +436,8 @@ class NemotronShortcutMoEMethod(FusedMoEMethodBase):
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         shared_experts: "SharedExperts | None",
-        shared_experts_input: torch.Tensor | None,
+        shared_experts_input: "SharedExpertsInput | None",
+        eplb_state: "EplbLayerState | None" = None,
     ) -> torch.Tensor:
         assert self.moe_kernel is not None
         return apply_moe_kernel(
@@ -444,6 +449,7 @@ class NemotronShortcutMoEMethod(FusedMoEMethodBase):
             self.moe.activation,
             shared_experts,
             shared_experts_input,
+            eplb_state=eplb_state,
         )
 
 

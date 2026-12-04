@@ -141,8 +141,11 @@ def _maybe_force_spawn():
         os.environ["RAY_ADDRESS"] = ray.get_runtime_context().gcs_address
         reasons.append("In a Ray actor and can only be spawned")
 
-    # NUMA binding uses executable hijacking, which requires spawn.
-    if any(
+    # NUMA binding falls back to executable hijacking (which requires spawn)
+    # only on platforms that cannot bind affinity in-process after fork.
+    from vllm.utils.numa_utils import supports_in_process_numa_binding
+
+    if not supports_in_process_numa_binding() and any(
         arg.split("=", 1)[0].replace("_", "-")
         in ("--numa-bind", "--numa-bind-nodes", "--numa-bind-cpus")
         for arg in sys.argv

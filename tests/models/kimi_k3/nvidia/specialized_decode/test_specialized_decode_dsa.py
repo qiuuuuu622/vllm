@@ -3099,7 +3099,7 @@ def check_dcp_value(policy, layout, batch, q, lse_base_e):
     gathered_inputs = []
     for x in (rows, lse, live):
         full = x.new_empty(world, *x.shape)
-        dist.all_gather_into_tensor(full, x, group=group.device_group)
+        dist.all_gather_single(full, x, group=group.device_group)
         gathered_inputs.append(
             full[:, :, mine].float() if x is rows else full[:, :, mine]
         )

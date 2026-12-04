@@ -103,6 +103,8 @@ steps:
   source_file_dependencies:
   - tests/quantization/test_blackwell_moe.py
   - tests/quantization/test_keep_param_objects.py
+  - tests/quantization/test_humming_moe_padding.py
+  - tests/quantization/test_humming_moe_tuning.py
   - tests/model_executor/model_loader/test_reload_moe_kernels.py
   - tests/benchmarks/test_forward_cli.py
   - vllm/benchmarks/forward/
@@ -118,6 +120,7 @@ steps:
   - vllm/model_executor/layers/quantization/humming.py
   - vllm/model_executor/layers/quantization/online/
   - vllm/model_executor/layers/quantization/utils/flashinfer_fp4_moe.py
+  - vllm/model_executor/layers/quantization/utils/humming/
   - vllm/model_executor/utils.py
   - vllm/model_executor/model_loader/reload/
   - vllm/distributed/localization.py
@@ -127,6 +130,8 @@ steps:
       pytest -v -s
       tests/quantization/test_blackwell_moe.py
       tests/quantization/test_keep_param_objects.py
+      tests/quantization/test_humming_moe_padding.py
+      tests/quantization/test_humming_moe_tuning.py
       tests/model_executor/model_loader/test_reload_moe_kernels.py
       tests/benchmarks/test_forward_cli.py::test_bench_forward_muse_synthetic_routing
   mirror:

@@ -18,6 +18,7 @@ from vllm.model_executor.kernels.mhc.tilelang import (
 from vllm.model_executor.layers.fused_moe.moe_output import (
     MoEOutput,
     UnfinalizedMoEOutput,
+    finalize_moe_output,
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
@@ -71,18 +72,27 @@ AMPERE_MHC_MAX_TOKENS = 256
 # beat the stock boundary, whose projection runs on DeepGEMM's tensor-core
 # kernel, at 48 rows and lost from 96.
 SM90_MHC_MAX_TOKENS = 48
+# SM12x runs them up to this many rows, with the coefficients on tensor cores
+# (see ``_uses_mma``).
+SM12X_MHC_MAX_TOKENS = 48
 # The fused all-reduce is one-shot, as FlashInfer's MNNVL one-shot kernel,
 # which vLLM's all-reduce leaves for its two-shot one above 1 MiB of all
 # ranks' rows (MNNVL_ONE_SHOT_THRESHOLD): 12 rows of DSV4.1 at TP8. On H100 at
 # TP8 with five draft tokens the fused boundary takes 2.5% off a decode step
 # at 6 rows, and is 1.2% and 3.0% slower than the two-shot one at 24 and 48.
 SM90_MHC_ALL_REDUCE_MAX_TOKENS = 12
+# The most rows whose open MoE output the SM12x boundaries all-reduce
+# (`moe_all_reduce`): RTX PRO 6000 TP8 saves 1.6-4.6 us a boundary from 6 to
+# 48 rows over the separate top-k sum, shared add and all-reduce; decode
+# steps of 16 requests with five drafts each.
+MOE_ALL_REDUCE_MAX_TOKENS = 96
 
 
 @cache
 def ampere_mhc_max_tokens() -> int:
     """The most rows an mHC boundary takes the SM80 CuTe DSL kernels for:
-    all of them on SM80, small decode batches on SM90, none elsewhere."""
+    all of them on SM80, small decode batches on SM90 and SM12x, none
+    elsewhere."""
     # Imported here: the specialized_decode package imports this module.
     from ..specialized_decode.ampere import is_ampere
 
@@ -90,6 +100,8 @@ def ampere_mhc_max_tokens() -> int:
         return AMPERE_MHC_MAX_TOKENS
     if current_platform.is_cuda() and current_platform.is_device_capability(90):
         return SM90_MHC_MAX_TOKENS
+    if current_platform.is_cuda() and current_platform.is_device_capability_family(120):
+        return SM12X_MHC_MAX_TOKENS
     return 0
 
 
@@ -99,7 +111,7 @@ def use_ampere_mhc() -> bool:
 
 
 def supports_ampere_mhc_overlap(vllm_config: VllmConfig) -> bool:
-    """Whether FULL graphs on SM80 and SM90 compute the mHC coefficients on
+    """Whether FULL graphs on SM80, SM90 and SM12x compute the mHC coefficients on
     a side stream: only for a hidden size the SM80 kernels take (otherwise
     the TileLang kernels run in order), and not with micro-batching, which
     the single ticket workspace rules out."""
@@ -339,8 +351,8 @@ def mhc_all_reduce_max_tokens() -> int:
     """The most rows the fused all-reduce takes, and so the most a MoE may
     leave its top-k reduction to it for: `SM90_MHC_ALL_REDUCE_MAX_TOKENS`
     on SM90 (its boundaries up to `SM90_MHC_MAX_TOKENS` rows all-reduce
-    first), the two-shot kernel's on SM80, `MHC_OVERLAP_MAX_TOKENS` on
-    SM100."""
+    first), the two-shot kernel's on SM80, `MHC_OVERLAP_MAX_TOKENS` on SM100.
+    SM12x boundaries take any rows (`defers_every_moe_finalize`)."""
     if _ampere_all_reduce is not None:
         return min(ampere_mhc_max_tokens(), _ampere_all_reduce.capacity)
     if use_ampere_mhc():
@@ -423,6 +435,42 @@ def ampere_all_reduce_ready() -> bool:
     """Whether `init_ampere_all_reduce` has built the SM80 two-shot kernel
     (the target model does; its DSpark draft model reuses it)."""
     return _ampere_all_reduce is not None
+
+
+def defers_every_moe_finalize() -> bool:
+    """Whether every MoE layer leaves its routed top-k reduction and shared add
+    open, for any number of rows: on SM12x, where the next boundary or the
+    layer's own tail finalizes them (`moe_all_reduce`)."""
+    return current_platform.is_cuda() and (
+        current_platform.is_device_capability_family(120)
+    )
+
+
+def moe_all_reduce(x: MoEOutput) -> torch.Tensor:
+    """The TP all-reduce of a MoE output with its top-k reduction open: up to
+    `MOE_ALL_REDUCE_MAX_TOKENS` rows on FlashInfer's PCIe IPC workspace, which
+    forms each rank's partial (the route rows' FP32 weighted sum, rounded to
+    BF16, plus the shared row) in the kernel; else that partial in one kernel
+    (`finalize_moe_output`) and the TP group's all-reduce."""
+    routed = x.routed
+    assert isinstance(routed, UnfinalizedMoEOutput) and routed.route_major
+    shared = x.shared_output
+    assert shared is not None
+    comm = getattr(get_tp_group().device_communicator, "fi_pcie_ipc_ar_comm", None)
+    if (
+        comm is not None
+        and routed.route_ids is not None
+        and shared.shape[0] <= MOE_ALL_REDUCE_MAX_TOKENS
+        and comm.should_use(shared)
+        and hasattr(comm.workspace, "all_reduce_moe")
+    ):
+        return comm.workspace.all_reduce_moe(
+            routed.gemm2_permuted,
+            routed.expert_weights,
+            routed.route_ids,
+            shared,
+        )
+    return get_tp_group().all_reduce(finalize_moe_output(x))
 
 
 def boundary_all_reduce(x: torch.Tensor) -> torch.Tensor:
@@ -582,6 +630,15 @@ def mhc_shifted_post_pre(
     A MoE output left unfinalized is finalized inside the fused all-reduce.
     When stream is supplied, join it before consuming the returned coefficients.
     """
+    if (
+        isinstance(x, MoEOutput)
+        and _all_reduce_mhc is None
+        and _ampere_all_reduce is None
+    ):
+        # SM12x: the boundary all-reduces the open MoE output, then mixes the
+        # sum as any reduced sublayer output.
+        x = moe_all_reduce(x)
+        reduce_results = False
     if (
         _ampere_mhc(residual, norm_weight)
         and _all_reduce_mhc is not None

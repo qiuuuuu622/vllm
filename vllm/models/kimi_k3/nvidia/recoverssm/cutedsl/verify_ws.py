@@ -205,7 +205,7 @@ class KdaTcVerify2:
         warp, lane = tid // 32, tid % 32
         items = slots.shape[0] * H
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         a_tile = alloc(smem, cutlass.BFloat16, (K * K,), align=1024)
         b_hi = alloc(smem, cutlass.BFloat16, (K // 8 * B_KGROUP_BYTES // 2,), align=128)
         b_lo = alloc(smem, cutlass.BFloat16, (K // 8 * B_KGROUP_BYTES // 2,), align=128)

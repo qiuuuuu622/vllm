@@ -680,7 +680,22 @@ def test_pd_dcp_interleave_size_respects_explicit_settings(
             },
             manager_config=FullAttentionManager.config(),
             block_size=16,
-        )
+            dcp_sharded=True,
+        ),
+        # A cache every DCP rank keeps whole does not bound the interleave.
+        KVCacheGroup(
+            kv_cache_specs={
+                "tail.0": AttentionSpec(
+                    block_size=8,
+                    num_kv_heads=2,
+                    head_size=128,
+                    dtype=torch.float16,
+                    dcp_sharded=False,
+                )
+            },
+            manager_config=FullAttentionManager.config(),
+            block_size=8,
+        ),
     ]
     with caplog.at_level(logging.INFO):
         config.adjust_dcp_kv_cache_interleave_size(kv_cache_groups)
@@ -780,6 +795,54 @@ def test_empty_kv_cache_groups_preserve_dcp_interleave_size():
     config.adjust_dcp_kv_cache_interleave_size([])
 
     assert config.parallel_config.cp_kv_cache_interleave_size == 1
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    (
+        "connector",
+        "explicit_interleave",
+        "deprecated_interleave",
+        "with_spec",
+        "expected_auto",
+        "expected_estimate",
+    ),
+    [
+        ("NixlPullConnector", None, 1, False, True, 64),
+        ("NixlPullConnector", None, 1, True, True, 64),
+        ("NixlPullConnector", 1, 1, False, False, 1),
+        ("NixlPullConnector", 8, 1, False, False, 8),
+        ("MoRIIOConnector", None, 1, False, True, 64),
+        ("MoRIIOConnector", None, 1, True, False, 1),
+        ("MoRIIOConnector", None, 8, False, False, 8),
+        ("OffloadingConnector", None, 1, False, False, 1),
+    ],
+)
+def test_estimated_cp_kv_cache_interleave_size(
+    connector: str,
+    explicit_interleave: int | None,
+    deprecated_interleave: int,
+    with_spec: bool,
+    expected_auto: bool,
+    expected_estimate: int,
+):
+    cfg = SimpleNamespace(
+        cache_config=CacheConfig(block_size=64, enable_extensible_kv_cache=False),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector=connector, kv_role="kv_producer"
+        ),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=8,
+            decode_context_parallel_size=8,
+            cp_kv_cache_interleave_size=explicit_interleave or 1,
+            dcp_kv_cache_interleave_size=deprecated_interleave,
+            _allow_auto_resolve_cp_interleave_size=explicit_interleave is None,
+            distributed_executor_backend="mp",
+        ),
+        speculative_config=fake_speculative_config(method="mtp") if with_spec else None,
+    )
+    assert VllmConfig.will_auto_resolve_cp_interleave_size(cfg) is expected_auto
+    assert VllmConfig.estimated_cp_kv_cache_interleave_size(cfg) == expected_estimate
 
 
 def test_kv_offloading_does_not_skip_dcp_interleave_validation():
@@ -2687,7 +2750,9 @@ def test_engram_rejects_microbatching(architecture, explicit, enable_dbo, ubatch
             speculative_config=None,
             engram_config=EngramConfig(cpu_offload=False) if explicit else None,
             parallel_config=ParallelConfig(
-                enable_dbo=enable_dbo, ubatch_size=ubatch_size
+                enable_dbo=enable_dbo,
+                ubatch_size=ubatch_size,
+                data_parallel_size=2 if architecture == "DeepseekV41ForCausalLM" else 1,
             ),
         ),
     )
@@ -3472,6 +3537,96 @@ def test_dspark_draft_eplb_rejects_elastic_ep_unless_disabled(
         draft_enable_eplb=False,
     )
     assert not speculative_config.draft_enable_eplb
+
+
+@pytest.mark.skip_global_cleanup
+def test_apply_draft_eplb_overrides_reuses_config_when_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: True)
+    monkeypatch.setattr(current_platform, "supports_eplb", lambda: True)
+    target_model_config = _write_deepseek_v2_config(tmp_path / "target", 6)
+    draft_model_config = _write_deepseek_v2_config(tmp_path / "draft", 6)
+
+    # Matching target and draft EPLB settings must not detach parallel_config.
+    eplb_parallel = _eplb_parallel_config(6)
+    matching_spec = SpeculativeConfig(
+        method="eagle3",
+        model=draft_model_config.model,
+        num_speculative_tokens=1,
+        target_model_config=target_model_config,
+        target_parallel_config=eplb_parallel,
+    )
+    base_eplb_config = VllmConfig(
+        model_config=target_model_config,
+        parallel_config=eplb_parallel,
+        device_config=DeviceConfig(device="cpu"),
+        speculative_config=matching_spec,
+    )
+    draft_matching = matching_spec.apply_draft_eplb_overrides(base_eplb_config)
+    assert draft_matching is base_eplb_config
+    assert draft_matching.parallel_config is eplb_parallel
+
+    # Different draft redundant expert count detaches parallel_config.
+    diff_parallel = _eplb_parallel_config(6, draft_num_redundant_experts=2)
+    diff_spec = SpeculativeConfig(
+        method="eagle3",
+        model=draft_model_config.model,
+        num_speculative_tokens=1,
+        target_model_config=target_model_config,
+        target_parallel_config=diff_parallel,
+    )
+    base_diff_config = VllmConfig(
+        model_config=target_model_config,
+        parallel_config=diff_parallel,
+        device_config=DeviceConfig(device="cpu"),
+        speculative_config=diff_spec,
+    )
+    draft_diff = diff_spec.apply_draft_eplb_overrides(base_diff_config)
+    assert draft_diff is not base_diff_config
+    assert draft_diff.parallel_config is not diff_parallel
+    assert draft_diff.parallel_config.eplb_config.num_redundant_experts == 2
+    assert diff_parallel.eplb_config.num_redundant_experts == 6
+
+    # draft_enable_eplb=False detaches when target EPLB is enabled,
+    # and reuses the target config when target EPLB is already disabled.
+    opt_out_spec = SpeculativeConfig(
+        method="eagle3",
+        model=draft_model_config.model,
+        num_speculative_tokens=1,
+        target_model_config=target_model_config,
+        target_parallel_config=eplb_parallel,
+        draft_enable_eplb=False,
+    )
+    draft_opt_out = opt_out_spec.apply_draft_eplb_overrides(base_eplb_config)
+    assert draft_opt_out.parallel_config is not eplb_parallel
+    assert not draft_opt_out.parallel_config.enable_eplb
+    assert draft_opt_out.parallel_config.eplb_config.num_redundant_experts == 0
+    assert eplb_parallel.enable_eplb
+
+    no_eplb_parallel = ParallelConfig(
+        tensor_parallel_size=4,
+        enable_expert_parallel=True,
+        enable_eplb=False,
+        distributed_executor_backend="mp",
+    )
+    no_eplb_spec = SpeculativeConfig(
+        method="eagle3",
+        model=draft_model_config.model,
+        num_speculative_tokens=1,
+        target_model_config=target_model_config,
+        target_parallel_config=no_eplb_parallel,
+        draft_enable_eplb=False,
+    )
+    base_no_eplb_config = VllmConfig(
+        model_config=target_model_config,
+        parallel_config=no_eplb_parallel,
+        device_config=DeviceConfig(device="cpu"),
+        speculative_config=no_eplb_spec,
+    )
+    draft_no_eplb = no_eplb_spec.apply_draft_eplb_overrides(base_no_eplb_config)
+    assert draft_no_eplb is base_no_eplb_config
+    assert draft_no_eplb.parallel_config is no_eplb_parallel
 
 
 @pytest.mark.skip_global_cleanup

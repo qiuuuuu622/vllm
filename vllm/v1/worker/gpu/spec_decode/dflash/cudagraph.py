@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 import torch
+import torch.nn as nn
 
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -13,6 +14,7 @@ from vllm.v1.worker.gpu.attn_utils import (
 )
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cp_utils import prepare_dcp_local_seq_lens
+from vllm.v1.worker.gpu.cudagraph_regimes import resolve_model_from_capture_args
 from vllm.v1.worker.gpu.cudagraph_utils import (
     AttentionState,
     BatchExecutionDescriptor,
@@ -87,9 +89,13 @@ class DFlashCudaGraphManager(CudaGraphManager):
         causal: bool | Mapping[int, bool],
         prepare_forward: Callable[[int, dict[str, Any] | None], None],
         progress_bar_desc: str = "Capturing CUDA graphs",
+        set_query_len: Callable[[int], None] | None = None,
+        model: nn.Module | None = None,
+        breakpoints: Iterable[int] | None = None,
     ) -> None:
         """`prepare_forward(num_reqs, attn_metadata)` is captured ahead of the
-        query forward."""
+        query forward. `set_query_len(q)` is called before each forward with
+        the descriptor's tokens per request."""
 
         def create_forward_fn(
             desc: BatchExecutionDescriptor,
@@ -113,8 +119,11 @@ class DFlashCudaGraphManager(CudaGraphManager):
                 causal=causal,
             )
             attn_metadata, slot_mappings = attn_state
+            self._set_capture_attn_metadatas([(num_tokens, attn_metadata)])
 
             def forward(cg_mode: CUDAGraphMode) -> None:
+                if set_query_len is not None:
+                    set_query_len(num_tokens // num_reqs)
                 prepare_forward(num_reqs, attn_metadata)
                 forward_fn(
                     num_reqs,
@@ -127,4 +136,8 @@ class DFlashCudaGraphManager(CudaGraphManager):
 
             return forward
 
+        resolved_model = (
+            model if model is not None else resolve_model_from_capture_args(forward_fn)
+        )
+        self.configure_warmup_breakpoints(model=resolved_model, breakpoints=breakpoints)
         super().capture(create_forward_fn, progress_bar_desc)

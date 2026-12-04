@@ -32,6 +32,18 @@ from vllm.v1.worker.encoder_cudagraph_defs import (
 
 from .mm_preprocess import IMAGE, IMAGE_END, IMAGE_NEW_LINE
 
+
+def _span_source_index(types: torch.Tensor, n_rows: int) -> torch.Tensor:
+    """Per span slot, its row in `_span_source`: the next aligner row at IMAGE
+    slots, else `n_rows` + 0 / 1 / 2 for START / NEW_LINE / END."""
+    is_image = types == IMAGE
+    return torch.where(
+        is_image,
+        is_image.cumsum(0) - 1,
+        n_rows + (types == IMAGE_NEW_LINE).long() + 2 * (types == IMAGE_END).long(),
+    )
+
+
 if TYPE_CHECKING:
     from vllm.config.multimodal import MultiModalConfig
     from vllm.models.deepseek_v4.common.vision import (
@@ -64,22 +76,20 @@ class DeepseekV4VLEncoderCudaGraphMixin:
         self, image_embeds: torch.Tensor, types: torch.Tensor
     ) -> torch.Tensor:
         """Full image span: aligner rows at IMAGE slots, the learned
-        delimiter vectors at IMAGE_START/IMAGE_NEW_LINE/IMAGE_END."""
-        n_rows = image_embeds.shape[0]
-        is_image = types == IMAGE
-        src_idx = torch.where(
-            is_image,
-            is_image.cumsum(0) - 1,
-            n_rows + (types == IMAGE_NEW_LINE).long() + 2 * (types == IMAGE_END).long(),
-        )
+        delimiter vectors at IMAGE_START/IMAGE_NEW_LINE/IMAGE_END. One gather
+        whose index comes from the host-side `types`, so nothing syncs."""
+        src_idx = _span_source_index(types, image_embeds.shape[0])
         if src_idx.device != image_embeds.device:
             if src_idx.is_cpu:
                 src_idx = async_tensor_h2d(src_idx, image_embeds.device)
             else:
                 src_idx = src_idx.to(device=image_embeds.device, non_blocking=True)
+        return self._span_source(image_embeds)[src_idx]
+
+    def _span_source(self, rows: torch.Tensor) -> torch.Tensor:
+        """Aligner rows followed by the START, NEW_LINE and END vectors."""
         delims = torch.stack([self.image_start, self.image_newline, self.image_end])
-        src = torch.cat([image_embeds, delims.to(image_embeds.dtype)])
-        return src[src_idx]
+        return torch.cat([rows, delims.to(rows.dtype)])
 
     @staticmethod
     def _get_grid_list(mm_kwargs: dict[str, Any], key: str) -> list[list[int]]:

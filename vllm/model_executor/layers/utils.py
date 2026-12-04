@@ -690,6 +690,53 @@ def maybe_use_skinny_gemm(layer: torch.nn.Module) -> None:
         layer.use_skinny_gemm = True
 
 
+def cuda_ll_bf16_lm_head_impl(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
+        low_batch_bf16_lm_head,
+    )
+
+    out = low_batch_bf16_lm_head(x, weight, x.dtype)
+    if out is not None:
+        return out
+    return torch.nn.functional.linear(x, weight)
+
+
+def cuda_ll_bf16_lm_head_fake(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    return x.new_empty((*x.shape[:-1], weight.shape[0]))
+
+
+direct_register_custom_op(
+    op_name="cuda_ll_bf16_lm_head",
+    op_func=cuda_ll_bf16_lm_head_impl,
+    fake_impl=cuda_ll_bf16_lm_head_fake,
+)
+_cuda_ll_bf16_lm_head_op = eager_bypass_custom_op(
+    "cuda_ll_bf16_lm_head", cuda_ll_bf16_lm_head_impl
+)
+
+
+def maybe_use_ll_bf16_lm_head(layer: torch.nn.Module) -> None:
+    """Mark an unquantized BF16 LM head for SM12x low-batch `ll_bf16` dispatch
+    and register its shape with kernel warmup."""
+    from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
+        register_low_batch_shape,
+        supports_sm12x_ll_bf16_lm_head,
+    )
+
+    weight = layer.weight
+    if (
+        envs.VLLM_BATCH_INVARIANT
+        or weight.ndim != 2
+        or weight.dtype != torch.bfloat16
+        or getattr(layer, "bias", None) is not None
+    ):
+        return
+    n, k = int(weight.shape[0]), int(weight.shape[1])
+    if supports_sm12x_ll_bf16_lm_head(k, n):
+        layer.use_ll_bf16_lm_head = True
+        register_low_batch_shape(k, n, output_dtype=torch.bfloat16)
+
+
 def cuda_unquantized_gemm(
     layer: torch.nn.Module,
     x: torch.Tensor,
@@ -698,13 +745,11 @@ def cuda_unquantized_gemm(
 ) -> torch.Tensor:
     # The op picks the config from the token count at runtime, so the choice
     # stays out of the compiled graph.
-    if (
-        bias is None
-        and getattr(layer, "use_skinny_gemm", False)
-        and x.is_cuda
-        and x.dim() == 2
-    ):
-        return torch.ops.vllm.cuda_skinny_unquantized_gemm(x, weight)
+    if bias is None and x.is_cuda and x.dim() == 2:
+        if getattr(layer, "use_skinny_gemm", False):
+            return torch.ops.vllm.cuda_skinny_unquantized_gemm(x, weight)
+        if getattr(layer, "use_ll_bf16_lm_head", False):
+            return _cuda_ll_bf16_lm_head_op(x, weight)
     return torch.nn.functional.linear(x, weight, bias)
 
 

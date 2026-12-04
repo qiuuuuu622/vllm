@@ -52,7 +52,6 @@ from vllm.inputs import (
     TokensPrompt,
     tokens_input,
 )
-from vllm.logger import init_logger
 from vllm.parser import Parser, ParserManager
 from vllm.renderers import (
     BaseRenderer,
@@ -65,7 +64,6 @@ from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
     ChatTemplateContentFormatOption,
     ConversationMessage,
-    has_non_text_content,
 )
 from vllm.renderers.chat_utils.chat_template import has_request_chat_template
 from vllm.renderers.hf import (
@@ -79,10 +77,9 @@ from vllm.renderers.inputs.preprocess import (
     prompt_to_seq,
 )
 from vllm.renderers.metrics import observe_request_render_duration
+from vllm.renderers.prompt_reuse import pop_reused_prompt
 from vllm.utils.mistral import is_mistral_tokenizer, is_mistral_tool_parser
 from vllm.utils.mistral import mt as _mt
-
-logger = init_logger(__name__)
 
 if TYPE_CHECKING:
     from vllm.entrypoints.mcp.tool_server import ToolServer
@@ -116,61 +113,6 @@ def _extract_allowed_tools_from_mcp_requests(
             allowed_tools = None
         allowed_tools_map[tool.server_label] = allowed_tools
     return allowed_tools_map
-
-
-def _reused_prompt_token_ids(
-    request: Any, renderer: BaseRenderer, messages: list[Any] | None = None
-) -> list[int] | None:
-    """Pop prompt token ids forwarded for decode-side reuse, if any.
-
-    Disaggregated serving carries the prefill stage's ids in
-    `kv_transfer_params` so the decode stage can skip re-tokenizing. Removing
-    the key keeps the id list out of the engine's sampling metadata.
-
-    Returns None when token ids alone are not enough. For example, the
-    user may want the rendered prompt back, or may have sent media for
-    the model to see. In those cases, conversation is re-rendered instead.
-    Otherwise raises VLLMValidationError if the ids are malformed or out of
-    vocabulary.
-    """
-    kv = getattr(request, "kv_transfer_params", None)
-    if not isinstance(kv, dict):
-        return None
-    ids = kv.pop("prompt_token_ids", None)
-    if ids is None:
-        return None
-    if getattr(request, "echo", False):
-        logger.debug(
-            "Ignoring kv_transfer_params['prompt_token_ids']: "
-            "echo is set, so messages are rendered instead."
-        )
-        return None
-    if getattr(request, "return_prompt_text", False):
-        logger.debug(
-            "Ignoring kv_transfer_params['prompt_token_ids']: "
-            "return_prompt_text is set, so messages are rendered instead."
-        )
-        return None
-    if has_non_text_content(messages):
-        logger.debug(
-            "Ignoring kv_transfer_params['prompt_token_ids']: "
-            "messages have non-text content and are rendered instead."
-        )
-        return None
-    # bool is an int subclass, hence the exact type check.
-    if (
-        not isinstance(ids, list)
-        or not ids
-        or any(type(x) is not int or x < 0 for x in ids)
-    ):
-        raise VLLMValidationError(
-            "`kv_transfer_params['prompt_token_ids']` must be a non-empty list "
-            "of non-negative integers.",
-            parameter="kv_transfer_params.prompt_token_ids",
-        )
-    # The engine checks this too, but only after a streamed response starts.
-    renderer.validate_token_ids(ids, parameter="kv_transfer_params.prompt_token_ids")
-    return ids
 
 
 class OnlineRenderer:
@@ -225,8 +167,11 @@ class OnlineRenderer:
         self.supports_browsing = False
         self.supports_code_interpreter = False
 
-    def warmup(self) -> None:
-        self.renderer.warmup(
+    def warmup(self, *, multimodal: bool = True) -> None:
+        warmup = (
+            self.renderer.warmup if multimodal else self.renderer.warmup_chat_template
+        )
+        warmup(
             ChatParams(
                 chat_template=self.chat_template,
                 chat_template_content_format=self.chat_template_content_format,
@@ -259,11 +204,11 @@ class OnlineRenderer:
         Called directly by render_chat_request and delegated to by
         OpenAIServingChat.render_chat_request after its engine-aware checks.
 
-        Decode-side token reuse (ids forwarded in `kv_transfer_params`) is
+        Decode-side prompt reuse (forwarded in `kv_transfer_params`) is
         handled deeper, in `preprocess_chat` / `_make_request_with_harmony`,
-        so it skips only templating and tokenization while tool-choice
-        validation and `adjust_request` still run and the output is
-        detokenized (text-out).
+        so it skips only templating, tokenization and media processing while
+        tool-choice validation and `adjust_request` still run and the output
+        is detokenized (text-out).
         """
         render_start = time.perf_counter()
         tokenizer = self.renderer.tokenizer
@@ -362,6 +307,7 @@ class OnlineRenderer:
         skip_mm_cache: bool = False,
     ) -> ResponsesRenderResult | ErrorResponse:
         """Render a Responses request using only explicitly supplied history."""
+        render_start = time.perf_counter()
         template_error = self.validate_chat_template(
             request_chat_template=None,
             chat_template_kwargs=request.chat_template_kwargs,
@@ -426,6 +372,11 @@ class OnlineRenderer:
             tool_dicts=tool_dicts,
             parser=self.parser,
             skip_mm_cache=skip_mm_cache,
+        )
+        observe_request_render_duration(
+            cast(str, self.model_config.served_model_name),
+            "responses",
+            time.perf_counter() - render_start,
         )
         return self._responses_render_result(messages, engine_inputs)
 
@@ -617,12 +568,11 @@ class OnlineRenderer:
         tok_params: TokenizeParams | None = None,
     ):
         """Build Harmony (GPT-OSS) messages and engine prompt from a chat request."""
-        reuse_ids = _reused_prompt_token_ids(request, self.renderer)
-        if reuse_ids:
-            # Decode-side token reuse: feed the forwarded ids straight to the
+        reused_input = pop_reused_prompt(request, self.renderer)
+        if reused_input is not None:
+            # Decode-side reuse: feed the forwarded prompt straight to the
             # engine. Harmony has no adjust_request hook to preserve.
-            engine_input = tokens_input(reuse_ids, cache_salt=request.cache_salt)
-            return [], [engine_input]
+            return [], [reused_input]
 
         messages: list[OpenAIMessage] = []
 
@@ -896,16 +846,14 @@ class OnlineRenderer:
             default_mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
         )
 
-        reuse_ids = _reused_prompt_token_ids(request, renderer, messages)
-        if reuse_ids:
-            # Decode-side token reuse: feed the forwarded ids straight to the
-            # engine, skipping templating and tokenization. ``messages`` are not
-            # tokenized, so conversation is empty. The adjust_request tail below
-            # still runs.
+        reused_input = pop_reused_prompt(request, renderer, messages)
+        if reused_input is not None:
+            # Decode-side reuse: feed the forwarded prompt straight to the
+            # engine, skipping templating, tokenization and media processing.
+            # ``messages`` are not rendered, so conversation is empty. The
+            # adjust_request tail below still runs.
             conversation: list[ConversationMessage] = []
-            engine_input = tokens_input(
-                reuse_ids, cache_salt=getattr(request, "cache_salt", None)
-            )
+            engine_input = reused_input
         else:
             (conversation,), (engine_input,) = await renderer.render_chat_async(
                 [messages],

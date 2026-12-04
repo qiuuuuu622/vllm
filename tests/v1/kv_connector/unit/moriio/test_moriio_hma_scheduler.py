@@ -84,6 +84,9 @@ def restore_moriio_role():
     set_role(role)
 
 
+_DECODING = SimpleNamespace(single_token_output=False)
+
+
 class _FakeScheduler(moriio_connector.MoRIIOConnectorScheduler):  # type: ignore[name-defined]
     """Constructs a scheduler without the heavy real `__init__`; only the
     attributes read by the method under test are set."""
@@ -256,7 +259,7 @@ def _gate_vllm_config(
 def test_split_block_groups_separates_attention_and_mamba():
     sched = _FakeScheduler(_has_mamba=True, _attn_group_ids=[0], _mamba_group_ids=[1])
     block_ids = ([1, 2], [99])
-    attn, mamba = sched.split_block_groups(block_ids)
+    attn, mamba = sched.split_block_groups(block_ids, _DECODING)
     assert attn == [[1, 2]]
     assert mamba == [[99]]
 
@@ -292,7 +295,7 @@ def test_split_block_groups_ignores_transfer_disabled_group():
         _mamba_group_ids=mamba_groups,
         kv_cache_config=config,
     )
-    assert sched.split_block_groups(([1, 2], [70, 71], [99])) == (
+    assert sched.split_block_groups(([1, 2], [70, 71], [99]), _DECODING) == (
         [[1, 2]],
         [[99]],
     )
@@ -458,6 +461,7 @@ def test_glm5_next_mtp_read_pairs_every_group(external_tokens):
     producer = _glm5_next_mtp_scheduler("kv_producer")
     p_request = SimpleNamespace(
         request_id="req",
+        single_token_output=False,
         kv_transfer_params={"do_remote_decode": True, "transfer_id": "tx"},
         status=RequestStatus.FINISHED_LENGTH_CAPPED,
     )
@@ -587,7 +591,7 @@ def test_split_block_groups_preserves_multiple_mamba_groups():
         _mamba_group_ids=[1, 2],
     )
 
-    assert sched.split_block_groups(([1, 2], [40], [70])) == (
+    assert sched.split_block_groups(([1, 2], [40], [70]), _DECODING) == (
         [[1, 2]],
         [[40], [70]],
     )
@@ -721,7 +725,8 @@ def test_hybrid_write_clamps_attention_and_excludes_scratch_slots():
         _gate_vllm_config(read_mode=False, dcp_size=2), "engine", config
     )
     assert sched._clamp_to_prompt_blocks(
-        SimpleNamespace(num_prompt_tokens=9), [[10, 11, 12, 13], [1, 2, 3, 4]]
+        SimpleNamespace(num_prompt_tokens=9, single_token_output=False),
+        [[10, 11, 12, 13], [1, 2, 3, 4]],
     ) == [[11], [1, 2]]
 
 
@@ -738,7 +743,9 @@ def test_hybrid_write_resolves_current_state_instead_of_cached_block_ids():
         boundary_state_offloads={},
     )
     assert sched._get_write_blocks(
-        SimpleNamespace(request_id="req", num_prompt_tokens=9),
+        SimpleNamespace(
+            request_id="req", num_prompt_tokens=9, single_token_output=False
+        ),
         [[10, 11, 12], [1]],
         SimpleNamespace(kv_connector_block_state=state),
     ) == [[51], [31, 32]]
@@ -1059,13 +1066,13 @@ def test_split_block_groups_rejects_non_hybrid_use():
     sched = _FakeScheduler(_has_mamba=False)
 
     with pytest.raises(moriio_common.MoRIIOError, match="non-hybrid"):
-        sched.split_block_groups(([5, 6, 7],))
+        sched.split_block_groups(([5, 6, 7],), _DECODING)
 
 
 def test_split_block_groups_accepts_empty_abort_payload():
     sched = _FakeScheduler(_has_mamba=True)
 
-    assert sched.split_block_groups(()) == ([], [])
+    assert sched.split_block_groups((), _DECODING) == ([], [])
 
 
 def test_split_block_groups_keeps_only_running_state():
@@ -1074,7 +1081,7 @@ def test_split_block_groups_keeps_only_running_state():
         _attn_group_ids=[0],
         _mamba_group_ids=[1],
     )
-    assert sched.split_block_groups(([1], [40, 41])) == ([[1]], [[41]])
+    assert sched.split_block_groups(([1], [40, 41]), _DECODING) == ([[1]], [[41]])
 
 
 @pytest.mark.parametrize(
@@ -1095,7 +1102,7 @@ def test_split_block_groups_strips_dspark_scratch_slots(blocks, expected):
         _num_ssm_scratch_blocks=2,
     )
 
-    assert sched.split_block_groups(([1], blocks)) == ([[1]], [expected])
+    assert sched.split_block_groups(([1], blocks), _DECODING) == ([[1]], [expected])
 
 
 # --------------------------------------------------------------------------
@@ -1116,7 +1123,7 @@ def test_request_finished_all_groups_carries_attn_and_mamba_in_one_field():
     sched.request_finished = _fake_request_finished
     conn = _FakeConnector(sched)
 
-    request = SimpleNamespace(request_id="r0")
+    request = SimpleNamespace(request_id="r0", single_token_output=False)
     block_ids = ([10, 11], [42])
     delay_free, params = conn.request_finished_all_groups(request, block_ids)
 
@@ -1139,7 +1146,7 @@ def test_request_finished_all_groups_pure_attention_stays_grouped():
     conn = _FakeConnector(sched)
 
     delay_free, params = conn.request_finished_all_groups(
-        SimpleNamespace(request_id="r1"), ([7, 8],)
+        SimpleNamespace(request_id="r1", single_token_output=False), ([7, 8],)
     )
     # Main's HMA contract keeps pure-attention block ids grouped.
     assert params["remote_block_ids"] == ([7, 8],)
@@ -1181,6 +1188,7 @@ def _make_read_scheduler():
 def _make_read_request(remote_block_ids, num_prompt_tokens=2):
     return SimpleNamespace(
         request_id="req",
+        single_token_output=False,
         num_prompt_tokens=num_prompt_tokens,
         kv_transfer_params={
             "do_remote_prefill": True,

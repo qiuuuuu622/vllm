@@ -20,6 +20,11 @@ from vllm.utils.b12x import (
 )
 from vllm.utils.torch_utils import current_stream
 
+from ..decode_gemv import (
+    SM12X_BLOCK_FP8_DECODE_GEMV,
+    apply_decode_gemv,
+    attach_decode_gemv,
+)
 from .BlockScaledMMLinearKernel import (
     Fp8BlockScaledMMLinearKernel,
     FP8ScaledMMLinearLayerConfig,
@@ -47,7 +52,8 @@ def _run_b12x_fp8_block_scaled_mm(
 
 
 class B12xFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
-    """K128 block-FP8 linear through the native B12X SM120 dense GEMM."""
+    """K128 block-FP8 linear through the native B12X SM120 dense GEMM, with
+    decode steps of a few rows on the FP8 GEMV (`decode_gemv.py`)."""
 
     @classmethod
     def is_supported(
@@ -120,6 +126,25 @@ class B12xFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
                 _upcast_e8m0_to_fp32(weight_scale).contiguous(),
             )
         layer.b12x_warmup_provider = self
+        params = self._get_layer_params(layer)
+        attach_decode_gemv(
+            layer,
+            params.weight,
+            params.block_scale,
+            SM12X_BLOCK_FP8_DECODE_GEMV,
+            super().apply_weights,
+        )
+
+    def apply_weights(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        if bias is None and (out := apply_decode_gemv(layer, x)) is not None:
+            return out
+        return super().apply_weights(layer, x, bias, **kwargs)
 
     def get_b12x_warmup_unit(
         self,

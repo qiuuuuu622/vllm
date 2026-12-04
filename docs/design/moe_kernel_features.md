@@ -54,6 +54,12 @@ th {
     - A - Per activation token
     - T - Per tensor
 
+`flashinfer_nvlink_one_sided` releases its communication workspace during
+expert-parallel group teardown, before the process groups are destroyed.
+FlashInfer owns the shared workspace lifetime and frees its final reference.
+Custom integrations must finish outstanding GPU work and destroy the manager
+collectively while its CPU process group is still available.
+
 Modular kernels are supported by the following `FusedMoEMethodBase` classes.
 
 - [`ModelOptFp8MoEMethod`][vllm.model_executor.layers.quantization.modelopt.ModelOptFp8MoEMethod]

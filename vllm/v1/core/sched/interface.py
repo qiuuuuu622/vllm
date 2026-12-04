@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     from vllm.config.kv_events import KVEventsConfig
     from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorBase
     from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorBase_V1
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
     from vllm.v1.engine import EngineCoreOutputs
     from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -175,6 +176,19 @@ class SchedulerInterface(ABC):
             already finished.
 
         """
+        raise NotImplementedError
+
+    def build_early_kv_load_meta(
+        self, scheduler_output: "SchedulerOutput"
+    ) -> "KVConnectorMetadata | None":
+        """Split the step's async KV loads off so the workers can start them
+        before reaching the step (see `KVTransferConfig.enable_early_recv`).
+        Call before the step is sent to the workers."""
+        raise NotImplementedError
+
+    def add_finished_recving(self, request_ids: set[str]) -> None:
+        """Mark remote KV loads finished before the step output reports them,
+        so the requests can run in the next schedule()."""
         raise NotImplementedError
 
     @abstractmethod

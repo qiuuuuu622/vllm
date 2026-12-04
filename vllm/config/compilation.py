@@ -697,22 +697,24 @@ class CompilationConfig:
 
     cudagraph_decoder_replay: bool = True
     """Run the decoder replay layers of YOCO models (e.g. DeepSeek-V4.1) in CUDA
-    graphs of their own, and trim them in PIECEWISE graph steps. Requires
-    breakable PIECEWISE graphs; off under LoRA, prompt embeddings and non-first
-    PP ranks."""
+    graphs of their own, in eager steps (DBO microbatches excepted) and
+    PIECEWISE graph steps, and trim them in PIECEWISE graph steps. Requires
+    breakable CUDA graphs; off with enforce_eager, under LoRA, prompt embeddings
+    and on non-first PP ranks."""
 
     decoder_replay_cudagraph_capture_sizes: list[int] = field(default_factory=list)
     """Decoder replay CUDA graph sizes for YOCO models (e.g. DeepSeek-V4.1), at
     most max_num_batched_tokens. If empty: the powers of two below
     sliding_window, then multiples of sliding_window up to
-    min(max_cudagraph_capture_size, max_num_seqs * sliding_window), coarser past
+    max_num_seqs * sliding_window (capped by max_num_batched_tokens, and by
+    max_cudagraph_capture_size when the model has CUDA graphs), coarser past
     16 * sliding_window. Larger replay batches run eagerly."""
 
     decoder_replay_trim_threshold: int = Field(default=768, ge=0)
     """For YOCO models (e.g. DeepSeek-V4.1), PIECEWISE graphs with at least this
     many padded tokens trim the decoder replay batch; must exceed the replay
     window (128), below which nothing trims. Independent of the replay graph
-    capture sizes; eager steps still trim."""
+    capture sizes; eager steps and token-parallel graphs still trim."""
 
     # Inductor capture
     compile_sizes: list[int | str] | None = None
@@ -834,11 +836,11 @@ class CompilationConfig:
     None (default): the request-count grid up to
     `max_decode_cudagraph_capture_requests`.
 
-    With adaptive verification, the target model's decode batches mix query
-    lengths, so they take token-keyed FULL graphs instead: the token-count grid
-    up to `max_decode_cudagraph_capture_requests * (1 + num_speculative_tokens)`
-    tokens, within `max_decode_cudagraph_capture_tokens`. These request counts
-    then set the draft decode graphs alone."""
+    With adaptive verification, the target model's decode batches that mix
+    query lengths take token-keyed FULL graphs instead: the token-count grid up
+    to `max_decode_cudagraph_capture_requests * (1 + num_speculative_tokens)`
+    tokens, within `max_decode_cudagraph_capture_tokens`. Its uniform decode
+    batches, which verify every draft, still take these request counts."""
     max_decode_cudagraph_capture_requests: int | None = Field(default=None, ge=0)
     """Largest request count of a decode CUDA graph; with adaptive verification
     it also bounds the verify graphs' tokens (see
@@ -950,6 +952,8 @@ class CompilationConfig:
     """custom ops that are enabled"""
     disabled_custom_ops: Counter[str] = field(default_factory=Counter, init=False)
     """custom ops that are disabled"""
+    default_custom_ops: set[str] = field(default_factory=set, init=False)
+    """custom ops that `enable_custom_op_by_default` enabled"""
     traced_files: set[Path] = field(default_factory=set, init=False)
     """files that are traced for compilation"""
     compilation_time: float = field(default=0.0, init=False)
@@ -1014,6 +1018,7 @@ class CompilationConfig:
             "encoder_compilation_time",
             "enabled_custom_ops",
             "disabled_custom_ops",
+            "default_custom_ops",
             "static_forward_context",
             "cudagraph_copy_inputs",
         }
@@ -1025,6 +1030,7 @@ class CompilationConfig:
             "static_forward_context": True,
             "enabled_custom_ops": True,
             "disabled_custom_ops": True,
+            "default_custom_ops": True,
             "compilation_time": True,
             "encoder_compilation_time": True,
             "traced_files": True,
@@ -1135,6 +1141,11 @@ class CompilationConfig:
                 InductorPass,
             )
         for k, v in self.inductor_passes.items():
+            from vllm.compilation.passes.inductor_pass import (
+                CallableInductorPass,
+                InductorPass,
+            )
+
             if not isinstance(v, str):
                 assert callable(v), f"pass {k} should be callable or a qualified name"
                 self.inductor_compile_config[k] = (
@@ -1489,6 +1500,12 @@ class CompilationConfig:
         # Inductor partition case
         return self.backend == "inductor" and self.mode != CompilationMode.NONE
 
+    def log_enabled_passes(self) -> None:
+        """Log enabled custom fusion passes when VllmBackend compilation runs them."""
+        if self.mode != CompilationMode.VLLM_COMPILE or self.backend == "eager":
+            return
+        self.pass_config.log_enabled_passes()
+
     def custom_op_log_check(self):
         """This method logs the enabled/disabled custom ops and checks that the
         passed custom_ops field only contains relevant ops.
@@ -1513,7 +1530,10 @@ class CompilationConfig:
 
             # check if op name exists in model
             op_name = op[1:]
-            if op_name not in all_ops_in_model:
+            if (
+                op_name not in all_ops_in_model
+                and op_name not in self.default_custom_ops
+            ):
                 from vllm.model_executor.custom_op import op_registry
 
                 # Does op exist at all or is it just not present in this model?
@@ -1573,6 +1593,7 @@ class CompilationConfig:
         """
         if f"+{op}" not in self.custom_ops and f"-{op}" not in self.custom_ops:
             self.custom_ops.append(f"+{op}")
+            self.default_custom_ops.add(op)
 
     def resolve_cudagraph_mode_and_sizes(
         self,

@@ -68,6 +68,10 @@ class SpeculatorConfig:
     # Its context KV is projected from the target's hidden states, so it supports
     # `prefill_context_kv_only` and drafts read only its sliding-window tail.
     projects_context_kv: ClassVar[bool] = False
+    # All persistent prompt state the drafter needs is in the target's KV
+    # cache. It can still use step-local target outputs or write draft slots
+    # on decode. A context-KV-only producer can omit this speculator.
+    uses_only_target_kv_for_context: ClassVar[bool] = False
 
     # --- SpeculativeConfig setup ---
 
@@ -245,7 +249,7 @@ class DraftModelSpeculatorConfig(SpeculatorConfig):
             trust_remote_code=target.trust_remote_code,
             allowed_local_media_path=target.allowed_local_media_path,
             allowed_media_domains=target.allowed_media_domains,
-            dtype=target.dtype,
+            dtype=spec.dtype if spec.dtype is not None else target.dtype,
             seed=target.seed,
             revision=spec.revision,
             code_revision=spec.code_revision,

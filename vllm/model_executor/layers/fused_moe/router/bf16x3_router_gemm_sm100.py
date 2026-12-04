@@ -141,7 +141,7 @@ class Sm100BF16x3RouterGemm:
         M, _ = W_tma.tma_tensor.shape
         k_tiles = cute.ceil_div(K, BK)
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         sX = smem.allocate_tensor(
             BFloat16,
             X_tma.smem_layout.outer,

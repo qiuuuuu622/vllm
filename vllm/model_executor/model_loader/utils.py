@@ -526,7 +526,14 @@ def _register_processed_tensors(
 
 
 def _materialize_remaining_meta_tensors(model: nn.Module, device: torch.device) -> None:
-    """Allocate tensors the daemon did not provide (left uninitialized)."""
+    """Allocate tensors the daemon did not provide (left uninitialized).
+
+    Also materializes plain meta `torch.Tensor` attributes (such as unbound
+    `self.kv_cache = torch.tensor([])` placeholders on attention/indexer layers)
+    in place via `swap_tensors` so shared references stay aliased and custom
+    ops during `profile_run()` dispatch to the target device instead of meta.
+    """
+    materialized_ids: set[int] = set()
     for module_name, module in model.named_modules():
         for leaf, param in list(module._parameters.items()):
             if param is not None and param.device.type == "meta":
@@ -541,3 +548,12 @@ def _materialize_remaining_meta_tensors(model: nn.Module, device: torch.device) 
         for leaf, buffer in list(module._buffers.items()):
             if buffer is not None and buffer.device.type == "meta":
                 module._buffers[leaf] = torch.empty_like(buffer, device=device)
+        for attr in module.__dict__.values():
+            if (
+                isinstance(attr, torch.Tensor)
+                and not isinstance(attr, nn.Parameter)
+                and attr.device.type == "meta"
+                and id(attr) not in materialized_ids
+            ):
+                torch.utils.swap_tensors(attr, torch.empty_like(attr, device=device))
+                materialized_ids.add(id(attr))

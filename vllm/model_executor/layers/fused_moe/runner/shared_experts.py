@@ -2,15 +2,18 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Callable
 from enum import IntEnum
+from typing import Any, TypeAlias
 
 import torch
 
 import vllm.envs as envs
 from vllm.config import get_current_vllm_config_or_none
 from vllm.logger import init_logger
+from vllm.model_executor.kernels.l2_prefetch import L2Prefetch
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
 )
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import (
     aux_stream,
@@ -21,6 +24,8 @@ from vllm.v1.worker.ubatching import (
 )
 
 logger = init_logger(__name__)
+
+SharedExpertsInput: TypeAlias = torch.Tensor | QuantizedActivation
 
 
 class SharedExpertsOrder(IntEnum):
@@ -57,6 +62,13 @@ class SharedExperts(torch.nn.Module):
         self._moe_config = moe_config
 
         self._mk_can_overlap_shared_experts = mk_can_overlap_shared_experts
+        # Modules executed right after this MoE layer (e.g. next layer's
+        # attention); their weights are staged in L2 during EP combine.
+        self.prefetch_after: tuple[torch.nn.Module, ...] = ()
+        # Optional next-layer EPLB state whose lookup tables are staged
+        # alongside `prefetch_after` so routing staging hits L2.
+        self.prefetch_after_eplb: Any = None
+        self._prefetch_after_table: L2Prefetch | None = None
 
         # With fully-sharded LoRA the shared experts' LoRA layers issue TP
         # collectives themselves, so they must not run on the aux stream
@@ -82,6 +94,37 @@ class SharedExperts(torch.nn.Module):
                 self._input_ready_event = [torch.cuda.Event(), torch.cuda.Event()]
                 self._output_ready_event = [torch.cuda.Event(), torch.cuda.Event()]
 
+    def weights(self) -> list[torch.Tensor]:
+        """The shared experts' parameters, in the order their GEMMs read them."""
+        return list(self._layer.parameters())
+
+    def prefetch_after_table(self) -> L2Prefetch | None:
+        """One-launch L2 prefetch table for `prefetch_after` weights.
+
+        Built lazily on the first eager call once weights are finalized.
+        """
+        if self._prefetch_after_table is None:
+            eplb_state = getattr(self, "prefetch_after_eplb", None)
+            if not self.prefetch_after and eplb_state is None:
+                return None
+            params = [
+                p for m in self.prefetch_after for p in m.parameters() if p.is_cuda
+            ]
+            if eplb_state is not None:
+                for attr in (
+                    "logical_to_physical_map",
+                    "logical_replica_count",
+                    "expert_load_view",
+                    "should_record_tensor",
+                ):
+                    t = getattr(eplb_state, attr, None)
+                    if isinstance(t, torch.Tensor) and t.is_cuda:
+                        params.append(t)
+            if not params or torch.cuda.is_current_stream_capturing():
+                return None
+            self._prefetch_after_table = L2Prefetch(params, params[0].device)
+        return self._prefetch_after_table
+
     # TODO(bnell): Hack for elastic_ep. Get rid of this
     def _set_moe_config(self, new_moe_config: FusedMoEConfig):
         self.moe_config = new_moe_config
@@ -106,6 +149,7 @@ class SharedExperts(torch.nn.Module):
             "allgather_reducescatter",
             "deepep_v2",
             "flashinfer_nvlink_one_sided",
+            "flashinfer_ep_low_latency",
         )
 
         parallel_config = self._moe_config.moe_parallel_config
@@ -119,7 +163,7 @@ class SharedExperts(torch.nn.Module):
 
     def _determine_shared_experts_order(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: SharedExpertsInput,
     ) -> SharedExpertsOrder:
         if self._disable_shared_experts_overlap:
             return SharedExpertsOrder.NO_OVERLAP
@@ -127,11 +171,15 @@ class SharedExperts(torch.nn.Module):
         if self._mk_can_overlap_shared_experts():
             return SharedExpertsOrder.MK_INTERNAL_OVERLAPPED
 
+        num_tokens = (
+            hidden_states.orig_shape[0]
+            if isinstance(hidden_states, QuantizedActivation)
+            else hidden_states.shape[0]
+        )
         should_run_shared_in_aux_stream = (
             current_platform.is_cuda_alike()
             and self._stream is not None
-            and hidden_states.shape[0]
-            <= envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD
+            and num_tokens <= envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD
         )
 
         if should_run_shared_in_aux_stream:
@@ -139,7 +187,7 @@ class SharedExperts(torch.nn.Module):
         else:
             return SharedExpertsOrder.NO_OVERLAP
 
-    def maybe_forward_async(self, shared_experts_input: torch.Tensor) -> bool:
+    def maybe_forward_async(self, shared_experts_input: SharedExpertsInput) -> bool:
         """Enqueue shared experts on the aux stream without waiting for them.
 
         Returns true if the shared experts were enqueued, false otherwise. Call
@@ -178,7 +226,7 @@ class SharedExperts(torch.nn.Module):
 
     def forward(
         self,
-        shared_experts_input: torch.Tensor,
+        shared_experts_input: SharedExpertsInput,
         order: SharedExpertsOrder,
     ):
         experts_order = self._determine_shared_experts_order(shared_experts_input)

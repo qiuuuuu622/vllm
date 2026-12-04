@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, cast
 import torch
 
 from vllm.logger import init_logger
+from vllm.model_executor.warmup.scheduler import schedule_warmup_items_for_rank
 from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
@@ -127,29 +128,37 @@ def watermark_sample_warmup(worker: Worker) -> None:
             ),
         }
 
+        sorted_dtypes = sorted(dtypes, key=str)
         logger.info(
             "Warming up watermark sampler kernel (vocab=%d, keys=%d, dtypes=%s, "
             "skip_mask=%s).",
             vocab_size,
             len(keys),
-            [str(dtype) for dtype in dtypes],
+            [str(dtype) for dtype in sorted_dtypes],
             list(with_skip_mask),
         )
-        for dtype in dtypes:
-            logits = torch.zeros(
+        logits_by_dtype = {
+            dtype: torch.zeros(
                 (_NUM_WARMUP_TOKENS, vocab_size), dtype=dtype, device=device
             )
-            for key in keys:
-                for use_skip_mask in with_skip_mask:
-                    philox_gumbel_sample(
-                        logits,
-                        contexts,
-                        key,
-                        # Only the mixed path forwards the sampler's setting;
-                        # ``GumbelWatermarker._sample_watermarked`` launches
-                        # the mask-free variant with the fp32 default.
-                        use_fp64=use_skip_mask and sampler.use_fp64_gumbel,
-                        **(sampling_state if use_skip_mask else {}),
-                    )
+            for dtype in sorted_dtypes
+        }
+        variants = [
+            (dtype, key, use_skip_mask)
+            for dtype in sorted_dtypes
+            for key in keys
+            for use_skip_mask in with_skip_mask
+        ]
+        for dtype, key, use_skip_mask in schedule_warmup_items_for_rank(variants):
+            philox_gumbel_sample(
+                logits_by_dtype[dtype],
+                contexts,
+                key,
+                # Only the mixed path forwards the sampler's setting;
+                # `GumbelWatermarker._sample_watermarked` launches
+                # the mask-free variant with the fp32 default.
+                use_fp64=use_skip_mask and sampler.use_fp64_gumbel,
+                **(sampling_state if use_skip_mask else {}),
+            )
     except Exception:
         logger.warning("Skipping watermark sampler warmup.", exc_info=True)

@@ -67,15 +67,9 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
             self.vllm_config.get_decode_cudagraph_query_lens(
                 self.num_speculative_steps + 2
             ),
-            varlen_decode=self.enable_adaptive_verification,
+            varlen_decode=self.varlen_decode,
         )
         super().init_cudagraph_manager(cudagraph_mode)
-
-    @property
-    def attn_vllm_config(self) -> VllmConfig:
-        if self.speculative_config.kv_cache_dtype is not None:
-            return self._draft_vllm_config
-        return self.vllm_config
 
     def set_attn(
         self,
@@ -322,6 +316,7 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
         num_reqs = input_batch.num_reqs
         if num_speculative_tokens is None:
             num_speculative_tokens = self.num_speculative_steps
+        self.last_num_proposed_tokens = num_speculative_tokens
         skip_attn = dummy_run and skip_attn_for_dummy_run
         num_tokens_across_dp = (
             dp_sync_state.num_tokens_across_dp if dp_sync_state is not None else None
@@ -437,6 +432,13 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
                 return self.draft_tokens[:num_reqs]
             return self.draft_tokens[:num_reqs, :1]
 
+        if self._should_early_exit(
+            num_reqs, completed_steps=1, dummy_run=dummy_run, is_profile=is_profile
+        ):
+            self.draft_tokens[:num_reqs, 1:num_speculative_tokens].fill_(-1)
+            self.last_num_proposed_tokens = 1
+            return self.draft_tokens[:num_reqs]
+
         self._run_multi_step_decode(
             input_batch,
             num_rejected,
@@ -446,6 +448,7 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
             draft_seq_lens_cpu_upper_bound,
             is_profile,
             num_speculative_tokens,
+            allow_early_exit=not dummy_run and not is_profile,
         )
 
         return self.draft_tokens[:num_reqs]

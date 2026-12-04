@@ -129,6 +129,11 @@ def _unsupported_deployment(vllm_config) -> list[str]:
             graphs is None or graphs.decode_mode() != CUDAGraphMode.FULL,
             "deployments without FULL decode CUDA graphs (e.g. enforce-eager)",
         ),
+        # The decode kernels read the indexer keys as FP8.
+        (
+            vllm_config.attention_config.resolve_indexer_kv_dtype("fp8") != "fp8",
+            "indexer KV cache dtypes other than FP8",
+        ),
         (spec is not None and spec.method != "mtp", "speculative methods but MTP"),
         (
             spec is not None and spec.num_speculative_tokens > 7,

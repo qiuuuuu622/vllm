@@ -203,7 +203,7 @@ class SparseDcpDecode:
         scale_log2, out_scale = args[6:8]
         T: cutlass.Constexpr = self.tiles
         CH: cutlass.Constexpr = self.cta_heads
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         kvs = alloc(smem, Uint8, (CHUNK, PITCH), 128)
         qs = alloc(smem, Uint8, (CH, PITCH), 128)
         ps = alloc(smem, Uint8, (CH, P_PITCH), 128)

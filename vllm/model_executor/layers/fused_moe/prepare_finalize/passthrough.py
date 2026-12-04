@@ -27,6 +27,9 @@ class PassThroughPrepareAndFinalize(MoEPrepareAndFinalizeNoDPEPModular):
         # is no finalize left for a consumer to take over.
         return False
 
+    def supports_prequantized_input(self) -> bool:
+        return False
+
     def prepare(
         self,
         a1: torch.Tensor,
@@ -37,5 +40,7 @@ class PassThroughPrepareAndFinalize(MoEPrepareAndFinalizeNoDPEPModular):
         apply_router_weight_on_input: bool,
         quant_config: FusedMoEQuantConfig,
         defer_input_quant: bool = False,
+        a1_scale: torch.Tensor | None = None,
     ) -> mk.PrepareResultType:
+        assert a1_scale is None
         return a1, None, None, None, None

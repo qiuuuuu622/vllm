@@ -209,10 +209,11 @@ def megakernel_host(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     [
         (DeviceCapability(10, 0), True, False),
         (DeviceCapability(10, 7), True, True),
-        (DeviceCapability(12, 0), False, False),
+        (DeviceCapability(12, 0), True, False),
+        (DeviceCapability(8, 0), False, False),
         (None, False, False),
     ],
-    ids=["sm100", "sm107", "sm120", "unknown"],
+    ids=["sm100", "sm107", "sm120", "sm80", "unknown"],
 )
 def test_device_gate_admits_sm107(monkeypatch, capability, supported, sm107):
     monkeypatch.setattr(

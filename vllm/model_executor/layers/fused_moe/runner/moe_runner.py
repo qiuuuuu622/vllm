@@ -37,6 +37,7 @@ from vllm.model_executor.layers.fused_moe.routed_experts import (
     RoutedExperts,
 )
 from vllm.model_executor.layers.fused_moe.router.base_router import (
+    BaseRouter,
     get_moe_padding_mask,
 )
 from vllm.model_executor.layers.fused_moe.router.fused_moe_router import (
@@ -53,8 +54,11 @@ from vllm.model_executor.layers.fused_moe.runner.moe_runner_interface import (
 )
 from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
     SharedExperts,
+    SharedExpertsInput,
     SharedExpertsOrder,
 )
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 from vllm.model_executor.layers.utils import dispatch_unquantized_gemm
 from vllm.model_executor.utils import refill_derived
 from vllm.platforms import current_platform
@@ -63,6 +67,12 @@ from vllm.utils.torch_utils import (
     LayerName,
     direct_register_custom_op,
 )
+
+# See `MoERunner.routing_front`.
+RoutingFront = Callable[
+    ["MoERunner", torch.Tensor, torch.Tensor, torch.Tensor | None],
+    tuple[torch.Tensor, torch.Tensor] | None,
+]
 
 
 def register_layer_for_moe_forward_op(
@@ -282,6 +292,10 @@ class MoERunner(MoERunnerInterface):
         self.shared_expert_gate = shared_expert_gate
         self.routed_experts = routed_experts
         self.enable_dbo = enable_dbo
+        # A model's fused replacement of the router's top-k for the modular
+        # experts: `(runner, hidden_states, router_logits, input_ids)` ->
+        # `(topk_weights, topk_ids)`, or None where it does not apply.
+        self.routing_front: RoutingFront | None = None
 
         # When both gates are present and FSE is enabled, fuse their
         # weight matrices into [num_experts + num_shared, hidden] so one
@@ -323,7 +337,10 @@ class MoERunner(MoERunnerInterface):
             # will switch to using the moe_forward custom op.
             return _moe_forward if self._shared_experts is None else _moe_forward_shared
 
-        if current_platform.is_cpu():
+        if (
+            current_platform.is_cpu()
+            or torch.device(self.moe_config.device).type == "cpu"
+        ):
             # CPU never touches the workspace manager (Monolithic experts
             # skip it entirely; Modular experts' _allocate_buffers bypasses
             # it too, see modular_kernel.py) -- the ContextVar-based lane
@@ -373,10 +390,26 @@ class MoERunner(MoERunnerInterface):
     def _quant_method(self) -> FusedMoEMethodBase:
         return self.routed_experts.quant_method
 
+    @property
+    def routed_input_quant_key(self) -> QuantKey | None:
+        """The key of a pre-quantized input `forward` takes for the routed
+        experts (a `QuantizedActivation`), if any: its modular kernel's,
+        without a routed input transform or dispatch. When the runner holds
+        `self.gate`, callers pass the unquantized tensor as `router_logits`."""
+        kernel = self._quant_method.moe_kernel
+        if (
+            kernel is None
+            or self.routed_input_transform is not None
+            or self.do_naive_dispatch_combine
+            or self.moe_config.pcp_size > 1
+        ):
+            return None
+        return kernel.input_quant_key()
+
     def apply_routed_input_transform(
         self,
-        hidden_states: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        hidden_states: torch.Tensor | QuantizedActivation,
+    ) -> tuple[torch.Tensor | QuantizedActivation, SharedExpertsInput | None]:
         """Apply transform for routed experts (e.g., latent projection).
 
         This is called by MoERunner.forward_native. The original hidden_states
@@ -387,6 +420,7 @@ class MoERunner(MoERunnerInterface):
         experts (or None if there are no shared experts).
         """
         if self.routed_input_transform is not None:
+            assert isinstance(hidden_states, torch.Tensor)
             result = self.routed_input_transform(hidden_states)
             # ReplicatedLinear returns (output, extra_bias) tuple.
             # We only need the output tensor; extra_bias is not used here.
@@ -553,9 +587,9 @@ class MoERunner(MoERunnerInterface):
 
     def _maybe_pad_hidden_states(
         self,
-        shared_experts_input: torch.Tensor | None,
-        hidden_states: torch.Tensor,
-    ) -> tuple[torch.Tensor, int | None, int | None]:
+        shared_experts_input: SharedExpertsInput | None,
+        hidden_states: torch.Tensor | QuantizedActivation,
+    ) -> tuple[torch.Tensor | QuantizedActivation, int | None, int | None]:
         """Pad hidden_states to moe_config.hidden_dim and compute the
         original dimension for later truncation.
 
@@ -564,8 +598,16 @@ class MoERunner(MoERunnerInterface):
         fused MoE kernel. The returned trunc_size is used by
         _maybe_reduce_final_output to strip the padding from the result.
         """
+        if isinstance(hidden_states, QuantizedActivation):
+            # Pre-quantized rows come at the experts' width.
+            assert hidden_states.orig_shape[-1] == self.moe_config.hidden_dim
+            return hidden_states, None, None
         shared_experts_hidden_dim = (
-            shared_experts_input.shape[-1] if shared_experts_input is not None else 0
+            shared_experts_input.orig_shape[-1]
+            if isinstance(shared_experts_input, QuantizedActivation)
+            else shared_experts_input.shape[-1]
+            if shared_experts_input is not None
+            else 0
         )
         transformed_hidden_dim: int | None = hidden_states.shape[-1]
         if (
@@ -612,7 +654,7 @@ class MoERunner(MoERunnerInterface):
 
     def _maybe_apply_shared_experts(
         self,
-        shared_experts_input: torch.Tensor | None,
+        shared_experts_input: SharedExpertsInput | None,
         order: SharedExpertsOrder,
     ):
         if self._shared_experts is not None:
@@ -621,9 +663,9 @@ class MoERunner(MoERunnerInterface):
 
     def _apply_quant_method(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: torch.Tensor | QuantizedActivation,
         router_logits: torch.Tensor,
-        shared_experts_input: torch.Tensor | None,
+        shared_experts_input: SharedExpertsInput | None,
         input_ids: torch.Tensor | None = None,
         shared_experts_overlapping: bool = False,
         hidden_states_scale: torch.Tensor | None = None,
@@ -639,24 +681,34 @@ class MoERunner(MoERunnerInterface):
         stream, so the results only have to be awaited here.
 
         `hidden_states_scale` is set when `hidden_states` were quantized before
-        the PCP all-gather.
+        the PCP all-gather. A caller's pre-quantized input arrives as a
+        `QuantizedActivation` (`routed_input_quant_key`) for the modular kernel.
         """
         self._maybe_apply_shared_experts(
             shared_experts_input, SharedExpertsOrder.NO_OVERLAP
         )
 
+        # The routers read the rows' count and device; only the modular
+        # kernels take a caller's quantized rows.
+        rows = (
+            hidden_states.data
+            if isinstance(hidden_states, QuantizedActivation)
+            else hidden_states
+        )
+        quantized = rows is not hidden_states
         if (
             self.routed_experts.quant_method.is_monolithic
             and self.moe_config.dp_size > 1
             and self.routed_experts.supports_precomputed_routing
             # The simulator feeds the kernel random logits to route itself.
             and not isinstance(self.router, RoutingSimulatorRouter)
-            and (is_padding := get_moe_padding_mask(hidden_states.shape[0])) is not None
+            and (is_padding := get_moe_padding_mask(rows.shape[0])) is not None
         ):
+            assert not quantized
             # The kernel's own routing would send padding rows to experts; use
             # vLLM's top-k, which marks them -1.
             topk_weights, topk_ids = self.router.select_experts(
-                hidden_states=hidden_states,
+                hidden_states=rows,
                 router_logits=router_logits,
                 topk_indices_dtype=torch.int32,
                 input_ids=input_ids,
@@ -664,13 +716,14 @@ class MoERunner(MoERunnerInterface):
             if not self.router.masks_padding:
                 topk_ids = topk_ids.masked_fill(is_padding.unsqueeze(1), -1)
             fused_out = self.routed_experts.forward_monolithic_routed(
-                hidden_states, topk_weights, topk_ids
+                rows, topk_weights, topk_ids
             )
         elif self.routed_experts.quant_method.is_monolithic:
+            assert not quantized
             # Monolithic kernels: pass router_logits to routed_experts
             router_logits = self.router.prepare_monolithic_logits(router_logits)
             fused_out = self.routed_experts.forward_monolithic(
-                x=hidden_states,
+                x=rows,
                 router_logits=router_logits,
                 input_ids=input_ids,
                 x_scale=hidden_states_scale,
@@ -678,12 +731,42 @@ class MoERunner(MoERunnerInterface):
         else:
             assert hidden_states_scale is None
             # Modular kernels: select experts first, then call routed_experts
-            topk_weights, topk_ids = self.router.select_experts(
-                hidden_states=hidden_states,
-                router_logits=router_logits,
-                topk_indices_dtype=self._quant_method.topk_indices_dtype,
-                input_ids=input_ids,
+            moe_kernel = self._quant_method.moe_kernel
+            prepare_finalize = (
+                moe_kernel.prepare_finalize if moe_kernel is not None else None
             )
+            eplb_state = self.router.eplb_state
+            routed = (
+                self.routing_front(self, rows, router_logits, input_ids)
+                if self.routing_front is not None
+                else None
+            )
+            fuse_eplb = (
+                routed is None
+                and eplb_state is not None
+                and isinstance(self.router, BaseRouter)
+                and self.router._routing_replay_out is None
+                and getattr(self.routed_experts, "expert_substitution", None) is None
+                and prepare_finalize is not None
+                and prepare_finalize.supports_fused_eplb()
+            )
+            if routed is None:
+                if fuse_eplb:
+                    routed = self.router.select_experts(
+                        hidden_states=rows,
+                        router_logits=router_logits,
+                        topk_indices_dtype=self._quant_method.topk_indices_dtype,
+                        input_ids=input_ids,
+                        skip_eplb=True,
+                    )
+                else:
+                    routed = self.router.select_experts(
+                        hidden_states=rows,
+                        router_logits=router_logits,
+                        topk_indices_dtype=self._quant_method.topk_indices_dtype,
+                        input_ids=input_ids,
+                    )
+            topk_weights, topk_ids = routed
 
             fused_out = self.routed_experts.forward_modular(
                 x=hidden_states,
@@ -691,6 +774,7 @@ class MoERunner(MoERunnerInterface):
                 topk_ids=topk_ids,
                 shared_experts=self._shared_experts,
                 shared_experts_input=shared_experts_input,
+                eplb_state=eplb_state if fuse_eplb else None,
             )
 
         if shared_experts_overlapping:
@@ -739,15 +823,16 @@ class MoERunner(MoERunnerInterface):
 
     def forward(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: torch.Tensor | QuantizedActivation,
         router_logits: torch.Tensor,
         input_ids: torch.Tensor | None = None,
-        shared_experts_input: torch.Tensor | None = None,
+        shared_experts_input: SharedExpertsInput | None = None,
     ) -> torch.Tensor:
         """Invoke the fused moe layer.
 
         Input:
-        - hidden_states
+        - hidden_states, or the input quantized by the caller with the key of
+          `routed_input_quant_key`
         - router_logits
 
         Output:
@@ -786,16 +871,31 @@ class MoERunner(MoERunnerInterface):
             )
         )
 
-        result = self._forward_entry(
-            hidden_states,
-            router_logits,
-            shared_experts_input,
-            input_ids,
-            self._encode_layer_name(),
-            self.moe_config.hidden_dim_unpadded
-            if self._quant_method.has_unpadded_output
-            else 0,
-        )
+        if isinstance(hidden_states, QuantizedActivation) or isinstance(
+            shared_experts_input, QuantizedActivation
+        ):
+            # Custom ops only accept Tensor args; QuantizedActivation handoff
+            # runs directly via _forward_impl outside torch.compile.
+            assert not torch.compiler.is_compiling(), (
+                "A QuantizedActivation input requires eager or CUDA-graph execution."
+            )
+            result = self._forward_impl(
+                hidden_states,
+                router_logits,
+                shared_experts_input,
+                input_ids,
+            )
+        else:
+            result = self._forward_entry(
+                hidden_states,
+                router_logits,
+                shared_experts_input,
+                input_ids,
+                self._encode_layer_name(),
+                self.moe_config.hidden_dim_unpadded
+                if self._quant_method.has_unpadded_output
+                else 0,
+            )
 
         #
         # Note: there are two all-reduce points below. They are mutually
@@ -959,9 +1059,9 @@ class MoERunner(MoERunnerInterface):
 
     def _forward_impl(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: torch.Tensor | QuantizedActivation,
         router_logits: torch.Tensor,
-        shared_experts_input: torch.Tensor | None,
+        shared_experts_input: SharedExpertsInput | None,
         input_ids: torch.Tensor | None = None,
     ) -> (
         torch.Tensor
@@ -983,11 +1083,16 @@ class MoERunner(MoERunnerInterface):
         """
         # TODO(bnell): this can be removed after MK migration is complete.
         self.routed_experts._ensure_moe_quant_config_init()
+        if isinstance(hidden_states, QuantizedActivation):
+            assert hidden_states.quant_key == self.routed_input_quant_key, (
+                f"The routed experts take no {hidden_states.quant_key} input."
+            )
 
         # If using multi-stream overlap for shared experts, we must launch it
         # before routed expert dispatch.
         shared_experts_overlapping = False
         if self._shared_experts is not None:
+            assert shared_experts_input is not None
             shared_experts_overlapping = self._shared_experts.maybe_forward_async(
                 shared_experts_input
             )
@@ -996,12 +1101,17 @@ class MoERunner(MoERunnerInterface):
         # so it can run overlapped with the
         # NOTE: in future PR, MoE runner will always hold the gate.
         if self.gate is not None:
+            gate_input = (
+                router_logits
+                if isinstance(hidden_states, QuantizedActivation)
+                else hidden_states
+            )
             if self._fse_fuse_gate:
                 router_logits = dispatch_unquantized_gemm()(
-                    self, hidden_states, self._combined_gate_weight, None
+                    self, gate_input, self._combined_gate_weight, None
                 )
             else:
-                router_logits, _ = self.gate(hidden_states)
+                router_logits, _ = self.gate(gate_input)
 
         with self._sequence_parallel_context():
             # TODO(bnell): parts of the dispatch/combine steps will go away once

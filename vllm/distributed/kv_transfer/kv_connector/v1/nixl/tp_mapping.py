@@ -134,7 +134,9 @@ def compute_tp_mapping(
             abs_tp = remote_tp_size // tp_size
             ssm_ranks = list(range(tp_rank * abs_tp, (tp_rank + 1) * abs_tp))
         else:
-            ssm_ranks = list(attn_ranks)
+            # SSM state is head-sharded over TP only: DCP never shards it, so a
+            # DCP remote still holds this rank's heads on one rank.
+            ssm_ranks = [tp_rank * remote_tp_size // tp_size]
     else:
         ssm_ranks = []
 

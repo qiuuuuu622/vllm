@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from contextlib import contextmanager
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -11,6 +13,13 @@ from vllm.distributed.device_communicators import cuda_communicator
 from vllm.distributed.device_communicators import (
     flashinfer_pcie_ipc_all_reduce as pcie_ipc,
 )
+from vllm.distributed.device_communicators.pcie_ipc_envelope import (
+    EnvelopeDecision,
+    envelope_cache_path,
+    select_probe_buckets,
+    time_cuda_op_cudagraph,
+)
+from vllm.distributed.device_communicators.pcie_transport import PcieCollectiveRouter
 from vllm.distributed.parallel_state import GroupCoordinator
 
 
@@ -25,7 +34,18 @@ def _uninitialized_comm() -> pcie_ipc.FlashInferPcieIpcAllReduce:
     comm.world_size = 4
     comm.rank = 0
     comm.workspace = None
+    comm.ag_rs_requested = False
+    comm.ag_workspace = None
+    comm.rs_workspace = None
     comm.hidden_dim = 0
+    comm.widths = frozenset()
+    comm.ar_envelope = {}
+    comm.ar_max_rows = {}
+    comm.sp_ag_envelope = None
+    comm.sp_ag_max_rows = 0
+    comm.rs_widths = frozenset()
+    comm.rs_envelope = {}
+    comm.rs_max_rows = {}
     comm.dtype = None
     return comm
 
@@ -47,6 +67,7 @@ def test_setup_uses_exact_graph_capacity(monkeypatch, tmp_path):
         dtype=torch.bfloat16,
         capture_sizes=[32, 8, 16, 32],
         tune_cache=cache,
+        widths=[4096, 16384],
     )
 
     factory.assert_called_once_with(
@@ -56,11 +77,12 @@ def test_setup_uses_exact_graph_capacity(monkeypatch, tmp_path):
         tune_batches=(8, 16, 32),
         tune_cache=str(cache),
     )
+    # A wider output takes the capture sizes that fit the workspace.
     workspace.tune.assert_called_once_with(
-        [4096], dtype=torch.bfloat16, tune_group=comm.tune_group
+        [4096, 16384], dtype=torch.bfloat16, tune_group=comm.tune_group
     )
     workspace.prepare.assert_called_once_with(
-        [(8, 4096), (16, 4096), (32, 4096)], dtype=torch.bfloat16
+        [(8, 4096), (16, 4096), (32, 4096), (8, 16384)], dtype=torch.bfloat16
     )
     assert workspace.rebind_stream.call_count == 2
 
@@ -77,6 +99,7 @@ def test_setup_uses_exact_graph_capacity(monkeypatch, tmp_path):
 def test_should_use_only_prepared_hidden_shape(shape, dtype, contiguous, expected):
     comm = _uninitialized_comm()
     comm.hidden_dim = 4096
+    comm.widths = frozenset({4096})
     comm.dtype = torch.bfloat16
     comm.workspace = Mock()
     comm.workspace.supports.return_value = True
@@ -86,6 +109,31 @@ def test_should_use_only_prepared_hidden_shape(shape, dtype, contiguous, expecte
         dim=lambda: len(shape),
         shape=shape,
         dtype=dtype,
+    )
+
+    assert comm.should_use(inp) is expected
+
+
+@pytest.mark.parametrize(("rows", "expected"), [(144, True), (192, False)])
+def test_should_use_leaves_large_inputs_to_the_next_backend(rows, expected):
+    comm = _uninitialized_comm()
+    comm.world_size = 8
+    comm.widths = frozenset({5120})
+    comm.ar_envelope = {
+        5120: EnvelopeDecision.from_points([(1, True), (144, True), (192, False)])
+    }
+    comm.ar_max_rows = {5120: 144}
+    comm.dtype = torch.bfloat16
+    comm.workspace = Mock()
+    comm.workspace.supports.return_value = True
+    inp = SimpleNamespace(
+        is_cuda=True,
+        is_contiguous=lambda: True,
+        dim=lambda: 2,
+        shape=(rows, 5120),
+        dtype=torch.bfloat16,
+        numel=lambda: rows * 5120,
+        element_size=lambda: 2,
     )
 
     assert comm.should_use(inp) is expected
@@ -144,3 +192,821 @@ def test_group_destroy_releases_communicator_before_process_groups(monkeypatch):
     coordinator.destroy()
 
     assert events == ["communicator", "process_group", "process_group"]
+
+
+def _uninitialized_ag_comm() -> pcie_ipc.FlashInferPcieIpcAllGather:
+    comm = pcie_ipc.FlashInferPcieIpcAllGather.__new__(
+        pcie_ipc.FlashInferPcieIpcAllGather
+    )
+    comm.disabled = False
+    comm.group = object()
+    comm.tune_group = object()
+    comm.device = torch.device("cuda:0")
+    comm.world_size = 8
+    comm.rank = 0
+    comm.workspace = None
+    comm.dtype = None
+    comm.widths = frozenset()
+    comm.ag_envelope = {}
+    comm.max_rows = {}
+    return comm
+
+
+def test_all_gather_setup_tunes_graph_batches_and_a_ladder_up_to_the_largest_shard(
+    monkeypatch, tmp_path
+):
+    workspace = Mock()
+    factory = Mock(return_value=workspace)
+    monkeypatch.setattr(
+        pcie_ipc,
+        "flashinfer_comm",
+        SimpleNamespace(PcieIpcAllGatherWorkspace=factory),
+    )
+    monkeypatch.setattr(torch.accelerator, "synchronize", Mock())
+
+    comm = _uninitialized_ag_comm()
+    cache = tmp_path / "tp8.json"
+    # 7 BF16 columns are not whole 16-byte packs. With pure 2 MiB VRAM safety
+    # cap (1,048,576 bf16 elems) and no pynccl calibration, 16160 fits 64 rows
+    # (64 * 16160 = 1,034,240 <= 1,048,576); 640 takes all 72 rows.
+    comm.setup(
+        widths={16160, 640, 7},
+        dtype=torch.bfloat16,
+        capture_sizes=[24, 6, 72, 12],
+        tune_cache=cache,
+    )
+
+    factory.assert_called_once_with(
+        group=comm.group,
+        max_numel=64 * 16160,
+        dtype=torch.bfloat16,
+        # Every count up to 8, the ladder past it and the graph batches.
+        tune_batches=(*range(1, 9), 10, 12, 13, 17, 22, 24, 28, 35, 44, 55, 69, 72),
+        tune_cache=str(cache),
+    )
+    workspace.tune.assert_called_once_with([640, 16160])
+    assert comm.widths == {640, 16160} and comm.max_rows == {640: 72, 16160: 64}
+
+
+def test_envelope_calibration_persists_caches_and_invalidates_on_nccl_env(
+    monkeypatch, tmp_path
+):
+    """Startup calibration locates exact crossover, caches to disk, and
+    invalidates when NCCL env or topology changes."""
+    monkeypatch.delenv("NCCL_P2P_LEVEL", raising=False)
+    monkeypatch.delenv("NCCL_NET_DISABLE_INTRA", raising=False)
+    monkeypatch.setattr(torch.accelerator, "synchronize", Mock())
+
+    def _make_ws(**_kw):
+        ws = Mock()
+        ws.placement_fingerprint = "fp-dual-socket-6000d"
+        ws.ordered_4plus4 = True
+        ws.profile = "rootcplx"
+        ws.ce_slow_hops = 0b10001000
+        ws.supports.return_value = True
+        return ws
+
+    monkeypatch.setattr(
+        pcie_ipc,
+        "flashinfer_comm",
+        SimpleNamespace(
+            PcieIpcAllReduceWorkspace=Mock(side_effect=_make_ws),
+            PcieIpcAllGatherWorkspace=Mock(side_effect=_make_ws),
+            PcieIpcReduceScatterWorkspace=Mock(side_effect=_make_ws),
+        ),
+    )
+    monkeypatch.setattr(pcie_ipc, "_pcie_ipc_ag_rs_available", True)
+
+    # Simulate a realistic dual-socket crossover:
+    # - AR beats PyNccl up to 144 rows at width=5120
+    # - RS beats PyNccl up to 64 rows at width=4096, 128 rows at width=2048
+    # - AG beats PyNccl up to 56 rows at width=4608
+    timer_calls = 0
+
+    def _fake_timer(fn, _dev):
+        nonlocal timer_calls
+        timer_calls += 1
+        fn()
+        # Inspect the last call recorded on either workspace or pynccl_comm.
+        return last_latency["us"]
+
+    last_latency = {"us": 0.0}
+
+    def _bind_latencies(ws_ar, ws_rs, ws_ag, pynccl):
+        def _ar_ipc(inp, out=None):
+            last_latency["us"] = 80.0 if inp.shape[0] <= 144 else 160.0
+
+        def _ar_nccl(inp, out):
+            last_latency["us"] = 100.0
+
+        def _rs_ipc(inp, out=None):
+            local_rows = inp.shape[0] // 8
+            cutoff = 128 if inp.shape[1] == 2048 else 64
+            last_latency["us"] = 25.0 if local_rows <= cutoff else 140.0
+
+        def _rs_nccl(out, inp):
+            last_latency["us"] = 90.0
+
+        def _ag_ipc(inp, out=None):
+            last_latency["us"] = 20.0 if inp.shape[0] <= 56 else 130.0
+
+        def _ag_nccl(out, inp):
+            last_latency["us"] = 80.0
+
+        ws_ar.all_reduce.side_effect = _ar_ipc
+        ws_rs.reduce_scatter.side_effect = _rs_ipc
+        ws_ag.all_gather.side_effect = _ag_ipc
+        pynccl.all_reduce.side_effect = _ar_nccl
+        pynccl.reduce_scatter.side_effect = _rs_nccl
+        pynccl.all_gather.side_effect = _ag_nccl
+
+    ar_ws, rs_ws, ag_ws = _make_ws(), _make_ws(), _make_ws()
+    pynccl = Mock(disabled=False)
+    _bind_latencies(ar_ws, rs_ws, ag_ws, pynccl)
+    monkeypatch.setattr(
+        pcie_ipc,
+        "flashinfer_comm",
+        SimpleNamespace(
+            PcieIpcAllReduceWorkspace=Mock(return_value=ar_ws),
+            PcieIpcReduceScatterWorkspace=Mock(return_value=rs_ws),
+            PcieIpcAllGatherWorkspace=Mock(return_value=ag_ws),
+        ),
+    )
+
+    ar_cache = tmp_path / "pcie_ipc_allreduce_tp_0-1-2-3-4-5-6-7.json"
+    ag_cache = tmp_path / "pcie_ipc_tp_allgather_0-1-2-3-4-5-6-7.json"
+    ar = _uninitialized_comm()
+    ar.world_size = 8
+    ar.device = torch.device("cpu")
+    ar.setup(
+        hidden_dim=5120,
+        dtype=torch.bfloat16,
+        capture_sizes=[1, 8, 32, 64, 80, 128, 144, 192, 256],
+        tune_cache=ar_cache,
+        rs_widths={2048, 4096},
+        pynccl_comm=pynccl,
+        envelope_timer=_fake_timer,
+    )
+    assert ar.ar_max_rows == {5120: 144}
+    assert ar.rs_max_rows == {2048: 128, 4096: 64}
+    assert envelope_cache_path(ar_cache).is_file()
+
+    ag = _uninitialized_ag_comm()
+    ag.device = torch.device("cpu")
+    ag.setup(
+        widths={4608},
+        dtype=torch.bfloat16,
+        capture_sizes=[1, 8, 16, 32, 48, 56, 64, 80, 128],
+        tune_cache=ag_cache,
+        pynccl_comm=pynccl,
+        envelope_timer=_fake_timer,
+    )
+    assert ag.max_rows == {4608: 56}
+    assert envelope_cache_path(ag_cache).is_file()
+    assert timer_calls > 0
+
+    # Second run with identical environment hits disk cache with ZERO timer calls.
+    calls_before_hit = timer_calls
+    ar2 = _uninitialized_comm()
+    ar2.world_size = 8
+    ar2.device = torch.device("cpu")
+    ar2.setup(
+        hidden_dim=5120,
+        dtype=torch.bfloat16,
+        capture_sizes=[1, 8, 32, 64, 80, 128, 144, 192, 256],
+        tune_cache=ar_cache,
+        rs_widths={2048, 4096},
+        pynccl_comm=pynccl,
+        envelope_timer=_fake_timer,
+    )
+    assert timer_calls == calls_before_hit
+    assert ar2.ar_max_rows == {5120: 144}
+    assert ar2.rs_max_rows == {2048: 128, 4096: 64}
+
+    # Changing NCCL_P2P_LEVEL invalidates the cache and triggers fresh calibration.
+    monkeypatch.setenv("NCCL_P2P_LEVEL", "SYS")
+    ag2 = _uninitialized_ag_comm()
+    ag2.device = torch.device("cpu")
+    ag2.setup(
+        widths={4608},
+        dtype=torch.bfloat16,
+        capture_sizes=[1, 8, 16, 32, 48, 56, 64, 80, 128],
+        tune_cache=ag_cache,
+        pynccl_comm=pynccl,
+        envelope_timer=_fake_timer,
+    )
+    assert timer_calls > calls_before_hit
+    assert ag2.max_rows == {4608: 56}
+
+
+def test_envelope_decision_handles_non_monotonic_pockets_and_all_loss():
+    all_loss = EnvelopeDecision.from_points([(1, False), (16, False), (64, False)])
+    assert all_loss.max_winning_rows == 0
+    assert not any(all_loss.allows(r) for r in (0, 1, 16, 64))
+
+    pocket = EnvelopeDecision.from_points(
+        [(1, False), (8, True), (64, True), (80, False)]
+    )
+    assert pocket.max_winning_rows == 64
+    assert not pocket.allows(1)
+    assert not pocket.allows(2)
+    assert pocket.allows(6)
+    assert pocket.allows(8)
+    assert pocket.allows(64)
+    assert not pocket.allows(65)
+    assert not pocket.allows(80)
+
+    probes = select_probe_buckets(list(range(1, 257)), 128, max_points=10)
+    assert probes[0] == 1 and probes[-1] == 128 and len(probes) <= 10
+
+
+def test_all_gather_widths_include_modules_that_gather_their_own_shards():
+    class Gathering(torch.nn.Module):
+        tp_all_gather_width = 768
+
+    model = torch.nn.Sequential(Gathering(), torch.nn.Linear(2, 2))
+    assert pcie_ipc.all_gather_widths([model]) == {768}
+
+
+def test_all_gather_widths_convert_other_shard_dtypes():
+    """int32 index rows count in workspace elements; rows that are not whole
+    workspace elements are left to NCCL."""
+
+    class Indices(torch.nn.Module):
+        tp_all_gather_width = 512
+        tp_all_gather_dtype = torch.int32
+
+    class Bytes(torch.nn.Module):
+        tp_all_gather_width = 3
+        tp_all_gather_dtype = torch.uint8
+
+    model = torch.nn.Sequential(Indices(), Bytes())
+    assert pcie_ipc.all_gather_widths([model], torch.bfloat16) == {1024}
+
+
+def test_width_discovery_covers_sp_and_dcp_callsites():
+    from vllm.v1.attention.ops.dcp import MLADCPManager
+
+    mgr = MLADCPManager.__new__(MLADCPManager)
+    mgr.__dict__.update(
+        group=SimpleNamespace(world_size=8),
+        num_heads=8,
+        query_head_dim=576,
+        output_head_dim=512,
+        query_dtype=torch.bfloat16,
+        output_dtype=torch.bfloat16,
+        query_gather=object(),
+        direct_query_gather_max_tokens=0,
+        use_a2a=False,
+        use_pcp=False,
+    )
+
+    class FakeAttn(torch.nn.Module):
+        tp_all_gather_widths = (2624, 2784)
+        dcp_prefill_all_gather_widths = ((416, torch.uint8),)
+        dcp_manager = mgr
+
+    class FakeIdx(torch.nn.Module):
+        dcp_all_gather_widths = ((4096, torch.float32),)
+        dcp_prefill_all_gather_widths = (
+            (2048, torch.bfloat16),
+            (2048, torch.int32),
+        )
+
+    model = torch.nn.Sequential(FakeAttn(), FakeIdx())
+    assert pcie_ipc.all_gather_widths([model], torch.bfloat16) == {2624, 2784}
+    assert pcie_ipc.all_gather_widths([model], torch.bfloat16, include_dcp=True) == {
+        128,
+        208,
+        2048,
+        2624,
+        2784,
+        4096,
+        4608,
+        8192,
+    }
+    assert pcie_ipc.all_gather_widths(
+        [model], torch.bfloat16, include_dcp=True, include_dcp_prefill=False
+    ) == {128, 2624, 2784, 4608, 8192}
+    assert pcie_ipc.dcp_reduce_scatter_widths([model], torch.bfloat16) == {4096}
+    assert pcie_ipc.dcp_reduce_scatter_widths([model], torch.float16) == set()
+    mgr.use_a2a = True
+    assert mgr.dcp_all_gather_widths == ((4608, torch.bfloat16),)
+    assert mgr.dcp_reduce_scatter_widths == ()
+
+
+@pytest.mark.parametrize(
+    ("shape", "dtype", "expected"),
+    [
+        ((5, 16160), torch.bfloat16, True),
+        ((3, 16160), torch.bfloat16, True),
+        ((6, 16160), torch.bfloat16, False),
+        ((6, 2048), torch.bfloat16, False),
+        ((6, 16160), torch.float32, False),
+    ],
+)
+def test_all_gather_takes_tuned_widths_up_to_the_tuned_rows(shape, dtype, expected):
+    comm = _uninitialized_ag_comm()
+    comm.workspace = Mock()
+    comm.dtype = torch.bfloat16
+    comm.widths = frozenset({16160})
+    comm.max_rows = {16160: 5}
+    inp = SimpleNamespace(
+        is_cuda=True,
+        is_contiguous=lambda: True,
+        dim=lambda: len(shape),
+        shape=shape,
+        dtype=dtype,
+        data_ptr=lambda: 256,
+    )
+
+    assert comm.should_use(inp) is expected
+
+
+def test_all_gather_moves_other_dtypes_as_workspace_elements():
+    """An int32 shard whose rows are a tuned bf16 width is gathered bit for
+    bit through the bf16 workspace."""
+    comm = _uninitialized_ag_comm()
+    comm.world_size = 2
+    comm.dtype = torch.bfloat16
+    comm.widths = frozenset({1024})
+    comm.max_rows = {1024: 8}
+    shards = [torch.randint(-1, 1 << 20, (3, 512), dtype=torch.int32) for _ in range(2)]
+    comm.workspace = Mock()
+    comm.workspace.all_gather.side_effect = lambda inp, config: torch.cat(
+        [shard.view(torch.bfloat16) for shard in shards]
+    )
+    inp = SimpleNamespace(
+        is_cuda=True,
+        is_contiguous=lambda: True,
+        dim=lambda: 2,
+        shape=(3, 512),
+        dtype=torch.int32,
+        data_ptr=lambda: 256,
+    )
+    assert comm.should_use(inp)
+    assert not comm.should_use(SimpleNamespace(**{**vars(inp), "shape": (3, 511)}))
+
+    out = comm.all_gather(shards[0])
+
+    assert out.dtype == torch.int32
+    assert torch.equal(out, torch.cat(shards))
+    (shard,), _ = comm.workspace.tuned_launch_config.call_args
+    assert shard.dtype == torch.bfloat16 and shard.shape == (3, 1024)
+
+
+def test_cuda_all_gather_takes_the_hidden_width_workspace():
+    """A hidden-width shard gathered through the generic path uses the
+    sequence-parallel workspace, like `tp_all_gather`."""
+    communicator = cuda_communicator.CudaCommunicator.__new__(
+        cuda_communicator.CudaCommunicator
+    )
+    communicator.world_size = 4
+    communicator.pcie_dma_ring = None
+    communicator.pynccl_comm = Mock(disabled=False)
+    communicator.fi_pcie_ipc_ag_comm = Mock()
+    communicator.fi_pcie_ipc_ar_comm = Mock()
+    communicator.fi_pcie_ipc_ar_comm.should_use_all_gather.return_value = True
+    gathered = torch.arange(4 * 6 * 8, dtype=torch.float32).view(24, 8)
+    communicator.fi_pcie_ipc_ar_comm.all_gather.return_value = gathered
+
+    communicator.pcie = PcieCollectiveRouter(
+        communicator.world_size,
+        communicator.pcie_dma_ring,
+        communicator.fi_pcie_ipc_ar_comm,
+        communicator.fi_pcie_ipc_ag_comm,
+    )
+    out = communicator.all_gather(torch.zeros(6, 8), dim=0)
+
+    torch.testing.assert_close(out, gathered, rtol=0, atol=0)
+    communicator.fi_pcie_ipc_ag_comm.should_use.assert_not_called()
+    communicator.pynccl_comm.all_gather.assert_not_called()
+
+
+def test_cuda_all_gather_lays_out_pcie_ipc_gather_like_nccl():
+    """The rank-major PCIe IPC gather of `[rows, width]` shards becomes the
+    same `[rows, world * width]` tensor as the NCCL path."""
+    world, rows, width = 4, 3, 8
+    shards = [
+        torch.full((rows, width), float(r)) + torch.arange(rows)[:, None] / 10
+        for r in range(world)
+    ]
+    communicator = cuda_communicator.CudaCommunicator.__new__(
+        cuda_communicator.CudaCommunicator
+    )
+    communicator.world_size = world
+    communicator.pcie_dma_ring = None
+    communicator.pynccl_comm = Mock(disabled=False)
+    communicator.fi_pcie_ipc_ar_comm = None
+    communicator.fi_pcie_ipc_ag_comm = Mock()
+    communicator.fi_pcie_ipc_ag_comm.should_use.return_value = True
+    communicator.fi_pcie_ipc_ag_comm.all_gather.return_value = torch.cat(shards)
+
+    communicator.pcie = PcieCollectiveRouter(
+        communicator.world_size,
+        communicator.pcie_dma_ring,
+        communicator.fi_pcie_ipc_ar_comm,
+        communicator.fi_pcie_ipc_ag_comm,
+    )
+    out = communicator.all_gather(shards[0], dim=-1)
+
+    torch.testing.assert_close(out, torch.cat(shards, dim=-1), rtol=0, atol=0)
+    communicator.pynccl_comm.all_gather.assert_not_called()
+
+
+def test_time_cuda_op_cudagraph_captures_replays_and_returns_median_us(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events_log: list[str] = []
+    default_stream = SimpleNamespace(name="default")
+    created_streams: list[Any] = []
+
+    class _FakeStream:
+        def __init__(self, device=None):
+            self.device = device
+            self.waited_on: list[Any] = []
+            created_streams.append(self)
+
+        def wait_stream(self, other):
+            self.waited_on.append(other)
+
+    @contextmanager
+    def _fake_stream_ctx(s):
+        events_log.append(f"enter_stream:{s is default_stream}")
+        try:
+            yield
+        finally:
+            events_log.append("exit_stream")
+
+    replay_count = 0
+    reset_count = 0
+
+    class _FakeGraph:
+        def replay(self):
+            nonlocal replay_count
+            replay_count += 1
+            events_log.append("replay")
+
+        def reset(self):
+            nonlocal reset_count
+            reset_count += 1
+            events_log.append("reset")
+
+    captured_calls: list[tuple[Any, Any]] = []
+
+    @contextmanager
+    def _fake_graph_ctx(graph, pool=None, stream=None):
+        captured_calls.append((pool, stream))
+        events_log.append("capture_begin")
+        try:
+            yield
+        finally:
+            events_log.append("capture_end")
+
+    elapsed_ms = iter([0.04, 0.02, 0.03, 0.09, 0.025])
+    recorded_streams: list[Any] = []
+
+    class _FakeEvent:
+        def __init__(self, enable_timing: bool = False):
+            self.enable_timing = enable_timing
+
+        def record(self, stream=None):
+            recorded_streams.append(stream)
+
+        def elapsed_time(self, _other) -> float:
+            return next(elapsed_ms)
+
+    monkeypatch.setattr(torch.cuda, "Stream", _FakeStream)
+    monkeypatch.setattr(torch.cuda, "stream", _fake_stream_ctx)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _d=None: default_stream)
+    monkeypatch.setattr(torch.cuda, "default_stream", lambda _d=None: default_stream)
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", _FakeGraph)
+    monkeypatch.setattr(torch.cuda, "graph", _fake_graph_ctx)
+    monkeypatch.setattr(torch.cuda, "Event", _FakeEvent)
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda _d=None: None)
+
+    fn_calls = 0
+
+    def _fn():
+        nonlocal fn_calls
+        fn_calls += 1
+        events_log.append("fn")
+
+    median_us = time_cuda_op_cudagraph(
+        _fn,
+        torch.device("cuda:0"),
+        warmup=3,
+        replay_warmup=2,
+        iters=5,
+    )
+
+    assert median_us == pytest.approx(30.0)
+    assert len(created_streams) == 1
+    assert created_streams[0].waited_on == [default_stream]
+    # 3 eager warmups + 1 capture call
+    assert fn_calls == 4
+    # 2 replay warmups + 5 timed replays
+    assert replay_count == 7
+    assert reset_count == 1
+    assert captured_calls == [(None, created_streams[0])]
+    assert all(s is created_streams[0] for s in recorded_streams)
+    assert len(recorded_streams) == 10
+    assert events_log[:6] == [
+        "enter_stream:False",
+        "fn",
+        "fn",
+        "fn",
+        "capture_begin",
+        "fn",
+    ]
+    assert events_log[6] == "capture_end"
+    assert events_log[-2:] == ["reset", "exit_stream"]
+
+    # Explicit capture_stream and optional graph_pool are forwarded directly.
+    explicit = SimpleNamespace(name="explicit")
+    pool = (0, 42)
+    elapsed_ms = iter([0.05, 0.01, 0.02])
+    median2 = time_cuda_op_cudagraph(
+        _fn,
+        torch.device("cuda:0"),
+        warmup=1,
+        replay_warmup=1,
+        iters=3,
+        capture_stream=explicit,  # type: ignore[arg-type]
+        graph_pool=pool,
+    )
+    assert median2 == pytest.approx(20.0)
+    assert reset_count == 2
+    assert len(created_streams) == 1
+    assert captured_calls[-1] == (pool, explicit)
+
+
+def test_pcie_ipc_rs_codec_int8_wiring_and_fallbacks(monkeypatch, tmp_path):
+    """KernelConfig.pcie_ipc_rs_codec='int8' forwards codec='int8' with an
+    isolated cache on TP8 BF16 and falls back to native precision when
+    unsupported."""
+    from pydantic import ValidationError
+
+    from vllm.config.kernel import KernelConfig
+
+    monkeypatch.setattr(torch.accelerator, "synchronize", Mock())
+    monkeypatch.setattr(pcie_ipc, "_pcie_ipc_ag_rs_available", True)
+
+    def _run_setup(
+        *,
+        rs_codec: str,
+        world_size: int = 8,
+        dtype: torch.dtype = torch.bfloat16,
+        fi_supports_int8: bool = True,
+        batch_invariant: bool = False,
+    ) -> tuple[pcie_ipc.FlashInferPcieIpcAllReduce, dict[str, Any]]:
+        monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1" if batch_invariant else "0")
+
+        captured_rs_kwargs: dict[str, Any] = {}
+
+        def _make_ar_ag(**_kw):
+            return Mock(ordered_4plus4=True, supports=Mock(return_value=True))
+
+        def _make_rs(**kw):
+            captured_rs_kwargs.update(kw)
+            return Mock(
+                ordered_4plus4=True,
+                int8_enabled=kw.get("codec") == "int8",
+                supports=Mock(return_value=True),
+            )
+
+        rs_cls: Any = Mock(side_effect=_make_rs)
+        if fi_supports_int8:
+            rs_cls.SUPPORTED_CODECS = ("native", "bf16", "int8")
+
+        monkeypatch.setattr(
+            pcie_ipc,
+            "flashinfer_comm",
+            SimpleNamespace(
+                PcieIpcAllReduceWorkspace=Mock(side_effect=_make_ar_ag),
+                PcieIpcAllGatherWorkspace=Mock(side_effect=_make_ar_ag),
+                PcieIpcReduceScatterWorkspace=rs_cls,
+            ),
+        )
+
+        comm = _uninitialized_comm()
+        comm.world_size = world_size
+        comm.ag_rs_requested = True
+        comm._requested_rs_codec = rs_codec
+        comm.setup(
+            hidden_dim=6144,
+            dtype=dtype,
+            capture_sizes=[8, 64, 88, 96],
+            tune_cache=tmp_path / f"pcie_ipc_allreduce_tp_{world_size}.json",
+        )
+        return comm, captured_rs_kwargs
+
+    # 1. Default bf16: no codec kwarg, standard reducescatter cache.
+    assert KernelConfig().pcie_ipc_rs_codec == "bf16"
+    comm, kwargs = _run_setup(rs_codec="bf16")
+    assert comm.rs_codec == "bf16"
+    assert "codec" not in kwargs
+    assert kwargs["tune_cache"].endswith("pcie_ipc_reducescatter_tp_8.json")
+
+    # 2. Opt-in int8 (case-insensitive) on TP8 BF16 forwards codec='int8'
+    #    and isolates the tune/envelope cache path.
+    for raw_codec in ("int8", "INT8"):
+        cfg = KernelConfig(pcie_ipc_rs_codec=raw_codec)  # type: ignore[arg-type]
+        assert cfg.pcie_ipc_rs_codec == "int8"
+        comm, kwargs = _run_setup(rs_codec=cfg.pcie_ipc_rs_codec)
+        assert comm.rs_codec == "int8"
+        assert kwargs["codec"] == "int8"
+        assert kwargs["tune_cache"].endswith("pcie_ipc_reducescatter_int8_tp_8.json")
+
+    # 3. Older FlashInfer without INT8 RS falls back cleanly to bf16.
+    comm, kwargs = _run_setup(rs_codec="int8", fi_supports_int8=False)
+    assert comm.rs_codec == "bf16"
+    assert "codec" not in kwargs
+    assert kwargs["tune_cache"].endswith("pcie_ipc_reducescatter_tp_8.json")
+
+    # 4. Non-TP8 falls back to bf16.
+    comm, kwargs = _run_setup(rs_codec="int8", world_size=4)
+    assert comm.rs_codec == "bf16"
+    assert "codec" not in kwargs
+
+    # 5. Non-BF16 dtype falls back to bf16.
+    comm, kwargs = _run_setup(rs_codec="int8", dtype=torch.float16)
+    assert comm.rs_codec == "bf16"
+    assert "codec" not in kwargs
+
+    # 6. VLLM_BATCH_INVARIANT disables INT8 RS.
+    comm, kwargs = _run_setup(rs_codec="int8", batch_invariant=True)
+    assert comm.rs_codec == "bf16"
+    assert "codec" not in kwargs
+
+    # 7. Invalid KernelConfig choice fails fast.
+    with pytest.raises(ValidationError):
+        KernelConfig(pcie_ipc_rs_codec="fp8")  # type: ignore[arg-type]
+
+
+def test_pcie_ipc_leaves_dbo_steps_to_other_backends(monkeypatch):
+    """A workspace serves the one stream it was set up on, while microbatches
+    hand their collectives to the DBO comm stream."""
+    from vllm.v1.worker import ubatching
+
+    ar = _uninitialized_comm()
+    ar.hidden_dim = 4096
+    ar.widths = frozenset({4096})
+    ar.dtype = torch.bfloat16
+    ar.workspace = Mock()
+    ar.workspace.supports.return_value = True
+    ag = _uninitialized_ag_comm()
+    ag.workspace = Mock()
+    ag.dtype = torch.bfloat16
+    ag.widths = frozenset({4096})
+    ag.max_rows = {4096: 16}
+    inp = SimpleNamespace(
+        is_cuda=True,
+        is_contiguous=lambda: True,
+        dim=lambda: 2,
+        shape=(16, 4096),
+        dtype=torch.bfloat16,
+        data_ptr=lambda: 256,
+    )
+    assert ar.should_use(inp) and ag.should_use(inp)
+    monkeypatch.setattr(ubatching, "_THREAD_ID_TO_CONTEXT", {0: 0})
+    assert not ar.should_use(inp) and not ag.should_use(inp)
+
+
+def test_envelope_times_against_the_ring_where_it_runs(monkeypatch, tmp_path):
+    """Where the DMA ring takes a gather, PCIe IPC must beat the ring, not
+    NCCL; the baseline keys the cache."""
+    monkeypatch.setattr(torch.accelerator, "synchronize", Mock())
+    latency_us: dict[str, float] = {}
+    workspace = Mock()
+    workspace.supports.return_value = True
+    workspace.all_gather.side_effect = lambda inp, out=None, config=None: (
+        latency_us.__setitem__("last", 20.0 if inp.shape[0] <= 48 else 90.0)
+    )
+    monkeypatch.setattr(
+        pcie_ipc,
+        "flashinfer_comm",
+        SimpleNamespace(PcieIpcAllGatherWorkspace=Mock(return_value=workspace)),
+    )
+    pynccl = Mock(disabled=False)
+    pynccl.all_gather.side_effect = lambda out, inp: latency_us.__setitem__(
+        "last", 80.0
+    )
+    ring = Mock(disabled=False, sharded_min_bytes=1, curves={})
+    ring.supports_sharded.side_effect = lambda inp, full, **kw: inp.shape[0] >= 16
+    ring.all_gather.side_effect = lambda inp, out=None: latency_us.__setitem__(
+        "last", 15.0
+    )
+    ring.dispatch_signature.return_value = "dma_ring:test"
+
+    def timer(fn, _device):
+        fn()
+        return latency_us["last"]
+
+    def calibrate(dma_ring):
+        ag = _uninitialized_ag_comm()
+        ag.device = torch.device("cpu")
+        ag.setup(
+            widths={4608},
+            dtype=torch.bfloat16,
+            capture_sizes=[1, 8, 16, 32, 48, 56, 64, 80, 128],
+            tune_cache=tmp_path / "pcie_ipc_tp_allgather.json",
+            pynccl_comm=pynccl,
+            envelope_timer=timer,
+            dma_ring=dma_ring,
+        )
+        return ag.max_rows[4608]
+
+    # Against NCCL alone IPC wins up to 48 rows; the ring beats it from 16 on
+    # (13 is the largest probe below).
+    assert calibrate(None) == 48
+    assert calibrate(ring) == 13
+
+
+def test_rs_int8_envelope_calibrates_against_dma_ring_i8(monkeypatch, tmp_path):
+    """PCIe IPC INT8 reduce-scatter calibrates against DMA i8_ring where the
+    ring runs, keeping small tensors on PCIe IPC and handing larger ones to the
+    ring with an isolated int8 envelope cache."""
+    monkeypatch.setattr(torch.accelerator, "synchronize", Mock())
+    monkeypatch.setattr(pcie_ipc, "_pcie_ipc_ag_rs_available", True)
+    latency_us: dict[str, float] = {}
+
+    ar_ws = Mock(ordered_4plus4=True, supports=Mock(return_value=True))
+    ar_ws.all_reduce.side_effect = lambda inp, out=None: latency_us.__setitem__(
+        "last", 10.0
+    )
+    ag_ws = Mock(ordered_4plus4=True, supports=Mock(return_value=True))
+    ag_ws.all_gather.side_effect = lambda inp, out=None: latency_us.__setitem__(
+        "last", 10.0
+    )
+    rs_ws = Mock(
+        ordered_4plus4=True, int8_enabled=True, supports=Mock(return_value=True)
+    )
+    # PCIe IPC int8 wins <= 64 local rows (<= 6 MiB full on TP8 x 6144 BF16),
+    # loses to DMA i8_ring at >= 96 local rows (>= 9 MiB).
+    rs_ws.reduce_scatter.side_effect = lambda inp, out=None: latency_us.__setitem__(
+        "last", 25.0 if (inp.shape[0] // 8) <= 64 else 55.0
+    )
+    rs_cls: Any = Mock(return_value=rs_ws)
+    rs_cls.SUPPORTED_CODECS = ("native", "bf16", "int8")
+    monkeypatch.setattr(
+        pcie_ipc,
+        "flashinfer_comm",
+        SimpleNamespace(
+            PcieIpcAllReduceWorkspace=Mock(return_value=ar_ws),
+            PcieIpcAllGatherWorkspace=Mock(return_value=ag_ws),
+            PcieIpcReduceScatterWorkspace=rs_cls,
+        ),
+    )
+
+    pynccl = Mock(disabled=False)
+    pynccl.all_reduce.side_effect = lambda inp, out: latency_us.__setitem__(
+        "last", 100.0
+    )
+    pynccl.all_gather.side_effect = lambda out, inp: latency_us.__setitem__(
+        "last", 100.0
+    )
+    pynccl.reduce_scatter.side_effect = lambda out, inp: latency_us.__setitem__(
+        "last", 100.0
+    )
+
+    ring = Mock(disabled=False, sharded_min_bytes=1 << 20, curves={})
+    ring.supports_sharded.side_effect = lambda inp, full, **kw: (
+        inp.numel() == full and full * 2 >= (1 << 20)
+    )
+    ring.reduce_scatter.side_effect = lambda inp, out=None: latency_us.__setitem__(
+        "last", 40.0
+    )
+    ring.dispatch_signature.return_value = "dma_ring:1048576:i8_ring:{}"
+
+    def timer(fn, _device):
+        fn()
+        return latency_us["last"]
+
+    def calibrate(dma_ring):
+        comm = _uninitialized_comm()
+        comm.device = torch.device("cpu")
+        comm.world_size = 8
+        comm.ag_rs_requested = True
+        comm._requested_rs_codec = "int8"
+        comm.setup(
+            hidden_dim=6144,
+            dtype=torch.bfloat16,
+            capture_sizes=[64, 128, 256, 512, 768, 1024],
+            tune_cache=tmp_path / "pcie_ipc_allreduce_tp_8.json",
+            pynccl_comm=pynccl,
+            envelope_timer=timer,
+            dma_ring=dma_ring,
+        )
+        return comm
+
+    # Against NCCL alone (100us), PCIe IPC int8 (25/55us) wins every bucket up
+    # to 128 local rows; against DMA i8_ring (40us), IPC wins <= 64 local rows
+    # and yields >= 96 local rows to the ring.
+    vs_nccl = calibrate(None)
+    vs_ring = calibrate(ring)
+    assert vs_nccl.rs_codec == "int8"
+    assert vs_nccl.rs_max_rows[6144] == 128
+    assert vs_ring.rs_codec == "int8"
+    assert vs_ring.rs_max_rows[6144] == 64
+    assert (tmp_path / "pcie_ipc_reducescatter_int8_tp_8_envelope.json").is_file()

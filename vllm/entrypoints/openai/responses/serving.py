@@ -11,6 +11,7 @@ from typing import Any, Final, cast
 
 from fastapi import Request
 from openai.types.responses import (
+    ResponseErrorEvent,
     ResponseOutputItem,
     ResponseOutputItemDoneEvent,
     ResponseOutputMessage,
@@ -18,7 +19,6 @@ from openai.types.responses import (
     ResponseStatus,
 )
 from openai.types.responses.response_output_text import Logprob, LogprobTopLogprob
-from pydantic import TypeAdapter
 
 from vllm import envs
 from vllm.config.utils import replace
@@ -94,6 +94,7 @@ from vllm.renderers.online_renderer import (
     ResponsesPreviousMessages,
     ResponsesRenderResult,
 )
+from vllm.renderers.prompt_reuse import with_rendered_prompt
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.tokenizers import TokenizerLike
 from vllm.utils import random_uuid
@@ -483,6 +484,11 @@ class OpenAIServingResponses(GenerateBaseServing):
                     context = SimpleContext(
                         response_parser=response_parser,
                     )
+            context.prompt_input = engine_input
+            if request.return_token_ids:
+                context.prompt_token_ids = self._extract_prompt_components(
+                    engine_input
+                ).token_ids
 
             reasoning_parser_kwargs = None
             if (
@@ -940,8 +946,11 @@ class OpenAIServingResponses(GenerateBaseServing):
             status=status,
             usage=usage,
             metrics=per_request_metrics,
-            kv_transfer_params=context.kv_transfer_params,
+            kv_transfer_params=with_rendered_prompt(
+                context.kv_transfer_params, context.prompt_input
+            ),
             ec_transfer_params=context.ec_transfer_params,
+            prompt_token_ids=context.prompt_token_ids,
         )
 
         if request.store:
@@ -1469,9 +1478,15 @@ class OpenAIServingResponses(GenerateBaseServing):
                 ):
                     yield event_data
             except GenerationError as e:
-                error_json = self._convert_generation_error_to_streaming_response(e)
+                error = self.create_error_response(e).error
                 yield _increment_sequence_number_and_return(
-                    TypeAdapter(StreamingResponsesResponse).validate_json(error_json)
+                    ResponseErrorEvent(
+                        type="error",
+                        sequence_number=-1,
+                        code=str(error.code),
+                        message=error.message,
+                        param=error.param,
+                    )
                 )
                 return
 

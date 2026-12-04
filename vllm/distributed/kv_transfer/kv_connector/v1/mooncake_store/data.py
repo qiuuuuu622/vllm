@@ -15,10 +15,16 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
     KVConnectorWorkerMetadata,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.direct_read import (
+    RemoteDirectReadSpec,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (
     KeyMetadata,
     RankLocalStoreLayout,
     StoreLayout,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.prefix_state import (
+    PrefixStoreState,
 )
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
@@ -211,11 +217,16 @@ class MooncakeLookupResult:
         tail_key_boundaries: Hash boundary used to store each cache group's
             tail block when `hit_length` does not identify its store key.
             There is one entry per group for every nonzero hit.
+        shared_prefix_boundary: Longest single-group hit when a
+            sparse-retention group (Mamba, sliding window) cut `hit_length`,
+            else 0. The scheduler pins it as the request's shared-prefix
+            junction so the recompute retains that group's state there.
 
     """
 
     hit_length: int
     tail_key_boundaries: tuple[TailKeyBoundary, ...] = ()
+    shared_prefix_boundary: int = 0
 
 
 @dataclass(slots=True)
@@ -227,6 +238,10 @@ class LoadSpec:
     can_load: bool
     token_len: int = 0
     tail_key_boundaries: tuple[TailKeyBoundary, ...] = ()
+    # Optional subset of store group indices to load (None loads all store groups).
+    group_ids: tuple[int, ...] | None = None
+    # Validated cross-topology direct-read plan (None uses local store layouts).
+    remote_direct_read: RemoteDirectReadSpec | None = None
 
 
 @dataclass(slots=True)
@@ -236,7 +251,7 @@ class RequestTracker:
     req_id: str
     token_len: int
     allocated_block_ids: tuple[list[int], ...]
-    num_saved_tokens: int = 0
+    prefix_state: PrefixStoreState = field(default_factory=PrefixStoreState)
     token_ids: list[int] | None = None
     has_pending_offload: bool = False
     # Snapshot of the prefill range length at tracker creation time.
@@ -309,6 +324,8 @@ class ReqMeta:
     # Set on the save that first covers the whole prompt, so the scheduler
     # publishes the prompt's partial tail once rather than on every save.
     publish_partial_tail: bool = False
+    # Prefix length already verified in the external store from token 0.
+    verified_store_tokens: int = 0
 
     @staticmethod
     def from_request_tracker(
@@ -328,7 +345,7 @@ class ReqMeta:
             block_hashes = []
         input_token_len = tracker.token_len
 
-        token_ids_start = tracker.num_saved_tokens
+        token_ids_start = tracker.prefix_state.num_saved_tokens
         chunk_boundary = cdiv(token_ids_start + 1, block_size) * block_size
         save_token_len = input_token_len
         if tracker.max_offload_tokens is not None:
@@ -359,7 +376,7 @@ class ReqMeta:
             return None
 
         if not skip_save:
-            tracker.num_saved_tokens = num_tokens_to_save
+            tracker.prefix_state.advance_save(num_tokens_to_save, block_size)
             tracker.partial_tail_sent |= publish_tail
 
         token_ids = None
@@ -397,6 +414,7 @@ class ReqMeta:
             completed_token_len=input_token_len,
             publish_partial_tail=publish_tail and not skip_save,
             max_offload_tokens=tracker.max_offload_tokens,
+            verified_store_tokens=tracker.prefix_state.verified_store_tokens,
         )
 
 
@@ -428,6 +446,8 @@ class MooncakeStoreConnectorMetadata(KVConnectorMetadata):
         self.requests: list[ReqMeta] = []
         self.unfinished_request_ids = unfinished_request_ids
         self.preempted_req_ids = preempted_req_ids
+        # The loads were sent to start_early_load_kv() when the step was scheduled.
+        self.loads_started_early = False
 
     def add_request(self, req_meta: ReqMeta) -> None:
         self.requests.append(req_meta)

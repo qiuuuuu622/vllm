@@ -83,9 +83,15 @@ steps:
   - tests/models/test_deepseek_v4_vl.py
   - tests/models/test_deepseek_v41_decoder_replay_layers.py
   - tests/models/test_deepseek_v41_replay_batch.py
+  - tests/models/test_deepseek_v41_token_parallel_graphs.py
   - tests/models/test_deepseek_v41_pcp.py
   - tests/models/test_deepseek_v41_pipeline.py
   - tests/models/deepseek_v41/nvidia/test_fused_markov.py
+  - tests/models/deepseek_v41/nvidia/test_dspark_vocab_shard.py
+  - tests/models/deepseek_v41/nvidia/test_dspark_vocab_shard_chain.py
+  - tests/models/deepseek_v41/test_vl_image_span.py
+  - vllm/models/deepseek_v41/common/ops/cache_utils.py
+  - tests/models/deepseek_v41/test_global_topk_indices.py
   - tests/models/transformers/test_layer_registry_e2e.py
   - tests/models/test_deepseek_v41_replay_start.py
   - tests/models/test_muse_spark_rocm_loading.py
@@ -112,9 +118,14 @@ steps:
       tests/models/test_deepseek_v41_replay_start.py
       tests/models/test_deepseek_v41_decoder_replay_layers.py
       tests/models/test_deepseek_v41_replay_batch.py
+      tests/models/test_deepseek_v41_token_parallel_graphs.py
       tests/models/test_deepseek_v41_pcp.py
       tests/models/test_deepseek_v41_pipeline.py
       tests/models/deepseek_v41/nvidia/test_fused_markov.py
+      tests/models/deepseek_v41/nvidia/test_dspark_vocab_shard.py
+      tests/models/deepseek_v41/nvidia/test_dspark_vocab_shard_chain.py
+      tests/models/deepseek_v41/test_vl_image_span.py
+      tests/models/deepseek_v41/test_global_topk_indices.py
       tests/models/test_muse_spark_rocm_loading.py
       tests/models/test_muse_spark_nvidia_shared_rope.py
       tests/models/test_muse_spark_logits_local.py
@@ -711,6 +722,9 @@ steps:
   - tests/models/test_language_model_cache_is_weak.py
   - tests/models/deepseek_v32/test_sequence_parallel.py
   - tests/models/deepseek_v32/test_pp_topk.py
+  - tests/models/deepseek_v32/test_decode_indexer_overlap.py
+  - tests/models/deepseek_v32/test_vocab_shard_logits_local.py
+  - tests/models/deepseek_v32/test_eager_fp8_quant_fusions.py
   - tests/models/test_deepseek_v4_fi_moe_ep.py
   - tests/models/test_deepseek_dspark_packed_mapping.py
   - tests/models/test_dspark_mla.py
@@ -732,6 +746,9 @@ steps:
       tests/models/test_language_model_cache_is_weak.py
       tests/models/deepseek_v32/test_sequence_parallel.py
       tests/models/deepseek_v32/test_pp_topk.py
+      tests/models/deepseek_v32/test_decode_indexer_overlap.py
+      tests/models/deepseek_v32/test_vocab_shard_logits_local.py
+      tests/models/deepseek_v32/test_eager_fp8_quant_fusions.py
       tests/models/test_deepseek_v4_fi_moe_ep.py
       tests/models/test_deepseek_dspark_packed_mapping.py
       tests/models/test_dspark_mla.py
@@ -840,7 +857,7 @@ steps:
   # The SM80 kernels need SM80 or newer and run here; the eight-GPU all-reduce
   # and rank-major all-gather tests are SM80-only and skip.
   - pytest -v -s tests/models/deepseek_v41/nvidia/specialized_decode/ampere tests/models/deepseek_v41/nvidia/specialized_decode/hopper tests/models/deepseek_v41/nvidia/specialized_decode/test_metadata_graph_state.py
-  - pytest -v -s tests/models/deepseek_v41/nvidia/test_mhc_dispatch.py tests/models/deepseek_v41/nvidia/test_mxfp4_marlin_padding.py tests/models/deepseek_v41/nvidia/test_quantization.py tests/models/deepseek_v41/test_quant_config.py
+  - pytest -v -s tests/models/deepseek_v41/nvidia/test_mhc_dispatch.py tests/models/deepseek_v41/nvidia/test_decode_mhc_and_copy_opt.py tests/models/deepseek_v41/nvidia/test_mxfp4_marlin_padding.py tests/models/deepseek_v41/nvidia/test_quantization.py tests/models/deepseek_v41/nvidia/test_topk_align.py tests/models/deepseek_v41/nvidia/test_token_parallel_mxfp8_rows.py tests/models/deepseek_v41/test_engram_and_replay_opt.py tests/models/deepseek_v41/test_packed_attention_all_gather.py tests/models/deepseek_v41/test_quant_config.py
 
 - label: ":nvidia: (B200) Mistral Large 4"
   key: mistral-large-4-unit-tests-b200

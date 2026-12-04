@@ -1046,3 +1046,81 @@ def test_fp8_weights_without_prepare_hook_are_unchanged():
         TritonExperts, torch.nn.Module(), *weights, None, None
     )
     assert all(a is b for a, b in zip(converted, weights, strict=True))
+
+
+@pytest.mark.parametrize(
+    ("cc", "humming_available", "activation_key", "expected_backend"),
+    [
+        pytest.param(
+            120, True, None, NvFp4MoeBackend.HUMMING, id="sm120-w4a16-humming"
+        ),
+        pytest.param(
+            120, False, None, NvFp4MoeBackend.MARLIN, id="sm120-w4a16-marlin-fallback"
+        ),
+        pytest.param(
+            120,
+            True,
+            kNvfp4Dynamic,
+            NvFp4MoeBackend.FLASHINFER_CUTLASS,
+            id="sm120-w4a4-keeps-cutlass",
+        ),
+        pytest.param(80, True, None, NvFp4MoeBackend.MARLIN, id="sm80-w4a16-marlin"),
+        pytest.param(100, True, None, NvFp4MoeBackend.MARLIN, id="sm100-w4a16-marlin"),
+    ],
+)
+def test_nvfp4_w4a16_prefers_humming_over_marlin_on_sm120(
+    monkeypatch,
+    cc: int,
+    humming_available: bool,
+    activation_key,
+    expected_backend: NvFp4MoeBackend,
+):
+    """SM120 prefers Humming over Marlin for NVFP4 W4A16 MoE while keeping
+    W4A4 backends ranked ahead of both and preserving Marlin fallback."""
+    from vllm.model_executor.layers.fused_moe.experts.flashinfer_cutlass_moe import (
+        FlashInferExperts,
+    )
+    from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
+        HummingIndexedExperts,
+    )
+
+    fake_platform = SimpleNamespace(
+        is_cuda=lambda: True,
+        is_device_capability_family=lambda family: (cc // 10) * 10 == family,
+        get_device_capability=lambda: SimpleNamespace(to_int=lambda: cc),
+    )
+    monkeypatch.setattr(nvfp4_oracle, "current_platform", fake_platform)
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.quantization.utils.humming.priority.prefers_humming",
+        lambda cap=None: cc == 90,
+    )
+
+    def _is_supported(cls, cfg, w_key, a_key, fmt):
+        if cls is FlashInferExperts:
+            return (a_key == kNvfp4Dynamic), "requires W4A4"
+        if cls is HummingIndexedExperts:
+            return humming_available, "humming unavailable"
+        if cls is MarlinExperts:
+            return (a_key is None), "requires A16"
+        return False, "unsupported"
+
+    kernels = {
+        NvFp4MoeBackend.FLASHINFER_CUTLASS: FlashInferExperts,
+        NvFp4MoeBackend.MARLIN: MarlinExperts,
+        NvFp4MoeBackend.HUMMING: HummingIndexedExperts,
+    }
+    for k_cls in kernels.values():
+        monkeypatch.setattr(k_cls, "is_supported_config", staticmethod(_is_supported))
+    monkeypatch.setattr(
+        nvfp4_oracle,
+        "backend_to_kernel_cls",
+        lambda backend: [kernels[backend]] if backend in kernels else [],
+    )
+
+    backend, experts_cls = select_nvfp4_moe_backend(
+        make_dummy_moe_config(hidden_dim=4096, intermediate_size=2048),
+        weight_key=kNvfp4Static,
+        activation_key=activation_key,
+    )
+    assert backend == expected_backend
+    assert experts_cls is kernels[expected_backend]

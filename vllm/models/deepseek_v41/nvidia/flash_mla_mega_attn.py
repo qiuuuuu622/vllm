@@ -53,6 +53,7 @@ from vllm.utils.deep_gemm import fp8_einsum, get_tma_aligned_size
 from vllm.utils.import_utils import has_cutedsl
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.attention.ops.flashmla import is_flashmla_sparse_supported
+from vllm.v1.worker.ubatching import dbo_token_rows
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if TYPE_CHECKING:
@@ -417,7 +418,7 @@ class DeepseekV4MegaAttnAttention(DeepseekV4FlashMLAAttention):
         assert self.topk_indices_buffer is not None
         num_decode_tokens = swa_metadata.num_decode_tokens
         indices, lens = compute_global_topk_indices_and_lens(
-            self.topk_indices_buffer[:num_decode_tokens],
+            dbo_token_rows(self.topk_indices_buffer)[:num_decode_tokens],
             swa_metadata.token_to_req_indices,
             flashmla_metadata.block_table[: swa_metadata.num_decodes],
             flashmla_metadata.block_size // self.compress_ratio,
@@ -519,7 +520,7 @@ class DeepseekV4MegaAttnAttention(DeepseekV4FlashMLAAttention):
         assert query_start_loc_cpu is not None and query_start_loc is not None
         prefill_token_base = query_start_loc_cpu[num_decodes]
         assert self.topk_indices_buffer is not None
-        topk_indices = self.topk_indices_buffer[num_decode_tokens:][
+        topk_indices = dbo_token_rows(self.topk_indices_buffer)[num_decode_tokens:][
             : swa_metadata.num_prefill_tokens
         ]
         top_k = 0 if swa_only else topk_indices.shape[-1]

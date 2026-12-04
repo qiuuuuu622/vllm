@@ -9,7 +9,11 @@ from typing import TYPE_CHECKING, Any, final
 
 import torch
 
+if TYPE_CHECKING:
+    from vllm.distributed.eplb.eplb_state import EplbLayerState
+
 import vllm.envs as envs
+from vllm.model_executor.kernels.l2_prefetch import L2Prefetch
 from vllm.model_executor.layers.fused_moe.activation import (
     ApplyMoEActivationConfig,
     MoEActivation,
@@ -21,17 +25,20 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEQuantConfig,
     RoutingMethodType,
 )
+from vllm.model_executor.layers.fused_moe.l2_prefetch import get_l2_prefetcher
 from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
 from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
     RoutedExpertsSink,
 )
 from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
     SharedExperts,
+    SharedExpertsInput,
     SharedExpertsOrder,
 )
 from vllm.model_executor.layers.fused_moe.utils import (
     _resize_cache,
 )
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     check_activation_quant_fallback,
@@ -332,6 +339,16 @@ class FusedMoEPrepareAndFinalize(ABC):
         """
         return False
 
+    def supports_fused_eplb(self) -> bool:
+        """Whether `prepare` fuses EPLB replica mapping and load recording
+        when passed an `EplbLayerState`."""
+        return False
+
+    def supports_prequantized_input(self) -> bool:
+        """Whether `prepare` takes an input its caller quantized, passed with
+        its scales as `a1_scale`, and hands both to the experts as they are."""
+        return False
+
 
 # TODO: pass FusedMoEParallelConfig in as ctor parameter?
 class FusedMoEPrepareAndFinalizeModular(FusedMoEPrepareAndFinalize):
@@ -607,6 +624,12 @@ class FusedMoEExperts(ABC):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:  # noqa: B027
         pass
 
+    @staticmethod
+    def uses_passthrough_all2all() -> bool:
+        """Whether these experts dispatch and combine internally under
+        `all2all_backend='passthrough'`."""
+        return False
+
     # Experts whose kernels need a load-time FP8 weight layout may define
     # `prepare_fp8_weights(layer, w13, w2, w13_scale, w2_scale, w13_input_scale,
     # w2_input_scale) -> (w13, w2, w13_scale, w2_scale)` as a static method.
@@ -657,6 +680,12 @@ class FusedMoEExperts(ABC):
         Sample subclasses that override are AITER and FlashInfer CUTLASS.
         """
         return False
+
+    def input_quant_key(self) -> QuantKey | None:
+        """The key of a pre-quantized input these experts take in place of
+        quantizing their input, its scales arriving as `a1q_scale`; None when
+        they take none."""
+        return None
 
     def router_weight_application(self) -> RouterWeightApplication:
         return RouterWeightApplication.PREPARE
@@ -1254,6 +1283,12 @@ class FusedMoEKernelModularImpl:
         self.shared_experts: SharedExperts | None = None
         moe_parallel_config = fused_experts.moe_config.moe_parallel_config
         self.moe_parallel_config = moe_parallel_config
+        # Fill L2 with the next GEMM's weights while the EP all-to-all runs.
+        self.l2_prefetcher = (
+            get_l2_prefetcher()
+            if envs.VLLM_MOE_L2_PREFETCH and prepare_finalize.num_dispatchers() > 1
+            else None
+        )
         self.is_dp_ep = (
             moe_parallel_config is not None
             and moe_parallel_config.dp_size > 1
@@ -1327,7 +1362,7 @@ class FusedMoEKernelModularImpl:
         # Idle collective ranks still need the workspace manager initialized.
         max_shape_size = max(1, prod(workspace13_shape), prod(fused_out_shape))
 
-        if current_platform.is_cpu():
+        if current_platform.is_cpu() or device.type == "cpu":
             # Every CPU FusedMoEExpertsModular kernel reports zero-sized
             # workspace13/workspace2 (it manages its own scratch space
             # internally) and just needs the output buffer, so skip the
@@ -1363,7 +1398,7 @@ class FusedMoEKernelModularImpl:
     def _maybe_apply_shared_experts(
         self,
         shared_experts: SharedExperts | None,
-        shared_experts_input: torch.Tensor | None,
+        shared_experts_input: SharedExpertsInput | None,
     ):
         if shared_experts is not None:
             assert self.prepare_finalize.supports_async()
@@ -1381,6 +1416,8 @@ class FusedMoEKernelModularImpl:
         global_num_experts: int,
         expert_map: torch.Tensor | None,
         apply_router_weight_on_input: bool,
+        eplb_state: "EplbLayerState | None" = None,
+        a1_scale: torch.Tensor | None = None,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor | None,
@@ -1389,8 +1426,21 @@ class FusedMoEKernelModularImpl:
         torch.Tensor,
     ]:
         """The _prepare method is a wrapper around self.prepare_finalize.prepare
-        that handles DBO and async.
+        that handles DBO and async. `a1_scale` holds the scales of an input the
+        caller quantized.
         """
+        extra: dict[str, Any] = {}
+        if eplb_state is not None:
+            assert self.prepare_finalize.supports_fused_eplb(), (
+                f"{type(self.prepare_finalize).__name__} does not support fused EPLB."
+            )
+            extra["eplb_state"] = eplb_state
+        if a1_scale is not None:
+            assert self.prepare_finalize.supports_prequantized_input(), (
+                f"{type(self.prepare_finalize).__name__} takes no quantized input."
+            )
+            extra["a1_scale"] = a1_scale
+
         if not self.prepare_finalize.supports_async():
             # We shouldn't be running an a2a kernel that doesn't
             # support async prepare/finalize
@@ -1415,6 +1465,7 @@ class FusedMoEKernelModularImpl:
                 apply_router_weight_on_input,
                 self.fused_experts.quant_config,
                 defer_input_quant=self.fused_experts.expects_unquantized_inputs,
+                **extra,
             )
         else:
             # Overlap shared expert compute with all2all dispatch.
@@ -1428,6 +1479,7 @@ class FusedMoEKernelModularImpl:
                 apply_router_weight_on_input,
                 self.fused_experts.quant_config,
                 defer_input_quant=self.fused_experts.expects_unquantized_inputs,
+                **extra,
             )
 
             # TODO(lucas): refactor this in the alternative schedules followup
@@ -1486,7 +1538,10 @@ class FusedMoEKernelModularImpl:
 
         # After dispatch, an EP rank may have no work. With passthrough,
         # dispatch happens inside the experts, so idle ranks must participate.
-        if M_full == 0 and not self.moe_parallel_config.use_passthrough_all2all:
+        if M_full == 0 and not (
+            self.moe_parallel_config.use_passthrough_all2all
+            and self.fused_experts.uses_passthrough_all2all()
+        ):
             out_dim = self.fused_experts.output_hidden_dim(a1q.size(-1))
             return a1q.new_empty((*a1q.shape[:-1], out_dim), dtype=in_dtype)
 
@@ -1561,7 +1616,7 @@ class FusedMoEKernelModularImpl:
         topk_ids: torch.Tensor,
         apply_router_weight_on_input: bool,
         shared_experts: SharedExperts | None,
-        shared_experts_input: torch.Tensor | None,
+        shared_experts_input: SharedExpertsInput | None,
     ) -> torch.Tensor:
         """The _finalize method is a wrapper around self.prepare_finalize.finalize
         that handles DBO, async and shared expert overlap.
@@ -1587,6 +1642,12 @@ class FusedMoEKernelModularImpl:
                 not dbo_enabled("dispatch-combine-overlap")
                 or self.prepare_finalize.supports_dbo()
             )
+            table = (
+                shared_experts.prefetch_after_table()
+                if shared_experts is not None and self._l2_prefetch_enabled()
+                else None
+            )
+            prefetching = table is not None and self._l2_prefetch((), table)
 
             self.prepare_finalize.finalize(
                 output,
@@ -1596,7 +1657,16 @@ class FusedMoEKernelModularImpl:
                 apply_router_weight_on_input,
                 self.fused_experts.finalize_weight_and_reduce_impl(),
             )
+            if prefetching:
+                self._l2_prefetch_join()
         else:
+            prefetching = (
+                shared_experts is not None
+                and self._l2_prefetch_enabled()
+                and self._l2_prefetch(
+                    shared_experts.weights(), shared_experts.prefetch_after_table()
+                )
+            )
             finalize_ret = self.prepare_finalize.finalize_async(
                 output,
                 fused_out,
@@ -1627,12 +1697,36 @@ class FusedMoEKernelModularImpl:
                     hook()
 
             receiver()
+            if prefetching:
+                self._l2_prefetch_join()
 
         return output
 
+    def _l2_prefetch_enabled(self) -> bool:
+        return self.l2_prefetcher is not None and not dbo_enabled()
+
+    def _l2_prefetch(self, tensors, table: L2Prefetch | None = None) -> bool:
+        """Start prefetching `tensors` (and `table`) into L2 on a side stream;
+        DBO uses its own stream schedule."""
+        if not self._l2_prefetch_enabled():
+            return False
+        assert self.l2_prefetcher is not None
+        return self.l2_prefetcher.fork(tensors, table)
+
+    def _l2_prefetch_join(self) -> None:
+        assert self.l2_prefetcher is not None
+        self.l2_prefetcher.join()
+
+    def input_quant_key(self) -> QuantKey | None:
+        """The key of a pre-quantized input `apply` takes (see
+        `FusedMoEExperts.input_quant_key`)."""
+        if not self.prepare_finalize.supports_prequantized_input():
+            return None
+        return self.fused_experts.input_quant_key()
+
     def apply(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: torch.Tensor | QuantizedActivation,
         w1: torch.Tensor,
         w2: torch.Tensor,
         topk_ids: torch.Tensor,
@@ -1642,13 +1736,16 @@ class FusedMoEKernelModularImpl:
         expert_map: torch.Tensor | None = None,
         apply_router_weight_on_input: bool = False,
         shared_experts: SharedExperts | None = None,
-        shared_experts_input: torch.Tensor | None = None,
+        shared_experts_input: SharedExpertsInput | None = None,
+        eplb_state: "EplbLayerState | None" = None,
     ) -> torch.Tensor | UnfinalizedMoEOutput:
         """This function computes a Mixture of Experts (MoE) layer using two sets
         of weights, w1 and w2, and top-k gating mechanism.
 
         Args:
-            hidden_states: (torch.Tensor): The input tensor to the MoE layer.
+            hidden_states: (torch.Tensor | QuantizedActivation): The input to
+                the MoE layer, or that input quantized by the caller with the
+                key of `input_quant_key`.
             w1 (torch.Tensor): The first set of expert weights.
             w2 (torch.Tensor): The second set of expert weights.
             topk_ids (torch.Tensor): A map of row to expert id.
@@ -1665,9 +1762,12 @@ class FusedMoEKernelModularImpl:
                 activation. The expert selects whether prepare or GEMM1 applies
                 them; GEMM2 and finalize must not apply them again.
             shared_experts: SharedExperts | None. The shared experts if any.
-            shared_experts_input (Optional[torch.Tensor]): Optional separate
+            shared_experts_input (Optional[SharedExpertsInput]): Optional separate
                 input for shared experts. For latent MoE, this is the original
-                hidden_states before latent projection.
+                hidden_states before latent projection; for fused norm-quant, a
+                pre-quantized activation.
+            eplb_state (Optional[EplbLayerState]): Layer EPLB state forwarded
+                to prepare when the backend supports fused EPLB mapping.
 
         Returns:
             torch.Tensor: The output tensor after applying the MoE layer, or
@@ -1675,11 +1775,19 @@ class FusedMoEKernelModularImpl:
             a fused consumer.
 
         """
-        output = hidden_states.new_empty(
-            (
-                *hidden_states.shape[:-1],
-                self.fused_experts.output_hidden_dim(hidden_states.size(-1)),
+        a1_scale = None
+        if isinstance(hidden_states, QuantizedActivation):
+            assert hidden_states.quant_key == self.input_quant_key(), (
+                f"{type(self.fused_experts).__name__} takes no "
+                f"{hidden_states.quant_key} input"
             )
+            a1, a1_scale = hidden_states.data, hidden_states.scale
+            in_dtype = hidden_states.orig_dtype
+        else:
+            a1, in_dtype = hidden_states, hidden_states.dtype
+        output = a1.new_empty(
+            (*a1.shape[:-1], self.fused_experts.output_hidden_dim(a1.size(-1))),
+            dtype=in_dtype,
         )
 
         local_num_experts = w1.shape[0]
@@ -1690,13 +1798,20 @@ class FusedMoEKernelModularImpl:
             apply_router_weight_on_input
             and self.router_weight_application == RouterWeightApplication.PREPARE
         )
+        # The experts read w1 first: fetch its leading bytes during dispatch.
+        quant_config = self.fused_experts.quant_config
+        prefetching = self._l2_prefetch(
+            (w1, quant_config.w1_scale if quant_config is not None else None)
+        )
         a1q, a1q_scale, expert_tokens_meta, topk_ids, topk_weights = self._prepare(
-            hidden_states,
+            a1,
             topk_weights,
             topk_ids,
             global_num_experts,
             expert_map,
             apply_router_weight_in_prepare,
+            eplb_state=eplb_state,
+            a1_scale=a1_scale,
         )
 
         # Stash the original unquantized hidden states on the LoRA context
@@ -1704,10 +1819,11 @@ class FusedMoEKernelModularImpl:
         # the potentially quantized values produced by _prepare().
         lora_ctx = getattr(self.fused_experts, "_lora_context", None)
         if lora_ctx is not None:
-            lora_ctx.original_hidden_states = hidden_states
+            assert a1_scale is None, "LoRA experts take unquantized input"
+            lora_ctx.original_hidden_states = a1
 
         fused_out = self._fused_experts(
-            in_dtype=hidden_states.dtype,
+            in_dtype=in_dtype,
             a1q=a1q,
             a1q_scale=a1q_scale,
             w1=w1,
@@ -1725,6 +1841,8 @@ class FusedMoEKernelModularImpl:
 
         if lora_ctx is not None:
             lora_ctx.original_hidden_states = None
+        if prefetching:
+            self._l2_prefetch_join()
 
         if isinstance(fused_out, UnfinalizedMoEOutput):
             # Nothing below can run on an unfinalized output: finalize is the
@@ -1740,7 +1858,7 @@ class FusedMoEKernelModularImpl:
         return self._finalize(
             output,
             fused_out,
-            hidden_states,
+            a1,
             topk_weights,
             topk_ids,
             apply_router_weight_on_input,
@@ -1964,6 +2082,12 @@ class FusedMoEKernel:
     def supports_deferred_moe_finalize(self) -> bool:
         return self.prepare_finalize.supports_deferred_moe_finalize()
 
+    def input_quant_key(self) -> QuantKey | None:
+        """The key of a pre-quantized input `apply` takes, if any."""
+        if isinstance(self.impl, FusedMoEKernelModularImpl):
+            return self.impl.input_quant_key()
+        return None
+
     def apply_monolithic(
         self,
         hidden_states: torch.Tensor,
@@ -2038,7 +2162,7 @@ class FusedMoEKernel:
 
     def apply(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: torch.Tensor | QuantizedActivation,
         w1: torch.Tensor,
         w2: torch.Tensor,
         topk_weights: torch.Tensor,
@@ -2048,7 +2172,8 @@ class FusedMoEKernel:
         expert_map: torch.Tensor | None,
         apply_router_weight_on_input: bool,
         shared_experts: SharedExperts | None = None,
-        shared_experts_input: torch.Tensor | None = None,
+        shared_experts_input: SharedExpertsInput | None = None,
+        eplb_state: "EplbLayerState | None" = None,
     ) -> torch.Tensor | UnfinalizedMoEOutput:
         assert isinstance(self.impl, FusedMoEKernelModularImpl)
         return self.impl.apply(
@@ -2063,4 +2188,5 @@ class FusedMoEKernel:
             apply_router_weight_on_input=apply_router_weight_on_input,
             shared_experts=shared_experts,
             shared_experts_input=shared_experts_input,
+            eplb_state=eplb_state,
         )

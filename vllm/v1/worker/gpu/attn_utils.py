@@ -394,6 +394,26 @@ def get_varlen_cudagraph_unsupported_backend(
     return None
 
 
+def supports_varlen_decode_cudagraphs(
+    attn_groups: list[list[AttentionGroup]],
+    vllm_config: VllmConfig,
+    max_query_len: int,
+    additional_attn_cg_support: tuple[AttentionCGSupport, str | None],
+) -> bool:
+    """Whether FULL decode cudagraphs of every attention layer, draft layers
+    included, can replay decode batches that mix 1 to max_query_len tokens per
+    request. Groups built outside init_attn_backend report only their support
+    level, so they must be ALWAYS."""
+    if (
+        get_varlen_cudagraph_unsupported_backend(
+            attn_groups, vllm_config, max_query_len
+        )
+        is not None
+    ):
+        return False
+    return additional_attn_cg_support[0] == AttentionCGSupport.ALWAYS
+
+
 def init_kv_cache(
     forward_context: dict[str, Any],
     kv_cache_config: KVCacheConfig,
@@ -405,6 +425,7 @@ def init_kv_cache(
     block_tables: "BlockTables | None" = None,
     attn_groups: Iterable[AttentionGroup] = (),
     allocate: Callable[[int], torch.Tensor] | None = None,
+    allocate_ssm: Callable[[int], torch.Tensor] | None = None,
 ) -> dict[str, Any]:
     allocation_context = kv_cache_allocation_context or nullcontext()
     with allocation_context:
@@ -426,6 +447,7 @@ def init_kv_cache(
                 vllm_config.cache_config.get_resolved_kv_cache_layout(),
                 kernel_block_sizes,
                 allocate=allocate,
+                allocate_ssm=allocate_ssm,
             )
     return bind_kv_caches(
         kv_caches, forward_context, kv_cache_config, vllm_config, attn_groups
@@ -441,7 +463,8 @@ def bind_kv_caches(
 ) -> dict[str, Any]:
     """Bind per-layer KV cache views to the attention layers."""
     for layer_name, target in get_shared_kv_cache_layers(vllm_config).items():
-        kv_caches[layer_name] = kv_caches[target]
+        if target in kv_caches:
+            kv_caches[layer_name] = kv_caches[target]
     bindable_caches = map_kv_caches_to_kernel_blocks(
         {name: cache for name, cache in kv_caches.items() if name in forward_context},
         attn_groups,

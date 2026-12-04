@@ -16,7 +16,14 @@ if current_platform.is_xpu():
     )
 
 from tests.v1.core.utils import new_kv_cache_group
-from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.config import (
+    AttentionConfig,
+    CacheConfig,
+    KernelConfig,
+    ParallelConfig,
+    VllmConfig,
+    set_current_vllm_config,
+)
 from vllm.models.glm5next.common.attention import Glm5NextIndexerCache
 from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.attention.backends.mla import indexer as indexer_mod
@@ -33,6 +40,54 @@ INDEX_KPOOL = 4
 # The hybrid KDA/mamba manager floors at TP8..TP1; 640 is the geometry of the
 # original report ("the 640-token block table").
 TP_FLOOR_MANAGER_BLOCKS = [640, 1152, 2176, 4352]
+
+
+@pytest.mark.parametrize(
+    "explicit,reader,codec,topk,dcp,expected",
+    [
+        (True, True, "fp8", "auto", 1, [128, 256]),
+        (False, True, "fp8", "auto", 1, [256]),
+        (True, False, "fp8", "auto", 1, [256]),
+        (True, True, "mxfp4", "auto", 1, [256]),
+        (True, True, "fp8", "flashinfer_sm120", 1, [256]),
+        (True, True, "fp8", "auto", 2, [256]),
+    ],
+)
+def test_sm120_pool_pages_follow_loaded_reader(
+    explicit, reader, codec, topk, dcp, expected, monkeypatch
+):
+    cfg = VllmConfig(
+        cache_config=CacheConfig(block_size=128) if explicit else CacheConfig(),
+        attention_config=AttentionConfig(indexer_kv_dtype=codec),
+        kernel_config=KernelConfig(sparse_indexer_topk_backend=topk),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=dcp,
+            decode_context_parallel_size=dcp,
+            distributed_executor_backend="mp",
+        ),
+    )
+    monkeypatch.setattr(
+        current_platform, "is_device_capability_family", lambda n: n == 120
+    )
+    monkeypatch.setattr(
+        indexer_mod,
+        "supports_paged_mqa_block_size",
+        lambda major, rows: reader and (major, rows) == (12, 32),
+    )
+    with set_current_vllm_config(cfg):
+        cache = Glm5NextIndexerCache(
+            head_dim=132 if codec == "fp8" else 68,
+            dtype=torch.uint8,
+            prefix="indexer",
+            cache_config=cfg.cache_config,
+            index_kpool=INDEX_KPOOL,
+        )
+        spec = cache.get_kv_cache_config(cfg).spec
+    backend = cache.get_attn_backend()
+    assert backend.get_supported_kernel_block_sizes(spec) == expected
+    assert select_common_block_size(256, [backend], [spec]) == 256
+    if 128 in expected:
+        assert select_common_block_size(640, [backend], [spec]) == 128
 
 
 def _mock_rocm_platform(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -846,3 +846,60 @@ def test_unwrap_recurses_through_nested_wrappers():
 
     assert inner.unwrap() is model
     assert outer.unwrap() is model
+
+
+def test_sparse_attn_indexer_op_breaks_during_piecewise_capture(monkeypatch):
+    from unittest.mock import Mock
+
+    from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
+    from vllm.config import CUDAGraphMode
+    from vllm.forward_context import set_forward_context
+    from vllm.model_executor.layers.sparse_indexer.runtime import sparse_attn_indexer
+
+    empty = torch.empty(0)
+    indices = torch.empty(0, dtype=torch.int32)
+
+    def index():
+        return sparse_attn_indexer(
+            empty,
+            "layer",
+            empty,
+            empty,
+            None,
+            None,
+            empty,
+            128,
+            "ue8m0",
+            2048,
+            128,
+            4096,
+            4096,
+            indices,
+            True,
+            False,
+            False,
+            "",
+        )
+
+    config = _mock_vllm_config()
+    capture = Mock(_capturing=True)
+    capture.add_eager.return_value = indices
+    monkeypatch.setattr(
+        BreakableCUDAGraphCapture._tls, "active", capture, raising=False
+    )
+    with set_forward_context(
+        None, config, cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE
+    ):
+        assert index() is indices
+    capture.add_eager.assert_called_once()
+
+    with (
+        set_forward_context(None, config, cudagraph_runtime_mode=CUDAGraphMode.FULL),
+        patch(
+            "vllm.model_executor.layers.sparse_indexer.runtime.get_forward_context",
+            side_effect=RuntimeError("entered body"),
+        ),
+        pytest.raises(RuntimeError, match="entered body"),
+    ):
+        index()
+    capture.add_eager.assert_called_once()

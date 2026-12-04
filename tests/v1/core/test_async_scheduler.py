@@ -993,6 +993,43 @@ def test_pp_microbatch_cap_default_on(monkeypatch: pytest.MonkeyPatch):
     assert steps == [4500, 4096, 4096, 4096, 1212]
 
 
+def test_pp_microbatch_cap_mamba_block_aligned():
+    """Hybrid models end non-final prefill chunks on Mamba block boundaries:
+    the cap floor rises to one block, so a backlog is still split across the
+    stages and every step makes progress."""
+    block_size = 64
+    scheduler = create_scheduler(
+        async_scheduling=True,
+        num_blocks=1000,
+        block_size=block_size,
+        max_num_batched_tokens=512,
+        enable_prefix_caching=True,
+    )
+    assert isinstance(scheduler, AsyncScheduler)
+    scheduler.decode_stagger = 4
+    scheduler.use_pp = scheduler.skip_idle_steps = True
+    scheduler.need_mamba_block_aligned_split = True
+    scheduler.scheduler_config.pp_microbatch_min_tokens = 16
+    cap = PPMicrobatchCap.create(scheduler, 4)
+    assert cap is not None and cap.min_tokens == block_size
+    scheduler.pp_microbatch_cap = cap
+    for request in create_requests(
+        2, 400, max_tokens=1, req_ids=["a", "b"], block_size=block_size
+    ):
+        scheduler.add_request(request)
+    ends = {"a": 0, "b": 0}
+    steps: list[int] = []
+    while min(ends.values()) < 400 and 0 not in steps:
+        output = scheduler.schedule()
+        steps.append(output.total_num_scheduled_tokens)
+        for req_id, n in output.num_scheduled_tokens.items():
+            ends[req_id] += n
+            assert ends[req_id] == 400 or ends[req_id] % block_size == 0
+    assert 0 not in steps and ends == {"a": 400, "b": 400}
+    # An 800-token backlog over 4 stages caps the first step at 200 tokens.
+    assert steps[0] <= 200
+
+
 @pytest.mark.parametrize(
     "unchunked", [None, "enable_chunked_prefill", "disable_chunked_mm_input"]
 )

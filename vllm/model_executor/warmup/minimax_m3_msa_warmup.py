@@ -9,6 +9,10 @@ from vllm.logger import init_logger
 from vllm.model_executor.warmup.attention_warmup import (
     mixed_batch_attention_warmup,
 )
+from vllm.model_executor.warmup.scheduler import (
+    estimate_shape_compile_weight,
+    schedule_warmup_items_for_rank,
+)
 from vllm.models.minimax_m3.nvidia.indexer_msa import MiniMaxM3IndexerMSAImpl
 from vllm.models.minimax_m3.nvidia.indexer_nvfp4 import MiniMaxM3IndexerNvfp4Impl
 from vllm.models.minimax_m3.nvidia.model import MiniMaxM3SparseAttention
@@ -67,7 +71,12 @@ def _msa_prebuild_kwargs(
         num_q_heads=module.num_heads,
         num_kv_heads=module.num_kv_heads,
         topk=impl.topk_blocks,
-        decode_query_lens=range(1, num_spec + 2),
+        decode_query_lens=tuple(
+            schedule_warmup_items_for_rank(
+                range(1, num_spec + 2),
+                weight_fn=estimate_shape_compile_weight,
+            )
+        ),
         num_index_heads=indexer.num_index_heads,
         page_size=impl.block_size,
         decode_backend="q8kv4" if q8kv4_decode else "kv_mode3",

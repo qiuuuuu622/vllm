@@ -3,6 +3,7 @@
 
 import gc
 import sys
+import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from typing import Any
@@ -13,7 +14,11 @@ import torch
 from vllm import PoolingParams, SamplingParams
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
+from vllm.model_executor.warmup.triton_specialization_warmup import (
+    TritonLaunchRecorder,
+)
 from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.sched.output import (
     CachedRequestData,
@@ -26,11 +31,13 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
     MambaManager,
 )
-from vllm.v1.kv_cache_interface import KVCacheGroup
+from vllm.v1.kv_cache_interface import SSM_BLOCK_POOL, KVCacheGroup
 from vllm.v1.request import Request
 from vllm.v1.worker.extensible_kv_cache import (
     ensure_kv_cache_blocks,
+    ensure_ssm_kv_cache_blocks,
     num_committable_kv_blocks,
+    num_committable_ssm_kv_blocks,
 )
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
@@ -151,9 +158,12 @@ class _WarmupBlockIds:
         self._pool_ids = kv_cache_config.block_pool_ids
         num_pools = max(self._pool_ids, default=0) + 1
         self._model_runner = model_runner
-        self._capacities = [num_committable_kv_blocks(model_runner)] + [
-            kv_cache_config.pool_num_blocks(pool_id) for pool_id in range(1, num_pools)
-        ]
+        # Indexed by pool id; absent pools hold no blocks.
+        self._capacities = [
+            num_committable_kv_blocks(model_runner),
+            kv_cache_config.hisparse_host_num_blocks or 0,
+            num_committable_ssm_kv_blocks(model_runner) or 0,
+        ][:num_pools]
         self._num_allocated = [0] * num_pools
 
     def _blocks_per_pool(self, block_counts: Sequence[int]) -> list[int]:
@@ -177,8 +187,14 @@ class _WarmupBlockIds:
 
     def ensure(self, num_reqs: int, block_counts: Sequence[int]) -> None:
         """Commit the extensible KV cache blocks `num_reqs` requests address."""
-        num_blocks = 1 + num_reqs * self._blocks_per_pool(block_counts)[0]
+        per_pool = self._blocks_per_pool(block_counts)
+        num_blocks = 1 + num_reqs * per_pool[0]
         ensure_kv_cache_blocks(self._model_runner, min(num_blocks, self._capacities[0]))
+        if len(per_pool) > SSM_BLOCK_POOL and per_pool[SSM_BLOCK_POOL]:
+            num_blocks = 1 + num_reqs * per_pool[SSM_BLOCK_POOL]
+            ensure_ssm_kv_cache_blocks(
+                self._model_runner, min(num_blocks, self._capacities[SSM_BLOCK_POOL])
+            )
 
     def alloc(self, block_counts: Sequence[int]) -> tuple[list[int], ...]:
         block_ids = []
@@ -447,6 +463,8 @@ def run_context_prefill_warmup(
         return False
 
     kv_cache_groups = model_runner.kv_cache_config.kv_cache_groups
+    if not kv_cache_groups:
+        return False
     block_count = _warmup_block_counter(model_runner)
     block_counts = [block_count(context_len + query_len, g) for g in kv_cache_groups]
     blocks = _WarmupBlockIds(model_runner)
@@ -502,7 +520,9 @@ def _measure_sizing_step(model_runner: GPUModelRunner) -> Iterator[None]:
     peak, this includes fragmentation, e.g. a large per-layer workspace that
     no longer fits the segments freed around it. Allocations the step keeps
     are not counted."""
-    kv_cache = model_runner.extensible_kv_cache
+    kv_cache = model_runner.extensible_kv_cache or getattr(
+        model_runner, "ssm_extensible_kv_cache", None
+    )
     if kv_cache is None:
         yield
         return
@@ -536,6 +556,7 @@ def run_kv_cache_sizing_warmup(
     """
     if model_runner.is_encoder_decoder:
         return
+    mixed_start = time.perf_counter()
     # Profiling skipped attention; measure it on the largest possible step,
     # split across requests when max_model_len < max_num_batched_tokens.
     max_logprobs = model_runner.model_config.max_logprobs
@@ -570,6 +591,8 @@ def run_kv_cache_sizing_warmup(
         prefill_only_fallback=True,
         mixed_step_context=_measure_sizing_step(model_runner),
     )
+    mixed_s = time.perf_counter() - mixed_start
+    context_start = time.perf_counter()
     if model_runner.model_config.use_mla:
         from vllm.model_executor.layers.attention.mla_attention import (
             MLACommonMetadataBuilder,
@@ -586,6 +609,11 @@ def run_kv_cache_sizing_warmup(
             run_context_prefill_warmup(
                 model_runner, worker_execute_model, worker_sample_tokens, workspace_size
             )
+    logger.info(
+        "KV cache sizing warmup: mixed %.2f s, context %.2f s",
+        mixed_s,
+        time.perf_counter() - context_start,
+    )
 
 
 @torch.inference_mode()
@@ -597,17 +625,53 @@ def warmup_kernels(
     """Run scheduler-realistic prefill and decode steps to JIT compile kernels.
 
     We must call the provided worker's execute_model for pipeline parallel
-    coordination.
+    coordination. With JIT warmup, serving-shaped steps follow, and the
+    Triton specializations and GEMV row counts their batches can move to are
+    compiled after them.
     """
-    with _fixed_draft_counts(model_runner):
+    from vllm.v1.worker.gpu.serving_warmup import run_serving_warmup
+
+    jit_warmup = model_runner.vllm_config.kernel_config.enable_jit_warmup
+    recorder = TritonLaunchRecorder(enabled=jit_warmup and HAS_TRITON)
+    serving_s = 0.0
+    with _fixed_draft_counts(model_runner), recorder:
+        sampling_start = time.perf_counter()
         _warmup_kernels(model_runner, worker_execute_model, worker_sample_tokens)
+        sampling_s = time.perf_counter() - sampling_start
+        greedy_s = 0.0
         # All PP ranks must run the same forwards to match sends and receives.
-        if model_runner.speculative_config is not None:
+        # Prefill-context-KV-only workers never schedule or verify draft tokens,
+        # so skip the decode-only greedy-rejection warmup pass.
+        if model_runner.speculative_config is not None and not getattr(
+            model_runner.speculative_config, "prefill_context_kv_only", False
+        ):
             # Greedy batches skip logits processing, so rejection kernels
             # also see model-dtype logits instead of FP32.
+            greedy_start = time.perf_counter()
             _warmup_kernels(
                 model_runner, worker_execute_model, worker_sample_tokens, greedy=True
             )
+            greedy_s = time.perf_counter() - greedy_start
+        if jit_warmup:
+            serving_start = time.perf_counter()
+            run_serving_warmup(model_runner, worker_execute_model, worker_sample_tokens)
+            serving_s = time.perf_counter() - serving_start
+    variants_start = time.perf_counter()
+    num_triton = recorder.compile(_tp_all_gather() if recorder.enabled else None)
+    num_gemv = 0
+    decode_gemv = sys.modules.get("vllm.model_executor.kernels.linear.decode_gemv")
+    if jit_warmup and decode_gemv is not None:
+        num_gemv = decode_gemv.warm_decode_gemv_rows()
+    logger.info(
+        "Scheduled warmup: sampling %.2f s, greedy %.2f s, serving %.2f s, "
+        "specializations %.2f s (%d Triton, %d GEMV compiled)",
+        sampling_s,
+        greedy_s,
+        serving_s,
+        time.perf_counter() - variants_start,
+        num_triton,
+        num_gemv,
+    )
     adaptive_verification = model_runner.adaptive_verification
     if adaptive_verification is not None:
         adaptive_verification.warmup_budget_kernel()
@@ -616,6 +680,23 @@ def warmup_kernels(
     )
     if acceptance_estimator is not None:
         acceptance_estimator.warmup()
+
+
+def _tp_all_gather() -> Callable[[Any], list[Any]] | None:
+    """Gathers an object from the tensor parallel ranks, which run the same
+    warmup steps on their own token shards."""
+    from vllm.distributed import get_tp_group
+
+    group = get_tp_group()
+    if group.world_size == 1:
+        return None
+
+    def all_gather(obj: Any) -> list[Any]:
+        gathered: list[Any] = [None] * group.world_size
+        torch.distributed.all_gather_object(gathered, obj, group=group.cpu_group)
+        return gathered
+
+    return all_gather
 
 
 def _warmup_kernels(
@@ -697,6 +778,13 @@ def _warmup_kernels(
             else SamplingParams.for_sampler_warmup()
         )
         pooling_params = None
+    # The last request runs under a grammar: the steps that leave it out and
+    # those that hold it compile both logit-bias variants.
+    last_params = (
+        SamplingParams.for_sampler_warmup(grammar=True)
+        if sampling_params is not None and not greedy and num_reqs > 1
+        else sampling_params
+    )
 
     # The KV-block zeroing kernel is driven by the scheduler's
     # new_block_ids_to_zero, so none of the steps below reach it.
@@ -709,7 +797,7 @@ def _warmup_kernels(
             Request(
                 req_ids[i],
                 prompt_token_ids,
-                sampling_params,
+                last_params if i == num_reqs - 1 else sampling_params,
                 pooling_params,
                 mm_features=warmup_mm_features,
             ),

@@ -284,6 +284,7 @@ def test_mla_kv_cache_spec_uses_layer_cache_dtype(
         ("fp8_e4m3", "kv_cache_dtype=fp8_e4m3 (served as fp8_ds_mla)."),
         ("fp8_ds_mla", "kv_cache_dtype=fp8_ds_mla."),
         ("nvfp4_ds_mla", "kv_cache_dtype=nvfp4_ds_mla."),
+        ("mxfp6_ds_mla", "kv_cache_dtype=mxfp6_ds_mla."),
     ],
 )
 def test_sliding_window_mla_rejects_ds_mla_kv_cache(

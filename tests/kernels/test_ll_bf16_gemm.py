@@ -503,6 +503,53 @@ def test_gate_linear_m_gt_16_falls_back(monkeypatch):
     assert out.dtype == torch.float32
 
 
+@pytest.mark.parametrize(
+    ("input_size", "output_size", "expected_max_tokens"),
+    [
+        (2048, 64, 32),
+        (4096, 288, 96),
+        (6144, 256, 64),
+    ],
+)
+def test_gate_linear_sm12x_max_tokens_by_shape(
+    monkeypatch,
+    input_size: int,
+    output_size: int,
+    expected_max_tokens: int,
+):
+    from vllm.model_executor.layers.fused_moe.router import gate_linear as gl_mod
+
+    for target in (
+        "vllm.model_executor.layers.linear",
+        "vllm.model_executor.parameter",
+    ):
+        monkeypatch.setattr(f"{target}.get_tensor_model_parallel_rank", lambda: 0)
+        monkeypatch.setattr(f"{target}.get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(gl_mod.current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(gl_mod.current_platform, "is_rocm", lambda: False)
+    monkeypatch.setattr(
+        gl_mod.current_platform, "is_device_capability", lambda *a, **k: False
+    )
+    monkeypatch.setattr(
+        gl_mod.current_platform,
+        "is_device_capability_family",
+        lambda family: family == 120,
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.kernels.linear.cute_dsl.ll_bf16.is_available",
+        lambda: True,
+    )
+    gate = gl_mod.GateLinear(
+        input_size=input_size,
+        output_size=output_size,
+        bias=False,
+        out_dtype=torch.float32,
+        params_dtype=torch.bfloat16,
+    )
+    assert gate.allow_ll_bf16_gemm
+    assert gate.ll_bf16_max_tokens == expected_max_tokens
+
+
 # =================================================================
 # Negative tests — invalid inputs
 # =================================================================

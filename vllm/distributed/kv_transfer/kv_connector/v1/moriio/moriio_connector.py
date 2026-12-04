@@ -437,7 +437,7 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
             and self.connector_scheduler.mode == MoRIIOMode.READ
         ):
             attn_block_ids, mamba_block_groups = (
-                self.connector_scheduler.split_block_groups(block_ids)
+                self.connector_scheduler.split_block_groups(block_ids, request)
             )
             delay_free, params = self.connector_scheduler.request_finished(
                 request, attn_block_ids, mamba_block_groups
@@ -1180,7 +1180,7 @@ class MoRIIOConnectorScheduler:
                                 # independently.
                                 block_ids = blocks.get_block_ids()
                                 attn_block_groups, mamba_block_groups = (
-                                    self.split_block_groups(block_ids)
+                                    self.split_block_groups(block_ids, request)
                                 )
                                 num_attn = len(attn_block_groups)
                                 if len(remote_block_ids) != num_attn + len(
@@ -1468,7 +1468,7 @@ class MoRIIOConnectorScheduler:
                 if isinstance(config.params, MambaManager.Params):
                     clamped_hybrid.append(
                         clip_ssm_state_blocks(
-                            list(blocks), config.params.num_speculative_blocks
+                            list(blocks), config.params.num_speculative_blocks, req
                         )
                     )
                 else:
@@ -1684,7 +1684,9 @@ class MoRIIOConnectorScheduler:
         self.paths.clear()
 
     def split_block_groups(
-        self, block_ids: list[list[int]] | tuple[list[int], ...]
+        self,
+        block_ids: list[list[int]] | tuple[list[int], ...],
+        request: "Request",
     ) -> tuple[list[list[int]], list[list[int]]]:
         """Select transferable attention and Mamba block groups.
 
@@ -1703,6 +1705,7 @@ class MoRIIOConnectorScheduler:
             clip_ssm_state_blocks(
                 list(transfer_block_ids[group_id]),
                 self._num_ssm_scratch_blocks,
+                request,
             )
             for group_id in self._mamba_group_ids
         ]

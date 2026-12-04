@@ -18,7 +18,6 @@ from typing import Any
 import cutlass
 import cutlass.cute as cute
 import cutlass.pipeline as pipeline
-import cutlass.utils as utils
 import cutlass.utils.hopper_helpers as sm90_utils
 import torch
 from cuda.bindings.driver import CUstream
@@ -146,18 +145,24 @@ class _Sm90BF16x3RouterGemm:
         tiled_mma = sm90_utils.make_trivial_tiled_mma(
             BFloat16,
             BFloat16,
-            warpgroup.OperandMajorMode.K,
-            warpgroup.OperandMajorMode.K,
+            cute.nvgpu.OperandMajorMode.K,
+            cute.nvgpu.OperandMajorMode.K,
             Float32,
             (1, 1, 1),
             (bE, bT),
             warpgroup.OperandSource.RMEM,
         )
         w_layout = sm90_utils.make_smem_layout_a(
-            utils.LayoutEnum.ROW_MAJOR, (bE, bT, bK), Float32, self.num_stages
+            cutlass.tensor_utils.LayoutEnum.ROW_MAJOR,
+            (bE, bT, bK),
+            Float32,
+            self.num_stages,
         )
         x_layout = sm90_utils.make_smem_layout_b(
-            utils.LayoutEnum.ROW_MAJOR, (bE, bT, bK), BFloat16, self.num_stages
+            cutlass.tensor_utils.LayoutEnum.ROW_MAJOR,
+            (bE, bT, bK),
+            BFloat16,
+            self.num_stages,
         )
         tma_w, mW_tma = cpasync.make_tiled_tma_atom(
             cpasync.CopyBulkTensorTileG2SOp(),
@@ -291,7 +296,7 @@ class _Sm90BF16x3RouterGemm:
         bid_e, bid_t, bid_s = cute.arch.block_idx()
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(self.shared_storage)
         tx_bytes = cute.size_in_bytes(
             Float32, cute.slice_(w_layout, (None, None, 0))

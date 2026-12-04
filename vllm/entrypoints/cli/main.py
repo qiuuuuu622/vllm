@@ -9,15 +9,17 @@ import importlib.metadata
 import sys
 from importlib.util import find_spec
 
-from vllm.logger import configure_logging_from_args, init_logger
-
-logger = init_logger(__name__)
+from vllm.entrypoints.warm_pool_protocol import try_exec_via_warm_pool
 
 
 def maybe_run_omni() -> bool:
     # If `--omni` arg is passed to the CLI, delegate to vLLM Omni's entrypoint handling
     if "--omni" not in sys.argv:
         return False
+
+    from vllm.logger import init_logger
+
+    logger = init_logger(__name__)
 
     # NOTE: Check the spec instead of importing directly here, since things could
     # fail with ImportError due to mismatched versions if things are moved around.
@@ -36,7 +38,23 @@ def maybe_run_omni() -> bool:
     return True
 
 
-def main():
+def main(bypass_warm_pool: bool = False):
+    if not bypass_warm_pool:
+        rc = try_exec_via_warm_pool()
+        if rc is not None:
+            sys.exit(rc)
+
+    if sys.argv[1:2] == ["warm-pool"]:
+        from vllm.entrypoints.cli.warm_pool import run_warm_pool_cli
+
+        run_warm_pool_cli(sys.argv[2:])
+        return
+
+    import vllm.env_override  # noqa: F401
+    from vllm.logger import configure_logging_from_args, init_logger
+
+    logger = init_logger(__name__)
+
     if maybe_run_omni():
         return
 
@@ -49,6 +67,7 @@ def main():
     import vllm.entrypoints.cli.run_batch
     import vllm.entrypoints.cli.serve
     import vllm.entrypoints.cli.snapshot
+    import vllm.entrypoints.cli.warm_pool
     from vllm.entrypoints.common.startup import VLLM_SUBCMD_PARSER_EPILOG, cli_env_setup
     from vllm.utils.argparse_utils import FlexibleArgumentParser
 
@@ -62,6 +81,7 @@ def main():
         vllm.entrypoints.cli.preload,
         vllm.entrypoints.cli.run_batch,
         vllm.entrypoints.cli.snapshot,
+        vllm.entrypoints.cli.warm_pool,
     ]
 
     if sys.argv[1:2] != ["snapshot"]:

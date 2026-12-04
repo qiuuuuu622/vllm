@@ -15,6 +15,9 @@ from vllm.utils.flashinfer import has_flashinfer
 
 if HAS_TRITON:
     from vllm.v1.sample.ops import topk_topp_triton
+    from vllm.v1.sample.ops.topk_topp_radix import (
+        register_radix_top_k_top_p_warmups,
+    )
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -25,7 +28,11 @@ logger = init_logger(__name__)
 def register_top_k_top_p_warmups() -> None:
     """Register every native accelerator sampling kernel used at runtime."""
     if HAS_TRITON:
-        topk_topp_triton.register_warmups()
+        if current_platform.is_cuda():
+            # CUDA runs the radix pipeline in place of the Triton filter.
+            register_radix_top_k_top_p_warmups()
+        else:
+            topk_topp_triton.register_warmups()
 
 
 def maybe_reserve_topk_topp_workspace(
@@ -34,7 +41,7 @@ def maybe_reserve_topk_topp_workspace(
     """Spec-decode verification filters 1 + K rows per request, more than the dummy
     sampler run does, so allocate the Triton filter's workspace for them while
     memory profiling counts it."""
-    if not HAS_TRITON:
+    if not HAS_TRITON or current_platform.is_cuda():
         return
     if not topk_topp_triton.is_supported(vocab_size):
         return

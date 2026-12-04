@@ -3,6 +3,7 @@
 from abc import ABC, abstractmethod
 from typing import Any, ClassVar, cast
 
+import numpy as np
 import torch
 import torch.nn as nn
 
@@ -42,6 +43,10 @@ class ModelSpecificAttnMetadata:
 class ModelState(ABC):
     supports_prompt_embeds: ClassVar[bool] = False
     """Whether this state implements user-provided prompt embeddings."""
+    request_inputs: ClassVar[tuple[str, ...]] = ()
+    """Model inputs indexed by request, which microbatches slice by request."""
+    request_history_inputs: ClassVar[tuple[str, ...]] = ()
+    """Request inputs containing token history before the query start."""
 
     positions_depend_on_encoder: bool = False
     """Whether the positions this state prepares depend on encoder outputs.
@@ -123,6 +128,17 @@ class ModelState(ABC):
             supported_tasks.append("realtime")
         return tuple(supported_tasks)
 
+    def requires_eager(
+        self,
+        prefill_len: np.ndarray,
+        num_computed_prefill_tokens: np.ndarray,
+        is_prefilling: np.ndarray,
+        num_tokens: int,
+    ) -> bool:
+        """Whether a step of `num_tokens` tokens of requests with these prompt
+        lengths and progress must run eager rather than replay a CUDA graph."""
+        return False
+
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         return None
 
@@ -143,6 +159,11 @@ class ModelState(ABC):
         """Hook run after the KV cache tensors are allocated and bound."""
         return None
 
+    def has_inner_cudagraphs(self) -> bool:
+        """Whether `capture_inner_cudagraphs` captures graphs of its own, which
+        eager model steps run too."""
+        return False
+
     def capture_inner_cudagraphs(
         self,
         input_buffers: InputBuffers,
@@ -152,7 +173,7 @@ class ModelState(ABC):
         stream: torch.cuda.Stream | None = None,
     ) -> None:
         """Capture the CUDA graphs this state runs inside the model's forward,
-        on `stream`: the model graphs' capture stream."""
+        on `stream`: the model graphs' capture stream, if any."""
         return None
 
     def get_additional_cg_support(self) -> tuple[AttentionCGSupport, str | None]:
@@ -190,8 +211,10 @@ class ModelState(ABC):
         scheduled_encoder_inputs: dict[str, list[int]],
         input_batch: InputBatch,
         req_states: RequestState,
+        cudagraph_mode: CUDAGraphMode,
     ) -> torch.Tensor | None:
-        """Prepare the `inputs_embeds` tensor for the current forward pass."""
+        """Prepare the `inputs_embeds` tensor for the current forward pass, which
+        runs with `cudagraph_mode`."""
         raise NotImplementedError
 
     def dummy_inputs_embeds(

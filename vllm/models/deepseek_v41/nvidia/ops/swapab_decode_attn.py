@@ -21,7 +21,6 @@ from typing import Any
 
 import cutlass
 import cutlass.cute as cute
-import cutlass.utils as utils
 import torch
 from cuda.bindings.driver import CUstream
 from cutlass import (
@@ -717,7 +716,7 @@ class SwapABDecodeKernel(VllmCuTeDSLJitKernel["SwapABDecodeKernel.CompileKey"]):
             warp = cute.arch.make_warp_uniform(tid // 32)
             lane = tid % 32
 
-            smem = utils.SmemAllocator()
+            smem = cutlass.memory.SmemAllocator()
             p_kv = smem.allocate(_TILE * _HEAD_DIM * 2, byte_alignment=1024)
             p_q = smem.allocate(H * _HEAD_DIM * 2, byte_alignment=1024)
             p_p = smem.allocate(_TILE * P_ROW, byte_alignment=1024)

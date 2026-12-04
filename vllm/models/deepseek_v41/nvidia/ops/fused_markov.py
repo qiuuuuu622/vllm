@@ -79,6 +79,7 @@ def _markov_select_kernel(
     draft_tokens_stride,
     embed_weight_ptr,  # [VOCAB, RANK] markov_w1
     embed_ptr,  # [max_num_reqs, RANK], the next step's bias GEMM input
+    step_embeds_ptr,  # [max_num_reqs, NUM_STEPS, RANK], read if STEP_EMBEDS
     partial_max_ptr,
     partial_sum_ptr,
     NUM_STEPS: tl.constexpr,
@@ -86,6 +87,7 @@ def _markov_select_kernel(
     RANK: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     BLOCK_P: tl.constexpr,
+    STEP_EMBEDS: tl.constexpr,
 ):
     req = tl.program_id(0).to(tl.int64)
     row = req * NUM_STEPS + step
@@ -135,7 +137,12 @@ def _markov_select_kernel(
         token = tl.sum(tl.where(p == winner, sums, 0.0)).to(tl.int64)
     tl.store(draft_tokens_ptr + req * draft_tokens_stride + step, token)
     r = tl.arange(0, RANK)
-    tl.store(embed_ptr + req * RANK + r, tl.load(embed_weight_ptr + token * RANK + r))
+    embed = tl.load(embed_weight_ptr + token * RANK + r)
+    tl.store(embed_ptr + req * RANK + r, embed)
+    if STEP_EMBEDS:
+        # The next step's Markov embedding, which the confidence head reads.
+        last = step + 1 >= NUM_STEPS
+        tl.store(step_embeds_ptr + (row + 1) * RANK + r, embed, mask=(r >= 0) & ~last)
 
 
 class FusedMarkovSampler:
@@ -143,7 +150,12 @@ class FusedMarkovSampler:
     at model init, so CUDA graphs keep the addresses."""
 
     def __init__(
-        self, max_num_reqs: int, vocab_size: int, rank: int, dtype: torch.dtype
+        self,
+        max_num_reqs: int,
+        vocab_size: int,
+        rank: int,
+        dtype: torch.dtype,
+        num_steps: int,
     ):
         assert rank & (rank - 1) == 0, rank
         self.vocab_size, self.rank = vocab_size, rank
@@ -152,15 +164,27 @@ class FusedMarkovSampler:
         self.markov_embed = torch.empty(max_num_reqs, rank, dtype=dtype)
         self.partial_max = torch.empty(max_num_reqs, self.block_p, dtype=torch.float32)
         self.partial_sum = torch.empty_like(self.partial_max)
+        # Every step's Markov embedding, which a confidence head reads.
+        self.step_embeds = torch.empty(max_num_reqs, num_steps, rank, dtype=dtype)
+
+    def materialize(self, device: torch.device) -> None:
+        """Allocate scratch tensors on `device` when created under meta init."""
+        for attr in ("markov_embed", "partial_max", "partial_sum", "step_embeds"):
+            tensor = getattr(self, attr)
+            if tensor.is_meta:
+                setattr(self, attr, torch.empty_like(tensor, device=device))
 
     def __call__(self, spec, num_reqs: int, head_hidden: torch.Tensor) -> bool:
         model, n_spec = spec.model, spec.num_speculative_steps
-        base_logits = model.compute_draft_logits(
-            head_hidden[spec.sample_indices[: num_reqs * n_spec]]
-        )
+        sample_hidden = head_hidden[spec.sample_indices[: num_reqs * n_spec]]
+        base_logits = model.compute_draft_logits(sample_hidden)
         markov_embed = model.markov_embed(
             spec.input_buffers.input_ids[spec._anchor_idx[:num_reqs]]
         )
+        step_embeds = None
+        if spec.use_confidence_head:
+            step_embeds = self.step_embeds[:num_reqs]
+            step_embeds[:, 0] = markov_embed
         consts = dict(
             NUM_STEPS=n_spec,
             VOCAB=self.vocab_size,
@@ -194,10 +218,16 @@ class FusedMarkovSampler:
                 spec.draft_tokens.stride(0),
                 model.model.markov_head.markov_w1.weight,
                 self.markov_embed,
+                self.markov_embed if step_embeds is None else step_embeds,
                 self.partial_max,
                 self.partial_sum,
                 RANK=self.rank,
+                STEP_EMBEDS=step_embeds is not None,
                 **consts,
             )
             markov_embed = self.markov_embed[:num_reqs]
+        if step_embeds is not None:
+            spec.draft_token_confidence_probs[:num_reqs] = spec._confidence(
+                sample_hidden, step_embeds, spec.draft_tokens[:num_reqs].shape
+            )
         return True

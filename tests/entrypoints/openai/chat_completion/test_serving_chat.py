@@ -46,14 +46,15 @@ from vllm.entrypoints.openai.parser.harmony_utils import get_encoding
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.entrypoints.serve.utils.tool_calls_utils import resolve_finish_reason
 from vllm.exceptions import GenerationError, QueueOverflowError, VLLMValidationError
-from vllm.inputs import TokensPrompt
+from vllm.inputs import TokensPrompt, mm_input
 from vllm.logprobs import Logprob
-from vllm.multimodal.inputs import PlaceholderRange
+from vllm.multimodal.inputs import MultiModalKwargsItems, PlaceholderRange
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.parser import HarmonyParser
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.mistral import MistralRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
+from vllm.renderers.prompt_reuse import encode_token_ids
 from vllm.tokenizers import get_tokenizer
 from vllm.tokenizers.mistral import MistralTokenizer
 from vllm.tokenizers.registry import cached_tokenizer_from_config
@@ -3204,8 +3205,13 @@ async def test_streaming_n_gt1_independent_tool_parsers(
         )
 
 
-def test_make_request_with_harmony_reuses_kv_transfer_prompt_token_ids():
-    """The Harmony reuse branch honors ids forwarded in kv_transfer_params.
+def _rendered(ids: list[int], **extra) -> dict:
+    """A prefill's `rendered_prompt` as the decode request carries it."""
+    return {"token_ids": encode_token_ids(ids), **extra}
+
+
+def test_make_request_with_harmony_reuses_rendered_prompt():
+    """The Harmony reuse branch honors a prompt forwarded in kv_transfer_params.
 
     A GPT-OSS server is impractical to stand up here, so this exercises the
     branch directly on a harmony-configured renderer.
@@ -3220,7 +3226,7 @@ def test_make_request_with_harmony_reuses_kv_transfer_prompt_token_ids():
         model=MODEL_NAME,
         messages=[{"role": "user", "content": "hi"}],
         kv_transfer_params={
-            "prompt_token_ids": [10, 20, 30],
+            "rendered_prompt": _rendered([10, 20, 30]),
             "do_remote_prefill": True,
         },
     )
@@ -3235,8 +3241,18 @@ def test_make_request_with_harmony_reuses_kv_transfer_prompt_token_ids():
     assert request.kv_transfer_params == {"do_remote_prefill": True}
 
 
-@pytest.mark.parametrize("ids", [[-1], [1.5]])
-def test_make_request_with_harmony_rejects_invalid_kv_transfer_prompt_token_ids(ids):
+_MALFORMED_RENDERED_PROMPTS = [
+    {"token_ids": ""},
+    {"token_ids": "abc"},
+    {"token_ids": "AAAA"},
+    {"token_ids": 5},
+    {"token_ids": [1, 2]},
+    {},
+]
+
+
+@pytest.mark.parametrize("prompt", _MALFORMED_RENDERED_PROMPTS)
+def test_make_request_with_harmony_rejects_malformed_rendered_prompt(prompt):
     engine = MockEngine()
     engine.model_config.hf_config = MockHFConfig(model_type="gpt_oss")
     models = OpenAIServingModels(engine, BASE_MODEL_PATHS)
@@ -3245,37 +3261,49 @@ def test_make_request_with_harmony_rejects_invalid_kv_transfer_prompt_token_ids(
     request = ChatCompletionRequest(
         model=MODEL_NAME,
         messages=[{"role": "user", "content": "hi"}],
-        kv_transfer_params={"prompt_token_ids": ids},
+        kv_transfer_params={"rendered_prompt": prompt},
     )
-    with pytest.raises(VLLMValidationError, match="non-negative integers"):
+    with pytest.raises(VLLMValidationError, match="little-endian int32"):
         online_renderer._make_request_with_harmony(request)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("ids", [[], [-1], [1.5], [1.0], ["1"], [True], "abc", 5])
-async def test_chat_kv_transfer_prompt_token_ids_rejects_invalid_ids(ids):
-    """`kv_transfer_params` is untyped, so the ids are checked on reuse."""
+@pytest.mark.parametrize(
+    ("prompt", "match"),
+    [
+        *((p, "little-endian int32") for p in _MALFORMED_RENDERED_PROMPTS),
+        ("abc", "must be an object"),
+        (_rendered([7, -1]), "Token id -1 is out of vocabulary"),
+        (_rendered([999999]), "Token id 999999 is out of vocabulary"),
+    ],
+)
+async def test_chat_rendered_prompt_rejects_invalid_ids(prompt, match):
+    """`kv_transfer_params` is untyped, so the forwarded prompt is checked."""
     serving_chat = _build_serving_chat(_build_mock_engine())
 
     request = ChatCompletionRequest(
         model=MODEL_NAME,
         messages=[{"role": "user", "content": "hi"}],
-        kv_transfer_params={"prompt_token_ids": ids},
+        kv_transfer_params={"rendered_prompt": prompt},
     )
-    with pytest.raises(VLLMValidationError, match="non-negative integers"):
+    with pytest.raises(VLLMValidationError, match=match):
         await serving_chat.render_chat_request(request)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("ids", "stream", "match"),
+    ("prompt", "stream", "match"),
     [
-        ([1.5], False, "non-negative integers"),
-        ([999999], True, r"out of vocabulary.*kv_transfer_params\.prompt_token_ids"),
+        ({"token_ids": "abc"}, False, "little-endian int32"),
+        (
+            _rendered([999999]),
+            True,
+            r"out of vocabulary.*kv_transfer_params\.rendered_prompt",
+        ),
     ],
 )
-async def test_chat_kv_transfer_prompt_token_ids_rejection_notifies_kv_connector(
-    ids, stream, match
+async def test_chat_rendered_prompt_rejection_notifies_kv_connector(
+    prompt, stream, match
 ):
     """A render-time 400 on a decode request notifies the KV connector."""
     mock_engine = _build_mock_engine()
@@ -3287,7 +3315,7 @@ async def test_chat_kv_transfer_prompt_token_ids_rejection_notifies_kv_connector
         model=MODEL_NAME,
         messages=[{"role": "user", "content": "hi"}],
         stream=stream,
-        kv_transfer_params={"prompt_token_ids": ids, "do_remote_prefill": True},
+        kv_transfer_params={"rendered_prompt": prompt, "do_remote_prefill": True},
     )
     with pytest.raises(VLLMValidationError, match=match):
         await serving_chat.create_chat_completion(request)
@@ -3298,16 +3326,17 @@ async def test_chat_kv_transfer_prompt_token_ids_rejection_notifies_kv_connector
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("ids", [[10, 20, 30], [1.5]])
-async def test_chat_kv_transfer_prompt_token_ids_ignored_with_echo(ids):
-    """`echo` needs the rendered conversation, so the ids are not used."""
+@pytest.mark.parametrize("prompt", [_rendered([10, 20, 30]), {"token_ids": "abc"}])
+@pytest.mark.parametrize("flag", ["echo", "return_prompt_text"])
+async def test_chat_rendered_prompt_ignored_when_returning_the_prompt(prompt, flag):
+    """`echo` and `return_prompt_text` need the rendered conversation."""
     serving_chat = _build_serving_chat(_build_mock_engine())
 
     request = ChatCompletionRequest(
         model=MODEL_NAME,
         messages=[{"role": "user", "content": "hi"}],
-        kv_transfer_params={"prompt_token_ids": ids, "do_remote_prefill": True},
-        echo=True,
+        kv_transfer_params={"rendered_prompt": prompt, "do_remote_prefill": True},
+        **{flag: True},
     )
     result = await serving_chat.render_chat_request(request)
     assert not isinstance(result, ErrorResponse)
@@ -3315,30 +3344,7 @@ async def test_chat_kv_transfer_prompt_token_ids_ignored_with_echo(ids):
     conversation, engine_inputs = result
     assert [msg["role"] for msg in conversation] == ["user"]
     assert engine_inputs[0]["type"] == "token"
-    assert engine_inputs[0]["prompt_token_ids"] != ids
-    assert request.kv_transfer_params == {"do_remote_prefill": True}
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("ids", [[10, 20, 30], [1.5]])
-async def test_chat_kv_transfer_prompt_token_ids_ignored_with_return_prompt_text(ids):
-    """`return_prompt_text` needs the rendered conversation, so the ids are
-    not used."""
-    serving_chat = _build_serving_chat(_build_mock_engine())
-
-    request = ChatCompletionRequest(
-        model=MODEL_NAME,
-        messages=[{"role": "user", "content": "hi"}],
-        kv_transfer_params={"prompt_token_ids": ids, "do_remote_prefill": True},
-        return_prompt_text=True,
-    )
-    result = await serving_chat.render_chat_request(request)
-    assert not isinstance(result, ErrorResponse)
-
-    conversation, engine_inputs = result
-    assert [msg["role"] for msg in conversation] == ["user"]
-    assert engine_inputs[0]["type"] == "token"
-    assert engine_inputs[0]["prompt_token_ids"] != ids
+    assert engine_inputs[0]["prompt_token_ids"] != [10, 20, 30]
     assert request.kv_transfer_params == {"do_remote_prefill": True}
 
 
@@ -3365,20 +3371,20 @@ async def test_chat_kv_transfer_prompt_token_ids_ignored_with_return_prompt_text
         [{"type": ["image_url"]}],
     ],
 )
-def test_chat_kv_transfer_prompt_token_ids_ignored_with_non_text_content(content):
-    """The ids are dropped so that `messages` is rendered with its media."""
+def test_chat_rendered_prompt_ignored_with_non_text_content(content):
+    """The prompt is dropped so that `messages` is rendered with its media."""
     request = ChatCompletionRequest(
         model=MODEL_NAME,
         messages=[{"role": "user", "content": content}],
         kv_transfer_params={
-            "prompt_token_ids": [10, 20, 30],
+            "rendered_prompt": _rendered([10, 20, 30]),
             "do_remote_prefill": True,
         },
     )
     assert request.kv_transfer_params == {"do_remote_prefill": True}
 
 
-def test_chat_kv_transfer_prompt_token_ids_ignored_with_reasoning_embeds():
+def test_chat_rendered_prompt_ignored_with_reasoning_embeds():
     request = ChatCompletionRequest(
         messages=[
             {
@@ -3388,15 +3394,16 @@ def test_chat_kv_transfer_prompt_token_ids_ignored_with_reasoning_embeds():
             }
         ],
         kv_transfer_params={
-            "prompt_token_ids": [10, 20, 30],
+            "rendered_prompt": _rendered([10, 20, 30]),
             "do_remote_prefill": True,
         },
     )
     assert request.kv_transfer_params == {"do_remote_prefill": True}
 
 
-def test_chat_kv_transfer_prompt_token_ids_allows_text_only_parts():
-    """Text-bearing part types are not multimodal, so the ids are kept."""
+def test_chat_rendered_prompt_allows_text_only_parts():
+    """Text-bearing part types are not multimodal, so the prompt is kept."""
+    kv_transfer_params = {"rendered_prompt": _rendered([10, 20, 30])}
     request = ChatCompletionRequest(
         model=MODEL_NAME,
         messages=[
@@ -3410,9 +3417,76 @@ def test_chat_kv_transfer_prompt_token_ids_allows_text_only_parts():
             },
             {"role": "user", "content": "plain string"},
         ],
-        kv_transfer_params={"prompt_token_ids": [10, 20, 30]},
+        kv_transfer_params=dict(kv_transfer_params),
     )
-    assert request.kv_transfer_params == {"prompt_token_ids": [10, 20, 30]}
+    assert request.kv_transfer_params == kv_transfer_params
+
+
+_PROMPT_FEATURES = {
+    "mm_hashes": {"image": ["a"]},
+    "mm_placeholders": {"image": [{"offset": 1, "length": 2}]},
+}
+
+
+def test_chat_rendered_prompt_kept_with_features():
+    """With `features` the forwarded prompt covers the media."""
+    kv_transfer_params = {
+        "rendered_prompt": _rendered([10, 20, 20, 30], features=_PROMPT_FEATURES)
+    }
+    request = ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "https://a/b.png"}}
+                ],
+            }
+        ],
+        kv_transfer_params=dict(kv_transfer_params),
+    )
+    assert request.kv_transfer_params == kv_transfer_params
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kv_transfer_params", [{"remote_engine_id": "P"}, None])
+async def test_chat_prefill_returns_rendered_prompt(
+    kv_transfer_params, monkeypatch: pytest.MonkeyPatch
+):
+    """A prefill handing its KV over returns the prompt it rendered."""
+    mock_engine = _build_mock_engine()
+    engine_input = mm_input(
+        prompt_token_ids=[10, 20, 20, 30],
+        mm_kwargs=MultiModalKwargsItems({"image": [None]}),
+        mm_hashes={"image": ["a"]},
+        mm_placeholders={"image": [PlaceholderRange(offset=1, length=2)]},
+    )
+    output = _make_metrics_request_output(metrics=None)
+    output.prompt_token_ids = engine_input["prompt_token_ids"]
+    output.kv_transfer_params = kv_transfer_params
+    mock_engine.generate = MagicMock(return_value=_single_request_output(output))
+    serving_chat = _build_serving_chat(mock_engine)
+    monkeypatch.setattr(
+        serving_chat,
+        "render_chat_request",
+        AsyncMock(return_value=([], [engine_input])),
+    )
+
+    response = await serving_chat.create_chat_completion(
+        ChatCompletionRequest(
+            model=MODEL_NAME, messages=[{"role": "user", "content": "hi"}]
+        )
+    )
+
+    assert isinstance(response, ChatCompletionResponse)
+    assert response.prompt_token_ids is None
+    assert response.kv_transfer_params == (
+        kv_transfer_params
+        and {
+            **kv_transfer_params,
+            "rendered_prompt": _rendered([10, 20, 20, 30], features=_PROMPT_FEATURES),
+        }
+    )
 
 
 _TOOL_FINISH_REASON_TOOLS = [

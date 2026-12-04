@@ -27,7 +27,12 @@ if TYPE_CHECKING:
 
 # ds_mla layouts pack NoPE + RoPE + scales into one opaque per-token blob,
 # so the page size is not derivable from head_size.
-DS_MLA_STATE_CONTENT_BYTES = {"fp8_ds_mla": 656, "nvfp4_ds_mla": 352}
+DS_MLA_STATE_CONTENT_BYTES = {
+    "fp8_ds_mla": 656,
+    "nvfp4_ds_mla": 352,
+    # 512 E2M3 latent codes and 16 E8M0 block-32 scales (NoPE latents).
+    "mxfp6_ds_mla": 400,
+}
 
 
 # ---------------------------------------------------------------------------
@@ -66,6 +71,7 @@ class KVQuantMode(IntEnum):
     # False). Registered handlers return this when they own kernel selection
     # rather than reusing an upstream kernel path. See KVCacheDTypeHandler.
     CUSTOM = 15
+    MXFP6_DS_MLA = 16  # opaque-bytes MXFP6 DS-MLA layout (FlashInfer SM120)
 
     @property
     def is_per_token_head(self) -> bool:
@@ -124,6 +130,8 @@ def get_kv_quant_mode(kv_cache_dtype: str) -> KVQuantMode:
         # Page size is keyed on cache_dtype_str in the MLA specs, not
         # nvfp4_kv_cache_full_dim.
         return KVQuantMode.NVFP4_DS_MLA
+    if kv_cache_dtype == "mxfp6_ds_mla":
+        return KVQuantMode.MXFP6_DS_MLA
     if kv_cache_dtype.startswith("nvfp4"):
         return KVQuantMode.NVFP4
     if isinstance(kv_cache_dtype, str) and kv_cache_dtype.startswith("turboquant_"):
@@ -636,6 +644,7 @@ class KVCacheTensor:
     block_stride: int
     offset: int = 0  # byte offset of layers[0]'s block 0
     host_resident: bool = False
+    ssm_state_pool: bool = False
 
 
 class KVCacheGroupRole(StrEnum):
@@ -684,6 +693,8 @@ class KVCacheGroup:
     dcp_sharded: bool = False
     # Host groups use the dedicated HiSparse pool; others share the device pool.
     host_resident: bool = False
+    # Decoupled SSM groups use a dedicated fixed-size device state pool.
+    ssm_state_pool: bool = False
     # Whether this group is part of the externally transferable KV state.
     # Ephemeral accelerator-side replicas are rebuilt from their transferable
     # source group after a connector load.
@@ -812,6 +823,17 @@ def prefix_lookup_groups(
     return list(lookups.values())
 
 
+SSM_BLOCK_POOL = 2
+
+
+def block_pool_id(item: KVCacheTensor | KVCacheGroup) -> int:
+    """Block pool backing `item`: 0 holds the device KV cache, 1 the HiSparse
+    host blocks and `SSM_BLOCK_POOL` the decoupled SSM state slots."""
+    if item.host_resident:
+        return 1
+    return SSM_BLOCK_POOL if item.ssm_state_pool else 0
+
+
 @dataclass(frozen=True, slots=True)
 class KVCacheStage:
     """The KV cache of one pipeline stage."""
@@ -853,6 +875,9 @@ class KVCacheConfig:
 
     hisparse_shared_host_pool: bool = False
     """Whether local TP ranks share one physical HiSparse host pool."""
+
+    ssm_num_blocks: int | None = None
+    """Capacity in state slots of the dedicated decoupled SSM state pool."""
 
     kv_tp_replicas: int = 1
     """Consecutive TP ranks holding identical KV for every layer (1: none)."""
@@ -933,32 +958,52 @@ class KVCacheConfig:
             if group.host_resident
         )
 
+    @property
+    def ssm_pool_group_ids(self) -> tuple[int, ...]:
+        return tuple(
+            group_id
+            for group_id, group in enumerate(self.kv_cache_groups)
+            if group.ssm_state_pool
+        )
+
+    @property
+    def has_decoupled_ssm_pool(self) -> bool:
+        return self.ssm_num_blocks is not None and bool(self.ssm_pool_group_ids)
+
     @cached_property
     def block_pool_ids(self) -> tuple[int, ...]:
         """Block pool each cache group indexes; pool 0 holds `num_blocks`.
 
         Block IDs are unique within a pool, not across pools.
         """
-        return tuple(int(group.host_resident) for group in self.kv_cache_groups)
+        return tuple(block_pool_id(group) for group in self.kv_cache_groups)
 
     def pool_num_blocks(self, pool_id: int) -> int:
         """Number of blocks in pool `pool_id`, null block included."""
-        if pool_id == 0:
-            return self.num_blocks
-        assert self.hisparse_host_num_blocks is not None
-        return self.hisparse_host_num_blocks
+        num_blocks = (
+            self.num_blocks,
+            self.hisparse_host_num_blocks,
+            self.ssm_num_blocks,
+        )[pool_id]
+        assert num_blocks is not None
+        return num_blocks
 
-    def num_blocks_per_group(self, pool0_num_blocks: int) -> tuple[int, ...]:
-        """Blocks addressable by each cache group: its pool's size, with pool 0
-        limited to `pool0_num_blocks`."""
+    def num_blocks_per_group(
+        self, pool0_num_blocks: int, ssm_num_blocks: int | None = None
+    ) -> tuple[int, ...]:
+        """Blocks addressable by each cache group: its pool's size, with the
+        extensible pools limited to `pool0_num_blocks` and `ssm_num_blocks`."""
+        limits = {0: pool0_num_blocks}
+        if ssm_num_blocks is not None:
+            limits[SSM_BLOCK_POOL] = ssm_num_blocks
         return tuple(
-            pool0_num_blocks if pool_id == 0 else self.pool_num_blocks(pool_id)
+            limits[pool_id] if pool_id in limits else self.pool_num_blocks(pool_id)
             for pool_id in self.block_pool_ids
         )
 
-    def num_blocks_of(self, tensor: KVCacheTensor) -> int:
-        """Number of blocks addressable by the pool backing `tensor`."""
-        return self.pool_num_blocks(int(tensor.host_resident))
+    def num_blocks_of(self, item: KVCacheTensor | KVCacheGroup) -> int:
+        """Number of blocks addressable by the pool backing `item`."""
+        return self.pool_num_blocks(block_pool_id(item))
 
     @property
     def has_mamba_layers(self) -> bool:

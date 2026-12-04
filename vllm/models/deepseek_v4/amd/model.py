@@ -20,6 +20,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
+from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear.mxfp8.aiter import (
     AiterFlyDSLMxfp8LinearKernel,
@@ -34,6 +35,7 @@ from vllm.model_executor.layers.fused_moe import (
     FusedMoEQuantConfig,
     GateLinear,
     RoutedExperts,
+    SharedExpertsInput,
     fused_moe_make_expert_params_mapping,
 )
 from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
@@ -546,10 +548,12 @@ class DeepseekV4HeterogeneousSharedRoutedExperts(RoutedExperts):
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         shared_experts=None,
-        shared_experts_input: torch.Tensor | None = None,
+        shared_experts_input: SharedExpertsInput | None = None,
+        eplb_state: EplbLayerState | None = None,
     ) -> torch.Tensor:
         if shared_experts is not None or shared_experts_input is not None:
             raise ValueError("The heterogeneous expert owns the shared path.")
+        assert eplb_state is None, "Heterogeneous expert does not support fused EPLB."
         _validate_heterogeneous_routes(
             topk_weights,
             topk_ids,
