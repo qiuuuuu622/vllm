@@ -767,16 +767,47 @@ class GroupCoordinator:
         self, collective: Callable[..., torch.Tensor], *args: Any
     ) -> torch.Tensor:
         """Hand off TP collectives between microbatches in issue order, one per
-        `dbo_handoff_slot`."""
+        `dbo_handoff_slot`.
+
+        On shared-bus topologies (e.g. PCIe without NVLink), non-TP collectives
+        also run on the shared DBO comm stream so peer microbatches never
+        contend for the interconnect: inside a `dbo_handoff_slot` they take the
+        slot's hand-off, and outside a slot they serialize without yielding."""
         from vllm.v1.worker import ubatching
 
-        if self is not _TP or not ubatching.dbo_enabled("all-reduce-overlap"):
+        if not ubatching.dbo_enabled("all-reduce-overlap"):
             return collective(*args)
-        # Record the compute dependency and launch before the other batch runs.
-        ubatching.dbo_switch_to_comm_sync("all-reduce-overlap")
-        output = collective(*args)
-        ubatching.dbo_resume_compute("all-reduce-overlap")
-        return output
+        if self is _TP:
+            # Record the compute dependency and launch before the other batch runs.
+            ubatching.dbo_switch_to_comm_sync("all-reduce-overlap")
+            output = collective(*args)
+            ubatching.dbo_resume_compute("all-reduce-overlap")
+            return output
+        if ubatching.dbo_should_serialize_comm("all-reduce-overlap"):
+            return ubatching.dbo_serialize_on_comm_stream(
+                collective,
+                *args,
+                schedule="all-reduce-overlap",
+                allow_slot_handoff=True,
+            )
+        return collective(*args)
+
+    def _serialize_on_dbo_comm_stream(
+        self, collective: Callable[..., Any], *args: Any, **kwargs: Any
+    ) -> Any:
+        """Serialize non-handoff collectives onto the shared DBO comm stream on
+        shared-bus topologies so peer microbatches never contend on the bus."""
+        from vllm.v1.worker import ubatching
+
+        if ubatching.dbo_should_serialize_comm("all-reduce-overlap"):
+            return ubatching.dbo_serialize_on_comm_stream(
+                collective,
+                *args,
+                schedule="all-reduce-overlap",
+                allow_slot_handoff=False,
+                **kwargs,
+            )
+        return collective(*args, **kwargs)
 
     def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
         world_size = self.world_size
@@ -802,7 +833,9 @@ class GroupCoordinator:
             return output.copy_(input_)
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
-        return self.device_communicator.all_gather_into(output, input_)
+        return self._serialize_on_dbo_comm_stream(
+            self.device_communicator.all_gather_into, output, input_
+        )
 
     def all_to_all_single(
         self,
@@ -815,7 +848,8 @@ class GroupCoordinator:
             return input_
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
-        return self.device_communicator.all_to_all_single(
+        return self._serialize_on_dbo_comm_stream(
+            self.device_communicator.all_to_all_single,
             input_,
             output_split_sizes=output_split_sizes,
             input_split_sizes=input_split_sizes,
@@ -836,7 +870,9 @@ class GroupCoordinator:
     ):
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
-        return self.device_communicator.all_gatherv(input_, dim, sizes)
+        return self._serialize_on_dbo_comm_stream(
+            self.device_communicator.all_gatherv, input_, dim, sizes
+        )
 
     def reduce_scatter(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
         world_size = self.world_size
@@ -859,7 +895,9 @@ class GroupCoordinator:
     ) -> torch.Tensor:
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
-        return self.device_communicator.reduce_scatterv(input_, dim, sizes)
+        return self._serialize_on_dbo_comm_stream(
+            self.device_communicator.reduce_scatterv, input_, dim, sizes
+        )
 
     def reduce_scatterv_into_output(
         self,
@@ -870,8 +908,12 @@ class GroupCoordinator:
     ) -> torch.Tensor:
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
-        return self.device_communicator.reduce_scatterv_into_output(
-            input_, output, dim, sizes
+        return self._serialize_on_dbo_comm_stream(
+            self.device_communicator.reduce_scatterv_into_output,
+            input_,
+            output,
+            dim,
+            sizes,
         )
 
     def _reduce_scatter_out_place(self, input_: torch.Tensor, dim: int) -> torch.Tensor:
@@ -894,7 +936,9 @@ class GroupCoordinator:
             return input_
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
-        return self.device_communicator.gather(input_, dst, dim)
+        return self._serialize_on_dbo_comm_stream(
+            self.device_communicator.gather, input_, dst, dim
+        )
 
     def broadcast(self, input_: torch.Tensor, src: int = 0):
         """Broadcast the input tensor.
@@ -906,8 +950,11 @@ class GroupCoordinator:
         if self.world_size == 1:
             return input_
         # Broadcast.
-        torch.distributed.broadcast(
-            input_, src=self.ranks[src], group=self.device_group
+        self._serialize_on_dbo_comm_stream(
+            torch.distributed.broadcast,
+            input_,
+            src=self.ranks[src],
+            group=self.device_group,
         )
         return input_
 
@@ -1658,9 +1705,11 @@ _TPC: GroupCoordinator | None = None
 
 
 def get_token_parallel_group() -> GroupCoordinator:
-    """The TP ranks on their own communicator, for the small gathers of
-    token-parallel layers: they run in place on the compute stream instead of
-    handing off between dual-batch-overlap microbatches like TP collectives."""
+    """The TP ranks on their own communicator for token-parallel layer gathers.
+
+    On fully-connected NVLink topologies these gathers stay outside TP's DBO
+    hand-offs; on shared-bus topologies (e.g. PCIe) they share TP's PCIe DMA
+    ring and serialize onto the shared DBO comm stream."""
     assert _TPC is not None, "token-parallel group is not initialized"
     return _TPC
 

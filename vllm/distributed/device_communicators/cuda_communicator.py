@@ -81,10 +81,11 @@ class CudaCommunicator(DeviceCommunicatorBase):
             use_flashinfer_pcie_ipc_allreduce = False
             use_aiter_allreduce = False
             int8_allreduce_min_mb = 0
-            # DCP splits TP's ranks, so its gathers and scatters share the ring.
+            # DCP and token-parallel groups mirror TP's ranks, so their gathers
+            # and scatters share TP's PCIe DMA ring.
             dma_ag_rs_min_mb = (
                 envs.VLLM_AG_RS_PCIE_DMA_MIN_MB
-                if group_kind == "dcp" and not envs.VLLM_BATCH_INVARIANT
+                if group_kind in ("dcp", "tpc") and not envs.VLLM_BATCH_INVARIANT
                 else 0
             )
         else:
@@ -217,7 +218,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
 
         dbo_ag_subfloor_bytes = (
             envs.VLLM_AG_PCIE_DMA_DBO_MIN_KB << 10
-            if group_kind in ("tp", "dcp")
+            if group_kind in ("tp", "dcp", "tpc")
             and not envs.VLLM_BATCH_INVARIANT
             and envs.VLLM_AG_PCIE_DMA_DBO_MIN_KB > 0
             else 0
@@ -229,12 +230,12 @@ class CudaCommunicator(DeviceCommunicatorBase):
             and self.device_group is not None
         ):
             shared_dma_ring = (
-                group_kind == "dcp"
+                group_kind in ("dcp", "tpc")
                 and int8_allreduce_min_mb == 0
                 and dma_ag_rs_min_mb > 0
                 and self._maybe_share_tp_pcie_dma_ring(dma_ag_rs_min_mb << 20)
             )
-            if not shared_dma_ring:
+            if not shared_dma_ring and group_kind != "tpc":
                 from vllm.distributed.device_communicators import pcie_dma_ring
 
                 replay_numels: tuple[int, ...] = ()
@@ -509,8 +510,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
         )
 
     def _maybe_share_tp_pcie_dma_ring(self, sharded_min_bytes: int) -> bool:
-        """Share TP's PCIe DMA ring when DCP spans the exact same ordered ranks
-        on the same device with the same sharded threshold."""
+        """Share TP's PCIe DMA ring when a group (e.g. DCP or token-parallel)
+        spans the exact same ordered ranks on the same device with the same
+        sharded threshold."""
         if self.world_size <= 1 or self.device_group is None:
             return False
         from vllm.distributed import parallel_state
@@ -810,10 +812,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
         input_size = input_.size()
         output_size = (input_size[0] * self.world_size,) + input_size[1:]
         output_tensor: torch.Tensor | None = None
-        if not tried_pcie_dim0 and self.pcie.has_ipc:
+        if not tried_pcie_dim0 and pcie_enabled:
             assert context is not None
-            shard = input_.view(input_size[0], -1) if input_.numel() else input_
-            output_tensor = self.pcie.ipc_gather(shard, context)
+            output_tensor = self.pcie.all_gather(input_, context)
         if output_tensor is None:
             output_tensor = torch.empty(
                 output_size, dtype=input_.dtype, device=input_.device
