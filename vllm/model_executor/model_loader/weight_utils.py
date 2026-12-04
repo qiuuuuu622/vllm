@@ -875,10 +875,15 @@ def drop_checkpoint_cache(
     revision: str | None = None,
     cache_dir: str | None = None,
     keep_weights: Callable[[str], bool] | None = None,
+    only_weights: Callable[[str], bool] | None = None,
 ) -> None:
-    """Evict a local checkpoint's shards from the page cache. Shards holding a
-    weight that `keep_weights` accepts stay cached (e.g. for a drafter that
-    loads from the same checkpoint next).
+    """Evict a local checkpoint's shards from the page cache.
+
+    Shards holding a weight that `keep_weights` accepts stay cached (e.g. for
+    a drafter that loads from the same checkpoint next). When `only_weights` is
+    provided, only shards holding at least one weight that `only_weights`
+    accepts are evicted. If both predicates are provided, `keep_weights` takes
+    precedence and keeps matching shards cached.
 
     Under torch.distributed every rank of the world group calls it: one rank
     per node evicts once all ranks are done reading the checkpoint, and every
@@ -887,22 +892,40 @@ def drop_checkpoint_cache(
     if sys.platform != "linux":
         return
     if not torch.distributed.is_initialized():
-        _evict_checkpoint(model_name_or_path, revision, cache_dir, keep_weights)
+        _evict_checkpoint(
+            model_name_or_path, revision, cache_dir, keep_weights, only_weights
+        )
         return
     world = get_world_group()
     world.barrier()
     try:
         if _node_rank()[0] == 0:
-            _evict_checkpoint(model_name_or_path, revision, cache_dir, keep_weights)
+            _evict_checkpoint(
+                model_name_or_path, revision, cache_dir, keep_weights, only_weights
+            )
     finally:
         world.barrier()
+
+
+_EVICT_MAX_WORKERS = 16
+
+
+def _evict_file(path: Path) -> int:
+    try:
+        with path.open("rb") as file:
+            os.posix_fadvise(file.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+            return os.fstat(file.fileno()).st_size
+    except OSError as exc:
+        logger.warning("Could not release checkpoint page cache for %s: %s", path, exc)
+        return 0
 
 
 def _evict_checkpoint(
     model_name_or_path: str,
     revision: str | None,
     cache_dir: str | None,
-    keep_weights: Callable[[str], bool] | None,
+    keep_weights: Callable[[str], bool] | None = None,
+    only_weights: Callable[[str], bool] | None = None,
 ) -> None:
     """`drop_checkpoint_cache`'s eviction on this rank alone."""
     checkpoint_dirs: list[Path] = []
@@ -929,23 +952,45 @@ def _evict_checkpoint(
         )
         return
     for checkpoint_dir in checkpoint_dirs:
-        dropped_bytes = 0
         paths = set(checkpoint_dir.glob("*.safetensors"))
         # The index may list shards in a subdirectory, like tensors/.
         indexed_shards: set[Path] = set()
         kept_indexed_shards: set[Path] = set()
+        only_indexed_shards: set[Path] = set()
         index_path = checkpoint_dir / SAFE_WEIGHTS_INDEX_NAME
         if index_path.is_file():
             try:
                 with index_path.open("rb") as f:
                     weight_map = json.load(f).get("weight_map")
                 if isinstance(weight_map, dict):
+                    resolved_cache: dict[str, Path | None] = {}
+                    parsed_indexed: set[Path] = set()
+                    parsed_kept: set[Path] = set()
+                    parsed_only: set[Path] = set()
                     for weight_name, shard_rel in weight_map.items():
-                        shard_path = (checkpoint_dir / shard_rel).resolve()
-                        if shard_path.is_file():
-                            indexed_shards.add(shard_path)
-                            if keep_weights is not None and keep_weights(weight_name):
-                                kept_indexed_shards.add(shard_path)
+                        if shard_rel not in resolved_cache:
+                            candidate = (checkpoint_dir / shard_rel).resolve()
+                            resolved_cache[shard_rel] = (
+                                candidate if candidate.is_file() else None
+                            )
+                        shard_path = resolved_cache[shard_rel]
+                        if shard_path is not None:
+                            parsed_indexed.add(shard_path)
+                            if (
+                                keep_weights is not None
+                                and shard_path not in parsed_kept
+                                and keep_weights(weight_name)
+                            ):
+                                parsed_kept.add(shard_path)
+                            if (
+                                only_weights is not None
+                                and shard_path not in parsed_only
+                                and only_weights(weight_name)
+                            ):
+                                parsed_only.add(shard_path)
+                    indexed_shards = parsed_indexed
+                    kept_indexed_shards = parsed_kept
+                    only_indexed_shards = parsed_only
             except Exception as exc:
                 logger.warning(
                     "Could not read the safetensors index in %s: %s",
@@ -953,21 +998,30 @@ def _evict_checkpoint(
                     exc,
                 )
         paths = {p.resolve() for p in paths} | indexed_shards
+        evict_paths: list[Path] = []
         for path in paths:
+            if only_weights is not None:
+                if path in indexed_shards:
+                    if path not in only_indexed_shards:
+                        continue
+                elif not _holds_weight(path, only_weights):
+                    continue
             if keep_weights is not None:
                 if path in kept_indexed_shards:
                     continue
                 if path not in indexed_shards and _holds_weight(path, keep_weights):
                     continue
-            try:
-                with path.open("rb") as file:
-                    os.posix_fadvise(file.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
-            except OSError as exc:
-                logger.warning(
-                    "Could not release checkpoint page cache for %s: %s", path, exc
-                )
-            else:
-                dropped_bytes += path.stat().st_size
+            evict_paths.append(path)
+        if len(evict_paths) > 1:
+            max_workers = min(_EVICT_MAX_WORKERS, len(evict_paths))
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=max_workers
+            ) as executor:
+                dropped_bytes = sum(executor.map(_evict_file, evict_paths))
+        elif evict_paths:
+            dropped_bytes = _evict_file(evict_paths[0])
+        else:
+            dropped_bytes = 0
         logger.info(
             "Released %.2f GiB of checkpoint page cache in %s",
             dropped_bytes / 1024**3,

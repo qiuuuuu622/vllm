@@ -65,7 +65,7 @@ from vllm.models.deepseek_v4.nvidia.dspark import (
 )
 
 from ..common.mm_preprocess import IMAGE_SENTINEL_BASE_ID
-from .dspark_checkpoint import shared_dspark_checkpoint
+from .dspark_checkpoint import is_dspark_checkpoint_weight, shared_dspark_checkpoint
 from .model import (
     DeepseekV4DecoderLayer,
     DeepseekV4MixtureOfExperts,
@@ -725,6 +725,7 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
                     checkpoint,
                     revision=self.draft_model_config.revision,
                     cache_dir=self.vllm_config.load_config.download_dir,
+                    only_weights=is_dspark_checkpoint_weight,
                 )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:

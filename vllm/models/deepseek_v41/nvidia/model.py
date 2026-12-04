@@ -4,6 +4,7 @@ import typing
 from collections.abc import Callable, Iterable
 from functools import partial
 from itertools import islice
+from pathlib import Path
 
 import regex as re
 import torch
@@ -1212,6 +1213,101 @@ def defer_moe_finalize(
             layer.ffn.defer_finalize(finalize_in_layer=True)
 
 
+_NO_DISK_LOAD_FORMATS = frozenset(
+    {"dummy", "none", "preload", "ipc_cache", "peer_cache"}
+)
+
+
+def _snapshot_root_prefix(prefix: str) -> str:
+    """Recover the top-level `get_model(..., prefix=...)` prefix from
+    `DeepseekV4Model`'s submodule prefix (`model` or `language_model.model`)."""
+    for suffix in ("language_model.model", "model"):
+        if prefix == suffix:
+            return ""
+        dot_suffix = f".{suffix}"
+        if prefix.endswith(dot_suffix):
+            return prefix.removesuffix(dot_suffix)
+    return prefix
+
+
+def _has_matching_target_weight_snapshot(vllm_config: VllmConfig, prefix: str) -> bool:
+    """Read-only check for a usable target weight snapshot matching this build.
+
+    Mirrors `load_model_snapshot` eligibility and identity keying so pre-load
+    page-cache eviction is skipped only when all ranks have a matching snapshot
+    and will not read checkpoint shards from disk.
+    """
+    snapshot_root = envs.VLLM_WEIGHT_SNAPSHOT_DIR
+    if not snapshot_root:
+        return False
+
+    from vllm.distributed.parallel_state import get_world_group
+    from vllm.distributed.utils import all_reduce_int
+    from vllm.model_executor.model_loader.weight_snapshot import (
+        _SNAPSHOT_LOAD_FORMATS,
+        _usable_manifest,
+    )
+    from vllm.model_executor.model_loader.weight_snapshot_key import (
+        identity_key,
+        snapshot_identity,
+    )
+
+    load_format = (vllm_config.load_config.load_format or "").lower()
+    if load_format not in _SNAPSHOT_LOAD_FORMATS:
+        return False
+    parallel = vllm_config.parallel_config
+    if (
+        not current_platform.is_cuda()
+        or parallel.pipeline_parallel_size != 1
+        or parallel.enable_elastic_ep
+        or vllm_config.lora_config is not None
+        or (vllm_config.engram_config and vllm_config.engram_config.dp_shared_memory)
+    ):
+        return False
+
+    distributed = torch.distributed.is_initialized()
+    world = get_world_group() if distributed else None
+    rank = world.rank if world is not None else 0
+    local_hit = False
+    try:
+        directory = Path(snapshot_root) / "target"
+        if directory.is_dir():
+            model_config = vllm_config.model_config
+            source = model_config.model_weights or model_config.model
+            tp_world_size = get_tp_group().world_size if distributed else 1
+            identity = snapshot_identity(
+                vllm_config,
+                model_config,
+                source,
+                "target",
+                _snapshot_root_prefix(prefix),
+                tp_world_size,
+            )
+            key = identity_key(identity)
+            local_hit = any(
+                _usable_manifest(path) is not None
+                for path in directory.glob(f"{key}-*-rank{rank}.json")
+            )
+    except Exception:
+        local_hit = False
+
+    if world is not None:
+        return all_reduce_int(world.cpu_group, int(local_hit)) == 1
+    return local_hit
+
+
+def _should_drop_checkpoint_cache_before_init(
+    vllm_config: VllmConfig, prefix: str
+) -> bool:
+    """Whether pre-load page-cache eviction should run before Engram allocation."""
+    if is_weights_pre_processed():
+        return False
+    load_format = (vllm_config.load_config.load_format or "").lower()
+    if load_format in _NO_DISK_LOAD_FORMATS:
+        return False
+    return not _has_matching_target_weight_snapshot(vllm_config, prefix)
+
+
 class DeepseekV4Model(nn.Module, EagleModelMixin):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
@@ -1398,6 +1494,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             and engram_config
             and engram_config.use_thp
             and torch.get_default_device().type != "meta"
+            and _should_drop_checkpoint_cache_before_init(vllm_config, prefix)
         ):
             # Release old checkpoint cache before allocating the Engram host tables.
             model_config = vllm_config.model_config
