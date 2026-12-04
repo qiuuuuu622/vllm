@@ -1693,8 +1693,10 @@ def instanttensor_weights_iterator(
         process_group = world_group.device_group if distributed else None
 
     gpu_weight_names: list[str] = []
+    gpu_weight_files: list[str] = []
     cpu_weights: dict[str, list[str]] = {}
     for path in hf_weights_files:
+        file_has_gpu = False
         with safe_open(path, framework="pt") as metadata:
             for name in metadata.keys():  # noqa: SIM118
                 # Engram tables can exceed device memory before TP sharding.
@@ -1702,6 +1704,9 @@ def instanttensor_weights_iterator(
                     cpu_weights.setdefault(path, []).append(name)
                 else:
                     gpu_weight_names.append(name)
+                    file_has_gpu = True
+        if file_has_gpu:
+            gpu_weight_files.append(path)
 
     # Every rank must make the same decision about collective loading, so it
     # follows the config: local_expert_ids can be None on only some ranks.
@@ -1710,19 +1715,25 @@ def instanttensor_weights_iterator(
         should_skip_weight(name, empty_expert_ids) for name in gpu_weight_names
     )
     tensor_filter: list[str] | None = None
-    if cpu_weights or filter_experts:
+    if filter_experts:
+        # Expert filtering selects rank-specific subsets, so ranks cannot share
+        # collective I/O.
         process_group = None
         tensor_filter = [
             name
             for name in gpu_weight_names
             if not should_skip_weight(name, local_expert_ids)
         ]
+    elif any(path in cpu_weights for path in gpu_weight_files):
+        # Every rank skips the exact same CPU-offloaded tables, so keep
+        # collective loading enabled to avoid world_size-way redundant I/O.
+        tensor_filter = gpu_weight_names
 
     if gpu_weight_names:
         # copy=True keeps tensors valid after InstantTensor reuses its buffer.
         with (
             instanttensor.safe_open(
-                hf_weights_files,
+                gpu_weight_files,
                 framework="pt",
                 device=current_platform.current_device(),
                 process_group=process_group,

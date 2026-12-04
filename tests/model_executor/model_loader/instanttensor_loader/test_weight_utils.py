@@ -148,10 +148,14 @@ def test_instanttensor_embedding_table_routing(
     model_config = SimpleNamespace(model=str(tmp_path), revision=None)
     loaded = list(loader.get_all_weights(model_config, torch.nn.Module()))
     kwargs = native_open.call_args.kwargs
-    filtered = bool(cpu_weights) or local_ids is not None
-    assert kwargs["process_group"] is (None if filtered else group.device_group)
+    opened_files = native_open.call_args.args[0]
+    ep_filtered = local_ids is not None
+    mixed_cpu_filter = bool(cpu_weights) and not separate_shard
+    assert kwargs["process_group"] is (None if ep_filtered else group.device_group)
     assert kwargs["tensor_name_match_mode"] == "exact"
-    if filtered:
+    if separate_shard and cpu_weights:
+        assert opened_files == [str(path)]
+    if ep_filtered or mixed_cpu_filter:
         assert set(kwargs["tensor_filter"]) == expected_gpu.keys()
     else:
         assert kwargs["tensor_filter"] is None
