@@ -32,7 +32,11 @@ from vllm.model_executor.warmup.cutedsl_warmup import (
 from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry, VllmJitKernel
 from vllm.model_executor.warmup.jit_warmup_cutedsl_helper import VllmCuTeDSLJitKernel
 from vllm.model_executor.warmup.kernel_warmup import _warmup_ll_bf16_router_gemm
-from vllm.model_executor.warmup.rank_sharding import order_warmup_items_for_rank
+from vllm.model_executor.warmup.scheduler import (
+    estimate_shape_compile_weight,
+    lpt_partition_by_rank,
+    schedule_warmup_items_for_rank,
+)
 from vllm.models.deepseek_v4 import compressor as dsv4_compressor
 from vllm.models.deepseek_v41 import attention as dsv41_attention
 
@@ -83,46 +87,54 @@ def _run_ranks(
     return results
 
 
-def _assert_sharded_partition(per_rank: list[list[Any]], expected: list[Any]) -> None:
-    stride = min(len(per_rank), len(expected))
+def _assert_sharded_partition(
+    per_rank: list[list[Any]],
+    expected: list[Any],
+    *,
+    weight_fn: Callable[[Any], float] | None = None,
+) -> None:
+    num_bins = min(len(per_rank), len(expected))
+    bins = lpt_partition_by_rank(expected, num_bins, weight_fn=weight_fn)
     first_slices: list[Any] = []
     for rank, ordered in enumerate(per_rank):
         assert len(ordered) == len(expected)
         assert set(ordered) == set(expected)
-        if rank < stride:
-            first_slices.extend(ordered[: len(expected[rank::stride])])
+        expected_first = bins[rank % num_bins]
+        assert ordered[: len(expected_first)] == expected_first
+        if rank < num_bins:
+            first_slices.extend(expected_first)
     assert len(first_slices) == len(expected)
     assert set(first_slices) == set(expected)
 
 
-def test_order_warmup_items_for_rank_sharding_and_fallback(
+def test_schedule_warmup_items_for_rank_sharding_and_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     items = list(range(25))
-    per_rank = _run_ranks(monkeypatch, lambda _r: order_warmup_items_for_rank(items))
+    per_rank = _run_ranks(monkeypatch, lambda _r: schedule_warmup_items_for_rank(items))
     _assert_sharded_partition(per_rank, items)
     assert per_rank[3][:6] == [3, 11, 19, 4, 12, 20]
 
     short = [0, 1, 2, 3]
     short_per_rank = _run_ranks(
-        monkeypatch, lambda _r: order_warmup_items_for_rank(short)
+        monkeypatch, lambda _r: schedule_warmup_items_for_rank(short)
     )
     _assert_sharded_partition(short_per_rank, short)
     assert [ordered[0] for ordered in short_per_rank] == [0, 1, 2, 3, 0, 1, 2, 3]
 
     _set_world(monkeypatch, local_rank=5, world_size=16, node_count=2)
-    assert order_warmup_items_for_rank(items)[:3] == [5, 13, 21]
+    assert schedule_warmup_items_for_rank(items)[:3] == [5, 13, 21]
     _set_world(monkeypatch, local_rank=2, world_size=16, explicit_local_world_size=8)
-    assert order_warmup_items_for_rank(items)[:3] == [2, 10, 18]
+    assert schedule_warmup_items_for_rank(items)[:3] == [2, 10, 18]
 
     monkeypatch.setattr(parallel_state, "_WORLD", None)
     monkeypatch.setattr(parallel_state, "_NODE_COUNT", None)
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
-    assert order_warmup_items_for_rank(items) == items
-    assert order_warmup_items_for_rank([]) == []
-    assert order_warmup_items_for_rank([7]) == [7]
+    assert schedule_warmup_items_for_rank(items) == items
+    assert schedule_warmup_items_for_rank([]) == []
+    assert schedule_warmup_items_for_rank([7]) == [7]
     _set_world(monkeypatch, local_rank=0, world_size=1)
-    assert order_warmup_items_for_rank(items) == items
+    assert schedule_warmup_items_for_rank(items) == items
 
 
 def test_dsv4_compressor_and_dsv41_low_batch_linear_single_dtype(
@@ -220,7 +232,11 @@ def test_ll_bf16_warmup_and_router_gemm_are_rank_sharded(
         kernel.warmup(shapes=shapes, m_values=m_values, output_dtype=torch.bfloat16)
         return rec
 
-    _assert_sharded_partition(_run_ranks(monkeypatch, run_direct), expected)
+    _assert_sharded_partition(
+        _run_ranks(monkeypatch, run_direct),
+        expected,
+        weight_fn=estimate_shape_compile_weight,
+    )
 
     for shape, dtype in (
         ((5120, 256), torch.float32),
@@ -245,7 +261,11 @@ def test_ll_bf16_warmup_and_router_gemm_are_rank_sharded(
 
     _set_world(monkeypatch, local_rank=0, world_size=1)
     baseline = run_router(0)
-    _assert_sharded_partition(_run_ranks(monkeypatch, run_router), baseline)
+    _assert_sharded_partition(
+        _run_ranks(monkeypatch, run_router),
+        baseline,
+        weight_fn=lambda item: estimate_shape_compile_weight(item[1]),
+    )
 
 
 def test_cutedsl_warmup_compiles_in_rank_sharded_order(
@@ -266,7 +286,11 @@ def test_cutedsl_warmup_compiles_in_rank_sharded_order(
         assert _compile_cutedsl_warmup_units(units) == len(expected)
         return compiled
 
-    _assert_sharded_partition(_run_ranks(monkeypatch, run_units), expected)
+    _assert_sharded_partition(
+        _run_ranks(monkeypatch, run_units),
+        expected,
+        weight_fn=estimate_shape_compile_weight,
+    )
 
     providers: weakref.WeakSet[object] = weakref.WeakSet()
     monkeypatch.setattr(cutedsl_warmup_mod, "_CUTEDSL_WARMUP_PROVIDERS", providers)
@@ -296,7 +320,11 @@ def test_cutedsl_warmup_compiles_in_rank_sharded_order(
         return sink
 
     canonical = [f"alpha:a{i}" for i in range(5)] + [f"beta:b{i}" for i in range(5)]
-    _assert_sharded_partition(_run_ranks(monkeypatch, run_full), canonical)
+    _assert_sharded_partition(
+        _run_ranks(monkeypatch, run_full),
+        canonical,
+        weight_fn=estimate_shape_compile_weight,
+    )
 
 
 def test_jit_warmup_registry_and_cutedsl_helper_shard_keys(
@@ -336,7 +364,11 @@ def test_jit_warmup_registry_and_cutedsl_helper_shard_keys(
         registry.warmup()
         return log
 
-    _assert_sharded_partition(_run_ranks(monkeypatch, run_registry), expected_serial)
+    _assert_sharded_partition(
+        _run_ranks(monkeypatch, run_registry),
+        expected_serial,
+        weight_fn=estimate_shape_compile_weight,
+    )
 
     class _DirectCuTeDSLKernel(VllmCuTeDSLJitKernel[int]):
         kernel = staticmethod(lambda key: key)
@@ -357,7 +389,11 @@ def test_jit_warmup_registry_and_cutedsl_helper_shard_keys(
         _DirectCuTeDSLKernel().warmup()
         return compiled
 
-    _assert_sharded_partition(_run_ranks(monkeypatch, run_helper), list(range(10)))
+    _assert_sharded_partition(
+        _run_ranks(monkeypatch, run_helper),
+        list(range(10)),
+        weight_fn=estimate_shape_compile_weight,
+    )
 
     triton_pool_calls: list[int] = []
 

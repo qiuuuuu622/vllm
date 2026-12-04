@@ -104,6 +104,10 @@ def test_compile_rank_shards_jobs_and_preserves_single_rank_order(monkeypatch):
 
     from vllm.distributed import parallel_state
     from vllm.model_executor.warmup import triton_specialization_warmup as tsw
+    from vllm.model_executor.warmup.scheduler import (
+        estimate_shape_compile_weight,
+        lpt_partition_by_rank,
+    )
 
     buffer = torch.zeros(64, dtype=torch.int64)
     recorder = TritonLaunchRecorder()
@@ -162,14 +166,22 @@ def test_compile_rank_shards_jobs_and_preserves_single_rank_order(monkeypatch):
     # Single-rank preserves exact identity order.
     assert run_for_rank(0, 1) == expected_keys
 
-    # Multi-rank (TP8) deterministically partitions first slices across ranks.
+    # Multi-rank (TP8) deterministically partitions first slices via LPT across ranks.
     world_size = 8
     per_rank = [run_for_rank(r, world_size) for r in range(world_size)]
     assert run_for_rank(3, world_size) == per_rank[3]
+    bins = lpt_partition_by_rank(
+        expected_jobs,
+        min(world_size, len(expected_jobs)),
+        weight_fn=lambda job: estimate_shape_compile_weight(job[1]),
+    )
     first_slices: list[tuple] = []
     for rank, ordered in enumerate(per_rank):
         assert len(ordered) == len(expected_keys)
         assert set(ordered) == set(expected_keys)
-        first_slices.extend(ordered[: len(expected_keys[rank::world_size])])
+        expected_bin_keys = [_job_key(kw) for _, kw in bins[rank % len(bins)]]
+        assert ordered[: len(expected_bin_keys)] == expected_bin_keys
+        if rank < len(bins):
+            first_slices.extend(expected_bin_keys)
     assert len(first_slices) == len(expected_keys)
     assert set(first_slices) == set(expected_keys)

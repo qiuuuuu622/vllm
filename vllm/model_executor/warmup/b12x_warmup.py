@@ -10,6 +10,10 @@ from typing import TYPE_CHECKING
 import torch
 
 from vllm.logger import init_logger
+from vllm.model_executor.warmup.scheduler import (
+    estimate_shape_compile_weight,
+    schedule_warmup_items_for_rank,
+)
 from vllm.platforms import current_platform
 from vllm.utils.b12x import B12xWarmupUnit, b12x_warmup_token_counts
 
@@ -40,8 +44,12 @@ def _compile_warmup_units(
     units: Iterable[B12xWarmupUnit],
 ) -> Counter[str]:
     warmed: Counter[str] = Counter()
+    ordered_units = schedule_warmup_items_for_rank(
+        list(units),
+        weight_fn=lambda unit: estimate_shape_compile_weight(unit.key),
+    )
     with torch.inference_mode():
-        for unit in units:
+        for unit in ordered_units:
             unit.compile()
             warmed[unit.name] += 1
         if warmed:
