@@ -272,12 +272,35 @@ class SiluAndMulWithClamp(CustomOp):
 
 
 def silu_and_mul_with_clamp(
-    x: torch.Tensor, limit: float, alpha: float = 1.0, beta: float = 0.0
+    x: torch.Tensor,
+    limit: float,
+    alpha: float = 1.0,
+    beta: float = 0.0,
+    *,
+    padded_width: int = 0,
 ) -> torch.Tensor:
-    """`SiluAndMulWithClamp(limit, alpha, beta)` on CUDA and ROCm."""
+    """`SiluAndMulWithClamp(limit, alpha, beta)` on CUDA and ROCm.
+
+    When `padded_width > x.shape[-1] // 2`, trailing columns up to
+    `padded_width` are zero-filled in the same activation pass.
+    """
+    d = x.shape[-1] // 2
+    out_width = max(d, padded_width)
+    if out_width > d:
+        if (
+            x.ndim == 2
+            and x.stride(-1) == 1
+            and x.is_cuda
+            and x.dtype in (torch.bfloat16, torch.float16)
+        ):
+            return _silu_and_mul_clamp_padded(x, limit, alpha, beta, out_width)
+        out = x.new_empty((*x.shape[:-1], out_width))
+        out[..., :d].copy_(silu_and_mul_with_clamp(x, limit, alpha, beta))
+        out[..., d:].zero_()
+        return out
     if SiluAndMulWithClamp.chains_launches(x):
         return _silu_and_mul_clamp_pdl(x, limit, alpha, beta)
-    out = x.new_empty((*x.shape[:-1], x.shape[-1] // 2))
+    out = x.new_empty((*x.shape[:-1], d))
     torch.ops._C.silu_and_mul_with_clamp(out, x, limit, alpha, beta)
     return out
 
@@ -311,6 +334,48 @@ direct_register_custom_op(
 )
 _silu_and_mul_clamp_pdl = eager_bypass_custom_op(
     "silu_and_mul_clamp_pdl", _silu_and_mul_clamp_pdl_impl
+)
+
+
+def _silu_and_mul_clamp_padded_impl(
+    x: torch.Tensor,
+    limit: float,
+    alpha: float,
+    beta: float,
+    out_width: int,
+) -> torch.Tensor:
+    from vllm.kernels.triton.activation import (
+        SILU_AND_MUL_CLAMP_PDL_MAX_ROWS,
+        silu_and_mul_clamp_pdl,
+    )
+
+    out = x.new_empty((x.shape[0], out_width))
+    if x.shape[0] > 0:
+        use_pdl = (
+            x.shape[0] <= SILU_AND_MUL_CLAMP_PDL_MAX_ROWS
+            and current_platform.is_arch_support_pdl()
+        )
+        silu_and_mul_clamp_pdl(out, x, limit, alpha, beta, launch_pdl=use_pdl)
+    return out
+
+
+def _silu_and_mul_clamp_padded_fake(
+    x: torch.Tensor,
+    limit: float,
+    alpha: float,
+    beta: float,
+    out_width: int,
+) -> torch.Tensor:
+    return x.new_empty((x.shape[0], out_width))
+
+
+direct_register_custom_op(
+    op_name="silu_and_mul_clamp_padded",
+    op_func=_silu_and_mul_clamp_padded_impl,
+    fake_impl=_silu_and_mul_clamp_padded_fake,
+)
+_silu_and_mul_clamp_padded = eager_bypass_custom_op(
+    "silu_and_mul_clamp_padded", _silu_and_mul_clamp_padded_impl
 )
 
 

@@ -547,10 +547,11 @@ class DeepseekV4FlashInferMLAAttention(DeepseekV4Attention):
         # to the shared KV and are sliced off downstream (output is padded too).
         padded_heads = output.shape[1]
         if query.shape[1] < padded_heads:
-            padded_query = query.new_zeros(
+            padded_query = query.new_empty(
                 (query.shape[0], padded_heads, query.shape[2])
             )
-            padded_query[:, : query.shape[1], :] = query
+            padded_query[:, : query.shape[1], :].copy_(query)
+            padded_query[:, query.shape[1] :, :].zero_()
             query = padded_query
 
         workspace = get_flashinfer_dsv4_workspace(q.device)
@@ -919,8 +920,9 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             assert q.dtype == torch.bfloat16
         padded_heads = output.shape[1]
         if q.shape[1] < padded_heads:
-            padded_query = q.new_zeros((q.shape[0], padded_heads, q.shape[2]))
-            padded_query[:, : q.shape[1], :] = q
+            padded_query = q.new_empty((q.shape[0], padded_heads, q.shape[2]))
+            padded_query[:, : q.shape[1], :].copy_(q)
+            padded_query[:, q.shape[1] :, :].zero_()
             q = padded_query
         return q.contiguous()
 

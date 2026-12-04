@@ -84,6 +84,7 @@ from .ops.fused_markov import FusedMarkovSampler
 from .ops.mhc import (
     ampere_all_reduce_ready,
     boundary_all_reduce,
+    hc_expand,
     mhc_all_reduce_ready,
     supports_ampere_mhc_overlap,
 )
@@ -390,7 +391,7 @@ class DSparkDeepseekV4Model(nn.Module):
                 else None,
             )
         # Expand to hc_mult copies for hyper-connections ([T, H] -> [T, hc, H]).
-        hidden_states = inputs_embeds.unsqueeze(-2).repeat(1, self.hc_mult, 1)
+        hidden_states = hc_expand(inputs_embeds, self.hc_mult)
         if decode_step is not None:
             hidden_states = decode_step.run(hidden_states, positions, input_ids)
             assert isinstance(hidden_states, torch.Tensor)

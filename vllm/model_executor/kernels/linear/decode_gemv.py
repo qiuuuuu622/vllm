@@ -139,12 +139,13 @@ class _DecodeGemv:
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         from .cute_dsl.fp8_gemv import GemvConfig, fp8_gemv
 
-        takes, split = self.split(x)
+        gemv_x = x[:, : self.in_features] if x.shape[-1] > self.in_features else x
+        takes, split = self.split(gemv_x)
         if takes and not self.pairs:
             self.forms.add((None, False))
             config = None if split is None else GemvConfig(*split)
             return fp8_gemv(
-                x,
+                gemv_x,
                 self.blocks,
                 self.scales,
                 config=config,
@@ -197,10 +198,12 @@ class _DecodeGemv:
         assert layer is not None
         return self.fallback(layer, rotate(), None)
 
-    def gated_silu(self, x: torch.Tensor, act: GatedSilu) -> torch.Tensor:
+    def gated_silu(
+        self, x: torch.Tensor, act: GatedSilu, *, padded_width: int = 0
+    ) -> torch.Tensor:
         """`act` of `x . W^T`: in the GEMV's output stage for steps it takes
         (a paired copy), otherwise the layer's own kernel and the activation
-        kernel."""
+        kernel (optionally zero-padded to `padded_width`)."""
         from vllm.model_executor.layers.activation import silu_and_mul_with_clamp
 
         from .cute_dsl.fp8_gemv import GemvConfig, fp8_gemv
@@ -220,7 +223,9 @@ class _DecodeGemv:
         layer = self.layer()
         assert layer is not None
         gate_up = self.fallback(layer, x, None)
-        return silu_and_mul_with_clamp(gate_up, act.limit, act.alpha, act.beta)
+        return silu_and_mul_with_clamp(
+            gate_up, act.limit, act.alpha, act.beta, padded_width=padded_width
+        )
 
 
 # The layers' copies, by `_DecodeGemv.index`; each layer holds its own.
@@ -385,6 +390,32 @@ def apply_gated_silu(
     return out.view(*x.shape[:-1], out.shape[-1])
 
 
+def apply_gated_silu_mlp(
+    gate_up_layer: torch.nn.Module,
+    down_layer: torch.nn.Module,
+    x: torch.Tensor,
+    limit: float,
+    alpha: float = 1.0,
+    beta: float = 0.0,
+    padded_width: int = 0,
+) -> torch.Tensor:
+    """`down_layer(SiluAndMulWithClamp(limit, alpha, beta)(gate_up_layer(x)))`
+    for paired decode-GEMV layers, zero-padding the intermediate width on the
+    fallback GEMM path while keeping a static output shape for compilation."""
+    gate_up_gemv: _DecodeGemv = gate_up_layer.decode_gemv
+    down_gemv: _DecodeGemv = down_layer.decode_gemv
+    out = _decode_gemv_gated_mlp(
+        x.reshape(-1, x.shape[-1]),
+        gate_up_gemv.index,
+        down_gemv.index,
+        limit,
+        alpha,
+        beta,
+        padded_width,
+    )
+    return out.view(*x.shape[:-1], out.shape[-1])
+
+
 def decode_gemv_of(index: int) -> _DecodeGemv:
     """The layer copy at `index` (`layer.decode_gemv.index`), for a custom op
     that takes the index in place of the layer."""
@@ -454,6 +485,35 @@ def _decode_gemv_gated_fake(
     return x.new_empty((x.shape[0], _gemv(index).out_features // 2))
 
 
+def _decode_gemv_gated_mlp_impl(
+    x: torch.Tensor,
+    gate_up_index: int,
+    down_index: int,
+    limit: float,
+    alpha: float,
+    beta: float,
+    padded_width: int,
+) -> torch.Tensor:
+    from .cute_dsl.fp8_gemv import GatedSilu
+
+    mid = _gemv(gate_up_index).gated_silu(
+        x, GatedSilu(limit, alpha, beta), padded_width=padded_width
+    )
+    return _gemv(down_index)(mid)
+
+
+def _decode_gemv_gated_mlp_fake(
+    x: torch.Tensor,
+    gate_up_index: int,
+    down_index: int,
+    limit: float,
+    alpha: float,
+    beta: float,
+    padded_width: int,
+) -> torch.Tensor:
+    return x.new_empty((x.shape[0], _gemv(down_index).out_features))
+
+
 direct_register_custom_op(
     op_name="decode_gemv_linear",
     op_func=_decode_gemv_linear_impl,
@@ -469,4 +529,12 @@ direct_register_custom_op(
 )
 _decode_gemv_gated = eager_bypass_custom_op(
     "decode_gemv_gated", _decode_gemv_gated_impl
+)
+direct_register_custom_op(
+    op_name="decode_gemv_gated_mlp",
+    op_func=_decode_gemv_gated_mlp_impl,
+    fake_impl=_decode_gemv_gated_mlp_fake,
+)
+_decode_gemv_gated_mlp = eager_bypass_custom_op(
+    "decode_gemv_gated_mlp", _decode_gemv_gated_mlp_impl
 )

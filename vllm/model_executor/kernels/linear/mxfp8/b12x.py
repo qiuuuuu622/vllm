@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, fields, is_dataclass
+from dataclasses import dataclass, fields, is_dataclass, replace
 from typing import Any
 
 import torch
@@ -176,14 +176,36 @@ def _rebuild_packed_weight_from_buffers(layer: torch.nn.Module, mxfp8: Any) -> A
     return _rebuild_packed_node(template, buffers, meta)
 
 
+def _make_padded_k_weight(packed_weight: Any) -> Any | None:
+    """Zero-copy view of `packed_weight` whose `in_features` equals
+    `padded_in_features`, so callers providing pre-zero-padded activations skip
+    `b12x`'s per-call `_pad_k` zero-fill and copy."""
+    if not is_dataclass(packed_weight) or isinstance(packed_weight, type):
+        return None
+    in_features = getattr(packed_weight, "in_features", None)
+    padded_in_features = getattr(packed_weight, "padded_in_features", None)
+    if (
+        isinstance(in_features, int)
+        and isinstance(padded_in_features, int)
+        and padded_in_features > in_features
+    ):
+        return replace(packed_weight, in_features=padded_in_features)
+    return None
+
+
 def _apply_b12x_mxfp8_packed_linear(
     layer: torch.nn.Module,
     x: torch.Tensor,
     bias: torch.Tensor | None,
 ) -> torch.Tensor:
     packed_weight = layer.b12x_mxfp8_packed_weight
+    padded_k_weight = getattr(layer, "b12x_mxfp8_padded_k_weight", None)
 
     input_2d = x.reshape(-1, x.shape[-1]).contiguous()
+    if padded_k_weight is not None and input_2d.shape[-1] == int(
+        padded_k_weight.in_features
+    ):
+        packed_weight = padded_k_weight
     output_shape = [*x.shape[:-1], int(packed_weight.out_features)]
 
     mxfp8 = _import_b12x_mxfp8()
@@ -254,6 +276,9 @@ class B12xMxfp8LinearKernel(Mxfp8LinearKernel):
         layer.b12x_mxfp8_packed_weight = _rebuild_packed_weight_from_buffers(
             layer, mxfp8
         )
+        layer.b12x_mxfp8_padded_k_weight = _make_padded_k_weight(
+            layer.b12x_mxfp8_packed_weight
+        )
         restore_decode_gemv(
             layer,
             SM12X_DECODE_GEMV,
@@ -305,6 +330,9 @@ class B12xMxfp8LinearKernel(Mxfp8LinearKernel):
             getattr(layer, "b12x_mxfp8_packed_weight", None),
             packed_weight,
         )
+        layer.b12x_mxfp8_padded_k_weight = _make_padded_k_weight(
+            layer.b12x_mxfp8_packed_weight
+        )
         _register_packed_weight_buffers(layer, layer.b12x_mxfp8_packed_weight)
         replace_parameter(layer, "weight", weight.new_empty((0,)))
         replace_parameter(layer, "weight_scale", weight_scale.new_empty((0,)))
@@ -317,6 +345,7 @@ class B12xMxfp8LinearKernel(Mxfp8LinearKernel):
         output_dtype: torch.dtype,
     ) -> B12xWarmupUnit:
         packed_weight = layer.b12x_mxfp8_packed_weight
+        padded_k_weight = getattr(layer, "b12x_mxfp8_padded_k_weight", None)
         device = torch.device(packed_weight.weight.values.device)
 
         prequantized = getattr(layer, "prequantized_input", False)
@@ -335,6 +364,18 @@ class B12xMxfp8LinearKernel(Mxfp8LinearKernel):
                     expected_m=max(1, int(tokens)),
                     stream=current_stream().cuda_stream,
                 )
+                if padded_k_weight is not None:
+                    padded_source = torch.zeros(
+                        (tokens, int(padded_k_weight.in_features)),
+                        dtype=output_dtype,
+                        device=device,
+                    )
+                    mxfp8.mm(
+                        padded_source,
+                        padded_k_weight,
+                        expected_m=max(1, int(tokens)),
+                        stream=current_stream().cuda_stream,
+                    )
                 if prequantized:
                     mxfp8.mm(
                         (

@@ -161,6 +161,7 @@ def deep_gemm_fp8_o_proj(
             nope_dim=nope_dim,
             rope_dim=rope_dim,
             quantize=False,
+            group_major=False,
         )
         return wo_b(wo_a.quant_method.apply(wo_a, x).flatten(1))
     use_fp8 = wo_a.weight.dtype == torch.float8_e4m3fn

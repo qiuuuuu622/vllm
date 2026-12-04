@@ -125,12 +125,14 @@ def _silu_and_mul_clamp_kernel(
     alpha,
     beta,
     d: tl.constexpr,
+    out_width: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     launch_pdl: tl.constexpr,
 ):
     """`(clamp(g, max=limit) * sigmoid(alpha * g)) * (clamp(u, +-limit) +
     beta)` per row, with the rounding of `_C.silu_and_mul_with_clamp`: the
-    activation rounds to the input dtype before the product."""
+    activation rounds to the input dtype before the product. Trailing columns
+    in `[d, out_width)` are zero-filled in the same pass."""
     row = tl.program_id(0).to(tl.int64)
     offsets = tl.program_id(1) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < d
@@ -147,18 +149,31 @@ def _silu_and_mul_clamp_kernel(
     activated = tl.math.div_rn(gate, sigmoid_denominator)
     activated = activated.to(out_ptr.dtype.element_ty).to(tl.float32)
     out = activated * (up + beta)
-    tl.store(out_ptr + row * out_stride + offsets, out, mask=mask)
+    if out_width > d:
+        out = tl.where(mask, out, 0.0)
+        tl.store(out_ptr + row * out_stride + offsets, out, mask=offsets < out_width)
+    else:
+        tl.store(out_ptr + row * out_stride + offsets, out, mask=mask)
 
 
 def silu_and_mul_clamp_pdl(
-    out: Tensor, x: Tensor, limit: float, alpha: float, beta: float
+    out: Tensor,
+    x: Tensor,
+    limit: float,
+    alpha: float,
+    beta: float,
+    *,
+    launch_pdl: bool = True,
 ) -> None:
-    """`_C.silu_and_mul_with_clamp` for decode-sized 2-D inputs, launched with
-    programmatic dependent launch so that it chains between PDL producers and
-    consumers (the decode GEMVs) instead of draining the stream."""
-    rows, d = out.shape
-    block = min(triton.next_power_of_2(d), 1024)
-    _silu_and_mul_clamp_kernel[(rows, triton.cdiv(d, block))](
+    """`_C.silu_and_mul_with_clamp` for 2-D inputs, optionally zero-padding
+    trailing columns up to `out.shape[1]` and chaining via PDL."""
+    rows, out_width = out.shape
+    d = x.shape[1] // 2
+    assert out_width >= d and x.shape[0] == rows
+    if rows == 0:
+        return
+    block = min(triton.next_power_of_2(out_width), 1024)
+    _silu_and_mul_clamp_kernel[(rows, triton.cdiv(out_width, block))](
         x,
         out,
         x.stride(0),
@@ -167,8 +182,9 @@ def silu_and_mul_clamp_pdl(
         alpha,
         beta,
         d=d,
+        out_width=out_width,
         BLOCK_SIZE=block,
-        launch_pdl=True,
+        launch_pdl=launch_pdl,
         num_warps=max(1, min(8, block // 256)),
     )
 

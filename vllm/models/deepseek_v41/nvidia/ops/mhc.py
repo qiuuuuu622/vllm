@@ -72,7 +72,8 @@ AMPERE_MHC_MAX_TOKENS = 256
 # beat the stock boundary, whose projection runs on DeepGEMM's tensor-core
 # kernel, at 48 rows and lost from 96.
 SM90_MHC_MAX_TOKENS = 48
-# SM12x runs them up to this many rows, with the coefficients on CUDA cores.
+# SM12x runs them up to this many rows, with the coefficients on tensor cores
+# (see ``_uses_mma``).
 SM12X_MHC_MAX_TOKENS = 48
 # The fused all-reduce is one-shot, as FlashInfer's MNNVL one-shot kernel,
 # which vLLM's all-reduce leaves for its two-shot one above 1 MiB of all
