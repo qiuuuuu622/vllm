@@ -120,7 +120,7 @@ class _LowBatchReplicatedLinear(ReplicatedLinear):
 
     def __init__(self, input_size: int, output_size: int, **kwargs) -> None:
         super().__init__(input_size, output_size, **kwargs)
-        register_low_batch_shape(input_size, output_size)
+        register_low_batch_shape(input_size, output_size, output_dtype=torch.bfloat16)
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, None]:
         out = low_batch_bf16_gemm(x, self.weight, x.dtype)

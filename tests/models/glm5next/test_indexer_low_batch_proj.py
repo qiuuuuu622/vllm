@@ -181,15 +181,39 @@ def test_low_batch_shape_registration_and_dtype_aware_warmup(monkeypatch):
     warm_calls: list[
         tuple[str, tuple[tuple[int, int], ...], tuple[int, ...], torch.dtype]
     ] = []
+    compiled_calls: list[tuple[str, ll_bf16.LLBf16Gemm.CompileKey]] = []
 
-    def record(tag: str):
-        def _warmup(*, shapes, m_values, output_dtype=torch.float32):
+    def record_keys(tag: str, kernel: ll_bf16.LLBf16Gemm):
+        orig_get_warmup_keys = kernel.get_warmup_keys
+
+        def _get_warmup_keys(*, shapes, m_values, output_dtype=torch.float32):
             warm_calls.append((tag, tuple(shapes), tuple(m_values), output_dtype))
+            return orig_get_warmup_keys(
+                shapes=shapes, m_values=m_values, output_dtype=output_dtype
+            )
 
-        return _warmup
+        return _get_warmup_keys
 
-    monkeypatch.setattr(ll_bf16.ll_bf16_gemm_kernel, "warmup", record("main"))
-    monkeypatch.setattr(ll_bf16.ll_bf16_gemm_c1_pdl_kernel, "warmup", record("c1"))
+    def record_compile(tag: str):
+        def _compile(compile_key: ll_bf16.LLBf16Gemm.CompileKey) -> None:
+            compiled_calls.append((tag, compile_key))
+
+        return _compile
+
+    monkeypatch.setattr(
+        ll_bf16.ll_bf16_gemm_kernel,
+        "get_warmup_keys",
+        record_keys("main", ll_bf16.ll_bf16_gemm_kernel),
+    )
+    monkeypatch.setattr(
+        ll_bf16.ll_bf16_gemm_c1_pdl_kernel,
+        "get_warmup_keys",
+        record_keys("c1", ll_bf16.ll_bf16_gemm_c1_pdl_kernel),
+    )
+    monkeypatch.setattr(ll_bf16.ll_bf16_gemm_kernel, "compile", record_compile("main"))
+    monkeypatch.setattr(
+        ll_bf16.ll_bf16_gemm_c1_pdl_kernel, "compile", record_compile("c1")
+    )
 
     _warmup_ll_bf16_router_gemm(torch.nn.Module())
 
@@ -208,6 +232,8 @@ def test_low_batch_shape_registration_and_dtype_aware_warmup(monkeypatch):
     assert main_by_dtype[torch.float32][0] == ((4096, 32), (5120, 1024))
     assert c1_by_dtype[torch.bfloat16] == (((4096, 128), (5120, 1024)), (1,))
     assert c1_by_dtype[torch.float32] == (((4096, 32), (5120, 1024)), (1,))
+    assert any(tag == "main" for tag, _ in compiled_calls)
+    assert any(tag == "c1" for tag, _ in compiled_calls)
 
 
 @pytest.mark.parametrize("supported", [False, True])

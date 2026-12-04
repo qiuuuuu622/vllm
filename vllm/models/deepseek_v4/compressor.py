@@ -268,7 +268,7 @@ class DeepseekV4CompressorKVScoreLinear(MergedColumnParallelLinear):
     def __init__(self, input_size: int, output_sizes: list[int], **kwargs) -> None:
         super().__init__(input_size, output_sizes, **kwargs)
         total_out = sum(output_sizes)
-        register_low_batch_shape(input_size, total_out)
+        register_low_batch_shape(input_size, total_out, output_dtype=torch.float32)
         if is_b12x_bf16_prefill_supported() and supports_b12x_bf16_prefill_shape(
             input_size, total_out
         ):
