@@ -31,7 +31,10 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     compile_triton_warmup,
     triton_ptr_range,
 )
-from vllm.model_executor.warmup.rank_sharding import order_warmup_items_for_rank
+from vllm.model_executor.warmup.scheduler import (
+    estimate_shape_compile_weight,
+    schedule_warmup_items_for_rank,
+)
 from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
@@ -300,7 +303,10 @@ class TritonLaunchRecorder:
         jobs = specialization_jobs(self._launches, varying)
         if not jobs:
             return 0
-        jobs = order_warmup_items_for_rank(jobs)
+        jobs = schedule_warmup_items_for_rank(
+            jobs,
+            weight_fn=lambda job: estimate_shape_compile_weight(job[1]),
+        )
         from triton.runtime.driver import driver
 
         device = driver.active.get_current_device()

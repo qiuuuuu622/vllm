@@ -17,7 +17,10 @@ from tqdm import tqdm
 
 from vllm.distributed import is_global_first_rank
 from vllm.logger import init_logger
-from vllm.model_executor.warmup.rank_sharding import order_warmup_items_for_rank
+from vllm.model_executor.warmup.scheduler import (
+    estimate_shape_compile_weight,
+    schedule_warmup_items_for_rank,
+)
 from vllm.platforms import current_platform
 from vllm.tracing import instrument
 
@@ -81,8 +84,9 @@ def _collect_unique_compile_units(
 def _compile_cutedsl_warmup_units(
     compile_units: Iterable[CuTeDSLCompileUnit],
 ) -> int:
-    ordered_units: Iterable[CuTeDSLCompileUnit] = order_warmup_items_for_rank(
-        list(compile_units)
+    ordered_units: Iterable[CuTeDSLCompileUnit] = schedule_warmup_items_for_rank(
+        list(compile_units),
+        weight_fn=lambda unit: estimate_shape_compile_weight(unit.key),
     )
     compiled = 0
     if is_global_first_rank():

@@ -44,10 +44,13 @@ from vllm.model_executor.warmup.qwen4_exp_qsa_warmup import (
 )
 from vllm.model_executor.warmup.qwen_triton_warmup import qwen_triton_warmup
 from vllm.model_executor.warmup.qwen_vl_triton_warmup import qwen_vl_triton_warmup
-from vllm.model_executor.warmup.rank_sharding import order_warmup_items_for_rank
 from vllm.model_executor.warmup.replayssm_warmup import (
     replayssm_autotune_warmup,
     replayssm_lifecycle_warmup,
+)
+from vllm.model_executor.warmup.scheduler import (
+    estimate_shape_compile_weight,
+    schedule_warmup_items_for_rank,
 )
 from vllm.model_executor.warmup.watermark_sample_warmup import (
     watermark_sample_warmup,
@@ -219,7 +222,10 @@ def _warmup_ll_bf16_router_gemm(model: torch.nn.Module) -> None:
                 ):
                     compile_units[(ll_bf16_gemm_c1_pdl_kernel, compile_key)] = None
 
-    for kernel, compile_key in order_warmup_items_for_rank(list(compile_units)):
+    for kernel, compile_key in schedule_warmup_items_for_rank(
+        list(compile_units),
+        weight_fn=lambda unit: estimate_shape_compile_weight(unit[1]),
+    ):
         kernel.compile(compile_key)
 
 

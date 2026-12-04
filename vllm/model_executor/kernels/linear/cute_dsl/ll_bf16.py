@@ -332,14 +332,18 @@ class LLBf16Gemm:
         m_values: Iterable[int],
         output_dtype: torch.dtype = torch.float32,
     ) -> None:
-        from vllm.model_executor.warmup.rank_sharding import (
-            order_warmup_items_for_rank,
+        from vllm.model_executor.warmup.scheduler import (
+            estimate_shape_compile_weight,
+            schedule_warmup_items_for_rank,
         )
 
         compile_keys = self.get_warmup_keys(
             shapes=shapes, m_values=m_values, output_dtype=output_dtype
         )
-        for compile_key in order_warmup_items_for_rank(compile_keys):
+        for compile_key in schedule_warmup_items_for_rank(
+            compile_keys,
+            weight_fn=estimate_shape_compile_weight,
+        ):
             self.compile(compile_key)
 
     @staticmethod

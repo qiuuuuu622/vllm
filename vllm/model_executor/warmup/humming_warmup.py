@@ -31,6 +31,10 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     TritonWarmupTensor,
     compile_triton_warmup,
 )
+from vllm.model_executor.warmup.scheduler import (
+    estimate_shape_compile_weight,
+    schedule_warmup_items_for_rank,
+)
 from vllm.model_executor.warmup.triton_specialization_warmup import _settle
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON
@@ -274,11 +278,14 @@ def _warm_humming_indexed_buckets(
                 experts.compute_config_str,
                 cfg_str,
             )
-            todo = [
-                s
-                for s in reachable_tuning_bucket_samples(cfg, max_m)
-                if (*key, s) not in seen
-            ]
+            todo = schedule_warmup_items_for_rank(
+                [
+                    s
+                    for s in reachable_tuning_bucket_samples(cfg, max_m)
+                    if (*key, s) not in seen
+                ],
+                weight_fn=estimate_shape_compile_weight,
+            )
             if todo:
                 pending[sub] = (key, todo)
         if pending:
@@ -308,7 +315,10 @@ def humming_warmup(worker: Worker) -> None:
     start, triton_jobs = time.perf_counter(), 0
     if HAS_TRITON:
         specs = _collect_indexed_activation_specs(layers)
-        jobs = [j for s in specs for j in build_indexed_activation_warmup_jobs(s)]
+        jobs = schedule_warmup_items_for_rank(
+            [j for s in specs for j in build_indexed_activation_warmup_jobs(s)],
+            weight_fn=lambda job: estimate_shape_compile_weight(job[1]),
+        )
         if jobs:
             fns = list(dict.fromkeys(fn for fn, _ in jobs))
 
