@@ -15,9 +15,11 @@ import vllm.model_executor.model_loader.weight_utils as weight_utils
 from vllm.model_executor.model_loader.weight_utils import (
     download_weights_from_hf,
     drop_checkpoint_cache,
+    drop_checkpoint_cache_if_needed,
     initialize_single_dummy_weight,
     load_attention_sink,
     maybe_remap_kv_scale_name,
+    should_drop_checkpoint_cache_before_init,
 )
 from vllm.platforms import current_platform
 
@@ -597,6 +599,96 @@ def test_drop_checkpoint_cache_parallel_fadvise(tmp_path, monkeypatch):
     drop_checkpoint_cache(str(tmp_path))
     assert sorted(released) == shard_names
     assert len(thread_ids) >= 4
+
+
+def test_drop_checkpoint_cache_if_needed_generic_and_snapshot_subdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Generic pre-load eviction skips meta device, non-disk formats, and
+    custom snapshot_subdir hits, and forwards checkpoint options on miss."""
+    from types import SimpleNamespace
+    from typing import Any
+
+    import vllm.envs as envs
+    from vllm.model_executor.model_loader import weight_snapshot, weight_snapshot_key
+
+    cfg: Any = SimpleNamespace(
+        model_config=SimpleNamespace(
+            model="/ckpt/base",
+            model_weights="/ckpt/weights",
+            revision="rev-42",
+        ),
+        load_config=SimpleNamespace(
+            load_format="auto",
+            download_dir="/tmp/dl",
+        ),
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=1,
+            enable_elastic_ep=False,
+        ),
+        lora_config=None,
+    )
+
+    monkeypatch.setattr(envs, "VLLM_WEIGHT_SNAPSHOT_DIR", None)
+    evict_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    monkeypatch.setattr(
+        weight_utils,
+        "drop_checkpoint_cache",
+        lambda *args, **kwargs: evict_calls.append((args, kwargs)),
+    )
+
+    # Skips on meta device.
+    with torch.device("meta"):
+        assert drop_checkpoint_cache_if_needed(cfg, "model") is False
+    assert evict_calls == []
+
+    # Runs and forwards model_weights/revision/download_dir when needed.
+    def keep_fn(name: str) -> bool:
+        return name.startswith("draft.")
+
+    assert drop_checkpoint_cache_if_needed(cfg, "model", keep_weights=keep_fn) is True
+    assert len(evict_calls) == 1
+    args, kwargs = evict_calls[0]
+    assert args == ("/ckpt/weights",)
+    assert kwargs == {
+        "revision": "rev-42",
+        "cache_dir": "/tmp/dl",
+        "keep_weights": keep_fn,
+        "only_weights": None,
+    }
+
+    # Custom snapshot_subdir skips eviction on matching usable snapshot.
+    draft_dir = tmp_path / "dspark"
+    draft_dir.mkdir()
+    manifest = draft_dir / "draftkey-layout0-rank0.json"
+    manifest.write_text("{}")
+    monkeypatch.setattr(envs, "VLLM_WEIGHT_SNAPSHOT_DIR", str(tmp_path))
+    monkeypatch.setattr(weight_utils.current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+    seen_roles: list[str] = []
+
+    def fake_identity(v_cfg, m_cfg, source, role, prefix, tp_size):
+        seen_roles.append(role)
+        return {"role": role}
+
+    monkeypatch.setattr(weight_snapshot_key, "snapshot_identity", fake_identity)
+    monkeypatch.setattr(weight_snapshot_key, "identity_key", lambda _: "draftkey")
+    monkeypatch.setattr(
+        weight_snapshot,
+        "_usable_manifest",
+        lambda path: object() if path == manifest else None,
+    )
+
+    evict_calls.clear()
+    assert (
+        should_drop_checkpoint_cache_before_init(cfg, "model", snapshot_subdir="dspark")
+        is False
+    )
+    assert (
+        drop_checkpoint_cache_if_needed(cfg, "model", snapshot_subdir="dspark") is False
+    )
+    assert seen_roles == ["dspark", "dspark"]
+    assert evict_calls == []
 
 
 @pytest.mark.parametrize(

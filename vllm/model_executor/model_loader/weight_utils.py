@@ -51,7 +51,7 @@ from vllm.model_executor.layers.quantization import (
 from vllm.model_executor.model_loader.ep_weight_filter import (
     should_skip_weight,
 )
-from vllm.model_executor.utils import copy_weight_
+from vllm.model_executor.utils import copy_weight_, is_weights_pre_processed
 from vllm.platforms import current_platform
 from vllm.tracing import instrument
 from vllm.transformers_utils.repo_utils import hf_api, hf_fs
@@ -74,6 +74,7 @@ except ImportError:
 from vllm.model_executor.layers.quantization.torchao import torchao_version_at_least
 
 if TYPE_CHECKING:
+    from vllm.config import VllmConfig
     from vllm.model_executor.models.utils import WeightsMapper
 
 logger = init_logger(__name__)
@@ -868,6 +869,145 @@ def _node_rank() -> tuple[int, int]:
     world = get_world_group()
     local_world_size = max(world.world_size // get_node_count(), 1)
     return world.local_rank % local_world_size, local_world_size
+
+
+_NO_DISK_LOAD_FORMATS = frozenset(
+    {"dummy", "none", "preload", "ipc_cache", "peer_cache"}
+)
+
+
+def _snapshot_root_prefix(prefix: str) -> str:
+    """Recover the top-level `get_model(..., prefix=...)` prefix from a
+    backbone submodule prefix (`model` or `language_model.model`)."""
+    for suffix in ("language_model.model", "model"):
+        if prefix == suffix:
+            return ""
+        dot_suffix = f".{suffix}"
+        if prefix.endswith(dot_suffix):
+            return prefix.removesuffix(dot_suffix)
+    return prefix
+
+
+def _has_matching_weight_snapshot(
+    vllm_config: "VllmConfig",
+    prefix: str = "",
+    *,
+    snapshot_subdir: str = "target",
+    model_config: ModelConfig | None = None,
+) -> bool:
+    """Check whether all ranks have a usable weight snapshot matching this build."""
+    snapshot_root = envs.VLLM_WEIGHT_SNAPSHOT_DIR
+    if not snapshot_root:
+        return False
+
+    from vllm.distributed.parallel_state import get_tp_group, get_world_group
+    from vllm.distributed.utils import all_reduce_int
+    from vllm.model_executor.model_loader.weight_snapshot import (
+        _SNAPSHOT_LOAD_FORMATS,
+        _usable_manifest,
+    )
+    from vllm.model_executor.model_loader.weight_snapshot_key import (
+        identity_key,
+        snapshot_identity,
+    )
+
+    load_format = (vllm_config.load_config.load_format or "").lower()
+    if load_format not in _SNAPSHOT_LOAD_FORMATS:
+        return False
+    parallel = vllm_config.parallel_config
+    engram_config = getattr(vllm_config, "engram_config", None)
+    if (
+        not current_platform.is_cuda()
+        or parallel.pipeline_parallel_size != 1
+        or parallel.enable_elastic_ep
+        or vllm_config.lora_config is not None
+        or (engram_config and engram_config.dp_shared_memory)
+    ):
+        return False
+
+    distributed = torch.distributed.is_initialized()
+    world = get_world_group() if distributed else None
+    rank = world.rank if world is not None else 0
+    local_hit = False
+    try:
+        directory = Path(snapshot_root) / snapshot_subdir
+        if directory.is_dir():
+            target_cfg = model_config or vllm_config.model_config
+            source = target_cfg.model_weights or target_cfg.model
+            tp_world_size = get_tp_group().world_size if distributed else 1
+            identity = snapshot_identity(
+                vllm_config,
+                target_cfg,
+                source,
+                snapshot_subdir,
+                _snapshot_root_prefix(prefix),
+                tp_world_size,
+            )
+            key = identity_key(identity)
+            local_hit = any(
+                _usable_manifest(path) is not None
+                for path in directory.glob(f"{key}-*-rank{rank}.json")
+            )
+    except Exception:
+        local_hit = False
+
+    if world is not None:
+        return all_reduce_int(world.cpu_group, int(local_hit)) == 1
+    return local_hit
+
+
+def should_drop_checkpoint_cache_before_init(
+    vllm_config: "VllmConfig",
+    prefix: str = "",
+    *,
+    snapshot_subdir: str = "target",
+    model_config: ModelConfig | None = None,
+) -> bool:
+    """Return whether pre-load checkpoint eviction should run before model init."""
+    if is_weights_pre_processed():
+        return False
+    load_format = (vllm_config.load_config.load_format or "").lower()
+    if load_format in _NO_DISK_LOAD_FORMATS:
+        return False
+    return not _has_matching_weight_snapshot(
+        vllm_config,
+        prefix,
+        snapshot_subdir=snapshot_subdir,
+        model_config=model_config,
+    )
+
+
+def drop_checkpoint_cache_if_needed(
+    vllm_config: "VllmConfig",
+    prefix: str = "",
+    *,
+    snapshot_subdir: str = "target",
+    model_config: ModelConfig | None = None,
+    keep_weights: Callable[[str], bool] | None = None,
+    only_weights: Callable[[str], bool] | None = None,
+) -> bool:
+    """Evict checkpoint page cache before model init when shards will be read.
+
+    Returns `True` when eviction ran and `False` when skipped.
+    """
+    if torch.get_default_device().type == "meta":
+        return False
+    if not should_drop_checkpoint_cache_before_init(
+        vllm_config,
+        prefix,
+        snapshot_subdir=snapshot_subdir,
+        model_config=model_config,
+    ):
+        return False
+    target_cfg = model_config or vllm_config.model_config
+    drop_checkpoint_cache(
+        target_cfg.model_weights or target_cfg.model,
+        revision=target_cfg.revision,
+        cache_dir=vllm_config.load_config.download_dir,
+        keep_weights=keep_weights,
+        only_weights=only_weights,
+    )
+    return True
 
 
 def drop_checkpoint_cache(

@@ -4,6 +4,7 @@
 
 import errno
 import os
+import tempfile
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,6 +13,7 @@ import numpy as np
 import torch
 
 import vllm.envs as envs
+from vllm.distributed import utils as dist_utils
 from vllm.models.deepseek_v41.common import engram as engram_ops
 from vllm.models.deepseek_v41.common.engram import EngramLayout, NgramHashState
 
@@ -136,7 +138,7 @@ def test_engram_token_map_disk_cache_hit_miss_invalidation_and_readonly(
     ro_cache = tmp_path / "ro_cache"
     monkeypatch.setattr(envs, "VLLM_CACHE_ROOT", str(ro_cache))
     monkeypatch.setattr(
-        engram_ops.tempfile,
+        tempfile,
         "mkstemp",
         lambda *a, **kw: (_ for _ in ()).throw(
             PermissionError(errno.EROFS, "Read-only file system")
@@ -242,7 +244,7 @@ def test_engram_token_map_distributed_rank0_only_build(tmp_path, monkeypatch):
 
     # 1. Cold boot across 4 ranks: only rank 0 loads tokenizer and broadcasts.
     groups, fake_reduce = make_distributed_harness([0, 1, 2, 3])
-    monkeypatch.setattr(engram_ops, "all_reduce_int", fake_reduce)
+    monkeypatch.setattr(dist_utils, "all_reduce_int", fake_reduce)
     monkeypatch.setattr(
         engram_ops, "_get_engram_token_map_broadcast_group", lambda: tls.group
     )
@@ -258,7 +260,7 @@ def test_engram_token_map_distributed_rank0_only_build(tmp_path, monkeypatch):
 
     # 2. Warm boot across 4 ranks: zero tokenizer loads AND zero broadcasts.
     groups, fake_reduce = make_distributed_harness([0, 1, 2, 3])
-    monkeypatch.setattr(engram_ops, "all_reduce_int", fake_reduce)
+    monkeypatch.setattr(dist_utils, "all_reduce_int", fake_reduce)
     build_ranks.clear()
     broadcast_calls = 0
     results, errors = run_all(groups)
@@ -284,7 +286,7 @@ def test_engram_token_map_distributed_rank0_only_build(tmp_path, monkeypatch):
         lambda cfg: node0_path if tls.rank < 2 else node1_path,
     )
     groups, fake_reduce = make_distributed_harness([0, 1, 0, 1])
-    monkeypatch.setattr(engram_ops, "all_reduce_int", fake_reduce)
+    monkeypatch.setattr(dist_utils, "all_reduce_int", fake_reduce)
     build_ranks.clear()
     broadcast_calls = 0
     results, errors = run_all(groups)
@@ -309,7 +311,7 @@ def test_engram_token_map_distributed_rank0_only_build(tmp_path, monkeypatch):
         lambda *a, **kw: (_ for _ in ()).throw(ValueError("bad tokenizer")),
     )
     groups, fake_reduce = make_distributed_harness([0, 1, 2, 3])
-    monkeypatch.setattr(engram_ops, "all_reduce_int", fake_reduce)
+    monkeypatch.setattr(dist_utils, "all_reduce_int", fake_reduce)
     _, errors = run_all(groups)
     assert len(errors) == world_size
     assert any(isinstance(e, ValueError) and "bad tokenizer" in str(e) for e in errors)
