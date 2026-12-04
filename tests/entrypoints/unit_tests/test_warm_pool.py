@@ -428,3 +428,15 @@ def test_warm_pool_fork_inherits_prewarmed_cute_dsl_identity() -> None:
     assert info["host"] == "prewarmed-host-id"
     assert info["counts"] == {"code": 1, "host": 1}
     assert info["cuda_init"] is False
+
+
+def test_default_preload_modules_exclude_flashinfer():
+    """Importing flashinfer initializes CUDA on GPU hosts and must never be
+    included in the pre-fork warm-pool preload module lists."""
+    from vllm.entrypoints.warm_pool import WarmPoolDaemon
+
+    for mode in ("deps-only", "full"):
+        mods = WarmPoolDaemon(
+            socket_path="/tmp/unused", preload_mode=mode
+        )._modules_to_preload()
+        assert "flashinfer" not in mods

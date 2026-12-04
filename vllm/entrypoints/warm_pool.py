@@ -42,7 +42,6 @@ PRELOAD_DEPS: tuple[str, ...] = (
     "torch",
     "triton",
     "transformers",
-    "flashinfer",
     "humming",
     "cutlass",
 )
