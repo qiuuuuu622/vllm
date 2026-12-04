@@ -17,7 +17,7 @@ the vectors by running this file directly:
 
 import json
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +54,17 @@ HASH_FNS: dict[str, Callable[[Any], bytes]] = {
     "xxhash": xxhash,
     "xxhash_cbor": xxhash_cbor,
 }
+
+_XXHASH_ALGOS = frozenset({"xxhash", "xxhash_cbor"})
+
+
+def _xxhash_available() -> bool:
+    try:
+        import xxhash as xxhash_mod
+    except ImportError:
+        return False
+    return hasattr(xxhash_mod, "xxh3_128_digest")
+
 
 # Token ids at every encoding-width boundary of both the pickle and CBOR
 # encodings.
@@ -135,19 +146,22 @@ def _engine_block_hashes(case: dict[str, Any]) -> list[str]:
     return [block_hash.hex() for block_hash in request.block_hashes]
 
 
-def _engine_vectors() -> dict[str, Any]:
-    """Compute every vector with the fixed default NONE_HASH seed.
+def _engine_vectors(algos: Iterable[str] | None = None) -> dict[str, Any]:
+    """Compute vectors for `algos` (or all `HASH_FNS`) using the fixed default
+    NONE_HASH seed.
 
     For cryptographic hashes this matches an engine without PYTHONHASHSEED;
     for non-cryptographic hashes (`xxhash`, `xxhash_cbor`) setting
     PYTHONHASHSEED keeps NONE_HASH deterministic across runs.
     """
+    selected = list(HASH_FNS if algos is None else algos)
     saved_seed = os.environ.get("PYTHONHASHSEED")
     os.environ["PYTHONHASHSEED"] = DEFAULT_NONE_HASH_SEED
     try:
         none_hashes: dict[str, str] = {}
         cases = []
-        for hash_algo, hash_fn in HASH_FNS.items():
+        for hash_algo in selected:
+            hash_fn = HASH_FNS[hash_algo]
             init_none_hash(hash_fn)
             none_hashes[hash_algo] = kv_cache_utils.NONE_HASH.hex()
             for case in _case_inputs():
@@ -169,9 +183,18 @@ def _format(vectors: dict[str, Any]) -> str:
     return text + "\n"
 
 
-def test_engine_matches_frontend_prompt_block_hash_vectors():
+@pytest.mark.parametrize("hash_algo", list(HASH_FNS))
+def test_engine_matches_frontend_prompt_block_hash_vectors(hash_algo: str):
+    if hash_algo in _XXHASH_ALGOS and not _xxhash_available():
+        pytest.skip(f"optional dependency 'xxhash' is not installed for {hash_algo}")
     assert VECTORS.is_file(), f"missing {VECTORS}"
-    assert json.loads(VECTORS.read_text()) == _engine_vectors(), (
+    stored = json.loads(VECTORS.read_text())
+    assert set(stored["none_hashes"]) == set(HASH_FNS)
+    stored_for_algo = {
+        "none_hashes": {hash_algo: stored["none_hashes"][hash_algo]},
+        "cases": [case for case in stored["cases"] if case["hash_algo"] == hash_algo],
+    }
+    assert stored_for_algo == _engine_vectors([hash_algo]), (
         "The engine's prompt block hashes no longer match the vectors that the "
         "Rust frontend's hasher is tested against. Update "
         "rust/src/engine-core-client/src/prompt_block_hasher.rs to match, then "
