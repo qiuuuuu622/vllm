@@ -2645,6 +2645,86 @@ async fn client_sends_prompt_block_hashes_for_engine_prefix_hash_config() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_offloads_long_prompt_xxhash_cbor_block_hashes() {
+    init_tracing();
+    let ipc = IpcNamespace::new().unwrap();
+    let handshake_address = ipc.handshake_endpoint();
+    let ready_response = EngineCoreReadyResponse {
+        prefix_hash_config: Some(PrefixHashConfig {
+            hash_algo: "xxhash_cbor".to_string(),
+            hash_block_size: 16,
+            none_hash: BlockHash(hex::decode("a4e364baa0791a6f63bbf917db9b700d").unwrap()),
+            num_lookahead_tokens: 0,
+        }),
+        ..default_ready_response()
+    };
+    let long_tokens: Vec<u32> = (0..8208u32).map(|i| (i * 131 + 7) % 151_936).collect();
+    let request = EngineCoreRequest {
+        prompt_token_ids: Some(long_tokens.into()),
+        block_hashes: None,
+        ..sample_request()
+    };
+
+    let (shutdown_tx, engine_task) = spawn_mock_engine_task_with_ready(
+        handshake_address.clone(),
+        b"engine-long-xxhash".to_vec(),
+        ready_response,
+        move |dealer, push| {
+            Box::pin(async move {
+                let add = recv_engine_message(dealer).await;
+                let request: EngineCoreRequest = rmp_serde::from_slice(&add[1]).unwrap();
+                let hashes = request.block_hashes.expect("long prompt block hashes");
+                assert_eq!(hashes.len(), 513);
+                assert_eq!(
+                    hex::encode(&hashes[0].0),
+                    "77976c97938ff95d7032d0f74707c396"
+                );
+                assert_eq!(
+                    hex::encode(&hashes[512].0),
+                    "823a5e59ff29e97e1e6e221a807af4f1"
+                );
+
+                send_outputs(
+                    push,
+                    RequestBatchOutputs {
+                        outputs: vec![request_output(
+                            "req-1",
+                            vec![],
+                            Some(EngineCoreFinishReason::Length),
+                        )],
+                        finished_requests: Some(BTreeSet::from(["req-1".to_string()])),
+                        ..Default::default()
+                    }
+                    .into(),
+                )
+                .await;
+            })
+        },
+    );
+
+    let client = connect_client_with_ipc(
+        handshake_test_config(
+            handshake_address,
+            1,
+            "test-model",
+            Duration::from_secs(2),
+            0,
+            None,
+        ),
+        &ipc,
+    )
+    .await;
+
+    let outputs = client.call(request).await.unwrap().into_outputs().collect::<Vec<_>>().await;
+    assert_eq!(outputs.len(), 1);
+    assert!(outputs[0].is_ok());
+
+    let _ = shutdown_tx.send(());
+    engine_task.await.unwrap();
+    client.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn client_sends_large_multimodal_tensor_as_aux_frame() {
     init_tracing();
     let ipc = IpcNamespace::new().unwrap();

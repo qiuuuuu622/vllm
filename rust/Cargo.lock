@@ -5773,6 +5773,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "twox-hash",
  "vllm-metrics",
  "zeromq",
 ]
