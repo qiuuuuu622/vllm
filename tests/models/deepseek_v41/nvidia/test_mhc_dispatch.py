@@ -41,6 +41,7 @@ def capability(monkeypatch):
     [
         (80, True, mhc.AMPERE_MHC_MAX_TOKENS),
         (90, True, mhc.SM90_MHC_MAX_TOKENS),
+        (120, True, mhc.SM12X_MHC_MAX_TOKENS),
         (100, True, 0),
         # A ROCm GPU can also report capability 9.x.
         (90, False, 0),
@@ -52,7 +53,7 @@ def test_ampere_mhc_max_tokens(capability, value, cuda, expected):
     assert mhc.use_ampere_mhc() == (expected > 0)
 
 
-@pytest.mark.parametrize("value", [80, 90])
+@pytest.mark.parametrize("value", [80, 90, 120])
 def test_boundary_rows(capability, value):
     capability(value)
     norm_weight = torch.ones(4096)

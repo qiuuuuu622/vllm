@@ -15,11 +15,13 @@ from vllm.distributed import (
     get_ep_group,
     get_pp_group,
     get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_reduce,
 )
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear.decode_gemv import (
     apply_gated_silu,
+    apply_gated_silu_mlp,
     pair_gate_up,
 )
 from vllm.model_executor.kernels.mhc.tilelang import (
@@ -30,7 +32,11 @@ from vllm.model_executor.kernels.mhc.tilelang import (
     mhc_pre_broadcast_tilelang,
     mhc_pre_tilelang,
 )
-from vllm.model_executor.layers.activation import SiluAndMul, SiluAndMulWithClamp
+from vllm.model_executor.layers.activation import (
+    SiluAndMul,
+    SiluAndMulWithClamp,
+    silu_and_mul_with_clamp,
+)
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
     fused_moe_make_expert_params_mapping,
@@ -193,20 +199,58 @@ class DeepseekV4MLP(nn.Module):
         # (limit, alpha, beta) when the FP8 decode GEMV of gate_up_proj writes
         # the activation.
         self.gated_silu: tuple[float, float, float] | None = None
+        # Padded K width expected by b12x MXFP8 down_proj (0 when unpadded).
+        self._down_proj_padded_k: int = 0
+        self._fused_gated_mlp: bool = False
 
     def process_weights_after_loading(self) -> None:
         act = self.act_fn
         self.gated_silu = None
         if isinstance(act, SiluAndMulWithClamp) and pair_gate_up(self.gate_up_proj):
             self.gated_silu = (act.swiglu_limit, act.alpha, act.beta)
+        padded_k_weight = getattr(self.down_proj, "b12x_mxfp8_padded_k_weight", None)
+        self._down_proj_padded_k = (
+            int(padded_k_weight.in_features) if padded_k_weight is not None else 0
+        )
+        self._fused_gated_mlp = (
+            self.gated_silu is not None
+            and self._down_proj_padded_k > 0
+            and type(self.down_proj) is RowParallelLinear
+            and self.down_proj.input_is_parallel
+            and self.down_proj.bias is None
+            and getattr(self.down_proj, "decode_gemv", None) is not None
+        )
 
     def forward(self, x: torch.Tensor | QuantizedActivation) -> torch.Tensor:
+        if self._fused_gated_mlp and isinstance(x, torch.Tensor):
+            assert self.gated_silu is not None
+            out = apply_gated_silu_mlp(
+                self.gate_up_proj,
+                self.down_proj,
+                x,
+                *self.gated_silu,
+                padded_width=self._down_proj_padded_k,
+            )
+            if self.down_proj.reduce_results and self.down_proj.tp_size > 1:
+                out = tensor_model_parallel_all_reduce(out)
+            return out
         # The decode GEMV takes BF16 rows; MXFP8 rows go to the GEMM.
         if self.gated_silu is not None and isinstance(x, torch.Tensor):
             x = apply_gated_silu(self.gate_up_proj, x, *self.gated_silu)
         else:
             gate_up, _ = self.gate_up_proj(x)
-            x = self.act_fn(gate_up)
+            if self._down_proj_padded_k > 0 and isinstance(
+                self.act_fn, SiluAndMulWithClamp
+            ):
+                x = silu_and_mul_with_clamp(
+                    gate_up,
+                    self.act_fn.swiglu_limit,
+                    self.act_fn.alpha,
+                    self.act_fn.beta,
+                    padded_width=self._down_proj_padded_k,
+                )
+            else:
+                x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
         return x
 
