@@ -453,16 +453,10 @@ class Scheduler(SchedulerInterface):
             self.connector.bind_kv_cache_manager(self.kv_cache_manager)
 
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
-        # Free-slot admission without DP (whose busy loop runs a dummy batch on
-        # idle steps): PP or async batch queue with early KV receive.
-        kv_config = vllm_config.kv_transfer_config
+        # PP, not with DP, whose busy loop runs a dummy batch on idle steps.
         self.skip_idle_steps = (
-            self.use_pp
-            or (
-                vllm_config.max_concurrent_batches > 1
-                and bool(kv_config and kv_config.enable_early_recv)
-            )
-        ) and self.parallel_config.data_parallel_size == 1
+            self.use_pp and self.parallel_config.data_parallel_size == 1
+        )
         # In-flight empty step that no request needs; blocks should_schedule().
         self._idle_step: SchedulerOutput | None = None
         self._pending_encoder_input_ids: dict[str, set[int]] = {}
@@ -4358,22 +4352,6 @@ class Scheduler(SchedulerInterface):
             # Grammar is ready, promote to waiting state.
             request.status = RequestStatus.WAITING
         return True
-
-    def build_early_kv_load_meta(
-        self, scheduler_output: SchedulerOutput
-    ) -> KVConnectorMetadata | None:
-        if self.connector is None or scheduler_output.kv_connector_metadata is None:
-            return None
-        return self.connector.build_early_load_meta(
-            scheduler_output.kv_connector_metadata
-        )
-
-    def add_finished_recving(self, request_ids: set[str]) -> None:
-        if request_ids:
-            self._idle_step = None
-        self._update_from_kv_xfer_finished(
-            KVConnectorOutput(finished_recving=request_ids)
-        )
 
     def _update_from_kv_xfer_finished(self, kv_connector_output: KVConnectorOutput):
         """KV Connector: update the scheduler state based on the output.

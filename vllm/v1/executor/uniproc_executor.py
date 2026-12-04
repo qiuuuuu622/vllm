@@ -10,8 +10,6 @@ import torch
 import torch.distributed as dist
 
 import vllm.envs as envs
-from vllm.distributed.kv_transfer import get_kv_transfer_group
-from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import (
     aiter_requires_tcp_store,
@@ -142,21 +140,6 @@ class UniProcExecutor(Executor):
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
         return self.collective_rpc("take_draft_token_ids", single_value=True)
-
-    def start_kv_loads(self, metadata: KVConnectorMetadata) -> None:
-        # The worker runs steps on this thread, so it is free now.
-        with torch.inference_mode():
-            get_kv_transfer_group().start_early_load_kv(metadata)
-
-    def take_early_finished_recving(self) -> set[str]:
-        try:
-            with torch.inference_mode():
-                return get_kv_transfer_group().poll_finished_recving()
-        except Exception:
-            # A failed poll may leave receive state partly updated, which fault
-            # tolerance cannot replay.
-            self.is_failed = True
-            raise
 
     def check_health(self) -> None:
         # UniProcExecutor will always be healthy as long as

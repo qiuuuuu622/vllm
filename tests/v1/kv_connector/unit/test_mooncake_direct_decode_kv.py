@@ -6,12 +6,14 @@ physical block coalescing, and non-blocking bounded async writeback (Refs #62).
 
 import threading
 import time
+from copy import copy
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
 
+import vllm.v1.worker.gpu.kv_connector as kv_connector_module
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
     make_kv_cache_group,
     mamba_layer,
@@ -100,8 +102,9 @@ from vllm.v1.core.kv_cache_utils import BlockHash, KVCacheBlock
 from vllm.v1.core.sched.output import KVConnectorBlockState
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
-from vllm.v1.outputs import KVConnectorOutput
+from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, KVConnectorOutput
 from vllm.v1.request import RequestStatus
+from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
 
 pytestmark = pytest.mark.skip_global_cleanup
 
@@ -740,10 +743,12 @@ class TestMultiConnectorDirectDecodeBypass:
 
 
 class _StubWorkerConnector(KVConnectorBase_V1, SupportsHMA):
-    def __init__(self, early_recv: bool = False):
+    def __init__(self):
         self._results_queue: list[KVConnectorTransferResults] = []
-        self._early_queue: list[set[str]] = []
-        self._early_recv = early_recv
+
+    @property
+    def supports_transfer_polling(self) -> bool:
+        return True
 
     def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
         pass
@@ -779,38 +784,21 @@ class _StubWorkerConnector(KVConnectorBase_V1, SupportsHMA):
             return self._results_queue.pop(0)
         return KVConnectorTransferResults()
 
-    def has_pending_recving(self) -> bool:
-        return bool(self._early_queue)
 
-    def poll_finished_recving(self) -> set[str]:
-        if self._early_queue:
-            return self._early_queue.pop(0)
-        return set()
-
-
-def _make_worker_multi_connector(
-    early_recv: bool = False,
-) -> tuple[MultiConnector, _StubWorkerConnector, _StubWorkerConnector]:
+def _make_worker_multi_connector() -> tuple[
+    MultiConnector, _StubWorkerConnector, _StubWorkerConnector
+]:
     mc = object.__new__(MultiConnector)
-    c_nixl = _StubWorkerConnector(early_recv=early_recv)
-    c_mooncake = _StubWorkerConnector(early_recv=early_recv)
+    c_nixl = _StubWorkerConnector()
+    c_mooncake = _StubWorkerConnector()
     mc._connectors = [c_nixl, c_mooncake]
     mc._ktc_kv_transfer_config = [
-        KVTransferConfig(
-            kv_connector="ExampleConnector",
-            kv_role="kv_consumer",
-            enable_early_recv=early_recv,
-        ),
-        KVTransferConfig(
-            kv_connector="ExampleConnector",
-            kv_role="kv_consumer",
-            enable_early_recv=early_recv,
-        ),
+        KVTransferConfig(kv_connector="ExampleConnector", kv_role="kv_consumer"),
+        KVTransferConfig(kv_connector="ExampleConnector", kv_role="kv_consumer"),
     ]
     mc._extra_async_saves = {}
     mc._extra_async_loads = {}
     mc._pending_failed_recving = set()
-    mc._deferred_failed_recving = set()
     mc._nixl_connector_idx = 0
     mc._mooncake_connector_idx = 1
     mc._direct_load_fallbacks = set()
@@ -819,15 +807,23 @@ def _make_worker_multi_connector(
     return mc, c_nixl, c_mooncake
 
 
+def _split_load_metadata(**kwargs) -> MultiKVConnectorMetadata:
+    return MultiKVConnectorMetadata(
+        metadata=(KVConnectorMetadata(), KVConnectorMetadata()), **kwargs
+    )
+
+
+def _poll(mc: MultiConnector) -> tuple[set[str], set[str]]:
+    """A transfer poll between steps: no metadata bound, no finished requests."""
+    assert not mc.has_connector_metadata()
+    results = mc.get_transfer_results(set())
+    return results.finished_recving, results.failed_recving
+
+
 class TestMultiConnectorWorkerLoadJoin:
     def test_joins_two_async_loaders_across_steps(self):
         mc, c_nixl, c_mooncake = _make_worker_multi_connector()
-        mc.bind_connector_metadata(
-            MultiKVConnectorMetadata(
-                metadata=(KVConnectorMetadata(), KVConnectorMetadata()),
-                extra_async_loads={"req-1": 1},
-            )
-        )
+        mc.bind_connector_metadata(_split_load_metadata(extra_async_loads={"req-1": 1}))
 
         # Step 1: NIXL finishes delta first -> held back while Mooncake runs.
         c_nixl._results_queue.append(
@@ -848,10 +844,7 @@ class TestMultiConnectorWorkerLoadJoin:
     def test_withholds_failure_until_sibling_finishes(self):
         mc, c_nixl, c_mooncake = _make_worker_multi_connector()
         mc.bind_connector_metadata(
-            MultiKVConnectorMetadata(
-                metadata=(KVConnectorMetadata(), KVConnectorMetadata()),
-                extra_async_loads={"req-err": 1},
-            )
+            _split_load_metadata(extra_async_loads={"req-err": 1})
         )
 
         # Step 1: Mooncake fails while NIXL is still writing GPU blocks.
@@ -872,40 +865,34 @@ class TestMultiConnectorWorkerLoadJoin:
         assert res2.finished_recving == {"req-err"}
         assert res2.failed_recving == {"req-err"}
 
-    def test_early_recv_join_and_deferred_failure(self):
-        mc, c_nixl, c_mooncake = _make_worker_multi_connector(early_recv=True)
+    def test_polls_join_loads_once(self):
+        mc, c_nixl, c_mooncake = _make_worker_multi_connector()
         mc.bind_connector_metadata(
-            MultiKVConnectorMetadata(
-                metadata=(KVConnectorMetadata(), KVConnectorMetadata()),
-                extra_async_loads={"req-ok": 1, "req-fail": 1},
-            )
+            _split_load_metadata(extra_async_loads={"req-ok": 1, "req-fail": 1})
         )
+        mc.clear_connector_metadata()
+        assert _poll(mc) == (set(), set())
 
-        # Both succeed via poll_finished_recving across two polls.
-        c_nixl._early_queue.append({"req-ok"})
-        assert mc.poll_finished_recving() == set()
-        c_mooncake._early_queue.append({"req-ok"})
-        assert mc.poll_finished_recving() == {"req-ok"}
-
-        # Mooncake fails on step output, then NIXL completes via early poll ->
-        # withheld from early recv and emitted with failed_recving on step output.
+        c_nixl._results_queue.append(
+            KVConnectorTransferResults(finished_recving={"req-ok"})
+        )
+        assert _poll(mc) == (set(), set())
+        # A failure the Mooncake receive thread reports before its finish.
         c_mooncake._results_queue.append(
-            KVConnectorTransferResults(
-                finished_recving={"req-fail"}, failed_recving={"req-fail"}
-            )
+            KVConnectorTransferResults(failed_recving={"req-fail"})
         )
-        assert mc.get_transfer_results(set()).finished_recving == set()
+        assert _poll(mc) == (set(), set())
+        c_mooncake._results_queue.append(
+            KVConnectorTransferResults(finished_recving={"req-ok", "req-fail"})
+        )
+        assert _poll(mc) == ({"req-ok"}, set())
+        assert _poll(mc) == (set(), set())
 
-        c_nixl._early_queue.append({"req-fail"})
-        assert mc.poll_finished_recving() == set()
-        # Deferred failures wait for get_transfer_results(), not early recv
-        # polling, so has_pending_recving() must not spin EarlyKVRecvSender.
-        assert mc.has_pending_recving() is False
-
-        res = mc.get_transfer_results(set())
-        assert res.finished_recving == {"req-fail"}
-        assert res.failed_recving == {"req-fail"}
-        assert mc.has_pending_recving() is False
+        c_nixl._results_queue.append(
+            KVConnectorTransferResults(finished_recving={"req-fail"})
+        )
+        assert _poll(mc) == ({"req-fail"}, {"req-fail"})
+        assert _poll(mc) == (set(), set())
 
 
 class _StubFallbackNixl(_StubWorkerConnector):
@@ -927,17 +914,24 @@ class _StubFallbackNixl(_StubWorkerConnector):
         return KVConnectorTransferResults()
 
 
-def _armed_multi_connector(can_fall_back: bool = True, early_recv: bool = False):
-    mc, _, c_mooncake = _make_worker_multi_connector(early_recv=early_recv)
+def _fallback_multi_connector(
+    can_fall_back: bool = True,
+) -> tuple[MultiConnector, _StubFallbackNixl, _StubWorkerConnector]:
+    mc, _, c_mooncake = _make_worker_multi_connector()
     c_nixl = _StubFallbackNixl(can_fall_back)
     mc._connectors = [c_nixl, c_mooncake]
-    mc.bind_connector_metadata(
-        MultiKVConnectorMetadata(
-            metadata=(KVConnectorMetadata(), KVConnectorMetadata()),
-            extra_async_loads={"req": 1},
-            direct_load_fallbacks={"req"},
-        )
+    return mc, c_nixl, c_mooncake
+
+
+def _armed_metadata() -> MultiKVConnectorMetadata:
+    return _split_load_metadata(
+        extra_async_loads={"req": 1}, direct_load_fallbacks={"req"}
     )
+
+
+def _armed_multi_connector(can_fall_back: bool = True):
+    mc, c_nixl, c_mooncake = _fallback_multi_connector(can_fall_back)
+    mc.bind_connector_metadata(_armed_metadata())
     return mc, c_nixl, c_mooncake
 
 
@@ -1001,13 +995,42 @@ class TestDirectLoadNixlFallback:
         assert res.finished_recving == {"req"}
         assert res.failed_recving == {"req"}
 
-    def test_success_releases_the_held_notification(self):
-        mc, c_nixl, c_mooncake = _armed_multi_connector(early_recv=True)
-        c_mooncake._early_queue.append({"req"})
-        assert mc.poll_finished_recving() == set()
+    def test_polls_release_successful_split_load_once(self):
+        mc, c_nixl, c_mooncake = _armed_multi_connector()
+        mc.clear_connector_metadata()
+        c_mooncake._results_queue.append(
+            KVConnectorTransferResults(finished_recving={"req"})
+        )
+        assert _poll(mc) == (set(), set())
         assert c_nixl.resolved == [("req", True)]
-        c_nixl._early_queue.append({"req"})
-        assert mc.poll_finished_recving() == {"req"}
+        assert _poll(mc) == (set(), set())
+        c_nixl._results_queue.append(
+            KVConnectorTransferResults(finished_recving={"req"})
+        )
+        assert _poll(mc) == ({"req"}, set())
+        assert _poll(mc) == (set(), set())
+        assert c_nixl.resolved == [("req", True)]
+
+    def test_polls_complete_fallback_pull_once(self):
+        mc, c_nixl, c_mooncake = _armed_multi_connector()
+        mc.clear_connector_metadata()
+        # The Mooncake part fails while the NIXL part is still in flight.
+        c_mooncake._results_queue.append(
+            KVConnectorTransferResults(finished_recving={"req"}, failed_recving={"req"})
+        )
+        assert _poll(mc) == (set(), set())
+        assert c_nixl.resolved == [("req", False)]
+        c_nixl._results_queue.append(
+            KVConnectorTransferResults(finished_recving={"req"})
+        )
+        assert _poll(mc) == (set(), set())
+        assert _poll(mc) == (set(), set())
+        c_nixl.fallback_results.append(
+            KVConnectorTransferResults(finished_recving={"req"})
+        )
+        assert _poll(mc) == ({"req"}, set())
+        assert _poll(mc) == (set(), set())
+        assert c_nixl.resolved == [("req", False)]
 
     def test_finished_request_drops_its_fallback(self):
         mc, c_nixl, c_mooncake = _armed_multi_connector()
@@ -1022,6 +1045,62 @@ class TestDirectLoadNixlFallback:
             KVConnectorTransferResults(finished_recving={"req"})
         )
         assert mc.get_transfer_results({"req"}).finished_recving == set()
+
+
+def test_worker_polls_deliver_fallback_to_one_output(monkeypatch: pytest.MonkeyPatch):
+    """The GPU worker polls the MultiConnector between steps and hands what it
+    finds to the next output after its step's GPU work."""
+    mc, c_nixl, c_mooncake = _fallback_multi_connector()
+    monkeypatch.setattr(kv_connector_module, "get_kv_transfer_group", lambda: mc)
+    monkeypatch.setattr(
+        kv_connector_module, "is_forward_context_available", lambda: True
+    )
+    monkeypatch.setattr(kv_connector_module, "get_forward_context", object)
+    worker_connector = ActiveKVConnector(
+        SimpleNamespace(
+            kv_transfer_config=KVTransferConfig(
+                kv_connector="MultiConnector", kv_role="kv_consumer"
+            ),
+            parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+            model_config=SimpleNamespace(runner_type="generate"),
+        ),
+        {},
+    )
+    worker_connector.pre_forward(
+        SimpleNamespace(
+            kv_connector_metadata=_armed_metadata(),
+            finished_req_ids=set(),
+            has_sync_kv_loads=False,
+            has_pending_kv_transfers=True,
+        )
+    )
+    take = worker_connector.transfer_results_taker()
+    assert take is not None
+    step_output = worker_connector.post_forward(set())
+    assert step_output is not None and not step_output.finished_recving
+
+    c_nixl._results_queue.append(KVConnectorTransferResults(finished_recving={"req"}))
+    worker_connector.poll()
+    c_mooncake._results_queue.append(
+        KVConnectorTransferResults(finished_recving={"req"}, failed_recving={"req"})
+    )
+    worker_connector.poll()
+    c_nixl.fallback_results.append(KVConnectorTransferResults(finished_recving={"req"}))
+    worker_connector.poll()
+    worker_connector.poll()
+
+    output = copy(EMPTY_MODEL_RUNNER_OUTPUT)
+    output.kv_connector_output = step_output
+    take(output)
+    assert step_output.finished_recving == {"req"}
+    assert not step_output.failed_recving
+
+    take = worker_connector.transfer_results_taker()
+    assert take is not None
+    later = copy(EMPTY_MODEL_RUNNER_OUTPUT)
+    later.kv_connector_output = KVConnectorOutput()
+    take(later)
+    assert later.kv_connector_output == KVConnectorOutput()
 
 
 # ============================================================
@@ -1595,7 +1674,6 @@ def _make_direct_read_worker_harness(
     w.enable_kv_events = False
     w.enable_group_semantics = False
     w._supports_group_ids = False
-    w.early_recv = False
     w._selective_lease = None
     w.num_kv_head = num_kv_heads
     w.store = store
