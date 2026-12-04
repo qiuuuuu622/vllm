@@ -49,7 +49,7 @@ parallelism keeps identical across ranks; a rank that diverges hangs.
 
 from collections.abc import Callable
 from functools import cache
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
@@ -531,10 +531,13 @@ class ShardedMarkovSampling:
                 )
             else:
                 prev_tokens = anchors.unsqueeze(1)
-            step_embeds = model.markov_embed(prev_tokens)
-            spec.draft_token_confidence_probs[:num_reqs] = spec._confidence(
+            draft_model: Any = model
+            step_embeds = draft_model.markov_embed(prev_tokens)
+            confidence = spec._confidence(
                 sample_hidden, step_embeds, spec.draft_tokens[:num_reqs].shape
             )
+            assert confidence is not None
+            spec.draft_token_confidence_probs[:num_reqs] = confidence
         return True
 
 

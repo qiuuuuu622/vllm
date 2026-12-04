@@ -523,6 +523,7 @@ def test_sharded_markov_sampling_feeds_confidence_head():
     prev_tokens = torch.cat([anchors, expected_tokens[:, :-1]], dim=1)
     expected_embeds = F.embedding(prev_tokens, x["w1"])
     expected_conf = spec._confidence(x["hidden"], expected_embeds, (reqs, N_SPEC))
+    assert expected_conf is not None
     assert torch.equal(spec.draft_token_confidence_probs[:reqs], expected_conf)
 
     # Vocab-sharded calls must delegate to fallback instead of writing full cache.
@@ -545,7 +546,8 @@ def test_build_specialized_decode_adaptive_verification(
         sharded_markov as sm_mod,
     )
 
-    model: Any = object.__new__(DSparkDeepseekV4ForCausalLM)
+    cls: Any = DSparkDeepseekV4ForCausalLM
+    model: Any = object.__new__(cls)
     model.model = SimpleNamespace()
     model.config = SimpleNamespace(vocab_size=256)
     model.vllm_config = SimpleNamespace(
@@ -582,8 +584,9 @@ def test_vocab_sharded_fused_cuda_graph_replay():
         use_confidence_head=True,
         fused=True,
     )
-    base = spec.model.compute_logits_local(None)
-    spec.model.compute_logits_local = lambda h: base
+    model: Any = spec.model
+    base = model.compute_logits_local(None)
+    model.compute_logits_local = lambda h: base
     assert spec.draft_logits is not None
     outputs = (
         spec.draft_tokens,
