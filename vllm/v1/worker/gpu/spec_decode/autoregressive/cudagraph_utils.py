@@ -1,15 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from typing import Any
 
 import torch
+import torch.nn as nn
 
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.spec_decode.dynamic.utils import get_dynamic_sd_candidate_depths
 from vllm.v1.worker.gpu.block_table import BlockTables
+from vllm.v1.worker.gpu.cudagraph_regimes import resolve_model_from_capture_args
 from vllm.v1.worker.gpu.cudagraph_utils import (
     BatchExecutionDescriptor,
     CudaGraphManager,
@@ -35,11 +37,8 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
     earlier capture would execute kernels with stale buffer contents.
     """
 
-    @staticmethod
-    def _full_warmup_regime_key(
-        desc: BatchExecutionDescriptor,
-    ) -> tuple[Any, ...]:
-        base_key = CudaGraphManager._full_warmup_regime_key(desc)
+    def _warmup_regime_key(self, desc: BatchExecutionDescriptor) -> tuple[Any, ...]:
+        base_key = super()._warmup_regime_key(desc)
         if isinstance(desc, SpeculatorBatchDescriptor):
             return (*base_key, desc.num_speculative_tokens)
         return base_key
@@ -67,6 +66,8 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
         progress_bar_desc: str = "Capturing CUDA graphs",
         specialize_spec_tokens: bool = False,
         slot_mappings_buffer: torch.Tensor | None = None,
+        model: nn.Module | None = None,
+        breakpoints: Iterable[int] | None = None,
     ) -> None:
         if specialize_spec_tokens:
             speculative_config = self.vllm_config.speculative_config
@@ -128,4 +129,10 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
                 **forward_kwargs,
             )
 
+        resolved_model = (
+            model
+            if model is not None
+            else resolve_model_from_capture_args(model_state, forward_fn)
+        )
+        self.configure_warmup_breakpoints(model=resolved_model, breakpoints=breakpoints)
         super().capture(create_forward_fn, progress_bar_desc)
