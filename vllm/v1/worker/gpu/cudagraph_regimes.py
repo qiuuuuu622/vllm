@@ -98,6 +98,8 @@ def _extract_object_breakpoints(obj: Any, breakpoints: set[int]) -> None:
 def _iter_candidate_objects(
     model: nn.Module | DispatchBreakpointProvider | None,
     vllm_config: "VllmConfig | None",
+    *,
+    include_static_context: bool = True,
 ) -> Iterator[Any]:
     seen: set[int] = set()
 
@@ -118,11 +120,12 @@ def _iter_candidate_objects(
     elif model is not None:
         yield from visit(model)
 
-    compilation_config = getattr(vllm_config, "compilation_config", None)
-    static_ctx = getattr(compilation_config, "static_forward_context", None)
-    if isinstance(static_ctx, Mapping):
-        for layer in static_ctx.values():
-            yield from visit(layer)
+    if include_static_context:
+        compilation_config = getattr(vllm_config, "compilation_config", None)
+        static_ctx = getattr(compilation_config, "static_forward_context", None)
+        if isinstance(static_ctx, Mapping):
+            for layer in static_ctx.values():
+                yield from visit(layer)
 
     try:
         from vllm.distributed.parallel_state import (
@@ -216,10 +219,18 @@ def collect_pre_capture_planners(
     model: nn.Module | Any | None,
     vllm_config: "VllmConfig | None" = None,
 ) -> tuple[CudagraphPreCapturePlanner, ...]:
-    """Collect deduplicated per-shape pre-capture planners for `model`."""
+    """Collect deduplicated per-shape pre-capture planners for `model`.
+
+    When `model` is provided, only walk `model`'s own modules (plus TP
+    communicators) so unrelated layers in `static_forward_context` (e.g.
+    `prefill_context_kv_only` draft layers whose weights were freed) are not
+    invoked during target-model capture.
+    """
     planners: list[CudagraphPreCapturePlanner] = []
     seen_keys: set[Hashable] = set()
-    for obj in _iter_candidate_objects(model, vllm_config):
+    for obj in _iter_candidate_objects(
+        model, vllm_config, include_static_context=(model is None)
+    ):
         if isinstance(obj, CudagraphPreCapturePlanner):
             key = obj.cudagraph_pre_capture_key()
             if key not in seen_keys:

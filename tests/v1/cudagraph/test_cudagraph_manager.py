@@ -1861,3 +1861,61 @@ def test_collect_pre_capture_planners_includes_tp_communicator(monkeypatch):
     assert planners == (ar_comm,)
     planners[0].prepare_for_cudagraph_capture(85, None)
     assert prepared == [85]
+
+
+def test_collect_pre_capture_planners_scopes_to_model_modules(monkeypatch):
+    """When `model` is passed, unrelated layers in `static_forward_context`
+    (such as a `prefill_context_kv_only` draft model whose weights were freed)
+    must not be collected into target-model pre-capture planners."""
+    from vllm.v1.worker.gpu.cudagraph_regimes import collect_pre_capture_planners
+
+    class FakePlanner(torch.nn.Module):
+        def __init__(self, key: str) -> None:
+            super().__init__()
+            self._key = key
+
+        def cudagraph_pre_capture_key(self) -> str:
+            return self._key
+
+        def prepare_for_cudagraph_capture(self, num_tokens: int, attn_metadata) -> None:
+            pass
+
+    target_planner = FakePlanner("target")
+    draft_planner = FakePlanner("draft-freed")
+    target_model = torch.nn.Sequential(target_planner)
+    vllm_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(
+            static_forward_context={
+                "target.0": target_planner,
+                "draft.0": draft_planner,
+            }
+        )
+    )
+
+    import vllm.distributed.parallel_state as parallel_state
+
+    monkeypatch.setattr(parallel_state, "model_parallel_is_initialized", lambda: False)
+
+    assert collect_pre_capture_planners(target_model, vllm_config) == (target_planner,)
+    assert collect_pre_capture_planners(None, vllm_config) == (
+        target_planner,
+        draft_planner,
+    )
+
+
+def test_dbo_helpers_ignore_other_threads_contexts(monkeypatch):
+    """DBO thread-context helpers return defaults on non-DBO threads even while
+    peer DBO worker threads have active contexts registered."""
+    from vllm.v1.worker import ubatching
+
+    fake_ctx = SimpleNamespace(id=0, token_offset=16, num_yields=3)
+    monkeypatch.setattr(ubatching, "_CURRENT_CONTEXTS", [fake_ctx])
+    monkeypatch.setattr(ubatching, "_THREAD_ID_TO_CONTEXT", {-999: 0})
+    monkeypatch.setattr(ubatching, "_SCHEDULE", "default")
+
+    assert not ubatching.dbo_enabled()
+    assert ubatching.dbo_current_ubatch_id() == 0
+    assert ubatching.dbo_current_ubatch_token_offset() == 0
+    assert ubatching.dbo_yield_count() == 0
+    buf = torch.arange(10)
+    assert torch.equal(ubatching.dbo_token_rows(buf), buf)

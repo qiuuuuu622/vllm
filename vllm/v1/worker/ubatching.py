@@ -164,15 +164,23 @@ class UBatchContext:
         self._wait_comm_done()
 
 
+def _current_ubatch_context_or_none() -> UBatchContext | None:
+    ctx_idx = _THREAD_ID_TO_CONTEXT.get(threading.get_ident())
+    if ctx_idx is None:
+        return None
+    return _CURRENT_CONTEXTS[ctx_idx]
+
+
 def dbo_enabled(schedule: str | None = None) -> bool:
-    """With `schedule`, whether that schedule is running."""
-    return len(_THREAD_ID_TO_CONTEXT) > 0 and schedule in (None, _SCHEDULE)
+    """With `schedule`, whether that schedule is running on this thread."""
+    return _current_ubatch_context_or_none() is not None and schedule in (
+        None,
+        _SCHEDULE,
+    )
 
 
 def dbo_current_ubatch_id() -> int:
-    if len(_THREAD_ID_TO_CONTEXT) == 0:
-        return 0
-    return _THREAD_ID_TO_CONTEXT[threading.get_ident()]
+    return _THREAD_ID_TO_CONTEXT.get(threading.get_ident(), 0)
 
 
 def dbo_current_ubatch_token_offset() -> int:
@@ -180,10 +188,8 @@ def dbo_current_ubatch_token_offset() -> int:
 
     Returns 0 when no DBO context is active on this thread.
     """
-    if len(_THREAD_ID_TO_CONTEXT) == 0:
-        return 0
-    ctx = _CURRENT_CONTEXTS[_THREAD_ID_TO_CONTEXT[threading.get_ident()]]
-    return ctx.token_offset
+    ctx = _current_ubatch_context_or_none()
+    return 0 if ctx is None else ctx.token_offset
 
 
 def dbo_token_rows(tensor: torch.Tensor) -> torch.Tensor:
@@ -198,9 +204,8 @@ def dbo_token_rows(tensor: torch.Tensor) -> torch.Tensor:
 
 def _register_ubatch_function(func):
     def wrapper(*args, **kwargs):
-        if len(_THREAD_ID_TO_CONTEXT) > 0:
-            ctx_idx = _THREAD_ID_TO_CONTEXT[threading.get_ident()]
-            ctx = _CURRENT_CONTEXTS[ctx_idx]
+        ctx = _current_ubatch_context_or_none()
+        if ctx is not None:
             func(ctx, *args, **kwargs)
 
     return wrapper
@@ -229,9 +234,8 @@ def dbo_yield_count() -> int:
     workspace under all-reduce-overlap) stays valid only until its next
     yield: the peer may overwrite it meanwhile.
     """
-    if len(_THREAD_ID_TO_CONTEXT) == 0:
-        return 0
-    return _current_ubatch_context().num_yields
+    ctx = _current_ubatch_context_or_none()
+    return 0 if ctx is None else ctx.num_yields
 
 
 def _current_ubatch_context() -> UBatchContext:
@@ -242,9 +246,9 @@ def dbo_wait_comm_stream() -> None:
     """Make the calling microbatch's compute stream wait for every collective
     queued on the comm stream so far, its peer's included; no-op without DBO.
     Collectives captured in a CUDA graph then never run beside a peer's."""
-    if len(_THREAD_ID_TO_CONTEXT) == 0:
+    ctx = _current_ubatch_context_or_none()
+    if ctx is None:
         return
-    ctx = _current_ubatch_context()
     ctx.compute_stream.wait_stream(ctx.comm_stream)
 
 
@@ -317,16 +321,16 @@ def _no_collective() -> None:
 
 
 def dbo_register_recv_hook(recv_hook):
-    if len(_THREAD_ID_TO_CONTEXT) > 0:
-        ctx_idx = _THREAD_ID_TO_CONTEXT[threading.get_ident()]
-        next_ctx = _CURRENT_CONTEXTS[(ctx_idx + 1) % _NUM_UBATCHES]
-        next_ctx.recv_hook = recv_hook
+    ctx = _current_ubatch_context_or_none()
+    if ctx is not None:
+        next_ctx = _CURRENT_CONTEXTS[(ctx.id + 1) % _NUM_UBATCHES]
+        if next_ctx is not None:
+            next_ctx.recv_hook = recv_hook
 
 
 def dbo_get_previous_event(func, *args, **kwargs):
-    if len(_THREAD_ID_TO_CONTEXT) > 0:
-        ctx_idx = _THREAD_ID_TO_CONTEXT[threading.get_ident()]
-        ctx = _CURRENT_CONTEXTS[ctx_idx]
+    ctx = _current_ubatch_context_or_none()
+    if ctx is not None:
         # execute callable on the ubatch compute stream to record/wait events there
         with torch.cuda.stream(ctx.compute_stream):
             return func(*args, **kwargs)
