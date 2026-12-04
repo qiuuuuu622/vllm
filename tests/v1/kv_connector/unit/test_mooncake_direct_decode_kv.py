@@ -70,6 +70,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (
     KeyMetadata,
     RankLocalStoreLayout,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.metrics import (
+    MooncakeStoreConnectorStats,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.scheduler import (
     MooncakeStoreScheduler,
 )
@@ -91,8 +94,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
     MultiKVConnectorMetadata,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
-    NixlPullConnector,
-    NixlPushConnector,
+    NixlBaseConnector,
+    NixlBaseConnectorScheduler,
+    NixlConnectorMetadata,
+    NixlPullConnectorScheduler,
+    NixlPushConnectorScheduler,
 )
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -175,6 +181,33 @@ def _make_request(
 
     req.truncate_block_hashes = _truncate_block_hashes
     return req
+
+
+def _mooncake_connector(mc: MultiConnector) -> MooncakeStoreConnector:
+    """The Mooncake Store child of a direct-decode MultiConnector."""
+    assert mc._mooncake_connector_idx is not None
+    child = mc.sub_connectors[mc._mooncake_connector_idx]
+    assert isinstance(child, MooncakeStoreConnector)
+    return child
+
+
+def _mooncake_scheduler(mc: MultiConnector) -> MooncakeStoreScheduler:
+    scheduler = _mooncake_connector(mc).connector_scheduler
+    assert scheduler is not None
+    return scheduler
+
+
+def _nixl_index(mc: MultiConnector) -> int:
+    assert mc._nixl_connector_idx is not None
+    return mc._nixl_connector_idx
+
+
+def _nixl_scheduler(mc: MultiConnector) -> NixlBaseConnectorScheduler:
+    """The scheduler of the NIXL child of a direct-decode MultiConnector."""
+    child = mc.sub_connectors[_nixl_index(mc)]
+    assert isinstance(child, NixlBaseConnector)
+    assert child.connector_scheduler is not None
+    return child.connector_scheduler
 
 
 def _make_multi_connector_scheduler(
@@ -466,22 +499,16 @@ class TestMultiConnectorDirectDecodeBypass:
         assert sum(sources.values()) == 639
 
         # Verify MooncakeStoreScheduler staged FA-only LoadSpec for [0..512).
-        mc_d = decode_mc.sub_connectors[decode_mc._mooncake_connector_idx]
-        assert isinstance(mc_d, MooncakeStoreConnector)
-        assert mc_d.connector_scheduler is not None
-        load_spec = mc_d.connector_scheduler.load_specs["req-1-d"]
+        load_spec = _mooncake_scheduler(decode_mc).load_specs["req-1-d"]
         assert load_spec.vllm_cached_tokens == 0
         assert load_spec.kvpool_cached_tokens == 512
         assert load_spec.can_load is True
         assert load_spec.group_ids == (0,)
 
         # Verify NixlPullConnectorScheduler staged ONLY suffix [38, 39] + SSM [51].
-        nixl_d = decode_mc.sub_connectors[decode_mc._nixl_connector_idx]
-        assert isinstance(nixl_d, NixlPullConnector)
-        assert nixl_d.connector_scheduler is not None
-        _, local_ids, _, awaiting_kvs = nixl_d.connector_scheduler._reqs_need_recv[
-            "req-1-d"
-        ]
+        nixl_sched = _nixl_scheduler(decode_mc)
+        assert isinstance(nixl_sched, NixlPullConnectorScheduler)
+        _, local_ids, _, awaiting_kvs = nixl_sched._reqs_need_recv["req-1-d"]
         assert local_ids == ([38, 39], [51])
         assert awaiting_kvs is True
 
@@ -532,11 +559,11 @@ class TestMultiConnectorDirectDecodeBypass:
             fa_ids=list(range(30, 40)), ssm_ids=[51], num_hashed_fa=2
         )
         decode_mc.update_state_after_alloc(req_a, blocks_a, 511)
-        mc_d = decode_mc.sub_connectors[decode_mc._mooncake_connector_idx]
-        nixl_d = decode_mc.sub_connectors[decode_mc._nixl_connector_idx]
-        spec_a = mc_d.connector_scheduler.load_specs["req-a"]
+        mc_sched = _mooncake_scheduler(decode_mc)
+        nixl_sched = _nixl_scheduler(decode_mc)
+        spec_a = mc_sched.load_specs["req-a"]
         assert (spec_a.vllm_cached_tokens, spec_a.kvpool_cached_tokens) == (128, 512)
-        assert nixl_d.connector_scheduler._reqs_need_recv["req-a"][1] == (
+        assert nixl_sched._reqs_need_recv["req-a"][1] == (
             [38, 39],
             [51],
         )
@@ -552,8 +579,8 @@ class TestMultiConnectorDirectDecodeBypass:
             fa_ids=list(range(40, 50)), ssm_ids=[52], num_hashed_fa=8
         )
         decode_mc.update_state_after_alloc(req_b, blocks_b, 127)
-        assert "req-b" not in mc_d.connector_scheduler.load_specs
-        assert nixl_d.connector_scheduler._reqs_need_recv["req-b"][1] == (
+        assert "req-b" not in mc_sched.load_specs
+        assert nixl_sched._reqs_need_recv["req-b"][1] == (
             [48, 49],
             [52],
         )
@@ -586,9 +613,7 @@ class TestMultiConnectorDirectDecodeBypass:
         assert decode.get_num_new_matched_tokens(req, 0) == (0, False)
         blocks = _make_kv_blocks(fa_ids=list(range(10)), ssm_ids=[51])
         decode.update_state_after_alloc(req, blocks, 0)
-        scheduler = decode.sub_connectors[
-            decode._nixl_connector_idx
-        ].connector_scheduler
+        scheduler = _nixl_scheduler(decode)
         _, target_ids, _, waits = scheduler._reqs_need_recv[req.request_id]
         assert not target_ids and not waits
         assert not req.kv_transfer_params["do_remote_prefill"]
@@ -678,12 +703,9 @@ class TestMultiConnectorDirectDecodeBypass:
         # Promotion step after Mooncake load completes: tracker starts at 512.
         prefill_mc.update_state_after_alloc(req_p, blocks_p, 0)
 
-        nixl_push = prefill_mc.sub_connectors[prefill_mc._nixl_connector_idx]
-        assert isinstance(nixl_push, NixlPushConnector)
-        assert nixl_push.connector_scheduler is not None
-        assert (
-            nixl_push.connector_scheduler._chunk_trackers["req-push"].next_token == 512
-        )
+        push_sched = _nixl_scheduler(prefill_mc)
+        assert isinstance(push_sched, NixlPushConnectorScheduler)
+        assert push_sched._chunk_trackers["req-push"].next_token == 512
 
         # Compute delta [512..639) -> chunk job emits suffix blocks [18, 19] + SSM [45].
         sched_out = SimpleNamespace(
@@ -701,7 +723,8 @@ class TestMultiConnectorDirectDecodeBypass:
             ),
         )
         meta = prefill_mc.build_connector_meta(sched_out)
-        nixl_meta = meta.metadata[prefill_mc._nixl_connector_idx]
+        nixl_meta = meta.metadata[_nixl_index(prefill_mc)]
+        assert isinstance(nixl_meta, NixlConnectorMetadata)
         assert len(nixl_meta.push_chunk_jobs) == 1
         job = nixl_meta.push_chunk_jobs[0]
         assert job.block_ids == ([18, 19], [45])
@@ -734,8 +757,9 @@ class TestMultiConnectorDirectDecodeBypass:
         assert decode_mc.get_num_new_matched_tokens(req_d, 0) == (639, True)
         decode_blocks = _make_kv_blocks(fa_ids=list(range(30, 40)), ssm_ids=[55])
         decode_mc.update_state_after_alloc(req_d, decode_blocks, 639)
-        nixl_push_d = decode_mc.sub_connectors[decode_mc._nixl_connector_idx]
-        reg = nixl_push_d.connector_scheduler._push_pending_registrations["req-push-d"]
+        push_sched_d = _nixl_scheduler(decode_mc)
+        assert isinstance(push_sched_d, NixlPushConnectorScheduler)
+        reg = push_sched_d._push_pending_registrations["req-push-d"]
         assert reg["local_block_ids"] == ([38, 39], [55])
 
 
@@ -1668,7 +1692,8 @@ def _make_direct_read_worker_harness(
         hash_block_size=hash_block_size,
         kv_cache_layout_name=layout_name,
     )
-    w._record_kv_connector_operation = lambda *a, **kw: None
+    w._kv_connector_stats_lock = threading.Lock()
+    w.kv_connector_stats = MooncakeStoreConnectorStats()
     return w
 
 
@@ -1837,9 +1862,10 @@ class TestCrossTopologyDirectReadByteExact:
             block_size=prefill_bs,
             kv_cache_config=p_cfg0,
         )
-        mc_p = p_sched_mc.sub_connectors[p_sched_mc._mooncake_connector_idx]
-        mc_p.connector_scheduler._pp_size = 2
-        mc_p.connector_scheduler._tp_size = 2
+        mc_p = _mooncake_connector(p_sched_mc)
+        mc_p_sched = _mooncake_scheduler(p_sched_mc)
+        mc_p_sched._pp_size = 2
+        mc_p_sched._tp_size = 2
         mc_p.set_xfer_handshake_metadata_pp_aware(
             {
                 (0, 0): p_worker0.get_handshake_metadata(),
@@ -1905,9 +1931,10 @@ class TestCrossTopologyDirectReadByteExact:
                 )
             )
         )
-        mc_d = d_sched_mc.sub_connectors[d_sched_mc._mooncake_connector_idx]
-        mc_d.connector_scheduler._pp_size = 1
-        mc_d.connector_scheduler._tp_size = 4
+        mc_d = _mooncake_connector(d_sched_mc)
+        mc_sched = _mooncake_scheduler(d_sched_mc)
+        mc_sched._pp_size = 1
+        mc_sched._tp_size = 4
         mc_d.set_xfer_handshake_metadata_pp_aware(
             {(0, 0): d_worker.get_handshake_metadata()}
         )
@@ -1937,16 +1964,15 @@ class TestCrossTopologyDirectReadByteExact:
         d_sched_mc.update_state_after_alloc(d_req, d_blocks, total_tokens - 1)
 
         # Verify NIXL only receives suffix FA blocks + KDA!
-        nixl_d = d_sched_mc.sub_connectors[d_sched_mc._nixl_connector_idx]
         skip_d = prefix_tokens // decode_bs
-        assert nixl_d.connector_scheduler._reqs_need_recv["req-6000d-d"][1] == (
+        assert _nixl_scheduler(d_sched_mc)._reqs_need_recv["req-6000d-d"][1] == (
             d_fa_blocks[skip_d:],
             d_fa_blocks[skip_d:],
             [0],
         )
 
         # Execute real KVCacheStoreRecvingThread._load_request into Decode tensors!
-        load_spec = mc_d.connector_scheduler.load_specs["req-6000d-d"]
+        load_spec = mc_sched.load_specs["req-6000d-d"]
         assert load_spec.remote_direct_read is not None
         load_spec.token_len = load_spec.kvpool_cached_tokens
         recv_thread = KVCacheStoreRecvingThread(
@@ -2190,7 +2216,8 @@ class TestDirectProbeFallbackAndEdgeCases:
         worker._selective_lease = None
         worker.store = store
         worker.store_service = MooncakeStoreService(store)
-        worker._record_kv_connector_operation = lambda *a, **kw: None
+        worker._kv_connector_stats_lock = threading.Lock()
+        worker.kv_connector_stats = MooncakeStoreConnectorStats()
 
         ipc_vllm_cfg = SimpleNamespace(
             parallel_config=SimpleNamespace(data_parallel_index=0),
@@ -2265,7 +2292,8 @@ class TestDirectProbeFallbackAndEdgeCases:
         worker._selective_lease = None
         worker.store = store
         worker.store_service = MooncakeStoreService(store)
-        worker._record_kv_connector_operation = lambda *a, **kw: None
+        worker._kv_connector_stats_lock = threading.Lock()
+        worker.kv_connector_stats = MooncakeStoreConnectorStats()
         worker.disk_offload_buffer_budget_bytes = 1 << 30
 
         ipc_vllm_cfg = SimpleNamespace(
@@ -2311,8 +2339,9 @@ class TestDirectProbeFallbackAndEdgeCases:
             block_size=block_size,
             kv_cache_config=kv_cfg,
         )
-        mc_d = decode_mc.sub_connectors[decode_mc._mooncake_connector_idx]
-        nixl_d = decode_mc.sub_connectors[decode_mc._nixl_connector_idx]
+        mc_d = _mooncake_connector(decode_mc)
+        mc_sched = _mooncake_scheduler(decode_mc)
+        nixl_sched = _nixl_scheduler(decode_mc)
 
         base_params = {
             "do_remote_prefill": True,
@@ -2340,8 +2369,8 @@ class TestDirectProbeFallbackAndEdgeCases:
         assert "req-incompat" not in decode_mc._split_load_plans
         blocks = _make_kv_blocks(fa_ids=list(range(30, 40)), ssm_ids=[51])
         decode_mc.update_state_after_alloc(req_incompat, blocks, 639)
-        assert "req-incompat" not in mc_d.connector_scheduler.load_specs
-        assert nixl_d.connector_scheduler._reqs_need_recv["req-incompat"][1] == (
+        assert "req-incompat" not in mc_sched.load_specs
+        assert nixl_sched._reqs_need_recv["req-incompat"][1] == (
             list(range(30, 40)),
             [51],
         )
@@ -2394,15 +2423,15 @@ class TestDirectProbeFallbackAndEdgeCases:
         # Pull keeps the whole prompt on Prefill, so the store read stays in DRAM.
         assert decode_lookup.probe_direct_prefix.call_args.kwargs["memory_only"]
         decode_mc.update_state_after_alloc(req_evict, blocks, 639)
-        spec_ev = mc_d.connector_scheduler.load_specs["req-partial-evict"]
+        spec_ev = mc_sched.load_specs["req-partial-evict"]
         assert (spec_ev.vllm_cached_tokens, spec_ev.kvpool_cached_tokens) == (0, 256)
-        assert nixl_d.connector_scheduler._reqs_need_recv["req-partial-evict"][1] == (
+        assert nixl_sched._reqs_need_recv["req-partial-evict"][1] == (
             list(range(34, 40)),
             [51],
         )
 
         # Case 3: _capacity_only on Decode -> falls back cleanly to FULL NIXL Pull.
-        mc_d.connector_scheduler._capacity_only = True
+        mc_sched._capacity_only = True
         req_cap = _make_request(
             "req-cap",
             640,
@@ -2601,7 +2630,7 @@ class TestDirectProbeFallbackAndEdgeCases:
             block_size=64,
             kv_cache_config=d_mla_cfg,
         )
-        mc_d = decode_mc.sub_connectors[decode_mc._mooncake_connector_idx]
+        mc_d = _mooncake_connector(decode_mc)
         mc_d.set_xfer_handshake_metadata_pp_aware(
             {(0, 0): dw_mla.get_handshake_metadata()}
         )
@@ -2642,8 +2671,8 @@ class TestDirectProbeFallbackAndEdgeCases:
             block_size=block_size,
             kv_cache_config=kv_cfg,
         )
-        mc_d = decode_mc.sub_connectors[decode_mc._mooncake_connector_idx]
-        nixl_d = decode_mc.sub_connectors[decode_mc._nixl_connector_idx]
+        mc_sched = _mooncake_scheduler(decode_mc)
+        nixl_sched = _nixl_scheduler(decode_mc)
         req = _make_request(
             "req-capped",
             640,
@@ -2668,8 +2697,8 @@ class TestDirectProbeFallbackAndEdgeCases:
         # Scheduler caps num_external_tokens to 512 (leaving nixl_tokens == 0!).
         decode_mc.update_state_after_alloc(req, blocks, 512)
         assert "req-capped" not in decode_mc._split_load_plans
-        assert "req-capped" not in mc_d.connector_scheduler.load_specs
-        assert nixl_d.connector_scheduler._reqs_need_recv["req-capped"][1] == (
+        assert "req-capped" not in mc_sched.load_specs
+        assert nixl_sched._reqs_need_recv["req-capped"][1] == (
             list(range(30, 40)),
             [51],
         )

@@ -137,8 +137,9 @@ def test_token_parallel_hand_off_gathers_what_the_replay_batch_needs(monkeypatch
     with one, the first replay layer writes KV from the shards instead."""
     monkeypatch.setattr(dsv41, "sp_all_gather", lambda t: t)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    write_batch_kv = MagicMock()
     layers = DecoderReplayLayers(
-        4, MagicMock(return_value=("rows",)), MagicMock(), set(), "swa"
+        4, MagicMock(return_value=("rows",)), write_batch_kv, set(), "swa"
     )
     model = SimpleNamespace(
         decoder_replay_layers=layers,
@@ -146,7 +147,7 @@ def test_token_parallel_hand_off_gathers_what_the_replay_batch_needs(monkeypatch
     )
     states = _states(8)
     assert dsv41.DeepseekV4Model._replay_token_parallel(model, *states) == ("rows",)
-    layers.write_batch_kv.assert_not_called()
+    write_batch_kv.assert_not_called()
     model._replay_from_shards.assert_not_called()
 
     layers.replay_batch = ReplayBatch(

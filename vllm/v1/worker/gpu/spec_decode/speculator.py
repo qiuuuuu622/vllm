@@ -193,6 +193,8 @@ class DraftModelSpeculator(BaseSpeculator):
     # Whether the draft embeds prompt tokens, so multimodal prompt positions
     # need the target's embeddings.
     embeds_prompt_tokens: bool = True
+    # The draft's own VllmConfig, set by the subclasses that build one.
+    _draft_vllm_config: VllmConfig
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         assert vllm_config.speculative_config is not None
@@ -204,7 +206,6 @@ class DraftModelSpeculator(BaseSpeculator):
                 parallel_config, decode_context_parallel_size=dcp
             )
         self.vllm_config = vllm_config
-        self._draft_vllm_config: VllmConfig | None = None
         self.device = device
 
         assert vllm_config.speculative_config is not None

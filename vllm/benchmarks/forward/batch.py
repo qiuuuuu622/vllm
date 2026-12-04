@@ -170,7 +170,10 @@ def build_batch(
         scheduler_output=output,
         query_token_ids=query_token_ids,
         group_block_ranges=group_block_ranges,
-        group_num_blocks=[pool_sizes[pool] for pool in group_pools],
+        group_num_blocks=[
+            ssm_num_blocks if pool and ssm_num_blocks is not None else num_kv_blocks
+            for pool in group_pools
+        ],
         num_blocks=cursors[0],
         expected=expected,
     )

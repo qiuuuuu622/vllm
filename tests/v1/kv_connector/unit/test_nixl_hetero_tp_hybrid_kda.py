@@ -293,6 +293,7 @@ def _build_hybrid_mla_kda_worker(
     vllm_config = create_vllm_config(block_size=local_block_size, kv_role=kv_role)
     vllm_config.cache_config.enable_prefix_caching = False
     vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = False
+    assert vllm_config.kv_transfer_config is not None
     vllm_config.kv_transfer_config.kv_buffer_device = "cuda"
     vllm_config.parallel_config.tensor_parallel_size = tp_size
     vllm_config.parallel_config.pipeline_parallel_size = pp_size
@@ -667,6 +668,7 @@ def test_nixl_pull_pp4_tp1_to_tp4_and_tp2_hybrid_mla_kda(
             conv_layout=conv_layout,
             kv_role="kv_consumer",
         )
+        assert isinstance(decode, NixlPullConnectorWorker)
         # Stamp canary bytes in slot `canary_slot` across all D backing tensors.
         for t in decode._test_tensors:  # type: ignore[attr-defined]
             t.view(d_num_logical, -1)[canary_slot].fill_(0xA5)
@@ -840,6 +842,7 @@ def test_nixl_pull_pp_stage_with_zero_ssm_layers(monkeypatch, conv_layout: str):
         conv_layout=conv_layout,
         kv_role="kv_consumer",
     )
+    assert isinstance(decode, NixlPullConnectorWorker)
     _register_pp_prefill_stages(decode, [stage0, stage1], remote_tp_size=1)
     meta = NixlConnectorMetadata()
     meta.add_new_req_to_recv(
@@ -932,6 +935,7 @@ def test_nixl_homogeneous_tp_hybrid_kda_no_regression(
             conv_layout=conv_layout,
             kv_role="kv_consumer",
         )
+        assert isinstance(decode, NixlPullConnectorWorker)
         rng = torch.Generator().manual_seed(100 + rank)
         for name in (*mla_layers, *kda_layers):
             p_raws[name].copy_(

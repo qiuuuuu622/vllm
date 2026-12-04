@@ -257,6 +257,7 @@ def test_hybrid_gdn_pd_exchange_only_the_running_state(
 
     prefill = make_scheduler("kv_producer", p_spec_tokens)
     p_req = create_request(num_tokens=num_tokens, do_remote_decode=True)
+    assert p_req.kv_transfer_params is not None
     p_req.kv_transfer_params["transfer_id"] = "xfer-0"
     prefill.add_request(p_req)
     for _ in range(num_tokens):
@@ -278,6 +279,7 @@ def test_hybrid_gdn_pd_exchange_only_the_running_state(
 
     decode = make_scheduler("kv_consumer", d_spec_tokens)
     d_req = create_request(num_tokens=num_tokens, do_remote_prefill=True)
+    assert d_req.kv_transfer_params is not None
     d_req.kv_transfer_params.update(
         transfer_id="xfer-0", remote_bootstrap_addr="prefill-host:8998"
     )

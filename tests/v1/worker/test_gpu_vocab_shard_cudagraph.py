@@ -124,7 +124,6 @@ def test_cudagraph_sharded_block_rejection_replay():
     dc.values = draft_buf
     dc.vocab_sharded = True
     dc.vocab_start = info.vocab_start
-    dc.valid_vocab_width = info.valid_width
     dc.org_vocab_size = org_vocab
 
     idx_m = torch.arange(b, dtype=torch.int32, device=DEVICE)

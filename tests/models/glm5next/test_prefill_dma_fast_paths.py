@@ -63,7 +63,7 @@ def test_sp_embedding_reduce_scatter_matches_all_reduce_then_shard(
         rs_shard = reduced_padded[rank * chunk : (rank + 1) * chunk]
         assert torch.equal(rs_shard, ref_shards[rank])
 
-    # Verify VocabParallelEmbedding.forward respects reduce_results=False override.
+    # Verify VocabParallelEmbedding.forward_unreduced skips the all-reduce.
     ar_called = False
 
     def _forbid_ar(_t):
@@ -88,7 +88,7 @@ def test_sp_embedding_reduce_scatter_matches_all_reduce_then_shard(
         embedding=lambda layer, ids: torch.nn.functional.embedding(ids, layer.weight)
     )
 
-    partial = emb(input_ids, reduce_results=False)
+    partial = emb.forward_unreduced(input_ids)
     assert not ar_called
     assert torch.equal(partial, partials[1])
 

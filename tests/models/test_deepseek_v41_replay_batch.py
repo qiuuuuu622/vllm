@@ -34,6 +34,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
+from vllm.v1.worker.utils import AttentionGroup
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="the replay buffers live on the GPU"
@@ -801,8 +802,12 @@ def test_token_parallel_compressed_slots_match_the_shards(
     builder = object.__new__(DeepseekV4FlashMLAMetadataBuilder)
     builder.compress_ratio = ratio
     builder.kv_cache_spec = SimpleNamespace(num_states=num_states)
-    group = SimpleNamespace(
-        metadata_builders=[builder], get_metadata_builder=lambda ubatch_idx: builder
+    group = AttentionGroup(
+        backend=None,
+        layer_names=[],
+        kv_cache_spec=None,
+        kv_cache_group_id=0,
+        metadata_builders=[builder],
     )
     batch = SimpleNamespace(
         num_reqs_after_padding=num_reqs,
