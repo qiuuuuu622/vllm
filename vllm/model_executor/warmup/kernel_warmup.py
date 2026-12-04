@@ -44,6 +44,7 @@ from vllm.model_executor.warmup.qwen4_exp_qsa_warmup import (
 )
 from vllm.model_executor.warmup.qwen_triton_warmup import qwen_triton_warmup
 from vllm.model_executor.warmup.qwen_vl_triton_warmup import qwen_vl_triton_warmup
+from vllm.model_executor.warmup.rank_sharding import order_warmup_items_for_rank
 from vllm.model_executor.warmup.replayssm_warmup import (
     replayssm_autotune_warmup,
     replayssm_lifecycle_warmup,
@@ -147,12 +148,15 @@ def _ll_bf16_router_shapes_from_model(
 
 def _warmup_ll_bf16_router_gemm(model: torch.nn.Module) -> None:
     from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
-        is_available as is_ll_bf16_gemm_available,
-    )
-    from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
+        SM12X_LM_HEAD_MIN_K,
+        SM12X_LM_HEAD_MIN_N,
+        LLBf16Gemm,
         ll_bf16_gemm_c1_pdl_kernel,
         ll_bf16_gemm_kernel,
         low_batch_warmup_shapes_by_dtype,
+    )
+    from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
+        is_available as is_ll_bf16_gemm_available,
     )
 
     if not is_ll_bf16_gemm_available():
@@ -174,7 +178,14 @@ def _warmup_ll_bf16_router_gemm(model: torch.nn.Module) -> None:
 
     non_c1_m_values = tuple(m for m in _LL_BF16_WARMUP_M_RANGE if m != 1)
     warm_c1 = 1 in _LL_BF16_WARMUP_M_RANGE
-    for out_dtype, shape_set in shapes_by_dtype.items():
+    is_sm120 = current_platform.is_device_capability_family(120)
+
+    # Flatten (kernel, compile_key) across dtypes and non-c1/c1 variants into a
+    # single deterministic list so all local ranks shard every compile key cleanly.
+    compile_units: dict[tuple[LLBf16Gemm, LLBf16Gemm.CompileKey], None] = {}
+    for out_dtype, shape_set in sorted(
+        shapes_by_dtype.items(), key=lambda item: str(item[0])
+    ):
         shapes = tuple(sorted(shape_set))
         logger.info_once(
             "Warming up ll_bf16 GEMM kernels (%s) for shapes: %s.",
@@ -182,17 +193,34 @@ def _warmup_ll_bf16_router_gemm(model: torch.nn.Module) -> None:
             shapes,
         )
         if non_c1_m_values:
-            ll_bf16_gemm_kernel.warmup(
+            for compile_key in ll_bf16_gemm_kernel.get_warmup_keys(
                 shapes=shapes,
                 m_values=non_c1_m_values,
                 output_dtype=out_dtype,
-            )
+            ):
+                compile_units[(ll_bf16_gemm_kernel, compile_key)] = None
         if warm_c1:
-            ll_bf16_gemm_c1_pdl_kernel.warmup(
-                shapes=shapes,
-                m_values=(1,),
-                output_dtype=out_dtype,
+            # On SM120, wide-N LM-head shapes are gated to 2 <= M <= 16
+            # (cuBLAS handles M=1), so skip unused M=1 c1_pdl warmup for them.
+            c1_shapes = (
+                tuple(
+                    (k, n)
+                    for k, n in shapes
+                    if not (k >= SM12X_LM_HEAD_MIN_K and n >= SM12X_LM_HEAD_MIN_N)
+                )
+                if is_sm120
+                else shapes
             )
+            if c1_shapes:
+                for compile_key in ll_bf16_gemm_c1_pdl_kernel.get_warmup_keys(
+                    shapes=c1_shapes,
+                    m_values=(1,),
+                    output_dtype=out_dtype,
+                ):
+                    compile_units[(ll_bf16_gemm_c1_pdl_kernel, compile_key)] = None
+
+    for kernel, compile_key in order_warmup_items_for_rank(list(compile_units)):
+        kernel.compile(compile_key)
 
 
 def _warmup_skinny_gemm(model: torch.nn.Module) -> None:

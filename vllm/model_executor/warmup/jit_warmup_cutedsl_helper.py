@@ -8,6 +8,7 @@ from typing import Any, ClassVar, Generic, TypeAlias, TypeVar
 from vllm.model_executor.warmup.jit_warmup import (
     VllmJitKernel,
 )
+from vllm.model_executor.warmup.rank_sharding import order_warmup_items_for_rank
 
 DEFAULT_CUTEDSL_COMPILE_OPTIONS = "--enable-tvm-ffi"
 
@@ -63,6 +64,12 @@ class VllmCuTeDSLJitKernel(VllmJitKernel[CompileKeyT], Generic[CompileKeyT]):
         self._compiled_cache[compile_key] = compile_cutedsl(
             self.kernel(compile_key),
             *self.warmup_inputs(compile_key),
+        )
+
+    def warmup(self, *args: Any, **kwargs: Any) -> None:
+        """Compile this kernel's warmup keys in rank-sharded order."""
+        self.compile_many(
+            order_warmup_items_for_rank(self.get_warmup_keys(*args, **kwargs))
         )
 
     def launch(
