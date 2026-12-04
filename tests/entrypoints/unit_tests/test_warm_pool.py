@@ -336,3 +336,95 @@ def test_preload_mode_selection_and_cli_validation() -> None:
         subcmd.validate(argparse.Namespace(pool_size=0, health_port=None))
     with pytest.raises(ValueError, match="--health-port"):
         subcmd.validate(argparse.Namespace(pool_size=1, health_port=70000))
+
+
+def test_preload_module_list_prewarms_cute_dsl_identity_in_full_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import torch
+
+    import vllm.utils.cute_dsl_aot_cache as aot
+    from vllm.entrypoints.warm_pool_runtime import preload_module_list
+
+    calls: list[str] = []
+
+    def _record_prewarm() -> bool:
+        calls.append("prewarm")
+        return True
+
+    monkeypatch.setattr(aot, "prewarm_code_identity", _record_prewarm)
+
+    # deps-only / non-vLLM preload must not invoke CuTe DSL identity prewarm.
+    loaded, _ = preload_module_list(("json",))
+    assert loaded == ["json"]
+    assert calls == []
+
+    # full-mode module preload invokes prewarm_code_identity without CUDA init.
+    loaded_full, _ = preload_module_list(("vllm.utils.cute_dsl_aot_cache",))
+    assert loaded_full == ["vllm.utils.cute_dsl_aot_cache"]
+    assert calls == ["prewarm"]
+    assert not torch.cuda.is_initialized()
+
+    # Best-effort: errors in prewarm_code_identity must not break warm-pool startup.
+    def _boom() -> bool:
+        calls.append("boom")
+        raise RuntimeError("missing optional cutlass")
+
+    monkeypatch.setattr(aot, "prewarm_code_identity", _boom)
+    loaded_err, _ = preload_module_list(("vllm.utils.cute_dsl_aot_cache",))
+    assert loaded_err == ["vllm.utils.cute_dsl_aot_cache"]
+    assert calls == ["prewarm", "boom"]
+    assert not torch.cuda.is_initialized()
+
+
+def test_warm_pool_fork_inherits_prewarmed_cute_dsl_identity() -> None:
+    """Forked workers inherit `_identity['code']` and `_identity['host']` without
+    recomputing or initializing CUDA."""
+    script = (
+        "import json, os, sys, torch\n"
+        "import vllm.utils.cute_dsl_aot_cache as aot\n"
+        "from vllm.entrypoints.warm_pool_runtime import preload_module_list\n"
+        "counts = {'code': 0, 'host': 0}\n"
+        "def fake_code():\n"
+        "    counts['code'] += 1\n"
+        "    return 'prewarmed-code-digest'\n"
+        "def fake_host():\n"
+        "    counts['host'] += 1\n"
+        "    return 'prewarmed-host-id'\n"
+        "aot._identity.clear()\n"
+        "aot._code_identity = fake_code\n"
+        "aot._host_identity = fake_host\n"
+        "preload_module_list(('vllm.utils.cute_dsl_aot_cache',))\n"
+        "assert not torch.cuda.is_initialized()\n"
+        "r_fd, w_fd = os.pipe()\n"
+        "pid = os.fork()\n"
+        "if pid == 0:\n"
+        "    os.close(r_fd)\n"
+        "    payload = {\n"
+        "        'code': aot._memoized('code', fake_code),\n"
+        "        'host': aot._memoized('host', fake_host),\n"
+        "        'counts': counts,\n"
+        "        'cuda_init': torch.cuda.is_initialized(),\n"
+        "    }\n"
+        "    with os.fdopen(w_fd, 'w', encoding='utf-8') as f:\n"
+        "        json.dump(payload, f)\n"
+        "    os._exit(0)\n"
+        "os.close(w_fd)\n"
+        "with os.fdopen(r_fd, 'r', encoding='utf-8') as f:\n"
+        "    data = f.read()\n"
+        "_, status = os.waitpid(pid, 0)\n"
+        "assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0\n"
+        "print(data)\n"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=30.0,
+    )
+    assert res.returncode == 0, res.stderr
+    info = json.loads(res.stdout.strip().splitlines()[-1])
+    assert info["code"] == "prewarmed-code-digest"
+    assert info["host"] == "prewarmed-host-id"
+    assert info["counts"] == {"code": 1, "host": 1}
+    assert info["cuda_init"] is False

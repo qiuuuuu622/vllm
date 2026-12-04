@@ -123,6 +123,209 @@ def test_code_identity_detects_same_size_edit_with_stale_wheel_record(
     assert aot._code_identity() != before
 
 
+def test_code_identity_manifest_cache_hit_miss_and_invalidation(monkeypatch, tmp_path):
+    """On-disk stat manifest matches uncached digest, avoids re-hashing on hit,
+    invalidates on file edits, and tolerates corrupt/read-only cache dirs."""
+    pkg_name = f"aot_manifest_pkg_{abs(hash(str(tmp_path))) % 100_000}"
+    pkg_dir = tmp_path / "site" / pkg_name
+    pkg_dir.mkdir(parents=True)
+    init_py = pkg_dir / "__init__.py"
+    mod_py = pkg_dir / "kernel.py"
+    ext_so = pkg_dir / "ext.so"
+    rt_lib = tmp_path / "libcute_dsl_runtime.so"
+    init_py.write_text("X = 1\n")
+    mod_py.write_text("def run():\n    return 42\n")
+    ext_so.write_bytes(b"\x7fELFbinary-v1")
+    rt_lib.write_bytes(b"\x7fELFruntime-v1")
+    past_mtime = 1_000_000
+    for f in (init_py, mod_py, ext_so, rt_lib):
+        os.utime(f, (past_mtime, past_mtime))
+
+    cache_root = tmp_path / "cache"
+    monkeypatch.syspath_prepend(str(tmp_path / "site"))
+    monkeypatch.setenv("VLLM_CACHE_ROOT", str(cache_root))
+    monkeypatch.setattr(aot, "_cache_dir", None)
+    monkeypatch.setattr(aot, "_SOURCE_PACKAGES", ())
+    monkeypatch.setattr(aot, "_BINARY_PACKAGES", (pkg_name,))
+    monkeypatch.setattr(aot, "_KEY_DISTRIBUTIONS", ("nonexistent-aot-dist",))
+    monkeypatch.setattr(
+        aot, "_runtime_libraries", lambda: [("lib/libcute_dsl_runtime.so", str(rt_lib))]
+    )
+    aot._hashed_roots.cache_clear()
+
+    def uncached_identity() -> str:
+        files = aot._package_files(pkg_name, [str(pkg_dir)], True)
+        files.append(("lib/libcute_dsl_runtime.so", str(rt_lib)))
+        return f"{aot._files_digest(files)}|nonexistent-aot-dist absent"
+
+    expected_v1 = uncached_identity()
+
+    hashed_paths: list[str] = []
+    real_file_digest = aot._file_digest
+
+    def counting_file_digest(path: str) -> str:
+        hashed_paths.append(os.path.abspath(path))
+        return real_file_digest(path)
+
+    monkeypatch.setattr(aot, "_file_digest", counting_file_digest)
+
+    # Cold miss: hashes all 4 files and writes atomic manifest.
+    first = aot._code_identity()
+    assert first == expected_v1
+    assert len(hashed_paths) == 4
+    manifest = cache_root / "cute_dsl_aot" / aot._CODE_IDENTITY_MANIFEST
+    assert manifest.is_file()
+    manifest_stat = manifest.stat()
+
+    # Warm hit: zero file hashes and manifest is not rewritten.
+    hashed_paths.clear()
+    second = aot._code_identity()
+    assert second == expected_v1
+    assert hashed_paths == []
+    assert manifest.stat().st_ino == manifest_stat.st_ino
+
+    # Partial miss: editing one file re-hashes only that file.
+    mod_py.write_text("def run():\n    return 99\n")
+    os.utime(mod_py, (past_mtime + 10, past_mtime + 10))
+    expected_v2 = uncached_identity()
+    assert expected_v2 != expected_v1
+    hashed_paths.clear()
+    third = aot._code_identity()
+    assert third == expected_v2
+    assert hashed_paths == [os.path.abspath(str(mod_py))]
+
+    # Warm hit after update: zero file hashes again.
+    hashed_paths.clear()
+    assert aot._code_identity() == expected_v2
+    assert hashed_paths == []
+
+    # Corrupt JSON manifest falls back cleanly and self-heals.
+    manifest.write_text("{corrupt json", encoding="utf-8")
+    hashed_paths.clear()
+    assert aot._code_identity() == expected_v2
+    assert len(hashed_paths) == 4
+    assert json.loads(manifest.read_text(encoding="utf-8"))["version"] == 1
+
+    # Read-only cache dir gracefully falls back without raising.
+    ro_root = tmp_path / "ro_cache"
+    ro_dir = ro_root / "cute_dsl_aot"
+    ro_dir.mkdir(parents=True)
+    os.chmod(ro_dir, 0o555)
+    try:
+        monkeypatch.setenv("VLLM_CACHE_ROOT", str(ro_root))
+        hashed_paths.clear()
+        assert aot._code_identity() == expected_v2
+        assert len(hashed_paths) == 4
+    finally:
+        os.chmod(ro_dir, 0o755)
+        aot._hashed_roots.cache_clear()
+
+
+def test_prewarm_code_identity_populates_cpu_identities_and_handles_failure(
+    monkeypatch,
+):
+    saved_identity = dict(aot._identity)
+    aot._identity.clear()
+    try:
+        code_calls = 0
+        host_calls = 0
+
+        def fake_code() -> str:
+            nonlocal code_calls
+            code_calls += 1
+            return "code-digest-v1"
+
+        def fake_host() -> str:
+            nonlocal host_calls
+            host_calls += 1
+            return "host-identity-v1"
+
+        monkeypatch.setattr(aot, "_code_identity", fake_code)
+        monkeypatch.setattr(aot, "_host_identity", fake_host)
+
+        assert aot.prewarm_code_identity() is True
+        assert aot._identity["code"] == "code-digest-v1"
+        assert aot._identity["host"] == "host-identity-v1"
+        assert code_calls == 1 and host_calls == 1
+        assert not torch.cuda.is_initialized()
+
+        # Subsequent _memoized lookups reuse prewarmed entries with zero calls.
+        assert aot._memoized("code", fake_code) == "code-digest-v1"
+        assert aot._memoized("host", fake_host) == "host-identity-v1"
+        assert code_calls == 1 and host_calls == 1
+
+        # Failure during prewarm returns False without poisoning _identity.
+        aot._identity.clear()
+        monkeypatch.setattr(
+            aot,
+            "_code_identity",
+            lambda: (_ for _ in ()).throw(ModuleNotFoundError("no cutlass")),
+        )
+        assert aot.prewarm_code_identity() is False
+        assert "code" not in aot._identity
+        assert aot._identity["host"] == "host-identity-v1"
+    finally:
+        aot._identity.clear()
+        aot._identity.update(saved_identity)
+
+
+def test_cache_key_memoizes_helpers_and_preserves_env_reactivity(monkeypatch):
+    def sample_kernel(x: int) -> int:
+        return x + 1
+
+    aot._function_code_digest.cache_clear()
+    d1 = aot._function_code_digest(sample_kernel.__code__)
+    d2 = aot._function_code_digest(sample_kernel.__code__)
+    assert d1 == d2
+    assert aot._function_code_digest.cache_info().hits >= 1
+
+    monkeypatch.setenv("CUTE_DSL_ARCH", "sm_100a")
+    env1 = aot._env_identity(os.environ)
+    monkeypatch.setenv("CUTE_DSL_ARCH", "sm_120a")
+    env2 = aot._env_identity(os.environ)
+    assert env1 != env2
+
+    # _normalize_args caches per-target signature inspection while preserving results.
+    class FakeNumeric:
+        pass
+
+    class FakeInt32(FakeNumeric):
+        pass
+
+    adapters_mod = ModuleType("cutlass.base_dsl.runtime.jit_arg_adapters")
+    typing_mod = ModuleType("cutlass.base_dsl.typing")
+    calls = 0
+
+    def is_constexpr(ann, name, index, target):
+        nonlocal calls
+        calls += 1
+        return name == "const_arg"
+
+    monkeypatch.setattr(
+        adapters_mod, "is_arg_annotation_constexpr", is_constexpr, raising=False
+    )
+    monkeypatch.setattr(typing_mod, "Numeric", FakeNumeric, raising=False)
+    monkeypatch.setitem(sys.modules, adapters_mod.__name__, adapters_mod)
+    monkeypatch.setitem(sys.modules, typing_mod.__name__, typing_mod)
+
+    def annotated_fn(dyn: FakeInt32, const_arg: FakeInt32, other: str) -> None:
+        pass
+
+    aot._dynamic_numeric_params.cache_clear()
+    args1, kwargs1 = aot._normalize_args(
+        annotated_fn, (7,), {"const_arg": 3, "other": "a"}
+    )
+    args2, kwargs2 = aot._normalize_args(
+        annotated_fn, (9,), {"const_arg": 3, "other": "b"}
+    )
+    assert isinstance(args1[0], aot._DynamicScalar)
+    assert args1[0].annotation is FakeInt32 and args1[0].value_type is int
+    assert isinstance(args2[0], aot._DynamicScalar)
+    assert kwargs1["const_arg"] == 3 and kwargs2["const_arg"] == 3
+    assert calls == 2
+    assert aot._dynamic_numeric_params.cache_info().hits >= 1
+
+
 def test_env_identity_ignores_only_cache_locations():
     environ = {
         "CUTE_DSL_ARCH": "sm_100a",
