@@ -119,6 +119,7 @@ class DFlashCudaGraphManager(CudaGraphManager):
                 causal=causal,
             )
             attn_metadata, slot_mappings = attn_state
+            self._set_capture_attn_metadatas([(num_tokens, attn_metadata)])
 
             def forward(cg_mode: CUDAGraphMode) -> None:
                 if set_query_len is not None:

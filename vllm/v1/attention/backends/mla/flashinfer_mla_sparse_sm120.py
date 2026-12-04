@@ -3,7 +3,8 @@
 """SM120 implementation variant for `FLASHINFER_MLA_SPARSE_SM120`."""
 
 import functools
-from typing import TYPE_CHECKING, ClassVar, cast
+from collections.abc import Hashable, Mapping
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import torch
 
@@ -654,6 +655,90 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
             _finish_dcp_partials(output, lse, valid_counts)
             return output, lse
         return output, None
+
+    def _find_owner_layer(self) -> tuple[str, Any] | None:
+        vllm_config = get_current_vllm_config()
+        static_ctx = vllm_config.compilation_config.static_forward_context
+        for name, layer in static_ctx.items():
+            if getattr(layer, "impl", None) is self:
+                return name, layer
+        return None
+
+    def cudagraph_pre_capture_key(self) -> Hashable:
+        owner = self._find_owner_layer()
+        kv_sig = None
+        root = ""
+        if owner is not None:
+            name, layer = owner
+            root = name.partition(".")[0]
+            kv_cache = getattr(layer, "kv_cache", None)
+            if isinstance(kv_cache, torch.Tensor):
+                kv_sig = (
+                    tuple(kv_cache.shape),
+                    tuple(kv_cache.stride()),
+                    kv_cache.dtype,
+                )
+        return (
+            type(self),
+            root,
+            self.num_heads,
+            self.kv_lora_rank,
+            self.qk_rope_head_dim,
+            self.kv_cache_dtype,
+            self.kv_scale_format,
+            self.dcp_world_size,
+            None
+            if self.topk_indices_buffer is None
+            else tuple(self.topk_indices_buffer.shape[1:]),
+            kv_sig,
+        )
+
+    def prepare_for_cudagraph_capture(
+        self,
+        num_tokens: int,
+        attn_metadata: Mapping[str, Any] | None,
+    ) -> None:
+        """Populate FlashInfer SM120 per-shape functional attention plans
+        outside CUDA graph capture when full-model eager warmup is skipped."""
+        if attn_metadata is None or num_tokens <= 0:
+            return
+        owner = self._find_owner_layer()
+        if owner is None:
+            return
+        layer_name, layer = owner
+        meta = attn_metadata.get(layer_name)
+        if meta is None:
+            return
+        kv_cache = getattr(layer, "kv_cache", None)
+        if not isinstance(kv_cache, torch.Tensor) or kv_cache.numel() == 0:
+            return
+        assert self.topk_indices_buffer is not None
+        device = kv_cache.device
+        q_dtype = get_current_vllm_config().model_config.dtype
+        q = torch.empty(
+            (num_tokens, self.num_heads, self.kv_lora_rank + self.qk_rope_head_dim),
+            dtype=q_dtype,
+            device=device,
+        )
+        topk = torch.zeros(
+            (num_tokens, self.topk_indices_buffer.shape[1]),
+            dtype=torch.int32,
+            device=device,
+        )
+        valid_counts = (
+            torch.ones((num_tokens,), dtype=torch.int32, device=device)
+            if self.dcp_world_size > 1
+            else None
+        )
+        block_size = getattr(meta, "block_size", 64)
+        kv_rows, _ = flat_kv_row_view(kv_cache, block_size)
+        self._run_sparse_kernel(
+            q,
+            kv_rows.view(-1, 64, kv_rows.shape[-1]),
+            topk,
+            valid_counts,
+            return_lse=False,
+        )
 
     def _run_sparse_kernel(
         self,

@@ -111,6 +111,7 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
                 max_query_len=desc.max_query_len or desc.uniform_token_count,
                 slot_mappings_buffer=slot_mappings_buffer,
             )
+            self._set_capture_attn_metadatas([(num_tokens, attn_metadata)])
 
             forward_kwargs = {}
             if self.decode_query_len == 1:
