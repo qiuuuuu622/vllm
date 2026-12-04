@@ -90,11 +90,37 @@ _RAW_ENV = re.compile(
     r"""(?:environ\.get|getenv|environ\.setdefault)\(\s*["']([A-Z][A-Z0-9_]*)["']"""
     r"""|environ\[\s*["']([A-Z][A-Z0-9_]*)["']\s*\]"""
 )
-# Environment variables that name locations, devices or thread counts.
+# Orthogonal runtime layers that never shape serialized weight tensors:
+# 1. Filesystem locations, endpoints, device selectors, and host threading.
 _LOCATION_ENV = re.compile(
-    r"(_DIR|_PATH|_HOME|_THREADS|_VISIBLE_DEVICES|_ADDRESS|_URL|_ENDPOINT_URL)$"
-    r"|^(LD_PRELOAD|LOCAL_WORLD_SIZE|CUDA_DEVICE_ORDER|WINDIR)$"
+    r"(_DIR|_PATH|_HOME|_THREADS|_VISIBLE_DEVICES|_NET_DEVICES"
+    r"|_ADDRESS|_URL|_ENDPOINT|_IP)$"
+    r"|^(LD_PRELOAD|LOCAL_WORLD_SIZE|CUDA_DEVICE_ORDER|WINDIR"
+    r"|KMP_BLOCKTIME|KMP_TPAUSE|VLLM_OMP_NUM_THREADS_SET_BY_VLLM"
+    r"|VLLM_CPU_OMP_THREADS_BIND|VLLM_CPU_NUM_OF_RESERVED_CPU"
+    r"|VLLM_CPU_SIM_MULTI_NUMA|VLLM_PROCESS_NAME_PREFIX"
+    r"|VLLM_DEVICE_CONTROL_ENV_VAR_PLACEHOLDER)$"
 )
+# 2. Network, RDMA, collective, and KV-transfer transport fabric namespaces.
+_TRANSPORT_ENV = re.compile(
+    r"^(UCX|NCCL|NIXL|GLOO|MC|MOONCAKE|MLX5|IBV"
+    r"|VLLM_NIXL|VLLM_NCCL|VLLM_MOONCAKE|VLLM_P2P|VLLM_WEIGHT_CACHE_RDMA)_"
+)
+# 3. Runtime-only host/platform probes, diagnostics, and loader I/O knobs.
+_RUNTIME_PROBE_ENV = re.compile(
+    r"^(VLLM_CONFIDENTIAL_COMPUTE|VLLM_WSL2_ENABLE_PIN_MEMORY"
+    r"|VLLM_LOG_MODEL_INSPECTION|VLLM_GC_DEBUG|VLLM_ENABLE_CUDAGRAPH_GC"
+    r"|VLLM_GPU_SYNC_CHECK|VLLM_FASTSAFETENSORS_QUEUE_SIZE"
+    r"|TRITON_PRINT_AUTOTUNING)$"
+)
+
+
+def _is_orthogonal_runtime_env(name: str) -> bool:
+    return bool(
+        _LOCATION_ENV.search(name)
+        or _TRANSPORT_ENV.search(name)
+        or _RUNTIME_PROBE_ENV.search(name)
+    )
 
 
 def checkpoint_identity(src: str) -> list[tuple]:
@@ -164,17 +190,20 @@ def code_identity(package: Path) -> tuple[str, frozenset[str]]:
 def env_identity(names: frozenset[str]) -> dict[str, Any]:
     """Values of the environment variables the weight code names.
 
-    vLLM variables follow `envs.compile_factors()`, which leaves out locations,
-    ports, logging and KV transfer endpoints.
+    Drops orthogonal runtime layers (locations, transport fabrics, and
+    host/platform probes) uniformly for both registered and raw env vars, and
+    follows `envs.compile_factors()` for remaining vLLM variables.
     """
     compiled = envs.compile_factors()
     known = set(envs.environment_variables)
     values: dict[str, Any] = {}
     for name in sorted(names):
+        if _is_orthogonal_runtime_env(name):
+            continue
         if name in known:
             if name in compiled:
                 values[name] = compiled[name]
-        elif not _LOCATION_ENV.search(name):
+        else:
             values[name] = os.environ.get(name)
     return values
 

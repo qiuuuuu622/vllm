@@ -4,7 +4,6 @@
 
 import contextlib
 import http.server
-import importlib
 import json
 import os
 import signal
@@ -16,14 +15,16 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 
-def close_inherited_fds(keep_fds: set[int], fallback_fds: Sequence[int]) -> None:
-    """Close all open FDs except `keep_fds` right after `os.fork()`."""
-    try:
-        open_fds = [int(name) for name in os.listdir("/proc/self/fd")]
-    except OSError:
-        open_fds = list(fallback_fds)
-    for fd in open_fds:
-        if fd not in keep_fds:
+def close_inherited_fds(keep_fds: set[int], daemon_fds: Sequence[int]) -> None:
+    """Close daemon-owned FDs inherited across `os.fork()`, leaving runtime FDs intact.
+
+    Unlike `fork+exec`, a Python zygote keeps loaded native libraries mapped in
+    the child's address space, so blindly walking `/proc/self/fd` can close
+    internal FDs owned by C runtimes or drivers. Close only the daemon's own
+    pipes and sockets (`daemon_fds`).
+    """
+    for fd in daemon_fds:
+        if fd >= 0 and fd not in keep_fds:
             with contextlib.suppress(OSError):
                 os.close(fd)
 
@@ -90,6 +91,29 @@ def start_health_server(
     class _ReusableHTTPServer(http.server.HTTPServer):
         allow_reuse_address = True
 
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self._active_fds_lock = threading.Lock()
+            self._active_request_fds: set[int] = set()
+            super().__init__(*args, **kwargs)
+
+        def process_request(self, request: Any, client_address: Any) -> None:
+            fd = -1
+            with contextlib.suppress(Exception):
+                fd = request.fileno()
+            if fd >= 0:
+                with self._active_fds_lock:
+                    self._active_request_fds.add(fd)
+            try:
+                super().process_request(request, client_address)
+            finally:
+                if fd >= 0:
+                    with self._active_fds_lock:
+                        self._active_request_fds.discard(fd)
+
+        def active_request_fds(self) -> list[int]:
+            with self._active_fds_lock:
+                return list(self._active_request_fds)
+
     server = _ReusableHTTPServer((host, port), _HealthHandler)
     thread = threading.Thread(
         target=server.serve_forever, name="vllm-warm-pool-health", daemon=True
@@ -128,50 +152,6 @@ def bind_unix_socket(socket_path: str) -> socket.socket:
     srv.bind(socket_path)
     srv.listen(64)
     return srv
-
-
-_FULL_PRELOAD_AOT_TRIGGERS: frozenset[str] = frozenset(
-    {"vllm.v1.worker.gpu_worker", "vllm.utils.cute_dsl_aot_cache"}
-)
-
-
-def _maybe_prewarm_cute_dsl_identity(loaded: Sequence[str]) -> None:
-    """Pre-populate CPU-only CuTe DSL AOT code/host identity before fork."""
-    if not any(mod_name in _FULL_PRELOAD_AOT_TRIGGERS for mod_name in loaded):
-        return
-    with contextlib.suppress(Exception):
-        aot_mod = sys.modules.get("vllm.utils.cute_dsl_aot_cache")
-        if aot_mod is None:
-            aot_mod = importlib.import_module("vllm.utils.cute_dsl_aot_cache")
-        aot_mod.prewarm_code_identity()
-
-
-def _shutdown_nvml_before_fork() -> None:
-    """Release any NVML handles opened during module preload before forking."""
-    import ctypes
-
-    with contextlib.suppress(Exception):
-        nvml = ctypes.CDLL("libnvidia-ml.so.1")
-        nvml.nvmlShutdown()
-
-
-def preload_module_list(modules: Sequence[str]) -> tuple[list[str], float]:
-    """Import `modules` best-effort before any CUDA init; return `(loaded, s)`."""
-    os.environ.setdefault("PYTORCH_NVML_BASED_CUDA_CHECK", "1")
-    t0 = time.monotonic()
-    loaded: list[str] = []
-    for mod_name in modules:
-        with contextlib.suppress(ImportError):
-            importlib.import_module(mod_name)
-            loaded.append(mod_name)
-    _maybe_prewarm_cute_dsl_identity(loaded)
-    torch_mod = sys.modules.get("torch")
-    if torch_mod is not None and torch_mod.cuda.is_initialized():
-        raise RuntimeError(
-            "CUDA was initialized during warm-pool preload; refusing to fork"
-        )
-    _shutdown_nvml_before_fork()
-    return loaded, time.monotonic() - t0
 
 
 def close_fds_quietly(fds: Sequence[int]) -> None:

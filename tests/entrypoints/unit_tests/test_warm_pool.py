@@ -14,7 +14,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -344,7 +344,7 @@ def test_preload_module_list_prewarms_cute_dsl_identity_in_full_mode(
     import torch
 
     import vllm.utils.cute_dsl_aot_cache as aot
-    from vllm.entrypoints.warm_pool_runtime import preload_module_list
+    from vllm.entrypoints.warm_pool_preload import preload_module_list
 
     calls: list[str] = []
 
@@ -383,7 +383,7 @@ def test_warm_pool_fork_inherits_prewarmed_cute_dsl_identity() -> None:
     script = (
         "import json, os, sys, torch\n"
         "import vllm.utils.cute_dsl_aot_cache as aot\n"
-        "from vllm.entrypoints.warm_pool_runtime import preload_module_list\n"
+        "from vllm.entrypoints.warm_pool_preload import preload_module_list\n"
         "counts = {'code': 0, 'host': 0}\n"
         "def fake_code():\n"
         "    counts['code'] += 1\n"
@@ -440,3 +440,204 @@ def test_default_preload_modules_exclude_flashinfer():
             socket_path="/tmp/unused", preload_mode=mode
         )._modules_to_preload()
         assert "flashinfer" not in mods
+
+
+def test_preload_isolates_nvml_probe_and_restores_torch_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Preload probes NVML out-of-process, intercepts `torch.cuda._device_count_nvml`,
+    restores the original function, and clears device caches before `os.fork()`."""
+    import functools
+    import types
+
+    import vllm.entrypoints.warm_pool_preload as wpp
+
+    assert wpp.get_prefork_nvml_probe() is None
+
+    probe_calls: list[str] = []
+
+    def _fake_probe() -> tuple[bool, int]:
+        probe_calls.append("probe")
+        return (True, 8)
+
+    monkeypatch.setattr(wpp, "_probe_nvml_in_subprocess", _fake_probe)
+
+    real_calls: list[str] = []
+
+    def _real_device_count_nvml() -> int:
+        real_calls.append("real")
+        return 99
+
+    @functools.cache
+    def _fake_device_count() -> int:
+        return fake_cuda._device_count_nvml()
+
+    fake_cuda = types.SimpleNamespace(
+        _device_count_nvml=_real_device_count_nvml,
+        device_count=_fake_device_count,
+        is_initialized=lambda: False,
+    )
+    fake_torch = types.ModuleType("torch")
+    fake_torch.cuda = fake_cuda  # type: ignore[attr-defined]
+
+    observed: dict[str, Any] = {}
+
+    class _ProbeLoader:
+        def exec_module(self, mod: types.ModuleType) -> None:
+            observed["probe_during"] = wpp.get_prefork_nvml_probe()
+            observed["count_all"] = fake_cuda.device_count()
+            monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,2,5")
+            fake_cuda.device_count.cache_clear()
+            observed["count_subset"] = fake_cuda.device_count()
+            monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+            fake_cuda.device_count.cache_clear()
+            observed["count_empty"] = fake_cuda.device_count()
+
+    fake_mod_name = "_vllm_warm_pool_nvml_probe_test_mod"
+    orig_import = wpp.importlib.import_module
+
+    def _fake_import(name: str):
+        if name == fake_mod_name:
+            mod = types.ModuleType(fake_mod_name)
+            _ProbeLoader().exec_module(mod)
+            return mod
+        return orig_import(name)
+
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setattr(wpp.importlib, "import_module", _fake_import)
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+
+    loaded, _ = wpp.preload_module_list((fake_mod_name,))
+    assert loaded == [fake_mod_name]
+    assert observed == {
+        "probe_during": (True, 8),
+        "count_all": 8,
+        "count_subset": 3,
+        "count_empty": 0,
+    }
+    assert probe_calls == ["probe"]
+    assert real_calls == []
+    # Post-preload teardown restores real `_device_count_nvml`, disables the
+    # pre-fork probe hook, and clears cached device_count before `os.fork()`.
+    assert wpp.get_prefork_nvml_probe() is None
+    assert fake_cuda._device_count_nvml is _real_device_count_nvml
+    assert fake_cuda.device_count.cache_info().currsize == 0
+
+
+def test_cuda_platform_plugin_uses_prefork_nvml_probe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`cuda_platform_plugin()` must use the fork-isolated NVML probe during
+    warm-pool preload without invoking `pynvml.nvmlInit()` in-process."""
+    import vllm.entrypoints.warm_pool_preload as wpp
+    import vllm.platforms as platforms
+
+    def _forbid_pynvml():
+        raise AssertionError("pynvml must not be imported/initialized during preload")
+
+    monkeypatch.setattr("vllm.utils.import_utils.import_pynvml", _forbid_pynvml)
+    monkeypatch.setattr(platforms, "vllm_version_matches_substr", lambda _s: False)
+
+    monkeypatch.setattr(wpp, "get_prefork_nvml_probe", lambda: (True, 8))
+    assert platforms.cuda_platform_plugin() == "vllm.platforms.cuda.CudaPlatform"
+
+    monkeypatch.setattr(wpp, "get_prefork_nvml_probe", lambda: (False, 0))
+    monkeypatch.setattr(platforms, "_cuda_is_jetson", lambda: False)
+    assert platforms.cuda_platform_plugin() is None
+
+
+def test_cuda_platform_detect_nvml_uses_prefork_probe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`vllm.platforms.cuda._detect_nvml_available()` must reuse the
+    fork-isolated probe during preload without calling `pynvml.nvmlInit()`."""
+    cuda_plat = pytest.importorskip("vllm.platforms.cuda")
+    import vllm.entrypoints.warm_pool_preload as wpp
+
+    def _forbid_init() -> None:
+        raise AssertionError("pynvml.nvmlInit must not run during preload")
+
+    monkeypatch.setattr(cuda_plat.pynvml, "nvmlInit", _forbid_init)
+    monkeypatch.setattr(wpp, "get_prefork_nvml_probe", lambda: (True, 8))
+    assert cuda_plat._detect_nvml_available() is True
+
+    monkeypatch.setattr(wpp, "get_prefork_nvml_probe", lambda: (False, 0))
+    assert cuda_plat._detect_nvml_available() is False
+
+
+def test_preload_enforces_fork_safety_invariant_for_nvml(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`preload_module_list()` refuses to fork if a preloaded module opens
+    `/dev/nvidia*` or initializes `vllm.third_party.pynvml` in-process."""
+    import types
+
+    import vllm.entrypoints.warm_pool_preload as wpp
+
+    fake_pynvml = types.ModuleType("vllm.third_party.pynvml")
+    fake_pynvml.nvmlLib = None  # type: ignore[attr-defined]
+    fake_pynvml._nvmlLib_refcount = 0  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "vllm.third_party.pynvml", fake_pynvml)
+
+    # Case 1: new /dev/nvidia* FD opened during preload.
+    fd_snapshots = iter([[], [(99, "/dev/nvidiactl")]])
+    monkeypatch.setattr(wpp, "_open_nvidia_device_fds", lambda: next(fd_snapshots))
+    with pytest.raises(RuntimeError, match="NVIDIA driver/NVML state"):
+        wpp.preload_module_list(("json",))
+
+    # Case 2: pynvml initialized in-process during preload.
+    monkeypatch.setattr(wpp, "_open_nvidia_device_fds", lambda: [])
+
+    orig_import = wpp.importlib.import_module
+
+    def _dirty_import(name: str):
+        if name == "_dirty_nvml_mod":
+            fake_pynvml.nvmlLib = object()  # type: ignore[attr-defined]
+            return types.ModuleType(name)
+        return orig_import(name)
+
+    monkeypatch.setattr(wpp.importlib, "import_module", _dirty_import)
+    with pytest.raises(RuntimeError, match="NVIDIA driver/NVML state"):
+        wpp.preload_module_list(("_dirty_nvml_mod",))
+
+
+def test_close_inherited_fds_closes_only_daemon_fds() -> None:
+    """`close_inherited_fds()` closes explicitly tracked daemon FDs while
+    leaving unrelated runtime FDs intact."""
+    import errno
+
+    from vllm.entrypoints.warm_pool_runtime import close_inherited_fds
+
+    daemon_r, daemon_w = os.pipe()
+    runtime_r, runtime_w = os.pipe()
+    try:
+        close_inherited_fds({0, 1, 2, daemon_w}, [daemon_r, daemon_w])
+        with pytest.raises(OSError) as exc_info:
+            os.fstat(daemon_r)
+        assert exc_info.value.errno == errno.EBADF
+        # Both kept FD (`daemon_w`) and unrelated runtime FDs remain open.
+        os.fstat(daemon_w)
+        os.fstat(runtime_r)
+        os.fstat(runtime_w)
+    finally:
+        for fd in (daemon_w, runtime_r, runtime_w):
+            with suppress(OSError):
+                os.close(fd)
+
+
+def test_accept_client_closes_stdio_fds_before_replenish(tmp_path: Path) -> None:
+    """Replenished standby workers must not inherit the previous client's
+    stdio pipe FDs (otherwise the client hangs waiting for EOF)."""
+    with _running_daemon(mode="echo", pool_size=1) as (sock_path, _):
+        env = dict(os.environ, VLLM_WARM_POOL_SOCKET=sock_path)
+        for idx in range(3):
+            res = subprocess.run(
+                [sys.executable, "-m", "vllm.entrypoints.cli.main", "serve", f"m{idx}"],
+                cwd=str(tmp_path),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+            )
+            assert res.returncode == 0
+            assert json.loads(res.stdout.strip())["argv"][1:] == ["serve", f"m{idx}"]

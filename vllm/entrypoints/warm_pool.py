@@ -13,6 +13,7 @@ import sys
 from collections.abc import Callable, Sequence
 from typing import Any, Literal
 
+from vllm.entrypoints.warm_pool_preload import preload_module_list
 from vllm.entrypoints.warm_pool_protocol import (
     DEFAULT_SOCKET_PATH,
     drain_pipe,
@@ -22,7 +23,6 @@ from vllm.entrypoints.warm_pool_protocol import (
 from vllm.entrypoints.warm_pool_runtime import (
     bind_unix_socket,
     close_fds_quietly,
-    preload_module_list,
     start_health_server,
     status_to_returncode,
     teardown_daemon_resources,
@@ -149,6 +149,9 @@ class WarmPoolDaemon:
         for srv in (self._server_sock, self._health_server):
             if srv is not None:
                 fds.append(srv.fileno())
+        active_http_fds = getattr(self._health_server, "active_request_fds", None)
+        if callable(active_http_fds):
+            fds.extend(active_http_fds())
         fds.extend(
             j.client_sock.fileno()
             for j in self._active_jobs.values()
@@ -171,6 +174,8 @@ class WarmPoolDaemon:
             if req.get("type") != "exec" or len(fds) != 3:
                 raise ValueError("Invalid warm pool exec request")
             child_pid = self._pool.handoff(req, fds)
+            close_fds_quietly(fds)
+            fds.clear()
             client_sock.settimeout(None)
             self._active_jobs[child_pid] = ActiveJob(child_pid, client_sock)
             send_frame(client_sock, {"type": "started", "pid": child_pid})

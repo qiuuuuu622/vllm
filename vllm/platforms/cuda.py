@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import os
 import platform
+import sys
 from collections.abc import Callable
 from datetime import timedelta
 from functools import cache, lru_cache, wraps
@@ -1104,18 +1105,28 @@ class NonNvmlCudaPlatform(CudaPlatformBase):
         return None
 
 
-# Autodetect either NVML-enabled or non-NVML platform
-# based on whether NVML is available.
-nvml_available = False
-try:
+def _detect_nvml_available() -> bool:
+    """Autodetect NVML availability, reusing the fork-isolated probe during
+    warm-pool preload so the zygote never initializes NVML before `os.fork()`."""
+    wp_preload = sys.modules.get("vllm.entrypoints.warm_pool_preload")
+    prefork_nvml = (
+        wp_preload.get_prefork_nvml_probe() if wp_preload is not None else None
+    )
+    if prefork_nvml is not None:
+        return prefork_nvml[0]
+    available = False
     try:
-        pynvml.nvmlInit()
-        nvml_available = True
-    except Exception:
-        # On Jetson, NVML is not supported.
-        nvml_available = False
-finally:
-    if nvml_available:
-        pynvml.nvmlShutdown()
+        try:
+            pynvml.nvmlInit()
+            available = True
+        except Exception:
+            # On Jetson, NVML is not supported.
+            available = False
+    finally:
+        if available:
+            pynvml.nvmlShutdown()
+    return available
 
+
+nvml_available = _detect_nvml_available()
 CudaPlatform = NvmlCudaPlatform if nvml_available else NonNvmlCudaPlatform
