@@ -8,7 +8,6 @@ use anyhow::{Context as _, Result, bail};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use tonic::server::NamedService;
-use tonic::transport::Server as TonicServer;
 use tonic_health::ServingStatus;
 use tonic_health::server::health_reporter;
 use tracing::info;
@@ -25,8 +24,8 @@ use crate::lora::{LoraModelResolution, check_lora_module};
 use crate::model_names::ServedModelNames;
 use crate::state::AppState;
 use crate::{
-    DEFAULT_REQUEST_BODY_LIMIT_BYTES, GRPC_KEEPALIVE_INTERVAL, GRPC_KEEPALIVE_TIMEOUT,
-    HttpListenerMode, LoraModulePath, ReasoningEffort, TlsConfig, grpc,
+    DEFAULT_REQUEST_BODY_LIMIT_BYTES, HttpListenerMode, LoraModulePath, ReasoningEffort, TlsConfig,
+    grpc, grpc_server_builder,
     listener::{Listener, MaybeTlsListener},
     tls,
 };
@@ -363,9 +362,7 @@ pub(crate) async fn serve_render_grpc(
             health_reporter.clear_service_status(service).await;
         }
     };
-    TonicServer::builder()
-        .http2_keepalive_interval(Some(GRPC_KEEPALIVE_INTERVAL))
-        .http2_keepalive_timeout(Some(GRPC_KEEPALIVE_TIMEOUT))
+    grpc_server_builder()
         .add_service(health_service)
         .add_service(render_service)
         .serve_with_incoming_shutdown(listener, stop)

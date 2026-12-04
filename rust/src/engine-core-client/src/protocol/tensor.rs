@@ -309,6 +309,15 @@ impl From<Vec<u32>> for WireNdArray {
 }
 
 impl WireNdArray {
+    /// Number of 32-bit integer elements in an inline `u32`/`i32` array.
+    pub fn u32_len(&self) -> Option<usize> {
+        if !matches!(self.dtype.scalar, TensorDtype::U32 | TensorDtype::I32) {
+            return None;
+        }
+        let bytes = self.data.as_raw_view()?;
+        Some(bytes.len() / 4)
+    }
+
     /// The values of an inline 32-bit integer array.
     pub fn to_u32_vec(&self) -> Option<Vec<u32>> {
         if !matches!(self.dtype.scalar, TensorDtype::U32 | TensorDtype::I32) {

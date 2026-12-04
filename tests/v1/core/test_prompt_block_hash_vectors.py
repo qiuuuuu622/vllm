@@ -27,8 +27,12 @@ import regex as re
 import vllm.v1.core.kv_cache_utils as kv_cache_utils
 from vllm.lora.request import LoRARequest
 from vllm.sampling_params import SamplingParams
-from vllm.utils.hashing import sha256, sha256_cbor
-from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+from vllm.utils.hashing import sha256, sha256_cbor, xxhash, xxhash_cbor
+from vllm.v1.core.kv_cache_utils import (
+    DEFAULT_NONE_HASH_SEED,
+    get_request_block_hasher,
+    init_none_hash,
+)
 from vllm.v1.request import Request
 
 pytestmark = pytest.mark.cpu_test
@@ -47,6 +51,8 @@ VECTORS = (
 HASH_FNS: dict[str, Callable[[Any], bytes]] = {
     "sha256": sha256,
     "sha256_cbor": sha256_cbor,
+    "xxhash": xxhash,
+    "xxhash_cbor": xxhash_cbor,
 }
 
 # Token ids at every encoding-width boundary of both the pickle and CBOR
@@ -130,9 +136,14 @@ def _engine_block_hashes(case: dict[str, Any]) -> list[str]:
 
 
 def _engine_vectors() -> dict[str, Any]:
-    """Compute every vector with the engine's default NONE_HASH seed, which is
-    what an engine without PYTHONHASHSEED sends the frontend."""
-    saved_seed = os.environ.pop("PYTHONHASHSEED", None)
+    """Compute every vector with the fixed default NONE_HASH seed.
+
+    For cryptographic hashes this matches an engine without PYTHONHASHSEED;
+    for non-cryptographic hashes (`xxhash`, `xxhash_cbor`) setting
+    PYTHONHASHSEED keeps NONE_HASH deterministic across runs.
+    """
+    saved_seed = os.environ.get("PYTHONHASHSEED")
+    os.environ["PYTHONHASHSEED"] = DEFAULT_NONE_HASH_SEED
     try:
         none_hashes: dict[str, str] = {}
         cases = []
@@ -144,7 +155,9 @@ def _engine_vectors() -> dict[str, Any]:
                     case["block_hashes"] = _engine_block_hashes(case)
                     cases.append(case)
     finally:
-        if saved_seed is not None:
+        if saved_seed is None:
+            os.environ.pop("PYTHONHASHSEED", None)
+        else:
             os.environ["PYTHONHASHSEED"] = saved_seed
     return {"none_hashes": none_hashes, "cases": cases}
 

@@ -39,16 +39,22 @@ pub struct GrpcLlm {
     health: watch::Sender<bool>,
 }
 
+/// Initial HTTP/2 per-stream flow-control window (16 MiB) for large prompt
+/// and response payloads.
+const GRPC_INITIAL_STREAM_WINDOW_SIZE: u32 = 16 * 1024 * 1024;
+/// Initial HTTP/2 connection-level flow-control window (32 MiB).
+const GRPC_INITIAL_CONNECTION_WINDOW_SIZE: u32 = 32 * 1024 * 1024;
+
 impl GrpcLlm {
     /// Open the generation channel lazily, using the caller's context limit.
     pub fn from_url(
         url: String,
         max_model_len: NonZeroU32,
     ) -> std::result::Result<Self, tonic::transport::Error> {
-        Ok(Self::new(
-            Endpoint::from_shared(url)?.connect_lazy(),
-            max_model_len,
-        ))
+        let endpoint = Endpoint::from_shared(url)?
+            .initial_stream_window_size(GRPC_INITIAL_STREAM_WINDOW_SIZE)
+            .initial_connection_window_size(GRPC_INITIAL_CONNECTION_WINDOW_SIZE);
+        Ok(Self::new(endpoint.connect_lazy(), max_model_len))
     }
 
     /// Generate over `channel`, using the caller's context limit.
@@ -443,6 +449,82 @@ mod tests {
             .expect_err("terminal frame must wait for status");
         assert!(
             matches!(error, Error::Unavailable { message } if message.contains("worker stopped"))
+        );
+    }
+
+    #[tokio::test]
+    async fn from_url_advertises_large_http2_flow_control_windows() {
+        async fn read_exact(stream: &tokio::net::TcpStream, buf: &mut [u8]) {
+            let mut offset = 0;
+            while offset < buf.len() {
+                stream.readable().await.unwrap();
+                match stream.try_read(&mut buf[offset..]) {
+                    Ok(0) => panic!("unexpected EOF reading HTTP/2 client preface"),
+                    Ok(n) => offset += n,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Err(err) => panic!("read error: {err}"),
+                }
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        // `GrpcLlm::from_url` immediately starts the health watch RPC, triggering
+        // the lazy HTTP/2 connection handshake.
+        let _llm =
+            GrpcLlm::from_url(format!("http://{address}"), NonZeroU32::new(16).unwrap()).unwrap();
+
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut preface = [0u8; 24];
+        read_exact(&stream, &mut preface).await;
+        assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+
+        let mut initial_stream_window = None;
+        let mut conn_window_increment = None;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while initial_stream_window.is_none() || conn_window_increment.is_none() {
+                let mut header = [0u8; 9];
+                read_exact(&stream, &mut header).await;
+                let len = ((header[0] as usize) << 16)
+                    | ((header[1] as usize) << 8)
+                    | (header[2] as usize);
+                let frame_type = header[3];
+                let flags = header[4];
+                let stream_id =
+                    u32::from_be_bytes([header[5], header[6], header[7], header[8]]) & 0x7fff_ffff;
+                let mut payload = vec![0u8; len];
+                read_exact(&stream, &mut payload).await;
+
+                const FRAME_SETTINGS: u8 = 0x04;
+                const FRAME_WINDOW_UPDATE: u8 = 0x08;
+                const FLAG_ACK: u8 = 0x01;
+                const SETTINGS_INITIAL_WINDOW_SIZE: u16 = 0x04;
+
+                if frame_type == FRAME_SETTINGS && (flags & FLAG_ACK) == 0 {
+                    for chunk in payload.chunks_exact(6) {
+                        let id = u16::from_be_bytes([chunk[0], chunk[1]]);
+                        let val = u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]);
+                        if id == SETTINGS_INITIAL_WINDOW_SIZE {
+                            initial_stream_window = Some(val);
+                        }
+                    }
+                } else if frame_type == FRAME_WINDOW_UPDATE && stream_id == 0 {
+                    let inc = u32::from_be_bytes(payload[..4].try_into().unwrap()) & 0x7fff_ffff;
+                    conn_window_increment = Some(inc);
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for HTTP/2 client SETTINGS and connection WINDOW_UPDATE");
+
+        assert_eq!(initial_stream_window, Some(GRPC_INITIAL_STREAM_WINDOW_SIZE));
+        const H2_DEFAULT_WINDOW: u32 = 65_535;
+        assert_eq!(
+            conn_window_increment.map(|inc| H2_DEFAULT_WINDOW + inc),
+            Some(GRPC_INITIAL_CONNECTION_WINDOW_SIZE),
         );
     }
 }

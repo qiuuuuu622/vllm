@@ -328,7 +328,7 @@ pub struct EngineCoreClient {
     coordinator: Option<CoordinatorHandle>,
     abort_tx: mpsc::UnboundedSender<AbortRequest>,
     /// Hashes prompt blocks for the engines, if they all accept the same hashes.
-    prompt_block_hasher: Option<PromptBlockHasher>,
+    prompt_block_hasher: Option<Arc<PromptBlockHasher>>,
     /// Whether a profiling session is awaiting an explicit stop. Held across each
     /// start/stop utility call so a stale stop reply cannot clear a newer session.
     profile_active: Mutex<bool>,
@@ -724,7 +724,7 @@ impl EngineCoreClient {
 /// Build the prompt block hasher if every engine reports the same supported
 /// prefix hash config. Requests can go to any engine, and an engine that
 /// doesn't hash blocks has no use for the hashes.
-fn prompt_block_hasher(engines: &[ConnectedEngine]) -> Option<PromptBlockHasher> {
+fn prompt_block_hasher(engines: &[ConnectedEngine]) -> Option<Arc<PromptBlockHasher>> {
     let config = (engines.iter())
         .map(|engine| engine.ready_response.prefix_hash_config.as_ref())
         .all_equal_value()
@@ -736,7 +736,7 @@ fn prompt_block_hasher(engines: &[ConnectedEngine]) -> Option<PromptBlockHasher>
             "engine prefix hash config not supported; engine hashes prompts"
         );
     }
-    hasher
+    hasher.map(Arc::new)
 }
 
 fn validate_lora_capabilities(engines: &[ConnectedEngine]) -> Result<()> {
@@ -800,7 +800,7 @@ impl EngineCoreClient {
         if req.block_hashes.is_none()
             && let Some(hasher) = &self.prompt_block_hasher
         {
-            req.block_hashes = hasher.hash_request(&req);
+            req.block_hashes = hasher.hash_request_async(&req).await;
         }
         trace!(
             request_id = %req.request_id,

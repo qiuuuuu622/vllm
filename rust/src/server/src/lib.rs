@@ -79,6 +79,24 @@ const GRPC_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(7200);
 /// How long the server waits for a keepalive PING reply before dropping the gRPC
 /// connection. 20s matches the gRPC-core default.
 const GRPC_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Initial HTTP/2 per-stream flow-control window (16 MiB) for large prompt
+/// protobufs (440K-1M tokens) without repeated WINDOW_UPDATE round trips.
+const GRPC_INITIAL_STREAM_WINDOW_SIZE: u32 = 16 * 1024 * 1024;
+/// Initial HTTP/2 connection-level flow-control window (32 MiB).
+const GRPC_INITIAL_CONNECTION_WINDOW_SIZE: u32 = 32 * 1024 * 1024;
+
+/// Build a gRPC server with vLLM's HTTP/2 keepalive and flow-control settings.
+///
+/// Explicit static windows (16 MiB stream / 32 MiB connection) are configured
+/// directly; enabling hyper/tonic's `http2_adaptive_window` overrides both
+/// initial windows back to RFC 9113's 65,535-byte floor.
+pub(crate) fn grpc_server_builder() -> TonicServer {
+    TonicServer::builder()
+        .http2_keepalive_interval(Some(GRPC_KEEPALIVE_INTERVAL))
+        .http2_keepalive_timeout(Some(GRPC_KEEPALIVE_TIMEOUT))
+        .initial_stream_window_size(Some(GRPC_INITIAL_STREAM_WINDOW_SIZE))
+        .initial_connection_window_size(Some(GRPC_INITIAL_CONNECTION_WINDOW_SIZE))
+}
 
 async fn monitor_llm_health(
     mut health: watch::Receiver<bool>,
@@ -468,9 +486,7 @@ async fn serve(
         let render_service =
             grpc::RenderGrpcService::new(grpc::RenderServiceImpl::new(state.clone()))
                 .max_decoding_message_size(message_limit);
-        let svc = TonicServer::builder()
-            .http2_keepalive_interval(Some(GRPC_KEEPALIVE_INTERVAL))
-            .http2_keepalive_timeout(Some(GRPC_KEEPALIVE_TIMEOUT))
+        let svc = grpc_server_builder()
             .layer(middleware::request_runtime_layer(state.clone()))
             .add_service(health_service)
             .add_optional_service(control_service)
@@ -742,5 +758,90 @@ mod tests {
             panic!("health monitor did not finish during shutdown");
         };
         result.expect("keep-alive shutdown is graceful");
+    }
+
+    #[tokio::test]
+    async fn grpc_server_builder_advertises_large_http2_flow_control_windows() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpStream;
+
+        let listener = Listener::bind(&HttpListenerMode::BindTcp {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+        })
+        .await
+        .expect("bind loopback listener");
+        let addr = listener.local_addr_display().expect("listener addr");
+        let shutdown = CancellationToken::new();
+        let (_health_reporter, health_service) = health_reporter();
+
+        let server_task = tokio::spawn({
+            let shutdown = shutdown.clone();
+            async move {
+                grpc_server_builder()
+                    .add_service(health_service)
+                    .serve_with_incoming_shutdown(
+                        MaybeTlsListener::plain(listener),
+                        shutdown.cancelled(),
+                    )
+                    .await
+            }
+        });
+
+        let mut stream = TcpStream::connect(&addr).await.expect("connect to gRPC server");
+        // RFC 9113 client connection preface followed by an empty SETTINGS frame.
+        stream
+            .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00")
+            .await
+            .expect("send HTTP/2 preface");
+
+        let mut initial_stream_window = None;
+        let mut conn_window_increment = None;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while initial_stream_window.is_none() || conn_window_increment.is_none() {
+                let mut header = [0u8; 9];
+                stream.read_exact(&mut header).await.expect("read frame header");
+                let len = ((header[0] as usize) << 16)
+                    | ((header[1] as usize) << 8)
+                    | (header[2] as usize);
+                let frame_type = header[3];
+                let flags = header[4];
+                let stream_id =
+                    u32::from_be_bytes([header[5], header[6], header[7], header[8]]) & 0x7fff_ffff;
+                let mut payload = vec![0u8; len];
+                stream.read_exact(&mut payload).await.expect("read frame payload");
+
+                const FRAME_SETTINGS: u8 = 0x04;
+                const FRAME_WINDOW_UPDATE: u8 = 0x08;
+                const FLAG_ACK: u8 = 0x01;
+                const SETTINGS_INITIAL_WINDOW_SIZE: u16 = 0x04;
+
+                if frame_type == FRAME_SETTINGS && (flags & FLAG_ACK) == 0 {
+                    for chunk in payload.chunks_exact(6) {
+                        let id = u16::from_be_bytes([chunk[0], chunk[1]]);
+                        let val = u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]);
+                        if id == SETTINGS_INITIAL_WINDOW_SIZE {
+                            initial_stream_window = Some(val);
+                        }
+                    }
+                } else if frame_type == FRAME_WINDOW_UPDATE && stream_id == 0 {
+                    let inc = u32::from_be_bytes(payload[..4].try_into().unwrap()) & 0x7fff_ffff;
+                    conn_window_increment = Some(inc);
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for HTTP/2 SETTINGS and connection WINDOW_UPDATE");
+
+        assert_eq!(initial_stream_window, Some(GRPC_INITIAL_STREAM_WINDOW_SIZE));
+        const H2_DEFAULT_WINDOW: u32 = 65_535;
+        assert_eq!(
+            conn_window_increment.map(|inc| H2_DEFAULT_WINDOW + inc),
+            Some(GRPC_INITIAL_CONNECTION_WINDOW_SIZE),
+        );
+
+        drop(stream);
+        shutdown.cancel();
+        server_task.await.expect("server join").expect("server exit");
     }
 }
