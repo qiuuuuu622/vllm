@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from typing import Any
 
 import torch
 
@@ -33,6 +34,15 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
     the batch descriptor being captured. Reusing metadata built during an
     earlier capture would execute kernels with stale buffer contents.
     """
+
+    @staticmethod
+    def _full_warmup_regime_key(
+        desc: BatchExecutionDescriptor,
+    ) -> tuple[Any, ...]:
+        base_key = CudaGraphManager._full_warmup_regime_key(desc)
+        if isinstance(desc, SpeculatorBatchDescriptor):
+            return (*base_key, desc.num_speculative_tokens)
+        return base_key
 
     def specialize_spec_tokens(
         self, desc: BatchExecutionDescriptor, num_speculative_tokens: int

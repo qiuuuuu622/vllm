@@ -13,6 +13,7 @@ import torch
 import torch.nn as nn
 from tqdm import tqdm
 
+import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import (
     BreakableCUDAGraphWrapper,
     is_breakable_cudagraph_enabled,
@@ -198,6 +199,7 @@ class CudaGraphManager:
         self._lora_dispatch_map, self._max_lora_case = self._build_lora_dispatch_map()
 
         self.graphs: dict[BatchExecutionDescriptor, torch.cuda.CUDAGraph] = {}
+        self._warmed_full_regimes: set[tuple[Any, ...]] = set()
         self.pool = current_platform.get_global_graph_pool() if cudagraph_mode else None
         # The stream of the last capture; graphs replayed inside these ones (in
         # their eager breaks) can capture on it to share the pool's free blocks.
@@ -438,6 +440,7 @@ class CudaGraphManager:
         kept, so `needs_capture()` still reports the work to redo.
         """
         self.graphs.clear()
+        self._warmed_full_regimes.clear()
         self._graphs_captured = False
         if self.breakable_cg_runner is not None:
             BreakableCUDAGraphWrapper.clear_all_graphs()
@@ -445,12 +448,47 @@ class CudaGraphManager:
     def needs_capture(self) -> bool:
         return len(self._capture_descs) > 0
 
+    @staticmethod
+    def _full_warmup_regime_key(
+        desc: BatchExecutionDescriptor,
+    ) -> tuple[Any, ...]:
+        """Group FULL descriptors sharing kernel specializations and workspaces.
+
+        FULL descriptors are captured in descending `num_tokens` order, so the
+        first descriptor in each structural group is always the largest and
+        allocates peak workspaces on its eager warmup pass. Small batches
+        (`num_tokens <= 16`) keep exact token counts for small-M specializations;
+        larger batches group by Triton alignment class (`%16/%8/%4/%2/%1`) and
+        power-of-2 scale bucket.
+        """
+        if desc.num_tokens <= 16:
+            token_regime: tuple[Any, ...] = ("small", desc.num_tokens)
+        else:
+            align_class = min(16, desc.num_tokens & -desc.num_tokens)
+            pow2_bucket = desc.num_tokens.bit_length()
+            token_regime = (align_class, pow2_bucket)
+        return (
+            desc.uniform_token_count,
+            desc.max_query_len,
+            desc.num_ubatches,
+            desc.num_active_loras,
+            token_regime,
+        )
+
     def _should_warmup_for_capture(self, desc: BatchExecutionDescriptor) -> bool:
         """Whether to run an eager warmup pass before capturing `desc`."""
-        return True
+        if desc.cg_mode != CUDAGraphMode.FULL:
+            return True
+        if envs.VLLM_CUDAGRAPH_WARMUP_ALL:
+            return True
+        if self.vllm_config.compilation_config.cudagraph_num_of_warmups <= 0:
+            return False
+        return self._full_warmup_regime_key(desc) not in self._warmed_full_regimes
 
     def _on_warmup_for_capture_complete(self, desc: BatchExecutionDescriptor) -> None:
         """Hook called after an eager warmup pass for `desc` succeeds."""
+        if desc.cg_mode == CUDAGraphMode.FULL:
+            self._warmed_full_regimes.add(self._full_warmup_regime_key(desc))
 
     def _warmup_for_capture(self, forward_fn: Callable[[CUDAGraphMode], None]) -> None:
         """Run the prepared forward eagerly before capturing this descriptor."""
