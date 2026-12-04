@@ -51,6 +51,11 @@ from vllm.v1.metrics.cudagraph import CUDAGraphStat
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cp_utils import prepare_dcp_local_seq_lens
+from vllm.v1.worker.gpu.cudagraph_regimes import (
+    collect_dispatch_breakpoints,
+    full_warmup_regime_key,
+    normalize_breakpoints,
+)
 from vllm.v1.worker.gpu.input_batch import (
     InputBatch,
     InputBuffers,
@@ -200,6 +205,9 @@ class CudaGraphManager:
 
         self.graphs: dict[BatchExecutionDescriptor, torch.cuda.CUDAGraph] = {}
         self._warmed_full_regimes: set[tuple[Any, ...]] = set()
+        self._warmup_breakpoints: tuple[int, ...] = collect_dispatch_breakpoints(
+            None, vllm_config
+        )
         self.pool = current_platform.get_global_graph_pool() if cudagraph_mode else None
         # The stream of the last capture; graphs replayed inside these ones (in
         # their eager breaks) can capture on it to share the pool's free blocks.
@@ -441,6 +449,7 @@ class CudaGraphManager:
         """
         self.graphs.clear()
         self._warmed_full_regimes.clear()
+        self._warmup_breakpoints = collect_dispatch_breakpoints(None, self.vllm_config)
         self._graphs_captured = False
         if self.breakable_cg_runner is not None:
             BreakableCUDAGraphWrapper.clear_all_graphs()
@@ -448,32 +457,21 @@ class CudaGraphManager:
     def needs_capture(self) -> bool:
         return len(self._capture_descs) > 0
 
-    @staticmethod
-    def _full_warmup_regime_key(
-        desc: BatchExecutionDescriptor,
-    ) -> tuple[Any, ...]:
-        """Group FULL descriptors sharing kernel specializations and workspaces.
-
-        FULL descriptors are captured in descending `num_tokens` order, so the
-        first descriptor in each structural group is always the largest and
-        allocates peak workspaces on its eager warmup pass. Small batches
-        (`num_tokens <= 16`) keep exact token counts for small-M specializations;
-        larger batches group by Triton alignment class (`%16/%8/%4/%2/%1`) and
-        power-of-2 scale bucket.
-        """
-        if desc.num_tokens <= 16:
-            token_regime: tuple[Any, ...] = ("small", desc.num_tokens)
-        else:
-            align_class = min(16, desc.num_tokens & -desc.num_tokens)
-            pow2_bucket = desc.num_tokens.bit_length()
-            token_regime = (align_class, pow2_bucket)
-        return (
-            desc.uniform_token_count,
-            desc.max_query_len,
-            desc.num_ubatches,
-            desc.num_active_loras,
-            token_regime,
+    def configure_warmup_breakpoints(
+        self,
+        model: nn.Module | None = None,
+        breakpoints: Iterable[int] | None = None,
+    ) -> None:
+        """Resolve and store Common Refinement dispatch breakpoints."""
+        self._warmup_breakpoints = (
+            normalize_breakpoints(breakpoints)
+            if breakpoints is not None
+            else collect_dispatch_breakpoints(model, self.vllm_config)
         )
+
+    def _warmup_regime_key(self, desc: BatchExecutionDescriptor) -> tuple[Any, ...]:
+        """Equivalence-class key for FULL capture eager warmup deduplication."""
+        return full_warmup_regime_key(desc, self._warmup_breakpoints)
 
     def _should_warmup_for_capture(self, desc: BatchExecutionDescriptor) -> bool:
         """Whether to run an eager warmup pass before capturing `desc`."""
@@ -483,12 +481,12 @@ class CudaGraphManager:
             return True
         if self.vllm_config.compilation_config.cudagraph_num_of_warmups <= 0:
             return False
-        return self._full_warmup_regime_key(desc) not in self._warmed_full_regimes
+        return self._warmup_regime_key(desc) not in self._warmed_full_regimes
 
     def _on_warmup_for_capture_complete(self, desc: BatchExecutionDescriptor) -> None:
         """Hook called after an eager warmup pass for `desc` succeeds."""
         if desc.cg_mode == CUDAGraphMode.FULL:
-            self._warmed_full_regimes.add(self._full_warmup_regime_key(desc))
+            self._warmed_full_regimes.add(self._warmup_regime_key(desc))
 
     def _warmup_for_capture(self, forward_fn: Callable[[CUDAGraphMode], None]) -> None:
         """Run the prepared forward eagerly before capturing this descriptor."""
@@ -507,6 +505,8 @@ class CudaGraphManager:
         create_forward_fn: CreateForwardFn,
         progress_bar_desc: str = "Capturing CUDA graphs",
         stream: torch.cuda.Stream | None = None,
+        model: nn.Module | None = None,
+        breakpoints: Iterable[int] | None = None,
     ) -> None:
         """Capture CUDA graphs.
 
@@ -517,8 +517,14 @@ class CudaGraphManager:
                 metadata for capture.
             progress_bar_desc: Description shown on the capture progress bar.
             stream: Capture on this stream instead of a new one.
+            model: Optional model whose modules/layers provide kernel dispatch
+                breakpoints for FULL warmup equivalence-class partitioning.
+            breakpoints: Optional explicit positive token-count breakpoints
+                overriding automatic breakpoint collection.
 
         """
+        if model is not None or breakpoints is not None:
+            self.configure_warmup_breakpoints(model=model, breakpoints=breakpoints)
         with graph_capture(self.device, stream) as context, ExitStack() as stack:
             self.capture_stream = context.stream
             if self.ubatch_runner is not None:
@@ -978,6 +984,7 @@ class ModelCudaGraphManager(CudaGraphManager):
 
             return forward_fn
 
+        self.configure_warmup_breakpoints(model=model)
         super().capture(create_forward_fn, progress_bar_desc)
 
     def run_fullgraph(

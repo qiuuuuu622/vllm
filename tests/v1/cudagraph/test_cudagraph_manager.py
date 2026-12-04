@@ -24,6 +24,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu import cudagraph_utils as gpu_cudagraph_utils
 from vllm.v1.worker.gpu import dp_utils
+from vllm.v1.worker.gpu.cudagraph_regimes import interval_index
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.input_batch import InputBuffers
@@ -1480,7 +1481,8 @@ def _capture_and_record(
 
 def test_full_warmup_deduplicates_regimes_and_warms_boundaries(monkeypatch):
     """FULL capture warms largest num_tokens per group, all num_tokens <= 16,
-    and one representative per (align_class, pow2_bucket) for num_tokens > 16."""
+    and one representative per (align_class, breakpoint_interval) for
+    num_tokens > 16."""
     monkeypatch.delenv("VLLM_CUDAGRAPH_WARMUP_ALL", raising=False)
     req_sizes = [
         1,
@@ -1555,16 +1557,21 @@ def test_full_warmup_deduplicates_regimes_and_warms_boundaries(monkeypatch):
         if desc.num_tokens <= 16:
             assert desc in warmed_set
 
-    # For num_tokens > 16, each (uniform_token_count, align_class, pow2_bucket)
+    # For num_tokens > 16, each (uniform_token_count, align_class, interval_id)
     # warms exactly once on its largest num_tokens descriptor.
     by_regime: dict[tuple[int | None, int, int], list[BatchExecutionDescriptor]] = (
         defaultdict(list)
     )
+    breakpoints = manager._warmup_breakpoints
     for desc in descs:
         if desc.num_tokens > 16:
             align_class = min(16, desc.num_tokens & -desc.num_tokens)
             by_regime[
-                (desc.uniform_token_count, align_class, desc.num_tokens.bit_length())
+                (
+                    desc.uniform_token_count,
+                    align_class,
+                    interval_index(desc.num_tokens, breakpoints),
+                )
             ].append(desc)
 
     for group in by_regime.values():
@@ -1581,7 +1588,7 @@ def test_full_warmup_separates_structural_dimensions(monkeypatch):
     """Distinct (uniform_token_count, max_query_len, num_ubatches, num_active_loras)
     groups each warm independently, while duplicates within a group skip warmup."""
     monkeypatch.delenv("VLLM_CUDAGRAPH_WARMUP_ALL", raising=False)
-    # 48 and 32 share (align_class=16, pow2_bucket=6); 48 warms, 32 skips per group.
+    # 64 and 48 share (align_class=16, interval=(32..64]); 64 warms, 48 skips per group.
     groups = [
         dict(
             uniform_token_count=2,
@@ -1622,7 +1629,7 @@ def test_full_warmup_separates_structural_dimensions(monkeypatch):
             **group,
         )
         for group in groups
-        for num_tokens in (48, 32)
+        for num_tokens in (64, 48)
     ]
     manager = _make_warmup_test_manager(monkeypatch, full_descs=descs)
     manager.ubatch_runner = MagicMock(capture_stream=MagicMock())
@@ -1631,7 +1638,7 @@ def test_full_warmup_separates_structural_dimensions(monkeypatch):
 
     assert len(captured) == len(descs) == 10
     assert len(warmed) == len(groups) == 5
-    assert all(d.num_tokens == 48 for d in warmed)
+    assert all(d.num_tokens == 64 for d in warmed)
 
 
 def test_full_warmup_release_graphs_resets_regimes(monkeypatch):
@@ -1641,19 +1648,19 @@ def test_full_warmup_release_graphs_resets_regimes(monkeypatch):
         BatchExecutionDescriptor(
             cg_mode=CUDAGraphMode.FULL, num_tokens=t, num_reqs=t, uniform_token_count=1
         )
-        for t in (48, 32)
+        for t in (64, 48)
     ]
     manager = _make_warmup_test_manager(monkeypatch, full_descs=descs)
 
     warmed_first, _, _ = _capture_and_record(manager)
-    assert [d.num_tokens for d in warmed_first] == [48]
+    assert [d.num_tokens for d in warmed_first] == [64]
 
     manager.release_graphs()
     assert manager._warmed_full_regimes == set()
 
     warmed_second, captured_second, _ = _capture_and_record(manager)
-    assert [d.num_tokens for d in warmed_second] == [48]
-    assert [d.num_tokens for d in captured_second] == [48, 32]
+    assert [d.num_tokens for d in warmed_second] == [64]
+    assert [d.num_tokens for d in captured_second] == [64, 48]
 
 
 def test_full_warmup_all_env_var_restores_warm_all(monkeypatch):
@@ -1666,13 +1673,13 @@ def test_full_warmup_all_env_var_restores_warm_all(monkeypatch):
         BatchExecutionDescriptor(
             cg_mode=CUDAGraphMode.FULL, num_tokens=t, num_reqs=t, uniform_token_count=1
         )
-        for t in (48, 32)
+        for t in (64, 48)
     ]
     manager = _make_warmup_test_manager(monkeypatch, full_descs=descs)
     warmed, captured, _ = _capture_and_record(manager)
 
-    assert [d.num_tokens for d in warmed] == [48, 32]
-    assert [d.num_tokens for d in captured] == [48, 32]
+    assert [d.num_tokens for d in warmed] == [64, 48]
+    assert [d.num_tokens for d in captured] == [64, 48]
 
 
 def test_full_warmup_zero_warmups_and_piecewise_preserved(monkeypatch):
@@ -1683,13 +1690,13 @@ def test_full_warmup_zero_warmups_and_piecewise_preserved(monkeypatch):
         BatchExecutionDescriptor(
             cg_mode=CUDAGraphMode.PIECEWISE, num_tokens=t, num_reqs=None
         )
-        for t in (48, 32)
+        for t in (64, 48)
     ]
     full_descs = [
         BatchExecutionDescriptor(
             cg_mode=CUDAGraphMode.FULL, num_tokens=t, num_reqs=t, uniform_token_count=1
         )
-        for t in (48, 32, 8)
+        for t in (64, 48, 8)
     ]
 
     manager_zero = _make_warmup_test_manager(
@@ -1702,7 +1709,7 @@ def test_full_warmup_zero_warmups_and_piecewise_preserved(monkeypatch):
     assert [d for d in warmed_zero if d.cg_mode == CUDAGraphMode.FULL] == []
     assert [
         d.num_tokens for d in warmed_zero if d.cg_mode == CUDAGraphMode.PIECEWISE
-    ] == [48, 32]
+    ] == [64, 48]
     assert len(captured_zero) == len(pw_descs) + len(full_descs)
 
     manager_one = _make_warmup_test_manager(
@@ -1711,8 +1718,8 @@ def test_full_warmup_zero_warmups_and_piecewise_preserved(monkeypatch):
         cudagraph_num_of_warmups=1,
     )
     warmed_pw, captured_pw, _ = _capture_and_record(manager_one)
-    assert [d.num_tokens for d in warmed_pw] == [48, 32]
-    assert [d.num_tokens for d in captured_pw] == [48, 32]
+    assert [d.num_tokens for d in warmed_pw] == [64, 48]
+    assert [d.num_tokens for d in captured_pw] == [64, 48]
 
 
 def test_speculator_full_warmup_separates_speculative_depths(monkeypatch):
@@ -1726,7 +1733,7 @@ def test_speculator_full_warmup_separates_speculative_depths(monkeypatch):
             uniform_token_count=1,
             num_speculative_tokens=k,
         )
-        for t in (48, 32)
+        for t in (64, 48)
         for k in (4, 2)
     ]
     manager = _make_warmup_test_manager(
@@ -1741,4 +1748,4 @@ def test_speculator_full_warmup_separates_speculative_depths(monkeypatch):
         (d.num_tokens, d.num_speculative_tokens)
         for d in warmed
         if isinstance(d, SpeculatorBatchDescriptor)
-    ] == [(48, 4), (48, 2)]
+    ] == [(64, 4), (64, 2)]
