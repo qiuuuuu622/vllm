@@ -18,14 +18,19 @@ streams tokens chunk-by-chunk:
 """
 
 import ctypes
+import hashlib
+import json
 import mmap
 import os
 import platform
+import struct
 import sys
 import tempfile
 import weakref
+import zlib
 from collections.abc import Callable
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -38,8 +43,12 @@ from vllm.distributed import (
     get_dp_group,
     get_engram_dp_group,
     get_engram_dp_size,
+    get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
+    get_world_group,
+    in_single_pp_stage,
     tensor_model_parallel_all_gather,
 )
 from vllm.distributed.device_communicators.shm_broadcast import (
@@ -47,6 +56,7 @@ from vllm.distributed.device_communicators.shm_broadcast import (
     check_shm_free_space,
 )
 from vllm.distributed.parallel_state import GroupCoordinator, in_the_same_node_as
+from vllm.distributed.utils import all_reduce_int
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
@@ -423,6 +433,255 @@ def _hash_ids_kernel(
             tl.store(output + out_offset, hashed, valid[:, None] & (head < num_heads))
 
 
+_ENGRAM_TOKEN_MAP_MAGIC = b"ENGRMAP1"
+_ENGRAM_TOKEN_MAP_CACHE_VERSION = 1
+_ENGRAM_TOKEN_MAP_HEADER_FMT = "<8sIIII"
+_ENGRAM_TOKEN_MAP_HEADER_SIZE = struct.calcsize(_ENGRAM_TOKEN_MAP_HEADER_FMT)
+_TOKENIZER_CACHE_FILENAMES = frozenset(
+    {
+        "added_tokens.json",
+        "chat_template.json",
+        "config.json",
+        "merges.txt",
+        "sentencepiece.bpe.model",
+        "special_tokens_map.json",
+        "spiece.model",
+        "tiktoken.model",
+        "tokenizer.json",
+        "tokenizer.model",
+        "tokenizer_config.json",
+        "vocab.json",
+        "vocab.txt",
+    }
+)
+_TOKENIZER_CACHE_IGNORE_SUFFIXES = (
+    ".safetensors",
+    ".bin",
+    ".pt",
+    ".pth",
+    ".ckpt",
+)
+
+
+def _engram_token_map_cache_path(model_config) -> Path | None:
+    """Stat-validated cache path for a local tokenizer directory, or None."""
+    tokenizer_path = getattr(model_config, "tokenizer", None)
+    if not isinstance(tokenizer_path, (str, os.PathLike)):
+        return None
+    tokenizer_dir = os.fspath(tokenizer_path)
+    if not os.path.isdir(tokenizer_dir):
+        return None
+
+    trust_remote_code = bool(getattr(model_config, "trust_remote_code", False))
+    file_stats: list[tuple[str, int, int]] = []
+    try:
+        with os.scandir(tokenizer_dir) as entries:
+            for entry in entries:
+                name = entry.name
+                lower = name.lower()
+                if lower.endswith(_TOKENIZER_CACHE_IGNORE_SUFFIXES):
+                    continue
+                is_tokenizer_file = (
+                    name in _TOKENIZER_CACHE_FILENAMES
+                    or any(k in lower for k in ("tokenizer", "vocab", "merges"))
+                    or (trust_remote_code and lower.endswith(".py"))
+                )
+                if not is_tokenizer_file:
+                    continue
+                if not entry.is_file(follow_symlinks=True):
+                    continue
+                st = entry.stat(follow_symlinks=True)
+                file_stats.append((name, st.st_size, st.st_mtime_ns))
+    except OSError:
+        return None
+
+    if not file_stats:
+        return None
+    file_stats.sort()
+    payload = {
+        "schema_version": _ENGRAM_TOKEN_MAP_CACHE_VERSION,
+        "tokenizer_dir": os.path.realpath(tokenizer_dir),
+        "revision": getattr(model_config, "revision", None),
+        "trust_remote_code": trust_remote_code,
+        "files": file_stats,
+    }
+    digest = hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()[:32]
+    return Path(envs.VLLM_CACHE_ROOT) / "engram_token_map" / f"{digest}.bin"
+
+
+def _encode_engram_token_map(
+    token_map: list[int] | np.ndarray, vocab_size: int
+) -> bytes:
+    arr = np.asarray(token_map, dtype="<i4")
+    if arr.ndim != 1:
+        raise ValueError(f"Expected 1-D engram token map, got shape {arr.shape}")
+    body = arr.tobytes()
+    header = struct.pack(
+        _ENGRAM_TOKEN_MAP_HEADER_FMT,
+        _ENGRAM_TOKEN_MAP_MAGIC,
+        _ENGRAM_TOKEN_MAP_CACHE_VERSION,
+        vocab_size,
+        arr.size,
+        zlib.crc32(body) & 0xFFFFFFFF,
+    )
+    return header + body
+
+
+def _decode_engram_token_map(raw: bytes) -> tuple[np.ndarray, int] | None:
+    if len(raw) < _ENGRAM_TOKEN_MAP_HEADER_SIZE:
+        return None
+    magic, version, vocab_size, num_tokens, expected_crc = struct.unpack(
+        _ENGRAM_TOKEN_MAP_HEADER_FMT, raw[:_ENGRAM_TOKEN_MAP_HEADER_SIZE]
+    )
+    if magic != _ENGRAM_TOKEN_MAP_MAGIC or version != _ENGRAM_TOKEN_MAP_CACHE_VERSION:
+        return None
+    body = raw[_ENGRAM_TOKEN_MAP_HEADER_SIZE:]
+    if len(body) != num_tokens * 4:
+        return None
+    if (zlib.crc32(body) & 0xFFFFFFFF) != expected_crc:
+        return None
+    arr = np.frombuffer(body, dtype="<i4").astype(np.int32, copy=True)
+    return arr, int(vocab_size)
+
+
+def _load_engram_token_map_cache(
+    cache_path: Path | None,
+) -> tuple[np.ndarray, int] | None:
+    if cache_path is None:
+        return None
+    try:
+        raw = cache_path.read_bytes()
+    except OSError:
+        return None
+    return _decode_engram_token_map(raw)
+
+
+def _save_engram_token_map_cache(cache_path: Path, raw: bytes) -> None:
+    tmp_path: str | None = None
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(
+            dir=cache_path.parent,
+            prefix=f".{cache_path.name}.",
+            suffix=".tmp",
+        )
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw)
+        os.replace(tmp_path, cache_path)
+        tmp_path = None
+    except OSError as exc:
+        logger.debug("Could not write engram token map cache %s: %s", cache_path, exc)
+    finally:
+        if tmp_path is not None:
+            with suppress(OSError):
+                os.unlink(tmp_path)
+
+
+def _build_engram_token_map(model_config) -> tuple[np.ndarray, int]:
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(
+        model_config.tokenizer,
+        trust_remote_code=model_config.trust_remote_code,
+        revision=model_config.revision,
+    )
+    token_map, vocab_size = build_compressed_token_map(tokenizer)
+    return np.asarray(token_map, dtype=np.int32), vocab_size
+
+
+def _get_engram_token_map_broadcast_group() -> GroupCoordinator | None:
+    """Return a distributed group whose members all enter `NgramHashState.__init__`.
+
+    Under PP=1 every rank in the world group owns the engram layers; under PP>1
+    only stages owning an engram layer instantiate `NgramHashState`, so narrow
+    the collective to the TP group (confined to one pipeline stage).
+    """
+    if not torch.distributed.is_initialized():
+        return None
+    use_tp = False
+    with suppress(AssertionError):
+        pp = get_pp_group()
+        use_tp = pp.world_size > 1 or in_single_pp_stage()
+    group: GroupCoordinator | None = None
+    if use_tp:
+        with suppress(AssertionError):
+            group = get_tp_group()
+    else:
+        with suppress(AssertionError):
+            group = get_world_group()
+        if group is None:
+            with suppress(AssertionError):
+                group = get_tp_group()
+    if group is None or group.world_size <= 1:
+        return None
+    return group
+
+
+def _load_or_build_engram_token_map(
+    model_config,
+) -> tuple[np.ndarray, int, bool]:
+    cache_path = _engram_token_map_cache_path(model_config)
+    group = _get_engram_token_map_broadcast_group()
+
+    if group is None:
+        cached = _load_engram_token_map_cache(cache_path)
+        if cached is not None:
+            return cached[0], cached[1], True
+        token_map, vocab_size = _build_engram_token_map(model_config)
+        if cache_path is not None:
+            _save_engram_token_map_cache(
+                cache_path, _encode_engram_token_map(token_map, vocab_size)
+            )
+        return token_map, vocab_size, False
+
+    cpu_group = getattr(group, "cpu_group", None)
+    cached = _load_engram_token_map_cache(cache_path)
+    if (
+        cpu_group is not None
+        and all_reduce_int(cpu_group, int(cached is not None)) == 1
+    ):
+        assert cached is not None
+        return cached[0], cached[1], True
+
+    is_src = group.rank_in_group == 0
+    src_error: BaseException | None = None
+    payload: tuple[bool, bytes | str] | None = None
+    if is_src:
+        try:
+            if cached is not None:
+                raw = _encode_engram_token_map(cached[0], cached[1])
+            else:
+                token_map, vocab_size = _build_engram_token_map(model_config)
+                raw = _encode_engram_token_map(token_map, vocab_size)
+                if cache_path is not None:
+                    _save_engram_token_map_cache(cache_path, raw)
+            payload = (True, raw)
+        except Exception as exc:
+            src_error = exc
+            payload = (False, f"{type(exc).__name__}: {exc}")
+
+    ok, data = group.broadcast_object(payload, src=0)
+    if not ok:
+        if src_error is not None:
+            raise src_error
+        raise RuntimeError(f"Failed to build engram token map on rank 0: {data}")
+    assert isinstance(data, bytes)
+    decoded = _decode_engram_token_map(data)
+    if decoded is None:
+        raise RuntimeError("Corrupted engram token map received from rank 0")
+    if (
+        not is_src
+        and cached is None
+        and cache_path is not None
+        and getattr(group, "local_rank", -1) == 0
+        and not cache_path.is_file()
+    ):
+        _save_engram_token_map_cache(cache_path, data)
+    return decoded[0], decoded[1], cached is not None
+
+
 class NgramHashState(nn.Module):
     """Maps each position to the hash ids of the n-grams ending there.
 
@@ -441,14 +700,9 @@ class NgramHashState(nn.Module):
         self.lookback_depth: int = layout.max_ngram_size - 1
 
         model_config = vllm_config.model_config
-        from transformers import AutoTokenizer
-
-        tokenizer = AutoTokenizer.from_pretrained(
-            model_config.tokenizer,
-            trust_remote_code=model_config.trust_remote_code,
-            revision=model_config.revision,
+        token_map, vocab_size, from_cache = _load_or_build_engram_token_map(
+            model_config
         )
-        token_map, vocab_size = build_compressed_token_map(tokenizer)
         if vocab_size != layout.compressed_vocab_size:
             raise ValueError(
                 f"Compressed vocab size mismatch: built {vocab_size} from the "
@@ -456,7 +710,7 @@ class NgramHashState(nn.Module):
                 "every hash multiplier derives from it, so the engram tables "
                 "would be silently rehashed."
             )
-        self.pad_id = token_map[layout.pad_token_id]
+        self.pad_id = int(token_map[layout.pad_token_id])
         multipliers = compute_hash_multipliers(
             layout.layer_ids, layout.max_ngram_size, vocab_size
         )
@@ -467,7 +721,8 @@ class NgramHashState(nn.Module):
         self.register_buffer("offsets", layout.offsets, persistent=False)
         self.register_buffer("multipliers", multipliers, persistent=False)
         logger.info(
-            "Built engram token map (%d -> %d ids) for layers %s",
+            "%s engram token map (%d -> %d ids) for layers %s",
+            "Loaded cached" if from_cache else "Built",
             len(token_map),
             vocab_size,
             layout.layer_ids,
