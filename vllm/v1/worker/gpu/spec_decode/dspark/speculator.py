@@ -206,11 +206,13 @@ class DSparkSpeculator(DFlashSpeculator):
         if info is None:
             return None
         reason = None
+        sample_sequential = getattr(self.model, "sample_sequential", None)
         if self._draft_topk is not None:
             reason = "top-k Markov sampling is not supported"
-        elif hasattr(self.model, "sample_sequential") or hasattr(
-            self.model, "sample_markov_chain"
-        ):
+        elif (
+            sample_sequential is not None
+            and not getattr(sample_sequential, "supports_vocab_sharded", False)
+        ) or hasattr(self.model, "sample_markov_chain"):
             reason = "the draft model samples its own full-vocabulary Markov chain"
         elif hasattr(self.model, "apply_output_logit_transform"):
             reason = "the draft model transforms its full-vocabulary logits"
