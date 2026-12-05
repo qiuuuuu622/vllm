@@ -78,6 +78,8 @@ class _FakeLinearWithGemvAndPacked(nn.Module):
 
 
 class _FakePlainModule(nn.Module):
+    extra_buf: torch.Tensor
+
     def __init__(self) -> None:
         super().__init__()
         self.weight = nn.Parameter(torch.randn(16, 16), requires_grad=False)
@@ -127,10 +129,13 @@ def test_weight_prefetch_selects_gemv_vs_b12x_packed(
     assert linear.decode_gemv.scales.data_ptr() not in packed_ptrs
 
     # Plain modules exclude stale _decode_gemv_* buffers in both modes.
+    blocks_buf = plain._buffers[_DECODE_GEMV_BLOCKS_BUFFER]
+    scales_buf = plain._buffers[_DECODE_GEMV_SCALES_BUFFER]
+    assert blocks_buf is not None and scales_buf is not None
     assert plain.weight.data_ptr() in packed_ptrs
     assert plain.extra_buf.data_ptr() in packed_ptrs
-    assert plain._buffers[_DECODE_GEMV_BLOCKS_BUFFER].data_ptr() not in packed_ptrs
-    assert plain._buffers[_DECODE_GEMV_SCALES_BUFFER].data_ptr() not in packed_ptrs
+    assert blocks_buf.data_ptr() not in packed_ptrs
+    assert scales_buf.data_ptr() not in packed_ptrs
 
 
 def test_weight_prefetch_launch_routes_gemv_and_packed_tables(
@@ -323,8 +328,9 @@ def test_sharded_engram_mxfp8_scale_and_weight_loading_matches_tp1(
                 return_bias=False,
                 params_dtype=torch.bfloat16,
             )
-        wkv.weight.weight_loader(wkv.weight, full_weight)
-        local_out = x @ wkv.weight.T
+        weight = wkv.get_parameter("weight")
+        wkv.weight_loader(weight, full_weight)
+        local_out = x @ weight.T
         torch.testing.assert_close(
             local_out,
             ref_out[:, :, rank].reshape(5, (hc_mult + 1) * width),
