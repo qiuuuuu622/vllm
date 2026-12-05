@@ -665,6 +665,12 @@ class DeepseekV4DecoderLayer(nn.Module):
                 engram_config = vllm_config.engram_config
                 if engram_config and engram_config.peer_group_store is not None:
                     from .ops.engram_pool import PoolEngram as engram_cls
+                shard_wkv_gate = (
+                    engram_cls is Engram
+                    and envs.VLLM_DSV41_ENGRAM_SHARD_WKV
+                    and current_platform.is_cuda()
+                    and current_platform.is_device_capability_family(120)
+                )
                 self.engram = engram_cls(
                     config,
                     vllm_config.quant_config,
@@ -674,6 +680,7 @@ class DeepseekV4DecoderLayer(nn.Module):
                     prefix=f"{prefix}.engram",
                     prefetch_stream=engram_prefetch_stream,
                     row_parallel_wkv=True,
+                    shard_wkv_gate=shard_wkv_gate,
                 )
 
         self.rms_norm_eps = config.rms_norm_eps
@@ -714,18 +721,21 @@ class DeepseekV4DecoderLayer(nn.Module):
             from .ops.weight_prefetch import LayerWeightPrefetch
 
             attn = self.attn
+            attention_modules: list[nn.Module | None] = [
+                attn.fused_wqa_wkv,
+                attn.compressor,
+                attn.indexer,
+                attn.q_norm,
+                attn.kv_norm,
+                attn.wq_b,
+                attn.wo_a,
+                attn.wo_b,
+            ]
+            if self.engram is not None and self.engram.kv_shards > 1:
+                attention_modules.insert(0, self.engram.wkv)
             # In the order a step reads them.
             self.weight_prefetch = LayerWeightPrefetch(
-                [
-                    attn.fused_wqa_wkv,
-                    attn.compressor,
-                    attn.indexer,
-                    attn.q_norm,
-                    attn.kv_norm,
-                    attn.wq_b,
-                    attn.wo_a,
-                    attn.wo_b,
-                ],
+                attention_modules,
                 [self.ffn.gate, self.ffn.shared_experts],
             )
         # The attention output's all-reduce runs in the second boundary instead
@@ -924,7 +934,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         ):
             prefetch = None
         if prefetch is not None:
-            prefetch.launch("attention")
+            prefetch.launch("attention", positions.shape[0])
         mhc_stream = self.mhc_stream
         if mhc_stream is not None and (
             in_piecewise_cudagraph()
@@ -1067,7 +1077,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         if mhc_stream is not None:
             torch.cuda.current_stream().wait_stream(mhc_stream)
         if prefetch is not None:
-            prefetch.launch("ffn")
+            prefetch.launch("ffn", positions.shape[0])
         residual, post_mix, res_mix, x, ffn_pre, _ = mhc_shifted_post_pre(
             x,
             residual,

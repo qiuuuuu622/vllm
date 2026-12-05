@@ -38,6 +38,7 @@ def prefetchable(engram: Engram) -> bool:
         engram._prefetch_stream is not None
         and engram._prefetch_done is not None
         and engram._batch is None
+        and engram.kv_shards == 1
         and engram.embed_tokens.dp_size == 1
         and not engram.use_sequence_parallel
         and isinstance(kernel, FlashInferCutedslMxfp8LinearKernel)
