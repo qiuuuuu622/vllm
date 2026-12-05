@@ -4459,8 +4459,10 @@ class Scheduler(SchedulerInterface):
         # its window, or of a failed load, which may have lost it; the replay
         # covers the last token. Otherwise a full prompt hit re-computes that
         # token so the next one can be sampled.
-        boundary_loaded = not load_failed and self._load_restores_encoder_boundary(
-            request
+        boundary_loaded = (
+            not load_failed
+            and bool(getattr(self, "encoder_boundary_group_ids", ()))
+            and self._load_restores_encoder_boundary(request)
         )
         request.boundary_replay_end = (
             request.num_computed_tokens if boundary_loaded else 0
