@@ -297,6 +297,8 @@ if TYPE_CHECKING:
     VLLM_MOONCAKE_STORE_SELECTIVE_LEASE: bool = False
     VLLM_MOONCAKE_LOAD_RECV_THREADS: int = 1
     VLLM_MOONCAKE_DISK_STAGING_USABLE_RATIO: float = 0.9
+    VLLM_MOONCAKE_SAVED_KEY_CACHE_MAX_ENTRIES: int = 262144
+    VLLM_MOONCAKE_SAVED_KEY_CACHE_TTL_S: float = 300.0
     MOONCAKE_PREFERRED_SEGMENT: str | None = None
     MOONCAKE_REQUESTER_LOCAL_HOSTNAME: str | None = None
     VLLM_MAX_TOKENS_PER_EXPERT_FP4_MOE: int = 163840
@@ -2084,6 +2086,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_MOONCAKE_DISK_STAGING_USABLE_RATIO": lambda: float(
         os.getenv("VLLM_MOONCAKE_DISK_STAGING_USABLE_RATIO", "0.9")
     ),
+    # Maximum entries in the per-rank Mooncake confirmed-saved key LRU cache.
+    # Set to <= 0 to disable local deduplication before save_exists RPCs.
+    "VLLM_MOONCAKE_SAVED_KEY_CACHE_MAX_ENTRIES": lambda: int(
+        os.getenv("VLLM_MOONCAKE_SAVED_KEY_CACHE_MAX_ENTRIES", "262144")
+    ),
+    # TTL in seconds for entries in the per-rank Mooncake confirmed-saved key
+    # cache. Set to <= 0 to disable local deduplication before save_exists RPCs.
+    "VLLM_MOONCAKE_SAVED_KEY_CACHE_TTL_S": lambda: float(
+        os.getenv("VLLM_MOONCAKE_SAVED_KEY_CACHE_TTL_S", "300.0")
+    ),
     # Pin this rank to a specific owner segment ("host:port").
     "MOONCAKE_PREFERRED_SEGMENT": lambda: os.getenv("MOONCAKE_PREFERRED_SEGMENT"),
     # Override the hostname the rank registers as a Mooncake requester.
@@ -2919,6 +2931,8 @@ def compile_factors() -> dict[str, object]:
         "VLLM_MOONCAKE_CONNECTOR_TIMEOUT",
         "VLLM_MOONCAKE_LOAD_RECV_THREADS",
         "VLLM_MOONCAKE_DISK_STAGING_USABLE_RATIO",
+        "VLLM_MOONCAKE_SAVED_KEY_CACHE_MAX_ENTRIES",
+        "VLLM_MOONCAKE_SAVED_KEY_CACHE_TTL_S",
         "VLLM_MOONCAKE_STORE_SELECTIVE_LEASE",
         "VLLM_MOONCAKE_STORE_TIER_LOG",
         "VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES",

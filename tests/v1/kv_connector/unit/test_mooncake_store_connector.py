@@ -751,7 +751,18 @@ def test_scheduler_reset_store_returns_client_reset_result():
         sched = scheduler.MooncakeStoreScheduler(vllm_config, kv_cache_config)
 
     mock_client_cls.return_value.reset.return_value = True
+    assert sched._store_reset_epoch == 0
     assert sched.reset_store() is True
+    assert sched._store_reset_epoch == 1
+    meta = sched.build_connector_meta(
+        SimpleNamespace(
+            finished_req_ids=set(),
+            preempted_req_ids=set(),
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=SimpleNamespace(req_ids=[]),
+        )
+    )
+    assert meta.store_reset_epoch == 1
     mock_client_cls.return_value.reset.assert_called_once_with()
 
 
@@ -771,6 +782,7 @@ def test_scheduler_reset_store_handles_rpc_exception():
 
     mock_client_cls.return_value.reset.side_effect = RuntimeError("rpc timed out")
     assert sched.reset_store() is False
+    assert sched._store_reset_epoch == 0
 
 
 @pytest.fixture

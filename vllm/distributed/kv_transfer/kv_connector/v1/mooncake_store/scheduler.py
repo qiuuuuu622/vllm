@@ -155,6 +155,7 @@ class MooncakeStoreScheduler:
 
     boundary_state_offload_stride: int = 0
     _save_partial_tail: bool = False
+    _store_reset_epoch: int = 0
 
     def __init__(
         self,
@@ -271,6 +272,7 @@ class MooncakeStoreScheduler:
         self._load_failed_req_ids: set[str] = set()
         self._finished_partial_tail_metas: dict[str, ReqMeta] = {}
         self._finished_lookahead_metas: dict[str, ReqMeta] = {}
+        self._store_reset_epoch = 0
 
     def bind_gpu_block_pool(self, gpu_block_pool: BlockPool) -> None:
         self._gpu_block_pool = gpu_block_pool
@@ -684,6 +686,7 @@ class MooncakeStoreScheduler:
         meta = MooncakeStoreConnectorMetadata(
             self._unfinished_request_ids,
             preempted_ids,
+            store_reset_epoch=self._store_reset_epoch,
         )
 
         # Handle new requests
@@ -1205,6 +1208,7 @@ class MooncakeStoreScheduler:
         try:
             ok = self.client.reset()
             if ok:
+                self._store_reset_epoch += 1
                 if self._store_coord is not None:
                     self._store_coord.reset_prefixes()
                 logger.info("Mooncake store reset via remove_all succeeded.")
