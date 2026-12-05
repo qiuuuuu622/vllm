@@ -1,11 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""CPU unit tests for SM120 decode L2 weight prefetch and sharded Engram gate."""
+"""CPU unit tests for SM120 hidden-dim TP sharded Engram.wkv gate."""
 
 from __future__ import annotations
 
-from contextlib import nullcontext
-from dataclasses import dataclass
 from types import SimpleNamespace
 
 import pytest
@@ -19,11 +17,6 @@ from vllm.distributed import parallel_state
 from vllm.distributed.device_communicators.flashinfer_pcie_ipc_all_reduce import (
     all_gather_widths,
 )
-from vllm.model_executor.kernels.linear.decode_gemv import (
-    _DECODE_GEMV_BLOCKS_BUFFER,
-    _DECODE_GEMV_SCALES_BUFFER,
-)
-from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
@@ -34,161 +27,10 @@ from vllm.models.deepseek_v41.amd import engram as rocm_engram_ops
 from vllm.models.deepseek_v41.amd.engram import RocmEngram
 from vllm.models.deepseek_v41.common import engram as engram_ops
 from vllm.models.deepseek_v41.common.engram import ROW_PARALLEL_WKV_MAX_ROWS, Engram
-from vllm.models.deepseek_v41.nvidia.ops import weight_prefetch as wp
-from vllm.models.deepseek_v41.nvidia.ops.weight_prefetch import (
-    GEMV_MAX_ROWS,
-    LayerWeightPrefetch,
-)
 from vllm.models.deepseek_v41.nvidia.specialized_decode.engram.prefetch import (
     prefetchable,
 )
 from vllm.platforms import current_platform
-
-
-@dataclass
-class _FakePackedLeaf:
-    values: torch.Tensor
-    scales: torch.Tensor
-
-
-@dataclass
-class _FakePackedWeight:
-    weight: _FakePackedLeaf
-    out_features: int
-
-
-class _FakeLinearWithGemvAndPacked(nn.Module):
-    def __init__(self) -> None:
-        super().__init__()
-        self.weight = nn.Parameter(torch.empty(0), requires_grad=False)
-        self.bias = nn.Parameter(torch.randn(16), requires_grad=False)
-        gemv_blocks = torch.randn(32, 32)
-        gemv_scales = torch.randn(32, 2)
-        packed_vals = torch.randn(64, 32)
-        packed_scales = torch.randn(64, 2)
-        self.register_buffer(_DECODE_GEMV_BLOCKS_BUFFER, gemv_blocks, persistent=False)
-        self.register_buffer(_DECODE_GEMV_SCALES_BUFFER, gemv_scales, persistent=False)
-        self.register_buffer("_b12x_mxfp8_packed_weight__values", packed_vals, False)
-        self.register_buffer("_b12x_mxfp8_packed_weight__scales", packed_scales, False)
-        self.decode_gemv = SimpleNamespace(blocks=gemv_blocks, scales=gemv_scales)
-        self.b12x_mxfp8_packed_weight = _FakePackedWeight(
-            weight=_FakePackedLeaf(values=packed_vals, scales=packed_scales),
-            out_features=64,
-        )
-
-
-class _FakePlainModule(nn.Module):
-    extra_buf: torch.Tensor
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.weight = nn.Parameter(torch.randn(16, 16), requires_grad=False)
-        self.register_buffer("extra_buf", torch.randn(8, 8), persistent=False)
-        self.register_buffer(_DECODE_GEMV_BLOCKS_BUFFER, torch.randn(4, 4), False)
-        self.register_buffer(_DECODE_GEMV_SCALES_BUFFER, torch.randn(4, 1), False)
-
-
-class _FakeRoutedExperts(RoutedExperts):
-    def __init__(self) -> None:
-        nn.Module.__init__(self)
-        self.weight = nn.Parameter(torch.randn(16, 16), requires_grad=False)
-
-
-def _patch_cpu_cuda_tensor_filter(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(wp, "_in_device_memory", lambda _addr: True)
-    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _self: True))
-
-
-def test_weight_prefetch_selects_gemv_vs_b12x_packed(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _patch_cpu_cuda_tensor_filter(monkeypatch)
-    linear = _FakeLinearWithGemvAndPacked()
-    plain = _FakePlainModule()
-    routed = _FakeRoutedExperts()
-
-    gemv_tensors = list(wp._resident([linear, plain, routed], prefer_decode_gemv=True))
-    packed_tensors = list(
-        wp._resident([linear, plain, routed], prefer_decode_gemv=False)
-    )
-
-    gemv_ptrs = {t.data_ptr() for t in gemv_tensors}
-    packed_ptrs = {t.data_ptr() for t in packed_tensors}
-
-    # GEMV mode prefetches decode_gemv copies (not b12x packed weights or routed).
-    assert linear.decode_gemv.blocks.data_ptr() in gemv_ptrs
-    assert linear.decode_gemv.scales.data_ptr() in gemv_ptrs
-    assert linear.b12x_mxfp8_packed_weight.weight.values.data_ptr() not in gemv_ptrs
-    assert routed.weight.data_ptr() not in gemv_ptrs
-
-    # Packed mode prefetches b12x packed weights + bias (not decode_gemv buffers).
-    assert linear.b12x_mxfp8_packed_weight.weight.values.data_ptr() in packed_ptrs
-    assert linear.b12x_mxfp8_packed_weight.weight.scales.data_ptr() in packed_ptrs
-    assert linear.bias.data_ptr() in packed_ptrs
-    assert linear.decode_gemv.blocks.data_ptr() not in packed_ptrs
-    assert linear.decode_gemv.scales.data_ptr() not in packed_ptrs
-
-    # Plain modules exclude stale _decode_gemv_* buffers in both modes.
-    blocks_buf = plain._buffers[_DECODE_GEMV_BLOCKS_BUFFER]
-    scales_buf = plain._buffers[_DECODE_GEMV_SCALES_BUFFER]
-    assert blocks_buf is not None and scales_buf is not None
-    assert plain.weight.data_ptr() in packed_ptrs
-    assert plain.extra_buf.data_ptr() in packed_ptrs
-    assert blocks_buf.data_ptr() not in packed_ptrs
-    assert scales_buf.data_ptr() not in packed_ptrs
-
-
-def test_weight_prefetch_launch_routes_gemv_and_packed_tables(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _patch_cpu_cuda_tensor_filter(monkeypatch)
-    linear = _FakeLinearWithGemvAndPacked()
-    plain = _FakePlainModule()
-
-    launches: list[tuple[str, int]] = []
-
-    class _FakeL2Prefetch:
-        def __init__(self, tensors, device) -> None:
-            self.tensors = list(tensors)
-            self.device = device
-            self.nbytes = sum(t.numel() * t.element_size() for t in self.tensors)
-            self.tag = f"n={len(self.tensors)},b={self.nbytes}"
-
-        def launch(self) -> None:
-            launches.append((self.tag, self.nbytes))
-
-    class _FakeStream:
-        def wait_stream(self, _other) -> None:
-            pass
-
-    monkeypatch.setattr(wp, "L2Prefetch", _FakeL2Prefetch)
-    monkeypatch.setattr(wp, "_side_stream", lambda _dev: _FakeStream())
-    monkeypatch.setattr(wp, "current_stream", lambda: _FakeStream())
-    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    monkeypatch.setattr(torch.cuda, "stream", lambda _s: nullcontext())
-    monkeypatch.setenv("VLLM_DSV41_L2_PREFETCH_MAX_ROWS", "288")
-
-    prefetch = LayerWeightPrefetch([linear], [plain])
-    assert prefetch.max_rows == 288
-
-    prefetch.launch("attention", GEMV_MAX_ROWS)
-    prefetch.launch("attention", GEMV_MAX_ROWS + 1)
-    prefetch.launch("ffn", GEMV_MAX_ROWS)
-    prefetch.launch("ffn", GEMV_MAX_ROWS + 1)
-
-    assert prefetch.tables is not None and prefetch.packed_tables is not None
-    # Attention has distinct gemv vs b12x packed tables; plain ffn deduplicates.
-    assert prefetch.tables["attention"] is not prefetch.packed_tables["attention"]
-    assert prefetch.tables["ffn"] is prefetch.packed_tables["ffn"]
-    assert launches[0][1] == prefetch.tables["attention"].nbytes
-    assert launches[1][1] == prefetch.packed_tables["attention"].nbytes
-    assert launches[0][1] != launches[1][1]
-    assert launches[2] == launches[3]
-
-    # Env override to 0 disables prefetch without changing construction.
-    monkeypatch.setenv("VLLM_DSV41_L2_PREFETCH_MAX_ROWS", "0")
-    assert LayerWeightPrefetch([linear], [plain]).max_rows == 0
 
 
 def _make_vllm_config(monkeypatch: pytest.MonkeyPatch) -> VllmConfig:
@@ -478,10 +320,8 @@ def test_sharded_gate_packed_algebraic_equivalence() -> None:
 
 
 def test_env_knobs_in_compile_factors(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("VLLM_DSV41_L2_PREFETCH_MAX_ROWS", "128")
     monkeypatch.setenv("VLLM_DSV41_ENGRAM_SHARD_WKV", "0")
     factors = envs.compile_factors()
-    assert factors["VLLM_DSV41_L2_PREFETCH_MAX_ROWS"] == 128
     assert factors["VLLM_DSV41_ENGRAM_SHARD_WKV"] is False
     # Touch engram_ops import so module-level Triton kernels stay importable.
     assert engram_ops._engram_gate_partials_kernel is not None

@@ -220,7 +220,6 @@ if TYPE_CHECKING:
     VLLM_DSV41_TOKEN_PARALLEL: bool = False
     VLLM_DSV41_TOKEN_PARALLEL_MIN_TOKENS: int | None = None
     VLLM_DSV41_MXFP8_KV: bool = False
-    VLLM_DSV41_L2_PREFETCH_MAX_ROWS: int = 288
     VLLM_DSV41_ENGRAM_SHARD_WKV: bool = True
     VLLM_MHC_TILELANG_L2_CHUNK_TOKENS: int = 0
     VLLM_STRICT_QUANT_SCHEME: bool = False
@@ -1941,13 +1940,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # instead of the V4 ones (584 B); `--kv-cache-dtype nvfp4_ds_mla` always
     # does. Prefill and decode engines that share KV must agree.
     "VLLM_DSV41_MXFP8_KV": lambda: bool(int(os.getenv("VLLM_DSV41_MXFP8_KV", "0"))),
-    # SM120: maximum decode rows that prefetch DeepSeek-V4.1 layer weights into
-    # L2 during the mHC boundary all-reduces. Rows up to `SM12X_DECODE_GEMV.max_rows`
-    # prefetch the FP8 GEMV copy; larger decode steps up to this cap prefetch the
-    # b12x packed weights. Set to 0 to disable L2 prefetch.
-    "VLLM_DSV41_L2_PREFETCH_MAX_ROWS": lambda: int(
-        os.getenv("VLLM_DSV41_L2_PREFETCH_MAX_ROWS", "288")
-    ),
     # SM120: shard DeepSeek-V4.1 `Engram.wkv` along the hidden dimension across TP
     # ranks (`MergedColumnParallelLinear`) and all-gather only each rank's value
     # slice plus FP32 gate partial sums instead of replicating the full projection.
