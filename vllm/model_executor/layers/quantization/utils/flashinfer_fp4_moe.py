@@ -284,8 +284,11 @@ def prepare_nvfp4_moe_layer_for_flashinfer_cutedsl(
                     freed / (1024**3),
                 )
 
-    w13_scale = swizzle_blockscale(w13_scale)
+    # Swizzle the smaller w2_scale before w13_scale so freeing padded w13_scale
+    # cannot be split by the smaller swizzled w2_scale allocation inside
+    # PyTorch's caching allocator.
     w2_scale = swizzle_blockscale(w2_scale)
+    w13_scale = swizzle_blockscale(w13_scale)
 
     return (
         w13,
@@ -343,8 +346,11 @@ def prepare_nvfp4_moe_layer_for_flashinfer_cutedsl_sm12x(
     )
     layer.moe_config.intermediate_size_per_partition = padded_intermediate
 
-    w13_scale = swizzle_blockscale(w13_scale)
+    # Swizzle the smaller w2_scale before w13_scale so freeing padded w13_scale
+    # cannot be split by the smaller swizzled w2_scale allocation inside
+    # PyTorch's caching allocator.
     w2_scale = swizzle_blockscale(w2_scale)
+    w13_scale = swizzle_blockscale(w13_scale)
 
     return (
         w13,

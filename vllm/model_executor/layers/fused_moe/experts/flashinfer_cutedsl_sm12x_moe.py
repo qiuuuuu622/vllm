@@ -105,7 +105,7 @@ def _slice_specs(
     return views
 
 
-@triton.jit
+@triton.jit(do_not_specialize=("total_pairs",))
 def _scatter_prequant_nvfp4_kernel(
     x_q_ptr,
     x_sf_ptr,

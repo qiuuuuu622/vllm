@@ -1255,3 +1255,135 @@ def test_sm12x_prepare_pads_288_to_384_exact_algebraic_parity(
     ref_unpadded = _run_expert_ref(w13, w13_scale, w2, w2_scale, inter)
     ref_padded = _run_expert_ref(pw13, pw13_sf_lin, pw2, pw2_sf_lin, padded_inter)
     assert torch.equal(ref_padded, ref_unpadded)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("inter", "expect_padded", "expect_empty_cache_calls"),
+    [
+        (288, True, 1),
+        (256, False, 0),
+    ],
+)
+def test_nvfp4_process_weights_releases_old_unpadded_storage_and_empties_cache(
+    inter: int,
+    expect_padded: bool,
+    expect_empty_cache_calls: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Padding `288 -> 384` in `ModelOptNvFp4FusedMoE.process_weights_after_loading`
+    must drop all references to old unpadded weight tensors, swizzle the smaller
+    `w2_scale` before `w13_scale`, and call `torch.accelerator.empty_cache()`
+    per layer (while in-place aligned layers skip `empty_cache()`)."""
+    import gc
+    import weakref
+
+    from vllm.model_executor.layers.fused_moe import config as moe_config_mod
+    from vllm.model_executor.layers.fused_moe.oracle import nvfp4 as nvfp4_oracle
+    from vllm.model_executor.layers.quantization.modelopt import (
+        ModelOptNvFp4FusedMoE,
+    )
+    from vllm.model_executor.layers.quantization.utils import (
+        flashinfer_fp4_moe as fi_fp4_mod,
+    )
+
+    swizzle_nbytes: list[int] = []
+
+    def _recording_swizzle(scale: torch.Tensor) -> torch.Tensor:
+        swizzle_nbytes.append(scale.numel() * scale.element_size())
+        return _swizzle_blockscale_cpu(scale)
+
+    empty_cache_calls = 0
+
+    def _recording_empty_cache() -> None:
+        nonlocal empty_cache_calls
+        empty_cache_calls += 1
+
+    monkeypatch.setattr(fi_fp4_mod, "swizzle_blockscale", _recording_swizzle)
+    monkeypatch.setattr(moe_config_mod.current_platform, "is_cuda_alike", lambda: True)
+    monkeypatch.setattr(
+        nvfp4_oracle,
+        "current_platform",
+        types.SimpleNamespace(
+            is_cuda=lambda: True,
+            is_device_capability_family=lambda f: f == 120,
+        ),
+    )
+    monkeypatch.setattr(torch.accelerator, "empty_cache", _recording_empty_cache)
+
+    e, h = 2, 256
+    moe_config = _make_moe_config(
+        num_experts=e,
+        topk=1,
+        hidden_dim=h,
+        inter_dim=inter,
+        activation=MoEActivation.SILU,
+    )
+    layer = torch.nn.Module()
+    layer.activation = MoEActivation.SILU
+    layer.moe_config = moe_config
+    layer.w13_weight = torch.nn.Parameter(
+        torch.randint(0, 256, (e, 2 * inter, h // 2), dtype=torch.uint8),
+        requires_grad=False,
+    )
+    layer.w13_weight_scale = torch.nn.Parameter(
+        torch.ones((e, 2 * inter, h // 16), dtype=torch.float8_e4m3fn),
+        requires_grad=False,
+    )
+    layer.w13_weight_scale_2 = torch.nn.Parameter(
+        torch.full((e, 2), 0.25, dtype=torch.float32),
+        requires_grad=False,
+    )
+    layer.w13_input_scale = torch.nn.Parameter(
+        torch.full((e,), 0.125, dtype=torch.float32),
+        requires_grad=False,
+    )
+    layer.w2_weight = torch.nn.Parameter(
+        torch.randint(0, 256, (e, h, inter // 2), dtype=torch.uint8),
+        requires_grad=False,
+    )
+    layer.w2_weight_scale = torch.nn.Parameter(
+        torch.ones((e, h, inter // 16), dtype=torch.float8_e4m3fn),
+        requires_grad=False,
+    )
+    layer.w2_weight_scale_2 = torch.nn.Parameter(
+        torch.full((e,), 0.5, dtype=torch.float32),
+        requires_grad=False,
+    )
+    layer.w2_input_scale = torch.nn.Parameter(
+        torch.full((e,), 0.25, dtype=torch.float32),
+        requires_grad=False,
+    )
+
+    old_w13_ptr = layer.w13_weight.data_ptr()
+    old_refs = [
+        weakref.ref(layer.w13_weight.data),
+        weakref.ref(layer.w13_weight_scale.data),
+        weakref.ref(layer.w2_weight.data),
+        weakref.ref(layer.w2_weight_scale.data),
+    ]
+
+    method = object.__new__(ModelOptNvFp4FusedMoE)
+    method.moe = moe_config
+    method.nvfp4_backend = NvFp4MoeBackend.FLASHINFER_CUTEDSL
+    method.use_a16 = False
+    method.per_token_activation = False
+    method.csf_scales = False
+    method.uses_input_scales = True
+    monkeypatch.setattr(method, "_build_moe_kernel", lambda _layer: None)
+
+    method.process_weights_after_loading(layer)  # type: ignore[arg-type]
+    gc.collect()
+
+    assert empty_cache_calls == expect_empty_cache_calls
+    assert len(swizzle_nbytes) == 2
+    assert swizzle_nbytes[0] < swizzle_nbytes[1]
+
+    if expect_padded:
+        assert layer.w13_weight.shape == (e, 2 * 384, h // 2)
+        assert layer.w2_weight.shape == (e, h, 384 // 2)
+        assert layer.w13_weight.data_ptr() != old_w13_ptr
+        assert all(ref() is None for ref in old_refs)
+    else:
+        assert layer.w13_weight.shape == (e, 2 * 256, h // 2)
+        assert layer.w13_weight.data_ptr() == old_w13_ptr

@@ -1227,6 +1227,12 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
                     "Accuracy may be affected."
                 )
         w13_weight_scale_2 = layer.w13_weight_scale_2[:, 0].contiguous()
+        old_weight_ptrs = (
+            layer.w13_weight.data_ptr(),
+            layer.w13_weight_scale.data_ptr(),
+            layer.w2_weight.data_ptr(),
+            layer.w2_weight_scale.data_ptr(),
+        )
 
         (
             w13,
@@ -1273,6 +1279,31 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
         else:
             retire_parameter(layer, "w13_input_scale")
             retire_parameter(layer, "w2_input_scale")
+
+        # Release local refs to old/intermediate padded tensors before building
+        # the kernel. When weight padding/repacking reallocated parameters into
+        # larger buffers (e.g. 288 -> 384 across 40+ MoE layers), return freed
+        # un-reusable segments to the CUDA driver so downstream instanttensor
+        # loads and KV-cache profiling see the real free VRAM.
+        del (
+            w13,
+            w13_scale,
+            w13_scale_2,
+            a13_scale,
+            w2,
+            w2_scale,
+            w2_scale_2,
+            a2_scale,
+            w13_weight_scale_2,
+        )
+        new_weight_ptrs = (
+            layer.w13_weight.data_ptr(),
+            layer.w13_weight_scale.data_ptr(),
+            layer.w2_weight.data_ptr(),
+            layer.w2_weight_scale.data_ptr(),
+        )
+        if new_weight_ptrs != old_weight_ptrs:
+            torch.accelerator.empty_cache()
 
         self._build_moe_kernel(layer)
 

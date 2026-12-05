@@ -17,6 +17,7 @@ from vllm.model_executor.layers.fused_moe import (
     UnquantizedFusedMoEMethod,
 )
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+    is_mxfp4_backend_supported,
     resolve_default_moe_activation_key,
 )
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
@@ -295,6 +296,25 @@ class DeepseekV4FP8Config(Fp8Config):
             if self.expert_dtype == "fp4":
                 if self._is_nvfp4_expert_layer(prefix):
                     return _nvfp4_moe_method(self._get_nvfp4_config(), layer.moe_config)
+                # Mixed NVFP4 backbone + MXFP4 MTP/DSpark draft checkpoints may
+                # pass an NVFP4-only `--moe-backend` (e.g. `flashinfer_cutedsl`).
+                # Fall back to auto selection on the MXFP4 draft layers while
+                # keeping strict backend validation on pure-MXFP4 checkpoints.
+                if (
+                    self.moe_quant_algo == "NVFP4"
+                    and layer.moe_config.moe_backend != "auto"
+                    and not is_mxfp4_backend_supported(layer.moe_config.moe_backend)
+                ):
+                    from vllm.logger import init_logger
+
+                    init_logger(__name__).info_once(
+                        "DeepSeek V4 MXFP4 layer %s inside NVFP4 checkpoint does "
+                        "not support moe_backend=%r; falling back to auto MXFP4 "
+                        "backend selection.",
+                        prefix,
+                        layer.moe_config.moe_backend,
+                    )
+                    layer.moe_config.moe_backend = "auto"
                 return _mxfp4_moe_method(layer.moe_config)
             # expert_dtype == "fp8": fall through to Fp8Config which
             # returns Fp8MoEMethod with block-wise float32 scales.

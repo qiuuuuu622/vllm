@@ -374,53 +374,58 @@ def backend_to_kernel_cls(
         raise ValueError(f"Unknown MXFP4 MoE backend: {backend.value}")
 
 
+_MXFP4_BACKEND_MAPPING: dict[str, list[Mxfp4MoeBackend]] = {
+    "b12x": list(B12X_BACKENDS),
+    "deep_gemm": [Mxfp4MoeBackend.DEEPGEMM_MXFP4],
+    "flashinfer_trtllm": [
+        Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_BF16,
+        Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8,
+    ],
+    "flashinfer_trtllm_afp8": [Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8],
+    "flashinfer_cutlass": [
+        Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_BF16,
+        Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8,
+    ],
+    "flashinfer_cutlass_afp8": [Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8],
+    "flashinfer_moe_ep_cutedsl": [Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL],
+    "flashinfer_moe_ep_mega_deep_gemm": [Mxfp4MoeBackend.FLASHINFER_MOE_EP_DEEP_GEMM],
+    "triton": [Mxfp4MoeBackend.TRITON],
+    "triton_unfused": [Mxfp4MoeBackend.TRITON_UNFUSED],
+    "humming": [Mxfp4MoeBackend.HUMMING],
+    "marlin": [Mxfp4MoeBackend.MARLIN],
+    "aiter": [
+        Mxfp4MoeBackend.AITER_MXFP4_BF16,
+        Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16,
+        Mxfp4MoeBackend.AITER_MXFP4_FP8,
+        Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
+        Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP4,
+    ],
+    "aiter_triton_mxfp4_bf16": [Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16],
+    "aiter_mxfp4_fp8": [Mxfp4MoeBackend.AITER_MXFP4_FP8],
+    "aiter_triton_mxfp4_mxfp4": [Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP4],
+    "aiter_mxfp4_mxfp4": [Mxfp4MoeBackend.AITER_MXFP4_MXFP4],
+    "xpu": [Mxfp4MoeBackend.XPU],
+    "cpu": [Mxfp4MoeBackend.CPU],
+    "emulation": [Mxfp4MoeBackend.EMULATION],
+}
+
+
+def is_mxfp4_backend_supported(runner_backend: MoEBackend) -> bool:
+    """Whether `runner_backend` names an MXFP4 MoE backend."""
+    return runner_backend in _MXFP4_BACKEND_MAPPING
+
+
 def map_mxfp4_backend(runner_backend: MoEBackend) -> list[Mxfp4MoeBackend]:
     """Map a moe_backend string to its candidate Mxfp4MoeBackends.
 
     Vendor families return all activation variants; the caller picks one
     via `activation_key` and `is_supported_config`.
     """
-    mapping: dict[str, list[Mxfp4MoeBackend]] = {
-        "b12x": list(B12X_BACKENDS),
-        "deep_gemm": [Mxfp4MoeBackend.DEEPGEMM_MXFP4],
-        "flashinfer_trtllm": [
-            Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_BF16,
-            Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8,
-        ],
-        "flashinfer_trtllm_afp8": [Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8],
-        "flashinfer_cutlass": [
-            Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_BF16,
-            Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8,
-        ],
-        "flashinfer_cutlass_afp8": [Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8],
-        "flashinfer_moe_ep_cutedsl": [Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL],
-        "flashinfer_moe_ep_mega_deep_gemm": [
-            Mxfp4MoeBackend.FLASHINFER_MOE_EP_DEEP_GEMM
-        ],
-        "triton": [Mxfp4MoeBackend.TRITON],
-        "triton_unfused": [Mxfp4MoeBackend.TRITON_UNFUSED],
-        "humming": [Mxfp4MoeBackend.HUMMING],
-        "marlin": [Mxfp4MoeBackend.MARLIN],
-        "aiter": [
-            Mxfp4MoeBackend.AITER_MXFP4_BF16,
-            Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16,
-            Mxfp4MoeBackend.AITER_MXFP4_FP8,
-            Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
-            Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP4,
-        ],
-        "aiter_triton_mxfp4_bf16": [Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16],
-        "aiter_mxfp4_fp8": [Mxfp4MoeBackend.AITER_MXFP4_FP8],
-        "aiter_triton_mxfp4_mxfp4": [Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP4],
-        "aiter_mxfp4_mxfp4": [Mxfp4MoeBackend.AITER_MXFP4_MXFP4],
-        "xpu": [Mxfp4MoeBackend.XPU],
-        "cpu": [Mxfp4MoeBackend.CPU],
-        "emulation": [Mxfp4MoeBackend.EMULATION],
-    }
-    if backends := mapping.get(runner_backend):
-        return backends
+    if backends := _MXFP4_BACKEND_MAPPING.get(runner_backend):
+        return list(backends)
     raise ValueError(
         f"moe_backend='{runner_backend}' is not supported for MXFP4 MoE. "
-        f"Expected one of {list(mapping.keys())}."
+        f"Expected one of {list(_MXFP4_BACKEND_MAPPING.keys())}."
     )
 
 

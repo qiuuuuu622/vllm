@@ -18,6 +18,7 @@ Every other GPU gets the stock methods.
 
 from __future__ import annotations
 
+import copy
 import functools
 from typing import TYPE_CHECKING, Any
 
@@ -54,6 +55,7 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
     from vllm.model_executor.layers.fused_moe.modular_kernel import (
         ExpertTokensMetadata,
+        FusedMoEExperts,
     )
     from vllm.model_executor.layers.quantization.modelopt import ModelOptLinearMethod
 
@@ -398,13 +400,34 @@ class DeferringHummingExperts(HummingIndexedExperts):
 
 
 class HummingMxfp4MoEMethod(Mxfp4MoEMethod):
-    """The MXFP4 routed experts on SM12x: Humming's indexed experts that can
-    defer their top-k reduction (`DeferringHummingExperts`)."""
+    """The MXFP4 routed experts on SM12x: prefer Humming's indexed experts
+    (`DeferringHummingExperts`) under `moe_backend="auto"` so SM12x MXFP4 layers
+    (including MTP/DSpark draft layers) run native MXFP8 W4A8 with deferred
+    top-k finalize instead of falling through to `DeepGemmFP4Experts`."""
 
     def __init__(self, moe: FusedMoEConfig, activation_key: QuantKey | None = None):
         super().__init__(moe, activation_key=activation_key)
         if self.experts_cls is HummingIndexedExperts:
             self.experts_cls = DeferringHummingExperts
+
+    def _select_backend(
+        self,
+    ) -> tuple[Mxfp4MoeBackend, type[FusedMoEExperts] | None]:
+        if self.moe.moe_backend == "auto":
+            from vllm.utils.import_utils import has_humming
+
+            if has_humming():
+                from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+                    select_deepseek_v4_mxfp4_moe_backend,
+                )
+
+                probe_moe = copy.copy(self.moe)
+                probe_moe.moe_backend = "humming"
+                try:
+                    return select_deepseek_v4_mxfp4_moe_backend(probe_moe)
+                except ValueError:
+                    pass
+        return super()._select_backend()
 
 
 class HummingModelOptNvFp4MoEMethod(ModelOptNvFp4FusedMoE):
