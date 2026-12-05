@@ -250,11 +250,16 @@ class CompressedTensorsW4A4Nvfp4MoEMethod(CompressedTensorsMoEMethod):
             a13_scale = torch.ones_like(a13_scale)
             a2_scale = torch.ones_like(a2_scale)
 
-        old_weight_ptrs = (
-            layer.w13_weight.data_ptr(),
-            layer.w13_weight_scale.data_ptr(),
-            layer.w2_weight.data_ptr(),
-            layer.w2_weight_scale.data_ptr(),
+        weight_names = (
+            "w13_weight",
+            "w13_weight_scale",
+            "w2_weight",
+            "w2_weight_scale",
+        )
+        old_weight_ptrs = tuple(
+            t.data_ptr()
+            for name in weight_names
+            if isinstance(t := getattr(layer, name), torch.Tensor)
         )
 
         # Shuffle weights into the NvFp4 kernel format.
@@ -305,11 +310,10 @@ class CompressedTensorsW4A4Nvfp4MoEMethod(CompressedTensorsMoEMethod):
             w2_scale_2,
             a2_scale,
         )
-        new_weight_ptrs = (
-            layer.w13_weight.data_ptr(),
-            layer.w13_weight_scale.data_ptr(),
-            layer.w2_weight.data_ptr(),
-            layer.w2_weight_scale.data_ptr(),
+        new_weight_ptrs = tuple(
+            t.data_ptr()
+            for name in weight_names
+            if isinstance(t := getattr(layer, name), torch.Tensor)
         )
         if new_weight_ptrs != old_weight_ptrs:
             from vllm.device_allocator import release_mem_allocator_cached_memory

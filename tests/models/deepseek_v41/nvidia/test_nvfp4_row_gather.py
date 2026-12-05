@@ -360,6 +360,7 @@ def test_modular_kernel_allocates_full_hidden_dim_for_packed_nvfp4(
         expert_map=None,
         apply_router_weight_on_input=False,
     )
+    assert isinstance(out, torch.Tensor)
     assert out.shape == (num_tokens, hidden_dim)
     assert out.dtype == torch.bfloat16
     if num_tokens > 0:
@@ -474,6 +475,7 @@ def test_deepseek_v4_moe_forward_token_parallel_nvfp4_dispatch(
 
     x = torch.randn(num_tokens, hidden, dtype=torch.bfloat16)
     out = moe.forward_token_parallel(x, num_tokens, input_ids=None)
+    assert isinstance(out, torch.Tensor)
     assert out.shape == (num_tokens, hidden)
     assert gathered_payload_bytes == [
         num_tokens * nvfp4_row_gather.row_bytes(hidden, top_k)

@@ -1227,11 +1227,16 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
                     "Accuracy may be affected."
                 )
         w13_weight_scale_2 = layer.w13_weight_scale_2[:, 0].contiguous()
-        old_weight_ptrs = (
-            layer.w13_weight.data_ptr(),
-            layer.w13_weight_scale.data_ptr(),
-            layer.w2_weight.data_ptr(),
-            layer.w2_weight_scale.data_ptr(),
+        weight_names = (
+            "w13_weight",
+            "w13_weight_scale",
+            "w2_weight",
+            "w2_weight_scale",
+        )
+        old_weight_ptrs = tuple(
+            t.data_ptr()
+            for name in weight_names
+            if isinstance(t := getattr(layer, name), torch.Tensor)
         )
 
         (
@@ -1296,11 +1301,10 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
             a2_scale,
             w13_weight_scale_2,
         )
-        new_weight_ptrs = (
-            layer.w13_weight.data_ptr(),
-            layer.w13_weight_scale.data_ptr(),
-            layer.w2_weight.data_ptr(),
-            layer.w2_weight_scale.data_ptr(),
+        new_weight_ptrs = tuple(
+            t.data_ptr()
+            for name in weight_names
+            if isinstance(t := getattr(layer, name), torch.Tensor)
         )
         if new_weight_ptrs != old_weight_ptrs:
             from vllm.device_allocator import release_mem_allocator_cached_memory

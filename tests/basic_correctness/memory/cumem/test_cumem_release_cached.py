@@ -305,11 +305,12 @@ def test_release_mem_allocator_cached_memory_helper(
     assert device_allocator_mod.release_mem_allocator_cached_memory() == 0
 
     calls: list[bool] = []
-    fake = SimpleNamespace(
-        release_cached_memory=lambda *, rotate_active=False: (
-            calls.append(rotate_active) or 128
-        )
-    )
+
+    def _fake_release(*, rotate_active: bool = False) -> int:
+        calls.append(rotate_active)
+        return 128
+
+    fake = SimpleNamespace(release_cached_memory=_fake_release)
     monkeypatch.setattr(cumem.CuMemAllocator, "instance", fake)
     assert (
         device_allocator_mod.release_mem_allocator_cached_memory(rotate_active=True)
