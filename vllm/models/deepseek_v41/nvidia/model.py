@@ -894,7 +894,7 @@ class DeepseekV4DecoderLayer(nn.Module):
                 hidden_size=self.hidden_size,
                 hc_mult=self.hc_mult,
                 window_size=config.sliding_window,
-                model_dtype=vllm_config.model_config.dtype,
+                model_dtype=typing.cast(torch.dtype, vllm_config.model_config.dtype),
                 prefix=f"{prefix}.boundary_cache",
             )
             if boundary_layer is not None
@@ -1518,7 +1518,7 @@ class DeepseekV4EncoderBoundaryLayer(nn.Module):
             hidden_size=self.hidden_size,
             hc_mult=self.hc_mult,
             window_size=config.sliding_window,
-            model_dtype=vllm_config.model_config.dtype,
+            model_dtype=typing.cast(torch.dtype, vllm_config.model_config.dtype),
             prefix=f"{prefix}.boundary_cache",
         )
         self.attn_norm = RMSNorm(self.hidden_size, self.rms_norm_eps)
