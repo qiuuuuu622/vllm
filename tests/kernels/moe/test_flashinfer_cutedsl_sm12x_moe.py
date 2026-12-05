@@ -232,7 +232,7 @@ def test_oracle_selection_and_guards():
             (_make_moe_config(has_bias=True), kNvfp4Dynamic),
             (_make_moe_config(swiglu_alpha=1.702), kNvfp4Dynamic),
             (_make_moe_config(hidden_dim=192), kNvfp4Dynamic),
-            (_make_moe_config(inter_dim=192), kNvfp4Dynamic),
+            (_make_moe_config(inter_dim=136), kNvfp4Dynamic),
             (_make_moe_config(activation=MoEActivation.SITU), kNvfp4Dynamic),
             (_make_moe_config(), kNvfp4DynamicToken),
             (
@@ -1032,3 +1032,372 @@ def test_sm12x_apply_forwards_none_when_dbo_disabled_so_env_applies(
         ("fc1", expected_reserved, expected_effective_grid),
         ("fc2", expected_reserved, expected_effective_grid),
     ]
+
+
+def _swizzle_blockscale_cpu(scale: torch.Tensor) -> torch.Tensor:
+    """CPU-safe mirror of `nvfp4_utils.swizzle_blockscale` for unit tests."""
+    from vllm.utils.math_utils import round_up
+
+    b, m, k = scale.shape
+    m_pad = round_up(m, 128)
+    k_pad = round_up(k, 4)
+    padded = torch.zeros((b, m_pad, k_pad), dtype=scale.dtype, device=scale.device)
+    padded[:, :m, :k] = scale
+    swizzled = (
+        padded.reshape(b, m_pad // 128, 4, 32, k_pad // 4, 4)
+        .permute(0, 1, 4, 3, 2, 5)
+        .contiguous()
+    )
+    return swizzled.reshape(b, m_pad, k_pad)
+
+
+def _unswizzle_blockscale_cpu(
+    swizzled: torch.Tensor, rows: int, cols: int
+) -> torch.Tensor:
+    b, m_pad, k_pad = swizzled.shape
+    unswizzled = (
+        swizzled.reshape(b, m_pad // 128, k_pad // 4, 32, 4, 4)
+        .permute(0, 1, 4, 3, 2, 5)
+        .contiguous()
+        .reshape(b, m_pad, k_pad)
+    )
+    return unswizzled[:, :rows, :cols]
+
+
+@pytest.mark.cpu_test
+def test_sm12x_supports_non_128_aligned_inter_and_prequant_contract(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SM12x CuTe-DSL experts accept 16-aligned intermediates (padded to 128 at
+    weight prep), reject non-16-aligned values, and declare `kNvfp4Dynamic`."""
+    monkeypatch.setattr(
+        FlashInferCuteDSLSm12xExperts,
+        "_supports_current_device",
+        staticmethod(lambda: True),
+    )
+    for inter in (64, 128, 192, 288, 384):
+        cfg = _make_moe_config(hidden_dim=5120, inter_dim=inter)
+        ok, reason = FlashInferCuteDSLSm12xExperts.is_supported_config(
+            FlashInferCuteDSLSm12xExperts,
+            cfg,
+            kNvfp4Static,
+            kNvfp4Dynamic,
+            cfg.activation_format,
+        )
+        assert ok, f"inter={inter} unexpectedly rejected: {reason}"
+
+    for bad_inter in (0, 8, 136, 280):
+        cfg = _make_moe_config(hidden_dim=5120, inter_dim=bad_inter)
+        ok, _ = FlashInferCuteDSLSm12xExperts.is_supported_config(
+            FlashInferCuteDSLSm12xExperts,
+            cfg,
+            kNvfp4Static,
+            kNvfp4Dynamic,
+            cfg.activation_format,
+        )
+        assert not ok, f"inter={bad_inter} should be rejected"
+
+    from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
+
+    cfg = _make_moe_config(num_experts=4, topk=2, hidden_dim=5120, inter_dim=384)
+    qcfg = FusedMoEQuantConfig.make(
+        quant_dtype="nvfp4",
+        w1_scale=torch.ones((4, 768, 320), dtype=torch.uint8),
+        w2_scale=torch.ones((4, 5120, 24), dtype=torch.uint8),
+        a1_gscale=torch.ones((4,), dtype=torch.float32),
+        a2_gscale=torch.ones((4,), dtype=torch.float32),
+        g1_alphas=torch.ones((4,), dtype=torch.float32),
+        g2_alphas=torch.ones((4,), dtype=torch.float32),
+    )
+    experts = FlashInferCuteDSLSm12xExperts(cfg, qcfg)
+    assert experts.input_quant_key() == kNvfp4Dynamic
+    # Must report full hidden_dim even when called with packed FP4 K//2.
+    assert experts.output_hidden_dim(2560) == 5120
+    assert experts.output_hidden_dim(5120) == 5120
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("activation", [MoEActivation.SILU, MoEActivation.RELU2_NO_MUL])
+def test_sm12x_prepare_pads_288_to_384_exact_algebraic_parity(
+    activation: MoEActivation,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Zero-padding `inter=288 -> 384` preserves gate/up halves independently,
+    produces aligned 128x4 swizzled scales, and is bit-exact through FC1 ->
+    activation -> NVFP4 group-16 requant -> FC2."""
+    import torch.nn.functional as F
+
+    from vllm.model_executor.layers.fused_moe import config as moe_config_mod
+    from vllm.model_executor.layers.quantization.utils import (
+        flashinfer_fp4_moe as fi_fp4_mod,
+    )
+    from vllm.models.deepseek_v41.nvidia.ops.nvfp4_row_gather import (
+        _dequantize_nvfp4_cpu,
+        _quantize_nvfp4_cpu,
+    )
+
+    monkeypatch.setattr(fi_fp4_mod, "swizzle_blockscale", _swizzle_blockscale_cpu)
+    monkeypatch.setattr(moe_config_mod.current_platform, "is_cuda_alike", lambda: True)
+
+    torch.manual_seed(42)
+    e, h, inter = 2, 256, 288
+    gated = activation.is_gated
+    w1_rows = 2 * inter if gated else inter
+
+    w13 = torch.randint(0, 256, (e, w1_rows, h // 2), dtype=torch.uint8)
+    w13_scale = torch.randint(
+        0x28, 0x48, (e, w1_rows, h // 16), dtype=torch.uint8
+    ).view(torch.float8_e4m3fn)
+    w2 = torch.randint(0, 256, (e, h, inter // 2), dtype=torch.uint8)
+    w2_scale = torch.randint(0x28, 0x48, (e, h, inter // 16), dtype=torch.uint8).view(
+        torch.float8_e4m3fn
+    )
+    w13_scale_2 = torch.full((e,), 0.25, dtype=torch.float32)
+    w2_scale_2 = torch.full((e,), 0.5, dtype=torch.float32)
+    a13_scale = torch.full((e,), 0.125, dtype=torch.float32)
+    a2_scale = torch.full((e,), 0.25, dtype=torch.float32)
+
+    moe_config = _make_moe_config(
+        num_experts=e,
+        topk=1,
+        hidden_dim=h,
+        inter_dim=inter,
+        activation=activation,
+    )
+    layer = types.SimpleNamespace(activation=activation, moe_config=moe_config)
+
+    (
+        pw13,
+        pw13_scale,
+        _,
+        _,
+        pw2,
+        pw2_scale,
+        _,
+        _,
+    ) = fi_fp4_mod.prepare_nvfp4_moe_layer_for_flashinfer_cutedsl_sm12x(
+        layer,
+        w13,
+        w13_scale,
+        w13_scale_2,
+        a13_scale,
+        w2,
+        w2_scale,
+        w2_scale_2,
+        a2_scale,
+    )
+
+    padded_inter = 384
+    padded_w1_rows = 2 * padded_inter if gated else padded_inter
+    assert moe_config.intermediate_size_per_partition == padded_inter
+    assert pw13.shape == (e, padded_w1_rows, h // 2)
+    assert pw13_scale.shape == (e, padded_w1_rows, h // 16)
+    assert pw2.shape == (e, h, padded_inter // 2)
+    assert pw2_scale.shape == (e, h, padded_inter // 16)
+
+    pw13_sf_lin = _unswizzle_blockscale_cpu(pw13_scale, padded_w1_rows, h // 16)
+    pw2_sf_lin = _unswizzle_blockscale_cpu(pw2_scale, h, padded_inter // 16)
+
+    if gated:
+        assert torch.equal(pw13[:, :inter], w13[:, :inter])
+        assert torch.equal(pw13[:, padded_inter : padded_inter + inter], w13[:, inter:])
+        assert (pw13[:, inter:padded_inter] == 0).all()
+        assert (pw13[:, padded_inter + inter :] == 0).all()
+        assert torch.equal(
+            pw13_sf_lin[:, :inter].view(torch.uint8),
+            w13_scale[:, :inter].view(torch.uint8),
+        )
+        assert torch.equal(
+            pw13_sf_lin[:, padded_inter : padded_inter + inter].view(torch.uint8),
+            w13_scale[:, inter:].view(torch.uint8),
+        )
+        assert (pw13_sf_lin[:, inter:padded_inter].view(torch.uint8) == 0).all()
+        assert (pw13_sf_lin[:, padded_inter + inter :].view(torch.uint8) == 0).all()
+    else:
+        assert torch.equal(pw13[:, :inter], w13)
+        assert (pw13[:, inter:] == 0).all()
+        assert torch.equal(
+            pw13_sf_lin[:, :inter].view(torch.uint8),
+            w13_scale.view(torch.uint8),
+        )
+        assert (pw13_sf_lin[:, inter:].view(torch.uint8) == 0).all()
+
+    assert torch.equal(pw2[:, :, : inter // 2], w2)
+    assert (pw2[:, :, inter // 2 :] == 0).all()
+    assert torch.equal(
+        pw2_sf_lin[:, :, : inter // 16].view(torch.uint8),
+        w2_scale.view(torch.uint8),
+    )
+    assert (pw2_sf_lin[:, :, inter // 16 :].view(torch.uint8) == 0).all()
+
+    # Exact end-to-end algebraic parity (FC1 -> activation -> NVFP4 group-16 -> FC2).
+    x = torch.randn(4, h, dtype=torch.bfloat16).float()
+    gscale = torch.tensor([4.0], dtype=torch.float32)
+
+    def _run_expert_ref(
+        w1_t: torch.Tensor,
+        w1_sf: torch.Tensor,
+        w2_t: torch.Tensor,
+        w2_sf: torch.Tensor,
+        n_inter: int,
+    ) -> torch.Tensor:
+        w1_f = _dequantize_nvfp4_cpu(w1_t[0], w1_sf[0], torch.tensor([1.0]))
+        w2_f = _dequantize_nvfp4_cpu(w2_t[0], w2_sf[0], torch.tensor([1.0]))
+        fc1 = x @ w1_f.T
+        if gated:
+            act = F.silu(fc1[:, :n_inter]) * fc1[:, n_inter:]
+        else:
+            act = F.relu(fc1).square()
+        act_q, act_sf = _quantize_nvfp4_cpu(act.bfloat16(), gscale)
+        act_deq = _dequantize_nvfp4_cpu(act_q, act_sf, gscale)
+        return act_deq @ w2_f.T
+
+    ref_unpadded = _run_expert_ref(w13, w13_scale, w2, w2_scale, inter)
+    ref_padded = _run_expert_ref(pw13, pw13_sf_lin, pw2, pw2_sf_lin, padded_inter)
+    assert torch.equal(ref_padded, ref_unpadded)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("inter", "expect_padded", "expect_empty_cache_calls"),
+    [
+        (288, True, 1),
+        (256, False, 0),
+    ],
+)
+def test_nvfp4_process_weights_releases_old_unpadded_storage_and_empties_cache(
+    inter: int,
+    expect_padded: bool,
+    expect_empty_cache_calls: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Padding `288 -> 384` in `ModelOptNvFp4FusedMoE.process_weights_after_loading`
+    must drop all references to old unpadded weight tensors, swizzle the smaller
+    `w2_scale` before `w13_scale`, and call `torch.accelerator.empty_cache()`
+    per layer (while in-place aligned layers skip `empty_cache()`)."""
+    import gc
+    import weakref
+
+    import vllm.device_allocator as device_allocator_mod
+    from vllm.model_executor.layers.fused_moe import config as moe_config_mod
+    from vllm.model_executor.layers.fused_moe.oracle import nvfp4 as nvfp4_oracle
+    from vllm.model_executor.layers.quantization.modelopt import (
+        ModelOptNvFp4FusedMoE,
+    )
+    from vllm.model_executor.layers.quantization.utils import (
+        flashinfer_fp4_moe as fi_fp4_mod,
+    )
+
+    swizzle_nbytes: list[int] = []
+
+    def _recording_swizzle(scale: torch.Tensor) -> torch.Tensor:
+        swizzle_nbytes.append(scale.numel() * scale.element_size())
+        return _swizzle_blockscale_cpu(scale)
+
+    empty_cache_calls = 0
+    cumem_release_calls = 0
+
+    def _recording_empty_cache() -> None:
+        nonlocal empty_cache_calls
+        empty_cache_calls += 1
+
+    def _recording_cumem_release(*, rotate_active: bool = False) -> int:
+        nonlocal cumem_release_calls
+        assert rotate_active is False
+        cumem_release_calls += 1
+        return 0
+
+    monkeypatch.setattr(fi_fp4_mod, "swizzle_blockscale", _recording_swizzle)
+    monkeypatch.setattr(moe_config_mod.current_platform, "is_cuda_alike", lambda: True)
+    monkeypatch.setattr(
+        nvfp4_oracle,
+        "current_platform",
+        types.SimpleNamespace(
+            is_cuda=lambda: True,
+            is_device_capability_family=lambda f: f == 120,
+        ),
+    )
+    monkeypatch.setattr(torch.accelerator, "empty_cache", _recording_empty_cache)
+    monkeypatch.setattr(
+        device_allocator_mod,
+        "release_mem_allocator_cached_memory",
+        _recording_cumem_release,
+    )
+
+    e, h = 2, 256
+    moe_config = _make_moe_config(
+        num_experts=e,
+        topk=1,
+        hidden_dim=h,
+        inter_dim=inter,
+        activation=MoEActivation.SILU,
+    )
+    layer = torch.nn.Module()
+    layer.activation = MoEActivation.SILU
+    layer.moe_config = moe_config
+    layer.w13_weight = torch.nn.Parameter(
+        torch.randint(0, 256, (e, 2 * inter, h // 2), dtype=torch.uint8),
+        requires_grad=False,
+    )
+    layer.w13_weight_scale = torch.nn.Parameter(
+        torch.ones((e, 2 * inter, h // 16), dtype=torch.float8_e4m3fn),
+        requires_grad=False,
+    )
+    layer.w13_weight_scale_2 = torch.nn.Parameter(
+        torch.full((e, 2), 0.25, dtype=torch.float32),
+        requires_grad=False,
+    )
+    layer.w13_input_scale = torch.nn.Parameter(
+        torch.full((e,), 0.125, dtype=torch.float32),
+        requires_grad=False,
+    )
+    layer.w2_weight = torch.nn.Parameter(
+        torch.randint(0, 256, (e, h, inter // 2), dtype=torch.uint8),
+        requires_grad=False,
+    )
+    layer.w2_weight_scale = torch.nn.Parameter(
+        torch.ones((e, h, inter // 16), dtype=torch.float8_e4m3fn),
+        requires_grad=False,
+    )
+    layer.w2_weight_scale_2 = torch.nn.Parameter(
+        torch.full((e,), 0.5, dtype=torch.float32),
+        requires_grad=False,
+    )
+    layer.w2_input_scale = torch.nn.Parameter(
+        torch.full((e,), 0.25, dtype=torch.float32),
+        requires_grad=False,
+    )
+
+    old_w13_ptr = layer.w13_weight.data_ptr()
+    old_refs = [
+        weakref.ref(layer.w13_weight.data),
+        weakref.ref(layer.w13_weight_scale.data),
+        weakref.ref(layer.w2_weight.data),
+        weakref.ref(layer.w2_weight_scale.data),
+    ]
+
+    method = object.__new__(ModelOptNvFp4FusedMoE)
+    method.moe = moe_config
+    method.nvfp4_backend = NvFp4MoeBackend.FLASHINFER_CUTEDSL
+    method.use_a16 = False
+    method.per_token_activation = False
+    method.csf_scales = False
+    method.uses_input_scales = True
+    monkeypatch.setattr(method, "_build_moe_kernel", lambda _layer: None)
+
+    method.process_weights_after_loading(layer)  # type: ignore[arg-type]
+    gc.collect()
+
+    assert empty_cache_calls == expect_empty_cache_calls
+    assert cumem_release_calls == expect_empty_cache_calls
+    assert len(swizzle_nbytes) == 2
+    assert swizzle_nbytes[0] < swizzle_nbytes[1]
+
+    if expect_padded:
+        assert layer.w13_weight.shape == (e, 2 * 384, h // 2)
+        assert layer.w2_weight.shape == (e, h, 384 // 2)
+        assert layer.w13_weight.data_ptr() != old_w13_ptr
+        assert all(ref() is None for ref in old_refs)
+    else:
+        assert layer.w13_weight.shape == (e, 2 * 256, h // 2)
+        assert layer.w13_weight.data_ptr() == old_w13_ptr

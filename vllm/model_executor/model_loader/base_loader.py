@@ -12,6 +12,7 @@ import torch.nn as nn
 import vllm.envs as envs
 from vllm.config import ModelConfig, VllmConfig
 from vllm.config.load import LoadConfig
+from vllm.device_allocator import release_mem_allocator_cached_memory
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader.reload import finalize_layerwise_processing
 from vllm.model_executor.model_loader.reload.direct import (
@@ -169,8 +170,12 @@ class BaseModelLoader(ABC):
 
                 # Release transient tensors held by PyTorch's caching allocator
                 # before weight post-processing and raw CUDA driver allocations.
+                # Rotate any active CuMemAllocator weights pool so loaded
+                # weights reside in a retired pool whose segments can be
+                # unmapped layer-by-layer if post-processing pads/replaces them.
                 gc.collect()
                 torch.accelerator.empty_cache()
+                release_mem_allocator_cached_memory(rotate_active=True)
 
                 # Log peak GPU memory after loading weights. This is needed
                 # to have test coverage on peak memory for online quantization.
@@ -196,6 +201,7 @@ class BaseModelLoader(ABC):
 
             gc.collect()
             torch.accelerator.empty_cache()
+            release_mem_allocator_cached_memory(rotate_active=True)
 
         model = model.eval()
         bind_model_loader(model, self)

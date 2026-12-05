@@ -984,10 +984,14 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
             activation_key=activation_key,
         )
         # NONE: requantization source, which has no compute backend.
-        if self.per_token_activation and self.nvfp4_backend not in (
+        # HUMMING supports per-token NVFP4 (DynamicGroupToken W4A4) on SM120.
+        per_token_backends: tuple[NvFp4MoeBackend, ...] = (
             NvFp4MoeBackend.FLASHINFER_TRTLLM,
             NvFp4MoeBackend.NONE,
-        ):
+        )
+        if current_platform.is_device_capability_family(120):
+            per_token_backends = (*per_token_backends, NvFp4MoeBackend.HUMMING)
+        if self.per_token_activation and self.nvfp4_backend not in per_token_backends:
             raise ValueError(
                 "Per-token NVFP4 activation for pre-quantized weights "
                 "requires the FlashInfer TRTLLM MoE backend."
@@ -1223,6 +1227,17 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
                     "Accuracy may be affected."
                 )
         w13_weight_scale_2 = layer.w13_weight_scale_2[:, 0].contiguous()
+        weight_names = (
+            "w13_weight",
+            "w13_weight_scale",
+            "w2_weight",
+            "w2_weight_scale",
+        )
+        old_weight_ptrs = tuple(
+            t.data_ptr()
+            for name in weight_names
+            if isinstance(t := getattr(layer, name), torch.Tensor)
+        )
 
         (
             w13,
@@ -1246,6 +1261,7 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
             a2_scale=layer.w2_input_scale,
             is_act_and_mul=self.moe.is_act_and_mul,
             use_a16=self.use_a16,
+            per_token_activation=self.per_token_activation,
             trtllm_hidden_alignment=trtllm_nvfp4_hidden_alignment(
                 per_token_activation=self.per_token_activation,
                 is_act_and_mul=self.moe.is_act_and_mul,
@@ -1268,6 +1284,33 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
         else:
             retire_parameter(layer, "w13_input_scale")
             retire_parameter(layer, "w2_input_scale")
+
+        # Release local refs to old/intermediate padded tensors before building
+        # the kernel. When weight padding/repacking reallocated parameters into
+        # larger buffers (e.g. 288 -> 384 across 40+ MoE layers), return freed
+        # un-reusable segments to the CUDA driver so downstream instanttensor
+        # loads and KV-cache profiling see the real free VRAM.
+        del (
+            w13,
+            w13_scale,
+            w13_scale_2,
+            a13_scale,
+            w2,
+            w2_scale,
+            w2_scale_2,
+            a2_scale,
+            w13_weight_scale_2,
+        )
+        new_weight_ptrs = tuple(
+            t.data_ptr()
+            for name in weight_names
+            if isinstance(t := getattr(layer, name), torch.Tensor)
+        )
+        if new_weight_ptrs != old_weight_ptrs:
+            from vllm.device_allocator import release_mem_allocator_cached_memory
+
+            torch.accelerator.empty_cache()
+            release_mem_allocator_cached_memory()
 
         self._build_moe_kernel(layer)
 

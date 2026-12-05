@@ -24,7 +24,13 @@ DEFAULT_SMALL_M_THRESHOLD: int = 16
 DEFAULT_DISPATCH_BREAKPOINTS: tuple[int, ...] = (32, 64, 128, 256)
 TRITON_MAX_ALIGNMENT: int = 16
 
-_DELEGATE_ATTRS = ("quant_method", "impl", "dcp_manager")
+_DELEGATE_ATTRS = (
+    "quant_method",
+    "impl",
+    "dcp_manager",
+    "moe_kernel",
+    "fused_experts",
+)
 _COMM_DELEGATE_ATTRS = ("fi_pcie_ipc_ar_comm", "fi_pcie_ipc_ag_comm")
 _MIN_TOKEN_ATTRS = ("token_parallel_min_tokens",)
 _MAX_TOKEN_ATTRS = ("direct_query_gather_max_tokens", "max_tokens_per_rank")
@@ -111,8 +117,7 @@ def _iter_candidate_objects(
         for attr in _DELEGATE_ATTRS:
             delegate = getattr(obj, attr, None)
             if delegate is not None and id(delegate) not in seen:
-                seen.add(id(delegate))
-                yield delegate
+                yield from visit(delegate)
 
     if isinstance(model, nn.Module):
         for module in model.modules():

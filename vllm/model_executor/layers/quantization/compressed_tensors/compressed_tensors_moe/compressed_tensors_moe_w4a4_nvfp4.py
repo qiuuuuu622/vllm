@@ -250,6 +250,18 @@ class CompressedTensorsW4A4Nvfp4MoEMethod(CompressedTensorsMoEMethod):
             a13_scale = torch.ones_like(a13_scale)
             a2_scale = torch.ones_like(a2_scale)
 
+        weight_names = (
+            "w13_weight",
+            "w13_weight_scale",
+            "w2_weight",
+            "w2_weight_scale",
+        )
+        old_weight_ptrs = tuple(
+            t.data_ptr()
+            for name in weight_names
+            if isinstance(t := getattr(layer, name), torch.Tensor)
+        )
+
         # Shuffle weights into the NvFp4 kernel format.
         (
             w13,
@@ -287,6 +299,27 @@ class CompressedTensorsW4A4Nvfp4MoEMethod(CompressedTensorsMoEMethod):
         replace_parameter(layer, "w2_weight_scale_2", w2_scale_2)
         refill_derived(layer, "w13_input_scale", a13_scale)
         refill_derived(layer, "w2_input_scale", a2_scale)
+
+        del (
+            w13,
+            w13_scale,
+            w13_scale_2,
+            a13_scale,
+            w2,
+            w2_scale,
+            w2_scale_2,
+            a2_scale,
+        )
+        new_weight_ptrs = tuple(
+            t.data_ptr()
+            for name in weight_names
+            if isinstance(t := getattr(layer, name), torch.Tensor)
+        )
+        if new_weight_ptrs != old_weight_ptrs:
+            from vllm.device_allocator import release_mem_allocator_cached_memory
+
+            torch.accelerator.empty_cache()
+            release_mem_allocator_cached_memory()
 
         # Setup modular kernel.
         self.moe_quant_config = self.get_fused_moe_quant_config(layer)

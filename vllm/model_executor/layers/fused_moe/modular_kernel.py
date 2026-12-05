@@ -1531,6 +1531,7 @@ class FusedMoEKernelModularImpl:
         apply_router_weight_on_input: bool,
         expert_tokens_meta: ExpertTokensMetadata | None,
         output_alias: torch.Tensor | None = None,
+        a1q_scale2: torch.Tensor | None = None,
     ) -> torch.Tensor | UnfinalizedMoEOutput:
         _, M_full, N, K, top_k = self.fused_experts.moe_problem_size(
             a1q, w1, w2, topk_ids
@@ -1542,7 +1543,11 @@ class FusedMoEKernelModularImpl:
             self.moe_parallel_config.use_passthrough_all2all
             and self.fused_experts.uses_passthrough_all2all()
         ):
-            out_dim = self.fused_experts.output_hidden_dim(a1q.size(-1))
+            out_dim = (
+                output_alias.size(-1)
+                if output_alias is not None
+                else self.fused_experts.output_hidden_dim(a1q.size(-1))
+            )
             return a1q.new_empty((*a1q.shape[:-1], out_dim), dtype=in_dtype)
 
         workspace13, workspace2, fused_out, fused_out_is_specialized = (
@@ -1582,6 +1587,9 @@ class FusedMoEKernelModularImpl:
         elif use_output_alias:
             fused_out = output_alias
 
+        extra_kwargs: dict[str, Any] = {}
+        if a1q_scale2 is not None:
+            extra_kwargs["a1q_scale2"] = a1q_scale2
         unfinalized = self.fused_experts.apply(
             output=fused_out,
             hidden_states=a1q,
@@ -1598,6 +1606,7 @@ class FusedMoEKernelModularImpl:
             workspace2=workspace2,
             expert_tokens_meta=expert_tokens_meta,
             apply_router_weight_on_input=apply_router_weight_on_input,
+            **extra_kwargs,
         )
 
         # Experts that stopped after GEMM2 wrote nothing into `fused_out`; the
@@ -1776,17 +1785,24 @@ class FusedMoEKernelModularImpl:
 
         """
         a1_scale = None
+        a1_scale2 = None
         if isinstance(hidden_states, QuantizedActivation):
             assert hidden_states.quant_key == self.input_quant_key(), (
                 f"{type(self.fused_experts).__name__} takes no "
                 f"{hidden_states.quant_key} input"
             )
-            a1, a1_scale = hidden_states.data, hidden_states.scale
+            a1, a1_scale, a1_scale2 = (
+                hidden_states.data,
+                hidden_states.scale,
+                hidden_states.scale2,
+            )
             in_dtype = hidden_states.orig_dtype
+            in_hidden_dim = hidden_states.orig_shape[-1]
         else:
             a1, in_dtype = hidden_states, hidden_states.dtype
+            in_hidden_dim = a1.size(-1)
         output = a1.new_empty(
-            (*a1.shape[:-1], self.fused_experts.output_hidden_dim(a1.size(-1))),
+            (*a1.shape[:-1], self.fused_experts.output_hidden_dim(in_hidden_dim)),
             dtype=in_dtype,
         )
 
@@ -1837,6 +1853,7 @@ class FusedMoEKernelModularImpl:
             apply_router_weight_on_input=apply_router_weight_on_input,
             expert_tokens_meta=expert_tokens_meta,
             output_alias=output,
+            a1q_scale2=a1_scale2,
         )
 
         if lora_ctx is not None:

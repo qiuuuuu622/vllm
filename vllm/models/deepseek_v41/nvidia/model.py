@@ -53,7 +53,11 @@ from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivati
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
-from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kMxfp8Dynamic,
+    kNvfp4Dynamic,
+    kNvfp4DynamicToken,
+)
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -111,6 +115,21 @@ from vllm.models.deepseek_v41.nvidia.ops.mxfp8_row_gather import (
     pack_rows,
     quantize_mxfp8_rows,
     unpack_rows,
+)
+from vllm.models.deepseek_v41.nvidia.ops.nvfp4_row_gather import (
+    gathers_on_ring as nvfp4_gathers_on_ring,
+)
+from vllm.models.deepseek_v41.nvidia.ops.nvfp4_row_gather import (
+    pack_rows as pack_nvfp4_rows,
+)
+from vllm.models.deepseek_v41.nvidia.ops.nvfp4_row_gather import (
+    pack_token_rows as pack_nvfp4_token_rows,
+)
+from vllm.models.deepseek_v41.nvidia.ops.nvfp4_row_gather import (
+    unpack_rows as unpack_nvfp4_rows,
+)
+from vllm.models.deepseek_v41.nvidia.ops.nvfp4_row_gather import (
+    unpack_token_rows as unpack_nvfp4_token_rows,
 )
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
@@ -219,15 +238,31 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
         # Whether the layer's own tail finalizes the open output (see
         # `defer_finalize`).
         self.finalize_in_layer = False
-        # Whether the experts take the token-parallel gather's MXFP8 rows (see
-        # `take_mxfp8_rows`).
+        # Whether the experts take the token-parallel gather's quantized rows
+        # (see `take_mxfp8_rows`).
         self.takes_mxfp8_rows = False
+        self.takes_nvfp4_rows = False
+        self.takes_nvfp4_token_rows = False
+        self._nvfp4_shared_mxfp8 = False
+
+    def _nvfp4_a1_gscale(self) -> torch.Tensor | None:
+        routed = getattr(self.experts, "routed_experts", None)
+        qcfg = getattr(getattr(routed, "quant_method", None), "moe_quant_config", None)
+        a1_gscale = getattr(qcfg, "a1_gscale", None)
+        if isinstance(a1_gscale, torch.Tensor) and a1_gscale.numel() > 0:
+            return a1_gscale.reshape(-1)[:1]
+        return None
 
     def take_mxfp8_rows(self) -> None:
-        """Hand the token-parallel gather's MXFP8 rows to the experts as they
-        are, once loaded, if they take them: the routed experts' kernel takes
-        `kMxfp8Dynamic` input and the shared expert's gate_up is a b12x MXFP8
-        linear, which takes the rows' compact scales (marked for its warm-up).
+        """Hand the token-parallel gather's packed quantized rows to the
+        experts as they are, once loaded:
+        - `kMxfp8Dynamic` routed experts (MXFP4/NVFP4 W4A8 Humming) + b12x
+          MXFP8 shared expert take MXFP8 rows directly (`mxfp8_row_gather`).
+        - `kNvfp4Dynamic` routed experts (`FlashInferCuteDSLSm12xExperts`) with
+          a shared `a1_gscale`, or `kNvfp4DynamicToken` routed experts (SM120
+          Humming NVFP4 W4A4 `DeferringHummingExperts`/`HummingIndexedExperts`),
+          take 4-bit NVFP4 rows (`nvfp4_row_gather`) and reconstruct MXFP8 (for
+          b12x shared expert) or BF16 in the unpack pass.
         Otherwise the gather keeps BF16 rows."""
         from vllm.model_executor.kernels.linear.mxfp8.b12x import (
             B12xMxfp8LinearKernel,
@@ -235,11 +270,23 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
 
         gate_up = getattr(self.shared_experts, "gate_up_proj", None)
         kernel = getattr(getattr(gate_up, "quant_method", None), "kernel", None)
-        self.takes_mxfp8_rows = (
-            getattr(self.experts, "routed_input_quant_key", None) == kMxfp8Dynamic
-            and type(kernel) is B12xMxfp8LinearKernel
+        routed_key = getattr(self.experts, "routed_input_quant_key", None)
+        shared_is_b12x_mxfp8 = type(kernel) is B12xMxfp8LinearKernel
+        self.takes_mxfp8_rows = routed_key == kMxfp8Dynamic and shared_is_b12x_mxfp8
+        self.takes_nvfp4_rows = (
+            not self.takes_mxfp8_rows
+            and routed_key == kNvfp4Dynamic
+            and self._nvfp4_a1_gscale() is not None
         )
-        if self.takes_mxfp8_rows:
+        self.takes_nvfp4_token_rows = (
+            not self.takes_mxfp8_rows
+            and not self.takes_nvfp4_rows
+            and routed_key == kNvfp4DynamicToken
+        )
+        self._nvfp4_shared_mxfp8 = (
+            self.takes_nvfp4_rows or self.takes_nvfp4_token_rows
+        ) and shared_is_b12x_mxfp8
+        if self.takes_mxfp8_rows or self._nvfp4_shared_mxfp8:
             assert gate_up is not None
             gate_up.prequantized_input = True
 
@@ -298,24 +345,35 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
         """The TP-partial MoE output of all `num_tokens` rows of a token-parallel
         layer from this rank's rows `x`, open where the experts defer their
         finalize. When the gather runs on the DMA ring, the rows are routed
-        here and travel as MXFP8 codes and scales with their top-k
-        (`mxfp8_row_gather`), which the experts take as their input."""
+        here and travel packed with their top-k as MXFP8 (`mxfp8_row_gather`)
+        or NVFP4 (`nvfp4_row_gather`), which the experts take directly."""
         top_k = self.experts.router.top_k
         front = self.routing_front
-        if not (
+        can_route_locally = (
             self.gate_outside_runner
-            and self.takes_mxfp8_rows
             and front is not None
             and front.takes_given(self.experts)
-            and gathers_on_ring(x, top_k)
-        ):
+        )
+        gather_mode: str | None = None
+        if can_route_locally:
+            if self.takes_mxfp8_rows and gathers_on_ring(x, top_k):
+                gather_mode = "mxfp8"
+            elif self.takes_nvfp4_rows and nvfp4_gathers_on_ring(x, top_k):
+                gather_mode = "nvfp4"
+            elif self.takes_nvfp4_token_rows and nvfp4_gathers_on_ring(
+                x, top_k, per_token_scale=True
+            ):
+                gather_mode = "nvfp4_token"
+        if gather_mode is None:
             hidden_states = sp_all_gather(x)[:num_tokens]
             if self.defers_finalize(num_tokens):
                 return self.forward_unfinalized(hidden_states, input_ids)
             return self(hidden_states, input_ids, mega_gate_metadata)
+        assert front is not None
         logger.info_once(
-            "DSV4.1 token-parallel MoE: rows routed locally and gathered as MXFP8 "
-            "with their top-k on the DMA ring."
+            "DSV4.1 token-parallel MoE: rows routed locally and gathered as %s "
+            "with their top-k on the DMA ring.",
+            gather_mode.upper(),
         )
         router_logits, _ = self.gate(x)
         # The router reads the padding mask from the forward context; hand it
@@ -342,20 +400,81 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
         finally:
             if forward_context is not None:
                 forward_context.is_padding = is_padding
-        packed = pack_rows(x, topk_weights, topk_ids)
-        codes, scales, topk_weights, topk_ids = unpack_rows(
-            sp_all_gather(packed)[:num_tokens], x.shape[1], topk_ids.shape[1]
-        )
-        rows = QuantizedActivation(codes, scales, x.dtype, codes.shape, kMxfp8Dynamic)
+        if gather_mode == "mxfp8":
+            packed = pack_rows(x, topk_weights, topk_ids)
+            codes, scales, topk_weights, topk_ids = unpack_rows(
+                sp_all_gather(packed)[:num_tokens], x.shape[1], topk_ids.shape[1]
+            )
+            rows = QuantizedActivation(
+                codes, scales, x.dtype, codes.shape, kMxfp8Dynamic
+            )
+            shared_rows: torch.Tensor | QuantizedActivation | None = None
+        else:
+            shared_format: typing.Literal["none", "mxfp8", "bf16"] = (
+                "none"
+                if self.shared_experts is None
+                else ("mxfp8" if self._nvfp4_shared_mxfp8 else "bf16")
+            )
+            if gather_mode == "nvfp4_token":
+                packed = pack_nvfp4_token_rows(x, topk_weights, topk_ids)
+                codes, scales, token_scales, topk_weights, topk_ids, shared = (
+                    unpack_nvfp4_token_rows(
+                        sp_all_gather(packed)[:num_tokens],
+                        x.shape[1],
+                        topk_ids.shape[1],
+                        shared_format=shared_format,
+                    )
+                )
+                rows = QuantizedActivation(
+                    codes,
+                    scales,
+                    x.dtype,
+                    torch.Size((codes.shape[0], x.shape[1])),
+                    kNvfp4DynamicToken,
+                    scale2=token_scales,
+                )
+            else:
+                a1_gscale = self._nvfp4_a1_gscale()
+                assert a1_gscale is not None
+                packed = pack_nvfp4_rows(x, a1_gscale, topk_weights, topk_ids)
+                codes, scales, topk_weights, topk_ids, shared = unpack_nvfp4_rows(
+                    sp_all_gather(packed)[:num_tokens],
+                    x.shape[1],
+                    topk_ids.shape[1],
+                    a1_gscale,
+                    shared_format=shared_format,
+                )
+                rows = QuantizedActivation(
+                    codes,
+                    scales,
+                    x.dtype,
+                    torch.Size((codes.shape[0], x.shape[1])),
+                    kNvfp4Dynamic,
+                )
+            if isinstance(shared, tuple):
+                shared_codes, shared_scales = shared
+                shared_rows = QuantizedActivation(
+                    shared_codes,
+                    shared_scales,
+                    x.dtype,
+                    shared_codes.shape,
+                    kMxfp8Dynamic,
+                )
+            else:
+                shared_rows = shared
         with front.given(topk_weights, topk_ids):
             if self.defers_finalize(num_tokens):
                 return self.forward_unfinalized(
-                    rows, input_ids, router_logits=topk_weights
+                    rows,
+                    input_ids,
+                    router_logits=topk_weights,
+                    shared_experts_input=shared_rows,
                 )
             return self.experts(
                 hidden_states=rows,
                 router_logits=topk_weights,
                 input_ids=input_ids,
+                shared_experts_input=shared_rows,
             )
 
     def _maybe_prequantize_mxfp8_rows(
@@ -403,6 +522,7 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
         hidden_states: torch.Tensor | QuantizedActivation,
         input_ids: torch.Tensor | None,
         router_logits: torch.Tensor | None = None,
+        shared_experts_input: torch.Tensor | QuantizedActivation | None = None,
     ) -> MoEOutput:
         """`forward` with the routed top-k reduction, the shared-expert add and
         the all-reduce left open."""
@@ -416,10 +536,12 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
             prequant = self._maybe_prequantize_mxfp8_rows(hidden_states)
             if prequant is not None:
                 hidden_states = prequant
+        if shared_experts_input is None:
+            shared_experts_input = hidden_states
         # The runner's custom op returns tensors only, so run its body directly.
         shared_output, routed = _unpack(
             self.experts._forward_impl(
-                hidden_states, router_logits, hidden_states, input_ids
+                hidden_states, router_logits, shared_experts_input, input_ids
             )
         )
         assert shared_output is not None

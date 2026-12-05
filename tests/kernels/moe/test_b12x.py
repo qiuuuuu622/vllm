@@ -1578,3 +1578,282 @@ def test_b12x_compressed_csf_scales_match_decoded_scales(
             torch.testing.assert_close(
                 output, apply(False, tokens), rtol=0, atol=tolerance[tokens]
             )
+
+
+@pytest.mark.cpu_test
+def test_b12x_nvfp4_preparation_avoids_padding_32_aligned_w4a4(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """W4A4 (`gated_half_alignment=32`) keeps 288-channel shards unpadded
+    while swizzling scales to 128x4, saving 11.1% FP4 weight VRAM; W4A16/CSF
+    (`gated_half_alignment=64`) keeps 64-aligned padding, and 48 still pads
+    to 64."""
+    from vllm.model_executor.layers.quantization.utils import b12x_moe as b12x_moe_mod
+    from vllm.utils.math_utils import round_up
+
+    def swizzle_cpu(scale: torch.Tensor) -> torch.Tensor:
+        b, m, k = scale.shape
+        m_pad = round_up(m, 128)
+        k_pad = round_up(k, 4)
+        padded = torch.zeros((b, m_pad, k_pad), dtype=scale.dtype)
+        padded[:, :m, :k] = scale
+        return (
+            padded.reshape(b, m_pad // 128, 4, 32, k_pad // 4, 4)
+            .permute(0, 1, 4, 3, 2, 5)
+            .contiguous()
+            .reshape(b, m_pad, k_pad)
+        )
+
+    monkeypatch.setattr(b12x_moe_mod, "swizzle_blockscale", swizzle_cpu)
+
+    e, h, inter = 2, 256, 288
+    w13 = torch.ones((e, 2 * inter, h // 2), dtype=torch.uint8)
+    w13_scale = torch.ones((e, 2 * inter, h // 16), dtype=torch.float8_e4m3fn)
+    w2 = torch.ones((e, h, inter // 2), dtype=torch.uint8)
+    w2_scale = torch.ones((e, h, inter // 16), dtype=torch.float8_e4m3fn)
+    gs = torch.ones((e,), dtype=torch.float32)
+
+    # W4A4 (default gated_half_alignment=32): zero FP4 weight padding at inter=288.
+    p_w13, p_w13_s, _, _, p_w2, p_w2_s, _, _ = prepare_nvfp4_moe_layer_for_b12x(
+        w13,
+        w13_scale,
+        gs,
+        gs,
+        w2,
+        w2_scale,
+        gs,
+        gs,
+        is_act_and_mul=True,
+        reorder_w13=False,
+        gated_half_alignment=32,
+    )
+    assert p_w13.shape == (e, 576, h // 2)
+    assert p_w13_s.shape == (e, 640, h // 16)
+    assert p_w2.shape == (e, h, 144)
+    assert p_w2_s.shape == (e, h, 20)
+
+    # W4A16 / CSF (gated_half_alignment=64): preserves 288 -> 320 padding.
+    p64_w13, p64_w13_s, _, _, p64_w2, p64_w2_s, _, _ = prepare_nvfp4_moe_layer_for_b12x(
+        w13,
+        w13_scale,
+        gs,
+        gs,
+        w2,
+        w2_scale,
+        gs,
+        gs,
+        is_act_and_mul=True,
+        reorder_w13=True,
+        gated_half_alignment=64,
+    )
+    assert p64_w13.shape == (e, 640, h // 2)
+    assert p64_w13_s.shape == (e, 640, h // 16)
+    assert p64_w2.shape == (e, h, 160)
+    assert p64_w2_s.shape == (e, h, 20)
+
+    # 16-mod-32 (inter=48) still pads to 64 under gated_half_alignment=32.
+    w13_48 = torch.ones((e, 96, 32), dtype=torch.uint8)
+    w13_s48 = torch.ones((e, 96, 4), dtype=torch.float8_e4m3fn)
+    w2_48 = torch.ones((e, 64, 24), dtype=torch.uint8)
+    w2_s48 = torch.ones((e, 64, 3), dtype=torch.float8_e4m3fn)
+    q_w13, q_w13_s, _, _, q_w2, q_w2_s, _, _ = prepare_nvfp4_moe_layer_for_b12x(
+        w13_48,
+        w13_s48,
+        gs,
+        gs,
+        w2_48,
+        w2_s48,
+        gs,
+        gs,
+        is_act_and_mul=True,
+        gated_half_alignment=32,
+    )
+    assert q_w13.shape == (e, 128, 32)
+    assert q_w13_s.shape == (e, 128, 4)
+    assert q_w2.shape == (e, 64, 32)
+    assert q_w2_s.shape == (e, 128, 4)
+
+
+@pytest.mark.cpu_test
+def test_b12x_pre_capture_planner_populates_all_layers_before_capture(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`B12xExperts` registers as a `CudagraphPreCapturePlanner` via
+    `RoutedExperts -> quant_method -> moe_kernel -> fused_experts`, preventing
+    capture-time plan misses when FULL warmup is deduplicated, and sharing
+    immutable plans across identical layers."""
+    from contextlib import contextmanager, nullcontext
+    from dataclasses import dataclass
+    from unittest.mock import MagicMock, patch
+
+    from vllm.config import CompilationConfig, CUDAGraphMode, SchedulerConfig
+    from vllm.model_executor.layers.fused_moe import b12x as b12x_mod
+    from vllm.v1.worker.gpu import cudagraph_utils as gpu_cg
+    from vllm.v1.worker.gpu.cudagraph_regimes import (
+        CudagraphPreCapturePlanner,
+        collect_pre_capture_planners,
+    )
+    from vllm.v1.worker.gpu.cudagraph_utils import (
+        BatchExecutionDescriptor,
+        CudaGraphManager,
+    )
+
+    monkeypatch.delenv("VLLM_CUDAGRAPH_WARMUP_ALL", raising=False)
+    monkeypatch.setattr(b12x_mod, "_SHARED_PLANS", {})
+
+    @dataclass(frozen=True)
+    class _FakeWeightPlan:
+        num_experts: int = 4
+        hidden_size: int = 128
+        intermediate_size: int = 64
+
+    plan_calls: list[int] = []
+    capturing = False
+
+    def fake_plan(caps):
+        assert not capturing, "fused_moe.plan must not run inside CUDA capture"
+        plan_calls.append(caps.max_tokens)
+        return SimpleNamespace(
+            tokens=caps.max_tokens,
+            scratch_specs=lambda: [SimpleNamespace(dtype=torch.uint8, shape=(64,))],
+        )
+
+    fake_fused_moe = SimpleNamespace(
+        Caps=lambda **kwargs: SimpleNamespace(**kwargs),
+        plan=fake_plan,
+    )
+    monkeypatch.setattr(b12x_mod, "_require_b12x_fused_moe", lambda: fake_fused_moe)
+    monkeypatch.setattr(b12x_mod, "_is_current_stream_capturing", lambda: capturing)
+
+    class _FakeRoutedExperts(torch.nn.Module):
+        def __init__(self, experts: B12xExperts) -> None:
+            super().__init__()
+            self.quant_method = SimpleNamespace(
+                moe_kernel=SimpleNamespace(fused_experts=experts)
+            )
+
+    class _FakeModel(torch.nn.Module):
+        def __init__(self, n_layers: int = 3) -> None:
+            super().__init__()
+            self.layers = torch.nn.ModuleList()
+            self.experts_list: list[B12xExperts] = []
+            for _ in range(n_layers):
+                exp = B12xExperts(
+                    make_dummy_moe_config(
+                        hidden_dim=128,
+                        intermediate_size=64,
+                        experts_per_token=2,
+                    ),
+                    _quant_config("nvfp4", "nvfp4"),
+                )
+                exp._prepared_experts = SimpleNamespace(
+                    w1_fp4=torch.empty(0, dtype=torch.uint8),
+                    plan=_FakeWeightPlan(),
+                )
+                exp._activation = MoEActivation.SILU
+                self.experts_list.append(exp)
+                self.layers.append(_FakeRoutedExperts(exp))
+
+    model = _FakeModel(n_layers=3)
+    planners = collect_pre_capture_planners(model)
+    assert len(planners) == 3
+    assert all(isinstance(p, CudagraphPreCapturePlanner) for p in planners)
+    assert [id(p) for p in planners] == [id(e) for e in model.experts_list]
+
+    comp_cfg = CompilationConfig(
+        cudagraph_mode=CUDAGraphMode.FULL,
+        cudagraph_capture_sizes=[32, 48],
+        cudagraph_num_of_warmups=1,
+    )
+    comp_cfg.max_cudagraph_capture_size = 48
+    comp_cfg.post_init_cudagraph_sizes()
+    vllm_config = MagicMock(spec=VllmConfig)
+    vllm_config.compilation_config = comp_cfg
+    vllm_config.scheduler_config = SchedulerConfig.default_factory(max_num_seqs=48)
+    vllm_config.parallel_config = ParallelConfig(tensor_parallel_size=1)
+    vllm_config.speculative_config = None
+    vllm_config.num_speculative_tokens = 0
+    vllm_config.use_cumem_cudagraph_pool = False
+    vllm_config.model_config.max_model_len = 8192
+
+    monkeypatch.setattr(
+        gpu_cg,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+    monkeypatch.setattr(
+        gpu_cg.current_platform, "get_global_graph_pool", lambda: object()
+    )
+
+    manager = CudaGraphManager(
+        vllm_config=vllm_config,
+        device=torch.device("cpu"),
+        cudagraph_mode=CUDAGraphMode.FULL,
+        decode_query_lens={1: 48},
+    )
+    # 48 warms (interval (32..64], align=16); 32 is in (16..32] so test 48 & 48's
+    # sibling 64? With breakpoints (32, 64), 48 and 64 share (32..64], align=16 ->
+    # 64 warms eagerly, 48 skips warmup and relies on pre-capture planner!
+    descs = [
+        BatchExecutionDescriptor(
+            cg_mode=CUDAGraphMode.FULL,
+            num_tokens=t,
+            num_reqs=t,
+            uniform_token_count=1,
+        )
+        for t in (64, 48)
+    ]
+    manager._capture_descs = {CUDAGraphMode.FULL: descs}
+    warmed: list[int] = []
+    captured: list[int] = []
+
+    @contextmanager
+    def _fake_cuda_graph(*_a, **_kw):
+        nonlocal capturing
+        capturing = True
+        try:
+            yield
+        finally:
+            capturing = False
+
+    @contextmanager
+    def _fake_graph_capture(*_a, **_kw):
+        yield SimpleNamespace(stream=MagicMock())
+
+    def create_forward_fn(desc: BatchExecutionDescriptor):
+        manager._set_capture_attn_metadatas([(desc.num_tokens, {})])
+
+        def forward_fn(cg_mode: CUDAGraphMode) -> None:
+            if cg_mode == CUDAGraphMode.NONE:
+                warmed.append(desc.num_tokens)
+            else:
+                captured.append(desc.num_tokens)
+            # Every layer resolves its plan during both warmup and capture.
+            for exp in model.experts_list:
+                exp._plan(
+                    tokens=desc.num_tokens,
+                    topk=2,
+                    activation=MoEActivation.SILU,
+                )
+
+        return forward_fn
+
+    with (
+        patch.object(gpu_cg, "graph_capture", _fake_graph_capture),
+        patch.object(gpu_cg, "current_stream", return_value=MagicMock()),
+        patch.object(gpu_cg, "get_offloader", return_value=MagicMock()),
+        patch.object(gpu_cg, "is_global_first_rank", return_value=False),
+        patch.object(gpu_cg.torch.cuda, "CUDAGraph"),
+        patch.object(gpu_cg.torch.cuda, "graph", _fake_cuda_graph),
+        nullcontext(),
+    ):
+        manager.capture(create_forward_fn, model=model, breakpoints=(32, 64))
+
+    assert warmed == [64]
+    assert captured == [64, 48]
+    # Shared plan cache calls `fused_moe.plan` once per unique token count
+    # (64 during warmup, 48 during pre-capture), not 3x per token count.
+    assert plan_calls == [64, 48]
+    for exp in model.experts_list:
+        assert (64, 2, MoEActivation.SILU, False) in exp._plans
+        assert (48, 2, MoEActivation.SILU, False) in exp._plans
