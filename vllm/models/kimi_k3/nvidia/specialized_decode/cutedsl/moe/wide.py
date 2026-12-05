@@ -58,6 +58,7 @@ from ..common.primitives import (
     unpack_bf16,
     view,
 )
+from ..gemm.projection import PreparedProjection
 from .experts import (
     LIST_EXPERTS,
     LIST_PAIRS,
@@ -77,6 +78,60 @@ def wide_batches(batches):
     """The wide MoE's batches among `batches`: past the prepared 64, at most
     WIDE_ROWS."""
     return tuple(b for b in batches if 64 < b <= WIDE_ROWS)
+
+
+# Split-K projection upper row bounds for wide MoE's two latency-bound BF16 GEMMs:
+# - sharded front (`[b, 7168] @ [N, 7168]^T -> FP32`): cuBLAS emits a 2-kernel
+#   split-K + `splitKreduce_kernel` round-trip (~13.2 us at B128); `SplitKGemm`
+#   reduces in cluster DSMEM in a single PDL-overlapped kernel.
+# - tail `routed_expert_up_proj` (`[b, 3584] @ [N, 3584]^T + shared_slice`):
+#   cuBLAS disables split-K on strided `badd` (`56` CTAs at B128, 11% HBM SOL);
+#   accumulating `SplitKGemm` runs 112 CTAs with PDL weight preload during
+#   `rmsNormLamport`.
+WIDE_FRONT_MAX = 320
+WIDE_UP_MAX = 320
+
+
+def wide_front_policies(batches, k=7168):
+    """Split-K tactics (mma_m, mma_n, split_k, ab_stages) for the sharded front
+    FP32 projection (`K = 7168`)."""
+    if k <= 0 or k % 128:
+        return {}
+    k_tiles = k // 128
+    policies = {}
+    for b in batches:
+        if not 64 < b <= WIDE_FRONT_MAX:
+            continue
+        tactic = (64, 64, 4, 5) if b <= 192 and k_tiles % 4 == 0 else (64, 64, 2, 5)
+        if k_tiles % tactic[2] == 0:
+            policies[b] = tactic
+    return policies
+
+
+def wide_up_policies(batches, k=3584):
+    """Split-K tactics (mma_m, mma_n, split_k, ab_stages) for the accumulating
+    tail `routed_expert_up_proj` (`K = 3584`)."""
+    if k <= 0 or k % 128:
+        return {}
+    k_tiles = k // 128
+    policies = {}
+    for b in batches:
+        if not 64 < b <= WIDE_UP_MAX:
+            continue
+        tactic = (64, 64, 4, 5) if b <= 128 and k_tiles % 4 == 0 else (64, 64, 2, 6)
+        if k_tiles % tactic[2] == 0:
+            policies[b] = tactic
+    return policies
+
+
+def _tma_aligned(tensor):
+    return (
+        tensor.dim() == 2
+        and tensor.dtype in (torch.bfloat16, torch.float16)
+        and tensor.stride(1) == 1
+        and (tensor.stride(0) * tensor.element_size()) % 16 == 0
+        and tensor.data_ptr() % 16 == 0
+    )
 
 
 # Routed-expert engine per batch: whole wide MoE layer, TP8 (8 GB300 ranks, slowest
@@ -341,6 +396,9 @@ class WideScratch:
         self.expanded = empty((0, 3584))  # the spec engine's rows (``reserve``)
         self.bound = False
         self.latent = empty((cap, 3584))  # this rank's routed latent partial
+        front_rows = 896 // tp
+        front_cols = front_rows + (-front_rows % 16) + 3584 // tp
+        self.front_out = empty((cap, front_cols), torch.float32)
         self.experts = expert_scratch(tp, self.device, wide=True)
         h = 6144 // tp  # RouteSitu's (unused) SiTU-role arguments
         self.unused: tuple = (empty((1, 64, WIDTH)), empty((cap, 3584)))
@@ -390,6 +448,13 @@ class WideMoE:
         scalars = tuple(map(cutlass.Float32, (scale, beta, linear_beta)))
         dev = state.device.index
         self.plans: dict[int, tuple] = {}
+        self.front_proj: PreparedProjection | None = None
+        up_pol = wide_up_policies(state.batches, self.up.shape[1])
+        self.up_proj: PreparedProjection | None = (
+            PreparedProjection(self.up, up_pol, accumulate=True).prepare()
+            if up_pol and _tma_aligned(self.up)
+            else None
+        )
         names = {}
         self.shared, self.routing = batch_table(SHARED), batch_table(ROUTING)
         for b in state.batches:
@@ -414,6 +479,21 @@ class WideMoE:
                     packed = pack_front(module, rank, tp)
                 self.packed = packed
                 n, valid = packed.shape[0], 896 // tp
+                if (
+                    self.front_proj is None
+                    and state.front_out.shape[1] == n
+                    and _tma_aligned(packed)
+                ):
+                    sharded_batches = [
+                        sb
+                        for sb in state.batches
+                        if names[sb] == "spec" and self.routing.get(sb) == "sharded"
+                    ]
+                    front_pol = wide_front_policies(sharded_batches, packed.shape[1])
+                    if front_pol:
+                        self.front_proj = PreparedProjection(
+                            packed, front_pol, output_dtype=torch.float32
+                        ).prepare()
                 publish = compile_publish(b, n, valid, 3584 // tp, dev)
                 rows = state.mailbox.buffer.shape[1]
                 route = compile_sharded_route(b, renorm, tp, dev, rows)
@@ -480,7 +560,15 @@ class WideMoE:
             with torch.cuda.stream(state.front):
                 state.front.wait_event(fork)
                 device = stream(state.device)
-                front = torch.mm(x, self.packed.t(), out_dtype=torch.float32)
+                if (
+                    self.front_proj is not None
+                    and b in self.front_proj.kernels
+                    and _tma_aligned(x)
+                ):
+                    front = state.front_out[:b]
+                    self.front_proj.run(x, front)
+                else:
+                    front = torch.mm(x, self.packed.t(), out_dtype=torch.float32)
                 publish(to_cute(front), box[1], cutlass.Int32(self.rank), device)
                 route(box[0], *route_args, device)
                 if where == "beside":
@@ -527,8 +615,25 @@ class WideMoE:
         """Latent all-reduce + RMSNorm, this rank's up-projection columns added into
         the shared expert's partial, then the all-reduce of the hidden rows."""
         module, main = self.module, torch.cuda.current_stream(self.state.device)
+        b = routed.shape[0]
+        where = self.shared.get(b, "front")
+        if where != "tail":
+            # Shared expert launched ahead of the routed experts and is already done;
+            # joining before the latent norm keeps `rmsNormLamport -> up_proj` adjacent
+            # on `main` so PDL overlaps `up_proj`'s weight preload with the norm.
+            main.wait_event(self.state.events[2])
         normed = module.experts.allreduce_norm_latent_out(routed, self.norm)
-        main.wait_event(self.state.events[2])  # the shared expert's rows
+        if where == "tail":
+            main.wait_event(self.state.events[2])  # the shared expert's rows
         start, width = self.columns
-        shared.narrow(-1, start, width).addmm_(normed, self.up.t())
+        out_slice = shared.narrow(-1, start, width)
+        if (
+            self.up_proj is not None
+            and b in self.up_proj.kernels
+            and _tma_aligned(normed)
+            and _tma_aligned(out_slice)
+        ):
+            self.up_proj.run(normed, out_slice)
+        else:
+            out_slice.addmm_(normed, self.up.t())
         return tensor_model_parallel_all_reduce(shared)
