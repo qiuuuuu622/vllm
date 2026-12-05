@@ -429,6 +429,10 @@ class PcieDmaRing:
                     **env_sig,
                     "rs_codec": self.rs_codec,
                     "max_bytes": self.max_numel * 2,
+                    "topology_mode": getattr(self.runtime, "topology_mode", ""),
+                    "hier_auto_max_wire_bytes": getattr(
+                        self.runtime, "_hier_auto_max_wire_bytes", 0
+                    ),
                 }
                 for op in SHARDED_OPS:
                     curve = calibrate_strategy_curve(

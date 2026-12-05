@@ -1087,7 +1087,17 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
 
         if handoff_cp_gather:
             q = self._wq_b_proj(qr, qr_scale)
-            if compressor is not None and isinstance(attn_metadata, dict):
+            if (
+                compressor is not None
+                and getattr(compressor, "state_cache", None) is not None
+            ):
+                # Hand off the ratio-2 tail gather in its own slot so compute
+                # does not stall behind the peer's in-flight MoE reduce-scatter.
+                with dbo_handoff_slot():
+                    prev_rows = compressor.gather_prev_rows(kv_score)
+                if isinstance(attn_metadata, dict):
+                    latent = compressor(kv_score, positions, prev_rows=prev_rows)
+            elif compressor is not None and isinstance(attn_metadata, dict):
                 latent = compressor(kv_score, positions)
             window_kv = None
             cache_kv = None

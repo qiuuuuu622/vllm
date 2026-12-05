@@ -30,6 +30,7 @@ _DEFAULT_WARMUP_ITERS = 5
 _DEFAULT_TIMED_ITERS = 15
 _MAX_COARSE_PROBES = 12
 _MAX_REFINE_STEPS = 3
+_OUTLIER_CONFIRM_ROUNDS = 2
 
 TimerFn = Callable[[Callable[[], Any], torch.device], float]
 
@@ -509,6 +510,15 @@ def calibrate_pcie_ipc_envelope(
     return decisions
 
 
+def _isolated_outlier_indices(winners: Sequence[Sequence[Any]]) -> list[int]:
+    """Return interior indices whose winner differs from both equal neighbors."""
+    return [
+        i
+        for i in range(1, len(winners) - 1)
+        if winners[i - 1][1] == winners[i + 1][1] and winners[i][1] != winners[i - 1][1]
+    ]
+
+
 def calibrate_strategy_curve(
     *,
     op_kind: str,
@@ -552,10 +562,30 @@ def calibrate_strategy_curve(
         )
         return curve
 
-    winners = []
+    trial_times: dict[int, dict[str, list[float]]] = {}
+    winners: list[list[Any]] = []
     for point in ordered:
         times = {name: timer(candidates[name](point), device) for name in names}
+        trial_times[point] = {name: [elapsed] for name, elapsed in times.items()}
         winners.append([point, min(names, key=times.__getitem__)])
+
+    # Re-probe single-point interior flips in lockstep across ranks so transient
+    # startup jitter does not poison a curve entry on disk.
+    reprobe_indices = _isolated_outlier_indices(winners) if rank == 0 else []
+    reprobe_indices = broadcast_from_group_rank0(
+        reprobe_indices, tune_group, rank, world_size=world_size
+    )
+    for idx in reprobe_indices:
+        point = ordered[idx]
+        for confirm_round in range(_OUTLIER_CONFIRM_ROUNDS):
+            order = list(reversed(names)) if confirm_round % 2 == 0 else names
+            for name in order:
+                trial_times[point][name].append(timer(candidates[name](point), device))
+        medians = {
+            name: float(statistics.median(trial_times[point][name])) for name in names
+        }
+        winners[idx][1] = min(names, key=medians.__getitem__)
+
     winners = broadcast_from_group_rank0(
         winners, tune_group, rank, world_size=world_size
     )

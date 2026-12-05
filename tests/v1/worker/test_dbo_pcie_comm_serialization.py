@@ -874,3 +874,238 @@ def test_dsv41_attention_skips_nested_handoff_slot_when_already_in_slot(
         torch.zeros((16, 2, 64), dtype=torch.bfloat16),
     )
     slot_mock.assert_not_called()
+
+
+def test_dsv41_attention_shared_bus_dbo_hands_off_stateful_compressor_prev_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On ratio-2 compressor layers (`state_cache is not None`) under shared-bus
+    DBO, `_prepare_and_attn` hands off `compressor.gather_prev_rows` in its own
+    `dbo_handoff_slot` before local compression and the KV/latent gather."""
+    ws = 4
+    kv_local = torch.randn((16, 64), dtype=torch.bfloat16)
+    latent_local = torch.randn((16, 64), dtype=torch.bfloat16)
+    prev_rows_sentinel = torch.randn((4, 128), dtype=torch.float32)
+    cache_positions = torch.arange(16 * ws, dtype=torch.int64)
+    events: list[str] = []
+
+    class _FakeGroup:
+        world_size = ws
+
+        def all_gather(self, x: torch.Tensor, dim: int = -1) -> torch.Tensor:
+            events.append("cp_all_gather")
+            return x.repeat(ws, *[1] * (x.dim() - 1))
+
+    @contextmanager
+    def _track_slot(enabled: bool = True, schedule: str = "all-reduce-overlap"):
+        if enabled:
+            events.append("enter_slot")
+        try:
+            yield
+        finally:
+            if enabled:
+                events.append("exit_slot")
+
+    class _StatefulCompressor:
+        state_cache = SimpleNamespace(prefix="comp_state")
+
+        def gather_prev_rows(self, kv_score: torch.Tensor) -> torch.Tensor:
+            events.append("gather_prev_rows")
+            return prev_rows_sentinel
+
+        def __call__(self, kv_score, positions, prev_rows=None):
+            assert prev_rows is prev_rows_sentinel
+            events.append("compressor_local")
+            return latent_local
+
+        def insert_cache(self, latent, positions, rotary_emb):
+            events.append("comp_insert")
+
+    attn = object.__new__(_StubAttention)
+    attn.use_pcp = True
+    attn.cp_group = _FakeGroup()  # type: ignore[assignment]
+    attn.aux_stream_list = [object()]  # type: ignore[list-item]
+    attn.ln_events = [None] * 4  # type: ignore[list-item]
+    attn.n_local_heads = 2
+    attn.head_dim = 64
+    attn.rotary_emb = SimpleNamespace(cos_sin_cache=torch.ones((128, 32)))
+    attn.indexer_rotary_emb = attn.rotary_emb
+    attn.swa_cache_layer = SimpleNamespace(prefix="swa")
+    attn.compressor = _StatefulCompressor()  # type: ignore[assignment]
+    attn.indexer = None
+
+    def _wq_b(qr, qr_scale):
+        events.append("wq_b")
+        return torch.zeros((16, 128), dtype=torch.bfloat16)
+
+    def _insert(q, kv, positions, attn_metadata, window_kv=None, cache_kv=None):
+        events.append("kv_insert")
+        return q
+
+    def _sparse_attn(*args):
+        events.append("sparse_attn")
+
+    attn._wq_b_proj = _wq_b  # type: ignore[method-assign]
+    attn._fused_qnorm_rope_kv_insert = _insert  # type: ignore[method-assign]
+    attn._sparse_indexer_and_attn = _sparse_attn  # type: ignore[method-assign]
+
+    swa_meta = SimpleNamespace(
+        cache_positions=cache_positions, token_parallel_rows=None
+    )
+    monkeypatch.setattr(
+        attn_mod,
+        "get_forward_context",
+        lambda: SimpleNamespace(attn_metadata={"swa": swa_meta}),
+    )
+    monkeypatch.setattr(attn_mod, "dbo_should_serialize_comm", lambda: True)
+    monkeypatch.setattr(attn_mod, "dbo_in_handoff_slot", lambda: False)
+    monkeypatch.setattr(attn_mod, "dbo_handoff_slot", _track_slot)
+
+    attn._prepare_and_attn(
+        torch.zeros((16, 64), dtype=torch.bfloat16),
+        torch.zeros((16, 64), dtype=torch.bfloat16),
+        kv_local,
+        None,
+        torch.zeros((16, 128), dtype=torch.float32),
+        torch.zeros((16, 4), dtype=torch.bfloat16),
+        torch.arange(16, dtype=torch.int64),
+        torch.zeros((16, 2, 64), dtype=torch.bfloat16),
+    )
+
+    assert events == [
+        "wq_b",
+        "enter_slot",
+        "gather_prev_rows",
+        "exit_slot",
+        "compressor_local",
+        "enter_slot",
+        "cp_all_gather",
+        "exit_slot",
+        "kv_insert",
+        "comp_insert",
+        "sparse_attn",
+    ]
+
+
+@pytest.mark.parametrize("asymmetric_shard_write", [False, True])
+def test_replay_token_parallel_shared_bus_dbo_hands_off_write_kv_in_lockstep(
+    monkeypatch: pytest.MonkeyPatch,
+    asymmetric_shard_write: bool,
+) -> None:
+    """Two-thread DBO lockstep for `_replay_token_parallel`: `write_kv`'s
+    shared-bus KV/latent gather yields in a `dbo_handoff_slot`, and a peer
+    taking the non-`shard_write` branch stays in exact lockstep without deadlock."""
+    from vllm.models.deepseek_v41.decoder_replay_layers import (
+        DecoderReplayLayers,
+        ReplayBatch,
+    )
+    from vllm.models.deepseek_v41.nvidia import model as dsv41_model
+
+    timeline = _EventTimeline()
+    compute, comm, _, runtime = _install_fake_streams(monkeypatch, timeline)
+    ready_barrier = threading.Barrier(3)
+    ctxs = ubatching.make_ubatch_contexts(
+        num_micro_batches=2,
+        compute_stream=compute,  # type: ignore[arg-type]
+        comm_stream=comm,  # type: ignore[arg-type]
+        forward_contexts=[SimpleNamespace(id=0), SimpleNamespace(id=1)],  # type: ignore[list-item]
+        ready_barrier=ready_barrier,
+        schedule="all-reduce-overlap",
+        serialize_comm=True,
+    )
+
+    comm_trace: list[tuple[int, str, str]] = []
+
+    def _rec_comm(label: str):
+        def _fn(x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+            uid = ubatching.dbo_current_ubatch_id()
+            s = runtime.current().name
+            timeline.ops.append((timeline.next_seq(), s, label, f"u{uid}"))
+            comm_trace.append((uid, label, s))
+            return x
+
+        return _fn
+
+    tp_group = _make_group(
+        SimpleNamespace(
+            all_gather=_rec_comm("tp_ag"),
+            reduce_scatter=_rec_comm("tp_rs"),
+            all_reduce=_rec_comm("tp_ar"),
+            pynccl_comm=SimpleNamespace(all_reduce=_rec_comm("pynccl_ar")),
+        ),
+        "tp:0",
+    )
+    tpc_group = _make_group(SimpleNamespace(all_gather=_rec_comm("tpc_ag")), "tpc:0")
+    monkeypatch.setattr(parallel_state, "_TP", tp_group)
+    monkeypatch.setattr(dsv41_model, "get_tp_group", lambda: tp_group)
+    monkeypatch.setattr(dsv41_model, "get_token_parallel_group", lambda: tpc_group)
+    monkeypatch.setattr(
+        dsv41_model, "sp_all_gather", lambda t: tp_group.all_gather(t, dim=0)
+    )
+    monkeypatch.setattr(dsv41_model, "sp_shard", lambda t: t[:4])
+
+    def _write_kv(hidden, positions, input_ids, pre, post, res_m, resid, group=None):
+        if group is not None:
+            group.all_gather(hidden, dim=0)
+
+    replay = DecoderReplayLayers(
+        4,
+        lambda *args: (args[0],),
+        _write_kv,
+        set(),
+        "swa",
+    )
+    replay.set_replay_batch(
+        ReplayBatch(
+            rows=torch.tensor([0, 1], dtype=torch.int64),
+            forward_context=SimpleNamespace(),  # type: ignore[arg-type]
+            shard_write=True,
+        ),
+        ubatch_idx=0,
+    )
+    replay.set_replay_batch(
+        ReplayBatch(
+            rows=torch.tensor([0, 1], dtype=torch.int64),
+            forward_context=SimpleNamespace(),  # type: ignore[arg-type]
+            shard_write=not asymmetric_shard_write,
+        ),
+        ubatch_idx=1,
+    )
+
+    model = dsv41_model.DeepseekV4Model.__new__(dsv41_model.DeepseekV4Model)
+    model.decoder_replay_layers = replay
+    model.decoder_replay_start = 0
+    model.layers = [SimpleNamespace(write_kv=_write_kv)]  # type: ignore[assignment]
+
+    errors: list[BaseException] = []
+
+    def _worker(ctx: ubatching.UBatchContext) -> None:
+        try:
+            with ctx:
+                model._replay_token_parallel(
+                    torch.ones(4, 4, dtype=torch.bfloat16),
+                    torch.arange(4, dtype=torch.int64),
+                    None,
+                    torch.ones(4, 2, dtype=torch.float32),
+                    torch.ones(4, 2, dtype=torch.float32),
+                    torch.ones(4, 2, 2, dtype=torch.float32),
+                    torch.ones(4, 2, 4, dtype=torch.bfloat16),
+                )
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker, args=(c,)) for c in ctxs]
+    for t in threads:
+        t.start()
+    ready_barrier.wait(timeout=5.0)
+    ctxs[0].cpu_wait_event.set()
+    for t in threads:
+        t.join(timeout=5.0)
+        assert not t.is_alive(), "DBO _replay_token_parallel deadlocked!"
+
+    assert not errors, errors
+    # Every collective executed on comm_stream, and both microbatches took the
+    # exact same 4 yields (1 write_kv slot + 2 per-dtype gathers + 1 replay).
+    assert all(stream == "comm" for _, _, stream in comm_trace), comm_trace
+    assert ctxs[0].num_yields == ctxs[1].num_yields == 4
+    assert any(uid == 0 and label == "tpc_ag" for uid, label, _ in comm_trace)

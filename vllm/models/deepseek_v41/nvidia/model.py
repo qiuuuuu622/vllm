@@ -121,6 +121,9 @@ from vllm.v1.worker.ubatching import (
     dbo_current_ubatch_id,
     dbo_current_ubatch_token_offset,
     dbo_enabled,
+    dbo_handoff_slot,
+    dbo_in_handoff_slot,
+    dbo_should_serialize_comm,
 )
 
 from ..common.engram import (
@@ -2019,6 +2022,12 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 res_mix,
                 residual,
             )
+        # Keep lockstep with a peer microbatch taking `_replay_from_shards`,
+        # whose `write_kv` hands off its shared-bus KV/latent gather in a slot.
+        with dbo_handoff_slot(
+            dbo_should_serialize_comm() and not dbo_in_handoff_slot()
+        ):
+            pass
         num_tokens = positions.shape[0]
         hidden_states, residual, post_mix, res_mix, pre_mix = _per_dtype(
             (hidden_states, residual, post_mix, res_mix, pre_mix),
@@ -2043,16 +2052,19 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         replay = self.decoder_replay_layers
         assert replay is not None and replay.replay_batch is not None
         group = get_token_parallel_group()
-        self.layers[self.decoder_replay_start].write_kv(
-            hidden_states,
-            sp_shard(positions),
-            input_ids,
-            pre_mix,
-            post_mix,
-            res_mix,
-            residual,
-            group,
-        )
+        with dbo_handoff_slot(
+            dbo_should_serialize_comm() and not dbo_in_handoff_slot()
+        ):
+            self.layers[self.decoder_replay_start].write_kv(
+                hidden_states,
+                sp_shard(positions),
+                input_ids,
+                pre_mix,
+                post_mix,
+                res_mix,
+                residual,
+                group,
+            )
         replay_batch = replay.replay_batch
         rows = replay_batch.rows
         shard = hidden_states.shape[0]

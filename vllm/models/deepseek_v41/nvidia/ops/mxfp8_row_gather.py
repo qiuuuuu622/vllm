@@ -28,18 +28,24 @@ def row_bytes(hidden: int, top_k: int) -> int:
 
 
 def gathers_on_ring(x: torch.Tensor, top_k: int) -> bool:
-    """Whether the TP all-gather of `x`'s packed rows runs on the PCIe DMA ring,
-    the path whose time follows the bytes. Smaller gathers keep BF16 rows, and
-    with them the experts' small-batch kernels that take BF16 activations."""
+    """Whether the TP all-gather of `x`'s packed rows should use the MXFP8
+    path. Smaller gathers keep BF16 rows, and with them the experts'
+    small-batch kernels that take BF16 activations."""
     router = getattr(get_tp_group().device_communicator, "pcie", None)
     if router is None:
         return False
     world = get_tp_group().world_size
-    return router.use_dma(
-        x,
-        x.shape[0] * world * row_bytes(x.shape[1], top_k) // 2,
-        "all_gather",
-        TransportContext.current(),
+    ctx = TransportContext.current()
+    packed_numel = x.shape[0] * world * row_bytes(x.shape[1], top_k) // 2
+    if router.use_dma(x, packed_numel, "all_gather", ctx):
+        return True
+    # Keep packing when a calibrated NCCL dip rejects the smaller packed
+    # payload while the ~2x larger BF16 payload would still hit the ring.
+    ring = router.dma_ring
+    return (
+        ring is not None
+        and ring.supports_sharded(x, packed_numel, min_bytes=ring.sharded_min_bytes)
+        and router.use_dma(x, x.numel() * world, "all_gather", ctx)
     )
 
 
