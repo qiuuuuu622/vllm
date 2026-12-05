@@ -378,17 +378,20 @@ def calibrate_pcie_ipc_envelope(
     workspace: Any | None,
     make_ipc_fn: Callable[[int, int], Callable[[], Any]],
     make_nccl_fn: Callable[[int, int], Callable[[], Any]],
+    make_dma_fn: Callable[[int, int], Callable[[], Any] | None] | None = None,
     timer: TimerFn = time_cuda_op,
     baseline: str = "nccl",
     timing_mode: str | None = None,
 ) -> dict[int, EnvelopeDecision]:
-    """Benchmark FlashInfer PCIe IPC vs `make_nccl_fn` per width with disk caching.
+    """Benchmark FlashInfer PCIe IPC vs the fastest fallback per width (cached).
 
-    `baseline` names what `make_nccl_fn` dispatches to (PyNccl, or the PCIe DMA
-    ring where its curve takes over) and keys the cache. Rank 0 checks the
-    companion JSON next to `tune_cache` and broadcasts cached decisions before
-    any GPU work so every rank either hits cache together or runs the exact
-    same collective timing sequence in lockstep.
+    When `make_dma_fn` is provided and returns a callable for `(rows, width)`,
+    IPC is compared against `min(nccl, dma)` so a slower DMA path can never
+    inflate IPC's winning envelope. `baseline` identifies the fallback
+    configuration and keys the cache. Rank 0 checks the companion JSON next to
+    `tune_cache` and broadcasts cached decisions before any GPU work so every
+    rank either hits cache together or runs the exact same collective timing
+    sequence in lockstep.
     """
     cache_file = envelope_cache_path(tune_cache)
     env_sig = build_env_signature(device, world_size, tune_group, workspace)
@@ -452,8 +455,12 @@ def calibrate_pcie_ipc_envelope(
 
         def _probe_row(rows: int, w: int = width) -> bool:
             ipc_us = timer(make_ipc_fn(rows, w), device)
-            nccl_us = timer(make_nccl_fn(rows, w), device)
-            return ipc_us <= nccl_us
+            best_fallback_us = timer(make_nccl_fn(rows, w), device)
+            if make_dma_fn is not None:
+                dma_fn = make_dma_fn(rows, w)
+                if dma_fn is not None:
+                    best_fallback_us = min(best_fallback_us, timer(dma_fn, device))
+            return ipc_us <= best_fallback_us
 
         for rows in coarse_probes:
             measured_wins[rows] = _probe_row(rows)

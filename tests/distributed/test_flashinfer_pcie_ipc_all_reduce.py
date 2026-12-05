@@ -1286,3 +1286,266 @@ def test_ar_cudagraph_calibration_rebinds_workspace_onto_single_capture_stream(
     assert len(seen_streams) == 6  # 3 buckets x (ipc + nccl)
     assert all(s is created_streams[0] for s in seen_streams)
     assert rebind_events == ["enter_stream", "rebind", "rebind", "exit_stream"]
+
+
+def test_ar_envelope_calibration_benchmarks_against_min_nccl_dma_no_inflation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """Slow DMA must never inflate IPC's AR envelope above what beats NCCL.
+
+    Reproduces #273: with `VLLM_AR_PCIE_DMA_MIN_MB=0.5` and an uncalibrated
+    `PcieDmaRing` that is slower than NCCL (`370 us` vs `180 us`), IPC
+    (`90 us <= 165`, `240 us > 165`) must still cap at `165` against
+    `min(nccl, dma)` instead of inflating to `288`/`384`.
+    """
+    import json
+
+    monkeypatch.setattr(torch.accelerator, "synchronize", Mock())
+    latency_us: dict[str, float] = {}
+
+    ar_ws = Mock(supports=Mock(return_value=True))
+    ar_ws.all_reduce.side_effect = lambda inp, out=None: latency_us.__setitem__(
+        "last", 90.0 if inp.shape[0] <= 165 else 240.0
+    )
+    monkeypatch.setattr(
+        pcie_ipc,
+        "flashinfer_comm",
+        SimpleNamespace(PcieIpcAllReduceWorkspace=Mock(return_value=ar_ws)),
+    )
+
+    pynccl = Mock(disabled=False)
+    pynccl.all_reduce.side_effect = lambda inp, out: latency_us.__setitem__(
+        "last", 180.0
+    )
+
+    dma_min = int(round(0.5 * (1 << 20)))
+    slow_ring = Mock(
+        disabled=False, all_reduce_min_bytes=dma_min, sharded_min_bytes=0, curves={}
+    )
+
+    def _slow_dma_ar(inp, *, out=None, use_eager_replay=True):
+        latency_us["last"] = 370.0
+        return out
+
+    slow_ring.should_use.side_effect = lambda inp: inp.nbytes >= dma_min
+    slow_ring.all_reduce.side_effect = _slow_dma_ar
+    slow_ring.dispatch_signature.return_value = (
+        f"dma_ring:0::{{}}:ar={dma_min}:i8:16777216"
+    )
+
+    def timer(fn, _dev):
+        fn()
+        return latency_us["last"]
+
+    capture_sizes = [8, 32, 64, 128, 165, 192, 240, 288, 320, 384]
+    ar_cache = tmp_path / "pcie_ipc_allreduce_tp_8.json"
+
+    def _run(dma_ring):
+        comm = _uninitialized_comm()
+        comm.world_size = 8
+        comm.device = torch.device("cpu")
+        comm.setup(
+            hidden_dim=5120,
+            dtype=torch.bfloat16,
+            capture_sizes=capture_sizes,
+            tune_cache=ar_cache,
+            pynccl_comm=pynccl,
+            envelope_timer=timer,
+            dma_ring=dma_ring,
+        )
+        return comm
+
+    vs_nccl = _run(None)
+    vs_slow_dma = _run(slow_ring)
+    assert vs_nccl.ar_max_rows == {5120: 165}
+    assert vs_slow_dma.ar_max_rows == {5120: 165}
+    assert slow_ring.all_reduce.call_count > 0
+
+    raw_cache = json.loads(envelope_cache_path(ar_cache).read_text(encoding="utf-8"))
+    baselines = {entry["key"]["baseline"] for entry in raw_cache.values()}
+    assert "nccl" in baselines
+    assert any(b.startswith("min(nccl,dma_ring:") for b in baselines)
+
+
+def test_ar_envelope_3way_crossover_and_320_row_draft_coverage(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """4 MiB AR workspace cap evaluates 320-row draft ARs (3.125 MiB at h=5120)
+    honestly against `min(nccl, dma)`, respects calibrated DMA curves, and
+    handles small->IPC, medium->NCCL, large->DMA 3-way crossovers."""
+    from vllm.distributed.device_communicators.pcie_ipc_envelope import StrategyCurve
+
+    monkeypatch.setattr(torch.accelerator, "synchronize", Mock())
+    latency_us: dict[str, float] = {}
+
+    ar_ws = Mock(supports=Mock(return_value=True))
+    monkeypatch.setattr(
+        pcie_ipc,
+        "flashinfer_comm",
+        SimpleNamespace(PcieIpcAllReduceWorkspace=Mock(return_value=ar_ws)),
+    )
+
+    pynccl = Mock(disabled=False)
+    # Realistic Pro 6000 decode grid (includes 165, 192, 240, 288, 320, 384, 512).
+    capture_sizes = [
+        1,
+        2,
+        4,
+        8,
+        16,
+        32,
+        48,
+        64,
+        96,
+        128,
+        165,
+        192,
+        224,
+        240,
+        256,
+        288,
+        320,
+        384,
+        448,
+        512,
+    ]
+
+    def timer(fn, _dev):
+        fn()
+        return latency_us["last"]
+
+    def _run(tag: str, dma_ring=None):
+        comm = _uninitialized_comm()
+        comm.world_size = 8
+        comm.device = torch.device("cpu")
+        comm.setup(
+            hidden_dim=5120,
+            dtype=torch.bfloat16,
+            capture_sizes=capture_sizes,
+            tune_cache=tmp_path / f"pcie_ipc_allreduce_{tag}.json",
+            pynccl_comm=pynccl,
+            envelope_timer=timer,
+            dma_ring=dma_ring,
+        )
+        return comm
+
+    # 1. IPC beats NCCL up to 320 rows (3.125 MiB draft AR) and loses at 384.
+    ar_ws.all_reduce.side_effect = lambda inp, out=None: latency_us.__setitem__(
+        "last", 150.0 if inp.shape[0] <= 320 else 260.0
+    )
+    pynccl.all_reduce.side_effect = lambda inp, out: latency_us.__setitem__(
+        "last", 200.0
+    )
+    comm_320 = _run("draft320")
+    assert comm_320.ar_max_rows == {5120: 320}
+    assert comm_320.ar_envelope[5120].allows(320) is True
+    assert comm_320.ar_envelope[5120].allows(384) is False
+
+    # 2. 3-way regime:
+    #    - <= 128 rows: IPC (90 us) < NCCL (180 us) < DMA (350 us) -> IPC
+    #    - 165..240 rows: NCCL (180 us) < IPC (210 us) < DMA (350 us) -> NCCL
+    #    - >= 288 rows: DMA (130 us) < NCCL (260 us) < IPC (210 us) -> DMA
+    def _ipc_3way(inp, out=None):
+        latency_us["last"] = 90.0 if inp.shape[0] <= 128 else 210.0
+
+    def _nccl_3way(inp, out):
+        latency_us["last"] = 180.0 if inp.shape[0] <= 240 else 260.0
+
+    def _dma_3way(inp, *, out=None, use_eager_replay=True):
+        latency_us["last"] = 350.0 if inp.shape[0] <= 240 else 130.0
+        return out
+
+    ar_ws.all_reduce.side_effect = _ipc_3way
+    pynccl.all_reduce.side_effect = _nccl_3way
+    dma_min = int(round(0.5 * (1 << 20)))
+    dma_probed_rows: list[int] = []
+
+    def _dma_3way_rec(inp, *, out=None, use_eager_replay=True):
+        dma_probed_rows.append(inp.shape[0])
+        return _dma_3way(inp, out=out, use_eager_replay=use_eager_replay)
+
+    # Uncalibrated DMA (curves={}): min(nccl, dma) still keeps IPC at 128.
+    ring_uncal = Mock(
+        disabled=False, all_reduce_min_bytes=dma_min, sharded_min_bytes=0, curves={}
+    )
+    ring_uncal.should_use.side_effect = lambda inp: inp.nbytes >= dma_min
+    ring_uncal.all_reduce.side_effect = _dma_3way_rec
+    ring_uncal.dispatch_signature.return_value = "dma_ring:uncal"
+    comm_uncal = _run("3way_uncal", ring_uncal)
+    assert comm_uncal.ar_max_rows == {5120: 128}
+    assert any(r <= 240 for r in dma_probed_rows)
+
+    # Calibrated DMA (curve says nccl <= 240 rows, dma_ring >= 288 rows):
+    # Stage 2 skips timing DMA where its curve already chose nccl, and times
+    # DMA where its curve chose dma_ring.
+    dma_probed_rows.clear()
+    ring_cal = Mock(
+        disabled=False,
+        all_reduce_min_bytes=dma_min,
+        sharded_min_bytes=0,
+        curves={
+            "all_reduce": StrategyCurve.from_items(
+                [
+                    (128 * 5120 * 2, "nccl"),
+                    (240 * 5120 * 2, "nccl"),
+                    (288 * 5120 * 2, "dma_ring"),
+                    (384 * 5120 * 2, "dma_ring"),
+                ]
+            )
+        },
+    )
+    ring_cal.should_use.side_effect = lambda inp: inp.nbytes >= dma_min
+    ring_cal.all_reduce.side_effect = _dma_3way_rec
+    ring_cal.dispatch_signature.return_value = "dma_ring:cal"
+    comm_cal = _run("3way_cal", ring_cal)
+    assert comm_cal.ar_max_rows == {5120: 128}
+    assert dma_probed_rows and all(r >= 288 for r in dma_probed_rows)
+
+
+def test_sharded_ag_envelope_slow_dma_never_inflates_ipc(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """Slow uncalibrated DMA ring must not inflate AG PCIe IPC max_rows above
+    what beats NCCL."""
+    monkeypatch.setattr(torch.accelerator, "synchronize", Mock())
+    latency_us: dict[str, float] = {}
+    workspace = Mock(supports=Mock(return_value=True))
+    workspace.all_gather.side_effect = lambda inp, out=None, config=None: (
+        latency_us.__setitem__("last", 20.0 if inp.shape[0] <= 32 else 90.0)
+    )
+    monkeypatch.setattr(
+        pcie_ipc,
+        "flashinfer_comm",
+        SimpleNamespace(PcieIpcAllGatherWorkspace=Mock(return_value=workspace)),
+    )
+    pynccl = Mock(disabled=False)
+    pynccl.all_gather.side_effect = lambda out, inp: latency_us.__setitem__(
+        "last", 60.0
+    )
+    slow_ring = Mock(disabled=False, sharded_min_bytes=1, curves={})
+    slow_ring.supports_sharded.side_effect = lambda inp, full, **kw: inp.shape[0] >= 16
+    slow_ring.all_gather.side_effect = lambda inp, out=None: latency_us.__setitem__(
+        "last", 150.0
+    )
+    slow_ring.dispatch_signature.return_value = "dma_ring:slow_ag"
+
+    def timer(fn, _dev):
+        fn()
+        return latency_us["last"]
+
+    def _run(dma_ring):
+        ag = _uninitialized_ag_comm()
+        ag.device = torch.device("cpu")
+        ag.setup(
+            widths={4608},
+            dtype=torch.bfloat16,
+            capture_sizes=[1, 8, 16, 32, 48, 64, 80, 128],
+            tune_cache=tmp_path / "pcie_ipc_tp_allgather_slow.json",
+            pynccl_comm=pynccl,
+            envelope_timer=timer,
+            dma_ring=dma_ring,
+        )
+        return ag.max_rows[4608]
+
+    assert _run(None) == 32
+    assert _run(slow_ring) == 32

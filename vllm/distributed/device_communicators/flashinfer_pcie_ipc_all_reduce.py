@@ -50,10 +50,12 @@ logger = init_logger(__name__)
 _SUPPORTED_WORLD_SIZES = (2, 4, 8)
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16)
 # Pure VRAM safety caps bounding CUDA-IPC slab allocation.
-# Exact FlashInfer PCIe IPC vs PyNccl crossover is calibrated at startup.
+# Exact FlashInfer PCIe IPC vs min(PyNccl, PcieDmaRing) crossover is calibrated
+# at startup; 4 MiB covers 320-row draft all-reduces (3.125 MiB at hidden=5120,
+# 3.75 MiB at hidden=6144) so they are honestly evaluated against NCCL/DMA.
 _WORKSPACE_MAX_SHARD_BYTES = 2 << 20
 _DCP_WORKSPACE_MAX_SHARD_BYTES = 4 << 20
-_WORKSPACE_MAX_AR_BYTES = 3 << 20
+_WORKSPACE_MAX_AR_BYTES = 4 << 20
 
 
 def _all_gather_workspace_max_shard_bytes(*, include_dcp: bool = False) -> int:
@@ -88,8 +90,8 @@ def _calibrate_collective_envelope(
     envelope_timer: TimerFn | None,
     dma_ring: "PcieDmaRing | None" = None,
 ) -> dict[int, EnvelopeDecision]:
-    """PCIe IPC against what runs in its place: NCCL, or the PCIe DMA ring
-    for the all-gathers and reduce-scatters its calibrated curve takes."""
+    """PCIe IPC against the best available fallback: min(NCCL, PCIe DMA ring)
+    where the DMA ring is eligible, or NCCL alone otherwise."""
     max_shard_numel = max(
         (max(cands) * w for w, cands in widths_to_candidates.items() if cands),
         default=0,
@@ -151,36 +153,46 @@ def _calibrate_collective_envelope(
         and sharded_min > 0
     )
 
-    def _make_baseline(rows: int, width: int):
+    def _make_nccl(rows: int, width: int):
         if op_kind == "all_reduce":
             inp, out = _get_pair((rows, width), (rows, width))
-            if ar_dma_active and dma_ring is not None and dma_ring.should_use(inp):
-                return lambda: dma_ring.all_reduce(inp, out=out, use_eager_replay=False)
             return lambda: pynccl_comm.all_reduce(inp, out)
         if op_kind == "reduce_scatter":
             inp, out = _get_pair((world_size * rows, width), (rows, width))
-            if (
-                sharded_dma_active
-                and dma_ring is not None
-                and router.use_dma(
-                    inp, inp.numel(), "reduce_scatter", TransportContext.SM_FREE
-                )
-            ):
-                return lambda: dma_ring.reduce_scatter(inp, out=out)
             return lambda: pynccl_comm.reduce_scatter(out, inp)
         inp, out = _get_pair((rows, width), (world_size * rows, width))
-        if (
-            sharded_dma_active
-            and dma_ring is not None
-            and router.use_dma(inp, out.numel(), "all_gather", TransportContext.SM_FREE)
+        return lambda: pynccl_comm.all_gather(out, inp)
+
+    dma_active = ar_dma_active or sharded_dma_active
+
+    def _make_dma(rows: int, width: int):
+        if dma_ring is None:
+            return None
+        if op_kind == "all_reduce":
+            inp, out = _get_pair((rows, width), (rows, width))
+            if ar_dma_active and router.use_dma_all_reduce(
+                inp, TransportContext.SM_FREE
+            ):
+                return lambda: dma_ring.all_reduce(inp, out=out, use_eager_replay=False)
+            return None
+        if op_kind == "reduce_scatter":
+            inp, out = _get_pair((world_size * rows, width), (rows, width))
+            if sharded_dma_active and router.use_dma(
+                inp, inp.numel(), "reduce_scatter", TransportContext.SM_FREE
+            ):
+                return lambda: dma_ring.reduce_scatter(inp, out=out)
+            return None
+        inp, out = _get_pair((rows, width), (world_size * rows, width))
+        if sharded_dma_active and router.use_dma(
+            inp, out.numel(), "all_gather", TransportContext.SM_FREE
         ):
             return lambda: dma_ring.all_gather(inp, out=out)
-        return lambda: pynccl_comm.all_gather(out, inp)
+        return None
 
     use_cudagraph = op_kind == "all_reduce" and envelope_timer is None
     baseline = (
-        dma_ring.dispatch_signature()
-        if (ar_dma_active or sharded_dma_active) and dma_ring is not None
+        f"min(nccl,{dma_ring.dispatch_signature()})"
+        if dma_active and dma_ring is not None
         else "nccl"
     )
     timing_mode = (
@@ -233,7 +245,8 @@ def _calibrate_collective_envelope(
                 tune_cache=tune_cache,
                 workspace=workspace,
                 make_ipc_fn=_make_ipc,
-                make_nccl_fn=_make_baseline,
+                make_nccl_fn=_make_nccl,
+                make_dma_fn=_make_dma if dma_active else None,
                 timer=timer,
                 baseline=baseline,
                 timing_mode=timing_mode,

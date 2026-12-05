@@ -1808,3 +1808,182 @@ def test_cuda_communicator_all_reduce_dispatch_order_ipc_dma_pynccl(
     torch.testing.assert_close(comm.all_reduce(gap), gap + 3)
     assert len(dma_ar_calls) == 1
     assert _as_mock(comm.pynccl_comm).all_reduce.call_count == 1
+
+
+def test_ring_all_reduce_calibration_prevents_slow_dma_stealing_medium_sizes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """`PcieDmaRing.calibrate()` calibrates `all_reduce` even when
+    `sharded_min_bytes == 0`, persists the curve, keeps NCCL on sizes where
+    DMA is slower (e.g. 320-row Draft AR and 1024-tok prefill), routes large
+    DMA-winning sizes to DMA, and still enables DMA under DBO."""
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
+    monkeypatch.setattr(
+        cuda_communicator, "should_nccl_symm_mem_allreduce", lambda *_: False
+    )
+
+    ws = 8
+    hidden = 5120
+    dma_min = int(round(0.5 * (1 << 20)))
+    ring, _ = _fake_dma_ring(ws, sharded_min_bytes=0, all_reduce_min_bytes=dma_min)
+    ring.ar_codec = "i8"
+    ring.max_numel = (16 << 20) // 2
+    ring.alignment = ws * 128
+
+    latency_us: dict[str, float] = {}
+    dma_ar_calls: list[int] = []
+
+    def _ring_ar(inp: torch.Tensor, *, out=None, use_eager_replay: bool = True):
+        # Slow below 6 MiB (e.g. 3.125 MiB Draft AR -> 374 us vs NCCL 198 us),
+        # faster at >= 6 MiB (e.g. 10 MiB -> 240 us vs NCCL 320 us).
+        dma_ar_calls.append(inp.shape[0])
+        latency_us["last"] = 374.0 if inp.nbytes < (6 << 20) else 240.0
+        return inp + 1 if out is None else out
+
+    def _nccl_ar(inp: torch.Tensor, out: torch.Tensor | None = None):
+        latency_us["last"] = 198.0 if inp.nbytes < (6 << 20) else 320.0
+        return inp + 3 if out is None else out
+
+    ring.all_reduce = _ring_ar  # type: ignore[method-assign]
+    pynccl = Mock(disabled=False)
+    pynccl.all_reduce.side_effect = _nccl_ar
+
+    timed = 0
+
+    def timer(fn, _dev):
+        nonlocal timed
+        fn()
+        timed += 1
+        return latency_us["last"]
+
+    cache = tmp_path / "pcie_dma_ring_ar.json"
+    ring.calibrate(pynccl, None, 0, cache, row_numel=hidden, max_rows=1024, timer=timer)
+    assert "all_reduce" in ring.curves
+    assert "all_gather" not in ring.curves and "reduce_scatter" not in ring.curves
+    curve = ring.curves["all_reduce"]
+    # Peak 1024 rows (10 MiB) is probed directly.
+    assert curve.points[-1] == 1024 * hidden * 2
+    assert curve.lookup(320 * hidden * 2) == "nccl"
+    assert curve.lookup(1024 * hidden * 2) == "dma_ring"
+
+    # Second calibration hits disk cache with zero timer invocations.
+    timed_before = timed
+    again, _ = _fake_dma_ring(ws, sharded_min_bytes=0, all_reduce_min_bytes=dma_min)
+    again.ar_codec = "i8"
+    again.max_numel = ring.max_numel
+    again.alignment = ring.alignment
+    again.calibrate(
+        pynccl, None, 0, cache, row_numel=hidden, max_rows=1024, timer=timer
+    )
+    assert timed == timed_before
+    assert again.curves == ring.curves
+    assert again.dispatch_signature() == ring.dispatch_signature()
+
+    # Runtime 3-way dispatch: IPC (<= 288) -> calibrated DMA (>= 6 MiB) -> NCCL.
+    dma_ar_calls.clear()
+    pynccl.all_reduce.reset_mock()
+    ipc_ar = Mock()
+    ipc_ar.should_use.side_effect = lambda inp, **_kw: inp.shape[0] <= 288
+    ipc_ar.all_reduce.side_effect = lambda inp: inp + 2
+
+    comm = _fake_cuda_comm(
+        ws,
+        pynccl_comm=pynccl,
+        pcie_dma_ring=ring,
+        _owns_pcie_dma_ring=True,
+        fi_pcie_ipc_ar_comm=ipc_ar,
+    )
+
+    monkeypatch.setattr("vllm.v1.worker.ubatching.dbo_enabled", lambda *_a: False)
+    # 1. Small/target decode (192 rows) -> IPC.
+    t_192 = torch.zeros((192, hidden), dtype=torch.bfloat16)
+    torch.testing.assert_close(comm.all_reduce(t_192), t_192 + 2)
+    assert ipc_ar.all_reduce.call_count == 1
+    assert not dma_ar_calls
+    pynccl.all_reduce.assert_not_called()
+
+    # 2. Medium Draft AR (320 rows = 3.125 MiB): outside IPC and DMA curve says
+    #    nccl -> MUST route to NCCL, never slow DMA!
+    t_320 = torch.zeros((320, hidden), dtype=torch.bfloat16)
+    torch.testing.assert_close(comm.all_reduce(t_320), t_320 + 3)
+    assert not dma_ar_calls
+    assert pynccl.all_reduce.call_count == 1
+
+    # 3. Large (1024 rows = 10 MiB): DMA curve beats NCCL -> PcieDmaRing!
+    t_1024 = torch.zeros((1024, hidden), dtype=torch.bfloat16)
+    torch.testing.assert_close(comm.all_reduce(t_1024), t_1024 + 1)
+    assert dma_ar_calls == [1024]
+    assert pynccl.all_reduce.call_count == 1
+
+    # 4. Under DBO compute contention, medium 320-row AR bypasses idle curve
+    #    and uses copy-engine DMA to avoid stealing SMs.
+    monkeypatch.setattr("vllm.v1.worker.ubatching.dbo_enabled", lambda *_a: True)
+    torch.testing.assert_close(comm.all_reduce(t_320), t_320 + 1)
+    assert dma_ar_calls == [1024, 320]
+
+
+def test_ring_all_reduce_calibration_uses_cudagraph_timer_and_alignment(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """`PcieDmaRing.calibrate()` uses `time_cuda_op_cudagraph` for AR by
+    default (isolated with `timing_mode='cudagraph'`), and
+    `all_reduce_calibration_points` enforces `alignment` for non-multiple widths."""
+    ws = 8
+    ring, _ = _fake_dma_ring(ws, sharded_min_bytes=0, all_reduce_min_bytes=512 << 10)
+    ring.ar_codec = "i8"
+    ring.max_numel = (16 << 20) // 2
+    ring.alignment = ws * 128  # 1024 elems
+
+    # row_numel=2560 is not divisible by 1024 (gcd=512 -> row_align=2).
+    pts = ring.all_reduce_calibration_points(row_numel=2560, max_rows=512)
+    assert pts
+    assert pts[0] >= 512 << 10
+    assert pts[-1] == 512 * 2560 * 2
+    for nbytes in pts:
+        numel = nbytes // 2
+        assert numel % 2560 == 0
+        assert numel % ring.alignment == 0
+
+    latency_us: dict[str, float] = {}
+
+    def _slow_ring_ar(
+        inp: torch.Tensor,
+        *,
+        out: torch.Tensor | None = None,
+        use_eager_replay: bool = True,
+    ) -> torch.Tensor:
+        latency_us["last"] = 350.0
+        return inp if out is None else out
+
+    ring.all_reduce = _slow_ring_ar  # type: ignore[method-assign]
+    pynccl = Mock(disabled=False)
+    pynccl.all_reduce.side_effect = lambda inp, out: latency_us.__setitem__(
+        "last", 190.0
+    )
+
+    cg_calls = 0
+
+    def _fail_eager(fn, dev):
+        raise AssertionError("AR calibration must not call eager time_cuda_op")
+
+    def _fake_cg(fn, dev, *, capture_stream=None):
+        nonlocal cg_calls
+        cg_calls += 1
+        fn()
+        return latency_us["last"]
+
+    monkeypatch.setattr(pcie_dma_ring, "time_cuda_op", _fail_eager)
+    monkeypatch.setattr(pcie_dma_ring, "time_cuda_op_cudagraph", _fake_cg)
+
+    cache = tmp_path / "pcie_dma_ring_cg.json"
+    ring.calibrate(pynccl, None, 0, cache, row_numel=5120, max_rows=1024)
+    assert cg_calls == 2 * len(ring.all_reduce_calibration_points(5120, 1024))
+    assert all(c == "nccl" for c in ring.curves["all_reduce"].choices)
+
+    raw = json.loads(cache.read_text(encoding="utf-8"))
+    assert len(raw) == 1
+    entry = next(iter(raw.values()))
+    assert entry["key"]["op_kind"] == "dma_ring_all_reduce"
+    assert entry["key"]["timing_mode"] == "cudagraph"
+    assert entry["key"]["ar_codec"] == "i8"
