@@ -7,7 +7,7 @@ import torch
 from vllm.model_executor.kernels.attention.dsa.indexer_quantization import (
     MXFP4_BLOCK_SIZE,
 )
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.math_utils import cdiv
 from vllm.utils.platform_utils import num_compute_units
 
@@ -52,6 +52,91 @@ def as_fp32_logits(logits: torch.Tensor, row_ends: torch.Tensor) -> torch.Tensor
         logits, out, row_ends.contiguous(), logits.stride(0), BLOCK=block, num_warps=8
     )
     return out
+
+
+@triton.jit
+def _sanitize_ragged_logits_kernel(
+    src_ptr,
+    dst_ptr,
+    row_starts_ptr,
+    row_ends_ptr,
+    src_stride,
+    dst_stride,
+    width,
+    HAS_ROW_STARTS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    row64 = row.to(tl.int64)
+    start = tl.load(row_starts_ptr + row).to(tl.int32) if HAS_ROW_STARTS else 0
+    start = tl.maximum(start, 0)
+    end = tl.minimum(tl.load(row_ends_ptr + row).to(tl.int32), width)
+    src_row = src_ptr + row64 * src_stride
+    dst_row = dst_ptr + row64 * dst_stride
+    base = (start // 4) * 4 if HAS_ROW_STARTS else 0
+    step = tl.num_programs(1) * BLOCK
+    first = base + tl.program_id(1) * BLOCK
+    # IEEE-754 FP32 bit patterns as signed int32:
+    #   +inf = 0x7F800000, -inf = -0x00800000, -0.0 = -0x80000000.
+    neg_inf = tl.full([BLOCK], -0x00800000, tl.int32)
+    neg_zero = tl.full([BLOCK], -0x80000000, tl.int32)
+    if start < end:
+        for col0 in range(first, end, step):
+            offs = col0 + tl.arange(0, BLOCK)
+            mask = (offs >= start) & (offs < end) if HAS_ROW_STARTS else offs < end
+            offs64 = offs.to(tl.int64)
+            bits = tl.load(src_row + offs64, mask=mask, other=0)
+            is_nan = (bits & 0x7FFFFFFF) > 0x7F800000
+            bits = tl.where(is_nan, neg_inf, bits)
+            bits = tl.where(bits == neg_zero, 0, bits)
+            tl.store(dst_row + offs64, bits, mask=mask)
+
+
+def sanitize_ragged_logits(
+    logits: torch.Tensor,
+    row_starts: torch.Tensor | None,
+    row_ends: torch.Tensor,
+) -> torch.Tensor:
+    """Rank NaNs last (`-inf`) and canonicalize `-0.0` to `+0.0` within each
+    row's `[start, end)` span, returning a contiguous tensor.
+
+    Avoids scanning and copying the uninitialized tail columns past `row_ends`
+    on wide padded decode buffers (e.g. `[rows, max_local_len]`).
+    """
+    num_rows, width = logits.shape
+    if num_rows == 0 or width == 0:
+        return logits.contiguous()
+    if (
+        HAS_TRITON
+        and logits.is_cuda
+        and logits.dtype == torch.float32
+        and logits.stride(1) == 1
+    ):
+        out = torch.empty((num_rows, width), dtype=logits.dtype, device=logits.device)
+        row_ends_c = row_ends.contiguous()
+        has_starts = row_starts is not None
+        row_starts_c = row_starts.contiguous() if row_starts is not None else row_ends_c
+        block = 1024
+        ctas = 2 * num_compute_units(logits.device.index)
+        splits = min(triton.cdiv(width, block), max(1, ctas // num_rows))
+        _sanitize_ragged_logits_kernel[(num_rows, splits)](
+            logits.view(torch.int32),
+            out.view(torch.int32),
+            row_starts_c,
+            row_ends_c,
+            logits.stride(0),
+            out.stride(0),
+            width,
+            HAS_ROW_STARTS=has_starts,
+            BLOCK=block,
+            num_warps=8,
+        )
+        return out
+    return (
+        torch.nan_to_num(logits, nan=-torch.inf, posinf=torch.inf, neginf=-torch.inf)
+        .add_(0.0)
+        .contiguous()
+    )
 
 
 def _gather_workspace_shapes(
