@@ -312,7 +312,10 @@ class CompressedTensorsW4A4Nvfp4MoEMethod(CompressedTensorsMoEMethod):
             layer.w2_weight_scale.data_ptr(),
         )
         if new_weight_ptrs != old_weight_ptrs:
+            from vllm.device_allocator import release_mem_allocator_cached_memory
+
             torch.accelerator.empty_cache()
+            release_mem_allocator_cached_memory()
 
         # Setup modular kernel.
         self.moe_quant_config = self.get_fused_moe_quant_config(layer)

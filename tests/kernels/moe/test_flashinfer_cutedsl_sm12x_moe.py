@@ -1278,6 +1278,7 @@ def test_nvfp4_process_weights_releases_old_unpadded_storage_and_empties_cache(
     import gc
     import weakref
 
+    import vllm.device_allocator as device_allocator_mod
     from vllm.model_executor.layers.fused_moe import config as moe_config_mod
     from vllm.model_executor.layers.fused_moe.oracle import nvfp4 as nvfp4_oracle
     from vllm.model_executor.layers.quantization.modelopt import (
@@ -1294,10 +1295,17 @@ def test_nvfp4_process_weights_releases_old_unpadded_storage_and_empties_cache(
         return _swizzle_blockscale_cpu(scale)
 
     empty_cache_calls = 0
+    cumem_release_calls = 0
 
     def _recording_empty_cache() -> None:
         nonlocal empty_cache_calls
         empty_cache_calls += 1
+
+    def _recording_cumem_release(*, rotate_active: bool = False) -> int:
+        nonlocal cumem_release_calls
+        assert rotate_active is False
+        cumem_release_calls += 1
+        return 0
 
     monkeypatch.setattr(fi_fp4_mod, "swizzle_blockscale", _recording_swizzle)
     monkeypatch.setattr(moe_config_mod.current_platform, "is_cuda_alike", lambda: True)
@@ -1310,6 +1318,11 @@ def test_nvfp4_process_weights_releases_old_unpadded_storage_and_empties_cache(
         ),
     )
     monkeypatch.setattr(torch.accelerator, "empty_cache", _recording_empty_cache)
+    monkeypatch.setattr(
+        device_allocator_mod,
+        "release_mem_allocator_cached_memory",
+        _recording_cumem_release,
+    )
 
     e, h = 2, 256
     moe_config = _make_moe_config(
@@ -1376,6 +1389,7 @@ def test_nvfp4_process_weights_releases_old_unpadded_storage_and_empties_cache(
     gc.collect()
 
     assert empty_cache_calls == expect_empty_cache_calls
+    assert cumem_release_calls == expect_empty_cache_calls
     assert len(swizzle_nbytes) == 2
     assert swizzle_nbytes[0] < swizzle_nbytes[1]
 

@@ -1303,7 +1303,10 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
             layer.w2_weight_scale.data_ptr(),
         )
         if new_weight_ptrs != old_weight_ptrs:
+            from vllm.device_allocator import release_mem_allocator_cached_memory
+
             torch.accelerator.empty_cache()
+            release_mem_allocator_cached_memory()
 
         self._build_moe_kernel(layer)
 
