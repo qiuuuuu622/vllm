@@ -56,6 +56,7 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp8Dynamic,
     kNvfp4Dynamic,
+    kNvfp4DynamicToken,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -122,7 +123,13 @@ from vllm.models.deepseek_v41.nvidia.ops.nvfp4_row_gather import (
     pack_rows as pack_nvfp4_rows,
 )
 from vllm.models.deepseek_v41.nvidia.ops.nvfp4_row_gather import (
+    pack_token_rows as pack_nvfp4_token_rows,
+)
+from vllm.models.deepseek_v41.nvidia.ops.nvfp4_row_gather import (
     unpack_rows as unpack_nvfp4_rows,
+)
+from vllm.models.deepseek_v41.nvidia.ops.nvfp4_row_gather import (
+    unpack_token_rows as unpack_nvfp4_token_rows,
 )
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
@@ -235,6 +242,7 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
         # (see `take_mxfp8_rows`).
         self.takes_mxfp8_rows = False
         self.takes_nvfp4_rows = False
+        self.takes_nvfp4_token_rows = False
         self._nvfp4_shared_mxfp8 = False
 
     def _nvfp4_a1_gscale(self) -> torch.Tensor | None:
@@ -251,9 +259,10 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
         - `kMxfp8Dynamic` routed experts (MXFP4/NVFP4 W4A8 Humming) + b12x
           MXFP8 shared expert take MXFP8 rows directly (`mxfp8_row_gather`).
         - `kNvfp4Dynamic` routed experts (`FlashInferCuteDSLSm12xExperts`) with
-          a shared `a1_gscale` take 4-bit NVFP4 rows (`nvfp4_row_gather`) and
-          reconstruct MXFP8 (for b12x shared expert) or BF16 in the unpack
-          pass.
+          a shared `a1_gscale`, or `kNvfp4DynamicToken` routed experts (SM120
+          Humming NVFP4 W4A4 `DeferringHummingExperts`/`HummingIndexedExperts`),
+          take 4-bit NVFP4 rows (`nvfp4_row_gather`) and reconstruct MXFP8 (for
+          b12x shared expert) or BF16 in the unpack pass.
         Otherwise the gather keeps BF16 rows."""
         from vllm.model_executor.kernels.linear.mxfp8.b12x import (
             B12xMxfp8LinearKernel,
@@ -269,7 +278,14 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
             and routed_key == kNvfp4Dynamic
             and self._nvfp4_a1_gscale() is not None
         )
-        self._nvfp4_shared_mxfp8 = self.takes_nvfp4_rows and shared_is_b12x_mxfp8
+        self.takes_nvfp4_token_rows = (
+            not self.takes_mxfp8_rows
+            and not self.takes_nvfp4_rows
+            and routed_key == kNvfp4DynamicToken
+        )
+        self._nvfp4_shared_mxfp8 = (
+            self.takes_nvfp4_rows or self.takes_nvfp4_token_rows
+        ) and shared_is_b12x_mxfp8
         if self.takes_mxfp8_rows or self._nvfp4_shared_mxfp8:
             assert gate_up is not None
             gate_up.prequantized_input = True
@@ -344,6 +360,10 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
                 gather_mode = "mxfp8"
             elif self.takes_nvfp4_rows and nvfp4_gathers_on_ring(x, top_k):
                 gather_mode = "nvfp4"
+            elif self.takes_nvfp4_token_rows and nvfp4_gathers_on_ring(
+                x, top_k, per_token_scale=True
+            ):
+                gather_mode = "nvfp4_token"
         if gather_mode is None:
             hidden_states = sp_all_gather(x)[:num_tokens]
             if self.defers_finalize(num_tokens):
@@ -390,28 +410,47 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
             )
             shared_rows: torch.Tensor | QuantizedActivation | None = None
         else:
-            a1_gscale = self._nvfp4_a1_gscale()
-            assert a1_gscale is not None
-            packed = pack_nvfp4_rows(x, a1_gscale, topk_weights, topk_ids)
             shared_format: typing.Literal["none", "mxfp8", "bf16"] = (
                 "none"
                 if self.shared_experts is None
                 else ("mxfp8" if self._nvfp4_shared_mxfp8 else "bf16")
             )
-            codes, scales, topk_weights, topk_ids, shared = unpack_nvfp4_rows(
-                sp_all_gather(packed)[:num_tokens],
-                x.shape[1],
-                topk_ids.shape[1],
-                a1_gscale,
-                shared_format=shared_format,
-            )
-            rows = QuantizedActivation(
-                codes,
-                scales,
-                x.dtype,
-                torch.Size((codes.shape[0], x.shape[1])),
-                kNvfp4Dynamic,
-            )
+            if gather_mode == "nvfp4_token":
+                packed = pack_nvfp4_token_rows(x, topk_weights, topk_ids)
+                codes, scales, token_scales, topk_weights, topk_ids, shared = (
+                    unpack_nvfp4_token_rows(
+                        sp_all_gather(packed)[:num_tokens],
+                        x.shape[1],
+                        topk_ids.shape[1],
+                        shared_format=shared_format,
+                    )
+                )
+                rows = QuantizedActivation(
+                    codes,
+                    scales,
+                    x.dtype,
+                    torch.Size((codes.shape[0], x.shape[1])),
+                    kNvfp4DynamicToken,
+                    scale2=token_scales,
+                )
+            else:
+                a1_gscale = self._nvfp4_a1_gscale()
+                assert a1_gscale is not None
+                packed = pack_nvfp4_rows(x, a1_gscale, topk_weights, topk_ids)
+                codes, scales, topk_weights, topk_ids, shared = unpack_nvfp4_rows(
+                    sp_all_gather(packed)[:num_tokens],
+                    x.shape[1],
+                    topk_ids.shape[1],
+                    a1_gscale,
+                    shared_format=shared_format,
+                )
+                rows = QuantizedActivation(
+                    codes,
+                    scales,
+                    x.dtype,
+                    torch.Size((codes.shape[0], x.shape[1])),
+                    kNvfp4Dynamic,
+                )
             if isinstance(shared, tuple):
                 shared_codes, shared_scales = shared
                 shared_rows = QuantizedActivation(

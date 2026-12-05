@@ -984,10 +984,14 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
             activation_key=activation_key,
         )
         # NONE: requantization source, which has no compute backend.
-        if self.per_token_activation and self.nvfp4_backend not in (
+        # HUMMING supports per-token NVFP4 (DynamicGroupToken W4A4) on SM120.
+        per_token_backends: tuple[NvFp4MoeBackend, ...] = (
             NvFp4MoeBackend.FLASHINFER_TRTLLM,
             NvFp4MoeBackend.NONE,
-        ):
+        )
+        if current_platform.is_device_capability_family(120):
+            per_token_backends = (*per_token_backends, NvFp4MoeBackend.HUMMING)
+        if self.per_token_activation and self.nvfp4_backend not in per_token_backends:
             raise ValueError(
                 "Per-token NVFP4 activation for pre-quantized weights "
                 "requires the FlashInfer TRTLLM MoE backend."
@@ -1246,6 +1250,7 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
             a2_scale=layer.w2_input_scale,
             is_act_and_mul=self.moe.is_act_and_mul,
             use_a16=self.use_a16,
+            per_token_activation=self.per_token_activation,
             trtllm_hidden_alignment=trtllm_nvfp4_hidden_alignment(
                 per_token_activation=self.per_token_activation,
                 is_act_and_mul=self.moe.is_act_and_mul,

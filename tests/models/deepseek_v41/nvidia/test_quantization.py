@@ -363,3 +363,168 @@ def test_deferring_marlin_experts_refuse_unsupported():
     experts._lora_context = object()
     with pytest.raises(NotImplementedError):
         experts.apply(None, torch.empty(1, 8), *[None] * 12, False)  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize(
+    ("capability", "selected_cls", "expected_method_cls", "expected_experts_cls"),
+    [
+        (
+            120,
+            quantization.HummingIndexedExperts,
+            quantization.HummingNvFp4MoEMethod,
+            quantization.DeferringHummingExperts,
+        ),
+        (
+            120,
+            object,
+            quantization.HummingNvFp4MoEMethod,
+            object,
+        ),
+        (
+            100,
+            quantization.HummingIndexedExperts,
+            quantization.ModelOptNvFp4FusedMoE,
+            quantization.HummingIndexedExperts,
+        ),
+    ],
+)
+def test_nvfp4_moe_method_upgrades_humming_to_deferring_on_sm120(
+    monkeypatch,
+    capability,
+    selected_cls,
+    expected_method_cls,
+    expected_experts_cls,
+):
+    from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import NvFp4MoeBackend
+    from vllm.model_executor.layers.quantization.modelopt import (
+        ModelOptNvFp4FusedMoE,
+    )
+
+    monkeypatch.setattr(quantization, "current_platform", _platform(capability))
+
+    def fake_init(self, quant_config, moe_config, scale_encoding=None):
+        del quant_config, moe_config, scale_encoding
+        self.nvfp4_backend = NvFp4MoeBackend.HUMMING
+        self.experts_cls = selected_cls
+
+    monkeypatch.setattr(ModelOptNvFp4FusedMoE, "__init__", fake_init)
+    method = quantization.nvfp4_moe_method(
+        quant_config=SimpleNamespace(),  # type: ignore[arg-type]
+        moe=SimpleNamespace(),  # type: ignore[arg-type]
+    )
+    assert type(method) is expected_method_cls
+    assert method.experts_cls is expected_experts_cls
+
+
+@pytest.mark.parametrize(
+    (
+        "capability",
+        "use_a16",
+        "per_token",
+        "env_cfg",
+        "expect_token_schema",
+        "expect_fallback",
+    ),
+    [
+        (120, False, False, None, True, True),
+        (120, False, True, None, True, False),
+        (120, True, False, None, False, True),
+        (120, False, False, '{"ignore": ["experts"]}', False, True),
+        (100, False, False, None, False, True),
+    ],
+)
+def test_sm120_humming_nvfp4_defaults_to_per_token_w4a4(
+    monkeypatch,
+    capability,
+    use_a16,
+    per_token,
+    env_cfg,
+    expect_token_schema,
+    expect_fallback,
+):
+    from vllm.model_executor.layers.fused_moe.oracle import nvfp4 as nvfp4_oracle
+    from vllm.model_executor.layers.quantization.utils import humming as humming_utils
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kNvfp4DynamicToken,
+    )
+
+    monkeypatch.setattr(nvfp4_oracle, "current_platform", _platform(capability))
+    if env_cfg is None:
+        monkeypatch.delenv("VLLM_HUMMING_INPUT_QUANT_CONFIG", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_HUMMING_INPUT_QUANT_CONFIG", env_cfg)
+
+    captured: dict[str, object] = {}
+
+    def fake_convert(
+        layer,
+        *,
+        quant_config,
+        input_schema=None,
+        allow_input_schema_fallback=True,
+    ):
+        del layer, quant_config
+        captured["input_schema"] = input_schema
+        captured["allow_fallback"] = allow_input_schema_fallback
+
+    monkeypatch.setattr(
+        humming_utils, "convert_to_humming_moe_kernel_format", fake_convert
+    )
+    layer = SimpleNamespace(
+        w13_weight=torch.empty(1),
+        w13_weight_scale=torch.empty(1),
+        w13_weight_scale_2=torch.empty(1),
+        w2_weight=torch.empty(1),
+        w2_weight_scale=torch.empty(1),
+        w2_weight_scale_2=torch.empty(1),
+    )
+    nvfp4_oracle.convert_to_nvfp4_moe_kernel_format(
+        nvfp4_backend=nvfp4_oracle.NvFp4MoeBackend.HUMMING,
+        layer=layer,
+        w13=layer.w13_weight,
+        w13_scale=layer.w13_weight_scale,
+        w13_scale_2=layer.w13_weight_scale_2,
+        a13_scale=None,
+        w2=layer.w2_weight,
+        w2_scale=layer.w2_weight_scale,
+        w2_scale_2=layer.w2_weight_scale_2,
+        a2_scale=None,
+        is_act_and_mul=True,
+        use_a16=use_a16,
+        per_token_activation=per_token,
+    )
+    assert captured["allow_fallback"] is expect_fallback
+    if expect_token_schema:
+        expected_schema = humming_utils.quant_key_to_input_schema(kNvfp4DynamicToken)
+        assert captured["input_schema"] == expected_schema
+    else:
+        assert captured["input_schema"] is None
+
+
+def test_modelopt_nvfp4_moe_allows_per_token_humming_on_sm120(monkeypatch):
+    from vllm.config.quantization import QuantizationConfigArgs
+    from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import NvFp4MoeBackend
+    from vllm.model_executor.layers.quantization import modelopt
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kNvfp4DynamicToken,
+    )
+
+    cfg = modelopt.ModelOptNvFp4Config(
+        quant_method="NVFP4",
+        quantization_args=QuantizationConfigArgs(
+            moe={"activation": kNvfp4DynamicToken}
+        ),
+    )
+    monkeypatch.setattr(
+        modelopt,
+        "select_nvfp4_moe_backend",
+        lambda **kwargs: (NvFp4MoeBackend.HUMMING, object),
+    )
+    monkeypatch.setattr(modelopt, "current_platform", _platform(120))
+    method = modelopt.ModelOptNvFp4FusedMoE(cfg, SimpleNamespace())  # type: ignore[arg-type]
+    assert method.per_token_activation is True
+    assert method.nvfp4_backend == NvFp4MoeBackend.HUMMING
+
+    monkeypatch.setattr(modelopt, "current_platform", _platform(100))
+    with pytest.raises(ValueError, match="requires the FlashInfer TRTLLM"):
+        modelopt.ModelOptNvFp4FusedMoE(cfg, SimpleNamespace())  # type: ignore[arg-type]

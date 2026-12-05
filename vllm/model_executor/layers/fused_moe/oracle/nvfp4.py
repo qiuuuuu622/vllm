@@ -522,8 +522,7 @@ def convert_to_nvfp4_moe_kernel_format(
         input_schema = None
         allow_input_schema_fallback = True
         if (
-            per_token_activation
-            and not use_a16
+            not use_a16
             and not envs.VLLM_HUMMING_INPUT_QUANT_CONFIG
             and current_platform.is_device_capability_family(120)
         ):
@@ -532,7 +531,7 @@ def convert_to_nvfp4_moe_kernel_format(
             )
 
             input_schema = quant_key_to_input_schema(kNvfp4DynamicToken)
-            allow_input_schema_fallback = False
+            allow_input_schema_fallback = not per_token_activation
 
         convert_to_humming_moe_kernel_format(
             layer,

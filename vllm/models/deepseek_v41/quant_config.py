@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.modelopt import (
         ModelOptLinearMethod,
         ModelOptNvFp4Config,
+        ModelOptNvFp4FusedMoE,
     )
 
 
@@ -64,6 +65,20 @@ def _mxfp4_moe_method(moe: FusedMoEConfig) -> Mxfp4MoEMethod:
     return Mxfp4MoEMethod(
         moe, activation_key=resolve_default_moe_activation_key(kMxfp8Dynamic)
     )
+
+
+def _nvfp4_moe_method(
+    quant_config: ModelOptNvFp4Config, moe: FusedMoEConfig
+) -> ModelOptNvFp4FusedMoE:
+    """The method of the NVFP4 routed experts; NVIDIA GPUs choose it in
+    `nvidia/quantization.py`."""
+    if current_platform.is_cuda():
+        from .nvidia.quantization import nvfp4_moe_method
+
+        return nvfp4_moe_method(quant_config, moe)
+    from vllm.model_executor.layers.quantization.modelopt import ModelOptNvFp4FusedMoE
+
+    return ModelOptNvFp4FusedMoE(quant_config=quant_config, moe_config=moe)
 
 
 class DeepseekV4FP8Config(Fp8Config):
@@ -279,14 +294,7 @@ class DeepseekV4FP8Config(Fp8Config):
                 return UnquantizedFusedMoEMethod(layer.moe_config)
             if self.expert_dtype == "fp4":
                 if self._is_nvfp4_expert_layer(prefix):
-                    from vllm.model_executor.layers.quantization.modelopt import (
-                        ModelOptNvFp4FusedMoE,
-                    )
-
-                    return ModelOptNvFp4FusedMoE(
-                        quant_config=self._get_nvfp4_config(),
-                        moe_config=layer.moe_config,
-                    )
+                    return _nvfp4_moe_method(self._get_nvfp4_config(), layer.moe_config)
                 return _mxfp4_moe_method(layer.moe_config)
             # expert_dtype == "fp8": fall through to Fp8Config which
             # returns Fp8MoEMethod with block-wise float32 scales.

@@ -467,12 +467,16 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         self._w13_group_scale = group_scale(w13_config, hidden_dim)
         self._w2_group_scale = group_scale(w2_config, intermediate_dim)
 
+    def output_hidden_dim(self, hidden_dim: int) -> int:
+        return self._hidden_dim
+
     def process_input(
         self,
         sublayer_name: str,
         inputs: torch.Tensor,
         quanted_input: torch.Tensor | None,
         input_scale: torch.Tensor | None = None,
+        input_scale_2: torch.Tensor | None = None,
         group_scales: torch.Tensor | None = None,
         expert_tokens: torch.Tensor | None = None,
         activation: MoEActivation | None = None,
@@ -491,7 +495,7 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             assert scatter_idx is None
             if activation is not None:
                 raise ValueError("Cannot apply activation to prequantized input")
-            return inputs, input_scale, None
+            return inputs, input_scale, input_scale_2
 
         quant_config = self.quant_config
         config = self.humming_configs[sublayer_name]
@@ -1028,21 +1032,34 @@ class HummingIndexedExperts(HummingExpertsBase):
         return TopKWeightAndReduceNoOP()
 
     def input_quant_key(self) -> QuantKey | None:
-        """`kMxfp8Dynamic` when GEMM1 quantizes its input to MXFP8 rows itself
-        (E4M3 codes, a UE8M0 scale of each 32 columns): the row-major scale
-        bytes are its group scales, four groups to an int32 low byte first."""
+        """The pre-quantized row format GEMM1 accepts directly:
+        - `kMxfp8Dynamic`: E4M3 codes + UE8M0 group-32 scales (row-major, four
+          groups packed per int32 low byte first).
+        - `kNvfp4DynamicToken`: packed E2M1 codes (`[T, H/2]` uint8) + E4M3
+          group-16 scales (row-major, four groups packed per int32 low byte
+          first) + float32 per-token scales (`[T, 1]`)."""
         from vllm.utils.humming import InputQuantizationMode, dtypes
 
         config = self.humming_configs["w13"]
         hadamard = self.quant_config.w1_hadamard_block_size
+        if (hadamard is not None and hadamard > 1) or self.compute_config.get(
+            "use_m_major_input_scale", False
+        ):
+            return None
         if (
             config.input_quant_mode == InputQuantizationMode.DynamicGroup
             and config.a_dtype == dtypes.float8e4m3
             and config.as_dtype == dtypes.float8e8m0
             and config.input_scale_group_size == 32
-            and (hadamard is None or hadamard <= 1)
         ):
             return kMxfp8Dynamic
+        if (
+            config.input_quant_mode == InputQuantizationMode.DynamicGroupToken
+            and config.a_dtype == dtypes.float4e2m1
+            and config.as_dtype == dtypes.float8e4m3
+            and config.input_scale_group_size == 16
+        ):
+            return kNvfp4DynamicToken
         return None
 
     @staticmethod
@@ -1198,15 +1215,18 @@ class HummingIndexedExperts(HummingExpertsBase):
         workspace2: torch.Tensor,
         expert_tokens_meta: mk.ExpertTokensMetadata | None,
         apply_router_weight_on_input: bool,
+        a1q_scale2: torch.Tensor | None = None,
     ) -> UnfinalizedMoEOutput | None:
         """Standard apply implementation for Humming indexed experts.
 
         Note: Humming kernels handle weights internally through the layer
         object, so w1, w2, a2_scale are unused. a1q_scale is None on the usual
-        path (Humming quantizes the w13 input itself); for block-FP8 activations
-        it carries the scale computed before dispatch, which is forwarded to
-        process_input so Humming skips the redundant w13 quantization. The
-        output is written into the `output` tensor the modular kernel supplies.
+        path (Humming quantizes the w13 input itself); for pre-quantized inputs
+        (block-FP8, MXFP8, or DynamicGroupToken NVFP4) it carries the primary
+        scale (and a1q_scale2 the optional per-token secondary scale) computed
+        before dispatch, which is forwarded to process_input so Humming skips
+        the redundant w13 quantization. The output is written into the `output`
+        tensor the modular kernel supplies.
         """
         routes = self.routes(
             hidden_states,
@@ -1220,6 +1240,7 @@ class HummingIndexedExperts(HummingExpertsBase):
             workspace2,
             expert_tokens_meta,
             apply_router_weight_on_input,
+            a1q_scale2=a1q_scale2,
         )
         # expert_map masks any non-local id; num_valid_tokens bounds the
         # persistent kernel to the real token rows [0, num_recv) so the padding
@@ -1251,6 +1272,7 @@ class HummingIndexedExperts(HummingExpertsBase):
         workspace2: torch.Tensor,
         expert_tokens_meta: mk.ExpertTokensMetadata | None,
         apply_router_weight_on_input: bool,
+        a1q_scale2: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """GEMM1 and GEMM2 of `apply`: the unweighted GEMM2 rows
         `[num_tokens, top_k, hidden]`, route `(t, k)` at `[t, k]`; a skipped
@@ -1272,13 +1294,15 @@ class HummingIndexedExperts(HummingExpertsBase):
             expert_tokens_meta=expert_tokens_meta,
         )
 
-        if a1q_scale is not None and a1q_scale.dtype == torch.uint8:
-            # MXFP8 rows (`input_quant_key`): their scale bytes as group scales.
-            a1q_scale = a1q_scale.view(torch.int32)
+        if a1q_scale is not None and a1q_scale.element_size() == 1:
+            # 1-byte group scales (MXFP8 uint8 UE8M0 or NVFP4 float8_e4m3fn)
+            # pack four groups per int32 low byte first for Humming.
+            a1q_scale = a1q_scale.view(torch.uint8).view(torch.int32)
         inputs, input_scale, input_scale_2 = self.process_input(
             "w13",
             inputs=hidden_states,
             input_scale=a1q_scale,
+            input_scale_2=a1q_scale2,
             quanted_input=buffers.get("quanted_gate_up_input", None),
             group_scales=buffers.get("w13_group_scales", None),
         )
@@ -1333,7 +1357,7 @@ class HummingIndexedExperts(HummingExpertsBase):
             weight=w2,
             input_scale=input_scale,
             input_scale_2=input_scale_2,
-            outputs=buffers["down_output"].view(-1, hidden_states.size(-1)),
+            outputs=buffers["down_output"].view(-1, self._hidden_dim),
             **moe_kwargs2,
         )
         return buffers["down_output"].view(*topk_ids.shape, -1)

@@ -35,6 +35,10 @@ from vllm.model_executor.layers.fused_moe.experts.marlin_moe import (
 )
 from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
+from vllm.model_executor.layers.quantization.modelopt import (
+    ModelOptNvFp4Config,
+    ModelOptNvFp4FusedMoE,
+)
 from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
@@ -337,6 +341,7 @@ class DeferringHummingExperts(HummingIndexedExperts):
         workspace2: torch.Tensor,
         expert_tokens_meta: ExpertTokensMetadata | None,
         apply_router_weight_on_input: bool,
+        a1q_scale2: torch.Tensor | None = None,
     ) -> UnfinalizedMoEOutput | None:
         # The layer routes the output by the same answer, so a call it defers
         # must defer.
@@ -357,6 +362,7 @@ class DeferringHummingExperts(HummingIndexedExperts):
                 workspace2,
                 expert_tokens_meta,
                 apply_router_weight_on_input,
+                a1q_scale2=a1q_scale2,
             )
             return None
         if expert_map is not None or apply_router_weight_on_input:
@@ -377,6 +383,7 @@ class DeferringHummingExperts(HummingIndexedExperts):
             workspace2,
             expert_tokens_meta,
             apply_router_weight_on_input,
+            a1q_scale2=a1q_scale2,
         )
         num_routes = topk_ids.numel()
         return UnfinalizedMoEOutput(
@@ -396,6 +403,22 @@ class HummingMxfp4MoEMethod(Mxfp4MoEMethod):
 
     def __init__(self, moe: FusedMoEConfig, activation_key: QuantKey | None = None):
         super().__init__(moe, activation_key=activation_key)
+        if self.experts_cls is HummingIndexedExperts:
+            self.experts_cls = DeferringHummingExperts
+
+
+class HummingNvFp4MoEMethod(ModelOptNvFp4FusedMoE):
+    """The NVFP4 routed experts on SM12x: when Humming's indexed experts are
+    selected, upgrade to `DeferringHummingExperts` so top-k finalize and
+    shared-expert add fuse into the next mHC boundary's all-reduce."""
+
+    def __init__(
+        self,
+        quant_config: ModelOptNvFp4Config,
+        moe_config: FusedMoEConfig,
+        scale_encoding: str | None = None,
+    ) -> None:
+        super().__init__(quant_config, moe_config, scale_encoding=scale_encoding)
         if self.experts_cls is HummingIndexedExperts:
             self.experts_cls = DeferringHummingExperts
 
@@ -455,3 +478,15 @@ def mxfp4_moe_method(moe: FusedMoEConfig) -> Mxfp4MoEMethod:
     elif current_platform.is_device_capability_family(120):
         method_cls = HummingMxfp4MoEMethod
     return method_cls(moe, activation_key=kMxfp8Dynamic)
+
+
+def nvfp4_moe_method(
+    quant_config: ModelOptNvFp4Config,
+    moe: FusedMoEConfig,
+) -> ModelOptNvFp4FusedMoE:
+    """The method of the NVFP4 routed experts: `HummingNvFp4MoEMethod` on
+    SM12x (upgrading `HummingIndexedExperts` to `DeferringHummingExperts`),
+    the stock `ModelOptNvFp4FusedMoE` elsewhere."""
+    if current_platform.is_device_capability_family(120):
+        return HummingNvFp4MoEMethod(quant_config=quant_config, moe_config=moe)
+    return ModelOptNvFp4FusedMoE(quant_config=quant_config, moe_config=moe)

@@ -21,6 +21,7 @@ from vllm import _custom_ops as ops
 from vllm.distributed import get_tp_group
 from vllm.distributed.device_communicators.pcie_transport import TransportContext
 from vllm.triton_utils import tl, triton
+from vllm.utils import humming as _hm
 
 GROUP = 16
 MXFP8_GROUP = 32
@@ -28,12 +29,16 @@ _GROUPS_PER_PROGRAM = 16
 _E2M1_TABLE = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
 
-def row_bytes(hidden: int, top_k: int) -> int:
-    """Bytes of one packed NVFP4 + routing row."""
-    return -(-(hidden // 2 + hidden // GROUP + 8 * top_k) // 16) * 16
+def row_bytes(hidden: int, top_k: int, *, per_token_scale: bool = False) -> int:
+    """Bytes of one packed NVFP4 + routing row (plus 4 B fp32 per-token scale
+    when `per_token_scale` is set for Humming DynamicGroupToken)."""
+    extra = 4 if per_token_scale else 0
+    return -(-(hidden // 2 + hidden // GROUP + extra + 8 * top_k) // 16) * 16
 
 
-def gathers_on_ring(x: torch.Tensor, top_k: int) -> bool:
+def gathers_on_ring(
+    x: torch.Tensor, top_k: int, *, per_token_scale: bool = False
+) -> bool:
     """Whether the TP all-gather of `x`'s packed NVFP4 rows should use the
     DMA ring path."""
     router = getattr(get_tp_group().device_communicator, "pcie", None)
@@ -41,7 +46,12 @@ def gathers_on_ring(x: torch.Tensor, top_k: int) -> bool:
         return False
     world = get_tp_group().world_size
     ctx = TransportContext.current()
-    packed_numel = x.shape[0] * world * row_bytes(x.shape[1], top_k) // 2
+    packed_numel = (
+        x.shape[0]
+        * world
+        * row_bytes(x.shape[1], top_k, per_token_scale=per_token_scale)
+        // 2
+    )
     if router.use_dma(x, packed_numel, "all_gather", ctx):
         return True
     # Keep packing when a calibrated NCCL dip rejects the smaller packed
@@ -70,6 +80,7 @@ def _decode_e2m1(nibble):
 def _pack_prequant_rows_kernel(
     codes_ptr,
     scales_ptr,
+    token_scales_ptr,
     weights_ptr,
     ids_ptr,
     out_ptr,
@@ -78,6 +89,7 @@ def _pack_prequant_rows_kernel(
     TOP_K: tl.constexpr,
     TOP_K_P2: tl.constexpr,
     GROUPS: tl.constexpr,
+    HAS_TOKEN_SCALE: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     block = tl.program_id(1)
@@ -94,7 +106,13 @@ def _pack_prequant_rows_kernel(
     tl.store(out_row + HIDDEN // 2 + scale_cols, scales, mask=in_row[:, None])
     if block == 0:
         k = tl.arange(0, TOP_K_P2)
-        routing = (out_row + HIDDEN // 2 + HIDDEN // 16).to(tl.pointer_type(tl.int32))
+        tail = (out_row + HIDDEN // 2 + HIDDEN // 16).to(tl.pointer_type(tl.int32))
+        if HAS_TOKEN_SCALE:
+            tok_scale = tl.load(token_scales_ptr + row).to(tl.int32, bitcast=True)
+            tl.store(tail, tok_scale)
+            routing = tail + 1
+        else:
+            routing = tail
         weights = tl.load(weights_ptr + row * TOP_K + k, mask=k < TOP_K)
         ids = tl.load(ids_ptr + row * TOP_K + k, mask=k < TOP_K)
         tl.store(routing + k, weights.to(tl.int32, bitcast=True), mask=k < TOP_K)
@@ -106,6 +124,7 @@ def _unpack_rows_kernel(
     packed_ptr,
     codes_ptr,
     scales_ptr,
+    token_scales_ptr,
     weights_ptr,
     ids_ptr,
     a1_gscale_ptr,
@@ -117,6 +136,7 @@ def _unpack_rows_kernel(
     TOP_K_P2: tl.constexpr,
     GROUPS: tl.constexpr,
     SHARED_MODE: tl.constexpr,  # 0: none, 1: mxfp8, 2: bf16
+    HAS_TOKEN_SCALE: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     block = tl.program_id(1)
@@ -136,9 +156,16 @@ def _unpack_rows_kernel(
     tl.store(scales_ptr + row * (HIDDEN // 16) + group * 2 + 1, s1_u8, mask=in_row)
 
     if SHARED_MODE != 0:
-        inv_gscale = tl.math.div_rn(1.0, tl.load(a1_gscale_ptr).to(tl.float32))
-        sf0 = s0_u8.to(tl.float8e4nv, bitcast=True).to(tl.float32) * inv_gscale
-        sf1 = s1_u8.to(tl.float8e4nv, bitcast=True).to(tl.float32) * inv_gscale
+        if HAS_TOKEN_SCALE:
+            row_scale = tl.load(
+                (packed_row + HIDDEN // 2 + HIDDEN // 16).to(
+                    tl.pointer_type(tl.float32)
+                )
+            )
+        else:
+            row_scale = tl.math.div_rn(1.0, tl.load(a1_gscale_ptr).to(tl.float32))
+        sf0 = s0_u8.to(tl.float8e4nv, bitcast=True).to(tl.float32) * row_scale
+        sf1 = s1_u8.to(tl.float8e4nv, bitcast=True).to(tl.float32) * row_scale
         sf = tl.where(tl.arange(0, 16)[None, :] < 8, sf0[:, None], sf1[:, None])
         val_lo = _decode_e2m1(raw_bytes & 0x0F) * sf
         val_hi = _decode_e2m1((raw_bytes >> 4) & 0x0F) * sf
@@ -182,9 +209,12 @@ def _unpack_rows_kernel(
 
     if block == 0:
         k = tl.arange(0, TOP_K_P2)
-        routing = (packed_row + HIDDEN // 2 + HIDDEN // 16).to(
-            tl.pointer_type(tl.int32)
-        )
+        tail = (packed_row + HIDDEN // 2 + HIDDEN // 16).to(tl.pointer_type(tl.int32))
+        if HAS_TOKEN_SCALE:
+            tl.store(token_scales_ptr + row, tl.load(tail).to(tl.float32, bitcast=True))
+            routing = tail + 1
+        else:
+            routing = tail
         weights = tl.load(routing + k, mask=k < TOP_K)
         ids = tl.load(routing + TOP_K + k, mask=k < TOP_K)
         tl.store(
@@ -193,6 +223,21 @@ def _unpack_rows_kernel(
             mask=k < TOP_K,
         )
         tl.store(ids_ptr + row * TOP_K + k, ids, mask=k < TOP_K)
+
+
+def _pack_e2m1_nibbles(norm: torch.Tensor, rows: int, hidden: int) -> torch.Tensor:
+    mag = norm.abs()
+    q_idx = torch.zeros_like(mag, dtype=torch.uint8)
+    q_idx = torch.where((mag > 0.25) & (mag < 0.75), 1, q_idx)
+    q_idx = torch.where((mag >= 0.75) & (mag <= 1.25), 2, q_idx)
+    q_idx = torch.where((mag > 1.25) & (mag < 1.75), 3, q_idx)
+    q_idx = torch.where((mag >= 1.75) & (mag <= 2.5), 4, q_idx)
+    q_idx = torch.where((mag > 2.5) & (mag < 3.5), 5, q_idx)
+    q_idx = torch.where((mag >= 3.5) & (mag <= 5.0), 6, q_idx)
+    q_idx = torch.where(mag > 5.0, 7, q_idx)
+    nibbles = q_idx | ((norm < 0).to(torch.uint8) << 3)
+    nibbles = nibbles.reshape(rows, hidden // 2, 2)
+    return (nibbles[..., 0] | (nibbles[..., 1] << 4)).contiguous()
 
 
 def _quantize_nvfp4_cpu(
@@ -210,23 +255,41 @@ def _quantize_nvfp4_cpu(
         groups / eff_scale[..., None],
         torch.zeros_like(groups),
     )
-    mag = norm.abs()
-    q_idx = torch.zeros_like(mag, dtype=torch.uint8)
-    q_idx = torch.where((mag > 0.25) & (mag < 0.75), 1, q_idx)
-    q_idx = torch.where((mag >= 0.75) & (mag <= 1.25), 2, q_idx)
-    q_idx = torch.where((mag > 1.25) & (mag < 1.75), 3, q_idx)
-    q_idx = torch.where((mag >= 1.75) & (mag <= 2.5), 4, q_idx)
-    q_idx = torch.where((mag > 2.5) & (mag < 3.5), 5, q_idx)
-    q_idx = torch.where((mag >= 3.5) & (mag <= 5.0), 6, q_idx)
-    q_idx = torch.where(mag > 5.0, 7, q_idx)
-    nibbles = q_idx | ((norm < 0).to(torch.uint8) << 3)
-    nibbles = nibbles.reshape(rows, hidden // 2, 2)
-    codes = (nibbles[..., 0] | (nibbles[..., 1] << 4)).contiguous()
-    return codes, scales.contiguous()
+    return _pack_e2m1_nibbles(norm, rows, hidden), scales.contiguous()
+
+
+def _quantize_nvfp4_token_cpu(
+    x: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """CPU reference DynamicGroupToken NVFP4 quantizer matching Humming's
+    `process_input(quant_mode='dynamic_group_token', quant_dtype='float4e2m1',
+    quant_group_size=16, group_scale_dtype='float8e4m3')`."""
+    rows, hidden = x.shape
+    groups = x.float().reshape(rows, hidden // GROUP, GROUP)
+    raw_scale = (groups.abs().amax(dim=-1) / 6.0).clamp_min(1e-30)
+    # Power-of-two per-token scale (UE8M0 round-up) keeping group scales <= 448.
+    raw_tok = (raw_scale.amax(dim=-1) / 448.0).clamp_min(1e-30)
+    tok_bits = (raw_tok.view(torch.int32) + 0x007FFFFF) & 0x7F800000
+    token_scales = tok_bits.view(torch.float32).reshape(rows, 1).contiguous()
+    # E4M3 group scales relative to token_scales.
+    group_scales = (
+        (raw_scale / token_scales).clamp(max=448.0).to(torch.float8_e4m3fn).contiguous()
+    )
+    eff_scale = group_scales.float() * token_scales
+    norm = torch.where(
+        eff_scale[..., None] > 0,
+        groups / eff_scale[..., None],
+        torch.zeros_like(groups),
+    )
+    return _pack_e2m1_nibbles(norm, rows, hidden), group_scales, token_scales
 
 
 def _dequantize_nvfp4_cpu(
-    codes: torch.Tensor, scales: torch.Tensor, a1_gscale: torch.Tensor
+    codes: torch.Tensor,
+    scales: torch.Tensor,
+    a1_gscale: torch.Tensor | None = None,
+    *,
+    token_scales: torch.Tensor | None = None,
 ) -> torch.Tensor:
     rows, packed_k = codes.shape
     hidden = packed_k * 2
@@ -235,8 +298,75 @@ def _dequantize_nvfp4_cpu(
     hi = (codes >> 4) & 0x0F
     nibs = torch.stack((lo, hi), dim=-1).reshape(rows, hidden // GROUP, GROUP)
     vals = lut[(nibs & 0x07).long()] * torch.where((nibs & 0x08) != 0, -1.0, 1.0)
-    sf = scales.view(torch.float8_e4m3fn).float() / a1_gscale.reshape(-1)[:1].float()
+    sf_e4m3 = scales.view(torch.float8_e4m3fn).float()
+    if token_scales is not None:
+        sf = sf_e4m3 * token_scales.reshape(rows, 1).float()
+    else:
+        assert a1_gscale is not None
+        sf = sf_e4m3 / a1_gscale.reshape(-1)[:1].float()
     return (vals * sf[..., None]).reshape(rows, hidden)
+
+
+def _pack_prequant_rows_impl(
+    codes: torch.Tensor,
+    scales: torch.Tensor,
+    token_scales: torch.Tensor | None,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+) -> torch.Tensor:
+    rows, packed_k = codes.shape
+    hidden = packed_k * 2
+    top_k = topk_ids.shape[1]
+    has_token_scale = token_scales is not None
+    assert codes.dtype == torch.uint8 and codes.is_contiguous()
+    assert hidden % 64 == 0
+    scales_u8 = scales.view(torch.uint8).reshape(rows, hidden // GROUP)
+    assert scales_u8.is_contiguous()
+    if token_scales is not None:
+        token_scales = token_scales.reshape(rows)
+        assert token_scales.dtype == torch.float32 and token_scales.is_contiguous()
+    assert topk_weights.dtype == torch.float32 and topk_ids.dtype == torch.int32
+    assert topk_weights.is_contiguous() and topk_ids.is_contiguous()
+    assert topk_weights.shape == topk_ids.shape == (rows, top_k)
+
+    stride = row_bytes(hidden, top_k, per_token_scale=has_token_scale)
+    out = torch.empty((rows, stride), dtype=torch.uint8, device=codes.device)
+    if rows:
+        if codes.is_cuda:
+            tok_ptr = token_scales if token_scales is not None else topk_weights
+            grid = (rows, triton.cdiv(hidden // MXFP8_GROUP, _GROUPS_PER_PROGRAM))
+            _pack_prequant_rows_kernel[grid](
+                codes,
+                scales_u8,
+                tok_ptr,
+                topk_weights,
+                topk_ids,
+                out,
+                out.stride(0),
+                HIDDEN=hidden,
+                TOP_K=top_k,
+                TOP_K_P2=triton.next_power_of_2(top_k),
+                GROUPS=_GROUPS_PER_PROGRAM,
+                HAS_TOKEN_SCALE=has_token_scale,
+            )
+        else:
+            out.zero_()
+            scale_end = packed_k + hidden // GROUP
+            out[:, :packed_k] = codes
+            out[:, packed_k:scale_end] = scales_u8
+            routing_start = scale_end
+            if token_scales is not None:
+                out[:, scale_end : scale_end + 4] = token_scales.view(
+                    torch.uint8
+                ).reshape(rows, 4)
+                routing_start += 4
+            out[:, routing_start : routing_start + 4 * top_k] = topk_weights.view(
+                torch.uint8
+            ).reshape(rows, 4 * top_k)
+            out[:, routing_start + 4 * top_k : routing_start + 8 * top_k] = (
+                topk_ids.view(torch.uint8).reshape(rows, 4 * top_k)
+            )
+    return out.view(torch.bfloat16)
 
 
 def pack_prequant_rows(
@@ -248,46 +378,20 @@ def pack_prequant_rows(
     """Pack pre-quantized NVFP4 codes `[T, H/2]` (uint8), row-major E4M3 scales
     `[T, H/16]`, and routing (`[T, k]` FP32 weights, int32 ids) into BF16 rows
     `[T, row_bytes / 2]` for the token-parallel all-gather."""
-    rows, packed_k = codes.shape
-    hidden = packed_k * 2
-    top_k = topk_ids.shape[1]
-    assert codes.dtype == torch.uint8 and codes.is_contiguous()
-    assert hidden % 64 == 0
-    scales_u8 = scales.view(torch.uint8).reshape(rows, hidden // GROUP)
-    assert scales_u8.is_contiguous()
-    assert topk_weights.dtype == torch.float32 and topk_ids.dtype == torch.int32
-    assert topk_weights.is_contiguous() and topk_ids.is_contiguous()
-    assert topk_weights.shape == topk_ids.shape == (rows, top_k)
+    return _pack_prequant_rows_impl(codes, scales, None, topk_weights, topk_ids)
 
-    stride = row_bytes(hidden, top_k)
-    out = torch.empty((rows, stride), dtype=torch.uint8, device=codes.device)
-    if rows:
-        if codes.is_cuda:
-            grid = (rows, triton.cdiv(hidden // MXFP8_GROUP, _GROUPS_PER_PROGRAM))
-            _pack_prequant_rows_kernel[grid](
-                codes,
-                scales_u8,
-                topk_weights,
-                topk_ids,
-                out,
-                out.stride(0),
-                HIDDEN=hidden,
-                TOP_K=top_k,
-                TOP_K_P2=triton.next_power_of_2(top_k),
-                GROUPS=_GROUPS_PER_PROGRAM,
-            )
-        else:
-            out.zero_()
-            scale_end = packed_k + hidden // GROUP
-            out[:, :packed_k] = codes
-            out[:, packed_k:scale_end] = scales_u8
-            out[:, scale_end : scale_end + 4 * top_k] = topk_weights.view(
-                torch.uint8
-            ).reshape(rows, 4 * top_k)
-            out[:, scale_end + 4 * top_k : scale_end + 8 * top_k] = topk_ids.view(
-                torch.uint8
-            ).reshape(rows, 4 * top_k)
-    return out.view(torch.bfloat16)
+
+def pack_prequant_token_rows(
+    codes: torch.Tensor,
+    scales: torch.Tensor,
+    token_scales: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+) -> torch.Tensor:
+    """Pack pre-quantized DynamicGroupToken NVFP4 codes `[T, H/2]` (uint8),
+    row-major E4M3 group scales `[T, H/16]`, float32 per-token scales `[T, 1]`,
+    and routing (`[T, k]` FP32 weights, int32 ids) into BF16 rows."""
+    return _pack_prequant_rows_impl(codes, scales, token_scales, topk_weights, topk_ids)
 
 
 def pack_rows(
@@ -314,29 +418,60 @@ def pack_rows(
     return pack_prequant_rows(codes, scales, topk_weights, topk_ids)
 
 
-def unpack_rows(
+def pack_token_rows(
+    x: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+) -> torch.Tensor:
+    """Quantize `x [T, H]` (BF16) with Humming's DynamicGroupToken NVFP4
+    (`float4e2m1`, group-16 `float8e4m3` + per-token `float32`) and pack with
+    routing into BF16 rows `[T, row_bytes(..., per_token_scale=True) / 2]`."""
+    rows, hidden = x.shape
+    assert x.dtype == torch.bfloat16 and x.stride(1) == 1 and hidden % 64 == 0
+    if rows == 0:
+        return torch.empty(
+            (0, row_bytes(hidden, topk_ids.shape[1], per_token_scale=True) // 2),
+            dtype=torch.bfloat16,
+            device=x.device,
+        )
+    if x.is_cuda:
+        x_in = x if x.is_contiguous() else x.contiguous()
+        codes, scales_i32, token_scales = _hm.process_input(
+            x_in,
+            quant_mode="dynamic_group_token",
+            quant_dtype="float4e2m1",
+            quant_group_size=GROUP,
+            group_scale_dtype="float8e4m3",
+        )
+        assert scales_i32 is not None and token_scales is not None
+        scales = scales_i32.view(torch.uint8)
+    else:
+        codes, scales, token_scales = _quantize_nvfp4_token_cpu(x)
+    return pack_prequant_token_rows(codes, scales, token_scales, topk_weights, topk_ids)
+
+
+def _unpack_rows_impl(
     packed: torch.Tensor,
     hidden: int,
     top_k: int,
-    a1_gscale: torch.Tensor | None = None,
+    a1_gscale: torch.Tensor | None,
     *,
-    shared_format: Literal["none", "mxfp8", "bf16"] = "mxfp8",
+    per_token_scale: bool,
+    shared_format: Literal["none", "mxfp8", "bf16"],
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
+    torch.Tensor | None,
     torch.Tensor,
     torch.Tensor,
     tuple[torch.Tensor, torch.Tensor] | torch.Tensor | None,
 ]:
-    """Unpack gathered NVFP4 rows into contiguous routed-expert inputs
-    (`codes [N, H/2]` uint8, `scales [N, H/16]` float8_e4m3fn), routing
-    (`weights [N, k]` fp32, `ids [N, k]` int32), and optional shared-expert
-    input (`(mxfp8_codes, mxfp8_scales)`, `bf16` tensor, or `None`)."""
     assert hidden % 64 == 0
     rows = packed.shape[0]
     raw = packed.view(torch.uint8)
-    assert raw.shape[1] == row_bytes(hidden, top_k) and raw.stride(1) == 1
-    if shared_format != "none" and a1_gscale is None:
+    assert raw.shape[1] == row_bytes(hidden, top_k, per_token_scale=per_token_scale)
+    assert raw.stride(1) == 1
+    if not per_token_scale and shared_format != "none" and a1_gscale is None:
         raise ValueError("a1_gscale is required when reconstructing shared input")
 
     device = packed.device
@@ -344,6 +479,13 @@ def unpack_rows(
     scales = torch.empty(
         (rows, hidden // GROUP), dtype=torch.float8_e4m3fn, device=device
     )
+    token_scales: torch.Tensor | None = None
+    if per_token_scale:
+        # Match humming.ops.process_input's 4-row backing alignment for `as2`.
+        token_scale_storage = torch.empty(
+            ((rows + 3) // 4) * 4, dtype=torch.float32, device=device
+        )
+        token_scales = token_scale_storage[:rows].view(rows, 1)
     weights = torch.empty((rows, top_k), dtype=torch.float32, device=device)
     ids = torch.empty((rows, top_k), dtype=torch.int32, device=device)
 
@@ -366,10 +508,11 @@ def unpack_rows(
         shared_mode = 0
 
     if rows == 0:
-        return codes, scales, weights, ids, shared_out
+        return codes, scales, token_scales, weights, ids, shared_out
 
     if packed.is_cuda:
-        gscale_ptr = codes if a1_gscale is None else a1_gscale.reshape(-1)[:1]
+        gscale_ptr = weights if a1_gscale is None else a1_gscale.reshape(-1)[:1]
+        tok_scales_ptr = token_scales if token_scales is not None else weights
         if shared_mode == 1:
             assert isinstance(shared_out, tuple)
             shared_ptr = shared_out[0].view(torch.uint8).view(torch.int16)
@@ -386,6 +529,7 @@ def unpack_rows(
             raw,
             codes,
             scales.view(torch.uint8),
+            tok_scales_ptr,
             weights,
             ids,
             gscale_ptr,
@@ -397,19 +541,32 @@ def unpack_rows(
             TOP_K_P2=triton.next_power_of_2(top_k),
             GROUPS=_GROUPS_PER_PROGRAM,
             SHARED_MODE=shared_mode,
+            HAS_TOKEN_SCALE=per_token_scale,
         )
-        return codes, scales, weights, ids, shared_out
+        return codes, scales, token_scales, weights, ids, shared_out
 
     packed_k = hidden // 2
     scale_end = packed_k + hidden // GROUP
     codes.copy_(raw[:, :packed_k])
     scales.view(torch.uint8).copy_(raw[:, packed_k:scale_end])
-    routing = raw[:, scale_end : scale_end + 8 * top_k].contiguous().view(torch.int32)
+    routing_start = scale_end
+    if token_scales is not None:
+        token_scales.copy_(
+            raw[:, scale_end : scale_end + 4]
+            .contiguous()
+            .view(torch.float32)
+            .reshape(rows, 1)
+        )
+        routing_start += 4
+    routing = (
+        raw[:, routing_start : routing_start + 8 * top_k].contiguous().view(torch.int32)
+    )
     weights.copy_(routing[:, :top_k].view(torch.float32))
     ids.copy_(routing[:, top_k:])
     if shared_mode != 0:
-        assert a1_gscale is not None
-        deq = _dequantize_nvfp4_cpu(codes, scales, a1_gscale)
+        deq = _dequantize_nvfp4_cpu(
+            codes, scales, a1_gscale=a1_gscale, token_scales=token_scales
+        )
         if shared_mode == 1:
             assert isinstance(shared_out, tuple)
             groups = deq.reshape(rows, hidden // MXFP8_GROUP, MXFP8_GROUP)
@@ -423,4 +580,64 @@ def unpack_rows(
         else:
             assert isinstance(shared_out, torch.Tensor)
             shared_out.copy_(deq.to(torch.bfloat16))
+    return codes, scales, token_scales, weights, ids, shared_out
+
+
+def unpack_rows(
+    packed: torch.Tensor,
+    hidden: int,
+    top_k: int,
+    a1_gscale: torch.Tensor | None = None,
+    *,
+    shared_format: Literal["none", "mxfp8", "bf16"] = "mxfp8",
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    tuple[torch.Tensor, torch.Tensor] | torch.Tensor | None,
+]:
+    """Unpack gathered NVFP4 rows into contiguous routed-expert inputs
+    (`codes [N, H/2]` uint8, `scales [N, H/16]` float8_e4m3fn), routing
+    (`weights [N, k]` fp32, `ids [N, k]` int32), and optional shared-expert
+    input (`(mxfp8_codes, mxfp8_scales)`, `bf16` tensor, or `None`)."""
+    codes, scales, _, weights, ids, shared_out = _unpack_rows_impl(
+        packed,
+        hidden,
+        top_k,
+        a1_gscale,
+        per_token_scale=False,
+        shared_format=shared_format,
+    )
     return codes, scales, weights, ids, shared_out
+
+
+def unpack_token_rows(
+    packed: torch.Tensor,
+    hidden: int,
+    top_k: int,
+    *,
+    shared_format: Literal["none", "mxfp8", "bf16"] = "mxfp8",
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    tuple[torch.Tensor, torch.Tensor] | torch.Tensor | None,
+]:
+    """Unpack gathered DynamicGroupToken NVFP4 rows into contiguous routed-expert
+    inputs (`codes [N, H/2]` uint8, `scales [N, H/16]` float8_e4m3fn,
+    `token_scales [N, 1]` fp32 with 4-row backing alignment), routing
+    (`weights [N, k]` fp32, `ids [N, k]` int32), and optional shared-expert
+    input (`(mxfp8_codes, mxfp8_scales)`, `bf16` tensor, or `None`)."""
+    codes, scales, token_scales, weights, ids, shared_out = _unpack_rows_impl(
+        packed,
+        hidden,
+        top_k,
+        None,
+        per_token_scale=True,
+        shared_format=shared_format,
+    )
+    assert token_scales is not None
+    return codes, scales, token_scales, weights, ids, shared_out
