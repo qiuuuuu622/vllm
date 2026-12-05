@@ -380,6 +380,7 @@ def calibrate_pcie_ipc_envelope(
     make_nccl_fn: Callable[[int, int], Callable[[], Any]],
     timer: TimerFn = time_cuda_op,
     baseline: str = "nccl",
+    timing_mode: str | None = None,
 ) -> dict[int, EnvelopeDecision]:
     """Benchmark FlashInfer PCIe IPC vs `make_nccl_fn` per width with disk caching.
 
@@ -405,6 +406,8 @@ def calibrate_pcie_ipc_envelope(
             "capture_buckets": eligible,
             "baseline": baseline,
         }
+        if timing_mode:
+            key_fields["timing_mode"] = timing_mode
         entry_id = make_cache_entry_id(f"{op_kind}_w{width}", key_fields)
         width_keys[width] = (entry_id, key_fields, eligible)
 

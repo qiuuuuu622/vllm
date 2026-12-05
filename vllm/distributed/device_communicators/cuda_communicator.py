@@ -3,7 +3,7 @@
 
 
 from contextlib import ExitStack, contextmanager
-from typing import TYPE_CHECKING, ClassVar, overload
+from typing import TYPE_CHECKING, Any, ClassVar, overload
 
 import torch
 from torch.distributed import ProcessGroup
@@ -80,7 +80,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             use_flashinfer_allreduce = False
             use_flashinfer_pcie_ipc_allreduce = False
             use_aiter_allreduce = False
-            int8_allreduce_min_mb = 0
+            dma_allreduce_min_bytes = 0
             # DCP and token-parallel groups mirror TP's ranks, so their gathers
             # and scatters share TP's PCIe DMA ring.
             dma_ag_rs_min_mb = (
@@ -117,9 +117,18 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 envs.VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC
                 and not envs.VLLM_BATCH_INVARIANT
             )
-            int8_allreduce_min_mb = (
-                0 if envs.VLLM_BATCH_INVARIANT else envs.VLLM_ALLREDUCE_INT8_MIN_MB
-            )
+            if envs.VLLM_BATCH_INVARIANT:
+                dma_allreduce_min_bytes = 0
+            else:
+                from vllm.distributed.device_communicators.pcie_dma_ring import (
+                    resolve_pcie_dma_all_reduce_min_bytes,
+                )
+
+                dma_allreduce_min_bytes = resolve_pcie_dma_all_reduce_min_bytes(
+                    envs.VLLM_AR_PCIE_DMA_MIN_MB,
+                    envs.VLLM_ALLREDUCE_INT8_MIN_MB,
+                    ar_min_mb_is_set=envs.is_set("VLLM_AR_PCIE_DMA_MIN_MB"),
+                )
             dma_ag_rs_min_mb = (
                 0 if envs.VLLM_BATCH_INVARIANT else envs.VLLM_AG_RS_PCIE_DMA_MIN_MB
             )
@@ -224,26 +233,34 @@ class CudaCommunicator(DeviceCommunicatorBase):
             else 0
         )
         if (
-            (int8_allreduce_min_mb > 0 or dma_ag_rs_min_mb > 0)
+            (dma_allreduce_min_bytes > 0 or dma_ag_rs_min_mb > 0)
             and current_platform.is_cuda()
             and self.world_size > 1
             and self.device_group is not None
         ):
             shared_dma_ring = (
                 group_kind in ("dcp", "tpc")
-                and int8_allreduce_min_mb == 0
+                and dma_allreduce_min_bytes == 0
                 and dma_ag_rs_min_mb > 0
                 and self._maybe_share_tp_pcie_dma_ring(dma_ag_rs_min_mb << 20)
             )
             if not shared_dma_ring and group_kind != "tpc":
                 from vllm.distributed.device_communicators import pcie_dma_ring
 
+                dma_max_bytes = pcie_dma_ring.resolve_pcie_dma_max_bytes(
+                    config, max_mb_override=envs.VLLM_PCIE_DMA_MAX_MB
+                )
                 replay_numels: tuple[int, ...] = ()
                 shard_numels: tuple[int, ...] = ()
                 shard_min_bytes = dma_ag_rs_min_mb << 20
                 if dbo_ag_subfloor_bytes > 0 and shard_min_bytes > 0:
                     shard_min_bytes = min(shard_min_bytes, dbo_ag_subfloor_bytes)
-                if config is not None and config.model_config is not None:
+                if (
+                    config is not None
+                    and config.model_config is not None
+                    and config.scheduler_config is not None
+                    and config.scheduler_config.max_num_batched_tokens
+                ):
                     hidden = config.model_config.get_hidden_size()
                     tokens = config.scheduler_config.max_num_batched_tokens
                     replay_numels = tuple(
@@ -254,36 +271,32 @@ class CudaCommunicator(DeviceCommunicatorBase):
                         tokens,
                         self.world_size,
                         shard_min_bytes,
-                        256 << 20,
+                        dma_max_bytes,
                     )
+                dma_ar_codec = (
+                    "bf16"
+                    if envs.VLLM_BATCH_INVARIANT or dma_allreduce_min_bytes <= 0
+                    else envs.VLLM_AR_PCIE_DMA_CODEC
+                )
                 dma_rs_codec = (
                     ""
                     if envs.VLLM_BATCH_INVARIANT or dma_ag_rs_min_mb <= 0
                     else envs.VLLM_RS_PCIE_DMA_CODEC
                 )
+                dma_kwargs: dict[str, Any] = {
+                    "group": self.device_group,
+                    "device": self.device,
+                    "all_reduce_min_bytes": dma_allreduce_min_bytes,
+                    "sharded_min_bytes": dma_ag_rs_min_mb << 20,
+                    "max_bytes": dma_max_bytes,
+                    "replay_numels": replay_numels,
+                    "shard_numels": shard_numels,
+                    "rs_codec": dma_rs_codec,
+                    "ar_codec": dma_ar_codec,
+                }
                 if dbo_ag_subfloor_bytes > 0:
-                    self.pcie_dma_ring = pcie_dma_ring.PcieDmaRing(
-                        group=self.device_group,
-                        device=self.device,
-                        all_reduce_min_bytes=int8_allreduce_min_mb << 20,
-                        sharded_min_bytes=dma_ag_rs_min_mb << 20,
-                        max_bytes=256 << 20,
-                        replay_numels=replay_numels,
-                        shard_numels=shard_numels,
-                        rs_codec=dma_rs_codec,
-                        sharded_subfloor_bytes=dbo_ag_subfloor_bytes,
-                    )
-                else:
-                    self.pcie_dma_ring = pcie_dma_ring.PcieDmaRing(
-                        group=self.device_group,
-                        device=self.device,
-                        all_reduce_min_bytes=int8_allreduce_min_mb << 20,
-                        sharded_min_bytes=dma_ag_rs_min_mb << 20,
-                        max_bytes=256 << 20,
-                        replay_numels=replay_numels,
-                        shard_numels=shard_numels,
-                        rs_codec=dma_rs_codec,
-                    )
+                    dma_kwargs["sharded_subfloor_bytes"] = dbo_ag_subfloor_bytes
+                self.pcie_dma_ring = pcie_dma_ring.PcieDmaRing(**dma_kwargs)
                 self._owns_pcie_dma_ring = True
 
         self.pcie = PcieCollectiveRouter(
@@ -565,7 +578,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             "AITER_CUSTOM",
             "CUSTOM",
             "SYMM_MEM",
-            "INT8_RING",
+            "PCIE_DMA_RING",
             "PYNCCL",
         ]
         enabled_ar_backends: list[str] = []
@@ -619,7 +632,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             and not dma_ring.disabled
             and dma_ring.all_reduce_min_bytes
         ):
-            enabled_ar_backends.append("INT8_RING")
+            enabled_ar_backends.append("PCIE_DMA_RING")
         if self.pynccl_comm is not None and not self.pynccl_comm.disabled:
             enabled_ar_backends.append("PYNCCL")
 
