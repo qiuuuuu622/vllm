@@ -151,7 +151,10 @@ class NixlBaseConnectorScheduler:
         # Gather Sliding Window sizes for each kv cache group (if any) in number of
         # blocks per KV cache group. This is used to clip the local attention window.
         sw_sizes_tokens: list[tuple[int, int]] = [
-            (p.sliding_window, g.block_size)
+            (
+                max(p.sliding_window, p.sliding_window - 1 + p.extra_retained_tokens),
+                g.block_size,
+            )
             if isinstance(p := g.manager_config.params, SlidingWindowManager.Params)
             else (0, self.block_size)
             for g in kv_cache_config.transfer_groups
@@ -427,6 +430,12 @@ class NixlBaseConnectorScheduler:
         decoder would never rebuild them, because the update is sized by the rejection
         count, which is zero for the first decode.
         """
+        if getattr(self.vllm_config, "uses_dsv41_encoder_only_handoff", False) is True:
+            # Encoder-only P computes all N prompt tokens (writing Global KV,
+            # L0..19 SWA KV, and L20 boundary `h_20` through token N-1) so D
+            # skips L0..19 on the entire <=128-token tail without an N-1
+            # mixed fallback.
+            return self.vllm_config.num_reprefillable_tokens
         return max(
             1 if self._has_mamba or self._bounded_replay else 0,
             self.vllm_config.num_reprefillable_tokens,

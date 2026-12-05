@@ -156,8 +156,31 @@ class DeepseekV4SWACache(torch.nn.Module, AttentionLayerBase):
             model_version="deepseek_v4",
             kv_quant_mode=get_kv_quant_mode(self.cache_config.cache_dtype),
         )
+        transfer_partition = ""
+        extra_retained_tokens = 0
+        if getattr(vllm_config, "uses_dsv41_encoder_only_handoff", False) is True:
+            from vllm.config.kv_transfer import dsv41_encoder_only_boundary_layer
+            from vllm.model_executor.models.utils import extract_layer_index
+
+            boundary = dsv41_encoder_only_boundary_layer(
+                vllm_config.model_config.hf_text_config
+            )
+            layer_id = extract_layer_index(self.prefix)
+            transfer_partition = (
+                "decoder_swa"
+                if self.is_draft_layer or layer_id >= boundary
+                else "encoder_swa"
+            )
+            # Retain the full `window_size` tokens (reach = window_size) so an
+            # unaligned prompt length `H` never retires block `(H - window) // bs`
+            # during P->D handoff or chunked L20..39 replay.
+            extra_retained_tokens = 1
         return SlidingWindowManager.layer_config(
-            spec, sliding_window=self.window_size, bounded_replay=self.bounded_replay
+            spec,
+            sliding_window=self.window_size,
+            extra_retained_tokens=extra_retained_tokens,
+            bounded_replay=self.bounded_replay,
+            transfer_partition=transfer_partition,
         )
 
     def forward(self): ...

@@ -1,0 +1,183 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""PIECEWISE CUDA graphs for DeepSeek-V4.1 encoder-only boundary-skip subgraphs.
+
+On Decode (`dsv41_encoder_only_prefill`), boundary-skip steps skip L0..19 for
+boundary-cached replay tokens and run:
+- L0..19 ONLY on non-boundary (`full_rows`) decode tokens (Case 2 mixed step),
+- L20..39 on all tokens (`N_dec + N_rep`, both Case 1 pure replay and Case 2
+  mixed steps).
+
+Running 20 layers eagerly on 8-GPU TP8 incurs 25-42 ms of Python dispatch
+jitter and NCCL spin-wait across ranks. Capturing each 20-layer subgraph in a
+`BreakableCUDAGraphWrapper` sharing the model graphs' capture pool keeps both
+subgraphs on PIECEWISE CUDA graphs (zero eager dispatch, zero extra graph-pool
+VRAM) while pure-decode steps remain untouched on FULL CUDA graphs.
+"""
+
+from collections.abc import Callable, Sequence
+from copy import copy
+from dataclasses import replace
+from weakref import WeakKeyDictionary
+
+import torch
+
+from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphWrapper
+from vllm.config import CUDAGraphMode, VllmConfig
+from vllm.forward_context import (
+    ForwardContext,
+    get_forward_context,
+    override_forward_context,
+)
+from vllm.v1.worker.gpu.cudagraph_utils import (
+    BatchExecutionDescriptor,
+    CudaGraphManager,
+)
+from vllm.v1.worker.ubatching import dbo_wait_comm_stream
+
+# Tight steps <= 128 preserve fast PCIe IPC AllReduce (ar_max_rows=128) on
+# PRO 6000 and avoid over-padding small co-running decode + replay batches.
+_SMALL_SUBGRAPH_SIZES: tuple[int, ...] = (
+    1,
+    2,
+    4,
+    8,
+    12,
+    16,
+    24,
+    32,
+    48,
+    64,
+    80,
+    96,
+    112,
+    128,
+    160,
+    192,
+    224,
+    256,
+    320,
+    384,
+    512,
+)
+
+
+def boundary_subgraph_capture_sizes(max_tokens: int, *, window: int = 128) -> list[int]:
+    """Compute sorted PIECEWISE capture sizes up to `max_tokens`."""
+    assert max_tokens >= 1
+    sizes = [s for s in _SMALL_SUBGRAPH_SIZES if s <= max_tokens]
+    step = max(window, 128)
+    s = 512 + step
+    while s < max_tokens:
+        sizes.append(s)
+        s += max(step, 1 << max(s.bit_length() - 3, 0))
+    if not sizes or sizes[-1] != max_tokens:
+        sizes.append(max_tokens)
+    return sorted(set(sizes))
+
+
+class BoundarySubgraphCudaGraphManager(CudaGraphManager):
+    """Breakable PIECEWISE CUDA graph manager for one boundary-skip subgraph."""
+
+    _warmed_sizes_by_owner: WeakKeyDictionary[object, dict[str, set[int]]] = (
+        WeakKeyDictionary()
+    )
+
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        device: torch.device,
+        owner: object,
+        run_fn: Callable[..., tuple[torch.Tensor, ...]],
+        capture_sizes: Sequence[int],
+        input_specs: Sequence[tuple[tuple[int, ...], torch.dtype, int | float | bool]],
+        *,
+        ubatch_idx: int = 0,
+        label: str = "boundary subgraph",
+    ) -> None:
+        sizes = sorted(set(capture_sizes))
+        assert sizes and sizes[0] >= 1
+        compilation = copy(vllm_config.compilation_config)
+        scheduler = vllm_config.scheduler_config
+        if max(sizes) > scheduler.max_num_batched_tokens:
+            raise ValueError(
+                f"{label} capture size {max(sizes)} exceeds "
+                f"max_num_batched_tokens ({scheduler.max_num_batched_tokens})."
+            )
+        compilation.cudagraph_capture_sizes = sizes
+        compilation.max_cudagraph_capture_size = max(sizes)
+        compilation.prefill_cudagraph_capture_token_sizes = sizes
+        sub_config = copy(vllm_config)
+        sub_config.compilation_config = compilation
+        super().__init__(
+            sub_config, device, CUDAGraphMode.PIECEWISE, {1: scheduler.max_num_seqs}
+        )
+        self._owner = owner
+        self.ubatch_idx = ubatch_idx
+        self.label = label
+        self.max_num_tokens = max(sizes)
+        self.breakable_cg_runner: BreakableCUDAGraphWrapper = BreakableCUDAGraphWrapper(
+            run_fn, sub_config, runtime_mode=CUDAGraphMode.PIECEWISE
+        )
+        self._fill_values: tuple[int | float | bool, ...] = tuple(
+            fill for _, _, fill in input_specs
+        )
+        self.input_buffers = [
+            torch.full((self.max_num_tokens, *shape), fill, dtype=dtype, device=device)
+            for shape, dtype, fill in input_specs
+        ]
+
+    def _warmed_sizes(self) -> set[int]:
+        per_label = self._warmed_sizes_by_owner.setdefault(self._owner, {})
+        return per_label.setdefault(self.label, set())
+
+    def _should_warmup_for_capture(self, desc: BatchExecutionDescriptor) -> bool:
+        return desc.num_tokens not in self._warmed_sizes()
+
+    def _on_warmup_for_capture_complete(self, desc: BatchExecutionDescriptor) -> None:
+        self._warmed_sizes().add(desc.num_tokens)
+
+    def release_graphs(self) -> None:
+        super().release_graphs()
+        self._warmed_sizes().clear()
+
+    def capture_graphs(
+        self,
+        prepare: Callable[[BatchExecutionDescriptor], ForwardContext],
+        stream: torch.cuda.Stream | None = None,
+    ) -> None:
+        """Capture every configured token count on `stream` (shared capture pool)."""
+
+        def create_forward_fn(desc: BatchExecutionDescriptor):
+            context = prepare(desc)
+            inputs = [buf[: desc.num_tokens] for buf in self.input_buffers]
+
+            def forward_fn(cg_mode: CUDAGraphMode) -> None:
+                with override_forward_context(
+                    replace(context, cudagraph_runtime_mode=cg_mode)
+                ):
+                    self.breakable_cg_runner(*inputs)
+
+            return forward_fn
+
+        self.capture(create_forward_fn, f"Capturing {self.label} CUDA graphs", stream)
+
+    def run(self, inputs: Sequence[torch.Tensor]) -> tuple[torch.Tensor, ...]:
+        """Copy `inputs` into static buffers, replay the PIECEWISE graph for the
+        active `ForwardContext.batch_descriptor`, and slice back to `num_rows`."""
+        num_rows = inputs[0].shape[0]
+        batch_descriptor = get_forward_context().batch_descriptor
+        assert batch_descriptor is not None
+        num_tokens = batch_descriptor.num_tokens
+        assert len(inputs) == len(self.input_buffers), (
+            f"{self.label} expected {len(self.input_buffers)} inputs, got {len(inputs)}"
+        )
+        for buf, tensor, fill in zip(self.input_buffers, inputs, self._fill_values):
+            buf[:num_rows].copy_(tensor)
+            if num_rows < num_tokens:
+                buf[num_rows:num_tokens].fill_(fill)
+        dbo_wait_comm_stream()
+        outputs = self.breakable_cg_runner(
+            *(buf[:num_tokens] for buf in self.input_buffers)
+        )
+        return tuple(out[:num_rows] for out in outputs)

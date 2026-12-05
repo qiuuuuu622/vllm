@@ -602,6 +602,7 @@ class EngineArgs:
     long_prefill_token_threshold_adaptive: bool = (
         SchedulerConfig.long_prefill_token_threshold_adaptive
     )
+    max_num_partial_prefills: int | None = SchedulerConfig.max_num_partial_prefills
     pp_microbatch_min_tokens: int = SchedulerConfig.pp_microbatch_min_tokens
     max_num_seqs: int | None = None
     max_num_active_seqs: int | None = SchedulerConfig.max_num_active_seqs
@@ -1830,6 +1831,10 @@ class EngineArgs:
             **scheduler_kwargs["long_prefill_token_threshold_adaptive"],
         )
         scheduler_group.add_argument(
+            "--max-num-partial-prefills",
+            **scheduler_kwargs["max_num_partial_prefills"],
+        )
+        scheduler_group.add_argument(
             "--pp-microbatch-min-tokens",
             **scheduler_kwargs["pp_microbatch_min_tokens"],
         )
@@ -2782,6 +2787,7 @@ class EngineArgs:
             long_prefill_token_threshold_adaptive=(
                 self.long_prefill_token_threshold_adaptive
             ),
+            max_num_partial_prefills=self.max_num_partial_prefills,
             pp_microbatch_min_tokens=self.pp_microbatch_min_tokens,
             scheduler_reserve_full_isl=self.scheduler_reserve_full_isl,
             watermark=self.watermark,

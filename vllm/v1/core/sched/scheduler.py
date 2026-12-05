@@ -79,6 +79,7 @@ from vllm.v1.engine import (
     FinishReason,
 )
 from vllm.v1.kv_cache_interface import (
+    HiddenStateCacheSpec,
     KVCacheConfig,
     get_reusable_prefix_length,
     is_mamba_prefill_checkpoint_valid,
@@ -396,6 +397,32 @@ class Scheduler(SchedulerInterface):
             f"Prefix replay windows should agree: {sorted(replay_windows)}"
         )
         self.prefix_replay_tokens = replay_windows.pop() if replay_windows else 0
+        # DeepSeek-V4.1 encoder-only P->D handoff: a load that restores the
+        # transferable L0..19 SWA and L20 boundary hidden-state groups lets
+        # Decode skip L0..19 for the replayed tail window (<= sliding_window).
+        has_encoder_boundary_transfer = any(
+            group.enable_kv_transfer
+            and group.kv_cache_specs
+            and all(
+                isinstance(spec, HiddenStateCacheSpec)
+                for spec in group.kv_cache_specs.values()
+            )
+            for group in kv_cache_config.kv_cache_groups
+        )
+        self.encoder_boundary_group_ids: tuple[int, ...] = (
+            tuple(
+                group_id
+                for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
+                if group.enable_kv_transfer and not group.prefix_cacheable
+            )
+            if has_encoder_boundary_transfer
+            else ()
+        )
+        self.max_replay_tokens_per_step: int | None = (
+            vllm_config.kv_transfer_config.get_dsv41_max_replay_tokens_per_step()
+            if vllm_config.kv_transfer_config is not None
+            else None
+        )
         self.num_prefill_lookahead = vllm_config.num_prefill_lookahead_tokens
         # The model runner skips drafting in steps where no scheduled request
         # can use the drafts. Only drafters with their own forward pass reserve
@@ -666,6 +693,7 @@ class Scheduler(SchedulerInterface):
             and not (
                 connector is not None
                 and request.num_computed_tokens == 0
+                and request.boundary_replay_end == 0
                 and connector.is_lookup_pending(request)
             )
         ]
@@ -966,6 +994,14 @@ class Scheduler(SchedulerInterface):
             self.running.sort(key=lambda r: r.is_prefill_chunk)
 
         # First, schedule the RUNNING requests.
+        max_num_partial_prefills = self.scheduler_config.max_num_partial_prefills
+        num_scheduled_partial_prefills = 0
+        has_running_decode = any(not req.is_prefill_chunk for req in self.running)
+        replay_token_budget: int | None = (
+            self.max_replay_tokens_per_step
+            if self.max_replay_tokens_per_step is not None and has_running_decode
+            else None
+        )
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
             request = self.running[req_index]
@@ -1009,6 +1045,25 @@ class Scheduler(SchedulerInterface):
                 req_index += 1
                 continue
 
+            if (
+                max_num_partial_prefills is not None
+                and request.is_prefill_chunk
+                and num_scheduled_partial_prefills >= max_num_partial_prefills
+            ):
+                req_index += 1
+                continue
+
+            is_running_replay = request.is_prefill_chunk and (
+                request.boundary_replay_end > 0 or request.replay_start > 0
+            )
+            if (
+                replay_token_budget is not None
+                and is_running_replay
+                and replay_token_budget <= 0
+            ):
+                req_index += 1
+                continue
+
             if self._ec_transfer_pending(
                 request, request.num_computed_tokens - request.num_output_placeholders
             ):
@@ -1023,6 +1078,8 @@ class Scheduler(SchedulerInterface):
             cap = prefill_caps.get(request.request_id, long_prefill_token_threshold)
             if 0 < cap < num_new_tokens:
                 num_new_tokens = cap
+            if replay_token_budget is not None and is_running_replay:
+                num_new_tokens = min(num_new_tokens, replay_token_budget)
             num_new_tokens = min(
                 num_new_tokens, token_budget, input_budget - draft_slots
             )
@@ -1196,6 +1253,10 @@ class Scheduler(SchedulerInterface):
             # Schedule the request.
             scheduled_running_reqs.append(request)
             prefill_scheduled |= request.is_prefill_chunk
+            if request.is_prefill_chunk:
+                num_scheduled_partial_prefills += 1
+            if replay_token_budget is not None and is_running_replay:
+                replay_token_budget -= num_new_tokens
             request_id = request.request_id
             req_to_new_blocks[request_id] = new_blocks
             num_scheduled_tokens[request_id] = num_new_tokens
@@ -1303,12 +1364,17 @@ class Scheduler(SchedulerInterface):
             )
             # Cleared once self.async_kv_waiting's head can't start a load.
             take_async_kv = True
+            # Set once max_num_partial_prefills blocks further prefill admission
+            # while async KV loads can still be started.
+            skip_prefill_admissions = False
             while True:
                 # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
                 # in `running` but still hold a model-runner request slot.
                 num_running = len(self.running) + self.num_waiting_for_streaming_input
                 loads_only = (
-                    num_running >= self.max_num_active_reqs or token_budget <= 0
+                    num_running >= self.max_num_active_reqs
+                    or token_budget <= 0
+                    or skip_prefill_admissions
                 )
                 if not loads_only:
                     # Requests holding KV blocks are always drained first, and are
@@ -1363,9 +1429,14 @@ class Scheduler(SchedulerInterface):
                 load_kv_async = False
                 connector_prefix_cache_queries, connector_prefix_cache_hits = 0, 0
                 did_prefix_cache_lookup = False
+                window_loaded = False
+                boundary_loaded = False
 
                 # Get already-cached tokens.
-                if request.num_computed_tokens == 0:
+                if (
+                    request.num_computed_tokens == 0
+                    and request.boundary_replay_end == 0
+                ):
                     if request.resumable and self.num_hash_lookahead_tokens:
                         # Resident KV can retain a discarded streaming token's
                         # hash. Recomputing KV must use the current token sequence.
@@ -1410,7 +1481,11 @@ class Scheduler(SchedulerInterface):
                             continue
 
                         if self.prefix_replay_tokens and not (
-                            ext_tokens and self._load_restores_replay_window(request)
+                            ext_tokens
+                            and (
+                                self._load_restores_replay_window(request)
+                                or self._load_restores_encoder_boundary(request)
+                            )
                         ):
                             # DSV41 SWA bounded replay recomputes the hit's last
                             # window, from the block holding its first
@@ -1484,8 +1559,12 @@ class Scheduler(SchedulerInterface):
                     window_loaded = bool(
                         num_external_computed_tokens
                     ) and self._load_restores_replay_window(request)
+                    boundary_loaded = bool(
+                        num_external_computed_tokens
+                    ) and self._load_restores_encoder_boundary(request)
                     if (
                         not window_loaded
+                        and not boundary_loaded
                         and 0 < num_computed_tokens <= self.prefix_replay_tokens
                     ):
                         new_computed_blocks = (
@@ -1544,6 +1623,7 @@ class Scheduler(SchedulerInterface):
                 # rewriting its cached KV. An async load replays once the KV
                 # has arrived (_update_waiting_for_remote_kv).
                 num_replay_tokens = 0
+                sync_boundary_replay_end: int | None = None
 
                 if (
                     load_kv_async
@@ -1559,6 +1639,20 @@ class Scheduler(SchedulerInterface):
                     take_async_kv = False
                     continue
 
+                is_waiting_replay = (
+                    effective_computed_tokens < request.num_tokens - 1
+                    and (
+                        boundary_loaded
+                        or request.boundary_replay_end > 0
+                        or request.replay_start > 0
+                        or (
+                            did_prefix_cache_lookup
+                            and not window_loaded
+                            and self.prefix_replay_tokens > 0
+                            and num_computed_tokens > 0
+                        )
+                    )
+                )
                 if load_kv_async:
                     # KVTransfer: loading remote KV, do not allocate for new work.
                     assert num_external_computed_tokens > 0
@@ -1570,10 +1664,33 @@ class Scheduler(SchedulerInterface):
                     # DP prefill balancing: defer this step's local prefill
                     # compute to a cadence-aligned step.
                     break
+                elif (
+                    max_num_partial_prefills is not None
+                    and num_scheduled_partial_prefills >= max_num_partial_prefills
+                    and effective_computed_tokens < request.num_tokens - 1
+                ) or (
+                    replay_token_budget is not None
+                    and is_waiting_replay
+                    and replay_token_budget <= 0
+                ):
+                    if request_queue is self.async_kv_waiting:
+                        take_async_kv = False
+                        continue
+                    if (
+                        take_async_kv
+                        and self.scheduler_config.max_num_inflight_kv_loads
+                        and self._pause_state == PauseState.UNPAUSED
+                    ):
+                        skip_prefill_admissions = True
+                        continue
+                    break
                 else:
                     request_token_budget = min(token_budget, input_budget - draft_slots)
                     if did_prefix_cache_lookup:
                         # Fresh admission: local and/or sync external hit.
+                        sync_boundary_replay_end = (
+                            num_computed_tokens if boundary_loaded else 0
+                        )
                         num_replay_tokens = self._mark_prefix_replay(
                             request, num_computed_tokens, window_loaded
                         )
@@ -1620,6 +1737,8 @@ class Scheduler(SchedulerInterface):
                         cap = limit if cap <= 0 else min(cap, limit)
                     if 0 < cap < num_new_tokens:
                         num_new_tokens = cap
+                    if replay_token_budget is not None and is_waiting_replay:
+                        num_new_tokens = min(num_new_tokens, replay_token_budget)
 
                     # chunked prefill has to be enabled explicitly to allow
                     # pooling requests to be chunked
@@ -1875,6 +1994,12 @@ class Scheduler(SchedulerInterface):
                 input_budget -= num_new_tokens + draft_slots
                 request.status = RequestStatus.RUNNING
                 request.num_computed_tokens = num_computed_tokens
+                if sync_boundary_replay_end is not None:
+                    request.boundary_replay_end = sync_boundary_replay_end
+                if num_computed_tokens < request.num_tokens - 1:
+                    num_scheduled_partial_prefills += 1
+                if replay_token_budget is not None and is_waiting_replay:
+                    replay_token_budget -= num_new_tokens
                 self._set_kv_fetch_stage(request, None)
                 drafts_needed = drafts_needed or not self._drafts_unused(
                     request, num_computed_tokens, num_new_tokens
@@ -2145,6 +2270,8 @@ class Scheduler(SchedulerInterface):
         self._inflight_prefills.discard(request)
         request.status = RequestStatus.PREEMPTED
         request.num_computed_tokens = 0
+        request.replay_start = 0
+        request.boundary_replay_end = 0
         if request.spec_token_ids:
             request.spec_token_ids = []
         # Async scheduling: mark all in-flight output as stale. Its tokens are
@@ -3211,6 +3338,7 @@ class Scheduler(SchedulerInterface):
         # WAITING or PREEMPTED.
         return (
             request.num_computed_tokens > 0
+            or request.boundary_replay_end > 0
             # num_computed_tokens is reset to 0 if kv transfer fails for requests in
             # WAITING_FOR_REMOTE_KVS state, before their allocated blocks are freed.
             or request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
@@ -4262,6 +4390,15 @@ class Scheduler(SchedulerInterface):
             self.prefix_replay_group_ids
         ).issubset(self.connector.get_loaded_kv_cache_group_ids(request))
 
+    def _load_restores_encoder_boundary(self, request: Request) -> bool:
+        """Whether the KV connector's load for `request` restores the
+        DeepSeek-V4.1 encoder-only handoff boundary state (L0..19 SWA KV +
+        L20 boundary hidden state)."""
+        assert self.connector is not None
+        return bool(self.encoder_boundary_group_ids) and set(
+            self.encoder_boundary_group_ids
+        ).issubset(self.connector.get_loaded_kv_cache_group_ids(request))
+
     def _mark_prefix_replay(
         self, request: Request, num_hit_tokens: int, window_loaded: bool
     ) -> int:
@@ -4322,6 +4459,12 @@ class Scheduler(SchedulerInterface):
         # its window, or of a failed load, which may have lost it; the replay
         # covers the last token. Otherwise a full prompt hit re-computes that
         # token so the next one can be sampled.
+        boundary_loaded = not load_failed and self._load_restores_encoder_boundary(
+            request
+        )
+        request.boundary_replay_end = (
+            request.num_computed_tokens if boundary_loaded else 0
+        )
         num_replay_tokens = self._mark_prefix_replay(
             request,
             request.num_computed_tokens,

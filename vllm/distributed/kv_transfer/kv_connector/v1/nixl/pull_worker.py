@@ -30,6 +30,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.tp_mapping import (
 )
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -469,6 +470,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     "uses_dsv41_encoder_only_handoff",
                     False,
                 )
+                is True
                 and not dcp_active
             ):
                 if (
@@ -494,6 +496,19 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 ):
                     if not local_group:
                         aligned_remote.append([])
+                        continue
+                    group = self.kv_cache_config.transfer_groups[group_index]
+                    if issubclass(group.manager_cls, SlidingWindowManager):
+                        num_local = len(local_group)
+                        if num_local > len(remote_group):
+                            raise ValueError(
+                                "Encoder-only NIXL producer sliding-window blocks "
+                                "do not cover the consumer's live tail."
+                            )
+                        # Both P and D end at the same last prompt block; P's
+                        # clipped tail may include a leading null block when
+                        # `num_tokens % block_size == 0`, so align from the tail.
+                        aligned_remote.append(list(remote_group[-num_local:]))
                         continue
                     cached = meta.local_num_computed_blocks[
                         transfer_groups[group_index]

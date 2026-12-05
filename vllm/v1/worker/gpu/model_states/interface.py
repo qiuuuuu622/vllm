@@ -134,6 +134,7 @@ class ModelState(ABC):
         num_computed_prefill_tokens: np.ndarray,
         is_prefilling: np.ndarray,
         num_tokens: int,
+        idx_mapping: np.ndarray | None = None,
     ) -> bool:
         """Whether a step of `num_tokens` tokens of requests with these prompt
         lengths and progress must run eager rather than replay a CUDA graph."""

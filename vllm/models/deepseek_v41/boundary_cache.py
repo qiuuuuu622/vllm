@@ -1,0 +1,385 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""DeepSeek-V4.1 encoder-only boundary activation cache (`h_20`).
+
+Stores the L20-entry mHC boundary state `(residual_20, pre_mix_19)` inside a
+paged, NIXL-transferable `HiddenStateCacheSpec` sliding-window cache group
+(zero extra weights on P, `prefix_cacheable=False` so Mooncake L2 is untouched):
+
+- `residual_20`: `[hc_mult, hidden_size // tp_size]` in `model_dtype` (BF16),
+  hidden-dim sharded across TP ranks (`5,120 B/tok` per rank at TP8).
+- `pre_mix_19`: `[hc_mult]` in `float32` (`16 B/tok`, replicated per rank).
+
+On Prefill, `DeepseekV4EncoderBoundaryLayer.write_global_cache` writes each
+request's tail boundary rows into this cache (gathering only the `<= window`
+tail rows under token-parallel execution). On Decode, `DeepseekV4Model.forward`
+loads `h_20` from this cache, TP-all-gathers `residual_20`, and enters L20
+directly — skipping `embed_tokens`, `engram`, and L0..19 for all
+boundary-cached replay tokens (both pure replay and mixed decode + chunked
+replay steps).
+"""
+
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from typing import Any, ClassVar
+
+import numpy as np
+import torch
+import torch.nn as nn
+
+from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.distributed import (
+    get_tensor_model_parallel_rank,
+    get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_gather,
+)
+from vllm.distributed.parallel_state import GroupCoordinator
+from vllm.forward_context import ForwardContext
+from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+from vllm.utils.math_utils import round_up
+from vllm.utils.torch_utils import get_dtype_size
+from vllm.v1.attention.backend import (
+    AttentionBackend,
+    AttentionCGSupport,
+    AttentionMetadataBuilder,
+    CommonAttentionMetadata,
+    MultipleOf,
+)
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.kv_cache_interface import (
+    HiddenStateCacheSpec,
+    KVCacheLayerConfig,
+    KVCacheSpec,
+)
+
+# Page-size ceiling chosen below the smallest DeepSeek-V4.1 Global Group
+# anchor page (`58,368 B` for `nvfp4_ds_mla` + MXFP4 indexer, `68,608 B` for
+# FP8 indexer, `107,008 B` for `fp8_ds_mla`) so the boundary cache group
+# never inflates the unified KV pool's `bytes_per_block`.
+_BOUNDARY_PAGE_TARGET_BYTES = 57_344
+_BOUNDARY_PAGE_ALIGNMENT = 512
+_BOUNDARY_ROW_ALIGNMENT = 16
+
+
+def boundary_cache_block_size(row_bytes: int, max_block_size: int = 32) -> int:
+    """Largest power-of-2 block size <= `max_block_size` whose aligned page
+    fits within the DeepSeek-V4.1 global-group anchor page."""
+    assert row_bytes > 0
+    max_tokens = max(1, min(max_block_size, _BOUNDARY_PAGE_TARGET_BYTES // row_bytes))
+    block_size = 1
+    while block_size * 2 <= max_tokens:
+        block_size *= 2
+    return block_size
+
+
+def token_parallel_tail_rows(
+    query_start_loc: np.ndarray,
+    num_tokens: int,
+    shard: int,
+    tp_size: int,
+    window: int,
+) -> list[np.ndarray]:
+    """Per TP rank, local shard indices of each request's trailing `window`
+    rows (the only boundary rows Decode can ever rewind over)."""
+    total_slots = tp_size * shard
+    need = np.zeros(total_slots + 1, dtype=np.int32)
+    starts = query_start_loc[:-1]
+    ends = np.minimum(query_start_loc[1:], num_tokens)
+    tail_starts = np.maximum(starts, ends - window)
+    valid = tail_starts < ends
+    if valid.any():
+        np.add.at(need, tail_starts[valid], 1)
+        np.add.at(need, ends[valid], -1)
+    mask = np.cumsum(need[:-1]) > 0
+    return [np.flatnonzero(mask[r * shard : (r + 1) * shard]) for r in range(tp_size)]
+
+
+@dataclass(slots=True)
+class DeepseekV4BoundaryCacheMetadata:
+    """Minimal per-step metadata for `DeepseekV4BoundaryCache`."""
+
+    slot_mapping: torch.Tensor
+    # Token-parallel P only: `(export_rows [W], import_slots [tp * W])`.
+    token_parallel_export: tuple[torch.Tensor, torch.Tensor] | None = None
+
+
+@dataclass(slots=True)
+class BoundarySkipBatch:
+    """Per-step (per-microbatch) L0..boundary-1 skip plan on Decode.
+
+    - Pure boundary replay (`full_rows is None`): every real token loads `h_20`
+      from `boundary_cache` at `boundary_slots`; `embed_tokens`, `engram`, and
+      L0..19 are skipped completely.
+    - Mixed decode + boundary replay (`full_rows` non-empty): `embed_tokens`,
+      `engram`, and L0..19 run ONLY on `full_rows` under `full_forward_context`;
+      their collapsed L19 output is spliced with `boundary_rows`'s `h_20` from
+      `boundary_cache` at `boundary_slots`, and L20..39 run jointly on the full
+      batch.
+    """
+
+    boundary_rows: torch.Tensor
+    boundary_slots: torch.Tensor
+    full_rows: torch.Tensor | None = None
+    full_req_indices: torch.Tensor | None = None
+    full_forward_context: ForwardContext | None = None
+    full_swa_query_start_loc: torch.Tensor | None = None
+    # DP > 1 only: True when this rank has no non-boundary rows but runs one
+    # padded dummy token through L0..boundary-1 to stay in lockstep with peer
+    # DP ranks executing L0..boundary-1.
+    full_is_dummy: bool = False
+    # Optional PIECEWISE CUDA graph runners for L0..boundary-1 (`encoder`) and
+    # L{boundary}..end (`decoder`) so boundary-skip steps incur zero eager
+    # Python dispatch stall.
+    encoder_run_graph: (
+        Callable[[Sequence[torch.Tensor]], tuple[torch.Tensor, ...]] | None
+    ) = None
+    decoder_forward_context: ForwardContext | None = None
+    decoder_run_graph: (
+        Callable[[Sequence[torch.Tensor]], tuple[torch.Tensor, ...]] | None
+    ) = None
+
+
+class DeepseekV4BoundaryCacheMetadataBuilder(AttentionMetadataBuilder):
+    """Zero-overhead metadata builder for `DeepseekV4BoundaryCache`.
+
+    Launches no kernels and performs no host/device copies, so it is safe for
+    FULL CUDA graph capture and `AttnMetadataCudaGraphs` recording on pure
+    decode steps.
+    """
+
+    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.ALWAYS
+
+    def build(
+        self,
+        common_prefix_len: int,
+        common_attn_metadata: CommonAttentionMetadata,
+        fast_build: bool = False,
+    ) -> DeepseekV4BoundaryCacheMetadata:
+        return DeepseekV4BoundaryCacheMetadata(
+            slot_mapping=common_attn_metadata.slot_mapping
+        )
+
+
+class DeepseekV4BoundaryCacheBackend(AttentionBackend):
+    """Attention backend facade for the L20 boundary activation cache."""
+
+    @staticmethod
+    def get_name() -> str:
+        return "DEEPSEEK_V41_BOUNDARY_CACHE"
+
+    @staticmethod
+    def get_supported_kernel_block_sizes(
+        kv_cache_spec: KVCacheSpec | None = None,
+    ) -> list[int | MultipleOf]:
+        return [MultipleOf(1)]
+
+    @staticmethod
+    def get_builder_cls() -> type[DeepseekV4BoundaryCacheMetadataBuilder]:
+        return DeepseekV4BoundaryCacheMetadataBuilder
+
+
+class DeepseekV4BoundaryCache(nn.Module, AttentionLayerBase):
+    """Paged, TP-sharded L20 boundary activation cache (`residual_20`, `pre_mix_19`).
+
+    Contains zero model parameters so instantiating it on Prefill adds zero
+    weight VRAM.
+    """
+
+    def __init__(
+        self,
+        *,
+        hidden_size: int,
+        hc_mult: int,
+        window_size: int,
+        model_dtype: torch.dtype,
+        prefix: str,
+        tp_size: int | None = None,
+        tp_rank: int | None = None,
+        register_context: bool = True,
+    ) -> None:
+        super().__init__()
+        self.hidden_size = hidden_size
+        self.hc_mult = hc_mult
+        self.window_size = window_size
+        self.model_dtype = model_dtype
+        self.prefix = prefix
+        self.tp_size = (
+            get_tensor_model_parallel_world_size() if tp_size is None else tp_size
+        )
+        self.tp_rank = get_tensor_model_parallel_rank() if tp_rank is None else tp_rank
+        if self.hidden_size % self.tp_size != 0:
+            raise ValueError(
+                f"DeepseekV4BoundaryCache requires hidden_size ({self.hidden_size}) "
+                f"divisible by tp_size ({self.tp_size})."
+            )
+        self.local_hidden_size = self.hidden_size // self.tp_size
+        self.hidden_start = self.tp_rank * self.local_hidden_size
+        self.hidden_end = self.hidden_start + self.local_hidden_size
+
+        self.residual_bytes = (
+            self.hc_mult * self.local_hidden_size * get_dtype_size(self.model_dtype)
+        )
+        self.pre_mix_offset = round_up(self.residual_bytes, _BOUNDARY_ROW_ALIGNMENT)
+        self.pre_mix_bytes = self.hc_mult * 4  # float32
+        self.row_bytes = round_up(
+            self.pre_mix_offset + self.pre_mix_bytes, _BOUNDARY_ROW_ALIGNMENT
+        )
+        self.block_size = boundary_cache_block_size(self.row_bytes)
+        self.kv_cache = torch.tensor([], dtype=torch.uint8)
+
+        if register_context:
+            compilation_config = get_current_vllm_config().compilation_config
+            if prefix in compilation_config.static_forward_context:
+                raise ValueError(f"Duplicate layer name: {prefix}")
+            compilation_config.static_forward_context[prefix] = self
+
+    def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
+        # [B, H=1, N, row_bytes] -> [B, N, row_bytes]
+        self.kv_cache = kv_cache.squeeze(1) if kv_cache.ndim == 4 else kv_cache
+
+    def get_attn_backend(self) -> type[AttentionBackend]:
+        return DeepseekV4BoundaryCacheBackend
+
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+        spec = HiddenStateCacheSpec(
+            block_size=self.block_size,
+            num_kv_heads=1,
+            max_tp_shards=self.tp_size,
+            head_size=self.row_bytes,
+            dtype=torch.uint8,
+            alignment=_BOUNDARY_PAGE_ALIGNMENT,
+        )
+        return SlidingWindowManager.layer_config(
+            spec,
+            sliding_window=self.window_size,
+            extra_retained_tokens=1,
+            rebuilt_by_replay=True,
+            transfer_partition="encoder_boundary",
+        )
+
+    def _pack_rows(
+        self, residual_shard: torch.Tensor, pre_mix: torch.Tensor
+    ) -> torch.Tensor:
+        num_rows = residual_shard.shape[0]
+        packed = torch.zeros(
+            (num_rows, self.row_bytes),
+            dtype=torch.uint8,
+            device=residual_shard.device,
+        )
+        packed[:, : self.residual_bytes] = (
+            residual_shard.to(self.model_dtype)
+            .contiguous()
+            .view(torch.uint8)
+            .reshape(num_rows, self.residual_bytes)
+        )
+        packed[:, self.pre_mix_offset : self.pre_mix_offset + self.pre_mix_bytes] = (
+            pre_mix.to(torch.float32)
+            .contiguous()
+            .view(torch.uint8)
+            .reshape(num_rows, self.pre_mix_bytes)
+        )
+        return packed
+
+    def _unpack_rows(self, packed: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        num_rows = packed.shape[0]
+        res_shard = (
+            packed[:, : self.residual_bytes]
+            .contiguous()
+            .view(self.model_dtype)
+            .reshape(num_rows, self.hc_mult, self.local_hidden_size)
+        )
+        pre_mix = (
+            packed[:, self.pre_mix_offset : self.pre_mix_offset + self.pre_mix_bytes]
+            .contiguous()
+            .view(torch.float32)
+            .reshape(num_rows, self.hc_mult)
+        )
+        return res_shard, pre_mix
+
+    def store(
+        self,
+        residual: torch.Tensor,
+        pre_mix: torch.Tensor,
+        slot_mapping: torch.Tensor,
+    ) -> None:
+        """Write `(residual[:, :, local_slice], pre_mix)` at valid slots.
+
+        Skips `PAD_SLOT_ID` (< 0) and null-block slots (< `self.block_size`).
+        """
+        if self.kv_cache.numel() == 0 or slot_mapping.numel() == 0:
+            return
+        num_tokens = min(residual.shape[0], pre_mix.shape[0], slot_mapping.shape[0])
+        if num_tokens == 0:
+            return
+        slots = slot_mapping[:num_tokens]
+        valid = slots >= self.block_size
+        if not bool(valid.any()):
+            return
+        valid_slots = slots[valid].to(torch.int64)
+        res_shard = residual[:num_tokens, :, self.hidden_start : self.hidden_end][valid]
+        pm_valid = pre_mix[:num_tokens][valid]
+        packed = self._pack_rows(res_shard, pm_valid)
+        block_idx = valid_slots // self.block_size
+        block_off = valid_slots % self.block_size
+        self.kv_cache[block_idx, block_off] = packed
+
+    def store_token_parallel(
+        self,
+        residual: torch.Tensor,
+        pre_mix: torch.Tensor,
+        export_rows: torch.Tensor,
+        import_slots: torch.Tensor,
+        group: GroupCoordinator | Any,
+    ) -> None:
+        """Gather only each request's tail rows across TP ranks and store this
+        rank's hidden-dim shard."""
+        if self.kv_cache.numel() == 0 or export_rows.numel() == 0:
+            return
+        local_res = residual.index_select(0, export_rows).contiguous()
+        local_pm = pre_mix.index_select(0, export_rows).contiguous()
+        gathered_res = group.all_gather(local_res, dim=0)
+        gathered_pm = group.all_gather(local_pm, dim=0)
+        self.store(gathered_res, gathered_pm, import_slots)
+
+    def load_full(
+        self,
+        slot_mapping: torch.Tensor,
+        all_gather_fn: Callable[[torch.Tensor, int], torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Load boundary states for `slot_mapping` and reconstruct full
+        `[N, hc_mult, hidden_size]` `residual_20` + `[N, hc_mult]` `pre_mix_19`."""
+        if slot_mapping.numel() == 0:
+            return (
+                torch.empty(
+                    (0, self.hc_mult, self.hidden_size),
+                    dtype=self.model_dtype,
+                    device=slot_mapping.device,
+                ),
+                torch.empty(
+                    (0, self.hc_mult),
+                    dtype=torch.float32,
+                    device=slot_mapping.device,
+                ),
+            )
+        assert self.kv_cache.numel() > 0, "DeepseekV4BoundaryCache is not bound."
+        slots = slot_mapping.to(torch.int64)
+        assert bool((slots >= self.block_size).all()), (
+            "Attempted to read boundary cache from null or padded slot."
+        )
+        block_idx = slots // self.block_size
+        block_off = slots % self.block_size
+        packed = self.kv_cache[block_idx, block_off].contiguous()
+        res_shard, pre_mix = self._unpack_rows(packed)
+        if self.tp_size > 1:
+            gather = (
+                tensor_model_parallel_all_gather
+                if all_gather_fn is None
+                else all_gather_fn
+            )
+            residual = gather(res_shard, -1)
+        else:
+            residual = res_shard
+        return residual, pre_mix
+
+    def forward(self, *args: Any, **kwargs: Any) -> None:
+        return None

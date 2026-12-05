@@ -508,9 +508,10 @@ def test_kv_cache_config_selects_prefix_cacheable_groups():
 
 
 @pytest.mark.skip_global_cleanup
-def test_dsv41_encoder_only_profile_transfers_global_groups_only():
+def test_dsv41_encoder_only_profile_transfers_global_encoder_swa_and_boundary():
     from vllm.v1.core import kv_cache_planning
     from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+    from vllm.v1.kv_cache_interface import HiddenStateCacheSpec
 
     global_group = new_kv_cache_group(
         [
@@ -521,17 +522,50 @@ def test_dsv41_encoder_only_profile_transfers_global_groups_only():
         ],
         new_kv_cache_spec(),
     )
-    swa_group = new_kv_cache_group(
-        ["language_model.model.layers.0.attn.swa_cache"],
+    encoder_swa_group = new_kv_cache_group(
+        [f"language_model.model.layers.{i}.attn.swa_cache" for i in range(20)],
         SlidingWindowManager.layer_config(
             AttentionSpec(
-                block_size=16,
+                block_size=32,
                 num_kv_heads=1,
                 head_size=64,
                 dtype=torch.float32,
             ),
             sliding_window=128,
+            extra_retained_tokens=1,
             bounded_replay=True,
+            transfer_partition="encoder_swa",
+        ),
+    )
+    decoder_swa_group = new_kv_cache_group(
+        [f"language_model.model.layers.{i}.attn.swa_cache" for i in range(20, 40)],
+        SlidingWindowManager.layer_config(
+            AttentionSpec(
+                block_size=32,
+                num_kv_heads=1,
+                head_size=64,
+                dtype=torch.float32,
+            ),
+            sliding_window=128,
+            extra_retained_tokens=1,
+            bounded_replay=True,
+            transfer_partition="decoder_swa",
+        ),
+    )
+    boundary_group = new_kv_cache_group(
+        ["language_model.model.layers.20.boundary_cache"],
+        SlidingWindowManager.layer_config(
+            HiddenStateCacheSpec(
+                block_size=8,
+                num_kv_heads=1,
+                max_tp_shards=8,
+                head_size=5136,
+                dtype=torch.uint8,
+            ),
+            sliding_window=128,
+            extra_retained_tokens=1,
+            rebuilt_by_replay=True,
+            transfer_partition="encoder_boundary",
         ),
     )
     continuation_group = new_kv_cache_group(
@@ -549,28 +583,40 @@ def test_dsv41_encoder_only_profile_transfers_global_groups_only():
     draft_group = new_kv_cache_group(
         ["language_model.speculator.layers.0.attn"], new_kv_cache_spec()
     )
-    groups = [global_group, swa_group, continuation_group, draft_group]
+    groups = [
+        global_group,
+        encoder_swa_group,
+        decoder_swa_group,
+        boundary_group,
+        continuation_group,
+        draft_group,
+    ]
 
     kv_cache_planning._apply_dsv41_encoder_only_transfer_profile(
         groups, (2, 20), (2, 20)
     )
 
     assert [group.enable_kv_transfer for group in groups] == [
-        True,
-        False,
-        False,
-        False,
+        True,  # Global Main-KV + Indexer-K
+        True,  # L0..19 SWA
+        False,  # L20..39 D-local SWA
+        True,  # L20 boundary h_20
+        False,  # Compressor continuation ring
+        False,  # DSpark draft
     ]
-    # MooncakeStoreConnector selects prefix_cacheable_group_ids, which now
-    # contains only the global Main-KV/Indexer-K group (no SWA/draft groups).
+    # MooncakeStoreConnector selects prefix_cacheable_group_ids, which contains
+    # ONLY the global Main-KV/Indexer-K group (zero L2 pollution from L0..19 SWA
+    # or boundary h_20!).
     config = KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=groups)
-    assert config.transfer_group_ids == (0,)
+    assert config.transfer_group_ids == (0, 1, 3)
     assert config.prefix_cacheable_group_ids == (0,)
 
 
 @pytest.mark.skip_global_cleanup
 def test_dsv41_encoder_only_profile_rejects_missing_or_mixed_global_state():
     from vllm.v1.core import kv_cache_planning
+    from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+    from vllm.v1.kv_cache_interface import HiddenStateCacheSpec
 
     global_name = "model.layers.20.attn"
     index_name = "model.layers.20.attn.indexer.k_cache"
@@ -590,6 +636,135 @@ def test_dsv41_encoder_only_profile_rejects_missing_or_mixed_global_state():
             (20,),
             (20,),
         )
+
+    # Mixing L0..19 SWA with L20..39 SWA in one group must fail closed.
+    with pytest.raises(ValueError, match="separate from decoder-local SWA"):
+        kv_cache_planning._apply_dsv41_encoder_only_transfer_profile(
+            [
+                new_kv_cache_group([global_name, index_name], new_kv_cache_spec()),
+                new_kv_cache_group(
+                    [
+                        "model.layers.0.attn.swa_cache",
+                        "model.layers.20.attn.swa_cache",
+                    ],
+                    SlidingWindowManager.layer_config(
+                        AttentionSpec(
+                            block_size=32,
+                            num_kv_heads=1,
+                            head_size=64,
+                            dtype=torch.float32,
+                        ),
+                        sliding_window=128,
+                        bounded_replay=True,
+                    ),
+                ),
+            ],
+            (20,),
+            (20,),
+        )
+
+    # Missing boundary cache group must fail closed.
+    with pytest.raises(ValueError, match="missing required boundary cache"):
+        kv_cache_planning._apply_dsv41_encoder_only_transfer_profile(
+            [
+                new_kv_cache_group([global_name, index_name], new_kv_cache_spec()),
+                new_kv_cache_group(
+                    [f"model.layers.{i}.attn.swa_cache" for i in range(20)],
+                    SlidingWindowManager.layer_config(
+                        AttentionSpec(
+                            block_size=32,
+                            num_kv_heads=1,
+                            head_size=64,
+                            dtype=torch.float32,
+                        ),
+                        sliding_window=128,
+                        bounded_replay=True,
+                        transfer_partition="encoder_swa",
+                    ),
+                ),
+            ],
+            (20,),
+            (20,),
+        )
+
+    # Boundary cache must be non-prefix-cacheable HiddenStateCacheSpec.
+    with pytest.raises(ValueError, match="HiddenStateCacheSpec"):
+        kv_cache_planning._apply_dsv41_encoder_only_transfer_profile(
+            [
+                new_kv_cache_group([global_name, index_name], new_kv_cache_spec()),
+                new_kv_cache_group(
+                    [f"model.layers.{i}.attn.swa_cache" for i in range(20)],
+                    SlidingWindowManager.layer_config(
+                        AttentionSpec(
+                            block_size=32,
+                            num_kv_heads=1,
+                            head_size=64,
+                            dtype=torch.float32,
+                        ),
+                        sliding_window=128,
+                        bounded_replay=True,
+                        transfer_partition="encoder_swa",
+                    ),
+                ),
+                new_kv_cache_group(
+                    ["model.layers.20.boundary_cache"],
+                    SlidingWindowManager.layer_config(
+                        AttentionSpec(
+                            block_size=8,
+                            num_kv_heads=1,
+                            head_size=64,
+                            dtype=torch.uint8,
+                        ),
+                        sliding_window=128,
+                        rebuilt_by_replay=True,
+                    ),
+                ),
+            ],
+            (20,),
+            (20,),
+        )
+    # Sanity: valid HiddenStateCacheSpec passes.
+    valid_boundary = new_kv_cache_group(
+        ["model.layers.20.boundary_cache"],
+        SlidingWindowManager.layer_config(
+            HiddenStateCacheSpec(
+                block_size=8,
+                num_kv_heads=1,
+                max_tp_shards=8,
+                head_size=5136,
+                dtype=torch.uint8,
+            ),
+            sliding_window=128,
+            extra_retained_tokens=1,
+            rebuilt_by_replay=True,
+            transfer_partition="encoder_boundary",
+        ),
+    )
+    kv_cache_planning._apply_dsv41_encoder_only_transfer_profile(
+        [
+            new_kv_cache_group([global_name, index_name], new_kv_cache_spec()),
+            new_kv_cache_group(
+                [f"model.layers.{i}.attn.swa_cache" for i in range(20)],
+                SlidingWindowManager.layer_config(
+                    AttentionSpec(
+                        block_size=32,
+                        num_kv_heads=1,
+                        head_size=64,
+                        dtype=torch.float32,
+                    ),
+                    sliding_window=128,
+                    extra_retained_tokens=1,
+                    bounded_replay=True,
+                    transfer_partition="encoder_swa",
+                ),
+            ),
+            valid_boundary,
+        ],
+        (20,),
+        (20,),
+    )
+    assert valid_boundary.enable_kv_transfer is True
+    assert valid_boundary.prefix_cacheable is False
 
 
 def test_kv_cache_blocks_selects_requested_groups():

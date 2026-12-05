@@ -30,6 +30,9 @@ from vllm.config.compilation import (
     decode_cudagraph_capture_shapes,
 )
 from vllm.logger import init_logger
+from vllm.models.deepseek_v41.boundary_cache import (
+    DeepseekV4BoundaryCacheMetadataBuilder,
+)
 from vllm.models.deepseek_v41.compressor import CompressorMetadataBuilder
 from vllm.models.deepseek_v41.nvidia.flashinfer_sparse import (
     DeepseekSparseSWAFlashInferMetadataBuilder,
@@ -70,6 +73,7 @@ def _recordable_builders() -> frozenset[type]:
             DeepseekSparseSWAFlashInferMetadataBuilder,
             DeepseekV32IndexerMetadataBuilder,
             DeepseekV41SparseIndexerMetadataBuilder,
+            DeepseekV4BoundaryCacheMetadataBuilder,
             DeepseekV4FlashInferSparseMLAMetadataBuilder,
             DeepseekV4FlashMLAMetadataBuilder,
             HopperIndexerMetadataBuilder,

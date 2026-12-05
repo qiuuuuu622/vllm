@@ -1,0 +1,1889 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""CPU unit tests for DeepSeek-V4.1 encoder-only prefill Phase 2B:
+
+1. HMA KV cache planning with exact DeepSeek-V4.1 TP8 geometry (split L0..19
+   vs L20..39 SWA, L20 `DeepseekV4BoundaryCache`, zero `bytes_per_block`
+   inflation, zero Mooncake L2 pollution, VRAM capacity invariants).
+2. `DeepseekV4BoundaryCache` TP8 sharding, null-block/PAD safety, and
+   token-parallel tail-row export.
+3. End-to-end numerical `mHC` parity across:
+   - Case 1 pure boundary replay (skip L0..19 + embed + engram completely),
+   - Case 2 mixed decode + boundary replay (interleaved order, L0..19 on
+     decode rows only, spliced at L20, DSpark aux hidden states),
+   - Multi-step chunked replay (`4 x 32` vs single-shot `128`),
+   - Short prompts (`H <= 128`) and PIECEWISE subgraph CUDA graph hooks.
+4. NIXL handshake, compat hash, backoff=0, tail-aligned block transfer, and
+   `AttnMetadataCudaGraphs` compatibility.
+5. Scheduler exact `<= 128` rewind (no `+63` waste), short-prompt `H <= 128`
+   handling, `load_failed`/preemption/Mooncake fallback, `requires_eager` fix,
+   and co-running burst-arrival chunking (`max_num_partial_prefills` and
+   `dsv41_max_replay_tokens_per_step`).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from types import SimpleNamespace
+from typing import Any, cast
+
+import numpy as np
+import pytest
+import torch
+
+from vllm.config import (
+    CacheConfig,
+    KVTransferConfig,
+    ParallelConfig,
+    SchedulerConfig,
+    VllmConfig,
+)
+from vllm.config.cache import KVCacheLayout
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_scheduler import (
+    NixlBaseConnectorScheduler,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
+    NixlBaseConnectorWorker,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+    compute_nixl_compatibility_hash,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_worker import (
+    NixlPullConnectorWorker,
+)
+from vllm.forward_context import ForwardContext
+from vllm.models.deepseek_v41.boundary_cache import (
+    BoundarySkipBatch,
+    DeepseekV4BoundaryCache,
+    DeepseekV4BoundaryCacheMetadataBuilder,
+    boundary_cache_block_size,
+    token_parallel_tail_rows,
+)
+from vllm.models.deepseek_v41.nvidia import model as dsv41_model
+from vllm.models.deepseek_v41.nvidia.boundary_skip_cudagraph import (
+    boundary_subgraph_capture_sizes,
+)
+from vllm.models.deepseek_v41.nvidia.model_state import DeepseekV41ModelState
+from vllm.models.deepseek_v41.nvidia.specialized_decode.runtime.metadata_graphs import (
+    _recordable_builders,
+)
+from vllm.sampling_params import SamplingParams
+from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+from vllm.v1.core.kv_cache_planning import (
+    get_global_kv_cache_groups,
+    get_kv_cache_configs,
+)
+from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    DFlashSlidingWindowManager,
+    FullAttentionManager,
+    SlidingWindowManager,
+)
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    HiddenStateCacheSpec,
+    KVCacheConfig,
+    KVCacheGroup,
+    KVCacheLayerConfig,
+    MLAAttentionSpec,
+)
+from vllm.v1.request import Request, RequestStatus
+from vllm.v1.structured_output import StructuredOutputManager
+
+pytestmark = [pytest.mark.cpu_test, pytest.mark.skip_global_cleanup]
+
+
+# ---------------------------------------------------------------------------
+# 1. Exact DeepSeek-V4.1 TP8 HMA KV Cache Planning & VRAM Math
+# ---------------------------------------------------------------------------
+
+
+def _build_dsv41_tp8_layer_configs(
+    *,
+    is_producer: bool,
+    encoder_only_handoff: bool,
+    kv_format: str = "nvfp4_fp8idx",
+    with_dspark: bool = True,
+) -> dict[str, KVCacheLayerConfig]:
+    """Build exact DeepSeek-V4.1 TP8 KV cache layer configs matching production
+    PRO 6000 / B300 deployments (`H=5120, hc_mult=4, 40L, block_size=64`)."""
+    layers: dict[str, KVCacheLayerConfig] = {}
+
+    if kv_format == "nvfp4_fp8idx":
+        # Exact DeepSeek-V4.1 SM120/SM100 production records:
+        # NVFP4 Main-KV (288 B/tok) + FP8 Indexer-K (132 B/tok) + MXFP8 SWA (528 B/tok)
+        cache_dtype = "nvfp4_ds_mla"
+        main_content_bytes = 288
+        idx_head_size = 132
+        swa_content_bytes = 528
+    elif kv_format == "nvfp4_mxfp4idx":
+        cache_dtype = "nvfp4_ds_mla"
+        main_content_bytes = 288
+        idx_head_size = 68
+        swa_content_bytes = 528
+    elif kv_format == "fp8_fp8idx":
+        cache_dtype = "fp8_ds_mla"
+        main_content_bytes = 528
+        idx_head_size = 132
+        swa_content_bytes = 528
+    else:
+        raise ValueError(kv_format)
+
+    import math
+
+    swa_stride_align = math.lcm(swa_content_bytes, main_content_bytes)
+
+    # 4 Global Main-KV + 4 Indexer-K layers: L2/L8/L14 compress_ratio=2, L20=1
+    for lid, ratio in ((2, 2), (8, 2), (14, 2), (20, 1)):
+        layers[f"language_model.model.layers.{lid}.attn"] = (
+            FullAttentionManager.layer_config(
+                MLAAttentionSpec(
+                    block_size=64,
+                    num_kv_heads=1,
+                    max_tp_shards=1,
+                    head_size=512,
+                    dtype=torch.uint8,
+                    tokens_per_state=ratio,
+                    cache_dtype_str=cache_dtype,
+                    alignment=512,
+                    model_version="deepseek_v4",
+                    state_content_bytes=main_content_bytes,
+                )
+            )
+        )
+        layers[f"language_model.model.layers.{lid}.attn.indexer.k_cache"] = (
+            FullAttentionManager.layer_config(
+                MLAAttentionSpec(
+                    block_size=64,
+                    num_kv_heads=1,
+                    max_tp_shards=1,
+                    head_size=idx_head_size,
+                    dtype=torch.uint8,
+                    tokens_per_state=ratio,
+                    alignment=512,
+                    block_stride_alignment=256,
+                )
+            )
+        )
+        if ratio > 1:
+            layers[f"language_model.model.layers.{lid}.attn.compressor.state_cache"] = (
+                CircularBufferManager.layer_config(
+                    AttentionSpec(
+                        block_size=8,
+                        num_kv_heads=1,
+                        max_tp_shards=1,
+                        head_size=513,
+                        head_size_v=0,
+                        dtype=torch.float32,
+                    )
+                )
+            )
+
+    # SWA layers: L0..19 on P, L0..39 on D (+ L40..42 DSpark SWA on D)
+    num_swa = 20 if is_producer else (43 if with_dspark else 40)
+    for lid in range(num_swa):
+        partition = ""
+        extra_retained = 0
+        if encoder_only_handoff:
+            partition = "encoder_swa" if lid < 20 else "decoder_swa"
+            extra_retained = 1
+        layers[f"language_model.model.layers.{lid}.attn.swa_cache"] = (
+            SlidingWindowManager.layer_config(
+                MLAAttentionSpec(
+                    block_size=32,
+                    num_kv_heads=1,
+                    max_tp_shards=1,
+                    head_size=512,
+                    dtype=torch.uint8,
+                    cache_dtype_str=cache_dtype,
+                    state_content_bytes=swa_content_bytes,
+                    alignment=512,
+                    block_stride_alignment=swa_stride_align,
+                    model_version="deepseek_v4",
+                ),
+                sliding_window=128,
+                extra_retained_tokens=extra_retained,
+                bounded_replay=True,
+                transfer_partition=partition,
+            )
+        )
+
+    # L20 Boundary activation cache (present on BOTH P and D under handoff!)
+    if encoder_only_handoff:
+        bc = DeepseekV4BoundaryCache(
+            hidden_size=5120,
+            hc_mult=4,
+            window_size=128,
+            model_dtype=torch.bfloat16,
+            prefix="language_model.model.layers.20.boundary_cache",
+            tp_size=8,
+            tp_rank=0,
+            register_context=False,
+        )
+        layers[bc.prefix] = bc.get_kv_cache_config(cast(VllmConfig, SimpleNamespace()))
+
+    # Also validate separate draft_model.layers.{0,1,2}.attn naming never
+    # falsely collides with global `.layers.2.attn` suffix!
+    if not is_producer and with_dspark:
+        for dlid in range(3):
+            layers[f"draft_model.layers.{dlid}.attn"] = (
+                DFlashSlidingWindowManager.layer_config(
+                    AttentionSpec(
+                        block_size=32,
+                        num_kv_heads=1,
+                        head_size=512,
+                        head_size_v=0,
+                        dtype=torch.uint8,
+                        state_content_bytes=swa_content_bytes,
+                    ),
+                    sliding_window=128,
+                    num_speculative_tokens=3,
+                    max_in_flight_steps=2,
+                    num_lookahead_tokens=3,
+                    rebuilt_by_replay=True,
+                )
+            )
+
+    return layers
+
+
+def _make_hma_vllm_config(*, is_producer: bool, encoder_only_handoff: bool) -> Any:
+    hf_config = SimpleNamespace(
+        num_hidden_layers=40,
+        kv_source_layer_ids=[2, 8, 14, 20],
+        index_source_layer_ids=[2, 8, 14, 20, 24, 28, 32, 36],
+        sliding_window=128,
+        hidden_size=5120,
+        hc_mult=4,
+    )
+    kv_transfer_config = (
+        KVTransferConfig(
+            kv_connector="NixlConnector",
+            kv_role="kv_producer" if is_producer else "kv_consumer",
+            dsv41_encoder_only_prefill=encoder_only_handoff,
+        )
+        if encoder_only_handoff
+        else None
+    )
+    cache_cfg = CacheConfig(
+        block_size=64,
+        enable_prefix_caching=True,
+        swa_bounded_replay=True,
+    )
+    cache_cfg.get_resolved_kv_cache_layout = lambda: KVCacheLayout.BLHNC  # type: ignore[method-assign]
+    return SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_config=hf_config,
+            hf_text_config=hf_config,
+            max_model_len=131072,
+            original_max_model_len=131072,
+            dtype=torch.bfloat16,
+            is_hybrid=False,
+            is_multimodal_model=False,
+            is_encoder_decoder=False,
+            use_mla=True,
+            supports_kv_cache_grouping=False,
+            get_num_layers_by_block_type=lambda *_args, **_kw: 0,
+        ),
+        cache_config=cache_cfg,
+        scheduler_config=SimpleNamespace(
+            max_num_seqs=128,
+            max_num_batched_tokens=8192,
+            disable_hybrid_kv_cache_manager=False,
+            enable_chunked_prefill=True,
+            max_num_encoder_input_tokens=8192,
+        ),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=8,
+            pipeline_parallel_size=1,
+            data_parallel_size=1,
+            decode_context_parallel_size=1,
+            prefill_context_parallel_size=1,
+            enable_expert_parallel=False,
+        ),
+        speculative_config=None,
+        kv_transfer_config=kv_transfer_config,
+        attention_config=SimpleNamespace(hisparse_config=None),
+        uses_dsv41_encoder_only_handoff=encoder_only_handoff,
+        is_dsv41_encoder_only_prefill=is_producer and encoder_only_handoff,
+        num_lookahead_tokens=0,
+        num_scheduled_spec_tokens=0,
+        num_reprefillable_tokens=0,
+        max_in_flight_tokens=8192,
+    )
+
+
+@pytest.mark.parametrize("kv_format", ["nvfp4_fp8idx", "nvfp4_mxfp4idx", "fp8_fp8idx"])
+def test_hma_tp8_p_and_d_exact_transfer_parity_and_zero_vram_inflation(kv_format):
+    """Exact DeepSeek-V4.1 TP8 HMA planning gate:
+    - P and D produce identical `bytes_per_block` and 1-to-1 `transfer_groups`
+      (Global + L0..19 SWA + L20 Boundary), even when D adds L20..39 SWA + DSpark.
+    - ZERO `bytes_per_block` inflation vs baseline without boundary cache.
+    - ZERO Mooncake L2 pollution (`prefix_cacheable_group_ids` == Global only).
+    - P KV capacity >= 36M tokens at 55 GiB KV memory; D total pool block count
+      is identical (0.00% block loss, < 2% effective capacity overhead).
+    """
+    kv_memory_55gib = 55 * 1024**3
+
+    p_cfg = _make_hma_vllm_config(is_producer=True, encoder_only_handoff=True)
+    d_cfg = _make_hma_vllm_config(is_producer=False, encoder_only_handoff=True)
+    d_base_cfg = _make_hma_vllm_config(is_producer=False, encoder_only_handoff=False)
+
+    p_layers = _build_dsv41_tp8_layer_configs(
+        is_producer=True, encoder_only_handoff=True, kv_format=kv_format
+    )
+    d_layers = _build_dsv41_tp8_layer_configs(
+        is_producer=False,
+        encoder_only_handoff=True,
+        kv_format=kv_format,
+        with_dspark=True,
+    )
+    d_base_layers = _build_dsv41_tp8_layer_configs(
+        is_producer=False,
+        encoder_only_handoff=False,
+        kv_format=kv_format,
+        with_dspark=True,
+    )
+
+    p_groups = get_global_kv_cache_groups(p_cfg, [p_layers])
+    d_groups = get_global_kv_cache_groups(d_cfg, [d_layers])
+    d_base_groups = get_global_kv_cache_groups(d_base_cfg, [d_base_layers])
+    p_kv = get_kv_cache_configs(p_cfg, [p_layers], [kv_memory_55gib], p_groups)[0]
+    d_kv = get_kv_cache_configs(d_cfg, [d_layers], [kv_memory_55gib], d_groups)[0]
+    d_base_kv = get_kv_cache_configs(
+        d_base_cfg, [d_base_layers], [kv_memory_55gib], d_base_groups
+    )[0]
+
+    # 1. ZERO bytes_per_block inflation!
+    p_bpb = p_kv.kv_cache_tensors[0].size // p_kv.num_blocks
+    d_bpb = d_kv.kv_cache_tensors[0].size // d_kv.num_blocks
+    d_base_bpb = d_base_kv.kv_cache_tensors[0].size // d_base_kv.num_blocks
+    assert p_bpb == d_bpb == d_base_bpb
+    assert p_kv.num_blocks == d_kv.num_blocks == d_base_kv.num_blocks
+
+    # 2. Exact 1-to-1 transfer_groups parity between P and D
+    p_xfr = p_kv.transfer_groups
+    d_xfr = d_kv.transfer_groups
+    assert len(p_xfr) == len(d_xfr)
+    # Global (1) + L0..19 SWA (multiple packed groups) + Boundary (1)
+    assert len(p_xfr) >= 3
+    for pg, dg in zip(p_xfr, d_xfr):
+        assert pg.layer_names == dg.layer_names
+        assert pg.block_size == dg.block_size
+        assert pg.prefix_cacheable == dg.prefix_cacheable
+        assert pg.manager_config == dg.manager_config
+
+    # 3. ZERO Mooncake L2 pollution: ONLY Global group is prefix_cacheable!
+    assert len(p_kv.prefix_cacheable_group_ids) == 1
+    assert len(d_kv.prefix_cacheable_group_ids) == 1
+    global_layers = set(
+        d_kv.kv_cache_groups[d_kv.prefix_cacheable_group_ids[0]].layer_names
+    )
+    assert len(global_layers) == 8
+    assert all(name.endswith((".attn", ".indexer.k_cache")) for name in global_layers)
+    # L20..39 SWA, L40..42 DSpark SWA, and draft_model.* stay D-local.
+    for g in d_kv.kv_cache_groups:
+        if any(
+            ".layers.20.attn.swa_cache" in n
+            or ".layers.40.attn.swa_cache" in n
+            or "draft_model" in n
+            for n in g.layer_names
+        ):
+            assert g.enable_kv_transfer is False
+            assert g.prefix_cacheable is False
+
+    # 4. Capacity invariants (at 55 GiB per GPU on PRO 6000 TP8):
+    # Global group consumes 1 block per 64 tokens; P capacity >= 36M tokens.
+    p_global_tokens = p_kv.num_blocks * 64
+    if kv_format.startswith("nvfp4"):
+        assert p_global_tokens >= 36_000_000
+    # Per-request boundary steady-state overhead = 17 blocks (~1.29 MiB).
+    # At 128 concurrent requests, overhead is < 0.5% of total pool (< 2% gate).
+    boundary_blocks_128_reqs = 128 * (128 // 8 + 1)
+    overhead_pct = 100.0 * boundary_blocks_128_reqs / d_kv.num_blocks
+    assert overhead_pct < 2.0
+    print(
+        f"[HMA {kv_format}] bytes_per_block={p_bpb} B (baseline={d_base_bpb} B), "
+        f"num_blocks={p_kv.num_blocks:,}, "
+        f"P_global_cap={p_global_tokens / 1e6:.2f}M tok @ 55 GiB, "
+        f"transfer_groups={len(p_xfr)} (P_total={len(p_kv.kv_cache_groups)}, "
+        f"D_total={len(d_kv.kv_cache_groups)}), "
+        f"boundary_128req_overhead={overhead_pct:.3f}%"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 2. DeepseekV4BoundaryCache: TP8 Sharding, Null Safety & Token-Parallel Export
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("tp_size", [1, 2, 4, 8, 16])
+def test_boundary_cache_page_size_and_zero_weights(tp_size):
+    cache = DeepseekV4BoundaryCache(
+        hidden_size=5120,
+        hc_mult=4,
+        window_size=128,
+        model_dtype=torch.bfloat16,
+        prefix="model.layers.20.boundary_cache",
+        tp_size=tp_size,
+        tp_rank=0,
+        register_context=False,
+    )
+    assert list(cache.parameters()) == []
+    spec = cache.get_kv_cache_config(cast(VllmConfig, SimpleNamespace())).spec
+    assert isinstance(spec, HiddenStateCacheSpec)
+    assert (
+        spec.page_size_bytes <= 57_344
+    )  # Strictly below NVFP4+MXFP4 anchor (58,368 B)
+    assert cache.block_size == boundary_cache_block_size(cache.row_bytes)
+
+
+def test_boundary_cache_tp8_roundtrip_and_null_slot_safety():
+    torch.manual_seed(7)
+    tp_size = 8
+    hidden_size, hc_mult, num_tokens = 5120, 4, 19
+    caches = [
+        DeepseekV4BoundaryCache(
+            hidden_size=hidden_size,
+            hc_mult=hc_mult,
+            window_size=128,
+            model_dtype=torch.bfloat16,
+            prefix="model.layers.20.boundary_cache",
+            tp_size=tp_size,
+            tp_rank=r,
+            register_context=False,
+        )
+        for r in range(tp_size)
+    ]
+    bs = caches[0].block_size
+    assert bs == 8
+    num_blocks = 16
+    for c in caches:
+        # Bind 4D [B, 1, N, row_bytes] matching allocate_kv_cache()
+        c.bind_kv_cache(
+            torch.zeros((num_blocks, 1, bs, c.row_bytes), dtype=torch.uint8)
+        )
+
+    residual = torch.randn(num_tokens, hc_mult, hidden_size, dtype=torch.bfloat16)
+    pre_mix = torch.randn(num_tokens, hc_mult, dtype=torch.float32)
+
+    # Include block-0 null slots (< bs) and PAD_SLOT_ID (-1) plus real slots >= bs
+    slots = torch.tensor(
+        [PAD_SLOT_ID, 0, bs - 1] + [bs + i for i in range(num_tokens - 3)],
+        dtype=torch.int64,
+    )
+    for c in caches:
+        c.store(residual, pre_mix, slots)
+        # Null block 0 MUST remain all-zero
+        assert torch.count_nonzero(c.kv_cache[0]) == 0
+
+    real_slots = slots[3:]
+
+    def fake_all_gather(shard: torch.Tensor, dim: int) -> torch.Tensor:
+        # Re-read every rank's stored shard to simulate TP8 all-gather
+        shards = []
+        for c in caches:
+            b = real_slots // c.block_size
+            o = real_slots % c.block_size
+            r_shard, _ = c._unpack_rows(c.kv_cache[b, o].contiguous())
+            shards.append(r_shard)
+        return torch.cat(shards, dim=dim)
+
+    loaded_res, loaded_pm = caches[0].load_full(
+        real_slots, all_gather_fn=fake_all_gather
+    )
+    assert torch.equal(loaded_res, residual[3:])
+    assert torch.equal(loaded_pm, pre_mix[3:])
+
+    # Empty load returns empty tensors without invoking collectives
+    empty_res, empty_pm = caches[0].load_full(torch.empty(0, dtype=torch.int64))
+    assert empty_res.shape == (0, hc_mult, hidden_size)
+    assert empty_pm.shape == (0, hc_mult)
+
+    # Reading from null block 0 or PAD_SLOT_ID must fail closed
+    with pytest.raises(AssertionError, match="null or padded slot"):
+        caches[0].load_full(torch.tensor([bs, 0], dtype=torch.int64))
+    with pytest.raises(AssertionError, match="null or padded slot"):
+        caches[0].load_full(torch.tensor([PAD_SLOT_ID], dtype=torch.int64))
+
+
+def test_token_parallel_tail_rows_and_store_token_parallel_tp8():
+    torch.manual_seed(11)
+    tp_size = 8
+    window = 128
+    # 3 requests with lengths 50, 200, 512 -> total 762 tokens, padded to 768 (shard=96)
+    q_start = np.array([0, 50, 250, 762], dtype=np.int32)
+    num_tokens = 762
+    shard = 96
+
+    per_rank = token_parallel_tail_rows(q_start, num_tokens, shard, tp_size, window)
+    # Reconstruct selected global row indices
+    selected_global = sorted(
+        int(r * shard + row) for r, rows in enumerate(per_rank) for row in rows
+    )
+    expected_global = sorted(
+        list(range(0, 50))  # H=50 <= 128: all 50 rows
+        + list(range(250 - 128, 250))  # H=200: last 128 rows
+        + list(range(762 - 128, 762))  # H=512: last 128 rows
+    )
+    assert selected_global == expected_global
+
+    # Simulate TP8 `store_token_parallel` across all 8 ranks
+    hidden_size, hc_mult = 64, 4
+    full_res = torch.randn(tp_size * shard, hc_mult, hidden_size, dtype=torch.bfloat16)
+    full_pm = torch.randn(tp_size * shard, hc_mult, dtype=torch.float32)
+
+    caches = [
+        DeepseekV4BoundaryCache(
+            hidden_size=hidden_size,
+            hc_mult=hc_mult,
+            window_size=window,
+            model_dtype=torch.bfloat16,
+            prefix="model.layers.20.boundary_cache",
+            tp_size=tp_size,
+            tp_rank=r,
+            register_context=False,
+        )
+        for r in range(tp_size)
+    ]
+    bs = caches[0].block_size
+    num_blocks = (num_tokens // bs) + 4
+    for c in caches:
+        c.bind_kv_cache(
+            torch.zeros((num_blocks, 1, bs, c.row_bytes), dtype=torch.uint8)
+        )
+
+    # Map each token i -> physical slot (bs + i)
+    all_slots = torch.full((tp_size * shard,), PAD_SLOT_ID, dtype=torch.int64)
+    all_slots[:num_tokens] = torch.arange(bs, bs + num_tokens, dtype=torch.int64)
+
+    width = max(rows.size for rows in per_rank)
+    per_rank_export = []
+    import_rows = np.zeros(tp_size * width, dtype=np.int64)
+    valid = np.zeros(tp_size * width, dtype=bool)
+    for r, rows in enumerate(per_rank):
+        exp = np.zeros(width, dtype=np.int64)
+        exp[: rows.size] = rows
+        per_rank_export.append(torch.from_numpy(exp))
+        import_rows[r * width : r * width + rows.size] = r * shard + rows
+        valid[r * width : r * width + rows.size] = True
+    import_slots = torch.where(
+        torch.from_numpy(valid),
+        all_slots.index_select(0, torch.from_numpy(import_rows)),
+        PAD_SLOT_ID,
+    )
+
+    class _FakeTPGroup:
+        def __init__(self, all_rank_tensors: list[torch.Tensor]) -> None:
+            self._tensors = all_rank_tensors
+
+        def all_gather(self, t: torch.Tensor, dim: int = 0) -> torch.Tensor:
+            return torch.cat(self._tensors, dim=dim)
+
+    # Precompute each rank's local exported (res, pm)
+    rank_local_res = [
+        full_res[r * shard : (r + 1) * shard].index_select(0, per_rank_export[r])
+        for r in range(tp_size)
+    ]
+    rank_local_pm = [
+        full_pm[r * shard : (r + 1) * shard].index_select(0, per_rank_export[r])
+        for r in range(tp_size)
+    ]
+
+    class _SimGroup:
+        def all_gather(self, t: torch.Tensor, dim: int = 0) -> torch.Tensor:
+            if t.ndim == 3:
+                return torch.cat(rank_local_res, dim=dim)
+            return torch.cat(rank_local_pm, dim=dim)
+
+    sim_group = _SimGroup()
+    for r, c in enumerate(caches):
+        c.store_token_parallel(
+            full_res[r * shard : (r + 1) * shard],
+            full_pm[r * shard : (r + 1) * shard],
+            per_rank_export[r],
+            import_slots,
+            sim_group,
+        )
+
+    # Verify EVERY tail row of all 3 requests reconstructs bit-exactly!
+    check_rows = torch.tensor(expected_global, dtype=torch.int64)
+    check_slots = all_slots.index_select(0, check_rows)
+
+    def gather_all(_s: torch.Tensor, dim: int) -> torch.Tensor:
+        return torch.cat(
+            [
+                c._unpack_rows(
+                    c.kv_cache[check_slots // c.block_size, check_slots % c.block_size]
+                )[0]
+                for c in caches
+            ],
+            dim=dim,
+        )
+
+    got_res, got_pm = caches[0].load_full(check_slots, all_gather_fn=gather_all)
+    assert torch.equal(got_res, full_res.index_select(0, check_rows))
+    assert torch.equal(got_pm, full_pm.index_select(0, check_rows))
+
+
+# ---------------------------------------------------------------------------
+# 3. End-to-End Numerical mHC Parity (Pure Replay, Mixed Batch, Chunked Replay)
+# ---------------------------------------------------------------------------
+
+
+class _ToyMHCLayer(torch.nn.Module):
+    """Deterministic toy DeepSeek-V4.1 mHC layer with real causal SWA KV cache
+    and linear global attention to verify bit-exact boundary-skip parity."""
+
+    def __init__(self, layer_id: int, hidden: int, hc_mult: int, window: int) -> None:
+        super().__init__()
+        self.layer_id = layer_id
+        self.hidden = hidden
+        self.hc_mult = hc_mult
+        self.window = window
+        g = torch.Generator().manual_seed(100 + layer_id)
+        self.w_q = torch.randn(hidden, hidden, generator=g) * 0.1
+        self.w_k = torch.randn(hidden, hidden, generator=g) * 0.1
+        self.w_v = torch.randn(hidden, hidden, generator=g) * 0.1
+        self.w_o = torch.randn(hidden, hidden, generator=g) * 0.1
+        self.mix_post = torch.randn(hc_mult, 1, generator=g) * 0.2
+        self.mix_res = (
+            torch.eye(hc_mult) + torch.randn(hc_mult, hc_mult, generator=g) * 0.05
+        )
+        self.mix_pre = torch.softmax(torch.randn(hc_mult, generator=g), dim=0)
+        self.call_count = 0
+        self.total_rows_seen = 0
+        # Per-request KV cache: req_id -> (k [max_len, H], v [max_len, H])
+        self.swa_kv: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+
+    def _mhc_post(
+        self, x: torch.Tensor, res: torch.Tensor, pm: torch.Tensor, rm: torch.Tensor
+    ) -> torch.Tensor:
+        return torch.einsum("nij,njh->nih", rm, res) + pm * x.unsqueeze(1)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        positions: torch.Tensor,
+        input_ids: torch.Tensor | None,
+        pre_mix: torch.Tensor | None = None,
+        post_mix: torch.Tensor | None = None,
+        res_mix: torch.Tensor | None = None,
+        residual: torch.Tensor | None = None,
+        engram_hashes: torch.Tensor | None = None,
+        engram_mask: torch.Tensor | None = None,
+        *,
+        capture_previous_aux: bool = False,
+        mega_gate_metadata: Any = None,
+    ):
+        del input_ids, engram_hashes, engram_mask, mega_gate_metadata
+        self.call_count += 1
+        self.total_rows_seen += x.shape[0]
+        previous_aux = None
+        if residual is None:
+            if x.ndim == 2:
+                residual = x.unsqueeze(1).expand(-1, self.hc_mult, -1).clone()
+                collapsed = x
+            else:
+                residual = x
+                assert pre_mix is not None
+                collapsed = torch.einsum("ni,nih->nh", pre_mix, residual.float()).to(
+                    x.dtype
+                )
+        else:
+            assert post_mix is not None and res_mix is not None and pre_mix is not None
+            residual = self._mhc_post(
+                x.float(), residual.float(), post_mix, res_mix
+            ).to(x.dtype)
+            if capture_previous_aux:
+                previous_aux = residual.mean(dim=1)
+            collapsed = torch.einsum("ni,nih->nh", pre_mix, residual.float()).to(
+                x.dtype
+            )
+
+        # Causal windowed self-attention per request via forward context metadata
+        fc = dsv41_model.get_forward_context()
+        attn_meta = cast(dict[str, Any], fc.attn_metadata)
+        req_ids_per_row: torch.Tensor = attn_meta["req_ids_per_row"]
+        q = collapsed.float() @ self.w_q
+        k = collapsed.float() @ self.w_k
+        v = collapsed.float() @ self.w_v
+        out = torch.zeros_like(q)
+        for row_idx in range(collapsed.shape[0]):
+            rid = int(req_ids_per_row[row_idx].item())
+            pos = int(positions[row_idx].item())
+            if rid not in self.swa_kv:
+                self.swa_kv[rid] = (
+                    torch.zeros(512, self.hidden),
+                    torch.zeros(512, self.hidden),
+                )
+            k_buf, v_buf = self.swa_kv[rid]
+            k_buf[pos] = k[row_idx]
+            v_buf[pos] = v[row_idx]
+            lo = max(0, pos - self.window + 1)
+            scores = (q[row_idx] @ k_buf[lo : pos + 1].T) / (self.hidden**0.5)
+            attn = torch.softmax(scores, dim=-1)
+            out[row_idx] = attn @ v_buf[lo : pos + 1]
+        y = (out @ self.w_o).to(x.dtype)
+        n = x.shape[0]
+        next_post = self.mix_post.unsqueeze(0).expand(n, -1, -1).clone()
+        next_res = self.mix_res.unsqueeze(0).expand(n, -1, -1).clone()
+        next_pre = self.mix_pre.unsqueeze(0).expand(n, -1).clone()
+        return y, residual, next_post, next_res, next_pre, previous_aux
+
+
+def _make_toy_v4_model(
+    *,
+    num_layers: int = 4,
+    boundary_layer: int = 2,
+    hidden: int = 16,
+    hc_mult: int = 4,
+    window: int = 8,
+) -> dsv41_model.DeepseekV4Model:
+    model = dsv41_model.DeepseekV4Model.__new__(dsv41_model.DeepseekV4Model)
+    torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace(hidden_size=hidden, hc_mult=hc_mult)
+    model.parallel_config = SimpleNamespace(
+        prefill_context_parallel_size=1, enable_expert_parallel=False
+    )
+    model.start_layer = 0
+    model.end_layer = num_layers
+    model.boundary_layer_idx = boundary_layer
+    model.encoder_only_prefill = False
+    model.encoder_only_boundary_layer = None
+    model.decoder_replay_layers = None
+    model.decoder_replay_start = num_layers
+    model.token_parallel_end = 0
+    model.token_parallel_step = False
+    model.use_sequence_parallel = False
+    model.use_native_mega_moe = False
+    model.use_mega_gate = False
+    model.fuse_mhc_all_reduce = False
+    model.engram_hash = None
+    model.engram_batch = None
+    model.pipeline_relay = None
+    model.aux_hidden_state_layers = [num_layers - 1, num_layers]
+    model._mtp_hidden_buffer = None
+    model._boundary_skip_batches = {}
+    model.hc_mult = hc_mult
+    model.hc_dim = hc_mult * hidden
+
+    g = torch.Generator().manual_seed(42)
+    emb_w = torch.randn(256, hidden, generator=g, dtype=torch.bfloat16)
+
+    class _CountingEmbed(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.reduce_results = True
+            self.calls = 0
+            self.rows_seen = 0
+
+        def forward(self, ids: torch.Tensor) -> torch.Tensor:
+            self.calls += 1
+            self.rows_seen += ids.shape[0]
+            return emb_w[ids.long()]
+
+    model.embed_tokens = _CountingEmbed()
+    model.layers = torch.nn.ModuleList(
+        [_ToyMHCLayer(i, hidden, hc_mult, window) for i in range(num_layers)]
+    )
+    model.norm = torch.nn.Identity()
+    bc = DeepseekV4BoundaryCache(
+        hidden_size=hidden,
+        hc_mult=hc_mult,
+        window_size=window,
+        model_dtype=torch.bfloat16,
+        prefix=f"model.layers.{boundary_layer}.boundary_cache",
+        tp_size=1,
+        tp_rank=0,
+        register_context=False,
+    )
+    bc.bind_kv_cache(
+        torch.zeros((64, 1, bc.block_size, bc.row_bytes), dtype=torch.uint8)
+    )
+    model.boundary_cache = bc
+    return model
+
+
+def _patch_cpu_mhc_helpers(monkeypatch):
+    def cpu_mhc_post(x, residual, post_mix, res_mix):
+        return (
+            torch.einsum("nij,njh->nih", res_mix, residual.float())
+            + post_mix * x.float().unsqueeze(1)
+        ).to(residual.dtype)
+
+    def cpu_hc_collapse(hidden_states, pre_mix):
+        return torch.einsum("ni,nih->nh", pre_mix, hidden_states.float()).to(
+            hidden_states.dtype
+        )
+
+    monkeypatch.setattr(dsv41_model, "mhc_post_tilelang", cpu_mhc_post)
+    monkeypatch.setattr(dsv41_model, "hc_collapse_triton", cpu_hc_collapse)
+    monkeypatch.setattr(
+        dsv41_model,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+
+
+def _make_fc(req_ids_per_row: torch.Tensor) -> ForwardContext:
+    return ForwardContext(
+        no_compile_layers={},
+        attn_metadata=cast(Any, {"req_ids_per_row": req_ids_per_row}),
+        dp_metadata=None,
+        slot_mapping={},
+    )
+
+
+def test_boundary_skip_pure_mixed_chunked_and_graph_hooks_parity(monkeypatch):
+    """Verifies bit-exact parity of:
+    - Case 1 (pure boundary replay skipping embed + L0..1 completely),
+    - Case 2 (interleaved decode + boundary replay, L0..1 on decode rows only),
+    - Multi-step chunked replay (2 x 4 vs 1 x 8) + subsequent decode token,
+    - `encoder_run_graph` / `decoder_run_graph` PIECEWISE graph runner hooks.
+    """
+    _patch_cpu_mhc_helpers(monkeypatch)
+    window = 8
+
+    # Baseline full 4-layer model (runs L0..3 for every token)
+    base = _make_toy_v4_model(num_layers=4, boundary_layer=2, window=window)
+    # Candidate model with identical weights/layers
+    cand = _make_toy_v4_model(num_layers=4, boundary_layer=2, window=window)
+
+    # Prompt of length 14 (> window=8): P runs L0..1 on all 14 tokens and stores
+    # (residual_2, pre_mix_1) + L0..1 SWA KV for tokens 0..13.
+    prompt = torch.arange(10, 24, dtype=torch.int64)
+    pos_p = torch.arange(14, dtype=torch.int64)
+    rid_p = torch.full((14,), 1, dtype=torch.int64)
+
+    with dsv41_model.override_forward_context(_make_fc(rid_p)):
+        base_out, base_aux = base(prompt, pos_p, None)
+
+        # Simulate P running L0..1 on cand + writing boundary cache at L2
+        h = cand.embed_input_ids(prompt)
+        x, res, pm_post, rm, pm_pre = cand._run_layers(
+            range(0, 2), h, pos_p, prompt, None, None, None, None, {}
+        )
+        res_2 = dsv41_model.mhc_post_tilelang(x, res, pm_post, rm)
+        assert cand.boundary_cache is not None
+        bs = cand.boundary_cache.block_size
+        p_slots = torch.arange(bs, bs + 14, dtype=torch.int64)
+        cand.boundary_cache.store(res_2, pm_pre, p_slots)
+
+    # --- Case 1: Pure Boundary Replay (tail window positions 6..13) ---
+    cand.embed_tokens.calls = 0
+    cand.embed_tokens.rows_seen = 0
+    for layer in cand.layers:
+        layer.call_count = 0
+        layer.total_rows_seen = 0
+
+    tail_ids = prompt[6:14]
+    tail_pos = pos_p[6:14]
+    tail_rid = torch.full((8,), 1, dtype=torch.int64)
+    cand.set_boundary_skip_batch(
+        BoundarySkipBatch(
+            boundary_rows=torch.arange(8, dtype=torch.int64),
+            boundary_slots=p_slots[6:14],
+        )
+    )
+    with dsv41_model.override_forward_context(_make_fc(tail_rid)):
+        cand_out, cand_aux = cand(tail_ids, tail_pos, None)
+
+    # embed_tokens and L0..1 MUST NOT BE CALLED AT ALL!
+    assert cand.embed_tokens.calls == 0
+    assert cand.layers[0].call_count == 0
+    assert cand.layers[1].call_count == 0
+    assert cand.layers[2].call_count == 1
+    assert cand.layers[3].call_count == 1
+    # Final token output and aux hidden states match 4-layer baseline!
+    assert torch.allclose(cand_out[-1], base_out[-1], atol=1e-3, rtol=1e-3)
+    for ca, ba in zip(cand_aux, base_aux):
+        assert torch.allclose(ca[-1], ba[-1], atol=1e-3, rtol=1e-3)
+
+    # Verify next Decode token (pos=14) runs FULL L0..3 cleanly using transferred
+    # L0..1 SWA + rebuilt L2..3 SWA and matches baseline!
+    next_tok = torch.tensor([99], dtype=torch.int64)
+    next_pos = torch.tensor([14], dtype=torch.int64)
+    next_rid = torch.tensor([1], dtype=torch.int64)
+    cand.set_boundary_skip_batch(None)
+    with dsv41_model.override_forward_context(_make_fc(next_rid)):
+        base_dec, base_dec_aux = base(next_tok, next_pos, None)
+        cand_dec, cand_dec_aux = cand(next_tok, next_pos, None)
+    assert torch.allclose(cand_dec, base_dec, atol=1e-3, rtol=1e-3)
+    for ca, ba in zip(cand_dec_aux, base_dec_aux):
+        assert torch.allclose(ca, ba, atol=1e-3, rtol=1e-3)
+
+    # --- Case 2: Mixed Interleaved Decode + Chunked Boundary Replay ---
+    # Two requests: req 2 (already decoded through pos 3, now decoding pos 4)
+    # and req 3 (P->D handoff of length 14, replaying in two 4-token chunks:
+    # [6..9] and [10..13], interleaved with req 2 decode steps!).
+    base2 = _make_toy_v4_model(num_layers=4, boundary_layer=2, window=window)
+    cand2 = _make_toy_v4_model(num_layers=4, boundary_layer=2, window=window)
+
+    # Warm req 2 (4 tokens) on both base2 and cand2
+    r2_ids = torch.tensor([31, 32, 33, 34], dtype=torch.int64)
+    r2_pos = torch.arange(4, dtype=torch.int64)
+    r2_rid = torch.full((4,), 2, dtype=torch.int64)
+    with dsv41_model.override_forward_context(_make_fc(r2_rid)):
+        base2(r2_ids, r2_pos, None)
+        cand2(r2_ids, r2_pos, None)
+
+    # Run req 3 prompt (14 tokens) fully on base2, and P-only L0..1 on cand2
+    r3_ids = torch.arange(40, 54, dtype=torch.int64)
+    r3_pos = torch.arange(14, dtype=torch.int64)
+    r3_rid = torch.full((14,), 3, dtype=torch.int64)
+    with dsv41_model.override_forward_context(_make_fc(r3_rid)):
+        base2_r3_out, _ = base2(r3_ids, r3_pos, None)
+        h3 = cand2.embed_input_ids(r3_ids)
+        x3, res3, pm_p3, rm3, pm_pre3 = cand2._run_layers(
+            range(0, 2), h3, r3_pos, r3_ids, None, None, None, None, {}
+        )
+        res3_2 = dsv41_model.mhc_post_tilelang(x3, res3, pm_p3, rm3)
+        assert cand2.boundary_cache is not None
+        r3_slots = torch.arange(bs + 32, bs + 32 + 14, dtype=torch.int64)
+        cand2.boundary_cache.store(res3_2, pm_pre3, r3_slots)
+
+    # Mixed Step A (Chunk 1 of req 3 [6..9] interleaved with req 2 decode pos 4):
+    # Batch order: [req3 pos 6,7, req2 pos 4, req3 pos 8,9] (non-contiguous!)
+    step_a_ids = torch.tensor([r3_ids[6], r3_ids[7], 77, r3_ids[8], r3_ids[9]])
+    step_a_pos = torch.tensor([6, 7, 4, 8, 9])
+    step_a_rid = torch.tensor([3, 3, 2, 3, 3])
+    full_rows = torch.tensor([2], dtype=torch.int64)
+    boundary_rows = torch.tensor([0, 1, 3, 4], dtype=torch.int64)
+    boundary_slots_a = r3_slots[[6, 7, 8, 9]]
+
+    enc_graph_calls: list[int] = []
+    dec_graph_calls: list[int] = []
+
+    def fake_enc_graph(inputs: Sequence[torch.Tensor]) -> tuple[torch.Tensor, ...]:
+        enc_graph_calls.append(inputs[0].shape[0])
+        return cand2._run_boundary_encoder_subgraph(*inputs)
+
+    def fake_dec_graph(inputs: Sequence[torch.Tensor]) -> tuple[torch.Tensor, ...]:
+        dec_graph_calls.append(inputs[0].shape[0])
+        return cand2._run_boundary_decoder_subgraph(*inputs)
+
+    cand2.embed_tokens.rows_seen = 0
+    cand2.layers[0].total_rows_seen = 0
+    cand2.layers[1].total_rows_seen = 0
+    cand2.set_boundary_skip_batch(
+        BoundarySkipBatch(
+            boundary_rows=boundary_rows,
+            boundary_slots=boundary_slots_a,
+            full_rows=full_rows,
+            full_req_indices=torch.tensor([0], dtype=torch.int64),
+            full_forward_context=_make_fc(torch.tensor([2], dtype=torch.int64)),
+            encoder_run_graph=fake_enc_graph,
+            decoder_forward_context=_make_fc(step_a_rid),
+            decoder_run_graph=fake_dec_graph,
+        )
+    )
+    with dsv41_model.override_forward_context(_make_fc(step_a_rid)):
+        cand2_a_out, _ = cand2(step_a_ids, step_a_pos, None)
+
+    # L0..1 ran on ONLY 1 decode row (req 2), NOT the 4 boundary-replay rows!
+    assert cand2.embed_tokens.rows_seen == 1
+    assert cand2.layers[0].total_rows_seen == 1
+    assert cand2.layers[1].total_rows_seen == 1
+    assert enc_graph_calls == [1]
+    assert dec_graph_calls == [5]
+
+    # Compare req 2 decode output against baseline
+    with dsv41_model.override_forward_context(_make_fc(torch.tensor([2]))):
+        base2_r2_dec, _ = base2(torch.tensor([77]), torch.tensor([4]), None)
+    assert torch.allclose(cand2_a_out[2], base2_r2_dec[0], atol=1e-3, rtol=1e-3)
+
+    # Mixed Step B (Chunk 2 of req 3 [10..13] + req 2 decode pos 5):
+    step_b_ids = torch.tensor([88, r3_ids[10], r3_ids[11], r3_ids[12], r3_ids[13]])
+    step_b_pos = torch.tensor([5, 10, 11, 12, 13])
+    step_b_rid = torch.tensor([2, 3, 3, 3, 3])
+    cand2.set_boundary_skip_batch(
+        BoundarySkipBatch(
+            boundary_rows=torch.tensor([1, 2, 3, 4], dtype=torch.int64),
+            boundary_slots=r3_slots[[10, 11, 12, 13]],
+            full_rows=torch.tensor([0], dtype=torch.int64),
+            full_req_indices=torch.tensor([0], dtype=torch.int64),
+            full_forward_context=_make_fc(torch.tensor([2], dtype=torch.int64)),
+            encoder_run_graph=fake_enc_graph,
+            decoder_forward_context=_make_fc(step_b_rid),
+            decoder_run_graph=fake_dec_graph,
+        )
+    )
+    with dsv41_model.override_forward_context(_make_fc(step_b_rid)):
+        cand2_b_out, _ = cand2(step_b_ids, step_b_pos, None)
+    with dsv41_model.override_forward_context(_make_fc(torch.tensor([2]))):
+        base2_r2_dec2, _ = base2(torch.tensor([88]), torch.tensor([5]), None)
+
+    assert torch.allclose(cand2_b_out[0], base2_r2_dec2[0], atol=1e-3, rtol=1e-3)
+    # Chunked 2x4 replay of req 3 matches single-shot baseline at final token!
+    assert torch.allclose(cand2_b_out[-1], base2_r3_out[-1], atol=1e-3, rtol=1e-3)
+    assert enc_graph_calls == [1, 1]
+    assert dec_graph_calls == [5, 5]
+
+
+# ---------------------------------------------------------------------------
+# 4. NIXL Compat Hash, Handshake Guard, Backoff=0, Tail Alignment, MetadataGraphs
+# ---------------------------------------------------------------------------
+
+
+def test_nixl_compat_hash_tp_guard_and_recordable_metadata_graphs(monkeypatch):
+    def _cfg(*, tp: int, encoder_only: bool, with_dspark: bool) -> Any:
+        return SimpleNamespace(
+            model_config=SimpleNamespace(
+                model="deepseek-ai/DeepSeek-V4.1-Flash",
+                dtype=torch.bfloat16,
+                use_mla=True,
+                is_hybrid=False,
+                get_head_size=lambda: 512,
+                get_total_num_kv_heads=lambda: 1,
+                get_total_num_hidden_layers=lambda: 40,
+            ),
+            cache_config=SimpleNamespace(
+                cache_dtype="auto",
+                block_size=64,
+                get_resolved_kv_cache_layout=lambda: "BLHNC",
+            ),
+            scheduler_config=SimpleNamespace(
+                disable_hybrid_kv_cache_manager=False,
+            ),
+            parallel_config=SimpleNamespace(
+                tensor_parallel_size=tp,
+                decode_context_parallel_size=1,
+                pipeline_parallel_size=1,
+            ),
+            kv_transfer_config=KVTransferConfig(
+                kv_connector="NixlConnector",
+                kv_role="kv_consumer" if with_dspark else "kv_producer",
+                dsv41_encoder_only_prefill=encoder_only,
+            ),
+            speculative_config=(
+                SimpleNamespace(
+                    method="dspark",
+                    uses_target_hidden_states=True,
+                    kv_cache_dtype=None,
+                    draft_model_config=SimpleNamespace(
+                        model="dspark",
+                        revision=None,
+                        code_revision=None,
+                        hf_config=SimpleNamespace(),
+                    ),
+                )
+                if with_dspark
+                else None
+            ),
+            uses_dsv41_encoder_only_handoff=encoder_only,
+        )
+
+    h_p_tp8 = compute_nixl_compatibility_hash(
+        _cfg(tp=8, encoder_only=True, with_dspark=False), "FLASHINFER_MLA"
+    )
+    h_d_tp8 = compute_nixl_compatibility_hash(
+        _cfg(tp=8, encoder_only=True, with_dspark=True), "FLASHINFER_MLA"
+    )
+    h_p_tp4 = compute_nixl_compatibility_hash(
+        _cfg(tp=4, encoder_only=True, with_dspark=False), "FLASHINFER_MLA"
+    )
+    h_d_std = compute_nixl_compatibility_hash(
+        _cfg(tp=8, encoder_only=False, with_dspark=True), "FLASHINFER_MLA"
+    )
+    assert h_p_tp8 == h_d_tp8
+    assert h_p_tp8 != h_p_tp4
+    assert h_p_tp8 != h_d_std
+
+    # Worker handshake fails closed on TP mismatch or DCP > 1
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+        NixlAgentMetadata,
+    )
+
+    worker = NixlBaseConnectorWorker.__new__(NixlBaseConnectorWorker)
+    worker.vllm_config = SimpleNamespace(uses_dsv41_encoder_only_handoff=True)
+    worker.dcp_size = 1
+    worker._has_mamba = False
+    worker._dcp_replicated_groups = set()
+    worker._TRANSFER_MODE = "pull"
+
+    def _make_agent_meta(engine_id: str, tp: int, dcp: int) -> Any:
+        worker.transfer_topo = SimpleNamespace(
+            tp_size=8,
+            tp_ratio=lambda remote_tp: max(8 // remote_tp, remote_tp // 8),
+            get_engine_info=lambda _eid: SimpleNamespace(
+                remote_tp_size=tp, remote_dcp_size=dcp
+            ),
+        )
+        return SimpleNamespace(engine_id=engine_id)
+
+    with pytest.raises(NotImplementedError, match="matching tensor_parallel_size"):
+        worker._validate_remote_agent_handshake(
+            _make_agent_meta("p_tp4", 4, 1), remote_tp_size=4, remote_dcp_size=1
+        )
+    with pytest.raises(NotImplementedError, match="requires DCP=1"):
+        worker._validate_remote_agent_handshake(
+            _make_agent_meta("p_dcp2", 8, 2), remote_tp_size=8, remote_dcp_size=2
+        )
+    assert NixlAgentMetadata is not None
+
+    # Pure-decode metadata CUDA graphs must accept boundary cache builder
+    import sys
+
+    _recordable_builders.cache_clear()
+    base_pkg = "vllm.models.deepseek_v41.nvidia.specialized_decode"
+    monkeypatch.setitem(
+        sys.modules,
+        f"{base_pkg}.ampere.attention",
+        SimpleNamespace(
+            AmpereSWAMetadataBuilder=type("AmpereSWAMetadataBuilder", (), {})
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        f"{base_pkg}.ampere.indexer_metadata",
+        SimpleNamespace(
+            AmpereIndexerMetadataBuilder=type("AmpereIndexerMetadataBuilder", (), {})
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        f"{base_pkg}.hopper.attention",
+        SimpleNamespace(
+            HopperSWAMetadataBuilder=type("HopperSWAMetadataBuilder", (), {})
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        f"{base_pkg}.hopper.indexer_metadata",
+        SimpleNamespace(
+            HopperIndexerMetadataBuilder=type("HopperIndexerMetadataBuilder", (), {})
+        ),
+    )
+    try:
+        assert DeepseekV4BoundaryCacheMetadataBuilder in _recordable_builders()
+    finally:
+        _recordable_builders.cache_clear()
+
+
+def test_nixl_encoder_only_backoff_zero_and_swa_tail_alignment():
+    # _prefill_backoff() == 0 when uses_dsv41_encoder_only_handoff is True
+    sched = NixlBaseConnectorScheduler.__new__(NixlBaseConnectorScheduler)
+    sched.vllm_config = SimpleNamespace(
+        uses_dsv41_encoder_only_handoff=True,
+        num_reprefillable_tokens=0,
+    )
+    sched._has_mamba = False
+    sched._bounded_replay = True
+    assert sched._prefill_backoff() == 0
+
+    # Tail-alignment on pull_worker for SlidingWindowManager groups (L0..19 SWA
+    # + Boundary) vs front-offset for FullAttentionManager (Global KV).
+    global_spec = MLAAttentionSpec(
+        block_size=64, num_kv_heads=1, head_size=336, dtype=torch.uint8
+    )
+    swa_spec = AttentionSpec(
+        block_size=32, num_kv_heads=2, head_size=132, dtype=torch.uint8
+    )
+    bc_spec = HiddenStateCacheSpec(
+        block_size=8, num_kv_heads=1, head_size=5136, dtype=torch.uint8
+    )
+    global_grp = KVCacheGroup(
+        kv_cache_specs={"l2": global_spec},
+        manager_config=FullAttentionManager.layer_config(global_spec).manager_config,
+        block_size=64,
+        enable_kv_transfer=True,
+    )
+    swa_grp = KVCacheGroup(
+        kv_cache_specs={"l0": swa_spec},
+        manager_config=SlidingWindowManager.layer_config(
+            swa_spec,
+            sliding_window=128,
+            extra_retained_tokens=1,
+            bounded_replay=True,
+            transfer_partition="encoder_swa",
+        ).manager_config,
+        block_size=32,
+        enable_kv_transfer=True,
+    )
+    boundary_grp = KVCacheGroup(
+        kv_cache_specs={"l20.bc": bc_spec},
+        manager_config=SlidingWindowManager.layer_config(
+            bc_spec,
+            sliding_window=128,
+            extra_retained_tokens=1,
+            rebuilt_by_replay=True,
+            transfer_partition="encoder_boundary",
+        ).manager_config,
+        block_size=8,
+        enable_kv_transfer=True,
+    )
+    kv_cfg = KVCacheConfig(
+        num_blocks=64,
+        kv_cache_tensors=[],
+        kv_cache_groups=[global_grp, swa_grp, boundary_grp],
+    )
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+        RemoteMeta,
+        ReqMeta,
+    )
+
+    worker = NixlPullConnectorWorker.__new__(NixlPullConnectorWorker)
+    worker.vllm_config = SimpleNamespace(uses_dsv41_encoder_only_handoff=True)
+    worker.kv_cache_config = kv_cfg
+    worker.block_size = 64
+    worker._physical_blocks_per_logical_kv_block = 1
+    worker.dcp_size = 1
+    worker.dcp_rank = 0
+    worker._invalid_remote_engines = set()
+    worker._remote_registration_generations = {}
+    worker._remote_agents = {"p": {(0, 0): "p_agent"}}
+    worker._engine_last_active = {}
+    worker._engine_clock_offset = {}
+    worker._recving_transfers = {}
+    worker._mixed_mem_types = False
+    worker.src_xfer_handles_by_block_size = {64: 1}
+    worker._remote_stages = cast(
+        Any,
+        {
+            "p": {
+                0: SimpleNamespace(
+                    pp_rank=0,
+                    pairs=SimpleNamespace(groups_match=True),
+                    xfer_side_handles={0: 2},
+                    region_num_blocks=64,
+                    ssm_num_blocks=0,
+                )
+            }
+        },
+    )
+    worker.tp_mappings = cast(
+        Any,
+        {
+            "p": SimpleNamespace(
+                all_source_ranks=[0],
+                source_ranks_per_group=[{0}, {0}, {0}],
+                local_consumers=1,
+            )
+        },
+    )
+    worker.transfer_topo = SimpleNamespace(
+        dcp_size=1,
+        tp_ratio=lambda _remote_tp: 1,
+        block_size_ratio=lambda _remote_bs: 1,
+        get_engine_info=lambda _eid: SimpleNamespace(
+            remote_tp_size=1,
+            remote_dcp_size=1,
+            remote_block_size=64,
+            remote_physical_blocks_per_logical=1,
+        ),
+    )
+    worker.engine_id = "d"
+    worker.tp_rank = 0
+    worker.use_mla = True
+    worker._has_mamba = False
+    worker._dcp_replicated_groups = set()
+    worker._logical_to_kernel_block_ids = lambda b, _p: b  # type: ignore[method-assign]
+
+    captured_pairs: list[tuple[list[int], list[int]]] = []
+
+    def fake_read_blocks(*, read_spec, **_kwargs):
+        for lb, rb in zip(read_spec.local_block_ids, read_spec.remote_block_ids):
+            captured_pairs.append((list(lb), list(rb)))
+        return True
+
+    worker._read_blocks = fake_read_blocks  # type: ignore[method-assign]
+
+    # H=512 (aligned to 64/32/8), D had 2 local cached global blocks (0..128):
+    # - Global: P sent 8 blocks [10..17]; D needs suffix [2..7] (6 blocks)
+    #   -> front offset remote[2:8]
+    # - SWA: P sent 5 clipped blocks [20, 21, 22, 23, 24] (block 20 is extra);
+    #   D allocated 4 real blocks [200..203] -> tail-aligned remote[-4:]
+    # - Boundary: P sent 17 clipped blocks [30..46]; D allocated 16 real blocks
+    #   [300..315] -> tail-aligned remote[-16:] = [31..46]!
+    meta = ReqMeta(
+        local_block_ids=(
+            [100, 101, 102, 103, 104, 105],
+            [200, 201, 202, 203],
+            list(range(300, 316)),
+        ),
+        local_physical_block_ids=(
+            [100, 101, 102, 103, 104, 105],
+            [200, 201, 202, 203],
+            list(range(300, 316)),
+        ),
+        tp_size=1,
+        local_num_computed_blocks=(2, 0, 0),
+        remote=RemoteMeta(
+            engine_id="p",
+            request_id="r1",
+            block_ids=(
+                [10, 11, 12, 13, 14, 15, 16, 17],
+                [20, 21, 22, 23, 24],
+                list(range(30, 47)),
+            ),
+            host="127.0.0.1",
+            port=1234,
+            num_tokens=512,
+        ),
+    )
+    worker._read_blocks_for_req("r1", meta)
+
+    assert captured_pairs[0] == (
+        [100, 101, 102, 103, 104, 105],
+        [12, 13, 14, 15, 16, 17],
+    )
+    assert captured_pairs[1] == (
+        [200, 201, 202, 203],
+        [21, 22, 23, 24],
+    )
+    assert captured_pairs[2] == (
+        list(range(300, 316)),
+        list(range(31, 47)),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 5. Scheduler Rewind, Short Prompt H<=128, Fallback, requires_eager & Burst Chunking
+# ---------------------------------------------------------------------------
+
+
+class _FakeBoundaryConnector:
+    """Controllable KV connector stub for Scheduler Phase 2B unit tests."""
+
+    requires_kv_delivery = False
+    supports_divergent_local_hybrid_hits = False
+
+    def __init__(
+        self,
+        *,
+        loaded_groups: tuple[int, ...],
+        async_load: bool = True,
+    ) -> None:
+        self.loaded_groups = loaded_groups
+        self.async_load = async_load
+        self.per_req_groups: dict[str, tuple[int, ...]] = {}
+        self.per_req_matched: dict[str, int] = {}
+        self.updated_alloc: list[tuple[str, int]] = []
+
+    def get_num_new_matched_tokens(self, request: Request, num_computed_tokens: int):
+        if request.request_id in self.per_req_matched:
+            matched = self.per_req_matched[request.request_id]
+        else:
+            matched = request.num_prompt_tokens - num_computed_tokens
+        return matched, self.async_load and matched > 0
+
+    def get_loaded_kv_cache_group_ids(self, request: Request) -> tuple[int, ...]:
+        return self.per_req_groups.get(request.request_id, self.loaded_groups)
+
+    def update_state_after_alloc(self, request, blocks, num_external_tokens):
+        self.updated_alloc.append((request.request_id, num_external_tokens))
+
+    def build_connector_meta(self, scheduler_output):
+        return None
+
+    def update_connector_output(self, connector_output):
+        pass
+
+    def request_finished(self, request, block_ids):
+        return False, None
+
+    def request_finished_all_groups(self, request, block_ids):
+        return False, None
+
+    def register_finished_partial_tail(self, request, block_ids):
+        return False
+
+    def may_load_async(self, request: Request) -> bool:
+        return self.async_load and request.request_id not in self.per_req_matched
+
+    def is_lookup_pending(self, request: Request) -> bool:
+        return False
+
+    def has_pending_block_frees(self) -> bool:
+        return False
+
+    def has_pending_push_work(self) -> bool:
+        return False
+
+    def get_kv_connector_stats(self):
+        return None
+
+    def take_events(self):
+        return []
+
+    def get_external_cache_hit_sources(self, request, num_hits):
+        return None
+
+    def bind_kv_cache_manager(self, kv_cache_manager) -> None:
+        self._kv_cache_manager = kv_cache_manager
+
+    def on_new_request(self, request: Request) -> None:
+        pass
+
+
+def _make_dsv41_scheduler(
+    *,
+    connector: _FakeBoundaryConnector,
+    long_prefill_token_threshold: int = 0,
+    max_num_partial_prefills: int | None = None,
+    max_replay_tokens_per_step: int | None = None,
+    max_num_inflight_kv_loads: int | None = None,
+) -> Scheduler:
+    global_spec = MLAAttentionSpec(
+        block_size=64, num_kv_heads=1, head_size=336, dtype=torch.uint8
+    )
+    swa_spec = AttentionSpec(
+        block_size=32, num_kv_heads=2, head_size=132, dtype=torch.uint8
+    )
+    bc_spec = HiddenStateCacheSpec(
+        block_size=8, num_kv_heads=1, head_size=5136, dtype=torch.uint8
+    )
+    kv_cfg = KVCacheConfig(
+        num_blocks=2000,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroup(
+                kv_cache_specs={"l20": global_spec},
+                manager_config=FullAttentionManager.layer_config(
+                    global_spec
+                ).manager_config,
+                block_size=64,
+                enable_kv_transfer=True,
+            ),
+            KVCacheGroup(
+                kv_cache_specs={"l0.swa": swa_spec},
+                manager_config=SlidingWindowManager.layer_config(
+                    swa_spec,
+                    sliding_window=128,
+                    extra_retained_tokens=1,
+                    bounded_replay=True,
+                    transfer_partition="encoder_swa",
+                ).manager_config,
+                block_size=32,
+                enable_kv_transfer=True,
+            ),
+            KVCacheGroup(
+                kv_cache_specs={"l20.swa": swa_spec},
+                manager_config=SlidingWindowManager.layer_config(
+                    swa_spec,
+                    sliding_window=128,
+                    extra_retained_tokens=1,
+                    bounded_replay=True,
+                    transfer_partition="decoder_swa",
+                ).manager_config,
+                block_size=32,
+                enable_kv_transfer=False,
+            ),
+            KVCacheGroup(
+                kv_cache_specs={"l20.bc": bc_spec},
+                manager_config=SlidingWindowManager.layer_config(
+                    bc_spec,
+                    sliding_window=128,
+                    extra_retained_tokens=1,
+                    rebuilt_by_replay=True,
+                    transfer_partition="encoder_boundary",
+                ).manager_config,
+                block_size=8,
+                enable_kv_transfer=True,
+            ),
+        ],
+    )
+    sched_cfg = SchedulerConfig(
+        max_num_seqs=32,
+        max_num_batched_tokens=4096,
+        max_model_len=8192,
+        is_encoder_decoder=False,
+        enable_chunked_prefill=True,
+        long_prefill_token_threshold=long_prefill_token_threshold,
+        max_num_partial_prefills=max_num_partial_prefills,
+        max_num_inflight_kv_loads=max_num_inflight_kv_loads,
+    )
+    cache_cfg = CacheConfig(block_size=64, enable_prefix_caching=True)
+    cache_cfg.num_gpu_blocks = 2000
+    extra = (
+        {"dsv41_max_replay_tokens_per_step": max_replay_tokens_per_step}
+        if max_replay_tokens_per_step is not None
+        else {}
+    )
+    kv_transfer_cfg = KVTransferConfig(
+        kv_connector="NixlConnector",
+        kv_role="kv_consumer",
+        dsv41_encoder_only_prefill=True,
+        kv_connector_extra_config=extra,
+    )
+    vllm_config = SimpleNamespace(
+        scheduler_config=sched_cfg,
+        cache_config=cache_cfg,
+        lora_config=None,
+        speculative_config=None,
+        runner_speculative_config=None,
+        kv_transfer_config=kv_transfer_cfg,
+        ec_transfer_config=None,
+        ec_manager_config=SimpleNamespace(
+            get_encoder_cache_manager_obj=lambda *_a, **_kw: None
+        ),
+        aux_output_config=SimpleNamespace(
+            enabled=False,
+            aux_output_connector=None,
+            enable_return_routed_experts=False,
+        ),
+        kv_events_config=None,
+        ec_events_config=None,
+        profiler_config=SimpleNamespace(profiler=None),
+        watermark_config=None,
+        is_mm_encoder_only=False,
+        max_concurrent_batches=1,
+        max_in_flight_tokens=4096,
+        parallel_config=ParallelConfig(),
+        observability_config=SimpleNamespace(
+            collect_detailed_traces=None,
+            enable_mfu_metrics=False,
+            per_request_spec_decode_metrics="none",
+            kv_cache_metrics=False,
+            kv_cache_metrics_sample=0.01,
+        ),
+        structured_outputs_config=SimpleNamespace(enable_in_reasoning=False),
+        model_config=SimpleNamespace(
+            max_model_len=8192,
+            skip_tokenizer_init=True,
+            is_multimodal_model=False,
+            supports_multimodal_inputs=False,
+            is_encoder_decoder=False,
+            is_mm_encoder_only=False,
+            runner_type="generate",
+            is_diffusion=False,
+            uses_mrope=False,
+            uses_xdrope_dim=0,
+            is_diffusion_model=False,
+            hf_config=SimpleNamespace(num_hidden_layers=40),
+            hf_text_config=SimpleNamespace(num_hidden_layers=40),
+            generation_config="vllm",
+            max_logprobs=0,
+            return_sampling_mask=False,
+        ),
+        num_scheduled_spec_tokens=0,
+        num_lookahead_tokens=0,
+        num_prefill_lookahead_tokens=0,
+        num_hash_lookahead_tokens=0,
+        uses_dsv41_encoder_only_handoff=True,
+        is_dsv41_encoder_only_prefill=False,
+    )
+    # Bypass KVConnectorFactory by injecting our stub connector cleanly
+    from vllm.distributed.kv_transfer.kv_connector import factory as kv_factory
+
+    orig_create = kv_factory.KVConnectorFactory.create_connector
+    kv_factory.KVConnectorFactory.create_connector = staticmethod(  # type: ignore[method-assign]
+        lambda config, role, kv_cache_config=None: connector
+    )
+    try:
+        scheduler = Scheduler(
+            vllm_config=cast(VllmConfig, vllm_config),
+            kv_cache_config=kv_cfg,
+            structured_output_manager=StructuredOutputManager(
+                cast(VllmConfig, vllm_config)
+            ),
+            block_size=64,
+        )
+    finally:
+        kv_factory.KVConnectorFactory.create_connector = orig_create  # type: ignore[method-assign]
+    return scheduler
+
+
+def _make_req(req_id: str, prompt_len: int) -> Request:
+    return Request(
+        request_id=req_id,
+        prompt_token_ids=[(i + hash(req_id)) % 1000 + 1 for i in range(prompt_len)],
+        sampling_params=SamplingParams(max_tokens=16),
+        pooling_params=None,
+        block_hasher=None,
+    )
+
+
+@pytest.mark.parametrize("prompt_len", [50, 191, 512, 513])
+def test_scheduler_exact_128_rewind_zero_rounding_waste_and_short_prompt(prompt_len):
+    """Verifies exact `min(H, 128)` rewind (ZERO +63 block-rounding waste!),
+    real block backing for L0..19 SWA, L20..39 SWA, and Boundary across all
+    chunks, and safe `H <= 128` scheduling without infinite prefix-lookup loop."""
+    conn = _FakeBoundaryConnector(loaded_groups=(0, 1, 3), async_load=True)
+    sched = _make_dsv41_scheduler(connector=conn, long_prefill_token_threshold=32)
+    assert sched.encoder_boundary_group_ids == (1, 3)
+
+    req = _make_req(f"r_{prompt_len}", prompt_len)
+    sched.add_request(req)
+
+    # Step 1: kicks off async load for ALL `prompt_len` tokens (NO block rounding!)
+    out1 = sched.schedule()
+    assert out1.total_num_scheduled_tokens == 0
+    assert req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert req.num_computed_tokens == prompt_len
+
+    # Verify every allocated SWA & boundary block covering the rewind window is REAL
+    expected_replay = min(prompt_len, 128)
+    expected_start = prompt_len - expected_replay
+    blocks = sched.kv_cache_manager.get_blocks(req.request_id).blocks
+    for gid, bs in ((1, 32), (2, 32), (3, 8)):
+        first_blk = expected_start // bs
+        last_blk = (prompt_len - 1) // bs
+        for bidx in range(first_blk, last_blk + 1):
+            assert not blocks[gid][bidx].is_null, (
+                f"H={prompt_len}, group={gid}, block={bidx} was prematurely null!"
+            )
+
+    # Async load finishes!
+    sched.finished_recving_kv_req_ids.add(req.request_id)
+
+    # Step 2: lone request schedules exact `expected_replay` tokens in 1 shot!
+    out2 = sched.schedule()
+    assert req.boundary_replay_end == prompt_len
+    assert req.replay_start == expected_start
+    assert out2.num_scheduled_tokens[req.request_id] == expected_replay
+    assert len(out2.scheduled_new_reqs) == 1
+    assert out2.scheduled_new_reqs[0].boundary_replay_end == prompt_len
+    assert out2.scheduled_new_reqs[0].num_computed_tokens == expected_start
+    # For H <= 128, `_holds_kv_blocks` MUST remain True even when rewound to 0
+    assert sched._holds_kv_blocks(req) is True
+    # Must NOT have re-triggered a duplicate external connector load:
+    # step 1 allocated with `prompt_len` external tokens, step 2 with 0.
+    assert conn.updated_alloc == [(req.request_id, prompt_len), (req.request_id, 0)]
+
+
+def test_scheduler_load_failed_preemption_and_mooncake_only_clear_boundary_end():
+    """`load_failed`, preemption, and pure Mooncake L2 hits (Global only) must
+    set `boundary_replay_end = 0` so D cleanly falls back to full L0..39."""
+    conn = _FakeBoundaryConnector(loaded_groups=(0, 1, 3), async_load=True)
+    sched = _make_dsv41_scheduler(connector=conn)
+
+    # Case A: load_failed -> boundary_replay_end == 0
+    r_fail = _make_req("r_fail", 256)
+    sched.add_request(r_fail)
+    sched.schedule()
+    sched.failed_recving_kv_req_ids.add(r_fail.request_id)
+    sched.finished_recving_kv_req_ids.add(r_fail.request_id)
+    r_fail.num_computed_tokens = 128
+    sched._update_waiting_for_remote_kv(r_fail)
+    assert r_fail.boundary_replay_end == 0
+
+    # Case B: Pure Mooncake L2 hit (Global only) -> boundary_replay_end == 0
+    r_mc = _make_req("r_mc", 256)
+    conn.per_req_groups[r_mc.request_id] = (0,)
+    sched.add_request(r_mc)
+    sched.schedule()
+    sched.finished_recving_kv_req_ids.add(r_mc.request_id)
+    sched._update_waiting_for_remote_kv(r_mc)
+    assert r_mc.boundary_replay_end == 0
+    assert r_mc.replay_start == 128
+
+    # Case C: Preemption resets boundary_replay_end and replay_start to 0
+    r_pre = _make_req("r_pre", 256)
+    sched.add_request(r_pre)
+    sched.schedule()
+    sched.finished_recving_kv_req_ids.add(r_pre.request_id)
+    sched.schedule()
+    assert r_pre.boundary_replay_end == 256
+    sched.running.remove(r_pre)
+    sched._preempt_request(r_pre, timestamp=0.0)
+    assert r_pre.boundary_replay_end == 0
+    assert r_pre.replay_start == 0
+
+
+@pytest.mark.parametrize("mode", ["max_partial_prefills", "max_replay_tokens"])
+def test_scheduler_burst_chunked_replay_isolates_corunning_decodes(mode):
+    """Under co-running decodes + 4 simultaneous arriving P->D replay requests,
+    both `--max-num-partial-prefills 1` and `dsv41_max_replay_tokens_per_step=32`
+    prevent multi-arrival pileups (<= 32 replay tokens/step) while keeping ALL
+    decodes scheduled and continuing async KV loads without stalling."""
+    conn = _FakeBoundaryConnector(loaded_groups=(0, 1, 3), async_load=True)
+    sched = _make_dsv41_scheduler(
+        connector=conn,
+        long_prefill_token_threshold=32 if mode == "max_partial_prefills" else 0,
+        max_num_partial_prefills=1 if mode == "max_partial_prefills" else None,
+        max_replay_tokens_per_step=32 if mode == "max_replay_tokens" else None,
+        max_num_inflight_kv_loads=8,
+    )
+
+    # Seed 4 active decoding requests in RUNNING (bypass async load for them)
+    decode_ids = []
+    for i in range(4):
+        d_req = _make_req(f"dec_{i}", 16)
+        conn.per_req_matched[d_req.request_id] = 0
+        sched.add_request(d_req)
+        decode_ids.append(d_req.request_id)
+    # Under `max_num_partial_prefills=1`, admitting 4 prompts takes 4 steps.
+    for _ in range(len(decode_ids)):
+        sched.schedule()
+        for r in sched.running:
+            r.append_output_token_ids(1)
+            r.num_in_flight_tokens = 0
+        if len(sched.running) == len(decode_ids):
+            break
+    assert {r.request_id for r in sched.running} == set(decode_ids)
+    assert all(not r.is_prefill_chunk for r in sched.running)
+
+    # Arrive 4 P->D replay requests simultaneously (H=512 -> 128 replay tokens each)
+    replay_reqs = [_make_req(f"rep_{i}", 512) for i in range(4)]
+    for r in replay_reqs:
+        sched.add_request(r)
+
+    # Step starts all 4 async loads alongside the 4 running decodes
+    out_load = sched.schedule()
+    assert all(out_load.num_scheduled_tokens[rid] == 1 for rid in decode_ids)
+    assert all(r.status == RequestStatus.WAITING_FOR_REMOTE_KVS for r in replay_reqs)
+    for r in sched.running:
+        r.append_output_token_ids(1)
+        r.num_in_flight_tokens = 0
+
+    # All 4 async loads finish simultaneously (burst arrival!)
+    for r in replay_reqs:
+        sched.finished_recving_kv_req_ids.add(r.request_id)
+
+    # Enqueue a 5th request needing async KV load to verify loads aren't stalled!
+    r5 = _make_req("rep_async_5", 512)
+    sched.add_request(r5)
+
+    # Run 8 decode + chunked-replay steps:
+    # Every step MUST run all 4 decodes AND at most 32 total replay tokens,
+    # while still making full forward progress (8 * 32 = 256 replay tokens).
+    total_replay_toks = 0
+    for step in range(8):
+        out = sched.schedule()
+        for rid in decode_ids:
+            assert out.num_scheduled_tokens[rid] == 1
+        active_replay_toks = sum(
+            toks
+            for rid, toks in out.num_scheduled_tokens.items()
+            if rid.startswith("rep_") and toks > 1
+        )
+        assert active_replay_toks <= 32, (
+            f"Step {step} piled up {active_replay_toks} replay tokens!"
+        )
+        total_replay_toks += active_replay_toks
+        if step == 0:
+            # 5th request MUST have started its async load despite replay cap!
+            assert r5.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        for r in sched.running:
+            if not r.is_prefill_chunk:
+                r.append_output_token_ids(1)
+            r.num_in_flight_tokens = 0
+    assert total_replay_toks == 8 * 32
+
+
+def test_requires_eager_fix_and_boundary_subgraph_capture_sizes():
+    """Verifies Finding 1A (`requires_eager` never fires spuriously for
+    `replay_start > 0` when `long_prefill_token_threshold == 0`) and Finding 3
+    (tight PIECEWISE capture sizes <= 128 for PCIe IPC knee)."""
+    ms = DeepseekV41ModelState.__new__(DeepseekV41ModelState)
+    ms.vllm_config = SimpleNamespace(is_dsv41_encoder_only_prefill=False)
+    ms._boundary_cache = SimpleNamespace(window_size=128)
+    ms._boundary_replay_end_np = np.zeros(16, dtype=np.int32)
+    ms._replay_start_np = np.zeros(16, dtype=np.int32)
+    ms._skip_tail_min_remaining = 256
+    ms._piecewise_prefill = True
+    ms.decoder_replay_layers = SimpleNamespace(
+        window=128, graph_uses_replay_batch=lambda n: n >= 768
+    )
+
+    idx = np.array([0], dtype=np.int32)
+    # 1. Pure decode -> False (stays on FULL CUDA graph!)
+    assert (
+        ms.requires_eager(
+            np.array([2048]), np.array([2048]), np.array([False]), 1, idx_mapping=idx
+        )
+        is False
+    )
+    # 2. P->D non-boundary replay (`replay_start > 0`, `boundary_end == 0`):
+    #    Phase 1 bug returned True here when num_tokens=183 < 768; now False!
+    ms._replay_start_np[0] = 1865
+    assert (
+        ms.requires_eager(
+            np.array([2048]), np.array([1865]), np.array([True]), 183, idx_mapping=idx
+        )
+        is False
+    )
+    # 3. Genuine local chunked prefill (`replay_start == 0`, `num_computed > 0`):
+    #    still returns True when chunk reads before skipped tail!
+    ms._replay_start_np[0] = 0
+    assert (
+        ms.requires_eager(
+            np.array([2048]), np.array([512]), np.array([True]), 256, idx_mapping=idx
+        )
+        is True
+    )
+    # 4. Boundary-cached P->D replay (`boundary_end == 2048`):
+    #    returns True for outer runner so `_forward_with_boundary_skip` dispatches
+    #    inner `BoundarySubgraphCudaGraphManager` PIECEWISE graphs!
+    ms._boundary_replay_end_np[0] = 2048
+    assert (
+        ms.requires_eager(
+            np.array([2048]), np.array([1920]), np.array([True]), 128, idx_mapping=idx
+        )
+        is True
+    )
+
+    # Capture sizes include tight <= 128 points (PCIe IPC knee) + max bound
+    sizes = boundary_subgraph_capture_sizes(640, window=128)
+    for required in (1, 16, 32, 64, 96, 128, 160, 256, 512, 640):
+        assert required in sizes
+    assert sizes == sorted(set(sizes))
+
+
+def test_boundary_subgraph_cudagraph_manager_padding_fills_and_dispatch():
+    """Verifies `BoundarySubgraphCudaGraphManager.run()` pads trailing rows with
+    per-input fill values (`DEAD_ID` for Engram hashes, `False` for mask, `0`
+    for tensors) and slices outputs back to exact `num_rows`."""
+    from vllm.forward_context import BatchDescriptor, override_forward_context
+    from vllm.models.deepseek_v41.common.engram import DEAD_ID
+    from vllm.models.deepseek_v41.nvidia.boundary_skip_cudagraph import (
+        BoundarySubgraphCudaGraphManager,
+    )
+
+    seen: list[tuple[torch.Tensor, ...]] = []
+
+    def fake_runner(*args: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        seen.append(tuple(a.clone() for a in args))
+        n = args[0].shape[0]
+        return (
+            torch.arange(n, dtype=torch.bfloat16).unsqueeze(1).expand(n, 4).clone(),
+            torch.arange(n, dtype=torch.float32).unsqueeze(1).expand(n, 2).clone(),
+        )
+
+    mgr = BoundarySubgraphCudaGraphManager.__new__(BoundarySubgraphCudaGraphManager)
+    mgr.label = "test-encoder"
+    mgr.max_num_tokens = 16
+    mgr._fill_values = (0, 0, DEAD_ID, False)
+    mgr.input_buffers = [
+        torch.full((16,), 0, dtype=torch.int32),
+        torch.full((16,), 0, dtype=torch.int64),
+        torch.full((16, 2, 4), DEAD_ID, dtype=torch.int32),
+        torch.full((16,), False, dtype=torch.bool),
+    ]
+    mgr.breakable_cg_runner = fake_runner  # type: ignore[assignment]
+
+    # Seed buffers with non-fill values first to verify run() actively refills tail!
+    for buf in mgr.input_buffers:
+        buf.fill_(1 if buf.dtype != torch.bool else True)
+
+    ids = torch.tensor([11, 22, 33], dtype=torch.int32)
+    pos = torch.tensor([5, 6, 7], dtype=torch.int64)
+    eh = torch.full((3, 2, 4), 99, dtype=torch.int32)
+    em = torch.tensor([True, True, False], dtype=torch.bool)
+
+    fc = ForwardContext(
+        no_compile_layers={},
+        attn_metadata=None,
+        slot_mapping={},
+        batch_descriptor=BatchDescriptor(num_tokens=8),
+    )
+    with override_forward_context(fc):
+        out0, out1 = mgr.run((ids, pos, eh, em))
+
+    assert out0.shape == (3, 4)
+    assert out1.shape == (3, 2)
+    assert len(seen) == 1
+    p_ids, p_pos, p_eh, p_em = seen[0]
+    assert p_ids.shape == (8,)
+    assert torch.equal(p_ids[:3], ids)
+    assert torch.all(p_ids[3:] == 0)
+    assert torch.equal(p_pos[:3], pos)
+    assert torch.all(p_pos[3:] == 0)
+    assert torch.equal(p_eh[:3], eh)
+    assert torch.all(p_eh[3:] == DEAD_ID)
+    assert torch.equal(p_em[:3], em)
+    assert torch.all(~p_em[3:])
