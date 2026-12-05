@@ -438,6 +438,7 @@ def convert_to_nvfp4_moe_kernel_format(
             a2_scale=a2_scale,
             is_act_and_mul=is_act_and_mul,
             reorder_w13=use_a16 or csf_scales,
+            gated_half_alignment=64 if (use_a16 or csf_scales) else 32,
         )
     elif nvfp4_backend == NvFp4MoeBackend.FLASHINFER_CUTEDSL:
         prepare_cutedsl = (

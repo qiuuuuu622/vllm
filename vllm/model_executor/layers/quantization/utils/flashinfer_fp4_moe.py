@@ -321,9 +321,10 @@ def prepare_nvfp4_moe_layer_for_flashinfer_cutedsl_sm12x(
 ]:
     """Prepare weights for the SM12x CuTe-DSL NVFP4 MoE kernels.
 
-    Keeps checkpoint `[gate, up]` ordering for `w13`, computes shared input
-    scales across experts, and swizzles block scales into canonical 3D 128x4
-    layout.
+    Keeps checkpoint `[gate, up]` ordering for `w13`, pads the per-rank
+    intermediate dimension to a multiple of 128 with zeros (preserving gate/up
+    halves independently), computes shared input scales across experts, and
+    swizzles block scales into canonical 3D 128x4 layout.
     """
     num_experts = w13.shape[0]
     enable_eplb = layer.moe_config.moe_parallel_config.enable_eplb
@@ -331,6 +332,16 @@ def prepare_nvfp4_moe_layer_for_flashinfer_cutedsl_sm12x(
         num_experts
     )
     a2_scale = amax_for_moe_activation_quant(a2_scale, enable_eplb).repeat(num_experts)
+
+    w13, w13_scale, w2, w2_scale, padded_intermediate = align_fp4_moe_weights_for_fi(
+        w13,
+        w13_scale,
+        w2,
+        w2_scale,
+        is_act_and_mul=layer.activation.is_gated,
+        min_alignment=128,
+    )
+    layer.moe_config.intermediate_size_per_partition = padded_intermediate
 
     w13_scale = swizzle_blockscale(w13_scale)
     w2_scale = swizzle_blockscale(w2_scale)

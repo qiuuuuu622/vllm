@@ -1542,7 +1542,11 @@ class FusedMoEKernelModularImpl:
             self.moe_parallel_config.use_passthrough_all2all
             and self.fused_experts.uses_passthrough_all2all()
         ):
-            out_dim = self.fused_experts.output_hidden_dim(a1q.size(-1))
+            out_dim = (
+                output_alias.size(-1)
+                if output_alias is not None
+                else self.fused_experts.output_hidden_dim(a1q.size(-1))
+            )
             return a1q.new_empty((*a1q.shape[:-1], out_dim), dtype=in_dtype)
 
         workspace13, workspace2, fused_out, fused_out_is_specialized = (
@@ -1783,10 +1787,12 @@ class FusedMoEKernelModularImpl:
             )
             a1, a1_scale = hidden_states.data, hidden_states.scale
             in_dtype = hidden_states.orig_dtype
+            in_hidden_dim = hidden_states.orig_shape[-1]
         else:
             a1, in_dtype = hidden_states, hidden_states.dtype
+            in_hidden_dim = a1.size(-1)
         output = a1.new_empty(
-            (*a1.shape[:-1], self.fused_experts.output_hidden_dim(a1.size(-1))),
+            (*a1.shape[:-1], self.fused_experts.output_hidden_dim(in_hidden_dim)),
             dtype=in_dtype,
         )
 

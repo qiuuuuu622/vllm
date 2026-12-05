@@ -244,9 +244,24 @@ class FlashInferCuteDSLSm12xExperts(mk.FusedMoEExpertsModular):
         ):
             return False, "SITU requires activation_situ_beta"
         inter = moe_config.intermediate_size_per_partition
-        if inter < 128 or inter % 128 != 0:
-            return False, f"intermediate_size_per_partition={inter} must align to 128"
+        if inter <= 0 or inter % 16 != 0:
+            return (
+                False,
+                (
+                    f"intermediate_size_per_partition={inter} must be a positive "
+                    "multiple of 16"
+                ),
+            )
         return True, None
+
+    def input_quant_key(self) -> QuantKey | None:
+        """`kNvfp4Dynamic`: packed NVFP4 codes `[M, K/2]` uint8 and row-major
+        E4M3 block scales `[M, K/16]` quantized with the layer's `a1_gscale`."""
+        return kNvfp4Dynamic
+
+    def output_hidden_dim(self, hidden_dim: int) -> int:
+        del hidden_dim
+        return self.moe_config.hidden_dim
 
     def finalize_weight_and_reduce_impl(self) -> mk.TopKWeightAndReduce:
         return TopKWeightAndReduceNoOP()

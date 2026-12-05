@@ -612,3 +612,38 @@ def test_model_cudagraph_manager_wires_model_breakpoints(
     assert {24, 48, 96}.issubset(manager._warmup_breakpoints)
     # 80 shares (align=16, interval=(64..96]) with 96 -> skipped; 96, 25, 24 warm.
     assert warmed == [96, 25, 24]
+
+
+def test_recursive_delegate_discovery_finds_moe_fused_experts():
+    """Nested `quant_method -> moe_kernel -> fused_experts` delegates are
+    discovered by both `collect_dispatch_breakpoints` and
+    `collect_pre_capture_planners`."""
+    from vllm.v1.worker.gpu.cudagraph_regimes import (
+        CudagraphPreCapturePlanner,
+        collect_pre_capture_planners,
+    )
+
+    class _NestedExperts:
+        def cudagraph_warmup_breakpoints(self):
+            return (72,)
+
+        def cudagraph_pre_capture_key(self):
+            return ("nested", id(self))
+
+        def prepare_for_cudagraph_capture(self, num_tokens, attn_metadata):
+            del num_tokens, attn_metadata
+
+    class _Model(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.experts = _NestedExperts()
+            self.routed = nn.Identity()
+            self.routed.quant_method = SimpleNamespace(  # type: ignore[attr-defined]
+                moe_kernel=SimpleNamespace(fused_experts=self.experts)
+            )
+
+    model = _Model()
+    assert isinstance(model.experts, CudagraphPreCapturePlanner)
+    assert collect_dispatch_breakpoints(model, baseline_breakpoints=()) == (72,)
+    planners = collect_pre_capture_planners(model)
+    assert model.experts in planners
