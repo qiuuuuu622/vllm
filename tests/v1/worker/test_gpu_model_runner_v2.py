@@ -268,6 +268,52 @@ def test_cache_only_runner_skips_sampler_in_profile_run(monkeypatch):
     runner._dummy_sampler_run.assert_not_called()
 
 
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("encoder_only", [True, False])
+def test_cache_only_dummy_sampler_run_skips_logits(monkeypatch, encoder_only):
+    """Encoder-only prefill omits lm_head as PPMissingLayer, so warmup's direct
+    `_dummy_sampler_run()` call must return early without invoking
+    `compute_logits()`."""
+    sampler = MagicMock()
+    dummy_sampler_run = MagicMock(return_value=False)
+    logits = torch.zeros(2, 8)
+    compute_logits = MagicMock(return_value=logits)
+
+    runner = GPUModelRunner.__new__(GPUModelRunner)
+    runner.is_dsv41_encoder_only_prefill = encoder_only
+    runner.vllm_config = SimpleNamespace()  # type: ignore[assignment]
+    runner.sampler = sampler
+    runner.model_state = SimpleNamespace(dummy_sampler_run=dummy_sampler_run)  # type: ignore[assignment]
+    runner.model = SimpleNamespace(compute_logits=compute_logits)  # type: ignore[assignment]
+    runner.input_buffers = SimpleNamespace()  # type: ignore[assignment]
+
+    dummy_batch = object()
+    monkeypatch.setattr(
+        "vllm.v1.worker.gpu.model_runner.maybe_reserve_topk_topp_workspace",
+        lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        "vllm.v1.worker.gpu.model_runner.InputBatch.make_dummy",
+        lambda *args, **kwargs: dummy_batch,
+    )
+    monkeypatch.setattr(
+        "vllm.v1.worker.gpu.model_runner.current_platform.is_cpu",
+        lambda: True,
+    )
+
+    hidden_states = torch.ones(2, 4)
+    runner._dummy_sampler_run(hidden_states)
+
+    if encoder_only:
+        dummy_sampler_run.assert_not_called()
+        compute_logits.assert_not_called()
+        sampler.assert_not_called()
+    else:
+        dummy_sampler_run.assert_called_once_with(sampler, hidden_states)
+        compute_logits.assert_called_once_with(hidden_states)
+        sampler.assert_called_once_with(logits, dummy_batch)
+
+
 @pytest.mark.parametrize("every_token", [True, False])
 def test_sample_reads_graph_logits_when_every_token_is_sampled(every_token):
     """A step that samples every token, in order, takes the logits its FULL

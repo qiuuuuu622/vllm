@@ -1179,6 +1179,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     @torch.inference_mode()
     def _dummy_sampler_run(self, hidden_states: torch.Tensor) -> None:
+        if self.is_dsv41_encoder_only_prefill:
+            return
         assert self.sampler is not None
         if self.model_state.dummy_sampler_run(self.sampler, hidden_states):
             return
