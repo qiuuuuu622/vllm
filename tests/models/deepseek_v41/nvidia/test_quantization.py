@@ -371,13 +371,13 @@ def test_deferring_marlin_experts_refuse_unsupported():
         (
             120,
             quantization.HummingIndexedExperts,
-            quantization.HummingNvFp4MoEMethod,
+            quantization.HummingModelOptNvFp4MoEMethod,
             quantization.DeferringHummingExperts,
         ),
         (
             120,
             object,
-            quantization.HummingNvFp4MoEMethod,
+            quantization.HummingModelOptNvFp4MoEMethod,
             object,
         ),
         (
@@ -413,6 +413,7 @@ def test_nvfp4_moe_method_upgrades_humming_to_deferring_on_sm120(
         moe=SimpleNamespace(),  # type: ignore[arg-type]
     )
     assert type(method) is expected_method_cls
+    assert "ModelOpt" in type(method).__name__
     assert method.experts_cls is expected_experts_cls
 
 

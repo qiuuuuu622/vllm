@@ -407,10 +407,14 @@ class HummingMxfp4MoEMethod(Mxfp4MoEMethod):
             self.experts_cls = DeferringHummingExperts
 
 
-class HummingNvFp4MoEMethod(ModelOptNvFp4FusedMoE):
+class HummingModelOptNvFp4MoEMethod(ModelOptNvFp4FusedMoE):
     """The NVFP4 routed experts on SM12x: when Humming's indexed experts are
     selected, upgrade to `DeferringHummingExperts` so top-k finalize and
-    shared-expert add fuse into the next mHC boundary's all-reduce."""
+    shared-expert add fuse into the next mHC boundary's all-reduce.
+
+    The class name MUST contain ``"ModelOpt"`` because
+    ``RoutedExperts.weight_loader`` dispatches ModelOpt NVFP4 scale loading via
+    ``"ModelOpt" in base_quant_method.__class__.__name__``."""
 
     def __init__(
         self,
@@ -484,9 +488,9 @@ def nvfp4_moe_method(
     quant_config: ModelOptNvFp4Config,
     moe: FusedMoEConfig,
 ) -> ModelOptNvFp4FusedMoE:
-    """The method of the NVFP4 routed experts: `HummingNvFp4MoEMethod` on
-    SM12x (upgrading `HummingIndexedExperts` to `DeferringHummingExperts`),
+    """The method of the NVFP4 routed experts: `HummingModelOptNvFp4MoEMethod`
+    on SM12x (upgrading `HummingIndexedExperts` to `DeferringHummingExperts`),
     the stock `ModelOptNvFp4FusedMoE` elsewhere."""
     if current_platform.is_device_capability_family(120):
-        return HummingNvFp4MoEMethod(quant_config=quant_config, moe_config=moe)
+        return HummingModelOptNvFp4MoEMethod(quant_config=quant_config, moe_config=moe)
     return ModelOptNvFp4FusedMoE(quant_config=quant_config, moe_config=moe)
