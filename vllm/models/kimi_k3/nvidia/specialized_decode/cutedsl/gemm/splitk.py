@@ -81,15 +81,12 @@ def _smem(dtype, size, alignment, layout=None):
 
 class SplitKGemm:
     """BF16 GEMM with a cluster-local split-K reduction; `a_map` is the device
-    address of A's tensor map (box {64, mma_m}, 128-byte swizzle). When
-    `accumulate` is True, adds the existing output tile `mC` in FP32 before
-    converting and storing back (`C += A @ B`)."""
+    address of A's tensor map (box {64, mma_m}, 128-byte swizzle)."""
 
-    def __init__(self, *, tactic: SplitKTactic, accumulate: bool = False):
+    def __init__(self, *, tactic: SplitKTactic):
         self.acc_dtype = cutlass.Float32
         self.cta_m, self.cta_n, self.cta_k = tactic.mma_m, tactic.mma_n, CTA_K
         self.num_ab_stage, self.split_k = tactic.ab_stages, tactic.split_k
-        self.accumulate = accumulate
         self.threads_per_cta, self.epilog_threads = 256, 128
         self.mma_tiler_mn = (tactic.mma_m, tactic.mma_n)
         self.cta_group = tcgen05.CtaGroup.ONE
@@ -194,9 +191,7 @@ class SplitKGemm:
         elif warp_idx == 1:
             b_tile = cute.local_tile(mB, (self.cta_n, self.cta_k), (n_idx, None, l_idx))
             b_map = cute_ext.get_cta_v_map_ab(mB, mnk_tiler, tiled_mma, "B")
-            self.activation_warp(
-                bar_full, bar_empty, bar_tma_epilog, b_tile, sB, b_map, *tiles
-            )
+            self.activation_warp(bar_full, bar_empty, b_tile, sB, b_map, *tiles)
         elif warp_idx == 2:
             k_blocks = self.cta_k // cute.size(tiled_mma.shape_mnk, mode=[2])
             self.mma_warp(
@@ -206,8 +201,8 @@ class SplitKGemm:
         elif warp_idx >= 4:
             tile = cute.local_tile(mC, (self.cta_m, self.cta_n), (bidx, n_idx, l_idx))
             self.epilog_warp(
-                bar_tma_epilog, bar_mma_epilog, bar_tmem_alloc, tmem_base_ptr,
-                acc_layout, tile, cute.arch.thread_idx()[0] - 128, mC.element_type,
+                bar_mma_epilog, bar_tmem_alloc, tmem_base_ptr, acc_layout, tile,
+                cute.arch.thread_idx()[0] - 128, mC.element_type,
                 cutlass.tensor_utils.LayoutEnum.from_tensor(mC),
                 mailbox, bar_reduce, split_rank,
             )  # fmt: skip
@@ -244,8 +239,8 @@ class SplitKGemm:
 
     @cute.experimental.jit
     def activation_warp(
-        self, bar_full, bar_empty, bar_tma_epilog, g_tile: cute.Tensor,
-        s_tile: cute.Tensor, cta_v_map: cute.Layout, k_tile_start: cutlass.Int32,
+        self, bar_full, bar_empty, g_tile: cute.Tensor, s_tile: cute.Tensor,
+        cta_v_map: cute.Layout, k_tile_start: cutlass.Int32,
         k_tile_count: cutlass.Int32,
     ):  # fmt: skip
         """B (the activations): after the PDL wait."""
@@ -270,8 +265,6 @@ class SplitKGemm:
             )
             if stage == stages - 1:
                 empty_phase = empty_phase ^ 1
-        if cutlass.const_expr(self.accumulate):
-            cute.arch.mbarrier_arrive(bar_tma_epilog)
         self.drain(bar_empty, empty_phase, k_tile_count)
 
     @cute.experimental.jit
@@ -328,7 +321,7 @@ class SplitKGemm:
 
     @cute.experimental.jit
     def epilog_warp(
-        self, bar_tma_epilog, bar_mma_epilog, bar_tmem_alloc, tmem_base_ptr,
+        self, bar_mma_epilog, bar_tmem_alloc, tmem_base_ptr,
         acc_layout: cutlass.Constexpr, gD_tile: cute.Tensor, epi_tid: cutlass.Int32,
         c_dtype: cutlass.Constexpr, d_layout: cutlass.Constexpr, mailbox, bar_reduce,
         split_rank: cutlass.Int32,
@@ -356,20 +349,6 @@ class SplitKGemm:
         rAcc = cute_ext.allocate(self.acc_dtype, rmem, rmem_layout, alignment=32)
         rD = cute_ext.allocate(c_dtype, rmem, rmem_layout, alignment=32)
         thr_t2r = tiled_copy_t2r.get_slice(epi_tid)
-
-        rResidual = rD
-        if cutlass.const_expr(self.accumulate):
-            rResidual = cute_ext.allocate(c_dtype, rmem, rmem_layout, alignment=32)
-            if split_rank == OWNER_RANK:
-                cute.arch.mbarrier_wait(bar_tma_epilog, 0)
-                cute_ext.partition_and_copy(
-                    cute.make_tiled_copy_D(
-                        cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), c_dtype),
-                        tiled_copy_t2r,
-                    ).get_slice(epi_tid),
-                    gD_epi[None, None, 0, 0],
-                    rResidual,
-                )
 
         cute.arch.mbarrier_wait(bar_mma_epilog, 0)
         _fence_tcgen05()
@@ -399,8 +378,6 @@ class SplitKGemm:
                         rAcc[i] = rAcc[i] + mailbox[peer * vpp + epi_tid * vpt + i]
 
         if split_rank == OWNER_RANK:
-            if cutlass.const_expr(self.accumulate):
-                rAcc.store(rAcc.load() + rResidual.load().to(self.acc_dtype))
             rD.store(rAcc.load().to(c_dtype))
             # Preserve TMEM coordinates; the copy predicates output tails.
             cute_ext.partition_and_copy(thr_t2r, rD, gD_epi[None, None, 0, 0])
