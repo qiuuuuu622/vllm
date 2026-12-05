@@ -73,6 +73,11 @@ def test_dsa_side_stream_uses_high_priority(monkeypatch):
     try:
         monkeypatch.setattr(torch.cuda, "Stream", FakeStream)
         monkeypatch.setattr(
+            torch.cuda,
+            "current_stream",
+            lambda _dev: SimpleNamespace(priority_range=FakeStream.priority_range),
+        )
+        monkeypatch.setattr(
             torch.accelerator, "device_index", lambda _idx: nullcontext()
         )
         overlap.side_stream(3)

@@ -144,7 +144,7 @@ def side_stream(device_index):
     """The DSA layers' query side stream of a device (high priority so Q_B,
     MlaAbsorb and QueryWait are not starved by the main-stream indexer chain)."""
     with torch.accelerator.device_index(device_index):
-        high = torch.cuda.Stream.priority_range()[1]
+        high = torch.cuda.current_stream(device_index).priority_range()[1]
     return torch.cuda.Stream(device=device_index, priority=high)
 
 
