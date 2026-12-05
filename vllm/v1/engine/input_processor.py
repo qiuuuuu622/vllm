@@ -593,7 +593,7 @@ class InputProcessor:
                     )
                 )
 
-        if self.vllm_config.is_dsv41_encoder_only_prefill:
+        if getattr(self.vllm_config, "is_dsv41_encoder_only_prefill", False) is True:
             validate_dsv41_cache_only_request(
                 sampling_params, pooling_params, bool(mm_features)
             )

@@ -1743,7 +1743,7 @@ def get_kv_cache_configs(
         _project_kv_cache_groups_to_worker(global_kv_cache_groups, worker_spec)
         for worker_spec in layer_configs
     ]
-    if vllm_config.uses_dsv41_encoder_only_handoff:
+    if getattr(vllm_config, "uses_dsv41_encoder_only_handoff", False) is True:
         hf_config = vllm_config.model_config.hf_text_config
         for groups in projected_groups_per_worker:
             _apply_dsv41_encoder_only_transfer_profile(

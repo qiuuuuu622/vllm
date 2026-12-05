@@ -1319,7 +1319,7 @@ class EngineCore:
         # Note on thread safety: no race condition.
         # `mm_receiver_cache` is reset at the end of LLMEngine init,
         # and will only be accessed in the input processing thread afterwards.
-        if self.vllm_config.is_dsv41_encoder_only_prefill:
+        if getattr(self.vllm_config, "is_dsv41_encoder_only_prefill", False) is True:
             validate_dsv41_cache_only_request(
                 request.sampling_params,
                 request.pooling_params,

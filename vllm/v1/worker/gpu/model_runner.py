@@ -216,6 +216,8 @@ logger = init_logger(__name__)
 
 
 class GPUModelRunner(LoRAModelRunnerMixin):
+    is_dsv41_encoder_only_prefill: bool = False
+
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
@@ -232,7 +234,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         self.observability_config = vllm_config.observability_config
         self.jit_warmup_registry = JitWarmupRegistry(vllm_config)
-        self.is_dsv41_encoder_only_prefill = vllm_config.is_dsv41_encoder_only_prefill
+        self.is_dsv41_encoder_only_prefill = (
+            getattr(vllm_config, "is_dsv41_encoder_only_prefill", False) is True
+        )
 
         self.device = device
         self.dtype = self.model_config.dtype

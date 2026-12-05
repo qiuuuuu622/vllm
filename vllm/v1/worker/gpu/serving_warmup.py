@@ -146,7 +146,7 @@ def run_serving_warmup(
         model_runner.is_pooling_model
         or model_runner.is_encoder_decoder
         or vllm_config.is_mm_encoder_only
-        or vllm_config.is_dsv41_encoder_only_prefill
+        or getattr(vllm_config, "is_dsv41_encoder_only_prefill", False) is True
         # Pipeline stages size their own groups; their steps must match.
         or vllm_config.parallel_config.pipeline_parallel_size > 1
         or not groups

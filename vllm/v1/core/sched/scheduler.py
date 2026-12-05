@@ -121,6 +121,7 @@ class Scheduler(SchedulerInterface):
     _encoder_cache_epoch: int = 0
     _pending_prefill_steps: deque[tuple[float, int]] | None = None
     dynamic_spec_controller: DynamicSpeculationController | None = None
+    is_dsv41_encoder_only_prefill: bool = False
 
     def __init__(
         self,
@@ -155,7 +156,9 @@ class Scheduler(SchedulerInterface):
         self.structured_output_manager = structured_output_manager
         self.is_encoder_decoder = vllm_config.model_config.is_encoder_decoder
         self.is_mm_encoder_only = vllm_config.is_mm_encoder_only
-        self.is_dsv41_encoder_only_prefill = vllm_config.is_dsv41_encoder_only_prefill
+        self.is_dsv41_encoder_only_prefill = (
+            getattr(vllm_config, "is_dsv41_encoder_only_prefill", False) is True
+        )
 
         # include_finished_set controls whether a separate set of finished
         # request ids should be included in the EngineCoreOutputs returned
