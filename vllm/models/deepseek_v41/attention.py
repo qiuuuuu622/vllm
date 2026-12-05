@@ -970,6 +970,48 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         # Small batches stay on the unfused path, which is faster there.
         return sp_reduce_scatter(self.wo_b(z))
 
+    def write_global_cache(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        group: GroupCoordinator | None = None,
+        full_positions: torch.Tensor | None = None,
+    ) -> None:
+        """Publish this source layer's Main KV and Indexer K without attention."""
+        compressor = self.compressor
+        indexer = self.indexer
+        if (
+            not self.is_kv_source
+            or compressor is None
+            or indexer is None
+            or not indexer.owns_k
+        ):
+            raise RuntimeError(
+                f"Layer {self.layer_id} is not a complete global-cache producer."
+            )
+
+        kv_score = self._compressor_kv_score(hidden_states)
+        if group is None:
+            latent = compressor(kv_score, positions)
+            cache_positions = positions
+        else:
+            latent = compressor(kv_score, positions, group=group)
+            cache_positions = (
+                full_positions if full_positions is not None else positions
+            )
+            if latent is not None:
+                latent = group.all_gather(latent, dim=0)[: cache_positions.shape[0]]
+        aux_stream = self.aux_stream_list[0] if self.aux_stream_list else None
+        maybe_execute_in_parallel(
+            lambda: indexer.insert_cache(
+                latent, cache_positions, self.indexer_rotary_emb
+            ),
+            lambda: compressor.insert_cache(latent, cache_positions, self.rotary_emb),
+            self.ln_events[0],
+            self.ln_events[1],
+            aux_stream,
+        )
+
     def _alloc_attn_out(
         self, num_tokens: int, hidden_states: torch.Tensor
     ) -> "torch.Tensor | QuantizedActivation":
@@ -1283,13 +1325,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         aux_fns: list[Callable[[], Any] | None] = [None, None]
 
         if self.compressor is not None:
-            # Local ref so the closure keeps a non-None type for mypy.
-            compressor = self.compressor
-
-            def compressor_kv_score() -> torch.Tensor:
-                return compressor.fused_wkv_wgate(hidden_states)
-
-            aux_fns[0] = compressor_kv_score
+            aux_fns[0] = lambda: self._compressor_kv_score(hidden_states)
 
         if self.indexer is not None:
             indexer = self.indexer
@@ -1312,6 +1348,11 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         )
 
         return qr_kv, kv_score, indexer_weights
+
+    def _compressor_kv_score(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        compressor = self.compressor
+        assert compressor is not None
+        return compressor.fused_wkv_wgate(hidden_states)
 
     @eager_break_during_capture
     def _sparse_indexer_and_attn(
@@ -1589,6 +1630,249 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         assert self.compressed_cache_prefix is not None
         source = self._static_forward_context[self.compressed_cache_prefix]
         return source.kv_cache
+
+
+class DeepseekV4IndexerKWriter(nn.Module):
+    """Minimal Indexer-K producer for encoder-only prefill boundary layers.
+
+    Allocates only `wk`, `k_norm`, and `k_cache` (omitting query/scoring
+    projections `wq_b`, `weights_proj`, and `indexer_op`).
+    """
+
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        config: Any,
+        compress_ratio: int,
+        prefix: str,
+        *,
+        k_cache: "DeepseekV4IndexerCache",
+        main_head_dim: int,
+    ) -> None:
+        super().__init__()
+        self.head_dim = config.index_head_dim
+        self.compress_ratio = compress_ratio
+        self.owns_k = True
+        self.use_fp4_kv = _indexer_uses_fp4(vllm_config)
+        self.wk = _LowBatchReplicatedLinear(
+            main_head_dim,
+            self.head_dim,
+            bias=False,
+            quant_config=None,
+            prefix=f"{prefix}.wk",
+        )
+        self.k_norm = RMSNorm(self.head_dim, config.rms_norm_eps)
+        self.k_cache = k_cache
+
+    def _produce_k(
+        self,
+        latent: torch.Tensor | None,
+        positions: torch.Tensor,
+        rotary_emb: nn.Module,
+    ) -> None:
+        attn_metadata = get_forward_context().attn_metadata
+        if not isinstance(attn_metadata, dict) or latent is None:
+            return
+        indexer_metadata = cast(Any, attn_metadata[self.k_cache.prefix])
+        k_pre, _ = self.wk(latent)
+        indexer_k_norm_rope_store(
+            k_pre,
+            positions,
+            cast(torch.Tensor, rotary_emb.cos_sin_cache),
+            self.k_norm.weight,
+            self.k_norm.variance_epsilon,
+            self.k_cache.kv_cache,
+            indexer_metadata.slot_mapping,
+            self.compress_ratio,
+            self.use_fp4_kv,
+        )
+
+    def insert_cache(
+        self,
+        latent: torch.Tensor | None,
+        positions: torch.Tensor,
+        rotary_emb: nn.Module,
+    ) -> None:
+        """Publish Indexer K without constructing query/scoring inputs."""
+        self._produce_k(latent, positions, rotary_emb)
+
+
+class DeepseekV4GlobalCacheWriter(nn.Module, AttentionLayerBase):
+    """Global-cache-only boundary attention module for encoder-only prefill.
+
+    Registers the boundary layer's Main-KV cache and Indexer-K cache with the
+    exact same backend and KV cache spec as `attn_cls`, while omitting all
+    attention projections (`fused_wqa_wkv`, `wq_b`, `q_norm`, `kv_norm`,
+    `wo_a`, `wo_b`, `attn_sink`) and the local SWA KV cache.
+    """
+
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        prefix: str,
+        attn_cls: type[DeepseekV4Attention],
+        aux_stream_list: list[torch.cuda.Stream] | None = None,
+    ) -> None:
+        super().__init__()
+        config = vllm_config.model_config.hf_config
+        cache_config = vllm_config.cache_config
+        assert cache_config is not None, (
+            "DeepseekV4GlobalCacheWriter requires cache_config"
+        )
+
+        layer_id = extract_layer_index(prefix)
+        self.layer_id = layer_id
+        self.prefix = prefix
+        self.hidden_size = config.hidden_size
+        self.head_dim = config.head_dim
+        self.rope_head_dim = config.qk_rope_head_dim
+        self.backend_cls = attn_cls.backend_cls
+        self.compressor_cls = attn_cls.compressor_cls
+        self.is_kv_source = True
+
+        compress_ratios = getattr(config, "compress_ratios", None)
+        if compress_ratios is not None and layer_id < len(compress_ratios):
+            self.compress_ratio = int(compress_ratios[layer_id])
+        else:
+            self.compress_ratio = 1
+        if self.compress_ratio != 1:
+            raise ValueError(
+                f"DeepseekV4GlobalCacheWriter expects compress_ratio=1 at "
+                f"layer {layer_id}, got {self.compress_ratio}."
+            )
+
+        self.rotary_emb = build_deepseek_v4_rope(
+            config,
+            head_dim=self.head_dim,
+            rope_head_dim=self.rope_head_dim,
+            max_position_embeddings=config.max_position_embeddings,
+            compress_ratio=self.compress_ratio,
+        )
+        self.indexer_rotary_emb = self.rotary_emb
+
+        compilation_config = vllm_config.compilation_config
+        if prefix and prefix in compilation_config.static_forward_context:
+            raise ValueError(f"Duplicate layer name: {prefix}")
+        if prefix:
+            compilation_config.static_forward_context[prefix] = self
+        self.kv_cache = torch.tensor([])
+        self._static_forward_context = compilation_config.static_forward_context
+
+        packed_dtype_prop = getattr(attn_cls, "packed_kv_cache_dtype", None)
+        if isinstance(packed_dtype_prop, property) and packed_dtype_prop.fget:
+            packed_kv_cache_dtype = packed_dtype_prop.fget(self)
+        else:
+            packed_kv_cache_dtype = "fp8_ds_mla"
+        self.kv_cache_dtype, self.kv_cache_torch_dtype = _resolve_dsv4_kv_cache_dtype(
+            attn_cls.use_fp8_ds_mla_layout,
+            cache_config.cache_dtype,
+            cache_config,
+            packed_kv_cache_dtype,
+        )
+        self.kv_mxfp8 = _use_v41_mxfp8_kv_record(self.kv_cache_dtype)
+        self.swa_bytes_per_token = 528 if self.kv_mxfp8 else 584
+        self.compressed_bytes_per_token = (
+            288 if self.kv_cache_dtype == "nvfp4_ds_mla" else self.swa_bytes_per_token
+        )
+        self.kv_page_alignment = 512 if self.kv_mxfp8 else 576
+        if self.kv_cache_dtype == "nvfp4_ds_mla" and not self.kv_mxfp8:
+            raise ValueError(
+                "nvfp4_ds_mla needs the V4.1 KV records, read on SM100, SM12x and SM80."
+            )
+
+        indexer_cache_cls = attn_cls._indexer_cache_cls(cast(Any, self))
+        index_k_cache = indexer_cache_cls(
+            head_dim=_indexer_k_cache_head_dim(
+                config.index_head_dim, _indexer_uses_fp4(vllm_config)
+            ),
+            dtype=torch.uint8,
+            prefix=f"{prefix}.indexer.k_cache",
+            cache_config=cache_config,
+            compress_ratio=self.compress_ratio,
+        )
+        self.indexer = DeepseekV4IndexerKWriter(
+            vllm_config,
+            config=config,
+            compress_ratio=self.compress_ratio,
+            prefix=f"{prefix}.indexer",
+            k_cache=index_k_cache,
+            main_head_dim=self.head_dim,
+        )
+        self.compressor = self.compressor_cls(
+            vllm_config=vllm_config,
+            compress_ratio=self.compress_ratio,
+            hidden_size=self.hidden_size,
+            head_dim=self.head_dim,
+            rotate=True,
+            prefix=f"{prefix}.compressor",
+            k_cache_prefix=self.prefix,
+        )
+        self.aux_stream_list = aux_stream_list
+        self.ln_events = [torch.cuda.Event() for _ in range(2)]
+
+    def _compressor_kv_score(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.compressor.fused_wkv_wgate(hidden_states)
+
+    def write_global_cache(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        group: GroupCoordinator | None = None,
+        full_positions: torch.Tensor | None = None,
+    ) -> None:
+        """Publish this boundary layer's Main KV and Indexer K only."""
+        kv_score = self._compressor_kv_score(hidden_states)
+        if group is None:
+            latent = self.compressor(kv_score, positions)
+            cache_positions = positions
+        else:
+            latent = self.compressor(kv_score, positions, group=group)
+            cache_positions = (
+                full_positions if full_positions is not None else positions
+            )
+            if latent is not None:
+                latent = group.all_gather(latent, dim=0)[: cache_positions.shape[0]]
+        aux_stream = self.aux_stream_list[0] if self.aux_stream_list else None
+        maybe_execute_in_parallel(
+            lambda: self.indexer.insert_cache(
+                latent, cache_positions, self.indexer_rotary_emb
+            ),
+            lambda: self.compressor.insert_cache(
+                latent, cache_positions, self.rotary_emb
+            ),
+            self.ln_events[0],
+            self.ln_events[1],
+            aux_stream,
+        )
+
+    def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
+        self.kv_cache = kv_cache.squeeze(1)
+
+    def get_attn_backend(self) -> type[AttentionBackend]:
+        return self.backend_cls
+
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig | None:
+        return FullAttentionManager.layer_config(
+            self.get_compressed_kv_cache_spec(vllm_config)
+        )
+
+    def get_compressed_kv_cache_spec(self, vllm_config: VllmConfig) -> MLAAttentionSpec:
+        uses_fp8_ds_mla_layout = self.kv_cache_dtype in ("fp8_ds_mla", "nvfp4_ds_mla")
+        return MLAAttentionSpec(
+            block_size=vllm_config.cache_config.block_size,
+            num_kv_heads=1,
+            max_tp_shards=1,
+            head_size=self.head_dim,
+            dtype=torch.uint8 if uses_fp8_ds_mla_layout else self.kv_cache_torch_dtype,
+            tokens_per_state=self.compress_ratio,
+            cache_dtype_str=self.kv_cache_dtype,
+            alignment=self.kv_page_alignment if uses_fp8_ds_mla_layout else 512,
+            model_version="deepseek_v4",
+            kv_quant_mode=get_kv_quant_mode(self.kv_cache_dtype),
+            state_content_bytes=(
+                self.compressed_bytes_per_token if uses_fp8_ds_mla_layout else None
+            ),
+        )
 
 
 class DeepseekV4IndexerCache(torch.nn.Module, AttentionLayerBase):
@@ -1886,7 +2170,7 @@ class DeepseekV4Indexer(nn.Module):
         indexer_k_norm_rope_store(
             k_pre,
             positions,
-            rotary_emb.cos_sin_cache,
+            cast(torch.Tensor, rotary_emb.cos_sin_cache),
             self.k_norm.weight,
             self.k_norm.variance_epsilon,
             self.k_cache.kv_cache,
@@ -1976,6 +2260,17 @@ class DeepseekV4Indexer(nn.Module):
 
         return self.forward_q(qr, qr_scale, indexer_weights, positions, rotary_emb)
 
+    def insert_cache(
+        self,
+        latent: torch.Tensor | None,
+        positions: torch.Tensor,
+        rotary_emb: nn.Module,
+    ) -> None:
+        """Publish Indexer K without constructing query/scoring inputs."""
+        if not self.owns_k:
+            raise RuntimeError("Only a KV-source indexer can publish Indexer K.")
+        self._produce_k(latent, positions, rotary_emb)
+
     def _wq_b_proj(
         self,
         qr: torch.Tensor | QuantizedActivation,
@@ -1991,7 +2286,10 @@ class DeepseekV4Indexer(nn.Module):
 def autotune_indexer_wq_b(model: nn.Module, num_tokens: int) -> None:
     """Short-context dummy runs skip wq_b, so tune it directly."""
     for module in model.modules():
-        if isinstance(module, DeepseekV4Indexer):
+        if (
+            isinstance(module, DeepseekV4Indexer)
+            and getattr(module, "wq_b", None) is not None
+        ):
             # Run every wq_b: FlashInfer keys on op, runner, shapes and dtype,
             # and skips profiling on a cache hit, so duplicates are cheap.
             qr = torch.randn(

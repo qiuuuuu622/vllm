@@ -1363,6 +1363,7 @@ def safetensors_weights_iterator(
     safetensors_prefetch_num_threads: int = DEFAULT_SAFETENSORS_PREFETCH_NUM_THREADS,
     safetensors_prefetch_block_size: int = DEFAULT_SAFETENSORS_PREFETCH_BLOCK_SIZE,
     shuffle_safetensors_files: bool = False,
+    is_unused_weight: Callable[[str], bool] | None = None,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """Iterate over the weights in the model safetensor files.
 
@@ -1461,7 +1462,9 @@ def safetensors_weights_iterator(
             with open(st_file, "rb") as f:
                 state_dict = load(f.read())
             for name, param in state_dict.items():
-                if not should_skip_weight(name, local_expert_ids):
+                if not should_skip_weight(name, local_expert_ids) and not (
+                    is_unused_weight is not None and is_unused_weight(name)
+                ):
                     yield name, param
         elif safetensors_load_strategy == "torchao":
             # we can't load flattened torchao tensor subclasses directly into the model
@@ -1478,7 +1481,9 @@ def safetensors_weights_iterator(
             with safe_open(st_file, framework="pt") as f:
                 state_dict = {}
                 for name in f.keys():  # noqa: SIM118
-                    if should_skip_weight(name, local_expert_ids):
+                    if should_skip_weight(name, local_expert_ids) or (
+                        is_unused_weight is not None and is_unused_weight(name)
+                    ):
                         continue
                     state_dict[name] = f.get_tensor(name)
 
@@ -1496,7 +1501,9 @@ def safetensors_weights_iterator(
         else:
             with safe_open(st_file, framework="pt") as f:
                 for name in f.keys():  # noqa: SIM118
-                    if should_skip_weight(name, local_expert_ids):
+                    if should_skip_weight(name, local_expert_ids) or (
+                        is_unused_weight is not None and is_unused_weight(name)
+                    ):
                         continue
                     param = f.get_tensor(name)
                     yield name, param
@@ -1669,6 +1676,7 @@ def instanttensor_weights_iterator(
     *,
     ep_filter_enabled: bool = False,
     load_engram_on_cpu: bool = False,
+    is_unused_weight: Callable[[str], bool] | None = None,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """Load with InstantTensor, optionally mapping Engram tables on CPU."""
     try:
@@ -1695,10 +1703,14 @@ def instanttensor_weights_iterator(
     gpu_weight_names: list[str] = []
     gpu_weight_files: list[str] = []
     cpu_weights: dict[str, list[str]] = {}
+    has_unused_weights = False
     for path in hf_weights_files:
         file_has_gpu = False
         with safe_open(path, framework="pt") as metadata:
             for name in metadata.keys():  # noqa: SIM118
+                if is_unused_weight is not None and is_unused_weight(name):
+                    has_unused_weights = True
+                    continue
                 # Engram tables can exceed device memory before TP sharding.
                 if load_engram_on_cpu and _ENGRAM_WEIGHT_RE.search(name) is not None:
                     cpu_weights.setdefault(path, []).append(name)
@@ -1724,8 +1736,8 @@ def instanttensor_weights_iterator(
             for name in gpu_weight_names
             if not should_skip_weight(name, local_expert_ids)
         ]
-    elif any(path in cpu_weights for path in gpu_weight_files):
-        # Every rank skips the exact same CPU-offloaded tables, so keep
+    elif has_unused_weights or any(path in cpu_weights for path in gpu_weight_files):
+        # Every rank skips the exact same unused / CPU-offloaded tables, so keep
         # collective loading enabled to avoid world_size-way redundant I/O.
         tensor_filter = gpu_weight_names
 

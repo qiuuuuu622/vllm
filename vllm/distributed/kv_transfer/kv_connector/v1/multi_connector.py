@@ -388,9 +388,17 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         ret: list[tuple[type[KVConnectorBaseType], VllmConfig]] = []
         for ktc in ktcs:
             temp_config = copy.copy(vllm_config)
-            temp_config.kv_transfer_config = KVTransferConfig(
-                **{"engine_id": vllm_config.kv_transfer_config.engine_id, **ktc}
-            )
+            child_kwargs = {
+                "engine_id": vllm_config.kv_transfer_config.engine_id,
+                **ktc,
+            }
+            if (
+                vllm_config.kv_transfer_config.dsv41_encoder_only_prefill
+                and ktc.get("kv_connector") in ("NixlConnector", "NixlPullConnector")
+                and "dsv41_encoder_only_prefill" not in child_kwargs
+            ):
+                child_kwargs["dsv41_encoder_only_prefill"] = True
+            temp_config.kv_transfer_config = KVTransferConfig(**child_kwargs)
             ret.append(
                 (
                     KVConnectorFactory.get_connector_class(

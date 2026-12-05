@@ -102,6 +102,7 @@ from vllm.v1.worker.extensible_kv_cache import (
 )
 from vllm.v1.worker.gpu import pcp_manager as pcp
 from vllm.v1.worker.gpu.async_utils import (
+    AsyncCacheOnlyOutput,
     AsyncOutput,
     AsyncPoolingOutput,
     StepTimingCollector,
@@ -215,6 +216,8 @@ logger = init_logger(__name__)
 
 
 class GPUModelRunner(LoRAModelRunnerMixin):
+    is_dsv41_encoder_only_prefill: bool = False
+
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
@@ -231,6 +234,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         self.observability_config = vllm_config.observability_config
         self.jit_warmup_registry = JitWarmupRegistry(vllm_config)
+        self.is_dsv41_encoder_only_prefill = (
+            getattr(vllm_config, "is_dsv41_encoder_only_prefill", False) is True
+        )
 
         self.device = device
         self.dtype = self.model_config.dtype
@@ -498,7 +504,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if isinstance(self.speculator, DraftModelSpeculator)
             else None
         )
-        if self.parallel_config.enable_batch_sharded_sampling:
+        if (
+            not self.is_dsv41_encoder_only_prefill
+            and self.parallel_config.enable_batch_sharded_sampling
+        ):
             if batch_sharded_sampling_enabled(self.vllm_config, self.model):
                 self.batch_sharder = BatchSharder(
                     max_num_reqs=self.max_num_reqs,
@@ -517,7 +526,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     "compute_logits_local",
                     type(self.model).__name__,
                 )
-        elif self.parallel_config.enable_vocab_sharded_sampling:
+        elif (
+            not self.is_dsv41_encoder_only_prefill
+            and self.parallel_config.enable_vocab_sharded_sampling
+        ):
             shard_info = get_vocab_shard_info(self.model)
             if shard_info is not None:
                 self.vocab_shard_info = shard_info
@@ -1167,6 +1179,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     @torch.inference_mode()
     def _dummy_sampler_run(self, hidden_states: torch.Tensor) -> None:
+        if self.is_dsv41_encoder_only_prefill:
+            return
         assert self.sampler is not None
         if self.model_state.dummy_sampler_run(self.sampler, hidden_states):
             return
@@ -1258,7 +1272,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
 
         # Only run sampler/pooler on last PP rank (non-last ranks return None).
-        if self.is_last_pp_rank:
+        if self.is_last_pp_rank and not self.is_dsv41_encoder_only_prefill:
             assert sample_hidden_states is not None
             if self.pooling_runner is None:
                 self._dummy_sampler_run(sample_hidden_states)
@@ -1359,8 +1373,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                             ),
                             capture_logits=self.batch_sharder is None
                             and self.pcp_manager is None
-                            and self.lora_config is None,
-                            capture_local_logits=self.vocab_shard_info is not None,
+                            and self.lora_config is None
+                            and not self.is_dsv41_encoder_only_prefill,
+                            capture_local_logits=self.vocab_shard_info is not None
+                            and not self.is_dsv41_encoder_only_prefill,
                         )
                     self.model_state.capture_inner_cudagraphs(
                         input_buffers,
@@ -2619,7 +2635,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     @step_eplb_after()
     def sample_tokens(
         self, grammar_output: GrammarOutput | None
-    ) -> AsyncOutput | ModelRunnerOutput | None:
+    ) -> AsyncOutput | AsyncCacheOnlyOutput | ModelRunnerOutput | None:
         if self.execute_model_state is None:
             # The prior execute_model call must have failed.
             return None
@@ -2660,6 +2676,23 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # The first PP rank holds the encoder cache, so pass its EC output on.
             output = ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
             return ModelRunnerOutput.with_ec_conn_output(output, ec_connector_output)
+
+        if self.is_dsv41_encoder_only_prefill:
+            self.postprocess_num_computed_tokens(input_batch)
+            self.model_state.postprocess_state(input_batch.idx_mapping, 0)
+            kv_connector_output = self.kv_connector.post_forward(finished_req_ids)
+            output = ModelRunnerOutput(
+                req_ids=input_batch.req_ids,
+                sampled_token_ids=[[] for _ in input_batch.req_ids],
+                kv_connector_output=kv_connector_output,
+                ec_connector_output=ec_connector_output,
+                cudagraph_stats=cudagraph_stats,
+            )
+            return AsyncCacheOnlyOutput(
+                output,
+                self.main_stream,
+                take_kv_transfer_results=self.kv_connector.transfer_results_taker(),
+            )
 
         # Last rank: sample tokens
         assert hidden_states is not None

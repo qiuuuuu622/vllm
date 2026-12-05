@@ -4,6 +4,8 @@
 """Tests for KV cache offloading configuration."""
 
 import sys
+from types import SimpleNamespace
+from typing import cast
 
 import pytest
 
@@ -16,6 +18,185 @@ from vllm.config import (
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 
 pytestmark = pytest.mark.cpu_test
+
+
+def _dsv41_handoff_config(**overrides) -> VllmConfig:
+    values = {
+        "connector": "NixlConnector",
+        "role": "kv_producer",
+        "extra_config": {},
+        "architecture": "DeepseekV41ForCausalLM",
+        "pp": 1,
+        "pcp": 1,
+        "dp": 1,
+        "ubatching": False,
+        "async_scheduling": False,
+        "bounded_replay": True,
+        "num_layers": 40,
+        "kv_sources": (2, 8, 14, 20),
+        "index_sources": (2, 8, 14, 20, 24, 28, 32, 36),
+        "engram_layers": (1, 14),
+        "speculative_config": None,
+    }
+    values.update(overrides)
+    return cast(
+        VllmConfig,
+        SimpleNamespace(
+            uses_dsv41_encoder_only_handoff=True,
+            kv_transfer_config=KVTransferConfig(
+                kv_connector=values["connector"],
+                kv_role=values["role"],
+                kv_connector_extra_config=values["extra_config"],
+                dsv41_encoder_only_prefill=True,
+            ),
+            model_config=SimpleNamespace(
+                architecture=values["architecture"],
+                hf_text_config=SimpleNamespace(
+                    sliding_window=128,
+                    num_hidden_layers=values["num_layers"],
+                    kv_source_layer_ids=values["kv_sources"],
+                    index_source_layer_ids=values["index_sources"],
+                    engram_layer_ids=values["engram_layers"],
+                ),
+            ),
+            parallel_config=SimpleNamespace(
+                pipeline_parallel_size=values["pp"],
+                prefill_context_parallel_size=values["pcp"],
+                data_parallel_size=values["dp"],
+                use_ubatching=values["ubatching"],
+            ),
+            cache_config=SimpleNamespace(swa_bounded_replay=values["bounded_replay"]),
+            scheduler_config=SimpleNamespace(
+                async_scheduling=values["async_scheduling"]
+            ),
+            speculative_config=values["speculative_config"],
+        ),
+    )
+
+
+def _dspark_spec(sliding_window: int = 128) -> SimpleNamespace:
+    return SimpleNamespace(
+        use_dspark=lambda: True,
+        draft_model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(
+                sliding_window=sliding_window,
+                layer_types=("sliding_attention",),
+            )
+        ),
+    )
+
+
+@pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
+@pytest.mark.skip_global_cleanup
+def test_dsv41_encoder_only_handoff_accepts_initial_boundary(role):
+    VllmConfig._verify_dsv41_encoder_only_handoff(_dsv41_handoff_config(role=role))
+
+
+@pytest.mark.skip_global_cleanup
+def test_dsv41_encoder_only_handoff_accepts_multi_connector_dbo_and_dspark_consumer():
+    # Prod Pro 6000 P: MultiConnector[Nixl + MooncakeStore] + DBO (DP=1)
+    p_cfg = _dsv41_handoff_config(
+        connector="MultiConnector",
+        role="kv_both",
+        extra_config={
+            "connectors": [
+                {"kv_connector": "NixlConnector", "kv_role": "kv_producer"},
+                {"kv_connector": "MooncakeStoreConnector", "kv_role": "kv_both"},
+            ]
+        },
+        ubatching=True,
+        dp=1,
+    )
+    VllmConfig._verify_dsv41_encoder_only_handoff(p_cfg)
+    assert p_cfg.kv_transfer_config is not None
+    assert p_cfg.kv_transfer_config.dsv41_encoder_only_nixl_role() == "kv_producer"
+
+    # Production Pro 6000 D: NixlConnector(kv_consumer) + DSpark drafter (window=128)
+    d_cfg = _dsv41_handoff_config(
+        role="kv_consumer",
+        speculative_config=_dspark_spec(sliding_window=128),
+    )
+    VllmConfig._verify_dsv41_encoder_only_handoff(d_cfg)
+
+
+@pytest.mark.skip_global_cleanup
+def test_dsv41_encoder_only_handoff_separates_producer_compile_factors():
+    producer = KVTransferConfig(
+        kv_connector="NixlConnector",
+        kv_role="kv_producer",
+        dsv41_encoder_only_prefill=True,
+    )
+    multi_producer = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        dsv41_encoder_only_prefill=True,
+        kv_connector_extra_config={
+            "connectors": [
+                {"kv_connector": "NixlConnector", "kv_role": "kv_producer"},
+                {"kv_connector": "MooncakeStoreConnector", "kv_role": "kv_both"},
+            ]
+        },
+    )
+    consumer = KVTransferConfig(
+        kv_connector="NixlConnector",
+        kv_role="kv_consumer",
+        dsv41_encoder_only_prefill=True,
+    )
+
+    assert producer.compile_factors() == multi_producer.compile_factors()
+    assert producer.compile_factors() != consumer.compile_factors()
+
+
+@pytest.mark.parametrize(
+    ("overrides", "error"),
+    [
+        ({"connector": "ExampleConnector"}, "NixlConnector"),
+        (
+            {
+                "connector": "MultiConnector",
+                "role": "kv_both",
+                "extra_config": {
+                    "connectors": [
+                        {"kv_connector": "NixlConnector", "kv_role": "kv_producer"},
+                        {"kv_connector": "ExampleConnector", "kv_role": "kv_both"},
+                    ]
+                },
+            },
+            "MooncakeStoreConnector only",
+        ),
+        ({"role": "kv_both"}, "dedicated kv_producer or kv_consumer"),
+        ({"architecture": "LlamaForCausalLM"}, "DeepseekV41ForCausalLM only"),
+        ({"pp": 2}, "requires PP=1"),
+        ({"pcp": 2}, "does not support prefill context parallelism"),
+        ({"ubatching": True, "dp": 2}, "data_parallel_size > 1"),
+        ({"async_scheduling": True}, "requires --no-async-scheduling"),
+        ({"bounded_replay": False}, "requires SWA bounded replay"),
+        ({"num_layers": 39}, "requires the 40-layer"),
+        ({"index_sources": (2, 8, 14)}, "complete Main-KV/Indexer-K sources"),
+        ({"engram_layers": (20,)}, "boundary cannot be an Engram layer"),
+        (
+            {"role": "kv_producer", "speculative_config": _dspark_spec()},
+            "producer does not run a speculative drafter",
+        ),
+        (
+            {"role": "kv_consumer", "speculative_config": SimpleNamespace()},
+            "supports DSpark with sliding_window <= 128 only",
+        ),
+        (
+            {
+                "role": "kv_consumer",
+                "speculative_config": _dspark_spec(sliding_window=256),
+            },
+            "supports DSpark with sliding_window <= 128 only",
+        ),
+    ],
+)
+@pytest.mark.skip_global_cleanup
+def test_dsv41_encoder_only_handoff_rejects_unsupported_config(overrides, error):
+    with pytest.raises(ValueError, match=error):
+        VllmConfig._verify_dsv41_encoder_only_handoff(
+            _dsv41_handoff_config(**overrides)
+        )
 
 
 class _StubLMCacheMPConnector:

@@ -6,7 +6,7 @@ from collections.abc import Generator
 from dataclasses import dataclass
 from functools import partial
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import numpy as np
 import pytest
@@ -41,7 +41,8 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     MambaSpec,
 )
-from vllm.v1.worker.gpu.async_utils import async_copy_to_np
+from vllm.v1.outputs import AsyncModelRunnerOutput
+from vllm.v1.worker.gpu.async_utils import AsyncCacheOnlyOutput, async_copy_to_np
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.ec_connector import NO_OP_EC_CONNECTOR
@@ -185,6 +186,132 @@ def test_non_last_pp_rank_uses_global_batch_for_sample_feedback(monkeypatch):
     postprocess_num_computed_tokens.assert_called_once_with(global_batch)
     postprocess_state.assert_called_once_with(global_batch.idx_mapping, 0)
     restore_for_sampling.assert_not_called()
+
+
+@pytest.mark.cpu_test
+@pytest.mark.skip_global_cleanup
+def test_cache_only_runner_waits_for_kv_writes_before_output(monkeypatch):
+    events = []
+    main_stream = object()
+    taken_outputs = []
+
+    class FakeEvent:
+        def __init__(self, blocking=False):
+            assert blocking
+
+        def record(self, stream):
+            events.append(("record", stream))
+
+        def synchronize(self):
+            events.append(("synchronize", None))
+
+    monkeypatch.setattr(torch, "Event", FakeEvent)
+    runner = GPUModelRunner.__new__(GPUModelRunner)
+    input_batch = SimpleNamespace(
+        req_ids=["req"], idx_mapping=torch.tensor([0], dtype=torch.int32)
+    )
+    runner.execute_model_state = ExecuteModelState(
+        input_batch=input_batch,
+        attn_metadata=None,
+        slot_mappings_by_layer=None,
+        hidden_states=torch.ones(1, 1),
+        aux_hidden_states=None,
+        dp_sync_state=None,
+        finished_req_ids=set(),
+        ec_connector_output=None,
+        cudagraph_stats=None,
+        num_spec_tokens_to_schedule=0,
+    )
+    runner.is_last_pp_rank = True
+    runner.is_dsv41_encoder_only_prefill = True
+    runner.postprocess_num_computed_tokens = MagicMock()
+    runner.model_state = SimpleNamespace(postprocess_state=MagicMock())
+    runner.kv_connector = SimpleNamespace(
+        post_forward=MagicMock(return_value=None),
+        transfer_results_taker=MagicMock(
+            return_value=lambda out: taken_outputs.append(out)
+        ),
+    )
+    runner.main_stream = main_stream
+    runner.eplb = SimpleNamespace(step=MagicMock())
+
+    output = runner.sample_tokens(None)
+
+    assert isinstance(output, AsyncModelRunnerOutput)
+    assert isinstance(output, AsyncCacheOnlyOutput)
+    assert events == [("record", main_stream)]
+    result = output.get_output()
+    assert result.sampled_token_ids == [[]]
+    assert events == [("record", main_stream), ("synchronize", None)]
+    assert taken_outputs == [result]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.skip_global_cleanup
+def test_cache_only_runner_skips_sampler_in_profile_run(monkeypatch):
+    runner = GPUModelRunner.__new__(GPUModelRunner)
+    runner.vllm_config = SimpleNamespace(cache_config=None)
+    runner.max_num_tokens = 8
+    runner.is_last_pp_rank = True
+    runner.is_dsv41_encoder_only_prefill = True
+    runner.pooling_runner = None
+    runner._maybe_init_aux_output_connector = MagicMock()
+    runner._maybe_profile_mm_encoder = MagicMock()
+    runner._dummy_run = MagicMock(return_value=(torch.ones(2, 4), torch.ones(2, 4)))
+    runner._dummy_sampler_run = MagicMock()
+    runner.reset_encoder_cache = MagicMock()
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+
+    runner.profile_run()
+
+    runner._dummy_run.assert_called_once()
+    runner._dummy_sampler_run.assert_not_called()
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("encoder_only", [True, False])
+def test_cache_only_dummy_sampler_run_skips_logits(monkeypatch, encoder_only):
+    """Encoder-only prefill omits lm_head as PPMissingLayer, so warmup's direct
+    `_dummy_sampler_run()` call must return early without invoking
+    `compute_logits()`."""
+    sampler = MagicMock()
+    dummy_sampler_run = MagicMock(return_value=False)
+    logits = torch.zeros(2, 8)
+    compute_logits = MagicMock(return_value=logits)
+
+    runner = GPUModelRunner.__new__(GPUModelRunner)
+    runner.is_dsv41_encoder_only_prefill = encoder_only
+    runner.vllm_config = SimpleNamespace()  # type: ignore[assignment]
+    runner.sampler = sampler
+    runner.model_state = SimpleNamespace(dummy_sampler_run=dummy_sampler_run)  # type: ignore[assignment]
+    runner.model = SimpleNamespace(compute_logits=compute_logits)  # type: ignore[assignment]
+    runner.input_buffers = SimpleNamespace()  # type: ignore[assignment]
+
+    dummy_batch = object()
+    monkeypatch.setattr(
+        "vllm.v1.worker.gpu.model_runner.maybe_reserve_topk_topp_workspace",
+        lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        "vllm.v1.worker.gpu.model_runner.InputBatch.make_dummy",
+        lambda *args, **kwargs: dummy_batch,
+    )
+    monkeypatch.setattr(
+        "vllm.v1.worker.gpu.model_runner.current_platform.is_cpu",
+        lambda: True,
+    )
+
+    hidden_states = torch.ones(2, 4)
+    runner._dummy_sampler_run(hidden_states)
+
+    if encoder_only:
+        dummy_sampler_run.assert_not_called()
+        compute_logits.assert_not_called()
+        sampler.assert_not_called()
+    else:
+        dummy_sampler_run.assert_called_once_with(sampler, hidden_states)
+        compute_logits.assert_called_once_with(hidden_states)
+        sampler.assert_called_once_with(logits, dummy_batch)
 
 
 @pytest.mark.parametrize("every_token", [True, False])
