@@ -910,7 +910,11 @@ class ShardedMarkov:
         if self.off or spec.draft_logits is None:
             return False
         cache = spec.draft_logits.values
-        if not (1 <= num_reqs <= self.max_rows and cache.dtype == torch.bfloat16):
+        if not (
+            1 <= num_reqs <= self.max_rows
+            and 1 <= n_spec <= cache.shape[1]
+            and cache.dtype == torch.bfloat16
+        ):
             return False
         if spec.draft_logits.vocab_sharded:
             info = getattr(spec, "vocab_shard_info", None)

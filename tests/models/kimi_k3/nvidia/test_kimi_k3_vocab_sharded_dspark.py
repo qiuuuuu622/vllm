@@ -584,13 +584,22 @@ def test_sharded_markov_serves_narrow_wide_and_vocab_sharded() -> None:
     # Greedy (draft_logits is None) rejected cleanly.
     assert sm.serves(SimpleNamespace(draft_logits=None), 4, 2, model_ag) is False
 
+    # Out-of-range n_spec (0 or exceeding cache columns) rejected cleanly.
+    assert sm.serves(rep_spec, 4, 0, model_ag) is False
+    assert sm.serves(rep_spec, 4, 7, model_ag) is False
+
 
 @pytest.mark.parametrize(
     "vocab_sharded,num_reqs,n_spec,max_k,gather_returns_none",
     [
         (True, 4, 2, 6, True),
+        (True, 32, 3, 5, True),
+        (True, 32, 5, 5, True),
         (False, 4, 2, 6, False),
         (False, 12, 6, 6, True),
+        (False, 32, 2, 4, False),
+        (False, 32, 3, 5, True),
+        (False, 48, 2, 4, True),
     ],
 )
 def test_sharded_markov_run_direct_cache_and_gather_fallback(
