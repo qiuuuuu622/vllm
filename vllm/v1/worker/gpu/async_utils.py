@@ -134,6 +134,33 @@ class StepTimingCollector:
             self._step = None
 
 
+class AsyncCacheOnlyOutput(AsyncModelRunnerOutput):
+    """Publish a zero-token result only after this rank's KV writes finish."""
+
+    def __init__(
+        self,
+        model_runner_output: ModelRunnerOutput,
+        main_stream: torch.Stream,
+        take_kv_transfer_results: Callable[[ModelRunnerOutput], None] | None = None,
+    ) -> None:
+        self.model_runner_output = model_runner_output
+        self.take_kv_transfer_results = take_kv_transfer_results
+        self.ready_event = torch.Event(blocking=True)
+        self.ready_event.record(main_stream)
+
+    def get_output(self) -> ModelRunnerOutput:
+        try:
+            self.ready_event.synchronize()
+        finally:
+            if self.take_kv_transfer_results is not None:
+                self.take_kv_transfer_results(self.model_runner_output)
+        return self.model_runner_output
+
+    def get_kv_connector_output(self) -> KVConnectorOutput | None:
+        """Get the KV connector output for this async output."""
+        return self.model_runner_output.kv_connector_output
+
+
 class AsyncOutput(AsyncModelRunnerOutput):
     def __init__(
         self,

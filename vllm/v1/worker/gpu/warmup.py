@@ -717,7 +717,9 @@ def _warmup_kernels(
     prompt_token_ids = list(range(prompt_len))
     # Upper bound on the decode steps built in `decode_steps` below.
     num_decode_steps = 1
-    if not model_runner.is_pooling_model:
+    if model_runner.is_dsv41_encoder_only_prefill:
+        num_decode_steps = 0
+    elif not model_runner.is_pooling_model:
         num_decode_steps = 5 if num_spec_steps > 0 else 3
     # Size the block allocation for the worst case: every request advancing
     # decode_query_len tokens on every decode step.
@@ -817,7 +819,11 @@ def _warmup_kernels(
     model_runner.kv_connector.set_disabled(True)
     worker_execute_model(prefill_output)
 
-    if not model_runner.is_pooling_model:
+    if model_runner.is_dsv41_encoder_only_prefill:
+        # Encoder-only prefill never runs sampling or decode steps; drain the
+        # prefill step's execute_model_state without launching decode kernels.
+        worker_sample_tokens(None)
+    elif not model_runner.is_pooling_model:
         # Warm up sampler and perform a decode step for non-pooling models.
 
         grammar_output = None

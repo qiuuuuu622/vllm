@@ -191,6 +191,82 @@ def test_region_pull_ignores_allocation_padding(
 
 
 @pytest.mark.cpu_test
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("groups_match", [True, False])
+@pytest.mark.parametrize(
+    "prompt_tokens,cached_blocks",
+    [(512, 0), (513, 0), (600, 0), (768, 0), (769, 2)],
+)
+def test_encoder_only_pull_matches_accepted_prefix_positions(
+    region_pull_worker, groups_match, prompt_tokens, cached_blocks
+):
+    """A discarded P tail block must not shift D's global KV reads."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+        NixlConnectorMetadata,
+    )
+
+    worker = region_pull_worker
+    worker.vllm_config = SimpleNamespace(uses_dsv41_encoder_only_handoff=True)
+    worker._physical_blocks_per_logical_kv_block = 1
+    worker.region_group_ids = [0, 1]
+    worker._remote_stages = {
+        "P": remote_stage(
+            region_pairs_by_index(
+                2,
+                (0, 1),
+                groups_match=groups_match,
+            ),
+            region_num_blocks=[100, 100],
+            region_group_ids=[0, 1],
+            xfer_side_handles={0: 99},
+        )
+    }
+    worker.transfer_topo.get_engine_info.return_value = SimpleNamespace(
+        remote_tp_size=1,
+        remote_dcp_size=1,
+        remote_block_size=64,
+        remote_physical_blocks_per_logical=1,
+    )
+
+    accepted_blocks = prompt_tokens // 64
+    received_blocks = accepted_blocks - cached_blocks
+    producer_blocks = (prompt_tokens + 63) // 64
+    local_blocks = [
+        list(range(40, 40 + received_blocks)),
+        list(range(60, 60 + received_blocks)),
+    ]
+    remote_blocks = [
+        list(range(1, 1 + producer_blocks)),
+        list(range(21, 21 + producer_blocks)),
+    ]
+    metadata = NixlConnectorMetadata()
+    metadata.add_new_req_to_recv(
+        request_id="request",
+        local_block_ids=local_blocks,
+        local_num_computed_blocks=(0, cached_blocks, cached_blocks),
+        awaiting_kvs=True,
+        kv_transfer_params={
+            "remote_engine_id": "P",
+            "remote_request_id": "request-P",
+            "remote_host": "localhost",
+            "remote_port": 1,
+            "remote_num_tokens": prompt_tokens,
+            "remote_block_ids": remote_blocks,
+        },
+    )
+    meta = metadata.reqs_to_recv["request"]
+    meta.local_physical_block_ids = local_blocks
+
+    worker._read_blocks_for_req("request", meta)
+
+    read = worker._read_blocks_mixed.call_args.kwargs
+    expected = remote_blocks[0][cached_blocks:accepted_blocks] + [
+        block_id + 100 for block_id in remote_blocks[1][cached_blocks:accepted_blocks]
+    ]
+    assert read["remote_block_descs_ids"].tolist() == expected
+
+
+@pytest.mark.cpu_test
 @pytest.mark.parametrize("num_pages", [0, 3, 19])
 @pytest.mark.parametrize("region_groups", [(0, 1), (1, 0, 1)])
 def test_dcp_region_pull(region_pull_worker, num_pages, region_groups):
@@ -616,6 +692,129 @@ def test_full_local_hit_is_not_awaited_by_the_scheduler():
     _, local_block_ids, _, awaiting_kvs = scheduler._reqs_need_recv[request.request_id]
     assert not local_block_ids  # full local hit: nothing to pull
     assert awaiting_kvs is False
+
+
+@pytest.mark.cpu_test
+@pytest.mark.skip_global_cleanup
+def test_cache_only_prefill_returns_pull_metadata_without_sampling():
+    """A zero-token producer completion must give D the blocks to pull."""
+    from vllm.v1.request import RequestStatus
+
+    scheduler = make_nixl_scheduler(heartbeat=True)
+    scheduler._registration_generation = 0
+    scheduler.vllm_config.parallel_config = SimpleNamespace(
+        decode_context_parallel_size=1, pipeline_parallel_size=1
+    )
+    request = create_request(num_tokens=32, do_remote_decode=True)
+    assert request.kv_transfer_params is not None
+    request.kv_transfer_params["cache_only"] = True
+    request.num_computed_tokens = request.num_prompt_tokens
+    request.status = RequestStatus.FINISHED_LENGTH_CAPPED
+
+    delay_free, params = scheduler.request_finished(request, ([1, 2],))
+
+    assert delay_free
+    assert request.num_output_tokens == 0
+    assert params["remote_num_tokens"] == request.num_prompt_tokens
+    assert params["remote_block_ids"] == ([1, 2],)
+    assert params["do_remote_prefill"]
+    assert params["transfer_mode"] == "pull"
+
+
+@pytest.mark.cpu_test
+@pytest.mark.skip_global_cleanup
+def test_encoder_only_nixl_compat_hash_and_multi_connector_propagation():
+    """Encoder-only P (no drafter) matches D (DSpark) and rejects standard D."""
+    from vllm.config import KVTransferConfig
+    from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+        MultiConnector,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+        compute_nixl_compatibility_hash,
+    )
+
+    def _cfg(
+        *, encoder_only: bool, with_dspark: bool, kv_transfer_config: KVTransferConfig
+    ):
+        spec = (
+            SimpleNamespace(
+                uses_target_hidden_states=True,
+                method="dspark",
+                kv_cache_dtype=None,
+                draft_model_config=SimpleNamespace(
+                    model="dspark",
+                    revision=None,
+                    code_revision=None,
+                    hf_config=SimpleNamespace(),
+                ),
+            )
+            if with_dspark
+            else None
+        )
+        return SimpleNamespace(
+            uses_dsv41_encoder_only_handoff=encoder_only,
+            kv_transfer_config=kv_transfer_config,
+            speculative_config=spec,
+            model_config=SimpleNamespace(
+                model="deepseek-v4.1-flash",
+                dtype=torch.bfloat16,
+                get_total_num_kv_heads=lambda: 1,
+                get_head_size=lambda: 512,
+                get_total_num_hidden_layers=lambda: 40,
+            ),
+            cache_config=SimpleNamespace(cache_dtype="fp8_ds_mla"),
+            scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+        )
+
+    p_multi_ktc = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        dsv41_encoder_only_prefill=True,
+        kv_connector_extra_config={
+            "connectors": [
+                {"kv_connector": "NixlConnector", "kv_role": "kv_producer"},
+                {"kv_connector": "MooncakeStoreConnector", "kv_role": "kv_both"},
+            ]
+        },
+    )
+    p_cfg = _cfg(encoder_only=True, with_dspark=False, kv_transfer_config=p_multi_ktc)
+    d_cfg = _cfg(
+        encoder_only=True,
+        with_dspark=True,
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="NixlConnector",
+            kv_role="kv_consumer",
+            dsv41_encoder_only_prefill=True,
+        ),
+    )
+    standard_d_cfg = _cfg(
+        encoder_only=False,
+        with_dspark=True,
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="NixlConnector",
+            kv_role="kv_consumer",
+            dsv41_encoder_only_prefill=False,
+        ),
+    )
+
+    h_p = compute_nixl_compatibility_hash(p_cfg, "FLASHINFER_MLA_SPARSE_DSV41")
+    h_d = compute_nixl_compatibility_hash(d_cfg, "FLASHINFER_MLA_SPARSE_DSV41")
+    h_std = compute_nixl_compatibility_hash(
+        standard_d_cfg, "FLASHINFER_MLA_SPARSE_DSV41"
+    )
+    assert h_p == h_d
+    assert h_p != h_std
+
+    # MultiConnector propagates dsv41_encoder_only_prefill to its NixlConnector child.
+    children = MultiConnector._get_connector_classes_and_configs(p_cfg)
+    assert len(children) == 2
+    nixl_ktc = children[0][1].kv_transfer_config
+    mc_ktc = children[1][1].kv_transfer_config
+    assert nixl_ktc is not None and mc_ktc is not None
+    assert nixl_ktc.kv_connector == "NixlConnector"
+    assert nixl_ktc.dsv41_encoder_only_prefill is True
+    assert mc_ktc.kv_connector == "MooncakeStoreConnector"
+    assert mc_ktc.dsv41_encoder_only_prefill is False
 
 
 @pytest.mark.cpu_test

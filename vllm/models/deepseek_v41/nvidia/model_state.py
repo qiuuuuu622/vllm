@@ -1016,7 +1016,20 @@ class DeepseekV41ModelState(DefaultModelState):
         gathering every row. Steps with image spans, whose windows widen
         inside the span, keep the full gather."""
         layers = self.decoder_replay_layers
-        if layers is None or (
+        window = (
+            layers.window
+            if layers is not None
+            else (
+                getattr(
+                    self.vllm_config.model_config.hf_text_config,
+                    "sliding_window",
+                    None,
+                )
+                if self.vllm_config.is_dsv41_encoder_only_prefill
+                else None
+            )
+        )
+        if window is None or (
             self.mm_prefix_ranges is not None
             and any(
                 self.mm_prefix_ranges.get(req_id)
@@ -1030,7 +1043,7 @@ class DeepseekV41ModelState(DefaultModelState):
             input_batch.num_tokens,
             shard,
             tp_size,
-            layers.window,
+            window,
         )
         width = max(8, -(-max(rows.size for rows in per_rank) // 8) * 8)
         if width >= shard:

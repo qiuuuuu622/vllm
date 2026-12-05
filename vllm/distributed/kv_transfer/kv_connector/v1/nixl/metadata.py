@@ -120,6 +120,9 @@ def _get_speculative_compatibility_factors(
     vllm_config: VllmConfig,
 ) -> dict[str, Any] | None:
     """Return NIXL compatibility factors for hidden-state-based speculators."""
+    if getattr(vllm_config, "uses_dsv41_encoder_only_handoff", False):
+        # Encoder-only P runs no drafter; D reconstructs draft KV locally.
+        return None
     speculative_config = vllm_config.speculative_config
     if speculative_config is None or not speculative_config.uses_target_hidden_states:
         return None
@@ -226,6 +229,8 @@ def compute_nixl_compatibility_hash(
     # prefiller computes, so both must agree on the Mamba checkpoint backoff
     # (pull mode follows the prefiller's count). Off, the hash is unchanged.
     kv_transfer_config = vllm_config.kv_transfer_config
+    if getattr(vllm_config, "uses_dsv41_encoder_only_handoff", False):
+        factors["dsv41_encoder_only_prefill"] = True
     if (
         transfer_mode == "push"
         and kv_transfer_config is not None

@@ -60,6 +60,7 @@ from .model import (
     DeepseekV41LLMForCausalLM,
     _linear_scale_param_name,
     _make_deepseek_v4_weights_mapper,
+    is_dsv41_encoder_only_unused_weight,
 )
 
 
@@ -340,6 +341,21 @@ class DeepseekV41ForCausalLM(
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
         return loader.load_weights(self.hf_to_vllm_mapper.apply(weights))
+
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        if name.startswith("mtp."):
+            return True
+        if (
+            name.startswith(("vision.", "aligner.", "image_"))
+            and next(self.vision.parameters(), None) is None
+        ):
+            return True
+        return bool(
+            self.language_model.model.encoder_only_prefill
+            and is_dsv41_encoder_only_unused_weight(
+                name, self.language_model.model.encoder_only_boundary_layer
+            )
+        )
 
     def get_mm_mapping(self) -> MultiModelKeys:
         """Get the module prefixes in the multimodal model."""

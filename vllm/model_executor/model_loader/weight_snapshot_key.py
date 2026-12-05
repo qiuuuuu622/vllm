@@ -227,7 +227,7 @@ def config_identity(
     # EPLB rebalances at run time; at load every rank holds the initial
     # placement, which the redundant expert counts determine.
     eplb = parallel.eplb_config if parallel.enable_eplb else None
-    return {
+    identity: dict[str, Any] = {
         "role": role,
         "prefix": prefix,
         "method": spec.method if spec is not None else None,
@@ -254,6 +254,11 @@ def config_identity(
             "max_num_seqs": scheduler.max_num_seqs,
         },
     }
+    if getattr(config, "is_dsv41_encoder_only_prefill", False):
+        # Encoder-only prefill omits decoder replay layers, norm, and lm_head,
+        # so its snapshot tensor inventory differs from full-model snapshots.
+        identity["dsv41_encoder_only_prefill"] = True
+    return identity
 
 
 def snapshot_identity(

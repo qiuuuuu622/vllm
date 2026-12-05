@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import typing
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from functools import partial
 from itertools import islice
 
@@ -12,6 +12,7 @@ import torch.nn as nn
 import vllm.envs as envs
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.config.kernel import MEGA_MOE_BACKENDS, NATIVE_MEGA_MOE_BACKENDS
+from vllm.config.kv_transfer import dsv41_encoder_only_boundary_layer
 from vllm.distributed import (
     get_pcp_group,
     get_pp_group,
@@ -96,7 +97,10 @@ from vllm.models.deepseek_v4.nvidia.model import (
 from vllm.models.deepseek_v4.nvidia.model import (
     DeepseekV4MoE as DeepseekV4MoEBase,
 )
-from vllm.models.deepseek_v41.attention import DeepseekV4Attention
+from vllm.models.deepseek_v41.attention import (
+    DeepseekV4Attention,
+    DeepseekV4GlobalCacheWriter,
+)
 from vllm.models.deepseek_v41.decoder_replay_layers import DecoderReplayLayers
 from vllm.models.deepseek_v41.nvidia.flash_mla_mega_attn import (
     DeepseekV4MegaAttnAttention,
@@ -1174,6 +1178,228 @@ class DeepseekV4DecoderLayer(nn.Module):
         )
         self.attn.forward_kv(positions, x, group)
 
+    def write_global_cache(
+        self,
+        x: torch.Tensor | MoEOutput,
+        positions: torch.Tensor,
+        pre_mix: torch.Tensor,
+        post_mix: torch.Tensor,
+        res_mix: torch.Tensor,
+        residual: torch.Tensor,
+        group: GroupCoordinator | None = None,
+        full_positions: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Run the boundary pre-mix and publish global cache state only."""
+        if self.engram is not None:
+            raise RuntimeError("The encoder-only boundary cannot be an Engram layer.")
+
+        mhc_stream = self.mhc_stream
+        if mhc_stream is not None and (
+            in_piecewise_cudagraph()
+            or not 0 < positions.shape[0] <= self.mhc_overlap_max_tokens
+            or not torch.cuda.is_current_stream_capturing()
+        ):
+            mhc_stream = None
+        residual, post_mix, res_mix, x, _, _ = mhc_shifted_post_pre(
+            x,
+            residual,
+            post_mix,
+            res_mix,
+            self.hc_attn_fn,
+            self.hc_attn_scale,
+            self.hc_attn_base,
+            self.rms_norm_eps,
+            self.hc_eps,
+            self.hc_eps,
+            self.hc_post_alpha,
+            self.hc_sinkhorn_iters,
+            pre_mix=pre_mix,
+            norm_weight=self.attn_norm.weight,
+            norm_eps=self.attn_norm.variance_epsilon,
+            capture_aux=False,
+            stream=mhc_stream,
+            reduce_results=self.fuse_mhc_all_reduce,
+            boundary_weight=self.hc_attn_boundary_weight,
+        )
+        if group is None and self.use_sequence_parallel:
+            x = sp_all_gather(x)[: positions.shape[0]]
+        self.attn.write_global_cache(
+            positions, x, group=group, full_positions=full_positions
+        )
+        if mhc_stream is not None:
+            torch.cuda.current_stream().wait_stream(mhc_stream)
+        if group is not None:
+            full_tokens = (
+                full_positions.shape[0]
+                if full_positions is not None
+                else positions.shape[0]
+            )
+            return x.new_empty((full_tokens, self.hidden_size))
+        return x
+
+
+_ENCODER_ONLY_BOUNDARY_KEEP_PREFIXES = (
+    "attn_norm.",
+    "hc_attn_",
+    "attn.compressor.",
+    "attn.indexer.wk.",
+    "attn.indexer.k_norm.",
+)
+
+
+def is_dsv41_encoder_only_unused_weight(
+    name: str, boundary_layer: int | None = 20
+) -> bool:
+    """Return True for checkpoint weights omitted on encoder-only prefill.
+
+    Keeps `embed_tokens`, full `layers.0..boundary_layer-1`, and only the
+    global-cache producer weights on `layers.{boundary_layer}` (`attn_norm`,
+    `hc_attn_*`, `attn.compressor.*`, `attn.indexer.{wk,k_norm}.*`). Drops
+    the boundary layer's attention/MoE/indexer-scoring weights, all decoder
+    replay layers `layers.{boundary_layer+1}..`, `norm`, `lm_head`, and `mtp`.
+    """
+    if boundary_layer is None:
+        return False
+    stripped = name.removeprefix("language_model.").removeprefix("model.")
+    if stripped.startswith(("norm.", "head.", "lm_head.", "mtp.")):
+        return True
+    if stripped.startswith("layers."):
+        idx_str, dot, rest = stripped[len("layers.") :].partition(".")
+        if dot and idx_str.isdigit():
+            layer_idx = int(idx_str)
+            if layer_idx > boundary_layer:
+                return True
+            if layer_idx == boundary_layer:
+                return not rest.startswith(_ENCODER_ONLY_BOUNDARY_KEEP_PREFIXES)
+    return False
+
+
+class DeepseekV4EncoderBoundaryLayer(nn.Module):
+    """Minimal L20 boundary layer for DeepSeek-V4.1 encoder-only prefill.
+
+    Instantiates only the attention pre-mix (`attn_norm`, `hc_attn_*`) and
+    `DeepseekV4GlobalCacheWriter` (`compressor` + `indexer.{wk,k_norm,k_cache}`),
+    omitting L20's attention Q/K/V/O projections, SWA cache, indexer query/scoring
+    projections, and the entire MoE FFN sublayer.
+    """
+
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        prefix: str,
+        aux_stream_list: list[torch.cuda.Stream] | None = None,
+        mhc_stream: torch.cuda.Stream | None = None,
+        fuse_mhc_all_reduce: bool = False,
+    ) -> None:
+        super().__init__()
+        config = vllm_config.model_config.hf_config
+        self.hidden_size = config.hidden_size
+        self.rms_norm_eps = config.rms_norm_eps
+        self.hc_mult = config.hc_mult
+        self.hc_sinkhorn_iters = config.hc_sinkhorn_iters
+        self.hc_eps = config.hc_eps
+        self.hc_post_alpha = 2.0
+        self.mhc_stream = mhc_stream
+        self.fuse_mhc_all_reduce = fuse_mhc_all_reduce
+        self.ampere_mhc = use_ampere_mhc()
+        self.mhc_overlap_max_tokens = (
+            ampere_mhc_max_tokens() if self.ampere_mhc else MHC_OVERLAP_MAX_TOKENS
+        )
+        self.use_sequence_parallel = _use_sequence_parallel(vllm_config)
+        self.token_parallel = False
+        self.engram = None
+        self.ffn = None
+
+        self.attn = DeepseekV4GlobalCacheWriter(
+            vllm_config,
+            prefix=f"{prefix}.attn",
+            attn_cls=_select_dsv4_attn_cls(vllm_config),
+            aux_stream_list=aux_stream_list,
+        )
+        self.attn_norm = RMSNorm(self.hidden_size, self.rms_norm_eps)
+
+        mix_hc = (2 + self.hc_mult) * self.hc_mult
+        hc_dim = self.hc_mult * self.hidden_size
+        self.hc_attn_fn = nn.Parameter(
+            torch.empty((mix_hc, hc_dim), dtype=torch.float32),
+            requires_grad=False,
+        )
+        self.hc_attn_base = nn.Parameter(
+            torch.empty(mix_hc, dtype=torch.float32),
+            requires_grad=False,
+        )
+        self.hc_attn_scale = nn.Parameter(
+            torch.empty(3, dtype=torch.float32),
+            requires_grad=False,
+        )
+        weight = mhc_boundary_weight(
+            self.hidden_size, self.hc_mult, self.hc_attn_fn.device
+        )
+        self.register_buffer("hc_attn_boundary_weight", weight, persistent=False)
+
+    def process_weights_after_loading(self) -> None:
+        if is_weights_pre_processed() or self.hc_attn_boundary_weight is None:
+            return
+        from .ops.mhc_boundary import prepare_boundary_weight
+
+        self.hc_attn_boundary_weight.copy_(prepare_boundary_weight(self.hc_attn_fn))
+
+    def write_global_cache(
+        self,
+        x: torch.Tensor | MoEOutput,
+        positions: torch.Tensor,
+        pre_mix: torch.Tensor,
+        post_mix: torch.Tensor,
+        res_mix: torch.Tensor,
+        residual: torch.Tensor,
+        group: GroupCoordinator | None = None,
+        full_positions: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Run the boundary pre-mix and publish global cache state only."""
+        mhc_stream = self.mhc_stream
+        if mhc_stream is not None and (
+            in_piecewise_cudagraph()
+            or not 0 < positions.shape[0] <= self.mhc_overlap_max_tokens
+            or not torch.cuda.is_current_stream_capturing()
+        ):
+            mhc_stream = None
+        residual, post_mix, res_mix, x, _, _ = mhc_shifted_post_pre(
+            x,
+            residual,
+            post_mix,
+            res_mix,
+            self.hc_attn_fn,
+            self.hc_attn_scale,
+            self.hc_attn_base,
+            self.rms_norm_eps,
+            self.hc_eps,
+            self.hc_eps,
+            self.hc_post_alpha,
+            self.hc_sinkhorn_iters,
+            pre_mix=pre_mix,
+            norm_weight=self.attn_norm.weight,
+            norm_eps=self.attn_norm.variance_epsilon,
+            capture_aux=False,
+            stream=mhc_stream,
+            reduce_results=self.fuse_mhc_all_reduce,
+            boundary_weight=self.hc_attn_boundary_weight,
+        )
+        if group is None and self.use_sequence_parallel:
+            x = sp_all_gather(x)[: positions.shape[0]]
+        self.attn.write_global_cache(
+            positions, x, group=group, full_positions=full_positions
+        )
+        if mhc_stream is not None:
+            torch.cuda.current_stream().wait_stream(mhc_stream)
+        if group is not None:
+            full_tokens = (
+                full_positions.shape[0]
+                if full_positions is not None
+                else positions.shape[0]
+            )
+            return x.new_empty((full_tokens, self.hidden_size))
+        return x
+
 
 def _per_dtype(
     tensors: tuple[torch.Tensor, ...],
@@ -1195,7 +1421,7 @@ def _per_dtype(
 
 
 def defer_moe_finalize(
-    layers: list[DeepseekV4DecoderLayer],
+    layers: Sequence[DeepseekV4DecoderLayer | DeepseekV4EncoderBoundaryLayer],
     replay_start: DeepseekV4DecoderLayer | None,
     fuse_mhc_all_reduce: bool,
 ) -> None:
@@ -1212,6 +1438,8 @@ def defer_moe_finalize(
     if not (fuse_mhc_all_reduce or every):
         return
     for layer, successor in zip(layers, [*layers[1:], None]):
+        if layer.ffn is None:
+            continue
         if (
             successor is not None
             and successor.engram is None
@@ -1313,6 +1541,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         self.hc_mult = config.hc_mult
         self.hc_dim = self.hc_mult * config.hidden_size
         self.rms_norm_eps = config.rms_norm_eps
+        self.encoder_only_prefill = vllm_config.is_dsv41_encoder_only_prefill
+        self.encoder_only_boundary_layer: int | None = None
+        if self.encoder_only_prefill:
+            self.encoder_only_boundary_layer = dsv41_encoder_only_boundary_layer(config)
 
         # Three aux streams: one per non-default input GEMM in
         # DeepseekV4Attention._run_parallel_input_projections
@@ -1360,7 +1592,15 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         # mask their scores with it.
         candidate_source_layer = getattr(config, "candidate_source_layer_id", -1)
         candidate_topk_blocks = getattr(config, "candidate_topk_blocks", 0)
-        if candidate_source_layer >= 0 and candidate_topk_blocks > 0:
+        if (
+            candidate_source_layer >= 0
+            and candidate_topk_blocks > 0
+            and not (
+                self.encoder_only_prefill
+                and self.encoder_only_boundary_layer is not None
+                and candidate_source_layer >= self.encoder_only_boundary_layer
+            )
+        ):
             self.candidate_block_buffer = torch.empty(
                 vllm_config.scheduler_config.max_num_batched_tokens,
                 candidate_topk_blocks,
@@ -1421,23 +1661,69 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 "the mHC boundaries; turn off the fused mHC all-reduce."
             )
 
-        self.start_layer, self.end_layer, self.layers = make_layers(
-            config.num_hidden_layers,
-            lambda prefix: DeepseekV4DecoderLayer(
-                vllm_config,
-                prefix=prefix,
-                topk_indices_buffer=self.topk_indices_buffer,
-                aux_stream_list=aux_stream_list,
-                candidate_block_buffer=self.candidate_block_buffer,
-                engram_layout=self.engram_layout,
-                engram_prefetch_stream=engram_prefetch_stream,
-                run_gemm_rs=self.run_gemm_rs,
-                mhc_stream=mhc_stream,
-                fuse_mhc_all_reduce=self.fuse_mhc_all_reduce,
-                token_parallel_end=self.token_parallel_end,
-            ),
-            prefix=f"{prefix}.layers",
-        )
+        if self.encoder_only_prefill:
+            assert self.encoder_only_boundary_layer is not None
+            cut_idx = self.encoder_only_boundary_layer
+            self.start_layer = 0
+            self.end_layer = cut_idx + 1
+            self.layers = nn.ModuleList(
+                [
+                    DeepseekV4DecoderLayer(
+                        vllm_config,
+                        prefix=f"{prefix}.layers.{i}",
+                        topk_indices_buffer=self.topk_indices_buffer,
+                        aux_stream_list=aux_stream_list,
+                        candidate_block_buffer=self.candidate_block_buffer,
+                        engram_layout=self.engram_layout,
+                        engram_prefetch_stream=engram_prefetch_stream,
+                        run_gemm_rs=self.run_gemm_rs,
+                        mhc_stream=mhc_stream,
+                        fuse_mhc_all_reduce=self.fuse_mhc_all_reduce,
+                        token_parallel_end=self.token_parallel_end,
+                    )
+                    for i in range(cut_idx)
+                ]
+                + [
+                    DeepseekV4EncoderBoundaryLayer(
+                        vllm_config,
+                        prefix=f"{prefix}.layers.{cut_idx}",
+                        aux_stream_list=aux_stream_list,
+                        mhc_stream=mhc_stream,
+                        fuse_mhc_all_reduce=self.fuse_mhc_all_reduce,
+                    )
+                ]
+                + [
+                    PPMissingLayer()
+                    for _ in range(cut_idx + 1, config.num_hidden_layers)
+                ]
+            )
+            logger.info_once(
+                "DeepSeek-V4.1 encoder-only prefill: instantiated layers 0-%d "
+                "(full) + layer %d (global-cache boundary) and omitted decoder "
+                "replay layers %d-%d, final norm, and lm_head.",
+                cut_idx - 1,
+                cut_idx,
+                cut_idx + 1,
+                config.num_hidden_layers - 1,
+            )
+        else:
+            self.start_layer, self.end_layer, self.layers = make_layers(
+                config.num_hidden_layers,
+                lambda prefix: DeepseekV4DecoderLayer(
+                    vllm_config,
+                    prefix=prefix,
+                    topk_indices_buffer=self.topk_indices_buffer,
+                    aux_stream_list=aux_stream_list,
+                    candidate_block_buffer=self.candidate_block_buffer,
+                    engram_layout=self.engram_layout,
+                    engram_prefetch_stream=engram_prefetch_stream,
+                    run_gemm_rs=self.run_gemm_rs,
+                    mhc_stream=mhc_stream,
+                    fuse_mhc_all_reduce=self.fuse_mhc_all_reduce,
+                    token_parallel_end=self.token_parallel_end,
+                ),
+                prefix=f"{prefix}.layers",
+            )
         if self.pipeline_relay is not None:
             self.pipeline_relay.configure(
                 self.layers[self.start_layer].attn, vllm_config
@@ -1482,10 +1768,16 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         # the last KV source run on each request's trailing window only
         # (decoder_replay_layers.py).
         self.decoder_replay_layers: DecoderReplayLayers | None = None
-        self.decoder_replay_start = self.end_layer
+        self.decoder_replay_start = (
+            self.encoder_only_boundary_layer
+            if self.encoder_only_prefill
+            and self.encoder_only_boundary_layer is not None
+            else self.end_layer
+        )
         cut = max(config.kv_source_layer_ids)
         if (
-            cut < self.end_layer - 1
+            not self.encoder_only_prefill
+            and cut < self.end_layer - 1
             and self._decoder_replay_supported(vllm_config, cut)
             and self.layers[cut].attn.swa_cache_layer.bounded_replay
             and vllm_config.lora_config is None
@@ -1530,7 +1822,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         if vllm_config.lora_config is None:
             defer_moe_finalize(
                 typing.cast(
-                    list[DeepseekV4DecoderLayer],
+                    list[DeepseekV4DecoderLayer | DeepseekV4EncoderBoundaryLayer],
                     list(islice(self.layers, self.start_layer, self.end_layer)),
                 ),
                 None
@@ -1586,23 +1878,45 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 shard_prefixes = set(self.token_parallel_prefixes)
                 if self.token_parallel_end and self.decoder_replay_layers is not None:
                     shard_prefixes |= self.decoder_replay_layers.write_prefixes
-                swa_cache_module = next(
-                    layer.attn.swa_cache_layer
-                    for layer in islice(self.layers, self.start_layer, self.end_layer)
-                    if layer.attn.swa_cache_layer.prefix not in shard_prefixes
-                )
+                if self.encoder_only_prefill:
+                    assert self.encoder_only_boundary_layer is not None
+                    # The boundary global-cache layer is unsharded and always
+                    # carries full-batch query_start_loc metadata.
+                    boundary_layer = typing.cast(
+                        DeepseekV4EncoderBoundaryLayer,
+                        self.layers[self.encoder_only_boundary_layer],
+                    )
+                    swa_cache_module: nn.Module = boundary_layer.attn
+                    engram_swa_prefix: str = boundary_layer.attn.prefix
+                else:
+                    swa_cache_layer = next(
+                        typing.cast(DeepseekV4DecoderLayer, layer).attn.swa_cache_layer
+                        for layer in islice(
+                            self.layers, self.start_layer, self.end_layer
+                        )
+                        if typing.cast(
+                            DeepseekV4DecoderLayer, layer
+                        ).attn.swa_cache_layer.prefix
+                        not in shard_prefixes
+                    )
+                    swa_cache_module = swa_cache_layer
+                    engram_swa_prefix = swa_cache_layer.prefix
                 self.engram_hash = NgramHashState(
                     vllm_config, self.engram_layout, swa_cache_module
                 )
-                self.engram_swa_prefix = swa_cache_module.prefix
+                self.engram_swa_prefix = engram_swa_prefix
 
-        if get_pp_group().is_last_rank:
+        if get_pp_group().is_last_rank and not self.encoder_only_prefill:
             self.norm = RMSNorm(config.hidden_size, self.rms_norm_eps)
         else:
             self.norm = PPMissingLayer()
 
         spec_config = vllm_config.speculative_config
-        if get_pp_group().is_last_rank and needs_mtp_hidden_buffer(spec_config):
+        if (
+            get_pp_group().is_last_rank
+            and not self.encoder_only_prefill
+            and needs_mtp_hidden_buffer(spec_config)
+        ):
             self._mtp_hidden_buffer = torch.empty(
                 vllm_config.scheduler_config.max_num_batched_tokens,
                 self.hc_dim,
@@ -1801,8 +2115,14 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             if self.use_sequence_parallel:
                 pre_mix = sp_shard(pre_mix)
         aux_hidden_by_layer: dict[int, torch.Tensor] = {}
+        layer_end = (
+            self.encoder_only_boundary_layer
+            if self.encoder_only_prefill
+            else self.decoder_replay_start
+        )
+        assert layer_end is not None
         hidden_states, residual, post_mix, res_mix, pre_mix = self._run_layers(
-            range(self.start_layer, self.decoder_replay_start),
+            range(self.start_layer, layer_end),
             hidden_states,
             positions,
             input_ids,
@@ -1814,6 +2134,34 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             engram_hashes,
             engram_mask,
         )
+        if self.encoder_only_prefill:
+            layer = self.layers[layer_end]
+            assert isinstance(
+                layer, (DeepseekV4DecoderLayer, DeepseekV4EncoderBoundaryLayer)
+            )
+            if getattr(self, "token_parallel_step", False):
+                group = get_token_parallel_group()
+                with dbo_handoff_slot(
+                    dbo_should_serialize_comm() and not dbo_in_handoff_slot()
+                ):
+                    return layer.write_global_cache(
+                        hidden_states,
+                        sp_shard(positions),
+                        pre_mix,
+                        post_mix,
+                        res_mix,
+                        residual,
+                        group=group,
+                        full_positions=positions,
+                    )
+            return layer.write_global_cache(
+                hidden_states,
+                positions,
+                pre_mix,
+                post_mix,
+                res_mix,
+                residual,
+            )
         late_aux: list[torch.Tensor] = []
         if self.token_parallel_step:
             assert self.decoder_replay_layers is not None
@@ -2289,6 +2637,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 # Vision weights are loaded by the outer multimodal wrapper.
                 logger.warning_once("Skipping non-text weight: %s", name)
                 continue
+            if self.encoder_only_prefill and is_dsv41_encoder_only_unused_weight(
+                name, self.encoder_only_boundary_layer
+            ):
+                continue
             if ".shared_experts." in name:
                 if is_pp_missing_parameter(name, self):
                     continue
@@ -2573,10 +2925,18 @@ class DeepseekV41LLMForCausalLM(
         self.config = config
         # decode_backend=latency_specialized: a decode executor over self.model, built
         # by the model state once the weights are loaded.
-        self.specialized_decode_config = specialized_decode_config(vllm_config)
+        self.specialized_decode_config = (
+            None
+            if vllm_config.is_dsv41_encoder_only_prefill
+            else specialized_decode_config(vllm_config)
+        )
         self.specialized_decode: SpecializedDecode | None = None
         # SM80 and SM90 record the metadata builds of FULL decode steps.
-        self.records_decode_metadata = records_decode_metadata(vllm_config)
+        self.records_decode_metadata = (
+            False
+            if vllm_config.is_dsv41_encoder_only_prefill
+            else records_decode_metadata(vllm_config)
+        )
         expert_dtype = getattr(config, "expert_dtype", "fp4")
         self.hf_to_vllm_mapper = _make_deepseek_v4_weights_mapper(
             expert_dtype, _linear_scale_param_name(vllm_config, expert_dtype)
@@ -2585,7 +2945,10 @@ class DeepseekV41LLMForCausalLM(
         self.model = self.model_cls(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
-        if get_pp_group().is_last_rank:
+        if (
+            get_pp_group().is_last_rank
+            and not vllm_config.is_dsv41_encoder_only_prefill
+        ):
             self.lm_head = ParallelLMHead(
                 config.vocab_size,
                 config.hidden_size,
@@ -2726,6 +3089,16 @@ class DeepseekV41LLMForCausalLM(
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
+
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        if name.startswith(("mtp.", "vision.", "aligner.", "image_")):
+            return True
+        return bool(
+            self.model.encoder_only_prefill
+            and is_dsv41_encoder_only_unused_weight(
+                name, self.model.encoder_only_boundary_layer
+            )
+        )
 
     def process_weights_after_loading(self) -> None:
         from vllm.model_executor.model_loader.weight_snapshot import (

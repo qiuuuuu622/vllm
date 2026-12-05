@@ -12,6 +12,29 @@ KVProducer = Literal["kv_producer", "kv_both"]
 KVConsumer = Literal["kv_consumer", "kv_both"]
 KVRole = Literal[KVProducer, KVConsumer]
 
+_NIXL_PULL_CONNECTORS = ("NixlConnector", "NixlPullConnector")
+
+
+def dsv41_encoder_only_boundary_layer(hf_config: Any) -> int:
+    """Validate the supported V4.1 global-cache topology and return its cut."""
+    kv_sources = tuple(getattr(hf_config, "kv_source_layer_ids", ()) or ())
+    index_sources = tuple(getattr(hf_config, "index_source_layer_ids", ()) or ())
+    if (
+        getattr(hf_config, "num_hidden_layers", None) != 40
+        or not kv_sources
+        or max(kv_sources) != 20
+        or not set(kv_sources) <= set(index_sources)
+    ):
+        raise ValueError(
+            "dsv41_encoder_only_prefill requires the 40-layer V4.1-Flash "
+            "topology with complete Main-KV/Indexer-K sources through L20."
+        )
+    if 20 in (getattr(hf_config, "engram_layer_ids", ()) or ()):
+        raise ValueError(
+            "The dsv41_encoder_only_prefill boundary cannot be an Engram layer."
+        )
+    return 20
+
 
 def hisparse_host_pool_gib(
     kv_transfer_config: "KVTransferConfig | None",
@@ -119,13 +142,38 @@ class KVTransferConfig:
     'recompute': reschedule the request to recompute failed blocks
     'fail': immediately fail the request with an error finish reason (default)"""
 
-    def compile_factors(self) -> CompileFactors:
-        """This config does not affect the compiled graph.
+    dsv41_encoder_only_prefill: bool = False
+    """DeepSeek-V4.1 encoder-only P/D handoff on NixlConnector (or
+    MultiConnector pairing NixlConnector with MooncakeStoreConnector).
 
-        If a field starts affecting it, return
-        `get_compile_factors(self, ignored_factors)` with every other field in
-        `ignored_factors`.
-        """
+    Both P and D instances must enable this option. The producer omits
+    decoder-only replay weights past L20's global-cache producer and completes
+    cache-only requests without sampling. The consumer transfers only the
+    model's global Main-KV/Indexer-K state and reconstructs local SWA/draft
+    state.
+    """
+
+    def dsv41_encoder_only_nixl_role(self) -> str | None:
+        """Resolve the NIXL role for direct NixlConnector or MultiConnector."""
+        if self.kv_connector in _NIXL_PULL_CONNECTORS:
+            return self.kv_role
+        if self.kv_connector == "MultiConnector":
+            nixl_children = [
+                child
+                for child in self.kv_connector_extra_config.get("connectors", [])
+                if child.get("kv_connector") in _NIXL_PULL_CONNECTORS
+            ]
+            if len(nixl_children) == 1:
+                return nixl_children[0].get("kv_role")
+        return None
+
+    def compile_factors(self) -> CompileFactors:
+        """Return fields that affect the compiled computation graph."""
+        if self.dsv41_encoder_only_prefill:
+            return {
+                "dsv41_encoder_only_prefill": True,
+                "kv_role": self.dsv41_encoder_only_nixl_role() or self.kv_role,
+            }
         return {}
 
     def __post_init__(self) -> None:

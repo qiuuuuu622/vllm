@@ -440,7 +440,8 @@ class DeepseekCompressor(nn.Module):
             state_cache = query_start_loc = token_to_req_indices = None
             slot_mapping = cast(Any, attn_metadata[self.k_cache_prefix]).slot_mapping
             if pcp_size > 1:
-                slot_mapping = slot_mapping.chunk(pcp_size)[pcp_rank]
+                start = pcp_rank * kv_score.shape[0]
+                slot_mapping = slot_mapping[start : start + kv_score.shape[0]]
         else:
             state_metadata = cast(
                 CompressorMetadata, attn_metadata[self.state_cache.prefix]

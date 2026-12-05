@@ -45,7 +45,12 @@ from .ec_transfer import ECTransferConfig
 from .engram import EngramConfig, model_has_engram_layers
 from .kernel import KernelConfig
 from .kv_events import KVEventsConfig
-from .kv_transfer import KVCacheAccess, KVTransferConfig, hisparse_host_pool_gib
+from .kv_transfer import (
+    KVCacheAccess,
+    KVTransferConfig,
+    dsv41_encoder_only_boundary_layer,
+    hisparse_host_pool_gib,
+)
 from .load import LoadConfig
 from .logging import LoggingConfig
 from .lora import LoRAConfig
@@ -627,6 +632,20 @@ class VllmConfig:
             else None
         )
         return bool(mm_config and mm_config.mm_encoder_only)
+
+    @property
+    def uses_dsv41_encoder_only_handoff(self) -> bool:
+        kv_config = self.kv_transfer_config
+        return bool(kv_config and kv_config.dsv41_encoder_only_prefill)
+
+    @property
+    def is_dsv41_encoder_only_prefill(self) -> bool:
+        kv_config = self.kv_transfer_config
+        return bool(
+            kv_config
+            and kv_config.dsv41_encoder_only_prefill
+            and kv_config.dsv41_encoder_only_nixl_role() == "kv_producer"
+        )
 
     @property
     def gpu_iteration_timing(self) -> bool:
@@ -1882,6 +1901,13 @@ class VllmConfig:
                     "DP+EP generation accuracy."
                 )
                 self.scheduler_config.async_scheduling = False
+            elif self.is_dsv41_encoder_only_prefill:
+                logger.info_once(
+                    "Async scheduling is disabled for the DeepSeek-V4.1 "
+                    "encoder-only prefill producer because cache-only "
+                    "completion does not consume output placeholders."
+                )
+                self.scheduler_config.async_scheduling = False
             else:
                 self.scheduler_config.async_scheduling = True
 
@@ -2420,6 +2446,7 @@ class VllmConfig:
                 "kv_transfer_config that produces KV (kv_producer or kv_both)."
             )
         self._verify_aux_output_compatibility()
+        self._verify_dsv41_encoder_only_handoff()
 
         # Hybrid KV cache manager (HMA) runtime rules:
         # - Explicit enable (--enable-hybrid-kv-cache-manager): error if runtime
@@ -3269,6 +3296,111 @@ class VllmConfig:
                 "An EC producer-only instance requires a multimodal model."
             )
         mm_config.mm_encoder_only = True
+
+    def _verify_dsv41_encoder_only_handoff(self) -> None:
+        """Fail closed outside the validated DeepSeek-V4.1 encoder-only boundary."""
+        if not self.uses_dsv41_encoder_only_handoff:
+            return
+
+        kv_config = self.kv_transfer_config
+        model_config = self.model_config
+        assert kv_config is not None
+
+        nixl_connectors = ("NixlConnector", "NixlPullConnector")
+        supported_aux_connectors = ("MooncakeStoreConnector",)
+        if kv_config.kv_connector in nixl_connectors:
+            nixl_role = kv_config.kv_role
+        elif kv_config.kv_connector == "MultiConnector":
+            children = kv_config.kv_connector_extra_config.get("connectors", [])
+            nixl_children = [
+                child
+                for child in children
+                if child.get("kv_connector") in nixl_connectors
+            ]
+            other_connectors = [
+                child.get("kv_connector")
+                for child in children
+                if child.get("kv_connector") not in nixl_connectors
+            ]
+            if len(nixl_children) != 1 or any(
+                name not in supported_aux_connectors for name in other_connectors
+            ):
+                raise ValueError(
+                    "dsv41_encoder_only_prefill MultiConnector currently supports "
+                    "one NixlConnector paired with MooncakeStoreConnector only."
+                )
+            nixl_role = nixl_children[0].get("kv_role")
+        else:
+            raise ValueError(
+                "dsv41_encoder_only_prefill currently supports NixlConnector "
+                "or MultiConnector[NixlConnector + MooncakeStoreConnector] only."
+            )
+
+        if nixl_role not in ("kv_producer", "kv_consumer"):
+            raise ValueError(
+                "dsv41_encoder_only_prefill requires a dedicated kv_producer or "
+                "kv_consumer NixlConnector role."
+            )
+        if model_config is None or model_config.architecture not in (
+            "DeepseekV41ForCausalLM",
+            "DeepseekV41LLMForCausalLM",
+        ):
+            raise ValueError(
+                "dsv41_encoder_only_prefill currently supports "
+                "DeepseekV41ForCausalLM only."
+            )
+        if self.parallel_config.pipeline_parallel_size != 1:
+            raise ValueError("dsv41_encoder_only_prefill requires PP=1.")
+        if self.parallel_config.prefill_context_parallel_size != 1:
+            raise ValueError(
+                "dsv41_encoder_only_prefill does not support prefill context "
+                "parallelism."
+            )
+        if (
+            self.parallel_config.use_ubatching
+            and getattr(self.parallel_config, "data_parallel_size", 1) > 1
+        ):
+            raise ValueError(
+                "dsv41_encoder_only_prefill does not support DBO or microbatching "
+                "with data_parallel_size > 1."
+            )
+        if nixl_role == "kv_producer" and self.scheduler_config.async_scheduling:
+            raise ValueError(
+                "The dsv41_encoder_only_prefill producer requires "
+                "--no-async-scheduling while cache-only completion does not "
+                "consume output placeholders."
+            )
+        if not self.cache_config.swa_bounded_replay:
+            raise ValueError("dsv41_encoder_only_prefill requires SWA bounded replay.")
+        target_window = getattr(model_config.hf_text_config, "sliding_window", None)
+        if target_window != 128:
+            raise ValueError(
+                "dsv41_encoder_only_prefill currently requires the validated "
+                "128-token target window."
+            )
+        dsv41_encoder_only_boundary_layer(model_config.hf_text_config)
+        spec_config = self.speculative_config
+        if spec_config is not None:
+            if nixl_role == "kv_producer":
+                raise ValueError(
+                    "The dsv41_encoder_only_prefill producer does not run a "
+                    "speculative drafter; omit --speculative-config on P."
+                )
+            draft_config = getattr(spec_config, "draft_model_config", None)
+            draft_hf_config = getattr(draft_config, "hf_config", None)
+            draft_window = getattr(draft_hf_config, "sliding_window", None)
+            draft_layer_types = getattr(draft_hf_config, "layer_types", None) or ()
+            use_dspark = getattr(spec_config, "use_dspark", None)
+            if (
+                not (callable(use_dspark) and use_dspark())
+                or draft_window is None
+                or draft_window > target_window
+                or any(t != "sliding_attention" for t in draft_layer_types)
+            ):
+                raise ValueError(
+                    "dsv41_encoder_only_prefill consumer speculative decoding "
+                    "supports DSpark with sliding_window <= 128 only."
+                )
 
     def _resolve_mm_processor_device(self) -> None:
         """Settle `--mm-processor-device=auto` now that the EC role is known.
