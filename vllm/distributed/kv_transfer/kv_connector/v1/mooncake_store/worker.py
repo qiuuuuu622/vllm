@@ -107,6 +107,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import
     encode_probe_direct_request,
     encode_probe_direct_response,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.saved_key_cache import (  # noqa: E501
+    ConfirmedSavedKeyCache,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.selective_lease import (  # noqa: E501
     SelectiveLookupLease,
 )
@@ -690,6 +693,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
         record_operation: Callable[..., None] | None = None,
         group_participates: Sequence[bool] | None = None,
         group_put_phases: Sequence[int] | None = None,
+        confirmed_saved_keys: ConfirmedSavedKeyCache | None = None,
     ):
         super().__init__(
             store_service.store,
@@ -728,6 +732,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
         self.replicate_config = replicate_config
         self.enable_group_semantics = enable_group_semantics
         self.supports_group_ids = supports_group_ids
+        self.confirmed_saved_keys = confirmed_saved_keys
 
         # Pause store requests when CPU/disk offloading is under pressure.
         self._store_pressure_active = False
@@ -945,6 +950,8 @@ class KVCacheStoreSendingThread(KVTransferThread):
         try:
             results = self.store_service.check_save_exists(keys)
         except Exception as e:
+            if self.confirmed_saved_keys is not None:
+                self.confirmed_saved_keys.clear()
             self._record_operation(
                 "save_exists",
                 start,
@@ -965,6 +972,8 @@ class KVCacheStoreSendingThread(KVTransferThread):
             "save_exists", start, len(keys), status=status, num_failed_keys=len(failed)
         )
         if failed:
+            if self.confirmed_saved_keys is not None:
+                self.confirmed_saved_keys.clear()
             logger.warning(
                 "Mooncake existence check failed for request %s: "
                 "%d/%d keys failed (codes=%s)",
@@ -1004,9 +1013,23 @@ class KVCacheStoreSendingThread(KVTransferThread):
             if self.enable_group_semantics and self.supports_group_ids
             else None
         )
+        if self.confirmed_saved_keys is not None:
+            unconfirmed = self.confirmed_saved_keys.filter_unconfirmed(keys)
+            if not unconfirmed:
+                return True
+            if len(unconfirmed) != len(keys):
+                keys = [keys[i] for i in unconfirmed]
+                addrs = [addrs[i] for i in unconfirmed]
+                sizes = [sizes[i] for i in unconfirmed]
+                if group_ids is not None:
+                    group_ids = [group_ids[i] for i in unconfirmed]
         exists = self._check_keys_exist(req_meta.req_id, keys)
         if exists is None:
             return False
+        if self.confirmed_saved_keys is not None:
+            existing = [keys[i] for i, e in enumerate(exists) if e == 1]
+            if existing:
+                self.confirmed_saved_keys.mark_confirmed(existing)
         missing = [i for i, e in enumerate(exists) if e != 1]
         if not missing:
             return True
@@ -1026,6 +1049,8 @@ class KVCacheStoreSendingThread(KVTransferThread):
         try:
             res = self.store_service.put(keys, addrs, sizes, self.replicate_config)
         except Exception as e:
+            if self.confirmed_saved_keys is not None:
+                self.confirmed_saved_keys.clear()
             self._record_operation(
                 "save_put",
                 put_start,
@@ -1051,6 +1076,8 @@ class KVCacheStoreSendingThread(KVTransferThread):
             num_failed_keys=len(failed),
         )
         if failed:
+            if self.confirmed_saved_keys is not None:
+                self.confirmed_saved_keys.clear()
             failed_codes = {res[i] for i in failed}
             logger.warning(
                 "Boundary-state put failed for request %s: %d/%d keys failed "
@@ -1064,6 +1091,8 @@ class KVCacheStoreSendingThread(KVTransferThread):
                 self._mark_request_skipped_for_pressure(req_meta)
             return False
 
+        if self.confirmed_saved_keys is not None:
+            self.confirmed_saved_keys.mark_confirmed(keys)
         if self._clear_store_pressure():
             logger.info(
                 "Mooncake CPU/disk offloading pressure cleared after a "
@@ -1197,10 +1226,30 @@ class KVCacheStoreSendingThread(KVTransferThread):
                 save_completed = not missing_source_blocks
                 return
 
+            if self.confirmed_saved_keys is not None:
+                unconfirmed_indices = self.confirmed_saved_keys.filter_unconfirmed(keys)
+                if not unconfirmed_indices:
+                    save_completed = not missing_source_blocks
+                    return
+                if len(unconfirmed_indices) != len(keys):
+                    starts = [starts[i] for i in unconfirmed_indices]
+                    ends = [ends[i] for i in unconfirmed_indices]
+                    keys = [keys[i] for i in unconfirmed_indices]
+                    if event_specs is not None:
+                        event_specs = [event_specs[i] for i in unconfirmed_indices]
+                    group_indices = [group_indices[i] for i in unconfirmed_indices]
+                    store_shard_ids = [store_shard_ids[i] for i in unconfirmed_indices]
+
             # Check which blocks already exist (dedup)
             exists_states = self._check_keys_exist(req_id, keys)
             if exists_states is None:
                 return
+            if self.confirmed_saved_keys is not None:
+                existing_keys = [
+                    keys[i] for i, exists in enumerate(exists_states) if exists == 1
+                ]
+                if existing_keys:
+                    self.confirmed_saved_keys.mark_confirmed(existing_keys)
             missing_indices = [
                 i for i, exists in enumerate(exists_states) if exists != 1
             ]
@@ -1285,6 +1334,8 @@ class KVCacheStoreSendingThread(KVTransferThread):
                     self.replicate_config,
                 )
             except Exception as e:
+                if self.confirmed_saved_keys is not None:
+                    self.confirmed_saved_keys.clear()
                 self._record_operation(
                     "save_put",
                     put_start,
@@ -1308,6 +1359,8 @@ class KVCacheStoreSendingThread(KVTransferThread):
                 )
                 failed_codes = {res[i] for i in failed_indices}
                 if failed_indices:
+                    if self.confirmed_saved_keys is not None:
+                        self.confirmed_saved_keys.clear()
                     logger.warning(
                         "batch_put failed: %d/%d keys failed "
                         "(codes=%s, batch_bytes=%d), first_key=%s",
@@ -1317,6 +1370,8 @@ class KVCacheStoreSendingThread(KVTransferThread):
                         batch_bytes,
                         keys[0],
                     )
+                elif self.confirmed_saved_keys is not None:
+                    self.confirmed_saved_keys.mark_confirmed(keys)
                 if (
                     MOONCAKE_NO_AVAILABLE_HANDLE in failed_codes
                     and not self._mark_request_skipped_for_pressure(req_meta)
@@ -1440,6 +1495,7 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         local_layer_regions: dict[str, LocalLayerRegion] | None = None,
         local_attention_tensors: dict[str, torch.Tensor] | None = None,
         local_attention_specs: dict[str, AttentionSpec] | None = None,
+        confirmed_saved_keys: ConfirmedSavedKeyCache | None = None,
     ):
         super().__init__(
             store_service.store,
@@ -1485,6 +1541,7 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         )
         self.coord = coord
         self.store_service = store_service
+        self.confirmed_saved_keys = confirmed_saved_keys
 
     def _add_load_error_block_ids(self, block_ids: list[int]) -> None:
         with self._invalid_block_ids_lock:
@@ -1764,6 +1821,10 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                     num_failed_keys=len(failed),
                 )
                 if failed:
+                    if self.confirmed_saved_keys is not None:
+                        self.confirmed_saved_keys.invalidate(
+                            key for key, _, _ in failed
+                        )
                     error_blocks = (
                         list(remote_touched_blocks)
                         if remote_touched_blocks is not None
@@ -1781,6 +1842,8 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                     break
                 remaining_blocks = remaining_blocks[len(batch_block_ids) :]
         except Exception as e:
+            if self.confirmed_saved_keys is not None:
+                self.confirmed_saved_keys.clear()
             self._report_load_error(
                 req_id,
                 list(remote_touched_blocks)
@@ -1825,6 +1888,8 @@ class MooncakeStoreWorker:
     # Bare workers built with __new__ in tests read these defaults.
     _reuse_pd_transfer_engine: bool = False
     _handshake_metadata: MooncakeStoreHandshakeMetadata | None = None
+    confirmed_saved_keys: ConfirmedSavedKeyCache | None = None
+    _last_store_reset_epoch: int = 0
 
     @staticmethod
     def _create_mem_pool(
@@ -2071,6 +2136,17 @@ class MooncakeStoreWorker:
         self.finished_store_req: set[str] = set()
         self._kv_connector_stats_lock = threading.Lock()
         self.kv_connector_stats = MooncakeStoreConnectorStats()
+        self._last_store_reset_epoch = 0
+        self.confirmed_saved_keys: ConfirmedSavedKeyCache | None = (
+            ConfirmedSavedKeyCache.from_envs() if self.can_put else None
+        )
+        if self.confirmed_saved_keys is not None:
+            logger.info(
+                "Mooncake confirmed-saved key cache enabled "
+                "(max_entries=%d, ttl_s=%.1f)",
+                self.confirmed_saved_keys.max_entries,
+                self.confirmed_saved_keys.ttl_s,
+            )
 
         self._kv_cache_config = kv_cache_config
         self.token_dbs: list[ChunkedTokenDatabase] = []
@@ -2913,6 +2989,7 @@ class MooncakeStoreWorker:
                 group_put_phases=(
                     self._dcp_owned_put_phases() if self._dcp_block_owned else None
                 ),
+                confirmed_saved_keys=self.confirmed_saved_keys,
             )
             self.kv_send_thread.start()
 
@@ -2940,6 +3017,7 @@ class MooncakeStoreWorker:
                 local_layer_regions=self._local_layer_regions,
                 local_attention_tensors=self._local_attention_tensors,
                 local_attention_specs=self._local_attention_specs,
+                confirmed_saved_keys=self.confirmed_saved_keys,
             )
             recv_thread.name = f"KVCacheStoreRecvingThread-{i}"
             recv_thread.start()
@@ -2951,8 +3029,18 @@ class MooncakeStoreWorker:
             "Started %d Mooncake KV-load receive thread(s)", self.num_recv_threads
         )
 
+    def clear_confirmed_saved_keys(self) -> None:
+        if self.confirmed_saved_keys is not None:
+            self.confirmed_saved_keys.clear()
+
+    def _sync_store_reset_epoch(self, metadata: MooncakeStoreConnectorMetadata) -> None:
+        if metadata.store_reset_epoch != self._last_store_reset_epoch:
+            self._last_store_reset_epoch = metadata.store_reset_epoch
+            self.clear_confirmed_saved_keys()
+
     def unregister_kv_caches(self) -> None:
         """Unregister device KV buffers after the engine has drained transfers."""
+        self.clear_confirmed_saved_keys()
         for addr in self._device_regions.keys() - self._released_regions:
             if self.store.unregister_buffer(addr) != 0:
                 raise RuntimeError(f"Mooncake unregister_buffer failed for {addr:#x}")
@@ -2960,6 +3048,7 @@ class MooncakeStoreWorker:
 
     def restore_kv_caches(self) -> None:
         """Register the released regions again: same addresses, new pages."""
+        self.clear_confirmed_saved_keys()
         for addr in list(self._released_regions):
             if self.store.register_buffer(addr, self._device_regions[addr]) != 0:
                 raise RuntimeError(f"Mooncake register_buffer failed for {addr:#x}")
@@ -2974,6 +3063,7 @@ class MooncakeStoreWorker:
         """
         if self._capacity_only:
             return
+        self._sync_store_reset_epoch(metadata)
 
         for request in metadata.requests:
             load_spec = request.load_spec
@@ -2992,6 +3082,7 @@ class MooncakeStoreWorker:
         """
         if self._capacity_only or not self.can_put:
             return
+        self._sync_store_reset_epoch(metadata)
 
         # A request may be re-admitted in the step reporting its preemption.
         assert self.kv_send_thread is not None
@@ -3265,6 +3356,7 @@ class MooncakeStoreWorker:
         try:
             res = self.store_service.lookup_exists(candidate_keys, exists_fn)
         except Exception as e:
+            self.clear_confirmed_saved_keys()
             self._record_kv_connector_operation(
                 "lookup_exists",
                 time.perf_counter() - lookup_start,
@@ -3289,7 +3381,15 @@ class MooncakeStoreWorker:
             num_failed_keys=failed_keys,
         )
         if failed_keys:
+            if status == "error":
+                self.clear_confirmed_saved_keys()
             return None
+        if self.confirmed_saved_keys is not None:
+            self.confirmed_saved_keys.invalidate(
+                key
+                for key, value in zip(candidate_keys, res, strict=True)
+                if value == 0
+            )
 
         verified_end = usable_end
         for entries in group_entries:
@@ -3440,6 +3540,7 @@ class MooncakeStoreWorker:
         try:
             res = self.store_service.lookup_exists(candidate_keys, exists_fn)
         except Exception as e:
+            self.clear_confirmed_saved_keys()
             self._record_kv_connector_operation(
                 "lookup_exists",
                 time.perf_counter() - lookup_start,
@@ -3464,7 +3565,15 @@ class MooncakeStoreWorker:
             num_failed_keys=failed_keys,
         )
         if failed_keys:
+            if status == "error":
+                self.clear_confirmed_saved_keys()
             return None
+        if self.confirmed_saved_keys is not None:
+            self.confirmed_saved_keys.invalidate(
+                key
+                for key, value in zip(candidate_keys, res, strict=True)
+                if value == 0
+            )
 
         # A (group, hash) is "present" only when every namespace that will be
         # loaded has it (per-group count: sharded groups need every rank's
@@ -3637,6 +3746,7 @@ class MooncakeStoreWorker:
         if lookup_server is not None:
             self.lookup_server = None
             lookup_server.close()
+        self.clear_confirmed_saved_keys()
         store = getattr(self, "store", None)
         if store is None:
             return
@@ -4096,6 +4206,7 @@ class LookupKeyServer:
                         return False
                     time.sleep(0.01)
                 self.store_worker.store.remove_all(force=True)
+                self.store_worker.clear_confirmed_saved_keys()
         except Exception as e:
             logger.error("Mooncake remove_all failed: %s", e)
             return False

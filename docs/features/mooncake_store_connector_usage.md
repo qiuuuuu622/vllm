@@ -438,6 +438,8 @@ watermarks; preemption and completion release the request state.
 | `MOONCAKE_REQUESTER_LOCAL_HOSTNAME` | Override the hostname the vLLM rank registers with Mooncake as a requester. Defaults to the rank's resolved IP. | — |
 | `VLLM_MOONCAKE_STORE_TIER_LOG` | When `1`, logs a per-batch tier summary (memory vs disk hits) for observability | disabled |
 | `VLLM_MOONCAKE_DISK_STAGING_USABLE_RATIO` | Fraction of the owner's DirectIO staging buffer that the requester will fill in a single `batch_get_into_multi_buffers` call. Lower → more conservative pre-split, more round trips. | 0.9 |
+| `VLLM_MOONCAKE_SAVED_KEY_CACHE_MAX_ENTRIES` | Maximum entries in the per-rank confirmed-saved key LRU cache used to skip redundant `save_exists` RPCs. Set to `<= 0` to disable. | 262144 |
+| `VLLM_MOONCAKE_SAVED_KEY_CACHE_TTL_S` | Fixed TTL (seconds) for entries in the per-rank confirmed-saved key cache before re-verifying against Mooncake Master. Set to `<= 0` to disable. | 300.0 |
 
 ## KV Transfer Config
 

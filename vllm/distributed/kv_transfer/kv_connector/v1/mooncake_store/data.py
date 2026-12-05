@@ -445,10 +445,12 @@ class MooncakeStoreConnectorMetadata(KVConnectorMetadata):
         self,
         unfinished_request_ids: set[str],
         preempted_req_ids: set[str],
+        store_reset_epoch: int = 0,
     ):
         self.requests: list[ReqMeta] = []
         self.unfinished_request_ids = unfinished_request_ids
         self.preempted_req_ids = preempted_req_ids
+        self.store_reset_epoch = store_reset_epoch
 
     def add_request(self, req_meta: ReqMeta) -> None:
         self.requests.append(req_meta)
