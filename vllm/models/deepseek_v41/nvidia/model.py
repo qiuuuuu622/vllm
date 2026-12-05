@@ -668,6 +668,12 @@ class DeepseekV4DecoderLayer(nn.Module):
                 engram_config = vllm_config.engram_config
                 if engram_config and engram_config.peer_group_store is not None:
                     from .ops.engram_pool import PoolEngram as engram_cls
+                shard_wkv_gate = (
+                    engram_cls is Engram
+                    and envs.VLLM_DSV41_ENGRAM_SHARD_WKV
+                    and current_platform.is_cuda()
+                    and current_platform.is_device_capability_family(120)
+                )
                 self.engram = engram_cls(
                     config,
                     vllm_config.quant_config,
@@ -677,6 +683,7 @@ class DeepseekV4DecoderLayer(nn.Module):
                     prefix=f"{prefix}.engram",
                     prefetch_stream=engram_prefetch_stream,
                     row_parallel_wkv=True,
+                    shard_wkv_gate=shard_wkv_gate,
                 )
 
         self.rms_norm_eps = config.rms_norm_eps
