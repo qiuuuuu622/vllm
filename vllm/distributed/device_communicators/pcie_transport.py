@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """PCIe collective routing for idle and compute-contended SMs."""
 
+from collections.abc import Mapping
 from enum import Enum, auto
 from types import ModuleType
 from typing import TYPE_CHECKING, Any
@@ -117,6 +118,11 @@ class PcieCollectiveRouter:
             )
         )
 
+    @staticmethod
+    def _curve_for(ring: "PcieDmaRing", op: str) -> StrategyCurve[str] | None:
+        curves = getattr(ring, "curves", None)
+        return curves.get(op) if isinstance(curves, Mapping) else None
+
     def use_dma(
         self,
         inp: torch.Tensor,
@@ -136,10 +142,22 @@ class PcieCollectiveRouter:
         return ring.supports_sharded(inp, full_numel, min_bytes=1) and dma_ring_wins(
             full_numel * 2,
             ring.sharded_min_bytes,
-            ring.curves.get(op),
+            self._curve_for(ring, op),
             context,
             allow_subfloor=subfloor,
             subfloor_bytes=subfloor_bytes,
+        )
+
+    def use_dma_all_reduce(self, inp: torch.Tensor, context: TransportContext) -> bool:
+        """Whether `PcieDmaRing.all_reduce` should handle `inp` under `context`."""
+        ring = self.dma_ring
+        if ring is None:
+            return False
+        return ring.should_use(inp) and dma_ring_wins(
+            inp.nbytes,
+            ring.all_reduce_min_bytes,
+            self._curve_for(ring, "all_reduce"),
+            context,
         )
 
     def ipc_gather(
@@ -357,7 +375,7 @@ class PcieCollectiveRouter:
         ring = self.dma_ring
         if ring is None:
             return None
-        if allow_quantized and ring.should_use(inp):
+        if allow_quantized and self.use_dma_all_reduce(inp, context):
             return ring.all_reduce(
                 inp,
                 use_eager_replay=(

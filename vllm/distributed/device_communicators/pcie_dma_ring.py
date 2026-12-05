@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """PCIe copy-engine ring: reduce-scatter / all-gather and BF16 / INT8 all-reduce."""
 
+import math
 from collections.abc import Callable, Sequence
+from contextlib import ExitStack
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -16,6 +18,7 @@ from vllm.distributed.device_communicators.pcie_ipc_envelope import (
     build_env_signature,
     calibrate_strategy_curve,
     time_cuda_op,
+    time_cuda_op_cudagraph,
 )
 from vllm.logger import init_logger
 
@@ -325,6 +328,31 @@ class PcieDmaRing:
             rows = max(rows + align, int(rows * _CALIBRATION_STEP))
         return points
 
+    def all_reduce_calibration_points(self, row_numel: int, max_rows: int) -> list[int]:
+        """Payload bytes of the BF16 all-reduces to time: batches of
+        `row_numel`-wide rows, about `_CALIBRATION_STEP` apart, from
+        `all_reduce_min_bytes` up to `max_rows` rows (including the peak)."""
+        if self.all_reduce_min_bytes <= 0 or row_numel <= 0 or max_rows <= 0:
+            return []
+        row_bytes = 2 * row_numel
+        top = min(max_rows * row_bytes, _CALIBRATION_MAX_BYTES, self.max_numel * 2)
+        if top < self.all_reduce_min_bytes:
+            return []
+        align = max(1, int(self.alignment))
+        row_align = align // math.gcd(row_numel, align)
+        points: list[int] = []
+        rows = -(-self.all_reduce_min_bytes // row_bytes)
+        while (rows := -(-rows // row_align) * row_align) * row_bytes <= top:
+            points.append(rows * row_bytes)
+            rows = max(rows + row_align, int(rows * _CALIBRATION_STEP))
+        top_rows = (top // row_bytes // row_align) * row_align
+        top_bytes = top_rows * row_bytes
+        if top_bytes >= self.all_reduce_min_bytes and (
+            not points or top_bytes > points[-1]
+        ):
+            points.append(top_bytes)
+        return points
+
     def calibrate(
         self,
         pynccl_comm: Any,
@@ -333,26 +361,40 @@ class PcieDmaRing:
         cache_file: Path,
         row_numel: int,
         max_rows: int,
-        timer: TimerFn = time_cuda_op,
+        timer: TimerFn | None = None,
     ) -> None:
-        """Time the ring against NCCL for dim-0 all-gathers and reduce-scatters
-        of `row_numel`-wide BF16 rows, and dispatch each size to the faster.
-        Collective over `tune_group`, where this is `rank`: rank 0's cache and
-        winners rule."""
-        if self.disabled or self.sharded_min_bytes <= 0:
+        """Time the ring against NCCL for dim-0 all-gathers, reduce-scatters,
+        and BF16/INT8 all-reduces of `row_numel`-wide BF16 rows, and dispatch
+        each size to the faster. Collective over `tune_group`, where this is
+        `rank`: rank 0's cache and winners rule."""
+        if self.disabled or (
+            self.sharded_min_bytes <= 0 and self.all_reduce_min_bytes <= 0
+        ):
             return
-        points = self.calibration_points(row_numel, max_rows)
-        if not points:
+        sharded_points = (
+            self.calibration_points(row_numel, max_rows)
+            if self.sharded_min_bytes > 0
+            else []
+        )
+        ar_points = (
+            self.all_reduce_calibration_points(row_numel, max_rows)
+            if self.all_reduce_min_bytes > 0
+            else []
+        )
+        if not sharded_points and not ar_points:
             return
         ws = self.world_size
+        max_bytes_needed = max((*sharded_points, *ar_points))
         buffers = {
             name: torch.zeros(
-                max(points) // 2, dtype=torch.bfloat16, device=self.device
+                max_bytes_needed // 2, dtype=torch.bfloat16, device=self.device
             )
             for name in ("in", "out")
         }
 
-        def factory(op: str, backend: str) -> Callable[[int], Callable[[], Any]]:
+        def sharded_factory(
+            op: str, backend: str
+        ) -> Callable[[int], Callable[[], Any]]:
             def make(full_bytes: int) -> Callable[[], Any]:
                 full = full_bytes // 2
                 if op == "all_gather":
@@ -367,28 +409,100 @@ class PcieDmaRing:
 
             return make
 
-        key_fields = {
-            **build_env_signature(self.device, ws, tune_group),
-            "rs_codec": self.rs_codec,
-            "max_bytes": self.max_numel * 2,
-        }
+        def ar_factory(backend: str) -> Callable[[int], Callable[[], Any]]:
+            def make(full_bytes: int) -> Callable[[], Any]:
+                full = full_bytes // 2
+                inp = buffers["in"][:full].view(-1, row_numel)
+                out = buffers["out"][:full].view(-1, row_numel)
+                if backend == "dma_ring":
+                    return lambda: self.all_reduce(inp, out=out, use_eager_replay=False)
+                return lambda: pynccl_comm.all_reduce(inp, out)
+
+            return make
+
+        env_sig = build_env_signature(self.device, ws, tune_group)
         curves: dict[str, StrategyCurve[str]] = {}
         try:
-            for op in SHARDED_OPS:
-                curve = calibrate_strategy_curve(
-                    op_kind=f"dma_ring_{op}",
-                    points=points,
-                    candidates={b: factory(op, b) for b in ("dma_ring", "nccl")},
-                    key_fields=key_fields,
-                    rank=rank,
-                    world_size=ws,
-                    device=self.device,
-                    tune_group=tune_group,
-                    cache_file=cache_file,
-                    timer=timer,
-                )
-                if curve is not None:
-                    curves[op] = curve
+            if sharded_points:
+                sharded_timer: TimerFn = time_cuda_op if timer is None else timer
+                sharded_key_fields = {
+                    **env_sig,
+                    "rs_codec": self.rs_codec,
+                    "max_bytes": self.max_numel * 2,
+                }
+                for op in SHARDED_OPS:
+                    curve = calibrate_strategy_curve(
+                        op_kind=f"dma_ring_{op}",
+                        points=sharded_points,
+                        candidates={
+                            b: sharded_factory(op, b) for b in ("dma_ring", "nccl")
+                        },
+                        key_fields=sharded_key_fields,
+                        rank=rank,
+                        world_size=ws,
+                        device=self.device,
+                        tune_group=tune_group,
+                        cache_file=cache_file,
+                        timer=sharded_timer,
+                    )
+                    if curve is not None:
+                        curves[op] = curve
+
+            if ar_points:
+                ar_key_fields: dict[str, Any] = {
+                    **env_sig,
+                    "ar_codec": getattr(self, "ar_codec", ""),
+                    "max_bytes": self.max_numel * 2,
+                    "topology_mode": getattr(self.runtime, "topology_mode", ""),
+                    "hier_auto_max_wire_bytes": getattr(
+                        self.runtime, "_hier_auto_max_wire_bytes", 0
+                    ),
+                }
+                if timer is None or timer is time_cuda_op_cudagraph:
+                    ar_key_fields["timing_mode"] = "cudagraph"
+
+                with ExitStack() as stack:
+                    ar_timer: TimerFn
+                    if timer is not None:
+                        ar_timer = timer
+                    else:
+                        capture_stream: torch.cuda.Stream | None = None
+                        if self.device.type == "cuda" and torch.cuda.is_available():
+                            curr = torch.cuda.current_stream(self.device)
+                            if curr == torch.cuda.default_stream(self.device):
+                                capture_stream = torch.cuda.Stream(device=self.device)
+                                capture_stream.wait_stream(curr)
+                            else:
+                                capture_stream = curr
+                            stack.enter_context(torch.cuda.stream(capture_stream))
+
+                        def _cg_timer(
+                            fn: Callable[[], Any],
+                            dev: torch.device,
+                            _stream: torch.cuda.Stream | None = capture_stream,
+                        ) -> float:
+                            if _stream is None:
+                                return time_cuda_op_cudagraph(fn, dev)
+                            return time_cuda_op_cudagraph(
+                                fn, dev, capture_stream=_stream
+                            )
+
+                        ar_timer = _cg_timer
+
+                    ar_curve = calibrate_strategy_curve(
+                        op_kind="dma_ring_all_reduce",
+                        points=ar_points,
+                        candidates={b: ar_factory(b) for b in ("dma_ring", "nccl")},
+                        key_fields=ar_key_fields,
+                        rank=rank,
+                        world_size=ws,
+                        device=self.device,
+                        tune_group=tune_group,
+                        cache_file=cache_file,
+                        timer=ar_timer,
+                    )
+                    if ar_curve is not None:
+                        curves["all_reduce"] = ar_curve
         finally:
             buffers.clear()
         self.curves = curves
