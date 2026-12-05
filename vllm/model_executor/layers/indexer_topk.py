@@ -11,6 +11,9 @@ import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.logger import init_logger
+from vllm.model_executor.kernels.attention.dsa.indexer_layout import (
+    sanitize_ragged_logits,
+)
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import has_flashinfer, has_flashinfer_topk_varlen_gvr2
 from vllm.v1.worker.workspace import current_workspace_manager
@@ -451,12 +454,10 @@ class SparseIndexerTopk(torch.nn.Module):
             from flashinfer.topk import TopKTieBreak, top_k_ragged_transform
 
             # FlashInfer compares radix keys: rank NaNs last and tie signed zeros.
-            scores = torch.nan_to_num(
-                logits, nan=-torch.inf, posinf=torch.inf, neginf=-torch.inf
-            ).add_(0.0)
+            scores = sanitize_ragged_logits(logits, row_starts, row_ends)
             lengths = row_ends if row_starts is None else row_ends - row_starts
             indices = top_k_ragged_transform(
-                scores.contiguous(),
+                scores,
                 torch.zeros_like(row_ends),
                 lengths.contiguous(),
                 topk_tokens,

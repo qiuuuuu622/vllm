@@ -31,6 +31,7 @@ from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import 
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
+    UnquantizedEmbeddingMethod,
 )
 from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
@@ -92,6 +93,23 @@ class DSparkMarkovHead(nn.Module):
     ) -> torch.Tensor:
         """Vocab-size transition bias from a Markov embedding ([B, r] -> [B, V])."""
         return logits_processor(self.markov_w2, markov_embed)
+
+    def bias_weight(self, logits_processor: LogitsProcessor) -> torch.Tensor | None:
+        """The `[vocab, rank]` weight of `bias` when it is a plain unquantized
+        product (for vocab-sharded Markov sampling), else None."""
+        head = self.markov_w2
+        weight = head.weight
+        if (
+            not isinstance(head.quant_method, UnquantizedEmbeddingMethod)
+            or not isinstance(weight, torch.Tensor)
+            or weight.dim() != 2
+            or logits_processor.scale != 1.0
+            or logits_processor.soft_cap is not None
+            or logits_processor.logits_as_input
+            or logits_processor.head_dtype not in (None, weight.dtype)
+        ):
+            return None
+        return weight
 
     def apply_bias_gathered(
         self,
@@ -295,6 +313,12 @@ class Qwen3DSparkForCausalLM(DFlashQwen3ForCausalLM):
 
     def markov_bias(self, markov_embed: torch.Tensor) -> torch.Tensor:
         return self.model.markov_head.bias(markov_embed, self.logits_processor)
+
+    def markov_bias_weight(self) -> torch.Tensor | None:
+        head = self.model.markov_head
+        if not isinstance(head, DSparkMarkovHead):
+            return None
+        return head.bias_weight(self.logits_processor)
 
     def apply_markov_bias_gathered(
         self,

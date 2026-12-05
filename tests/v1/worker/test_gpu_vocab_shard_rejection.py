@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for vocab-sharded speculative rejection sampling and fallback paths."""
 
+import ast
+import inspect
 from types import SimpleNamespace
 from unittest import mock
 
@@ -341,3 +343,142 @@ def test_sampler_fallback_gating_rules(monkeypatch):
 
     monkeypatch.setattr(s, "get_logprobs_dims", lambda _idx: (5, 0))
     assert not s.can_sample_vocab_sharded(idx)
+
+
+def test_vocab_shard_rejection_kernels_no_eager_boolop_load():
+    """Guard against Triton's non-short-circuiting BoolOp on dynamic scalars.
+
+    In Triton, `a or tl.load(...)` evaluates `tl.load(...)` unconditionally
+    when `a` is a dynamic scalar (not `tl.constexpr`). Putting
+    `tl.load(draft_sampled_ptr + logit_idx + 1)` inside the same `or` as
+    `_is_bonus_logit(...)` caused a 4-byte OOB read past `draft_sampled` at
+    `logit_idx == num_logits - 1` (exposing `CUDA_ERROR_ILLEGAL_ADDRESS` when
+    `num_logits * 4` is a multiple of PyTorch's 512B allocator block size, e.g.
+    `C=32, K=3 -> num_logits=128`).
+    """
+    from vllm.v1.worker.gpu.spec_decode import (
+        vocab_shard_rejection_kernels,
+        vocab_shard_resample_kernels,
+        vocab_shard_stats_kernels,
+    )
+
+    for mod in (
+        vocab_shard_rejection_kernels,
+        vocab_shard_stats_kernels,
+        vocab_shard_resample_kernels,
+    ):
+        tree = ast.parse(inspect.getsource(mod))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.FunctionDef) or not any(
+                "jit" in ast.unparse(d) for d in node.decorator_list
+            ):
+                continue
+            for sub in ast.walk(node):
+                if not isinstance(sub, ast.BoolOp):
+                    continue
+                for val in sub.values[1:]:
+                    expr = ast.unparse(val)
+                    assert "tl.load" not in expr and "tl.store" not in expr, (
+                        f"{mod.__name__}.{node.name}:{sub.lineno} places "
+                        f"memory op inside non-short-circuiting Triton BoolOp: "
+                        f"{ast.unparse(sub)}"
+                    )
+
+    # Specifically verify _sharded_block_residual_mass_kernel masks its
+    # `draft_sampled_ptr + logit_idx + 1` lookahead load.
+    kernel = vocab_shard_rejection_kernels._sharded_block_residual_mass_kernel
+    src = inspect.getsource(getattr(kernel, "fn", kernel))
+    fn_tree = ast.parse(src)
+    lookahead_loads = [
+        call
+        for call in ast.walk(fn_tree)
+        if isinstance(call, ast.Call)
+        and ast.unparse(call.func) == "tl.load"
+        and call.args
+        and "draft_sampled_ptr" in ast.unparse(call.args[0])
+    ]
+    assert len(lookahead_loads) == 1
+    kw_names = {kw.arg for kw in lookahead_loads[0].keywords}
+    assert "mask" in kw_names
+
+
+@requires_cuda
+@pytest.mark.parametrize("b_size,k_spec,max_k", [(32, 3, 5), (64, 3, 5)])
+def test_sharded_block_rejection_512b_aligned_boundary(
+    b_size: int, k_spec: int, max_k: int
+):
+    """Reproduce B300 C=32, K=3, max_k=5 (`num_logits=128`, 512B-aligned
+    `draft_sampled`) with block verification + vocab-sharded draft logits."""
+    torch.manual_seed(73)
+    tp_size, org_vocab = 8, 8192
+    m_total = b_size * (k_spec + 1)
+    assert (m_total * 4) % 512 == 0
+    infos, sw = make_shard_infos(org_vocab, tp_size)
+
+    raw_target = (
+        torch.randn(m_total, org_vocab, dtype=torch.float32, device=DEVICE) * 2.5
+    )
+    raw_target[:, :8] += torch.linspace(12.0, 8.0, 8, device=DEVICE)
+    draft_full = torch.randn(
+        b_size, max_k, org_vocab, dtype=torch.float32, device=DEVICE
+    )
+    draft_full[:, :k_spec, :] = (
+        raw_target.view(b_size, k_spec + 1, org_vocab)[:, :k_spec, :]
+        + 0.25 * draft_full[:, :k_spec, :]
+    )
+    draft_full = draft_full.to(torch.bfloat16)
+
+    idx_m = torch.arange(b_size, dtype=torch.int32, device=DEVICE)
+    cu = torch.arange(0, m_total + 1, k_spec + 1, dtype=torch.int32, device=DEVICE)
+    exp_idx = idx_m.repeat_interleave(k_spec + 1)
+    exp_pos = torch.arange(k_spec + 1, dtype=torch.int32, device=DEVICE).repeat(b_size)
+    pos = torch.arange(m_total, dtype=torch.int64, device=DEVICE) + 1024
+    temp = torch.full((b_size,), 1.0, dtype=torch.float32, device=DEVICE)
+    seeds = torch.arange(100, 100 + b_size, dtype=torch.int64, device=DEVICE)
+    draft_sampled = torch.randint(0, 8, (m_total,), dtype=torch.int32, device=DEVICE)
+
+    ref_dc = DraftLogitsCache.__new__(DraftLogitsCache)
+    ref_dc.row_mapping = None
+    ref_dc.values = draft_full
+    ref_s, ref_n = rejection_sample(
+        raw_target,
+        ref_dc,
+        draft_sampled,
+        cu,
+        pos,
+        idx_m,
+        exp_idx,
+        exp_pos,
+        temp,
+        seeds,
+        max_k,
+        use_block_verification=True,
+    )
+
+    t_sh = shard_logits(raw_target, infos, sw)
+    sh_dcs = _make_sharded_draft_caches(draft_full, infos, sw)
+    res = run_tp_sim(
+        tp_size,
+        lambda r: sharded_rejection_sample(
+            t_sh[r],
+            sh_dcs[r],
+            draft_sampled,
+            cu,
+            pos,
+            idx_m,
+            exp_idx,
+            exp_pos,
+            temp,
+            seeds,
+            max_k,
+            infos[r],
+            use_block_verification=True,
+        ),
+        extra_modules=(vocab_shard_rejection,),
+    )
+    torch.accelerator.synchronize()
+    for got_s, got_n in res:
+        assert torch.equal(got_n, ref_n)
+        for req in range(b_size):
+            n = int(ref_n[req].item())
+            assert torch.equal(got_s[req, :n], ref_s[req, :n])

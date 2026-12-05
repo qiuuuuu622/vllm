@@ -139,6 +139,7 @@ class SpecializedQwen3DSparkForCausalLM(Qwen3DSparkForCausalLM):
     of `Qwen3DSparkForCausalLM` (`model.register`). Same weights and names."""
 
     model_cls = SpecializedQwen3DSparkModel
+    supports_narrow_draft_block = True
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)
@@ -153,11 +154,19 @@ class SpecializedQwen3DSparkForCausalLM(Qwen3DSparkForCausalLM):
 
         return draft_logits(self, hidden_states)
 
+    def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        from .linears import draft_logits_local
+
+        return draft_logits_local(self, hidden_states)
+
     def sample_sequential(self, speculator, num_reqs, head_hidden) -> bool:
         """The speculator asks the model for its own Markov sampling first."""
         from .markov import sample_sequential as fused
 
         return fused(speculator, self, num_reqs, head_hidden)
+
+    sample_sequential.supports_narrow_draft_block = True  # type: ignore[attr-defined]
+    sample_sequential.supports_vocab_sharded = True  # type: ignore[attr-defined]
 
     def process_weights_after_loading(self) -> None:
         super().process_weights_after_loading()
