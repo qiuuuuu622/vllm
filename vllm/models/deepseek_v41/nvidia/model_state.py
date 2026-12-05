@@ -19,6 +19,7 @@ from vllm.distributed.parallel_state import (
 )
 from vllm.forward_context import BatchDescriptor, DPMetadata, create_forward_context
 from vllm.models.common.ops.sequence_parallel import sp_shard
+from vllm.models.deepseek_v41.compressor import CompressorMetadataBuilder
 from vllm.models.deepseek_v41.decoder_replay_layers import (
     DecoderReplayLayers,
     ReplayBatch,
@@ -32,6 +33,7 @@ from vllm.models.deepseek_v41.sparse_mla import (
 )
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_mapping
+from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadataBuilder
 from vllm.v1.attention.backends.mla.sparse_swa import (
     DeepseekSparseSWAMetadata,
     DeepseekSparseSWAMetadataBuilder,
@@ -237,20 +239,22 @@ class ReplayAttnMetadata(ModelSpecificAttnMetadata):
 
 class TokenParallelAttnMetadata(ModelSpecificAttnMetadata):
     """Hands the token-parallel builders the metadata of every rank's rows
-    that each rank can compute itself (the positions and the compressed slot
-    mappings, which the builders would gather otherwise), and the batch's
-    replay starts."""
+    that each rank can compute itself (the positions, compressed slot
+    mappings, and compressor chunk-linking keys, which the builders would
+    gather otherwise), and the batch's replay starts."""
 
     def __init__(
         self,
         replay_start: torch.Tensor | None,
         cache_positions: torch.Tensor,
         cache_slot_mappings: dict[int, torch.Tensor],
+        compressor_links: dict[int, tuple[torch.Tensor, int]] | None = None,
     ) -> None:
         self.replay_start = replay_start
         self.cache_positions = cache_positions
         # By builder id.
         self.cache_slot_mappings = cache_slot_mappings
+        self.compressor_links = {} if compressor_links is None else compressor_links
 
     def get_extra_attn_kwargs(
         self, attn_metadata_builder: Any, num_reqs: int
@@ -260,6 +264,12 @@ class TokenParallelAttnMetadata(ModelSpecificAttnMetadata):
             if self.replay_start is not None:
                 kwargs["replay_start"] = self.replay_start[:num_reqs]
             return kwargs
+        if isinstance(attn_metadata_builder, CompressorMetadataBuilder):
+            link = self.compressor_links.get(id(attn_metadata_builder))
+            if link is not None:
+                all_keys, num_rows = link
+                return {"pcp_all_keys": all_keys, "pcp_num_rows": num_rows}
+            return {}
         slot_mapping = self.cache_slot_mappings.get(id(attn_metadata_builder))
         return {} if slot_mapping is None else {"cache_slot_mapping": slot_mapping}
 
@@ -272,24 +282,34 @@ def token_parallel_cache_slot_mappings(
     slot_mappings: torch.Tensor,
 ) -> dict[int, torch.Tensor]:
     """By builder id, the compressed slot mappings of every rank's rows
-    (`slot_mappings`, padded to the ranks' shards) that the compressed-KV
-    builders write: one kernel over the whole batch per KV cache group and
-    ratio, the same values the ranks' shards would gather."""
+    (`slot_mappings`, padded to the ranks' shards) that the compressed-KV and
+    compressed-indexer builders write: one kernel over the whole batch per KV
+    cache group and ratio, the same values the ranks' shards would gather."""
     by_builder: dict[int, torch.Tensor] = {}
-    by_key: dict[tuple[int, int, int], torch.Tensor] = {}
+    by_key: dict[tuple[int, int, int, int, int], torch.Tensor] = {}
     num_reqs = input_batch.num_reqs_after_padding
     for group_idx, groups in enumerate(attn_groups):
         for attn_group in groups_with_metadata_builders(groups):
             builder = attn_group.get_metadata_builder(ubatch_idx)
             if (
-                not isinstance(builder, DeepseekV4SparseMLAMetadataBuilder)
+                not isinstance(
+                    builder,
+                    (
+                        DeepseekV4SparseMLAMetadataBuilder,
+                        DeepseekV32IndexerMetadataBuilder,
+                    ),
+                )
                 or builder.compress_ratio <= 1
             ):
                 continue
+            dcp_world_size = int(getattr(builder, "dcp_world_size", 1))
+            cp_interleave = int(getattr(builder, "cp_kv_cache_interleave_size", 1))
             key = (
                 group_idx,
                 builder.compress_ratio,
                 int(builder.kv_cache_spec.num_states),
+                dcp_world_size,
+                cp_interleave,
             )
             if key not in by_key:
                 by_key[key] = get_compressed_slot_mapping(
@@ -300,8 +320,91 @@ def token_parallel_cache_slot_mappings(
                     block_tables[group_idx][:num_reqs].clamp(min=0),
                     key[2],
                     key[1],
+                    dcp_world_size=dcp_world_size,
+                    cp_interleave=cp_interleave,
                 )
             by_builder[id(builder)] = by_key[key]
+    return by_builder
+
+
+def token_parallel_compressor_links(
+    attn_groups: list[list[AttentionGroup]],
+    ubatch_idx: int,
+    query_start_loc: np.ndarray,
+    num_tokens: int,
+    num_padded: int,
+    tp_size: int,
+    block_tables: tuple[torch.Tensor, ...],
+    cache_positions: torch.Tensor,
+) -> dict[int, tuple[torch.Tensor, int]]:
+    """By builder id, `(all_keys, num_rows)` for every `CompressorMetadataBuilder`
+    in token-parallel mode, computed locally from the batch's full block table
+    and positions so `_link_pcp_chunks` skips its key all-gather and sizes the
+    runtime `prev_rows` tail gather to `num_rows` instead of `2 * max_num_seqs`."""
+    if tp_size <= 1:
+        return {}
+    targets: list[tuple[int, CompressorMetadataBuilder]] = []
+    for group_idx, groups in enumerate(attn_groups):
+        for attn_group in groups_with_metadata_builders(groups):
+            builder = attn_group.get_metadata_builder(ubatch_idx)
+            if isinstance(builder, CompressorMetadataBuilder) and builder.pcp_size > 1:
+                targets.append((group_idx, builder))
+    if not targets:
+        return {}
+
+    shards = [
+        token_parallel_shard(query_start_loc, num_tokens, num_padded, tp_size, rank)
+        for rank in range(tp_size)
+    ]
+    shard = shards[0][3]
+    if shard <= 0:
+        return {}
+    num_rows = min(shard, max(selected.size for selected, _, _, _ in shards))
+    device = cache_positions.device
+
+    by_tail: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+    by_key: dict[tuple[int, int], tuple[torch.Tensor, int]] = {}
+    by_builder: dict[int, tuple[torch.Tensor, int]] = {}
+    for group_idx, builder in targets:
+        tail_size = int(builder.tail_size)
+        if tail_size not in by_tail:
+            req_idx = np.zeros((tp_size, num_rows, tail_size), dtype=np.int64)
+            tok_idx = np.zeros((tp_size, num_rows, tail_size), dtype=np.int64)
+            valid = np.zeros((tp_size, num_rows, tail_size), dtype=bool)
+            offsets = np.arange(tail_size, dtype=np.int64)
+            for rank, (selected, local_lens, _, _) in enumerate(shards):
+                n = min(selected.size, num_rows)
+                if n == 0:
+                    continue
+                local_qsl = np.zeros(n + 1, dtype=np.int64)
+                np.cumsum(local_lens[:n], out=local_qsl[1:])
+                starts = local_qsl[:-1]
+                ends = local_qsl[1:]
+                nonempty = ends > starts
+                last = np.maximum(ends - 1, 0)
+                local_toks = last[:, None] - offsets[None, :]
+                mask = nonempty[:, None] & (local_toks >= starts[:, None])
+                req_idx[rank, :n] = selected[:n, None]
+                tok_idx[rank, :n] = rank * shard + np.maximum(local_toks, 0)
+                valid[rank, :n] = mask
+            req_gpu = torch.from_numpy(req_idx).to(device, non_blocking=True)
+            tok_gpu = torch.from_numpy(tok_idx).to(device, non_blocking=True)
+            valid_gpu = torch.from_numpy(valid).to(device, non_blocking=True)
+            by_tail[tail_size] = (
+                req_gpu,
+                cache_positions[tok_gpu].to(torch.int64),
+                valid_gpu,
+            )
+
+        key = (group_idx, tail_size)
+        if key not in by_key:
+            req_gpu, pos_gpu, valid_gpu = by_tail[tail_size]
+            blocks = block_tables[group_idx][req_gpu, 0].to(torch.int64)
+            all_keys = torch.where(
+                valid_gpu & (blocks > 0), (blocks << 32) | pos_gpu, -1
+            ).flatten()
+            by_key[key] = (all_keys, num_rows)
+        by_builder[id(builder)] = by_key[key]
     return by_builder
 
 
@@ -846,6 +949,10 @@ class DeepseekV41ModelState(DefaultModelState):
                 j: self.mm_prefix_ranges.get(input_batch.req_ids[i], [])
                 for j, i in enumerate(selected)
             }
+        cache_positions = torch.nn.functional.pad(
+            input_batch.positions[: input_batch.num_tokens_after_padding],
+            (0, tp_size * shard - input_batch.num_tokens_after_padding),
+        )
         metadata = build_attn_metadata(
             attn_groups=self._token_parallel_attn_groups,
             num_reqs=selected.size,
@@ -874,16 +981,23 @@ class DeepseekV41ModelState(DefaultModelState):
             ubatch_idx=ubatch_idx,
             model_specific_attn_metadata=TokenParallelAttnMetadata(
                 None if replay_start is None else replay_start[selected_gpu],
-                torch.nn.functional.pad(
-                    input_batch.positions[: input_batch.num_tokens_after_padding],
-                    (0, tp_size * shard - input_batch.num_tokens_after_padding),
-                ),
+                cache_positions,
                 token_parallel_cache_slot_mappings(
                     self._token_parallel_attn_groups,
                     ubatch_idx,
                     input_batch,
                     block_tables,
                     padded_slot_mappings,
+                ),
+                token_parallel_compressor_links(
+                    self._token_parallel_attn_groups,
+                    ubatch_idx,
+                    input_batch.query_start_loc_np[: num_reqs + 1],
+                    num_tokens,
+                    input_batch.num_tokens_after_padding,
+                    tp_size,
+                    block_tables,
+                    cache_positions,
                 ),
             ),
         )

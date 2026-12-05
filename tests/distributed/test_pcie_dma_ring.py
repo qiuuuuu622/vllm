@@ -1987,3 +1987,87 @@ def test_ring_all_reduce_calibration_uses_cudagraph_timer_and_alignment(
     assert entry["key"]["op_kind"] == "dma_ring_all_reduce"
     assert entry["key"]["timing_mode"] == "cudagraph"
     assert entry["key"]["ar_codec"] == "i8"
+
+
+def test_ring_calibration_reprobes_isolated_outlier_and_keys_sharded_topology(
+    tmp_path,
+) -> None:
+    """Transient single-point calibration spikes heal via lockstep confirmation
+    rounds, genuine interior dips stay preserved, and sharded cache keys include
+    `topology_mode` and `hier_auto_max_wire_bytes`."""
+    ws = 8
+    hidden = 5120
+    ring, _ = _fake_dma_ring(ws, sharded_min_bytes=2 << 20)
+    ring.runtime = SimpleNamespace(
+        topology_mode="hierarchical", _hier_auto_max_wire_bytes=6 << 20
+    )
+
+    pts = ring.calibration_points(hidden, 8192)
+    assert len(pts) >= 5
+    spike_pt = pts[-2]
+    dip_pt = pts[1]
+    seen_counts: dict[tuple[str, int], int] = {}
+    latency_us: dict[str, float] = {}
+
+    def _make_ring_op(op_name: str):
+        def _run(inp: torch.Tensor, out: torch.Tensor | None = None):
+            assert out is not None
+            nbytes = max(inp.numel(), out.numel()) * 2
+            k = (op_name, nbytes)
+            seen_counts[k] = seen_counts.get(k, 0) + 1
+            if op_name == "all_gather" and nbytes == spike_pt and seen_counts[k] == 1:
+                # One-off startup jitter spike on pass 1 only.
+                latency_us["last"] = 2500.0
+            elif op_name == "all_gather" and nbytes == dip_pt:
+                # Genuine physical dip: stays slower across all confirmation rounds.
+                latency_us["last"] = 900.0
+            else:
+                latency_us["last"] = 100.0
+            return out
+
+        return _run
+
+    def _nccl_op(out: torch.Tensor, inp: torch.Tensor) -> None:
+        latency_us["last"] = 500.0
+
+    ring.all_gather = _make_ring_op("all_gather")  # type: ignore[method-assign]
+    ring.reduce_scatter = _make_ring_op("reduce_scatter")  # type: ignore[method-assign]
+    pynccl = Mock(disabled=False)
+    pynccl.all_gather.side_effect = _nccl_op
+    pynccl.reduce_scatter.side_effect = _nccl_op
+
+    def timer(fn, _dev):
+        fn()
+        return latency_us["last"]
+
+    cache = tmp_path / "pcie_dma_ring_sharded.json"
+    ring.calibrate(pynccl, None, 0, cache, row_numel=hidden, max_rows=8192, timer=timer)
+
+    ag_curve = ring.curves["all_gather"]
+    # Transient outlier at spike_pt was re-probed (3 total trials) and healed!
+    assert seen_counts[("all_gather", spike_pt)] == 3
+    assert ag_curve.lookup(spike_pt) == "dma_ring"
+    # Genuine dip at dip_pt was re-probed (3 total trials) and stayed nccl!
+    assert seen_counts[("all_gather", dip_pt)] == 3
+    assert ag_curve.lookup(dip_pt) == "nccl"
+    # Monotonic reduce_scatter curve took zero extra confirmation probes.
+    assert all(seen_counts[("reduce_scatter", p)] == 1 for p in pts)
+
+    raw = json.loads(cache.read_text(encoding="utf-8"))
+    assert len(raw) == 2
+    for entry in raw.values():
+        assert entry["key"]["topology_mode"] == "hierarchical"
+        assert entry["key"]["hier_auto_max_wire_bytes"] == 6 << 20
+
+    # Changing hier_auto_max_wire_bytes misses the old cache and re-calibrates.
+    ring2, _ = _fake_dma_ring(ws, sharded_min_bytes=2 << 20)
+    ring2.runtime = SimpleNamespace(
+        topology_mode="hierarchical", _hier_auto_max_wire_bytes=12 << 20
+    )
+    ring2.all_gather = _make_ring_op("all_gather")  # type: ignore[method-assign]
+    ring2.reduce_scatter = _make_ring_op("reduce_scatter")  # type: ignore[method-assign]
+    ring2.calibrate(
+        pynccl, None, 0, cache, row_numel=hidden, max_rows=8192, timer=timer
+    )
+    raw_after = json.loads(cache.read_text(encoding="utf-8"))
+    assert len(raw_after) == 4

@@ -66,10 +66,16 @@ class HopperIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
         common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
+        cache_slot_mapping: torch.Tensor | None = None,
     ) -> DeepseekV32IndexerMetadata:
         """The stock metadata, whose prefill rows split when their scoring
         work is large enough."""
-        metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
+        metadata = super().build(
+            common_prefix_len,
+            common_attn_metadata,
+            fast_build,
+            cache_slot_mapping=cache_slot_mapping,
+        )
         prefill = metadata.prefill
         tp_size = self.vllm_config.parallel_config.tensor_parallel_size
         if prefill is None or not prefill_row_sharding_supported(
