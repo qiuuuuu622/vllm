@@ -155,7 +155,7 @@ def test_attn_res(
     assert actual.is_contiguous()
 
 
-@pytest.mark.parametrize("num_tokens", [65, 113, 193, 297, 1152])
+@pytest.mark.parametrize("num_tokens", [65, 113, 128, 193, 297, 1152])
 @pytest.mark.parametrize("num_blocks", range(MAX_BLOCKS + 1))
 @pytest.mark.parametrize("has_output_norm", [False, True])
 def test_sm100_attn_res_identical_rows(num_tokens, num_blocks, has_output_norm):
@@ -243,15 +243,16 @@ def test_attn_res_block_counts(num_blocks: int):
     torch.testing.assert_close(actual, expected, atol=8e-2, rtol=3e-2)
 
 
-def test_sm100_attn_res_graph_orders_residual_bank_updates():
+@pytest.mark.parametrize("num_tokens", [128, 193])
+def test_sm100_attn_res_graph_orders_residual_bank_updates(num_tokens: int):
     if not current_platform.is_device_capability_family(100) or not hasattr(
         torch.ops._C, "kimi_k3_attn_res"
     ):
         pytest.skip("native AttnRes requires an SM100 build")
 
     torch.manual_seed(23)
-    initial_prefix = _randn_with_row_padding(193, HIDDEN_SIZE)
-    initial_blocks = _randn_with_row_padding(193, MAX_BLOCKS, HIDDEN_SIZE)
+    initial_prefix = _randn_with_row_padding(num_tokens, HIDDEN_SIZE)
+    initial_blocks = _randn_with_row_padding(num_tokens, MAX_BLOCKS, HIDDEN_SIZE)
     prefix, blocks = initial_prefix.clone(), initial_blocks.clone()
     delta = torch.randn_like(prefix)
     norm_weight = torch.ones_like(prefix[0])
