@@ -12,8 +12,8 @@ hand-offs, sized to the CUDA Graph buckets split across the ranks.
 """
 
 import inspect
-from collections.abc import Iterable, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -30,6 +30,7 @@ from vllm.distributed.device_communicators.pcie_ipc_envelope import (
     TimerFn,
     calibrate_pcie_ipc_envelope,
     time_cuda_op,
+    time_cuda_op_cudagraph,
 )
 from vllm.distributed.device_communicators.pcie_transport import (
     PcieCollectiveRouter,
@@ -131,41 +132,112 @@ def _calibrate_collective_envelope(
         return lambda: workspace.all_gather(inp, out=out)
 
     router = PcieCollectiveRouter(world_size, dma_ring)
+    ar_min = getattr(dma_ring, "all_reduce_min_bytes", 0)
+    ar_dma_active = (
+        op_kind == "all_reduce"
+        and dma_ring is not None
+        and not getattr(dma_ring, "disabled", False)
+        and isinstance(ar_min, int)
+        and not isinstance(ar_min, bool)
+        and ar_min > 0
+    )
+    sharded_min = getattr(dma_ring, "sharded_min_bytes", 0)
+    sharded_dma_active = (
+        op_kind != "all_reduce"
+        and dma_ring is not None
+        and not getattr(dma_ring, "disabled", False)
+        and isinstance(sharded_min, int)
+        and not isinstance(sharded_min, bool)
+        and sharded_min > 0
+    )
 
     def _make_baseline(rows: int, width: int):
         if op_kind == "all_reduce":
             inp, out = _get_pair((rows, width), (rows, width))
+            if ar_dma_active and dma_ring is not None and dma_ring.should_use(inp):
+                return lambda: dma_ring.all_reduce(inp, out=out, use_eager_replay=False)
             return lambda: pynccl_comm.all_reduce(inp, out)
         if op_kind == "reduce_scatter":
             inp, out = _get_pair((world_size * rows, width), (rows, width))
-            if dma_ring is not None and router.use_dma(
-                inp, inp.numel(), "reduce_scatter", TransportContext.SM_FREE
+            if (
+                sharded_dma_active
+                and dma_ring is not None
+                and router.use_dma(
+                    inp, inp.numel(), "reduce_scatter", TransportContext.SM_FREE
+                )
             ):
                 return lambda: dma_ring.reduce_scatter(inp, out=out)
             return lambda: pynccl_comm.reduce_scatter(out, inp)
         inp, out = _get_pair((rows, width), (world_size * rows, width))
-        if dma_ring is not None and router.use_dma(
-            inp, out.numel(), "all_gather", TransportContext.SM_FREE
+        if (
+            sharded_dma_active
+            and dma_ring is not None
+            and router.use_dma(inp, out.numel(), "all_gather", TransportContext.SM_FREE)
         ):
             return lambda: dma_ring.all_gather(inp, out=out)
         return lambda: pynccl_comm.all_gather(out, inp)
 
+    use_cudagraph = op_kind == "all_reduce" and envelope_timer is None
+    baseline = (
+        dma_ring.dispatch_signature()
+        if (ar_dma_active or sharded_dma_active) and dma_ring is not None
+        else "nccl"
+    )
+    timing_mode = (
+        "cudagraph"
+        if (use_cudagraph or envelope_timer is time_cuda_op_cudagraph)
+        else None
+    )
+
     try:
-        return calibrate_pcie_ipc_envelope(
-            op_kind=op_kind,
-            widths_to_candidates=widths_to_candidates,
-            dtype=dtype,
-            world_size=world_size,
-            rank=rank,
-            device=device,
-            tune_group=tune_group,
-            tune_cache=tune_cache,
-            workspace=workspace,
-            make_ipc_fn=_make_ipc,
-            make_nccl_fn=_make_baseline,
-            timer=time_cuda_op if envelope_timer is None else envelope_timer,
-            baseline="nccl" if dma_ring is None else dma_ring.dispatch_signature(),
-        )
+        with ExitStack() as stack:
+            timer: TimerFn
+            if envelope_timer is not None:
+                timer = envelope_timer
+            elif use_cudagraph:
+                capture_stream: torch.cuda.Stream | None = None
+                if device.type == "cuda" and torch.cuda.is_available():
+                    curr = torch.cuda.current_stream(device)
+                    if curr == torch.cuda.default_stream(device):
+                        capture_stream = torch.cuda.Stream(device=device)
+                        capture_stream.wait_stream(curr)
+                    else:
+                        capture_stream = curr
+                    stack.enter_context(torch.cuda.stream(capture_stream))
+                    if workspace is not None and callable(
+                        getattr(workspace, "rebind_stream", None)
+                    ):
+                        stack.enter_context(_rebind_around(device, [workspace]))
+
+                def _cg_timer(
+                    fn: Callable[[], Any],
+                    dev: torch.device,
+                    _stream: torch.cuda.Stream | None = capture_stream,
+                ) -> float:
+                    if _stream is None:
+                        return time_cuda_op_cudagraph(fn, dev)
+                    return time_cuda_op_cudagraph(fn, dev, capture_stream=_stream)
+
+                timer = _cg_timer
+            else:
+                timer = time_cuda_op
+
+            return calibrate_pcie_ipc_envelope(
+                op_kind=op_kind,
+                widths_to_candidates=widths_to_candidates,
+                dtype=dtype,
+                world_size=world_size,
+                rank=rank,
+                device=device,
+                tune_group=tune_group,
+                tune_cache=tune_cache,
+                workspace=workspace,
+                make_ipc_fn=_make_ipc,
+                make_nccl_fn=_make_baseline,
+                timer=timer,
+                baseline=baseline,
+                timing_mode=timing_mode,
+            )
     finally:
         bufs.clear()
 
@@ -494,6 +566,7 @@ class FlashInferPcieIpcAllReduce:
                 workspace=workspace,
                 pynccl_comm=pynccl_comm,
                 envelope_timer=envelope_timer,
+                dma_ring=dma_ring,
             )
             self.ar_max_rows = {
                 w: dec.max_winning_rows for w, dec in self.ar_envelope.items()
@@ -1287,10 +1360,28 @@ def warmup_flashinfer_pcie_ipc(worker: "Worker") -> None:
         models.append(draft)
     dcp_shares_tp = _dcp_shares_tp_pcie_ipc(tp_group)
     pynccl_comm = communicator.pynccl_comm
-    # The all-gathers and reduce-scatters time against the ring where it runs.
+    # Collectives time against the DMA ring where the ring takes over.
     dma_ring = communicator.pcie_dma_ring
-    if dma_ring is not None and (dma_ring.disabled or dma_ring.sharded_min_bytes <= 0):
+    if dma_ring is not None and dma_ring.disabled:
         dma_ring = None
+    owns_dma_ring = getattr(communicator, "_owns_pcie_dma_ring", True)
+    ar_min = getattr(dma_ring, "all_reduce_min_bytes", 0)
+    sharded_min = getattr(dma_ring, "sharded_min_bytes", 0)
+    has_ar_dma = (
+        dma_ring is not None
+        and owns_dma_ring
+        and isinstance(ar_min, int)
+        and not isinstance(ar_min, bool)
+        and ar_min > 0
+    )
+    has_sharded_dma = (
+        dma_ring is not None
+        and isinstance(sharded_min, int)
+        and not isinstance(sharded_min, bool)
+        and sharded_min > 0
+    )
+    ar_dma_ring = dma_ring if (has_ar_dma or has_sharded_dma) else None
+    ag_dma_ring = dma_ring if has_sharded_dma else None
     if ar_comm is not None:
         rs_widths = dcp_reduce_scatter_widths(models, dtype) if dcp_shares_tp else set()
         ar_comm.setup(
@@ -1301,7 +1392,7 @@ def warmup_flashinfer_pcie_ipc(worker: "Worker") -> None:
             widths=all_reduce_widths(models),
             rs_widths=rs_widths,
             pynccl_comm=pynccl_comm,
-            dma_ring=dma_ring,
+            dma_ring=ar_dma_ring,
         )
     if ag_comm is not None:
         from vllm.config import CUDAGraphMode
@@ -1324,5 +1415,5 @@ def warmup_flashinfer_pcie_ipc(worker: "Worker") -> None:
                 include_dcp=dcp_shares_tp
             ),
             pynccl_comm=pynccl_comm,
-            dma_ring=dma_ring,
+            dma_ring=ag_dma_ring,
         )

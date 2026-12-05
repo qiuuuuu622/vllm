@@ -1012,3 +1012,277 @@ def test_rs_int8_envelope_calibrates_against_dma_ring_i8(monkeypatch, tmp_path):
     assert vs_ring.rs_codec == "int8"
     assert vs_ring.rs_max_rows[6144] == 64
     assert (tmp_path / "pcie_ipc_reducescatter_int8_tp_8_envelope.json").is_file()
+
+
+def test_ar_envelope_calibration_uses_cudagraph_timer_and_isolates_cache(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """AR envelope calibration uses `time_cuda_op_cudagraph` by default and keys
+    its cache with `timing_mode='cudagraph'` so stale eager entries never hit."""
+    import json
+
+    from vllm.distributed.device_communicators.pcie_ipc_envelope import (
+        calibrate_pcie_ipc_envelope,
+    )
+
+    monkeypatch.setattr(torch.accelerator, "synchronize", Mock())
+    monkeypatch.setattr(pcie_ipc, "_can_calibrate_against_pynccl", lambda *_: True)
+
+    latency_us: dict[str, float] = {}
+    ar_ws = Mock(supports=Mock(return_value=True))
+    ar_ws.all_reduce.side_effect = lambda inp, out=None: latency_us.__setitem__(
+        "last", 80.0 if inp.shape[0] <= 192 else 220.0
+    )
+    pynccl = Mock(disabled=False)
+    pynccl.all_reduce.side_effect = lambda inp, out: latency_us.__setitem__(
+        "last", 150.0
+    )
+
+    monkeypatch.setattr(
+        pcie_ipc,
+        "flashinfer_comm",
+        SimpleNamespace(PcieIpcAllReduceWorkspace=Mock(return_value=ar_ws)),
+    )
+
+    eager_calls = 0
+    cg_calls = 0
+
+    def _fail_eager(fn, dev):
+        nonlocal eager_calls
+        eager_calls += 1
+        raise AssertionError("AR calibration must not call eager time_cuda_op")
+
+    def _fake_cg(fn, dev, *, capture_stream=None):
+        nonlocal cg_calls
+        cg_calls += 1
+        fn()
+        return latency_us["last"]
+
+    monkeypatch.setattr(pcie_ipc, "time_cuda_op", _fail_eager)
+    monkeypatch.setattr(pcie_ipc, "time_cuda_op_cudagraph", _fake_cg)
+
+    ar_cache = tmp_path / "pcie_ipc_allreduce_tp_8.json"
+    # Seed a stale eager cache entry (no timing_mode) with a lower max_rows=64.
+    calibrate_pcie_ipc_envelope(
+        op_kind="all_reduce",
+        widths_to_candidates={5120: [8, 64, 128, 192, 256]},
+        dtype=torch.bfloat16,
+        world_size=8,
+        rank=0,
+        device=torch.device("cpu"),
+        tune_group=object(),
+        tune_cache=ar_cache,
+        workspace=ar_ws,
+        make_ipc_fn=lambda r, w: (
+            lambda: latency_us.__setitem__("s", 10.0 if r <= 64 else 90.0)
+        ),
+        make_nccl_fn=lambda r, w: lambda: latency_us.__setitem__("s", 50.0),
+        timer=lambda fn, _d: (fn(), latency_us["s"])[1],
+        baseline="nccl",
+    )
+
+    comm = _uninitialized_comm()
+    comm.world_size = 8
+    comm.device = torch.device("cpu")
+    comm.setup(
+        hidden_dim=5120,
+        dtype=torch.bfloat16,
+        capture_sizes=[8, 64, 128, 192, 256],
+        tune_cache=ar_cache,
+        pynccl_comm=pynccl,
+    )
+
+    assert eager_calls == 0
+    assert cg_calls > 0
+    assert comm.ar_max_rows == {5120: 192}
+
+    raw_cache = json.loads(envelope_cache_path(ar_cache).read_text(encoding="utf-8"))
+    cg_entries = [
+        v
+        for v in raw_cache.values()
+        if v.get("key", {}).get("timing_mode") == "cudagraph"
+    ]
+    assert len(cg_entries) == 1
+    assert cg_entries[0]["max_winning_rows"] == 192
+
+
+def test_ar_envelope_calibration_benchmarks_against_dma_ring_and_warmup_forwards(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """AR calibration compares IPC against `dma_ring.all_reduce` where the ring
+    runs, isolates cache keys per baseline, and `warmup_flashinfer_pcie_ipc`
+    forwards an AR-only DMA ring to `ar_comm.setup` (not `ag_comm.setup`)."""
+    from vllm.distributed import parallel_state
+
+    monkeypatch.setattr(torch.accelerator, "synchronize", Mock())
+    latency_us: dict[str, float] = {}
+
+    ar_ws = Mock(supports=Mock(return_value=True))
+    # IPC beats NCCL (600us) up to 256 rows, but loses to hierarchical DMA (140us)
+    # from 192 rows onward (192*5120*2 = 1.875 MiB).
+    ar_ws.all_reduce.side_effect = lambda inp, out=None: latency_us.__setitem__(
+        "last", 90.0 if inp.shape[0] <= 128 else 180.0
+    )
+    monkeypatch.setattr(
+        pcie_ipc,
+        "flashinfer_comm",
+        SimpleNamespace(PcieIpcAllReduceWorkspace=Mock(return_value=ar_ws)),
+    )
+
+    pynccl = Mock(disabled=False)
+    pynccl.all_reduce.side_effect = lambda inp, out: latency_us.__setitem__(
+        "last", 600.0
+    )
+
+    dma_calls: list[tuple[int, bool]] = []
+    ring = Mock(disabled=False, all_reduce_min_bytes=1572864, sharded_min_bytes=0)
+    ring.should_use.side_effect = lambda inp: inp.nbytes >= 1572864
+
+    def _ring_ar(inp, *, out=None, use_eager_replay=True):
+        assert out is not None and out.shape == inp.shape
+        dma_calls.append((inp.shape[0], use_eager_replay))
+        latency_us["last"] = 140.0
+        return out
+
+    ring.all_reduce.side_effect = _ring_ar
+    ring.dispatch_signature.return_value = "dma_ring:0::{}:ar=1572864:bf16:16777216"
+
+    def timer(fn, _dev):
+        fn()
+        return latency_us["last"]
+
+    def _calibrate(dma_ring):
+        comm = _uninitialized_comm()
+        comm.world_size = 8
+        comm.device = torch.device("cpu")
+        comm.setup(
+            hidden_dim=5120,
+            dtype=torch.bfloat16,
+            capture_sizes=[8, 64, 128, 192, 240, 288],
+            tune_cache=tmp_path / "pcie_ipc_allreduce_tp_8.json",
+            pynccl_comm=pynccl,
+            envelope_timer=timer,
+            dma_ring=dma_ring,
+        )
+        return comm.ar_max_rows[5120]
+
+    assert _calibrate(None) == 288
+    assert _calibrate(ring) == 128
+    assert dma_calls and all(not replay for _, replay in dma_calls)
+
+    # Verify warmup_flashinfer_pcie_ipc forwards an AR-only DMA ring to ar_comm
+    # (even with sharded_min_bytes=0) and keeps ag_comm's dma_ring as None.
+    ar_c, ag_c = Mock(disabled=False, world_size=8), Mock(disabled=False, world_size=8)
+    tp_comm = cuda_communicator.CudaCommunicator.__new__(
+        cuda_communicator.CudaCommunicator
+    )
+    tp_comm.fi_pcie_ipc_ar_comm = ar_c
+    tp_comm.fi_pcie_ipc_ag_comm = ag_c
+    tp_comm.pynccl_comm = pynccl
+    tp_comm.pcie_dma_ring = ring
+    tp_comm._owns_pcie_dma_ring = True
+
+    worker = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            compilation_config=SimpleNamespace(
+                cudagraph_capture_sizes=[8, 64, 128, 192], cudagraph_mode=None
+            )
+        ),
+        model_config=SimpleNamespace(
+            dtype=torch.bfloat16, get_hidden_size=lambda: 5120
+        ),
+        model_runner=SimpleNamespace(model=torch.nn.Linear(4, 4), speculator=None),
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.warmup.flashinfer_autotune_cache.flashinfer_autotune_root",
+        lambda: tmp_path,
+    )
+    monkeypatch.setattr(
+        parallel_state,
+        "get_tp_group",
+        lambda: SimpleNamespace(device_communicator=tp_comm, ranks=list(range(8))),
+    )
+    monkeypatch.setattr(parallel_state, "_DCP", None)
+
+    pcie_ipc.warmup_flashinfer_pcie_ipc(worker)
+    assert ar_c.setup.call_args.kwargs["dma_ring"] is ring
+    assert ag_c.setup.call_args.kwargs["dma_ring"] is None
+
+
+def test_ar_cudagraph_calibration_rebinds_workspace_onto_single_capture_stream(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """On CUDA, AR calibration enters one non-default capture stream and wraps
+    the workspace with `_rebind_around` so `_check_stream` stays happy across
+    all probes."""
+    default_stream = SimpleNamespace(name="default")
+    created_streams: list[Any] = []
+    seen_streams: list[Any] = []
+    rebind_events: list[str] = []
+
+    class _FakeStream:
+        def __init__(self, device=None):
+            self.device = device
+            self.waited: list[Any] = []
+            created_streams.append(self)
+
+        def wait_stream(self, other):
+            self.waited.append(other)
+
+    @contextmanager
+    def _fake_stream_ctx(s):
+        rebind_events.append("enter_stream")
+        try:
+            yield
+        finally:
+            rebind_events.append("exit_stream")
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda _d=None: "Fake-SM120")
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _d=None: default_stream)
+    monkeypatch.setattr(torch.cuda, "default_stream", lambda _d=None: default_stream)
+    monkeypatch.setattr(torch.cuda, "Stream", _FakeStream)
+    monkeypatch.setattr(torch.cuda, "stream", _fake_stream_ctx)
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda _d=None: None)
+    # Allocate CPU tensors even though device is cuda:0 for this mock test.
+    orig_zeros = torch.zeros
+    orig_empty = torch.empty
+    monkeypatch.setattr(
+        torch, "zeros", lambda *a, device=None, **kw: orig_zeros(*a, **kw)
+    )
+    monkeypatch.setattr(
+        torch, "empty", lambda *a, device=None, **kw: orig_empty(*a, **kw)
+    )
+
+    ws = Mock()
+    ws.rebind_stream.side_effect = lambda: rebind_events.append("rebind")
+    ws.all_reduce.side_effect = lambda inp, out=None: out
+    pynccl = Mock(disabled=False)
+    pynccl.all_reduce.side_effect = lambda inp, out: out
+
+    def _fake_cg(fn, dev, *, capture_stream=None):
+        seen_streams.append(capture_stream)
+        fn()
+        return 10.0
+
+    monkeypatch.setattr(pcie_ipc, "time_cuda_op_cudagraph", _fake_cg)
+
+    res = pcie_ipc._calibrate_collective_envelope(
+        op_kind="all_reduce",
+        widths_to_candidates={5120: [8, 64, 128]},
+        dtype=torch.bfloat16,
+        world_size=8,
+        rank=0,
+        device=torch.device("cuda:0"),
+        tune_group=object(),  # type: ignore[arg-type]
+        tune_cache=tmp_path / "pcie_ipc_allreduce_tp_8.json",
+        workspace=ws,
+        pynccl_comm=pynccl,
+        envelope_timer=None,
+    )
+    assert res[5120].max_winning_rows == 128
+    assert len(created_streams) == 1
+    assert created_streams[0].waited == [default_stream]
+    assert len(seen_streams) == 6  # 3 buckets x (ipc + nccl)
+    assert all(s is created_streams[0] for s in seen_streams)
+    assert rebind_events == ["enter_stream", "rebind", "rebind", "exit_stream"]

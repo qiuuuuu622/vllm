@@ -340,6 +340,9 @@ if TYPE_CHECKING:
     VLLM_STREAM_EMPTY_DELTAS: bool = False
     VLLM_SPARSE_MLA_SM120_DECODE_CHUNK: int = 0
     VLLM_ALLREDUCE_INT8_MIN_MB: int = 0
+    VLLM_AR_PCIE_DMA_MIN_MB: float = 0.0
+    VLLM_AR_PCIE_DMA_CODEC: str = "i8"
+    VLLM_PCIE_DMA_MAX_MB: int = 0
     VLLM_AG_RS_PCIE_DMA_MIN_MB: int = 0
     VLLM_AG_PCIE_DMA_DBO_MIN_KB: int = 0
     VLLM_RS_PCIE_DMA_CODEC: str = ""
@@ -2376,6 +2379,27 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ALLREDUCE_INT8_MIN_MB": lambda: int(
         os.getenv("VLLM_ALLREDUCE_INT8_MIN_MB", "0")
     ),
+    # Tensor-parallel all-reduces of at least this many MiB (bf16, float) go
+    # through the FlashInfer B12X PCIe DMA ring using VLLM_AR_PCIE_DMA_CODEC.
+    # Takes precedence over VLLM_ALLREDUCE_INT8_MIN_MB when set; 0 disables it
+    # (or falls back to VLLM_ALLREDUCE_INT8_MIN_MB when unset).
+    "VLLM_AR_PCIE_DMA_MIN_MB": lambda: float(
+        os.getenv("VLLM_AR_PCIE_DMA_MIN_MB", "0.0")
+    ),
+    # Wire codec for tensor-parallel all-reduce on the FlashInfer B12X PCIe DMA
+    # ring. "bf16" uses lossless BF16 transport (including 3-level hierarchical
+    # CE-DMA when active); "i8" (default) quantizes the all-gather phase;
+    # "i8_ring" quantizes both reduce-scatter and all-gather hops.
+    "VLLM_AR_PCIE_DMA_CODEC": env_with_choices(
+        "VLLM_AR_PCIE_DMA_CODEC",
+        "i8",
+        ["bf16", "i8", "i8_ring"],
+        case_sensitive=False,
+    ),
+    # Optional explicit cap in MiB for the FlashInfer B12X PCIe DMA ring slab.
+    # 0 auto-sizes from max_num_batched_tokens * hidden_size * 2 rounded up to
+    # the next power of two within [16, 256] MiB (256 MiB if config is absent).
+    "VLLM_PCIE_DMA_MAX_MB": lambda: int(os.getenv("VLLM_PCIE_DMA_MAX_MB", "0")),
     # Dim-0 BF16 reduce-scatters and all-gathers of the tensor-parallel group
     # (sequence-parallel hand-offs and, with one DP rank, sequence-parallel MoE)
     # whose gathered size is at least this many MiB run on the FlashInfer B12X

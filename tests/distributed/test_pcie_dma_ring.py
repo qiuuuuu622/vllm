@@ -1409,3 +1409,402 @@ def test_destroy_resets_pcie_router_before_tearing_down_dma_ring() -> None:
 
     assert comm.pcie.dma_ring is None
     assert not comm.pcie.enabled
+
+
+@pytest.mark.parametrize(
+    ("tokens", "hidden", "override_mb", "expected_bytes"),
+    [
+        (1024, 5120, 0, 16 << 20),  # Decode: 10 MiB -> 16 MiB
+        (64, 4096, 0, 16 << 20),  # Small decode floored at 16 MiB
+        (2048, 4096, 0, 16 << 20),  # Exact pow2 stays 16 MiB
+        (2048, 5120, 0, 32 << 20),  # 20 MiB -> 32 MiB
+        (16384, 5120, 0, 256 << 20),  # Prefill: 160 MiB -> 256 MiB
+        (32768, 8192, 0, 256 << 20),  # Capped at 256 MiB
+        (1024, 5120, 32, 32 << 20),  # Explicit env override
+        (16384, 5120, 8, 8 << 20),  # Explicit env override below floor
+        (None, 5120, 0, 256 << 20),  # Missing tokens -> 256 MiB fallback
+    ],
+)
+def test_resolve_pcie_dma_max_bytes(
+    tokens: int | None, hidden: int, override_mb: int, expected_bytes: int
+) -> None:
+    cfg = SimpleNamespace(
+        model_config=SimpleNamespace(get_hidden_size=lambda: hidden),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=tokens),
+    )
+    assert (
+        pcie_dma_ring.resolve_pcie_dma_max_bytes(cfg, max_mb_override=override_mb)
+        == expected_bytes
+    )
+
+
+def test_resolve_pcie_dma_max_bytes_fallbacks_and_validation() -> None:
+    assert pcie_dma_ring.resolve_pcie_dma_max_bytes(None) == 256 << 20
+    assert (
+        pcie_dma_ring.resolve_pcie_dma_max_bytes(
+            SimpleNamespace(model_config=None, scheduler_config=None)
+        )
+        == 256 << 20
+    )
+    assert (
+        pcie_dma_ring.resolve_pcie_dma_max_bytes(None, max_mb_override=64) == 64 << 20
+    )
+    with pytest.raises(ValueError, match="VLLM_PCIE_DMA_MAX_MB"):
+        pcie_dma_ring.resolve_pcie_dma_max_bytes(None, max_mb_override=-1)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (None, "i8"),
+        ("bf16", "bf16"),
+        ("BF16", "BF16"),
+        ("i8", "i8"),
+        ("I8", "I8"),
+        ("i8_ring", "i8_ring"),
+        ("I8_RING", "I8_RING"),
+    ],
+)
+def test_ar_pcie_dma_codec_env_valid_values(
+    monkeypatch: pytest.MonkeyPatch, raw: str | None, expected: str
+) -> None:
+    if raw is None:
+        monkeypatch.delenv("VLLM_AR_PCIE_DMA_CODEC", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_AR_PCIE_DMA_CODEC", raw)
+    actual = envs.VLLM_AR_PCIE_DMA_CODEC
+    assert actual == expected
+
+
+@pytest.mark.parametrize("bad", ["", "fp8", "i8_a2a", "mx_ring"])
+def test_ar_pcie_dma_codec_env_rejects_invalid(
+    monkeypatch: pytest.MonkeyPatch, bad: str
+) -> None:
+    monkeypatch.setenv("VLLM_AR_PCIE_DMA_CODEC", bad)
+    with pytest.raises(ValueError, match="VLLM_AR_PCIE_DMA_CODEC"):
+        _ = envs.VLLM_AR_PCIE_DMA_CODEC
+
+
+@pytest.mark.parametrize(
+    ("ar_min_mb", "legacy_mb", "ar_is_set", "expected_bytes"),
+    [
+        (0.0, 0, False, 0),
+        (0.0, 16, False, 16 << 20),
+        (1.5, 0, True, int(round(1.5 * (1 << 20)))),
+        (1.5, 16, True, int(round(1.5 * (1 << 20)))),
+        (1.5, 16, False, int(round(1.5 * (1 << 20)))),
+        (0.0, 16, True, 0),
+    ],
+)
+def test_resolve_pcie_dma_all_reduce_min_bytes_precedence(
+    ar_min_mb: float, legacy_mb: int, ar_is_set: bool, expected_bytes: int
+) -> None:
+    assert (
+        pcie_dma_ring.resolve_pcie_dma_all_reduce_min_bytes(
+            ar_min_mb, legacy_mb, ar_min_mb_is_set=ar_is_set
+        )
+        == expected_bytes
+    )
+
+
+def test_resolve_pcie_dma_all_reduce_min_bytes_rejects_negative() -> None:
+    with pytest.raises(ValueError, match="VLLM_AR_PCIE_DMA_MIN_MB"):
+        pcie_dma_ring.resolve_pcie_dma_all_reduce_min_bytes(-0.5, 16)
+
+
+@pytest.mark.parametrize(
+    ("ar_codec", "expected_fp8", "expected_align", "expected_label"),
+    [
+        ("bf16", None, 4 * 8, "BF16"),
+        ("i8", "i8", 4 * 128, "i8"),
+        ("i8_ring", "i8_ring", 4 * 128, "i8_ring"),
+    ],
+)
+def test_pcie_dma_ring_wires_ar_codec_and_alignment(
+    monkeypatch: pytest.MonkeyPatch,
+    ar_codec: str,
+    expected_fp8: str | None,
+    expected_align: int,
+    expected_label: str,
+) -> None:
+    import sys
+    import types
+
+    dma_calls: list[dict[str, Any]] = []
+    log_messages: list[str] = []
+
+    class FakeRuntime:
+        def __init__(self, **kwargs):
+            dma_calls.append(kwargs)
+            self.min_bytes = 0
+            self.topology_mode = "hierarchical"
+            self._hier_auto_max_wire_bytes = 6 << 20
+
+        def prepare_eager_replay(self, dtype, *, plan, extra_elements=()):
+            pass
+
+    class FakeSession:
+        def __init__(self, *, device, autotune):
+            pass
+
+        def prepare(self, reqs):
+            return Mock()
+
+        def capture(self):
+            return nullcontext()
+
+    fake_pcie = types.ModuleType("b12x.comm.pcie")
+    fake_pcie.is_supported = lambda dev: True  # type: ignore[attr-defined]
+    fake_pcie.DmaAllReduce = FakeRuntime  # type: ignore[attr-defined]
+    fake_pcie.query_from_runtime = lambda rt, surface, call: object()  # type: ignore[attr-defined]
+    fake_pcie.plan = lambda q, runtime: SimpleNamespace(  # type: ignore[attr-defined]
+        request=lambda name, prepare_call: object()
+    )
+    fake_comm = types.ModuleType("b12x.comm")
+    fake_comm.pcie = fake_pcie  # type: ignore[attr-defined]
+    fake_pcie_dma = types.ModuleType("b12x.comm.pcie.pcie_dma")
+    fake_pcie_dma.FP8_QUANT_BLOCK = 128  # type: ignore[attr-defined]
+    fake_pcie_dma.SUPPORTED_WORLD_SIZES = (2, 4, 6, 8, 10)  # type: ignore[attr-defined]
+    fake_prep = types.ModuleType("b12x.comm.pcie._dma_preparation")
+    fake_prep.prepared_call = lambda state, inp, out: object()  # type: ignore[attr-defined]
+    fake_preparation = types.ModuleType("b12x.preparation")
+    fake_preparation.PreparationSession = FakeSession  # type: ignore[attr-defined]
+    fake_b12x = types.ModuleType("b12x")
+    fake_b12x.comm = fake_comm  # type: ignore[attr-defined]
+    fake_b12x.preparation = fake_preparation  # type: ignore[attr-defined]
+
+    for mod_name, mod in (
+        ("b12x", fake_b12x),
+        ("b12x.comm", fake_comm),
+        ("b12x.comm.pcie", fake_pcie),
+        ("b12x.comm.pcie.pcie_dma", fake_pcie_dma),
+        ("b12x.comm.pcie._dma_preparation", fake_prep),
+        ("b12x.preparation", fake_preparation),
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, mod)
+
+    monkeypatch.setattr(dist, "get_world_size", lambda group: 4)
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda dev: None)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda device, priority: object())
+    monkeypatch.setattr(
+        pcie_dma_ring.logger,
+        "info_once",
+        lambda fmt, *args: log_messages.append(fmt % args),
+    )
+
+    min_bytes = int(round(1.5 * (1 << 20)))
+    ring = PcieDmaRing(
+        group=object(),  # type: ignore[arg-type]
+        device=_CPU,
+        all_reduce_min_bytes=min_bytes,
+        sharded_min_bytes=0,
+        max_bytes=16 << 20,
+        ar_codec=ar_codec,
+    )
+    assert not ring.disabled
+    assert len(dma_calls) == 1
+    assert dma_calls[0]["fp8"] == expected_fp8
+    assert dma_calls[0]["max_bytes"] == 16 << 20
+    assert "rs_fp8" not in dma_calls[0]
+    assert ring.ar_codec == ar_codec
+    assert ring.alignment == expected_align
+    assert any(f"{expected_label} all-reduce >= 1.5 MiB" in m for m in log_messages)
+    assert f":ar={min_bytes}:{ar_codec}:{16 << 20}:hierarchical:{6 << 20}" in (
+        ring.dispatch_signature()
+    )
+
+    # 8-elem/shard aligned (not 128-elem/shard aligned): only bf16 accepts it.
+    eight_aligned = torch.zeros(786432 + 32, dtype=torch.bfloat16)
+    assert ring.should_use(eight_aligned) is (ar_codec == "bf16")
+    # 128-elem/shard aligned >= 1.5 MiB: all codecs accept it.
+    quant_aligned = torch.zeros(786432, dtype=torch.bfloat16)
+    assert ring.should_use(quant_aligned) is True
+
+
+def test_pcie_dma_ring_rejects_invalid_ar_codec(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(dist, "get_world_size", lambda group: 4)
+    with pytest.raises(ValueError, match="Unsupported PCIe DMA all-reduce codec"):
+        PcieDmaRing(
+            group=object(),  # type: ignore[arg-type]
+            device=_CPU,
+            all_reduce_min_bytes=1 << 20,
+            sharded_min_bytes=0,
+            max_bytes=16 << 20,
+            ar_codec="fp8_ring",
+        )
+
+
+@pytest.mark.parametrize(
+    (
+        "tokens",
+        "hidden",
+        "ar_min_env",
+        "legacy_mb",
+        "ar_codec",
+        "max_mb_override",
+        "expect_created",
+        "expected_min_bytes",
+        "expected_max_bytes",
+        "expected_codec",
+    ),
+    [
+        # Decode tight sizing + lossless BF16 + float MiB threshold
+        (1024, 5120, "1.5", 0, "bf16", 0, True, 1572864, 16 << 20, "bf16"),
+        # Prefill legacy INT8 backward compatibility
+        (16384, 5120, None, 16, "i8", 0, True, 16 << 20, 256 << 20, "i8"),
+        # Generic threshold overrides legacy threshold
+        (1024, 5120, "1.0", 16, "i8_ring", 0, True, 1 << 20, 16 << 20, "i8_ring"),
+        # Explicit env max_mb override
+        (1024, 5120, "1.0", 0, "bf16", 32, True, 1 << 20, 32 << 20, "bf16"),
+        # Missing vllm_config falls back to 256 MiB
+        (None, None, "1.0", 0, "bf16", 0, True, 1 << 20, 256 << 20, "bf16"),
+        # Explicit VLLM_AR_PCIE_DMA_MIN_MB=0 disables even if legacy INT8 is set
+        (1024, 5120, "0", 16, "i8", 0, False, 0, 0, ""),
+    ],
+)
+def test_cuda_communicator_pcie_dma_max_bytes_codec_and_min_mb_precedence(
+    monkeypatch: pytest.MonkeyPatch,
+    tokens: int | None,
+    hidden: int | None,
+    ar_min_env: str | None,
+    legacy_mb: int,
+    ar_codec: str,
+    max_mb_override: int,
+    expect_created: bool,
+    expected_min_bytes: int,
+    expected_max_bytes: int,
+    expected_codec: str,
+) -> None:
+    if ar_min_env is None:
+        monkeypatch.delenv("VLLM_AR_PCIE_DMA_MIN_MB", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_AR_PCIE_DMA_MIN_MB", ar_min_env)
+    monkeypatch.setenv("VLLM_ALLREDUCE_INT8_MIN_MB", str(legacy_mb))
+    monkeypatch.setenv("VLLM_AR_PCIE_DMA_CODEC", ar_codec)
+    monkeypatch.setenv("VLLM_PCIE_DMA_MAX_MB", str(max_mb_override))
+    monkeypatch.setenv("VLLM_AG_RS_PCIE_DMA_MIN_MB", "0")
+    monkeypatch.setenv("VLLM_AG_PCIE_DMA_DBO_MIN_KB", "0")
+    monkeypatch.setenv("VLLM_RS_PCIE_DMA_CODEC", "")
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
+    monkeypatch.setattr(envs, "VLLM_ALLREDUCE_USE_SYMM_MEM", False)
+    monkeypatch.setattr(envs, "VLLM_ALLREDUCE_USE_FLASHINFER", False)
+    monkeypatch.setattr(envs, "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC", False)
+    monkeypatch.setattr(parallel_state, "_ENABLE_CUSTOM_ALL_REDUCE", False)
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
+
+    fake_cfg = (
+        None
+        if tokens is None or hidden is None
+        else SimpleNamespace(
+            use_cumem_cudagraph_pool=False,
+            model_config=SimpleNamespace(get_hidden_size=lambda: hidden),
+            scheduler_config=SimpleNamespace(max_num_batched_tokens=tokens),
+        )
+    )
+    monkeypatch.setattr(
+        cuda_communicator, "get_current_vllm_config_or_none", lambda: fake_cfg
+    )
+
+    def _fake_base_init(
+        self, cpu_group, device, device_group, unique_name, *args, **kwargs
+    ):
+        self.cpu_group = cpu_group
+        self.device_group = device_group
+        self.device = device
+        self.unique_name = unique_name
+        self.ranks = [0, 1, 2, 3, 4, 5, 6, 7]
+        self.world_size = 8
+        self.rank_in_group = 0
+        self.use_all2all = False
+        self.all2all_manager = None
+
+    monkeypatch.setattr(
+        cuda_communicator.DeviceCommunicatorBase, "__init__", _fake_base_init
+    )
+    monkeypatch.setattr(
+        "vllm.distributed.device_communicators.pynccl.PyNcclCommunicator",
+        Mock(return_value=Mock(disabled=False)),
+    )
+    ring_ctor = Mock(
+        return_value=Mock(
+            disabled=False,
+            all_reduce_min_bytes=expected_min_bytes,
+            sharded_min_bytes=0,
+        )
+    )
+    monkeypatch.setattr(pcie_dma_ring, "PcieDmaRing", ring_ctor)
+
+    cuda_communicator.CudaCommunicator(
+        cpu_group=object(),
+        device=torch.device("cuda:0"),
+        device_group=object(),
+        unique_name="tp:0",
+    )
+    if expect_created:
+        ring_ctor.assert_called_once()
+        kwargs = ring_ctor.call_args.kwargs
+        assert kwargs["all_reduce_min_bytes"] == expected_min_bytes
+        assert kwargs["max_bytes"] == expected_max_bytes
+        assert kwargs["ar_codec"] == expected_codec
+    else:
+        ring_ctor.assert_not_called()
+
+
+def test_cuda_communicator_all_reduce_dispatch_order_ipc_dma_pynccl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`all_reduce` routes FLASHINFER_PCIE_IPC -> PcieDmaRing -> PYNCCL."""
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
+    monkeypatch.setattr("vllm.v1.worker.ubatching.dbo_enabled", lambda *_a: False)
+    monkeypatch.setattr(
+        cuda_communicator, "should_nccl_symm_mem_allreduce", lambda *_: False
+    )
+
+    ws = 8
+    ring, _ = _fake_dma_ring(
+        ws, sharded_min_bytes=0, all_reduce_min_bytes=1024 * 2 * 64
+    )
+    ring.alignment = ws * 8
+    ring.ar_codec = "bf16"
+    dma_ar_calls: list[torch.Tensor] = []
+
+    def _ring_ar(inp: torch.Tensor, *, out=None, use_eager_replay: bool = True):
+        dma_ar_calls.append(inp)
+        return inp + 1
+
+    ring.all_reduce = _ring_ar  # type: ignore[method-assign]
+
+    ipc_ar = Mock()
+    ipc_ar.should_use.side_effect = lambda inp, **_kw: inp.shape[0] <= 32
+    ipc_ar.all_reduce.side_effect = lambda inp: inp + 2
+
+    comm = _fake_cuda_comm(
+        ws,
+        pcie_dma_ring=ring,
+        _owns_pcie_dma_ring=True,
+        fi_pcie_ipc_ar_comm=ipc_ar,
+    )
+    _as_mock(comm.pynccl_comm).all_reduce.side_effect = lambda inp: inp + 3
+
+    # 1. Small tensor within IPC envelope -> FLASHINFER_PCIE_IPC
+    small = torch.zeros((32, 1024), dtype=torch.bfloat16)
+    torch.testing.assert_close(comm.all_reduce(small), small + 2)
+    assert ipc_ar.all_reduce.call_count == 1
+    assert not dma_ar_calls
+    _as_mock(comm.pynccl_comm).all_reduce.assert_not_called()
+
+    # 2. Larger tensor outside IPC envelope & >= DMA min_bytes -> PcieDmaRing
+    medium = torch.zeros((64, 1024), dtype=torch.bfloat16)
+    torch.testing.assert_close(comm.all_reduce(medium), medium + 1)
+    assert len(dma_ar_calls) == 1
+    _as_mock(comm.pynccl_comm).all_reduce.assert_not_called()
+
+    # 3. Outside IPC and below DMA min_bytes -> PYNCCL
+    gap = torch.zeros((48, 1024), dtype=torch.bfloat16)
+    torch.testing.assert_close(comm.all_reduce(gap), gap + 3)
+    assert len(dma_ar_calls) == 1
+    assert _as_mock(comm.pynccl_comm).all_reduce.call_count == 1

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""PCIe copy-engine ring: reduce-scatter / all-gather and block-INT8 all-reduce."""
+"""PCIe copy-engine ring: reduce-scatter / all-gather and BF16 / INT8 all-reduce."""
 
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -34,6 +34,66 @@ _CALIBRATION_MAX_BYTES = 64 << 20
 # Successive probes are about this much larger.
 _CALIBRATION_STEP = 1.25
 SHARDED_OPS = ("all_gather", "reduce_scatter")
+DEFAULT_MAX_BYTES = 256 << 20
+MIN_AUTO_MAX_BYTES = 16 << 20
+
+
+def resolve_pcie_dma_max_bytes(
+    vllm_config: Any | None = None,
+    *,
+    max_mb_override: int = 0,
+) -> int:
+    """Size the PCIe DMA ring byte bound tightly to the workload's peak BF16 tensor.
+
+    When `max_mb_override > 0`, returns `max_mb_override << 20`. Otherwise uses
+    `min(256 MiB, max(16 MiB, next_pow2(max_num_batched_tokens * hidden_size * 2)))`
+    when `vllm_config` exposes both dimensions, falling back to `256 MiB`.
+    """
+    if max_mb_override < 0:
+        raise ValueError(f"VLLM_PCIE_DMA_MAX_MB must be >= 0, got {max_mb_override}")
+    if max_mb_override > 0:
+        return max_mb_override << 20
+    if vllm_config is None:
+        return DEFAULT_MAX_BYTES
+    model_config = getattr(vllm_config, "model_config", None)
+    scheduler_config = getattr(vllm_config, "scheduler_config", None)
+    if model_config is None or scheduler_config is None:
+        return DEFAULT_MAX_BYTES
+    hidden = model_config.get_hidden_size()
+    tokens = getattr(scheduler_config, "max_num_batched_tokens", None)
+    if not hidden or hidden <= 0 or not tokens or tokens <= 0:
+        return DEFAULT_MAX_BYTES
+    peak_bytes = int(tokens) * int(hidden) * 2
+    next_pow2 = 1 << (peak_bytes - 1).bit_length()
+    return min(DEFAULT_MAX_BYTES, max(MIN_AUTO_MAX_BYTES, next_pow2))
+
+
+def resolve_pcie_dma_all_reduce_min_bytes(
+    ar_min_mb: float,
+    legacy_int8_min_mb: int,
+    *,
+    ar_min_mb_is_set: bool = False,
+) -> int:
+    """Resolve PCIe DMA all-reduce minimum bytes from generic and legacy envs."""
+    if ar_min_mb < 0:
+        raise ValueError(f"VLLM_AR_PCIE_DMA_MIN_MB must be >= 0, got {ar_min_mb}")
+    if ar_min_mb > 0:
+        return int(round(ar_min_mb * (1 << 20)))
+    if ar_min_mb_is_set:
+        return 0
+    if legacy_int8_min_mb > 0:
+        return legacy_int8_min_mb << 20
+    return 0
+
+
+def _normalize_ar_codec(ar_codec: str) -> str:
+    raw = (ar_codec or "").strip().lower()
+    if raw in ("bf16", "i8", "i8_ring"):
+        return raw
+    raise ValueError(
+        f"Unsupported PCIe DMA all-reduce codec: {ar_codec!r}. "
+        "Expected 'bf16', 'i8', or 'i8_ring'."
+    )
 
 
 def _normalize_rs_codec(rs_codec: str) -> str:
@@ -53,8 +113,8 @@ class PcieDmaRing:
 
     Dim-0 all-gather transfers BF16 words on the wire; dim-0 reduce-scatter
     transfers BF16 by default or block INT8 when `rs_codec` is `"i8_ring"`
-    or `"i8_a2a"`; all-reduce sends its all-gather half as block INT8.
-    A zero minimum disables that use.
+    or `"i8_a2a"`; all-reduce transfers lossless BF16 (`ar_codec="bf16"`) or
+    block INT8 (`ar_codec="i8"` / `"i8_ring"`). A zero minimum disables that use.
     """
 
     def __init__(
@@ -63,11 +123,12 @@ class PcieDmaRing:
         device: torch.device,
         all_reduce_min_bytes: int,
         sharded_min_bytes: int,
-        max_bytes: int,
+        max_bytes: int = DEFAULT_MAX_BYTES,
         replay_numels: Sequence[int] = (),
         shard_numels: Sequence[int] = (),
         rs_codec: str = "",
         sharded_subfloor_bytes: int = 0,
+        ar_codec: str = "i8",
     ):
         self.disabled = True
         # Op -> where it beats NCCL, by gathered bytes (`calibrate`).
@@ -75,6 +136,9 @@ class PcieDmaRing:
         self.world_size = dist.get_world_size(group)
         self.all_reduce_min_bytes = all_reduce_min_bytes
         self.sharded_min_bytes = sharded_min_bytes
+        self.ar_codec = (
+            _normalize_ar_codec(ar_codec) if all_reduce_min_bytes > 0 else ""
+        )
         self.rs_codec = _normalize_rs_codec(rs_codec) if sharded_min_bytes > 0 else ""
         self.max_numel = max_bytes // 2
         self.runtime = None
@@ -101,12 +165,15 @@ class PcieDmaRing:
             return
 
         self.device = device
-        self.alignment = self.world_size * FP8_QUANT_BLOCK
+        ar_fp8: str | None = (
+            self.ar_codec if self.ar_codec in ("i8", "i8_ring") else None
+        )
+        self.alignment = self.world_size * (FP8_QUANT_BLOCK if ar_fp8 else 8)
         dma_kwargs: dict[str, Any] = {
             "exchange_group": group,
             "device": device,
             "max_bytes": max_bytes,
-            "fp8": "i8" if all_reduce_min_bytes > 0 else None,
+            "fp8": ar_fp8,
             "stream_priority": _RING_STREAM_PRIORITY,
         }
         if self.rs_codec:
@@ -167,10 +234,13 @@ class PcieDmaRing:
         torch.accelerator.synchronize(device)
         self.stream = torch.cuda.Stream(device=device, priority=_RING_STREAM_PRIORITY)
         self.disabled = False
+        ar_label = "BF16" if self.ar_codec in ("", "bf16") else self.ar_codec
         logger.info_once(
-            "PCIe DMA ring ready: INT8 all-reduce >= %d MiB, %s reduce-scatter / "
-            "BF16 all-gather >= %d MiB (0 = off)",
-            all_reduce_min_bytes >> 20,
+            "PCIe DMA ring ready (max=%d MiB): %s all-reduce >= %g MiB, %s "
+            "reduce-scatter / BF16 all-gather >= %d MiB (0 = off)",
+            max_bytes >> 20,
+            ar_label,
+            all_reduce_min_bytes / (1 << 20),
             self.rs_codec or "BF16",
             sharded_min_bytes >> 20,
         )
@@ -186,16 +256,25 @@ class PcieDmaRing:
         )
 
     def all_reduce(
-        self, inp: torch.Tensor, *, use_eager_replay: bool = True
+        self,
+        inp: torch.Tensor,
+        *,
+        out: torch.Tensor | None = None,
+        use_eager_replay: bool = True,
     ) -> torch.Tensor:
         assert self.runtime is not None
         current = torch.accelerator.current_stream(self.device)
         eager = not torch.cuda.is_current_stream_capturing()
         self.stream.wait_stream(current)
         with torch.cuda.stream(self.stream):
-            out = self.runtime.all_reduce(
-                inp, plan=self.plan, use_eager_replay=use_eager_replay
-            )
+            if out is None:
+                out = self.runtime.all_reduce(
+                    inp, plan=self.plan, use_eager_replay=use_eager_replay
+                )
+            else:
+                out = self.runtime.all_reduce(
+                    inp, plan=self.plan, out=out, use_eager_replay=use_eager_replay
+                )
             if eager:
                 inp.record_stream(self.stream)
         current.wait_stream(self.stream)
@@ -221,7 +300,16 @@ class PcieDmaRing:
         """What decides the sizes the ring takes, for the caches of collectives
         that time against it."""
         curves = {op: curve.to_list() for op, curve in sorted(self.curves.items())}
-        return f"dma_ring:{self.sharded_min_bytes}:{self.rs_codec}:{curves}"
+        sig = f"dma_ring:{self.sharded_min_bytes}:{self.rs_codec}:{curves}"
+        if self.all_reduce_min_bytes > 0:
+            ar_codec = getattr(self, "ar_codec", "")
+            topo = getattr(self.runtime, "topology_mode", "")
+            hier_cap = getattr(self.runtime, "_hier_auto_max_wire_bytes", 0)
+            sig += (
+                f":ar={self.all_reduce_min_bytes}:{ar_codec}:"
+                f"{self.max_numel * 2}:{topo}:{hier_cap}"
+            )
+        return sig
 
     def calibration_points(self, row_numel: int, max_rows: int) -> list[int]:
         """Gathered bytes of the dim-0 collectives to time: batches of
