@@ -9,7 +9,10 @@ from unittest import mock
 import pytest
 
 from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
+    _fit_sm120_indexed_tma_b_config,
     _refine_sm120_grouped_masked_w4a16_tuning_config,
+    _refine_sm120_indexed_w4a16_tuning_config,
+    _refine_sm120_w4a16_tuning_config,
 )
 
 
@@ -27,9 +30,13 @@ def _make_layer_config(
     b_bits: int = 4,
     weight_nbytes: int = 240_000_000,
     a_is_float: bool = True,
+    shape_n: int = 576,
+    shape_k: int = 5120,
 ):
     return SimpleNamespace(
         num_experts=num_experts,
+        shape_n=shape_n,
+        shape_k=shape_k,
         a_dtype=SimpleNamespace(is_floating_point_type=a_is_float, num_bits=a_bits),
         b_dtype=SimpleNamespace(num_bits=b_bits),
         weight_nbytes=weight_nbytes,
@@ -297,6 +304,414 @@ def test_sm120_refinement_skips_other_configs(
             use_f16_accum=f16_acc,
             use_batch_invariant=batch_inv,
             l2_cache_size=117_440_512,
+        )
+
+    assert refined is raw
+
+
+def _sample_indexed_w13_heuristics_config(num_experts: int = 384) -> list[list]:
+    """Representative SM120 indexed W4A16 w13 (576x5120) heuristic intervals."""
+    base_tma_off = {
+        "use_tma": False,
+        "use_warp_spec": False,
+        "use_tma_a": False,
+        "use_tma_c": False,
+        "use_tma_as": False,
+        "use_tma_as2": False,
+        "use_pdl": True,
+        "num_sms": 188,
+        "num_stages": 4,
+        "use_stream_k": True,
+        "output_chunk_rows": 0,
+        "mma_type": "mma",
+    }
+    bm8_small = {
+        **base_tma_off,
+        "block_shape": (8, 64, 128),
+        "warp_shape": (8, 32, 32),
+        "num_ctas_per_sm": 1,
+        "evict_weights_first": True,
+    }
+    bm8 = {
+        **base_tma_off,
+        "block_shape": (8, 64, 128),
+        "warp_shape": (8, 64, 32),
+        "num_ctas_per_sm": 3,
+        "evict_weights_first": True,
+    }
+    bm16 = {
+        **base_tma_off,
+        "block_shape": (16, 64, 128),
+        "warp_shape": (16, 64, 32),
+        "num_ctas_per_sm": 2,
+        "evict_weights_first": True,
+    }
+    bm32 = {
+        **base_tma_off,
+        "block_shape": (32, 64, 128),
+        "warp_shape": (32, 32, 32),
+        "num_ctas_per_sm": 1,
+        "use_tma": True,
+        "evict_weights_first": True,
+    }
+    c8 = int(7.17 * num_experts)
+    c16 = int(14.34 * num_experts)
+    return [
+        [0, 8, bm8_small],
+        [8, 4 * num_experts, bm8],
+        [4 * num_experts, c8, {**bm8, "evict_weights_first": False}],
+        [c8, 8 * num_experts, bm16],
+        [8 * num_experts, c16, {**bm16, "evict_weights_first": False}],
+        [c16, 16 * num_experts, bm32],
+        [16 * num_experts, 1 << 30, {**bm32, "evict_weights_first": False}],
+    ]
+
+
+def _sample_indexed_w2_heuristics_config(num_experts: int = 384) -> list[list]:
+    """Representative SM120 indexed W4A16 w2 (5120x288) heuristic intervals."""
+    base_tma_off = {
+        "use_tma": False,
+        "use_warp_spec": False,
+        "use_tma_a": False,
+        "use_tma_c": False,
+        "use_tma_as": False,
+        "use_tma_as2": False,
+        "use_pdl": True,
+        "num_sms": 188,
+        "num_stages": 4,
+        "use_stream_k": False,
+        "num_ctas_per_sm": 1,
+        "output_chunk_rows": 0,
+        "mma_type": "mma",
+    }
+    bm8_small = {
+        **base_tma_off,
+        "block_shape": (8, 64, 32),
+        "warp_shape": (8, 32, 32),
+        "evict_weights_first": True,
+    }
+    bm8 = {
+        **base_tma_off,
+        "block_shape": (8, 256, 32),
+        "warp_shape": (8, 32, 32),
+        "evict_weights_first": True,
+    }
+    bm16 = {
+        **base_tma_off,
+        "block_shape": (16, 256, 32),
+        "warp_shape": (16, 32, 32),
+        "evict_weights_first": True,
+    }
+    bm32 = {
+        **base_tma_off,
+        "block_shape": (32, 256, 32),
+        "warp_shape": (32, 32, 32),
+        "use_tma": True,
+        "evict_weights_first": True,
+    }
+    c8 = int(7.17 * num_experts)
+    c16 = int(14.34 * num_experts)
+    return [
+        [0, 8, bm8_small],
+        [8, 4 * num_experts, bm8],
+        [4 * num_experts, c8, {**bm8, "evict_weights_first": False}],
+        [c8, 8 * num_experts, bm16],
+        [8 * num_experts, c16, {**bm16, "evict_weights_first": False}],
+        [c16, 16 * num_experts, bm32],
+        [16 * num_experts, 1 << 30, {**bm32, "evict_weights_first": False}],
+    ]
+
+
+def test_sm120_indexed_w4a16_refines_w13_and_w2_and_aligns_block_m(monkeypatch):
+    """Large-weight SM120 indexed W4A16 promotes (64, bm16_hi] to TMA-B with
+    evict_weights_first=True (warp-spec on deep-K w13, 2 CTAs/SM plain TMA-B on
+    shallow-K w2) while keeping w13/w2 block_m aligned and input unmutated."""
+    monkeypatch.setattr("vllm.utils.humming.GemmType", _FakeGemmType, raising=False)
+    lc_w13 = _make_layer_config(
+        num_experts=384, shape_n=576, shape_k=5120, weight_nbytes=637_009_920
+    )
+    lc_w2 = _make_layer_config(
+        num_experts=384, shape_n=5120, shape_k=288, weight_nbytes=318_504_960
+    )
+    raw_w13 = _sample_indexed_w13_heuristics_config(384)
+    raw_w2 = _sample_indexed_w2_heuristics_config(384)
+    raw_w13_snap = [(lo, hi, dict(cfg)) for lo, hi, cfg in raw_w13]
+    raw_w2_snap = [(lo, hi, dict(cfg)) for lo, hi, cfg in raw_w2]
+    l2_128m = 134_217_728
+
+    with (
+        mock.patch(
+            "vllm.model_executor.layers.fused_moe.experts.fused_humming_moe."
+            "current_platform.is_cuda",
+            return_value=True,
+        ),
+        mock.patch(
+            "vllm.model_executor.layers.fused_moe.experts.fused_humming_moe."
+            "current_platform.is_device_capability_family",
+            side_effect=lambda fam: fam == 120,
+        ),
+    ):
+        ref_w13 = _refine_sm120_w4a16_tuning_config(
+            lc_w13,
+            raw_w13,
+            gemm_type=_FakeGemmType.INDEXED,
+            use_f16_accum=False,
+            use_batch_invariant=False,
+            l2_cache_size=l2_128m,
+        )
+        ref_w2 = _refine_sm120_w4a16_tuning_config(
+            lc_w2,
+            raw_w2,
+            gemm_type=_FakeGemmType.INDEXED,
+            use_f16_accum=False,
+            use_batch_invariant=False,
+            l2_cache_size=l2_128m,
+        )
+
+    assert [(lo, hi, dict(cfg)) for lo, hi, cfg in raw_w13] == raw_w13_snap
+    assert [(lo, hi, dict(cfg)) for lo, hi, cfg in raw_w2] == raw_w2_snap
+    _assert_contiguous(ref_w13)
+    _assert_contiguous(ref_w2)
+
+    # Tiny decode batches (<=64 routed tokens) keep Humming's BM=8 cp.async.
+    for m in (6, 24, 48, 64):
+        assert _lookup(ref_w13, m)["block_shape"][0] == 8
+        assert _lookup(ref_w13, m)["use_tma"] is False
+        assert _lookup(ref_w2, m)["block_shape"][0] == 8
+        assert _lookup(ref_w2, m)["use_tma"] is False
+
+    # Decode M=16..900 (96..5504 routed tokens) gets BM=16 TMA-B evict_first.
+    c16 = int(14.34 * 384)
+    for m in (65, 96, 384, 768, 1536, 3072, c16):
+        c13 = _lookup(ref_w13, m)
+        c2 = _lookup(ref_w2, m)
+        assert c13["block_shape"] == (16, 64, 128)
+        assert c13["use_tma"] is True
+        assert c13["use_tma_b"] is True
+        assert c13["use_tma_a"] is False
+        assert c13["use_tma_bs"] is False
+        assert c13["use_warp_spec"] is True
+        assert c13["num_ctas_per_sm"] == 2
+        assert c13["evict_weights_first"] is True
+
+        assert c2["block_shape"] == (16, 256, 32)
+        assert c2["use_tma"] is True
+        assert c2["use_tma_b"] is True
+        assert c2["use_tma_a"] is False
+        assert c2["use_tma_bs"] is False
+        assert c2["use_warp_spec"] is False
+        assert c2["num_ctas_per_sm"] == 2
+        assert c2["evict_weights_first"] is True
+
+    # Above BM=16 range, Humming's BM=32+ prefill intervals remain intact.
+    for m in (c16 + 1, 6144, 12288):
+        assert _lookup(ref_w13, m)["block_shape"][0] == 32
+        assert _lookup(ref_w2, m)["block_shape"][0] == 32
+
+    # w13 and w2 always share block_m to avoid a second moe_align_block_size.
+    for m in (1, 6, 48, 64, 65, 96, 384, 768, 1536, 3072, c16, c16 + 1, 12288):
+        assert (
+            _lookup(ref_w13, m)["block_shape"][0]
+            == _lookup(ref_w2, m)["block_shape"][0]
+        )
+
+
+def test_sm120_indexed_w4a16_skips_small_weights_and_already_tma(monkeypatch):
+    """Layers whose weights fit in half of L2, zero L2, tiny expert counts, or
+    already-TMA BM=16 configs pass through unchanged."""
+    monkeypatch.setattr("vllm.utils.humming.GemmType", _FakeGemmType, raising=False)
+    raw = _sample_indexed_w13_heuristics_config(384)
+    small_lc = _make_layer_config(
+        num_experts=32, shape_n=512, shape_k=2048, weight_nbytes=18_900_000
+    )
+    large_lc = _make_layer_config(
+        num_experts=384, shape_n=576, shape_k=5120, weight_nbytes=637_009_920
+    )
+    tiny_e_lc = _make_layer_config(
+        num_experts=4, shape_n=576, shape_k=5120, weight_nbytes=637_009_920
+    )
+    already_tma = [
+        [lo, hi, {**cfg, "use_tma": True}]
+        if cfg["block_shape"][0] == 16
+        else [lo, hi, cfg]
+        for lo, hi, cfg in raw
+    ]
+
+    with (
+        mock.patch(
+            "vllm.model_executor.layers.fused_moe.experts.fused_humming_moe."
+            "current_platform.is_cuda",
+            return_value=True,
+        ),
+        mock.patch(
+            "vllm.model_executor.layers.fused_moe.experts.fused_humming_moe."
+            "current_platform.is_device_capability_family",
+            side_effect=lambda fam: fam == 120,
+        ),
+    ):
+        assert (
+            _refine_sm120_indexed_w4a16_tuning_config(
+                small_lc,
+                raw,
+                gemm_type=_FakeGemmType.INDEXED,
+                use_f16_accum=False,
+                use_batch_invariant=False,
+                l2_cache_size=134_217_728,
+            )
+            is raw
+        )
+        assert (
+            _refine_sm120_indexed_w4a16_tuning_config(
+                large_lc,
+                raw,
+                gemm_type=_FakeGemmType.INDEXED,
+                use_f16_accum=False,
+                use_batch_invariant=False,
+                l2_cache_size=0,
+            )
+            is raw
+        )
+        tiny_raw = _sample_indexed_w13_heuristics_config(4)
+        assert (
+            _refine_sm120_indexed_w4a16_tuning_config(
+                tiny_e_lc,
+                tiny_raw,
+                gemm_type=_FakeGemmType.INDEXED,
+                use_f16_accum=False,
+                use_batch_invariant=False,
+                l2_cache_size=134_217_728,
+            )
+            is tiny_raw
+        )
+        assert (
+            _refine_sm120_indexed_w4a16_tuning_config(
+                large_lc,
+                already_tma,
+                gemm_type=_FakeGemmType.INDEXED,
+                use_f16_accum=False,
+                use_batch_invariant=False,
+                l2_cache_size=134_217_728,
+            )
+            is already_tma
+        )
+
+
+def test_sm120_indexed_w4a16_fit_and_ws_fallback(monkeypatch):
+    """Warp-spec falls back to plain TMA-B when registers/SMEM reject warp-spec,
+    and refinement returns raw unchanged when no TMA-B config fits."""
+    monkeypatch.setattr("vllm.utils.humming.GemmType", _FakeGemmType, raising=False)
+    lc = _make_layer_config(
+        num_experts=384, shape_n=576, shape_k=5120, weight_nbytes=637_009_920
+    )
+    raw = _sample_indexed_w13_heuristics_config(384)
+    bm16_cfg = raw[3][2]
+
+    # Exercise SMEM/register fallback inside _fit_sm120_indexed_tma_b_config.
+    monkeypatch.setattr(
+        "vllm.utils.humming.LayerConfig", SimpleNamespace, raising=False
+    )
+    monkeypatch.setattr(
+        "vllm.utils.humming.TuningConfig",
+        lambda **kw: SimpleNamespace(**kw),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        "vllm.utils.humming.estimate_smem_size_layer",
+        lambda *args, **kwargs: 40_000,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        "vllm.utils.humming.get_register_budget_error",
+        lambda _lc, tc, _f16, _regs: "too many regs" if tc.use_warp_spec else None,
+        raising=False,
+    )
+    with mock.patch(
+        "vllm.model_executor.layers.fused_moe.experts.fused_humming_moe.has_humming",
+        return_value=True,
+    ):
+        fitted = _fit_sm120_indexed_tma_b_config(
+            lc, bm16_cfg, use_warp_spec=True, target_ctas=2
+        )
+    assert fitted is not None
+    assert fitted["use_tma"] is True
+    assert fitted["use_tma_b"] is True
+    assert fitted["use_warp_spec"] is False
+    assert fitted["num_ctas_per_sm"] == 2
+
+    # When fitting returns None, refinement passes through raw unchanged.
+    with (
+        mock.patch(
+            "vllm.model_executor.layers.fused_moe.experts.fused_humming_moe."
+            "current_platform.is_cuda",
+            return_value=True,
+        ),
+        mock.patch(
+            "vllm.model_executor.layers.fused_moe.experts.fused_humming_moe."
+            "current_platform.is_device_capability_family",
+            side_effect=lambda fam: fam == 120,
+        ),
+        mock.patch(
+            "vllm.model_executor.layers.fused_moe.experts.fused_humming_moe."
+            "_fit_sm120_indexed_tma_b_config",
+            return_value=None,
+        ),
+    ):
+        refined = _refine_sm120_indexed_w4a16_tuning_config(
+            lc,
+            raw,
+            gemm_type=_FakeGemmType.INDEXED,
+            use_f16_accum=False,
+            use_batch_invariant=False,
+            l2_cache_size=134_217_728,
+        )
+    assert refined is raw
+
+
+@pytest.mark.parametrize(
+    ("cc_family", "gemm_type", "a_bits", "b_bits", "f16_acc", "batch_inv"),
+    [
+        (100, _FakeGemmType.INDEXED, 16, 4, False, False),
+        (120, _FakeGemmType.GROUPED_CONTIGUOUS, 16, 4, False, False),
+        (120, _FakeGemmType.GROUPED_MASKED, 16, 4, False, False),
+        (120, _FakeGemmType.INDEXED, 16, 8, False, False),
+        (120, _FakeGemmType.INDEXED, 8, 4, False, False),
+        (120, _FakeGemmType.INDEXED, 16, 4, True, False),
+        (120, _FakeGemmType.INDEXED, 16, 4, False, True),
+    ],
+)
+def test_sm120_indexed_refinement_skips_other_configs(
+    monkeypatch, cc_family, gemm_type, a_bits, b_bits, f16_acc, batch_inv
+):
+    """Non-SM120, non-indexed, non-W4A16, f16_accum, and batch_invariant
+    configs pass through unchanged."""
+    monkeypatch.setattr("vllm.utils.humming.GemmType", _FakeGemmType, raising=False)
+    lc = _make_layer_config(
+        num_experts=384,
+        a_bits=a_bits,
+        b_bits=b_bits,
+        weight_nbytes=637_009_920,
+    )
+    raw = _sample_indexed_w13_heuristics_config(384)
+
+    with (
+        mock.patch(
+            "vllm.model_executor.layers.fused_moe.experts.fused_humming_moe."
+            "current_platform.is_cuda",
+            return_value=True,
+        ),
+        mock.patch(
+            "vllm.model_executor.layers.fused_moe.experts.fused_humming_moe."
+            "current_platform.is_device_capability_family",
+            side_effect=lambda fam: fam == cc_family,
+        ),
+    ):
+        refined = _refine_sm120_indexed_w4a16_tuning_config(
+            lc,
+            raw,
+            gemm_type=gemm_type,
+            use_f16_accum=f16_acc,
+            use_batch_invariant=batch_inv,
+            l2_cache_size=134_217_728,
         )
 
     assert refined is raw
