@@ -3,7 +3,7 @@
 """Metadata dataclasses and helpers for the NIXL connector."""
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds, EngineId
@@ -12,6 +12,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
 )
 from vllm.logger import init_logger
+
+if TYPE_CHECKING:
+    from vllm.models.deepseek_v41.boundary_cache import BoundaryCacheLayout
 
 logger = init_logger(__name__)
 
@@ -161,6 +164,45 @@ def _get_speculative_compatibility_factors(
     }
 
 
+def _dsv41_boundary_cache_layout(vllm_config: VllmConfig) -> "BoundaryCacheLayout":
+    """Resolve the DeepSeek-V4.1 boundary cache geometry from `vllm_config`."""
+    import torch
+
+    from vllm.models.deepseek_v41.boundary_cache import boundary_cache_layout
+
+    model_config = vllm_config.model_config
+    hf_text_config = getattr(model_config, "hf_text_config", None)
+    hf_config = getattr(model_config, "hf_config", None)
+    hidden_size = getattr(hf_text_config, "hidden_size", None)
+    if hidden_size is None:
+        hidden_size = getattr(hf_config, "hidden_size", None)
+    if hidden_size is None:
+        get_hidden_size = getattr(model_config, "get_hidden_size", None)
+        hidden_size = get_hidden_size() if callable(get_hidden_size) else 5120
+    hc_mult = getattr(hf_text_config, "hc_mult", None)
+    if hc_mult is None:
+        hc_mult = getattr(hf_config, "hc_mult", None)
+    if hc_mult is None:
+        hc_mult = 4
+    raw_dtype = getattr(model_config, "dtype", torch.bfloat16)
+    if isinstance(raw_dtype, torch.dtype):
+        model_dtype = raw_dtype
+    elif isinstance(raw_dtype, str) and isinstance(
+        getattr(torch, raw_dtype, None), torch.dtype
+    ):
+        model_dtype = getattr(torch, raw_dtype)
+    else:
+        model_dtype = torch.bfloat16
+    parallel_config = getattr(vllm_config, "parallel_config", None)
+    tp_size = int(getattr(parallel_config, "tensor_parallel_size", 1) or 1)
+    return boundary_cache_layout(
+        hidden_size=int(hidden_size),
+        hc_mult=int(hc_mult),
+        model_dtype=model_dtype,
+        tp_size=tp_size,
+    )
+
+
 def compute_nixl_compatibility_hash(
     vllm_config: VllmConfig,
     attn_backend_name: str,
@@ -230,14 +272,19 @@ def compute_nixl_compatibility_hash(
     # (pull mode follows the prefiller's count). Off, the hash is unchanged.
     kv_transfer_config = vllm_config.kv_transfer_config
     if getattr(vllm_config, "uses_dsv41_encoder_only_handoff", False) is True:
-        parallel_config = getattr(vllm_config, "parallel_config", None)
+        boundary_layout = _dsv41_boundary_cache_layout(vllm_config)
         factors["dsv41_encoder_only_prefill"] = True
-        factors["dsv41_encoder_only_handoff_version"] = 3
-        # L20 boundary activations (`h_20`) are hidden-dim sharded across TP
-        # ranks, so P and D must agree on tensor_parallel_size.
-        factors["dsv41_encoder_only_boundary_tp_size"] = getattr(
-            parallel_config, "tensor_parallel_size", 1
+        factors["dsv41_encoder_only_handoff_version"] = 4
+        # L20 boundary activations (`h_20`) use TP-canonical head sharding so
+        # heterogeneous P_TP <= D_TP peers with matching shard geometry pair
+        # cleanly, while incompatible TP/block-size pairs fail at handshake.
+        factors["dsv41_encoder_only_boundary_canonical_shards"] = (
+            boundary_layout.canonical_shards
         )
+        factors["dsv41_encoder_only_boundary_shard_row_bytes"] = (
+            boundary_layout.shard_row_bytes
+        )
+        factors["dsv41_encoder_only_boundary_block_size"] = boundary_layout.block_size
         # Encoder-side L2/L8/L14 compressor continuation rings index slots by
         # `pos % ring_capacity`, so P and D must agree on ring block_size.
         spec_tokens = int(getattr(vllm_config, "num_speculative_tokens", 0) or 0)

@@ -276,12 +276,13 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 f"local={self.dcp_size}, remote={remote_dcp_size}."
             )
         if (
-            self._head_sharded_draft_regions
+            self._has_head_sharded_regions()
             and self.transfer_topo.tp_size != remote_tp_size
         ):
             raise NotImplementedError(
-                "NIXL push mode does not support a head-sharded draft's KV "
-                "under an MLA target with heterogeneous TP. Use pull mode."
+                "NIXL push mode does not support head-sharded draft or "
+                "hidden-state KV under an MLA target with heterogeneous TP. "
+                "Use pull mode."
             )
 
     def shutdown(self) -> None:

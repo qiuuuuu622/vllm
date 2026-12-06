@@ -7,8 +7,12 @@ paged, NIXL-transferable `HiddenStateCacheSpec` sliding-window cache group
 (zero extra weights on P, `prefix_cacheable=False` so Mooncake L2 is untouched):
 
 - `residual_20`: `[hc_mult, hidden_size // tp_size]` in `model_dtype` (BF16),
-  hidden-dim sharded across TP ranks (`5,120 B/tok` per rank at TP8).
-- `pre_mix_19`: `[hc_mult]` in `float32` (`16 B/tok`, replicated per rank).
+  hidden-dim sharded across TP ranks using canonical head shards (`H =
+  canonical_shards // tp_size`, e.g. `H = 2` on TP4 and `H = 1` on TP8 with
+  `5,120 B/tok` per canonical shard).
+- `pre_mix_19`: `[hc_mult]` in `float32` (`16 B/tok`, replicated into every
+  canonical shard head so heterogeneous `P_TP <= D_TP` NIXL head slicing hands
+  each Decode rank an independent `(residual_shard, pre_mix_19)` slice).
 
 On Prefill, `DeepseekV4EncoderBoundaryLayer.write_global_cache` writes each
 request's tail boundary rows into this cache (gathering only the `<= window`
@@ -19,6 +23,7 @@ boundary-cached replay tokens (both pure replay and mixed decode + chunked
 replay steps).
 """
 
+import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, ClassVar
@@ -62,17 +67,112 @@ from vllm.v1.kv_cache_interface import (
 _BOUNDARY_PAGE_TARGET_BYTES = 57_344
 _BOUNDARY_PAGE_ALIGNMENT = 512
 _BOUNDARY_ROW_ALIGNMENT = 16
+_BOUNDARY_CANONICAL_SHARDS = 8
 
 
-def boundary_cache_block_size(row_bytes: int, max_block_size: int = 32) -> int:
-    """Largest power-of-2 block size <= `max_block_size` whose aligned page
-    fits within the DeepSeek-V4.1 global-group anchor page."""
-    assert row_bytes > 0
-    max_tokens = max(1, min(max_block_size, _BOUNDARY_PAGE_TARGET_BYTES // row_bytes))
+@dataclass(frozen=True, slots=True)
+class BoundaryCacheLayout:
+    """TP-canonical geometry for `DeepseekV4BoundaryCache`."""
+
+    canonical_shards: int
+    local_shards: int
+    shard_hidden_size: int
+    shard_residual_bytes: int
+    pre_mix_offset: int
+    pre_mix_bytes: int
+    shard_row_bytes: int
+    block_size: int
+
+
+def _boundary_shard_row_alignment(block_size: int) -> int:
+    """Per-token row alignment ensuring `block_size * shard_row_bytes` is a
+    multiple of `_BOUNDARY_PAGE_ALIGNMENT` (zero inter-head page padding)."""
+    return max(
+        _BOUNDARY_ROW_ALIGNMENT,
+        _BOUNDARY_PAGE_ALIGNMENT // math.gcd(_BOUNDARY_PAGE_ALIGNMENT, block_size),
+    )
+
+
+def boundary_cache_block_size(
+    row_bytes: int,
+    max_block_size: int = 32,
+    *,
+    num_shards: int = 1,
+) -> int:
+    """Largest power-of-2 block size <= `max_block_size` whose 512 B-aligned
+    `num_shards`-shard page fits within the DeepSeek-V4.1 global-group anchor."""
+    assert row_bytes > 0 and max_block_size > 0 and num_shards > 0
     block_size = 1
-    while block_size * 2 <= max_tokens:
+    while block_size * 2 <= max_block_size:
         block_size *= 2
-    return block_size
+    while block_size > 1:
+        aligned_row_bytes = round_up(
+            row_bytes, _boundary_shard_row_alignment(block_size)
+        )
+        if num_shards * block_size * aligned_row_bytes <= _BOUNDARY_PAGE_TARGET_BYTES:
+            return block_size
+        block_size //= 2
+    return 1
+
+
+def boundary_cache_layout(
+    hidden_size: int,
+    hc_mult: int,
+    model_dtype: torch.dtype,
+    tp_size: int,
+    *,
+    max_block_size: int = 32,
+) -> BoundaryCacheLayout:
+    """Compute TP-canonical boundary cache geometry so heterogeneous `P_TP <= D_TP`
+    peers share an identical per-shard row stride and block size."""
+    if tp_size <= 0 or hidden_size <= 0 or hc_mult <= 0:
+        raise ValueError(
+            "Invalid DeepseekV4BoundaryCache geometry: "
+            f"hidden_size={hidden_size}, hc_mult={hc_mult}, tp_size={tp_size}."
+        )
+    if hidden_size % tp_size != 0:
+        raise ValueError(
+            f"DeepseekV4BoundaryCache requires hidden_size ({hidden_size}) "
+            f"divisible by tp_size ({tp_size})."
+        )
+    canonical_shards = (
+        _BOUNDARY_CANONICAL_SHARDS
+        if (
+            _BOUNDARY_CANONICAL_SHARDS % tp_size == 0
+            and hidden_size % _BOUNDARY_CANONICAL_SHARDS == 0
+        )
+        else tp_size
+    )
+    local_shards = canonical_shards // tp_size
+    shard_hidden_size = hidden_size // canonical_shards
+    shard_residual_bytes = hc_mult * shard_hidden_size * get_dtype_size(model_dtype)
+    pre_mix_offset = round_up(shard_residual_bytes, _BOUNDARY_ROW_ALIGNMENT)
+    pre_mix_bytes = hc_mult * 4  # float32
+    raw_shard_row_bytes = round_up(
+        pre_mix_offset + pre_mix_bytes, _BOUNDARY_ROW_ALIGNMENT
+    )
+    # Budget at least 2 shards when canonical_shards >= 2 so TP4 and TP8 pick
+    # the same block_size and shard_row_bytes (exact 2:1 page ratio).
+    budget_shards = max(local_shards, min(canonical_shards, 2))
+    block_size = boundary_cache_block_size(
+        raw_shard_row_bytes,
+        max_block_size=max_block_size,
+        num_shards=budget_shards,
+    )
+    shard_row_bytes = round_up(
+        raw_shard_row_bytes, _boundary_shard_row_alignment(block_size)
+    )
+    assert (block_size * shard_row_bytes) % _BOUNDARY_PAGE_ALIGNMENT == 0
+    return BoundaryCacheLayout(
+        canonical_shards=canonical_shards,
+        local_shards=local_shards,
+        shard_hidden_size=shard_hidden_size,
+        shard_residual_bytes=shard_residual_bytes,
+        pre_mix_offset=pre_mix_offset,
+        pre_mix_bytes=pre_mix_bytes,
+        shard_row_bytes=shard_row_bytes,
+        block_size=block_size,
+    )
 
 
 def token_parallel_tail_rows(
@@ -219,11 +319,12 @@ class DeepseekV4BoundaryCache(nn.Module, AttentionLayerBase):
             get_tensor_model_parallel_world_size() if tp_size is None else tp_size
         )
         self.tp_rank = get_tensor_model_parallel_rank() if tp_rank is None else tp_rank
-        if self.hidden_size % self.tp_size != 0:
-            raise ValueError(
-                f"DeepseekV4BoundaryCache requires hidden_size ({self.hidden_size}) "
-                f"divisible by tp_size ({self.tp_size})."
-            )
+        layout = boundary_cache_layout(
+            hidden_size=self.hidden_size,
+            hc_mult=self.hc_mult,
+            model_dtype=self.model_dtype,
+            tp_size=self.tp_size,
+        )
         self.local_hidden_size = self.hidden_size // self.tp_size
         self.hidden_start = self.tp_rank * self.local_hidden_size
         self.hidden_end = self.hidden_start + self.local_hidden_size
@@ -235,15 +336,15 @@ class DeepseekV4BoundaryCache(nn.Module, AttentionLayerBase):
             self.model_dtype if self.tp_size > 1 else None
         )
 
-        self.residual_bytes = (
-            self.hc_mult * self.local_hidden_size * get_dtype_size(self.model_dtype)
-        )
-        self.pre_mix_offset = round_up(self.residual_bytes, _BOUNDARY_ROW_ALIGNMENT)
-        self.pre_mix_bytes = self.hc_mult * 4  # float32
-        self.row_bytes = round_up(
-            self.pre_mix_offset + self.pre_mix_bytes, _BOUNDARY_ROW_ALIGNMENT
-        )
-        self.block_size = boundary_cache_block_size(self.row_bytes)
+        self.layout = layout
+        self.canonical_shards = layout.canonical_shards
+        self.local_shards = layout.local_shards
+        self.shard_hidden_size = layout.shard_hidden_size
+        self.shard_residual_bytes = layout.shard_residual_bytes
+        self.pre_mix_offset = layout.pre_mix_offset
+        self.pre_mix_bytes = layout.pre_mix_bytes
+        self.row_bytes = layout.shard_row_bytes
+        self.block_size = layout.block_size
         self.kv_cache = torch.tensor([], dtype=torch.uint8)
 
         if register_context:
@@ -253,8 +354,8 @@ class DeepseekV4BoundaryCache(nn.Module, AttentionLayerBase):
             compilation_config.static_forward_context[prefix] = self
 
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
-        # [B, H=1, N, row_bytes] -> [B, N, row_bytes]
-        self.kv_cache = kv_cache.squeeze(1) if kv_cache.ndim == 4 else kv_cache
+        # Keep 4D [B, H, N, C] where H = self.local_shards.
+        self.kv_cache = kv_cache.unsqueeze(1) if kv_cache.ndim == 3 else kv_cache
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         return DeepseekV4BoundaryCacheBackend
@@ -262,8 +363,8 @@ class DeepseekV4BoundaryCache(nn.Module, AttentionLayerBase):
     def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
         spec = HiddenStateCacheSpec(
             block_size=self.block_size,
-            num_kv_heads=1,
-            max_tp_shards=self.tp_size,
+            num_kv_heads=self.local_shards,
+            max_tp_shards=self.canonical_shards,
             head_size=self.row_bytes,
             dtype=torch.uint8,
             alignment=_BOUNDARY_PAGE_ALIGNMENT,
@@ -277,43 +378,52 @@ class DeepseekV4BoundaryCache(nn.Module, AttentionLayerBase):
         )
 
     def _pack_rows(
-        self, residual_shard: torch.Tensor, pre_mix: torch.Tensor
+        self, residual_local: torch.Tensor, pre_mix: torch.Tensor
     ) -> torch.Tensor:
-        num_rows = residual_shard.shape[0]
+        num_rows = residual_local.shape[0]
         packed = torch.zeros(
-            (num_rows, self.row_bytes),
+            (num_rows, self.local_shards, self.row_bytes),
             dtype=torch.uint8,
-            device=residual_shard.device,
+            device=residual_local.device,
         )
-        packed[:, : self.residual_bytes] = (
-            residual_shard.to(self.model_dtype)
+        res_shards = (
+            residual_local.to(self.model_dtype)
+            .reshape(num_rows, self.hc_mult, self.local_shards, self.shard_hidden_size)
+            .permute(0, 2, 1, 3)
             .contiguous()
             .view(torch.uint8)
-            .reshape(num_rows, self.residual_bytes)
+            .reshape(num_rows, self.local_shards, self.shard_residual_bytes)
         )
-        packed[:, self.pre_mix_offset : self.pre_mix_offset + self.pre_mix_bytes] = (
+        packed[:, :, : self.shard_residual_bytes] = res_shards
+        pm_bytes = (
             pre_mix.to(torch.float32)
             .contiguous()
             .view(torch.uint8)
-            .reshape(num_rows, self.pre_mix_bytes)
+            .reshape(num_rows, 1, self.pre_mix_bytes)
+        )
+        packed[:, :, self.pre_mix_offset : self.pre_mix_offset + self.pre_mix_bytes] = (
+            pm_bytes
         )
         return packed
 
     def _unpack_rows(self, packed: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         num_rows = packed.shape[0]
-        res_shard = (
-            packed[:, : self.residual_bytes]
+        res_local = (
+            packed[:, :, : self.shard_residual_bytes]
             .contiguous()
             .view(self.model_dtype)
+            .reshape(num_rows, self.local_shards, self.hc_mult, self.shard_hidden_size)
+            .permute(0, 2, 1, 3)
+            .contiguous()
             .reshape(num_rows, self.hc_mult, self.local_hidden_size)
         )
         pre_mix = (
-            packed[:, self.pre_mix_offset : self.pre_mix_offset + self.pre_mix_bytes]
+            packed[:, 0, self.pre_mix_offset : self.pre_mix_offset + self.pre_mix_bytes]
             .contiguous()
             .view(torch.float32)
             .reshape(num_rows, self.hc_mult)
         )
-        return res_shard, pre_mix
+        return res_local, pre_mix
 
     def store(
         self,
@@ -335,13 +445,13 @@ class DeepseekV4BoundaryCache(nn.Module, AttentionLayerBase):
         slots = slot_mapping[:num_tokens].to(torch.int64)
         valid = slots >= self.block_size
         safe_slots = torch.where(valid, slots, slots.new_zeros(()))
-        res_shard = residual[:num_tokens, :, self.hidden_start : self.hidden_end]
+        res_local = residual[:num_tokens, :, self.hidden_start : self.hidden_end]
         pm = pre_mix[:num_tokens]
-        packed = self._pack_rows(res_shard, pm)
-        masked_packed = torch.where(valid.unsqueeze(-1), packed, packed.new_zeros(()))
+        packed = self._pack_rows(res_local, pm)
+        masked_packed = torch.where(valid[:, None, None], packed, packed.new_zeros(()))
         block_idx = safe_slots // self.block_size
         block_off = safe_slots % self.block_size
-        self.kv_cache[block_idx, block_off] = masked_packed
+        self.kv_cache.transpose(1, 2)[block_idx, block_off] = masked_packed
 
     def store_token_parallel(
         self,
@@ -390,7 +500,7 @@ class DeepseekV4BoundaryCache(nn.Module, AttentionLayerBase):
             )
         block_idx = slots // self.block_size
         block_off = slots % self.block_size
-        packed = self.kv_cache[block_idx, block_off].contiguous()
+        packed = self.kv_cache.transpose(1, 2)[block_idx, block_off].contiguous()
         res_shard, pre_mix = self._unpack_rows(packed)
         if self.tp_size > 1:
             gather = (
