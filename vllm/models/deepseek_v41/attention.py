@@ -547,6 +547,11 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         )
         self.wo_a.is_bmm = True
         self.wo_a.bmm_batch_size = self.n_local_groups
+        self.wo_a.wo_a_inv_rope_spec = (
+            self.n_local_heads // self.n_local_groups,
+            self.nope_head_dim,
+            self.rope_head_dim,
+        )
         self._o_proj_block_size = (
             32 if getattr(self.wo_a, "weight_block_size", None) == [1, 32] else 128
         )

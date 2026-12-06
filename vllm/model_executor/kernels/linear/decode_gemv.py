@@ -163,10 +163,13 @@ class _DecodeGemv:
         cos_sin_cache: torch.Tensor,
         rope_dim: int,
         rotate: Callable[[], torch.Tensor],
+        *,
+        fused_fallback: Callable[[torch.nn.Module], torch.Tensor | None] | None = None,
     ) -> torch.Tensor:
         """`x . W^T` for `x` the heads of `o [M, heads, head_dim]` with each
         head's last `rope_dim` GPT-J pairs rotated back by `positions`: in
-        the GEMV for steps it takes, otherwise the layer's own kernel on
+        the GEMV for steps it takes, otherwise `fused_fallback(layer)` when
+        provided and supported, falling back to the layer's own kernel on
         `rotate()`, the rotated `x [M, K]`."""
         from .cute_dsl.fp8_gemv import GemvConfig, InverseRope, fp8_gemv
 
@@ -196,6 +199,8 @@ class _DecodeGemv:
             )
         layer = self.layer()
         assert layer is not None
+        if fused_fallback is not None and (out := fused_fallback(layer)) is not None:
+            return out
         return self.fallback(layer, rotate(), None)
 
     def gated_silu(

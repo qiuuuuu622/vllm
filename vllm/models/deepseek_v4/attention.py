@@ -284,6 +284,11 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         )
         self.wo_a.is_bmm = True
         self.wo_a.bmm_batch_size = self.n_local_groups
+        self.wo_a.wo_a_inv_rope_spec = (
+            self.n_local_heads // self.n_local_groups,
+            self.nope_head_dim,
+            self.rope_head_dim,
+        )
         self.wo_b = RowParallelLinear(
             self.n_groups * self.o_lora_rank,
             self.hidden_size,

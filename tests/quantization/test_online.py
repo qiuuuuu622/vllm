@@ -2857,13 +2857,23 @@ def test_online_quantization_targets_ignore_collision() -> None:
             "weight_only",
         ),
         (QuantizationConfigArgs(targets={"lm_head": "fp8_per_channel"}), "w8a8"),
+        (
+            QuantizationConfigArgs(targets={"lm_head": "nvfp4_weight_only"}),
+            "nvfp4_weight_only",
+        ),
+        (
+            QuantizationConfigArgs(targets={"re:.*lm_head$": "nvfp4_weight_only"}),
+            "nvfp4_weight_only",
+        ),
         (QuantizationConfigArgs(targets={"lm_head": "fp8_per_tensor"}), "unsupported"),
         (
             QuantizationConfigArgs(targets={"lm_head": "fp8_per_block"}),
             "unsupported",
         ),
         (quant_config_args(linear="fp8_per_channel"), None),
+        (quant_config_args(linear="nvfp4_weight_only"), None),
         (QuantizationConfigArgs(targets={"re:.*": "fp8_per_tensor"}), None),
+        (QuantizationConfigArgs(targets={"re:.*": "nvfp4_weight_only"}), None),
         (
             QuantizationConfigArgs(
                 targets={"re:.*": "fp8_per_channel"}, ignore=["lm_head"]
@@ -2874,10 +2884,14 @@ def test_online_quantization_targets_ignore_collision() -> None:
     ids=[
         "targets_weight_only_spec",
         "targets_per_channel",
+        "targets_nvfp4_weight_only",
+        "targets_regex_nvfp4_weight_only",
         "targets_per_tensor",
         "targets_per_block",
         "linear_spec",
+        "linear_nvfp4_weight_only",
         "broad_target",
+        "broad_target_nvfp4_weight_only",
         "broad_target_ignored_head",
     ],
 )
@@ -2888,7 +2902,6 @@ def test_online_quantization_lm_head_needs_explicit_target(
     scheme is the one the linear layers use for that name."""
     config = OnlineQuantizationConfig(args)
     if expected == "unsupported":
-        # Only per-channel FP8 is validated on the padded, sharded vocab.
         with pytest.raises(NotImplementedError, match="does not support the lm_head"):
             config.resolve_quant_method_cls(ParallelLMHead, "lm_head")
         return
@@ -2897,6 +2910,10 @@ def test_online_quantization_lm_head_needs_explicit_target(
         assert resolved is None
         return
     assert resolved is not None
+    if expected == "nvfp4_weight_only":
+        assert resolved[-1] is Nvfp4WeightOnlyOnlineLinearMethod
+        assert resolved[3].activation is None
+        return
     assert resolved[-1] is Fp8PtpcOnlineLinearMethod
     expected_activation = None if expected == "weight_only" else kFp8DynamicTokenSym
     assert resolved[3].activation == expected_activation
@@ -2932,6 +2949,142 @@ def test_online_resolve_quant_method_lm_head(default_vllm_config) -> None:
     default_vllm_config.model_config.convert_type = "classify"
     with pytest.raises(NotImplementedError, match="sequence classification"):
         resolve_quant_method(quant_config, _TestLMHead(), "lm_head")
+
+
+def test_online_nvfp4_target_lm_head_deepseek_v41_and_draft_sharing(
+    default_vllm_config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Opt-in `nvfp4_weight_only` target lm_head resolves cleanly on
+    DeepSeek-V4.1 while staying BF16 by default, and `share_target_lm_head`
+    reuses a matching already-quantized target head without duplicating it."""
+    from vllm.model_executor.layers.quantization import resolve_quant_method
+    from vllm.model_executor.layers.quantization.online.lm_head import (
+        is_lm_head_quantized_as,
+    )
+    from vllm.models.deepseek_v41.quant_config import DeepseekV4FP8Config
+    from vllm.v1.worker.gpu.spec_decode.eagle.utils import share_target_lm_head
+
+    default_vllm_config.model_config = SimpleNamespace(
+        dtype=torch.bfloat16, head_dtype=torch.bfloat16
+    )
+
+    # Default DeepseekV4FP8Config leaves ParallelLMHead unquantized (None).
+    base_cfg = DeepseekV4FP8Config(
+        is_checkpoint_fp8_serialized=True,
+        activation_scheme="dynamic",
+        weight_block_size=[32, 32],
+    )
+    assert resolve_quant_method(base_cfg, _TestLMHead(), "lm_head") is None
+
+    # Composed with targets={"re:.*lm_head$": "nvfp4_weight_only"} selects NVFP4.
+    base_cfg.online_quantization_config = OnlineQuantizationConfig(
+        QuantizationConfigArgs(targets={"re:.*lm_head$": "nvfp4_weight_only"})
+    )
+    for prefix in ("lm_head", "language_model.lm_head"):
+        method = resolve_quant_method(base_cfg, _TestLMHead(), prefix)
+        assert isinstance(method, Nvfp4WeightOnlyOnlineLinearMethod)
+        assert method.activation_quant_key is None
+
+    # Scheme-matching helper distinguishes exact method & activation mode.
+    nvfp4_head = _TestLMHead()
+    nvfp4_head.quant_method = Nvfp4WeightOnlyOnlineLinearMethod()
+    fp8_w8a8_head = _TestLMHead()
+    fp8_w8a8_head.quant_method = Fp8PtpcOnlineLinearMethod()
+    fp8_w8a16_head = _TestLMHead()
+    fp8_w8a16_head.quant_method = Fp8PtpcOnlineLinearMethod(None)
+    bf16_head = _TestLMHead()
+    bf16_head.quant_method = UnquantizedEmbeddingMethod()
+
+    assert is_lm_head_quantized_as(nvfp4_head, "nvfp4")
+    assert not is_lm_head_quantized_as(nvfp4_head, "fp8")
+    assert is_lm_head_quantized_as(fp8_w8a8_head, "fp8")
+    assert not is_lm_head_quantized_as(fp8_w8a16_head, "fp8")
+    assert not is_lm_head_quantized_as(bf16_head, "nvfp4")
+
+    # share_target_lm_head reuses matching target head without copying it.
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.quantization.online.lm_head.quantized_lm_head_copy",
+        lambda *_args: pytest.fail("matching target lm_head must be shared directly"),
+    )
+    draft = torch.nn.Module()
+    draft.has_own_lm_head = False
+    draft.lm_head = _TestLMHead()
+    installed = share_target_lm_head(draft, nvfp4_head, "nvfp4")
+    assert installed is nvfp4_head
+    assert draft.lm_head is nvfp4_head
+
+    # Mismatched draft quantization still rejects an already-quantized target.
+    monkeypatch.undo()
+    nvfp4_head.weight = torch.nn.Parameter(
+        torch.zeros((4, 8), dtype=torch.uint8), requires_grad=False
+    )
+    draft_mismatch = torch.nn.Module()
+    draft_mismatch.has_own_lm_head = False
+    with pytest.raises(ValueError, match="unquantized fp16/bf16 lm_head"):
+        share_target_lm_head(draft_mismatch, nvfp4_head, "fp8")
+
+    # SpecializedDecode low-batch lm_head warmup safely skips quantized heads
+    # without assuming a 2D BF16 `head.weight`.
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.logits import (
+        lm_head as sd_lm_head_mod,
+    )
+
+    quantized_head_1d = _TestLMHead()
+    quantized_head_1d.quant_method = Nvfp4WeightOnlyOnlineLinearMethod()
+    quantized_head_1d.weight = torch.nn.Parameter(
+        torch.zeros((8,), dtype=torch.uint8), requires_grad=False
+    )
+    assert sd_lm_head_mod._heads(quantized_head_1d) == []
+
+    # DeepseekV41LLMForCausalLM forwards vllm_config.quant_config to ParallelLMHead.
+    from vllm.models.deepseek_v41.nvidia import model as dsv41_model_mod
+
+    captured_head_kwargs: dict[str, Any] = {}
+
+    class _FakeBackbone(torch.nn.Module):
+        def __init__(self, *, vllm_config, prefix=""):
+            super().__init__()
+            self.column_gathers = False
+            self.layers = torch.nn.ModuleList()
+
+        def make_empty_intermediate_tensors(self, *args, **kwargs):
+            return None
+
+    def _capture_head(*args, **kwargs):
+        captured_head_kwargs.update(kwargs)
+        return _TestLMHead()
+
+    monkeypatch.setattr(dsv41_model_mod, "specialized_decode_config", lambda _cfg: None)
+    monkeypatch.setattr(dsv41_model_mod, "records_decode_metadata", lambda _cfg: False)
+    monkeypatch.setattr(
+        dsv41_model_mod, "_linear_scale_param_name", lambda *_a: "weight_scale_inv"
+    )
+    monkeypatch.setattr(
+        dsv41_model_mod, "get_pp_group", lambda: SimpleNamespace(is_last_rank=True)
+    )
+    monkeypatch.setattr(dsv41_model_mod, "ParallelLMHead", _capture_head)
+    monkeypatch.setattr(
+        dsv41_model_mod.DeepseekV41LLMForCausalLM, "model_cls", _FakeBackbone
+    )
+    fake_vllm_cfg = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(
+                vocab_size=128,
+                hidden_size=64,
+                num_hidden_layers=0,
+                n_group=1,
+            ),
+            dtype=torch.bfloat16,
+        ),
+        quant_config=base_cfg,
+        is_dsv41_encoder_only_prefill=False,
+    )
+    dsv41_model_mod.DeepseekV41LLMForCausalLM(
+        vllm_config=fake_vllm_cfg,  # type: ignore[arg-type]
+        prefix="language_model",
+    )
+    assert captured_head_kwargs["quant_config"] is base_cfg
+    assert captured_head_kwargs["prefix"] == "language_model.lm_head"
 
 
 def test_online_ptpc_activation_override(default_vllm_config) -> None:
