@@ -367,6 +367,8 @@ class SubstitutedRoutedExperts(RoutedExperts):
         shared_experts: "SharedExperts | None" = None,
         shared_experts_input: "SharedExpertsInput | None" = None,
         eplb_state: "EplbLayerState | None" = None,
+        output: torch.Tensor | None = None,
+        accumulate_output: bool = False,
     ) -> torch.Tensor:
         constant_output = self.expert_substitution.transform_routes(
             x, topk_weights, topk_ids
@@ -378,6 +380,8 @@ class SubstitutedRoutedExperts(RoutedExperts):
             shared_experts,
             shared_experts_input,
             eplb_state=eplb_state,
+            output=output,
+            accumulate_output=accumulate_output,
         )
         if isinstance(output, UnfinalizedMoEOutput):
             raise NotImplementedError(

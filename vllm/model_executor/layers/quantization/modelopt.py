@@ -1387,6 +1387,12 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
             a1q_scale=x_scale,
         )
 
+    def supports_accumulate_into_output(self) -> bool:
+        return (
+            self.moe_kernel is not None
+            and self.moe_kernel.supports_accumulate_into_output()
+        )
+
     def apply(
         self,
         layer: RoutedExperts,
@@ -1396,6 +1402,8 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
         shared_experts: SharedExperts | None,
         shared_experts_input: SharedExpertsInput | None,
         eplb_state: EplbLayerState | None = None,
+        output: torch.Tensor | None = None,
+        accumulate_output: bool = False,
     ) -> torch.Tensor | UnfinalizedMoEOutput:
         assert not self.is_monolithic
         assert self.moe_kernel is not None
@@ -1412,6 +1420,8 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
             shared_experts=shared_experts,
             shared_experts_input=shared_experts_input,
             eplb_state=eplb_state,
+            output=output,
+            accumulate_output=accumulate_output,
         )
 
 

@@ -144,7 +144,7 @@ from vllm.models.deepseek_v41.nvidia.ops.nvfp4_row_gather import (
 )
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
-from vllm.utils.math_utils import cdiv
+from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.worker.ubatching import (
     dbo_comm_handoff,
@@ -346,24 +346,47 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
             and self.experts.moe_config.should_defer_moe_finalize(num_tokens)
         )
 
+    def _can_pad_token_parallel_output(self) -> bool:
+        return (
+            not getattr(self, "use_native_mega_moe", False)
+            and hasattr(self.experts, "supports_padded_output_rows")
+            and self.experts.supports_padded_output_rows()
+        )
+
     def forward_token_parallel(
         self,
         x: torch.Tensor,
         num_tokens: int,
         input_ids: torch.Tensor | None,
         mega_gate_metadata: MegaGateRoutingMetadata | None = None,
+        *,
+        output_row_multiple: int = 1,
     ) -> torch.Tensor | MoEOutput:
         """The TP-partial MoE output of all `num_tokens` rows of a token-parallel
         layer from this rank's rows `x`, open where the experts defer their
         finalize. When the gather runs on the DMA ring, the rows are routed
         here and travel packed with their top-k as MXFP8 (`mxfp8_row_gather`)
-        or NVFP4 (`nvfp4_row_gather`), which the experts take directly."""
+        or NVFP4 (`nvfp4_row_gather`), which the experts take directly.
+
+        When `output_row_multiple > 1` and the backend supports row-aligned
+        outputs, trailing rows `[num_tokens:round_up(num_tokens, output_row_multiple)]`
+        are zero-padded in place so downstream `sp_reduce_scatter` skips `F.pad`."""
         top_k = self.experts.router.top_k
         front = self.routing_front
         can_route_locally = (
             self.gate_outside_runner
             and front is not None
             and front.takes_given(self.experts)
+        )
+        pad_output = (
+            output_row_multiple > 1
+            and num_tokens % output_row_multiple != 0
+            and not torch.compiler.is_compiling()
+            and not self.defers_finalize(num_tokens)
+            and self._can_pad_token_parallel_output()
+        )
+        padded_m = (
+            round_up(num_tokens, output_row_multiple) if pad_output else num_tokens
         )
         gather_mode: str | None = None
         if can_route_locally:
@@ -376,9 +399,35 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
             ):
                 gather_mode = "nvfp4_token"
         if gather_mode is None:
-            hidden_states = sp_all_gather(x)[:num_tokens]
+            gathered = sp_all_gather(x)
+            hidden_states = gathered[:num_tokens]
             if self.defers_finalize(num_tokens):
                 return self.forward_unfinalized(hidden_states, input_ids)
+            if pad_output:
+                if (
+                    getattr(self.gate, "tid2eid", None) is not None
+                    and input_ids is None
+                ):
+                    raise ValueError("DeepSeek V4 hash MoE routing requires input_ids.")
+                if (
+                    getattr(self.gate, "bias_vl", None) is not None
+                    and input_ids is None
+                ):
+                    raise ValueError(
+                        "DeepSeek V4 vision MoE routing requires input_ids."
+                    )
+                shared_in = (
+                    gathered
+                    if getattr(self, "shared_experts", None) is not None
+                    and gathered.shape[0] == padded_m
+                    else None
+                )
+                return self._forward_fused_moe(
+                    hidden_states,
+                    input_ids,
+                    shared_experts_input=shared_in,
+                    output_row_multiple=output_row_multiple,
+                )
             return self(hidden_states, input_ids, mega_gate_metadata)
         assert front is not None
         logger.info_once(
@@ -413,13 +462,29 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
                 forward_context.is_padding = is_padding
         if gather_mode == "mxfp8":
             packed = pack_rows(x, topk_weights, topk_ids)
-            codes, scales, topk_weights, topk_ids = unpack_rows(
-                sp_all_gather(packed)[:num_tokens], x.shape[1], topk_ids.shape[1]
+            gathered = sp_all_gather(packed)
+            unpack_count = (
+                padded_m
+                if pad_output
+                and getattr(self, "shared_experts", None) is not None
+                and gathered.shape[0] == padded_m
+                else num_tokens
             )
+            codes, scales, topk_weights, topk_ids = unpack_rows(
+                gathered[:unpack_count], x.shape[1], topk_ids.shape[1]
+            )
+            shared_rows: torch.Tensor | QuantizedActivation | None = None
+            if unpack_count > num_tokens:
+                shared_rows = QuantizedActivation(
+                    codes, scales, x.dtype, codes.shape, kMxfp8Dynamic
+                )
+                codes = codes[:num_tokens]
+                scales = scales[:num_tokens]
+                topk_weights = topk_weights[:num_tokens]
+                topk_ids = topk_ids[:num_tokens]
             rows = QuantizedActivation(
                 codes, scales, x.dtype, codes.shape, kMxfp8Dynamic
             )
-            shared_rows: torch.Tensor | QuantizedActivation | None = None
         else:
             shared_format: typing.Literal["none", "mxfp8", "bf16"] = (
                 "none"
@@ -428,14 +493,28 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
             )
             if gather_mode == "nvfp4_token":
                 packed = pack_nvfp4_token_rows(x, topk_weights, topk_ids)
+                gathered = sp_all_gather(packed)
+                unpack_count = (
+                    padded_m
+                    if pad_output
+                    and self.shared_experts is not None
+                    and gathered.shape[0] == padded_m
+                    else num_tokens
+                )
                 codes, scales, token_scales, topk_weights, topk_ids, shared = (
                     unpack_nvfp4_token_rows(
-                        sp_all_gather(packed)[:num_tokens],
+                        gathered[:unpack_count],
                         x.shape[1],
                         topk_ids.shape[1],
                         shared_format=shared_format,
                     )
                 )
+                if unpack_count > num_tokens:
+                    codes = codes[:num_tokens]
+                    scales = scales[:num_tokens]
+                    token_scales = token_scales[:num_tokens]
+                    topk_weights = topk_weights[:num_tokens]
+                    topk_ids = topk_ids[:num_tokens]
                 rows = QuantizedActivation(
                     codes,
                     scales,
@@ -448,13 +527,26 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
                 a1_gscale = self._nvfp4_a1_gscale()
                 assert a1_gscale is not None
                 packed = pack_nvfp4_rows(x, a1_gscale, topk_weights, topk_ids)
+                gathered = sp_all_gather(packed)
+                unpack_count = (
+                    padded_m
+                    if pad_output
+                    and self.shared_experts is not None
+                    and gathered.shape[0] == padded_m
+                    else num_tokens
+                )
                 codes, scales, topk_weights, topk_ids, shared = unpack_nvfp4_rows(
-                    sp_all_gather(packed)[:num_tokens],
+                    gathered[:unpack_count],
                     x.shape[1],
                     topk_ids.shape[1],
                     a1_gscale,
                     shared_format=shared_format,
                 )
+                if unpack_count > num_tokens:
+                    codes = codes[:num_tokens]
+                    scales = scales[:num_tokens]
+                    topk_weights = topk_weights[:num_tokens]
+                    topk_ids = topk_ids[:num_tokens]
                 rows = QuantizedActivation(
                     codes,
                     scales,
@@ -481,11 +573,15 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
                     router_logits=topk_weights,
                     shared_experts_input=shared_rows,
                 )
+            extra_kwargs: dict[str, typing.Any] = {}
+            if pad_output:
+                extra_kwargs["output_row_multiple"] = output_row_multiple
             return self.experts(
                 hidden_states=rows,
                 router_logits=topk_weights,
                 input_ids=input_ids,
                 shared_experts_input=shared_rows,
+                **extra_kwargs,
             )
 
     def _maybe_prequantize_mxfp8_rows(
@@ -511,7 +607,11 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
         )
 
     def _forward_fused_moe(
-        self, hidden_states: torch.Tensor, input_ids: torch.Tensor | None = None
+        self,
+        hidden_states: torch.Tensor,
+        input_ids: torch.Tensor | None = None,
+        shared_experts_input: torch.Tensor | QuantizedActivation | None = None,
+        output_row_multiple: int = 1,
     ) -> torch.Tensor:
         org_shape = hidden_states.shape
         router_logits = hidden_states
@@ -521,11 +621,19 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
         prequant = self._maybe_prequantize_mxfp8_rows(hidden_states)
         if prequant is not None:
             experts_input = prequant
+        extra: dict[str, typing.Any] = {}
+        if shared_experts_input is not None:
+            extra["shared_experts_input"] = shared_experts_input
+        if output_row_multiple > 1:
+            extra["output_row_multiple"] = output_row_multiple
         final_hidden_states = self.experts(
             hidden_states=experts_input,
             router_logits=router_logits,
             input_ids=input_ids,
+            **extra,
         )
+        if output_row_multiple > 1 and final_hidden_states.shape[0] != org_shape[0]:
+            return final_hidden_states
         return final_hidden_states.view(org_shape)
 
     def forward_unfinalized(
@@ -1249,12 +1357,17 @@ class DeepseekV4DecoderLayer(nn.Module):
             boundary_weight=self.hc_ffn_boundary_weight,
         )
         if self.token_parallel_step:
+            tp_size = get_tensor_model_parallel_world_size()
             out = self.ffn.forward_token_parallel(
-                x, positions.shape[0], input_ids, mega_gate_metadata
+                x,
+                positions.shape[0],
+                input_ids,
+                mega_gate_metadata,
+                output_row_multiple=tp_size,
             )
             if isinstance(out, MoEOutput):
                 # Padded to the reduce-scatter's rows in the same pass.
-                out = finalize_moe_output(out, get_tensor_model_parallel_world_size())
+                out = finalize_moe_output(out, tp_size)
             x = sp_reduce_scatter(out)
         elif self.ffn.defers_finalize(x.shape[0]):
             # The next layer's first boundary finalizes it with the all-reduce,

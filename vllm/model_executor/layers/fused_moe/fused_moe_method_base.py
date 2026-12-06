@@ -133,6 +133,11 @@ class FusedMoEMethodBase(QuantizeMethodBase):
     def supports_eplb(self) -> bool:
         return False
 
+    def supports_accumulate_into_output(self) -> bool:
+        """Whether `apply()` accepts `output` and `accumulate_output` to
+        accumulate routed outputs directly into a caller-provided buffer."""
+        return False
+
     @property
     def method_name(self) -> str:
         return self.__class__.__name__

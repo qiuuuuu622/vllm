@@ -360,6 +360,9 @@ class FlashInferCuteDSLSm12xExperts(mk.FusedMoEExpertsModular):
     def finalize_weight_and_reduce_impl(self) -> mk.TopKWeightAndReduce:
         return TopKWeightAndReduceNoOP()
 
+    def supports_accumulate_into_output(self) -> bool:
+        return True
+
     def _select_tiles(
         self,
         m: int,
@@ -882,6 +885,7 @@ class FlashInferCuteDSLSm12xExperts(mk.FusedMoEExpertsModular):
         workspace2: torch.Tensor,
         expert_tokens_meta: mk.ExpertTokensMetadata | None,
         apply_router_weight_on_input: bool,
+        accumulate_output: bool = False,
     ) -> None:
         m = int(hidden_states.shape[0])
         if m == 0:
@@ -946,6 +950,11 @@ class FlashInferCuteDSLSm12xExperts(mk.FusedMoEExpertsModular):
         if gather:
             fc1_a_q, fc1_a_sf = x_q, x_sf
         else:
+            if accumulate_output and mk._tensors_overlap(output, workspace13):
+                raise ValueError(
+                    "accumulate_output=True requires `output` disjoint from "
+                    "`workspace13` when scattering FC1 inputs."
+                )
             fc1_a_q, fc1_a_sf = self._scatter_inputs(
                 x_q,
                 x_sf,
@@ -978,9 +987,13 @@ class FlashInferCuteDSLSm12xExperts(mk.FusedMoEExpertsModular):
             fc1_mod,
         )
 
-        # Stage 2 writes `output` (which may alias `workspace13`) while reading
-        # only disjoint `workspace2` tensors.
-        output.zero_()
+        # Stage 2 writes `output` (which may alias `workspace13` when
+        # `accumulate_output=False`) while reading only disjoint `workspace2`
+        # tensors. When `accumulate_output=True`, `output` already holds the
+        # base values (e.g. shared experts) and `Fc2Finalize` atomically adds
+        # into it via `red.global.add.noftz.v4.bf16x2`.
+        if not accumulate_output:
+            output.zero_()
         if fc2_swap and not (fc1_swap and fc2_tile[0] == fc1_tile[0]):
             q0_mod.build_nvfp4_worklist(
                 ws["offsets"],

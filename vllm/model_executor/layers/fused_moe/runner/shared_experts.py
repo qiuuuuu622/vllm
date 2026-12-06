@@ -224,6 +224,20 @@ class SharedExperts(torch.nn.Module):
         self._output[self._output_idx] = None
         return output
 
+    def pop_ready_output(self) -> torch.Tensor | None:
+        """Consume and return the already-computed output if present, else None."""
+        idx = self._output_idx
+        output = self._output[idx]
+        if output is not None:
+            self._output[idx] = None
+        return output
+
+    def restore_output(self, output: torch.Tensor) -> None:
+        """Restore a popped output when an in-place consumer declines it."""
+        idx = self._output_idx
+        assert self._output[idx] is None
+        self._output[idx] = output
+
     def forward(
         self,
         shared_experts_input: SharedExpertsInput,

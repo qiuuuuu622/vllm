@@ -1464,6 +1464,8 @@ class RoutedExperts(PluggableLayer):
         shared_experts: "SharedExperts | None" = None,
         shared_experts_input: "SharedExpertsInput | None" = None,
         eplb_state: "EplbLayerState | None" = None,
+        output: torch.Tensor | None = None,
+        accumulate_output: bool = False,
     ) -> torch.Tensor | UnfinalizedMoEOutput:
         """Execute routed experts using the quantization method's apply function.
 
@@ -1479,12 +1481,24 @@ class RoutedExperts(PluggableLayer):
             shared_experts: The shared experts (if any)
             shared_experts_input: Input for shared experts (if any)
             eplb_state: Layer EPLB state when prepare fuses EPLB mapping
+            output: Optional pre-allocated destination tensor written in place
+            accumulate_output: When True, add routed outputs directly into
+                `output` without zeroing it first
 
         Returns:
             Finalized routed states or a deferred-finalize output.
 
         """
         assert not self.quant_method.is_monolithic
+
+        extra: dict[str, Any] = {}
+        if output is not None or accumulate_output:
+            assert self.quant_method.supports_accumulate_into_output(), (
+                f"{type(self.quant_method).__name__} does not support "
+                "caller-provided output buffers."
+            )
+            extra["output"] = output
+            extra["accumulate_output"] = accumulate_output
 
         # Modular kernels use pre-computed routing
         return self.quant_method.apply(
@@ -1495,6 +1509,7 @@ class RoutedExperts(PluggableLayer):
             shared_experts=shared_experts,
             shared_experts_input=shared_experts_input,
             eplb_state=eplb_state,
+            **extra,
         )
 
     def forward_monolithic(

@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, cast
 import torch
 import torch.nn.functional as F
 
+import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.parallel import ExpertPlacementStrategy
 from vllm.distributed import (
@@ -62,6 +63,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 from vllm.model_executor.layers.utils import dispatch_unquantized_gemm
 from vllm.model_executor.utils import refill_derived
 from vllm.platforms import current_platform
+from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import (
     _USE_LAYERNAME,
     LayerName,
@@ -142,6 +144,17 @@ def _moe_forward(
     hidden_dim_unpadded: int,
 ) -> torch.Tensor:
     layer = get_layer_from_name(_resolve_layer_name(layer_name))
+    if getattr(layer, "shared_experts", None) is not None:
+        return cast(
+            torch.Tensor,
+            layer._forward_impl(
+                hidden_states,
+                router_logits,
+                shared_experts_input,
+                input_ids,
+                combine_shared_output=True,
+            ),
+        )
     return cast(
         torch.Tensor,
         layer._forward_impl(
@@ -319,6 +332,7 @@ class MoERunner(MoERunnerInterface):
         self.layer_name = layer_name
 
         self._forward_entry = self._select_forward()
+        self._single_output_forward_entry = self._select_forward(single_output=True)
 
         # For smuggling this layer into the fused moe custom op
         register_layer_for_moe_forward_op(get_current_vllm_config(), self)
@@ -331,11 +345,14 @@ class MoERunner(MoERunnerInterface):
         for name in self.routed_experts.load_weights(weights):
             yield f"routed_experts.{name}"
 
-    def _select_forward(self) -> Callable:
+    def _select_forward(self, *, single_output: bool | None = None) -> Callable:
+        use_single = (
+            self._shared_experts is None if single_output is None else single_output
+        )
         if current_platform.is_tpu():
             # TODO: Once the OOM issue for the TPU backend is resolved, we
             # will switch to using the moe_forward custom op.
-            return _moe_forward if self._shared_experts is None else _moe_forward_shared
+            return _moe_forward if use_single else _moe_forward_shared
 
         if (
             current_platform.is_cpu()
@@ -346,11 +363,11 @@ class MoERunner(MoERunnerInterface):
             # it too, see modular_kernel.py) -- the ContextVar-based lane
             # lookup was the only part of this call graph Dynamo can't
             # trace, so CPU can always call the fused-MoE op directly.
-            return _moe_forward if self._shared_experts is None else _moe_forward_shared
+            return _moe_forward if use_single else _moe_forward_shared
 
         return (
             torch.ops.vllm.moe_forward
-            if self._shared_experts is None
+            if use_single
             else torch.ops.vllm.moe_forward_shared
         )
 
@@ -661,6 +678,45 @@ class MoERunner(MoERunnerInterface):
             assert shared_experts_input is not None
             self._shared_experts(shared_experts_input, order)
 
+    def supports_accumulate_into_shared_output(self) -> bool:
+        """Whether routed experts can accumulate directly into `shared_output`
+        in place, skipping `output.zero_()` and the separate `shared + routed`
+        addition."""
+        return (
+            self._shared_experts is not None
+            and not self.routed_experts.quant_method.is_monolithic
+            and self._quant_method.supports_accumulate_into_output()
+            and self.routed_scaling_factor == 1.0
+            and self.routed_output_transform is None
+            and not self._fused_output_is_reduced
+            and not self.do_naive_dispatch_combine
+            and self.moe_config.pcp_size == 1
+            and not self.moe_config.is_lora_enabled
+        )
+
+    def supports_padded_output_rows(self) -> bool:
+        """Whether `forward(..., output_row_multiple=...)` can emit a
+        zero-padded `[round_up(m, row_multiple), H]` buffer in place."""
+        moe_kernel = self._quant_method.moe_kernel
+        return (
+            not self.routed_experts.quant_method.is_monolithic
+            and moe_kernel is not None
+            and isinstance(moe_kernel.impl, mk.FusedMoEKernelModularImpl)
+            and moe_kernel.prepare_finalize.supports_accumulate_into_output()
+            and self._quant_method.supports_accumulate_into_output()
+            and self.routed_scaling_factor == 1.0
+            and self.routed_output_transform is None
+            and not self._fused_output_is_reduced
+            and not self.do_naive_dispatch_combine
+            and self.moe_config.pcp_size == 1
+            and not self.moe_config.is_lora_enabled
+            and not isinstance(self.router, ZeroExpertRouter)
+            and (
+                self._shared_experts is None
+                or self.supports_accumulate_into_shared_output()
+            )
+        )
+
     def _apply_quant_method(
         self,
         hidden_states: torch.Tensor | QuantizedActivation,
@@ -669,6 +725,8 @@ class MoERunner(MoERunnerInterface):
         input_ids: torch.Tensor | None = None,
         shared_experts_overlapping: bool = False,
         hidden_states_scale: torch.Tensor | None = None,
+        combine_shared_output: bool = False,
+        output_row_multiple: int = 1,
     ) -> tuple[torch.Tensor | None, torch.Tensor | UnfinalizedMoEOutput]:
         """Run expert routing and the fused MoE kernel via the quant method.
 
@@ -696,6 +754,7 @@ class MoERunner(MoERunnerInterface):
             else hidden_states
         )
         quantized = rows is not hidden_states
+        accumulated_shared = False
         if (
             self.routed_experts.quant_method.is_monolithic
             and self.moe_config.dp_size > 1
@@ -768,18 +827,110 @@ class MoERunner(MoERunnerInterface):
                     )
             topk_weights, topk_ids = routed
 
+            in_dtype = (
+                hidden_states.orig_dtype
+                if isinstance(hidden_states, QuantizedActivation)
+                else hidden_states.dtype
+            )
+            in_hidden_dim = (
+                hidden_states.orig_shape[-1]
+                if isinstance(hidden_states, QuantizedActivation)
+                else rows.shape[-1]
+            )
+            m = rows.shape[0]
+            padded_m = (
+                round_up(m, output_row_multiple) if output_row_multiple > 1 else m
+            )
+
+            output_container: torch.Tensor | None = None
+            routed_output_buf: torch.Tensor | None = None
+            accumulate_output = False
+            modular_impl = (
+                moe_kernel.impl
+                if moe_kernel is not None
+                and isinstance(moe_kernel.impl, mk.FusedMoEKernelModularImpl)
+                else None
+            )
+
+            if (
+                combine_shared_output
+                and not shared_experts_overlapping
+                and self._shared_experts is not None
+                and modular_impl is not None
+                and self.supports_accumulate_into_shared_output()
+            ):
+                ready_shared = self._shared_experts.pop_ready_output()
+                if ready_shared is not None:
+                    out_hidden_dim = modular_impl.fused_experts.output_hidden_dim(
+                        in_hidden_dim
+                    )
+                    valid_rows = ready_shared.ndim == 2 and (
+                        ready_shared.shape[0] == m
+                        or (
+                            padded_m > m
+                            and ready_shared.shape[0] == padded_m
+                            and self.supports_padded_output_rows()
+                        )
+                    )
+                    if (
+                        valid_rows
+                        and ready_shared.shape[1] == out_hidden_dim
+                        and ready_shared.dtype == in_dtype
+                        and ready_shared.device == rows.device
+                        and ready_shared.is_contiguous()
+                    ):
+                        if ready_shared.shape[0] > m:
+                            # Zero only the trailing TP-alignment padding rows.
+                            ready_shared[m:].zero_()
+                            routed_output_buf = ready_shared[:m]
+                        else:
+                            routed_output_buf = ready_shared
+                        output_container = ready_shared
+                        accumulate_output = True
+                        accumulated_shared = True
+                    else:
+                        self._shared_experts.restore_output(ready_shared)
+            elif (
+                self._shared_experts is None
+                and padded_m > m
+                and modular_impl is not None
+                and self.supports_padded_output_rows()
+            ):
+                out_hidden_dim = modular_impl.fused_experts.output_hidden_dim(
+                    in_hidden_dim
+                )
+                output_container = torch.empty(
+                    (padded_m, out_hidden_dim),
+                    dtype=in_dtype,
+                    device=rows.device,
+                )
+                output_container[m:].zero_()
+                routed_output_buf = output_container[:m]
+
             fused_out = self.routed_experts.forward_modular(
                 x=hidden_states,
                 topk_weights=topk_weights,
                 topk_ids=topk_ids,
-                shared_experts=self._shared_experts,
-                shared_experts_input=shared_experts_input,
+                shared_experts=None if accumulated_shared else self._shared_experts,
+                shared_experts_input=(
+                    None if accumulated_shared else shared_experts_input
+                ),
                 eplb_state=eplb_state if fuse_eplb else None,
+                output=routed_output_buf,
+                accumulate_output=accumulate_output,
             )
+            if output_container is not None:
+                assert isinstance(fused_out, torch.Tensor)
+                assert routed_output_buf is not None
+                assert fused_out is routed_output_buf
+                fused_out = output_container
 
         if shared_experts_overlapping:
             assert self._shared_experts is not None
             self._shared_experts.wait()
+
+        if accumulated_shared:
+            return None, fused_out
 
         return (
             self._shared_experts.output if self._shared_experts is not None else None,
@@ -827,6 +978,7 @@ class MoERunner(MoERunnerInterface):
         router_logits: torch.Tensor,
         input_ids: torch.Tensor | None = None,
         shared_experts_input: SharedExpertsInput | None = None,
+        output_row_multiple: int = 1,
     ) -> torch.Tensor:
         """Invoke the fused moe layer.
 
@@ -871,22 +1023,48 @@ class MoERunner(MoERunnerInterface):
             )
         )
 
-        if isinstance(hidden_states, QuantizedActivation) or isinstance(
-            shared_experts_input, QuantizedActivation
+        combine_shared_in_impl = (
+            og_hidden_dim_pre_xform is None
+            and self.supports_accumulate_into_shared_output()
+        )
+        effective_row_multiple = (
+            output_row_multiple
+            if (
+                output_row_multiple > 1
+                and og_hidden_dim_pre_xform is None
+                and not torch.compiler.is_compiling()
+                and self.supports_padded_output_rows()
+            )
+            else 1
+        )
+
+        if (
+            isinstance(hidden_states, QuantizedActivation)
+            or isinstance(shared_experts_input, QuantizedActivation)
+            or effective_row_multiple > 1
         ):
-            # Custom ops only accept Tensor args; QuantizedActivation handoff
-            # runs directly via _forward_impl outside torch.compile.
+            # Custom ops only accept Tensor args and preserve `hidden_states`
+            # row count; QuantizedActivation or row-padded outputs run directly
+            # via _forward_impl outside torch.compile.
             assert not torch.compiler.is_compiling(), (
-                "A QuantizedActivation input requires eager or CUDA-graph execution."
+                "A QuantizedActivation or row-padded input requires eager or "
+                "CUDA-graph execution."
             )
             result = self._forward_impl(
                 hidden_states,
                 router_logits,
                 shared_experts_input,
                 input_ids,
+                combine_shared_output=combine_shared_in_impl,
+                output_row_multiple=effective_row_multiple,
             )
         else:
-            result = self._forward_entry(
+            forward_entry = (
+                self._single_output_forward_entry
+                if combine_shared_in_impl
+                else self._forward_entry
+            )
+            result = forward_entry(
                 hidden_states,
                 router_logits,
                 shared_experts_input,
@@ -1025,6 +1203,8 @@ class MoERunner(MoERunnerInterface):
         self,
         shared_output: torch.Tensor | None,
         hidden_states: torch.Tensor | UnfinalizedMoEOutput,
+        *,
+        combine_shared_output: bool = False,
     ) -> (
         torch.Tensor
         | UnfinalizedMoEOutput
@@ -1051,6 +1231,21 @@ class MoERunner(MoERunnerInterface):
                 )
             hidden_states = get_pcp_group().reduce_scatter(hidden_states, dim=0)
 
+        if combine_shared_output:
+            if shared_output is None:
+                return hidden_states
+            assert isinstance(hidden_states, torch.Tensor)
+            if (
+                shared_output.ndim == 2
+                and hidden_states.ndim == 2
+                and shared_output.shape[0] > hidden_states.shape[0]
+            ):
+                m_routed = hidden_states.shape[0]
+                shared_output[:m_routed].add_(hidden_states)
+                shared_output[m_routed:].zero_()
+                return shared_output
+            return shared_output + hidden_states
+
         if self.shared_experts is not None:
             assert shared_output is not None
             return shared_output, hidden_states
@@ -1063,6 +1258,9 @@ class MoERunner(MoERunnerInterface):
         router_logits: torch.Tensor,
         shared_experts_input: SharedExpertsInput | None,
         input_ids: torch.Tensor | None = None,
+        *,
+        combine_shared_output: bool = False,
+        output_row_multiple: int = 1,
     ) -> (
         torch.Tensor
         | UnfinalizedMoEOutput
@@ -1129,11 +1327,14 @@ class MoERunner(MoERunnerInterface):
                 input_ids=input_ids,
                 shared_experts_overlapping=shared_experts_overlapping,
                 hidden_states_scale=hidden_states_scale,
+                combine_shared_output=combine_shared_output,
+                output_row_multiple=output_row_multiple,
             )
 
             return self._maybe_combine(
                 shared_output,
                 hidden_states,
+                combine_shared_output=combine_shared_output,
             )
 
     #########################################################
