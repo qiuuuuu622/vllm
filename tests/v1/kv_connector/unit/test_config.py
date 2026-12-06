@@ -96,7 +96,7 @@ def test_dsv41_encoder_only_handoff_accepts_initial_boundary(role):
 
 @pytest.mark.skip_global_cleanup
 def test_dsv41_encoder_only_handoff_accepts_multi_connector_dbo_and_dspark_consumer():
-    # Prod Pro 6000 P: MultiConnector[Nixl + MooncakeStore] + DBO (DP=1)
+    # Prod Pro 6000 P: MultiConnector[Nixl + MooncakeStore] + DBO (DP=1) + async
     p_cfg = _dsv41_handoff_config(
         connector="MultiConnector",
         role="kv_both",
@@ -107,11 +107,17 @@ def test_dsv41_encoder_only_handoff_accepts_multi_connector_dbo_and_dspark_consu
             ]
         },
         ubatching=True,
+        async_scheduling=True,
         dp=1,
     )
     VllmConfig._verify_dsv41_encoder_only_handoff(p_cfg)
     assert p_cfg.kv_transfer_config is not None
     assert p_cfg.kv_transfer_config.dsv41_encoder_only_nixl_role() == "kv_producer"
+
+    # Dedicated NixlConnector producer also accepts async scheduling.
+    VllmConfig._verify_dsv41_encoder_only_handoff(
+        _dsv41_handoff_config(role="kv_producer", async_scheduling=True)
+    )
 
     # Production Pro 6000 D: NixlConnector(kv_consumer) + DSpark drafter (window=128)
     d_cfg = _dsv41_handoff_config(
@@ -172,7 +178,6 @@ def test_dsv41_encoder_only_handoff_separates_producer_compile_factors():
         ({"pcp": 2}, "does not support prefill context parallelism"),
         ({"dcp": 2}, "does not support decode context parallelism"),
         ({"ubatching": True, "dp": 2}, "data_parallel_size > 1"),
-        ({"async_scheduling": True}, "requires --no-async-scheduling"),
         ({"bounded_replay": False}, "requires SWA bounded replay"),
         ({"num_layers": 39}, "requires the 40-layer"),
         ({"index_sources": (2, 8, 14)}, "complete Main-KV/Indexer-K sources"),

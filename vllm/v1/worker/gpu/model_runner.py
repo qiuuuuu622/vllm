@@ -2681,6 +2681,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.is_dsv41_encoder_only_prefill:
             self.postprocess_num_computed_tokens(input_batch)
             self.model_state.postprocess_state(input_batch.idx_mapping, 0)
+            take_kv_transfer_results = self.kv_connector.transfer_results_taker()
             kv_connector_output = self.kv_connector.post_forward(finished_req_ids)
             output = ModelRunnerOutput(
                 req_ids=input_batch.req_ids,
@@ -2692,7 +2693,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             return AsyncCacheOnlyOutput(
                 output,
                 self.main_stream,
-                take_kv_transfer_results=self.kv_connector.transfer_results_taker(),
+                take_kv_transfer_results=take_kv_transfer_results,
             )
 
         # Last rank: sample tokens
@@ -2944,6 +2945,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             BreakableCUDAGraphWrapper.clear_all_graphs()
         if self.aux_output_connector is not None:
             self.aux_output_connector.close()
+        if getattr(self, "ubatch_runner", None) is not None:
+            assert self.ubatch_runner is not None
+            self.ubatch_runner.close()
+            self.ubatch_runner = None
         set_offloader(None)
         self.cudagraph_manager = None
         self.fast_prefill = None

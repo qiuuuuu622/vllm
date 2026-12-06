@@ -6,9 +6,10 @@ import contextlib
 import functools
 import math
 import threading
+import weakref
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import numpy as np
@@ -597,6 +598,133 @@ def _should_serialize_dbo_comm(tp_group: Any, device: torch.device) -> bool:
     return False
 
 
+@dataclass(slots=True)
+class _UBatchJob:
+    ubatch_context: Any
+    inputs: dict[str, Any]
+    model: Any
+    compute_stream: Any
+    for_capture: bool
+    outputs: dict[int, Any]
+    errors: dict[int, BaseException]
+
+
+class _UBatchWorker:
+    """Persistent thread that executes one microbatch slot across steps."""
+
+    def __init__(
+        self,
+        worker_id: int,
+        device: torch.device,
+        dtype: Any,
+        comm_stream: Any,
+    ) -> None:
+        self.device = device
+        self.dtype = dtype
+        self.comm_stream = comm_stream
+        self._start_event = threading.Event()
+        self._done_event = threading.Event()
+        self._done_event.set()
+        self._stop = False
+        self.failed = False
+        self._job: _UBatchJob | None = None
+        self.thread = threading.Thread(
+            target=self._run_loop,
+            name=f"ubatch-worker-{worker_id}",
+            daemon=True,
+        )
+        self.thread.start()
+
+    @property
+    def is_alive(self) -> bool:
+        return not self.failed and self.thread.is_alive()
+
+    @property
+    def is_busy(self) -> bool:
+        return not self._done_event.is_set()
+
+    def submit(self, job: _UBatchJob) -> None:
+        self._done_event.clear()
+        self._job = job
+        self._start_event.set()
+
+    def wait_done(self) -> None:
+        self._done_event.wait()
+
+    def stop(self) -> None:
+        self._stop = True
+        self._start_event.set()
+
+    def join(self) -> None:
+        if self.thread is not threading.current_thread():
+            self.thread.join()
+
+    @torch.inference_mode()
+    def _run_loop(self) -> None:
+        device_initialized = self.device.type == "cpu"
+        while True:
+            self._start_event.wait()
+            self._start_event.clear()
+            if self._stop:
+                return
+            job = self._job
+            if job is None:
+                continue
+            ubatch_context = job.ubatch_context
+            entered = False
+            try:
+                if not device_initialized:
+                    # Persistent threads bind to the worker's device once.
+                    torch.accelerator.set_device_index(self.device.index)
+                    device_initialized = True
+                if job.for_capture:
+                    # Allocate cuBLAS workspaces before capture.
+                    for stream in (job.compute_stream, self.comm_stream):
+                        with torch.cuda.stream(stream):
+                            torch.cuda.current_blas_handle()
+                            if current_platform.is_rocm():
+                                # hipBLASLt handles are per thread and stream and
+                                # only a GEMM creates one; creating it in capture
+                                # fails.
+                                x = torch.zeros(
+                                    1, 1, dtype=self.dtype, device=self.device
+                                )
+                                torch.mm(x, x)
+                with ubatch_context:
+                    entered = True
+                    job.outputs[ubatch_context.id] = job.model(**job.inputs)
+            except BaseException as e:  # noqa: BLE001
+                # Recorded so finish() can report which microbatch broke.
+                # Note the siblings are not told to unwind: microbatches hand
+                # control to each other, so one that dies mid-forward leaves
+                # the others parked on a handoff that never comes and the step
+                # hangs. Fixing it means changing the handoff protocol in
+                # ubatching.py.
+                job.errors[ubatch_context.id] = e
+                # The sibling may wait on a hand-off forever: log before finish().
+                logger.exception("Microbatch %d failed", ubatch_context.id)
+                self.failed = True
+                if not entered:
+                    with contextlib.suppress(Exception):
+                        ubatch_context.ready_barrier.abort()
+            finally:
+                self._job = None
+                job = None
+                ubatch_context = None
+                self._done_event.set()
+            if self.failed:
+                return
+
+
+def _shutdown_workers(workers: list[_UBatchWorker | None]) -> None:
+    live = [w for w in workers if w is not None]
+    workers.clear()
+    for worker in live:
+        worker.stop()
+    for worker in live:
+        worker.join()
+
+
 class UBatchRunner:
     """Runs the model on two or more microbatches that overlap each other.
 
@@ -676,6 +804,8 @@ class UBatchRunner:
                     pynccl_comm.bind_stream(self.comm_stream)
                     bound_comms.add(id(pynccl_comm))
         self._pending_finish: Callable[[], Any] | None = None
+        self._workers: list[_UBatchWorker | None] = []
+        self._finalizer = weakref.finalize(self, _shutdown_workers, self._workers)
         self.sm_control = create_sm_control_context(self.parallel_config)
         current_platform.prepare_ubatch_streams(
             self.device,
@@ -819,6 +949,28 @@ class UBatchRunner:
         finish = self.begin_capturable_run(model, model_inputs, ubatch_state)
         return finish()
 
+    def _ensure_workers(self) -> list[_UBatchWorker]:
+        workers = self._workers
+        if len(workers) != self.num_ubatches:
+            _shutdown_workers(workers)
+            workers.extend([None] * self.num_ubatches)
+        dtype = self.vllm_config.model_config.dtype
+        resolved: list[_UBatchWorker] = []
+        for i in range(self.num_ubatches):
+            worker = workers[i]
+            if worker is None or not worker.is_alive:
+                if worker is not None:
+                    worker.stop()
+                    worker.join()
+                worker = _UBatchWorker(i, self.device, dtype, self.comm_stream)
+                workers[i] = worker
+            resolved.append(worker)
+        return resolved
+
+    def _reset_barrier_if_broken(self) -> None:
+        if self.ready_barrier.broken:
+            self.ready_barrier.reset()
+
     def begin_capturable_run(
         self,
         model: Any,
@@ -826,18 +978,21 @@ class UBatchRunner:
         ubatch_state: UBatchState,
         for_capture: bool = False,
     ) -> Callable[[], Any]:
-        """Start microbatch threads and return a callback to run and join them.
+        """Dispatch microbatch workers and return a callback to run and wait.
 
-        For capture, start threads outside the graph and call the callback inside.
+        For capture, park workers outside the graph and call the callback inside.
         `for_capture` selects the capture stream and initializes cuBLAS workspaces
         before capture.
 
         Call the callback exactly once on this thread, or call `abort_pending_run`
-        on failure to release parked threads.
+        on failure to release parked workers.
         """
         ubatch_slices = ubatch_state.slices
         assert len(ubatch_slices) == len(ubatch_state.forward_contexts)
         assert len(ubatch_slices) == self.num_ubatches
+
+        self._reset_barrier_if_broken()
+        workers = self._ensure_workers()
 
         compute_stream = self.capture_stream if for_capture else current_stream()
         ubatch_contexts = make_ubatch_contexts(
@@ -853,73 +1008,73 @@ class UBatchRunner:
 
         outputs: dict[int, Any] = {}
         errors: dict[int, BaseException] = {}
-        dtype = self.vllm_config.model_config.dtype
 
-        @torch.inference_mode()
-        def run_ubatch(ubatch_context, inputs: dict[str, Any]) -> None:
-            try:
-                # New threads must select the worker's device.
-                torch.accelerator.set_device_index(self.device.index)
-                if for_capture:
-                    # Allocate cuBLAS workspaces before capture.
-                    for stream in (compute_stream, self.comm_stream):
-                        with torch.cuda.stream(stream):
-                            torch.cuda.current_blas_handle()
-                            if current_platform.is_rocm():
-                                # hipBLASLt handles are per thread and stream and
-                                # only a GEMM creates one; creating it in capture
-                                # fails.
-                                x = torch.zeros(1, 1, dtype=dtype, device=self.device)
-                                torch.mm(x, x)
-                with ubatch_context:
-                    outputs[ubatch_context.id] = model(**inputs)
-            except BaseException as e:  # noqa: BLE001
-                # Recorded so the join below can report which microbatch broke.
-                # Note the siblings are not told to unwind: microbatches hand
-                # control to each other, so one that dies mid-forward leaves
-                # the others parked on a handoff that never comes and the step
-                # hangs. Fixing it means changing the handoff protocol in
-                # ubatching.py.
-                errors[ubatch_context.id] = e
-                # The sibling may wait on a hand-off forever: log before the join.
-                logger.exception("Microbatch %d failed", ubatch_context.id)
+        sliced_inputs = [
+            slice_model_inputs(
+                model_inputs,
+                ubatch_slice,
+                self.model_state.request_inputs,
+                self.model_state.request_history_inputs,
+                continued_tokens=continued_tokens,
+            )
+            for ubatch_slice, continued_tokens in zip(
+                ubatch_slices, ubatch_state.continued_tokens
+            )
+        ]
 
-        # Threads own the forward context; keep it cleared and SMs reserved
-        # until finish joins them.
+        # Workers own the forward context; keep it cleared and SMs reserved
+        # until finish waits for them.
         stack = ExitStack()
         stack.enter_context(override_forward_context(None))
         stack.enter_context(self.sm_control)
 
-        threads = []
-        for ubatch_context, ubatch_slice, continued_tokens in zip(
-            ubatch_contexts, ubatch_slices, ubatch_state.continued_tokens
-        ):
-            thread = threading.Thread(
-                target=run_ubatch,
-                args=(
-                    ubatch_context,
-                    slice_model_inputs(
-                        model_inputs,
-                        ubatch_slice,
-                        self.model_state.request_inputs,
-                        self.model_state.request_history_inputs,
-                        continued_tokens=continued_tokens,
-                    ),
-                ),
-            )
-            threads.append(thread)
-            thread.start()
+        try:
+            for worker, ubatch_context, inputs in zip(
+                workers, ubatch_contexts, sliced_inputs
+            ):
+                worker.submit(
+                    _UBatchJob(
+                        ubatch_context=ubatch_context,
+                        inputs=inputs,
+                        model=model,
+                        compute_stream=compute_stream,
+                        for_capture=for_capture,
+                        outputs=outputs,
+                        errors=errors,
+                    )
+                )
 
-        # Park all threads before the caller starts capture.
-        self.ready_barrier.wait()
+            # Park all workers before the caller starts capture.
+            self.ready_barrier.wait()
+        except BaseException as exc:
+            with contextlib.suppress(Exception):
+                self.ready_barrier.abort()
+            for ctx in ubatch_contexts:
+                ctx.cpu_wait_event.set()
+            for worker in workers:
+                if worker.is_busy:
+                    worker.wait_done()
+                if worker.failed:
+                    worker.join()
+            self._reset_barrier_if_broken()
+            stack.close()
+            if isinstance(exc, threading.BrokenBarrierError) and errors:
+                failed = next(iter(errors))
+                raise RuntimeError(
+                    f"Microbatch {failed} of {self.num_ubatches} failed"
+                ) from errors[failed]
+            raise
 
         def finish() -> Any:
             try:
                 ubatch_contexts[0].cpu_wait_event.set()
-                for thread in threads:
-                    thread.join()
+                for worker in workers:
+                    worker.wait_done()
+                    if worker.failed:
+                        worker.join()
             finally:
                 self._pending_finish = None
+                self._reset_barrier_if_broken()
                 stack.close()
 
             if errors:
@@ -933,7 +1088,7 @@ class UBatchRunner:
         return finish
 
     def abort_pending_run(self) -> None:
-        """Release and join parked threads after a failed capture."""
+        """Release and wait for parked workers after a failed capture."""
         if self._pending_finish is None:
             return
         try:
@@ -942,6 +1097,13 @@ class UBatchRunner:
             logger.exception("Failed to join microbatch threads after an abort")
         finally:
             self._pending_finish = None
+
+    def close(self) -> None:
+        """Stop and join persistent microbatch worker threads."""
+        self.abort_pending_run()
+        _shutdown_workers(self._workers)
+
+    shutdown = close
 
 
 def maybe_build_ubatch_runner(
