@@ -183,6 +183,10 @@ class ModelState(ABC):
         on `stream`: the model graphs' capture stream, if any."""
         return None
 
+    def release_inner_cudagraphs(self) -> None:
+        """Release CUDA graphs captured by `capture_inner_cudagraphs`."""
+        return None
+
     def get_additional_cg_support(self) -> tuple[AttentionCGSupport, str | None]:
         """Cudagraph support of attention groups this ModelState builds outside
         `init_attn_backend` (e.g. encoder-only layers).
