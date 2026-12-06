@@ -373,7 +373,7 @@ class SubstitutedRoutedExperts(RoutedExperts):
         constant_output = self.expert_substitution.transform_routes(
             x, topk_weights, topk_ids
         )
-        output = super().forward_modular(
+        result = super().forward_modular(
             x,
             topk_weights,
             topk_ids,
@@ -383,12 +383,12 @@ class SubstitutedRoutedExperts(RoutedExperts):
             output=output,
             accumulate_output=accumulate_output,
         )
-        if isinstance(output, UnfinalizedMoEOutput):
+        if isinstance(result, UnfinalizedMoEOutput):
             raise NotImplementedError(
                 "expert substitution does not support deferred MoE finalize"
             )
         # The constant output is replicated across TP ranks, whose partial
         # outputs are all-reduced later, so add it on one rank only.
         if self.moe_config.tp_rank == 0:
-            output.add_(constant_output[..., : output.shape[-1]])
-        return output
+            result.add_(constant_output[..., : result.shape[-1]])
+        return result

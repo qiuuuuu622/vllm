@@ -70,6 +70,7 @@ from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
     select_nvfp4_moe_backend,
 )
 from vllm.model_executor.layers.fusion.quant_activation import (
+    QuantizedActivation,
     expose_input_quant_key,
 )
 from vllm.model_executor.layers.linear import (
@@ -1396,7 +1397,7 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
     def apply(
         self,
         layer: RoutedExperts,
-        x: torch.Tensor,
+        x: torch.Tensor | QuantizedActivation,
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         shared_experts: SharedExperts | None,

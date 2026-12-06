@@ -136,6 +136,9 @@ from vllm.model_executor.utils import (
 from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
+    from vllm.model_executor.layers.fusion.quant_activation import (
+        QuantizedActivation,
+    )
     from vllm.model_executor.layers.quantization.quark.quark import QuarkConfig
 
 logger = init_logger(__name__)
@@ -2450,7 +2453,7 @@ class QuarkNvfp4MoEMethod(QuarkMoEMethod):
     def apply(
         self,
         layer: RoutedExperts,
-        x: torch.Tensor,
+        x: "torch.Tensor | QuantizedActivation",
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         shared_experts: SharedExperts | None,

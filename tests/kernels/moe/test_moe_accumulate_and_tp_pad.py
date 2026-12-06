@@ -290,7 +290,7 @@ class _DummyQuantMethod(FusedMoEMethodBase):
             and self.moe_kernel.supports_accumulate_into_output()
         )
 
-    def apply(
+    def _apply_routed(
         self,
         layer: RoutedExperts,
         x: torch.Tensor | QuantizedActivation,
@@ -321,6 +321,15 @@ class _DummyQuantMethod(FusedMoEMethodBase):
         )
         assert isinstance(res, torch.Tensor)
         return res
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        *args,
+        **kwargs,
+    ) -> torch.Tensor:
+        assert isinstance(layer, RoutedExperts)
+        return self._apply_routed(layer, *args, **kwargs)
 
 
 class _FakeSharedMLP(torch.nn.Module):
