@@ -250,23 +250,21 @@ def test_all_gather_setup_tunes_graph_batches_and_a_ladder_up_to_the_largest_sha
         group=comm.group,
         max_numel=129 * 16160,
         dtype=torch.bfloat16,
-        # Every count up to 8, the ladder past it and the graph batches.
+        # Log-spaced ladder plus graph endpoints up to max_rows.
         tune_batches=(
-            *range(1, 9),
-            10,
+            1,
+            2,
+            4,
+            6,
+            8,
             12,
-            13,
-            17,
-            22,
+            16,
             24,
-            28,
-            35,
-            44,
-            55,
-            69,
-            87,
-            109,
-            137,
+            32,
+            48,
+            64,
+            96,
+            128,
             140,
         ),
         tune_cache=str(cache),
@@ -1315,9 +1313,9 @@ def test_envelope_times_against_the_ring_where_it_runs(monkeypatch, tmp_path):
         return ag.max_rows[4608]
 
     # Against NCCL alone IPC wins up to 48 rows; the ring beats it from 16 on
-    # (13 is the largest probe below).
+    # (12 is the largest probe below).
     assert calibrate(None) == 48
-    assert calibrate(ring) == 13
+    assert calibrate(ring) == 12
 
 
 def test_rs_int8_envelope_calibrates_against_dma_ring_i8(monkeypatch, tmp_path):
@@ -2793,3 +2791,164 @@ def test_tp8_all_gather_4mib_shard_cap_and_non_monotonic_copy_engine_envelope(
     assert ag.ag_envelope[656].allows(96) is True
     assert ag.ag_envelope[656].allows(112) is True
     assert ag.ag_envelope[656].allows(128) is False
+
+
+def test_tune_batches_thins_dense_decode_ladder_and_preserves_endpoints() -> None:
+    dense_decode = [1, 2, 4, *range(8, 256, 8), *range(256, 1025, 16)]
+    assert len(dense_decode) == 83
+
+    thinned = pcie_ipc._tune_batches(1024, dense_decode)
+    assert thinned == (
+        1,
+        2,
+        4,
+        8,
+        12,
+        16,
+        24,
+        32,
+        48,
+        64,
+        96,
+        128,
+        192,
+        256,
+        384,
+        512,
+        768,
+        1024,
+    )
+    assert len(thinned) <= 20
+
+    # Non-power-of-two max_rows and off-stride graph endpoints are preserved.
+    assert pcie_ipc._tune_batches(129, dense_decode) == (
+        1,
+        2,
+        4,
+        8,
+        12,
+        16,
+        24,
+        32,
+        48,
+        64,
+        96,
+        128,
+        129,
+    )
+    off_stride = pcie_ipc._tune_batches(1024, [3, 5, 17, 500, 1000])
+    assert {1, 3, 1000, 1024} <= set(off_stride)
+    assert len(off_stride) <= 20
+    assert pcie_ipc._tune_batches(0, dense_decode) == ()
+
+
+def test_all_gather_and_sp_setup_thin_tune_batches_while_refining_dense_envelopes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """Dense Decode capture ladders are thinned for workspace.tune() across
+    TP AG, SP AG, and SP RS while envelope calibration still refines exact
+    non-anchor capture sizes."""
+    monkeypatch.setattr(torch.accelerator, "synchronize", Mock())
+    monkeypatch.setattr(pcie_ipc, "_can_calibrate_against_pynccl", lambda *_: True)
+    monkeypatch.setattr(pcie_ipc, "_pcie_ipc_ag_rs_available", True)
+
+    dense_decode = [1, 2, 4, *range(8, 256, 8), *range(256, 1025, 16)]
+    latency_us: dict[str, float] = {}
+
+    ag_ws = Mock(supports=Mock(return_value=True))
+
+    def _ag_call(inp, out=None):
+        rows, w = inp.shape
+        if w == 16160:
+            latency_us["last"] = 200.0 if rows < 48 else 7.2 * rows
+        elif w == 5120:
+            latency_us["last"] = 20.0 if rows <= 40 else 95.0
+        else:
+            latency_us["last"] = 35.0 if rows <= 112 else 95.0
+
+    ag_ws.all_gather.side_effect = _ag_call
+    ar_ws = Mock(supports=Mock(return_value=True))
+    ar_ws.all_reduce.side_effect = lambda inp, out=None: latency_us.__setitem__(
+        "last", 20.0 if inp.shape[0] <= 112 else 120.0
+    )
+    rs_ws = Mock(ordered_4plus4=True, supports=Mock(return_value=True))
+    rs_ws.reduce_scatter.side_effect = lambda inp, out=None: latency_us.__setitem__(
+        "last", 20.0 if (inp.shape[0] // 8) <= 40 else 120.0
+    )
+
+    ag_ctor = Mock(return_value=ag_ws)
+    ar_ctor = Mock(return_value=ar_ws)
+    rs_ctor = Mock(return_value=rs_ws)
+    monkeypatch.setattr(
+        pcie_ipc,
+        "flashinfer_comm",
+        SimpleNamespace(
+            PcieIpcAllGatherWorkspace=ag_ctor,
+            PcieIpcAllReduceWorkspace=ar_ctor,
+            PcieIpcReduceScatterWorkspace=rs_ctor,
+        ),
+    )
+
+    pynccl = Mock(disabled=False)
+    pynccl.all_gather.side_effect = lambda out, inp: latency_us.__setitem__(
+        "last",
+        130.0
+        if inp.shape[1] == 16160 and inp.shape[0] < 48
+        else (8.2 * inp.shape[0] if inp.shape[1] == 16160 else 55.0),
+    )
+    pynccl.all_reduce.side_effect = lambda inp, out: latency_us.__setitem__(
+        "last", 60.0
+    )
+    pynccl.reduce_scatter.side_effect = lambda out, inp: latency_us.__setitem__(
+        "last", 60.0
+    )
+
+    def _timer(fn, _dev):
+        fn()
+        return latency_us["last"]
+
+    ag = _uninitialized_ag_comm()
+    ag.world_size = 8
+    ag.device = torch.device("cpu")
+    ag.setup(
+        widths=[640, 656, 768, 2560, 16160],
+        dtype=torch.bfloat16,
+        capture_sizes=dense_decode,
+        tune_cache=tmp_path / "pcie_ipc_tp_allgather_dense.json",
+        pynccl_comm=pynccl,
+        envelope_timer=_timer,
+    )
+
+    ag_tune_batches = ag_ctor.call_args.kwargs["tune_batches"]
+    assert len(ag_tune_batches) == 18
+    assert ag_tune_batches[0] == 1 and ag_tune_batches[-1] == 1024
+    for w in (640, 656, 768, 2560):
+        assert ag.max_rows[w] == 112
+        assert ag.ag_envelope[w].allows(112) is True
+        assert ag.ag_envelope[w].allows(120) is False
+    assert ag.max_rows[16160] == 128
+    assert ag.ag_envelope[16160].allows(32) is False
+    assert ag.ag_envelope[16160].allows(48) is True
+    assert ag.ag_envelope[16160].allows(128) is True
+
+    # SP AG/RS workspaces also thin dense sp_rows (80 -> 12) while keeping
+    # exact non-anchor envelope calibration (rows=40).
+    ag_ctor.reset_mock()
+    ar = _uninitialized_comm()
+    ar.world_size = 8
+    ar.device = torch.device("cpu")
+    ar.ag_rs_requested = True
+    ar.setup(
+        hidden_dim=5120,
+        dtype=torch.bfloat16,
+        capture_sizes=dense_decode,
+        tune_cache=tmp_path / "pcie_ipc_allreduce_dense.json",
+        pynccl_comm=pynccl,
+        envelope_timer=_timer,
+    )
+    sp_ag_tune = ag_ctor.call_args.kwargs["tune_batches"]
+    sp_rs_tune = rs_ctor.call_args.kwargs["tune_batches"]
+    assert sp_ag_tune == (1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128)
+    assert sp_rs_tune == (1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128)
+    assert ar.sp_ag_max_rows == 40
+    assert ar.rs_max_rows == {5120: 40}

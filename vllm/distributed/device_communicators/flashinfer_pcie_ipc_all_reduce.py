@@ -68,6 +68,33 @@ _PCIE_IPC_TP8_STAGED_SCREEN_BYTES = 256 * 1024
 _PCIE_IPC_TP8_STAGED_RING_ONLY_BYTES = 480 * 1024
 
 
+def _log_spaced_anchors(max_rows: int) -> tuple[int, ...]:
+    """Powers of two plus 1.5x half-steps (`1, 2, 4, 8, 12, 16, ...`) <= `max_rows`."""
+    anchors: list[int] = []
+    power = 1
+    while power <= max_rows:
+        anchors.append(power)
+        if power >= 8:
+            half_step = power + (power // 2)
+            if half_step <= max_rows:
+                anchors.append(half_step)
+        power *= 2
+    return tuple(anchors)
+
+
+def _select_log_spaced_batches(batches: Sequence[int]) -> tuple[int, ...]:
+    """Thin dense row counts to endpoints plus nearest log-spaced anchors."""
+    ordered = tuple(sorted({int(b) for b in batches if b > 0}))
+    if len(ordered) <= 2:
+        return ordered
+    lo, hi = ordered[0], ordered[-1]
+    selected: set[int] = {lo, hi}
+    for target in _log_spaced_anchors(hi):
+        if target >= lo:
+            selected.add(min(ordered, key=lambda b: (abs(b - target), b)))
+    return tuple(sorted(selected))
+
+
 def _select_pcie_ipc_tune_batches(
     ar_batches: Sequence[int],
     hidden_dim: int,
@@ -85,24 +112,7 @@ def _select_pcie_ipc_tune_batches(
     if len(ordered) <= 2:
         return ordered
 
-    lo, hi = ordered[0], ordered[-1]
-    selected: set[int] = {lo, hi}
-
-    anchors: list[int] = []
-    power = 1
-    while power <= hi:
-        anchors.append(power)
-        if power >= 8:
-            half_step = power + (power // 2)
-            if half_step <= hi:
-                anchors.append(half_step)
-        power *= 2
-
-    for target in anchors:
-        if target < lo:
-            continue
-        selected.add(min(ordered, key=lambda b: (abs(b - target), b)))
-
+    selected = set(_select_log_spaced_batches(ordered))
     if world_size == 8 and hidden_dim > 0:
         row_bytes = hidden_dim * dtype.itemsize
         for threshold_bytes in (
@@ -852,6 +862,7 @@ class FlashInferPcieIpcAllReduce:
             sp_ag_max = min(sp_rows[-1], shard_cap_numel // self.hidden_dim)
             if sp_ag_max >= 1:
                 sp_ag_rows = tuple(r for r in sp_rows if r <= sp_ag_max) or (sp_ag_max,)
+                sp_ag_tune_batches = _select_log_spaced_batches(sp_ag_rows)
                 ag_cache_path = tune_cache.with_name(
                     tune_cache.name.replace("allreduce", "allgather")
                 )
@@ -860,7 +871,7 @@ class FlashInferPcieIpcAllReduce:
                     group=self.group,
                     max_numel=sp_ag_max * self.hidden_dim,
                     dtype=self.dtype,
-                    tune_batches=sp_ag_rows,
+                    tune_batches=sp_ag_tune_batches,
                     tune_cache=ag_cache,
                 )
                 self.ag_workspace = ag_ws
@@ -910,6 +921,7 @@ class FlashInferPcieIpcAllReduce:
         if rs_cap_rows:
             rs_widths_sorted = sorted(rs_cap_rows)
             rs_max_numel = max(rows * w for w, rows in rs_cap_rows.items())
+            rs_graph_batches: list[int] = []
             if extra_rs:
                 rs_graph_batches = sorted(
                     {*batches, *(sp_rows if self.ag_rs_requested else ())}
@@ -919,9 +931,10 @@ class FlashInferPcieIpcAllReduce:
                 )
             else:
                 sp_rs_limit = rs_cap_rows[self.hidden_dim]
-                rs_tune_batches = tuple(r for r in sp_rows if r <= sp_rs_limit) or (
+                sp_rs_rows = tuple(r for r in sp_rows if r <= sp_rs_limit) or (
                     sp_rs_limit,
                 )
+                rs_tune_batches = _select_log_spaced_batches(sp_rs_rows)
             rs_codec = _resolve_rs_codec(getattr(self, "_requested_rs_codec", "bf16"))
             if rs_codec == "int8":
                 if self.world_size != 8 or self.dtype != torch.bfloat16:
@@ -977,11 +990,16 @@ class FlashInferPcieIpcAllReduce:
                 self.rs_envelope = {}
                 self.rs_max_rows = dict(rs_cap_rows)
                 if can_cal:
+                    rs_cal_rows = (
+                        tuple(sorted({*rs_tune_batches, *rs_graph_batches}))
+                        if extra_rs
+                        else ()
+                    )
                     rs_candidates = {
                         w: (
                             [r for r in sp_rows if r <= cap] or [cap]
                             if w == self.hidden_dim and w not in extra_rs
-                            else [r for r in rs_tune_batches if r <= cap] or [cap]
+                            else [r for r in rs_cal_rows if r <= cap] or [cap]
                         )
                         for w, cap in rs_cap_rows.items()
                     }
@@ -1343,8 +1361,9 @@ class FlashInferPcieIpcAllGather:
         self.ag_envelope = {}
         self.max_rows = dict(cap_rows)
         if _can_calibrate_against_pynccl(pynccl_comm, self.device, envelope_timer):
+            cal_rows = tuple(sorted({*batches, *sizes}))
             ag_candidates = {
-                w: [r for r in batches if r <= cap] or [cap]
+                w: [r for r in cal_rows if r <= cap] or [cap]
                 for w, cap in cap_rows.items()
             }
             self.ag_envelope = _calibrate_collective_envelope(
@@ -1477,13 +1496,15 @@ class FlashInferPcieIpcAllGather:
 
 
 def _tune_batches(max_rows: int, graph_batches: Sequence[int]) -> tuple[int, ...]:
-    """The all-gather row counts to tune: the CUDA graph batches and a ladder
-    (every count up to 8, then about 1.25x apart) up to `max_rows`."""
-    batches = {rows for rows in graph_batches if rows <= max_rows}
-    rows = 0
-    while rows < max_rows:
-        rows = min(max_rows, rows + 1 if rows < 8 else (5 * rows + 3) // 4)
-        batches.add(rows)
+    """Log-spaced row counts up to `max_rows`, preserving graph endpoints."""
+    if max_rows <= 0:
+        return ()
+    limit = int(max_rows)
+    batches: set[int] = {1, limit, *_log_spaced_anchors(limit)}
+    eligible = [int(rows) for rows in graph_batches if 0 < int(rows) <= limit]
+    if eligible:
+        batches.add(min(eligible))
+        batches.add(max(eligible))
     return tuple(sorted(batches))
 
 
