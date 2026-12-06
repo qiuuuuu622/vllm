@@ -54,6 +54,12 @@ def compute_num_split(block_k: int, k: int | None, grid_size: int) -> int:
     return split_k
 
 
+def _compute_pre_gemm_num_splits(input_size: int, num_tokens: int) -> int:
+    from vllm.model_executor.kernels.mhc.warmup import compute_mhc_num_splits
+
+    return compute_mhc_num_splits(input_size, num_tokens)
+
+
 # ``mhc_fused_tilelang`` splits the hidden size across a fixed thread block, so
 # every (tile_n, n_thr) pair is one more kernel to compile. Tuned on GB300
 # (hc_mult 4, hidden_size 5120 and 7168) against the separate post + split-k
@@ -1577,7 +1583,7 @@ class MhcPreBigFuseTileLangKernel(
         **compile_key_fields: float,
     ) -> CompileKey:
         pre_gemm_n_splits = (
-            compute_num_split(64, pre_gemm_k, (num_tokens + 63) // 64)
+            _compute_pre_gemm_num_splits(pre_gemm_k, num_tokens)
             if use_pre_gemm_splits
             else n_splits
         )
@@ -2129,7 +2135,7 @@ class MhcPreBigFuseFp8TileLangKernel(
         **compile_key_fields: float,
     ) -> CompileKey:
         pre_gemm_n_splits = (
-            compute_num_split(64, pre_gemm_k, (num_tokens + 63) // 64)
+            _compute_pre_gemm_num_splits(pre_gemm_k, num_tokens)
             if use_pre_gemm_splits
             else n_splits
         )
