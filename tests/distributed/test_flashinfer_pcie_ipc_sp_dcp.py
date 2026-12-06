@@ -274,7 +274,7 @@ _DEC, _PW = CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.FULL_AND_PIECEWISE
     ("ws", "shared", "mode", "widths", "budget"),
     [
         (8, True, _DEC, {128, 2624, 2784, 4608}, 4 << 20),
-        (8, False, _DEC, {2624, 2784}, 2 << 20),
+        (8, False, _DEC, {2624, 2784}, 4 << 20),
         (4, True, _PW, {128, 208, 2048, 2624, 2784, 4608}, 4 << 20),
         (4, False, _PW, {2624, 2784}, 2 << 20),
     ],
@@ -329,7 +329,7 @@ def test_tpc_shares_tp_pcie_ipc_and_warmup_registers_tpc_widths(
     """`tpc` shares TP's FlashInfer PCIe IPC workspaces when ranks/device match,
     keeps `_owns_fi_pcie_ipc_comms=False`, and `warmup_flashinfer_pcie_ipc`
     collects `tpc_all_gather_widths` iff `tpc` shares TP without inflating the
-    2 MiB shard budget."""
+    TP8 4 MiB shard budget."""
 
     class Model(torch.nn.Module):
         tp_all_gather_widths = (2624,)
@@ -382,7 +382,7 @@ def test_tpc_shares_tp_pcie_ipc_and_warmup_registers_tpc_widths(
     pcie_ipc.warmup_flashinfer_pcie_ipc(worker)
     expected_widths = {512, 2624} if tpc_shared else {2624}
     assert ag_c.setup.call_args.kwargs["widths"] == expected_widths
-    assert ag_c.setup.call_args.kwargs["max_shard_bytes"] == 2 << 20
+    assert ag_c.setup.call_args.kwargs["max_shard_bytes"] == 4 << 20
 
     if tpc_shared:
         tpc.destroy()

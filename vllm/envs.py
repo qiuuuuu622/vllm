@@ -338,6 +338,7 @@ if TYPE_CHECKING:
     VLLM_ALLREDUCE_USE_SYMM_MEM: bool = True
     VLLM_ALLREDUCE_USE_FLASHINFER: bool = True
     VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC: bool = False
+    VLLM_ALLREDUCE_PCIE_IPC_CODEC: str = "bf16"
     VLLM_TP_AG_RS_USE_FLASHINFER_PCIE_IPC: bool = False
     VLLM_SPARSE_INDEXER_TP_SPLIT: bool = False
     VLLM_STREAM_EMPTY_DELTAS: bool = False
@@ -485,6 +486,18 @@ def compile_on_one_rank() -> bool:
     if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
         return False
     return os.environ.get("VLLM_COMPILE_ON_ONE_RANK", "0") == "1"
+
+
+def _parse_pcie_ipc_ar_codec(raw: str) -> str:
+    normalized = raw.strip().lower()
+    if normalized in ("", "bf16", "native"):
+        return "bf16"
+    if normalized in ("int8", "auto"):
+        return normalized
+    raise ValueError(
+        f"Invalid value {raw!r} for VLLM_ALLREDUCE_PCIE_IPC_CODEC. "
+        "Valid options: ['bf16', 'native', 'int8', 'auto']."
+    )
 
 
 def env_with_choices(
@@ -2365,6 +2378,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # integration is being qualified.
     "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": lambda: bool(
         int(os.getenv("VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC", "0"))
+    ),
+    # Wire codec for FlashInfer PCIe CUDA-IPC all-reduce: "bf16" (default,
+    # alias "native"), "int8" (block-128 symmetric INT8 hypercube on TP4/TP8
+    # BF16/FP16 shapes divisible by 128), or "auto" (calibrate both codecs on
+    # one shared workspace against NCCL/DMA and pick the fastest per row count).
+    "VLLM_ALLREDUCE_PCIE_IPC_CODEC": lambda: _parse_pcie_ipc_ar_codec(
+        os.getenv("VLLM_ALLREDUCE_PCIE_IPC_CODEC", "bf16")
     ),
     # With the PCIe CUDA-IPC all-reduce on, also run the sequence-parallel
     # tensor-parallel all-gather and reduce-scatter of CUDA Graph sized

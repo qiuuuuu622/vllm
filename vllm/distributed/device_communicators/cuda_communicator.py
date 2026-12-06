@@ -205,11 +205,21 @@ class CudaCommunicator(DeviceCommunicatorBase):
             and self.world_size > 1
             and self.device_group is not None
         ):
+            ar_codec = (
+                envs.VLLM_ALLREDUCE_PCIE_IPC_CODEC
+                if envs.is_set("VLLM_ALLREDUCE_PCIE_IPC_CODEC")
+                else (
+                    config.kernel_config.pcie_ipc_ar_codec
+                    if config is not None
+                    else "bf16"
+                )
+            )
             self.fi_pcie_ipc_ar_comm = FlashInferPcieIpcAllReduce(
                 group=self.device_group,
                 tune_group=self.cpu_group,
                 device=self.device,
                 all_gather_reduce_scatter=envs.VLLM_TP_AG_RS_USE_FLASHINFER_PCIE_IPC,
+                ar_codec=ar_codec,
                 rs_codec=(
                     config.kernel_config.pcie_ipc_rs_codec
                     if config is not None

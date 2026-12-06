@@ -26,12 +26,12 @@ from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
-ENVELOPE_CACHE_SCHEMA_VERSION = 3
+ENVELOPE_CACHE_SCHEMA_VERSION = 4
 _DEFAULT_WARMUP_ITERS = 5
 _DEFAULT_TIMED_ITERS = 15
 _DEFAULT_CUDAGRAPH_BURST_OPS = 8
 _MAX_COARSE_PROBES = 12
-_MAX_REFINE_STEPS = 3
+_MAX_REFINE_STEPS = 4
 _OUTLIER_CONFIRM_ROUNDS = 2
 
 TimerFn = Callable[[Callable[[], Any], torch.device], float]
@@ -88,12 +88,16 @@ class StrategyCurve(Generic[_T]):
         return [[p, c] for p, c in zip(self.points, self.choices)]
 
 
+_VALID_ENVELOPE_CODECS = frozenset({"bf16", "int8", "fallback"})
+
+
 @dataclass(frozen=True, slots=True)
 class EnvelopeDecision:
     """Calibrated per-width decision curve mapping row count -> use PCIe IPC."""
 
     points: tuple[tuple[int, bool], ...]
     max_winning_rows: int
+    codecs: tuple[tuple[int, str], ...] = ()
 
     @classmethod
     def from_points(cls, points: Iterable[tuple[int, bool]]) -> EnvelopeDecision:
@@ -101,6 +105,26 @@ class EnvelopeDecision:
         ordered = tuple(sorted(deduped.items()))
         max_win = max((rows for rows, win in ordered if win), default=0)
         return cls(points=ordered, max_winning_rows=max_win)
+
+    @classmethod
+    def from_codec_points(
+        cls, points: Iterable[tuple[int, str | None]]
+    ) -> EnvelopeDecision:
+        deduped: dict[int, str | None] = {}
+        for rows, choice in points:
+            r = int(rows)
+            if r <= 0:
+                continue
+            if choice is not None and choice not in ("bf16", "int8"):
+                raise ValueError(f"Unsupported envelope codec choice {choice!r}")
+            deduped[r] = choice
+        ordered = tuple(sorted(deduped.items()))
+        bool_points = tuple((r, c is not None) for r, c in ordered)
+        codec_points = tuple(
+            (r, c if c is not None else "fallback") for r, c in ordered
+        )
+        max_win = max((r for r, c in ordered if c is not None), default=0)
+        return cls(points=bool_points, max_winning_rows=max_win, codecs=codec_points)
 
     def allows(self, rows: int) -> bool:
         """Whether `rows` should dispatch to FlashInfer PCIe IPC."""
@@ -117,11 +141,33 @@ class EnvelopeDecision:
         hi_rows, hi_win = self.points[idx]
         return lo_win if (rows - lo_rows) <= (hi_rows - rows) else hi_win
 
+    def codec_for(self, rows: int, default_codec: str = "bf16") -> str | None:
+        """Return winning wire codec (`"bf16"` / `"int8"`) for `rows`, or None."""
+        if rows <= 0 or not self.points or rows > self.max_winning_rows:
+            return None
+        if not self.codecs:
+            return default_codec if self.allows(rows) else None
+        idx = bisect_left(self.codecs, (rows, ""))
+        if idx < len(self.codecs) and self.codecs[idx][0] == rows:
+            choice = self.codecs[idx][1]
+        elif idx == 0:
+            choice = self.codecs[0][1]
+        elif idx >= len(self.codecs):
+            choice = self.codecs[-1][1]
+        else:
+            lo_rows, lo_codec = self.codecs[idx - 1]
+            hi_rows, hi_codec = self.codecs[idx]
+            choice = lo_codec if (rows - lo_rows) <= (hi_rows - rows) else hi_codec
+        return None if choice == "fallback" else choice
+
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "points": [[rows, win] for rows, win in self.points],
             "max_winning_rows": self.max_winning_rows,
         }
+        if self.codecs:
+            payload["codecs"] = [[rows, choice] for rows, choice in self.codecs]
+        return payload
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> EnvelopeDecision | None:
@@ -139,6 +185,25 @@ class EnvelopeDecision:
             ):
                 return None
             parsed.append((item[0], item[1]))
+        if "codecs" in raw:
+            codecs_raw = raw["codecs"]
+            if not isinstance(codecs_raw, list) or not codecs_raw:
+                return None
+            parsed_codecs: list[tuple[int, str | None]] = []
+            for item in codecs_raw:
+                if (
+                    not isinstance(item, (list, tuple))
+                    or len(item) != 2
+                    or not isinstance(item[0], int)
+                    or isinstance(item[0], bool)
+                    or not isinstance(item[1], str)
+                    or item[1] not in _VALID_ENVELOPE_CODECS
+                ):
+                    return None
+                parsed_codecs.append(
+                    (item[0], None if item[1] == "fallback" else item[1])
+                )
+            return cls.from_codec_points(parsed_codecs)
         return cls.from_points(parsed)
 
 
@@ -173,6 +238,34 @@ def select_probe_buckets(
     if selected[-1] != eligible[-1]:
         selected.append(eligible[-1])
     return tuple(selected)
+
+
+def make_calibration_input(
+    numel: int,
+    dtype: torch.dtype,
+    device: torch.device,
+    *,
+    rank: int = 0,
+) -> torch.Tensor:
+    """Allocate a deterministic non-zero calibration input buffer.
+
+    Dense pseudo-random activations prevent GPU L2/DRAM zero-compression from
+    artificially accelerating NCCL over copy-engine collectives and avoid
+    degenerate zero block scales when calibrating INT8 collectives.
+    """
+    buf = torch.empty(numel, dtype=dtype, device=device)
+    if not dtype.is_floating_point:
+        return buf.fill_(1)
+    gen = torch.Generator(device=buf.device)
+    gen.manual_seed(0x5A17 + int(rank))
+    if buf.device.type != "cuda" and numel > 4096:
+        tile = torch.randn(4096, dtype=dtype, device=buf.device, generator=gen).mul_(
+            0.25
+        )
+        reps = (numel + 4095) // 4096
+        buf.copy_(tile.repeat(reps)[:numel])
+        return buf
+    return buf.normal_(0.0, 0.25, generator=gen)
 
 
 def time_cuda_op(
@@ -300,6 +393,19 @@ def _resolve_fi_tune_version(workspace: Any | None) -> str:
     return ""
 
 
+def _resolve_fi_int8_tune_version(workspace: Any | None) -> str:
+    if workspace is not None:
+        version = _format_tune_version(getattr(workspace, "int8_tune_version", None))
+        if version:
+            return version
+    with suppress(Exception):
+        pcie_ipc_tuning = importlib.import_module("flashinfer.comm.pcie_ipc_tuning")
+        return _format_tune_version(
+            getattr(pcie_ipc_tuning, "PCIE_IPC_INT8_TUNE_VERSION", None)
+        )
+    return ""
+
+
 def build_env_signature(
     device: torch.device,
     world_size: int,
@@ -402,10 +508,23 @@ def broadcast_from_group_rank0(
 
 
 def _next_refinement_row(eligible: list[int], measured: dict[int, bool]) -> int | None:
-    """Return an unmeasured midpoint in `eligible` bracketing a Win->Loss flip."""
+    """Return an unmeasured midpoint in `eligible` bracketing a Win/Loss flip."""
     ordered = sorted(measured.items())
     for (lo_r, lo_win), (hi_r, hi_win) in zip(ordered, ordered[1:]):
-        if lo_win and not hi_win:
+        if lo_win != hi_win:
+            between = [r for r in eligible if lo_r < r < hi_r and r not in measured]
+            if between:
+                return between[len(between) // 2]
+    return None
+
+
+def _next_codec_refinement_row(
+    eligible: list[int], measured: dict[int, str | None]
+) -> int | None:
+    """Return an unmeasured midpoint bracketing any codec or Win/Loss flip."""
+    ordered = sorted(measured.items())
+    for (lo_r, lo_choice), (hi_r, hi_choice) in zip(ordered, ordered[1:]):
+        if lo_choice != hi_choice:
             between = [r for r in eligible if lo_r < r < hi_r and r not in measured]
             if between:
                 return between[len(between) // 2]
@@ -426,6 +545,9 @@ def calibrate_pcie_ipc_envelope(
     make_ipc_fn: Callable[[int, int], Callable[[], Any]],
     make_nccl_fn: Callable[[int, int], Callable[[], Any]],
     make_dma_fn: Callable[[int, int], Callable[[], Any] | None] | None = None,
+    make_ipc_codec_fn: Callable[[int, int, str], Callable[[], Any] | None]
+    | None = None,
+    codec: str = "bf16",
     timer: TimerFn = time_cuda_op,
     baseline: str = "nccl",
     timing_mode: str | None = None,
@@ -434,20 +556,26 @@ def calibrate_pcie_ipc_envelope(
 
     When `make_dma_fn` is provided and returns a callable for `(rows, width)`,
     IPC is compared against `min(nccl, dma)` so a slower DMA path can never
-    inflate IPC's winning envelope. `baseline` identifies the fallback
-    configuration and keys the cache. Rank 0 checks the companion JSON next to
-    `tune_cache` and broadcasts cached decisions before any GPU work so every
-    rank either hits cache together or runs the exact same collective timing
-    sequence in lockstep.
+    inflate IPC's winning envelope. When `codec="auto"` and `make_ipc_codec_fn`
+    is provided, both `"bf16"` and `"int8"` IPC paths are timed against the
+    fallback and the fastest choice per row count is recorded in
+    `EnvelopeDecision.codecs`. `baseline` identifies the fallback configuration
+    and keys the cache. Rank 0 checks the companion JSON next to `tune_cache`
+    and broadcasts cached decisions before any GPU work so every rank either
+    hits cache together or runs the exact same collective timing sequence in
+    lockstep.
     """
     cache_file = envelope_cache_path(tune_cache)
     env_sig = build_env_signature(device, world_size, tune_group, workspace)
+    int8_ver = (
+        _resolve_fi_int8_tune_version(workspace) if codec in ("int8", "auto") else ""
+    )
     width_keys: dict[int, tuple[str, dict[str, Any], list[int]]] = {}
     for width in sorted(widths_to_candidates):
         eligible = sorted({int(r) for r in widths_to_candidates[width] if int(r) > 0})
         if not eligible:
             continue
-        key_fields = {
+        key_fields: dict[str, Any] = {
             "schema_version": ENVELOPE_CACHE_SCHEMA_VERSION,
             "op_kind": op_kind,
             **env_sig,
@@ -458,6 +586,10 @@ def calibrate_pcie_ipc_envelope(
         }
         if timing_mode:
             key_fields["timing_mode"] = timing_mode
+        if codec != "bf16":
+            key_fields["codec"] = codec
+            if int8_ver:
+                key_fields["fi_int8_tune_version"] = int8_ver
         entry_id = make_cache_entry_id(f"{op_kind}_w{width}", key_fields)
         width_keys[width] = (entry_id, key_fields, eligible)
 
@@ -469,11 +601,12 @@ def calibrate_pcie_ipc_envelope(
     if rank == 0:
         for width, (entry_id, _, _) in width_keys.items():
             entry = disk_entries.get(entry_id)
-            if (
-                isinstance(entry, dict)
-                and EnvelopeDecision.from_dict(entry) is not None
-            ):
-                cached_raw[width] = entry
+            if isinstance(entry, dict):
+                parsed_entry = EnvelopeDecision.from_dict(entry)
+                if parsed_entry is not None and (
+                    codec != "auto" or bool(parsed_entry.codecs)
+                ):
+                    cached_raw[width] = entry
     cached_raw = broadcast_from_group_rank0(
         cached_raw, tune_group, rank, world_size=world_size
     )
@@ -498,38 +631,87 @@ def calibrate_pcie_ipc_envelope(
     for width in missing_widths:
         entry_id, key_fields, eligible = width_keys[width]
         coarse_probes = select_probe_buckets(eligible, eligible[-1])
-        measured_wins: dict[int, bool] = {}
 
-        def _probe_row(rows: int, w: int = width) -> bool:
-            ipc_us = timer(make_ipc_fn(rows, w), device)
-            best_fallback_us = timer(make_nccl_fn(rows, w), device)
-            if make_dma_fn is not None:
-                dma_fn = make_dma_fn(rows, w)
-                if dma_fn is not None:
-                    best_fallback_us = min(best_fallback_us, timer(dma_fn, device))
-            return ipc_us <= best_fallback_us
+        if codec == "auto" and make_ipc_codec_fn is not None:
+            measured_choices: dict[int, str | None] = {}
 
-        for rows in coarse_probes:
-            measured_wins[rows] = _probe_row(rows)
+            def _probe_auto_row(rows: int, w: int = width) -> str | None:
+                bf16_fn = make_ipc_codec_fn(rows, w, "bf16")
+                int8_fn = make_ipc_codec_fn(rows, w, "int8")
+                bf16_us = timer(bf16_fn, device) if bf16_fn is not None else math.inf
+                int8_us = timer(int8_fn, device) if int8_fn is not None else math.inf
+                best_fallback_us = timer(make_nccl_fn(rows, w), device)
+                if make_dma_fn is not None:
+                    dma_fn = make_dma_fn(rows, w)
+                    if dma_fn is not None:
+                        best_fallback_us = min(best_fallback_us, timer(dma_fn, device))
+                best_ipc_us = min(bf16_us, int8_us)
+                if not math.isfinite(best_ipc_us) or best_ipc_us > best_fallback_us:
+                    return None
+                return "int8" if int8_us < bf16_us else "bf16"
 
-        for _ in range(_MAX_REFINE_STEPS):
-            next_row = (
-                _next_refinement_row(eligible, measured_wins) if rank == 0 else None
-            )
-            next_row = broadcast_from_group_rank0(
-                next_row, tune_group, rank, world_size=world_size
-            )
-            if next_row is None:
-                break
-            measured_wins[next_row] = _probe_row(next_row)
+            for rows in coarse_probes:
+                measured_choices[rows] = _probe_auto_row(rows)
 
-        if rank == 0:
-            decision = EnvelopeDecision.from_points(measured_wins.items())
-            measured_new[width] = {
-                "key": key_fields,
-                **decision.to_dict(),
-            }
-            disk_entries[entry_id] = measured_new[width]
+            for _ in range(_MAX_REFINE_STEPS * 2):
+                next_row = (
+                    _next_codec_refinement_row(eligible, measured_choices)
+                    if rank == 0
+                    else None
+                )
+                next_row = broadcast_from_group_rank0(
+                    next_row, tune_group, rank, world_size=world_size
+                )
+                if next_row is None:
+                    break
+                measured_choices[next_row] = _probe_auto_row(next_row)
+
+            if rank == 0:
+                decision = EnvelopeDecision.from_codec_points(measured_choices.items())
+                measured_new[width] = {
+                    "key": key_fields,
+                    **decision.to_dict(),
+                }
+                disk_entries[entry_id] = measured_new[width]
+        else:
+            measured_wins: dict[int, bool] = {}
+
+            def _probe_row(rows: int, w: int = width) -> bool:
+                if make_ipc_codec_fn is not None:
+                    ipc_fn = make_ipc_codec_fn(rows, w, codec)
+                    if ipc_fn is None:
+                        return False
+                else:
+                    ipc_fn = make_ipc_fn(rows, w)
+                ipc_us = timer(ipc_fn, device)
+                best_fallback_us = timer(make_nccl_fn(rows, w), device)
+                if make_dma_fn is not None:
+                    dma_fn = make_dma_fn(rows, w)
+                    if dma_fn is not None:
+                        best_fallback_us = min(best_fallback_us, timer(dma_fn, device))
+                return ipc_us <= best_fallback_us
+
+            for rows in coarse_probes:
+                measured_wins[rows] = _probe_row(rows)
+
+            for _ in range(_MAX_REFINE_STEPS):
+                next_row = (
+                    _next_refinement_row(eligible, measured_wins) if rank == 0 else None
+                )
+                next_row = broadcast_from_group_rank0(
+                    next_row, tune_group, rank, world_size=world_size
+                )
+                if next_row is None:
+                    break
+                measured_wins[next_row] = _probe_row(next_row)
+
+            if rank == 0:
+                decision = EnvelopeDecision.from_points(measured_wins.items())
+                measured_new[width] = {
+                    "key": key_fields,
+                    **decision.to_dict(),
+                }
+                disk_entries[entry_id] = measured_new[width]
 
     measured_new = broadcast_from_group_rank0(
         measured_new, tune_group, rank, world_size=world_size

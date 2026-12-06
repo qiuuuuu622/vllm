@@ -29,6 +29,7 @@ from vllm.distributed.device_communicators.pcie_ipc_envelope import (
     EnvelopeDecision,
     TimerFn,
     calibrate_pcie_ipc_envelope,
+    make_calibration_input,
     time_cuda_op,
     time_cuda_op_cudagraph,
 )
@@ -48,6 +49,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 _SUPPORTED_WORLD_SIZES = (2, 4, 8)
+_INT8_AR_WORLD_SIZES = (4, 8)
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16)
 # Pure VRAM safety caps bounding CUDA-IPC slab allocation.
 # Exact FlashInfer PCIe IPC vs min(PyNccl, PcieDmaRing) crossover is calibrated
@@ -55,7 +57,11 @@ _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16)
 # 3.75 MiB at hidden=6144) so they are honestly evaluated against NCCL/DMA.
 _WORKSPACE_MAX_SHARD_BYTES = 2 << 20
 _DCP_WORKSPACE_MAX_SHARD_BYTES = 4 << 20
+_TP8_AG_WORKSPACE_MAX_SHARD_BYTES = 4 << 20
 _WORKSPACE_MAX_AR_BYTES = 4 << 20
+# Uncalibrated fallback crossover for ar_codec="auto" when no PyNccl baseline is
+# available (~25 rows at hidden=5120 BF16).
+_AUTO_AR_UNCALIBRATED_INT8_MIN_BYTES = 256 * 1024
 # Mirror FlashInfer's TP8 STAGED policy thresholds so thinned floor-mapped
 # autotune buckets never cross them.
 _PCIE_IPC_TP8_STAGED_SCREEN_BYTES = 256 * 1024
@@ -111,9 +117,20 @@ def _select_pcie_ipc_tune_batches(
     return tuple(sorted(selected))
 
 
-def _all_gather_workspace_max_shard_bytes(*, include_dcp: bool = False) -> int:
-    """Pure VRAM safety cap for PCIe IPC all-gather workspace allocation."""
-    return _DCP_WORKSPACE_MAX_SHARD_BYTES if include_dcp else _WORKSPACE_MAX_SHARD_BYTES
+def _all_gather_workspace_max_shard_bytes(
+    *, include_dcp: bool = False, world_size: int = 0
+) -> int:
+    """Pure VRAM safety cap for PCIe IPC all-gather workspace allocation.
+
+    TP8 exposes a copy-engine all-gather path (`COPY_ENGINE`) that beats NCCL
+    on 1-4 MiB shards (e.g. vocab-sharded `ParallelLMHead` at M=32..128), so
+    TP8 allocates up to 4 MiB per shard matching DCP.
+    """
+    if include_dcp:
+        return _DCP_WORKSPACE_MAX_SHARD_BYTES
+    if world_size == 8:
+        return _TP8_AG_WORKSPACE_MAX_SHARD_BYTES
+    return _WORKSPACE_MAX_SHARD_BYTES
 
 
 def _can_calibrate_against_pynccl(
@@ -142,6 +159,7 @@ def _calibrate_collective_envelope(
     pynccl_comm: Any,
     envelope_timer: TimerFn | None,
     dma_ring: "PcieDmaRing | None" = None,
+    ar_codec: str = "bf16",
 ) -> dict[int, EnvelopeDecision]:
     """PCIe IPC against the best available fallback: min(NCCL, PCIe DMA ring)
     where the DMA ring is eligible, or NCCL alone otherwise."""
@@ -167,8 +185,8 @@ def _calibrate_collective_envelope(
                 if op_kind in ("all_gather", "sp_all_gather")
                 else max_shard_numel
             )
-            bufs["in"] = torch.zeros(in_cap, dtype=dtype, device=device)
-            bufs["out"] = torch.zeros(out_cap, dtype=dtype, device=device)
+            bufs["in"] = make_calibration_input(in_cap, dtype, device, rank=rank)
+            bufs["out"] = torch.empty(out_cap, dtype=dtype, device=device)
         in_n = in_shape[0] * in_shape[1]
         out_n = out_shape[0] * out_shape[1]
         return (
@@ -185,6 +203,14 @@ def _calibrate_collective_envelope(
             return lambda: workspace.reduce_scatter(inp, out=out)
         inp, out = _get_pair((rows, width), (world_size * rows, width))
         return lambda: workspace.all_gather(inp, out=out)
+
+    effective_codec = ar_codec if op_kind == "all_reduce" else "bf16"
+
+    def _make_ipc_codec(rows: int, width: int, codec: str):
+        inp, out = _get_pair((rows, width), (rows, width))
+        if not workspace.supports(inp, codec=codec):
+            return None
+        return lambda: workspace.all_reduce(inp, out=out, codec=codec)
 
     router = PcieCollectiveRouter(world_size, dma_ring)
     ar_min = getattr(dma_ring, "all_reduce_min_bytes", 0)
@@ -303,6 +329,10 @@ def _calibrate_collective_envelope(
                 make_ipc_fn=_make_ipc,
                 make_nccl_fn=_make_nccl,
                 make_dma_fn=_make_dma if dma_active else None,
+                make_ipc_codec_fn=_make_ipc_codec
+                if effective_codec != "bf16"
+                else None,
+                codec=effective_codec,
                 timer=timer,
                 baseline=baseline,
                 timing_mode=timing_mode,
@@ -399,6 +429,72 @@ except ImportError:
     flashinfer_comm = None  # type: ignore[assignment]
     _pcie_ipc_available = False
     _pcie_ipc_ag_rs_available = False
+
+
+def _normalize_ar_codec(requested: str | None = None) -> str:
+    import vllm.envs as envs
+
+    if requested is None:
+        return envs.VLLM_ALLREDUCE_PCIE_IPC_CODEC
+    if not isinstance(requested, str):
+        raise ValueError(
+            f"PCIe IPC all-reduce codec must be a string, got {requested!r}."
+        )
+    normalized = requested.strip().lower()
+    if normalized in ("", "bf16", "native"):
+        return "bf16"
+    if normalized in ("int8", "auto"):
+        return normalized
+    raise ValueError(
+        f"Unsupported PCIe IPC all-reduce codec {requested!r}; "
+        "expected one of 'bf16' (or 'native'), 'int8', 'auto'."
+    )
+
+
+def _ar_workspace_supports_int8() -> bool:
+    ws_cls = getattr(flashinfer_comm, "PcieIpcAllReduceWorkspace", None)
+    if ws_cls is None:
+        return False
+    supported = getattr(ws_cls, "SUPPORTED_CODECS", ())
+    if isinstance(supported, (tuple, list, set, frozenset)) and "int8" in supported:
+        return True
+    try:
+        return "codec" in inspect.signature(ws_cls).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _resolve_ar_codec(requested: str | None, world_size: int) -> str:
+    import vllm.envs as envs
+
+    codec = _normalize_ar_codec(requested)
+    if codec == "bf16":
+        return "bf16"
+    if envs.VLLM_BATCH_INVARIANT:
+        logger.warning_once(
+            "PCIe IPC all-reduce codec=%r is disabled under "
+            "VLLM_BATCH_INVARIANT; using native bf16 precision.",
+            codec,
+        )
+        return "bf16"
+    if world_size not in _INT8_AR_WORLD_SIZES:
+        logger.warning_once(
+            "PCIe IPC all-reduce codec=%r requires world_size in %s "
+            "(got TP%d); using native bf16 precision.",
+            codec,
+            _INT8_AR_WORLD_SIZES,
+            world_size,
+        )
+        return "bf16"
+    if not _ar_workspace_supports_int8():
+        logger.warning_once(
+            "PCIe IPC all-reduce codec=%r was requested, but this FlashInfer "
+            "build does not provide INT8 PCIe IPC all-reduce; using native "
+            "bf16 precision.",
+            codec,
+        )
+        return "bf16"
+    return codec
 
 
 def _resolve_rs_codec(requested: str | None = None) -> str:
@@ -510,6 +606,7 @@ class FlashInferPcieIpcAllReduce:
         tune_group: ProcessGroup,
         device: int | str | torch.device,
         all_gather_reduce_scatter: bool = False,
+        ar_codec: str | None = None,
         rs_codec: str = "bf16",
     ) -> None:
         self.disabled = True
@@ -527,6 +624,10 @@ class FlashInferPcieIpcAllReduce:
         self._prepared_shapes: set[tuple[int, int]] = set()
         self.ar_envelope: dict[int, EnvelopeDecision] = {}
         self.ar_max_rows: dict[int, int] = {}
+        self._requested_ar_codec: str | None = (
+            _normalize_ar_codec(ar_codec) if ar_codec is not None else None
+        )
+        self.ar_codec: str = "bf16"
         self.sp_ag_envelope: EnvelopeDecision | None = None
         self.sp_ag_max_rows = 0
         self.rs_widths: frozenset[int] = frozenset()
@@ -616,26 +717,61 @@ class FlashInferPcieIpcAllReduce:
         tune_batches = _select_pcie_ipc_tune_batches(
             ar_batches, self.hidden_dim, dtype, self.world_size
         )
-        workspace = flashinfer_comm.PcieIpcAllReduceWorkspace(
-            group=self.group,
-            max_numel=max_numel,
-            dtype=dtype,
-            tune_batches=tune_batches,
-            tune_cache=str(tune_cache),
+        ar_codec = _resolve_ar_codec(
+            getattr(self, "_requested_ar_codec", None), self.world_size
         )
+        self.ar_codec = ar_codec
+        ws_kwargs: dict[str, Any] = {
+            "group": self.group,
+            "max_numel": max_numel,
+            "dtype": dtype,
+            "tune_batches": tune_batches,
+            "tune_cache": str(tune_cache),
+        }
+        if ar_codec == "int8":
+            ws_kwargs["codec"] = "int8"
+        workspace: Any = flashinfer_comm.PcieIpcAllReduceWorkspace(**ws_kwargs)
         self.workspace = workspace
 
         # tune() reuses a complete persisted cache and profiles only cache
         # misses. It is deliberately mandatory: FlashInfer's seed policy was
         # substantially slower than NCCL for the target TP4 decode workload.
+        # Under ar_codec="auto", both BF16 and INT8 share this single workspace
+        # (zero extra IPC slab VRAM) and are pre-tuned + prepared here so zero
+        # JIT or collective resolution occurs during CUDA Graph capture.
+        sorted_widths = sorted(self.widths)
         torch.accelerator.synchronize(self.device)
         workspace.rebind_stream()
-        workspace.tune(
-            sorted(self.widths),
-            dtype=dtype,
-            tune_group=self.tune_group,
-        )
-        workspace.prepare(shapes, dtype=dtype)
+        if ar_codec == "bf16":
+            workspace.tune(
+                sorted_widths,
+                dtype=dtype,
+                tune_group=self.tune_group,
+            )
+            workspace.prepare(shapes, dtype=dtype)
+        elif ar_codec == "int8":
+            workspace.tune(
+                sorted_widths,
+                dtype=dtype,
+                tune_group=self.tune_group,
+                codec="int8",
+            )
+            workspace.prepare(shapes, dtype=dtype, codec="int8")
+        else:
+            workspace.tune(
+                sorted_widths,
+                dtype=dtype,
+                tune_group=self.tune_group,
+                codec="bf16",
+            )
+            workspace.tune(
+                sorted_widths,
+                dtype=dtype,
+                tune_group=self.tune_group,
+                codec="int8",
+            )
+            workspace.prepare(shapes, dtype=dtype, codec="bf16")
+            workspace.prepare(shapes, dtype=dtype, codec="int8")
         self._prepared_shapes = set(shapes)
         self.ar_envelope = {}
         self.ar_max_rows = {w: max(bs) for w, bs in widths_to_batches.items()}
@@ -653,6 +789,7 @@ class FlashInferPcieIpcAllReduce:
                 pynccl_comm=pynccl_comm,
                 envelope_timer=envelope_timer,
                 dma_ring=dma_ring,
+                ar_codec=ar_codec,
             )
             self.ar_max_rows = {
                 w: dec.max_winning_rows for w, dec in self.ar_envelope.items()
@@ -671,11 +808,12 @@ class FlashInferPcieIpcAllReduce:
             )
         logger.info_once(
             "Initialized FlashInfer PCIe IPC all-reduce for TP%d, widths=%s, "
-            "dtype=%s, ar_max_rows=%s.",
+            "dtype=%s, ar_codec=%s, ar_max_rows=%s.",
             self.world_size,
-            tuple(sorted(self.widths)),
+            tuple(sorted_widths),
             dtype,
-            tuple(self.ar_max_rows.get(w, 0) for w in sorted(self.widths)),
+            self.ar_codec,
+            tuple(self.ar_max_rows.get(w, 0) for w in sorted_widths),
         )
 
     def _setup_all_gather_reduce_scatter(
@@ -966,6 +1104,57 @@ class FlashInferPcieIpcAllReduce:
         assert self.rs_workspace is not None
         return self.rs_workspace.reduce_scatter(inp)
 
+    def _resolve_dispatch_codec(self, inp: torch.Tensor) -> str | None:
+        """Select wire codec (`"bf16"` / `"int8"`) for a validated 2D tensor."""
+        workspace = self.workspace
+        assert workspace is not None
+        rows, width = inp.shape
+        ar_codec = getattr(self, "ar_codec", "bf16")
+        ar_envelope = getattr(self, "ar_envelope", None)
+        dec = ar_envelope.get(width) if ar_envelope else None
+        if ar_codec == "bf16":
+            if dec is not None:
+                if not dec.allows(rows):
+                    return None
+            else:
+                ar_max_rows = getattr(self, "ar_max_rows", None)
+                if ar_max_rows and rows > ar_max_rows.get(width, 0):
+                    return None
+            return "bf16" if workspace.supports(inp) else None
+        if ar_codec == "int8":
+            if dec is not None:
+                if not dec.allows(rows):
+                    return None
+            else:
+                ar_max_rows = getattr(self, "ar_max_rows", None)
+                if ar_max_rows and rows > ar_max_rows.get(width, 0):
+                    return None
+            return "int8" if workspace.supports(inp, codec="int8") else None
+        # ar_codec == "auto"
+        if dec is not None:
+            chosen = dec.codec_for(rows)
+            if chosen is None:
+                return None
+            if workspace.supports(inp, codec=chosen):
+                return chosen
+            if chosen == "int8" and workspace.supports(inp, codec="bf16"):
+                return "bf16"
+            return None
+        ar_max_rows = getattr(self, "ar_max_rows", None)
+        if ar_max_rows and rows > ar_max_rows.get(width, 0):
+            return None
+        preferred = (
+            "int8"
+            if rows * width * inp.element_size() >= _AUTO_AR_UNCALIBRATED_INT8_MIN_BYTES
+            else "bf16"
+        )
+        fallback = "bf16" if preferred == "int8" else "int8"
+        if workspace.supports(inp, codec=preferred):
+            return preferred
+        if workspace.supports(inp, codec=fallback):
+            return fallback
+        return None
+
     def should_use(
         self, inp: torch.Tensor, *, context: TransportContext | None = None
     ) -> bool:
@@ -987,19 +1176,18 @@ class FlashInferPcieIpcAllReduce:
         rows, width = inp.shape
         if width not in self.widths or rows <= 0:
             return False
-        ar_envelope = getattr(self, "ar_envelope", None)
-        if ar_envelope and (dec := ar_envelope.get(width)) is not None:
-            if not dec.allows(rows):
-                return False
-        else:
-            ar_max_rows = getattr(self, "ar_max_rows", None)
-            if ar_max_rows and rows > ar_max_rows.get(width, 0):
-                return False
-        return bool(workspace.supports(inp))
+        return self._resolve_dispatch_codec(inp) is not None
 
     def all_reduce(self, inp: torch.Tensor) -> torch.Tensor:
         assert self.workspace is not None
-        return self.workspace.all_reduce(inp)
+        ar_codec = getattr(self, "ar_codec", "bf16")
+        if ar_codec == "bf16":
+            return self.workspace.all_reduce(inp)
+        if ar_codec == "int8":
+            return self.workspace.all_reduce(inp, codec="int8")
+        chosen = self._resolve_dispatch_codec(inp)
+        assert chosen is not None
+        return self.workspace.all_reduce(inp, codec=chosen)
 
     def _workspaces(self) -> list[Any]:
         return [
@@ -1039,7 +1227,14 @@ class FlashInferPcieIpcAllReduce:
             and (num_tokens, width) not in self._prepared_shapes
         ]
         if missing:
-            prepare_fn(missing, dtype=self.dtype)
+            ar_codec = getattr(self, "ar_codec", "bf16")
+            if ar_codec == "bf16":
+                prepare_fn(missing, dtype=self.dtype)
+            elif ar_codec == "int8":
+                prepare_fn(missing, dtype=self.dtype, codec="int8")
+            else:
+                prepare_fn(missing, dtype=self.dtype, codec="bf16")
+                prepare_fn(missing, dtype=self.dtype, codec="int8")
             self._prepared_shapes.update(missing)
 
     def destroy(self) -> None:
@@ -1107,7 +1302,9 @@ class FlashInferPcieIpcAllGather:
         if self.disabled or self.workspace is not None:
             return
         if max_shard_bytes is None:
-            max_shard_bytes = _WORKSPACE_MAX_SHARD_BYTES
+            max_shard_bytes = _all_gather_workspace_max_shard_bytes(
+                world_size=self.world_size
+            )
         sizes = [int(size) for size in capture_sizes if size > 0]
         if dtype not in _SUPPORTED_DTYPES or not sizes or max_shard_bytes <= 0:
             self.disabled = True
@@ -1534,7 +1731,8 @@ def warmup_flashinfer_pcie_ipc(worker: "Worker") -> None:
             capture_sizes=capture_sizes,
             tune_cache=tune_dir / f"pcie_ipc_tp_allgather_{ranks}.json",
             max_shard_bytes=_all_gather_workspace_max_shard_bytes(
-                include_dcp=dcp_shares_tp
+                include_dcp=dcp_shares_tp,
+                world_size=ag_comm.world_size,
             ),
             pynccl_comm=pynccl_comm,
             dma_ring=ag_dma_ring,
