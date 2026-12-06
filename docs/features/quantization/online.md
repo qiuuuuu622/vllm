@@ -278,6 +278,7 @@ example:
 | Target value | Recipe | Notes |
 | ------------ | ------ | ----- |
 | `{"weight": "fp8_per_channel_static", "activation": null}` | fp8_e4m3 data, per-output-channel scale, BF16 activations | `"fp8_per_channel"` (W8A8) is also accepted; other FP8 schemes are not. CUDA and XPU only, use `"fp8_per_channel"` on ROCm. |
+| `"nvfp4_weight_only"` | fp4_e2m1 data, group-16 fp8_e4m3 block scales + TP-shared fp32 global scale, BF16/FP16 activations | Weight-only NVFP4 (W4A16) on the platform's NVFP4 linear kernel (e.g. Humming or Marlin on CUDA). |
 | `{"weight": "int4_per_group_32_asym"}` | uint4 data, one scale and zero point per 32 input channels, BF16 activations | lm_head only. Weight-only: `"activation"` may be omitted or `null`. Runs on the platform's mixed-precision (W4A16) linear kernel, e.g. `RDNAHybridW4A16LinearKernel` on gfx11/gfx12. |
 
 ```bash
@@ -290,11 +291,13 @@ vllm serve amd/Qwen3.6-35B-A3B-Quark-UINT4-G128 \
   a checkpoint-quantized lm_head raises `NotImplementedError`.
 - `targets` is mutually exclusive with `linear` and `moe`. To also quantize
   the linear layers online, add patterns for them to `targets`.
-- This quantizes the model's own lm_head. It is unrelated to
-  `draft_lm_head_quantization` in `--speculative-config`, which gives a
-  speculative-decoding drafter a private quantized copy of the target's lm_head
-  and leaves the target unchanged. Both live in
-  `vllm/model_executor/layers/quantization/online/lm_head.py`, where
+- This quantizes the model's own lm_head. Unlike `draft_lm_head_quantization` in
+  `--speculative-config` (which gives a speculative-decoding drafter a private
+  quantized copy of an unquantized target lm_head), targeting the lm_head here
+  quantizes the target model's logits directly. When both select the same scheme
+  (e.g. `"nvfp4_weight_only"` on the target and `"nvfp4"` on the drafter), the
+  drafter shares the target's quantized lm_head instead of duplicating it. Both
+  live in `vllm/model_executor/layers/quantization/online/lm_head.py`, where
   `OnlineLMHeadMethodBase` implements the weight-only methods above that are
   specific to the lm_head.
 

@@ -98,10 +98,15 @@ class Nvfp4WeightOnlyOnlineLinearMethod(OnlineLinearBase):
 
     Quantizes fp16/bf16 weights to NVFP4 during loading, with one global scale
     per weight shared across TP ranks, and runs them on the platform's W4A16
-    kernel.
-    Activations stay in the model dtype.
+    kernel. Activations stay in the model dtype.
+
+    Also supports `ParallelLMHead` when selected explicitly by
+    `quantization_config.targets`: `ParallelLMHead.weight_loader` zero-fills
+    vocab padding rows so the TP-reduced global scale matches the unpadded
+    vocabulary.
     """
 
+    supports_lm_head = True
     activation_quant_key: QuantKey | None = None
 
     def create_weights(

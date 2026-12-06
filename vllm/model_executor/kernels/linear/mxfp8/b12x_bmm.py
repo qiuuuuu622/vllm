@@ -5,6 +5,9 @@ via native `b12x.gemm.mm` over `[M, K, L]` stacks (`L = G`)."""
 
 from __future__ import annotations
 
+import contextlib
+import inspect
+import weakref
 from dataclasses import dataclass
 from typing import Any
 
@@ -19,6 +22,7 @@ from vllm.model_executor.utils import replace_parameter
 from vllm.utils.b12x import (
     B12xWarmupUnit,
     get_b12x_gemm,
+    get_b12x_mxfp8_linear,
     get_b12x_wo_mxfp8,
     reuse_packed_weight_storage,
 )
@@ -29,6 +33,9 @@ from .Mxfp8LinearKernel import Mxfp8LinearLayerConfig
 
 _GROUPED_DENSE_ALIGN = 128
 _GROUPED_PLAN_CACHE: dict[tuple[object, ...], Any] = {}
+_INIT_SCALES_KWARG_SUPPORT: weakref.WeakKeyDictionary[Any, bool] = (
+    weakref.WeakKeyDictionary()
+)
 
 
 @dataclass(frozen=True)
@@ -208,8 +215,78 @@ def apply_grouped_mxfp8_bmm(
     return out
 
 
-def apply_grouped_mxfp8_inv_rope(
-    packed: PackedGroupedMxfp8Weight,
+def _supports_initialize_scales(fn: Any) -> bool:
+    """Whether `fn` accepts `_initialize_scales` to skip zero-fill launches."""
+    try:
+        cached = _INIT_SCALES_KWARG_SUPPORT.get(fn)
+    except TypeError:
+        cached = None
+    if cached is not None:
+        return cached
+    try:
+        supported = "_initialize_scales" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        supported = False
+    with contextlib.suppress(TypeError):
+        _INIT_SCALES_KWARG_SUPPORT[fn] = supported
+    return supported
+
+
+def _quantize_inv_rope_mxfp8(
+    quant_fn: Any,
+    o: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    *,
+    groups: int,
+    heads_per_group: int,
+    nope_dim: int,
+    rope_dim: int,
+) -> Any:
+    if positions.stride(0) != 1:
+        positions = positions.contiguous()
+    if cos_sin_cache.stride(1) != 1:
+        cos_sin_cache = cos_sin_cache.contiguous()
+    kwargs: dict[str, Any] = {
+        "groups": groups,
+        "heads_per_group": heads_per_group,
+        "nope_dim": nope_dim,
+        "rope_dim": rope_dim,
+    }
+    if _supports_initialize_scales(quant_fn):
+        kwargs["_initialize_scales"] = False
+    return quant_fn(o, positions, cos_sin_cache, **kwargs)
+
+
+def _single_group_inv_rope_target(
+    packed: Any,
+    *,
+    heads_per_group: int,
+    nope_dim: int,
+    rope_dim: int,
+) -> tuple[Any, int] | None:
+    """Return `(mxfp8_linear, out_features)` when single-group `packed` can
+    consume pre-swizzled 6D `scale_mma` directly from the inv-RoPE quantizer."""
+    mxfp8 = get_b12x_mxfp8_linear()
+    if mxfp8 is None or not hasattr(mxfp8, "mm"):
+        return None
+    in_features = getattr(packed, "in_features", None)
+    padded_in_features = getattr(packed, "padded_in_features", None)
+    out_features = getattr(packed, "out_features", None)
+    if (
+        not isinstance(in_features, int)
+        or not isinstance(padded_in_features, int)
+        or not isinstance(out_features, int)
+        or in_features != padded_in_features
+        or in_features % _GROUPED_DENSE_ALIGN != 0
+        or heads_per_group * (nope_dim + rope_dim) != in_features
+    ):
+        return None
+    return mxfp8, out_features
+
+
+def apply_b12x_mxfp8_inv_rope(
+    packed: Any,
     o: torch.Tensor,
     positions: torch.Tensor,
     cos_sin_cache: torch.Tensor,
@@ -219,26 +296,110 @@ def apply_grouped_mxfp8_inv_rope(
     rope_dim: int,
     stream: Any = None,
 ) -> torch.Tensor | None:
-    """Fused inverse-RoPE + MXFP8 quantization + grouped MXFP8 GEMM when `b12x`
-    exposes `quantize_wo_a_input_inv_rope_mxfp8`; None to use unfused rotation."""
+    """Fused inverse-RoPE + MXFP8 quantization + b12x MXFP8 GEMM.
+
+    Supports both multi-group `PackedGroupedMxfp8Weight` (`[T, G, N]`) and
+    single-group `MXFP8LinearWeight` (`[T, N]`, skipping BF16 materialization
+    and `mxfp8_linear`'s separate row-quantization pass). Returns None when
+    `b12x` lacks the fused quantizer or the shape requires the unfused path.
+    """
     wo = get_b12x_wo_mxfp8()
-    if wo is None or not hasattr(wo, "quantize_wo_a_input_inv_rope_mxfp8"):
+    quant_fn = (
+        getattr(wo, "quantize_wo_a_input_inv_rope_mxfp8", None)
+        if wo is not None
+        else None
+    )
+    if (
+        quant_fn is None
+        or o.ndim != 3
+        or o.dtype not in (torch.bfloat16, torch.float16)
+        or positions.ndim != 1
+        or int(positions.shape[0]) != int(o.shape[0])
+        or int(o.shape[2]) != nope_dim + rope_dim
+    ):
         return None
+
     tokens = int(o.shape[0])
-    if tokens == 0:
-        return o.new_empty((0, packed.num_groups, packed.out_features))
-    x_q = wo.quantize_wo_a_input_inv_rope_mxfp8(
-        o,
-        positions,
-        cos_sin_cache,
-        groups=packed.num_groups,
+    if isinstance(packed, PackedGroupedMxfp8Weight):
+        if int(o.shape[1]) != packed.num_groups * heads_per_group:
+            return None
+        if tokens == 0:
+            return o.new_empty((0, packed.num_groups, packed.out_features))
+        x_q = _quantize_inv_rope_mxfp8(
+            quant_fn,
+            o,
+            positions,
+            cos_sin_cache,
+            groups=packed.num_groups,
+            heads_per_group=heads_per_group,
+            nope_dim=nope_dim,
+            rope_dim=rope_dim,
+        )
+        return _run_grouped_dense_gemm(
+            x_q, packed, tokens=tokens, out_dtype=o.dtype, stream=stream
+        )
+
+    single = _single_group_inv_rope_target(
+        packed,
         heads_per_group=heads_per_group,
         nope_dim=nope_dim,
         rope_dim=rope_dim,
     )
-    return _run_grouped_dense_gemm(
-        x_q, packed, tokens=tokens, out_dtype=o.dtype, stream=stream
+    if single is None or int(o.shape[1]) != heads_per_group:
+        return None
+    mxfp8, out_features = single
+    if tokens == 0:
+        return o.new_empty((0, out_features))
+    x_q = _quantize_inv_rope_mxfp8(
+        quant_fn,
+        o,
+        positions,
+        cos_sin_cache,
+        groups=1,
+        heads_per_group=heads_per_group,
+        nope_dim=nope_dim,
+        rope_dim=rope_dim,
     )
+    values = x_q.values[:, :, 0] if x_q.values.ndim == 3 else x_q.values
+    return mxfp8.mm(
+        (values, x_q.scale_mma),
+        packed,
+        expected_m=tokens,
+        out_dtype=o.dtype,
+        stream=stream,
+    )
+
+
+def _warm_inv_rope_mxfp8(
+    packed: Any,
+    *,
+    groups: int,
+    inv_rope_spec: tuple[int, int, int],
+    token_counts: tuple[int, ...],
+    output_dtype: torch.dtype,
+    device: torch.device,
+    stream: Any,
+) -> None:
+    heads_per_group, nope_dim, rope_dim = inv_rope_spec
+    head_dim = nope_dim + rope_dim
+    cos_sin_cache = torch.zeros((1, rope_dim), dtype=torch.float32, device=device)
+    for tokens in token_counts:
+        o = torch.zeros(
+            (tokens, groups * heads_per_group, head_dim),
+            dtype=output_dtype,
+            device=device,
+        )
+        positions = torch.zeros((tokens,), dtype=torch.int64, device=device)
+        apply_b12x_mxfp8_inv_rope(
+            packed,
+            o,
+            positions,
+            cos_sin_cache,
+            heads_per_group=heads_per_group,
+            nope_dim=nope_dim,
+            rope_dim=rope_dim,
+            stream=stream,
+        )
 
 
 class B12xMxfp8BmmLinearKernel(B12xMxfp8LinearKernel):
@@ -337,12 +498,36 @@ class B12xMxfp8BmmLinearKernel(B12xMxfp8LinearKernel):
         output_dtype: torch.dtype,
     ) -> B12xWarmupUnit:
         packed = layer.b12x_mxfp8_packed_weight
+        inv_rope_spec: tuple[int, int, int] | None = getattr(
+            layer, "wo_a_inv_rope_spec", None
+        )
         if not isinstance(packed, PackedGroupedMxfp8Weight):
-            return super().get_b12x_warmup_unit(layer, token_counts, output_dtype)
+            base_unit = super().get_b12x_warmup_unit(layer, token_counts, output_dtype)
+            if inv_rope_spec is None:
+                return base_unit
+            device = torch.device(packed.weight.values.device)
+
+            def compile_single() -> None:
+                base_unit.compile()
+                _warm_inv_rope_mxfp8(
+                    packed,
+                    groups=1,
+                    inv_rope_spec=inv_rope_spec,
+                    token_counts=token_counts,
+                    output_dtype=output_dtype,
+                    device=device,
+                    stream=current_stream().cuda_stream,
+                )
+
+            return B12xWarmupUnit(
+                name=base_unit.name,
+                key=(base_unit.key, inv_rope_spec),
+                compile=compile_single,
+            )
 
         device = torch.device(packed.values.device)
 
-        def compile() -> None:
+        def compile_grouped() -> None:
             stream = current_stream().cuda_stream
             for tokens in token_counts:
                 source = torch.zeros(
@@ -351,6 +536,16 @@ class B12xMxfp8BmmLinearKernel(B12xMxfp8LinearKernel):
                     device=device,
                 )
                 apply_grouped_mxfp8_bmm(packed, source, stream=stream)
+            if inv_rope_spec is not None:
+                _warm_inv_rope_mxfp8(
+                    packed,
+                    groups=packed.num_groups,
+                    inv_rope_spec=inv_rope_spec,
+                    token_counts=token_counts,
+                    output_dtype=output_dtype,
+                    device=device,
+                    stream=stream,
+                )
 
         return B12xWarmupUnit(
             name="MXFP8-BMM",
@@ -361,8 +556,9 @@ class B12xMxfp8BmmLinearKernel(B12xMxfp8LinearKernel):
                 packed.in_features,
                 packed.out_features,
                 output_dtype,
+                inv_rope_spec,
             ),
-            compile=compile,
+            compile=compile_grouped,
         )
 
     def apply_weights(

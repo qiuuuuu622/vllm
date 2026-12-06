@@ -8,8 +8,7 @@ import torch.nn as nn
 
 from vllm.model_executor.kernels.linear.decode_gemv import decode_gemv_of
 from vllm.model_executor.kernels.linear.mxfp8.b12x_bmm import (
-    PackedGroupedMxfp8Weight,
-    apply_grouped_mxfp8_inv_rope,
+    apply_b12x_mxfp8_inv_rope,
 )
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -64,8 +63,27 @@ def _wo_a_decode_gemv_impl(
         )
         return x.flatten(1)
 
+    def fused_fallback(layer: nn.Module) -> torch.Tensor | None:
+        packed = getattr(layer, "b12x_mxfp8_packed_weight", None)
+        if packed is None or getattr(layer, "bias", None) is not None:
+            return None
+        return apply_b12x_mxfp8_inv_rope(
+            packed,
+            o,
+            positions,
+            cos_sin_cache,
+            heads_per_group=o.shape[1],
+            nope_dim=nope_dim,
+            rope_dim=rope_dim,
+        )
+
     return decode_gemv_of(index).inverse_rope(
-        o, positions, cos_sin_cache, rope_dim, rotate
+        o,
+        positions,
+        cos_sin_cache,
+        rope_dim,
+        rotate,
+        fused_fallback=fused_fallback,
     )
 
 
@@ -137,11 +155,8 @@ def deep_gemm_fp8_o_proj(
                     o_lora_rank,
                 )
             )
-        if (
-            isinstance(packed_b12x, PackedGroupedMxfp8Weight)
-            and getattr(wo_a, "bias", None) is None
-        ):
-            z = apply_grouped_mxfp8_inv_rope(
+        if getattr(wo_a, "bias", None) is None:
+            z = apply_b12x_mxfp8_inv_rope(
                 packed_b12x,
                 o,
                 positions,

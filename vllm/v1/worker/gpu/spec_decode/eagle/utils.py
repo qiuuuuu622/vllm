@@ -68,10 +68,12 @@ def share_target_lm_head(
     head = target_lm_head
     if quantization is not None:
         from vllm.model_executor.layers.quantization.online.lm_head import (
+            is_lm_head_quantized_as,
             quantized_lm_head_copy,
         )
 
-        head = quantized_lm_head_copy(target_lm_head, quantization)
+        if not is_lm_head_quantized_as(target_lm_head, quantization):
+            head = quantized_lm_head_copy(target_lm_head, quantization)
     if draft_lm_head is not None:
         del draft_model.lm_head
     draft_model.lm_head = head

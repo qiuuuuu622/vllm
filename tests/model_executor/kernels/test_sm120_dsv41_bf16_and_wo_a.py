@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import sys
 import types
 from types import SimpleNamespace
 
@@ -243,6 +244,308 @@ def test_b12x_mxfp8_bmm_pack_apply_reload_and_inv_rope(
     )
     assert z_flat.shape == (3, groups * n_group)
     assert len(inv_rope_calls) == 1 and inv_rope_calls[0]["groups"] == groups
+
+
+def test_b12x_mxfp8_single_group_inv_rope_decode_gemv_fallback_and_direct(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Single-group SM120 `wo_a` fuses inv-RoPE + MXFP8 quant + 6D `scale_mma`
+    GEMM on `decode_gemv` fallback (`M > max_rows`) and when `decode_gemv` is
+    absent, while keeping `fp8_gemv` for `M <= max_rows`."""
+    from vllm.model_executor.kernels.linear import decode_gemv as decode_gemv_mod
+
+    inv_rope_calls: list[dict] = []
+    mm_calls: list[dict] = []
+    gemv_calls: list[tuple[int, int]] = []
+    tile_rows, group = 16, 32
+
+    def _fake_fp8_gemv(x: torch.Tensor, *a, **kw) -> torch.Tensor:
+        del a, kw
+        gemv_calls.append((int(x.shape[0]), int(x.shape[1])))
+        return torch.zeros((x.shape[0], n), dtype=x.dtype)
+
+    fake_fp8_gemv_mod = types.ModuleType(
+        "vllm.model_executor.kernels.linear.cute_dsl.fp8_gemv"
+    )
+    fake_fp8_gemv_mod.TILE_ROWS = tile_rows  # type: ignore[attr-defined]
+    fake_fp8_gemv_mod.GROUP = group  # type: ignore[attr-defined]
+    fake_fp8_gemv_mod.GemvConfig = lambda *args: args  # type: ignore[attr-defined]
+    fake_fp8_gemv_mod.InverseRope = lambda head_dim, rope_dim: (  # type: ignore[attr-defined]
+        head_dim,
+        rope_dim,
+    )
+    fake_fp8_gemv_mod.fp8_gemv = _fake_fp8_gemv  # type: ignore[attr-defined]
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.model_executor.kernels.linear.cute_dsl.fp8_gemv",
+        fake_fp8_gemv_mod,
+    )
+
+    def _quant_inv_rope(
+        o: torch.Tensor,
+        positions: torch.Tensor,
+        cos_sin_cache: torch.Tensor,
+        *,
+        groups: int,
+        heads_per_group: int,
+        nope_dim: int,
+        rope_dim: int,
+        _initialize_scales: bool = True,
+    ):
+        assert positions.stride(0) == 1
+        assert cos_sin_cache.stride(1) == 1
+        inv_rope_calls.append(
+            {
+                "shape": tuple(o.shape),
+                "groups": groups,
+                "heads_per_group": heads_per_group,
+                "initialize_scales": _initialize_scales,
+            }
+        )
+        tokens = int(o.shape[0])
+        k = heads_per_group * (nope_dim + rope_dim)
+        x_flat = o.contiguous().reshape(tokens, k)
+        values = x_flat.to(torch.float8_e4m3fn)
+        scale_mma = torch.full(
+            (32, 4, (tokens + 127) // 128, 4, (k + 127) // 128, groups),
+            127,
+            dtype=torch.uint8,
+        ).view(torch.float8_e8m0fnu)
+        return SimpleNamespace(values=values, scale_mma=scale_mma)
+
+    def _mxfp8_mm(source, packed, *, expected_m=None, out_dtype=None, stream=None):
+        assert isinstance(source, tuple) and len(source) == 2
+        values, scale = source
+        assert values.ndim == 2 and values.dtype == torch.float8_e4m3fn
+        assert scale.ndim == 6 and scale.shape[-1] == 1
+        mm_calls.append(
+            {
+                "values_shape": tuple(values.shape),
+                "scale_shape": tuple(scale.shape),
+                "expected_m": expected_m,
+                "out_dtype": out_dtype,
+            }
+        )
+        return torch.mm(values.float(), packed.weight.values.float().T).to(out_dtype)
+
+    monkeypatch.setattr(
+        b12x_bmm_mod,
+        "get_b12x_wo_mxfp8",
+        lambda: SimpleNamespace(quantize_wo_a_input_inv_rope_mxfp8=_quant_inv_rope),
+    )
+    monkeypatch.setattr(
+        b12x_bmm_mod,
+        "get_b12x_mxfp8_linear",
+        lambda: SimpleNamespace(mm=_mxfp8_mm),
+    )
+
+    heads, nope_dim, rope_dim = 2, 48, 16
+    k = heads * (nope_dim + rope_dim)  # 128
+    n = 64
+    torch.manual_seed(7)
+    raw_w = torch.randint(-2, 3, (n, k), dtype=torch.int8).to(torch.float8_e4m3fn)
+    packed = SimpleNamespace(
+        in_features=k,
+        padded_in_features=k,
+        out_features=n,
+        weight=SimpleNamespace(values=raw_w),
+    )
+
+    # 1. With decode_gemv attached: M > max_rows bypasses fused_inv_rope_fp8_quant.
+    layer = torch.nn.Module()
+    layer.bias = None
+    layer.b12x_mxfp8_packed_weight = packed
+    blocks = torch.zeros((n // tile_rows, k // group, 1))
+    scales = torch.zeros((n // group, k // group))
+    decode_gemv_mod._register_decode_gemv(
+        layer,
+        blocks,
+        scales,
+        decode_gemv_mod.DecodeGemvPolicy(max_rows=8),
+        lambda *_args: pytest.fail("unfused decode_gemv fallback should not run"),
+    )
+
+    monkeypatch.setattr(
+        o_proj_mod,
+        "fused_inv_rope_fp8_quant",
+        lambda *a, **kw: pytest.fail("fused inv-RoPE should bypass separate rotation"),
+    )
+
+    # Non-contiguous sliced attention output `[M, :heads, D]` and strided positions.
+    o_wide = torch.randint(
+        -1, 2, (12, heads * 2, nope_dim + rope_dim), dtype=torch.int8
+    )
+    o_strided = o_wide[:, :heads, :].to(torch.bfloat16)
+    pos_strided = torch.arange(24, dtype=torch.int64)[::2]
+    cos_sin = torch.ones((32, rope_dim), dtype=torch.float32)
+
+    out_large = o_proj_mod.deep_gemm_fp8_o_proj(
+        o_strided,
+        pos_strided,
+        cos_sin,
+        layer,
+        lambda flat: flat,
+        n_groups=1,
+        heads_per_group=heads,
+        nope_dim=nope_dim,
+        rope_dim=rope_dim,
+        o_lora_rank=n,
+        einsum_recipe=(1, 1, 128),
+        tma_aligned_scales=True,
+    )
+    expected = torch.mm(
+        o_strided.contiguous().reshape(12, k).float(), raw_w.float().T
+    ).to(torch.bfloat16)
+    torch.testing.assert_close(out_large, expected, rtol=0, atol=0)
+    assert len(inv_rope_calls) == 1
+    assert inv_rope_calls[0]["groups"] == 1
+    assert inv_rope_calls[0]["initialize_scales"] is False
+    assert mm_calls[-1]["values_shape"] == (12, k)
+    assert mm_calls[-1]["scale_shape"] == (32, 4, 1, 4, 1, 1)
+    assert mm_calls[-1]["expected_m"] == 12
+    assert gemv_calls == []
+
+    # Low-batch M <= max_rows still hits fp8_gemv directly.
+    o_small = torch.zeros((4, heads, nope_dim + rope_dim), dtype=torch.bfloat16)
+    out_small = o_proj_mod.deep_gemm_fp8_o_proj(
+        o_small,
+        torch.arange(4, dtype=torch.int64),
+        cos_sin,
+        layer,
+        lambda flat: flat,
+        n_groups=1,
+        heads_per_group=heads,
+        nope_dim=nope_dim,
+        rope_dim=rope_dim,
+        o_lora_rank=n,
+        einsum_recipe=(1, 1, 128),
+        tma_aligned_scales=True,
+    )
+    assert out_small.shape == (4, n)
+    assert gemv_calls == [(4, k)]
+    assert len(inv_rope_calls) == 1
+
+    # 2. Without decode_gemv (e.g. non-uniform scales): direct fused path runs.
+    layer_no_gemv = torch.nn.Module()
+    layer_no_gemv.bias = None
+    layer_no_gemv.b12x_mxfp8_packed_weight = packed
+    out_direct = o_proj_mod.deep_gemm_fp8_o_proj(
+        o_strided,
+        pos_strided,
+        cos_sin,
+        layer_no_gemv,
+        lambda flat: flat,
+        n_groups=1,
+        heads_per_group=heads,
+        nope_dim=nope_dim,
+        rope_dim=rope_dim,
+        o_lora_rank=n,
+        einsum_recipe=(1, 1, 128),
+        tma_aligned_scales=True,
+    )
+    torch.testing.assert_close(out_direct, expected, rtol=0, atol=0)
+    assert len(inv_rope_calls) == 2
+
+    # 3. Padded-K weight cannot use unpadded 6D scale_mma -> returns None cleanly.
+    packed_padded = SimpleNamespace(
+        in_features=k,
+        padded_in_features=k + 128,
+        out_features=n,
+        weight=SimpleNamespace(values=raw_w),
+    )
+    assert (
+        b12x_bmm_mod.apply_b12x_mxfp8_inv_rope(
+            packed_padded,
+            o_strided,
+            pos_strided,
+            cos_sin,
+            heads_per_group=heads,
+            nope_dim=nope_dim,
+            rope_dim=rope_dim,
+        )
+        is None
+    )
+
+
+def test_b12x_mxfp8_bmm_warmup_unit_covers_inv_rope_single_and_grouped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`B12xMxfp8BmmLinearKernel.get_b12x_warmup_unit` warms both plain GEMM
+    and fused inv-RoPE + prequantized 6D `scale_mma` GEMM for G=1 and G>1."""
+    from vllm.model_executor.kernels.linear.mxfp8 import b12x as b12x_mod
+
+    fake_gemm, fake_wo, _, grouped_mm_calls, quant_calls, inv_rope_calls = (
+        _fake_grouped_b12x_modules()
+    )
+    b12x_bmm_mod._GROUPED_PLAN_CACHE.clear()
+    single_mm_calls: list[tuple[bool, int]] = []
+
+    def _single_mm(source, packed, **kwargs):
+        is_prequant = isinstance(source, tuple)
+        rows = source[0].shape[0] if is_prequant else source.shape[0]
+        if is_prequant:
+            assert source[0].ndim == 2 and source[1].ndim == 6
+        single_mm_calls.append((is_prequant, int(rows)))
+        return torch.zeros((rows, packed.out_features), dtype=torch.bfloat16)
+
+    monkeypatch.setattr(b12x_bmm_mod, "get_b12x_gemm", lambda: fake_gemm)
+    monkeypatch.setattr(b12x_bmm_mod, "get_b12x_wo_mxfp8", lambda: fake_wo)
+    monkeypatch.setattr(
+        b12x_bmm_mod,
+        "get_b12x_mxfp8_linear",
+        lambda: SimpleNamespace(mm=_single_mm),
+    )
+    monkeypatch.setattr(
+        b12x_mod,
+        "_import_b12x_mxfp8",
+        lambda: SimpleNamespace(mm=_single_mm),
+    )
+    monkeypatch.setattr(
+        b12x_mod, "current_stream", lambda: SimpleNamespace(cuda_stream=object())
+    )
+    monkeypatch.setattr(
+        b12x_bmm_mod, "current_stream", lambda: SimpleNamespace(cuda_stream=object())
+    )
+
+    kernel = object.__new__(B12xMxfp8BmmLinearKernel)
+
+    # Single-group (G=1) with wo_a_inv_rope_spec warms plain + prequantized MMA.
+    packed_single = SimpleNamespace(
+        in_features=128,
+        padded_in_features=128,
+        out_features=64,
+        weight=SimpleNamespace(values=torch.empty(1)),
+    )
+    layer_single = SimpleNamespace(
+        b12x_mxfp8_packed_weight=packed_single,
+        wo_a_inv_rope_spec=(2, 48, 16),
+    )
+    unit_single = kernel.get_b12x_warmup_unit(layer_single, (16, 48), torch.bfloat16)
+    unit_single.compile()
+    assert single_mm_calls == [(False, 16), (False, 48), (True, 16), (True, 48)]
+    assert [c["shape"] for c in inv_rope_calls] == [(16, 2, 64), (48, 2, 64)]
+    assert isinstance(unit_single.key, tuple) and unit_single.key[-1] == (2, 48, 16)
+
+    # Multi-group (G=4) with wo_a_inv_rope_spec warms both grouped BMM and inv-RoPE.
+    inv_rope_calls.clear()
+    grouped_mm_calls.clear()
+    quant_calls.clear()
+    packed_grouped = b12x_bmm_mod.PackedGroupedMxfp8Weight(
+        values=torch.zeros((128, 128, 4), dtype=torch.float8_e4m3fn),
+        scale_mma=torch.zeros((32, 4, 1, 4, 1, 4), dtype=torch.uint8),
+        num_groups=4,
+        out_features=128,
+        in_features=128,
+    )
+    layer_grouped = SimpleNamespace(
+        b12x_mxfp8_packed_weight=packed_grouped,
+        wo_a_inv_rope_spec=(2, 48, 16),
+    )
+    unit_grouped = kernel.get_b12x_warmup_unit(layer_grouped, (16,), torch.bfloat16)
+    unit_grouped.compile()
+    assert len(grouped_mm_calls) == 2
+    assert len(inv_rope_calls) == 1 and inv_rope_calls[0]["shape"] == (16, 8, 64)
+    assert isinstance(unit_grouped.key, tuple) and unit_grouped.key[-1] == (2, 48, 16)
 
 
 def test_sm120_bf16_prefill_gemm_and_gate_compressor_routing(
