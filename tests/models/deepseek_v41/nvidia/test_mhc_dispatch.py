@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Which DeepSeek-V4.1 mHC boundaries take the SM80 CuTe DSL kernels: all
-of them on SM80, those of up to `SM90_MHC_MAX_TOKENS` rows on SM90, none
-elsewhere; which deployments fuse the TP all-reduce into the boundaries, and
-up to how many rows on SM90; which SM80 deployments reduce at the boundaries
-with the two-shot kernel, and up to how many rows, with the MoE's top-k
-reduction where the MoE leaves it open; which layers leave it open, and
-which open outputs the SM12x fused all-reduce takes."""
+"""Which DeepSeek-V4.1 mHC boundaries take the SM80 CuTe DSL kernels: up to
+`AMPERE_MHC_MAX_TOKENS` on SM80, `SM12X_MHC_MAX_TOKENS` on SM12x, those of up
+to `SM90_MHC_MAX_TOKENS` rows on SM90, none elsewhere; which deployments fuse
+the TP all-reduce into the boundaries, and up to how many rows on SM90; which
+SM80 deployments reduce at the boundaries with the two-shot kernel, and up to
+how many rows, with the MoE's top-k reduction where the MoE leaves it open;
+which layers leave it open, and which open outputs the SM12x fused all-reduce
+takes."""
 
 from types import SimpleNamespace
 
@@ -62,9 +63,75 @@ def test_boundary_rows(capability, value):
         return mhc._ampere_mhc(torch.empty(rows, 4, 4096), norm_weight)
 
     limit = mhc.ampere_mhc_max_tokens()
+    if value == 120:
+        assert limit == mhc.SM12X_MHC_MAX_TOKENS == 256
+        assert limit <= mhc.AMPERE_MHC_MAX_TOKENS
     assert takes(1) and takes(limit)
     assert not takes(limit + 1)
     assert not mhc._ampere_mhc(torch.empty(1, 4, 4096), None)
+
+
+@pytest.mark.parametrize("use_ubatching", [False, True])
+def test_sm12x_supports_ampere_mhc_overlap(capability, use_ubatching):
+    capability(120)
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(use_ubatching=use_ubatching),
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(hidden_size=5120)),
+    )
+    assert mhc.supports_ampere_mhc_overlap(config) is (not use_ubatching)
+
+
+@pytest.mark.parametrize("rows", [64, 128, 192, 256, 257])
+def test_sm12x_shifted_post_pre_dispatch_across_threshold(
+    capability, monkeypatch, rows
+):
+    """SM12x dispatches `mhc_shifted_post_pre` to CuTe DSL `mhc_post_pre` with
+    the side stream up to `SM12X_MHC_MAX_TOKENS` (256), and falls back to
+    TileLang above it."""
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import (
+        mhc as ampere_mhc,
+    )
+
+    capability(120)
+    calls: list[tuple[str, object]] = []
+    side = SimpleNamespace()
+    monkeypatch.setattr(mhc, "_all_reduce_mhc", None)
+    monkeypatch.setattr(mhc, "_ampere_all_reduce", None)
+    monkeypatch.setattr(mhc, "can_use_mega_mhc", lambda *a, **k: False)
+    monkeypatch.setattr(
+        ampere_mhc,
+        "mhc_post_pre",
+        lambda *a, stream=None, **k: calls.append(("cute", stream)),
+    )
+    monkeypatch.setattr(
+        mhc,
+        "mhc_fused_post_pre_delayed_tilelang",
+        lambda *a, **k: calls.append(("tilelang", None)),
+    )
+    # Above `mhc_overlap_max_tokens`, the caller drops `stream` to None.
+    stream_arg = side if rows <= mhc.SM12X_MHC_MAX_TOKENS else None
+    mhc.mhc_shifted_post_pre(
+        torch.zeros(rows, 5120),
+        torch.zeros(rows, 4, 5120),
+        torch.zeros(rows, 4, 1),
+        torch.zeros(rows, 4, 4),
+        None,
+        None,
+        None,
+        1e-20,
+        1e-6,
+        1e-6,
+        2.0,
+        20,
+        pre_mix=torch.zeros(rows, 4),
+        norm_weight=torch.ones(5120),
+        stream=stream_arg,
+        reduce_results=False,
+    )
+    expected = (
+        [("cute", side)] if rows <= mhc.SM12X_MHC_MAX_TOKENS else [("tilelang", None)]
+    )
+    assert calls == expected
 
 
 @pytest.mark.parametrize(

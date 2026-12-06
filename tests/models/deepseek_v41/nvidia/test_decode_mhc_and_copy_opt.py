@@ -227,25 +227,33 @@ def test_prepare_and_mhc_coefficients_slice_plumbing(
         ]
 
         compiled_mma.clear()
-        rows = 48
-        residual = torch.zeros(rows, 4, hidden, dtype=torch.bfloat16)
         fn = torch.zeros(24, 4 * hidden, dtype=torch.float32)
-        mhc_mod.mhc_coefficients(
-            None,
-            residual,
-            None,
-            None,
-            fn,
-            torch.ones(3),
-            torch.zeros(24),
-            1e-20,
-            1e-6,
-            1e-6,
-            2.0,
-            20,
-        )
-        assert compiled_mma == [(None, hidden, False, expected_slice)]
-        assert launched_partials == [(3, expected_ctas, 16, 25)]
+        for rows in (48, 192, 256):
+            residual = torch.zeros(rows, 4, hidden, dtype=torch.bfloat16)
+            mhc_mod.mhc_coefficients(
+                None,
+                residual,
+                None,
+                None,
+                fn,
+                torch.ones(3),
+                torch.zeros(24),
+                1e-20,
+                1e-6,
+                1e-6,
+                2.0,
+                20,
+            )
+        assert compiled_mma == [
+            (None, hidden, False, expected_slice),
+            (None, hidden, False, expected_slice),
+            (None, hidden, False, expected_slice),
+        ]
+        assert launched_partials == [
+            (3, expected_ctas, 16, 25),
+            (12, expected_ctas, 16, 25),
+            (16, expected_ctas, 16, 25),
+        ]
     finally:
         mhc_mod._sm_count.cache_clear()
 

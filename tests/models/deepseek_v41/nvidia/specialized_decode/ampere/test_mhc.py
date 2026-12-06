@@ -110,7 +110,7 @@ def test_post_collapse(rows, mode):
         assert ((mean - want_mean).abs() <= bound + 1e-6).all()
 
 
-@pytest.mark.parametrize("rows", [1, 3, 6, 16, 17, 48, 192])
+@pytest.mark.parametrize("rows", [1, 3, 6, 16, 17, 48, 192, 256])
 @pytest.mark.parametrize("mode", ["post", "streams", "broadcast"])
 def test_coefficients(rows, mode):
     from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import mhc
@@ -142,7 +142,7 @@ def test_coefficients(rows, mode):
             assert torch.equal(g, a)
 
 
-@pytest.mark.parametrize("rows", [6, 48])
+@pytest.mark.parametrize("rows", [6, 48, 128, 192, 256])
 def test_boundary_in_cuda_graph(rows):
     """The boundary with its coefficients on a side stream, eagerly and
     captured and replayed, equals the single-stream boundary."""
@@ -187,7 +187,7 @@ def test_boundary_in_cuda_graph(rows):
             assert torch.equal(g, w)
 
 
-@pytest.mark.parametrize("rows", [6, 48])
+@pytest.mark.parametrize("rows", [6, 48, 192])
 def test_matches_stock_kernels(rows):
     tilelang = pytest.importorskip("vllm.model_executor.kernels.mhc.tilelang")
     from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import mhc
@@ -254,7 +254,7 @@ def test_coefficients_non_320_hidden(rows):
 
 
 @pytest.mark.parametrize("slice_cols", [64, 128])
-@pytest.mark.parametrize("rows", [1, 16, 24, 48])
+@pytest.mark.parametrize("rows", [1, 16, 24, 48, 192, 256])
 def test_coefficients_mma_both_slice_widths(monkeypatch, slice_cols, rows):
     """Both 64- and 128-column `CoefficientsMma` slices match the two-BF16
     reference within 4e-6 and repeat bitwise identically."""
