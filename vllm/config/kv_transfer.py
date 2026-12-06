@@ -219,6 +219,34 @@ class KVTransferConfig:
     def get_from_extra_config(self, key, default) -> Any:
         return self.kv_connector_extra_config.get(key, default)
 
+    def get_dsv41_max_replay_tokens_per_step(self) -> int | None:
+        """Optional per-step aggregate replay token cap during co-running Decode
+        steps (e.g. `{"dsv41_max_replay_tokens_per_step": 32}`), preventing
+        multi-arrival replay pileups while keeping idle single-request TTFT
+        uncapped."""
+        values: list[Any] = []
+        if "dsv41_max_replay_tokens_per_step" in self.kv_connector_extra_config:
+            values.append(
+                self.kv_connector_extra_config["dsv41_max_replay_tokens_per_step"]
+            )
+        if self.kv_connector == "MultiConnector":
+            for child in self.kv_connector_extra_config.get("connectors", []):
+                extra = child.get("kv_connector_extra_config", {})
+                if "dsv41_max_replay_tokens_per_step" in extra:
+                    values.append(extra["dsv41_max_replay_tokens_per_step"])
+        non_none = [v for v in values if v is not None]
+        if not non_none:
+            return None
+        parsed: list[int] = []
+        for v in non_none:
+            if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+                raise ValueError(
+                    "dsv41_max_replay_tokens_per_step must be a positive integer, "
+                    f"got {v!r}."
+                )
+            parsed.append(v)
+        return min(parsed)
+
     def uses_custom_mem_pool(self) -> bool:
         """Whether a connector allocates the KV cache from its own memory pool
         (custom_mem_pool), directly or in MultiConnector."""

@@ -970,6 +970,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         # Small batches stay on the unfused path, which is faster there.
         return sp_reduce_scatter(self.wo_b(z))
 
+    @eager_break_during_capture
     def write_global_cache(
         self,
         positions: torch.Tensor,
@@ -1813,6 +1814,7 @@ class DeepseekV4GlobalCacheWriter(nn.Module, AttentionLayerBase):
     def _compressor_kv_score(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.compressor.fused_wkv_wgate(hidden_states)
 
+    @eager_break_during_capture
     def write_global_cache(
         self,
         positions: torch.Tensor,

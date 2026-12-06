@@ -115,6 +115,14 @@ class SchedulerConfig:
     queued and running requests. Only applies when
     long_prefill_token_threshold is nonzero."""
 
+    max_num_partial_prefills: int | None = Field(default=None, ge=1)
+    """Maximum number of partial prefill or bounded-replay requests that may
+    be scheduled in a single step, or None for no limit. Bounding concurrent
+    partial prefills (e.g. 1 with a small `long_prefill_token_threshold`)
+    prevents burst arrivals from stacking replay/prefill chunks onto the same
+    decode step and spiking co-running ITL p99, without blocking async KV
+    loads."""
+
     pp_microbatch_min_tokens: int = Field(default=4096, ge=0)
     """Pipeline parallelism only. Size prefill chunks at the uncached prefill
     backlog / pp_size, but not below this value, so they fill every stage.
@@ -373,6 +381,7 @@ class SchedulerConfig:
             "max_num_inflight_kv_loads",
             "long_prefill_token_threshold",
             "long_prefill_token_threshold_adaptive",
+            "max_num_partial_prefills",
             "pp_microbatch_min_tokens",
             "max_num_queued_reqs",
             "max_num_queued_tokens",

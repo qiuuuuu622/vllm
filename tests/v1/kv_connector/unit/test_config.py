@@ -28,6 +28,7 @@ def _dsv41_handoff_config(**overrides) -> VllmConfig:
         "architecture": "DeepseekV41ForCausalLM",
         "pp": 1,
         "pcp": 1,
+        "dcp": 1,
         "dp": 1,
         "ubatching": False,
         "async_scheduling": False,
@@ -62,6 +63,7 @@ def _dsv41_handoff_config(**overrides) -> VllmConfig:
             parallel_config=SimpleNamespace(
                 pipeline_parallel_size=values["pp"],
                 prefill_context_parallel_size=values["pcp"],
+                decode_context_parallel_size=values["dcp"],
                 data_parallel_size=values["dp"],
                 use_ubatching=values["ubatching"],
             ),
@@ -168,6 +170,7 @@ def test_dsv41_encoder_only_handoff_separates_producer_compile_factors():
         ({"architecture": "LlamaForCausalLM"}, "DeepseekV41ForCausalLM only"),
         ({"pp": 2}, "requires PP=1"),
         ({"pcp": 2}, "does not support prefill context parallelism"),
+        ({"dcp": 2}, "does not support decode context parallelism"),
         ({"ubatching": True, "dp": 2}, "data_parallel_size > 1"),
         ({"async_scheduling": True}, "requires --no-async-scheduling"),
         ({"bounded_replay": False}, "requires SWA bounded replay"),
@@ -197,6 +200,46 @@ def test_dsv41_encoder_only_handoff_rejects_unsupported_config(overrides, error)
         VllmConfig._verify_dsv41_encoder_only_handoff(
             _dsv41_handoff_config(**overrides)
         )
+
+
+@pytest.mark.skip_global_cleanup
+def test_dsv41_max_replay_tokens_per_step_parsing():
+    cfg_none = KVTransferConfig(kv_connector="NixlConnector", kv_role="kv_consumer")
+    assert cfg_none.get_dsv41_max_replay_tokens_per_step() is None
+
+    cfg_direct = KVTransferConfig(
+        kv_connector="NixlConnector",
+        kv_role="kv_consumer",
+        kv_connector_extra_config={"dsv41_max_replay_tokens_per_step": 32},
+    )
+    assert cfg_direct.get_dsv41_max_replay_tokens_per_step() == 32
+
+    cfg_multi = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "connectors": [
+                {"kv_connector": "MooncakeStoreConnector", "kv_role": "kv_both"},
+                {
+                    "kv_connector": "NixlConnector",
+                    "kv_role": "kv_consumer",
+                    "kv_connector_extra_config": {
+                        "dsv41_max_replay_tokens_per_step": 64
+                    },
+                },
+            ]
+        },
+    )
+    assert cfg_multi.get_dsv41_max_replay_tokens_per_step() == 64
+
+    for bad in (0, -8, True, "32"):
+        bad_cfg = KVTransferConfig(
+            kv_connector="NixlConnector",
+            kv_role="kv_consumer",
+            kv_connector_extra_config={"dsv41_max_replay_tokens_per_step": bad},
+        )
+        with pytest.raises(ValueError, match="positive integer"):
+            bad_cfg.get_dsv41_max_replay_tokens_per_step()
 
 
 class _StubLMCacheMPConnector:

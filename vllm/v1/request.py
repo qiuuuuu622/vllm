@@ -232,6 +232,11 @@ class Request:
         # DeepSeek-V4.1 only: SWA bounded replay. The request holds no
         # sliding-window KV below this position; 0 when nothing replays.
         self.replay_start = 0
+        # DeepSeek-V4.1 encoder-only P->D handoff: end token position up to
+        # which L0..19 SWA KV and L20 boundary hidden state were loaded from P.
+        # Tokens at positions < boundary_replay_end skip L0..19 on Decode; 0
+        # disables boundary skipping (normal full replay or decode).
+        self.boundary_replay_end = 0
 
         # The number of NaNs in logits. A value greater than 0
         # indicates that the output is corrupted

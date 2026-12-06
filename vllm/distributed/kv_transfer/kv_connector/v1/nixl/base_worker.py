@@ -97,6 +97,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 from vllm.v1.hisparse.runtime import get_hisparse_host_leader_rank
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    HiddenStateCacheSpec,
     KVCacheLayout,
     KVCacheSpec,
     MambaSpec,
@@ -598,8 +599,11 @@ class NixlBaseConnectorWorker:
             name
             for group in self.kv_cache_config.kv_cache_groups
             for name, spec in group.kv_cache_specs.items()
-            if isinstance(spec, AttentionSpec)
-            and spec.cache_role is SparseCacheRole.INDEXER
+            if (
+                isinstance(spec, AttentionSpec)
+                and spec.cache_role is SparseCacheRole.INDEXER
+            )
+            or isinstance(spec, HiddenStateCacheSpec)
         ]
         layer_type = cast(type[Any], AttentionLayerBase)
         indexer_backends = {
@@ -3227,6 +3231,26 @@ class NixlBaseConnectorWorker:
             )
 
         tp_ratio = self.transfer_topo.tp_ratio(remote_tp_size)
+        if (
+            getattr(
+                getattr(self, "vllm_config", None),
+                "uses_dsv41_encoder_only_handoff",
+                False,
+            )
+            is True
+        ):
+            if tp_ratio != 1:
+                raise NotImplementedError(
+                    "DeepSeek-V4.1 encoder-only boundary handoff requires "
+                    "matching tensor_parallel_size between P and D "
+                    f"(local TP={self.transfer_topo.tp_size}, "
+                    f"remote TP={remote_tp_size})."
+                )
+            if self.dcp_size != 1 or remote_dcp_size != 1:
+                raise NotImplementedError(
+                    "DeepSeek-V4.1 encoder-only boundary handoff requires DCP=1 "
+                    f"(local DCP={self.dcp_size}, remote DCP={remote_dcp_size})."
+                )
         block_size_ratio = self.transfer_topo.block_size_ratio(
             nixl_agent_meta.block_size
         )

@@ -3356,6 +3356,11 @@ class VllmConfig:
                 "dsv41_encoder_only_prefill does not support prefill context "
                 "parallelism."
             )
+        if getattr(self.parallel_config, "decode_context_parallel_size", 1) != 1:
+            raise ValueError(
+                "dsv41_encoder_only_prefill does not support decode context "
+                "parallelism."
+            )
         if (
             self.parallel_config.use_ubatching
             and getattr(self.parallel_config, "data_parallel_size", 1) > 1

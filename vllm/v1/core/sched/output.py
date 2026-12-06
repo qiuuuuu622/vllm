@@ -71,6 +71,8 @@ class NewRequestData:
     prompt_is_token_ids: list[bool] | None = None
     # DeepSeek-V4.1 only: SWA bounded replay; see Request.replay_start.
     replay_start: int = 0
+    # DeepSeek-V4.1 encoder-only handoff; see Request.boundary_replay_end.
+    boundary_replay_end: int = 0
 
     @classmethod
     def from_request(
@@ -97,6 +99,7 @@ class NewRequestData:
             prompt_is_token_ids=request.prompt_is_token_ids,
             prefill_token_ids=prefill_token_ids,
             replay_start=request.replay_start,
+            boundary_replay_end=request.boundary_replay_end,
         )
 
     def __getstate__(self) -> dict:

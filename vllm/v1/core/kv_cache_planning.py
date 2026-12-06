@@ -26,6 +26,7 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
     CircularBufferManager,
+    DFlashSlidingWindowManager,
     FullAttentionManager,
     MambaManager,
     SlidingWindowManager,
@@ -1626,13 +1627,23 @@ def _apply_dsv41_encoder_only_transfer_profile(
     kv_cache_groups: list[KVCacheGroup],
     kv_source_layer_ids: Sequence[int],
     index_source_layer_ids: Sequence[int],
+    compress_ratios: Sequence[int] | None = None,
 ) -> None:
-    """Select the model's explicit Main-KV and Indexer-K producer groups.
+    """Select the model's explicit P->D transfer groups for encoder-only handoff.
 
-    DeepSeek-V4.1's bounded-replay SWA and compressor continuation groups are
-    reconstructed on D. Draft groups are also D-local. A mixed target/local
-    group would advertise uninitialized bytes, so it must fail rather than
-    inheriting the prefix-cacheability of its aggregate spec.
+    Transfers:
+    1. Global Main-KV and Indexer-K (`kv_source_layer_ids`, `prefix_cacheable=True`),
+    2. Encoder-side `L0..{boundary-1}` SWA (`prefix_cacheable=False`),
+    3. Encoder-side `L0..{boundary-1}` ratio>1 compressor continuation rings
+       (`CircularBufferManager`, `prefix_cacheable=False`) so Decode skipping
+       `L0..{boundary-1}` preserves open half-pairs on odd-length prompts, and
+    4. The L{boundary} boundary activation cache (`HiddenStateCacheSpec`,
+       `prefix_cacheable=False`).
+
+    Decoder-local `L{boundary}..` SWA and DSpark draft groups stay D-local
+    (`enable_kv_transfer=False`). Mooncake L2 caches only
+    `prefix_cacheable_group_ids` (the global Main-KV/Indexer-K group), so
+    `L0..{boundary-1}` SWA, compressor rings, and `h_20` never pollute L2.
     """
     source_ids = set(kv_source_layer_ids)
     if not source_ids or not source_ids <= set(index_source_layer_ids):
@@ -1640,7 +1651,8 @@ def _apply_dsv41_encoder_only_transfer_profile(
             "dsv41_encoder_only_prefill requires an Indexer-K producer for "
             "every Main-KV source."
         )
-    expected_suffixes = {
+    boundary = max(source_ids)
+    expected_global = {
         suffix
         for layer_id in source_ids
         for suffix in (
@@ -1648,32 +1660,180 @@ def _apply_dsv41_encoder_only_transfer_profile(
             f".layers.{layer_id}.attn.indexer.k_cache",
         )
     }
-    seen_suffixes: set[str] = set()
-    for group in kv_cache_groups:
-        selected = {
-            suffix
-            for name in group.layer_names
-            for suffix in expected_suffixes
-            if name.endswith(suffix)
-        }
-        if selected and (
-            len(selected) != len(group.layer_names) or not group.prefix_cacheable
-        ):
-            raise ValueError(
-                "dsv41_encoder_only_prefill requires global Main-KV/Indexer-K "
-                "groups that do not mix with local state."
-            )
-        if selected & seen_suffixes:
-            raise ValueError(
-                "dsv41_encoder_only_prefill found duplicate global cache groups."
-            )
-        group.enable_kv_transfer = bool(selected)
-        seen_suffixes.update(selected)
+    expected_encoder_swa = {
+        f".layers.{layer_id}.attn.swa_cache" for layer_id in range(boundary)
+    }
+    expected_boundary = {f".layers.{boundary}.boundary_cache"}
+    candidate_compressor = {
+        f".layers.{layer_id}.attn.compressor.state_cache"
+        for layer_id in source_ids
+        if layer_id < boundary
+        and (
+            compress_ratios is None
+            or (layer_id < len(compress_ratios) and compress_ratios[layer_id] > 1)
+        )
+    }
+    require_compressor = compress_ratios is not None
 
-    if seen_suffixes != expected_suffixes:
+    seen_global: set[str] = set()
+    seen_encoder_swa: set[str] = set()
+    seen_boundary: set[str] = set()
+    seen_compressor: set[str] = set()
+
+    def _is_draft_layer_name(name: str) -> bool:
+        return name.startswith(("draft_model.", "draft.", "speculator.")) or (
+            ".draft_model." in name or ".speculator." in name
+        )
+
+    for group in kv_cache_groups:
+        is_swa_group = issubclass(group.manager_cls, SlidingWindowManager)
+        is_dflash_group = issubclass(group.manager_cls, DFlashSlidingWindowManager)
+        is_ring_group = issubclass(group.manager_cls, CircularBufferManager)
+        matched_global = (
+            set()
+            if is_swa_group or is_ring_group
+            else {
+                suffix
+                for name in group.layer_names
+                if not _is_draft_layer_name(name)
+                for suffix in expected_global
+                if name.endswith(suffix)
+            }
+        )
+        matched_swa = (
+            set()
+            if is_dflash_group or is_ring_group
+            else {
+                suffix
+                for name in group.layer_names
+                if not _is_draft_layer_name(name)
+                for suffix in expected_encoder_swa
+                if name.endswith(suffix)
+            }
+        )
+        matched_boundary = (
+            set()
+            if is_dflash_group or is_ring_group
+            else {
+                suffix
+                for name in group.layer_names
+                if not _is_draft_layer_name(name)
+                for suffix in expected_boundary
+                if name.endswith(suffix)
+            }
+        )
+        matched_compressor = (
+            set()
+            if is_dflash_group
+            else {
+                suffix
+                for name in group.layer_names
+                if not _is_draft_layer_name(name)
+                for suffix in candidate_compressor
+                if name.endswith(suffix)
+            }
+        )
+        kinds = (
+            int(bool(matched_global))
+            + int(bool(matched_swa))
+            + int(bool(matched_boundary))
+            + int(bool(matched_compressor))
+        )
+        if kinds > 1:
+            raise ValueError(
+                "dsv41_encoder_only_prefill requires global KV, encoder SWA, "
+                "encoder compressor rings, and boundary cache groups to stay "
+                "separate."
+            )
+        if matched_global:
+            if (
+                len(matched_global) != len(group.layer_names)
+                or not group.prefix_cacheable
+            ):
+                raise ValueError(
+                    "dsv41_encoder_only_prefill requires global Main-KV/Indexer-K "
+                    "groups that do not mix with local state."
+                )
+            if matched_global & seen_global:
+                raise ValueError(
+                    "dsv41_encoder_only_prefill found duplicate global cache groups."
+                )
+            group.enable_kv_transfer = True
+            seen_global.update(matched_global)
+        elif matched_swa:
+            if len(matched_swa) != len(group.layer_names) or group.prefix_cacheable:
+                raise ValueError(
+                    "dsv41_encoder_only_prefill requires L0..boundary-1 SWA "
+                    "groups to be non-prefix-cacheable and separate from "
+                    "decoder-local SWA."
+                )
+            if matched_swa & seen_encoder_swa:
+                raise ValueError(
+                    "dsv41_encoder_only_prefill found duplicate encoder SWA groups."
+                )
+            group.enable_kv_transfer = True
+            seen_encoder_swa.update(matched_swa)
+        elif matched_boundary:
+            if (
+                len(matched_boundary) != len(group.layer_names)
+                or group.prefix_cacheable
+                or not all(
+                    isinstance(spec, HiddenStateCacheSpec)
+                    for spec in group.kv_cache_specs.values()
+                )
+            ):
+                raise ValueError(
+                    "dsv41_encoder_only_prefill requires the boundary cache "
+                    "group to be a dedicated non-prefix-cacheable "
+                    "HiddenStateCacheSpec group."
+                )
+            if matched_boundary & seen_boundary:
+                raise ValueError(
+                    "dsv41_encoder_only_prefill found duplicate boundary cache groups."
+                )
+            group.enable_kv_transfer = True
+            seen_boundary.update(matched_boundary)
+        elif matched_compressor:
+            if (
+                len(matched_compressor) != len(group.layer_names)
+                or group.prefix_cacheable
+                or not is_ring_group
+            ):
+                raise ValueError(
+                    "dsv41_encoder_only_prefill requires encoder compressor "
+                    "continuation rings to be dedicated non-prefix-cacheable "
+                    "CircularBufferManager groups."
+                )
+            if matched_compressor & seen_compressor:
+                raise ValueError(
+                    "dsv41_encoder_only_prefill found duplicate encoder "
+                    "compressor ring groups."
+                )
+            group.enable_kv_transfer = True
+            seen_compressor.update(matched_compressor)
+        else:
+            group.enable_kv_transfer = False
+
+    if seen_global != expected_global:
         raise ValueError(
             "dsv41_encoder_only_prefill is missing required global cache "
-            f"groups: {sorted(expected_suffixes - seen_suffixes)}."
+            f"groups: {sorted(expected_global - seen_global)}."
+        )
+    if seen_encoder_swa != expected_encoder_swa:
+        raise ValueError(
+            "dsv41_encoder_only_prefill is missing required encoder SWA "
+            f"layers: {sorted(expected_encoder_swa - seen_encoder_swa)}."
+        )
+    if seen_boundary != expected_boundary:
+        raise ValueError(
+            "dsv41_encoder_only_prefill is missing required boundary cache "
+            f"group: {sorted(expected_boundary - seen_boundary)}."
+        )
+    if require_compressor and seen_compressor != candidate_compressor:
+        raise ValueError(
+            "dsv41_encoder_only_prefill is missing required encoder "
+            "compressor continuation rings: "
+            f"{sorted(candidate_compressor - seen_compressor)}."
         )
 
 
@@ -1745,11 +1905,13 @@ def get_kv_cache_configs(
     ]
     if getattr(vllm_config, "uses_dsv41_encoder_only_handoff", False) is True:
         hf_config = vllm_config.model_config.hf_text_config
+        compress_ratios = getattr(hf_config, "compress_ratios", None)
         for groups in projected_groups_per_worker:
             _apply_dsv41_encoder_only_transfer_profile(
                 groups,
                 hf_config.kv_source_layer_ids,
                 hf_config.index_source_layer_ids,
+                compress_ratios,
             )
 
     is_decoupled = any(
@@ -1993,7 +2155,9 @@ def get_global_kv_cache_groups(
             merged_layer_configs[layer_name] = replace(
                 layer_config,
                 manager_config=config.replace_params(
-                    extra_retained_tokens=extra_retained_tokens
+                    extra_retained_tokens=(
+                        config.params.extra_retained_tokens + extra_retained_tokens
+                    )
                 ),
             )
 

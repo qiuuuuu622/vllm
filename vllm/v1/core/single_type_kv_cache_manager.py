@@ -1113,6 +1113,10 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         """Left out of prefix caching without a replay window of its own:
         another group's bounded replay recomputes enough tokens to rebuild it
         (e.g. the DeepSeek-V4 compressor states under the SWA replay)."""
+        transfer_partition: str = ""
+        """Optional partition tag separating sliding-window layers that must not
+        share a block table or KV-transfer group (e.g. DeepSeek-V4.1 encoder
+        L0..19 SWA vs decoder-local L20..39 SWA vs L20 boundary cache)."""
 
     @classmethod
     def prefix_cacheable(cls, config: ManagerConfig) -> bool:
