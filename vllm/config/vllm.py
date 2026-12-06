@@ -1901,13 +1901,6 @@ class VllmConfig:
                     "DP+EP generation accuracy."
                 )
                 self.scheduler_config.async_scheduling = False
-            elif self.is_dsv41_encoder_only_prefill:
-                logger.info_once(
-                    "Async scheduling is disabled for the DeepSeek-V4.1 "
-                    "encoder-only prefill producer because cache-only "
-                    "completion does not consume output placeholders."
-                )
-                self.scheduler_config.async_scheduling = False
             else:
                 self.scheduler_config.async_scheduling = True
 
@@ -3368,12 +3361,6 @@ class VllmConfig:
             raise ValueError(
                 "dsv41_encoder_only_prefill does not support DBO or microbatching "
                 "with data_parallel_size > 1."
-            )
-        if nixl_role == "kv_producer" and self.scheduler_config.async_scheduling:
-            raise ValueError(
-                "The dsv41_encoder_only_prefill producer requires "
-                "--no-async-scheduling while cache-only completion does not "
-                "consume output placeholders."
             )
         if not self.cache_config.swa_bounded_replay:
             raise ValueError("dsv41_encoder_only_prefill requires SWA bounded replay.")

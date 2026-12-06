@@ -3,6 +3,7 @@
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
+import numpy as np
 import torch
 from transformers import DeepseekV4Config
 
@@ -48,6 +49,7 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
     get_kv_quant_mode,
 )
+from vllm.v1.worker.gpu.buffer_utils import UvaBufferPool
 
 # DeepseekV4 decode layer types, keyed by compress_ratio. Each type has a distinct
 # (topk, extra_topk, extra_page_block_size) config, so they cannot share a
@@ -585,6 +587,9 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
         # In-image visibility side buffers (vision variant only). The span
         # CSR is uploaded per step from mm_req_doc_ranges; span capacity is
         # bounded by max_tokens since each span holds at least one token.
+        self._span_indptr_staging: UvaBufferPool | None = None
+        self._span_starts_staging: UvaBufferPool | None = None
+        self._span_ends_staging: UvaBufferPool | None = None
         if self.max_image_tokens > 0:
             self.left_visible = torch.zeros(
                 max_tokens, dtype=torch.int32, device=self.device
@@ -603,6 +608,13 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
             self.span_ends = torch.zeros(
                 max_tokens, dtype=torch.int32, device=self.device
             )
+            if self.device.type == current_platform.device_type:
+                self._span_indptr_staging = UvaBufferPool(
+                    self.vllm_config.scheduler_config.max_num_seqs + 1,
+                    torch.int32,
+                )
+                self._span_starts_staging = UvaBufferPool(max_tokens, torch.int32)
+                self._span_ends_staging = UvaBufferPool(max_tokens, torch.int32)
         self.is_valid_token = torch.zeros(
             max_tokens,
             dtype=torch.bool,
@@ -889,10 +901,36 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
             indptr[req_idx + 1] = len(starts)
         num_spans = len(starts)
         assert num_spans <= self.span_starts.shape[0]
-        self.span_indptr[: num_reqs + 1].copy_(torch.tensor(indptr, dtype=torch.int32))
-        if num_spans > 0:
-            self.span_starts[:num_spans].copy_(torch.tensor(starts, dtype=torch.int32))
-            self.span_ends[:num_spans].copy_(torch.tensor(ends, dtype=torch.int32))
+        indptr_staging = getattr(self, "_span_indptr_staging", None)
+        if (
+            indptr_staging is not None
+            and self.span_indptr.device.type == current_platform.device_type
+        ):
+            indptr_staging.copy_to_gpu(
+                np.asarray(indptr, dtype=np.int32),
+                out=self.span_indptr[: num_reqs + 1],
+            )
+            if num_spans > 0:
+                starts_staging = self._span_starts_staging
+                ends_staging = self._span_ends_staging
+                assert starts_staging is not None and ends_staging is not None
+                starts_staging.copy_to_gpu(
+                    np.asarray(starts, dtype=np.int32),
+                    out=self.span_starts[:num_spans],
+                )
+                ends_staging.copy_to_gpu(
+                    np.asarray(ends, dtype=np.int32),
+                    out=self.span_ends[:num_spans],
+                )
+        else:
+            self.span_indptr[: num_reqs + 1].copy_(
+                torch.tensor(indptr, dtype=torch.int32)
+            )
+            if num_spans > 0:
+                self.span_starts[:num_spans].copy_(
+                    torch.tensor(starts, dtype=torch.int32)
+                )
+                self.span_ends[:num_spans].copy_(torch.tensor(ends, dtype=torch.int32))
         _compute_image_visibility_kernel[(num_prefill_tokens,)](
             self.left_visible,
             self.right_visible,

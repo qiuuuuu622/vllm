@@ -2995,7 +2995,11 @@ class Scheduler(SchedulerInterface):
             # Check for stop and update request status.
             if self.is_dsv41_encoder_only_prefill:
                 assert not new_token_ids
-                if request.num_computed_tokens >= request.num_prompt_tokens:
+                if (
+                    not output_is_stale
+                    and request.num_computed_tokens - request.num_in_flight_tokens
+                    >= request.num_prompt_tokens
+                ):
                     # Finish with FINISHED_LENGTH_CAPPED (matching standard
                     # max_tokens=1 P/D prefill) so disaggregated routers such as
                     # Dynamo PrefillRouter treat the response as a prefill handoff
@@ -4057,6 +4061,8 @@ class Scheduler(SchedulerInterface):
         return len(self.requests) > (num_running + num_waiting)
 
     def _needs_no_more_steps(self, request: Request) -> bool:
+        if self.is_dsv41_encoder_only_prefill:
+            return request.num_computed_tokens >= request.num_prompt_tokens
         return (
             request.num_output_placeholders > 0
             # Placeholders are included in num_computed_tokens; subtract them

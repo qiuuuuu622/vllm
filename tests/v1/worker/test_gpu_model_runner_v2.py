@@ -224,13 +224,18 @@ def test_cache_only_runner_waits_for_kv_writes_before_output(monkeypatch):
     )
     runner.is_last_pp_rank = True
     runner.is_dsv41_encoder_only_prefill = True
-    runner.postprocess_num_computed_tokens = MagicMock()
+    monkeypatch.setattr(runner, "postprocess_num_computed_tokens", MagicMock())
     runner.model_state = SimpleNamespace(postprocess_state=MagicMock())
+
+    def _make_taker():
+        events.append(("taker", None))
+        return lambda out: taken_outputs.append(out)
+
     runner.kv_connector = SimpleNamespace(
-        post_forward=MagicMock(return_value=None),
-        transfer_results_taker=MagicMock(
-            return_value=lambda out: taken_outputs.append(out)
+        post_forward=MagicMock(
+            side_effect=lambda *a, **k: events.append(("post_forward", None))
         ),
+        transfer_results_taker=MagicMock(side_effect=_make_taker),
     )
     runner.main_stream = main_stream
     runner.eplb = SimpleNamespace(step=MagicMock())
@@ -239,10 +244,19 @@ def test_cache_only_runner_waits_for_kv_writes_before_output(monkeypatch):
 
     assert isinstance(output, AsyncModelRunnerOutput)
     assert isinstance(output, AsyncCacheOnlyOutput)
-    assert events == [("record", main_stream)]
+    assert events == [
+        ("taker", None),
+        ("post_forward", None),
+        ("record", main_stream),
+    ]
     result = output.get_output()
     assert result.sampled_token_ids == [[]]
-    assert events == [("record", main_stream), ("synchronize", None)]
+    assert events == [
+        ("taker", None),
+        ("post_forward", None),
+        ("record", main_stream),
+        ("synchronize", None),
+    ]
     assert taken_outputs == [result]
 
 
@@ -255,11 +269,11 @@ def test_cache_only_runner_skips_sampler_in_profile_run(monkeypatch):
     runner.is_last_pp_rank = True
     runner.is_dsv41_encoder_only_prefill = True
     runner.pooling_runner = None
-    runner._maybe_init_aux_output_connector = MagicMock()
-    runner._maybe_profile_mm_encoder = MagicMock()
+    monkeypatch.setattr(runner, "_maybe_init_aux_output_connector", MagicMock())
+    monkeypatch.setattr(runner, "_maybe_profile_mm_encoder", MagicMock())
     runner._dummy_run = MagicMock(return_value=(torch.ones(2, 4), torch.ones(2, 4)))
     runner._dummy_sampler_run = MagicMock()
-    runner.reset_encoder_cache = MagicMock()
+    monkeypatch.setattr(runner, "reset_encoder_cache", MagicMock())
     monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
 
     runner.profile_run()

@@ -17,6 +17,9 @@ class AsyncScheduler(Scheduler):
 
     def _update_after_schedule(self, scheduler_output: SchedulerOutput) -> None:
         super()._update_after_schedule(scheduler_output)
+        if self.is_dsv41_encoder_only_prefill:
+            # Cache-only encoder-only prefill produces no sampled tokens.
+            return
         spec_decode_tokens = scheduler_output.scheduled_spec_decode_tokens
         # Use the latest num of scheduled draft tokens in next step as placeholder.
         spec_token_placeholders = [-1] * scheduler_output.num_spec_tokens_to_schedule

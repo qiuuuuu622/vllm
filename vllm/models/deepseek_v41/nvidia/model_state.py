@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Any, cast
 
@@ -50,6 +50,7 @@ from vllm.models.deepseek_v41.sparse_mla import (
     DeepseekV4SparseMLAMetadataBuilder,
     DeepseekV41SparseSWAMetadataBuilder,
 )
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_mapping
@@ -242,6 +243,15 @@ class _TokenParallelStaging:
     selected: UvaBufferPool
     query_start_loc: UvaBufferPool
     later: UvaBufferPool
+    window_export: UvaBufferPool
+    window_import: UvaBufferPool
+    window_valid: UvaBufferPool
+    boundary_export: UvaBufferPool
+    boundary_import: UvaBufferPool
+    boundary_valid: UvaBufferPool
+    compressor_links: dict[int, tuple[UvaBufferPool, UvaBufferPool, UvaBufferPool]] = (
+        field(default_factory=dict)
+    )
 
     @classmethod
     def allocate(cls, max_reqs: int) -> "_TokenParallelStaging":
@@ -249,7 +259,42 @@ class _TokenParallelStaging:
             selected=UvaBufferPool(max_reqs, torch.int64),
             query_start_loc=UvaBufferPool(max_reqs + 1, torch.int32),
             later=UvaBufferPool(max_reqs, torch.int32),
+            window_export=UvaBufferPool(max_reqs, torch.int64),
+            window_import=UvaBufferPool(max_reqs, torch.int64),
+            window_valid=UvaBufferPool(max_reqs, torch.bool),
+            boundary_export=UvaBufferPool(max_reqs, torch.int64),
+            boundary_import=UvaBufferPool(max_reqs, torch.int64),
+            boundary_valid=UvaBufferPool(max_reqs, torch.bool),
         )
+
+    def compressor_link_pools(
+        self, tail_size: int, min_elems: int
+    ) -> tuple[UvaBufferPool, UvaBufferPool, UvaBufferPool]:
+        pools = self.compressor_links.get(tail_size)
+        if pools is None:
+            cap = max(1, min_elems)
+            pools = (
+                UvaBufferPool(cap, torch.int64),
+                UvaBufferPool(cap, torch.int64),
+                UvaBufferPool(cap, torch.bool),
+            )
+            self.compressor_links[tail_size] = pools
+        return pools
+
+
+def _upload_np(
+    arr: np.ndarray,
+    device: torch.device,
+    pool: UvaBufferPool | None,
+    *,
+    device_copy: bool = False,
+) -> torch.Tensor:
+    """Upload a NumPy array without pageable HtoD sync when staging is available."""
+    if pool is not None and device.type == current_platform.device_type:
+        flat = arr.reshape(-1)
+        uploaded = pool.copy_to_gpu(flat) if device_copy else pool.copy_to_uva(flat)
+        return uploaded.view(arr.shape)
+    return torch.from_numpy(arr).to(device, non_blocking=True)
 
 
 class ReplayAttnMetadata(ModelSpecificAttnMetadata):
@@ -365,6 +410,7 @@ def token_parallel_compressor_links(
     tp_size: int,
     block_tables: tuple[torch.Tensor, ...],
     cache_positions: torch.Tensor,
+    staging: _TokenParallelStaging | None = None,
 ) -> dict[int, tuple[torch.Tensor, int]]:
     """By builder id, `(all_keys, num_rows)` for every `CompressorMetadataBuilder`
     in token-parallel mode, computed locally from the batch's full block table
@@ -416,9 +462,16 @@ def token_parallel_compressor_links(
                 req_idx[rank, :n] = selected[:n, None]
                 tok_idx[rank, :n] = rank * shard + np.maximum(local_toks, 0)
                 valid[rank, :n] = mask
-            req_gpu = torch.from_numpy(req_idx).to(device, non_blocking=True)
-            tok_gpu = torch.from_numpy(tok_idx).to(device, non_blocking=True)
-            valid_gpu = torch.from_numpy(valid).to(device, non_blocking=True)
+            req_pool: UvaBufferPool | None = None
+            tok_pool: UvaBufferPool | None = None
+            valid_pool: UvaBufferPool | None = None
+            if staging is not None and device.type == current_platform.device_type:
+                req_pool, tok_pool, valid_pool = staging.compressor_link_pools(
+                    tail_size, req_idx.size
+                )
+            req_gpu = _upload_np(req_idx, device, req_pool)
+            tok_gpu = _upload_np(tok_idx, device, tok_pool)
+            valid_gpu = _upload_np(valid, device, valid_pool)
             by_tail[tail_size] = (
                 req_gpu,
                 cache_positions[tok_gpu].to(torch.int64),
@@ -1081,25 +1134,39 @@ class DeepseekV41ModelState(DefaultModelState):
                     dict[str, Any],
                     boundary_skip.decoder_forward_context.attn_metadata,
                 )
-        attn_metadata = self._build_attn_metadata(
-            input_batch,
-            cudagraph_mode,
-            block_tables,
-            slot_mappings,
-            attn_groups,
-            kv_cache_config,
-            for_capture=for_capture,
-            ubatch_idx=ubatch_idx,
-            model_specific_attn_metadata=model_specific_attn_metadata,
+        shards_rows = (
+            boundary_skip is None
+            and is_target_attn
+            and bool(self.token_parallel_prefixes)
+            and self._shards_rows(
+                input_batch.num_tokens_after_padding,
+                CUDAGraphMode.FULL if for_capture else cudagraph_mode,
+                ubatch_idx,
+            )
         )
+        outer_attn_groups = (
+            self._non_token_parallel_attn_groups(attn_groups)
+            if shards_rows
+            else attn_groups
+        )
+        if shards_rows and not any(outer_attn_groups):
+            attn_metadata: dict[str, Any] = {}
+        else:
+            attn_metadata = self._build_attn_metadata(
+                input_batch,
+                cudagraph_mode,
+                block_tables,
+                slot_mappings,
+                outer_attn_groups,
+                kv_cache_config,
+                for_capture=for_capture,
+                ubatch_idx=ubatch_idx,
+                model_specific_attn_metadata=model_specific_attn_metadata,
+            )
         if boundary_skip is not None or not is_target_attn:
             return attn_metadata
         shard_metadata: dict[str, Any] = {}
-        if self.token_parallel_prefixes and self._shards_rows(
-            input_batch.num_tokens_after_padding,
-            CUDAGraphMode.FULL if for_capture else cudagraph_mode,
-            ubatch_idx,
-        ):
+        if shards_rows:
             shard_metadata = self._token_parallel_attn_metadata(
                 input_batch,
                 block_tables,
@@ -1124,6 +1191,7 @@ class DeepseekV41ModelState(DefaultModelState):
                     slot_mappings,
                     attn_metadata,
                     get_token_parallel_group(),
+                    ubatch_idx=ubatch_idx,
                 )
         if self.decoder_replay_layers is not None:
             assert replay_start is not None
@@ -1151,6 +1219,21 @@ class DeepseekV41ModelState(DefaultModelState):
                     {prefix: shard_metadata[prefix] for prefix in layers.write_prefixes}
                 )
         return attn_metadata
+
+    def _non_token_parallel_attn_groups(
+        self, attn_groups: list[list[AttentionGroup]]
+    ) -> list[list[AttentionGroup]]:
+        """Filter out attention groups whose layers are all overwritten by the
+        token-parallel metadata pass."""
+        tp_prefixes = self.token_parallel_prefixes
+        return [
+            [
+                group
+                for group in groups
+                if not set(group.layer_names).issubset(tp_prefixes)
+            ]
+            for groups in attn_groups
+        ]
 
     def _shards_rows(
         self, num_tokens: int, cudagraph_mode: CUDAGraphMode, ubatch_idx: int
@@ -1257,7 +1340,13 @@ class DeepseekV41ModelState(DefaultModelState):
             mm_req_doc_ranges=mm_req_doc_ranges,
             rswa_prefix_lens=None
             if prompt_lens is None
-            else prompt_lens[selected_gpu.to(prompt_lens.device)],
+            else (
+                prompt_lens[selected]
+                if prompt_lens.device.type == "cpu"
+                else prompt_lens[selected_gpu]
+                if prompt_lens.device == selected_gpu.device
+                else prompt_lens[selected_gpu.to(prompt_lens.device)]
+            ),
             req_idx=input_batch.idx_mapping_np[selected],
             ubatch_idx=ubatch_idx,
             model_specific_attn_metadata=TokenParallelAttnMetadata(
@@ -1279,10 +1368,13 @@ class DeepseekV41ModelState(DefaultModelState):
                     tp_size,
                     block_tables,
                     cache_positions,
+                    staging=staging,
                 ),
             ),
         )
-        self._attach_window_rows(input_batch, metadata, shard, tp_group)
+        self._attach_window_rows(
+            input_batch, metadata, shard, tp_group, staging=staging
+        )
         return {prefix: metadata[prefix] for prefix in prefixes}
 
     def _attach_window_rows(
@@ -1291,6 +1383,7 @@ class DeepseekV41ModelState(DefaultModelState):
         metadata: dict[str, Any],
         shard: int,
         tp_group: Any,
+        staging: _TokenParallelStaging | None = None,
     ) -> None:
         """Have the token-parallel layers exchange only the SWA rows that the
         other ranks' windows read (`token_parallel_window_rows`) instead of
@@ -1337,9 +1430,22 @@ class DeepseekV41ModelState(DefaultModelState):
             import_rows[r * width : r * width + rows.size] = r * shard + rows
             # This rank's own rows go into its cache with its queries.
             valid[r * width : r * width + rows.size] = r != rank
-        export_gpu = torch.from_numpy(export_rows).to(self.device, non_blocking=True)
-        import_gpu = torch.from_numpy(import_rows).to(self.device, non_blocking=True)
-        valid_gpu = torch.from_numpy(valid).to(self.device, non_blocking=True)
+        export_gpu = _upload_np(
+            export_rows,
+            self.device,
+            staging.window_export if staging is not None else None,
+            device_copy=True,
+        )
+        import_gpu = _upload_np(
+            import_rows,
+            self.device,
+            staging.window_import if staging is not None else None,
+        )
+        valid_gpu = _upload_np(
+            valid,
+            self.device,
+            staging.window_valid if staging is not None else None,
+        )
         built: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
         for prefix in self.token_parallel_prefixes:
             md = metadata.get(prefix)
@@ -1379,6 +1485,7 @@ class DeepseekV41ModelState(DefaultModelState):
         slot_mappings: torch.Tensor,
         attn_metadata: dict[str, Any],
         tp_group: Any,
+        ubatch_idx: int = 0,
     ) -> None:
         """Attach tail-row export indices and destination slots for
         `DeepseekV4BoundaryCache.store_token_parallel` on token-parallel P."""
@@ -1411,9 +1518,28 @@ class DeepseekV41ModelState(DefaultModelState):
         for r, rows in enumerate(per_rank):
             import_rows[r * width : r * width + rows.size] = r * shard + rows
             valid[r * width : r * width + rows.size] = True
-        export_gpu = torch.from_numpy(export_rows).to(self.device, non_blocking=True)
-        import_gpu = torch.from_numpy(import_rows).to(self.device, non_blocking=True)
-        valid_gpu = torch.from_numpy(valid).to(self.device, non_blocking=True)
+        tp_staging_list = getattr(self, "_token_parallel_staging", None)
+        staging = (
+            tp_staging_list[ubatch_idx]
+            if tp_staging_list and ubatch_idx < len(tp_staging_list)
+            else None
+        )
+        export_gpu = _upload_np(
+            export_rows,
+            self.device,
+            staging.boundary_export if staging is not None else None,
+            device_copy=True,
+        )
+        import_gpu = _upload_np(
+            import_rows,
+            self.device,
+            staging.boundary_import if staging is not None else None,
+        )
+        valid_gpu = _upload_np(
+            valid,
+            self.device,
+            staging.boundary_valid if staging is not None else None,
+        )
         boundary_slots = slot_mappings[self._boundary_group_id]
         padded_slots = boundary_slots.new_full((tp_size * shard,), PAD_SLOT_ID)
         padded_slots[: input_batch.num_tokens] = boundary_slots[

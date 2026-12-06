@@ -9630,6 +9630,124 @@ def test_dsv41_cache_only_prefill_finishes_without_sampling():
     scheduler.connector.request_finished.assert_called_once()
 
 
+@pytest.mark.skip_global_cleanup
+def test_dsv41_cache_only_prefill_async_scheduling_lifecycle():
+    """Async scheduling on encoder-only prefill adds no output placeholders,
+    skips already-scheduled requests while in flight, and completes multi-chunk
+    prefills only after every in-flight chunk finishes."""
+    scheduler = create_scheduler(
+        max_num_batched_tokens=16,
+        async_scheduling=True,
+        use_kv_connector=mock_kv(matched_tokens=0, is_async=False),
+        kv_role="kv_producer",
+    )
+    scheduler.is_dsv41_encoder_only_prefill = True
+    transfer_params = {
+        "do_remote_prefill": True,
+        "remote_num_tokens": 16,
+        "remote_block_ids": ([1],),
+    }
+    assert scheduler.connector is not None
+    scheduler.connector.request_finished = Mock(  # type: ignore[method-assign]
+        return_value=(True, transfer_params)
+    )
+
+    # Single-chunk request with max_tokens > 1 must not add output placeholders
+    # or get re-scheduled as a decode step while its prefill is in flight.
+    (single,) = create_requests(
+        num_requests=1, num_tokens=16, max_tokens=8, req_ids=["single"]
+    )
+    single.kv_transfer_params = {"do_remote_decode": True, "cache_only": True}
+    scheduler.add_request(single)
+
+    step1 = scheduler.schedule()
+    assert step1.num_scheduled_tokens == {"single": 16}
+    assert single.num_output_placeholders == 0
+    assert single.num_output_placeholder_steps == 0
+
+    step2 = scheduler.schedule()
+    assert step2.num_scheduled_tokens == {}
+
+    out1 = scheduler.update_from_output(
+        step1, make_empty_encoder_model_runner_output(step1)
+    )[0].outputs
+    assert single.status == RequestStatus.FINISHED_LENGTH_CAPPED
+    assert single.num_output_tokens == 0
+    assert out1[0].kv_transfer_params == transfer_params
+    assert scheduler.connector.request_finished.call_count == 1
+    scheduler.update_from_output(step2, make_empty_encoder_model_runner_output(step2))
+
+    # Multi-chunk request: Chunk 1 finishing while Chunk 2 is in flight must not
+    # complete the request or publish KV transfer metadata prematurely.
+    (chunked,) = create_requests(
+        num_requests=1, num_tokens=32, max_tokens=8, req_ids=["chunked"]
+    )
+    chunked.kv_transfer_params = {"do_remote_decode": True, "cache_only": True}
+    scheduler.add_request(chunked)
+
+    c_step1 = scheduler.schedule()
+    c_step2 = scheduler.schedule()
+    assert c_step1.num_scheduled_tokens == {"chunked": 16}
+    assert c_step2.num_scheduled_tokens == {"chunked": 16}
+    assert chunked.num_computed_tokens == 32
+    assert chunked.num_in_flight_tokens == 32
+    assert chunked.num_output_placeholders == 0
+
+    # Chunk 1 completes while Chunk 2 is still running on GPU.
+    c_out1 = scheduler.update_from_output(
+        c_step1, make_empty_encoder_model_runner_output(c_step1)
+    )
+    assert c_out1[0].outputs == []
+    assert chunked.status == RequestStatus.RUNNING
+    assert chunked.num_in_flight_tokens == 16
+    assert scheduler.connector.request_finished.call_count == 1
+
+    # While Chunk 2 is in flight, no extra step is scheduled.
+    c_step3 = scheduler.schedule()
+    assert c_step3.num_scheduled_tokens == {}
+
+    # Chunk 2 completes: now all prompt KV/boundary writes are synchronized.
+    c_out2 = scheduler.update_from_output(
+        c_step2, make_empty_encoder_model_runner_output(c_step2)
+    )[0].outputs
+    assert chunked.status == RequestStatus.FINISHED_LENGTH_CAPPED
+    assert chunked.num_in_flight_tokens == 0
+    assert c_out2[0].kv_transfer_params == transfer_params
+    assert scheduler.connector.request_finished.call_count == 2
+    scheduler.update_from_output(
+        c_step3, make_empty_encoder_model_runner_output(c_step3)
+    )
+
+    # Preemption with immediate re-admission (drop_stale_output=True, as used by
+    # KV delivery connectors): stale output must not finish the new attempt early.
+    (preempted,) = create_requests(
+        num_requests=1, num_tokens=16, max_tokens=8, req_ids=["preempted"]
+    )
+    preempted.kv_transfer_params = {"do_remote_decode": True, "cache_only": True}
+    scheduler.add_request(preempted)
+    p_step1 = scheduler.schedule()
+    assert p_step1.num_scheduled_tokens == {"preempted": 16}
+
+    scheduler.running.remove(preempted)
+    scheduler._preempt_request(preempted, timestamp=0.0, drop_stale_output=True)
+    p_step2 = scheduler.schedule()
+    assert p_step2.num_scheduled_tokens == {"preempted": 16}
+
+    p_out1 = scheduler.update_from_output(
+        p_step1, make_empty_encoder_model_runner_output(p_step1)
+    )
+    assert p_out1[0].outputs == []
+    assert preempted.status == RequestStatus.RUNNING
+    assert scheduler.connector.request_finished.call_count == 2
+
+    p_out2 = scheduler.update_from_output(
+        p_step2, make_empty_encoder_model_runner_output(p_step2)
+    )[0].outputs
+    assert preempted.status == RequestStatus.FINISHED_LENGTH_CAPPED
+    assert p_out2[0].kv_transfer_params == transfer_params
+    assert scheduler.connector.request_finished.call_count == 3
+
+
 @pytest.mark.parametrize("ec_role", ["ec_producer", "ec_consumer"])
 def test_encoder_input_skipped_when_connector_already_has_the_item(ec_role: str):
     """Neither role re-encodes what the connector already holds.
