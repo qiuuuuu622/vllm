@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
@@ -11,6 +11,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+import vllm.envs as envs
 from vllm.distributed.device_communicators import cuda_communicator
 from vllm.distributed.device_communicators import (
     flashinfer_pcie_ipc_all_reduce as pcie_ipc,
@@ -235,26 +236,56 @@ def test_all_gather_setup_tunes_graph_batches_and_a_ladder_up_to_the_largest_sha
 
     comm = _uninitialized_ag_comm()
     cache = tmp_path / "tp8.json"
-    # 7 BF16 columns are not whole 16-byte packs. With pure 2 MiB VRAM safety
-    # cap (1,048,576 bf16 elems) and no pynccl calibration, 16160 fits 64 rows
-    # (64 * 16160 = 1,034,240 <= 1,048,576); 640 takes all 72 rows.
+    # 7 BF16 columns are not whole 16-byte packs. With TP8's 4 MiB VRAM safety
+    # cap (2,097,152 bf16 elems) and no pynccl calibration, 16160 fits 129 rows
+    # (129 * 16160 = 2,084,640 <= 2,097,152); 640 takes all 140 rows.
     comm.setup(
         widths={16160, 640, 7},
         dtype=torch.bfloat16,
-        capture_sizes=[24, 6, 72, 12],
+        capture_sizes=[24, 6, 140, 12],
         tune_cache=cache,
     )
 
     factory.assert_called_once_with(
         group=comm.group,
-        max_numel=64 * 16160,
+        max_numel=129 * 16160,
         dtype=torch.bfloat16,
         # Every count up to 8, the ladder past it and the graph batches.
-        tune_batches=(*range(1, 9), 10, 12, 13, 17, 22, 24, 28, 35, 44, 55, 69, 72),
+        tune_batches=(
+            *range(1, 9),
+            10,
+            12,
+            13,
+            17,
+            22,
+            24,
+            28,
+            35,
+            44,
+            55,
+            69,
+            87,
+            109,
+            137,
+            140,
+        ),
         tune_cache=str(cache),
     )
     workspace.tune.assert_called_once_with([640, 16160])
-    assert comm.widths == {640, 16160} and comm.max_rows == {640: 72, 16160: 64}
+    assert comm.widths == {640, 16160} and comm.max_rows == {640: 140, 16160: 129}
+
+    # TP4 stays on the 2 MiB VRAM safety cap (1,048,576 bf16 elems -> 64 rows).
+    factory.reset_mock()
+    comm_tp4 = _uninitialized_ag_comm()
+    comm_tp4.world_size = 4
+    comm_tp4.setup(
+        widths={16160, 640},
+        dtype=torch.bfloat16,
+        capture_sizes=[24, 6, 72, 12],
+        tune_cache=tmp_path / "tp4.json",
+    )
+    assert factory.call_args.kwargs["max_numel"] == 64 * 16160
+    assert comm_tp4.max_rows == {640: 72, 16160: 64}
 
 
 def test_envelope_calibration_persists_caches_and_invalidates_on_nccl_env(
@@ -833,22 +864,22 @@ def test_timers_use_fmean_to_penalize_bimodal_tail_spikes(
     assert cg_bimodal > cg_steady
 
 
-def test_envelope_and_strategy_cache_schema_v3_invalidates_v2(tmp_path) -> None:
-    """`ENVELOPE_CACHE_SCHEMA_VERSION == 3` auto-invalidates stale v2 disk
-    entries for both `calibrate_pcie_ipc_envelope` and
-    `calibrate_strategy_curve`."""
+def test_envelope_and_strategy_cache_schema_v4_invalidates_v3(tmp_path) -> None:
+    """`ENVELOPE_CACHE_SCHEMA_VERSION == 4` auto-invalidates stale v3 disk
+    entries (calibrated with all-zero buffers) for both
+    `calibrate_pcie_ipc_envelope` and `calibrate_strategy_curve`."""
     import json
 
-    assert ENVELOPE_CACHE_SCHEMA_VERSION == 3
+    assert ENVELOPE_CACHE_SCHEMA_VERSION == 4
     dev = torch.device("cpu")
     env_sig = build_env_signature(dev, 8, None)
 
-    # 1. Seed a stale v2 envelope cache entry claiming IPC wins up to 256 rows.
+    # 1. Seed a stale v3 envelope cache entry claiming IPC wins up to 256 rows.
     tune_cache = tmp_path / "pcie_ipc_allreduce_tp_8.json"
     env_cache = envelope_cache_path(tune_cache)
     buckets = [8, 64, 128, 192, 256]
-    v2_env_key = {
-        "schema_version": 2,
+    v3_env_key = {
+        "schema_version": 3,
         "op_kind": "all_reduce",
         **env_sig,
         "dtype": str(torch.bfloat16),
@@ -857,12 +888,12 @@ def test_envelope_and_strategy_cache_schema_v3_invalidates_v2(tmp_path) -> None:
         "baseline": "nccl",
         "timing_mode": "cudagraph",
     }
-    v2_env_id = make_cache_entry_id("all_reduce_w5120", v2_env_key)
+    v3_env_id = make_cache_entry_id("all_reduce_w5120", v3_env_key)
     env_cache.write_text(
         json.dumps(
             {
-                v2_env_id: {
-                    "key": v2_env_key,
+                v3_env_id: {
+                    "key": v3_env_key,
                     "points": [[r, True] for r in buckets],
                     "max_winning_rows": 256,
                 }
@@ -904,13 +935,13 @@ def test_envelope_and_strategy_cache_schema_v3_invalidates_v2(tmp_path) -> None:
     assert decisions[5120].max_winning_rows == 64
 
     saved_env = json.loads(env_cache.read_text(encoding="utf-8"))
-    v3_env_entries = [
-        v for v in saved_env.values() if v.get("key", {}).get("schema_version") == 3
+    v4_env_entries = [
+        v for v in saved_env.values() if v.get("key", {}).get("schema_version") == 4
     ]
-    assert len(v3_env_entries) == 1
-    assert v3_env_entries[0]["max_winning_rows"] == 64
+    assert len(v4_env_entries) == 1
+    assert v4_env_entries[0]["max_winning_rows"] == 64
 
-    # Subsequent call hits the persisted v3 entry with zero timer calls.
+    # Subsequent call hits the persisted v4 entry with zero timer calls.
     calls_before_hit = env_timer_calls
     decisions2 = calibrate_pcie_ipc_envelope(
         op_kind="all_reduce",
@@ -931,24 +962,24 @@ def test_envelope_and_strategy_cache_schema_v3_invalidates_v2(tmp_path) -> None:
     assert env_timer_calls == calls_before_hit
     assert decisions2[5120].max_winning_rows == 64
 
-    # 2. Seed a stale v2 strategy curve entry (e.g. pcie_dma_ring_*.json)
+    # 2. Seed a stale v3 strategy curve entry (e.g. pcie_dma_ring_*.json)
     # claiming dma_ring wins every point.
     dma_cache = tmp_path / "pcie_dma_ring_tp_0-1-2-3-4-5-6-7.json"
     pts = [1 << 20, 2 << 20, 4 << 20]
-    v2_dma_key = {
-        "schema_version": 2,
+    v3_dma_key = {
+        "schema_version": 3,
         "op_kind": "dma_ring_all_reduce",
         **env_sig,
         "timing_mode": "cudagraph",
         "candidates": ["dma_ring", "nccl"],
         "points": pts,
     }
-    v2_dma_id = make_cache_entry_id("dma_ring_all_reduce", v2_dma_key)
+    v3_dma_id = make_cache_entry_id("dma_ring_all_reduce", v3_dma_key)
     dma_cache.write_text(
         json.dumps(
             {
-                v2_dma_id: {
-                    "key": v2_dma_key,
+                v3_dma_id: {
+                    "key": v3_dma_key,
                     "curve": [[p, "dma_ring"] for p in pts],
                 }
             }
@@ -990,11 +1021,11 @@ def test_envelope_and_strategy_cache_schema_v3_invalidates_v2(tmp_path) -> None:
     assert curve.lookup(4 << 20) == "dma_ring"
 
     saved_dma = json.loads(dma_cache.read_text(encoding="utf-8"))
-    v3_dma_entries = [
-        v for v in saved_dma.values() if v.get("key", {}).get("schema_version") == 3
+    v4_dma_entries = [
+        v for v in saved_dma.values() if v.get("key", {}).get("schema_version") == 4
     ]
-    assert len(v3_dma_entries) == 1
-    assert v3_dma_entries[0]["curve"] == [
+    assert len(v4_dma_entries) == 1
+    assert v4_dma_entries[0]["curve"] == [
         [1 << 20, "nccl"],
         [2 << 20, "nccl"],
         [4 << 20, "dma_ring"],
@@ -2439,3 +2470,326 @@ def test_setup_passes_thinned_tune_batches_while_preparing_all_shapes_and_calibr
 
     # Envelope calibration still uses full dense ar_batches and finds exact row 112.
     assert comm.ar_max_rows[5120] == 112
+
+
+def test_pcie_ipc_ar_codec_env_and_kernel_config_validation(monkeypatch) -> None:
+    """`VLLM_ALLREDUCE_PCIE_IPC_CODEC` and `KernelConfig.pcie_ipc_ar_codec`
+    normalize `bf16`/`native`/`int8`/`auto` and fail loudly on invalid values."""
+    from pydantic import ValidationError
+
+    from vllm.config.kernel import KernelConfig
+
+    monkeypatch.delenv("VLLM_ALLREDUCE_PCIE_IPC_CODEC", raising=False)
+    assert envs.VLLM_ALLREDUCE_PCIE_IPC_CODEC == "bf16"
+    assert KernelConfig().pcie_ipc_ar_codec == "bf16"
+
+    for raw, expected in (
+        ("", "bf16"),
+        ("bf16", "bf16"),
+        ("BF16", "bf16"),
+        ("native", "bf16"),
+        (" Native ", "bf16"),
+        ("int8", "int8"),
+        ("INT8", "int8"),
+        ("auto", "auto"),
+        (" Auto ", "auto"),
+    ):
+        monkeypatch.setenv("VLLM_ALLREDUCE_PCIE_IPC_CODEC", raw)
+        assert envs.VLLM_ALLREDUCE_PCIE_IPC_CODEC == expected  # noqa: SIM300
+        cfg = KernelConfig(pcie_ipc_ar_codec=raw)  # type: ignore[arg-type]
+        assert cfg.pcie_ipc_ar_codec == expected
+
+    monkeypatch.setenv("VLLM_ALLREDUCE_PCIE_IPC_CODEC", "fp8")
+    with pytest.raises(ValueError, match="VLLM_ALLREDUCE_PCIE_IPC_CODEC"):
+        _ = envs.VLLM_ALLREDUCE_PCIE_IPC_CODEC
+    with pytest.raises(ValidationError):
+        KernelConfig(pcie_ipc_ar_codec="fp8")  # type: ignore[arg-type]
+
+
+def test_pcie_ipc_ar_codec_int8_auto_and_fallbacks(monkeypatch, tmp_path) -> None:
+    """Single-workspace `ar_codec` (`bf16` | `int8` | `auto`): isolated envelope
+    caches, dual-codec warmup/prepare, auto crossover routing, non-128 fallback,
+    and graceful downgrade on older FlashInfer / TP2 / VLLM_BATCH_INVARIANT."""
+    import json
+
+    monkeypatch.setattr(torch.accelerator, "synchronize", Mock())
+    monkeypatch.setattr(pcie_ipc, "_can_calibrate_against_pynccl", lambda *_: True)
+
+    def _cuda_proxy(rows: int, width: int, dtype: torch.dtype = torch.bfloat16):
+        return SimpleNamespace(
+            is_cuda=True,
+            is_contiguous=lambda: True,
+            dim=lambda: 2,
+            shape=(rows, width),
+            dtype=dtype,
+            numel=lambda: rows * width,
+            element_size=lambda: dtype.itemsize,
+        )
+
+    def _run_setup(
+        *,
+        ar_codec: str | None,
+        world_size: int = 8,
+        fi_supports_int8: bool = True,
+        batch_invariant: bool = False,
+        env_codec: str | None = None,
+        tune_cache_name: str = "pcie_ipc_allreduce_tp_8.json",
+        int8_tune_version: int = 1,
+        capture_sizes: Sequence[int] = (8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384),
+        widths: Sequence[int] = (),
+        hidden_dim: int = 5120,
+    ):
+        monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1" if batch_invariant else "0")
+        if env_codec is None:
+            monkeypatch.delenv("VLLM_ALLREDUCE_PCIE_IPC_CODEC", raising=False)
+        else:
+            monkeypatch.setenv("VLLM_ALLREDUCE_PCIE_IPC_CODEC", env_codec)
+
+        ws_kwargs_captured: dict[str, Any] = {}
+        dispatched: list[tuple[tuple[int, int], str | None]] = []
+        latency_us: dict[str, float] = {}
+        timer_calls = 0
+
+        def _ws_supports(inp, *, codec=None):
+            if codec == "int8":
+                n = inp.numel()
+                return n >= 128 and n % 128 == 0
+            return True
+
+        def _ws_all_reduce(inp, out=None, *, codec=None):
+            rows, _w = inp.shape
+            dispatched.append(((rows, _w), codec))
+            if codec == "int8":
+                # INT8 beats BF16 for M >= 32 and beats NCCL up to M <= 256.
+                latency_us["last"] = 25.0 + 0.35 * rows if rows <= 256 else 350.0
+            else:
+                # BF16 beats INT8 for M <= 24 and loses to NCCL above M > 96.
+                latency_us["last"] = 12.0 + 0.80 * rows
+            return inp
+
+        ws = Mock(
+            tune_version=(9, 11),
+            int8_tune_version=int8_tune_version,
+            supports=Mock(side_effect=_ws_supports),
+            all_reduce=Mock(side_effect=_ws_all_reduce),
+        )
+
+        def _make_ws(**kw):
+            ws_kwargs_captured.update(kw)
+            return ws
+
+        ws_cls: Any = Mock(side_effect=_make_ws)
+        if fi_supports_int8:
+            ws_cls.SUPPORTED_CODECS = ("bf16", "int8")
+        monkeypatch.setattr(
+            pcie_ipc,
+            "flashinfer_comm",
+            SimpleNamespace(PcieIpcAllReduceWorkspace=ws_cls),
+        )
+
+        pynccl = Mock(disabled=False)
+        pynccl.all_reduce.side_effect = lambda inp, out: latency_us.__setitem__(
+            "last", 25.0 + 0.60 * inp.shape[0]
+        )
+
+        def _timer(fn, _dev):
+            nonlocal timer_calls
+            timer_calls += 1
+            fn()
+            return latency_us["last"]
+
+        comm = _uninitialized_comm()
+        comm.world_size = world_size
+        comm.device = torch.device("cpu")
+        comm._requested_ar_codec = ar_codec
+        comm.setup(
+            hidden_dim=hidden_dim,
+            dtype=torch.bfloat16,
+            capture_sizes=capture_sizes,
+            tune_cache=tmp_path / tune_cache_name,
+            widths=widths,
+            pynccl_comm=pynccl,
+            envelope_timer=_timer,
+        )
+        return comm, ws, ws_kwargs_captured, dispatched, lambda: timer_calls
+
+    # 1. Default bf16: no codec kwarg, single tune/prepare, legacy envelope key.
+    comm_b, ws_b, kw_b, disp_b, _ = _run_setup(ar_codec="bf16")
+    assert comm_b.ar_codec == "bf16"
+    assert "codec" not in kw_b
+    ws_b.tune.assert_called_once()
+    assert "codec" not in ws_b.tune.call_args.kwargs
+    ws_b.prepare.assert_called_once()
+    assert "codec" not in ws_b.prepare.call_args.kwargs
+    assert comm_b.ar_max_rows[5120] == 64  # 12+0.8*64=63.2 <= 25+0.6*64=63.4; 96 loses
+    assert comm_b.should_use(_cuda_proxy(64, 5120)) is True
+    assert comm_b.should_use(_cuda_proxy(96, 5120)) is False
+    disp_b.clear()
+    comm_b.all_reduce(_cuda_proxy(64, 5120))
+    assert disp_b == [((64, 5120), None)]
+
+    # 2. Explicit int8 via env var: single workspace with codec='int8', extends
+    #    envelope to M=256, rejects non-128-multiple shapes cleanly.
+    comm_i, ws_i, kw_i, disp_i, _ = _run_setup(
+        ar_codec=None, env_codec="int8", widths=[64]
+    )
+    assert comm_i.ar_codec == "int8"
+    assert kw_i["codec"] == "int8"
+    ws_i.tune.assert_called_once()
+    assert ws_i.tune.call_args.kwargs["codec"] == "int8"
+    ws_i.prepare.assert_called_once()
+    assert ws_i.prepare.call_args.kwargs["codec"] == "int8"
+    assert comm_i.ar_max_rows[5120] == 256
+    assert comm_i.should_use(_cuda_proxy(192, 5120)) is True
+    assert comm_i.should_use(_cuda_proxy(384, 5120)) is False
+    # Width 64 with M=1 -> numel=64 (<128): unsupported by int8 -> False (NCCL).
+    assert comm_i.should_use(_cuda_proxy(1, 64)) is False
+    disp_i.clear()
+    comm_i.all_reduce(_cuda_proxy(192, 5120))
+    assert disp_i == [((192, 5120), "int8")]
+
+    # 3. Auto mode: single workspace (default bf16), tunes + prepares BOTH
+    #    bf16 and int8, picks bf16 for small M (<=24), int8 for medium/large
+    #    M (32..256), and NCCL above 256; reloads from disk with 0 timer calls.
+    comm_a, ws_a, kw_a, disp_a, get_calls_a = _run_setup(ar_codec="auto")
+    assert comm_a.ar_codec == "auto"
+    assert "codec" not in kw_a
+    assert [c.kwargs["codec"] for c in ws_a.tune.call_args_list] == ["bf16", "int8"]
+    assert [c.kwargs["codec"] for c in ws_a.prepare.call_args_list] == ["bf16", "int8"]
+    assert get_calls_a() > 0
+    assert comm_a.ar_max_rows[5120] == 256
+    dec_a = comm_a.ar_envelope[5120]
+    assert dec_a.codec_for(8) == "bf16"
+    assert dec_a.codec_for(16) == "bf16"
+    assert dec_a.codec_for(48) == "int8"
+    assert dec_a.codec_for(192) == "int8"
+    assert dec_a.codec_for(256) == "int8"
+    assert dec_a.codec_for(384) is None
+    disp_a.clear()
+    assert comm_a.should_use(_cuda_proxy(16, 5120)) is True
+    comm_a.all_reduce(_cuda_proxy(16, 5120))
+    assert comm_a.should_use(_cuda_proxy(192, 5120)) is True
+    comm_a.all_reduce(_cuda_proxy(192, 5120))
+    assert comm_a.should_use(_cuda_proxy(384, 5120)) is False
+    assert disp_a == [((16, 5120), "bf16"), ((192, 5120), "int8")]
+
+    # Auto mode: prepare_for_cudagraph_capture prepares both codecs for new shapes.
+    ws_a.prepare.reset_mock()
+    comm_a.prepare_for_cudagraph_capture(200, None)
+    assert [c.kwargs["codec"] for c in ws_a.prepare.call_args_list] == ["bf16", "int8"]
+    assert ws_a.prepare.call_args_list[0].args == ([(200, 5120)],)
+
+    # All three modes (bf16, int8, auto) coexist isolated in one envelope JSON.
+    env_file = envelope_cache_path(tmp_path / "pcie_ipc_allreduce_tp_8.json")
+    raw_env = json.loads(env_file.read_text(encoding="utf-8"))
+    assert len(raw_env) == 4  # bf16(w5120), int8(w5120, w64), auto(w5120)
+    bf16_entries = [v for v in raw_env.values() if "codec" not in v["key"]]
+    auto_entries = [v for v in raw_env.values() if v["key"].get("codec") == "auto"]
+    assert len(bf16_entries) == 1 and "codecs" not in bf16_entries[0]
+    assert len(auto_entries) == 1 and "codecs" in auto_entries[0]
+
+    # Reloading auto hits cache with 0 timer calls, and bumping int8_tune_version
+    # invalidates auto without disturbing bf16.
+    comm_a_hit, _, _, _, get_calls_hit = _run_setup(ar_codec="auto")
+    assert get_calls_hit() == 0
+    assert comm_a_hit.ar_envelope[5120].codec_for(192) == "int8"
+
+    _, _, _, _, get_calls_bump = _run_setup(ar_codec="auto", int8_tune_version=2)
+    assert get_calls_bump() > 0
+
+    # 4. Graceful downgrade to bf16 on older FlashInfer, TP2, and VLLM_BATCH_INVARIANT.
+    for kw in (
+        {"ar_codec": "int8", "fi_supports_int8": False},
+        {"ar_codec": "auto", "fi_supports_int8": False},
+        {"ar_codec": "int8", "world_size": 2},
+        {"ar_codec": "auto", "world_size": 2},
+        {"ar_codec": "int8", "batch_invariant": True},
+        {"ar_codec": "auto", "batch_invariant": True},
+    ):
+        comm_fb, ws_fb, ws_kw_fb, _, _ = _run_setup(
+            tune_cache_name="pcie_ipc_allreduce_fb.json", **kw
+        )
+        assert comm_fb.ar_codec == "bf16"
+        assert "codec" not in ws_kw_fb
+        assert "codec" not in ws_fb.tune.call_args.kwargs
+
+
+def test_tp8_all_gather_4mib_shard_cap_and_non_monotonic_copy_engine_envelope(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """TP8 `FlashInferPcieIpcAllGather` defaults to a 4 MiB shard cap so
+    `ParallelLMHead` (`w=16384`) covers up to `M=128` (vs `M=64` at 2 MiB),
+    and `calibrate_pcie_ipc_envelope` refines Loss->Win crossovers cleanly."""
+    monkeypatch.setattr(torch.accelerator, "synchronize", Mock())
+    monkeypatch.setattr(pcie_ipc, "_can_calibrate_against_pynccl", lambda *_: True)
+
+    assert pcie_ipc._all_gather_workspace_max_shard_bytes(world_size=8) == 4 << 20
+    assert pcie_ipc._all_gather_workspace_max_shard_bytes(world_size=4) == 2 << 20
+    assert (
+        pcie_ipc._all_gather_workspace_max_shard_bytes(include_dcp=True, world_size=4)
+        == 4 << 20
+    )
+
+    latency_us: dict[str, float] = {}
+    ag_ws = Mock(supports=Mock(return_value=True))
+
+    def _ag_call(inp, out=None):
+        assert inp.abs().max().item() > 0, (
+            "calibration input must be non-zero to avoid GPU zero-compression bias"
+        )
+        rows, w = inp.shape
+        if w == 16384:
+            # Mirrors .129 TP8 silicon: M<=16 loses (205 vs 136 us), M>=32 wins
+            # via COPY_ENGINE (10% faster than NCCL through M=128).
+            latency_us["last"] = 205.0 if rows <= 16 else 7.3 * rows
+        else:
+            # Engram w=656 wins through M=112, loses above.
+            latency_us["last"] = 38.0 if rows <= 112 else 95.0
+
+    ag_ws.all_gather.side_effect = _ag_call
+    ws_ctor = Mock(return_value=ag_ws)
+    monkeypatch.setattr(
+        pcie_ipc,
+        "flashinfer_comm",
+        SimpleNamespace(PcieIpcAllGatherWorkspace=ws_ctor),
+    )
+
+    pynccl = Mock(disabled=False)
+
+    def _nccl_call(out, inp):
+        assert inp.abs().max().item() > 0
+        rows, w = inp.shape
+        if w == 16384:
+            latency_us["last"] = 136.0 if rows <= 16 else 8.2 * rows
+        else:
+            latency_us["last"] = 55.0
+
+    pynccl.all_gather.side_effect = _nccl_call
+
+    def _timer(fn, _dev):
+        fn()
+        return latency_us["last"]
+
+    ag = _uninitialized_ag_comm()
+    ag.world_size = 8
+    ag.device = torch.device("cpu")
+    ag.setup(
+        widths={656, 16384},
+        dtype=torch.bfloat16,
+        capture_sizes=[8, 16, 24, 32, 48, 64, 96, 112, 128, 192],
+        tune_cache=tmp_path / "pcie_ipc_tp_allgather_tp8_4m.json",
+        pynccl_comm=pynccl,
+        envelope_timer=_timer,
+    )
+
+    # 4 MiB shard cap admits 128 * 16384 bf16 elements (2,097,152 elems).
+    assert ws_ctor.call_args.kwargs["max_numel"] == 128 * 16384
+    assert ag.max_rows[16384] == 128
+    assert ag.max_rows[656] == 112
+    assert ag.ag_envelope[16384].allows(16) is False
+    assert ag.ag_envelope[16384].allows(32) is True
+    assert ag.ag_envelope[16384].allows(128) is True
+    assert ag.ag_envelope[16384].allows(192) is False
+    assert ag.ag_envelope[656].allows(96) is True
+    assert ag.ag_envelope[656].allows(112) is True
+    assert ag.ag_envelope[656].allows(128) is False

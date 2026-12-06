@@ -17,6 +17,7 @@ from vllm.distributed.device_communicators.pcie_ipc_envelope import (
     TimerFn,
     build_env_signature,
     calibrate_strategy_curve,
+    make_calibration_input,
     time_cuda_op,
     time_cuda_op_cudagraph,
 )
@@ -415,10 +416,12 @@ class PcieDmaRing:
         ws = self.world_size
         max_bytes_needed = max((*sharded_points, *ar_points))
         buffers = {
-            name: torch.zeros(
+            "in": make_calibration_input(
+                max_bytes_needed // 2, torch.bfloat16, self.device, rank=rank
+            ),
+            "out": torch.empty(
                 max_bytes_needed // 2, dtype=torch.bfloat16, device=self.device
-            )
-            for name in ("in", "out")
+            ),
         }
 
         def sharded_factory(
