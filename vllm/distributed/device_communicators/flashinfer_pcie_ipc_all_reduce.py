@@ -115,7 +115,7 @@ def _calibrate_collective_envelope(
                 else max_shard_numel
             )
             bufs["in"] = torch.zeros(in_cap, dtype=dtype, device=device)
-            bufs["out"] = torch.empty(out_cap, dtype=dtype, device=device)
+            bufs["out"] = torch.zeros(out_cap, dtype=dtype, device=device)
         in_n = in_shape[0] * in_shape[1]
         out_n = out_shape[0] * out_shape[1]
         return (

@@ -25,9 +25,10 @@ from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
-ENVELOPE_CACHE_SCHEMA_VERSION = 1
+ENVELOPE_CACHE_SCHEMA_VERSION = 2
 _DEFAULT_WARMUP_ITERS = 5
 _DEFAULT_TIMED_ITERS = 15
+_DEFAULT_CUDAGRAPH_BURST_OPS = 8
 _MAX_COARSE_PROBES = 12
 _MAX_REFINE_STEPS = 3
 _OUTLIER_CONFIRM_ROUNDS = 2
@@ -180,7 +181,11 @@ def time_cuda_op(
     warmup: int = _DEFAULT_WARMUP_ITERS,
     iters: int = _DEFAULT_TIMED_ITERS,
 ) -> float:
-    """Measure median eager GPU execution latency of `fn` in microseconds."""
+    """Measure mean eager GPU execution latency of `fn` in microseconds.
+
+    Uses `statistics.fmean` rather than median so bimodal PCIe fabric collapses
+    are reflected in expected latency.
+    """
     for _ in range(warmup):
         fn()
     torch.accelerator.synchronize(device)
@@ -194,7 +199,7 @@ def time_cuda_op(
         end.record()
     torch.accelerator.synchronize(device)
     samples_us = [start.elapsed_time(end) * 1000.0 for start, end in events]
-    return float(statistics.median(samples_us))
+    return float(statistics.fmean(samples_us))
 
 
 def time_cuda_op_cudagraph(
@@ -204,14 +209,20 @@ def time_cuda_op_cudagraph(
     warmup: int = 3,
     replay_warmup: int = 2,
     iters: int = _DEFAULT_TIMED_ITERS,
+    burst_ops: int = _DEFAULT_CUDAGRAPH_BURST_OPS,
     capture_stream: torch.cuda.Stream | None = None,
     graph_pool: tuple[int, int] | None = None,
 ) -> float:
-    """Measure median CUDA Graph replay latency of `fn` in microseconds.
+    """Measure mean per-op CUDA Graph replay latency of `fn` in microseconds.
 
-    Eliminates eager Python/CUDA launch overhead so multi-op pipelines are
-    compared on the same footing as decode CUDA Graph replay.
+    Captures `burst_ops` consecutive `fn()` invocations inside one CUDA Graph
+    and amortizes each replay sample by `/ burst_ops` so multi-layer PCIe
+    posted-write saturation and copy-engine/graph-node queuing overhead match
+    sustained decode CUDA Graph replay. Uses `statistics.fmean` rather than
+    median so bimodal PCIe fabric collapses are reflected in expected latency.
     """
+    if isinstance(burst_ops, bool) or burst_ops < 1:
+        raise ValueError(f"burst_ops must be >= 1, got {burst_ops!r}")
     if capture_stream is None:
         curr = torch.cuda.current_stream(device)
         if curr == torch.cuda.default_stream(device):
@@ -229,7 +240,8 @@ def time_cuda_op_cudagraph(
         graph = torch.cuda.CUDAGraph()
         try:
             with torch.cuda.graph(graph, pool=graph_pool, stream=stream):
-                fn()
+                for _ in range(burst_ops):
+                    fn()
             for _ in range(replay_warmup):
                 graph.replay()
             torch.accelerator.synchronize(device)
@@ -245,8 +257,10 @@ def time_cuda_op_cudagraph(
                 graph.replay()
                 end.record(stream)
             torch.accelerator.synchronize(device)
-            samples_us = [start.elapsed_time(end) * 1000.0 for start, end in events]
-            return float(statistics.median(samples_us))
+            samples_us = [
+                (start.elapsed_time(end) * 1000.0) / burst_ops for start, end in events
+            ]
+            return float(statistics.fmean(samples_us))
         finally:
             with suppress(Exception):
                 torch.accelerator.synchronize(device)

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import threading
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
@@ -15,9 +16,16 @@ from vllm.distributed.device_communicators import (
     flashinfer_pcie_ipc_all_reduce as pcie_ipc,
 )
 from vllm.distributed.device_communicators.pcie_ipc_envelope import (
+    _DEFAULT_CUDAGRAPH_BURST_OPS,
+    ENVELOPE_CACHE_SCHEMA_VERSION,
     EnvelopeDecision,
+    build_env_signature,
+    calibrate_pcie_ipc_envelope,
+    calibrate_strategy_curve,
     envelope_cache_path,
+    make_cache_entry_id,
     select_probe_buckets,
+    time_cuda_op,
     time_cuda_op_cudagraph,
 )
 from vllm.distributed.device_communicators.pcie_transport import PcieCollectiveRouter
@@ -615,7 +623,7 @@ def test_cuda_all_gather_lays_out_pcie_ipc_gather_like_nccl():
     communicator.pynccl_comm.all_gather.assert_not_called()
 
 
-def test_time_cuda_op_cudagraph_captures_replays_and_returns_median_us(
+def test_time_cuda_op_cudagraph_captures_burst_replays_and_returns_mean_us(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     events_log: list[str] = []
@@ -664,7 +672,9 @@ def test_time_cuda_op_cudagraph_captures_replays_and_returns_median_us(
         finally:
             events_log.append("capture_end")
 
-    elapsed_ms = iter([0.04, 0.02, 0.03, 0.09, 0.025])
+    # 8-op burst durations in ms -> per-op samples: [40, 20, 30, 90, 25] us
+    # mean = 41.0 us (median would be 30.0 us).
+    elapsed_ms = iter([0.32, 0.16, 0.24, 0.72, 0.20])
     recorded_streams: list[Any] = []
 
     class _FakeEvent:
@@ -693,7 +703,8 @@ def test_time_cuda_op_cudagraph_captures_replays_and_returns_median_us(
         fn_calls += 1
         events_log.append("fn")
 
-    median_us = time_cuda_op_cudagraph(
+    assert _DEFAULT_CUDAGRAPH_BURST_OPS == 8
+    mean_us = time_cuda_op_cudagraph(
         _fn,
         torch.device("cuda:0"),
         warmup=3,
@@ -701,45 +712,293 @@ def test_time_cuda_op_cudagraph_captures_replays_and_returns_median_us(
         iters=5,
     )
 
-    assert median_us == pytest.approx(30.0)
+    assert mean_us == pytest.approx(41.0)
     assert len(created_streams) == 1
     assert created_streams[0].waited_on == [default_stream]
-    # 3 eager warmups + 1 capture call
-    assert fn_calls == 4
+    # 3 eager warmups + 8 default burst capture calls
+    assert fn_calls == 3 + _DEFAULT_CUDAGRAPH_BURST_OPS
     # 2 replay warmups + 5 timed replays
     assert replay_count == 7
     assert reset_count == 1
     assert captured_calls == [(None, created_streams[0])]
     assert all(s is created_streams[0] for s in recorded_streams)
     assert len(recorded_streams) == 10
-    assert events_log[:6] == [
+    assert events_log[: 6 + _DEFAULT_CUDAGRAPH_BURST_OPS] == [
         "enter_stream:False",
         "fn",
         "fn",
         "fn",
         "capture_begin",
-        "fn",
+        *(["fn"] * _DEFAULT_CUDAGRAPH_BURST_OPS),
+        "capture_end",
     ]
-    assert events_log[6] == "capture_end"
     assert events_log[-2:] == ["reset", "exit_stream"]
 
-    # Explicit capture_stream and optional graph_pool are forwarded directly.
+    # Explicit capture_stream, graph_pool, and custom burst_ops are honored.
     explicit = SimpleNamespace(name="explicit")
     pool = (0, 42)
-    elapsed_ms = iter([0.05, 0.01, 0.02])
-    median2 = time_cuda_op_cudagraph(
+    events_log.clear()
+    # 4-op burst durations in ms -> per-op samples: [50, 10, 20] us -> mean = 80/3 us.
+    elapsed_ms = iter([0.20, 0.04, 0.08])
+    mean2 = time_cuda_op_cudagraph(
         _fn,
         torch.device("cuda:0"),
         warmup=1,
         replay_warmup=1,
         iters=3,
+        burst_ops=4,
         capture_stream=explicit,  # type: ignore[arg-type]
         graph_pool=pool,
     )
-    assert median2 == pytest.approx(20.0)
+    assert mean2 == pytest.approx(80.0 / 3.0)
     assert reset_count == 2
     assert len(created_streams) == 1
     assert captured_calls[-1] == (pool, explicit)
+    cap_start = events_log.index("capture_begin")
+    cap_end = events_log.index("capture_end")
+    assert events_log[cap_start + 1 : cap_end] == ["fn"] * 4
+
+    for bad_burst in (0, -1, False, True):
+        with pytest.raises(ValueError, match="burst_ops"):
+            time_cuda_op_cudagraph(
+                _fn,
+                torch.device("cuda:0"),
+                burst_ops=bad_burst,  # type: ignore[arg-type]
+            )
+
+
+def test_timers_use_fmean_to_penalize_bimodal_tail_spikes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both `time_cuda_op` and `time_cuda_op_cudagraph` aggregate with `fmean`
+    so a bimodal candidate with tail collapses scores slower than a steady
+    competitor with a slightly higher median."""
+    stream = SimpleNamespace(name="non_default")
+    sample_iter: Iterator[float] = iter(())
+
+    class _FakeGraph:
+        def replay(self):
+            pass
+
+        def reset(self):
+            pass
+
+    @contextmanager
+    def _noop_ctx(*_args, **_kwargs):
+        yield
+
+    class _FakeEvent:
+        def __init__(self, enable_timing: bool = False):
+            self.enable_timing = enable_timing
+
+        def record(self, _stream=None):
+            pass
+
+        def elapsed_time(self, _other) -> float:
+            return next(sample_iter)
+
+    monkeypatch.setattr(torch.cuda, "stream", _noop_ctx)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _d=None: stream)
+    monkeypatch.setattr(torch.cuda, "default_stream", lambda _d=None: object())
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", _FakeGraph)
+    monkeypatch.setattr(torch.cuda, "graph", _noop_ctx)
+    monkeypatch.setattr(torch.cuda, "Event", _FakeEvent)
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda _d=None: None)
+
+    # Bimodal candidate: 12 fast samples (90 us) + 3 tail collapses (470 us).
+    # median = 90 us < 110 us steady competitor, but fmean = 166 us > 110 us.
+    bimodal_per_op_ms = [0.09] * 12 + [0.47] * 3
+    steady_per_op_ms = [0.11] * 15
+    dev = torch.device("cuda:0")
+
+    sample_iter = iter(bimodal_per_op_ms)
+    eager_bimodal = time_cuda_op(lambda: None, dev, warmup=0, iters=15)
+    sample_iter = iter(steady_per_op_ms)
+    eager_steady = time_cuda_op(lambda: None, dev, warmup=0, iters=15)
+    assert eager_bimodal == pytest.approx(166.0)
+    assert eager_steady == pytest.approx(110.0)
+    assert eager_bimodal > eager_steady
+
+    burst = _DEFAULT_CUDAGRAPH_BURST_OPS
+    sample_iter = iter(ms * burst for ms in bimodal_per_op_ms)
+    cg_bimodal = time_cuda_op_cudagraph(
+        lambda: None, dev, warmup=0, replay_warmup=0, iters=15, burst_ops=burst
+    )
+    sample_iter = iter(ms * burst for ms in steady_per_op_ms)
+    cg_steady = time_cuda_op_cudagraph(
+        lambda: None, dev, warmup=0, replay_warmup=0, iters=15, burst_ops=burst
+    )
+    assert cg_bimodal == pytest.approx(166.0)
+    assert cg_steady == pytest.approx(110.0)
+    assert cg_bimodal > cg_steady
+
+
+def test_envelope_and_strategy_cache_schema_v2_invalidates_v1(tmp_path) -> None:
+    """`ENVELOPE_CACHE_SCHEMA_VERSION == 2` auto-invalidates stale v1 disk
+    entries for both `calibrate_pcie_ipc_envelope` and
+    `calibrate_strategy_curve`."""
+    import json
+
+    assert ENVELOPE_CACHE_SCHEMA_VERSION == 2
+    dev = torch.device("cpu")
+    env_sig = build_env_signature(dev, 8, None)
+
+    # 1. Seed a stale v1 envelope cache entry claiming IPC wins up to 256 rows.
+    tune_cache = tmp_path / "pcie_ipc_allreduce_tp_8.json"
+    env_cache = envelope_cache_path(tune_cache)
+    buckets = [8, 64, 128, 192, 256]
+    v1_env_key = {
+        "schema_version": 1,
+        "op_kind": "all_reduce",
+        **env_sig,
+        "dtype": str(torch.bfloat16),
+        "width": 5120,
+        "capture_buckets": buckets,
+        "baseline": "nccl",
+        "timing_mode": "cudagraph",
+    }
+    v1_env_id = make_cache_entry_id("all_reduce_w5120", v1_env_key)
+    env_cache.write_text(
+        json.dumps(
+            {
+                v1_env_id: {
+                    "key": v1_env_key,
+                    "points": [[r, True] for r in buckets],
+                    "max_winning_rows": 256,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    env_timer_calls = 0
+
+    def _env_timer(fn: Callable[[], float], _dev: torch.device) -> float:
+        nonlocal env_timer_calls
+        env_timer_calls += 1
+        return fn()
+
+    def _make_ipc(r: int, _w: int) -> Callable[[], float]:
+        return lambda: 80.0 if r <= 64 else 180.0
+
+    def _make_nccl(_r: int, _w: int) -> Callable[[], float]:
+        return lambda: 110.0
+
+    decisions = calibrate_pcie_ipc_envelope(
+        op_kind="all_reduce",
+        widths_to_candidates={5120: buckets},
+        dtype=torch.bfloat16,
+        world_size=8,
+        rank=0,
+        device=dev,
+        tune_group=None,
+        tune_cache=tune_cache,
+        workspace=None,
+        make_ipc_fn=_make_ipc,
+        make_nccl_fn=_make_nccl,
+        timer=_env_timer,
+        baseline="nccl",
+        timing_mode="cudagraph",
+    )
+    assert env_timer_calls > 0
+    assert decisions[5120].max_winning_rows == 64
+
+    saved_env = json.loads(env_cache.read_text(encoding="utf-8"))
+    v2_env_entries = [
+        v for v in saved_env.values() if v.get("key", {}).get("schema_version") == 2
+    ]
+    assert len(v2_env_entries) == 1
+    assert v2_env_entries[0]["max_winning_rows"] == 64
+
+    # Subsequent call hits the persisted v2 entry with zero timer calls.
+    calls_before_hit = env_timer_calls
+    decisions2 = calibrate_pcie_ipc_envelope(
+        op_kind="all_reduce",
+        widths_to_candidates={5120: buckets},
+        dtype=torch.bfloat16,
+        world_size=8,
+        rank=0,
+        device=dev,
+        tune_group=None,
+        tune_cache=tune_cache,
+        workspace=None,
+        make_ipc_fn=_make_ipc,
+        make_nccl_fn=_make_nccl,
+        timer=_env_timer,
+        baseline="nccl",
+        timing_mode="cudagraph",
+    )
+    assert env_timer_calls == calls_before_hit
+    assert decisions2[5120].max_winning_rows == 64
+
+    # 2. Seed a stale v1 strategy curve entry (e.g. pcie_dma_ring_*.json)
+    # claiming dma_ring wins every point.
+    dma_cache = tmp_path / "pcie_dma_ring_tp_0-1-2-3-4-5-6-7.json"
+    pts = [1 << 20, 2 << 20, 4 << 20]
+    v1_dma_key = {
+        "schema_version": 1,
+        "op_kind": "dma_ring_all_reduce",
+        **env_sig,
+        "timing_mode": "cudagraph",
+        "candidates": ["dma_ring", "nccl"],
+        "points": pts,
+    }
+    v1_dma_id = make_cache_entry_id("dma_ring_all_reduce", v1_dma_key)
+    dma_cache.write_text(
+        json.dumps(
+            {
+                v1_dma_id: {
+                    "key": v1_dma_key,
+                    "curve": [[p, "dma_ring"] for p in pts],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    dma_timer_calls = 0
+
+    def _dma_timer(fn: Callable[[], float], _dev: torch.device) -> float:
+        nonlocal dma_timer_calls
+        dma_timer_calls += 1
+        return fn()
+
+    def _make_dma(p: int) -> Callable[[], float]:
+        return lambda: 145.0 if p < (4 << 20) else 120.0
+
+    def _make_dma_nccl(_p: int) -> Callable[[], float]:
+        return lambda: 135.0
+
+    curve = calibrate_strategy_curve(
+        op_kind="dma_ring_all_reduce",
+        points=pts,
+        candidates={
+            "dma_ring": _make_dma,
+            "nccl": _make_dma_nccl,
+        },
+        key_fields={**env_sig, "timing_mode": "cudagraph"},
+        rank=0,
+        world_size=8,
+        device=dev,
+        tune_group=None,
+        cache_file=dma_cache,
+        timer=_dma_timer,
+    )
+    assert curve is not None
+    assert dma_timer_calls > 0
+    assert curve.lookup(2 << 20) == "nccl"
+    assert curve.lookup(4 << 20) == "dma_ring"
+
+    saved_dma = json.loads(dma_cache.read_text(encoding="utf-8"))
+    v2_dma_entries = [
+        v for v in saved_dma.values() if v.get("key", {}).get("schema_version") == 2
+    ]
+    assert len(v2_dma_entries) == 1
+    assert v2_dma_entries[0]["curve"] == [
+        [1 << 20, "nccl"],
+        [2 << 20, "nccl"],
+        [4 << 20, "dma_ring"],
+    ]
 
 
 def test_pcie_ipc_rs_codec_int8_wiring_and_fallbacks(monkeypatch, tmp_path):
