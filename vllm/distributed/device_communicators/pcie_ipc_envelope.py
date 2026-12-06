@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import math
 import os
@@ -25,7 +26,7 @@ from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
-ENVELOPE_CACHE_SCHEMA_VERSION = 2
+ENVELOPE_CACHE_SCHEMA_VERSION = 3
 _DEFAULT_WARMUP_ITERS = 5
 _DEFAULT_TIMED_ITERS = 15
 _DEFAULT_CUDAGRAPH_BURST_OPS = 8
@@ -269,6 +270,36 @@ def time_cuda_op_cudagraph(
             del graph
 
 
+def _format_tune_version(raw: Any) -> str:
+    if isinstance(raw, str):
+        return raw
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return str(raw)
+    if (
+        isinstance(raw, (tuple, list))
+        and raw
+        and all(isinstance(v, int) and not isinstance(v, bool) for v in raw)
+    ):
+        return ".".join(str(v) for v in raw)
+    return ""
+
+
+def _resolve_fi_tune_version(workspace: Any | None) -> str:
+    if workspace is not None:
+        version = _format_tune_version(getattr(workspace, "tune_version", None))
+        if version:
+            return version
+    with suppress(Exception):
+        pcie_ipc_tuning = importlib.import_module("flashinfer.comm.pcie_ipc_tuning")
+        base_ver = getattr(pcie_ipc_tuning, "PCIE_IPC_TUNE_VERSION", None)
+        memop_ver = getattr(pcie_ipc_tuning, "_PCIE_IPC_MEMOP_TUNE_VERSION", None)
+        version = _format_tune_version((base_ver, memop_ver))
+        if version:
+            return version
+        return _format_tune_version(base_ver)
+    return ""
+
+
 def build_env_signature(
     device: torch.device,
     world_size: int,
@@ -306,6 +337,7 @@ def build_env_signature(
         "ranks_or_numa_sig": "|".join(sig_parts) if sig_parts else f"ws={world_size}",
         "nccl_p2p_level": os.environ.get("NCCL_P2P_LEVEL", ""),
         "nccl_net_disable_intra": os.environ.get("NCCL_NET_DISABLE_INTRA", ""),
+        "fi_tune_version": _resolve_fi_tune_version(workspace),
     }
 
 

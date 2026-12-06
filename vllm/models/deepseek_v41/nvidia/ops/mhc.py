@@ -464,12 +464,14 @@ def moe_all_reduce(x: MoEOutput) -> torch.Tensor:
         and comm.should_use(shared)
         and hasattr(comm.workspace, "all_reduce_moe")
     ):
-        return comm.workspace.all_reduce_moe(
-            routed.gemm2_permuted,
-            routed.expert_weights,
-            routed.route_ids,
-            shared,
-        )
+        supports_moe = getattr(comm.workspace, "supports_all_reduce_moe", None)
+        if not callable(supports_moe) or supports_moe(shared):
+            return comm.workspace.all_reduce_moe(
+                routed.gemm2_permuted,
+                routed.expert_weights,
+                routed.route_ids,
+                shared,
+            )
     return get_tp_group().all_reduce(finalize_moe_output(x))
 
 

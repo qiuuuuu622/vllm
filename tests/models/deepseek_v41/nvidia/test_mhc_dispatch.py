@@ -371,6 +371,60 @@ def test_moe_all_reduce_paths(monkeypatch, rows, ipc, route_ids, fused):
     assert calls == (["fused"] if fused else ["finalize", "all_reduce"])
 
 
+@pytest.mark.parametrize("supports_moe", [None, True, False])
+def test_moe_all_reduce_supports_gate(monkeypatch, supports_moe):
+    """`moe_all_reduce` honors `workspace.supports_all_reduce_moe(shared)` when
+    provided, falling back to `finalize_moe_output` + TP all-reduce when False
+    and preserving dispatch when the workspace lacks the method."""
+    from vllm.model_executor.layers.fused_moe.moe_output import (
+        MoEOutput,
+        UnfinalizedMoEOutput,
+    )
+
+    rows, top_k, hidden = 64, 6, 64
+    calls: list[str] = []
+    checked: list[torch.Tensor] = []
+
+    def _supports_all_reduce_moe(t: torch.Tensor) -> bool:
+        checked.append(t)
+        return bool(supports_moe)
+
+    ws_attrs: dict[str, object] = {"all_reduce_moe": lambda *a: calls.append("fused")}
+    if supports_moe is not None:
+        ws_attrs["supports_all_reduce_moe"] = _supports_all_reduce_moe
+    comm = SimpleNamespace(
+        should_use=lambda x: True, workspace=SimpleNamespace(**ws_attrs)
+    )
+    monkeypatch.setattr(
+        mhc,
+        "get_tp_group",
+        lambda: SimpleNamespace(
+            device_communicator=SimpleNamespace(fi_pcie_ipc_ar_comm=comm),
+            all_reduce=lambda x: calls.append("all_reduce"),
+        ),
+    )
+    monkeypatch.setattr(mhc, "finalize_moe_output", lambda x: calls.append("finalize"))
+    routed = UnfinalizedMoEOutput(
+        gemm2_permuted=torch.zeros(rows * top_k, hidden),
+        expert_weights=torch.zeros(rows, top_k),
+        expanded_idx_to_permuted_idx=torch.zeros(rows, top_k, dtype=torch.int32),
+        route_major=True,
+        route_ids=torch.zeros(rows, top_k, dtype=torch.int32),
+    )
+    shared = torch.zeros(rows, hidden)
+    mhc.moe_all_reduce(MoEOutput(routed=routed, shared_output=shared))
+
+    if supports_moe is None:
+        assert checked == []
+        assert calls == ["fused"]
+    elif supports_moe:
+        assert checked == [shared]
+        assert calls == ["fused"]
+    else:
+        assert checked == [shared]
+        assert calls == ["finalize", "all_reduce"]
+
+
 @pytest.mark.parametrize("sm12x", [False, True])
 def test_defer_moe_finalize(monkeypatch, sm12x):
     """A layer leaves its MoE finalize to the next boundary unless that layer

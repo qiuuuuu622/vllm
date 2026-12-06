@@ -833,22 +833,22 @@ def test_timers_use_fmean_to_penalize_bimodal_tail_spikes(
     assert cg_bimodal > cg_steady
 
 
-def test_envelope_and_strategy_cache_schema_v2_invalidates_v1(tmp_path) -> None:
-    """`ENVELOPE_CACHE_SCHEMA_VERSION == 2` auto-invalidates stale v1 disk
+def test_envelope_and_strategy_cache_schema_v3_invalidates_v2(tmp_path) -> None:
+    """`ENVELOPE_CACHE_SCHEMA_VERSION == 3` auto-invalidates stale v2 disk
     entries for both `calibrate_pcie_ipc_envelope` and
     `calibrate_strategy_curve`."""
     import json
 
-    assert ENVELOPE_CACHE_SCHEMA_VERSION == 2
+    assert ENVELOPE_CACHE_SCHEMA_VERSION == 3
     dev = torch.device("cpu")
     env_sig = build_env_signature(dev, 8, None)
 
-    # 1. Seed a stale v1 envelope cache entry claiming IPC wins up to 256 rows.
+    # 1. Seed a stale v2 envelope cache entry claiming IPC wins up to 256 rows.
     tune_cache = tmp_path / "pcie_ipc_allreduce_tp_8.json"
     env_cache = envelope_cache_path(tune_cache)
     buckets = [8, 64, 128, 192, 256]
-    v1_env_key = {
-        "schema_version": 1,
+    v2_env_key = {
+        "schema_version": 2,
         "op_kind": "all_reduce",
         **env_sig,
         "dtype": str(torch.bfloat16),
@@ -857,12 +857,12 @@ def test_envelope_and_strategy_cache_schema_v2_invalidates_v1(tmp_path) -> None:
         "baseline": "nccl",
         "timing_mode": "cudagraph",
     }
-    v1_env_id = make_cache_entry_id("all_reduce_w5120", v1_env_key)
+    v2_env_id = make_cache_entry_id("all_reduce_w5120", v2_env_key)
     env_cache.write_text(
         json.dumps(
             {
-                v1_env_id: {
-                    "key": v1_env_key,
+                v2_env_id: {
+                    "key": v2_env_key,
                     "points": [[r, True] for r in buckets],
                     "max_winning_rows": 256,
                 }
@@ -904,13 +904,13 @@ def test_envelope_and_strategy_cache_schema_v2_invalidates_v1(tmp_path) -> None:
     assert decisions[5120].max_winning_rows == 64
 
     saved_env = json.loads(env_cache.read_text(encoding="utf-8"))
-    v2_env_entries = [
-        v for v in saved_env.values() if v.get("key", {}).get("schema_version") == 2
+    v3_env_entries = [
+        v for v in saved_env.values() if v.get("key", {}).get("schema_version") == 3
     ]
-    assert len(v2_env_entries) == 1
-    assert v2_env_entries[0]["max_winning_rows"] == 64
+    assert len(v3_env_entries) == 1
+    assert v3_env_entries[0]["max_winning_rows"] == 64
 
-    # Subsequent call hits the persisted v2 entry with zero timer calls.
+    # Subsequent call hits the persisted v3 entry with zero timer calls.
     calls_before_hit = env_timer_calls
     decisions2 = calibrate_pcie_ipc_envelope(
         op_kind="all_reduce",
@@ -931,24 +931,24 @@ def test_envelope_and_strategy_cache_schema_v2_invalidates_v1(tmp_path) -> None:
     assert env_timer_calls == calls_before_hit
     assert decisions2[5120].max_winning_rows == 64
 
-    # 2. Seed a stale v1 strategy curve entry (e.g. pcie_dma_ring_*.json)
+    # 2. Seed a stale v2 strategy curve entry (e.g. pcie_dma_ring_*.json)
     # claiming dma_ring wins every point.
     dma_cache = tmp_path / "pcie_dma_ring_tp_0-1-2-3-4-5-6-7.json"
     pts = [1 << 20, 2 << 20, 4 << 20]
-    v1_dma_key = {
-        "schema_version": 1,
+    v2_dma_key = {
+        "schema_version": 2,
         "op_kind": "dma_ring_all_reduce",
         **env_sig,
         "timing_mode": "cudagraph",
         "candidates": ["dma_ring", "nccl"],
         "points": pts,
     }
-    v1_dma_id = make_cache_entry_id("dma_ring_all_reduce", v1_dma_key)
+    v2_dma_id = make_cache_entry_id("dma_ring_all_reduce", v2_dma_key)
     dma_cache.write_text(
         json.dumps(
             {
-                v1_dma_id: {
-                    "key": v1_dma_key,
+                v2_dma_id: {
+                    "key": v2_dma_key,
                     "curve": [[p, "dma_ring"] for p in pts],
                 }
             }
@@ -990,15 +990,120 @@ def test_envelope_and_strategy_cache_schema_v2_invalidates_v1(tmp_path) -> None:
     assert curve.lookup(4 << 20) == "dma_ring"
 
     saved_dma = json.loads(dma_cache.read_text(encoding="utf-8"))
-    v2_dma_entries = [
-        v for v in saved_dma.values() if v.get("key", {}).get("schema_version") == 2
+    v3_dma_entries = [
+        v for v in saved_dma.values() if v.get("key", {}).get("schema_version") == 3
     ]
-    assert len(v2_dma_entries) == 1
-    assert v2_dma_entries[0]["curve"] == [
+    assert len(v3_dma_entries) == 1
+    assert v3_dma_entries[0]["curve"] == [
         [1 << 20, "nccl"],
         [2 << 20, "nccl"],
         [4 << 20, "dma_ring"],
     ]
+
+
+def test_envelope_cache_invalidates_on_fi_tune_version_bump(
+    monkeypatch, tmp_path
+) -> None:
+    """`build_env_signature` keys on FlashInfer's PCIe IPC tune version so
+    upgrades auto-invalidate cached envelopes, and falls back cleanly when the
+    workspace does not expose `tune_version`."""
+    import sys
+    from types import ModuleType
+
+    dev = torch.device("cpu")
+    ws_old = SimpleNamespace(tune_version=(7, 9))
+    ws_new = SimpleNamespace(tune_version=(8, 10))
+
+    sig_old = build_env_signature(dev, 8, None, ws_old)
+    sig_new = build_env_signature(dev, 8, None, ws_new)
+    assert sig_old["fi_tune_version"] == "7.9"
+    assert sig_new["fi_tune_version"] == "8.10"
+    assert make_cache_entry_id("all_reduce_w5120", sig_old) != make_cache_entry_id(
+        "all_reduce_w5120", sig_new
+    )
+
+    tune_cache = tmp_path / "pcie_ipc_allreduce_tp_8.json"
+    buckets = [8, 64, 128, 192]
+    timer_calls = 0
+
+    def _timer(fn: Callable[[], float], _dev: torch.device) -> float:
+        nonlocal timer_calls
+        timer_calls += 1
+        return fn()
+
+    # Calibrate under tune_version=(7, 9), then verify hit on repeat and miss
+    # once workspace.tune_version bumps to (8, 10).
+    dec_old = calibrate_pcie_ipc_envelope(
+        op_kind="all_reduce",
+        widths_to_candidates={5120: buckets},
+        dtype=torch.bfloat16,
+        world_size=8,
+        rank=0,
+        device=dev,
+        tune_group=None,
+        tune_cache=tune_cache,
+        workspace=ws_old,
+        make_ipc_fn=lambda r, _w: lambda: 80.0 if r <= 64 else 180.0,
+        make_nccl_fn=lambda _r, _w: lambda: 110.0,
+        timer=_timer,
+    )
+    assert timer_calls > 0
+    assert dec_old[5120].max_winning_rows == 64
+
+    calls_after_old = timer_calls
+    dec_old_hit = calibrate_pcie_ipc_envelope(
+        op_kind="all_reduce",
+        widths_to_candidates={5120: buckets},
+        dtype=torch.bfloat16,
+        world_size=8,
+        rank=0,
+        device=dev,
+        tune_group=None,
+        tune_cache=tune_cache,
+        workspace=ws_old,
+        make_ipc_fn=lambda _r, _w: lambda: 50.0,
+        make_nccl_fn=lambda _r, _w: lambda: 110.0,
+        timer=_timer,
+    )
+    assert timer_calls == calls_after_old
+    assert dec_old_hit[5120].max_winning_rows == 64
+
+    dec_new = calibrate_pcie_ipc_envelope(
+        op_kind="all_reduce",
+        widths_to_candidates={5120: buckets},
+        dtype=torch.bfloat16,
+        world_size=8,
+        rank=0,
+        device=dev,
+        tune_group=None,
+        tune_cache=tune_cache,
+        workspace=ws_new,
+        make_ipc_fn=lambda _r, _w: lambda: 50.0,
+        make_nccl_fn=lambda _r, _w: lambda: 110.0,
+        timer=_timer,
+    )
+    assert timer_calls > calls_after_old
+    assert dec_new[5120].max_winning_rows == 192
+
+    # Fallback when workspace lacks `tune_version` (or is a Mock): read from
+    # `flashinfer.comm.pcie_ipc_tuning` when available, or "" when unavailable.
+    fake_tuning = ModuleType("flashinfer.comm.pcie_ipc_tuning")
+    fake_tuning.PCIE_IPC_TUNE_VERSION = 8  # type: ignore[attr-defined]
+    fake_tuning._PCIE_IPC_MEMOP_TUNE_VERSION = 10  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "flashinfer.comm.pcie_ipc_tuning", fake_tuning)
+
+    assert (
+        build_env_signature(dev, 8, None, SimpleNamespace())["fi_tune_version"]
+        == "8.10"
+    )
+    assert build_env_signature(dev, 8, None, Mock())["fi_tune_version"] == "8.10"
+
+    monkeypatch.setitem(sys.modules, "flashinfer.comm.pcie_ipc_tuning", None)
+    sig_no_fi = build_env_signature(dev, 8, None, SimpleNamespace())
+    assert sig_no_fi["fi_tune_version"] == ""
+    assert make_cache_entry_id("all_reduce_w5120", sig_no_fi).startswith(
+        "all_reduce_w5120:"
+    )
 
 
 def test_pcie_ipc_rs_codec_int8_wiring_and_fallbacks(monkeypatch, tmp_path):
