@@ -2182,7 +2182,7 @@ def test_boundary_subgraph_cudagraph_static_buffer_address_stability(monkeypatch
             num_tokens=pad_to,
             num_reqs=nr,
         )
-        cg.run = lambda inputs: inputs  # type: ignore[method-assign]
+        cg.run = lambda inputs: tuple(inputs)  # type: ignore[method-assign]
         return cg
 
     enc_cg = _make_stub_cg(max_reqs=16, max_tokens=64, pad_to=12)
