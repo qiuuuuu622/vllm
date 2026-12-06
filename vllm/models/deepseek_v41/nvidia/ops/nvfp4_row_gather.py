@@ -22,10 +22,12 @@ from vllm.distributed import get_tp_group
 from vllm.distributed.device_communicators.pcie_transport import TransportContext
 from vllm.triton_utils import tl, triton
 from vllm.utils import humming as _hm
+from vllm.utils.math_utils import next_power_of_2
 
 GROUP = 16
 MXFP8_GROUP = 32
 _GROUPS_PER_PROGRAM = 16
+_UNPACK_GROUPS_PER_PROGRAM = 32
 _E2M1_TABLE = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
 
@@ -137,75 +139,91 @@ def _unpack_rows_kernel(
     GROUPS: tl.constexpr,
     SHARED_MODE: tl.constexpr,  # 0: none, 1: mxfp8, 2: bf16
     HAS_TOKEN_SCALE: tl.constexpr,
+    WRITE_ROUTED: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     block = tl.program_id(1)
-    group = block * GROUPS + tl.arange(0, GROUPS)
-    in_row = group < HIDDEN // 32
-    byte_cols = group[:, None] * 16 + tl.arange(0, 16)[None, :]
     packed_row = packed_ptr + row * packed_stride
 
-    raw_bytes = tl.load(packed_row + byte_cols, mask=in_row[:, None], other=0)
-    tl.store(
-        codes_ptr + row * (HIDDEN // 2) + byte_cols, raw_bytes, mask=in_row[:, None]
-    )
+    if WRITE_ROUTED or SHARED_MODE != 0:
+        group = block * GROUPS + tl.arange(0, GROUPS)
+        in_row = group < HIDDEN // 32
+        byte_cols = group[:, None] * 16 + tl.arange(0, 16)[None, :]
 
-    s0_u8 = tl.load(packed_row + HIDDEN // 2 + group * 2, mask=in_row, other=0)
-    s1_u8 = tl.load(packed_row + HIDDEN // 2 + group * 2 + 1, mask=in_row, other=0)
-    tl.store(scales_ptr + row * (HIDDEN // 16) + group * 2, s0_u8, mask=in_row)
-    tl.store(scales_ptr + row * (HIDDEN // 16) + group * 2 + 1, s1_u8, mask=in_row)
-
-    if SHARED_MODE != 0:
-        if HAS_TOKEN_SCALE:
-            row_scale = tl.load(
-                (packed_row + HIDDEN // 2 + HIDDEN // 16).to(
-                    tl.pointer_type(tl.float32)
-                )
-            )
-        else:
-            row_scale = tl.math.div_rn(1.0, tl.load(a1_gscale_ptr).to(tl.float32))
-        sf0 = s0_u8.to(tl.float8e4nv, bitcast=True).to(tl.float32) * row_scale
-        sf1 = s1_u8.to(tl.float8e4nv, bitcast=True).to(tl.float32) * row_scale
-        sf = tl.where(tl.arange(0, 16)[None, :] < 8, sf0[:, None], sf1[:, None])
-        val_lo = _decode_e2m1(raw_bytes & 0x0F) * sf
-        val_hi = _decode_e2m1((raw_bytes >> 4) & 0x0F) * sf
-        if SHARED_MODE == 1:
-            amax = tl.max(tl.maximum(tl.abs(val_lo), tl.abs(val_hi)), axis=1)
-            raw = tl.maximum(tl.math.div_rn(amax, 448.0), 1e-30)
-            bits = (raw.to(tl.uint32, bitcast=True) + 0x007FFFFF) & 0x7F800000
-            multiplier = tl.math.div_rn(1.0, bits.to(tl.float32, bitcast=True))
-            c_lo = (
-                (val_lo * multiplier[:, None])
-                .to(tl.float8e4nv)
-                .to(tl.uint8, bitcast=True)
-            )
-            c_hi = (
-                (val_hi * multiplier[:, None])
-                .to(tl.float8e4nv)
-                .to(tl.uint8, bitcast=True)
-            )
-            packed_i16 = (c_lo.to(tl.uint16) | (c_hi.to(tl.uint16) << 8)).to(
-                tl.int16, bitcast=True
-            )
+        raw_bytes = tl.load(packed_row + byte_cols, mask=in_row[:, None], other=0)
+        if WRITE_ROUTED:
             tl.store(
-                shared_out_ptr + row * (HIDDEN // 2) + byte_cols,
-                packed_i16,
+                codes_ptr + row * (HIDDEN // 2) + byte_cols,
+                raw_bytes,
                 mask=in_row[:, None],
             )
+
+        s_u16 = tl.load(
+            (packed_row + HIDDEN // 2).to(tl.pointer_type(tl.uint16)) + group,
+            mask=in_row,
+            other=0,
+        )
+        if WRITE_ROUTED:
             tl.store(
-                shared_scales_ptr + row * (HIDDEN // 32) + group,
-                (bits >> 23).to(tl.uint8),
+                (scales_ptr + row * (HIDDEN // 16)).to(tl.pointer_type(tl.uint16))
+                + group,
+                s_u16,
                 mask=in_row,
             )
-        else:
-            b_lo = val_lo.to(tl.bfloat16).to(tl.uint16, bitcast=True).to(tl.uint32)
-            b_hi = val_hi.to(tl.bfloat16).to(tl.uint16, bitcast=True).to(tl.uint32)
-            packed_i32 = (b_lo | (b_hi << 16)).to(tl.int32, bitcast=True)
-            tl.store(
-                shared_out_ptr + row * (HIDDEN // 2) + byte_cols,
-                packed_i32,
-                mask=in_row[:, None],
-            )
+
+        if SHARED_MODE != 0:
+            if HAS_TOKEN_SCALE:
+                row_scale = tl.load(
+                    (packed_row + HIDDEN // 2 + HIDDEN // 16).to(
+                        tl.pointer_type(tl.float32)
+                    )
+                )
+            else:
+                row_scale = tl.math.div_rn(1.0, tl.load(a1_gscale_ptr).to(tl.float32))
+            s0_u8 = (s_u16 & 0xFF).to(tl.uint8)
+            s1_u8 = (s_u16 >> 8).to(tl.uint8)
+            sf0 = s0_u8.to(tl.float8e4nv, bitcast=True).to(tl.float32) * row_scale
+            sf1 = s1_u8.to(tl.float8e4nv, bitcast=True).to(tl.float32) * row_scale
+            sf = tl.where(tl.arange(0, 16)[None, :] < 8, sf0[:, None], sf1[:, None])
+            val_lo = _decode_e2m1(raw_bytes & 0x0F) * sf
+            val_hi = _decode_e2m1((raw_bytes >> 4) & 0x0F) * sf
+            if SHARED_MODE == 1:
+                amax = tl.max(tl.maximum(tl.abs(val_lo), tl.abs(val_hi)), axis=1)
+                raw = tl.maximum(tl.math.div_rn(amax, 448.0), 1e-30)
+                bits = (raw.to(tl.uint32, bitcast=True) + 0x007FFFFF) & 0x7F800000
+                multiplier = tl.math.div_rn(1.0, bits.to(tl.float32, bitcast=True))
+                c_lo = (
+                    (val_lo * multiplier[:, None])
+                    .to(tl.float8e4nv)
+                    .to(tl.uint8, bitcast=True)
+                )
+                c_hi = (
+                    (val_hi * multiplier[:, None])
+                    .to(tl.float8e4nv)
+                    .to(tl.uint8, bitcast=True)
+                )
+                packed_i16 = (c_lo.to(tl.uint16) | (c_hi.to(tl.uint16) << 8)).to(
+                    tl.int16, bitcast=True
+                )
+                tl.store(
+                    shared_out_ptr + row * (HIDDEN // 2) + byte_cols,
+                    packed_i16,
+                    mask=in_row[:, None],
+                )
+                tl.store(
+                    shared_scales_ptr + row * (HIDDEN // 32) + group,
+                    (bits >> 23).to(tl.uint8),
+                    mask=in_row,
+                )
+            else:
+                b_lo = val_lo.to(tl.bfloat16).to(tl.uint16, bitcast=True).to(tl.uint32)
+                b_hi = val_hi.to(tl.bfloat16).to(tl.uint16, bitcast=True).to(tl.uint32)
+                packed_i32 = (b_lo | (b_hi << 16)).to(tl.int32, bitcast=True)
+                tl.store(
+                    shared_out_ptr + row * (HIDDEN // 2) + byte_cols,
+                    packed_i32,
+                    mask=in_row[:, None],
+                )
 
     if block == 0:
         k = tl.arange(0, TOP_K_P2)
@@ -345,7 +363,7 @@ def _pack_prequant_rows_impl(
                 out.stride(0),
                 HIDDEN=hidden,
                 TOP_K=top_k,
-                TOP_K_P2=triton.next_power_of_2(top_k),
+                TOP_K_P2=next_power_of_2(top_k),
                 GROUPS=_GROUPS_PER_PROGRAM,
                 HAS_TOKEN_SCALE=has_token_scale,
             )
@@ -458,6 +476,7 @@ def _unpack_rows_impl(
     *,
     per_token_scale: bool,
     shared_format: Literal["none", "mxfp8", "bf16"],
+    zero_copy_routed: bool = False,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -475,10 +494,16 @@ def _unpack_rows_impl(
         raise ValueError("a1_gscale is required when reconstructing shared input")
 
     device = packed.device
-    codes = torch.empty((rows, hidden // 2), dtype=torch.uint8, device=device)
-    scales = torch.empty(
-        (rows, hidden // GROUP), dtype=torch.float8_e4m3fn, device=device
-    )
+    packed_k = hidden // 2
+    scale_end = packed_k + hidden // GROUP
+    if zero_copy_routed:
+        codes = raw[:, :packed_k]
+        scales = raw[:, packed_k:scale_end].view(torch.float8_e4m3fn)
+    else:
+        codes = torch.empty((rows, packed_k), dtype=torch.uint8, device=device)
+        scales = torch.empty(
+            (rows, hidden // GROUP), dtype=torch.float8_e4m3fn, device=device
+        )
     token_scales: torch.Tensor | None = None
     if per_token_scale:
         # Match humming.ops.process_input's 4-row backing alignment for `as2`.
@@ -520,11 +545,16 @@ def _unpack_rows_impl(
         elif shared_mode == 2:
             assert isinstance(shared_out, torch.Tensor)
             shared_ptr = shared_out.view(torch.int32)
-            shared_scales_ptr = codes
+            shared_scales_ptr = raw
         else:
-            shared_ptr = codes
-            shared_scales_ptr = codes
-        grid = (rows, triton.cdiv(hidden // MXFP8_GROUP, _GROUPS_PER_PROGRAM))
+            shared_ptr = raw
+            shared_scales_ptr = raw
+        routing_only = zero_copy_routed and shared_mode == 0
+        grid = (
+            (rows, 1)
+            if routing_only
+            else (rows, triton.cdiv(hidden // MXFP8_GROUP, _UNPACK_GROUPS_PER_PROGRAM))
+        )
         _unpack_rows_kernel[grid](
             raw,
             codes,
@@ -538,17 +568,18 @@ def _unpack_rows_impl(
             raw.stride(0),
             HIDDEN=hidden,
             TOP_K=top_k,
-            TOP_K_P2=triton.next_power_of_2(top_k),
-            GROUPS=_GROUPS_PER_PROGRAM,
+            TOP_K_P2=next_power_of_2(top_k),
+            GROUPS=_UNPACK_GROUPS_PER_PROGRAM,
             SHARED_MODE=shared_mode,
             HAS_TOKEN_SCALE=per_token_scale,
+            WRITE_ROUTED=not zero_copy_routed,
+            num_warps=1 if routing_only else 4,
         )
         return codes, scales, token_scales, weights, ids, shared_out
 
-    packed_k = hidden // 2
-    scale_end = packed_k + hidden // GROUP
-    codes.copy_(raw[:, :packed_k])
-    scales.view(torch.uint8).copy_(raw[:, packed_k:scale_end])
+    if not zero_copy_routed:
+        codes.copy_(raw[:, :packed_k])
+        scales.view(torch.uint8).copy_(raw[:, packed_k:scale_end])
     routing_start = scale_end
     if token_scales is not None:
         token_scales.copy_(
@@ -590,6 +621,7 @@ def unpack_rows(
     a1_gscale: torch.Tensor | None = None,
     *,
     shared_format: Literal["none", "mxfp8", "bf16"] = "mxfp8",
+    zero_copy_routed: bool = False,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -597,10 +629,14 @@ def unpack_rows(
     torch.Tensor,
     tuple[torch.Tensor, torch.Tensor] | torch.Tensor | None,
 ]:
-    """Unpack gathered NVFP4 rows into contiguous routed-expert inputs
-    (`codes [N, H/2]` uint8, `scales [N, H/16]` float8_e4m3fn), routing
-    (`weights [N, k]` fp32, `ids [N, k]` int32), and optional shared-expert
-    input (`(mxfp8_codes, mxfp8_scales)`, `bf16` tensor, or `None`)."""
+    """Unpack gathered NVFP4 rows into routed-expert inputs (`codes [N, H/2]`
+    uint8, `scales [N, H/16]` float8_e4m3fn), routing (`weights [N, k]` fp32,
+    `ids [N, k]` int32), and optional shared-expert input (`(mxfp8_codes,
+    mxfp8_scales)`, `bf16` tensor, or `None`).
+
+    When `zero_copy_routed=True`, `codes` and `scales` are 16-byte-aligned
+    strided views into `packed` and `_unpack_rows_kernel` skips copying them.
+    """
     codes, scales, _, weights, ids, shared_out = _unpack_rows_impl(
         packed,
         hidden,
@@ -608,6 +644,7 @@ def unpack_rows(
         a1_gscale,
         per_token_scale=False,
         shared_format=shared_format,
+        zero_copy_routed=zero_copy_routed,
     )
     return codes, scales, weights, ids, shared_out
 
@@ -618,6 +655,7 @@ def unpack_token_rows(
     top_k: int,
     *,
     shared_format: Literal["none", "mxfp8", "bf16"] = "mxfp8",
+    zero_copy_routed: bool = False,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -626,11 +664,11 @@ def unpack_token_rows(
     torch.Tensor,
     tuple[torch.Tensor, torch.Tensor] | torch.Tensor | None,
 ]:
-    """Unpack gathered DynamicGroupToken NVFP4 rows into contiguous routed-expert
-    inputs (`codes [N, H/2]` uint8, `scales [N, H/16]` float8_e4m3fn,
-    `token_scales [N, 1]` fp32 with 4-row backing alignment), routing
-    (`weights [N, k]` fp32, `ids [N, k]` int32), and optional shared-expert
-    input (`(mxfp8_codes, mxfp8_scales)`, `bf16` tensor, or `None`)."""
+    """Unpack gathered DynamicGroupToken NVFP4 rows into routed-expert inputs
+    (`codes [N, H/2]` uint8, `scales [N, H/16]` float8_e4m3fn, `token_scales
+    [N, 1]` fp32 with 4-row backing alignment), routing (`weights [N, k]` fp32,
+    `ids [N, k]` int32), and optional shared-expert input (`(mxfp8_codes,
+    mxfp8_scales)`, `bf16` tensor, or `None`)."""
     codes, scales, token_scales, weights, ids, shared_out = _unpack_rows_impl(
         packed,
         hidden,
@@ -638,6 +676,7 @@ def unpack_token_rows(
         None,
         per_token_scale=True,
         shared_format=shared_format,
+        zero_copy_routed=zero_copy_routed,
     )
     assert token_scales is not None
     return codes, scales, token_scales, weights, ids, shared_out

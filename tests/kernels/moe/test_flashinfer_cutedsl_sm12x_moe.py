@@ -1772,3 +1772,356 @@ def test_sm12x_moe_cutedsl_warmup_respects_toggle_and_freed_weights(
         torch.empty(0, dtype=torch.uint8), requires_grad=False
     )
     assert experts_on.get_cutedsl_warmup_compile_units() == ()
+
+
+def _scatter_prequant_nvfp4_ref(
+    x_q: torch.Tensor,
+    x_sf: torch.Tensor,
+    dst_rows: torch.Tensor,
+    sf_dst_rows: torch.Tensor,
+    q_out: torch.Tensor,
+    sf_out: torch.Tensor,
+    sf_col_tiles: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Byte-level reference matching `_scatter_prequant_nvfp4_kernel`."""
+    q_ref = q_out.clone()
+    sf_ref = sf_out.clone()
+    sf_flat = sf_ref.reshape(-1)
+    num_tokens, top_k = int(dst_rows.shape[0]), int(dst_rows.shape[1])
+    sf_k = int(x_sf.shape[1])
+    for tok in range(num_tokens):
+        for k in range(top_k):
+            dst_row = int(dst_rows[tok, k].item())
+            if dst_row < 0:
+                continue
+            sf_dst_row = int(sf_dst_rows[tok, k].item())
+            q_ref[dst_row] = x_q[tok]
+            row_tile = sf_dst_row // 128
+            row_in = sf_dst_row - row_tile * 128
+            row_blk = row_in // 32
+            row_grp = row_in - row_blk * 32
+            base_tile = row_tile * sf_col_tiles
+            row_sub = row_grp * 16 + row_blk * 4
+            for col in range(sf_k):
+                col_tile = col // 4
+                col_in = col - col_tile * 4
+                sf_flat[(base_tile + col_tile) * 512 + row_sub + col_in] = x_sf[
+                    tok, col
+                ]
+    return q_ref, sf_ref
+
+
+@pytest.mark.cpu_test
+def test_scatter_prequant_nvfp4_launcher_flags_and_sm12x_zero_copy_apply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `scatter_prequant_nvfp4` alignment/grid dispatch, `uses_scatter_input`
+    crossover, and zero-copy strided pass-through in `FlashInferCuteDSLSm12xExperts`."""
+    from vllm.model_executor.layers.fused_moe.experts import (
+        flashinfer_cutedsl_sm12x_moe as sm12x_mod,
+    )
+    from vllm.models.deepseek_v41.nvidia.ops.nvfp4_row_gather import row_bytes
+
+    launches: list[tuple[tuple[int, ...], tuple[object, ...], dict[str, object]]] = []
+
+    class _CaptureScatter:
+        def __getitem__(self, grid: tuple[int, ...]):
+            def _call(*args: object, **kwargs: object) -> None:
+                launches.append((grid, args, kwargs))
+
+            return _call
+
+    monkeypatch.setattr(sm12x_mod, "_scatter_prequant_nvfp4_kernel", _CaptureScatter())
+
+    # 1) Production DeepSeek-V4.1 zero-copy strided packed shape (H=5120, top_k=6).
+    m, hidden, top_k = 17, 5120, 6
+    packed_k, sf_k = hidden // 2, hidden // 16
+    stride = row_bytes(hidden, top_k)
+    raw = torch.zeros((m, stride), dtype=torch.uint8)
+    x_q = raw[:, :packed_k]
+    x_sf = raw[:, packed_k : packed_k + sf_k]
+    dst_rows = torch.zeros((m, top_k), dtype=torch.int32)
+    sf_dst_rows = torch.zeros((m, top_k), dtype=torch.int32)
+    q_out = torch.empty((m * top_k, packed_k), dtype=torch.uint8)
+    sf_out = torch.empty((256, sf_k), dtype=torch.uint8)
+
+    sm12x_mod.scatter_prequant_nvfp4(x_q, x_sf, dst_rows, sf_dst_rows, q_out, sf_out)
+    assert len(launches) == 1
+    grid, args, kw = launches[-1]
+    assert grid == (m,)
+    assert args[6] == m
+    assert args[7] == stride and args[8] == stride
+    assert args[9] == top_k and args[10] == packed_k and args[11] == sf_k
+    assert args[12] == hidden // 64
+    assert kw["VEC_Q"] is True and kw["VEC_SF"] is True
+    assert kw["ALIGN16_Q"] is (x_q.data_ptr() % 16 == 0 and q_out.data_ptr() % 16 == 0)
+    assert kw["BLOCK_K"] == 512 and kw["BLOCK_SF"] == 128
+    assert kw["num_warps"] == 4
+
+    # 2) 4-byte-aligned (non-16-byte-aligned) stride disables ALIGN16_Q cleanly.
+    raw4 = torch.zeros((m, packed_k + sf_k + 4), dtype=torch.uint8)
+    sm12x_mod.scatter_prequant_nvfp4(
+        raw4[:, :packed_k],
+        raw4[:, packed_k : packed_k + sf_k],
+        dst_rows,
+        sf_dst_rows,
+        q_out,
+        sf_out,
+    )
+    _, _, kw4 = launches[-1]
+    assert kw4["VEC_Q"] is True and kw4["VEC_SF"] is True
+    assert kw4["ALIGN16_Q"] is False
+
+    # 3) Non-4-byte-aligned shape falls back to byte path.
+    raw_odd = torch.zeros((3, 19 + 7 + 3), dtype=torch.uint8)
+    sm12x_mod.scatter_prequant_nvfp4(
+        raw_odd[:, :19],
+        raw_odd[:, 19:26],
+        torch.zeros((3, 2), dtype=torch.int32),
+        torch.zeros((3, 2), dtype=torch.int32),
+        torch.empty((6, 19), dtype=torch.uint8),
+        torch.empty((128, 8), dtype=torch.uint8),
+    )
+    _, _, kw_odd = launches[-1]
+    assert kw_odd["VEC_Q"] is False and kw_odd["VEC_SF"] is False
+    assert kw_odd["ALIGN16_Q"] is False
+
+    # 4) num_tokens == 0 skips launch; non-contiguous last dim fails loudly.
+    before = len(launches)
+    sm12x_mod.scatter_prequant_nvfp4(
+        torch.empty((0, packed_k), dtype=torch.uint8),
+        torch.empty((0, sf_k), dtype=torch.uint8),
+        torch.empty((0, top_k), dtype=torch.int32),
+        torch.empty((0, top_k), dtype=torch.int32),
+        torch.empty((0, packed_k), dtype=torch.uint8),
+        torch.empty((0, sf_k), dtype=torch.uint8),
+    )
+    assert len(launches) == before
+    with pytest.raises(AssertionError, match="contiguous last dim"):
+        sm12x_mod.scatter_prequant_nvfp4(
+            torch.zeros((packed_k, 2), dtype=torch.uint8).t(),
+            torch.zeros((2, sf_k), dtype=torch.uint8),
+            torch.zeros((2, top_k), dtype=torch.int32),
+            torch.zeros((2, top_k), dtype=torch.int32),
+            torch.empty((2 * top_k, packed_k), dtype=torch.uint8),
+            torch.empty((128, sf_k), dtype=torch.uint8),
+        )
+
+    # 5) `uses_scatter_input` matches TMA crossover across EP1 and EP8.
+    experts_ep1, _ = _make_sm12x_warmup_layer(e_local=384, topk=6, ep_size=1)
+    assert experts_ep1.uses_scatter_input(0) is True
+    assert experts_ep1.uses_scatter_input(4095) is False
+    assert experts_ep1.uses_scatter_input(4096) is True
+
+    experts_ep8, _ = _make_sm12x_warmup_layer(e_local=48, topk=6, ep_size=8)
+    assert experts_ep8.uses_scatter_input(4094) is False
+    assert experts_ep8.uses_scatter_input(4095) is True
+
+    # 6) `apply` passes strided views zero-copy when gather=False, and makes
+    #    contiguous inputs when gather=True.
+    experts_small, _ = _make_sm12x_warmup_layer(
+        e_local=4, topk=2, hidden_dim=256, inter_dim=128
+    )
+    fc1_seen: list[tuple[bool, bool, int, int]] = []
+    gather_flag = [False]
+
+    class _Act:
+        Swiglu = "swiglu"
+        Situ = "situ"
+        Relu2 = "relu2"
+
+    fc1_mod = types.SimpleNamespace(
+        ActivationType=_Act,
+        out_sf_shape=lambda total_pairs, inter, _e: (total_pairs, inter // 16),
+        select_tactic=lambda **_kw: (
+            ((32, 128, 128), True) if gather_flag[0] else ((128, 128, 128), False)
+        ),
+        is_swapab=lambda _tile: False,
+        cute_dsl_sm12x_fc1_act_q1_nvfp4=lambda a_q, a_sf, *_a, **_kw: fc1_seen.append(
+            (a_q.is_contiguous(), a_sf.is_contiguous(), a_q.data_ptr(), a_sf.data_ptr())
+        ),
+    )
+    fc2_mod = types.SimpleNamespace(
+        select_tile=lambda **_kw: (128, 128, 128),
+        is_swapab=lambda _tile: False,
+        cute_dsl_sm12x_fc2_finalize_nvfp4=lambda *_a, **_kw: None,
+    )
+    q0_mod = types.SimpleNamespace(
+        Nvfp4RouteMetaWorkspace=lambda *a: a,
+        Nvfp4DecodeRouteMetaWorkspace=lambda *a: a,
+        nvfp4_route_meta_triton=lambda *_a, **_kw: None,
+        build_nvfp4_worklist=lambda *_a, **_kw: None,
+        compute_padded_offset=lambda total_pairs, _e, _a: total_pairs,
+    )
+    monkeypatch.setattr(sm12x_mod, "_sm12x_modules", lambda: (fc1_mod, fc2_mod, q0_mod))
+    monkeypatch.setattr(sm12x_mod, "dbo_enabled", lambda: False)
+
+    m_s, h_s, inter_s, e_s, k_s = 5, 256, 128, 4, 2
+    rb_s = row_bytes(h_s, k_s)
+    packed_s = torch.zeros((m_s, rb_s), dtype=torch.uint8)
+    strided_q = packed_s[:, : h_s // 2]
+    strided_sf = packed_s[:, h_s // 2 : h_s // 2 + h_s // 16].view(torch.float8_e4m3fn)
+    assert not strided_q.is_contiguous() and not strided_sf.is_contiguous()
+
+    ws13_shape, ws2_shape, _ = experts_small.workspace_shapes(
+        m_s, 2 * inter_s, h_s // 2, k_s, e_s, e_s, None, MoEActivation.SILU
+    )
+    w1 = torch.zeros((e_s, 2 * inter_s, h_s // 2), dtype=torch.uint8)
+    w2 = torch.zeros((e_s, h_s, inter_s // 2), dtype=torch.uint8)
+    topk_w = torch.full((m_s, k_s), 0.5, dtype=torch.float32)
+    topk_i = torch.zeros((m_s, k_s), dtype=torch.int32)
+    ws13 = torch.zeros(ws13_shape, dtype=torch.bfloat16)
+    ws2 = torch.zeros(ws2_shape, dtype=torch.bfloat16)
+    out = torch.zeros((m_s, h_s), dtype=torch.bfloat16)
+
+    launches.clear()
+    gather_flag[0] = False
+    experts_small.apply(
+        out,
+        strided_q,
+        w1,
+        w2,
+        topk_w,
+        topk_i,
+        MoEActivation.SILU,
+        e_s,
+        None,
+        strided_sf,
+        None,
+        ws13,
+        ws2,
+        None,
+        False,
+    )
+    assert len(launches) == 1
+    seen_q, seen_sf = launches[0][1][0], launches[0][1][1]
+    assert isinstance(seen_q, torch.Tensor) and isinstance(seen_sf, torch.Tensor)
+    assert seen_q.data_ptr() == strided_q.data_ptr()
+    assert seen_sf.data_ptr() == strided_sf.data_ptr()
+    assert seen_q.stride(0) == rb_s and seen_sf.stride(0) == rb_s
+
+    gather_flag[0] = True
+    fc1_seen.clear()
+    experts_small.apply(
+        out,
+        strided_q,
+        w1,
+        w2,
+        topk_w,
+        topk_i,
+        MoEActivation.SILU,
+        e_s,
+        None,
+        strided_sf,
+        None,
+        ws13,
+        ws2,
+        None,
+        False,
+    )
+    assert fc1_seen == [
+        (True, True, fc1_seen[0][2], fc1_seen[0][3]),
+    ]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("num_tokens", "top_k", "packed_k", "sf_k", "stride_pad"),
+    [
+        (1, 6, 128, 16, 0),  # contiguous M=1
+        (7, 6, 128, 16, 48),  # zero-copy strided 16B aligned (row_bytes=192)
+        (5, 7, 128, 16, 4),  # 4B-aligned non-16B-aligned stride (ALIGN16_Q=False)
+        (4, 3, 19, 7, 3),  # non-4-aligned byte fallback (VEC_Q=VEC_SF=False)
+        (6, 1, 256, 32, 32),  # top_k=1, multi-block
+    ],
+)
+def test_scatter_prequant_nvfp4_kernel_bit_exact_via_triton_interpreter(
+    num_tokens: int,
+    top_k: int,
+    packed_k: int,
+    sf_k: int,
+    stride_pad: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Execute the real `_scatter_prequant_nvfp4_kernel` via Triton's CPU
+    interpreter across contiguous, zero-copy strided, 4B-aligned, byte-fallback,
+    masked `dst_row < 0`, and multi-128-tile `sf_dst_rows` layouts."""
+    triton_interp = pytest.importorskip("triton.runtime.interpreter")
+    triton_lang = pytest.importorskip("triton.language")
+
+    from vllm.model_executor.layers.fused_moe.experts import (
+        flashinfer_cutedsl_sm12x_moe as sm12x_mod,
+    )
+
+    raw_fn = getattr(
+        sm12x_mod._scatter_prequant_nvfp4_kernel,
+        "fn",
+        sm12x_mod._scatter_prequant_nvfp4_kernel,
+    )
+    monkeypatch.setattr(sm12x_mod, "tl", triton_lang)
+    monkeypatch.setattr(
+        sm12x_mod,
+        "_scatter_prequant_nvfp4_kernel",
+        triton_interp.InterpretedFunction(raw_fn),
+    )
+
+    g = torch.Generator().manual_seed(300 + num_tokens * 31 + top_k * 7 + packed_k)
+    sf_col_tiles = (sf_k + 3) // 4
+    row_stride = packed_k + sf_k + stride_pad
+    raw = torch.randint(
+        0, 256, (num_tokens, row_stride), generator=g, dtype=torch.uint8
+    )
+    x_q = raw[:, :packed_k]
+    x_sf = raw[:, packed_k : packed_k + sf_k]
+
+    dst_rows = torch.full((num_tokens, top_k), -1, dtype=torch.int32)
+    sf_dst_rows = torch.full((num_tokens, top_k), -1, dtype=torch.int32)
+    cur = 0
+    for tok in range(num_tokens):
+        # Leave one middle token completely masked when num_tokens >= 4 to
+        # exercise the all-negative early exit path.
+        if num_tokens >= 4 and tok == num_tokens // 2:
+            continue
+        for k in range(top_k):
+            if (tok + k) % 3 == 1 and num_tokens > 1 and top_k > 1:
+                continue
+            dst_rows[tok, k] = cur
+            # Spread across multiple 128-row tiles, 32-row blocks, and groups.
+            sf_dst_rows[tok, k] = (cur // 5) * 128 + ((cur * 37 + 11) % 128)
+            cur += 1
+
+    total_pairs = max(cur, num_tokens * top_k)
+    max_sf_row = int(sf_dst_rows.max().item()) if cur > 0 else 0
+    padded_rows = ((max_sf_row + 128) // 128) * 128
+
+    q_init = torch.full((total_pairs, packed_k), 0xA5, dtype=torch.uint8)
+    sf_init = torch.full((padded_rows, sf_col_tiles * 4), 0x5A, dtype=torch.uint8)
+    q_ref, sf_ref = _scatter_prequant_nvfp4_ref(
+        x_q, x_sf, dst_rows, sf_dst_rows, q_init, sf_init, sf_col_tiles
+    )
+
+    q_out = q_init.clone()
+    sf_out = sf_init.clone()
+    sm12x_mod.scatter_prequant_nvfp4(
+        x_q,
+        x_sf,
+        dst_rows,
+        sf_dst_rows,
+        q_out,
+        sf_out,
+        sf_col_tiles=sf_col_tiles,
+    )
+    assert torch.equal(q_out, q_ref)
+    assert torch.equal(sf_out, sf_ref)
+
+    # Cross-check swizzled scale tile against `_swizzle_blockscale_cpu` for
+    # every written `sf_dst_row` when `sf_k % 4 == 0`.
+    if sf_k % 4 == 0 and cur > 0:
+        unswizzled = _unswizzle_blockscale_cpu(
+            sf_out.unsqueeze(0), padded_rows, sf_k
+        ).squeeze(0)
+        for tok in range(num_tokens):
+            for k in range(top_k):
+                if int(dst_rows[tok, k].item()) >= 0:
+                    sd = int(sf_dst_rows[tok, k].item())
+                    assert torch.equal(unswizzled[sd], x_sf[tok])

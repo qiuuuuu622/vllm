@@ -264,6 +264,13 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
             return a1_gscale.reshape(-1)[:1]
         return None
 
+    def _routed_accepts_strided_nvfp4(self, num_tokens: int) -> bool:
+        routed = getattr(self.experts, "routed_experts", None)
+        moe_kernel = getattr(getattr(routed, "quant_method", None), "moe_kernel", None)
+        fused_experts = getattr(moe_kernel, "fused_experts", None)
+        uses_scatter = getattr(fused_experts, "uses_scatter_input", None)
+        return bool(uses_scatter(num_tokens)) if callable(uses_scatter) else False
+
     def take_mxfp8_rows(self) -> None:
         """Hand the token-parallel gather's packed quantized rows to the
         experts as they are, once loaded:
@@ -541,6 +548,7 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
                     topk_ids.shape[1],
                     a1_gscale,
                     shared_format=shared_format,
+                    zero_copy_routed=self._routed_accepts_strided_nvfp4(num_tokens),
                 )
                 if unpack_count > num_tokens:
                     codes = codes[:num_tokens]
