@@ -56,6 +56,59 @@ _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16)
 _WORKSPACE_MAX_SHARD_BYTES = 2 << 20
 _DCP_WORKSPACE_MAX_SHARD_BYTES = 4 << 20
 _WORKSPACE_MAX_AR_BYTES = 4 << 20
+# Mirror FlashInfer's TP8 STAGED policy thresholds so thinned floor-mapped
+# autotune buckets never cross them.
+_PCIE_IPC_TP8_STAGED_SCREEN_BYTES = 256 * 1024
+_PCIE_IPC_TP8_STAGED_RING_ONLY_BYTES = 480 * 1024
+
+
+def _select_pcie_ipc_tune_batches(
+    ar_batches: Sequence[int],
+    hidden_dim: int,
+    dtype: torch.dtype,
+    world_size: int,
+) -> tuple[int, ...]:
+    """Thin dense CUDA Graph capture ladders into a log-spaced autotune ladder.
+
+    Keeps endpoints (`ar_batches[0]`, `ar_batches[-1]`), nearest entries to
+    powers-of-2 plus 1.5x half-steps (`1, 2, 4, 8, 12, 16, 24, 32, 48, ...`),
+    and on TP8 preserves the first batch crossing the 256 KiB STAGED thread
+    screen and 480 KiB STAGED_RING-only payload boundaries for `hidden_dim`.
+    """
+    ordered = tuple(sorted({int(b) for b in ar_batches if b > 0}))
+    if len(ordered) <= 2:
+        return ordered
+
+    lo, hi = ordered[0], ordered[-1]
+    selected: set[int] = {lo, hi}
+
+    anchors: list[int] = []
+    power = 1
+    while power <= hi:
+        anchors.append(power)
+        if power >= 8:
+            half_step = power + (power // 2)
+            if half_step <= hi:
+                anchors.append(half_step)
+        power *= 2
+
+    for target in anchors:
+        if target < lo:
+            continue
+        selected.add(min(ordered, key=lambda b: (abs(b - target), b)))
+
+    if world_size == 8 and hidden_dim > 0:
+        row_bytes = hidden_dim * dtype.itemsize
+        for threshold_bytes in (
+            _PCIE_IPC_TP8_STAGED_SCREEN_BYTES,
+            _PCIE_IPC_TP8_STAGED_RING_ONLY_BYTES,
+        ):
+            for batch in ordered:
+                if batch * row_bytes >= threshold_bytes:
+                    selected.add(batch)
+                    break
+
+    return tuple(sorted(selected))
 
 
 def _all_gather_workspace_max_shard_bytes(*, include_dcp: bool = False) -> int:
@@ -560,11 +613,14 @@ class FlashInferPcieIpcAllReduce:
         widths_to_batches: dict[int, list[int]] = {}
         for batch, width in shapes:
             widths_to_batches.setdefault(width, []).append(batch)
+        tune_batches = _select_pcie_ipc_tune_batches(
+            ar_batches, self.hidden_dim, dtype, self.world_size
+        )
         workspace = flashinfer_comm.PcieIpcAllReduceWorkspace(
             group=self.group,
             max_numel=max_numel,
             dtype=dtype,
-            tune_batches=ar_batches,
+            tune_batches=tune_batches,
             tune_cache=str(tune_cache),
         )
         self.workspace = workspace
