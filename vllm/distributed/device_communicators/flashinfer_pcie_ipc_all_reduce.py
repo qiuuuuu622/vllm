@@ -189,7 +189,10 @@ def _calibrate_collective_envelope(
             return lambda: dma_ring.all_gather(inp, out=out)
         return None
 
-    use_cudagraph = op_kind == "all_reduce" and envelope_timer is None
+    use_cudagraph = (
+        op_kind == "all_reduce"
+        or (op_kind in ("all_gather", "sp_all_gather") and not sharded_dma_active)
+    ) and envelope_timer is None
     baseline = (
         f"min(nccl,{dma_ring.dispatch_signature()})"
         if dma_active and dma_ring is not None

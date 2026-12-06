@@ -1368,7 +1368,7 @@ class ParallelEngramEmbedding(nn.Module):
         self.part_n_hash_cols = triton.cdiv(self.n_hash_cols, num_shards)
         # The shard rows the forward all-gathers over TP (`all_gather_widths`).
         self.tp_all_gather_width = (
-            self.part_n_hash_cols * dim if self.tp_size > 1 else None
+            self.dp_size * self.part_n_hash_cols * dim if self.tp_size > 1 else None
         )
         # TODO: Support row-wise sharding when there are too few hash heads.
         assert (num_shards - 1) * self.part_n_hash_cols < self.n_hash_cols, (

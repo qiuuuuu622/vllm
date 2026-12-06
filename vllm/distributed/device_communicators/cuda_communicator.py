@@ -781,30 +781,34 @@ class CudaCommunicator(DeviceCommunicatorBase):
         return output
 
     def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
-        # Route uniform dim-0 all-gathers through PCIe IPC, then the PCIe DMA
-        # ring, then NVLS symmetric memory when enabled (mirrors
-        # reduce_scatter); otherwise fall back to PyNccl/base-class.
-        # PCIe IPC calibrates its envelope against the DMA ring where the
-        # ring's curve wins, so trying IPC first picks the fastest of the three.
+        # Route uniform all-gathers through PCIe IPC, then the PCIe DMA ring,
+        # then NVLS symmetric memory (for dim=0) when enabled; otherwise fall
+        # back to PyNccl/base-class. PCIe IPC calibrates its envelope against
+        # the DMA ring where the ring's curve wins, so trying IPC first picks
+        # the fastest of the three.
         if dim < 0:
             dim += input_.dim()
-        pcie_enabled = self.pcie.enabled
-        context = TransportContext.current() if pcie_enabled else None
-        tried_pcie_dim0 = False
+        pcie_enabled = self.pcie.enabled and not current_platform.is_rocm()
         contig_input = input_
-        if dim == 0:
-            if pcie_enabled:
-                assert context is not None
-                if not input_.is_contiguous() and not current_platform.is_rocm():
-                    contig_input = input_.contiguous()
-                if contig_input.is_contiguous():
-                    tried_pcie_dim0 = True
-                    if (
-                        gathered := self.pcie.all_gather(contig_input, context)
-                    ) is not None:
-                        return gathered
-            if should_nccl_symm_mem_ag_rs():
-                return self._all_gather_symm_mem(contig_input.contiguous())
+        if pcie_enabled:
+            context = TransportContext.current()
+            if not input_.is_contiguous():
+                contig_input = input_.contiguous()
+            if (gathered := self.pcie.all_gather(contig_input, context)) is not None:
+                if dim == 0:
+                    return gathered
+                input_size = contig_input.size()
+                return (
+                    gathered.reshape((self.world_size,) + input_size)
+                    .movedim(0, dim)
+                    .reshape(
+                        input_size[:dim]
+                        + (self.world_size * input_size[dim],)
+                        + input_size[dim + 1 :]
+                    )
+                )
+        if dim == 0 and should_nccl_symm_mem_ag_rs():
+            return self._all_gather_symm_mem(contig_input.contiguous())
 
         pynccl_comm = self.pynccl_comm
         if pynccl_comm is None or pynccl_comm.disabled:
@@ -824,19 +828,12 @@ class CudaCommunicator(DeviceCommunicatorBase):
         input_ = contig_input if contig_input.is_contiguous() else input_.contiguous()
         input_size = input_.size()
         output_size = (input_size[0] * self.world_size,) + input_size[1:]
-        output_tensor: torch.Tensor | None = None
-        if not tried_pcie_dim0 and pcie_enabled:
-            assert context is not None
-            output_tensor = self.pcie.all_gather(input_, context)
-        if output_tensor is None:
-            output_tensor = torch.empty(
-                output_size, dtype=input_.dtype, device=input_.device
-            )
-            pynccl_comm.all_gather(output_tensor, input_)
+        output_tensor = torch.empty(
+            output_size, dtype=input_.dtype, device=input_.device
+        )
+        pynccl_comm.all_gather(output_tensor, input_)
         if dim == 0:
-            # Rank-major all-gather already writes shards in dim-0 order;
-            # reshape restores non-2D trailing dims from the PCIe IPC path.
-            return output_tensor.reshape(output_size)
+            return output_tensor
         output_tensor = output_tensor.reshape((self.world_size,) + input_size)
         output_tensor = output_tensor.movedim(0, dim)
         return output_tensor.reshape(

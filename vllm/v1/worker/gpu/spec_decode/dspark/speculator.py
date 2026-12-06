@@ -51,7 +51,10 @@ from vllm.v1.worker.gpu.sample.batch_shard import (
 )
 from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
-from vllm.v1.worker.gpu.sample.vocab_shard import VocabShardInfo
+from vllm.v1.worker.gpu.sample.vocab_shard import (
+    VocabShardInfo,
+    all_gather_rank_major,
+)
 from vllm.v1.worker.gpu.sample.vocab_shard_ops import (
     sharded_greedy_argmax,
     sharded_gumbel_sample,
@@ -544,7 +547,9 @@ class DSparkSpeculator(DFlashSpeculator):
             packed = torch.cat(
                 [local_tokens, confidence.float().view(torch.int32).long()], dim=1
             )
-        gathered = self._sharded_sequential_comm.all_gather(packed.contiguous(), dim=0)
+        gathered = all_gather_rank_major(
+            packed, dev_comm=self._sharded_sequential_comm
+        ).flatten(0, 1)
 
         # Write the output draft tokens and confidences.
         packed = gathered[gathered_src_idxs]

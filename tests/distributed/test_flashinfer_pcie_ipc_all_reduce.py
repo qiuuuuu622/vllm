@@ -1902,3 +1902,275 @@ def test_warmup_pcie_ipc_includes_inner_cudagraph_sizes_up_to_4mib_cap(
     assert 384 in ws_kwargs["tune_batches"]
     assert 512 not in ws_kwargs["tune_batches"]
     assert comm.ar_max_rows == {5120: 384}
+
+
+def test_ag_envelope_calibration_uses_cudagraph_timer_without_sharded_dma(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """Decode `all_gather` and `sp_all_gather` calibrate with CUDA Graph burst
+    timing (`timing_mode='cudagraph'`) when no sharded DMA ring is active, and
+    stay on eager `time_cuda_op` when a sharded DMA ring is attached."""
+    import json
+
+    monkeypatch.setattr(torch.accelerator, "synchronize", Mock())
+    monkeypatch.setattr(pcie_ipc, "_can_calibrate_against_pynccl", lambda *_: True)
+
+    latency_us: dict[str, float] = {}
+    ag_ws = Mock(supports=Mock(return_value=True))
+    ag_ws.all_gather.side_effect = lambda inp, out=None: latency_us.__setitem__(
+        "last", 30.0 if inp.shape[0] <= 96 else 95.0
+    )
+    pynccl = Mock(disabled=False)
+    pynccl.all_gather.side_effect = lambda out, inp: latency_us.__setitem__(
+        "last", 60.0
+    )
+    monkeypatch.setattr(
+        pcie_ipc,
+        "flashinfer_comm",
+        SimpleNamespace(PcieIpcAllGatherWorkspace=Mock(return_value=ag_ws)),
+    )
+
+    eager_calls = 0
+    cg_calls = 0
+
+    def _fake_eager(fn, dev):
+        nonlocal eager_calls
+        eager_calls += 1
+        fn()
+        return latency_us["last"]
+
+    def _fake_cg(fn, dev, *, capture_stream=None):
+        nonlocal cg_calls
+        cg_calls += 1
+        fn()
+        return latency_us["last"]
+
+    monkeypatch.setattr(pcie_ipc, "time_cuda_op", _fake_eager)
+    monkeypatch.setattr(pcie_ipc, "time_cuda_op_cudagraph", _fake_cg)
+
+    ag_cache = tmp_path / "pcie_ipc_tp_allgather_tp_8.json"
+    ag = _uninitialized_ag_comm()
+    ag.world_size = 8
+    ag.device = torch.device("cpu")
+    ag.setup(
+        widths={656, 768},
+        dtype=torch.bfloat16,
+        capture_sizes=[8, 48, 64, 96, 128, 192],
+        tune_cache=ag_cache,
+        pynccl_comm=pynccl,
+    )
+
+    assert eager_calls == 0
+    assert cg_calls > 0
+    assert ag.max_rows == {656: 96, 768: 96}
+    raw_cache = json.loads(envelope_cache_path(ag_cache).read_text(encoding="utf-8"))
+    assert raw_cache
+    assert all(
+        entry["key"]["timing_mode"] == "cudagraph"
+        and entry["key"]["schema_version"] == ENVELOPE_CACHE_SCHEMA_VERSION
+        for entry in raw_cache.values()
+    )
+
+    # With a sharded DMA ring attached (Prefill), AG calibration stays eager.
+    eager_calls = 0
+    cg_calls = 0
+    ring = Mock(disabled=False, sharded_min_bytes=1 << 20, curves={})
+    ring.supports_sharded.return_value = False
+    ring.dispatch_signature.return_value = "dma_ring:1048576::{}"
+    ag_dma = _uninitialized_ag_comm()
+    ag_dma.world_size = 8
+    ag_dma.device = torch.device("cpu")
+    ag_dma.setup(
+        widths={768},
+        dtype=torch.bfloat16,
+        capture_sizes=[8, 64, 96, 128],
+        tune_cache=tmp_path / "pcie_ipc_tp_allgather_dma.json",
+        pynccl_comm=pynccl,
+        dma_ring=ring,
+    )
+    assert cg_calls == 0
+    assert eager_calls > 0
+    assert ag_dma.max_rows == {768: 96}
+
+    # SP all-gather (`VLLM_TP_AG_RS_USE_FLASHINFER_PCIE_IPC=1`, no sharded DMA)
+    # also calibrates with CUDA Graph timing.
+    eager_calls = 0
+    cg_calls = 0
+    sp_cache = tmp_path / "pcie_ipc_allgather_sp.json"
+    sp_res = pcie_ipc._calibrate_collective_envelope(
+        op_kind="sp_all_gather",
+        widths_to_candidates={5120: [1, 8, 16, 32]},
+        dtype=torch.bfloat16,
+        world_size=8,
+        rank=0,
+        device=torch.device("cpu"),
+        tune_group=object(),  # type: ignore[arg-type]
+        tune_cache=sp_cache,
+        workspace=ag_ws,
+        pynccl_comm=pynccl,
+        envelope_timer=None,
+    )
+    assert eager_calls == 0
+    assert cg_calls > 0
+    assert sp_res[5120].max_winning_rows == 32
+    sp_raw = json.loads(envelope_cache_path(sp_cache).read_text(encoding="utf-8"))
+    assert all(e["key"]["timing_mode"] == "cudagraph" for e in sp_raw.values())
+
+
+def test_cuda_all_gather_dim1_engram_routes_pcie_ipc_and_falls_back_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Engram's 3D BF16 `dim=1` gather `[T, part_n_hash_cols, dim]` routes
+    through `FlashInferPcieIpcAllGather` inside the calibrated envelope (even
+    when `pynccl_comm` is disabled) and falls back to NCCL when out-of-envelope
+    or disabled."""
+    world, heads, head_dim = 4, 3, 16
+    width = heads * head_dim  # 48 bf16 = 96 bytes (% 16 == 0)
+    ag_comm = _uninitialized_ag_comm()
+    ag_comm.world_size = world
+    ag_comm.dtype = torch.bfloat16
+    ag_comm.widths = frozenset({width})
+    ag_comm.ag_envelope = {
+        width: EnvelopeDecision.from_points([(1, True), (4, True), (8, False)])
+    }
+    ag_comm.max_rows = {width: 4}
+
+    def _make_shards(rows: int) -> list[torch.Tensor]:
+        base = torch.arange(rows * heads * head_dim, dtype=torch.bfloat16).view(
+            rows, heads, head_dim
+        )
+        return [base + r * 100 for r in range(world)]
+
+    ipc_calls: list[tuple[int, int]] = []
+    ag_comm.workspace = Mock()
+    ag_comm.workspace.tuned_launch_config.return_value = "cfg"
+
+    def _ipc_ag(shard: torch.Tensor, *, config=None) -> torch.Tensor:
+        ipc_calls.append(tuple(shard.shape))
+        shards = _make_shards(shard.shape[0])
+        return torch.cat([s.view(shard.shape[0], -1) for s in shards], dim=0)
+
+    ag_comm.workspace.all_gather.side_effect = _ipc_ag
+    # Treat CPU test tensors as aligned CUDA shards for `should_use`.
+    orig_should_use = ag_comm.should_use
+
+    def _cpu_should_use(inp: torch.Tensor, out=None, *, context=None) -> bool:
+        proxy = SimpleNamespace(
+            is_cuda=True,
+            is_contiguous=inp.is_contiguous,
+            dim=inp.dim,
+            shape=inp.shape,
+            dtype=inp.dtype,
+            data_ptr=lambda: 256,
+        )
+        return orig_should_use(proxy, out, context=context)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(ag_comm, "should_use", _cpu_should_use)
+
+    nccl_calls: list[tuple[int, ...]] = []
+    pynccl = Mock(disabled=False)
+
+    def _nccl_ag(out: torch.Tensor, inp: torch.Tensor) -> None:
+        nccl_calls.append(tuple(inp.shape))
+        shards = _make_shards(inp.shape[0])
+        out.copy_(torch.cat(shards, dim=0))
+
+    pynccl.all_gather.side_effect = _nccl_ag
+
+    comm = cuda_communicator.CudaCommunicator.__new__(
+        cuda_communicator.CudaCommunicator
+    )
+    comm.world_size = world
+    comm.pcie_dma_ring = None
+    comm.pynccl_comm = pynccl
+    comm.fi_pcie_ipc_ar_comm = None
+    comm.fi_pcie_ipc_ag_comm = ag_comm
+    comm.pcie = PcieCollectiveRouter(world, None, None, ag_comm)
+
+    # 1. Within calibrated envelope (T=4 <= 4): routes via PCIe IPC, exact dim=1.
+    shards_in = _make_shards(4)
+    got_in = comm.all_gather(shards_in[0], dim=1)
+    torch.testing.assert_close(got_in, torch.cat(shards_in, dim=1), rtol=0, atol=0)
+    assert ipc_calls == [(4, width)]
+    assert nccl_calls == []
+
+    # 2. Even with pynccl_comm disabled, dim=1 PCIe IPC still handles in-envelope.
+    comm.pynccl_comm = Mock(disabled=True)
+    got_no_nccl = comm.all_gather(shards_in[0], dim=1)
+    torch.testing.assert_close(got_no_nccl, torch.cat(shards_in, dim=1), rtol=0, atol=0)
+    assert len(ipc_calls) == 2
+
+    # 3. Outside calibrated envelope (T=8 > 4): falls back cleanly to PyNccl.
+    comm.pynccl_comm = pynccl
+    shards_out = _make_shards(8)
+    got_out = comm.all_gather(shards_out[0], dim=1)
+    torch.testing.assert_close(got_out, torch.cat(shards_out, dim=1), rtol=0, atol=0)
+    assert len(ipc_calls) == 2
+    assert nccl_calls == [(8, heads, head_dim)]
+
+    # 4. Disabled PCIe IPC: even T=4 falls back to PyNccl.
+    ag_comm.disabled = True
+    got_disabled = comm.all_gather(shards_in[0], dim=1)
+    torch.testing.assert_close(
+        got_disabled, torch.cat(shards_in, dim=1), rtol=0, atol=0
+    )
+    assert len(ipc_calls) == 2
+    assert nccl_calls == [(8, heads, head_dim), (4, heads, head_dim)]
+
+
+def test_boundary_cache_registers_tp_all_gather_width_and_routes_dim_neg1() -> None:
+    """`DeepseekV4BoundaryCache` exposes `hc_mult * local_hidden_size` for
+    `all_gather_widths` when `tp_size > 1` and routes `dim=-1` through IPC."""
+    from vllm.models.deepseek_v41.boundary_cache import DeepseekV4BoundaryCache
+
+    cache_tp8 = DeepseekV4BoundaryCache(
+        hidden_size=5120,
+        hc_mult=4,
+        window_size=128,
+        model_dtype=torch.bfloat16,
+        prefix="model.boundary_cache",
+        tp_size=8,
+        tp_rank=0,
+        register_context=False,
+    )
+    assert cache_tp8.tp_all_gather_width == 4 * 640
+    assert pcie_ipc.all_gather_widths([cache_tp8], torch.bfloat16) == {2560}
+
+    cache_tp1 = DeepseekV4BoundaryCache(
+        hidden_size=5120,
+        hc_mult=4,
+        window_size=128,
+        model_dtype=torch.bfloat16,
+        prefix="model.boundary_cache_tp1",
+        tp_size=1,
+        tp_rank=0,
+        register_context=False,
+    )
+    assert cache_tp1.tp_all_gather_width is None
+    assert pcie_ipc.all_gather_widths([cache_tp1], torch.bfloat16) == set()
+
+    # Verify 3D [N, hc_mult, local_hidden] dim=-1 reconstruction via PCIe IPC.
+    world, rows, hc_mult, local_h = 4, 3, 4, 16
+    shards = [
+        torch.arange(rows * hc_mult * local_h, dtype=torch.bfloat16).view(
+            rows, hc_mult, local_h
+        )
+        + r * 100
+        for r in range(world)
+    ]
+    ag = Mock()
+    ag.should_use.return_value = True
+    ag.all_gather.return_value = torch.cat([s.view(rows, -1) for s in shards], dim=0)
+    comm = cuda_communicator.CudaCommunicator.__new__(
+        cuda_communicator.CudaCommunicator
+    )
+    comm.world_size = world
+    comm.pcie_dma_ring = None
+    comm.pynccl_comm = Mock(disabled=False)
+    comm.fi_pcie_ipc_ar_comm = None
+    comm.fi_pcie_ipc_ag_comm = ag
+    comm.pcie = PcieCollectiveRouter(world, None, None, ag)
+
+    got = comm.all_gather(shards[0], dim=-1)
+    torch.testing.assert_close(got, torch.cat(shards, dim=-1), rtol=0, atol=0)
+    comm.pynccl_comm.all_gather.assert_not_called()

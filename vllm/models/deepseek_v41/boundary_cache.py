@@ -224,6 +224,13 @@ class DeepseekV4BoundaryCache(nn.Module, AttentionLayerBase):
         self.local_hidden_size = self.hidden_size // self.tp_size
         self.hidden_start = self.tp_rank * self.local_hidden_size
         self.hidden_end = self.hidden_start + self.local_hidden_size
+        # Flattened residual shard width for `load_full`'s TP all-gather.
+        self.tp_all_gather_width: int | None = (
+            self.hc_mult * self.local_hidden_size if self.tp_size > 1 else None
+        )
+        self.tp_all_gather_dtype: torch.dtype | None = (
+            self.model_dtype if self.tp_size > 1 else None
+        )
 
         self.residual_bytes = (
             self.hc_mult * self.local_hidden_size * get_dtype_size(self.model_dtype)
