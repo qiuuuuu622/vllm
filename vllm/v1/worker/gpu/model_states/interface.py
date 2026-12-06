@@ -165,6 +165,12 @@ class ModelState(ABC):
         eager model steps run too."""
         return False
 
+    def inner_cudagraph_capture_sizes(self) -> tuple[int, ...]:
+        """Sorted unique token counts captured by inner CUDA graphs (see
+        `capture_inner_cudagraphs`), so collective warmups prepare workspaces
+        and calibration envelopes for those buckets too."""
+        return ()
+
     def capture_inner_cudagraphs(
         self,
         input_buffers: InputBuffers,

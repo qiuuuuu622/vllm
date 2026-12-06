@@ -242,6 +242,93 @@ def test_dsv41_max_replay_tokens_per_step_parsing():
             bad_cfg.get_dsv41_max_replay_tokens_per_step()
 
 
+@pytest.mark.skip_global_cleanup
+def test_dsv41_adaptive_replay_budget_and_boundary_cg_sizes_parsing():
+    cfg_none = KVTransferConfig(kv_connector="NixlConnector", kv_role="kv_consumer")
+    assert cfg_none.get_dsv41_replay_budget() is None
+    assert cfg_none.get_dsv41_boundary_decoder_cudagraph_sizes() is None
+
+    # Adaptive budget with ceiling, target total, and min floor.
+    cfg_adaptive = KVTransferConfig(
+        kv_connector="NixlConnector",
+        kv_role="kv_consumer",
+        kv_connector_extra_config={
+            "dsv41_max_replay_tokens_per_step": 128,
+            "dsv41_replay_target_total_tokens": 160,
+            "dsv41_min_replay_tokens_per_step": 64,
+        },
+    )
+    budget = cfg_adaptive.get_dsv41_replay_budget()
+    assert budget is not None
+    assert budget.step_budget(0) is None
+    assert budget.step_budget(16) == 128  # min(128, max(64, 144))
+    assert budget.step_budget(48) == 112  # min(128, max(64, 112)) -> total 160
+    assert budget.step_budget(96) == 64  # min(128, max(64, 64)) -> total 160
+    assert budget.step_budget(192) == 64  # floor prevents starvation at high C
+
+    # Adaptive without static ceiling or min floor (defaults floor to 1).
+    cfg_target_only = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "connectors": [
+                {"kv_connector": "MooncakeStoreConnector", "kv_role": "kv_both"},
+                {
+                    "kv_connector": "NixlConnector",
+                    "kv_role": "kv_consumer",
+                    "kv_connector_extra_config": {
+                        "dsv41_replay_target_total_tokens": 160,
+                        "dsv41_boundary_decoder_cudagraph_sizes": [
+                            256,
+                            160,
+                            192,
+                            160,
+                        ],
+                    },
+                },
+            ]
+        },
+    )
+    budget2 = cfg_target_only.get_dsv41_replay_budget()
+    assert budget2 is not None
+    assert budget2.step_budget(16) == 144
+    assert budget2.step_budget(200) == 1
+    assert cfg_target_only.get_dsv41_boundary_decoder_cudagraph_sizes() == (
+        160,
+        192,
+        256,
+    )
+
+    # Invalid adaptive combinations.
+    with pytest.raises(ValueError, match="requires dsv41_replay_target_total_tokens"):
+        KVTransferConfig(
+            kv_connector="NixlConnector",
+            kv_role="kv_consumer",
+            kv_connector_extra_config={"dsv41_min_replay_tokens_per_step": 64},
+        ).get_dsv41_replay_budget()
+
+    with pytest.raises(ValueError, match="must not exceed"):
+        KVTransferConfig(
+            kv_connector="NixlConnector",
+            kv_role="kv_consumer",
+            kv_connector_extra_config={
+                "dsv41_max_replay_tokens_per_step": 32,
+                "dsv41_replay_target_total_tokens": 160,
+                "dsv41_min_replay_tokens_per_step": 64,
+            },
+        ).get_dsv41_replay_budget()
+
+    for bad_sizes in ([], "160", [0, 160], [True, 160], [-16]):
+        with pytest.raises(ValueError, match="dsv41_boundary_decoder_cudagraph_sizes"):
+            KVTransferConfig(
+                kv_connector="NixlConnector",
+                kv_role="kv_consumer",
+                kv_connector_extra_config={
+                    "dsv41_boundary_decoder_cudagraph_sizes": bad_sizes
+                },
+            ).get_dsv41_boundary_decoder_cudagraph_sizes()
+
+
 class _StubLMCacheMPConnector:
     """Stand-in for LMCacheMPConnector used in config-translation tests.
 

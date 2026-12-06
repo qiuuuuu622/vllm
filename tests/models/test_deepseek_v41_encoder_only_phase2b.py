@@ -1439,7 +1439,10 @@ def _make_dsv41_scheduler(
     long_prefill_token_threshold: int = 0,
     max_num_partial_prefills: int | None = None,
     max_replay_tokens_per_step: int | None = None,
+    replay_target_total_tokens: int | None = None,
+    min_replay_tokens_per_step: int | None = None,
     max_num_inflight_kv_loads: int | None = None,
+    max_num_seqs: int = 32,
 ) -> Scheduler:
     global_spec = MLAAttentionSpec(
         block_size=64, num_kv_heads=1, head_size=336, dtype=torch.uint8
@@ -1501,7 +1504,7 @@ def _make_dsv41_scheduler(
         ],
     )
     sched_cfg = SchedulerConfig(
-        max_num_seqs=32,
+        max_num_seqs=max_num_seqs,
         max_num_batched_tokens=4096,
         max_model_len=8192,
         is_encoder_decoder=False,
@@ -1512,11 +1515,13 @@ def _make_dsv41_scheduler(
     )
     cache_cfg = CacheConfig(block_size=64, enable_prefix_caching=True)
     cache_cfg.num_gpu_blocks = 2000
-    extra = (
-        {"dsv41_max_replay_tokens_per_step": max_replay_tokens_per_step}
-        if max_replay_tokens_per_step is not None
-        else {}
-    )
+    extra: dict[str, Any] = {}
+    if max_replay_tokens_per_step is not None:
+        extra["dsv41_max_replay_tokens_per_step"] = max_replay_tokens_per_step
+    if replay_target_total_tokens is not None:
+        extra["dsv41_replay_target_total_tokens"] = replay_target_total_tokens
+    if min_replay_tokens_per_step is not None:
+        extra["dsv41_min_replay_tokens_per_step"] = min_replay_tokens_per_step
     kv_transfer_cfg = KVTransferConfig(
         kv_connector="NixlConnector",
         kv_role="kv_consumer",
@@ -1831,9 +1836,29 @@ def test_requires_eager_fix_and_boundary_subgraph_capture_sizes():
         is True
     )
 
-    # Capture sizes include tight <= 128 points (PCIe IPC knee) + max bound
+    # Capture sizes include dense 64..384 buckets (eliminating 11.1% gaps) + max bound
     sizes = boundary_subgraph_capture_sizes(640, window=128)
-    for required in (1, 16, 32, 64, 96, 128, 160, 256, 512, 640):
+    for required in (
+        1,
+        16,
+        32,
+        64,
+        96,
+        128,
+        144,
+        160,
+        176,
+        192,
+        208,
+        240,
+        256,
+        288,
+        320,
+        352,
+        384,
+        512,
+        640,
+    ):
         assert required in sizes
     assert sizes == sorted(set(sizes))
 
@@ -2088,14 +2113,17 @@ def test_boundary_skip_adaptive_verification_device_qsl_and_pad_spec_exclusion(
         kv_cache_config=kv_cache_config,
         replay_start=None,
     )
-    assert handled is True
+    assert handled is not None
     assert len(recorded_batch) == 1
     skip_batch = recorded_batch[0]
+    assert handled is skip_batch
 
     # req 2 (pad_spec_decode, 5 drafts) MUST remain in full_req_indices, NOT boundary!
+    assert skip_batch.full_req_indices is not None
     assert skip_batch.full_req_indices.tolist() == [0, 1, 2]
     assert skip_batch.boundary_rows.tolist() == list(range(6, 38))
     # full_q_start_gpu must reflect device reallocation [0,1,5,6], not CPU [0,3,5,6].
+    assert skip_batch.full_swa_query_start_loc is not None
     assert skip_batch.full_swa_query_start_loc.tolist() == [0, 1, 5, 6]
     assert len(captured_calls) == 1
     full_call = captured_calls[0]
@@ -2139,8 +2167,12 @@ def test_boundary_skip_adaptive_verification_device_qsl_and_pad_spec_exclusion(
         kv_cache_config=kv_cache_config,
         replay_start=None,
     )
-    assert handled2 is True
+    assert handled2 is not None
     sb2 = recorded_batch[0]
+    assert handled2 is sb2
+    assert sb2.full_req_indices is not None
+    assert sb2.full_rows is not None
+    assert sb2.full_swa_query_start_loc is not None
     assert sb2.full_req_indices.tolist() == [0, 2]
     assert sb2.full_rows.tolist() == [0, 1, 2, 3, 4, 5, 38, 39]
     assert sb2.boundary_rows.tolist() == list(range(6, 38))
@@ -2278,7 +2310,7 @@ def test_boundary_subgraph_cudagraph_static_buffer_address_stability(monkeypatch
         kv_cache_config=kv_cache_config,
         replay_start=None,
     )
-    assert handled is True
+    assert handled is not None
     assert len(captured_calls) == 2  # [decoder_cg, encoder_cg]
     dec_call, enc_call = captured_calls
 
@@ -2311,3 +2343,305 @@ def test_boundary_subgraph_cudagraph_static_buffer_address_stability(monkeypatch
     assert (dec_call["slot_mappings"][:, 40:48] == PAD_SLOT_ID).all()
     assert (dec_call["positions"][40:48] == 0).all()
     assert dec_cg.query_start_loc[:17].tolist() == [0, 6, 38, 40] + [40] * 13
+
+
+def test_prepare_attn_skips_outer_40l_build_on_boundary_skip_and_falls_back(
+    monkeypatch,
+):
+    """Verifies `DeepseekV41ModelState.prepare_attn` reordering (#279):
+    1. When `_prepare_boundary_skip_batch` returns a batch with
+       `decoder_forward_context is not None`, outer 40-layer `_build_attn_metadata`
+       is SKIPPED completely (0 calls) and `decoder_forward_context.attn_metadata`
+       is returned.
+    2. When `decoder_forward_context is None` (e.g. eager fallback), outer
+       `_build_attn_metadata` runs once and token-parallel/replay paths are still
+       skipped.
+    3. On non-boundary steps, outer `_build_attn_metadata` runs normally.
+    4. Draft-only `attn_groups` (`_is_target_attn_groups == False`) bypass
+       boundary-skip without clobbering target's boundary-skip batch, and
+       `DraftModelSpeculator._build_drafter_attn_metadata` rebuilds draft
+       metadata when target metadata omits draft layers.
+    """
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.models.deepseek_v41.boundary_cache import BoundarySkipBatch
+    from vllm.models.deepseek_v41.nvidia.model_state import DeepseekV41ModelState
+    from vllm.v1.worker.gpu.spec_decode.mtp.speculator import MTPSpeculator
+
+    outer_calls: list[Any] = []
+    set_skip_calls: list[Any] = []
+    tp_calls: list[bool] = []
+    replay_batch_calls: list[Any] = []
+
+    state = DeepseekV41ModelState.__new__(DeepseekV41ModelState)
+    state.device = torch.device("cpu")
+    state.pcp_size = 1
+    state._replay = (0, torch.empty(0, dtype=torch.int64))
+    state._boundary_cache = cast(Any, SimpleNamespace(prefix="l20.bc", window_size=128))
+    state._boundary_group_id = 0
+    state._encoder_prefix_metadata_prefixes = {"l0.swa"}
+    state._decoder_boundary_metadata_prefixes = {"l20.swa"}
+    state.decoder_replay_layers = cast(
+        Any,
+        SimpleNamespace(
+            set_replay_batch=lambda batch, ubatch_idx=0: replay_batch_calls.append(
+                batch
+            ),
+            get_replay_batch=lambda ubatch_idx=0: None,
+        ),
+    )
+    state._replay_attn_groups = ([], [])
+    state.token_parallel_prefixes = {"l0.swa"}
+    state._token_parallel_step = True
+    state.vllm_config = cast(Any, SimpleNamespace(is_dsv41_encoder_only_prefill=False))
+    state.model = cast(
+        Any,
+        SimpleNamespace(
+            set_boundary_skip_batch=lambda batch, ubatch_idx=0: set_skip_calls.append(
+                batch
+            ),
+            set_token_parallel_step=lambda flag: tp_calls.append(flag),
+        ),
+    )
+    state._replay_start_np = np.zeros(8, dtype=np.int32)
+    state._boundary_replay_end_np = np.zeros(8, dtype=np.int32)
+    state._upload_replay_start = lambda vals, n, u=0: torch.zeros(  # type: ignore[method-assign]
+        n, dtype=torch.int32
+    )
+    state._upload_boundary_replay_end = lambda vals, n, u=0: torch.zeros(  # type: ignore[method-assign]
+        n, dtype=torch.int32
+    )
+    state._shards_rows = lambda *a, **k: False  # type: ignore[method-assign]
+    state._prepare_replay_batch = lambda *a, **k: None  # type: ignore[method-assign]
+
+    def fake_outer_build(*args, **kwargs):
+        outer_calls.append((args, kwargs))
+        return {"l0.swa": "outer_l0", "l20.swa": "outer_l20"}
+
+    state._build_attn_metadata = fake_outer_build  # type: ignore[method-assign]
+
+    dummy_batch = cast(
+        Any,
+        SimpleNamespace(
+            num_reqs=2,
+            num_tokens=40,
+            num_tokens_after_padding=40,
+            is_prefilling_np=np.array([False, True], dtype=bool),
+            idx_mapping_np=np.array([0, 1], dtype=np.intp),
+        ),
+    )
+    target_groups: list[list[Any]] = [
+        [
+            SimpleNamespace(layer_names=["l0.swa"]),
+            SimpleNamespace(layer_names=["l20.swa"]),
+        ]
+    ]
+    kv_cfg = cast(Any, SimpleNamespace(kv_cache_groups=[]))
+    bt = (torch.zeros((2, 4), dtype=torch.int32),)
+    sm = torch.zeros((1, 40), dtype=torch.int64)
+
+    # 1. Fast path: decoder_forward_context is not None -> 0 outer 40L builds!
+    dec_meta = {"l20.swa": "dec_cg_meta"}
+    fast_batch = BoundarySkipBatch(
+        boundary_rows=torch.arange(8, 40),
+        boundary_slots=torch.arange(8, 40),
+        decoder_forward_context=cast(Any, SimpleNamespace(attn_metadata=dec_meta)),
+    )
+    state._prepare_boundary_skip_batch = lambda *a, **k: fast_batch  # type: ignore[method-assign]
+    out = state.prepare_attn(
+        dummy_batch, CUDAGraphMode.NONE, bt, sm, target_groups, kv_cfg
+    )
+    assert out is dec_meta
+    assert len(outer_calls) == 0
+    assert tp_calls == [False]
+    assert replay_batch_calls == [None]
+
+    # 2. Fallback: decoder_forward_context is None -> outer 40L build runs once.
+    outer_calls.clear()
+    fallback_batch = BoundarySkipBatch(
+        boundary_rows=torch.arange(8, 40),
+        boundary_slots=torch.arange(8, 40),
+        decoder_forward_context=None,
+    )
+    state._prepare_boundary_skip_batch = lambda *a, **k: fallback_batch  # type: ignore[method-assign]
+    out_fb = state.prepare_attn(
+        dummy_batch, CUDAGraphMode.NONE, bt, sm, target_groups, kv_cfg
+    )
+    assert out_fb == {"l0.swa": "outer_l0", "l20.swa": "outer_l20"}
+    assert len(outer_calls) == 1
+
+    # 3. Non-boundary step: _prepare_boundary_skip_batch returns None -> outer runs.
+    outer_calls.clear()
+    state._prepare_boundary_skip_batch = lambda *a, **k: None  # type: ignore[method-assign]
+    out_normal = state.prepare_attn(
+        dummy_batch, CUDAGraphMode.NONE, bt, sm, target_groups, kv_cfg
+    )
+    assert out_normal == {"l0.swa": "outer_l0", "l20.swa": "outer_l20"}
+    assert len(outer_calls) == 1
+
+    # 4. Draft-only attn_groups bypasses boundary-skip & preserves target skip state.
+    outer_calls.clear()
+    set_skip_calls.clear()
+    called_boundary: list[bool] = []
+
+    def _unexpected_boundary(*_a, **_k):
+        called_boundary.append(True)
+        return fast_batch
+
+    state._prepare_boundary_skip_batch = _unexpected_boundary  # type: ignore[method-assign]
+    draft_groups: list[list[Any]] = [
+        [SimpleNamespace(layer_names=["mtp.layers.0.attn"])]
+    ]
+    out_draft = state.prepare_attn(
+        dummy_batch, CUDAGraphMode.NONE, bt, sm, draft_groups, kv_cfg
+    )
+    assert out_draft == {"l0.swa": "outer_l0", "l20.swa": "outer_l20"}
+    assert len(outer_calls) == 1
+    assert called_boundary == []
+    assert set_skip_calls == []
+
+    # 5. DraftModelSpeculator._build_drafter_attn_metadata rebuilds when draft
+    #    layer key is absent from target attn_metadata (boundary-skip fast path).
+    spec = MTPSpeculator.__new__(MTPSpeculator)
+    spec.can_reuse_target_attn_metadata = True
+    spec.draft_attn_layer_names = {"mtp.layers.0.attn"}
+    spec.attn_groups = draft_groups
+    spec.kv_cache_config = kv_cfg
+    spec.block_tables = cast(
+        Any,
+        SimpleNamespace(
+            input_block_tables=(torch.zeros((4, 4), dtype=torch.int32),),
+            slot_mappings=torch.zeros((1, 40), dtype=torch.int64),
+        ),
+    )
+    spec_rebuild_calls: list[Any] = []
+
+    def _fake_draft_prepare_attn(*args, **_kwargs):
+        spec_rebuild_calls.append(args)
+        return {"mtp.layers.0.attn": "rebuilt_draft"}
+
+    spec.model_state = cast(Any, SimpleNamespace(prepare_attn=_fake_draft_prepare_attn))
+    draft_batch = cast(
+        Any, SimpleNamespace(num_reqs_after_padding=2, num_tokens_after_padding=40)
+    )
+    # Reuses directly when draft key is present.
+    reused, _ = spec._build_drafter_attn_metadata(
+        draft_batch, {"mtp.layers.0.attn": "target_draft"}, {}
+    )
+    assert reused == {"mtp.layers.0.attn": "target_draft"}
+    assert len(spec_rebuild_calls) == 0
+    # Rebuilds when target returned L20..39-only boundary-skip metadata.
+    rebuilt, _ = spec._build_drafter_attn_metadata(draft_batch, dec_meta, {})
+    assert rebuilt == {"mtp.layers.0.attn": "rebuilt_draft"}
+    assert len(spec_rebuild_calls) == 1
+
+
+def test_inner_cudagraph_capture_sizes_single_source_of_truth():
+    """`DeepseekV41ModelState.inner_cudagraph_capture_sizes()` aggregates exact
+    capture sizes from inner graph managers without duplicating magic tables."""
+    state = DeepseekV41ModelState.__new__(DeepseekV41ModelState)
+    state.replay_cudagraphs = []
+    state.boundary_encoder_cudagraphs = [
+        cast(
+            Any,
+            SimpleNamespace(
+                capture_sizes=(16, 64, 128),
+                compilation_config=SimpleNamespace(
+                    cudagraph_capture_sizes=[16, 64, 128]
+                ),
+            ),
+        )
+    ]
+    state.boundary_decoder_cudagraphs = [
+        cast(
+            Any,
+            SimpleNamespace(
+                capture_sizes=(64, 128, 160, 192, 256, 384),
+                compilation_config=SimpleNamespace(
+                    cudagraph_capture_sizes=[64, 128, 160, 192, 256, 384]
+                ),
+            ),
+        )
+    ]
+    assert state.inner_cudagraph_capture_sizes() == (16, 64, 128, 160, 192, 256, 384)
+
+
+def test_scheduler_adaptive_replay_budget_sweet_spot_and_floor():
+    """Verifies adaptive replay token budget (#279):
+    - Idle (`N_dec == 0`): replay is uncapped (full 128-token boundary replay).
+    - Mid-C (`N_dec == 48` with `target=160, max=128, min=64`): caps replay at
+      `160 - 48 = 112` so mixed step stays at `48 + 112 == 160` rows.
+    - High-C (`N_dec == 128` with `target=160, max=128, min=64`): enforces
+      `min_floor=64` so replay never starves (`128 + 64 == 192`).
+    """
+
+    def _run_scenario(num_decodes: int) -> tuple[int, int, list[dict[str, int]]]:
+        conn = _FakeBoundaryConnector(loaded_groups=(0, 1, 3), async_load=True)
+        sched = _make_dsv41_scheduler(
+            connector=conn,
+            max_replay_tokens_per_step=128,
+            replay_target_total_tokens=160,
+            min_replay_tokens_per_step=64,
+            max_num_inflight_kv_loads=8,
+            max_num_seqs=256,
+        )
+        # Seed `num_decodes` running decode requests (1 token each per step).
+        for i in range(num_decodes):
+            d_req = _make_req(f"dec_{i}", 16)
+            conn.per_req_matched[d_req.request_id] = 0
+            sched.add_request(d_req)
+        if num_decodes > 0:
+            sched.schedule()
+            for r in sched.running:
+                r.append_output_token_ids(1)
+                r.num_in_flight_tokens = 0
+            assert len(sched.running) == num_decodes
+            assert all(not r.is_prefill_chunk for r in sched.running)
+
+        # Two arriving 128-token boundary-replay requests (total demand 256).
+        r0 = _make_req("rep_0", 512)
+        r1 = _make_req("rep_1", 512)
+        sched.add_request(r0)
+        sched.add_request(r1)
+        sched.schedule()
+        for r in sched.running:
+            if not r.is_prefill_chunk:
+                r.append_output_token_ids(1)
+            r.num_in_flight_tokens = 0
+        sched.finished_recving_kv_req_ids.update({r0.request_id, r1.request_id})
+
+        step_rep_toks: list[int] = []
+        step_by_req: list[dict[str, int]] = []
+        for _ in range(2):
+            out = sched.schedule()
+            dec_toks = sum(
+                toks
+                for rid, toks in out.num_scheduled_tokens.items()
+                if rid.startswith("dec_")
+            )
+            rep_toks = sum(
+                toks
+                for rid, toks in out.num_scheduled_tokens.items()
+                if rid.startswith("rep_") and toks > 1
+            )
+            assert dec_toks == num_decodes
+            step_rep_toks.append(rep_toks)
+            step_by_req.append(dict(out.num_scheduled_tokens))
+            for r in sched.running:
+                if not r.is_prefill_chunk:
+                    r.append_output_token_ids(1)
+                r.num_in_flight_tokens = 0
+        return step_rep_toks[0], step_rep_toks[1], step_by_req
+
+    # Idle: uncapped (both 128-token replay requests run in full on step 1 = 256).
+    assert _run_scenario(0)[0] == 256
+    # Low C (N_dec=16): min(128, max(64, 160 - 16)) = 128 (step 1: rep_0=128;
+    # step 2: rep_0 is now decoding so N_dec=17 -> budget still 128 -> rep_1=128).
+    assert _run_scenario(16)[:2] == (128, 128)
+    # Mid C (N_dec=48): min(128, max(64, 160 - 48)) = 112 per step -> step 1 runs
+    # 112 of rep_0; step 2 runs remaining 16 of running rep_0 + 96 of waiting rep_1.
+    s1, s2, by_req = _run_scenario(48)
+    assert (s1, s2) == (112, 112)
+    assert by_req[1]["rep_0"] == 16
+    assert by_req[1]["rep_1"] == 96
+    # High C (N_dec=128): min(128, max(64, 160 - 128)) = 64 (min_floor, no starvation).
+    assert _run_scenario(128)[:2] == (64, 64)

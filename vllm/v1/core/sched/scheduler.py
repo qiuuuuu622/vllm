@@ -10,6 +10,7 @@ from math import lcm
 from typing import Any, NamedTuple
 
 from vllm.config import KVEventsConfig, VllmConfig
+from vllm.config.kv_transfer import Dsv41ReplayBudget
 from vllm.distributed.aux_output_connector.connector import (
     create_aux_output_scheduler_connector,
 )
@@ -418,8 +419,8 @@ class Scheduler(SchedulerInterface):
             if has_encoder_boundary_transfer
             else ()
         )
-        self.max_replay_tokens_per_step: int | None = (
-            vllm_config.kv_transfer_config.get_dsv41_max_replay_tokens_per_step()
+        self.replay_budget: Dsv41ReplayBudget | None = (
+            vllm_config.kv_transfer_config.get_dsv41_replay_budget()
             if vllm_config.kv_transfer_config is not None
             else None
         )
@@ -996,12 +997,16 @@ class Scheduler(SchedulerInterface):
         # First, schedule the RUNNING requests.
         max_num_partial_prefills = self.scheduler_config.max_num_partial_prefills
         num_scheduled_partial_prefills = 0
-        has_running_decode = any(not req.is_prefill_chunk for req in self.running)
-        replay_token_budget: int | None = (
-            self.max_replay_tokens_per_step
-            if self.max_replay_tokens_per_step is not None and has_running_decode
-            else None
-        )
+        replay_token_budget: int | None = None
+        if self.replay_budget is not None:
+            if self.replay_budget.target_total_tokens is not None:
+                replay_token_budget = self.replay_budget.step_budget(
+                    self._planned_running_decode_tokens()
+                )
+            elif any(not req.is_prefill_chunk for req in self.running):
+                replay_token_budget = self.replay_budget.max_tokens_per_step
+        scheduled_decode_tokens = 0
+        scheduled_running_replay_tokens = 0
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
             request = self.running[req_index]
@@ -1255,8 +1260,11 @@ class Scheduler(SchedulerInterface):
             prefill_scheduled |= request.is_prefill_chunk
             if request.is_prefill_chunk:
                 num_scheduled_partial_prefills += 1
+            else:
+                scheduled_decode_tokens += num_new_tokens
             if replay_token_budget is not None and is_running_replay:
                 replay_token_budget -= num_new_tokens
+                scheduled_running_replay_tokens += num_new_tokens
             request_id = request.request_id
             req_to_new_blocks[request_id] = new_blocks
             num_scheduled_tokens[request_id] = num_new_tokens
@@ -1308,6 +1316,17 @@ class Scheduler(SchedulerInterface):
                 if req.lora_request and req.lora_request.lora_int_id > 0
             )
             assert len(scheduled_loras) <= self.lora_config.max_loras
+
+        if (
+            self.replay_budget is not None
+            and self.replay_budget.target_total_tokens is not None
+        ):
+            exact_budget = self.replay_budget.step_budget(scheduled_decode_tokens)
+            replay_token_budget = (
+                max(0, exact_budget - scheduled_running_replay_tokens)
+                if exact_budget is not None
+                else None
+            )
 
         # Next, schedule the WAITING requests.
         if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
@@ -4056,6 +4075,28 @@ class Scheduler(SchedulerInterface):
             and not self._needs_no_more_steps(r)
             for r in self.running
         )
+
+    def _planned_running_decode_tokens(self) -> int:
+        """Estimate decode tokens eligible to schedule from `self.running`."""
+        total = 0
+        for req in self.running:
+            if (
+                req.is_prefill_chunk
+                or self._needs_no_more_steps(req)
+                or self.current_step < req.next_decode_eligible_step
+            ):
+                continue
+            num_new_tokens = min(
+                req.num_tokens_with_spec
+                + req.num_output_placeholders
+                - req.num_computed_tokens,
+                self.max_model_len
+                - req.num_computed_tokens
+                - self.num_sampled_tokens_per_step,
+            )
+            if num_new_tokens > 0:
+                total += num_new_tokens
+        return total
 
     def should_schedule(self) -> bool:
         return self._idle_step is None and self.has_requests()

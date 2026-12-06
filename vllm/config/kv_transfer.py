@@ -3,7 +3,8 @@
 
 import enum
 import uuid
-from dataclasses import field
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
 from typing import Any, Literal, get_args
 
 from vllm.config.utils import CompileFactors, config
@@ -13,6 +14,46 @@ KVConsumer = Literal["kv_consumer", "kv_both"]
 KVRole = Literal[KVProducer, KVConsumer]
 
 _NIXL_PULL_CONNECTORS = ("NixlConnector", "NixlPullConnector")
+
+
+@dataclass(frozen=True)
+class Dsv41ReplayBudget:
+    """Per-step replay token budget when co-running with Decode requests."""
+
+    max_tokens_per_step: int | None = None
+    target_total_tokens: int | None = None
+    min_tokens_per_step: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.min_tokens_per_step is not None and self.target_total_tokens is None:
+            raise ValueError(
+                "dsv41_min_replay_tokens_per_step requires "
+                "dsv41_replay_target_total_tokens."
+            )
+        if (
+            self.min_tokens_per_step is not None
+            and self.max_tokens_per_step is not None
+            and self.min_tokens_per_step > self.max_tokens_per_step
+        ):
+            raise ValueError(
+                "dsv41_min_replay_tokens_per_step "
+                f"({self.min_tokens_per_step}) must not exceed "
+                f"dsv41_max_replay_tokens_per_step ({self.max_tokens_per_step})."
+            )
+
+    def step_budget(self, num_decode_tokens: int) -> int | None:
+        """Compute the step's replay token cap given `num_decode_tokens`
+        co-running Decode tokens; returns None when idle (`num_decode_tokens <= 0`)."""
+        if num_decode_tokens <= 0:
+            return None
+        budget = self.max_tokens_per_step
+        if self.target_total_tokens is not None:
+            floor = (
+                self.min_tokens_per_step if self.min_tokens_per_step is not None else 1
+            )
+            adaptive = max(floor, self.target_total_tokens - num_decode_tokens)
+            budget = adaptive if budget is None else min(budget, adaptive)
+        return budget
 
 
 def dsv41_encoder_only_boundary_layer(hf_config: Any) -> int:
@@ -219,33 +260,78 @@ class KVTransferConfig:
     def get_from_extra_config(self, key, default) -> Any:
         return self.kv_connector_extra_config.get(key, default)
 
+    def _iter_extra_config_values(self, key: str) -> list[Any]:
+        values: list[Any] = []
+        if key in self.kv_connector_extra_config:
+            values.append(self.kv_connector_extra_config[key])
+        if self.kv_connector == "MultiConnector":
+            for child in self.kv_connector_extra_config.get("connectors", []):
+                extra = child.get("kv_connector_extra_config", {})
+                if key in extra:
+                    values.append(extra[key])
+        return [v for v in values if v is not None]
+
+    def _get_positive_int_extra_config(
+        self, key: str, *, combine: Callable[[Iterable[int]], int] = min
+    ) -> int | None:
+        values = self._iter_extra_config_values(key)
+        if not values:
+            return None
+        parsed: list[int] = []
+        for v in values:
+            if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+                raise ValueError(f"{key} must be a positive integer, got {v!r}.")
+            parsed.append(v)
+        return combine(parsed)
+
     def get_dsv41_max_replay_tokens_per_step(self) -> int | None:
         """Optional per-step aggregate replay token cap during co-running Decode
         steps (e.g. `{"dsv41_max_replay_tokens_per_step": 32}`), preventing
         multi-arrival replay pileups while keeping idle single-request TTFT
         uncapped."""
-        values: list[Any] = []
-        if "dsv41_max_replay_tokens_per_step" in self.kv_connector_extra_config:
-            values.append(
-                self.kv_connector_extra_config["dsv41_max_replay_tokens_per_step"]
-            )
-        if self.kv_connector == "MultiConnector":
-            for child in self.kv_connector_extra_config.get("connectors", []):
-                extra = child.get("kv_connector_extra_config", {})
-                if "dsv41_max_replay_tokens_per_step" in extra:
-                    values.append(extra["dsv41_max_replay_tokens_per_step"])
-        non_none = [v for v in values if v is not None]
-        if not non_none:
+        return self._get_positive_int_extra_config("dsv41_max_replay_tokens_per_step")
+
+    def get_dsv41_replay_budget(self) -> Dsv41ReplayBudget | None:
+        """Optional static or adaptive per-step replay token budget for
+        co-running Decode steps."""
+        max_tokens = self.get_dsv41_max_replay_tokens_per_step()
+        target_total = self._get_positive_int_extra_config(
+            "dsv41_replay_target_total_tokens"
+        )
+        min_tokens = self._get_positive_int_extra_config(
+            "dsv41_min_replay_tokens_per_step", combine=max
+        )
+        if max_tokens is None and target_total is None and min_tokens is None:
             return None
-        parsed: list[int] = []
-        for v in non_none:
-            if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+        return Dsv41ReplayBudget(
+            max_tokens_per_step=max_tokens,
+            target_total_tokens=target_total,
+            min_tokens_per_step=min_tokens,
+        )
+
+    def get_dsv41_boundary_decoder_cudagraph_sizes(self) -> tuple[int, ...] | None:
+        """Optional explicit PIECEWISE CUDA graph capture sizes for the
+        DeepSeek-V4.1 boundary-skip decoder subgraph (`L20..39`)."""
+        values = self._iter_extra_config_values(
+            "dsv41_boundary_decoder_cudagraph_sizes"
+        )
+        if not values:
+            return None
+        sizes: set[int] = set()
+        for raw in values:
+            if not isinstance(raw, (list, tuple)) or not raw:
                 raise ValueError(
-                    "dsv41_max_replay_tokens_per_step must be a positive integer, "
-                    f"got {v!r}."
+                    "dsv41_boundary_decoder_cudagraph_sizes must be a non-empty "
+                    f"sequence of positive integers, got {raw!r}."
                 )
-            parsed.append(v)
-        return min(parsed)
+            for item in raw:
+                if isinstance(item, bool) or not isinstance(item, int) or item < 1:
+                    raise ValueError(
+                        "dsv41_boundary_decoder_cudagraph_sizes entries must be "
+                        f"positive integers, got {item!r}."
+                    )
+                sizes.add(item)
+        return tuple(sorted(sizes))
 
     def uses_custom_mem_pool(self) -> bool:
         """Whether a connector allocates the KV cache from its own memory pool

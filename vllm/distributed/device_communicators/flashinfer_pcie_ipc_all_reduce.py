@@ -1354,7 +1354,20 @@ def warmup_flashinfer_pcie_ipc(worker: "Worker") -> None:
     if not comms:
         return
 
-    capture_sizes = worker.vllm_config.compilation_config.cudagraph_capture_sizes
+    runner = worker.model_runner
+    base_capture_sizes = worker.vllm_config.compilation_config.cudagraph_capture_sizes
+    model_state = getattr(runner, "model_state", None)
+    inner_capture_sizes = (
+        model_state.inner_cudagraph_capture_sizes()
+        if model_state is not None
+        and hasattr(model_state, "inner_cudagraph_capture_sizes")
+        else ()
+    )
+    capture_sizes = (
+        sorted({*(base_capture_sizes or ()), *inner_capture_sizes})
+        if inner_capture_sizes
+        else base_capture_sizes
+    )
     if not capture_sizes:
         return
 
@@ -1365,7 +1378,6 @@ def warmup_flashinfer_pcie_ipc(worker: "Worker") -> None:
     tune_dir.mkdir(parents=True, exist_ok=True)
     ranks = "-".join(str(rank) for rank in tp_group.ranks)
     dtype = worker.model_config.dtype
-    runner = worker.model_runner
     # The draft model of speculative decoding runs collectives too.
     draft = getattr(getattr(runner, "speculator", None), "model", None)
     models = [runner.model]
