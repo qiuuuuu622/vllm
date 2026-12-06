@@ -2279,3 +2279,163 @@ def test_boundary_cache_registers_tp_all_gather_width_and_routes_dim_neg1() -> N
     got = comm.all_gather(shards[0], dim=-1)
     torch.testing.assert_close(got, torch.cat(shards, dim=-1), rtol=0, atol=0)
     comm.pynccl_comm.all_gather.assert_not_called()
+
+
+def test_select_pcie_ipc_tune_batches_thins_dense_ladder_and_tp8_bounds() -> None:
+    dense_decode = (
+        1,
+        2,
+        4,
+        8,
+        12,
+        16,
+        20,
+        24,
+        28,
+        32,
+        36,
+        40,
+        44,
+        48,
+        52,
+        56,
+        60,
+        64,
+        72,
+        80,
+        96,
+        112,
+        128,
+        160,
+        192,
+    )
+    assert len(dense_decode) == 25
+
+    thinned_tp8 = pcie_ipc._select_pcie_ipc_tune_batches(
+        dense_decode, hidden_dim=5120, dtype=torch.bfloat16, world_size=8
+    )
+    assert len(thinned_tp8) <= 14
+    assert thinned_tp8[0] == dense_decode[0]
+    assert thinned_tp8[-1] == dense_decode[-1]
+    assert set(thinned_tp8) <= set(dense_decode)
+    # 5120 * 2 = 10 KiB/row -> 256 KiB starts at 26 rows (first >= 26 is 28),
+    # 480 KiB starts at 48 rows (exact 48).
+    assert 28 in thinned_tp8
+    assert 48 in thinned_tp8
+
+    # Floor mapping must never map a >= 256 KiB or >= 480 KiB capture size below
+    # its TP8 policy threshold.
+    row_bytes = 5120 * torch.bfloat16.itemsize
+    for batch in dense_decode:
+        bucket = max(t for t in thinned_tp8 if t <= batch)
+        if batch * row_bytes >= pcie_ipc._PCIE_IPC_TP8_STAGED_SCREEN_BYTES:
+            assert bucket * row_bytes >= pcie_ipc._PCIE_IPC_TP8_STAGED_SCREEN_BYTES
+        if batch * row_bytes >= pcie_ipc._PCIE_IPC_TP8_STAGED_RING_ONLY_BYTES:
+            assert bucket * row_bytes >= pcie_ipc._PCIE_IPC_TP8_STAGED_RING_ONLY_BYTES
+
+    # Even when exact 48 is absent, the first batch >= 480 KiB (52) is preserved
+    # so 52/56/60 never floor-map to a < 480 KiB STAGED bucket.
+    without_48 = tuple(b for b in dense_decode if b != 48)
+    thinned_no_48 = pcie_ipc._select_pcie_ipc_tune_batches(
+        without_48, hidden_dim=5120, dtype=torch.bfloat16, world_size=8
+    )
+    assert 28 in thinned_no_48
+    assert 52 in thinned_no_48
+    for batch in without_48:
+        bucket = max(t for t in thinned_no_48 if t <= batch)
+        if batch * row_bytes >= pcie_ipc._PCIE_IPC_TP8_STAGED_RING_ONLY_BYTES:
+            assert bucket * row_bytes >= pcie_ipc._PCIE_IPC_TP8_STAGED_RING_ONLY_BYTES
+
+    # Non-TP8 does not add TP8-only STAGED screen boundaries.
+    thinned_tp4 = pcie_ipc._select_pcie_ipc_tune_batches(
+        dense_decode, hidden_dim=5120, dtype=torch.bfloat16, world_size=4
+    )
+    assert 28 not in thinned_tp4
+    assert thinned_tp4[0] == dense_decode[0]
+    assert thinned_tp4[-1] == dense_decode[-1]
+
+
+def test_setup_passes_thinned_tune_batches_while_preparing_all_shapes_and_calibrating(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    dense_decode = [
+        1,
+        2,
+        4,
+        8,
+        12,
+        16,
+        20,
+        24,
+        28,
+        32,
+        36,
+        40,
+        44,
+        48,
+        52,
+        56,
+        60,
+        64,
+        72,
+        80,
+        96,
+        112,
+        128,
+        160,
+        192,
+    ]
+    monkeypatch.setattr(torch.accelerator, "synchronize", Mock())
+    workspace = Mock(supports=Mock(return_value=True))
+    latency_us: dict[str, float] = {}
+    # Crossover sits at non-anchor dense row 112 for width=5120.
+    workspace.all_reduce.side_effect = lambda inp, out=None: latency_us.__setitem__(
+        "last", 50.0 if inp.shape[0] <= 112 else 150.0
+    )
+    ws_ctor = Mock(return_value=workspace)
+    monkeypatch.setattr(
+        pcie_ipc,
+        "flashinfer_comm",
+        SimpleNamespace(PcieIpcAllReduceWorkspace=ws_ctor),
+    )
+    pynccl = Mock(disabled=False)
+    pynccl.all_reduce.side_effect = lambda inp, out: latency_us.__setitem__(
+        "last", 100.0
+    )
+
+    def timer(fn, _dev):
+        fn()
+        return latency_us["last"]
+
+    comm = _uninitialized_comm()
+    comm.world_size = 8
+    comm.device = torch.device("cpu")
+    comm.setup(
+        hidden_dim=5120,
+        dtype=torch.bfloat16,
+        capture_sizes=dense_decode,
+        tune_cache=tmp_path / "pcie_ipc_allreduce_tp_dense.json",
+        widths=[1024, 5120, 25600],
+        pynccl_comm=pynccl,
+        envelope_timer=timer,
+    )
+
+    tune_batches = ws_ctor.call_args.kwargs["tune_batches"]
+    assert len(tune_batches) <= 14
+    assert 28 in tune_batches
+    assert 48 in tune_batches
+    assert tune_batches[0] == 1 and tune_batches[-1] == 192
+
+    # workspace.prepare still covers every exact (batch, width) shape.
+    max_numel = 192 * 5120
+    expected_shapes = [
+        (batch, width)
+        for width in (1024, 5120, 25600)
+        for batch in dense_decode
+        if batch * width <= max_numel
+    ]
+    workspace.prepare.assert_called_once_with(expected_shapes, dtype=torch.bfloat16)
+    assert comm._prepared_shapes == set(expected_shapes)
+
+    # Envelope calibration still uses full dense ar_batches and finds exact row 112.
+    assert comm.ar_max_rows[5120] == 112

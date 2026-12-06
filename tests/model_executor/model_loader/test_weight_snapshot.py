@@ -4,6 +4,7 @@
 import errno
 import os
 import shutil
+import threading
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
@@ -45,7 +46,8 @@ class OneRank:
         self.peer_needs = peer_needs
 
     def all(self, ok: bool) -> bool:
-        return ok and (self.peer_ok.pop(0) if self.peer_ok else True)
+        peer = self.peer_ok.pop(0) if self.peer_ok else True
+        return ok and peer
 
     def gather(self, item):
         file_system, _ = item
@@ -320,10 +322,198 @@ def test_full_disk_leaves_no_snapshot_and_keeps_serving(tmp_path, monkeypatch):
 
 def test_ranks_publish_together(tmp_path):
     state = _state(a=torch.arange(16, dtype=torch.int64))
-    # Every rank planned, another rank failed to write: nothing is published.
-    path, saved = _save(tmp_path, "one", state, OneRank(peer_ok=(True, False)))
+    # Every rank locks and plans, another rank fails to write: nothing is published.
+    ranks = OneRank(peer_ok=(True, True, False, True, False))
+    path, saved = _save(tmp_path, "one", state, ranks)
     assert saved is None and not path.exists()
+    assert not ranks.peer_ok
     assert _files(tmp_path) == []
+
+
+def test_save_snapshot_concurrent_callers_single_writer(tmp_path, monkeypatch):
+    weight = torch.arange(128, dtype=torch.float32)
+    state = _state(a=weight, b=torch.ones(16, dtype=torch.bfloat16))
+    path = tmp_path / "target" / "shared-rank0.json"
+
+    writer_in_blob = threading.Event()
+    release_writer = threading.Event()
+    real_write_blob = weight_snapshot_save._write_blob
+    real_digests = weight_snapshot_save._digests
+    write_calls = 0
+    digest_calls = 0
+
+    def tracked_digests(tensors):
+        nonlocal digest_calls
+        digest_calls += 1
+        return real_digests(tensors)
+
+    def blocking_write_blob(root, digest, tensor, staging, created):
+        nonlocal write_calls
+        write_calls += 1
+        if write_calls == 1:
+            writer_in_blob.set()
+            assert release_writer.wait(timeout=5.0)
+        return real_write_blob(root, digest, tensor, staging, created)
+
+    monkeypatch.setattr(weight_snapshot_save, "_digests", tracked_digests)
+    monkeypatch.setattr(weight_snapshot_save, "_write_blob", blocking_write_blob)
+
+    results: list[weight_snapshot_save.SavedSnapshot | None] = [None, None]
+    errors: list[BaseException] = []
+
+    def run_caller(idx: int) -> None:
+        try:
+            results[idx] = save_snapshot(path, state, {}, {"name": "shared"}, OneRank())
+        except BaseException as exc:
+            errors.append(exc)
+
+    t0 = threading.Thread(target=run_caller, args=(0,))
+    t0.start()
+    assert writer_in_blob.wait(timeout=5.0)
+
+    # Second caller arrives while the first holds the per-rank lock: skips immediately.
+    t1 = threading.Thread(target=run_caller, args=(1,))
+    t1.start()
+    t1.join(timeout=5.0)
+    assert not t1.is_alive()
+    assert results[1] is None
+
+    release_writer.set()
+    t0.join(timeout=5.0)
+    assert not t0.is_alive()
+    assert not errors
+
+    assert results[0] is not None
+    assert results[0].written == sum(t.nbytes for t in state.tensors.values())
+    assert digest_calls == 1
+    assert write_calls == len(state.tensors)
+
+    manifest = read_manifest(path)
+    restored = [torch.zeros_like(t) for t in state.tensors.values()]
+    load_blobs(tmp_path, manifest, restored)
+    for got, want in zip(restored, state.tensors.values()):
+        assert torch.equal(got, want)
+    assert not any(p.name.startswith(".save-") for p in (tmp_path / "target").iterdir())
+
+
+def test_save_snapshot_concurrent_multi_rank_replicas_no_split_brain(tmp_path):
+    """Two concurrent 2-rank replicas targeting the same snapshot directory
+    elect exactly one writer via rank 0 without splitting per-rank locks."""
+
+    class LocalGroup:
+        def __init__(self, size: int) -> None:
+            self._barrier = threading.Barrier(size)
+            self._lock = threading.Lock()
+            self._votes: list[bool] = []
+            self._items: list[Any] = []
+
+        def all(self, ok: bool) -> bool:
+            with self._lock:
+                self._votes.append(ok)
+            self._barrier.wait()
+            result = all(self._votes)
+            self._barrier.wait()
+            with self._lock:
+                self._votes.clear()
+            self._barrier.wait()
+            return result
+
+        def gather(self, item: Any) -> list[Any]:
+            with self._lock:
+                self._items.append(item)
+            self._barrier.wait()
+            result = list(self._items)
+            self._barrier.wait()
+            with self._lock:
+                self._items.clear()
+            self._barrier.wait()
+            return result
+
+    start_barrier = threading.Barrier(4)
+    groups = [LocalGroup(2), LocalGroup(2)]
+    states = [
+        _state(w=torch.arange(64, dtype=torch.int32)),
+        _state(w=torch.arange(64, 128, dtype=torch.int32)),
+    ]
+    paths = [
+        tmp_path / "target" / "replica-rank0.json",
+        tmp_path / "target" / "replica-rank1.json",
+    ]
+    results: list[list[weight_snapshot_save.SavedSnapshot | None]] = [
+        [None, None],
+        [None, None],
+    ]
+    errors: list[BaseException] = []
+
+    def worker(replica: int, rank: int) -> None:
+        try:
+            start_barrier.wait()
+            results[replica][rank] = save_snapshot(
+                paths[rank],
+                states[rank],
+                {},
+                {"name": "replica"},
+                groups[replica],
+            )
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=worker, args=(rep, rank))
+        for rep in range(2)
+        for rank in range(2)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10.0)
+        assert not t.is_alive()
+    assert not errors
+
+    saved_replicas = [all(r is not None for r in rep_res) for rep_res in results]
+    skipped_replicas = [all(r is None for r in rep_res) for rep_res in results]
+    assert sum(saved_replicas) == 1
+    assert sum(skipped_replicas) == 1
+    for path in paths:
+        assert read_manifest(path).name == path.stem
+
+
+def test_save_snapshot_skips_when_manifest_already_exists(tmp_path, monkeypatch):
+    state = _state(a=torch.arange(32, dtype=torch.float32))
+    path, first = _save(tmp_path, "existing", state)
+    assert first is not None
+
+    monkeypatch.setattr(
+        weight_snapshot_save,
+        "_digests",
+        lambda *a, **kw: (_ for _ in ()).throw(
+            AssertionError("_digests must not run when manifest is already usable")
+        ),
+    )
+    monkeypatch.setattr(
+        weight_snapshot_save,
+        "_write_blob",
+        lambda *a, **kw: (_ for _ in ()).throw(
+            AssertionError("_write_blob must not run when manifest is already usable")
+        ),
+    )
+
+    second = save_snapshot(path, state, {}, {"name": "existing"}, OneRank())
+    assert second is None
+    assert read_manifest(path).name == "existing-rank0"
+
+    # Partial recovery: if another rank lacks a usable manifest, this rank still
+    # participates rather than skipping.
+    monkeypatch.undo()
+    repaired = save_snapshot(
+        path,
+        state,
+        {},
+        {"name": "existing"},
+        OneRank(peer_ok=(True, True, False, True, True)),
+    )
+    assert repaired is not None
+    assert repaired.written == 0
 
 
 def test_space_check_skips_without_writing(tmp_path, monkeypatch, caplog_vllm):
