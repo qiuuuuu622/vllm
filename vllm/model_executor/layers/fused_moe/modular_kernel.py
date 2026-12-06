@@ -188,6 +188,11 @@ class ExpertTokensMetadata:
 class TopKWeightAndReduce(ABC):
     """An abstract base class for weight application and reduction implementations."""
 
+    def is_noop(self) -> bool:
+        """Whether `apply()` leaves an already-finalized `output` untouched
+        when `output is fused_expert_output`."""
+        return False
+
     @abstractmethod
     def apply(
         self,
@@ -347,6 +352,11 @@ class FusedMoEPrepareAndFinalize(ABC):
     def supports_prequantized_input(self) -> bool:
         """Whether `prepare` takes an input its caller quantized, passed with
         its scales as `a1_scale`, and hands both to the experts as they are."""
+        return False
+
+    def supports_accumulate_into_output(self) -> bool:
+        """Whether `prepare` and `finalize` preserve a caller-provided `output`
+        buffer in place (1:1 token mapping with no dispatch/combine overwrite)."""
         return False
 
 
@@ -953,6 +963,12 @@ class FusedMoEExperts(ABC):
         """
         return False
 
+    def supports_accumulate_into_output(self) -> bool:
+        """Whether `apply()` accepts `accumulate_output=True` to add routed
+        outputs directly into a caller-provided `output` tensor without zeroing
+        or overwriting its existing contents."""
+        return False
+
 
 class FusedMoEExpertsModular(FusedMoEExperts):
     """An abstract base class for the [Permute-Experts-Unpermute] step described
@@ -1256,6 +1272,17 @@ class FusedMoEExpertsMonolithic(FusedMoEExperts):
 ################################################################################
 
 
+def _tensors_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Return True if two contiguous tensors on the same device share any bytes."""
+    if a.numel() == 0 or b.numel() == 0 or a.device != b.device:
+        return False
+    a_start = a.data_ptr()
+    b_start = b.data_ptr()
+    a_end = a_start + a.numel() * a.element_size()
+    b_end = b_start + b.numel() * b.element_size()
+    return a_start < b_end and b_start < a_end
+
+
 @final
 class FusedMoEKernelModularImpl:
     def __init__(
@@ -1532,6 +1559,7 @@ class FusedMoEKernelModularImpl:
         expert_tokens_meta: ExpertTokensMetadata | None,
         output_alias: torch.Tensor | None = None,
         a1q_scale2: torch.Tensor | None = None,
+        accumulate_output: bool = False,
     ) -> torch.Tensor | UnfinalizedMoEOutput:
         _, M_full, N, K, top_k = self.fused_experts.moe_problem_size(
             a1q, w1, w2, topk_ids
@@ -1548,7 +1576,15 @@ class FusedMoEKernelModularImpl:
                 if output_alias is not None
                 else self.fused_experts.output_hidden_dim(a1q.size(-1))
             )
-            return a1q.new_empty((*a1q.shape[:-1], out_dim), dtype=in_dtype)
+            expected_empty_shape = (*a1q.shape[:-1], out_dim)
+            if (
+                output_alias is not None
+                and output_alias.shape == expected_empty_shape
+                and output_alias.dtype == in_dtype
+                and output_alias.device == a1q.device
+            ):
+                return output_alias
+            return a1q.new_empty(expected_empty_shape, dtype=in_dtype)
 
         workspace13, workspace2, fused_out, fused_out_is_specialized = (
             self._allocate_buffers(
@@ -1575,11 +1611,30 @@ class FusedMoEKernelModularImpl:
             and output_alias.is_contiguous()
         )
 
-        # If caller's output buffer already matches fused_out shape/dtype, alias
-        # to skip the redundant copy in TopKWeightAndReduceNoOP.apply downstream.
-        # This eliminates ~94% of __amd_rocclr_copyBuffer events (Copy 2 of the
-        # double-copy MoE write-back path).
-        if current_platform.is_rocm():
+        if accumulate_output:
+            if not self.fused_experts.supports_accumulate_into_output():
+                raise ValueError(
+                    f"{type(self.fused_experts).__name__} does not support "
+                    "accumulate_output=True."
+                )
+            if not use_output_alias or output_alias is None:
+                raise ValueError(
+                    "accumulate_output=True requires a contiguous output "
+                    "buffer matching fused_out shape/dtype/device."
+                )
+            if _tensors_overlap(output_alias, workspace13) or _tensors_overlap(
+                output_alias, workspace2
+            ):
+                raise ValueError(
+                    "accumulate_output=True requires output storage disjoint "
+                    "from workspace13 and workspace2."
+                )
+            fused_out = output_alias
+        elif current_platform.is_rocm():
+            # If caller's output buffer already matches fused_out shape/dtype,
+            # alias to skip the redundant copy in TopKWeightAndReduceNoOP.apply
+            # downstream. This eliminates ~94% of __amd_rocclr_copyBuffer events
+            # (Copy 2 of the double-copy MoE write-back path).
             from vllm._aiter_ops import rocm_aiter_ops
 
             if use_output_alias and rocm_aiter_ops.is_fused_moe_enabled():
@@ -1590,6 +1645,8 @@ class FusedMoEKernelModularImpl:
         extra_kwargs: dict[str, Any] = {}
         if a1q_scale2 is not None:
             extra_kwargs["a1q_scale2"] = a1q_scale2
+        if accumulate_output:
+            extra_kwargs["accumulate_output"] = True
         unfinalized = self.fused_experts.apply(
             output=fused_out,
             hidden_states=a1q,
@@ -1733,6 +1790,17 @@ class FusedMoEKernelModularImpl:
             return None
         return self.fused_experts.input_quant_key()
 
+    def supports_accumulate_into_output(self) -> bool:
+        """Whether this modular kernel can accumulate routed outputs directly
+        into a caller-provided `output` tensor in place."""
+        return (
+            self.fused_experts.supports_accumulate_into_output()
+            and self.prepare_finalize.supports_accumulate_into_output()
+            and not self.prepare_finalize.output_is_reduced()
+            and not self.prepare_finalize.supports_async()
+            and self.fused_experts.finalize_weight_and_reduce_impl().is_noop()
+        )
+
     def apply(
         self,
         hidden_states: torch.Tensor | QuantizedActivation,
@@ -1747,6 +1815,8 @@ class FusedMoEKernelModularImpl:
         shared_experts: SharedExperts | None = None,
         shared_experts_input: SharedExpertsInput | None = None,
         eplb_state: "EplbLayerState | None" = None,
+        output: torch.Tensor | None = None,
+        accumulate_output: bool = False,
     ) -> torch.Tensor | UnfinalizedMoEOutput:
         """This function computes a Mixture of Experts (MoE) layer using two sets
         of weights, w1 and w2, and top-k gating mechanism.
@@ -1777,6 +1847,10 @@ class FusedMoEKernelModularImpl:
                 pre-quantized activation.
             eplb_state (Optional[EplbLayerState]): Layer EPLB state forwarded
                 to prepare when the backend supports fused EPLB mapping.
+            output (Optional[torch.Tensor]): Optional pre-allocated contiguous
+                output buffer written in place instead of allocating a new one.
+            accumulate_output (bool): When True, accumulate routed outputs
+                directly into `output` without zeroing it first.
 
         Returns:
             torch.Tensor: The output tensor after applying the MoE layer, or
@@ -1801,10 +1875,33 @@ class FusedMoEKernelModularImpl:
         else:
             a1, in_dtype = hidden_states, hidden_states.dtype
             in_hidden_dim = a1.size(-1)
-        output = a1.new_empty(
-            (*a1.shape[:-1], self.fused_experts.output_hidden_dim(in_hidden_dim)),
-            dtype=in_dtype,
+        expected_out_shape = (
+            *a1.shape[:-1],
+            self.fused_experts.output_hidden_dim(in_hidden_dim),
         )
+        if accumulate_output:
+            if not self.supports_accumulate_into_output():
+                raise ValueError(
+                    f"{type(self.fused_experts).__name__} with "
+                    f"{type(self.prepare_finalize).__name__} does not support "
+                    "accumulate_output=True."
+                )
+            if output is None:
+                raise ValueError("accumulate_output=True requires an output tensor.")
+        if output is None:
+            output = a1.new_empty(expected_out_shape, dtype=in_dtype)
+        elif (
+            output.shape != expected_out_shape
+            or output.dtype != in_dtype
+            or output.device != a1.device
+            or not output.is_contiguous()
+        ):
+            raise ValueError(
+                "Caller-provided output buffer must be contiguous with shape "
+                f"{expected_out_shape}, dtype {in_dtype}, device {a1.device}; "
+                f"got shape {tuple(output.shape)}, dtype {output.dtype}, "
+                f"device {output.device}, contiguous={output.is_contiguous()}."
+            )
 
         local_num_experts = w1.shape[0]
         if global_num_experts == -1:
@@ -1854,6 +1951,7 @@ class FusedMoEKernelModularImpl:
             expert_tokens_meta=expert_tokens_meta,
             output_alias=output,
             a1q_scale2=a1_scale2,
+            accumulate_output=accumulate_output,
         )
 
         if lora_ctx is not None:
@@ -1862,6 +1960,9 @@ class FusedMoEKernelModularImpl:
             self._l2_prefetch_join()
 
         if isinstance(fused_out, UnfinalizedMoEOutput):
+            assert not accumulate_output, (
+                "Deferred MoE output cannot accumulate into caller output."
+            )
             # Nothing below can run on an unfinalized output: finalize is the
             # local top-k reduction (and, for DP/EP, the combine) that the
             # consumer takes over.
@@ -2099,6 +2200,12 @@ class FusedMoEKernel:
     def supports_deferred_moe_finalize(self) -> bool:
         return self.prepare_finalize.supports_deferred_moe_finalize()
 
+    def supports_accumulate_into_output(self) -> bool:
+        return (
+            isinstance(self.impl, FusedMoEKernelModularImpl)
+            and self.impl.supports_accumulate_into_output()
+        )
+
     def input_quant_key(self) -> QuantKey | None:
         """The key of a pre-quantized input `apply` takes, if any."""
         if isinstance(self.impl, FusedMoEKernelModularImpl):
@@ -2191,6 +2298,8 @@ class FusedMoEKernel:
         shared_experts: SharedExperts | None = None,
         shared_experts_input: SharedExpertsInput | None = None,
         eplb_state: "EplbLayerState | None" = None,
+        output: torch.Tensor | None = None,
+        accumulate_output: bool = False,
     ) -> torch.Tensor | UnfinalizedMoEOutput:
         assert isinstance(self.impl, FusedMoEKernelModularImpl)
         return self.impl.apply(
@@ -2206,4 +2315,6 @@ class FusedMoEKernel:
             shared_experts=shared_experts,
             shared_experts_input=shared_experts_input,
             eplb_state=eplb_state,
+            output=output,
+            accumulate_output=accumulate_output,
         )

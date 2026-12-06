@@ -70,6 +70,7 @@ from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
     select_nvfp4_moe_backend,
 )
 from vllm.model_executor.layers.fusion.quant_activation import (
+    QuantizedActivation,
     expose_input_quant_key,
 )
 from vllm.model_executor.layers.linear import (
@@ -1387,15 +1388,23 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
             a1q_scale=x_scale,
         )
 
+    def supports_accumulate_into_output(self) -> bool:
+        return (
+            self.moe_kernel is not None
+            and self.moe_kernel.supports_accumulate_into_output()
+        )
+
     def apply(
         self,
         layer: RoutedExperts,
-        x: torch.Tensor,
+        x: torch.Tensor | QuantizedActivation,
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         shared_experts: SharedExperts | None,
         shared_experts_input: SharedExpertsInput | None,
         eplb_state: EplbLayerState | None = None,
+        output: torch.Tensor | None = None,
+        accumulate_output: bool = False,
     ) -> torch.Tensor | UnfinalizedMoEOutput:
         assert not self.is_monolithic
         assert self.moe_kernel is not None
@@ -1412,6 +1421,8 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
             shared_experts=shared_experts,
             shared_experts_input=shared_experts_input,
             eplb_state=eplb_state,
+            output=output,
+            accumulate_output=accumulate_output,
         )
 
 
