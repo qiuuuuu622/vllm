@@ -730,7 +730,7 @@ class FlashInferPcieIpcAllReduce:
         }
         if ar_codec == "int8":
             ws_kwargs["codec"] = "int8"
-        workspace = flashinfer_comm.PcieIpcAllReduceWorkspace(**ws_kwargs)
+        workspace: Any = flashinfer_comm.PcieIpcAllReduceWorkspace(**ws_kwargs)
         self.workspace = workspace
 
         # tune() reuses a complete persisted cache and profiles only cache
