@@ -47,6 +47,8 @@ from vllm.models.deepseek_v4.common.vision import (
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 
+from ..boundary_cache import BoundarySkipBatch, DeepseekV4BoundaryCache
+from ..common.engram import NgramHashState
 from ..common.mm_preprocess import (
     IMAGE_PLACEHOLDER,
     DeepseekV4VLDummyInputsBuilder,
@@ -307,6 +309,53 @@ class DeepseekV41ForCausalLM(
 
     def set_token_parallel_step(self, active: bool) -> None:
         self.language_model.set_token_parallel_step(active)
+
+    @property
+    def boundary_cache(self) -> DeepseekV4BoundaryCache | None:
+        return self.language_model.boundary_cache
+
+    @property
+    def encoder_prefix_metadata_prefixes(self) -> set[str]:
+        return self.language_model.encoder_prefix_metadata_prefixes
+
+    @property
+    def decoder_boundary_metadata_prefixes(self) -> set[str]:
+        return self.language_model.decoder_boundary_metadata_prefixes
+
+    @property
+    def use_sequence_parallel(self) -> bool:
+        return self.language_model.use_sequence_parallel
+
+    @property
+    def engram_hash(self) -> NgramHashState | None:
+        return self.language_model.engram_hash
+
+    def set_boundary_skip_batch(
+        self, batch: BoundarySkipBatch | None, ubatch_idx: int = 0
+    ) -> None:
+        self.language_model.set_boundary_skip_batch(batch, ubatch_idx)
+
+    def _run_boundary_encoder_subgraph(
+        self,
+        dec_input_ids: torch.Tensor,
+        dec_positions: torch.Tensor,
+        dec_engram_hashes: torch.Tensor | None = None,
+        dec_engram_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.language_model._run_boundary_encoder_subgraph(
+            dec_input_ids, dec_positions, dec_engram_hashes, dec_engram_mask
+        )
+
+    def _run_boundary_decoder_subgraph(
+        self,
+        full_res_20: torch.Tensor,
+        positions: torch.Tensor,
+        input_ids: torch.Tensor | None,
+        full_pm_19: torch.Tensor,
+    ) -> tuple[torch.Tensor, ...]:
+        return self.language_model._run_boundary_decoder_subgraph(
+            full_res_20, positions, input_ids, full_pm_19
+        )
 
     def forward(
         self,

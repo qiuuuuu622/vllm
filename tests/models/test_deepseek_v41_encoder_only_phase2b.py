@@ -1887,3 +1887,87 @@ def test_boundary_subgraph_cudagraph_manager_padding_fills_and_dispatch():
     assert torch.all(p_eh[3:] == DEAD_ID)
     assert torch.equal(p_em[:3], em)
     assert torch.all(~p_em[3:])
+
+
+def test_boundary_subgraph_persistent_is_padding_and_wrapper_forwarding():
+    """Regression test for real-silicon fixes:
+    1. `BoundarySubgraphCudaGraphManager.set_padding_mask` reuses one static
+       buffer (`data_ptr` invariant across capture and runtime replay).
+    2. `DeepseekV4BoundaryCacheMetadataBuilder` is concrete (`__init__` wired).
+    3. `DeepseekV4BoundaryCache.store` keeps null block 0 zeroed when all or
+       some slots are padded/null.
+    4. Both `DeepseekV41LLMForCausalLM` and `DeepseekV41ForCausalLM` expose all
+       Phase 2B boundary-skip properties and subgraph hooks.
+    """
+    from vllm.models.deepseek_v41.boundary_cache import (
+        DeepseekV4BoundaryCacheMetadataBuilder,
+    )
+    from vllm.models.deepseek_v41.nvidia.boundary_skip_cudagraph import (
+        BoundarySubgraphCudaGraphManager,
+    )
+    from vllm.models.deepseek_v41.nvidia.model import DeepseekV41LLMForCausalLM
+    from vllm.models.deepseek_v41.nvidia.vl_model import DeepseekV41ForCausalLM
+
+    # 1. Persistent `is_padding` buffer pointer stability
+    mgr = BoundarySubgraphCudaGraphManager.__new__(BoundarySubgraphCudaGraphManager)
+    mgr.max_num_tokens = 32
+    mgr.is_padding = torch.ones(32, dtype=torch.bool)
+    cap_mask = mgr.set_padding_mask(0, 16)
+    assert cap_mask.shape == (16,)
+    assert cap_mask.data_ptr() == mgr.is_padding.data_ptr()
+    assert bool(cap_mask.all())
+
+    run_mask = mgr.set_padding_mask(11, 16)
+    assert run_mask.data_ptr() == cap_mask.data_ptr()
+    assert bool((~run_mask[:11]).all())
+    assert bool(run_mask[11:].all())
+
+    # 2. Concrete metadata builder instantiation
+    bc = DeepseekV4BoundaryCache(
+        hidden_size=32,
+        hc_mult=4,
+        window_size=128,
+        model_dtype=torch.bfloat16,
+        prefix="model.layers.20.boundary_cache",
+        tp_size=1,
+        tp_rank=0,
+        register_context=False,
+    )
+    layer_cfg = bc.get_kv_cache_config(cast(Any, SimpleNamespace()))
+    builder = DeepseekV4BoundaryCacheMetadataBuilder(
+        kv_cache_spec=layer_cfg.spec,
+        layer_names=[bc.prefix],
+        vllm_config=cast(Any, SimpleNamespace()),
+        device=torch.device("cpu"),
+    )
+    meta = builder.build(
+        0,
+        cast(
+            Any, SimpleNamespace(slot_mapping=torch.tensor([8, 9], dtype=torch.int64))
+        ),
+    )
+    assert torch.equal(meta.slot_mapping, torch.tensor([8, 9], dtype=torch.int64))
+
+    # 3. Branch-free store keeps null block 0 all-zeros on pad/null slots
+    bc.bind_kv_cache(
+        torch.zeros((8, 1, bc.block_size, bc.row_bytes), dtype=torch.uint8)
+    )
+    res = torch.ones((3, 4, 32), dtype=torch.bfloat16)
+    pm = torch.ones((3, 4), dtype=torch.float32)
+    bc.store(res, pm, torch.tensor([-1, 0, bc.block_size - 1], dtype=torch.int64))
+    assert int(bc.kv_cache[0].sum().item()) == 0
+
+    # 4. Top-level wrappers forward every Phase 2B attribute/hook
+    required_attrs = (
+        "boundary_cache",
+        "encoder_prefix_metadata_prefixes",
+        "decoder_boundary_metadata_prefixes",
+        "use_sequence_parallel",
+        "engram_hash",
+        "set_boundary_skip_batch",
+        "_run_boundary_encoder_subgraph",
+        "_run_boundary_decoder_subgraph",
+    )
+    for wrapper_cls in (DeepseekV41LLMForCausalLM, DeepseekV41ForCausalLM):
+        for attr in required_attrs:
+            assert hasattr(wrapper_cls, attr), f"{wrapper_cls.__name__} missing {attr}"

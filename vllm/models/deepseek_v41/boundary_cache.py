@@ -149,6 +149,15 @@ class DeepseekV4BoundaryCacheMetadataBuilder(AttentionMetadataBuilder):
 
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.ALWAYS
 
+    def __init__(
+        self,
+        kv_cache_spec: KVCacheSpec,
+        layer_names: list[str],
+        vllm_config: VllmConfig,
+        device: torch.device,
+    ) -> None:
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+
     def build(
         self,
         common_prefix_len: int,
@@ -304,24 +313,25 @@ class DeepseekV4BoundaryCache(nn.Module, AttentionLayerBase):
     ) -> None:
         """Write `(residual[:, :, local_slice], pre_mix)` at valid slots.
 
-        Skips `PAD_SLOT_ID` (< 0) and null-block slots (< `self.block_size`).
+        Branch-free and CUDA-graph-capture safe: `PAD_SLOT_ID` (< 0) and
+        null-block slots (< `self.block_size`) write zeros to slot 0 so null
+        block 0 remains zero without any device-to-host synchronization.
         """
         if self.kv_cache.numel() == 0 or slot_mapping.numel() == 0:
             return
         num_tokens = min(residual.shape[0], pre_mix.shape[0], slot_mapping.shape[0])
         if num_tokens == 0:
             return
-        slots = slot_mapping[:num_tokens]
+        slots = slot_mapping[:num_tokens].to(torch.int64)
         valid = slots >= self.block_size
-        if not bool(valid.any()):
-            return
-        valid_slots = slots[valid].to(torch.int64)
-        res_shard = residual[:num_tokens, :, self.hidden_start : self.hidden_end][valid]
-        pm_valid = pre_mix[:num_tokens][valid]
-        packed = self._pack_rows(res_shard, pm_valid)
-        block_idx = valid_slots // self.block_size
-        block_off = valid_slots % self.block_size
-        self.kv_cache[block_idx, block_off] = packed
+        safe_slots = torch.where(valid, slots, slots.new_zeros(()))
+        res_shard = residual[:num_tokens, :, self.hidden_start : self.hidden_end]
+        pm = pre_mix[:num_tokens]
+        packed = self._pack_rows(res_shard, pm)
+        masked_packed = torch.where(valid.unsqueeze(-1), packed, packed.new_zeros(()))
+        block_idx = safe_slots // self.block_size
+        block_off = safe_slots % self.block_size
+        self.kv_cache[block_idx, block_off] = masked_packed
 
     def store_token_parallel(
         self,
@@ -363,9 +373,10 @@ class DeepseekV4BoundaryCache(nn.Module, AttentionLayerBase):
             )
         assert self.kv_cache.numel() > 0, "DeepseekV4BoundaryCache is not bound."
         slots = slot_mapping.to(torch.int64)
-        assert bool((slots >= self.block_size).all()), (
-            "Attempted to read boundary cache from null or padded slot."
-        )
+        if not slots.is_cuda:
+            assert bool((slots >= self.block_size).all()), (
+                "Attempted to read boundary cache from null or padded slot."
+            )
         block_idx = slots // self.block_size
         block_off = slots % self.block_size
         packed = self.kv_cache[block_idx, block_off].contiguous()

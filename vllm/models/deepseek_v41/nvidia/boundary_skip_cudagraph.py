@@ -126,6 +126,21 @@ class BoundarySubgraphCudaGraphManager(CudaGraphManager):
             torch.full((self.max_num_tokens, *shape), fill, dtype=dtype, device=device)
             for shape, dtype, fill in input_specs
         ]
+        # Persistent padding mask read by captured MoE routing kernels inside
+        # PIECEWISE graph segments (mirrors `_ReplayBatchBuffers.is_padding`).
+        self.is_padding = torch.ones(
+            self.max_num_tokens, dtype=torch.bool, device=device
+        )
+
+    def set_padding_mask(self, num_real: int, num_padded: int) -> torch.Tensor:
+        """Fill and return the static `is_padding` slice for capture/replay."""
+        assert 0 <= num_real <= num_padded <= self.max_num_tokens
+        mask = self.is_padding[:num_padded]
+        if num_real > 0:
+            mask[:num_real].fill_(False)
+        if num_real < num_padded:
+            mask[num_real:].fill_(True)
+        return mask
 
     def _warmed_sizes(self) -> set[int]:
         per_label = self._warmed_sizes_by_owner.setdefault(self._owner, {})

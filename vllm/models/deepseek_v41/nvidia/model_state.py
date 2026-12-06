@@ -1437,9 +1437,7 @@ class DeepseekV41ModelState(DefaultModelState):
         dec_slot_mappings[:, :num_tokens].copy_(slot_mappings[:, :num_tokens])
         dec_positions = input_batch.positions.new_zeros(dec_padded)
         dec_positions[:num_tokens].copy_(input_batch.positions[:num_tokens])
-        dec_is_padding = torch.zeros(dec_padded, dtype=torch.bool, device=self.device)
-        if num_tokens < dec_padded:
-            dec_is_padding[num_tokens:].fill_(True)
+        dec_is_padding = decoder_cg.set_padding_mask(num_tokens, dec_padded)
         q_start_np = input_batch.query_start_loc_np[: num_reqs + 1]
         q_lens = np.diff(q_start_np)
         seq_lens_cpu = input_batch.seq_lens_cpu_upper_bound[:num_reqs]
@@ -1714,11 +1712,9 @@ class DeepseekV41ModelState(DefaultModelState):
                     padded_pos = full_positions.new_zeros(enc_padded)
                     padded_pos[:num_full_tokens].copy_(full_positions)
                     full_positions = padded_pos
-                    padded_mask = torch.ones(
-                        enc_padded, dtype=torch.bool, device=self.device
-                    )
-                    padded_mask[:num_full_tokens].copy_(full_is_padding)
-                    full_is_padding = padded_mask
+                full_is_padding = encoder_cg.set_padding_mask(
+                    0 if full_is_dummy else num_full_tokens, enc_padded
+                )
                 if dp_full_tokens is not None:
                     dp_full_tokens = torch.full_like(dp_full_tokens, enc_padded)
 
@@ -2020,6 +2016,7 @@ class DeepseekV41ModelState(DefaultModelState):
         self,
         desc: BatchExecutionDescriptor,
         ubatch_idx: int,
+        cg_manager: BoundarySubgraphCudaGraphManager,
         input_buffers: InputBuffers,
         block_tables: BlockTables,
         subgraph_attn_groups: list[list[AttentionGroup]],
@@ -2053,7 +2050,7 @@ class DeepseekV41ModelState(DefaultModelState):
             attn_metadata,
             self.vllm_config,
             dp_metadata=dp_metadata,
-            is_padding=torch.ones(num_tokens, dtype=torch.bool, device=self.device),
+            is_padding=cg_manager.set_padding_mask(0, num_tokens),
             cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE,
             batch_descriptor=BatchDescriptor(num_tokens=num_tokens),
             slot_mapping=build_slot_mappings_by_layer(dummy_sm, kv_cache_config),
@@ -2102,6 +2099,7 @@ class DeepseekV41ModelState(DefaultModelState):
                     partial(
                         self._prepare_boundary_subgraph_capture,
                         ubatch_idx=enc_cg.ubatch_idx,
+                        cg_manager=enc_cg,
                         input_buffers=input_buffers,
                         block_tables=block_tables,
                         subgraph_attn_groups=self._encoder_prefix_attn_groups,
@@ -2118,6 +2116,7 @@ class DeepseekV41ModelState(DefaultModelState):
                     partial(
                         self._prepare_boundary_subgraph_capture,
                         ubatch_idx=dec_cg.ubatch_idx,
+                        cg_manager=dec_cg,
                         input_buffers=input_buffers,
                         block_tables=block_tables,
                         subgraph_attn_groups=self._boundary_decoder_attn_groups,
