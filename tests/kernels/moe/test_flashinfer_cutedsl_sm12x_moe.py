@@ -1401,3 +1401,374 @@ def test_nvfp4_process_weights_releases_old_unpadded_storage_and_empties_cache(
     else:
         assert layer.w13_weight.shape == (e, 2 * 256, h // 2)
         assert layer.w13_weight.data_ptr() == old_w13_ptr
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("local_num_experts", "topk", "ep_size"),
+    [
+        (384, 6, 1),  # DeepSeek-V4.1 TP8
+        (48, 6, 8),  # DeepSeek-V4.1 EP8
+        (384, 8, 1),  # Kimi-K3 TP8
+        (256, 8, 1),  # 256-expert top-8 MoE
+        (8, 2, 1),  # Small MoE (Mixtral-like)
+        (7, 6, 1),  # Non-divisible expert/topk ratio
+        (1, 1, 1),  # Single-expert degenerate case
+    ],
+)
+def test_sm12x_moe_warmup_token_counts_cover_all_m_per_expert_bands(
+    local_num_experts: int,
+    topk: int,
+    ep_size: int,
+) -> None:
+    """Derived warmup token counts hit every `m_per_expert` regime and the TMA
+    crossover without hardcoding model-specific token sizes."""
+    import math
+
+    from vllm.model_executor.layers.fused_moe.experts.flashinfer_cutedsl_sm12x_moe import (  # noqa: E501
+        _TMA_ROWS_PER_EXPERT_THRESHOLD,
+        sm12x_moe_warmup_token_counts,
+    )
+
+    counts = sm12x_moe_warmup_token_counts(
+        local_num_experts=local_num_experts,
+        topk=topk,
+        ep_size=ep_size,
+    )
+    assert counts[0] == 1
+    assert counts == tuple(sorted(set(counts)))
+
+    tma_rows = _TMA_ROWS_PER_EXPERT_THRESHOLD * local_num_experts
+    non_tma_mpe: set[int] = set()
+    has_tma = False
+    for m in counts:
+        est_local_rows = max(1, (m * topk + ep_size - 1) // ep_size)
+        if est_local_rows >= tma_rows:
+            has_tma = True
+        else:
+            non_tma_mpe.add(math.ceil(est_local_rows / local_num_experts))
+
+    assert has_tma, f"missing TMA band for E={local_num_experts}, topk={topk}"
+    assert any(v <= 8 for v in non_tma_mpe)
+    assert any(8 < v <= 16 for v in non_tma_mpe)
+    assert any(16 < v <= 24 for v in non_tma_mpe)
+    assert any(24 < v <= 32 for v in non_tma_mpe)
+    assert any(32 < v < 48 for v in non_tma_mpe)
+    assert any(48 <= v <= 64 for v in non_tma_mpe)
+
+    # Verify optional max_num_tokens cap and validation.
+    capped = sm12x_moe_warmup_token_counts(
+        local_num_experts=local_num_experts,
+        topk=topk,
+        ep_size=ep_size,
+        max_num_tokens=64,
+    )
+    assert max(capped) == 64
+    assert sm12x_moe_warmup_token_counts(local_num_experts, topk, ep_size, 0) == ()
+    with pytest.raises(ValueError):
+        sm12x_moe_warmup_token_counts(0, topk, ep_size)
+
+
+def _make_sm12x_warmup_layer(
+    *,
+    e_local: int = 16,
+    topk: int = 6,
+    hidden_dim: int = 256,
+    inter_dim: int = 128,
+    num_sms: int = 188,
+    ep_size: int = 1,
+) -> tuple[FlashInferCuteDSLSm12xExperts, torch.nn.Module]:
+    from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
+
+    cfg = _make_moe_config(
+        num_experts=e_local * ep_size,
+        num_local_experts=e_local,
+        topk=topk,
+        hidden_dim=hidden_dim,
+        inter_dim=inter_dim,
+        ep_size=ep_size,
+        activation=MoEActivation.SILU,
+    )
+    qcfg = FusedMoEQuantConfig.make(
+        quant_dtype="nvfp4",
+        w1_scale=torch.ones(
+            (e_local, 2 * inter_dim, hidden_dim // 16), dtype=torch.uint8
+        ),
+        w2_scale=torch.ones((e_local, hidden_dim, inter_dim // 16), dtype=torch.uint8),
+        a1_gscale=torch.ones((e_local,), dtype=torch.float32),
+        a2_gscale=torch.ones((e_local,), dtype=torch.float32),
+        g1_alphas=torch.ones((e_local,), dtype=torch.float32),
+        g2_alphas=torch.ones((e_local,), dtype=torch.float32),
+    )
+    experts = FlashInferCuteDSLSm12xExperts(cfg, qcfg)
+    experts.num_sms = num_sms
+    layer = torch.nn.Module()
+    layer.activation = MoEActivation.SILU
+    layer.w13_weight = torch.nn.Parameter(
+        torch.zeros((e_local, 2 * inter_dim, hidden_dim // 2), dtype=torch.uint8),
+        requires_grad=False,
+    )
+    layer.w2_weight = torch.nn.Parameter(
+        torch.zeros((e_local, hidden_dim, inter_dim // 2), dtype=torch.uint8),
+        requires_grad=False,
+    )
+    return experts, layer
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("enable_dbo", [False, True])
+def test_sm12x_moe_cutedsl_warmup_registers_deduplicates_and_covers_dbo(
+    enable_dbo: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `FlashInferCuteDSLSm12xExperts` registers with `cutedsl_warmup`,
+    deduplicates across layers, warms every heuristic FC1/FC2 band with small
+    probe scratch, and covers DBO SM-reserved persistent kernels when enabled."""
+    import math
+    import weakref
+
+    from vllm.model_executor.layers.fused_moe.experts import (
+        flashinfer_cutedsl_sm12x_moe as sm12x_mod,
+    )
+    from vllm.model_executor.warmup import cutedsl_warmup as cutedsl_warmup_mod
+
+    fc1_launches: list[tuple[tuple[int, int, int], bool, int | None, int]] = []
+    fc2_launches: list[tuple[tuple[int, int, int], int | None, int]] = []
+    scatter_calls: list[int] = []
+    worklist_calls: list[int] = []
+
+    class _ActivationType:
+        Swiglu = "swiglu"
+        Situ = "situ"
+        Relu2 = "relu2"
+
+    def _select_fc1_tactic(
+        *, total_rows: int, num_experts: int, **_kw
+    ) -> tuple[tuple[int, int, int], bool]:
+        mpe = math.ceil(total_rows / num_experts)
+        if mpe <= 32:
+            return (8, 64, 128), True
+        return (32, 128, 128), True
+
+    def _select_fc2_tile(
+        *, total_rows: int, num_experts: int, **_kw
+    ) -> tuple[int, int, int]:
+        mpe = math.ceil(total_rows / num_experts)
+        if mpe <= 16:
+            return (8, 128, 128)
+        if mpe <= 24:
+            return (32, 128, 128)
+        if mpe < 48:
+            return (64, 128, 128)
+        return (128, 128, 128)
+
+    def _fake_fc1(
+        a_q: torch.Tensor,
+        _a_sf: torch.Tensor,
+        _w1: torch.Tensor,
+        _w1_sf: torch.Tensor,
+        _offs: torch.Tensor,
+        _g1: torch.Tensor,
+        _a1: torch.Tensor,
+        _a2: torch.Tensor,
+        *,
+        tile: tuple[int, int, int],
+        token_map: torch.Tensor | None,
+        reserved_sms: int | None = None,
+        **_kw,
+    ) -> None:
+        fc1_launches.append(
+            (tile, token_map is not None, reserved_sms, int(a_q.shape[0]))
+        )
+
+    def _fake_fc2(
+        _q: torch.Tensor,
+        _sf: torch.Tensor,
+        _w2: torch.Tensor,
+        _w2_sf: torch.Tensor,
+        _offs: torch.Tensor,
+        _tmap: torch.Tensor,
+        _tw: torch.Tensor,
+        _g2: torch.Tensor,
+        _a2: torch.Tensor,
+        m: int,
+        *,
+        tile: tuple[int, int, int],
+        reserved_sms: int | None = None,
+        **_kw,
+    ) -> None:
+        fc2_launches.append((tile, reserved_sms, int(m)))
+
+    fc1_mod = types.SimpleNamespace(
+        ActivationType=_ActivationType,
+        out_sf_shape=lambda total_pairs, inter, _e: (total_pairs, inter // 16),
+        select_tactic=_select_fc1_tactic,
+        is_swapab=lambda tile: tile[0] < 16,
+        cute_dsl_sm12x_fc1_act_q1_nvfp4=_fake_fc1,
+    )
+    fc2_mod = types.SimpleNamespace(
+        select_tile=_select_fc2_tile,
+        is_swapab=lambda tile: tile[0] < 16,
+        cute_dsl_sm12x_fc2_finalize_nvfp4=_fake_fc2,
+    )
+    q0_mod = types.SimpleNamespace(
+        Nvfp4RouteMetaWorkspace=lambda *args: args,
+        Nvfp4DecodeRouteMetaWorkspace=lambda *args: args,
+        nvfp4_route_meta_triton=lambda *_args, **_kw: None,
+        build_nvfp4_worklist=lambda _offs, _wl, _wc, tile_m, **_kw: (
+            worklist_calls.append(int(tile_m))
+        ),
+        compute_padded_offset=lambda total_pairs, _e, _align: total_pairs,
+    )
+
+    class _FakeScatterKernel:
+        def __getitem__(self, _grid: tuple[int, ...]):
+            return lambda *args, **_kw: scatter_calls.append(int(args[6]))
+
+    monkeypatch.setattr(sm12x_mod, "_sm12x_modules", lambda: (fc1_mod, fc2_mod, q0_mod))
+    monkeypatch.setattr(
+        sm12x_mod,
+        "_scatter_prequant_nvfp4_kernel",
+        _FakeScatterKernel(),
+    )
+    providers: weakref.WeakSet[object] = weakref.WeakSet()
+    monkeypatch.setattr(cutedsl_warmup_mod, "_CUTEDSL_WARMUP_PROVIDERS", providers)
+    monkeypatch.setattr(
+        cutedsl_warmup_mod,
+        "current_platform",
+        types.SimpleNamespace(is_cuda=lambda: True),
+    )
+    monkeypatch.setattr(
+        sm12x_mod,
+        "current_platform",
+        types.SimpleNamespace(is_cuda=lambda: False),
+    )
+    monkeypatch.setattr(cutedsl_warmup_mod, "is_global_first_rank", lambda: False)
+    monkeypatch.setattr(
+        cutedsl_warmup_mod.torch.accelerator, "synchronize", lambda: None
+    )
+
+    vllm_config = types.SimpleNamespace(
+        parallel_config=types.SimpleNamespace(enable_dbo=enable_dbo, ubatch_size=1),
+        kernel_config=types.SimpleNamespace(enable_cutedsl_warmup=True),
+    )
+    # Capture config at init (like real model load), then run warmup with no
+    # active vllm_config context (like kernel_warmup).
+    monkeypatch.setattr(
+        sm12x_mod, "get_current_vllm_config_or_none", lambda: vllm_config
+    )
+    experts1, layer1 = _make_sm12x_warmup_layer(e_local=16, topk=6)
+    experts2, layer2 = _make_sm12x_warmup_layer(e_local=16, topk=6)
+    experts1.process_weights_after_loading(layer1)
+    experts2.process_weights_after_loading(layer2)
+    monkeypatch.setattr(sm12x_mod, "get_current_vllm_config_or_none", lambda: None)
+
+    cutedsl_warmup_mod.cutedsl_warmup()
+
+    expected_sms = (None, sm12x_mod._DBO_COMM_RESERVED_SMS) if enable_dbo else (None,)
+    expected_fc1 = {
+        ((8, 64, 128), True, None, 1),
+        *(
+            ((32, 128, 128), True, sms, sm12x_mod._PERSISTENT_WARMUP_TOKENS)
+            for sms in expected_sms
+        ),
+        *(
+            ((128, 128, 128), False, sms, sm12x_mod._PERSISTENT_WARMUP_TOKENS * 6)
+            for sms in expected_sms
+        ),
+    }
+    expected_fc2 = {
+        ((8, 128, 128), None, 1),
+        *(
+            ((32, 128, 128), sms, sm12x_mod._PERSISTENT_WARMUP_TOKENS)
+            for sms in expected_sms
+        ),
+        *(
+            ((64, 128, 128), sms, sm12x_mod._PERSISTENT_WARMUP_TOKENS)
+            for sms in expected_sms
+        ),
+        *(
+            ((128, 128, 128), sms, sm12x_mod._PERSISTENT_WARMUP_TOKENS)
+            for sms in expected_sms
+        ),
+    }
+
+    assert set(fc1_launches) == expected_fc1
+    assert len(fc1_launches) == len(expected_fc1)
+    assert set(fc2_launches) == expected_fc2
+    assert len(fc2_launches) == len(expected_fc2)
+    assert len(scatter_calls) == len(expected_sms)
+    assert worklist_calls == [8]
+
+
+@pytest.mark.cpu_test
+def test_sm12x_moe_cutedsl_warmup_respects_toggle_and_freed_weights(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Warmup respects `enable_cutedsl_warmup=False` and skips layers whose
+    weights were freed (e.g. `prefill_context_kv_only` draft models)."""
+    import weakref
+
+    from vllm.model_executor.layers.fused_moe.experts import (
+        flashinfer_cutedsl_sm12x_moe as sm12x_mod,
+    )
+    from vllm.model_executor.warmup import cutedsl_warmup as cutedsl_warmup_mod
+
+    class _ActivationType:
+        Swiglu = "swiglu"
+        Situ = "situ"
+        Relu2 = "relu2"
+
+    fc1_mod = types.SimpleNamespace(
+        ActivationType=_ActivationType,
+        out_sf_shape=lambda total_pairs, inter, _e: (total_pairs, inter // 16),
+        select_tactic=lambda **_kw: ((32, 128, 128), True),
+        is_swapab=lambda _tile: False,
+    )
+    fc2_mod = types.SimpleNamespace(
+        select_tile=lambda **_kw: (64, 128, 128),
+        is_swapab=lambda _tile: False,
+    )
+    q0_mod = types.SimpleNamespace()
+    monkeypatch.setattr(sm12x_mod, "_sm12x_modules", lambda: (fc1_mod, fc2_mod, q0_mod))
+    monkeypatch.setattr(
+        sm12x_mod, "current_platform", types.SimpleNamespace(is_cuda=lambda: False)
+    )
+    monkeypatch.setattr(
+        cutedsl_warmup_mod, "_CUTEDSL_WARMUP_PROVIDERS", weakref.WeakSet()
+    )
+
+    disabled_cfg = types.SimpleNamespace(
+        parallel_config=types.SimpleNamespace(enable_dbo=False, ubatch_size=1),
+        kernel_config=types.SimpleNamespace(enable_cutedsl_warmup=False),
+    )
+    enabled_cfg = types.SimpleNamespace(
+        parallel_config=types.SimpleNamespace(enable_dbo=False, ubatch_size=1),
+        kernel_config=types.SimpleNamespace(enable_cutedsl_warmup=True),
+    )
+    monkeypatch.setattr(
+        sm12x_mod, "get_current_vllm_config_or_none", lambda: disabled_cfg
+    )
+    experts_off, layer_off = _make_sm12x_warmup_layer()
+    experts_off.process_weights_after_loading(layer_off)
+    monkeypatch.setattr(sm12x_mod, "get_current_vllm_config_or_none", lambda: None)
+    assert experts_off.get_cutedsl_warmup_compile_units() == ()
+
+    monkeypatch.setattr(
+        sm12x_mod, "get_current_vllm_config_or_none", lambda: enabled_cfg
+    )
+    experts_on, layer_on = _make_sm12x_warmup_layer()
+    experts_on.process_weights_after_loading(layer_on)
+    monkeypatch.setattr(sm12x_mod, "get_current_vllm_config_or_none", lambda: None)
+    assert len(experts_on.get_cutedsl_warmup_compile_units()) > 0
+    monkeypatch.setattr(
+        sm12x_mod, "get_current_vllm_config_or_none", lambda: disabled_cfg
+    )
+    assert experts_on.get_cutedsl_warmup_compile_units() == ()
+    monkeypatch.setattr(sm12x_mod, "get_current_vllm_config_or_none", lambda: None)
+
+    # Freed weights (0-element parameter) must yield no units cleanly.
+    layer_on.w13_weight = torch.nn.Parameter(
+        torch.empty(0, dtype=torch.uint8), requires_grad=False
+    )
+    assert experts_on.get_cutedsl_warmup_compile_units() == ()
