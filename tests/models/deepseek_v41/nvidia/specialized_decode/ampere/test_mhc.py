@@ -234,7 +234,7 @@ def test_matches_stock_kernels(rows):
 
 @pytest.mark.parametrize("rows", [1, 15, 33, 48])
 def test_coefficients_non_320_hidden(rows):
-    """`MMA_SLICE = 128` covers hidden sizes that are multiples of 128 but not
+    """`MMA_SLICE` covers hidden sizes that are multiples of 128 but not
     320 (such as 4096) with exact two-BF16-term equivalence."""
     from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import mhc
 
@@ -251,3 +251,28 @@ def test_coefficients_non_320_hidden(rows):
     want = reference.mhc_coefficients(None, residual, None, None, terms, *tail[1:])
     for g_out, w_out in zip(got, want):
         torch.testing.assert_close(g_out, w_out, rtol=0, atol=4e-6)
+
+
+@pytest.mark.parametrize("slice_cols", [64, 128])
+@pytest.mark.parametrize("rows", [1, 16, 24, 48])
+def test_coefficients_mma_both_slice_widths(monkeypatch, slice_cols, rows):
+    """Both 64- and 128-column `CoefficientsMma` slices match the two-BF16
+    reference within 4e-6 and repeat bitwise identically."""
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import mhc
+
+    if not mhc._uses_mma(mhc.HC, HIDDEN):
+        pytest.skip("CoefficientsMma not active on this architecture")
+    monkeypatch.setattr(mhc, "_mma_slice", lambda device_index, hidden: slice_cols)
+    t = _inputs(rows, seed=slice_cols + rows)
+    tail = (t["fn"], t["scale"], t["base"], EPS, *SINKHORN)
+    streams = mhc.mhc_post_collapse(
+        t["x"], t["residual"], t["post"], t["comb"], t["pre"], t["weight"], EPS
+    )[0]
+    want = reference.mhc_coefficients(
+        None, streams, None, None, _projection_terms(t["fn"]), *tail[1:]
+    )
+    got_post = mhc.mhc_coefficients(t["x"], t["residual"], t["post"], t["comb"], *tail)
+    got_streams = mhc.mhc_coefficients(None, streams, None, None, *tail)
+    for g_p, g_s, w in zip(got_post, got_streams, want):
+        torch.testing.assert_close(g_p, w, rtol=0, atol=4e-6)
+        assert torch.equal(g_p, g_s)

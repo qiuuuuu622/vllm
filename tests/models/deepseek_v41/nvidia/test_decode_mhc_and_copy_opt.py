@@ -119,6 +119,284 @@ def test_uses_mma_dispatch_and_geometry(
     assert mhc_mod._uses_mma(streams, hidden) is expected
 
 
+@pytest.mark.parametrize(
+    ("cap", "cuda", "num_sms", "hidden", "expected_slice"),
+    [
+        # High-SM SM12x GPUs: RTX PRO 6000 (188), 6000D (156), 5090 (170).
+        (120, True, 188, 5120, 64),
+        (120, True, 156, 5120, 64),
+        (120, True, 170, 5120, 64),
+        (121, True, 188, 5120, 64),
+        (120, True, 188, 4096, 64),
+        (120, True, 188, 7168, 64),
+        # 6000D (156 SMs) with hidden=7168: 112 + 48 > 156 -> keep 128-col slice.
+        (120, True, 156, 7168, 128),
+        # Smaller SM12x GPU (84 SMs): 80 + 48 > 84 -> keep 128-col slice.
+        (120, True, 84, 5120, 128),
+        # SM80 A100 (108 SMs) and non-CUDA keep 128-col slice.
+        (80, True, 108, 5120, 128),
+        (120, False, 188, 5120, 128),
+    ],
+)
+def test_mma_slice_selection_and_geometry(
+    monkeypatch, cap, cuda, num_sms, hidden, expected_slice
+):
+    mhc_mod = _load_ampere_mhc(monkeypatch)
+    mhc_mod._sm_count.cache_clear()
+    monkeypatch.setattr(
+        mhc_mod,
+        "current_platform",
+        SimpleNamespace(
+            is_cuda=lambda: cuda,
+            is_device_capability_family=lambda f: f == cap // 10 * 10,
+        ),
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device=0: SimpleNamespace(multi_processor_count=num_sms),
+    )
+    try:
+        slice_cols = mhc_mod._mma_slice(0, hidden)
+        assert slice_cols == expected_slice
+        kern = mhc_mod.CoefficientsMma(hidden, True, slice_cols=slice_cols)
+        assert kern.ctas == hidden // expected_slice
+        assert kern.row_words % 32 == 4
+        assert (mhc_mod.ROW_GROUP * kern.row_words) % 32 == 0
+        assert kern.weight_tile_words % 32 == 0
+        assert (8 * kern.word_cols) % 32 == 0
+        assert kern.scratch_words >= (
+            mhc_mod.COEF_WARPS * mhc_mod.ROW_GROUP * mhc_mod.STATS
+        )
+        assert kern.scratch_words >= mhc_mod.COEF_WARPS * kern.weight_tile_words
+    finally:
+        mhc_mod._sm_count.cache_clear()
+
+
+@pytest.mark.parametrize(
+    ("cap", "num_sms", "expected_slice", "expected_ctas"),
+    [(120, 188, 64, 80), (80, 108, 128, 40)],
+)
+def test_prepare_and_mhc_coefficients_slice_plumbing(
+    monkeypatch, cap, num_sms, expected_slice, expected_ctas
+):
+    mhc_mod = _load_ampere_mhc(monkeypatch)
+    mhc_mod._sm_count.cache_clear()
+    monkeypatch.setattr(mhc_mod, "is_ampere", lambda: cap == 80)
+    monkeypatch.setattr(
+        mhc_mod,
+        "current_platform",
+        SimpleNamespace(
+            is_cuda=lambda: True,
+            is_device_capability_family=lambda f: f == cap // 10 * 10,
+        ),
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device=0: SimpleNamespace(multi_processor_count=num_sms),
+    )
+    compiled_mma: list[tuple[int, int, bool, int]] = []
+    launched_partials: list[tuple[int, ...]] = []
+    orig_empty = torch.empty
+
+    def spy_empty(*shape, **kwargs):
+        dims = shape[0] if len(shape) == 1 and isinstance(shape[0], tuple) else shape
+        if len(dims) == 4 and dims[2] == mhc_mod.ROW_GROUP and dims[3] == mhc_mod.STATS:
+            launched_partials.append(tuple(int(d) for d in dims))
+        return orig_empty(*shape, **kwargs)
+
+    def fake_mma_kernel(dev, hidden, has_post, slice_cols=mhc_mod.MMA_SLICE):
+        compiled_mma.append((dev, hidden, has_post, slice_cols))
+        return lambda *args: None
+
+    monkeypatch.setattr(mhc_mod, "_counters", lambda dev: torch.zeros(16))
+    monkeypatch.setattr(mhc_mod, "_select_first_stream", lambda dev: torch.zeros(4))
+    monkeypatch.setattr(mhc_mod, "_post_collapse_kernel", lambda *a: None)
+    monkeypatch.setattr(mhc_mod, "_coefficients_kernel", lambda *a: lambda *b: None)
+    monkeypatch.setattr(mhc_mod, "_coefficients_mma_kernel", fake_mma_kernel)
+    monkeypatch.setattr(mhc_mod, "current_cu_stream", lambda: 0)
+    monkeypatch.setattr(torch, "empty", spy_empty)
+
+    try:
+        hidden = 5120
+        mhc_mod.prepare(0, hidden)
+        assert compiled_mma == [
+            (0, hidden, True, expected_slice),
+            (0, hidden, False, expected_slice),
+        ]
+
+        compiled_mma.clear()
+        rows = 48
+        residual = torch.zeros(rows, 4, hidden, dtype=torch.bfloat16)
+        fn = torch.zeros(24, 4 * hidden, dtype=torch.float32)
+        mhc_mod.mhc_coefficients(
+            None,
+            residual,
+            None,
+            None,
+            fn,
+            torch.ones(3),
+            torch.zeros(24),
+            1e-20,
+            1e-6,
+            1e-6,
+            2.0,
+            20,
+        )
+        assert compiled_mma == [(None, hidden, False, expected_slice)]
+        assert launched_partials == [(3, expected_ctas, 16, 25)]
+    finally:
+        mhc_mod._sm_count.cache_clear()
+
+
+@pytest.mark.parametrize("slice_cols", [64, 128])
+def test_coalesced_weight_swizzle_matches_mma_fragments_bank_free(
+    monkeypatch, slice_cols
+):
+    mhc_mod = _load_ampere_mhc(monkeypatch)
+    hidden = 5120
+    kern = mhc_mod.CoefficientsMma(hidden, True, slice_cols=slice_cols)
+    g_rng = torch.Generator().manual_seed(slice_cols)
+    fn = torch.randn(24, 4 * hidden, generator=g_rng, dtype=torch.float32) * 0.02
+    hi_ref = fn.bfloat16().view(torch.uint16)
+    lo_ref = (fn - fn.bfloat16().float()).bfloat16().view(torch.uint16)
+
+    def pack_pair(arr_u16: torch.Tensor, row: int, col0: int) -> int:
+        lo_h = int(arr_u16[row, col0].item())
+        hi_h = int(arr_u16[row, col0 + 1].item())
+        return lo_h | (hi_h << 16)
+
+    # Check every warp of CTA 1 across all three N-tiles.
+    cta = 1
+    lo_offset = 8 * kern.word_cols
+    smem = [0] * (mhc_mod.COEF_WARPS * kern.weight_tile_words)
+    for warp in range(mhc_mod.COEF_WARPS):
+        stream = warp // 2
+        half = warp % 2
+        warp_base = warp * kern.weight_tile_words
+        k_origin = stream * hidden + cta * slice_cols + half * kern.warp_k
+        for nt in range(mhc_mod.MMA_N_TILES):
+            # Coalesced v4.f32 writes into swizzled SMEM.
+            for p in range(kern.loads_per_nt):
+                for e in range(2):
+                    banks: set[int] = set()
+                    for lane in range(32):
+                        r_sub = lane // kern.quads_per_row
+                        c_quad = lane % kern.quads_per_row
+                        row = p * kern.rows_per_load + r_sub
+                        mix = nt * 8 + row
+                        col0 = k_origin + 4 * c_quad + 2 * e
+                        slot = row * kern.word_cols + mhc_mod._weight_swizzle_col(
+                            row, 2 * c_quad + e, kern.word_cols
+                        )
+                        banks.add((warp_base + slot) % 32)
+                        smem[warp_base + slot] = pack_pair(hi_ref, mix, col0)
+                        smem[warp_base + lo_offset + slot] = pack_pair(
+                            lo_ref, mix, col0
+                        )
+                    assert len(banks) == 32
+            # MMA B-fragment reads from swizzled SMEM.
+            for kt in range(kern.k_tiles):
+                for w in range(2):
+                    banks = set()
+                    for lane in range(32):
+                        g = lane // 4
+                        t = lane % 4
+                        slot = g * kern.word_cols + mhc_mod._weight_swizzle_col(
+                            g, kt * 8 + w * 4 + t, kern.word_cols
+                        )
+                        banks.add((warp_base + slot) % 32)
+                        mix = nt * 8 + g
+                        col0 = k_origin + kt * 16 + w * 8 + 2 * t
+                        assert smem[warp_base + slot] == pack_pair(hi_ref, mix, col0)
+                        assert smem[warp_base + lo_offset + slot] == pack_pair(
+                            lo_ref, mix, col0
+                        )
+                    assert len(banks) == 32
+
+
+@pytest.mark.parametrize("ctas", [1, 3, 7, 8, 9, 15, 16, 32, 40, 64, 80, 112])
+def test_sum_strided_partials_exact_cta_order_and_batching(monkeypatch, ctas):
+    mhc_mod = _load_ampere_mhc(monkeypatch)
+    g = torch.Generator().manual_seed(ctas)
+    vals = torch.randn(ctas, dtype=torch.float32, generator=g)
+    stride = mhc_mod.ROW_GROUP * mhc_mod.STATS * 4
+    base_addr = 4096
+    seen_batches: list[tuple[int, int]] = []
+
+    def fake_strided(address: int, step: int, count: int) -> list[torch.Tensor]:
+        assert step == stride
+        start = (address - base_addr) // stride
+        seen_batches.append((start, count))
+        return [vals[start + i] for i in range(count)]
+
+    monkeypatch.setattr(mhc_mod, "load_f32_shared_by_ctas_strided", fake_strided)
+    got = mhc_mod._sum_strided_partials(base_addr, ctas, stride)
+
+    # Exact sequential CTA-order FP32 summation.
+    want = vals[0]
+    for i in range(1, ctas):
+        want = want + vals[i]
+    assert torch.equal(got, want)
+    assert sum(count for _, count in seen_batches) == ctas
+    assert all(1 <= count <= mhc_mod.PARTIAL_LOAD_BATCH for _, count in seen_batches)
+    assert [start for start, _ in seen_batches] == list(
+        range(0, ctas, mhc_mod.PARTIAL_LOAD_BATCH)
+    )
+
+
+@pytest.mark.parametrize("rows", [1, 6, 16, 17, 24, 40, 48])
+@pytest.mark.parametrize("slice_cols", [64, 128])
+def test_mhc_coefficients_slice_and_sinkhorn_rcp_parity(rows, slice_cols):
+    hidden = 5120
+    g = torch.Generator().manual_seed(rows * 17 + slice_cols)
+    streams = (torch.randn(rows, 4, hidden, generator=g) * 2).bfloat16()
+    fn = torch.randn(24, 4 * hidden, generator=g, dtype=torch.float32) * 0.02
+    scale = torch.rand(3, generator=g, dtype=torch.float32) + 0.5
+    base = torch.randn(24, generator=g, dtype=torch.float32) * 0.5
+    hi = fn.bfloat16().float()
+    lo = (fn - hi).bfloat16().float()
+    terms = hi + lo
+
+    want_post, want_comb, want_pre = reference.mhc_coefficients(
+        None, streams, None, None, terms, scale, base, 1e-20, 1e-6, 1e-6, 2.0, 20
+    )
+
+    # Simulate CTA-sliced two-BF16 accumulation, CTA-order partial sum, and NR rcp.
+    ctas = hidden // slice_cols
+    x_s = streams.float().view(rows, 4, ctas, slice_cols)
+    hi_s = hi.view(24, 4, ctas, slice_cols)
+    lo_s = lo.view(24, 4, ctas, slice_cols)
+    partials = torch.einsum("msck,nsck->cmn", x_s, hi_s) + torch.einsum(
+        "msck,nsck->cmn", x_s, lo_s
+    )
+    sq_partials = x_s.square().sum(dim=(1, 3)).transpose(0, 1)  # [ctas, rows]
+    mixes = partials[0].clone()
+    sq = sq_partials[0].clone()
+    for c in range(1, ctas):
+        mixes = mixes + partials[c]
+        sq = sq + sq_partials[c]
+
+    inv_rms = torch.rsqrt(sq / (4 * hidden) + 1e-20).unsqueeze(-1)
+    pre_got = torch.sigmoid(mixes[:, :4] * inv_rms * scale[0] + base[:4]) + 1e-6
+    post_got = torch.sigmoid(mixes[:, 4:8] * inv_rms * scale[1] + base[4:8]) * 2.0
+
+    def rcp_1ulp(v: torch.Tensor) -> torch.Tensor:
+        return torch.nextafter(1.0 / v, torch.full_like(v, float("inf")))
+
+    cm = (mixes[:, 8:] * inv_rms * scale[2] + base[8:]).view(rows, 4, 4)
+    cm = torch.exp(cm - cm.max(dim=-1, keepdim=True).values)
+    cm = cm * rcp_1ulp(cm.sum(dim=-1, keepdim=True)) + 1e-6
+    cm = cm * rcp_1ulp(cm.sum(dim=-2, keepdim=True) + 1e-6)
+    for _ in range(19):
+        cm = cm * rcp_1ulp(cm.sum(dim=-1, keepdim=True) + 1e-6)
+        cm = cm * rcp_1ulp(cm.sum(dim=-2, keepdim=True) + 1e-6)
+
+    for got, want in ((post_got, want_post), (cm, want_comb), (pre_got, want_pre)):
+        torch.testing.assert_close(got, want, rtol=0, atol=4e-6)
+
+
 @pytest.mark.parametrize("with_stream", [False, True])
 def test_mhc_post_pre_single_stream_skips_recompute(monkeypatch, with_stream):
     mhc_mod = _load_ampere_mhc(monkeypatch)
