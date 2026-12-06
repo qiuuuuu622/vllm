@@ -53,10 +53,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_worker import (
 )
 from vllm.forward_context import ForwardContext
 from vllm.models.deepseek_v41.boundary_cache import (
+    BoundaryCacheLayout,
     BoundarySkipBatch,
     DeepseekV4BoundaryCache,
     DeepseekV4BoundaryCacheMetadataBuilder,
     boundary_cache_block_size,
+    boundary_cache_layout,
     token_parallel_tail_rows,
 )
 from vllm.models.deepseek_v41.nvidia import model as dsv41_model
@@ -105,6 +107,7 @@ def _build_dsv41_tp8_layer_configs(
     encoder_only_handoff: bool,
     kv_format: str = "nvfp4_fp8idx",
     with_dspark: bool = True,
+    tp_size: int = 8,
 ) -> dict[str, KVCacheLayerConfig]:
     """Build exact DeepSeek-V4.1 TP8 KV cache layer configs matching production
     PRO 6000 / B300 deployments (`H=5120, hc_mult=4, 40L, block_size=64`)."""
@@ -217,7 +220,7 @@ def _build_dsv41_tp8_layer_configs(
             window_size=128,
             model_dtype=torch.bfloat16,
             prefix="language_model.model.layers.20.boundary_cache",
-            tp_size=8,
+            tp_size=tp_size,
             tp_rank=0,
             register_context=False,
         )
@@ -248,7 +251,9 @@ def _build_dsv41_tp8_layer_configs(
     return layers
 
 
-def _make_hma_vllm_config(*, is_producer: bool, encoder_only_handoff: bool) -> Any:
+def _make_hma_vllm_config(
+    *, is_producer: bool, encoder_only_handoff: bool, tp_size: int = 8
+) -> Any:
     hf_config = SimpleNamespace(
         num_hidden_layers=40,
         kv_source_layer_ids=[2, 8, 14, 20],
@@ -296,7 +301,7 @@ def _make_hma_vllm_config(*, is_producer: bool, encoder_only_handoff: bool) -> A
             max_num_encoder_input_tokens=8192,
         ),
         parallel_config=SimpleNamespace(
-            tensor_parallel_size=8,
+            tensor_parallel_size=tp_size,
             pipeline_parallel_size=1,
             data_parallel_size=1,
             decode_context_parallel_size=1,
@@ -315,11 +320,15 @@ def _make_hma_vllm_config(*, is_producer: bool, encoder_only_handoff: bool) -> A
     )
 
 
+@pytest.mark.parametrize("p_tp_size", [4, 8])
 @pytest.mark.parametrize("kv_format", ["nvfp4_fp8idx", "nvfp4_mxfp4idx", "fp8_fp8idx"])
-def test_hma_tp8_p_and_d_exact_transfer_parity_and_zero_vram_inflation(kv_format):
-    """Exact DeepSeek-V4.1 TP8 HMA planning gate:
-    - P and D produce identical `bytes_per_block` and 1-to-1 `transfer_groups`
-      (Global + L0..19 SWA + L20 Boundary), even when D adds L20..39 SWA + DSpark.
+def test_hma_tp8_p_and_d_exact_transfer_parity_and_zero_vram_inflation(
+    kv_format, p_tp_size
+):
+    """Exact DeepSeek-V4.1 TP4/TP8 P -> TP8 D HMA planning gate:
+    - P (TP4 or TP8) and D (TP8) produce identical `bytes_per_block` and
+      1-to-1 `transfer_groups` (Global + L0..19 SWA + L20 Boundary), even when
+      D adds L20..39 SWA + DSpark.
     - ZERO `bytes_per_block` inflation vs baseline without boundary cache.
     - ZERO Mooncake L2 pollution (`prefix_cacheable_group_ids` == Global only).
     - P KV capacity >= 36M tokens at 55 GiB KV memory; D total pool block count
@@ -327,24 +336,35 @@ def test_hma_tp8_p_and_d_exact_transfer_parity_and_zero_vram_inflation(kv_format
     """
     kv_memory_55gib = 55 * 1024**3
 
-    p_cfg = _make_hma_vllm_config(is_producer=True, encoder_only_handoff=True)
-    d_cfg = _make_hma_vllm_config(is_producer=False, encoder_only_handoff=True)
-    d_base_cfg = _make_hma_vllm_config(is_producer=False, encoder_only_handoff=False)
+    p_cfg = _make_hma_vllm_config(
+        is_producer=True, encoder_only_handoff=True, tp_size=p_tp_size
+    )
+    d_cfg = _make_hma_vllm_config(
+        is_producer=False, encoder_only_handoff=True, tp_size=8
+    )
+    d_base_cfg = _make_hma_vllm_config(
+        is_producer=False, encoder_only_handoff=False, tp_size=8
+    )
 
     p_layers = _build_dsv41_tp8_layer_configs(
-        is_producer=True, encoder_only_handoff=True, kv_format=kv_format
+        is_producer=True,
+        encoder_only_handoff=True,
+        kv_format=kv_format,
+        tp_size=p_tp_size,
     )
     d_layers = _build_dsv41_tp8_layer_configs(
         is_producer=False,
         encoder_only_handoff=True,
         kv_format=kv_format,
         with_dspark=True,
+        tp_size=8,
     )
     d_base_layers = _build_dsv41_tp8_layer_configs(
         is_producer=False,
         encoder_only_handoff=False,
         kv_format=kv_format,
         with_dspark=True,
+        tp_size=8,
     )
 
     p_groups = get_global_kv_cache_groups(p_cfg, [p_layers])
@@ -405,14 +425,20 @@ def test_hma_tp8_p_and_d_exact_transfer_parity_and_zero_vram_inflation(kv_format
     p_global_tokens = p_kv.num_blocks * 64
     if kv_format.startswith("nvfp4"):
         assert p_global_tokens >= 36_000_000
-    # Per-request boundary steady-state overhead = 17 blocks (~1.29 MiB).
-    # At 128 concurrent requests, overhead is < 0.5% of total pool (< 2% gate).
-    boundary_blocks_128_reqs = 128 * (128 // 8 + 1)
+    # Per-request boundary steady-state overhead = 128 // block_size + 1 blocks.
+    # At 128 concurrent requests, overhead stays < 2% of total pool.
+    boundary_group = next(
+        g
+        for g in d_xfr
+        if "language_model.model.layers.20.boundary_cache" in g.layer_names
+    )
+    assert boundary_group.block_size == 4
+    boundary_blocks_128_reqs = 128 * (128 // boundary_group.block_size + 1)
     overhead_pct = 100.0 * boundary_blocks_128_reqs / d_kv.num_blocks
     assert overhead_pct < 2.0
     print(
-        f"[HMA {kv_format}] bytes_per_block={p_bpb} B (baseline={d_base_bpb} B), "
-        f"num_blocks={p_kv.num_blocks:,}, "
+        f"[HMA {kv_format} P_TP={p_tp_size}->D_TP=8] bytes_per_block={p_bpb} B "
+        f"(baseline={d_base_bpb} B), num_blocks={p_kv.num_blocks:,}, "
         f"P_global_cap={p_global_tokens / 1e6:.2f}M tok @ 55 GiB, "
         f"transfer_groups={len(p_xfr)} (P_total={len(p_kv.kv_cache_groups)}, "
         f"D_total={len(d_kv.kv_cache_groups)}), "
@@ -421,7 +447,7 @@ def test_hma_tp8_p_and_d_exact_transfer_parity_and_zero_vram_inflation(kv_format
 
 
 # ---------------------------------------------------------------------------
-# 2. DeepseekV4BoundaryCache: TP8 Sharding, Null Safety & Token-Parallel Export
+# 2. DeepseekV4BoundaryCache: TP-Canonical Sharding, Null Safety & Token-Parallel
 # ---------------------------------------------------------------------------
 
 
@@ -440,10 +466,44 @@ def test_boundary_cache_page_size_and_zero_weights(tp_size):
     assert list(cache.parameters()) == []
     spec = cache.get_kv_cache_config(cast(VllmConfig, SimpleNamespace())).spec
     assert isinstance(spec, HiddenStateCacheSpec)
+    layout = boundary_cache_layout(5120, 4, torch.bfloat16, tp_size)
+    assert isinstance(layout, BoundaryCacheLayout)
+    assert cache.layout == layout
+    assert spec.page_size_padded is None
+    assert spec.real_page_size_bytes == spec.page_size_bytes
+    assert spec.page_size_bytes % 512 == 0
     assert (
         spec.page_size_bytes <= 57_344
     )  # Strictly below NVFP4+MXFP4 anchor (58,368 B)
-    assert cache.block_size == boundary_cache_block_size(cache.row_bytes)
+    assert spec.num_kv_heads == layout.local_shards
+    assert spec.max_tp_shards == layout.canonical_shards
+    assert spec.head_size == layout.shard_row_bytes
+    assert cache.block_size == layout.block_size
+    assert boundary_cache_block_size(
+        cache.row_bytes, num_shards=layout.local_shards
+    ) >= (cache.block_size)
+
+    if tp_size == 4:
+        tp8_spec = (
+            DeepseekV4BoundaryCache(
+                hidden_size=5120,
+                hc_mult=4,
+                window_size=128,
+                model_dtype=torch.bfloat16,
+                prefix="model.layers.20.boundary_cache",
+                tp_size=8,
+                tp_rank=0,
+                register_context=False,
+            )
+            .get_kv_cache_config(cast(VllmConfig, SimpleNamespace()))
+            .spec
+        )
+        assert isinstance(tp8_spec, HiddenStateCacheSpec)
+        assert spec.block_size == tp8_spec.block_size == 4
+        assert spec.head_size == tp8_spec.head_size == 5248
+        assert spec.page_size_bytes == 41_984
+        assert tp8_spec.page_size_bytes == 20_992
+        assert spec.page_size_bytes == 2 * tp8_spec.page_size_bytes
 
 
 def test_boundary_cache_tp8_roundtrip_and_null_slot_safety():
@@ -464,12 +524,14 @@ def test_boundary_cache_tp8_roundtrip_and_null_slot_safety():
         for r in range(tp_size)
     ]
     bs = caches[0].block_size
-    assert bs == 8
+    assert bs == 4
     num_blocks = 16
     for c in caches:
-        # Bind 4D [B, 1, N, row_bytes] matching allocate_kv_cache()
+        # Bind 4D [B, H, N, row_bytes] matching allocate_kv_cache()
         c.bind_kv_cache(
-            torch.zeros((num_blocks, 1, bs, c.row_bytes), dtype=torch.uint8)
+            torch.zeros(
+                (num_blocks, c.local_shards, bs, c.row_bytes), dtype=torch.uint8
+            )
         )
 
     residual = torch.randn(num_tokens, hc_mult, hidden_size, dtype=torch.bfloat16)
@@ -493,7 +555,7 @@ def test_boundary_cache_tp8_roundtrip_and_null_slot_safety():
         for c in caches:
             b = real_slots // c.block_size
             o = real_slots % c.block_size
-            r_shard, _ = c._unpack_rows(c.kv_cache[b, o].contiguous())
+            r_shard, _ = c._unpack_rows(c.kv_cache.transpose(1, 2)[b, o].contiguous())
             shards.append(r_shard)
         return torch.cat(shards, dim=dim)
 
@@ -513,6 +575,124 @@ def test_boundary_cache_tp8_roundtrip_and_null_slot_safety():
         caches[0].load_full(torch.tensor([bs, 0], dtype=torch.int64))
     with pytest.raises(AssertionError, match="null or padded slot"):
         caches[0].load_full(torch.tensor([PAD_SLOT_ID], dtype=torch.int64))
+
+
+def test_boundary_cache_tp4_to_tp8_head_slice_roundtrip():
+    """Write `(residual_20, pre_mix_19)` on TP4 P (`[B, 2, 4, 5248]` inside a
+    strided BLHNC backing allocation), simulate exact NIXL RDMA head-slice
+    reads (`offset = (d_rank % 2) * 20992, len = 20992, stride = block_stride`)
+    from `P_rank = d_rank // 2` into 8 TP8 D caches (`[B, 1, 4, 5248]`), and
+    assert bitwise-exact reconstruction of BOTH `residual_20` and `pre_mix_19`."""
+    torch.manual_seed(293)
+    hidden_size, hc_mult, num_tokens = 5120, 4, 25
+    block_stride = 273_408
+    num_blocks = 16
+
+    p_caches = [
+        DeepseekV4BoundaryCache(
+            hidden_size=hidden_size,
+            hc_mult=hc_mult,
+            window_size=128,
+            model_dtype=torch.bfloat16,
+            prefix="language_model.model.layers.20.boundary_cache",
+            tp_size=4,
+            tp_rank=r,
+            register_context=False,
+        )
+        for r in range(4)
+    ]
+    d_caches = [
+        DeepseekV4BoundaryCache(
+            hidden_size=hidden_size,
+            hc_mult=hc_mult,
+            window_size=128,
+            model_dtype=torch.bfloat16,
+            prefix="language_model.model.layers.20.boundary_cache",
+            tp_size=8,
+            tp_rank=r,
+            register_context=False,
+        )
+        for r in range(8)
+    ]
+
+    bs = p_caches[0].block_size
+    assert bs == d_caches[0].block_size == 4
+    row_bytes = p_caches[0].row_bytes
+    assert row_bytes == d_caches[0].row_bytes == 5248
+    shard_page_bytes = bs * row_bytes
+    assert shard_page_bytes == 20_992
+
+    # Back each P and D cache with a real BLHNC-strided pool allocation
+    p_pools = [
+        torch.zeros(num_blocks * block_stride, dtype=torch.uint8) for _ in range(4)
+    ]
+    d_pools = [
+        torch.zeros(num_blocks * block_stride, dtype=torch.uint8) for _ in range(8)
+    ]
+    for r, c in enumerate(p_caches):
+        view = torch.as_strided(
+            p_pools[r],
+            size=(num_blocks, c.local_shards, bs, row_bytes),
+            stride=(block_stride, shard_page_bytes, row_bytes, 1),
+        )
+        assert view[0].is_contiguous() and view[0].nbytes == 2 * shard_page_bytes
+        c.bind_kv_cache(view)
+    for r, c in enumerate(d_caches):
+        view = torch.as_strided(
+            d_pools[r],
+            size=(num_blocks, c.local_shards, bs, row_bytes),
+            stride=(block_stride, shard_page_bytes, row_bytes, 1),
+        )
+        assert view[0].is_contiguous() and view[0].nbytes == shard_page_bytes
+        c.bind_kv_cache(view)
+
+    residual = torch.randn(num_tokens, hc_mult, hidden_size, dtype=torch.bfloat16)
+    pre_mix = torch.randn(num_tokens, hc_mult, dtype=torch.float32)
+    slots = torch.tensor(
+        [PAD_SLOT_ID, 0, bs - 1] + [bs + i for i in range(num_tokens - 3)],
+        dtype=torch.int64,
+    )
+    for c in p_caches:
+        c.store(residual, pre_mix, slots)
+        assert torch.count_nonzero(c.kv_cache[0]) == 0
+
+    # Exact NIXL RDMA byte-slice READ: D_rank reads 20,992 B/block from
+    # P_rank = d_rank // 2 at head offset (d_rank % 2) * 20,992 with block_stride.
+    for d_rank in range(8):
+        p_rank = d_rank // 2
+        head_offset = (d_rank % 2) * shard_page_bytes
+        for b in range(num_blocks):
+            src_start = b * block_stride + head_offset
+            dst_start = b * block_stride
+            d_pools[d_rank][dst_start : dst_start + shard_page_bytes].copy_(
+                p_pools[p_rank][src_start : src_start + shard_page_bytes]
+            )
+        assert torch.count_nonzero(d_caches[d_rank].kv_cache[0]) == 0
+
+    real_slots = slots[3:]
+    # Verify every D rank independently unpacks the exact pre_mix_19 and its
+    # own 640-dim residual shard, and full TP8 all-gather matches bit-exactly!
+    d_unpacked = [
+        c._unpack_rows(
+            c.kv_cache.transpose(1, 2)[
+                real_slots // c.block_size, real_slots % c.block_size
+            ].contiguous()
+        )
+        for c in d_caches
+    ]
+    for d_rank, (shard_res, shard_pm) in enumerate(d_unpacked):
+        assert torch.equal(shard_pm, pre_mix[3:])
+        assert torch.equal(
+            shard_res, residual[3:, :, d_rank * 640 : (d_rank + 1) * 640]
+        )
+
+    def fake_tp8_all_gather(_shard: torch.Tensor, dim: int) -> torch.Tensor:
+        return torch.cat([s for s, _ in d_unpacked], dim=dim)
+
+    for c in d_caches:
+        got_res, got_pm = c.load_full(real_slots, all_gather_fn=fake_tp8_all_gather)
+        assert torch.equal(got_res, residual[3:])
+        assert torch.equal(got_pm, pre_mix[3:])
 
 
 def test_token_parallel_tail_rows_and_store_token_parallel_tp8():
@@ -558,7 +738,9 @@ def test_token_parallel_tail_rows_and_store_token_parallel_tp8():
     num_blocks = (num_tokens // bs) + 4
     for c in caches:
         c.bind_kv_cache(
-            torch.zeros((num_blocks, 1, bs, c.row_bytes), dtype=torch.uint8)
+            torch.zeros(
+                (num_blocks, c.local_shards, bs, c.row_bytes), dtype=torch.uint8
+            )
         )
 
     # Map each token i -> physical slot (bs + i)
@@ -616,7 +798,9 @@ def test_token_parallel_tail_rows_and_store_token_parallel_tp8():
             register_context=False,
         )
         tmp.bind_kv_cache(
-            torch.zeros((num_blocks, 1, bs, tmp.row_bytes), dtype=torch.uint8)
+            torch.zeros(
+                (num_blocks, tmp.local_shards, bs, tmp.row_bytes), dtype=torch.uint8
+            )
         )
         tmp.store_token_parallel(
             full_res[r * shard : (r + 1) * shard],
@@ -666,7 +850,9 @@ def test_token_parallel_tail_rows_and_store_token_parallel_tp8():
         return torch.cat(
             [
                 c._unpack_rows(
-                    c.kv_cache[check_slots // c.block_size, check_slots % c.block_size]
+                    c.kv_cache.transpose(1, 2)[
+                        check_slots // c.block_size, check_slots % c.block_size
+                    ].contiguous()
                 )[0]
                 for c in caches
             ],
@@ -851,7 +1037,9 @@ def _make_toy_v4_model(
         register_context=False,
     )
     bc.bind_kv_cache(
-        torch.zeros((64, 1, bc.block_size, bc.row_bytes), dtype=torch.uint8)
+        torch.zeros(
+            (64, bc.local_shards, bc.block_size, bc.row_bytes), dtype=torch.uint8
+        )
     )
     model.boundary_cache = bc
     return model
@@ -1141,15 +1329,23 @@ def test_nixl_compat_hash_tp_guard_and_recordable_metadata_graphs(monkeypatch):
     h_p_tp4 = compute_nixl_compatibility_hash(
         _cfg(tp=4, encoder_only=True, with_dspark=False, num_spec=0), "FLASHINFER_MLA"
     )
+    h_p_tp2 = compute_nixl_compatibility_hash(
+        _cfg(tp=2, encoder_only=True, with_dspark=False, num_spec=0), "FLASHINFER_MLA"
+    )
+    h_p_tp16 = compute_nixl_compatibility_hash(
+        _cfg(tp=16, encoder_only=True, with_dspark=False, num_spec=0), "FLASHINFER_MLA"
+    )
     h_d_std = compute_nixl_compatibility_hash(
         _cfg(tp=8, encoder_only=False, with_dspark=True, num_spec=5), "FLASHINFER_MLA"
     )
     assert h_p_tp8 == h_d_tp8
+    assert h_p_tp4 == h_p_tp8
     assert h_p_tp8 != h_d_ring16
-    assert h_p_tp8 != h_p_tp4
+    assert h_p_tp8 != h_p_tp2
+    assert h_p_tp8 != h_p_tp16
     assert h_p_tp8 != h_d_std
 
-    # Worker handshake fails closed on TP mismatch or DCP > 1
+    # Worker handshake fails closed on P_TP > D_TP, non-divisible TP, or DCP > 1
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
         NixlAgentMetadata,
     )
@@ -1161,23 +1357,35 @@ def test_nixl_compat_hash_tp_guard_and_recordable_metadata_graphs(monkeypatch):
     worker._dcp_replicated_groups = set()
     worker._TRANSFER_MODE = "pull"
 
-    def _make_agent_meta(engine_id: str, tp: int, dcp: int) -> Any:
+    def _make_agent_meta(
+        engine_id: str, local_tp: int, remote_tp: int, dcp: int
+    ) -> Any:
         worker.transfer_topo = SimpleNamespace(
-            tp_size=8,
-            tp_ratio=lambda remote_tp: max(8 // remote_tp, remote_tp // 8),
+            tp_size=local_tp,
+            tp_ratio=lambda r_tp: (
+                local_tp // r_tp if local_tp >= r_tp else -(r_tp // local_tp)
+            ),
             get_engine_info=lambda _eid: SimpleNamespace(
-                remote_tp_size=tp, remote_dcp_size=dcp
+                remote_tp_size=remote_tp, remote_dcp_size=dcp
             ),
         )
         return SimpleNamespace(engine_id=engine_id)
 
-    with pytest.raises(NotImplementedError, match="matching tensor_parallel_size"):
+    with pytest.raises(NotImplementedError, match="local TP >= remote TP"):
         worker._validate_remote_agent_handshake(
-            _make_agent_meta("p_tp4", 4, 1), remote_tp_size=4, remote_dcp_size=1
+            _make_agent_meta("p_tp8_to_d_tp4", 4, 8, 1),
+            remote_tp_size=8,
+            remote_dcp_size=1,
+        )
+    with pytest.raises(NotImplementedError, match="local TP >= remote TP"):
+        worker._validate_remote_agent_handshake(
+            _make_agent_meta("p_tp4_to_d_tp6", 6, 4, 1),
+            remote_tp_size=4,
+            remote_dcp_size=1,
         )
     with pytest.raises(NotImplementedError, match="requires DCP=1"):
         worker._validate_remote_agent_handshake(
-            _make_agent_meta("p_dcp2", 8, 2), remote_tp_size=8, remote_dcp_size=2
+            _make_agent_meta("p_dcp2", 8, 8, 2), remote_tp_size=8, remote_dcp_size=2
         )
     assert NixlAgentMetadata is not None
 
@@ -1396,6 +1604,467 @@ def test_nixl_encoder_only_backoff_zero_and_swa_tail_alignment():
         list(range(300, 316)),
         list(range(31, 47)),
     )
+
+
+def test_nixl_encoder_only_hetero_tp4_to_tp8_packed_blhnc_descriptors(monkeypatch):
+    """End-to-end NIXL worker registration, handshake, and remote descriptor
+    geometry for DeepSeek-V4.1 encoder-only handoff under `BLHNC` packed shared
+    storage:
+    - Packed MLA/Indexer/SWA stays in Region 0 (replicated, identical
+      `packed_member_layouts` on P_TP=4 and D_TP=8).
+    - Compressor continuation ring stays replicated.
+    - `boundary_cache` registers as its own head-sharded non-MLA region
+      (`block_len=41,984` on P_TP=4 vs `20,992` on D_TP=8, `block_stride=273,408`).
+    - All 8 D ranks (`0..7`) pull from `P_rank = d_rank // 2` with
+      `local_consumers == 2`, exact `(addr = base + (d_rank % 2) * 20992,
+      len = 20992, stride = 273408)` for `boundary_cache`, and offset 0 for
+      replicated regions.
+    - Homogeneous `P_TP=8 -> D_TP=8` still works identically.
+    - `P_TP=8 -> D_TP=4` and push-mode heterogeneous TP fail closed.
+    """
+    from collections import defaultdict
+    from copy import deepcopy
+    from threading import Event, Lock
+    from unittest.mock import MagicMock
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker as bw
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+        NixlAgentMetadata,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_worker import (
+        NixlPushConnectorWorker,
+    )
+    from vllm.v1.kv_cache_interface import KVCacheTensor
+
+    block_stride = 273_408
+    num_blocks = 4
+
+    class _RecordingNixl:
+        def __init__(self) -> None:
+            self.raw_dlists: dict[int, np.ndarray] = {}
+            self._next = 1
+
+        def get_reg_descs(self, caches_data, mem_type):
+            return caches_data
+
+        def register_memory(self, descs, backends=None):
+            pass
+
+        def deregister_memory(self, descs):
+            pass
+
+        def get_agent_metadata(self) -> bytes:
+            return b"meta"
+
+        def get_xfer_descs(self, blocks_data, mem_type):
+            return blocks_data
+
+        def prep_xfer_dlist(self, agent, descs, mem_type=None) -> int:
+            handle = self._next
+            self._next += 1
+            self.raw_dlists[handle] = np.asarray(descs, dtype=np.uint64).copy()
+            return handle
+
+        def add_remote_agent(self, metadata: bytes) -> str:
+            return "remote-agent"
+
+        def remove_remote_agent(self, agent_name: str) -> None:
+            pass
+
+        def release_dlist_handle(self, handle: int) -> None:
+            pass
+
+    def _build_worker(
+        *,
+        engine_id: str,
+        tp_size: int,
+        tp_rank: int,
+        push: bool = False,
+    ):
+        main_spec = MLAAttentionSpec(
+            block_size=64,
+            num_kv_heads=1,
+            max_tp_shards=1,
+            head_size=512,
+            dtype=torch.uint8,
+            state_content_bytes=288,
+            alignment=512,
+            model_version="deepseek_v4",
+        )
+        idx_spec = MLAAttentionSpec(
+            block_size=64,
+            num_kv_heads=1,
+            max_tp_shards=1,
+            head_size=132,
+            dtype=torch.uint8,
+            alignment=512,
+        )
+        swa_spec = MLAAttentionSpec(
+            block_size=32,
+            num_kv_heads=1,
+            max_tp_shards=1,
+            head_size=512,
+            dtype=torch.uint8,
+            state_content_bytes=528,
+            alignment=512,
+            model_version="deepseek_v4",
+        )
+        comp_spec = AttentionSpec(
+            block_size=8,
+            num_kv_heads=1,
+            max_tp_shards=1,
+            head_size=513,
+            head_size_v=0,
+            dtype=torch.float32,
+        )
+        bc = DeepseekV4BoundaryCache(
+            hidden_size=5120,
+            hc_mult=4,
+            window_size=128,
+            model_dtype=torch.bfloat16,
+            prefix="language_model.model.layers.20.boundary_cache",
+            tp_size=tp_size,
+            tp_rank=tp_rank,
+            register_context=False,
+        )
+        bc_cfg = bc.get_kv_cache_config(cast(VllmConfig, SimpleNamespace()))
+        bc_spec = bc_cfg.spec
+        assert isinstance(bc_spec, HiddenStateCacheSpec)
+
+        main_name = "language_model.model.layers.20.attn"
+        idx_name = "language_model.model.layers.20.attn.indexer.k_cache"
+        swa_name = "language_model.model.layers.0.attn.swa_cache"
+        comp_name = "language_model.model.layers.2.attn.compressor.state_cache"
+        bc_name = bc.prefix
+
+        global_grp = KVCacheGroup(
+            kv_cache_specs={main_name: main_spec, idx_name: idx_spec},
+            manager_config=FullAttentionManager.layer_config(main_spec).manager_config,
+            block_size=64,
+            enable_kv_transfer=True,
+        )
+        swa_grp = KVCacheGroup(
+            kv_cache_specs={swa_name: swa_spec},
+            manager_config=SlidingWindowManager.layer_config(
+                swa_spec,
+                sliding_window=128,
+                extra_retained_tokens=1,
+                bounded_replay=True,
+                transfer_partition="encoder_swa",
+            ).manager_config,
+            block_size=32,
+            enable_kv_transfer=True,
+        )
+        comp_grp = KVCacheGroup(
+            kv_cache_specs={comp_name: comp_spec},
+            manager_config=CircularBufferManager.layer_config(comp_spec).manager_config,
+            block_size=8,
+            enable_kv_transfer=True,
+        )
+        bc_grp = KVCacheGroup(
+            kv_cache_specs={bc_name: bc_spec},
+            manager_config=bc_cfg.manager_config,
+            block_size=bc.block_size,
+            enable_kv_transfer=True,
+        )
+        groups = [global_grp, swa_grp, comp_grp, bc_grp]
+
+        backing = torch.zeros(num_blocks * block_stride, dtype=torch.uint8)
+        main_view = torch.as_strided(
+            backing,
+            size=(num_blocks, 1, 64, 288),
+            stride=(block_stride, 64 * 288, 288, 1),
+            storage_offset=0,
+        )
+        idx_offset = main_spec.page_size_bytes
+        idx_view = torch.as_strided(
+            backing,
+            size=(num_blocks, 1, 64, 132),
+            stride=(block_stride, 64 * 132, 132, 1),
+            storage_offset=idx_offset,
+        )
+        swa_view = torch.as_strided(
+            backing,
+            size=(num_blocks, 1, 32, 528),
+            stride=(block_stride, 32 * 528, 528, 1),
+            storage_offset=0,
+        )
+        comp_view = torch.as_strided(
+            backing.view(torch.float32),
+            size=(num_blocks, 1, 8, 513),
+            stride=(block_stride // 4, 8 * 513, 513, 1),
+            storage_offset=0,
+        )
+        shard_page = bc.block_size * bc.row_bytes
+        bc_view = torch.as_strided(
+            backing,
+            size=(num_blocks, bc.local_shards, bc.block_size, bc.row_bytes),
+            stride=(block_stride, shard_page, bc.row_bytes, 1),
+            storage_offset=0,
+        )
+        caches = {
+            main_name: main_view,
+            idx_name: idx_view,
+            swa_name: swa_view,
+            comp_name: comp_view,
+            bc_name: bc_view,
+        }
+
+        worker_cls: type[NixlBaseConnectorWorker] = (
+            NixlPushConnectorWorker if push else NixlPullConnectorWorker
+        )
+        worker: Any = object.__new__(worker_cls)
+        if push:
+            worker._push_writer_stop = Event()
+            worker._push_writer_wake = Event()
+            worker._push_writer_thread = MagicMock()
+            worker._sending_transfers_lock = Lock()
+            worker._sending_transfers = defaultdict(list)
+        worker.tp_rank = tp_rank
+        worker.world_size = tp_size
+        worker.transfer_tp_rank = tp_rank
+        worker.transfer_tp_size = tp_size
+        worker.block_size = 64
+        worker.engine_id = engine_id
+        worker.use_mla = True
+        worker.model_config = SimpleNamespace(
+            get_total_num_kv_heads=lambda: 1,
+            get_total_num_hidden_layers=lambda: 40,
+            dtype=torch.bfloat16,
+        )
+        worker.attn_backends = []
+        worker._has_mamba = False
+        worker._is_csa_linear = False
+        worker._supports_pp_hma = False
+        worker._dcp_replicated_groups = set()
+        worker.vllm_config = SimpleNamespace(
+            uses_dsv41_encoder_only_handoff=True,
+            speculative_config=None,
+            cache_config=SimpleNamespace(enable_prefix_caching=True),
+        )
+        worker.kv_transfer_config = SimpleNamespace(enable_permute_local_kv=False)
+        worker.backend_name = "FLASHINFER_MLA_SPARSE_DSV41"
+        worker.num_blocks = num_blocks
+        worker.nixl_memory_type = "VRAM"
+        worker.nixl_backends = None
+        worker.nixl_wrapper = _RecordingNixl()
+        worker._registered_descs = []
+        worker.dst_num_blocks = {}
+        worker._remote_stages = {}
+        worker._remote_agents = defaultdict(dict)
+        worker._engine_by_address = {}
+        worker._handshake_lock = Lock()
+        worker._failed_remote_engines = set()
+        worker._disconnected_remote_engines = set()
+        worker._invalid_remote_engines = set()
+        worker._engine_clock_offset = {}
+        worker._engine_last_active = {}
+        worker._desc_is_dram_by_block_size = {}
+        worker._desc_pos_by_block_size = {}
+        worker._dram_src_handles_by_block_size = {}
+        worker.src_xfer_handles_by_block_size = {}
+        worker.src_blocks_data_by_block_size = {}
+        worker.src_xfer_handles_by_tp_ratio = {}
+        worker._dram_src_handles_by_tp_ratio = {}
+        worker.kv_caches_base_addr = defaultdict(dict)
+        worker.tp_mappings = {}
+        worker.draft_tp_mappings = {}
+        worker._head_sharded_tp_mappings = {}
+        worker._mamba_ssm_size = (0, 0)
+        worker._conv_decomp = None
+        worker.kv_cache_layout = "BLHNC"
+        worker.host_buffer_kv_cache_layout = "BLHNC"
+        worker._physical_blocks_per_logical_kv_block = 1
+        worker._logical_num_blocks = num_blocks
+        worker.region_mem_types = []
+        worker.region_group_ids = []
+        worker._mixed_mem_types = False
+        worker.region_names = []
+        worker.region_num_blocks = []
+        worker._region_is_mla = []
+        worker._head_sharded_draft_kv_heads = None
+        worker._head_sharded_draft_regions = set()
+        worker._head_sharded_hidden_region_heads = {}
+        worker.block_len_per_layer = []
+        worker.block_stride_per_layer = []
+        worker.device_id = 0
+        worker.use_host_buffer = False
+        worker.host_xfer_buffers = {}
+        worker.device_kv_caches = {}
+        worker.pp_size = 1
+        worker.pcp_size = 1
+        worker.dcp_size = 1
+        worker._is_hma_required = True
+        worker._has_packed_cache = True
+        worker.kv_buffer_device = "cuda"
+        worker._layer_specs = {
+            main_name: main_spec,
+            idx_name: idx_spec,
+            swa_name: swa_spec,
+            comp_name: comp_spec,
+            bc_name: bc_spec,
+        }
+        worker._group_spec_types = tuple(
+            type(next(iter(g.kv_cache_specs.values()))) for g in groups
+        )
+        worker.kv_cache_config = KVCacheConfig(
+            num_blocks=num_blocks,
+            kv_cache_tensors=[
+                KVCacheTensor(
+                    size=backing.nbytes,
+                    layers=[name],
+                    layer_stride=block_stride,
+                    block_stride=block_stride,
+                )
+                for name in caches
+            ],
+            kv_cache_groups=groups,
+        )
+        worker._compat_backend_name = lambda: worker.backend_name
+        monkeypatch.setattr(bw, "compute_nixl_compatibility_hash", lambda *a, **k: "ok")
+        worker.register_kv_caches(caches)
+
+        meta = NixlAgentMetadata(
+            engine_id=engine_id,
+            agent_metadata=b"meta",
+            kv_caches_base_addr=list(worker.kv_caches_base_addr[engine_id][tp_rank]),
+            device_id=0,
+            num_blocks=num_blocks,
+            block_lens=list(worker.block_len_per_layer),
+            block_strides=list(worker.block_stride_per_layer),
+            kv_cache_layout="BLHNC",
+            block_size=64,
+            ssm_sizes=(0, 0),
+            attn_backend_name=worker.backend_name,
+            physical_blocks_per_logical_kv_block=1,
+            region_num_blocks=list(worker.region_num_blocks),
+            region_group_ids=list(worker.region_group_ids),
+            region_names=list(worker.region_names),
+            region_mem_types=list(worker.region_mem_types),
+            region_members=[list(m) for m in worker.region_members],
+            layer_group_ids=dict(worker.kv_cache_config.transfer_group_index_by_layer),
+            packed_member_layouts=dict(worker._packed_member_layouts),
+        )
+        return worker, meta, backing
+
+    p4_worker, p4_meta, p4_backing = _build_worker(
+        engine_id="p-tp4", tp_size=4, tp_rank=0
+    )
+    p8_worker, p8_meta, p8_backing = _build_worker(
+        engine_id="p-tp8", tp_size=8, tp_rank=0
+    )
+
+    # Verify registration splits packed MLA/SWA (Region 0), compressor ring
+    # (Region 1, replicated), and boundary_cache (Region 2, head-sharded).
+    bc_region_p4 = next(
+        i
+        for i, members in enumerate(p4_worker.region_members)
+        if "language_model.model.layers.20.boundary_cache" in members
+    )
+    comp_region_p4 = next(
+        i
+        for i, members in enumerate(p4_worker.region_members)
+        if "language_model.model.layers.2.attn.compressor.state_cache" in members
+    )
+    mla_region_p4 = next(
+        i
+        for i, members in enumerate(p4_worker.region_members)
+        if "language_model.model.layers.20.attn" in members
+    )
+    assert len({mla_region_p4, comp_region_p4, bc_region_p4}) == 3
+    assert p4_worker._region_is_mla[mla_region_p4] is True
+    assert p4_worker._region_is_mla[comp_region_p4] is True
+    assert p4_worker._region_is_mla[bc_region_p4] is False
+    assert p4_worker.block_len_per_layer[mla_region_p4] == block_stride
+    assert p4_worker.block_len_per_layer[comp_region_p4] == 16_416
+    assert p4_worker.block_len_per_layer[bc_region_p4] == 41_984
+    assert p4_worker._head_sharded_hidden_region_heads == {bc_region_p4: 8}
+    assert p4_worker._packed_member_layouts == p8_worker._packed_member_layouts
+    assert "language_model.model.layers.20.boundary_cache" not in (
+        p4_worker._packed_member_layouts
+    )
+
+    # 1. All 8 D_TP=8 ranks handshake with P_TP=4 and get exact head-sliced descs
+    p4_base = p4_backing.data_ptr()
+    for d_rank in range(8):
+        d_worker, _, _d_backing = _build_worker(
+            engine_id=f"d-tp8-{d_rank}", tp_size=8, tp_rank=d_rank
+        )
+        assert d_worker._packed_member_layouts == p4_worker._packed_member_layouts
+        assert d_worker.block_len_per_layer[bc_region_p4] == 20_992
+        assert d_worker._head_sharded_hidden_region_heads == {bc_region_p4: 8}
+
+        p_rank = d_rank // 2
+        p4_meta_copy = deepcopy(p4_meta)
+        agent_name = d_worker.add_remote_agent(
+            p4_meta_copy, remote_tp_rank=p_rank, remote_tp_size=4, remote_dcp_size=1
+        )
+        d_worker._remote_agents["p-tp4"][(0, p_rank)] = agent_name
+        plan = d_worker.tp_mappings["p-tp4"]
+        assert plan.all_source_ranks == (p_rank,)
+        assert plan.local_consumers == 2
+        assert ("p-tp4", 8) in d_worker._head_sharded_tp_mappings
+
+        remote_descs = d_worker._build_fa_remote(plan, p4_meta_copy, block_size_ratio=1)
+        assert remote_descs[mla_region_p4].tolist() == [
+            p4_base,
+            block_stride,
+            0,
+            block_stride,
+            num_blocks,
+        ]
+        assert remote_descs[comp_region_p4].tolist() == [
+            p4_base,
+            16_416,
+            0,
+            block_stride,
+            num_blocks,
+        ]
+        assert remote_descs[bc_region_p4].tolist() == [
+            p4_base + (d_rank % 2) * 20_992,
+            20_992,
+            0,
+            block_stride,
+            num_blocks,
+        ]
+
+        # Cleanup releases head-sharded TP mappings cleanly
+        d_worker._cleanup_remote_engine("p-tp4", log_eviction=False)
+        assert ("p-tp4", 8) not in d_worker._head_sharded_tp_mappings
+
+    # 2. Homogeneous P_TP=8 -> D_TP=8 still works identically (offset 0)
+    d8_worker, _, _ = _build_worker(engine_id="d-tp8-hom", tp_size=8, tp_rank=3)
+    p8_meta_copy = deepcopy(p8_meta)
+    d8_worker.add_remote_agent(
+        p8_meta_copy, remote_tp_rank=3, remote_tp_size=8, remote_dcp_size=1
+    )
+    plan8 = d8_worker.tp_mappings["p-tp8"]
+    assert plan8.all_source_ranks == (3,)
+    assert plan8.local_consumers == 1
+    remote8 = d8_worker._build_fa_remote(plan8, p8_meta_copy, block_size_ratio=1)
+    assert remote8[bc_region_p4].tolist() == [
+        p8_backing.data_ptr(),
+        20_992,
+        0,
+        block_stride,
+        num_blocks,
+    ]
+
+    # 3. P_TP=8 -> D_TP=4 fails closed with NotImplementedError
+    d4_worker, _, _ = _build_worker(engine_id="d-tp4", tp_size=4, tp_rank=0)
+    with pytest.raises(NotImplementedError, match="local TP >= remote TP"):
+        d4_worker.add_remote_agent(
+            deepcopy(p8_meta), remote_tp_rank=0, remote_tp_size=8, remote_dcp_size=1
+        )
+
+    # 4. Push mode with heterogeneous TP fails closed for TP-sharded hidden state
+    push_worker, _, _ = _build_worker(
+        engine_id="d-tp8-push", tp_size=8, tp_rank=0, push=True
+    )
+    with pytest.raises(NotImplementedError, match="push mode"):
+        push_worker.add_remote_agent(
+            deepcopy(p4_meta), remote_tp_rank=0, remote_tp_size=4, remote_dcp_size=1
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -2033,7 +2702,9 @@ def test_boundary_subgraph_persistent_is_padding_and_wrapper_forwarding():
 
     # 3. Branch-free store keeps null block 0 all-zeros on pad/null slots
     bc.bind_kv_cache(
-        torch.zeros((8, 1, bc.block_size, bc.row_bytes), dtype=torch.uint8)
+        torch.zeros(
+            (8, bc.local_shards, bc.block_size, bc.row_bytes), dtype=torch.uint8
+        )
     )
     res = torch.ones((3, 4, 32), dtype=torch.bfloat16)
     pm = torch.ones((3, 4), dtype=torch.float32)

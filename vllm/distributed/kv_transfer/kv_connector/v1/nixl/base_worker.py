@@ -582,11 +582,72 @@ class NixlBaseConnectorWorker:
                 ):
                     continue
             spec = self._layer_specs[name]
+            if isinstance(spec, HiddenStateCacheSpec):
+                continue
             assert isinstance(spec, AttentionSpec) and spec.num_kv_heads <= heads, (
                 f"Draft region {name!r} is inconsistent with {heads} total KV heads"
             )
             regions.add(i)
         return regions
+
+    def _get_head_sharded_hidden_region_heads(self) -> dict[int, int]:
+        """Map non-replicated TP-sharded `HiddenStateCacheSpec` regions under
+        an MLA target to their canonical shard count (`max_tp_shards`)."""
+        if not self.use_mla:
+            return {}
+        regions: dict[int, int] = {}
+        for i, name in enumerate(self.region_names):
+            if self._is_region_replicated(i):
+                continue
+            spec = self._layer_specs.get(name)
+            if (
+                isinstance(spec, HiddenStateCacheSpec)
+                and spec.max_tp_shards is not None
+                and spec.max_tp_shards > 1
+            ):
+                assert spec.num_kv_heads <= spec.max_tp_shards, (
+                    f"Hidden-state region {name!r} has {spec.num_kv_heads} local "
+                    f"shards exceeding max_tp_shards={spec.max_tp_shards}"
+                )
+                regions[i] = spec.max_tp_shards
+        return regions
+
+    def _get_head_sharded_region_heads(self) -> dict[int, int]:
+        """Map every head-sharded non-MLA region (GQA draft or TP-sharded
+        `HiddenStateCacheSpec`) to its total head/shard count."""
+        regions: dict[int, int] = {}
+        draft_regions = getattr(self, "_head_sharded_draft_regions", ())
+        if draft_regions:
+            draft_heads = getattr(self, "_head_sharded_draft_kv_heads", None)
+            if draft_heads is not None:
+                for r in draft_regions:
+                    regions[r] = draft_heads
+        hidden_regions = getattr(self, "_head_sharded_hidden_region_heads", None)
+        if hidden_regions:
+            regions.update(hidden_regions)
+        return regions
+
+    def _has_head_sharded_regions(self) -> bool:
+        """Whether this worker owns any head-sharded draft or hidden-state
+        region under an MLA target."""
+        return bool(
+            getattr(self, "_head_sharded_draft_regions", None)
+            or getattr(self, "_head_sharded_hidden_region_heads", None)
+        )
+
+    def _get_head_sharded_region_plan(
+        self, engine_id: EngineId, local_region: int, default_plan: TPMapping
+    ) -> TPMapping:
+        """Return the head-sharded `TPMapping` for `local_region`, or `default_plan`."""
+        total_heads = self._get_head_sharded_region_heads().get(local_region)
+        if total_heads is None:
+            return default_plan
+        mappings = getattr(self, "_head_sharded_tp_mappings", None)
+        if mappings is not None and (engine_id, total_heads) in mappings:
+            return mappings[(engine_id, total_heads)]
+        if local_region in getattr(self, "_head_sharded_draft_regions", ()):
+            return self.draft_tp_mappings[engine_id]
+        return default_plan
 
     def _compat_backend_name(self) -> str:
         """Attention backend name folded into the compatibility hash.
@@ -1298,6 +1359,7 @@ class NixlBaseConnectorWorker:
         # combining both (e.g. GQA main + MLA Eagle-3 draft).
         self._region_is_mla = list[bool]()
         self._head_sharded_draft_regions = set[int]()
+        self._head_sharded_hidden_region_heads: dict[int, int] = {}
         self._ssm_region_indices: list[int] | None = None
         # Per transfer group, the regions holding its layers (None: all). Tracked
         # explicitly because aliased layers share a region keyed by address, so
@@ -1329,9 +1391,11 @@ class NixlBaseConnectorWorker:
         self._packed_member_layouts: dict[str, tuple[int, int]] = {}
         # Per-engine TP mappings. Generated during handshake.
         self.tp_mappings: dict[EngineId, TPMapping] = {}
-        # GQA draft under an MLA target: its SPLIT regions use a draft TP mapping.
+        # GQA draft or TP-sharded hidden state under an MLA target: its SPLIT
+        # regions use a head-sharded TP mapping keyed by total shard/head count.
         self._head_sharded_draft_kv_heads = self._resolve_head_sharded_draft_kv_heads()
         self.draft_tp_mappings: dict[EngineId, TPMapping] = {}
+        self._head_sharded_tp_mappings: dict[tuple[EngineId, int], TPMapping] = {}
 
         self.enforce_compat_hash = self.kv_transfer_config.get_from_extra_config(
             "enforce_handshake_compat", True
@@ -1870,7 +1934,7 @@ class NixlBaseConnectorWorker:
         registration_ranges: dict[tuple[int, str], tuple[int, int, int]] = {}
         region_mem_types: list[str] = []
         seen_base_addresses: list[int] = []
-        seen_region_keys: list[tuple[int, int]] = []
+        seen_region_keys: list[tuple[int, int, int]] = []
         self._ssm_region_indices = []
         ssm_only_regions: set[int] = set()
         self._decoupled_ssm_only_regions = ssm_only_regions
@@ -1948,7 +2012,17 @@ class NixlBaseConnectorWorker:
                 if isinstance(layer_spec, MambaSpec)
                 else logical_num_blocks * self._physical_blocks_per_logical_kv_block
             )
-            is_mla_region = isinstance(layer_spec, MLAAttentionSpec)
+            tp_sharded_hidden_shards = (
+                layer_spec.max_tp_shards
+                if isinstance(layer_spec, HiddenStateCacheSpec)
+                and layer_spec.max_tp_shards is not None
+                and layer_spec.max_tp_shards > 1
+                else 1
+            )
+            is_mla_region = (
+                isinstance(layer_spec, MLAAttentionSpec)
+                and tp_sharded_hidden_shards == 1
+            )
             logger.debug(
                 "Registering layer %s with cache shape: %s", layer_name, cache.shape
             )
@@ -2115,7 +2189,7 @@ class NixlBaseConnectorWorker:
                 # sizes (DSv4.1 SWA, indexer and compressor caches), so views at
                 # one address share a region only if their block_len matches.
                 # A packed PP producer keeps one region per layer.
-                region_key = (base_addr, block_len)
+                region_key = (base_addr, block_len, tp_sharded_hidden_shards)
                 if region_key in seen_region_keys and not split_packed_rows:
                     region_index = seen_region_keys.index(region_key)
                     assert region_mem_types[region_index] == mem_type
@@ -2198,12 +2272,17 @@ class NixlBaseConnectorWorker:
             for group_id in range(len(self.kv_cache_config.transfer_groups))
         ]
         self._head_sharded_draft_regions = self._get_head_sharded_draft_regions()
+        self._head_sharded_hidden_region_heads = (
+            self._get_head_sharded_hidden_region_heads()
+        )
+        head_sharded_regions = set(self._get_head_sharded_region_heads())
         if self.use_mla:
-            # Beside an MLA target, the other attention pages but a draft's
-            # (e.g. an indexer's ring of pooled keys, stored as two "heads")
-            # hold the same content on every TP rank.
+            # Beside an MLA target, the other attention pages except head-sharded
+            # draft or TP-sharded hidden-state regions (e.g. an indexer's ring of
+            # pooled keys, stored as two "heads") hold the same content on every
+            # TP rank.
             for i, name in enumerate(self.region_names):
-                if i not in self._head_sharded_draft_regions and isinstance(
+                if i not in head_sharded_regions and isinstance(
                     self._layer_specs.get(name), AttentionSpec
                 ):
                     self._region_is_mla[i] = True
@@ -2652,10 +2731,8 @@ class NixlBaseConnectorWorker:
             if replicated:
                 num_reads, rank_offset = 1, 0
             else:
-                region_plan = (
-                    self.draft_tp_mappings[nixl_agent_meta.engine_id]
-                    if local_region in self._head_sharded_draft_regions
-                    else plan
+                region_plan = self._get_head_sharded_region_plan(
+                    nixl_agent_meta.engine_id, local_region, plan
                 )
                 num_reads = len(region_plan.source_ranks_per_group[fa_group_idx])
                 rank_offset = region_plan.rank_offset_factor * remote_kv_block_len
@@ -2944,14 +3021,25 @@ class NixlBaseConnectorWorker:
             group_spec_types=self._group_spec_types,
             remote_dcp_size=remote_dcp_size,
         )
+        head_sharded_region_heads = self._get_head_sharded_region_heads()
+        if head_sharded_region_heads:
+            if not hasattr(self, "_head_sharded_tp_mappings"):
+                self._head_sharded_tp_mappings = {}
+            for total_heads in set(head_sharded_region_heads.values()):
+                self._head_sharded_tp_mappings[(engine_id, total_heads)] = (
+                    compute_tp_mapping(
+                        transfer_topology=transfer_topo,
+                        remote_tp_size=remote_tp_size,
+                        group_spec_types=self._group_spec_types,
+                        remote_dcp_size=remote_dcp_size,
+                        head_sharded_kv_heads=total_heads,
+                    )
+                )
         if self._head_sharded_draft_regions:
-            self.draft_tp_mappings[engine_id] = compute_tp_mapping(
-                transfer_topology=transfer_topo,
-                remote_tp_size=remote_tp_size,
-                group_spec_types=self._group_spec_types,
-                remote_dcp_size=remote_dcp_size,
-                head_sharded_kv_heads=self._head_sharded_draft_kv_heads,
-            )
+            assert self._head_sharded_draft_kv_heads is not None
+            self.draft_tp_mappings[engine_id] = self._head_sharded_tp_mappings[
+                (engine_id, self._head_sharded_draft_kv_heads)
+            ]
 
         remote_agent_name = self.nixl_wrapper.add_remote_agent(
             nixl_agent_meta.agent_metadata
@@ -3230,7 +3318,6 @@ class NixlBaseConnectorWorker:
                 f"transfer_mode={self._TRANSFER_MODE}."
             )
 
-        tp_ratio = self.transfer_topo.tp_ratio(remote_tp_size)
         if (
             getattr(
                 getattr(self, "vllm_config", None),
@@ -3239,10 +3326,14 @@ class NixlBaseConnectorWorker:
             )
             is True
         ):
-            if tp_ratio != 1:
+            if (
+                remote_tp_size <= 0
+                or self.transfer_topo.tp_size < remote_tp_size
+                or self.transfer_topo.tp_size % remote_tp_size != 0
+            ):
                 raise NotImplementedError(
                     "DeepSeek-V4.1 encoder-only boundary handoff requires "
-                    "matching tensor_parallel_size between P and D "
+                    "local TP >= remote TP and divisible "
                     f"(local TP={self.transfer_topo.tp_size}, "
                     f"remote TP={remote_tp_size})."
                 )
@@ -3251,6 +3342,7 @@ class NixlBaseConnectorWorker:
                     "DeepSeek-V4.1 encoder-only boundary handoff requires DCP=1 "
                     f"(local DCP={self.dcp_size}, remote DCP={remote_dcp_size})."
                 )
+        tp_ratio = self.transfer_topo.tp_ratio(remote_tp_size)
         block_size_ratio = self.transfer_topo.block_size_ratio(
             nixl_agent_meta.block_size
         )
@@ -3261,25 +3353,25 @@ class NixlBaseConnectorWorker:
             assert not (
                 tp_ratio < 0 and self.transfer_topo.is_kv_replicated(remote_engine_id)
             )
-        has_draft_regions = bool(self._head_sharded_draft_regions)
-        draft_local_heads = draft_remote_heads = 1
-        if has_draft_regions:
-            assert self._head_sharded_draft_kv_heads is not None
-            draft_local_heads = max(
-                1, self._head_sharded_draft_kv_heads // self.transfer_topo.tp_size
+        head_sharded_region_heads = self._get_head_sharded_region_heads()
+        head_sharded_region_ratios: dict[int, tuple[int, int]] = {
+            region_idx: (
+                max(1, total_heads // self.transfer_topo.tp_size),
+                max(1, total_heads // remote_tp_size),
             )
-            draft_remote_heads = max(
-                1, self._head_sharded_draft_kv_heads // remote_tp_size
+            for region_idx, total_heads in head_sharded_region_heads.items()
+        }
+        if head_sharded_region_heads and (
+            tp_ratio < 0 or self.dcp_size > 1 or remote_dcp_size > 1
+        ):
+            raise NotImplementedError(
+                "NIXL head-sharded draft or hidden-state KV under an MLA target "
+                "requires local TP >= remote TP and no DCP: "
+                f"local TP={self.transfer_topo.tp_size}, "
+                f"remote TP={remote_tp_size}, "
+                f"local DCP={self.dcp_size}, remote DCP={remote_dcp_size}, "
+                f"transfer_mode={self._TRANSFER_MODE}."
             )
-            if tp_ratio < 0 or self.dcp_size > 1 or remote_dcp_size > 1:
-                raise NotImplementedError(
-                    "NIXL head-sharded draft KV under an MLA target requires "
-                    "local TP >= remote TP and no DCP: "
-                    f"local TP={self.transfer_topo.tp_size}, "
-                    f"remote TP={remote_tp_size}, "
-                    f"local DCP={self.dcp_size}, remote DCP={remote_dcp_size}, "
-                    f"transfer_mode={self._TRANSFER_MODE}."
-                )
 
         remote_physical_per_logical = (
             nixl_agent_meta.physical_blocks_per_logical_kv_block
@@ -3405,20 +3497,19 @@ class NixlBaseConnectorWorker:
                 "Heterogeneous TP head-dimension splitting requires contiguous heads. "
                 "Use a block-contiguous layout (e.g. LBHNC) on the prefill side."
             )
-        # The MLA exemption above does not cover a head-sharded draft, which
-        # slices the prefill draft block by head.
-        if (
-            has_draft_regions
-            and draft_remote_heads != draft_local_heads
-            and (
-                nixl_agent_meta.kv_cache_layout != kv_cache_layout
-                or not KVCacheLayout[kv_cache_layout].is_block_contiguous
-            )
+        # The MLA exemption above does not cover head-sharded draft or
+        # TP-sharded hidden-state regions, which slice the prefill block by head.
+        if any(
+            remote_heads != local_heads
+            for local_heads, remote_heads in head_sharded_region_ratios.values()
+        ) and (
+            nixl_agent_meta.kv_cache_layout != kv_cache_layout
+            or not KVCacheLayout[kv_cache_layout].is_block_contiguous
         ):
             raise RuntimeError(
-                "Head-sharded draft KV under an MLA target needs the same "
-                "block-contiguous kv_cache_layout (e.g. LBHNC) on prefill and "
-                f"decode, got local={kv_cache_layout}, "
+                "Head-sharded draft or hidden-state KV under an MLA target "
+                "needs the same block-contiguous kv_cache_layout (e.g. LBHNC "
+                f"or BLHNC) on prefill and decode, got local={kv_cache_layout}, "
                 f"remote={nixl_agent_meta.kv_cache_layout}."
             )
 
@@ -3467,14 +3558,16 @@ class NixlBaseConnectorWorker:
                         ssm_pairs.append((region_idx, block_len))
                         continue
                     attn_local_lens.append(self.block_len_per_layer[region_idx])
-                    attn_expected_lens.append(
-                        block_len
-                        * block_size_ratio
-                        * draft_local_heads
-                        // draft_remote_heads
-                        if region_idx in self._head_sharded_draft_regions
-                        else block_len * block_size_ratio
-                    )
+                    if region_idx in head_sharded_region_ratios:
+                        local_heads, remote_heads = head_sharded_region_ratios[
+                            region_idx
+                        ]
+                        expected_len = (
+                            block_len * block_size_ratio * local_heads // remote_heads
+                        )
+                    else:
+                        expected_len = block_len * block_size_ratio
+                    attn_expected_lens.append(expected_len)
                     attn_region_names.append(self.region_names[region_idx])
                 assert attn_local_lens == attn_expected_lens, (
                     "Decoupled hybrid MLA block lengths must match "
@@ -3523,9 +3616,9 @@ class NixlBaseConnectorWorker:
                 assert local_lens == [
                     block_len
                     * block_size_ratio
-                    * draft_local_heads
-                    // draft_remote_heads
-                    if region_idx in self._head_sharded_draft_regions
+                    * head_sharded_region_ratios[region_idx][0]
+                    // head_sharded_region_ratios[region_idx][1]
+                    if region_idx in head_sharded_region_ratios
                     else block_len * block_size_ratio
                     for region_idx, block_len in zip(
                         local_regions, nixl_agent_meta.block_lens, strict=True
@@ -3547,10 +3640,9 @@ class NixlBaseConnectorWorker:
             for i, region_idx in enumerate(local_regions):
                 local_len = self.block_len_per_layer[region_idx]
                 remote_len = nixl_agent_meta.block_lens[i]
-                if region_idx in self._head_sharded_draft_regions:
+                if region_idx in head_sharded_region_ratios:
                     replicated = False
-                    local_heads = draft_local_heads
-                    remote_heads = draft_remote_heads
+                    local_heads, remote_heads = head_sharded_region_ratios[region_idx]
                 else:
                     replicated = model_replicated or self._is_region_replicated(
                         region_idx
@@ -4828,6 +4920,10 @@ class NixlBaseConnectorWorker:
         self.dst_num_blocks.pop(engine_id, None)
         self.tp_mappings.pop(engine_id, None)
         self.draft_tp_mappings.pop(engine_id, None)
+        head_sharded_tp_mappings = getattr(self, "_head_sharded_tp_mappings", None)
+        if head_sharded_tp_mappings is not None:
+            for key in [k for k in head_sharded_tp_mappings if k[0] == engine_id]:
+                del head_sharded_tp_mappings[key]
         if self.transfer_topo is not None:
             self.transfer_topo.unregister_remote_engine(engine_id)
 
