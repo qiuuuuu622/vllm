@@ -258,6 +258,20 @@ def _calibrate_collective_envelope(
         bufs.clear()
 
 
+def _stream_compatible(workspace: Any, device: torch.device) -> bool:
+    """Return False when `workspace` is bound to a different CUDA stream.
+
+    Shared workspaces (e.g. TP workspaces shared with `tpc`) must not execute
+    on an auxiliary overlap stream when already bound to the primary stream.
+    """
+    bound = getattr(workspace, "_stream", None)
+    if not isinstance(bound, torch.cuda.Stream) or device.type != "cuda":
+        return True
+    if torch.cuda.is_current_stream_capturing():
+        return True
+    return bool(torch.cuda.current_stream(device) == bound)
+
+
 def _valid_output_buffer(inp: torch.Tensor, out: torch.Tensor, world_size: int) -> bool:
     """Whether `out` is a valid non-overlapping 16-byte-aligned gather buffer."""
     if (
@@ -827,6 +841,7 @@ class FlashInferPcieIpcAllReduce:
         workspace = self.ag_workspace
         if (
             workspace is None
+            or not _stream_compatible(workspace, self.device)
             or (
                 (TransportContext.current() if context is None else context)
                 is TransportContext.SM_CONTENDED_DBO
@@ -862,6 +877,7 @@ class FlashInferPcieIpcAllReduce:
         if (
             self.disabled
             or workspace is None
+            or not _stream_compatible(workspace, self.device)
             or (
                 (TransportContext.current() if context is None else context)
                 is TransportContext.SM_CONTENDED_DBO
@@ -901,6 +917,7 @@ class FlashInferPcieIpcAllReduce:
         if (
             self.disabled
             or workspace is None
+            or not _stream_compatible(workspace, self.device)
             or (
                 (TransportContext.current() if context is None else context)
                 is TransportContext.SM_CONTENDED_DBO
@@ -1129,6 +1146,7 @@ class FlashInferPcieIpcAllGather:
         if (
             self.disabled
             or self.workspace is None
+            or not _stream_compatible(self.workspace, self.device)
             or inp.dim() != 2
             or (
                 (TransportContext.current() if context is None else context)
@@ -1222,12 +1240,14 @@ def all_gather_widths(
     *,
     include_dcp: bool = False,
     include_dcp_prefill: bool = True,
+    include_tpc: bool = False,
 ) -> set[int]:
-    """Shard widths of the tensor-parallel (and optionally shared-DCP)
-    all-gathers of the models' forward: vocabulary-parallel LM heads,
-    gathering column-parallel linears, modules declaring `tp_all_gather_width`
-    / `tp_all_gather_widths`, and (when `include_dcp`) `dcp_all_gather_widths`
-    plus `MLADCPManager` query/LSE gathers.
+    """Shard widths of the tensor-parallel (and optionally shared-DCP /
+    shared-TPC) all-gathers of the models' forward: vocabulary-parallel LM
+    heads, gathering column-parallel linears, modules declaring
+    `tp_all_gather_width` / `tp_all_gather_widths`, (when `include_dcp`)
+    `dcp_all_gather_widths` plus `MLADCPManager` query/LSE gathers, and (when
+    `include_tpc`) `tpc_all_gather_widths`.
 
     A module whose shards have another element type than `dtype` names it in
     `tp_all_gather_dtype` or as `(width, elem_dtype)` pairs; its width is
@@ -1271,6 +1291,10 @@ def all_gather_widths(
             )
             if mgr_specs:
                 widths.update(_collect_width_specs(mgr_specs, dtype))
+        if include_tpc:
+            tpc_specs = getattr(module, "tpc_all_gather_widths", None)
+            if tpc_specs:
+                widths.update(_collect_width_specs(tpc_specs, dtype))
     return widths
 
 
@@ -1312,29 +1336,41 @@ def all_reduce_widths(models: Iterable[torch.nn.Module]) -> set[int]:
     }
 
 
-def _dcp_shares_tp_pcie_ipc(tp_group: Any) -> bool:
-    """Whether the DCP group shares TP's FlashInfer PCIe IPC workspaces."""
-    from vllm.distributed import parallel_state
+def _group_shares_tp_pcie_ipc(tp_group: Any, peer_group: Any | None) -> bool:
+    """Whether `peer_group` shares TP's FlashInfer PCIe IPC workspaces."""
     from vllm.distributed.device_communicators.cuda_communicator import (
         CudaCommunicator,
     )
 
-    dcp_group = parallel_state._DCP
-    if dcp_group is None or dcp_group.world_size <= 1:
+    if peer_group is None or peer_group.world_size <= 1:
         return False
     tp_comm = tp_group.device_communicator
-    dcp_comm = dcp_group.device_communicator
+    peer_comm = peer_group.device_communicator
     if not isinstance(tp_comm, CudaCommunicator) or not isinstance(
-        dcp_comm, CudaCommunicator
+        peer_comm, CudaCommunicator
     ):
         return False
     return (
         tp_comm.fi_pcie_ipc_ag_comm is not None
-        and dcp_comm.fi_pcie_ipc_ag_comm is tp_comm.fi_pcie_ipc_ag_comm
+        and peer_comm.fi_pcie_ipc_ag_comm is tp_comm.fi_pcie_ipc_ag_comm
     ) or (
         tp_comm.fi_pcie_ipc_ar_comm is not None
-        and dcp_comm.fi_pcie_ipc_ar_comm is tp_comm.fi_pcie_ipc_ar_comm
+        and peer_comm.fi_pcie_ipc_ar_comm is tp_comm.fi_pcie_ipc_ar_comm
     )
+
+
+def _dcp_shares_tp_pcie_ipc(tp_group: Any) -> bool:
+    """Whether the DCP group shares TP's FlashInfer PCIe IPC workspaces."""
+    from vllm.distributed import parallel_state
+
+    return _group_shares_tp_pcie_ipc(tp_group, parallel_state._DCP)
+
+
+def _tpc_shares_tp_pcie_ipc(tp_group: Any) -> bool:
+    """Whether the token-parallel (`tpc`) group shares TP's PCIe IPC workspaces."""
+    from vllm.distributed import parallel_state
+
+    return _group_shares_tp_pcie_ipc(tp_group, parallel_state._TPC)
 
 
 def warmup_flashinfer_pcie_ipc(worker: "Worker") -> None:
@@ -1387,6 +1423,7 @@ def warmup_flashinfer_pcie_ipc(worker: "Worker") -> None:
     if isinstance(draft, torch.nn.Module):
         models.append(draft)
     dcp_shares_tp = _dcp_shares_tp_pcie_ipc(tp_group)
+    tpc_shares_tp = _tpc_shares_tp_pcie_ipc(tp_group)
     pynccl_comm = communicator.pynccl_comm
     # Collectives time against the DMA ring where the ring takes over.
     dma_ring = communicator.pcie_dma_ring
@@ -1435,6 +1472,7 @@ def warmup_flashinfer_pcie_ipc(worker: "Worker") -> None:
                 dtype,
                 include_dcp=dcp_shares_tp,
                 include_dcp_prefill=include_dcp_prefill,
+                include_tpc=tpc_shares_tp,
             ),
             dtype=dtype,
             capture_sizes=capture_sizes,

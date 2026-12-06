@@ -832,6 +832,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 _COMBINE_TOPK_SWA_INDICES_KERNEL.register_warmup()
 
         if token_parallel:
+            # Shard width for `kv` / `window_kv` / `latent` gathers on `tpc`
+            # when `tpc` shares TP's FlashInfer PCIe IPC workspace.
+            self.tpc_all_gather_widths: tuple[int, ...] = (self.head_dim,)
             self.set_token_parallel_group(get_token_parallel_group())
 
     def set_token_parallel_group(self, group: GroupCoordinator | None) -> None:
@@ -1135,26 +1138,63 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
 
         if handoff_cp_gather:
             q = self._wq_b_proj(qr, qr_scale)
+            window_kv = None
+            cache_kv = None
+            export_rows = self._token_parallel_export_rows(attn_metadata)
+            kv_gathered_early = False
             if (
                 compressor is not None
                 and getattr(compressor, "state_cache", None) is not None
             ):
+                cp_group = self.cp_group
+                local_prev_fn = getattr(compressor, "local_prev_rows", None)
+                local_prev = (
+                    local_prev_fn(kv_score)
+                    if isinstance(attn_metadata, dict)
+                    and cp_group is not None
+                    and getattr(compressor, "cp_group", None) is cp_group
+                    and callable(local_prev_fn)
+                    else None
+                )
                 # Hand off the ratio-2 tail gather in its own slot so compute
                 # does not stall behind the peer's in-flight MoE reduce-scatter.
+                # Coalesce the tiny `prev_rows` tail with this layer's KV rows
+                # (already ready before attention) so the first gather crosses
+                # the PCIe DMA subfloor and the later `latent` gather needs no
+                # pack/unpack copy.
+                prev_rows: torch.Tensor | None = None
                 with dbo_handoff_slot():
-                    prev_rows = compressor.gather_prev_rows(kv_score)
+                    if local_prev is not None:
+                        assert cp_group is not None
+                        kv_to_gather = (
+                            kv.index_select(0, export_rows)
+                            if export_rows is not None
+                            else kv
+                        )
+                        prev_rows, gathered_kv = all_gather_coalesced_rows(
+                            cp_group, (local_prev, kv_to_gather)
+                        )
+                        if export_rows is not None:
+                            window_kv = gathered_kv
+                        else:
+                            cache_kv = gathered_kv
+                        kv_gathered_early = True
+                    else:
+                        prev_rows = compressor.gather_prev_rows(kv_score)
                 if isinstance(attn_metadata, dict):
                     latent = compressor(kv_score, positions, prev_rows=prev_rows)
             elif compressor is not None and isinstance(attn_metadata, dict):
                 latent = compressor(kv_score, positions)
-            window_kv = None
-            cache_kv = None
-            export_rows = self._token_parallel_export_rows(attn_metadata)
             with dbo_handoff_slot():
                 if isinstance(attn_metadata, dict):
                     cp_group = self.cp_group
                     assert cp_group is not None
-                    if latent is not None:
+                    if kv_gathered_early:
+                        if latent is not None:
+                            cache_latent = cp_group.all_gather(
+                                latent.contiguous(), dim=0
+                            )
+                    elif latent is not None:
                         kv_to_gather = (
                             kv.index_select(0, export_rows)
                             if export_rows is not None
@@ -1191,28 +1231,42 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         elif (
             self.use_pcp and compressor is not None and isinstance(attn_metadata, dict)
         ):
-            # Run the compressor first so this layer's KV rows and latent pack
-            # into a single contiguous all-gather overlapped with wq_b.
-            latent = compressor(kv_score, positions)
-            if latent is not None:
-                cp_group = self.cp_group
-                assert cp_group is not None
-                swa_metadata = cast(
-                    "DeepseekSparseSWAMetadata",
-                    attn_metadata[self.swa_cache_layer.prefix],
-                )
-                assert swa_metadata.cache_positions is not None
-                export_rows = self._token_parallel_export_rows(attn_metadata)
+            cp_group = self.cp_group
+            assert cp_group is not None
+            export_rows = self._token_parallel_export_rows(attn_metadata)
+            local_prev_fn = getattr(compressor, "local_prev_rows", None)
+            local_prev = (
+                local_prev_fn(kv_score)
+                if getattr(compressor, "state_cache", None) is not None
+                and getattr(compressor, "cp_group", None) is cp_group
+                and callable(local_prev_fn)
+                else None
+            )
+            if local_prev is not None:
                 kv_to_gather = (
                     kv.index_select(0, export_rows) if export_rows is not None else kv
                 )
-                q, (gathered_kv, cache_latent) = maybe_execute_in_parallel(
-                    lambda: self._wq_b_proj(qr, qr_scale),
-                    lambda: all_gather_coalesced_rows(cp_group, (kv_to_gather, latent)),
-                    self.ln_events[2],
-                    self.ln_events[3],
-                    aux_streams[0] if aux_streams is not None else None,
+                prev_rows, gathered_kv = all_gather_coalesced_rows(
+                    cp_group, (local_prev, kv_to_gather)
                 )
+                latent = compressor(kv_score, positions, prev_rows=prev_rows)
+                if latent is not None:
+                    swa_metadata = cast(
+                        "DeepseekSparseSWAMetadata",
+                        attn_metadata[self.swa_cache_layer.prefix],
+                    )
+                    assert swa_metadata.cache_positions is not None
+                    latent_to_gather = latent.contiguous()
+                    q, cache_latent = maybe_execute_in_parallel(
+                        lambda: self._wq_b_proj(qr, qr_scale),
+                        lambda: cp_group.all_gather(latent_to_gather, dim=0),
+                        self.ln_events[2],
+                        self.ln_events[3],
+                        aux_streams[0] if aux_streams is not None else None,
+                    )
+                    cache_positions = swa_metadata.cache_positions
+                else:
+                    q = self._wq_b_proj(qr, qr_scale)
                 q = q.view(-1, self.n_local_heads, self.head_dim)
                 q = self._fused_qnorm_rope_kv_insert(
                     q,
@@ -1222,9 +1276,43 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                     window_kv=gathered_kv if export_rows is not None else None,
                     cache_kv=gathered_kv if export_rows is None else None,
                 )
-                cache_positions = swa_metadata.cache_positions
             else:
-                q = project_query_and_cache_kv()
+                # Run the compressor first so this layer's KV rows and latent pack
+                # into a single contiguous all-gather overlapped with wq_b.
+                latent = compressor(kv_score, positions)
+                if latent is not None:
+                    swa_metadata = cast(
+                        "DeepseekSparseSWAMetadata",
+                        attn_metadata[self.swa_cache_layer.prefix],
+                    )
+                    assert swa_metadata.cache_positions is not None
+                    kv_to_gather = (
+                        kv.index_select(0, export_rows)
+                        if export_rows is not None
+                        else kv
+                    )
+                    latent_tensor = latent
+                    q, (gathered_kv, cache_latent) = maybe_execute_in_parallel(
+                        lambda: self._wq_b_proj(qr, qr_scale),
+                        lambda: all_gather_coalesced_rows(
+                            cp_group, (kv_to_gather, latent_tensor)
+                        ),
+                        self.ln_events[2],
+                        self.ln_events[3],
+                        aux_streams[0] if aux_streams is not None else None,
+                    )
+                    q = q.view(-1, self.n_local_heads, self.head_dim)
+                    q = self._fused_qnorm_rope_kv_insert(
+                        q,
+                        kv,
+                        positions,
+                        attn_metadata,
+                        window_kv=gathered_kv if export_rows is not None else None,
+                        cache_kv=gathered_kv if export_rows is None else None,
+                    )
+                    cache_positions = swa_metadata.cache_positions
+                else:
+                    q = project_query_and_cache_kv()
         elif compressor is not None:
             # Q projection / KV insertion on the default stream overlaps the
             # compressor on aux stream 0 (sequential on ROCm).
@@ -1731,6 +1819,7 @@ class DeepseekV4GlobalCacheWriter(nn.Module, AttentionLayerBase):
         self.prefix = prefix
         self.hidden_size = config.hidden_size
         self.head_dim = config.head_dim
+        self.tpc_all_gather_widths: tuple[int, ...] = (self.head_dim,)
         self.rope_head_dim = config.qk_rope_head_dim
         self.backend_cls = attn_cls.backend_cls
         self.compressor_cls = attn_cls.compressor_cls

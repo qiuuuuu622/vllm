@@ -39,6 +39,7 @@ _CALIBRATION_STEP = 1.25
 SHARDED_OPS = ("all_gather", "reduce_scatter")
 DEFAULT_MAX_BYTES = 256 << 20
 MIN_AUTO_MAX_BYTES = 16 << 20
+DEFAULT_DBO_AG_SUBFLOOR_BYTES = 256 << 10
 
 
 def resolve_pcie_dma_max_bytes(
@@ -87,6 +88,32 @@ def resolve_pcie_dma_all_reduce_min_bytes(
     if legacy_int8_min_mb > 0:
         return legacy_int8_min_mb << 20
     return 0
+
+
+def resolve_pcie_dma_dbo_ag_subfloor_bytes(
+    dbo_min_kb: int,
+    sharded_min_bytes: int,
+    *,
+    dbo_min_kb_is_set: bool = False,
+) -> int:
+    """Resolve the DBO all-gather subfloor in bytes for `PcieDmaRing`.
+
+    Under compute-contended DBO on shared-bus PCIe, copy-engine DMA
+    all-gathers outperform SM-contended NCCL below the idle
+    `sharded_min_bytes` floor (e.g. 1 MiB token-parallel SWA window gathers).
+    When `sharded_min_bytes > 0` and `VLLM_AG_PCIE_DMA_DBO_MIN_KB` is unset,
+    defaults to `min(sharded_min_bytes, 256 KiB)`; an explicit
+    `VLLM_AG_PCIE_DMA_DBO_MIN_KB=0` disables the subfloor.
+    """
+    if dbo_min_kb < 0:
+        raise ValueError(f"VLLM_AG_PCIE_DMA_DBO_MIN_KB must be >= 0, got {dbo_min_kb}")
+    if sharded_min_bytes <= 0:
+        return 0
+    if dbo_min_kb > 0:
+        return min(sharded_min_bytes, dbo_min_kb << 10)
+    if dbo_min_kb_is_set:
+        return 0
+    return min(sharded_min_bytes, DEFAULT_DBO_AG_SUBFLOOR_BYTES)
 
 
 def _normalize_ar_codec(ar_codec: str) -> str:
@@ -240,12 +267,14 @@ class PcieDmaRing:
         ar_label = "BF16" if self.ar_codec in ("", "bf16") else self.ar_codec
         logger.info_once(
             "PCIe DMA ring ready (max=%d MiB): %s all-reduce >= %g MiB, %s "
-            "reduce-scatter / BF16 all-gather >= %d MiB (0 = off)",
+            "reduce-scatter / BF16 all-gather >= %d MiB "
+            "(DBO AG subfloor=%d KiB; 0 = off)",
             max_bytes >> 20,
             ar_label,
             all_reduce_min_bytes / (1 << 20),
             self.rs_codec or "BF16",
             sharded_min_bytes >> 20,
+            sharded_subfloor_bytes >> 10,
         )
 
     def should_use(self, inp: torch.Tensor) -> bool:

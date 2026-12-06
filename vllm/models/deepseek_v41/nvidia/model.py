@@ -112,6 +112,9 @@ from vllm.models.deepseek_v41.boundary_cache import (
     DeepseekV4BoundaryCache,
     DeepseekV4BoundaryCacheMetadata,
 )
+from vllm.models.deepseek_v41.common.ops.packed_all_gather import (
+    all_gather_coalesced_rows,
+)
 from vllm.models.deepseek_v41.decoder_replay_layers import DecoderReplayLayers
 from vllm.models.deepseek_v41.nvidia.flash_mla_mega_attn import (
     DeepseekV4MegaAttnAttention,
@@ -1575,13 +1578,18 @@ def _write_boundary_cache(
                 if full_positions is not None
                 else positions.shape[0]
             )
-            full_res = group.all_gather(residual, dim=0)[:full_tokens]
-            full_pm = group.all_gather(pre_mix, dim=0)[:full_tokens]
-            boundary_cache.store(full_res, full_pm, meta.slot_mapping)
+            full_res, full_pm = all_gather_coalesced_rows(group, (residual, pre_mix))
+            boundary_cache.store(
+                full_res[:full_tokens], full_pm[:full_tokens], meta.slot_mapping
+            )
     elif use_sequence_parallel:
-        full_res = sp_all_gather(residual)[: positions.shape[0]]
-        full_pm = sp_all_gather(pre_mix)[: positions.shape[0]]
-        boundary_cache.store(full_res, full_pm, meta.slot_mapping)
+        full_tokens = positions.shape[0]
+        full_res, full_pm = all_gather_coalesced_rows(
+            get_tp_group(), (residual, pre_mix)
+        )
+        boundary_cache.store(
+            full_res[:full_tokens], full_pm[:full_tokens], meta.slot_mapping
+        )
     else:
         boundary_cache.store(residual, pre_mix, meta.slot_mapping)
 
