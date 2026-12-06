@@ -100,6 +100,135 @@ _SM120_GROUPED_MASKED_W4A16_BM16_MIN_TOKENS_PER_EXPERT = 3.5
 _SM120_GROUPED_MASKED_W4A16_EVICT_LARGE_WEIGHT_TOKENS_PER_EXPERT = 24
 _SM120_GROUPED_MASKED_W4A16_EVICT_SMALL_WEIGHT_TOKENS_PER_EXPERT = 8
 
+# SM120 indexed W4A16 tuning thresholds:
+# - Humming's Sm120Heuristics forces cp.async on indexed W4A16 BM<=16 tiles,
+#   which disables L2 evict_weights_first on CUDA < 13.4 and leaves shallow-K
+#   w2 tiles at 1 CTA/SM.
+# - When local expert weights exceed half of L2, promote (64, bm16_hi] to
+#   TMA-B with evict_weights_first=True (warp-specialized on deep-K 4-warp
+#   tiles like w13, plain TMA-B at 2 CTAs/SM on shallow-K tiles like w2) so
+#   streaming weights preserve L2 residency and skewed hot experts avoid
+#   redundant BM=8 weight reloads while keeping w13/w2 block_m aligned.
+_SM120_INDEXED_W4A16_MIN_VALID_SHAPE_M = 64
+_SM120_INDEXED_W4A16_WARP_SPEC_MIN_K_TILES = 16
+_SM120_INDEXED_W4A16_TARGET_CTAS_PER_SM = 2
+_SM120_MAX_SMEM_BYTES = 99 * 1024
+_SM120_MAX_REGS_PER_SM = 64 * 1024
+
+
+def _is_sm120_w4a16_moe_refinable(
+    layer_config: "HummingLayerConfig",
+    tuning_config: list[list[Any]],
+    *,
+    use_f16_accum: bool,
+    use_batch_invariant: bool,
+) -> bool:
+    return bool(
+        tuning_config
+        and not use_f16_accum
+        and not use_batch_invariant
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability_family(120)
+        and layer_config.num_experts
+        and layer_config.a_dtype.is_floating_point_type
+        and layer_config.a_dtype.num_bits == 16
+        and layer_config.b_dtype.num_bits == 4
+    )
+
+
+def _merge_tuning_intervals(intervals: list[list[Any]]) -> list[list[Any]]:
+    merged: list[list[Any]] = []
+    for lo, hi, cfg in intervals:
+        if merged and merged[-1][2] == cfg and merged[-1][1] == lo:
+            merged[-1][1] = hi
+        else:
+            merged.append([lo, hi, cfg])
+    return merged
+
+
+def _fit_sm120_indexed_tma_b_config(
+    layer_config: "HummingLayerConfig",
+    base_cfg: dict[str, Any],
+    *,
+    use_warp_spec: bool,
+    target_ctas: int,
+) -> dict[str, Any] | None:
+    block_shape = tuple(base_cfg["block_shape"])
+    warp_shape = tuple(base_cfg["warp_shape"])
+    max_stages = int(base_cfg.get("num_stages", 4))
+
+    def _build(ws: bool, stages: int, ctas: int) -> dict[str, Any]:
+        return {
+            **base_cfg,
+            "use_tma": True,
+            "use_warp_spec": ws,
+            "use_tma_a": False,
+            "use_tma_as": False,
+            "use_tma_as2": False,
+            "use_tma_b": True,
+            "use_tma_c": False,
+            "use_tma_bs": False,
+            "use_tma_bs2": False,
+            "use_tma_bzp": False,
+            "use_tma_bias": False,
+            "evict_weights_first": True,
+            "num_stages": stages,
+            "num_ctas_per_sm": ctas,
+        }
+
+    if not (has_humming() and isinstance(layer_config, _hm.LayerConfig)):
+        return _build(use_warp_spec, max_stages, target_ctas)
+
+    gemm_type = _hm.GemmType.INDEXED
+    smem_reuse_mode = base_cfg.get("smem_reuse_mode", "all_stages")
+    ws_modes = (True, False) if use_warp_spec else (False,)
+    for ws in ws_modes:
+        for stages in range(max_stages, 1, -1):
+            smem = _hm.estimate_smem_size_layer(
+                layer_config,
+                block_shape,
+                gemm_type,
+                stages,
+                warp_shape=warp_shape,
+                smem_reuse_mode=smem_reuse_mode,
+                use_tma=True,
+                use_warp_spec=ws,
+                use_tma_c=False,
+            )
+            if smem > _SM120_MAX_SMEM_BYTES:
+                continue
+            max_ctas = min(target_ctas, _SM120_MAX_SMEM_BYTES // smem)
+            for ctas in range(max_ctas, 0, -1):
+                candidate = _build(ws, stages, ctas)
+                tuning_cfg = _hm.TuningConfig(
+                    block_shape=block_shape,
+                    warp_shape=warp_shape,
+                    num_stages=stages,
+                    num_ctas_per_sm=ctas,
+                    use_pdl=bool(candidate.get("use_pdl", True)),
+                    evict_weights_first=True,
+                    use_stream_k=bool(candidate.get("use_stream_k", False)),
+                    use_tma=True,
+                    use_warp_spec=ws,
+                    use_tma_a=False,
+                    use_tma_b=True,
+                    use_tma_bs=False,
+                    use_tma_c=False,
+                    use_tma_as=False,
+                    use_tma_as2=False,
+                    use_tma_bs2=False,
+                    use_tma_bzp=False,
+                    use_tma_bias=False,
+                )
+                if (
+                    _hm.get_register_budget_error(
+                        layer_config, tuning_cfg, False, _SM120_MAX_REGS_PER_SM
+                    )
+                    is None
+                ):
+                    return candidate
+    return None
+
 
 def _refine_sm120_grouped_masked_w4a16_tuning_config(
     layer_config: "HummingLayerConfig",
@@ -112,19 +241,11 @@ def _refine_sm120_grouped_masked_w4a16_tuning_config(
 ) -> list[list[Any]]:
     from vllm.utils.humming import GemmType as HummingGemmType
 
-    if (
-        not tuning_config
-        or gemm_type != HummingGemmType.GROUPED_MASKED
-        or use_f16_accum
-        or use_batch_invariant
-        or not current_platform.is_cuda()
-        or not current_platform.is_device_capability_family(120)
-        or not layer_config.num_experts
-        or not (
-            layer_config.a_dtype.is_floating_point_type
-            and layer_config.a_dtype.num_bits == 16
-            and layer_config.b_dtype.num_bits == 4
-        )
+    if gemm_type != HummingGemmType.GROUPED_MASKED or not _is_sm120_w4a16_moe_refinable(
+        layer_config,
+        tuning_config,
+        use_f16_accum=use_f16_accum,
+        use_batch_invariant=use_batch_invariant,
     ):
         return tuning_config
 
@@ -169,13 +290,122 @@ def _refine_sm120_grouped_masked_w4a16_tuning_config(
     if evict_cutoff < max_bound:
         refined.append([evict_cutoff, max_bound, bm16_no_evict])
 
-    merged: list[list[Any]] = []
-    for lo, hi, cfg in refined:
-        if merged and merged[-1][2] == cfg and merged[-1][1] == lo:
-            merged[-1][1] = hi
-        else:
-            merged.append([lo, hi, cfg])
-    return merged
+    return _merge_tuning_intervals(refined)
+
+
+def _refine_sm120_indexed_w4a16_tuning_config(
+    layer_config: "HummingLayerConfig",
+    tuning_config: list[list[Any]],
+    *,
+    gemm_type: "HummingGemmType",
+    use_f16_accum: bool,
+    use_batch_invariant: bool,
+    l2_cache_size: int,
+) -> list[list[Any]]:
+    from vllm.utils.humming import GemmType as HummingGemmType
+
+    if gemm_type != HummingGemmType.INDEXED or not _is_sm120_w4a16_moe_refinable(
+        layer_config,
+        tuning_config,
+        use_f16_accum=use_f16_accum,
+        use_batch_invariant=use_batch_invariant,
+    ):
+        return tuning_config
+
+    weight_nbytes = getattr(layer_config, "weight_nbytes", 0)
+    if l2_cache_size <= 0 or weight_nbytes < l2_cache_size // 2:
+        return tuning_config
+
+    bm16_base: dict[str, Any] | None = None
+    bm16_hi = 0
+    for _, hi, cfg in tuning_config:
+        if tuple(cfg["block_shape"])[0] == 16 and not cfg.get("use_tma", False):
+            if bm16_base is None:
+                bm16_base = cfg
+            bm16_hi = max(bm16_hi, hi)
+
+    shape_k = getattr(layer_config, "shape_k", 0)
+    lo_cutoff = _SM120_INDEXED_W4A16_MIN_VALID_SHAPE_M
+    if (
+        bm16_base is None
+        or "warp_shape" not in bm16_base
+        or shape_k <= 0
+        or lo_cutoff >= bm16_hi
+    ):
+        return tuning_config
+
+    block_m, block_n, block_k = tuple(bm16_base["block_shape"])
+    warp_m, warp_n, warp_k = tuple(bm16_base["warp_shape"])
+    if block_k <= 0 or warp_m <= 0 or warp_n <= 0 or warp_k <= 0:
+        return tuning_config
+
+    num_math_warps = (block_m // warp_m) * (block_n // warp_n) * (block_k // warp_k)
+    num_k_tiles = shape_k // block_k
+    use_warp_spec = (
+        num_k_tiles >= _SM120_INDEXED_W4A16_WARP_SPEC_MIN_K_TILES
+        and num_math_warps == 4
+    )
+
+    bm16_tma = _fit_sm120_indexed_tma_b_config(
+        layer_config,
+        bm16_base,
+        use_warp_spec=use_warp_spec,
+        target_ctas=_SM120_INDEXED_W4A16_TARGET_CTAS_PER_SM,
+    )
+    if bm16_tma is None:
+        return tuning_config
+
+    # Build a fresh interval list without mutating Humming's lru_cache output.
+    refined: list[list[Any]] = []
+    for lo, hi, cfg in tuning_config:
+        if lo >= lo_cutoff:
+            break
+        clamped_hi = min(hi, lo_cutoff)
+        if clamped_hi > lo:
+            refined.append([lo, clamped_hi, dict(cfg)])
+
+    refined.append([lo_cutoff, bm16_hi, bm16_tma])
+
+    for lo, hi, cfg in tuning_config:
+        if hi <= bm16_hi:
+            continue
+        clamped_lo = max(lo, bm16_hi)
+        if hi > clamped_lo:
+            refined.append([clamped_lo, hi, dict(cfg)])
+
+    return _merge_tuning_intervals(refined)
+
+
+def _refine_sm120_w4a16_tuning_config(
+    layer_config: "HummingLayerConfig",
+    tuning_config: list[list[Any]],
+    *,
+    gemm_type: "HummingGemmType",
+    use_f16_accum: bool,
+    use_batch_invariant: bool,
+    l2_cache_size: int,
+) -> list[list[Any]]:
+    from vllm.utils.humming import GemmType as HummingGemmType
+
+    if gemm_type == HummingGemmType.GROUPED_MASKED:
+        return _refine_sm120_grouped_masked_w4a16_tuning_config(
+            layer_config,
+            tuning_config,
+            gemm_type=gemm_type,
+            use_f16_accum=use_f16_accum,
+            use_batch_invariant=use_batch_invariant,
+            l2_cache_size=l2_cache_size,
+        )
+    if gemm_type == HummingGemmType.INDEXED:
+        return _refine_sm120_indexed_w4a16_tuning_config(
+            layer_config,
+            tuning_config,
+            gemm_type=gemm_type,
+            use_f16_accum=use_f16_accum,
+            use_batch_invariant=use_batch_invariant,
+            l2_cache_size=l2_cache_size,
+        )
+    return tuning_config
 
 
 def _is_humming_quant_method() -> bool:
@@ -372,7 +602,7 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             "use_f16_accum": use_f16_accum,
             "gemm_type": gemm_type.value,
         }
-        self.w13_tuning_config = _refine_sm120_grouped_masked_w4a16_tuning_config(
+        self.w13_tuning_config = _refine_sm120_w4a16_tuning_config(
             self.humming_configs["w13"],
             get_heuristics_config(
                 layer_config=self.humming_configs["w13"],
@@ -385,7 +615,7 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             use_batch_invariant=use_batch_invariant,
             l2_cache_size=l2_cache_size,
         )
-        self.w2_tuning_config = _refine_sm120_grouped_masked_w4a16_tuning_config(
+        self.w2_tuning_config = _refine_sm120_w4a16_tuning_config(
             self.humming_configs["w2"],
             get_heuristics_config(
                 layer_config=self.humming_configs["w2"],
