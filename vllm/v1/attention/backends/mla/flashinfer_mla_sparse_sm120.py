@@ -28,6 +28,7 @@ from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import (
 from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
 from vllm.v1.attention.backends.mla.sparse_utils import (
     flat_kv_row_view,
+    sm120_decode_row_chunks,
     triton_convert_req_index_to_global_index,
 )
 from vllm.v1.attention.ops.packed_mla_cache import (
@@ -624,10 +625,7 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
                 )
             ):
                 chunk = max(num_actual_toks, 1)
-        if chunk <= 0 or num_actual_toks <= chunk:
-            chunk = max(num_actual_toks, 1)
-        for start in range(0, num_actual_toks, chunk):
-            rows = slice(start, min(start + chunk, num_actual_toks))
+        for rows in sm120_decode_row_chunks(num_actual_toks, chunk):
             can_decode = (
                 rows.stop - rows.start <= _PACKED_DECODE_ROWS
                 and num_heads in self._packed_decode_heads
@@ -773,13 +771,9 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
         # 64 rows and serves larger calls with the prefill kernel; a positive
         # chunk size keeps large decode batches (e.g. MTP verify rows) on the
         # decode kernels.
-        chunk = envs.VLLM_SPARSE_MLA_SM120_DECODE_CHUNK
-        if chunk <= 0 or num_actual_toks <= chunk:
-            chunk = max(num_actual_toks, 1)
         kv_view = kv_cache.view(torch.uint8).unsqueeze(1)
         workspace = _get_workspace_buffer(q.device)
-        for start in range(0, num_actual_toks, chunk):
-            rows = slice(start, min(start + chunk, num_actual_toks))
+        for rows in sm120_decode_row_chunks(num_actual_toks):
             flashinfer_trtllm_batch_decode_with_kv_cache_mla(
                 query=q[rows].unsqueeze(1),
                 kv_cache=kv_view,
