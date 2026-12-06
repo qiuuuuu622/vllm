@@ -45,6 +45,7 @@ from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWABackend
 from vllm.v1.attention.backends.mla.sparse_utils import (
     align_blocks_to_rows,
     block_stride_rows,
+    sm120_decode_row_chunks,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, MLAAttentionSpec
 from vllm.v1.worker.ubatching import dbo_token_rows
@@ -989,22 +990,34 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             raise RuntimeError(
                 "Compressed sparse MLA decode requires compressed sparse indices."
             )
-        flashinfer_trtllm_batch_decode_sparse_mla_dsv4(
-            query=q,
-            swa_kv_cache=swa_cache,
-            workspace_buffer=self._get_workspace(q.device),
-            sparse_indices=swa_indices,
-            compressed_kv_cache=extra_cache,
-            out=output,
-            bmm1_scale=self.scale,
-            sinks=self.attn_sink,
-            kv_layout="NHD",
-            swa_topk_lens=swa_lens,
-            extra_sparse_indices=extra_sparse_indices,
-            extra_sparse_topk_lens=extra_sparse_lengths,
-            kv_cache_format=self._kv_cache_format,
-            backend="sparse",
-        )
+        # FlashInfer offers its SM120 split-K decode kernels only up to 64 rows;
+        # chunking honors VLLM_SPARSE_MLA_SM120_DECODE_CHUNK without host syncs.
+        workspace = self._get_workspace(q.device)
+        for rows in sm120_decode_row_chunks(num_decode_tokens):
+            flashinfer_trtllm_batch_decode_sparse_mla_dsv4(
+                query=q[rows],
+                swa_kv_cache=swa_cache,
+                workspace_buffer=workspace,
+                sparse_indices=swa_indices[rows],
+                compressed_kv_cache=extra_cache,
+                out=output[rows],
+                bmm1_scale=self.scale,
+                sinks=self.attn_sink,
+                kv_layout="NHD",
+                swa_topk_lens=swa_lens[rows],
+                extra_sparse_indices=(
+                    extra_sparse_indices[rows]
+                    if extra_sparse_indices is not None
+                    else None
+                ),
+                extra_sparse_topk_lens=(
+                    extra_sparse_lengths[rows]
+                    if extra_sparse_lengths is not None
+                    else None
+                ),
+                kv_cache_format=self._kv_cache_format,
+                backend="sparse",
+            )
 
     def _forward_prefill(
         self,
