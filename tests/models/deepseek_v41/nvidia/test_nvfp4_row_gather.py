@@ -796,3 +796,300 @@ def test_deferring_humming_experts_prequantized_nvfp4_token_plumbing(
     assert w2_call["sublayer"] == "w2"
     assert w2_call["outputs_shape"] == (num_tokens * top_k, hidden_dim)
     assert w2_process_calls == ["w2"]
+
+
+@pytest.mark.parametrize("rows", [0, 1, 3, 65])
+@pytest.mark.parametrize("top_k", [6, 7])
+@pytest.mark.parametrize("per_token", [False, True])
+@pytest.mark.parametrize("shared_format", ["none", "mxfp8", "bf16"])
+def test_unpack_zero_copy_routed_views_and_equivalence(
+    rows: int,
+    top_k: int,
+    per_token: bool,
+    shared_format: str,
+) -> None:
+    """`zero_copy_routed=True` returns 16-byte-stride-aligned views directly
+    into `packed` for `codes`/`scales` while producing bit-identical routing,
+    per-token scales, and shared-expert reconstructions."""
+    g = torch.Generator().manual_seed(400 + rows * 13 + top_k * 5 + int(per_token))
+    hidden = 512
+    x = (torch.randn(rows, hidden, generator=g) * 1.5).bfloat16()
+    a1_gscale = torch.tensor([64.0], dtype=torch.float32)
+    weights = torch.rand(rows, top_k, generator=g, dtype=torch.float32)
+    ids = torch.randint(0, EXPERTS, (rows, top_k), generator=g, dtype=torch.int32)
+    rb = nvfp4_row_gather.row_bytes(hidden, top_k, per_token_scale=per_token)
+
+    if per_token:
+        packed = nvfp4_row_gather.pack_token_rows(x, weights, ids)
+        c_cp, s_cp, t_cp, w_cp, i_cp, sh_cp = nvfp4_row_gather.unpack_token_rows(
+            packed,
+            hidden,
+            top_k,
+            shared_format=shared_format,  # type: ignore[arg-type]
+            zero_copy_routed=False,
+        )
+        c_zc, s_zc, t_zc, w_zc, i_zc, sh_zc = nvfp4_row_gather.unpack_token_rows(
+            packed,
+            hidden,
+            top_k,
+            shared_format=shared_format,  # type: ignore[arg-type]
+            zero_copy_routed=True,
+        )
+        assert torch.equal(t_zc, t_cp)
+    else:
+        packed = nvfp4_row_gather.pack_rows(x, a1_gscale, weights, ids)
+        c_cp, s_cp, w_cp, i_cp, sh_cp = nvfp4_row_gather.unpack_rows(
+            packed,
+            hidden,
+            top_k,
+            a1_gscale,
+            shared_format=shared_format,  # type: ignore[arg-type]
+            zero_copy_routed=False,
+        )
+        c_zc, s_zc, w_zc, i_zc, sh_zc = nvfp4_row_gather.unpack_rows(
+            packed,
+            hidden,
+            top_k,
+            a1_gscale,
+            shared_format=shared_format,  # type: ignore[arg-type]
+            zero_copy_routed=True,
+        )
+
+    assert c_cp.is_contiguous() and s_cp.is_contiguous()
+    assert c_zc.stride() == (rb, 1) and s_zc.stride() == (rb, 1)
+    assert rb % 16 == 0
+    if rows > 0:
+        assert c_zc.data_ptr() == packed.data_ptr()
+        assert s_zc.data_ptr() == packed.data_ptr() + hidden // 2
+    if rows > 1:
+        assert not c_zc.is_contiguous() and not s_zc.is_contiguous()
+
+    assert torch.equal(c_zc, c_cp)
+    assert torch.equal(s_zc.view(torch.uint8), s_cp.view(torch.uint8))
+    assert torch.equal(w_zc, w_cp) and torch.equal(i_zc, i_cp)
+    if shared_format == "none":
+        assert sh_zc is None and sh_cp is None
+    elif shared_format == "mxfp8":
+        assert isinstance(sh_zc, tuple) and isinstance(sh_cp, tuple)
+        assert torch.equal(sh_zc[0].view(torch.uint8), sh_cp[0].view(torch.uint8))
+        assert torch.equal(sh_zc[1], sh_cp[1])
+    else:
+        assert isinstance(sh_zc, torch.Tensor) and isinstance(sh_cp, torch.Tensor)
+        assert torch.equal(sh_zc, sh_cp)
+
+
+@pytest.mark.parametrize("shared_format", ["none", "mxfp8", "bf16"])
+@pytest.mark.parametrize("zero_copy_routed", [False, True])
+def test_unpack_rows_cuda_launch_contract_and_triton_equivalence(
+    shared_format: str,
+    zero_copy_routed: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `_unpack_rows_kernel` launch grid/`WRITE_ROUTED`/`num_warps`
+    selection and execute the real Triton kernel via Triton's CPU interpreter
+    when available."""
+    rows, hidden, top_k = 4, 256, 6
+    g = torch.Generator().manual_seed(500 + int(zero_copy_routed))
+    x = (torch.randn(rows, hidden, generator=g) * 1.5).bfloat16()
+    a1_gscale = torch.tensor([64.0], dtype=torch.float32)
+    weights = torch.rand(rows, top_k, generator=g, dtype=torch.float32)
+    ids = torch.randint(0, EXPERTS, (rows, top_k), generator=g, dtype=torch.int32)
+    packed = nvfp4_row_gather.pack_rows(x, a1_gscale, weights, ids)
+    ref_c, ref_s, ref_w, ref_i, ref_sh = nvfp4_row_gather.unpack_rows(
+        packed,
+        hidden,
+        top_k,
+        a1_gscale,
+        shared_format=shared_format,  # type: ignore[arg-type]
+        zero_copy_routed=False,
+    )
+
+    # Inspect CUDA dispatch contract by simulating `packed.is_cuda=True`.
+    import importlib
+    from typing import Any
+
+    launches: list[tuple[tuple[int, ...], dict[str, object]]] = []
+    triton_interp: Any = None
+    triton_lang: Any = None
+    try:
+        triton_lang = importlib.import_module("triton.language")
+        triton_interp = importlib.import_module("triton.runtime.interpreter")
+    except ImportError:
+        pass
+
+    raw_fn = getattr(
+        nvfp4_row_gather._unpack_rows_kernel,
+        "fn",
+        nvfp4_row_gather._unpack_rows_kernel,
+    )
+    raw_decode = getattr(
+        nvfp4_row_gather._decode_e2m1, "fn", nvfp4_row_gather._decode_e2m1
+    )
+    # `SHARED_MODE=1` (mxfp8) calls `tl.max`, which only executes in CPU
+    # interpreter mode when `TRITON_INTERPRET=1` was set before importing triton.
+    can_interpret = (
+        triton_interp is not None
+        and triton_lang is not None
+        and (
+            shared_format != "mxfp8"
+            or isinstance(triton_lang.max, triton_interp.InterpretedFunction)
+        )
+    )
+    interp_kernel = triton_interp.InterpretedFunction(raw_fn) if can_interpret else None
+    if can_interpret:
+        monkeypatch.setattr(nvfp4_row_gather, "tl", triton_lang)
+        monkeypatch.setattr(
+            nvfp4_row_gather,
+            "_decode_e2m1",
+            triton_interp.InterpretedFunction(raw_decode),
+        )
+
+    class _ProxyUnpackKernel:
+        def __getitem__(self, grid: tuple[int, ...]):
+            def _call(*args: object, **kwargs: object) -> None:
+                launches.append((grid, dict(kwargs)))
+                if interp_kernel is not None:
+                    interp_kwargs = {
+                        k: v for k, v in kwargs.items() if k != "num_warps"
+                    }
+                    interp_kernel[grid](*args, **interp_kwargs)
+
+            return _call
+
+    monkeypatch.setattr(nvfp4_row_gather, "_unpack_rows_kernel", _ProxyUnpackKernel())
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _self: True))
+
+    c, s, w, i, sh = nvfp4_row_gather.unpack_rows(
+        packed,
+        hidden,
+        top_k,
+        a1_gscale,
+        shared_format=shared_format,  # type: ignore[arg-type]
+        zero_copy_routed=zero_copy_routed,
+    )
+
+    assert len(launches) == 1
+    grid, kw = launches[0]
+    routing_only = zero_copy_routed and shared_format == "none"
+    expected_blocks = 1 if routing_only else 1  # hidden=256 -> 8 groups <= 32
+    assert grid == (rows, expected_blocks)
+    assert kw["WRITE_ROUTED"] is (not zero_copy_routed)
+    assert kw["num_warps"] == (1 if routing_only else 4)
+    assert kw["SHARED_MODE"] == {"none": 0, "mxfp8": 1, "bf16": 2}[shared_format]
+    if zero_copy_routed:
+        assert c.data_ptr() == packed.data_ptr()
+        assert s.data_ptr() == packed.data_ptr() + hidden // 2
+
+    if interp_kernel is not None:
+        assert torch.equal(c, ref_c)
+        assert torch.equal(s.view(torch.uint8), ref_s.view(torch.uint8))
+        assert torch.equal(w, ref_w)
+        assert torch.equal(i, ref_i)
+        if shared_format == "bf16":
+            assert isinstance(sh, torch.Tensor) and isinstance(ref_sh, torch.Tensor)
+            assert torch.equal(sh, ref_sh)
+        elif shared_format == "mxfp8":
+            assert isinstance(sh, tuple) and isinstance(ref_sh, tuple)
+            assert torch.equal(sh[1], ref_sh[1])
+
+
+@pytest.mark.parametrize(
+    ("uses_scatter", "expect_zero_copy"),
+    [(True, True), (False, False)],
+)
+def test_deepseek_v4_moe_forward_token_parallel_nvfp4_zero_copy_toggle(
+    uses_scatter: bool,
+    expect_zero_copy: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`DeepseekV4MoE.forward_token_parallel` requests zero-copy strided
+    `codes`/`scales` when the routed SM12x experts scatter inputs (`gather=False`)
+    and contiguous tensors in the decode gather regime (`gather=True`)."""
+    from contextlib import contextmanager
+
+    from vllm.model_executor.kernels.linear.mxfp8.b12x import B12xMxfp8LinearKernel
+    from vllm.models.deepseek_v41.nvidia import model as dsv41_model
+
+    hidden, top_k, num_tokens = 256, 6, 8
+    a1_gscale = torch.tensor([32.0], dtype=torch.float32)
+    rb = nvfp4_row_gather.row_bytes(hidden, top_k)
+
+    gate_up = SimpleNamespace(
+        quant_method=SimpleNamespace(kernel=object.__new__(B12xMxfp8LinearKernel)),
+        prequantized_input=False,
+    )
+    recorded: dict[str, object] = {}
+
+    class _FakeFront:
+        def takes_given(self, experts) -> bool:
+            del experts
+            return True
+
+        @contextmanager
+        def given(self, topk_weights, topk_ids):
+            del topk_weights, topk_ids
+            yield
+
+    def fake_select_experts(*, hidden_states, **_kw):
+        n = hidden_states.shape[0]
+        return (
+            torch.full((n, top_k), 1.0 / top_k, dtype=torch.float32),
+            torch.zeros((n, top_k), dtype=torch.int32),
+        )
+
+    class _CallableExperts:
+        routed_input_quant_key = kNvfp4Dynamic
+        router = SimpleNamespace(top_k=top_k, select_experts=fake_select_experts)
+        routed_experts = SimpleNamespace(
+            quant_method=SimpleNamespace(
+                moe_quant_config=SimpleNamespace(a1_gscale=a1_gscale),
+                moe_kernel=SimpleNamespace(
+                    fused_experts=SimpleNamespace(
+                        uses_scatter_input=lambda _m: uses_scatter
+                    )
+                ),
+            )
+        )
+
+        def __call__(self, *, hidden_states, **_kw):
+            recorded["routed_input"] = hidden_states
+            return torch.zeros((num_tokens, hidden), dtype=torch.bfloat16)
+
+    moe = object.__new__(dsv41_model.DeepseekV4MoE)
+    moe.gate_outside_runner = True
+    moe.routing_front = _FakeFront()
+    moe.shared_experts = SimpleNamespace(gate_up_proj=gate_up)
+    moe.experts = _CallableExperts()
+    moe.gate = lambda x: (torch.zeros((x.shape[0], EXPERTS)), None)
+    moe.use_native_mega_moe = False
+    moe.takes_mxfp8_rows = False
+    moe.takes_nvfp4_rows = False
+    moe.takes_nvfp4_token_rows = False
+    moe._nvfp4_shared_mxfp8 = False
+    moe.defers_finalize = lambda _n: False  # type: ignore[method-assign]
+    moe.take_mxfp8_rows()
+
+    gathered_holder: list[torch.Tensor] = []
+
+    def fake_sp_all_gather(t: torch.Tensor) -> torch.Tensor:
+        gathered_holder.append(t)
+        return t
+
+    monkeypatch.setattr(dsv41_model, "nvfp4_gathers_on_ring", lambda *_a, **_kw: True)
+    monkeypatch.setattr(dsv41_model, "sp_all_gather", fake_sp_all_gather)
+
+    x = torch.randn(num_tokens, hidden, dtype=torch.bfloat16)
+    moe.forward_token_parallel(x, num_tokens, input_ids=None)
+
+    routed_in = recorded["routed_input"]
+    assert isinstance(routed_in, QuantizedActivation)
+    gathered = gathered_holder[0]
+    if expect_zero_copy:
+        assert routed_in.data.data_ptr() == gathered.data_ptr()
+        assert routed_in.scale.data_ptr() == gathered.data_ptr() + hidden // 2
+        assert routed_in.data.stride() == (rb, 1)
+        assert routed_in.scale.stride() == (rb, 1)
+    else:
+        assert routed_in.data.is_contiguous()
+        assert routed_in.scale.is_contiguous()
+        assert routed_in.data.data_ptr() != gathered.data_ptr()

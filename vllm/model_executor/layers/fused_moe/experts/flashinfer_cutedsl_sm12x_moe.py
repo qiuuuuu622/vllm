@@ -40,6 +40,7 @@ from vllm.model_executor.warmup.cutedsl_warmup import (
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.flashinfer import has_flashinfer_cutedsl_sm12x_moe_nvfp4
+from vllm.utils.math_utils import next_power_of_2
 from vllm.v1.worker.ubatching import dbo_enabled
 
 _TMA_ROWS_PER_EXPERT_THRESHOLD = 64
@@ -183,7 +184,7 @@ def _slice_specs(
     return views
 
 
-@triton.jit(do_not_specialize=("total_pairs",))
+@triton.jit(do_not_specialize=("num_tokens", "x_q_stride", "x_sf_stride"))
 def _scatter_prequant_nvfp4_kernel(
     x_q_ptr,
     x_sf_ptr,
@@ -191,42 +192,212 @@ def _scatter_prequant_nvfp4_kernel(
     sf_dst_rows_ptr,
     q_out_ptr,
     sf_out_ptr,
-    total_pairs,
+    num_tokens,
+    x_q_stride,
+    x_sf_stride,
     top_k: tl.constexpr,
     packed_k: tl.constexpr,
     sf_k: tl.constexpr,
     sf_col_tiles: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    BLOCK_SF: tl.constexpr,
+    VEC_Q: tl.constexpr,
+    VEC_SF: tl.constexpr,
+    ALIGN16_Q: tl.constexpr,
 ):
-    pid = tl.program_id(0)
-    if pid >= total_pairs:
+    tok = tl.program_id(0).to(tl.int64)
+    if tok >= num_tokens:
         return
-    dst_row = tl.load(dst_rows_ptr + pid)
-    if dst_row < 0:
+    pair_base = tok * top_k
+    has_valid = False
+    for k in range(top_k):
+        has_valid = has_valid | (tl.load(dst_rows_ptr + pair_base + k) >= 0)
+    if not has_valid:
         return
-    sf_dst_row = tl.load(sf_dst_rows_ptr + pid)
-    tok = pid // top_k
-    k_offs = tl.arange(0, BLOCK_K)
-    for k0 in range(0, packed_k, BLOCK_K):
-        idx = k0 + k_offs
-        mask = idx < packed_k
-        val = tl.load(x_q_ptr + tok * packed_k + idx, mask=mask)
-        tl.store(q_out_ptr + dst_row * packed_k + idx, val, mask=mask)
 
-    row_tile = sf_dst_row // 128
-    row_in = sf_dst_row - row_tile * 128
-    row_blk = row_in // 32
-    row_grp = row_in - row_blk * 32
-    base_tile = row_tile * sf_col_tiles
-    row_sub = row_grp * 16 + row_blk * 4
-    for s0 in range(0, sf_k, BLOCK_K):
-        col = s0 + k_offs
-        sm = col < sf_k
-        sv = tl.load(x_sf_ptr + tok * sf_k + col, mask=sm)
-        col_tile = col // 4
-        col_in = col - col_tile * 4
-        sf_idx = (base_tile + col_tile) * 512 + row_sub + col_in
-        tl.store(sf_out_ptr + sf_idx, sv, mask=sm)
+    if VEC_Q:
+        packed_k_u32: tl.constexpr = packed_k // 4
+        x_q_u32 = x_q_ptr.to(tl.pointer_type(tl.uint32))
+        q_out_u32 = q_out_ptr.to(tl.pointer_type(tl.uint32))
+        x_q_row_off = tok * (x_q_stride // 4)
+        if ALIGN16_Q:
+            x_q_row_off = tl.multiple_of(x_q_row_off, 4)
+        k_offs = tl.arange(0, BLOCK_K)
+        for k0 in range(0, packed_k_u32, BLOCK_K):
+            idx = k0 + k_offs
+            mask = idx < packed_k_u32
+            val = tl.load(
+                x_q_u32 + x_q_row_off + idx,
+                mask=mask,
+                eviction_policy="evict_first",
+            )
+            for k in range(top_k):
+                dst_row = tl.load(dst_rows_ptr + pair_base + k)
+                if dst_row >= 0:
+                    dst_off = dst_row.to(tl.int64) * packed_k_u32
+                    if ALIGN16_Q:
+                        dst_off = tl.multiple_of(dst_off, 4)
+                    tl.store(q_out_u32 + dst_off + idx, val, mask=mask)
+    else:
+        k_offs = tl.arange(0, BLOCK_K)
+        x_q_row_off = tok * x_q_stride
+        for k0 in range(0, packed_k, BLOCK_K):
+            idx = k0 + k_offs
+            mask = idx < packed_k
+            val = tl.load(
+                x_q_ptr + x_q_row_off + idx,
+                mask=mask,
+                eviction_policy="evict_first",
+            )
+            for k in range(top_k):
+                dst_row = tl.load(dst_rows_ptr + pair_base + k)
+                if dst_row >= 0:
+                    tl.store(
+                        q_out_ptr + dst_row.to(tl.int64) * packed_k + idx,
+                        val,
+                        mask=mask,
+                    )
+
+    if VEC_SF:
+        sf_k_u32: tl.constexpr = sf_k // 4
+        x_sf_u32 = x_sf_ptr.to(tl.pointer_type(tl.uint32))
+        sf_out_u32 = sf_out_ptr.to(tl.pointer_type(tl.uint32))
+        x_sf_row_off = tok * (x_sf_stride // 4)
+        sf_offs = tl.arange(0, BLOCK_SF)
+        for s0 in range(0, sf_k_u32, BLOCK_SF):
+            col_tile = s0 + sf_offs
+            sm = col_tile < sf_k_u32
+            sv = tl.load(
+                x_sf_u32 + x_sf_row_off + col_tile,
+                mask=sm,
+                eviction_policy="evict_first",
+            )
+            for k in range(top_k):
+                dst_row = tl.load(dst_rows_ptr + pair_base + k)
+                if dst_row >= 0:
+                    sf_dst_row = tl.load(sf_dst_rows_ptr + pair_base + k).to(tl.int64)
+                    row_tile = sf_dst_row // 128
+                    row_in = sf_dst_row - row_tile * 128
+                    row_blk = row_in // 32
+                    row_grp = row_in - row_blk * 32
+                    base_tile = row_tile * sf_col_tiles
+                    row_sub_u32 = row_grp * 4 + row_blk
+                    sf_idx = (base_tile + col_tile) * 128 + row_sub_u32
+                    tl.store(sf_out_u32 + sf_idx, sv, mask=sm)
+    else:
+        sf_offs = tl.arange(0, BLOCK_SF)
+        x_sf_row_off = tok * x_sf_stride
+        for s0 in range(0, sf_k, BLOCK_SF):
+            col = s0 + sf_offs
+            sm = col < sf_k
+            sv = tl.load(
+                x_sf_ptr + x_sf_row_off + col,
+                mask=sm,
+                eviction_policy="evict_first",
+            )
+            col_tile = col // 4
+            col_in = col - col_tile * 4
+            for k in range(top_k):
+                dst_row = tl.load(dst_rows_ptr + pair_base + k)
+                if dst_row >= 0:
+                    sf_dst_row = tl.load(sf_dst_rows_ptr + pair_base + k).to(tl.int64)
+                    row_tile = sf_dst_row // 128
+                    row_in = sf_dst_row - row_tile * 128
+                    row_blk = row_in // 32
+                    row_grp = row_in - row_blk * 32
+                    base_tile = row_tile * sf_col_tiles
+                    row_sub = row_grp * 16 + row_blk * 4
+                    sf_idx = (base_tile + col_tile) * 512 + row_sub + col_in
+                    tl.store(sf_out_ptr + sf_idx, sv, mask=sm)
+
+
+def scatter_prequant_nvfp4(
+    x_q: torch.Tensor,
+    x_sf: torch.Tensor,
+    dst_rows: torch.Tensor,
+    sf_dst_rows: torch.Tensor,
+    q_out: torch.Tensor,
+    sf_out: torch.Tensor,
+    *,
+    x_q_stride: int | None = None,
+    x_sf_stride: int | None = None,
+    sf_col_tiles: int | None = None,
+) -> None:
+    """Scatter pre-quantized NVFP4 codes and linear E4M3 block scales into
+    expert-grouped TMA rows and 128x4-swizzled scale tiles.
+
+    Supports strided row-major inputs (`stride(1) == 1`) such as zero-copy
+    views of the packed NVFP4 all-gather buffer, loading each token once and
+    scattering to all valid (`dst_row >= 0`) routes.
+    """
+    assert x_q.ndim == 2 and x_q.stride(1) == 1, (
+        f"x_q must be 2D with contiguous last dim, got shape={tuple(x_q.shape)} "
+        f"stride={x_q.stride()}"
+    )
+    assert x_sf.ndim == 2 and x_sf.stride(1) == 1, (
+        f"x_sf must be 2D with contiguous last dim, got shape={tuple(x_sf.shape)} "
+        f"stride={x_sf.stride()}"
+    )
+    assert dst_rows.ndim == 2 and dst_rows.is_contiguous()
+    assert sf_dst_rows.shape == dst_rows.shape and sf_dst_rows.is_contiguous()
+    assert q_out.ndim == 2 and q_out.is_contiguous()
+    assert sf_out.is_contiguous()
+
+    num_tokens, packed_k = int(x_q.shape[0]), int(x_q.shape[1])
+    sf_k = int(x_sf.shape[1])
+    top_k = int(dst_rows.shape[1])
+    assert x_sf.shape[0] == num_tokens and dst_rows.shape[0] == num_tokens
+    assert q_out.shape[1] == packed_k
+    if num_tokens == 0 or top_k == 0:
+        return
+
+    q_stride = int(x_q.stride(0)) if x_q_stride is None else int(x_q_stride)
+    sf_stride = int(x_sf.stride(0)) if x_sf_stride is None else int(x_sf_stride)
+    col_tiles = (sf_k + 3) // 4 if sf_col_tiles is None else int(sf_col_tiles)
+
+    vec_q = (
+        packed_k % 4 == 0
+        and q_stride % 4 == 0
+        and x_q.data_ptr() % 4 == 0
+        and q_out.data_ptr() % 4 == 0
+    )
+    align16_q = (
+        vec_q
+        and packed_k % 16 == 0
+        and q_stride % 16 == 0
+        and x_q.data_ptr() % 16 == 0
+        and q_out.data_ptr() % 16 == 0
+    )
+    vec_sf = (
+        sf_k % 4 == 0
+        and sf_stride % 4 == 0
+        and x_sf.data_ptr() % 4 == 0
+        and sf_out.data_ptr() % 4 == 0
+    )
+    block_k = min(512, max(16, next_power_of_2(packed_k // 4))) if vec_q else 256
+    block_sf = min(256, max(16, next_power_of_2(sf_k // 4))) if vec_sf else 256
+
+    _scatter_prequant_nvfp4_kernel[(num_tokens,)](
+        x_q,
+        x_sf,
+        dst_rows,
+        sf_dst_rows,
+        q_out,
+        sf_out,
+        num_tokens,
+        q_stride,
+        sf_stride,
+        top_k,
+        packed_k,
+        sf_k,
+        col_tiles,
+        BLOCK_K=block_k,
+        BLOCK_SF=block_sf,
+        VEC_Q=vec_q,
+        VEC_SF=vec_sf,
+        ALIGN16_Q=align16_q,
+        num_warps=4,
+    )
 
 
 def _fi_activation(fc1_mod: Any, activation: MoEActivation) -> Any:
@@ -363,6 +534,16 @@ class FlashInferCuteDSLSm12xExperts(mk.FusedMoEExpertsModular):
     def supports_accumulate_into_output(self) -> bool:
         return True
 
+    def uses_scatter_input(self, num_tokens: int) -> bool:
+        """Whether `apply` scatters pre-quantized inputs (`gather=False`) for
+        `num_tokens`, allowing strided zero-copy NVFP4 views."""
+        if num_tokens <= 0:
+            return True
+        topk = int(self.moe_config.experts_per_token)
+        e_local = int(self.moe_config.num_local_experts)
+        est_local_rows = max(1, (num_tokens * topk + self.ep_size - 1) // self.ep_size)
+        return est_local_rows >= _TMA_ROWS_PER_EXPERT_THRESHOLD * e_local
+
     def _select_tiles(
         self,
         m: int,
@@ -482,19 +663,15 @@ class FlashInferCuteDSLSm12xExperts(mk.FusedMoEExpertsModular):
                 ("scale_out", (padded_rows, hidden_dim // 16), torch.uint8),
             ),
         )
-        _scatter_prequant_nvfp4_kernel[(total_pairs,)](
+        del topk
+        scatter_prequant_nvfp4(
             x_q,
             x_sf,
             ws["dst_rows"],
             ws["sf_dst_rows"],
             s13["q_out"],
             s13["scale_out"],
-            total_pairs,
-            topk,
-            packed_k,
-            hidden_dim // 16,
-            hidden_dim // 64,
-            BLOCK_K=256,
+            sf_col_tiles=hidden_dim // 64,
         )
         return s13["q_out"], s13["scale_out"]
 
@@ -945,16 +1122,23 @@ class FlashInferCuteDSLSm12xExperts(mk.FusedMoEExpertsModular):
             q0_mod,
         )
 
-        x_q = hidden_states.contiguous()
-        x_sf = a1q_scale.view(torch.uint8).reshape(m, hidden_dim // 16).contiguous()
+        x_q = hidden_states
+        x_sf = a1q_scale.view(torch.uint8)
+        if x_sf.shape != (m, hidden_dim // 16):
+            x_sf = x_sf.reshape(m, hidden_dim // 16)
         if gather:
-            fc1_a_q, fc1_a_sf = x_q, x_sf
+            fc1_a_q = x_q.contiguous()
+            fc1_a_sf = x_sf.contiguous()
         else:
             if accumulate_output and mk._tensors_overlap(output, workspace13):
                 raise ValueError(
                     "accumulate_output=True requires `output` disjoint from "
                     "`workspace13` when scattering FC1 inputs."
                 )
+            if x_q.stride(1) != 1:
+                x_q = x_q.contiguous()
+            if x_sf.stride(1) != 1:
+                x_sf = x_sf.contiguous()
             fc1_a_q, fc1_a_sf = self._scatter_inputs(
                 x_q,
                 x_sf,
