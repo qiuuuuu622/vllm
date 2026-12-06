@@ -7,14 +7,20 @@ and uniform decode rows of each kind beside a cold prompt.
 """
 
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 import torch
 
+import vllm.envs as envs
 from tests.v1.core.utils import new_kv_cache_group
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
+from vllm.v1.worker.gpu import warmup
+from vllm.v1.worker.gpu.model_runner import sort_batch_req_ids
 from vllm.v1.worker.gpu.serving_warmup import plan_serving_warmup, run_serving_warmup
+from vllm.v1.worker.gpu.ubatch_utils import recurrent_split_point
 
 BLOCK_SIZE = 16
 WINDOW = 32
@@ -151,3 +157,386 @@ def test_run_builds_serving_batches(monkeypatch):
     assert cleanup.finished_req_ids == set(plain_step.num_scheduled_tokens) | {
         "_serving_warmup_decode_0_"
     }
+
+
+@pytest.mark.parametrize(
+    (
+        "max_num_tokens",
+        "max_model_len",
+        "max_graph_tokens",
+        "tp_min",
+        "split",
+        "window",
+        "block_size",
+    ),
+    [
+        # Production 20L DSv4.1 encoder-only prefill (PRO 6000 TP8 + DBO).
+        (16384, 131072, 256, 257, 10240, 128, 64),
+        # Larger CUDA graph cap than token-parallel threshold.
+        (16384, 131072, 512, 257, 10240, 128, 64),
+        # Even token-parallel threshold higher than graph cap -> bumped odd.
+        (16384, 131072, 256, 512, 10240, 128, 64),
+        # Budget equals DBO threshold: keeps full budget with odd split.
+        (10240, 131072, 256, 257, 10240, 128, 64),
+        # No DBO and no SWA replay window.
+        (8192, 32768, 256, 257, 0, 0, 64),
+        # Tight max_model_len == max_num_tokens (no uniform_total penalty).
+        (16384, 16384, 256, 257, 10240, 128, 64),
+    ],
+)
+def test_plan_prefill_only_shapes(
+    max_num_tokens,
+    max_model_len,
+    max_graph_tokens,
+    tp_min,
+    split,
+    window,
+    block_size,
+):
+    plan = plan_serving_warmup(
+        max_num_tokens=max_num_tokens,
+        max_num_reqs=2,
+        max_model_len=max_model_len,
+        decode_query_len=1,
+        draft_slots=0,
+        max_graph_tokens=max_graph_tokens,
+        min_split_tokens=split,
+        replay_window=window,
+        block_size=block_size,
+        token_parallel_min_tokens=tp_min,
+        prefill_only=True,
+    )
+    assert plan is not None
+    assert plan.decode_lens == ()
+    assert plan.uniform_total == 0
+    assert plan.small_prompt == 3
+    assert plan.small_prompt < tp_min
+    assert plan.first_chunk >= max(max_graph_tokens + 1, tp_min)
+    assert plan.first_chunk % 2 == 1
+    assert plan.second_chunk >= 2 and plan.hit_query >= 2
+    assert plan.second_chunk % 2 == 1
+    total = plan.second_chunk + plan.hit_query
+    assert total <= max_num_tokens
+    if split and max_num_tokens >= split:
+        assert total >= split
+    assert plan.first_chunk + plan.second_chunk < max_model_len
+    assert plan.context % block_size == 0 and plan.context > window
+    assert plan.context - window + plan.hit_query < max_model_len
+    assert plan.hit_query > window
+
+
+def test_plan_prefill_only_needs_room():
+    kwargs = dict(
+        max_num_tokens=16384,
+        max_model_len=131072,
+        decode_query_len=1,
+        draft_slots=0,
+        max_graph_tokens=256,
+        min_split_tokens=10240,
+        replay_window=128,
+        block_size=64,
+        token_parallel_min_tokens=257,
+        prefill_only=True,
+    )
+    assert plan_serving_warmup(max_num_reqs=1, **kwargs) is None
+    assert plan_serving_warmup(max_num_reqs=2, **kwargs) is not None
+    assert (
+        plan_serving_warmup(max_num_reqs=2, **kwargs | {"max_model_len": 128}) is None
+    )
+    assert (
+        plan_serving_warmup(
+            max_num_reqs=2, **kwargs | {"max_num_tokens": 4, "replay_window": 0}
+        )
+        is None
+    )
+    assert (
+        plan_serving_warmup(max_num_reqs=2, **kwargs | {"max_num_tokens": 256}) is None
+    )
+
+
+def _encoder_only_runner(
+    steps: list,
+    *,
+    num_blocks: int = 8192,
+    max_num_tokens: int = 16384,
+    max_model_len: int = 131072,
+    max_graph_tokens: int = 256,
+    token_parallel_min_tokens: int | None = 257,
+    use_ubatching: bool = True,
+    dbo_prefill_token_threshold: int = 10240,
+    block_size: int = 64,
+    window: int = 128,
+) -> SimpleNamespace:
+    spec = AttentionSpec(
+        block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+    )
+    groups = [new_kv_cache_group(["full"], spec)]
+    if window > 0:
+        groups.append(
+            new_kv_cache_group(
+                ["swa"],
+                SlidingWindowManager.layer_config(
+                    spec, sliding_window=window, bounded_replay=True
+                ),
+            )
+        )
+    connector_states: list[bool] = []
+    zeroed_blocks: list[list[int]] = []
+    model_state = (
+        SimpleNamespace(
+            max_encoder_len=0, token_parallel_min_tokens=token_parallel_min_tokens
+        )
+        if token_parallel_min_tokens is not None
+        else SimpleNamespace(max_encoder_len=0)
+    )
+    return SimpleNamespace(
+        steps=steps,
+        connector_states=connector_states,
+        zeroed_blocks=zeroed_blocks,
+        is_pooling_model=False,
+        is_encoder_decoder=False,
+        is_dsv41_encoder_only_prefill=True,
+        speculative_config=None,
+        decode_query_len=1,
+        max_num_tokens=max_num_tokens,
+        max_num_reqs=64,
+        max_model_len=max_model_len,
+        model_config=SimpleNamespace(
+            get_vocab_size=lambda: 64, max_model_len=max_model_len
+        ),
+        model_state=model_state,
+        kv_cache_config=KVCacheConfig(
+            num_blocks=num_blocks, kv_cache_tensors=[], kv_cache_groups=groups
+        ),
+        vllm_config=SimpleNamespace(
+            is_mm_encoder_only=False,
+            is_dsv41_encoder_only_prefill=True,
+            num_scheduled_spec_tokens=0,
+            num_lookahead_tokens=0,
+            compilation_config=SimpleNamespace(
+                max_cudagraph_capture_size=max_graph_tokens
+            ),
+            parallel_config=SimpleNamespace(
+                decode_context_parallel_size=1,
+                pipeline_parallel_size=1,
+                use_ubatching=use_ubatching,
+                dbo_prefill_token_threshold=dbo_prefill_token_threshold,
+            ),
+            model_config=SimpleNamespace(max_model_len=max_model_len),
+        ),
+        kv_connector=SimpleNamespace(set_disabled=connector_states.append),
+        speculator=None,
+        kv_block_zeroer=SimpleNamespace(zero_block_ids=zeroed_blocks.append),
+        extensible_kv_cache=None,
+    )
+
+
+def test_run_encoder_only_prefill_builds_prefill_only_batches(monkeypatch):
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    steps: list = []
+    sample_calls: list = []
+    runner = _encoder_only_runner(steps)
+    cache_only_sentinel = object()
+
+    def fake_sample(grammar_output):
+        sample_calls.append(grammar_output)
+        return cache_only_sentinel
+
+    assert run_serving_warmup(runner, steps.append, fake_sample)
+    assert runner.connector_states == [True, False]
+    assert runner.zeroed_blocks == [[0]]
+    assert sample_calls == [None, None, None]
+
+    *batches, cleanup = steps
+    assert len(batches) == 3
+    assert cleanup.total_num_scheduled_tokens == 0
+    assert cleanup.finished_req_ids == {
+        "_serving_warmup_chunked_",
+        "_serving_warmup_hit_",
+    }
+
+    # No decode rows, no output tokens, no speculative drafts on any step.
+    for batch in batches:
+        assert all("decode" not in rid for rid in batch.num_scheduled_tokens)
+        assert not batch.scheduled_spec_decode_tokens
+        assert batch.num_spec_tokens_to_schedule == 0
+        assert all(n == 0 for n in batch.scheduled_cached_reqs.num_output_tokens)
+
+    # Step 0: small prefill below the token-parallel threshold.
+    small_step, chunk1_step, full_step = batches
+    assert small_step.total_num_scheduled_tokens == 3 < 257
+    assert not small_step.scheduled_cached_reqs.req_ids
+    (small_req,) = small_step.scheduled_new_reqs
+    assert small_req.sampling_params is not None
+    assert small_req.sampling_params.max_tokens == 1
+
+    # Step 1: odd first chunk above token-parallel threshold, retiring small.
+    assert chunk1_step.finished_req_ids == {"_serving_warmup_small_"}
+    assert chunk1_step.total_num_scheduled_tokens == 257
+    (chunk_req,) = chunk1_step.scheduled_new_reqs
+    assert chunk_req.num_computed_tokens == 0
+    assert len(chunk_req.prompt_token_ids) == 257 + 8191
+
+    # Step 2: full-budget DBO-split continuation + replaying prefix hit.
+    assert full_step.total_num_scheduled_tokens == 16382 >= 10240
+    assert full_step.scheduled_cached_reqs.req_ids == ["_serving_warmup_chunked_"]
+    assert full_step.scheduled_cached_reqs.num_computed_tokens == [257]
+    (hit_req,) = full_step.scheduled_new_reqs
+    assert hit_req.replay_start == hit_req.num_computed_tokens > 0
+    assert full_step.num_scheduled_tokens[hit_req.req_id] == 8191
+    assert (
+        len(hit_req.prompt_token_ids)
+        == hit_req.num_computed_tokens + full_step.num_scheduled_tokens[hit_req.req_id]
+    )
+
+    # Stable runner sorting keeps continuation in microbatch 0 and hit in
+    # microbatch 1, splitting at the odd midpoint 8191.
+    ordered = sort_batch_req_ids(
+        full_step.num_scheduled_tokens,
+        full_step.scheduled_spec_decode_tokens,
+        runner.decode_query_len,
+    )
+    assert ordered == ["_serving_warmup_chunked_", "_serving_warmup_hit_"]
+    scheduled_arr = np.array(
+        [full_step.num_scheduled_tokens[r] for r in ordered], dtype=np.int32
+    )
+    computed_arr = np.array([257, hit_req.num_computed_tokens], dtype=np.int32)
+    split = recurrent_split_point(
+        scheduled_arr,
+        computed_arr,
+        np.array([True, True]),
+        alignment=1,
+    )
+    assert split == 8191 and split % 2 == 1
+
+
+def test_run_encoder_only_prefill_restores_connector_on_failure(monkeypatch):
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    steps: list = []
+    runner = _encoder_only_runner(steps)
+
+    def fail_on_second(output):
+        steps.append(output)
+        if len(steps) == 2:
+            raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        run_serving_warmup(runner, fail_on_second, lambda grammar_output: None)
+    assert runner.connector_states == [True, False]
+
+
+def test_run_encoder_only_prefill_skips_when_kv_blocks_insufficient(monkeypatch):
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    steps: list = []
+    runner = _encoder_only_runner(steps, num_blocks=16)
+
+    assert not run_serving_warmup(runner, steps.append, lambda grammar_output: None)
+    assert not steps
+    assert not runner.connector_states
+
+
+def test_run_encoder_only_prefill_uses_env_token_parallel_min_tokens(monkeypatch):
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    monkeypatch.setattr(envs, "VLLM_DSV41_TOKEN_PARALLEL_MIN_TOKENS", 512)
+    steps: list = []
+    runner = _encoder_only_runner(steps, token_parallel_min_tokens=None)
+
+    assert run_serving_warmup(runner, steps.append, lambda grammar_output: None)
+    # Even threshold 512 is bumped to odd 513 for ratio-2 continuation state.
+    assert steps[1].total_num_scheduled_tokens == 513
+
+
+def test_run_encoder_only_prefill_without_dbo_or_replay(monkeypatch):
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    steps: list = []
+    runner = _encoder_only_runner(
+        steps,
+        max_num_tokens=4096,
+        max_model_len=16384,
+        use_ubatching=False,
+        dbo_prefill_token_threshold=10240,
+        window=0,
+    )
+
+    assert run_serving_warmup(runner, steps.append, lambda grammar_output: None)
+    *batches, cleanup = steps
+    assert len(batches) == 3
+    (hit_req,) = batches[2].scheduled_new_reqs
+    assert hit_req.replay_start == 0
+    assert hit_req.num_computed_tokens > 0
+    assert cleanup.finished_req_ids == {
+        "_serving_warmup_chunked_",
+        "_serving_warmup_hit_",
+    }
+
+
+def test_run_ignores_truthy_mock_encoder_only_flag(monkeypatch):
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    steps: list = []
+    runner = _runner(steps)
+    runner.vllm_config.is_dsv41_encoder_only_prefill = MagicMock()
+
+    assert run_serving_warmup(runner, steps.append, lambda grammar_output: None)
+    # Must take the standard 6-step mixed decode+prefill path, not prefill-only.
+    *batches, _cleanup = steps
+    assert len(batches) == 6
+
+
+def test_warmup_kernels_records_encoder_only_serving_warmup_before_compile(
+    monkeypatch,
+):
+    """Serving warmup must run inside TritonLaunchRecorder before compile()."""
+    events: list[str] = []
+
+    class FakeRecorder:
+        def __init__(self, enabled: bool = True) -> None:
+            self.enabled = enabled
+
+        def __enter__(self):
+            events.append("recorder_enter")
+            return self
+
+        def __exit__(self, *exc_info):
+            events.append("recorder_exit")
+
+        def compile(self, all_gather=None) -> int:
+            events.append("recorder_compile")
+            return 0
+
+    def _record_serving_warmup(*args, **kwargs) -> bool:
+        events.append("serving_warmup")
+        return True
+
+    monkeypatch.setattr(warmup, "HAS_TRITON", True)
+    monkeypatch.setattr(warmup, "TritonLaunchRecorder", FakeRecorder)
+    monkeypatch.setattr(warmup, "_tp_all_gather", lambda: None)
+    monkeypatch.setattr(
+        warmup,
+        "_warmup_kernels",
+        lambda *args, **kwargs: events.append("warmup_kernels"),
+    )
+    monkeypatch.setattr(
+        "vllm.v1.worker.gpu.serving_warmup.run_serving_warmup",
+        _record_serving_warmup,
+    )
+
+    runner = SimpleNamespace(
+        adaptive_verification=None,
+        rejection_sampler=None,
+        speculator=None,
+        speculative_config=None,
+        is_dsv41_encoder_only_prefill=True,
+        vllm_config=SimpleNamespace(
+            is_dsv41_encoder_only_prefill=True,
+            kernel_config=SimpleNamespace(enable_jit_warmup=True),
+        ),
+    )
+
+    warmup.warmup_kernels(runner, MagicMock(), MagicMock())
+    assert events == [
+        "recorder_enter",
+        "warmup_kernels",
+        "serving_warmup",
+        "recorder_exit",
+        "recorder_compile",
+    ]
