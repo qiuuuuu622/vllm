@@ -497,7 +497,7 @@ class B12xMxfp8BmmLinearKernel(B12xMxfp8LinearKernel):
         token_counts: tuple[int, ...],
         output_dtype: torch.dtype,
     ) -> B12xWarmupUnit:
-        packed = layer.b12x_mxfp8_packed_weight
+        packed: Any = layer.b12x_mxfp8_packed_weight
         inv_rope_spec: tuple[int, int, int] | None = getattr(
             layer, "wo_a_inv_rope_spec", None
         )
