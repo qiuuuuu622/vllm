@@ -1549,3 +1549,97 @@ def test_sharded_ag_envelope_slow_dma_never_inflates_ipc(
 
     assert _run(None) == 32
     assert _run(slow_ring) == 32
+
+
+def test_warmup_pcie_ipc_includes_inner_cudagraph_sizes_up_to_4mib_cap(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """`warmup_flashinfer_pcie_ipc` merges `model_state.inner_cudagraph_capture_sizes()`
+    (e.g. DSv4.1 `boundary_decoder_cudagraphs`) into `capture_sizes` so
+    `PcieIpcAllReduceWorkspace` allocates up to `_WORKSPACE_MAX_AR_BYTES` (4 MiB ->
+    384 rows at hidden_dim=5120, bf16) and calibrates 193..384 rows instead of
+    capping at base `cudagraph_capture_sizes` (192)."""
+    from vllm.distributed import parallel_state
+
+    monkeypatch.setattr(torch.accelerator, "synchronize", Mock())
+    ar_c = Mock(disabled=False, world_size=8)
+    ag_c = Mock(disabled=False, world_size=8)
+    tp_comm = cuda_communicator.CudaCommunicator.__new__(
+        cuda_communicator.CudaCommunicator
+    )
+    tp_comm.fi_pcie_ipc_ar_comm = ar_c
+    tp_comm.fi_pcie_ipc_ag_comm = ag_c
+    tp_comm.pynccl_comm = Mock(disabled=False)
+    tp_comm.pcie_dma_ring = None
+    tp_comm._owns_pcie_dma_ring = False
+
+    inner_sizes = (16, 64, 128, 160, 192, 224, 256, 288, 320, 352, 384, 512)
+    worker = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            compilation_config=SimpleNamespace(
+                cudagraph_capture_sizes=[1, 8, 64, 128, 192], cudagraph_mode=None
+            )
+        ),
+        model_config=SimpleNamespace(
+            dtype=torch.bfloat16, get_hidden_size=lambda: 5120
+        ),
+        model_runner=SimpleNamespace(
+            model=torch.nn.Linear(4, 4),
+            speculator=None,
+            model_state=SimpleNamespace(
+                inner_cudagraph_capture_sizes=lambda: inner_sizes
+            ),
+        ),
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.warmup.flashinfer_autotune_cache.flashinfer_autotune_root",
+        lambda: tmp_path,
+    )
+    monkeypatch.setattr(
+        parallel_state,
+        "get_tp_group",
+        lambda: SimpleNamespace(device_communicator=tp_comm, ranks=list(range(8))),
+    )
+    monkeypatch.setattr(parallel_state, "_DCP", None)
+
+    pcie_ipc.warmup_flashinfer_pcie_ipc(worker)
+    merged = sorted({1, 8, 64, 128, 192, *inner_sizes})
+    assert ar_c.setup.call_args.kwargs["capture_sizes"] == merged
+    assert ag_c.setup.call_args.kwargs["capture_sizes"] == merged
+
+    # End-to-end setup: hidden_dim=5120 bf16 keeps <=384 (<=4 MiB) and drops 512.
+    ws_ctor = Mock(return_value=Mock(supports=Mock(return_value=True)))
+    latency_us: dict[str, float] = {}
+    ws_ctor.return_value.all_reduce.side_effect = lambda inp, out=None: (
+        latency_us.__setitem__("last", 120.0 if inp.shape[0] <= 384 else 999.0)
+    )
+    monkeypatch.setattr(
+        pcie_ipc,
+        "flashinfer_comm",
+        SimpleNamespace(PcieIpcAllReduceWorkspace=ws_ctor),
+    )
+    pynccl = Mock(disabled=False)
+    pynccl.all_reduce.side_effect = lambda inp, out: latency_us.__setitem__(
+        "last", 380.0
+    )
+
+    def timer(fn, _dev):
+        fn()
+        return latency_us["last"]
+
+    comm = _uninitialized_comm()
+    comm.world_size = 8
+    comm.device = torch.device("cpu")
+    comm.setup(
+        hidden_dim=5120,
+        dtype=torch.bfloat16,
+        capture_sizes=merged,
+        tune_cache=tmp_path / "pcie_ipc_allreduce_tp_8_boundary.json",
+        pynccl_comm=pynccl,
+        envelope_timer=timer,
+    )
+    ws_kwargs = ws_ctor.call_args.kwargs
+    assert ws_kwargs["max_numel"] == 384 * 5120
+    assert 384 in ws_kwargs["tune_batches"]
+    assert 512 not in ws_kwargs["tune_batches"]
+    assert comm.ar_max_rows == {5120: 384}

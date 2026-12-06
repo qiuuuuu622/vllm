@@ -36,8 +36,9 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
 )
 from vllm.v1.worker.ubatching import dbo_wait_comm_stream
 
-# Tight steps <= 128 preserve fast PCIe IPC AllReduce (ar_max_rows=128) on
-# PRO 6000 and avoid over-padding small co-running decode + replay batches.
+# Tight buckets preserve fast PCIe IPC AllReduce across small and mixed
+# decode+replay steps on PRO 6000 (stride 16 on 64..256, stride 32 on
+# 256..384) while avoiding over-padding around 160 / 192 / 256 / 288 rows.
 _SMALL_SUBGRAPH_SIZES: tuple[int, ...] = (
     1,
     2,
@@ -53,11 +54,17 @@ _SMALL_SUBGRAPH_SIZES: tuple[int, ...] = (
     96,
     112,
     128,
+    144,
     160,
+    176,
     192,
+    208,
     224,
+    240,
     256,
+    288,
     320,
+    352,
     384,
     512,
 )
@@ -119,6 +126,7 @@ class BoundarySubgraphCudaGraphManager(CudaGraphManager):
         self.label = label
         self.max_num_reqs = scheduler.max_num_seqs
         self.max_num_tokens = max(sizes)
+        self.capture_sizes: tuple[int, ...] = tuple(sizes)
         self.breakable_cg_runner: BreakableCUDAGraphWrapper = BreakableCUDAGraphWrapper(
             run_fn, sub_config, runtime_mode=CUDAGraphMode.PIECEWISE
         )

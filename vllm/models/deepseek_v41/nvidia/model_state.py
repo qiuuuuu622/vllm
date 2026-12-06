@@ -771,8 +771,17 @@ class DeepseekV41ModelState(DefaultModelState):
             encoder_sizes = boundary_subgraph_capture_sizes(
                 max_decode_tokens, window=boundary_window
             )
-            decoder_sizes = boundary_subgraph_capture_sizes(
-                max_decoder_tokens, window=boundary_window
+            custom_decoder_sizes = (
+                vllm_config.kv_transfer_config.get_dsv41_boundary_decoder_cudagraph_sizes()
+                if vllm_config.kv_transfer_config is not None
+                else None
+            )
+            decoder_sizes = (
+                list(custom_decoder_sizes)
+                if custom_decoder_sizes is not None
+                else boundary_subgraph_capture_sizes(
+                    max_decoder_tokens, window=boundary_window
+                )
             )
             self.boundary_encoder_cudagraphs = [
                 BoundarySubgraphCudaGraphManager(
@@ -944,10 +953,13 @@ class DeepseekV41ModelState(DefaultModelState):
                 ),
                 None,
             )
-        if (
+        is_target_attn = self._is_target_attn_groups(attn_groups)
+        can_boundary_skip = (
             self._boundary_cache is not None
             and not self.vllm_config.is_dsv41_encoder_only_prefill
-        ):
+            and is_target_attn
+        )
+        if can_boundary_skip:
             self.model.set_boundary_skip_batch(None, ubatch_idx)
         if self.decoder_replay_layers is not None and self._replay_attn_groups is None:
             # Builder init uploads to the device: build on the first (warmup) batch.
@@ -1003,6 +1015,34 @@ class DeepseekV41ModelState(DefaultModelState):
                 )
             assert model_specific_attn_metadata is None
             model_specific_attn_metadata = ReplayAttnMetadata(replay_start)
+        boundary_skip = (
+            self._prepare_boundary_skip_batch(
+                input_batch,
+                cudagraph_mode,
+                block_tables,
+                slot_mappings,
+                attn_groups,
+                kv_cache_config,
+                replay_start,
+                ubatch_idx=ubatch_idx,
+            )
+            if can_boundary_skip and not for_capture
+            else None
+        )
+        if boundary_skip is not None:
+            if self.token_parallel_prefixes:
+                self._token_parallel_step = False
+                self.model.set_token_parallel_step(False)
+            if self.decoder_replay_layers is not None:
+                self.decoder_replay_layers.set_replay_batch(None, ubatch_idx)
+            if boundary_skip.decoder_forward_context is not None:
+                # Both L0..19 (`full_forward_context`) and L20..39
+                # (`decoder_forward_context`) override the outer ForwardContext,
+                # so skip the redundant outer 40-layer metadata build.
+                return cast(
+                    dict[str, Any],
+                    boundary_skip.decoder_forward_context.attn_metadata,
+                )
         attn_metadata = self._build_attn_metadata(
             input_batch,
             cudagraph_mode,
@@ -1014,26 +1054,7 @@ class DeepseekV41ModelState(DefaultModelState):
             ubatch_idx=ubatch_idx,
             model_specific_attn_metadata=model_specific_attn_metadata,
         )
-        if (
-            self._boundary_cache is not None
-            and not self.vllm_config.is_dsv41_encoder_only_prefill
-            and not for_capture
-            and self._prepare_boundary_skip_batch(
-                input_batch,
-                cudagraph_mode,
-                block_tables,
-                slot_mappings,
-                attn_groups,
-                kv_cache_config,
-                replay_start,
-                ubatch_idx=ubatch_idx,
-            )
-        ):
-            if self.token_parallel_prefixes:
-                self._token_parallel_step = False
-                self.model.set_token_parallel_step(False)
-            if self.decoder_replay_layers is not None:
-                self.decoder_replay_layers.set_replay_batch(None, ubatch_idx)
+        if boundary_skip is not None or not is_target_attn:
             return attn_metadata
         shard_metadata: dict[str, Any] = {}
         if self.token_parallel_prefixes and self._shards_rows(
@@ -1498,6 +1519,19 @@ class DeepseekV41ModelState(DefaultModelState):
         )
         return dec_forward_context, decoder_cg.run
 
+    def _is_target_attn_groups(self, attn_groups: list[list[AttentionGroup]]) -> bool:
+        """Whether `attn_groups` targets the main model (not a draft-only pass)."""
+        enc = self._encoder_prefix_metadata_prefixes
+        dec = self._decoder_boundary_metadata_prefixes
+        if (not enc and not dec) or not any(attn_groups):
+            return True
+        return any(
+            not enc.isdisjoint(group.layer_names)
+            or not dec.isdisjoint(group.layer_names)
+            for groups in attn_groups
+            for group in groups
+        )
+
     def _prepare_boundary_skip_batch(
         self,
         input_batch: InputBatch,
@@ -1508,13 +1542,13 @@ class DeepseekV41ModelState(DefaultModelState):
         kv_cache_config: KVCacheConfig,
         replay_start: torch.Tensor | None,
         ubatch_idx: int = 0,
-    ) -> bool:
+    ) -> BoundarySkipBatch | None:
         """Build `BoundarySkipBatch` on Decode when any request replays tokens
         whose `h_20` + L0..19 SWA KV were loaded from encoder-only P."""
         if self._boundary_cache is None or self._boundary_group_id is None:
-            return False
+            return None
         if cudagraph_mode != CUDAGraphMode.NONE:
-            return False
+            return None
         num_reqs = input_batch.num_reqs
         prefilling = input_batch.is_prefilling_np[:num_reqs]
         idx_mapping_np = input_batch.idx_mapping_np[:num_reqs]
@@ -1561,10 +1595,10 @@ class DeepseekV41ModelState(DefaultModelState):
                 has_boundary, has_full, num_full_tokens, input_batch.num_tokens
             )
             if not any_boundary:
-                return False
+                return None
         else:
             if not has_boundary:
-                return False
+                return None
             any_runs_encoder = has_full
 
         boundary_req_idx_np = np.flatnonzero(is_boundary_req)
@@ -1645,16 +1679,14 @@ class DeepseekV41ModelState(DefaultModelState):
         )
 
         if not any_runs_encoder:
-            self.model.set_boundary_skip_batch(
-                BoundarySkipBatch(
-                    boundary_rows=boundary_rows,
-                    boundary_slots=boundary_slots,
-                    decoder_forward_context=decoder_forward_context,
-                    decoder_run_graph=decoder_run_graph,
-                ),
-                ubatch_idx,
+            batch = BoundarySkipBatch(
+                boundary_rows=boundary_rows,
+                boundary_slots=boundary_slots,
+                decoder_forward_context=decoder_forward_context,
+                decoder_run_graph=decoder_run_graph,
             )
-            return True
+            self.model.set_boundary_skip_batch(batch, ubatch_idx)
+            return batch
 
         if self._encoder_prefix_attn_groups is None:
             self._encoder_prefix_attn_groups = self._copy_attn_groups(
@@ -1835,22 +1867,20 @@ class DeepseekV41ModelState(DefaultModelState):
                 full_slot_mappings, kv_cache_config
             ),
         )
-        self.model.set_boundary_skip_batch(
-            BoundarySkipBatch(
-                boundary_rows=boundary_rows,
-                boundary_slots=boundary_slots,
-                full_rows=full_rows_gpu,
-                full_req_indices=full_req_idx_gpu,
-                full_forward_context=full_forward_context,
-                full_swa_query_start_loc=full_q_start_gpu,
-                full_is_dummy=full_is_dummy,
-                encoder_run_graph=encoder_run_graph,
-                decoder_forward_context=decoder_forward_context,
-                decoder_run_graph=decoder_run_graph,
-            ),
-            ubatch_idx,
+        batch = BoundarySkipBatch(
+            boundary_rows=boundary_rows,
+            boundary_slots=boundary_slots,
+            full_rows=full_rows_gpu,
+            full_req_indices=full_req_idx_gpu,
+            full_forward_context=full_forward_context,
+            full_swa_query_start_loc=full_q_start_gpu,
+            full_is_dummy=full_is_dummy,
+            encoder_run_graph=encoder_run_graph,
+            decoder_forward_context=decoder_forward_context,
+            decoder_run_graph=decoder_run_graph,
         )
-        return True
+        self.model.set_boundary_skip_batch(batch, ubatch_idx)
+        return batch
 
     def _build_attn_metadata(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
         """The step's attention-metadata build (`DefaultModelState.prepare_attn`)."""
@@ -2087,6 +2117,21 @@ class DeepseekV41ModelState(DefaultModelState):
             or self.boundary_encoder_cudagraphs
             or self.boundary_decoder_cudagraphs
         )
+
+    def inner_cudagraph_capture_sizes(self) -> tuple[int, ...]:
+        sizes: set[int] = set()
+        for cg in (
+            *self.replay_cudagraphs,
+            *self.boundary_encoder_cudagraphs,
+            *self.boundary_decoder_cudagraphs,
+        ):
+            cg_sizes = (
+                getattr(cg, "capture_sizes", None)
+                or cg.compilation_config.cudagraph_capture_sizes
+            )
+            if cg_sizes:
+                sizes.update(cg_sizes)
+        return tuple(sorted(sizes))
 
     def _prepare_boundary_subgraph_capture(
         self,

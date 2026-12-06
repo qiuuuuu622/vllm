@@ -550,7 +550,10 @@ class DraftModelSpeculator(BaseSpeculator):
         builders from the block tables and slot mappings the target prepared.
         Must run before draft decode steps overwrite the slot mappings.
         """
-        if self.can_reuse_target_attn_metadata:
+        if self.can_reuse_target_attn_metadata and (
+            attn_metadata is not None
+            and self.draft_attn_layer_names.issubset(attn_metadata)
+        ):
             return attn_metadata, slot_mappings
         block_tables = tuple(
             block_table[: input_batch.num_reqs_after_padding]
