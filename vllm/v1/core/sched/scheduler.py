@@ -1723,7 +1723,11 @@ class Scheduler(SchedulerInterface):
                             + self.num_sampled_tokens_per_step
                             <= self.max_model_len
                         ):
-                            if padded_num_tokens > request_token_budget:
+                            if padded_num_tokens > request_token_budget or (
+                                replay_token_budget is not None
+                                and is_waiting_replay
+                                and padded_num_tokens > replay_token_budget
+                            ):
                                 # Prefer to not schedule than schedule un-padded.
                                 break
                             num_new_tokens = padded_num_tokens
@@ -1737,7 +1741,11 @@ class Scheduler(SchedulerInterface):
                         cap = limit if cap <= 0 else min(cap, limit)
                     if 0 < cap < num_new_tokens:
                         num_new_tokens = cap
-                    if replay_token_budget is not None and is_waiting_replay:
+                    if (
+                        replay_token_budget is not None
+                        and is_waiting_replay
+                        and not pad_spec_decode
+                    ):
                         num_new_tokens = min(num_new_tokens, replay_token_budget)
 
                     # chunked prefill has to be enabled explicitly to allow

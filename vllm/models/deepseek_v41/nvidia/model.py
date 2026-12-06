@@ -10,6 +10,7 @@ import torch
 import torch.nn as nn
 
 import vllm.envs as envs
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.config.kernel import MEGA_MOE_BACKENDS, NATIVE_MEGA_MOE_BACKENDS
 from vllm.config.kv_transfer import dsv41_encoder_only_boundary_layer
@@ -1368,21 +1369,18 @@ class DeepseekV4DecoderLayer(nn.Module):
         )
         if group is None and self.use_sequence_parallel:
             x = sp_all_gather(x)[: positions.shape[0]]
-        self.attn.write_global_cache(
-            positions, x, group=group, full_positions=full_positions
+        _publish_encoder_boundary_caches(
+            self.attn,
+            self.boundary_cache,
+            positions,
+            x,
+            residual,
+            pre_mix,
+            group,
+            full_positions,
+            self.use_sequence_parallel,
+            mhc_stream,
         )
-        if mhc_stream is not None:
-            torch.cuda.current_stream().wait_stream(mhc_stream)
-        if self.boundary_cache is not None:
-            _write_boundary_cache(
-                self.boundary_cache,
-                residual,
-                pre_mix,
-                positions,
-                group,
-                full_positions,
-                self.use_sequence_parallel,
-            )
         if group is not None:
             full_tokens = (
                 full_positions.shape[0]
@@ -1393,6 +1391,37 @@ class DeepseekV4DecoderLayer(nn.Module):
         return x
 
 
+@eager_break_during_capture
+def _publish_encoder_boundary_caches(
+    attn: typing.Any,
+    boundary_cache: DeepseekV4BoundaryCache | None,
+    positions: torch.Tensor,
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    pre_mix: torch.Tensor,
+    group: GroupCoordinator | None,
+    full_positions: torch.Tensor | None,
+    use_sequence_parallel: bool,
+    mhc_stream: torch.cuda.Stream | None,
+) -> None:
+    """Publish L20 global KV + boundary cache inside a single eager graph break
+    so PIECEWISE prefill graphs read live per-step slot/export metadata."""
+    attn.write_global_cache(positions, x, group=group, full_positions=full_positions)
+    if mhc_stream is not None:
+        torch.cuda.current_stream().wait_stream(mhc_stream)
+    if boundary_cache is not None:
+        _write_boundary_cache(
+            boundary_cache,
+            residual,
+            pre_mix,
+            positions,
+            group,
+            full_positions,
+            use_sequence_parallel,
+        )
+
+
+@eager_break_during_capture
 def _write_boundary_cache(
     boundary_cache: DeepseekV4BoundaryCache,
     residual: torch.Tensor,
@@ -1591,19 +1620,17 @@ class DeepseekV4EncoderBoundaryLayer(nn.Module):
         )
         if group is None and self.use_sequence_parallel:
             x = sp_all_gather(x)[: positions.shape[0]]
-        self.attn.write_global_cache(
-            positions, x, group=group, full_positions=full_positions
-        )
-        if mhc_stream is not None:
-            torch.cuda.current_stream().wait_stream(mhc_stream)
-        _write_boundary_cache(
+        _publish_encoder_boundary_caches(
+            self.attn,
             self.boundary_cache,
+            positions,
+            x,
             residual,
             pre_mix,
-            positions,
             group,
             full_positions,
             self.use_sequence_parallel,
+            mhc_stream,
         )
         if group is not None:
             full_tokens = (

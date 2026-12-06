@@ -601,14 +601,14 @@ def test_dsv41_encoder_only_profile_transfers_global_encoder_swa_and_boundary():
         True,  # L0..19 SWA
         False,  # L20..39 D-local SWA
         True,  # L20 boundary h_20
-        False,  # Compressor continuation ring
+        True,  # L2 encoder compressor continuation ring
         False,  # DSpark draft
     ]
     # MooncakeStoreConnector selects prefix_cacheable_group_ids, which contains
-    # ONLY the global Main-KV/Indexer-K group (zero L2 pollution from L0..19 SWA
-    # or boundary h_20!).
+    # ONLY the global Main-KV/Indexer-K group (zero L2 pollution from L0..19 SWA,
+    # compressor continuation rings, or boundary h_20!).
     config = KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=groups)
-    assert config.transfer_group_ids == (0, 1, 3)
+    assert config.transfer_group_ids == (0, 1, 3, 4)
     assert config.prefix_cacheable_group_ids == (0,)
 
 
@@ -765,6 +765,45 @@ def test_dsv41_encoder_only_profile_rejects_missing_or_mixed_global_state():
     )
     assert valid_boundary.enable_kv_transfer is True
     assert valid_boundary.prefix_cacheable is False
+
+    # When compress_ratios declares ratio>1 encoder-side kv sources, missing
+    # compressor continuation rings must fail closed.
+    compress_ratios = [0, 0] + [2] * 18 + [1] * 20
+    with pytest.raises(
+        ValueError, match="missing required encoder compressor continuation rings"
+    ):
+        kv_cache_planning._apply_dsv41_encoder_only_transfer_profile(
+            [
+                new_kv_cache_group(
+                    [
+                        "model.layers.2.attn",
+                        "model.layers.2.attn.indexer.k_cache",
+                        global_name,
+                        index_name,
+                    ],
+                    new_kv_cache_spec(),
+                ),
+                new_kv_cache_group(
+                    [f"model.layers.{i}.attn.swa_cache" for i in range(20)],
+                    SlidingWindowManager.layer_config(
+                        AttentionSpec(
+                            block_size=32,
+                            num_kv_heads=1,
+                            head_size=64,
+                            dtype=torch.float32,
+                        ),
+                        sliding_window=128,
+                        extra_retained_tokens=1,
+                        bounded_replay=True,
+                        transfer_partition="encoder_swa",
+                    ),
+                ),
+                valid_boundary,
+            ],
+            (2, 20),
+            (2, 20),
+            compress_ratios,
+        )
 
 
 def test_kv_cache_blocks_selects_requested_groups():

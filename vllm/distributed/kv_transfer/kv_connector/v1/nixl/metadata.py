@@ -232,11 +232,18 @@ def compute_nixl_compatibility_hash(
     if getattr(vllm_config, "uses_dsv41_encoder_only_handoff", False) is True:
         parallel_config = getattr(vllm_config, "parallel_config", None)
         factors["dsv41_encoder_only_prefill"] = True
-        factors["dsv41_encoder_only_handoff_version"] = 2
+        factors["dsv41_encoder_only_handoff_version"] = 3
         # L20 boundary activations (`h_20`) are hidden-dim sharded across TP
         # ranks, so P and D must agree on tensor_parallel_size.
         factors["dsv41_encoder_only_boundary_tp_size"] = getattr(
             parallel_config, "tensor_parallel_size", 1
+        )
+        # Encoder-side L2/L8/L14 compressor continuation rings index slots by
+        # `pos % ring_capacity`, so P and D must agree on ring block_size.
+        spec_tokens = int(getattr(vllm_config, "num_speculative_tokens", 0) or 0)
+        rows_per_step = spec_tokens + 2
+        factors["dsv41_encoder_only_compressor_ring_size"] = max(
+            8, 1 << (rows_per_step - 1).bit_length()
         )
     if (
         transfer_mode == "push"

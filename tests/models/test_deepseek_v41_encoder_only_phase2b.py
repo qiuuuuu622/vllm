@@ -253,6 +253,7 @@ def _make_hma_vllm_config(*, is_producer: bool, encoder_only_handoff: bool) -> A
         num_hidden_layers=40,
         kv_source_layer_ids=[2, 8, 14, 20],
         index_source_layer_ids=[2, 8, 14, 20, 24, 28, 32, 36],
+        compress_ratios=[0, 0] + [2] * 18 + [1] * 20,
         sliding_window=128,
         hidden_size=5120,
         hc_mult=4,
@@ -366,8 +367,14 @@ def test_hma_tp8_p_and_d_exact_transfer_parity_and_zero_vram_inflation(kv_format
     p_xfr = p_kv.transfer_groups
     d_xfr = d_kv.transfer_groups
     assert len(p_xfr) == len(d_xfr)
-    # Global (1) + L0..19 SWA (multiple packed groups) + Boundary (1)
-    assert len(p_xfr) >= 3
+    # Global (1) + L0..19 SWA (multiple packed groups) + L2/L8/L14 compressor
+    # continuation rings + Boundary (1)
+    assert len(p_xfr) >= 4
+    transferred_layers = {n for g in d_xfr for n in g.layer_names}
+    for lid in (2, 8, 14):
+        assert f"language_model.model.layers.{lid}.attn.compressor.state_cache" in (
+            transferred_layers
+        )
     for pg, dg in zip(p_xfr, d_xfr):
         assert pg.layer_names == dg.layer_names
         assert pg.block_size == dg.block_size
@@ -1028,7 +1035,9 @@ def test_boundary_skip_pure_mixed_chunked_and_graph_hooks_parity(monkeypatch):
 
 
 def test_nixl_compat_hash_tp_guard_and_recordable_metadata_graphs(monkeypatch):
-    def _cfg(*, tp: int, encoder_only: bool, with_dspark: bool) -> Any:
+    def _cfg(
+        *, tp: int, encoder_only: bool, with_dspark: bool, num_spec: int = 0
+    ) -> Any:
         return SimpleNamespace(
             model_config=SimpleNamespace(
                 model="deepseek-ai/DeepSeek-V4.1-Flash",
@@ -1072,22 +1081,27 @@ def test_nixl_compat_hash_tp_guard_and_recordable_metadata_graphs(monkeypatch):
                 if with_dspark
                 else None
             ),
+            num_speculative_tokens=num_spec,
             uses_dsv41_encoder_only_handoff=encoder_only,
         )
 
     h_p_tp8 = compute_nixl_compatibility_hash(
-        _cfg(tp=8, encoder_only=True, with_dspark=False), "FLASHINFER_MLA"
+        _cfg(tp=8, encoder_only=True, with_dspark=False, num_spec=0), "FLASHINFER_MLA"
     )
     h_d_tp8 = compute_nixl_compatibility_hash(
-        _cfg(tp=8, encoder_only=True, with_dspark=True), "FLASHINFER_MLA"
+        _cfg(tp=8, encoder_only=True, with_dspark=True, num_spec=5), "FLASHINFER_MLA"
+    )
+    h_d_ring16 = compute_nixl_compatibility_hash(
+        _cfg(tp=8, encoder_only=True, with_dspark=True, num_spec=8), "FLASHINFER_MLA"
     )
     h_p_tp4 = compute_nixl_compatibility_hash(
-        _cfg(tp=4, encoder_only=True, with_dspark=False), "FLASHINFER_MLA"
+        _cfg(tp=4, encoder_only=True, with_dspark=False, num_spec=0), "FLASHINFER_MLA"
     )
     h_d_std = compute_nixl_compatibility_hash(
-        _cfg(tp=8, encoder_only=False, with_dspark=True), "FLASHINFER_MLA"
+        _cfg(tp=8, encoder_only=False, with_dspark=True, num_spec=5), "FLASHINFER_MLA"
     )
     assert h_p_tp8 == h_d_tp8
+    assert h_p_tp8 != h_d_ring16
     assert h_p_tp8 != h_p_tp4
     assert h_p_tp8 != h_d_std
 
@@ -1971,3 +1985,329 @@ def test_boundary_subgraph_persistent_is_padding_and_wrapper_forwarding():
     for wrapper_cls in (DeepseekV41LLMForCausalLM, DeepseekV41ForCausalLM):
         for attr in required_attrs:
             assert hasattr(wrapper_cls, attr), f"{wrapper_cls.__name__} missing {attr}"
+
+
+def test_boundary_skip_adaptive_verification_device_qsl_and_pad_spec_exclusion(
+    monkeypatch,
+):
+    """Regression test for mixed boundary-skip + `enable_adaptive_verification`:
+    1. `full_q_start_gpu` (`full_swa_query_start_loc` & `full_attn_metadata`
+       `query_start_loc_gpu`) must come from device `input_batch.query_start_loc`
+       (uneven reallocated lengths), NOT host `query_start_loc_np` (even split).
+    2. `max_query_len` for both `L0..19` and `L20..39` subgraphs must reflect
+       the uncompacted upper bound (`num_scheduled_tokens` / `max_query_len`).
+    3. A `pad_spec_decode` 1-token boundary-tail prefill (`num_draft_tokens > 0`)
+       must NEVER be classified as `is_boundary_req`, even if host draft
+       compaction shrinks its CPU length to 1.
+    """
+    import vllm.models.deepseek_v41.nvidia.model_state as ms_mod
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.models.deepseek_v41.nvidia.model_state import DeepseekV41ModelState
+
+    captured_calls: list[dict[str, Any]] = []
+    recorded_batch: list[Any] = []
+
+    def fake_build_attn_metadata(**kwargs):
+        captured_calls.append(kwargs)
+        return {"stub": kwargs}
+
+    def fake_create_forward_context(attn_metadata, *args, **kwargs):
+        return SimpleNamespace(attn_metadata=attn_metadata, kwargs=kwargs)
+
+    monkeypatch.setattr(ms_mod, "build_attn_metadata", fake_build_attn_metadata)
+    monkeypatch.setattr(ms_mod, "create_forward_context", fake_create_forward_context)
+    monkeypatch.setattr(ms_mod, "build_slot_mappings_by_layer", lambda sm, cfg: {})
+
+    state = DeepseekV41ModelState.__new__(DeepseekV41ModelState)
+    state.device = torch.device("cpu")
+    state._boundary_cache = object()
+    state._boundary_group_id = 0
+    state._boundary_replay_end_np = np.array([0, 0, 128, 128], dtype=np.int32)
+    state.vllm_config = cast(
+        Any, SimpleNamespace(parallel_config=SimpleNamespace(data_parallel_size=1))
+    )
+    state.boundary_encoder_cudagraphs = []
+    state.boundary_decoder_cudagraphs = []
+    state._encoder_prefix_attn_groups = [[]]
+    state._boundary_decoder_attn_groups = [[]]
+    state._encoder_prefix_metadata_prefixes = set()
+    state._decoder_boundary_metadata_prefixes = set()
+    state.mm_prefix_ranges = None
+    state.model = cast(
+        Any,
+        SimpleNamespace(
+            set_boundary_skip_batch=lambda batch, ubatch_idx=0: recorded_batch.append(
+                batch
+            )
+        ),
+    )
+
+    # 4 requests:
+    #   req 0, 1: real verification decodes (upper bound 6 each, host compacted [3, 2])
+    #   req 2: pad_spec_decode 1-token boundary-tail prefill (start_pos=127, b_end=128,
+    #          num_drafts=5, host compacted to 1 token so start_pos+q_len == 128)
+    #   req 3: true boundary-replay chunk (32 tokens, 0 drafts, start_pos=64, b_end=128)
+    # Host even split over reqs 0..2: [3, 2, 1] (sum=6);
+    # device reallocation over reqs 0..2: [1, 4, 1] (sum=6); req 3 = 32 -> total 38.
+    q_start_np = np.array([0, 3, 5, 6, 38], dtype=np.int32)
+    q_start_gpu = torch.tensor([0, 1, 5, 6, 38], dtype=torch.int32)
+    input_batch = cast(
+        Any,
+        SimpleNamespace(
+            num_reqs=4,
+            num_tokens=38,
+            req_ids=["r0", "r1", "r2", "r3"],
+            is_prefilling_np=np.array([False, False, True, True], dtype=bool),
+            idx_mapping_np=np.array([0, 1, 2, 3], dtype=np.intp),
+            query_start_loc_np=q_start_np,
+            query_start_loc=q_start_gpu,
+            num_computed_prefill_tokens_np=np.array(
+                [100, 100, 127, 64], dtype=np.int32
+            ),
+            num_draft_tokens_per_req=np.array([5, 5, 5, 0], dtype=np.int32),
+            num_scheduled_tokens=np.array([6, 6, 6, 32], dtype=np.int32),
+            max_query_len=32,
+            positions=torch.arange(38, dtype=torch.int64),
+            seq_lens=torch.tensor([101, 104, 128, 96], dtype=torch.int32),
+            seq_lens_cpu_upper_bound=torch.tensor(
+                [106, 106, 133, 96], dtype=torch.int32
+            ),
+            prompt_lens=None,
+        ),
+    )
+    block_tables = (torch.zeros((4, 8), dtype=torch.int32),)
+    slot_mappings = torch.arange(38, dtype=torch.int64).unsqueeze(0)
+    kv_cache_config = cast(Any, SimpleNamespace(kv_cache_groups=[]))
+
+    handled = state._prepare_boundary_skip_batch(
+        input_batch,
+        CUDAGraphMode.NONE,
+        block_tables,
+        slot_mappings,
+        attn_groups=[],
+        kv_cache_config=kv_cache_config,
+        replay_start=None,
+    )
+    assert handled is True
+    assert len(recorded_batch) == 1
+    skip_batch = recorded_batch[0]
+
+    # req 2 (pad_spec_decode, 5 drafts) MUST remain in full_req_indices, NOT boundary!
+    assert skip_batch.full_req_indices.tolist() == [0, 1, 2]
+    assert skip_batch.boundary_rows.tolist() == list(range(6, 38))
+    # full_q_start_gpu must reflect device reallocation [0,1,5,6], not CPU [0,3,5,6].
+    assert skip_batch.full_swa_query_start_loc.tolist() == [0, 1, 5, 6]
+    assert len(captured_calls) == 1
+    full_call = captured_calls[0]
+    assert full_call["query_start_loc_gpu"].tolist() == [0, 1, 5, 6]
+    assert full_call["query_start_loc_cpu"].tolist() == [0, 3, 5, 6]
+    assert full_call["max_query_len"] == 6
+
+    # Interleaved [decode, boundary, decode] under adaptive verification:
+    # CPU even split = [4, 32, 4] (qsl [0, 4, 36, 40]);
+    # GPU reallocation = [6, 32, 2] (qsl [0, 6, 38, 40]).
+    # Both `full_rows` and `boundary_rows` must follow GPU boundaries!
+    captured_calls.clear()
+    recorded_batch.clear()
+    state._boundary_replay_end_np = np.array([0, 128, 0], dtype=np.int32)
+    interleaved_batch = cast(
+        Any,
+        SimpleNamespace(
+            num_reqs=3,
+            num_tokens=40,
+            req_ids=["d0", "b1", "d2"],
+            is_prefilling_np=np.array([False, True, False], dtype=bool),
+            idx_mapping_np=np.array([0, 1, 2], dtype=np.intp),
+            query_start_loc_np=np.array([0, 4, 36, 40], dtype=np.int32),
+            query_start_loc=torch.tensor([0, 6, 38, 40], dtype=torch.int32),
+            num_computed_prefill_tokens_np=np.array([200, 64, 200], dtype=np.int32),
+            num_draft_tokens_per_req=np.array([5, 0, 5], dtype=np.int32),
+            num_scheduled_tokens=np.array([6, 32, 6], dtype=np.int32),
+            max_query_len=32,
+            positions=torch.arange(40, dtype=torch.int64),
+            seq_lens=torch.tensor([206, 96, 202], dtype=torch.int32),
+            seq_lens_cpu_upper_bound=torch.tensor([206, 96, 206], dtype=torch.int32),
+            prompt_lens=None,
+        ),
+    )
+    handled2 = state._prepare_boundary_skip_batch(
+        interleaved_batch,
+        CUDAGraphMode.NONE,
+        (torch.zeros((3, 8), dtype=torch.int32),),
+        torch.arange(40, dtype=torch.int64).unsqueeze(0),
+        attn_groups=[],
+        kv_cache_config=kv_cache_config,
+        replay_start=None,
+    )
+    assert handled2 is True
+    sb2 = recorded_batch[0]
+    assert sb2.full_req_indices.tolist() == [0, 2]
+    assert sb2.full_rows.tolist() == [0, 1, 2, 3, 4, 5, 38, 39]
+    assert sb2.boundary_rows.tolist() == list(range(6, 38))
+    assert sb2.boundary_slots.tolist() == list(range(6, 38))
+    assert sb2.full_swa_query_start_loc.tolist() == [0, 6, 8]
+    assert captured_calls[0]["query_start_loc_gpu"].tolist() == [0, 6, 8]
+
+
+def test_boundary_subgraph_cudagraph_static_buffer_address_stability(monkeypatch):
+    """Regression test for PIECEWISE CUDA graph static metadata pointers:
+    `_prepare_boundary_subgraph_capture`, `_prepare_boundary_skip_batch`
+    (`encoder_cg`), and `_prepare_boundary_decoder_graph` (`decoder_cg`) must
+    share identical `data_ptr()` for `slot_mappings` (each KV group row),
+    `query_start_loc`, `positions`, and `is_padding`, with `PAD_SLOT_ID` in
+    padded slots and terminal offset repeated across trailing `query_start_loc`
+    capture slots so extra request programs in `_fused_save_compress_norm_kernel`
+    exit cleanly with `start >= end`.
+    """
+    import vllm.models.deepseek_v41.nvidia.model_state as ms_mod
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.models.deepseek_v41.nvidia.boundary_skip_cudagraph import (
+        BoundarySubgraphCudaGraphManager,
+    )
+    from vllm.models.deepseek_v41.nvidia.model_state import DeepseekV41ModelState
+    from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+
+    def _make_stub_cg(max_reqs: int, max_tokens: int, pad_to: int):
+        cg = BoundarySubgraphCudaGraphManager.__new__(BoundarySubgraphCudaGraphManager)
+        cg.device = torch.device("cpu")
+        cg.max_num_reqs = max_reqs
+        cg.max_num_tokens = max_tokens
+        cg.is_padding = torch.ones(max_tokens, dtype=torch.bool)
+        cg.query_start_loc = torch.zeros(max_reqs + 1, dtype=torch.int32)
+        cg.positions = torch.zeros(max_tokens, dtype=torch.int64)
+        cg.slot_mappings = None
+        cg.dispatch = lambda nr, nt, *a, **k: BatchExecutionDescriptor(  # type: ignore[method-assign]
+            cg_mode=CUDAGraphMode.PIECEWISE,
+            num_tokens=pad_to,
+            num_reqs=nr,
+        )
+        cg.run = lambda inputs: inputs  # type: ignore[method-assign]
+        return cg
+
+    enc_cg = _make_stub_cg(max_reqs=16, max_tokens=64, pad_to=12)
+    dec_cg = _make_stub_cg(max_reqs=16, max_tokens=64, pad_to=48)
+
+    # Simulate capture at padded sizes (12 encoder, 48 decoder) with 3 KV groups.
+    cap_enc_sm = enc_cg.set_slot_mappings(
+        torch.full((3, 12), PAD_SLOT_ID, dtype=torch.int64), 12
+    )
+    cap_enc_qsl = enc_cg.set_query_start_loc(torch.arange(13, dtype=torch.int32), 12)
+    cap_enc_pos = enc_cg.set_positions(torch.zeros(12, dtype=torch.int64), 12)
+    cap_enc_pad = enc_cg.set_padding_mask(0, 12)
+
+    cap_dec_sm = dec_cg.set_slot_mappings(
+        torch.full((3, 48), PAD_SLOT_ID, dtype=torch.int64), 48
+    )
+    cap_dec_qsl = dec_cg.set_query_start_loc(torch.arange(17, dtype=torch.int32), 48)
+    cap_dec_pos = dec_cg.set_positions(torch.zeros(48, dtype=torch.int64), 48)
+    cap_dec_pad = dec_cg.set_padding_mask(0, 48)
+
+    captured_calls: list[dict[str, Any]] = []
+    recorded_fcs: list[dict[str, Any]] = []
+
+    def fake_build_attn_metadata(**kwargs):
+        captured_calls.append(kwargs)
+        return {"stub": kwargs}
+
+    def fake_create_forward_context(attn_metadata, *args, **kwargs):
+        recorded_fcs.append(kwargs)
+        return SimpleNamespace(attn_metadata=attn_metadata, kwargs=kwargs)
+
+    monkeypatch.setattr(ms_mod, "build_attn_metadata", fake_build_attn_metadata)
+    monkeypatch.setattr(ms_mod, "create_forward_context", fake_create_forward_context)
+    monkeypatch.setattr(ms_mod, "build_slot_mappings_by_layer", lambda sm, cfg: {})
+
+    state = DeepseekV41ModelState.__new__(DeepseekV41ModelState)
+    state.device = torch.device("cpu")
+    state.max_num_reqs = 16
+    state._boundary_cache = object()
+    state._boundary_group_id = 2
+    state._boundary_replay_end_np = np.array([0, 128, 0], dtype=np.int32)
+    state.vllm_config = cast(
+        Any, SimpleNamespace(parallel_config=SimpleNamespace(data_parallel_size=1))
+    )
+    state.boundary_encoder_cudagraphs = [enc_cg]
+    state.boundary_decoder_cudagraphs = [dec_cg]
+    state._encoder_prefix_attn_groups = [[]]
+    state._boundary_decoder_attn_groups = [[]]
+    state._encoder_prefix_metadata_prefixes = set()
+    state._decoder_boundary_metadata_prefixes = set()
+    state.mm_prefix_ranges = None
+    state.model = cast(
+        Any, SimpleNamespace(set_boundary_skip_batch=lambda batch, ubatch_idx=0: None)
+    )
+
+    # Interleaved [decode(6), boundary(32), decode(2)] = 40 total tokens;
+    # encoder runs 8 real tokens padded to 12; decoder runs 40 real tokens padded to 48.
+    batch = cast(
+        Any,
+        SimpleNamespace(
+            num_reqs=3,
+            num_tokens=40,
+            req_ids=["d0", "b1", "d2"],
+            is_prefilling_np=np.array([False, True, False], dtype=bool),
+            idx_mapping_np=np.array([0, 1, 2], dtype=np.intp),
+            query_start_loc_np=np.array([0, 4, 36, 40], dtype=np.int32),
+            query_start_loc=torch.tensor([0, 6, 38, 40], dtype=torch.int32),
+            num_computed_prefill_tokens_np=np.array([200, 64, 200], dtype=np.int32),
+            num_draft_tokens_per_req=np.array([5, 0, 5], dtype=np.int32),
+            num_scheduled_tokens=np.array([6, 32, 6], dtype=np.int32),
+            max_query_len=32,
+            positions=torch.arange(100, 140, dtype=torch.int64),
+            seq_lens=torch.tensor([206, 96, 202], dtype=torch.int32),
+            seq_lens_cpu_upper_bound=torch.tensor([206, 96, 206], dtype=torch.int32),
+            prompt_lens=None,
+        ),
+    )
+    slot_mappings = torch.stack(
+        [
+            torch.arange(1000, 1040, dtype=torch.int64),
+            torch.arange(2000, 2040, dtype=torch.int64),
+            torch.arange(3000, 3040, dtype=torch.int64),
+        ]
+    )
+    kv_cache_config = cast(Any, SimpleNamespace(kv_cache_groups=[]))
+
+    handled = state._prepare_boundary_skip_batch(
+        batch,
+        CUDAGraphMode.NONE,
+        (torch.zeros((3, 8), dtype=torch.int32),),
+        slot_mappings,
+        attn_groups=[],
+        kv_cache_config=kv_cache_config,
+        replay_start=None,
+    )
+    assert handled is True
+    assert len(captured_calls) == 2  # [decoder_cg, encoder_cg]
+    dec_call, enc_call = captured_calls
+
+    # 1. Exact capture-time pointer preservation for BOTH subgraphs (every KV group!)
+    for g in range(3):
+        assert dec_call["slot_mappings"][g].data_ptr() == cap_dec_sm[g].data_ptr()
+        assert enc_call["slot_mappings"][g].data_ptr() == cap_enc_sm[g].data_ptr()
+    assert dec_call["query_start_loc_gpu"].data_ptr() == cap_dec_qsl.data_ptr()
+    assert enc_call["query_start_loc_gpu"].data_ptr() == cap_enc_qsl.data_ptr()
+    assert dec_call["positions"].data_ptr() == cap_dec_pos.data_ptr()
+    assert enc_call["positions"].data_ptr() == cap_enc_pos.data_ptr()
+    assert recorded_fcs[0]["is_padding"].data_ptr() == cap_dec_pad.data_ptr()
+    assert recorded_fcs[1]["is_padding"].data_ptr() == cap_enc_pad.data_ptr()
+
+    # 2. Exact padding contents: PAD_SLOT_ID on tail slots, 0 on tail positions,
+    #    terminal offset repeated across trailing capture query_start_loc slots.
+    assert (enc_call["slot_mappings"][:, 8:12] == PAD_SLOT_ID).all()
+    assert enc_call["slot_mappings"][0, :8].tolist() == [
+        1000,
+        1001,
+        1002,
+        1003,
+        1004,
+        1005,
+        1038,
+        1039,
+    ]
+    assert (enc_call["positions"][8:12] == 0).all()
+    assert enc_cg.query_start_loc[:13].tolist() == [0, 6, 8] + [8] * 10
+    assert (dec_call["slot_mappings"][:, 40:48] == PAD_SLOT_ID).all()
+    assert (dec_call["positions"][40:48] == 0).all()
+    assert dec_cg.query_start_loc[:17].tolist() == [0, 6, 38, 40] + [40] * 13

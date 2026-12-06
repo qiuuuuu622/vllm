@@ -1431,15 +1431,19 @@ class DeepseekV41ModelState(DefaultModelState):
             self._boundary_decoder_attn_groups = self._copy_attn_groups(
                 attn_groups, kv_cache_config, self._decoder_boundary_metadata_prefixes
             )
-        dec_slot_mappings = slot_mappings.new_full(
-            (slot_mappings.shape[0], dec_padded), PAD_SLOT_ID
+        dec_slot_mappings = decoder_cg.set_slot_mappings(
+            slot_mappings[:, :num_tokens], dec_padded
         )
-        dec_slot_mappings[:, :num_tokens].copy_(slot_mappings[:, :num_tokens])
-        dec_positions = input_batch.positions.new_zeros(dec_padded)
-        dec_positions[:num_tokens].copy_(input_batch.positions[:num_tokens])
+        dec_positions = decoder_cg.set_positions(
+            input_batch.positions[:num_tokens], dec_padded
+        )
+        dec_query_start_loc = decoder_cg.set_query_start_loc(
+            input_batch.query_start_loc[: num_reqs + 1], dec_padded
+        )
         dec_is_padding = decoder_cg.set_padding_mask(num_tokens, dec_padded)
         q_start_np = input_batch.query_start_loc_np[: num_reqs + 1]
         q_lens = np.diff(q_start_np)
+        dec_max_q = max(int(q_lens.max()), input_batch.max_query_len or 0)
         seq_lens_cpu = input_batch.seq_lens_cpu_upper_bound[:num_reqs]
         mm_req_doc_ranges = (
             {
@@ -1453,9 +1457,9 @@ class DeepseekV41ModelState(DefaultModelState):
             attn_groups=self._boundary_decoder_attn_groups,
             num_reqs=num_reqs,
             num_tokens=num_tokens,
-            query_start_loc_gpu=input_batch.query_start_loc[: num_reqs + 1],
+            query_start_loc_gpu=dec_query_start_loc,
             query_start_loc_cpu=torch.from_numpy(q_start_np),
-            max_query_len=int(q_lens.max()),
+            max_query_len=dec_max_q,
             seq_lens=input_batch.seq_lens[:num_reqs],
             max_seq_len=int(seq_lens_cpu.max()),
             block_tables=tuple(t[:num_reqs] for t in block_tables),
@@ -1518,7 +1522,27 @@ class DeepseekV41ModelState(DefaultModelState):
         q_lens = np.diff(q_start)
         b_end = self._boundary_replay_end_np[idx_mapping_np]
         start_pos = input_batch.num_computed_prefill_tokens_np[:num_reqs]
-        is_boundary_req = prefilling & (b_end > 0) & (start_pos + q_lens <= b_end)
+        num_drafts = input_batch.num_draft_tokens_per_req
+        has_drafts = (
+            num_drafts[:num_reqs] > 0
+            if num_drafts is not None
+            else np.zeros(num_reqs, dtype=bool)
+        )
+        scheduled_upper = (
+            input_batch.num_scheduled_tokens[:num_reqs]
+            if input_batch.num_scheduled_tokens is not None
+            else q_lens
+        )
+        # Never mark spec-padded requests (e.g. `pad_spec_decode` 1-token
+        # prefill tails) as boundary-skip rows: adaptive verification may
+        # reallocate their draft rows on device, and draft tokens have no
+        # boundary-cached `h_20`.
+        is_boundary_req = (
+            prefilling
+            & ~has_drafts
+            & (b_end > 0)
+            & (start_pos + scheduled_upper <= b_end)
+        )
 
         has_boundary = bool(is_boundary_req.any())
         full_req_idx_np = np.flatnonzero(~is_boundary_req)
@@ -1544,22 +1568,68 @@ class DeepseekV41ModelState(DefaultModelState):
             any_runs_encoder = has_full
 
         boundary_req_idx_np = np.flatnonzero(is_boundary_req)
-        if boundary_req_idx_np.size > 0:
-            boundary_rows_np = np.concatenate(
-                [
-                    np.arange(q_start[i], q_start[i + 1], dtype=np.int64)
-                    for i in boundary_req_idx_np
+        num_boundary_tokens = (
+            int(q_lens[boundary_req_idx_np].sum())
+            if boundary_req_idx_np.size > 0
+            else 0
+        )
+        total_tokens = input_batch.num_tokens
+        full_rows_gpu: torch.Tensor | None = None
+        if boundary_req_idx_np.size > 0 and not has_full:
+            boundary_rows = torch.arange(
+                num_boundary_tokens, dtype=torch.int64, device=self.device
+            )
+            boundary_slots = slot_mappings[self._boundary_group_id].index_select(
+                0, boundary_rows
+            )
+        elif boundary_req_idx_np.size > 0 and has_full:
+            # Fast path: boundary requests sit contiguously after all full
+            # requests, so even under adaptive verification (which preserves
+            # the sum of full decode tokens) row spans are exact prefix/suffix.
+            if (
+                int(full_req_idx_np[-1]) == full_req_idx_np.size - 1
+                and int(boundary_req_idx_np[0]) == full_req_idx_np.size
+            ):
+                full_rows_gpu = torch.arange(
+                    num_full_tokens, dtype=torch.int64, device=self.device
+                )
+                boundary_rows = torch.arange(
+                    num_full_tokens,
+                    num_full_tokens + num_boundary_tokens,
+                    dtype=torch.int64,
+                    device=self.device,
+                )
+            else:
+                # General interleaved path (e.g. a chunked boundary replay in
+                # `running` ahead of decode reqs under adaptive verification):
+                # derive exact token-to-request ownership from device
+                # `query_start_loc` with zero host sync.
+                qsl_gpu = input_batch.query_start_loc[: num_reqs + 1]
+                tok_arange = torch.arange(
+                    total_tokens, dtype=qsl_gpu.dtype, device=self.device
+                )
+                tok_req = torch.searchsorted(qsl_gpu[1:], tok_arange, right=True)
+                is_b_req_gpu = torch.from_numpy(is_boundary_req).to(
+                    device=self.device, non_blocking=True
+                )
+                order = torch.argsort(
+                    is_b_req_gpu.index_select(0, tok_req).to(torch.int8),
+                    stable=True,
+                )
+                full_rows_gpu = order[:num_full_tokens]
+                boundary_rows = order[
+                    num_full_tokens : num_full_tokens + num_boundary_tokens
                 ]
-            )
-            boundary_rows = torch.from_numpy(boundary_rows_np).to(
-                self.device, non_blocking=True
-            )
             boundary_slots = slot_mappings[self._boundary_group_id].index_select(
                 0, boundary_rows
             )
         else:
             boundary_rows = torch.empty(0, dtype=torch.int64, device=self.device)
             boundary_slots = torch.empty(0, dtype=torch.int64, device=self.device)
+            if has_full:
+                full_rows_gpu = torch.arange(
+                    num_full_tokens, dtype=torch.int64, device=self.device
+                )
 
         decoder_forward_context, decoder_run_graph = (
             self._prepare_boundary_decoder_graph(
@@ -1592,23 +1662,29 @@ class DeepseekV41ModelState(DefaultModelState):
             )
 
         if has_full:
-            full_rows_np = np.concatenate(
-                [
-                    np.arange(q_start[i], q_start[i + 1], dtype=np.int64)
-                    for i in full_req_idx_np
-                ]
-            )
+            assert full_rows_gpu is not None
             full_lens = q_lens[full_req_idx_np]
             full_q_start_np = np.zeros(full_req_idx_np.size + 1, dtype=np.int32)
             np.cumsum(full_lens, out=full_q_start_np[1:])
-            full_q_start_gpu = torch.from_numpy(full_q_start_np).to(
-                self.device, non_blocking=True
-            )
             full_req_idx_gpu = torch.from_numpy(full_req_idx_np).to(
                 dtype=torch.int64, device=self.device, non_blocking=True
             )
-            full_rows_gpu = torch.from_numpy(full_rows_np).to(
-                dtype=torch.int64, device=self.device, non_blocking=True
+            # Under adaptive verification, `input_batch.query_start_loc` holds
+            # the real device-reallocated per-request boundaries while
+            # `query_start_loc_np` holds the host even-split budget. Derive
+            # `full_q_start_gpu` from the device tensor so L0..19 attention,
+            # indexer, and Engram see exact request spans.
+            gpu_q_lens = (
+                input_batch.query_start_loc[1 : num_reqs + 1]
+                - input_batch.query_start_loc[:num_reqs]
+            )
+            full_q_start_gpu = torch.zeros(
+                full_req_idx_np.size + 1, dtype=torch.int32, device=self.device
+            )
+            torch.cumsum(
+                gpu_q_lens.index_select(0, full_req_idx_gpu),
+                dim=0,
+                out=full_q_start_gpu[1:],
             )
             full_slot_mappings = slot_mappings.index_select(
                 1, full_rows_gpu
@@ -1643,7 +1719,9 @@ class DeepseekV41ModelState(DefaultModelState):
                 else None
             )
             full_num_reqs = int(full_req_idx_np.size)
-            full_max_q = int(full_lens.max())
+            full_max_q = max(
+                int(full_lens.max()), int(scheduled_upper[full_req_idx_np].max())
+            )
             full_max_seq = int(full_seq_lens_cpu.max())
             full_req_idx_arg = input_batch.idx_mapping_np[full_req_idx_np]
             full_is_padding = torch.zeros(
@@ -1703,15 +1781,13 @@ class DeepseekV41ModelState(DefaultModelState):
                 enc_padded = enc_desc.num_tokens
                 enc_cg_mode = CUDAGraphMode.PIECEWISE
                 encoder_run_graph = encoder_cg.run
-                if enc_padded > num_full_tokens:
-                    padded_sm = full_slot_mappings.new_full(
-                        (full_slot_mappings.shape[0], enc_padded), PAD_SLOT_ID
-                    )
-                    padded_sm[:, :num_full_tokens].copy_(full_slot_mappings)
-                    full_slot_mappings = padded_sm
-                    padded_pos = full_positions.new_zeros(enc_padded)
-                    padded_pos[:num_full_tokens].copy_(full_positions)
-                    full_positions = padded_pos
+                full_slot_mappings = encoder_cg.set_slot_mappings(
+                    full_slot_mappings, enc_padded
+                )
+                full_positions = encoder_cg.set_positions(full_positions, enc_padded)
+                full_q_start_gpu = encoder_cg.set_query_start_loc(
+                    full_q_start_gpu, enc_padded
+                )
                 full_is_padding = encoder_cg.set_padding_mask(
                     0 if full_is_dummy else num_full_tokens, enc_padded
                 )
@@ -2026,7 +2102,18 @@ class DeepseekV41ModelState(DefaultModelState):
         num_reqs = min(num_tokens, self.max_num_reqs)
         dummy_batch = InputBatch.make_dummy(num_reqs, num_tokens, input_buffers)
         dummy_bt = block_tables.get_dummy_block_tables(num_reqs)
-        dummy_sm = block_tables.get_dummy_slot_mappings(num_tokens)
+        dummy_sm = cg_manager.set_slot_mappings(
+            block_tables.get_dummy_slot_mappings(num_tokens), num_tokens
+        )
+        dummy_batch = replace(
+            dummy_batch,
+            query_start_loc=cg_manager.set_query_start_loc(
+                dummy_batch.query_start_loc[: num_reqs + 1], num_tokens
+            ),
+            positions=cg_manager.set_positions(
+                dummy_batch.positions[:num_tokens], num_tokens
+            ),
+        )
         replay_start = self._replay_start[ubatch_idx][:num_reqs].zero_()
         attn_metadata = super().prepare_attn(
             dummy_batch,

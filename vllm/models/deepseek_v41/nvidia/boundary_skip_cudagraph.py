@@ -29,6 +29,7 @@ from vllm.forward_context import (
     get_forward_context,
     override_forward_context,
 )
+from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.worker.gpu.cudagraph_utils import (
     BatchExecutionDescriptor,
     CudaGraphManager,
@@ -113,8 +114,10 @@ class BoundarySubgraphCudaGraphManager(CudaGraphManager):
             sub_config, device, CUDAGraphMode.PIECEWISE, {1: scheduler.max_num_seqs}
         )
         self._owner = owner
+        self.device = device
         self.ubatch_idx = ubatch_idx
         self.label = label
+        self.max_num_reqs = scheduler.max_num_seqs
         self.max_num_tokens = max(sizes)
         self.breakable_cg_runner: BreakableCUDAGraphWrapper = BreakableCUDAGraphWrapper(
             run_fn, sub_config, runtime_mode=CUDAGraphMode.PIECEWISE
@@ -126,11 +129,19 @@ class BoundarySubgraphCudaGraphManager(CudaGraphManager):
             torch.full((self.max_num_tokens, *shape), fill, dtype=dtype, device=device)
             for shape, dtype, fill in input_specs
         ]
-        # Persistent padding mask read by captured MoE routing kernels inside
-        # PIECEWISE graph segments (mirrors `_ReplayBatchBuffers.is_padding`).
+        # Persistent metadata buffers read by captured kernels inside PIECEWISE
+        # graph segments (SWA KV insert, ratio-2 compressor, global KV/indexer K
+        # insert, and MoE padding mask; mirrors `_ReplayBatchBuffers`).
         self.is_padding = torch.ones(
             self.max_num_tokens, dtype=torch.bool, device=device
         )
+        self.query_start_loc = torch.zeros(
+            self.max_num_reqs + 1, dtype=torch.int32, device=device
+        )
+        self.positions = torch.zeros(
+            self.max_num_tokens, dtype=torch.int64, device=device
+        )
+        self.slot_mappings: torch.Tensor | None = None
 
     def set_padding_mask(self, num_real: int, num_padded: int) -> torch.Tensor:
         """Fill and return the static `is_padding` slice for capture/replay."""
@@ -141,6 +152,55 @@ class BoundarySubgraphCudaGraphManager(CudaGraphManager):
         if num_real < num_padded:
             mask[num_real:].fill_(True)
         return mask
+
+    def set_slot_mappings(
+        self, slot_mappings: torch.Tensor, num_padded: int
+    ) -> torch.Tensor:
+        """Copy `slot_mappings` into the static `[num_groups, max_num_tokens]`
+        buffer and fill padding slots with `PAD_SLOT_ID`."""
+        num_groups, num_actual = slot_mappings.shape
+        assert 0 <= num_actual <= num_padded <= self.max_num_tokens
+        if self.slot_mappings is None or self.slot_mappings.shape[0] != num_groups:
+            self.slot_mappings = torch.full(
+                (num_groups, self.max_num_tokens),
+                PAD_SLOT_ID,
+                dtype=slot_mappings.dtype,
+                device=self.device,
+            )
+        out = self.slot_mappings[:, :num_padded]
+        if num_actual > 0:
+            out[:, :num_actual].copy_(slot_mappings)
+        if num_actual < num_padded:
+            out[:, num_actual:num_padded].fill_(PAD_SLOT_ID)
+        return out
+
+    def set_query_start_loc(
+        self, query_start_loc: torch.Tensor, num_padded: int
+    ) -> torch.Tensor:
+        """Copy `query_start_loc` into the static buffer and repeat the terminal
+        offset across trailing capture slots so extra request programs in
+        captured kernels (e.g. `_fused_save_compress_norm_kernel`) exit with
+        `start >= end`."""
+        num_reqs = query_start_loc.shape[0] - 1
+        capture_num_reqs = min(num_padded, self.max_num_reqs)
+        assert 0 <= num_reqs <= capture_num_reqs <= self.max_num_reqs
+        self.query_start_loc[: num_reqs + 1].copy_(query_start_loc)
+        if num_reqs < capture_num_reqs:
+            self.query_start_loc[num_reqs + 1 : capture_num_reqs + 1].copy_(
+                self.query_start_loc[num_reqs : num_reqs + 1]
+            )
+        return self.query_start_loc[: num_reqs + 1]
+
+    def set_positions(self, positions: torch.Tensor, num_padded: int) -> torch.Tensor:
+        """Copy `positions` into the static buffer and zero padding entries."""
+        num_actual = positions.shape[0]
+        assert 0 <= num_actual <= num_padded <= self.max_num_tokens
+        out = self.positions[:num_padded]
+        if num_actual > 0:
+            out[:num_actual].copy_(positions)
+        if num_actual < num_padded:
+            out[num_actual:num_padded].zero_()
+        return out
 
     def _warmed_sizes(self) -> set[int]:
         per_label = self._warmed_sizes_by_owner.setdefault(self._owner, {})
