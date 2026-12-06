@@ -11,7 +11,7 @@ sampling decisions.
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn as nn
@@ -156,32 +156,43 @@ def _pack_and_pcie_all_gather(
     rows = (nbytes + row_bytes - 1) // row_bytes
     padded_bytes = rows * row_bytes
     if padded_bytes == nbytes and tensor.data_ptr() % 16 == 0:
-        buf = tensor.view(torch.uint8).view(dtype).view(rows, width)
+        buf = tensor.reshape(-1).view(torch.uint8).view(dtype).view(rows, width)
+        if not should_use(buf):
+            return None
     else:
         buf = torch.empty((rows, width), dtype=dtype, device=tensor.device)
-        buf.view(torch.uint8).view(-1)[:nbytes].copy_(tensor.view(torch.uint8).view(-1))
-    if not should_use(buf):
-        return None
+        if not should_use(buf):
+            return None
+        buf.view(torch.uint8).view(-1)[:nbytes].copy_(
+            tensor.reshape(-1).view(torch.uint8)
+        )
     gathered = all_gather_fn(buf)
     if padded_bytes == nbytes:
         return (
-            gathered.view(torch.uint8)
+            gathered.reshape(-1)
+            .view(torch.uint8)
             .view(tensor.dtype)
             .view(world_size, *tensor.shape)
         )
     out_u8 = (
-        gathered.view(torch.uint8)
+        gathered.reshape(-1)
+        .view(torch.uint8)
         .view(world_size, padded_bytes)[:, :nbytes]
         .contiguous()
     )
     return out_u8.view(tensor.dtype).view(world_size, *tensor.shape)
 
 
-def _try_pcie_ipc_all_gather(tensor: torch.Tensor) -> torch.Tensor | None:
+def _try_pcie_ipc_all_gather(
+    tensor: torch.Tensor,
+    *,
+    dev_comm: Any | None = None,
+) -> torch.Tensor | None:
     """Fast path via FlashInfer PCIe IPC all-gather when payload fits a workspace."""
     if not tensor.is_cuda or tensor.numel() == 0 or dbo_enabled("all-reduce-overlap"):
         return None
-    dev_comm = getattr(get_tp_group(), "device_communicator", None)
+    if dev_comm is None:
+        dev_comm = getattr(get_tp_group(), "device_communicator", None)
     if dev_comm is None:
         return None
     nbytes = tensor.nbytes
@@ -224,23 +235,30 @@ def _try_pcie_ipc_all_gather(tensor: torch.Tensor) -> torch.Tensor | None:
         ar_comm is not None
         and not ar_comm.disabled
         and ar_comm.ag_workspace is not None
+        and ar_comm.dtype is not None
+        and ar_comm.hidden_dim > 0
     ):
         dt = ar_comm.dtype
         width = ar_comm.hidden_dim
         row_bytes = width * dt.itemsize
         rows = (nbytes + row_bytes - 1) // row_bytes
-        candidates.append(
-            (
-                rows * row_bytes,
-                width,
-                dt,
-                ar_comm.world_size,
-                ar_comm.should_use_all_gather,
-                ar_comm.all_gather,
+        sp_env = getattr(ar_comm, "sp_ag_envelope", None)
+        sp_max = getattr(ar_comm, "sp_ag_max_rows", 0)
+        if (sp_env is not None and sp_env.allows(rows)) or (
+            sp_env is None and (sp_max <= 0 or rows <= sp_max)
+        ):
+            candidates.append(
+                (
+                    rows * row_bytes,
+                    width,
+                    dt,
+                    ar_comm.world_size,
+                    ar_comm.should_use_all_gather,
+                    ar_comm.all_gather,
+                )
             )
-        )
 
-    candidates.sort(key=lambda item: item[0])
+    candidates.sort(key=lambda item: (item[0], item[1]))
     for _, width, dt, world_size, should_use, ag_fn in candidates:
         out = _pack_and_pcie_all_gather(
             tensor, width, dt, world_size, should_use, ag_fn
@@ -250,12 +268,20 @@ def _try_pcie_ipc_all_gather(tensor: torch.Tensor) -> torch.Tensor | None:
     return None
 
 
-def all_gather_rank_major(tensor: torch.Tensor) -> torch.Tensor:
+def all_gather_rank_major(
+    tensor: torch.Tensor,
+    *,
+    dev_comm: Any | None = None,
+) -> torch.Tensor:
     """All-gather `tensor` across TP ranks into `[tp_size, *tensor.shape]`."""
     src = tensor.contiguous()
-    fast = _try_pcie_ipc_all_gather(src)
+    if dev_comm is not None and getattr(dev_comm, "world_size", None) == 1:
+        return src.unsqueeze(0)
+    fast = _try_pcie_ipc_all_gather(src, dev_comm=dev_comm)
     if fast is not None:
         return fast
+    if dev_comm is not None:
+        return dev_comm.all_gather(src.unsqueeze(0), dim=0)
     return tensor_model_parallel_all_gather(src.unsqueeze(0), dim=0)
 
 

@@ -326,3 +326,63 @@ def test_env_knobs_in_compile_factors(monkeypatch: pytest.MonkeyPatch) -> None:
     # Touch engram_ops import so module-level Triton kernels stay importable.
     assert engram_ops._engram_gate_partials_kernel is not None
     assert engram_ops._engram_gate_finish_kernel is not None
+
+
+@pytest.mark.parametrize(
+    ("tp_size", "dp_size", "expected_width"),
+    [
+        (8, 1, 3 * 256),
+        (4, 2, 2 * 3 * 256),
+        (1, 1, None),
+    ],
+)
+def test_parallel_engram_embedding_registers_tp_all_gather_width(
+    monkeypatch: pytest.MonkeyPatch,
+    tp_size: int,
+    dp_size: int,
+    expected_width: int | None,
+) -> None:
+    """`ParallelEngramEmbedding.tp_all_gather_width` matches the exact BF16 row
+    width passed to `tensor_model_parallel_all_gather(..., dim=1)` across both
+    TP-only and DP+TP sharding."""
+    monkeypatch.setattr(engram_ops, "get_engram_dp_size", lambda: dp_size)
+    monkeypatch.setattr(
+        engram_ops, "get_tensor_model_parallel_world_size", lambda: tp_size
+    )
+    monkeypatch.setattr(engram_ops, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(engram_ops, "engram_head_shard_rank", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _idx: SimpleNamespace(multi_processor_count=16),
+    )
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    if dp_size > 1:
+        monkeypatch.setattr(
+            engram_ops,
+            "get_engram_dp_group",
+            lambda: SimpleNamespace(cpu_group=object(), world_size=dp_size),
+        )
+        monkeypatch.setattr(
+            engram_ops, "in_the_same_node_as", lambda *_a, **_kw: [True]
+        )
+        monkeypatch.setattr(
+            current_platform,
+            "visible_device_id_to_physical_device_id",
+            lambda i: i,
+        )
+        monkeypatch.setattr(
+            torch.distributed, "all_gather_object", lambda *a, **k: None
+        )
+        monkeypatch.setattr(current_platform, "is_fully_connected", lambda _ids: False)
+
+    head_sizes = (16,) * 24
+    with torch.device("meta"):
+        emb = engram_ops.ParallelEngramEmbedding(
+            num_embeddings=sum(head_sizes),
+            dim=256,
+            head_sizes=head_sizes,
+        )
+    assert emb.tp_all_gather_width == expected_width
+    discovered = all_gather_widths([emb], dtype=torch.bfloat16)
+    assert discovered == (set() if expected_width is None else {expected_width})
