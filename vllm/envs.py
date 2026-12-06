@@ -2428,8 +2428,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("VLLM_AG_RS_PCIE_DMA_MIN_MB", "0")
     ),
     # Subfloor in KiB for dim-0 all-gathers under dual-batch overlap (DBO)
-    # compute contention on the FlashInfer B12X PCIe DMA ring; 0 keeps the
-    # standard VLLM_AG_RS_PCIE_DMA_MIN_MB threshold.
+    # compute contention on the FlashInfer B12X PCIe DMA ring. When unset and
+    # VLLM_AG_RS_PCIE_DMA_MIN_MB > 0, defaults to 256 KiB; setting 0 explicitly
+    # disables the DBO subfloor and keeps VLLM_AG_RS_PCIE_DMA_MIN_MB.
     "VLLM_AG_PCIE_DMA_DBO_MIN_KB": lambda: int(
         os.getenv("VLLM_AG_PCIE_DMA_DBO_MIN_KB", "0")
     ),

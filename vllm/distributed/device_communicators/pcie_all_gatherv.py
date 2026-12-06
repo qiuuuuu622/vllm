@@ -66,7 +66,9 @@ class UniformAllGather:
         )
         num_dma = sum(eligible)
         pack = (
-            self._should_pack_non_dma(remaining, allow_dma=True, has_ipc=has_ipc)
+            self._should_pack_non_dma(
+                remaining, context, allow_dma=True, has_ipc=has_ipc
+            )
             if num_dma == 0
             else (
                 (num_dma >= 2 or context is TransportContext.SM_CONTENDED_DBO)
@@ -87,7 +89,9 @@ class UniformAllGather:
                 if outputs[i] is None:
                     fallback_indices.append(i)
             tensors = [inputs[i] for i in fallback_indices]
-            if self._should_pack_non_dma(tensors, allow_dma=False, has_ipc=has_ipc):
+            if self._should_pack_non_dma(
+                tensors, context, allow_dma=False, has_ipc=has_ipc
+            ):
                 gathered = self._packed_all_gather_dim0(
                     tensors, context, allow_dma=False
                 )
@@ -131,6 +135,7 @@ class UniformAllGather:
     def _should_pack_non_dma(
         self,
         inputs: list[torch.Tensor],
+        context: TransportContext,
         *,
         allow_dma: bool,
         has_ipc: bool,
@@ -143,7 +148,7 @@ class UniformAllGather:
         if packed_bytes >= _ALL_GATHERV_PACK_NCCL_MIN_BYTES:
             return True
         if allow_dma and self.router.dma_ring is not None:
-            min_bytes = self.router.dma_ring.sharded_min_bytes
+            min_bytes = self.router.effective_ag_min_bytes(context)
             if min_bytes > 0 and packed_bytes >= min_bytes:
                 return True
         return False

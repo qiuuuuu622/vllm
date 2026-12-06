@@ -581,13 +581,6 @@ def test_token_parallel_tail_rows_and_store_token_parallel_tp8():
         PAD_SLOT_ID,
     )
 
-    class _FakeTPGroup:
-        def __init__(self, all_rank_tensors: list[torch.Tensor]) -> None:
-            self._tensors = all_rank_tensors
-
-        def all_gather(self, t: torch.Tensor, dim: int = 0) -> torch.Tensor:
-            return torch.cat(self._tensors, dim=dim)
-
     # Precompute each rank's local exported (res, pm)
     rank_local_res = [
         full_res[r * shard : (r + 1) * shard].index_select(0, per_rank_export[r])
@@ -598,14 +591,64 @@ def test_token_parallel_tail_rows_and_store_token_parallel_tp8():
         for r in range(tp_size)
     ]
 
-    class _SimGroup:
+    # Collect each rank's packed local buffer in a first pass, then deliver the
+    # exact rank-major gathered buffer to every rank and assert a single gather
+    # per rank (coalesced `local_res` + `local_pm`).
+    captured_packed: list[torch.Tensor] = []
+
+    class _CaptureGroup:
+        world_size = tp_size
+
         def all_gather(self, t: torch.Tensor, dim: int = 0) -> torch.Tensor:
-            if t.ndim == 3:
-                return torch.cat(rank_local_res, dim=dim)
-            return torch.cat(rank_local_pm, dim=dim)
+            assert dim == 0
+            captured_packed.append(t.clone())
+            return t.repeat(tp_size, *[1] * (t.dim() - 1))
+
+    for r in range(tp_size):
+        tmp = DeepseekV4BoundaryCache(
+            hidden_size=hidden_size,
+            hc_mult=hc_mult,
+            window_size=window,
+            model_dtype=torch.bfloat16,
+            prefix="model.layers.20.boundary_cache",
+            tp_size=tp_size,
+            tp_rank=r,
+            register_context=False,
+        )
+        tmp.bind_kv_cache(
+            torch.zeros((num_blocks, 1, bs, tmp.row_bytes), dtype=torch.uint8)
+        )
+        tmp.store_token_parallel(
+            full_res[r * shard : (r + 1) * shard],
+            full_pm[r * shard : (r + 1) * shard],
+            per_rank_export[r],
+            import_slots,
+            _CaptureGroup(),
+        )
+    assert len(captured_packed) == tp_size
+    gathered_packed = torch.cat(captured_packed, dim=0)
+
+    class _SimGroup:
+        world_size = tp_size
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def all_gather(self, t: torch.Tensor, dim: int = 0) -> torch.Tensor:
+            assert dim == 0
+            self.calls += 1
+            return gathered_packed
 
     sim_group = _SimGroup()
     for r, c in enumerate(caches):
+        assert torch.equal(
+            rank_local_res[r],
+            full_res[r * shard : (r + 1) * shard].index_select(0, per_rank_export[r]),
+        )
+        assert torch.equal(
+            rank_local_pm[r],
+            full_pm[r * shard : (r + 1) * shard].index_select(0, per_rank_export[r]),
+        )
         c.store_token_parallel(
             full_res[r * shard : (r + 1) * shard],
             full_pm[r * shard : (r + 1) * shard],
@@ -613,6 +656,7 @@ def test_token_parallel_tail_rows_and_store_token_parallel_tp8():
             import_slots,
             sim_group,
         )
+    assert sim_group.calls == tp_size
 
     # Verify EVERY tail row of all 3 requests reconstructs bit-exactly!
     check_rows = torch.tensor(expected_global, dtype=torch.int64)

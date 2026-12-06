@@ -36,6 +36,9 @@ from vllm.distributed import (
 from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.forward_context import ForwardContext
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+from vllm.models.deepseek_v41.common.ops.packed_all_gather import (
+    all_gather_coalesced_rows,
+)
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import (
@@ -354,8 +357,9 @@ class DeepseekV4BoundaryCache(nn.Module, AttentionLayerBase):
             return
         local_res = residual.index_select(0, export_rows).contiguous()
         local_pm = pre_mix.index_select(0, export_rows).contiguous()
-        gathered_res = group.all_gather(local_res, dim=0)
-        gathered_pm = group.all_gather(local_pm, dim=0)
+        gathered_res, gathered_pm = all_gather_coalesced_rows(
+            group, (local_res, local_pm)
+        )
         self.store(gathered_res, gathered_pm, import_slots)
 
     def load_full(

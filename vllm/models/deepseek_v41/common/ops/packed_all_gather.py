@@ -67,6 +67,44 @@ def _all_gather_byte_packed(
         return [t.new_empty((int(t.shape[0]) * world, *t.shape[1:])) for t in tensors]
 
     device = tensors[0].device
+    all_aligned = all(
+        nbytes == 0
+        or (
+            nbytes % _BYTE_ALIGN == 0
+            and (tensor.storage_offset() * tensor.element_size()) % 8 == 0
+        )
+        for tensor, (_, nbytes) in zip(tensors, offsets)
+    )
+    if all_aligned:
+        # 16-byte aligned payloads use 8-byte word cat/unpack instead of
+        # 1-byte uint8 copies (and skip zero-initializing the full buffer).
+        packed_words = torch.cat(
+            [
+                tensor.reshape(-1).view(torch.int64)
+                for tensor, (_, nbytes) in zip(tensors, offsets)
+                if nbytes
+            ],
+            dim=0,
+        )
+        gathered_i64 = (
+            group.all_gather(packed_words.view(torch.bfloat16), dim=0)
+            .view(torch.int64)
+            .view(world, cursor // 8)
+        )
+        outputs: list[torch.Tensor] = []
+        for tensor, (off, nbytes) in zip(tensors, offsets):
+            out_shape = (int(tensor.shape[0]) * world, *tensor.shape[1:])
+            if nbytes == 0:
+                outputs.append(tensor.new_empty(out_shape))
+            else:
+                outputs.append(
+                    gathered_i64[:, off // 8 : (off + nbytes) // 8]
+                    .contiguous()
+                    .view(tensor.dtype)
+                    .reshape(out_shape)
+                )
+        return outputs
+
     packed_bytes = torch.zeros(cursor, dtype=torch.uint8, device=device)
     for tensor, (off, nbytes) in zip(tensors, offsets):
         if nbytes:
@@ -78,7 +116,7 @@ def _all_gather_byte_packed(
         .view(torch.uint8)
         .view(world, cursor)
     )
-    outputs: list[torch.Tensor] = []
+    outputs = []
     for tensor, (off, nbytes) in zip(tensors, offsets):
         out_shape = (int(tensor.shape[0]) * world, *tensor.shape[1:])
         if nbytes == 0:

@@ -227,6 +227,33 @@ class PcieCollectiveRouter:
             return hook.all_gather(shard, target).view(shape)
         return None
 
+    def _effective_ag_subfloor(
+        self,
+        context: TransportContext,
+        allow_subfloor: bool,
+        subfloor_bytes: int,
+    ) -> tuple[bool, int]:
+        dbo_subfloor = (
+            context is TransportContext.SM_CONTENDED_DBO
+            and self.dbo_ag_subfloor_bytes > 0
+        )
+        if allow_subfloor and dbo_subfloor:
+            return True, min(subfloor_bytes, self.dbo_ag_subfloor_bytes)
+        if dbo_subfloor:
+            return True, self.dbo_ag_subfloor_bytes
+        return allow_subfloor, subfloor_bytes
+
+    def effective_ag_min_bytes(self, context: TransportContext) -> int:
+        ring = self.dma_ring
+        if ring is None or ring.sharded_min_bytes <= 0:
+            return 0
+        allow_subfloor, subfloor_bytes = self._effective_ag_subfloor(
+            context, False, 256 << 10
+        )
+        if allow_subfloor:
+            return min(ring.sharded_min_bytes, subfloor_bytes)
+        return ring.sharded_min_bytes
+
     def can_dma_gather(
         self,
         inp: torch.Tensor,
@@ -244,14 +271,17 @@ class PcieCollectiveRouter:
             or (inp.storage_offset() * inp.element_size()) % 2
         ):
             return False
+        eff_allow, eff_subfloor = self._effective_ag_subfloor(
+            context, allow_subfloor, subfloor_bytes
+        )
         words = inp.reshape(-1).view(torch.uint8).view(torch.bfloat16)
         return self.use_dma(
             words,
             words.numel() * self.world_size,
             "all_gather",
             context,
-            allow_subfloor=allow_subfloor,
-            subfloor_bytes=subfloor_bytes,
+            allow_subfloor=eff_allow,
+            subfloor_bytes=eff_subfloor,
         )
 
     def _dma_gather_unchecked(
@@ -318,23 +348,11 @@ class PcieCollectiveRouter:
                 result = self.dbo_small_gather(inp, context, out)
                 if result is not None:
                     return result
-        dbo_subfloor = (
-            context is TransportContext.SM_CONTENDED_DBO
-            and self.dbo_ag_subfloor_bytes > 0
-        )
-        effective_allow = allow_subfloor or dbo_subfloor
-        if allow_subfloor and dbo_subfloor:
-            subfloor_bytes = min(256 << 10, self.dbo_ag_subfloor_bytes)
-        elif dbo_subfloor:
-            subfloor_bytes = self.dbo_ag_subfloor_bytes
-        else:
-            subfloor_bytes = 256 << 10
         return self.dma_gather(
             inp,
             context,
             out,
-            allow_subfloor=effective_allow,
-            subfloor_bytes=subfloor_bytes,
+            allow_subfloor=allow_subfloor,
         )
 
     def reduce_scatter(

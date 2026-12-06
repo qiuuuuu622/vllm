@@ -222,16 +222,24 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 device=self.device,
             )
             self._owns_fi_pcie_ipc_comms = True
-        elif group_kind == "dcp":
+        elif group_kind in ("dcp", "tpc"):
             self._maybe_share_tp_pcie_ipc()
 
-        dbo_ag_subfloor_bytes = (
-            envs.VLLM_AG_PCIE_DMA_DBO_MIN_KB << 10
-            if group_kind in ("tp", "dcp", "tpc")
+        dbo_ag_subfloor_bytes = 0
+        if (
+            group_kind in ("tp", "dcp", "tpc")
+            and dma_ag_rs_min_mb > 0
             and not envs.VLLM_BATCH_INVARIANT
-            and envs.VLLM_AG_PCIE_DMA_DBO_MIN_KB > 0
-            else 0
-        )
+        ):
+            from vllm.distributed.device_communicators.pcie_dma_ring import (
+                resolve_pcie_dma_dbo_ag_subfloor_bytes,
+            )
+
+            dbo_ag_subfloor_bytes = resolve_pcie_dma_dbo_ag_subfloor_bytes(
+                envs.VLLM_AG_PCIE_DMA_DBO_MIN_KB,
+                dma_ag_rs_min_mb << 20,
+                dbo_min_kb_is_set=envs.is_set("VLLM_AG_PCIE_DMA_DBO_MIN_KB"),
+            )
         if (
             (dma_allreduce_min_bytes > 0 or dma_ag_rs_min_mb > 0)
             and current_platform.is_cuda()
@@ -491,8 +499,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
         return config is not None and bool(config.parallel_config.mori_ep_v2)
 
     def _maybe_share_tp_pcie_ipc(self) -> None:
-        """Share TP's FlashInfer PCIe IPC workspaces when DCP spans the exact
-        same ordered ranks on the same device."""
+        """Share TP's FlashInfer PCIe IPC workspaces when DCP or token-parallel
+        (`tpc`) spans the exact same ordered ranks on the same device."""
         if self.world_size <= 1 or self.device_group is None:
             return
         from vllm.distributed import parallel_state
@@ -503,7 +511,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
         tp_comm = tp_group.device_communicator
         if not isinstance(tp_comm, CudaCommunicator):
             return
-        if tp_comm.fi_pcie_ipc_ar_comm is None and tp_comm.fi_pcie_ipc_ag_comm is None:
+        tp_ar = getattr(tp_comm, "fi_pcie_ipc_ar_comm", None)
+        tp_ag = getattr(tp_comm, "fi_pcie_ipc_ag_comm", None)
+        if tp_ar is None and tp_ag is None:
             return
         if (
             list(self.ranks) != list(tp_comm.ranks)
@@ -511,8 +521,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
             or self.device != tp_comm.device
         ):
             return
-        self.fi_pcie_ipc_ar_comm = tp_comm.fi_pcie_ipc_ar_comm
-        self.fi_pcie_ipc_ag_comm = tp_comm.fi_pcie_ipc_ag_comm
+        self.fi_pcie_ipc_ar_comm = tp_ar
+        self.fi_pcie_ipc_ag_comm = tp_ag
         self._owns_fi_pcie_ipc_comms = False
         logger.info_once(
             "Group '%s' shares FlashInfer PCIe IPC workspaces with '%s' (ranks=%s).",

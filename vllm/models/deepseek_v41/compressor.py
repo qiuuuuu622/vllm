@@ -395,8 +395,8 @@ class DeepseekCompressor(nn.Module):
         self.pcp_rank = 0 if group is None else group.rank_in_group
         self.cp_group = group
 
-    def gather_prev_rows(self, kv_score: torch.Tensor) -> torch.Tensor | None:
-        """Gather PCP/token-parallel chunk tails for ratio-2 state linking."""
+    def local_prev_rows(self, kv_score: torch.Tensor) -> torch.Tensor | None:
+        """Select this rank's chunk-tail rows for ratio-2 state linking."""
         if self.state_cache is None or self.pcp_size <= 1:
             return None
         attn_metadata = get_forward_context().attn_metadata
@@ -406,8 +406,15 @@ class DeepseekCompressor(nn.Module):
             CompressorMetadata, attn_metadata[self.state_cache.prefix]
         )
         assert state_metadata.gather_tokens is not None
+        return kv_score[state_metadata.gather_tokens]
+
+    def gather_prev_rows(self, kv_score: torch.Tensor) -> torch.Tensor | None:
+        """Gather PCP/token-parallel chunk tails for ratio-2 state linking."""
+        local_rows = self.local_prev_rows(kv_score)
+        if local_rows is None:
+            return None
         assert self.cp_group is not None
-        return self.cp_group.all_gather(kv_score[state_metadata.gather_tokens], dim=0)
+        return self.cp_group.all_gather(local_rows, dim=0)
 
     def forward(
         self,
