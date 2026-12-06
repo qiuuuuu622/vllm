@@ -1324,7 +1324,9 @@ class CoefficientsMma(Coefficients):
         @cute.struct
         class Storage:
             values: cute.struct.MemRange[Uint32, ROW_GROUP * self.row_words]
-            scratch: cute.struct.MemRange[Uint32, self.scratch_words]
+            scratch: cute.struct.MemRange[
+                Uint32, self.scratch_words  # type: ignore[name-defined]
+            ]
             stats: cute.struct.MemRange[Float32, ROW_GROUP * STATS]
             last: cute.struct.MemRange[Int32, 1]
 
@@ -1390,7 +1392,9 @@ class CoefficientsMma(Coefficients):
         sValues = storage.values.get_tensor(
             cute.make_layout(ROW_GROUP * self.row_words)
         )
-        sWeights = storage.scratch.get_tensor(cute.make_layout(self.scratch_words))
+        sWeights = storage.scratch.get_tensor(  # type: ignore[attr-defined]
+            cute.make_layout(self.scratch_words)
+        )
         sWarpStats = cute.make_tensor(
             cute.recast_ptr(sWeights.iterator, dtype=Float32),
             cute.make_layout(COEF_WARPS * ROW_GROUP * STATS),
