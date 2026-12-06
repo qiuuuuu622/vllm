@@ -2214,7 +2214,7 @@ def test_boundary_subgraph_cudagraph_static_buffer_address_stability(monkeypatch
             num_tokens=pad_to,
             num_reqs=nr,
         )
-        cg.run = lambda inputs: tuple(inputs)  # type: ignore[method-assign]
+        cg.run = lambda inputs, desc=None: tuple(inputs)  # type: ignore[method-assign]
         return cg
 
     enc_cg = _make_stub_cg(max_reqs=16, max_tokens=64, pad_to=12)
@@ -2645,3 +2645,778 @@ def test_scheduler_adaptive_replay_budget_sweet_spot_and_floor():
     assert by_req[1]["rep_1"] == 96
     # High C (N_dec=128): min(128, max(64, 160 - 128)) = 64 (min_floor, no starvation).
     assert _run_scenario(128)[:2] == (64, 64)
+
+
+def _make_full_boundary_cg_vllm_config(
+    *,
+    max_num_seqs: int = 16,
+    max_num_batched_tokens: int = 128,
+    decode_req_sizes: list[int] | None = None,
+    varlen_token_sizes: list[int] | None = None,
+    rswa_window: int | None = None,
+) -> Any:
+    """Minimal `VllmConfig` stub sufficient to construct a real
+    `BoundarySubgraphCudaGraphManager` in `FULL_AND_PIECEWISE` mode on CPU."""
+    from vllm.config.compilation import CompilationConfig, CUDAGraphMode
+
+    comp = CompilationConfig(cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE)
+    comp.decode_cudagraph_capture_request_sizes = decode_req_sizes
+    comp.use_breakable_cudagraph = True
+    cfg = SimpleNamespace(
+        compilation_config=comp,
+        scheduler_config=SimpleNamespace(
+            max_num_seqs=max_num_seqs,
+            max_num_batched_tokens=max_num_batched_tokens,
+        ),
+        model_config=SimpleNamespace(
+            max_model_len=4096,
+            rswa_window=rswa_window,
+            use_mla=True,
+        ),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1,
+            pipeline_parallel_size=1,
+            data_parallel_size=1,
+            data_parallel_rank=0,
+        ),
+        lora_config=None,
+    )
+    if varlen_token_sizes is not None:
+        cfg.get_varlen_decode_cudagraph_token_sizes = lambda _q: list(
+            varlen_token_sizes
+        )
+    return cfg
+
+
+def test_boundary_encoder_full_cudagraph_mode_buckets_replay_and_isolation(monkeypatch):
+    """Verifies unified `BoundarySubgraphCudaGraphManager` in
+    `FULL_AND_PIECEWISE` mode:
+    1. Compact `boundary_decode_request_sizes` caps request buckets cleanly and
+       honors explicit empty `decode_cudagraph_capture_request_sizes=[]`.
+    2. Dispatches uniform FULL, varlen FULL (adaptive/mixed draft), PIECEWISE
+       (prefill), and NONE (out of range) descriptors cleanly.
+    3. `run(inputs, desc=full_desc)` pads static `input_buffers`, replays the
+       captured FULL graph, slices static `full_output_buffers`, and preserves
+       all static buffer `data_ptr()` invariants across repeated replays.
+    4. `release_graphs()` clears only this manager's graphs without touching a
+       sibling `BreakableCUDAGraphWrapper`.
+    """
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.models.deepseek_v41.common.engram import DEAD_ID
+    from vllm.models.deepseek_v41.nvidia.boundary_skip_cudagraph import (
+        BoundarySubgraphCudaGraphManager,
+        boundary_decode_request_sizes,
+    )
+    from vllm.platforms import current_platform
+    from vllm.v1.worker.gpu import cudagraph_utils as cg_utils
+
+    monkeypatch.setattr(current_platform, "get_global_graph_pool", lambda: "stub-pool")
+    monkeypatch.setattr(
+        cg_utils,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+
+    # 1. `boundary_decode_request_sizes` honors cap and explicit empty list
+    cfg_cap = _make_full_boundary_cg_vllm_config(
+        max_num_seqs=128,
+        max_num_batched_tokens=768,
+        decode_req_sizes=list(range(1, 65)),
+    )
+    enc_sizes = boundary_subgraph_capture_sizes(768, window=128)
+    req_sizes = boundary_decode_request_sizes(cfg_cap, enc_sizes)
+    assert req_sizes == [1, 2, 4, 8, 12, 16, 24, 32, 48, 64]
+
+    cfg_empty = _make_full_boundary_cg_vllm_config(
+        max_num_seqs=16, max_num_batched_tokens=64, decode_req_sizes=[]
+    )
+    assert boundary_decode_request_sizes(cfg_empty, [1, 2, 4, 8]) == []
+
+    class _WeakOwner:
+        pass
+
+    owner = _WeakOwner()
+    mgr_downgraded = BoundarySubgraphCudaGraphManager(
+        cfg_empty,
+        torch.device("cpu"),
+        owner,
+        lambda ids, pos: (ids.float(), pos.float()),
+        [1, 2, 4, 8],
+        [((), torch.int32, 0), ((), torch.int64, 0)],
+        cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+        label="test-downgrade",
+    )
+    assert mgr_downgraded.cudagraph_mode == CUDAGraphMode.PIECEWISE
+    assert CUDAGraphMode.FULL not in mgr_downgraded._capture_descs
+
+    # 2. FULL_AND_PIECEWISE dispatch across uniform, varlen, prefill, OOR
+    cfg = _make_full_boundary_cg_vllm_config(
+        max_num_seqs=16,
+        max_num_batched_tokens=96,
+        decode_req_sizes=[1, 2, 4, 8],
+        varlen_token_sizes=[1, 2, 4, 8, 16, 32, 48],
+    )
+    replayed_descs: list[Any] = []
+
+    def toy_run(
+        ids: torch.Tensor,
+        pos: torch.Tensor,
+        eh: torch.Tensor,
+        em: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        out0 = (
+            (ids.to(torch.float32) + pos.to(torch.float32)).unsqueeze(1).expand(-1, 4)
+        )
+        out1 = em.to(torch.float32).unsqueeze(1).expand(-1, 2) + (
+            eh[:, 0, 0] == DEAD_ID
+        ).to(torch.float32).unsqueeze(1)
+        return out0.contiguous(), out1.contiguous()
+
+    mgr = BoundarySubgraphCudaGraphManager(
+        cfg,
+        torch.device("cpu"),
+        owner,
+        toy_run,
+        [1, 2, 4, 8, 16, 32, 48],
+        [
+            ((), torch.int32, 0),
+            ((), torch.int64, 0),
+            ((2, 4), torch.int32, DEAD_ID),
+            ((), torch.bool, False),
+        ],
+        cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+        decode_query_lens={6: 8},
+        varlen_decode=True,
+        label="test-full-enc",
+    )
+    mgr._graphs_captured = True
+
+    # Uniform pure-decode (3 reqs x 6 = 18 toks) -> FULL uniform (4 reqs, 24 toks)
+    d_uniform = mgr.dispatch(3, 18, 6, 0, max_query_len=6)
+    assert d_uniform.cg_mode == CUDAGraphMode.FULL
+    assert d_uniform.num_reqs == 4
+    assert d_uniform.num_tokens == 24
+    assert d_uniform.uniform_token_count == 6
+
+    # Non-uniform / adaptive pure-decode (4 reqs, 15 toks, max_q=6) -> FULL varlen (16)
+    d_varlen = mgr.dispatch(4, 15, None, 0, max_query_len=6)
+    assert d_varlen.cg_mode == CUDAGraphMode.FULL
+    assert d_varlen.num_tokens == 16
+    assert d_varlen.num_reqs == 16
+    assert d_varlen.uniform_token_count is None
+    assert d_varlen.max_query_len == 6
+
+    # Prefill mixed batch (uniform=None, max_query_len=None) -> PIECEWISE (16)
+    d_pw = mgr.dispatch(4, 15, None, 0, max_query_len=None)
+    assert d_pw.cg_mode == CUDAGraphMode.PIECEWISE
+    assert d_pw.num_tokens == 16
+    assert d_pw.num_reqs is None
+
+    # Out-of-range size (> 48) -> NONE (eager fallback)
+    d_oor = mgr.dispatch(10, 60, 6, 0, max_query_len=6)
+    assert d_oor.cg_mode == CUDAGraphMode.NONE
+    # `capture_sizes` reports union of PIECEWISE + FULL uniform/varlen token counts
+    for expected_tok in (6, 12, 24, 48):
+        assert expected_tok in mgr.capture_sizes
+
+    # 3. FULL replay path: static input/output buffers, fill padding, pointer stability
+    def fake_run_fullgraph(desc: Any) -> None:
+        replayed_descs.append(desc)
+        inputs = [buf[: desc.num_tokens] for buf in mgr.input_buffers]
+        mgr._store_full_outputs(desc.num_tokens, toy_run(*inputs))
+
+    mgr.run_fullgraph = fake_run_fullgraph  # type: ignore[method-assign]
+    # Pre-warm static output buffers (as first warmup pass does outside capture)
+    mgr._store_full_outputs(
+        d_varlen.num_tokens,
+        toy_run(*(buf[: d_varlen.num_tokens] for buf in mgr.input_buffers)),
+    )
+    assert mgr.full_output_buffers is not None
+    out_ptrs_before = [b.data_ptr() for b in mgr.full_output_buffers]
+    in_ptrs_before = [b.data_ptr() for b in mgr.input_buffers]
+
+    for step in range(2):
+        # Dirty buffers first to ensure padding rows are actively refilled
+        for buf in mgr.input_buffers:
+            buf.fill_(7 if buf.dtype != torch.bool else True)
+        ids = torch.tensor([10 + step, 20 + step, 30 + step], dtype=torch.int32)
+        pos = torch.tensor([1, 2, 3], dtype=torch.int64)
+        eh = torch.full((3, 2, 4), 5, dtype=torch.int32)
+        em = torch.tensor([True, False, True], dtype=torch.bool)
+        o0, o1 = mgr.run((ids, pos, eh, em), desc=d_varlen)
+        assert o0.shape == (3, 4)
+        assert o1.shape == (3, 2)
+        assert o0.data_ptr() == out_ptrs_before[0]
+        assert o1.data_ptr() == out_ptrs_before[1]
+        assert [b.data_ptr() for b in mgr.input_buffers] == in_ptrs_before
+        assert torch.equal(o0[:, 0], (ids + pos).float())
+        assert torch.all(mgr.input_buffers[0][3:16] == 0)
+        assert torch.all(mgr.input_buffers[2][3:16] == DEAD_ID)
+        assert torch.all(~mgr.input_buffers[3][3:16])
+    assert replayed_descs == [d_varlen, d_varlen]
+
+    # 4. release_graphs() is isolated to this manager (does not clear siblings)
+    sibling = BoundarySubgraphCudaGraphManager(
+        cfg,
+        torch.device("cpu"),
+        owner,
+        toy_run,
+        [1, 2, 4],
+        [((), torch.int32, 0)],
+        cudagraph_mode=CUDAGraphMode.PIECEWISE,
+        label="test-sibling",
+    )
+    assert sibling.breakable_cg_runner is not None
+    assert mgr.breakable_cg_runner is not None
+    sibling.breakable_cg_runner.entries["keep"] = cast(Any, object())
+    mgr.breakable_cg_runner.entries["drop"] = cast(Any, object())
+    mgr.graphs[d_varlen] = cast(Any, object())
+
+    mgr.release_graphs()
+    assert mgr.graphs == {}
+    assert mgr.full_output_buffers is None
+    assert mgr.breakable_cg_runner.entries == {}
+    assert "keep" in sibling.breakable_cg_runner.entries
+
+    # 5. `_teardown_profiling_state` calls `release_inner_cudagraphs()` on
+    #    DeepseekV41ModelState and tolerates stub model states without it.
+    monkeypatch.setattr(cg_utils.torch.accelerator, "synchronize", lambda: None)
+    monkeypatch.setattr(cg_utils.torch.accelerator, "empty_cache", lambda: None)
+    ms_state = DeepseekV41ModelState.__new__(DeepseekV41ModelState)
+    ms_state.boundary_encoder_cudagraphs = [mgr]
+    ms_state.boundary_decoder_cudagraphs = [sibling]
+    ms_state._encoder_prefix_attn_groups = [[]]
+    ms_state._boundary_decoder_attn_groups = [[]]
+    mgr.graphs[d_varlen] = cast(Any, object())
+    fake_runner: Any = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context={}),
+        model_state=ms_state,
+        cache_config=SimpleNamespace(num_gpu_blocks=1),
+        kv_caches=[],
+        attn_groups=[],
+        kv_cache_config=SimpleNamespace(),
+        cudagraph_manager=object(),
+        lora_config=None,
+        maybe_remove_all_loras=lambda _: None,
+    )
+    ms_state.supports_mm_inputs = False
+    cg_utils._teardown_profiling_state(fake_runner)
+    assert mgr.graphs == {}
+    assert sibling.breakable_cg_runner.entries == {}
+    assert ms_state._encoder_prefix_attn_groups is None
+    assert ms_state._boundary_decoder_attn_groups is None
+    # Stub without release_inner_cudagraphs must still succeed cleanly
+    fake_runner.model_state = SimpleNamespace(supports_mm_inputs=False)
+    cg_utils._teardown_profiling_state(fake_runner)
+
+
+def test_boundary_encoder_full_cudagraph_dispatch_static_buffers_and_fallbacks(
+    monkeypatch,
+):
+    """End-to-end CPU regression test for `0rz/vllm#281`:
+    1. `_prepare_boundary_subgraph_capture` with `CUDAGraphMode.FULL` calls
+       `build_attn_metadata(..., for_cudagraph_capture=True)` and binds every
+       attention metadata tensor (`block_tables`, `slot_mappings`,
+       `query_start_loc_gpu`, `seq_lens`, `positions`, `replay_start`,
+       `rswa_prefix_lens`, `is_padding`) to `encoder_cg`'s static buffers.
+    2. Pure-decode mixed step dispatches FULL `encoder_cg` and copies ALL
+       metadata into those exact static buffers (`data_ptr()` invariant across
+       capture and repeated replays), while keeping `full_swa_query_start_loc`
+       sliced to exact `full_num_reqs + 1` for Engram.
+    3. Mixed step with a prefilling `full_row` cleanly falls back to PIECEWISE.
+    4. Adaptive-verification pure-decode uneven GPU lengths dispatch varlen
+       FULL `encoder_cg` with device `query_start_loc_gpu`.
+    5. Out-of-range pure-decode batch falls back safely (`PIECEWISE` when
+       exceeding decode req cap, `NONE` when exceeding max capture size).
+    6. Toy numerical parity: Case 2 mixed step running through FULL
+       `encoder_run_graph` matches eager 4-layer baseline.
+    """
+    import vllm.models.deepseek_v41.nvidia.model_state as ms_mod
+    import vllm.v1.worker.gpu.model_states.default as default_ms_mod
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.models.deepseek_v41.nvidia.boundary_skip_cudagraph import (
+        BoundarySubgraphCudaGraphManager,
+    )
+    from vllm.models.deepseek_v41.nvidia.model_state import DeepseekV41ModelState
+    from vllm.platforms import current_platform
+    from vllm.v1.worker.gpu import cudagraph_utils as cg_utils
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+    from vllm.v1.worker.gpu.input_batch import InputBuffers
+
+    monkeypatch.setattr(current_platform, "get_global_graph_pool", lambda: "stub-pool")
+    monkeypatch.setattr(
+        cg_utils,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+
+    captured_calls: list[dict[str, Any]] = []
+    recorded_fcs: list[dict[str, Any]] = []
+    recorded_batches: list[Any] = []
+
+    def fake_build_attn_metadata(**kwargs):
+        captured_calls.append(kwargs)
+        return {"stub": kwargs}
+
+    def fake_create_forward_context(attn_metadata, *args, **kwargs):
+        recorded_fcs.append(kwargs)
+        return SimpleNamespace(attn_metadata=attn_metadata, **kwargs)
+
+    monkeypatch.setattr(ms_mod, "build_attn_metadata", fake_build_attn_metadata)
+    monkeypatch.setattr(default_ms_mod, "build_attn_metadata", fake_build_attn_metadata)
+    monkeypatch.setattr(ms_mod, "create_forward_context", fake_create_forward_context)
+    monkeypatch.setattr(ms_mod, "build_slot_mappings_by_layer", lambda sm, cfg: {})
+
+    # Real `BoundarySubgraphCudaGraphManager` in FULL_AND_PIECEWISE mode:
+    # decode req sizes [1, 2, 4, 8] (q=1), PIECEWISE sizes [1, 2, 4, 8, 12, 16].
+    vllm_cfg = _make_full_boundary_cg_vllm_config(
+        max_num_seqs=16,
+        max_num_batched_tokens=64,
+        decode_req_sizes=[1, 2, 4, 8],
+        rswa_window=128,
+    )
+    enc_cg = BoundarySubgraphCudaGraphManager(
+        vllm_cfg,
+        torch.device("cpu"),
+        SimpleNamespace(),
+        lambda *args: tuple(args),
+        [1, 2, 4, 8, 12, 16],
+        [((), torch.int32, 0), ((), torch.int64, 0)],
+        cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+        decode_query_lens={1: 8},
+        label="test-full-encoder",
+    )
+    enc_cg._graphs_captured = True
+
+    state = DeepseekV41ModelState.__new__(DeepseekV41ModelState)
+    state.device = torch.device("cpu")
+    state.max_num_reqs = 16
+    state.vllm_config = vllm_cfg
+    state.model_config = vllm_cfg.model_config
+    state._boundary_cache = object()
+    state._boundary_group_id = 1
+    state._boundary_replay_end_np = np.zeros(16, dtype=np.int32)
+    state._replay_start = [torch.zeros(16, dtype=torch.int32)]
+    state.boundary_encoder_cudagraphs = [enc_cg]
+    state.boundary_decoder_cudagraphs = []
+    state._encoder_prefix_attn_groups = [[]]
+    state._boundary_decoder_attn_groups = [[]]
+    state._encoder_prefix_metadata_prefixes = set()
+    state._decoder_boundary_metadata_prefixes = set()
+    state.mm_prefix_ranges = None
+    state.model = cast(
+        Any,
+        SimpleNamespace(
+            set_boundary_skip_batch=lambda batch, ubatch_idx=0: recorded_batches.append(
+                batch
+            )
+        ),
+    )
+
+    kv_cache_config = cast(Any, SimpleNamespace(kv_cache_groups=[]))
+    input_buffers = InputBuffers(
+        max_num_reqs=16, max_num_tokens=64, device=torch.device("cpu")
+    )
+    dummy_bt_backing = (
+        torch.zeros((16, 8), dtype=torch.int32),
+        torch.zeros((16, 16), dtype=torch.int32),
+    )
+    dummy_sm_backing = torch.full((2, 64), PAD_SLOT_ID, dtype=torch.int64)
+    fake_block_tables = cast(
+        Any,
+        SimpleNamespace(
+            get_dummy_block_tables=lambda nr: tuple(t[:nr] for t in dummy_bt_backing),
+            get_dummy_slot_mappings=lambda nt: dummy_sm_backing[:, :nt],
+        ),
+    )
+
+    # --- 1. Capture preparation with `for_capture=True` on FULL descriptor ---
+    full_cap_desc = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.FULL,
+        num_tokens=4,
+        num_reqs=4,
+        uniform_token_count=1,
+    )
+    cap_fc = state._prepare_boundary_subgraph_capture(
+        full_cap_desc,
+        0,
+        enc_cg,
+        input_buffers,
+        fake_block_tables,
+        state._encoder_prefix_attn_groups,
+        kv_cache_config,
+    )
+    assert cap_fc.cudagraph_runtime_mode == CUDAGraphMode.FULL
+    assert len(captured_calls) == 1
+    cap_call = captured_calls[0]
+    assert cap_call["for_cudagraph_capture"] is True
+    assert cap_call["num_reqs"] == 4
+    assert cap_call["num_tokens"] == 4
+    assert cap_call["max_query_len"] == 1
+    assert cap_call["max_seq_len"] == 4096
+    cap_bt_ptrs = [t.data_ptr() for t in cap_call["block_tables"]]
+    cap_sm_ptrs = [cap_call["slot_mappings"][g].data_ptr() for g in range(2)]
+    cap_qsl_ptr = cap_call["query_start_loc_gpu"].data_ptr()
+    cap_seq_ptr = cap_call["seq_lens"].data_ptr()
+    cap_pos_ptr = cap_call["positions"].data_ptr()
+    cap_rep_ptr = cap_call["model_specific_attn_metadata"].replay_start.data_ptr()
+    cap_prompt_ptr = cap_call["rswa_prefix_lens"].data_ptr()
+    cap_pad_ptr = recorded_fcs[0]["is_padding"].data_ptr()
+
+    # --- 2. Pure-decode mixed steps (2 repeated replays) -> FULL + pointer parity ---
+    state._boundary_replay_end_np[:4] = np.array([0, 128, 0, 0], dtype=np.int32)
+    for replay_idx in range(2):
+        captured_calls.clear()
+        recorded_fcs.clear()
+        recorded_batches.clear()
+        # Interleaved: [dec0(1), boundary1(16), dec2(1), dec3(1)] -> 3 pure decodes!
+        qsl_np = np.array([0, 1, 17, 18, 19], dtype=np.int32)
+        batch = cast(
+            Any,
+            SimpleNamespace(
+                num_reqs=4,
+                num_tokens=19,
+                req_ids=["d0", "b1", "d2", "d3"],
+                is_prefilling_np=np.array([False, True, False, False], dtype=bool),
+                idx_mapping_np=np.array([0, 1, 2, 3], dtype=np.intp),
+                query_start_loc_np=qsl_np,
+                query_start_loc=torch.from_numpy(qsl_np.copy()),
+                num_computed_prefill_tokens_np=np.array(
+                    [200, 112, 300, 400], dtype=np.int32
+                ),
+                num_draft_tokens_per_req=None,
+                num_scheduled_tokens=np.array([1, 16, 1, 1], dtype=np.int32),
+                max_query_len=None,
+                positions=torch.arange(
+                    50 + replay_idx * 10, 69 + replay_idx * 10, dtype=torch.int64
+                ),
+                seq_lens=torch.tensor(
+                    [201 + replay_idx, 128, 301 + replay_idx, 401 + replay_idx],
+                    dtype=torch.int32,
+                ),
+                seq_lens_cpu_upper_bound=torch.tensor(
+                    [201 + replay_idx, 128, 301 + replay_idx, 401 + replay_idx],
+                    dtype=torch.int32,
+                ),
+                prompt_lens=torch.tensor([100, 128, 150, 200], dtype=torch.int32),
+            ),
+        )
+        bt = (
+            torch.arange(1, 33, dtype=torch.int32).view(4, 8) + replay_idx * 100,
+            torch.arange(1, 65, dtype=torch.int32).view(4, 16) + replay_idx * 100,
+        )
+        sm = torch.stack(
+            [
+                torch.arange(1000, 1019, dtype=torch.int64) + replay_idx * 50,
+                torch.arange(2000, 2019, dtype=torch.int64) + replay_idx * 50,
+            ]
+        )
+        replay_start = torch.tensor([0, 112, 0, 0], dtype=torch.int32)
+
+        handled = state._prepare_boundary_skip_batch(
+            batch,
+            CUDAGraphMode.NONE,
+            bt,
+            sm,
+            attn_groups=[],
+            kv_cache_config=kv_cache_config,
+            replay_start=replay_start,
+        )
+        assert handled is not None
+        assert len(captured_calls) == 1
+        call = captured_calls[0]
+        sb = recorded_batches[0]
+
+        # Dispatched FULL mode padded to bucket (num_reqs=4, num_tokens=4)
+        assert sb.full_forward_context.cudagraph_runtime_mode == CUDAGraphMode.FULL
+        assert sb.encoder_run_graph is not None
+        assert call["num_reqs"] == 4
+        assert call["num_tokens"] == 4
+        assert call["max_query_len"] == 1
+
+        # Exact capture-time `data_ptr()` stability for EVERY tensor!
+        assert [t.data_ptr() for t in call["block_tables"]] == cap_bt_ptrs
+        assert [call["slot_mappings"][g].data_ptr() for g in range(2)] == cap_sm_ptrs
+        assert call["query_start_loc_gpu"].data_ptr() == cap_qsl_ptr
+        assert call["seq_lens"].data_ptr() == cap_seq_ptr
+        assert call["positions"].data_ptr() == cap_pos_ptr
+        assert (
+            call["model_specific_attn_metadata"].replay_start.data_ptr() == cap_rep_ptr
+        )
+        assert call["rswa_prefix_lens"].data_ptr() == cap_prompt_ptr
+        assert recorded_fcs[0]["is_padding"].data_ptr() == cap_pad_ptr
+
+        # Exact gathered contents + zero/PAD tail padding
+        assert torch.equal(call["block_tables"][0][:3], bt[0][[0, 2, 3]])
+        assert torch.all(call["block_tables"][0][3:] == 0)
+        assert torch.equal(call["block_tables"][1][:3], bt[1][[0, 2, 3]])
+        assert torch.all(call["block_tables"][1][3:] == 0)
+        assert call["seq_lens"].tolist() == [
+            201 + replay_idx,
+            301 + replay_idx,
+            401 + replay_idx,
+            0,
+        ]
+        assert call["seq_lens_cpu_upper_bound"].tolist() == [
+            201 + replay_idx,
+            301 + replay_idx,
+            401 + replay_idx,
+            0,
+        ]
+        assert call["query_start_loc_gpu"].tolist() == [0, 1, 2, 3, 3]
+        assert call["query_start_loc_cpu"].tolist() == [0, 1, 2, 3, 3]
+        # Engram gets exact unpadded `[full_num_reqs + 1]` slice!
+        assert sb.full_swa_query_start_loc.tolist() == [0, 1, 2, 3]
+        assert (call["slot_mappings"][:, 3:] == PAD_SLOT_ID).all()
+        assert (call["positions"][3:] == 0).all()
+        assert call["rswa_prefix_lens"].tolist() == [100, 150, 200, 0]
+        assert call["model_specific_attn_metadata"].replay_start.tolist() == [
+            0,
+            0,
+            0,
+            0,
+        ]
+        assert recorded_fcs[0]["is_padding"].tolist() == [False, False, False, True]
+        assert not bool(call["is_prefilling"].any())
+
+    # --- 3. Mixed step with a prefilling `full_row` -> PIECEWISE fallback ---
+    captured_calls.clear()
+    recorded_fcs.clear()
+    recorded_batches.clear()
+    state._boundary_replay_end_np[:3] = np.array([0, 0, 128], dtype=np.int32)
+    prefill_batch = cast(
+        Any,
+        SimpleNamespace(
+            num_reqs=3,
+            num_tokens=21,
+            req_ids=["d0", "p1", "b2"],
+            is_prefilling_np=np.array([False, True, True], dtype=bool),
+            idx_mapping_np=np.array([0, 1, 2], dtype=np.intp),
+            query_start_loc_np=np.array([0, 1, 5, 21], dtype=np.int32),
+            query_start_loc=torch.tensor([0, 1, 5, 21], dtype=torch.int32),
+            num_computed_prefill_tokens_np=np.array([200, 0, 112], dtype=np.int32),
+            num_draft_tokens_per_req=None,
+            num_scheduled_tokens=np.array([1, 4, 16], dtype=np.int32),
+            max_query_len=None,
+            positions=torch.arange(21, dtype=torch.int64),
+            seq_lens=torch.tensor([201, 4, 128], dtype=torch.int32),
+            seq_lens_cpu_upper_bound=torch.tensor([201, 4, 128], dtype=torch.int32),
+            prompt_lens=None,
+        ),
+    )
+    handled_pw = state._prepare_boundary_skip_batch(
+        prefill_batch,
+        CUDAGraphMode.NONE,
+        (
+            torch.zeros((3, 8), dtype=torch.int32),
+            torch.zeros((3, 16), dtype=torch.int32),
+        ),
+        torch.arange(21, dtype=torch.int64).unsqueeze(0).expand(2, -1).contiguous(),
+        attn_groups=[],
+        kv_cache_config=kv_cache_config,
+        replay_start=torch.zeros(3, dtype=torch.int32),
+    )
+    assert handled_pw is not None
+    assert recorded_batches[0].full_forward_context.cudagraph_runtime_mode == (
+        CUDAGraphMode.PIECEWISE
+    )
+    assert captured_calls[0]["num_reqs"] == 2
+    assert captured_calls[0]["num_tokens"] == 5
+
+    # --- 4. Out-of-range pure-decode batch: > decode cap (9..12) -> PIECEWISE;
+    #        > max capture size (17) -> NONE (eager) ---
+    for n_dec, expected_mode in (
+        (10, CUDAGraphMode.PIECEWISE),
+        (17, CUDAGraphMode.NONE),
+    ):
+        captured_calls.clear()
+        recorded_batches.clear()
+        state._boundary_replay_end_np = np.zeros(n_dec + 1, dtype=np.int32)
+        state._boundary_replay_end_np[n_dec] = 128
+        qsl_np = np.concatenate(
+            [
+                np.arange(n_dec + 1, dtype=np.int32),
+                np.array([n_dec + 8], dtype=np.int32),
+            ]
+        )
+        oor_batch = cast(
+            Any,
+            SimpleNamespace(
+                num_reqs=n_dec + 1,
+                num_tokens=n_dec + 8,
+                req_ids=[f"d{i}" for i in range(n_dec)] + ["b"],
+                is_prefilling_np=np.array([False] * n_dec + [True], dtype=bool),
+                idx_mapping_np=np.arange(n_dec + 1, dtype=np.intp),
+                query_start_loc_np=qsl_np,
+                query_start_loc=torch.from_numpy(qsl_np.copy()),
+                num_computed_prefill_tokens_np=np.array(
+                    [200] * n_dec + [120], dtype=np.int32
+                ),
+                num_draft_tokens_per_req=None,
+                num_scheduled_tokens=np.array([1] * n_dec + [8], dtype=np.int32),
+                max_query_len=None,
+                positions=torch.arange(n_dec + 8, dtype=torch.int64),
+                seq_lens=torch.full((n_dec + 1,), 201, dtype=torch.int32),
+                seq_lens_cpu_upper_bound=torch.full(
+                    (n_dec + 1,), 201, dtype=torch.int32
+                ),
+                prompt_lens=None,
+            ),
+        )
+        handled_oor = state._prepare_boundary_skip_batch(
+            oor_batch,
+            CUDAGraphMode.NONE,
+            (
+                torch.zeros((n_dec + 1, 8), dtype=torch.int32),
+                torch.zeros((n_dec + 1, 16), dtype=torch.int32),
+            ),
+            torch.arange(n_dec + 8, dtype=torch.int64)
+            .unsqueeze(0)
+            .expand(2, -1)
+            .contiguous(),
+            attn_groups=[],
+            kv_cache_config=kv_cache_config,
+            replay_start=None,
+        )
+        assert handled_oor is not None
+        sb_oor = recorded_batches[0]
+        assert sb_oor.full_forward_context.cudagraph_runtime_mode == expected_mode
+        if expected_mode == CUDAGraphMode.NONE:
+            assert sb_oor.encoder_run_graph is None
+        else:
+            assert sb_oor.encoder_run_graph is not None
+
+    # --- 5. Adaptive verification uneven GPU lengths -> varlen FULL encoder_cg ---
+    captured_calls.clear()
+    recorded_batches.clear()
+    varlen_cfg = _make_full_boundary_cg_vllm_config(
+        max_num_seqs=16,
+        max_num_batched_tokens=64,
+        decode_req_sizes=[1, 2, 4, 8],
+        varlen_token_sizes=[1, 2, 4, 8, 12, 16],
+    )
+    enc_varlen_cg = BoundarySubgraphCudaGraphManager(
+        varlen_cfg,
+        torch.device("cpu"),
+        object(),
+        lambda *args: tuple(args),
+        [1, 2, 4, 8, 12, 16],
+        [((), torch.int32, 0), ((), torch.int64, 0)],
+        cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+        decode_query_lens={6: 8},
+        varlen_decode=True,
+        label="test-varlen-enc",
+    )
+    enc_varlen_cg._graphs_captured = True
+    state.boundary_encoder_cudagraphs = [enc_varlen_cg]
+    state._boundary_replay_end_np = np.array([0, 128, 0], dtype=np.int32)
+    adaptive_batch = cast(
+        Any,
+        SimpleNamespace(
+            num_reqs=3,
+            num_tokens=40,
+            req_ids=["d0", "b1", "d2"],
+            is_prefilling_np=np.array([False, True, False], dtype=bool),
+            idx_mapping_np=np.array([0, 1, 2], dtype=np.intp),
+            query_start_loc_np=np.array([0, 4, 36, 40], dtype=np.int32),
+            query_start_loc=torch.tensor([0, 6, 38, 40], dtype=torch.int32),
+            num_computed_prefill_tokens_np=np.array([200, 96, 200], dtype=np.int32),
+            num_draft_tokens_per_req=np.array([5, 0, 5], dtype=np.int32),
+            num_scheduled_tokens=np.array([6, 32, 6], dtype=np.int32),
+            max_query_len=32,
+            positions=torch.arange(40, dtype=torch.int64),
+            seq_lens=torch.tensor([206, 128, 202], dtype=torch.int32),
+            seq_lens_cpu_upper_bound=torch.tensor([206, 128, 206], dtype=torch.int32),
+            prompt_lens=None,
+        ),
+    )
+    handled_varlen = state._prepare_boundary_skip_batch(
+        adaptive_batch,
+        CUDAGraphMode.NONE,
+        (
+            torch.zeros((3, 8), dtype=torch.int32),
+            torch.zeros((3, 16), dtype=torch.int32),
+        ),
+        torch.arange(40, dtype=torch.int64).unsqueeze(0).expand(2, -1).contiguous(),
+        attn_groups=[],
+        kv_cache_config=kv_cache_config,
+        replay_start=None,
+    )
+    assert handled_varlen is not None
+    sb_v = recorded_batches[0]
+    assert sb_v.full_forward_context.cudagraph_runtime_mode == CUDAGraphMode.FULL
+    assert sb_v.full_swa_query_start_loc.tolist() == [0, 6, 8]
+    assert captured_calls[0]["num_tokens"] == 8
+    assert captured_calls[0]["num_reqs"] == 8
+    assert captured_calls[0]["max_query_len"] == 6
+    assert captured_calls[0]["query_start_loc_gpu"].tolist() == [0, 6, 8] + [8] * 6
+
+    # --- 6. Toy model numerical parity with FULL `encoder_run_graph` replay ---
+    _patch_cpu_mhc_helpers(monkeypatch)
+    base_m = _make_toy_v4_model(num_layers=4, boundary_layer=2, window=8)
+    cand_m = _make_toy_v4_model(num_layers=4, boundary_layer=2, window=8)
+
+    # Warm decode req 2 (4 tokens) and boundary req 3 (14 tokens)
+    with dsv41_model.override_forward_context(_make_fc(torch.full((4,), 2))):
+        base_m(torch.tensor([31, 32, 33, 34]), torch.arange(4), None)
+        cand_m(torch.tensor([31, 32, 33, 34]), torch.arange(4), None)
+    r3_ids = torch.arange(40, 54, dtype=torch.int64)
+    r3_pos = torch.arange(14, dtype=torch.int64)
+    with dsv41_model.override_forward_context(_make_fc(torch.full((14,), 3))):
+        base_m(r3_ids, r3_pos, None)
+        h3 = cand_m.embed_input_ids(r3_ids)
+        x3, res3, pm_p3, rm3, pm_pre3 = cand_m._run_layers(
+            range(0, 2), h3, r3_pos, r3_ids, None, None, None, None, {}
+        )
+        res3_2 = dsv41_model.mhc_post_tilelang(x3, res3, pm_p3, rm3)
+        assert cand_m.boundary_cache is not None
+        bs = cand_m.boundary_cache.block_size
+        r3_slots = torch.arange(bs + 16, bs + 16 + 14, dtype=torch.int64)
+        cand_m.boundary_cache.store(res3_2, pm_pre3, r3_slots)
+
+    full_desc = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.FULL, num_tokens=4, num_reqs=4, uniform_token_count=1
+    )
+    toy_enc_cg = BoundarySubgraphCudaGraphManager(
+        vllm_cfg,
+        torch.device("cpu"),
+        cand_m,
+        cand_m._run_boundary_encoder_subgraph,
+        [1, 2, 4],
+        [((), torch.int64, 0), ((), torch.int64, 0)],
+        cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+        decode_query_lens={1: 4},
+        label="toy-full-enc",
+    )
+    toy_enc_cg._graphs_captured = True
+
+    # Simulate FULL graph replay on CPU (padded to 4 tokens; rows 1..3 padded)
+    def replay_toy_full(desc: BatchExecutionDescriptor) -> None:
+        inputs = [buf[: desc.num_tokens] for buf in toy_enc_cg.input_buffers]
+        toy_enc_cg._store_full_outputs(
+            desc.num_tokens, cand_m._run_boundary_encoder_subgraph(*inputs)
+        )
+
+    toy_enc_cg.run_fullgraph = replay_toy_full  # type: ignore[method-assign]
+    from functools import partial
+
+    # Padded req_ids_per_row: row 0 is req 2, padded rows 1..3 use dummy req 99
+    enc_fc = _make_fc(torch.tensor([2, 99, 99, 99], dtype=torch.int64))
+    step_ids = torch.tensor([77, r3_ids[6], r3_ids[7], r3_ids[8], r3_ids[9]])
+    step_pos = torch.tensor([4, 6, 7, 8, 9])
+    step_rid = torch.tensor([2, 3, 3, 3, 3])
+    cand_m.set_boundary_skip_batch(
+        BoundarySkipBatch(
+            boundary_rows=torch.tensor([1, 2, 3, 4], dtype=torch.int64),
+            boundary_slots=r3_slots[[6, 7, 8, 9]],
+            full_rows=torch.tensor([0], dtype=torch.int64),
+            full_req_indices=torch.tensor([0], dtype=torch.int64),
+            full_forward_context=enc_fc,
+            encoder_run_graph=partial(toy_enc_cg.run, desc=full_desc),
+        )
+    )
+    with dsv41_model.override_forward_context(_make_fc(step_rid)):
+        cand_out, _ = cand_m(step_ids, step_pos, None)
+    with dsv41_model.override_forward_context(_make_fc(torch.tensor([2]))):
+        base_dec, _ = base_m(torch.tensor([77]), torch.tensor([4]), None)
+    assert torch.allclose(cand_out[0], base_dec[0], atol=1e-3, rtol=1e-3)
