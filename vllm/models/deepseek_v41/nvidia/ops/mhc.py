@@ -72,9 +72,12 @@ AMPERE_MHC_MAX_TOKENS = 256
 # beat the stock boundary, whose projection runs on DeepGEMM's tensor-core
 # kernel, at 48 rows and lost from 96.
 SM90_MHC_MAX_TOKENS = 48
-# SM12x runs them up to this many rows, with the coefficients on tensor cores
-# (see ``_uses_mma``).
-SM12X_MHC_MAX_TOKENS = 48
+# SM12x runs them up to this many rows (matching `MAX_ROWS`), with the
+# coefficients on tensor cores (`_uses_mma`) on the side stream in FULL decode
+# graphs: on RTX PRO 6000 (188 SMs, hidden=5120) this cuts exposed mHC latency
+# by 39-70% across M=1..256 over the serialized DeepGEMM + TileLang fallback
+# with zero runtime JIT after `prepare_ampere_mhc`.
+SM12X_MHC_MAX_TOKENS = 256
 # The fused all-reduce is one-shot, as FlashInfer's MNNVL one-shot kernel,
 # which vLLM's all-reduce leaves for its two-shot one above 1 MiB of all
 # ranks' rows (MNNVL_ONE_SHOT_THRESHOLD): 12 rows of DSV4.1 at TP8. On H100 at
@@ -91,8 +94,8 @@ MOE_ALL_REDUCE_MAX_TOKENS = 96
 @cache
 def ampere_mhc_max_tokens() -> int:
     """The most rows an mHC boundary takes the SM80 CuTe DSL kernels for:
-    all of them on SM80, small decode batches on SM90 and SM12x, none
-    elsewhere."""
+    up to `AMPERE_MHC_MAX_TOKENS` on SM80, `SM12X_MHC_MAX_TOKENS` on SM12x,
+    small decode batches on SM90, none elsewhere."""
     # Imported here: the specialized_decode package imports this module.
     from ..specialized_decode.ampere import is_ampere
 
@@ -128,6 +131,7 @@ def prepare_ampere_mhc(hidden_size: int) -> None:
     from ..specialized_decode.ampere.mhc import HC, MAX_ROWS, prepare, supports
 
     assert MAX_ROWS == AMPERE_MHC_MAX_TOKENS
+    assert SM12X_MHC_MAX_TOKENS <= MAX_ROWS
     if supports(1, hidden_size, HC):
         prepare(torch.accelerator.current_device_index(), hidden_size)
 
