@@ -735,3 +735,74 @@ def test_aiter_spec_decode_matches_triton_chain(
     torch.testing.assert_close(
         actual_state[untouched], sb.inp.recurrent_state[untouched], atol=0, rtol=0
     )
+
+
+def test_kda_block_stride_alignment_for_aiter_decode() -> None:
+    """Packed BLHNC hybrid pools align KDA block strides to one recurrent row."""
+    from vllm.models.kimi_k3.amd.kda import KimiK3DeltaAttention
+    from vllm.v1.core.kv_cache_planning import _get_kv_cache_bytes_per_block
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager,
+        MambaManager,
+    )
+    from vllm.v1.kv_cache_interface import (
+        KVCacheGroup,
+        MambaSpec,
+        MLAAttentionSpec,
+    )
+    from vllm.v1.kv_cache_layout import KVCacheLayout
+
+    layer = KimiK3DeltaAttention.__new__(KimiK3DeltaAttention)
+    layer.use_flashinfer_replayssm = False
+    layer.use_aiter_decode = True
+    layer.aiter_supports_strided_state = False
+    layer.head_dim = 128
+    layer.get_state_dtype = lambda: (torch.bfloat16, torch.float32)  # type: ignore[method-assign]
+    align = layer.get_block_stride_alignment()
+    assert align == 512
+
+    layer.aiter_supports_strided_state = True
+    assert layer.get_block_stride_alignment() is None
+
+    layer.aiter_supports_strided_state = False
+    layer.use_aiter_decode = False
+    assert layer.get_block_stride_alignment() is None
+
+    # Verify packed DSA (24 layers @ 1152 tok, 8448B indexer alignment) + KDA
+    # yields an FP32 slot stride divisible by head_dim=128 with <0.1% overhead.
+    idx_spec = MLAAttentionSpec(
+        block_size=1152,
+        num_kv_heads=1,
+        head_size=132,
+        dtype=torch.uint8,
+        block_stride_alignment=64 * 132,
+    )
+    mla_spec = MLAAttentionSpec(
+        block_size=1152,
+        num_kv_heads=1,
+        head_size=656,
+        dtype=torch.uint8,
+    )
+    dsa_group = KVCacheGroup(
+        kv_cache_specs={
+            **{f"m{i}": mla_spec for i in range(24)},
+            **{f"k{i}": idx_spec for i in range(24)},
+        },
+        manager_config=FullAttentionManager.config(),
+        block_size=1152,
+    )
+    kda_spec = MambaSpec(
+        shapes=((10, 4608), (12, 128, 128)),
+        dtypes=(torch.bfloat16, torch.float32),
+        block_size=1152,
+        block_stride_alignment=align,
+    )
+    kda_group = KVCacheGroup(
+        kv_cache_specs={f"kda{i}": kda_spec for i in range(23)},
+        manager_config=MambaManager.config(),
+        block_size=1152,
+    )
+    bpb = _get_kv_cache_bytes_per_block([dsa_group, kda_group], KVCacheLayout.BLHNC)
+    assert bpb % 512 == 0
+    assert (bpb // 4) % 128 == 0
+    assert (bpb - dsa_group.page_size_bytes) / dsa_group.page_size_bytes < 0.001

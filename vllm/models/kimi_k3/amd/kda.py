@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import math
+
 import torch
 from einops import rearrange
 from torch import nn
@@ -64,6 +66,7 @@ from vllm.models.kimi_k3.amd.ops.third_party.kda import (
 )
 from vllm.third_party.flash_linear_attention.ops.kda import FusedRMSNormGated
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
+from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 
@@ -91,6 +94,18 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             conv_kernel_size=self.conv_size,
             num_spec=self.num_spec,
         )
+
+    def get_block_stride_alignment(self) -> int | None:
+        base = super().get_block_stride_alignment()
+        if not self.use_aiter_decode or self.aiter_supports_strided_state:
+            return base
+        # AITER's Gluon KDA decode indexes state slots by whole rows
+        # (recurrent_state.stride(0) % head_dim == 0). Aligning packed BLHNC
+        # block strides to one recurrent-state row (512 B for FP32, D=128)
+        # keeps fused spec decode active alongside packed DSA caches.
+        _, recurrent_state_dtype = self.get_state_dtype()
+        row_bytes = self.head_dim * get_dtype_size(recurrent_state_dtype)
+        return math.lcm(base, row_bytes) if base else row_bytes
 
     def get_cache_checkpoint_alignment(self) -> int | None:
         # Only the fused path exports the checkpoint snapshots. AITER's
