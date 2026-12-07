@@ -52,8 +52,11 @@ GQA_DRAFT = SimpleNamespace(num_key_value_heads=16)
     ],
 )
 def test_kimi_k31_defaults_draft_attention(method, draft_text_config, expected):
-    if current_platform.is_rocm() and draft_text_config is MLA_DRAFT:
-        expected = (AttentionBackendEnum.ROCM_AITER_MLA, "fp8")
+    if current_platform.is_rocm():
+        if draft_text_config is MLA_DRAFT:
+            expected = (AttentionBackendEnum.ROCM_AITER_MLA, "fp8")
+        elif draft_text_config is GQA_DRAFT:
+            expected = (AttentionBackendEnum.TRITON_ATTN, "auto")
     spec_config = SimpleNamespace(
         method=method,
         attention_backend=None,
@@ -70,6 +73,28 @@ def test_kimi_k31_defaults_draft_attention(method, draft_text_config, expected):
     KimiK3ForConditionalGenerationConfig.verify_and_update_config(vllm_config)
 
     assert (spec_config.attention_backend, spec_config.kv_cache_dtype) == expected
+
+
+def test_kimi_k31_defaults_gqa_draft_on_rocm(monkeypatch):
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: False)
+    spec_config = SimpleNamespace(
+        method="dspark",
+        attention_backend=None,
+        kv_cache_dtype=None,
+        draft_model_config=SimpleNamespace(hf_text_config=GQA_DRAFT),
+    )
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=K31_TEXT_CONFIG),
+        cache_config=SimpleNamespace(cache_dtype="auto"),
+        attention_config=SimpleNamespace(backend=None),
+        speculative_config=spec_config,
+    )
+
+    KimiK3ForConditionalGenerationConfig.verify_and_update_config(vllm_config)
+
+    assert spec_config.attention_backend == AttentionBackendEnum.TRITON_ATTN
+    assert spec_config.kv_cache_dtype == "auto"
 
 
 def _k31_cache_dtype(cache_dtype, backend=None):
@@ -298,3 +323,40 @@ def test_packed_dsa_block_counts_a_dense_mla_draft_in_the_row(monkeypatch):
     kda_groups = [g for g in groups if g.layer_names[0].endswith(".kda")]
     assert [len(g.layer_names) for g in kda_groups] == [23, 23, 23]
     assert 23 * kda.page_size_bytes > 0.85 * bytes_per_block
+
+
+def test_amd_kimi_k3_exposes_gqa_grouping_and_compute_logits_local():
+    from vllm.models.kimi_k3.amd.linear import KimiLinearForCausalLM
+    from vllm.models.kimi_k3.amd.model import KimiK3ForConditionalGeneration
+
+    assert issubclass(KimiLinearForCausalLM, GQADraftKVCacheGrouping)
+    assert issubclass(KimiK3ForConditionalGeneration, GQADraftKVCacheGrouping)
+
+    calls: list[tuple[str, object]] = []
+    stub_lm = SimpleNamespace(
+        after_specialized_decode_step=lambda: calls.append(("after_step", None)),
+        model=SimpleNamespace(
+            norm=lambda x, residual: (calls.append(("norm", residual)), x + 1)[1]
+        ),
+        lm_head="HEAD",
+        logits_processor=lambda head, x, *, skip_gather=False: (
+            calls.append(("logits", (head, skip_gather))),
+            x * 2,
+        )[1],
+    )
+    hidden = torch.tensor([1.0, 2.0])
+    out = KimiLinearForCausalLM.compute_logits_local(stub_lm, hidden)
+    assert torch.equal(out, torch.tensor([4.0, 6.0]))
+    assert calls == [
+        ("after_step", None),
+        ("norm", None),
+        ("logits", ("HEAD", True)),
+    ]
+
+    wrapper = SimpleNamespace(
+        language_model=SimpleNamespace(compute_logits_local=lambda x: x * 3)
+    )
+    assert torch.equal(
+        KimiK3ForConditionalGeneration.compute_logits_local(wrapper, hidden),
+        torch.tensor([3.0, 6.0]),
+    )

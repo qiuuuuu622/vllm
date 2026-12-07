@@ -81,6 +81,7 @@ from vllm.models.kimi_k3.amd.kda import KimiK3DeltaAttention
 from vllm.models.kimi_k3.amd.latent_moe_runner import ROCmLatentMoERunner
 from vllm.models.kimi_k3.amd.mla import KimiK3MultiHeadLatentAttentionWrapper
 from vllm.models.kimi_k3.amd.ops.attn_res import attn_res
+from vllm.models.kimi_k3.nvidia.gqa_draft import GQADraftKVCacheGrouping
 from vllm.models.kimi_k3.amd.specialized_decode.hooks import SpecializedDecodeMixin
 from vllm.models.kimi_k3.amd.specialized_decode.runtime import (
     specialized_decode_config,
@@ -1385,6 +1386,7 @@ class KimiLinearForCausalLM(
     MixtureOfExperts,
     IsHybrid,
     SpecializedDecodeMixin,
+    GQADraftKVCacheGrouping,
 ):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         # raises for an unsupported deployment before any weight is allocated
@@ -1483,6 +1485,14 @@ class KimiLinearForCausalLM(
         self.after_specialized_decode_step()
         hidden_states = self.model.norm(hidden_states, None)
         return self.logits_processor(self.lm_head, hidden_states)
+
+    def compute_logits_local(
+        self,
+        hidden_states: torch.Tensor,
+    ) -> torch.Tensor | None:
+        self.after_specialized_decode_step()
+        hidden_states = self.model.norm(hidden_states, None)
+        return self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
