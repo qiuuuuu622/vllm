@@ -1721,6 +1721,12 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 dcp_group=get_dcp_group() if has_dcp_v_up_proj else None,
             )
             if restored_uk and restored_uv:
+                if (
+                    self.dcp_manager is not None
+                    and self.dcp_manager.device.type == "meta"
+                    and self.W_UV_mxfp8 is not None
+                ):
+                    self.dcp_manager.device = self.W_UV_mxfp8.values.device
                 quant_method = (
                     resolve_quant_method(
                         self.quant_config, self, prefix=self.layer_name
@@ -1737,6 +1743,25 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 and not self.W_UK_T.is_meta
                 and not self.W_UV.is_meta
             ):
+                w_uk_t = cast(torch.Tensor, self.W_UK_T)
+                w_uv = cast(torch.Tensor, self.W_UV)
+                if (
+                    self.dcp_manager is not None
+                    and self.dcp_manager.device.type == "meta"
+                ):
+                    self.dcp_manager.device = w_uv.device
+                if self.dcp_q_replicate and self.W_UK_T_dcp_qrep is None:
+                    replace_parameter(
+                        self,
+                        "W_UK_T_dcp_qrep",
+                        get_dcp_group().all_gather(w_uk_t.contiguous(), dim=0),
+                    )
+                if has_dcp_v_up_proj and self.W_UV_dcp is None:
+                    replace_parameter(
+                        self,
+                        "W_UV_dcp",
+                        get_dcp_group().all_gather(w_uv.contiguous(), dim=0),
+                    )
                 quant_method = (
                     resolve_quant_method(
                         self.quant_config, self, prefix=self.layer_name
