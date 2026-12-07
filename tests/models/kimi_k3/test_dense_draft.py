@@ -333,16 +333,25 @@ def test_amd_kimi_k3_exposes_gqa_grouping_and_compute_logits_local():
     assert issubclass(KimiK3ForConditionalGeneration, GQADraftKVCacheGrouping)
 
     calls: list[tuple[str, object]] = []
+
+    def _after_step() -> None:
+        calls.append(("after_step", None))
+
+    def _norm(x: torch.Tensor, residual: object) -> torch.Tensor:
+        calls.append(("norm", residual))
+        return x + 1
+
+    def _logits_proc(
+        head: object, x: torch.Tensor, *, skip_gather: bool = False
+    ) -> torch.Tensor:
+        calls.append(("logits", (head, skip_gather)))
+        return x * 2
+
     stub_lm = SimpleNamespace(
-        after_specialized_decode_step=lambda: calls.append(("after_step", None)),
-        model=SimpleNamespace(
-            norm=lambda x, residual: (calls.append(("norm", residual)), x + 1)[1]
-        ),
+        after_specialized_decode_step=_after_step,
+        model=SimpleNamespace(norm=_norm),
         lm_head="HEAD",
-        logits_processor=lambda head, x, *, skip_gather=False: (
-            calls.append(("logits", (head, skip_gather))),
-            x * 2,
-        )[1],
+        logits_processor=_logits_proc,
     )
     hidden = torch.tensor([1.0, 2.0])
     out = KimiLinearForCausalLM.compute_logits_local(stub_lm, hidden)
