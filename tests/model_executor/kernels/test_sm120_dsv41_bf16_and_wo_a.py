@@ -554,7 +554,7 @@ def test_sm120_bf16_prefill_gemm_and_gate_compressor_routing(
     """SM120 router & compressor BF16 projections use extended ll_bf16 thresholds
     and b12x `Bf16PrefillKernel` for prefill while preserving FP32 outputs."""
     assert GateLinear.SM12X_LL_BF16_MAX_TOKENS_BY_SHAPE[(5120, 256)] == 368
-    assert GateLinear.SM12X_LL_BF16_MAX_TOKENS_BY_SHAPE[(5120, 384)] == 256
+    assert GateLinear.SM12X_LL_BF16_MAX_TOKENS_BY_SHAPE[(5120, 384)] == 64
     assert 256 in ll_bf16._SM120F_TUNED_SPLITK_CONFIGS[(5120, 384)]
 
     mm_calls: list[tuple[int, int, int, torch.dtype]] = []
@@ -592,16 +592,19 @@ def test_sm120_bf16_prefill_gemm_and_gate_compressor_routing(
     )
     monkeypatch.setattr(b12x_bf16_mod, "get_b12x_bf16_gemv", lambda: fake_bf16_mod)
 
-    # Below prefill threshold returns None (stays on ll_bf16 / fallback).
+    # (384, 5120) router shape stays on cuBLAS torch.mm(out_dtype=fp32).
     w384 = torch.randn((384, 5120), dtype=torch.bfloat16)
     x128 = torch.randn((128, 5120), dtype=torch.bfloat16)
-    assert b12x_bf16_mod.b12x_bf16_prefill_gemm(x128, w384, torch.float32) is None
-
-    # M=300 for (384, 5120) hits b12x prefill with power-of-two bucket 512, FP32 out.
     x300 = torch.randn((300, 5120), dtype=torch.bfloat16)
-    out = b12x_bf16_mod.b12x_bf16_prefill_gemm(x300, w384, torch.float32)
-    assert out is not None and out.dtype == torch.float32 and out.shape == (300, 384)
-    assert mm_calls[-1] == (300, 384, 5120, torch.float32)
+    assert b12x_bf16_mod.b12x_bf16_prefill_gemm(x128, w384, torch.float32) is None
+    assert b12x_bf16_mod.b12x_bf16_prefill_gemm(x300, w384, torch.float32) is None
+
+    # Below prefill threshold for (512, 5120) returns None; M=300 hits bucket 512.
+    w512 = torch.randn((512, 5120), dtype=torch.bfloat16)
+    assert b12x_bf16_mod.b12x_bf16_prefill_gemm(x128, w512, torch.float32) is None
+    out = b12x_bf16_mod.b12x_bf16_prefill_gemm(x300, w512, torch.float32)
+    assert out is not None and out.dtype == torch.float32 and out.shape == (300, 512)
+    assert mm_calls[-1] == (300, 512, 5120, torch.float32)
     assert plans[-1].max_rows == 512
 
     # M=128 for compressor (1024, 5120) hits b12x prefill with bucket 128.
@@ -611,7 +614,7 @@ def test_sm120_bf16_prefill_gemm_and_gate_compressor_routing(
     assert mm_calls[-1] == (128, 1024, 5120, torch.float32)
 
     # Warmup provider compiles buckets >= min_rows only.
-    layer = SimpleNamespace(weight=w384)
+    layer = SimpleNamespace(weight=w512)
     unit = b12x_bf16_mod.B12xBf16PrefillWarmupProvider(
         torch.float32
     ).get_b12x_warmup_unit(layer, (1, 64, 256, 300, 512), torch.bfloat16)
@@ -631,10 +634,11 @@ def test_sm120_bf16_prefill_gemm_and_gate_compressor_routing(
     assert comp_out.dtype == torch.float32 and comp_out.shape == (128, 1024)
     assert len(mm_calls) == prev + 1
 
-    # GateLinear Tier 6 routes SM120 prefill through b12x_bf16_prefill_gemm.
+    # GateLinear Tier 6 routes eligible SM120 prefill shapes via b12x,
+    # while (384, 5120) falls through to torch.mm(..., out_dtype=torch.float32).
     gate = object.__new__(GateLinear)
     torch.nn.Module.__init__(gate)
-    gate.weight = torch.nn.Parameter(w384.clone(), requires_grad=False)
+    gate.weight = torch.nn.Parameter(w512.clone(), requires_grad=False)
     gate.return_bias = True
     gate.bias = None
     gate.out_dtype = torch.float32
@@ -648,5 +652,5 @@ def test_sm120_bf16_prefill_gemm_and_gate_compressor_routing(
     prev = len(mm_calls)
     gate_out, gate_bias = gate.forward(x300)
     assert gate_bias is None
-    assert gate_out.dtype == torch.float32 and gate_out.shape == (300, 384)
+    assert gate_out.dtype == torch.float32 and gate_out.shape == (300, 512)
     assert len(mm_calls) == prev + 1

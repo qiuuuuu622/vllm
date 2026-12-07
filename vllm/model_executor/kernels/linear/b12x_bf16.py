@@ -20,8 +20,10 @@ from vllm.utils.b12x import B12xWarmupUnit, get_b12x_bf16_gemv
 
 # (out_features, in_features) -> minimum M where b12x's Bf16PrefillKernel
 # is selected by `b12x.gemm.bf16_gemv._tuning.default_config`.
+# Note: (384, 5120) is intentionally omitted — on SM120 CUDA 13.2,
+# `torch.mm(..., out_dtype=torch.float32)` beats b12x by 1.5x-2.7x across
+# M=256..2048.
 SM12X_BF16_PREFILL_MIN_ROWS: dict[tuple[int, int], int] = {
-    (384, 5120): 256,
     (512, 5120): 256,
     (1024, 5120): 128,
 }
