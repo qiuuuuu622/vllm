@@ -298,7 +298,13 @@ def calibrate_dcp_topk_pcie_sharded(
 
 def warmup_dcp_topk_pcie_sharded_policy(worker: Worker) -> None:
     """Calibrate PCIe sharded DCP top-k merge policy once per unique geometry."""
-    if not torch.cuda.is_available() or not dcp_topk_pcie_sharded_enabled():
+    from vllm.platforms import current_platform
+
+    if (
+        not current_platform.is_cuda()
+        or not torch.cuda.is_available()
+        or not dcp_topk_pcie_sharded_enabled()
+    ):
         return
     from vllm.distributed import get_dcp_group
     from vllm.model_executor.kernels.attention.dsa.dcp_indexer_cutedsl import (

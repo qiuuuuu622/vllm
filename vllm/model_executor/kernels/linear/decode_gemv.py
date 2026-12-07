@@ -434,6 +434,12 @@ def warm_decode_gemv_rows() -> int:
     Steps outside CUDA graphs reach any row count up to `max_rows`, and the
     kernel is compiled per row tile count and split.
     """
+    if not _GEMVS:
+        return 0
+    from vllm.platforms import current_platform
+
+    if not current_platform.is_cuda():
+        return 0
     from .cute_dsl import fp8_gemv
     from .cute_dsl.fp8_gemv import GemvConfig
 
