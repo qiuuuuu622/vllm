@@ -204,6 +204,65 @@ def _select_owned_slots(
 _score_widths: dict[tuple[torch.device, int], torch.Tensor] = {}
 
 
+@triton.jit(do_not_specialize=["rows"])
+def _transpose_and_bound_dcp_scores_kernel(
+    Src,
+    Dst,
+    Ends,
+    rows,
+    WORLD_SIZE: tl.constexpr,
+    K: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    rows64 = tl.cast(rows, tl.int64)
+    col = tl.arange(0, BLOCK_K)
+    mask = col < K
+    valid_total = tl.zeros((), dtype=tl.int32)
+    dst_base = row * (WORLD_SIZE * K)
+    for p in tl.static_range(WORLD_SIZE):
+        s = tl.load(
+            Src + (p * rows64 + row) * K + col,
+            mask=mask,
+            other=float("-inf"),
+        )
+        tl.store(Dst + dst_base + p * K + col, s, mask=mask)
+        valid_total += tl.sum(tl.where(mask & (s > float("-inf")), 1, 0))
+    tl.store(Ends + row, tl.where(valid_total <= K, 0, WORLD_SIZE * K))
+
+
+def transpose_and_bound_dcp_scores(
+    gathered: torch.Tensor,
+    world_size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Transpose rank-stacked `[world_size * rows, k]` DCP scores to
+    `[rows, world_size * k]` and compute per-row top-k scan bounds.
+
+    When a row has at most `k` finite candidates across all DCP ranks, every
+    valid candidate is in the global top-k. Setting its scan bound to `0` lets
+    `indexer_top_k_decode` fill `-inf` via its short-row fast path (~2.4 us)
+    instead of hitting the radix-sort `-inf` tie collision cliff (~45 us).
+    """
+    total_rows, k = gathered.shape
+    assert total_rows % world_size == 0 and gathered.is_contiguous()
+    rows = total_rows // world_size
+    width = world_size * k
+    scores = torch.empty((rows, width), dtype=gathered.dtype, device=gathered.device)
+    ends = torch.empty((rows,), dtype=torch.int32, device=gathered.device)
+    if rows:
+        _transpose_and_bound_dcp_scores_kernel[(rows,)](
+            gathered,
+            scores,
+            ends,
+            rows,
+            WORLD_SIZE=world_size,
+            K=k,
+            BLOCK_K=triton.next_power_of_2(k),
+            num_warps=8,
+        )
+    return scores, ends
+
+
 def merge_dcp_scores(
     scores: torch.Tensor,
     local_indices: torch.Tensor,
@@ -213,6 +272,7 @@ def merge_dcp_scores(
     page_size: int,
     block_stride_rows: int,
     req_id_per_token: torch.Tensor | None = None,
+    row_ends: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Merge rank-major score candidates into this rank's physical CSR slots.
 
@@ -222,18 +282,22 @@ def merge_dcp_scores(
     rows, k = local_indices.shape
     width = scores.shape[1]
     assert width == world_size * k and scores.stride(1) == 1
-    ends = _score_widths.get((scores.device, width))
-    if ends is None or ends.numel() < rows:
-        ends = torch.full(
-            (max(rows, 1024),), width, dtype=torch.int32, device=scores.device
-        )
-        _score_widths[(scores.device, width)] = ends
+    if row_ends is None:
+        ends = _score_widths.get((scores.device, width))
+        if ends is None or ends.numel() < rows:
+            ends = torch.full(
+                (max(rows, 1024),), width, dtype=torch.int32, device=scores.device
+            )
+            _score_widths[(scores.device, width)] = ends
+        scan_ends = ends[:rows]
+    else:
+        scan_ends = row_ends[:rows]
     # Only the k-th score is used: any tie order is fine here.
     top = torch.empty(local_indices.shape, dtype=torch.float32, device=scores.device)
     rocm_aiter_ops.indexer_top_k_decode(
         scores,
         1,
-        ends[:rows],
+        scan_ends,
         torch.empty_like(local_indices),
         k,
         values=top,
@@ -1721,12 +1785,15 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
 
                 assert self.dcp_scores is not None
 
-                scores = (
+                gathered_scores = (
                     get_dcp_group()
                     .all_gather(
-                        self.dcp_scores[:num_actual_toks].view(torch.int32), dim=1
+                        self.dcp_scores[:num_actual_toks].view(torch.int32), dim=0
                     )
                     .view(torch.float32)
+                )
+                scores, score_ends = transpose_and_bound_dcp_scores(
+                    gathered_scores, self.dcp_world_size
                 )
                 packed, indptr = merge_dcp_scores(
                     scores,
@@ -1737,6 +1804,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                     attn_metadata.block_size,
                     block_stride_rows,
                     req_id_per_token=attn_metadata.req_id_per_token[:num_actual_toks],
+                    row_ends=score_ends,
                 )
                 compact = True
             else:
