@@ -68,7 +68,9 @@ class GateLinear(ReplicatedLinear):
     SM12X_LL_BF16_MAX_TOKENS_BY_SHAPE = {
         (4096, 288): 96,  # GLM-5.3-Flash
         (5120, 256): 368,  # DeepSeek-V4.1-Flash (256-expert)
-        (5120, 384): 256,  # DeepSeek-V4.1-Flash (384-expert)
+        # RTX PRO 6000 (CUDA 13.2): LLBf16 wins M<=64; torch.mm(..., out_dtype=fp32)
+        # wins by 32-59% across M=96..256.
+        (5120, 384): 64,  # DeepSeek-V4.1-Flash (384-expert)
         (6144, 256): 64,  # GLM-5.2
     }
 
