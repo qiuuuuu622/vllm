@@ -17,8 +17,9 @@ import vllm.envs as envs
 from tests.v1.core.utils import new_kv_cache_group
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
-from vllm.v1.worker.gpu import warmup
+from vllm.v1.worker.gpu import serving_warmup, warmup
 from vllm.v1.worker.gpu.model_runner import sort_batch_req_ids
+from vllm.v1.worker.gpu.sample.vocab_shard import VocabShardInfo
 from vllm.v1.worker.gpu.serving_warmup import plan_serving_warmup, run_serving_warmup
 from vllm.v1.worker.gpu.ubatch_utils import recurrent_split_point
 
@@ -540,3 +541,391 @@ def test_warmup_kernels_records_encoder_only_serving_warmup_before_compile(
         "recorder_exit",
         "recorder_compile",
     ]
+
+
+def _make_vocab_shard_info() -> VocabShardInfo:
+    return VocabShardInfo(
+        tp_rank=0,
+        tp_size=8,
+        vocab_start=0,
+        shard_width=16384,
+        valid_width=16384,
+        org_vocab_size=129280,
+    )
+
+
+def _assert_vocab_sharded_compatible(params) -> None:
+    assert params.logprobs is None
+    assert params.prompt_logprobs is None
+    assert not params.logit_bias
+    assert params.presence_penalty == 0.0
+    assert params.frequency_penalty == 0.0
+    assert params.repetition_penalty == 1.0
+    assert not params.bad_words
+    assert params.thinking_token_budget is None
+
+
+def test_run_vocab_sharded_probabilistic_warmup_covers_rejection_branches(monkeypatch):
+    """Vocab-sharded warmup exercises FP32 unmasked and masked rejection paths."""
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    steps: list = []
+    runner = _runner(steps)
+    runner.vllm_config.parallel_config.enable_vocab_sharded_sampling = True
+    runner.vocab_shard_info = _make_vocab_shard_info()
+    runner.speculative_config = SimpleNamespace(
+        max_num_new_slots_for_drafting=3,
+        draft_sample_method="probabilistic",
+        rejection_sample_method="block",
+    )
+
+    assert run_serving_warmup(runner, steps.append, lambda grammar_output: None)
+    assert runner.connector_states == [True, False]
+
+    *batches, cleanup = steps
+    assert len(batches) == 10 and cleanup.total_num_scheduled_tokens == 0
+    prob_prefill, prob_decode, filt_prefill, filt_decode = batches[6:]
+
+    # Step 6: retire greedy requests and prefill unmasked probabilistic request.
+    (prob_req,) = prob_prefill.scheduled_new_reqs
+    assert prob_req.sampling_params is not None
+    _assert_vocab_sharded_compatible(prob_req.sampling_params)
+    assert prob_req.sampling_params.temperature not in (0.0, 1.0)
+    assert prob_req.sampling_params.top_p == 1.0
+    assert prob_req.sampling_params.min_p == 0.0
+    assert prob_req.sampling_params.top_k == 0
+
+    # Step 7: spec-decode unmasked request (FP32 logits, SKIP_MASKED_BLOCKS=False).
+    assert prob_decode.scheduled_cached_reqs.req_ids == [prob_req.req_id]
+    assert prob_decode.scheduled_cached_reqs.num_computed_tokens == [
+        len(prob_req.prompt_token_ids)
+    ]
+    assert prob_decode.scheduled_cached_reqs.num_output_tokens == [1]
+    assert prob_decode.scheduled_spec_decode_tokens == {prob_req.req_id: [0, 0, 0]}
+    assert prob_decode.total_num_scheduled_tokens == runner.decode_query_len
+
+    # Step 8: retire prob_req and prefill top-p/min-p filtered request.
+    assert filt_prefill.finished_req_ids == {prob_req.req_id}
+    (filt_req,) = filt_prefill.scheduled_new_reqs
+    assert filt_req.sampling_params is not None
+    _assert_vocab_sharded_compatible(filt_req.sampling_params)
+    assert filt_req.sampling_params.temperature not in (0.0, 1.0)
+    assert 0.0 < filt_req.sampling_params.top_p < 1.0
+    assert filt_req.sampling_params.min_p > 0.0
+    assert filt_req.sampling_params.top_k == 0
+
+    # Step 9: spec-decode filtered request (FP32 logits, SKIP_MASKED_BLOCKS=True,
+    # distinct num_logits from prefill so stride specializations expand).
+    assert filt_decode.scheduled_cached_reqs.req_ids == [filt_req.req_id]
+    assert filt_decode.scheduled_cached_reqs.num_computed_tokens == [
+        len(filt_req.prompt_token_ids)
+    ]
+    assert filt_decode.scheduled_cached_reqs.num_output_tokens == [1]
+    assert filt_decode.scheduled_spec_decode_tokens == {filt_req.req_id: [0, 0, 0]}
+    assert filt_decode.total_num_scheduled_tokens == runner.decode_query_len > 1
+
+    # Every warmup request is retired cleanly with zero leaked state.
+    created = {r.req_id for b in batches for r in b.scheduled_new_reqs}
+    finished = {rid for s in steps for rid in s.finished_req_ids}
+    assert cleanup.finished_req_ids == {filt_req.req_id}
+    assert created == finished
+
+
+def test_run_vocab_sharded_probabilistic_warmup_without_spec_decode(monkeypatch):
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    steps: list = []
+    runner = _runner(steps)
+    runner.speculative_config = None
+    runner.decode_query_len = 1
+    runner.vllm_config.num_scheduled_spec_tokens = 0
+    runner.vllm_config.num_lookahead_tokens = 0
+    runner.vllm_config.parallel_config.enable_vocab_sharded_sampling = True
+    runner.vocab_shard_info = _make_vocab_shard_info()
+
+    assert run_serving_warmup(runner, steps.append, lambda grammar_output: None)
+    *batches, cleanup = steps
+    assert len(batches) == 8 and cleanup.total_num_scheduled_tokens == 0
+    prob_prefill, filt_prefill = batches[6:]
+    assert not prob_prefill.scheduled_spec_decode_tokens
+    assert not filt_prefill.scheduled_spec_decode_tokens
+    (prob_req,) = prob_prefill.scheduled_new_reqs
+    (filt_req,) = filt_prefill.scheduled_new_reqs
+    assert prob_req.sampling_params.temperature > 0.0
+    assert filt_req.sampling_params.top_p < 1.0
+    assert cleanup.finished_req_ids == {filt_req.req_id}
+
+
+@pytest.mark.parametrize(
+    ("enable_flag", "shard_info"),
+    [
+        (False, _make_vocab_shard_info()),
+        (True, None),
+        (MagicMock(), _make_vocab_shard_info()),
+    ],
+)
+def test_run_vocab_sharded_probabilistic_warmup_skips_when_inactive(
+    monkeypatch, enable_flag, shard_info
+):
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    steps: list = []
+    runner = _runner(steps)
+    runner.vllm_config.parallel_config.enable_vocab_sharded_sampling = enable_flag
+    runner.vocab_shard_info = shard_info
+
+    assert run_serving_warmup(runner, steps.append, lambda grammar_output: None)
+    *batches, _cleanup = steps
+    assert len(batches) == 6
+
+
+def test_run_encoder_only_prefill_skips_vocab_sharded_probabilistic_warmup(monkeypatch):
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    steps: list = []
+    runner = _encoder_only_runner(steps)
+    runner.vllm_config.parallel_config.enable_vocab_sharded_sampling = True
+    runner.vocab_shard_info = _make_vocab_shard_info()
+
+    assert run_serving_warmup(runner, steps.append, lambda grammar_output: None)
+    *batches, _cleanup = steps
+    assert len(batches) == 3
+
+
+def _attach_mm_warmup(
+    runner: SimpleNamespace,
+    *,
+    encoder_calls: list[list[tuple[str, object]]],
+    skip_mm_profiling: bool = False,
+    mm_encoder_tp_mode: str = "weights",
+    tp_size: int = 8,
+    supports_encoder_tp_data: bool = False,
+    use_data_parallel: bool = False,
+    supports_mm_inputs: object = True,
+) -> None:
+    runner.supports_mm_inputs = supports_mm_inputs
+    runner.is_first_pp_rank = True
+    runner.mm_registry = object()
+    runner.model_config.multimodal_config = SimpleNamespace(
+        skip_mm_profiling=skip_mm_profiling,
+        mm_encoder_tp_mode=mm_encoder_tp_mode,
+    )
+    runner.vllm_config.parallel_config.tensor_parallel_size = tp_size
+    runner.model = SimpleNamespace(
+        supports_encoder_tp_data=supports_encoder_tp_data,
+        use_data_parallel=use_data_parallel,
+    )
+
+    def _execute_mm_encoder(items: list[tuple[str, object]]) -> list[torch.Tensor]:
+        encoder_calls.append(list(items))
+        return []
+
+    runner.model_state.supports_mm_inputs = bool(supports_mm_inputs is True)
+    runner.model_state.encoder_runner = SimpleNamespace(
+        execute_mm_encoder=_execute_mm_encoder
+    )
+
+
+def _fake_mm_budget_cls(
+    *,
+    max_toks_per_item: dict[str, int],
+    max_items_per_batch: dict[str, int],
+    encoder_budget: int = 16384,
+):
+    class FakeMultiModalBudget:
+        def __init__(self, vllm_config, mm_registry, *, enable_cache: bool = True):
+            assert enable_cache is False
+            self.mm_max_toks_per_item = max_toks_per_item
+            self.mm_max_items_per_batch = max_items_per_batch
+
+        def get_encoder_budget(self) -> int:
+            return encoder_budget
+
+        def get_dummy_encoder_profile_inputs(
+            self, modality: str | None = None, max_items_per_batch: int | None = None
+        ):
+            assert modality is not None
+            count = (
+                self.mm_max_items_per_batch[modality]
+                if max_items_per_batch is None
+                else max_items_per_batch
+            )
+            return [(modality, f"dummy_{modality}")] * count
+
+    return FakeMultiModalBudget
+
+
+def test_run_encoder_only_prefill_warms_mm_encoder_single_and_packed(monkeypatch):
+    """VL Prefill runs single-item and packed multi-item encoder passes."""
+    sync_calls: list[int] = []
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: sync_calls.append(1))
+    monkeypatch.setattr(
+        serving_warmup,
+        "MultiModalBudget",
+        _fake_mm_budget_cls(
+            max_toks_per_item={"image": 1024},
+            max_items_per_batch={"image": 16},
+        ),
+    )
+    steps: list = []
+    encoder_calls: list[list[tuple[str, object]]] = []
+    runner = _encoder_only_runner(steps)
+    _attach_mm_warmup(runner, encoder_calls=encoder_calls)
+
+    assert run_serving_warmup(runner, steps.append, lambda grammar_output: None)
+    assert [len(batch) for batch in encoder_calls] == [1, 2]
+    assert encoder_calls[0] == [("image", "dummy_image")]
+    assert encoder_calls[1] == [("image", "dummy_image"), ("image", "dummy_image")]
+    # 3 prefill steps + 1 cleanup + 1 mm encoder sync.
+    assert len(sync_calls) == 5
+
+
+@pytest.mark.parametrize(
+    ("mm_encoder_tp_mode", "supports_dp", "max_items", "expected_counts"),
+    [
+        # Data-parallel ViT across TP8 needs 2 * 8 items so every rank packs >=2.
+        ("data", True, 16, [1, 16]),
+        # Budget of 1 item per batch must not exceed encoder_budget.
+        ("weights", False, 1, [1]),
+    ],
+)
+def test_run_mm_encoder_warmup_respects_dp_and_budget_caps(
+    monkeypatch, mm_encoder_tp_mode, supports_dp, max_items, expected_counts
+):
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    monkeypatch.setattr(
+        serving_warmup,
+        "MultiModalBudget",
+        _fake_mm_budget_cls(
+            max_toks_per_item={"image": 1024},
+            max_items_per_batch={"image": max_items},
+        ),
+    )
+    steps: list = []
+    encoder_calls: list[list[tuple[str, object]]] = []
+    runner = _encoder_only_runner(steps)
+    _attach_mm_warmup(
+        runner,
+        encoder_calls=encoder_calls,
+        mm_encoder_tp_mode=mm_encoder_tp_mode,
+        tp_size=8,
+        supports_encoder_tp_data=supports_dp,
+    )
+
+    assert run_serving_warmup(runner, steps.append, lambda grammar_output: None)
+    assert [len(batch) for batch in encoder_calls] == expected_counts
+
+
+@pytest.mark.parametrize(
+    ("skip_mm_profiling", "supports_mm_inputs", "max_toks", "encoder_budget"),
+    [
+        # Decode nodes pass --skip-mm-profiling and must skip encoder warmup.
+        (True, True, {"image": 1024}, 16384),
+        # Tower stubbed out (--limit-mm-per-prompt '{"image": 0}').
+        (False, True, {}, 16384),
+        # Zero encoder budget.
+        (False, True, {"image": 1024}, 0),
+        # Text-only model.
+        (False, False, {"image": 1024}, 16384),
+        # Truthy MagicMock guard.
+        (False, MagicMock(), {"image": 1024}, 16384),
+    ],
+)
+def test_run_mm_encoder_warmup_skips_on_decode_or_disabled_mm(
+    monkeypatch, skip_mm_profiling, supports_mm_inputs, max_toks, encoder_budget
+):
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    monkeypatch.setattr(
+        serving_warmup,
+        "MultiModalBudget",
+        _fake_mm_budget_cls(
+            max_toks_per_item=max_toks,
+            max_items_per_batch=dict.fromkeys(max_toks, 16),
+            encoder_budget=encoder_budget,
+        ),
+    )
+    steps: list = []
+    encoder_calls: list[list[tuple[str, object]]] = []
+    runner = _runner(steps)
+    _attach_mm_warmup(
+        runner,
+        encoder_calls=encoder_calls,
+        skip_mm_profiling=skip_mm_profiling,
+        supports_mm_inputs=supports_mm_inputs,
+    )
+
+    assert run_serving_warmup(runner, steps.append, lambda grammar_output: None)
+    assert not encoder_calls
+
+
+def test_dsv4_encode_images_packed_invokes_vision_spatial_merge(monkeypatch):
+    """Single-image encode skips forward_packed; 2-image batch reaches spatial merge."""
+    from vllm.models.deepseek_v4.common import vision as dsv4_vision
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+    spatial_merge_calls: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+    real_spatial_merge = dsv4_vision.vision_spatial_merge
+
+    def record_spatial_merge(x, indices, mask):
+        spatial_merge_calls.append((tuple(x.shape), tuple(indices.shape)))
+        return real_spatial_merge(x, indices, mask)
+
+    monkeypatch.setattr(dsv4_vision, "vision_spatial_merge", record_spatial_merge)
+
+    dim, r = 8, 2
+
+    class StubViT:
+        def __init__(self) -> None:
+            self.blocks = [
+                SimpleNamespace(
+                    attn=SimpleNamespace(
+                        attn=SimpleNamespace(
+                            attn_backend=AttentionBackendEnum.FLASH_ATTN
+                        )
+                    )
+                )
+            ]
+
+        def __call__(self, patches, h, w):
+            return torch.zeros((h * w, dim), dtype=torch.float32)
+
+        def build_packed_vit_metadata(self, grids, *, device):
+            total = sum(h * w for h, w in grids)
+            return {
+                "vit_cos": torch.zeros((total, 1, 2)),
+                "vit_sin": torch.zeros((total, 1, 2)),
+                "cu_seqlens": torch.tensor([0, total], dtype=torch.int32),
+                "max_seqlen": torch.tensor(total, dtype=torch.int32),
+            }
+
+        def forward_packed(self, patches, cos, sin, cu_seqlens, max_seqlen):
+            return torch.zeros((patches.shape[0], dim), dtype=torch.float32)
+
+    class IdentityLinear:
+        def __init__(self, out_dim: int, in_dim: int) -> None:
+            self.weight = torch.zeros((out_dim, in_dim), dtype=torch.float32)
+
+        def __call__(self, x: torch.Tensor) -> tuple[torch.Tensor, None]:
+            return x[:, : self.weight.shape[0]], None
+
+    class StubAligner:
+        downsample_ratio = r
+
+        def __init__(self) -> None:
+            self.w1 = IdentityLinear(dim, dim * r * r)
+            self.w2 = IdentityLinear(dim, dim)
+
+        def __call__(self, x, h, w):
+            rows = -(-h // r) * -(-w // r)
+            return torch.zeros((rows, dim), dtype=torch.float32)
+
+        def forward_packed(self, x, merge_idx, merge_mask):
+            return dsv4_vision.DeepseekV4Aligner.forward_packed(
+                self, x, merge_idx, merge_mask
+            )
+
+    vit, aligner = StubViT(), StubAligner()
+    patches_1 = torch.zeros((4, 3, 2, 2))
+    out_1 = dsv4_vision.encode_images(vit, aligner, patches_1, [[2, 2]])
+    assert len(out_1) == 1 and not spatial_merge_calls
+
+    patches_2 = torch.zeros((8, 3, 2, 2))
+    out_2 = dsv4_vision.encode_images(vit, aligner, patches_2, [[2, 2], [2, 2]])
+    assert len(out_2) == 2
+    assert spatial_merge_calls == [((8, dim), (2, r * r))]

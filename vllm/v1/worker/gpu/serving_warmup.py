@@ -14,9 +14,13 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+import torch
+
 import vllm.envs as envs
 from vllm import SamplingParams
+from vllm.config import set_current_vllm_config
 from vllm.logger import init_logger
+from vllm.multimodal.encoder_budget import MultiModalBudget
 from vllm.v1.core.sched.output import (
     CachedRequestData,
     GrammarOutput,
@@ -24,6 +28,7 @@ from vllm.v1.core.sched.output import (
     SchedulerOutput,
 )
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+from vllm.v1.worker.gpu.sample.vocab_shard import VocabShardInfo
 from vllm.v1.worker.gpu.warmup import (
     _run_step,
     _warmup_block_counter,
@@ -160,6 +165,85 @@ def _token_parallel_min_tokens(model_runner: GPUModelRunner, prefill_only: bool)
     return 0
 
 
+def _needs_vocab_sharded_probabilistic_warmup(
+    model_runner: GPUModelRunner, prefill_only: bool
+) -> bool:
+    """Whether to warm probabilistic vocab-sharded sampling and rejection.
+
+    `_warmup_kernels` runs `SamplingParams.for_sampler_warmup()` (which falls
+    back to unsharded logits due to logprobs/penalties) and greedy
+    `temperature=0.0` (which keeps logits in model dtype), leaving FP32
+    vocab-sharded sampling/rejection kernels uncompiled.
+    """
+    if prefill_only:
+        return False
+    parallel_config = model_runner.vllm_config.parallel_config
+    if getattr(parallel_config, "enable_vocab_sharded_sampling", False) is not True:
+        return False
+    if hasattr(model_runner, "vocab_shard_info"):
+        return isinstance(model_runner.vocab_shard_info, VocabShardInfo)
+    return True
+
+
+def _warmup_mm_encoder(model_runner: GPUModelRunner) -> bool:
+    """Warm multimodal encoder kernels on single- and multi-item batches.
+
+    Pinned KV caches skip `_maybe_profile_mm_encoder`, and single-item runs
+    miss packed multi-item encoder paths (e.g. `vision_spatial_merge`).
+    """
+    if (
+        getattr(model_runner, "supports_mm_inputs", False) is not True
+        or getattr(model_runner, "is_first_pp_rank", True) is not True
+    ):
+        return False
+    mm_config = getattr(model_runner.model_config, "multimodal_config", None)
+    if mm_config is None or getattr(mm_config, "skip_mm_profiling", False) is True:
+        return False
+    model_state = getattr(model_runner, "model_state", None)
+    if getattr(model_state, "supports_mm_inputs", False) is not True:
+        return False
+    encoder_runner = getattr(model_state, "encoder_runner", None)
+    mm_registry = getattr(model_runner, "mm_registry", None)
+    if encoder_runner is None or mm_registry is None:
+        return False
+
+    vllm_config = model_runner.vllm_config
+    warmed = False
+    with set_current_vllm_config(vllm_config):
+        mm_budget = MultiModalBudget(vllm_config, mm_registry, enable_cache=False)
+        if mm_budget.get_encoder_budget() <= 0 or not mm_budget.mm_max_toks_per_item:
+            return False
+
+        tp_size = getattr(vllm_config.parallel_config, "tensor_parallel_size", 1)
+        model = getattr(model_runner, "model", None)
+        use_dp_encoder = (
+            getattr(mm_config, "mm_encoder_tp_mode", "weights") == "data"
+            and getattr(model, "supports_encoder_tp_data", False) is True
+        ) or getattr(model, "use_data_parallel", False) is True
+        valid_tp = (
+            isinstance(tp_size, int) and not isinstance(tp_size, bool) and tp_size > 1
+        )
+        target_packed = 2 * tp_size if use_dp_encoder and valid_tp else 2
+
+        for modality in mm_budget.mm_max_toks_per_item:
+            max_items = mm_budget.mm_max_items_per_batch.get(modality, 0)
+            if max_items <= 0:
+                continue
+            single_inputs = mm_budget.get_dummy_encoder_profile_inputs(
+                modality, max_items_per_batch=1
+            )
+            if not single_inputs:
+                continue
+            encoder_runner.execute_mm_encoder(single_inputs)
+            warmed = True
+            packed_count = min(target_packed, max_items)
+            if packed_count >= 2:
+                encoder_runner.execute_mm_encoder(single_inputs * packed_count)
+    if warmed:
+        torch.accelerator.synchronize()
+    return warmed
+
+
 @dataclass
 class _Req:
     req_id: str
@@ -168,6 +252,7 @@ class _Req:
     replay_start: int = 0
     drafts: bool = False
     blocks: list[int] = field(default_factory=list)
+    sampling_params: SamplingParams | None = None
 
 
 def run_serving_warmup(
@@ -274,6 +359,43 @@ def run_serving_warmup(
             req.prompt_len + _DECODE_STEPS * n
             for req, n in zip(decodes, plan.decode_lens)
         ] + [req.prompt_len for req in (small, chunked, hit, cold)]
+        if _needs_vocab_sharded_probabilistic_warmup(model_runner, prefill_only):
+            # Cover FP32 vocab-sharded sampling/rejection both without logits
+            # masking (`SKIP_MASKED_BLOCKS=False`) and with top-p/min-p masking
+            # (`SKIP_MASKED_BLOCKS=True`).
+            decode_len = plan.decode_lens[0]
+            use_spec_decode = num_spec_tokens > 0 and decode_len > 1
+            prob_req = _Req(
+                "_serving_warmup_sharded_prob_",
+                prompt_len=2,
+                drafts=use_spec_decode,
+                sampling_params=SamplingParams(
+                    max_tokens=decode_len + 1,
+                    temperature=0.7,
+                ),
+            )
+            filtered_req = _Req(
+                "_serving_warmup_sharded_filtered_",
+                prompt_len=2,
+                drafts=use_spec_decode,
+                sampling_params=SamplingParams(
+                    max_tokens=decode_len + 1,
+                    temperature=0.7,
+                    top_p=0.9,
+                    min_p=0.05,
+                ),
+            )
+            step_sequence.append(([(prob_req, prob_req.prompt_len)], [], cleanup_reqs))
+            if use_spec_decode:
+                step_sequence.append(([], [(prob_req, decode_len)], ()))
+            step_sequence.append(
+                ([(filtered_req, filtered_req.prompt_len)], [], (prob_req,))
+            )
+            if use_spec_decode:
+                step_sequence.append(([], [(filtered_req, decode_len)], ()))
+            cleanup_reqs = (filtered_req,)
+            extra_tokens = prob_req.prompt_len + (decode_len if use_spec_decode else 0)
+            final_tokens.extend([extra_tokens, extra_tokens])
 
     block_count = _warmup_block_counter(model_runner)
     required = [
@@ -318,7 +440,7 @@ def run_serving_warmup(
                     req_id=req.req_id,
                     prompt_token_ids=token_ids,
                     mm_features=[],
-                    sampling_params=sampling_params,
+                    sampling_params=req.sampling_params or sampling_params,
                     pooling_params=None,
                     block_ids=grow(req, req.computed + query),
                     num_computed_tokens=req.computed,
@@ -353,4 +475,5 @@ def run_serving_warmup(
         model_runner.speculator.reset_state()
     if model_runner.kv_block_zeroer is not None:
         model_runner.kv_block_zeroer.zero_block_ids([0])
+    _warmup_mm_encoder(model_runner)
     return True
