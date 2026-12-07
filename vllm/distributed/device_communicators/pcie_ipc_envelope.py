@@ -508,27 +508,31 @@ def broadcast_from_group_rank0(
 
 
 def _next_refinement_row(eligible: list[int], measured: dict[int, bool]) -> int | None:
-    """Return an unmeasured midpoint in `eligible` bracketing a Win/Loss flip."""
+    """Return an unmeasured midpoint in `eligible` bracketing the widest
+    Win/Loss flip so non-monotonic multi-flip curves refine every transition."""
     ordered = sorted(measured.items())
+    best: list[int] = []
     for (lo_r, lo_win), (hi_r, hi_win) in zip(ordered, ordered[1:]):
         if lo_win != hi_win:
             between = [r for r in eligible if lo_r < r < hi_r and r not in measured]
-            if between:
-                return between[len(between) // 2]
-    return None
+            if len(between) > len(best):
+                best = between
+    return best[len(best) // 2] if best else None
 
 
 def _next_codec_refinement_row(
     eligible: list[int], measured: dict[int, str | None]
 ) -> int | None:
-    """Return an unmeasured midpoint bracketing any codec or Win/Loss flip."""
+    """Return an unmeasured midpoint bracketing the widest codec or Win/Loss
+    flip so multi-crossover curves (`bf16 -> int8 -> None`) refine evenly."""
     ordered = sorted(measured.items())
+    best: list[int] = []
     for (lo_r, lo_choice), (hi_r, hi_choice) in zip(ordered, ordered[1:]):
         if lo_choice != hi_choice:
             between = [r for r in eligible if lo_r < r < hi_r and r not in measured]
-            if between:
-                return between[len(between) // 2]
-    return None
+            if len(between) > len(best):
+                best = between
+    return best[len(best) // 2] if best else None
 
 
 def calibrate_pcie_ipc_envelope(

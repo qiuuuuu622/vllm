@@ -2635,8 +2635,11 @@ def test_pcie_ipc_ar_codec_int8_auto_and_fallbacks(monkeypatch, tmp_path) -> Non
     assert kw_i["codec"] == "int8"
     ws_i.tune.assert_called_once()
     assert ws_i.tune.call_args.kwargs["codec"] == "int8"
-    ws_i.prepare.assert_called_once()
-    assert ws_i.prepare.call_args.kwargs["codec"] == "int8"
+    assert [c.kwargs["codec"] for c in ws_i.prepare.call_args_list] == ["bf16", "int8"]
+    ws_i.prepare.reset_mock()
+    comm_i.prepare_for_cudagraph_capture(45, None)
+    assert [c.kwargs["codec"] for c in ws_i.prepare.call_args_list] == ["bf16", "int8"]
+    assert ws_i.prepare.call_args_list[0].args == ([(45, 64), (45, 5120)],)
     assert comm_i.ar_max_rows[5120] == 256
     assert comm_i.should_use(_cuda_proxy(192, 5120)) is True
     assert comm_i.should_use(_cuda_proxy(384, 5120)) is False
@@ -2952,3 +2955,138 @@ def test_all_gather_and_sp_setup_thin_tune_batches_while_refining_dense_envelope
     assert sp_rs_tune == (1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128)
     assert ar.sp_ag_max_rows == 40
     assert ar.rs_max_rows == {5120: 40}
+
+
+def test_explicit_int8_codec_prepares_bf16_for_all_reduce_moe_capture(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """Explicit `VLLM_ALLREDUCE_PCIE_IPC_CODEC=int8` must prepare BF16 launch
+    configs in both `setup()` and `prepare_for_cudagraph_capture()` so
+    `all_reduce_moe` (BF16 STAGED) never fails inside CUDA Graph capture."""
+    monkeypatch.setattr(torch.accelerator, "synchronize", Mock())
+    monkeypatch.setattr(pcie_ipc, "_can_calibrate_against_pynccl", lambda *_: False)
+    monkeypatch.setenv("VLLM_ALLREDUCE_PCIE_IPC_CODEC", "int8")
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
+
+    prepared: dict[str, set[tuple[int, int]]] = {"bf16": set(), "int8": set()}
+    capturing = False
+
+    class _FakeInt8Workspace:
+        SUPPORTED_CODECS = ("bf16", "int8")
+        tune_version = (9, 11)
+        int8_tune_version = 1
+
+        def __init__(self, **kwargs):
+            self.codec = kwargs.get("codec", "bf16")
+
+        def rebind_stream(self) -> None:
+            pass
+
+        def tune(self, widths, *, dtype, tune_group, codec=None) -> None:
+            assert codec == "int8"
+
+        def prepare(self, shapes, *, dtype, codec=None) -> None:
+            eff = codec or self.codec
+            prepared[eff].update((int(r), int(w)) for r, w in shapes)
+
+        def supports(self, inp, *, codec=None) -> bool:
+            return True
+
+        def supports_all_reduce_moe(self, inp) -> bool:
+            return inp.shape[0] <= 48
+
+        def all_reduce_moe(self, routes, weights, route_ids, shared):
+            shape = (int(shared.shape[0]), int(shared.shape[1]))
+            if capturing and shape not in prepared["bf16"]:
+                raise RuntimeError(
+                    f"BF16 launch config for {shape} unresolved during capture"
+                )
+            return shared
+
+    monkeypatch.setattr(
+        pcie_ipc,
+        "flashinfer_comm",
+        SimpleNamespace(PcieIpcAllReduceWorkspace=_FakeInt8Workspace),
+    )
+
+    comm = _uninitialized_comm()
+    comm.world_size = 8
+    comm.device = torch.device("cpu")
+    comm.setup(
+        hidden_dim=5120,
+        dtype=torch.bfloat16,
+        capture_sizes=[8, 16, 32, 64, 128, 256],
+        tune_cache=tmp_path / "pcie_ipc_int8_moe.json",
+    )
+    assert comm.ar_codec == "int8"
+    assert (16, 5120) in prepared["bf16"]
+    assert (16, 5120) in prepared["int8"]
+    assert (45, 5120) not in prepared["bf16"]
+
+    # New capture bucket M=45 (e.g. 15 reqs x 3 spec tokens) is prepared before
+    # CUDA Graph capture, preventing `all_reduce_moe` from crashing on capture.
+    comm.prepare_for_cudagraph_capture(45, None)
+    assert (45, 5120) in prepared["bf16"]
+    assert (45, 5120) in prepared["int8"]
+
+    capturing = True
+    shared = torch.empty((45, 5120), dtype=torch.bfloat16)
+    assert comm.workspace is not None
+    out = comm.workspace.all_reduce_moe(shared, shared, shared, shared)
+    assert out is shared
+
+
+def test_non_monotonic_multi_flip_envelope_refinement() -> None:
+    """Multi-flip curves refine the widest unrefined flip bracket first so a
+    tight early flip cannot starve a wide second transition (e.g. TP8 AG
+    SM-Win -> NCCL-Loss -> CopyEngine-Win)."""
+    from vllm.distributed.device_communicators.pcie_ipc_envelope import (
+        _next_codec_refinement_row,
+        _next_refinement_row,
+    )
+
+    eligible = [
+        1,
+        8,
+        16,
+        24,
+        32,
+        40,
+        48,
+        56,
+        64,
+        80,
+        96,
+        112,
+        128,
+        144,
+        160,
+        176,
+        192,
+        208,
+        224,
+        240,
+        256,
+    ]
+    # Flip 1: (32 Win -> 64 Loss) has 3 unmeasured rows [40, 48, 56].
+    # Flip 2: (128 Loss -> 256 Win) has 7 unmeasured rows [144..240].
+    measured = {1: True, 32: True, 64: False, 128: False, 256: True}
+    first_pick = _next_refinement_row(eligible, measured)
+    assert first_pick == 192  # midpoint of the wider (128, 256) flip bracket
+
+    # After narrowing (128, 256) to [144, 160, 176] (len 3), ties go to the
+    # earlier flip (32, 64) (also len 3), so both transitions get refined.
+    measured[192] = True
+    assert _next_refinement_row(eligible, measured) == 48
+
+    # Codec refinement balances bf16->int8 and int8->None transitions too.
+    codec_measured: dict[int, str | None] = {
+        1: "bf16",
+        32: "bf16",
+        64: "int8",
+        128: "int8",
+        256: None,
+    }
+    assert _next_codec_refinement_row(eligible, codec_measured) == 192
+    codec_measured[192] = "int8"
+    assert _next_codec_refinement_row(eligible, codec_measured) == 48
