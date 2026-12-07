@@ -10,7 +10,10 @@ import torch
 import torch.nn as nn
 
 import vllm.envs as envs
-from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+from vllm.compilation.breakable_cudagraph import (
+    BreakableCUDAGraphCapture,
+    eager_break_during_capture,
+)
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.config.kernel import MEGA_MOE_BACKENDS, NATIVE_MEGA_MOE_BACKENDS
 from vllm.config.kv_transfer import dsv41_encoder_only_boundary_layer
@@ -875,6 +878,32 @@ def maybe_init_gemm_rs(vllm_config: VllmConfig, use_sequence_parallel: bool) -> 
     return True
 
 
+def _resolve_layer_mhc_stream(
+    mhc_stream: torch.cuda.Stream | None,
+    *,
+    ampere_mhc: bool,
+    num_tokens: int,
+    max_tokens: int,
+) -> tuple[torch.cuda.Stream | None, BreakableCUDAGraphCapture | None]:
+    """Return `(active_mhc_stream, active_capture)` for a decoder layer.
+
+    Enables side-stream overlap in FULL graphs and inside active breakable
+    PIECEWISE segments on the CuTe DSL path (`ampere_mhc`), where pending side
+    streams join automatically before any eager break.
+    """
+    capture = BreakableCUDAGraphCapture.current()
+    if mhc_stream is not None and (
+        (
+            in_piecewise_cudagraph()
+            and not (ampere_mhc and capture is not None and capture._capturing)
+        )
+        or not 0 < num_tokens <= max_tokens
+        or not torch.cuda.is_current_stream_capturing()
+    ):
+        return None, capture
+    return mhc_stream, capture
+
+
 class DeepseekV4DecoderLayer(nn.Module):
     def __init__(
         self,
@@ -1204,14 +1233,12 @@ class DeepseekV4DecoderLayer(nn.Module):
             prefetch = None
         if prefetch is not None:
             prefetch.launch("attention")
-        mhc_stream = self.mhc_stream
-        if mhc_stream is not None and (
-            in_piecewise_cudagraph()
-            or not 0 < positions.shape[0] <= self.mhc_overlap_max_tokens
-            or not torch.cuda.is_current_stream_capturing()
-        ):
-            # Use overlap only in FULL graphs; eager warmup initializes Mega mHC.
-            mhc_stream = None
+        mhc_stream, capture = _resolve_layer_mhc_stream(
+            self.mhc_stream,
+            ampere_mhc=self.ampere_mhc,
+            num_tokens=positions.shape[0],
+            max_tokens=self.mhc_overlap_max_tokens,
+        )
         mhc_pre: Callable[
             ..., tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
         ]
@@ -1327,6 +1354,8 @@ class DeepseekV4DecoderLayer(nn.Module):
             )
             if capture_previous_aux:
                 previous_aux = aux
+        if mhc_stream is not None and capture is not None:
+            capture.register_pending_stream(mhc_stream)
 
         if self.token_parallel_step:
             # Every head on the local rows: the output is this rank's shard.
@@ -1344,7 +1373,10 @@ class DeepseekV4DecoderLayer(nn.Module):
                 x = sp_reduce_scatter(x)
 
         if mhc_stream is not None:
-            torch.cuda.current_stream().wait_stream(mhc_stream)
+            if capture is not None:
+                capture.join_pending_stream(mhc_stream)
+            else:
+                torch.cuda.current_stream().wait_stream(mhc_stream)
         if prefetch is not None:
             prefetch.launch("ffn")
         residual, post_mix, res_mix, x, ffn_pre, _ = mhc_shifted_post_pre(
@@ -1367,6 +1399,8 @@ class DeepseekV4DecoderLayer(nn.Module):
             reduce_results=self.fuse_mhc_all_reduce or self.reduce_attn_in_boundary,
             boundary_weight=self.hc_ffn_boundary_weight,
         )
+        if mhc_stream is not None and capture is not None:
+            capture.register_pending_stream(mhc_stream)
         if self.token_parallel_step:
             tp_size = get_tensor_model_parallel_world_size()
             out = self.ffn.forward_token_parallel(
@@ -1393,7 +1427,10 @@ class DeepseekV4DecoderLayer(nn.Module):
         else:
             x = self.ffn(x, input_ids, mega_gate_metadata)
         if mhc_stream is not None:
-            torch.cuda.current_stream().wait_stream(mhc_stream)
+            if capture is not None:
+                capture.join_pending_stream(mhc_stream)
+            else:
+                torch.cuda.current_stream().wait_stream(mhc_stream)
         if prefetch is not None:
             prefetch.join()
         return x, residual, post_mix, res_mix, ffn_pre, previous_aux
