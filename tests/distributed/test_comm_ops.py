@@ -782,7 +782,7 @@ def test_rocm_tp_all_gather_uses_aiter(
 
     aiter_comm = Mock()
     aiter_comm.should_custom_ag.side_effect = lambda inp: inp.nbytes <= 1 << 20
-    aiter_comm.all_gather_unreg.side_effect = gather
+    aiter_comm.custom_all_gather.side_effect = gather
     communicator = CudaCommunicator.__new__(CudaCommunicator)
     communicator.world_size = world_size
     communicator.use_aiter_tp_all_gather = enabled
@@ -802,9 +802,9 @@ def test_rocm_tp_all_gather_uses_aiter(
         inp = inp.t()
     assert torch.equal(communicator.all_gather(inp, dim), gather(inp, dim))
     if aiter_args is None:
-        aiter_comm.all_gather_unreg.assert_not_called()
+        aiter_comm.custom_all_gather.assert_not_called()
     else:
-        (aiter_inp,), kwargs = aiter_comm.all_gather_unreg.call_args
+        (aiter_inp,), kwargs = aiter_comm.custom_all_gather.call_args
         assert (aiter_inp.shape, kwargs["dim"]) == aiter_args
 
 
@@ -844,7 +844,7 @@ def test_rocm_aiter_all_gather_integer_bit_exact_views(
     aiter_comm.should_custom_ag.side_effect = (
         lambda inp: inp.nbytes % 16 == 0 and inp.nbytes <= 1 << 20
     )
-    aiter_comm.all_gather_unreg.side_effect = raw_gather
+    aiter_comm.custom_all_gather.side_effect = raw_gather
     communicator = CudaCommunicator.__new__(CudaCommunicator)
     communicator.world_size = world_size
     communicator.use_aiter_tp_all_gather = True
@@ -873,7 +873,7 @@ def test_rocm_aiter_all_gather_integer_bit_exact_views(
     assert out.dtype == dtype
     assert out.shape == expected.shape
     assert torch.equal(out, expected)
-    (aiter_inp,), kwargs = aiter_comm.all_gather_unreg.call_args
+    (aiter_inp,), kwargs = aiter_comm.custom_all_gather.call_args
     assert aiter_inp.shape == expected_view_shape
     assert aiter_inp.dtype == expected_view_dtype
     assert kwargs["dim"] == (0 if dim == 0 else -1)

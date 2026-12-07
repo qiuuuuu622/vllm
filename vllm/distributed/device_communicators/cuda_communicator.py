@@ -948,7 +948,12 @@ class CudaCommunicator(DeviceCommunicatorBase):
             if orig_dtype.itemsize != view_dtype.itemsize:
                 input_ = input_.view(-1)
             input_ = input_.view(view_dtype)
-        output = aiter_comm.all_gather_unreg(input_, dim=0 if dim == 0 else -1)
+        # Use custom_all_gather so CUDA graph captures bind IPC-registered
+        # inputs (all_gather_reg, eliminating per-call copyBuffer staging)
+        # while eager/warmup calls continue to use all_gather_unreg.
+        output = aiter_comm.custom_all_gather(input_, dim=0 if dim == 0 else -1)
+        if output is None:
+            return None
         if view_dtype is not None:
             output = output.view(orig_dtype)
         return output.view(
