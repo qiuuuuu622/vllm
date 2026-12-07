@@ -2,11 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import math
+from typing import cast
 
 import torch
+import torch.nn.functional as F
 from einops import rearrange
 from torch import nn
 
+import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
@@ -21,6 +24,7 @@ from vllm.model_executor.layers.fusion.quant_activation import (
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
 
@@ -184,6 +188,11 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             bias=False,
             quant_config=self.quant_config,
             prefix=f"{prefix}.f_b_proj",
+        )
+        self._f_b_strided_linear = (
+            isinstance(self.f_b_proj.quant_method, UnquantizedLinearMethod)
+            and self.f_b_proj.bias is None
+            and not self.f_b_proj.gather_output
         )
         self.dt_bias = nn.Parameter(
             torch.empty(self.local_projection_size, dtype=torch.float32)
@@ -355,6 +364,22 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
     def get_input_quant_key(self) -> QuantKey | None:
         return get_input_quant_key(self.in_proj_qkvgfab)
 
+    def _project_f_b(self, f_a: torch.Tensor) -> torch.Tensor:
+        # f_a is a strided [M, head_dim] slice of projected_qkvgfab. On ROCm,
+        # AITER's gemm_a16w16_asm requires contiguous inputs and launches a
+        # ~5.8 us copy kernel at M==8 and M>=96 across all 69 KDA layers.
+        # F.linear dispatches strided hipBLASLt directly without copying.
+        if (
+            self._f_b_strided_linear
+            and not envs.VLLM_BATCH_INVARIANT
+            and f_a.ndim == 2
+            and not f_a.is_contiguous()
+            and f_a.stride(-1) == 1
+            and (f_a.shape[0] == 8 or f_a.shape[0] >= 96)
+        ):
+            return F.linear(f_a, cast(torch.Tensor, self.f_b_proj.weight))
+        return self.f_b_proj(f_a)[0]
+
     def forward(
         self,
         hidden_states: torch.Tensor | QuantizedActivation,
@@ -374,7 +399,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         projected = projected_qkvgfab.split(split_sizes, dim=-1)
         mixed_qkv, g_proj_states, f_a, beta = projected[:4]
 
-        g1 = self.f_b_proj(f_a)[0]
+        g1 = self._project_f_b(f_a)
         beta = beta.unsqueeze(0)
         g1 = rearrange(g1, "n (h d) -> 1 n h d", d=self.head_dim)
         g2 = rearrange(g_proj_states, "... (h d) -> ... h d", d=self.head_dim)

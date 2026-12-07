@@ -806,3 +806,46 @@ def test_kda_block_stride_alignment_for_aiter_decode() -> None:
     assert bpb % 512 == 0
     assert (bpb // 4) % 128 == 0
     assert (bpb - dsa_group.page_size_bytes) / dsa_group.page_size_bytes < 0.001
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "strided", "expect_fast"),
+    [
+        (8, True, True),
+        (96, True, True),
+        (128, True, True),
+        (16, True, False),
+        (64, True, False),
+        (128, False, False),
+    ],
+)
+def test_kda_project_f_b_strided_linear_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+    num_tokens: int,
+    strided: bool,
+    expect_fast: bool,
+) -> None:
+    from unittest.mock import Mock
+
+    from vllm.models.kimi_k3.amd import kda as kda_mod
+
+    monkeypatch.setattr(kda_mod.envs, "VLLM_BATCH_INVARIANT", False)
+    weight = torch.randn(64, 16, dtype=torch.bfloat16)
+    fallback_out = torch.full((num_tokens, 64), 7.0, dtype=torch.bfloat16)
+    f_b_proj = Mock(return_value=(fallback_out, None))
+    f_b_proj.weight = weight
+
+    layer = kda_mod.KimiK3DeltaAttention.__new__(kda_mod.KimiK3DeltaAttention)
+    layer._f_b_strided_linear = True
+    layer.f_b_proj = f_b_proj
+
+    buf = torch.randn(num_tokens, 48, dtype=torch.bfloat16)
+    f_a = buf[:, 16:32] if strided else buf[:, :16].contiguous()
+    out = layer._project_f_b(f_a)
+    if expect_fast:
+        expected = torch.nn.functional.linear(f_a, weight)
+        assert torch.equal(out, expected)
+        f_b_proj.assert_not_called()
+    else:
+        assert out is fallback_out
+        f_b_proj.assert_called_once()
