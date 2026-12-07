@@ -9,6 +9,7 @@ cache. The DeepGEMM-only 32/64 index-head zero padding is dropped: the ROCm
 indexer kernels take the native head count.
 """
 
+import functools
 import math
 from typing import Any, cast
 
@@ -744,16 +745,124 @@ class KimiK3DSAIndexer(nn.Module):
         return indexer_op.forward_hip(hidden_states, q_fp8, index_k, weights)
 
 
+# Kimi K3.1 DSA fused 4-proj shape: 2112 + 1536 + 128 + 32 = 3808, K = 7168.
+# 3808 is only 32-aligned; padding +32 zero rows to 3840 (64/96/128/256-aligned)
+# enables wave-quantized gfx950 FlyDSL HGEMM tiles with zero N-tail.
+_DSA_FUSED_4PROJ_UNPADDED_N = 3808
+_DSA_FUSED_4PROJ_PADDED_N = 3840
+_DSA_FUSED_4PROJ_K = 7168
+_DSA_FUSED_4PROJ_FLYDSL_TILES: tuple[
+    tuple[int, int, int, int, int, int, int, int, int], ...
+] = (
+    # (max_m, block_m, block_n, block_k, stages, split_k, m_waves, n_waves, k_waves)
+    (4, 16, 64, 64, 8, 7, 1, 2, 1),
+    (8, 16, 16, 256, 4, 1, 1, 1, 2),
+    (16, 16, 64, 64, 8, 4, 1, 2, 1),
+    (32, 32, 64, 128, 4, 4, 1, 4, 1),
+    (64, 64, 64, 64, 8, 4, 4, 2, 1),
+    (96, 96, 64, 64, 4, 4, 2, 2, 1),
+    (128, 128, 64, 64, 4, 4, 4, 2, 1),
+    (192, 96, 64, 64, 4, 2, 2, 2, 1),
+    (256, 128, 128, 64, 4, 4, 4, 2, 1),
+)
+
+
+@functools.cache
+def _get_flydsl_hgemm() -> Any:
+    try:
+        from aiter.ops.flydsl.gemm_kernels import flydsl_hgemm
+
+        return flydsl_hgemm
+    except Exception:
+        return None
+
+
+def _select_dsa_fused_4proj_flydsl_tile(
+    m: int,
+) -> tuple[int, int, int, int, int, int, int, int] | None:
+    if m <= 0:
+        return None
+    for max_m, bm, bn, bk, stages, split_k, mw, nw, kw in _DSA_FUSED_4PROJ_FLYDSL_TILES:
+        if m <= max_m:
+            return (bm, bn, bk, stages, split_k, mw, nw, kw)
+    return None
+
+
+def _kimi_dsa_fused_4proj_gemm(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+) -> torch.Tensor:
+    if (
+        hidden_states.is_cuda
+        and hidden_states.ndim == 2
+        and weight.ndim == 2
+        and hidden_states.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and weight.shape == (_DSA_FUSED_4PROJ_PADDED_N, _DSA_FUSED_4PROJ_K)
+        and hidden_states.shape[1] == _DSA_FUSED_4PROJ_K
+        and weight.is_contiguous()
+        and not envs.VLLM_BATCH_INVARIANT
+        and rocm_aiter_ops.is_enabled()
+    ):
+        tile = _select_dsa_fused_4proj_flydsl_tile(hidden_states.shape[0])
+        if tile is not None:
+            from vllm.platforms.rocm import on_gfx950
+
+            if on_gfx950():
+                flydsl_hgemm = _get_flydsl_hgemm()
+                if flydsl_hgemm is not None:
+                    bm, bn, bk, stages, split_k, mw, nw, kw = tile
+                    x = (
+                        hidden_states
+                        if hidden_states.is_contiguous()
+                        else hidden_states.contiguous()
+                    )
+                    return flydsl_hgemm(
+                        x,
+                        weight,
+                        block_m=bm,
+                        block_n=bn,
+                        block_k=bk,
+                        stages=stages,
+                        split_k=split_k,
+                        m_waves=mw,
+                        n_waves=nw,
+                        k_waves=kw,
+                        group_m=0,
+                        policy="ft",
+                    )
+    return F.linear(hidden_states, weight)
+
+
+def _kimi_dsa_fused_4proj_gemm_fake(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+) -> torch.Tensor:
+    return hidden_states.new_empty((hidden_states.shape[0], weight.shape[0]))
+
+
+direct_register_custom_op(
+    op_name="kimi_dsa_fused_4proj_gemm",
+    op_func=_kimi_dsa_fused_4proj_gemm,
+    fake_impl=_kimi_dsa_fused_4proj_gemm_fake,
+)
+
+
 class _KimiK3DSAMLAWrapper(MultiHeadLatentAttentionWrapper):
     """DSA MLA wrapper that fuses the four BF16 `hidden_states` projections
     (`fused_qkv_a_proj`, `g_proj`, `wk_index`, `wv_index`) into one GEMM on
     gfx950, sharing the concatenated weight storage in place via
     `refill_derived` so IPC preload and weight reloads remain intact."""
 
+    _merged_input_weight: torch.Tensor | None = None
+    _merged_input_splits: tuple[int, ...] = ()
+    _merged_input_unpadded_rows: int = 0
+
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
-        self._merged_input_weight: torch.Tensor | None = None
-        self._merged_input_splits: tuple[int, ...] = ()
+        self._merged_input_weight = None
+        self._merged_input_splits = ()
+        self._merged_input_unpadded_rows = 0
 
     @torch.no_grad()
     def process_weights_after_loading(self) -> None:
@@ -771,6 +880,7 @@ class _KimiK3DSAMLAWrapper(MultiHeadLatentAttentionWrapper):
         ):
             self._merged_input_weight = None
             self._merged_input_splits = ()
+            self._merged_input_unpadded_rows = 0
             return
         layers: tuple[nn.Module, ...] = (
             self.fused_qkv_a_proj,
@@ -793,12 +903,27 @@ class _KimiK3DSAMLAWrapper(MultiHeadLatentAttentionWrapper):
             ):
                 self._merged_input_weight = None
                 self._merged_input_splits = ()
+                self._merged_input_unpadded_rows = 0
                 return
             weights.append(weight)
+        cat_weights = torch.cat(weights, dim=0)
+        unpadded_rows = int(cat_weights.shape[0])
+        if (
+            unpadded_rows == _DSA_FUSED_4PROJ_UNPADDED_N
+            and self.hidden_size == _DSA_FUSED_4PROJ_K
+        ):
+            pad_rows = _DSA_FUSED_4PROJ_PADDED_N - unpadded_rows
+            cat_weights = torch.cat(
+                (
+                    cat_weights,
+                    cat_weights.new_zeros((pad_rows, self.hidden_size)),
+                ),
+                dim=0,
+            )
         merged = refill_derived(
             self,
             "_merged_input_weight",
-            torch.cat(weights, dim=0),
+            cat_weights,
         )
         start = 0
         splits: list[int] = []
@@ -808,6 +933,7 @@ class _KimiK3DSAMLAWrapper(MultiHeadLatentAttentionWrapper):
             splits.append(rows)
             start += rows
         self._merged_input_splits = tuple(splits)
+        self._merged_input_unpadded_rows = unpadded_rows
 
     def forward(
         self,
@@ -831,7 +957,16 @@ class _KimiK3DSAMLAWrapper(MultiHeadLatentAttentionWrapper):
                 skip_o_proj=skip_o_proj,
             )
 
-        merged_out = F.linear(hidden_states, self._merged_input_weight)
+        merged_out = (
+            torch.ops.vllm.kimi_dsa_fused_4proj_gemm(
+                hidden_states, self._merged_input_weight
+            )
+            if hidden_states.is_cuda
+            else F.linear(hidden_states, self._merged_input_weight)
+        )
+        unpadded_rows = self._merged_input_unpadded_rows
+        if unpadded_rows and merged_out.shape[-1] != unpadded_rows:
+            merged_out = merged_out[:, :unpadded_rows]
         qkv_lora, g_out, index_k_raw, index_v = merged_out.split(
             self._merged_input_splits, dim=-1
         )
