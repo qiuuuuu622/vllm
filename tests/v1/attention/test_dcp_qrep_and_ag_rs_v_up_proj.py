@@ -2604,6 +2604,7 @@ def test_mla_process_weights_preprocessed_restores_dcp_weights(
 
     attn.process_weights_after_loading()
 
+    assert attn.dcp_manager is not None
     assert attn.dcp_manager.device == w_uv.device
     assert attn.W_UK_T_dcp_qrep is not None
     assert attn.W_UK_T_dcp_qrep.shape == (2 * dcp_world, 3, 4)
