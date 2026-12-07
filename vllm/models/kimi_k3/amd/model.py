@@ -43,6 +43,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.configs.kimi_k3 import KimiK3Config
 
 from ..common.dsa_cache import packed_dsa_block_size
+from ..nvidia.gqa_draft import GQADraftKVCacheGrouping
 from ..common.mm_preprocess import (
     KimiK3DummyInputsBuilder,
     KimiK3MultiModalProcessor,
@@ -66,6 +67,7 @@ class KimiK3ForConditionalGeneration(
     SupportsEagle3,
     HasInnerState,
     IsHybrid,
+    GQADraftKVCacheGrouping,
 ):
     """Kimi-K3 model with Kimi-K2.5 vision and KimiLinear text."""
 
@@ -231,6 +233,11 @@ class KimiK3ForConditionalGeneration(
 
     def compute_logits(self, hidden_states: torch.Tensor, **kwargs) -> torch.Tensor:
         return self.language_model.compute_logits(hidden_states)
+
+    def compute_logits_local(
+        self, hidden_states: torch.Tensor, **kwargs
+    ) -> torch.Tensor:
+        return self.language_model.compute_logits_local(hidden_states)
 
     def get_model_state_cls(self) -> type:
         return self.language_model.get_model_state_cls()
