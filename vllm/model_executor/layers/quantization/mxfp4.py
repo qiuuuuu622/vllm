@@ -533,7 +533,16 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
 
     @property
     def supports_pre_processed_weights(self) -> bool:  # type: ignore[override]
-        return self.mxfp4_backend in self._PRE_PROCESSED_BACKENDS
+        if self.mxfp4_backend in self._PRE_PROCESSED_BACKENDS:
+            return True
+        if (
+            self.mxfp4_backend == Mxfp4MoeBackend.AITER_MXFP4_BF16
+            and current_platform.is_rocm()
+        ):
+            from vllm.platforms.rocm import on_gfx1250
+
+            return not on_gfx1250()
+        return False
 
     def __init__(self, moe: FusedMoEConfig, activation_key: QuantKey | None = None):
         super().__init__(moe)
@@ -889,8 +898,8 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         if is_weights_pre_processed():
             if not self.supports_pre_processed_weights:
                 raise RuntimeError(
-                    "pre-processed weights require FLASHINFER_TRTLLM_MXFP4_MXFP8 or "
-                    f"HUMMING moe backend, got {self.mxfp4_backend}"
+                    "pre-processed weights are not supported for moe backend "
+                    f"{self.mxfp4_backend}"
                 )
             prepare_pre_processed_mxfp4_moe_layer(
                 self.mxfp4_backend,
