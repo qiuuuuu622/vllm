@@ -5,9 +5,11 @@ import ctypes
 import dataclasses
 import functools
 import importlib
+import inspect
 import itertools
 import logging
 import os
+import tempfile
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
@@ -380,6 +382,149 @@ def _validate_rocm_aiter_fused_moe_shared_expert_args(
     return has_shared_expert
 
 
+_KIMIK3_SITUV2_M128_FMOE_CSV_HEADER = (
+    "gfx,cu_num,token,model_dim,inter_dim,expert,topk,shared_expert_id,"
+    "act_type,dtype,q_dtype_a,q_dtype_w,q_type,use_g1u1,doweight_stage1,"
+    "hidden_pad,intermediate_pad,gate_mode,block_m,ksplit,"
+    "kernelName1,kernelName2\n"
+)
+# AITER's kimik3_a4w4_tuned_fmoe.csv selects block_m=32 at token=128 because it
+# scores stage1+stage2 without the separate ~12 us fused_mx_quant_moe_sort
+# kernel. For M in (64, 128] (bucketed to 128), E=896, topk=16, inter=384,
+# hidden=3584, block_m=16 with inline BF16->MXFP4 quantization eliminates the
+# separate quant kernel and cuts end-to-end MoE latency by ~18-25 us/layer.
+_KIMIK3_SITUV2_M128_FMOE_CSV_ROW = (
+    "gfx950,256,128,3584,384,896,16,895,ActivationType.Situv2,torch.bfloat16,"
+    "torch.float4_e2m1fn_x2,torch.float4_e2m1fn_x2,QuantType.per_1x32,"
+    "1,0,0,0,GateMode.SEPARATED,16,0,"
+    "flydsl_mxmoe_g1_a4w4_16x256x256_f16in_hpf_nt_situv2_xcd2,"
+    "flydsl_moe2_layout_afp4_wfp4_bf16_t16x256x128_atomic_nt_sbm16\n"
+)
+
+
+@functools.cache
+def _get_aiter_cu_num() -> int:
+    try:
+        from aiter.jit.utils.chip_info import get_cu_num
+
+        return int(get_cu_num())
+    except Exception:
+        return 0
+
+
+@functools.cache
+def _aiter_fused_moe_impl_supports_config_file() -> bool:
+    try:
+        from aiter.fused_moe import _fused_moe_impl
+
+        return "_metadata_config_file" in inspect.signature(_fused_moe_impl).parameters
+    except Exception:
+        return False
+
+
+@functools.cache
+def _kimik3_situv2_m128_config_file() -> str:
+    tmp_dir = tempfile.gettempdir()
+    target = os.path.join(tmp_dir, "vllm_kimik3_situv2_m128_bm16_fmoe.csv")
+    content = _KIMIK3_SITUV2_M128_FMOE_CSV_HEADER + _KIMIK3_SITUV2_M128_FMOE_CSV_ROW
+    fd, tmp_path = tempfile.mkstemp(prefix=".vllm_fmoe_", suffix=".csv", dir=tmp_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.replace(tmp_path, target)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_path)
+        raise
+    return target
+
+
+def _should_use_kimik3_situv2_m128_override(
+    hidden_states: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    topk_ids: torch.Tensor,
+    *,
+    has_shared_expert: bool,
+    expert_mask: torch.Tensor | None,
+    activation: Any,
+    quant_type: Any,
+    doweight_stage1: bool,
+    w1_scale: torch.Tensor | None,
+    w2_scale: torch.Tensor | None,
+    a1_scale: torch.Tensor | None,
+    a2_scale: torch.Tensor | None,
+    num_local_tokens: torch.Tensor | None,
+    output_dtype: torch.dtype | None,
+    hidden_pad: int,
+    intermediate_pad: int,
+    gate_mode: str,
+    bias1: torch.Tensor | None,
+    bias2: torch.Tensor | None,
+    q_dtype_a: torch.dtype | None,
+) -> bool:
+    if (
+        has_shared_expert
+        or expert_mask is not None
+        or doweight_stage1
+        or w1_scale is None
+        or w2_scale is None
+        or a1_scale is not None
+        or a2_scale is not None
+        or num_local_tokens is not None
+        or bias1 is not None
+        or bias2 is not None
+        or hidden_pad != 0
+        or intermediate_pad != 0
+        or envs.VLLM_BATCH_INVARIANT
+        or os.environ.get("AITER_CONFIG_FMOE")
+        or os.environ.get("AITER_SITUV2_A4W4_FP8_INTER", "0") == "1"
+    ):
+        return False
+
+    fp4x2 = getattr(torch, "float4_e2m1fn_x2", None)
+    if (
+        fp4x2 is None
+        or hidden_states.dtype != torch.bfloat16
+        or output_dtype not in (None, torch.bfloat16)
+        or not (64 < hidden_states.shape[0] <= 128)
+        or w1.dtype != fp4x2
+        or w2.dtype != fp4x2
+        or w1.shape != (896, 768, 1792)
+        or w2.shape != (896, 3584, 192)
+        or topk_ids.ndim != 2
+        or topk_ids.shape[1] != 16
+    ):
+        return False
+
+    effective_gate_mode = gate_mode or "separated"
+    if effective_gate_mode != "separated":
+        return False
+
+    is_a4w4 = q_dtype_a == fp4x2 or (
+        q_dtype_a is None
+        and os.environ.get("AITER_SITUV2_A4W4", "0") == "1"
+        and os.environ.get("AITER_SITUV2_A8W4", "0") != "1"
+    )
+    if not is_a4w4:
+        return False
+
+    from aiter import ActivationType, QuantType
+    from vllm.platforms.rocm import on_gfx950
+
+    situv2 = getattr(ActivationType, "Situv2", None)
+    per_1x32 = getattr(QuantType, "per_1x32", None)
+    return (
+        situv2 is not None
+        and activation == situv2
+        and per_1x32 is not None
+        and quant_type == per_1x32
+        and on_gfx950()
+        and _get_aiter_cu_num() == 256
+        and _aiter_fused_moe_impl_supports_config_file()
+    )
+
+
 def _rocm_aiter_fused_moe_impl(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -420,11 +565,69 @@ def _rocm_aiter_fused_moe_impl(
         shared_expert_id,
     )
 
+    import aiter.fused_moe as aiter_fused_moe
     from aiter import ActivationType, QuantType
-    from aiter.fused_moe import fused_moe
 
     activation = ActivationType(activation_method)
     quant_type = QuantType(quant_method)
+
+    if _should_use_kimik3_situv2_m128_override(
+        hidden_states,
+        w1,
+        w2,
+        topk_ids,
+        has_shared_expert=has_shared_expert,
+        expert_mask=expert_mask,
+        activation=activation,
+        quant_type=quant_type,
+        doweight_stage1=doweight_stage1,
+        w1_scale=w1_scale,
+        w2_scale=w2_scale,
+        a1_scale=a1_scale,
+        a2_scale=a2_scale,
+        num_local_tokens=num_local_tokens,
+        output_dtype=output_dtype,
+        hidden_pad=hidden_pad,
+        intermediate_pad=intermediate_pad,
+        gate_mode=gate_mode,
+        bias1=bias1,
+        bias2=bias2,
+        q_dtype_a=q_dtype_a,
+    ):
+        pop_presorted_moe = getattr(aiter_fused_moe, "pop_presorted_moe", None)
+        try:
+            return aiter_fused_moe._fused_moe_impl(
+                hidden_states=hidden_states,
+                w1=w1,
+                w2=w2,
+                topk_weight=topk_weight,
+                topk_ids=topk_ids,
+                expert_mask=expert_mask,
+                activation=activation.value,
+                quant_type=quant_type.value,
+                doweight_stage1=doweight_stage1,
+                w1_scale=w1_scale,
+                w2_scale=w2_scale,
+                a1_scale=a1_scale,
+                a2_scale=a2_scale,
+                block_size_M=-1,
+                num_local_tokens=num_local_tokens,
+                moe_sorting_dispatch_policy=moe_sorting_dispatch_policy,
+                dtype=output_dtype,
+                hidden_pad=hidden_pad,
+                intermediate_pad=intermediate_pad,
+                bias1=bias1,
+                bias2=bias2,
+                swiglu_limit=swiglu_limit,
+                beta=beta,
+                linear_beta=linear_beta,
+                gate_mode=gate_mode or "separated",
+                quant_dtype_a=q_dtype_a,
+                _metadata_config_file=_kimik3_situv2_m128_config_file(),
+            )
+        finally:
+            if pop_presorted_moe is not None:
+                pop_presorted_moe()
 
     extra_kwargs: dict = {}
     if gate_mode and rocm_aiter_ops.fused_moe_supports_gate_mode():
@@ -452,7 +655,7 @@ def _rocm_aiter_fused_moe_impl(
         # accept it.
         extra_kwargs["quant_dtype_a"] = q_dtype_a
 
-    return fused_moe(
+    return aiter_fused_moe.fused_moe(
         hidden_states,
         w1,
         w2,
