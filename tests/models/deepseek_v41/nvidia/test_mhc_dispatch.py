@@ -98,6 +98,7 @@ def test_sm12x_shifted_post_pre_dispatch_across_threshold(
     monkeypatch.setattr(mhc, "_all_reduce_mhc", None)
     monkeypatch.setattr(mhc, "_ampere_all_reduce", None)
     monkeypatch.setattr(mhc, "can_use_mega_mhc", lambda *a, **k: False)
+    monkeypatch.setattr(mhc, "is_deep_gemm_supported", lambda: False)
     monkeypatch.setattr(
         ampere_mhc,
         "mhc_post_pre",
@@ -132,6 +133,69 @@ def test_sm12x_shifted_post_pre_dispatch_across_threshold(
         [("cute", side)] if rows <= mhc.SM12X_MHC_MAX_TOKENS else [("tilelang", None)]
     )
     assert calls == expected
+
+
+@pytest.mark.parametrize(
+    ("cap", "deep_gemm", "rows", "has_norm", "expected"),
+    [
+        (120, True, 512, True, "tilelang"),
+        (120, True, 1024, True, "sm12x_prefill"),
+        (120, True, 1438, True, "sm12x_prefill"),
+        (120, False, 1438, True, "tilelang"),
+        (120, True, 1438, False, "tilelang"),
+        (120, True, 256, True, "cute"),
+        (90, True, 1438, True, "tilelang"),
+        (100, True, 1438, True, "tilelang"),
+    ],
+)
+def test_sm12x_prefill_shifted_post_pre_dispatch(
+    capability, monkeypatch, cap, deep_gemm, rows, has_norm, expected
+):
+    """Above `SM12X_MHC_MAX_TOKENS` on SM12x with DeepGEMM and a norm weight,
+    `mhc_shifted_post_pre` routes to `_sm12x_prefill_shifted_post_pre`
+    (`PostCollapse` + `tf32_hc_prenorm_gemm` + `StatsFinish`)."""
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import (
+        mhc as ampere_mhc,
+    )
+
+    capability(cap)
+    calls: list[str] = []
+    monkeypatch.setattr(mhc, "_all_reduce_mhc", None)
+    monkeypatch.setattr(mhc, "_ampere_all_reduce", None)
+    monkeypatch.setattr(mhc, "can_use_mega_mhc", lambda *a, **k: False)
+    monkeypatch.setattr(mhc, "is_deep_gemm_supported", lambda: deep_gemm)
+    monkeypatch.setattr(
+        ampere_mhc, "mhc_post_pre", lambda *a, **k: calls.append("cute")
+    )
+    monkeypatch.setattr(
+        mhc,
+        "_sm12x_prefill_shifted_post_pre",
+        lambda *a, **k: calls.append("sm12x_prefill"),
+    )
+    monkeypatch.setattr(
+        mhc,
+        "mhc_fused_post_pre_delayed_tilelang",
+        lambda *a, **k: calls.append("tilelang"),
+    )
+    mhc.mhc_shifted_post_pre(
+        torch.zeros(rows, 5120),
+        torch.zeros(rows, 4, 5120),
+        torch.zeros(rows, 4, 1),
+        torch.zeros(rows, 4, 4),
+        None,
+        None,
+        None,
+        1e-20,
+        1e-6,
+        1e-6,
+        2.0,
+        20,
+        pre_mix=torch.zeros(rows, 4),
+        norm_weight=torch.ones(5120) if has_norm else None,
+        stream=None,
+        reduce_results=False,
+    )
+    assert calls == [expected]
 
 
 @pytest.mark.parametrize(
@@ -517,3 +581,41 @@ def test_defer_moe_finalize(monkeypatch, sm12x):
     model.defer_moe_finalize(layers, layers[4], fuse_mhc_all_reduce=not sm12x)
     own = [True] if sm12x else []
     assert [lyr.ffn.calls for lyr in layers] == [own, own, [False], own, [False], own]
+
+
+@pytest.mark.parametrize(
+    ("piecewise", "has_capture", "capturing", "ampere_mhc", "tokens", "expect_active"),
+    [
+        # FULL CUDA graph capture: always active within max_tokens.
+        (False, False, True, True, 128, True),
+        (False, False, True, False, 16, True),
+        # Breakable PIECEWISE capture (DecoderReplayLayers L20..L39): active
+        # for CuTe DSL mHC within max_tokens, disabled off-ampere or non-breakable.
+        (True, True, True, True, 256, True),
+        (True, True, True, True, 257, False),
+        (True, True, True, False, 16, False),
+        (True, False, True, True, 256, False),
+        # Eager / non-capturing: always disabled.
+        (True, True, False, True, 256, False),
+        (False, False, False, True, 128, False),
+    ],
+)
+def test_resolve_layer_mhc_stream_breakable_piecewise(
+    monkeypatch, piecewise, has_capture, capturing, ampere_mhc, tokens, expect_active
+):
+    from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
+    from vllm.models.deepseek_v41.nvidia import model
+
+    side = object()
+    fake_cap = SimpleNamespace(_capturing=capturing) if has_capture else None
+    monkeypatch.setattr(model, "in_piecewise_cudagraph", lambda: piecewise)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    monkeypatch.setattr(BreakableCUDAGraphCapture, "current", lambda: fake_cap)
+    got_stream, got_cap = model._resolve_layer_mhc_stream(
+        side,  # type: ignore[arg-type]
+        ampere_mhc=ampere_mhc,
+        num_tokens=tokens,
+        max_tokens=256 if ampere_mhc else 16,
+    )
+    assert got_cap is fake_cap
+    assert got_stream is (side if expect_active else None)

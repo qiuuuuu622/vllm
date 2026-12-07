@@ -163,6 +163,28 @@ class BreakableCUDAGraphCapture:
         self._num_eager_breaks: int = 0
         self._current_graph: torch.cuda.CUDAGraph | None = None
         self._capturing: bool = False
+        self._pending_streams: list[torch.cuda.Stream] = []
+
+    def register_pending_stream(self, stream: torch.cuda.Stream) -> None:
+        """Track a side stream forked during the current capture segment so it
+        is joined back into the capturing stream before any eager break or
+        segment end."""
+        if stream not in self._pending_streams:
+            self._pending_streams.append(stream)
+
+    def join_pending_stream(self, stream: torch.cuda.Stream) -> None:
+        """Join `stream` into the current stream if still pending."""
+        if stream in self._pending_streams:
+            self._pending_streams.remove(stream)
+            torch.cuda.current_stream().wait_stream(stream)
+
+    def _join_all_pending_streams(self) -> None:
+        if not self._pending_streams:
+            return
+        current = torch.cuda.current_stream()
+        for stream in self._pending_streams:
+            current.wait_stream(stream)
+        self._pending_streams.clear()
 
     # --- context manager protocol ----------------------------------------
 
@@ -177,6 +199,7 @@ class BreakableCUDAGraphCapture:
         try:
             self._end_segment()
         finally:
+            self._pending_streams.clear()
             BreakableCUDAGraphCapture._tls.active = None
 
     # --- segment management ----------------------------------------------
@@ -194,6 +217,7 @@ class BreakableCUDAGraphCapture:
     def _end_segment(self) -> None:
         if not self._capturing:
             return
+        self._join_all_pending_streams()
         assert self._current_graph is not None
         self._current_graph.capture_end()
         self.segments.append(self._current_graph.replay)

@@ -157,6 +157,204 @@ def ampere_projection_splits() -> tuple[int, ...]:
     return (SPLITS,)
 
 
+# Minimum token count where SM12x fused CuTe DSL `PostCollapse` + DeepGEMM +
+# `StatsFinish` beats TileLang on RTX PRO 6000 (measured: TileLang leads at
+# M=512; fused CuTe DSL wins -4%..-12% at M=1024..2048 and -35% at M=4096 when
+# chunked to stay L2-resident).
+SM12X_PREFILL_MHC_MIN_TOKENS = 1024
+SM12X_PREFILL_MHC_CHUNK_THRESHOLD = 2048
+SM12X_PREFILL_MHC_CHUNK_ROWS = 1024
+
+
+def _sm12x_prefill_mhc(
+    residual: torch.Tensor, norm_weight: torch.Tensor | None
+) -> bool:
+    """Whether a large (>= `SM12X_PREFILL_MHC_MIN_TOKENS`) SM12x boundary runs
+    the fused CuTe DSL `PostCollapse` + DeepGEMM split-K projection +
+    `StatsFinish` path instead of separate TileLang post + TileLang
+    collapse/norm."""
+    if (
+        norm_weight is None
+        or residual.shape[0] < SM12X_PREFILL_MHC_MIN_TOKENS
+        or not current_platform.is_cuda()
+        or not current_platform.is_device_capability_family(120)
+        or not is_deep_gemm_supported()
+    ):
+        return False
+    from ..specialized_decode.ampere.mhc import supports_post_collapse
+
+    return supports_post_collapse(residual.shape[-1], residual.shape[1])
+
+
+def _sm12x_prefill_shifted_post_pre_chunk(
+    x_c: torch.Tensor,
+    residual_c: torch.Tensor,
+    post_c: torch.Tensor,
+    comb_c: torch.Tensor,
+    fn: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    rms_eps: float,
+    hc_pre_eps: float,
+    hc_sinkhorn_eps: float,
+    hc_post_mult_value: float,
+    sinkhorn_repeat: int,
+    pre_c: torch.Tensor | None,
+    norm_w: torch.Tensor,
+    norm_eps: float,
+    capture_aux: bool,
+) -> tuple[
+    torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
+]:
+    from vllm.model_executor.kernels.mhc.warmup import compute_mhc_pre_num_splits
+    from vllm.utils.deep_gemm import tf32_hc_prenorm_gemm
+
+    from ..specialized_decode.ampere.mhc import mhc_post_collapse, mhc_stats_finish
+
+    num_tokens, hc_mult, hidden_size = residual_c.shape
+    input_size = hc_mult * hidden_size
+    mix_size = hc_mult * (hc_mult + 2)
+    residual_cur, layer_input, aux = mhc_post_collapse(
+        x_c,
+        residual_c,
+        post_c,
+        comb_c,
+        pre_c,
+        norm_w,
+        norm_eps,
+        write_aux=capture_aux,
+        vecs_per_thread=2,
+    )
+    n_splits = compute_mhc_pre_num_splits(input_size, num_tokens)
+    mixes = torch.empty(
+        (n_splits, num_tokens, mix_size), dtype=torch.float32, device=residual_c.device
+    )
+    sqrsum = torch.empty(
+        (n_splits, num_tokens), dtype=torch.float32, device=residual_c.device
+    )
+    tf32_hc_prenorm_gemm(
+        residual_cur.view(num_tokens, input_size), fn, mixes, sqrsum, n_splits
+    )
+    post, comb, next_pre = mhc_stats_finish(
+        mixes,
+        sqrsum,
+        hc_scale,
+        hc_base,
+        rms_eps,
+        hc_pre_eps,
+        hc_sinkhorn_eps,
+        hc_post_mult_value,
+        sinkhorn_repeat,
+        rms_numel=input_size,
+    )
+    return residual_cur, post.unsqueeze(-1), comb, layer_input, next_pre, aux
+
+
+def _sm12x_prefill_shifted_post_pre(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    post_layer_mix: torch.Tensor,
+    comb_res_mix: torch.Tensor,
+    fn: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    rms_eps: float,
+    hc_pre_eps: float,
+    hc_sinkhorn_eps: float,
+    hc_post_mult_value: float,
+    sinkhorn_repeat: int,
+    pre_mix: torch.Tensor | None,
+    norm_weight: torch.Tensor,
+    norm_eps: float,
+    capture_aux: bool = False,
+) -> tuple[
+    torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
+]:
+    """SM12x prefill shifted post/pre: fuse post-mix, collapse, aux mean, and
+    RMSNorm into CuTe DSL `PostCollapse` (`vecs_per_thread=2`), then run
+    DeepGEMM's split-K projection and CuTe DSL `StatsFinish`. Above
+    `SM12X_PREFILL_MHC_CHUNK_THRESHOLD`, processes `SM12X_PREFILL_MHC_CHUNK_ROWS`
+    slices so `residual_cur` stays L2-resident between `PostCollapse` and
+    DeepGEMM (-35% at M=4096)."""
+    num_tokens, hc_mult, hidden_size = residual.shape
+    x_c = x.contiguous()
+    residual_c = residual.contiguous()
+    post_c = post_layer_mix.reshape(num_tokens, hc_mult).contiguous()
+    comb_c = comb_res_mix.contiguous()
+    pre_c = pre_mix.contiguous() if pre_mix is not None else None
+    norm_w = norm_weight.contiguous()
+
+    if num_tokens <= SM12X_PREFILL_MHC_CHUNK_THRESHOLD:
+        return _sm12x_prefill_shifted_post_pre_chunk(
+            x_c,
+            residual_c,
+            post_c,
+            comb_c,
+            fn,
+            hc_scale,
+            hc_base,
+            rms_eps,
+            hc_pre_eps,
+            hc_sinkhorn_eps,
+            hc_post_mult_value,
+            sinkhorn_repeat,
+            pre_c,
+            norm_w,
+            norm_eps,
+            capture_aux,
+        )
+
+    residual_out = torch.empty_like(residual_c)
+    post_out = torch.empty(
+        (num_tokens, hc_mult, 1), dtype=torch.float32, device=residual.device
+    )
+    comb_out = torch.empty(
+        (num_tokens, hc_mult, hc_mult), dtype=torch.float32, device=residual.device
+    )
+    layer_out = torch.empty(
+        (num_tokens, hidden_size), dtype=residual_c.dtype, device=residual.device
+    )
+    pre_out = torch.empty(
+        (num_tokens, hc_mult), dtype=torch.float32, device=residual.device
+    )
+    aux_out = (
+        torch.empty(
+            (num_tokens, hidden_size), dtype=residual_c.dtype, device=residual.device
+        )
+        if capture_aux
+        else residual_c.new_empty(0, hidden_size)
+    )
+    chunk = SM12X_PREFILL_MHC_CHUNK_ROWS
+    for start in range(0, num_tokens, chunk):
+        end = min(start + chunk, num_tokens)
+        rc, pc, cc, lc, prc, ac = _sm12x_prefill_shifted_post_pre_chunk(
+            x_c[start:end],
+            residual_c[start:end],
+            post_c[start:end],
+            comb_c[start:end],
+            fn,
+            hc_scale,
+            hc_base,
+            rms_eps,
+            hc_pre_eps,
+            hc_sinkhorn_eps,
+            hc_post_mult_value,
+            sinkhorn_repeat,
+            pre_c[start:end] if pre_c is not None else None,
+            norm_w,
+            norm_eps,
+            capture_aux,
+        )
+        residual_out[start:end].copy_(rc)
+        post_out[start:end].copy_(pc)
+        comb_out[start:end].copy_(cc)
+        layer_out[start:end].copy_(lc)
+        pre_out[start:end].copy_(prc)
+        if capture_aux:
+            aux_out[start:end].copy_(ac)
+    return residual_out, post_out, comb_out, layer_out, pre_out, aux_out
+
+
 def _split_projection(
     residual: torch.Tensor, width: int, norm_weight: torch.Tensor | None
 ) -> bool:
@@ -911,6 +1109,27 @@ def mhc_shifted_post_pre(
         if outputs is None:
             outputs = mhc_shifted_post_pre_deep_gemm(*args)
         return *outputs, x.new_empty(0, x.shape[1])
+
+    if _sm12x_prefill_mhc(residual, norm_weight):
+        assert norm_weight is not None
+        return _sm12x_prefill_shifted_post_pre(
+            x,
+            residual,
+            post_layer_mix,
+            comb_res_mix,
+            fn,
+            hc_scale,
+            hc_base,
+            rms_eps,
+            hc_pre_eps,
+            hc_sinkhorn_eps,
+            hc_post_mult_value,
+            sinkhorn_repeat,
+            pre_mix,
+            norm_weight,
+            norm_eps,
+            capture_aux,
+        )
 
     return mhc_fused_post_pre_delayed_tilelang(
         x,

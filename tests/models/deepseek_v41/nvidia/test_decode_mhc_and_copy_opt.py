@@ -122,16 +122,14 @@ def test_uses_mma_dispatch_and_geometry(
 @pytest.mark.parametrize(
     ("cap", "cuda", "num_sms", "hidden", "expected_slice"),
     [
-        # High-SM SM12x GPUs: RTX PRO 6000 (188), 6000D (156), 5090 (170).
-        (120, True, 188, 5120, 64),
-        (120, True, 156, 5120, 64),
-        (120, True, 170, 5120, 64),
-        (121, True, 188, 5120, 64),
-        (120, True, 188, 4096, 64),
-        (120, True, 188, 7168, 64),
-        # 6000D (156 SMs) with hidden=7168: 112 + 48 > 156 -> keep 128-col slice.
+        # High-SM SM12x GPUs use 128-col slices paired with 2D row-tile grids.
+        (120, True, 188, 5120, 128),
+        (120, True, 156, 5120, 128),
+        (120, True, 170, 5120, 128),
+        (121, True, 188, 5120, 128),
+        (120, True, 188, 4096, 128),
+        (120, True, 188, 7168, 128),
         (120, True, 156, 7168, 128),
-        # Smaller SM12x GPU (84 SMs): 80 + 48 > 84 -> keep 128-col slice.
         (120, True, 84, 5120, 128),
         # SM80 A100 (108 SMs) and non-CUDA keep 128-col slice.
         (80, True, 108, 5120, 128),
@@ -175,7 +173,7 @@ def test_mma_slice_selection_and_geometry(
 
 @pytest.mark.parametrize(
     ("cap", "num_sms", "expected_slice", "expected_ctas"),
-    [(120, 188, 64, 80), (80, 108, 128, 40)],
+    [(120, 188, 128, 40), (80, 108, 128, 40)],
 )
 def test_prepare_and_mhc_coefficients_slice_plumbing(
     monkeypatch, cap, num_sms, expected_slice, expected_ctas
@@ -197,6 +195,8 @@ def test_prepare_and_mhc_coefficients_slice_plumbing(
         lambda device=0: SimpleNamespace(multi_processor_count=num_sms),
     )
     compiled_mma: list[tuple[int, int, bool, int]] = []
+    compiled_stats: list[int] = []
+    launched_m_tiles: list[int] = []
     launched_partials: list[tuple[int, ...]] = []
     orig_empty = torch.empty
 
@@ -208,13 +208,22 @@ def test_prepare_and_mhc_coefficients_slice_plumbing(
 
     def fake_mma_kernel(dev, hidden, has_post, slice_cols=mhc_mod.MMA_SLICE):
         compiled_mma.append((dev, hidden, has_post, slice_cols))
+
+        def _launch(*args):
+            launched_m_tiles.append(int(args[13]))
+
+        return _launch
+
+    def fake_stats_kernel(dev):
+        compiled_stats.append(dev)
         return lambda *args: None
 
     monkeypatch.setattr(mhc_mod, "_counters", lambda dev: torch.zeros(16))
     monkeypatch.setattr(mhc_mod, "_select_first_stream", lambda dev: torch.zeros(4))
-    monkeypatch.setattr(mhc_mod, "_post_collapse_kernel", lambda *a: None)
+    monkeypatch.setattr(mhc_mod, "_post_collapse_kernel", lambda *a, **k: None)
     monkeypatch.setattr(mhc_mod, "_coefficients_kernel", lambda *a: lambda *b: None)
     monkeypatch.setattr(mhc_mod, "_coefficients_mma_kernel", fake_mma_kernel)
+    monkeypatch.setattr(mhc_mod, "_stats_finish_kernel", fake_stats_kernel)
     monkeypatch.setattr(mhc_mod, "current_cu_stream", lambda: 0)
     monkeypatch.setattr(torch, "empty", spy_empty)
 
@@ -225,6 +234,7 @@ def test_prepare_and_mhc_coefficients_slice_plumbing(
             (0, hidden, True, expected_slice),
             (0, hidden, False, expected_slice),
         ]
+        assert compiled_stats == ([0] if cap == 120 else [])
 
         compiled_mma.clear()
         fn = torch.zeros(24, 4 * hidden, dtype=torch.float32)
@@ -249,6 +259,7 @@ def test_prepare_and_mhc_coefficients_slice_plumbing(
             (None, hidden, False, expected_slice),
             (None, hidden, False, expected_slice),
         ]
+        assert launched_m_tiles == ([3, 4, 8] if cap == 120 else [1, 1, 1])
         assert launched_partials == [
             (3, expected_ctas, 16, 25),
             (12, expected_ctas, 16, 25),
@@ -256,6 +267,112 @@ def test_prepare_and_mhc_coefficients_slice_plumbing(
         ]
     finally:
         mhc_mod._sm_count.cache_clear()
+
+
+@pytest.mark.parametrize(
+    ("cap", "cuda", "num_sms", "slice_cols", "groups", "expected_m_tiles"),
+    [
+        # RTX PRO 6000 (188 SMs, 40 k-CTAs at slice=128): 4 tiles <=12 groups, 8 above.
+        (120, True, 188, 128, 1, 1),
+        (120, True, 188, 128, 3, 3),
+        (120, True, 188, 128, 8, 4),
+        (120, True, 188, 128, 12, 4),
+        (120, True, 188, 128, 16, 8),
+        # RTX PRO 6000D (156 SMs, 40 k-CTAs -> 2*156//40=7 -> trimmed to 6 tiles).
+        (120, True, 156, 128, 16, 6),
+        # Explicit 64-col slice stays capped at 4 tiles (<= 2 CTAs/SM).
+        (120, True, 188, 64, 1, 1),
+        (120, True, 188, 64, 2, 2),
+        (120, True, 188, 64, 3, 3),
+        (120, True, 188, 64, 4, 4),
+        (120, True, 188, 64, 6, 3),
+        (120, True, 188, 64, 8, 4),
+        (120, True, 188, 64, 12, 4),
+        (120, True, 188, 64, 16, 4),
+        (120, True, 156, 64, 16, 3),
+        (120, True, 170, 64, 16, 4),
+        # Smaller SM12x (84 SMs, 40 k-CTAs -> target 4 tiles = 160 CTAs).
+        (120, True, 84, 128, 8, 4),
+        # SM80 A100 and non-CUDA always keep m_tiles=1.
+        (80, True, 108, 128, 16, 1),
+        (120, False, 188, 64, 16, 1),
+    ],
+)
+def test_mma_m_tiles_selection_and_partition(
+    monkeypatch, cap, cuda, num_sms, slice_cols, groups, expected_m_tiles
+):
+    mhc_mod = _load_ampere_mhc(monkeypatch)
+    mhc_mod._sm_count.cache_clear()
+    monkeypatch.setattr(
+        mhc_mod,
+        "current_platform",
+        SimpleNamespace(
+            is_cuda=lambda: cuda,
+            is_device_capability_family=lambda f: f == cap // 10 * 10,
+        ),
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device=0: SimpleNamespace(multi_processor_count=num_sms),
+    )
+    try:
+        m_tiles = mhc_mod._mma_m_tiles(0, 5120, slice_cols, groups)
+        assert m_tiles == expected_m_tiles
+        covered: list[int] = []
+        for tile in range(m_tiles):
+            g_start = (tile * groups) // m_tiles
+            g_end = ((tile + 1) * groups) // m_tiles
+            assert g_end > g_start
+            covered.extend(range(g_start, g_end))
+        assert covered == list(range(groups))
+    finally:
+        mhc_mod._sm_count.cache_clear()
+
+
+@pytest.mark.parametrize("slice_cols", [64, 128])
+def test_stage_group_128bit_smem_mapping(monkeypatch, slice_cols):
+    """128-bit staging writes the exact same `sValues` word indices as the
+    original 64-bit staging for every thread, row, stream, and column."""
+    mhc_mod = _load_ampere_mhc(monkeypatch)
+    hidden = 5120
+    kern = mhc_mod.CoefficientsMma(hidden, False, slice_cols=slice_cols)
+    ref_map: dict[int, tuple[int, int, int]] = {}
+    for tid in range(mhc_mod.COEF_THREADS):
+        local = tid // mhc_mod.MMA_ROW_THREADS
+        for q in range(kern.quads):
+            quad = tid % mhc_mod.MMA_ROW_THREADS + q * mhc_mod.MMA_ROW_THREADS
+            for j in range(mhc_mod.HC):
+                for w in range(2):
+                    idx = local * kern.row_words + j * (slice_cols // 2) + 2 * quad + w
+                    ref_map[idx] = (local, j, 2 * quad + w)
+
+    vec_map: dict[int, tuple[int, int, int]] = {}
+    for tid in range(mhc_mod.COEF_THREADS):
+        local = tid // mhc_mod.MMA_ROW_THREADS
+        if slice_cols == 128:
+            vec = tid % mhc_mod.MMA_ROW_THREADS
+            streams = range(mhc_mod.HC)
+        else:
+            s_half = (tid // 8) % 2
+            vec = tid % 8
+            streams = range(s_half * 2, s_half * 2 + 2)
+        for j in streams:
+            for w in range(4):
+                idx = local * kern.row_words + j * (slice_cols // 2) + 4 * vec + w
+                assert idx not in vec_map
+                vec_map[idx] = (local, j, 4 * vec + w)
+    assert vec_map == ref_map
+
+
+def test_post_collapse_multi_vec_geometry(monkeypatch):
+    mhc_mod = _load_ampere_mhc(monkeypatch)
+    k1 = mhc_mod.PostCollapse(5120, True, False, vecs_per_thread=1)
+    k2 = mhc_mod.PostCollapse(5120, True, False, vecs_per_thread=2)
+    assert (k1.threads, k1.warps) == (640, 20)
+    assert (k2.threads, k2.warps) == (320, 10)
+    assert mhc_mod.supports_post_collapse(5120, 4) is True
+    assert mhc_mod.supports_post_collapse(5120, 2) is False
 
 
 @pytest.mark.parametrize("slice_cols", [64, 128])
