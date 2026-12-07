@@ -40,28 +40,36 @@ def _attn_res_kernel(
     QUANT_MAX: tl.constexpr,
     BLOCK_L: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    SINGLE_TILE: tl.constexpr,
+    EVICT_FIRST: tl.constexpr,
 ):
     row_idx = tl.program_id(0).to(tl.int64)
     d_offsets = tl.max_contiguous(tl.arange(0, BLOCK_D), BLOCK_D)
     d_mask = d_offsets < hidden_size
 
-    updated_prefix = tl.load(
+    prefix_val = tl.load(
         prefix_ptr + row_idx * stride_prefix_m + d_offsets,
         mask=d_mask,
         other=0.0,
-    ).to(tl.float32)
+    )
     if HAS_DELTA:
-        delta = tl.load(
+        delta_val = tl.load(
             delta_ptr + row_idx * stride_delta_m + d_offsets,
             mask=d_mask,
             other=0.0,
-        ).to(tl.float32)
-        updated_prefix += delta
+        )
+    if num_blocks > 0:
+        norm_w = tl.load(norm_weight_ptr + d_offsets, mask=d_mask, other=0.0)
+        qk_w = tl.load(qk_weight_ptr + d_offsets, mask=d_mask, other=0.0)
+
+    if HAS_DELTA:
         # Match the BF16 prefix-add result before using it as a residual source.
-        updated_prefix = updated_prefix.to(prefix_ptr.dtype.element_ty).to(tl.float32)
+        prefix_val = (prefix_val.to(tl.float32) + delta_val.to(tl.float32)).to(
+            prefix_ptr.dtype.element_ty
+        )
         tl.store(
             prefix_ptr + row_idx * stride_prefix_m + d_offsets,
-            updated_prefix,
+            prefix_val,
             mask=d_mask,
         )
     if WRITE_BLOCK:
@@ -70,67 +78,116 @@ def _attn_res_kernel(
             + row_idx * stride_block_m
             + block_write_idx * stride_block_r
             + d_offsets,
-            updated_prefix,
+            prefix_val,
             mask=d_mask,
         )
+        if block_write_idx < num_blocks:
+            tl.debug_barrier()
+
+    updated_prefix = prefix_val.to(tl.float32)
     # With only the prefix source, the AttnRes softmax is exactly one.
     if num_blocks == 0:
         mixed = updated_prefix
     else:
-        # Reloading avoids keeping the full prefix vector live across the loop.
-        if HAS_DELTA:
-            tl.debug_barrier()
-        input_qk_weight = tl.load(
-            norm_weight_ptr + d_offsets, mask=d_mask, other=0.0
-        ).to(tl.float32) * tl.load(
-            qk_weight_ptr + d_offsets, mask=d_mask, other=0.0
-        ).to(tl.float32)
-        max_logit = tl.full((), -float("inf"), tl.float32)
-        denominator = tl.zeros((), tl.float32)
-        mixed = tl.zeros((BLOCK_D,), tl.float32)
+        input_qk_weight = norm_w.to(tl.float32) * qk_w.to(tl.float32)
 
-        num_sources = num_blocks + 1
-        for source_tile in range(tl.cdiv(num_sources, BLOCK_L)):
-            source_offsets = source_tile * BLOCK_L + tl.arange(0, BLOCK_L)
-            source_mask = source_offsets < num_sources
-            is_prefix = source_offsets == num_blocks
+        if SINGLE_TILE:
+            # Issue all block loads before prefix reductions so memory latency
+            # overlaps with the prefix cross-warp reductions.
+            source_offsets = tl.arange(0, BLOCK_L)
+            source_mask = source_offsets < num_blocks
             block_ptrs = (
                 blocks_ptr
                 + row_idx * stride_block_m
                 + source_offsets[:, None] * stride_block_r
                 + d_offsets[None, :]
             )
-            block_values = tl.load(
-                block_ptrs,
-                mask=(source_mask[:, None] & ~is_prefix[:, None] & d_mask[None, :]),
-                other=0.0,
-                eviction_policy="evict_first",
-            ).to(tl.float32)
-            values = tl.where(is_prefix[:, None], updated_prefix[None, :], block_values)
-            reciprocal_std = tl.rsqrt(
-                tl.sum(values * values, axis=1) * (1.0 / hidden_size) + eps
+            if EVICT_FIRST:
+                block_raw = tl.load(
+                    block_ptrs,
+                    mask=source_mask[:, None] & d_mask[None, :],
+                    other=0.0,
+                    eviction_policy="evict_first",
+                )
+            else:
+                block_raw = tl.load(
+                    block_ptrs,
+                    mask=source_mask[:, None] & d_mask[None, :],
+                    other=0.0,
+                )
+
+            p_ss = tl.sum(updated_prefix * updated_prefix, axis=0)
+            p_dot = tl.sum(updated_prefix * input_qk_weight, axis=0)
+            p_logit = p_dot * tl.rsqrt(p_ss * (1.0 / hidden_size) + eps)
+
+            values = block_raw.to(tl.float32)
+            b_ss = tl.sum(values * values, axis=1)
+            b_dot = tl.sum(values * input_qk_weight[None, :], axis=1)
+            b_logits = b_dot * tl.rsqrt(b_ss * (1.0 / hidden_size) + eps)
+            b_scores = tl.where(source_mask, b_logits, -float("inf"))
+
+            max_logit = tl.maximum(p_logit, tl.max(b_scores, axis=0))
+            p_scale = tl.exp(p_logit - max_logit)
+            b_scales = tl.exp(b_scores - max_logit)
+            inv_denom = 1.0 / (p_scale + tl.sum(b_scales, axis=0))
+            mixed = updated_prefix * (p_scale * inv_denom) + tl.sum(
+                (b_scales * inv_denom)[:, None] * values, axis=0
             )
-            logits = tl.sum(values * input_qk_weight[None, :], axis=1) * reciprocal_std
-            scores = tl.where(source_mask, logits, -float("inf"))
+        else:
+            # Peel the prefix source before the loop so its registers are freed
+            # immediately and the loop scans only blocks[0..num_blocks-1].
+            p_ss = tl.sum(updated_prefix * updated_prefix, axis=0)
+            p_dot = tl.sum(updated_prefix * input_qk_weight, axis=0)
+            max_logit = p_dot * tl.rsqrt(p_ss * (1.0 / hidden_size) + eps)
+            denominator = tl.full((), 1.0, tl.float32)
+            mixed = updated_prefix
 
-            new_max_logit = tl.maximum(max_logit, tl.max(scores, axis=0))
-            old_scale = tl.exp(max_logit - new_max_logit)
-            block_scales = tl.exp(scores - new_max_logit)
-            denominator = denominator * old_scale + tl.sum(block_scales, axis=0)
-            mixed = mixed * old_scale + tl.sum(block_scales[:, None] * values, axis=0)
-            max_logit = new_max_logit
+            for source_tile in range(tl.cdiv(num_blocks, BLOCK_L)):
+                source_offsets = source_tile * BLOCK_L + tl.arange(0, BLOCK_L)
+                source_mask = source_offsets < num_blocks
+                block_ptrs = (
+                    blocks_ptr
+                    + row_idx * stride_block_m
+                    + source_offsets[:, None] * stride_block_r
+                    + d_offsets[None, :]
+                )
+                if EVICT_FIRST:
+                    values = tl.load(
+                        block_ptrs,
+                        mask=source_mask[:, None] & d_mask[None, :],
+                        other=0.0,
+                        eviction_policy="evict_first",
+                    ).to(tl.float32)
+                else:
+                    values = tl.load(
+                        block_ptrs,
+                        mask=source_mask[:, None] & d_mask[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+                b_ss = tl.sum(values * values, axis=1)
+                b_dot = tl.sum(values * input_qk_weight[None, :], axis=1)
+                b_logits = b_dot * tl.rsqrt(b_ss * (1.0 / hidden_size) + eps)
+                b_scores = tl.where(source_mask, b_logits, -float("inf"))
 
-        mixed /= denominator
+                new_max_logit = tl.maximum(max_logit, tl.max(b_scores, axis=0))
+                old_scale = tl.exp(max_logit - new_max_logit)
+                b_scales = tl.exp(b_scores - new_max_logit)
+                denominator = denominator * old_scale + tl.sum(b_scales, axis=0)
+                mixed = mixed * old_scale + tl.sum(b_scales[:, None] * values, axis=0)
+                max_logit = new_max_logit
+
+            mixed = mixed * (1.0 / denominator)
     output = mixed
 
     if APPLY_OUTPUT_NORM:
+        # Overlap output_norm_weight load with the final RMS reduction.
+        output_norm_weight = tl.load(
+            output_norm_weight_ptr + d_offsets, mask=d_mask, other=0.0
+        ).to(tl.float32)
         output_reciprocal_std = tl.rsqrt(
             tl.sum(tl.where(d_mask, mixed * mixed, 0.0), axis=0) * (1.0 / hidden_size)
             + output_norm_eps
         )
-        output_norm_weight = tl.load(
-            output_norm_weight_ptr + d_offsets, mask=d_mask, other=0.0
-        ).to(tl.float32)
         output = mixed * output_reciprocal_std * output_norm_weight
     if QUANT_MAX > 0:
         # Preserve the rounding of the original BF16 output before quantizing.
@@ -181,11 +238,29 @@ def attn_res(
     if num_tokens == 0:
         return output if scale is None else (output, scale)
 
-    # Source tiling helps decode, while one-source tiles scale better for prefill.
-    if num_tokens >= 256 or num_blocks <= 1:
-        block_l, num_warps = 1, 4
+    block_d = triton.next_power_of_2(hidden_size)
+    is_decode = num_tokens <= 256 or (num_tokens < 512 and num_blocks <= 4)
+    if num_blocks == 0:
+        single_tile = False
+        block_l = 1
+        num_warps = 8 if is_decode else 4
+        evict_first = not is_decode
+    elif is_decode:
+        if num_blocks <= 8 and block_d <= 8192:
+            single_tile = True
+            block_l = triton.next_power_of_2(num_blocks)
+        else:
+            single_tile = False
+            block_l = 4
+        num_warps = 8
+        evict_first = False
     else:
-        block_l, num_warps = 4, 8
+        single_tile = num_blocks == 1 and block_d <= 8192
+        block_l = 1
+        num_warps = 4
+        evict_first = True
+
+    num_warps = min(num_warps, max(1, block_d // 128))
     _attn_res_kernel[(num_tokens,)](
         prefix,
         delta,
@@ -210,7 +285,9 @@ def attn_res(
         APPLY_OUTPUT_NORM=output_norm_weight is not None,
         QUANT_MAX=0.0 if quant_dtype is None else get_fp8_min_max()[1],
         BLOCK_L=block_l,
-        BLOCK_D=triton.next_power_of_2(hidden_size),
+        BLOCK_D=block_d,
+        SINGLE_TILE=single_tile,
+        EVICT_FIRST=evict_first,
         num_warps=num_warps,
         num_stages=2,
     )
