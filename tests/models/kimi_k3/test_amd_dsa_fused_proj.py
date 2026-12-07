@@ -29,7 +29,7 @@ class _DummyBF16Linear(nn.Module):
         return torch.nn.functional.linear(x, self.weight), None
 
 
-def _build_wrapper() -> _KimiK3DSAMLAWrapper:
+def _build_wrapper() -> tuple[_KimiK3DSAMLAWrapper, dict[str, torch.Tensor]]:
     hidden = 64
     q_lora = 32
     kv_lora = 16
@@ -106,8 +106,7 @@ def _build_wrapper() -> _KimiK3DSAMLAWrapper:
             return q.reshape(output_shape[0], -1)[:, : output_shape[1]].contiguous()
 
     w.mla_attn = _FakeMLA()  # type: ignore[assignment]
-    w._captured = captured  # type: ignore[attr-defined]
-    return w
+    return w, captured
 
 
 def test_dsa_fused_input_proj_matches_unfused_and_shares_storage(
@@ -122,20 +121,21 @@ def test_dsa_fused_input_proj_matches_unfused_and_shares_storage(
     )
 
     torch.manual_seed(7)
-    w = _build_wrapper()
+    w, captured = _build_wrapper()
     x = torch.randn(8, 64, dtype=torch.bfloat16)
     pos = torch.arange(8)
 
     # Unfused reference
     ref_out = w(pos, x, skip_o_proj=True)
-    ref_cap = {
-        k: v.clone() for k, v in w._captured.items()  # type: ignore[attr-defined]
-    }
+    ref_cap = {k: v.clone() for k, v in captured.items()}
 
     # Fuse weights via process_weights_after_loading
     w.process_weights_after_loading()
     assert w._merged_input_weight is not None
     assert w._merged_input_splits == (56, 32, 16, 4)
+    assert w.fused_qkv_a_proj is not None
+    assert w.g_proj is not None
+    assert isinstance(w.indexer, KimiK3DSAIndexer)
     merged_storage = w._merged_input_weight.untyped_storage().data_ptr()
     for sub in (
         w.fused_qkv_a_proj,
@@ -143,10 +143,12 @@ def test_dsa_fused_input_proj_matches_unfused_and_shares_storage(
         w.indexer.wk_index,
         w.indexer.wv_index,
     ):
-        assert sub.weight.data.untyped_storage().data_ptr() == merged_storage
+        weight = getattr(sub, "weight")
+        assert isinstance(weight, torch.Tensor)
+        assert weight.data.untyped_storage().data_ptr() == merged_storage
 
     fused_out = w(pos, x, skip_o_proj=True)
-    fused_cap = w._captured  # type: ignore[attr-defined]
+    fused_cap = captured
 
     torch.testing.assert_close(fused_out, ref_out, atol=1e-2, rtol=1e-2)
     for key in ("q", "kv_c_normed", "k_pe", "k", "v", "q_c"):

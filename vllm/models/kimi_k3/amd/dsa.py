@@ -10,7 +10,7 @@ indexer kernels take the native head count.
 """
 
 import math
-from typing import cast
+from typing import Any, cast
 
 import torch
 import torch.nn.functional as F
@@ -753,7 +753,7 @@ class _KimiK3DSAMLAWrapper(MultiHeadLatentAttentionWrapper):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._merged_input_weight: torch.Tensor | None = None
-        self._merged_input_splits: tuple[int, int, int, int] = ()
+        self._merged_input_splits: tuple[int, ...] = ()
 
     @torch.no_grad()
     def process_weights_after_loading(self) -> None:
@@ -772,36 +772,42 @@ class _KimiK3DSAMLAWrapper(MultiHeadLatentAttentionWrapper):
             self._merged_input_weight = None
             self._merged_input_splits = ()
             return
-        layers = (
+        layers: tuple[nn.Module, ...] = (
             self.fused_qkv_a_proj,
             self.g_proj,
             self.indexer.wk_index,
             self.indexer.wv_index,
         )
-        if not all(
-            isinstance(layer.quant_method, UnquantizedLinearMethod)
-            and layer.weight.dtype == torch.bfloat16
-            and layer.bias is None
-            and layer.weight.ndim == 2
-            and layer.weight.shape[1] == self.hidden_size
-            for layer in layers
-        ):
-            self._merged_input_weight = None
-            self._merged_input_splits = ()
-            return
+        weights: list[torch.Tensor] = []
+        for layer in layers:
+            weight = getattr(layer, "weight", None)
+            if (
+                not isinstance(
+                    getattr(layer, "quant_method", None), UnquantizedLinearMethod
+                )
+                or not isinstance(weight, torch.Tensor)
+                or weight.dtype != torch.bfloat16
+                or getattr(layer, "bias", None) is not None
+                or weight.ndim != 2
+                or weight.shape[1] != self.hidden_size
+            ):
+                self._merged_input_weight = None
+                self._merged_input_splits = ()
+                return
+            weights.append(weight)
         merged = refill_derived(
             self,
             "_merged_input_weight",
-            torch.cat([layer.weight for layer in layers], dim=0),
+            torch.cat(weights, dim=0),
         )
         start = 0
         splits: list[int] = []
-        for layer in layers:
-            rows = layer.weight.shape[0]
-            layer.weight.data = merged[start : start + rows]
+        for weight in weights:
+            rows = int(weight.shape[0])
+            weight.data = merged[start : start + rows]
             splits.append(rows)
             start += rows
-        self._merged_input_splits = (splits[0], splits[1], splits[2], splits[3])
+        self._merged_input_splits = tuple(splits)
 
     def forward(
         self,
@@ -841,7 +847,7 @@ class _KimiK3DSAMLAWrapper(MultiHeadLatentAttentionWrapper):
         q = self.q_b_proj(q_c)[0]
         heads = self.num_heads
         if self.dcp_q_replicate:
-            heads *= self.q_b_proj.group_size
+            heads *= int(cast(Any, self.q_b_proj).group_size)
         q = q.view(-1, heads, self.qk_head_dim)
 
         if self.rotary_emb is not None:
@@ -863,7 +869,7 @@ class _KimiK3DSAMLAWrapper(MultiHeadLatentAttentionWrapper):
 
         q_dcp_replicated = None
         if self.dcp_q_replicate:
-            q_dcp_replicated, q = q, self.q_b_proj._local_view(q)
+            q_dcp_replicated, q = q, cast(Any, self.q_b_proj)._local_view(q)
 
         attn_out = self.mla_attn(
             q,
