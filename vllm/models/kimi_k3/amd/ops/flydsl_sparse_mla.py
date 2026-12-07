@@ -12,7 +12,8 @@
 
 Covers the slice of `rocm_aiter_ops.triton_sparse_mla_fwd` that
 DeepSeek-V3.2 / Kimi-K3 prefill takes: bf16 q, a 656 B fp8_ds_mla record
-cache, kv_lora_rank 512, rope 64, at most 16 heads, bf16 dots, no sink, no
+cache, kv_lora_rank 512, rope 64, any positive head count (chunked in slices
+of at most 16 heads), bf16 dots, no sink, no
 second segment, no split-K. `flydsl_sparse_mla_fp8ds_supported` says whether
 a call is in that slice; `rocm_aiter_ops` routes it here when
 `VLLM_ROCM_USE_AITER_FLYDSL_SPARSE_MLA=1`.
@@ -113,7 +114,7 @@ def flydsl_sparse_mla_fp8ds_supported(
     reads, no sync), so it is safe under CUDA-graph capture. has_invalid and
     return_lse are accepted with either value.
 
-    True iff: gfx950; q is bf16 [T, H, 576] with 1 <= H <= 16, stride(2) == 1,
+    True iff: gfx950; q is bf16 [T, H, 576] with H >= 1, stride(2) == 1,
     even token/head strides and a 4 B aligned base; kv_buffer has a 16 B
     aligned base and holds 1-byte fp8_ds_mla records at a 656 B pitch
     ([N, 656], [N, 1, 656], [N, 1, 1, 656] or an unpadded [nb, block, 656])
@@ -136,7 +137,7 @@ def flydsl_sparse_mla_fp8ds_supported(
     num_tokens, num_heads, d_qk = q.shape
     if kv_lora_rank != KV_LORA_RANK or qk_rope_head_dim != QK_ROPE_HEAD_DIM:
         return False
-    if d_qk != KV_LORA_RANK + QK_ROPE_HEAD_DIM or not 1 <= num_heads <= MAX_HEADS:
+    if d_qk != KV_LORA_RANK + QK_ROPE_HEAD_DIM or num_heads < 1:
         return False
     if any(
         a is not None
@@ -210,7 +211,7 @@ def flydsl_sparse_mla_fp8ds_fwd(
     """Sparse MLA over an fp8_ds_mla cache, `sparse_mla_fwd` semantics.
 
     Args:
-        q: [T, H, 576] bf16, H <= 16.
+        q: [T, H, 576] bf16, H >= 1 (chunks of <= 16 heads).
         kv_buffer: fp8_ds_mla records (512 e4m3 | 4 f32 per-128 scales |
             64 bf16 rope), see `flydsl_sparse_mla_fp8ds_supported`.
         kv_indptr: [T + 1] CSR offsets into kv_indices. Row q attends
@@ -272,26 +273,70 @@ def flydsl_sparse_mla_fp8ds_fwd(
     if n_indices == 0:
         # Every row is empty; the kernel still wants a live index pointer.
         kv_indices = torch.zeros(1, dtype=torch.int32, device=q.device)
-    launcher = _get_launcher(num_heads, bool(has_invalid), bool(return_lse))
-    _run_compiled(
-        launcher,
-        q,
-        kv,
-        kv_indices,
-        kv_indptr,
-        out,
-        lse if lse is not None else out,  # unused without return_lse
-        num_tokens,
-        q.stride(0),
-        q.stride(1),
-        out.stride(0),
-        out.stride(1),
-        float(softmax_scale * LOG2E),
-        n_indices * 4,
-        # Bound to q's device: current_stream() with no argument returns a
-        # stream on the ambient device, which may be a different one.
-        torch.cuda.current_stream(q.device),
+    stream = torch.cuda.current_stream(q.device)
+    c_log2 = float(softmax_scale * LOG2E)
+    idx_bytes = n_indices * 4
+    if num_heads <= MAX_HEADS:
+        launcher = _get_launcher(num_heads, bool(has_invalid), bool(return_lse))
+        _run_compiled(
+            launcher,
+            q,
+            kv,
+            kv_indices,
+            kv_indptr,
+            out,
+            lse if lse is not None else out,  # unused without return_lse
+            num_tokens,
+            q.stride(0),
+            q.stride(1),
+            out.stride(0),
+            out.stride(1),
+            c_log2,
+            idx_bytes,
+            stream,
+        )
+        return out, lse
+
+    lse_full_chunk = (
+        torch.empty((num_tokens, MAX_HEADS), dtype=torch.float32, device=q.device)
+        if return_lse
+        else None
     )
+    for h0 in range(0, num_heads, MAX_HEADS):
+        h1 = min(h0 + MAX_HEADS, num_heads)
+        chunk_h = h1 - h0
+        q_chunk = q[:, h0:h1, :]
+        out_chunk = out[:, h0:h1, :]
+        if lse_full_chunk is not None:
+            lse_dst = (
+                lse_full_chunk
+                if chunk_h == MAX_HEADS
+                else torch.empty(
+                    (num_tokens, chunk_h), dtype=torch.float32, device=q.device
+                )
+            )
+        else:
+            lse_dst = out_chunk
+        launcher = _get_launcher(chunk_h, bool(has_invalid), bool(return_lse))
+        _run_compiled(
+            launcher,
+            q_chunk,
+            kv,
+            kv_indices,
+            kv_indptr,
+            out_chunk,
+            lse_dst,
+            num_tokens,
+            q_chunk.stride(0),
+            q_chunk.stride(1),
+            out_chunk.stride(0),
+            out_chunk.stride(1),
+            c_log2,
+            idx_bytes,
+            stream,
+        )
+        if lse is not None:
+            lse[:, h0:h1].copy_(lse_dst)
     return out, lse
 
 
