@@ -904,6 +904,15 @@ class CudaCommunicator(DeviceCommunicatorBase):
             + input_size[dim + 1 :]
         )
 
+    _AITER_AG_NATIVE_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+    _AITER_AG_INT_VIEW_DTYPES = {
+        torch.int32: torch.float32,
+        torch.int16: torch.float16,
+        torch.int64: torch.float32,
+        torch.uint8: torch.float32,
+        torch.int8: torch.float32,
+    }
+
     def _maybe_aiter_all_gather(
         self, input_: torch.Tensor, dim: int
     ) -> torch.Tensor | None:
@@ -911,19 +920,37 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if (
             not self.use_aiter_tp_all_gather
             or aiter_comm is None
-            or input_.dtype not in (torch.bfloat16, torch.float16, torch.float32)
             or input_.numel() == 0
             or not input_.is_contiguous()
             or not aiter_comm.should_custom_ag(input_)
         ):
             return None
+        orig_dtype = input_.dtype
+        if orig_dtype in self._AITER_AG_NATIVE_DTYPES:
+            view_dtype = None
+        else:
+            view_dtype = self._AITER_AG_INT_VIEW_DTYPES.get(orig_dtype)
+            if view_dtype is None:
+                return None
         input_size = input_.size()
         if dim > 0:
             row = input_size[dim:].numel()
             if row * input_.element_size() % 16 != 0:
                 return None
             input_ = input_.view(-1, row)
+            if view_dtype is not None:
+                input_ = input_.view(view_dtype)
+        elif view_dtype is not None:
+            # AITER's all_gather_unreg dispatches on fp16/bf16/fp32 and performs
+            # raw vector copies; mirror CustomAllreduce._INT_TO_FP_VIEW so int32
+            # / packed-byte gathers (e.g. DCP scores, quantized MoE activations)
+            # use XGMI IPC instead of falling back to RCCL.
+            if orig_dtype.itemsize != view_dtype.itemsize:
+                input_ = input_.view(-1)
+            input_ = input_.view(view_dtype)
         output = aiter_comm.all_gather_unreg(input_, dim=0 if dim == 0 else -1)
+        if view_dtype is not None:
+            output = output.view(orig_dtype)
         return output.view(
             input_size[:dim]
             + (self.world_size * input_size[dim],)

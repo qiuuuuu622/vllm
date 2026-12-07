@@ -763,7 +763,7 @@ def test_reduce_scatter_falls_back_when_pynccl_disabled(
         (True, 4, (8, 12), 1, torch.bfloat16, False, None),
         (True, 4, (0, 1536), 1, torch.bfloat16, False, None),
         (True, 4, ((1 << 19) + 8,), 0, torch.bfloat16, False, None),
-        (True, 4, (7, 64), 0, torch.int32, False, None),
+        (True, 4, (7, 64), 0, torch.bool, False, None),
         (True, 4, (64, 7), -1, torch.bfloat16, True, None),
     ],
 )
@@ -806,6 +806,77 @@ def test_rocm_tp_all_gather_uses_aiter(
     else:
         (aiter_inp,), kwargs = aiter_comm.all_gather_unreg.call_args
         assert (aiter_inp.shape, kwargs["dim"]) == aiter_args
+
+
+@pytest.mark.parametrize(
+    (
+        "world_size",
+        "shape",
+        "dim",
+        "dtype",
+        "expected_view_shape",
+        "expected_view_dtype",
+    ),
+    [
+        (8, (8, 2048), 0, torch.int32, (8, 2048), torch.float32),
+        (8, (8, 64), -1, torch.int32, (8, 64), torch.float32),
+        (4, (7, 64), 0, torch.int16, (7, 64), torch.float16),
+        (4, (7, 64), 0, torch.int64, (7 * 64 * 2,), torch.float32),
+        (4, (7, 64), 0, torch.uint8, (7 * 64 // 4,), torch.float32),
+        (4, (7, 4, 16), 1, torch.uint8, (7, 16), torch.float32),
+    ],
+)
+def test_rocm_aiter_all_gather_integer_bit_exact_views(
+    monkeypatch: pytest.MonkeyPatch,
+    world_size: int,
+    shape: tuple[int, ...],
+    dim: int,
+    dtype: torch.dtype,
+    expected_view_shape: tuple[int, ...],
+    expected_view_dtype: torch.dtype,
+) -> None:
+    """Integer/byte gathers view as fp32/fp16 for AITER without altering bits."""
+
+    def raw_gather(inp: torch.Tensor, dim: int) -> torch.Tensor:
+        return torch.cat([inp.clone() for _ in range(world_size)], dim=dim)
+
+    aiter_comm = Mock()
+    aiter_comm.should_custom_ag.side_effect = (
+        lambda inp: inp.nbytes % 16 == 0 and inp.nbytes <= 1 << 20
+    )
+    aiter_comm.all_gather_unreg.side_effect = raw_gather
+    communicator = CudaCommunicator.__new__(CudaCommunicator)
+    communicator.world_size = world_size
+    communicator.use_aiter_tp_all_gather = True
+    communicator.aiter_ar_comm = aiter_comm
+    communicator.pynccl_comm = Mock(disabled=False)
+    module = "vllm.distributed.device_communicators"
+    monkeypatch.setattr(
+        f"{module}.cuda_communicator.current_platform.is_rocm", lambda: True
+    )
+
+    if dtype == torch.int32:
+        # Include -inf, sNaN, all-ones, and subnormal bit patterns.
+        pat = torch.tensor(
+            [-8388608, 2139095041, -1, 1], dtype=torch.int32
+        )
+        inp = pat.repeat((int(torch.tensor(shape).prod().item()) + 3) // 4)[
+            : int(torch.tensor(shape).prod().item())
+        ].view(shape)
+    else:
+        inp = torch.arange(
+            int(torch.tensor(shape).prod().item()), dtype=torch.int64
+        ).to(dtype).view(shape)
+
+    out = communicator.all_gather(inp, dim)
+    expected = torch.cat([inp for _ in range(world_size)], dim=dim)
+    assert out.dtype == dtype
+    assert out.shape == expected.shape
+    assert torch.equal(out, expected)
+    (aiter_inp,), kwargs = aiter_comm.all_gather_unreg.call_args
+    assert aiter_inp.shape == expected_view_shape
+    assert aiter_inp.dtype == expected_view_dtype
+    assert kwargs["dim"] == (0 if dim == 0 else -1)
 
 
 def test_rocm_dcp_shares_tp_aiter_all_gather(
