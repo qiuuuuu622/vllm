@@ -179,6 +179,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_SHUFFLE_KV_CACHE_LAYOUT: bool = False
     VLLM_ROCM_ENGRAM_HIP_VMM: bool = False
     VLLM_ENGRAM_PREFETCH_MAX_CTAS: int = 16
+    VLLM_ENGRAM_THP_COLLAPSE_TIMEOUT_S: float = 5.0
     VLLM_ROCM_PARALLEL_INDEX_TOPK: bool = False
     VLLM_ENABLE_V1_MULTIPROCESSING: bool = True
     VLLM_LOG_BATCHSIZE_INTERVAL: float = -1
@@ -1599,6 +1600,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # main-stream compute; 0 disables throttling.
     "VLLM_ENGRAM_PREFETCH_MAX_CTAS": lambda: int(
         os.getenv("VLLM_ENGRAM_PREFETCH_MAX_CTAS", "16")
+    ),
+    # Maximum wall-clock seconds spent per table in synchronous MADV_COLLAPSE
+    # during startup before falling back to MADV_HUGEPAGE (async khugepaged).
+    # 0 skips synchronous MADV_COLLAPSE; negative disables the time budget.
+    "VLLM_ENGRAM_THP_COLLAPSE_TIMEOUT_S": lambda: float(
+        os.getenv("VLLM_ENGRAM_THP_COLLAPSE_TIMEOUT_S", "5.0")
     ),
     # Custom quick allreduce kernel for MI3* cards
     # Choice of quantization level: FP, INT8, INT6, INT4, INT3 or NONE
@@ -3060,6 +3067,7 @@ def compile_factors() -> dict[str, object]:
         "VLLM_CUDAGRAPH_WARMUP_ALL",
         # Where Engram host tables live; the GPU views and graphs are the same.
         "VLLM_ROCM_ENGRAM_HIP_VMM",
+        "VLLM_ENGRAM_THP_COLLAPSE_TIMEOUT_S",
         # Runtime-only host/platform probes, library locations, diagnostics, and
         # loader I/O knobs: change neither compiled graphs nor processed weights.
         "VLLM_CONFIDENTIAL_COMPUTE",
