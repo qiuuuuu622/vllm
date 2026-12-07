@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import typing
 from collections.abc import Callable, Iterable, Sequence
+from contextlib import nullcontext
+from dataclasses import replace
 from functools import partial
 from itertools import islice
 
@@ -2615,45 +2617,64 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                             dec_engram_hashes, boundary_layer
                         )
                     dec_num_tokens = dec_positions.shape[0]
-                    if self.use_sequence_parallel:
-                        if (
-                            envs.VLLM_MOE_SKIP_PADDING
-                            and is_forward_context_available()
-                        ):
-                            fc = get_forward_context()
-                            fc.is_padding = sp_padding_mask(fc.is_padding, dec_hidden)
-                        dec_hidden = sp_shard(dec_hidden)
-                        dec_input_ids_run = (
-                            None if dec_input_ids is None else sp_shard(dec_input_ids)
+                    fc = boundary_skip.full_forward_context
+                    eager_ctx = (
+                        override_forward_context(
+                            replace(
+                                fc,
+                                cudagraph_runtime_mode=CUDAGraphMode.NONE,
+                                is_padding=None
+                                if fc.is_padding is None
+                                else fc.is_padding[:dec_num_tokens],
+                            )
                         )
-                    else:
-                        dec_input_ids_run = dec_input_ids
+                        if fc.cudagraph_runtime_mode != CUDAGraphMode.NONE
+                        else nullcontext()
+                    )
+                    with eager_ctx:
+                        if self.use_sequence_parallel:
+                            if (
+                                envs.VLLM_MOE_SKIP_PADDING
+                                and is_forward_context_available()
+                            ):
+                                active_fc = get_forward_context()
+                                active_fc.is_padding = sp_padding_mask(
+                                    active_fc.is_padding, dec_hidden
+                                )
+                            dec_hidden = sp_shard(dec_hidden)
+                            dec_input_ids_run = (
+                                None
+                                if dec_input_ids is None
+                                else sp_shard(dec_input_ids)
+                            )
+                        else:
+                            dec_input_ids_run = dec_input_ids
 
-                    dec_x, dec_res, dec_post_mix, dec_res_mix, dec_pre_mix = (
-                        self._run_layers(
-                            range(self.start_layer, boundary_layer),
-                            dec_hidden,
-                            dec_positions,
-                            dec_input_ids_run,
-                            None,
-                            None,
-                            None,
-                            None,
-                            {},
-                            dec_engram_hashes,
-                            dec_engram_mask,
+                        dec_x, dec_res, dec_post_mix, dec_res_mix, dec_pre_mix = (
+                            self._run_layers(
+                                range(self.start_layer, boundary_layer),
+                                dec_hidden,
+                                dec_positions,
+                                dec_input_ids_run,
+                                None,
+                                None,
+                                None,
+                                None,
+                                {},
+                                dec_engram_hashes,
+                                dec_engram_mask,
+                            )
                         )
-                    )
-                    assert isinstance(dec_x, torch.Tensor)
-                    if self.fuse_mhc_all_reduce:
-                        dec_x = boundary_all_reduce(dec_x)
-                    dec_res_20 = mhc_post_tilelang(
-                        dec_x, dec_res, dec_post_mix, dec_res_mix
-                    )
-                    dec_pm_19 = dec_pre_mix
-                    if self.use_sequence_parallel:
-                        dec_res_20 = sp_all_gather(dec_res_20)[:dec_num_tokens]
-                        dec_pm_19 = sp_all_gather(dec_pm_19)[:dec_num_tokens]
+                        assert isinstance(dec_x, torch.Tensor)
+                        if self.fuse_mhc_all_reduce:
+                            dec_x = boundary_all_reduce(dec_x)
+                        dec_res_20 = mhc_post_tilelang(
+                            dec_x, dec_res, dec_post_mix, dec_res_mix
+                        )
+                        dec_pm_19 = dec_pre_mix
+                        if self.use_sequence_parallel:
+                            dec_res_20 = sp_all_gather(dec_res_20)[:dec_num_tokens]
+                            dec_pm_19 = sp_all_gather(dec_pm_19)[:dec_num_tokens]
 
             if not boundary_skip.full_is_dummy:
                 assert boundary_skip.full_rows is not None

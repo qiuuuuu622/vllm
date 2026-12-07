@@ -12,9 +12,10 @@ from vllm.sampling_params import SamplingParams
 def validate_dsv41_cache_only_request(
     sampling_params: SamplingParams | None,
     pooling_params: PoolingParams | None,
-    has_mm_features: bool,
+    has_mm_features: bool = False,
 ) -> None:
     """Reject unsupported P requests before they reach the EngineCore loop."""
+    del has_mm_features
     if pooling_params is not None or sampling_params is None:
         raise VLLMValidationError(
             "dsv41_encoder_only_prefill supports generative requests only."
@@ -36,10 +37,6 @@ def validate_dsv41_cache_only_request(
         raise VLLMValidationError(
             "A dsv41_encoder_only_prefill producer requires a cache-only "
             "remote decode request on NixlConnector."
-        )
-    if has_mm_features:
-        raise VLLMValidationError(
-            "dsv41_encoder_only_prefill initially supports text-only requests."
         )
     if (
         sampling_params.prompt_logprobs is not None
