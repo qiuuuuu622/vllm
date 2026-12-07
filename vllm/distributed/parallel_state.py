@@ -719,7 +719,9 @@ class GroupCoordinator:
 
             # Capture each group's own comm. A global lookup would double-capture
             aiter_ar_comm = getattr(self.device_communicator, "aiter_ar_comm", None)
-            if aiter_ar_comm is not None:
+            if aiter_ar_comm is not None and getattr(
+                self.device_communicator, "_owns_aiter_ar_comm", True
+            ):
                 maybe_aiter_ar_context = aiter_ar_comm.capture()  # type: ignore
 
         # ensure all initialization operations complete before attempting to

@@ -181,6 +181,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         self.pcie_dma_ring: PcieDmaRing | None = None
         self._owns_pcie_dma_ring: bool = False
         self.aiter_ar_comm: AiterCustomAllreduce | None = None
+        self._owns_aiter_ar_comm: bool = False
         self.use_aiter_ag_rs: bool = False
         self.use_aiter_tp_all_gather: bool = False
 
@@ -334,6 +335,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 device=self.device,
                 register_graph_buffers=register,
             )
+            self._owns_aiter_ar_comm = True
 
         if use_custom_allreduce and self.aiter_ar_comm is None and self.world_size > 1:
             # Initialize a custom fast all-reduce implementation.
@@ -367,11 +369,14 @@ class CudaCommunicator(DeviceCommunicatorBase):
             if self.aiter_ar_comm.disabled:
                 self.aiter_ar_comm = None
             else:
+                self._owns_aiter_ar_comm = True
                 self.use_aiter_ag_rs = True
         elif self.aiter_ar_comm is not None and self.world_size in (2, 4, 8):
             from vllm.platforms.rocm import get_cdna_version
 
             self.use_aiter_tp_all_gather = get_cdna_version() in (3, 4)
+        elif group_kind in ("dcp", "tpc") and current_platform.is_rocm():
+            self._maybe_share_tp_aiter_all_gather()
 
         if (
             use_custom_allreduce
@@ -536,6 +541,43 @@ class CudaCommunicator(DeviceCommunicatorBase):
         self._owns_fi_pcie_ipc_comms = False
         logger.info_once(
             "Group '%s' shares FlashInfer PCIe IPC workspaces with '%s' (ranks=%s).",
+            self.unique_name or "<unnamed>",
+            tp_comm.unique_name or "tp",
+            tuple(self.ranks),
+            scope="global",
+        )
+
+    def _maybe_share_tp_aiter_all_gather(self) -> None:
+        """Share TP's AITER IPC all-gather handle when DCP or token-parallel
+        (`tpc`) spans the exact same ordered ranks on the same device."""
+        if self.world_size not in (2, 4, 8) or self.device_group is None:
+            return
+        from vllm.distributed import parallel_state
+
+        tp_group = parallel_state._TP
+        if tp_group is None or tp_group.device_communicator is None:
+            return
+        tp_comm = tp_group.device_communicator
+        if not isinstance(tp_comm, CudaCommunicator):
+            return
+        aiter_comm = getattr(tp_comm, "aiter_ar_comm", None)
+        if (
+            aiter_comm is None
+            or aiter_comm.disabled
+            or not getattr(tp_comm, "use_aiter_tp_all_gather", False)
+        ):
+            return
+        if (
+            list(self.ranks) != list(tp_comm.ranks)
+            or self.rank_in_group != tp_comm.rank_in_group
+            or self.device != tp_comm.device
+        ):
+            return
+        self.aiter_ar_comm = aiter_comm
+        self._owns_aiter_ar_comm = False
+        self.use_aiter_tp_all_gather = True
+        logger.info_once(
+            "Group '%s' shares AITER IPC all-gather with '%s' (ranks=%s).",
             self.unique_name or "<unnamed>",
             tp_comm.unique_name or "tp",
             tuple(self.ranks),
@@ -1324,7 +1366,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if self.ca_comm is not None:
             self.ca_comm = None
         if self.aiter_ar_comm is not None:
-            self.aiter_ar_comm.close()
+            if getattr(self, "_owns_aiter_ar_comm", True):
+                self.aiter_ar_comm.close()
             self.aiter_ar_comm = None
         if self.fi_ar_comm is not None:
             self.fi_ar_comm.destroy()

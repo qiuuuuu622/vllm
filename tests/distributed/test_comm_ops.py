@@ -808,6 +808,75 @@ def test_rocm_tp_all_gather_uses_aiter(
         assert (aiter_inp.shape, kwargs["dim"]) == aiter_args
 
 
+def test_rocm_dcp_shares_tp_aiter_all_gather(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm.distributed import parallel_state
+
+    aiter_comm = Mock(disabled=False)
+    device = torch.device("cuda:0")
+
+    tp_comm = CudaCommunicator.__new__(CudaCommunicator)
+    tp_comm.unique_name = "tp:0"
+    tp_comm.ranks = [0, 1, 2, 3, 4, 5, 6, 7]
+    tp_comm.rank_in_group = 0
+    tp_comm.world_size = 8
+    tp_comm.device = device
+    tp_comm.aiter_ar_comm = aiter_comm
+    tp_comm._owns_aiter_ar_comm = True
+    tp_comm.use_aiter_tp_all_gather = True
+
+    monkeypatch.setattr(
+        parallel_state,
+        "_TP",
+        Mock(device_communicator=tp_comm),
+    )
+
+    # Matching ordered ranks share TP's AITER comm without taking ownership.
+    dcp_comm = CudaCommunicator.__new__(CudaCommunicator)
+    dcp_comm.unique_name = "dcp:0"
+    dcp_comm.ranks = [0, 1, 2, 3, 4, 5, 6, 7]
+    dcp_comm.rank_in_group = 0
+    dcp_comm.world_size = 8
+    dcp_comm.device = device
+    dcp_comm.device_group = Mock()
+    dcp_comm.aiter_ar_comm = None
+    dcp_comm._owns_aiter_ar_comm = False
+    dcp_comm.use_aiter_tp_all_gather = False
+    dcp_comm.pcie_dma_ring = None
+    dcp_comm.pynccl_comm = None
+    dcp_comm.ca_comm = None
+    dcp_comm.fi_ar_comm = None
+    dcp_comm.fi_pcie_ipc_ar_comm = None
+    dcp_comm.fi_pcie_ipc_ag_comm = None
+    dcp_comm.all2all_manager = None
+
+    dcp_comm._maybe_share_tp_aiter_all_gather()
+    assert dcp_comm.aiter_ar_comm is aiter_comm
+    assert dcp_comm._owns_aiter_ar_comm is False
+    assert dcp_comm.use_aiter_tp_all_gather is True
+
+    # Destroying the borrower must not close TP's IPC buffers.
+    dcp_comm.destroy()
+    assert dcp_comm.aiter_ar_comm is None
+    aiter_comm.close.assert_not_called()
+
+    # Mismatched ranks must not share.
+    other = CudaCommunicator.__new__(CudaCommunicator)
+    other.unique_name = "dcp:1"
+    other.ranks = [0, 2, 4, 6]
+    other.rank_in_group = 0
+    other.world_size = 4
+    other.device = device
+    other.device_group = Mock()
+    other.aiter_ar_comm = None
+    other._owns_aiter_ar_comm = False
+    other.use_aiter_tp_all_gather = False
+    other._maybe_share_tp_aiter_all_gather()
+    assert other.aiter_ar_comm is None
+    assert other.use_aiter_tp_all_gather is False
+
+
 def test_isend_object_posts_size_then_object_and_releases_on_wait(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
