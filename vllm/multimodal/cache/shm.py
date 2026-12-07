@@ -278,14 +278,44 @@ class ShmObjectStoreReceiverCache(BaseMultiModalReceiverCache):
 
     @override
     def get_and_update_features(
-        self, mm_features: list["MultiModalFeatureSpec"]
+        self,
+        mm_features: list["MultiModalFeatureSpec"],
+        *,
+        num_covered_tokens: int = 0,
     ) -> list["MultiModalFeatureSpec"]:
         # strip_covered_mm_data preserves address items, so None here represents
         # a stripped uncached payload and has no SHM reference to acknowledge.
-        features_with_data = [
-            feature for feature in mm_features if feature.data is not None
-        ]
-        super().get_and_update_features(features_with_data)
+        covered_shm: list[
+            tuple[MultiModalFeatureSpec, str, tuple[int, int, list[int]]]
+        ] = []
+        features_to_resolve: list[MultiModalFeatureSpec] = []
+        for feature in mm_features:
+            if feature.data is None:
+                continue
+            if (
+                num_covered_tokens > 0
+                and not feature.skip_mm_cache
+                and feature.mm_position.offset + feature.mm_position.length
+                <= num_covered_tokens
+                and (handle := _get_shm_handle(feature.data)) is not None
+            ):
+                cache_key = feature.mm_hash or feature.identifier
+                covered_shm.append((feature, cache_key, handle))
+            else:
+                features_to_resolve.append(feature)
+
+        # Validate all handles before mutating reader counts or payloads.
+        for _, cache_key, (address, monotonic_id, signature) in covered_shm:
+            self._shm_cache.touch(
+                cache_key,
+                address=address,
+                monotonic_id=monotonic_id,
+                signature=signature,
+            )
+        super().get_and_update_features(features_to_resolve)
+        for feature, cache_key, (address, monotonic_id, signature) in covered_shm:
+            self._shm_cache.acknowledge(address, monotonic_id, signature, cache_key)
+            feature.data = None
         return mm_features
 
     @override

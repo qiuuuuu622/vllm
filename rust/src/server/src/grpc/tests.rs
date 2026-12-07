@@ -1269,6 +1269,270 @@ async fn generate_forwards_preprocessed_multimodal_features() {
     }
 }
 
+fn metadata_only_grpc_media(identifier: &str, offset: u64, length: u64) -> pb::MediaItem {
+    pb::MediaItem {
+        modality: pb::Modality::Image as i32,
+        source: Some(pb::media_item::Source::Features(
+            pb::PreprocessedMediaFeatures {
+                kwargs: None,
+                identifier: identifier.to_string(),
+                offset,
+                length,
+                mm_hash: Some(identifier.to_string()),
+                is_embed: Vec::new(),
+            },
+        )),
+        mime_type: String::new(),
+        uuid: String::new(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_returns_metadata_only_mm_features_in_prompt_info() {
+    for (stream, want_prompt_ids) in [(false, true), (true, true), (false, false)] {
+        let (inference_service, control_service, engine_health, engine_task) =
+            setup_grpc_service_with_backend(
+                b"engine-grpc-prompt-mm-features",
+                default_stream_output_specs(),
+                multimodal_backend(),
+                |_| {},
+            )
+            .await;
+        let (channel, server_task) = start_grpc_test_server(
+            inference_service,
+            control_service,
+            engine_health,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        let mut client = InferenceClient::new(channel);
+
+        let request = pb::GenerateRequest {
+            request_id: "test-prompt-mm-features".to_string(),
+            model: "test-model".to_string(),
+            prompt: Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
+                ids: vec![11, QWEN_IMAGE_TOKEN_ID, 12],
+            })),
+            media: vec![pb::MediaItem {
+                modality: pb::Modality::Image as i32,
+                source: Some(pb::media_item::Source::DataUri(
+                    TINY_PNG_DATA_URI.to_string(),
+                )),
+                mime_type: String::new(),
+                uuid: "img-prefill-1".to_string(),
+            }],
+            response: Some(pb::ResponseOptions {
+                prompt_token_ids: want_prompt_ids,
+                ..Default::default()
+            }),
+            stopping: Some(pb::StoppingCriteria {
+                max_new_tokens: 10,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let prompt_info = if stream {
+            let mut responses =
+                client.generate_stream(request).await.expect("stream generate").into_inner();
+            let first = responses.message().await.expect("first chunk").expect("prompt chunk");
+            while responses.message().await.expect("stream chunk").is_some() {}
+            first.prompt_info.expect("prompt_info")
+        } else {
+            client
+                .generate(request)
+                .await
+                .expect("unary generate")
+                .into_inner()
+                .prompt_info
+                .expect("prompt_info")
+        };
+
+        if want_prompt_ids {
+            assert_eq!(prompt_info.mm_features.len(), 1);
+            let item = &prompt_info.mm_features[0];
+            assert_eq!(item.modality(), pb::Modality::Image);
+            let Some(pb::media_item::Source::Features(feature)) = &item.source else {
+                panic!(
+                    "expected preprocessed metadata feature, got {:?}",
+                    item.source
+                );
+            };
+            assert!(feature.kwargs.is_none());
+            assert_eq!(feature.identifier, "uuid:img-prefill-1");
+            assert_eq!(feature.mm_hash.as_deref(), Some("uuid:img-prefill-1"));
+            assert_eq!(feature.offset, 1);
+            assert_eq!(
+                feature.length as usize + 2,
+                prompt_info.token_ids.len(),
+                "expanded placeholder span must match prompt token_ids"
+            );
+        } else {
+            assert!(prompt_info.mm_features.is_empty());
+        }
+
+        engine_task.await.expect("mock engine task");
+        server_task.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_accepts_metadata_only_features_for_kv_consumer_and_ec_transfer() {
+    let kv_consumer_ready = || {
+        let mut ready = default_ready_response();
+        ready.is_kv_consumer = true;
+        ready.allow_missing_mm_embeddings = true;
+        ready
+    };
+
+    // Both full multimodal and language-model-only KV consumers accept
+    // metadata-only features when do_remote_prefill=true.
+    for (label, backend) in [
+        ("multimodal", multimodal_backend()),
+        (
+            "language-model-only",
+            Arc::new(FakeTextBackend::default()) as Arc<dyn ChatTextBackend>,
+        ),
+    ] {
+        let (inference_service, control_service, engine_health, engine_task) =
+            setup_grpc_service_with_engine_script(
+                b"engine-grpc-metadata-only-decode",
+                kv_consumer_ready(),
+                backend,
+                None,
+                move |dealer, push| {
+                    boxed_test_future(async move {
+                        let add = recv_engine_message(dealer).await;
+                        let request = decode_add_request(&add);
+                        let features = request.mm_features.as_ref().expect("mm_features");
+                        assert_eq!(features.len(), 1, "{label}");
+                        assert!(features[0].data.is_none(), "{label}");
+                        assert!(features[0].is_metadata_only, "{label}");
+                        assert_eq!(features[0].identifier, "uuid:img-decode-1", "{label}");
+                        assert_eq!(features[0].mm_position.offset, 1, "{label}");
+                        assert_eq!(features[0].mm_position.length, 2, "{label}");
+                        send_outputs(
+                            push,
+                            engine_outputs_for_request(
+                                &request.request_id,
+                                default_stream_output_specs(),
+                            ),
+                        )
+                        .await;
+                    })
+                },
+            )
+            .await;
+        let (channel, server_task) = start_grpc_test_server(
+            inference_service,
+            control_service,
+            engine_health,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        let mut client = InferenceClient::new(channel);
+
+        let mut request =
+            preprocessed_grpc_request(vec![metadata_only_grpc_media("uuid:img-decode-1", 1, 2)]);
+        request.kv = Some(pb::KvCacheParameters {
+            kv_transfer_params_encoding: Some(
+                pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParams(
+                    decode_kv_proto_struct(),
+                ),
+            ),
+            ..Default::default()
+        });
+        client.generate(request).await.unwrap_or_else(|e| panic!("{label}: {e}"));
+
+        engine_task.await.expect("mock engine task");
+        server_task.abort();
+    }
+
+    // Non-empty ec_transfer_params also permits metadata-only features.
+    let (inference_service, control_service, engine_health, engine_task) =
+        setup_grpc_service_with_backend(
+            b"engine-grpc-metadata-only-ec",
+            default_stream_output_specs(),
+            multimodal_backend(),
+            |request| {
+                let features = request.mm_features.as_ref().expect("mm_features");
+                assert_eq!(features.len(), 1);
+                assert!(features[0].data.is_none());
+                assert!(features[0].is_metadata_only);
+            },
+        )
+        .await;
+    let (channel, server_task) = start_grpc_test_server(
+        inference_service,
+        control_service,
+        engine_health,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    let mut client = InferenceClient::new(channel);
+
+    let mut ec_request =
+        preprocessed_grpc_request(vec![metadata_only_grpc_media("uuid:img-ec-1", 1, 2)]);
+    ec_request.kv = Some(pb::KvCacheParameters {
+        ec_transfer_params_encoding: Some(
+            pb::kv_cache_parameters::EcTransferParamsEncoding::EcTransferParams(ec_proto_struct(
+                &["uuid:img-ec-1"],
+            )),
+        ),
+        ..Default::default()
+    });
+    client.generate(ec_request).await.expect("ec metadata-only generate");
+    engine_task.await.expect("mock engine task");
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_rejects_metadata_only_features_without_transfer_or_kv_consumer() {
+    // Non-KV-consumer server: both bare metadata-only and remote-prefill
+    // metadata-only requests are rejected with InvalidArgument.
+    let (inference_service, control_service, engine_health, _engine_task) =
+        setup_grpc_service_with_backend(
+            b"engine-grpc-metadata-only-reject",
+            default_stream_output_specs(),
+            multimodal_backend(),
+            |_| {},
+        )
+        .await;
+    let (channel, server_task) = start_grpc_test_server(
+        inference_service,
+        control_service,
+        engine_health,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    let mut client = InferenceClient::new(channel);
+
+    let bare = preprocessed_grpc_request(vec![metadata_only_grpc_media("uuid:img-1", 1, 2)]);
+    let err = client.generate(bare).await.expect_err("bare metadata-only must fail");
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+    let mut non_consumer_remote_prefill =
+        preprocessed_grpc_request(vec![metadata_only_grpc_media("uuid:img-1", 1, 2)]);
+    non_consumer_remote_prefill.kv = Some(pb::KvCacheParameters {
+        kv_transfer_params_encoding: Some(
+            pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParams(
+                decode_kv_proto_struct(),
+            ),
+        ),
+        ..Default::default()
+    });
+    let err = client
+        .generate(non_consumer_remote_prefill)
+        .await
+        .expect_err("non-KV-consumer remote prefill metadata-only must fail");
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+    server_task.abort();
+}
+
 fn preprocessed_grpc_media(
     modality: pb::Modality,
     identifier: &str,

@@ -327,6 +327,7 @@ class Scheduler(SchedulerInterface):
         # update_from_output.
         self.grammar_compile_error_reqs: dict[str, RequestError] = {}
         self.encoder_cache_mismatch_reqs: set[str] = set()
+        self._encoder_input_error_reqs: dict[str, RequestError] = {}
         self._ec_metadata_resolver: PlaceholderMetadataResolver | None = None
 
         # Encoder-related.
@@ -2578,34 +2579,47 @@ class Scheduler(SchedulerInterface):
     def _reject_on_missing_encoder_input(self, request: Request, input_id: int) -> bool:
         """Fail a request whose item would be encoded here with no input.
 
-        A metadata-only item (the consumer side of EPD) can only be served from
-        the EC connector or from transferred KV. When neither covers it, such as
-        an EC miss or a KV consumer recomputing a failed load, scheduling a
-        local encode would hand the model no pixels and kill the engine core.
+        A metadata-only item (the consumer side of EPD or P/D) can only be
+        served from the EC connector or from transferred KV/boundary cache.
+        When neither covers it, such as an EC miss or a KV consumer recomputing
+        a failed load, scheduling a local encode would hand the model no pixels
+        and kill the engine core.
         """
-        mm_config = self.vllm_config.model_config.multimodal_config
-        if (
-            mm_config is None
-            or not mm_config.allow_missing_mm_embeddings
-            or self.is_encoder_decoder
-        ):
-            return False
-        if self._ec_metadata_resolver is None:
-            self._ec_metadata_resolver = PlaceholderMetadataResolver(
-                self.vllm_config.model_config
-            )
         feature = request.mm_features[input_id]
-        if self._ec_metadata_resolver.has_encoder_input(feature):
+        if feature.is_metadata_only:
+            has_input = False
+        else:
+            mm_config = self.vllm_config.model_config.multimodal_config
+            if (
+                mm_config is None
+                or not mm_config.allow_missing_mm_embeddings
+                or self.is_encoder_decoder
+            ):
+                return False
+            if self._ec_metadata_resolver is None:
+                self._ec_metadata_resolver = PlaceholderMetadataResolver(
+                    self.vllm_config.model_config
+                )
+            has_input = self._ec_metadata_resolver.has_encoder_input(feature)
+        if has_input:
             return False
+        message = (
+            f"Request {request.request_id} input {input_id} "
+            f"(identifier {feature.identifier!r}) has only placeholder metadata "
+            "and neither the EC connector nor transferred KV covers it."
+        )
         logger.warning(
-            "Request %s input %d (identifier %r) has only placeholder metadata "
-            "and neither the EC connector nor transferred KV covers it; failing "
-            "the request instead of encoding it with no input.",
-            request.request_id,
-            input_id,
-            feature.identifier,
+            "%s Failing the request instead of encoding it with no input.",
+            message,
         )
         self.encoder_cache_mismatch_reqs.add(request.request_id)
+        encoder_input_errors = getattr(self, "_encoder_input_error_reqs", None)
+        if encoder_input_errors is not None:
+            encoder_input_errors[request.request_id] = RequestError(
+                code="missing_encoder_input",
+                message=message,
+                retryable=True,
+            )
         return True
 
     def _allocate_encoder_inputs(
@@ -3275,6 +3289,10 @@ class Scheduler(SchedulerInterface):
 
         request_errors = self.grammar_compile_error_reqs
         self.grammar_compile_error_reqs = {}
+        encoder_input_errors = getattr(self, "_encoder_input_error_reqs", None)
+        if encoder_input_errors:
+            request_errors.update(encoder_input_errors)
+            encoder_input_errors.clear()
         error_req_ids = set(request_errors)
         error_req_ids.update(self.encoder_cache_mismatch_reqs)
         self.encoder_cache_mismatch_reqs.clear()

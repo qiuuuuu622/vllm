@@ -42,7 +42,7 @@ impl MultimodalModelInfo {
             &support.placeholder,
             sources,
             mm_cache,
-            async |misses| {
+            |misses| async move {
                 let (clips, hashes): (Vec<_>, Vec<_>) = misses.into_iter().unzip();
                 let preprocessed = self.preprocess_audios(support, &clips).await?;
                 support

@@ -123,6 +123,24 @@ impl<Entry: MmCacheEntry> MmProcessorShmCache<Entry> {
         self.inner.lock().is_cached(hash)
     }
 
+    /// Protect a cached item from eviction until a matching [`Self::untouch`].
+    ///
+    /// Returns the item's monotonic id to pass to [`Self::untouch`], or `None`
+    /// if `hash` is not cached or before [`Self::set_n_readers`] is called.
+    pub fn touch(&self, hash: &str) -> Option<u32> {
+        if self.n_readers() == 0 {
+            return None;
+        }
+        self.inner.lock().touch(hash)
+    }
+
+    /// Release one [`Self::touch`] on the item with monotonic id `id`.
+    ///
+    /// A no-op if the item is not touched (e.g. after [`Self::clear`]).
+    pub fn untouch(&self, id: u32) {
+        self.inner.lock().untouch(id);
+    }
+
     /// Bump the writer flag and return the entry with a signed address in place of its payload.
     pub fn get_cached(&self, hash: &str) -> Option<Entry> {
         if self.n_readers() == 0 {
@@ -313,6 +331,7 @@ mod tests {
         let item = item_with_tensor(8);
 
         assert!(!cache.is_cached("hash-a"));
+        assert!(cache.touch("hash-a").is_none());
         assert!(cache.get_cached("hash-a").is_none());
 
         // The item comes back unchanged for inline sending.
@@ -405,5 +424,26 @@ mod tests {
         let returned = put(&cache, "hash-b", original.clone());
         assert_eq!(returned, original);
         assert!(!cache.is_cached("hash-b"));
+    }
+
+    #[test]
+    fn touch_and_untouch_do_not_bump_writer_flag() {
+        let cache = create_cache(1 << 20, 1 << 16);
+        cache.set_n_readers(1);
+
+        let address = put(&cache, "hash-a", item_with_tensor(8));
+        assert!(address.contains_key("address"));
+
+        let id = cache.touch("hash-a").expect("cached item should touch");
+        assert_eq!(cache.touch("hash-a"), Some(id));
+        assert!(cache.touch("hash-missing").is_none());
+
+        cache.untouch(id);
+        cache.untouch(id);
+        // Untouching after clear or extra untouch is a safe no-op.
+        cache.untouch(id);
+        cache.clear();
+        cache.untouch(id);
+        assert!(cache.touch("hash-a").is_none());
     }
 }

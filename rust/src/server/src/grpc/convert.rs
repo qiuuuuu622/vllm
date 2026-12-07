@@ -357,6 +357,7 @@ pub fn to_prompt_info(
     prompt_token_ids: &[u32],
     prompt_logprobs: Option<&DecodedPromptLogprobs>,
     cache_usage: PromptCacheUsage,
+    mm_features: Vec<pb::MediaItem>,
     opts: &ResponseOpts,
 ) -> pb::PromptInfo {
     let token_ids = if opts.prompt_token_ids {
@@ -378,6 +379,11 @@ pub fn to_prompt_info(
         candidate_tokens,
         num_cached_tokens: Some(cache_usage.cached_token_count as u32),
         num_cache_creation_tokens: Some(cache_usage.cache_creation_token_count as u32),
+        mm_features: if opts.prompt_token_ids {
+            mm_features
+        } else {
+            vec![]
+        },
     }
 }
 
