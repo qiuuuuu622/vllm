@@ -653,6 +653,7 @@ def test_shm_receiver_ack_only_for_prefix_covered_items(monkeypatch):
         # reader counts.
         p0.touch_sender_cache_item("img_cov")
         addr_cov_2, _ = p0.get_and_update_item(None, "img_cov")
+        assert addr_cov_2 is not None
         forged_sig = list(addr_cov_2["signature"].data)
         forged_sig[0] ^= 0xFF
         forged_addr = p0.address_as_item(
