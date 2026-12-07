@@ -733,6 +733,7 @@ class KimiDecoderLayer(nn.Module):
         vllm_config: VllmConfig,
         prefix: str = "",
         topk_indices_buffer: torch.Tensor | None = None,
+        dcp_scores_buffer: torch.Tensor | None = None,
     ) -> None:
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -786,6 +787,7 @@ class KimiDecoderLayer(nn.Module):
                     quant_config=quant_config,
                     prefix=f"{prefix}.self_attn",
                     topk_indices_buffer=topk_indices_buffer,
+                    dcp_scores_buffer=dcp_scores_buffer,
                 )
             else:
                 self.self_attn = KimiMLAAttention(
@@ -980,6 +982,7 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
         # Single model-level top-k buffer shared by all DSA layers; required
         # by KimiK3DSAAttention.
         self.topk_indices_buffer: torch.Tensor | None = None
+        self.dcp_scores_buffer: torch.Tensor | None = None
         if config.dsa_config is not None and any(
             config.is_dsa_layer(layer_idx)
             for layer_idx in range(config.num_hidden_layers)
@@ -993,6 +996,19 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
                 dtype=torch.int32,
                 device=topk_buffer_device,
             )
+            if vllm_config.parallel_config.decode_context_parallel_size > 1:
+                spec = vllm_config.speculative_config
+                score_rows = max(
+                    vllm_config.scheduler_config.max_num_batched_tokens,
+                    vllm_config.scheduler_config.max_num_seqs
+                    * (1 + (spec.num_speculative_tokens if spec else 0)),
+                    vllm_config.compilation_config.max_cudagraph_capture_size or 0,
+                )
+                self.dcp_scores_buffer = torch.empty(
+                    (score_rows, config.dsa_config.index_topk),
+                    dtype=torch.float32,
+                    device=topk_buffer_device,
+                )
 
         def get_layer(prefix: str):
             return KimiDecoderLayer(
@@ -1000,6 +1016,7 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
                 vllm_config,
                 prefix,
                 topk_indices_buffer=self.topk_indices_buffer,
+                dcp_scores_buffer=self.dcp_scores_buffer,
             )
 
         self.start_layer, self.end_layer, self.layers = make_layers(

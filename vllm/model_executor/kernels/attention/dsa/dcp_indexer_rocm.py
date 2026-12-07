@@ -137,3 +137,96 @@ def select_dcp_candidates(gathered: torch.Tensor, out: torch.Tensor) -> None:
         out.stride(1),
         B=256,
     )
+
+
+@triton.jit(
+    do_not_specialize=[
+        "rows",
+        "width",
+        "logits_stride0",
+        "indices_stride0",
+        "out_stride0",
+        "starts_stride",
+    ]
+)
+def _gather_local_dcp_scores_kernel(
+    logits,
+    indices,
+    row_starts,
+    output,
+    rows,
+    k: tl.constexpr,
+    width,
+    logits_stride0,
+    logits_stride1: tl.constexpr,
+    indices_stride0,
+    indices_stride1: tl.constexpr,
+    out_stride0,
+    out_stride1: tl.constexpr,
+    starts_stride,
+    has_offsets: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    row = offsets // k
+    col = offsets % k
+    mask = row < rows
+    row64 = row.to(tl.int64)
+    col64 = col.to(tl.int64)
+    local = tl.load(
+        indices + row64 * indices_stride0 + col64 * indices_stride1,
+        mask=mask,
+        other=-1,
+    ).to(tl.int64)
+    column = local
+    if has_offsets:
+        column += tl.load(
+            row_starts + row64 * starts_stride, mask=mask, other=0
+        ).to(tl.int64)
+    valid = mask & (local >= 0) & (column >= 0) & (column < width)
+    score = tl.load(
+        logits + row64 * logits_stride0 + column * logits_stride1,
+        mask=valid,
+        other=float("-inf"),
+    )
+    valid &= tl.abs(score) < float("inf")
+    tl.store(
+        output + row64 * out_stride0 + col64 * out_stride1,
+        tl.where(valid, score, float("-inf")),
+        mask=mask,
+    )
+
+
+def gather_local_dcp_scores(
+    logits: torch.Tensor,
+    indices: torch.Tensor,
+    output: torch.Tensor,
+    row_starts: torch.Tensor | None = None,
+) -> None:
+    """Gather local FP32 scores matching rank-local top-k indices (-inf for invalid)."""
+    assert logits.dtype == torch.float32 and indices.dtype == torch.int32
+    assert output.dtype == torch.float32 and output.shape == indices.shape
+    if output.numel() == 0:
+        return
+    if logits.shape[1] == 0:
+        output.fill_(float("-inf"))
+        return
+    rows, k = indices.shape
+    _gather_local_dcp_scores_kernel[(triton.cdiv(output.numel(), 256),)](
+        logits,
+        indices,
+        row_starts if row_starts is not None else logits,
+        output,
+        rows,
+        k,
+        logits.shape[1],
+        logits.stride(0),
+        logits.stride(1),
+        indices.stride(0),
+        indices.stride(1),
+        output.stride(0),
+        output.stride(1),
+        row_starts.stride(0) if row_starts is not None else 0,
+        row_starts is not None,
+        BLOCK=256,
+    )

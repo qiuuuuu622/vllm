@@ -46,8 +46,8 @@ from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backends.mla import indexer as v32_indexer
 from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadata
 from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
+    _rocm_aiter_sparse_attn_indexer_impl,
     indexer_k_quant_and_cache_triton,
-    rocm_aiter_sparse_attn_indexer,
     rocm_fp8_paged_mqa_logits,
 )
 
@@ -119,6 +119,18 @@ class KimiK3DSAIndexerKNorm(nn.Module):
         return F.layer_norm(x, self.normalized_shape, weight, bias, self.eps)
 
 
+def _can_use_dcp_prefill_scores(
+    m: DeepseekV32IndexerMetadata | None,
+    num_tokens: int,
+    scores: torch.Tensor | None,
+) -> bool:
+    if m is None or scores is None or not m.num_prefills:
+        return False
+    if getattr(m, "use_pcp", False) or num_tokens > scores.shape[0]:
+        return False
+    return m.prefill is None or m.prefill.shardq_gather_indices is None
+
+
 @eager_break_during_capture
 def _indexer(
     hidden: torch.Tensor,
@@ -142,7 +154,7 @@ def _indexer(
         else None
     )
     if m is None or m.num_prefills:
-        rocm_aiter_sparse_attn_indexer(
+        _rocm_aiter_sparse_attn_indexer_impl(
             hidden,
             prefix,
             cache,
@@ -160,6 +172,9 @@ def _indexer(
             dcp_rank=rank,
             dcp_world_size=world,
             cp_interleave=interleave,
+            dcp_scores_buffer=scores
+            if _can_use_dcp_prefill_scores(m, hidden.shape[0], scores)
+            else None,
         )
         return
 
@@ -401,6 +416,7 @@ class KimiK3DSAIndexer(nn.Module):
         cache_config: CacheConfig | None = None,
         quant_config: QuantizationConfig | None = None,
         topk_indices_buffer: torch.Tensor | None = None,
+        dcp_scores_buffer: torch.Tensor | None = None,
         prefix: str = "",
     ) -> None:
         super().__init__()
@@ -472,19 +488,23 @@ class KimiK3DSAIndexer(nn.Module):
         self.max_total_seq_len = v32_indexer.get_max_prefill_buffer_size(vllm_config)
         self.topk_indices_buffer = topk_indices_buffer
         self.dcp_scores = None
+        self.dcp_scores_prefill_state: list[bool] = [False]
         if vllm_config.parallel_config.decode_context_parallel_size > 1:
             assert topk_indices_buffer is not None
-            spec = vllm_config.speculative_config
-            rows = max(
-                vllm_config.scheduler_config.max_num_seqs
-                * (1 + (spec.num_speculative_tokens if spec else 0)),
-                vllm_config.compilation_config.max_cudagraph_capture_size or 0,
-            )
-            self.dcp_scores = torch.empty(
-                (rows, self.topk_tokens),
-                dtype=torch.float32,
-                device=topk_indices_buffer.device,
-            )
+            if dcp_scores_buffer is not None:
+                self.dcp_scores = dcp_scores_buffer
+            else:
+                spec = vllm_config.speculative_config
+                rows = max(
+                    vllm_config.scheduler_config.max_num_seqs
+                    * (1 + (spec.num_speculative_tokens if spec else 0)),
+                    vllm_config.compilation_config.max_cudagraph_capture_size or 0,
+                )
+                self.dcp_scores = torch.empty(
+                    (rows, self.topk_tokens),
+                    dtype=torch.float32,
+                    device=topk_indices_buffer.device,
+                )
         self.indexer_op = (
             None
             if self.use_fp4
@@ -558,6 +578,7 @@ class KimiK3DSAIndexer(nn.Module):
         index_k = self.k_index_norm(self.wk_index(hidden_states)[0])
         index_v = self.wv_index(hidden_states)[0]
         if self.use_fp4:
+            self.dcp_scores_prefill_state[0] = False
             dcp = get_dcp_group()
             torch.ops.vllm.kimi_fp4_indexer(
                 index_q,
@@ -580,6 +601,15 @@ class KimiK3DSAIndexer(nn.Module):
         indexer_op = self.indexer_op
         assert indexer_op is not None
         if self.dcp_scores is not None:
+            metadata = get_forward_context().attn_metadata
+            layer_m = (
+                cast(DeepseekV32IndexerMetadata, metadata.get(self.k_cache.prefix))
+                if isinstance(metadata, dict)
+                else None
+            )
+            self.dcp_scores_prefill_state[0] = _can_use_dcp_prefill_scores(
+                layer_m, hidden_states.shape[0], self.dcp_scores
+            )
             torch.ops.vllm.kimi_dcp_score_indexer(
                 hidden_states,
                 q_fp8,
@@ -622,6 +652,7 @@ class KimiK3DSAAttention(nn.Module):
         prefix: str = "",
         reduce_results: bool = True,
         topk_indices_buffer: torch.Tensor | None = None,
+        dcp_scores_buffer: torch.Tensor | None = None,
     ) -> None:
         super().__init__()
         if config.dsa_config is None:
@@ -770,6 +801,7 @@ class KimiK3DSAAttention(nn.Module):
             cache_config=cache_config,
             quant_config=quant_config,
             topk_indices_buffer=self.topk_indices_buffer,
+            dcp_scores_buffer=dcp_scores_buffer,
             prefix=f"{prefix}.dsa_indexer",
         )
 
