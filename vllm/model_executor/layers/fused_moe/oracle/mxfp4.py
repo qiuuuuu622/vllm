@@ -1667,6 +1667,15 @@ def prepare_pre_processed_mxfp4_moe_layer(
 ) -> None:
     """Rebuild backend-specific metadata for pre-processed MXFP4 MoE weights
     without converting or repacking tensors."""
+    if mxfp4_backend == Mxfp4MoeBackend.AITER_MXFP4_BF16:
+        import os
+
+        os.environ["AITER_BF16_FP8_MOE_BOUND"] = "0"
+        for attr in ("w13_weight", "w2_weight"):
+            param = getattr(layer, attr, None)
+            if param is not None:
+                param.is_shuffled = True
+        return
     if mxfp4_backend == Mxfp4MoeBackend.HUMMING:
         from vllm.model_executor.layers.quantization.utils.humming import (
             prepare_humming_moe_configs_for_pre_processed,
