@@ -206,7 +206,9 @@ def unsupported(vllm_config) -> list[str]:
             "adaptive verification",
         ),
         (
-            spec is not None and spec.uses_dynamic_speculative_decoding(),
+            spec is not None
+            and spec.uses_dynamic_speculative_decoding()
+            and pc.decode_context_parallel_size != DCP,
             "dynamic speculative decoding",
         ),
         # K1 keeps a BF16 conv state and an FP32 recurrent state in place; it
@@ -255,13 +257,17 @@ def m1c_serves(q: int, seqs: int) -> bool:
 
 
 def step_reasons(vllm_config, check_m1c: bool = True) -> list[str]:
-    """The speculative step configurations served: a full step fits one launch,
-    and at DCP1 every step runs M1c (`check_m1c`: M1c's geometry needs the
-    kernels' modules, so only on a supported platform)."""
+    """The speculative step configurations served: at DCP8 every uniform step
+    up to MAX_ROWS runs the kernels and wider or narrower-tier dynamic steps
+    fall back to vLLM's decode; at DCP1 every step must fit M1c (`check_m1c`:
+    M1c's geometry needs the kernels' modules, so only on a supported
+    platform)."""
     spec = vllm_config.speculative_config
     assert spec is not None
     q = spec.num_speculative_tokens + 1
     seqs = vllm_config.scheduler_config.max_num_seqs
+    if vllm_config.parallel_config.decode_context_parallel_size != 1:
+        return []
     if seqs not in MAX_SEQS or seqs * q > MAX_ROWS:
         k = q - 1
         return [
@@ -270,8 +276,6 @@ def step_reasons(vllm_config, check_m1c: bool = True) -> list[str]:
                 f"or 8 with max_num_seqs x (k + 1) <= {MAX_ROWS})"
             )
         ]
-    if vllm_config.parallel_config.decode_context_parallel_size != 1:
-        return []
     m1 = m1_reasons(vllm_config)
     if m1:
         return ["DCP1 without M1 (" + "; ".join(m1) + ")"]

@@ -382,7 +382,13 @@ def test_mla_without_m1_runs_vllm_ops(on_mi355x, monkeypatch, over, env, why):
         ),
         ({"speculative_config.num_speculative_tokens": 16}, "more than 15"),
         ({"speculative_config.enable_adaptive_verification": True}, "adaptive"),
-        ({"speculative_config.dynamic": True}, "dynamic speculative"),
+        (
+            {
+                "parallel_config.decode_context_parallel_size": 1,
+                "speculative_config.dynamic": True,
+            },
+            "dynamic speculative",
+        ),
         ({"cache_config.mamba_cache_dtype": "float32"}, "KDA cache dtypes"),
         ({"cache_config.use_replayssm": True}, "ReplaySSM"),
         (
@@ -423,6 +429,7 @@ def _step(dcp: int, seqs: int, k: int) -> SimpleNamespace:
     [
         *[(8, s, k) for s, k in [(1, 1), (1, 3), (1, 7), (1, 15), (2, 1), (2, 3)]],
         *[(8, s, k) for s, k in [(2, 7), (4, 1), (4, 3), (8, 1)]],
+        *[(8, s, k) for s, k in [(3, 1), (16, 1), (4, 7), (8, 3), (64, 4), (256, 7)]],
         *[(1, s, k) for s, k in [(1, 3), (1, 7), (2, 3), (2, 7)]],
     ],
 )
@@ -430,14 +437,25 @@ def test_served_steps_are_accepted(on_mi355x, dcp, seqs, k):
     assert runtime.unsupported(_step(dcp, seqs, k)) == []
 
 
+def test_dcp8_dynamic_spec_and_large_max_num_seqs_are_accepted(on_mi355x):
+    cfg = _vllm_config(
+        **{
+            "parallel_config.decode_context_parallel_size": 8,
+            "scheduler_config.max_num_seqs": 64,
+            "speculative_config.num_speculative_tokens": 7,
+            "speculative_config.dynamic": True,
+        }
+    )
+    assert runtime.unsupported(cfg) == []
+    dc = specialized_decode_config(cfg)
+    assert dc is not None and dc.widths == (8, 16)
+
+
 @pytest.mark.parametrize(
     "dcp, seqs, k, reason",
     [
-        (8, 3, 1, "max_num_seqs 3 at 1"),
-        (8, 16, 1, "max_num_seqs 16 at 1"),
-        (8, 4, 7, "max_num_seqs 4 at 7"),
-        (8, 8, 3, "max_num_seqs 8 at 3"),
-        (8, 256, 7, "max_num_seqs 256 at 7"),
+        (1, 3, 3, "max_num_seqs 3 at 3"),
+        (1, 4, 7, "max_num_seqs 4 at 7"),
         (1, 2, 15, "max_num_seqs 2 at 15"),
         # 3 requests at qlen 4 (12 rows): M1c's 80 splits do not share out
         (1, 4, 3, "DCP1 runs M1c only"),
