@@ -2556,3 +2556,57 @@ def test_calibration_ag_rs_v_uses_overlap_helper_and_cache_key(
     saved = json.loads(cache_file.read_text(encoding="utf-8"))
     overlap_flags = {v["key"]["overlap_lse_ag"] for v in saved.values()}
     assert overlap_flags == {True, False}
+
+
+def test_mla_process_weights_preprocessed_restores_dcp_weights(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """IPC-cached weights preloaded at DCP=1 must still materialize W_UV_dcp,
+    W_UK_T_dcp_qrep, and real dcp_manager.device on a DCP>1 worker."""
+    from vllm.model_executor.layers.attention import mla_attention as mla_mod
+
+    dcp_world = 4
+    w_uk_t = torch.arange(2 * 3 * 4, dtype=torch.bfloat16).view(2, 3, 4)
+    w_uv = torch.arange(2 * 4 * 5, dtype=torch.bfloat16).view(2, 4, 5)
+
+    class _FakeDcpGroup:
+        def all_gather(self, x: torch.Tensor, dim: int = 0) -> torch.Tensor:
+            return x.repeat_interleave(dcp_world, dim=dim)
+
+    monkeypatch.setattr(mla_mod, "is_weights_pre_processed", lambda: True)
+    monkeypatch.setattr(mla_mod, "restore_mla_mxfp8_weight", lambda *_a, **_k: False)
+    monkeypatch.setattr(mla_mod, "get_dcp_group", lambda: _FakeDcpGroup())
+    monkeypatch.setattr(mla_mod, "set_default_quant_scales", lambda *_a, **_k: None)
+
+    attn = mla_mod.MLAAttention.__new__(mla_mod.MLAAttention)
+    torch.nn.Module.__init__(attn)
+    attn.act_dtype = torch.bfloat16
+    attn.is_amx_bmm_enabled = False
+    attn.dcp_q_replicate = True
+    attn.num_heads = 2
+    attn.qk_nope_head_dim = 3
+    attn.kv_lora_rank = 4
+    attn.v_head_dim = 5
+    attn.quant_config = None
+    attn.layer_name = "test_mla"
+    attn.W_UK_T = torch.nn.Parameter(w_uk_t.clone(), requires_grad=False)
+    attn.W_UV = torch.nn.Parameter(w_uv.clone(), requires_grad=False)
+    attn.W_UK_T_dcp_qrep = None
+    attn.W_UV_dcp = None
+    attn.W_UV_mxfp8 = None
+    attn.impl = SimpleNamespace(  # type: ignore[assignment]
+        process_weights_after_loading=lambda _dt: None
+    )
+    attn.dcp_manager = SimpleNamespace(
+        device=torch.device("meta"),
+        v_up_proj_combine=lambda *_a, **_k: None,
+    )  # type: ignore[assignment]
+
+    attn.process_weights_after_loading()
+
+    assert attn.dcp_manager.device == w_uv.device
+    assert attn.W_UK_T_dcp_qrep is not None
+    assert attn.W_UK_T_dcp_qrep.shape == (2 * dcp_world, 3, 4)
+    assert attn.W_UV_dcp is not None
+    assert attn.W_UV_dcp.shape == (2 * dcp_world, 4, 5)
+    assert torch.equal(attn.W_UV_dcp, w_uv.repeat_interleave(dcp_world, dim=0))
