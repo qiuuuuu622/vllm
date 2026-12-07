@@ -1409,11 +1409,15 @@ class CudaCommunicator(DeviceCommunicatorBase):
             from vllm.v1.attention.ops.dcp_v_first_int8_rs import (
                 close_pcie_v_first_int8_rs_workspaces,
             )
+            from vllm.v1.attention.ops.rocm_dcp_mailbox import (
+                close_rocm_dcp_mailbox_workspaces,
+            )
 
             close_pcie_dma_pairwise_exchanges(unique_name)
             close_indexer_dcp_gather_workspaces(unique_name)
             close_pcie_sharded_dcp_topk_workspaces(unique_name)
             close_pcie_v_first_int8_rs_workspaces(unique_name)
+            close_rocm_dcp_mailbox_workspaces(unique_name)
         self.pcie = PcieCollectiveRouter(self.world_size)
         self._uniform_all_gather = None
         if self.pcie_dma_ring is not None:

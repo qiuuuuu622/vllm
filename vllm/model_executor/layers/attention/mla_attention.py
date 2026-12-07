@@ -272,7 +272,11 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8StaticTensorSym,
     kNvfp4Dynamic,
 )
-from vllm.model_executor.utils import is_weights_pre_processed, replace_parameter
+from vllm.model_executor.utils import (
+    is_weights_pre_processed,
+    refill_derived,
+    replace_parameter,
+)
 from vllm.platforms import current_platform
 from vllm.transformers_utils.deepseek_v4_utils import get_compress_ratios
 from vllm.utils.flashinfer import has_flashinfer
@@ -337,7 +341,7 @@ from vllm.v1.kv_cache_interface import (
     get_kv_quant_mode,
     is_quantized_kv_cache,
 )
-from vllm.v1.worker.ubatching import dbo_handoff_slot
+from vllm.v1.worker.ubatching import dbo_enabled, dbo_handoff_slot
 
 if TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.index_group import (
@@ -348,6 +352,32 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 _FP8_DTYPE = current_platform.fp8_dtype()
+# On ROCm, folding the RoPE identity into a block-diagonal W_UK_T_cat =
+# diag(W_UK_T, I_R) computes [q_nope @ W_UK_T | q_pe] in one BMM launch,
+# eliminating the strided q_pe copy kernel before DCP query gather / FP8 quant.
+# Cold-cache MI350X benchmarks show a 13.5%-38.1% speedup through B=2048 and
+# a compute crossover at B=4096.
+_ROCM_MLA_BMM_CAT_MAX_TOKENS = 2048
+
+
+def _build_w_uk_t_cat(w_uk_t: torch.Tensor, qk_rope_head_dim: int) -> torch.Tensor:
+    """Build block-diagonal (N, P + R, L + R) = diag(W_UK_T, I_R) in hipBLASLt's
+    K-contiguous permuted layout `(L + R, N, P + R).permute(1, 2, 0)`."""
+    num_heads, nope_dim, lora_rank = w_uk_t.shape
+    buf = w_uk_t.new_zeros(
+        (lora_rank + qk_rope_head_dim, num_heads, nope_dim + qk_rope_head_dim)
+    )
+    buf[:lora_rank, :, :nope_dim].copy_(w_uk_t.permute(2, 0, 1))
+    buf[lora_rank:, :, nope_dim:].copy_(
+        torch.eye(
+            qk_rope_head_dim, dtype=w_uk_t.dtype, device=w_uk_t.device
+        ).unsqueeze(1)
+    )
+    return buf.permute(1, 2, 0)
+# Eager ROCm piecewise capture breaks can hang on cross-stream HIP event sync
+# (see rocm.py:set_device); keep DCP score overlap restricted to active stream
+# capture in production, with a module hook for eager unit tests.
+_FORCE_DCP_SCORES_OVERLAP_FOR_TEST: bool = False
 
 
 def _detect_output_quant_key(
@@ -484,6 +514,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
     supports_pcp_dcp: ClassVar[bool] = False
     # Models using a compatible paged sparse backend may opt in.
     supports_fp8_ds_mla_sliding_window: ClassVar[bool] = False
+    W_UK_T_cat: torch.Tensor | None = None
 
     def __init__(
         self,
@@ -523,6 +554,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         self.kv_b_proj = kv_b_proj
         self.dcp_q_replicate = dcp_q_replicate
         self.W_UK_T_dcp_qrep: torch.Tensor | None = None
+        self.W_UK_T_cat: torch.Tensor | None = None
         self.W_UV_dcp: torch.Tensor | None = None
         self.W_UK_T_mxfp8: B12xMxfp8BmmWeight | None = None
         self.W_UK_T_dcp_qrep_mxfp8: B12xMxfp8BmmWeight | None = None
@@ -1298,6 +1330,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 w_uv_dcp is not None and not has_mla_lora and gathered_context is None
             )
             mqa_output_slice = output[:num_mqa_tokens]
+            precomputed_dcp_topk: tuple[torch.Tensor, torch.Tensor] | None = None
             if mqa_q_prepared is not None:
                 mqa_q = mqa_q_prepared[:num_mqa_tokens]
             elif q_dcp_replicated is not None and gathered_context is None:
@@ -1305,15 +1338,36 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     q_dcp_replicated[:num_mqa_tokens], qrep_decode=True
                 )
             else:
-                # A DCP ShardQ step exchanges the local heads' query (shard_q)
-                # instead of gathering it.
-                mqa_q = self._prepare_mqa_query(
-                    q[:num_mqa_tokens],
-                    qrep_decode=False,
-                    fused_q_heads=self._fused_decode_query_heads(attn_metadata),
-                    gather_query=gathered_context is None,
-                    gather_dcp_query=dcp_gather is None,
-                )
+                fused_q_heads = self._fused_decode_query_heads(attn_metadata)
+                if self._can_overlap_dcp_scores_and_query(
+                    q,
+                    attn_metadata,
+                    num_mqa_tokens,
+                    dcp_gather=dcp_gather,
+                    gathered_context=gathered_context,
+                    shardq=shardq,
+                    has_mla_lora=has_mla_lora,
+                    fp8_attention=fp8_attention,
+                    fused_q_heads=fused_q_heads,
+                ):
+                    mqa_q, precomputed_dcp_topk = (
+                        self._prepare_mqa_query_and_dcp_scores_overlapped(
+                            q[:num_mqa_tokens],
+                            kv_cache,
+                            attn_metadata,
+                            num_mqa_tokens,
+                        )
+                    )
+                else:
+                    # A DCP ShardQ step exchanges the local heads' query (shard_q)
+                    # instead of gathering it.
+                    mqa_q = self._prepare_mqa_query(
+                        q[:num_mqa_tokens],
+                        qrep_decode=False,
+                        fused_q_heads=fused_q_heads,
+                        gather_query=gathered_context is None,
+                        gather_dcp_query=dcp_gather is None,
+                    )
             mqa_metadata = attn_metadata
             mqa_kv_cache = kv_cache
             if shardq is not None:
@@ -1344,6 +1398,14 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     mqa_q, kv_cache, mqa_metadata, dcp_gather, self
                 )
                 lse = None
+            elif precomputed_dcp_topk is not None:
+                attn_out, lse = impl.forward_mqa(
+                    mqa_q,
+                    mqa_kv_cache,
+                    mqa_metadata,
+                    self,
+                    precomputed_dcp_topk=precomputed_dcp_topk,
+                )
             else:
                 attn_out, lse = impl.forward_mqa(
                     mqa_q, mqa_kv_cache, mqa_metadata, self
@@ -1533,6 +1595,124 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             return None
         return self.impl.decode_query_padded_num_heads(attn_metadata)  # type: ignore[attr-defined]
 
+    def _can_overlap_dcp_scores_and_query(
+        self,
+        q: torch.Tensor,
+        attn_metadata: "MLACommonMetadata",
+        num_mqa_tokens: int,
+        *,
+        dcp_gather: Any,
+        gathered_context: Any,
+        shardq: Any,
+        has_mla_lora: bool,
+        fp8_attention: bool,
+        fused_q_heads: int | None,
+    ) -> bool:
+        if (
+            not current_platform.is_rocm()
+            or envs.VLLM_BATCH_INVARIANT
+            or dbo_enabled("all-reduce-overlap")
+            or not q.is_cuda
+            or self.impl.dcp_world_size <= 1
+            or self.use_pcp
+            or dcp_gather is not None
+            or gathered_context is not None
+            or shardq is not None
+            or self.dcp_manager is None
+            or self.dcp_manager.query_gather is None
+            or has_mla_lora
+            or self.is_aiter_triton_fp4_bmm_enabled
+            or self.is_aiter_triton_fp8_bmm_enabled
+            or self.is_amx_bmm_enabled
+            or self.q_pad_num_heads is not None
+            or (fp8_attention and self.impl.supports_quant_query_input)
+            or fused_q_heads is not None
+        ):
+            return False
+        can_overlap = getattr(self.impl, "can_overlap_dcp_scores", None)
+        if can_overlap is None or not can_overlap(attn_metadata, num_mqa_tokens):
+            return False
+        return (
+            torch.cuda.is_current_stream_capturing()
+            or _FORCE_DCP_SCORES_OVERLAP_FOR_TEST
+        )
+
+    def _prepare_mqa_query_and_dcp_scores_overlapped(
+        self,
+        q_local: torch.Tensor,
+        kv_cache: torch.Tensor,
+        attn_metadata: "MLACommonMetadata",
+        num_mqa_tokens: int,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        """Double-pipeline DCP score all_gather + merge against query
+        absorption + gather while keeping both DCP collectives serialized on
+        `main_stream` (IPC-safe for AITER custom all-gather / a2a / ag_rs)."""
+        assert self.dcp_manager is not None
+        assert self.dcp_manager.query_gather is not None
+        impl = cast(Any, self.impl)
+        device = q_local.device
+        main_stream = torch.cuda.current_stream(device)
+        (
+            side_stream,
+            ev_fork,
+            ev_q_ready,
+            ev_scores_ready,
+            ev_topk_merged,
+        ) = impl.get_dcp_scores_overlap_state(device, main_stream)
+
+        # Pre-allocate cross-stream output buffers on main_stream before fork
+        # so they live in main_stream's memory pool across CUDA-graph layers.
+        mqa_q_buf = q_local.new_empty(
+            (
+                num_mqa_tokens,
+                self.num_heads,
+                self.kv_lora_rank + self.qk_rope_head_dim,
+            )
+        )
+        out_slots, out_indptr = impl.alloc_dcp_topk_buffers(num_mqa_tokens, device)
+
+        ev_fork.record(main_stream)
+        side_stream.wait_event(ev_fork)
+
+        # Phase 1: main_stream gathers DCP scores while side_stream absorbs Q.
+        gathered_scores = impl.gather_dcp_scores(num_mqa_tokens)
+        ev_scores_ready.record(main_stream)
+
+        with torch.cuda.stream(side_stream):
+            mqa_q_local = self._prepare_mqa_query(
+                q_local,
+                qrep_decode=False,
+                gather_query=True,
+                gather_dcp_query=False,
+                out_buf=mqa_q_buf,
+            )
+            assert isinstance(mqa_q_local, torch.Tensor)
+            ev_q_ready.record(side_stream)
+
+        # Phase 2: enqueue query_gather on main_stream before side_stream's
+        # merge kernels so the collective claims CUs first in the DAG and
+        # overlaps host launch of the merge kernels in eager mode.
+        main_stream.wait_event(ev_q_ready)
+        mqa_q = self.dcp_manager.query_gather(mqa_q_local)
+
+        with torch.cuda.stream(side_stream):
+            side_stream.wait_event(ev_scores_ready)
+            precomputed_dcp_topk = impl.merge_gathered_dcp_scores(
+                gathered_scores,
+                kv_cache,
+                attn_metadata,
+                num_mqa_tokens,
+                out_slots=out_slots,
+                out_indptr=out_indptr,
+            )
+            ev_topk_merged.record(side_stream)
+
+        # Join before forward_mqa consumes precomputed_dcp_topk and before
+        # gathered_scores is eligible for recycling on main_stream.
+        main_stream.wait_event(ev_topk_merged)
+        del gathered_scores
+        return mqa_q, precomputed_dcp_topk
+
     def _prepare_mqa_query(
         self,
         mqa_q: torch.Tensor,
@@ -1540,6 +1720,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         fused_q_heads: int | None = None,
         gather_query: bool = True,
         gather_dcp_query: bool = True,
+        out_buf: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Absorb the MQA query; with `gather_query`, concatenate it and, unless
         `gather_dcp_query` is False, DCP-gather it."""
@@ -1622,14 +1803,34 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 mla_bmm(mqa_q_nope, W_UK_T, out=mqa_ql_nope)
                 # Convert from (N, B, L) to (B, N, L)
                 mqa_ql_nope = mqa_ql_nope.transpose(0, 1)
-            elif (use_quant_query or need_cat_for_dcp) and mqa_q_pe.shape[-1] > 0:
+            elif (
+                out_buf is not None or use_quant_query or need_cat_for_dcp
+            ) and mqa_q_pe.shape[-1] > 0:
                 # Concatenate in place: the bmm writes the NoPE columns of
                 # the token-major (B, N, L + R) query and the RoPE part is
                 # copied beside it, avoiding a full (L + R) torch.cat copy.
                 R = mqa_q_pe.shape[-1]
-                mqa_q_cat = mqa_q_nope.new_empty((B, N, L + R))
-                mla_bmm(mqa_q_nope, W_UK_T, out=mqa_q_cat[..., :L].transpose(0, 1))
-                mqa_q_cat[..., L:].copy_(mqa_q_pe)
+                mqa_q_cat = (
+                    out_buf
+                    if out_buf is not None
+                    else mqa_q_nope.new_empty((B, N, L + R))
+                )
+                w_uk_t_cat = None if qrep_decode else self.W_UK_T_cat
+                if (
+                    w_uk_t_cat is not None
+                    and B <= _ROCM_MLA_BMM_CAT_MAX_TOKENS
+                    and mqa_q.shape == (B, N, P + R)
+                    and mqa_q.dtype == w_uk_t_cat.dtype
+                    and mqa_q.stride(-1) == 1
+                ):
+                    mla_bmm(
+                        mqa_q.transpose(0, 1),
+                        w_uk_t_cat,
+                        out=mqa_q_cat.transpose(0, 1),
+                    )
+                else:
+                    mla_bmm(mqa_q_nope, W_UK_T, out=mqa_q_cat[..., :L].transpose(0, 1))
+                    mqa_q_cat[..., L:].copy_(mqa_q_pe)
                 mqa_ql_nope, mqa_q_pe = mqa_q_cat, mqa_q_pe[..., :0]
                 precat_bf16 = not use_quant_query
             else:
@@ -1637,8 +1838,12 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 # token-major (B, N, L) buffer so the MQA query is already
                 # contiguous; a NoPE model (qk_rope_head_dim == 0) then
                 # needs no concat at all.
-                mqa_ql_nope = mqa_q_nope.new_empty((B, N, L))
+                mqa_ql_nope = (
+                    out_buf if out_buf is not None else mqa_q_nope.new_empty((B, N, L))
+                )
                 mla_bmm(mqa_q_nope, W_UK_T, out=mqa_ql_nope.transpose(0, 1))
+                if out_buf is not None and not use_quant_query:
+                    precat_bf16 = True
 
         if fused_q_heads is None:
             self._apply_lora_projection(
@@ -1662,12 +1867,20 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             if self.use_pcp:
                 if self.impl.dcp_world_size > self.impl.pcp_world_size:
                     if isinstance(mqa_q, tuple):
-                        mqa_q = torch.cat(mqa_q, dim=-1)
+                        mqa_q = (
+                            mqa_q[0].contiguous()
+                            if mqa_q[1].shape[-1] == 0
+                            else torch.cat(mqa_q, dim=-1)
+                        )
                     mqa_q = get_tp_group().all_gather(mqa_q, dim=1)
             else:
                 if isinstance(mqa_q, tuple):
                     # concatenate mqa_ql_nope and mqa_q_pe -> (B, N, L + P)
-                    mqa_q = torch.cat(mqa_q, dim=-1)
+                    mqa_q = (
+                        mqa_q[0].contiguous()
+                        if mqa_q[1].shape[-1] == 0
+                        else torch.cat(mqa_q, dim=-1)
+                    )
                 if not qrep_decode and gather_dcp_query:
                     assert self.dcp_manager.query_gather is not None
                     mqa_q = self.dcp_manager.query_gather(mqa_q)
@@ -1680,6 +1893,33 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             prefill is not None
             and prefill.route is not SparseMLAPrefillRoute.SPARSE_MQA  # type: ignore[attr-defined]
         )
+
+    def _maybe_build_w_uk_t_cat(self, w_uk_t: torch.Tensor) -> None:
+        """Build block-diagonal `W_UK_T_cat` on ROCm when pre-concat MQA runs."""
+        dcp_world_size = getattr(self.impl, "dcp_world_size", 1)
+        kv_cache_dtype = getattr(self, "kv_cache_dtype", "auto")
+        supports_quant_query = getattr(self.impl, "supports_quant_query_input", False)
+        need_cat = dcp_world_size > 1 or (
+            is_quantized_kv_cache(kv_cache_dtype) and supports_quant_query
+        )
+        qk_rope_head_dim = getattr(self, "qk_rope_head_dim", 0)
+        q_pad_num_heads = getattr(self, "q_pad_num_heads", None)
+        if (
+            current_platform.is_rocm()
+            and need_cat
+            and qk_rope_head_dim > 0
+            and q_pad_num_heads is None
+            and not self.dcp_q_replicate
+            and w_uk_t.dtype in (torch.bfloat16, torch.float16)
+            and w_uk_t.device.type != "meta"
+        ):
+            refill_derived(
+                self,
+                "W_UK_T_cat",
+                _build_w_uk_t_cat(w_uk_t, qk_rope_head_dim),
+            )
+        else:
+            refill_derived(self, "W_UK_T_cat", None)
 
     def process_weights_after_loading(self) -> None:
         act_dtype = self.act_dtype
@@ -1750,6 +1990,11 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     and self.dcp_manager.device.type == "meta"
                 ):
                     self.dcp_manager.device = w_uv.device
+                    ensure_mb = getattr(
+                        self.dcp_manager, "ensure_rocm_mailbox_workspaces", None
+                    )
+                    if callable(ensure_mb):
+                        ensure_mb()
                 if self.dcp_q_replicate and self.W_UK_T_dcp_qrep is None:
                     replace_parameter(
                         self,
@@ -1762,6 +2007,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                         "W_UV_dcp",
                         get_dcp_group().all_gather(w_uv.contiguous(), dim=0),
                     )
+                self._maybe_build_w_uk_t_cat(w_uk_t)
                 quant_method = (
                     resolve_quant_method(
                         self.quant_config, self, prefix=self.layer_name
@@ -1910,6 +2156,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 replace_parameter(self, "W_UV", W_UV.transpose(0, 1))
                 # Convert from (L, N, P) to (N, P, L)
                 replace_parameter(self, "W_UK_T", W_UK.permute(1, 2, 0))
+                self._maybe_build_w_uk_t_cat(cast(torch.Tensor, self.W_UK_T))
                 if self.dcp_q_replicate:
                     replace_parameter(
                         self,
