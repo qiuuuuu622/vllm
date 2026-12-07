@@ -1644,7 +1644,7 @@ class CoefficientsMma(Coefficients):
         class Storage:
             values: cute.struct.Align[  # type: ignore[type-arg,valid-type]
                 cute.struct.MemRange[Uint32, ROW_GROUP * self.row_words],  # type: ignore[name-defined,valid-type]
-                16,
+                16,  # type: ignore[valid-type]
             ]
             scratch: cute.struct.MemRange[Uint32, self.scratch_words]  # type: ignore[name-defined]
             stats: cute.struct.MemRange[Float32, ROW_GROUP * STATS]
