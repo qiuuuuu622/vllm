@@ -26,6 +26,7 @@ import platform
 import struct
 import sys
 import tempfile
+import time
 import weakref
 import zlib
 from collections.abc import Callable
@@ -1256,11 +1257,15 @@ def _allocate_huge_page_storage(
     # Fault the pages in before CUDA pins them, then collapse any small pages
     # while they are still unpinned so process_weights_after_loading does not
     # have to unregister and re-register the table.
+    t0 = time.perf_counter()
     owner[:: mmap.PAGESIZE] = 0
+    t_fault = time.perf_counter()
     tensor = torch.from_numpy(owner)
     pointer = tensor.data_ptr()
     huge, span = collapse_huge_pages(pointer, num_bytes)
+    t_collapse = time.perf_counter()
     result = torch.cuda.cudart().cudaHostRegister(pointer, num_bytes, 0)
+    t_pin = time.perf_counter()
     if result.value != 0:
         logger.warning(
             "Engram cudaHostRegister failed (%s); using pinned memory.", result
@@ -1276,6 +1281,16 @@ def _allocate_huge_page_storage(
             "CUDA did not recognize Engram registration; using pinned memory."
         )
         return None
+    if span > 0:
+        logger.info(
+            "Engram huge-page storage (%.2f GiB): prefault=%.2fs, "
+            "MADV_COLLAPSE=%.2fs (%.0f%% huge), pin=%.2fs",
+            num_bytes / (1 << 30),
+            t_fault - t0,
+            t_collapse - t_fault,
+            100 * huge / span,
+            t_pin - t_collapse,
+        )
     return tensor, huge, span
 
 
@@ -1542,21 +1557,25 @@ class ParallelEngramEmbedding(nn.Module):
         torch.accelerator.synchronize()
         self._peer_group.barrier()
 
-    def collapse_huge_pages(self) -> None:
+    def collapse_huge_pages(self, *, retry: bool = True) -> None:
         """Collapse table pages that faulted small into huge pages (Linux >= 6.1).
 
         CUDA registration pins the pages and pinned pages do not collapse, so
-        the table is unregistered for the collapse and registered again.
+        the table is unregistered for the collapse and registered again when
+        `retry` is True and pre-pin coverage is below the huge-page threshold.
         """
         if self._packed is None:
             return
         address, num_bytes = self._packed.data_ptr(), self._packed.nbytes
+        start = time.perf_counter()
+        retried = False
         if self._huge_page_coverage is not None:
             huge, span = self._huge_page_coverage
         else:
             # Pinned, only pages that are already huge succeed: this counts them.
             huge, span = collapse_huge_pages(address, num_bytes)
-        if huge < span:
+        if retry and huge < 0.9 * num_bytes and huge < span:
+            retried = True
             unpin_tensor(self._packed)
             try:
                 huge, span = collapse_huge_pages(address, num_bytes)
@@ -1564,12 +1583,24 @@ class ParallelEngramEmbedding(nn.Module):
                 pin_tensor(self._packed)
         self._huge_page_coverage = (huge, span)
         self._small_host_pages = huge < 0.9 * num_bytes
+        coverage_pct = 100 * huge / num_bytes if num_bytes else 0.0
+        elapsed_suffix = (
+            f" (retry took {time.perf_counter() - start:.2f}s)" if retried else ""
+        )
         if self._small_host_pages:
             logger.warning(
                 "Engram table: huge pages back %.0f%% of %.1f GiB after "
-                "MADV_COLLAPSE; host memory is too fragmented",
-                100 * huge / num_bytes,
+                "MADV_COLLAPSE%s; host memory is too fragmented",
+                coverage_pct,
                 num_bytes / (1 << 30),
+                elapsed_suffix,
+            )
+        elif span > 0:
+            logger.info(
+                "Engram table: huge pages back %.0f%% of %.1f GiB%s",
+                coverage_pct,
+                num_bytes / (1 << 30),
+                elapsed_suffix,
             )
 
     @property

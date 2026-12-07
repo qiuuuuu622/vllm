@@ -9,6 +9,7 @@ import fcntl
 import mmap
 import os
 import sys
+import time
 import weakref
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -50,17 +51,21 @@ def _collapse_mapping_huge_pages(address: int, nbytes: int) -> None:
         return
     if huge_page_bytes() <= mmap.PAGESIZE:
         return
+    start = time.perf_counter()
     try:
         huge, span = collapse_huge_pages(address, nbytes)
     except OSError as e:
         logger.debug("MADV_COLLAPSE failed on memfd mapping (%d bytes): %s", nbytes, e)
         return
+    elapsed = time.perf_counter() - start
     if span > 0 and huge < 0.9 * span:
         logger.warning(
             "Memfd weight storage: huge pages back %.0f%% of %.1f GiB after "
-            "MADV_COLLAPSE; host memory may be fragmented or shmem THP disabled",
+            "MADV_COLLAPSE in %.2fs; host memory may be fragmented or shmem "
+            "THP disabled",
             100 * huge / span,
             span / (1 << 30),
+            elapsed,
         )
 
 

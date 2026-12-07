@@ -3929,8 +3929,10 @@ class DeepseekV41LLMForCausalLM(
         if config.engram_config and config.engram_config.use_thp:
             # Loading weights refills the file cache; release it before
             # MADV_COLLAPSE. On a weight-snapshot hit, the checkpoint shards
-            # were never read.
-            if not is_restoring_weight_snapshot():
+            # were never read and _allocate_huge_page_storage already collapsed
+            # the tables before pinning, so skip retrying MADV_COLLAPSE.
+            restoring_snapshot = is_restoring_weight_snapshot()
+            if not restoring_snapshot:
                 model_config = config.model_config
                 drop_checkpoint_cache(
                     model_config.model_weights or model_config.model,
@@ -3944,7 +3946,9 @@ class DeepseekV41LLMForCausalLM(
                 self.model.layers, self.model.start_layer, self.model.end_layer
             ):
                 if layer.engram is not None:
-                    layer.engram.embed_tokens.collapse_huge_pages()
+                    layer.engram.embed_tokens.collapse_huge_pages(
+                        retry=not restoring_snapshot
+                    )
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
         return self.model.get_expert_mapping()
