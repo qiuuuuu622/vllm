@@ -1069,9 +1069,12 @@ class Scheduler(SchedulerInterface):
                 req_index += 1
                 continue
 
-            if self._ec_transfer_pending(
-                request, request.num_computed_tokens - request.num_output_placeholders
-            ):
+            running_ec_start = (
+                request.num_computed_tokens - request.num_output_placeholders
+            )
+            if not self.is_dsv41_encoder_only_prefill:
+                running_ec_start = max(running_ec_start, request.boundary_replay_end)
+            if self._ec_transfer_pending(request, running_ec_start):
                 req_index += 1
                 continue
 
@@ -1103,6 +1106,20 @@ class Scheduler(SchedulerInterface):
                 - self.num_sampled_tokens_per_step,
             )
 
+            # Keep boundary-cached replay tokens (< boundary_replay_end, which
+            # skip L0..19 on Decode) in their own step so partial boundary
+            # handoffs do not mix boundary-skipped tokens with uncached suffix
+            # tokens that still require L0..19 + multimodal embeddings.
+            if (
+                not self.is_dsv41_encoder_only_prefill
+                and self.scheduler_config.enable_chunked_prefill
+                and request.boundary_replay_end > request.num_computed_tokens
+            ):
+                num_new_tokens = min(
+                    num_new_tokens,
+                    request.boundary_replay_end - request.num_computed_tokens,
+                )
+
             # Apply Mamba alignment before encoder caps.
             if self.need_mamba_block_aligned_split:
                 num_new_tokens = self._mamba_block_aligned_split(
@@ -1115,6 +1132,16 @@ class Scheduler(SchedulerInterface):
             duplicate_encoder_inputs: list[int] = []
             new_encoder_compute_budget = encoder_compute_budget
             if request.has_encoder_inputs:
+                running_boundary_replay_end = (
+                    request.boundary_replay_end
+                    if (
+                        not self.is_dsv41_encoder_only_prefill
+                        and request.boundary_replay_end > 0
+                        and request.num_computed_tokens + num_new_tokens
+                        <= request.boundary_replay_end
+                    )
+                    else 0
+                )
                 (
                     encoder_inputs_to_schedule,
                     num_new_tokens,
@@ -1127,6 +1154,7 @@ class Scheduler(SchedulerInterface):
                     num_new_tokens,
                     encoder_compute_budget,
                     shift_computed_tokens=self.num_prefill_lookahead,
+                    boundary_replay_end=running_boundary_replay_end,
                 )
 
             # Multi-module MTP: avoid ending a prefill chunk within
@@ -1603,7 +1631,12 @@ class Scheduler(SchedulerInterface):
                         effective_computed_tokens = max(
                             0, num_computed_tokens - self.prefix_replay_tokens
                         )
-                    if self._ec_transfer_pending(request, effective_computed_tokens):
+                    ec_computed_tokens = (
+                        num_computed_tokens
+                        if boundary_loaded and not self.is_dsv41_encoder_only_prefill
+                        else effective_computed_tokens
+                    )
+                    if self._ec_transfer_pending(request, ec_computed_tokens):
                         skip_request(request_queue)
                         continue
 
@@ -1627,8 +1660,13 @@ class Scheduler(SchedulerInterface):
                     num_new_local_computed_tokens = 0
                     num_computed_tokens = request.num_computed_tokens
                     effective_computed_tokens = num_computed_tokens
+                    ec_computed_tokens = (
+                        max(effective_computed_tokens, request.boundary_replay_end)
+                        if not self.is_dsv41_encoder_only_prefill
+                        else effective_computed_tokens
+                    )
 
-                    if self._ec_transfer_pending(request, effective_computed_tokens):
+                    if self._ec_transfer_pending(request, ec_computed_tokens):
                         skip_request(request_queue)
                         continue
 
@@ -1781,6 +1819,22 @@ class Scheduler(SchedulerInterface):
                     num_new_tokens = min(num_new_tokens, request_token_budget)
                     assert num_new_tokens > 0
 
+                    effective_boundary_replay_end = (
+                        sync_boundary_replay_end
+                        if sync_boundary_replay_end is not None
+                        else request.boundary_replay_end
+                    )
+                    if (
+                        not self.is_dsv41_encoder_only_prefill
+                        and self.scheduler_config.enable_chunked_prefill
+                        and not pad_spec_decode
+                        and effective_boundary_replay_end > num_computed_tokens
+                    ):
+                        num_new_tokens = min(
+                            num_new_tokens,
+                            effective_boundary_replay_end - num_computed_tokens,
+                        )
+
                     # Apply Mamba alignment before encoder caps.
                     if self.need_mamba_block_aligned_split:
                         num_new_tokens = self._mamba_block_aligned_split(
@@ -1806,6 +1860,17 @@ class Scheduler(SchedulerInterface):
 
                     # Schedule encoder inputs.
                     if request.has_encoder_inputs:
+                        waiting_boundary_replay_end = (
+                            effective_boundary_replay_end
+                            if (
+                                not self.is_dsv41_encoder_only_prefill
+                                and not pad_spec_decode
+                                and effective_boundary_replay_end > 0
+                                and num_computed_tokens + num_new_tokens
+                                <= effective_boundary_replay_end
+                            )
+                            else 0
+                        )
                         (
                             encoder_inputs_to_schedule,
                             num_new_tokens,
@@ -1818,6 +1883,7 @@ class Scheduler(SchedulerInterface):
                             num_new_tokens,
                             encoder_compute_budget,
                             shift_computed_tokens=self.num_prefill_lookahead,
+                            boundary_replay_end=waiting_boundary_replay_end,
                         )
 
                     # Multi-module MTP: avoid ending a prefill chunk within
@@ -2563,6 +2629,7 @@ class Scheduler(SchedulerInterface):
         num_new_tokens: int,
         encoder_compute_budget: int,
         shift_computed_tokens: int = 0,
+        boundary_replay_end: int | None = None,
     ) -> tuple[list[int], int, int, list[int], list[int]]:
         """Determine which encoder inputs need to be scheduled in the current step,
         and update `num_new_tokens` and encoder token budget accordingly.
@@ -2598,12 +2665,26 @@ class Scheduler(SchedulerInterface):
         mm_hashes_to_schedule: dict[str, int] = {}
         num_embeds_to_schedule = 0
 
+        # Tokens strictly below `boundary_replay_end` on Decode skip L0..19 via
+        # the transferred boundary cache (`h_20`) and never need ViT embeddings.
+        effective_boundary_end = (
+            0
+            if self.is_dsv41_encoder_only_prefill or self.is_encoder_decoder
+            else (
+                request.boundary_replay_end
+                if boundary_replay_end is None
+                else boundary_replay_end
+            )
+        )
+        mm_start = max(num_computed_tokens, effective_boundary_end)
         encoder_window_end = (
             num_computed_tokens + num_new_tokens + shift_computed_tokens
         )
+        if not self.is_encoder_decoder and mm_start >= encoder_window_end:
+            return [], num_new_tokens, encoder_compute_budget, [], []
         lo, hi = get_mm_features_in_window(
             mm_features,
-            start=num_computed_tokens,
+            start=mm_start,
             end=encoder_window_end,
         )
         # For encoder-decoder, all inputs sit at start_pos=0, so lo=0 always.
@@ -2655,12 +2736,13 @@ class Scheduler(SchedulerInterface):
                 and (num_computed_tokens + num_new_tokens)
                 < (start_pos + num_encoder_tokens)
             ):
-                if num_computed_tokens < start_pos:
+                rollback_end = max(start_pos, mm_start)
+                if num_computed_tokens < rollback_end:
                     # Account for EAGLE shift when rolling back to avoid
                     # encoder cache miss. This ensures the scheduled range
-                    # stops before start_pos even with the shift.
+                    # stops before rollback_end even with the shift.
                     num_new_tokens = max(
-                        0, start_pos - (num_computed_tokens + shift_computed_tokens)
+                        0, rollback_end - (num_computed_tokens + shift_computed_tokens)
                     )
                 else:
                     # The chunk starts on or inside the item (a prefix cache hit
@@ -2708,7 +2790,7 @@ class Scheduler(SchedulerInterface):
                     # previous step.
                     continue
 
-            start_idx_rel = max(0, num_computed_tokens - start_pos)
+            start_idx_rel = max(0, mm_start - start_pos)
             end_idx_rel = min(num_encoder_tokens, encoder_window_end - start_pos)
             curr_embeds_start, curr_embeds_end = (
                 mm_feature.mm_position.get_embeds_indices_in_range(
@@ -2732,12 +2814,14 @@ class Scheduler(SchedulerInterface):
                 # NOTE(woosuk): We assume that the encoder input tokens should
                 # be processed altogether, as the encoder usually uses
                 # bidirectional attention.
-                if num_computed_tokens < start_pos:
+                rollback_end = max(start_pos, mm_start)
+                if num_computed_tokens < rollback_end:
                     # We only schedule the decoder tokens just before the
-                    # encoder input. No drafter shift here: its read-ahead into
-                    # this unencoded input falls back to token embeddings.
+                    # encoder input (or boundary_replay_end). No drafter shift
+                    # here: its read-ahead into this unencoded input falls back
+                    # to token embeddings.
                     num_new_tokens = min(
-                        num_new_tokens, start_pos - num_computed_tokens
+                        num_new_tokens, rollback_end - num_computed_tokens
                     )
                 else:
                     # Because of prefix caching, num_computed_tokens is greater

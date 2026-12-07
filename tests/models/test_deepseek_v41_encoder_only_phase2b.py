@@ -39,6 +39,7 @@ from vllm.config import (
     VllmConfig,
 )
 from vllm.config.cache import KVCacheLayout
+from vllm.distributed.kv_transfer.kv_connector.v1.base import SupportsHMA
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_scheduler import (
     NixlBaseConnectorScheduler,
 )
@@ -2072,7 +2073,7 @@ def test_nixl_encoder_only_hetero_tp4_to_tp8_packed_blhnc_descriptors(monkeypatc
 # ---------------------------------------------------------------------------
 
 
-class _FakeBoundaryConnector:
+class _FakeBoundaryConnector(SupportsHMA):
     """Controllable KV connector stub for Scheduler Phase 2B unit tests."""
 
     requires_kv_delivery = False
@@ -2083,9 +2084,11 @@ class _FakeBoundaryConnector:
         *,
         loaded_groups: tuple[int, ...],
         async_load: bool = True,
+        delay_free_blocks: bool = False,
     ) -> None:
         self.loaded_groups = loaded_groups
         self.async_load = async_load
+        self.delay_free_blocks = delay_free_blocks
         self.per_req_groups: dict[str, tuple[int, ...]] = {}
         self.per_req_matched: dict[str, int] = {}
         self.updated_alloc: list[tuple[str, int]] = []
@@ -2110,10 +2113,10 @@ class _FakeBoundaryConnector:
         pass
 
     def request_finished(self, request, block_ids):
-        return False, None
+        return self.delay_free_blocks, None
 
     def request_finished_all_groups(self, request, block_ids):
-        return False, None
+        return self.delay_free_blocks, None
 
     def register_finished_partial_tail(self, request, block_ids):
         return False
@@ -2156,6 +2159,11 @@ def _make_dsv41_scheduler(
     min_replay_tokens_per_step: int | None = None,
     max_num_inflight_kv_loads: int | None = None,
     max_num_seqs: int = 32,
+    is_producer: bool = False,
+    enable_chunked_prefill: bool = True,
+    disable_chunked_mm_input: bool = False,
+    encoder_cache_size: int = 0,
+    max_num_batched_tokens: int | None = None,
 ) -> Scheduler:
     global_spec = MLAAttentionSpec(
         block_size=64, num_kv_heads=1, head_size=336, dtype=torch.uint8
@@ -2216,12 +2224,18 @@ def _make_dsv41_scheduler(
             ),
         ],
     )
+    resolved_batched_tokens = (
+        max_num_batched_tokens
+        if max_num_batched_tokens is not None
+        else (8192 if not enable_chunked_prefill else 4096)
+    )
     sched_cfg = SchedulerConfig(
         max_num_seqs=max_num_seqs,
-        max_num_batched_tokens=4096,
+        max_num_batched_tokens=resolved_batched_tokens,
         max_model_len=8192,
         is_encoder_decoder=False,
-        enable_chunked_prefill=True,
+        enable_chunked_prefill=enable_chunked_prefill,
+        disable_chunked_mm_input=disable_chunked_mm_input,
         long_prefill_token_threshold=long_prefill_token_threshold,
         max_num_partial_prefills=max_num_partial_prefills,
         max_num_inflight_kv_loads=max_num_inflight_kv_loads,
@@ -2237,7 +2251,7 @@ def _make_dsv41_scheduler(
         extra["dsv41_min_replay_tokens_per_step"] = min_replay_tokens_per_step
     kv_transfer_cfg = KVTransferConfig(
         kv_connector="NixlConnector",
-        kv_role="kv_consumer",
+        kv_role="kv_producer" if is_producer else "kv_consumer",
         dsv41_encoder_only_prefill=True,
         kv_connector_extra_config=extra,
     )
@@ -2263,7 +2277,7 @@ def _make_dsv41_scheduler(
         watermark_config=None,
         is_mm_encoder_only=False,
         max_concurrent_batches=1,
-        max_in_flight_tokens=4096,
+        max_in_flight_tokens=resolved_batched_tokens,
         parallel_config=ParallelConfig(),
         observability_config=SimpleNamespace(
             collect_detailed_traces=None,
@@ -2290,13 +2304,14 @@ def _make_dsv41_scheduler(
             generation_config="vllm",
             max_logprobs=0,
             return_sampling_mask=False,
+            multimodal_config=None,
         ),
         num_scheduled_spec_tokens=0,
         num_lookahead_tokens=0,
         num_prefill_lookahead_tokens=0,
         num_hash_lookahead_tokens=0,
         uses_dsv41_encoder_only_handoff=True,
-        is_dsv41_encoder_only_prefill=False,
+        is_dsv41_encoder_only_prefill=is_producer,
     )
     # Bypass KVConnectorFactory by injecting our stub connector cleanly
     from vllm.distributed.kv_transfer.kv_connector import factory as kv_factory
@@ -2316,6 +2331,13 @@ def _make_dsv41_scheduler(
         )
     finally:
         kv_factory.KVConnectorFactory.create_connector = orig_create  # type: ignore[method-assign]
+    if encoder_cache_size > 0:
+        from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
+
+        scheduler.encoder_cache_manager = EncoderCacheManager(
+            cache_size=encoder_cache_size
+        )
+        scheduler.max_num_encoder_input_tokens = encoder_cache_size
     return scheduler
 
 
@@ -3690,6 +3712,7 @@ def test_boundary_encoder_full_cudagraph_dispatch_static_buffers_and_fallbacks(
         decode_req_sizes=[1, 2, 4, 8],
         rswa_window=128,
     )
+    vllm_cfg.is_dsv41_encoder_only_prefill = False
     enc_cg = BoundarySubgraphCudaGraphManager(
         vllm_cfg,
         torch.device("cpu"),
@@ -4135,3 +4158,948 @@ def test_boundary_encoder_full_cudagraph_dispatch_static_buffers_and_fallbacks(
     with dsv41_model.override_forward_context(_make_fc(torch.tensor([2]))):
         base_dec, _ = base_m(torch.tensor([77]), torch.tensor([4]), None)
     assert torch.allclose(cand_out[0], base_dec[0], atol=1e-3, rtol=1e-3)
+
+
+# ---------------------------------------------------------------------------
+# 6. Multimodal (Image) Support for Encoder-Only Prefill Phase 2B
+# ---------------------------------------------------------------------------
+
+
+def _make_mm_req(
+    req_id: str,
+    prompt_len: int,
+    images: Sequence[tuple[int, int, str]],
+    *,
+    kv_transfer_params: dict[str, Any] | None = None,
+) -> Request:
+    from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
+
+    extra_args = (
+        {"kv_transfer_params": kv_transfer_params}
+        if kv_transfer_params is not None
+        else None
+    )
+    mm_features = [
+        MultiModalFeatureSpec(
+            data=None,
+            modality="image",
+            identifier=img_hash,
+            mm_position=PlaceholderRange(offset=offset, length=length),
+        )
+        for offset, length, img_hash in images
+    ]
+    return Request(
+        request_id=req_id,
+        prompt_token_ids=[(i + hash(req_id)) % 1000 + 1 for i in range(prompt_len)],
+        sampling_params=SamplingParams(max_tokens=16, extra_args=extra_args),
+        pooling_params=None,
+        mm_features=mm_features,
+        block_hasher=None,
+    )
+
+
+def _make_mm_model_state(
+    *,
+    is_producer: bool = False,
+    hidden_size: int = 8,
+    max_num_tokens: int = 512,
+    max_num_reqs: int = 16,
+) -> DeepseekV41ModelState:
+    from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
+    from vllm.v1.worker.gpu.mm.encoder_runner import EncoderRunner
+
+    class _ToyEmbedModel:
+        def embed_input_ids(
+            self,
+            input_ids: torch.Tensor,
+            multimodal_embeddings: list[torch.Tensor] | None = None,
+            is_multimodal: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            out = (
+                input_ids.to(torch.float32).unsqueeze(1).expand(-1, hidden_size).clone()
+            )
+            if multimodal_embeddings and is_multimodal is not None:
+                merged = torch.cat(multimodal_embeddings, dim=0)
+                out[is_multimodal] = merged
+            return out
+
+    encoder_cache = EncoderCache()
+    encoder_runner = EncoderRunner(
+        model=cast(Any, _ToyEmbedModel()),
+        max_num_tokens=max_num_tokens,
+        hidden_size=hidden_size,
+        encoder_cache=encoder_cache,
+        dtype=torch.float32,
+        device=torch.device("cpu"),
+    )
+    state = DeepseekV41ModelState.__new__(DeepseekV41ModelState)
+    state.device = torch.device("cpu")
+    state.max_num_reqs = max_num_reqs
+    state.vllm_config = cast(
+        Any,
+        SimpleNamespace(
+            is_dsv41_encoder_only_prefill=is_producer,
+            uses_dsv41_encoder_only_handoff=True,
+        ),
+    )
+    state.model = cast(Any, _ToyEmbedModel())
+    state.encoder_cache = encoder_cache
+    state.encoder_runner = encoder_runner
+    state.supports_mm_inputs = True
+    state.mm_pruner = None
+    state.prompt_embeds_state = None
+    state._boundary_cache = object()
+    state._boundary_replay_end_np = np.zeros(max_num_reqs, dtype=np.int32)
+    return state
+
+
+def test_producer_encoder_only_prefill_mm_scheduler_cache_cleanup_and_swa_replay():
+    """Producer (`is_dsv41_encoder_only_prefill=True`) with multimodal images:
+    1. Schedules encoder inputs, allocates `encoder_cache_manager` slots, and
+       finishes with `FINISHED_LENGTH_CAPPED` while freeing encoder cache
+       immediately even when NIXL holds KV blocks (`delay_free_blocks=True`).
+    2. SWA bounded replay rollback into an image STILL schedules ViT on P
+       (unlike Consumer, Producer must recompute L0..19 for replayed tokens).
+    """
+    from vllm.v1.outputs import ModelRunnerOutput
+
+    conn = _FakeBoundaryConnector(
+        loaded_groups=(0,), async_load=False, delay_free_blocks=True
+    )
+    sched = _make_dsv41_scheduler(
+        connector=conn,
+        is_producer=True,
+        encoder_cache_size=128,
+    )
+    assert sched.is_dsv41_encoder_only_prefill is True
+
+    # 1. Full producer prefill + immediate encoder cache release under NIXL hold.
+    r1 = _make_mm_req(
+        "p_mm_1",
+        256,
+        [(64, 48, "img-p1")],
+        kv_transfer_params={"do_remote_decode": True, "cache_only": True},
+    )
+    conn.per_req_matched[r1.request_id] = 0
+    sched.add_request(r1)
+    out1 = sched.schedule()
+    assert out1.num_scheduled_tokens[r1.request_id] == 256
+    assert out1.scheduled_encoder_inputs == {r1.request_id: [0]}
+    assert sched.encoder_cache_manager.num_free_slots == 128 - 48
+    # Single-step full prompt already passed [64, 112), so `_free_encoder_inputs`
+    # immediately marks `img-p1` freeable while keeping it resident for cache hits.
+    assert "img-p1" in sched.encoder_cache_manager.cached
+    assert sched.encoder_cache_manager.num_freeable_slots == 128
+
+    sched.update_from_output(
+        out1, ModelRunnerOutput(req_ids=[r1.request_id], sampled_token_ids=[[]])
+    )
+    assert r1.status == RequestStatus.FINISHED_LENGTH_CAPPED
+    # KV blocks are delayed for NIXL remote pull, but encoder cache + worker
+    # finished_req_ids are released immediately (zero encoder cache leak).
+    assert r1.request_id in sched._kv_transfer_req_ids
+    assert r1.request_id in sched.finished_req_ids
+    assert r1.request_id not in sched.encoder_cache_manager.request_cached_ids
+    assert sched.encoder_cache_manager.num_freeable_slots == 128
+
+    # Also verify multi-chunk Producer prefill holds the encoder entry across
+    # chunk 1 (straddling the image) and releases it immediately on completion.
+    sched_chunked = _make_dsv41_scheduler(
+        connector=_FakeBoundaryConnector(
+            loaded_groups=(0,), async_load=False, delay_free_blocks=True
+        ),
+        is_producer=True,
+        max_num_batched_tokens=96,
+        encoder_cache_size=128,
+    )
+    r_chunk = _make_mm_req(
+        "p_mm_chunk",
+        256,
+        [(64, 48, "img-chunk")],
+        kv_transfer_params={"do_remote_decode": True, "cache_only": True},
+    )
+    sched_chunked.connector.per_req_matched[r_chunk.request_id] = 0  # type: ignore[union-attr]
+    sched_chunked.add_request(r_chunk)
+    out_c1 = sched_chunked.schedule()
+    assert out_c1.num_scheduled_tokens[r_chunk.request_id] == 96
+    assert out_c1.scheduled_encoder_inputs == {r_chunk.request_id: [0]}
+    assert r_chunk.request_id in sched_chunked.encoder_cache_manager.request_cached_ids
+    assert sched_chunked.encoder_cache_manager.num_freeable_slots == 128 - 48
+    out_c2 = sched_chunked.schedule()
+    assert out_c2.scheduled_encoder_inputs == {}
+    assert (
+        r_chunk.request_id not in sched_chunked.encoder_cache_manager.request_cached_ids
+    )
+    assert sched_chunked.encoder_cache_manager.num_freeable_slots == 128
+
+    # A second request filling the full encoder cache evicts `img-p1` cleanly.
+    r2 = _make_mm_req(
+        "p_mm_2",
+        256,
+        [(16, 128, "img-p2")],
+        kv_transfer_params={"do_remote_decode": True, "cache_only": True},
+    )
+    conn.per_req_matched[r2.request_id] = 0
+    sched.add_request(r2)
+    out2 = sched.schedule()
+    assert out2.scheduled_encoder_inputs == {r2.request_id: [0]}
+    assert "img-p1" in out2.free_encoder_mm_hashes
+    assert sched.encoder_cache_manager.num_free_slots == 0
+    sched.update_from_output(
+        out2, ModelRunnerOutput(req_ids=[r2.request_id], sampled_token_ids=[[]])
+    )
+    assert sched.encoder_cache_manager.num_freeable_slots == 128
+
+    # 2. Producer SWA bounded replay rollback into an image MUST still run ViT.
+    r3 = _make_mm_req(
+        "p_mm_replay",
+        256,
+        [(100, 60, "img-p3")],
+        kv_transfer_params={"do_remote_decode": True, "cache_only": True},
+    )
+    # Simulate an external prefix hit of 192 tokens -> SWA bounded replay
+    # rewinds 128 tokens to pos 64, overlapping image [100, 160).
+    conn.per_req_matched[r3.request_id] = 192
+    sched.add_request(r3)
+    out3 = sched.schedule()
+    assert out3.scheduled_new_reqs[0].num_computed_tokens == 64
+    assert out3.num_scheduled_tokens[r3.request_id] == 192
+    assert out3.scheduled_encoder_inputs == {r3.request_id: [0]}
+
+
+def test_producer_mm_inputs_embeds_token_parallel_and_write_global_cache(
+    monkeypatch,
+):
+    """Producer forward with `inputs_embeds`, `token_parallel_step=True`,
+    `IMAGE_SENTINEL_BASE_ID` in `input_ids`, and `write_global_cache`:
+    - skips `embed_tokens`,
+    - shards `inputs_embeds` via `sp_shard` (`embedded_rows=False`),
+    - preserves whole `input_ids` (for MoE `bias_vl` / `image_sentinel_mask`),
+    - calls `DeepseekV4EncoderBoundaryLayer.write_global_cache` with sharded
+      hidden states + sharded positions + `full_positions`.
+    """
+    from vllm.models.deepseek_v41.common.mm_preprocess import IMAGE_SENTINEL_BASE_ID
+
+    _patch_cpu_mhc_helpers(monkeypatch)
+    model = _make_toy_v4_model(num_layers=4, boundary_layer=2, hidden=16, window=8)
+    model.encoder_only_prefill = True
+    model.encoder_only_boundary_layer = 2
+    model.token_parallel_end = 2
+    model.token_parallel_min_tokens = 1
+    model.token_parallel_step = True
+
+    recorded: dict[str, Any] = {}
+
+    class _RecordingBoundaryLayer(dsv41_model.DeepseekV4EncoderBoundaryLayer):
+        def __init__(self) -> None:
+            torch.nn.Module.__init__(self)
+
+        def write_global_cache(
+            self,
+            x: Any,
+            positions: torch.Tensor,
+            pre_mix: torch.Tensor | None,
+            post_mix: torch.Tensor | None,
+            res_mix: torch.Tensor | None,
+            residual: torch.Tensor | None,
+            group: Any = None,
+            full_positions: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            assert isinstance(x, torch.Tensor)
+            recorded["hidden_states"] = x.detach().clone()
+            recorded["positions"] = positions.detach().clone()
+            recorded["full_positions"] = (
+                None if full_positions is None else full_positions.detach().clone()
+            )
+            recorded["residual"] = (
+                None if residual is None else residual.detach().clone()
+            )
+            return x
+
+    # Record inputs seen by layer 0 to confirm sharded hidden + whole input_ids.
+    orig_layer0 = model.layers[0]
+    layer0_seen: dict[str, Any] = {}
+
+    class _InspectLayer(torch.nn.Module):
+        def forward(
+            self,
+            x,
+            positions,
+            input_ids=None,
+            *args,
+            **kwargs,
+        ):
+            layer0_seen["hidden_shape"] = tuple(x.shape)
+            layer0_seen["hidden"] = x.detach().clone()
+            layer0_seen["input_ids"] = (
+                None if input_ids is None else input_ids.detach().clone()
+            )
+            return orig_layer0(
+                x,
+                positions[: x.shape[0]],
+                input_ids,
+                *args,
+                **kwargs,
+            )
+
+    model.layers[0] = _InspectLayer()
+    model.layers[1] = _ToyMHCLayer(1, hidden=16, hc_mult=4, window=8)
+    model.layers[2] = _RecordingBoundaryLayer()
+
+    # Simulate TP2 rank 1 token-parallel sharding (second half of 8 tokens).
+    monkeypatch.setattr(dsv41_model, "shards_token_parallel_rows", lambda *_a: True)
+    monkeypatch.setattr(dsv41_model, "sp_shard", lambda t: t[t.shape[0] // 2 :])
+    monkeypatch.setattr(dsv41_model, "get_token_parallel_group", lambda: "tp-group")
+
+    input_ids = torch.tensor(
+        [10, 11, IMAGE_SENTINEL_BASE_ID, IMAGE_SENTINEL_BASE_ID, 12, 13, 14, 15],
+        dtype=torch.int64,
+    )
+    positions = torch.arange(8, dtype=torch.int64)
+    mm_inputs_embeds = torch.arange(8 * 16, dtype=torch.bfloat16).view(8, 16) / 16.0
+
+    # Layer 1 also receives sharded hidden (4 rows) while positions stays whole (8),
+    # so patch `_ToyMHCLayer.forward` to slice positions cleanly for this CPU stub.
+    orig_l1_forward = model.layers[1].forward
+    model.layers[1].forward = (  # type: ignore[method-assign]
+        lambda hs, pos, *args, **kwargs: orig_l1_forward(
+            hs, pos[: hs.shape[0]], *args, **kwargs
+        )
+    )
+
+    with dsv41_model.override_forward_context(
+        _make_fc(torch.zeros(4, dtype=torch.int64))
+    ):
+        out = model(input_ids, positions, None, inputs_embeds=mm_inputs_embeds)
+
+    assert isinstance(out, torch.Tensor)
+    assert out.shape == (4, 16)
+    assert model.embed_tokens.calls == 0
+    assert layer0_seen["hidden_shape"] == (4, 16)
+    assert torch.equal(layer0_seen["hidden"], mm_inputs_embeds[4:])
+    assert torch.equal(layer0_seen["input_ids"], input_ids)
+    assert recorded["hidden_states"].shape == (4, 16)
+    assert recorded["positions"].tolist() == [4, 5, 6, 7]
+    assert recorded["full_positions"].tolist() == [0, 1, 2, 3, 4, 5, 6, 7]
+
+
+@pytest.mark.parametrize("async_load", [True, False])
+@pytest.mark.parametrize(
+    ("case_name", "image_offset", "image_length"),
+    [
+        # Tail image fully inside [N-128, N) = [128, 256)
+        ("tail_inside_replay", 200, 48),
+        # Image straddling N-128 = 128 while ending <= boundary_replay_end = 256
+        ("straddling_n_minus_128", 100, 60),
+    ],
+)
+def test_consumer_boundary_replay_mm_tail_and_straddling_n_minus_128_zero_vit(
+    async_load: bool,
+    case_name: str,
+    image_offset: int,
+    image_length: int,
+):
+    """Consumer (`D`) with `boundary_replay_end == N == 256`:
+    - Image fully inside `[N-128, N)` OR straddling `N-128`:
+      - Scheduler schedules 0 encoder inputs across all replay steps (both async
+        NIXL load and sync boundary load), with ZERO `disable_chunked_mm_input`
+        stall even when `dsv41_max_replay_tokens_per_step=32 < image_length`!
+      - Worker `DeepseekV41ModelState.gather_mm_embeddings` returns
+        `([], all-False)` and `prepare_inputs_embeds` returns `None` with an
+        EMPTY `encoder_outputs` cache (zero `Encoder cache miss`).
+    """
+    conn = _FakeBoundaryConnector(loaded_groups=(0, 1, 3), async_load=async_load)
+    sched = _make_dsv41_scheduler(
+        connector=conn,
+        is_producer=False,
+        max_replay_tokens_per_step=32,  # Strictly smaller than image_length (48/60)
+        disable_chunked_mm_input=True,
+        encoder_cache_size=256,
+    )
+    req = _make_mm_req(
+        f"d_{case_name}_{async_load}",
+        256,
+        [(image_offset, image_length, f"img-{case_name}")],
+    )
+    sched.add_request(req)
+
+    if async_load:
+        out_wait = sched.schedule()
+        assert out_wait.total_num_scheduled_tokens == 0
+        assert req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        sched.finished_recving_kv_req_ids.add(req.request_id)
+
+    # First replay step schedules from pos 128 without running ViT or stalling.
+    out_step1 = sched.schedule()
+    assert req.boundary_replay_end == 256
+    assert out_step1.num_scheduled_tokens[req.request_id] == 128
+    assert out_step1.scheduled_encoder_inputs == {}
+    assert sched.encoder_cache_manager.num_free_slots == 256
+
+    # Also exercise chunked multi-step replay (32 tokens/step < image_length)
+    # alongside a co-running decode so `dsv41_max_replay_tokens_per_step=32`
+    # actively chunks inside the image without stalling `disable_chunked_mm_input`.
+    conn2 = _FakeBoundaryConnector(loaded_groups=(0, 1, 3), async_load=async_load)
+    sched2 = _make_dsv41_scheduler(
+        connector=conn2,
+        is_producer=False,
+        max_replay_tokens_per_step=32,
+        disable_chunked_mm_input=True,
+        encoder_cache_size=256,
+    )
+    dec = _make_req("dec_active", 64)
+    conn2.per_req_matched[dec.request_id] = 0
+    sched2.add_request(dec)
+    sched2.schedule()
+    dec.num_computed_tokens = 64
+
+    req2 = _make_mm_req(
+        f"d_chunked_{case_name}_{async_load}",
+        256,
+        [(image_offset, image_length, f"img-chunked-{case_name}")],
+    )
+    sched2.add_request(req2)
+    if async_load:
+        sched2.schedule()
+        sched2.finished_recving_kv_req_ids.add(req2.request_id)
+
+    total_replayed = 0
+    for _ in range(4):
+        out = sched2.schedule()
+        assert out.scheduled_encoder_inputs == {}
+        assert out.num_scheduled_tokens[req2.request_id] == 32
+        total_replayed += 32
+    assert total_replayed == 128
+    assert sched2.encoder_cache_manager.num_free_slots == 256
+
+    # Worker gather + prepare_inputs_embeds with EMPTY encoder_outputs cache:
+    # must NOT raise `RuntimeError: Encoder cache miss` and MUST return None!
+    from vllm.config.compilation import CUDAGraphMode
+
+    state = _make_mm_model_state(is_producer=False, hidden_size=8)
+    state.encoder_cache.mm_features[req.request_id] = list(req.mm_features)
+    state._boundary_replay_end_np[0] = 256
+
+    for start_pos, n_tok in ((128, 128), (128, 32), (192, 32)):
+        ib = cast(
+            Any,
+            SimpleNamespace(
+                req_ids=[req.request_id],
+                num_reqs=1,
+                num_tokens=n_tok,
+                num_tokens_after_padding=n_tok,
+                idx_mapping_np=np.array([0], dtype=np.intp),
+                num_scheduled_tokens=np.array([n_tok], dtype=np.int32),
+                query_start_loc_np=np.array([0, n_tok], dtype=np.int32),
+                prefill_len_np=np.array([256], dtype=np.int32),
+                num_computed_tokens_np=np.array([start_pos], dtype=np.int32),
+                num_draft_tokens_per_req=None,
+                input_ids=torch.arange(n_tok, dtype=torch.int32),
+            ),
+        )
+        mm_embeds, is_mm_embed = state.gather_mm_embeddings(ib)
+        assert mm_embeds == []
+        assert not bool(is_mm_embed.any())
+        assert (
+            state.prepare_inputs_embeds({}, ib, cast(Any, None), CUDAGraphMode.NONE)
+            is None
+        )
+
+
+def test_consumer_partial_boundary_handoff_image_straddling_boundary_end():
+    """Partial prefix/boundary handoff where an image straddles
+    `boundary_replay_end` (`offset < boundary_replay_end < offset + length`):
+    1. With `enable_chunked_prefill=True`, scheduler splits Step 1 at
+       `boundary_replay_end` (`[72, 200)`) with 0 ViT scheduled, then Step 2
+       schedules `[200, 300)` WITH ViT for the straddling + suffix images
+       (skipping earlier image `< boundary_replay_end`).
+    2. Worker skips Step 1 (`prepare_inputs_embeds is None`) and on Step 2
+       gathers ONLY embeddings for tokens `>= boundary_replay_end`.
+    3. Direct `_try_schedule_encoder_inputs(..., boundary_replay_end=200)` and
+       `EncoderRunner.gather_mm_embeddings(..., min_positions=[200])` on a
+       straddling `[72, 300)` window skip `< 200` and preserve exact un-shifted
+       batch row positions (`is_mm_embed[128:178]` and `[188:218]`).
+    4. With `enable_chunked_prefill=False` (unchunked straddling step where
+       worker runs L0..19 on all `[72, 300)`), scheduler schedules ALL images
+       in `[72, 300)` and `_get_mm_gather_min_positions` returns `None`, so
+       L0..19 receives complete embeddings with zero corruption.
+    """
+    conn = _FakeBoundaryConnector(loaded_groups=(0, 1, 3), async_load=True)
+    sched = _make_dsv41_scheduler(
+        connector=conn,
+        is_producer=False,
+        enable_chunked_prefill=True,
+        encoder_cache_size=256,
+    )
+    # Prompt length 300; NIXL transfers partial boundary [0, 200) -> rewind to 72.
+    # img0 [80, 110): strictly < boundary_replay_end (200)
+    # img1 [150, 250): straddles boundary_replay_end (200)
+    # img2 [260, 290): strictly >= boundary_replay_end (200)
+    req = _make_mm_req(
+        "d_partial_mm",
+        300,
+        [(80, 30, "img0"), (150, 100, "img1"), (260, 30, "img2")],
+    )
+    conn.per_req_matched[req.request_id] = 200
+    sched.add_request(req)
+
+    # Kick off async load for 200 external tokens.
+    out0 = sched.schedule()
+    assert out0.total_num_scheduled_tokens == 0
+    sched.finished_recving_kv_req_ids.add(req.request_id)
+
+    # Step 1: capped at boundary_replay_end=200 -> [72, 200), 0 encoder inputs!
+    out1 = sched.schedule()
+    assert req.boundary_replay_end == 200
+    assert out1.scheduled_new_reqs[0].num_computed_tokens == 72
+    assert out1.num_scheduled_tokens[req.request_id] == 128
+    assert out1.scheduled_encoder_inputs == {}
+    assert sched.encoder_cache_manager.num_free_slots == 256
+
+    # Step 2: [200, 300) -> schedules img1 (straddling) & img2, NOT img0!
+    out2 = sched.schedule()
+    assert out2.num_scheduled_tokens[req.request_id] == 100
+    assert out2.scheduled_encoder_inputs == {req.request_id: [1, 2]}
+
+    # Worker gather on Step 1 ([72, 200)) vs Step 2 ([200, 300)):
+    from vllm.config.compilation import CUDAGraphMode
+
+    state = _make_mm_model_state(is_producer=False, hidden_size=4)
+    state.encoder_cache.mm_features[req.request_id] = list(req.mm_features)
+    state._boundary_replay_end_np[0] = 200
+    # Populate ONLY img1 and img2 in encoder_outputs (img0 intentionally absent!)
+    img1_emb = torch.arange(100, dtype=torch.float32).unsqueeze(1).expand(-1, 4).clone()
+    img2_emb = (
+        (torch.arange(30, dtype=torch.float32) + 1000.0)
+        .unsqueeze(1)
+        .expand(-1, 4)
+        .clone()
+    )
+    state.encoder_cache.encoder_outputs["img1"] = img1_emb
+    state.encoder_cache.encoder_outputs["img2"] = img2_emb
+
+    ib_step1 = cast(
+        Any,
+        SimpleNamespace(
+            req_ids=[req.request_id],
+            num_reqs=1,
+            num_tokens=128,
+            num_tokens_after_padding=128,
+            idx_mapping_np=np.array([0], dtype=np.intp),
+            num_scheduled_tokens=np.array([128], dtype=np.int32),
+            query_start_loc_np=np.array([0, 128], dtype=np.int32),
+            prefill_len_np=np.array([300], dtype=np.int32),
+            num_computed_tokens_np=np.array([72], dtype=np.int32),
+            num_draft_tokens_per_req=None,
+            input_ids=torch.arange(128, dtype=torch.int32),
+        ),
+    )
+    assert (
+        state.prepare_inputs_embeds({}, ib_step1, cast(Any, None), CUDAGraphMode.NONE)
+        is None
+    )
+
+    ib_step2 = cast(
+        Any,
+        SimpleNamespace(
+            req_ids=[req.request_id],
+            num_reqs=1,
+            num_tokens=100,
+            num_tokens_after_padding=100,
+            idx_mapping_np=np.array([0], dtype=np.intp),
+            num_scheduled_tokens=np.array([100], dtype=np.int32),
+            query_start_loc_np=np.array([0, 100], dtype=np.int32),
+            prefill_len_np=np.array([300], dtype=np.int32),
+            num_computed_tokens_np=np.array([200], dtype=np.int32),
+            num_draft_tokens_per_req=None,
+            input_ids=torch.arange(100, dtype=torch.int32),
+        ),
+    )
+    embeds2, is_mm2 = state.gather_mm_embeddings(ib_step2)
+    assert len(embeds2) == 2
+    assert torch.equal(embeds2[0], img1_emb[50:100])  # ONLY >= 200
+    assert torch.equal(embeds2[1], img2_emb)
+    expected_mask2 = torch.zeros(100, dtype=torch.bool)
+    expected_mask2[0:50] = True
+    expected_mask2[60:90] = True
+    assert torch.equal(is_mm2, expected_mask2)
+    merged2 = state.prepare_inputs_embeds(
+        {}, ib_step2, cast(Any, None), CUDAGraphMode.NONE
+    )
+    assert merged2 is not None
+    assert torch.equal(merged2[0:50], img1_emb[50:100])
+    assert torch.equal(merged2[60:90], img2_emb)
+
+    # Direct straddling-window checks on `_try_schedule_encoder_inputs` and
+    # `EncoderRunner.gather_mm_embeddings(..., min_positions=[200])`:
+    direct_req = _make_mm_req(
+        "d_direct_straddle",
+        300,
+        [(80, 30, "img0"), (150, 100, "img1"), (260, 30, "img2")],
+    )
+    direct_req.boundary_replay_end = 200
+    sched_direct = _make_dsv41_scheduler(
+        connector=_FakeBoundaryConnector(loaded_groups=(0, 1, 3), async_load=False),
+        is_producer=False,
+        encoder_cache_size=256,
+    )
+    enc_ids, n_tok, _, _, _ = sched_direct._try_schedule_encoder_inputs(
+        direct_req,
+        num_computed_tokens=72,
+        num_new_tokens=228,
+        encoder_compute_budget=256,
+    )
+    assert enc_ids == [1, 2]
+    assert n_tok == 228
+
+    embeds_straddle, is_mm_straddle = state.encoder_runner.gather_mm_embeddings(
+        [req.request_id],
+        228,
+        np.array([228], dtype=np.int32),
+        np.array([0, 228], dtype=np.int32),
+        np.array([300], dtype=np.int32),
+        np.array([72], dtype=np.int32),
+        min_positions=np.array([200], dtype=np.int32),
+    )
+    assert len(embeds_straddle) == 2
+    assert torch.equal(embeds_straddle[0], img1_emb[50:100])
+    assert torch.equal(embeds_straddle[1], img2_emb)
+    expected_straddle_mask = torch.zeros(228, dtype=torch.bool)
+    expected_straddle_mask[128:178] = True  # [200-72, 250-72)
+    expected_straddle_mask[188:218] = True  # [260-72, 290-72)
+    assert torch.equal(is_mm_straddle, expected_straddle_mask)
+
+    # Unchunked (`enable_chunked_prefill=False`) straddling step: worker sets
+    # `is_boundary_req = False` and runs L0..19 on all `[72, 300)`, so BOTH
+    # scheduler and `_get_mm_gather_min_positions` must include img0 as well.
+    conn_nc = _FakeBoundaryConnector(loaded_groups=(0, 1, 3), async_load=False)
+    sched_nc = _make_dsv41_scheduler(
+        connector=conn_nc,
+        is_producer=False,
+        enable_chunked_prefill=False,
+        encoder_cache_size=256,
+    )
+    req_nc = _make_mm_req(
+        "d_unchunked_mm",
+        300,
+        [(80, 30, "img0"), (150, 100, "img1"), (260, 30, "img2")],
+    )
+    conn_nc.per_req_matched[req_nc.request_id] = 200
+    sched_nc.add_request(req_nc)
+    out_nc = sched_nc.schedule()
+    assert out_nc.num_scheduled_tokens[req_nc.request_id] == 228
+    assert out_nc.scheduled_encoder_inputs == {req_nc.request_id: [0, 1, 2]}
+    ib_nc = cast(
+        Any,
+        SimpleNamespace(
+            req_ids=[req.request_id],
+            num_reqs=1,
+            num_tokens=228,
+            idx_mapping_np=np.array([0], dtype=np.intp),
+            num_scheduled_tokens=np.array([228], dtype=np.int32),
+            query_start_loc_np=np.array([0, 228], dtype=np.int32),
+            prefill_len_np=np.array([300], dtype=np.int32),
+            num_computed_tokens_np=np.array([72], dtype=np.int32),
+            num_draft_tokens_per_req=None,
+        ),
+    )
+    assert state._get_mm_gather_min_positions(ib_nc) is None
+
+
+def test_consumer_boundary_skip_cg_preservation_and_mixed_mm_eager_fallback(
+    monkeypatch,
+):
+    """Verify CUDA graph preservation & mixed MM prefill safety on Decode:
+    1. Pure decode + boundary-skip req (with tail image): `prepare_inputs_embeds`
+       returns `None`, and `_prepare_boundary_skip_batch` preserves BOTH
+       `encoder_run_graph` (FULL) and `decoder_run_graph` (PIECEWISE).
+    2. Mixed batch with a fallback full prefill req (`b_end=0`) overlapping an
+       image: `_prepare_boundary_skip_batch` disables `encoder_run_graph`
+       (`CUDAGraphMode.NONE`, unpadded) while keeping `decoder_run_graph` active.
+    3. Defense-in-depth: `_forward_with_boundary_skip` eager branch overrides a
+       non-`NONE` `full_forward_context` to `CUDAGraphMode.NONE` with sliced
+       `is_padding[:dec_num_tokens]` when `inputs_embeds is not None`.
+    """
+    import vllm.models.deepseek_v41.nvidia.model_state as ms_mod
+    import vllm.v1.worker.gpu.model_states.default as default_ms_mod
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.models.deepseek_v41.nvidia.boundary_skip_cudagraph import (
+        BoundarySubgraphCudaGraphManager,
+    )
+    from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
+    from vllm.platforms import current_platform
+    from vllm.v1.worker.gpu import cudagraph_utils as cg_utils
+
+    monkeypatch.setattr(current_platform, "get_global_graph_pool", lambda: "stub-pool")
+    monkeypatch.setattr(
+        cg_utils,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+    monkeypatch.setattr(
+        ms_mod, "build_attn_metadata", lambda **kwargs: {"stub": kwargs}
+    )
+    monkeypatch.setattr(
+        default_ms_mod, "build_attn_metadata", lambda **kwargs: {"stub": kwargs}
+    )
+    monkeypatch.setattr(
+        ms_mod,
+        "create_forward_context",
+        lambda attn_metadata, *args, **kwargs: SimpleNamespace(
+            attn_metadata=attn_metadata, **kwargs
+        ),
+    )
+    monkeypatch.setattr(ms_mod, "build_slot_mappings_by_layer", lambda sm, cfg: {})
+
+    vllm_cfg = _make_full_boundary_cg_vllm_config(
+        max_num_seqs=16,
+        max_num_batched_tokens=64,
+        decode_req_sizes=[1, 2, 4, 8],
+        rswa_window=128,
+    )
+    vllm_cfg.is_dsv41_encoder_only_prefill = False
+    enc_cg = BoundarySubgraphCudaGraphManager(
+        vllm_cfg,
+        torch.device("cpu"),
+        SimpleNamespace(),
+        lambda *args: tuple(args),
+        [1, 2, 4, 8, 12, 16],
+        [((), torch.int32, 0), ((), torch.int64, 0)],
+        cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+        decode_query_lens={1: 8},
+        label="test-mm-enc",
+    )
+    enc_cg._graphs_captured = True
+    dec_cg = BoundarySubgraphCudaGraphManager(
+        vllm_cfg,
+        torch.device("cpu"),
+        SimpleNamespace(),
+        lambda *args: tuple(args),
+        [1, 2, 4, 8, 16, 24, 32],
+        [((), torch.int32, 0), ((), torch.int64, 0)],
+        cudagraph_mode=CUDAGraphMode.PIECEWISE,
+        label="test-mm-dec",
+    )
+    dec_cg._graphs_captured = True
+
+    state = _make_mm_model_state(is_producer=False, hidden_size=8, max_num_reqs=16)
+    state.vllm_config = vllm_cfg
+    state.model_config = vllm_cfg.model_config
+    state._boundary_group_id = 1
+    state._replay_start = [torch.zeros(16, dtype=torch.int32)]
+    state.boundary_encoder_cudagraphs = [enc_cg]
+    state.boundary_decoder_cudagraphs = [dec_cg]
+    state._encoder_prefix_attn_groups = [[]]
+    state._boundary_decoder_attn_groups = [[]]
+    state._encoder_prefix_metadata_prefixes = set()
+    state._decoder_boundary_metadata_prefixes = set()
+    state.mm_prefix_ranges = None
+    recorded_batches: list[Any] = []
+    state.model = cast(
+        Any,
+        SimpleNamespace(
+            set_boundary_skip_batch=lambda batch, ubatch_idx=0: recorded_batches.append(
+                batch
+            ),
+            embed_input_ids=state.model.embed_input_ids,
+        ),
+    )
+    kv_cache_config = cast(Any, SimpleNamespace(kv_cache_groups=[]))
+
+    tail_img = [
+        MultiModalFeatureSpec(
+            data=None,
+            modality="image",
+            identifier="tail-img",
+            mm_position=PlaceholderRange(offset=200, length=48),
+        )
+    ]
+    fallback_img = [
+        MultiModalFeatureSpec(
+            data=None,
+            modality="image",
+            identifier="fallback-img",
+            mm_position=PlaceholderRange(offset=0, length=4),
+        )
+    ]
+    state.encoder_cache.mm_features["d0"] = [
+        MultiModalFeatureSpec(
+            data=None,
+            modality="image",
+            identifier="old-dec-img",
+            mm_position=PlaceholderRange(offset=0, length=16),
+        )
+    ]
+    state.encoder_cache.mm_features["b1"] = tail_img
+    state.encoder_cache.mm_features["p_fallback"] = fallback_img
+
+    # 1. Pure decode + boundary-skip req (with tail image): BOTH graphs preserved!
+    state._boundary_replay_end_np[:2] = np.array([0, 256], dtype=np.int32)
+    batch_pure_dec = cast(
+        Any,
+        SimpleNamespace(
+            num_reqs=2,
+            num_tokens=17,
+            num_tokens_after_padding=17,
+            req_ids=["d0", "b1"],
+            is_prefilling_np=np.array([False, True], dtype=bool),
+            idx_mapping_np=np.array([0, 1], dtype=np.intp),
+            query_start_loc_np=np.array([0, 1, 17], dtype=np.int32),
+            query_start_loc=torch.tensor([0, 1, 17], dtype=torch.int32),
+            prefill_len_np=np.array([200, 256], dtype=np.int32),
+            num_computed_tokens_np=np.array([250, 240], dtype=np.int32),
+            num_computed_prefill_tokens_np=np.array([200, 240], dtype=np.int32),
+            num_draft_tokens_per_req=None,
+            num_scheduled_tokens=np.array([1, 16], dtype=np.int32),
+            max_query_len=None,
+            positions=torch.arange(17, dtype=torch.int64),
+            seq_lens=torch.tensor([251, 256], dtype=torch.int32),
+            seq_lens_cpu_upper_bound=torch.tensor([251, 256], dtype=torch.int32),
+            prompt_lens=None,
+            input_ids=torch.arange(17, dtype=torch.int32),
+        ),
+    )
+    assert (
+        state.prepare_inputs_embeds(
+            {}, batch_pure_dec, cast(Any, None), CUDAGraphMode.NONE
+        )
+        is None
+    )
+    handled1 = state._prepare_boundary_skip_batch(
+        batch_pure_dec,
+        CUDAGraphMode.NONE,
+        (
+            torch.zeros((2, 8), dtype=torch.int32),
+            torch.zeros((2, 16), dtype=torch.int32),
+        ),
+        torch.arange(17, dtype=torch.int64).unsqueeze(0).expand(2, -1).contiguous(),
+        attn_groups=[],
+        kv_cache_config=kv_cache_config,
+        replay_start=torch.tensor([0, 128], dtype=torch.int32),
+    )
+    assert handled1 is not None
+    sb1 = recorded_batches[-1]
+    assert sb1.encoder_run_graph is not None
+    assert sb1.full_forward_context.cudagraph_runtime_mode == CUDAGraphMode.FULL
+    assert sb1.decoder_run_graph is not None
+
+    # 2. Mixed batch: decode + fallback full MM prefill + boundary-skip req:
+    #    `encoder_run_graph` is disabled (`NONE`, unpadded), while
+    #    `decoder_run_graph` stays active!
+    recorded_batches.clear()
+    state._boundary_replay_end_np[:3] = np.array([0, 0, 256], dtype=np.int32)
+    batch_mixed_mm = cast(
+        Any,
+        SimpleNamespace(
+            num_reqs=3,
+            num_tokens=21,
+            req_ids=["d0", "p_fallback", "b1"],
+            is_prefilling_np=np.array([False, True, True], dtype=bool),
+            idx_mapping_np=np.array([0, 1, 2], dtype=np.intp),
+            query_start_loc_np=np.array([0, 1, 5, 21], dtype=np.int32),
+            query_start_loc=torch.tensor([0, 1, 5, 21], dtype=torch.int32),
+            prefill_len_np=np.array([200, 4, 256], dtype=np.int32),
+            num_computed_tokens_np=np.array([250, 0, 240], dtype=np.int32),
+            num_computed_prefill_tokens_np=np.array([200, 0, 240], dtype=np.int32),
+            num_draft_tokens_per_req=None,
+            num_scheduled_tokens=np.array([1, 4, 16], dtype=np.int32),
+            max_query_len=None,
+            positions=torch.arange(21, dtype=torch.int64),
+            seq_lens=torch.tensor([251, 4, 256], dtype=torch.int32),
+            seq_lens_cpu_upper_bound=torch.tensor([251, 4, 256], dtype=torch.int32),
+            prompt_lens=None,
+            input_ids=torch.arange(21, dtype=torch.int32),
+        ),
+    )
+    handled2 = state._prepare_boundary_skip_batch(
+        batch_mixed_mm,
+        CUDAGraphMode.NONE,
+        (
+            torch.zeros((3, 8), dtype=torch.int32),
+            torch.zeros((3, 16), dtype=torch.int32),
+        ),
+        torch.arange(21, dtype=torch.int64).unsqueeze(0).expand(2, -1).contiguous(),
+        attn_groups=[],
+        kv_cache_config=kv_cache_config,
+        replay_start=torch.tensor([0, 0, 128], dtype=torch.int32),
+    )
+    assert handled2 is not None
+    sb2 = recorded_batches[-1]
+    assert sb2.encoder_run_graph is None
+    assert sb2.full_forward_context.cudagraph_runtime_mode == CUDAGraphMode.NONE
+    assert sb2.decoder_run_graph is not None
+
+    # Fallback full prefill (`boundary_replay_end == 0`) gathers fallback image
+    # embeddings normally while skipping `b1`'s tail image (no cache miss!).
+    state.encoder_cache.encoder_outputs["fallback-img"] = torch.full(
+        (4, 8), 99.0, dtype=torch.float32
+    )
+    mm_embeds_mix, is_mm_mix = state.gather_mm_embeddings(batch_mixed_mm)
+    assert len(mm_embeds_mix) == 1
+    assert torch.equal(mm_embeds_mix[0], torch.full((4, 8), 99.0))
+    expected_mix_mask = torch.zeros(21, dtype=torch.bool)
+    expected_mix_mask[1:5] = True
+    assert torch.equal(is_mm_mix, expected_mix_mask)
+
+    # 3. Defense-in-depth in `_forward_with_boundary_skip`: when `inputs_embeds`
+    #    forces the eager branch even under a PIECEWISE padded `full_forward_context`,
+    #    L0..19 executes under `CUDAGraphMode.NONE` with sliced `is_padding`.
+    _patch_cpu_mhc_helpers(monkeypatch)
+    toy_m = _make_toy_v4_model(num_layers=4, boundary_layer=2, hidden=16, window=8)
+    assert toy_m.boundary_cache is not None
+    bs = toy_m.boundary_cache.block_size
+    b_slots = torch.arange(bs, bs + 2, dtype=torch.int64)
+    toy_m.boundary_cache.store(
+        torch.zeros((2, 4, 16), dtype=torch.bfloat16),
+        torch.full((2, 4), 0.25, dtype=torch.bfloat16),
+        b_slots,
+    )
+    seen_fc: dict[str, Any] = {}
+    orig_l0 = toy_m.layers[0]
+
+    class _RecordFCLayer(torch.nn.Module):
+        def forward(self, *args, **kwargs):
+            fc = dsv41_model.get_forward_context()
+            seen_fc["mode"] = fc.cudagraph_runtime_mode
+            seen_fc["is_padding"] = (
+                None if fc.is_padding is None else fc.is_padding.clone()
+            )
+            return orig_l0(*args, **kwargs)
+
+    toy_m.layers[0] = _RecordFCLayer()
+    padded_fc = ForwardContext(
+        no_compile_layers={},
+        attn_metadata=cast(
+            Any, {"req_ids_per_row": torch.tensor([1, 1], dtype=torch.int64)}
+        ),
+        dp_metadata=None,
+        slot_mapping={},
+        cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE,
+        is_padding=torch.tensor([False, False, True, True], dtype=torch.bool),
+    )
+    toy_m.set_boundary_skip_batch(
+        BoundarySkipBatch(
+            boundary_rows=torch.tensor([2, 3], dtype=torch.int64),
+            boundary_slots=b_slots,
+            full_rows=torch.tensor([0, 1], dtype=torch.int64),
+            full_req_indices=torch.tensor([0], dtype=torch.int64),
+            full_forward_context=padded_fc,
+            encoder_run_graph=lambda _x: (_ for _ in ()).throw(
+                AssertionError(
+                    "encoder_run_graph must not run when inputs_embeds != None"
+                )
+            ),
+        )
+    )
+    step_embeds = torch.ones((4, 16), dtype=torch.bfloat16)
+    with dsv41_model.override_forward_context(
+        _make_fc(torch.tensor([1, 1, 2, 2], dtype=torch.int64))
+    ):
+        toy_m(
+            torch.tensor([10, 11, 20, 21], dtype=torch.int64),
+            torch.tensor([0, 1, 4, 5], dtype=torch.int64),
+            None,
+            inputs_embeds=step_embeds,
+        )
+    assert seen_fc["mode"] == CUDAGraphMode.NONE
+    assert seen_fc["is_padding"].tolist() == [False, False]

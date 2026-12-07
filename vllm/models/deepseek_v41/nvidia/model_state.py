@@ -50,6 +50,7 @@ from vllm.models.deepseek_v41.sparse_mla import (
     DeepseekV4SparseMLAMetadataBuilder,
     DeepseekV41SparseSWAMetadataBuilder,
 )
+from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backend import AttentionCGSupport
@@ -985,6 +986,42 @@ class DeepseekV41ModelState(DefaultModelState):
                 )
             ) or self.vllm_config.aux_output_config.enable_return_routed_experts
 
+    def _get_mm_gather_min_positions(
+        self, input_batch: InputBatch
+    ) -> np.ndarray | None:
+        """Skip multimodal embedding gather for boundary-cached Decode tokens.
+
+        On Decode (`boundary_cache is not None` and not encoder-only prefill),
+        non-draft requests whose entire scheduled step lies within
+        `boundary_replay_end` skip L0..19 via `boundary_cache` (`h_20`), so
+        they never run `embed_tokens` or require cached vision embeddings.
+        Requests running L0..19 (past `boundary_replay_end`, fallback full
+        prefill, or unchunked straddling steps) gather embeddings normally.
+        """
+        if (
+            self._boundary_cache is None
+            or self.vllm_config.is_dsv41_encoder_only_prefill
+        ):
+            return None
+        num_reqs = input_batch.num_reqs
+        b_end = self._boundary_replay_end_np[input_batch.idx_mapping_np[:num_reqs]]
+        if not b_end.any():
+            return None
+        q_lens = np.diff(input_batch.query_start_loc_np[: num_reqs + 1])
+        scheduled_upper = (
+            input_batch.num_scheduled_tokens[:num_reqs]
+            if input_batch.num_scheduled_tokens is not None
+            else q_lens
+        )
+        start_pos = input_batch.num_computed_tokens_np[:num_reqs]
+        is_boundary_req = (b_end > 0) & (start_pos + scheduled_upper <= b_end)
+        num_drafts = input_batch.num_draft_tokens_per_req
+        if num_drafts is not None:
+            is_boundary_req = is_boundary_req & (num_drafts[:num_reqs] <= 0)
+        if not is_boundary_req.any():
+            return None
+        return np.where(is_boundary_req, b_end, 0)
+
     def prepare_inputs(
         self, input_batch: InputBatch, req_states: RequestState
     ) -> dict[str, torch.Tensor | None]:
@@ -1571,6 +1608,7 @@ class DeepseekV41ModelState(DefaultModelState):
         full_num_reqs: int,
         full_uniform_q: int,
         full_max_q: int,
+        full_has_mm: bool = False,
     ) -> tuple[
         bool,
         bool,
@@ -1580,12 +1618,13 @@ class DeepseekV41ModelState(DefaultModelState):
         int,
         int | None,
         int | None,
+        bool,
     ]:
         """Coordinate boundary-skip activation, L0..19 / L20..39 subgraph token
         counts, and pure-decode FULL dispatch parameters across DP ranks so
         EP/DP collectives stay in lockstep."""
         parallel_config = self.vllm_config.parallel_config
-        agreed = torch.zeros(8, parallel_config.data_parallel_size, dtype=torch.int32)
+        agreed = torch.zeros(9, parallel_config.data_parallel_size, dtype=torch.int32)
         agreed[:, parallel_config.data_parallel_rank] = torch.tensor(
             [
                 int(has_boundary),
@@ -1596,12 +1635,13 @@ class DeepseekV41ModelState(DefaultModelState):
                 max(full_num_reqs, 1),
                 full_uniform_q,
                 full_max_q,
+                int(full_has_mm),
             ]
         )
         if not should_skip_dp_coordination():
             dist.all_reduce(agreed, group=get_dp_group().cpu_group)
         if not bool(agreed[0].any()):
-            return False, False, None, None, False, 0, None, None
+            return False, False, None, None, False, 0, None, None, False
         any_runs_encoder = bool(agreed[1].any())
         enc_pure_decode = bool(agreed[1].all()) and not bool(agreed[4].any())
         enc_max_reqs = int(agreed[5].max())
@@ -1610,6 +1650,7 @@ class DeepseekV41ModelState(DefaultModelState):
             q0 if enc_pure_decode and q0 > 0 and bool((agreed[6] == q0).all()) else None
         )
         enc_max_q = int(agreed[7].max()) if enc_pure_decode else None
+        enc_has_mm = bool(agreed[8].any())
         return (
             True,
             any_runs_encoder,
@@ -1619,6 +1660,7 @@ class DeepseekV41ModelState(DefaultModelState):
             enc_max_reqs,
             enc_uniform_q,
             enc_max_q,
+            enc_has_mm,
         )
 
     def _prepare_boundary_decoder_graph(
@@ -1805,6 +1847,30 @@ class DeepseekV41ModelState(DefaultModelState):
             local_full_max_q,
             local_enc_pure_decode,
         )
+        # Boundary-skip L0..19 CUDA graphs take token ids only; if any
+        # non-boundary prefill row overlaps multimodal embeddings, keep L0..19
+        # eager with unpadded metadata so `dec_inputs_embeds` runs cleanly while
+        # L20..39 still replays its PIECEWISE CUDA graph.
+        local_full_has_mm = False
+        encoder_cache = (
+            getattr(self, "encoder_cache", None)
+            if getattr(self, "supports_mm_inputs", False)
+            else None
+        )
+        if has_full and local_full_has_prefill and encoder_cache is not None:
+            for req_i in full_req_idx_np:
+                if not prefilling[req_i]:
+                    continue
+                mm_features = encoder_cache.mm_features.get(input_batch.req_ids[req_i])
+                if not mm_features:
+                    continue
+                s = int(start_pos[req_i])
+                e = s + int(scheduled_upper[req_i])
+                if s < e:
+                    lo, hi = get_mm_features_in_window(mm_features, start=s, end=e)
+                    if lo < hi:
+                        local_full_has_mm = True
+                        break
 
         dp_full_tokens: torch.Tensor | None = None
         dp_decoder_tokens: torch.Tensor | None = None
@@ -1818,6 +1884,7 @@ class DeepseekV41ModelState(DefaultModelState):
                 enc_dispatch_reqs,
                 enc_uniform_q,
                 enc_dispatch_max_q,
+                enc_has_mm,
             ) = self._agree_boundary_skip_across_dp(
                 has_boundary,
                 has_full,
@@ -1827,6 +1894,7 @@ class DeepseekV41ModelState(DefaultModelState):
                 local_full_num_reqs,
                 local_enc_uniform_q or 0,
                 local_full_max_q,
+                local_full_has_mm,
             )
             if not any_boundary:
                 return None
@@ -1838,6 +1906,7 @@ class DeepseekV41ModelState(DefaultModelState):
             enc_dispatch_reqs = local_full_num_reqs
             enc_uniform_q = local_enc_uniform_q
             enc_dispatch_max_q = local_full_max_q if enc_pure_decode else None
+            enc_has_mm = local_full_has_mm
 
         boundary_req_idx_np = np.flatnonzero(is_boundary_req)
         num_boundary_tokens = (
@@ -2036,7 +2105,7 @@ class DeepseekV41ModelState(DefaultModelState):
         full_block_tables: tuple[torch.Tensor, ...] | None = None
         encoder_cg = (
             self.boundary_encoder_cudagraphs[ubatch_idx]
-            if self.boundary_encoder_cudagraphs
+            if self.boundary_encoder_cudagraphs and not enc_has_mm
             else None
         )
         if encoder_cg is not None:

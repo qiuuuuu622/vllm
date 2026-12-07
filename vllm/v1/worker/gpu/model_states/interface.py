@@ -256,6 +256,17 @@ class ModelState(ABC):
                 encoder_outputs = self.encoder_runner.execute_mm_encoder(mm_kwargs)
             self.encoder_cache.encoder_outputs.update(zip(mm_hashes, encoder_outputs))
 
+    def _get_mm_gather_min_positions(
+        self, input_batch: InputBatch
+    ) -> np.ndarray | None:
+        """Optional per-request sequence position floor for multimodal gather.
+
+        Positions below the floor skip the model's embedding/encoder layers
+        (e.g. DeepSeek-V4.1 boundary-cached handoff tokens) and require no
+        cached multimodal embeddings.
+        """
+        return None
+
     def gather_mm_embeddings(
         self, input_batch: InputBatch, draft_lookahead: int = 0
     ) -> tuple[list[torch.Tensor], torch.Tensor]:
@@ -268,6 +279,11 @@ class ModelState(ABC):
             input_batch.prefill_len_np,
             input_batch.num_computed_tokens_np,
             draft_lookahead=draft_lookahead,
+            min_positions=(
+                None
+                if draft_lookahead
+                else self._get_mm_gather_min_positions(input_batch)
+            ),
         )
 
     @abstractmethod
