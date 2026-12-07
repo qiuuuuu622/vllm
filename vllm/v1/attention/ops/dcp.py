@@ -53,6 +53,10 @@ from vllm.v1.attention.ops.dcp_v_first_int8_rs import (
     get_pcie_v_first_int8_rs_workspace,
     lookup_pcie_v_first_int8_rs_workspace,
 )
+from vllm.v1.attention.ops.rocm_dcp_mailbox import (
+    get_rocm_dcp_mailbox_workspace,
+    try_rocm_dcp_mailbox_combine,
+)
 from vllm.v1.worker.ubatching import (
     dbo_comm_handoff,
     dbo_current_ubatch_id,
@@ -1578,6 +1582,22 @@ def dcp_a2a_lse_reduce(
     B, H, D = cp_attn_out.shape
     if H % world_size != 0:
         raise ValueError(f"H={H} must be divisible by DCP world size {world_size}.")
+    has_mask = _validate_dcp_empty_shard_args(seq_lens, query_start_loc)
+    mailbox_out = try_rocm_dcp_mailbox_combine(
+        cp_attn_out,
+        cp_attn_lse,
+        cp_group,
+        return_lse=return_lse,
+        is_lse_base_on_e=is_lse_base_on_e,
+        seq_lens=seq_lens,
+        query_start_loc=query_start_loc,
+        out=out,
+        has_mask=has_mask,
+        mask_fn=mask_dcp_empty_shards_,
+    )
+    if mailbox_out is not None:
+        return mailbox_out
+
     H_per_rank = H // world_size
     lse_pack_dim = _dcp_a2a_lse_pack_dim(cp_attn_out.dtype)
 
@@ -1591,7 +1611,6 @@ def dcp_a2a_lse_reduce(
     # applied as a separate pass: the mask is a pure function of seq_lens and
     # query_start_loc, which are identical for every MLA layer in a step, while
     # the eager form costs eight launch-bound kernels per layer.
-    has_mask = _validate_dcp_empty_shard_args(seq_lens, query_start_loc)
     _dcp_a2a_pack_send(
         cp_attn_out,
         cp_attn_lse,
@@ -2233,6 +2252,7 @@ class MLADCPManager:
             is_lse_base_on_e,
             use_pcp,
         )
+        self.ensure_rocm_mailbox_workspaces()
         if (
             self.v_up_proj_combine is not None
             and not self.use_a2a
@@ -2325,6 +2345,34 @@ class MLADCPManager:
                 query_dtype,
             )
         )
+
+    def ensure_rocm_mailbox_workspaces(self) -> None:
+        """Pre-allocate ROCm gfx950 FlyDSL DCP mailbox workspaces before capture."""
+        if (
+            not self.use_a2a
+            or self.use_pcp
+            or self.direct_a2a is not None
+            or self.output_dtype != torch.bfloat16
+            or self.device.type != "cuda"
+        ):
+            return
+        dims = [self.output_head_dim]
+        if (
+            self.v_up_proj_combine is not None
+            and self.v_head_dim is not None
+            and self.v_head_dim != self.output_head_dim
+        ):
+            dims.append(self.v_head_dim)
+        for dim in dims:
+            for ubatch_id in range(self.num_ubatches):
+                get_rocm_dcp_mailbox_workspace(
+                    self.group,
+                    self.device,
+                    heads_per_rank=self.num_heads,
+                    head_dim=dim,
+                    max_tokens=self.max_num_tokens,
+                    channel_id=ubatch_id,
+                )
 
     @property
     def dcp_all_gather_widths(self) -> tuple[tuple[int, torch.dtype], ...]:

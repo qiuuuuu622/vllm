@@ -103,7 +103,11 @@ def _pack_valid_rows(
 
 
 def _compact_dcp_indices(
-    indices: torch.Tensor, counts: torch.Tensor | None = None
+    indices: torch.Tensor,
+    counts: torch.Tensor | None = None,
+    *,
+    out_indptr: torch.Tensor | None = None,
+    out_packed: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Preserve each row's valid slot order while removing invalid KV entries.
 
@@ -111,6 +115,8 @@ def _compact_dcp_indices(
         indices: Per-row KV rows, where `-1` marks an invalid entry.
         counts: Optional per-row count of valid entries, which must then be a
             prefix of the row. Pass it to save the separate prefix sum.
+        out_indptr: Optional pre-allocated `[rows + 1]` int32 buffer.
+        out_packed: Optional pre-allocated `[rows * topk]` int32 buffer.
 
     Returns:
         The CSR row pointer and the packed rows.
@@ -118,20 +124,37 @@ def _compact_dcp_indices(
     """
     rows, topk = indices.shape
     if counts is None:
-        indptr = torch.zeros(rows + 1, dtype=torch.int32, device=indices.device)
+        if out_indptr is None:
+            indptr = torch.zeros(rows + 1, dtype=torch.int32, device=indices.device)
+        else:
+            indptr = out_indptr
+            indptr[:1].zero_()
         valid = (indices >= 0).sum(dim=1, dtype=torch.int32)
         torch.cumsum(valid, dim=0, out=indptr[1:])
         rows_const = 0
     elif rows <= 512:
         # _pack_valid_rows fills indptr, but it does not run without rows.
-        alloc = torch.empty if rows else torch.zeros
-        indptr = alloc(rows + 1, dtype=torch.int32, device=indices.device)
+        if out_indptr is None:
+            alloc = torch.empty if rows else torch.zeros
+            indptr = alloc(rows + 1, dtype=torch.int32, device=indices.device)
+        else:
+            indptr = out_indptr
+            if not rows:
+                indptr.zero_()
         rows_const = max(16, triton.next_power_of_2(rows))
     else:
-        indptr = torch.zeros(rows + 1, dtype=torch.int32, device=indices.device)
+        if out_indptr is None:
+            indptr = torch.zeros(rows + 1, dtype=torch.int32, device=indices.device)
+        else:
+            indptr = out_indptr
+            indptr[:1].zero_()
         torch.cumsum(counts, dim=0, out=indptr[1:])
         rows_const = -1
-    packed = torch.empty(indices.numel(), dtype=indices.dtype, device=indices.device)
+    packed = (
+        out_packed
+        if out_packed is not None
+        else torch.empty(indices.numel(), dtype=indices.dtype, device=indices.device)
+    )
     if rows:
         _pack_valid_rows[(rows,)](
             indices,
@@ -273,6 +296,9 @@ def merge_dcp_scores(
     block_stride_rows: int,
     req_id_per_token: torch.Tensor | None = None,
     row_ends: torch.Tensor | None = None,
+    *,
+    out_slots: torch.Tensor | None = None,
+    out_indptr: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Merge rank-major score candidates into this rank's physical CSR slots.
 
@@ -323,8 +349,66 @@ def merge_dcp_scores(
         req_id_per_token is not None,
         num_warps=8,
     )
-    indptr, slots = _compact_dcp_indices(staging, counts)
+    indptr, slots = _compact_dcp_indices(
+        staging, counts, out_indptr=out_indptr, out_packed=out_slots
+    )
     return slots, indptr
+
+
+# Per-device (stream_a, stream_b, ev_fork, ev_q_ready, ev_scores_ready,
+# ev_topk_merged) cache for double-pipelining DCP score all_gather + query
+# absorption/gather + top-k merge across two streams while keeping all DCP
+# collectives strictly serialized on main_stream.
+_DCP_SCORES_OVERLAP_STATES: dict[
+    int,
+    tuple[
+        torch.cuda.Stream,
+        torch.cuda.Stream,
+        torch.cuda.Event,
+        torch.cuda.Event,
+        torch.cuda.Event,
+        torch.cuda.Event,
+    ],
+] = {}
+
+
+def get_dcp_scores_overlap_state(
+    device: torch.device,
+    main_stream: torch.cuda.Stream,
+) -> tuple[
+    torch.cuda.Stream,
+    torch.cuda.Event,
+    torch.cuda.Event,
+    torch.cuda.Event,
+    torch.cuda.Event,
+]:
+    dev_idx = (
+        device.index
+        if device.index is not None
+        else torch.accelerator.current_device_index()
+    )
+    state = _DCP_SCORES_OVERLAP_STATES.get(dev_idx)
+    if state is None:
+        stream_a = torch.cuda.Stream(device=device)
+        stream_b = torch.cuda.Stream(device=device)
+        ev_fork = torch.cuda.Event()
+        ev_q_ready = torch.cuda.Event()
+        ev_scores_ready = torch.cuda.Event()
+        ev_topk_merged = torch.cuda.Event()
+        state = (
+            stream_a,
+            stream_b,
+            ev_fork,
+            ev_q_ready,
+            ev_scores_ready,
+            ev_topk_merged,
+        )
+        _DCP_SCORES_OVERLAP_STATES[dev_idx] = state
+    stream_a, stream_b, ev_fork, ev_q_ready, ev_scores_ready, ev_topk_merged = state
+    side_stream = (
+        stream_a if stream_a.cuda_stream != main_stream.cuda_stream else stream_b
+    )
+    return side_stream, ev_fork, ev_q_ready, ev_scores_ready, ev_topk_merged
 
 
 def _use_rocm_sparse_triton(
@@ -1729,12 +1813,106 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         )
         return output
 
+    def can_overlap_dcp_scores(
+        self,
+        attn_metadata: ROCMAiterMLASparseMetadata,
+        num_actual_toks: int,
+    ) -> bool:
+        if (
+            self.use_hisparse
+            or self.dcp_world_size <= 1
+            or self.topk_indices_buffer is None
+            or self.dcp_scores is None
+            or num_actual_toks <= 0
+            or num_actual_toks > self.dcp_scores.shape[0]
+        ):
+            return False
+        return not attn_metadata.num_prefills or (
+            self._dcp_scores_prefill_state is not None
+            and self._dcp_scores_prefill_state[0]
+        )
+
+    def get_dcp_scores_overlap_state(
+        self,
+        device: torch.device,
+        main_stream: torch.cuda.Stream,
+    ) -> tuple[
+        torch.cuda.Stream,
+        torch.cuda.Event,
+        torch.cuda.Event,
+        torch.cuda.Event,
+        torch.cuda.Event,
+    ]:
+        return get_dcp_scores_overlap_state(device, main_stream)
+
+    def alloc_dcp_topk_buffers(
+        self,
+        num_actual_toks: int,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        assert self.topk_indices_buffer is not None
+        topk = self.topk_indices_buffer.shape[1]
+        packed = torch.empty(
+            num_actual_toks * topk,
+            dtype=self.topk_indices_buffer.dtype,
+            device=device,
+        )
+        indptr = torch.empty(
+            num_actual_toks + 1,
+            dtype=torch.int32,
+            device=device,
+        )
+        return packed, indptr
+
+    def gather_dcp_scores(self, num_actual_toks: int) -> torch.Tensor:
+        from vllm.distributed import get_dcp_group
+
+        assert self.dcp_scores is not None
+        return (
+            get_dcp_group()
+            .all_gather(self.dcp_scores[:num_actual_toks].view(torch.int32), dim=0)
+            .view(torch.float32)
+        )
+
+    def merge_gathered_dcp_scores(
+        self,
+        gathered_scores: torch.Tensor,
+        kv_c_and_k_pe_cache: torch.Tensor,
+        attn_metadata: ROCMAiterMLASparseMetadata,
+        num_actual_toks: int,
+        *,
+        out_slots: torch.Tensor | None = None,
+        out_indptr: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        assert self.topk_indices_buffer is not None
+        _, block_stride_rows = flat_kv_row_view(
+            kv_c_and_k_pe_cache, attn_metadata.block_size
+        )
+        scores, score_ends = transpose_and_bound_dcp_scores(
+            gathered_scores, self.dcp_world_size
+        )
+        return merge_dcp_scores(
+            scores,
+            self.topk_indices_buffer[:num_actual_toks],
+            attn_metadata.block_table,
+            self.dcp_rank,
+            self.dcp_world_size,
+            attn_metadata.block_size,
+            block_stride_rows,
+            req_id_per_token=attn_metadata.req_id_per_token[:num_actual_toks],
+            row_ends=score_ends,
+            out_slots=out_slots,
+            out_indptr=out_indptr,
+        )
+
     def forward_mqa(
         self,
         q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         kv_c_and_k_pe_cache: torch.Tensor,
         attn_metadata: ROCMAiterMLASparseMetadata,
         layer: AttentionLayer,
+        *,
+        precomputed_dcp_topk: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         # NOTE(lucas): for the sparse FlashMLA kernels the kernels want to use
         # MQA 576/512 approach for both prefill and decode
@@ -1772,56 +1950,52 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
 
         if self.dcp_world_size > 1:
             assert self.topk_indices_buffer is not None
-            score_only = self.dcp_scores is not None and (
-                not attn_metadata.num_prefills
-                or (
-                    self._dcp_scores_prefill_state is not None
-                    and self._dcp_scores_prefill_state[0]
-                    and num_actual_toks <= self.dcp_scores.shape[0]
-                )
-            )
-            if score_only:
-                from vllm.distributed import get_dcp_group
-
-                assert self.dcp_scores is not None
-
-                gathered_scores = (
-                    get_dcp_group()
-                    .all_gather(
-                        self.dcp_scores[:num_actual_toks].view(torch.int32), dim=0
-                    )
-                    .view(torch.float32)
-                )
-                scores, score_ends = transpose_and_bound_dcp_scores(
-                    gathered_scores, self.dcp_world_size
-                )
-                packed, indptr = merge_dcp_scores(
-                    scores,
-                    self.topk_indices_buffer[:num_actual_toks],
-                    attn_metadata.block_table,
-                    self.dcp_rank,
-                    self.dcp_world_size,
-                    attn_metadata.block_size,
-                    block_stride_rows,
-                    req_id_per_token=attn_metadata.req_id_per_token[:num_actual_toks],
-                    row_ends=score_ends,
-                )
+            if precomputed_dcp_topk is not None:
+                packed, indptr = precomputed_dcp_topk
                 compact = True
             else:
-                indices = triton_filter_and_convert_dcp_index(
-                    attn_metadata.req_id_per_token[:num_actual_toks],
-                    attn_metadata.block_table,
-                    self.topk_indices_buffer[:num_actual_toks],
-                    self.dcp_world_size,
-                    self.dcp_rank,
-                    attn_metadata.cp_kv_cache_interleave_size,
-                    BLOCK_SIZE=attn_metadata.block_size,
-                    BLOCK_STRIDE_ROWS=block_stride_rows,
-                    NUM_TOPK_TOKENS=attn_metadata.topk_tokens,
-                    compact_valid_to_front=False,
+                score_only = self.dcp_scores is not None and (
+                    not attn_metadata.num_prefills
+                    or (
+                        self._dcp_scores_prefill_state is not None
+                        and self._dcp_scores_prefill_state[0]
+                        and num_actual_toks <= self.dcp_scores.shape[0]
+                    )
                 )
-                compact = True
-                indptr, packed = _compact_dcp_indices(indices)
+                if score_only:
+                    gathered_scores = self.gather_dcp_scores(num_actual_toks)
+                    scores, score_ends = transpose_and_bound_dcp_scores(
+                        gathered_scores, self.dcp_world_size
+                    )
+                    packed, indptr = merge_dcp_scores(
+                        scores,
+                        self.topk_indices_buffer[:num_actual_toks],
+                        attn_metadata.block_table,
+                        self.dcp_rank,
+                        self.dcp_world_size,
+                        attn_metadata.block_size,
+                        block_stride_rows,
+                        req_id_per_token=attn_metadata.req_id_per_token[
+                            :num_actual_toks
+                        ],
+                        row_ends=score_ends,
+                    )
+                    compact = True
+                else:
+                    indices = triton_filter_and_convert_dcp_index(
+                        attn_metadata.req_id_per_token[:num_actual_toks],
+                        attn_metadata.block_table,
+                        self.topk_indices_buffer[:num_actual_toks],
+                        self.dcp_world_size,
+                        self.dcp_rank,
+                        attn_metadata.cp_kv_cache_interleave_size,
+                        BLOCK_SIZE=attn_metadata.block_size,
+                        BLOCK_STRIDE_ROWS=block_stride_rows,
+                        NUM_TOPK_TOKENS=attn_metadata.topk_tokens,
+                        compact_valid_to_front=False,
+                    )
+                    compact = True
+                    indptr, packed = _compact_dcp_indices(indices)
             output = torch.empty(
                 (q.shape[0], q.shape[1], self.kv_lora_rank),
                 dtype=attn_metadata.attn_out_dtype,
