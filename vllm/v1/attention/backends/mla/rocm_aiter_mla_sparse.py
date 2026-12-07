@@ -81,6 +81,12 @@ def _pack_valid_rows(
         keep = value >= 0
         start = tl.load(indptr + row)
         slot = tl.cumsum(keep.to(tl.int32), 0) - 1
+    elif ROWS == -1:
+        # Precomputed indptr with valid entries already compacted to a prefix.
+        start = tl.load(indptr + row)
+        count = tl.load(Counts + row)
+        keep = col < count
+        slot = col
     else:
         # Counts is given, so build indptr here instead of with a prefix sum.
         # Valid entries are then a prefix of the row, so the slot is col.
@@ -115,10 +121,16 @@ def _compact_dcp_indices(
         indptr = torch.zeros(rows + 1, dtype=torch.int32, device=indices.device)
         valid = (indices >= 0).sum(dim=1, dtype=torch.int32)
         torch.cumsum(valid, dim=0, out=indptr[1:])
-    else:
+        rows_const = 0
+    elif rows <= 512:
         # _pack_valid_rows fills indptr, but it does not run without rows.
         alloc = torch.empty if rows else torch.zeros
         indptr = alloc(rows + 1, dtype=torch.int32, device=indices.device)
+        rows_const = max(16, triton.next_power_of_2(rows))
+    else:
+        indptr = torch.zeros(rows + 1, dtype=torch.int32, device=indices.device)
+        torch.cumsum(counts, dim=0, out=indptr[1:])
+        rows_const = -1
     packed = torch.empty(indices.numel(), dtype=indices.dtype, device=indices.device)
     if rows:
         _pack_valid_rows[(rows,)](
@@ -130,7 +142,7 @@ def _compact_dcp_indices(
             rows,
             topk,
             triton.next_power_of_2(topk),
-            0 if counts is None else max(16, triton.next_power_of_2(rows)),
+            rows_const,
         )
     return indptr, packed
 
@@ -149,6 +161,7 @@ def _select_owned_slots(
     Top,
     Local,
     Pages,
+    ReqIds,
     Staging,
     Counts,
     rank,
@@ -159,6 +172,7 @@ def _select_owned_slots(
     K: tl.constexpr,
     Page: tl.constexpr,
     Stride: tl.constexpr,
+    HAS_REQ_IDS: tl.constexpr,
 ):
     row = tl.program_id(0)
     col = tl.arange(0, K)
@@ -181,7 +195,8 @@ def _select_owned_slots(
     keep_i = keep.to(tl.int32)
     dst = tl.cumsum(keep_i, 0) - keep_i
     local = tl.where(keep, local, 0)
-    page = tl.load(Pages + row * PS + local // Page, keep, other=0)
+    page_row = tl.load(ReqIds + row) if HAS_REQ_IDS else row
+    page = tl.load(Pages + page_row * PS + local // Page, keep, other=0)
     tl.store(Staging + row * K + dst, page * Stride + local % Page, keep)
     tl.store(Counts + row, tl.sum(keep_i))
 
@@ -197,6 +212,7 @@ def merge_dcp_scores(
     world_size: int,
     page_size: int,
     block_stride_rows: int,
+    req_id_per_token: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Merge rank-major score candidates into this rank's physical CSR slots.
 
@@ -217,7 +233,7 @@ def merge_dcp_scores(
     rocm_aiter_ops.indexer_top_k_decode(
         scores,
         1,
-        ends,
+        ends[:rows],
         torch.empty_like(local_indices),
         k,
         values=top,
@@ -229,6 +245,7 @@ def merge_dcp_scores(
         top,
         local_indices,
         token_block_table,
+        req_id_per_token if req_id_per_token is not None else counts,
         staging,
         counts,
         rank,
@@ -239,6 +256,7 @@ def merge_dcp_scores(
         k,
         page_size,
         block_stride_rows,
+        req_id_per_token is not None,
         num_warps=8,
     )
     indptr, slots = _compact_dcp_indices(staging, counts)
@@ -1240,6 +1258,9 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         vllm_config = get_current_vllm_config()
         self.owns_indexer: bool = indexer is not None
         self.dcp_scores = getattr(indexer, "dcp_scores", None)
+        self._dcp_scores_prefill_state: list[bool] | None = getattr(
+            indexer, "dcp_scores_prefill_state", None
+        )
         self.index_epoch: int = _index_epoch(
             self.topk_indices_buffer, self.owns_indexer
         )
@@ -1687,7 +1708,14 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
 
         if self.dcp_world_size > 1:
             assert self.topk_indices_buffer is not None
-            score_only = self.dcp_scores is not None and not attn_metadata.num_prefills
+            score_only = self.dcp_scores is not None and (
+                not attn_metadata.num_prefills
+                or (
+                    self._dcp_scores_prefill_state is not None
+                    and self._dcp_scores_prefill_state[0]
+                    and num_actual_toks <= self.dcp_scores.shape[0]
+                )
+            )
             if score_only:
                 from vllm.distributed import get_dcp_group
 
@@ -1700,20 +1728,15 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                     )
                     .view(torch.float32)
                 )
-                token_pages = attn_metadata._dcp_token_pages
-                if token_pages is None or token_pages.shape[0] != num_actual_toks:
-                    token_pages = attn_metadata.block_table[
-                        attn_metadata.req_id_per_token[:num_actual_toks]
-                    ]
-                    attn_metadata._dcp_token_pages = token_pages
                 packed, indptr = merge_dcp_scores(
                     scores,
                     self.topk_indices_buffer[:num_actual_toks],
-                    token_pages,
+                    attn_metadata.block_table,
                     self.dcp_rank,
                     self.dcp_world_size,
                     attn_metadata.block_size,
                     block_stride_rows,
+                    req_id_per_token=attn_metadata.req_id_per_token[:num_actual_toks],
                 )
                 compact = True
             else:

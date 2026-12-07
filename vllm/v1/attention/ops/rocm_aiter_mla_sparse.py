@@ -1452,7 +1452,7 @@ def rocm_aiter_sparse_attn_indexer_fake(
 
 
 @eager_break_during_capture
-def rocm_aiter_sparse_attn_indexer(
+def _rocm_aiter_sparse_attn_indexer_impl(
     hidden_states: torch.Tensor,
     k_cache_prefix: LayerNameType,
     kv_cache: torch.Tensor,
@@ -1477,8 +1477,12 @@ def rocm_aiter_sparse_attn_indexer(
     dcp_rank: int = 0,
     dcp_world_size: int = 1,
     cp_interleave: int = 1,
+    dcp_scores_buffer: torch.Tensor | None = None,
 ) -> torch.Tensor:
     from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor.kernels.attention.dsa.dcp_indexer_rocm import (
+        gather_local_dcp_scores,
+    )
     from vllm.model_executor.kernels.attention.dsa.indexer_layout import (
         dcp_decode_logits_width,
     )
@@ -1573,6 +1577,22 @@ def rocm_aiter_sparse_attn_indexer(
     has_prefill = layer_attn_metadata.num_prefills > 0
     num_decode_tokens = layer_attn_metadata.num_decode_tokens
     topk_indices_buffer[: hidden_states.shape[0]] = -1
+    use_dcp_score_only = (
+        dcp_world_size > 1
+        and dcp_scores_buffer is not None
+        and not use_pcp
+        and (
+            not has_prefill
+            or (
+                layer_attn_metadata.prefill is not None
+                and layer_attn_metadata.prefill.shardq_gather_indices is None
+            )
+        )
+        and hidden_states.shape[0] <= dcp_scores_buffer.shape[0]
+    )
+    if use_dcp_score_only:
+        assert dcp_scores_buffer is not None
+        dcp_scores_buffer[: hidden_states.shape[0], :topk_tokens].fill_(float("-inf"))
 
     # during speculative decoding, k may be padded to the CUDA graph batch
     # size while slot_mapping only covers actual tokens.
@@ -1641,15 +1661,23 @@ def rocm_aiter_sparse_attn_indexer(
                         chunk.token_start : chunk.token_end, :topk_tokens
                     ]
                     selected.fill_(-1)
-                    DcpTopkAggregator(dcp_rank, dcp_world_size, cp_interleave).merge(
-                        torch.empty(
-                            (selected.shape[0], 0),
-                            dtype=torch.float32,
-                            device=q_fp8.device,
-                        ),
-                        selected,
-                        topk_tokens,
-                    )
+                    if use_dcp_score_only:
+                        assert dcp_scores_buffer is not None
+                        dcp_scores_buffer[
+                            chunk.token_start : chunk.token_end, :topk_tokens
+                        ].fill_(float("-inf"))
+                    else:
+                        DcpTopkAggregator(
+                            dcp_rank, dcp_world_size, cp_interleave
+                        ).merge(
+                            torch.empty(
+                                (selected.shape[0], 0),
+                                dtype=torch.float32,
+                                device=q_fp8.device,
+                            ),
+                            selected,
+                            topk_tokens,
+                        )
                     continue
             k_fp8 = k_fp8_full[:local_length]
             k_scale = k_scale_full[:local_length]
@@ -1729,9 +1757,20 @@ def rocm_aiter_sparse_attn_indexer(
                     logits.stride(1),
                     topk_tokens,
                 )
-            DcpTopkAggregator(dcp_rank, dcp_world_size, cp_interleave).merge(
-                logits, topk_indices, topk_tokens, row_starts=chunk.cu_seqlen_ks
-            )
+            if use_dcp_score_only:
+                assert dcp_scores_buffer is not None
+                gather_local_dcp_scores(
+                    logits,
+                    topk_indices,
+                    dcp_scores_buffer[
+                        chunk.token_start : chunk.token_end, :topk_tokens
+                    ],
+                    row_starts=chunk.cu_seqlen_ks,
+                )
+            else:
+                DcpTopkAggregator(dcp_rank, dcp_world_size, cp_interleave).merge(
+                    logits, topk_indices, topk_tokens, row_starts=chunk.cu_seqlen_ks
+                )
 
         exchange_shardq_topk(
             k_cache_prefix, prefill_metadata, topk_indices_buffer, topk_tokens
@@ -1817,6 +1856,18 @@ def rocm_aiter_sparse_attn_indexer(
             max_compressed_seq_len = decode_max_model_len
         else:
             max_compressed_seq_len = layer_attn_metadata.max_seq_len // compress_ratio
+        decode_scores: torch.Tensor | None = None
+        if use_dcp_score_only:
+            assert dcp_scores_buffer is not None
+            decode_scores = (
+                torch.empty(
+                    (num_padded_tokens, topk_tokens),
+                    dtype=torch.float32,
+                    device=logits.device,
+                )
+                if decode_metadata.requires_padding
+                else dcp_scores_buffer[:num_padded_tokens, :topk_tokens]
+            )
         if rocm_aiter_ops.is_indexer_top_k_supported(
             is_prefill=False,
             compress_ratio=compress_ratio,
@@ -1834,6 +1885,7 @@ def rocm_aiter_sparse_attn_indexer(
                 decode_metadata.seq_lens.reshape(-1),
                 topk_indices,
                 topk_tokens,
+                values=decode_scores,
             )
         else:
             torch.ops._C.top_k_per_row_decode(
@@ -1846,10 +1898,13 @@ def rocm_aiter_sparse_attn_indexer(
                 logits.stride(1),
                 topk_tokens,
             )
+            if decode_scores is not None:
+                gather_local_dcp_scores(logits, topk_indices, decode_scores)
 
-        DcpTopkAggregator(dcp_rank, dcp_world_size, cp_interleave).merge(
-            logits, topk_indices, topk_tokens
-        )
+        if not use_dcp_score_only:
+            DcpTopkAggregator(dcp_rank, dcp_world_size, cp_interleave).merge(
+                logits, topk_indices, topk_tokens
+            )
         if decode_metadata.requires_padding:
             # if padded, we need to unpack
             # the topk indices removing padded tokens
@@ -1860,8 +1915,74 @@ def rocm_aiter_sparse_attn_indexer(
             topk_indices_buffer[:num_decode_tokens, : topk_indices.shape[-1]] = (
                 topk_indices
             )
+            if decode_scores is not None:
+                assert dcp_scores_buffer is not None
+                unpacked_scores = unpack_seq_triton(
+                    decode_scores.view(torch.int32).reshape(
+                        batch_size, next_n, decode_scores.shape[-1]
+                    ),
+                    decode_lens,
+                ).view(torch.float32)
+                dcp_scores_buffer[:num_decode_tokens, : unpacked_scores.shape[-1]] = (
+                    unpacked_scores
+                )
 
     return topk_indices_buffer
+
+
+def rocm_aiter_sparse_attn_indexer(
+    hidden_states: torch.Tensor,
+    k_cache_prefix: LayerNameType,
+    kv_cache: torch.Tensor,
+    q_fp8: torch.Tensor,
+    k: torch.Tensor | None,
+    weights: torch.Tensor,
+    quant_block_size: int,
+    scale_fmt: str | None,
+    topk_tokens: int,
+    head_dim: int,
+    max_model_len: int,
+    total_seq_lens: int,
+    topk_indices_buffer: torch.Tensor | None,
+    skip_k_cache_insert: bool = False,
+    compress_ratio: int = 1,
+    candidate_blocks: torch.Tensor | None = None,
+    candidate_block_size: int = 0,
+    candidate_write: bool = False,
+    use_pcp: bool = False,
+    pcp_shard_decode_requests: bool = False,
+    cache_layout: str | None = None,
+    dcp_rank: int = 0,
+    dcp_world_size: int = 1,
+    cp_interleave: int = 1,
+) -> torch.Tensor:
+    return _rocm_aiter_sparse_attn_indexer_impl(
+        hidden_states=hidden_states,
+        k_cache_prefix=k_cache_prefix,
+        kv_cache=kv_cache,
+        q_fp8=q_fp8,
+        k=k,
+        weights=weights,
+        quant_block_size=quant_block_size,
+        scale_fmt=scale_fmt,
+        topk_tokens=topk_tokens,
+        head_dim=head_dim,
+        max_model_len=max_model_len,
+        total_seq_lens=total_seq_lens,
+        topk_indices_buffer=topk_indices_buffer,
+        skip_k_cache_insert=skip_k_cache_insert,
+        compress_ratio=compress_ratio,
+        candidate_blocks=candidate_blocks,
+        candidate_block_size=candidate_block_size,
+        candidate_write=candidate_write,
+        use_pcp=use_pcp,
+        pcp_shard_decode_requests=pcp_shard_decode_requests,
+        cache_layout=cache_layout,
+        dcp_rank=dcp_rank,
+        dcp_world_size=dcp_world_size,
+        cp_interleave=cp_interleave,
+        dcp_scores_buffer=None,
+    )
 
 
 def _decode_e8m0_scales(scale: torch.Tensor) -> torch.Tensor:
