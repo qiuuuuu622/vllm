@@ -766,6 +766,11 @@ class FlashInferPcieIpcAllReduce:
                 tune_group=self.tune_group,
                 codec="int8",
             )
+            # `all_reduce_moe` always resolves BF16 STAGED launch configs even
+            # on an INT8 workspace; prepare both codecs up front (zero extra
+            # IPC slab VRAM) so CUDA Graph capture never hits an unresolved
+            # BF16 entry.
+            workspace.prepare(shapes, dtype=dtype, codec="bf16")
             workspace.prepare(shapes, dtype=dtype, codec="int8")
         else:
             workspace.tune(
@@ -1248,9 +1253,9 @@ class FlashInferPcieIpcAllReduce:
             ar_codec = getattr(self, "ar_codec", "bf16")
             if ar_codec == "bf16":
                 prepare_fn(missing, dtype=self.dtype)
-            elif ar_codec == "int8":
-                prepare_fn(missing, dtype=self.dtype, codec="int8")
             else:
+                # Both `"auto"` and explicit `"int8"` need BF16 prepared too
+                # because `all_reduce_moe` resolves BF16 launch configs.
                 prepare_fn(missing, dtype=self.dtype, codec="bf16")
                 prepare_fn(missing, dtype=self.dtype, codec="int8")
             self._prepared_shapes.update(missing)
