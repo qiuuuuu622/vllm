@@ -81,6 +81,7 @@ from vllm.models.kimi_k3.amd.kda import KimiK3DeltaAttention
 from vllm.models.kimi_k3.amd.latent_moe_runner import ROCmLatentMoERunner
 from vllm.models.kimi_k3.amd.mla import KimiK3MultiHeadLatentAttentionWrapper
 from vllm.models.kimi_k3.amd.ops.attn_res import attn_res
+from vllm.models.kimi_k3.amd.ops.merged_front_gemm import merged_front_fp32_gemm
 from vllm.models.kimi_k3.nvidia.gqa_draft import GQADraftKVCacheGrouping
 from vllm.models.kimi_k3.amd.specialized_decode.hooks import SpecializedDecodeMixin
 from vllm.models.kimi_k3.amd.specialized_decode.runtime import (
@@ -540,9 +541,7 @@ class KimiMoE(nn.Module):
             assert shared is not None and self.merged_front_weight is not None
             act = cast(SituAndMul, shared.act_fn)
             shared_input, router_logits, routed_input = moe_situ_epilogue(
-                torch.mm(
-                    hidden_states, self.merged_front_weight.t(), out_dtype=torch.float32
-                ),
+                merged_front_fp32_gemm(hidden_states, self.merged_front_weight),
                 shared_intermediate_size=shared.gate_up_proj.weight.shape[0] // 2,
                 num_experts=self.gate.weight.shape[0],
                 routed_latent_size=self.moe_hidden_size,
