@@ -112,7 +112,9 @@ def collect_state(model: nn.Module) -> SnapshotState:
             if attr.endswith("_scale_float") and isinstance(value, float):
                 scales.setdefault(name, {})[attr] = value
             for key, tensor in _walk(value, f"{name}/{attr}", 6, seen):
-                if tensor.numel() and (tensor.is_cuda or tensor.is_pinned()):
+                if tensor.numel() and (
+                    tensor.device.type != "cpu" or tensor.is_pinned()
+                ):
                     tensors[key] = tensor
 
     return SnapshotState(dict(sorted(_distinct_memory(tensors).items())), scales)

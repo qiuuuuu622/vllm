@@ -74,7 +74,7 @@ def _digests(tensors: list[torch.Tensor]) -> list[str]:
             sha = hashlib.sha256()
             device = (
                 torch.accelerator.device_index(tensor.device.index)
-                if tensor.is_cuda
+                if tensor.device.type != "cpu"
                 else nullcontext()
             )
             with device:

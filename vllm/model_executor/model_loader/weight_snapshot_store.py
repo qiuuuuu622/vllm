@@ -158,7 +158,7 @@ def load_blobs(
     gpu_items: list[tuple[SnapshotTensor, torch.Tensor, Path]] = []
     for entry, tensor in zip(manifest.tensors, tensors):
         dst = tensor.detach()
-        if dst.is_cuda:
+        if dst.device.type != "cpu":
             gpu_items.append((entry, dst, blob_path(root, entry.digest)))
         else:
             target = (
@@ -198,7 +198,8 @@ def load_blobs(
                 for _ in range(num_slots)
             ]
             views = [memoryview(buf.numpy()) for buf in buffers]
-            events = [torch.cuda.Event() for _ in range(num_slots)]
+            accel_dev = gpu_items[0][1].device
+            events = [torch.Event(device=accel_dev) for _ in range(num_slots)]
             torch.accelerator.synchronize()
 
             scratch: torch.Tensor | None = None
