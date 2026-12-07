@@ -1020,6 +1020,30 @@ class CudaCommunicator(DeviceCommunicatorBase):
         pynccl_comm.all_to_all_single(output, input_, out_splits, in_splits)
         return output
 
+    def _maybe_aiter_reduce_scatter(
+        self, input_: torch.Tensor, dim: int
+    ) -> torch.Tensor | None:
+        aiter_comm = self.aiter_ar_comm
+        if (
+            not self.use_aiter_tp_all_gather
+            or aiter_comm is None
+            or aiter_comm.disabled
+            or input_.dtype not in self._AITER_AG_NATIVE_DTYPES
+            or input_.numel() == 0
+            or not input_.is_contiguous()
+            or not aiter_comm.should_custom_rs(input_, dim)
+        ):
+            return None
+        input_size = input_.size()
+        out_shape = (
+            input_size[:dim]
+            + (input_size[dim] // self.world_size,)
+            + input_size[dim + 1 :]
+        )
+        output = torch.empty(out_shape, dtype=input_.dtype, device=input_.device)
+        aiter_comm.custom_reduce_scatter(input_, output, dim=dim)
+        return output
+
     def reduce_scatter(self, input_: torch.Tensor, dim: int = -1):
         world_size = self.world_size
         if dim < 0:
@@ -1039,6 +1063,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if pynccl_comm is None or pynccl_comm.disabled:
             # Fall back when pynccl is unavailable, e.g. an old NCCL version.
             return super().reduce_scatter(input_, dim)
+        if current_platform.is_rocm() and not envs.VLLM_BATCH_INVARIANT:
+            out = self._maybe_aiter_reduce_scatter(input_, dim)
+            if out is not None:
+                return out
         if input_tensor is None:
             input_tensor = (
                 input_.contiguous() if dim == 0 else input_.movedim(0, dim).contiguous()

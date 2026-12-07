@@ -2611,3 +2611,29 @@ def test_mla_process_weights_preprocessed_restores_dcp_weights(
     assert attn.W_UV_dcp is not None
     assert attn.W_UV_dcp.shape == (2 * dcp_world, 4, 5)
     assert torch.equal(attn.W_UV_dcp, w_uv.repeat_interleave(dcp_world, dim=0))
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_mask_dcp_empty_shards_matches_reference(device: str) -> None:
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA/ROCm device unavailable")
+    for b, h, num_seqs, dtype in (
+        (128, 96, 32, torch.float32),
+        (17, 12, 5, torch.bfloat16),
+        (8, 96, 1, torch.float32),
+    ):
+        torch.manual_seed(42)
+        lse = torch.randn(b, h, device=device, dtype=dtype)
+        qsl = torch.linspace(0, max(1, b - 3), num_seqs + 1, device=device).to(
+            torch.int32
+        )
+        qsl[0] = 0
+        seq_lens = torch.randint(0, 4, (num_seqs,), device=device, dtype=torch.int32)
+        seq_lens[0] = 0
+        ref = lse.clone()
+        ri = torch.arange(b, device=device, dtype=qsl.dtype)
+        si = torch.searchsorted(qsl[1:], ri, right=True).clamp_max(num_seqs - 1)
+        empty = (ri >= qsl[-1]) | (seq_lens[si] == 0)
+        ref.masked_fill_(empty[:, None], float("-inf"))
+        dcp.mask_dcp_empty_shards_(lse, seq_lens, qsl)
+        assert torch.equal(lse, ref)

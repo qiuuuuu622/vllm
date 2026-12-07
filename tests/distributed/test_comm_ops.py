@@ -948,6 +948,79 @@ def test_rocm_dcp_shares_tp_aiter_all_gather(
     assert other.use_aiter_tp_all_gather is False
 
 
+@pytest.mark.parametrize(
+    ("enabled", "world_size", "shape", "dim", "dtype", "transpose", "expect_aiter"),
+    [
+        (True, 8, (96, 16, 128), 0, torch.bfloat16, False, True),
+        (True, 8, (16, 96, 512), 1, torch.bfloat16, False, True),
+        (True, 4, (16, 64), -1, torch.float32, False, True),
+        (False, 8, (16, 96, 512), 1, torch.bfloat16, False, False),
+        (True, 8, (0, 96, 512), 1, torch.bfloat16, False, False),
+        (True, 8, (16, 96, 512), 1, torch.int32, False, False),
+        (True, 4, (64, 16), 0, torch.bfloat16, True, False),
+    ],
+)
+def test_rocm_tp_dcp_reduce_scatter_uses_aiter(
+    monkeypatch: pytest.MonkeyPatch,
+    enabled: bool,
+    world_size: int,
+    shape: tuple[int, ...],
+    dim: int,
+    dtype: torch.dtype,
+    transpose: bool,
+    expect_aiter: bool,
+) -> None:
+    def fake_rs(inp: torch.Tensor, out: torch.Tensor, dim: int = 0) -> None:
+        chunks = inp.chunk(world_size, dim=dim)
+        out.copy_(chunks[0] * world_size)
+
+    aiter_comm = Mock()
+    aiter_comm.disabled = False
+    aiter_comm.should_custom_rs.side_effect = (
+        lambda inp, d: inp.shape[d] % world_size == 0
+    )
+    aiter_comm.custom_reduce_scatter.side_effect = fake_rs
+
+    communicator = CudaCommunicator.__new__(CudaCommunicator)
+    communicator.world_size = world_size
+    communicator.use_aiter_tp_all_gather = enabled
+    communicator.aiter_ar_comm = aiter_comm
+    communicator.pynccl_comm = Mock(disabled=False)
+    communicator.pcie = Mock(enabled=False)
+
+    module = "vllm.distributed.device_communicators"
+    monkeypatch.setattr(
+        f"{module}.cuda_communicator.current_platform.is_rocm", lambda: True
+    )
+    monkeypatch.setattr(
+        f"{module}.cuda_communicator.envs.VLLM_BATCH_INVARIANT", False
+    )
+    monkeypatch.setattr(
+        f"{module}.cuda_communicator.should_nccl_symm_mem_ag_rs", lambda: False
+    )
+
+    inp = (
+        torch.arange(int(torch.tensor(shape).prod().item()), dtype=torch.float32)
+        .to(dtype)
+        .view(shape)
+    )
+    if transpose:
+        inp = inp.transpose(0, 1)
+
+    res = communicator.reduce_scatter(inp, dim)
+    norm_dim = dim + inp.dim() if dim < 0 else dim
+    if expect_aiter:
+        expected = inp.chunk(world_size, dim=norm_dim)[0] * world_size
+        assert res.shape == expected.shape
+        assert res.dtype == dtype
+        assert torch.equal(res, expected)
+        aiter_comm.custom_reduce_scatter.assert_called_once()
+        communicator.pynccl_comm.reduce_scatter.assert_not_called()
+    else:
+        aiter_comm.custom_reduce_scatter.assert_not_called()
+        communicator.pynccl_comm.reduce_scatter.assert_called_once()
+
+
 def test_isend_object_posts_size_then_object_and_releases_on_wait(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
