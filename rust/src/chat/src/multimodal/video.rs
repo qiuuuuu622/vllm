@@ -57,7 +57,7 @@ impl MultimodalModelInfo {
             .ok_or_else(|| self.unsupported_modality(MmModality::Video))?;
 
         let sources = super::keyed_sources(clips, uuids, |clip| &clip.hash);
-        let compute = async |misses: Vec<(Arc<VideoClip>, String)>| {
+        let compute = |misses: Vec<(Arc<VideoClip>, String)>| async move {
             let mut computed = Vec::with_capacity(misses.len());
             for (clip, mm_hash) in misses {
                 computed

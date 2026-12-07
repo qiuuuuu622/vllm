@@ -5103,3 +5103,49 @@ def test_consumer_boundary_skip_cg_preservation_and_mixed_mm_eager_fallback(
         )
     assert seen_fc["mode"] == CUDAGraphMode.NONE
     assert seen_fc["is_padding"].tolist() == [False, False]
+
+
+def test_scheduler_metadata_only_feature_fails_closed_with_retryable_error():
+    """A metadata-only feature that reaches local ViT scheduling (e.g. after KV
+    load recompute or partial boundary coverage) must always fail closed with a
+    structured retryable `RequestError`, even if `allow_missing_mm_embeddings`
+    is False."""
+    from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    scheduler = object.__new__(Scheduler)
+    scheduler.vllm_config = cast(
+        Any,
+        SimpleNamespace(
+            model_config=SimpleNamespace(
+                multimodal_config=SimpleNamespace(allow_missing_mm_embeddings=False),
+            )
+        ),
+    )
+    scheduler.is_encoder_decoder = False
+    scheduler._ec_metadata_resolver = None
+    scheduler.encoder_cache_mismatch_reqs = set()
+    scheduler._encoder_input_error_reqs = {}
+
+    feature = MultiModalFeatureSpec(
+        data=None,
+        modality="image",
+        identifier="uuid:img-decode-1",
+        mm_position=PlaceholderRange(offset=4, length=16),
+        mm_hash="uuid:img-decode-1",
+        is_metadata_only=True,
+    )
+    req = cast(
+        Any,
+        SimpleNamespace(
+            request_id="req-meta-fail",
+            mm_features=[feature],
+        ),
+    )
+
+    assert scheduler._reject_on_missing_encoder_input(req, 0) is True
+    assert "req-meta-fail" in scheduler.encoder_cache_mismatch_reqs
+    err = scheduler._encoder_input_error_reqs["req-meta-fail"]
+    assert err.code == "missing_encoder_input"
+    assert err.retryable is True
+    assert "uuid:img-decode-1" in err.message

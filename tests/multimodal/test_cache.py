@@ -592,6 +592,94 @@ def test_shm_receiver_handles_prefix_covered_items():
         p0.close()
 
 
+def test_shm_receiver_ack_only_for_prefix_covered_items(monkeypatch):
+    """When `num_covered_tokens` covers a SHM address item, the worker
+    acknowledges its reader refcount without deserializing the payload and
+    clears `feature.data` to `None`, while still resolving uncovered items and
+    validating handles."""
+    vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(world_size=1),
+        model_config=_StubModelConfig(
+            mm_processor_cache_gb=4 * MiB_bytes / GiB_bytes,
+            mm_shm_cache_buffer_name="test_shm_ack_only_covered_items",
+        ),
+    )
+    p0 = ShmObjectStoreSenderCache(vllm_config)
+    p1 = ShmObjectStoreReceiverCache(vllm_config, mp.Lock())
+
+    def _feature(
+        mm_hash: str,
+        data: MultiModalKwargsItem | None,
+        offset: int,
+        length: int,
+    ) -> MultiModalFeatureSpec:
+        return MultiModalFeatureSpec(
+            data=data,
+            modality="image",
+            identifier=mm_hash,
+            mm_position=PlaceholderRange(offset=offset, length=length),
+            mm_hash=mm_hash,
+        )
+
+    item_covered = MultiModalKwargsItem.dummy(nbytes=1024)
+    item_uncovered = MultiModalKwargsItem.dummy(nbytes=1024)
+    deserialize_calls = 0
+    orig_deserialize = p1._shm_cache.ser_de.deserialize
+
+    def _counting_deserialize(buf):
+        nonlocal deserialize_calls
+        deserialize_calls += 1
+        return orig_deserialize(buf)
+
+    monkeypatch.setattr(p1._shm_cache.ser_de, "deserialize", _counting_deserialize)
+
+    try:
+        p0.touch_sender_cache_item("img_cov")
+        addr_cov, _ = p0.get_and_update_item((item_covered, []), "img_cov")
+        p0.touch_sender_cache_item("img_uncov")
+        addr_uncov, _ = p0.get_and_update_item((item_uncovered, []), "img_uncov")
+
+        f_cov = _feature("img_cov", addr_cov, offset=0, length=100)
+        f_uncov = _feature("img_uncov", addr_uncov, offset=120, length=100)
+
+        p1.get_and_update_features([f_cov, f_uncov], num_covered_tokens=100)
+
+        assert deserialize_calls == 1
+        assert f_cov.data is None
+        assert f_uncov.data is not None
+        assert torch.equal(f_uncov.data["dummy"].data, item_uncovered["dummy"].data)
+
+        # Forged signature on a covered item is still rejected before mutating
+        # reader counts.
+        p0.touch_sender_cache_item("img_cov")
+        addr_cov_2, _ = p0.get_and_update_item(None, "img_cov")
+        forged_sig = list(addr_cov_2["signature"].data)
+        forged_sig[0] ^= 0xFF
+        forged_addr = p0.address_as_item(
+            addr_cov_2["address"].data,
+            addr_cov_2["monotonic_id"].data,
+            forged_sig,
+        )
+        with pytest.raises(ValueError):
+            p1.get_and_update_features(
+                [_feature("img_cov", forged_addr, offset=0, length=100)],
+                num_covered_tokens=100,
+            )
+
+        # Valid ack completes refcount parity so both chunks become reclaimable.
+        p1.get_and_update_features(
+            [_feature("img_cov", addr_cov_2, offset=0, length=100)],
+            num_covered_tokens=100,
+        )
+        assert deserialize_calls == 1
+        p0._shm_cache.free_unused()
+        assert not p0._shm_cache.is_cached("img_cov")
+        assert not p0._shm_cache.is_cached("img_uncov")
+    finally:
+        p1._shm_cache.close()
+        p0.close()
+
+
 def _run_test_cache_eviction_lru(
     p0_cache: LruKeyReplicatedSenderCache,
     p1_cache: BaseMultiModalReceiverCache,

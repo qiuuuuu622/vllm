@@ -445,6 +445,7 @@ fn limited_to_zero(limit_mm_per_prompt: &MmLimitPerPrompt, modality: MmModality)
 
 /// Request-scoped fetched media, split per modality with tracker UUID
 /// metadata preserved in request order.
+#[derive(Default)]
 struct FetchedMedia {
     images: Vec<Arc<ImageFrame>>,
     image_uuids: Vec<Option<String>>,
@@ -1096,6 +1097,34 @@ fn media_part_limit_modality(part: &MediaContentPart) -> Option<MmModality> {
     }
 }
 
+/// Pre-fetch disposition of one media item within its modality.
+enum PreFetchSlot<'a> {
+    /// Warm UUID cache hit pinned against eviction until misses succeed.
+    UuidHit {
+        key: String,
+        fallback_part: MediaContentPart,
+        _guard: cache::TouchGuard<'a>,
+    },
+    /// Miss routed through `fetch_normalized_media` and modality preparation.
+    Fetched,
+}
+
+/// Cacheable modality and optional client UUID of a media content part.
+fn media_part_cache_target(part: &MediaContentPart) -> Option<(Modality, Option<&str>)> {
+    match part {
+        MediaContentPart::ImageUrl { uuid, .. }
+        | MediaContentPart::ImageBase64 { uuid, .. }
+        | MediaContentPart::ImageData { uuid, .. } => Some((Modality::Image, uuid.as_deref())),
+        MediaContentPart::VideoUrl { uuid, .. } | MediaContentPart::VideoData { uuid, .. } => {
+            Some((Modality::Video, uuid.as_deref()))
+        }
+        MediaContentPart::AudioUrl { uuid, .. }
+        | MediaContentPart::AudioBase64 { uuid, .. }
+        | MediaContentPart::AudioData { uuid, .. } => Some((Modality::Audio, uuid.as_deref())),
+        MediaContentPart::Text { .. } | MediaContentPart::ImageEmbeds { .. } => None,
+    }
+}
+
 /// Default per-modality item limit applied when `--limit-mm-per-prompt` does
 /// not specify a count for a modality. Matches the Python frontend's default.
 const DEFAULT_MM_ITEMS_PER_PROMPT: usize = 999;
@@ -1253,6 +1282,15 @@ impl MultimodalModelInfo {
         .await
     }
 
+    fn placeholder_for(&self, modality: Modality) -> Option<&ResolvedPlaceholder> {
+        match modality {
+            Modality::Image => self.image.as_ref().map(|support| &support.placeholder),
+            Modality::Video => self.video.as_ref().map(|support| &support.placeholder),
+            Modality::Audio => self.audio.as_ref().map(|support| &support.placeholder),
+            Modality::ImageEmbeds => None,
+        }
+    }
+
     /// Timed body of [`Self::prepare_multimodal`]; each stage is a `tracing`
     /// span aggregated per request by the `vllm-tracing` timing layer.
     #[tracing::instrument(
@@ -1272,11 +1310,58 @@ impl MultimodalModelInfo {
         let media_parts_len = media_parts.len();
         self.validate_mm_limits(&media_parts)?;
         let vision_context = self.vision_preprocessing_context(prompt_token_ids, max_model_len);
-        let fetched = self.fetch_media(media_parts).await?;
+        let video_sampling_policy = self.video_sampling_policy();
+        let video_sampling = video_sampling_policy.map(|(sampling, _)| sampling);
 
-        let mut prepared = Vec::new();
-        if !fetched.images.is_empty() {
-            prepared.push(
+        let mut image_slots = Vec::new();
+        let mut video_slots = Vec::new();
+        let mut audio_slots = Vec::new();
+        let mut fetch_parts = Vec::new();
+
+        // Partition warm UUID hits before fetching/decoding payloads. Video
+        // `fps` validation and UUID scoping run first so per-request fps is
+        // reflected in the cache key and invalid fps is still rejected.
+        for mut part in media_parts {
+            apply_video_fps(&mut part, video_sampling)?;
+            if let Some((modality, uuid)) = media_part_cache_target(&part) {
+                let slots = match modality {
+                    Modality::Image => &mut image_slots,
+                    Modality::Video => &mut video_slots,
+                    Modality::Audio => &mut audio_slots,
+                    Modality::ImageEmbeds => unreachable!("filtered by media_part_cache_target"),
+                };
+                if self.placeholder_for(modality).is_some()
+                    && let Some(cache) = self.mm_cache_for(modality, mm_cache)
+                    && let Some(uuid) = uuid
+                {
+                    let key = format!("uuid:{uuid}");
+                    if let Some(guard) = cache::TouchGuard::touch(cache, &key) {
+                        slots.push(PreFetchSlot::UuidHit {
+                            key,
+                            fallback_part: part,
+                            _guard: guard,
+                        });
+                        continue;
+                    }
+                }
+                slots.push(PreFetchSlot::Fetched);
+            }
+            fetch_parts.push(part);
+        }
+
+        let fetched = if fetch_parts.is_empty() {
+            FetchedMedia::default()
+        } else {
+            self.fetch_normalized_media(fetch_parts, video_sampling_policy).await?
+        };
+
+        // Compute all fetched misses before committing pre-fetched UUID hits
+        // (which bumps `writer_flag`), so any error releases all `TouchGuard`s
+        // without leaking SHM references.
+        let fetched_images = if fetched.images.is_empty() {
+            None
+        } else {
+            Some(
                 self.prepare_images(
                     fetched.images,
                     fetched.image_uuids,
@@ -1285,17 +1370,42 @@ impl MultimodalModelInfo {
                     mm_cache,
                 )
                 .await?,
-            );
-        }
-        if !fetched.videos.is_empty() {
-            prepared.push(
+            )
+        };
+        let fetched_videos = if fetched.videos.is_empty() {
+            None
+        } else {
+            Some(
                 self.prepare_videos(fetched.videos, fetched.video_uuids, model_dtype, mm_cache)
                     .await?,
-            );
-        }
-        if !fetched.audios.is_empty() {
-            prepared
-                .push(self.prepare_audios(fetched.audios, fetched.audio_uuids, mm_cache).await?);
+            )
+        };
+        let fetched_audios = if fetched.audios.is_empty() {
+            None
+        } else {
+            Some(self.prepare_audios(fetched.audios, fetched.audio_uuids, mm_cache).await?)
+        };
+
+        let mut prepared = Vec::new();
+        for (modality, slots, fetched_prepared) in [
+            (Modality::Image, image_slots, fetched_images),
+            (Modality::Video, video_slots, fetched_videos),
+            (Modality::Audio, audio_slots, fetched_audios),
+        ] {
+            if let Some(media) = self
+                .merge_prefetch_slots(
+                    modality,
+                    slots,
+                    fetched_prepared,
+                    model_dtype,
+                    vision_context,
+                    video_sampling_policy,
+                    mm_cache,
+                )
+                .await?
+            {
+                prepared.push(media);
+            }
         }
 
         let mut ranges = expand_prompt_token_ids(prompt_token_ids, &prepared)?;
@@ -1340,6 +1450,114 @@ impl MultimodalModelInfo {
         Ok(features)
     }
 
+    /// Reassemble one modality's prepared results in exact request order,
+    /// committing pre-fetched UUID hits and falling back to fetch+preprocess if
+    /// a concurrent `/reset_mm_cache` cleared an entry after `touch`.
+    #[allow(clippy::too_many_arguments)]
+    async fn merge_prefetch_slots(
+        &self,
+        modality: Modality,
+        slots: Vec<PreFetchSlot<'_>>,
+        fetched_prepared: Option<PreparedMedia>,
+        model_dtype: ModelDtype,
+        vision_context: VisionPreprocessingContext,
+        video_sampling_policy: Option<(FrameSampling, Option<f64>)>,
+        mm_cache: Option<&MmProcessorCache>,
+    ) -> Result<Option<PreparedMedia>> {
+        if slots.is_empty() {
+            return Ok(None);
+        }
+        if !slots.iter().any(|slot| matches!(slot, PreFetchSlot::UuidHit { .. })) {
+            return Ok(fetched_prepared);
+        }
+
+        let placeholder = self
+            .placeholder_for(modality)
+            .expect("uuid hit validated modality support")
+            .clone();
+        let cache = self.mm_cache_for(modality, mm_cache).expect("uuid hit validated mm_cache");
+        let mut fetched_iter = fetched_prepared
+            .into_iter()
+            .flat_map(|media| izip!(media.replacements, media.items));
+        let mut resolved = vec![None; slots.len()];
+        let mut evicted_indices = Vec::new();
+        let mut evicted_parts = Vec::new();
+
+        for (index, slot) in slots.into_iter().enumerate() {
+            match slot {
+                PreFetchSlot::Fetched => {
+                    resolved[index] =
+                        Some(fetched_iter.next().expect("one prepared item per fetched slot"));
+                }
+                PreFetchSlot::UuidHit {
+                    key,
+                    fallback_part,
+                    _guard,
+                } => {
+                    if let Some((data, replacement)) = cache.get_cached(&key) {
+                        resolved[index] = Some((replacement, PreparedItem { data, mm_hash: key }));
+                    } else {
+                        evicted_indices.push(index);
+                        evicted_parts.push(fallback_part);
+                    }
+                }
+            }
+        }
+
+        if !evicted_parts.is_empty() {
+            let fallback_fetched =
+                self.fetch_normalized_media(evicted_parts, video_sampling_policy).await?;
+            let fallback_prepared = match modality {
+                Modality::Image => {
+                    self.prepare_images(
+                        fallback_fetched.images,
+                        fallback_fetched.image_uuids,
+                        model_dtype,
+                        vision_context,
+                        mm_cache,
+                    )
+                    .await?
+                }
+                Modality::Video => {
+                    self.prepare_videos(
+                        fallback_fetched.videos,
+                        fallback_fetched.video_uuids,
+                        model_dtype,
+                        mm_cache,
+                    )
+                    .await?
+                }
+                Modality::Audio => {
+                    self.prepare_audios(
+                        fallback_fetched.audios,
+                        fallback_fetched.audio_uuids,
+                        mm_cache,
+                    )
+                    .await?
+                }
+                Modality::ImageEmbeds => unreachable!("filtered by media_part_cache_target"),
+            };
+            for (index, replacement, item) in izip!(
+                evicted_indices,
+                fallback_prepared.replacements,
+                fallback_prepared.items
+            ) {
+                resolved[index] = Some((replacement, item));
+            }
+        }
+
+        let (replacements, items) = resolved
+            .into_iter()
+            .map(|slot| slot.expect("one result per media slot"))
+            .unzip();
+        Ok(Some(PreparedMedia {
+            modality,
+            placeholder,
+            replacements,
+            items,
+        }))
+    }
+
     /// The resolved video spec's sampling policy for the media tracker: how
     /// the connector picks a clip's frames, and the frame rate a request
     /// without `fps` is sampled at — both read from the video preprocessor
@@ -1358,13 +1576,27 @@ impl MultimodalModelInfo {
 
     /// Fetch all connector-backed media parts and split them per modality,
     /// preserving their request-order UUID metadata.
+    #[cfg_attr(not(test), allow(dead_code))]
+    async fn fetch_media(&self, mut media_parts: Vec<MediaContentPart>) -> Result<FetchedMedia> {
+        let video_sampling_policy = self.video_sampling_policy();
+        let video_sampling = video_sampling_policy.map(|(sampling, _)| sampling);
+        for part in &mut media_parts {
+            apply_video_fps(part, video_sampling)?;
+        }
+        self.fetch_normalized_media(media_parts, video_sampling_policy).await
+    }
+
     #[tracing::instrument(
         name = "mm_stage",
         target = MM_STAGE_TARGET,
         skip_all,
         fields(stage = "media_fetch")
     )]
-    async fn fetch_media(&self, media_parts: Vec<MediaContentPart>) -> Result<FetchedMedia> {
+    async fn fetch_normalized_media(
+        &self,
+        media_parts: Vec<MediaContentPart>,
+        video_sampling_policy: Option<(FrameSampling, Option<f64>)>,
+    ) -> Result<FetchedMedia> {
         // Python's image loader composites transparent pixels over white
         // (`rgba_background_color`), except for a processor that handles the
         // alpha channel itself (Kimi-K3, whose Python renderer keeps it).
@@ -1374,17 +1606,12 @@ impl MultimodalModelInfo {
         };
         let mut tracker = AsyncMultiModalTracker::new(Arc::clone(&self.media_connector))
             .with_image_transparency(transparency);
-        let video_sampling_policy = self.video_sampling_policy();
         if let Some((sampling, default_fps)) = video_sampling_policy {
             tracker = tracker
                 .with_video_frame_sampling(sampling)
                 .with_default_video_sample_fps(default_fps);
         }
-        for mut part in media_parts {
-            apply_video_fps(
-                &mut part,
-                video_sampling_policy.map(|(sampling, _)| sampling),
-            )?;
+        for part in media_parts {
             tracker.push_part(part)?;
         }
 

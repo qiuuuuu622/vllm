@@ -269,6 +269,11 @@ message PromptInfo {
   optional uint32 num_cached_tokens = 6;
   // Prompt tokens newly written to the prefix cache.
   optional uint32 num_cache_creation_tokens = 7;
+  // Metadata-only multimodal features (omitting `kwargs`) for the prepared
+  // prompt, returned when `response.prompt_token_ids` is set and the prompt
+  // contains multimodal items. Consumers in disaggregated P/D or EPD flows
+  // can forward these alongside `token_ids` without re-decoding media.
+  repeated MediaItem mm_features = 8;
 }
 
 // Finish info, returned in the final response
@@ -362,7 +367,9 @@ message MediaItem {
 // Engine-ready multimodal features produced by a version-compatible frontend.
 // `kwargs` is the MessagePack wire representation of one MmKwargsItem.
 message PreprocessedMediaFeatures {
-  // Required inline payload. Cache-only references are not accepted.
+  // Inline payload. Omitted for metadata-only features whose embeddings or
+  // KV cache arrive via EC/KV transfer (accepted only with `ec_transfer_params`
+  // or `kv_transfer_params.do_remote_prefill=true` on a multimodal KV consumer).
   optional bytes kwargs = 1;
   string identifier = 2;
   uint64 offset = 3;

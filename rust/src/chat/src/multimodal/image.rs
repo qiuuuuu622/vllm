@@ -46,7 +46,7 @@ impl MultimodalModelInfo {
             &support.placeholder,
             sources,
             mm_cache,
-            async |misses| {
+            |misses| async move {
                 let (frames, hashes): (Vec<_>, Vec<_>) = misses.into_iter().unzip();
                 let preprocessed =
                     self.preprocess_images(support, &frames, preprocessing_context).await?;

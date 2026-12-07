@@ -69,9 +69,13 @@ fn feature_from_proto(item: pb::MediaItem) -> Result<MmFeatureSpec, Status> {
     let Some(pb::media_item::Source::Features(feature)) = item.source else {
         return Err(mixed_media_error());
     };
-    let bytes = feature.kwargs.ok_or_else(|| {
-        Status::invalid_argument("features.kwargs is required; cache-only features are unsupported")
-    })?;
+    let (data, is_metadata_only) = match feature.kwargs {
+        Some(bytes) => (
+            Some(crate::mm_wire::decode_kwargs(&bytes).map_err(Status::invalid_argument)?),
+            false,
+        ),
+        None => (None, true),
+    };
     let offset = usize::try_from(feature.offset)
         .map_err(|_| Status::invalid_argument("features.offset exceeds platform limits"))?;
     let length = usize::try_from(feature.length)
@@ -86,7 +90,7 @@ fn feature_from_proto(item: pb::MediaItem) -> Result<MmFeatureSpec, Status> {
     };
     Ok(MmFeatureSpec {
         modality,
-        data: Some(crate::mm_wire::decode_kwargs(&bytes).map_err(Status::invalid_argument)?),
+        data,
         identifier: feature.identifier,
         mm_hash: feature.mm_hash,
         mm_position: PlaceholderRange {
@@ -94,7 +98,7 @@ fn feature_from_proto(item: pb::MediaItem) -> Result<MmFeatureSpec, Status> {
             length,
             is_embed,
         },
-        is_metadata_only: false,
+        is_metadata_only,
     })
 }
 
@@ -143,17 +147,9 @@ fn video_fps(media_io_kwargs: Option<&prost_types::Struct>) -> Result<Option<f64
     Ok(fps)
 }
 
-/// Convert one prepared feature into the preprocessed-media form accepted by
-/// [`from_proto`]. Without `include_kwargs`, the processed tensors are left
-/// out and only the hash and placeholder range remain.
-pub(super) fn feature_to_proto(
-    feature: MmFeatureSpec,
-    include_kwargs: bool,
-) -> Result<pb::MediaItem, Status> {
-    let kwargs = match feature.data.filter(|_| include_kwargs) {
-        Some(data) => Some(crate::mm_wire::encode_kwargs(&data).map_err(Status::internal)?),
-        None => None,
-    };
+/// Convert one prepared feature into its metadata-only preprocessed-media form
+/// (omitting `kwargs` tensors) without consuming or cloning `feature.data`.
+pub(super) fn feature_metadata_to_proto(feature: &MmFeatureSpec) -> Result<pb::MediaItem, Status> {
     let is_embed = match &feature.mm_position.is_embed {
         Some(mask) => crate::mm_wire::mask_to_bools(mask).map_err(Status::internal)?,
         None => Vec::new(),
@@ -166,16 +162,34 @@ pub(super) fn feature_to_proto(
         } as i32,
         source: Some(pb::media_item::Source::Features(
             pb::PreprocessedMediaFeatures {
-                kwargs,
-                identifier: feature.identifier,
+                kwargs: None,
+                identifier: feature.identifier.clone(),
                 offset: feature.mm_position.offset as u64,
                 length: feature.mm_position.length as u64,
-                mm_hash: feature.mm_hash,
+                mm_hash: feature.mm_hash.clone(),
                 is_embed,
             },
         )),
         ..Default::default()
     })
+}
+
+/// Convert one prepared feature into the preprocessed-media form accepted by
+/// [`from_proto`]. Without `include_kwargs`, the processed tensors are left
+/// out and only the hash and placeholder range remain.
+pub(super) fn feature_to_proto(
+    feature: MmFeatureSpec,
+    include_kwargs: bool,
+) -> Result<pb::MediaItem, Status> {
+    let mut item = feature_metadata_to_proto(&feature)?;
+    if include_kwargs
+        && let Some(data) = feature.data
+        && let Some(pb::media_item::Source::Features(proto_feature)) = &mut item.source
+    {
+        proto_feature.kwargs =
+            Some(crate::mm_wire::encode_kwargs(&data).map_err(Status::internal)?);
+    }
+    Ok(item)
 }
 
 /// Reject inline kwargs totalling more than one gRPC request may carry.
@@ -415,24 +429,46 @@ mod tests {
     }
 
     #[test]
-    fn protobuf_features_require_modality_inline_kwargs_and_a_matching_mask() {
+    fn protobuf_features_require_modality_and_a_matching_mask() {
         let mut missing_modality = preprocessed();
         missing_modality.modality = 99;
-        let mut missing_kwargs = preprocessed();
-        let Some(pb::media_item::Source::Features(feature)) = &mut missing_kwargs.source else {
-            unreachable!()
-        };
-        feature.kwargs = None;
         let mut invalid_mask = preprocessed();
         let Some(pb::media_item::Source::Features(feature)) = &mut invalid_mask.source else {
             unreachable!()
         };
         feature.is_embed = vec![true, false];
-        for media in [missing_modality, missing_kwargs, invalid_mask] {
+        for media in [missing_modality, invalid_mask] {
             let error = from_proto(vec![media], None).unwrap_err();
             assert_eq!(error.code(), tonic::Code::InvalidArgument);
             assert!(error.message().starts_with("media[0]:"));
         }
+    }
+
+    #[test]
+    fn protobuf_features_without_kwargs_decode_as_metadata_only_and_roundtrip() {
+        let mut metadata_only = preprocessed();
+        let Some(pb::media_item::Source::Features(feature)) = &mut metadata_only.source else {
+            unreachable!()
+        };
+        feature.kwargs = None;
+        feature.offset = 10;
+        feature.length = 4;
+        feature.mm_hash = Some("uuid:img-1".to_owned());
+        feature.is_embed = vec![true, true, false, true];
+
+        let input = from_proto(vec![metadata_only.clone()], None).unwrap();
+        assert!(input.raw.is_empty());
+        assert_eq!(input.preprocessed.len(), 1);
+        let decoded = &input.preprocessed[0];
+        assert!(decoded.data.is_none());
+        assert!(decoded.is_metadata_only);
+        assert_eq!(decoded.identifier, "image-id");
+        assert_eq!(decoded.mm_hash.as_deref(), Some("uuid:img-1"));
+        assert_eq!(decoded.mm_position.offset, 10);
+        assert_eq!(decoded.mm_position.length, 4);
+
+        let roundtripped = feature_metadata_to_proto(decoded).unwrap();
+        assert_eq!(roundtripped, metadata_only);
     }
 
     #[test]

@@ -13,7 +13,7 @@ use tracing::{Span, info, info_span, warn};
 use tracing_futures::Instrument as _;
 use uuid::Uuid;
 use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
-use vllm_llm::current_unix_timestamp_secs;
+use vllm_llm::{LlmInfo, current_unix_timestamp_secs};
 use vllm_text::{
     DecodedTextEvent, Prompt, SampledDelta, TextOutputStream, TextOutputStreamExt as _, TextRequest,
 };
@@ -35,6 +35,39 @@ struct PreparedGrpcRequest {
     text_request: TextRequest,
     request_span: Span,
     started_at: Instant,
+}
+
+/// Mirror HTTP `require_transfer_for_metadata_only`: metadata-only multimodal
+/// items (no `kwargs`) are accepted only when an EC connector transfer or a
+/// remote-prefill KV transfer on a multimodal KV consumer covers them.
+fn require_transfer_for_metadata_only(
+    vllm_xargs: Option<&std::collections::HashMap<String, serde_json::Value>>,
+    info: &LlmInfo,
+) -> Result<(), Status> {
+    let has_ec_transfer = vllm_xargs
+        .and_then(|args| args.get("ec_transfer_params"))
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|params| !params.is_empty());
+    if has_ec_transfer {
+        return Ok(());
+    }
+    let remote_prefill = vllm_xargs
+        .and_then(|args| args.get("kv_transfer_params"))
+        .and_then(|params| params.get("do_remote_prefill"))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true);
+    if !remote_prefill {
+        return Err(Status::invalid_argument(
+            "metadata-only multimodal items require ec_transfer_params or \
+             kv_transfer_params with do_remote_prefill=true",
+        ));
+    }
+    if !(info.is_kv_consumer && info.allow_missing_mm_embeddings) {
+        return Err(Status::invalid_argument(
+            "Metadata-only remote prefill requires a multimodal KV consumer.",
+        ));
+    }
+    Ok(())
 }
 
 /// Keep producer metadata for matching EC items; leave unmatched inputs intact.
@@ -154,6 +187,12 @@ impl InferenceServiceImpl {
 
             let media = super::media::from_proto(media, media_io_kwargs.as_ref())?;
             if !media.is_empty() {
+                if media.preprocessed.iter().any(|feature| feature.is_metadata_only) {
+                    require_transfer_for_metadata_only(
+                        text_request.sampling_params.vllm_xargs.as_ref(),
+                        self.state.llm().info(),
+                    )?;
+                }
                 let Prompt::TokenIds(mut token_ids) = text_request.prompt else {
                     return Err(Status::invalid_argument(
                         "multimodal gRPC requests must provide token_ids input",
@@ -230,6 +269,18 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
             started_at,
         } = self.prepare_request(proto_req, data_parallel_rank, false, "Generate").await?;
 
+        let prompt_mm_features = if response_opts.prompt_token_ids {
+            text_request
+                .mm_features
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .map(super::media::feature_metadata_to_proto)
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            Vec::new()
+        };
+
         let stream = self
             .state
             .chat
@@ -249,6 +300,7 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
             &collected.prompt_token_ids,
             collected.prompt_logprobs.as_ref(),
             collected.usage.prompt_cache_usage,
+            prompt_mm_features,
             &response_opts,
         );
 
@@ -299,6 +351,18 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
             .prepare_request(proto_req, data_parallel_rank, true, "GenerateStream")
             .await?;
 
+        let prompt_mm_features = if response_opts.prompt_token_ids {
+            text_request
+                .mm_features
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .map(super::media::feature_metadata_to_proto)
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            Vec::new()
+        };
+
         let stream = self
             .state
             .chat
@@ -308,9 +372,14 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
             .await
             .map_err(|error| log_text_error(&request_span, started_at, "submission", error))?;
 
-        let response_stream =
-            generate_stream_responses(stream, response_opts, request_span.clone(), started_at)
-                .instrument(request_span);
+        let response_stream = generate_stream_responses(
+            stream,
+            response_opts,
+            prompt_mm_features,
+            request_span.clone(),
+            started_at,
+        )
+        .instrument(request_span);
         Ok(Response::new(Box::pin(response_stream)))
     }
 }
@@ -323,6 +392,7 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
 async fn generate_stream_responses(
     stream: impl TextOutputStream,
     response_opts: ResponseOpts,
+    mut prompt_mm_features: Vec<pb::MediaItem>,
     request_span: Span,
     started_at: Instant,
     mut y: TryYielder<pb::GenerateResponse, Status>,
@@ -344,6 +414,7 @@ async fn generate_stream_responses(
                     &prompt_token_ids,
                     prompt_logprobs.as_ref(),
                     prompt_cache_usage,
+                    std::mem::take(&mut prompt_mm_features),
                     &response_opts,
                 );
                 Ok(pb::GenerateResponse {
@@ -481,6 +552,7 @@ mod tests {
         let masks: Vec<_> = generate_stream_responses(
             events,
             ResponseOpts::default(),
+            Vec::new(),
             Span::none(),
             Instant::now(),
         )
