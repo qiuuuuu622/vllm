@@ -10,12 +10,13 @@ indexer kernels take the native head count.
 """
 
 import math
-from typing import cast
+from typing import Any, cast
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 
+import vllm.envs as envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
@@ -28,6 +29,7 @@ from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.mla import (
     MLAModules,
@@ -39,6 +41,7 @@ from vllm.model_executor.layers.quantization.utils.fp8_utils import (
 )
 from vllm.model_executor.layers.sparse_attn_indexer import SparseAttnIndexer
 from vllm.model_executor.layers.sparse_indexer.dcp_aggregate import DcpTopkAggregator
+from vllm.model_executor.utils import refill_derived
 from vllm.models.kimi_k3.common.dsa_cache import KimiK3IndexerCache
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 from vllm.triton_utils import tl, triton
@@ -78,6 +81,89 @@ def _index_weights_kernel(
     tl.store(output + row * NUM_HEADS + head, weight, head < NUM_HEADS)
 
 
+@triton.jit
+def _strided_layer_norm_kernel(
+    x_ptr,
+    w_ptr,
+    b_ptr,
+    out_ptr,
+    x_stride0,
+    out_stride0,
+    eps,
+    D: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    cols = tl.arange(0, BLOCK)
+    mask = cols < D
+    x = tl.load(x_ptr + row * x_stride0 + cols, mask=mask, other=0.0).to(tl.float32)
+    mean = tl.sum(x, axis=0) / D
+    diff = tl.where(mask, x - mean, 0.0)
+    var = tl.sum(diff * diff, axis=0) / D
+    inv_std = tl.rsqrt(var + eps)
+    w = tl.load(w_ptr + cols, mask=mask, other=1.0).to(tl.float32)
+    b = tl.load(b_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    y = (diff * inv_std) * w + b
+    tl.store(
+        out_ptr + row * out_stride0 + cols,
+        y.to(out_ptr.dtype.element_ty),
+        mask=mask,
+    )
+
+
+@triton.jit
+def _apply_sigmoid_gate_kernel(
+    x_ptr,
+    g_ptr,
+    out_ptr,
+    x_stride0,
+    g_stride0,
+    out_stride0,
+    N: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    row = tl.program_id(0)
+    cols = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask = cols < N
+    x = tl.load(x_ptr + row * x_stride0 + cols, mask=mask, other=0.0).to(tl.float32)
+    g = tl.load(g_ptr + row * g_stride0 + cols, mask=mask, other=0.0).to(tl.float32)
+    y = x * tl.sigmoid(g)
+    tl.store(
+        out_ptr + row * out_stride0 + cols,
+        y.to(out_ptr.dtype.element_ty),
+        mask=mask,
+    )
+
+
+def _apply_sigmoid_gate(x: torch.Tensor, g: torch.Tensor) -> torch.Tensor:
+    """Compute `x * sigmoid(g)` without materializing a contiguous copy of `g`."""
+    if (
+        x.is_cuda
+        and x.ndim == 2
+        and g.ndim == 2
+        and x.shape == g.shape
+        and x.stride(-1) == 1
+        and g.stride(-1) == 1
+        and x.shape[0] > 0
+    ):
+        out = torch.empty_like(x)
+        n = x.shape[1]
+        block_n = 256
+        _apply_sigmoid_gate_kernel[(x.shape[0], triton.cdiv(n, block_n))](
+            x,
+            g,
+            out,
+            x.stride(0),
+            g.stride(0),
+            out.stride(0),
+            N=n,
+            BLOCK_N=block_n,
+            num_warps=4,
+        )
+        return out
+    return x * g.sigmoid()
+
+
 def yarn_get_mscale(scale: float = 1, mscale: float = 1) -> float:
     if scale <= 1:
         return 1.0
@@ -108,6 +194,28 @@ class KimiK3DSAIndexerKNorm(nn.Module):
         self.register_buffer("bias_bf16", None, persistent=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            x.is_cuda
+            and x.ndim == 2
+            and not x.is_contiguous()
+            and x.stride(-1) == 1
+            and x.shape[0] > 0
+        ):
+            d = self.normalized_shape[0]
+            out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+            _strided_layer_norm_kernel[(x.shape[0],)](
+                x,
+                self.weight,
+                self.bias,
+                out,
+                x.stride(0),
+                out.stride(0),
+                self.eps,
+                D=d,
+                BLOCK=triton.next_power_of_2(d),
+                num_warps=4,
+            )
+            return out
         weight, bias = self.weight_bf16, self.bias_bf16
         if weight is None or weight.dtype != x.dtype:
             weight = self.weight.to(x.dtype)
@@ -567,6 +675,7 @@ class KimiK3DSAIndexer(nn.Module):
         index_q_input: torch.Tensor | None,
         positions: torch.Tensor | None = None,
         rotary_emb: nn.Module | None = None,
+        precomputed_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         if index_q_input is None:
             # q_lora_rank is None: MultiHeadLatentAttention.forward_native
@@ -575,8 +684,14 @@ class KimiK3DSAIndexer(nn.Module):
         index_q = self.wq_index(index_q_input)[0].view(
             -1, self.index_num_heads, self.index_head_dim
         )
-        index_k = self.k_index_norm(self.wk_index(hidden_states)[0])
-        index_v = self.wv_index(hidden_states)[0]
+        if precomputed_kv is not None:
+            index_k_raw, index_v = precomputed_kv
+            if not isinstance(self.k_index_norm, KimiK3DSAIndexerKNorm):
+                index_k_raw = index_k_raw.contiguous()
+            index_k = self.k_index_norm(index_k_raw)
+        else:
+            index_k = self.k_index_norm(self.wk_index(hidden_states)[0])
+            index_v = self.wv_index(hidden_states)[0]
         if self.use_fp4:
             self.dcp_scores_prefill_state[0] = False
             dcp = get_dcp_group()
@@ -627,6 +742,146 @@ class KimiK3DSAIndexer(nn.Module):
             )
             return self.topk_indices_buffer
         return indexer_op.forward_hip(hidden_states, q_fp8, index_k, weights)
+
+
+class _KimiK3DSAMLAWrapper(MultiHeadLatentAttentionWrapper):
+    """DSA MLA wrapper that fuses the four BF16 `hidden_states` projections
+    (`fused_qkv_a_proj`, `g_proj`, `wk_index`, `wv_index`) into one GEMM on
+    gfx950, sharing the concatenated weight storage in place via
+    `refill_derived` so IPC preload and weight reloads remain intact."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._merged_input_weight: torch.Tensor | None = None
+        self._merged_input_splits: tuple[int, ...] = ()
+
+    @torch.no_grad()
+    def process_weights_after_loading(self) -> None:
+        from vllm.platforms.rocm import on_gfx950
+
+        if (
+            not on_gfx950()
+            or not rocm_aiter_ops.is_enabled()
+            or envs.VLLM_BATCH_INVARIANT
+            or self.q_lora_rank is None
+            or self.fused_qkv_a_proj is None
+            or self.g_proj is None
+            or self.skip_topk
+            or not isinstance(self.indexer, KimiK3DSAIndexer)
+        ):
+            self._merged_input_weight = None
+            self._merged_input_splits = ()
+            return
+        layers: tuple[nn.Module, ...] = (
+            self.fused_qkv_a_proj,
+            self.g_proj,
+            self.indexer.wk_index,
+            self.indexer.wv_index,
+        )
+        weights: list[torch.Tensor] = []
+        for layer in layers:
+            weight = getattr(layer, "weight", None)
+            if (
+                not isinstance(
+                    getattr(layer, "quant_method", None), UnquantizedLinearMethod
+                )
+                or not isinstance(weight, torch.Tensor)
+                or weight.dtype != torch.bfloat16
+                or getattr(layer, "bias", None) is not None
+                or weight.ndim != 2
+                or weight.shape[1] != self.hidden_size
+            ):
+                self._merged_input_weight = None
+                self._merged_input_splits = ()
+                return
+            weights.append(weight)
+        merged = refill_derived(
+            self,
+            "_merged_input_weight",
+            torch.cat(weights, dim=0),
+        )
+        start = 0
+        splits: list[int] = []
+        for weight in weights:
+            rows = int(weight.shape[0])
+            weight.data = merged[start : start + rows]
+            splits.append(rows)
+            start += rows
+        self._merged_input_splits = tuple(splits)
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        llama_4_scaling: torch.Tensor | None = None,
+        skip_o_proj: bool = False,
+    ) -> torch.Tensor:
+        if (
+            self._merged_input_weight is None
+            or hidden_states.dtype != torch.bfloat16
+            or self.q_lora_rank is None
+            or self.q_a_layernorm is None
+            or self.q_b_proj is None
+            or not isinstance(self.indexer, KimiK3DSAIndexer)
+        ):
+            return super().forward(
+                positions,
+                hidden_states,
+                llama_4_scaling=llama_4_scaling,
+                skip_o_proj=skip_o_proj,
+            )
+
+        merged_out = F.linear(hidden_states, self._merged_input_weight)
+        qkv_lora, g_out, index_k_raw, index_v = merged_out.split(
+            self._merged_input_splits, dim=-1
+        )
+        q_c, kv_lora = qkv_lora.split(
+            [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
+            dim=-1,
+        )
+        q_c = self.q_a_layernorm(q_c)
+        kv_c, k_pe = kv_lora.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
+        kv_c_normed = self.kv_a_layernorm(kv_c)
+        k_pe = k_pe.unsqueeze(1)
+
+        q = self.q_b_proj(q_c)[0]
+        heads = self.num_heads
+        if self.dcp_q_replicate:
+            heads *= int(cast(Any, self.q_b_proj).group_size)
+        q = q.view(-1, heads, self.qk_head_dim)
+
+        if self.rotary_emb is not None:
+            q[..., self.qk_nope_head_dim :], k_pe = self.rotary_emb(
+                positions, q[..., self.qk_nope_head_dim :], k_pe
+            )
+
+        self.indexer(
+            hidden_states,
+            q_c,
+            positions,
+            self.indexer_rope_emb,
+            precomputed_kv=(index_k_raw, index_v),
+        )
+        self.mla_attn.impl.record_logical_topk_ready()  # type: ignore[attr-defined]
+
+        if llama_4_scaling is not None:
+            q *= llama_4_scaling
+
+        q_dcp_replicated = None
+        if self.dcp_q_replicate:
+            q_dcp_replicated, q = q, cast(Any, self.q_b_proj)._local_view(q)
+
+        attn_out = self.mla_attn(
+            q,
+            kv_c_normed,
+            k_pe,
+            output_shape=(hidden_states.shape[0], self.num_heads * self.v_head_dim),
+            q_dcp_replicated=q_dcp_replicated,
+        )
+        attn_out = _apply_sigmoid_gate(attn_out, g_out)
+        if skip_o_proj:
+            return attn_out
+        return self.o_proj(attn_out)[0]
 
 
 class KimiK3DSAAttention(nn.Module):
@@ -831,10 +1086,10 @@ class KimiK3DSAAttention(nn.Module):
             is_sparse=True,
             topk_indices_buffer=self.topk_indices_buffer,
         )
-        # The plain wrapper, not the AMD KimiK3MultiHeadLatentAttentionWrapper:
-        # its fused decode Q-prep path writes dense 576-wide rows, which the
-        # 656-byte fp8_ds_mla records cannot take.
-        self.mla_attn = MultiHeadLatentAttentionWrapper(
+        # Thin wrapper subclass (not KimiK3MultiHeadLatentAttentionWrapper,
+        # whose fused decode Q-prep writes dense 576-wide rows incompatible
+        # with 656-byte fp8_ds_mla records) that fuses the 4 BF16 input GEMMs.
+        self.mla_attn = _KimiK3DSAMLAWrapper(
             self.hidden_size,
             self.num_local_heads,
             self.scaling,
