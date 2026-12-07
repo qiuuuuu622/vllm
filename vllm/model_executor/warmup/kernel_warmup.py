@@ -463,27 +463,28 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
     # resolve every CUDA Graph bucket before capture begins.
     # Lazy import: flashinfer_pcie_ipc_all_reduce imports flashinfer.comm,
     # which initializes CUDA at import time and must not run at module scope.
-    if envs.VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC:
-        from vllm.distributed.device_communicators import (
-            flashinfer_pcie_ipc_all_reduce,
+    if current_platform.is_cuda():
+        if envs.VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC:
+            from vllm.distributed.device_communicators import (
+                flashinfer_pcie_ipc_all_reduce,
+            )
+
+            flashinfer_pcie_ipc_all_reduce.warmup_flashinfer_pcie_ipc(worker)
+
+        # Calibrate MLA DCP combine/query-gather strategies once per unique model
+        # geometry (disk-cached, rank-0 broadcast) after PCIe IPC setup and before
+        # CUDA Graph capture, independent of FlashInfer GEMM autotune.
+        from vllm.v1.attention.ops.dcp_comm_calibration import (
+            warmup_dcp_combine_policy,
         )
 
-        flashinfer_pcie_ipc_all_reduce.warmup_flashinfer_pcie_ipc(worker)
+        warmup_dcp_combine_policy(worker)
 
-    # Calibrate MLA DCP combine/query-gather strategies once per unique model
-    # geometry (disk-cached, rank-0 broadcast) after PCIe IPC setup and before
-    # CUDA Graph capture, independent of FlashInfer GEMM autotune.
-    from vllm.v1.attention.ops.dcp_comm_calibration import (
-        warmup_dcp_combine_policy,
-    )
+        from vllm.model_executor.kernels.attention.dsa.dcp_topk_pcie_calibration import (
+            warmup_dcp_topk_pcie_sharded_policy,
+        )
 
-    warmup_dcp_combine_policy(worker)
-
-    from vllm.model_executor.kernels.attention.dsa.dcp_topk_pcie_calibration import (
-        warmup_dcp_topk_pcie_sharded_policy,
-    )
-
-    warmup_dcp_topk_pcie_sharded_policy(worker)
+        warmup_dcp_topk_pcie_sharded_policy(worker)
 
     enable_flashinfer_autotune = (
         worker.vllm_config.kernel_config.enable_flashinfer_autotune

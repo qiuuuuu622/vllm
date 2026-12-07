@@ -572,13 +572,14 @@ def calibrate_dcp_combine_policy(
 
 def warmup_dcp_combine_policy(worker: Worker) -> None:
     """Calibrate MLA DCP combine/query-gather policies once per unique geometry."""
+    from vllm.platforms import current_platform
+
+    if not current_platform.is_cuda() or not torch.cuda.is_available():
+        return
     from vllm.model_executor.layers.attention.b12x_mla_bmm import (
         B12xMxfp8BmmWeight,
     )
     from vllm.v1.attention.ops.dcp import MLADCPManager
-
-    if not torch.cuda.is_available():
-        return
     runner = worker.model_runner
     models: list[torch.nn.Module] = [runner.model]
     draft = getattr(getattr(runner, "speculator", None), "model", None)
