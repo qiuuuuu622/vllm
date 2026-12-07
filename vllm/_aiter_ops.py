@@ -4379,15 +4379,23 @@ class rocm_aiter_ops:
             **support_kwargs,
         ):
             return False, None
-        key = (q.shape[1], has_invalid, return_lse)
-        if key not in cls._FLYDSL_SPARSE_MLA_COMPILED:
+        max_heads = 16
+        needed_keys = {
+            (min(max_heads, q.shape[1] - h0), has_invalid, return_lse)
+            for h0 in range(0, q.shape[1], max_heads)
+        }
+        missing = needed_keys - cls._FLYDSL_SPARSE_MLA_COMPILED
+        if missing:
             if torch.cuda.is_current_stream_capturing():
                 return False, None
-            cls._FLYDSL_SPARSE_MLA_COMPILED.add(key)
+            cls._FLYDSL_SPARSE_MLA_COMPILED.update(missing)
             logger.info(
-                "FlyDSL sparse MLA: heads=%d has_invalid=%s return_lse=%s "
-                "(first call: %d tokens)",
-                *key,
+                "FlyDSL sparse MLA: heads=%d chunks=%s has_invalid=%s "
+                "return_lse=%s (first call: %d tokens)",
+                q.shape[1],
+                sorted(k[0] for k in needed_keys),
+                has_invalid,
+                return_lse,
                 q.shape[0],
             )
         _, lse = fwd(
