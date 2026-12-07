@@ -943,3 +943,99 @@ def test_collapse_huge_pages_chunked_bisection_and_einval_short_circuit(monkeypa
     collapsed, total_bytes = host_memory.collapse_huge_pages(base, total)
     assert (collapsed, total_bytes) == (0, total)
     assert len(calls) == 1
+
+
+def test_weight_snapshot_multi_accelerator_support_and_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm.model_executor.model_loader import (
+        weight_snapshot as ws,
+    )
+    from vllm.model_executor.model_loader import (
+        weight_snapshot_key as wsk,
+    )
+
+    def _fake_platform(
+        *,
+        device_type: str,
+        device_name: str,
+        rocm: bool = False,
+        cuda: bool = False,
+        cpu: bool = False,
+        tpu: bool = False,
+        pin: bool = True,
+        cap: tuple[int, int] | None = (9, 5),
+        hw_name: str = "AMD Instinct MI350X",
+    ) -> SimpleNamespace:
+        return SimpleNamespace(
+            device_type=device_type,
+            device_name=device_name,
+            is_rocm=lambda: rocm,
+            is_cuda=lambda: cuda,
+            is_cpu=lambda: cpu,
+            is_tpu=lambda: tpu,
+            is_pin_memory_available=lambda: pin,
+            get_device_capability=lambda: cap,
+            get_device_name=lambda: hw_name,
+        )
+
+    # ROCm MI350X supported and carries hip runtime + gfx950 arch
+    rocm_plat = _fake_platform(
+        device_type="cuda", device_name="rocm", rocm=True, cap=(9, 5)
+    )
+    monkeypatch.setattr(ws, "current_platform", rocm_plat)
+    monkeypatch.setattr(wsk, "current_platform", rocm_plat)
+    monkeypatch.setattr(torch.version, "hip", "7.16.26385", raising=False)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _idx=0: SimpleNamespace(gcnArchName="gfx950:sramecc+:xnack-"),
+    )
+    assert ws._supports_weight_snapshot() is True
+    rocm_id = wsk.platform_identity()
+    assert rocm_id["backend"] == "rocm"
+    assert rocm_id["runtime"] == "7.16.26385"
+    assert rocm_id["arch"] == "gfx950:sramecc+:xnack-"
+    assert rocm_id["capability"] == [9, 5]
+
+    # Out-of-tree accelerator (e.g. Ascend NPU) supported with distinct identity
+    npu_plat = _fake_platform(
+        device_type="npu",
+        device_name="npu",
+        cap=None,
+        hw_name="Ascend910B",
+    )
+    monkeypatch.setattr(ws, "current_platform", npu_plat)
+    monkeypatch.setattr(wsk, "current_platform", npu_plat)
+    assert ws._supports_weight_snapshot() is True
+    npu_id = wsk.platform_identity()
+    assert npu_id["backend"] == "npu"
+    assert npu_id["device"] == "Ascend910B"
+    assert npu_id != rocm_id
+
+    # CPU and TPU rejected cleanly
+    cpu_plat = _fake_platform(device_type="cpu", device_name="cpu", cpu=True, pin=False)
+    monkeypatch.setattr(ws, "current_platform", cpu_plat)
+    assert ws._supports_weight_snapshot() is False
+
+    # Multi-accelerator transport/location env vars stay orthogonal to snapshot key
+    for var in (
+        "RCCL_MSCCL_ENABLE",
+        "HCCL_BUFFSIZE",
+        "HIP_DEVICE_ORDER",
+        "ZE_AFFINITY_MASK",
+    ):
+        monkeypatch.setenv(var, "1")
+    assert (
+        wsk.env_identity(
+            frozenset(
+                {
+                    "RCCL_MSCCL_ENABLE",
+                    "HCCL_BUFFSIZE",
+                    "HIP_DEVICE_ORDER",
+                    "ZE_AFFINITY_MASK",
+                }
+            )
+        )
+        == {}
+    )

@@ -218,6 +218,15 @@ def _prefetch_draft_shards(config: VllmConfig, snapshot_root: str) -> None:
         )
 
 
+def _supports_weight_snapshot() -> bool:
+    return bool(
+        current_platform.device_type
+        and not current_platform.is_cpu()
+        and not current_platform.is_tpu()
+        and current_platform.is_pin_memory_available()
+    )
+
+
 def load_model_snapshot(
     loader: BaseModelLoader,
     config: VllmConfig,
@@ -239,15 +248,16 @@ def load_model_snapshot(
     # is unique across data-parallel replicas.
     parallel = config.parallel_config
     if (
-        not current_platform.is_cuda()
+        not _supports_weight_snapshot()
         or parallel.pipeline_parallel_size != 1
         or parallel.enable_elastic_ep
         or config.lora_config is not None
         or (config.engram_config and config.engram_config.dp_shared_memory)
     ):
         raise ValueError(
-            "Weight snapshots require CUDA with PP=1, a fixed data-parallel "
-            "world and unshared model weights without LoRA"
+            "Weight snapshots require an accelerator platform with pinned host "
+            "memory, PP=1, a fixed data-parallel world and unshared model weights "
+            "without LoRA"
         )
     root = envs.VLLM_WEIGHT_SNAPSHOT_DIR
     assert root is not None

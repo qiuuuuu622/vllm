@@ -581,12 +581,12 @@ def test_preload_enforces_fork_safety_invariant_for_nvml(
 
     # Case 1: new /dev/nvidia* FD opened during preload.
     fd_snapshots = iter([[], [(99, "/dev/nvidiactl")]])
-    monkeypatch.setattr(wpp, "_open_nvidia_device_fds", lambda: next(fd_snapshots))
-    with pytest.raises(RuntimeError, match="NVIDIA driver/NVML state"):
+    monkeypatch.setattr(wpp, "_open_accelerator_device_fds", lambda: next(fd_snapshots))
+    with pytest.raises(RuntimeError, match="Accelerator driver/management state"):
         wpp.preload_module_list(("json",))
 
     # Case 2: pynvml initialized in-process during preload.
-    monkeypatch.setattr(wpp, "_open_nvidia_device_fds", lambda: [])
+    monkeypatch.setattr(wpp, "_open_accelerator_device_fds", lambda: [])
 
     orig_import = wpp.importlib.import_module
 
@@ -597,8 +597,46 @@ def test_preload_enforces_fork_safety_invariant_for_nvml(
         return orig_import(name)
 
     monkeypatch.setattr(wpp.importlib, "import_module", _dirty_import)
-    with pytest.raises(RuntimeError, match="NVIDIA driver/NVML state"):
+    with pytest.raises(RuntimeError, match="Accelerator driver/management state"):
         wpp.preload_module_list(("_dirty_nvml_mod",))
+
+
+@pytest.mark.parametrize(
+    "dev_path",
+    ["/dev/kfd", "/dev/dri/renderD128", "/dev/davinci0", "/dev/hisi_hdc"],
+)
+def test_preload_enforces_fork_safety_for_multi_accelerator_fds(
+    monkeypatch: pytest.MonkeyPatch, dev_path: str
+) -> None:
+    import vllm.entrypoints.warm_pool_preload as wpp
+
+    fd_snapshots = iter([[], [(88, dev_path)]])
+    monkeypatch.setattr(wpp, "_open_accelerator_device_fds", lambda: next(fd_snapshots))
+    with pytest.raises(RuntimeError, match="Accelerator driver/management state"):
+        wpp.preload_module_list(("json",))
+
+
+def test_rocm_platform_plugin_uses_prefork_probe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+
+    import vllm.entrypoints.warm_pool_preload as wpp
+    from vllm.platforms import rocm_platform_plugin
+
+    fake_amdsmi = types.ModuleType("amdsmi")
+
+    def _forbid_init() -> None:
+        raise AssertionError("amdsmi_init must not run in parent during preload")
+
+    fake_amdsmi.amdsmi_init = _forbid_init  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "amdsmi", fake_amdsmi)
+
+    monkeypatch.setattr(wpp, "get_prefork_probe", lambda b: (True, 8, 0, 0))
+    assert rocm_platform_plugin() == "vllm.platforms.rocm.RocmPlatform"
+
+    monkeypatch.setattr(wpp, "get_prefork_probe", lambda b: (False, 0, 0, 0))
+    assert rocm_platform_plugin() is None
 
 
 def test_close_inherited_fds_closes_only_daemon_fds() -> None:
@@ -673,7 +711,7 @@ def test_prefork_device_capability_reuses_subprocess_probe(
         return orig_import(name)
 
     monkeypatch.setattr(wpp.importlib, "import_module", _cap_import)
-    monkeypatch.setattr(wpp, "_open_nvidia_device_fds", lambda: [])
+    monkeypatch.setattr(wpp, "_open_accelerator_device_fds", lambda: [])
     wpp.preload_module_list(("_fake_cap_probe_mod",))
 
     assert probe_calls == [1]

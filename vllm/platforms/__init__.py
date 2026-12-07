@@ -134,6 +134,24 @@ def cuda_platform_plugin() -> str | None:
 def rocm_platform_plugin() -> str | None:
     is_rocm = False
     logger.debug("Checking if ROCm platform is available.")
+    wp_preload = sys.modules.get("vllm.entrypoints.warm_pool_preload")
+    prefork_rocm = (
+        wp_preload.get_prefork_probe("rocm") if wp_preload is not None else None
+    )
+    if prefork_rocm is not None:
+        rocm_available, device_count, _, _ = prefork_rocm
+        if rocm_available and device_count > 0:
+            is_rocm = True
+            logger.debug("Confirmed ROCm platform is available.")
+        else:
+            logger.debug(
+                "ROCm platform is not available in pre-fork probe "
+                "(available=%s, count=%d).",
+                rocm_available,
+                device_count,
+            )
+        return "vllm.platforms.rocm.RocmPlatform" if is_rocm else None
+
     try:
         import amdsmi
 

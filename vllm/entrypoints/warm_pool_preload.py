@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Fork-safe pre-fork module preload and CUDA/NVML isolation for `vllm warm-pool`."""
+"""Fork-safe pre-fork module preload and accelerator isolation for `vllm warm-pool`."""
 
 import contextlib
 import importlib
@@ -8,7 +8,8 @@ import os
 import subprocess
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 _FULL_PRELOAD_AOT_TRIGGERS: frozenset[str] = frozenset(
@@ -49,8 +50,77 @@ _NVML_PROBE_CODE = (
     "    print('0 0 0 0')\n"
 )
 
+_ROCM_PROBE_CODE = (
+    "try:\n"
+    "    import amdsmi\n"
+    "    amdsmi.amdsmi_init()\n"
+    "    try:\n"
+    "        n = len(amdsmi.amdsmi_get_processor_handles())\n"
+    "        print(f'1 {n} 0 0')\n"
+    "    finally:\n"
+    "        amdsmi.amdsmi_shut_down()\n"
+    "except Exception:\n"
+    "    print('0 0 0 0')\n"
+)
+
+
+def _pynvml_is_initialized() -> bool:
+    pynvml_mod = sys.modules.get("vllm.third_party.pynvml")
+    if pynvml_mod is None:
+        return False
+    return (
+        getattr(pynvml_mod, "nvmlLib", None) is not None
+        or int(getattr(pynvml_mod, "_nvmlLib_refcount", 0)) > 0
+    )
+
+
+@dataclass(frozen=True)
+class _AcceleratorGuard:
+    name: str
+    dev_prefixes: tuple[str, ...]
+    torch_backend: str
+    probe_code: str | None = None
+    probe_no_site: bool = True
+    mgmt_initialized: Callable[[], bool] | None = None
+
+
+_ACCELERATOR_GUARDS: dict[str, _AcceleratorGuard] = {
+    "nvidia": _AcceleratorGuard(
+        name="nvidia",
+        dev_prefixes=("/dev/nvidia",),
+        torch_backend="cuda",
+        probe_code=_NVML_PROBE_CODE,
+        probe_no_site=True,
+        mgmt_initialized=_pynvml_is_initialized,
+    ),
+    "rocm": _AcceleratorGuard(
+        name="rocm",
+        dev_prefixes=("/dev/kfd", "/dev/dri/renderD"),
+        torch_backend="cuda",
+        probe_code=_ROCM_PROBE_CODE,
+        probe_no_site=False,
+    ),
+    "xpu": _AcceleratorGuard(
+        name="xpu",
+        dev_prefixes=("/dev/dri/renderD",),
+        torch_backend="xpu",
+    ),
+    "ascend": _AcceleratorGuard(
+        name="ascend",
+        dev_prefixes=("/dev/davinci", "/dev/hisi_hdc"),
+        torch_backend="npu",
+    ),
+}
+
+_ACCELERATOR_DEV_PREFIXES: tuple[str, ...] = tuple(
+    dict.fromkeys(p for g in _ACCELERATOR_GUARDS.values() for p in g.dev_prefixes)
+)
+_TORCH_BACKENDS: tuple[str, ...] = tuple(
+    dict.fromkeys(g.torch_backend for g in _ACCELERATOR_GUARDS.values())
+)
+
 _PRELOAD_IN_PROGRESS: bool = False
-_PRELOAD_NVML_PROBE_CACHE: tuple[bool, int, int, int] | None = None
+_PRELOAD_PROBE_CACHE: dict[str, tuple[bool, int, int, int]] = {}
 
 
 def _maybe_prewarm_cute_dsl_identity(loaded: Sequence[str]) -> None:
@@ -64,13 +134,13 @@ def _maybe_prewarm_cute_dsl_identity(loaded: Sequence[str]) -> None:
         aot_mod.prewarm_code_identity()
 
 
-def _probe_nvml_in_subprocess() -> tuple[bool, int, int, int]:
-    """Query NVML availability, GPU count, and compute capability in a
-    disposable subprocess so the zygote parent never loads `libnvidia-ml.so.1`
-    or opens `/dev/nvidia*`."""
+def _run_subprocess_probe(
+    code: str, *, no_site: bool = True
+) -> tuple[bool, int, int, int]:
+    cmd = [sys.executable, *(("-S",) if no_site else ()), "-c", code]
     try:
         res = subprocess.run(
-            [sys.executable, "-S", "-c", _NVML_PROBE_CODE],
+            cmd,
             capture_output=True,
             text=True,
             timeout=10.0,
@@ -86,27 +156,44 @@ def _probe_nvml_in_subprocess() -> tuple[bool, int, int, int]:
     return False, 0, 0, 0
 
 
-def _cached_prefork_probe() -> tuple[bool, int, int, int] | None:
-    global _PRELOAD_NVML_PROBE_CACHE
+def _probe_nvml_in_subprocess() -> tuple[bool, int, int, int]:
+    """Query NVML availability, GPU count, and compute capability out-of-process."""
+    return _run_subprocess_probe(_NVML_PROBE_CODE, no_site=True)
+
+
+def _probe_backend_in_subprocess(backend: str) -> tuple[bool, int, int, int]:
+    if backend == "nvidia":
+        return _probe_nvml_in_subprocess()
+    guard = _ACCELERATOR_GUARDS.get(backend)
+    if guard is None or not guard.probe_code:
+        return False, 0, 0, 0
+    return _run_subprocess_probe(guard.probe_code, no_site=guard.probe_no_site)
+
+
+def get_prefork_probe(backend: str) -> tuple[bool, int, int, int] | None:
+    """Return cached `(available, count, major, minor)` from a fork-isolated probe
+    for `backend` while warm-pool preload is active, or `None` outside preload."""
     if not _PRELOAD_IN_PROGRESS:
         return None
-    if _PRELOAD_NVML_PROBE_CACHE is None:
-        raw = _probe_nvml_in_subprocess()
-        _PRELOAD_NVML_PROBE_CACHE = (raw[0], raw[1], 0, 0) if len(raw) == 2 else raw
-    return _PRELOAD_NVML_PROBE_CACHE
+    cached = _PRELOAD_PROBE_CACHE.get(backend)
+    if cached is None:
+        raw = _probe_backend_in_subprocess(backend)
+        cached = (raw[0], raw[1], 0, 0) if len(raw) == 2 else raw
+        _PRELOAD_PROBE_CACHE[backend] = cached
+    return cached
 
 
 def get_prefork_nvml_probe() -> tuple[bool, int] | None:
     """Return `(nvml_available, device_count)` from a fork-isolated probe while
     warm-pool preload is active, or `None` outside preload."""
-    probe = _cached_prefork_probe()
+    probe = get_prefork_probe("nvidia")
     return None if probe is None else (probe[0], probe[1])
 
 
 def get_prefork_device_capability() -> tuple[int, int] | None:
     """Return `(major, minor)` from the fork-isolated NVML probe while
     warm-pool preload is active, or `None` outside preload or unavailable."""
-    probe = _cached_prefork_probe()
+    probe = get_prefork_probe("nvidia")
     if probe is None or not probe[0] or probe[2] <= 0:
         return None
     return (probe[2], probe[3])
@@ -140,8 +227,8 @@ def _prefork_device_count_nvml() -> int:
     return _prefork_visible_device_count(probe[1])
 
 
-def _open_nvidia_device_fds() -> list[tuple[int, str]]:
-    """Return open `/dev/nvidia*` descriptors in the current process."""
+def _open_accelerator_device_fds() -> list[tuple[int, str]]:
+    """Return open accelerator device descriptors in the current process."""
     found: list[tuple[int, str]] = []
     try:
         names = os.listdir("/proc/self/fd")
@@ -151,19 +238,31 @@ def _open_nvidia_device_fds() -> list[tuple[int, str]]:
         with contextlib.suppress(OSError, ValueError):
             fd = int(name)
             target = os.readlink(f"/proc/self/fd/{name}")
-            if target.startswith("/dev/nvidia"):
+            if target.startswith(_ACCELERATOR_DEV_PREFIXES):
                 found.append((fd, target))
     return found
 
 
-def _pynvml_is_initialized() -> bool:
-    pynvml_mod = sys.modules.get("vllm.third_party.pynvml")
-    if pynvml_mod is None:
-        return False
-    return (
-        getattr(pynvml_mod, "nvmlLib", None) is not None
-        or int(getattr(pynvml_mod, "_nvmlLib_refcount", 0)) > 0
-    )
+def _initialized_torch_backends(torch_mod: Any) -> list[str]:
+    if torch_mod is None:
+        return []
+    active: list[str] = []
+    for name in _TORCH_BACKENDS:
+        backend = getattr(torch_mod, name, None)
+        is_init = getattr(backend, "is_initialized", None)
+        if callable(is_init):
+            with contextlib.suppress(Exception):
+                if is_init():
+                    active.append(name)
+    return active
+
+
+def _initialized_mgmt_libs() -> set[str]:
+    return {
+        name
+        for name, guard in _ACCELERATOR_GUARDS.items()
+        if guard.mgmt_initialized is not None and guard.mgmt_initialized()
+    }
 
 
 def _clear_cache_if_present(obj: Any) -> None:
@@ -176,9 +275,10 @@ def _clear_prefork_device_caches() -> None:
     """Clear device/env caches populated during preload before `os.fork()`."""
     torch_mod = sys.modules.get("torch")
     if torch_mod is not None:
-        _clear_cache_if_present(
-            getattr(getattr(torch_mod, "cuda", None), "device_count", None)
-        )
+        for name in _TORCH_BACKENDS:
+            _clear_cache_if_present(
+                getattr(getattr(torch_mod, name, None), "device_count", None)
+            )
     cuda_plat = sys.modules.get("vllm.platforms.cuda")
     if cuda_plat is not None:
         for attr in ("_cuda_device_count_stateless", "_detect_confidential_compute"):
@@ -190,19 +290,26 @@ def _clear_prefork_device_caches() -> None:
                 None,
             )
         )
+    rocm_plat = sys.modules.get("vllm.platforms.rocm")
+    if rocm_plat is not None:
+        for attr in ("on_gfx942", "on_gfx950", "on_mi3xx", "on_gfx9"):
+            _clear_cache_if_present(getattr(rocm_plat, attr, None))
+        rocm_cls = getattr(rocm_plat, "RocmPlatform", None)
+        for attr in ("get_device_capability", "get_device_name", "device_count"):
+            _clear_cache_if_present(getattr(rocm_cls, attr, None))
     plat_utils = sys.modules.get("vllm.utils.platform_utils")
     if plat_utils is not None:
         _clear_cache_if_present(getattr(plat_utils, "is_uva_available", None))
 
 
 def preload_module_list(modules: Sequence[str]) -> tuple[list[str], float]:
-    """Import `modules` best-effort with zero in-process CUDA/NVML init."""
-    global _PRELOAD_IN_PROGRESS, _PRELOAD_NVML_PROBE_CACHE
+    """Import `modules` best-effort with zero in-process accelerator init."""
+    global _PRELOAD_IN_PROGRESS
     os.environ.setdefault("PYTORCH_NVML_BASED_CUDA_CHECK", "1")
     t0 = time.monotonic()
     loaded: list[str] = []
-    nvidia_fds_before = {fd for fd, _ in _open_nvidia_device_fds()}
-    pynvml_init_before = _pynvml_is_initialized()
+    dev_fds_before = {fd for fd, _ in _open_accelerator_device_fds()}
+    mgmt_init_before = _initialized_mgmt_libs()
     orig_device_count_nvml: Any = None
     torch_cuda_mod: Any = None
 
@@ -218,7 +325,7 @@ def preload_module_list(modules: Sequence[str]) -> tuple[list[str], float]:
             cuda_mod._device_count_nvml = _prefork_device_count_nvml
 
     _PRELOAD_IN_PROGRESS = True
-    _PRELOAD_NVML_PROBE_CACHE = None
+    _PRELOAD_PROBE_CACHE.clear()
     try:
         _maybe_patch_torch_nvml()
         for mod_name in modules:
@@ -229,26 +336,27 @@ def preload_module_list(modules: Sequence[str]) -> tuple[list[str], float]:
         _maybe_prewarm_cute_dsl_identity(loaded)
     finally:
         _PRELOAD_IN_PROGRESS = False
-        _PRELOAD_NVML_PROBE_CACHE = None
+        _PRELOAD_PROBE_CACHE.clear()
         if torch_cuda_mod is not None and orig_device_count_nvml is not None:
             torch_cuda_mod._device_count_nvml = orig_device_count_nvml
         _clear_prefork_device_caches()
 
-    torch_mod = sys.modules.get("torch")
-    if torch_mod is not None and torch_mod.cuda.is_initialized():
+    init_backends = _initialized_torch_backends(sys.modules.get("torch"))
+    if init_backends:
         raise RuntimeError(
-            "CUDA was initialized during warm-pool preload; refusing to fork"
+            f"Accelerator runtime ({', '.join(init_backends)}) was initialized "
+            "during warm-pool preload; refusing to fork"
         )
-    new_nvidia_fds = [
+    new_dev_fds = [
         (fd, target)
-        for fd, target in _open_nvidia_device_fds()
-        if fd not in nvidia_fds_before
+        for fd, target in _open_accelerator_device_fds()
+        if fd not in dev_fds_before
     ]
-    new_pynvml_init = not pynvml_init_before and _pynvml_is_initialized()
-    if new_nvidia_fds or new_pynvml_init:
+    new_mgmt_init = sorted(_initialized_mgmt_libs() - mgmt_init_before)
+    if new_dev_fds or new_mgmt_init:
         raise RuntimeError(
-            "NVIDIA driver/NVML state was initialized during warm-pool preload "
-            f"(open_nvidia_fds={new_nvidia_fds}, "
-            f"pynvml_initialized={new_pynvml_init}); refusing to fork"
+            "Accelerator driver/management state was initialized during warm-pool "
+            f"preload (open_device_fds={new_dev_fds}, "
+            f"mgmt_initialized={new_mgmt_init}); refusing to fork"
         )
     return loaded, time.monotonic() - t0

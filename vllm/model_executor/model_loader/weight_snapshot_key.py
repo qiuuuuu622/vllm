@@ -15,6 +15,7 @@ import hashlib
 import importlib.metadata
 import json
 import os
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -25,8 +26,9 @@ import vllm
 import vllm.envs as envs
 from vllm.config import ModelConfig, VllmConfig
 from vllm.config.utils import hash_factors
+from vllm.platforms import current_platform
 
-VERSION = 8
+VERSION = 9
 # Compile factors of each config that shape the processed weights.
 _MODEL_FIELDS = (
     "hf_config",
@@ -95,7 +97,8 @@ _RAW_ENV = re.compile(
 _LOCATION_ENV = re.compile(
     r"(_DIR|_PATH|_HOME|_THREADS|_VISIBLE_DEVICES|_NET_DEVICES"
     r"|_ADDRESS|_URL|_ENDPOINT|_IP)$"
-    r"|^(LD_PRELOAD|LOCAL_WORLD_SIZE|CUDA_DEVICE_ORDER|WINDIR"
+    r"|^(LD_PRELOAD|LOCAL_WORLD_SIZE|CUDA_DEVICE_ORDER|HIP_DEVICE_ORDER"
+    r"|ZE_AFFINITY_MASK|WINDIR"
     r"|KMP_BLOCKTIME|KMP_TPAUSE|VLLM_OMP_NUM_THREADS_SET_BY_VLLM"
     r"|VLLM_CPU_OMP_THREADS_BIND|VLLM_CPU_NUM_OF_RESERVED_CPU"
     r"|VLLM_CPU_SIM_MULTI_NUMA|VLLM_PROCESS_NAME_PREFIX"
@@ -103,7 +106,7 @@ _LOCATION_ENV = re.compile(
 )
 # 2. Network, RDMA, collective, and KV-transfer transport fabric namespaces.
 _TRANSPORT_ENV = re.compile(
-    r"^(UCX|NCCL|NIXL|GLOO|MC|MOONCAKE|MLX5|IBV"
+    r"^(UCX|NCCL|RCCL|HCCL|XCCL|NIXL|GLOO|MC|MOONCAKE|MLX5|IBV"
     r"|VLLM_NIXL|VLLM_NCCL|VLLM_MOONCAKE|VLLM_P2P|VLLM_WEIGHT_CACHE_RDMA)_"
 )
 # 3. Runtime-only host/platform probes, diagnostics, and loader I/O knobs.
@@ -262,6 +265,39 @@ def config_identity(
     return identity
 
 
+def platform_identity() -> dict[str, Any]:
+    """Accelerator-agnostic runtime and device identity for snapshot keys."""
+    if current_platform.is_rocm():
+        runtime = getattr(torch.version, "hip", None)
+    elif current_platform.is_cuda():
+        runtime = torch.version.cuda
+    else:
+        runtime = getattr(torch.version, current_platform.device_type, None)
+
+    cap = None
+    with suppress(Exception):
+        cap = current_platform.get_device_capability()
+    device_name = None
+    with suppress(Exception):
+        device_name = current_platform.get_device_name()
+
+    info: dict[str, Any] = {
+        "backend": current_platform.device_name,
+        "device_type": current_platform.device_type,
+        "device": device_name,
+        "torch": str(torch.__version__),
+        "runtime": str(runtime) if runtime is not None else None,
+        "capability": list(cap) if cap is not None else None,
+    }
+    if current_platform.is_rocm():
+        with suppress(Exception):
+            props = torch.cuda.get_device_properties(0)
+            gcn_arch = getattr(props, "gcnArchName", None)
+            if gcn_arch:
+                info["arch"] = gcn_arch
+    return info
+
+
 def snapshot_identity(
     config: VllmConfig,
     model_config: ModelConfig,
@@ -279,11 +315,7 @@ def snapshot_identity(
         "env": env_identity(names),
         "code": code,
         "checkpoint": hash_factors({"files": checkpoint_identity(source)}),
-        "platform": {
-            "torch": torch.__version__,
-            "cuda": torch.version.cuda,
-            "capability": list(torch.cuda.get_device_capability()),
-        },
+        "platform": platform_identity(),
     }
     return json.loads(json.dumps(identity, sort_keys=True))
 
