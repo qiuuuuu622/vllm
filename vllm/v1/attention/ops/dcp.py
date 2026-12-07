@@ -110,6 +110,41 @@ def _validate_dcp_empty_shard_args(
     return True
 
 
+@triton.jit(
+    do_not_specialize=["num_seqs", "num_heads", "lse_stride_B", "lse_stride_H"]
+)
+def _mask_dcp_empty_shards_kernel(
+    lse_ptr,
+    seq_lens_ptr,
+    query_start_loc_ptr,
+    num_seqs,
+    num_heads,
+    lse_stride_B,
+    lse_stride_H,
+    NUM_SEQS_POW2: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    row_idx = tl.program_id(0).to(tl.int64)
+    seq_offsets = tl.arange(0, NUM_SEQS_POW2)
+    boundaries = tl.load(
+        query_start_loc_ptr + 1 + seq_offsets,
+        mask=seq_offsets < num_seqs,
+        other=2**31 - 1,
+    )
+    seq_idx = tl.sum((boundaries <= row_idx).to(tl.int32), axis=0)
+    seq_idx = tl.minimum(seq_idx, num_seqs - 1)
+    num_rows = tl.load(query_start_loc_ptr + num_seqs)
+    seq_len = tl.load(seq_lens_ptr + seq_idx)
+    if (row_idx >= num_rows) | (seq_len == 0):
+        h_offsets = tl.arange(0, BLOCK_H)
+        neg_inf = tl.full([BLOCK_H], float("-inf"), dtype=lse_ptr.dtype.element_ty)
+        tl.store(
+            lse_ptr + row_idx * lse_stride_B + h_offsets * lse_stride_H,
+            neg_inf,
+            mask=h_offsets < num_heads,
+        )
+
+
 def mask_dcp_empty_shards_(
     lse: torch.Tensor,
     seq_lens: torch.Tensor | None,
@@ -119,6 +154,9 @@ def mask_dcp_empty_shards_(
         return
     assert seq_lens is not None and query_start_loc is not None
 
+    if lse.shape[0] == 0:
+        return
+
     # A DCP rank can receive no local sequences during CUDA graph warmup even
     # though the padded LSE buffer still has rows. In that case every row is an
     # empty shard; avoid indexing the empty seq_lens tensor below.
@@ -126,12 +164,40 @@ def mask_dcp_empty_shards_(
         lse.fill_(float("-inf"))
         return
 
+    num_seqs = seq_lens.shape[0]
+    if (
+        lse.is_cuda
+        and seq_lens.is_cuda
+        and query_start_loc.is_cuda
+        and num_seqs <= 1024
+        and (lse.ndim == 2 or (lse.ndim > 2 and lse.is_contiguous()))
+    ):
+        lse_2d = lse if lse.ndim == 2 else lse.view(lse.shape[0], -1)
+        num_rows, num_heads = lse_2d.shape
+        if num_heads == 0:
+            return
+        if num_heads <= 4096:
+            num_seqs_pow2 = max(16, triton.next_power_of_2(num_seqs))
+            block_h = max(16, triton.next_power_of_2(num_heads))
+            _mask_dcp_empty_shards_kernel[(num_rows,)](
+                lse_2d,
+                seq_lens,
+                query_start_loc,
+                num_seqs,
+                num_heads,
+                lse_2d.stride(0),
+                lse_2d.stride(1),
+                NUM_SEQS_POW2=num_seqs_pow2,
+                BLOCK_H=block_h,
+            )
+            return
+
     row_indices = torch.arange(
         lse.shape[0], device=lse.device, dtype=query_start_loc.dtype
     )
     sequence_indices = torch.searchsorted(
         query_start_loc[1:], row_indices, right=True
-    ).clamp_max(seq_lens.shape[0] - 1)
+    ).clamp_max(num_seqs - 1)
     empty_rows = (row_indices >= query_start_loc[-1]) | (
         seq_lens[sequence_indices] == 0
     )
