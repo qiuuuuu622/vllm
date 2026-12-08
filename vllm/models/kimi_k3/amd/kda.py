@@ -450,6 +450,39 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         core_attn_out = rearrange(core_attn_out, "1 n h d -> n (h d)")
         return self.o_proj(core_attn_out)[0]
 
+    @staticmethod
+    def _resolve_contiguous_spec_slices(
+        m: GDNAttentionMetadata,
+        num_actual_tokens: int,
+    ) -> tuple[slice, slice] | None:
+        """Return ``(spec_slice, non_spec_slice)`` for a contiguous mixed batch."""
+        spec_start = getattr(m, "spec_token_start", None)
+        non_spec_start = getattr(m, "non_spec_token_start", None)
+        if spec_start is None or non_spec_start is None:
+            return None
+        n_spec = m.num_spec_decode_tokens
+        n_non_spec = m.num_prefill_tokens + m.num_decode_tokens
+        if (
+            m.num_spec_decodes <= 0
+            or n_spec <= 0
+            or n_non_spec <= 0
+            or n_spec + n_non_spec != num_actual_tokens
+            or spec_start < 0
+            or non_spec_start < 0
+            or spec_start + n_spec > num_actual_tokens
+            or non_spec_start + n_non_spec > num_actual_tokens
+        ):
+            return None
+        if not (
+            (spec_start == 0 and non_spec_start == n_spec)
+            or (non_spec_start == 0 and spec_start == n_non_spec)
+        ):
+            return None
+        return (
+            slice(spec_start, spec_start + n_spec),
+            slice(non_spec_start, non_spec_start + n_non_spec),
+        )
+
     @eager_break_during_capture
     def _forward(
         self,
@@ -494,6 +527,19 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         if not is_conv_state_dim_first():
             conv_state = conv_state.transpose(-1, -2)
 
+        is_mixed_spec = spec_sequence_masks is not None and (
+            m.num_prefills > 0 or m.num_decodes > 0
+        )
+        mixed_slices = (
+            self._resolve_contiguous_spec_slices(m, num_actual_tokens)
+            if is_mixed_spec and envs.VLLM_ROCM_KDA_MIXED_SPEC_FUSED
+            else None
+        )
+        spec_slice = mixed_slices[0] if mixed_slices is not None else None
+        non_spec_slice = mixed_slices[1] if mixed_slices is not None else None
+
+        spec_fused = False
+        g1_ns_override: torch.Tensor | None = None
         if g1 is None:
             # amd_kernels kda route: spec-only decode batch in one launch (f_b included)
             if (
@@ -512,9 +558,32 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 )
             ):
                 return
-            assert f_a is not None
-            g1 = self._fb_proj(f_a)
-        g1 = g1[:, :num_actual_tokens]
+            # Mixed prefill + spec-decode batch: run the contiguous spec slice
+            # through amd_kernels in one launch and project f_b only for the
+            # remaining non-spec tokens.
+            if (
+                spec_slice is not None
+                and non_spec_slice is not None
+                and proj is not None
+                and akr_kda.run(
+                    self,
+                    proj,
+                    conv_state,
+                    recurrent_state,
+                    m,
+                    num_accepted_tokens,
+                    core_attn_out,
+                    spec_slice=spec_slice,
+                )
+            ):
+                spec_fused = True
+                assert f_a is not None
+                g1_ns_override = self._fb_proj(f_a[non_spec_slice])
+            else:
+                assert f_a is not None
+                g1 = self._fb_proj(f_a)
+        if g1 is not None:
+            g1 = g1[:, :num_actual_tokens]
 
         # The packed DSA block row gives state slots a fractional-row pitch.
         # Older AITER versions address states by whole rows and cannot take
@@ -537,6 +606,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             and m.num_prefills == 0
             and m.num_decodes > 0
         ):
+            assert g1 is not None
             assert non_spec_state_indices_tensor is not None
             rocm_aiter_ops.kda_fused_recurrent_packed_decode(
                 mixed_qkv=mixed_qkv,
@@ -556,8 +626,14 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             )
             return
 
-        if use_aiter_decode and spec_sequence_masks is not None and m.num_prefills == 0:
+        if (
+            use_aiter_decode
+            and spec_sequence_masks is not None
+            and m.num_prefills == 0
+            and m.num_decodes == 0
+        ):
             # Spec-only batch (gdn_attn never mixes spec and plain decodes).
+            assert g1 is not None
             assert spec_state_indices_tensor is not None
             assert spec_query_start_loc is not None
             q, k, v = (
@@ -594,6 +670,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             and m.num_prefills == 0
             and m.num_decodes > 0
         ):
+            assert g1 is not None
             assert non_spec_state_indices_tensor is not None
             ops.fused_kda_decode(
                 x=mixed_qkv,
@@ -614,6 +691,44 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             )
             return
 
+        # Mixed prefill + spec-decode batch: fuse the contiguous spec slice
+        # through AITER when amd_kernels did not already handle it.
+        if (
+            not spec_fused
+            and spec_slice is not None
+            and use_aiter_decode
+            and self.decode_conv1d_weight is not None
+            and spec_state_indices_tensor is not None
+            and spec_query_start_loc is not None
+            and num_accepted_tokens is not None
+        ):
+            assert g1 is not None
+            q_spec, k_spec, v_spec = (
+                rearrange(x, "n (h d) -> 1 n h d", d=self.head_dim)
+                for x in mixed_qkv[spec_slice].split(self.local_projection_size, dim=-1)
+            )
+            rocm_aiter_ops.kda_fused_recurrent_spec_decode(
+                q=q_spec,
+                k=k_spec,
+                v=v_spec,
+                g=g1[:, spec_slice],
+                beta=beta[:, spec_slice],
+                A_log=self.A_log,
+                dt_bias=self.dt_bias,
+                lower_bound=self.gate_lower_bound,
+                initial_state=recurrent_state,
+                cu_seqlens=spec_query_start_loc[: m.num_spec_decodes + 1],
+                ssm_state_indices=spec_state_indices_tensor[: m.num_spec_decodes],
+                num_accepted_tokens=num_accepted_tokens[: m.num_spec_decodes],
+                conv_state=conv_state,
+                conv_weight=cast(torch.Tensor, self.decode_conv1d_weight),
+                out_gate=g2[spec_slice].unsqueeze(0),
+                norm_weight=self.o_norm.weight,
+                norm_eps=self.o_norm.eps,
+                out=core_attn_out[:, spec_slice],
+            )
+            spec_fused = True
+
         conv_weights = self.conv1d.weight.view(
             self.conv1d.weight.size(0), self.conv1d.weight.size(2)
         )
@@ -626,12 +741,36 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
 
         # Split tokens into the multi-query spec-decode part and the remaining
         # (prefill / plain decode) part.
+        mixed_qkv_spec: torch.Tensor | None
+        g1_spec: torch.Tensor | None
+        beta_spec: torch.Tensor | None
+        mixed_qkv_ns: torch.Tensor | None
+        g1_ns: torch.Tensor | None
+        beta_ns: torch.Tensor | None
         if spec_sequence_masks is not None:
             if m.num_prefills == 0 and m.num_decodes == 0:
                 mixed_qkv_spec = mixed_qkv
                 g1_spec, beta_spec = g1, beta
                 mixed_qkv_ns = g1_ns = beta_ns = None
+            elif spec_slice is not None and non_spec_slice is not None:
+                if spec_fused:
+                    mixed_qkv_spec = g1_spec = beta_spec = None
+                else:
+                    assert g1 is not None
+                    mixed_qkv_spec = mixed_qkv[spec_slice]
+                    g1_spec = g1[:, spec_slice]
+                    beta_spec = beta[:, spec_slice]
+                mixed_qkv_ns = mixed_qkv[non_spec_slice]
+                if g1_ns_override is not None:
+                    g1_ns = g1_ns_override
+                else:
+                    assert g1 is not None
+                    g1_ns = g1[:, non_spec_slice]
+                beta_ns = beta[:, non_spec_slice]
             else:
+                assert g1 is not None
+                assert spec_token_indx is not None
+                assert non_spec_token_indx is not None
                 mixed_qkv_spec = mixed_qkv.index_select(0, spec_token_indx)
                 g1_spec = g1.index_select(1, spec_token_indx)
                 beta_spec = beta.index_select(1, spec_token_indx)
@@ -644,7 +783,10 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
 
         # ---------- spec-decode multi-query path ----------
         core_attn_out_spec = None
-        if spec_sequence_masks is not None:
+        if spec_sequence_masks is not None and not spec_fused:
+            assert mixed_qkv_spec is not None
+            assert g1_spec is not None
+            assert beta_spec is not None
             assert spec_state_indices_tensor is not None
             assert spec_query_start_loc is not None
             spec_conv_indices = spec_state_indices_tensor[:, 0][: m.num_spec_decodes]
@@ -683,12 +825,13 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 and q_spec.shape[1] != m.num_spec_decodes * uniform_sequence_length
             ):
                 uniform_sequence_length = None
-            # Spec-only batches write directly into core_attn_out.
-            spec_out = (
-                core_attn_out[:, : q_spec.shape[1]]
-                if m.num_prefills == 0 and m.num_decodes == 0
-                else None
-            )
+            # Spec-only and contiguous mixed batches write directly into core_attn_out.
+            if spec_slice is not None:
+                spec_out = core_attn_out[:, spec_slice]
+            elif m.num_prefills == 0 and m.num_decodes == 0:
+                spec_out = core_attn_out[:, : q_spec.shape[1]]
+            else:
+                spec_out = None
             core_attn_out_spec, _ = fused_recurrent_kda(
                 q=q_spec,
                 k=k_spec,
@@ -710,17 +853,21 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         core_attn_out_non_spec = None
         if mixed_qkv_ns is not None:
             assert g1_ns is not None and beta_ns is not None
-            if m.num_prefills > 0 and akr_kda_prefill.try_prefill(
-                self,
-                m,
-                mixed_qkv_ns,
-                g1_ns,
-                beta_ns,
-                g2,
-                conv_state,
-                recurrent_state,
-                core_attn_out,
-                num_actual_tokens,
+            if (
+                spec_sequence_masks is None
+                and m.num_prefills > 0
+                and akr_kda_prefill.try_prefill(
+                    self,
+                    m,
+                    mixed_qkv_ns,
+                    g1_ns,
+                    beta_ns,
+                    g2,
+                    conv_state,
+                    recurrent_state,
+                    core_attn_out,
+                    num_actual_tokens,
+                )
             ):
                 return
             if m.num_prefills > 0:
@@ -836,6 +983,13 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                         cu_seqlens=prefill_query_start_loc,
                     )
 
+                if direct:
+                    prefill_out = core_attn_out[:, nd_tok:num_actual_tokens]
+                elif non_spec_slice is not None:
+                    prefill_out = core_attn_out[:, non_spec_slice]
+                else:
+                    prefill_out = None
+
                 (
                     core_attn_out_non_spec,
                     _,
@@ -861,7 +1015,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                     backend=(
                         "fused" if checkpoint is not None else self.kda_prefill_backend
                     ),
-                    out=core_attn_out[:, nd_tok:num_actual_tokens] if direct else None,
+                    out=prefill_out,
                     checkpoint_state=checkpoint_state,
                     checkpoint_offsets=checkpoint_offsets,
                     checkpoint_state_indices=checkpoint_state_indices,
@@ -913,7 +1067,29 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 )
 
         # ---------- merge spec and non-spec outputs ----------
-        if core_attn_out_spec is not None and core_attn_out_non_spec is not None:
+        if spec_fused:
+            # The fused spec kernel already wrote gated-normed output into
+            # core_attn_out[:, spec_slice]; normalize only the non-spec slice.
+            assert non_spec_slice is not None
+            assert core_attn_out_non_spec is not None
+            non_spec_out = core_attn_out[:, non_spec_slice]
+            if core_attn_out_non_spec.data_ptr() != non_spec_out.data_ptr():
+                non_spec_out.copy_(core_attn_out_non_spec)
+            non_spec_out.copy_(self.o_norm(non_spec_out, g2[non_spec_slice]))
+            return
+
+        if spec_slice is not None and non_spec_slice is not None:
+            assert core_attn_out_spec is not None
+            assert core_attn_out_non_spec is not None
+            spec_out_view = core_attn_out[:, spec_slice]
+            if core_attn_out_spec.data_ptr() != spec_out_view.data_ptr():
+                spec_out_view.copy_(core_attn_out_spec)
+            non_spec_out = core_attn_out[:, non_spec_slice]
+            if core_attn_out_non_spec.data_ptr() != non_spec_out.data_ptr():
+                non_spec_out.copy_(core_attn_out_non_spec)
+        elif core_attn_out_spec is not None and core_attn_out_non_spec is not None:
+            assert spec_token_indx is not None
+            assert non_spec_token_indx is not None
             merged = core_attn_out[:, :num_actual_tokens]
             merged.index_copy_(1, spec_token_indx, core_attn_out_spec)
             merged.index_copy_(1, non_spec_token_indx, core_attn_out_non_spec)
