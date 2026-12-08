@@ -275,12 +275,25 @@ def test_mooncake_consumer_is_supported(supported_vllm_config):
     assert specialized_decode_config(supported_vllm_config) == DecodeConfig(q=8)
 
 
+@pytest.mark.parametrize("kv_role", ["kv_consumer", "kv_producer", "kv_both"])
+def test_mooncake_store_connector_is_supported(supported_vllm_config, kv_role):
+    supported_vllm_config.kv_transfer_config = KVTransferConfig(
+        kv_connector="MooncakeStoreConnector",
+        kv_role=kv_role,
+    )
+    assert specialized_decode_config(supported_vllm_config) == DecodeConfig(q=8)
+
+
 @pytest.mark.parametrize(
     "overrides",
     [
         {"kv_connector": "NixlConnector"},
         {"kv_connector": "MultiConnector"},
         {"kv_connector_module_path": "custom.connector"},
+        {
+            "kv_connector": "MooncakeStoreConnector",
+            "kv_connector_module_path": "custom.connector",
+        },
         {"kv_role": "kv_producer"},
         {"kv_role": "kv_both"},
         {"kv_connector": "MooncakeConnector", "kv_role": "kv_producer"},

@@ -179,15 +179,22 @@ def unsupported(vllm_config) -> list[str]:
             "AITER off (set VLLM_ROCM_USE_AITER=1, VLLM_ROCM_USE_AITER_MOE=1)",
         ),
         # MoRIIO and Mooncake consumers finish loads before execution, without
-        # per-layer hooks.
+        # per-layer hooks; MooncakeStoreConnector also has no per-layer hooks
+        # (loads run before forward, async saves run after forward).
         (
             kv is not None
             and (
-                kv.kv_connector not in ("MoRIIOConnector", "MooncakeConnector")
-                or kv.kv_connector_module_path is not None
-                or kv.kv_role != "kv_consumer"
+                kv.kv_connector_module_path is not None
+                or not (
+                    kv.kv_connector == "MooncakeStoreConnector"
+                    or (
+                        kv.kv_connector in ("MoRIIOConnector", "MooncakeConnector")
+                        and kv.kv_role == "kv_consumer"
+                    )
+                )
             ),
-            "KV transfer connectors other than a MoRIIO or Mooncake consumer",
+            "KV transfer connectors other than MooncakeStoreConnector or a "
+            "MoRIIO / Mooncake consumer",
         ),
         (
             vllm_config.aux_output_config.enable_return_routed_experts,
