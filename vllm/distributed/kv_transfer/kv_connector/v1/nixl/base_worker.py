@@ -92,6 +92,7 @@ from vllm.distributed.parallel_state import (
 )
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+from vllm.model_executor.layers.mamba.mamba_utils import get_conv_state_layout
 from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.math_utils import cdiv, round_up
@@ -104,6 +105,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 from vllm.v1.hisparse.runtime import get_hisparse_host_leader_rank
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    HiddenStateCacheSpec,
     KVCacheLayout,
     KVCacheSpec,
     MambaSpec,
@@ -211,6 +213,10 @@ class NixlBaseConnectorWorker:
     # Push additionally supports MLA HMA and packed PP; attention-only HMA
     # pull uses the shared layer pairing without these paths.
     _supports_pp_hma = False
+
+    # State slots of the decoupled SSM pool; None in the coupled layout, where
+    # SSM state shares the KV cache blocks.
+    _decoupled_ssm_num_blocks: int | None = None
 
     # Declared for methods defined before __init__ (mypy has-type).
     transfer_tp_size: int
@@ -459,8 +465,11 @@ class NixlBaseConnectorWorker:
             name
             for group in self.kv_cache_config.kv_cache_groups
             for name, spec in group.kv_cache_specs.items()
-            if isinstance(spec, AttentionSpec)
-            and spec.cache_role is SparseCacheRole.INDEXER
+            if (
+                isinstance(spec, AttentionSpec)
+                and spec.cache_role is SparseCacheRole.INDEXER
+            )
+            or isinstance(spec, HiddenStateCacheSpec)
         ]
         layer_type = cast(type[Any], AttentionLayerBase)
         indexer_backends = {
@@ -472,8 +481,10 @@ class NixlBaseConnectorWorker:
         backends = [b for b in self.attn_backends if b not in indexer_backends]
         if self._supports_pp_hma and self._has_packed_cache:
             # PP can reorder the same backends across stages of a packed model.
-            return ",".join(sorted({backend.get_name() for backend in backends}))
-        return backends[0].get_name()
+            return ",".join(
+                sorted({backend.get_kv_transfer_name() for backend in backends})
+            )
+        return backends[0].get_kv_transfer_name()
 
     def _set_region_layers(self, region_layers: list[list[str]]) -> None:
         self.region_members: list[list[str]] = region_layers
@@ -647,8 +658,12 @@ class NixlBaseConnectorWorker:
         )
 
         # ---- Model state (derived from model config) ----
+        # From the groups, not this worker's layers: a PP stage may hold no
+        # Mamba layer of a hybrid model.
         self._has_mamba = any(
-            isinstance(spec, MambaSpec) for spec in self._layer_specs.values()
+            isinstance(spec, MambaSpec)
+            for group in kv_cache_config.transfer_groups
+            for spec in group.distinct_specs
         )
         assert not self._has_mamba or self._is_hma_required
         self._is_csa_linear = any(
@@ -833,33 +848,18 @@ class NixlBaseConnectorWorker:
 
         # PP>1: this worker holds a contiguous layer slice. Push transfers it
         # into the PP=1 remote's regions that hold its layers; a PP=1 puller
-        # reads each stage's regions into the local ones holding its layers.
+        # reads each stage's regions, SSM states included, into the local ones
+        # holding its layers.
         self.pp_size = vllm_config.parallel_config.pipeline_parallel_size
         if self.pp_size > 1:
-            if (
-                self._is_hma_required
-                and not self._supports_pp_hma
-                and (vllm_config.model_config.use_mla or self._is_csa_linear)
-            ):
-                raise NotImplementedError(
-                    "NixlConnector (pull) supports pipeline_parallel_size > 1 with "
-                    "hybrid KV cache layouts (HMA) only for attention KV without "
-                    "MLA or CSA-linear caches; use NixlPushConnector for those."
-                )
-            if self._has_mamba and self._TRANSFER_MODE != "push":
-                raise NotImplementedError(
-                    "NixlConnector (pull) does not support pipeline_parallel_size "
-                    "> 1 with Mamba/SSM hybrid KV cache layouts; use "
-                    "NixlPushConnector for those."
-                )
             # A stage of SSM layers alone has no kernel blocks, so its block
             # geometry cannot match a decoder that also holds attention.
             if self._has_mamba and all(
                 isinstance(spec, MambaSpec) for spec in self._layer_specs.values()
             ):
                 raise NotImplementedError(
-                    "NixlPushConnector requires every pipeline stage of a "
-                    "Mamba/SSM hybrid to hold an attention layer."
+                    "NIXL requires every pipeline stage of a Mamba/SSM hybrid to "
+                    "hold an attention layer."
                 )
             # Decode-side PP is unsupported for push (completions counted per
             # consumer rank). Pull producers may be PP-sharded.
@@ -973,6 +973,8 @@ class NixlBaseConnectorWorker:
 
         self._physical_blocks_per_logical_kv_block = 1
         self._sync_block_size_with_kernel()
+        if kv_cache_config.has_decoupled_ssm_pool:
+            self._decoupled_ssm_num_blocks = kv_cache_config.ssm_num_blocks
         self._physical_blocks_per_group = [1] * len(kv_cache_config.transfer_groups)
         self._logical_num_blocks = getattr(self, "_logical_num_blocks", self.num_blocks)
 
@@ -996,16 +998,6 @@ class NixlBaseConnectorWorker:
         # Block-outermost layouts (BLHNC/BHLNC) interleave every layer's page of
         # a block in one allocation.
         self._has_packed_cache = KVCacheLayout[self.kv_cache_layout].is_block_outermost
-        if (
-            self._TRANSFER_MODE == "pull"
-            and self.pp_size > 1
-            and self._has_packed_cache
-        ):
-            raise NotImplementedError(
-                "NixlConnector (pull) does not support PP with packed KV cache layout "
-                f"{self.kv_cache_layout}. Use a supported non-packed layout; "
-                "NixlPushConnector has separate packed PP restrictions."
-            )
         # The layers of each region, which pair regions with a peer's.
         self.region_members = []
         self._region_by_layer = {}
@@ -1094,9 +1086,15 @@ class NixlBaseConnectorWorker:
         best_offset: float | None = None
 
         with zmq_ctx(zmq.REQ, path) as sock:
-            for remote_pp_rank, remote_rank in itertools.product(
-                range(remote_pp_size), p_remote_ranks
-            ):
+            # The producer's own metadata sets how many stages to query: the
+            # request's transfer params may omit pp_size (routers that rebuild
+            # them drop it), and a stage holds only its slice of the layers.
+            stage_ranks = (
+                (pp, rank) for pp in itertools.count() for rank in p_remote_ranks
+            )
+            for remote_pp_rank, remote_rank in stage_ranks:
+                if remote_pp_rank >= remote_pp_size:
+                    break
                 logger.debug(
                     "Querying metadata on path: %s at remote pp rank %s, tp rank %s",
                     path,
@@ -1178,6 +1176,7 @@ class NixlBaseConnectorWorker:
                 validate_remote_parallel_config(self.pcp_size, self.dcp_size, metadata)
                 if self._TRANSFER_MODE == "push":
                     validate_push_block_sizes(self, metadata)
+                remote_pp_size = max(remote_pp_size, metadata.pp_size)
 
                 # Ensure engine id matches.
                 if metadata.engine_id != expected_engine_id:
@@ -1466,6 +1465,7 @@ class NixlBaseConnectorWorker:
         config = self.kv_cache_config
         group_num_blocks = [
             (config.hisparse_host_num_blocks if group.host_resident else 0)
+            or (config.ssm_num_blocks if group.ssm_state_pool else 0)
             or config.num_blocks
             for group in config.transfer_groups
         ]
@@ -1503,6 +1503,7 @@ class NixlBaseConnectorWorker:
             self.vllm_config,
             self._compat_backend_name(),
             transfer_mode=self._TRANSFER_MODE,
+            ssm_conv_state_layout=get_conv_state_layout() if self._has_mamba else None,
         )
 
         if self._is_csa_linear and self.use_host_buffer:
@@ -1728,6 +1729,7 @@ class NixlBaseConnectorWorker:
             region_mem_types=self.region_mem_types,
             dcp_size=self.dcp_size,
             pcp_size=self.pcp_size,
+            pp_size=self.pp_size,
             region_members=self.region_members,
             layer_group_ids={
                 name: self.kv_cache_config.transfer_group_index_by_layer[name]
@@ -1738,6 +1740,7 @@ class NixlBaseConnectorWorker:
                 name: serialize_layer_meta_tensors(views)
                 for name, (views, _) in self._layer_views.items()
             },
+            ssm_num_blocks=self._decoupled_ssm_num_blocks,
         )
         # Wrap metadata in payload with hash for defensive decoding
         assert self.compat_hash is not None
@@ -2498,6 +2501,9 @@ class NixlBaseConnectorWorker:
         failed_recv_reqs |= self._get_lease_lapsed_recvs(
             done_recving - failed_recv_reqs
         )
+        done_recving, failed_recv_reqs = self._coordinate_recved_results(
+            done_recving, failed_recv_reqs
+        )
 
         if len(done_sending) > 0 or len(done_recving) > 0:
             logger.debug(
@@ -2509,6 +2515,24 @@ class NixlBaseConnectorWorker:
                 len(failed_recv_reqs),
             )
 
+        self._finish_recved(done_recving, failed_recv_reqs)
+        return KVConnectorTransferResults(
+            finished_sending=done_sending,
+            finished_recving=done_recving,
+            failed_recving=failed_recv_reqs,
+        )
+
+    def _coordinate_recved_results(
+        self, done_recving: set[ReqId], failed_recv_reqs: set[ReqId]
+    ) -> tuple[set[ReqId], set[ReqId]]:
+        """Optional cross-rank consensus / fanout hook before finishing recvs."""
+        return done_recving, failed_recv_reqs
+
+    def _finish_recved(
+        self, done_recving: set[str], failed_recv_reqs: set[str]
+    ) -> None:
+        """Notify the producers and post-process the KV of finished receives."""
+        assert self.transfer_topo is not None
         block_ids_for_blocksize_post_process = defaultdict(list)
         block_ids_for_heterogeneous_attn_post_process = list[list[int]]()
         direct_device_recving = set[str]()
@@ -2588,12 +2612,6 @@ class NixlBaseConnectorWorker:
             self.post_process_device_kv_on_receive_heterogeneous_attn(block_ids)
 
         self._sync_device_after_direct_recv(direct_device_recving)
-
-        return KVConnectorTransferResults(
-            finished_sending=done_sending,
-            finished_recving=done_recving,
-            failed_recving=failed_recv_reqs,
-        )
 
     def get_finished(self) -> tuple[set[str], set[str]]:
         """Compatibility wrapper for the legacy completion API."""
@@ -3010,7 +3028,9 @@ class NixlBaseConnectorWorker:
                 num_decode_blocks = len(decode_block_ids[i])
                 assert num_decode_blocks <= len(prefill_group)
                 if num_decode_blocks < len(prefill_group):
-                    prefill_block_ids[i] = prefill_group[-num_decode_blocks:]
+                    prefill_block_ids[i] = (
+                        prefill_group[-num_decode_blocks:] if num_decode_blocks else []
+                    )
         else:
             # (NOTE: ZhanqiuHu) HeteroTP can cause different kernel block counts
             # due to logical block rounding.
@@ -3045,7 +3065,9 @@ class NixlBaseConnectorWorker:
                     )
                     num_blocks = min(num_decode_blocks, num_prefill_blocks)
                     if num_decode_blocks < num_prefill_blocks:
-                        prefill_block_ids[i] = prefill_group[-num_blocks:]
+                        prefill_block_ids[i] = (
+                            prefill_group[-num_blocks:] if num_blocks else []
+                        )
                     else:
                         decode_block_ids[i] = decode_block_ids[i][:num_blocks]
                 elif (
@@ -3053,7 +3075,9 @@ class NixlBaseConnectorWorker:
                     and num_decode_blocks < num_prefill_blocks
                 ):
                     # Partial prefix cache hit for FA group.
-                    prefill_block_ids[i] = prefill_group[-num_decode_blocks:]
+                    prefill_block_ids[i] = (
+                        prefill_group[-num_decode_blocks:] if num_decode_blocks else []
+                    )
                 else:
                     # TODO Handle prefix caching with different block_sizes
                     # Allocation rounding legitimately leaves up to

@@ -239,6 +239,78 @@ def test_region_pull_ignores_allocation_padding(
 
 
 @pytest.mark.cpu_test
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("groups_match", [True, False])
+@pytest.mark.parametrize(
+    "prompt_tokens,cached_blocks",
+    [(512, 0), (513, 0), (600, 0), (768, 0), (769, 2)],
+)
+def test_encoder_only_pull_matches_accepted_prefix_positions(
+    region_pull_worker, groups_match, prompt_tokens, cached_blocks
+):
+    """A discarded P tail block must not shift D's global KV reads."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+        NixlConnectorMetadata,
+    )
+
+    worker = region_pull_worker
+    worker.vllm_config = SimpleNamespace(uses_dsv41_encoder_only_handoff=True)
+    worker._physical_blocks_per_group = [1, 1]
+    worker._remote_physical_blocks_per_group = {"P": [1, 1]}
+    # The peer lists the same groups' blocks in its own group order.
+    remote_group_ids = [0, 1] if groups_match else [1, 0]
+    worker.remote_group_ids = {"P": remote_group_ids}
+    worker.transfer_topo.get_engine_info.return_value = SimpleNamespace(
+        remote_tp_size=1,
+        remote_dcp_size=1,
+        remote_block_size=64,
+        remote_physical_blocks_per_logical=1,
+    )
+
+    accepted_blocks = prompt_tokens // 64
+    received_blocks = accepted_blocks - cached_blocks
+    producer_blocks = (prompt_tokens + 63) // 64
+    local_blocks = [
+        list(range(40, 40 + received_blocks)),
+        list(range(60, 60 + received_blocks)),
+    ]
+    # The producer's blocks of each local group.
+    producer_group_blocks = [
+        list(range(1, 1 + producer_blocks)),
+        list(range(21, 21 + producer_blocks)),
+    ]
+    remote_blocks: list[list[int]] = [[], []]
+    for group, remote_group in enumerate(remote_group_ids):
+        remote_blocks[remote_group] = producer_group_blocks[group]
+    metadata = NixlConnectorMetadata()
+    metadata.add_new_req_to_recv(
+        request_id="request",
+        local_block_ids=local_blocks,
+        local_num_computed_blocks=(0, cached_blocks, cached_blocks),
+        awaiting_kvs=True,
+        kv_transfer_params={
+            "remote_engine_id": "P",
+            "remote_request_id": "request-P",
+            "remote_host": "localhost",
+            "remote_port": 1,
+            "remote_num_tokens": prompt_tokens,
+            "remote_block_ids": remote_blocks,
+        },
+    )
+    meta = metadata.reqs_to_recv["request"]
+    meta.local_physical_block_ids = local_blocks
+
+    worker._read_blocks_for_req("request", meta)
+
+    read = worker._read_blocks_mixed.call_args.kwargs
+    expected = producer_group_blocks[0][cached_blocks:accepted_blocks] + [
+        block_id + 100
+        for block_id in producer_group_blocks[1][cached_blocks:accepted_blocks]
+    ]
+    assert read["remote_block_descs_ids"].tolist() == expected
+
+
+@pytest.mark.cpu_test
 @pytest.mark.parametrize("num_pages", [0, 3, 19])
 @pytest.mark.parametrize("region_groups", [(0, 1), (1, 0, 1)])
 def test_dcp_region_pull(region_pull_worker, num_pages, region_groups):
@@ -501,6 +573,8 @@ def test_update_state_after_alloc_tracks_cached_blocks_per_group():
     scheduler._reqs_in_batch = set()
     scheduler._reqs_need_save = {}
     scheduler._reqs_need_recv = {}
+    scheduler._recv_fallbacks = {}
+    scheduler._direct_load_prefix_blocks = {}
     scheduler.use_host_buffer = False
     scheduler.is_bidirectional_kv_xfer_enabled = False
     scheduler._is_hma_required = False
@@ -537,6 +611,59 @@ def test_update_state_after_alloc_tracks_cached_blocks_per_group():
 
 
 @pytest.mark.cpu_test
+def test_split_load_offsets_start_past_the_mooncake_prefix():
+    """The NIXL part of a Mooncake direct-decode split load gets the blocks past
+    the Mooncake prefix; its DCP slices start there, and the whole-request
+    fallback pull starts at the local prefix-cache hit."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_scheduler import (
+        NixlPullConnectorScheduler,
+    )
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.core.kv_cache_utils import KVCacheBlock
+
+    scheduler = object.__new__(NixlPullConnectorScheduler)
+    scheduler._reqs_in_batch = set()
+    scheduler._reqs_need_save = {}
+    scheduler._reqs_need_recv = {}
+    scheduler._recv_fallbacks = {}
+    scheduler._direct_load_prefix_blocks = {}
+    scheduler.use_host_buffer = False
+    scheduler.is_bidirectional_kv_xfer_enabled = False
+    scheduler._is_hma_required = False
+    scheduler.kv_cache_config = MagicMock(
+        select_transfer_block_ids=lambda block_ids: block_ids
+    )
+
+    # Group 0 (full attention): 1 cached block, Mooncake reads blocks 1-3.
+    # Group 1 (SSM state) travels whole on NIXL.
+    full = KVCacheBlocks(
+        blocks=(
+            [KVCacheBlock(block_id=0, block_hash=object())]
+            + [KVCacheBlock(block_id=i) for i in range(1, 6)],
+            [KVCacheBlock(block_id=10)],
+        )
+    )
+    nixl_part = KVCacheBlocks(blocks=(full.blocks[0][4:], full.blocks[1]))
+    request = create_request(do_remote_prefill=True)
+
+    scheduler.set_direct_load_prefix_blocks(request.request_id, {0: 4})
+    scheduler.update_state_after_alloc(request, nixl_part, num_external_tokens=2)
+    scheduler.set_direct_load_fallback(request, full)
+
+    _, local_block_ids, local_num_computed_blocks, _ = scheduler._reqs_need_recv[
+        request.request_id
+    ]
+    assert list(local_block_ids) == [[4, 5], [10]]
+    assert local_num_computed_blocks == (4, 0)
+    fallback_block_ids, fallback_computed = scheduler._recv_fallbacks[
+        request.request_id
+    ]
+    assert list(fallback_block_ids) == [[1, 2, 3, 4, 5], [10]]
+    assert fallback_computed == (1, 0)
+    assert not scheduler._direct_load_prefix_blocks
+
+
+@pytest.mark.cpu_test
 def test_full_local_hit_is_not_awaited_by_the_scheduler():
     """A recv with num_external_tokens == 0 must not be flagged as awaited.
 
@@ -555,6 +682,8 @@ def test_full_local_hit_is_not_awaited_by_the_scheduler():
     scheduler._reqs_in_batch = set()
     scheduler._reqs_need_save = {}
     scheduler._reqs_need_recv = {}
+    scheduler._recv_fallbacks = {}
+    scheduler._direct_load_prefix_blocks = {}
     scheduler.use_host_buffer = False
     scheduler.is_bidirectional_kv_xfer_enabled = False
     scheduler._is_hma_required = False
@@ -570,6 +699,130 @@ def test_full_local_hit_is_not_awaited_by_the_scheduler():
     _, local_block_ids, _, awaiting_kvs = scheduler._reqs_need_recv[request.request_id]
     assert not local_block_ids  # full local hit: nothing to pull
     assert awaiting_kvs is False
+
+
+@pytest.mark.cpu_test
+@pytest.mark.skip_global_cleanup
+def test_cache_only_prefill_returns_pull_metadata_without_sampling():
+    """A zero-token producer completion must give D the blocks to pull."""
+    from vllm.v1.request import RequestStatus
+
+    scheduler = make_nixl_scheduler(heartbeat=True)
+    scheduler._registration_generation = 0
+    scheduler.vllm_config.parallel_config = SimpleNamespace(
+        decode_context_parallel_size=1, pipeline_parallel_size=1
+    )
+    request = create_request(num_tokens=32, do_remote_decode=True)
+    assert request.kv_transfer_params is not None
+    request.kv_transfer_params["cache_only"] = True
+    request.num_computed_tokens = request.num_prompt_tokens
+    request.status = RequestStatus.FINISHED_LENGTH_CAPPED
+
+    delay_free, params = scheduler.request_finished(request, ([1, 2],))
+
+    assert delay_free
+    assert request.num_output_tokens == 0
+    assert params["remote_num_tokens"] == request.num_prompt_tokens
+    assert params["remote_block_ids"] == ([1, 2],)
+    assert params["do_remote_prefill"]
+    assert params["transfer_mode"] == "pull"
+
+
+@pytest.mark.cpu_test
+@pytest.mark.skip_global_cleanup
+def test_encoder_only_nixl_compat_hash_and_multi_connector_propagation():
+    """Encoder-only P (no drafter) matches D (DSpark) and rejects standard D."""
+    from vllm.config import KVTransferConfig
+    from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+        MultiConnector,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+        compute_nixl_compatibility_hash,
+    )
+
+    def _cfg(
+        *, encoder_only: bool, with_dspark: bool, kv_transfer_config: KVTransferConfig
+    ):
+        spec = (
+            SimpleNamespace(
+                uses_target_hidden_states=True,
+                method="dspark",
+                parallel_drafting=False,
+                kv_cache_dtype=None,
+                draft_model_config=SimpleNamespace(
+                    model="dspark",
+                    revision=None,
+                    code_revision=None,
+                    hf_config=SimpleNamespace(),
+                ),
+            )
+            if with_dspark
+            else None
+        )
+        return SimpleNamespace(
+            uses_dsv41_encoder_only_handoff=encoder_only,
+            kv_transfer_config=kv_transfer_config,
+            speculative_config=spec,
+            model_config=SimpleNamespace(
+                model="deepseek-v4.1-flash",
+                dtype=torch.bfloat16,
+                get_total_num_kv_heads=lambda: 1,
+                get_head_size=lambda: 512,
+                get_total_num_hidden_layers=lambda: 40,
+            ),
+            cache_config=SimpleNamespace(cache_dtype="fp8_ds_mla"),
+            scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+        )
+
+    p_multi_ktc = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        dsv41_encoder_only_prefill=True,
+        kv_connector_extra_config={
+            "connectors": [
+                {"kv_connector": "NixlConnector", "kv_role": "kv_producer"},
+                {"kv_connector": "MooncakeStoreConnector", "kv_role": "kv_both"},
+            ]
+        },
+    )
+    p_cfg = _cfg(encoder_only=True, with_dspark=False, kv_transfer_config=p_multi_ktc)
+    d_cfg = _cfg(
+        encoder_only=True,
+        with_dspark=True,
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="NixlConnector",
+            kv_role="kv_consumer",
+            dsv41_encoder_only_prefill=True,
+        ),
+    )
+    standard_d_cfg = _cfg(
+        encoder_only=False,
+        with_dspark=True,
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="NixlConnector",
+            kv_role="kv_consumer",
+            dsv41_encoder_only_prefill=False,
+        ),
+    )
+
+    h_p = compute_nixl_compatibility_hash(p_cfg, "FLASHINFER_MLA_SPARSE_DSV41")
+    h_d = compute_nixl_compatibility_hash(d_cfg, "FLASHINFER_MLA_SPARSE_DSV41")
+    h_std = compute_nixl_compatibility_hash(
+        standard_d_cfg, "FLASHINFER_MLA_SPARSE_DSV41"
+    )
+    assert h_p == h_d
+    assert h_p != h_std
+
+    # MultiConnector propagates dsv41_encoder_only_prefill to its NixlConnector child.
+    children = MultiConnector._get_connector_classes_and_configs(p_cfg)
+    assert len(children) == 2
+    nixl_ktc = children[0][1].kv_transfer_config
+    mc_ktc = children[1][1].kv_transfer_config
+    assert nixl_ktc is not None and mc_ktc is not None
+    assert nixl_ktc.kv_connector == "NixlConnector"
+    assert nixl_ktc.dsv41_encoder_only_prefill is True
+    assert mc_ktc.kv_connector == "MooncakeStoreConnector"
+    assert mc_ktc.dsv41_encoder_only_prefill is False
 
 
 @pytest.mark.cpu_test
@@ -1621,35 +1874,46 @@ def test_exchange_clipped_blocks_ssm_single_state():
     """SSM lists are reduced to the running state slot: speculative scratch
     slots, null placeholders and the previous step's state carry nothing.
     Attention groups pass through untouched."""
+    decoding = SimpleNamespace(single_token_output=False)
     sched = make_nixl_scheduler(has_mamba=True, is_hma_required=True)
     sched.blocks_per_sw = [0, 0]
     sched._ssm_spec_blocks = [None, 2]
 
     # Align-mode list: null placeholders, state block, 2 speculative slots.
-    clipped = sched.get_exchange_clipped_blocks(([1, 2, 3], [0, 0, 7, 8, 9]))
+    clipped = sched.get_exchange_clipped_blocks(([1, 2, 3], [0, 0, 7, 8, 9]), decoding)
     assert clipped == ([1, 2, 3], [7])
 
     # Same, still holding the previous step's state block (freed a step later).
-    assert sched.get_exchange_clipped_blocks(([1], [0, 6, 7, 8, 9]))[1] == [7]
+    assert sched.get_exchange_clipped_blocks(([1], [0, 6, 7, 8, 9]), decoding)[1] == [7]
 
     # Default (mamba_block_size=max_model_len): state block, 2 scratch slots.
-    assert sched.get_exchange_clipped_blocks(([1], [7, 8, 9]))[1] == [7]
+    assert sched.get_exchange_clipped_blocks(([1], [7, 8, 9]), decoding)[1] == [7]
 
     # Scratch slots not allocated: the state slot still survives.
-    assert sched.get_exchange_clipped_blocks(([1], [5]))[1] == [5]
+    assert sched.get_exchange_clipped_blocks(([1], [5]), decoding)[1] == [5]
 
-    assert sched.get_exchange_clipped_blocks(([1], [])) == ([1], [])
+    assert sched.get_exchange_clipped_blocks(([1], []), decoding) == ([1], [])
     # Per-step partial lists must not be interpreted as state + scratch slots.
-    assert sched.get_exchange_clipped_blocks(([1], [7, 8]), clip_ssm=False) == (
+    assert sched.get_exchange_clipped_blocks(
+        ([1], [7, 8]), decoding, clip_ssm=False
+    ) == (
         [1],
         [7, 8],
     )
     sched.blocks_per_sw = [2, 0]
-    assert sched.get_exchange_clipped_blocks(([1, 2, 3], [7, 8, 9])) == ([2, 3], [7])
+    assert sched.get_exchange_clipped_blocks(([1, 2, 3], [7, 8, 9]), decoding) == (
+        [2, 3],
+        [7],
+    )
+
+    # A request that never verifies drafts has no scratch slots to drop.
+    single = SimpleNamespace(single_token_output=True)
+    sched.blocks_per_sw = [0, 0]
+    assert sched.get_exchange_clipped_blocks(([1], [0, 0, 7]), single)[1] == [7]
 
     # Non-mamba models pass through unchanged.
     fa_sched = make_nixl_scheduler(has_mamba=False)
-    assert fa_sched.get_exchange_clipped_blocks(([1, 2],)) == ([1, 2],)
+    assert fa_sched.get_exchange_clipped_blocks(([1, 2],), decoding) == ([1, 2],)
 
 
 # ── Hybrid MLA+SSM (KimiLinear-shaped KDA+MLA) tests ─────────────────────
@@ -1699,6 +1963,7 @@ def test_nixl_keeps_device_block_count_with_hisparse_host_pool(kernel_block_size
     fake_backend = MagicMock()
     fake_backend.get_supported_kernel_block_sizes.return_value = [kernel_block_size]
     fake_backend.get_name.return_value = "FLASHMLA"
+    fake_backend.get_kv_transfer_name.return_value = "FLASHMLA"
     fake_backend.full_cls_name.return_value = "fake.FLASHMLA"
     fake_backend.get_kv_cache_shape.return_value = (1, kernel_block_size, 1, 1)
     fake_platform = MagicMock()

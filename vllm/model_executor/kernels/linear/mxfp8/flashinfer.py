@@ -81,16 +81,9 @@ class FlashInferCutlassMxfp8LinearKernel(Mxfp8LinearKernel):
 
     @classmethod
     def can_implement(cls, c: Mxfp8LinearLayerConfig) -> tuple[bool, str | None]:
-        can_implement, reason = _check_mm_mxfp8_shape(c.weight_shape)
-        if not can_implement:
-            return False, reason
-        N, _ = c.weight_shape
-        if current_platform.is_device_capability_family(120) and N % 32 != 0:
-            return (
-                False,
-                f"mm_mxfp8 on SM12x requires N to be divisible by 32, got N={N}.",
-            )
-        return True, None
+        # process_weights_after_loading pads N to _N_ALIGNMENT (32) and
+        # apply_weights slices outputs back to N, supporting unaligned SM12x N.
+        return _check_mm_mxfp8_shape(c.weight_shape)
 
     def input_quant_key(self) -> QuantKey:
         # Activations use FlashInfer's F8_128x4 swizzled scale layout.

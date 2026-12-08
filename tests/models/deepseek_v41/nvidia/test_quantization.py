@@ -104,6 +104,7 @@ def test_bf16_mxfp8_linear_method_takes_emulation(monkeypatch):
         (80, quantization.MarlinMxfp4MoEMethod),
         (90, quantization.MarlinMxfp4MoEMethod),
         (100, Mxfp4MoEMethod),
+        (120, quantization.HummingMxfp4MoEMethod),
     ],
 )
 def test_mxfp4_moe_method(monkeypatch, capability, expected):
@@ -201,19 +202,18 @@ def test_gemv_linear_dispatch(monkeypatch, rows):
     """Decode steps of up to GEMV_MAX_ROWS rows take the GEMV on the packed
     FP8 copy, larger ones cuBLAS on the BF16 copy; both compute the product
     of the load-time dequantized weights."""
-    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import gemv
+    from vllm.model_executor.kernels.linear.cute_dsl import fp8_gemv
 
     n, k = 576, 1024
     layer = _mxfp8_layer(n, k, seed=rows)
     kernel = _linear_kernel(monkeypatch, layer)
     kernel.process_weights_after_loading(layer)
     assert layer.weight.dtype == torch.bfloat16
-    assert kernel.gemv is not None
     x = torch.randn(rows, k, dtype=torch.bfloat16, device="cuda")
     got = kernel.apply_weights(layer, x)
     if rows <= quantization.GEMV_MAX_ROWS:
-        blocks, factors, _ = kernel.gemv
-        assert torch.equal(got, gemv.mxfp8_gemv(x, blocks, factors))
+        copy = layer.decode_gemv
+        assert torch.equal(got, fp8_gemv.fp8_gemv(x, copy.blocks, copy.scales))
     else:
         assert torch.equal(got, torch.nn.functional.linear(x, layer.weight))
     want = x.double() @ layer.weight.double().t()
@@ -223,83 +223,17 @@ def test_gemv_linear_dispatch(monkeypatch, rows):
 
 
 @needs_sm80
-def test_gemv_linear_unaligned_rows(monkeypatch):
-    """Rows that are not 16-byte aligned keep cuBLAS."""
-    n, k = 576, 1024
-    layer = _mxfp8_layer(n, k, seed=0)
-    kernel = _linear_kernel(monkeypatch, layer)
-    kernel.process_weights_after_loading(layer)
-    x = torch.randn(6, k + 8, dtype=torch.bfloat16, device="cuda")[:, 1 : k + 1]
-    got = kernel.apply_weights(layer, x)
-    assert torch.equal(got, torch.nn.functional.linear(x, layer.weight))
-
-
-@needs_sm80
-@pytest.mark.parametrize("case", ["row scales differ", "scale above 2^7", "bmm"])
-def test_gemv_linear_declines(monkeypatch, case):
-    """Weights the GEMV cannot take stay on cuBLAS alone, with no packed copy."""
+def test_gemv_linear_skips_bmm(monkeypatch):
+    """A batched layer (wo_a) gets no packed copy and stays on cuBLAS; its
+    2-D weight here only stands in for the real [B, N, K] one."""
     n, k = 576, 1024
     layer = _mxfp8_layer(n, k, seed=1)
-    if case == "row scales differ":
-        layer.weight_scale.data[1, 0] += 1
-    elif case == "scale above 2^7":
-        layer.weight_scale.data[:32, 0] = 135
-    if case != "bmm":
-        packed = quantization.pack_for_gemv(layer.weight.data, layer.weight_scale.data)
-        assert packed is None
-    # A batched layer (wo_a) never gets a packed copy; its 2-D weight here
-    # only stands in for the real [B, N, K] one.
-    kernel = _linear_kernel(
-        monkeypatch, layer, bmm_batch_size=2 if case == "bmm" else None
-    )
+    kernel = _linear_kernel(monkeypatch, layer, bmm_batch_size=2)
     kernel.process_weights_after_loading(layer)
-    assert kernel.gemv is None
+    assert not hasattr(layer, "decode_gemv")
     x = torch.randn(6, k, dtype=torch.bfloat16, device="cuda")
     got = kernel.apply_weights(layer, x)
     assert torch.equal(got, torch.nn.functional.linear(x, layer.weight))
-
-
-@needs_sm80
-def test_gemv_linear_reload(monkeypatch):
-    """A reload of the weights (reload_weights: the FP8 parameters again,
-    `process_weights_after_loading` again, the processed parameters copied
-    into the first ones) writes the new packed copy into the first one, which
-    a captured CUDA graph reads."""
-    n, k, rows = 576, 1024, 6
-    layer = _mxfp8_layer(n, k, seed=0)
-    kernel = _linear_kernel(monkeypatch, layer)
-    kernel.process_weights_after_loading(layer)
-    first = kernel.gemv
-    x = torch.randn(rows, k, dtype=torch.bfloat16, device="cuda")
-    out = torch.empty(rows, n, dtype=torch.bfloat16, device="cuda")
-    out.copy_(kernel.apply_weights(layer, x))
-    before = out.clone()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        out.copy_(kernel.apply_weights(layer, x))
-
-    weight = layer.weight
-    fresh = _mxfp8_layer(n, k, seed=1)
-    layer.weight, layer.weight_scale = fresh.weight, fresh.weight_scale
-    kernel.process_weights_after_loading(layer)
-    weight.data.copy_(layer.weight.data)
-    layer.weight = weight
-    assert kernel.gemv is first
-
-    graph.replay()
-    assert torch.equal(out, kernel.apply_weights(layer, x))
-    assert not torch.equal(out, before)
-    want = x.double() @ layer.weight.double().t()
-    magnitude = x.double().abs() @ layer.weight.double().abs().t()
-    bound = want.abs() * 2.0**-7 + magnitude * 2.0**-12
-    assert ((out.double() - want).abs() <= bound).all()
-
-    # Weights a reload can no longer pack fail loudly.
-    stale = _mxfp8_layer(n, k, seed=2)
-    stale.weight_scale.data[:32, 0] = 135
-    layer.weight, layer.weight_scale = stale.weight, stale.weight_scale
-    with pytest.raises(RuntimeError, match="no longer fit"):
-        kernel.process_weights_after_loading(layer)
 
 
 @pytest.mark.parametrize(
@@ -430,3 +364,416 @@ def test_deferring_marlin_experts_refuse_unsupported():
     experts._lora_context = object()
     with pytest.raises(NotImplementedError):
         experts.apply(None, torch.empty(1, 8), *[None] * 12, False)  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize(
+    ("capability", "selected_cls", "expected_method_cls", "expected_experts_cls"),
+    [
+        (
+            120,
+            quantization.HummingIndexedExperts,
+            quantization.HummingModelOptNvFp4MoEMethod,
+            quantization.DeferringHummingExperts,
+        ),
+        (
+            120,
+            object,
+            quantization.HummingModelOptNvFp4MoEMethod,
+            object,
+        ),
+        (
+            100,
+            quantization.HummingIndexedExperts,
+            quantization.ModelOptNvFp4FusedMoE,
+            quantization.HummingIndexedExperts,
+        ),
+    ],
+)
+def test_nvfp4_moe_method_upgrades_humming_to_deferring_on_sm120(
+    monkeypatch,
+    capability,
+    selected_cls,
+    expected_method_cls,
+    expected_experts_cls,
+):
+    from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import NvFp4MoeBackend
+    from vllm.model_executor.layers.quantization.modelopt import (
+        ModelOptNvFp4FusedMoE,
+    )
+
+    monkeypatch.setattr(quantization, "current_platform", _platform(capability))
+
+    def fake_init(self, quant_config, moe_config, scale_encoding=None):
+        del quant_config, moe_config, scale_encoding
+        self.nvfp4_backend = NvFp4MoeBackend.HUMMING
+        self.experts_cls = selected_cls
+
+    monkeypatch.setattr(ModelOptNvFp4FusedMoE, "__init__", fake_init)
+    method = quantization.nvfp4_moe_method(
+        quant_config=SimpleNamespace(),  # type: ignore[arg-type]
+        moe=SimpleNamespace(),  # type: ignore[arg-type]
+    )
+    assert type(method) is expected_method_cls
+    assert "ModelOpt" in type(method).__name__
+    assert method.experts_cls is expected_experts_cls
+
+
+@pytest.mark.parametrize(
+    (
+        "capability",
+        "use_a16",
+        "per_token",
+        "env_cfg",
+        "expect_token_schema",
+        "expect_fallback",
+    ),
+    [
+        (120, False, False, None, True, True),
+        (120, False, True, None, True, False),
+        (120, True, False, None, False, True),
+        (120, False, False, '{"ignore": ["experts"]}', False, True),
+        (100, False, False, None, False, True),
+    ],
+)
+def test_sm120_humming_nvfp4_defaults_to_per_token_w4a4(
+    monkeypatch,
+    capability,
+    use_a16,
+    per_token,
+    env_cfg,
+    expect_token_schema,
+    expect_fallback,
+):
+    from vllm.model_executor.layers.fused_moe.oracle import nvfp4 as nvfp4_oracle
+    from vllm.model_executor.layers.quantization.utils import humming as humming_utils
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kNvfp4DynamicToken,
+    )
+
+    monkeypatch.setattr(nvfp4_oracle, "current_platform", _platform(capability))
+    if env_cfg is None:
+        monkeypatch.delenv("VLLM_HUMMING_INPUT_QUANT_CONFIG", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_HUMMING_INPUT_QUANT_CONFIG", env_cfg)
+
+    captured: dict[str, object] = {}
+
+    def fake_convert(
+        layer,
+        *,
+        quant_config,
+        input_schema=None,
+        allow_input_schema_fallback=True,
+    ):
+        del layer, quant_config
+        captured["input_schema"] = input_schema
+        captured["allow_fallback"] = allow_input_schema_fallback
+
+    monkeypatch.setattr(
+        humming_utils, "convert_to_humming_moe_kernel_format", fake_convert
+    )
+    layer = SimpleNamespace(
+        w13_weight=torch.empty(1),
+        w13_weight_scale=torch.empty(1),
+        w13_weight_scale_2=torch.empty(1),
+        w2_weight=torch.empty(1),
+        w2_weight_scale=torch.empty(1),
+        w2_weight_scale_2=torch.empty(1),
+    )
+    nvfp4_oracle.convert_to_nvfp4_moe_kernel_format(
+        nvfp4_backend=nvfp4_oracle.NvFp4MoeBackend.HUMMING,
+        layer=layer,
+        w13=layer.w13_weight,
+        w13_scale=layer.w13_weight_scale,
+        w13_scale_2=layer.w13_weight_scale_2,
+        a13_scale=None,
+        w2=layer.w2_weight,
+        w2_scale=layer.w2_weight_scale,
+        w2_scale_2=layer.w2_weight_scale_2,
+        a2_scale=None,
+        is_act_and_mul=True,
+        use_a16=use_a16,
+        per_token_activation=per_token,
+    )
+    assert captured["allow_fallback"] is expect_fallback
+    if expect_token_schema:
+        expected_schema = humming_utils.quant_key_to_input_schema(kNvfp4DynamicToken)
+        assert captured["input_schema"] == expected_schema
+    else:
+        assert captured["input_schema"] is None
+
+
+def test_modelopt_nvfp4_moe_allows_per_token_humming_on_sm120(monkeypatch):
+    from vllm.config.quantization import QuantizationConfigArgs
+    from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import NvFp4MoeBackend
+    from vllm.model_executor.layers.quantization import modelopt
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kNvfp4DynamicToken,
+    )
+
+    cfg = modelopt.ModelOptNvFp4Config(
+        quant_method="NVFP4",
+        quantization_args=QuantizationConfigArgs(
+            moe={"activation": kNvfp4DynamicToken}
+        ),
+    )
+    monkeypatch.setattr(
+        modelopt,
+        "select_nvfp4_moe_backend",
+        lambda **kwargs: (NvFp4MoeBackend.HUMMING, object),
+    )
+    monkeypatch.setattr(modelopt, "current_platform", _platform(120))
+    method = modelopt.ModelOptNvFp4FusedMoE(cfg, SimpleNamespace())  # type: ignore[arg-type]
+    assert method.per_token_activation is True
+    assert method.nvfp4_backend == NvFp4MoeBackend.HUMMING
+
+    monkeypatch.setattr(modelopt, "current_platform", _platform(100))
+    with pytest.raises(ValueError, match="requires the FlashInfer TRTLLM"):
+        modelopt.ModelOptNvFp4FusedMoE(cfg, SimpleNamespace())  # type: ignore[arg-type]
+
+
+def test_is_mxfp4_backend_supported_and_strict_map():
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+        is_mxfp4_backend_supported,
+        map_mxfp4_backend,
+    )
+
+    assert is_mxfp4_backend_supported("humming") is True
+    assert is_mxfp4_backend_supported("b12x") is True
+    assert is_mxfp4_backend_supported("flashinfer_cutedsl") is False
+    with pytest.raises(ValueError, match="is not supported for MXFP4 MoE"):
+        map_mxfp4_backend("flashinfer_cutedsl")
+
+
+def test_deepseek_v4_mixed_nvfp4_mxfp4_fallback_preserves_moe_config_identity(
+    monkeypatch,
+):
+    from vllm.model_executor.layers.fused_moe import RoutedExperts
+    from vllm.models.deepseek_v41 import quant_config as qcfg_mod
+
+    nvfp4_calls: list[tuple[object, str]] = []
+    mxfp4_calls: list[tuple[object, str]] = []
+
+    def fake_nvfp4(_cfg, moe):
+        nvfp4_calls.append((moe, moe.moe_backend))
+        return SimpleNamespace(moe=moe)
+
+    def fake_mxfp4(moe):
+        mxfp4_calls.append((moe, moe.moe_backend))
+        return SimpleNamespace(moe=moe)
+
+    monkeypatch.setattr(qcfg_mod, "_nvfp4_moe_method", fake_nvfp4)
+    monkeypatch.setattr(qcfg_mod, "_mxfp4_moe_method", fake_mxfp4)
+
+    class _FakeRoutedExperts(RoutedExperts):
+        def __init__(self, moe_backend: str):
+            torch.nn.Module.__init__(self)
+            self.moe_config = SimpleNamespace(moe_backend=moe_backend)
+
+    # Mixed NVFP4 backbone + MXFP4 MTP draft checkpoint.
+    mixed = object.__new__(qcfg_mod.DeepseekV4FP8Config)
+    mixed.ignored_layers = []
+    mixed.packed_modules_mapping = {}
+    mixed.ignored_layers_match_mode = "exact"
+    mixed.weight_block_size = [32, 32]
+    mixed._resolved_expert_dtype = "fp4"
+    mixed._resolved_moe_quant_algo = "NVFP4"
+    mixed._modelopt_ignore = ("mtp.*",)
+    mixed._nvfp4_config = SimpleNamespace()
+
+    # `_is_nvfp4_expert_layer` reads `num_hidden_layers` to map
+    # `layers.{N+k}` -> `mtp.{k}`.
+    monkeypatch.setattr(
+        qcfg_mod,
+        "get_current_vllm_config",
+        lambda: SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_text_config=SimpleNamespace(num_hidden_layers=40)
+            )
+        ),
+    )
+
+    main_layer = _FakeRoutedExperts("flashinfer_cutedsl")
+    mixed.get_quant_method(main_layer, "model.layers.0.ffn.experts")
+    assert nvfp4_calls == [(main_layer.moe_config, "flashinfer_cutedsl")]
+
+    draft_layer = _FakeRoutedExperts("flashinfer_cutedsl")
+    draft_moe_before = draft_layer.moe_config
+    res = mixed.get_quant_method(draft_layer, "model.layers.40.ffn.experts")
+    assert mxfp4_calls == [(draft_moe_before, "auto")]
+    assert res.moe is draft_moe_before
+    assert draft_layer.moe_config.moe_backend == "auto"
+
+    # Pure MXFP4 checkpoint must NOT rewrite unsupported backends.
+    pure_mxfp4 = object.__new__(qcfg_mod.DeepseekV4FP8Config)
+    pure_mxfp4.ignored_layers = []
+    pure_mxfp4.packed_modules_mapping = {}
+    pure_mxfp4.ignored_layers_match_mode = "exact"
+    pure_mxfp4.weight_block_size = [32, 32]
+    pure_mxfp4._resolved_expert_dtype = "fp4"
+    pure_mxfp4._resolved_moe_quant_algo = ""
+    pure_mxfp4._modelopt_ignore = ()
+
+    mxfp4_calls.clear()
+    pure_layer = _FakeRoutedExperts("flashinfer_cutedsl")
+    pure_mxfp4.get_quant_method(pure_layer, "model.layers.0.ffn.experts")
+    assert mxfp4_calls == [(pure_layer.moe_config, "flashinfer_cutedsl")]
+
+
+def test_humming_mxfp4_moe_method_prefers_humming_under_auto_on_sm120(monkeypatch):
+    from vllm.model_executor.layers.fused_moe.oracle import mxfp4 as mxfp4_oracle
+    from vllm.model_executor.layers.quantization import mxfp4 as mxfp4_mod
+    from vllm.utils import import_utils
+
+    seen_backends: list[str] = []
+
+    def fake_select(moe):
+        seen_backends.append(moe.moe_backend)
+        if moe.moe_backend == "humming":
+            return Mxfp4MoeBackend.HUMMING, quantization.HummingIndexedExperts
+        return Mxfp4MoeBackend.DEEPGEMM_MXFP4, object
+
+    monkeypatch.setattr(
+        mxfp4_oracle, "select_deepseek_v4_mxfp4_moe_backend", fake_select
+    )
+    monkeypatch.setattr(mxfp4_mod, "select_deepseek_v4_mxfp4_moe_backend", fake_select)
+    monkeypatch.setattr(mxfp4_mod, "_use_k3_situ_aiter", lambda _moe: False)
+    monkeypatch.setattr(mxfp4_mod, "is_requantization_source", lambda: False)
+    monkeypatch.setattr(import_utils, "has_humming", lambda: True)
+
+    # Under moe_backend="auto", Humming is probed first and upgraded to
+    # DeferringHummingExperts.
+    auto_moe = SimpleNamespace(moe_backend="auto", max_capture_size=None)
+    method = quantization.HummingMxfp4MoEMethod(auto_moe, activation_key=kMxfp8Dynamic)  # type: ignore[arg-type]
+    assert seen_backends == ["humming"]
+    assert auto_moe.moe_backend == "auto"
+    assert method.moe is auto_moe
+    assert method.mxfp4_backend == Mxfp4MoeBackend.HUMMING
+    assert method.experts_cls is quantization.DeferringHummingExperts
+
+    # Explicit non-auto backend skips the Humming probe.
+    seen_backends.clear()
+    explicit_moe = SimpleNamespace(moe_backend="deep_gemm", max_capture_size=None)
+    method2 = quantization.HummingMxfp4MoEMethod(
+        explicit_moe,  # type: ignore[arg-type]
+        activation_key=kMxfp8Dynamic,
+    )
+    assert seen_backends == ["deep_gemm"]
+    assert method2.mxfp4_backend == Mxfp4MoeBackend.DEEPGEMM_MXFP4
+
+    # When Humming probe rejects the config, fall through cleanly to auto selection.
+    seen_backends.clear()
+
+    def rejecting_select(moe):
+        seen_backends.append(moe.moe_backend)
+        if moe.moe_backend == "humming":
+            raise ValueError("humming unsupported")
+        return Mxfp4MoeBackend.MARLIN, object
+
+    monkeypatch.setattr(
+        mxfp4_oracle, "select_deepseek_v4_mxfp4_moe_backend", rejecting_select
+    )
+    monkeypatch.setattr(
+        mxfp4_mod, "select_deepseek_v4_mxfp4_moe_backend", rejecting_select
+    )
+    fallback_moe = SimpleNamespace(moe_backend="auto", max_capture_size=None)
+    method3 = quantization.HummingMxfp4MoEMethod(
+        fallback_moe,  # type: ignore[arg-type]
+        activation_key=kMxfp8Dynamic,
+    )
+    assert seen_backends == ["humming", "auto"]
+    assert method3.mxfp4_backend == Mxfp4MoeBackend.MARLIN
+
+
+@pytest.mark.parametrize(
+    ("spec_moe_backend", "draft_moe_quant_algo", "expected_draft_backend"),
+    [
+        (None, "", "auto"),
+        ("flashinfer_cutedsl", "", "flashinfer_cutedsl"),
+        (None, "NVFP4", "flashinfer_cutedsl"),
+    ],
+)
+def test_dspark_mxfp4_draft_falls_back_from_nvfp4_only_target_moe_backend(
+    monkeypatch,
+    spec_moe_backend,
+    draft_moe_quant_algo,
+    expected_draft_backend,
+):
+    from dataclasses import dataclass
+
+    from vllm.model_executor.models import utils as model_utils
+    from vllm.v1.worker.gpu.spec_decode.dspark import utils as dspark_utils
+
+    @dataclass
+    class _KernelCfg:
+        moe_backend: str = "flashinfer_cutedsl"
+
+    @dataclass
+    class _AttnCfg:
+        use_non_causal: bool = False
+        backend: object = None
+
+    @dataclass
+    class _CacheCfg:
+        cache_dtype: str = "auto"
+
+    @dataclass
+    class _FakeVllmConfig:
+        speculative_config: object
+        parallel_config: object
+        attention_config: _AttnCfg
+        cache_config: _CacheCfg
+        load_config: object
+        kernel_config: _KernelCfg
+        quant_config: object = None
+
+    draft_model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(
+            model_type="deepseek_v41",
+            num_hidden_layers=3,
+            expert_dtype="fp4",
+            quantization_config=(
+                {"moe_quant_algo": draft_moe_quant_algo} if draft_moe_quant_algo else {}
+            ),
+        )
+    )
+
+    class _FakeSpecCfg:
+        def __init__(self):
+            self.draft_model_config = draft_model_config
+            self.attention_backend = None
+            self.draft_parallel_config = SimpleNamespace(tensor_parallel_size=8)
+            self.draft_enable_eplb = False
+            self.kv_cache_dtype = None
+            self.moe_backend = spec_moe_backend
+
+        def apply_draft_overrides(self, cfg):
+            if self.moe_backend is not None:
+                cfg.kernel_config = _KernelCfg(moe_backend=self.moe_backend)
+            return cfg
+
+    fake_vllm_cfg = _FakeVllmConfig(
+        speculative_config=_FakeSpecCfg(),
+        parallel_config=SimpleNamespace(tensor_parallel_size=8),
+        attention_config=_AttnCfg(),
+        cache_config=_CacheCfg(),
+        load_config=SimpleNamespace(load_format="auto"),
+        kernel_config=_KernelCfg(moe_backend="flashinfer_cutedsl"),
+    )
+
+    draft_qcfg = SimpleNamespace(
+        expert_dtype="fp4",
+        moe_quant_algo=draft_moe_quant_algo,
+    )
+    monkeypatch.setattr(dspark_utils, "replace", lambda obj, **kw: _replace_dc(obj, kw))
+    monkeypatch.setattr(dspark_utils, "_get_dspark_parallel_config", lambda p, *_: p)
+    monkeypatch.setattr(dspark_utils, "get_draft_load_config", lambda c: c.load_config)
+    monkeypatch.setattr(model_utils, "get_draft_quant_config", lambda _c: draft_qcfg)
+
+    def _replace_dc(obj, kw):
+        import dataclasses
+
+        return dataclasses.replace(obj, **kw)
+
+    draft_cfg = dspark_utils.build_dspark_draft_vllm_config(fake_vllm_cfg)  # type: ignore[arg-type]
+    assert draft_cfg.kernel_config.moe_backend == expected_draft_backend

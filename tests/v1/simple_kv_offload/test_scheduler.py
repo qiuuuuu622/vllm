@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import itertools
 import logging
 from dataclasses import dataclass
 
@@ -1381,6 +1382,44 @@ def test_lazy_walk_does_not_offload_past_eviction_window() -> None:
         meta = sched.build_connector_meta(make_scheduler_output({}))
         assert not meta.store_gpu_blocks
     gpu_pool.free_blocks(fillers)
+
+
+@pytest.mark.cpu_test
+def test_lazy_walk_widens_for_slow_store_completions() -> None:
+    """Lazy: stores that complete two allocations later widen the walk, so those
+    allocations evict no cached block that CPU lacks."""
+    fix = make_scheduler(num_cpu_blocks=256, num_gpu_blocks=65, lazy=True)
+    sched = fix.scheduler
+    gpu_pool = fix.gpu_block_pool
+    step = sched._target_free // 2
+    cached = [
+        _allocate_gpu_blocks(gpu_pool, make_request(num_blocks=step), step)
+        for _ in range(gpu_pool.get_num_free_blocks() // step)
+    ]
+    for blocks in cached:
+        gpu_pool.free_blocks(blocks)
+
+    cpu_cache = sched.cpu_block_pool.cached_block_hash_to_block
+    pending: list[tuple[int, int]] = []
+    lost: list[int] = []
+    for i in range(24):
+        head = gpu_pool.free_block_queue.iter_blocks_after(None)
+        if i >= 4:
+            lost += [
+                b.block_id
+                for b in itertools.islice(head, step)
+                if b.block_hash is not None
+                and cpu_cache.get_one_block(b.block_hash) is None
+            ]
+        req = make_request(num_blocks=step)
+        gpu_pool.free_blocks(_allocate_gpu_blocks(gpu_pool, req, step))
+        meta = sched.build_connector_meta(make_scheduler_output({}))
+        if meta.store_gpu_blocks:
+            pending.append((i + 2, meta.store_event))
+        for due, event in [p for p in pending if p[0] <= i]:
+            simulate_store_completion(sched, event)
+            pending.remove((due, event))
+    assert not lost
 
 
 # ---------------------------------------------------------------------------
@@ -3514,6 +3553,25 @@ def test_gpu_prefix_hit_refreshes_cpu_mamba_boundary() -> None:
     lru_order = cpu_pool.free_block_queue.get_all_free_blocks()
     assert lru_order[-3:] == [mamba[1], attention[1], attention[0]]
     assert lru_order.index(mamba[0]) < lru_order.index(newer[0])
+
+
+@pytest.mark.parametrize("max_num_batched_tokens", [80, 256])
+def test_dcp_hybrid_coarse_prompt_checkpoint_reaches_cpu(
+    max_num_batched_tokens: int,
+) -> None:
+    """The sliding-window draft group keeps hits on the scheduler block, so
+    the Mamba prompt checkpoint is the last scheduler-block boundary. No chunk
+    ends on it here; the CPU tier still needs that state for a hit."""
+    engine = _make_dcp_hybrid_engine(
+        draft_sliding_window=True, max_num_batched_tokens=max_num_batched_tokens
+    )
+    prompt = list(range(150))
+    boundary = 128
+    assert max_num_batched_tokens // BLOCK_SIZE * BLOCK_SIZE != boundary
+
+    assert _run_engine_request(engine, prompt) == 0
+    assert engine.reset_prefix_cache(reset_connector=False)
+    assert _run_engine_request(engine, prompt + list(range(1000, 1024))) == boundary
 
 
 def test_external_lookup_rejects_misaligned_local_prefix(caplog_vllm) -> None:

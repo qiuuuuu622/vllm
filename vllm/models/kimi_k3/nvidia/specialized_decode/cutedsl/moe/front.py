@@ -209,7 +209,7 @@ class RouteSitu:
         """Exact top16 by threads [0, 256): candidates at or above the 16th largest
         lane-group maximum are compacted and ranked by an unrolled 64-way compare."""
         warp, lane = tid // 32, tid % 32
-        smem = c.utils.SmemAllocator()
+        smem = c.memory.SmemAllocator()
         km = alloc(smem, Uint32, (8, 32))
         cand, dense = (alloc(smem, Uint64, shape) for shape in ((8, 128), 64))
         sig = alloc(smem, c.Float32, 1024)
@@ -541,8 +541,7 @@ class SharedFront:
         return bool(self.plans[batch][5])
 
     def gated(self, batch):
-        """`EARLY_ROUTE` batches: their split-K shared expert runs on the urgent
-        side stream and their tail does not join it (`PreparedMoE.finish`)."""
+        """Use the urgent stream alongside early-released routed experts."""
         return batch in self.early
 
     def shared_expert(self, x, tail):

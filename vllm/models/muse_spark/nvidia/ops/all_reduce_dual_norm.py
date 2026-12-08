@@ -202,7 +202,7 @@ class _AllReduceDualNormKernel:
         if cutlass.const_expr(self.enable_pdl):
             cute.arch.griddepcontrol_launch_dependents()
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         post_slots = smem.allocate_array(Float32, self.cluster_size * self.warps)
         next_slots = smem.allocate_array(Float32, self.cluster_size * self.warps)
 

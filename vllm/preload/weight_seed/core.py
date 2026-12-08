@@ -109,5 +109,5 @@ def get_mover(
     if name == MOONCAKE_BACKEND:
         from vllm.preload.weight_seed.mooncake import MooncakeMover
 
-        return MooncakeMover()
+        return MooncakeMover(device_index=device_index)
     raise ValueError(f"Unknown weight-cache seed backend {name!r}")

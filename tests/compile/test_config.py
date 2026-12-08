@@ -1738,3 +1738,32 @@ def test_combo_kernel_defaults_without_inductor_deterministic_setting():
 
     assert config.inductor_compile_config["combo_kernels"] is True
     assert config.inductor_compile_config["benchmark_combo_kernel"] is True
+
+
+@pytest.mark.parametrize(
+    ("mode", "backend", "should_log"),
+    [
+        (CompilationMode.NONE, "inductor", False),
+        (CompilationMode.STOCK_TORCH_COMPILE, "inductor", False),
+        (CompilationMode.DYNAMO_TRACE_ONCE, "inductor", False),
+        (CompilationMode.VLLM_COMPILE, "eager", False),
+        (CompilationMode.VLLM_COMPILE, "inductor", True),
+    ],
+)
+def test_log_enabled_passes_gated_by_compilation_mode(mode, backend, should_log):
+    config = CompilationConfig(
+        mode=mode,
+        backend=backend,
+        pass_config=PassConfig(fuse_norm_quant=True, fuse_act_quant=True),
+    )
+    with patch("vllm.config.compilation.logger.info_once") as mock_info:
+        config.log_enabled_passes()
+
+    if should_log:
+        mock_info.assert_called_once()
+        args = mock_info.call_args.args
+        assert "Enabled custom fusions" in args[0]
+        assert "norm_quant" in args[1]
+        assert "act_quant" in args[1]
+    else:
+        mock_info.assert_not_called()

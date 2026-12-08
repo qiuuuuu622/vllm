@@ -17,14 +17,33 @@ from vllm.utils.deep_gemm import is_deep_gemm_supported
 from vllm.utils.math_utils import cdiv
 
 
+def _hc_prenorm_block_m() -> int:
+    # DeepGEMM's tf32_hc_prenorm_gemm uses BLOCK_M=128 on SM12x and 64 on SM90/SM100.
+    return (
+        128
+        if current_platform.is_cuda()
+        and current_platform.is_device_capability_family(120)
+        else 64
+    )
+
+
 def compute_mhc_num_splits(input_size: int, num_tokens: int) -> int:
-    return compute_num_split(64, input_size, cdiv(num_tokens, 64))
+    return compute_num_split(64, input_size, cdiv(num_tokens, _hc_prenorm_block_m()))
 
 
 def compute_mhc_pre_num_splits(input_size: int, num_tokens: int) -> int:
     splits = compute_mhc_num_splits(input_size, num_tokens)
-    # Bound both GEMM and fused-normalization specializations during startup.
-    return 1 if splits == 1 else 4 if splits <= 4 else 16
+    # Bound both GEMM and fused-normalization specializations during startup
+    # while keeping 32/64 split-K slices when the SM budget allows.
+    if splits == 1:
+        return 1
+    if splits <= 4:
+        return 4
+    if splits < 32:
+        return 16
+    if splits < 64:
+        return 32
+    return 64
 
 
 class MHCPreNormKernel(VllmJitKernel["MHCPreNormKernel.CompileKey"]):
@@ -57,9 +76,9 @@ class MHCPreNormKernel(VllmJitKernel["MHCPreNormKernel.CompileKey"]):
         extra_splits: Iterable[int] = (),
         **fields,
     ) -> list[CompileKey]:
-        # The split heuristic changes only at 64-token boundaries. Callers that
-        # reach this kernel through another GEMM (the fused post + pre-norm
-        # GEMM) pass the splits that GEMM picks in extra_splits.
+        # The split heuristic changes only at block-M boundaries (multiples of 64).
+        # Callers that reach this kernel through another GEMM (the fused post +
+        # pre-norm GEMM) pass the splits that GEMM picks in extra_splits.
         splits = sorted(
             set(extra_splits)
             | (
@@ -124,7 +143,7 @@ class HCPrenormGemmKernel(VllmJitKernel["HCPrenormGemmKernel.CompileKey"]):
         k: int,
         num_splits: Callable[[int, int], int],
     ) -> list[CompileKey]:
-        # num_splits is the caller's runtime heuristic; it moves every 64 tokens.
+        # num_splits is the caller's runtime heuristic; it moves on 64-token multiples.
         splits = {
             num_splits(k, num_tokens) for num_tokens in range(1, max_tokens + 1, 64)
         }

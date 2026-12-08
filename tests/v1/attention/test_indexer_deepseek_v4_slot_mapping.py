@@ -169,8 +169,8 @@ def test_fused_indexer_decode_metadata(query_lens, padding):
     assert torch.count_nonzero(out_bt[n:tokens, :65]) == 0
     torch.testing.assert_close(indices[:n], expected_req.int(), rtol=0, atol=0)
     torch.testing.assert_close(
-        indices[n:tokens],
-        torch.arange(reqs, reqs + padding, device=device, dtype=torch.int32),
+        indices[n:],
+        torch.arange(reqs, reqs + capacity - n, device=device, dtype=torch.int32),
     )
     assert torch.all(out_lens[:tokens] == 1)
     torch.testing.assert_close(per_req[:reqs], lengths)
@@ -816,3 +816,138 @@ def test_indexer_expanded_block_table_sized_by_decode_tokens():
     )
 
     assert builder.expanded_block_table_buffer.shape == (8, block_table_width)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.skip_global_cleanup
+def test_common_attn_metadata_token_to_req_indices_cached_across_replace(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """`CommonAttentionMetadata.replace(slot_mapping=...)` shares and populates
+    the parent `_token_to_req_indices_cache` so repeated SWA/compressor builders
+    sharing a batch compute the mapping once, while layout changes invalidate it."""
+    import vllm.v1.attention.ops.metadata as meta_ops
+
+    calls = 0
+
+    def fake_compute(query_start_loc, out, num_mapped, num_tokens):
+        nonlocal calls
+        calls += 1
+        lens = query_start_loc[1:] - query_start_loc[:-1]
+        mapped = torch.repeat_interleave(
+            torch.arange(lens.numel(), dtype=torch.int32), lens
+        )
+        out[:num_mapped] = mapped
+        out[num_mapped:num_tokens] = 0
+        return out[:num_tokens]
+
+    monkeypatch.setattr(meta_ops, "compute_token_to_req_indices", fake_compute)
+
+    qsl = torch.tensor([0, 3, 7], dtype=torch.int32)
+    common = CommonAttentionMetadata(
+        query_start_loc=qsl,
+        query_start_loc_cpu=qsl,
+        seq_lens=torch.tensor([3, 4], dtype=torch.int32),
+        num_reqs=2,
+        num_actual_tokens=7,
+        max_query_len=4,
+        max_seq_len=4,
+        block_table_tensor=torch.zeros((2, 1), dtype=torch.int32),
+        slot_mapping=torch.arange(14, dtype=torch.int64),
+    )
+
+    buf0 = torch.empty(16, dtype=torch.int32)
+    buf1 = torch.empty(16, dtype=torch.int32)
+    # Token-parallel SWA builders call `cm.replace(slot_mapping=local_slots)`.
+    cm0 = common.replace(slot_mapping=common.slot_mapping[:7])
+    res0 = cm0.token_to_req_indices(buf0)
+    assert calls == 1
+    assert common._token_to_req_indices_cache is not None
+    assert res0.tolist() == [0, 0, 0, 1, 1, 1, 1]
+
+    # Next builder receives a new shallow copy (or directly uses `common`) -> cache hit.
+    cm1 = common.replace(slot_mapping=common.slot_mapping[7:])
+    res1 = cm1.token_to_req_indices(buf1)
+    res_parent = common.token_to_req_indices(buf1)
+    assert calls == 1
+    assert res1.data_ptr() == res0.data_ptr() == res_parent.data_ptr()
+
+    # Replacing layout fields invalidates the cached mapping and recomputes.
+    qsl2 = torch.tensor([0, 2, 7], dtype=torch.int32)
+    cm_changed = common.replace(query_start_loc=qsl2, query_start_loc_cpu=qsl2)
+    res2 = cm_changed.token_to_req_indices(buf1)
+    assert calls == 2
+    assert res2.tolist() == [0, 0, 1, 1, 1, 1, 1]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.skip_global_cleanup
+def test_sparse_swa_image_visibility_uses_pinned_staging(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """`DeepseekSparseSWAMetadataBuilder._build_image_visibility` uploads span
+    CSR arrays via `UvaBufferPool` staging instead of pageable `torch.tensor`."""
+    import vllm.v1.attention.backends.mla.sparse_swa as swa_mod
+    from vllm.v1.worker.gpu import buffer_utils
+    from vllm.v1.worker.gpu.buffer_utils import UvaBufferPool
+
+    monkeypatch.setattr(swa_mod.current_platform, "device_type", "cpu")
+    monkeypatch.setattr(buffer_utils, "is_uva_available", lambda: False)
+    monkeypatch.setattr(buffer_utils, "is_pin_memory_available", lambda: False)
+    launched: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+
+    class _FakeKernel:
+        def __getitem__(self, grid):
+            def _launch(
+                left_vis,
+                right_vis,
+                span_indptr,
+                span_starts,
+                span_ends,
+                *args,
+                **kwargs,
+            ):
+                launched.append(
+                    (span_indptr.clone(), span_starts.clone(), span_ends.clone())
+                )
+
+            return _launch
+
+    monkeypatch.setattr(swa_mod, "_compute_image_visibility_kernel", _FakeKernel())
+
+    builder = object.__new__(swa_mod.DeepseekSparseSWAMetadataBuilder)
+    builder.max_image_tokens = 16
+    builder.left_visible = torch.zeros(8, dtype=torch.int32)
+    builder.right_visible = torch.zeros(8, dtype=torch.int32)
+    builder.span_indptr = torch.zeros(4, dtype=torch.int32)
+    builder.span_starts = torch.zeros(8, dtype=torch.int32)
+    builder.span_ends = torch.zeros(8, dtype=torch.int32)
+    builder._span_indptr_staging = UvaBufferPool(4, torch.int32)
+    builder._span_starts_staging = UvaBufferPool(8, torch.int32)
+    builder._span_ends_staging = UvaBufferPool(8, torch.int32)
+
+    copy_calls = 0
+    orig_copy = UvaBufferPool.copy_to_gpu
+
+    def spy_copy(self, x, out=None):
+        nonlocal copy_calls
+        copy_calls += 1
+        return orig_copy(self, x, out=out)
+
+    monkeypatch.setattr(UvaBufferPool, "copy_to_gpu", spy_copy)
+
+    builder._build_image_visibility(
+        num_reqs=2,
+        mm_ranges={0: [(1, 4)], 1: [(2, 5), (6, 8)]},
+        num_decode_tokens=0,
+        num_prefill_tokens=8,
+        seq_lens=torch.tensor([4, 8], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 4, 8], dtype=torch.int32),
+        token_to_req_indices=torch.tensor([0, 0, 0, 0, 1, 1, 1, 1], dtype=torch.int32),
+    )
+
+    assert copy_calls == 3
+    assert len(launched) == 1
+    assert builder.span_indptr[:3].tolist() == [0, 1, 3]
+    assert builder.span_starts[:3].tolist() == [1, 2, 6]
+    assert builder.span_ends[:3].tolist() == [4, 5, 8]

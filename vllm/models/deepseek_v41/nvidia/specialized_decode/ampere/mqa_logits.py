@@ -66,9 +66,7 @@ from cutlass import BFloat16, Float32, Int32, Int64, Uint32
 from cutlass.cute.nvgpu import warp
 from cutlass.cute.runtime import make_fake_stream, make_ptr
 
-from vllm.models.common.ops.moe_tail_fusion.primitives import current_cu_stream
-
-from .codecs import (
+from vllm.cute_utils.codecs import (
     e2m1,
     e4m3,
     f32_from_bits,
@@ -77,6 +75,7 @@ from .codecs import (
     store_u32,
     ue8m0,
 )
+from vllm.models.common.ops.moe_tail_fusion.primitives import current_cu_stream
 
 DIM = 128
 KEYS = 64
@@ -279,7 +278,7 @@ class MqaLogits:
         tile_begin = split * per_cta
         tile_end = cutlass.min(tile_begin + per_cta, tiles)
         if tile_begin < tile_end:
-            smem = cutlass.utils.SmemAllocator()
+            smem = cutlass.memory.SmemAllocator()
             storage = smem.allocate(Storage)
             sQ = storage.q.get_tensor(q_layout)
             sK = storage.k.get_tensor(k_layout)

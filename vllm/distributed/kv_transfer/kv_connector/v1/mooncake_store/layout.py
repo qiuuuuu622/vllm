@@ -173,6 +173,10 @@ class StoreLayout:
         """Build Store multi-buffer descriptors for logical chunks."""
         raise NotImplementedError
 
+    def holds_chunk(self, start: int) -> bool:
+        """Whether this rank holds the KV of the Store chunk starting at `start`."""
+        return True
+
 
 @dataclass(frozen=True, slots=True)
 class LayerRangeObjects:
@@ -923,6 +927,70 @@ ATTENTION_STORE_LAYOUTS: dict[KVCacheLayout, type[AttentionStoreLayout]] = {
     KVCacheLayout.LHBNC: HeadMajorStoreLayout,
     KVCacheLayout.BHLNC: HeadMajorStoreLayout,
 }
+
+
+class DcpBlockOwnedStoreLayout(StoreLayout):
+    """Store layout of a DCP-sharded group whose KV interleave is one physical
+    block, so every physical block holds one contiguous token span.
+
+    A logical block of `dcp_size` physical blocks keeps physical block `c` on
+    DCP rank `c`. The owner moves every Store shard of its chunk through
+    `inner`, a layout over one physical block, so keys and payloads equal those
+    of the group without DCP.
+    """
+
+    def __init__(
+        self, inner: AttentionStoreLayout, dcp_size: int, dcp_rank: int
+    ) -> None:
+        if inner.store_chunk_size != inner.block_size:
+            raise ValueError("DCP block ownership needs one Store chunk per block")
+        super().__init__(
+            inner.metadata, inner.block_size * dcp_size, inner.hash_block_size
+        )
+        self.inner = inner
+        self.store_format = inner.store_format
+        self.physical_block_size = inner.block_size
+        self.dcp_size = dcp_size
+        self.dcp_rank = dcp_rank
+
+    @property
+    def local_shard_ids(self) -> tuple[StoreShardId, ...]:
+        return self.inner.local_shard_ids
+
+    def key_for(self, shard_id: StoreShardId, chunk_hash: BlockHash) -> str:
+        return self.inner.key_for(shard_id, chunk_hash)
+
+    def lookup_key_prefixes(
+        self,
+        rank_namespaces: Sequence[RankNamespace],
+    ) -> tuple[str, ...]:
+        return self.inner.lookup_key_prefixes(rank_namespaces)
+
+    def register_kv_caches(
+        self,
+        kv_caches: Sequence[torch.Tensor],
+        num_blocks: int,
+        layer_names: Sequence[str] | None = None,
+    ) -> None:
+        self.inner.register_kv_caches(kv_caches, num_blocks, layer_names)
+
+    def holds_chunk(self, start: int) -> bool:
+        return start // self.physical_block_size % self.dcp_size == self.dcp_rank
+
+    def prepare_values(
+        self,
+        chunks: Sequence[tuple[int, int]],
+        block_ids: list[int],
+        shard_ids: Sequence[StoreShardId],
+    ) -> tuple[list[list[int]], list[list[int]], list[int]]:
+        physical = self.physical_block_size
+        local_chunks: list[tuple[int, int]] = []
+        for start, end in chunks:
+            if not self.holds_chunk(start):
+                raise ValueError("Store chunk is not held by this DCP rank")
+            local_start = start // self.block_size * physical + start % physical
+            local_chunks.append((local_start, local_start + end - start))
+        return self.inner.prepare_values(local_chunks, block_ids, shard_ids)
 
 
 class MambaStoreLayout(TPShardedStoreLayout):

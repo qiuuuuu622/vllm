@@ -202,7 +202,10 @@ class KVConnectorBase_V1(ABC):
         """Whether external hits can complete divergent local hybrid hits.
 
         A capable connector restores lagging recurrent state when the local
-        full-attention group reaches a deeper boundary. Defaults to False.
+        full-attention group reaches a deeper boundary. It must also fill a
+        lagging sliding-window group's window: the load writes every block the
+        request does not share in each group, through the end of the external
+        hit, not only the tokens past the local boundary. Defaults to False.
         """
         return False
 
@@ -714,6 +717,16 @@ class KVConnectorBase_V1(ABC):
         bookkeeping. The default implementation is a no-op.
         """
         return
+
+    def is_lookup_pending(self, request: "Request") -> bool:
+        """Whether `get_num_new_matched_tokens` would return None for this
+        request now, an asynchronous prefix lookup still being in flight.
+
+        The scheduler skips such a request this step, so it takes no share of
+        the step's token budget. Called for every waiting request on each
+        step: must be cheap and free of side effects.
+        """
+        return False
 
     def may_load_async(self, request: "Request") -> bool:
         """Whether `get_num_new_matched_tokens` may return

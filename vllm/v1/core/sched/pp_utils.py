@@ -30,10 +30,14 @@ class PPMicrobatchCap:
             or not config.pp_microbatch_min_tokens
             or not config.enable_chunked_prefill
             or config.disable_chunked_mm_input
-            or scheduler.need_mamba_block_aligned_split
         ):
             return None
-        return cls(scheduler, pp_size, config.pp_microbatch_min_tokens)
+        min_tokens = config.pp_microbatch_min_tokens
+        if scheduler.need_mamba_block_aligned_split:
+            # Non-final chunks end on a Mamba block boundary: a cap below one
+            # block would clip them to nothing.
+            min_tokens = max(min_tokens, scheduler.cache_config.block_size)
+        return cls(scheduler, pp_size, min_tokens)
 
     def apply(self, budget: int) -> int:
         scheduler = self.scheduler

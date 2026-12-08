@@ -125,6 +125,29 @@ llm = LLM(model="meta-llama/Llama-3.1-8B-Instruct", max_num_batched_tokens=16384
 
 See related papers for more details (<https://arxiv.org/pdf/2401.08671> or <https://arxiv.org/pdf/2308.16369>).
 
+For a prefill instance serving mixed cold prompts and cached turns, set
+`--scheduling-policy residual_sjf --residual-sjf-preempt-prefills` to give
+shorter prefills the next chunk budget while retaining resident KV. The policy
+counts individual tokens beyond the local cache hit or known KV transfer.
+Once a request's age since arrival reaches `--residual-sjf-max-wait-ms`
+(default: 10,000 ms), it enters the aged progress lane, which reserves
+`--residual-sjf-aged-budget-fraction` (default: 0.25) of each step's prefill
+budget in shortest-remaining-tokens order while the remaining budget serves the
+SJF express lane for short cached turns and single-chunk resident tails. Unused
+budget flows between lanes so each step stays work-conserving.
+
+### GLM-5.3-Flash Kpool Indexer
+
+GLM-5.3-Flash's compressed sparse attention indexer supports chunked prefill
+boundaries within a pool. The indexer combines tokens from the current chunk
+with that request's cached tail before updating the tail for the next step.
+No extra option is required, and `max_num_batched_tokens` does not need to be
+a multiple of the indexer's pool size. This also applies when decode requests
+leave a prefill budget that is not pool-aligned.
+
+The preceding pool members must already be present in the request's tail
+cache. This path does not reconstruct history omitted by a KV connector.
+
 ## Parallelism Strategies
 
 vLLM supports multiple parallelism strategies that can be combined to optimize performance across different hardware configurations.
@@ -566,3 +589,36 @@ If you observe that GPU utilization is lower than expected, CPU contention may b
 vLLM supports multiple attention backends optimized for different hardware and use cases. The backend is automatically selected based on your GPU architecture, model type, and configuration, but you can also manually specify one for optimal performance.
 
 For detailed information on available backends, their feature support, and how to configure them, see the [Attention Backend Feature Support](../design/attention_backends.md) documentation.
+
+## Kernel Warmup
+
+vLLM warms kernel variants before activating inference-time JIT monitoring. The CuTe DSL monitor preserves compiler options and callable attributes, keeping kernel cache provenance consistent across warmup and inference. Use `--jit-monitor-verbose` to inspect runtime compilation events and `--jit-monitor-mode=error` to enforce warmup coverage.
+
+With `VLLM_CUTE_DSL_AOT_CACHE=1`, workers sharing the same local cache directory coordinate cold builds per cache key. One worker compiles and publishes a reusable entry; other workers load it once ready. Warm hits and distinct keys proceed independently. Workers compile locally when a build cannot be shared or the wait times out. The per-worker cache log reports `waited_hits`, `lock_wait_s`, and `lock_timeouts` when applicable.
+
+## PCIe DMA Ring
+
+On SM120/SM121 PCIe systems, the FlashInfer B12X DMA ring moves large BF16 tensor-parallel collectives with copy engines. Two thresholds select what runs on it:
+
+- `VLLM_AG_RS_PCIE_DMA_MIN_MB=N`: dim-0 reduce-scatters and all-gathers whose gathered size is at least N MiB, that is, sequence-parallel hand-offs and, with one DP rank, sequence-parallel MoE dispatch and combine. They stay BF16 on the wire.
+- `VLLM_ALLREDUCE_INT8_MIN_MB=N`: all-reduces of at least N MiB. The ring reduces in BF16 and forwards the all-gather payload as INT8 with one FP32 scale per 128 values. Each rank materializes the same payload.
+
+The transport prepares its execution plan and bounded replay capacities at startup, including exact model token buckets. Active DBO forwards use owned replay buffers. Sequential forwards replay exact model buckets up to 40 MiB and use the prepared native transport for other sizes. Exact buckets preserve the native ring's reduction order while reducing launch overhead. Collectives share an ordered CUDA transport stream that preserves the caller's current-stream state. This path requires FlashInfer's prepared DMA replay API, including `plan`, `extra_elements`, and `use_eager_replay`. Numerical validation and workload-specific latency/throughput measurements accompany backend selection.
+
+`PcieCollectiveRouter` owns IPC/DMA selection using an explicit
+`TransportContext`: idle execution follows the startup calibration; DBO execution
+uses the configured copy-engine floor. Uniform multi-tensor gathers use
+`UniformAllGather` for aligned byte packing. Preallocated DCP gathers can use
+DMA from 256 KiB when the floor's calibration selects DMA, or during DBO.
+Transport preparation and stream lifetimes remain owned by the communicator.
+
+## Sparse indexer prefill on Blackwell
+
+For DSA models on SM100-family GPUs, set
+`--kernel-config '{"sparse_indexer_topk_backend":"flashinfer"}'` to request
+repeatable top-k sets and ordering in dense-logits prefill for k up to 2048.
+Equal scores prefer smaller sequence-local indices. When the row width exceeds
+k, this path materializes a packed score tensor. The same option selects the
+existing FlashInfer decode backend. On the generic DCP path, local decode
+uses the same tie-breaking selector; each rank orders merged IDs from largest
+to smallest and keeps padding at the end.

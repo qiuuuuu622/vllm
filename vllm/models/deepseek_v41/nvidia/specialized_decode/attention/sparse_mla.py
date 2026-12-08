@@ -383,10 +383,11 @@ class SparseMlaDecode:
         # TRTLLM-gen requires h_q in {64, 128}: zero-pad the query heads.
         padded_heads = output.shape[1]
         if query.shape[1] < padded_heads:
-            padded_query = query.new_zeros(
+            padded_query = query.new_empty(
                 (query.shape[0], padded_heads, query.shape[2])
             )
-            padded_query[:, : query.shape[1], :] = query
+            padded_query[:, : query.shape[1], :].copy_(query)
+            padded_query[:, query.shape[1] :, :].zero_()
             query = padded_query
 
         query_start_loc = swa_metadata.query_start_loc

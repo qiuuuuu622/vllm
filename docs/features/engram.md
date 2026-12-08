@@ -59,6 +59,12 @@ residually into the branch's stream (`hidden + gate * value`); positions that
 take no part in an n-gram (e.g. image spans) are masked so they pass through
 untouched.
 
+The common DeepSeek V4.1 implementation replicates the `wkv` projection on
+each tensor-parallel rank. Each rank computes the complete keys and value
+locally, trading additional projection weights and compute for reduced
+activation communication. Embedding tables retain their configured sharding;
+with sequence parallelism, each rank projects its local tokens.
+
 Engram sits only on the layers listed in the checkpoint. Placement is a
 deliberate hardware-algorithm trade-off: early enough that the backbone is
 relieved from reconstructing static patterns in its first layers, deep enough

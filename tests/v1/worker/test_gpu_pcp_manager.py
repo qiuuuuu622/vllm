@@ -341,9 +341,10 @@ def test_dummy_context_updates_pcp_local_block_tables():
         input_block_tables=local_block_tables,
     )
 
+    # Block 0 is the null block; the dummy context starts after it.
     torch.testing.assert_close(
         local_block_tables[0][:2, :2],
-        torch.tensor([[0, 1], [2, 3]], dtype=torch.int32),
+        torch.tensor([[1, 2], [3, 4]], dtype=torch.int32),
     )
     assert torch.all(global_block_table == -1)
 

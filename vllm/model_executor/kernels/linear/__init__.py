@@ -123,6 +123,7 @@ from vllm.model_executor.kernels.linear.mxfp8.aiter import (
     AiterTritonMxfp8LinearKernel,
 )
 from vllm.model_executor.kernels.linear.mxfp8.b12x import (
+    B12xMxfp8BmmLinearKernel,
     B12xMxfp8LinearKernel,
 )
 from vllm.model_executor.kernels.linear.mxfp8.deep_gemm import (
@@ -319,6 +320,7 @@ def _batch_invariant_fp8_kernel(kernel, config, quantization: str):
 _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
     "b12x": {
         B12xFp8BlockScaledMMKernel,
+        B12xMxfp8BmmLinearKernel,
         B12xMxFp4LinearKernel,
         B12xMxfp8LinearKernel,
         B12xNvFp4LinearKernel,
@@ -1123,8 +1125,19 @@ def init_mxfp8_linear_kernel(
     platform = current_platform._enum
     possible: list[type[Mxfp8LinearKernel]]
     if bmm_batch_size is not None:
+        # Before --linear-backend filtering: a b12x request must not leave a
+        # multi-group layer without the emulation kernel when unsupported.
+        b12x_bmm = (
+            [B12xMxfp8BmmLinearKernel]
+            if bmm_batch_size == 1 or B12xMxfp8BmmLinearKernel.can_implement(config)[0]
+            else []
+        )
         possible = (
-            [DeepGemmMxfp8BmmLinearKernel, EmulationMxfp8LinearKernel]
+            [
+                DeepGemmMxfp8BmmLinearKernel,
+                *b12x_bmm,
+                EmulationMxfp8LinearKernel,
+            ]
             if current_platform.is_cuda()
             else []
         )
@@ -1335,6 +1348,33 @@ def init_wfp8_a16_linear_kernel(
     )
 
 
+def _prioritize_b12x_nvfp4(
+    kernels: list[type[NvFp4LinearKernel]], compute_capability: int | None = None
+) -> list[type[NvFp4LinearKernel]]:
+    """Move FlashInfer b12x directly ahead of FlashInfer CUTLASS on SM120 only.
+
+    SM121 is excluded: b12x was slower than FlashInfer CUTLASS for prefill there.
+    A missing compute capability uses the current device. The input list is not
+    modified.
+    """
+    if compute_capability is None:
+        capability = current_platform.get_device_capability()
+        compute_capability = capability.to_int() if capability is not None else None
+    if (
+        compute_capability != 120
+        or FlashInferB12xNvFp4LinearKernel not in kernels
+        or FlashInferCutlassNvFp4LinearKernel not in kernels
+    ):
+        return kernels
+    kernels = kernels.copy()
+    kernels.remove(FlashInferB12xNvFp4LinearKernel)
+    kernels.insert(
+        kernels.index(FlashInferCutlassNvFp4LinearKernel),
+        FlashInferB12xNvFp4LinearKernel,
+    )
+    return kernels
+
+
 def init_nvfp4_linear_kernel(
     use_a16: bool = False, act_dtype: torch.dtype | None = None
 ) -> NvFp4LinearKernel:
@@ -1424,7 +1464,7 @@ def init_nvfp4_linear_kernel(
 
     # Auto-select from registry (or --linear-backend filtered).
     platform = current_platform._enum
-    possible = list(_POSSIBLE_NVFP4_KERNELS.get(platform, []))
+    possible = _prioritize_b12x_nvfp4(list(_POSSIBLE_NVFP4_KERNELS.get(platform, [])))
     if use_a16:
         possible = [kernel for kernel in possible if kernel in a16_kernels]
 

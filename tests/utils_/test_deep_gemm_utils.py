@@ -71,3 +71,28 @@ def test_deep_gemm_needs_nvcc_12_9(
     _make_exe(nvcc)
     nvcc.write_text(f"#!/bin/sh\necho 'Cuda compilation tools, release {release}'\n")
     assert dg.is_deep_gemm_supported() is supported
+
+
+@pytest.mark.parametrize(
+    "requested,reported,valid",
+    [
+        ((16, 0), None, True),
+        ((32, 4), None, False),
+        ((32, 4), (16, 0), False),
+        ((32, 4), (32, 4), True),
+    ],
+)
+def test_sm120_calibration_checks_loaded_native_policy(
+    monkeypatch, requested, reported, valid
+):
+    from types import SimpleNamespace
+
+    external = SimpleNamespace()
+    if reported is not None:
+        external.get_sm120_fp8_calibration_policy = lambda: reported
+    monkeypatch.setattr(dg, "_import_deep_gemm", lambda: external)
+    if valid:
+        assert dg.get_sm120_fp8_calibration_policy(requested) == reported
+    else:
+        with pytest.raises(RuntimeError, match="loaded DeepGEMM reports"):
+            dg.get_sm120_fp8_calibration_policy(requested)

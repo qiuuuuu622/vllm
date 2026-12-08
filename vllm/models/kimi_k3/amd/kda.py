@@ -1,10 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import math
+from typing import cast
+
 import torch
+import torch.nn.functional as F
 from einops import rearrange
 from torch import nn
 
+import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
@@ -19,6 +24,7 @@ from vllm.model_executor.layers.fusion.quant_activation import (
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
 
@@ -43,6 +49,7 @@ from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
 from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.models.kimi_k3.amd import akr_kda, akr_kda_prefill
 from vllm.models.kimi_k3.amd.kda_metadata import (
     PREFILL_CONV_BLOCK_M,
     KimiK3ROCmKDABackend,
@@ -62,8 +69,10 @@ from vllm.models.kimi_k3.amd.ops.third_party.kda import (
     fused_recurrent_kda,
     fused_recurrent_kda_packed_decode,
 )
+from vllm.platforms import current_platform
 from vllm.third_party.flash_linear_attention.ops.kda import FusedRMSNormGated
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
+from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 
@@ -71,6 +80,10 @@ logger = init_logger(__name__)
 
 
 class KimiK3DeltaAttention(GatedDeltaNetAttention):
+    # Its state slot comes from the aligned state indices, which both parts
+    # of a prefill split across DBO microbatches share.
+    shares_split_prefill_slot = True
+
     def get_attn_backend(self) -> type[AttentionBackend]:
         return KimiK3ROCmKDABackend
 
@@ -91,6 +104,18 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             conv_kernel_size=self.conv_size,
             num_spec=self.num_spec,
         )
+
+    def get_block_stride_alignment(self) -> int | None:
+        base = super().get_block_stride_alignment()
+        if not self.use_aiter_decode or self.aiter_supports_strided_state:
+            return base
+        # AITER's Gluon KDA decode indexes state slots by whole rows
+        # (recurrent_state.stride(0) % head_dim == 0). Aligning packed BLHNC
+        # block strides to one recurrent-state row (512 B for FP32, D=128)
+        # keeps fused spec decode active alongside packed DSA caches.
+        _, recurrent_state_dtype = self.get_state_dtype()
+        row_bytes = self.head_dim * get_dtype_size(recurrent_state_dtype)
+        return math.lcm(base, row_bytes) if base else row_bytes
 
     def get_cache_checkpoint_alignment(self) -> int | None:
         # Only the fused path exports the checkpoint snapshots. AITER's
@@ -169,6 +194,22 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             quant_config=self.quant_config,
             prefix=f"{prefix}.f_b_proj",
         )
+        self._f_b_strided_linear = (
+            isinstance(self.f_b_proj.quant_method, UnquantizedLinearMethod)
+            and self.f_b_proj.bias is None
+            and not self.f_b_proj.gather_output
+        )
+        # f_a is a row-strided slice of the in_proj output. Read it in place
+        # with a strided Triton GEMM when enabled.
+        self.use_strided_f_b = (
+            envs.VLLM_K3_KDA_FB_STRIDED
+            and not envs.VLLM_BATCH_INVARIANT
+            and current_platform.is_rocm()
+            and self._f_b_strided_linear
+        )
+        if self.use_strided_f_b:
+            # Registers the custom op.
+            import vllm.models.kimi_k3.amd.ops.kda_fb_gemm  # noqa: F401
         self.dt_bias = nn.Parameter(
             torch.empty(self.local_projection_size, dtype=torch.float32)
         )
@@ -309,6 +350,9 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             quant_config=self.quant_config,
             prefix=f"{prefix}.o_proj",
         )
+        # amd_kernels kda route: spec-only decode runs f_b + conv + recurrence + norm
+        # in one launch (g1 is then only computed for batches that take the stock path).
+        self._akr_decode = akr_kda.setup(self)
 
         compilation_config = vllm_config.compilation_config
         if prefix in compilation_config.static_forward_context:
@@ -339,6 +383,30 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
     def get_input_quant_key(self) -> QuantKey | None:
         return get_input_quant_key(self.in_proj_qkvgfab)
 
+    def _project_f_b(self, f_a: torch.Tensor) -> torch.Tensor:
+        # f_a is a strided [M, head_dim] slice of projected_qkvgfab. On ROCm,
+        # AITER's gemm_a16w16_asm requires contiguous inputs and launches a
+        # ~5.8 us copy kernel at M==8 and M>=96 across all 69 KDA layers.
+        # F.linear dispatches strided hipBLASLt directly without copying.
+        if (
+            self._f_b_strided_linear
+            and not envs.VLLM_BATCH_INVARIANT
+            and f_a.ndim == 2
+            and not f_a.is_contiguous()
+            and f_a.stride(-1) == 1
+            and (f_a.shape[0] == 8 or f_a.shape[0] >= 96)
+        ):
+            return F.linear(f_a, cast(torch.Tensor, self.f_b_proj.weight))
+        return self.f_b_proj(f_a)[0]
+
+    def _fb_proj(self, f_a: torch.Tensor) -> torch.Tensor:
+        """g1 [1, n, h, d] = f_b(f_a)."""
+        if self.use_strided_f_b:
+            g1 = torch.ops.vllm.kimi_k3_kda_fb_proj(f_a, self.f_b_proj.weight)
+        else:
+            g1 = self._project_f_b(f_a)
+        return rearrange(g1, "n (h d) -> 1 n h d", d=self.head_dim)
+
     def forward(
         self,
         hidden_states: torch.Tensor | QuantizedActivation,
@@ -358,9 +426,10 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         projected = projected_qkvgfab.split(split_sizes, dim=-1)
         mixed_qkv, g_proj_states, f_a, beta = projected[:4]
 
-        g1 = self.f_b_proj(f_a)[0]
+        # akr decode: _forward computes g1 unless the fused decode kernel takes the
+        # batch
+        g1 = None if self._akr_decode else self._fb_proj(f_a)
         beta = beta.unsqueeze(0)
-        g1 = rearrange(g1, "n (h d) -> 1 n h d", d=self.head_dim)
         g2 = rearrange(g_proj_states, "... (h d) -> ... h d", d=self.head_dim)
 
         core_attn_out = torch.empty(
@@ -375,6 +444,8 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             g2=g2,
             beta=beta,
             core_attn_out=core_attn_out,
+            proj=projected_qkvgfab if self._akr_decode else None,
+            f_a=f_a if self._akr_decode else None,
         )
         core_attn_out = rearrange(core_attn_out, "1 n h d -> n (h d)")
         return self.o_proj(core_attn_out)[0]
@@ -383,10 +454,12 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
     def _forward(
         self,
         mixed_qkv: torch.Tensor,
-        g1: torch.Tensor,
+        g1: torch.Tensor | None,
         g2: torch.Tensor,
         beta: torch.Tensor,
         core_attn_out: torch.Tensor,
+        proj: torch.Tensor | None = None,
+        f_a: torch.Tensor | None = None,
     ) -> None:
         forward_context = get_forward_context()
         attn_metadata_raw = forward_context.attn_metadata
@@ -411,7 +484,6 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         num_accepted_tokens = m.num_accepted_tokens
         num_actual_tokens = m.num_actual_tokens
         mixed_qkv = mixed_qkv[:num_actual_tokens]
-        g1 = g1[:, :num_actual_tokens]
         beta = beta[:, :num_actual_tokens]
 
         constant_caches = self.kv_cache
@@ -421,6 +493,28 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         # DS layout stores it that way directly; SD layout needs a transpose.
         if not is_conv_state_dim_first():
             conv_state = conv_state.transpose(-1, -2)
+
+        if g1 is None:
+            # amd_kernels kda route: spec-only decode batch in one launch (f_b included)
+            if (
+                spec_sequence_masks is not None
+                and m.num_prefills == 0
+                and m.num_decodes == 0
+                and proj is not None
+                and akr_kda.run(
+                    self,
+                    proj,
+                    conv_state,
+                    recurrent_state,
+                    m,
+                    num_accepted_tokens,
+                    core_attn_out,
+                )
+            ):
+                return
+            assert f_a is not None
+            g1 = self._fb_proj(f_a)
+        g1 = g1[:, :num_actual_tokens]
 
         # The packed DSA block row gives state slots a fractional-row pitch.
         # Older AITER versions address states by whole rows and cannot take
@@ -616,6 +710,19 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         core_attn_out_non_spec = None
         if mixed_qkv_ns is not None:
             assert g1_ns is not None and beta_ns is not None
+            if m.num_prefills > 0 and akr_kda_prefill.try_prefill(
+                self,
+                m,
+                mixed_qkv_ns,
+                g1_ns,
+                beta_ns,
+                g2,
+                conv_state,
+                recurrent_state,
+                core_attn_out,
+                num_actual_tokens,
+            ):
+                return
             if m.num_prefills > 0:
                 if self._fused_qkv_conv_fn is not None:
                     # One launch (fused qkv) instead of 3

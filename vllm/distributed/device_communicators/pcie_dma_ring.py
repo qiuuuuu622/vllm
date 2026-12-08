@@ -1,0 +1,617 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""PCIe copy-engine ring: reduce-scatter / all-gather and BF16 / INT8 all-reduce."""
+
+import math
+from collections.abc import Callable, Sequence
+from contextlib import ExitStack
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import torch
+import torch.distributed as dist
+from torch.distributed import ProcessGroup
+
+from vllm.distributed.device_communicators.pcie_ipc_envelope import (
+    StrategyCurve,
+    TimerFn,
+    build_env_signature,
+    calibrate_strategy_curve,
+    make_calibration_input,
+    time_cuda_op,
+    time_cuda_op_cudagraph,
+)
+from vllm.logger import init_logger
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu_worker import Worker
+
+logger = init_logger(__name__)
+
+# Above the default compute priority: every ring step needs SMs for its flag and
+# reduce kernels, and at equal priority a compute grid that fills the register
+# file (SM120 sparse MLA prefill) holds them until it drains.
+_RING_STREAM_PRIORITY = -1
+# Startup calibration probes gathered sizes up to here: the ring's lead over
+# NCCL only grows with the bytes.
+_CALIBRATION_MAX_BYTES = 64 << 20
+# Successive probes are about this much larger.
+_CALIBRATION_STEP = 1.25
+SHARDED_OPS = ("all_gather", "reduce_scatter")
+DEFAULT_MAX_BYTES = 256 << 20
+MIN_AUTO_MAX_BYTES = 16 << 20
+DEFAULT_DBO_AG_SUBFLOOR_BYTES = 256 << 10
+
+
+def resolve_pcie_dma_max_bytes(
+    vllm_config: Any | None = None,
+    *,
+    max_mb_override: int = 0,
+) -> int:
+    """Size the PCIe DMA ring byte bound tightly to the workload's peak BF16 tensor.
+
+    When `max_mb_override > 0`, returns `max_mb_override << 20`. Otherwise uses
+    `min(256 MiB, max(16 MiB, next_pow2(max_num_batched_tokens * hidden_size * 2)))`
+    when `vllm_config` exposes both dimensions, falling back to `256 MiB`.
+    """
+    if max_mb_override < 0:
+        raise ValueError(f"VLLM_PCIE_DMA_MAX_MB must be >= 0, got {max_mb_override}")
+    if max_mb_override > 0:
+        return max_mb_override << 20
+    if vllm_config is None:
+        return DEFAULT_MAX_BYTES
+    model_config = getattr(vllm_config, "model_config", None)
+    scheduler_config = getattr(vllm_config, "scheduler_config", None)
+    if model_config is None or scheduler_config is None:
+        return DEFAULT_MAX_BYTES
+    hidden = model_config.get_hidden_size()
+    tokens = getattr(scheduler_config, "max_num_batched_tokens", None)
+    if not hidden or hidden <= 0 or not tokens or tokens <= 0:
+        return DEFAULT_MAX_BYTES
+    peak_bytes = int(tokens) * int(hidden) * 2
+    next_pow2 = 1 << (peak_bytes - 1).bit_length()
+    return min(DEFAULT_MAX_BYTES, max(MIN_AUTO_MAX_BYTES, next_pow2))
+
+
+def resolve_pcie_dma_all_reduce_min_bytes(
+    ar_min_mb: float,
+    legacy_int8_min_mb: int,
+    *,
+    ar_min_mb_is_set: bool = False,
+) -> int:
+    """Resolve PCIe DMA all-reduce minimum bytes from generic and legacy envs."""
+    if ar_min_mb < 0:
+        raise ValueError(f"VLLM_AR_PCIE_DMA_MIN_MB must be >= 0, got {ar_min_mb}")
+    if ar_min_mb > 0:
+        return int(round(ar_min_mb * (1 << 20)))
+    if ar_min_mb_is_set:
+        return 0
+    if legacy_int8_min_mb > 0:
+        return legacy_int8_min_mb << 20
+    return 0
+
+
+def resolve_pcie_dma_dbo_ag_subfloor_bytes(
+    dbo_min_kb: int,
+    sharded_min_bytes: int,
+    *,
+    dbo_min_kb_is_set: bool = False,
+) -> int:
+    """Resolve the DBO all-gather subfloor in bytes for `PcieDmaRing`.
+
+    Under compute-contended DBO on shared-bus PCIe, copy-engine DMA
+    all-gathers outperform SM-contended NCCL below the idle
+    `sharded_min_bytes` floor (e.g. 1 MiB token-parallel SWA window gathers).
+    When `sharded_min_bytes > 0` and `VLLM_AG_PCIE_DMA_DBO_MIN_KB` is unset,
+    defaults to `min(sharded_min_bytes, 256 KiB)`; an explicit
+    `VLLM_AG_PCIE_DMA_DBO_MIN_KB=0` disables the subfloor.
+    """
+    if dbo_min_kb < 0:
+        raise ValueError(f"VLLM_AG_PCIE_DMA_DBO_MIN_KB must be >= 0, got {dbo_min_kb}")
+    if sharded_min_bytes <= 0:
+        return 0
+    if dbo_min_kb > 0:
+        return min(sharded_min_bytes, dbo_min_kb << 10)
+    if dbo_min_kb_is_set:
+        return 0
+    return min(sharded_min_bytes, DEFAULT_DBO_AG_SUBFLOOR_BYTES)
+
+
+def _normalize_ar_codec(ar_codec: str) -> str:
+    raw = (ar_codec or "").strip().lower()
+    if raw in ("bf16", "i8", "i8_ring"):
+        return raw
+    raise ValueError(
+        f"Unsupported PCIe DMA all-reduce codec: {ar_codec!r}. "
+        "Expected 'bf16', 'i8', or 'i8_ring'."
+    )
+
+
+def _normalize_rs_codec(rs_codec: str) -> str:
+    raw = (rs_codec or "").strip().lower()
+    if raw in ("", "bf16"):
+        return ""
+    if raw in ("i8_ring", "i8_a2a"):
+        return raw
+    raise ValueError(
+        f"Unsupported PCIe DMA reduce-scatter codec: {rs_codec!r}. "
+        "Expected '', 'bf16', 'i8_ring', or 'i8_a2a'."
+    )
+
+
+class PcieDmaRing:
+    """Prepared FlashInfer B12X DMA transport for large BF16 collectives.
+
+    Dim-0 all-gather transfers BF16 words on the wire; dim-0 reduce-scatter
+    transfers BF16 by default or block INT8 when `rs_codec` is `"i8_ring"`
+    or `"i8_a2a"`; all-reduce transfers lossless BF16 (`ar_codec="bf16"`) or
+    block INT8 (`ar_codec="i8"` / `"i8_ring"`). A zero minimum disables that use.
+    """
+
+    def __init__(
+        self,
+        group: ProcessGroup,
+        device: torch.device,
+        all_reduce_min_bytes: int,
+        sharded_min_bytes: int,
+        max_bytes: int = DEFAULT_MAX_BYTES,
+        replay_numels: Sequence[int] = (),
+        shard_numels: Sequence[int] = (),
+        rs_codec: str = "",
+        sharded_subfloor_bytes: int = 0,
+        ar_codec: str = "i8",
+    ):
+        self.disabled = True
+        # Op -> where it beats NCCL, by gathered bytes (`calibrate`).
+        self.curves: dict[str, StrategyCurve[str]] = {}
+        self.world_size = dist.get_world_size(group)
+        self.all_reduce_min_bytes = all_reduce_min_bytes
+        self.sharded_min_bytes = sharded_min_bytes
+        self.ar_codec = (
+            _normalize_ar_codec(ar_codec) if all_reduce_min_bytes > 0 else ""
+        )
+        self.rs_codec = _normalize_rs_codec(rs_codec) if sharded_min_bytes > 0 else ""
+        self.max_numel = max_bytes // 2
+        self.runtime = None
+        self._small_replay_numels: frozenset[int] = frozenset()
+        enabled = [b for b in (all_reduce_min_bytes, sharded_min_bytes) if b > 0]
+        if not enabled or min(enabled) > max_bytes:
+            return
+        min_bytes = min(enabled)
+        try:
+            from b12x.comm import pcie
+            from b12x.comm.pcie._dma_preparation import prepared_call
+            from b12x.comm.pcie.pcie_dma import (
+                FP8_QUANT_BLOCK,
+                SUPPORTED_WORLD_SIZES,
+            )
+            from b12x.preparation import PreparationSession
+        except ImportError as e:
+            logger.warning("PCIe DMA ring requires FlashInfer B12X: %s", e)
+            return
+        if self.world_size not in SUPPORTED_WORLD_SIZES or not pcie.is_supported(
+            device
+        ):
+            logger.warning("PCIe DMA ring is unavailable for this GPU group")
+            return
+
+        self.device = device
+        ar_fp8: str | None = (
+            self.ar_codec if self.ar_codec in ("i8", "i8_ring") else None
+        )
+        self.alignment = self.world_size * (FP8_QUANT_BLOCK if ar_fp8 else 8)
+        dma_kwargs: dict[str, Any] = {
+            "exchange_group": group,
+            "device": device,
+            "max_bytes": max_bytes,
+            "fp8": ar_fp8,
+            "stream_priority": _RING_STREAM_PRIORITY,
+        }
+        if self.rs_codec:
+            dma_kwargs["rs_fp8"] = self.rs_codec
+        self.runtime = pcie.DmaAllReduce(**dma_kwargs)
+        self.session = PreparationSession(device=device, autotune=False)
+        query = pcie.query_from_runtime(
+            self.runtime, surface="DmaAllReduce.all_reduce", call={}
+        )
+        self.plan = pcie.plan(query, runtime=self.runtime)
+        prime = torch.zeros(self.alignment, dtype=torch.bfloat16, device=device)
+        prime_out = torch.empty_like(prime)
+        self.prepared = self.session.prepare(
+            (
+                self.plan.request(
+                    name="pcie_dma_ring",
+                    prepare_call=lambda state: prepared_call(
+                        state, inp=prime, out=prime_out
+                    ),
+                ),
+            )
+        )
+        self.runtime.min_bytes = min_bytes
+        exact_sizes = tuple(
+            n
+            for n in replay_numels
+            if all_reduce_min_bytes > 0
+            and all_reduce_min_bytes <= n * 2 <= max_bytes
+            and n % self.alignment == 0
+        )
+        # Exact capacities preserve the native ring's reduction order.
+        self._small_replay_numels = frozenset(
+            n for n in exact_sizes if n * 2 <= (40 << 20)
+        )
+        # Dim-0 reduce-scatter and all-gather replay one graph per covering
+        # shard capacity instead of launching every ring step from the host.
+        shard_align = FP8_QUANT_BLOCK if self.rs_codec else 8
+        shard_min_bytes = (
+            min(sharded_min_bytes, sharded_subfloor_bytes)
+            if sharded_subfloor_bytes > 0
+            else sharded_min_bytes
+        )
+        shard_sizes = tuple(
+            n
+            for n in shard_numels
+            if sharded_min_bytes > 0
+            and shard_min_bytes <= n * self.world_size * 2 <= max_bytes
+            and n % shard_align == 0
+        )
+        with self.session.capture():
+            self.runtime.prepare_eager_replay(
+                torch.bfloat16, plan=self.plan, extra_elements=exact_sizes
+            )
+            if shard_sizes:
+                self.runtime.prepare_sharded_replay(
+                    torch.bfloat16, plan=self.plan, shard_elements=shard_sizes
+                )
+        torch.accelerator.synchronize(device)
+        self.stream = torch.cuda.Stream(device=device, priority=_RING_STREAM_PRIORITY)
+        self.disabled = False
+        ar_label = "BF16" if self.ar_codec in ("", "bf16") else self.ar_codec
+        logger.info_once(
+            "PCIe DMA ring ready (max=%d MiB): %s all-reduce >= %g MiB, %s "
+            "reduce-scatter / BF16 all-gather >= %d MiB "
+            "(DBO AG subfloor=%d KiB; 0 = off)",
+            max_bytes >> 20,
+            ar_label,
+            all_reduce_min_bytes / (1 << 20),
+            self.rs_codec or "BF16",
+            sharded_min_bytes >> 20,
+            sharded_subfloor_bytes >> 10,
+        )
+
+    def should_use(self, inp: torch.Tensor) -> bool:
+        return (
+            not self.disabled
+            and inp.dtype == torch.bfloat16
+            and inp.device == self.device
+            and inp.is_contiguous()
+            and 0 < self.all_reduce_min_bytes <= inp.nbytes <= self.max_numel * 2
+            and inp.numel() % self.alignment == 0
+        )
+
+    def all_reduce(
+        self,
+        inp: torch.Tensor,
+        *,
+        out: torch.Tensor | None = None,
+        use_eager_replay: bool = True,
+    ) -> torch.Tensor:
+        assert self.runtime is not None
+        current = torch.accelerator.current_stream(self.device)
+        eager = not torch.cuda.is_current_stream_capturing()
+        self.stream.wait_stream(current)
+        with torch.cuda.stream(self.stream):
+            if out is None:
+                out = self.runtime.all_reduce(
+                    inp, plan=self.plan, use_eager_replay=use_eager_replay
+                )
+            else:
+                out = self.runtime.all_reduce(
+                    inp, plan=self.plan, out=out, use_eager_replay=use_eager_replay
+                )
+            if eager:
+                inp.record_stream(self.stream)
+        current.wait_stream(self.stream)
+        if eager:
+            out.record_stream(current)
+        return out
+
+    def supports_sharded(
+        self, inp: torch.Tensor, full_numel: int, *, min_bytes: int
+    ) -> bool:
+        """Validate the BF16 word transport independently of routing policy."""
+        return (
+            not self.disabled
+            and inp.dtype == torch.bfloat16
+            and inp.device == self.device
+            and inp.is_contiguous()
+            and self.sharded_min_bytes > 0
+            and 0 < min_bytes <= full_numel * 2 <= self.max_numel * 2
+            and full_numel % (self.world_size * 8) == 0
+        )
+
+    def dispatch_signature(self) -> str:
+        """What decides the sizes the ring takes, for the caches of collectives
+        that time against it."""
+        curves = {op: curve.to_list() for op, curve in sorted(self.curves.items())}
+        sig = f"dma_ring:{self.sharded_min_bytes}:{self.rs_codec}:{curves}"
+        if self.all_reduce_min_bytes > 0:
+            ar_codec = getattr(self, "ar_codec", "")
+            topo = getattr(self.runtime, "topology_mode", "")
+            hier_cap = getattr(self.runtime, "_hier_auto_max_wire_bytes", 0)
+            sig += (
+                f":ar={self.all_reduce_min_bytes}:{ar_codec}:"
+                f"{self.max_numel * 2}:{topo}:{hier_cap}"
+            )
+        return sig
+
+    def calibration_points(self, row_numel: int, max_rows: int) -> list[int]:
+        """Gathered bytes of the dim-0 collectives to time: batches of
+        `row_numel`-wide rows, about `_CALIBRATION_STEP` apart, from
+        `sharded_min_bytes` up to `max_rows` rows."""
+        row_bytes = 2 * row_numel
+        top = min(max_rows * row_bytes, _CALIBRATION_MAX_BYTES, self.max_numel * 2)
+        align = self.world_size * 8
+        points: list[int] = []
+        rows = -(-self.sharded_min_bytes // row_bytes)
+        while (rows := -(-rows // align) * align) * row_bytes <= top:
+            points.append(rows * row_bytes)
+            rows = max(rows + align, int(rows * _CALIBRATION_STEP))
+        return points
+
+    def all_reduce_calibration_points(self, row_numel: int, max_rows: int) -> list[int]:
+        """Payload bytes of the BF16 all-reduces to time: batches of
+        `row_numel`-wide rows, about `_CALIBRATION_STEP` apart, from
+        `all_reduce_min_bytes` up to `max_rows` rows (including the peak)."""
+        if self.all_reduce_min_bytes <= 0 or row_numel <= 0 or max_rows <= 0:
+            return []
+        row_bytes = 2 * row_numel
+        top = min(max_rows * row_bytes, _CALIBRATION_MAX_BYTES, self.max_numel * 2)
+        if top < self.all_reduce_min_bytes:
+            return []
+        align = max(1, int(self.alignment))
+        row_align = align // math.gcd(row_numel, align)
+        points: list[int] = []
+        rows = -(-self.all_reduce_min_bytes // row_bytes)
+        while (rows := -(-rows // row_align) * row_align) * row_bytes <= top:
+            points.append(rows * row_bytes)
+            rows = max(rows + row_align, int(rows * _CALIBRATION_STEP))
+        top_rows = (top // row_bytes // row_align) * row_align
+        top_bytes = top_rows * row_bytes
+        if top_bytes >= self.all_reduce_min_bytes and (
+            not points or top_bytes > points[-1]
+        ):
+            points.append(top_bytes)
+        return points
+
+    def calibrate(
+        self,
+        pynccl_comm: Any,
+        tune_group: ProcessGroup,
+        rank: int,
+        cache_file: Path,
+        row_numel: int,
+        max_rows: int,
+        timer: TimerFn | None = None,
+    ) -> None:
+        """Time the ring against NCCL for dim-0 all-gathers, reduce-scatters,
+        and BF16/INT8 all-reduces of `row_numel`-wide BF16 rows, and dispatch
+        each size to the faster. Collective over `tune_group`, where this is
+        `rank`: rank 0's cache and winners rule."""
+        if self.disabled or (
+            self.sharded_min_bytes <= 0 and self.all_reduce_min_bytes <= 0
+        ):
+            return
+        sharded_points = (
+            self.calibration_points(row_numel, max_rows)
+            if self.sharded_min_bytes > 0
+            else []
+        )
+        ar_points = (
+            self.all_reduce_calibration_points(row_numel, max_rows)
+            if self.all_reduce_min_bytes > 0
+            else []
+        )
+        if not sharded_points and not ar_points:
+            return
+        ws = self.world_size
+        max_bytes_needed = max((*sharded_points, *ar_points))
+        buffers = {
+            "in": make_calibration_input(
+                max_bytes_needed // 2, torch.bfloat16, self.device, rank=rank
+            ),
+            "out": torch.empty(
+                max_bytes_needed // 2, dtype=torch.bfloat16, device=self.device
+            ),
+        }
+
+        def sharded_factory(
+            op: str, backend: str
+        ) -> Callable[[int], Callable[[], Any]]:
+            def make(full_bytes: int) -> Callable[[], Any]:
+                full = full_bytes // 2
+                if op == "all_gather":
+                    inp, out = buffers["in"][: full // ws], buffers["out"][:full]
+                    ring, nccl = self.all_gather, pynccl_comm.all_gather
+                else:
+                    inp, out = buffers["in"][:full], buffers["out"][: full // ws]
+                    ring, nccl = self.reduce_scatter, pynccl_comm.reduce_scatter
+                if backend == "dma_ring":
+                    return lambda: ring(inp, out=out)
+                return lambda: nccl(out, inp)
+
+            return make
+
+        def ar_factory(backend: str) -> Callable[[int], Callable[[], Any]]:
+            def make(full_bytes: int) -> Callable[[], Any]:
+                full = full_bytes // 2
+                inp = buffers["in"][:full].view(-1, row_numel)
+                out = buffers["out"][:full].view(-1, row_numel)
+                if backend == "dma_ring":
+                    return lambda: self.all_reduce(inp, out=out, use_eager_replay=False)
+                return lambda: pynccl_comm.all_reduce(inp, out)
+
+            return make
+
+        env_sig = build_env_signature(self.device, ws, tune_group)
+        curves: dict[str, StrategyCurve[str]] = {}
+        try:
+            if sharded_points:
+                sharded_timer: TimerFn = time_cuda_op if timer is None else timer
+                sharded_key_fields = {
+                    **env_sig,
+                    "rs_codec": self.rs_codec,
+                    "max_bytes": self.max_numel * 2,
+                    "topology_mode": getattr(self.runtime, "topology_mode", ""),
+                    "hier_auto_max_wire_bytes": getattr(
+                        self.runtime, "_hier_auto_max_wire_bytes", 0
+                    ),
+                }
+                for op in SHARDED_OPS:
+                    curve = calibrate_strategy_curve(
+                        op_kind=f"dma_ring_{op}",
+                        points=sharded_points,
+                        candidates={
+                            b: sharded_factory(op, b) for b in ("dma_ring", "nccl")
+                        },
+                        key_fields=sharded_key_fields,
+                        rank=rank,
+                        world_size=ws,
+                        device=self.device,
+                        tune_group=tune_group,
+                        cache_file=cache_file,
+                        timer=sharded_timer,
+                    )
+                    if curve is not None:
+                        curves[op] = curve
+
+            if ar_points:
+                ar_key_fields: dict[str, Any] = {
+                    **env_sig,
+                    "ar_codec": getattr(self, "ar_codec", ""),
+                    "max_bytes": self.max_numel * 2,
+                    "topology_mode": getattr(self.runtime, "topology_mode", ""),
+                    "hier_auto_max_wire_bytes": getattr(
+                        self.runtime, "_hier_auto_max_wire_bytes", 0
+                    ),
+                }
+                if timer is None or timer is time_cuda_op_cudagraph:
+                    ar_key_fields["timing_mode"] = "cudagraph"
+
+                with ExitStack() as stack:
+                    ar_timer: TimerFn
+                    if timer is not None:
+                        ar_timer = timer
+                    else:
+                        capture_stream: torch.cuda.Stream | None = None
+                        if self.device.type == "cuda" and torch.cuda.is_available():
+                            curr = torch.cuda.current_stream(self.device)
+                            if curr == torch.cuda.default_stream(self.device):
+                                capture_stream = torch.cuda.Stream(device=self.device)
+                                capture_stream.wait_stream(curr)
+                            else:
+                                capture_stream = curr
+                            stack.enter_context(torch.cuda.stream(capture_stream))
+
+                        def _cg_timer(
+                            fn: Callable[[], Any],
+                            dev: torch.device,
+                            _stream: torch.cuda.Stream | None = capture_stream,
+                        ) -> float:
+                            if _stream is None:
+                                return time_cuda_op_cudagraph(fn, dev)
+                            return time_cuda_op_cudagraph(
+                                fn, dev, capture_stream=_stream
+                            )
+
+                        ar_timer = _cg_timer
+
+                    ar_curve = calibrate_strategy_curve(
+                        op_kind="dma_ring_all_reduce",
+                        points=ar_points,
+                        candidates={b: ar_factory(b) for b in ("dma_ring", "nccl")},
+                        key_fields=ar_key_fields,
+                        rank=rank,
+                        world_size=ws,
+                        device=self.device,
+                        tune_group=tune_group,
+                        cache_file=cache_file,
+                        timer=ar_timer,
+                    )
+                    if ar_curve is not None:
+                        curves["all_reduce"] = ar_curve
+        finally:
+            buffers.clear()
+        self.curves = curves
+
+    def reduce_scatter(
+        self, inp: torch.Tensor, out: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """Dim-0 BF16 reduce-scatter (BF16 or block-INT8 wire codec)."""
+        assert self.runtime is not None
+        if out is None:
+            out = inp.new_empty((inp.shape[0] // self.world_size, *inp.shape[1:]))
+        return self._run_sharded(self.runtime.reduce_scatter, inp, out)
+
+    def all_gather(
+        self, inp: torch.Tensor, out: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """BF16 dim-0 all-gather."""
+        assert self.runtime is not None
+        if out is None:
+            out = inp.new_empty((inp.shape[0] * self.world_size, *inp.shape[1:]))
+        return self._run_sharded(self.runtime.all_gather, inp, out)
+
+    def _run_sharded(self, op, inp: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+        # On the caller's stream: under DBO that is the comm stream, which already
+        # runs above compute priority. A side stream would need record_stream on
+        # every eager hand-off tensor, and with the host running ahead each freed
+        # block then waits for the ring, growing the reserved pool by gigabytes.
+        op(inp, plan=self.plan, out=out)
+        return out
+
+    def should_use_eager_replay(self, inp: torch.Tensor) -> bool:
+        return inp.numel() in self._small_replay_numels
+
+    def destroy(self) -> None:
+        if self.runtime is not None:
+            self.stream.synchronize()
+            self.runtime.close()
+            self.prepared.close()
+            self.session.close()
+            self.runtime = None
+        self.disabled = True
+
+
+def warmup_pcie_dma_ring(worker: "Worker") -> None:
+    """Calibrate the TP group's DMA ring against NCCL at the model's hidden
+    width, before CUDA graph capture and before the PCIe IPC envelopes, which
+    time against it."""
+    from vllm.distributed.parallel_state import get_tp_group
+    from vllm.model_executor.warmup.flashinfer_autotune_cache import (
+        flashinfer_autotune_root,
+    )
+
+    tp_group = get_tp_group()
+    communicator = tp_group.device_communicator
+    ring = getattr(communicator, "pcie_dma_ring", None)
+    pynccl_comm = getattr(communicator, "pynccl_comm", None)
+    if (
+        ring is None
+        or ring.disabled
+        or not getattr(communicator, "_owns_pcie_dma_ring", False)
+        or pynccl_comm is None
+        or pynccl_comm.disabled
+    ):
+        return
+    tune_dir = flashinfer_autotune_root() / "pcie_ipc"
+    tune_dir.mkdir(parents=True, exist_ok=True)
+    ranks = "-".join(str(rank) for rank in tp_group.ranks)
+    config = worker.vllm_config
+    ring.calibrate(
+        pynccl_comm,
+        tp_group.cpu_group,
+        tp_group.rank_in_group,
+        tune_dir / f"pcie_dma_ring_tp_{ranks}.json",
+        row_numel=config.model_config.get_hidden_size(),
+        max_rows=config.scheduler_config.max_num_batched_tokens,
+    )

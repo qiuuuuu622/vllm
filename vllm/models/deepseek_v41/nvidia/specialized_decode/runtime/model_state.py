@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The model states of the specialized decode and of SM80 and SM90.
+"""The model states of the specialized decode and of SM80, SM90 and SM12x.
 
 `DeepseekV41MetadataGraphModelState` is `DeepseekV41ModelState` plus:
 
@@ -11,7 +11,7 @@
   off to the forward's graph with no eager kernel between them;
 - no replay-start upload for decode steps whose starts are known to be zero.
 
-SM80 and SM90 use it as is. `DeepseekV41SpecializedDecodeModelState` adds
+SM80, SM90 and SM12x use it as is. `DeepseekV41SpecializedDecodeModelState` adds
 the decode executors of the target and of the DSpark draft model, built and
 warmed up once the weights are loaded (the model runner creates the model
 state after loading the target and draft models, and before memory
@@ -104,14 +104,18 @@ class DeepseekV41MetadataGraphModelState(DeepseekV41ModelState):
         # Memory profiling's recordings wrote the builders of its KV cache.
         self.graphs.release()
 
-    def _upload_replay_start(self, values: np.ndarray, num_reqs: int) -> torch.Tensor:
+    def _upload_replay_start(
+        self, values: np.ndarray, num_reqs: int, ubatch_idx: int = 0
+    ) -> torch.Tensor:
         # Decode steps upload only zeros; the capture's zeroing is the only
-        # other writer, and it writes zeros.
+        # other writer, and it writes zeros. Specialized decode runs without
+        # microbatches.
+        assert ubatch_idx == 0
         has_replay = bool(values.any())
         if has_replay or num_reqs > self._zero_replay_starts:
             super()._upload_replay_start(values, num_reqs)
             self._zero_replay_starts = 0 if has_replay else num_reqs
-        return self._replay_start[:num_reqs]
+        return self._replay_start[0][:num_reqs]
 
     def prepare_inputs(
         self, input_batch: InputBatch, req_states: RequestState

@@ -25,6 +25,8 @@ class SimpleCPUOffloadMetadata(KVConnectorMetadata):
     load_event: int = INVALID_JOB_ID
     load_gpu_blocks: list[int] = field(default_factory=list)
     load_cpu_blocks: list[int] = field(default_factory=list)
+    load_ssm_gpu_blocks: list[int] = field(default_factory=list)
+    load_ssm_cpu_blocks: list[int] = field(default_factory=list)
     # Reverse map: load_event->req_ids, for tracking requests with finished load events
     load_event_to_reqs: dict[int, list[str]] = field(default_factory=dict)
 
@@ -32,6 +34,8 @@ class SimpleCPUOffloadMetadata(KVConnectorMetadata):
     store_event: int = INVALID_JOB_ID
     store_gpu_blocks: list[int] = field(default_factory=list)
     store_cpu_blocks: list[int] = field(default_factory=list)
+    store_ssm_gpu_blocks: list[int] = field(default_factory=list)
+    store_ssm_cpu_blocks: list[int] = field(default_factory=list)
 
     # Whether any requests were preempted this step and need flush pending transfers.
     need_flush: bool = False

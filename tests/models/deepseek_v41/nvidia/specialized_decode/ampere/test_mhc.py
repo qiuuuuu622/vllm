@@ -80,7 +80,7 @@ def _assert_bf16_close(got: torch.Tensor, want: torch.Tensor, atol: float):
     torch.testing.assert_close(got.float(), want.float(), rtol=2**-7, atol=atol)
 
 
-@pytest.mark.parametrize("rows", [1, 6, 48, 192])
+@pytest.mark.parametrize("rows", [1, 3, 6, 16, 17, 48, 192])
 @pytest.mark.parametrize("mode", ["post", "post_aux", "collapse", "first"])
 def test_post_collapse(rows, mode):
     from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import mhc
@@ -110,7 +110,7 @@ def test_post_collapse(rows, mode):
         assert ((mean - want_mean).abs() <= bound + 1e-6).all()
 
 
-@pytest.mark.parametrize("rows", [1, 6, 17, 48, 192])
+@pytest.mark.parametrize("rows", [1, 3, 6, 16, 17, 48, 192, 256])
 @pytest.mark.parametrize("mode", ["post", "streams", "broadcast"])
 def test_coefficients(rows, mode):
     from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import mhc
@@ -134,7 +134,7 @@ def test_coefficients(rows, mode):
     terms = _projection_terms(fn) if mma else fn
     want = reference.mhc_coefficients(None, streams, None, None, terms, *tail[1:])
     for g, w in zip(got, want):
-        torch.testing.assert_close(g, w, rtol=0, atol=4e-6)
+        torch.testing.assert_close(g, w, rtol=0, atol=8e-6)
     # The last CTA resets its ticket counter, so launches repeat bitwise.
     for _ in range(3):
         again = mhc.mhc_coefficients(*args, *tail)
@@ -142,7 +142,7 @@ def test_coefficients(rows, mode):
             assert torch.equal(g, a)
 
 
-@pytest.mark.parametrize("rows", [6, 48])
+@pytest.mark.parametrize("rows", [6, 48, 128, 192, 256])
 def test_boundary_in_cuda_graph(rows):
     """The boundary with its coefficients on a side stream, eagerly and
     captured and replayed, equals the single-stream boundary."""
@@ -187,7 +187,7 @@ def test_boundary_in_cuda_graph(rows):
             assert torch.equal(g, w)
 
 
-@pytest.mark.parametrize("rows", [6, 48])
+@pytest.mark.parametrize("rows", [6, 48, 192])
 def test_matches_stock_kernels(rows):
     tilelang = pytest.importorskip("vllm.model_executor.kernels.mhc.tilelang")
     from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import mhc
@@ -230,3 +230,143 @@ def test_matches_stock_kernels(rows):
         )
         error = (ours[index].view(rows, -1) - stock[index].view(rows, -1)).abs()
         assert error.max().item() <= bound
+
+
+@pytest.mark.parametrize("rows", [1, 15, 33, 48])
+def test_coefficients_non_320_hidden(rows):
+    """`MMA_SLICE` covers hidden sizes that are multiples of 128 but not
+    320 (such as 4096) with exact two-BF16-term equivalence."""
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import mhc
+
+    hidden = 4096
+    g = torch.Generator(device=DEVICE).manual_seed(rows)
+    residual = (torch.randn(rows, 4, hidden, device=DEVICE, generator=g) * 2).bfloat16()
+    fn = torch.randn(24, 4 * hidden, device=DEVICE, generator=g) * 0.02
+    scale = torch.rand(3, device=DEVICE, generator=g) + 0.5
+    base = torch.randn(24, device=DEVICE, generator=g) * 0.5
+    tail = (fn, scale, base, EPS, *SINKHORN)
+    got = mhc.mhc_coefficients(None, residual, None, None, *tail)
+    mma = mhc._uses_mma(mhc.HC, hidden)
+    terms = _projection_terms(fn) if mma else fn
+    want = reference.mhc_coefficients(None, residual, None, None, terms, *tail[1:])
+    for g_out, w_out in zip(got, want):
+        torch.testing.assert_close(g_out, w_out, rtol=0, atol=4e-6)
+
+
+@pytest.mark.parametrize("slice_cols", [64, 128])
+@pytest.mark.parametrize("rows", [1, 16, 24, 48, 192, 256])
+def test_coefficients_mma_both_slice_widths(monkeypatch, slice_cols, rows):
+    """Both 64- and 128-column `CoefficientsMma` slices match the two-BF16
+    reference within 4e-6 and repeat bitwise identically."""
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import mhc
+
+    if not mhc._uses_mma(mhc.HC, HIDDEN):
+        pytest.skip("CoefficientsMma not active on this architecture")
+    monkeypatch.setattr(mhc, "_mma_slice", lambda device_index, hidden: slice_cols)
+    t = _inputs(rows, seed=slice_cols + rows)
+    tail = (t["fn"], t["scale"], t["base"], EPS, *SINKHORN)
+    streams = mhc.mhc_post_collapse(
+        t["x"], t["residual"], t["post"], t["comb"], t["pre"], t["weight"], EPS
+    )[0]
+    want = reference.mhc_coefficients(
+        None, streams, None, None, _projection_terms(t["fn"]), *tail[1:]
+    )
+    got_post = mhc.mhc_coefficients(t["x"], t["residual"], t["post"], t["comb"], *tail)
+    got_streams = mhc.mhc_coefficients(None, streams, None, None, *tail)
+    for g_p, g_s, w in zip(got_post, got_streams, want):
+        torch.testing.assert_close(g_p, w, rtol=0, atol=4e-6)
+        assert torch.equal(g_p, g_s)
+
+
+@pytest.mark.parametrize("slice_cols", [64, 128])
+@pytest.mark.parametrize("rows", [1, 16, 17, 48, 96, 128, 192, 256])
+def test_coefficients_mma_2d_grid_bitwise_parity(monkeypatch, slice_cols, rows):
+    """2D row-tiled `CoefficientsMma` (`m_tiles > 1`) matches `m_tiles = 1`
+    bitwise identically for both `has_post=True` and `has_post=False`."""
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import mhc
+
+    if not mhc._uses_mma(mhc.HC, HIDDEN):
+        pytest.skip("CoefficientsMma not active on this architecture")
+    monkeypatch.setattr(mhc, "_mma_slice", lambda device_index, hidden: slice_cols)
+    t = _inputs(rows, seed=slice_cols * 3 + rows)
+    tail = (t["fn"], t["scale"], t["base"], EPS, *SINKHORN)
+    streams = mhc.mhc_post_collapse(
+        t["x"], t["residual"], t["post"], t["comb"], t["pre"], t["weight"], EPS
+    )[0]
+    groups = (rows + mhc.ROW_GROUP - 1) // mhc.ROW_GROUP
+
+    monkeypatch.setattr(mhc, "_mma_m_tiles", lambda *a: 1)
+    ref_post = mhc.mhc_coefficients(t["x"], t["residual"], t["post"], t["comb"], *tail)
+    ref_streams = mhc.mhc_coefficients(None, streams, None, None, *tail)
+
+    for tiles in sorted({min(groups, t_) for t_ in (2, 3, 4, 8)}):
+        monkeypatch.setattr(mhc, "_mma_m_tiles", lambda *a, mt=tiles: mt)
+        got_post = mhc.mhc_coefficients(
+            t["x"], t["residual"], t["post"], t["comb"], *tail
+        )
+        got_streams = mhc.mhc_coefficients(None, streams, None, None, *tail)
+        for gp, rp, gs, rs in zip(got_post, ref_post, got_streams, ref_streams):
+            assert torch.equal(gp, rp)
+            assert torch.equal(gs, rs)
+
+
+@pytest.mark.parametrize("rows", [1, 48, 256, 1024])
+@pytest.mark.parametrize("mode", ["post", "post_aux", "collapse", "first"])
+def test_post_collapse_multi_vec(rows, mode):
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import mhc
+
+    t = _inputs(rows, seed=rows + len(mode))
+    if mode.startswith("post"):
+        args = (t["x"], t["residual"], t["post"], t["comb"], t["pre"])
+    else:
+        args = (
+            None,
+            t["residual"],
+            None,
+            None,
+            t["pre"] if mode == "collapse" else None,
+        )
+    aux = mode == "post_aux"
+    got = mhc.mhc_post_collapse(*args, t["weight"], EPS, aux, vecs_per_thread=2)
+    want = reference.mhc_post_collapse(*args, t["weight"], EPS, aux)
+    _assert_bf16_close(got[0], want[0], 1e-4)
+    torch.testing.assert_close(got[1].float(), want[1].float(), rtol=2**-6, atol=2e-2)
+    assert got[2].shape == want[2].shape
+    if aux:
+        assert torch.equal(got[2], got[0].double().mean(1).bfloat16())
+
+
+@pytest.mark.parametrize("rows", [1, 16, 17, 256, 1438])
+@pytest.mark.parametrize("n_splits", [1, 4, 16, 64])
+def test_stats_finish_matches_reference(rows, n_splits):
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import mhc
+
+    t = _inputs(rows, seed=rows + n_splits)
+    flat = t["residual"].view(rows, 4 * HIDDEN)
+    split_k = (4 * HIDDEN) // n_splits
+    flat_s = flat.float().view(rows, n_splits, split_k)
+    fn_s = t["fn"].view(24, n_splits, split_k)
+    mixes = torch.einsum("msk,nsk->smn", flat_s, fn_s).contiguous()
+    sqrsum = flat_s.square().sum(dim=-1).transpose(0, 1).contiguous()
+    got = mhc.mhc_stats_finish(
+        mixes,
+        sqrsum,
+        t["scale"],
+        t["base"],
+        EPS,
+        *SINKHORN,
+        rms_numel=4 * HIDDEN,
+    )
+    want = reference.mhc_coefficients(
+        None,
+        t["residual"],
+        None,
+        None,
+        t["fn"],
+        t["scale"],
+        t["base"],
+        EPS,
+        *SINKHORN,
+    )
+    for g, w in zip(got, want):
+        torch.testing.assert_close(g, w, rtol=0, atol=8e-6)

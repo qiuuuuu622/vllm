@@ -18,6 +18,7 @@ Every other GPU gets the stock methods.
 
 from __future__ import annotations
 
+import copy
 import functools
 from typing import TYPE_CHECKING, Any
 
@@ -26,17 +27,25 @@ import torch
 from vllm.config import get_current_vllm_config
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
+from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
+    HummingIndexedExperts,
+)
 from vllm.model_executor.layers.fused_moe.experts.marlin_moe import (
     MarlinExperts,
     fused_marlin_moe,
 )
 from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
+from vllm.model_executor.layers.quantization.modelopt import (
+    ModelOptNvFp4Config,
+    ModelOptNvFp4FusedMoE,
+)
 from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kMxfp8Dynamic,
 )
+from vllm.model_executor.utils import is_weights_pre_processed
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
 
@@ -46,6 +55,7 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
     from vllm.model_executor.layers.fused_moe.modular_kernel import (
         ExpertTokensMetadata,
+        FusedMoEExperts,
     )
     from vllm.model_executor.layers.quantization.modelopt import ModelOptLinearMethod
 
@@ -72,8 +82,8 @@ def mxfp8_linear_as_bf16() -> bool:
 
 
 # Decode steps of at most this many rows run the MXFP8 linear layers on the
-# FP8 GEMV kernel (``specialized_decode/ampere/gemv.py``), which reads the FP8
-# weights, half the bytes of the BF16 copy. Larger steps and prefill keep
+# FP8 GEMV (`model_executor/kernels/linear/decode_gemv.py`), which reads the
+# FP8 weights, half the bytes of the BF16 copy. Larger steps and prefill keep
 # cuBLAS on the BF16 copy. On H100 at TP8 a layer's dense GEMMs take 0.65x
 # cuBLAS's time at 6 rows, 0.71x at 12 and 0.77x at 24, and about the same
 # time at 48. The packed copy costs N x K bytes per layer (about 29 MB per
@@ -81,32 +91,17 @@ def mxfp8_linear_as_bf16() -> bool:
 GEMV_MAX_ROWS = 24
 
 
-def pack_for_gemv(
-    weight: torch.Tensor, scales: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """The GEMV kernel's copy of an MXFP8 weight `[N, K]` with row-expanded
-    UE8M0 scales `[N, K / 32]`, or None for a weight it cannot take: a
-    shape that is not whole 32 x 32 blocks, scales that differ within a block's
-    rows, or a scale above `2^7`."""
-    from .specialized_decode.ampere.gemv import GROUP, MAX_SCALE_CODE, pack_weight
-
-    n, k = weight.shape
-    if weight.element_size() != 1 or n % GROUP or k % GROUP:
-        return None
-    codes = scales[:n, : k // GROUP].contiguous().view(torch.uint8)
-    blocks = codes.view(n // GROUP, GROUP, k // GROUP)
-    if not torch.equal(blocks, blocks[:, :1].expand_as(blocks)):
-        return None
-    if int(codes.max()) > MAX_SCALE_CODE:
-        return None
-    return pack_weight(weight, codes)
-
-
 @functools.cache
 def bf16_mxfp8_linear_method_cls() -> type[ModelOptLinearMethod]:
     """`ModelOptLinearMethod` with the MXFP8 weights dequantized to BF16 at
     load (the emulation kernel) instead of the platform's MXFP8 kernel, and
     decode steps of at most `GEMV_MAX_ROWS` rows on the FP8 GEMV kernel."""
+    from vllm.model_executor.kernels.linear.decode_gemv import (
+        DecodeGemvPolicy,
+        apply_decode_gemv,
+        attach_decode_gemv,
+        restore_decode_gemv,
+    )
     from vllm.model_executor.kernels.linear.mxfp8.emulation import (
         EmulationMxfp8LinearKernel,
     )
@@ -117,43 +112,28 @@ def bf16_mxfp8_linear_method_cls() -> type[ModelOptLinearMethod]:
         ModelOptLinearMethod,
     )
 
-    from .specialized_decode.ampere.gemv import mxfp8_gemv
+    policy = DecodeGemvPolicy(max_rows=GEMV_MAX_ROWS)
 
     class DecodeGemvMxfp8LinearKernel(EmulationMxfp8LinearKernel):
         """BF16 cuBLAS on the weights dequantized at load, and the FP8 GEMV
         on a packed copy of the FP8 weights for small decode steps."""
 
-        # The packed weights, their scale factors and their own ticket
-        # counters (one per 16 rows; projections of one layer run on several
-        # streams at once), or None when the GEMV cannot take the weight.
-        gemv: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        def restore_pre_processed_weights(self, layer: torch.nn.Module) -> None:
+            if self.config.bmm_batch_size is None:
+                restore_decode_gemv(layer, policy, super().apply_weights)
 
         def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+            if is_weights_pre_processed():
+                self.restore_pre_processed_weights(layer)
+                return
             weight, scales = layer.weight, layer.weight_scale
             assert isinstance(weight, torch.Tensor)
             assert isinstance(scales, torch.Tensor)
-            packed = None
             if self.config.bmm_batch_size is None:
-                packed = pack_for_gemv(weight.data, scales.data)
-            super().process_weights_after_loading(layer)
-            if self.gemv is not None:
-                # A reload of the weights (reload_weights, a weight update in
-                # RL) runs this again, and captured CUDA graphs read the first
-                # packed copy by its address: write the new one into it. (A
-                # reload in the kernel's own format copies only the layer's
-                # parameters and leaves the packed copy as it was.)
-                if packed is None:
-                    raise RuntimeError(
-                        "reloaded MXFP8 weights no longer fit the FP8 GEMV"
-                    )
-                self.gemv[0].copy_(packed[0])
-                self.gemv[1].copy_(packed[1])
-            elif packed is not None:
-                blocks, factors = packed
-                counters = torch.zeros(
-                    blocks.shape[0], dtype=torch.int32, device=blocks.device
+                attach_decode_gemv(
+                    layer, weight.data, scales.data, policy, super().apply_weights
                 )
-                self.gemv = (blocks, factors, counters)
+            super().process_weights_after_loading(layer)
 
         def apply_weights(
             self,
@@ -161,18 +141,8 @@ def bf16_mxfp8_linear_method_cls() -> type[ModelOptLinearMethod]:
             x: torch.Tensor,
             bias: torch.Tensor | None = None,
         ) -> torch.Tensor:
-            if (
-                self.gemv is not None
-                and bias is None
-                and x.dim() == 2
-                and 0 < x.shape[0] <= GEMV_MAX_ROWS
-                and x.dtype == torch.bfloat16
-                and x.stride(1) == 1
-                and x.stride(0) % 8 == 0
-                and x.data_ptr() % 16 == 0
-            ):
-                blocks, factors, counters = self.gemv
-                return mxfp8_gemv(x, blocks, factors, counters=counters)
+            if bias is None and (out := apply_decode_gemv(layer, x)) is not None:
+                return out
             return super().apply_weights(layer, x, bias)
 
     class BF16Mxfp8LinearMethod(ModelOptLinearMethod):
@@ -330,6 +300,156 @@ class DeferringMarlinExperts(MarlinExperts):
         )
 
 
+class DeferringHummingExperts(HummingIndexedExperts):
+    """Humming's indexed experts that can leave the top-k reduction to the
+    next mHC boundary's all-reduce on SM12x, FlashInfer's PCIe IPC
+    all-reduce with the MoE output formed in it (`ops/mhc.py`,
+    `moe_all_reduce`): when the layer's config defers a call, the GEMM2 rows,
+    one per route and unweighted, go to the boundary with the routing weights
+    and ids, and the all-reduce weights, sums and adds the shared output. The
+    rows are in route order (`DeferringMarlinExperts`)."""
+
+    route_index: torch.Tensor | None = None
+    # TopkAlign and moe_align finish writing the routing before any dependent
+    # launches, so each Humming kernel (input processing, GEMM1, activation,
+    # GEMM2) can start during its producer's tail.
+    use_pdl = True
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        """Take the deferred calls' row index, outside any CUDA graph."""
+        super().process_weights_after_loading(layer)
+        if self.moe_config.use_deferred_moe_finalize:
+            max_num_tokens = self.moe_config.defer_moe_finalize_max_num_tokens
+            assert max_num_tokens > 0
+            self.route_index = _identity_index(
+                torch.device(self.moe_config.device),
+                max_num_tokens * self.moe_config.experts_per_token,
+            )
+
+    def apply(
+        self,
+        output: torch.Tensor,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        activation: MoEActivation,
+        global_num_experts: int,
+        expert_map: torch.Tensor | None,
+        a1q_scale: torch.Tensor | None,
+        a2_scale: torch.Tensor | None,
+        workspace13: torch.Tensor,
+        workspace2: torch.Tensor,
+        expert_tokens_meta: ExpertTokensMetadata | None,
+        apply_router_weight_on_input: bool,
+        a1q_scale2: torch.Tensor | None = None,
+    ) -> UnfinalizedMoEOutput | None:
+        # The layer routes the output by the same answer, so a call it defers
+        # must defer.
+        if not self.moe_config.should_defer_moe_finalize(hidden_states.shape[0]):
+            super().apply(
+                output,
+                hidden_states,
+                w1,
+                w2,
+                topk_weights,
+                topk_ids,
+                activation,
+                global_num_experts,
+                expert_map,
+                a1q_scale,
+                a2_scale,
+                workspace13,
+                workspace2,
+                expert_tokens_meta,
+                apply_router_weight_on_input,
+                a1q_scale2=a1q_scale2,
+            )
+            return None
+        if expert_map is not None or apply_router_weight_on_input:
+            raise NotImplementedError(
+                "A deferred Humming call takes no expert map or router weights "
+                "on the input."
+            )
+        assert self.route_index is not None
+        routes = self.routes(
+            hidden_states,
+            w1,
+            w2,
+            topk_ids,
+            activation,
+            expert_map,
+            a1q_scale,
+            workspace13,
+            workspace2,
+            expert_tokens_meta,
+            apply_router_weight_on_input,
+            a1q_scale2=a1q_scale2,
+        )
+        num_routes = topk_ids.numel()
+        return UnfinalizedMoEOutput(
+            gemm2_permuted=routes.view(num_routes, -1),
+            expert_weights=topk_weights,
+            expanded_idx_to_permuted_idx=self.route_index[:num_routes].view_as(
+                topk_ids
+            ),
+            route_major=True,
+            route_ids=topk_ids,
+        )
+
+
+class HummingMxfp4MoEMethod(Mxfp4MoEMethod):
+    """The MXFP4 routed experts on SM12x: prefer Humming's indexed experts
+    (`DeferringHummingExperts`) under `moe_backend="auto"` so SM12x MXFP4 layers
+    (including MTP/DSpark draft layers) run native MXFP8 W4A8 with deferred
+    top-k finalize instead of falling through to `DeepGemmFP4Experts`."""
+
+    def __init__(self, moe: FusedMoEConfig, activation_key: QuantKey | None = None):
+        super().__init__(moe, activation_key=activation_key)
+        if self.experts_cls is HummingIndexedExperts:
+            self.experts_cls = DeferringHummingExperts
+
+    def _select_backend(
+        self,
+    ) -> tuple[Mxfp4MoeBackend, type[FusedMoEExperts] | None]:
+        if self.moe.moe_backend == "auto":
+            from vllm.utils.import_utils import has_humming
+
+            if has_humming():
+                from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+                    select_deepseek_v4_mxfp4_moe_backend,
+                )
+
+                probe_moe = copy.copy(self.moe)
+                probe_moe.moe_backend = "humming"
+                try:
+                    return select_deepseek_v4_mxfp4_moe_backend(probe_moe)
+                except ValueError:
+                    pass
+        return super()._select_backend()
+
+
+class HummingModelOptNvFp4MoEMethod(ModelOptNvFp4FusedMoE):
+    """The NVFP4 routed experts on SM12x: when Humming's indexed experts are
+    selected, upgrade to `DeferringHummingExperts` so top-k finalize and
+    shared-expert add fuse into the next mHC boundary's all-reduce.
+
+    The class name MUST contain ``"ModelOpt"`` because
+    ``RoutedExperts.weight_loader`` dispatches ModelOpt NVFP4 scale loading via
+    ``"ModelOpt" in base_quant_method.__class__.__name__``."""
+
+    def __init__(
+        self,
+        quant_config: ModelOptNvFp4Config,
+        moe_config: FusedMoEConfig,
+        scale_encoding: str | None = None,
+    ) -> None:
+        super().__init__(quant_config, moe_config, scale_encoding=scale_encoding)
+        if self.experts_cls is HummingIndexedExperts:
+            self.experts_cls = DeferringHummingExperts
+
+
 class MarlinMxfp4MoEMethod(Mxfp4MoEMethod):
     """The MXFP4 routed experts on SM80 and SM90: with the Marlin backend, the
     per-rank intermediate size is padded to a multiple of 64 instead of 128.
@@ -375,12 +495,25 @@ class MarlinMxfp4MoEMethod(Mxfp4MoEMethod):
 
 def mxfp4_moe_method(moe: FusedMoEConfig) -> Mxfp4MoEMethod:
     """The method of the MXFP4 routed experts: `MarlinMxfp4MoEMethod`
-    on A100 (SM80) and H100 (SM90), the stock method elsewhere, with the
-    checkpoint's MXFP8 activation."""
-    method_cls = (
-        MarlinMxfp4MoEMethod
-        if current_platform.is_device_capability(80)
-        or current_platform.is_device_capability(90)
-        else Mxfp4MoEMethod
-    )
+    on A100 (SM80) and H100 (SM90), `HummingMxfp4MoEMethod` on SM12x, the
+    stock method elsewhere, with the checkpoint's MXFP8 activation."""
+    method_cls: type[Mxfp4MoEMethod] = Mxfp4MoEMethod
+    if current_platform.is_device_capability(
+        80
+    ) or current_platform.is_device_capability(90):
+        method_cls = MarlinMxfp4MoEMethod
+    elif current_platform.is_device_capability_family(120):
+        method_cls = HummingMxfp4MoEMethod
     return method_cls(moe, activation_key=kMxfp8Dynamic)
+
+
+def nvfp4_moe_method(
+    quant_config: ModelOptNvFp4Config,
+    moe: FusedMoEConfig,
+) -> ModelOptNvFp4FusedMoE:
+    """The method of the NVFP4 routed experts: `HummingModelOptNvFp4MoEMethod`
+    on SM12x (upgrading `HummingIndexedExperts` to `DeferringHummingExperts`),
+    the stock `ModelOptNvFp4FusedMoE` elsewhere."""
+    if current_platform.is_device_capability_family(120):
+        return HummingModelOptNvFp4MoEMethod(quant_config=quant_config, moe_config=moe)
+    return ModelOptNvFp4FusedMoE(quant_config=quant_config, moe_config=moe)

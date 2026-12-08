@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, cast
 
 import torch
 
+from vllm import envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import get_current_vllm_config
 from vllm.distributed import (
@@ -27,8 +28,16 @@ from vllm.model_executor.layers.fused_moe.runner.moe_runner import (
     _resolve_layer_name,
     get_layer_from_name,
 )
+from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
+    SharedExpertsInput,
+)
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.quantization.online.fp8 import Fp8PtpcOnlineLinearMethod
 from vllm.model_executor.layers.quantization.online.mxfp4 import Mxfp4OnlineLinearMethod
+from vllm.models.kimi_k3.amd import akr_moe
+from vllm.models.kimi_k3.amd.ops import latent_norm_up_proj  # noqa: F401
+from vllm.models.kimi_k3.amd.ops.lamport_ar_rmsnorm import maybe_lamport_ar_rmsnorm
 from vllm.utils.torch_utils import direct_register_custom_op
 
 if TYPE_CHECKING:
@@ -85,8 +94,19 @@ class ROCmLatentMoERunner(MoERunner):
                 "falling back to the replicated up-projection.",
                 scope="global",
             )
+        norm = getattr(transform, "norm", None)
+        self._fuse_norm_up_proj = (
+            self._tail_shardable
+            and envs.VLLM_K3_LATENT_NORM_UP_PROJ
+            and not envs.VLLM_BATCH_INVARIANT
+            and type(norm) is RMSNorm
+            and norm.has_weight
+            and norm.variance_size_override is None
+        )
         self._logged_sharded_tail = False
         self._quantized_routed_input: bool | None = None
+        self._akr_tail = None
+        self._akr_defer_final = False
 
     def _shard_up_proj_tail(
         self,
@@ -106,9 +126,10 @@ class ROCmLatentMoERunner(MoERunner):
         transform = self.routed_output_transform
         assert transform is not None
 
-        latent = tensor_model_parallel_all_reduce(fused_output)
-        if transform.norm is not None:
-            latent = transform.norm(latent)
+        if self._akr_tail is not None and akr_moe.tail_stock_experts(
+            self, fused_output, shared_output
+        ):
+            return self._akr_final_reduce(shared_output, trunc_size)
 
         shard_size = self._up_proj_shard_size
         shard_start = get_tensor_model_parallel_rank() * shard_size
@@ -118,12 +139,48 @@ class ROCmLatentMoERunner(MoERunner):
             if self._up_proj_preshard
             else weight.narrow(0, shard_start, shard_size)
         )
+
+        if self._fuse_norm_up_proj:
+            norm = transform.norm
+            assert isinstance(norm, RMSNorm)
+            latent = tensor_model_parallel_all_reduce(fused_output)
+            torch.ops.vllm.k3_latent_norm_up_proj(
+                latent,
+                norm.weight,
+                norm.variance_epsilon,
+                up_proj_shard,
+                shared_output,
+                shard_start,
+            )
+            return self._akr_final_reduce(shared_output, trunc_size)
+
+        latent_opt: torch.Tensor | None = (
+            maybe_lamport_ar_rmsnorm(fused_output, transform.norm)
+            if isinstance(transform.norm, RMSNorm)
+            else None
+        )
+        if latent_opt is None:
+            latent_opt = tensor_model_parallel_all_reduce(fused_output)
+            if transform.norm is not None:
+                latent_opt = transform.norm(latent_opt)
+
         hidden_shard = shared_output.narrow(-1, shard_start, shard_size)
 
         # hidden_shard += latent @ up_proj_shard.T, accumulated in the GEMM's
         # beta-add epilogue so folding in the shared partial costs no kernel.
-        hidden_shard.addmm_(latent, up_proj_shard.t())
+        hidden_shard.addmm_(latent_opt, up_proj_shard.t())
 
+        return self._akr_final_reduce(shared_output, trunc_size)
+
+    def _akr_final_reduce(
+        self, shared_output: torch.Tensor, trunc_size: int | None
+    ) -> torch.Tensor:
+        if self._akr_defer_final:
+            return (
+                shared_output[..., :trunc_size]
+                if trunc_size is not None
+                else shared_output
+            )
         return self._maybe_reduce_final_output(
             shared_output, trunc_size, output_is_reduced=False
         )
@@ -133,14 +190,37 @@ class ROCmLatentMoERunner(MoERunner):
         hidden_states: torch.Tensor,
         router_logits: torch.Tensor,
         input_ids: torch.Tensor | None = None,
-        shared_experts_input: torch.Tensor | None = None,
+        shared_experts_input: SharedExpertsInput | None = None,
     ) -> torch.Tensor:
-        if self._tail_shardable and not self._fused_output_is_reduced:
+        if (
+            self._tail_shardable
+            and not self._fused_output_is_reduced
+            and not isinstance(shared_experts_input, QuantizedActivation)
+        ):
             return self._fused_forward(
                 hidden_states, router_logits, input_ids, shared_experts_input
             )
         return super().forward(
             hidden_states, router_logits, input_ids, shared_experts_input
+        )
+
+    def should_defer_routed_input_projection(
+        self,
+        hidden_states: torch.Tensor,
+        shared_experts_input: torch.Tensor | None = None,
+    ) -> bool:
+        """Whether `KimiLatentPrepare` should project + MXFP4-quantize the local
+        token shard before all-gathering instead of gathering BF16 activations."""
+        if self._quantized_routed_input is None:
+            self._quantized_routed_input = enable_quantized_routed_input(self)
+        transform = self.routed_input_transform
+        return bool(
+            self._quantized_routed_input
+            and shared_experts_input is None
+            and transform is not None
+            and transform._token_group is not None
+            and hidden_states.shape[0] >= transform.min_sharded_tokens
+            and hidden_states.dtype == torch.bfloat16
         )
 
     def _fused_forward(
@@ -152,16 +232,8 @@ class ROCmLatentMoERunner(MoERunner):
     ) -> torch.Tensor:
         # The modular kernel is selected after weight loading. Resolve its
         # compatible prepare adapter once, during warmup before graph capture.
-        if self._quantized_routed_input is None:
-            self._quantized_routed_input = enable_quantized_routed_input(self)
-        transform = self.routed_input_transform
-        defer_projection = (
-            self._quantized_routed_input
-            and shared_experts_input is None
-            and transform is not None
-            and transform._token_group is not None
-            and hidden_states.shape[0] >= transform.min_sharded_tokens
-            and hidden_states.dtype == torch.bfloat16
+        defer_projection = self.should_defer_routed_input_projection(
+            hidden_states, shared_experts_input
         )
         # When the caller pre-applies the routed input transform outside the
         # runner (e.g. to overlap it on a separate stream), it passes the
@@ -232,6 +304,10 @@ class KimiLatentPrepare(MoEPrepareAndFinalizeNoDPEPModular):
     def __init__(self, projection: "KimiRoutedInputLinear"):
         self.projection = projection
 
+    def supports_prequantized_input(self) -> bool:
+        # `prepare` projects the input; it takes no quantized rows.
+        return False
+
     def prepare(
         self,
         a1,
@@ -242,7 +318,9 @@ class KimiLatentPrepare(MoEPrepareAndFinalizeNoDPEPModular):
         apply_router_weight_on_input,
         quant_config,
         defer_input_quant=False,
+        a1_scale=None,
     ):
+        assert a1_scale is None
         if a1.shape[-1] == self.projection.input_size:
             assert a1.shape[0] >= self.projection.min_sharded_tokens
             assert not apply_router_weight_on_input

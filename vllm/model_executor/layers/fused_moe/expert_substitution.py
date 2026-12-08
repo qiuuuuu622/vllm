@@ -25,7 +25,11 @@ from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
 )
 
 if TYPE_CHECKING:
-    from vllm.model_executor.layers.fused_moe.runner.shared_experts import SharedExperts
+    from vllm.distributed.eplb.eplb_state import EplbLayerState
+    from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
+        SharedExperts,
+        SharedExpertsInput,
+    )
 
 APPROX_VALUE_SUFFIX = ".approx_value"
 
@@ -360,20 +364,30 @@ class SubstitutedRoutedExperts(RoutedExperts):
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         shared_experts: "SharedExperts | None" = None,
-        shared_experts_input: torch.Tensor | None = None,
+        shared_experts_input: "SharedExpertsInput | None" = None,
+        eplb_state: "EplbLayerState | None" = None,
+        output: torch.Tensor | None = None,
+        accumulate_output: bool = False,
     ) -> torch.Tensor:
         constant_output = self.expert_substitution.transform_routes(
             x, topk_weights, topk_ids
         )
-        output = super().forward_modular(
-            x, topk_weights, topk_ids, shared_experts, shared_experts_input
+        result = super().forward_modular(
+            x,
+            topk_weights,
+            topk_ids,
+            shared_experts,
+            shared_experts_input,
+            eplb_state=eplb_state,
+            output=output,
+            accumulate_output=accumulate_output,
         )
-        if isinstance(output, UnfinalizedMoEOutput):
+        if isinstance(result, UnfinalizedMoEOutput):
             raise NotImplementedError(
                 "expert substitution does not support deferred MoE finalize"
             )
         # The constant output is replicated across TP ranks, whose partial
         # outputs are all-reduced later, so add it on one rank only.
         if self.moe_config.tp_rank == 0:
-            output.add_(constant_output[..., : output.shape[-1]])
-        return output
+            result.add_(constant_output[..., : result.shape[-1]])
+        return result

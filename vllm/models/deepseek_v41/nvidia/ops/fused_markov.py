@@ -12,6 +12,9 @@ from vllm.v1.worker.gpu.sample.gumbel import (
     murmur3_uniform32,
     spec_step_seed,
 )
+from vllm.v1.worker.gpu.spec_decode.dspark.vocab_sharded_markov import (
+    VocabShardedMarkovWorkspace,
+)
 
 _BLOCK_SIZE = 2048
 _LOG2E = tl.constexpr(LOG2E)
@@ -26,10 +29,11 @@ def _markov_sample_kernel(
     step,
     idx_mapping_ptr,
     temp_ptr,
-    cache_ptr,  # [max_num_reqs, NUM_STEPS, VOCAB], contiguous
+    cache_ptr,  # [max_num_reqs, CACHE_STEPS, VOCAB], contiguous
     partial_max_ptr,  # [max_num_reqs, BLOCK_P]
     partial_sum_ptr,
     NUM_STEPS: tl.constexpr,
+    CACHE_STEPS: tl.constexpr,
     VOCAB: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     BLOCK_P: tl.constexpr,
@@ -50,7 +54,7 @@ def _markov_sample_kernel(
 
     req_state_idx = tl.load(idx_mapping_ptr + row).to(tl.int64)
     is_valid = req_state_idx >= 0
-    cache_row = cache_ptr + (req_state_idx * NUM_STEPS + step) * VOCAB
+    cache_row = cache_ptr + (req_state_idx * CACHE_STEPS + step) * VOCAB
     tl.store(cache_row + block, logits, mask=mask & is_valid)
     temp = tl.load(temp_ptr + req_state_idx, mask=is_valid, other=0.0).to(tl.float32)
     logits = logits.to(tl.float32)
@@ -79,13 +83,16 @@ def _markov_select_kernel(
     draft_tokens_stride,
     embed_weight_ptr,  # [VOCAB, RANK] markov_w1
     embed_ptr,  # [max_num_reqs, RANK], the next step's bias GEMM input
+    step_embeds_ptr,  # [max_num_reqs, NUM_STEPS, RANK], read if STEP_EMBEDS
     partial_max_ptr,
     partial_sum_ptr,
     NUM_STEPS: tl.constexpr,
+    CACHE_STEPS: tl.constexpr,
     VOCAB: tl.constexpr,
     RANK: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     BLOCK_P: tl.constexpr,
+    STEP_EMBEDS: tl.constexpr,
 ):
     req = tl.program_id(0).to(tl.int64)
     row = req * NUM_STEPS + step
@@ -121,7 +128,7 @@ def _markov_select_kernel(
         )
         i = tl.arange(0, BLOCK_SIZE)
         offs = blk * BLOCK_SIZE + i
-        cache_row = cache_ptr + (req_state_idx * NUM_STEPS + step) * VOCAB
+        cache_row = cache_ptr + (req_state_idx * CACHE_STEPS + step) * VOCAB
         cached = tl.load(
             cache_row + offs, mask=(offs < VOCAB) & is_valid, other=-float("inf")
         )
@@ -135,15 +142,30 @@ def _markov_select_kernel(
         token = tl.sum(tl.where(p == winner, sums, 0.0)).to(tl.int64)
     tl.store(draft_tokens_ptr + req * draft_tokens_stride + step, token)
     r = tl.arange(0, RANK)
-    tl.store(embed_ptr + req * RANK + r, tl.load(embed_weight_ptr + token * RANK + r))
+    embed = tl.load(embed_weight_ptr + token * RANK + r)
+    tl.store(embed_ptr + req * RANK + r, embed)
+    if STEP_EMBEDS:
+        # The next step's Markov embedding, which the confidence head reads.
+        last = step + 1 >= NUM_STEPS
+        tl.store(step_embeds_ptr + (row + 1) * RANK + r, embed, mask=(r >= 0) & ~last)
 
 
 class FusedMarkovSampler:
     """`DSparkSpeculator._sample_sequential`'s hook. Its scratch is allocated
     at model init, so CUDA graphs keep the addresses."""
 
+    supports_vocab_sharded = True
+    supports_narrow_draft_block: bool = True
+
     def __init__(
-        self, max_num_reqs: int, vocab_size: int, rank: int, dtype: torch.dtype
+        self,
+        max_num_reqs: int,
+        vocab_size: int,
+        rank: int,
+        dtype: torch.dtype,
+        num_steps: int,
+        *,
+        use_fp64: bool = False,
     ):
         assert rank & (rank - 1) == 0, rank
         self.vocab_size, self.rank = vocab_size, rank
@@ -152,17 +174,53 @@ class FusedMarkovSampler:
         self.markov_embed = torch.empty(max_num_reqs, rank, dtype=dtype)
         self.partial_max = torch.empty(max_num_reqs, self.block_p, dtype=torch.float32)
         self.partial_sum = torch.empty_like(self.partial_max)
+        # Every step's Markov embedding, which a confidence head reads.
+        self.step_embeds = torch.empty(max_num_reqs, num_steps, rank, dtype=dtype)
+        self._sharded = VocabShardedMarkovWorkspace(max_num_reqs, use_fp64=use_fp64)
+
+    def materialize(self, device: torch.device) -> None:
+        """Allocate scratch tensors on `device` when created under meta init."""
+        for attr in ("markov_embed", "partial_max", "partial_sum", "step_embeds"):
+            tensor = getattr(self, attr)
+            if tensor.is_meta:
+                setattr(self, attr, torch.empty_like(tensor, device=device))
+        self._sharded.materialize(device)
 
     def __call__(self, spec, num_reqs: int, head_hidden: torch.Tensor) -> bool:
-        model, n_spec = spec.model, spec.num_speculative_steps
-        base_logits = model.compute_draft_logits(
-            head_hidden[spec.sample_indices[: num_reqs * n_spec]]
-        )
+        if num_reqs == 0:
+            return True
+        if getattr(spec, "vocab_shard_info", None) is not None:
+            return self._sharded.run(
+                spec, num_reqs, head_hidden, self.markov_embed, self.step_embeds
+            )
+        if (
+            spec.draft_logits is None
+            or spec.draft_logits.row_mapping is not None
+            or getattr(spec, "use_fp64_gumbel", False)
+            or spec.acceptance_estimator is not None
+            or spec.draft_watermarker is not None
+            or spec._d2t_scatter_index is not None
+            or hasattr(spec.model, "apply_output_logit_transform")
+        ):
+            return False
+        model = spec.model
+        n_spec = getattr(spec, "num_draft_steps", spec.num_speculative_steps)
+        sample_hidden = head_hidden[spec.sample_indices[: num_reqs * n_spec]]
+        base_logits = model.compute_draft_logits(sample_hidden)
         markov_embed = model.markov_embed(
             spec.input_buffers.input_ids[spec._anchor_idx[:num_reqs]]
         )
+        step_embeds = None
+        if spec.use_confidence_head:
+            # Contiguous prefix view so narrowed steps keep fixed addresses and
+            # match `row = req * NUM_STEPS + step` in `_markov_select_kernel`.
+            step_embeds = self.step_embeds.view(-1, self.rank)[
+                : num_reqs * n_spec
+            ].view(num_reqs, n_spec, self.rank)
+            step_embeds[:, 0] = markov_embed
         consts = dict(
             NUM_STEPS=n_spec,
+            CACHE_STEPS=spec.draft_logits.values.shape[1],
             VOCAB=self.vocab_size,
             BLOCK_SIZE=_BLOCK_SIZE,
             BLOCK_P=self.block_p,
@@ -194,10 +252,18 @@ class FusedMarkovSampler:
                 spec.draft_tokens.stride(0),
                 model.model.markov_head.markov_w1.weight,
                 self.markov_embed,
+                self.markov_embed if step_embeds is None else step_embeds,
                 self.partial_max,
                 self.partial_sum,
                 RANK=self.rank,
+                STEP_EMBEDS=step_embeds is not None,
                 **consts,
             )
             markov_embed = self.markov_embed[:num_reqs]
+        if step_embeds is not None:
+            spec.draft_token_confidence_probs[:num_reqs, :n_spec] = spec._confidence(
+                sample_hidden,
+                step_embeds,
+                spec.draft_tokens[:num_reqs, :n_spec].shape,
+            )
         return True

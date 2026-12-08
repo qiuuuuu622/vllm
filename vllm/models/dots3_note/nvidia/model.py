@@ -21,6 +21,7 @@ from vllm.distributed import (
 from vllm.model_executor.layers.attention import MLAAttention
 from vllm.model_executor.layers.fused_embed_norm import has_full_vocab_on_rank
 from vllm.model_executor.layers.fused_moe import RoutedScaleMode
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -140,15 +141,21 @@ class Dots3NoteMoE(DeepseekV2MoE):
         self,
         hidden_states: torch.Tensor,
         already_sequence_parallel: bool = False,
+        shared_experts_input: torch.Tensor | QuantizedActivation | None = None,
     ) -> torch.Tensor:
         num_tokens = hidden_states.shape[0]
         gather_output = self.is_sequence_parallel and not already_sequence_parallel
         if gather_output:
+            assert shared_experts_input is None, (
+                "shared_experts_input requires already_sequence_parallel=True"
+            )
             hidden_states = sequence_parallel_chunk(hidden_states)
         assert self.shared_experts is not None
         output = super().forward(
             hidden_states, already_sequence_parallel=True
-        ) + self.shared_experts(hidden_states)
+        ) + self.shared_experts(
+            hidden_states if shared_experts_input is None else shared_experts_input
+        )
         if gather_output:
             return tensor_model_parallel_all_gather(output, 0)[:num_tokens]
         if self.reduce_results:

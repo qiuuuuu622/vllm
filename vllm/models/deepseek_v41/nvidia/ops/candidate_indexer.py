@@ -238,8 +238,14 @@ class CandidateIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
         common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
+        cache_slot_mapping: torch.Tensor | None = None,
     ) -> CandidateIndexerMetadata:
-        base = super().build(common_prefix_len, common_attn_metadata, fast_build)
+        base = super().build(
+            common_prefix_len,
+            common_attn_metadata,
+            fast_build,
+            cache_slot_mapping=cache_slot_mapping,
+        )
         metadata = CandidateIndexerMetadata(
             **{f.name: getattr(base, f.name) for f in fields(base)}
         )

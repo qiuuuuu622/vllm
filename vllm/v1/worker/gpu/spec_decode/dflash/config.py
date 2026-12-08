@@ -2,7 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from typing import TYPE_CHECKING
 
-from vllm.v1.worker.gpu.spec_decode.eagle.config import wrap_eagle_hf_config
+from vllm.v1.worker.gpu.spec_decode.eagle.config import (
+    check_draft_lm_head_quantization,
+    wrap_eagle_hf_config,
+)
 from vllm.v1.worker.gpu.spec_decode.speculator_config import (
     DraftModelSpeculatorConfig,
 )
@@ -21,6 +24,10 @@ class DFlashSpeculatorConfig(DraftModelSpeculatorConfig):
     supports_watermarking = True
     # Its context K/V is projected from the target's hidden states.
     projects_context_kv = True
+    # The DFlash draft models cast at the target/draft boundary, so the draft
+    # can run in its own dtype (see SpeculativeConfig.dtype), and share or
+    # quantize the target lm_head (draft_lm_head_quantization).
+    supported_options = frozenset({"dtype", "draft_lm_head_quantization"})
 
     def pcp_unsupported_reason(self, parallel_config: "ParallelConfig") -> str | None:
         from vllm.v1.worker.gpu.spec_decode.dflash2.config import (
@@ -43,6 +50,10 @@ class DFlashSpeculatorConfig(DraftModelSpeculatorConfig):
     def adapt_draft_model_config(cls, spec: "SpeculativeConfig") -> None:
         assert cls.base_method is not None
         wrap_eagle_hf_config(spec, cls.base_method)
+
+    @classmethod
+    def apply_options(cls, spec: "SpeculativeConfig") -> None:
+        check_draft_lm_head_quantization(spec)
 
     @classmethod
     def supports_draft_eplb(cls, draft_model_config: "ModelConfig") -> bool:

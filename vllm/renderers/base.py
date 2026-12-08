@@ -5,6 +5,7 @@ import copy
 import time
 import weakref
 from abc import ABC, abstractmethod
+from array import array
 from collections.abc import Mapping, Sequence
 from concurrent.futures import Executor, Future, ThreadPoolExecutor
 from contextlib import ExitStack
@@ -13,6 +14,7 @@ from functools import cached_property
 from threading import Lock
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, cast, overload
 
+import numpy as np
 from typing_extensions import TypeVar
 
 from vllm.exceptions import VLLMValidationError
@@ -403,18 +405,8 @@ class BaseRenderer(ABC, Generic[_T]):
             future.result()
             self._mm_warmup_future = None
 
-    def warmup(self, chat_params: ChatParams | None = None) -> None:
-        """Warm up this renderer to avoid first-request latency.
-
-        For chat requests:
-        - Jinja2 template compilation
-
-        If a background multimodal warmup was launched (to overlap
-        engine-core init) it is joined first so it is not still touching the
-        mm_processor_cache. warmup_mm is idempotent, so the call below is a
-        no-op if the background warmup — or a prior reset_mm_cache that joined
-        it — already ran it.
-        """
+    def warmup_chat_template(self, chat_params: ChatParams | None = None) -> None:
+        """Compile the chat template before the first request."""
         from vllm.exceptions import ChatTemplateResolutionError
 
         if chat_params is None:
@@ -438,11 +430,10 @@ class BaseRenderer(ABC, Generic[_T]):
             except Exception:
                 logger.warning("Chat template warmup failed", exc_info=True)
 
-        if self._mm_warmup_future is not None:
-            # Join a background MM warmup launched to overlap engine-core init.
-            self._join_mm_warmup()
-        # Idempotent: no-op if the background warmup (or a prior reset_mm_cache)
-        # already ran the MM warmup.
+    def warmup(self, chat_params: ChatParams | None = None) -> None:
+        """Warm up chat and multimodal processing before serving."""
+        self.warmup_chat_template(chat_params)
+        self._join_mm_warmup()
         self.warmup_mm()
 
     async def clear_mm_cache_async(self) -> None:
@@ -517,8 +508,13 @@ class BaseRenderer(ABC, Generic[_T]):
         if not token_ids:
             return
 
-        max_input_id = max(token_ids)
-        min_input_id = min(token_ids)
+        if isinstance(token_ids, array):
+            # An int32 buffer, e.g. a forwarded prompt: no Python int per token.
+            ids = np.frombuffer(token_ids, dtype=np.int32)
+            max_input_id, min_input_id = int(ids.max()), int(ids.min())
+        else:
+            max_input_id = max(token_ids)
+            min_input_id = min(token_ids)
 
         # NOTE: tokenizer.max_token_id is the tokenizer’s vocab size while
         # self.model_config.get_vocab_size() is the model’s vocab size.

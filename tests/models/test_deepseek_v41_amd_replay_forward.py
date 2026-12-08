@@ -41,7 +41,7 @@ class _RocmKvInsert:
             pytest.skip("fused DeepseekV4 KV insert op is not built")
 
         self.num_tokens = num_tokens
-        self.kv_mxfp8 = _use_v41_mxfp8_kv_record()
+        self.kv_mxfp8 = _use_v41_mxfp8_kv_record("fp8_ds_mla")
         bytes_per = 528 if self.kv_mxfp8 else 584
         num_blocks = (num_tokens + _BLOCK - 1) // _BLOCK + 1
         cache = torch.full(

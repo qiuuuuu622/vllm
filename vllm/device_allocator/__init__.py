@@ -80,3 +80,22 @@ def get_mem_allocator_instance() -> MemAllocator:
         f"{type(current_platform).__name__} "
         f"(device_type={current_platform.device_type})."
     )
+
+
+def release_mem_allocator_cached_memory(*, rotate_active: bool = False) -> int:
+    """Release freed segments held by the active sleep-mode allocator, if any.
+
+    PyTorch's `torch.accelerator.empty_cache()` cannot reclaim cached blocks
+    inside a `CUDAPluggableAllocator` `MemPool` (pytorch/pytorch#145168). Call
+    this alongside `empty_cache()` at weight-loading phase boundaries and after
+    freeing large repacked/padded weights so physical VRAM returns to the CUDA
+    driver immediately.
+    """
+    if not current_platform.is_cuda_alike():
+        return 0
+    from vllm.device_allocator.cumem import CuMemAllocator
+
+    allocator = CuMemAllocator.instance
+    if allocator is None:
+        return 0
+    return allocator.release_cached_memory(rotate_active=rotate_active)

@@ -31,7 +31,6 @@ from vllm.distributed.elastic_ep.external_elastic_ep import (
 from vllm.envs import VLLM_ENGINE_READY_TIMEOUT_S
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
-from vllm.renderers import BaseRenderer
 from vllm.tasks import SupportedTask
 from vllm.tracing import instrument
 from vllm.utils.async_utils import in_loop
@@ -89,7 +88,7 @@ def _with_packed_prompt(request: EngineCoreRequest) -> EngineCoreRequest:
     """Copy of request with its prompt token ids as an int32 ndarray, which is
     sent out of band when long and decoded by the engine without a Python int
     per token. The frontend keeps the original."""
-    if not isinstance(request.prompt_token_ids, list):
+    if not isinstance(request.prompt_token_ids, (list, array)):
         return request
     packed = np.frombuffer(array("i", request.prompt_token_ids), dtype=np.int32)
     return msgspec.structs.replace(request, prompt_token_ids=packed)
@@ -116,16 +115,8 @@ class EngineCoreClient(ABC):
         vllm_config: VllmConfig,
         executor_class: type[Executor],
         collect_stats: bool,
-        renderer: BaseRenderer | None = None,
+        on_cores_started: Callable[[], None] | None = None,
     ) -> "EngineCoreClient":
-        # renderer is passed through to the multiprocess clients, which start
-        # the frontend MM warmup (renderer.start_mm_warmup_in_background) once
-        # the engine-core processes have been forked, so warmup overlaps
-        # engine-core load without a live thread at fork() time. In-process
-        # clients do not take a renderer: the engine core is built in this
-        # process, so there is no other process to overlap with and the MM
-        # warmup runs synchronously inside renderer.warmup() instead.
-        # TODO: support this for debugging purposes.
         if asyncio_mode and not multiprocess_mode:
             raise NotImplementedError(
                 "Running EngineCore in asyncio without multiprocessing "
@@ -137,7 +128,7 @@ class EngineCoreClient(ABC):
                 vllm_config,
                 executor_class,
                 collect_stats,
-                renderer=renderer,
+                on_cores_started=on_cores_started,
             )
 
         if multiprocess_mode and not asyncio_mode:
@@ -145,7 +136,7 @@ class EngineCoreClient(ABC):
                 vllm_config,
                 executor_class,
                 collect_stats,
-                renderer=renderer,
+                on_cores_started=on_cores_started,
             )
 
         return InprocClient(vllm_config, executor_class, collect_stats)
@@ -159,7 +150,7 @@ class EngineCoreClient(ABC):
         client_addresses: dict[str, Any] | None = None,
         client_count: int = 1,
         client_index: int = 0,
-        renderer: BaseRenderer | None = None,
+        on_cores_started: Callable[[], None] | None = None,
     ) -> "AsyncMPClient":
         parallel_config = vllm_config.parallel_config
         client_args = (
@@ -175,16 +166,16 @@ class EngineCoreClient(ABC):
                 # External load balancer - client per DP rank.
                 return DPAsyncMPClient(
                     *client_args,
-                    renderer=renderer,
+                    on_cores_started=on_cores_started,
                 )
             # Internal load balancer - client balances to all DP ranks.
             return DPLBAsyncMPClient(
                 *client_args,
-                renderer=renderer,
+                on_cores_started=on_cores_started,
             )
         return AsyncMPClient(
             *client_args,
-            renderer=renderer,
+            on_cores_started=on_cores_started,
         )
 
     @abstractmethod
@@ -409,9 +400,6 @@ class InprocClient(EngineCoreClient):
         * pulls EngineCoreOutputs by stepping the EngineCore
     """
 
-    # Takes no renderer: this class has no _start_mm_warmup (only MPClient
-    # does), so a renderer would never be used here. EngineCore is built in
-    # this process and MM warmup runs synchronously inside renderer.warmup().
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -657,10 +645,9 @@ class MPClient(EngineCoreClient):
         executor_class: type[Executor],
         collect_stats: bool,
         client_addresses: dict[str, Any] | None = None,
-        renderer: BaseRenderer | None = None,
+        on_cores_started: Callable[[], None] | None = None,
     ):
         self.vllm_config = vllm_config
-        self._renderer: BaseRenderer | None = renderer
         self._effective_attention_block_sizes: set[int | None] = set()
         self._kv_event_sources: dict[int, KVEventsConfig] = {}
         self._kv_cache_groups: list[KVCacheGroupMetadata] = []
@@ -712,9 +699,8 @@ class MPClient(EngineCoreClient):
                     listener=output_listener,
                 )
 
-                # Engines are managed externally: this process does not fork
-                # them, so there is no fork race; start the MM warmup now.
-                self._start_mm_warmup()
+                if on_cores_started is not None:
+                    on_cores_started()
             else:
                 # Engines are managed by this client.
                 bind_addresses = get_engine_zmq_bind_addresses(vllm_config)
@@ -748,14 +734,10 @@ class MPClient(EngineCoreClient):
                     coordinator = engine_launch.coordinator
                     addresses = engine_launch.addresses
                     tensor_queue = engine_launch.tensor_queue
-                    # Engine-core processes have now all been forked/started
-                    # (CoreEngineProcManager.proc.start()). It is now safe to
-                    # launch the frontend background MM warmup: it must not
-                    # run while fork() is in flight (a live thread holding a
-                    # lock would deadlock the forked child), but the
-                    # engine-core model load (minutes) that follows is exactly
-                    # what the warmup should overlap with.
-                    self._start_mm_warmup()
+                    # Run frontend setup after process creation and before
+                    # waiting for the EngineCore startup handshake.
+                    if on_cores_started is not None:
+                        on_cores_started()
 
                 self.stats_update_address = addresses.frontend_stats_publish_address
                 if coordinator is not None:
@@ -855,14 +837,6 @@ class MPClient(EngineCoreClient):
 
     def dp_engines_running(self) -> bool:
         return self.engines_running
-
-    def _start_mm_warmup(self) -> None:
-        # Called once the engine-core process(es) have been created (forked or
-        # externally managed). Overlap the frontend MM warmup with the
-        # engine-core model load. This is a no-op when no renderer was passed
-        # (e.g. text-only serving or tests).
-        if self._renderer is not None:
-            self._renderer.start_mm_warmup_in_background()
 
     def start_engine_core_monitor(self):
         """Start a monitor thread for engine core processes."""
@@ -1016,14 +990,14 @@ class SyncMPClient(MPClient):
         vllm_config: VllmConfig,
         executor_class: type[Executor],
         collect_stats: bool,
-        renderer: BaseRenderer | None = None,
+        on_cores_started: Callable[[], None] | None = None,
     ):
         super().__init__(
             asyncio_mode=False,
             vllm_config=vllm_config,
             executor_class=executor_class,
             collect_stats=collect_stats,
-            renderer=renderer,
+            on_cores_started=on_cores_started,
         )
 
         self.is_dp = self.vllm_config.parallel_config.data_parallel_size > 1
@@ -1215,7 +1189,7 @@ class AsyncMPClient(MPClient):
         client_addresses: dict[str, Any] | None = None,
         client_count: int = 1,
         client_index: int = 0,
-        renderer: BaseRenderer | None = None,
+        on_cores_started: Callable[[], None] | None = None,
     ):
         super().__init__(
             asyncio_mode=True,
@@ -1223,7 +1197,7 @@ class AsyncMPClient(MPClient):
             executor_class=executor_class,
             collect_stats=collect_stats,
             client_addresses=client_addresses,
-            renderer=renderer,
+            on_cores_started=on_cores_started,
         )
 
         self.client_count = client_count
@@ -1581,7 +1555,7 @@ class DPAsyncMPClient(AsyncMPClient):
         client_addresses: dict[str, Any] | None = None,
         client_count: int = 1,
         client_index: int = 0,
-        renderer: BaseRenderer | None = None,
+        on_cores_started: Callable[[], None] | None = None,
     ):
         self.current_wave = 0
         parallel_config = vllm_config.parallel_config
@@ -1598,7 +1572,7 @@ class DPAsyncMPClient(AsyncMPClient):
             client_addresses,
             client_count,
             client_index,
-            renderer,
+            on_cores_started,
         )
 
         # List of [waiting, running, kv_cache_usage] per engine.
@@ -1820,7 +1794,7 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
         client_addresses: dict[str, Any] | None = None,
         client_count: int = 1,
         client_index: int = 0,
-        renderer: BaseRenderer | None = None,
+        on_cores_started: Callable[[], None] | None = None,
     ):
         self.client_count = client_count
 
@@ -1839,7 +1813,7 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
             client_addresses,
             client_count,
             client_index,
-            renderer,
+            on_cores_started,
         )
 
         assert len(self.core_engines) > 1

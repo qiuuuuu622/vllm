@@ -401,8 +401,9 @@ class OnlineQuantizationConfig(QuantizationConfig):
             raise NotImplementedError(
                 f"{prefix}: {quant_method_cls.__name__} does not support the "
                 "lm_head, use `fp8_per_channel` (or `fp8_per_channel_static` "
-                "with `activation: null`), `int4_per_group_32_asym`, "
-                "`int8_per_channel_static` or `int8_per_group_32`."
+                "with `activation: null`), `nvfp4_weight_only`, "
+                "`int4_per_group_32_asym`, `int8_per_channel_static` or "
+                "`int8_per_group_32`."
             )
         explicit = "activation" in quant_spec.fields_set
         quant_spec = QuantSpec(

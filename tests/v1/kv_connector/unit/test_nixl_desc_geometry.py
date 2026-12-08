@@ -37,6 +37,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker as bw
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+    HB_NOTIF_PREFIX,
     NixlAgentMetadata,
     NixlConnectorMetadata,
 )
@@ -83,6 +84,7 @@ from .utils import (
     expand_strided_descs,
     gdn_spec,
     make_kv_cache_group,
+    mamba2_spec,
     pair_groups,
     pair_locals,
     pair_remotes,
@@ -231,6 +233,7 @@ def _make_packed_mla_view_worker(
         backend = MagicMock()
         backend.get_supported_kernel_block_sizes.return_value = [block_size]
         backend.get_name.return_value = name
+        backend.get_kv_transfer_name.return_value = name
         backend.full_cls_name.return_value = f"fake.{name}"
         backends.append(backend)
     with (
@@ -759,6 +762,7 @@ def _make_mla_hybrid_worker(
     fake_backend = MagicMock()
     fake_backend.get_supported_kernel_block_sizes.return_value = [kernel_block_size]
     fake_backend.get_name.return_value = "FLASHMLA"
+    fake_backend.get_kv_transfer_name.return_value = "FLASHMLA"
     fake_backend.full_cls_name.return_value = "fake.FLASHMLA"
     fake_platform = MagicMock()
     fake_platform.device_type = "cuda"
@@ -945,6 +949,7 @@ def test_nixl_compressed_kernel_split(layout, kernel_block_size, raises):
     vllm_config.kv_transfer_config.kv_buffer_device = "cpu"
     backend = MagicMock()
     backend.get_name.return_value = "TEST"
+    backend.get_kv_transfer_name.return_value = "TEST"
     ctx = pytest.raises(NotImplementedError) if raises else contextlib.nullcontext()
     with (
         patch.object(bw, "NixlWrapper", _RecordingNixl),
@@ -990,6 +995,7 @@ def _register_kernel_rows_worker(layer, layout, transfer_block_size):
     vllm_config.kv_transfer_config.kv_buffer_device = "cpu"
     backend = MagicMock()
     backend.get_name.return_value = "TEST"
+    backend.get_kv_transfer_name.return_value = "TEST"
     with (
         patch.object(bw, "NixlWrapper", _RecordingNixl),
         patch.object(bw, "get_tensor_model_parallel_rank", return_value=0),
@@ -1187,6 +1193,7 @@ def _whole_row_draft_worker(
         vllm_config.parallel_config.pipeline_parallel_size = pp_stage[1]
     backend = MagicMock()
     backend.get_name.return_value = "FLASHMLA"
+    backend.get_kv_transfer_name.return_value = "FLASHMLA"
     backend.full_cls_name.return_value = "fake.FLASHMLA"
     platform = MagicMock()
     platform.device_type = "cuda"
@@ -2057,6 +2064,7 @@ def _make_csa_linear_ple_worker(
     fake_backend = MagicMock()
     fake_backend.get_supported_kernel_block_sizes.return_value = [4]
     fake_backend.get_name.return_value = "TEST_ATTN"
+    fake_backend.get_kv_transfer_name.return_value = "TEST_ATTN"
     fake_backend.full_cls_name.return_value = "test.AttentionBackend"
     fake_platform = MagicMock()
     fake_platform.device_type = "cuda"
@@ -2223,6 +2231,7 @@ def _make_ring_worker():
     fake_backend = MagicMock()
     fake_backend.get_supported_kernel_block_sizes.return_value = [4]
     fake_backend.get_name.return_value = "TEST_ATTN"
+    fake_backend.get_kv_transfer_name.return_value = "TEST_ATTN"
     fake_backend.full_cls_name.return_value = "test.AttentionBackend"
     fake_platform = MagicMock()
     fake_platform.device_type = "cuda"
@@ -2323,6 +2332,7 @@ def _make_shared_base_ring_worker():
     fake_backend = MagicMock()
     fake_backend.get_supported_kernel_block_sizes.return_value = [4]
     fake_backend.get_name.return_value = "TEST_ATTN"
+    fake_backend.get_kv_transfer_name.return_value = "TEST_ATTN"
     fake_backend.full_cls_name.return_value = "test.AttentionBackend"
     fake_platform = MagicMock()
     fake_platform.device_type = "cuda"
@@ -2590,9 +2600,10 @@ _REAL_MODELS = {
 _LAYOUT_PREFERENCE = ["LBNHC", "LBHNC", "BLNHC", "BLHNC", "BHLNC", "LHBNC"]
 
 
-def _real_model_side(model, layout):
+def _real_model_side(model, layout, layers=None):
     """Plan and allocate one side's KV caches the way the engine does, with
-    just enough blocks for one request of one or two blocks per group."""
+    just enough blocks for one request of one or two blocks per group.
+    `layers` replaces the model's layers at its block size."""
     from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
     from vllm.v1.core.kv_cache_planning import (
         get_global_kv_cache_groups,
@@ -2600,7 +2611,8 @@ def _real_model_side(model, layout):
     )
     from vllm.v1.worker.utils import allocate_kv_cache
 
-    block_size, layers = _REAL_MODELS[model]
+    block_size, model_layers = _REAL_MODELS[model]
+    layers = model_layers if layers is None else layers
     vllm_config = create_vllm_config(
         block_size=block_size, max_model_len=block_size, kv_role="kv_both"
     )
@@ -2657,6 +2669,7 @@ def _real_model_worker(engine_id, vllm_config, kv_cache_config, caches):
     )
     fake_backend = MagicMock()
     fake_backend.get_name.return_value = "FLASHMLA" if use_mla else "FLASH_ATTN"
+    fake_backend.get_kv_transfer_name.return_value = fake_backend.get_name.return_value
     fake_backend.full_cls_name.return_value = "fake.backend"
     fake_platform = MagicMock()
     fake_platform.device_type = "cuda"
@@ -2793,6 +2806,34 @@ def test_real_model_layout_pull_copies_every_page(model, p_layout, d_layout):
         assert not raw.any(), "D bytes outside the request's pages changed"
 
 
+@pytest.mark.cpu_test
+def test_real_model_pull_refuses_peer_with_other_conv_rows():
+    """A GDN conv state holds `conv_kernel - 1 + num_speculative_tokens` rows.
+    With MTP n=1 on P and n=3 on D, Qwen3-Next pads both Mamba pages to the
+    same attention page, so only the conv state's views tell them apart: D
+    must refuse P instead of decoding from misplaced conv state."""
+
+    def side(engine_id, num_spec):
+        layers = [
+            (
+                "model.layers.0.linear_attn",
+                _mamba(((8192, 3 + num_spec), (32, 128, 128)), _GDN),
+            ),
+            ("model.layers.3.self_attn.attn", _attn(2, 256)),
+        ]
+        return _real_model_worker(
+            engine_id, *_real_model_side("Qwen3-Next-80B-A3B", None, layers)
+        )
+
+    p, d = side("P", num_spec=1), side("D", num_spec=3)
+    decode = msgspec.msgpack.Decoder(NixlAgentMetadata).decode
+    p_meta = decode(p.xfer_handshake_metadata.agent_metadata_bytes)
+    d_meta = decode(d.xfer_handshake_metadata.agent_metadata_bytes)
+    assert p_meta.block_lens == d_meta.block_lens
+    with pytest.raises(NotImplementedError, match="do not shard this layer"):
+        _register_remote_agents(d, p_meta, 1)
+
+
 _PP_TARGET_LAYERS = [f"model.layers.{i}.self_attn.attn" for i in range(4)]
 # A speculative draft's layer, held by the last prefill PP stage.
 _PP_DRAFT_LAYER = "model.layers.4.self_attn.attn"
@@ -2827,8 +2868,8 @@ class _NotifyingNixl(_RecordingNixl):
         state = self.states.get(remote, self.default_state)
         if state == "DONE" and handle not in self.notified:
             self.notified.add(handle)
-            if remote not in self.drop_notifications:
-                self.peers[remote].notifications.append(message)
+            if message is not None:
+                self._deliver(self.peers[remote], message)
         return state
 
     def release_xfer_handle(self, handle):
@@ -2836,7 +2877,15 @@ class _NotifyingNixl(_RecordingNixl):
 
     def send_notif(self, agent, notif_msg=None):
         self.sent_notifications.append(agent)
-        self.peers[agent].notifications.append(notif_msg)
+        self._deliver(self.peers[agent], notif_msg)
+
+    def _deliver(self, peer, message):
+        # A dropped peer loses transfer notifications; heartbeats still arrive.
+        if peer in self.drop_notifications and not message.startswith(
+            HB_NOTIF_PREFIX.encode()
+        ):
+            return
+        peer.notifications.append(message)
 
     def get_new_notifs(self):
         notifications, self.notifications = self.notifications, []
@@ -2935,6 +2984,7 @@ def _make_pp_attn_worker(
     backend = MagicMock()
     backend.get_supported_kernel_block_sizes.return_value = [kernel_block_size]
     backend.get_name.return_value = "TEST_ATTN"
+    backend.get_kv_transfer_name.return_value = "TEST_ATTN"
     backend.full_cls_name.return_value = "fake.TEST_ATTN"
     platform = MagicMock(device_type="cuda")
     platform.get_nixl_memory_type.return_value = "VRAM"
@@ -2970,56 +3020,48 @@ def _pp_stage_metadata(stage, pp_rank):
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("layout", [KVCacheLayout.BLHNC, KVCacheLayout.BHLNC])
 @pytest.mark.parametrize("hma", [False, True])
-def test_pull_pp_rejects_packed_layout_before_registering(layout, hma):
-    """Reject packed PP before cache registration, independently of HMA."""
-    wrapper = _RecordingNixl()
-    with pytest.raises(NotImplementedError, match="pull.*packed.*" + layout.name):
-        _make_pp_attn_worker(
-            "prefill",
-            _PP_TARGET_LAYERS[:2],
-            pp_stage=(0, 2),
-            hma=hma,
-            layout=layout,
-            nixl_wrapper=lambda *args, **kwargs: wrapper,
-        )
+def test_pull_pp_stage_registers_packed_pages_per_layer(layout, hma):
+    """A packed PP stage registers each layer's page of a row, not the row."""
+    stage = _make_pp_attn_worker(
+        "prefill", _PP_TARGET_LAYERS[:2], pp_stage=(0, 2), hma=hma, layout=layout
+    )
 
-    assert wrapper.registered == []
-    assert wrapper.dlists == {}
-    assert wrapper.xfers == []
+    assert all(
+        length < stride
+        for length, stride in zip(
+            stage.block_len_per_layer, stage.block_stride_per_layer
+        )
+    )
 
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("layout", [KVCacheLayout.BLHNC, KVCacheLayout.BHLNC])
-@pytest.mark.parametrize("packed_endpoint", ["local", "remote", "both"])
-def test_pull_pp_rejects_packed_peer_before_pairing(layout, packed_endpoint):
-    """A packed PP peer fails capability checks before descriptor setup.
-
-    PP1 construction supplies real packed rows for a peer running older code;
-    the advertised PP topology is a separate handshake argument.
-    """
+def test_pull_pp_pairs_packed_pages_per_layer(layout):
+    """Packed endpoints pair a PP stage's layers page by page."""
     decode = _make_pp_attn_worker(
         "decode",
         _PP_TARGET_LAYERS,
         hma=False,
-        layout=layout if packed_endpoint in ("local", "both") else KVCacheLayout.LBHNC,
+        layout=layout,
     )
-    peer = _make_pp_attn_worker(
-        "prefill",
-        _PP_TARGET_LAYERS[:2],
-        hma=False,
-        layout=layout if packed_endpoint in ("remote", "both") else KVCacheLayout.LBHNC,
-    )
-    wrapper = decode.nixl_wrapper
-    registrations = list(wrapper.registered)
-    handles = set(wrapper.dlists)
+    stages = [
+        _make_pp_attn_worker(
+            "prefill",
+            names,
+            hma=False,
+            pp_stage=(pp_rank, 2),
+            layout=layout,
+        )
+        for pp_rank, names in enumerate((_PP_TARGET_LAYERS[:2], _PP_TARGET_LAYERS[2:]))
+    ]
 
-    with pytest.raises(NotImplementedError, match="pull.*packed.*" + layout.name):
-        decode.add_remote_agent(_pp_stage_metadata(peer, 0), remote_pp_size=2)
+    _add_prefill_stages(decode, stages)
 
-    assert wrapper.registered == registrations
-    assert set(wrapper.dlists) == handles
-    assert wrapper.xfers == []
-    assert "prefill" not in decode._remote_stages
+    assert sorted(
+        name
+        for stage in decode._remote_stages["prefill"].values()
+        for name in stage.layers
+    ) == sorted(_PP_TARGET_LAYERS)
 
 
 def _add_prefill_stages(decode, stages):
@@ -3264,7 +3306,7 @@ def test_pull_pp_failure_releases_blocks_after_all_workers_finish(
         nixl.peers[handle] = nixl.peers[f"prefill-pp{rank}"] = stage.nixl_wrapper
     nixl.states[remote_handles[0]] = "ERR" if failure == "read" else "DONE"
     if failure == "notification":
-        nixl.drop_notifications.add(remote_handles[1])
+        nixl.drop_notifications.add(stages[1].nixl_wrapper)
     d_req = create_request(request_id=2, num_tokens=32, do_remote_prefill=True)
     d_req.kv_transfer_params = params
     decode.add_request(d_req)
@@ -3495,3 +3537,476 @@ def test_pull_from_pp_stages_rejects_a_layer_no_stage_holds():
         decode.add_remote_agent(
             _pp_stage_metadata(stages[1], 1), remote_pp_rank=1, remote_pp_size=2
         )
+
+
+@pytest.mark.cpu_test
+def test_pull_from_pp_stages_hybrid_mla_mamba_blhnc_with_single_layer_draft(
+    monkeypatch,
+):
+    """PP>1 hybrid MLA+Mamba+1-layer-draft under BLHNC pulls every layer from
+    its owning stage, and skips stages lacking a draft-only group via notif."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+        NixlConnectorMetadata,
+    )
+
+    monkeypatch.setenv("VLLM_SSM_CONV_STATE_LAYOUT", "DS")
+
+    block_size = 4
+    num_blocks = 8
+    mla_spec = MLAAttentionSpec(
+        block_size=block_size, num_kv_heads=1, head_size=16, dtype=torch.uint8
+    )
+    # 1D flat Mamba view (conv + ssm) whose page size matches mla_spec.
+    mamba_spec = MambaSpec(
+        block_size=block_size,
+        shapes=((8, 4), (4, 1, 8)),
+        dtypes=(torch.uint8, torch.uint8),
+        mamba_type=MambaAttentionBackendEnum.MAMBA2,
+    )
+    assert mla_spec.page_size_bytes == mamba_spec.page_size_bytes == 64
+    page = mla_spec.page_size_bytes
+
+    def _make_hybrid_worker(
+        engine_id: str,
+        mla_layers: list[str],
+        mamba_layers: list[str],
+        draft_layers: list[str],
+        *,
+        pp_stage: tuple[int, int] | None = None,
+    ):
+        groups = [
+            KVCacheGroup(
+                dict.fromkeys(mla_layers, mla_spec),
+                FullAttentionManager.config(),
+                block_size,
+                unprojected_specs=(mla_spec,),
+            ),
+            KVCacheGroup(
+                dict.fromkeys(mamba_layers, mamba_spec),
+                MambaManager.config(num_speculative_blocks=0),
+                block_size,
+                unprojected_specs=(mamba_spec,),
+            ),
+            KVCacheGroup(
+                dict.fromkeys(draft_layers, mla_spec),
+                FullAttentionManager.config(),
+                block_size,
+                unprojected_specs=(mla_spec,),
+            ),
+        ]
+        tensors: list[KVCacheTensor] = []
+        caches: dict[str, torch.Tensor] = {}
+
+        # MLA group: BLHNC multi-layer allocation (length < stride).
+        raw_mla = torch.zeros(num_blocks * page * len(mla_layers), dtype=torch.int8)
+        t_mla = KVCacheTensor(
+            size=raw_mla.nbytes,
+            layers=list(mla_layers),
+            layer_stride=page,
+            block_stride=page * len(mla_layers),
+        )
+        tensors.append(t_mla)
+        mla_views = create_kv_cache_views(
+            raw_mla, mla_spec, num_blocks, KVCacheLayout.BLHNC, t_mla
+        )
+        caches.update(zip(mla_layers, mla_views))
+
+        # Mamba group: per-layer 1D flat buffers (length == stride).
+        for name in mamba_layers:
+            raw_m = torch.zeros(num_blocks * page, dtype=torch.int8)
+            tensors.append(
+                KVCacheTensor(
+                    size=raw_m.nbytes,
+                    layers=[name],
+                    layer_stride=page,
+                    block_stride=page,
+                )
+            )
+            caches[name] = raw_m
+
+        # Draft group: single-layer BLHNC buffer on last stage / decode.
+        if draft_layers:
+            raw_d = torch.zeros(num_blocks * page * len(draft_layers), dtype=torch.int8)
+            t_d = KVCacheTensor(
+                size=raw_d.nbytes,
+                layers=list(draft_layers),
+                layer_stride=page,
+                block_stride=page * len(draft_layers),
+            )
+            tensors.append(t_d)
+            d_views = create_kv_cache_views(
+                raw_d, mla_spec, num_blocks, KVCacheLayout.BLHNC, t_d
+            )
+            caches.update(zip(draft_layers, d_views))
+
+        config = create_vllm_config(
+            block_size=block_size,
+            kv_role="kv_producer" if pp_stage else "kv_consumer",
+        )
+        config.cache_config.kv_cache_layout = KVCacheLayout.BLHNC.name
+        config.scheduler_config.disable_hybrid_kv_cache_manager = False
+        assert config.kv_transfer_config is not None
+        config.kv_transfer_config.kv_buffer_device = "cuda"
+        if pp_stage:
+            config.parallel_config.pipeline_parallel_size = pp_stage[1]
+        backend = MagicMock()
+        backend.get_supported_kernel_block_sizes.return_value = [block_size]
+        backend.get_name.return_value = "FLASHMLA"
+        backend.get_kv_transfer_name.return_value = "FLASHMLA"
+        backend.full_cls_name.return_value = "fake.FLASHMLA"
+        platform = MagicMock(device_type="cuda")
+        platform.get_nixl_memory_type.return_value = "VRAM"
+        with (
+            patch.object(bw, "NixlWrapper", _RecordingNixl),
+            patch.object(bw, "get_tensor_model_parallel_rank", return_value=0),
+            patch.object(bw, "get_tensor_model_parallel_world_size", return_value=1),
+            patch.object(bw, "get_current_attn_backends", return_value=[backend]),
+            patch.object(bw, "current_platform", platform),
+            patch("threading.Thread"),
+        ):
+            worker = NixlPullConnectorWorker(
+                config, engine_id, KVCacheConfig(num_blocks, tensors, groups)
+            )
+            worker.use_mla = True
+            worker.register_kv_caches(caches)
+        return worker
+
+    decode = _make_hybrid_worker(
+        "decode",
+        ["model.layers.1.attn", "model.layers.3.attn"],
+        ["model.layers.0.mamba", "model.layers.2.mamba"],
+        ["draft_model.layers.0.attn"],
+    )
+    stages = [
+        _make_hybrid_worker(
+            "prefill",
+            ["model.layers.1.attn"],
+            ["model.layers.0.mamba"],
+            [],
+            pp_stage=(0, 2),
+        ),
+        _make_hybrid_worker(
+            "prefill",
+            ["model.layers.3.attn"],
+            ["model.layers.2.mamba"],
+            ["draft_model.layers.0.attn"],
+            pp_stage=(1, 2),
+        ),
+    ]
+    _add_prefill_stages(decode, stages)
+
+    # Full read across MLA, Mamba, and draft groups: both stages issue READs
+    # covering each stage's MLA pages, Mamba states, and draft.
+    meta_full = NixlConnectorMetadata()
+    meta_full.add_new_req_to_recv(
+        request_id="req-full",
+        local_block_ids=([1, 2], [3], [4]),
+        kv_transfer_params={
+            "remote_block_ids": ([5, 6], [7], [2]),
+            "remote_engine_id": "prefill",
+            "remote_request_id": "prefill-req-full",
+            "remote_host": "prefill-host",
+            "remote_port": 1234,
+            "tp_size": 1,
+            "pp_size": 2,
+        },
+    )
+    decode.start_load_kv(meta_full)
+    assert len(decode.nixl_wrapper.xfers) == 2
+
+    nixl = decode.nixl_wrapper
+    stage_handles = [
+        decode._remote_stages["prefill"][pp_rank].xfer_side_handles[0]
+        for pp_rank in range(2)
+    ]
+    actual_transfers = set()
+    for _, local_handle, local_descs, remote_handle, remote_descs in nixl.xfers:
+        pp_rank = stage_handles.index(remote_handle)
+        assert len(local_descs) == len(remote_descs) > 0
+        for local_desc, remote_desc in zip(local_descs, remote_descs, strict=True):
+            local_addr, local_len = nixl.dlists[local_handle][local_desc, :2].tolist()
+            remote_addr, remote_len = nixl.dlists[remote_handle][
+                remote_desc, :2
+            ].tolist()
+            assert local_len == remote_len
+            actual_transfers.add((pp_rank, local_addr, remote_addr, local_len))
+
+    expected_transfers = {
+        (
+            pp_rank,
+            _page_addr(decode, layer, local),
+            _page_addr(stages[pp_rank], layer, remote),
+            page,
+        )
+        for pp_rank, layer, local, remote in (
+            (0, "model.layers.1.attn", 1, 5),
+            (0, "model.layers.1.attn", 2, 6),
+            (1, "model.layers.3.attn", 1, 5),
+            (1, "model.layers.3.attn", 2, 6),
+            (1, "draft_model.layers.0.attn", 4, 2),
+        )
+    }
+    for pp_rank, layer in enumerate(("model.layers.0.mamba", "model.layers.2.mamba")):
+        local = decode.device_kv_caches[layer].data_ptr() + 3 * page
+        remote = stages[pp_rank].device_kv_caches[layer].data_ptr() + 7 * page
+        # The conv and SSM states abut on both sides: one range of the page.
+        expected_transfers.add((pp_rank, local, remote, page))
+    assert actual_transfers == expected_transfers
+
+    # Draft-only blocks (prefix hit on main MLA & Mamba): stage 0 lacks the
+    # draft group so it must take the notify-only path instead of an empty READ.
+    nixl.xfers.clear()
+    sent_notifs: list[tuple[str, bytes | None]] = []
+    nixl.send_notif = lambda agent, notif_msg=None: sent_notifs.append(
+        (agent, notif_msg)
+    )
+    meta_draft_only = NixlConnectorMetadata()
+    meta_draft_only.add_new_req_to_recv(
+        request_id="req-draft",
+        local_block_ids=([], [], [4]),
+        kv_transfer_params={
+            "remote_block_ids": ([5, 6], [7], [2]),
+            "remote_engine_id": "prefill",
+            "remote_request_id": "prefill-req-draft",
+            "remote_host": "prefill-host",
+            "remote_port": 1234,
+            "tp_size": 1,
+            "pp_size": 2,
+        },
+    )
+    decode.start_load_kv(meta_draft_only)
+    assert len(nixl.xfers) == 1
+    assert sent_notifs == [("prefill-pp0", b"prefill-req-draft:1")]
+
+
+@pytest.mark.cpu_test
+def test_pull_from_pp_stages_hybrid_mla_mamba_hetero_tp_blhnc(monkeypatch):
+    """Hetero-TP (P PP2xTP1 -> D PP1xTP2) hybrid MLA+Mamba+draft under BLHNC
+    reads replicated MLA/draft pages and each D rank's sharded Mamba slice."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+        NixlConnectorMetadata,
+    )
+
+    monkeypatch.setenv("VLLM_SSM_CONV_STATE_LAYOUT", "DS")
+
+    block_size = 4
+    num_blocks = 8
+    mla_spec = MLAAttentionSpec(
+        block_size=block_size, num_kv_heads=1, head_size=16, dtype=torch.uint8
+    )
+    # P (TP=1): conv (8, 4)=32B + ssm (4, 1, 8)=32B = 64B (fits in 64B MLA page).
+    # D (TP=2): conv (4, 4)=16B + ssm (2, 1, 8)=16B = 32B, padded to 64B page.
+    p_mamba_spec = mamba2_spec(
+        block_size=block_size,
+        shapes=((8, 4), (4, 1, 8)),
+        dtypes=(torch.uint8, torch.uint8),
+        mamba_type=MambaAttentionBackendEnum.MAMBA2,
+    )
+    d_mamba_spec = mamba2_spec(
+        block_size=block_size,
+        shapes=((4, 4), (2, 1, 8)),
+        dtypes=(torch.uint8, torch.uint8),
+        page_size_padded=mla_spec.page_size_bytes,
+        mamba_type=MambaAttentionBackendEnum.MAMBA2,
+    )
+    page = mla_spec.page_size_bytes
+    assert p_mamba_spec.page_size_bytes == d_mamba_spec.page_size_bytes == page == 64
+
+    def _make_worker(
+        engine_id: str,
+        tp_rank: int,
+        tp_size: int,
+        mamba_spec: MambaSpec,
+        mla_layers: list[str],
+        mamba_layers: list[str],
+        draft_layers: list[str],
+        *,
+        pp_stage: tuple[int, int] | None = None,
+    ):
+        groups = [
+            KVCacheGroup(
+                dict.fromkeys(mla_layers, mla_spec),
+                FullAttentionManager.config(),
+                block_size,
+                unprojected_specs=(mla_spec,),
+            ),
+            KVCacheGroup(
+                dict.fromkeys(mamba_layers, mamba_spec),
+                MambaManager.config(num_speculative_blocks=0),
+                block_size,
+                unprojected_specs=(mamba_spec,),
+            ),
+            KVCacheGroup(
+                dict.fromkeys(draft_layers, mla_spec),
+                FullAttentionManager.config(),
+                block_size,
+                unprojected_specs=(mla_spec,),
+            ),
+        ]
+        tensors: list[KVCacheTensor] = []
+        caches: dict[str, torch.Tensor] = {}
+
+        raw_mla = torch.zeros(num_blocks * page * len(mla_layers), dtype=torch.int8)
+        t_mla = KVCacheTensor(
+            size=raw_mla.nbytes,
+            layers=list(mla_layers),
+            layer_stride=page,
+            block_stride=page * len(mla_layers),
+        )
+        tensors.append(t_mla)
+        caches.update(
+            zip(
+                mla_layers,
+                create_kv_cache_views(
+                    raw_mla, mla_spec, num_blocks, KVCacheLayout.BLHNC, t_mla
+                ),
+            )
+        )
+        for name in mamba_layers:
+            raw_m = torch.zeros(num_blocks * page, dtype=torch.int8)
+            tensors.append(
+                KVCacheTensor(
+                    size=raw_m.nbytes,
+                    layers=[name],
+                    layer_stride=page,
+                    block_stride=page,
+                )
+            )
+            caches[name] = raw_m
+        if draft_layers:
+            raw_d = torch.zeros(num_blocks * page * len(draft_layers), dtype=torch.int8)
+            t_d = KVCacheTensor(
+                size=raw_d.nbytes,
+                layers=list(draft_layers),
+                layer_stride=page,
+                block_stride=page * len(draft_layers),
+            )
+            tensors.append(t_d)
+            caches.update(
+                zip(
+                    draft_layers,
+                    create_kv_cache_views(
+                        raw_d, mla_spec, num_blocks, KVCacheLayout.BLHNC, t_d
+                    ),
+                )
+            )
+
+        config = create_vllm_config(
+            block_size=block_size,
+            kv_role="kv_producer" if pp_stage else "kv_consumer",
+        )
+        config.cache_config.kv_cache_layout = KVCacheLayout.BLHNC.name
+        config.scheduler_config.disable_hybrid_kv_cache_manager = False
+        assert config.kv_transfer_config is not None
+        config.kv_transfer_config.kv_buffer_device = "cuda"
+        if pp_stage:
+            config.parallel_config.pipeline_parallel_size = pp_stage[1]
+        backend = MagicMock()
+        backend.get_supported_kernel_block_sizes.return_value = [block_size]
+        backend.get_name.return_value = "FLASHMLA"
+        backend.get_kv_transfer_name.return_value = "FLASHMLA"
+        backend.full_cls_name.return_value = "fake.FLASHMLA"
+        platform = MagicMock(device_type="cuda")
+        platform.get_nixl_memory_type.return_value = "VRAM"
+        with (
+            patch.object(bw, "NixlWrapper", _RecordingNixl),
+            patch.object(bw, "get_tensor_model_parallel_rank", return_value=tp_rank),
+            patch.object(
+                bw, "get_tensor_model_parallel_world_size", return_value=tp_size
+            ),
+            patch.object(bw, "get_current_attn_backends", return_value=[backend]),
+            patch.object(bw, "current_platform", platform),
+            patch("threading.Thread"),
+        ):
+            worker = NixlPullConnectorWorker(
+                config, engine_id, KVCacheConfig(num_blocks, tensors, groups)
+            )
+            worker.use_mla = True
+            worker.register_kv_caches(caches)
+        return worker
+
+    stages = [
+        _make_worker(
+            "prefill",
+            0,
+            1,
+            p_mamba_spec,
+            ["model.layers.1.attn"],
+            ["model.layers.0.mamba"],
+            [],
+            pp_stage=(0, 2),
+        ),
+        _make_worker(
+            "prefill",
+            0,
+            1,
+            p_mamba_spec,
+            ["model.layers.3.attn"],
+            ["model.layers.2.mamba"],
+            ["draft_model.layers.0.attn"],
+            pp_stage=(1, 2),
+        ),
+    ]
+
+    for d_rank in (0, 1):
+        decode = _make_worker(
+            f"decode-r{d_rank}",
+            d_rank,
+            2,
+            d_mamba_spec,
+            ["model.layers.1.attn", "model.layers.3.attn"],
+            ["model.layers.0.mamba", "model.layers.2.mamba"],
+            ["draft_model.layers.0.attn"],
+        )
+        _add_prefill_stages(decode, stages)
+        meta = NixlConnectorMetadata()
+        meta.add_new_req_to_recv(
+            request_id="req-htp",
+            local_block_ids=([1], [2], [3]),
+            kv_transfer_params={
+                "remote_block_ids": ([4], [5], [6]),
+                "remote_engine_id": "prefill",
+                "remote_request_id": "prefill-req-htp",
+                "remote_host": "prefill-host",
+                "remote_port": 1234,
+                "tp_size": 1,
+                "pp_size": 2,
+            },
+        )
+        decode.start_load_kv(meta)
+        nixl = decode.nixl_wrapper
+        assert len(nixl.xfers) == 2
+        stage_handles = [
+            decode._remote_stages["prefill"][pp_rank].xfer_side_handles[0]
+            for pp_rank in range(2)
+        ]
+        actual = set()
+        for _, lh, l_ids, rh, r_ids in nixl.xfers:
+            pp_rank = stage_handles.index(rh)
+            for ld, rd in zip(l_ids, r_ids, strict=True):
+                la, ll = nixl.dlists[lh][ld, :2].tolist()
+                ra, rl = nixl.dlists[rh][rd, :2].tolist()
+                assert ll == rl
+                actual.add((pp_rank, la, ra, ll))
+        expected = {
+            (
+                pp_rank,
+                _page_addr(decode, layer, local),
+                _page_addr(stages[pp_rank], layer, remote),
+                page,
+            )
+            for pp_rank, layer, local, remote in (
+                (0, "model.layers.1.attn", 1, 4),
+                (1, "model.layers.3.attn", 1, 4),
+                (1, "draft_model.layers.0.attn", 3, 6),
+            )
+        }
+        for pp_rank, layer in enumerate(
+            ("model.layers.0.mamba", "model.layers.2.mamba")
+        ):
+            local = decode.device_kv_caches[layer].data_ptr() + 2 * page
+            remote = stages[pp_rank].device_kv_caches[layer].data_ptr() + 5 * page
+            # Each rank takes its half of x, B, C and the recurrent state.
+            for dst, src, size in ((0, 0, 8), (8, 16, 4), (12, 24, 4), (16, 32, 16)):
+                expected.add((pp_rank, local + dst, remote + src + d_rank * size, size))
+        assert actual == expected

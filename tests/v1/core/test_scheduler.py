@@ -11,7 +11,7 @@ import pytest
 import torch
 from transformers import OPTConfig
 
-from tests.v1.kv_connector.unit.utils import MockKVConnectorMetadata
+from tests.v1.kv_connector.unit.utils import MockKVConfig, MockKVConnectorMetadata
 from vllm.config import (
     CacheConfig,
     ECTransferConfig,
@@ -111,6 +111,7 @@ from .utils import (
     EOS_TOKEN_ID,
     create_requests,
     create_scheduler,
+    mamba_layer,
     mock_kv,
     new_kv_cache_group,
     new_sliding_window_layer,
@@ -2182,6 +2183,28 @@ def test_long_prefill_threshold_ignored_when_alone():
     assert output.num_scheduled_tokens[request.request_id] == 1024
 
 
+@pytest.mark.parametrize(
+    "threshold,adaptive,expected",
+    [(400, False, 400), (100, True, 1024 // 4)],
+)
+def test_long_prefill_threshold_splits_lone_prefill_under_pp(
+    threshold: int, adaptive: bool, expected: int
+):
+    """With pipeline parallelism a lone prefill is still chunked (adaptive: at
+    least the budget over the stages), so its chunks occupy every stage."""
+    scheduler = create_scheduler(
+        max_num_batched_tokens=1024,
+        long_prefill_token_threshold=threshold,
+        long_prefill_token_threshold_adaptive=adaptive,
+        pipeline_parallel_size=4,
+    )
+    request = create_requests(num_requests=1, num_tokens=2000)[0]
+    scheduler.add_request(request)
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens[request.request_id] == expected
+
+
 def test_long_prefill_threshold_applies_with_other_requests():
     """The threshold caps the prefill as soon as another request is queued."""
     scheduler = create_scheduler(
@@ -2199,9 +2222,9 @@ def test_long_prefill_threshold_applies_with_other_requests():
 
 
 def test_long_prefill_threshold_floored_by_fair_share():
-    """With the adaptive flag, the effective threshold never falls below the
-    fair share of the token budget: max_num_batched_tokens / num queued +
-    running requests."""
+    """With the adaptive flag, the effective threshold never falls below a
+    request's max-min fair share of the token budget: the short request's
+    full demand, the rest for the long one."""
     scheduler = create_scheduler(
         max_num_batched_tokens=1024,
         long_prefill_token_threshold=100,
@@ -2213,9 +2236,86 @@ def test_long_prefill_threshold_floored_by_fair_share():
         scheduler.add_request(request)
 
     output = scheduler.schedule()
-    # 100 is below the fair share (1024 // 2 = 512), so the floor binds.
-    assert output.num_scheduled_tokens[long_req.request_id] == 512
+    assert output.num_scheduled_tokens[long_req.request_id] == 1014
     assert output.num_scheduled_tokens[short_req.request_id] == 10
+
+
+def test_adaptive_threshold_splits_the_budget_in_blocks():
+    """Equal long prefills share the whole budget in KV blocks; the leftover
+    block goes to the first."""
+    scheduler = create_scheduler(
+        max_num_batched_tokens=1024,
+        long_prefill_token_threshold=100,
+        long_prefill_token_threshold_adaptive=True,
+    )
+    requests = create_requests(num_requests=3, num_tokens=2000)
+    for request in requests:
+        scheduler.add_request(request)
+
+    output = scheduler.schedule()
+    assert [output.num_scheduled_tokens[r.request_id] for r in requests] == [
+        352,
+        336,
+        336,
+    ]
+
+
+def test_adaptive_threshold_skips_requests_finishing_in_flight():
+    """Requests whose in-flight steps finish them take no share of the budget."""
+    scheduler = create_scheduler(
+        max_num_batched_tokens=1024,
+        long_prefill_token_threshold=256,
+        long_prefill_token_threshold_adaptive=True,
+        async_scheduling=True,
+    )
+    for request in create_requests(
+        num_requests=3, num_tokens=64, max_tokens=1, req_ids=["a", "b", "c"]
+    ):
+        scheduler.add_request(request)
+    scheduler.schedule()
+    long_req = create_requests(num_requests=1, num_tokens=2000, req_ids=["long"])[0]
+    scheduler.add_request(long_req)
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {"long": 1024}
+
+
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_requests_with_pending_lookups_take_no_share(adaptive: bool):
+    """Waiting requests whose external prefix lookup is still in flight are
+    skipped this step, so the request whose lookup returned takes the whole
+    budget."""
+    scheduler = create_scheduler(
+        max_num_batched_tokens=1024,
+        long_prefill_token_threshold=256,
+        long_prefill_token_threshold_adaptive=adaptive,
+        use_kv_connector=mock_kv(matched_tokens=0, is_async=False),
+    )
+    for request in create_requests(
+        num_requests=3, num_tokens=2000, req_ids=["ready", "a", "b"]
+    ):
+        scheduler.add_request(request)
+    connector = scheduler.connector
+    assert connector is not None
+    connector._defers_left.update(a=1, b=1)  # type: ignore[attr-defined]
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {"ready": 1024}
+
+
+@pytest.mark.parametrize(
+    "demands,budget,shares",
+    [
+        ([16384] * 3, 16384, [5504, 5440, 5440]),
+        ([5376, 5504, 5504], 16384, [5376, 5504, 5504]),
+        ([100, 16384, 16384], 16384, [100, 8156, 8128]),
+        ([0, 2000], 1024, [0, 1024]),
+    ],
+)
+def test_fair_shares(demands: list[int], budget: int, shares: list[int]):
+    from vllm.v1.core.sched.utils import fair_shares
+
+    assert fair_shares(demands, budget, 64) == shares
 
 
 def test_update_from_output_routes_sampling_masks_by_request():
@@ -6172,11 +6272,17 @@ def test_ec_connector_cache_miss_fails_metadata_only_item(use_kv_connector):
     assert request.request_id not in scheduler.requests
 
 
-def test_kv_consumer_without_kv_fails_metadata_only_item():
+@pytest.mark.parametrize(
+    "metadata",
+    [{"image_grid_thw": torch.tensor([1, 10, 10])}, {}],
+    ids=["grid", "decode_prompt_reuse"],
+)
+def test_kv_consumer_without_kv_fails_metadata_only_item(metadata):
     """A KV consumer accepts metadata-only items because P's KV covers them.
 
     Without an EC connector, a prompt the KV does not cover (here, no KV at
     all, as after a recomputed load) must fail rather than reach the encoder.
+    Decode-side prompt reuse sends items without any metadata.
     """
     scheduler = create_scheduler(
         model="llava-hf/llava-1.5-7b-hf",
@@ -6189,10 +6295,12 @@ def test_kv_consumer_without_kv_fails_metadata_only_item():
         num_tokens=200,
         mm_positions=[[PlaceholderRange(offset=0, length=100)]],
     )[0]
-    grid = MultiModalFieldElem(
-        data=torch.tensor([1, 10, 10]), field=MultiModalBatchedField()
+    request.mm_features[0].data = MultiModalKwargsItem(
+        {
+            key: MultiModalFieldElem(data=value, field=MultiModalBatchedField())
+            for key, value in metadata.items()
+        }
     )
-    request.mm_features[0].data = MultiModalKwargsItem({"image_grid_thw": grid})
     resolver = PlaceholderMetadataResolver(scheduler.vllm_config.model_config)
     resolver._cache["image"] = {"image_grid_thw"}
     scheduler._ec_metadata_resolver = resolver
@@ -6204,6 +6312,28 @@ def test_kv_consumer_without_kv_fails_metadata_only_item():
 
     scheduler.update_from_output(output, make_empty_encoder_model_runner_output(output))
     assert request.status == RequestStatus.FINISHED_ERROR
+
+
+def test_kv_consumer_runs_metadata_only_item_covered_by_kv():
+    """With P's KV for all but the last prompt token, D encodes nothing."""
+    num_tokens = 200
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        use_kv_connector=MockKVConfig(matched_tokens=num_tokens - 1),
+        kv_role="kv_consumer",
+    )
+    request = create_requests(
+        num_requests=1,
+        num_tokens=num_tokens,
+        mm_positions=[[PlaceholderRange(offset=0, length=100)]],
+    )[0]
+    request.mm_features[0].data = MultiModalKwargsItem()
+
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens[request.request_id] == 1
+    assert not output.scheduled_encoder_inputs
+    assert request.status == RequestStatus.RUNNING
 
 
 @pytest.mark.parametrize("use_kv_connector", [False, True])
@@ -9252,6 +9382,50 @@ def test_async_load_reservation_prevents_wedge_e2e():
     assert b.request_id not in req_to_blocks
 
 
+def test_async_load_reservation_covers_the_ssm_state_pool():
+    """Parked async loads also reserve the decoupled SSM state blocks they need
+    to resume. Reserving only the primary pool let loads that each still needed
+    state blocks fill the SSM pool, so none could resume and nothing ran."""
+    block_size = 16
+    scheduler = create_scheduler(
+        block_size=block_size,
+        enable_prefix_caching=True,
+        mamba_layer_config=mamba_layer(
+            MambaSpec(block_size=block_size, shapes=((1, 1),), dtypes=(torch.float32,)),
+            enable_prefix_caching=True,
+            num_speculative_blocks=0,
+        ),
+        ssm_num_blocks=8,
+        use_kv_connector=mock_kv(matched_tokens=2 * block_size, is_async=True),
+    )
+    ssm_pool = scheduler.kv_cache_manager.ssm_block_pool
+    assert ssm_pool is not None
+    for request in create_requests(
+        num_requests=8, num_tokens=4 * block_size, block_size=block_size
+    ):
+        scheduler.add_request(request)
+
+    output = scheduler.schedule()
+    parked = list(scheduler._parked_reservations)
+    assert parked and all(
+        r.status == RequestStatus.WAITING_FOR_REMOTE_KVS for r in parked
+    )
+    # The admitted loads keep the state blocks they need to resume free.
+    assert ssm_pool.get_num_free_blocks() >= scheduler._parked_reserved_ssm_blocks > 0
+
+    scheduler.update_from_output(
+        output,
+        dataclasses.replace(
+            EMPTY_MODEL_RUNNER_OUTPUT,
+            kv_connector_output=KVConnectorOutput(
+                finished_recving={r.request_id for r in parked}
+            ),
+        ),
+    )
+    scheduler.schedule()
+    assert all(r.status == RequestStatus.RUNNING for r in parked)
+
+
 def test_async_load_admission_reads_parked_reservations_from_cache(monkeypatch):
     """Admitting an async KV load computes only its own reservation, not that of
     every load already parked, which made admissions quadratic in a burst."""
@@ -9271,7 +9445,11 @@ def test_async_load_admission_reads_parked_reservations_from_cache(monkeypatch):
 
     assert [call.args[0].request_id for call in remaining.call_args_list] == new_ids
     parked = scheduler._parked_reservations
-    assert scheduler._parked_reserved_blocks == sum(map(remaining, parked)) > 0
+    assert (
+        scheduler._parked_reserved_blocks
+        == sum(remaining(r).primary for r in parked)
+        > 0
+    )
 
 
 def test_failed_load_reservation_keeps_new_async_loads_out():
@@ -9335,7 +9513,8 @@ def _run_async_load_events(spec, num_spec_tokens, seed, on_demand):
     def check_reservations():
         parked = s._parked_reservations
         assert parked == {r: s._request_remaining_blocks(r) for r in parked}
-        assert s._parked_reserved_blocks == sum(parked.values())
+        assert s._parked_reserved_blocks == sum(b.primary for b in parked.values())
+        assert s._parked_reserved_ssm_blocks == sum(b.ssm for b in parked.values())
         if any(r.status != RequestStatus.WAITING_FOR_REMOTE_KVS for r in parked):
             events.add("promoted_load_held")
         # The queues' tally follows every transition too.
@@ -10546,6 +10725,163 @@ def test_encoder_instance_finishes_request_once_prompt_is_consumed():
     assert request.status == RequestStatus.FINISHED_STOPPED
     # The encoder instance publishes an embedding, not tokens.
     assert request.num_output_tokens == 0
+
+
+@pytest.mark.skip_global_cleanup
+def test_dsv41_cache_only_prefill_finishes_without_sampling():
+    scheduler = create_scheduler(
+        max_num_batched_tokens=1024,
+        use_kv_connector=mock_kv(matched_tokens=0, is_async=False),
+        kv_role="kv_producer",
+    )
+    scheduler.is_dsv41_encoder_only_prefill = True
+    transfer_params = {
+        "do_remote_prefill": True,
+        "remote_num_tokens": 32,
+        "remote_block_ids": ([1, 2],),
+    }
+    assert scheduler.connector is not None
+    scheduler.connector.request_finished = Mock(  # type: ignore[method-assign]
+        return_value=(True, transfer_params)
+    )
+    (request,) = create_requests(num_requests=1, num_tokens=32, max_tokens=8)
+    request.kv_transfer_params = {
+        "do_remote_decode": True,
+        "cache_only": True,
+    }
+    scheduler.add_request(request)
+
+    output = scheduler.schedule()
+    outputs = scheduler.update_from_output(
+        output,
+        make_empty_encoder_model_runner_output(output),
+    )[0].outputs
+
+    # FINISHED_LENGTH_CAPPED ensures disaggregated routers (Dynamo PrefillRouter)
+    # treat the completion as a handoff to Decode rather than a terminal stop.
+    assert request.status == RequestStatus.FINISHED_LENGTH_CAPPED
+    assert request.num_output_tokens == 0
+    assert outputs[0].kv_transfer_params == transfer_params
+    assert request.request_id in scheduler.requests
+    scheduler.connector.request_finished.assert_called_once()
+
+
+@pytest.mark.skip_global_cleanup
+def test_dsv41_cache_only_prefill_async_scheduling_lifecycle():
+    """Async scheduling on encoder-only prefill adds no output placeholders,
+    skips already-scheduled requests while in flight, and completes multi-chunk
+    prefills only after every in-flight chunk finishes."""
+    scheduler = create_scheduler(
+        max_num_batched_tokens=16,
+        async_scheduling=True,
+        use_kv_connector=mock_kv(matched_tokens=0, is_async=False),
+        kv_role="kv_producer",
+    )
+    scheduler.is_dsv41_encoder_only_prefill = True
+    transfer_params = {
+        "do_remote_prefill": True,
+        "remote_num_tokens": 16,
+        "remote_block_ids": ([1],),
+    }
+    assert scheduler.connector is not None
+    scheduler.connector.request_finished = Mock(  # type: ignore[method-assign]
+        return_value=(True, transfer_params)
+    )
+
+    # Single-chunk request with max_tokens > 1 must not add output placeholders
+    # or get re-scheduled as a decode step while its prefill is in flight.
+    (single,) = create_requests(
+        num_requests=1, num_tokens=16, max_tokens=8, req_ids=["single"]
+    )
+    single.kv_transfer_params = {"do_remote_decode": True, "cache_only": True}
+    scheduler.add_request(single)
+
+    step1 = scheduler.schedule()
+    assert step1.num_scheduled_tokens == {"single": 16}
+    assert single.num_output_placeholders == 0
+    assert single.num_output_placeholder_steps == 0
+
+    step2 = scheduler.schedule()
+    assert step2.num_scheduled_tokens == {}
+
+    out1 = scheduler.update_from_output(
+        step1, make_empty_encoder_model_runner_output(step1)
+    )[0].outputs
+    assert single.status == RequestStatus.FINISHED_LENGTH_CAPPED
+    assert single.num_output_tokens == 0
+    assert out1[0].kv_transfer_params == transfer_params
+    assert scheduler.connector.request_finished.call_count == 1
+    scheduler.update_from_output(step2, make_empty_encoder_model_runner_output(step2))
+
+    # Multi-chunk request: Chunk 1 finishing while Chunk 2 is in flight must not
+    # complete the request or publish KV transfer metadata prematurely.
+    (chunked,) = create_requests(
+        num_requests=1, num_tokens=32, max_tokens=8, req_ids=["chunked"]
+    )
+    chunked.kv_transfer_params = {"do_remote_decode": True, "cache_only": True}
+    scheduler.add_request(chunked)
+
+    c_step1 = scheduler.schedule()
+    c_step2 = scheduler.schedule()
+    assert c_step1.num_scheduled_tokens == {"chunked": 16}
+    assert c_step2.num_scheduled_tokens == {"chunked": 16}
+    assert chunked.num_computed_tokens == 32
+    assert chunked.num_in_flight_tokens == 32
+    assert chunked.num_output_placeholders == 0
+
+    # Chunk 1 completes while Chunk 2 is still running on GPU.
+    c_out1 = scheduler.update_from_output(
+        c_step1, make_empty_encoder_model_runner_output(c_step1)
+    )
+    assert c_out1[0].outputs == []
+    assert chunked.status == RequestStatus.RUNNING
+    assert chunked.num_in_flight_tokens == 16
+    assert scheduler.connector.request_finished.call_count == 1
+
+    # While Chunk 2 is in flight, no extra step is scheduled.
+    c_step3 = scheduler.schedule()
+    assert c_step3.num_scheduled_tokens == {}
+
+    # Chunk 2 completes: now all prompt KV/boundary writes are synchronized.
+    c_out2 = scheduler.update_from_output(
+        c_step2, make_empty_encoder_model_runner_output(c_step2)
+    )[0].outputs
+    assert chunked.status == RequestStatus.FINISHED_LENGTH_CAPPED
+    assert chunked.num_in_flight_tokens == 0
+    assert c_out2[0].kv_transfer_params == transfer_params
+    assert scheduler.connector.request_finished.call_count == 2
+    scheduler.update_from_output(
+        c_step3, make_empty_encoder_model_runner_output(c_step3)
+    )
+
+    # Preemption with immediate re-admission (drop_stale_output=True, as used by
+    # KV delivery connectors): stale output must not finish the new attempt early.
+    (preempted,) = create_requests(
+        num_requests=1, num_tokens=16, max_tokens=8, req_ids=["preempted"]
+    )
+    preempted.kv_transfer_params = {"do_remote_decode": True, "cache_only": True}
+    scheduler.add_request(preempted)
+    p_step1 = scheduler.schedule()
+    assert p_step1.num_scheduled_tokens == {"preempted": 16}
+
+    scheduler.running.remove(preempted)
+    scheduler._preempt_request(preempted, timestamp=0.0, drop_stale_output=True)
+    p_step2 = scheduler.schedule()
+    assert p_step2.num_scheduled_tokens == {"preempted": 16}
+
+    p_out1 = scheduler.update_from_output(
+        p_step1, make_empty_encoder_model_runner_output(p_step1)
+    )
+    assert p_out1[0].outputs == []
+    assert preempted.status == RequestStatus.RUNNING
+    assert scheduler.connector.request_finished.call_count == 2
+
+    p_out2 = scheduler.update_from_output(
+        p_step2, make_empty_encoder_model_runner_output(p_step2)
+    )[0].outputs
+    assert preempted.status == RequestStatus.FINISHED_LENGTH_CAPPED
+    assert p_out2[0].kv_transfer_params == transfer_params
+    assert scheduler.connector.request_finished.call_count == 3
 
 
 @pytest.mark.parametrize("ec_role", ["ec_producer", "ec_consumer"])

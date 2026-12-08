@@ -766,6 +766,27 @@ class SingleWriterShmObjectStorage:
 
         return obj
 
+    def acknowledge(
+        self,
+        address: int,
+        monotonic_id: int,
+        signature: list[int] | None = None,
+        key: str | None = None,
+    ) -> None:
+        """Validate a handle and bump `reader_count` without deserializing."""
+        if not self.is_writer:
+            # Reject forged handles before dereferencing the supplied address.
+            self.verify_signature(key, address, monotonic_id, signature)
+
+        with self.ring_buffer.access_buf(address) as (data_view, buf_metadata):
+            self._validate_monotonic_id(address, monotonic_id, buf_metadata)
+
+            if self._reader_lock is not None:
+                with self._reader_lock:
+                    self.increment_reader_flag(data_view[: self.flag_bytes])
+            else:
+                assert self.is_writer
+
     def touch(
         self,
         key: str,

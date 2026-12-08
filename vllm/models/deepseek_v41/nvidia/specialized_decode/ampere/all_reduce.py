@@ -90,6 +90,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cute.runtime import make_fake_stream
 from cutlass.cutlass_dsl import T, dsl_user_op
 
+from vllm.cute_utils.codecs import f32_from_bits, load_s32, load_u32, store_u32
 from vllm.models.common.ops.moe_tail_fusion.primitives import (
     LAMPORT_GENERATIONS,
     NEGATIVE_ZERO_BF16_PAIR,
@@ -100,7 +101,6 @@ from vllm.models.common.ops.moe_tail_fusion.primitives import (
 )
 from vllm.platforms import current_platform
 
-from .codecs import f32_from_bits, load_s32, load_u32, store_u32
 from .mhc import (
     HC,
     PostCollapse,
@@ -420,7 +420,7 @@ class TwoShotAllReducePostCollapse(TwoShotAllReduce):
     ):
         tid, _, _ = cute.arch.thread_idx()
         row, _, _ = cute.arch.block_idx()
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(Storage)
         sSums = storage.sums.get_tensor(cute.make_layout(self.collapse.warps))
         ctas, _, _ = cute.arch.grid_dim()
@@ -533,7 +533,7 @@ class TwoShotAllReduceFinalizePostCollapse(TwoShotAllReducePostCollapse):
     ):
         tid, _, _ = cute.arch.thread_idx()
         row, _, _ = cute.arch.block_idx()
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(Storage)
         sSums = storage.sums.get_tensor(cute.make_layout(self.collapse.warps))
         ctas, _, _ = cute.arch.grid_dim()

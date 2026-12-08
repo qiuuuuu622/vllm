@@ -251,7 +251,7 @@ class MlaQuery:
         part, head, tok0 = cute.arch.block_idx()
         lane, warp = tid % 32, tid // 32
         B, R, L, G = self.tokens, self.rows, self.latent, self.groups
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         qb = alloc(smem, BFloat16, (R, 1536), 128)
         uk = alloc(smem, BFloat16, (128, L))
         qa = alloc(smem, BFloat16, 1536)
@@ -573,7 +573,7 @@ class MlaQuery:
         tid, _, _ = cute.arch.thread_idx()
         part, head, tok0 = cute.arch.block_idx()
         tok0 *= self.tokens
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         T, R, L = self.tokens, self.rows, self.latent
         MT, senders = T // 16, (128 + R - 1) // R
         lane, warp = tid % 32, tid // 32

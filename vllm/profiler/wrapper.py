@@ -5,7 +5,10 @@ import importlib
 import inspect
 import json
 import os
+import subprocess
+import sys
 import threading
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Generator, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
@@ -27,6 +30,7 @@ from vllm.config.profiler import (
 from vllm.config.utils import replace
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.profiler import gzip_trace
 
 logger = init_logger(__name__)
 
@@ -243,7 +247,7 @@ class TorchProfilerWrapper(WorkerProfiler):
         self._torch_profiler_trace_dir = torch_profiler_trace_dir
         self._torch_profiler_use_gzip = profiler_config.torch_profiler_use_gzip
         self._worker_name = worker_name
-        self._custom_trace_handler = on_trace_ready is not None
+        self._gzip_processes: list[subprocess.Popen] = []
         if local_rank in (None, 0):
             logger.info_once(
                 "Torch profiling enabled. Traces will be saved to: %s",
@@ -256,17 +260,6 @@ class TorchProfilerWrapper(WorkerProfiler):
                 profiler_config.torch_profiler_with_memory,
                 profiler_config.torch_profiler_with_stack,
                 profiler_config.torch_profiler_with_flops,
-            )
-
-        # Determine trace handler: use custom handler if provided,
-        # otherwise default to tensorboard trace handler
-        if on_trace_ready is not None:
-            trace_handler = on_trace_ready
-        else:
-            trace_handler = torch.profiler.tensorboard_trace_handler(
-                torch_profiler_trace_dir,
-                worker_name=worker_name,
-                use_gzip=profiler_config.torch_profiler_use_gzip,
             )
 
         self._records_cpu_activity = "CPU" in activities
@@ -301,11 +294,9 @@ class TorchProfilerWrapper(WorkerProfiler):
             profile_memory=profiler_config.torch_profiler_with_memory,
             with_stack=profiler_config.torch_profiler_with_stack,
             with_flops=profiler_config.torch_profiler_with_flops,
-            on_trace_ready=trace_handler,
+            on_trace_ready=on_trace_ready or self._export_trace,
         )
-        self._profiler_kwargs = dict(self._base_profiler_kwargs)
-        if profiler_kwargs:
-            self._profiler_kwargs.update(profiler_kwargs)
+        self.set_profiler_kwargs(profiler_kwargs)
         self.profiler: torch.profiler.profile
 
         # Track if we're using a schedule (need to call step())
@@ -323,30 +314,35 @@ class TorchProfilerWrapper(WorkerProfiler):
 
     @override
     def set_output_name(self, worker_name: str) -> None:
-        if self._active:
-            return
-        self._worker_name = worker_name
-        if self._custom_trace_handler:
-            return
-        self._profiler_kwargs["on_trace_ready"] = (
-            torch.profiler.tensorboard_trace_handler(
-                self._torch_profiler_trace_dir,
-                worker_name=worker_name,
-                use_gzip=self._torch_profiler_use_gzip,
-            )
-        )
+        if not self._active:
+            self._worker_name = worker_name
 
     @override
     def set_profiler_kwargs(self, profiler_kwargs: dict | None) -> None:
-        if self._active:
+        if not self._active:
+            self._profiler_kwargs = {
+                **self._base_profiler_kwargs,
+                **(profiler_kwargs or {}),
+            }
+
+    def _export_trace(self, prof: torch.profiler.profile) -> None:
+        """Save the Chrome trace, then gzip it in a background process.
+
+        Saving holds the GIL, so it stays on this thread. Gzip only needs the
+        saved file and runs in its own process.
+        """
+        os.makedirs(self._torch_profiler_trace_dir, exist_ok=True)
+        path = os.path.join(
+            self._torch_profiler_trace_dir,
+            f"{self._worker_name}.{time.time_ns()}.pt.trace.json",
+        )
+        prof.export_chrome_trace(path)
+        if not self._torch_profiler_use_gzip:
             return
-        on_trace_ready = self._profiler_kwargs["on_trace_ready"]
-        self._profiler_kwargs = {
-            **self._base_profiler_kwargs,
-            "on_trace_ready": on_trace_ready,
-        }
-        if profiler_kwargs:
-            self._profiler_kwargs.update(profiler_kwargs)
+        self._gzip_processes = [p for p in self._gzip_processes if p.poll() is None]
+        self._gzip_processes.append(
+            subprocess.Popen([sys.executable, "-I", gzip_trace.__file__, path])
+        )
 
     def _build_profiler_table(
         self,

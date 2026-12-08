@@ -3,7 +3,8 @@
 
 from __future__ import annotations
 
-import contextlib
+import inspect
+import math
 import os
 import sys
 from dataclasses import dataclass
@@ -11,11 +12,16 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 import torch
 
-from vllm.config import get_current_vllm_config
+import vllm.envs as envs
+from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.config.kernel import (
     FLASHINFER_MOE_EP_BACKENDS,
+    FLASHINFER_MOE_EP_CAKE,
+    FLASHINFER_MOE_EP_CAKE_NVFP4,
     FLASHINFER_MOE_EP_CUTEDSL,
     FLASHINFER_MOE_EP_DEEP_GEMM,
+    FlashInferMoeEpCombineDtype,
+    FlashInferMoeEpRowSchedule,
 )
 from vllm.distributed import get_ep_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
@@ -26,6 +32,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Dynamic128Sym,
     kFp8Static128BlockSym,
     kMxfp4Static,
+    kNvfp4DynamicToken,
     kNvfp4Static,
 )
 from vllm.platforms import current_platform
@@ -40,7 +47,7 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-FlashInferMoeEpKernel = Literal["cutedsl", "deep_gemm"]
+FlashInferMoeEpKernel = Literal["cutedsl", "deep_gemm", "cake"]
 FlashInferMoeEpWeightFormat = Literal["nvfp4", "mxfp4", "fp8_block"]
 Sm90WeightFormat = Literal["fp8_block", "mxfp4"]
 _WEIGHT_FORMATS: dict[QuantKey | None, FlashInferMoeEpWeightFormat] = {
@@ -49,19 +56,29 @@ _WEIGHT_FORMATS: dict[QuantKey | None, FlashInferMoeEpWeightFormat] = {
     kFp8Static128BlockSym: "fp8_block",
 }
 
-# FP4 weights run on the Blackwell megakernels (SM107 included). Block FP8 and
-# MXFP4 weights run on the Hopper pull-style CuTeDSL megakernels with FP8
-# activations.
+# FP4 weights run on the Blackwell megakernels (SM107 included) and on SM120
+# via the Cake W4A4 NVFP4 megakernel. Block FP8 and MXFP4 weights run on the
+# Hopper pull-style CuTeDSL megakernels with FP8 activations.
 _SM90_CAPABILITY = (9, 0)
 _BLACKWELL_CAPABILITIES = frozenset({(10, 0), (10, 3)})
 _SM107_CAPABILITY = (10, 7)
+_SM120_CAPABILITY = (12, 0)
 _FORMAT_CAPABILITIES: dict[FlashInferMoeEpWeightFormat, frozenset[tuple[int, int]]] = {
-    "nvfp4": _BLACKWELL_CAPABILITIES | {_SM107_CAPABILITY},
+    "nvfp4": _BLACKWELL_CAPABILITIES | {_SM107_CAPABILITY, _SM120_CAPABILITY},
     "mxfp4": _BLACKWELL_CAPABILITIES | {_SM107_CAPABILITY, _SM90_CAPABILITY},
     "fp8_block": frozenset({_SM90_CAPABILITY}),
 }
 _SUPPORTED_CAPABILITIES = frozenset().union(*_FORMAT_CAPABILITIES.values())
 _SM107_ROUTE_CHECK_ENV = "FLASHINFER_SM107_MEGA_CHECK_ROUTES"
+_CAKE_COMBINE_DTYPES: frozenset[str] = frozenset({"bf16", "int8"})
+_CAKE_ROW_SCHEDULES: frozenset[str] = frozenset({"auto", "m64", "m128"})
+# Cake's symmetric NCCL windows and scratch scale with EP * max_tokens_per_rank.
+# Targeting EP * cap <= 8192 (1024 on EP8, 512 on EP16) bounds the shared
+# workspace to ~3.4 GiB/GPU on GLM-5.3-Flash (bf16 combine) while keeping all
+# decode batches inside a single launch; larger batches chunk across EP ranks.
+_CAKE_DEFAULT_TOTAL_TOKENS = 8192
+_CAKE_MIN_DEFAULT_TOKENS_PER_RANK = 128
+_CAKE_MAX_TOKENS_PER_RANK_ABI = 32640
 
 
 def _current_capability() -> tuple[int, int] | None:
@@ -77,6 +94,155 @@ def supports_current_device() -> bool:
 
 def is_sm107_device() -> bool:
     return _current_capability() == _SM107_CAPABILITY
+
+
+def is_sm120_device() -> bool:
+    return _current_capability() == _SM120_CAPABILITY
+
+
+def _is_stream_capturing() -> bool:
+    return torch.cuda.is_available() and bool(torch.cuda.is_current_stream_capturing())
+
+
+def _additional_config_value(vllm_config: Any, key: str) -> Any:
+    if vllm_config is None:
+        return None
+    additional = getattr(vllm_config, "additional_config", None)
+    if isinstance(additional, dict):
+        return additional.get(key)
+    return None
+
+
+def resolve_cake_combine_dtype(
+    vllm_config: Any = None,
+) -> FlashInferMoeEpCombineDtype:
+    """Resolve Cake SM120 MegaMoE combine wire codec (`"bf16"` or `"int8"`)."""
+    if vllm_config is None:
+        vllm_config = get_current_vllm_config_or_none()
+    raw = envs.VLLM_FLASHINFER_MOE_EP_COMBINE_DTYPE
+    if raw is None:
+        raw = _additional_config_value(vllm_config, "flashinfer_moe_ep_combine_dtype")
+    if raw is None and vllm_config is not None:
+        kernel_config = getattr(vllm_config, "kernel_config", None)
+        raw = getattr(kernel_config, "flashinfer_moe_ep_combine_dtype", None)
+    value = "bf16" if raw is None else str(raw).strip().lower()
+    if value not in _CAKE_COMBINE_DTYPES:
+        raise ValueError(
+            "flashinfer_moe_ep_combine_dtype must be one of "
+            f"{sorted(_CAKE_COMBINE_DTYPES)}, got {raw!r}"
+        )
+    return cast(FlashInferMoeEpCombineDtype, value)
+
+
+def resolve_cake_row_schedule(
+    vllm_config: Any = None,
+) -> FlashInferMoeEpRowSchedule:
+    """Resolve Cake SM120 MegaMoE row schedule (`"auto"`, `"m64"`, or `"m128"`)."""
+    if vllm_config is None:
+        vllm_config = get_current_vllm_config_or_none()
+    raw = _additional_config_value(vllm_config, "flashinfer_moe_ep_row_schedule")
+    if raw is None and vllm_config is not None:
+        kernel_config = getattr(vllm_config, "kernel_config", None)
+        raw = getattr(kernel_config, "flashinfer_moe_ep_row_schedule", None)
+    value = "auto" if raw is None else str(raw).strip().lower()
+    if value not in _CAKE_ROW_SCHEDULES:
+        raise ValueError(
+            "flashinfer_moe_ep_row_schedule must be one of "
+            f"{sorted(_CAKE_ROW_SCHEDULES)}, got {raw!r}"
+        )
+    return cast(FlashInferMoeEpRowSchedule, value)
+
+
+def resolve_cake_transport_table(vllm_config: Any = None) -> str | tuple[int, ...]:
+    """Resolve Cake SM120 MegaMoE transport table (`"auto"` default)."""
+    if vllm_config is None:
+        vllm_config = get_current_vllm_config_or_none()
+    raw = envs.VLLM_FLASHINFER_MOE_EP_CAKE_TRANSPORT_TABLE
+    if raw is None:
+        raw = _additional_config_value(
+            vllm_config, "flashinfer_moe_ep_cake_transport_table"
+        )
+    if raw is None:
+        return "auto"
+    if isinstance(raw, list):
+        return tuple(raw)
+    return raw
+
+
+def _max_local_tokens_per_rank(moe: FusedMoEConfig) -> int:
+    sp_size = max(1, int(getattr(moe.moe_parallel_config, "sp_size", 1)))
+    return (moe.max_num_tokens + sp_size - 1) // sp_size
+
+
+def resolve_cake_max_tokens_per_rank(
+    moe: FusedMoEConfig,
+    ep_world_size: int,
+    vllm_config: Any = None,
+) -> int:
+    """Resolve per-rank token capacity sized into Cake's shared workspace."""
+    sp_max_tokens = _max_local_tokens_per_rank(moe)
+    if vllm_config is None:
+        vllm_config = get_current_vllm_config_or_none()
+    raw = envs.VLLM_FLASHINFER_MOE_EP_CAKE_MAX_TOKENS
+    if raw is None:
+        raw = _additional_config_value(vllm_config, "flashinfer_moe_ep_cake_max_tokens")
+    if raw is not None:
+        if isinstance(raw, bool):
+            raise ValueError(
+                "flashinfer_moe_ep_cake_max_tokens must be a positive integer, "
+                f"got {raw!r}"
+            )
+        try:
+            cap = int(raw)
+        except (TypeError, ValueError) as err:
+            raise ValueError(
+                "flashinfer_moe_ep_cake_max_tokens must be a positive integer, "
+                f"got {raw!r}"
+            ) from err
+        if cap <= 0 or cap > _CAKE_MAX_TOKENS_PER_RANK_ABI:
+            raise ValueError(
+                "flashinfer_moe_ep_cake_max_tokens must be in "
+                f"[1, {_CAKE_MAX_TOKENS_PER_RANK_ABI}], got {cap}"
+            )
+    else:
+        ep = max(1, int(ep_world_size))
+        aligned = (
+            (_CAKE_DEFAULT_TOTAL_TOKENS // ep)
+            // _CAKE_MIN_DEFAULT_TOKENS_PER_RANK
+            * _CAKE_MIN_DEFAULT_TOKENS_PER_RANK
+        )
+        cap = max(_CAKE_MIN_DEFAULT_TOKENS_PER_RANK, aligned)
+    return min(sp_max_tokens, cap, _CAKE_MAX_TOKENS_PER_RANK_ABI)
+
+
+def _resolve_cake_gate_up_clamp(swiglu_limit: float | None) -> float | None:
+    """Validate and normalize `swiglu_limit` for Cake SM120 (`None`/0 -> unclamped)."""
+    if swiglu_limit is None:
+        return None
+    if (
+        isinstance(swiglu_limit, bool)
+        or not isinstance(swiglu_limit, (int, float))
+        or not math.isfinite(swiglu_limit)
+        or swiglu_limit < 0
+        or float(swiglu_limit) != int(swiglu_limit)
+    ):
+        raise ValueError(
+            "SM120 Cake MegaMoE requires swiglu_limit to be None, 0, or a "
+            f"positive whole number, got {swiglu_limit!r}"
+        )
+    return float(int(swiglu_limit)) if swiglu_limit > 0 else None
+
+
+def _stage_inputs_accepts_rows_by_rank(stage_fn: Any) -> bool:
+    if stage_fn is None:
+        return False
+    try:
+        params = inspect.signature(stage_fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "rows_by_rank" in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
 
 
 def sm90_weight_format(quant_config: FusedMoEQuantConfig) -> Sm90WeightFormat | None:
@@ -141,6 +307,14 @@ _BACKEND_SPECS = {
         kernel="deep_gemm",
         weight_formats=frozenset({"mxfp4"}),
     ),
+    FLASHINFER_MOE_EP_CAKE: FlashInferMoeEpBackendSpec(
+        kernel="cake",
+        weight_formats=frozenset({"nvfp4"}),
+    ),
+    FLASHINFER_MOE_EP_CAKE_NVFP4: FlashInferMoeEpBackendSpec(
+        kernel="cake",
+        weight_formats=frozenset({"nvfp4"}),
+    ),
 }
 
 assert frozenset(_BACKEND_SPECS) == FLASHINFER_MOE_EP_BACKENDS
@@ -180,14 +354,20 @@ def flashinfer_moe_ep_unsupported_reasons(
         unsupported.append(f"weight scheme {weight_key}")
     elif weight_format not in spec.weight_formats:
         unsupported.append(f"{weight_format.upper()} weights")
+    elif spec.kernel == "cake" and capability != _SM120_CAPABILITY:
+        unsupported.append("FlashInfer Cake kernel requires SM120")
     elif capability not in _FORMAT_CAPABILITIES[weight_format]:
         unsupported.append(f"{weight_format.upper()} weights on this GPU")
+    elif spec.kernel == "cutedsl" and capability == _SM120_CAPABILITY:
+        unsupported.append("FlashInfer CuTeDSL kernel on SM120")
     elif spec.kernel == "deep_gemm" and capability == _SM90_CAPABILITY:
         unsupported.append("FlashInfer DeepGEMM kernel on Hopper")
     elif spec.kernel == "deep_gemm" and capability not in _BLACKWELL_CAPABILITIES:
         unsupported.append(f"{weight_format.upper()} weights on this GPU")
     if weight_key == kNvfp4Static and activation_key is None:
         unsupported.append("A16 activations with NVFP4 weights")
+    if weight_key == kNvfp4Static and activation_key == kNvfp4DynamicToken:
+        unsupported.append("per-token activations with NVFP4 weights")
     if weight_key == kFp8Static128BlockSym and activation_key != kFp8Dynamic128Sym:
         unsupported.append(f"activation scheme {activation_key} with block FP8")
     if moe.skip_final_all_reduce:
@@ -198,6 +378,47 @@ def flashinfer_moe_ep_unsupported_reasons(
         unsupported.append("expert bias")
     if moe.swiglu_alpha is not None or moe.swiglu_beta is not None:
         unsupported.append("custom SwiGLU alpha or beta")
+    if spec.kernel == "cake":
+        top_k = getattr(moe, "experts_per_token", None)
+        if top_k is not None and not (1 <= top_k <= 16):
+            unsupported.append(f"top_k {top_k} (requires 1..16)")
+        hidden_dim = getattr(moe, "hidden_dim", None)
+        if hidden_dim is not None:
+            max_hidden = 7168 if (top_k is not None and top_k > 9) else 7680
+            if hidden_dim <= 0 or hidden_dim % 1024 != 0 or hidden_dim > max_hidden:
+                unsupported.append(
+                    f"hidden_dim {hidden_dim} (requires multiple of 1024 "
+                    f"up to {max_hidden})"
+                )
+        intermediate_size = getattr(moe, "intermediate_size", None)
+        if intermediate_size is not None and (
+            intermediate_size <= 0 or intermediate_size % 128 != 0
+        ):
+            unsupported.append(
+                f"intermediate_size {intermediate_size} (requires multiple of 128)"
+            )
+        ep_size = getattr(moe.moe_parallel_config, "ep_size", None)
+        if ep_size is not None and not (2 <= ep_size <= 32):
+            unsupported.append(f"EP world size {ep_size} (requires 2..32)")
+        num_experts = getattr(moe, "num_experts", None)
+        if num_experts is not None:
+            if num_experts <= 0 or num_experts > 1024:
+                unsupported.append(f"num_experts {num_experts} (requires 1..1024)")
+            elif ep_size is not None and ep_size > 0:
+                if num_experts % ep_size != 0:
+                    unsupported.append(
+                        f"num_experts {num_experts} not divisible by ep_size {ep_size}"
+                    )
+                elif num_experts // ep_size > 128:
+                    unsupported.append(
+                        f"{num_experts // ep_size} local experts per rank (max 128)"
+                    )
+        swiglu_limit = getattr(moe, "swiglu_limit", None)
+        if swiglu_limit is not None:
+            try:
+                _resolve_cake_gate_up_clamp(swiglu_limit)
+            except ValueError:
+                unsupported.append(f"non-integer swiglu_limit {swiglu_limit}")
     if (
         spec.kernel == "deep_gemm"
         and moe.routing_method is not RoutingMethodType.DeepseekV4
@@ -357,6 +578,7 @@ def sm90_fp8_block_moe_ep_weights(
 class _FlashInferMoeEpApi:
     def __init__(self) -> None:
         try:
+            import flashinfer.moe_ep as moe_ep
             from flashinfer.moe_ep import (
                 BootstrapConfig,
                 DeepGemmMegaMoeConfig,
@@ -391,6 +613,9 @@ class _FlashInferMoeEpApi:
         self.Sm90Mxfp4MegaMoeConfig = Sm90_Fp8_Mxfp4_Bf16_PullCutedsl_MegaMoeConfig
         self.Sm107Nvfp4MegaMoeConfig = Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig
         self.Sm107Mxfp4MegaMoeConfig = Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig
+        self.Sm120Nvfp4CakeMegaMoeConfig = getattr(
+            moe_ep, "Sm120_Nvfp4_Nvfp4_Bf16_Cake_MegaMoeConfig", None
+        )
 
 
 def _load_flashinfer_moe_ep_api() -> _FlashInferMoeEpApi:
@@ -436,13 +661,22 @@ class FlashInferMoeEp:
             process_group=process_group,
             device=torch.accelerator.current_device_index(),
         )
-        fleet_params = api.FleetParams(
-            num_experts=moe.num_experts,
-            max_tokens_per_rank=moe.max_num_tokens,
-            token_hidden_size=moe.hidden_dim,
-        )
         capability = _current_capability()
         sm107 = capability == _SM107_CAPABILITY
+        is_cake = spec.kernel == "cake"
+        vllm_config = get_current_vllm_config_or_none() if is_cake else None
+        max_tokens_per_rank = (
+            resolve_cake_max_tokens_per_rank(
+                moe, ep_group.world_size, vllm_config=vllm_config
+            )
+            if is_cake
+            else moe.max_num_tokens
+        )
+        fleet_params = api.FleetParams(
+            num_experts=moe.num_experts,
+            max_tokens_per_rank=max_tokens_per_rank,
+            token_hidden_size=moe.hidden_dim,
+        )
         sm90_format: Sm90WeightFormat | None = (
             "fp8_block"
             if weight_format == "fp8_block"
@@ -457,7 +691,30 @@ class FlashInferMoeEp:
             # The DeepSeek-V4 router can return non-finite scores on valid routes,
             # which FlashInfer 0.7.3's SM107 route check turns into a device assert.
             os.environ.setdefault(_SM107_ROUTE_CHECK_ENV, "0")
-        if sm90_format == "fp8_block":
+        if is_cake:
+            cake_config_cls = api.Sm120Nvfp4CakeMegaMoeConfig
+            if cake_config_cls is None:
+                raise RuntimeError(
+                    "FlashInfer SM120 Cake NVFP4 MegaMoE requires "
+                    "Sm120_Nvfp4_Nvfp4_Bf16_Cake_MegaMoeConfig "
+                    "(FlashInfer PR #8634 / 0rz/flashinfer#5)"
+                )
+            megakernel = cake_config_cls(
+                intermediate_size=moe.intermediate_size,
+                top_k=moe.experts_per_token,
+                gate_up_clamp=_resolve_cake_gate_up_clamp(moe.swiglu_limit),
+                fast_math=True,
+                apply_routing_weights_before_fc2=True,
+                combine_dtype=resolve_cake_combine_dtype(vllm_config),
+                row_schedule=resolve_cake_row_schedule(vllm_config),
+                transport_table=resolve_cake_transport_table(vllm_config),
+                knobs=None,
+                input_norm_const=epilogue.input_norm_const,
+                fc1_alpha=None,
+                fc2_alpha=None,
+                fc1_norm_const=None,
+            )
+        elif sm90_format == "fp8_block":
             megakernel = api.Sm90PullFp8MegaMoeConfig(
                 intermediate_size=moe.intermediate_size,
                 top_k=moe.experts_per_token,
@@ -527,12 +784,14 @@ class FlashInferMoeEp:
                 assert w13_scale is not None and w2_scale is not None
                 w13_scale = w13_scale.view(torch.float8_e8m0fnu)
                 w2_scale = w2_scale.view(torch.float8_e8m0fnu)
-            # Packed SM90 MXFP4 goes in as loaded: FlashInfer folds its E8M0
-            # scales into the kernel layout instead of requantizing.
+            # Packed SM90 MXFP4 and SM120 Cake NVFP4 go in verbatim as
+            # PrequantizedMoEWeights so FlashInfer transforms them directly
+            # without requantizing.
+            use_prequantized = sm90_format == "mxfp4" or (
+                is_cake and w13_scale is not None and w2_scale is not None
+            )
             weight_pack_cls = (
-                api.PrequantizedMoEWeights
-                if sm90_format == "mxfp4"
-                else api.MoEWeightPack
+                api.PrequantizedMoEWeights if use_prequantized else api.MoEWeightPack
             )
             weight_pack = weight_pack_cls(
                 w13=weights.w13,
@@ -563,16 +822,41 @@ class FlashInferMoeEp:
             ]
         self._device = weights.w13.device
         self._hidden_size = moe.hidden_dim
-        self._max_num_tokens = moe.max_num_tokens
+        self._max_num_tokens = max_tokens_per_rank
+        self._max_input_tokens = (
+            _max_local_tokens_per_rank(moe) if is_cake else moe.max_num_tokens
+        )
         self._num_experts = moe.num_experts
         self._top_k = moe.experts_per_token
+        self._ep_world_size = ep_group.world_size
         self._epilogue: FlashInferMoeEpEpilogue | None = epilogue
         # SM107 uses FlashInfer's owned output, which reduces only the live rows.
         self._return_workspace_view = (
-            moe.routing_method is RoutingMethodType.DeepseekV4 and not sm107
+            moe.routing_method is RoutingMethodType.DeepseekV4
+            and not sm107
+            and not is_cake
         )
         self._sm90_format = sm90_format
-        logger.info_once("FlashInfer MoE-EP megakernel: %s", type(megakernel).__name__)
+        self._is_cake = is_cake
+        self._stage_accepts_rows_by_rank = (
+            _stage_inputs_accepts_rows_by_rank(
+                getattr(self._mega_layer, "stage_inputs", None)
+            )
+            if is_cake
+            else False
+        )
+        if is_cake:
+            logger.info_once(
+                "FlashInfer MoE-EP megakernel: %s "
+                "(workspace max_tokens_per_rank=%d, ep_world_size=%d)",
+                type(megakernel).__name__,
+                max_tokens_per_rank,
+                ep_group.world_size,
+            )
+        else:
+            logger.info_once(
+                "FlashInfer MoE-EP megakernel: %s", type(megakernel).__name__
+            )
 
     @property
     def can_overlap_shared_experts(self) -> bool:
@@ -584,8 +868,12 @@ class FlashInferMoeEp:
 
     @property
     def topk_indices_dtype(self) -> torch.dtype:
-        # The SM90 MXFP4 kernel takes int64 expert ids.
-        return torch.int64 if self._sm90_format == "mxfp4" else torch.int32
+        # SM90 MXFP4 and SM120 Cake kernels take int64 expert ids.
+        return (
+            torch.int64
+            if (self._sm90_format == "mxfp4" or self._is_cake)
+            else torch.int32
+        )
 
     @property
     def is_monolithic(self) -> bool:
@@ -607,6 +895,151 @@ class FlashInferMoeEp:
             fc1_norm_const=epilogue.fc1_norm_const,
         )
 
+    def _ep_rows_from_dp_metadata(self, dp_metadata: Any) -> tuple[int, ...] | None:
+        local_sizes = getattr(dp_metadata, "local_sizes", None)
+        if local_sizes is not None and len(local_sizes) == self._ep_world_size:
+            return tuple(int(v) for v in local_sizes)
+        dp_tokens = getattr(dp_metadata, "num_tokens_across_dp_cpu", None)
+        if dp_tokens is None:
+            return None
+        counts = [int(v) for v in dp_tokens.tolist()]
+        if not counts:
+            return None
+        if len(counts) == self._ep_world_size:
+            return tuple(counts)
+        if self._ep_world_size % len(counts) == 0:
+            sp = self._ep_world_size // len(counts)
+            return tuple((c + sp - 1) // sp for c in counts for _ in range(sp))
+        return None
+
+    def _cake_schedule(
+        self, local_num_tokens: int
+    ) -> tuple[int, tuple[int, ...]] | None:
+        """Rank-uniform `(compile_tokens_per_rank, rows_by_rank)` for Cake.
+
+        Uses DP/SP metadata when available so Cake skips its per-layer host-sync
+        routing all-gather and picks the row schedule from actual per-rank rows.
+        During CUDA graph capture without DP metadata, every rank captures the
+        same bucket size.
+        """
+        if is_forward_context_available():
+            dp_metadata = get_forward_context().dp_metadata
+            if dp_metadata is not None:
+                rows = self._ep_rows_from_dp_metadata(dp_metadata)
+                if rows is not None:
+                    return max(max(rows), local_num_tokens), rows
+        if _is_stream_capturing():
+            rows = (local_num_tokens,) * self._ep_world_size
+            return local_num_tokens, rows
+        return None
+
+    def _stage_cake_inputs(
+        self,
+        tensors: Any,
+        *,
+        compile_tokens_per_rank: int,
+        rows_by_rank: tuple[int, ...],
+    ) -> None:
+        assert self._mega_layer is not None
+        if self._stage_accepts_rows_by_rank:
+            self._mega_layer.stage_inputs(
+                tensors,
+                compile_tokens_per_rank=compile_tokens_per_rank,
+                rows_by_rank=rows_by_rank,
+            )
+        else:
+            self._mega_layer.stage_inputs(
+                tensors,
+                compile_tokens_per_rank=compile_tokens_per_rank,
+            )
+
+    def _cake_global_max_rows(self, local_rows: int) -> int:
+        if self._ep_world_size <= 1 or not torch.distributed.is_initialized():
+            return local_rows
+        ep_group = get_ep_group()
+        device_group = getattr(ep_group, "device_group", None)
+        if not isinstance(device_group, torch.distributed.ProcessGroup):
+            return local_rows
+        rows_tensor = torch.tensor([local_rows], dtype=torch.int64, device=self._device)
+        torch.distributed.all_reduce(
+            rows_tensor,
+            op=torch.distributed.ReduceOp.MAX,
+            group=device_group,
+        )
+        return int(rows_tensor.item())
+
+    def _run_cake_chunked_scheduled(
+        self,
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+        *,
+        bound: int,
+        rows_by_rank: tuple[int, ...],
+    ) -> torch.Tensor:
+        assert self._mega_layer is not None
+        local_rows = hidden_states.shape[0]
+        cap = self._max_num_tokens
+        out = torch.empty_like(hidden_states)
+        for start in range(0, bound, cap):
+            if start < local_rows:
+                end = min(local_rows, start + cap)
+                chunk_tensors = self._tensors(
+                    hidden_states[start:end],
+                    topk_ids[start:end],
+                    topk_weights[start:end],
+                )
+            else:
+                end = start
+                chunk_tensors = self._tensors(
+                    hidden_states[:0], topk_ids[:0], topk_weights[:0]
+                )
+            chunk_rows = tuple(max(0, min(r - start, cap)) for r in rows_by_rank)
+            chunk_bound = max(max(chunk_rows), end - start)
+            self._stage_cake_inputs(
+                chunk_tensors,
+                compile_tokens_per_rank=chunk_bound,
+                rows_by_rank=chunk_rows,
+            )
+            chunk_out = self._mega_layer.compute_staged(output=None)
+            if end > start:
+                out[start:end].copy_(chunk_out)
+        return out
+
+    def _run_cake_chunked_eager(
+        self,
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+        *,
+        global_max_rows: int,
+    ) -> torch.Tensor:
+        assert self._mega_layer is not None
+        local_rows = hidden_states.shape[0]
+        cap = self._max_num_tokens
+        out = torch.empty_like(hidden_states)
+        for start in range(0, global_max_rows, cap):
+            if start < local_rows:
+                end = min(local_rows, start + cap)
+                chunk_tensors = self._tensors(
+                    hidden_states[start:end],
+                    topk_ids[start:end],
+                    topk_weights[start:end],
+                )
+            else:
+                end = start
+                chunk_tensors = self._tensors(
+                    hidden_states[:0], topk_ids[:0], topk_weights[:0]
+                )
+            chunk_out = self._mega_layer.forward(
+                chunk_tensors,
+                workspace=None,
+                return_workspace_view=False,
+            )
+            if end > start:
+                out[start:end].copy_(chunk_out)
+        return out
+
     def __call__(
         self,
         hidden_states: torch.Tensor,
@@ -615,14 +1048,52 @@ class FlashInferMoeEp:
     ) -> torch.Tensor:
         if self._mega_layer is None:
             raise RuntimeError("FlashInfer MoE-EP layer was destroyed")
-        if hidden_states.shape[0] > self._max_num_tokens:
+        local_rows = hidden_states.shape[0]
+        if not self._is_cake and local_rows > self._max_num_tokens:
             raise ValueError(
-                f"FlashInfer MoE-EP got {hidden_states.shape[0]} tokens, but "
+                f"FlashInfer MoE-EP got {local_rows} tokens, but "
                 f"the workspace supports at most {self._max_num_tokens}"
             )
-        tensors = self._tensors(
-            hidden_states, topk_ids.to(self.topk_indices_dtype), topk_weights
-        )
+        topk_ids_cast = topk_ids.to(self.topk_indices_dtype)
+        if self._is_cake:
+            if topk_weights.dtype != torch.float32:
+                topk_weights = topk_weights.to(torch.float32)
+            schedule = self._cake_schedule(local_rows)
+            if schedule is not None:
+                bound, rows_by_rank = schedule
+                if bound <= self._max_num_tokens:
+                    tensors = self._tensors(hidden_states, topk_ids_cast, topk_weights)
+                    self._stage_cake_inputs(
+                        tensors,
+                        compile_tokens_per_rank=bound,
+                        rows_by_rank=rows_by_rank,
+                    )
+                    return self._mega_layer.compute_staged(output=None)
+                return self._run_cake_chunked_scheduled(
+                    hidden_states,
+                    topk_ids_cast,
+                    topk_weights,
+                    bound=bound,
+                    rows_by_rank=rows_by_rank,
+                )
+            if local_rows > self._max_num_tokens or (
+                self._max_input_tokens > self._max_num_tokens
+            ):
+                global_max_rows = self._cake_global_max_rows(local_rows)
+                if global_max_rows > self._max_num_tokens:
+                    return self._run_cake_chunked_eager(
+                        hidden_states,
+                        topk_ids_cast,
+                        topk_weights,
+                        global_max_rows=global_max_rows,
+                    )
+            tensors = self._tensors(hidden_states, topk_ids_cast, topk_weights)
+            return self._mega_layer.forward(
+                tensors,
+                workspace=None,
+                return_workspace_view=False,
+            )
+        tensors = self._tensors(hidden_states, topk_ids_cast, topk_weights)
         return self._mega_layer.forward(
             tensors,
             workspace=self._workspace(),
@@ -688,10 +1159,35 @@ class FlashInferMoeEp:
             raise RuntimeError("FlashInfer MoE-EP layer was destroyed")
         get_weights = getattr(layer, "get_transformed_weights", None)
         # FlashInfer 0.7.3–0.7.5 predate the public accessor.
-        weights = get_weights() if get_weights is not None else layer._transformed
+        transformed = get_weights() if get_weights is not None else layer._transformed
+        if self._is_cake:
+            # TransformedCakeNvfp4MegaWeights stores routed weights in
+            # w1_fp4 [L, 2I, H/2] / w2_fp4 [L, H, I/2] and scale vectors in
+            # w1_sfb / w2_sfb over (L + 1) segments (the trailing segment holds
+            # the shared expert / filler). Expose the L routed segments as
+            # contiguous uint8 views aliasing the kernel's TMA buffers.
+            local = transformed.local_experts
+            w1_sf_rows = transformed.w1_sfb.shape[0] // (local + 1)
+            w2_sf_rows = transformed.w2_sfb.shape[0] // (local + 1)
+            fc1_sf = (
+                transformed.w1_sfb[: local * w1_sf_rows]
+                .view(local, w1_sf_rows, -1)
+                .view(torch.uint8)
+            )
+            fc2_sf = (
+                transformed.w2_sfb[: local * w2_sf_rows]
+                .view(local, w2_sf_rows, -1)
+                .view(torch.uint8)
+            )
+            return (
+                _expert_major_bytes(transformed.w1_fp4),
+                fc1_sf,
+                _expert_major_bytes(transformed.w2_fp4),
+                fc2_sf,
+            )
         # The SM90 legs end in two scale slots: unused by blockwise FP8, while
         # MXFP4 keeps a per-expert scale there (hence no EPLB).
-        (fc1_weight, fc1_sf, *_), (fc2_weight, fc2_sf, *_) = weights
+        (fc1_weight, fc1_sf, *_), (fc2_weight, fc2_sf, *_) = transformed
         # Block-FP8 weights keep their dtype, so the layer holds the kernel's
         # FP8 runtime layout that preprocessed-weight loading rebuilds from.
         as_bytes = self._sm90_format != "fp8_block"
@@ -718,8 +1214,12 @@ class FlashInferMoeEp:
         self._epilogue = None
 
     def __del__(self) -> None:
-        with contextlib.suppress(Exception):
+        # Avoid contextlib.suppress here: module globals may already be None
+        # during interpreter shutdown.
+        try:  # noqa: SIM105
             self.destroy()
+        except Exception:
+            pass
 
 
 def _expert_major_bytes(tensor: torch.Tensor, as_bytes: bool = True) -> torch.Tensor:

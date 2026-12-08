@@ -408,7 +408,7 @@ class _BoundaryDeviceKernel:
             cute.ReductionOp.ADD, init_val=Float32(0.0), reduction_profile=0
         )
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         warp_sums = smem.allocate_array(Float32, self.warps * self.values)
         cluster_sums = smem.allocate_array(Float32, self.cluster_size * self.values)
         totals = smem.allocate_array(Float32, self.values)
@@ -659,7 +659,7 @@ class _GroupBoundaryDeviceKernel(_BoundaryDeviceKernel):
         # same outputs.
         last = m - 1
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         staged = smem.allocate_array(
             Uint32, tokens * HC * groups * 4, byte_alignment=16
         )

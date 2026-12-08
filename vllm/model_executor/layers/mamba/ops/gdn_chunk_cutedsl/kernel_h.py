@@ -161,7 +161,7 @@ class Sm100ChunkHKernel:
                 dtype, layout.outer, byte_alignment=128, swizzle=layout.inner
             )
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
 
         # remove size=1 modes
         sW = allocate_tensor(smem, BFloat16, W_tma.smem_layout)[None, 0, None, None]

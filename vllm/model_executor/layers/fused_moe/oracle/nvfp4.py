@@ -28,6 +28,7 @@ from vllm.model_executor.layers.quantization.utils.flashinfer_fp4_moe import (
     nvfp4_swizzled_scale_to_cutedsl_mma_view,
     prepare_nvfp4_moe_layer_for_fi_or_cutlass,
     prepare_nvfp4_moe_layer_for_flashinfer_cutedsl,
+    prepare_nvfp4_moe_layer_for_flashinfer_cutedsl_sm12x,
 )
 from vllm.model_executor.layers.quantization.utils.humming import prioritize_humming
 from vllm.model_executor.layers.quantization.utils.marlin_utils_fp4 import (
@@ -41,6 +42,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kNvfp4DynamicToken,
 )
 from vllm.model_executor.utils import move_parameter, refill_derived
+from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
 
@@ -57,6 +59,7 @@ class NvFp4MoeBackend(Enum):
     HUMMING = "HUMMING"
     EMULATION = "EMULATION"
     FLASHINFER_MOE_EP_CUTEDSL = "FLASHINFER_MOE_EP_CUTEDSL"
+    FLASHINFER_MOE_EP_CAKE = "FLASHINFER_MOE_EP_CAKE"
     # No compute backend: requantization sources only dequantize weights.
     NONE = "NONE"
 
@@ -78,6 +81,14 @@ FLASHINFER_NVFP4_MOE_BACKENDS = [
     NvFp4MoeBackend.FLASHINFER_CUTEDSL_BATCHED,
     NvFp4MoeBackend.FLASHINFER_B12X,
 ]
+
+
+FLASHINFER_MOE_EP_NVFP4_BACKENDS = frozenset(
+    {
+        NvFp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL,
+        NvFp4MoeBackend.FLASHINFER_MOE_EP_CAKE,
+    }
+)
 
 
 def is_global_sf_supported_for_nvfp4_backend(backend: NvFp4MoeBackend) -> bool:
@@ -119,8 +130,11 @@ def backend_to_kernel_cls(
         from vllm.model_executor.layers.fused_moe.experts.flashinfer_cutedsl_moe import (  # noqa: E501
             FlashInferCuteDSLExperts,
         )
+        from vllm.model_executor.layers.fused_moe.experts.flashinfer_cutedsl_sm12x_moe import (  # noqa: E501
+            FlashInferCuteDSLSm12xExperts,
+        )
 
-        return [FlashInferCuteDSLExperts]
+        return [FlashInferCuteDSLExperts, FlashInferCuteDSLSm12xExperts]
 
     elif backend == NvFp4MoeBackend.FLASHINFER_CUTEDSL_BATCHED:
         from vllm.model_executor.layers.fused_moe.experts.flashinfer_cutedsl_batched_moe import (  # noqa: E501
@@ -167,7 +181,10 @@ def backend_to_kernel_cls(
         )
 
         return [Nvfp4QuantizationEmulationTritonExperts]
-    elif backend == NvFp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL:
+    elif backend in (
+        NvFp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL,
+        NvFp4MoeBackend.FLASHINFER_MOE_EP_CAKE,
+    ):
         from vllm.model_executor.layers.fused_moe.experts.flashinfer_moe_ep import (  # noqa: E501
             FlashInferMoeEpExperts,
         )
@@ -186,6 +203,8 @@ def map_nvfp4_backend(runner_backend: MoEBackend) -> NvFp4MoeBackend:
         "flashinfer_cutlass": NvFp4MoeBackend.FLASHINFER_CUTLASS,
         "flashinfer_cutedsl": NvFp4MoeBackend.FLASHINFER_CUTEDSL,
         "flashinfer_moe_ep_cutedsl": NvFp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL,
+        "flashinfer_moe_ep_cake": NvFp4MoeBackend.FLASHINFER_MOE_EP_CAKE,
+        "flashinfer_moe_ep_cake_nvfp4": NvFp4MoeBackend.FLASHINFER_MOE_EP_CAKE,
         "flashinfer_b12x": NvFp4MoeBackend.FLASHINFER_B12X,
         "marlin": NvFp4MoeBackend.MARLIN,
         "humming": NvFp4MoeBackend.HUMMING,
@@ -261,12 +280,21 @@ def select_nvfp4_moe_backend(
         NvFp4MoeBackend.HUMMING,
         NvFp4MoeBackend.EMULATION,
     ]
-    AVAILABLE_BACKENDS = prioritize_humming(AVAILABLE_BACKENDS)
+    per_token_backends = PER_TOKEN_NVFP4_MOE_BACKENDS
+    # On SM120, Humming's TMA + Stream-K NVFP4 W4A16 kernels beat Marlin across
+    # all batch sizes while W4A4 backends stay ranked ahead of both.
+    if current_platform.is_cuda() and current_platform.is_device_capability_family(120):
+        marlin_idx = AVAILABLE_BACKENDS.index(NvFp4MoeBackend.MARLIN)
+        humming_idx = AVAILABLE_BACKENDS.index(NvFp4MoeBackend.HUMMING)
+        if humming_idx > marlin_idx:
+            AVAILABLE_BACKENDS.insert(marlin_idx, AVAILABLE_BACKENDS.pop(humming_idx))
+        # Humming quantizes per-token inputs itself (DynamicGroupToken W4A4).
+        per_token_backends = per_token_backends | {NvFp4MoeBackend.HUMMING}
+    else:
+        AVAILABLE_BACKENDS = prioritize_humming(AVAILABLE_BACKENDS)
     per_token_activation = activation_key == kNvfp4DynamicToken
     if per_token_activation:
-        AVAILABLE_BACKENDS = [
-            b for b in AVAILABLE_BACKENDS if b in PER_TOKEN_NVFP4_MOE_BACKENDS
-        ]
+        AVAILABLE_BACKENDS = [b for b in AVAILABLE_BACKENDS if b in per_token_backends]
 
     NVFP4_BACKENDS_WITH_CLAMP = {
         NvFp4MoeBackend.B12X,
@@ -274,6 +302,7 @@ def select_nvfp4_moe_backend(
         NvFp4MoeBackend.FLASHINFER_CUTLASS,
         NvFp4MoeBackend.FLASHINFER_CUTEDSL,
         NvFp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL,
+        NvFp4MoeBackend.FLASHINFER_MOE_EP_CAKE,
         NvFp4MoeBackend.VLLM_CUTLASS,
         NvFp4MoeBackend.MARLIN,
         NvFp4MoeBackend.EMULATION,
@@ -294,6 +323,23 @@ def select_nvfp4_moe_backend(
     oracle = NvFp4MoEKernelOracle(config, weight_key, activation_key)
 
     # Handle explicit moe_backend from user.
+    # FlashInfer MoE-EP NVFP4 megakernels only handle W4A4 layers with
+    # checkpoint activation scales. Layers using W4A16 weight-only (e.g.
+    # GLM-5.3-Flash MTP layer 45 under nvfp4_weight_only) or per-token NVFP4
+    # activations fall through to auto-selection (Humming/Marlin W4A16 on
+    # SM120, TRTLLM/CuteDSL on SM100) and run with NaiveDPEP or NoDPEP
+    # prepare/finalize under all2all_backend='passthrough'.
+    if requested_backend in FLASHINFER_MOE_EP_NVFP4_BACKENDS and activation_key in (
+        None,
+        kNvfp4DynamicToken,
+    ):
+        logger.info_once(
+            "NVFP4 MoE layer uses %s activations, which %s does not "
+            "support; falling back to auto NVFP4 MoE backend selection.",
+            "A16 (weight-only)" if activation_key is None else activation_key,
+            runner_backend,
+        )
+        requested_backend = None
     if requested_backend is not None:
         # For batched activation format, use batched variant if available.
         if (
@@ -301,10 +347,7 @@ def select_nvfp4_moe_backend(
             and requested_backend == NvFp4MoeBackend.FLASHINFER_CUTEDSL
         ):
             requested_backend = NvFp4MoeBackend.FLASHINFER_CUTEDSL_BATCHED
-        if (
-            per_token_activation
-            and requested_backend not in PER_TOKEN_NVFP4_MOE_BACKENDS
-        ):
+        if per_token_activation and requested_backend not in per_token_backends:
             raise ValueError(
                 f"moe_backend={runner_backend!r} does not support per-token "
                 "NVFP4 activation for this activation format."
@@ -323,11 +366,29 @@ def select_nvfp4_moe_backend(
             )
         return oracle.return_or_raise(requested_backend, AVAILABLE_BACKENDS)
 
+    # Prefer native backends that execute the requested activation scheme over
+    # W4A16 fallbacks (e.g. Humming per-token NVFP4 on SM120 over Marlin W4A16),
+    # while keeping EMULATION strictly as a last resort.
+    if activation_key is not None:
+        native = [
+            b
+            for b in AVAILABLE_BACKENDS
+            if b != NvFp4MoeBackend.EMULATION
+            and any(
+                cls.executed_activation_key(weight_key, activation_key)
+                == activation_key
+                for cls in oracle.backend_to_kernel_cls(b)
+            )
+        ]
+        candidate_backends = native + [b for b in AVAILABLE_BACKENDS if b not in native]
+    else:
+        candidate_backends = AVAILABLE_BACKENDS
+
     # Select kernels in order of backend.
-    for backend in AVAILABLE_BACKENDS:
+    for backend in candidate_backends:
         kernel_cls, _ = oracle.try_backend(backend)
         if kernel_cls is not None:
-            logger.debug_once(oracle.make_log_backend(backend, AVAILABLE_BACKENDS))
+            logger.debug_once(oracle.make_log_backend(backend, candidate_backends))
             return backend, kernel_cls
 
     raise NotImplementedError(
@@ -350,6 +411,7 @@ def convert_to_nvfp4_moe_kernel_format(
     use_a16: bool = False,
     trtllm_hidden_alignment: int = 256,
     csf_scales: bool = False,
+    per_token_activation: bool = False,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -388,8 +450,14 @@ def convert_to_nvfp4_moe_kernel_format(
             a2_scale=a2_scale,
             is_act_and_mul=is_act_and_mul,
             reorder_w13=use_a16 or csf_scales,
+            gated_half_alignment=64 if (use_a16 or csf_scales) else 32,
         )
     elif nvfp4_backend == NvFp4MoeBackend.FLASHINFER_CUTEDSL:
+        prepare_cutedsl = (
+            prepare_nvfp4_moe_layer_for_flashinfer_cutedsl_sm12x
+            if current_platform.is_device_capability_family(120)
+            else prepare_nvfp4_moe_layer_for_flashinfer_cutedsl
+        )
         (
             w13,
             w13_scale,
@@ -399,7 +467,7 @@ def convert_to_nvfp4_moe_kernel_format(
             w2_scale,
             w2_scale_2,
             a2_scale,
-        ) = prepare_nvfp4_moe_layer_for_flashinfer_cutedsl(
+        ) = prepare_cutedsl(
             layer=layer,
             w13=w13,
             w13_scale=w13_scale,
@@ -463,7 +531,26 @@ def convert_to_nvfp4_moe_kernel_format(
         else:
             quant_config = {"quant_method": "modelopt", "quant_algo": "nvfp4"}
 
-        convert_to_humming_moe_kernel_format(layer, quant_config=quant_config)
+        input_schema = None
+        allow_input_schema_fallback = True
+        if (
+            not use_a16
+            and not envs.VLLM_HUMMING_INPUT_QUANT_CONFIG
+            and current_platform.is_device_capability_family(120)
+        ):
+            from vllm.model_executor.layers.quantization.utils.humming import (
+                quant_key_to_input_schema,
+            )
+
+            input_schema = quant_key_to_input_schema(kNvfp4DynamicToken)
+            allow_input_schema_fallback = not per_token_activation
+
+        convert_to_humming_moe_kernel_format(
+            layer,
+            quant_config=quant_config,
+            input_schema=input_schema,
+            allow_input_schema_fallback=allow_input_schema_fallback,
+        )
         a13_scale = None
         a2_scale = None
         w13 = layer.w13_weight
@@ -520,7 +607,10 @@ def convert_to_nvfp4_moe_kernel_format(
         # for other experts - other selection strategies may be used.
         a13_scale = 1.0 / a13_scale.max().to(torch.float32)
         a2_scale = 1.0 / a2_scale.max().to(torch.float32)
-    elif nvfp4_backend == NvFp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL:
+    elif nvfp4_backend in (
+        NvFp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL,
+        NvFp4MoeBackend.FLASHINFER_MOE_EP_CAKE,
+    ):
         # The megakernel transforms the checkpoint tensors itself at init.
         pass
     else:
@@ -591,7 +681,10 @@ def make_nvfp4_moe_quant_config(
             gemm1_clamp_limit=swiglu_limit,
         )
 
-    if backend == NvFp4MoeBackend.FLASHINFER_CUTEDSL:
+    if (
+        backend == NvFp4MoeBackend.FLASHINFER_CUTEDSL
+        and not current_platform.is_device_capability_family(120)
+    ):
         w13_scale = nvfp4_swizzled_scale_to_cutedsl_mma_view(w13_scale)
         w2_scale = nvfp4_swizzled_scale_to_cutedsl_mma_view(w2_scale)
 
@@ -646,13 +739,18 @@ def make_nvfp4_moe_kernel(
         # Prepare dispatched the input unquantized, so an expert that does
         # not quantize it itself would read garbage. The backend selection
         # does not catch this: several NVFP4 experts match on the weight key
-        # alone and accept any activation key.
-        if backend not in PER_TOKEN_NVFP4_MOE_BACKENDS:
+        # alone and accept any activation key. Humming quantizes per-token
+        # inputs internally from its LayerConfig (DynamicGroupToken) and takes
+        # no extra expert kwarg.
+        if backend == NvFp4MoeBackend.HUMMING:
+            pass
+        elif backend in PER_TOKEN_NVFP4_MOE_BACKENDS:
+            extra_kwargs["per_token_activation"] = True
+        else:
             raise ValueError(
                 f"Per-token NVFP4 activation scales are not supported by "
                 f"{backend.value}."
             )
-        extra_kwargs["per_token_activation"] = True
     if csf_scales:
         extra_kwargs["csf_scales"] = True
 

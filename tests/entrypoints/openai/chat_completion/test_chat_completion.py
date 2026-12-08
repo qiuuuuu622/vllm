@@ -7,6 +7,7 @@ import pytest_asyncio
 
 from tests.utils import RemoteOpenAIServer
 from vllm import envs
+from vllm.renderers.prompt_reuse import encode_token_ids
 from vllm.tokenizers import get_tokenizer
 
 # any model with a chat template defined in tokenizer_config should work here
@@ -168,7 +169,7 @@ async def test_empty_grammar(client: openai.AsyncOpenAI, model_name: str) -> Non
 
 
 # Decode-side token reuse for disaggregated serving. The router forwards the
-# prefill stage's prompt token ids in kv_transfer_params so the decode stage
+# prefill stage's rendered prompt in kv_transfer_params so the decode stage
 # skips re-tokenizing.
 
 TOKEN_IN_MESSAGES = [{"role": "user", "content": "Hello, how are you today?"}]
@@ -176,8 +177,9 @@ DECODE_MESSAGES = [{"role": "user", "content": "unrelated decode-side text"}]
 
 
 @pytest.mark.asyncio
-async def test_kv_transfer_prompt_token_ids_round_trip(client: openai.AsyncOpenAI):
-    """Ids forwarded in kv_transfer_params are used verbatim, skipping tokenize.
+async def test_kv_transfer_rendered_prompt_round_trip(client: openai.AsyncOpenAI):
+    """A prompt forwarded in kv_transfer_params is used verbatim, skipping
+    tokenize.
 
     The decode request carries different messages, so a response whose
     prompt_token_ids match the forwarded ids proves the ids were used rather
@@ -200,7 +202,9 @@ async def test_kv_transfer_prompt_token_ids_round_trip(client: openai.AsyncOpenA
         max_completion_tokens=16,
         temperature=0,
         extra_body={
-            "kv_transfer_params": {"prompt_token_ids": reused_ids},
+            "kv_transfer_params": {
+                "rendered_prompt": {"token_ids": encode_token_ids(reused_ids)}
+            },
             "return_token_ids": True,
         },
     )
@@ -212,7 +216,7 @@ async def test_kv_transfer_prompt_token_ids_round_trip(client: openai.AsyncOpenA
 
 
 @pytest.mark.asyncio
-async def test_kv_transfer_prompt_token_ids_streaming(client: openai.AsyncOpenAI):
+async def test_kv_transfer_rendered_prompt_streaming(client: openai.AsyncOpenAI):
     """Decode-side token reuse streams chat-formatted text-out."""
     baseline = await client.chat.completions.create(
         model=MODEL_NAME,
@@ -231,7 +235,9 @@ async def test_kv_transfer_prompt_token_ids_streaming(client: openai.AsyncOpenAI
         temperature=0,
         stream=True,
         extra_body={
-            "kv_transfer_params": {"prompt_token_ids": reused_ids},
+            "kv_transfer_params": {
+                "rendered_prompt": {"token_ids": encode_token_ids(reused_ids)}
+            },
             "return_token_ids": True,
         },
     )
@@ -257,11 +263,11 @@ async def test_kv_transfer_prompt_token_ids_streaming(client: openai.AsyncOpenAI
 
 
 @pytest.mark.asyncio
-async def test_kv_transfer_prompt_token_ids_return_prompt_text(
+async def test_kv_transfer_rendered_prompt_return_prompt_text(
     client: openai.AsyncOpenAI,
 ):
-    """`return_prompt_text` returns the rendered prompt, so the ids are
-    ignored and `messages` is rendered."""
+    """`return_prompt_text` returns the rendered prompt, so the forwarded
+    prompt is ignored and `messages` is rendered."""
     baseline = await client.chat.completions.create(
         model=MODEL_NAME,
         messages=TOKEN_IN_MESSAGES,
@@ -275,7 +281,11 @@ async def test_kv_transfer_prompt_token_ids_return_prompt_text(
         messages=TOKEN_IN_MESSAGES,
         max_completion_tokens=1,
         extra_body={
-            "kv_transfer_params": {"prompt_token_ids": baseline.prompt_token_ids},
+            "kv_transfer_params": {
+                "rendered_prompt": {
+                    "token_ids": encode_token_ids(baseline.prompt_token_ids)
+                }
+            },
             "return_prompt_text": True,
         },
     )

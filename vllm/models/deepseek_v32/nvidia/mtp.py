@@ -18,7 +18,11 @@ from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
 )
 from vllm.model_executor.layers.layernorm import RMSNorm
+from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.quantization.online.base import (
+    OnlineQuantizationConfig,
+)
 from vllm.model_executor.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
@@ -48,11 +52,7 @@ from vllm.v1.attention.backends.mla.index_group import (
     get_sparse_mla_index_group_max_rows,
 )
 
-from .glm52_low_latency_gemm import (
-    build_glm52_plan,
-    enable_glm52_low_latency_gemm,
-    run_glm52_plan,
-)
+from .glm52_low_latency_gemm import enable_glm52_low_latency_gemm
 from .model import DeepseekV32DecoderLayer
 
 
@@ -66,12 +66,27 @@ class DeepseekV32MultiTokenPredictorLayer(nn.Module):
 
         self.enorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.hnorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.eh_proj = nn.Linear(config.hidden_size * 2, config.hidden_size, bias=False)
-        # The draft hf_config reports deepseek_mtp; the target keeps glm_moe_dsa.
-        self._eh_plan = (
-            build_glm52_plan(self.eh_proj.weight, vllm_config.model_config.dtype)
-            if vllm_config.model_config.hf_config.model_type == "glm_moe_dsa"
-            else None
+        # Checkpoints store eh_proj in BF16 without listing it in
+        # ignored_layers; forward only an explicit online quantization config so
+        # pre-quantized checkpoints keep loading BF16 weights while
+        # `--quantization-config` targets (e.g. `re:.*\.eh_proj$`) can quantize
+        # it online. Unquantized GLM-5.2 weights pick up the SM100/103/107
+        # low-latency plan through `enable_glm52_low_latency_gemm`.
+        eh_quant_config = (
+            quant_config
+            if isinstance(quant_config, OnlineQuantizationConfig)
+            else getattr(quant_config, "online_quantization_config", None)
+        )
+        if not isinstance(eh_quant_config, OnlineQuantizationConfig):
+            eh_quant_config = None
+        self.eh_proj = ReplicatedLinear(
+            config.hidden_size * 2,
+            config.hidden_size,
+            bias=False,
+            quant_config=eh_quant_config,
+            prefix=f"{prefix}.eh_proj",
+            return_bias=False,
+            disable_tp=True,
         )
 
         topk_indices_buffer = torch.empty(
@@ -136,9 +151,7 @@ class DeepseekV32MultiTokenPredictorLayer(nn.Module):
                     forward_context.is_padding, eh_input
                 )
             eh_input = sp_shard(eh_input)
-        hidden_states = run_glm52_plan(self._eh_plan, eh_input, self.eh_proj.weight)
-        if hidden_states is None:
-            hidden_states = self.eh_proj(eh_input)
+        hidden_states = self.eh_proj(eh_input)
         hidden_states, residual = self.mtp_block(
             positions=positions, hidden_states=hidden_states, residual=None
         )
@@ -247,6 +260,17 @@ class DeepseekV32MultiTokenPredictor(nn.Module):
         # second RMSNorm.
         return self.logits_processor(mtp_layer.shared_head.head, hidden_states)
 
+    def compute_logits_local(
+        self,
+        hidden_states: torch.Tensor,
+        spec_step_idx: int = 0,
+    ) -> torch.Tensor:
+        current_step_idx = spec_step_idx % self.num_mtp_layers
+        mtp_layer = self.layers[str(self.mtp_start_layer_idx + current_step_idx)]
+        return self.logits_processor(
+            mtp_layer.shared_head.head, hidden_states, skip_gather=True
+        )
+
     def get_top_tokens(
         self,
         hidden_states: torch.Tensor,
@@ -316,6 +340,13 @@ class DeepseekV32MTP(nn.Module, DeepseekV2MixtureOfExperts, SupportsPP):
         spec_step_idx: int = 0,
     ) -> torch.Tensor | None:
         return self.model.compute_logits(hidden_states, spec_step_idx)
+
+    def compute_logits_local(
+        self,
+        hidden_states: torch.Tensor,
+        spec_step_idx: int = 0,
+    ) -> torch.Tensor:
+        return self.model.compute_logits_local(hidden_states, spec_step_idx)
 
     def get_top_tokens(
         self,

@@ -141,8 +141,11 @@ def overlap_for(batch, policy=None, dcp=False, wide=False, split=False):
 
 @cache
 def side_stream(device_index):
-    """The DSA layers' query side stream of a device."""
-    return torch.cuda.Stream(device=device_index)
+    """The DSA layers' query side stream of a device (high priority so Q_B,
+    MlaAbsorb and QueryWait are not starved by the main-stream indexer chain)."""
+    with torch.accelerator.device_index(device_index):
+        high = torch.cuda.current_stream(device_index).priority_range()[1]
+    return torch.cuda.Stream(device=device_index, priority=high)
 
 
 class QueryNorm:
@@ -165,7 +168,7 @@ class QueryNorm:
         tid, _, _ = cute.arch.thread_idx()
         row, _, _ = cute.arch.block_idx()
         lane, warp = tid % 32, tid // 32
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         ss = alloc(smem, Float32, 8)
         weights = load_bf16x8(w_qa.iterator + (tid % 192) * 8)
         cute.arch.griddepcontrol_wait()
@@ -228,6 +231,9 @@ class QueryNorm:
                 store_words(at(qc, row, 256 * i + 8 * lane), tuple(words))
 
 
+QUERY_WAIT_MAX_CTAS = 128
+
+
 class QueryWait:
     """DCP: poll the gathered q mailbox (`batch` tokens of `gathered` = DCP x H
     published heads in rows of `q_heads`, `q_bytes` per element) until no 16 B
@@ -238,7 +244,7 @@ class QueryWait:
         self.row = 36 * q_bytes  # 16 B chunks per head row
         self.token, self.q_heads = gathered * self.row, q_heads
         self.chunks = batch * self.token
-        self.ctas = min(32, -(-self.chunks // (256 * 8)))
+        self.ctas = min(QUERY_WAIT_MAX_CTAS, -(-self.chunks // (256 * 8)))
 
     @cute.jit
     def __call__(self, *args):

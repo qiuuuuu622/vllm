@@ -232,13 +232,19 @@ def lane_best(key: cute.Tensor):
 
 
 @cute.jit
-def part_top_k(logit: cute.Tensor, bias: cute.Tensor, base: Int32, lane: Int32):
-    """One warp's top-6 of its share of the experts (expert = base + lane +
-    32 j, `j` below the size of `logit`), in
+def part_top_k(
+    logit: cute.Tensor,
+    bias: cute.Tensor,
+    base: Int32,
+    lane: Int32,
+    top_k: cutlass.Constexpr = TOP_K,
+):
+    """One warp's top-`top_k` of its share of the experts (expert = base +
+    lane + 32 j, `j` below the size of `logit`), in
     selection order: each round takes the warp's largest key with one
     `redux.sync` max, then the lowest expert id holding it with one min
     (Triton's `tl.max`, then the lowest index equal to it); only the winning
-    lane rescans. Lane `s < 6` gets slot `s`: its key, id and unbiased
+    lane rescans. Lane `s < top_k` gets slot `s`: its key, id and unbiased
     score."""
     per_lane = cute.size(logit)
     score = cute.make_rmem_tensor((per_lane,), Float32)
@@ -249,7 +255,7 @@ def part_top_k(logit: cute.Tensor, bias: cute.Tensor, base: Int32, lane: Int32):
     out_key = Uint32(0)
     out_id = Int32(-1)
     out_score = Float32(0.0)
-    for slot in cutlass.range_constexpr(TOP_K):
+    for slot in cutlass.range_constexpr(top_k):
         top = Uint32(cute.arch.warp_redux_sync(best_key, "umax"))
         mine = Uint32(0xFFFFFFFF)
         if best_key == top:
@@ -278,14 +284,16 @@ def merge_row(
     scale: Float32,
     lane: Int32,
     padding: Int32,
+    top_k: cutlass.Constexpr = TOP_K,
 ):
     """Merge a row's candidates (lane `c` holds candidate `c`) into
-    its top-6 and normalize as Triton does; lane `s < 6` returns slot
-    `s`'s expert id and weight. A padding row (`padding` nonzero) gets
+    its top-`top_k` and normalize as Triton does; lane `s < top_k` returns
+    slot `s`'s expert id and weight. A padding row (`padding` nonzero) gets
     id -1 and weight 0, as the Triton kernel's padding mask does."""
-    slot_weight = Float32(0.0)  # lane s < 8 keeps slot s (Triton's 8-wide vector)
+    # Lane s keeps slot s of Triton's power-of-two vector of top_k entries.
+    slot_weight = Float32(0.0)
     slot_id = Int32(0)
-    for slot in cutlass.range_constexpr(TOP_K):
+    for slot in cutlass.range_constexpr(top_k):
         top = Uint32(cute.arch.warp_redux_sync(key, "umax"))
         mine = Uint32(0xFFFFFFFF)
         if key == top:
@@ -299,13 +307,13 @@ def merge_row(
         if lane == slot:
             slot_weight = weight
             slot_id = chosen
-    # Triton's tl.sum over the eight-wide vector (slots 6 and 7 hold zero):
-    # lane i holds element i, butterfly offsets 4, 2, 1.
+    # Triton's tl.sum over that vector (the slots past top_k hold zero):
+    # lane i holds element i, butterfly offsets width / 2, ..., 1.
     total = slot_weight
-    for shift in cutlass.range_constexpr(2, -1, -1):
+    for shift in cutlass.range_constexpr((top_k - 1).bit_length() - 1, -1, -1):
         total = add_f32(total, cute.arch.shuffle_sync_bfly(total, 1 << shift))
     weight = Float32(0.0)
-    if lane < TOP_K:
+    if lane < top_k:
         weight = normalized_weight(scale, total, slot_weight)
         if padding != 0:
             slot_id = Int32(-1)
@@ -677,7 +685,7 @@ class RoutedExpertFront:
             candidate_id: cute.struct.MemRange[Int32, held]
             candidate_score: cute.struct.MemRange[Float32, held]
 
-        shared = cutlass.utils.SmemAllocator().allocate(Shared)
+        shared = cutlass.memory.SmemAllocator().allocate(Shared)
 
         def view(member, size):
             return cute.make_tensor(member.data_ptr(), cute.make_layout(size))

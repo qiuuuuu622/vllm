@@ -271,7 +271,7 @@ def decode_conv_weight(weight):
 
 
 class PreparedKda:
-    def __init__(self, attention, policies, conv_dim_first):
+    def __init__(self, attention, policies, conv_dim_first, *, state_slots=None):
         bias, dt = attention.conv1d.bias, attention.dt_bias
         self.heads = attention.A_log.numel()
         self.dim, self.has_bias = self.heads * 128, bias is not None
@@ -280,6 +280,7 @@ class PreparedKda:
         norm = attention.o_norm.weight.detach().float()  # BF16 slows the fused kernel
         self.weights = (conv_w, bias, fb, attention.A_log, dt, norm)
         self.device, self.policies = dt.device, policies
+        self.state_slots = state_slots
         scalars = (attention.gate_lower_bound, 128**-0.5, attention.o_norm.eps)
         self.scalars = tuple(map(cutlass.Float32, scalars))
         self.conv_dim_first, self.kernels = conv_dim_first, {}
@@ -325,7 +326,8 @@ class PreparedKda:
             accepted = torch.empty(requests, dtype=torch.int32, **meta)
             record = tokens > 1 and bool(self.records)
             # RecoverSSM verify steps have one state slot (the checkpoint).
-            shape = (requests, 1 if record else tokens) if tokens > 1 else (batch,)
+            columns = 1 if record else self.state_slots or tokens
+            shape = (requests, columns) if tokens > 1 else (batch,)
             slots = torch.empty(shape, dtype=torch.int32, **meta)
             accepted = accepted if tokens > 1 else None
             fused = record and self.fused

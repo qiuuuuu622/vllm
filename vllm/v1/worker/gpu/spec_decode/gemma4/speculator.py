@@ -53,6 +53,7 @@ class Gemma4Speculator(TargetDependentARSpeculator):
         target_attn_layer_names: set[str],
     ) -> nn.Module:
         draft_vllm_config = self._create_draft_vllm_config()
+        self._draft_vllm_config = draft_vllm_config
         with set_model_tag("eagle_head"):
             draft_model = get_model(
                 vllm_config=draft_vllm_config,

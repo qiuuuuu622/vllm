@@ -83,9 +83,16 @@ steps:
   - tests/models/test_deepseek_v4_vl.py
   - tests/models/test_deepseek_v41_decoder_replay_layers.py
   - tests/models/test_deepseek_v41_replay_batch.py
+  - tests/models/test_deepseek_v41_token_parallel_graphs.py
   - tests/models/test_deepseek_v41_pcp.py
   - tests/models/test_deepseek_v41_pipeline.py
   - tests/models/deepseek_v41/nvidia/test_fused_markov.py
+  - tests/models/deepseek_v41/nvidia/test_dspark_vocab_shard.py
+  - tests/models/deepseek_v41/nvidia/test_dspark_vocab_shard_chain.py
+  - tests/models/deepseek_v41/nvidia/test_vocab_sharded_fused_markov.py
+  - tests/models/deepseek_v41/test_vl_image_span.py
+  - vllm/models/deepseek_v41/common/ops/cache_utils.py
+  - tests/models/deepseek_v41/test_global_topk_indices.py
   - tests/models/transformers/test_layer_registry_e2e.py
   - tests/models/test_deepseek_v41_replay_start.py
   - tests/models/test_muse_spark_rocm_loading.py
@@ -114,9 +121,15 @@ steps:
       tests/models/test_deepseek_v41_replay_start.py
       tests/models/test_deepseek_v41_decoder_replay_layers.py
       tests/models/test_deepseek_v41_replay_batch.py
+      tests/models/test_deepseek_v41_token_parallel_graphs.py
       tests/models/test_deepseek_v41_pcp.py
       tests/models/test_deepseek_v41_pipeline.py
       tests/models/deepseek_v41/nvidia/test_fused_markov.py
+      tests/models/deepseek_v41/nvidia/test_dspark_vocab_shard.py
+      tests/models/deepseek_v41/nvidia/test_dspark_vocab_shard_chain.py
+      tests/models/deepseek_v41/nvidia/test_vocab_sharded_fused_markov.py
+      tests/models/deepseek_v41/test_vl_image_span.py
+      tests/models/deepseek_v41/test_global_topk_indices.py
       tests/models/test_muse_spark_rocm_loading.py
       tests/models/test_muse_spark_nvidia_shared_rope.py
       tests/models/test_muse_spark_logits_local.py
@@ -740,6 +753,9 @@ steps:
   - tests/models/test_language_model_cache_is_weak.py
   - tests/models/deepseek_v32/test_sequence_parallel.py
   - tests/models/deepseek_v32/test_pp_topk.py
+  - tests/models/deepseek_v32/test_decode_indexer_overlap.py
+  - tests/models/deepseek_v32/test_vocab_shard_logits_local.py
+  - tests/models/deepseek_v32/test_eager_fp8_quant_fusions.py
   - tests/models/test_deepseek_v4_fi_moe_ep.py
   - tests/models/test_deepseek_dspark_packed_mapping.py
   - tests/models/test_dspark_mla.py
@@ -765,6 +781,9 @@ steps:
       tests/models/test_language_model_cache_is_weak.py
       tests/models/deepseek_v32/test_sequence_parallel.py
       tests/models/deepseek_v32/test_pp_topk.py
+      tests/models/deepseek_v32/test_decode_indexer_overlap.py
+      tests/models/deepseek_v32/test_vocab_shard_logits_local.py
+      tests/models/deepseek_v32/test_eager_fp8_quant_fusions.py
       tests/models/test_deepseek_v4_fi_moe_ep.py
       tests/models/test_deepseek_dspark_packed_mapping.py
       tests/models/test_dspark_mla.py
@@ -883,7 +902,6 @@ steps:
   commands:
   - >-
     pytest -v -s
-    tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_gemv.py
     tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_indexer_row_shard.py
     tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_kernels.py
     tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_mhc.py
@@ -893,8 +911,14 @@ steps:
     tests/models/deepseek_v41/nvidia/specialized_decode/hopper/test_sparse_mla.py
     tests/models/deepseek_v41/nvidia/specialized_decode/test_metadata_graph_state.py
     tests/models/deepseek_v41/nvidia/test_mhc_dispatch.py
+    tests/models/deepseek_v41/nvidia/test_decode_mhc_and_copy_opt.py
+    tests/models/deepseek_v41/nvidia/test_decode_weight_prefetch_and_engram_shard.py
     tests/models/deepseek_v41/nvidia/test_mxfp4_marlin_padding.py
     tests/models/deepseek_v41/nvidia/test_quantization.py
+    tests/models/deepseek_v41/nvidia/test_topk_align.py
+    tests/models/deepseek_v41/nvidia/test_token_parallel_mxfp8_rows.py
+    tests/models/deepseek_v41/test_engram_and_replay_opt.py
+    tests/models/deepseek_v41/test_packed_attention_all_gather.py
 
 - label: ":nvidia: (8xH100) DeepSeek-V4.1 SM80 and SM90 Decode"
   key: dsv41-nvidia-sm80-sm90-decode-8xh100

@@ -107,7 +107,7 @@ class KdaWide:
                     output[token + t, head * 128 + tid] = BFloat16(0)
             cute.arch.griddepcontrol_launch_dependents()
         else:
-            smem = cutlass.utils.SmemAllocator()
+            smem = cutlass.memory.SmemAllocator()
             shared_q, shared_k, shared_decay, shared_v, shared_o = (
                 alloc(smem, Float32, (T, 128)) for _ in range(5)
             )

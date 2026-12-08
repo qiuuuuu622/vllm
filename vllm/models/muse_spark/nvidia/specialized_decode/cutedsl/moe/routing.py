@@ -191,7 +191,7 @@ class _RoutingKernel:
         bias_at = Int64((bias.iterator + lane * EXPERTS_PER_LANE).toint())
 
         if const_expr(self.metadata):
-            smem = cutlass.utils.SmemAllocator()
+            smem = cutlass.memory.SmemAllocator()
             # tokens[e]: bit t set when token t routes to local expert e;
             # cta_offset[e]: its first CTA; warp_ctas[w]: the CTAs of warp
             # w's experts; routes: the selected ids.

@@ -49,7 +49,7 @@ parallelism keeps identical across ranks; a rank that diverges hangs.
 
 from collections.abc import Callable
 from functools import cache
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
@@ -472,6 +472,8 @@ class ShardedMarkovSampling:
     vocabulary shard of the draft logits, skipping their all-gather.
     """
 
+    supports_narrow_draft_block: bool = True
+
     def __init__(
         self,
         sharded: DSparkShardedMarkovSampler,
@@ -481,6 +483,7 @@ class ShardedMarkovSampling:
         self.sharded = sharded
         self.fallback = fallback
         self.local_logits = local_logits
+        self.supports_vocab_sharded = getattr(fallback, "supports_vocab_sharded", False)
 
     def __call__(
         self, spec: "DSparkSpeculator", num_reqs: int, head_hidden: torch.Tensor
@@ -489,7 +492,12 @@ class ShardedMarkovSampling:
         batch, the same on every rank) into `spec.draft_tokens` and cache
         their logits; returns True, as the fused loop does."""
         sharded = self.sharded
-        if not sharded.supports_batch(num_reqs):
+        if (
+            getattr(spec, "vocab_shard_info", None) is not None
+            or getattr(spec, "num_draft_steps", spec.num_speculative_steps)
+            != spec.num_speculative_steps
+            or not sharded.supports_batch(num_reqs)
+        ):
             return self.fallback(spec, num_reqs, head_hidden)
         assert spec.draft_logits is not None
         assert spec.draft_logits.row_mapping is None
@@ -500,7 +508,7 @@ class ShardedMarkovSampling:
         sharded.fork_noise(idx_mapping, spec.sample_pos[:num_sample], spec.seeds)
         sample_hidden = head_hidden[spec.sample_indices[:num_sample]]
         if self.local_logits:
-            base_logits = model.compute_draft_logits_local(sample_hidden)
+            base_logits = model.compute_logits_local(sample_hidden)
         else:
             base_logits = model.compute_draft_logits(sample_hidden)
         base_logits = base_logits.view(num_reqs, num_steps, -1)
@@ -518,6 +526,23 @@ class ShardedMarkovSampling:
             spec.draft_logits.values,
             spec.draft_tokens,
         )
+        if spec.use_confidence_head:
+            anchors = spec.input_buffers.input_ids[spec._anchor_idx[:num_reqs]].to(
+                torch.int64
+            )
+            if num_steps > 1:
+                prev_tokens = torch.cat(
+                    [anchors.unsqueeze(1), spec.draft_tokens[:num_reqs, :-1]], dim=1
+                )
+            else:
+                prev_tokens = anchors.unsqueeze(1)
+            draft_model: Any = model
+            step_embeds = draft_model.markov_embed(prev_tokens)
+            confidence = spec._confidence(
+                sample_hidden, step_embeds, spec.draft_tokens[:num_reqs].shape
+            )
+            assert confidence is not None
+            spec.draft_token_confidence_probs[:num_reqs] = confidence
         return True
 
 

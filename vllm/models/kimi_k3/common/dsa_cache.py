@@ -9,7 +9,9 @@ from typing import Self
 import torch
 
 from vllm.config import VllmConfig
-from vllm.model_executor.layers.sparse_attn_indexer import MXFP4_BLOCK_SIZE
+from vllm.model_executor.kernels.attention.dsa.indexer_quantization import (
+    MXFP4_BLOCK_SIZE,
+)
 from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
@@ -73,6 +75,14 @@ class KimiK3IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
     """Writes the indexer keys at slots derived from the block table, as the
     compressed indexers are written: in a packed block row the block table
     addresses 64-token kernel pages, which manager slots do not."""
+
+    def _supports_dcp_kv_gather(self) -> bool:
+        # Kimi-K3's packed indexer cache is always block-flat ("NORMAL"). On
+        # ROCm, FP4 uses its own row-sharded prefill path (`fp4_indexer_prefill`),
+        # while FP8 uses the shared pure-prefill DCP KV-gather path.
+        return current_platform.is_rocm() and not kimi_k3_indexer_uses_fp4(
+            self.vllm_config
+        )
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)

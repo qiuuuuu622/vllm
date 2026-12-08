@@ -19,15 +19,15 @@ if not current_platform.is_cuda_alike():
     pytest.skip("CUDA/ROCm-only kernels", allow_module_level=True)
 
 from vllm import _custom_ops as ops  # noqa: E402
+from vllm.model_executor.kernels.attention.dsa.indexer_quantization import (
+    fused_indexer_q_rope_quant,
+)
 from vllm.model_executor.layers.layernorm import LayerNorm  # noqa: E402
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (  # noqa: E402
     per_token_group_quant_fp8,
 )
 from vllm.model_executor.layers.rotary_embedding.deepseek_scaling_rope import (  # noqa: E402
     DeepseekScalingRotaryEmbedding,
-)
-from vllm.model_executor.layers.sparse_attn_indexer import (  # noqa: E402
-    fused_indexer_q_rope_quant,
 )
 
 if current_platform.is_rocm():

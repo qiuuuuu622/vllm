@@ -47,7 +47,7 @@ _SUPPORTED_OUTPUT_TILES = (16, 32)
 _SUPPORTED_TOKEN_TILES = (8, 16, 32)
 _SUPPORTED_K_TILES = (128, 256)
 _SUPPORTED_B_LOADER_WARPS = (1, 2)
-_SMEM_CAPACITY = cutlass.utils.get_smem_capacity_in_bytes("sm_100")
+_SMEM_CAPACITY = cutlass.memory.get_smem_capacity_in_bytes("sm_100")
 # Per-SM shared memory is the per-CTA maximum plus the 1 KB the driver reserves
 # for every resident CTA; residency estimates must include that reservation.
 _CTA_RESERVED_SMEM = 1024

@@ -381,6 +381,8 @@ class DSparkDeepseekV4ForCausalLM(nn.Module):
         assert self.model.confidence_head is not None
         return torch.sigmoid(self.model.confidence_head(head_hidden, markov_embed))
 
+    supports_narrow_draft_block = True
+
     def sample_sequential(
         self,
         speculator: "DSparkSpeculator",

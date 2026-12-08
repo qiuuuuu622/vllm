@@ -75,21 +75,13 @@ def _get_dspark_parallel_config(
     )
 
 
-def load_dspark_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Module:
+def build_dspark_draft_vllm_config(vllm_config: VllmConfig) -> VllmConfig:
+    from vllm.model_executor.models.qwen3_dflash import dflash_has_any_non_causal
+    from vllm.model_executor.models.utils import get_draft_quant_config
+
     speculative_config = vllm_config.speculative_config
     assert speculative_config is not None
     draft_model_config = speculative_config.draft_model_config
-
-    from vllm.compilation.backends import set_model_tag
-    from vllm.model_executor.model_loader import get_model
-    from vllm.model_executor.models.qwen3_dflash import dflash_has_any_non_causal
-    from vllm.model_executor.models.utils import get_draft_quant_config
-    from vllm.v1.worker.gpu.spec_decode.eagle.utils import (
-        get_target_lm_head,
-        maybe_share_target_embed,
-        share_target_lm_head,
-    )
-
     draft_attention_backend = _resolve_dspark_attention_backend(
         draft_model_config,
         speculative_config.attention_backend,
@@ -123,7 +115,70 @@ def load_dspark_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
     )
     # VllmConfig post-init restores the target's quant config because the target
     # config is retained for DSpark's target-layer metadata, so we must override it.
-    draft_vllm_config.quant_config = get_draft_quant_config(vllm_config)
+    draft_quant_config = get_draft_quant_config(vllm_config)
+    draft_vllm_config.quant_config = draft_quant_config
+
+    # When the draft inherits an explicit `--moe-backend` from a target model
+    # using a different MoE quantization format (e.g. NVFP4 target with
+    # `--moe-backend flashinfer_cutedsl` + MXFP4 DSpark draft), fall back to
+    # `auto` on the draft unless `speculative_config.moe_backend` was set
+    # explicitly.
+    inherited_backend = draft_vllm_config.kernel_config.moe_backend
+    if (
+        speculative_config.moe_backend is None
+        and inherited_backend != "auto"
+        and draft_quant_config is not None
+    ):
+        from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+            is_mxfp4_backend_supported,
+        )
+        from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config
+
+        # Inspect draft_model_config.hf_config directly instead of reading lazy
+        # properties on DeepseekV4FP8Config (which cache from the active
+        # get_current_vllm_config(), still pointing to the target model here).
+        draft_hf_cfg = draft_model_config.hf_config
+        draft_hf_qcfg = getattr(draft_hf_cfg, "quantization_config", None) or {}
+        draft_moe_algo = (draft_hf_qcfg.get("moe_quant_algo") or "").upper()
+        is_mxfp4_draft = isinstance(draft_quant_config, Mxfp4Config) or (
+            getattr(draft_hf_cfg, "model_type", None) in ("deepseek_v4", "deepseek_v41")
+            and getattr(draft_hf_cfg, "expert_dtype", "fp4") == "fp4"
+            and draft_moe_algo != "NVFP4"
+        )
+        if is_mxfp4_draft and not is_mxfp4_backend_supported(inherited_backend):
+            logger.info_once(
+                "DSpark MXFP4 draft model does not support inherited "
+                "moe_backend=%r from target model; falling back to auto MXFP4 "
+                "backend selection (set speculative_config.moe_backend to "
+                "override).",
+                inherited_backend,
+            )
+            draft_vllm_config.kernel_config = replace(
+                draft_vllm_config.kernel_config, moe_backend="auto"
+            )
+    return draft_vllm_config
+
+
+def load_dspark_model(
+    target_model: nn.Module,
+    vllm_config: VllmConfig,
+    *,
+    draft_vllm_config: VllmConfig | None = None,
+) -> nn.Module:
+    speculative_config = vllm_config.speculative_config
+    assert speculative_config is not None
+    draft_model_config = speculative_config.draft_model_config
+
+    from vllm.compilation.backends import set_model_tag
+    from vllm.model_executor.model_loader import get_model
+    from vllm.v1.worker.gpu.spec_decode.eagle.utils import (
+        get_target_lm_head,
+        maybe_share_target_embed,
+        share_target_lm_head,
+    )
+
+    if draft_vllm_config is None:
+        draft_vllm_config = build_dspark_draft_vllm_config(vllm_config)
 
     with set_model_tag("dspark_head"):
         draft_model = get_model(

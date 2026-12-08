@@ -879,8 +879,13 @@ class DFlashQwen3Model(nn.Module):
 class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
     # The speculator this is a draft model of (see SpeculativeDraftModel).
     speculator_config_class = DFlashSpeculatorConfig
+    # Drafts run unpipelined: the draft parallel config has one pipeline stage.
+    supports_pp = False  # type: ignore[assignment]
 
     model_cls = DFlashQwen3Model
+    # The activation dtype of a head shared with the target; set by
+    # load_dflash_model.
+    lm_head_dtype: torch.dtype | None = None
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         nn.Module.__init__(self)
@@ -944,11 +949,20 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
         get_draft_kv_cache_layer_names."""
         return [layer.self_attn.causal for layer in self.model.layers]
 
+    def cast_to_lm_head_dtype(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """A head shared with the target takes the target's activation dtype,
+        which differs from the draft's under SpeculativeConfig.dtype."""
+        if self.lm_head_dtype is None:
+            return hidden_states
+        return hidden_states.to(self.lm_head_dtype)
+
     def compute_logits(
         self,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor | None:
-        logits = self.logits_processor(self.lm_head, hidden_states)
+        logits = self.logits_processor(
+            self.lm_head, self.cast_to_lm_head_dtype(hidden_states)
+        )
         if self.draft_id_to_target_id is None:
             return logits
 

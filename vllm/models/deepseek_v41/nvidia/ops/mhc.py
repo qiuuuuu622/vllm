@@ -18,6 +18,7 @@ from vllm.model_executor.kernels.mhc.tilelang import (
 from vllm.model_executor.layers.fused_moe.moe_output import (
     MoEOutput,
     UnfinalizedMoEOutput,
+    finalize_moe_output,
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
@@ -71,18 +72,30 @@ AMPERE_MHC_MAX_TOKENS = 256
 # beat the stock boundary, whose projection runs on DeepGEMM's tensor-core
 # kernel, at 48 rows and lost from 96.
 SM90_MHC_MAX_TOKENS = 48
+# SM12x runs them up to this many rows (matching `MAX_ROWS`), with the
+# coefficients on tensor cores (`_uses_mma`) on the side stream in FULL decode
+# graphs: on RTX PRO 6000 (188 SMs, hidden=5120) this cuts exposed mHC latency
+# by 39-70% across M=1..256 over the serialized DeepGEMM + TileLang fallback
+# with zero runtime JIT after `prepare_ampere_mhc`.
+SM12X_MHC_MAX_TOKENS = 256
 # The fused all-reduce is one-shot, as FlashInfer's MNNVL one-shot kernel,
 # which vLLM's all-reduce leaves for its two-shot one above 1 MiB of all
 # ranks' rows (MNNVL_ONE_SHOT_THRESHOLD): 12 rows of DSV4.1 at TP8. On H100 at
 # TP8 with five draft tokens the fused boundary takes 2.5% off a decode step
 # at 6 rows, and is 1.2% and 3.0% slower than the two-shot one at 24 and 48.
 SM90_MHC_ALL_REDUCE_MAX_TOKENS = 12
+# The most rows whose open MoE output the SM12x boundaries all-reduce
+# (`moe_all_reduce`): RTX PRO 6000 TP8 saves 1.6-4.6 us a boundary from 6 to
+# 48 rows over the separate top-k sum, shared add and all-reduce; decode
+# steps of 16 requests with five drafts each.
+MOE_ALL_REDUCE_MAX_TOKENS = 96
 
 
 @cache
 def ampere_mhc_max_tokens() -> int:
     """The most rows an mHC boundary takes the SM80 CuTe DSL kernels for:
-    all of them on SM80, small decode batches on SM90, none elsewhere."""
+    up to `AMPERE_MHC_MAX_TOKENS` on SM80, `SM12X_MHC_MAX_TOKENS` on SM12x,
+    small decode batches on SM90, none elsewhere."""
     # Imported here: the specialized_decode package imports this module.
     from ..specialized_decode.ampere import is_ampere
 
@@ -90,6 +103,8 @@ def ampere_mhc_max_tokens() -> int:
         return AMPERE_MHC_MAX_TOKENS
     if current_platform.is_cuda() and current_platform.is_device_capability(90):
         return SM90_MHC_MAX_TOKENS
+    if current_platform.is_cuda() and current_platform.is_device_capability_family(120):
+        return SM12X_MHC_MAX_TOKENS
     return 0
 
 
@@ -99,7 +114,7 @@ def use_ampere_mhc() -> bool:
 
 
 def supports_ampere_mhc_overlap(vllm_config: VllmConfig) -> bool:
-    """Whether FULL graphs on SM80 and SM90 compute the mHC coefficients on
+    """Whether FULL graphs on SM80, SM90 and SM12x compute the mHC coefficients on
     a side stream: only for a hidden size the SM80 kernels take (otherwise
     the TileLang kernels run in order), and not with micro-batching, which
     the single ticket workspace rules out."""
@@ -116,6 +131,7 @@ def prepare_ampere_mhc(hidden_size: int) -> None:
     from ..specialized_decode.ampere.mhc import HC, MAX_ROWS, prepare, supports
 
     assert MAX_ROWS == AMPERE_MHC_MAX_TOKENS
+    assert SM12X_MHC_MAX_TOKENS <= MAX_ROWS
     if supports(1, hidden_size, HC):
         prepare(torch.accelerator.current_device_index(), hidden_size)
 
@@ -139,6 +155,204 @@ def ampere_projection_splits() -> tuple[int, ...]:
     from ..specialized_decode.ampere.mhc_projection import SPLITS
 
     return (SPLITS,)
+
+
+# Minimum token count where SM12x fused CuTe DSL `PostCollapse` + DeepGEMM +
+# `StatsFinish` beats TileLang on RTX PRO 6000 (measured: TileLang leads at
+# M=512; fused CuTe DSL wins -4%..-12% at M=1024..2048 and -35% at M=4096 when
+# chunked to stay L2-resident).
+SM12X_PREFILL_MHC_MIN_TOKENS = 1024
+SM12X_PREFILL_MHC_CHUNK_THRESHOLD = 2048
+SM12X_PREFILL_MHC_CHUNK_ROWS = 1024
+
+
+def _sm12x_prefill_mhc(
+    residual: torch.Tensor, norm_weight: torch.Tensor | None
+) -> bool:
+    """Whether a large (>= `SM12X_PREFILL_MHC_MIN_TOKENS`) SM12x boundary runs
+    the fused CuTe DSL `PostCollapse` + DeepGEMM split-K projection +
+    `StatsFinish` path instead of separate TileLang post + TileLang
+    collapse/norm."""
+    if (
+        norm_weight is None
+        or residual.shape[0] < SM12X_PREFILL_MHC_MIN_TOKENS
+        or not current_platform.is_cuda()
+        or not current_platform.is_device_capability_family(120)
+        or not is_deep_gemm_supported()
+    ):
+        return False
+    from ..specialized_decode.ampere.mhc import supports_post_collapse
+
+    return supports_post_collapse(residual.shape[-1], residual.shape[1])
+
+
+def _sm12x_prefill_shifted_post_pre_chunk(
+    x_c: torch.Tensor,
+    residual_c: torch.Tensor,
+    post_c: torch.Tensor,
+    comb_c: torch.Tensor,
+    fn: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    rms_eps: float,
+    hc_pre_eps: float,
+    hc_sinkhorn_eps: float,
+    hc_post_mult_value: float,
+    sinkhorn_repeat: int,
+    pre_c: torch.Tensor | None,
+    norm_w: torch.Tensor,
+    norm_eps: float,
+    capture_aux: bool,
+) -> tuple[
+    torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
+]:
+    from vllm.model_executor.kernels.mhc.warmup import compute_mhc_pre_num_splits
+    from vllm.utils.deep_gemm import tf32_hc_prenorm_gemm
+
+    from ..specialized_decode.ampere.mhc import mhc_post_collapse, mhc_stats_finish
+
+    num_tokens, hc_mult, hidden_size = residual_c.shape
+    input_size = hc_mult * hidden_size
+    mix_size = hc_mult * (hc_mult + 2)
+    residual_cur, layer_input, aux = mhc_post_collapse(
+        x_c,
+        residual_c,
+        post_c,
+        comb_c,
+        pre_c,
+        norm_w,
+        norm_eps,
+        write_aux=capture_aux,
+        vecs_per_thread=2,
+    )
+    n_splits = compute_mhc_pre_num_splits(input_size, num_tokens)
+    mixes = torch.empty(
+        (n_splits, num_tokens, mix_size), dtype=torch.float32, device=residual_c.device
+    )
+    sqrsum = torch.empty(
+        (n_splits, num_tokens), dtype=torch.float32, device=residual_c.device
+    )
+    tf32_hc_prenorm_gemm(
+        residual_cur.view(num_tokens, input_size), fn, mixes, sqrsum, n_splits
+    )
+    post, comb, next_pre = mhc_stats_finish(
+        mixes,
+        sqrsum,
+        hc_scale,
+        hc_base,
+        rms_eps,
+        hc_pre_eps,
+        hc_sinkhorn_eps,
+        hc_post_mult_value,
+        sinkhorn_repeat,
+        rms_numel=input_size,
+    )
+    return residual_cur, post.unsqueeze(-1), comb, layer_input, next_pre, aux
+
+
+def _sm12x_prefill_shifted_post_pre(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    post_layer_mix: torch.Tensor,
+    comb_res_mix: torch.Tensor,
+    fn: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    rms_eps: float,
+    hc_pre_eps: float,
+    hc_sinkhorn_eps: float,
+    hc_post_mult_value: float,
+    sinkhorn_repeat: int,
+    pre_mix: torch.Tensor | None,
+    norm_weight: torch.Tensor,
+    norm_eps: float,
+    capture_aux: bool = False,
+) -> tuple[
+    torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
+]:
+    """SM12x prefill shifted post/pre: fuse post-mix, collapse, aux mean, and
+    RMSNorm into CuTe DSL `PostCollapse` (`vecs_per_thread=2`), then run
+    DeepGEMM's split-K projection and CuTe DSL `StatsFinish`. Above
+    `SM12X_PREFILL_MHC_CHUNK_THRESHOLD`, processes `SM12X_PREFILL_MHC_CHUNK_ROWS`
+    slices so `residual_cur` stays L2-resident between `PostCollapse` and
+    DeepGEMM (-35% at M=4096)."""
+    num_tokens, hc_mult, hidden_size = residual.shape
+    x_c = x.contiguous()
+    residual_c = residual.contiguous()
+    post_c = post_layer_mix.reshape(num_tokens, hc_mult).contiguous()
+    comb_c = comb_res_mix.contiguous()
+    pre_c = pre_mix.contiguous() if pre_mix is not None else None
+    norm_w = norm_weight.contiguous()
+
+    if num_tokens <= SM12X_PREFILL_MHC_CHUNK_THRESHOLD:
+        return _sm12x_prefill_shifted_post_pre_chunk(
+            x_c,
+            residual_c,
+            post_c,
+            comb_c,
+            fn,
+            hc_scale,
+            hc_base,
+            rms_eps,
+            hc_pre_eps,
+            hc_sinkhorn_eps,
+            hc_post_mult_value,
+            sinkhorn_repeat,
+            pre_c,
+            norm_w,
+            norm_eps,
+            capture_aux,
+        )
+
+    residual_out = torch.empty_like(residual_c)
+    post_out = torch.empty(
+        (num_tokens, hc_mult, 1), dtype=torch.float32, device=residual.device
+    )
+    comb_out = torch.empty(
+        (num_tokens, hc_mult, hc_mult), dtype=torch.float32, device=residual.device
+    )
+    layer_out = torch.empty(
+        (num_tokens, hidden_size), dtype=residual_c.dtype, device=residual.device
+    )
+    pre_out = torch.empty(
+        (num_tokens, hc_mult), dtype=torch.float32, device=residual.device
+    )
+    aux_out = (
+        torch.empty(
+            (num_tokens, hidden_size), dtype=residual_c.dtype, device=residual.device
+        )
+        if capture_aux
+        else residual_c.new_empty(0, hidden_size)
+    )
+    chunk = SM12X_PREFILL_MHC_CHUNK_ROWS
+    for start in range(0, num_tokens, chunk):
+        end = min(start + chunk, num_tokens)
+        rc, pc, cc, lc, prc, ac = _sm12x_prefill_shifted_post_pre_chunk(
+            x_c[start:end],
+            residual_c[start:end],
+            post_c[start:end],
+            comb_c[start:end],
+            fn,
+            hc_scale,
+            hc_base,
+            rms_eps,
+            hc_pre_eps,
+            hc_sinkhorn_eps,
+            hc_post_mult_value,
+            sinkhorn_repeat,
+            pre_c[start:end] if pre_c is not None else None,
+            norm_w,
+            norm_eps,
+            capture_aux,
+        )
+        residual_out[start:end].copy_(rc)
+        post_out[start:end].copy_(pc)
+        comb_out[start:end].copy_(cc)
+        layer_out[start:end].copy_(lc)
+        pre_out[start:end].copy_(prc)
+        if capture_aux:
+            aux_out[start:end].copy_(ac)
+    return residual_out, post_out, comb_out, layer_out, pre_out, aux_out
 
 
 def _split_projection(
@@ -339,8 +553,8 @@ def mhc_all_reduce_max_tokens() -> int:
     """The most rows the fused all-reduce takes, and so the most a MoE may
     leave its top-k reduction to it for: `SM90_MHC_ALL_REDUCE_MAX_TOKENS`
     on SM90 (its boundaries up to `SM90_MHC_MAX_TOKENS` rows all-reduce
-    first), the two-shot kernel's on SM80, `MHC_OVERLAP_MAX_TOKENS` on
-    SM100."""
+    first), the two-shot kernel's on SM80, `MHC_OVERLAP_MAX_TOKENS` on SM100.
+    SM12x boundaries take any rows (`defers_every_moe_finalize`)."""
     if _ampere_all_reduce is not None:
         return min(ampere_mhc_max_tokens(), _ampere_all_reduce.capacity)
     if use_ampere_mhc():
@@ -423,6 +637,54 @@ def ampere_all_reduce_ready() -> bool:
     """Whether `init_ampere_all_reduce` has built the SM80 two-shot kernel
     (the target model does; its DSpark draft model reuses it)."""
     return _ampere_all_reduce is not None
+
+
+def defers_every_moe_finalize() -> bool:
+    """Whether every MoE layer leaves its routed top-k reduction and shared add
+    open, for any number of rows: on SM12x, where the next boundary or the
+    layer's own tail finalizes them (`moe_all_reduce`)."""
+    return current_platform.is_cuda() and (
+        current_platform.is_device_capability_family(120)
+    )
+
+
+def moe_all_reduce(x: MoEOutput) -> torch.Tensor:
+    """The TP all-reduce of a MoE output with its top-k reduction open: up to
+    `MOE_ALL_REDUCE_MAX_TOKENS` rows on FlashInfer's PCIe IPC workspace, which
+    forms each rank's partial (the route rows' FP32 weighted sum, rounded to
+    BF16, plus the shared row) in the kernel; else that partial in one kernel
+    (`finalize_moe_output`) and the TP group's all-reduce."""
+    routed = x.routed
+    assert isinstance(routed, UnfinalizedMoEOutput) and routed.route_major
+    shared = x.shared_output
+    assert shared is not None
+    comm = getattr(get_tp_group().device_communicator, "fi_pcie_ipc_ar_comm", None)
+    if comm is not None and routed.route_ids is not None:
+        resolve_moe = getattr(comm, "resolve_moe_codec", None)
+        if callable(resolve_moe):
+            moe_codec = resolve_moe(shared, max_bf16_tokens=MOE_ALL_REDUCE_MAX_TOKENS)
+            if moe_codec is not None:
+                return comm.all_reduce_moe(
+                    routed.gemm2_permuted,
+                    routed.expert_weights,
+                    routed.route_ids,
+                    shared,
+                    codec=moe_codec,
+                )
+        elif (
+            shared.shape[0] <= MOE_ALL_REDUCE_MAX_TOKENS
+            and comm.should_use(shared)
+            and hasattr(comm.workspace, "all_reduce_moe")
+        ):
+            supports_moe = getattr(comm.workspace, "supports_all_reduce_moe", None)
+            if not callable(supports_moe) or supports_moe(shared):
+                return comm.workspace.all_reduce_moe(
+                    routed.gemm2_permuted,
+                    routed.expert_weights,
+                    routed.route_ids,
+                    shared,
+                )
+    return get_tp_group().all_reduce(finalize_moe_output(x))
 
 
 def boundary_all_reduce(x: torch.Tensor) -> torch.Tensor:
@@ -582,6 +844,15 @@ def mhc_shifted_post_pre(
     A MoE output left unfinalized is finalized inside the fused all-reduce.
     When stream is supplied, join it before consuming the returned coefficients.
     """
+    if (
+        isinstance(x, MoEOutput)
+        and _all_reduce_mhc is None
+        and _ampere_all_reduce is None
+    ):
+        # SM12x: the boundary all-reduces the open MoE output, then mixes the
+        # sum as any reduced sublayer output.
+        x = moe_all_reduce(x)
+        reduce_results = False
     if (
         _ampere_mhc(residual, norm_weight)
         and _all_reduce_mhc is not None
@@ -848,6 +1119,27 @@ def mhc_shifted_post_pre(
         if outputs is None:
             outputs = mhc_shifted_post_pre_deep_gemm(*args)
         return *outputs, x.new_empty(0, x.shape[1])
+
+    if _sm12x_prefill_mhc(residual, norm_weight):
+        assert norm_weight is not None
+        return _sm12x_prefill_shifted_post_pre(
+            x,
+            residual,
+            post_layer_mix,
+            comb_res_mix,
+            fn,
+            hc_scale,
+            hc_base,
+            rms_eps,
+            hc_pre_eps,
+            hc_sinkhorn_eps,
+            hc_post_mult_value,
+            sinkhorn_repeat,
+            pre_mix,
+            norm_weight,
+            norm_eps,
+            capture_aux,
+        )
 
     return mhc_fused_post_pre_delayed_tilelang(
         x,

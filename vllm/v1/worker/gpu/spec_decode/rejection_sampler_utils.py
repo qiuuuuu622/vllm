@@ -578,6 +578,8 @@ def _rejection_kernel(
     pos_ptr,
     # [num_speculative_steps]
     synthetic_conditional_rates_ptr,
+    # [num_logits] whether the draft verified at each row is unmasked
+    draft_allowed_ptr,
     # [num_logits]
     cumulative_log_p_ptr,
     # [num_logits, num_blocks]
@@ -590,6 +592,7 @@ def _rejection_kernel(
     PADDED_VOCAB_NUM_BLOCKS: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
     SYNTHETIC_MODE: tl.constexpr,
+    HAS_DRAFT_ALLOWED: tl.constexpr,
     USE_BLOCK_VERIFICATION: tl.constexpr,
     FLY_WINDOW_SIZE: tl.constexpr,
     draft_temp_ptr,
@@ -646,6 +649,10 @@ def _rejection_kernel(
                 if SYNTHETIC_MODE:
                     rate = tl.load(synthetic_conditional_rates_ptr + i)
                     accepted = u < rate
+                    if HAS_DRAFT_ALLOWED:
+                        # A draft masked to -inf (grammar, banned token) is
+                        # rejected and resampled from the masked target.
+                        accepted &= tl.load(draft_allowed_ptr + logit_idx) != 0
                 else:
                     accepted = target_argmax == draft_sampled
                 accepted &= is_valid_draft
@@ -727,6 +734,10 @@ def _rejection_kernel(
                 if SYNTHETIC_MODE:
                     rate = tl.load(synthetic_conditional_rates_ptr + i)
                     accepted = u < rate
+                    if HAS_DRAFT_ALLOWED:
+                        # A draft masked to -inf (grammar, banned token) is
+                        # rejected and resampled from the masked target.
+                        accepted &= tl.load(draft_allowed_ptr + logit_idx) != 0
                 else:
                     # Probability ratio test: p(x) > u * q(x)
                     # Equivalent log form: log_p(x) > log(u) + log_q(x)
@@ -1169,6 +1180,9 @@ def rejection_sample(
     num_speculative_steps: int,
     # [num_speculative_steps]
     synthetic_conditional_rates: torch.Tensor | None = None,
+    # [num_logits] bool: the draft verified at each row is unmasked in the
+    # target logits; synthetic acceptance only accepts those drafts.
+    synthetic_draft_allowed: torch.Tensor | None = None,
     use_fp64: bool = False,
     use_block_verification: bool = False,
     contexts: torch.Tensor | None = None,
@@ -1415,6 +1429,7 @@ def rejection_sample(
         seed,
         pos,
         synthetic_conditional_rates,
+        synthetic_draft_allowed,
         cumulative_log_p,
         local_residual_mass,
         local_residual_mass.stride(0) if local_residual_mass is not None else 0,
@@ -1424,6 +1439,7 @@ def rejection_sample(
         PADDED_VOCAB_NUM_BLOCKS=padded_vocab_num_blocks,
         HAS_DRAFT_LOGITS=has_draft_logits,
         SYNTHETIC_MODE=synthetic_conditional_rates is not None,
+        HAS_DRAFT_ALLOWED=synthetic_draft_allowed is not None,
         USE_BLOCK_VERIFICATION=use_block_verification,
         FLY_WINDOW_SIZE=fly_window_size,
         num_warps=1,

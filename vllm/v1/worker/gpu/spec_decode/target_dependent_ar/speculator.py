@@ -48,9 +48,14 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
                 self.vllm_config.uniform_decode_query_len
             ),
             # Draft prefill shares the target's padded attention metadata.
-            varlen_decode=self.enable_adaptive_verification,
+            varlen_decode=self.varlen_decode,
         )
         super().init_cudagraph_manager(cudagraph_mode)
+
+    @property
+    def supports_varlen_target_graphs(self) -> bool:  # type: ignore[override]
+        # Varlen draft prefill graphs run on the target's attention metadata.
+        return self.can_reuse_target_attn_metadata
 
     def load_model(self, target_model: nn.Module) -> None:
         super().load_model(target_model)
@@ -131,6 +136,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         num_reqs = input_batch.num_reqs
         if num_speculative_tokens is None:
             num_speculative_tokens = self.num_speculative_steps
+        self.last_num_proposed_tokens = num_speculative_tokens
         num_tokens = input_batch.num_tokens
         num_tokens_padded = input_batch.num_tokens_after_padding
         max_query_len = input_batch.num_scheduled_tokens.max()
@@ -213,7 +219,27 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             else None
         )
 
-        self._prepare_eplb_forward(num_tokens)
+        skip_sample = num_speculative_tokens == 0
+        eager_single_dp = (
+            not is_profile
+            and not dummy_run
+            and self.dp_size == 1
+            and self.pcp_manager is None
+            and prefill_batch_desc.cg_mode == CUDAGraphMode.NONE
+        )
+        use_kv_cache_only = (
+            skip_sample
+            and eager_single_dp
+            and getattr(self.model, "supports_kv_cache_only_prefill", False)
+        )
+        use_sample_rows = (
+            not skip_sample
+            and eager_single_dp
+            and 0 < num_reqs < prefill_batch_desc.num_tokens
+            and getattr(self.model, "supports_prefill_row_slicing", False)
+        )
+        if not use_kv_cache_only:
+            self._prepare_eplb_forward(num_reqs if use_sample_rows else num_tokens)
 
         if not skip_attn_for_dummy_run:
             attn_metadata, slot_mappings = self._build_drafter_attn_metadata(
@@ -242,13 +268,24 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
                 num_tokens_across_dp=num_tokens_across_dp,
                 cudagraph_runtime_mode=prefill_batch_desc.cg_mode,
                 mm_inputs=mm_inputs,
-                skip_sample=num_speculative_tokens == 0,
+                skip_sample=skip_sample,
+                kv_cache_only=use_kv_cache_only,
+                sample_rows=self.last_token_indices[:num_reqs]
+                if use_sample_rows
+                else None,
             )
         self.on_prefill_end(num_reqs)
 
         if num_speculative_tokens <= 1:
             if num_speculative_tokens == 0:
                 self.draft_tokens[:num_reqs].fill_(-1)
+            return self.draft_tokens[:num_reqs]
+
+        if self._should_early_exit(
+            num_reqs, completed_steps=1, dummy_run=dummy_run, is_profile=is_profile
+        ):
+            self.draft_tokens[:num_reqs, 1:num_speculative_tokens].fill_(-1)
+            self.last_num_proposed_tokens = 1
             return self.draft_tokens[:num_reqs]
 
         if self.pcp_manager is not None and not dummy_run:
@@ -265,6 +302,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             input_batch.seq_lens_cpu_upper_bound,
             is_profile,
             num_speculative_tokens,
+            allow_early_exit=not dummy_run and not is_profile,
         )
 
         return self.draft_tokens[:num_reqs]
@@ -278,6 +316,8 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
+        kv_cache_only: bool = False,
+        sample_rows: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         input_buffers: InputBatch | InputBuffers = self.input_buffers
         is_padding = None
@@ -325,6 +365,10 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
                     self.model, model_inputs
                 )
             else:
+                if kv_cache_only:
+                    model_inputs["kv_cache_only"] = True
+                elif sample_rows is not None:
+                    model_inputs["sample_rows"] = sample_rows
                 # Eager (NONE): call the raw model directly.
                 ret_hidden_states = self.model(**model_inputs)
         # Some MTP models declare a single-tensor contract but return
@@ -346,6 +390,8 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
         skip_sample: bool = False,
+        kv_cache_only: bool = False,
+        sample_rows: torch.Tensor | None = None,
     ) -> None:
         last_token_indices = self.last_token_indices[:num_reqs]
         positions = self.input_buffers.positions[last_token_indices]
@@ -362,6 +408,8 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             num_tokens_across_dp=num_tokens_across_dp,
             cudagraph_runtime_mode=cudagraph_runtime_mode,
             mm_inputs=mm_inputs,
+            kv_cache_only=kv_cache_only,
+            sample_rows=sample_rows,
         )
         if self.pcp_manager is not None:
             last_hidden_states, hidden_states = self.pcp_manager.restore_draft_prefill(
@@ -398,8 +446,6 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         cudagraph_runtime_mode: CUDAGraphMode,
         num_speculative_steps: int,
     ) -> None:
-        self._prepare_eplb_forward(num_reqs)
-
         idx_mapping = self.idx_mapping[:num_reqs]
         # Run the draft model forward pass.
         last_hidden_states, hidden_states = self._run_model(

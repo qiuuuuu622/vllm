@@ -55,6 +55,7 @@ class BlockHashToBlockMap:
 
     def __init__(self, blocks: list[KVCacheBlock]):
         self._blocks = blocks
+        self.version: int = 0
         # Block id of one block per key.
         # Also untracked explicitly: Python 3.14+ no longer untracks dicts of
         # atomic values by itself.
@@ -80,6 +81,8 @@ class BlockHashToBlockMap:
         block_id = self._cache.setdefault(key, block.block_id)
         if block_id != block.block_id:
             self._dup_ids.setdefault(key, {block_id: None})[block.block_id] = None
+        else:
+            self.version += 1
 
     def pop(self, key: BlockHashWithGroupId, block_id: int) -> KVCacheBlock | None:
         """Pops block_id from the blocks cached under key, if it is there."""
@@ -88,6 +91,7 @@ class BlockHashToBlockMap:
             if self._cache.get(key) != block_id:
                 return None
             del self._cache[key]
+            self.version += 1
         else:
             if dup_ids.pop(block_id, False) is False:
                 return None
@@ -100,8 +104,10 @@ class BlockHashToBlockMap:
         return len(self._cache)
 
     def clear(self) -> None:
-        self._cache.clear()
-        self._dup_ids.clear()
+        if self._cache:
+            self._cache.clear()
+            self._dup_ids.clear()
+            self.version += 1
 
 
 class BlockPool:

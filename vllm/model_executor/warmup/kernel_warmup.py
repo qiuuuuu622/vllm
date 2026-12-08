@@ -35,6 +35,7 @@ from vllm.model_executor.warmup.flashinfer_sparse_mla_warmup import (
     deepseek_v4_sparse_mla_attention_warmup,
     flashinfer_sparse_mla_decode_autotune_warmup,
 )
+from vllm.model_executor.warmup.humming_warmup import humming_warmup
 from vllm.model_executor.warmup.kimi_k3_triton_warmup import (
     kimi_k3_triton_warmup,
 )
@@ -46,6 +47,10 @@ from vllm.model_executor.warmup.qwen_vl_triton_warmup import qwen_vl_triton_warm
 from vllm.model_executor.warmup.replayssm_warmup import (
     replayssm_autotune_warmup,
     replayssm_lifecycle_warmup,
+)
+from vllm.model_executor.warmup.scheduler import (
+    estimate_shape_compile_weight,
+    schedule_warmup_items_for_rank,
 )
 from vllm.model_executor.warmup.watermark_sample_warmup import (
     watermark_sample_warmup,
@@ -146,27 +151,82 @@ def _ll_bf16_router_shapes_from_model(
 
 def _warmup_ll_bf16_router_gemm(model: torch.nn.Module) -> None:
     from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
-        is_available as is_ll_bf16_gemm_available,
+        SM12X_LM_HEAD_MIN_K,
+        SM12X_LM_HEAD_MIN_N,
+        LLBf16Gemm,
+        ll_bf16_gemm_c1_pdl_kernel,
+        ll_bf16_gemm_kernel,
+        low_batch_warmup_shapes_by_dtype,
     )
     from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
-        ll_bf16_gemm_kernel,
+        is_available as is_ll_bf16_gemm_available,
     )
 
     if not is_ll_bf16_gemm_available():
         return
 
-    shapes = _ll_bf16_router_shapes_from_model(model)
-    if not shapes:
+    shapes_by_dtype: dict[torch.dtype, set[tuple[int, int]]] = {}
+    router_shapes = _ll_bf16_router_shapes_from_model(model)
+    if router_shapes:
+        shapes_by_dtype.setdefault(torch.float32, set()).update(router_shapes)
+    for out_dtype, low_shapes in low_batch_warmup_shapes_by_dtype().items():
+        if low_shapes:
+            shapes_by_dtype.setdefault(out_dtype, set()).update(low_shapes)
+
+    if not shapes_by_dtype:
         logger.debug_once(
             "Skipping ll_bf16 router GEMM warmup: no bf16 GateLinear shapes found."
         )
         return
 
-    logger.info_once("Warming up ll_bf16 router GEMM kernels for shapes: %s.", shapes)
-    ll_bf16_gemm_kernel.warmup(
-        shapes=shapes,
-        m_values=_LL_BF16_WARMUP_M_RANGE,
-    )
+    non_c1_m_values = tuple(m for m in _LL_BF16_WARMUP_M_RANGE if m != 1)
+    warm_c1 = 1 in _LL_BF16_WARMUP_M_RANGE
+    is_sm120 = current_platform.is_device_capability_family(120)
+
+    # Flatten (kernel, compile_key) across dtypes and non-c1/c1 variants into a
+    # single deterministic list so all local ranks shard every compile key cleanly.
+    compile_units: dict[tuple[LLBf16Gemm, LLBf16Gemm.CompileKey], None] = {}
+    for out_dtype, shape_set in sorted(
+        shapes_by_dtype.items(), key=lambda item: str(item[0])
+    ):
+        shapes = tuple(sorted(shape_set))
+        logger.info_once(
+            "Warming up ll_bf16 GEMM kernels (%s) for shapes: %s.",
+            out_dtype,
+            shapes,
+        )
+        if non_c1_m_values:
+            for compile_key in ll_bf16_gemm_kernel.get_warmup_keys(
+                shapes=shapes,
+                m_values=non_c1_m_values,
+                output_dtype=out_dtype,
+            ):
+                compile_units[(ll_bf16_gemm_kernel, compile_key)] = None
+        if warm_c1:
+            # On SM120, wide-N LM-head shapes are gated to 2 <= M <= 16
+            # (cuBLAS handles M=1), so skip unused M=1 c1_pdl warmup for them.
+            c1_shapes = (
+                tuple(
+                    (k, n)
+                    for k, n in shapes
+                    if not (k >= SM12X_LM_HEAD_MIN_K and n >= SM12X_LM_HEAD_MIN_N)
+                )
+                if is_sm120
+                else shapes
+            )
+            if c1_shapes:
+                for compile_key in ll_bf16_gemm_c1_pdl_kernel.get_warmup_keys(
+                    shapes=c1_shapes,
+                    m_values=(1,),
+                    output_dtype=out_dtype,
+                ):
+                    compile_units[(ll_bf16_gemm_c1_pdl_kernel, compile_key)] = None
+
+    for kernel, compile_key in schedule_warmup_items_for_rank(
+        list(compile_units),
+        weight_fn=lambda unit: estimate_shape_compile_weight(unit[1]),
+    ):
+        kernel.compile(compile_key)
 
 
 def _warmup_skinny_gemm(model: torch.nn.Module) -> None:
@@ -383,6 +443,7 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
                 deep_gemm_warmup(model, max_tokens)
 
     b12x_warmup(worker, cudagraph_capture_sizes)
+    humming_warmup(worker)
 
     # The MSA kernels, and the CuTe DSL their modules import, are CUDA-only.
     # Only MiniMax-M3 has MSA layers, and its package is loaded iff it is served.
@@ -393,16 +454,41 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
 
         minimax_m3_msa_warmup(worker)
 
-    # Allocate the exact decode-sized workspace, autotune cache misses, and
+    # Where the PCIe DMA ring beats NCCL; the PCIe IPC envelopes below time
+    # against whichever of the two runs.
+    if current_platform.is_cuda():
+        from vllm.distributed.device_communicators.pcie_dma_ring import (
+            warmup_pcie_dma_ring,
+        )
+
+        warmup_pcie_dma_ring(worker)
+
+    # Allocate the exact decode-sized workspaces, autotune cache misses, and
     # resolve every CUDA Graph bucket before capture begins.
     # Lazy import: flashinfer_pcie_ipc_all_reduce imports flashinfer.comm,
     # which initializes CUDA at import time and must not run at module scope.
-    if envs.VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC:
-        from vllm.distributed.device_communicators import (
-            flashinfer_pcie_ipc_all_reduce,
+    if current_platform.is_cuda():
+        if envs.VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC:
+            from vllm.distributed.device_communicators import (
+                flashinfer_pcie_ipc_all_reduce,
+            )
+
+            flashinfer_pcie_ipc_all_reduce.warmup_flashinfer_pcie_ipc(worker)
+
+        # Calibrate MLA DCP combine/query-gather strategies once per unique model
+        # geometry (disk-cached, rank-0 broadcast) after PCIe IPC setup and before
+        # CUDA Graph capture, independent of FlashInfer GEMM autotune.
+        from vllm.v1.attention.ops.dcp_comm_calibration import (
+            warmup_dcp_combine_policy,
         )
 
-        flashinfer_pcie_ipc_all_reduce.warmup_flashinfer_pcie_ipc_allreduce(worker)
+        warmup_dcp_combine_policy(worker)
+
+        from vllm.model_executor.kernels.attention.dsa.dcp_topk_pcie_calibration import (
+            warmup_dcp_topk_pcie_sharded_policy,
+        )
+
+        warmup_dcp_topk_pcie_sharded_policy(worker)
 
     enable_flashinfer_autotune = (
         worker.vllm_config.kernel_config.enable_flashinfer_autotune

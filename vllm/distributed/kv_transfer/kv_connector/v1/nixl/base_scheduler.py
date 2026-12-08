@@ -111,7 +111,7 @@ class NixlBaseConnectorScheduler:
         )
 
         # Set by `bind_kv_cache_manager`, see `_num_prefill_backoff_tokens`.
-        self._kv_cache_manager: KVCacheManager
+        self._kv_cache_manager: KVCacheManager | None = None
 
         logger.info("Initializing NIXL Scheduler %s", engine_id)
         if vllm_config.scheduler_config.disable_hybrid_kv_cache_manager:
@@ -130,6 +130,11 @@ class NixlBaseConnectorScheduler:
         self._reqs_need_recv: dict[
             ReqId, tuple[Request, BlockIds, tuple[int, ...], bool]
         ] = {}
+        # Whole-request pulls of Mooncake direct-decode split loads: the blocks
+        # and the per-group blocks before them.
+        self._recv_fallbacks: dict[ReqId, tuple[BlockIds, tuple[int, ...]]] = {}
+        # Per-group blocks a split load's Mooncake part covers, by request.
+        self._direct_load_prefix_blocks: dict[ReqId, dict[int, int]] = {}
         self._reqs_need_save: dict[ReqId, Request] = {}
         # Reqs to send and their expiration time
         self._reqs_need_send: dict[ReqId, float] = {}
@@ -150,7 +155,10 @@ class NixlBaseConnectorScheduler:
         # Gather Sliding Window sizes for each kv cache group (if any) in number of
         # blocks per KV cache group. This is used to clip the local attention window.
         sw_sizes_tokens: list[tuple[int, int]] = [
-            (p.sliding_window, g.block_size)
+            (
+                max(p.sliding_window, p.sliding_window - 1 + p.extra_retained_tokens),
+                g.block_size,
+            )
             if isinstance(p := g.manager_config.params, SlidingWindowManager.Params)
             else (0, self.block_size)
             for g in kv_cache_config.transfer_groups
@@ -258,6 +266,9 @@ class NixlBaseConnectorScheduler:
                 self.side_channel_host = routable[0]
         self._stop_event.clear()
 
+    def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
+        self._kv_cache_manager = kv_cache_manager
+
     def on_new_request(self, request: "Request") -> None:
         """Track a request that may need heartbeats."""
         params = request.kv_transfer_params
@@ -318,7 +329,10 @@ class NixlBaseConnectorScheduler:
                     del self._heartbeat_by_engine[engine_id]
 
     def get_exchange_clipped_blocks(
-        self, block_ids: BlockIds, clip_ssm: bool = True
+        self,
+        block_ids: BlockIds,
+        request: "Request",
+        clip_ssm: bool = True,
     ) -> BlockIds:
         """Clip a request's block lists down to the transferable blocks.
 
@@ -356,7 +370,7 @@ class NixlBaseConnectorScheduler:
                 and blocks
                 and (n_spec_blocks := self._ssm_spec_blocks[i]) is not None
             ):
-                blocks = clip_ssm_state_blocks(blocks, n_spec_blocks)
+                blocks = clip_ssm_state_blocks(blocks, n_spec_blocks, request)
             clipped.append(blocks)
         return tuple(clipped)
 
@@ -468,13 +482,16 @@ class NixlBaseConnectorScheduler:
         decoder would never rebuild them, because the update is sized by the rejection
         count, which is zero for the first decode.
         """
+        if getattr(self.vllm_config, "uses_dsv41_encoder_only_handoff", False) is True:
+            # Encoder-only P computes all N prompt tokens (writing Global KV,
+            # L0..19 SWA KV, and L20 boundary `h_20` through token N-1) so D
+            # skips L0..19 on the entire <=128-token tail without an N-1
+            # mixed fallback.
+            return self.vllm_config.num_reprefillable_tokens
         return max(
             1 if self._has_mamba or self._bounded_replay else 0,
             self.vllm_config.num_reprefillable_tokens,
         )
-
-    def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
-        self._kv_cache_manager = kv_cache_manager
 
     def _num_prefill_backoff_tokens(self, num_prompt_tokens: int) -> int:
         """Trailing prompt tokens the prefiller skips and the decoder
@@ -492,6 +509,7 @@ class NixlBaseConnectorScheduler:
             return backoff
         # A prefill of n tokens checkpoints at or below n - 1; shift n so the
         # cut also clears a wider backoff window (multi-module MTP).
+        assert self._kv_cache_manager is not None
         checkpoint = self._kv_cache_manager.get_state_checkpoint_tokens(
             num_prompt_tokens - backoff + 1
         )
@@ -605,7 +623,7 @@ class NixlBaseConnectorScheduler:
 
             assert req.kv_transfer_params is not None
             clipped_block_id_groups = self.get_exchange_clipped_blocks(
-                new_block_id_groups, clip_ssm=False
+                new_block_id_groups, req, clip_ssm=False
             )
             meta.add_new_req_to_save(
                 request_id=req_id,
@@ -639,12 +657,14 @@ class NixlBaseConnectorScheduler:
             awaiting_kvs,
         ) in self._reqs_need_recv.items():
             assert req.kv_transfer_params is not None
+            fallback = self._recv_fallbacks.pop(req_id, None)
             meta.add_new_req_to_recv(
                 request_id=req_id,
                 local_block_ids=block_ids,
                 kv_transfer_params=req.kv_transfer_params,
                 local_num_computed_blocks=cached,
                 awaiting_kvs=awaiting_kvs,
+                fallback=fallback,
             )
 
         if self.use_host_buffer:
@@ -679,6 +699,8 @@ class NixlBaseConnectorScheduler:
 
         # Clear the list once workers start the transfers
         self._reqs_need_recv.clear()
+        self._recv_fallbacks.clear()
+        self._direct_load_prefix_blocks.clear()
         self._reqs_in_batch = set()
         self._reqs_not_processed = set()
         self._reqs_need_send = {}

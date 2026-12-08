@@ -37,27 +37,31 @@ is its own kernel:
   groups, so that different CTAs finish them. The ticket counters reset
   themselves, so the kernel needs no initialization per launch and is
   CUDA-graph safe.
-* `CoefficientsMma` -- the same work on tensor cores, taken on SM80 for
-  the four streams when the hidden size is a multiple of 320 (SM90, whose
-  small decode batches run these kernels too, keeps `Coefficients`, which
-  is faster there at six rows): `hidden / 320` CTAs,
-  each staging `r'` of its 320 columns for a row group in shared memory as
-  BF16, then multiplying it by the projection with `mma.sync` m16n8k16
-  (each of eight warps one stream's half of the slice, all 24 mixes). The
-  FP32 projection is split into two BF16 terms, `hi = bf16(w)` and
-  `lo = bf16(w - hi)`, multiplied separately and summed in FP32. The sums
-  of squares stay on CUDA cores; the partials, tickets and Sinkhorn finish
-  are those of `Coefficients`.
+* `CoefficientsMma` -- the same work on tensor cores, taken on SM80 and
+  SM12x for the four streams (SM90, whose small decode batches run these
+  kernels too, keeps `Coefficients`, which is faster there at six rows):
+  `hidden / slice_cols` CTAs (`slice_cols = 64` on high-SM SM12x GPUs where
+  `hidden / 64 + 48 <= sm_count`, `128` on SM80 and smaller GPUs), each
+  staging `r'` of its columns for a row group in shared memory as BF16,
+  then multiplying it by the projection with `mma.sync` m16n8k16 (each of
+  eight warps one stream's half of the slice, all 24 mixes). Each warp
+  loads its FP32 projection slice with coalesced 128-bit `v4.f32` loads,
+  splits it once per CTA into two BF16 terms, `hi = bf16(w)` and
+  `lo = bf16(w - hi)`, transposes it through warp-private swizzled shared
+  memory into `mma.sync` fragment order, and reuses those packed registers
+  across every row group. The sums of squares stay on CUDA cores; the
+  partials, tickets and Sinkhorn finish are those of `Coefficients`.
 
 Because the coefficients are needed only at the next boundary, the model
 runs them on a side stream inside FULL CUDA graphs (see `mhc_post_pre`):
 the critical path keeps only `PostCollapse`. At DeepSeek-V4.1's hidden
-size of 5120 the side kernel holds 16 SMs (`CoefficientsMma`) or 40
-(`Coefficients`) at any batch. With a CTA per slice and row group it took
-120 CTAs at 48 rows, more than A100's 108 SMs, and `PostCollapse`, whose
-640-thread CTAs do not fit on an SM beside one of them, waited about 14 us
-for SMs at every boundary. Fewer side CTAs leave more SMs to the sublayers
-that run beside them.
+size of 5120 the side kernel holds 40 CTAs on SM80 (108 SMs) and 80 CTAs
+on high-SM SM12x GPUs (156-188 SMs, leaving room beside a 48-row
+`PostCollapse` while halving per-CTA weight traffic and register footprint).
+With a CTA per slice and row group it took 120 CTAs at 48 rows, more than
+A100's 108 SMs, and `PostCollapse`, whose 640-thread CTAs do not fit on an
+SM beside one of them, waited about 14 us for SMs at every boundary. Fewer
+side CTAs leave more SMs to the sublayers that run beside them.
 
 Numerics: the residual and the collapse round exactly as the stock kernels
 do; the projection reads the BF16 residual (as the PyTorch reference and
@@ -75,6 +79,7 @@ must be ordered on one stream at a time, which the model's boundaries are.
 """
 
 from functools import cache
+from typing import Any
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -85,10 +90,11 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cute.runtime import make_fake_stream
 from cutlass.cutlass_dsl import T, dsl_user_op
 
+from vllm.cute_utils.codecs import f32_from_bits, store_u32, ticket
 from vllm.models.common.ops.moe_tail_fusion.primitives import current_cu_stream
+from vllm.platforms import current_platform
 
 from . import is_ampere
-from .codecs import f32_from_bits, store_u32
 
 # Residual streams and the projection's mixes: pre (4), post (4), comb (16).
 HC = 4
@@ -107,19 +113,35 @@ MIXES_PER_WARP = MIXES // COEF_WARPS
 # The most rows these kernels take; larger batches keep the stock kernels.
 MAX_ROWS = 256
 MAX_ROW_GROUPS = MAX_ROWS // ROW_GROUP
-# CoefficientsMma: hidden columns per CTA; the projection width each of its
-# eight warps multiplies (a stream's half of the slice) in m16n8k16 tiles,
-# and the mixes in tiles of eight.
-MMA_SLICE = 320
+# CoefficientsMma: default hidden columns per CTA (SM80 and smaller SM12x
+# GPUs); the projection width each of its eight warps multiplies (a stream's
+# half of the slice) in m16n8k16 tiles, and the mixes in tiles of eight.
+MMA_SLICE = SLICE
+# High-SM SM12x GPUs (e.g. RTX PRO 6000 with 188 SMs, 6000D with 156 SMs)
+# use 128-column slices (40 k-CTAs at hidden=5120) paired with a 2D row-tile
+# grid `(k_ctas, m_tiles)` (`m_tiles=4` up to 12 row groups / M<=192 -> 160
+# CTAs, `m_tiles=8` above -> 320 CTAs): measured on RTX PRO 6000 to beat both
+# the old 1D 64-column grid (-46%..-64% at M=128..256) and 2D 64-column grids
+# (-15%..-20% across M=1..256) by halving partials gather & atomic contention
+# while saturating all 188 SMs with 128-bit coalesced .nc loads.
+MMA_SLICE_SM12X = 128
+SM12X_SIDE_OVERLAP_ROWS = 48
+MMA_SM12X_CTAS_PER_SM = 2
+MMA_SM12X_MAX_M_TILES = 4
+MMA_SM12X_LARGE_GROUPS = 12
+MMA_SM12X_LARGE_MAX_M_TILES = 8
+PARTIAL_LOAD_BATCH = 8
 MMA_WARP_K = HC * MMA_SLICE // COEF_WARPS
 MMA_K_TILES = MMA_WARP_K // 16
 MMA_N_TILES = MIXES // 8
 # Words per staged row (the slice's four streams as BF16 pairs), padded by
 # four words so that a warp's fragment loads fall on 32 different banks.
 MMA_ROW_WORDS = HC * MMA_SLICE // 2 + 4
-# Staging threads per row, and the four-column quads each of them stages.
+assert ROW_GROUP * MMA_ROW_WORDS >= COEF_WARPS * ROW_GROUP * STATS
+# Staging threads per row; each slice width must cover a whole number of quads.
 MMA_ROW_THREADS = COEF_THREADS // ROW_GROUP
-MMA_QUADS = MMA_SLICE // 4 // MMA_ROW_THREADS
+assert MMA_SLICE % (4 * MMA_ROW_THREADS) == 0
+assert MMA_SLICE_SM12X % (4 * MMA_ROW_THREADS) == 0
 
 
 def _asm(result, operands, text, constraints, side_effects, loc, ip):
@@ -157,6 +179,25 @@ def load_words(address: Int64, count: int, *, loc=None, ip=None) -> list:
 
 
 @dsl_user_op
+def load_words_nc(address: Int64, count: int, *, loc=None, ip=None) -> list:
+    """`count` (2 or 4) consecutive read-only 32-bit words in one vector load."""
+    registers = ", ".join(f"${i}" for i in range(count))
+    loaded = _asm(
+        llvm.StructType.get_literal([T.i32()] * count),
+        [Int64(address).ir_value(loc=loc, ip=ip)],
+        f"ld.global.nc.v{count}.u32 {{{registers}}}, [${count}];",
+        ",".join(["=r"] * count + ["l"]),
+        False,
+        loc,
+        ip,
+    )
+    return [
+        Uint32(llvm.extractvalue(T.i32(), loaded, [i], loc=loc, ip=ip))
+        for i in range(count)
+    ]
+
+
+@dsl_user_op
 def load_weights4(address: Int64, *, loc=None, ip=None) -> list:
     """Four FP32 weights (read-only for the kernel) in one vector load."""
     loaded = _asm(
@@ -175,20 +216,21 @@ def load_weights4(address: Int64, *, loc=None, ip=None) -> list:
 
 
 @dsl_user_op
-def load_weights2(address: Int64, *, loc=None, ip=None) -> list:
-    """Two FP32 weights (read-only for the kernel) in one vector load."""
+def issue_weights4(address: Int64, *, loc=None, ip=None) -> list:
+    """Four FP32 weights in one coalesced read-only vector load, pinned where
+    written so the batch stays in flight while the first row group stages."""
     loaded = _asm(
-        llvm.StructType.get_literal([T.f32()] * 2),
+        llvm.StructType.get_literal([T.f32()] * 4),
         [Int64(address).ir_value(loc=loc, ip=ip)],
-        "ld.global.nc.v2.f32 {$0, $1}, [$2];",
-        "=f,=f,l",
-        False,
+        "ld.global.nc.v4.f32 {$0, $1, $2, $3}, [$4];",
+        "=f,=f,=f,=f,l",
+        True,
         loc,
         ip,
     )
     return [
         Float32(llvm.extractvalue(T.f32(), loaded, [i], loc=loc, ip=ip))
-        for i in range(2)
+        for i in range(4)
     ]
 
 
@@ -255,12 +297,12 @@ def store_words(address: Int64, words: list, *, loc=None, ip=None) -> None:
 
 @dsl_user_op
 def load_f32(address: Int64, *, loc=None, ip=None) -> Float32:
-    """One FP32 global load."""
+    """One read-only FP32 global load."""
     return Float32(
         _asm(
             T.f32(),
             [Int64(address).ir_value(loc=loc, ip=ip)],
-            "ld.global.f32 $0, [$1];",
+            "ld.global.nc.f32 $0, [$1];",
             "=f,l",
             False,
             loc,
@@ -270,16 +312,62 @@ def load_f32(address: Int64, *, loc=None, ip=None) -> Float32:
 
 
 @dsl_user_op
-def load_f32_shared_by_ctas(address: Int64, *, loc=None, ip=None) -> Float32:
-    """One FP32 load from L2 of a value another CTA of this grid wrote; it
-    stays after the ticket that orders it."""
+def load_f32_shared_by_ctas_strided(
+    address: Int64, stride: int, count: int, *, loc=None, ip=None
+) -> list:
+    """`count` strided FP32 loads from L2 of partials written by peer CTAs,
+    issued in one inline-asm block so they stay after the ticket barrier while
+    overlapping in flight."""
+    if count == 1:
+        return [
+            Float32(
+                _asm(
+                    T.f32(),
+                    [Int64(address).ir_value(loc=loc, ip=ip)],
+                    "ld.global.cg.f32 $0, [$1];",
+                    "=f,l",
+                    True,
+                    loc,
+                    ip,
+                )
+            )
+        ]
+    lines = [
+        f"ld.global.cg.f32 ${i}, [${count}+{i * stride}];"
+        if i > 0
+        else f"ld.global.cg.f32 $0, [${count}];"
+        for i in range(count)
+    ]
+    loaded = _asm(
+        llvm.StructType.get_literal([T.f32()] * count),
+        [Int64(address).ir_value(loc=loc, ip=ip)],
+        "\n".join(lines),
+        ",".join(["=&f"] * count + ["l"]),
+        True,
+        loc,
+        ip,
+    )
+    return [
+        Float32(llvm.extractvalue(T.f32(), loaded, [i], loc=loc, ip=ip))
+        for i in range(count)
+    ]
+
+
+@dsl_user_op
+def rcp(x: Float32, *, loc=None, ip=None) -> Float32:
+    """IEEE reciprocal of a normal input: the fast path of `rcp.rn.f32`
+    without its out-of-range branch."""
     return Float32(
         _asm(
             T.f32(),
-            [Int64(address).ir_value(loc=loc, ip=ip)],
-            "ld.global.cg.f32 $0, [$1];",
-            "=f,l",
-            True,
+            [Float32(x).ir_value(loc=loc, ip=ip)],
+            "{\n.reg .f32 r, e;\n"
+            "rcp.approx.ftz.f32 r, $1;\n"
+            "fma.rn.f32 e, $1, r, 0fBF800000;\n"
+            "neg.f32 e, e;\n"
+            "fma.rn.f32 $0, r, e, r;\n}",
+            "=f,f",
+            False,
             loc,
             ip,
         )
@@ -307,25 +395,6 @@ def store_f32(address: Int64, value: Float32, *, loc=None, ip=None) -> None:
 def fence_gpu(*, loc=None, ip=None) -> None:
     """Order this thread's memory accesses at GPU scope (acquire-release)."""
     _asm(None, [], "fence.acq_rel.gpu;", "", True, loc, ip)
-
-
-@dsl_user_op
-def ticket(address: Int64, *, loc=None, ip=None) -> Uint32:
-    """Atomically add one to the counter at `address`; the old value."""
-    return Uint32(
-        _asm(
-            T.i32(),
-            [
-                Int64(address).ir_value(loc=loc, ip=ip),
-                Uint32(1).ir_value(loc=loc, ip=ip),
-            ],
-            "atom.acq_rel.gpu.global.add.u32 $0, [$1], $2;",
-            "=r,l,r",
-            True,
-            loc,
-            ip,
-        )
-    )
 
 
 @dsl_user_op
@@ -401,6 +470,48 @@ def rounded(values: list) -> tuple[list, list]:
     return words, unpack(words)
 
 
+def _tree_sum(values: list) -> Float32:
+    """Balanced binary tree sum of a compile-time list of FP32 values."""
+    current = list(values)
+    while len(current) > 1:
+        merged = [current[i] + current[i + 1] for i in range(0, len(current) - 1, 2)]
+        if len(current) % 2 == 1:
+            merged.append(current[-1])
+        current = merged
+    return current[0]
+
+
+def _sum_strided_partials(
+    address: Int64, ctas: int, stride: int, batch: int = PARTIAL_LOAD_BATCH
+) -> Float32:
+    """Sum `ctas` strided FP32 partials in CTA order, double-buffering
+    batches of `batch` L2 loads so up to `2 * batch` loads overlap in flight."""
+    cur = load_f32_shared_by_ctas_strided(address, stride, min(batch, ctas))
+    total = cur[0]
+    first = True
+    for c in range(batch, ctas, batch):
+        nxt = load_f32_shared_by_ctas_strided(
+            address + c * stride, stride, min(batch, ctas - c)
+        )
+        for v in cur[1:] if first else cur:
+            total = total + v
+        cur = nxt
+        first = False
+    for v in cur[1:] if first else cur:
+        total = total + v
+    return total
+
+
+def _weight_swizzle_col(row: Int32, word_col: Int32, word_cols: int) -> Int32:
+    """Bank-conflict-free column swizzle for an 8 x `word_cols` warp weight
+    tile (`word_cols` in 16, 32): bijective on both coalesced `v4.f32` writes
+    and `mma.sync` B-fragment reads."""
+    if word_cols == 16:
+        half_row = (row >> 1) & 3
+        return word_col ^ (half_row << 2) ^ (half_row & 1)
+    return word_col ^ ((row & 7) << 2) ^ (row & 1)
+
+
 @cute.jit
 def warp_sum(value: Float32, width: cutlass.Constexpr[int]) -> Float32:
     """Butterfly sum over aligned groups of `width` lanes."""
@@ -451,14 +562,116 @@ def sigmoid(x: Float32) -> Float32:
     return Float32(1.0) / (Float32(1.0) + cute.math.exp(-x, fastmath=False))
 
 
+@cute.jit
+def _store_pre_post(
+    sStats: cute.Tensor,
+    stats: Int32,
+    e: Int32,
+    row: Int32,
+    inverse_rms: Float32,
+    scale: Int64,
+    base: Int64,
+    post_out: Int64,
+    pre_out: Int64,
+    pre_eps: Float32,
+    post_mult: Float32,
+):
+    """Pre- and post-mix `e` of a row."""
+    pre_logit = fma(
+        sStats[stats + e] * inverse_rms, load_f32(scale), load_f32(base + e * 4)
+    )
+    post_logit = fma(
+        sStats[stats + HC + e] * inverse_rms,
+        load_f32(scale + 4),
+        load_f32(base + (HC + e) * 4),
+    )
+    store_f32(pre_out + (Int64(row) * HC + e) * 4, sigmoid(pre_logit) + pre_eps)
+    store_f32(post_out + (Int64(row) * HC + e) * 4, sigmoid(post_logit) * post_mult)
+
+
+@cute.jit
+def _finish_row_group(
+    sStats: cute.Tensor,
+    rms_numel: Int32,
+    lane: Int32,
+    warp: Int32,
+    first: Int32,
+    rows: Int32,
+    scale: Int64,
+    base: Int64,
+    post_out: Int64,
+    comb_out: Int64,
+    pre_out: Int64,
+    rms_eps: Float32,
+    pre_eps: Float32,
+    sinkhorn_eps: Float32,
+    post_mult: Float32,
+    iterations: Int32,
+):
+    """Mixes of two rows per warp, a 16-lane group per row: lane `e` owns comb
+    entry `(e // 4, e % 4)` and, below 4, the pre- and post-mix `e`."""
+    local = warp * 2 + lane // 16
+    e = lane % 16
+    row = first + local
+    stats = local * STATS
+    inverse_rms = cute.math.rsqrt(sStats[stats + MIXES] / Float32(rms_numel) + rms_eps)
+    if e < HC and row < rows:
+        _store_pre_post(
+            sStats,
+            stats,
+            e,
+            row,
+            inverse_rms,
+            scale,
+            base,
+            post_out,
+            pre_out,
+            pre_eps,
+            post_mult,
+        )
+
+    # Softmax over each comb row, then alternating column and row
+    # normalizations (Sinkhorn); row sums use lanes e ^ 1, e ^ 2 and
+    # column sums lanes e ^ 4, e ^ 8.
+    value = fma(
+        sStats[stats + 2 * HC + e] * inverse_rms,
+        load_f32(scale + 8),
+        load_f32(base + (2 * HC + e) * 4),
+    )
+    top = cute.arch.fmax(value, cute.arch.shuffle_sync_bfly(value, offset=1))
+    top = cute.arch.fmax(top, cute.arch.shuffle_sync_bfly(top, offset=2))
+    value = cute.math.exp(value - top, fastmath=False)
+    value = value * rcp(warp_sum(value, 4)) + sinkhorn_eps
+    value = value * rcp(column_sum(value) + sinkhorn_eps)
+    # A NaN row (its RMS is NaN) stays NaN; when the whole warp is NaN,
+    # skip the remaining divisions, which take a slow path on NaN.
+    repeats = (iterations - 1) * Int32(
+        cute.arch.vote_any_sync(inverse_rms >= Float32(0.0))
+    )
+    for _ in cutlass.range(repeats, unroll=1):
+        value = value * rcp(warp_sum(value, 4) + sinkhorn_eps)
+        value = value * rcp(column_sum(value) + sinkhorn_eps)
+    if row < rows:
+        store_f32(comb_out + (Int64(row) * HC * HC + e) * 4, value)
+
+
 class PostCollapse:
     """Post-mix, collapse and RMSNorm of one row per CTA; see the module
     docstring and `reference.mhc_post_collapse`."""
 
-    def __init__(self, hidden: int, has_post: bool, write_aux: bool):
-        assert hidden % (VEC * 32) == 0 and hidden // VEC <= 1024
+    def __init__(
+        self,
+        hidden: int,
+        has_post: bool,
+        write_aux: bool,
+        vecs_per_thread: int = 1,
+    ):
+        assert vecs_per_thread in (1, 2)
+        assert hidden % (vecs_per_thread * VEC * 32) == 0
+        assert hidden // (vecs_per_thread * VEC) <= 1024
         self.hidden = hidden
-        self.threads = hidden // VEC
+        self.vecs_per_thread = vecs_per_thread
+        self.threads = hidden // (vecs_per_thread * VEC)
         self.warps = self.threads // 32
         self.has_post = has_post
         self.write_aux = write_aux
@@ -497,7 +710,9 @@ class PostCollapse:
             aux,
             eps,
             Storage,
-        ).launch(grid=(rows, 1, 1), block=[self.threads, 1, 1], stream=stream)
+        ).launch(
+            grid=(rows, 1, 1), block=[self.threads, 1, 1], stream=stream, use_pdl=True
+        )
 
     @cute.kernel
     def kernel(
@@ -515,22 +730,146 @@ class PostCollapse:
         eps: Float32,
         Storage: cutlass.Constexpr,
     ):
+        # The next kernel (a projection under PDL) may start loading its
+        # weights now; it waits for this one before reading the layer input.
+        cute.arch.griddepcontrol_launch_dependents()
         tid, _, _ = cute.arch.thread_idx()
         row, _, _ = cute.arch.block_idx()
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(Storage)
         sSums = storage.sums.get_tensor(cute.make_layout(self.warps))
-        loaded = self.load_row(residual, post, comb, pre, pre_stride, weight, row, tid)
-        xs = None
-        if cutlass.const_expr(self.has_post):
-            xs = unpack(
-                load_words(
-                    x + Int64(row) * (self.hidden * 2) + Int64(tid) * (VEC * 2), 4
-                )
+        if cutlass.const_expr(self.vecs_per_thread == 1):
+            loaded = self.load_row(
+                residual, post, comb, pre, pre_stride, weight, row, tid
             )
-        self.finish_row(
-            xs, loaded, residual_out, layer_input, aux, eps, sSums, row, tid
-        )
+            # Under PDL the sublayer output is the previous kernel's.
+            cute.arch.griddepcontrol_wait()
+            xs = None
+            if cutlass.const_expr(self.has_post):
+                xs = unpack(
+                    load_words_nc(
+                        x + Int64(row) * (self.hidden * 2) + Int64(tid) * (VEC * 2), 4
+                    )
+                )
+            self.finish_row(
+                xs, loaded, residual_out, layer_input, aux, eps, sSums, row, tid
+            )
+        else:
+            self.run_multi_vec(
+                x,
+                residual,
+                post,
+                comb,
+                pre,
+                pre_stride,
+                weight,
+                residual_out,
+                layer_input,
+                aux,
+                eps,
+                sSums,
+                row,
+                tid,
+            )
+
+    @cute.jit
+    def run_multi_vec(
+        self,
+        x: Int64,
+        residual: Int64,
+        post: Int64,
+        comb: Int64,
+        pre: Int64,
+        pre_stride: Int32,
+        weight: Int64,
+        residual_out: Int64,
+        layer_input: Int64,
+        aux: Int64,
+        eps: Float32,
+        sSums: cute.Tensor,
+        row: Int32,
+        tid: Int32,
+    ):
+        """Two 16-byte vectors per thread (`threads = hidden // 16`), keeping
+        peak registers low enough for 2-3 CTAs/SM while halving block-reduction
+        warps."""
+        hidden = self.hidden
+        p = load_weights4(pre + Int64(row) * Int64(pre_stride) * 4)
+        q: Any = None
+        c: Any = None
+        if cutlass.const_expr(self.has_post):
+            q = load_weights4(post + Int64(row) * (HC * 4))
+            c = [
+                load_weights4(comb + (Int64(row) * HC + k) * (HC * 4))
+                for k in range(HC)
+            ]
+        col0 = Int64(tid) * (VEC * 2)
+        streams0 = Int64(row) * (HC * hidden * 2) + col0
+        words0 = [
+            load_words_nc(residual + streams0 + j * hidden * 2, 4) for j in range(HC)
+        ]
+        cute.arch.griddepcontrol_wait()
+
+        squares = Float32(0.0)
+        collapsed_chunks = []
+        for chunk in cutlass.range_constexpr(self.vecs_per_thread):
+            column = Int64(tid + chunk * self.threads) * (VEC * 2)
+            streams = Int64(row) * (HC * hidden * 2) + column
+            words = (
+                words0
+                if chunk == 0
+                else [
+                    load_words_nc(residual + streams + j * hidden * 2, 4)
+                    for j in range(HC)
+                ]
+            )
+            xs: Any = None
+            if cutlass.const_expr(self.has_post):
+                xs = unpack(load_words_nc(x + Int64(row) * (hidden * 2) + column, 4))
+            collapsed = [Float32(0.0)] * VEC
+            means = [Float32(0.0)] * VEC
+            for j in cutlass.range_constexpr(HC):
+                if cutlass.const_expr(self.has_post):
+                    values = [q[j] * xs[e] for e in range(VEC)]
+                    for k in cutlass.range_constexpr(HC):
+                        rk = unpack(words[k])
+                        ckj = c[k][j]
+                        values = [fma(ckj, rk[e], values[e]) for e in range(VEC)]
+                    out_words, stream_vals = rounded(values)
+                    store_words(residual_out + streams + j * hidden * 2, out_words)
+                else:
+                    stream_vals = unpack(words[j])
+                if cutlass.const_expr(self.write_aux):
+                    if cutlass.const_expr(j == 0):
+                        means = [stream_vals[e] for e in range(VEC)]
+                    else:
+                        means = [means[e] + stream_vals[e] for e in range(VEC)]
+                if cutlass.const_expr(j == 0):
+                    collapsed = [p[0] * stream_vals[e] for e in range(VEC)]
+                else:
+                    collapsed = [
+                        fma(p[j], stream_vals[e], collapsed[e]) for e in range(VEC)
+                    ]
+            if cutlass.const_expr(self.write_aux):
+                means = [means[e] * Float32(1.0 / HC) for e in range(VEC)]
+                store_words(aux + Int64(row) * (hidden * 2) + column, pack(means))
+            c_words, c_vals = rounded(collapsed)
+            collapsed_chunks.append(c_words)
+            for e in cutlass.range_constexpr(VEC):
+                squares = fma(c_vals[e], c_vals[e], squares)
+
+        squares = warp_sum(squares, 32)
+        if tid % 32 == 0:
+            sSums[tid // 32] = squares
+        cute.arch.barrier()
+        total = _tree_sum([sSums[i] for i in range(self.warps)])
+        inverse_rms = cute.math.rsqrt(total / Float32(hidden) + eps)
+        for chunk in cutlass.range_constexpr(self.vecs_per_thread):
+            column = Int64(tid + chunk * self.threads) * (VEC * 2)
+            w = unpack(load_words_nc(weight + column, 4))
+            c_vals = unpack(collapsed_chunks[chunk])
+            normed = [c_vals[e] * inverse_rms * w[e] for e in range(VEC)]
+            store_words(layer_input + Int64(row) * (hidden * 2) + column, pack(normed))
 
     @cute.jit
     def load_row(
@@ -551,14 +890,19 @@ class PostCollapse:
         # Byte offsets of this thread's vector in a row and in the streams.
         column = Int64(tid) * (VEC * 2)
         streams = Int64(row) * (HC * hidden * 2) + column
-        w = load_words(weight + column, 4)
-        words = [load_words(residual + streams + j * hidden * 2, 4) for j in range(HC)]
-        p = load_f32x4(pre + Int64(row) * Int64(pre_stride) * 4)
+        w = load_words_nc(weight + column, 4)
+        words = [
+            load_words_nc(residual + streams + j * hidden * 2, 4) for j in range(HC)
+        ]
+        p = load_weights4(pre + Int64(row) * Int64(pre_stride) * 4)
         q = None
         c = None
         if cutlass.const_expr(self.has_post):
-            q = load_f32x4(post + Int64(row) * (HC * 4))
-            c = [load_f32x4(comb + (Int64(row) * HC + k) * (HC * 4)) for k in range(HC)]
+            q = load_weights4(post + Int64(row) * (HC * 4))
+            c = [
+                load_weights4(comb + (Int64(row) * HC + k) * (HC * 4))
+                for k in range(HC)
+            ]
         return w, words, p, q, c
 
     @cute.jit
@@ -581,37 +925,38 @@ class PostCollapse:
         column = Int64(tid) * (VEC * 2)
         streams = Int64(row) * (HC * hidden * 2) + column
         w_words, words, p, q, c = loaded
-        w = unpack(w_words)
-        r = [unpack(words[j]) for j in range(HC)]
-        if cutlass.const_expr(self.has_post):
-            mixed = []
-            for j in cutlass.range_constexpr(HC):
-                values = []
-                for e in cutlass.range_constexpr(VEC):
-                    value = q[j] * xs[e]
-                    for k in cutlass.range_constexpr(HC):
-                        value = fma(c[k][j], r[k][e], value)
-                    values.append(value)
-                out_words, out_values = rounded(values)
+        # Fuse post-mix, stream store, collapse, and optional mean per stream j
+        # so intermediate post-mixed streams do not stay live simultaneously
+        # (keeping 640-thread CTAs within the 96-register-per-thread limit).
+        collapsed = [Float32(0.0)] * VEC
+        means = [Float32(0.0)] * VEC
+        for j in cutlass.range_constexpr(HC):
+            if cutlass.const_expr(self.has_post):
+                values = [q[j] * xs[e] for e in range(VEC)]
+                for k in cutlass.range_constexpr(HC):
+                    rk = unpack(words[k])
+                    ckj = c[k][j]
+                    values = [fma(ckj, rk[e], values[e]) for e in range(VEC)]
+                out_words, stream_vals = rounded(values)
                 store_words(residual_out + streams + j * hidden * 2, out_words)
-                mixed.append(out_values)
-            r = mixed
+            else:
+                stream_vals = unpack(words[j])
+            if cutlass.const_expr(self.write_aux):
+                if cutlass.const_expr(j == 0):
+                    means = [stream_vals[e] for e in range(VEC)]
+                else:
+                    means = [means[e] + stream_vals[e] for e in range(VEC)]
+            if cutlass.const_expr(j == 0):
+                collapsed = [p[0] * stream_vals[e] for e in range(VEC)]
+            else:
+                collapsed = [
+                    fma(p[j], stream_vals[e], collapsed[e]) for e in range(VEC)
+                ]
 
         if cutlass.const_expr(self.write_aux):
-            means = []
-            for e in cutlass.range_constexpr(VEC):
-                total = r[0][e]
-                for j in cutlass.range_constexpr(1, HC):
-                    total = total + r[j][e]
-                means.append(total * Float32(1.0 / HC))
+            means = [means[e] * Float32(1.0 / HC) for e in range(VEC)]
             store_words(aux + Int64(row) * (hidden * 2) + column, pack(means))
 
-        collapsed = []
-        for e in cutlass.range_constexpr(VEC):
-            value = p[0] * r[0][e]
-            for j in cutlass.range_constexpr(1, HC):
-                value = fma(p[j], r[j][e], value)
-            collapsed.append(value)
         _, collapsed = rounded(collapsed)
         squares = Float32(0.0)
         for e in cutlass.range_constexpr(VEC):
@@ -621,10 +966,9 @@ class PostCollapse:
         if tid % 32 == 0:
             sSums[tid // 32] = squares
         cute.arch.barrier()
-        total = sSums[0]
-        for i in cutlass.range_constexpr(1, self.warps):
-            total = total + sSums[i]
+        total = _tree_sum([sSums[i] for i in range(self.warps)])
         inverse_rms = cute.math.rsqrt(total / Float32(hidden) + eps)
+        w = unpack(w_words)
         normed = [collapsed[e] * inverse_rms * w[e] for e in range(VEC)]
         store_words(layer_input + Int64(row) * (hidden * 2) + column, pack(normed))
 
@@ -728,7 +1072,7 @@ class Coefficients:
         lane = tid % 32
         hidden = self.hidden
         streams = self.streams
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(Storage)
         # values[row][stream][w][lane]: columns 4 * lane + 2 w and + 1 of the
         # slice as a BF16 pair (the values are BF16), so that a warp's
@@ -869,22 +1213,25 @@ class Coefficients:
         hidden = self.hidden
         streams = self.streams
         words = [
-            load_words(residual + ((Int64(row) * streams + j) * hidden + column) * 2, 2)
+            load_words_nc(
+                residual + ((Int64(row) * streams + j) * hidden + column) * 2, 2
+            )
             for j in range(streams)
         ]
         if cutlass.const_expr(self.has_post):
-            r = [unpack(words[j]) for j in range(streams)]
-            xs = unpack(load_words(x + (Int64(row) * hidden + column) * 2, 2))
-            q = load_f32x4(post + Int64(row) * (HC * 4))
-            c = [load_f32x4(comb + (Int64(row) * HC + k) * (HC * 4)) for k in range(HC)]
+            xs = unpack(load_words_nc(x + (Int64(row) * hidden + column) * 2, 2))
+            q = load_weights4(post + Int64(row) * (HC * 4))
+            c = [
+                load_weights4(comb + (Int64(row) * HC + k) * (HC * 4))
+                for k in range(HC)
+            ]
             mixed = []
             for j in cutlass.range_constexpr(HC):
-                values = []
-                for e in cutlass.range_constexpr(4):
-                    value = q[j] * xs[e]
-                    for k in cutlass.range_constexpr(HC):
-                        value = fma(c[k][j], r[k][e], value)
-                    values.append(value)
+                values = [q[j] * xs[e] for e in range(4)]
+                for k in cutlass.range_constexpr(HC):
+                    rk = unpack(words[k])
+                    ckj = c[k][j]
+                    values = [fma(ckj, rk[e], values[e]) for e in range(4)]
                 mixed.append(pack(values))
             words = mixed
         return words
@@ -1042,12 +1389,7 @@ class Coefficients:
     @cute.jit
     def sum_partials(self, address: Int64) -> Float32:
         """The sum, in CTA order, of one statistic's partials."""
-        total = load_f32_shared_by_ctas(address)
-        for c in cutlass.range_constexpr(1, self.ctas):
-            total = total + load_f32_shared_by_ctas(
-                address + c * (ROW_GROUP * STATS * 4)
-            )
-        return total
+        return _sum_strided_partials(address, self.ctas, ROW_GROUP * STATS * 4)
 
     @cute.jit
     def finish(
@@ -1068,102 +1410,211 @@ class Coefficients:
         post_mult: Float32,
         iterations: Int32,
     ):
-        """Mixes of two rows per warp, a 16-lane group per row: lane `e`
-        owns comb entry `(e // 4, e % 4)` and, below 4, the pre- and
-        post-mix `e`."""
-        local = warp * 2 + lane // 16
-        e = lane % 16
-        row = first + local
-        stats = local * STATS
-        inverse_rms = cute.math.rsqrt(
-            sStats[stats + MIXES] / Float32(self.width) + rms_eps
+        """Mixes of two rows per warp, a 16-lane group per row."""
+        _finish_row_group(
+            sStats,
+            Int32(self.width),
+            lane,
+            warp,
+            first,
+            rows,
+            scale,
+            base,
+            post_out,
+            comb_out,
+            pre_out,
+            rms_eps,
+            pre_eps,
+            sinkhorn_eps,
+            post_mult,
+            iterations,
         )
-        if e < HC and row < rows:
-            self.store_pre_post(
-                sStats,
-                stats,
-                e,
-                row,
-                inverse_rms,
-                scale,
-                base,
-                post_out,
-                pre_out,
-                pre_eps,
-                post_mult,
-            )
 
-        # Softmax over each comb row, then alternating column and row
-        # normalizations (Sinkhorn); row sums use lanes e ^ 1, e ^ 2 and
-        # column sums lanes e ^ 4, e ^ 8.
-        value = fma(
-            sStats[stats + 2 * HC + e] * inverse_rms,
-            load_f32(scale + 8),
-            load_f32(base + (2 * HC + e) * 4),
-        )
-        top = cute.arch.fmax(value, cute.arch.shuffle_sync_bfly(value, offset=1))
-        top = cute.arch.fmax(top, cute.arch.shuffle_sync_bfly(top, offset=2))
-        value = cute.math.exp(value - top, fastmath=False)
-        value = value / warp_sum(value, 4) + sinkhorn_eps
-        value = value / (column_sum(value) + sinkhorn_eps)
-        # A NaN row (its RMS is NaN) stays NaN; when the whole warp is NaN,
-        # skip the remaining divisions, which take a slow path on NaN.
-        repeats = (iterations - 1) * Int32(
-            cute.arch.vote_any_sync(inverse_rms >= Float32(0.0))
-        )
-        for _ in cutlass.range(repeats, unroll=1):
-            value = value / (warp_sum(value, 4) + sinkhorn_eps)
-            value = value / (column_sum(value) + sinkhorn_eps)
-        if row < rows:
-            store_f32(comb_out + (Int64(row) * HC * HC + e) * 4, value)
+
+class StatsFinish:
+    """Reduce split-K mHC projection partials (`[n_splits, rows, 24]` and
+    `[n_splits, rows]`) and compute post-, comb- and pre-mixes (16 rows per
+    CTA, no `MAX_ROWS` cap)."""
 
     @cute.jit
-    def store_pre_post(
+    def __call__(
         self,
-        sStats: cute.Tensor,
-        stats: Int32,
-        e: Int32,
-        row: Int32,
-        inverse_rms: Float32,
+        mixes: Int64,
+        sqrsum: Int64,
         scale: Int64,
         base: Int64,
         post_out: Int64,
+        comb_out: Int64,
         pre_out: Int64,
+        rows: Int32,
+        n_splits: Int32,
+        rms_numel: Int32,
+        rms_eps: Float32,
         pre_eps: Float32,
+        sinkhorn_eps: Float32,
         post_mult: Float32,
+        iterations: Int32,
+        stream: cuda.CUstream,
     ):
-        """Pre- and post-mix `e` of a row."""
-        pre_logit = fma(
-            sStats[stats + e] * inverse_rms, load_f32(scale), load_f32(base + e * 4)
+        @cute.struct
+        class Storage:
+            stats: cute.struct.MemRange[Float32, ROW_GROUP * STATS]
+
+        groups = (rows + ROW_GROUP - 1) // ROW_GROUP
+        self.kernel(
+            mixes,
+            sqrsum,
+            scale,
+            base,
+            post_out,
+            comb_out,
+            pre_out,
+            rows,
+            n_splits,
+            rms_numel,
+            rms_eps,
+            pre_eps,
+            sinkhorn_eps,
+            post_mult,
+            iterations,
+            Storage,
+        ).launch(
+            grid=(groups, 1, 1),
+            block=[COEF_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=True,
         )
-        post_logit = fma(
-            sStats[stats + HC + e] * inverse_rms,
-            load_f32(scale + 4),
-            load_f32(base + (HC + e) * 4),
+
+    @cute.kernel
+    def kernel(
+        self,
+        mixes: Int64,
+        sqrsum: Int64,
+        scale: Int64,
+        base: Int64,
+        post_out: Int64,
+        comb_out: Int64,
+        pre_out: Int64,
+        rows: Int32,
+        n_splits: Int32,
+        rms_numel: Int32,
+        rms_eps: Float32,
+        pre_eps: Float32,
+        sinkhorn_eps: Float32,
+        post_mult: Float32,
+        iterations: Int32,
+        Storage: cutlass.Constexpr,
+    ):
+        cute.arch.griddepcontrol_launch_dependents()
+        cute.arch.griddepcontrol_wait()
+        tid, _, _ = cute.arch.thread_idx()
+        group, _, _ = cute.arch.block_idx()
+        first = group * ROW_GROUP
+        smem = cutlass.memory.SmemAllocator()
+        storage = smem.allocate(Storage)
+        sStats = storage.stats.get_tensor(cute.make_layout(ROW_GROUP * STATS))
+
+        mix_stride = Int64(rows) * (MIXES * 4)
+        local0 = tid // MIXES
+        mix0 = tid % MIXES
+        if first + local0 < rows:
+            acc = Float32(0.0)
+            addr = mixes + (Int64(first + local0) * MIXES + mix0) * 4
+            for s in cutlass.range(n_splits, unroll=1):
+                acc = acc + load_f32(addr + Int64(s) * mix_stride)
+            sStats[local0 * STATS + mix0] = acc
+        else:
+            sStats[local0 * STATS + mix0] = Float32(0.0)
+
+        tail_mixes = ROW_GROUP * MIXES - COEF_THREADS
+        if tid < tail_mixes:
+            idx1 = COEF_THREADS + tid
+            local1 = idx1 // MIXES
+            mix1 = idx1 % MIXES
+            if first + local1 < rows:
+                acc = Float32(0.0)
+                addr = mixes + (Int64(first + local1) * MIXES + mix1) * 4
+                for s in cutlass.range(n_splits, unroll=1):
+                    acc = acc + load_f32(addr + Int64(s) * mix_stride)
+                sStats[local1 * STATS + mix1] = acc
+            else:
+                sStats[local1 * STATS + mix1] = Float32(0.0)
+        elif tid < tail_mixes + ROW_GROUP:
+            local_sq = tid - tail_mixes
+            if first + local_sq < rows:
+                acc = Float32(0.0)
+                addr = sqrsum + Int64(first + local_sq) * 4
+                sq_stride = Int64(rows) * 4
+                for s in cutlass.range(n_splits, unroll=1):
+                    acc = acc + load_f32(addr + Int64(s) * sq_stride)
+                sStats[local_sq * STATS + MIXES] = acc
+            else:
+                sStats[local_sq * STATS + MIXES] = Float32(0.0)
+
+        cute.arch.barrier()
+        _finish_row_group(
+            sStats,
+            rms_numel,
+            tid % 32,
+            tid // 32,
+            first,
+            rows,
+            scale,
+            base,
+            post_out,
+            comb_out,
+            pre_out,
+            rms_eps,
+            pre_eps,
+            sinkhorn_eps,
+            post_mult,
+            iterations,
         )
-        store_f32(pre_out + (Int64(row) * HC + e) * 4, sigmoid(pre_logit) + pre_eps)
-        store_f32(post_out + (Int64(row) * HC + e) * 4, sigmoid(post_logit) * post_mult)
 
 
 class CoefficientsMma(Coefficients):
     """`Coefficients` of the four residual streams with the projection on
-    tensor cores, in `hidden / 320` CTAs; see the module docstring.
+    tensor cores, in `hidden / slice_cols` CTAs; see the module docstring.
 
-    A CTA owns 320 hidden columns of the four streams, a projection width of
-    1280, which its eight warps split into a stream's half each. A warp
-    holds its 24 x 160 slice of the FP32 projection in registers as two BF16
-    terms, `hi = bf16(w)` and `lo = bf16(w - hi)`, in `mma.sync`
-    fragment order. For each group of 16 rows the CTA stages the post-mixed
-    streams in shared memory, each warp multiplies them by both terms
-    (m16n8k16, FP32 accumulation) and sums the squares of its fragments, and
-    the warps' partials are added in warp order into the CTA's partials, which
-    the group's last CTA finishes as `Coefficients` does.
+    A CTA owns `slice_cols` (64 or 128) hidden columns of the four streams, a
+    projection width of `4 * slice_cols`, which its eight warps split into a
+    stream's half (`slice_cols / 2` columns) each. A warp loads its 24 x
+    `warp_k` slice of the FP32 projection with coalesced 128-bit `v4.f32`
+    loads while staging the first row group, splits it once into two packed
+    BF16 terms, `hi = bf16(w)` and `lo = bf16(w - hi)`, transposes them into
+    `mma.sync` fragment order through warp-private swizzled shared memory, and
+    reuses those packed registers across every row group. For each group of 16
+    rows the CTA stages the post-mixed streams in shared memory, each warp
+    multiplies them by both terms (m16n8k16, FP32 accumulation) and sums the
+    squares of its fragments, and the warps' partials are added in warp order
+    into the CTA's partials, which the group's last CTA finishes as
+    `Coefficients` does.
     """
 
-    def __init__(self, hidden: int, has_post: bool):
+    def __init__(self, hidden: int, has_post: bool, slice_cols: int = MMA_SLICE):
         super().__init__(hidden, HC, has_post)
-        assert hidden % MMA_SLICE == 0
-        self.ctas = hidden // MMA_SLICE
+        assert slice_cols in (64, MMA_SLICE)
+        assert hidden % slice_cols == 0
+        self.slice_cols = slice_cols
+        self.ctas = hidden // slice_cols
+        self.warp_k = HC * slice_cols // COEF_WARPS
+        self.word_cols = self.warp_k // 2
+        self.k_tiles = self.warp_k // 16
+        self.quads = slice_cols // 4 // MMA_ROW_THREADS
+        self.row_words = HC * slice_cols // 2 + 4
+        # Coalesced 128-bit weight load geometry: `quads_per_row` lanes span
+        # one mix row's `warp_k` floats, so one warp loads `rows_per_load` full
+        # rows per `ld.global.nc.v4.f32` instruction.
+        self.quads_per_row = self.warp_k // 4
+        self.rows_per_load = 32 // self.quads_per_row
+        self.loads_per_nt = 8 // self.rows_per_load
+        # Per-warp swizzled weight transpose buffer (hi + lo for one 8-row tile),
+        # aliased with the 8-warp reduction scratch (`sWarpStats`) and kept
+        # separate from `sValues` to avoid an extra barrier per row group.
+        self.weight_tile_words = 2 * 8 * self.word_cols
+        self.scratch_words = max(
+            COEF_WARPS * ROW_GROUP * STATS, COEF_WARPS * self.weight_tile_words
+        )
 
     @cute.jit
     def __call__(
@@ -1181,6 +1632,7 @@ class CoefficientsMma(Coefficients):
         partials: Int64,
         counters: Int64,
         rows: Int32,
+        m_tiles: Int32,
         rms_eps: Float32,
         pre_eps: Float32,
         sinkhorn_eps: Float32,
@@ -1190,7 +1642,11 @@ class CoefficientsMma(Coefficients):
     ):
         @cute.struct
         class Storage:
-            values: cute.struct.MemRange[Uint32, ROW_GROUP * MMA_ROW_WORDS]
+            values: cute.struct.Align[  # type: ignore[type-arg,valid-type]
+                cute.struct.MemRange[Uint32, ROW_GROUP * self.row_words],  # type: ignore[name-defined,valid-type]
+                16,  # type: ignore[valid-type]
+            ]
+            scratch: cute.struct.MemRange[Uint32, self.scratch_words]  # type: ignore[name-defined]
             stats: cute.struct.MemRange[Float32, ROW_GROUP * STATS]
             last: cute.struct.MemRange[Int32, 1]
 
@@ -1214,7 +1670,9 @@ class CoefficientsMma(Coefficients):
             post_mult,
             iterations,
             Storage,
-        ).launch(grid=(self.ctas, 1, 1), block=[COEF_THREADS, 1, 1], stream=stream)
+        ).launch(
+            grid=(self.ctas, m_tiles, 1), block=[COEF_THREADS, 1, 1], stream=stream
+        )
 
     @cute.kernel
     def kernel(
@@ -1240,96 +1698,219 @@ class CoefficientsMma(Coefficients):
         Storage: cutlass.Constexpr,
     ):
         tid, _, _ = cute.arch.thread_idx()
-        cta, _, _ = cute.arch.block_idx()
+        cta, m_tile, _ = cute.arch.block_idx()
+        _, m_tiles, _ = cute.arch.grid_dim()
         warp = tid // 32
         lane = tid % 32
         # The fragment coordinates: rows g and g + 8, word t of a k-tile.
         g = lane // 4
         t = lane % 4
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(Storage)
         # values[row][word]: the group's streams of this CTA's columns as
-        # BF16 pairs, word = stream * 160 + column / 2. After the MMAs the
-        # first words hold the warps' partial statistics,
-        # warp_stats[warp][row][stat].
-        sValues = storage.values.get_tensor(cute.make_layout(ROW_GROUP * MMA_ROW_WORDS))
+        # BF16 pairs, word = stream * (slice_cols / 2) + column / 2.
+        # scratch holds warp-private swizzled weight tiles during the prologue,
+        # then warp_stats[warp][row][stat] in the group loop (disjoint from
+        # values, so no barrier is needed between MMA and warp-stat stores).
+        sValues = storage.values.get_tensor(
+            cute.make_layout(ROW_GROUP * self.row_words)
+        )
+        sWeights = storage.scratch.get_tensor(  # type: ignore[attr-defined]
+            cute.make_layout(self.scratch_words)
+        )
         sWarpStats = cute.make_tensor(
-            cute.recast_ptr(sValues.iterator, dtype=Float32),
+            cute.recast_ptr(sWeights.iterator, dtype=Float32),
             cute.make_layout(COEF_WARPS * ROW_GROUP * STATS),
         )
         sStats = storage.stats.get_tensor(cute.make_layout(ROW_GROUP * STATS))
         sLast = storage.last.get_tensor(cute.make_layout(1))
         groups = (rows + ROW_GROUP - 1) // ROW_GROUP
+        g_start = (m_tile * groups) // m_tiles
+        g_end = ((m_tile + 1) * groups) // m_tiles
+        my_groups = g_end - g_start
 
-        # This warp's projection slice in B-fragment order: mix nt * 8 + g,
-        # columns 2t, 2t + 1 (word 0) and 2t + 8, 2t + 9 (word 1) of k-tile
-        # kt. The FP32 values stay in registers and are split into the two
-        # BF16 terms at each use, so that these loads fly during the first
-        # group's staging.
+        # Load this warp's projection slice with coalesced 128-bit v4.f32 loads,
+        # stage this tile's first row group while the loads are in flight, split
+        # into hi/lo BF16 terms, and transpose into mma.sync B-fragment
+        # registers via sWeights.
         stream = warp // 2
         half = warp % 2
-        k0 = stream * self.hidden + cta * MMA_SLICE + half * MMA_WARP_K + 2 * t
-        weights = cute.make_rmem_tensor(
-            cute.make_layout((MMA_K_TILES, MMA_N_TILES, 2, 2)), Float32
+        r_sub = lane // self.quads_per_row
+        c_quad = lane % self.quads_per_row
+        k_base = (
+            stream * self.hidden
+            + cta * self.slice_cols
+            + half * self.warp_k
+            + 4 * c_quad
         )
-        for kt in cutlass.range_constexpr(MMA_K_TILES):
+        weight_warp_base = warp * self.weight_tile_words
+        lo_offset = 8 * self.word_cols
+        w_hi = cute.make_rmem_tensor(
+            cute.make_layout((self.k_tiles, MMA_N_TILES, 2)), Uint32
+        )
+        w_lo = cute.make_rmem_tensor(
+            cute.make_layout((self.k_tiles, MMA_N_TILES, 2)), Uint32
+        )
+        local = tid // MMA_ROW_THREADS
+
+        if cutlass.const_expr(self.k_tiles <= 2):
+            # 64-col slice: all 24 mixes fit in 6 coalesced v4.f32 loads (24
+            # FP32 regs), issued before group-0 staging for full overlap.
+            weights = cute.make_rmem_tensor(
+                cute.make_layout((MMA_N_TILES, self.loads_per_nt, 4)), Float32
+            )
             for nt in cutlass.range_constexpr(MMA_N_TILES):
-                for w in cutlass.range_constexpr(2):
-                    pair = load_weights2(
-                        fn + (Int64(nt * 8 + g) * self.width + k0 + kt * 16 + w * 8) * 4
-                    )
+                for p in cutlass.range_constexpr(self.loads_per_nt):
+                    mix = nt * 8 + p * self.rows_per_load + r_sub
+                    quad = issue_weights4(fn + (Int64(mix) * self.width + k_base) * 4)
+                    for e in cutlass.range_constexpr(4):
+                        weights[nt, p, e] = quad[e]
+            self.stage_group(
+                sValues,
+                x,
+                residual,
+                post,
+                comb,
+                cta,
+                g_start + cta % my_groups,
+                rows,
+                tid,
+                local,
+            )
+            for nt in cutlass.range_constexpr(MMA_N_TILES):
+                if cutlass.const_expr(nt > 0):
+                    cute.arch.sync_warp()
+                for p in cutlass.range_constexpr(self.loads_per_nt):
+                    row = p * self.rows_per_load + r_sub
                     for e in cutlass.range_constexpr(2):
-                        weights[kt, nt, w, e] = pair[e]
+                        w0 = weights[nt, p, 2 * e]
+                        w1 = weights[nt, p, 2 * e + 1]
+                        hi_word = pack_bf16x2(w0, w1)
+                        lo_word = pack_bf16x2(
+                            w0 - bf16_low(hi_word), w1 - bf16_high(hi_word)
+                        )
+                        slot = row * self.word_cols + _weight_swizzle_col(
+                            row, 2 * c_quad + e, self.word_cols
+                        )
+                        sWeights[weight_warp_base + slot] = hi_word
+                        sWeights[weight_warp_base + lo_offset + slot] = lo_word
+                cute.arch.sync_warp()
+                for kt in cutlass.range_constexpr(self.k_tiles):
+                    for w in cutlass.range_constexpr(2):
+                        slot = g * self.word_cols + _weight_swizzle_col(
+                            g, kt * 8 + w * 4 + t, self.word_cols
+                        )
+                        w_hi[kt, nt, w] = sWeights[weight_warp_base + slot]
+                        w_lo[kt, nt, w] = sWeights[weight_warp_base + lo_offset + slot]
+        else:
+            # 128-col slice: pipeline one 8-row N-tile at a time (16 FP32 regs
+            # per tile) to keep peak registers low while overlapping tile 0
+            # with group-0 staging and tile nt + 1 with tile nt.
+            cur_w = cute.make_rmem_tensor(
+                cute.make_layout((self.loads_per_nt, 4)), Float32
+            )
+            nxt_w = cute.make_rmem_tensor(
+                cute.make_layout((self.loads_per_nt, 4)), Float32
+            )
+            for p in cutlass.range_constexpr(self.loads_per_nt):
+                mix = p * self.rows_per_load + r_sub
+                quad = issue_weights4(fn + (Int64(mix) * self.width + k_base) * 4)
+                for e in cutlass.range_constexpr(4):
+                    cur_w[p, e] = quad[e]
+            self.stage_group(
+                sValues,
+                x,
+                residual,
+                post,
+                comb,
+                cta,
+                g_start + cta % my_groups,
+                rows,
+                tid,
+                local,
+            )
+            for nt in cutlass.range_constexpr(MMA_N_TILES):
+                if cutlass.const_expr(nt + 1 < MMA_N_TILES):
+                    for p in cutlass.range_constexpr(self.loads_per_nt):
+                        mix = (nt + 1) * 8 + p * self.rows_per_load + r_sub
+                        quad = issue_weights4(
+                            fn + (Int64(mix) * self.width + k_base) * 4
+                        )
+                        for e in cutlass.range_constexpr(4):
+                            nxt_w[p, e] = quad[e]
+                if cutlass.const_expr(nt > 0):
+                    cute.arch.sync_warp()
+                for p in cutlass.range_constexpr(self.loads_per_nt):
+                    row = p * self.rows_per_load + r_sub
+                    for e in cutlass.range_constexpr(2):
+                        w0 = cur_w[p, 2 * e]
+                        w1 = cur_w[p, 2 * e + 1]
+                        hi_word = pack_bf16x2(w0, w1)
+                        lo_word = pack_bf16x2(
+                            w0 - bf16_low(hi_word), w1 - bf16_high(hi_word)
+                        )
+                        slot = row * self.word_cols + _weight_swizzle_col(
+                            row, 2 * c_quad + e, self.word_cols
+                        )
+                        sWeights[weight_warp_base + slot] = hi_word
+                        sWeights[weight_warp_base + lo_offset + slot] = lo_word
+                cute.arch.sync_warp()
+                for kt in cutlass.range_constexpr(self.k_tiles):
+                    for w in cutlass.range_constexpr(2):
+                        slot = g * self.word_cols + _weight_swizzle_col(
+                            g, kt * 8 + w * 4 + t, self.word_cols
+                        )
+                        w_hi[kt, nt, w] = sWeights[weight_warp_base + slot]
+                        w_lo[kt, nt, w] = sWeights[weight_warp_base + lo_offset + slot]
+                if cutlass.const_expr(nt + 1 < MMA_N_TILES):
+                    for p in cutlass.range_constexpr(self.loads_per_nt):
+                        for e in cutlass.range_constexpr(4):
+                            cur_w[p, e] = nxt_w[p, e]
+        cute.arch.barrier()
+
         # The words of this warp's A fragments in a staged row.
         a0 = (
-            g * MMA_ROW_WORDS + stream * (MMA_SLICE // 2) + half * (MMA_WARP_K // 2) + t
+            g * self.row_words
+            + stream * (self.slice_cols // 2)
+            + half * self.word_cols
+            + t
         )
 
-        for i in cutlass.range(groups, unroll=1):
-            # The CTAs start at different groups, so that the last arrivals
-            # at the groups, which finish them, fall on different CTAs.
-            group = (cta + i) % groups
+        for i in cutlass.range(my_groups, unroll=1):
+            # The CTAs start at different groups within their row-tile, so that
+            # the last arrivals at the groups, which finish them, fall on
+            # different CTAs.
+            group = g_start + (cta + i) % my_groups
             first = group * ROW_GROUP
-            # Stage the group: 16 threads per row, each four columns of
-            # every stream in five quads. A row past the batch stages the
-            # last row again; its statistics are not stored.
-            local = tid // MMA_ROW_THREADS
-            row = cutlass.min(first + local, rows - 1)
-            for q in cutlass.range_constexpr(MMA_QUADS):
-                quad = tid % MMA_ROW_THREADS + q * MMA_ROW_THREADS
-                words = self.stream_words(
-                    x, residual, post, comb, row, cta * MMA_SLICE + 4 * quad
+            if i > 0:
+                self.stage_group(
+                    sValues,
+                    x,
+                    residual,
+                    post,
+                    comb,
+                    cta,
+                    group,
+                    rows,
+                    tid,
+                    local,
                 )
-                for j in cutlass.range_constexpr(HC):
-                    for w in cutlass.range_constexpr(2):
-                        sValues[
-                            local * MMA_ROW_WORDS + j * (MMA_SLICE // 2) + 2 * quad + w
-                        ] = words[j][w]
-            cute.arch.barrier()
+                cute.arch.barrier()
 
             # acc[nt][term] += A x term, and the squares of rows g, g + 8.
             acc = cute.make_rmem_tensor(cute.make_layout((MMA_N_TILES, 2, 4)), Float32)
             acc.fill(0.0)
             squares = cute.make_rmem_tensor(cute.make_layout(2), Float32)
             squares.fill(0.0)
-            for kt in cutlass.range_constexpr(MMA_K_TILES):
+            for kt in cutlass.range_constexpr(self.k_tiles):
                 a = [
-                    sValues[a0 + r * 8 * MMA_ROW_WORDS + kt * 8 + w * 4]
+                    sValues[a0 + r * 8 * self.row_words + kt * 8 + w * 4]
                     for w in range(2)
                     for r in range(2)
                 ]
                 for nt in cutlass.range_constexpr(MMA_N_TILES):
-                    hi = [
-                        pack_bf16x2(weights[kt, nt, w, 0], weights[kt, nt, w, 1])
-                        for w in range(2)
-                    ]
-                    lo = [
-                        pack_bf16x2(
-                            weights[kt, nt, w, 0] - bf16_low(hi[w]),
-                            weights[kt, nt, w, 1] - bf16_high(hi[w]),
-                        )
-                        for w in range(2)
-                    ]
+                    hi = [w_hi[kt, nt, w] for w in range(2)]
+                    lo = [w_lo[kt, nt, w] for w in range(2)]
                     for term, b in ((0, hi), (1, lo)):
                         c = mma_bf16([acc[nt, term, e] for e in range(4)], a, b)
                         for e in cutlass.range_constexpr(4):
@@ -1338,10 +1919,10 @@ class CoefficientsMma(Coefficients):
                 for r in cutlass.range_constexpr(2):
                     for v in unpack([a[r], a[r + 2]]):
                         squares[r] = fma(v, v, squares[r])
-            cute.arch.barrier()
 
             # The warps' partials, then their sums in warp order into
-            # partials[group][cta][row][stat].
+            # partials[group][cta][row][stat]. sWarpStats is disjoint from
+            # sValues, so warps publish immediately without an extra barrier.
             for nt in cutlass.range_constexpr(MMA_N_TILES):
                 for e in cutlass.range_constexpr(4):
                     sWarpStats[
@@ -1369,7 +1950,7 @@ class CoefficientsMma(Coefficients):
                     store_f32(address + stat * 4, total)
 
             # The last CTA to arrive at the group finishes its rows, as in
-            # Coefficients; the barrier also frees the values for the next
+            # Coefficients; the barrier also frees sWarpStats for the next
             # group.
             cute.arch.barrier()
             counter = counters + Int64(group) * 4
@@ -1400,6 +1981,106 @@ class CoefficientsMma(Coefficients):
                     iterations,
                 )
 
+    @cute.jit
+    def stream_words8(
+        self,
+        x: Int64,
+        residual: Int64,
+        post: Int64,
+        comb: Int64,
+        row: Int32,
+        column: Int32,
+    ) -> list:
+        """Eight columns of every stream of a row as four words (128-bit
+        coalesced loads), post-mixed and rounded with `has_post`."""
+        hidden = self.hidden
+        words = [
+            load_words_nc(residual + ((Int64(row) * HC + j) * hidden + column) * 2, 4)
+            for j in range(HC)
+        ]
+        if cutlass.const_expr(self.has_post):
+            xs = unpack(load_words_nc(x + (Int64(row) * hidden + column) * 2, 4))
+            q = load_weights4(post + Int64(row) * (HC * 4))
+            c = [
+                load_weights4(comb + (Int64(row) * HC + k) * (HC * 4))
+                for k in range(HC)
+            ]
+            mixed = []
+            for j in cutlass.range_constexpr(HC):
+                values = [q[j] * xs[e] for e in range(VEC)]
+                for k in cutlass.range_constexpr(HC):
+                    rk = unpack(words[k])
+                    ckj = c[k][j]
+                    values = [fma(ckj, rk[e], values[e]) for e in range(VEC)]
+                mixed.append(pack(values))
+            words = mixed
+        return words
+
+    @cute.jit
+    def stage_group(
+        self,
+        sValues: cute.Tensor,
+        x: Int64,
+        residual: Int64,
+        post: Int64,
+        comb: Int64,
+        cta: Int32,
+        group: Int32,
+        rows: Int32,
+        tid: Int32,
+        local: Int32,
+    ):
+        """Stage a row group into shared memory using 128-bit coalesced loads
+        where register pressure permits (`slice_cols == 128` or 64-col
+        `has_post=False`), else 64-bit read-only loads."""
+        first = group * ROW_GROUP
+        row = cutlass.min(first + local, rows - 1)
+        if cutlass.const_expr(self.slice_cols == MMA_SLICE):
+            vec = tid % MMA_ROW_THREADS
+            words = self.stream_words8(
+                x, residual, post, comb, row, cta * self.slice_cols + VEC * vec
+            )
+            for j in cutlass.range_constexpr(HC):
+                for w in cutlass.range_constexpr(4):
+                    sValues[
+                        local * self.row_words
+                        + j * (self.slice_cols // 2)
+                        + 4 * vec
+                        + w
+                    ] = words[j][w]
+        elif cutlass.const_expr(not self.has_post):
+            # 64-col slice without post-mix: 8 threads/row x 2 stream-halves,
+            # each issuing two coalesced 128-bit loads (128B/cache-line).
+            s_half = (tid // 8) % 2
+            vec = tid % 8
+            col = cta * self.slice_cols + VEC * vec
+            for sj in cutlass.range_constexpr(2):
+                j = s_half * 2 + sj
+                words = load_words_nc(
+                    residual + ((Int64(row) * HC + j) * self.hidden + col) * 2, 4
+                )
+                for w in cutlass.range_constexpr(4):
+                    sValues[
+                        local * self.row_words
+                        + j * (self.slice_cols // 2)
+                        + 4 * vec
+                        + w
+                    ] = words[w]
+        else:
+            for q in cutlass.range_constexpr(self.quads):
+                quad = tid % MMA_ROW_THREADS + q * MMA_ROW_THREADS
+                words = self.stream_words(
+                    x, residual, post, comb, row, cta * self.slice_cols + 4 * quad
+                )
+                for j in cutlass.range_constexpr(HC):
+                    for w in cutlass.range_constexpr(2):
+                        sValues[
+                            local * self.row_words
+                            + j * (self.slice_cols // 2)
+                            + 2 * quad
+                            + w
+                        ] = words[j][w]
+
 
 def _fake_stream():
     """A placeholder stream for compilation."""
@@ -1408,12 +2089,16 @@ def _fake_stream():
 
 @cache
 def _post_collapse_kernel(
-    device_index: int, hidden: int, has_post: bool, write_aux: bool
+    device_index: int,
+    hidden: int,
+    has_post: bool,
+    write_aux: bool,
+    vecs_per_thread: int = 1,
 ):
     """`PostCollapse` compiled for a device and variant."""
     with torch.accelerator.device_index(device_index):
         return cute.compile(
-            PostCollapse(hidden, has_post, write_aux),
+            PostCollapse(hidden, has_post, write_aux, vecs_per_thread=vecs_per_thread),
             *(Int64(0),) * 5,
             Int32(4),
             *(Int64(0),) * 4,
@@ -1438,12 +2123,35 @@ def _coefficients_kernel(device_index: int, hidden: int, streams: int, has_post:
 
 
 @cache
-def _coefficients_mma_kernel(device_index: int, hidden: int, has_post: bool):
-    """`CoefficientsMma` compiled for a device and variant."""
+def _coefficients_mma_kernel(
+    device_index: int,
+    hidden: int,
+    has_post: bool,
+    slice_cols: int = MMA_SLICE,
+):
+    """`CoefficientsMma` compiled for a device, variant and slice width."""
     with torch.accelerator.device_index(device_index):
         return cute.compile(
-            CoefficientsMma(hidden, has_post),
+            CoefficientsMma(hidden, has_post, slice_cols=slice_cols),
             *(Int64(0),) * 12,
+            Int32(1),
+            Int32(1),
+            *(Float32(1e-6),) * 4,
+            Int32(20),
+            _fake_stream(),
+        )
+
+
+@cache
+def _stats_finish_kernel(device_index: int):
+    """`StatsFinish` compiled once per device (runtime `rows`, `n_splits`,
+    `rms_numel`)."""
+    with torch.accelerator.device_index(device_index):
+        return cute.compile(
+            StatsFinish(),
+            *(Int64(0),) * 7,
+            Int32(1),
+            Int32(1),
             Int32(1),
             *(Float32(1e-6),) * 4,
             Int32(20),
@@ -1474,23 +2182,92 @@ def _select_first_stream(device_index: int) -> torch.Tensor:
     return pre
 
 
+@cache
+def _sm_count(device_index: int) -> int:
+    """Streaming multiprocessor count on `device_index`."""
+    return int(torch.cuda.get_device_properties(device_index).multi_processor_count)
+
+
+def _mma_slice(device_index: int, hidden: int) -> int:
+    """Hidden columns per CTA for `CoefficientsMma`.
+
+    High-SM SM12x GPUs (such as RTX PRO 6000 with 188 SMs and RTX PRO 6000D
+    with 156 SMs) use 64-column slices (80 CTAs at hidden=5120) when
+    `hidden // 64 + SM12X_SIDE_OVERLAP_ROWS <= sm_count`, keeping headroom
+    beside a 48-row `PostCollapse` while halving per-CTA work and registers.
+    SM80 (108 SMs) and smaller SM12x GPUs keep 128-column slices (40 CTAs).
+    """
+    if (
+        hidden % MMA_SLICE_SM12X == 0
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability_family(120)
+        and (hidden // MMA_SLICE_SM12X) + SM12X_SIDE_OVERLAP_ROWS
+        <= _sm_count(device_index)
+    ):
+        return MMA_SLICE_SM12X
+    return MMA_SLICE
+
+
+def _mma_m_tiles(device_index: int, hidden: int, slice_cols: int, groups: int) -> int:
+    """Row-group parallelism (`grid.y`) for `CoefficientsMma`.
+
+    On SM12x, spreads `groups` across enough row-tiles to reach up to
+    `MMA_SM12X_CTAS_PER_SM * sm_count` CTAs (capped at `MMA_SM12X_MAX_M_TILES`
+    for `groups <= MMA_SM12X_LARGE_GROUPS`, expanding to
+    `MMA_SM12X_LARGE_MAX_M_TILES` above when `slice_cols >= 128` keeps total
+    CTAs within 2/SM) and trims redundant tiles that would not reduce the
+    maximum groups per CTA. SM80 keeps `m_tiles = 1`.
+    """
+    if (
+        groups <= 1
+        or not current_platform.is_cuda()
+        or not current_platform.is_device_capability_family(120)
+    ):
+        return 1
+    k_ctas = hidden // slice_cols
+    max_tiles = (
+        MMA_SM12X_LARGE_MAX_M_TILES
+        if groups > MMA_SM12X_LARGE_GROUPS and slice_cols >= 128
+        else MMA_SM12X_MAX_M_TILES
+    )
+    target = min(
+        max_tiles,
+        max(1, (MMA_SM12X_CTAS_PER_SM * _sm_count(device_index)) // k_ctas),
+    )
+    max_per_tile = (groups + target - 1) // target
+    return (groups + max_per_tile - 1) // max_per_tile
+
+
 def _uses_mma(streams: int, hidden: int) -> bool:
     """Whether `CoefficientsMma` projects these streams: the four residual
-    streams in 320-column slices, on SM80. One hidden-wide row (the first
-    layer's broadcast embedding), other widths and SM90 project on CUDA
-    cores: on H100 at TP8 with five draft tokens the tensor-core kernel made
-    the decode step 1.7% slower at 6 rows and 0.5-0.7% faster at 24 and 48."""
-    return streams == HC and hidden % MMA_SLICE == 0 and is_ampere()
+    streams in 64- or 128-column slices, on SM80 and SM12x. One hidden-wide row
+    (the first layer's broadcast embedding) and SM90 project on CUDA cores:
+    on H100 at TP8 with five draft tokens the tensor-core kernel made the
+    decode step 1.7% slower at 6 rows and 0.5-0.7% faster at 24 and 48."""
+    return (
+        streams == HC
+        and hidden % MMA_SLICE == 0
+        and (
+            is_ampere()
+            or (
+                current_platform.is_cuda()
+                and current_platform.is_device_capability_family(120)
+            )
+        )
+    )
+
+
+def supports_post_collapse(hidden: int, hc_mult: int) -> bool:
+    """Whether `PostCollapse` takes rows of `(hc_mult, hidden)` (any count)."""
+    return hc_mult == HC and hidden % (VEC * 32) == 0 and hidden // VEC <= 1024
 
 
 def supports(rows: int, hidden: int, hc_mult: int) -> bool:
     """Whether these kernels take a boundary of `rows` rows."""
     return (
         0 < rows <= MAX_ROWS
-        and hc_mult == HC
         and hidden % SLICE == 0
-        and hidden % (VEC * 32) == 0
-        and hidden // VEC <= 1024
+        and supports_post_collapse(hidden, hc_mult)
     )
 
 
@@ -1503,10 +2280,65 @@ def prepare(device_index: int, hidden: int) -> None:
         _post_collapse_kernel(device_index, hidden, has_post, write_aux)
     for has_post in (True, False):
         if _uses_mma(HC, hidden):
-            _coefficients_mma_kernel(device_index, hidden, has_post)
+            _coefficients_mma_kernel(
+                device_index, hidden, has_post, _mma_slice(device_index, hidden)
+            )
         else:
             _coefficients_kernel(device_index, hidden, HC, has_post)
     _coefficients_kernel(device_index, hidden, 1, False)
+    if current_platform.is_cuda() and current_platform.is_device_capability_family(120):
+        for write_aux in (False, True):
+            _post_collapse_kernel(
+                device_index, hidden, True, write_aux, vecs_per_thread=2
+            )
+        _stats_finish_kernel(device_index)
+
+
+def mhc_stats_finish(
+    mixes: torch.Tensor,
+    sqrsum: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    rms_eps: float,
+    hc_pre_eps: float,
+    hc_sinkhorn_eps: float,
+    hc_post_mult_value: float,
+    sinkhorn_repeat: int,
+    rms_numel: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Reduce `[n_splits, rows, 24]` projection partials and `[n_splits, rows]`
+    sums of squares into `(post, comb, pre)` mixes (`[rows, 4]`,
+    `[rows, 4, 4]`, `[rows, 4]`, FP32)."""
+    n_splits, rows, mix_dim = mixes.shape
+    assert mix_dim == MIXES and mixes.dtype == torch.float32 and mixes.is_contiguous()
+    assert sqrsum.shape == (n_splits, rows) and sqrsum.dtype == torch.float32
+    assert sqrsum.is_contiguous()
+    assert hc_scale.is_contiguous() and hc_base.is_contiguous()
+    device = mixes.device
+    post = torch.empty((rows, HC), dtype=torch.float32, device=device)
+    comb = torch.empty((rows, HC, HC), dtype=torch.float32, device=device)
+    pre = torch.empty((rows, HC), dtype=torch.float32, device=device)
+    if rows == 0:
+        return post, comb, pre
+    _stats_finish_kernel(device.index)(
+        Int64(mixes.data_ptr()),
+        Int64(sqrsum.data_ptr()),
+        Int64(hc_scale.data_ptr()),
+        Int64(hc_base.data_ptr()),
+        Int64(post.data_ptr()),
+        Int64(comb.data_ptr()),
+        Int64(pre.data_ptr()),
+        Int32(rows),
+        Int32(n_splits),
+        Int32(rms_numel),
+        Float32(rms_eps),
+        Float32(hc_pre_eps),
+        Float32(hc_sinkhorn_eps),
+        Float32(hc_post_mult_value),
+        Int32(sinkhorn_repeat),
+        current_cu_stream(),
+    )
+    return post, comb, pre
 
 
 def mhc_post_collapse(
@@ -1518,6 +2350,8 @@ def mhc_post_collapse(
     norm_weight: torch.Tensor,
     norm_eps: float,
     write_aux: bool = False,
+    *,
+    vecs_per_thread: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """`reference.mhc_post_collapse` on the GPU.
 
@@ -1553,7 +2387,7 @@ def mhc_post_collapse(
     )
     if rows == 0:
         return out, layer_input, aux
-    _post_collapse_kernel(device.index, hidden, has_post, write_aux)(
+    _post_collapse_kernel(device.index, hidden, has_post, write_aux, vecs_per_thread)(
         _address(x),
         Int64(residual.data_ptr()),
         _address(post_mix),
@@ -1619,7 +2453,8 @@ def mhc_coefficients(
     assert rows <= MAX_ROWS
     groups = (rows + ROW_GROUP - 1) // ROW_GROUP
     mma = _uses_mma(streams, hidden)
-    ctas = hidden // (MMA_SLICE if mma else SLICE)
+    slice_cols = _mma_slice(device.index, hidden) if mma else SLICE
+    ctas = hidden // slice_cols
     partials = torch.empty(
         (groups, ctas, ROW_GROUP, STATS), dtype=torch.float32, device=device
     )
@@ -1632,32 +2467,52 @@ def mhc_coefficients(
         for tensor in (x, residual, post_mix, comb_mix, partials):
             if tensor is not None:
                 tensor.record_stream(stream)
-    kernel = (
-        _coefficients_mma_kernel(device.index, hidden, has_post)
-        if mma
-        else _coefficients_kernel(device.index, hidden, streams, has_post)
-    )
-    kernel(
-        _address(x),
-        Int64(residual.data_ptr()),
-        _address(post_mix),
-        _address(comb_mix),
-        Int64(fn.data_ptr()),
-        Int64(hc_scale.data_ptr()),
-        Int64(hc_base.data_ptr()),
-        Int64(post.data_ptr()),
-        Int64(comb.data_ptr()),
-        Int64(pre.data_ptr()),
-        Int64(partials.data_ptr()),
-        Int64(_counters(device.index).data_ptr()),
-        Int32(rows),
-        Float32(rms_eps),
-        Float32(hc_pre_eps),
-        Float32(hc_sinkhorn_eps),
-        Float32(hc_post_mult_value),
-        Int32(sinkhorn_repeat),
-        cu_stream,
-    )
+    if mma:
+        m_tiles = _mma_m_tiles(device.index, hidden, slice_cols, groups)
+        _coefficients_mma_kernel(device.index, hidden, has_post, slice_cols)(
+            _address(x),
+            Int64(residual.data_ptr()),
+            _address(post_mix),
+            _address(comb_mix),
+            Int64(fn.data_ptr()),
+            Int64(hc_scale.data_ptr()),
+            Int64(hc_base.data_ptr()),
+            Int64(post.data_ptr()),
+            Int64(comb.data_ptr()),
+            Int64(pre.data_ptr()),
+            Int64(partials.data_ptr()),
+            Int64(_counters(device.index).data_ptr()),
+            Int32(rows),
+            Int32(m_tiles),
+            Float32(rms_eps),
+            Float32(hc_pre_eps),
+            Float32(hc_sinkhorn_eps),
+            Float32(hc_post_mult_value),
+            Int32(sinkhorn_repeat),
+            cu_stream,
+        )
+    else:
+        _coefficients_kernel(device.index, hidden, streams, has_post)(
+            _address(x),
+            Int64(residual.data_ptr()),
+            _address(post_mix),
+            _address(comb_mix),
+            Int64(fn.data_ptr()),
+            Int64(hc_scale.data_ptr()),
+            Int64(hc_base.data_ptr()),
+            Int64(post.data_ptr()),
+            Int64(comb.data_ptr()),
+            Int64(pre.data_ptr()),
+            Int64(partials.data_ptr()),
+            Int64(_counters(device.index).data_ptr()),
+            Int32(rows),
+            Float32(rms_eps),
+            Float32(hc_pre_eps),
+            Float32(hc_sinkhorn_eps),
+            Float32(hc_post_mult_value),
+            Int32(sinkhorn_repeat),
+            cu_stream,
+        )
     return post, comb, pre
 
 
@@ -1695,6 +2550,29 @@ def mhc_post_pre(
     rows = x.shape[0]
     x = x.contiguous()
     post_mix = post_mix.reshape(rows, HC).contiguous()
+    if stream is None:
+        # On a single stream, run collapse first and let coefficients read the
+        # post-mixed streams directly from L2 instead of reading x/residual/mix
+        # twice and recomputing the 4x4 post-mix.
+        streams, layer_input, aux = mhc_post_collapse(
+            x, residual, post_mix, comb_mix, pre_mix, norm_weight, norm_eps, capture_aux
+        )
+        post, comb, pre = mhc_coefficients(
+            None,
+            streams,
+            None,
+            None,
+            fn,
+            hc_scale,
+            hc_base,
+            rms_eps,
+            hc_pre_eps,
+            hc_sinkhorn_eps,
+            hc_post_mult_value,
+            sinkhorn_repeat,
+            stream=None,
+        )
+        return streams, post.unsqueeze(-1), comb, layer_input, pre, aux
     # Queue the coefficients first so that the side stream waits only for
     # the sublayer output, not for the collapse too.
     post, comb, pre = mhc_coefficients(

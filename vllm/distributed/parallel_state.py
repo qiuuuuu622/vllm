@@ -25,11 +25,12 @@ If you only need to use the distributed environment without model/pipeline
 
 import contextlib
 import gc
+import os
 import pickle
 import weakref
 from collections import deque, namedtuple
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import timedelta
 from math import gcd
@@ -162,6 +163,14 @@ _groups: dict[str, Callable[[], "GroupCoordinator | None"]] = {}
 
 def _register_group(group: "GroupCoordinator") -> None:
     _groups[group.unique_name] = weakref.ref(group)
+
+
+def get_group_by_name(group_name: str) -> "GroupCoordinator":
+    """The live group with `unique_name`, for ops that take groups by name."""
+    group = _groups[group_name]() if group_name in _groups else None
+    if group is None:
+        raise ValueError(f"Group {group_name} is not found or destroyed.")
+    return group
 
 
 def _apply_to_device_comms(
@@ -704,13 +713,15 @@ class GroupCoordinator:
             if ca_comm is not None:
                 maybe_ca_context = ca_comm.capture()
             if isinstance(self.device_communicator, CudaCommunicator):
-                fi_pcie_ipc_ar_comm = self.device_communicator.fi_pcie_ipc_ar_comm
-                if fi_pcie_ipc_ar_comm is not None:
-                    maybe_fi_pcie_ipc_context = fi_pcie_ipc_ar_comm.capture()
+                maybe_fi_pcie_ipc_context = (
+                    self.device_communicator.flashinfer_pcie_ipc_capture()
+                )
 
             # Capture each group's own comm. A global lookup would double-capture
             aiter_ar_comm = getattr(self.device_communicator, "aiter_ar_comm", None)
-            if aiter_ar_comm is not None:
+            if aiter_ar_comm is not None and getattr(
+                self.device_communicator, "_owns_aiter_ar_comm", True
+            ):
                 maybe_aiter_ar_context = aiter_ar_comm.capture()
 
         # ensure all initialization operations complete before attempting to
@@ -753,22 +764,53 @@ class GroupCoordinator:
     def _all_reduce_out_place(self, input_: torch.Tensor) -> torch.Tensor:
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
-        if self is not _TP:
-            return self.device_communicator.all_reduce(input_)
-        # all-reduce-overlap: each TP all-reduce is a hand-off and runs on the comm
-        # stream while the other microbatch computes. Under the vllm.all_reduce
-        # custom op, so compiled graphs reach it too; no-ops outside a microbatch.
-        from vllm.v1.worker.ubatching import (
-            dbo_switch_to_comm_sync,
-            dbo_yield_and_switch_from_comm_to_compute,
-        )
+        return self._on_dbo_comm_stream(self.device_communicator.all_reduce, input_)
 
-        # Launch before yielding: the comm stream then waits on a compute event
-        # recorded after every read of whichever freed block the output reuses.
-        dbo_switch_to_comm_sync("all-reduce-overlap")
-        out = self.device_communicator.all_reduce(input_)
-        dbo_yield_and_switch_from_comm_to_compute("all-reduce-overlap")
-        return out
+    def _on_dbo_comm_stream(
+        self, collective: Callable[..., torch.Tensor], *args: Any
+    ) -> torch.Tensor:
+        """Hand off TP collectives between microbatches in issue order, one per
+        `dbo_handoff_slot`.
+
+        On shared-bus topologies (e.g. PCIe without NVLink), non-TP collectives
+        also run on the shared DBO comm stream so peer microbatches never
+        contend for the interconnect: inside a `dbo_handoff_slot` they take the
+        slot's hand-off, and outside a slot they serialize without yielding."""
+        from vllm.v1.worker import ubatching
+
+        if not ubatching.dbo_enabled("all-reduce-overlap"):
+            return collective(*args)
+        if self is _TP:
+            # Record the compute dependency and launch before the other batch runs.
+            ubatching.dbo_switch_to_comm_sync("all-reduce-overlap")
+            output = collective(*args)
+            ubatching.dbo_resume_compute("all-reduce-overlap")
+            return output
+        if ubatching.dbo_should_serialize_comm("all-reduce-overlap"):
+            return ubatching.dbo_serialize_on_comm_stream(
+                collective,
+                *args,
+                schedule="all-reduce-overlap",
+                allow_slot_handoff=True,
+            )
+        return collective(*args)
+
+    def _serialize_on_dbo_comm_stream(
+        self, collective: Callable[..., Any], *args: Any, **kwargs: Any
+    ) -> Any:
+        """Serialize non-handoff collectives onto the shared DBO comm stream on
+        shared-bus topologies so peer microbatches never contend on the bus."""
+        from vllm.v1.worker import ubatching
+
+        if ubatching.dbo_should_serialize_comm("all-reduce-overlap"):
+            return ubatching.dbo_serialize_on_comm_stream(
+                collective,
+                *args,
+                schedule="all-reduce-overlap",
+                allow_slot_handoff=False,
+                **kwargs,
+            )
+        return collective(*args, **kwargs)
 
     def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
         world_size = self.world_size
@@ -786,10 +828,42 @@ class GroupCoordinator:
         else:
             return self._all_gather_out_place(input_, dim)
 
+    def all_gather_into(
+        self, output: torch.Tensor, input_: torch.Tensor
+    ) -> torch.Tensor:
+        """Dim-0 all-gather of `input_` into `output`."""
+        if self.world_size == 1:
+            return output.copy_(input_)
+        if self.device_communicator is None:
+            raise ValueError("No device communicator found")
+        return self._serialize_on_dbo_comm_stream(
+            self.device_communicator.all_gather_into, output, input_
+        )
+
+    def all_to_all_single(
+        self,
+        input_: torch.Tensor,
+        output_split_sizes: list[int] | None = None,
+        input_split_sizes: list[int] | None = None,
+    ) -> torch.Tensor:
+        """Dim-0 all-to-all across ranks in this group."""
+        if self.world_size == 1:
+            return input_
+        if self.device_communicator is None:
+            raise ValueError("No device communicator found")
+        return self._serialize_on_dbo_comm_stream(
+            self.device_communicator.all_to_all_single,
+            input_,
+            output_split_sizes=output_split_sizes,
+            input_split_sizes=input_split_sizes,
+        )
+
     def _all_gather_out_place(self, input_: torch.Tensor, dim: int) -> torch.Tensor:
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
-        return self.device_communicator.all_gather(input_, dim)
+        return self._on_dbo_comm_stream(
+            self.device_communicator.all_gather, input_, dim
+        )
 
     def all_gatherv(
         self,
@@ -799,7 +873,9 @@ class GroupCoordinator:
     ):
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
-        return self.device_communicator.all_gatherv(input_, dim, sizes)
+        return self._serialize_on_dbo_comm_stream(
+            self.device_communicator.all_gatherv, input_, dim, sizes
+        )
 
     def reduce_scatter(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
         world_size = self.world_size
@@ -822,7 +898,9 @@ class GroupCoordinator:
     ) -> torch.Tensor:
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
-        return self.device_communicator.reduce_scatterv(input_, dim, sizes)
+        return self._serialize_on_dbo_comm_stream(
+            self.device_communicator.reduce_scatterv, input_, dim, sizes
+        )
 
     def reduce_scatterv_into_output(
         self,
@@ -833,14 +911,20 @@ class GroupCoordinator:
     ) -> torch.Tensor:
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
-        return self.device_communicator.reduce_scatterv_into_output(
-            input_, output, dim, sizes
+        return self._serialize_on_dbo_comm_stream(
+            self.device_communicator.reduce_scatterv_into_output,
+            input_,
+            output,
+            dim,
+            sizes,
         )
 
     def _reduce_scatter_out_place(self, input_: torch.Tensor, dim: int) -> torch.Tensor:
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
-        return self.device_communicator.reduce_scatter(input_, dim)
+        return self._on_dbo_comm_stream(
+            self.device_communicator.reduce_scatter, input_, dim
+        )
 
     def gather(
         self, input_: torch.Tensor, dst: int = 0, dim: int = -1
@@ -855,7 +939,9 @@ class GroupCoordinator:
             return input_
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
-        return self.device_communicator.gather(input_, dst, dim)
+        return self._serialize_on_dbo_comm_stream(
+            self.device_communicator.gather, input_, dst, dim
+        )
 
     def broadcast(self, input_: torch.Tensor, src: int = 0):
         """Broadcast the input tensor.
@@ -867,8 +953,11 @@ class GroupCoordinator:
         if self.world_size == 1:
             return input_
         # Broadcast.
-        torch.distributed.broadcast(
-            input_, src=self.ranks[src], group=self.device_group
+        self._serialize_on_dbo_comm_stream(
+            torch.distributed.broadcast,
+            input_,
+            src=self.ranks[src],
+            group=self.device_group,
         )
         return input_
 
@@ -1611,6 +1700,19 @@ def get_tp_group() -> GroupCoordinator:
     return _TP
 
 
+_TPC: GroupCoordinator | None = None
+
+
+def get_token_parallel_group() -> GroupCoordinator:
+    """The TP ranks on their own communicator for token-parallel layer gathers.
+
+    On fully-connected NVLink topologies these gathers stay outside TP's DBO
+    hand-offs; on shared-bus topologies (e.g. PCIe) they share TP's PCIe DMA
+    ring and serialize onto the shared DBO comm stream."""
+    assert _TPC is not None, "token-parallel group is not initialized"
+    return _TPC
+
+
 _ETP: GroupCoordinator | None = None
 
 
@@ -1737,6 +1839,18 @@ def _aiter_registers_graph_buffers(group: GroupCoordinator) -> bool:
     return comm is not None and comm.registers_graph_buffers
 
 
+# Model-owned communicators (outside the standard TP/PP/DP/EP groups) that
+# must see every graph capture, e.g. the aux-stream DCP AITER comm of the
+# Kimi-K3.1 DSA multi-stream path. Empty unless a model registers one.
+_EXTRA_GRAPH_CAPTURE_COMMS: list[Any] = []
+
+
+def register_graph_capture_comm(comm: Any) -> None:
+    """Enter ``comm.capture()`` around every ``graph_capture()`` window."""
+    if all(c is not comm for c in _EXTRA_GRAPH_CAPTURE_COMMS):
+        _EXTRA_GRAPH_CAPTURE_COMMS.append(comm)
+
+
 @contextmanager
 def graph_capture(device: torch.device, stream: torch.cuda.Stream | None = None):
     """`graph_capture` is a context manager which should surround the code that
@@ -1771,7 +1885,13 @@ def graph_capture(device: torch.device, stream: torch.cuda.Stream | None = None)
         pp.graph_capture(context),
         dp.graph_capture(context),
     ):
-        yield context
+        if not _EXTRA_GRAPH_CAPTURE_COMMS:
+            yield context
+        else:
+            with ExitStack() as extra:
+                for comm in _EXTRA_GRAPH_CAPTURE_COMMS:
+                    extra.enter_context(comm.capture())
+                yield context
 
 
 logger = init_logger(__name__)
@@ -1995,6 +2115,15 @@ def init_distributed_environment(
                 "Fallback Gloo backend is not available."
             )
             backend = "gloo"
+        effective_world_size = (
+            int(os.environ.get("WORLD_SIZE", "1")) if world_size == -1 else world_size
+        )
+        if backend == "nccl" and effective_world_size > 1:
+            from vllm.distributed.device_communicators.pynccl import (
+                maybe_disable_nccl_graph_register_for_expandable_segments,
+            )
+
+            maybe_disable_nccl_graph_register_for_expandable_segments()
         store = world_pg_store
         if store is None and distributed_init_method.startswith("file://"):
             store = torch.distributed.FileStore(
@@ -2227,6 +2356,13 @@ def initialize_model_parallel(
         use_message_queue_broadcaster=True,
         group_name="tp",
     )
+
+    global _TPC
+    assert _TPC is None, "token-parallel group is already initialized"
+    if envs.VLLM_DSV41_TOKEN_PARALLEL and tensor_model_parallel_size > 1:
+        _TPC = init_model_parallel_group(
+            group_ranks, get_world_group().local_rank, backend, group_name="tpc"
+        )
 
     global _ETP
     assert _ETP is None, "Engram tensor-parallel group is already initialized"
@@ -2568,7 +2704,11 @@ def get_node_count() -> int:
 
 def destroy_model_parallel():
     """Set the groups to none and destroy them."""
-    global _TP, _ETP
+    global _TP, _ETP, _TPC
+
+    if _TPC:
+        _TPC.destroy()
+    _TPC = None
 
     if _ETP and _ETP is not _TP:
         _ETP.destroy()

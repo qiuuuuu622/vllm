@@ -7,7 +7,8 @@ All transport-specific env vars and sysfs lookups live here so executor
 files only need to call `set_worker_net_device(local_rank, vllm_config)`.
 
 Requires two env vars set together:
-- `VLLM_GPU_NIC_PCIE_MAPPING` -- comma-separated GPU_BDF=NIC_BDF pairs.
+- `VLLM_GPU_NIC_PCIE_MAPPING` -- comma-separated GPU_BDF=NIC_BDF pairs; repeat a
+  GPU to give it several NICs (in order).
 - `VLLM_NIC_SELECTION_VARS` -- comma-separated list of env vars to set,
   each optionally suffixed (e.g. `UCX_NET_DEVICES:1,NCCL_IB_HCA:1`).
 """
@@ -66,8 +67,8 @@ def normalize_pci(addr: str) -> tuple[int, int, int, int]:
 
 def parse_gpu_nic_mapping(
     raw: str,
-) -> dict[tuple[int, int, int, int], tuple[int, int, int, int]]:
-    out: dict[tuple[int, int, int, int], tuple[int, int, int, int]] = {}
+) -> dict[tuple[int, int, int, int], list[tuple[int, int, int, int]]]:
+    out: dict[tuple[int, int, int, int], list[tuple[int, int, int, int]]] = {}
     for segment in raw.split(","):
         segment = segment.strip()
         if not segment:
@@ -80,7 +81,7 @@ def parse_gpu_nic_mapping(
         gpu_s, nic_s = segment.split("=", 1)
         gpu_key = normalize_pci(gpu_s.strip())
         nic_val = normalize_pci(nic_s.strip())
-        out[gpu_key] = nic_val
+        out.setdefault(gpu_key, []).append(nic_val)
     return out
 
 
@@ -168,24 +169,24 @@ def set_worker_gpu_nic_mapping(local_rank: int) -> None:
             f"No VLLM_GPU_NIC_PCIE_MAPPING entry for GPU PCI {gpu_bdf} "
             f"(worker local_rank={local_rank}); mapped GPUs: {keys_fmt}"
         )
-    nic_pci = mapping[gpu_key]
-    rdma_dev = rdma_name_for_nic_pci(nic_pci)
+    nic_pcis = mapping[gpu_key]
+    rdma_devs = [rdma_name_for_nic_pci(nic_pci) for nic_pci in nic_pcis]
 
     set_vars: list[str] = []
     for var_name, suffix in selection_vars:
-        value = f"{rdma_dev}{suffix}"
+        value = ",".join(f"{rdma_dev}{suffix}" for rdma_dev in rdma_devs)
         existing = os.environ.get(var_name, "").strip()
         if existing:
             value = f"{value},{existing}"
         os.environ[var_name] = value
         set_vars.append(f"{var_name}={value}")
 
-    nic_fmt = f"{nic_pci[0]:04x}:{nic_pci[1]:02x}:{nic_pci[2]:02x}.{nic_pci[3]}"
+    nic_fmt = ",".join(f"{d:04x}:{b:02x}:{dev:02x}.{fn}" for d, b, dev, fn in nic_pcis)
     logger.info(
         "GPU rank %s (PCIe addr %s) mapped to NIC %s (PCIe addr %s) via env vars: %s",
         local_rank,
         gpu_bdf,
-        rdma_dev,
+        ",".join(rdma_devs),
         nic_fmt,
         ", ".join(set_vars),
     )

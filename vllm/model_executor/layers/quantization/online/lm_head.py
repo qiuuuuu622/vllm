@@ -269,6 +269,19 @@ def lm_head_quant_method(quantization: Literal["fp8", "nvfp4"]) -> OnlineLinearB
     return _LM_HEAD_METHODS[quantization]()
 
 
+def is_lm_head_quantized_as(
+    lm_head: Module, quantization: Literal["fp8", "nvfp4"]
+) -> bool:
+    """Whether `lm_head` already uses the online quantization scheme requested
+    by `draft_lm_head_quantization` (matching both method class and activation
+    mode)."""
+    method_cls = _LM_HEAD_METHODS[quantization]
+    quant_method = getattr(lm_head, "quant_method", None)
+    return type(quant_method) is method_cls and getattr(
+        quant_method, "activation_quant_key", None
+    ) == getattr(method_cls, "activation_quant_key", None)
+
+
 def lm_head_padding_size(tp_size: int) -> int:
     """The vocabulary padding of a quantized lm_head sharded over `tp_size`
     ranks: its GEMM kernels need a multiple of 16 output columns per rank."""

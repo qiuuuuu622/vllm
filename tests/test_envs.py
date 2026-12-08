@@ -37,6 +37,58 @@ def test_nixl_side_channel_host_is_not_compile_factor(
     assert "VLLM_NIXL_SIDE_CHANNEL_HOST" not in envs.compile_factors()
 
 
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("MOONCAKE_REQUESTER_LOCAL_HOSTNAME", "10.200.3.129"),
+        ("MOONCAKE_PREFERRED_SEGMENT", "10.200.3.129:19854"),
+        ("VLLM_MOONCAKE_CONNECTOR_TIMEOUT", "90"),
+        ("VLLM_NIXL_SIDE_CHANNEL_PORT", "5558"),
+        ("VLLM_GPU_NIC_PCIE_MAPPING", "0000:48:00.0=0000:45:00.0"),
+        ("VLLM_NIC_SELECTION_VARS", "UCX_NET_DEVICES:1"),
+        ("VLLM_P2P_SIDE_CHANNEL_PORT", "5799"),
+        ("VLLM_ENGINE_READY_TIMEOUT_S", "3600"),
+    ],
+)
+def test_kv_transfer_runtime_env_is_not_compile_factor(
+    monkeypatch: pytest.MonkeyPatch, name: str, value: str
+):
+    # Moving a KV transfer endpoint must keep compile caches and weight
+    # snapshots, which both key on these factors.
+    monkeypatch.delenv(name, raising=False)
+    before = envs.compile_factors()
+    monkeypatch.setenv(name, value)
+
+    after = envs.compile_factors()
+    assert name not in after
+    assert after == before
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("VLLM_CONFIDENTIAL_COMPUTE", "0"),
+        ("VLLM_WSL2_ENABLE_PIN_MEMORY", "1"),
+        ("VLLM_LOOPBACK_IP", "127.0.0.1"),
+        ("VLLM_NCCL_SO_PATH", "/usr/lib/libnccl.so.2"),
+        ("VLLM_NCCL_INCLUDE_PATH", "/usr/include"),
+        ("VLLM_PROCESS_NAME_PREFIX", "vllm-decode"),
+        ("VLLM_LOG_MODEL_INSPECTION", "1"),
+        ("VLLM_FASTSAFETENSORS_QUEUE_SIZE", "4"),
+    ],
+)
+def test_runtime_probe_and_host_env_is_not_compile_factor(
+    monkeypatch: pytest.MonkeyPatch, name: str, value: str
+):
+    monkeypatch.delenv(name, raising=False)
+    before = envs.compile_factors()
+    monkeypatch.setenv(name, value)
+
+    after = envs.compile_factors()
+    assert name not in after
+    assert after == before
+
+
 def test_api_key_is_not_compile_factor(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("VLLM_API_KEY", "sk-super-secret")
 

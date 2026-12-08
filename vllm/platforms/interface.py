@@ -17,6 +17,8 @@ from vllm.logger import init_logger
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from torch.distributed import PrefixStore, ProcessGroup
 
     from vllm.config import ParallelConfig, VllmConfig
@@ -799,6 +801,7 @@ class Platform:
         For hybrid models, also aligns block_size with mamba page sizes.
         """
         from vllm.config.cache import CacheConfig
+        from vllm.config.vllm import set_current_vllm_config
 
         cache_config = vllm_config.cache_config
         model_config = vllm_config.model_config
@@ -830,13 +833,82 @@ class Platform:
         # Phase 2: Align block/mamba sizes for hybrid models
         # (may override user settings).
         pre_block_size = cache_config.block_size
-        if model_config.is_hybrid:
+        use_packed_hybrid_cache = all(
+            cls._use_packed_hybrid_kv_cache(vllm_config, backend)
+            for backend in backend_classes
+        )
+        use_decoupled_ssm_pool = (
+            not use_packed_hybrid_cache and cls._use_decoupled_ssm_kv_pages(vllm_config)
+        )
+        if model_config.is_hybrid and use_decoupled_ssm_pool:
+            cls._configure_decoupled_ssm_block_size(vllm_config, backend_classes)
+        elif model_config.is_hybrid and not use_packed_hybrid_cache:
             cls._align_hybrid_block_size(vllm_config, backend_classes[0])
+
+        if use_packed_hybrid_cache:
+            from math import lcm
+
+            from vllm.config.vllm import get_layers_from_vllm_config
+            from vllm.model_executor.layers.attention_layer_base import (
+                AttentionLayerBase,
+            )
+            from vllm.model_executor.layers.mamba.abstract import (
+                get_mamba_prefill_checkpoint_alignment,
+            )
+            from vllm.v1.attention.backend import MultipleOf
+
+            # Packing removes page-size padding, not the recurrent kernel's
+            # checkpoint grid. The scheduler must only cache exportable states.
+            checkpoint_alignment = (
+                get_mamba_prefill_checkpoint_alignment(vllm_config) or 1
+            )
+            cache_config.block_size = lcm(cache_config.block_size, checkpoint_alignment)
+            with set_current_vllm_config(vllm_config):
+                unsupported_backends = []
+                for name, layer in get_layers_from_vllm_config(
+                    vllm_config,
+                    AttentionLayerBase,  # type: ignore[type-abstract]
+                ).items():
+                    backend = layer.get_attn_backend()
+                    if backend.is_ssm():
+                        continue
+                    layer_config = layer.get_kv_cache_config(vllm_config)
+                    if layer_config is None:
+                        continue
+                    # Packed rows cannot generally be subdivided into kernel
+                    # pages (e.g. multi-head BLHNC), so require a native page.
+                    kernel_sizes = backend.get_supported_kernel_block_sizes_for_layers(
+                        layer_config.spec, [name]
+                    )
+                    if not any(
+                        cache_config.block_size % size.base == 0
+                        if isinstance(size, MultipleOf)
+                        else cache_config.block_size == size
+                        for size in kernel_sizes
+                    ):
+                        unsupported_backends.append(
+                            f"{backend.get_name()} ({kernel_sizes})"
+                        )
+            if unsupported_backends:
+                raise ValueError(
+                    f"Packed KV cache block size {cache_config.block_size} requires "
+                    f"unsupported kernel-page subdivision for "
+                    f"{'/'.join(unsupported_backends)}. Omit --block-size to use "
+                    "the backend default, or select a native kernel block size "
+                    "compatible with recurrent checkpoint alignment."
+                )
+
+            cache_config.mamba_block_size = cache_config.block_size
+            logger.info(
+                "Keeping %d-token KV cache blocks for layer-wise mixed KV "
+                "cache; Mamba and attention pages will use block-outer packing.",
+                cache_config.block_size,
+            )
 
         # Phase 3: Align block/page sizes when multiple KV dtypes share the
         # block pool (e.g. nvfp4 primary + unquantized skip layers).
         # May override the user's --block-size.
-        if cache_config.kv_cache_dtype_skip_layers:
+        if cache_config.kv_cache_dtype_skip_layers and not use_packed_hybrid_cache:
             cls._align_heterogeneous_kv_block_size(vllm_config, backend_classes[0])
         cls._check_aligned_block_size(vllm_config, backend_classes, pre_block_size)
 
@@ -868,6 +940,194 @@ class Platform:
                 f"Aligned KV cache block size {block_size} is not supported by "
                 f"attention backend(s): {', '.join(rejecting)}."
             )
+
+    @classmethod
+    def _use_packed_hybrid_kv_cache(
+        cls,
+        vllm_config: "VllmConfig",
+        backend_cls: "type[AttentionBackend]",
+    ) -> bool:
+        """Keep exact per-layer pages when block-outer packing can express them."""
+        import vllm.envs as envs
+        from vllm.config.cache import _layout_from_name
+        from vllm.distributed.kv_transfer.kv_connector.utils import (
+            get_kv_connector_cache_layout,
+        )
+
+        cache_config = vllm_config.cache_config
+        model_config = vllm_config.model_config
+        quant_config = vllm_config.quant_config
+        if (
+            model_config is None
+            or not model_config.is_hybrid
+            or not cache_config.enable_prefix_caching
+            or quant_config is None
+            or not quant_config.has_layerwise_kv_cache()
+        ):
+            return False
+
+        requested_layout = cache_config.kv_cache_layout or envs.VLLM_KV_CACHE_LAYOUT
+        if requested_layout is not None:
+            return _layout_from_name(requested_layout).is_block_outermost
+
+        supported_layouts = backend_cls.supported_kv_cache_layouts()
+        connector_layout_name = None
+        if vllm_config.kv_transfer_config is not None:
+            connector_layout_name = get_kv_connector_cache_layout(vllm_config)
+        if connector_layout_name is not None:
+            connector_layout = _layout_from_name(connector_layout_name)
+            if supported_layouts is None or connector_layout in supported_layouts:
+                return connector_layout.is_block_outermost
+
+        return supported_layouts is None or any(
+            layout.is_block_outermost for layout in supported_layouts
+        )
+
+    @classmethod
+    def _use_decoupled_ssm_kv_pages(cls, vllm_config: "VllmConfig") -> bool:
+        """Whether to allocate SSM/Mamba states in a dedicated fixed-size pool
+        decoupled from fine-grained attention KV cache pages."""
+        import vllm.envs as envs
+
+        model_config = vllm_config.model_config
+        cache_config = vllm_config.cache_config
+        scheduler_config = getattr(vllm_config, "scheduler_config", None)
+        attention_config = getattr(vllm_config, "attention_config", None)
+        if (
+            model_config is None
+            or not model_config.is_hybrid
+            or (
+                scheduler_config is not None
+                and scheduler_config.disable_hybrid_kv_cache_manager
+            )
+            or (
+                attention_config is not None
+                and attention_config.hisparse_config is not None
+            )
+        ):
+            return False
+        return bool(
+            getattr(cache_config, "decouple_ssm_kv_pages", False)
+            or envs.VLLM_DECOUPLE_SSM_KV_PAGES
+        )
+
+    @classmethod
+    def _configure_decoupled_ssm_block_size(
+        cls,
+        vllm_config: "VllmConfig",
+        backend_classes: "Sequence[type[AttentionBackend]] | None" = None,
+    ) -> None:
+        """Keep attention block_size fine-grained, raise it to the smallest
+        common size supported by all non-SSM attention backends when needed,
+        and configure unpadded SSM state pages for decoupled hybrid allocation."""
+        from math import lcm
+
+        from vllm.config.vllm import set_current_vllm_config
+        from vllm.model_executor.layers.mamba.abstract import (
+            get_mamba_prefill_checkpoint_alignment,
+        )
+        from vllm.utils.math_utils import cdiv
+        from vllm.v1.attention.backend import MultipleOf
+
+        cache_config = vllm_config.cache_config
+        model_config = vllm_config.model_config
+
+        requested = cache_config.block_size
+        if backend_classes:
+            with set_current_vllm_config(vllm_config):
+                rejecting = [
+                    b.get_name()
+                    for b in backend_classes
+                    if not b.supports_block_size(requested)
+                ]
+                if rejecting:
+                    per_backend_sizes = [
+                        [
+                            s.base if isinstance(s, MultipleOf) else s
+                            for s in b.get_supported_kernel_block_sizes()
+                        ]
+                        or [1]
+                        for b in backend_classes
+                    ]
+                    bases = {
+                        math.lcm(*sizes)
+                        for sizes in itertools.product(*per_backend_sizes)
+                    }
+                    candidates = sorted(
+                        {cdiv(requested, base) * base for base in bases}
+                    )
+                    resolved = next(
+                        (
+                            candidate
+                            for candidate in candidates
+                            if all(
+                                b.supports_block_size(candidate)
+                                for b in backend_classes
+                            )
+                        ),
+                        None,
+                    )
+                    if resolved is None:
+                        raise ValueError(
+                            f"KV cache block size {requested} is not supported "
+                            "by all attention backends and no common block size "
+                            f">= {requested} exists ("
+                            + "; ".join(
+                                f"{b.get_name()}: "
+                                f"{b.get_supported_kernel_block_sizes()}"
+                                for b in backend_classes
+                            )
+                            + ")."
+                        )
+                    logger.warning(
+                        "Requested KV cache block_size=%d is not supported by "
+                        "attention backend(s) (%s); raising block_size to %d.",
+                        requested,
+                        ", ".join(rejecting),
+                        resolved,
+                    )
+                    cache_config.block_size = resolved
+
+        cache_config.mamba_page_size_padded = None
+        if cache_config.enable_prefix_caching:
+            checkpoint_alignment = (
+                get_mamba_prefill_checkpoint_alignment(vllm_config) or 1
+            )
+            aligned_mamba_block_size = lcm(
+                cache_config.block_size, checkpoint_alignment
+            )
+            user_specified_mamba = getattr(
+                cache_config, "user_specified_mamba_block_size", None
+            )
+            # MambaModelConfig pre-fills mamba_block_size from the pre-raise
+            # block_size when the user omits --mamba-block-size; keep it synced
+            # after backend block-size resolution.
+            mamba_bs = cache_config.mamba_block_size
+            auto_sync_mamba = (
+                mamba_bs is None
+                or user_specified_mamba is False
+                or (
+                    user_specified_mamba is None
+                    and cache_config.block_size != requested
+                    and mamba_bs == requested
+                )
+            )
+            if auto_sync_mamba or mamba_bs is None:
+                cache_config.mamba_block_size = aligned_mamba_block_size
+            elif mamba_bs % cache_config.block_size != 0:
+                raise ValueError(
+                    f"mamba_block_size ({mamba_bs}) must be a "
+                    f"multiple of attention block_size ({cache_config.block_size}) "
+                    "when decouple_ssm_kv_pages is enabled."
+                )
+        elif cache_config.mamba_block_size is None and model_config is not None:
+            cache_config.mamba_block_size = model_config.max_model_len
+        logger.info(
+            "Decoupling SSM state pool from %d-token attention KV cache pages "
+            "(mamba_block_size=%s).",
+            cache_config.block_size,
+            cache_config.mamba_block_size,
+        )
 
     @classmethod
     def _align_heterogeneous_kv_block_size(
@@ -1025,21 +1285,35 @@ class Platform:
             from vllm.v1.attention.ops.mxfp4_mla import row_bytes as mxfp4_row_bytes
             from vllm.v1.kv_cache_interface import DS_MLA_STATE_CONTENT_BYTES
 
+            head_size = model_config.get_head_size()
+            hf_text_config = getattr(model_config, "hf_text_config", None)
+            qk_rope_head_dim = int(getattr(hf_text_config, "qk_rope_head_dim", 0) or 0)
+            kv_lora_rank = int(
+                getattr(hf_text_config, "kv_lora_rank", head_size - qk_rope_head_dim)
+                or (head_size - qk_rope_head_dim)
+            )
+            if cache_config.cache_dtype == "mxfp4_mla":
+                mla_state_content_bytes: int | None = mxfp4_row_bytes(head_size)
+            elif hasattr(backend_cls, "get_ds_mla_row_bytes"):
+                mla_state_content_bytes = backend_cls.get_ds_mla_row_bytes(
+                    cache_config.cache_dtype, kv_lora_rank, qk_rope_head_dim
+                )
+            else:
+                mla_state_content_bytes = DS_MLA_STATE_CONTENT_BYTES.get(
+                    cache_config.cache_dtype
+                )
+
             mla_spec = MLAAttentionSpec(
                 block_size=1,
                 num_kv_heads=model_config.get_num_kv_heads(parallel_config),
-                head_size=model_config.get_head_size(),
+                head_size=head_size,
                 dtype=kv_cache_dtype,
                 cache_dtype_str=cache_config.cache_dtype,
                 kv_quant_mode=kv_quant_mode,
                 # Must match MLAAttention.get_kv_cache_config, else the mamba
                 # state no longer fits the real (smaller) MLA page.
                 # test_hybrid_block_size_matches_the_layer_page checks both.
-                state_content_bytes=(
-                    mxfp4_row_bytes(model_config.get_head_size())
-                    if cache_config.cache_dtype == "mxfp4_mla"
-                    else DS_MLA_STATE_CONTENT_BYTES.get(cache_config.cache_dtype)
-                ),
+                state_content_bytes=mla_state_content_bytes,
             )
             with set_current_vllm_config(vllm_config):
                 attn_page_size_1_token = backend_cls.customize_spec(
@@ -1419,6 +1693,16 @@ class Platform:
     ) -> None:
         """Set up per-stream library state before dual batch overlap runs its
         microbatches on `streams` from `num_threads` new threads."""
+        return
+
+    @classmethod
+    def prepare_cudagraph_streams(
+        cls,
+        device: torch.device,
+        streams: tuple[torch.cuda.Stream, ...],
+    ) -> None:
+        """Set up per-stream library state before CUDA graph capture forks
+        across `streams`."""
         return
 
     @classmethod

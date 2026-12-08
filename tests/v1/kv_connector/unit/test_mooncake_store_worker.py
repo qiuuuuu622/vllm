@@ -13,6 +13,7 @@ import types
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -64,6 +65,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.metrics import (
     MooncakeStoreConnectorStats,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.prefix_state import (
+    PrefixStoreState,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.saved_key_cache import (  # noqa: E501
+    ConfirmedSavedKeyCache,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.scheduler import (  # noqa: E501
     _partial_tail_non_mamba_puts,
 )
@@ -93,6 +100,193 @@ def _lookup(owner, num_tokens: int, block_hashes) -> MooncakeLookupResult:
     result = owner.lookup(num_tokens, block_hashes)
     assert result is not None
     return result
+
+
+def _store_topology_process(
+    rank,
+    tp_size,
+    selected_rank,
+    rendezvous,
+    model_path,
+    result_path,
+    extra_config,
+    kv_role,
+    kv_cache_config,
+):
+    from vllm.config import (
+        CacheConfig,
+        DeviceConfig,
+        KVTransferConfig,
+        ModelConfig,
+        ParallelConfig,
+        SchedulerConfig,
+        VllmConfig,
+        set_current_vllm_config,
+    )
+    from vllm.distributed.parallel_state import (
+        destroy_distributed_environment,
+        destroy_model_parallel,
+        init_distributed_environment,
+        initialize_model_parallel,
+    )
+    from vllm.v1.attention.backends.utils import record_kv_cache_layout
+
+    config = VllmConfig(
+        model_config=ModelConfig(
+            model=model_path,
+            tokenizer=model_path,
+            skip_tokenizer_init=True,
+            dtype="float32",
+            enforce_eager=True,
+            max_model_len=2048,
+        ),
+        cache_config=CacheConfig(
+            block_size=32,
+            prefix_match_unit=16 if kv_cache_config.has_mamba_layers else None,
+        ),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=tp_size,
+            rank=rank,
+            distributed_executor_backend="mp",
+        ),
+        device_config=DeviceConfig("cpu"),
+        scheduler_config=SchedulerConfig(
+            is_encoder_decoder=False,
+            max_model_len=2048,
+            max_num_batched_tokens=2048,
+            max_num_seqs=1,
+            async_scheduling=False,
+        ),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="MooncakeStoreConnector",
+            kv_role=kv_role,
+            kv_connector_extra_config=extra_config,
+        ),
+    )
+    record_kv_cache_layout(config.cache_config, "LBHNC")
+    with set_current_vllm_config(config), pytest.MonkeyPatch.context() as mp:
+        store = MagicMock()
+        store.setup.return_value = 0
+        _install_fake_mooncake(mp, store)
+        closed = threading.Event()
+
+        def receive_lookup(**kwargs):
+            closed.wait()
+            raise SystemExit
+
+        socket = MagicMock()
+        socket.recv_multipart.side_effect = receive_lookup
+        socket.close.side_effect = lambda **kwargs: closed.set()
+        context = MagicMock()
+        context.socket.return_value = socket
+        mp.setattr(worker.zmq, "Context", lambda: context)
+        init_distributed_environment(
+            world_size=tp_size,
+            rank=rank,
+            local_rank=rank,
+            distributed_init_method=rendezvous,
+            backend="gloo",
+        )
+        initialize_model_parallel(tp_size, backend="gloo")
+        try:
+            if rank == selected_rank:
+                instance = worker.MooncakeStoreWorker(config, kv_cache_config)
+                try:
+                    result = {
+                        "store_tp": instance.store_tp_size,
+                        "can_put": instance.can_put,
+                        "groups": [g.layer_names for g in instance._kv_cache_groups],
+                        "databases": [
+                            {
+                                "type": type(db).__name__,
+                                "layout": type(db.store_layout).__name__,
+                                "shards": list(
+                                    getattr(db.store_layout, "local_shard_ids", ())
+                                ),
+                                "chunk_size": db.chunk_size,
+                                "prefix_count": len(instance._lookup_key_prefixes[i]),
+                                "keys": {
+                                    str(s): db.store_layout.key_for(s, BlockHash(b"h"))
+                                    for s in getattr(
+                                        db.store_layout, "local_shard_ids", (0,)
+                                    )
+                                },
+                            }
+                            for i, db in enumerate(instance.token_dbs)
+                        ],
+                    }
+                    Path(result_path).write_text(json.dumps(result))
+                finally:
+                    instance.close()
+                    assert instance.lookup_server is None
+            torch.distributed.barrier()
+        finally:
+            destroy_model_parallel()
+            destroy_distributed_environment()
+
+
+@pytest.fixture
+def real_store_topology(tmp_path, monkeypatch):
+    """Exercise worker construction with real configs and CPU process groups."""
+    from tempfile import TemporaryDirectory
+
+    from transformers import LlamaConfig
+
+    monkeypatch.setenv("VLLM_TARGET_DEVICE", "cpu")
+    # Unix-domain socket paths must fit sockaddr_un even with long test names.
+    rpc_dir = TemporaryDirectory(prefix="lcm-", dir="/tmp")
+    monkeypatch.setenv("VLLM_RPC_BASE_PATH", rpc_dir.name)
+    monkeypatch.setenv("OMP_NUM_THREADS", "1")
+    monkeypatch.setenv(
+        "MOONCAKE_CONFIG_PATH",
+        _write_mooncake_config(
+            tmp_path,
+            {
+                "metadata_server": "http://metadata/endpoint",
+                "protocol": "tcp",
+                "master_server_address": "127.0.0.1:50051",
+            },
+        ),
+    )
+    calls = itertools.count()
+
+    def construct(
+        tp_size, tp_rank, extra_config, kv_cache_config, num_heads, kv_role="kv_both"
+    ):
+        index = next(calls)
+        model_path = tmp_path / "model"
+        LlamaConfig(
+            architectures=["LlamaForCausalLM"],
+            hidden_size=1536,
+            intermediate_size=1536,
+            num_attention_heads=24,
+            num_key_value_heads=num_heads,
+            num_hidden_layers=2,
+            vocab_size=96,
+            max_position_embeddings=2048,
+        ).save_pretrained(model_path)
+        result_path = tmp_path / f"result-{index}.json"
+        torch.multiprocessing.spawn(
+            _store_topology_process,
+            args=(
+                tp_size,
+                tp_rank,
+                f"file://{tmp_path}/dist-{index}",
+                str(model_path),
+                str(result_path),
+                extra_config,
+                kv_role,
+                kv_cache_config,
+            ),
+            nprocs=tp_size,
+            join=True,
+        )
+        return json.loads(result_path.read_text())
+
+    try:
+        yield construct
+    finally:
+        rpc_dir.cleanup()
 
 
 @pytest.fixture(autouse=True)
@@ -234,6 +428,7 @@ def _make_store_sending_thread(
     kv_role: str = "kv_producer",
     enable_kv_event: bool = False,
     record_operation: Callable[..., None] | None = None,
+    confirmed_saved_keys: ConfirmedSavedKeyCache | None = None,
 ) -> mooncake_store_worker.KVCacheStoreSendingThread:
     if coord is None:
         coord = _default_send_coord()
@@ -258,6 +453,7 @@ def _make_store_sending_thread(
         enable_group_semantics=enable_group_semantics,
         supports_group_ids=supports_group_ids,
         record_operation=record_operation,
+        confirmed_saved_keys=confirmed_saved_keys,
     )
     thread.request_queue = _TestRequestQueue(track_tasks=True)
     return thread
@@ -269,6 +465,7 @@ def _make_store_recving_thread(
     tp_rank: int = 0,
     disk_offload_buffer_budget_bytes: int | None = None,
     is_hma_required: bool = False,
+    confirmed_saved_keys: ConfirmedSavedKeyCache | None = None,
 ) -> mooncake_store_worker.KVCacheStoreRecvingThread:
     from vllm.v1.kv_cache_interface import AttentionSpec
 
@@ -292,6 +489,7 @@ def _make_store_recving_thread(
         coord=coord,
         disk_offload_buffer_budget_bytes=disk_offload_buffer_budget_bytes,
         is_hma_required=is_hma_required,
+        confirmed_saved_keys=confirmed_saved_keys,
     )
     thread.request_queue = _TestRequestQueue()
     return thread
@@ -357,7 +555,7 @@ def test_request_tracker_keeps_event_tokens_from_hybrid_checkpoint():
         req_id="r0",
         token_len=12,
         allocated_block_ids=([1, 2],),
-        num_saved_tokens=8,
+        prefix_state=PrefixStoreState(num_saved_tokens=8),
         token_ids=list(range(16)),
     )
 
@@ -368,7 +566,7 @@ def test_request_tracker_keeps_event_tokens_from_hybrid_checkpoint():
         block_hashes=_hashes(b"h0", b"h1"),
     )
     assert first is None
-    assert tracker.num_saved_tokens == 8
+    assert tracker.prefix_state.num_saved_tokens == 8
 
     tracker.token_len = 16
     second = ReqMeta.from_request_tracker(
@@ -434,6 +632,7 @@ def _make_vllm_config(
     kv_cache_layout: KVCacheLayout = KVCacheLayout.LBHNC,
     disable_hybrid_kv_cache_manager: bool = True,
     prefix_match_unit: int | None = None,
+    cp_kv_cache_interleave_size: int = 1,
 ) -> SimpleNamespace:
     cache_config = SimpleNamespace(
         block_size=16,
@@ -451,6 +650,7 @@ def _make_vllm_config(
             data_parallel_index=0,
             decode_context_parallel_size=decode_context_parallel_size,
             prefill_context_parallel_size=1,
+            cp_kv_cache_interleave_size=cp_kv_cache_interleave_size,
         ),
         kv_transfer_config=_FakeKVTransferConfig(
             kv_role=kv_role, extra_config=extra_config
@@ -492,17 +692,21 @@ def _make_kv_cache_config(
 
 
 def _make_hybrid_gdn_kv_cache_config(
-    tp_size: int, conv_layout: str = "DS"
+    tp_size: int,
+    conv_layout: str = "DS",
+    *,
+    store_tp_size: int = 4,
+    num_heads: int = 2,
 ) -> KVCacheConfig:
     from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 
     full = AttentionSpec(
-        block_size=1600 // tp_size,
-        num_kv_heads=1,
+        block_size=400 * store_tp_size // tp_size,
+        num_kv_heads=max(1, num_heads // tp_size),
         head_size=64,
         dtype=None,
     )
-    local_factor = 4 // tp_size
+    local_factor = store_tp_size // tp_size
     conv_shape = (6 * local_factor, 3)
     if conv_layout == "SD":
         conv_shape = conv_shape[::-1]
@@ -913,6 +1117,54 @@ def test_device_name_per_gpu_rejects_invalid_config(tmp_path, store_config):
     path.write_text(json.dumps(store_config))
     with pytest.raises(ValueError, match="device_name"):
         mooncake_store.MooncakeStoreConfig.from_file(str(path))
+
+
+@pytest.mark.parametrize(
+    "field", ["local_hostname_per_gpu", "preferred_segment_per_gpu"]
+)
+@pytest.mark.parametrize("value", [[], ["10.0.0.7:1", " "], "10.0.0.7:1"])
+def test_per_gpu_endpoints_reject_invalid_config(tmp_path, field, value):
+    path = tmp_path / "mooncake_config.json"
+    path.write_text(json.dumps({field: value}))
+    with pytest.raises(ValueError, match=field):
+        mooncake_store.MooncakeStoreConfig.from_file(str(path))
+
+
+@pytest.mark.parametrize(
+    ("physical_gpu", "expected"), [(0, "10.0.0.7"), (1, "10.0.1.7")]
+)
+def test_per_gpu_endpoints_follow_the_physical_gpu(
+    monkeypatch, tmp_path, physical_gpu, expected
+):
+    import vllm.platforms
+
+    path = tmp_path / "mooncake_config.json"
+    path.write_text(
+        json.dumps(
+            {
+                "local_hostname_per_gpu": ["10.0.0.7", "10.0.1.7"],
+                "preferred_segment_per_gpu": ["10.0.0.7:19852", "10.0.1.7:19852"],
+            }
+        )
+    )
+    config = mooncake_store.MooncakeStoreConfig.from_file(str(path))
+    platform = MagicMock()
+    platform.visible_device_id_to_physical_device_id.return_value = physical_gpu
+    monkeypatch.setattr(vllm.platforms, "current_platform", platform)
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    assert (
+        mooncake_store.for_current_gpu(
+            config.local_hostname_per_gpu, "local_hostname_per_gpu"
+        )
+        == expected
+    )
+    assert (
+        mooncake_store.for_current_gpu(
+            config.preferred_segment_per_gpu, "preferred_segment_per_gpu"
+        )
+        == f"{expected}:19852"
+    )
+    assert mooncake_store.for_current_gpu(None, "local_hostname_per_gpu") is None
 
 
 def test_get_requester_local_hostname_prefers_override(monkeypatch):
@@ -3217,35 +3469,36 @@ def test_worker_enables_store_tp_layout(
 
 @pytest.mark.parametrize("with_scratch", [False, True])
 @pytest.mark.parametrize("conv_layout", ["DS", "SD"])
-def test_hybrid_gdn_workers_share_group_aware_store_tp_namespace(
-    tmp_path, monkeypatch, conv_layout, with_scratch
-):
-    store = MagicMock()
-    store.setup.return_value = 0
-    _install_fake_mooncake(monkeypatch, store)
-    monkeypatch.setattr(_FakeModelConfig, "get_total_num_kv_heads", lambda _self: 2)
-    monkeypatch.setenv("VLLM_SSM_CONV_STATE_LAYOUT", conv_layout)
-    monkeypatch.setenv(
-        "MOONCAKE_CONFIG_PATH",
-        _write_mooncake_config(
-            tmp_path,
-            {
-                "metadata_server": "http://metadata/endpoint",
-                "protocol": "tcp",
-                "master_server_address": "10.0.0.7:50051",
-            },
+@pytest.mark.parametrize(
+    ("extra_config", "store_tp", "num_heads", "topologies"),
+    [
+        ({"store_tp_size": 4}, 4, 2, [(2, 0), (4, 1)]),
+        (
+            {"enable_store_tp_lcm": True, "tp_sizes": [4, 3]},
+            12,
+            12,
+            [(4, 0), (3, 0)],
         ),
-    )
+    ],
+)
+@pytest.mark.cpu_test
+def test_hybrid_gdn_workers_share_group_aware_store_tp_namespace(
+    real_store_topology,
+    monkeypatch,
+    conv_layout,
+    with_scratch,
+    extra_config,
+    store_tp,
+    num_heads,
+    topologies,
+):
+    monkeypatch.setenv("VLLM_SSM_CONV_STATE_LAYOUT", conv_layout)
 
     workers = []
-    for tp_size, tp_rank in ((2, 0), (4, 1)):
-        _patch_worker_runtime(monkeypatch, tp_size=tp_size, tp_rank=tp_rank)
-        config = _make_vllm_config(
-            extra_config={"store_tp_size": 4},
-            tensor_parallel_size=tp_size,
-            prefix_match_unit=16,
+    for tp_size, tp_rank in topologies:
+        kv_cache_config = _make_hybrid_gdn_kv_cache_config(
+            tp_size, conv_layout, store_tp_size=store_tp, num_heads=num_heads
         )
-        kv_cache_config = _make_hybrid_gdn_kv_cache_config(tp_size, conv_layout)
         if with_scratch:
             kv_cache_config.kv_cache_groups.append(
                 make_kv_cache_group(
@@ -3259,24 +3512,27 @@ def test_hybrid_gdn_workers_share_group_aware_store_tp_namespace(
                     ),
                 )
             )
-        store_worker = worker.MooncakeStoreWorker(config, kv_cache_config)
-        assert len(store_worker.token_dbs) == 2
-        assert [group.layer_names for group in store_worker._kv_cache_groups] == [
+        store_worker = real_store_topology(
+            tp_size, tp_rank, extra_config, kv_cache_config, num_heads
+        )
+        databases = store_worker["databases"]
+        assert len(databases) == 2
+        assert store_worker["groups"] == [
             ["full"],
             ["gdn"],
         ]
-        assert store_worker.store_tp_size == 4
-        assert isinstance(store_worker.token_dbs[0].store_layout, HeadMajorStoreLayout)
-        assert isinstance(store_worker.token_dbs[1].store_layout, MambaStoreLayout)
-        assert store_worker.token_dbs[0].chunk_size == 16
-        assert len(store_worker._lookup_key_prefixes[0]) == 2
-        assert len(store_worker._lookup_key_prefixes[1]) == 4
+        assert store_worker["store_tp"] == store_tp
+        assert databases[0]["layout"] == "HeadMajorStoreLayout"
+        assert databases[1]["layout"] == "MambaStoreLayout"
+        assert databases[0]["chunk_size"] == 16
+        assert databases[0]["prefix_count"] == min(num_heads, store_tp)
+        assert databases[1]["prefix_count"] == store_tp
         workers.append(store_worker)
 
-    full_key_tp2 = workers[0].token_dbs[0].store_layout.key_for(0, BlockHash(b"h"))
-    full_key_tp4 = workers[1].token_dbs[0].store_layout.key_for(0, BlockHash(b"h"))
-    gdn_key_tp2 = workers[0].token_dbs[1].store_layout.key_for(1, BlockHash(b"h"))
-    gdn_key_tp4 = workers[1].token_dbs[1].store_layout.key_for(1, BlockHash(b"h"))
+    full_key_tp2 = workers[0]["databases"][0]["keys"]["0"]
+    full_key_tp4 = workers[1]["databases"][0]["keys"]["0"]
+    gdn_key_tp2 = workers[0]["databases"][1]["keys"]["1"]
+    gdn_key_tp4 = workers[1]["databases"][1]["keys"]["1"]
     assert full_key_tp2 == full_key_tp4
     assert gdn_key_tp2 == gdn_key_tp4
     assert "@group:0" in full_key_tp2
@@ -3328,6 +3584,33 @@ def test_hybrid_gdn_falls_back_from_incompatible_store_config(
     ("extra_config", "expected"),
     [
         ({"store_tp_size": 4}, 4),
+        ({"enable_store_tp_lcm": True, "tp_sizes": [4, 3]}, 12),
+        ({"enable_store_tp_lcm": True, "tp_sizes": [6, 4, 3, 2, 4]}, 12),
+        (
+            {
+                "enable_store_tp_lcm": True,
+                "tp_sizes": [4, 3],
+                "prefill_tp_sizes": [4, 2],
+                "store_tp_size": 4,
+            },
+            12,
+        ),
+        ({"enable_store_tp_lcm": False, "tp_sizes": [4, 3]}, None),
+        ({"store_tp_size": 4, "tp_sizes": [4, 3]}, 4),
+        ({"enable_store_tp_lcm": True, "tp_sizes": []}, None),
+        ({"enable_store_tp_lcm": True, "tp_sizes": [3, False]}, None),
+        ({"enable_store_tp_lcm": True, "tp_sizes": [3, 0]}, None),
+        ({"enable_store_tp_lcm": True, "tp_sizes": [3, -2]}, None),
+        ({"enable_store_tp_lcm": True, "tp_sizes": [3, 2.0]}, None),
+        ({"enable_store_tp_lcm": True, "tp_sizes": "4,3"}, None),
+        (
+            {
+                "enable_store_tp_lcm": True,
+                "tp_sizes": None,
+                "prefill_tp_sizes": [4, 2],
+            },
+            None,
+        ),
         (
             {
                 "enable_store_tp_lcm": True,
@@ -3351,110 +3634,111 @@ def test_hybrid_gdn_falls_back_from_incompatible_store_config(
         ({"store_tp_size": 4.0}, None),
     ],
 )
+@pytest.mark.cpu_test
 def test_resolve_store_tp_size(extra_config: dict[str, object], expected: int | None):
     assert worker.resolve_store_tp_size(extra_config) == expected
 
 
-def test_lcm_store_tp_gives_prefill_and_decode_common_namespace(tmp_path, monkeypatch):
-    store = MagicMock()
-    store.setup.return_value = 0
-    _install_fake_mooncake(monkeypatch, store)
-    monkeypatch.setattr(_FakeModelConfig, "get_total_num_kv_heads", lambda _self: 8)
-    monkeypatch.setenv(
-        "MOONCAKE_CONFIG_PATH",
-        _write_mooncake_config(
-            tmp_path,
-            {
-                "metadata_server": "http://metadata/endpoint",
-                "protocol": "tcp",
-                "master_server_address": "10.0.0.7:50051",
-            },
+@pytest.mark.parametrize(
+    ("tp_config", "num_heads", "store_tp", "topologies"),
+    [
+        (
+            {"prefill_tp_sizes": [4, 2]},
+            8,
+            4,
+            [
+                (4, 2, "kv_both", (2,)),
+                (2, 1, "kv_both", (2, 3)),
+                (2, 1, "kv_consumer", (2, 3)),
+            ],
         ),
-    )
+        (
+            {"tp_sizes": [4, 3]},
+            12,
+            12,
+            [
+                (4, 0, "kv_both", (0, 1, 2)),
+                (3, 0, "kv_consumer", (0, 1, 2, 3)),
+                (4, 0, "kv_consumer", (0, 1, 2)),
+            ],
+        ),
+        (
+            {"tp_sizes": [6, 4, 3, 2]},
+            24,
+            12,
+            [
+                (6, 1, "kv_both", (2, 3)),
+                (4, 0, "kv_both", (0, 1, 2)),
+                (3, 0, "kv_consumer", (0, 1, 2, 3)),
+                (2, 0, "kv_consumer", (0, 1, 2, 3, 4, 5)),
+            ],
+        ),
+    ],
+)
+@pytest.mark.cpu_test
+def test_lcm_store_tp_gives_prefill_and_decode_common_namespace(
+    real_store_topology, tp_config, num_heads, store_tp, topologies
+):
     lcm_config = {
         "enable_store_tp_lcm": True,
-        "prefill_tp_sizes": [4, 2],
+        **tp_config,
     }
 
     workers = []
-    topologies = [
-        (4, 2, "kv_both", (2,)),
-        (2, 1, "kv_both", (2, 3)),
-        (2, 1, "kv_consumer", (2, 3)),
-    ]
     for tp_size, tp_rank, kv_role, expected_shards in topologies:
-        _patch_worker_runtime(
-            monkeypatch,
-            tp_size=tp_size,
-            tp_rank=tp_rank,
-        )
         extra_config = dict(lcm_config)
         if kv_role == "kv_consumer":
             extra_config["save_decode_cache"] = True
-        store_worker = worker.MooncakeStoreWorker(
-            _make_vllm_config(extra_config=extra_config, kv_role=kv_role),
-            _make_kv_cache_config(num_kv_heads=8 // tp_size),
+        store_worker = real_store_topology(
+            tp_size,
+            tp_rank,
+            extra_config,
+            _make_kv_cache_config(block_size=32, num_kv_heads=num_heads // tp_size),
+            num_heads,
+            kv_role,
         )
-        assert store_worker.store_tp_size == 4
-        assert isinstance(store_worker.token_dbs[0].store_layout, HeadMajorStoreLayout)
-        assert store_worker.token_dbs[0].store_layout.local_shard_ids == expected_shards
+        assert store_worker["store_tp"] == store_tp
+        assert store_worker["databases"][0]["layout"] == "HeadMajorStoreLayout"
+        assert tuple(store_worker["databases"][0]["shards"]) == expected_shards
         workers.append(store_worker)
 
-    shard_keys = [
-        store_worker.token_dbs[0].store_layout.key_for(2, BlockHash(b"h"))
-        for store_worker in workers
-    ]
+    shard_keys = [store_worker["databases"][0]["keys"]["2"] for store_worker in workers]
     assert len(set(shard_keys)) == 1
-    assert workers[-1].can_put
+    assert workers[-1]["can_put"]
 
 
+@pytest.mark.parametrize("config_key", ["prefill_tp_sizes", "tp_sizes"])
 @pytest.mark.parametrize(
-    ("tp_size", "prefill_tp_sizes"),
+    ("tp_size", "num_heads", "prefill_tp_sizes"),
     [
-        (3, [4, 2]),
-        (2, [4, 3]),
-        (2, []),
-        (2, [4, 0]),
+        (3, 12, [4, 2]),
+        (2, 8, [4, 3]),
+        (2, 8, []),
+        (2, 8, [4, 0]),
     ],
 )
+@pytest.mark.cpu_test
 def test_lcm_store_tp_falls_back_when_topology_is_incompatible(
-    tmp_path,
-    monkeypatch,
+    real_store_topology,
+    config_key,
     tp_size: int,
+    num_heads: int,
     prefill_tp_sizes: list[int],
 ):
-    store = MagicMock()
-    store.setup.return_value = 0
-    _install_fake_mooncake(monkeypatch, store)
-    _patch_worker_runtime(monkeypatch, tp_size=tp_size)
-    monkeypatch.setattr(_FakeModelConfig, "get_total_num_kv_heads", lambda _self: 8)
-    monkeypatch.setenv(
-        "MOONCAKE_CONFIG_PATH",
-        _write_mooncake_config(
-            tmp_path,
-            {
-                "metadata_server": "http://metadata/endpoint",
-                "protocol": "tcp",
-                "master_server_address": "10.0.0.7:50051",
-            },
-        ),
+    store_worker = real_store_topology(
+        tp_size,
+        0,
+        {
+            "enable_store_tp_lcm": True,
+            config_key: prefill_tp_sizes,
+        },
+        _make_kv_cache_config(block_size=32, num_kv_heads=num_heads // tp_size),
+        num_heads,
     )
 
-    store_worker = worker.MooncakeStoreWorker(
-        _make_vllm_config(
-            extra_config={
-                "enable_store_tp_lcm": True,
-                "prefill_tp_sizes": prefill_tp_sizes,
-            }
-        ),
-        _make_kv_cache_config(num_kv_heads=max(1, 8 // tp_size)),
-    )
-
-    assert store_worker.store_tp_size is None
-    assert type(store_worker.token_dbs[0]) is ChunkedTokenDatabase
-    assert "@store_format:rank_local_tp" in store_worker.token_dbs[
-        0
-    ].store_layout.key_for(0, BlockHash(b"h"))
+    assert store_worker["store_tp"] is None
+    assert store_worker["databases"][0]["type"] == "ChunkedTokenDatabase"
+    assert "@store_format:rank_local_tp" in store_worker["databases"][0]["keys"]["0"]
 
 
 @pytest.mark.parametrize("store_tp_size", [1, 3, 6])
@@ -3494,6 +3778,56 @@ def test_worker_keeps_rank_local_layout_for_unsupported_store_tp(
     assert "@store_tp:" not in key
     assert "@layers:0-2@" in key
     assert "@store_format:rank_local_tp2_layout_LBNHC" in key
+
+
+@pytest.mark.parametrize("extra_config", [{}, {"store_tp_size": 3}])
+def test_rank_local_keys_separate_kv_record_formats(
+    tmp_path, monkeypatch, extra_config
+):
+    """Rank-local entries, also when a Store TP request falls back to them,
+    carry the page format: DeepSeek-V4.1 engines with 528 B and 288 B
+    compressed rows never read each other's pages."""
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+    store = MagicMock()
+    store.setup.return_value = 0
+    _install_fake_mooncake(monkeypatch, store)
+    _patch_worker_runtime(monkeypatch, tp_size=2)
+    monkeypatch.setenv(
+        "MOONCAKE_CONFIG_PATH",
+        _write_mooncake_config(
+            tmp_path,
+            {
+                "metadata_server": "http://metadata/endpoint",
+                "protocol": "tcp",
+                "master_server_address": "10.0.0.7:50051",
+            },
+        ),
+    )
+
+    def key(cache_dtype: str, row_bytes: int) -> str:
+        spec = MLAAttentionSpec(
+            block_size=16,
+            num_kv_heads=1,
+            head_size=512,
+            dtype=torch.uint8,
+            tokens_per_state=2,
+            state_content_bytes=row_bytes,
+            cache_dtype_str=cache_dtype,
+            alignment=512,
+        )
+        kv_cache_config = KVCacheConfig(
+            num_blocks=10,
+            kv_cache_tensors=[],
+            kv_cache_groups=[make_kv_cache_group(["layer0"], spec)],
+        )
+        w = worker.MooncakeStoreWorker(
+            _make_vllm_config(extra_config=extra_config), kv_cache_config
+        )
+        assert w.store_tp_size is None
+        return w.token_dbs[0].store_layout.key_for(0, BlockHash(b"h"))
+
+    assert key("fp8_ds_mla", 528) != key("nvfp4_ds_mla", 288)
 
 
 def test_store_tp_opt_in_isolates_different_pp_sizes(tmp_path, monkeypatch):
@@ -3670,9 +4004,12 @@ def test_pp_stage_keys_name_their_layers(pp_stage_layouts):
     ]
 
     assert all(type(layout) is LayerRangeStoreLayout for layout in default)
+    namespaces = [
+        layout.range_objects.metadata[0].store_namespace for layout in default
+    ]
     assert [_layout_keys(layout) for layout in default] == [
-        [f"test-model@tp_rank:0@pcp0@dcp0@layers:{layers}@group:0@{b'h'.hex()}"]
-        for layers in ("0-2", "0-1", "1-2")
+        [f"test-model{ns}@tp_rank:0@pcp0@dcp0@layers:{layers}@group:0@{b'h'.hex()}"]
+        for ns, layers in zip(namespaces, ("0-2", "0-1", "1-2"), strict=True)
     ]
     assert [_layout_keys(layout) for layout in shared] == [
         _layout_keys(layout) for layout in default
@@ -3967,6 +4304,111 @@ def test_worker_scales_uniform_attention_group_under_dcp(tmp_path, monkeypatch):
     assert w._kv_cache_groups[0].block_size == 64
     assert w.coord.attention_groups[0].block_size == 64
     assert w.token_dbs[0].chunk_size == 64
+
+
+@pytest.mark.parametrize("dcp_size", [2, 4])
+def test_worker_dcp_block_owned_writes_the_entries_of_dcp1(
+    tmp_path, monkeypatch, dcp_size
+):
+    """With one-block DCP interleave, every TP-replicated chunk is PUT once by
+    the rank owning its block, under the keys and namespace of DCP=1, and each
+    rank loads exactly the chunks it owns."""
+    from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+    from vllm.v1.kv_cache_interface import KVCacheConfig, MLAAttentionSpec
+
+    monkeypatch.setenv("VLLM_SSM_CONV_STATE_LAYOUT", "DS")
+    tp_size, block = 4, 16
+    store = MagicMock()
+    store.setup.return_value = 0
+    _install_fake_mooncake(monkeypatch, store)
+    monkeypatch.setenv(
+        "MOONCAKE_CONFIG_PATH",
+        _write_mooncake_config(
+            tmp_path,
+            {
+                "metadata_server": "http://metadata/endpoint",
+                "protocol": "tcp",
+                "device_name": "",
+                "master_server_address": "10.0.0.7:50051",
+            },
+        ),
+    )
+
+    def build(tp_rank: int, dcp: int, interleave: int):
+        _patch_worker_runtime(
+            monkeypatch, tp_rank=tp_rank, tp_size=tp_size, dcp_size=dcp
+        )
+        mla = MLAAttentionSpec(
+            block_size=block, num_kv_heads=1, head_size=64, dtype=None
+        )
+        gdn = mamba_layer(
+            block_size=block,
+            shapes=((6, 3), (1, 2, 2)),
+            dtypes=(torch.uint8, torch.uint8),
+            mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+            enable_prefix_caching=True,
+        )
+        return worker.MooncakeStoreWorker(
+            _make_vllm_config(
+                rank=tp_rank,
+                tensor_parallel_size=tp_size,
+                decode_context_parallel_size=dcp,
+                cp_kv_cache_interleave_size=interleave,
+                extra_config={"store_tp_size": tp_size},
+                prefix_match_unit=block,
+            ),
+            KVCacheConfig(
+                num_blocks=10,
+                kv_cache_tensors=[],
+                kv_cache_groups=[
+                    make_kv_cache_group(["mla"], mla),
+                    make_kv_cache_group(["gdn"], gdn),
+                ],
+            ),
+        )
+
+    hashes = [f"hash-{i}".encode() for i in range(2 * dcp_size)]
+    token_len = len(hashes) * block
+    dcp1 = build(0, 1, 1).token_dbs[0]
+    expected = {
+        start: dcp1.store_layout.key_for(0, h)
+        for start, _, h in dcp1.process_tokens(token_len, hashes)
+    }
+
+    put: dict[int, str] = {}
+    for tp_rank in range(tp_size):
+        w = build(tp_rank, dcp_size, block)
+        db = w.token_dbs[0]
+        assert w._dcp_block_owned
+        assert db.metadata.store_namespace == dcp1.metadata.store_namespace
+        assert db.store_layout.block_size == block * dcp_size
+        step = w._group_tp_replication_factors[0]
+        for start, _, h in db.process_tokens(
+            token_len,
+            hashes,
+            put_step=step,
+            put_step_rank=w._dcp_owned_put_phases()[0],
+        ):
+            assert db.store_layout.holds_chunk(start)
+            assert start not in put
+            put[start] = db.store_layout.key_for(0, h)
+        held = [
+            start
+            for start, _, _ in db.process_tokens(token_len, hashes)
+            if db.store_layout.holds_chunk(start)
+        ]
+        assert held == [
+            start
+            for start in expected
+            if start // block % dcp_size == tp_rank % dcp_size
+        ]
+    assert put == expected
+
+    # A sub-block interleave keeps rank-local slices.
+    w = build(1, dcp_size, 1)
+    assert not w._dcp_block_owned
+    assert w.store_tp_size is None
+    assert "@dcp1@" in w._lookup_key_prefixes[0][1]
 
 
 @pytest.mark.parametrize("dcp_size", [1, 4])
@@ -4818,6 +5260,9 @@ def _make_bare_worker(
     worker.can_put = kv_role in ("kv_producer", "kv_both") or save_decode_cache
     worker._capacity_only = False
     worker._selective_lease = None
+    worker._local_layer_regions = {}
+    worker._local_attention_tensors = {}
+    worker._local_attention_specs = {}
     worker.block_size = block_size
     worker._is_hma_required = False
     worker.tp_rank = 0
@@ -4835,6 +5280,7 @@ def _make_bare_worker(
     worker.num_kv_head = 1
     worker.pp_size = 1
     worker.pp_rank = 0
+    worker._dcp_block_owned = False
     # Minimal single-full-attention-group config so the coordinator-based
     # lookup path works (the connector no longer carries a legacy single-group
     # path; everything flows through the coordinator).
@@ -5852,6 +6298,39 @@ def test_start_load_kv_queues_async_load():
     assert w.store_service.load_queue.get_nowait() is req
 
 
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("is_hma_required", [False, True])
+def test_polls_report_each_finished_load_once(is_hma_required):
+    """Polls between steps (no metadata) report each finished load once, a
+    failed load together with its failure."""
+    store = MagicMock()
+    store.batch_get_into_multi_buffers.side_effect = [[-1, 0], [0, 0]]
+    recv_thread = _make_store_recving_thread(store, is_hma_required=is_hma_required)
+    w = _make_bare_worker(kv_role="kv_consumer")
+    w._is_hma_required = is_hma_required
+    w.kv_recv_threads = [recv_thread]
+    meta = mooncake_store_worker.MooncakeStoreConnectorMetadata(set(), set())
+    for req_id in ("bad", "good"):
+        meta.add_request(_make_load_req(req_id, [b"h0", b"h1"], token_len=32))
+    w.start_load_kv(meta)
+
+    results = w.get_transfer_results(set(), None)
+    assert not results.finished_recving and not results.failed_recving
+
+    recv_thread._handle_request(w.store_service.load_queue.get_nowait())
+    results = w.get_transfer_results(set(), None)
+    assert results.finished_recving == {"bad"}
+    assert results.failed_recving == {"bad"}
+    assert w.get_block_ids_with_load_errors() == (set() if is_hma_required else {0})
+
+    recv_thread._handle_request(w.store_service.load_queue.get_nowait())
+    results = w.get_transfer_results(set(), None)
+    assert results.finished_recving == {"good"}
+    assert not results.failed_recving
+    results = w.get_transfer_results(set(), None)
+    assert not results.finished_recving and not results.failed_recving
+
+
 def test_putting_consumer_queues_decode_save():
     w = _make_bare_worker(kv_role="kv_consumer", save_decode_cache=True)
     send_thread = MagicMock()
@@ -6641,6 +7120,31 @@ def test_lookup_records_results_and_failure_status(results):
     assert stats.data["lookup_exists"][0]["num_keys"] == 2
 
 
+@pytest.mark.parametrize("start_tokens", [0, 128, 160, 256])
+def test_lookup_checks_only_store_suffix_past_gpu_hit(start_tokens):
+    """DeepSeek-V4.1-like attention-only layout, 64-token blocks. The Store
+    lacks the first two blocks, which HBM holds, and has the next two. A
+    lookup past the GPU hit queries only the blocks after it and hits the
+    Store suffix; one from token 0 stops at the missing first block."""
+    worker = _make_bare_worker(block_size=64)
+    hashes = _hashes(b"a0", b"a1", b"a2", b"a3")
+    stored = {h.hex() for h in hashes[2:]}
+    worker.store.batch_is_exist.side_effect = lambda keys: [
+        int(key.rsplit("@", 1)[-1] in stored) for key in keys
+    ]
+
+    result = worker.lookup(257, hashes, start_tokens)
+
+    assert result is not None
+    assert result.hit_length == (256 if 0 < start_tokens < 256 else 0)
+    queried = [
+        key.rsplit("@", 1)[-1]
+        for call in worker.store.batch_is_exist.call_args_list
+        for key in call.args[0]
+    ]
+    assert queried == [h.hex() for h in hashes[start_tokens // 64 :]]
+
+
 def test_store_worker_close_releases_store():
     worker = _make_bare_worker()
     store = worker.store
@@ -6837,3 +7341,508 @@ def test_aborted_request_keeps_hbm_until_native_get_returns(monkeypatch):
     )
     assert all(block.ref_cnt == 0 for block in blocks)
     assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == free_before
+
+
+@pytest.fixture
+def master_metrics_url():
+    """A stand-in for the Mooncake master's metrics endpoint: two segments."""
+    import http.server
+
+    body = (
+        b"# TYPE segment_total_capacity_bytes gauge\n"
+        b'segment_total_capacity_bytes{segment="10.0.0.2:1"} 300\n'
+        b'segment_total_capacity_bytes{segment="10.0.0.1:2"} 100\n'
+        b'segment_allocated_bytes{segment="10.0.0.1:2"} 50\n'
+    )
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_address[1]}/metrics"
+    server.shutdown()
+
+
+@pytest.mark.cpu_test
+def test_stage_placement_agrees_across_stages_and_follows_capacity(
+    master_metrics_url,
+):
+    # Each stage's worker builds its own placement.
+    stages = [
+        mooncake_store_worker.StagePlacement(master_metrics_url) for _ in range(4)
+    ]
+    picks = [[p.pick(f"{i:064x}") for p in stages] for i in range(4000)]
+    assert all(len(set(row)) == 1 for row in picks)
+    share = sum(row[0] == "10.0.0.2:1" for row in picks) / len(picks)
+    assert 0.70 < share < 0.80  # capacity 300 of 400
+
+
+@pytest.mark.cpu_test
+def test_store_service_put_splits_by_placement_segment(master_metrics_url):
+    placement = mooncake_store_worker.StagePlacement(master_metrics_url)
+    calls = []
+
+    def put(keys, addrs, sizes, config):
+        calls.append((keys, config.preferred_segments, config.group_ids))
+        return [len(k) for k in keys]
+
+    store = MagicMock()
+    store.batch_put_from_multi_buffers.side_effect = put
+    service = mooncake_store_worker.MooncakeStoreService(store, placement)
+    keys = [f"model@pp_rank:1@group:0@{i:064x}" for i in range(16)]
+    group_ids = [f"g{i}" for i in range(16)]
+    config = SimpleNamespace(preferred_segments=[], group_ids=group_ids)
+    res = service.put(keys, [[i] for i in range(16)], [[1]] * 16, config)
+
+    assert res == [len(k) for k in keys]
+    assert len(calls) == 2
+    for put_keys, segments, put_group_ids in calls:
+        assert segments == [placement.pick(put_keys[0].rsplit("@", 1)[-1])]
+        assert {placement.pick(k.rsplit("@", 1)[-1]) for k in put_keys} == {segments[0]}
+        assert put_group_ids == [group_ids[keys.index(k)] for k in put_keys]
+    assert sorted(k for put_keys, _, _ in calls for k in put_keys) == sorted(keys)
+    assert config.preferred_segments == []
+    assert config.group_ids == group_ids
+
+
+@pytest.mark.cpu_test
+def test_confirmed_saved_key_cache_lru_eviction():
+    now = 100.0
+    cache = ConfirmedSavedKeyCache(max_entries=3, ttl_s=60.0, clock=lambda: now)
+    cache.mark_confirmed(["k0", "k1", "k2"])
+    assert len(cache) == 3
+
+    # Touch k0 to refresh its LRU position before inserting k3.
+    assert cache.filter_unconfirmed(["k0"]) == []
+    cache.mark_confirmed(["k3"])
+
+    assert len(cache) == 3
+    assert cache.filter_unconfirmed(["k0", "k1", "k2", "k3"]) == [1]
+
+
+@pytest.mark.cpu_test
+def test_confirmed_saved_key_cache_fixed_ttl_expiry():
+    now = 10.0
+    cache = ConfirmedSavedKeyCache(max_entries=16, ttl_s=60.0, clock=lambda: now)
+    cache.mark_confirmed(["k0"])
+
+    # Hits before expiry must not extend the fixed TTL.
+    now = 50.0
+    assert cache.filter_unconfirmed(["k0"]) == []
+    now = 69.9
+    assert cache.filter_unconfirmed(["k0"]) == []
+
+    # At expiry the key is evicted and returned as unconfirmed.
+    now = 70.0
+    assert cache.filter_unconfirmed(["k0"]) == [0]
+    assert len(cache) == 0
+
+    # Re-confirming sets a fresh TTL window.
+    cache.mark_confirmed(["k0"])
+    now = 129.9
+    assert cache.filter_unconfirmed(["k0"]) == []
+    now = 130.0
+    assert cache.filter_unconfirmed(["k0"]) == [0]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("max_entries", "ttl_s"),
+    [("0", "300.0"), ("-1", "300.0"), ("1024", "0"), ("1024", "-5.0"), ("1024", "nan")],
+)
+def test_confirmed_saved_key_cache_disable_via_env(
+    monkeypatch: pytest.MonkeyPatch, max_entries: str, ttl_s: str
+):
+    monkeypatch.setenv("VLLM_MOONCAKE_SAVED_KEY_CACHE_MAX_ENTRIES", max_entries)
+    monkeypatch.setenv("VLLM_MOONCAKE_SAVED_KEY_CACHE_TTL_S", ttl_s)
+    assert ConfirmedSavedKeyCache.from_envs() is None
+
+    disabled = ConfirmedSavedKeyCache(int(max_entries), float(ttl_s))
+    disabled.mark_confirmed(["k0", "k1"])
+    assert len(disabled) == 0
+    assert disabled.filter_unconfirmed(["k0", "k1"]) == [0, 1]
+    assert disabled.invalidate(["k0"]) == 0
+
+
+@pytest.mark.cpu_test
+def test_confirmed_saved_key_cache_thread_safety():
+    cache = ConfirmedSavedKeyCache(max_entries=32, ttl_s=300.0)
+    errors: list[BaseException] = []
+    barrier = threading.Barrier(8)
+
+    def worker_fn(tid: int) -> None:
+        try:
+            barrier.wait()
+            for step in range(300):
+                keys = [f"k{(tid * 7 + step + j) % 64}" for j in range(4)]
+                cache.filter_unconfirmed(keys)
+                cache.mark_confirmed(keys[:2])
+                if step % 17 == 0:
+                    cache.invalidate(keys[2:])
+                if step % 97 == 0:
+                    cache.clear()
+                assert len(cache) <= 32
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker_fn, args=(i,)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert not errors
+    assert len(cache) <= 32
+
+
+@pytest.mark.cpu_test
+def test_sending_thread_cross_request_dedup_skips_save_exists():
+    store = MagicMock()
+    store.batch_is_exist.side_effect = lambda keys: [0] * len(keys)
+    store.batch_put_from_multi_buffers.side_effect = lambda keys, *a: [256] * len(keys)
+    stats = MooncakeStoreConnectorStats()
+    cache = ConfirmedSavedKeyCache(max_entries=64, ttl_s=300.0)
+    thread = _make_store_sending_thread(
+        store,
+        enable_kv_event=True,
+        record_operation=stats.record_operation,
+        confirmed_saved_keys=cache,
+    )
+
+    req_a = _make_store_req("req-a", [b"a0", b"a1"])
+    _run_store_req(thread, req_a)
+    assert store.batch_is_exist.call_count == 1
+    assert store.batch_put_from_multi_buffers.call_count == 1
+    assert len(thread.get_kv_events()) == 2
+    assert thread._saved_offset["req-a"] == 32
+
+    # Different request sharing the same prefix skips save_exists completely.
+    req_b = _make_store_req("req-b", [b"a0", b"a1"])
+    _run_store_req(thread, req_b)
+    assert store.batch_is_exist.call_count == 1
+    assert store.batch_put_from_multi_buffers.call_count == 1
+    assert thread.get_kv_events() == []
+    assert thread._saved_offset["req-b"] == 32
+    assert thread.take_completed_saves() == {
+        req_a.store_job_id: 1,
+        req_b.store_job_id: 1,
+    }
+    assert stats.reduce()["save_exists_count"] == 1
+    assert stats.reduce()["save_exists_total_keys"] == 2
+
+
+@pytest.mark.cpu_test
+def test_sending_thread_partial_hit_filters_keys_and_caches_save_exists_hits():
+    store = MagicMock()
+    store.batch_is_exist.side_effect = [[0, 0], [1, 0]]
+    store.batch_put_from_multi_buffers.side_effect = lambda keys, *a: [256] * len(keys)
+    stats = MooncakeStoreConnectorStats()
+    cache = ConfirmedSavedKeyCache(max_entries=64, ttl_s=300.0)
+    thread = _make_store_sending_thread(
+        store,
+        record_operation=stats.record_operation,
+        confirmed_saved_keys=cache,
+    )
+
+    # First request writes a0 and a1.
+    _run_store_req(thread, _make_store_req("req-a", [b"a0", b"a1"]))
+
+    # Second request mixes cached (a0, a1) and uncached (a2, a3) keys.
+    req_b = ReqMeta(
+        req_id="req-b",
+        token_len_chunk=64,
+        block_ids=([1, 2, 3, 4],),
+        block_hashes=_hashes(b"a0", b"a2", b"a1", b"a3"),
+        can_save=True,
+    )
+    _run_store_req(thread, req_b)
+
+    checked_keys = store.batch_is_exist.call_args.args[0]
+    assert [k.rsplit("@", 1)[-1] for k in checked_keys] == [b"a2".hex(), b"a3".hex()]
+    put_keys, put_addrs, _, _ = store.batch_put_from_multi_buffers.call_args.args
+    assert [k.rsplit("@", 1)[-1] for k in put_keys] == [b"a3".hex()]
+    # a3 is at block index 3 -> block_id 4 -> addr 0x1000 + 4 * 256.
+    assert put_addrs == [[0x1000 + 4 * 256]]
+    assert [r["num_keys"] for r in stats.data["save_exists"]] == [2, 2]
+
+    # Third request sees a2 (confirmed via save_exists=1) and a3 (via save_put).
+    req_c = ReqMeta(
+        req_id="req-c",
+        token_len_chunk=64,
+        block_ids=([1, 2, 3, 4],),
+        block_hashes=_hashes(b"a0", b"a2", b"a1", b"a3"),
+        can_save=True,
+    )
+    _run_store_req(thread, req_c)
+    assert store.batch_is_exist.call_count == 2
+    assert store.batch_put_from_multi_buffers.call_count == 2
+
+
+@pytest.mark.cpu_test
+def test_sending_thread_tp_shared_partial_shard_cache_preserves_alignment():
+    store = MagicMock()
+    store.batch_is_exist.side_effect = lambda keys: [0] * len(keys)
+    store.batch_put_from_multi_buffers.side_effect = lambda keys, *a: [256] * len(keys)
+    db, tensor = _make_tp_shared_db(tp_rank=0, chunk_size=16, hash_block_size=16)
+    cache = ConfirmedSavedKeyCache(max_entries=64, ttl_s=300.0)
+    thread = _make_store_sending_thread(
+        store,
+        token_databases=[db],
+        enable_kv_event=True,
+        confirmed_saved_keys=cache,
+    )
+
+    # Pre-confirm shard 0 of block 0; shard 1 of block 0 and both shards of
+    # block 1 remain unconfirmed.
+    h0, h1 = BlockHash(b"s0"), BlockHash(b"s1")
+    shard0_b0 = db.store_layout.key_for(0, h0)
+    shard1_b0 = db.store_layout.key_for(1, h0)
+    shard0_b1 = db.store_layout.key_for(0, h1)
+    shard1_b1 = db.store_layout.key_for(1, h1)
+    cache.mark_confirmed([shard0_b0])
+
+    req = ReqMeta(
+        req_id="req-tp",
+        token_len_chunk=32,
+        block_ids=([1, 1],),
+        block_hashes=[h0, h1],
+        can_save=True,
+    )
+    _run_store_req(thread, req)
+
+    expected_keys = [shard1_b0, shard0_b1, shard1_b1]
+    assert store.batch_is_exist.call_args.args[0] == expected_keys
+    put_keys, put_addrs, put_sizes, _ = (
+        store.batch_put_from_multi_buffers.call_args.args
+    )
+    assert put_keys == expected_keys
+    assert len(put_addrs) == 3
+    assert len(put_sizes) == 3
+    # Verify shard1_b0 address matches heads 2..3 on block 1.
+    expected_s1_addrs = [tensor[1, h, 0].data_ptr() for h in (2, 3)]
+    assert put_addrs[0] == expected_s1_addrs
+    events = thread.get_kv_events()
+    assert [e.block_hashes for e in events] == [
+        [maybe_convert_block_hash(h0)],
+        [maybe_convert_block_hash(h1)],
+    ]
+
+
+@pytest.mark.cpu_test
+def test_sending_thread_boundary_puts_dedup_and_preserves_group_ids():
+    store = MagicMock()
+    store.batch_is_exist.side_effect = lambda keys: [0] * len(keys)
+    store.batch_put_from_multi_buffers.side_effect = lambda keys, *a: [256] * len(keys)
+    replicate_config = SimpleNamespace(group_ids=["stale"])
+    cache = ConfirmedSavedKeyCache(max_entries=64, ttl_s=300.0)
+    thread = _make_partial_tail_send_thread(
+        store,
+        replicate_config=replicate_config,
+        enable_group_semantics=True,
+        supports_group_ids=True,
+    )
+    thread.confirmed_saved_keys = cache
+
+    # Pre-confirm the first attention partial-tail key; remaining 3 must stay
+    # aligned with their group_ids.
+    first_key = "test-model@tp_rank:0@pcp0@dcp0@layers:0-2@group:0@6130"
+    cache.mark_confirmed([first_key])
+
+    assert thread._maybe_offload_boundary_states(
+        _resolve_partial_tail(thread, _make_partial_tail_req([1, 2, 3]))
+    )
+    expected_keys = [
+        "test-model@tp_rank:0@pcp0@dcp0@layers:0-2@group:0@6131",
+        "test-model@tp_rank:0@pcp0@dcp0@layers:0-2@group:0@6132",
+        "test-model@tp_rank:0@pcp0@dcp0@layers:0-2@group:1@6132",
+    ]
+    assert store.batch_is_exist.call_args.args[0] == expected_keys
+    assert store.batch_put_from_multi_buffers.call_args.args[0] == expected_keys
+    assert replicate_config.group_ids == [
+        "vllm-mooncake-store:test-model@6131",
+        "vllm-mooncake-store:test-model@6132",
+        "vllm-mooncake-store:test-model@6132",
+    ]
+
+    # A second request with identical boundary puts issues zero RPCs.
+    assert thread._maybe_offload_boundary_states(
+        _resolve_partial_tail(thread, _make_partial_tail_req([1, 2, 3]))
+    )
+    assert store.batch_is_exist.call_count == 1
+    assert store.batch_put_from_multi_buffers.call_count == 1
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "put_partial_failure",
+        "put_pressure",
+        "put_exception",
+        "exists_error",
+        "exists_exception",
+    ],
+)
+def test_sending_thread_clears_confirmed_cache_on_store_errors(mode: str):
+    store = MagicMock()
+    cache = ConfirmedSavedKeyCache(max_entries=64, ttl_s=300.0)
+    thread = _make_store_sending_thread(store, confirmed_saved_keys=cache)
+
+    # Confirm a0 via an initial successful save.
+    store.batch_is_exist.return_value = [0, 0]
+    store.batch_put_from_multi_buffers.return_value = [256, 256]
+    _run_store_req(thread, _make_store_req("req-ok", [b"a0", b"a1"]))
+    assert len(cache) == 2
+
+    # Trigger the failure mode on a new request with fresh keys.
+    if mode == "put_partial_failure":
+        store.batch_is_exist.return_value = [0, 0]
+        store.batch_put_from_multi_buffers.return_value = [256, -1]
+    elif mode == "put_pressure":
+        store.batch_is_exist.return_value = [0, 0]
+        store.batch_put_from_multi_buffers.return_value = [-200, -200]
+    elif mode == "put_exception":
+        store.batch_is_exist.return_value = [0, 0]
+        store.batch_put_from_multi_buffers.side_effect = RuntimeError("put boom")
+    elif mode == "exists_error":
+        store.batch_is_exist.return_value = [-900, -900]
+    elif mode == "exists_exception":
+        store.batch_is_exist.side_effect = RuntimeError("exists boom")
+
+    _run_store_req(thread, _make_store_req("req-fail", [b"b0", b"b1"]))
+    assert len(cache) == 0
+
+    # Recovery: next request with [a0, a1] must re-check save_exists.
+    store.batch_is_exist.side_effect = None
+    store.batch_put_from_multi_buffers.side_effect = None
+    store.batch_is_exist.return_value = [1, 1]
+    store.batch_is_exist.reset_mock()
+    _run_store_req(thread, _make_store_req("req-recover", [b"a0", b"a1"]))
+    assert store.batch_is_exist.call_count == 1
+    assert len(cache) == 2
+
+
+@pytest.mark.cpu_test
+def test_recving_thread_load_miss_and_exception_invalidate_saved_key_cache():
+    store = MagicMock()
+    store.batch_is_exist.side_effect = lambda keys: [0] * len(keys)
+    store.batch_put_from_multi_buffers.side_effect = lambda keys, *a: [256] * len(keys)
+    cache = ConfirmedSavedKeyCache(max_entries=64, ttl_s=300.0)
+    sender = _make_store_sending_thread(store, confirmed_saved_keys=cache)
+    receiver = _make_store_recving_thread(store, confirmed_saved_keys=cache)
+
+    _run_store_req(sender, _make_store_req("req-save", [b"a0", b"a1"]))
+    assert len(cache) == 2
+
+    # load_get reports a miss on a0 while a1 succeeds: only a0 is invalidated.
+    store.batch_get_into_multi_buffers.return_value = [-5, 256]
+    receiver._handle_request(_make_load_req("req-load-1", [b"a0", b"a1"], token_len=32))
+    assert len(cache) == 1
+
+    store.batch_is_exist.reset_mock()
+    store.batch_put_from_multi_buffers.reset_mock()
+    _run_store_req(sender, _make_store_req("req-resave", [b"a0", b"a1"]))
+    assert [k.rsplit("@", 1)[-1] for k in store.batch_is_exist.call_args.args[0]] == [
+        b"a0".hex()
+    ]
+    assert [
+        k.rsplit("@", 1)[-1]
+        for k in store.batch_put_from_multi_buffers.call_args.args[0]
+    ] == [b"a0".hex()]
+    assert len(cache) == 2
+
+    # load_get exception clears the entire cache.
+    store.batch_get_into_multi_buffers.side_effect = RuntimeError("store disconnect")
+    receiver._handle_request(_make_load_req("req-load-2", [b"a0", b"a1"], token_len=32))
+    assert len(cache) == 0
+
+
+@pytest.mark.cpu_test
+def test_worker_saved_key_cache_reset_sleep_and_lookup_invalidation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    config_path = _write_mooncake_config(
+        tmp_path,
+        {
+            "metadata_server": "http://metadata/endpoint",
+            "protocol": "tcp",
+            "master_server_address": "127.0.0.1:50051",
+        },
+    )
+    monkeypatch.setenv("MOONCAKE_CONFIG_PATH", config_path)
+    lookup_server_cls = worker.LookupKeyServer
+    _patch_worker_runtime(monkeypatch)
+
+    # Producer/kv_both enables cache by default; consumer without decode save
+    # keeps it disabled; env=0 disables it cleanly.
+    store = MagicMock()
+    store.setup.return_value = 0
+    _install_fake_mooncake(monkeypatch, store)
+    kv_cfg = _make_kv_cache_config()
+
+    monkeypatch.setenv("VLLM_MOONCAKE_SAVED_KEY_CACHE_MAX_ENTRIES", "0")
+    w_disabled = worker.MooncakeStoreWorker(
+        _make_vllm_config(kv_role="kv_both"), kv_cfg
+    )
+    assert w_disabled.confirmed_saved_keys is None
+
+    monkeypatch.setenv("VLLM_MOONCAKE_SAVED_KEY_CACHE_MAX_ENTRIES", "64")
+    monkeypatch.setenv("VLLM_MOONCAKE_SAVED_KEY_CACHE_TTL_S", "120.0")
+    w_consumer = worker.MooncakeStoreWorker(
+        _make_vllm_config(kv_role="kv_consumer"), kv_cfg
+    )
+    assert w_consumer.confirmed_saved_keys is None
+
+    w = worker.MooncakeStoreWorker(_make_vllm_config(kv_role="kv_both"), kv_cfg)
+    assert w.confirmed_saved_keys is not None
+    assert w.confirmed_saved_keys.max_entries == 64
+    assert w.confirmed_saved_keys.ttl_s == 120.0
+
+    # Lookup returning 0 for an evicted key invalidates that key.
+    k0 = w.token_dbs[0].store_layout.key_for(0, BlockHash(b"a0"))
+    k1 = w.token_dbs[0].store_layout.key_for(0, BlockHash(b"a1"))
+    w.confirmed_saved_keys.mark_confirmed([k0, k1])
+    store.batch_is_exist.return_value = [0, 1]
+    assert _lookup(w, 32, _hashes(b"a0", b"a1")).hit_length == 0
+    assert w.confirmed_saved_keys.filter_unconfirmed([k0, k1]) == [0]
+
+    # Store reset epoch in connector metadata clears non-rank-0 workers too.
+    w.kv_send_thread = _make_store_sending_thread(
+        store, confirmed_saved_keys=w.confirmed_saved_keys
+    )
+    w.confirmed_saved_keys.mark_confirmed([k0, k1])
+    w.wait_for_save(
+        mooncake_store_worker.MooncakeStoreConnectorMetadata(
+            set(), set(), store_reset_epoch=1
+        )
+    )
+    assert len(w.confirmed_saved_keys) == 0
+
+    # LookupKeyServer._reset_store clears cache on rank 0.
+    w.confirmed_saved_keys.mark_confirmed([k0])
+    server = object.__new__(lookup_server_cls)
+    server.store_worker = w
+    server._store_lock = worker._SharedExclusiveLock()
+    assert server._reset_store() is True
+    assert len(w.confirmed_saved_keys) == 0
+
+    # Sleep/wake and close clear cache.
+    w.confirmed_saved_keys.mark_confirmed([k0])
+    w.unregister_kv_caches()
+    assert len(w.confirmed_saved_keys) == 0
+
+    w.confirmed_saved_keys.mark_confirmed([k0])
+    w.restore_kv_caches()
+    assert len(w.confirmed_saved_keys) == 0
+
+    w.confirmed_saved_keys.mark_confirmed([k0])
+    w.close()
+    assert len(w.confirmed_saved_keys) == 0

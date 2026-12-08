@@ -8,9 +8,6 @@ import torch.nn as nn
 from vllm.config import VllmConfig, replace
 from vllm.distributed.parallel_state import in_single_pp_stage
 from vllm.lora.layers.base import BaseLayerWithLoRA
-from vllm.model_executor.layers.quantization.online.lm_head import (
-    quantized_lm_head_copy,
-)
 from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.model_executor.models.utils import PPMissingLayer
@@ -70,7 +67,13 @@ def share_target_lm_head(
         return None
     head = target_lm_head
     if quantization is not None:
-        head = quantized_lm_head_copy(target_lm_head, quantization)
+        from vllm.model_executor.layers.quantization.online.lm_head import (
+            is_lm_head_quantized_as,
+            quantized_lm_head_copy,
+        )
+
+        if not is_lm_head_quantized_as(target_lm_head, quantization):
+            head = quantized_lm_head_copy(target_lm_head, quantization)
     if draft_lm_head is not None:
         del draft_model.lm_head
     draft_model.lm_head = head
@@ -118,19 +121,32 @@ def maybe_share_target_embed(
         draft_inner.embed_tokens = target_embed
 
 
-def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Module:
+def build_eagle_draft_vllm_config(vllm_config: VllmConfig) -> VllmConfig:
+    speculative_config = vllm_config.speculative_config
+    assert speculative_config is not None
+    draft_vllm_config = speculative_config.apply_draft_overrides(vllm_config)
+    draft_load_config = get_draft_load_config(draft_vllm_config)
+    if draft_load_config is not draft_vllm_config.load_config:
+        draft_vllm_config = replace(draft_vllm_config, load_config=draft_load_config)
+    return draft_vllm_config
+
+
+def load_eagle_model(
+    target_model: nn.Module,
+    vllm_config: VllmConfig,
+    *,
+    draft_vllm_config: VllmConfig | None = None,
+) -> nn.Module:
     from vllm.compilation.backends import set_model_tag
 
     speculative_config = vllm_config.speculative_config
     assert speculative_config is not None
     draft_model_config = speculative_config.draft_model_config
-    vllm_config = speculative_config.apply_draft_overrides(vllm_config)
-    draft_load_config = get_draft_load_config(vllm_config)
-    if draft_load_config is not vllm_config.load_config:
-        vllm_config = replace(vllm_config, load_config=draft_load_config)
+    if draft_vllm_config is None:
+        draft_vllm_config = build_eagle_draft_vllm_config(vllm_config)
     with set_model_tag("eagle_head"):
         eagle_model = get_model(
-            vllm_config=vllm_config, model_config=draft_model_config
+            vllm_config=draft_vllm_config, model_config=draft_model_config
         )
 
     target_language_model = (

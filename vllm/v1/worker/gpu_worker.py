@@ -66,10 +66,6 @@ from vllm.distributed.weight_transfer import (
 )
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
-from vllm.model_executor.layers.quantization.online.lm_head import (
-    restore_quantized_lm_heads,
-    share_source_lm_heads,
-)
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.model_executor.model_loader.base_loader import (
     BaseModelLoader,
@@ -93,6 +89,11 @@ from vllm.sequence import IntermediateTensors
 from vllm.tasks import SupportedTask
 from vllm.tracing import instrument
 from vllm.triton_utils import HAS_TRITON
+from vllm.utils.cute_dsl_aot_cache import (
+    log_cute_dsl_cache_stats,
+    maybe_enable_cute_dsl_aot_cache,
+)
+from vllm.utils.cute_dsl_compile_cache import maybe_enable_cute_dsl_compile_cache
 from vllm.utils.extensible_tensor import granule_size
 from vllm.utils.flashinfer import warn_if_flashinfer_kernels_missing
 from vllm.utils.gc_utils import freeze_gc_heap, maybe_attach_gc_debug_callback
@@ -116,13 +117,16 @@ from vllm.v1.outputs import (
 )
 from vllm.v1.utils import report_usage_stats
 from vllm.v1.worker.extensible_kv_cache import (
+    committable_decoupled_blocks,
     extend_kv_cache,
     kv_cache_export_handle_types,
     kv_cache_lent_for_weight_update,
+    measure_decoupled_kv_cache_blocks,
     measure_kv_cache_blocks,
     pad_kv_cache_segments,
     registers_kv_cache_memory,
 )
+from vllm.v1.worker.gc_controller import WorkerGCController
 from vllm.v1.worker.iteration_timing import (
     finish_iteration_timing,
     make_iteration_timer,
@@ -157,7 +161,7 @@ def _min_across_ranks(value: int) -> int:
 
 
 def _num_workspace_lanes(vllm_config: VllmConfig) -> int:
-    spec_config = vllm_config.speculative_config
+    spec_config = vllm_config.runner_speculative_config
     return (
         2 if spec_config is not None and spec_config.uses_separate_workspace_lane else 1
     )
@@ -257,6 +261,7 @@ class Worker(WorkerBase):
 
         # Set on the worker that times engine iterations.
         self.iteration_timer = make_iteration_timer(vllm_config, rank)
+        self.gc_controller = WorkerGCController.from_env()
 
     def _validate_triton(self) -> None:
         """Validate Triton availability for the runner used by this worker."""
@@ -322,6 +327,10 @@ class Worker(WorkerBase):
     def sleep(self, level: int = 1) -> None:
         if loader := _bound_model_loader(self.model_runner):
             loader.on_sleep(level)
+        if (
+            gc_controller := getattr(self, "gc_controller", None)
+        ) is not None and gc_controller.is_active:
+            gc_controller.collect_now()
 
         torch.accelerator.synchronize()
         free_bytes_before_sleep = torch.accelerator.get_memory_info()[0]
@@ -339,6 +348,11 @@ class Worker(WorkerBase):
         extensible_kv_cache = getattr(self.model_runner, "extensible_kv_cache", None)
         if extensible_kv_cache is not None:
             extensible_kv_cache.release_physical()
+        ssm_extensible_kv_cache = getattr(
+            self.model_runner, "ssm_extensible_kv_cache", None
+        )
+        if ssm_extensible_kv_cache is not None:
+            ssm_extensible_kv_cache.release_physical()
         self.sleep_mode_backend.suspend(discardable)
         if self.vllm_config.model_config.enable_nccl_comm_suspend:
             suspend_device_comms()
@@ -367,6 +381,11 @@ class Worker(WorkerBase):
         extensible_kv_cache = getattr(self.model_runner, "extensible_kv_cache", None)
         if extensible_kv_cache is not None and wake_kv_cache:
             extensible_kv_cache.recommit()
+        ssm_extensible_kv_cache = getattr(
+            self.model_runner, "ssm_extensible_kv_cache", None
+        )
+        if ssm_extensible_kv_cache is not None and wake_kv_cache:
+            ssm_extensible_kv_cache.recommit()
         if has_kv_transfer_group() and wake_kv_cache:
             get_kv_transfer_group().restore_kv_caches()
         if self.vllm_config.model_config.enable_nccl_comm_suspend:
@@ -384,6 +403,11 @@ class Worker(WorkerBase):
         extensible_kv_cache = getattr(self.model_runner, "extensible_kv_cache", None)
         if extensible_kv_cache is not None and "kv_cache" in tags:
             extensible_kv_cache.release_physical()
+        ssm_extensible_kv_cache = getattr(
+            self.model_runner, "ssm_extensible_kv_cache", None
+        )
+        if ssm_extensible_kv_cache is not None and "kv_cache" in tags:
+            ssm_extensible_kv_cache.release_physical()
         self.sleep_mode_backend.discard(tags)
 
     def checkpoint_prepare(self) -> None:
@@ -466,6 +490,10 @@ class Worker(WorkerBase):
     @instrument(span_name="Init device")
     def init_device(self):
         if self.device_config.device_type == "cuda":
+            # Before this worker's first cute.compile (model load, profile run,
+            # warmups).
+            maybe_enable_cute_dsl_compile_cache()
+            maybe_enable_cute_dsl_aot_cache()
             # This env var set by Ray causes exceptions with graph building.
             os.environ.pop("NCCL_ASYNC_ERROR_HANDLING", None)
             parallel_config = self.parallel_config
@@ -691,6 +719,9 @@ class Worker(WorkerBase):
                 self.model_runner.get_model(),
                 reclaimable=self._kv_cache_reclaimable,
                 fail_if_short=True,
+                ssm_kv_cache=getattr(
+                    self.model_runner, "ssm_extensible_kv_cache", None
+                ),
             )
             if is_checkpoint_format
             else nullcontext()
@@ -727,13 +758,12 @@ class Worker(WorkerBase):
         maybe_apply_startup_plan(self)
 
         if kv_cache_memory_bytes := self.cache_config.kv_cache_memory_bytes:
-            # still need a profile run which compiles the model for
-            # max_num_batched_tokens
+            # KV cache memory is pinned (explicitly or via startup_plan): run
+            # only lightweight pre-KV setup here and defer compilation and
+            # workspace sizing to compile_or_warm_up_model() so unprepared
+            # kernels do not compile in lockstep before kernel_warmup().
             with set_current_vllm_config(self.vllm_config):
-                self.model_runner.profile_run(
-                    randomize_inputs=self.randomize_dummy_inputs
-                )
-                self._reserve_dbo_workspaces()
+                self.model_runner.prepare_for_pinned_kv_cache()
 
             msg = (
                 f"Initial free memory {format_gib(self.init_snapshot.free_memory)} "
@@ -986,14 +1016,40 @@ class Worker(WorkerBase):
                 # Warmup commits blocks as it goes; keep the profiled activation
                 # peak free for the steps it runs.
                 kv_cache = self.model_runner.extensible_kv_cache
-                assert kv_cache is not None
-                kv_cache.reserved_headroom_bytes = getattr(
-                    self, "peak_activation_memory", 0
+                ssm_kv_cache = getattr(
+                    self.model_runner, "ssm_extensible_kv_cache", None
                 )
+                assert kv_cache is not None or ssm_kv_cache is not None
+                peak_activation = getattr(self, "peak_activation_memory", 0)
+                if kv_cache is not None:
+                    kv_cache.reserved_headroom_bytes = peak_activation
+                if ssm_kv_cache is not None:
+                    ssm_kv_cache.reserved_headroom_bytes = peak_activation
                 # Every rank must warm up the same shapes.
-                kv_cache.warmup_committable_blocks = _min_across_ranks(
-                    kv_cache.committable_blocks()
-                )
+                if kv_cache_config.has_decoupled_ssm_pool:
+                    primary_committable, ssm_committable = committable_decoupled_blocks(
+                        kv_cache, ssm_kv_cache
+                    )
+                    if kv_cache is not None:
+                        assert primary_committable is not None
+                        kv_cache.warmup_committable_blocks = _min_across_ranks(
+                            primary_committable
+                        )
+                    else:
+                        _min_across_ranks(kv_cache_config.num_blocks)
+                    if ssm_kv_cache is not None:
+                        assert ssm_committable is not None
+                        ssm_kv_cache.warmup_committable_blocks = _min_across_ranks(
+                            ssm_committable
+                        )
+                    else:
+                        assert kv_cache_config.ssm_num_blocks is not None
+                        _min_across_ranks(kv_cache_config.ssm_num_blocks)
+                else:
+                    assert kv_cache is not None
+                    kv_cache.warmup_committable_blocks = _min_across_ranks(
+                        kv_cache.committable_blocks()
+                    )
             else:
                 self.model_runner.initialize_kv_cache(
                     kv_cache_config, kv_cache_allocation_context=allocation_context
@@ -1036,9 +1092,16 @@ class Worker(WorkerBase):
             self._external_weight_charges.current_bytes,
         )
 
-    def extend_kv_cache(self, num_blocks: int) -> None:
+    def extend_kv_cache(
+        self, num_blocks: int, ssm_num_blocks: int | None = None
+    ) -> None:
         """Commit the final size of an extensible KV cache."""
-        extend_kv_cache(self.model_runner, self._kv_cache_config, num_blocks)
+        extend_kv_cache(
+            self.model_runner,
+            self._kv_cache_config,
+            num_blocks,
+            ssm_num_blocks=ssm_num_blocks,
+        )
         self.cache_config.num_gpu_blocks = num_blocks
         if getattr(self.model_runner, "adaptive_verification", None) is not None:
             # Capture profiled step costs with only a block or two committed,
@@ -1058,25 +1121,27 @@ class Worker(WorkerBase):
             # does not, and `measure_kv_cache_blocks` keeps that peak free.
             # One-off autotuning is excluded by kernel_warmup.
             torch.accelerator.reset_peak_memory_stats(self.device)
+        compilation_config = self.vllm_config.compilation_config
+        kv_memory_pinned = bool(self.cache_config.kv_cache_memory_bytes)
         warmup_sizes: list[int] = []
 
         if (
-            self.vllm_config.compilation_config.mode == CompilationMode.VLLM_COMPILE
+            compilation_config.mode == CompilationMode.VLLM_COMPILE
             and has_compiled_submodule(self.model_runner.get_model())
         ):
             # warm up sizes that are not in cudagraph capture sizes,
             # but users still want to compile for better performance,
             # e.g. for the max-num-batched token size in chunked prefill.
-            compile_sizes = self.vllm_config.compilation_config.compile_sizes
+            compile_sizes = compilation_config.compile_sizes
             warmup_sizes = compile_sizes.copy() if compile_sizes is not None else []  # type: ignore[assignment]
             cg_capture_sizes: list[int] = []
 
-            if self.vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
-                cg_sizes = self.vllm_config.compilation_config.cudagraph_capture_sizes
+            if compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
+                cg_sizes = compilation_config.cudagraph_capture_sizes
                 cg_capture_sizes = [] if cg_sizes is None else cg_sizes
                 warmup_sizes = [x for x in warmup_sizes if x not in cg_capture_sizes]
 
-            compile_ranges = self.vllm_config.compilation_config.get_compile_ranges()
+            compile_ranges = compilation_config.get_compile_ranges()
             # For each compile_range, if none of the batch sizes
             # in warmup_sizes or cudagraph_capture_sizes are in the range,
             # add the end of the range to ensure compilation/warmup.
@@ -1086,20 +1151,56 @@ class Worker(WorkerBase):
                 if not any(x in compile_range for x in all_sizes):
                     warmup_sizes.append(compile_range.end)
 
-        # We skip EPLB here since we don't want to record dummy metrics
-        for size in sorted(warmup_sizes, reverse=True):
-            logger.info("Compile and warming up model for size %d", size)
-            self.model_runner._dummy_run(
-                size,
-                skip_eplb=True,
-                remove_lora=False,
-                randomize_inputs=self.randomize_dummy_inputs,
+            # When kv_cache_memory_bytes is pinned, determine_available_memory()
+            # skips profile_run(). Guarantee at least one forward runs before
+            # kernel_warmup() so torch.compile traces outside
+            # flashinfer_autotune() and never defers to the first live request.
+            if kv_memory_pinned and not warmup_sizes:
+                warmup_sizes.append(self.scheduler_config.max_num_batched_tokens)
+        elif kv_memory_pinned and (
+            compilation_config.mode == CompilationMode.STOCK_TORCH_COMPILE
+            or (
+                compilation_config.mode == CompilationMode.DYNAMO_TRACE_ONCE
+                and has_compiled_submodule(self.model_runner.get_model())
             )
+        ):
+            warmup_sizes.append(self.scheduler_config.max_num_batched_tokens)
+
+        # We skip EPLB here since we don't want to record dummy metrics
+        if warmup_sizes:
+            with set_current_vllm_config(self.vllm_config):
+                for size in sorted(warmup_sizes, reverse=True):
+                    logger.info("Compile and warming up model for size %d", size)
+                    self.model_runner._dummy_run(
+                        size,
+                        skip_eplb=True,
+                        remove_lora=False,
+                        randomize_inputs=self.randomize_dummy_inputs,
+                    )
         self.model_runner.maybe_remove_all_loras(self.model_runner.lora_config)
 
         # Warmup and tune the kernels used during model execution before
         # cuda graph capture.
         kernel_warmup(self)
+
+        # When memory profiling was skipped (kv_cache_memory_bytes pinned) and
+        # CUDA graph capture will lock WorkspaceManager, run one attention-free
+        # max-token pass on already-warm kernels so WorkspaceManager reaches its
+        # high-water mark before capture_model() locks workspace addresses.
+        if (
+            kv_memory_pinned
+            and not self.model_config.enforce_eager
+            and self.model_runner.needs_cudagraph_capture()
+        ):
+            with set_current_vllm_config(self.vllm_config):
+                self.model_runner._dummy_run(
+                    self.scheduler_config.max_num_batched_tokens,
+                    skip_attn=True,
+                    skip_eplb=True,
+                    is_profile=True,
+                    randomize_inputs=self.randomize_dummy_inputs,
+                )
+            self._reserve_dbo_workspaces()
 
         # An extensible KV cache is sized from the peak of these full-batch
         # steps, so they also run when JIT warmup is off (enforce_eager).
@@ -1111,11 +1212,16 @@ class Worker(WorkerBase):
             warmup_kernels(self.model_runner, self.execute_model, self.sample_tokens)
         if self.cache_config.enable_extensible_kv_cache:
             kv_cache = self.model_runner.extensible_kv_cache
-            assert kv_cache is not None
+            ssm_kv_cache = getattr(self.model_runner, "ssm_extensible_kv_cache", None)
+            anchor_kv_cache = kv_cache or ssm_kv_cache
+            assert anchor_kv_cache is not None
             # The blocks warmup_kernels committed hold garbage and can take
             # nearly all the memory warmup may commit: release them, so the
             # sizing steps run beside only the blocks they address.
-            kv_cache.commit(kv_cache.min_committed_blocks, shrink=True)
+            if kv_cache is not None:
+                kv_cache.commit(kv_cache.min_committed_blocks, shrink=True)
+            if ssm_kv_cache is not None:
+                ssm_kv_cache.commit(ssm_kv_cache.min_committed_blocks, shrink=True)
             # Null stale ids past each row's last block, which the shrink unmapped:
             # some kernels load whole KV tiles (e.g. AITER on gfx950, ROCm/aiter#8033).
             self.model_runner.block_tables.clear_input_block_tables()
@@ -1124,13 +1230,16 @@ class Worker(WorkerBase):
             )
             # Measure before capture, whose persistent allocations would
             # hide part of the peak from a later peak - current.
-            kv_cache.record_transient_peak()
+            anchor_kv_cache.record_transient_peak()
             if not self.model_config.enforce_eager:
                 # Warmup's blocks hold garbage and capture addresses only the
                 # null block: release them so the graphs fit (encoder graphs
                 # can take GiBs). extend_kv_cache commits the size measured
                 # after capture.
-                kv_cache.commit(kv_cache.min_committed_blocks, shrink=True)
+                if kv_cache is not None:
+                    kv_cache.commit(kv_cache.min_committed_blocks, shrink=True)
+                if ssm_kv_cache is not None:
+                    ssm_kv_cache.commit(ssm_kv_cache.min_committed_blocks, shrink=True)
 
         cuda_graph_memory_bytes = 0
         if not self.model_config.enforce_eager:
@@ -1232,6 +1341,13 @@ class Worker(WorkerBase):
                 self.model_runner._dummy_sampler_run(hidden_states=sample_hidden_states)
             del sample_hidden_states
 
+        import sys
+
+        if "vllm.models.kimi_k3.amd.kda" in sys.modules:
+            from vllm.models.kimi_k3.amd import akr_prefill_warmup
+
+            akr_prefill_warmup.run(self.vllm_config)
+
         # Reset the seed to ensure that the random state is not affected by
         # the model initialization and profiling.
         set_random_seed(
@@ -1252,16 +1368,21 @@ class Worker(WorkerBase):
             from vllm._aiter_ops import rocm_aiter_ops
 
             rocm_aiter_ops.log_untuned_gemm_shapes()
+        log_cute_dsl_cache_stats()
 
         # All warmup is done — start monitoring for unexpected JIT
         # compilations that would cause latency spikes during inference.
         self._maybe_activate_jit_monitor()
 
         # Unfreeze and run GC (also frees cyclic garbage objects since init_device),
-        # then refreeze so that GC won't scan static objects (model weights, KV caches,
-        # CUDA graphs) during inference.
-        gc.unfreeze()
-        freeze_gc_heap()
+        # then refreeze so that GC skips static objects (model weights, KV caches,
+        # CUDA graphs) during inference. When VLLM_WORKER_GC_FREEZE or
+        # VLLM_WORKER_GC_INTERVAL_STEPS is enabled, also disable automatic GC.
+        if self.gc_controller.freeze_enabled:
+            self.gc_controller.activate()
+        else:
+            gc.unfreeze()
+            freeze_gc_heap()
         maybe_attach_gc_debug_callback()
 
         # Warmup / first-compile is done — activate the `VLLM_GPU_SYNC_CHECK`
@@ -1269,24 +1390,39 @@ class Worker(WorkerBase):
         enable_gpu_sync_check()
 
         num_kv_blocks = None
+        ssm_num_kv_blocks = None
         if self.cache_config.enable_extensible_kv_cache:
             kv_cache = self.model_runner.extensible_kv_cache
-            assert kv_cache is not None
-            # Every rank must size the KV cache identically.
-            num_kv_blocks = _min_across_ranks(
-                measure_kv_cache_blocks(
+            ssm_kv_cache = getattr(self.model_runner, "ssm_extensible_kv_cache", None)
+            if self.model_runner.kv_cache_config.has_decoupled_ssm_pool:
+                num_kv_blocks, ssm_num_kv_blocks = measure_decoupled_kv_cache_blocks(
                     kv_cache,
+                    ssm_kv_cache,
+                    self.model_runner.kv_cache_config,
                     self.vllm_config,
                     self.device,
                     init_free_memory=self.init_free_memory,
                     requested_memory=int(self.requested_memory),
+                    min_across_ranks=_min_across_ranks,
                 )
-            )
+            else:
+                assert kv_cache is not None
+                # Every rank must size the KV cache identically.
+                num_kv_blocks = _min_across_ranks(
+                    measure_kv_cache_blocks(
+                        kv_cache,
+                        self.vllm_config,
+                        self.device,
+                        init_free_memory=self.init_free_memory,
+                        requested_memory=int(self.requested_memory),
+                    )
+                )
 
         return CompilationTimes(
             language_model=self.compilation_config.compilation_time,
             encoder=self.compilation_config.encoder_compilation_time,
             num_kv_blocks=num_kv_blocks,
+            ssm_num_kv_blocks=ssm_num_kv_blocks,
         )
 
     def _maybe_activate_jit_monitor(self) -> None:
@@ -1491,7 +1627,9 @@ class Worker(WorkerBase):
     def sample_tokens(
         self, grammar_output: "GrammarOutput | None"
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
-        return self.model_runner.sample_tokens(grammar_output)
+        output = self.model_runner.sample_tokens(grammar_output)
+        self.gc_controller.step()
+        return output
 
     @torch.inference_mode()
     @with_gpu_sync_check
@@ -1516,6 +1654,7 @@ class Worker(WorkerBase):
             )
             if self.model_runner.is_pooling_model and output is None:
                 output = self.model_runner.pool()
+                self.gc_controller.step()
             if isinstance(
                 output, ModelRunnerOutput | AsyncModelRunnerOutput | NoneType
             ):
@@ -1532,7 +1671,9 @@ class Worker(WorkerBase):
         self._pp_transport.send(output.tensors, get_pp_group())
 
         if self.model_runner.is_pooling_model:
-            return self.model_runner.pool()
+            output = self.model_runner.pool()
+            self.gc_controller.step()
+            return output
         return None
 
     def next_kv_transfer_poll_time(self) -> float | None:
@@ -1621,6 +1762,7 @@ class Worker(WorkerBase):
             randomize_inputs=self.randomize_dummy_inputs,
             num_active_loras=0,
         )
+        self.gc_controller.step()
 
     def probe_forward(self) -> str | None:
         try:
@@ -1728,6 +1870,11 @@ class Worker(WorkerBase):
             self._start_weight_update(is_draft=True)
 
     def _start_weight_update(self, is_draft: bool = False) -> None:
+        from vllm.model_executor.layers.quantization.online.lm_head import (
+            restore_quantized_lm_heads,
+            share_source_lm_heads,
+        )
+
         self._check_weight_transfer_engine()
         assert self.weight_transfer_engine is not None
 
@@ -1778,6 +1925,9 @@ class Worker(WorkerBase):
                 draft_model or self.model_runner.get_model(),
                 reclaimable=self._kv_cache_reclaimable,
                 fail_if_short=False,
+                ssm_kv_cache=getattr(
+                    self.model_runner, "ssm_extensible_kv_cache", None
+                ),
             )
         )
         self._weight_update_active = True
@@ -1827,6 +1977,10 @@ class Worker(WorkerBase):
         if self._weight_update_is_draft and (
             (draft_model := self.get_draft_model()) is not None
         ):
+            from vllm.model_executor.layers.quantization.online.lm_head import (
+                restore_quantized_lm_heads,
+            )
+
             restore_quantized_lm_heads(draft_model, refresh=refresh)
 
     def finish_weight_update(self) -> None:
@@ -1862,7 +2016,10 @@ class Worker(WorkerBase):
         ) is not None:
             eplb_state.stop_async_loop()
 
-        gc.unfreeze()
+        if (gc_controller := getattr(self, "gc_controller", None)) is not None:
+            gc_controller.restore()
+        else:
+            gc.unfreeze()
 
         # has_kv_transfer_group can be None during interpreter shutdown.
         if ensure_kv_transfer_shutdown is not None:

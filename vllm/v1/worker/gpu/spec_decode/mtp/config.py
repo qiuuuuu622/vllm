@@ -45,10 +45,16 @@ class MTPSpeculatorConfig(EagleSpeculatorConfig):
         target = spec.target_model_config
         if target is None:
             raise ValueError("target_model_config must be present for mtp")
-        # Align the quantization of draft model for cases such as
-        # --quantization fp8 with a bf16 checkpoint.
-        if not spec.quantization:
-            spec.quantization = target.quantization
+        # The MTP layers are built with the target's quantization config, e.g.
+        # --quantization fp8 with a bf16 checkpoint also quantizes them.
+        if spec.quantization and spec.quantization != target.quantization:
+            raise ValueError(
+                f"speculative_config.quantization={spec.quantization!r} has no "
+                "effect: the MTP layers are built with the target model's "
+                f"quantization ({target.quantization!r}). Select their layers "
+                "with quantization_config targets instead."
+            )
+        spec.quantization = target.quantization
         # Use the draft model from the same model. Use model_weights if set
         # (e.g. runai_streamer replaces model with a local cache dir but keeps
         # the original path in model_weights), so the draft model can load

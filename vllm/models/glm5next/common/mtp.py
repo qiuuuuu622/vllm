@@ -10,6 +10,7 @@ from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import VllmConfig
 from vllm.config.kernel import NATIVE_MEGA_MOE_BACKENDS
 from vllm.model_executor.layers.fused_moe import (
+    expert_params_lookup,
     fused_moe_make_expert_params_mapping,
 )
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -92,7 +93,9 @@ class Glm5NextMultiTokenPredictorLayer(nn.Module):
         previous_hidden_states: torch.Tensor,
         inputs_embeds: torch.Tensor | None = None,
         spec_step_index: int = 0,
-    ) -> torch.Tensor:
+        kv_cache_only: bool = False,
+        sample_rows: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         assert inputs_embeds is not None
         # Fused: zero pos-0 embeds + enorm(embeds) + hnorm(prev) + cat -> [N, 2H].
         eh_input = fused_eh_norm(
@@ -104,13 +107,24 @@ class Glm5NextMultiTokenPredictorLayer(nn.Module):
             self.enorm.variance_epsilon,
         )
         hidden_states = self.eh_proj(eh_input)
+        if kv_cache_only:
+            hidden_states = self.mtp_block.input_layernorm(hidden_states)
+            self.mtp_block.self_attn.forward_kv_cache_only(hidden_states, positions)
+            return previous_hidden_states, previous_hidden_states
         # Fuse the residual add and final RMSNorm. Glm5NextMoE already performs
         # its all-reduce, so no collective is needed here. The post-norm result
         # feeds both draft logits and the next recycled hidden state.
         hidden_states, residual, _, _ = self.mtp_block(
-            positions=positions, hidden_states=hidden_states, residual=None
+            positions=positions,
+            hidden_states=hidden_states,
+            residual=None,
+            output_rows=sample_rows,
         )
         hidden_states, _ = self.shared_head.norm(hidden_states, residual=residual)
+        if sample_rows is not None:
+            out = previous_hidden_states.new_empty(previous_hidden_states.shape)
+            out.index_copy_(0, sample_rows.to(torch.int64), hidden_states)
+            return out, out
         return hidden_states, hidden_states
 
 
@@ -192,20 +206,23 @@ class Glm5NextMultiTokenPredictor(nn.Module):
         previous_hidden_states: torch.Tensor,
         inputs_embeds: torch.Tensor | None = None,
         spec_step_idx: int = 0,
-    ) -> torch.Tensor:
+        kv_cache_only: bool = False,
+        sample_rows: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         current_step_idx = spec_step_idx % self.num_mtp_layers
-        decode = self._specialized_draft()
-        if decode is not None:
-            step = decode.plan(positions)
-            if step is not None:
-                return decode.run(
-                    self._mtp_layers[current_step_idx],
-                    step,
-                    input_ids,
-                    inputs_embeds,
-                    previous_hidden_states,
-                    self.prefill_rows,
-                )
+        if not kv_cache_only:
+            decode = self._specialized_draft()
+            if decode is not None:
+                step = decode.plan(positions)
+                if step is not None:
+                    return decode.run(
+                        self._mtp_layers[current_step_idx],
+                        step,
+                        input_ids,
+                        inputs_embeds,
+                        previous_hidden_states,
+                        self.prefill_rows,
+                    )
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
         return self._mtp_layers[current_step_idx](
@@ -214,6 +231,8 @@ class Glm5NextMultiTokenPredictor(nn.Module):
             previous_hidden_states,
             inputs_embeds,
             current_step_idx,
+            kv_cache_only=kv_cache_only,
+            sample_rows=sample_rows,
         )
 
     def compute_logits(
@@ -227,6 +246,17 @@ class Glm5NextMultiTokenPredictor(nn.Module):
         # forward and recycled as-is); apply the LM head only, without a
         # second RMSNorm.
         return self.logits_processor(mtp_layer.shared_head.head, hidden_states)
+
+    def compute_logits_local(
+        self,
+        hidden_states: torch.Tensor,
+        spec_step_idx: int = 0,
+    ) -> torch.Tensor:
+        current_step_idx = spec_step_idx % self.num_mtp_layers
+        mtp_layer = self._mtp_layers[current_step_idx]
+        return self.logits_processor(
+            mtp_layer.shared_head.head, hidden_states, skip_gather=True
+        )
 
     def get_top_tokens(
         self,
@@ -265,8 +295,6 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
         )
 
     def set_moe_parameters(self):
-        self.num_moe_layers = self.config.num_nextn_predict_layers
-        self.num_expert_groups = self.config.n_group
         self.moe_layers = []
         self.moe_mlp_layers = []
         example_moe = None
@@ -276,7 +304,26 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
                 example_moe = mlp
                 self.moe_mlp_layers.append(mlp)
                 self.moe_layers.append(mlp.experts)
+        self.num_moe_layers = len(self.moe_layers)
+        self.num_expert_groups = getattr(self.config, "n_group", None) or 1
         self.extract_moe_parameters(example_moe)
+
+    @property
+    def supports_kv_cache_only_prefill(self) -> bool:
+        if self.model.num_mtp_layers != 1:
+            return False
+        attn = self.model._mtp_layers[0].mtp_block.self_attn
+        return isinstance(attn, Glm5NextMLAAttention) and (
+            attn.indexer is None
+            or hasattr(attn.indexer.indexer_op, "write_k_cache_only")
+        )
+
+    @property
+    def supports_prefill_row_slicing(self) -> bool:
+        if self.model.num_mtp_layers != 1:
+            return False
+        attn = self.model._mtp_layers[0].mtp_block.self_attn
+        return isinstance(attn, Glm5NextMLAAttention)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
@@ -289,9 +336,17 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
         spec_step_idx: int = 0,
-    ) -> torch.Tensor:
+        kv_cache_only: bool = False,
+        sample_rows: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         return self.model(
-            input_ids, positions, hidden_states, inputs_embeds, spec_step_idx
+            input_ids,
+            positions,
+            hidden_states,
+            inputs_embeds,
+            spec_step_idx,
+            kv_cache_only=kv_cache_only,
+            sample_rows=sample_rows,
         )
 
     def compute_logits(
@@ -300,6 +355,13 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
         spec_step_idx: int = 0,
     ) -> torch.Tensor | None:
         return self.model.compute_logits(hidden_states, spec_step_idx)
+
+    def compute_logits_local(
+        self,
+        hidden_states: torch.Tensor,
+        spec_step_idx: int = 0,
+    ) -> torch.Tensor:
+        return self.model.compute_logits_local(hidden_states, spec_step_idx)
 
     def get_top_tokens(
         self,
@@ -357,6 +419,7 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
             num_redundant_experts=self.num_redundant_experts,
             routed_experts_prefix="" if self.use_mega_moe else "routed_experts",
         )
+        expert_params_for = expert_params_lookup(expert_params_mapping)
 
         params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
@@ -416,10 +479,8 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
                 break
             else:
                 is_expert_weight = False
-                for mapping in expert_params_mapping:
+                for mapping in expert_params_for(name):
                     param_name, weight_name, expert_id, shard_id = mapping  # type: ignore[assignment]
-                    if weight_name not in name:
-                        continue
                     is_expert_weight = True
                     name_mapped = name.replace(weight_name, param_name)
                     param = params_dict[name_mapped]

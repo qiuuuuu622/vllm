@@ -2579,6 +2579,7 @@ def recv_worker():
     worker.transfer_topo.get_engine_info.return_value = SimpleNamespace(
         remote_block_size=16, remote_physical_blocks_per_logical=1
     )
+    worker.block_size = 16
     worker._physical_blocks_per_logical_kv_block = 1
     worker._physical_blocks_per_group = [1]
     worker._recving_metadata = {"request": MagicMock(local_block_ids=([1, 2, 3],))}
@@ -4958,6 +4959,24 @@ def test_speculative_config_compatibility_hash(
 
 
 @pytest.mark.skip_global_cleanup
+def test_dsv41_kv_record_changes_compatibility_hash(monkeypatch):
+    """Engines writing different DeepSeek-V4.1 KV records refuse each other:
+    the V4 (584 B) and V4.1 (528 B) FP8 records, and the V4.1 window record
+    with 288 B NVFP4 compressed rows."""
+    config = create_vllm_config()
+    hashes = set()
+    for mxfp8, cache_dtype in (
+        ("0", "fp8_ds_mla"),
+        ("1", "fp8_ds_mla"),
+        ("1", "nvfp4_ds_mla"),
+    ):
+        monkeypatch.setenv("VLLM_DSV41_MXFP8_KV", mxfp8)
+        config.cache_config.cache_dtype = cache_dtype
+        hashes.add(compute_nixl_compatibility_hash(config, "FLASH_ATTN"))
+
+    assert len(hashes) == 3
+
+
 def test_missing_speculative_config_changes_compatibility_hash():
     regular_config = create_vllm_config()
     speculative_config = create_vllm_config()
@@ -5349,8 +5368,8 @@ def test_handshake_decode_errors(default_vllm_config, dist_init, error_scenario)
 def test_mla_broadcast_notif_uses_remote_request_id(
     default_vllm_config, dist_init, tmp_path
 ):
-    """Pure MLA reads one replica but notifies every other prefill rank
-    using the prefill request ID, not the local decode request ID.
+    """Pure MLA reads one replica and, once the read completes, notifies every
+    prefill rank using the prefill request ID, not the local decode request ID.
     """
     decode_tp_size = 1
     prefill_tp_size = 4
@@ -5496,14 +5515,15 @@ def test_mla_broadcast_notif_uses_remote_request_id(
         )
         np.testing.assert_array_equal(read_call.args[4], [10, 11, 12])
 
-        # Exactly one notification per non-read rank; none to rank 0.
-        assert send_notif.call_count == prefill_tp_size - 1
+        # The READ carries no notification; every rank, the read one included,
+        # is notified exactly once.
+        assert "notif_msg" not in read_call.kwargs
+        assert send_notif.call_count == prefill_tp_size
         assert {c.args[0] for c in send_notif.call_args_list} == {
-            f"agent_p{rank}" for rank in range(1, prefill_tp_size)
+            f"agent_p{rank}" for rank in range(prefill_tp_size)
         }
         expected_notif = f"{prefill_req_id}:{decode_tp_size}".encode()
         bad_notif = f"{decode_req_id}:{decode_tp_size}".encode()
-        assert read_call.kwargs["notif_msg"] == expected_notif
         for notif_call in send_notif.call_args_list:
             notif = notif_call.kwargs["notif_msg"]
             assert notif == expected_notif, (
@@ -5602,23 +5622,18 @@ def _mamba_group(block_size: int):
 
 
 @pytest.mark.cpu_test
-@pytest.mark.parametrize(
-    "connector_cls, ssm_only, match",
-    [
-        (NixlConnector, False, "NixlConnector.*Mamba/SSM"),
-        (NixlPushConnector, True, "NixlPushConnector.*attention layer"),
-        (NixlPushConnector, False, None),
-    ],
-)
+@pytest.mark.parametrize("connector_cls", [NixlConnector, NixlPushConnector])
+@pytest.mark.parametrize("ssm_only", [False, True], ids=["hybrid", "ssm_only"])
 @patch(
     "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
     FakeNixlWrapper,
 )
-def test_pp_mamba_is_push_only_and_needs_attention(
-    default_vllm_config, dist_init, connector_cls, ssm_only, match, monkeypatch
+def test_pp_mamba_producers_need_attention_stage(
+    default_vllm_config, dist_init, connector_cls, ssm_only, monkeypatch
 ):
-    """Under PP, Mamba/SSM hybrids are push-only, and a push stage must hold an
-    attention layer besides its SSM layers."""
+    """Both transfer modes serve Mamba/SSM states from pipeline-parallel
+    producers whose stages each hold an attention layer besides their SSM
+    layers."""
     monkeypatch.setenv("VLLM_SSM_CONV_STATE_LAYOUT", "DS")
     block_size = maybe_update_block_size(16)
     config = create_vllm_config(kv_role="kv_producer", block_size=block_size)
@@ -5633,10 +5648,10 @@ def test_pp_mamba_is_push_only_and_needs_attention(
         ],
     )
 
-    if match is None:
+    if not ssm_only:
         connector_cls(config, KVConnectorRole.WORKER, cache)
         return
-    with pytest.raises(NotImplementedError, match=match):
+    with pytest.raises(NotImplementedError, match="attention layer"):
         connector_cls(config, KVConnectorRole.WORKER, cache)
 
 

@@ -30,8 +30,8 @@ def start_async_worker(
     device_index = state.device_index
     assert state.is_async
 
-    policy_process = EplbPolicyProcess(state.policy) if not is_profile else None
-    state.policy_process = policy_process
+    if not is_profile:
+        state.policy_process = EplbPolicyProcess(state.policy)
 
     def thread_target() -> None:
         try:
@@ -47,15 +47,15 @@ def start_async_worker(
             state.async_worker_error = exc
             logger.exception("async loop error (Rank %d): %s", rank, str(exc))
         finally:
-            if policy_process is not None:
-                policy_process.close()
+            if state.policy_process is not None:
+                state.policy_process.close()
 
     thread = threading.Thread(target=thread_target, daemon=True)
     try:
         thread.start()
     except BaseException:
-        if policy_process is not None:
-            policy_process.close()
+        if state.policy_process is not None:
+            state.policy_process.close()
         state.policy_process = None
         raise
     return thread
@@ -113,6 +113,19 @@ def transfer_run_periodically(
             )
 
 
+def _restart_policy_process(state: "EplbState") -> None:
+    """Replace a failed policy process; compute in-process if that fails too."""
+    if state.policy_process is not None:
+        state.policy_process.close()
+    try:
+        state.policy_process = EplbPolicyProcess(state.policy)
+    except Exception:
+        logger.exception(
+            "EPLB policy process restart failed; computing the policy in-process"
+        )
+        state.policy_process = None
+
+
 def _transfer_cycle(
     state: "EplbState",
     stream: torch.Stream,
@@ -129,6 +142,9 @@ def _transfer_cycle(
 
     assert state.is_async
     for model_state in state.model_states.values():
+        # Models rearrange() skipped stay unflagged on every rank.
+        if not model_state.rebalanced:
+            continue
         layer_idx = 0
         # Set the async worker's CUDA stream on the communicator
         model_state.communicator.set_stream(stream)
@@ -202,9 +218,20 @@ def _transfer_cycle(
             )
             torch.distributed.all_reduce(flag, group=eplb_cpu_group)
             if int(flag[1].item()):
-                raise EplbPolicyProcessError(
-                    "EPLB policy process failed on at least one rank"
-                ) from policy_error
+                # Every rank cancels this rebalance; a failed rank restarts its
+                # policy process for the next one.
+                logger.error(
+                    "async worker (rank=%d): EPLB policy process failed on at "
+                    "least one rank; skipping this rebalance",
+                    ep_rank,
+                    exc_info=policy_error,
+                )
+                if policy_error is not None:
+                    _restart_policy_process(state)
+                if state.ft_reset_epoch == reset_epoch:
+                    for cancelled_model in state.model_states.values():
+                        cancelled_model.rebalanced = False
+                return
             if int(flag[0].item()) != eplb_cpu_group.size():
                 log = (
                     logger.debug if state.async_worker_stop.is_set() else logger.warning

@@ -201,11 +201,19 @@ class GlmMoeDsaForCausalLM(VerifyAndUpdateConfig):
             cache_config.cache_dtype = "fp8_e4m3"
             logger.info_once("Using fp8 kv-cache for GlmMoeDsaForCausalLM on SM10x")
 
-        # For Glm-Moe-DSA, qrep + a2a is better than the default all-gather + ag-rs
-        # in most cases.
-        vllm_config.parallel_config.set_dcp_defaults(
-            comm_backend="a2a", q_replicate=True
-        )
+        if current_platform.is_cuda() and current_platform.is_device_capability_family(
+            120
+        ):
+            # On SM120 PCIe GPUs, ag_rs with local query heads uses the PCIe
+            # collective ring and enables DCP prefill KV gather.
+            vllm_config.parallel_config.set_dcp_defaults(
+                comm_backend="ag_rs", q_replicate=False
+            )
+        else:
+            # On NVLink platforms (e.g. SM100/SM103), qrep + a2a beats ag_rs.
+            vllm_config.parallel_config.set_dcp_defaults(
+                comm_backend="a2a", q_replicate=True
+            )
 
 
 class Glm5NextModelConfig(VerifyAndUpdateConfig):

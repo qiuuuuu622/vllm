@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 from vllm import SamplingParams
+from vllm.sampling_params import StructuredOutputsParams
 from vllm.v1.engine import EngineCoreRequest
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 from vllm.v1.request import Request, RequestStatus
@@ -254,3 +255,20 @@ def test_prefill_token_ids_shares_prompt_until_outputs():
     request.append_output_token_ids(4)
     assert request.prefill_token_ids is request._all_token_ids
     assert request.prefill_token_ids == [1, 2, 3, 4]
+
+
+@pytest.mark.parametrize("do_remote_decode", [False, True])
+def test_prefill_leg_skips_structured_output(do_remote_decode):
+    params = SamplingParams(
+        max_tokens=1,
+        structured_outputs=StructuredOutputsParams(json={"type": "object"}),
+        extra_args={"kv_transfer_params": {"do_remote_decode": do_remote_decode}},
+    )
+    request = Request("r", [1, 2, 3], params, None)
+    # The decode leg samples the first token again, under the grammar.
+    assert request.use_structured_output is not do_remote_decode
+    assert request.status == (
+        RequestStatus.WAITING
+        if do_remote_decode
+        else RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+    )

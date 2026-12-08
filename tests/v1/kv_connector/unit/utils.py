@@ -651,6 +651,12 @@ class MockKVConnector(KVConnectorBase_V1):
             return (None, False)
         return (self.config.matched_tokens, self.config.is_async)
 
+    def is_lookup_pending(self, request: Request) -> bool:
+        defers = self._defers_left.get(
+            request.request_id, self.config.num_defers_before_matching
+        )
+        return defers > 0
+
     def update_state_after_alloc(
         self,
         request: Request,
@@ -791,6 +797,8 @@ def make_nixl_scheduler(
         sched._heartbeat_interval = kv_lease_duration // 6
         # Fields touched by build_connector_meta / request_finished:
         sched._reqs_need_recv = {}
+        sched._recv_fallbacks = {}
+        sched._direct_load_prefix_blocks = {}
         sched._reqs_need_send = {}
         sched._reqs_in_batch = set()
         sched._reqs_not_processed = set()
@@ -870,6 +878,8 @@ def make_nixl_push_scheduler(
     sched._push_registration_deadlines = {}
     sched._finished_request_blocks = {}
     sched._newly_finished_push_blocks = {}
+    sched._chunked_push = False
+    sched._direct_bypass_prefix_tokens = {}
     sched._push_registration_timeout = (
         push_registration_timeout
         if push_registration_timeout is not None

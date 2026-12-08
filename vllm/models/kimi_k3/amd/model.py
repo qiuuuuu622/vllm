@@ -3,7 +3,7 @@
 """Kimi-K3 multimodal model implementation for vLLM."""
 
 from collections.abc import Iterable
-from typing import cast
+from typing import Any, cast
 
 import torch
 from torch import nn
@@ -40,6 +40,7 @@ from vllm.multimodal.inputs import NestedTensors
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.configs.kimi_k3 import KimiK3Config
+from vllm.utils.torch_utils import is_meta_module
 
 from ..common.dsa_cache import packed_dsa_block_size
 from ..common.mm_preprocess import (
@@ -47,6 +48,7 @@ from ..common.mm_preprocess import (
     KimiK3MultiModalProcessor,
     KimiK3ProcessingInfo,
 )
+from ..nvidia.gqa_draft import GQADraftKVCacheGrouping
 from .encoder_cudagraph import KimiK3EncoderCudaGraphMixin
 from .linear import KimiLinearForCausalLM
 
@@ -65,6 +67,7 @@ class KimiK3ForConditionalGeneration(
     SupportsEagle3,
     HasInnerState,
     IsHybrid,
+    GQADraftKVCacheGrouping,
 ):
     """Kimi-K3 model with Kimi-K2.5 vision and KimiLinear text."""
 
@@ -112,7 +115,9 @@ class KimiK3ForConditionalGeneration(
                 input_norm=build_mm_input_norm(vllm_config.model_config),
                 prefix=maybe_prefix(prefix, "vision_tower"),
             )
-            if self._maybe_ignore_quant_config(quant_config) is not None:
+            if is_meta_module(self.vision_tower):
+                pass
+            elif self._maybe_ignore_quant_config(quant_config) is not None:
                 self.vision_tower = self.vision_tower.to(device=self.device)
             else:
                 self.vision_tower = self.vision_tower.to(
@@ -126,9 +131,10 @@ class KimiK3ForConditionalGeneration(
                 quant_config=self._maybe_ignore_quant_config(quant_config),
                 prefix=maybe_prefix(prefix, "mm_projector"),
             )
-            self.mm_projector = self.mm_projector.to(
-                device=self.device, dtype=model_config.dtype
-            )
+            if not is_meta_module(self.mm_projector):
+                self.mm_projector = self.mm_projector.to(
+                    device=self.device, dtype=model_config.dtype
+                )
 
         self.quant_config = quant_config
         with self._mark_language_model(vllm_config):
@@ -226,6 +232,14 @@ class KimiK3ForConditionalGeneration(
 
     def compute_logits(self, hidden_states: torch.Tensor, **kwargs) -> torch.Tensor:
         return self.language_model.compute_logits(hidden_states)
+
+    def compute_logits_local(
+        self, hidden_states: torch.Tensor, **kwargs
+    ) -> torch.Tensor:
+        return self.language_model.compute_logits_local(hidden_states)
+
+    def compute_logits_owned(self, *args: Any) -> torch.Tensor:
+        return self.language_model.compute_logits_owned(*args)
 
     def get_model_state_cls(self) -> type:
         return self.language_model.get_model_state_cls()

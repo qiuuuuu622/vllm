@@ -68,9 +68,7 @@ from cutlass import BFloat16, Float32, Int32, Int64, Uint32
 from cutlass.cute.nvgpu import cpasync, warp
 from cutlass.cute.runtime import make_fake_stream, make_ptr
 
-from vllm.models.common.ops.moe_tail_fusion.primitives import current_cu_stream
-
-from .codecs import (
+from vllm.cute_utils.codecs import (
     e2m1x2_bf16,
     e4m3_bf16x2,
     e4m3x2_bf16,
@@ -79,6 +77,7 @@ from .codecs import (
     load_s32,
     ue8m0_bf16x2,
 )
+from vllm.models.common.ops.moe_tail_fusion.primitives import current_cu_stream
 
 DIM = 512
 ROPE_DIM = 64
@@ -238,7 +237,7 @@ class SparseMlaPartial:
         value_layout = cute.make_layout((1, 8))
         load_q = cute.make_tiled_copy_tv(
             cute.make_copy_atom(
-                cpasync.CopyG2SOp(cache_mode=cpasync.LoadCacheMode.GLOBAL),
+                cpasync.CopyG2SOp(cache_mode=cute.nvgpu.LoadCacheMode.GLOBAL),
                 BFloat16,
                 num_bits_per_copy=128,
             ),
@@ -436,7 +435,7 @@ class SparseMlaPartial:
         head_rows = self.head_rows
         head0 = group * head_rows
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(Storage)
         sQ = storage.q.get_tensor(q_layout)
         sK = storage.k.get_tensor(k_layout)

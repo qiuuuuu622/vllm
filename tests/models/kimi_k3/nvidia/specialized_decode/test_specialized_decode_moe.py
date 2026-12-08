@@ -523,6 +523,75 @@ def test_routed_experts_match_trtllm_gen(tp, batch):
     assert mismatches == 0, f"{mismatches} of {total} expert outputs differ"
 
 
+def test_grouped_experts_identical_rows_across_units():
+    """Dense block scales expose FC1 rounding differences between 8-row units."""
+    from flashinfer import fp4_quantize
+
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+        Mxfp4MoeBackend,
+        convert_weight_to_mxfp4_moe_kernel_format,
+    )
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.moe.experts_runtime import (  # noqa: E501
+        PersistentExperts,
+        scratch,
+    )
+
+    batch, intermediate = 24, 384
+    device = torch.device("cuda", torch.accelerator.current_device_index())
+    gen = torch.Generator(device=device).manual_seed(341094)
+    w13 = torch.randn(2 * intermediate, HIDDEN, generator=gen, device=device)
+    w13 = (w13 * HIDDEN**-0.5).bfloat16()
+    scales = torch.randint(
+        -12, 4, (2 * intermediate, HIDDEN // 32, 1), generator=gen, device=device
+    )
+    w13 = (
+        (w13.view(2 * intermediate, -1, 32) * torch.exp2(scales.float()))
+        .reshape(2 * intermediate, HIDDEN)
+        .bfloat16()
+    )
+    w2 = torch.zeros(HIDDEN, intermediate, device=device, dtype=torch.bfloat16)
+    columns = torch.arange(HIDDEN, device=device)
+    w2[columns, columns % intermediate] = 1
+    one = torch.tensor(1.0, device=device)
+
+    def quantize(weight):
+        q, sf = fp4_quantize(
+            weight, one, 32, sf_use_ue8m0=True, is_sf_swizzled_layout=False
+        )
+        tensors = (
+            q.reshape(weight.shape[0], -1),
+            sf.view(torch.uint8).reshape(weight.shape[0], -1),
+        )
+        return tuple(t.unsqueeze(0).expand(TOPK, -1, -1).contiguous() for t in tensors)
+
+    q13, s13 = quantize(w13)
+    q2, s2 = quantize(w2)
+    q13, q2, s13, s2 = convert_weight_to_mxfp4_moe_kernel_format(
+        Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8,
+        torch.nn.Module(), q13, q2, s13, s2, _cache_permute_indices={},
+    )[:4]  # fmt: skip
+    experts = PersistentExperts(q13.view(torch.uint8), s13, q2.view(torch.uint8), s2)
+    out = torch.empty(batch * TOPK, HIDDEN, device=device, dtype=torch.bfloat16)
+    experts.prepare(batch, scratch(8, device), out)
+    x = torch.zeros(batch, HIDDEN, device=device, dtype=torch.bfloat16)
+    ids = torch.arange(TOPK, device=device, dtype=torch.int32)
+    ids = ids.expand(batch, -1).contiguous()
+    experts.run(x, ids)
+    torch.accelerator.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        experts.run(x, ids)
+    gen.manual_seed(109034 + batch)
+    for _ in range(4):
+        x.copy_(torch.randn(batch, HIDDEN, generator=gen, device=device).bfloat16())
+        x[1:16].copy_(x[:1].expand(15, -1))
+        graph.replay()
+        torch.accelerator.synchronize()
+        assert torch.isfinite(out).all()
+        rows = out.view(batch, TOPK, HIDDEN)[:16].view(torch.int16)
+        assert torch.equal(rows, rows[:1].expand_as(rows))
+
+
 @pytest.mark.parametrize("batch,grid", [(80, 144), (200, 132)])
 def test_wide_experts_on_fewer_ctas_match_trtllm_gen(batch, grid, monkeypatch):
     """The wide engine runs one CTA per SM, at most `WIDE_GRID` (every CTA must be

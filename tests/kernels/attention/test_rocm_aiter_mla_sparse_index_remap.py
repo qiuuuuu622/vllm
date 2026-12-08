@@ -348,6 +348,53 @@ def test_merge_dcp_scores_keeps_padding_out_of_a_short_row():
     assert taken == [5 * stride + 0, 5 * stride + 1, 5 * stride + 2]
 
 
+@pytest.mark.parametrize("rows,k,world_size", [(8, 16, 4), (4, 512, 8)])
+def test_transpose_and_bound_dcp_scores_matches_merge(rows, k, world_size):
+    """Fused transpose + valid-count bound matches reference on mixed short/long rows."""
+    page, stride = 4, 37
+    # Mix empty, short (< k), exact (= k), and long (> k) rows.
+    live_per_row = [
+        0 if i == 0 else (k // 2 if i % 3 == 1 else (k if i % 3 == 2 else 2 * k))
+        for i in range(rows)
+    ]
+    scores, local_indices, token_block_table = _merge_inputs(
+        rows, k, world_size, 16, page, live_per_row, seed=11
+    )
+    gathered = (
+        scores.reshape(rows, world_size, k)
+        .transpose(0, 1)
+        .reshape(world_size * rows, k)
+        .contiguous()
+    )
+    transposed, row_ends = sparse_mod.transpose_and_bound_dcp_scores(
+        gathered, world_size
+    )
+    torch.testing.assert_close(transposed, scores, atol=0, rtol=0)
+    expected_ends = [0 if live <= k else world_size * k for live in live_per_row]
+    assert row_ends.tolist() == expected_ends
+
+    for rank in range(world_size):
+        slots, indptr = sparse_mod.merge_dcp_scores(
+            transposed,
+            local_indices[rank],
+            token_block_table,
+            rank,
+            world_size,
+            page,
+            stride,
+            row_ends=row_ends,
+        )
+        want_indptr, want_slots = _reference_merge(
+            scores, local_indices, token_block_table, rank, page, stride
+        )
+        torch.testing.assert_close(
+            indptr.cpu(), want_indptr, atol=0, rtol=0, check_dtype=False
+        )
+        torch.testing.assert_close(
+            slots[: want_slots.numel()], want_slots, atol=0, rtol=0
+        )
+
+
 @pytest.fixture(autouse=True)
 def _reset_index_epochs():
     # The counter is keyed by id(), and a freed test buffer can hand its id to

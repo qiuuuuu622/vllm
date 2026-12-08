@@ -465,7 +465,9 @@ def _mock_batch_queue_core() -> MagicMock:
     core.batch_queue_size = 2
     core.deferred_step = None
     core._pp_admission = False
+    core._settles_kv_load_steps = False
     core._wait_for_new_request = partial(EngineCore._wait_for_new_request, core)
+    core._settle_oldest_batch = partial(EngineCore._settle_oldest_batch, core)
     return core
 
 

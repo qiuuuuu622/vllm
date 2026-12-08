@@ -632,10 +632,22 @@ void fused_kda_decode(
     torch::stable::Tensor const& state_indices, torch::stable::Tensor& state,
     torch::stable::Tensor& out, std::optional<double> lower_bound,
     std::optional<torch::stable::Tensor> output_gate,
-    std::optional<torch::stable::Tensor> norm_weight, double norm_eps) {
+    std::optional<torch::stable::Tensor> norm_weight, double norm_eps,
+    std::optional<torch::stable::Tensor> query_start_loc,
+    std::optional<torch::stable::Tensor> num_accepted_tokens,
+    std::optional<torch::stable::Tensor> correction_cache,
+    std::optional<torch::stable::Tensor> kg_cache,
+    std::optional<torch::stable::Tensor> record_indices,
+    std::optional<torch::stable::Tensor> pending_commits) {
   using torch::headeronly::ScalarType;
   constexpr int kHeadDim = 128;
   constexpr int kConvWidth = 4;
+
+  STD_TORCH_CHECK(
+      !query_start_loc.has_value() && !num_accepted_tokens.has_value() &&
+          !correction_cache.has_value() && !kg_cache.has_value() &&
+          !record_indices.has_value() && !pending_commits.has_value(),
+      "ROCm fused_kda_decode supports single-token non-speculative decode");
 
   STD_TORCH_CHECK(x.is_cuda() && x.scalar_type() == ScalarType::BFloat16,
                   "x must be a GPU bfloat16 tensor");

@@ -72,6 +72,20 @@ def test_parser_selection_thinking_disabled():
     assert parser._thinking_enabled is False
 
 
+def test_grammar_boundary_only_consumes_exits_completed_in_this_step():
+    from vllm.parser.engine.parser_engine import ReasoningEnd
+
+    parser = KimiK3ReasoningParser(DummyTokenizer())
+    marker = RESPONSE_OPEN_IDS
+    assert parser.find_reasoning_end([99, *marker, *OPEN_IDS]) == ReasoningEnd(
+        len(marker), False
+    )
+    assert parser.find_reasoning_end(marker[1:]) is None
+    assert parser.is_reasoning_end_streaming(marker, marker[-1:])
+    # A shorter marker already in the carry is not a new transition.
+    assert not parser.is_reasoning_end_streaming([*CLOSE_IDS, 99], [99])
+
+
 def test_extract_reasoning_with_xtml_tags():
     parser = KimiK3ReasoningParser(DummyTokenizer())
     request = ChatCompletionRequest(model="test-model", messages=[])
@@ -625,3 +639,53 @@ def test_end_detection_and_token_count_follow_implicit_think_exits():
     # A skipped-channel reply holds no reasoning tokens.
     assert parser.count_reasoning_tokens([*reply, *closer]) == 0
     assert parser.count_reasoning_tokens([*reply, *opener, *reply]) == len(reply)
+
+
+def test_streaming_releases_the_reasoning_text_when_the_think_block_closes():
+    """The scan keeps the text it was taken on alive between calls. Once the
+    think block closes the stream moves on to content, and the parser must not
+    keep the whole reasoning text for the rest of the request."""
+    import gc
+    import weakref
+
+    class Text(str):
+        """A str that can be weakly referenced."""
+
+    parser = KimiK3ReasoningParser(DummyTokenizer())
+    reasoning = Text("step " * 1000)
+    previous = parser.extract_reasoning_streaming("", reasoning, reasoning, [], [], [])
+    assert previous is not None and previous.reasoning == reasoning
+
+    closed = Text(reasoning + THINK_CLOSE + "answer")
+    delta = THINK_CLOSE + "answer"
+    message = parser.extract_reasoning_streaming(reasoning, closed, delta, [], [], [])
+    assert message is not None and message.content == "answer"
+
+    texts = [weakref.ref(reasoning), weakref.ref(closed)]
+    del reasoning, closed
+    gc.collect()
+    assert all(text() is None for text in texts)
+
+
+@pytest.mark.parametrize("copy_previous", [False, True])
+def test_streaming_appends_resume_the_scan_instead_of_rescanning(copy_previous):
+    """Deltas that complete no marker, including half-written ones, are answered
+    from the resumed scan, also when the caller hands back an equal copy of the
+    previous text rather than the very string it was given."""
+    rescans = 0
+
+    class CountingParser(KimiK3ReasoningParser):
+        def _extract_reasoning_from_scratch(self, *args):
+            nonlocal rescans
+            rescans += 1
+            return super()._extract_reasoning_from_scratch(*args)
+
+    parser = CountingParser(DummyTokenizer())
+    previous = ""
+    for delta in ["reasoning step "] * 20 + ["<|clo", "se|>thin", "k step "]:
+        current = previous + delta
+        given = (previous + "x")[:-1] if copy_previous and previous else previous
+        parser.extract_reasoning_streaming(given, current, delta, [], [], [])
+        previous = current
+
+    assert rescans == 0

@@ -309,9 +309,15 @@ def test_memory_profile_bounds_decode_logits_rows(monkeypatch, kv_cache_memory_b
         pass
 
     def profile_run(*, randomize_inputs=False):
+        assert kv_cache_memory_bytes is None
         assert randomize_inputs is True
         # Without the config context, the helper falls back to all 32768
         # batched tokens, which would reserve 128 GiB at 1M context.
+        assert _max_decode_logits_rows(32768) == 16 * (1 + 5)
+        raise Profiled
+
+    def prepare_for_pinned_kv_cache():
+        assert kv_cache_memory_bytes is not None
         assert _max_decode_logits_rows(32768) == 16 * (1 + 5)
         raise Profiled
 
@@ -319,7 +325,11 @@ def test_memory_profile_bounds_decode_logits_rows(monkeypatch, kv_cache_memory_b
         vllm_config=config,
         randomize_dummy_inputs=True,
         cache_config=SimpleNamespace(kv_cache_memory_bytes=kv_cache_memory_bytes),
-        model_runner=SimpleNamespace(profile_run=profile_run, model_memory_usage=0),
+        model_runner=SimpleNamespace(
+            profile_run=profile_run,
+            prepare_for_pinned_kv_cache=prepare_for_pinned_kv_cache,
+            model_memory_usage=0,
+        ),
         init_snapshot=SimpleNamespace(free_memory=2),
         _scoped_allocator_max_split=lambda **kwargs: nullcontext(),
     )
@@ -1216,3 +1226,301 @@ def test_probe_forward_leaves_serving_state(fails):
     assert (error is not None and "injected" in error) == fails
     assert not connector.disabled
     assert not worker.iteration_timer.method_calls
+
+
+@pytest.mark.parametrize("source", ["explicit", "startup_plan", "unpinned"])
+def test_determine_available_memory_pinned_skips_profile_run(
+    monkeypatch: pytest.MonkeyPatch, plan_env, source: str
+):
+    """Explicit `--kv-cache-memory` and startup-plan hits both run lightweight
+    `prepare_for_pinned_kv_cache()` instead of `profile_run()`; unpinned runs
+    keep full `profile_run()` + `memory_profiling()`."""
+    events: list[str] = []
+    pinned_bytes = 50 * GiB_bytes
+    vllm_config = SimpleNamespace(compile_factors=lambda: {"id": "pinned-test"})
+
+    if source == "startup_plan":
+        plan_seed = SimpleNamespace(
+            vllm_config=vllm_config,
+            rank=0,
+            parallel_config=SimpleNamespace(world_size=1),
+            init_snapshot=SimpleNamespace(free_memory=78 * GiB_bytes),
+            cache_config=SimpleNamespace(kv_cache_memory_bytes=None),
+            _pp_transport=None,
+        )
+        maybe_save_startup_plan(plan_seed, pinned_bytes)
+
+    def profile_cudagraph_memory() -> int:
+        events.append("profile_cg")
+        return 0
+
+    worker = SimpleNamespace(
+        vllm_config=vllm_config,
+        rank=0,
+        randomize_dummy_inputs=True,
+        cache_config=SimpleNamespace(
+            kv_cache_memory_bytes=pinned_bytes if source == "explicit" else None,
+            resolved_gpu_memory_utilization=0.9,
+            enable_extensible_kv_cache=False,
+        ),
+        model_config=SimpleNamespace(multimodal_config=None),
+        parallel_config=SimpleNamespace(world_size=1),
+        init_snapshot=SimpleNamespace(
+            free_memory=78 * GiB_bytes, total_memory=80 * GiB_bytes
+        ),
+        requested_memory=72 * GiB_bytes,
+        _pp_transport=None,
+        _scoped_allocator_max_split=lambda **kwargs: nullcontext(),
+        model_runner=SimpleNamespace(
+            model_memory_usage=0,
+            prepare_for_pinned_kv_cache=lambda: events.append("prepare_pinned"),
+            profile_run=lambda **kwargs: events.append(
+                f"profile_run:{kwargs.get('randomize_inputs')}"
+            ),
+            profile_cudagraph_memory=profile_cudagraph_memory,
+        ),
+    )
+
+    profile_result = SimpleNamespace(
+        after_profile=SimpleNamespace(free_memory=60 * GiB_bytes),
+        total_consumed=18 * GiB_bytes,
+        non_kv_cache_memory=18 * GiB_bytes,
+        transient_peak_headroom=0,
+    )
+
+    def fake_memory_profiling(*args, **kwargs):
+        events.append("memory_profiling")
+        return nullcontext(profile_result)
+
+    monkeypatch.setattr(gpu_worker, "memory_profiling", fake_memory_profiling)
+    monkeypatch.setattr(gpu_worker.current_platform, "is_cuda_alike", lambda: False)
+
+    available = gpu_worker.Worker.determine_available_memory(worker)
+
+    if source in ("explicit", "startup_plan"):
+        assert available == pinned_bytes
+        assert events == ["prepare_pinned"]
+    else:
+        assert available == 54 * GiB_bytes
+        assert events == ["memory_profiling", "profile_run:True"]
+
+
+@pytest.mark.parametrize(
+    (
+        "kv_cache_memory_bytes",
+        "comp_mode",
+        "has_compiled",
+        "cudagraph_mode",
+        "cg_capture_sizes",
+        "compile_ranges",
+        "enforce_eager",
+        "needs_capture",
+        "is_pooling",
+        "expected_events",
+    ),
+    [
+        # Pinned + eager-mode + CUDA graphs: kernel_warmup runs FIRST, then one
+        # attention-free max-token workspace pass before capture_model locks
+        # WorkspaceManager, then capture_model and post-capture sampler warmup.
+        (
+            1024,
+            gpu_worker.CompilationMode.NONE,
+            False,
+            gpu_worker.CUDAGraphMode.FULL_DECODE_ONLY,
+            [1, 2, 4],
+            [],
+            False,
+            True,
+            False,
+            [
+                "kernel_warmup",
+                "dummy:16384:skip_attn=True:is_profile=True:cfg=True",
+                "capture_model",
+                "dummy:64:skip_attn=False:is_profile=False:cfg=False",
+                "sampler",
+            ],
+        ),
+        # Pinned + enforce_eager=True: capture_model never locks WorkspaceManager,
+        # so no max_num_batched_tokens dummy pass runs at all.
+        (
+            1024,
+            gpu_worker.CompilationMode.NONE,
+            False,
+            gpu_worker.CUDAGraphMode.NONE,
+            [],
+            [],
+            True,
+            False,
+            False,
+            [
+                "kernel_warmup",
+                "dummy:64:skip_attn=False:is_profile=False:cfg=False",
+                "sampler",
+            ],
+        ),
+        # Pinned + VLLM_COMPILE + cudagraph_mode=NONE + enable_jit_warmup=False
+        # (even for pooling models): max_num_batched_tokens is added to
+        # warmup_sizes so torch.compile never defers to the first live request.
+        (
+            1024,
+            gpu_worker.CompilationMode.VLLM_COMPILE,
+            True,
+            gpu_worker.CUDAGraphMode.NONE,
+            [],
+            [],
+            False,
+            False,
+            True,
+            [
+                "dummy:16384:skip_attn=False:is_profile=False:cfg=True",
+                "kernel_warmup",
+                "capture_model",
+            ],
+        ),
+        # Pinned + VLLM_COMPILE + PIECEWISE where cg_capture_sizes covers all
+        # compile_ranges: still compiles before kernel_warmup (outside
+        # flashinfer_autotune) and sizes WorkspaceManager before capture_model.
+        (
+            1024,
+            gpu_worker.CompilationMode.VLLM_COMPILE,
+            True,
+            gpu_worker.CUDAGraphMode.PIECEWISE,
+            [1, 2, 4],
+            [range(1, 16385)],
+            False,
+            True,
+            False,
+            [
+                "dummy:16384:skip_attn=False:is_profile=False:cfg=True",
+                "kernel_warmup",
+                "dummy:16384:skip_attn=True:is_profile=True:cfg=True",
+                "capture_model",
+                "dummy:64:skip_attn=False:is_profile=False:cfg=False",
+                "sampler",
+            ],
+        ),
+        # Unpinned + NONE + CUDA graphs: profile_run already ran, so no
+        # deferred workspace-sizing dummy pass runs after kernel_warmup.
+        (
+            None,
+            gpu_worker.CompilationMode.NONE,
+            False,
+            gpu_worker.CUDAGraphMode.FULL_DECODE_ONLY,
+            [1, 2, 4],
+            [],
+            False,
+            True,
+            False,
+            [
+                "kernel_warmup",
+                "capture_model",
+                "dummy:64:skip_attn=False:is_profile=False:cfg=False",
+                "sampler",
+            ],
+        ),
+    ],
+    ids=[
+        "pinned-none-cudagraph",
+        "pinned-none-eager",
+        "pinned-vllm-compile-no-cg-pooling",
+        "pinned-vllm-compile-piecewise-covered",
+        "unpinned-none-cudagraph",
+    ],
+)
+def test_compile_or_warm_up_model_pinned_kv_cache(
+    monkeypatch: pytest.MonkeyPatch,
+    kv_cache_memory_bytes,
+    comp_mode,
+    has_compiled,
+    cudagraph_mode,
+    cg_capture_sizes,
+    compile_ranges,
+    enforce_eager,
+    needs_capture,
+    is_pooling,
+    expected_events,
+):
+    """Verify pinned-KV warmup ordering, workspace sizing, and VLLM_COMPILE
+    guarantees in `_compile_or_warm_up_model()`."""
+    from vllm.config import get_current_vllm_config_or_none
+
+    events: list[str] = []
+    monkeypatch.setattr(
+        gpu_worker, "get_pp_group", lambda: SimpleNamespace(is_last_rank=True)
+    )
+    monkeypatch.setattr(
+        gpu_worker, "has_compiled_submodule", lambda model: has_compiled
+    )
+    monkeypatch.setattr(
+        gpu_worker, "kernel_warmup", lambda worker: events.append("kernel_warmup")
+    )
+    monkeypatch.setattr(gpu_worker, "freeze_gc_heap", lambda: None)
+    monkeypatch.setattr(gpu_worker, "set_random_seed", lambda *args: None)
+    monkeypatch.setattr(gpu_worker, "log_cute_dsl_cache_stats", lambda: None)
+    monkeypatch.setattr(gpu_worker, "enable_gpu_sync_check", lambda: None)
+    monkeypatch.setattr(gpu_worker, "maybe_attach_gc_debug_callback", lambda: None)
+
+    compilation_config = SimpleNamespace(
+        mode=comp_mode,
+        backend="eager",
+        compile_sizes=[],
+        cudagraph_mode=cudagraph_mode,
+        cudagraph_capture_sizes=cg_capture_sizes,
+        get_compile_ranges=lambda: compile_ranges,
+        compilation_time=0.0,
+        encoder_compilation_time=0.0,
+    )
+    vllm_config = SimpleNamespace(
+        compilation_config=compilation_config,
+        kernel_config=SimpleNamespace(enable_jit_warmup=False),
+    )
+
+    def dummy_run(
+        num_tokens,
+        *,
+        skip_attn=False,
+        skip_eplb=False,
+        is_profile=False,
+        **kwargs,
+    ):
+        assert skip_eplb is True
+        has_cfg = get_current_vllm_config_or_none() is vllm_config
+        events.append(
+            f"dummy:{num_tokens}:skip_attn={skip_attn}:is_profile={is_profile}:cfg={has_cfg}"
+        )
+        return None, torch.zeros(num_tokens)
+
+    def capture_model() -> int:
+        events.append("capture_model")
+        return 0
+
+    worker = SimpleNamespace(
+        vllm_config=vllm_config,
+        randomize_dummy_inputs=True,
+        cache_config=SimpleNamespace(
+            enable_extensible_kv_cache=False,
+            kv_cache_memory_bytes=kv_cache_memory_bytes,
+        ),
+        model_config=SimpleNamespace(enforce_eager=enforce_eager, seed=0),
+        parallel_config=SimpleNamespace(data_parallel_index=0),
+        scheduler_config=SimpleNamespace(max_num_seqs=64, max_num_batched_tokens=16384),
+        compilation_config=compilation_config,
+        gc_controller=SimpleNamespace(freeze_enabled=False),
+        model_runner=SimpleNamespace(
+            is_pooling_model=is_pooling,
+            get_model=lambda: object(),
+            maybe_remove_all_loras=lambda lora_config: None,
+            lora_config=None,
+            needs_cudagraph_capture=lambda: needs_capture,
+            capture_model=capture_model,
+            _dummy_run=dummy_run,
+            _dummy_sampler_run=lambda hidden_states: events.append("sampler"),
+        ),
+        _get_cudagraph_capture_context=lambda: nullcontext(),
+        _maybe_activate_jit_monitor=lambda: None,
+    )
+
+    gpu_worker.Worker._compile_or_warm_up_model(worker)
+
+    assert events == expected_events
+    assert get_current_vllm_config_or_none() is None

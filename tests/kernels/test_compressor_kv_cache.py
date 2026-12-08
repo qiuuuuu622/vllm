@@ -273,9 +273,8 @@ def test_dspark_context_kv_matches_query_insert(
 
 @pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA/ROCm only")
 @pytest.mark.parametrize("kv_mxfp8", [False, True])
-def test_v41_pcp_swa_cache_matches_non_pcp_writer(kv_mxfp8, monkeypatch):
+def test_v41_pcp_swa_cache_matches_non_pcp_writer(kv_mxfp8):
     """PCP SWA writes must preserve the established CUDA cache bytes."""
-    from vllm.models.deepseek_v41 import attention as attention_module
     from vllm.models.deepseek_v41.attention import DeepseekV4Attention
 
     torch.manual_seed(43)
@@ -328,13 +327,6 @@ def test_v41_pcp_swa_cache_matches_non_pcp_writer(kv_mxfp8, monkeypatch):
         kv_mxfp8,
     )
 
-    monkeypatch.setattr(
-        attention_module,
-        "get_pcp_group",
-        lambda: SimpleNamespace(
-            all_gather=lambda tensor, dim: torch.cat((tensor, remote_kv), dim=dim)
-        ),
-    )
     metadata = SimpleNamespace(
         slot_mapping=torch.full(
             (num_local_tokens,), -1, dtype=torch.int64, device="cuda"
@@ -342,10 +334,14 @@ def test_v41_pcp_swa_cache_matches_non_pcp_writer(kv_mxfp8, monkeypatch):
         cache_slot_mapping=cache_slots,
         cache_positions=cache_positions,
         block_size=block_size,
+        token_parallel_rows=None,
     )
     attention = SimpleNamespace(
         akr=None,
         use_pcp=True,
+        cp_group=SimpleNamespace(
+            all_gather=lambda tensor, dim: torch.cat((tensor, remote_kv), dim=dim)
+        ),
         swa_cache_layer=SimpleNamespace(
             prefix="swa", kv_cache=cache, block_size=block_size
         ),
@@ -1317,8 +1313,11 @@ def test_v41_compressor_metadata_maps_tokens_to_their_ring():
 
 
 @pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="Triton kernel")
+@pytest.mark.parametrize("row_bytes", [584, 528])
 @pytest.mark.parametrize("compress_ratio", [1, 2])
-def test_v41_compressor_inserts_main_cache_in_compression_launch(compress_ratio):
+def test_v41_compressor_inserts_main_cache_in_compression_launch(
+    compress_ratio, row_bytes
+):
     from vllm.forward_context import ForwardContext, override_forward_context
     from vllm.models.deepseek_v41.compressor import (
         CompressorMetadata,
@@ -1358,7 +1357,7 @@ def test_v41_compressor_inserts_main_cache_in_compression_launch(compress_ratio)
     norm = torch.randn(512, dtype=torch.bfloat16, device=device)
     angles = torch.randn(max(starts) + max(lengths), 32, device=device) * 3
     rotary = SimpleNamespace(cos_sin_cache=torch.cat((angles.cos(), angles.sin()), -1))
-    cache_stride = math.ceil(cache_block * 584 / 576) * 576
+    cache_stride = math.ceil(cache_block * row_bytes / 576) * 576
     state = torch.randn(num_reqs + 1, capacity, 1024, device=device)
     cache = torch.randint(
         256, (2 * num_reqs, cache_stride), dtype=torch.uint8, device=device
@@ -1380,6 +1379,8 @@ def test_v41_compressor_inserts_main_cache_in_compression_launch(compress_ratio)
             rms_norm_eps=1e-6,
             norm=SimpleNamespace(weight=norm),
             pcp_size=1,
+            pcp_rank=0,
+            cp_group=None,
             k_cache_prefix="k_cache",
             state_cache=SimpleNamespace(prefix="state", kv_cache=state_cache)
             if compress_ratio == 2
@@ -1387,7 +1388,8 @@ def test_v41_compressor_inserts_main_cache_in_compression_launch(compress_ratio)
             _static_forward_context={
                 "k_cache": SimpleNamespace(
                     kv_cache=kv_cache.as_strided(
-                        (2 * num_reqs, cache_block, 584), (cache_stride, 584, 1)
+                        (2 * num_reqs, cache_block, row_bytes),
+                        (cache_stride, row_bytes, 1),
                     )
                 )
             },
@@ -1445,6 +1447,8 @@ def test_v41_compressor_plain_row_cache_keeps_insert_cache(compress_ratio, cache
             weight=torch.ones(512, dtype=torch.bfloat16, device=device)
         ),
         pcp_size=1,
+        pcp_rank=0,
+        cp_group=None,
         k_cache_prefix="k_cache",
         state_cache=SimpleNamespace(
             prefix="state", kv_cache=torch.randn(2, 8, 1024, device=device)
@@ -1478,10 +1482,9 @@ def test_v41_compressor_plain_row_cache_keeps_insert_cache(compress_ratio, cache
     assert not main_cache.view(torch.uint8).any()
 
 
-def test_v41_pcp_compressor_latent_is_gathered_for_cache_writes(monkeypatch):
+def test_v41_pcp_compressor_latent_is_gathered_for_cache_writes():
     """PCP compresses locally and publishes the gathered latent to both caches."""
     from vllm.forward_context import ForwardContext, override_forward_context
-    from vllm.models.deepseek_v41 import attention as attention_module
     from vllm.models.deepseek_v41.attention import DeepseekV4Attention
 
     local_latent = torch.arange(8, dtype=torch.float32).view(2, 4)
@@ -1499,16 +1502,12 @@ def test_v41_pcp_compressor_latent_is_gathered_for_cache_writes(monkeypatch):
         observed["indexer"] = (latent, kwargs)
         return None, None, None
 
-    monkeypatch.setattr(
-        attention_module,
-        "get_pcp_group",
-        lambda: SimpleNamespace(
-            all_gather=lambda tensor, dim: torch.cat((tensor, tensor + 10), dim=dim)
-        ),
-    )
     metadata = {"swa": SimpleNamespace(cache_positions=cache_positions)}
     attention = SimpleNamespace(
         use_pcp=True,
+        cp_group=SimpleNamespace(
+            all_gather=lambda tensor, dim: torch.cat((tensor, tensor + 10), dim=dim)
+        ),
         compressor=Compressor(),
         indexer=prepare_indexer,
         aux_stream_list=None,
@@ -1519,7 +1518,8 @@ def test_v41_pcp_compressor_latent_is_gathered_for_cache_writes(monkeypatch):
         n_local_heads=1,
         head_dim=4,
         _wq_b_proj=lambda qr, scale: qr,
-        _fused_qnorm_rope_kv_insert=lambda q, kv, pos, meta: q,
+        _token_parallel_export_rows=lambda metadata: None,
+        _fused_qnorm_rope_kv_insert=lambda q, kv, pos, meta, window_kv=None: q,
         _sparse_indexer_and_attn=lambda *args: None,
     )
     rows = torch.zeros(2, 4)
@@ -1578,7 +1578,7 @@ def test_v41_attention_joins_cache_writes_before_consumption(use_aux, use_graph)
     context = ForwardContext({}, metadata, {})
     compressor = DeepseekCompressor.__new__(DeepseekCompressor)
     torch.nn.Module.__init__(compressor)
-    compressor.pcp_size = 1
+    compressor.pcp_size, compressor.pcp_rank, compressor.cp_group = 1, 0, None
     compressor.head_dim, compressor.rope_head_dim, compressor.compress_ratio = (
         512,
         64,
@@ -1624,7 +1624,8 @@ def test_v41_attention_joins_cache_writes_before_consumption(use_aux, use_graph)
         n_local_heads=1,
         head_dim=512,
         _wq_b_proj=lambda qr, scale: qr.clone(),
-        _fused_qnorm_rope_kv_insert=lambda q, kv, pos, meta: q,
+        _token_parallel_export_rows=lambda metadata: None,
+        _fused_qnorm_rope_kv_insert=lambda q, kv, pos, meta, window_kv=None: q,
         _sparse_indexer_and_attn=observe,
     )
 
@@ -1685,7 +1686,6 @@ def test_v41_pcp_ring_links_match_request_positions(
     pcp_size, lengths, prefilling, starts, monkeypatch
 ):
     """Cross-chunk predecessors and open ring writes must belong to the request."""
-    from vllm.models.deepseek_v41 import compressor as compressor_module
     from vllm.models.deepseek_v41.compressor import (
         CompressorMetadata,
         CompressorMetadataBuilder,
@@ -1742,14 +1742,10 @@ def test_v41_pcp_ring_links_match_request_positions(
         contributed_keys.append(tensor.clone())
         return keys
 
-    monkeypatch.setattr(
-        compressor_module,
-        "get_pcp_group",
-        lambda: SimpleNamespace(all_gather=all_gather),
-    )
     builder = SimpleNamespace(
         capacity=capacity,
         tail_size=1,
+        cp_group=SimpleNamespace(all_gather=all_gather),
         device=torch.device("cpu"),
         vllm_config=SimpleNamespace(
             scheduler_config=SimpleNamespace(max_num_seqs=len(lengths))
@@ -1818,7 +1814,6 @@ def test_v41_pcp_compressor_preserves_pairs_and_decode_state(
 ):
     """Cross-rank pairs and rejection rollback preserve the reference latents."""
     from vllm.forward_context import ForwardContext, override_forward_context
-    from vllm.models.deepseek_v41 import compressor as compressor_module
     from vllm.models.deepseek_v41.common.ops.fused_compress_quant_cache import (
         fused_save_compress_norm,
     )
@@ -1947,15 +1942,14 @@ def test_v41_pcp_compressor_preserves_pairs_and_decode_state(
             monkeypatch,
         )
         gathered_rows = torch.cat([r.raw[r.metadata.gather_tokens] for r in ranks])
-        monkeypatch.setattr(
-            compressor_module,
-            "get_pcp_group",
-            lambda rows=gathered_rows: SimpleNamespace(all_gather=lambda t, dim: rows),
-        )
         for rank, local in enumerate(ranks):
             compressor = SimpleNamespace(
                 akr=None,
                 pcp_size=pcp_size,
+                pcp_rank=rank,
+                cp_group=SimpleNamespace(
+                    all_gather=lambda t, dim, rows=gathered_rows: rows
+                ),
                 head_dim=512,
                 compress_ratio=2,
                 rms_norm_eps=1e-20,

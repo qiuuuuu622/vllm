@@ -9,6 +9,7 @@ from torch import nn
 
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import get_pcp_group
+from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -117,6 +118,7 @@ class CompressorMetadataBuilder(AttentionMetadataBuilder):
         assert isinstance(self.kv_cache_spec, AttentionSpec)
         self.capacity = self.kv_cache_spec.block_size
         self.pcp_size = self.vllm_config.parallel_config.prefill_context_parallel_size
+        self.cp_group = get_pcp_group() if self.pcp_size > 1 else None
         max_num_batched_tokens = (
             self.vllm_config.scheduler_config.max_num_batched_tokens
         )
@@ -131,11 +133,18 @@ class CompressorMetadataBuilder(AttentionMetadataBuilder):
         # the latest open row to complete the next ratio-2 pair.
         self.tail_size = self.capacity if self.vllm_config.speculative_config else 1
 
+    def set_token_parallel_group(self, group: GroupCoordinator) -> None:
+        """Pool this rank's token shard and link groups split across shards."""
+        self.pcp_size = group.world_size
+        self.cp_group = group
+
     def build(
         self,
         common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
+        pcp_all_keys: torch.Tensor | None = None,
+        pcp_num_rows: int | None = None,
     ) -> CompressorMetadata:
         num_tokens = common_attn_metadata.slot_mapping.numel() // self.pcp_size
         positions = common_attn_metadata.positions
@@ -162,20 +171,40 @@ class CompressorMetadataBuilder(AttentionMetadataBuilder):
             token_to_req_indices=token_to_req_indices,
         )
         if self.pcp_size > 1:
-            self._link_pcp_chunks(metadata, common_attn_metadata.num_reqs, positions)
+            self._link_pcp_chunks(
+                metadata,
+                common_attn_metadata.num_reqs,
+                positions,
+                all_keys=pcp_all_keys,
+                num_rows=pcp_num_rows,
+            )
         return metadata
 
     def _link_pcp_chunks(
-        self, metadata: CompressorMetadata, num_reqs: int, positions: torch.Tensor
+        self,
+        metadata: CompressorMetadata,
+        num_reqs: int,
+        positions: torch.Tensor,
+        *,
+        all_keys: torch.Tensor | None = None,
+        num_rows: int | None = None,
     ) -> None:
         """Link ratio-2 groups split across PCP chunks and pick the ring writes.
 
         Gather chunk tails to find predecessors and the newest ring rows. With
         speculative decoding, retain a full ring so rejected tokens can roll back.
+        When the caller holds every rank's keys and uniform row count (token
+        parallel), `all_keys` and `num_rows` skip the key all-gather and size
+        the runtime tail gather tightly to the batch.
         """
         num_tokens = metadata.slot_mapping.numel()
         # Equal on every rank, so the gathers line up.
-        num_rows = min(num_tokens, 2 * self.vllm_config.scheduler_config.max_num_seqs)
+        max_rows = (
+            2 * self.vllm_config.scheduler_config.max_num_seqs
+            if num_rows is None
+            else num_rows
+        )
+        num_rows = min(num_tokens, max_rows)
         num_reqs = min(num_reqs, num_rows)
         query_start_loc = metadata.query_start_loc.long()
         starts = query_start_loc[:num_reqs].clamp(max=num_tokens - 1)
@@ -192,12 +221,18 @@ class CompressorMetadataBuilder(AttentionMetadataBuilder):
             (num_rows, self.tail_size), dtype=torch.int64, device=self.device
         )
         gather_tokens[:num_reqs] = tokens
-        local_keys = torch.full_like(gather_tokens, -1)
-        local_keys[:num_reqs] = key(
-            torch.where(valid, metadata.slot_mapping[tokens], -1), positions[tokens]
-        )
-        local_keys = local_keys.flatten()
-        sorted_keys, order = get_pcp_group().all_gather(local_keys, dim=0).sort()
+        if all_keys is None:
+            local_keys = torch.full_like(gather_tokens, -1)
+            local_keys[:num_reqs] = key(
+                torch.where(valid, metadata.slot_mapping[tokens], -1),
+                positions[tokens],
+            )
+            local_keys = local_keys.flatten()
+            assert self.cp_group is not None
+            all_keys = self.cp_group.all_gather(local_keys, dim=0)
+        else:
+            assert all_keys.numel() == self.pcp_size * num_rows * self.tail_size
+        sorted_keys, order = all_keys.sort()
 
         blocks, sorted_positions = sorted_keys >> 32, sorted_keys & 0xFFFFFFFF
         if self.tail_size > 1:
@@ -312,7 +347,8 @@ class DeepseekCompressor(nn.Module):
         self.prefix = prefix
         self.k_cache_prefix = k_cache_prefix
         self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
-        self.pcp_rank = get_pcp_group().rank_in_group if self.pcp_size > 1 else 0
+        self.cp_group = get_pcp_group() if self.pcp_size > 1 else None
+        self.pcp_rank = self.cp_group.rank_in_group if self.cp_group else 0
         # Ratio 1 pools single tokens, so the checkpoint carries no gate.
         self.has_gate = compress_ratio > 1
 
@@ -355,6 +391,34 @@ class DeepseekCompressor(nn.Module):
             vllm_config.compilation_config.static_forward_context
         )
 
+    def set_token_parallel_group(self, group: GroupCoordinator | None) -> None:
+        """Pool this rank's token shard; close groups split across shards. None
+        pools every row."""
+        self.pcp_size = 1 if group is None else group.world_size
+        self.pcp_rank = 0 if group is None else group.rank_in_group
+        self.cp_group = group
+
+    def local_prev_rows(self, kv_score: torch.Tensor) -> torch.Tensor | None:
+        """Select this rank's chunk-tail rows for ratio-2 state linking."""
+        if self.state_cache is None or self.pcp_size <= 1:
+            return None
+        attn_metadata = get_forward_context().attn_metadata
+        if not isinstance(attn_metadata, dict):
+            return None
+        state_metadata = cast(
+            CompressorMetadata, attn_metadata[self.state_cache.prefix]
+        )
+        assert state_metadata.gather_tokens is not None
+        return kv_score[state_metadata.gather_tokens]
+
+    def gather_prev_rows(self, kv_score: torch.Tensor) -> torch.Tensor | None:
+        """Gather PCP/token-parallel chunk tails for ratio-2 state linking."""
+        local_rows = self.local_prev_rows(kv_score)
+        if local_rows is None:
+            return None
+        assert self.cp_group is not None
+        return self.cp_group.all_gather(local_rows, dim=0)
+
     def forward(
         self,
         # [num_tokens, (2 if has_gate else 1) * self.head_dim]
@@ -362,12 +426,15 @@ class DeepseekCompressor(nn.Module):
         # [num_tokens]
         positions: torch.Tensor,
         rotary_emb: RotaryEmbedding | None = None,
+        group: GroupCoordinator | None = None,
+        prev_rows: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         """Save states and return the BF16 latent for cache insertion and indexing.
 
         Only valid group-boundary rows are written. Under PCP each rank pools
         its own rows and gathers chunk tails to close cross-rank groups and
-        keep every rank's rollback ring equal.
+        keep every rank's rollback ring equal. `group` makes this call's rows
+        a shard of it, without state (ratio 1).
         """
         attn_metadata = get_forward_context().attn_metadata
         if not isinstance(attn_metadata, dict):
@@ -379,13 +446,19 @@ class DeepseekCompressor(nn.Module):
             # launch saves the state and inserts the main and indexer keys
             if akr_attn.compress_insert(self, kv_score, positions, attn_metadata):
                 return None
+        pcp_size, pcp_rank = self.pcp_size, self.pcp_rank
+        if group is not None:
+            assert self.state_cache is None
+            pcp_size, pcp_rank = group.world_size, group.rank_in_group
 
-        prev_rows = prev_row_indices = ring_write_slots = None
+        prev_row_indices = ring_write_slots = None
         if self.state_cache is None:
+            prev_rows = None
             state_cache = query_start_loc = token_to_req_indices = None
             slot_mapping = cast(Any, attn_metadata[self.k_cache_prefix]).slot_mapping
-            if self.pcp_size > 1:
-                slot_mapping = slot_mapping.chunk(self.pcp_size)[self.pcp_rank]
+            if pcp_size > 1:
+                start = pcp_rank * kv_score.shape[0]
+                slot_mapping = slot_mapping[start : start + kv_score.shape[0]]
         else:
             state_metadata = cast(
                 CompressorMetadata, attn_metadata[self.state_cache.prefix]
@@ -395,18 +468,18 @@ class DeepseekCompressor(nn.Module):
             query_start_loc = state_metadata.query_start_loc
             token_to_req_indices = state_metadata.token_to_req_indices
             if self.pcp_size > 1:
-                assert state_metadata.gather_tokens is not None
-                prev_rows = get_pcp_group().all_gather(
-                    kv_score[state_metadata.gather_tokens], dim=0
-                )
+                if prev_rows is None:
+                    prev_rows = self.gather_prev_rows(kv_score)
                 prev_row_indices = state_metadata.prev_row_indices
                 ring_write_slots = state_metadata.ring_write_slots
+            else:
+                prev_rows = None
 
         kv_cache = kv_slot_mapping = cos_sin_cache = None
-        if rotary_emb is not None and self.pcp_size == 1:
+        if rotary_emb is not None and pcp_size == 1:
             main_cache = self._static_forward_context[self.k_cache_prefix].kv_cache
             main_slots = cast(Any, attn_metadata[self.k_cache_prefix]).slot_mapping
-            if main_cache.dtype == torch.uint8 and main_cache.shape[-1] == 584:
+            if main_cache.dtype == torch.uint8 and main_cache.shape[-1] in (584, 528):
                 kv_cache, kv_slot_mapping = main_cache, main_slots
                 cos_sin_cache = rotary_emb.cos_sin_cache
 

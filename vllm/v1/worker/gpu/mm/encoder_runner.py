@@ -248,9 +248,16 @@ class EncoderRunner:
         prefill_lens: np.ndarray,
         num_computed_tokens: np.ndarray,
         draft_lookahead: int = 0,
+        min_positions: np.ndarray | None = None,
     ) -> tuple[list[torch.Tensor], torch.Tensor]:
         if draft_lookahead:
             num_computed_tokens = num_computed_tokens + draft_lookahead
+
+        effective_start = (
+            np.maximum(num_computed_tokens, min_positions)
+            if min_positions is not None
+            else num_computed_tokens
+        )
 
         is_mm_embed = torch.zeros(
             total_num_scheduled_tokens,
@@ -263,13 +270,14 @@ class EncoderRunner:
         exclude_embeddings: list[bool] | None = None
         if not self.is_realtime:
             # Non-realtime models only have media embeddings within the prompt.
-            is_decode = num_computed_tokens >= prefill_lens
+            is_decode = effective_start >= prefill_lens
             if is_decode.all():
-                # All decode requests, so no need to gather any embeddings.
+                # All decode (or boundary-skipped) requests, so no need to gather.
                 return [], is_mm_embed
             exclude_embeddings = is_decode.tolist()
 
-        query_start = num_computed_tokens.tolist()
+        raw_query_start = num_computed_tokens.tolist()
+        mm_query_start = effective_start.tolist()
         query_end = (num_computed_tokens + num_scheduled_tokens).tolist()
 
         mm_embeds: list[torch.Tensor] = []
@@ -277,15 +285,17 @@ class EncoderRunner:
             if exclude_embeddings is not None and exclude_embeddings[i]:
                 continue
 
-            cur_query_start = query_start[i]
+            cur_raw_start = raw_query_start[i]
+            cur_mm_start = mm_query_start[i]
             cur_query_end = query_end[i]
-            # An idle PCP rank can retain a request with no local tokens.
-            if cur_query_start == cur_query_end:
+            # An idle PCP rank can retain a request with no local tokens, or
+            # all scheduled tokens for this request may fall below min_positions.
+            if cur_mm_start >= cur_query_end:
                 continue
 
             mm_features = self.encoder_cache.mm_features[req_id]
             lo, hi = get_mm_features_in_window(
-                mm_features, start=cur_query_start, end=cur_query_end
+                mm_features, start=cur_mm_start, end=cur_query_end
             )
             for idx in range(lo, hi):
                 mm_feature = mm_features[idx]
@@ -293,7 +303,7 @@ class EncoderRunner:
                 start_pos = pos_info.offset
                 num_encoder_tokens = pos_info.length
 
-                start_idx = max(cur_query_start - start_pos, 0)
+                start_idx = max(cur_mm_start - start_pos, 0)
                 end_idx = min(cur_query_end - start_pos, num_encoder_tokens)
                 assert start_idx < end_idx
                 curr_embeds_start, curr_embeds_end = (
@@ -320,7 +330,7 @@ class EncoderRunner:
                 else:
                     mm_embeds_item = encoder_output[start_idx:end_idx]
 
-                req_start_pos = int(query_start_loc[i]) + start_pos - cur_query_start
+                req_start_pos = int(query_start_loc[i]) + start_pos - cur_raw_start
                 # Attach modality and placement for the Omni interleaved merge.
                 set_mm_embedding_modality(
                     mm_embeds_item,

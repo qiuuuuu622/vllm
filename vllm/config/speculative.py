@@ -13,7 +13,7 @@ from pydantic import Field, SkipValidation, field_validator, model_validator
 from vllm.config import LoadConfig
 from vllm.config.cache import CacheDType
 from vllm.config.kernel import MoEBackend, validate_moe_backend
-from vllm.config.model import HfOverrides, ModelConfig
+from vllm.config.model import HfOverrides, ModelConfig, ModelDType
 from vllm.config.parallel import ParallelConfig
 from vllm.config.utils import (
     CompileFactors,
@@ -131,6 +131,7 @@ _METHOD_SPECIFIC_OPTIONS = (
     "index_share_for_mtp_iteration",
     "xpress_topc",
     "speculator_options",
+    "dtype",
 )
 
 # RoPE types for which get_rope uses max_position_embeddings only to size the
@@ -514,6 +515,14 @@ class SpeculativeConfig:
     """KV cache dtype for the draft model. When `None`, the draft inherits the
     target model's `--kv-cache-dtype`. Custom dtypes registered by platform
     backends are accepted."""
+    dtype: ModelDType | None = None
+    """Data type of the draft model's weights and activations. When `None`, the
+    draft runs in the target model's `--dtype`; `"auto"` uses the draft
+    checkpoint's own dtype. Useful when the draft must not be cast to the
+    target's dtype, e.g. a bfloat16-trained DFlash2 draft, whose activations
+    overflow in float16, next to a float16 target. Only supported by the DFlash
+    drafters. Unless `kv_cache_dtype` is set, the draft's KV cache follows this
+    dtype."""
     max_model_len: int | None = Field(default=None, ge=1)
     """The maximum model length of the draft model. Used when testing the
     ability to skip speculation for some sequences."""
@@ -531,8 +540,8 @@ class SpeculativeConfig:
 
     # Advanced control
     draft_lm_head_quantization: Literal["fp8", "nvfp4"] | None = None
-    """Quantize the drafter's copy of a target lm_head it shares (EAGLE, MTP
-    and DeepSeek-V4/V4.1 DSpark), or, with "fp8", the Muse Spark DSpark
+    """Quantize the drafter's copy of a target lm_head it shares (EAGLE, MTP,
+    DFlash and DeepSeek-V4/V4.1 DSpark), or, with "fp8", the Muse Spark DSpark
     drafter's own lm_head and Markov head on ROCm. "fp8" uses per-row weight
     and per-token activation scales on the platform's FP8 linear kernel; "nvfp4" is
     weight-only on the platform's W4A16 kernel. The target verifies with its
@@ -567,8 +576,41 @@ class SpeculativeConfig:
     """Batch-size schedule used to dynamically choose speculative-token count.
 
     Each entry is `(range_start, range_end, num_speculative_tokens)` with an
-    inclusive batch-size range.
+    inclusive range of running-request counts.
     """
+
+    dynamic_speculative_tokens: bool = False
+    """Enable adaptive speculative decoding depth controlled by active batch
+    size and an EMA of recent acceptance rate. The configured
+    `num_speculative_tokens` remains the static upper bound for KV/slot
+    allocation and CUDA Graph capture."""
+
+    min_speculative_tokens: int = Field(default=1, ge=1)
+    """Lower bound `min_k` for adaptive speculative decoding depth."""
+
+    dynamic_spec_batch_thresholds: list[tuple[int, int]] | None = None
+    """Optional `(batch_size_threshold, max_k)` pairs capping speculative depth
+    once the active batch size reaches each threshold."""
+
+    dynamic_spec_ema_alpha: float = Field(default=0.2, gt=0.0, le=1.0)
+    """EMA smoothing factor for tracking recent draft acceptance rate."""
+
+    dynamic_spec_cooldown_steps: int = Field(default=4, ge=0)
+    """Minimum scheduler steps between consecutive adaptive depth updates."""
+
+    dynamic_spec_hysteresis: float = Field(default=0.05, ge=0.0, lt=0.5)
+    """Acceptance-rate hysteresis margin around discrete depth thresholds."""
+
+    draft_confidence_threshold: float | None = Field(default=None, gt=0.0, lt=1.0)
+    """Optional minimum draft max-softmax probability in `(0, 1)`. When set,
+    autoregressive drafting stops early once step confidence drops below this
+    threshold."""
+
+    narrow_dflash_draft_block: bool = False
+    """With a dynamic schedule, run the DFlash/DFlash2/DSpark draft pass on the
+    step's scheduled K positions instead of `num_speculative_tokens`. Off by
+    default: the mask/noise positions of a non-causal block attend to each
+    other, so a shorter block can alter draft acceptance."""
 
     # params generated in the post-init stage
     draft_model_config: SkipValidation[ModelConfig] = None
@@ -636,13 +678,14 @@ class SpeculativeConfig:
     drafter and its KV cache layout for transfer to the decode instance."""
 
     prefill_context_kv_only: bool = False
-    """Set on a P/D prefill instance (Model Runner V2, DFlash-based speculators)
-    to only store the drafter's context K/V, which the decode instance reads:
-    no drafts, no lookahead KV slots, and, for draft models that support it,
-    the draft weights only drafting reads are freed. Requests that decode there
-    run without speculation. Keep the rest of the speculative config as on the
-    decode instance; adaptive verification and dynamic speculative decoding are
-    turned off."""
+    """On a P/D prefill instance, prepare only the context needed by the
+    decode instance. DFlash-based speculators store their context K/V and
+    can release weights used only for drafting. Speculators that read all
+    prompt K/V from the target (e.g. Gemma 4 assistants) need only the
+    drafter's config: the worker runs the target alone. Both modes use Model
+    Runner V2, reserve no draft lookahead slots and run local decoding without
+    speculation. Keep the remaining speculative config the same on both
+    instances."""
 
     @staticmethod
     def _acceptance_length_to_rates(length: float, n: int) -> list[float]:
@@ -761,6 +804,13 @@ class SpeculativeConfig:
             "target_model_config",
             "target_parallel_config",
             "num_speculative_tokens_per_batch_size",
+            "dynamic_speculative_tokens",
+            "min_speculative_tokens",
+            "dynamic_spec_batch_thresholds",
+            "dynamic_spec_ema_alpha",
+            "dynamic_spec_cooldown_steps",
+            "dynamic_spec_hysteresis",
+            "draft_confidence_threshold",
             "draft_parallel_config",
             "suffix_decoding_max_tree_depth",
             "suffix_decoding_max_cached_requests",
@@ -790,6 +840,9 @@ class SpeculativeConfig:
             factors["resolved_draft_num_redundant_experts"] = (
                 self.resolved_draft_num_redundant_experts
             )
+        # Parallel drafting depth changes static query shapes.
+        if self.speculator_config.parallel_drafting:
+            factors["num_speculative_tokens"] = self.num_speculative_tokens
         if self.draft_model_config is not None:
             # The specific layers used also affect the computation graph.
             layer_ids = getattr(
@@ -1339,7 +1392,7 @@ class SpeculativeConfig:
             hf_config.update(
                 {"n_predict": n_predict, "architectures": ["MiniMaxM3MTP"]}
             )
-        if hf_config.model_type == "glm5_next":
+        if hf_config.model_type in ("glm5_next", "glm5_next_text"):
             hf_config.model_type = "glm5_next_mtp"
             text_config = hf_config.get_text_config()
             share_mtp_indices = getattr(
@@ -1569,7 +1622,9 @@ class SpeculativeConfig:
                 )
         config_cls.apply_options(self)
 
-        if self.prefill_context_kv_only and not config_cls.projects_context_kv:
+        if self.prefill_context_kv_only and not (
+            config_cls.projects_context_kv or config_cls.uses_only_target_kv_for_context
+        ):
             raise ValueError(
                 "prefill_context_kv_only is not supported with speculative "
                 f"method {self.custom_method or self.method!r}."
@@ -1586,6 +1641,8 @@ class SpeculativeConfig:
             )
             self.enable_adaptive_verification = False
             self.num_speculative_tokens_per_batch_size = None
+            self.dynamic_speculative_tokens = False
+            self.draft_confidence_threshold = None
 
         if (
             config_cls.adaptive_verification_uses_draft_logits
@@ -1911,6 +1968,12 @@ class SpeculativeConfig:
     ) -> ParallelConfig:
         """Return the parallel config with the draft EPLB settings applied."""
         if not self.draft_enable_eplb:
+            if (
+                not parallel_config.enable_eplb
+                and not parallel_config.enable_elastic_ep
+                and parallel_config.eplb_config.num_redundant_experts == 0
+            ):
+                return parallel_config
             return replace(
                 parallel_config,
                 enable_eplb=False,
@@ -1920,7 +1983,11 @@ class SpeculativeConfig:
                     num_redundant_experts=0,
                 ),
             )
-        if self.resolved_draft_num_redundant_experts is None:
+        if (
+            self.resolved_draft_num_redundant_experts is None
+            or self.resolved_draft_num_redundant_experts
+            == parallel_config.eplb_config.num_redundant_experts
+        ):
             return parallel_config
         return replace(
             parallel_config,
@@ -1934,12 +2001,16 @@ class SpeculativeConfig:
         """Apply draft-only EPLB settings without changing the target config."""
         if self.draft_enable_eplb and self.resolved_draft_num_redundant_experts is None:
             return vllm_config
+        parallel_config = vllm_config.parallel_config
+        draft_parallel_config = SpeculativeConfig._apply_draft_eplb_override(
+            self, parallel_config
+        )
+        if draft_parallel_config is parallel_config:
+            return vllm_config
         # VllmConfig retains the target ModelConfig here. Replacing it would
         # revalidate the draft count against the target model's expert count.
         draft_vllm_config = copy.copy(vllm_config)
-        draft_vllm_config.parallel_config = self._apply_draft_eplb_override(
-            vllm_config.parallel_config
-        )
+        draft_vllm_config.parallel_config = draft_parallel_config
         return draft_vllm_config
 
     def apply_draft_overrides(self, vllm_config: VllmConfig) -> VllmConfig:
@@ -2003,6 +2074,44 @@ class SpeculativeConfig:
             raise ValueError(
                 "Expected num_speculative_tokens to be greater "
                 f"than zero ({self.num_speculative_tokens})."
+            )
+
+        if self.min_speculative_tokens > self.num_speculative_tokens:
+            raise ValueError(
+                f"min_speculative_tokens ({self.min_speculative_tokens}) "
+                "must be <= num_speculative_tokens "
+                f"({self.num_speculative_tokens})."
+            )
+
+        if (
+            self.dynamic_spec_batch_thresholds is not None
+            and self.num_speculative_tokens_per_batch_size is not None
+        ):
+            raise ValueError(
+                "Specify at most one of num_speculative_tokens_per_batch_size "
+                "and dynamic_spec_batch_thresholds."
+            )
+
+        if self.dynamic_spec_batch_thresholds is not None:
+            from vllm.v1.spec_decode.dynamic.utils import (
+                validate_and_normalize_batch_thresholds,
+            )
+
+            self.dynamic_spec_batch_thresholds = list(
+                validate_and_normalize_batch_thresholds(
+                    self.dynamic_spec_batch_thresholds,
+                    min_k=self.min_speculative_tokens,
+                    max_k=self.num_speculative_tokens,
+                )
+            )
+
+        if (
+            self.draft_confidence_threshold is not None
+            and self.use_local_argmax_reduction
+        ):
+            raise ValueError(
+                "draft_confidence_threshold requires full draft logits and "
+                "cannot be combined with use_local_argmax_reduction."
             )
 
         if self.rejection_sample_method == "synthetic":
@@ -2092,6 +2201,11 @@ class SpeculativeConfig:
                 f"rejection_sample_method={self.rejection_sample_method!r}."
             )
 
+        if self.narrow_dflash_draft_block and self.method not in ("dflash", "dspark"):
+            raise ValueError(
+                "narrow_dflash_draft_block requires method='dflash' or method='dspark'."
+            )
+
         self.verify_equal_vocab_size_if_draft_model()
         return self
 
@@ -2127,7 +2241,10 @@ class SpeculativeConfig:
         return self.method == "dspark"
 
     def uses_dynamic_speculative_decoding(self) -> bool:
-        return self.num_speculative_tokens_per_batch_size is not None
+        return (
+            self.num_speculative_tokens_per_batch_size is not None
+            or self.dynamic_speculative_tokens
+        )
 
     def num_mtp_modules(self) -> int:
         """Number of MTP modules the drafter selects among by draft step."""

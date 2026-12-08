@@ -1084,6 +1084,13 @@ class WorkerProc:
 
             set_assigned_physical_gpu_ids(assigned_physical_gpu_ids)
 
+        if envs.VLLM_WORKER_MULTIPROC_METHOD != "spawn":
+            numa_utils.apply_process_numa_binding(
+                vllm_config,
+                kwargs.get("local_rank", 0),
+                process_kind="worker",
+            )
+
         # Set net device env vars for the worker if VLLM_GPU_NIC_PCIE_MAPPING is set
         set_worker_net_device(kwargs.get("local_rank", 0), kwargs["vllm_config"])
 

@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from dataclasses import replace
-from typing import Any
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field, replace
+from functools import partial
+from typing import Any, cast
 
 import numpy as np
 import torch
@@ -10,22 +12,62 @@ import torch.nn as nn
 
 from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 from vllm.config import CUDAGraphMode, VllmConfig
-from vllm.distributed.parallel_state import get_dp_group, get_pcp_group, get_pp_group
-from vllm.forward_context import BatchDescriptor, DPMetadata, create_forward_context
+from vllm.config.kernel import NATIVE_MEGA_MOE_BACKENDS
+from vllm.distributed.parallel_state import (
+    get_dp_group,
+    get_pcp_group,
+    get_pp_group,
+    get_token_parallel_group,
+)
+from vllm.forward_context import (
+    BatchDescriptor,
+    DPMetadata,
+    ForwardContext,
+    create_forward_context,
+)
+from vllm.models.common.ops.sequence_parallel import sp_shard
+from vllm.models.deepseek_v41.boundary_cache import (
+    BoundarySkipBatch,
+    DeepseekV4BoundaryCache,
+    DeepseekV4BoundaryCacheMetadata,
+    token_parallel_tail_rows,
+)
+from vllm.models.deepseek_v41.common.engram import DEAD_ID
+from vllm.models.deepseek_v41.compressor import CompressorMetadataBuilder
 from vllm.models.deepseek_v41.decoder_replay_layers import (
     DecoderReplayLayers,
     ReplayBatch,
 )
+from vllm.models.deepseek_v41.nvidia.boundary_skip_cudagraph import (
+    BoundarySubgraphCudaGraphManager,
+    boundary_decode_request_sizes,
+    boundary_subgraph_capture_sizes,
+)
 from vllm.models.deepseek_v41.nvidia.decoder_replay_cudagraph import (
     DecoderReplayCudaGraphManager,
 )
+from vllm.models.deepseek_v41.sparse_mla import (
+    DeepseekV4SparseMLAMetadataBuilder,
+    DeepseekV41SparseSWAMetadataBuilder,
+)
+from vllm.multimodal.utils import get_mm_features_in_window
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
-from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadataBuilder
+from vllm.v1.attention.backend import AttentionCGSupport
+from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_mapping
+from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadataBuilder
+from vllm.v1.attention.backends.mla.sparse_swa import (
+    DeepseekSparseSWAMetadata,
+    DeepseekSparseSWAMetadataBuilder,
+)
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.dp_utils import should_skip_dp_coordination
-from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
+from vllm.v1.worker.gpu.attn_utils import (
+    build_attn_metadata,
+    build_slot_mappings_by_layer,
+)
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.buffer_utils import UvaBufferPool
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
@@ -34,7 +76,12 @@ from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.gpu.states import RequestState
-from vllm.v1.worker.utils import AttentionGroup
+from vllm.v1.worker.ubatch_utils import get_num_ubatches
+from vllm.v1.worker.utils import (
+    AttentionGroup,
+    get_uniform_decode_token_count,
+    groups_with_metadata_builders,
+)
 
 
 @triton.jit
@@ -77,6 +124,7 @@ def _pad_replayed_slots_kernel(
     query_start_loc_ptr,  # [num_reqs + 1]
     positions_ptr,  # [num_tokens]
     replay_start_ptr,  # [num_reqs]
+    boundary_replay_end_ptr,  # [num_reqs]
     window,
     pad_slot_id,
     NUM_GROUPS: tl.constexpr,
@@ -84,14 +132,18 @@ def _pad_replayed_slots_kernel(
 ):
     req = tl.program_id(0)
     start = tl.load(replay_start_ptr + req)
-    if start == 0:
+    boundary_end = tl.load(boundary_replay_end_ptr + req)
+    if start == 0 and boundary_end == 0:
         return
     begin = tl.load(query_start_loc_ptr + req)
     end = tl.load(query_start_loc_ptr + req + 1)
     for tok in range(begin, end, BLOCK):
         offs = tok + tl.arange(0, BLOCK)
         pos = tl.load(positions_ptr + offs, mask=offs < end, other=0)
-        replayed = (offs < end) & (pos >= start) & (pos < start + window)
+        replayed = (offs < end) & (
+            ((start > 0) & (pos >= start) & (pos < start + window))
+            | ((boundary_end > 0) & (pos < boundary_end))
+        )
         for i in tl.static_range(NUM_GROUPS):
             group = tl.load(cacheable_groups_ptr + i)
             tl.store(
@@ -152,6 +204,100 @@ def _gather_replay_batch_kernel(
             )
 
 
+@dataclass
+class _ReplayBatchBuffers:
+    """A microbatch's replay batch inputs: its rows of the batch, query offsets,
+    positions, MoE padding mask, slot mappings (sized with the KV cache groups
+    on first use) and the position from which each request holds replay-layer
+    window KV, plus the host-staged rows trimmed before each request boundary
+    and KV floors."""
+
+    rows: torch.Tensor
+    query_start_loc: torch.Tensor
+    positions: torch.Tensor
+    is_padding: torch.Tensor
+    kv_start: torch.Tensor
+    dropped_before: UvaBufferPool
+    kv_floor: UvaBufferPool
+    slot_mappings: torch.Tensor | None = None
+
+    @classmethod
+    def allocate(
+        cls, max_reqs: int, max_tokens: int, device: torch.device
+    ) -> "_ReplayBatchBuffers":
+        return cls(
+            rows=torch.zeros(max_tokens, dtype=torch.int64, device=device),
+            query_start_loc=torch.zeros(max_reqs + 1, dtype=torch.int32, device=device),
+            positions=torch.zeros(max_tokens, dtype=torch.int64, device=device),
+            is_padding=torch.ones(max_tokens, dtype=torch.bool, device=device),
+            kv_start=torch.zeros(max_reqs, dtype=torch.int32, device=device),
+            dropped_before=UvaBufferPool(max_reqs + 1, torch.int32),
+            kv_floor=UvaBufferPool(max_reqs, torch.int32),
+        )
+
+
+@dataclass
+class _TokenParallelStaging:
+    """Pinned host buffers of a microbatch's token-parallel request arrays: an
+    upload from pageable memory waits for the stream to drain."""
+
+    selected: UvaBufferPool
+    query_start_loc: UvaBufferPool
+    later: UvaBufferPool
+    window_export: UvaBufferPool
+    window_import: UvaBufferPool
+    window_valid: UvaBufferPool
+    boundary_export: UvaBufferPool
+    boundary_import: UvaBufferPool
+    boundary_valid: UvaBufferPool
+    compressor_links: dict[int, tuple[UvaBufferPool, UvaBufferPool, UvaBufferPool]] = (
+        field(default_factory=dict)
+    )
+
+    @classmethod
+    def allocate(cls, max_reqs: int) -> "_TokenParallelStaging":
+        return cls(
+            selected=UvaBufferPool(max_reqs, torch.int64),
+            query_start_loc=UvaBufferPool(max_reqs + 1, torch.int32),
+            later=UvaBufferPool(max_reqs, torch.int32),
+            window_export=UvaBufferPool(max_reqs, torch.int64),
+            window_import=UvaBufferPool(max_reqs, torch.int64),
+            window_valid=UvaBufferPool(max_reqs, torch.bool),
+            boundary_export=UvaBufferPool(max_reqs, torch.int64),
+            boundary_import=UvaBufferPool(max_reqs, torch.int64),
+            boundary_valid=UvaBufferPool(max_reqs, torch.bool),
+        )
+
+    def compressor_link_pools(
+        self, tail_size: int, min_elems: int
+    ) -> tuple[UvaBufferPool, UvaBufferPool, UvaBufferPool]:
+        pools = self.compressor_links.get(tail_size)
+        if pools is None:
+            cap = max(1, min_elems)
+            pools = (
+                UvaBufferPool(cap, torch.int64),
+                UvaBufferPool(cap, torch.int64),
+                UvaBufferPool(cap, torch.bool),
+            )
+            self.compressor_links[tail_size] = pools
+        return pools
+
+
+def _upload_np(
+    arr: np.ndarray,
+    device: torch.device,
+    pool: UvaBufferPool | None,
+    *,
+    device_copy: bool = False,
+) -> torch.Tensor:
+    """Upload a NumPy array without pageable HtoD sync when staging is available."""
+    if pool is not None and device.type == current_platform.device_type:
+        flat = arr.reshape(-1)
+        uploaded = pool.copy_to_gpu(flat) if device_copy else pool.copy_to_uva(flat)
+        return uploaded.view(arr.shape)
+    return torch.from_numpy(arr).to(device, non_blocking=True)
+
+
 class ReplayAttnMetadata(ModelSpecificAttnMetadata):
     """Hands the batch's replay starts to the sliding-window builders."""
 
@@ -166,24 +312,208 @@ class ReplayAttnMetadata(ModelSpecificAttnMetadata):
         return {}
 
 
+class TokenParallelAttnMetadata(ModelSpecificAttnMetadata):
+    """Hands the token-parallel builders the metadata of every rank's rows
+    that each rank can compute itself (the positions, compressed slot
+    mappings, and compressor chunk-linking keys, which the builders would
+    gather otherwise), and the batch's replay starts."""
+
+    def __init__(
+        self,
+        replay_start: torch.Tensor | None,
+        cache_positions: torch.Tensor,
+        cache_slot_mappings: dict[int, torch.Tensor],
+        compressor_links: dict[int, tuple[torch.Tensor, int]] | None = None,
+    ) -> None:
+        self.replay_start = replay_start
+        self.cache_positions = cache_positions
+        # By builder id.
+        self.cache_slot_mappings = cache_slot_mappings
+        self.compressor_links = {} if compressor_links is None else compressor_links
+
+    def get_extra_attn_kwargs(
+        self, attn_metadata_builder: Any, num_reqs: int
+    ) -> dict[str, Any]:
+        if isinstance(attn_metadata_builder, DeepseekV41SparseSWAMetadataBuilder):
+            kwargs: dict[str, Any] = {"cache_positions": self.cache_positions}
+            if self.replay_start is not None:
+                kwargs["replay_start"] = self.replay_start[:num_reqs]
+            return kwargs
+        if isinstance(attn_metadata_builder, CompressorMetadataBuilder):
+            link = self.compressor_links.get(id(attn_metadata_builder))
+            if link is not None:
+                all_keys, num_rows = link
+                return {"pcp_all_keys": all_keys, "pcp_num_rows": num_rows}
+            return {}
+        slot_mapping = self.cache_slot_mappings.get(id(attn_metadata_builder))
+        return {} if slot_mapping is None else {"cache_slot_mapping": slot_mapping}
+
+
+def token_parallel_cache_slot_mappings(
+    attn_groups: list[list[AttentionGroup]],
+    ubatch_idx: int,
+    input_batch: InputBatch,
+    block_tables: tuple[torch.Tensor, ...],
+    slot_mappings: torch.Tensor,
+) -> dict[int, torch.Tensor]:
+    """By builder id, the compressed slot mappings of every rank's rows
+    (`slot_mappings`, padded to the ranks' shards) that the compressed-KV and
+    compressed-indexer builders write: one kernel over the whole batch per KV
+    cache group and ratio, the same values the ranks' shards would gather."""
+    by_builder: dict[int, torch.Tensor] = {}
+    by_key: dict[tuple[int, int, int, int, int], torch.Tensor] = {}
+    num_reqs = input_batch.num_reqs_after_padding
+    for group_idx, groups in enumerate(attn_groups):
+        for attn_group in groups_with_metadata_builders(groups):
+            builder = attn_group.get_metadata_builder(ubatch_idx)
+            if (
+                not isinstance(
+                    builder,
+                    (
+                        DeepseekV4SparseMLAMetadataBuilder,
+                        DeepseekV32IndexerMetadataBuilder,
+                    ),
+                )
+                or builder.compress_ratio <= 1
+            ):
+                continue
+            dcp_world_size = int(getattr(builder, "dcp_world_size", 1))
+            cp_interleave = int(getattr(builder, "cp_kv_cache_interleave_size", 1))
+            key = (
+                group_idx,
+                builder.compress_ratio,
+                int(builder.kv_cache_spec.num_states),
+                dcp_world_size,
+                cp_interleave,
+            )
+            if key not in by_key:
+                by_key[key] = get_compressed_slot_mapping(
+                    slot_mappings.shape[1],
+                    slot_mappings[group_idx],
+                    input_batch.query_start_loc[: num_reqs + 1],
+                    input_batch.seq_lens[:num_reqs],
+                    block_tables[group_idx][:num_reqs].clamp(min=0),
+                    key[2],
+                    key[1],
+                    dcp_world_size=dcp_world_size,
+                    cp_interleave=cp_interleave,
+                )
+            by_builder[id(builder)] = by_key[key]
+    return by_builder
+
+
+def token_parallel_compressor_links(
+    attn_groups: list[list[AttentionGroup]],
+    ubatch_idx: int,
+    query_start_loc: np.ndarray,
+    num_tokens: int,
+    num_padded: int,
+    tp_size: int,
+    block_tables: tuple[torch.Tensor, ...],
+    cache_positions: torch.Tensor,
+    staging: _TokenParallelStaging | None = None,
+) -> dict[int, tuple[torch.Tensor, int]]:
+    """By builder id, `(all_keys, num_rows)` for every `CompressorMetadataBuilder`
+    in token-parallel mode, computed locally from the batch's full block table
+    and positions so `_link_pcp_chunks` skips its key all-gather and sizes the
+    runtime `prev_rows` tail gather to `num_rows` instead of `2 * max_num_seqs`."""
+    if tp_size <= 1:
+        return {}
+    targets: list[tuple[int, CompressorMetadataBuilder]] = []
+    for group_idx, groups in enumerate(attn_groups):
+        for attn_group in groups_with_metadata_builders(groups):
+            builder = attn_group.get_metadata_builder(ubatch_idx)
+            if isinstance(builder, CompressorMetadataBuilder) and builder.pcp_size > 1:
+                targets.append((group_idx, builder))
+    if not targets:
+        return {}
+
+    shards = [
+        token_parallel_shard(query_start_loc, num_tokens, num_padded, tp_size, rank)
+        for rank in range(tp_size)
+    ]
+    shard = shards[0][3]
+    if shard <= 0:
+        return {}
+    num_rows = min(shard, max(selected.size for selected, _, _, _ in shards))
+    device = cache_positions.device
+
+    by_tail: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+    by_key: dict[tuple[int, int], tuple[torch.Tensor, int]] = {}
+    by_builder: dict[int, tuple[torch.Tensor, int]] = {}
+    for group_idx, builder in targets:
+        tail_size = int(builder.tail_size)
+        if tail_size not in by_tail:
+            req_idx = np.zeros((tp_size, num_rows, tail_size), dtype=np.int64)
+            tok_idx = np.zeros((tp_size, num_rows, tail_size), dtype=np.int64)
+            valid = np.zeros((tp_size, num_rows, tail_size), dtype=bool)
+            offsets = np.arange(tail_size, dtype=np.int64)
+            for rank, (selected, local_lens, _, _) in enumerate(shards):
+                n = min(selected.size, num_rows)
+                if n == 0:
+                    continue
+                local_qsl = np.zeros(n + 1, dtype=np.int64)
+                np.cumsum(local_lens[:n], out=local_qsl[1:])
+                starts = local_qsl[:-1]
+                ends = local_qsl[1:]
+                nonempty = ends > starts
+                last = np.maximum(ends - 1, 0)
+                local_toks = last[:, None] - offsets[None, :]
+                mask = nonempty[:, None] & (local_toks >= starts[:, None])
+                req_idx[rank, :n] = selected[:n, None]
+                tok_idx[rank, :n] = rank * shard + np.maximum(local_toks, 0)
+                valid[rank, :n] = mask
+            req_pool: UvaBufferPool | None = None
+            tok_pool: UvaBufferPool | None = None
+            valid_pool: UvaBufferPool | None = None
+            if staging is not None and device.type == current_platform.device_type:
+                req_pool, tok_pool, valid_pool = staging.compressor_link_pools(
+                    tail_size, req_idx.size
+                )
+            req_gpu = _upload_np(req_idx, device, req_pool)
+            tok_gpu = _upload_np(tok_idx, device, tok_pool)
+            valid_gpu = _upload_np(valid, device, valid_pool)
+            by_tail[tail_size] = (
+                req_gpu,
+                cache_positions[tok_gpu].to(torch.int64),
+                valid_gpu,
+            )
+
+        key = (group_idx, tail_size)
+        if key not in by_key:
+            req_gpu, pos_gpu, valid_gpu = by_tail[tail_size]
+            blocks = block_tables[group_idx][req_gpu, 0].to(torch.int64)
+            all_keys = torch.where(
+                valid_gpu & (blocks > 0), (blocks << 32) | pos_gpu, -1
+            ).flatten()
+            by_key[key] = (all_keys, num_rows)
+        by_builder[id(builder)] = by_key[key]
+    return by_builder
+
+
+def graph_trim_threshold(
+    configured: int, window: int, token_parallel_min_tokens: int | None
+) -> int:
+    """The smallest PIECEWISE graph that breaks out to the replay batch: the
+    configured trim threshold, or the smallest token-parallel graph, whose
+    hand-off to the replay layers is a graph break anyway."""
+    if configured <= window:
+        raise ValueError(
+            "decoder_replay_trim_threshold must exceed the replay window "
+            f"of {window} tokens: smaller graphs have nothing to trim"
+        )
+    if token_parallel_min_tokens is None:
+        return configured
+    return min(configured, token_parallel_min_tokens)
+
+
 def _skip_tail_min_remaining(vllm_config: VllmConfig, window: int) -> int | None:
     """How many of a prompt's last tokens replay; None turns this off. A chunk ending
     before them replays one row (DeepInfer's clip_prefix), and rows they hold read
-    none before them. A chunk whose window reaches back past them must miss every
-    CUDA graph (only the replay batch's metadata hides those rows): the last chunk
-    then holds over max_graph_tokens + window tokens, and a chunk cut short shares
-    its step with the smallest prefill cap. Encoder inputs can cut one anywhere and
-    priority preemption can return its step's budget. The second window covers the
-    few tokens MTP lookahead or max_model_len shave off a chunk."""
-    if (
-        vllm_config.model_config.supports_multimodal_inputs
-        or vllm_config.scheduler_config.policy == "priority"
-    ):
-        return None
-    compilation = vllm_config.compilation_config
-    max_graph_tokens = 0
-    if compilation.cudagraph_mode != CUDAGraphMode.NONE:
-        max_graph_tokens = compilation.max_cudagraph_capture_size or 0
+    none before them. A chunk whose window reaches back past them must run with a
+    replay batch, which hides those rows: eager, or in a PIECEWISE graph that
+    breaks out to one (`requires_eager`). The second window covers the few tokens
+    MTP lookahead or max_model_len shave off a chunk."""
     scheduler = vllm_config.scheduler_config
     spec = vllm_config.speculative_config
     draft_slots = dropped_drafts = 0
@@ -203,9 +533,94 @@ def _skip_tail_min_remaining(vllm_config: VllmConfig, window: int) -> int | None
     )
     if scheduler.long_prefill_token_threshold > 0:
         min_cut_step = min(min_cut_step, scheduler.long_prefill_token_threshold)
-    if min_cut_step <= max_graph_tokens + window:
+    if min_cut_step <= window:
         return None
-    return max_graph_tokens + 2 * window
+    return 2 * window
+
+
+def token_parallel_shard(
+    query_start_loc: np.ndarray,
+    num_tokens: int,
+    num_padded: int,
+    tp_size: int,
+    tp_rank: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
+    """This rank's contiguous share of a batch's token rows, as requests.
+
+    Every rank takes `ceil(num_padded / tp_size)` rows. Returns the requests
+    with rows in this rank's share (the first request, with none, when the
+    share holds no real row), their row counts in it, their rows past it, and
+    the share size.
+    """
+    shard = -(-num_padded // tp_size)
+    lo = tp_rank * shard
+    hi = max(lo, min(lo + shard, num_tokens))
+    local_ends = np.clip(query_start_loc[1:], lo, hi)
+    local_lens = local_ends - np.clip(query_start_loc[:-1], lo, hi)
+    selected = np.flatnonzero(local_lens > 0)
+    later = query_start_loc[1:] - local_ends
+    if selected.size == 0:
+        selected = np.zeros(1, dtype=np.int64)
+        later = np.diff(query_start_loc)
+    return (
+        selected,
+        local_lens[selected].astype(np.int32),
+        later[selected].astype(np.int32),
+        shard,
+    )
+
+
+def replay_shard_row_sizes(
+    query_start_loc: np.ndarray,
+    kept_lens: np.ndarray,
+    num_padded: int,
+    tp_size: int,
+) -> tuple[tuple[int, ...], int]:
+    """Per-rank owned replay row counts and token-parallel shard width."""
+    shard = -(-num_padded // tp_size)
+    ends = query_start_loc[1:]
+    starts = ends - kept_lens
+    sizes = tuple(
+        int(
+            np.maximum(
+                0,
+                np.minimum(ends, (rank + 1) * shard) - np.maximum(starts, rank * shard),
+            ).sum()
+        )
+        for rank in range(tp_size)
+    )
+    return sizes, shard
+
+
+def token_parallel_window_rows(
+    query_start_loc: np.ndarray,
+    num_tokens: int,
+    shard: int,
+    tp_size: int,
+    window: int,
+) -> list[np.ndarray]:
+    """Per rank, the rows of its share whose SWA KV the other ranks cache too.
+
+    Each request's last `window` rows feed its next chunk's window (or the
+    decoder's), and the `window` rows before a share's first row, within that
+    row's request, feed the window of that share's first queries. The rows are
+    local to the share, in order.
+    """
+    need = np.zeros(tp_size * shard + 1, dtype=np.int32)
+    starts, ends = query_start_loc[:-1], query_start_loc[1:]
+    np.add.at(need, np.maximum(starts, ends - window), 1)
+    np.add.at(need, ends, -1)
+    for rank in range(1, tp_size):
+        first = rank * shard
+        if first >= num_tokens:
+            break
+        req = int(np.searchsorted(ends, first, side="right"))
+        lo = max(int(starts[req]), first - window)
+        if lo < first:
+            need[lo] += 1
+            need[first] -= 1
+    rows = np.cumsum(need[:-1]) > 0
+    return [np.flatnonzero(rows[r * shard : (r + 1) * shard]) for r in range(tp_size)]
 
 
 class DeepseekV41ModelState(DefaultModelState):
@@ -228,8 +643,12 @@ class DeepseekV41ModelState(DefaultModelState):
     (`model.decoder_replay_layers`) it also prepares the replay layers'
     batch in eager steps: each prefill's last `window` rows (one row for a
     chunk far from its prompt's end) as a sub-batch with metadata and a forward
-    context of its own, like a microbatch.
+    context of its own, like a microbatch. Under dual batch overlap every
+    microbatch has its own replay starts and replay batch.
     """
+
+    request_inputs = ("lookback_token_ids",)
+    request_history_inputs = request_inputs
 
     def __init__(
         self,
@@ -249,12 +668,37 @@ class DeepseekV41ModelState(DefaultModelState):
                 (max_local_reqs, depth), -1, dtype=torch.int32, device=device
             )
 
+        num_ubatches = get_num_ubatches(vllm_config.parallel_config)
         # Per request state index; batches gather from it (see prepare_attn).
         self._replay_start_np = np.zeros(self.max_num_reqs, dtype=np.int32)
-        self._replay_start = torch.zeros(
-            max_local_reqs, dtype=torch.int32, device=device
+        # The step's replay starts, per microbatch.
+        self._replay_start = [
+            torch.zeros(max_local_reqs, dtype=torch.int32, device=device)
+            for _ in range(num_ubatches)
+        ]
+        self._replay_start_staging = [
+            UvaBufferPool(max_local_reqs, torch.int32) for _ in range(num_ubatches)
+        ]
+        self._boundary_replay_end_np = np.zeros(self.max_num_reqs, dtype=np.int32)
+        self._boundary_replay_end = [
+            torch.zeros(max_local_reqs, dtype=torch.int32, device=device)
+            for _ in range(num_ubatches)
+        ]
+        self._boundary_replay_end_staging = [
+            UvaBufferPool(max_local_reqs, torch.int32) for _ in range(num_ubatches)
+        ]
+        self._boundary_cache: DeepseekV4BoundaryCache | None = getattr(
+            model, "boundary_cache", None
         )
-        self._replay_start_staging = UvaBufferPool(max_local_reqs, torch.int32)
+        self._boundary_group_id: int | None = None
+        self._encoder_prefix_metadata_prefixes: set[str] = getattr(
+            model, "encoder_prefix_metadata_prefixes", set()
+        )
+        self._decoder_boundary_metadata_prefixes: set[str] = getattr(
+            model, "decoder_boundary_metadata_prefixes", set()
+        )
+        self._encoder_prefix_attn_groups: list[list[AttentionGroup]] | None = None
+        self._boundary_decoder_attn_groups: list[list[AttentionGroup]] | None = None
         # The replay window and the indices of the prefix-cacheable groups, from
         # the KV cache config on first use; None until then.
         self._replay: tuple[int, torch.Tensor] | None = None
@@ -262,6 +706,18 @@ class DeepseekV41ModelState(DefaultModelState):
         self.decoder_replay_layers: DecoderReplayLayers | None = getattr(
             model, "decoder_replay_layers", None
         )
+        self.token_parallel_prefixes: set[str] = getattr(
+            model, "token_parallel_prefixes", set()
+        )
+        from .model import token_parallel_min_tokens
+
+        self.token_parallel_min_tokens = token_parallel_min_tokens(vllm_config)
+        self._token_parallel_step = False
+        self._token_parallel_attn_groups: list[list[AttentionGroup]] | None = None
+        self._token_parallel_staging = [
+            _TokenParallelStaging.allocate(max_local_reqs)
+            for _ in range(num_ubatches if self.token_parallel_prefixes else 0)
+        ]
         if self.decoder_replay_layers is not None:
             if self.pcp_size > 1:
                 assert self.decoder_replay_layers.window >= 2 * self.pcp_size, (
@@ -270,64 +726,256 @@ class DeepseekV41ModelState(DefaultModelState):
                 )
             # Requests whose every prompt row is read (prompt logprobs) never trim.
             self._keeps_rows_np = np.zeros(self.max_num_reqs, dtype=np.bool_)
-            self._dropped_before = UvaBufferPool(max_local_reqs + 1, torch.int32)
-            self._kv_floor = UvaBufferPool(max_local_reqs, torch.int32)
-            # The replay batch's inputs: its rows of the batch, query offsets,
-            # positions, MoE padding mask, slot mappings (sized with the KV cache
-            # groups on first use) and the position from which each request holds
-            # replay-layer window KV.
-            self._kept_rows = torch.zeros(
-                self.max_num_tokens, dtype=torch.int64, device=device
-            )
-            self._kept_query_start_loc = torch.zeros(
-                max_local_reqs + 1, dtype=torch.int32, device=device
-            )
-            self._kept_positions = torch.zeros(
-                self.max_num_tokens, dtype=torch.int64, device=device
-            )
-            self._kept_is_padding = torch.ones(
-                self.max_num_tokens, dtype=torch.bool, device=device
-            )
-            self._kept_slot_mappings: torch.Tensor | None = None
-            self._kept_kv_start = torch.zeros(
-                max_local_reqs, dtype=torch.int32, device=device
-            )
-            # The replay layers' and the first one's SWA attention groups.
+            self._replay_batch_buffers = [
+                _ReplayBatchBuffers.allocate(
+                    max_local_reqs, self.max_num_tokens, device
+                )
+                for _ in range(num_ubatches)
+            ]
+            # The replay layers' and the first one's SWA attention groups, with a
+            # metadata builder per microbatch.
             self._replay_attn_groups: (
                 tuple[list[list[AttentionGroup]], list[list[AttentionGroup]]] | None
             ) = None
         layers = self.decoder_replay_layers
         compilation_config = vllm_config.compilation_config
-        self.replay_cudagraphs: DecoderReplayCudaGraphManager | None = None
+        parallel_config = vllm_config.parallel_config
+        # Replay graphs per microbatch slot.
+        self.replay_cudagraphs: list[DecoderReplayCudaGraphManager] = []
         if (
             layers is not None
             and compilation_config.cudagraph_decoder_replay
-            and compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
+            and not vllm_config.model_config.enforce_eager
             and is_breakable_cudagraph_enabled(compilation_config)
             and get_pp_group().is_first_rank
             # The graphs' fixed inputs hold no LoRA mapping and no None input ids.
             and vllm_config.lora_config is None
             and not vllm_config.model_config.enable_prompt_embeds
-        ):
-            threshold = compilation_config.decoder_replay_trim_threshold
-            if threshold <= layers.window:
-                raise ValueError(
-                    "decoder_replay_trim_threshold must exceed the replay window "
-                    f"of {layers.window} tokens: smaller graphs have nothing to trim"
-                )
-            self.replay_cudagraphs = DecoderReplayCudaGraphManager(
-                vllm_config, device, layers
+            # Microbatches take one hand-off in the replay layers, graph or not,
+            # only under all-reduce-overlap (see DecoderReplayLayers).
+            and (
+                not parallel_config.use_ubatching
+                or parallel_config.dbo_schedule == "all-reduce-overlap"
             )
-            layers.trim_threshold = threshold
+        ):
+            layers.trim_threshold = graph_trim_threshold(
+                compilation_config.decoder_replay_trim_threshold,
+                layers.window,
+                self.token_parallel_min_tokens
+                if self.token_parallel_prefixes
+                else None,
+            )
+            self.replay_cudagraphs = [
+                DecoderReplayCudaGraphManager(vllm_config, device, layers, ubatch_idx)
+                for ubatch_idx in range(num_ubatches)
+            ]
+        # PIECEWISE CUDA graphs for DeepSeek-V4.1 encoder-only boundary-skip
+        # subgraphs (`L0..19` on non-boundary decode rows, `L20..39` on all
+        # rows), avoiding 25-42 ms eager Python dispatch stall on 8-GPU TP8.
+        self.boundary_encoder_cudagraphs: list[BoundarySubgraphCudaGraphManager] = []
+        self.boundary_decoder_cudagraphs: list[BoundarySubgraphCudaGraphManager] = []
+        if (
+            self._boundary_cache is not None
+            and not vllm_config.is_dsv41_encoder_only_prefill
+            and not vllm_config.model_config.enforce_eager
+            and compilation_config.cudagraph_mode != CUDAGraphMode.NONE
+            and is_breakable_cudagraph_enabled(compilation_config)
+            and get_pp_group().is_first_rank
+            and vllm_config.lora_config is None
+            and not vllm_config.model_config.enable_prompt_embeds
+            and not getattr(model, "use_sequence_parallel", False)
+            and (
+                not parallel_config.use_ubatching
+                or parallel_config.dbo_schedule == "all-reduce-overlap"
+            )
+        ):
+            hf_config = vllm_config.model_config.hf_config
+            act_dtype = vllm_config.model_config.dtype
+            assert isinstance(act_dtype, torch.dtype)
+            native_moe = (
+                vllm_config.kernel_config.moe_backend in NATIVE_MEGA_MOE_BACKENDS
+            )
+            ids_dtype = torch.int64 if native_moe else torch.int32
+            hc_mult, hidden_size = hf_config.hc_mult, hf_config.hidden_size
+            enc_specs: list[tuple[tuple[int, ...], torch.dtype, int | float | bool]] = [
+                ((), ids_dtype, 0),
+                ((), torch.int64, 0),
+            ]
+            engram_hash = getattr(model, "engram_hash", None)
+            if engram_hash is not None:
+                num_engram_layers, max_ngram = engram_hash.multipliers.shape
+                num_engram_heads = engram_hash.primes.shape[-1]
+                enc_specs.append(
+                    (
+                        (num_engram_layers, (max_ngram - 1) * num_engram_heads),
+                        torch.int32,
+                        DEAD_ID,
+                    )
+                )
+                enc_specs.append(((), torch.bool, False))
+            dec_specs: list[tuple[tuple[int, ...], torch.dtype, int | float | bool]] = [
+                ((hc_mult, hidden_size), act_dtype, 0),
+                ((), torch.int64, 0),
+                ((), ids_dtype, 0),
+                ((hc_mult,), torch.float32, 0),
+            ]
+            boundary_window = self._boundary_cache.window_size
+            max_decode_tokens = min(
+                vllm_config.scheduler_config.max_num_seqs
+                * (1 + vllm_config.num_scheduled_spec_tokens),
+                self.max_num_tokens,
+            )
+            max_decoder_tokens = min(
+                max_decode_tokens + 2 * boundary_window, self.max_num_tokens
+            )
+            encoder_sizes = boundary_subgraph_capture_sizes(
+                max_decode_tokens, window=boundary_window
+            )
+            custom_decoder_sizes = (
+                vllm_config.kv_transfer_config.get_dsv41_boundary_decoder_cudagraph_sizes()
+                if vllm_config.kv_transfer_config is not None
+                else None
+            )
+            decoder_sizes = (
+                list(custom_decoder_sizes)
+                if custom_decoder_sizes is not None
+                else boundary_subgraph_capture_sizes(
+                    max_decoder_tokens, window=boundary_window
+                )
+            )
+            decode_query_len = (
+                vllm_config.num_scheduled_spec_tokens
+                + self.num_new_sampled_tokens_per_step
+            )
+            enc_cg_mode = (
+                CUDAGraphMode.FULL_AND_PIECEWISE
+                if compilation_config.cudagraph_mode.has_full_cudagraphs()
+                else CUDAGraphMode.PIECEWISE
+            )
+            enc_decode_query_lens = vllm_config.get_decode_cudagraph_query_lens(
+                decode_query_len
+            )
+            enc_decode_req_sizes = (
+                boundary_decode_request_sizes(vllm_config, encoder_sizes)
+                if enc_cg_mode.has_full_cudagraphs()
+                else None
+            )
+            spec_config = vllm_config.speculative_config
+            enc_varlen_decode = enc_cg_mode.has_full_cudagraphs() and (
+                (spec_config is not None and spec_config.enable_adaptive_verification)
+                or (
+                    decode_query_len > 1
+                    and DeepseekV32IndexerMetadataBuilder.get_cudagraph_support(
+                        vllm_config, cast(Any, None)
+                    )
+                    == AttentionCGSupport.ALWAYS
+                )
+            )
+            self.boundary_encoder_cudagraphs = [
+                BoundarySubgraphCudaGraphManager(
+                    vllm_config,
+                    device,
+                    model,
+                    cast(
+                        Callable[..., tuple[torch.Tensor, ...]],
+                        model._run_boundary_encoder_subgraph,
+                    ),
+                    encoder_sizes,
+                    enc_specs,
+                    cudagraph_mode=enc_cg_mode,
+                    decode_query_lens=enc_decode_query_lens,
+                    decode_request_sizes=enc_decode_req_sizes,
+                    varlen_decode=enc_varlen_decode,
+                    ubatch_idx=ubatch_idx,
+                    label="boundary-skip encoder L0..19",
+                )
+                for ubatch_idx in range(num_ubatches)
+            ]
+            self.boundary_decoder_cudagraphs = [
+                BoundarySubgraphCudaGraphManager(
+                    vllm_config,
+                    device,
+                    model,
+                    cast(
+                        Callable[..., tuple[torch.Tensor, ...]],
+                        model._run_boundary_decoder_subgraph,
+                    ),
+                    decoder_sizes,
+                    dec_specs,
+                    ubatch_idx=ubatch_idx,
+                    label="boundary-skip decoder L20..39",
+                )
+                for ubatch_idx in range(num_ubatches)
+            ]
+        # Prefill steps replay PIECEWISE graphs (see `requires_eager`).
+        self._piecewise_prefill = (
+            compilation_config.cudagraph_mode.mixed_mode() == CUDAGraphMode.PIECEWISE
+        )
         self._skip_tail_min_remaining: int | None = None
         if layers is not None:
             self._skip_tail_min_remaining = _skip_tail_min_remaining(
                 vllm_config, layers.window
             )
 
+    def requires_eager(
+        self,
+        prefill_len: np.ndarray,
+        num_computed_prefill_tokens: np.ndarray,
+        is_prefilling: np.ndarray,
+        num_tokens: int,
+        idx_mapping: np.ndarray | None = None,
+    ) -> bool:
+        """A continuation chunk that starts before its prompt's tail ends its
+        first window reads replay rows earlier chunks skipped
+        (`_skip_tail_min_remaining`), which only a replay batch hides: eager
+        steps and PIECEWISE graphs that break out to one have it.
+
+        Steps containing DeepSeek-V4.1 encoder-only boundary-replay tokens also
+        run eager so `DeepseekV4Model` can skip L0..19 for those tokens while
+        keeping pure-decode steps on FULL CUDA graphs."""
+        if (
+            idx_mapping is not None
+            and self._boundary_cache is not None
+            and not self.vllm_config.is_dsv41_encoder_only_prefill
+        ):
+            boundary_end = self._boundary_replay_end_np[idx_mapping]
+            if bool(
+                (
+                    is_prefilling
+                    & (boundary_end > 0)
+                    & (num_computed_prefill_tokens < boundary_end)
+                ).any()
+            ):
+                return True
+        remaining = self._skip_tail_min_remaining
+        if remaining is None:
+            return False
+        layers = self.decoder_replay_layers
+        assert layers is not None
+        if self._piecewise_prefill and layers.graph_uses_replay_batch(num_tokens):
+            return False
+        window = layers.window
+        # Prefix-hit / P->D SWA-replayed requests (`replay_start > 0`) already
+        # mask below `replay_start` inside SWA metadata and never ran earlier
+        # trimmed local prefill chunks; excluding them prevents spurious eager
+        # fallback on Decode when `long_prefill_token_threshold == 0`.
+        not_replayed = (
+            self._replay_start_np[idx_mapping] == 0 if idx_mapping is not None else True
+        )
+        return bool(
+            (
+                is_prefilling
+                & not_replayed
+                & (num_computed_prefill_tokens > 0)
+                & (prefill_len > remaining)
+                & (num_computed_prefill_tokens < prefill_len - remaining + window)
+            ).any()
+        )
+
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         super().add_request(req_index, new_req_data)
         self._replay_start_np[req_index] = new_req_data.replay_start
+        self._boundary_replay_end_np[req_index] = new_req_data.boundary_replay_end
         if self.decoder_replay_layers is not None:
             params = new_req_data.sampling_params
             self._keeps_rows_np[req_index] = (
@@ -337,6 +985,42 @@ class DeepseekV41ModelState(DefaultModelState):
                     or params.prompt_logprob_token_ids is not None
                 )
             ) or self.vllm_config.aux_output_config.enable_return_routed_experts
+
+    def _get_mm_gather_min_positions(
+        self, input_batch: InputBatch
+    ) -> np.ndarray | None:
+        """Skip multimodal embedding gather for boundary-cached Decode tokens.
+
+        On Decode (`boundary_cache is not None` and not encoder-only prefill),
+        non-draft requests whose entire scheduled step lies within
+        `boundary_replay_end` skip L0..19 via `boundary_cache` (`h_20`), so
+        they never run `embed_tokens` or require cached vision embeddings.
+        Requests running L0..19 (past `boundary_replay_end`, fallback full
+        prefill, or unchunked straddling steps) gather embeddings normally.
+        """
+        if (
+            self._boundary_cache is None
+            or self.vllm_config.is_dsv41_encoder_only_prefill
+        ):
+            return None
+        num_reqs = input_batch.num_reqs
+        b_end = self._boundary_replay_end_np[input_batch.idx_mapping_np[:num_reqs]]
+        if not b_end.any():
+            return None
+        q_lens = np.diff(input_batch.query_start_loc_np[: num_reqs + 1])
+        scheduled_upper = (
+            input_batch.num_scheduled_tokens[:num_reqs]
+            if input_batch.num_scheduled_tokens is not None
+            else q_lens
+        )
+        start_pos = input_batch.num_computed_tokens_np[:num_reqs]
+        is_boundary_req = (b_end > 0) & (start_pos + scheduled_upper <= b_end)
+        num_drafts = input_batch.num_draft_tokens_per_req
+        if num_drafts is not None:
+            is_boundary_req = is_boundary_req & (num_drafts[:num_reqs] <= 0)
+        if not is_boundary_req.any():
+            return None
+        return np.where(is_boundary_req, b_end, 0)
 
     def prepare_inputs(
         self, input_batch: InputBatch, req_states: RequestState
@@ -387,23 +1071,24 @@ class DeepseekV41ModelState(DefaultModelState):
         model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
     ) -> dict[str, Any]:
         if self._replay is None:
-            groups = kv_cache_config.kv_cache_groups
-            self._replay = (
-                max(group.prefix_replay_tokens for group in groups),
-                torch.tensor(
-                    [i for i, group in enumerate(groups) if group.prefix_cacheable],
-                    dtype=torch.int32,
-                    device=self.device,
+            self._replay = self._init_replay(kv_cache_config)
+        if self._boundary_cache is not None and self._boundary_group_id is None:
+            self._boundary_group_id = next(
+                (
+                    gid
+                    for gid, group in enumerate(kv_cache_config.kv_cache_groups)
+                    if self._boundary_cache.prefix in group.layer_names
                 ),
+                None,
             )
-            if self.decoder_replay_layers is not None:
-                self._kept_slot_mappings = torch.zeros(
-                    len(groups),
-                    self.max_num_tokens,
-                    dtype=torch.int64,
-                    device=self.device,
-                )
-            self._warm_up_replay_kernels(input_batch, slot_mappings)
+        is_target_attn = self._is_target_attn_groups(attn_groups)
+        can_boundary_skip = (
+            self._boundary_cache is not None
+            and not self.vllm_config.is_dsv41_encoder_only_prefill
+            and is_target_attn
+        )
+        if can_boundary_skip:
+            self.model.set_boundary_skip_batch(None, ubatch_idx)
         if self.decoder_replay_layers is not None and self._replay_attn_groups is None:
             # Builder init uploads to the device: build on the first (warmup) batch.
             self._init_replay_attn_groups(attn_groups, kv_cache_config)
@@ -418,13 +1103,23 @@ class DeepseekV41ModelState(DefaultModelState):
                 self._replay_start_np[input_batch.idx_mapping_np[:num_reqs]],
                 0,
             ).astype(np.int32)
-            replay_start = self._upload_replay_start(replay_start_np, num_reqs)
+            boundary_end_np = np.where(
+                input_batch.is_prefilling_np[:num_reqs],
+                self._boundary_replay_end_np[input_batch.idx_mapping_np[:num_reqs]],
+                0,
+            ).astype(np.int32)
+            replay_start = self._upload_replay_start(
+                replay_start_np, num_reqs, ubatch_idx
+            )
+            boundary_end = self._upload_boundary_replay_end(
+                boundary_end_np, num_reqs, ubatch_idx
+            )
             local_slot_mappings = slot_mappings
             if window and self.pcp_size > 1:
                 local_slot_mappings = slot_mappings.chunk(self.pcp_size, dim=1)[
                     get_pcp_group().rank_in_group
                 ]
-            if window and replay_start_np.any():
+            if window and (replay_start_np.any() or boundary_end_np.any()):
                 # The replayed tokens rebuild window KV only: their slots in the
                 # prefix-cacheable groups are padded so the cached KV stays as is.
                 _pad_replayed_slots_kernel[(num_reqs,)](
@@ -434,6 +1129,7 @@ class DeepseekV41ModelState(DefaultModelState):
                     input_batch.query_start_loc,
                     input_batch.positions,
                     replay_start,
+                    boundary_end,
                     window,
                     PAD_SLOT_ID,
                     NUM_GROUPS=cacheable_groups.numel(),
@@ -447,17 +1143,93 @@ class DeepseekV41ModelState(DefaultModelState):
                 )
             assert model_specific_attn_metadata is None
             model_specific_attn_metadata = ReplayAttnMetadata(replay_start)
-        attn_metadata = self._build_attn_metadata(
-            input_batch,
-            cudagraph_mode,
-            block_tables,
-            slot_mappings,
-            attn_groups,
-            kv_cache_config,
-            for_capture=for_capture,
-            ubatch_idx=ubatch_idx,
-            model_specific_attn_metadata=model_specific_attn_metadata,
+        boundary_skip = (
+            self._prepare_boundary_skip_batch(
+                input_batch,
+                cudagraph_mode,
+                block_tables,
+                slot_mappings,
+                attn_groups,
+                kv_cache_config,
+                replay_start,
+                ubatch_idx=ubatch_idx,
+            )
+            if can_boundary_skip and not for_capture
+            else None
         )
+        if boundary_skip is not None:
+            if self.token_parallel_prefixes:
+                self._token_parallel_step = False
+                self.model.set_token_parallel_step(False)
+            if self.decoder_replay_layers is not None:
+                self.decoder_replay_layers.set_replay_batch(None, ubatch_idx)
+            if boundary_skip.decoder_forward_context is not None:
+                # Both L0..19 (`full_forward_context`) and L20..39
+                # (`decoder_forward_context`) override the outer ForwardContext,
+                # so skip the redundant outer 40-layer metadata build.
+                return cast(
+                    dict[str, Any],
+                    boundary_skip.decoder_forward_context.attn_metadata,
+                )
+        shards_rows = (
+            boundary_skip is None
+            and is_target_attn
+            and bool(self.token_parallel_prefixes)
+            and self._shards_rows(
+                input_batch.num_tokens_after_padding,
+                CUDAGraphMode.FULL if for_capture else cudagraph_mode,
+                ubatch_idx,
+            )
+        )
+        outer_attn_groups = (
+            self._non_token_parallel_attn_groups(attn_groups)
+            if shards_rows
+            else attn_groups
+        )
+        if shards_rows and not any(outer_attn_groups):
+            attn_metadata: dict[str, Any] = {}
+        else:
+            attn_metadata = self._build_attn_metadata(
+                input_batch,
+                cudagraph_mode,
+                block_tables,
+                slot_mappings,
+                outer_attn_groups,
+                kv_cache_config,
+                for_capture=for_capture,
+                ubatch_idx=ubatch_idx,
+                model_specific_attn_metadata=model_specific_attn_metadata,
+            )
+        if boundary_skip is not None or not is_target_attn:
+            return attn_metadata
+        shard_metadata: dict[str, Any] = {}
+        if shards_rows:
+            shard_metadata = self._token_parallel_attn_metadata(
+                input_batch,
+                block_tables,
+                slot_mappings,
+                attn_groups,
+                kv_cache_config,
+                replay_start,
+                ubatch_idx,
+            )
+            attn_metadata.update(
+                {
+                    prefix: shard_metadata[prefix]
+                    for prefix in self.token_parallel_prefixes
+                }
+            )
+            if (
+                self._boundary_cache is not None
+                and self.vllm_config.is_dsv41_encoder_only_prefill
+            ):
+                self._attach_boundary_tail_rows(
+                    input_batch,
+                    slot_mappings,
+                    attn_metadata,
+                    get_token_parallel_group(),
+                    ubatch_idx=ubatch_idx,
+                )
         if self.decoder_replay_layers is not None:
             assert replay_start is not None
             self._prepare_replay_batch(
@@ -468,61 +1240,1061 @@ class DeepseekV41ModelState(DefaultModelState):
                 attn_groups,
                 kv_cache_config,
                 replay_start,
+                ubatch_idx=ubatch_idx,
             )
+            layers = self.decoder_replay_layers
+            replay_batch = layers.get_replay_batch(ubatch_idx)
+            # A replay batch of a quarter of the rows or fewer gathers only its
+            # rows; the first replay layer writes every row's KV from the shards.
+            if (
+                shard_metadata
+                and replay_batch is not None
+                and 4 * replay_batch.rows.numel() <= input_batch.num_tokens
+            ):
+                replay_batch.shard_write = True
+                attn_metadata.update(
+                    {prefix: shard_metadata[prefix] for prefix in layers.write_prefixes}
+                )
         return attn_metadata
 
-    def _upload_replay_start(self, values: np.ndarray, num_reqs: int) -> torch.Tensor:
-        """Copy the batch's replay starts to their device buffer."""
-        return self._replay_start_staging.copy_to_gpu(
-            values, out=self._replay_start[:num_reqs]
+    def _non_token_parallel_attn_groups(
+        self, attn_groups: list[list[AttentionGroup]]
+    ) -> list[list[AttentionGroup]]:
+        """Filter out attention groups whose layers are all overwritten by the
+        token-parallel metadata pass."""
+        tp_prefixes = self.token_parallel_prefixes
+        return [
+            [
+                group
+                for group in groups
+                if not set(group.layer_names).issubset(tp_prefixes)
+            ]
+            for groups in attn_groups
+        ]
+
+    def _shards_rows(
+        self, num_tokens: int, cudagraph_mode: CUDAGraphMode, ubatch_idx: int
+    ) -> bool:
+        """Whether this step shards the token-parallel layers' rows, which the
+        model's layers are set to: a graph replay runs no `forward` to set it.
+        A step's later microbatches keep its first one's choice."""
+        from .model import shards_token_parallel_rows
+
+        if ubatch_idx == 0:
+            self._token_parallel_step = shards_token_parallel_rows(
+                num_tokens, self.token_parallel_min_tokens, cudagraph_mode
+            )
+            self.model.set_token_parallel_step(self._token_parallel_step)
+        return self._token_parallel_step
+
+    def _token_parallel_attn_metadata(
+        self,
+        input_batch: InputBatch,
+        block_tables: tuple[torch.Tensor, ...],
+        slot_mappings: torch.Tensor,
+        attn_groups: list[list[AttentionGroup]],
+        kv_cache_config: KVCacheConfig,
+        replay_start: torch.Tensor | None,
+        ubatch_idx: int,
+    ) -> dict[str, Any]:
+        """The token-parallel layers' metadata for this rank's token shard.
+
+        The model shards the rows evenly across the TP ranks (`sp_shard`).
+        A request keeps its rows inside this rank's shard, as a request that
+        ends at its last local row; requests without local rows drop out, and
+        an empty shard keeps the first request with none. Every rank caches
+        the gathered KV of all rows, so the slot mappings stay the batch's,
+        padded to the ranks' shards in rank order.
+        """
+        tp_group = get_token_parallel_group()
+        prefixes = self.token_parallel_prefixes
+        if self.decoder_replay_layers is not None:
+            prefixes = prefixes | self.decoder_replay_layers.write_prefixes
+        if self._token_parallel_attn_groups is None:
+            groups = self._copy_attn_groups(attn_groups, kv_cache_config, prefixes)
+            for group in (group for copies in groups for group in copies):
+                for builder in group.metadata_builders:
+                    set_group = getattr(builder, "set_token_parallel_group", None)
+                    if set_group is None:
+                        raise NotImplementedError(
+                            f"{type(builder).__name__} has no token-parallel mode."
+                        )
+                    set_group(tp_group)
+            self._token_parallel_attn_groups = groups
+        tp_size = tp_group.world_size
+        num_reqs, num_tokens = input_batch.num_reqs, input_batch.num_tokens
+        selected, local_lens, later, shard = token_parallel_shard(
+            input_batch.query_start_loc_np[: num_reqs + 1],
+            num_tokens,
+            input_batch.num_tokens_after_padding,
+            tp_size,
+            tp_group.rank_in_group,
         )
+        staging = self._token_parallel_staging[ubatch_idx]
+        selected_gpu = staging.selected.copy_to_gpu(selected)
+        local_query_start_loc = np.zeros(selected.size + 1, dtype=np.int32)
+        np.cumsum(local_lens, out=local_query_start_loc[1:])
+        query_start_loc_cpu = torch.from_numpy(local_query_start_loc)
+        seq_lens_cpu = input_batch.seq_lens_cpu_upper_bound[
+            selected
+        ] - torch.from_numpy(later)
+        padded_slot_mappings = slot_mappings.new_full(
+            (slot_mappings.shape[0], tp_size * shard), PAD_SLOT_ID
+        )
+        padded_slot_mappings[:, :num_tokens] = slot_mappings[:, :num_tokens]
+        prompt_lens = input_batch.prompt_lens
+        # Spans hold absolute positions, so a shard's request keeps its own.
+        mm_req_doc_ranges = None
+        if self.mm_prefix_ranges is not None:
+            mm_req_doc_ranges = {
+                j: self.mm_prefix_ranges.get(input_batch.req_ids[i], [])
+                for j, i in enumerate(selected)
+            }
+        cache_positions = torch.nn.functional.pad(
+            input_batch.positions[: input_batch.num_tokens_after_padding],
+            (0, tp_size * shard - input_batch.num_tokens_after_padding),
+        )
+        metadata = build_attn_metadata(
+            attn_groups=self._token_parallel_attn_groups,
+            num_reqs=selected.size,
+            num_tokens=int(local_lens.sum()),
+            query_start_loc_gpu=staging.query_start_loc.copy_to_gpu(
+                local_query_start_loc
+            ),
+            query_start_loc_cpu=query_start_loc_cpu,
+            max_query_len=int(local_lens.max()),
+            seq_lens=input_batch.seq_lens[selected_gpu]
+            - staging.later.copy_to_gpu(later),
+            max_seq_len=int(seq_lens_cpu.max()),
+            block_tables=tuple(table[selected_gpu] for table in block_tables),
+            slot_mappings=padded_slot_mappings,
+            kv_cache_config=kv_cache_config,
+            seq_lens_cpu_upper_bound=seq_lens_cpu,
+            positions=sp_shard(
+                input_batch.positions[: input_batch.num_tokens_after_padding]
+            ),
+            is_prefilling=torch.from_numpy(input_batch.is_prefilling_np[selected]),
+            mm_req_doc_ranges=mm_req_doc_ranges,
+            rswa_prefix_lens=None
+            if prompt_lens is None
+            else (
+                prompt_lens[selected]
+                if prompt_lens.device.type == "cpu"
+                else prompt_lens[selected_gpu]
+                if prompt_lens.device == selected_gpu.device
+                else prompt_lens[selected_gpu.to(prompt_lens.device)]
+            ),
+            req_idx=input_batch.idx_mapping_np[selected],
+            ubatch_idx=ubatch_idx,
+            model_specific_attn_metadata=TokenParallelAttnMetadata(
+                None if replay_start is None else replay_start[selected_gpu],
+                cache_positions,
+                token_parallel_cache_slot_mappings(
+                    self._token_parallel_attn_groups,
+                    ubatch_idx,
+                    input_batch,
+                    block_tables,
+                    padded_slot_mappings,
+                ),
+                token_parallel_compressor_links(
+                    self._token_parallel_attn_groups,
+                    ubatch_idx,
+                    input_batch.query_start_loc_np[: num_reqs + 1],
+                    num_tokens,
+                    input_batch.num_tokens_after_padding,
+                    tp_size,
+                    block_tables,
+                    cache_positions,
+                    staging=staging,
+                ),
+            ),
+        )
+        self._attach_window_rows(
+            input_batch, metadata, shard, tp_group, staging=staging
+        )
+        return {prefix: metadata[prefix] for prefix in prefixes}
+
+    def _attach_window_rows(
+        self,
+        input_batch: InputBatch,
+        metadata: dict[str, Any],
+        shard: int,
+        tp_group: Any,
+        staging: _TokenParallelStaging | None = None,
+    ) -> None:
+        """Have the token-parallel layers exchange only the SWA rows that the
+        other ranks' windows read (`token_parallel_window_rows`) instead of
+        gathering every row. Steps with image spans, whose windows widen
+        inside the span, keep the full gather."""
+        layers = self.decoder_replay_layers
+        window = (
+            layers.window
+            if layers is not None
+            else (
+                getattr(
+                    self.vllm_config.model_config.hf_text_config,
+                    "sliding_window",
+                    None,
+                )
+                if self.vllm_config.is_dsv41_encoder_only_prefill
+                else None
+            )
+        )
+        if window is None or (
+            self.mm_prefix_ranges is not None
+            and any(
+                self.mm_prefix_ranges.get(req_id)
+                for req_id in input_batch.req_ids[: input_batch.num_reqs]
+            )
+        ):
+            return
+        tp_size, rank = tp_group.world_size, tp_group.rank_in_group
+        per_rank = token_parallel_window_rows(
+            input_batch.query_start_loc_np[: input_batch.num_reqs + 1],
+            input_batch.num_tokens,
+            shard,
+            tp_size,
+            window,
+        )
+        width = max(8, -(-max(rows.size for rows in per_rank) // 8) * 8)
+        if width >= shard:
+            return
+        export_rows = np.zeros(width, dtype=np.int64)
+        export_rows[: per_rank[rank].size] = per_rank[rank]
+        import_rows = np.zeros(tp_size * width, dtype=np.int64)
+        valid = np.zeros(tp_size * width, dtype=bool)
+        for r, rows in enumerate(per_rank):
+            import_rows[r * width : r * width + rows.size] = r * shard + rows
+            # This rank's own rows go into its cache with its queries.
+            valid[r * width : r * width + rows.size] = r != rank
+        export_gpu = _upload_np(
+            export_rows,
+            self.device,
+            staging.window_export if staging is not None else None,
+            device_copy=True,
+        )
+        import_gpu = _upload_np(
+            import_rows,
+            self.device,
+            staging.window_import if staging is not None else None,
+        )
+        valid_gpu = _upload_np(
+            valid,
+            self.device,
+            staging.window_valid if staging is not None else None,
+        )
+        built: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+        for prefix in self.token_parallel_prefixes:
+            md = metadata.get(prefix)
+            if not isinstance(md, DeepseekSparseSWAMetadata) or (
+                md.cache_slot_mapping is None or md.cache_positions is None
+            ):
+                continue
+            if id(md) not in built:
+                slots = torch.where(
+                    valid_gpu,
+                    md.cache_slot_mapping.index_select(0, import_gpu),
+                    PAD_SLOT_ID,
+                )
+                positions = md.cache_positions.index_select(0, import_gpu)
+                built[id(md)] = (export_gpu, slots, positions)
+            md.token_parallel_rows = built[id(md)]
+
+    def _upload_replay_start(
+        self, values: np.ndarray, num_reqs: int, ubatch_idx: int = 0
+    ) -> torch.Tensor:
+        """Copy the batch's replay starts to their device buffer."""
+        return self._replay_start_staging[ubatch_idx].copy_to_gpu(
+            values, out=self._replay_start[ubatch_idx][:num_reqs]
+        )
+
+    def _upload_boundary_replay_end(
+        self, values: np.ndarray, num_reqs: int, ubatch_idx: int = 0
+    ) -> torch.Tensor:
+        """Copy the batch's boundary replay end positions to their device buffer."""
+        return self._boundary_replay_end_staging[ubatch_idx].copy_to_gpu(
+            values, out=self._boundary_replay_end[ubatch_idx][:num_reqs]
+        )
+
+    def _attach_boundary_tail_rows(
+        self,
+        input_batch: InputBatch,
+        slot_mappings: torch.Tensor,
+        attn_metadata: dict[str, Any],
+        tp_group: Any,
+        ubatch_idx: int = 0,
+    ) -> None:
+        """Attach tail-row export indices and destination slots for
+        `DeepseekV4BoundaryCache.store_token_parallel` on token-parallel P."""
+        if self._boundary_cache is None or self._boundary_group_id is None:
+            return
+        md = attn_metadata.get(self._boundary_cache.prefix)
+        if not isinstance(md, DeepseekV4BoundaryCacheMetadata):
+            return
+        tp_size = tp_group.world_size
+        rank = tp_group.rank_in_group
+        shard = (input_batch.num_tokens_after_padding + tp_size - 1) // tp_size
+        per_rank = token_parallel_tail_rows(
+            input_batch.query_start_loc_np[: input_batch.num_reqs + 1],
+            input_batch.num_tokens,
+            shard,
+            tp_size,
+            self._boundary_cache.window_size,
+        )
+        width = max((rows.size for rows in per_rank), default=0)
+        if width == 0:
+            md.token_parallel_export = (
+                torch.empty(0, dtype=torch.int64, device=self.device),
+                torch.empty(0, dtype=torch.int64, device=self.device),
+            )
+            return
+        export_rows = np.zeros(width, dtype=np.int64)
+        export_rows[: per_rank[rank].size] = per_rank[rank]
+        import_rows = np.zeros(tp_size * width, dtype=np.int64)
+        valid = np.zeros(tp_size * width, dtype=bool)
+        for r, rows in enumerate(per_rank):
+            import_rows[r * width : r * width + rows.size] = r * shard + rows
+            valid[r * width : r * width + rows.size] = True
+        tp_staging_list = getattr(self, "_token_parallel_staging", None)
+        staging = (
+            tp_staging_list[ubatch_idx]
+            if tp_staging_list and ubatch_idx < len(tp_staging_list)
+            else None
+        )
+        export_gpu = _upload_np(
+            export_rows,
+            self.device,
+            staging.boundary_export if staging is not None else None,
+            device_copy=True,
+        )
+        import_gpu = _upload_np(
+            import_rows,
+            self.device,
+            staging.boundary_import if staging is not None else None,
+        )
+        valid_gpu = _upload_np(
+            valid,
+            self.device,
+            staging.boundary_valid if staging is not None else None,
+        )
+        boundary_slots = slot_mappings[self._boundary_group_id]
+        padded_slots = boundary_slots.new_full((tp_size * shard,), PAD_SLOT_ID)
+        padded_slots[: input_batch.num_tokens] = boundary_slots[
+            : input_batch.num_tokens
+        ]
+        import_slots = torch.where(
+            valid_gpu, padded_slots.index_select(0, import_gpu), PAD_SLOT_ID
+        )
+        md.token_parallel_export = (export_gpu, import_slots)
+
+    @staticmethod
+    def _active_attn_groups_mask(
+        attn_groups: Sequence[Sequence[AttentionGroup]], num_kv_groups: int
+    ) -> tuple[bool, ...] | None:
+        if len(attn_groups) != num_kv_groups:
+            return None
+        mask = tuple(
+            bool(groups_with_metadata_builders(groups)) for groups in attn_groups
+        )
+        return mask if any(mask) else None
+
+    def _agree_boundary_skip_across_dp(
+        self,
+        has_boundary: bool,
+        has_full: bool,
+        num_full_tokens: int,
+        num_decoder_tokens: int,
+        full_has_prefill: bool,
+        full_num_reqs: int,
+        full_uniform_q: int,
+        full_max_q: int,
+        full_has_mm: bool = False,
+    ) -> tuple[
+        bool,
+        bool,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        bool,
+        int,
+        int | None,
+        int | None,
+        bool,
+    ]:
+        """Coordinate boundary-skip activation, L0..19 / L20..39 subgraph token
+        counts, and pure-decode FULL dispatch parameters across DP ranks so
+        EP/DP collectives stay in lockstep."""
+        parallel_config = self.vllm_config.parallel_config
+        agreed = torch.zeros(9, parallel_config.data_parallel_size, dtype=torch.int32)
+        agreed[:, parallel_config.data_parallel_rank] = torch.tensor(
+            [
+                int(has_boundary),
+                int(has_full),
+                max(num_full_tokens, 1),
+                max(num_decoder_tokens, 1),
+                int(full_has_prefill),
+                max(full_num_reqs, 1),
+                full_uniform_q,
+                full_max_q,
+                int(full_has_mm),
+            ]
+        )
+        if not should_skip_dp_coordination():
+            dist.all_reduce(agreed, group=get_dp_group().cpu_group)
+        if not bool(agreed[0].any()):
+            return False, False, None, None, False, 0, None, None, False
+        any_runs_encoder = bool(agreed[1].any())
+        enc_pure_decode = bool(agreed[1].all()) and not bool(agreed[4].any())
+        enc_max_reqs = int(agreed[5].max())
+        q0 = int(agreed[6, 0])
+        enc_uniform_q = (
+            q0 if enc_pure_decode and q0 > 0 and bool((agreed[6] == q0).all()) else None
+        )
+        enc_max_q = int(agreed[7].max()) if enc_pure_decode else None
+        enc_has_mm = bool(agreed[8].any())
+        return (
+            True,
+            any_runs_encoder,
+            agreed[2] if any_runs_encoder else None,
+            agreed[3],
+            enc_pure_decode,
+            enc_max_reqs,
+            enc_uniform_q,
+            enc_max_q,
+            enc_has_mm,
+        )
+
+    def _prepare_boundary_decoder_graph(
+        self,
+        input_batch: InputBatch,
+        block_tables: tuple[torch.Tensor, ...],
+        slot_mappings: torch.Tensor,
+        attn_groups: list[list[AttentionGroup]],
+        kv_cache_config: KVCacheConfig,
+        replay_start: torch.Tensor | None,
+        dp_decoder_tokens: torch.Tensor | None,
+        ubatch_idx: int,
+    ) -> tuple[
+        ForwardContext | None,
+        Any | None,
+    ]:
+        """Dispatch a PIECEWISE CUDA graph for `L20..39` on a boundary-skip step."""
+        decoder_cg = (
+            self.boundary_decoder_cudagraphs[ubatch_idx]
+            if self.boundary_decoder_cudagraphs
+            else None
+        )
+        if decoder_cg is None:
+            return None, None
+        num_reqs = input_batch.num_reqs
+        num_tokens = input_batch.num_tokens
+        dp_dec_max = (
+            num_tokens if dp_decoder_tokens is None else int(dp_decoder_tokens.max())
+        )
+        dec_desc = decoder_cg.dispatch(num_reqs, dp_dec_max, None, 0)
+        if dec_desc.cg_mode != CUDAGraphMode.PIECEWISE:
+            return None, None
+        dec_padded = dec_desc.num_tokens
+        if self._boundary_decoder_attn_groups is None:
+            self._boundary_decoder_attn_groups = self._copy_attn_groups(
+                attn_groups, kv_cache_config, self._decoder_boundary_metadata_prefixes
+            )
+        dec_slot_mappings = decoder_cg.set_slot_mappings(
+            slot_mappings[:, :num_tokens], dec_padded
+        )
+        dec_positions = decoder_cg.set_positions(
+            input_batch.positions[:num_tokens], dec_padded
+        )
+        dec_query_start_loc = decoder_cg.set_query_start_loc(
+            input_batch.query_start_loc[: num_reqs + 1], dec_padded
+        )
+        dec_is_padding = decoder_cg.set_padding_mask(num_tokens, dec_padded)
+        q_start_np = input_batch.query_start_loc_np[: num_reqs + 1]
+        q_lens = np.diff(q_start_np)
+        dec_max_q = max(int(q_lens.max()), input_batch.max_query_len or 0)
+        seq_lens_cpu = input_batch.seq_lens_cpu_upper_bound[:num_reqs]
+        mm_req_doc_ranges = (
+            {
+                i: self.mm_prefix_ranges.get(input_batch.req_ids[i], [])
+                for i in range(num_reqs)
+            }
+            if self.mm_prefix_ranges is not None
+            else None
+        )
+        dec_attn_metadata = build_attn_metadata(
+            attn_groups=self._boundary_decoder_attn_groups,
+            num_reqs=num_reqs,
+            num_tokens=num_tokens,
+            query_start_loc_gpu=dec_query_start_loc,
+            query_start_loc_cpu=torch.from_numpy(q_start_np),
+            max_query_len=dec_max_q,
+            seq_lens=input_batch.seq_lens[:num_reqs],
+            max_seq_len=int(seq_lens_cpu.max()),
+            block_tables=tuple(t[:num_reqs] for t in block_tables),
+            slot_mappings=dec_slot_mappings,
+            kv_cache_config=kv_cache_config,
+            seq_lens_cpu_upper_bound=seq_lens_cpu,
+            positions=dec_positions,
+            is_prefilling=torch.from_numpy(input_batch.is_prefilling_np[:num_reqs]),
+            mm_req_doc_ranges=mm_req_doc_ranges,
+            rswa_prefix_lens=input_batch.prompt_lens,
+            req_idx=input_batch.idx_mapping_np[:num_reqs],
+            ubatch_idx=ubatch_idx,
+            model_specific_attn_metadata=None
+            if replay_start is None
+            else ReplayAttnMetadata(replay_start),
+        )
+        dec_dp_metadata = (
+            DPMetadata.make(
+                self.vllm_config.parallel_config,
+                dec_padded,
+                torch.full_like(dp_decoder_tokens, dec_padded),
+            )
+            if dp_decoder_tokens is not None
+            else None
+        )
+        dec_forward_context = create_forward_context(
+            dec_attn_metadata,
+            self.vllm_config,
+            dp_metadata=dec_dp_metadata,
+            is_padding=dec_is_padding,
+            cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE,
+            batch_descriptor=BatchDescriptor(num_tokens=dec_padded),
+            slot_mapping=build_slot_mappings_by_layer(
+                dec_slot_mappings, kv_cache_config
+            ),
+        )
+        return dec_forward_context, decoder_cg.run
+
+    def _is_target_attn_groups(self, attn_groups: list[list[AttentionGroup]]) -> bool:
+        """Whether `attn_groups` targets the main model (not a draft-only pass)."""
+        enc = self._encoder_prefix_metadata_prefixes
+        dec = self._decoder_boundary_metadata_prefixes
+        if (not enc and not dec) or not any(attn_groups):
+            return True
+        return any(
+            not enc.isdisjoint(group.layer_names)
+            or not dec.isdisjoint(group.layer_names)
+            for groups in attn_groups
+            for group in groups
+        )
+
+    def _prepare_boundary_skip_batch(
+        self,
+        input_batch: InputBatch,
+        cudagraph_mode: CUDAGraphMode,
+        block_tables: tuple[torch.Tensor, ...],
+        slot_mappings: torch.Tensor,
+        attn_groups: list[list[AttentionGroup]],
+        kv_cache_config: KVCacheConfig,
+        replay_start: torch.Tensor | None,
+        ubatch_idx: int = 0,
+    ) -> BoundarySkipBatch | None:
+        """Build `BoundarySkipBatch` on Decode when any request replays tokens
+        whose `h_20` + L0..19 SWA KV were loaded from encoder-only P."""
+        if self._boundary_cache is None or self._boundary_group_id is None:
+            return None
+        if cudagraph_mode != CUDAGraphMode.NONE:
+            return None
+        num_reqs = input_batch.num_reqs
+        prefilling = input_batch.is_prefilling_np[:num_reqs]
+        idx_mapping_np = input_batch.idx_mapping_np[:num_reqs]
+        q_start = input_batch.query_start_loc_np[: num_reqs + 1]
+        q_lens = np.diff(q_start)
+        b_end = self._boundary_replay_end_np[idx_mapping_np]
+        start_pos = input_batch.num_computed_prefill_tokens_np[:num_reqs]
+        num_drafts = input_batch.num_draft_tokens_per_req
+        has_drafts = (
+            num_drafts[:num_reqs] > 0
+            if num_drafts is not None
+            else np.zeros(num_reqs, dtype=bool)
+        )
+        scheduled_upper = (
+            input_batch.num_scheduled_tokens[:num_reqs]
+            if input_batch.num_scheduled_tokens is not None
+            else q_lens
+        )
+        # Never mark spec-padded requests (e.g. `pad_spec_decode` 1-token
+        # prefill tails) as boundary-skip rows: adaptive verification may
+        # reallocate their draft rows on device, and draft tokens have no
+        # boundary-cached `h_20`.
+        is_boundary_req = (
+            prefilling
+            & ~has_drafts
+            & (b_end > 0)
+            & (start_pos + scheduled_upper <= b_end)
+        )
+
+        has_boundary = bool(is_boundary_req.any())
+        full_req_idx_np = np.flatnonzero(~is_boundary_req)
+        has_full = full_req_idx_np.size > 0
+        num_full_tokens = int(q_lens[full_req_idx_np].sum()) if has_full else 0
+        local_full_num_reqs = int(full_req_idx_np.size)
+        local_full_has_prefill = (
+            bool(prefilling[full_req_idx_np].any()) if has_full else False
+        )
+        local_full_max_q = (
+            max(
+                int(q_lens[full_req_idx_np].max()),
+                int(scheduled_upper[full_req_idx_np].max()),
+            )
+            if has_full
+            else 0
+        )
+        local_enc_pure_decode = has_full and not local_full_has_prefill
+        local_enc_uniform_q = get_uniform_decode_token_count(
+            local_full_num_reqs,
+            num_full_tokens,
+            local_full_max_q,
+            local_enc_pure_decode,
+        )
+        # Boundary-skip L0..19 CUDA graphs take token ids only; if any
+        # non-boundary prefill row overlaps multimodal embeddings, keep L0..19
+        # eager with unpadded metadata so `dec_inputs_embeds` runs cleanly while
+        # L20..39 still replays its PIECEWISE CUDA graph.
+        local_full_has_mm = False
+        encoder_cache = (
+            getattr(self, "encoder_cache", None)
+            if getattr(self, "supports_mm_inputs", False)
+            else None
+        )
+        if has_full and local_full_has_prefill and encoder_cache is not None:
+            for req_i in full_req_idx_np:
+                if not prefilling[req_i]:
+                    continue
+                mm_features = encoder_cache.mm_features.get(input_batch.req_ids[req_i])
+                if not mm_features:
+                    continue
+                s = int(start_pos[req_i])
+                e = s + int(scheduled_upper[req_i])
+                if s < e:
+                    lo, hi = get_mm_features_in_window(mm_features, start=s, end=e)
+                    if lo < hi:
+                        local_full_has_mm = True
+                        break
+
+        dp_full_tokens: torch.Tensor | None = None
+        dp_decoder_tokens: torch.Tensor | None = None
+        if self.vllm_config.parallel_config.data_parallel_size > 1:
+            (
+                any_boundary,
+                any_runs_encoder,
+                dp_full_tokens,
+                dp_decoder_tokens,
+                enc_pure_decode,
+                enc_dispatch_reqs,
+                enc_uniform_q,
+                enc_dispatch_max_q,
+                enc_has_mm,
+            ) = self._agree_boundary_skip_across_dp(
+                has_boundary,
+                has_full,
+                num_full_tokens,
+                input_batch.num_tokens,
+                local_full_has_prefill,
+                local_full_num_reqs,
+                local_enc_uniform_q or 0,
+                local_full_max_q,
+                local_full_has_mm,
+            )
+            if not any_boundary:
+                return None
+        else:
+            if not has_boundary:
+                return None
+            any_runs_encoder = has_full
+            enc_pure_decode = local_enc_pure_decode
+            enc_dispatch_reqs = local_full_num_reqs
+            enc_uniform_q = local_enc_uniform_q
+            enc_dispatch_max_q = local_full_max_q if enc_pure_decode else None
+            enc_has_mm = local_full_has_mm
+
+        boundary_req_idx_np = np.flatnonzero(is_boundary_req)
+        num_boundary_tokens = (
+            int(q_lens[boundary_req_idx_np].sum())
+            if boundary_req_idx_np.size > 0
+            else 0
+        )
+        total_tokens = input_batch.num_tokens
+        full_rows_gpu: torch.Tensor | None = None
+        if boundary_req_idx_np.size > 0 and not has_full:
+            boundary_rows = torch.arange(
+                num_boundary_tokens, dtype=torch.int64, device=self.device
+            )
+            boundary_slots = slot_mappings[self._boundary_group_id].index_select(
+                0, boundary_rows
+            )
+        elif boundary_req_idx_np.size > 0 and has_full:
+            # Fast path: boundary requests sit contiguously after all full
+            # requests, so even under adaptive verification (which preserves
+            # the sum of full decode tokens) row spans are exact prefix/suffix.
+            if (
+                int(full_req_idx_np[-1]) == full_req_idx_np.size - 1
+                and int(boundary_req_idx_np[0]) == full_req_idx_np.size
+            ):
+                full_rows_gpu = torch.arange(
+                    num_full_tokens, dtype=torch.int64, device=self.device
+                )
+                boundary_rows = torch.arange(
+                    num_full_tokens,
+                    num_full_tokens + num_boundary_tokens,
+                    dtype=torch.int64,
+                    device=self.device,
+                )
+            else:
+                # General interleaved path (e.g. a chunked boundary replay in
+                # `running` ahead of decode reqs under adaptive verification):
+                # derive exact token-to-request ownership from device
+                # `query_start_loc` with zero host sync.
+                qsl_gpu = input_batch.query_start_loc[: num_reqs + 1]
+                tok_arange = torch.arange(
+                    total_tokens, dtype=qsl_gpu.dtype, device=self.device
+                )
+                tok_req = torch.searchsorted(qsl_gpu[1:], tok_arange, right=True)
+                is_b_req_gpu = torch.from_numpy(is_boundary_req).to(
+                    device=self.device, non_blocking=True
+                )
+                order = torch.argsort(
+                    is_b_req_gpu.index_select(0, tok_req).to(torch.int8),
+                    stable=True,
+                )
+                full_rows_gpu = order[:num_full_tokens]
+                boundary_rows = order[
+                    num_full_tokens : num_full_tokens + num_boundary_tokens
+                ]
+            boundary_slots = slot_mappings[self._boundary_group_id].index_select(
+                0, boundary_rows
+            )
+        else:
+            boundary_rows = torch.empty(0, dtype=torch.int64, device=self.device)
+            boundary_slots = torch.empty(0, dtype=torch.int64, device=self.device)
+            if has_full:
+                full_rows_gpu = torch.arange(
+                    num_full_tokens, dtype=torch.int64, device=self.device
+                )
+
+        decoder_forward_context, decoder_run_graph = (
+            self._prepare_boundary_decoder_graph(
+                input_batch,
+                block_tables,
+                slot_mappings,
+                attn_groups,
+                kv_cache_config,
+                replay_start,
+                dp_decoder_tokens,
+                ubatch_idx,
+            )
+        )
+
+        if not any_runs_encoder:
+            batch = BoundarySkipBatch(
+                boundary_rows=boundary_rows,
+                boundary_slots=boundary_slots,
+                decoder_forward_context=decoder_forward_context,
+                decoder_run_graph=decoder_run_graph,
+            )
+            self.model.set_boundary_skip_batch(batch, ubatch_idx)
+            return batch
+
+        if self._encoder_prefix_attn_groups is None:
+            self._encoder_prefix_attn_groups = self._copy_attn_groups(
+                attn_groups, kv_cache_config, self._encoder_prefix_metadata_prefixes
+            )
+
+        if has_full:
+            assert full_rows_gpu is not None
+            full_lens = q_lens[full_req_idx_np]
+            full_q_start_np = np.zeros(full_req_idx_np.size + 1, dtype=np.int32)
+            np.cumsum(full_lens, out=full_q_start_np[1:])
+            full_req_idx_gpu = torch.from_numpy(full_req_idx_np).to(
+                dtype=torch.int64, device=self.device, non_blocking=True
+            )
+            # Under adaptive verification, `input_batch.query_start_loc` holds
+            # the real device-reallocated per-request boundaries while
+            # `query_start_loc_np` holds the host even-split budget. Derive
+            # `full_q_start_gpu` from the device tensor so L0..19 attention,
+            # indexer, and Engram see exact request spans.
+            gpu_q_lens = (
+                input_batch.query_start_loc[1 : num_reqs + 1]
+                - input_batch.query_start_loc[:num_reqs]
+            )
+            full_q_start_gpu = torch.zeros(
+                full_req_idx_np.size + 1, dtype=torch.int32, device=self.device
+            )
+            torch.cumsum(
+                gpu_q_lens.index_select(0, full_req_idx_gpu),
+                dim=0,
+                out=full_q_start_gpu[1:],
+            )
+            full_slot_mappings = slot_mappings.index_select(
+                1, full_rows_gpu
+            ).contiguous()
+            full_replay_start = (
+                None
+                if replay_start is None
+                else replay_start.index_select(0, full_req_idx_gpu)
+            )
+            full_positions = input_batch.positions.index_select(0, full_rows_gpu)
+            full_seq_lens = input_batch.seq_lens.index_select(0, full_req_idx_gpu)
+            full_seq_lens_cpu = input_batch.seq_lens_cpu_upper_bound[full_req_idx_np]
+            full_is_prefilling = torch.from_numpy(
+                input_batch.is_prefilling_np[full_req_idx_np]
+            )
+            full_prompt_lens = (
+                None
+                if input_batch.prompt_lens is None
+                else input_batch.prompt_lens.index_select(
+                    0, full_req_idx_gpu.to(input_batch.prompt_lens.device)
+                )
+            )
+            mm_req_doc_ranges = (
+                {
+                    j: self.mm_prefix_ranges.get(input_batch.req_ids[i], [])
+                    for j, i in enumerate(full_req_idx_np)
+                }
+                if self.mm_prefix_ranges is not None
+                else None
+            )
+            full_num_reqs = local_full_num_reqs
+            full_max_q = local_full_max_q
+            full_max_seq = int(full_seq_lens_cpu.max())
+            full_req_idx_arg = input_batch.idx_mapping_np[full_req_idx_np]
+            full_is_padding = torch.zeros(
+                num_full_tokens, dtype=torch.bool, device=self.device
+            )
+            full_is_dummy = False
+        else:
+            # DP > 1 rank with zero non-boundary rows: run 1 padded dummy token
+            # through L0..19 to keep EP/DP collectives aligned.
+            num_full_tokens = 1
+            full_num_reqs = 1
+            full_max_q = 1
+            full_max_seq = 1
+            full_q_start_np = np.array([0, 1], dtype=np.int32)
+            full_q_start_gpu = torch.tensor(
+                [0, 1], dtype=torch.int32, device=self.device
+            )
+            full_req_idx_gpu = None
+            full_rows_gpu = None
+            full_slot_mappings = slot_mappings.new_full(
+                (slot_mappings.shape[0], 1), PAD_SLOT_ID
+            )
+            full_replay_start = (
+                None if replay_start is None else replay_start.new_zeros(1)
+            )
+            full_positions = input_batch.positions.new_zeros(1)
+            full_seq_lens = input_batch.seq_lens.new_ones(1)
+            full_seq_lens_cpu = torch.ones(1, dtype=torch.int32)
+            full_is_prefilling = torch.zeros(1, dtype=torch.bool)
+            full_prompt_lens = (
+                None
+                if input_batch.prompt_lens is None
+                else input_batch.prompt_lens.new_ones(1)
+            )
+            mm_req_doc_ranges = None
+            full_req_idx_arg = np.zeros(1, dtype=np.int32)
+            full_is_padding = torch.ones(1, dtype=torch.bool, device=self.device)
+            full_is_dummy = True
+
+        enc_padded = num_full_tokens
+        enc_padded_reqs = full_num_reqs
+        enc_cg_mode = CUDAGraphMode.NONE
+        enc_batch_descriptor = BatchDescriptor(num_tokens=enc_padded)
+        enc_max_q = full_max_q
+        encoder_run_graph: Any = None
+        full_swa_query_start_loc = full_q_start_gpu
+        full_block_tables: tuple[torch.Tensor, ...] | None = None
+        encoder_cg = (
+            self.boundary_encoder_cudagraphs[ubatch_idx]
+            if self.boundary_encoder_cudagraphs and not enc_has_mm
+            else None
+        )
+        if encoder_cg is not None:
+            dp_enc_max = (
+                num_full_tokens if dp_full_tokens is None else int(dp_full_tokens.max())
+            )
+            enc_desc = encoder_cg.dispatch(
+                enc_dispatch_reqs,
+                dp_enc_max,
+                enc_uniform_q,
+                0,
+                max_query_len=enc_dispatch_max_q,
+            )
+            if (
+                enc_desc.cg_mode == CUDAGraphMode.FULL
+                and enc_pure_decode
+                and not full_is_dummy
+                and not bool(full_is_prefilling.any())
+            ):
+                assert enc_desc.num_reqs is not None
+                enc_padded = enc_desc.num_tokens
+                enc_padded_reqs = enc_desc.num_reqs
+                enc_cg_mode = CUDAGraphMode.FULL
+                enc_max_q = (
+                    enc_desc.max_query_len or enc_desc.uniform_token_count or full_max_q
+                )
+                enc_batch_descriptor = BatchDescriptor(
+                    num_tokens=enc_padded,
+                    num_reqs=enc_padded_reqs,
+                    uniform=enc_desc.uniform_token_count is not None,
+                )
+                encoder_run_graph = partial(encoder_cg.run, desc=enc_desc)
+                active_groups = self._active_attn_groups_mask(
+                    self._encoder_prefix_attn_groups, len(block_tables)
+                )
+                full_block_tables = encoder_cg.set_block_tables(
+                    block_tables,
+                    enc_padded_reqs,
+                    row_indices=full_req_idx_gpu,
+                    active_groups=active_groups,
+                )
+                full_slot_mappings = encoder_cg.set_slot_mappings(
+                    full_slot_mappings, enc_padded
+                )
+                full_positions = encoder_cg.set_positions(full_positions, enc_padded)
+                full_q_start_gpu = encoder_cg.set_query_start_loc(
+                    full_q_start_gpu, enc_padded, num_reqs_padded=enc_padded_reqs
+                )
+                full_swa_query_start_loc = full_q_start_gpu[: full_num_reqs + 1]
+                full_seq_lens = encoder_cg.set_seq_lens(full_seq_lens, enc_padded_reqs)
+                if full_replay_start is not None:
+                    full_replay_start = encoder_cg.set_replay_start(
+                        full_replay_start, enc_padded_reqs
+                    )
+                full_prompt_lens = encoder_cg.set_prompt_lens(
+                    full_prompt_lens, enc_padded_reqs
+                )
+                full_is_padding = encoder_cg.set_padding_mask(
+                    num_full_tokens, enc_padded
+                )
+                if enc_padded_reqs > full_num_reqs:
+                    pad_reqs = enc_padded_reqs - full_num_reqs
+                    full_q_start_np = np.pad(
+                        full_q_start_np,
+                        (0, pad_reqs),
+                        constant_values=num_full_tokens,
+                    )
+                    full_seq_lens_cpu = torch.nn.functional.pad(
+                        full_seq_lens_cpu, (0, pad_reqs)
+                    )
+                    full_is_prefilling = torch.zeros(enc_padded_reqs, dtype=torch.bool)
+                    full_req_idx_arg = np.pad(full_req_idx_arg, (0, pad_reqs))
+                if dp_full_tokens is not None:
+                    dp_full_tokens = torch.full_like(dp_full_tokens, enc_padded)
+            elif enc_desc.cg_mode == CUDAGraphMode.PIECEWISE:
+                enc_padded = enc_desc.num_tokens
+                enc_cg_mode = CUDAGraphMode.PIECEWISE
+                enc_batch_descriptor = BatchDescriptor(num_tokens=enc_padded)
+                encoder_run_graph = encoder_cg.run
+                full_slot_mappings = encoder_cg.set_slot_mappings(
+                    full_slot_mappings, enc_padded
+                )
+                full_positions = encoder_cg.set_positions(full_positions, enc_padded)
+                full_q_start_gpu = encoder_cg.set_query_start_loc(
+                    full_q_start_gpu, enc_padded
+                )
+                full_swa_query_start_loc = full_q_start_gpu
+                full_is_padding = encoder_cg.set_padding_mask(
+                    0 if full_is_dummy else num_full_tokens, enc_padded
+                )
+                if dp_full_tokens is not None:
+                    dp_full_tokens = torch.full_like(dp_full_tokens, enc_padded)
+
+        if full_block_tables is None:
+            if has_full:
+                assert full_req_idx_gpu is not None
+                full_block_tables = tuple(
+                    t.index_select(0, full_req_idx_gpu) for t in block_tables
+                )
+            else:
+                full_block_tables = tuple(
+                    t.new_zeros((1, t.shape[1])) for t in block_tables
+                )
+
+        attn_num_reqs = (
+            enc_padded_reqs if enc_cg_mode == CUDAGraphMode.FULL else full_num_reqs
+        )
+        attn_num_tokens = (
+            enc_padded if enc_cg_mode == CUDAGraphMode.FULL else num_full_tokens
+        )
+        full_attn_metadata = build_attn_metadata(
+            attn_groups=self._encoder_prefix_attn_groups,
+            num_reqs=attn_num_reqs,
+            num_tokens=attn_num_tokens,
+            query_start_loc_gpu=full_q_start_gpu,
+            query_start_loc_cpu=torch.from_numpy(full_q_start_np),
+            max_query_len=enc_max_q,
+            seq_lens=full_seq_lens,
+            max_seq_len=full_max_seq,
+            block_tables=full_block_tables,
+            slot_mappings=full_slot_mappings,
+            kv_cache_config=kv_cache_config,
+            seq_lens_cpu_upper_bound=full_seq_lens_cpu,
+            positions=full_positions,
+            is_prefilling=full_is_prefilling,
+            mm_req_doc_ranges=mm_req_doc_ranges,
+            rswa_prefix_lens=full_prompt_lens,
+            req_idx=full_req_idx_arg,
+            ubatch_idx=ubatch_idx,
+            model_specific_attn_metadata=None
+            if full_replay_start is None
+            else ReplayAttnMetadata(full_replay_start),
+        )
+        dp_metadata = (
+            DPMetadata.make(
+                self.vllm_config.parallel_config, enc_padded, dp_full_tokens
+            )
+            if dp_full_tokens is not None
+            else None
+        )
+        full_forward_context = create_forward_context(
+            full_attn_metadata,
+            self.vllm_config,
+            dp_metadata=dp_metadata,
+            is_padding=full_is_padding,
+            cudagraph_runtime_mode=enc_cg_mode,
+            batch_descriptor=enc_batch_descriptor,
+            slot_mapping=build_slot_mappings_by_layer(
+                full_slot_mappings, kv_cache_config
+            ),
+        )
+        batch = BoundarySkipBatch(
+            boundary_rows=boundary_rows,
+            boundary_slots=boundary_slots,
+            full_rows=full_rows_gpu,
+            full_req_indices=full_req_idx_gpu,
+            full_forward_context=full_forward_context,
+            full_swa_query_start_loc=full_swa_query_start_loc,
+            full_is_dummy=full_is_dummy,
+            encoder_run_graph=encoder_run_graph,
+            decoder_forward_context=decoder_forward_context,
+            decoder_run_graph=decoder_run_graph,
+        )
+        self.model.set_boundary_skip_batch(batch, ubatch_idx)
+        return batch
 
     def _build_attn_metadata(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
         """The step's attention-metadata build (`DefaultModelState.prepare_attn`)."""
         return super().prepare_attn(*args, **kwargs)
 
-    def _warm_up_replay_kernels(
-        self, input_batch: InputBatch, slot_mappings: torch.Tensor
-    ) -> None:
-        """Compile the replay kernels on the buffers they run on: the startup
-        dummy batches never replay or trim, so they would not launch them."""
-        assert self._replay is not None
-        window, cacheable_groups = self._replay
-        # Pad warmup is prefix-cache SWA. A zero window must not skip the gather warmup.
-        if window:
-            _pad_replayed_slots_kernel.warmup(
-                slot_mappings,
-                slot_mappings.stride(0),
-                cacheable_groups,
-                input_batch.query_start_loc,
-                input_batch.positions,
-                self._replay_start,
-                window,
-                PAD_SLOT_ID,
-                NUM_GROUPS=cacheable_groups.numel(),
-                BLOCK=1024,
-                grid=(1,),
-            )
-        if self.decoder_replay_layers is None:
-            return
-        assert self._kept_slot_mappings is not None
-        _gather_replay_batch_kernel.warmup(
-            input_batch.query_start_loc,
-            self._dropped_before.copy_to_uva(np.zeros(1, dtype=np.int32)),
-            self._kv_floor.copy_to_uva(np.zeros(1, dtype=np.int32)),
-            self._replay_start,
-            input_batch.positions,
-            slot_mappings,
-            slot_mappings.stride(0),
-            self._kept_rows,
-            self._kept_query_start_loc,
-            self._kept_positions,
-            self._kept_slot_mappings,
-            self._kept_slot_mappings.stride(0),
-            self._kept_kv_start,
-            NUM_GROUPS=slot_mappings.shape[0],
-            BLOCK=1024,
-            grid=(1,),
+    def _init_replay(self, kv_cache_config: KVCacheConfig) -> tuple[int, torch.Tensor]:
+        """The replay window and the prefix-cacheable groups of the KV cache
+        config; allocates the replay batches' slot mappings."""
+        groups = kv_cache_config.kv_cache_groups
+        if self.decoder_replay_layers is not None:
+            for buffers in self._replay_batch_buffers:
+                buffers.slot_mappings = torch.zeros(
+                    len(groups),
+                    self.max_num_tokens,
+                    dtype=torch.int64,
+                    device=self.device,
+                )
+        return (
+            max(group.prefix_replay_tokens for group in groups),
+            torch.tensor(
+                [i for i, group in enumerate(groups) if group.prefix_cacheable],
+                dtype=torch.int32,
+                device=self.device,
+            ),
         )
 
     def _prepare_replay_batch(
@@ -535,20 +2307,26 @@ class DeepseekV41ModelState(DefaultModelState):
         kv_cache_config: KVCacheConfig,
         replay_start: torch.Tensor,
         capture_desc: BatchExecutionDescriptor | None = None,
+        ubatch_idx: int = 0,
     ) -> None:
-        """Set the replay layers' batch for this forward, or none. Eager steps trim;
-        captures and PIECEWISE graphs at the trim threshold or above break out to a
-        replay batch, trimmed or not; FULL and smaller PIECEWISE graphs keep the
-        whole batch. Under DP every rank replays if any does."""
+        """Set the replay layers' batch for this forward (microbatch), or none.
+        Eager steps trim, or break out untrimmed when a replay graph fits;
+        captures and PIECEWISE graphs at the trim threshold or above (every
+        token-parallel one) break out to a replay batch, trimmed or not; FULL and
+        smaller PIECEWISE graphs keep the whole batch. Under DP every rank
+        replays if any does."""
         layers = self.decoder_replay_layers
         assert layers is not None
-        layers.replay_batch = None
+        layers.set_replay_batch(None, ubatch_idx)
         force_replay_batch = capture_desc is not None or (
             cudagraph_mode == CUDAGraphMode.PIECEWISE
             and layers.graph_uses_replay_batch(input_batch.num_tokens_after_padding)
         )
         if cudagraph_mode != CUDAGraphMode.NONE and not force_replay_batch:
             return
+        cudagraphs = (
+            self.replay_cudagraphs[ubatch_idx] if self.replay_cudagraphs else None
+        )
 
         num_reqs = input_batch.num_reqs
         prefilling = input_batch.is_prefilling_np[:num_reqs]
@@ -607,6 +2385,9 @@ class DeepseekV41ModelState(DefaultModelState):
             needs_replay_batch = force_replay_batch or bool(
                 ((kept_lens < query_lens) | floored)[prefilling].any()
             )
+            if cudagraphs is not None and not is_dummy:
+                # A real batch that trims nothing still runs the layers in a graph.
+                needs_replay_batch |= int(kept_lens.sum()) <= cudagraphs.max_num_tokens
         num_tokens = int(kept_lens.sum())
         if num_padded is None:
             num_padded = num_tokens
@@ -618,7 +2399,7 @@ class DeepseekV41ModelState(DefaultModelState):
         if not needs_replay_batch:
             return
 
-        cudagraphs, run_graph = self.replay_cudagraphs, None
+        run_graph = None
         cg_mode = CUDAGraphMode.NONE
         if cudagraphs is not None:
             # Every rank runs the graph that fits the largest rank's batch.
@@ -634,6 +2415,7 @@ class DeepseekV41ModelState(DefaultModelState):
             dp_metadata = DPMetadata.make(
                 self.vllm_config.parallel_config, num_padded, dp_tokens
             )
+        buffers = self._replay_batch_buffers[ubatch_idx]
         kept_batch, kept_slot_mappings = self._kept_input_batch(
             input_batch,
             slot_mappings,
@@ -641,6 +2423,7 @@ class DeepseekV41ModelState(DefaultModelState):
             kept_lens,
             kv_floor.astype(np.int32),
             num_padded,
+            buffers,
         )
         assert self._replay_attn_groups is not None
         replay_groups, first_swa_groups = self._replay_attn_groups
@@ -651,8 +2434,9 @@ class DeepseekV41ModelState(DefaultModelState):
             kept_slot_mappings,
             replay_groups,
             kv_cache_config,
+            ubatch_idx=ubatch_idx,
             model_specific_attn_metadata=ReplayAttnMetadata(
-                self._kept_kv_start[:num_reqs]
+                buffers.kv_start[:num_reqs]
             ),
         )
         # The first replay layer wrote every row's window KV: its window starts
@@ -665,6 +2449,7 @@ class DeepseekV41ModelState(DefaultModelState):
             kept_slot_mappings,
             first_swa_groups,
             kv_cache_config,
+            ubatch_idx=ubatch_idx,
             model_specific_attn_metadata=ReplayAttnMetadata(replay_start),
         )[first_swa]
         if self.pcp_size > 1:
@@ -673,11 +2458,31 @@ class DeepseekV41ModelState(DefaultModelState):
             # Dummy batches and graph-padding rows are padding, as in the outer
             # batch. Filled in place: replay graphs read the captured buffer.
             num_real = 0 if is_dummy else num_tokens
-            is_padding = self._kept_is_padding[:num_padded]
+            is_padding = buffers.is_padding[:num_padded]
             is_padding[:num_real].fill_(False)
             is_padding[num_real:].fill_(True)
-        layers.replay_batch = ReplayBatch(
-            self._kept_rows[:num_tokens],
+        shard_row_sizes: tuple[int, ...] | None = None
+        shard_size = 0
+        spec = self.vllm_config.speculative_config
+        has_adaptive_decode = (
+            spec is not None
+            and spec.enable_adaptive_verification
+            and not bool(prefilling.all())
+        )
+        if pcp is None and not has_adaptive_decode and self._token_parallel_step:
+            tp_size = get_token_parallel_group().world_size
+            if tp_size > 1:
+                sizes, candidate_shard = replay_shard_row_sizes(
+                    input_batch.query_start_loc_np[: num_reqs + 1],
+                    kept_lens,
+                    input_batch.num_tokens_after_padding,
+                    tp_size,
+                )
+                if sum(sizes) == num_tokens:
+                    shard_row_sizes = sizes
+                    shard_size = candidate_shard
+        replay_batch = ReplayBatch(
+            buffers.rows[:num_tokens],
             create_forward_context(
                 attn_metadata,
                 self.vllm_config,
@@ -691,6 +2496,149 @@ class DeepseekV41ModelState(DefaultModelState):
             ),
             run_graph,
             num_padded if self.pcp_size > 1 else None,
+            shard_row_sizes=shard_row_sizes,
+            shard_size=shard_size,
+        )
+        layers.set_replay_batch(replay_batch, ubatch_idx)
+
+    def has_inner_cudagraphs(self) -> bool:
+        return bool(
+            self.replay_cudagraphs
+            or self.boundary_encoder_cudagraphs
+            or self.boundary_decoder_cudagraphs
+        )
+
+    def inner_cudagraph_capture_sizes(self) -> tuple[int, ...]:
+        sizes: set[int] = set()
+        for cg in (
+            *self.replay_cudagraphs,
+            *self.boundary_encoder_cudagraphs,
+            *self.boundary_decoder_cudagraphs,
+        ):
+            cg_sizes = (
+                getattr(cg, "capture_sizes", None)
+                or cg.compilation_config.cudagraph_capture_sizes
+            )
+            if cg_sizes:
+                sizes.update(cg_sizes)
+        return tuple(sorted(sizes))
+
+    def release_inner_cudagraphs(self) -> None:
+        for enc_cg in self.boundary_encoder_cudagraphs:
+            enc_cg.release_graphs()
+        for dec_cg in self.boundary_decoder_cudagraphs:
+            dec_cg.release_graphs()
+        self._encoder_prefix_attn_groups = None
+        self._boundary_decoder_attn_groups = None
+
+    def _prepare_boundary_subgraph_capture(
+        self,
+        desc: BatchExecutionDescriptor,
+        ubatch_idx: int,
+        cg_manager: BoundarySubgraphCudaGraphManager,
+        input_buffers: InputBuffers,
+        block_tables: BlockTables,
+        subgraph_attn_groups: list[list[AttentionGroup]],
+        kv_cache_config: KVCacheConfig,
+    ) -> ForwardContext:
+        is_full = desc.cg_mode == CUDAGraphMode.FULL
+        num_tokens = desc.num_tokens
+        num_reqs = desc.num_reqs or min(num_tokens, self.max_num_reqs)
+        max_query_len = (
+            (desc.max_query_len or desc.uniform_token_count) if is_full else None
+        )
+        dummy_batch = InputBatch.make_dummy(
+            num_reqs,
+            num_tokens,
+            input_buffers,
+            max_query_len=max_query_len,
+            uniform_token_count=desc.uniform_token_count if is_full else None,
+        )
+        dummy_sm = cg_manager.set_slot_mappings(
+            block_tables.get_dummy_slot_mappings(num_tokens), num_tokens
+        )
+        if is_full:
+            raw_bt = block_tables.get_dummy_block_tables(num_reqs)
+            active_groups = self._active_attn_groups_mask(
+                subgraph_attn_groups, len(raw_bt)
+            )
+            dummy_bt = cg_manager.set_block_tables(
+                raw_bt, num_reqs, active_groups=active_groups
+            )
+            dummy_qsl = cg_manager.set_query_start_loc(
+                dummy_batch.query_start_loc[: num_reqs + 1],
+                num_tokens,
+                num_reqs_padded=num_reqs,
+            )
+            dummy_seq_lens = cg_manager.set_seq_lens(
+                dummy_batch.seq_lens[:num_reqs], num_reqs
+            )
+            dummy_positions = cg_manager.set_positions(
+                dummy_batch.positions[:num_tokens], num_tokens
+            )
+            raw_prompt_lens = dummy_batch.prompt_lens
+            if (
+                raw_prompt_lens is None
+                and getattr(self.vllm_config.model_config, "rswa_window", None)
+                is not None
+            ):
+                raw_prompt_lens = torch.zeros(
+                    num_reqs, dtype=torch.int32, device=self.device
+                )
+            dummy_prompt_lens = cg_manager.set_prompt_lens(raw_prompt_lens, num_reqs)
+            replay_start = cg_manager.set_replay_start(
+                self._replay_start[ubatch_idx][:num_reqs].zero_(), num_reqs
+            )
+            dummy_batch = replace(
+                dummy_batch,
+                query_start_loc=dummy_qsl,
+                seq_lens=dummy_seq_lens,
+                positions=dummy_positions,
+                prompt_lens=dummy_prompt_lens,
+            )
+        else:
+            dummy_bt = block_tables.get_dummy_block_tables(num_reqs)
+            dummy_batch = replace(
+                dummy_batch,
+                query_start_loc=cg_manager.set_query_start_loc(
+                    dummy_batch.query_start_loc[: num_reqs + 1], num_tokens
+                ),
+                positions=cg_manager.set_positions(
+                    dummy_batch.positions[:num_tokens], num_tokens
+                ),
+            )
+            replay_start = self._replay_start[ubatch_idx][:num_reqs].zero_()
+        attn_metadata = super().prepare_attn(
+            dummy_batch,
+            CUDAGraphMode.FULL if is_full else CUDAGraphMode.NONE,
+            dummy_bt,
+            dummy_sm,
+            subgraph_attn_groups,
+            kv_cache_config,
+            for_capture=is_full,
+            ubatch_idx=ubatch_idx,
+            model_specific_attn_metadata=ReplayAttnMetadata(replay_start),
+        )
+        dp_metadata = None
+        dp_size = self.vllm_config.parallel_config.data_parallel_size
+        if dp_size > 1:
+            dp_metadata = DPMetadata.make(
+                self.vllm_config.parallel_config,
+                num_tokens,
+                torch.full((dp_size,), num_tokens, dtype=torch.int32),
+            )
+        return create_forward_context(
+            attn_metadata,
+            self.vllm_config,
+            dp_metadata=dp_metadata,
+            is_padding=cg_manager.set_padding_mask(0, num_tokens),
+            cudagraph_runtime_mode=desc.cg_mode,
+            batch_descriptor=BatchDescriptor(
+                num_tokens=num_tokens,
+                num_reqs=num_reqs if is_full else None,
+                uniform=desc.uniform_token_count is not None if is_full else False,
+            ),
+            slot_mapping=build_slot_mappings_by_layer(dummy_sm, kv_cache_config),
         )
 
     def capture_inner_cudagraphs(
@@ -701,9 +2649,9 @@ class DeepseekV41ModelState(DefaultModelState):
         kv_cache_config: KVCacheConfig,
         stream: torch.cuda.Stream | None = None,
     ) -> None:
-        def prepare(desc: BatchExecutionDescriptor) -> None:
+        def prepare(desc: BatchExecutionDescriptor, ubatch_idx: int) -> None:
             # Capture reuses the runtime path on a dummy batch, so the graph reads
-            # the buffers a real step fills.
+            # the buffers a real step of the microbatch fills.
             num_reqs = min(desc.num_tokens, self.max_num_reqs)
             self._prepare_replay_batch(
                 InputBatch.make_dummy(num_reqs, desc.num_tokens, input_buffers),
@@ -712,15 +2660,55 @@ class DeepseekV41ModelState(DefaultModelState):
                 block_tables.get_dummy_slot_mappings(desc.num_tokens),
                 attn_groups,
                 kv_cache_config,
-                self._replay_start[:num_reqs].zero_(),
+                self._replay_start[ubatch_idx][:num_reqs].zero_(),
                 capture_desc=desc,
+                ubatch_idx=ubatch_idx,
             )
 
         if self.decoder_replay_layers is not None:
             # profile_only captures use pre-KV-cache groups: rebuild the copies.
             self._init_replay_attn_groups(attn_groups, kv_cache_config)
-        if self.replay_cudagraphs is not None:
-            self.replay_cudagraphs.capture_replay_graphs(prepare, stream)
+        if self._replay is None:
+            # An eager model captures these before its first step.
+            self._replay = self._init_replay(kv_cache_config)
+        for cudagraphs in self.replay_cudagraphs:
+            cudagraphs.capture_replay_graphs(
+                partial(prepare, ubatch_idx=cudagraphs.ubatch_idx), stream
+            )
+        if self.boundary_encoder_cudagraphs:
+            self._encoder_prefix_attn_groups = self._copy_attn_groups(
+                attn_groups, kv_cache_config, self._encoder_prefix_metadata_prefixes
+            )
+            for enc_cg in self.boundary_encoder_cudagraphs:
+                enc_cg.capture_graphs(
+                    partial(
+                        self._prepare_boundary_subgraph_capture,
+                        ubatch_idx=enc_cg.ubatch_idx,
+                        cg_manager=enc_cg,
+                        input_buffers=input_buffers,
+                        block_tables=block_tables,
+                        subgraph_attn_groups=self._encoder_prefix_attn_groups,
+                        kv_cache_config=kv_cache_config,
+                    ),
+                    stream,
+                )
+        if self.boundary_decoder_cudagraphs:
+            self._boundary_decoder_attn_groups = self._copy_attn_groups(
+                attn_groups, kv_cache_config, self._decoder_boundary_metadata_prefixes
+            )
+            for dec_cg in self.boundary_decoder_cudagraphs:
+                dec_cg.capture_graphs(
+                    partial(
+                        self._prepare_boundary_subgraph_capture,
+                        ubatch_idx=dec_cg.ubatch_idx,
+                        cg_manager=dec_cg,
+                        input_buffers=input_buffers,
+                        block_tables=block_tables,
+                        subgraph_attn_groups=self._boundary_decoder_attn_groups,
+                        kv_cache_config=kv_cache_config,
+                    ),
+                    stream,
+                )
 
     def _kept_input_batch(
         self,
@@ -730,6 +2718,7 @@ class DeepseekV41ModelState(DefaultModelState):
         kept_lens: np.ndarray,
         kv_floor: np.ndarray,
         num_padded: int,
+        buffers: _ReplayBatchBuffers,
     ) -> tuple[InputBatch, torch.Tensor]:
         """Build the sub-`InputBatch` of each request's last `kept_lens`
         rows, and its slot mappings.
@@ -743,30 +2732,30 @@ class DeepseekV41ModelState(DefaultModelState):
         num_tokens = int(kept_lens.sum())
         kept_query_start_loc_np = np.zeros(num_reqs + 1, dtype=np.int32)
         np.cumsum(kept_lens, out=kept_query_start_loc_np[1:])
-        dropped_before = self._dropped_before.copy_to_uva(
+        dropped_before = buffers.dropped_before.copy_to_uva(
             input_batch.query_start_loc_np[: num_reqs + 1] - kept_query_start_loc_np
         )
-        assert self._kept_slot_mappings is not None
+        assert buffers.slot_mappings is not None
         if self.pcp_size > 1:
             slot_mappings = slot_mappings.chunk(self.pcp_size, dim=1)[
                 get_pcp_group().rank_in_group
             ]
-        kept_slot_mappings = self._kept_slot_mappings[:, :num_padded]
+        kept_slot_mappings = buffers.slot_mappings[:, :num_padded]
         kept_slot_mappings[:, num_tokens:].fill_(PAD_SLOT_ID)
         _gather_replay_batch_kernel[(num_reqs,)](
             input_batch.query_start_loc,
             dropped_before,
-            self._kv_floor.copy_to_uva(kv_floor),
+            buffers.kv_floor.copy_to_uva(kv_floor),
             replay_start,
             input_batch.positions,
             slot_mappings,
             slot_mappings.stride(0),
-            self._kept_rows,
-            self._kept_query_start_loc,
-            self._kept_positions,
+            buffers.rows,
+            buffers.query_start_loc,
+            buffers.positions,
             kept_slot_mappings,
             kept_slot_mappings.stride(0),
-            self._kept_kv_start,
+            buffers.kv_start,
             NUM_GROUPS=slot_mappings.shape[0],
             BLOCK=1024,
         )
@@ -775,7 +2764,7 @@ class DeepseekV41ModelState(DefaultModelState):
         max_query_len = max(int(kept_lens.max()), input_batch.max_query_len or 0)
         is_padding = input_batch.is_padding
         if self.pcp_size > 1:
-            self._kept_positions[num_tokens:num_padded].zero_()
+            buffers.positions[num_tokens:num_padded].zero_()
             is_padding = torch.arange(num_padded, device=self.device) >= num_tokens
             kept_slot_mappings = get_pcp_group().all_gather(
                 kept_slot_mappings.contiguous(), dim=1
@@ -788,10 +2777,10 @@ class DeepseekV41ModelState(DefaultModelState):
             input_batch,
             num_tokens=num_tokens,
             num_tokens_after_padding=num_padded,
-            query_start_loc=self._kept_query_start_loc[: num_reqs + 1],
+            query_start_loc=buffers.query_start_loc[: num_reqs + 1],
             query_start_loc_np=kept_query_start_loc_np,
             max_query_len=max_query_len,
-            positions=self._kept_positions[:num_padded],
+            positions=buffers.positions[:num_padded],
             is_padding=is_padding,
             fast_prefill=None,
         )
@@ -847,6 +2836,9 @@ class DeepseekV41ModelState(DefaultModelState):
                     self.vllm_config,
                     self.device,
                     group.kernel_block_size,
+                    num_metadata_builders=get_num_ubatches(
+                        self.vllm_config.parallel_config
+                    ),
                     kv_cache_group=kv_cache_group,
                 )
                 copies.append(copy)

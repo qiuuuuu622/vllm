@@ -3,12 +3,14 @@
 """Pull-specific scheduler-side logic for the NIXL connector."""
 
 import time
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_scheduler import (
     NixlBaseConnectorScheduler,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import ReqId
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import (
     kv_lease_extension,
 )
@@ -21,6 +23,14 @@ if TYPE_CHECKING:
     from vllm.v1.request import Request
 
 logger = init_logger(__name__)
+
+
+def _num_cached_blocks(blocks: "KVCacheBlocks") -> tuple[int, ...]:
+    """Blocks covered by the local prefix cache, per KV cache group."""
+    return tuple(
+        sum(1 for block in group if block.block_hash is not None and not block.is_null)
+        for group in blocks.blocks
+    )
 
 
 class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
@@ -154,20 +164,18 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
                         else ()
                     )
                     local_block_ids = self.get_exchange_clipped_blocks(
-                        unhashed_local_block_ids
+                        unhashed_local_block_ids, request
                     )
-                    # Blocks covered by the local prefix cache, per KV cache group.
-                    # Each count fixes where that group's DCP slice starts, which the
-                    # worker needs to line up with the remote's slice.
+                    # Blocks before the pulled ones, per KV cache group: the local
+                    # prefix-cache hit, or the prefix a Mooncake split load reads.
+                    # Each count fixes where that group's DCP slice starts, which
+                    # the worker needs to line up with the remote's slice.
+                    prefix_blocks = self._direct_load_prefix_blocks.pop(
+                        request.request_id, {}
+                    )
                     local_num_computed_blocks = tuple(
-                        len(
-                            [
-                                block
-                                for block in group
-                                if block.block_hash is not None and not block.is_null
-                            ]
-                        )
-                        for group in blocks.blocks
+                        prefix_blocks.get(gid, cached)
+                        for gid, cached in enumerate(_num_cached_blocks(blocks))
                     )
 
                     # Get unhashed blocks to pull from remote. Mind that a full prefix
@@ -192,6 +200,28 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             # Only trigger 1 KV transfer per request.
             params["do_remote_prefill"] = False
             params["_remote_blocks_processed"] = True
+
+    def set_direct_load_prefix_blocks(
+        self, req_id: ReqId, prefix_blocks: Mapping[int, int]
+    ) -> None:
+        """Per-group blocks a Mooncake direct-decode split load reads ahead of
+        the NIXL part; must precede that part's `update_state_after_alloc`."""
+        self._direct_load_prefix_blocks[req_id] = dict(prefix_blocks)
+
+    def set_direct_load_fallback(
+        self, request: "Request", blocks: "KVCacheBlocks"
+    ) -> None:
+        """Arm a whole-request pull for the NIXL part of a Mooncake direct-decode
+        split load. `blocks` are all of the request's blocks; the worker pulls
+        them if the Mooncake part fails and holds P's notification until then."""
+        if request.request_id not in self._reqs_need_recv:
+            return
+        self._recv_fallbacks[request.request_id] = (
+            self.get_exchange_clipped_blocks(
+                blocks.get_unhashed_block_ids_all_groups(), request
+            ),
+            _num_cached_blocks(blocks),
+        )
 
     def request_finished(
         self,
@@ -274,11 +304,10 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             # trimming down after allocating for the whole sequence length. Empty
             # blocks are always at the start of the list.
             # Here we "unpad" blocks to send the actual remote blocks to be read.
-            block_ids = self.get_exchange_clipped_blocks(block_ids)
-
+            block_ids = self.get_exchange_clipped_blocks(block_ids, request)
             remote_num_tokens = request.num_computed_tokens
 
-        return delay_free_blocks, dict(
+        params_out: dict[str, Any] = dict(
             do_remote_prefill=is_p_node,
             do_remote_decode=is_d_node,
             remote_block_ids=block_ids,
@@ -298,3 +327,4 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             remote_registration_generation=self._registration_generation,
             transfer_mode=self._TRANSFER_MODE,
         )
+        return delay_free_blocks, params_out

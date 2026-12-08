@@ -85,7 +85,7 @@ class IndexFront:
         lane, warp = tid % 32, tid // 32
         group, quarter = lane // 4, lane % 4
         B, RP, MT, OW = self.batch, self.rows, self.mt, self.owned
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         w = alloc(smem, BFloat16, (128, KS), 128)
         x = alloc(smem, BFloat16, (RP, KS), 128)
         red = alloc(smem, Float32, (CLUSTER, OW, 128), 128)

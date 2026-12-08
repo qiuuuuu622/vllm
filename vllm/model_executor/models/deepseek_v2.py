@@ -46,6 +46,9 @@ from vllm.distributed import (
     tensor_model_parallel_reduce_scatter,
 )
 from vllm.logger import init_logger
+from vllm.model_executor.kernels.attention.dsa.indexer_quantization import (
+    fused_indexer_q_rope_quant,
+)
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.attention import (
     Attention,
@@ -62,6 +65,8 @@ from vllm.model_executor.layers.fused_moe import (
 from vllm.model_executor.layers.fused_moe.utils import (
     resolve_layer_fused_shared_expert,
 )
+from vllm.model_executor.layers.fusion.fused_act_quant import maybe_fused_act_quant
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import LayerNorm, RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -81,7 +86,6 @@ from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.sparse_attn_indexer import (
     SparseAttnIndexer,
     fuse_indexer_wk_weights_proj,
-    fused_indexer_q_rope_quant,
     init_indexer_wk_weights_proj,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -117,6 +121,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from .interfaces import (
+    EagleModelMixin,
     MixtureOfExperts,
     SupportsEagle,
     SupportsEagle3,
@@ -130,6 +135,7 @@ from .utils import (
     make_empty_intermediate_tensors_factory,
     make_layers,
     maybe_prefix,
+    spec_decode_needs_target_embed,
 )
 
 logger = init_logger(__name__)
@@ -284,9 +290,9 @@ class DeepseekV2MLP(nn.Module):
             )
         self.act_fn = SiluAndMul()
 
-    def forward(self, x):
+    def forward(self, x: torch.Tensor | QuantizedActivation) -> torch.Tensor:
         gate_up, _ = self.gate_up_proj(x)
-        x = self.act_fn(gate_up)
+        x = maybe_fused_act_quant(self.act_fn, gate_up, self.down_proj)
         x, _ = self.down_proj(x)
         return x
 
@@ -415,6 +421,7 @@ class DeepseekV2MoE(nn.Module):
         self,
         hidden_states: torch.Tensor,
         already_sequence_parallel: bool = False,
+        shared_experts_input: torch.Tensor | QuantizedActivation | None = None,
     ) -> torch.Tensor:
         num_tokens, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)
@@ -422,10 +429,15 @@ class DeepseekV2MoE(nn.Module):
         # Chunk the hidden states so they aren't replicated across TP ranks.
         # This avoids duplicate computation in self.experts.
         if self.is_sequence_parallel and not already_sequence_parallel:
+            assert shared_experts_input is None, (
+                "shared_experts_input requires already_sequence_parallel=True"
+            )
             hidden_states = sequence_parallel_chunk(hidden_states)
 
         final_hidden_states = self.experts(
-            hidden_states=hidden_states, router_logits=hidden_states
+            hidden_states=hidden_states,
+            router_logits=hidden_states,
+            shared_experts_input=shared_experts_input,
         )
 
         if self.is_sequence_parallel and not already_sequence_parallel:
@@ -1363,8 +1375,9 @@ class DeepseekV2DecoderLayer(nn.Module):
 
 
 @support_torch_compile
-class DeepseekV2Model(nn.Module):
+class DeepseekV2Model(nn.Module, EagleModelMixin):
     fall_back_to_pt_during_load = False
+    supports_aux_hidden_states_over_pp = True
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
@@ -1395,7 +1408,7 @@ class DeepseekV2Model(nn.Module):
             else None
         )
 
-        if get_pp_group().is_first_rank:
+        if get_pp_group().is_first_rank or spec_decode_needs_target_embed(vllm_config):
             self.embed_tokens = VocabParallelEmbedding(
                 config.vocab_size,
                 self.hidden_size,
@@ -1435,8 +1448,6 @@ class DeepseekV2Model(nn.Module):
             self.hidden_size,
             sequence_parallel=self.use_sequence_parallel_moe,
         )
-
-        self.aux_hidden_state_layers = tuple[int, ...]()
 
         # Needed by load_weights
         qk_nope_head_dim = getattr(config, "qk_nope_head_dim", 0)
@@ -1488,7 +1499,9 @@ class DeepseekV2Model(nn.Module):
         else:
             llama_4_scaling = None
 
-        aux_hidden_states = []
+        aux_hidden_states: list[torch.Tensor] = []
+        if get_pp_group().is_first_rank:
+            self._maybe_add_hidden_state(aux_hidden_states, 0, hidden_states, residual)
         hidden_states_are_sequence_parallel = (
             not get_pp_group().is_first_rank and self.use_sequence_parallel_moe
         )
@@ -1508,14 +1521,6 @@ class DeepseekV2Model(nn.Module):
                     [self.hidden_size, self.hidden_size], dim=-1
                 )
                 hidden_states_are_sequence_parallel = False
-            if idx in self.aux_hidden_state_layers:
-                aux_hidden_state = hidden_states + residual
-                if hidden_states_are_sequence_parallel:
-                    aux_hidden_state = tensor_model_parallel_all_gather(
-                        aux_hidden_state, 0
-                    )
-                    aux_hidden_state = aux_hidden_state[: positions.shape[0]]
-                aux_hidden_states.append(aux_hidden_state)
             hidden_states, residual = layer(
                 positions,
                 hidden_states,
@@ -1524,6 +1529,14 @@ class DeepseekV2Model(nn.Module):
                 input_is_sequence_parallel=hidden_states_are_sequence_parallel,
             )
             hidden_states_are_sequence_parallel = layer.use_sequence_parallel_moe
+            if idx + 1 in self.aux_hidden_state_layers:
+                aux_hidden_state = hidden_states + residual
+                if hidden_states_are_sequence_parallel:
+                    aux_hidden_state = tensor_model_parallel_all_gather(
+                        aux_hidden_state, 0
+                    )
+                    aux_hidden_state = aux_hidden_state[: positions.shape[0]]
+                aux_hidden_states.append(aux_hidden_state)
 
         if not get_pp_group().is_last_rank:
             if (
@@ -1533,7 +1546,11 @@ class DeepseekV2Model(nn.Module):
                 hidden_states = sequence_parallel_chunk(hidden_states)
                 residual = sequence_parallel_chunk(residual)
             return IntermediateTensors(
-                {"hidden_states": hidden_states, "residual": residual}
+                {
+                    "hidden_states": hidden_states,
+                    "residual": residual,
+                    **self.pack_local_aux_hidden_states(aux_hidden_states),
+                }
             )
 
         if hidden_states_are_sequence_parallel:
@@ -1543,9 +1560,6 @@ class DeepseekV2Model(nn.Module):
             hidden_states, residual = combined_states.split(
                 [self.hidden_size, self.hidden_size], dim=-1
             )
-
-        if self.end_layer in self.aux_hidden_state_layers:
-            aux_hidden_states.append(hidden_states + residual)
 
         hidden_states, _ = self.norm(hidden_states, residual)
         if len(aux_hidden_states) > 0:
@@ -1897,7 +1911,10 @@ class DeepseekV2ForCausalLM(
         self.extract_moe_parameters(example_moe)
 
     def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
-        self.model.aux_hidden_state_layers = layers
+        if isinstance(self.model, EagleModelMixin):
+            self.model._set_aux_hidden_state_layers(layers)
+        else:
+            self.model.aux_hidden_state_layers = layers
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
@@ -1920,6 +1937,12 @@ class DeepseekV2ForCausalLM(
     ) -> torch.Tensor | None:
         logits = self.logits_processor(self.lm_head, hidden_states)
         return logits
+
+    def compute_logits_local(
+        self,
+        hidden_states: torch.Tensor,
+    ) -> torch.Tensor:
+        return self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
         # Params for weights, fp8 weight scales, fp8 activation scales

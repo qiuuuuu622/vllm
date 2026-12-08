@@ -16,7 +16,10 @@ from vllm.distributed.kv_transfer import (
 from vllm.distributed.kv_transfer.kv_connector.utils import get_current_attn_backends
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
-from vllm.multimodal.cache import worker_receiver_cache_from_config
+from vllm.multimodal.cache import (
+    ShmObjectStoreReceiverCache,
+    worker_receiver_cache_from_config,
+)
 from vllm.tracing import instrument
 from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.utils.system_utils import update_environment_variables
@@ -50,6 +53,10 @@ class CompilationTimes(NamedTuple):
     num_kv_blocks: int | None = None
     """KV cache blocks that fit in the memory measured after warmup, reported
     by workers with an extensible KV cache."""
+    ssm_num_kv_blocks: int | None = None
+    """Decoupled SSM state pool slots that fit in the memory measured after
+    warmup, reported alongside `num_kv_blocks` when decoupled SSM pools are
+    active."""
 
 
 class WorkerBase:
@@ -132,6 +139,11 @@ class WorkerBase:
         self.vllm_config.parallel_config.cp_kv_cache_interleave_size = (
             cp_kv_cache_interleave_size
         )
+        model_runner = getattr(self, "model_runner", None)
+        if model_runner is not None and hasattr(
+            model_runner, "set_cp_kv_cache_interleave_size"
+        ):
+            model_runner.set_cp_kv_cache_interleave_size(cp_kv_cache_interleave_size)
 
     def compile_or_warm_up_model(self) -> CompilationTimes:
         """Prepare model for execution through compilation/warmup.
@@ -150,7 +162,9 @@ class WorkerBase:
     def disable_extensible_kv_cache(self) -> None:
         self.vllm_config.cache_config.enable_extensible_kv_cache = False
 
-    def extend_kv_cache(self, num_blocks: int) -> None:
+    def extend_kv_cache(
+        self, num_blocks: int, ssm_num_blocks: int | None = None
+    ) -> None:
         """Commit the final size of an extensible KV cache."""
         raise NotImplementedError(
             f"{type(self).__name__} does not support the extensible KV cache."
@@ -418,11 +432,16 @@ class WorkerWrapperBase:
         with set_current_vllm_config(self.vllm_config):
             self.worker.initialize_from_config(kv_cache_config)
 
-    def extend_kv_cache(self, num_blocks: int) -> None:
+    def extend_kv_cache(
+        self, num_blocks: int, ssm_num_blocks: int | None = None
+    ) -> None:
         # The KV connector created here reads the current config.
         assert self.vllm_config is not None
         with set_current_vllm_config(self.vllm_config):
-            self.worker.extend_kv_cache(num_blocks)
+            if ssm_num_blocks is None:
+                self.worker.extend_kv_cache(num_blocks)
+            else:
+                self.worker.extend_kv_cache(num_blocks, ssm_num_blocks)
 
     def init_device(self):
         assert self.vllm_config is not None
@@ -441,10 +460,30 @@ class WorkerWrapperBase:
         if mm_cache is None:
             return
 
+        model_config = self.vllm_config.model_config if self.vllm_config else None
+        can_skip_covered = (
+            isinstance(mm_cache, ShmObjectStoreReceiverCache)
+            and model_config is not None
+            and not model_config.uses_mrope
+            and not model_config.is_encoder_decoder
+        )
+        is_encoder_only_prefill = bool(
+            getattr(self.vllm_config, "is_dsv41_encoder_only_prefill", False)
+        )
         for req_data in scheduler_output.scheduled_new_reqs:
-            req_data.mm_features = mm_cache.get_and_update_features(
-                req_data.mm_features
-            )
+            if can_skip_covered:
+                covered_tokens = req_data.num_computed_tokens
+                if not is_encoder_only_prefill:
+                    covered_tokens = max(covered_tokens, req_data.boundary_replay_end)
+                assert isinstance(mm_cache, ShmObjectStoreReceiverCache)
+                req_data.mm_features = mm_cache.get_and_update_features(
+                    req_data.mm_features,
+                    num_covered_tokens=covered_tokens,
+                )
+            else:
+                req_data.mm_features = mm_cache.get_and_update_features(
+                    req_data.mm_features
+                )
 
     def execute_model(
         self, scheduler_output: SchedulerOutput

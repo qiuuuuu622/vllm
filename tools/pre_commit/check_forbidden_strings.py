@@ -50,6 +50,8 @@ CHECK_STRINGS = {
             "vllm/transformers_utils/config.py",
             "vllm/model_executor/models/registry.py",
             "vllm/compilation/caching.py",
+            # Entries hold executable object code from trusted writers.
+            "vllm/utils/cute_dsl_aot_cache.py",
             "vllm/env_override.py",
             "vllm/compilation/piecewise_backend.py",
             "vllm/distributed/utils.py",

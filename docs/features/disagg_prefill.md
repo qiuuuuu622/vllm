@@ -66,38 +66,40 @@ vllm bench serve --model "$MODEL" --dataset-name random \
   --random-input-len 131072 --random-output-len 1 --ignore-eos
 ```
 
-## Reusing prefill token ids on decode
+## Reusing the prefill render on decode
 
 !!! note
-    This applies to disaggregated prefill and decode serving on the `/v1/chat/completions` and `/v1/responses` endpoints, using a KV connector configured as in the Usage example above. It is experimental and subject to change. Aggregated servers without a connector ignore forwarded ids by default; `--enable-prompt-token-ids` explicitly opts into direct reuse.
+    This applies to disaggregated prefill and decode serving on the `/v1/chat/completions` and `/v1/responses` endpoints, using a KV connector configured as in the Usage example above. It is experimental and subject to change. Aggregated servers without a connector ignore a forwarded prompt by default; `--enable-prompt-token-ids` explicitly opts into direct reuse.
 
-In disaggregated serving, the prefill and decode stages both render the chat prompt from `messages` and tokenize it. Because the prefill stage has already produced the token ids, the decode stage can reuse them and skip its own templating and tokenization. The output is otherwise identical to a normal chat completion: it is detokenized to text, and tool and reasoning parsing, streaming, and structured output constraints all still apply.
+In disaggregated serving, the prefill and decode stages both render the chat prompt from `messages` (or the Responses `input`) and tokenize it. Because the prefill stage has already produced the token ids, the decode stage can reuse them and skip its own templating, tokenization and media processing. The output is otherwise identical to a normal response: it is detokenized to text, and tool and reasoning parsing, streaming, and structured output constraints all still apply.
 
-The token ids are passed to the decode stage through `kv_transfer_params`, the dict already attached to the decode request to coordinate the transfer:
+A prefill response that hands its KV to a decode stage carries the rendered prompt in its `kv_transfer_params`, as `rendered_prompt`:
 
-1. Send the prefill request with `return_token_ids` enabled, and read `prompt_token_ids` from the response.
-2. Set `kv_transfer_params["prompt_token_ids"]` to those ids on the decode request. `messages` is still required, but its content is not tokenized when reuse is enabled.
+- `token_ids`: the base64 of the prompt token ids, a little-endian int32 array;
+- `features`, for a multimodal prompt: the hash and placeholder range of each item, in the `features` schema of the [Generate API](../serving/online_serving/token_in_token_out.md).
+
+A proxy that passes the prefill's `kv_transfer_params` to the decode request forwards it unchanged. `messages` is still required, but it is not rendered when reuse is enabled.
 
 ```python
 prefill = client.chat.completions.create(
     model=model,
     messages=messages,
-    extra_body={"return_token_ids": True, "kv_transfer_params": {"do_remote_decode": True}},
+    extra_body={"kv_transfer_params": {"do_remote_decode": True}},
 )
-ids = prefill.prompt_token_ids
-
 decode = client.chat.completions.create(
     model=model,
     messages=messages,
     stream=True,
-    extra_body={"kv_transfer_params": {"do_remote_prefill": True, "prompt_token_ids": ids}},
+    extra_body={"kv_transfer_params": prefill.kv_transfer_params},
 )
 ```
 
-If `messages` has non-text content, or `echo` or `return_prompt_text` is set, the ids are ignored and `messages` is rendered instead, so it must match the prefill request. On a server without a KV connector, the ids and any accompanying `prompt_features` are also ignored by default and `messages` is rendered. Set the frontend flag `--enable-prompt-token-ids` to honor the ids without a connector only when callers are trusted to supply ids matching the model tokenizer and rendered prompt. Offload-only connectors, including `OffloadingConnector`, `LMCacheMPConnector`, `SimpleCPUOffloadConnector` and `HiSparseConnector`, do not implicitly enable reuse: local cache offload does not establish that a caller rendered the same prompt. This includes `OffloadingConnector` deployments that use its P2P tier for disaggregated prefill and decode, which need `--enable-prompt-token-ids` to keep reusing the ids. A `MultiConnector` with at least one non-offload connector retains connector-backed reuse. A GPU-less render server started with `vllm launch render` has no KV connector, so it needs `--enable-prompt-token-ids` to reuse the ids. When reuse is enabled, `kv_transfer_params["prompt_token_ids"]` must be a non-empty list of non-negative integers, or the request fails with HTTP 400, as it always does on `/v1/chat/completions/batch`. Public gateways should strip `kv_transfer_params` from untrusted client traffic rather than rely on the server's connector choice.
+The decode stage serves `features` without the media: the prompt KV comes from the prefill stage, and the item hashes keep its prefix cache keys equal to those of a full render. `messages` is rendered instead when the decode stage is not a KV consumer, the model uses M-RoPE or hybrid state, the items exceed the model's limits, or an item lies in the prompt tail that the decode stage computes itself (the last token, or the drafter's lookahead). If the decode stage has to compute an item position anyway, for example to recompute a failed KV load, the request fails instead.
+
+If `messages` has non-text content without `features`, or `echo` or `return_prompt_text` is set, the forwarded prompt is ignored and `messages` is rendered instead, so it must match the prefill request. On a server without a KV connector, the forwarded prompt is also ignored by default and `messages` is rendered. Set the frontend flag `--enable-prompt-token-ids` to honor it without a connector only when callers are trusted to supply a prompt matching the model tokenizer and the rendered `messages`. Offload-only connectors, including `OffloadingConnector`, `LMCacheMPConnector`, `SimpleCPUOffloadConnector` and `HiSparseConnector`, do not implicitly enable reuse: local cache offload does not establish that a caller rendered the same prompt. This includes `OffloadingConnector` deployments that use its P2P tier for disaggregated prefill and decode, which need `--enable-prompt-token-ids` to keep reusing the prompt. A `MultiConnector` with at least one non-offload connector retains connector-backed reuse. A GPU-less render server started with `vllm launch render` has no KV connector, so it needs `--enable-prompt-token-ids` to reuse the prompt. When reuse is enabled, `token_ids` must decode to a non-empty array of in-vocabulary ids and `features` must match it, or the request fails with HTTP 400. `/v1/chat/completions/batch` always rejects `rendered_prompt`. Public gateways should strip `kv_transfer_params` from untrusted client traffic rather than rely on the server's connector choice.
 
 !!! warning "Behavior change for aggregated servers without a KV connector"
-    Forwarded `prompt_token_ids` used to be honored on any server. They are now ignored unless the server has a connector that supports prompt-id reuse or is started with `--enable-prompt-token-ids`. Offload-only configurations are included in the ignore path. A deployment that forwards ids to an aggregated server, such as a KV-cache-aware router that tokenizes once, goes back to rendering and tokenizing `messages` after the upgrade. The request still succeeds, but `usage.prompt_tokens` can differ from the forwarded list, and a one-time warning names `--enable-prompt-token-ids`. Start the server with that flag to keep reusing the ids.
+    A forwarded `rendered_prompt` used to be honored on any server. It is now ignored unless the server has a connector that supports prompt reuse or is started with `--enable-prompt-token-ids`. Offload-only configurations are included in the ignore path. A deployment that forwards the prompt to an aggregated server goes back to rendering and tokenizing `messages` after the upgrade. The request still succeeds, but `usage.prompt_tokens` can differ from the forwarded ids, and a one-time warning names `--enable-prompt-token-ids`. Start the server with that flag to keep reusing the prompt.
 
 ## Generate API output modes
 

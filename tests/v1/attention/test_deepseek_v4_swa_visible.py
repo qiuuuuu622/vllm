@@ -183,6 +183,7 @@ def run_swa_kernel(
         block_table,
         block_table.stride(0),
         BLOCK_SIZE,
+        BLOCK_SIZE,
         replay_start_t,
         token_offset=0,
         HAS_IMAGE=with_image,

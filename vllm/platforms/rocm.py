@@ -1344,6 +1344,28 @@ class RocmPlatform(Platform):
         torch.accelerator.synchronize(device)
 
     @classmethod
+    def prepare_cudagraph_streams(
+        cls,
+        device: torch.device,
+        streams: tuple[torch.cuda.Stream, ...],
+    ) -> None:
+        """Pre-initialize hipBLASLt per-stream handles before CUDA graph capture.
+
+        hipblasLtCreate issues a null-stream hipMemset to clear Stream-K flags,
+        which fails with hipErrorStreamCaptureUnsupported (900) if first
+        triggered on a forked stream (e.g. aux_stream) inside graph capture.
+        """
+        # TODO: remove once hipblasLtCreate no longer issues a null-stream memset.
+        if not streams:
+            return
+        a = torch.zeros((64, 64), dtype=torch.bfloat16, device=device)
+        for stream in streams:
+            with torch.cuda.stream(stream):
+                torch.mm(a, a)
+                torch.mm(a, a, out_dtype=torch.float32)
+        torch.accelerator.synchronize(device)
+
+    @classmethod
     def get_static_graph_wrapper_cls(cls) -> str:
         return "vllm.compilation.cuda_graph.CUDAGraphWrapper"
 

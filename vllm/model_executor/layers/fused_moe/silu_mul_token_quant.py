@@ -12,13 +12,16 @@ finalize never read those rows.
 
 import torch
 
+from vllm.model_executor.layers.fusion.quant_activation import fp8_min_scale
 from vllm.model_executor.layers.quantization.utils.quant_utils import get_fp8_min_max
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.utils.torch_utils import direct_register_custom_op
 
-# The scale floor of `dynamic_per_token_scaled_fp8_quant`, so the scales match the
-# unfused path. Defined here so that changes to `QuantFP8` do not move this kernel.
-_FP8_MIN_SCALING_FACTOR = 1.0 / (get_fp8_min_max()[1] * 512.0)
+# Scale floor matching `dynamic_per_token_scaled_fp8_quant`.
+_FP8_MIN_SCALING_FACTOR = fp8_min_scale(get_fp8_min_max()[1])
+_SINGLE_TILE_MAX_H = 8192
+_TILED_BLOCK = 4096
 
 
 @triton.jit
@@ -35,35 +38,67 @@ def _silu_mul_token_quant_kernel(
     fp8_max,
     min_scale,
     HAS_MASK: tl.constexpr,
+    SINGLE_TILE: tl.constexpr,
     BLOCK: tl.constexpr,
+    USE_PDL: tl.constexpr,
+    TRIGGER_EARLY: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
+        if TRIGGER_EARLY:
+            tl.extra.cuda.gdc_launch_dependents()
     if HAS_MASK:
-        # Same rule as `moe_align_block_size`: ids outside [0, num_experts) are
-        # dropped without reading `expert_map`.
+        # Match `moe_align_block_size`: ids outside [0, num_experts) return early.
         expert = tl.load(topk_ids_ptr + row)
         if (expert < 0) | (expert >= num_experts):
+            if USE_PDL and not TRIGGER_EARLY:
+                tl.extra.cuda.gdc_launch_dependents()
             return
         if tl.load(expert_map_ptr + expert) < 0:
+            if USE_PDL and not TRIGGER_EARLY:
+                tl.extra.cuda.gdc_launch_dependents()
             return
-    offs = tl.arange(0, BLOCK)
-    m = offs < H
     x_row = x_ptr + row * stride_x
-    gate = tl.load(x_row + offs, mask=m, other=0.0).to(tl.float32)
-    up = tl.load(x_row + H + offs, mask=m, other=0.0).to(tl.float32)
-    # Round where `silu_and_mul` does, after the SiLU and after the product, so the
-    # scales and FP8 values match the unfused path bit for bit in bf16. In fp16 an
-    # FP8 value can differ by one step (`tl.sigmoid` takes a reciprocal where
-    # `silu_and_mul` divides), and a product past the fp16 range saturates instead
-    # of becoming inf.
+    q_row = q_ptr + row * stride_q
     dt = x_ptr.dtype.element_ty
-    silu = (gate * tl.sigmoid(gate)).to(dt).to(tl.float32)
-    act = (silu * up).to(dt).to(tl.float32)
-    amax = tl.max(tl.where(m, tl.abs(act), 0.0), axis=0)
-    scale = tl.maximum(amax / fp8_max, min_scale)
-    q = tl.clamp(act / scale, -fp8_max, fp8_max)
-    tl.store(q_ptr + row * stride_q + offs, q.to(q_ptr.dtype.element_ty), mask=m)
-    tl.store(scale_ptr + row, scale)
+    q_dt = q_ptr.dtype.element_ty
+    if SINGLE_TILE:
+        offs = tl.arange(0, BLOCK)
+        m = offs < H
+        gate = tl.load(x_row + offs, mask=m, other=0.0).to(tl.float32)
+        up = tl.load(x_row + H + offs, mask=m, other=0.0).to(tl.float32)
+        # Round after SiLU and after the product to match `silu_and_mul` in bf16.
+        silu = (gate * tl.sigmoid(gate)).to(dt).to(tl.float32)
+        act = (silu * up).to(dt).to(tl.float32)
+        amax = tl.max(tl.where(m, tl.abs(act), 0.0), axis=0)
+        scale = tl.maximum(tl.div_rn(amax, fp8_max), min_scale)
+        q = tl.clamp(tl.div_rn(act, scale), -fp8_max, fp8_max)
+        tl.store(q_row + offs, q.to(q_dt), mask=m)
+        tl.store(scale_ptr + row, scale)
+    else:
+        amax = 0.0
+        for start in range(0, H, BLOCK):
+            offs = start + tl.arange(0, BLOCK)
+            m = offs < H
+            gate = tl.load(x_row + offs, mask=m, other=0.0).to(tl.float32)
+            up = tl.load(x_row + H + offs, mask=m, other=0.0).to(tl.float32)
+            silu = (gate * tl.sigmoid(gate)).to(dt).to(tl.float32)
+            act = (silu * up).to(dt).to(tl.float32)
+            amax = tl.maximum(amax, tl.max(tl.where(m, tl.abs(act), 0.0), axis=0))
+        scale = tl.maximum(tl.div_rn(amax, fp8_max), min_scale)
+        tl.store(scale_ptr + row, scale)
+        for start in range(0, H, BLOCK):
+            offs = start + tl.arange(0, BLOCK)
+            m = offs < H
+            gate = tl.load(x_row + offs, mask=m, other=0.0).to(tl.float32)
+            up = tl.load(x_row + H + offs, mask=m, other=0.0).to(tl.float32)
+            silu = (gate * tl.sigmoid(gate)).to(dt).to(tl.float32)
+            act = (silu * up).to(dt).to(tl.float32)
+            q = tl.clamp(tl.div_rn(act, scale), -fp8_max, fp8_max)
+            tl.store(q_row + offs, q.to(q_dt), mask=m)
+    if USE_PDL and not TRIGGER_EARLY:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 def silu_mul_token_quant(
@@ -76,10 +111,9 @@ def silu_mul_token_quant(
     """SiLU-and-mul of `x` (`[rows, 2H]`, gate then up), quantized to FP8 per row.
 
     Returns the FP8 activation `[rows, H]` and float32 scales `[rows, 1]`. With
-    `topk_ids` (`[rows]` once flattened) and `expert_map`, rows routed to a remote
-    expert, or to an id outside `[0, num_experts)`, are skipped and their outputs are
-    left untouched. `num_experts` defaults to `expert_map.numel()`. `out` optionally
-    supplies the two output tensors.
+    `topk_ids` (`[rows]` once flattened) and `expert_map`, only rows routed to a
+    local expert inside `[0, num_experts)` are written. `num_experts` defaults
+    to `expert_map.numel()`. `out` optionally supplies the two output tensors.
     """
     assert x.dim() == 2 and x.stride(-1) == 1 and x.size(1) % 2 == 0
     rows, H = x.size(0), x.size(1) // 2
@@ -103,6 +137,10 @@ def silu_mul_token_quant(
         if num_experts is None:
             num_experts = expert_map.numel()
         assert num_experts <= expert_map.numel()
+    single_tile = H <= _SINGLE_TILE_MAX_H
+    block = max(16, triton.next_power_of_2(H)) if single_tile else _TILED_BLOCK
+    use_pdl = current_platform.is_arch_support_pdl()
+    pdl_kwargs = {"launch_pdl": True} if use_pdl else {}
     _silu_mul_token_quant_kernel[(rows,)](
         x,
         q,
@@ -116,7 +154,36 @@ def silu_mul_token_quant(
         fp8_max,
         _FP8_MIN_SCALING_FACTOR,
         HAS_MASK=has_mask,
-        BLOCK=triton.next_power_of_2(H),
-        num_warps=4 if H <= 1024 else 8,
+        SINGLE_TILE=single_tile,
+        BLOCK=block,
+        USE_PDL=use_pdl,
+        TRIGGER_EARLY=rows <= 128,
+        num_warps=4 if block <= 1024 else 8,
+        **pdl_kwargs,
     )
     return q, scale
+
+
+def _silu_and_mul_fp8_token_quant_op(
+    x: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return silu_mul_token_quant(x)
+
+
+def _silu_and_mul_fp8_token_quant_fake(
+    x: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    rows, two_h = x.shape
+    return (
+        torch.empty(
+            (rows, two_h // 2), dtype=current_platform.fp8_dtype(), device=x.device
+        ),
+        torch.empty((rows, 1), dtype=torch.float32, device=x.device),
+    )
+
+
+direct_register_custom_op(
+    op_name="silu_and_mul_fp8_token_quant",
+    op_func=_silu_and_mul_fp8_token_quant_op,
+    fake_impl=_silu_and_mul_fp8_token_quant_fake,
+)

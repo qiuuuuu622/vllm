@@ -404,7 +404,7 @@ class RoutedExpertRoute:
             present: cute.struct.MemRange[Uint32, bitmap_words]
             rows_of: cute.struct.MemRange[Uint32, mask_size]
 
-        scratch = cutlass.utils.SmemAllocator().allocate(Scratch)
+        scratch = cutlass.memory.SmemAllocator().allocate(Scratch)
         present = cute.make_tensor(
             scratch.present.data_ptr(), cute.make_layout(bitmap_words)
         )

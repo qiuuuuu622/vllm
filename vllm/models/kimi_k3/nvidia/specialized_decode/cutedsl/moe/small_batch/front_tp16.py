@@ -400,7 +400,7 @@ class MoeFrontTP16:
         if cta >= self.batch:
             part, parts = cta - self.batch, self.grid - self.batch
             gate_first, gate_rows = split(768, part, parts)
-        slots = alloc(cutlass.utils.SmemAllocator(), Uint8, self.shared_bytes).iterator
+        slots = alloc(cutlass.memory.SmemAllocator(), Uint8, self.shared_bytes).iterator
         top, size = 15 * 14336, 256 * self.batch
         partials = view(slots, top, Float32, size)
         latent_partial = view(slots, top + 4 * size, Float32, (16, 8), (8, 1))

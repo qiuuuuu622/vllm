@@ -10,10 +10,11 @@
 # the only successful approach is to call cuda driver API in C.
 import atexit
 import ctypes
+import dataclasses
 import gc
 import mmap
 from collections.abc import Collection, Generator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from typing import Any
 
 import torch
@@ -58,6 +59,13 @@ except ModuleNotFoundError:
     python_create_and_map = None
     python_unmap_and_release = None
     lib_name = None
+
+
+@dataclasses.dataclass
+class _ActivePoolFrame:
+    tag: str
+    stack: ExitStack
+    pool: Any = None
 
 
 class CuMemAllocator:
@@ -122,6 +130,7 @@ class CuMemAllocator:
         self.pointer_to_data: dict[int, AllocationData] = {}
         self.current_tag: str = CuMemAllocator.default_tag
         self.allocator_and_pools: dict[str, list[Any]] = {}
+        self._active_pool_stack: list[_ActivePoolFrame] = []
         # Creating strong references to the two callbacks here to prevent
         # these ephemeral bound-method objects being garbage collected.
         # See discussions in https://github.com/vllm-project/vllm/pull/22724
@@ -430,44 +439,133 @@ class CuMemAllocator:
 
         old_tag = self.current_tag
         self.current_tag = tag
+        frame = _ActivePoolFrame(tag=tag, stack=ExitStack())
         try:
             if tag != old_tag:
                 # Older pools of this tag are never reused, so trim them.
-                for pool, _ in self.allocator_and_pools.get(tag, []):
-                    self._trim(pool)
-            with self._use_memory_pool_with_allocator() as data:
-                # start to hit another PyTorch bug in PyTorch 2.6,
-                # possibly because of gc-related issue w.r.t. the allocator
-                # and the memory pool.
-                # to avoid the issue, we keep a reference of the data.
-                # see https://github.com/pytorch/pytorch/issues/146431 .
-                self.allocator_and_pools.setdefault(tag, []).append(data)
+                self.trim_inactive_pools(tag=tag)
+            data = frame.stack.enter_context(self._use_memory_pool_with_allocator())
+            frame.pool = data[0]
+            # start to hit another PyTorch bug in PyTorch 2.6,
+            # possibly because of gc-related issue w.r.t. the allocator
+            # and the memory pool.
+            # to avoid the issue, we keep a reference of the data.
+            # see https://github.com/pytorch/pytorch/issues/146431 .
+            self.allocator_and_pools.setdefault(tag, []).append(data)
+            self._active_pool_stack.append(frame)
+            try:
                 yield
-                # PyTorch's bug, torch.accelerator.empty_cache() does not
-                # release memory held by a pluggable allocator, see
-                # https://github.com/pytorch/pytorch/issues/145168 .
-                # if we have some memory allocated and then freed,
-                # the memory will not be released, e.g. in online
-                # quantization, where the model is created in higher
-                # precision, and then quantized in lower precision.
-                # Find all unused allocations and manually release them.
-                # TODO: we should expose `empty_cache` method in the memory
-                # pool.
-                # TODO: ask for help from PyTorch team to expose this method.
-                self._trim(data[0])
+            finally:
+                self._active_pool_stack.pop()
+                # Close the active use_mem_pool context before trimming so the
+                # pool is retired and PyTorch will never allocate from it again.
+                # PyTorch's torch.accelerator.empty_cache() does not release
+                # memory held by a pluggable allocator (pytorch/pytorch#145168).
+                frame.stack.close()
+                if frame.pool is not None:
+                    self._trim(frame.pool)
         finally:
             self.current_tag = old_tag
             if expandable_was_enabled:
                 set_alloc_conf(prev_conf)
 
-    def _trim(self, pool: Any) -> None:
-        """Release free segments of a pool that is never allocated from again."""
-        for allocation in pool.snapshot():
+    @staticmethod
+    def _pool_snapshot(pool: Any) -> list[dict[str, Any]]:
+        try:
+            return pool.snapshot(include_traces=False)
+        except TypeError:
+            return pool.snapshot()
+
+    @staticmethod
+    def _is_capturing() -> bool:
+        return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+
+    def _has_free_segments(self, pool: Any) -> bool:
+        for allocation in self._pool_snapshot(pool):
             data = self.pointer_to_data.get(allocation["address"])
             if allocation["allocated_size"] == 0 and data and not data.is_asleep:
+                return True
+        return False
+
+    def trim_inactive_pools(self, tag: str | None = None) -> int:
+        """Release free segments in retired pools that are no longer active.
+
+        Returns the number of bytes unmapped back to the CUDA driver.
+        """
+        active_pools = {
+            id(frame.pool)
+            for frame in self._active_pool_stack
+            if frame.pool is not None
+        }
+        tags = (tag,) if tag is not None else tuple(self.allocator_and_pools)
+        released_bytes = 0
+        for t in tags:
+            for pool, _ in self.allocator_and_pools.get(t, ()):
+                if id(pool) not in active_pools:
+                    released_bytes += self._trim(pool)
+        return released_bytes
+
+    def release_cached_memory(
+        self,
+        tag: str | None = None,
+        *,
+        rotate_active: bool = False,
+    ) -> int:
+        """Reclaim freed segments held by CuMemAllocator pools.
+
+        PyTorch's `torch.accelerator.empty_cache()` cannot release cached blocks
+        inside a `CUDAPluggableAllocator` `MemPool` (pytorch/pytorch#145168),
+        and `_trim(pool)` is only safe on a retired pool that will never be
+        allocated from again.
+
+        This method first trims inactive pools. If inside an open
+        `use_memory_pool` context (and not capturing a CUDA graph), it rotates
+        the active pool into a fresh pool — retiring and trimming the old one —
+        either when `rotate_active=True` (phase boundary, if the active pool has
+        any segments) or when inactive trimming freed nothing while the active
+        pool holds freed segments.
+        """
+        top_frame = self._active_pool_stack[-1] if self._active_pool_stack else None
+        target_tag = tag if tag is not None else (top_frame.tag if top_frame else None)
+        released_bytes = self.trim_inactive_pools(tag=target_tag)
+
+        if (
+            top_frame is None
+            or top_frame.pool is None
+            or self.current_tag != top_frame.tag
+            or (tag is not None and top_frame.tag != tag)
+            or self._is_capturing()
+        ):
+            return released_bytes
+
+        should_rotate = (
+            bool(self._pool_snapshot(top_frame.pool))
+            if rotate_active
+            else (released_bytes == 0 and self._has_free_segments(top_frame.pool))
+        )
+        if not should_rotate:
+            return released_bytes
+
+        old_pool = top_frame.pool
+        top_frame.pool = None
+        top_frame.stack.close()
+        released_bytes += self._trim(old_pool)
+        new_data = top_frame.stack.enter_context(self._use_memory_pool_with_allocator())
+        top_frame.pool = new_data[0]
+        self.allocator_and_pools.setdefault(top_frame.tag, []).append(new_data)
+        return released_bytes
+
+    def _trim(self, pool: Any) -> int:
+        """Release free segments of a pool that is never allocated from again."""
+        released_bytes = 0
+        for allocation in self._pool_snapshot(pool):
+            data = self.pointer_to_data.get(allocation["address"])
+            if allocation["allocated_size"] == 0 and data and not data.is_asleep:
+                released_bytes += data.handle[1]
                 self._unmap_and_release(
                     self._python_free_callback(allocation["address"])
                 )
+        return released_bytes
 
     @contextmanager
     def cudagraph_pool(self) -> Generator[tuple[int, int]]:

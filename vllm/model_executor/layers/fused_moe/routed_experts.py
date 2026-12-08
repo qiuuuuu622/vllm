@@ -34,7 +34,14 @@ from vllm.model_executor.utils import copy_weight_, kernel_parameters
 from vllm.utils.math_utils import cdiv
 
 if TYPE_CHECKING:
-    from vllm.model_executor.layers.fused_moe.runner.shared_experts import SharedExperts
+    from vllm.distributed.eplb.eplb_state import EplbLayerState
+    from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
+        SharedExperts,
+        SharedExpertsInput,
+    )
+    from vllm.model_executor.layers.fusion.quant_activation import (
+        QuantizedActivation,
+    )
 
 
 logger = init_logger(__name__)
@@ -1439,11 +1446,14 @@ class RoutedExperts(PluggableLayer):
 
     def forward_modular(
         self,
-        x: torch.Tensor,
+        x: "torch.Tensor | QuantizedActivation",
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         shared_experts: "SharedExperts | None" = None,
-        shared_experts_input: torch.Tensor | None = None,
+        shared_experts_input: "SharedExpertsInput | None" = None,
+        eplb_state: "EplbLayerState | None" = None,
+        output: torch.Tensor | None = None,
+        accumulate_output: bool = False,
     ) -> torch.Tensor | UnfinalizedMoEOutput:
         """Execute routed experts using the quantization method's apply function.
 
@@ -1452,17 +1462,31 @@ class RoutedExperts(PluggableLayer):
         instance.
 
         Args:
-            x: Input tensor after any transforms
+            x: Input tensor after any transforms, or that input quantized by
+                the caller (the key of `moe_kernel.input_quant_key()`)
             topk_weights: Routing weights from router (for modular kernels)
             topk_ids: Selected expert IDs from router (for modular kernels)
             shared_experts: The shared experts (if any)
             shared_experts_input: Input for shared experts (if any)
+            eplb_state: Layer EPLB state when prepare fuses EPLB mapping
+            output: Optional pre-allocated destination tensor written in place
+            accumulate_output: When True, add routed outputs directly into
+                `output` without zeroing it first
 
         Returns:
             Finalized routed states or a deferred-finalize output.
 
         """
         assert not self.quant_method.is_monolithic
+
+        extra: dict[str, Any] = {}
+        if output is not None or accumulate_output:
+            assert self.quant_method.supports_accumulate_into_output(), (
+                f"{type(self.quant_method).__name__} does not support "
+                "caller-provided output buffers."
+            )
+            extra["output"] = output
+            extra["accumulate_output"] = accumulate_output
 
         # Modular kernels use pre-computed routing
         return self.quant_method.apply(
@@ -1472,6 +1496,8 @@ class RoutedExperts(PluggableLayer):
             topk_ids=topk_ids,
             shared_experts=shared_experts,
             shared_experts_input=shared_experts_input,
+            eplb_state=eplb_state,
+            **extra,
         )
 
     def forward_monolithic(

@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 import tempfile
+from pathlib import Path
 from unittest.mock import Mock
 
 import huggingface_hub.constants
@@ -13,9 +15,11 @@ import vllm.model_executor.model_loader.weight_utils as weight_utils
 from vllm.model_executor.model_loader.weight_utils import (
     download_weights_from_hf,
     drop_checkpoint_cache,
+    drop_checkpoint_cache_if_needed,
     initialize_single_dummy_weight,
     load_attention_sink,
     maybe_remap_kv_scale_name,
+    should_drop_checkpoint_cache_before_init,
 )
 from vllm.platforms import current_platform
 
@@ -107,7 +111,16 @@ def test_make_attention_sink_registers_loader_and_padding(num_heads, dtype):
     assert sink.dtype == (dtype or torch.get_default_dtype())
     assert sink.requires_grad is False
     assert torch.isinf(sink).all() and (sink < 0).all()
-    assert sink.weight_loader is load_attention_sink
+    assert sink.weight_loader.func is load_attention_sink
+
+
+def test_attention_sink_without_tp_loads_every_head(monkeypatch):
+    """A layer that runs every head on each TP rank loads the whole sink."""
+    monkeypatch.setattr(weight_utils, "get_tensor_model_parallel_world_size", lambda: 8)
+    monkeypatch.setattr(weight_utils, "get_tensor_model_parallel_rank", lambda: 3)
+    sink = weight_utils.make_attention_sink(16, torch.float32, disable_tp=True)
+    sink.weight_loader(sink, torch.arange(16, dtype=torch.float32))
+    assert torch.equal(sink.data, torch.arange(16, dtype=torch.float32))
 
 
 def test_download_weights_from_hf():
@@ -446,6 +459,236 @@ def test_drop_checkpoint_cache_releases_local_weight_files(
     monkeypatch.setattr("os.posix_fadvise", fadvise)
     drop_checkpoint_cache(str(tmp_path))
     assert fadvise.call_count == calls
+
+
+def test_drop_checkpoint_cache_keeps_shards_with_wanted_weights(tmp_path, monkeypatch):
+    """A shard holding a weight `keep_weights` accepts stays cached."""
+    from safetensors.torch import save_file
+
+    save_file({"model.layers.0.w": torch.zeros(2)}, tmp_path / "target.safetensors")
+    save_file(
+        {"model.layers.1.w": torch.zeros(2), "mtp.0.w": torch.zeros(2)},
+        tmp_path / "shared.safetensors",
+    )
+    released = []
+    monkeypatch.setattr(
+        "os.posix_fadvise",
+        lambda fd, *_: released.append(Path(os.readlink(f"/proc/self/fd/{fd}")).name),
+    )
+    drop_checkpoint_cache(str(tmp_path), keep_weights=lambda n: n.startswith("mtp."))
+    assert released == ["target.safetensors"]
+
+
+@pytest.mark.parametrize("node_rank", [0, 1])
+def test_drop_checkpoint_cache_evicts_once_per_node(tmp_path, monkeypatch, node_rank):
+    """Under torch.distributed, one rank per node evicts between two world
+    barriers: no rank evicts shards another rank is still reading."""
+    (tmp_path / "weights.safetensors").touch()
+    events = []
+    world = Mock(barrier=lambda: events.append("barrier"))
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(weight_utils, "get_world_group", lambda: world)
+    monkeypatch.setattr(weight_utils, "_node_rank", lambda: (node_rank, 8))
+    monkeypatch.setattr("os.posix_fadvise", lambda *_: events.append("evict"))
+    drop_checkpoint_cache(str(tmp_path))
+    evictions = ["evict"] if node_rank == 0 else []
+    assert events == ["barrier", *evictions, "barrier"]
+
+
+def test_drop_checkpoint_cache_only_weights_indexed(tmp_path, monkeypatch):
+    """`only_weights` uses the safetensors index without opening indexed shards
+    and composes with `keep_weights`."""
+    import json
+
+    for name in ("target.safetensors", "shared.safetensors", "draft.safetensors"):
+        (tmp_path / name).write_bytes(b"x" * 16)
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "model.layers.0.w": "target.safetensors",
+                    "model.layers.1.w": "shared.safetensors",
+                    "mtp.0.w": "shared.safetensors",
+                    "mtp.1.w": "draft.safetensors",
+                }
+            }
+        )
+    )
+    monkeypatch.setattr(
+        weight_utils,
+        "_holds_weight",
+        lambda *a, **kw: (_ for _ in ()).throw(
+            AssertionError("_holds_weight must not open indexed shards")
+        ),
+    )
+
+    released: list[str] = []
+    monkeypatch.setattr(
+        "os.posix_fadvise",
+        lambda fd, *_: released.append(Path(os.readlink(f"/proc/self/fd/{fd}")).name),
+    )
+    drop_checkpoint_cache(str(tmp_path), only_weights=lambda n: n.startswith("mtp."))
+    assert sorted(released) == ["draft.safetensors", "shared.safetensors"]
+
+    released.clear()
+    drop_checkpoint_cache(
+        str(tmp_path),
+        only_weights=lambda n: n.startswith("mtp."),
+        keep_weights=lambda n: n == "model.layers.1.w",
+    )
+    assert released == ["draft.safetensors"]
+
+
+def test_drop_checkpoint_cache_only_weights_unindexed(tmp_path, monkeypatch):
+    """Without an index, `only_weights` falls back to `_holds_weight`."""
+    from safetensors.torch import save_file
+
+    save_file({"model.layers.0.w": torch.zeros(2)}, tmp_path / "target.safetensors")
+    save_file(
+        {"model.layers.1.w": torch.zeros(2), "mtp.0.w": torch.zeros(2)},
+        tmp_path / "shared.safetensors",
+    )
+    save_file({"mtp.1.w": torch.zeros(2)}, tmp_path / "draft.safetensors")
+
+    released: list[str] = []
+    monkeypatch.setattr(
+        "os.posix_fadvise",
+        lambda fd, *_: released.append(Path(os.readlink(f"/proc/self/fd/{fd}")).name),
+    )
+    drop_checkpoint_cache(str(tmp_path), only_weights=lambda n: n.startswith("mtp."))
+    assert sorted(released) == ["draft.safetensors", "shared.safetensors"]
+
+    released.clear()
+    drop_checkpoint_cache(
+        str(tmp_path),
+        only_weights=lambda n: n.startswith("mtp."),
+        keep_weights=lambda n: n == "model.layers.1.w",
+    )
+    assert released == ["draft.safetensors"]
+
+
+def test_drop_checkpoint_cache_parallel_fadvise(tmp_path, monkeypatch):
+    """Multi-shard eviction runs `posix_fadvise` concurrently across threads."""
+    import threading
+
+    shard_names = [f"shard-{i:02d}.safetensors" for i in range(8)]
+    for name in shard_names:
+        (tmp_path / name).write_bytes(b"z" * 32)
+
+    barrier = threading.Barrier(4, timeout=5.0)
+    lock = threading.Lock()
+    entered_barrier = 0
+    released: list[str] = []
+    thread_ids: set[int] = set()
+
+    def fake_fadvise(fd, offset, length, advice):
+        nonlocal entered_barrier
+        assert offset == 0 and length == 0 and advice == os.POSIX_FADV_DONTNEED
+        name = Path(os.readlink(f"/proc/self/fd/{fd}")).name
+        with lock:
+            thread_ids.add(threading.get_ident())
+            wait_on_barrier = entered_barrier < 4
+            if wait_on_barrier:
+                entered_barrier += 1
+        if wait_on_barrier:
+            barrier.wait()
+        with lock:
+            released.append(name)
+
+    monkeypatch.setattr("os.posix_fadvise", fake_fadvise)
+    drop_checkpoint_cache(str(tmp_path))
+    assert sorted(released) == shard_names
+    assert len(thread_ids) >= 4
+
+
+def test_drop_checkpoint_cache_if_needed_generic_and_snapshot_subdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Generic pre-load eviction skips meta device, non-disk formats, and
+    custom snapshot_subdir hits, and forwards checkpoint options on miss."""
+    from types import SimpleNamespace
+    from typing import Any
+
+    import vllm.envs as envs
+    from vllm.model_executor.model_loader import weight_snapshot, weight_snapshot_key
+
+    cfg: Any = SimpleNamespace(
+        model_config=SimpleNamespace(
+            model="/ckpt/base",
+            model_weights="/ckpt/weights",
+            revision="rev-42",
+        ),
+        load_config=SimpleNamespace(
+            load_format="auto",
+            download_dir="/tmp/dl",
+        ),
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=1,
+            enable_elastic_ep=False,
+        ),
+        lora_config=None,
+    )
+
+    monkeypatch.setattr(envs, "VLLM_WEIGHT_SNAPSHOT_DIR", None)
+    evict_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    monkeypatch.setattr(
+        weight_utils,
+        "drop_checkpoint_cache",
+        lambda *args, **kwargs: evict_calls.append((args, kwargs)),
+    )
+
+    # Skips on meta device.
+    with torch.device("meta"):
+        assert drop_checkpoint_cache_if_needed(cfg, "model") is False
+    assert evict_calls == []
+
+    # Runs and forwards model_weights/revision/download_dir when needed.
+    def keep_fn(name: str) -> bool:
+        return name.startswith("draft.")
+
+    assert drop_checkpoint_cache_if_needed(cfg, "model", keep_weights=keep_fn) is True
+    assert len(evict_calls) == 1
+    args, kwargs = evict_calls[0]
+    assert args == ("/ckpt/weights",)
+    assert kwargs == {
+        "revision": "rev-42",
+        "cache_dir": "/tmp/dl",
+        "keep_weights": keep_fn,
+        "only_weights": None,
+    }
+
+    # Custom snapshot_subdir skips eviction on matching usable snapshot.
+    draft_dir = tmp_path / "dspark"
+    draft_dir.mkdir()
+    manifest = draft_dir / "draftkey-layout0-rank0.json"
+    manifest.write_text("{}")
+    monkeypatch.setattr(envs, "VLLM_WEIGHT_SNAPSHOT_DIR", str(tmp_path))
+    monkeypatch.setattr(weight_utils.current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+    seen_roles: list[str] = []
+
+    def fake_identity(v_cfg, m_cfg, source, role, prefix, tp_size):
+        seen_roles.append(role)
+        return {"role": role}
+
+    monkeypatch.setattr(weight_snapshot_key, "snapshot_identity", fake_identity)
+    monkeypatch.setattr(weight_snapshot_key, "identity_key", lambda _: "draftkey")
+    monkeypatch.setattr(
+        weight_snapshot,
+        "_usable_manifest",
+        lambda path: object() if path == manifest else None,
+    )
+
+    evict_calls.clear()
+    assert (
+        should_drop_checkpoint_cache_before_init(cfg, "model", snapshot_subdir="dspark")
+        is False
+    )
+    assert (
+        drop_checkpoint_cache_if_needed(cfg, "model", snapshot_subdir="dspark") is False
+    )
+    assert seen_roles == ["dspark", "dspark"]
+    assert evict_calls == []
 
 
 @pytest.mark.parametrize(

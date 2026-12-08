@@ -285,7 +285,7 @@ class DeviceCommunicatorBase:
             output_size, dtype=input_.dtype, device=input_.device
         )
         # All-gather.
-        dist.all_gather_into_tensor(output_tensor, input_, group=self.device_group)
+        dist.all_gather_single(output_tensor, input_, group=self.device_group)
         # Reshape
         output_tensor = output_tensor.reshape((self.world_size,) + input_size)
         output_tensor = output_tensor.movedim(0, dim)
@@ -295,6 +295,13 @@ class DeviceCommunicatorBase:
             + input_size[dim + 1 :]
         )
         return output_tensor
+
+    def all_gather_into(
+        self, output: torch.Tensor, input_: torch.Tensor
+    ) -> torch.Tensor:
+        """Dim-0 all-gather of `input_` into `output`."""
+        dist.all_gather_single(output, input_, group=self.device_group)
+        return output
 
     def all_gatherv(
         self,
@@ -330,7 +337,7 @@ class DeviceCommunicatorBase:
         )
 
         # Perform reduce-scatter operation
-        torch.distributed.reduce_scatter_tensor(
+        torch.distributed.reduce_scatter_single(
             output_tensor, input_tensor, group=self.device_group
         )
 

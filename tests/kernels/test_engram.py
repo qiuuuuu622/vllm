@@ -18,8 +18,6 @@ from vllm.model_executor.model_loader.reload import (
     record_metadata_for_reloading,
     start_reload,
 )
-from vllm.models.deepseek_v41.amd import engram as rocm_engram_ops
-from vllm.models.deepseek_v41.amd.engram import RocmEngram
 from vllm.models.deepseek_v41.common import engram as engram_ops
 from vllm.models.deepseek_v41.common.engram import (
     Engram,
@@ -195,7 +193,7 @@ def test_sharded_engram_post_wkv_matches_reference(
         hidden_states, kv, q_weight, k_weight, token_mask, eps, clamp_value, 0
     )
 
-    module = RocmEngram.__new__(RocmEngram)
+    module = Engram.__new__(Engram)
     torch.nn.Module.__init__(module)
     module.dim = dim
     module.hc_mult = hc_mult
@@ -226,10 +224,10 @@ def test_sharded_engram_post_wkv_matches_reference(
         return torch.cat(sent)
 
     for gather in (record, exchange):
-        monkeypatch.setattr(rocm_engram_ops, "tensor_model_parallel_all_gather", gather)
+        monkeypatch.setattr(engram_ops, "tensor_model_parallel_all_gather", gather)
         for rank in range(tp_size):
             monkeypatch.setattr(
-                rocm_engram_ops,
+                engram_ops,
                 "get_tensor_model_parallel_rank",
                 lambda rank=rank: rank,
             )
@@ -249,10 +247,7 @@ def _checkpoint_tensor(param: torch.Tensor) -> torch.Tensor:
     return (torch.randn(param.shape) * 0.05).to(param.dtype)
 
 
-@pytest.mark.skipif(
-    not rocm_engram_ops._shards_engram_gate(),
-    reason="sharded Engram gate platforms only",
-)
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="GPU required")
 @pytest.mark.parametrize("tp_size", [2, 4])
 @pytest.mark.parametrize("quantized", [False, True])
 def test_sharded_engram_loads_and_matches_tp1(tp_size, quantized, monkeypatch):
@@ -285,9 +280,9 @@ def test_sharded_engram_loads_and_matches_tp1(tp_size, quantized, monkeypatch):
     hash_ids = torch.zeros(num_tokens, n_hash_cols, dtype=torch.int32, device="cuda")
     token_mask = torch.arange(num_tokens, device="cuda") % 3 != 1
 
-    monkeypatch.setattr(RocmEngram, "_create_embedding", lambda *args: None)
-    monkeypatch.setattr(RocmEngram, "_init_staging", lambda *args: None)
-    monkeypatch.setattr(RocmEngram, "embed", lambda self, hash_ids: rows)
+    monkeypatch.setattr(Engram, "_create_embedding", lambda *args: None)
+    monkeypatch.setattr(Engram, "_init_staging", lambda *args: None)
+    monkeypatch.setattr(Engram, "embed", lambda self, hash_ids: rows)
 
     def set_rank(size, rank):
         tp = SimpleNamespace(world_size=size, rank_in_group=rank)
@@ -300,7 +295,15 @@ def test_sharded_engram_loads_and_matches_tp1(tp_size, quantized, monkeypatch):
             set_default_torch_dtype(torch.bfloat16),
             torch.device("cuda"),
         ):
-            engram = RocmEngram(config, quant_config, layout, 0, False, "engram")
+            engram = Engram(
+                config,
+                quant_config,
+                layout,
+                0,
+                False,
+                "engram",
+                shard_wkv_gate=True,
+            )
         params = dict(engram.wkv.named_parameters())
         if checkpoint is None:
             checkpoint = {name: _checkpoint_tensor(p) for name, p in params.items()}
@@ -313,6 +316,7 @@ def test_sharded_engram_loads_and_matches_tp1(tp_size, quantized, monkeypatch):
 
     reference, checkpoint = build(1, 0)
     assert reference.kv_shards == 1
+    assert reference.tp_all_gather_width is None
     expected_kv = reference.wkv(rows.flatten(-2))
     expected = reference(hidden_states, hash_ids, token_mask)
 
@@ -321,6 +325,7 @@ def test_sharded_engram_loads_and_matches_tp1(tp_size, quantized, monkeypatch):
     ranks = [build(tp_size, rank, checkpoint)[0] for rank in range(tp_size)]
     for rank, engram in enumerate(ranks):
         assert engram.kv_shards == tp_size
+        assert engram.tp_all_gather_width == width + 4 * hc_mult
         set_rank(tp_size, rank)
         torch.testing.assert_close(
             engram.wkv(rows.flatten(-2)),
@@ -339,12 +344,116 @@ def test_sharded_engram_loads_and_matches_tp1(tp_size, quantized, monkeypatch):
         return torch.cat(sent)
 
     for gather in (record, exchange):
-        monkeypatch.setattr(rocm_engram_ops, "tensor_model_parallel_all_gather", gather)
+        monkeypatch.setattr(engram_ops, "tensor_model_parallel_all_gather", gather)
         for rank, engram in enumerate(ranks):
             set_rank(tp_size, rank)
             actual = engram(hidden_states, hash_ids, token_mask)
             if gather is exchange:
                 torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
+@pytest.mark.parametrize("quantized", [False, True])
+def test_row_parallel_wkv_matches_replicated(quantized, monkeypatch):
+    """Small steps all-reduce each rank's heads times its rows of `wkv_row`,
+    loaded from the checkpoint's `wkv` like the replicated layer, and update
+    the stream like the replicated `wkv` on the gathered heads."""
+    from vllm.model_executor.layers import linear
+
+    tp_size, num_tokens, hc_mult, dim = 4, 6, 4, 256
+    config = SimpleNamespace(hidden_size=dim, hc_mult=hc_mult, rms_norm_eps=1e-6)
+    # Each rank's heads span one 128-wide weight block, as in the model.
+    layout = SimpleNamespace(max_ngram_size=3, n_heads=2, head_dim=128)
+    n_hash_cols = (layout.max_ngram_size - 1) * layout.n_heads
+    local_heads = n_hash_cols // tp_size
+    quant_config = None
+    if quantized:
+        quant_config = DeepseekV4FP8Config.from_config(
+            {
+                "quant_method": "fp8",
+                "activation_scheme": "dynamic",
+                "weight_block_size": [32, 32],
+                "scale_fmt": "ue8m0",
+            }
+        )
+
+    torch.manual_seed(0)
+    hidden_states = torch.randn(
+        num_tokens, hc_mult, dim, dtype=torch.bfloat16, device="cuda"
+    )
+    rows = torch.randn(
+        num_tokens, n_hash_cols, layout.head_dim, dtype=torch.bfloat16, device="cuda"
+    )
+    q_weight = torch.randn(hc_mult, dim, dtype=torch.bfloat16, device="cuda")
+    k_weight = torch.randn(hc_mult, dim, dtype=torch.bfloat16, device="cuda")
+    hash_ids = torch.zeros(num_tokens, n_hash_cols, dtype=torch.int32, device="cuda")
+    rank = 0
+
+    def table(*args):
+        return SimpleNamespace(tp_size=tp_size, dp_size=1, n_hash_cols=n_hash_cols)
+
+    monkeypatch.setattr(Engram, "_create_embedding", table)
+    monkeypatch.setattr(Engram, "_init_staging", lambda *args: None)
+    monkeypatch.setattr(Engram, "embed", lambda self, hash_ids: rows)
+    monkeypatch.setattr(
+        Engram,
+        "_ready_rows",
+        lambda self, n: rows[:n, rank * local_heads : (rank + 1) * local_heads],
+    )
+    tp = SimpleNamespace(world_size=tp_size, rank_in_group=0)
+    monkeypatch.setattr(parallel_state, "_TP", tp)
+
+    checkpoint: dict[str, torch.Tensor] = {}
+    ranks = []
+    for rank in range(tp_size):
+        tp.rank_in_group = rank
+        with (
+            set_current_vllm_config(VllmConfig()),
+            set_default_torch_dtype(torch.bfloat16),
+            torch.device("cuda"),
+        ):
+            engram = Engram(
+                config, quant_config, layout, 0, False, "engram", row_parallel_wkv=True
+            )
+        assert engram.wkv_row is not None
+        for name, param in engram.wkv.named_parameters():
+            if name not in checkpoint:
+                tensor = _checkpoint_tensor(param)
+                if name.startswith("weight_scale"):
+                    # MXFP8 checkpoints store a scale per 32 x 32 block; the
+                    # loader repeats it over the block's rows.
+                    tensor = tensor[::32].contiguous()
+                checkpoint[name] = tensor.cuda()
+            param.weight_loader(param, checkpoint[name])
+            row_param = engram.wkv_row.get_parameter(name)
+            row_param.weight_loader(row_param, checkpoint[name])
+        for layer in (engram.wkv, engram.wkv_row):
+            layer.quant_method.process_weights_after_loading(layer)
+        engram.q_weight.data.copy_(q_weight)
+        engram.k_weight.data.copy_(k_weight)
+        ranks.append(engram)
+
+    monkeypatch.setattr(engram_ops, "ROW_PARALLEL_WKV_MAX_ROWS", 0)
+    expected = ranks[0](hidden_states, hash_ids)
+    monkeypatch.setattr(engram_ops, "ROW_PARALLEL_WKV_MAX_ROWS", num_tokens)
+
+    partials: list[torch.Tensor] = []
+
+    def record(x):
+        partials.append(x.clone())
+        return x
+
+    def reduce(x):
+        return torch.stack(partials).float().sum(0).to(x.dtype)
+
+    for all_reduce in (record, reduce):
+        monkeypatch.setattr(linear, "tensor_model_parallel_all_reduce", all_reduce)
+        for rank, engram in enumerate(ranks):
+            tp.rank_in_group = rank
+            actual = engram(hidden_states, hash_ids)
+            if all_reduce is reduce:
+                # Each rank's partial output is rounded to BF16 before the sum.
+                torch.testing.assert_close(actual, expected, rtol=2e-2, atol=4e-2)
 
 
 def _hash_state() -> NgramHashState:
@@ -1059,8 +1168,7 @@ def test_engram_shared_prefetch_stream_waits_per_layer(monkeypatch):
         patch.setattr(torch.cuda.Stream, "wait_event", record_wait_event)
         rows = modules[0].embed(hashes[:, 0])
 
-    assert modules[0]._prefetch_done is not None
-    assert waits == [(torch.cuda.current_stream(), modules[0]._prefetch_done)]
+    assert waits == [(torch.cuda.current_stream(), modules[0].prefetch_event())]
     torch.cuda.current_stream().synchronize()
     layer = modules[0].embed_tokens
     expected = _reference_lookup(
@@ -1293,7 +1401,7 @@ def test_engram_prefetch_detects_missing_dependency(monkeypatch, missing_depende
             hash_ids.record_stream(stream)
         with torch.cuda.stream(stream):
             self.embed_tokens.lookup(hash_ids, rows, background=True)
-            self._prefetch_done.record(stream)
+            self.prefetch_event().record(stream)
 
     def finish(self, event):
         pass
@@ -1337,7 +1445,7 @@ def _run_engram_prepared_rows(
     torch.nn.Module.__init__(engram)
     engram.embed_tokens = layer
     engram._prefetch_stream = torch.cuda.Stream() if cpu_offload else None
-    engram._prefetch_done = torch.cuda.Event() if cpu_offload else None
+    engram._prefetch_done = {} if cpu_offload else None
     # Exercise the production eager boundaries even when the test process
     # imported Engram before breakable graphs were enabled.
     if capture == "breakable":

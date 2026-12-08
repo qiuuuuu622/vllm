@@ -122,17 +122,13 @@ class LLMEngine:
         )
 
         # EngineCore (gets EngineCoreRequests and gives EngineCoreOutputs)
-        # Hand the renderer to the client. In multiprocess mode the client
-        # starts the MM warmup only after engine-core fork (the why is in
-        # BaseRenderer.start_mm_warmup_in_background); InprocClient takes no
-        # renderer, so MM warmup stays inside renderer.warmup() there.
         self.engine_core = EngineCoreClient.make_client(
             multiprocess_mode=multiprocess_mode,
             asyncio_mode=False,
             vllm_config=vllm_config,
             executor_class=executor_class,
             collect_stats=self.collect_stats,
-            renderer=renderer,
+            on_cores_started=renderer.start_mm_warmup_in_background,
         )
         self._profile_session_active = False
 

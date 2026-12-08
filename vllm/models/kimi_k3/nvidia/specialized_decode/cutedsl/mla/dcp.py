@@ -248,7 +248,7 @@ class DcpBox:
         project the rows of every gathered head). Collective: call on every rank."""
         heads = w_uv.transpose(1, 2).contiguous()  # [H, 128, 512]
         gathered = heads.new_empty((self.size * heads.shape[0], *heads.shape[1:]))
-        torch.distributed.all_gather_into_tensor(gathered, heads, group=self.group)
+        torch.distributed.all_gather_single(gathered, heads, group=self.group)
         return gathered.transpose(1, 2)
 
     def value_weights(self, w_uv):
@@ -457,7 +457,7 @@ class DcpValue:
         rows, rows_lse, lens, box, lbox, peers, lpeers, mailbox = args[0:8]
         w_uv, gate, totals, output, parity, rank = args[8:14]
         D = self.size
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         latent = alloc(smem, BFloat16, (16, 544), 128)
         scales = alloc(smem, Float32, (16, D))
         tid, _, _ = cute.arch.thread_idx()
@@ -487,7 +487,7 @@ class DcpValue:
         request rows R m .. R m + R - 1 of this head (see the class docstring)."""
         w_uv, gate, totals, output = args[8], args[9], args[10], args[11]
         R, B = self.rows_per_cta, self.batch
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         latent = alloc(smem, BFloat16, (16, 544), 128)
         scales = alloc(smem, Float32, (R, self.size))
         tid, _, _ = cute.arch.thread_idx()
@@ -680,7 +680,7 @@ class DcpValue:
         mailbox, w_uv = args[7], args[8]
         H, D, R = self.heads, self.size, self.prows
         merges: cutlass.Constexpr = self.grid[1] - D
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         latent = alloc(smem, BFloat16, (R, 544), 128)
         values = alloc(smem, BFloat16, (R, 136), 16)
         scales = alloc(smem, Float32, (16, D))

@@ -16,6 +16,7 @@ from openai.types.responses import (
     ResponseContentPartDoneEvent,
     ResponseCustomToolCallInputDeltaEvent,
     ResponseCustomToolCallInputDoneEvent,
+    ResponseErrorEvent,
     ResponseFunctionToolCall,
     ResponseInputItemParam,
     ResponseMcpCallArgumentsDeltaEvent,
@@ -683,6 +684,13 @@ class ResponsesRequest(OpenAIBaseModel):
         description=(
             "Dictates whether or not to return messages as part of the "
             "response object. Currently only supported for non-background."
+        ),
+    )
+    return_token_ids: bool = Field(
+        default=False,
+        description=(
+            "If true, the response includes `prompt_token_ids`, the token IDs "
+            "of the rendered input prompt."
         ),
     )
     # similar to input_messages / output_messages in ResponsesResponse
@@ -1362,6 +1370,10 @@ class ResponsesResponse(OpenAIBaseModel):
     )
 
     # --8<-- [start:responses-response-extra-params]
+    prompt_token_ids: list[int] | None = Field(
+        default=None,
+        description="The token IDs of the input prompt, if `return_token_ids`.",
+    )
     # These are populated when enable_response_messages is set to True
     # NOTE: custom serialization is needed
     # see serialize_input_messages and serialize_output_messages
@@ -1407,6 +1419,7 @@ class ResponsesResponse(OpenAIBaseModel):
         output_messages: ResponseInputOutputMessage | None = None,
         kv_transfer_params: dict[str, Any] | None = None,
         ec_transfer_params: dict[str, Any] | None = None,
+        prompt_token_ids: list[int] | None = None,
     ) -> "ResponsesResponse":
         incomplete_details: IncompleteDetails | None = None
         if status == "incomplete":
@@ -1458,6 +1471,7 @@ class ResponsesResponse(OpenAIBaseModel):
             metrics=metrics,
             kv_transfer_params=kv_transfer_params,
             ec_transfer_params=ec_transfer_params,
+            prompt_token_ids=prompt_token_ids,
         )
 
 
@@ -1504,4 +1518,5 @@ StreamingResponsesResponse: TypeAlias = (
     | ResponseMcpCallArgumentsDoneEvent
     | ResponseMcpCallInProgressEvent
     | ResponseMcpCallCompletedEvent
+    | ResponseErrorEvent
 )

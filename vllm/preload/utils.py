@@ -7,6 +7,7 @@ draft is cached, or how a daemon group is named, do not have to import the
 wire format.
 """
 
+import weakref
 from collections.abc import Generator, Iterable
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -18,6 +19,7 @@ import torch
 from vllm.config import SpeculativeConfig, VllmConfig, replace, set_current_vllm_config
 from vllm.model_executor.models.interfaces import SupportsEagleBase
 from vllm.platforms import current_platform
+from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.eagle.config import EagleSpeculatorConfig
 
 if TYPE_CHECKING:
@@ -82,12 +84,28 @@ def export_model_attrs(model: Any) -> dict[str, bool]:
 
 def is_draft_model_cacheable(speculative_config: SpeculativeConfig | None) -> bool:
     """Whether the daemon serves the speculative draft as a separate role:
-    EAGLE-style drafts only. Other drafts keep loading from disk in the engine."""
-    return (
-        speculative_config is not None
-        and speculative_config.draft_model_config is not None
-        and isinstance(speculative_config.speculator_config, EagleSpeculatorConfig)
-    )
+    EAGLE-style drafts and DSpark drafts whose TP matches the target. Other
+    drafts keep loading from disk in the engine."""
+    if speculative_config is None or speculative_config.draft_model_config is None:
+        return False
+    speculator_config = speculative_config.speculator_config
+    if isinstance(speculator_config, EagleSpeculatorConfig):
+        return True
+    if isinstance(speculator_config, DSparkSpeculatorConfig):
+        target_pc = speculative_config.target_parallel_config
+        draft_pc = speculative_config.draft_parallel_config
+        if target_pc is not None and draft_pc is not None:
+            return draft_pc.tensor_parallel_size == target_pc.tensor_parallel_size
+        if (
+            target_pc is not None
+            and speculative_config.draft_tensor_parallel_size is not None
+        ):
+            return (
+                speculative_config.draft_tensor_parallel_size
+                == target_pc.tensor_parallel_size
+            )
+        return True
+    return False
 
 
 def format_daemon_role(is_draft: bool) -> DaemonRole:
@@ -109,6 +127,35 @@ def get_engine_dp_placement(vllm_config: VllmConfig, dp_rank: int) -> tuple[int,
     if vllm_config.model_config.is_moe:
         return vllm_config.parallel_config.data_parallel_size, dp_rank
     return 1, 0
+
+
+# Attention layers (e.g. DeepseekV4Attention / MLAAttention) canonicalize
+# `cache_config.cache_dtype` in place during target model construction (e.g.
+# "fp8" -> "fp8_ds_mla"). The target runs first in the engine worker and
+# mutates the shared CacheConfig before the draft loader fingerprints its key,
+# whereas the draft daemon runs in its own process before any model is built.
+# Keep the first pre-load cache_dtype per CacheConfig instance so both agree.
+_INITIAL_KV_CACHE_DTYPES: dict[int, tuple[weakref.ref[Any], str]] = {}
+
+
+def _resolve_initial_kv_cache_dtype(cache_config: Any) -> str:
+    key = id(cache_config)
+    entry = _INITIAL_KV_CACHE_DTYPES.get(key)
+    if entry is not None and entry[0]() is cache_config:
+        return entry[1]
+    dtype = cache_config.cache_dtype
+
+    def _on_gc(ref_obj: weakref.ref[Any], cache_id: int = key) -> None:
+        current = _INITIAL_KV_CACHE_DTYPES.get(cache_id)
+        if current is not None and current[0] is ref_obj:
+            _INITIAL_KV_CACHE_DTYPES.pop(cache_id, None)
+
+    try:
+        ref = weakref.ref(cache_config, _on_gc)
+    except TypeError:
+        return dtype
+    _INITIAL_KV_CACHE_DTYPES[key] = (ref, dtype)
+    return dtype
 
 
 def build_weight_cache_key(
@@ -134,9 +181,11 @@ def build_weight_cache_key(
         vllm_config, parallel_config.data_parallel_rank
     )
     engram_config = vllm_config.engram_config
+    cache_config = vllm_config.cache_config
     return WeightCacheKey.from_model_config(
         model_config,
-        cache_config=vllm_config.cache_config,
+        cache_config=cache_config,
+        kv_cache_dtype=_resolve_initial_kv_cache_dtype(cache_config),
         tp_size=tp_size,
         tp_rank=rank % tp_size,
         pp_size=1 if is_draft else parallel_config.pipeline_parallel_size,

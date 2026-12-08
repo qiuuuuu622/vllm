@@ -109,7 +109,7 @@ class MhcProjection:
         # Rows: 256 threads as 32 rows x 8 vectors of eight BF16, four passes.
         load_x = cute.make_tiled_copy_tv(
             cute.make_copy_atom(
-                cpasync.CopyG2SOp(cache_mode=cpasync.LoadCacheMode.GLOBAL),
+                cpasync.CopyG2SOp(cache_mode=cute.nvgpu.LoadCacheMode.GLOBAL),
                 BFloat16,
                 num_bits_per_copy=128,
             ),
@@ -168,7 +168,7 @@ class MhcProjection:
         valid = rows - row0
         column0 = split * (self.steps * STEP)
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(Storage)
         sX = storage.x.get_tensor(x_layout)
         sHi = storage.hi.get_tensor(w_layout)

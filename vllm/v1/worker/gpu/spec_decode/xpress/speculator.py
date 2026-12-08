@@ -8,13 +8,17 @@ import torch
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.logger import init_logger
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
-from vllm.v1.worker.gpu.spec_decode.dspark.utils import load_dspark_model
+from vllm.v1.worker.gpu.spec_decode.dspark.utils import (
+    build_dspark_draft_vllm_config,
+    load_dspark_model,
+)
 
 logger = init_logger(__name__)
 
 
 class XPressSpeculator(DFlashSpeculator):
     _speculator_name = "XPress"
+    _supports_narrow_draft_block = False
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)
@@ -55,7 +59,12 @@ class XPressSpeculator(DFlashSpeculator):
     ) -> torch.nn.Module:
         # The DSpark loader body is architecture-agnostic (embed/lm_head sharing,
         # non-causal attention config, KV setup), so it is reused as-is.
-        return load_dspark_model(target_model, self.vllm_config)
+        self._draft_vllm_config = build_dspark_draft_vllm_config(self.vllm_config)
+        return load_dspark_model(
+            target_model,
+            self.vllm_config,
+            draft_vllm_config=self._draft_vllm_config,
+        )
 
     def _generate_draft(
         self,

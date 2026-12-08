@@ -234,7 +234,7 @@ class EpDispatch:
         tid, _, _ = cute.arch.thread_idx()
         token, _, _ = cute.arch.block_idx()
         lane = tid % 32
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         rows = smem.allocate_tensor(Int32, cute.make_layout(33), 16)
         # Static receive slot of this token on every rank: source-major rows.
         slot = Int64(rank * stride(self.tokens) + token)
@@ -329,7 +329,7 @@ class EpCombine:
         tid, _, _ = cute.arch.thread_idx()
         cta, _, _ = cute.arch.block_idx()
         lane, warp = tid % 32, tid // 32
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         part = smem.allocate_tensor(Float32, cute.make_layout(8), 16)
         masks = smem.allocate_tensor(Int32, cute.make_layout(1), 16)
         local = Int64(peers[ranks])  # this rank's own mapping of its buffer

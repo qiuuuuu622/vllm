@@ -599,6 +599,7 @@ def allocate_kv_cache(
     layout: KVCacheLayout,
     kernel_block_sizes: list[int] | None = None,
     allocate: Callable[[int], torch.Tensor] | None = None,
+    allocate_ssm: Callable[[int], torch.Tensor] | None = None,
 ) -> dict[str, torch.Tensor]:
     """Allocate the KV cache and view it as `[B, H, N, C]` per layer.
 
@@ -608,23 +609,52 @@ def allocate_kv_cache(
 
     allocate replaces the default zeroed backing allocation: it takes the
     size in bytes and returns a one-byte-per-element tensor.
+    allocate_ssm optionally replaces the backing allocation for decoupled SSM
+    state pool tensors.
     """
     if not kv_cache_config.kv_cache_tensors:
         return {}
 
-    sizes = {tensor.size for tensor in kv_cache_config.kv_cache_tensors}
-    assert len(sizes) == 1, "KV cache tensors must share one backing allocation."
-    raw_size = sizes.pop()
+    primary_tensors = [
+        tensor
+        for tensor in kv_cache_config.kv_cache_tensors
+        if not tensor.ssm_state_pool
+    ]
+    ssm_tensors = [
+        tensor for tensor in kv_cache_config.kv_cache_tensors if tensor.ssm_state_pool
+    ]
+
     # Create the wvSplitKrc workspaces before the backing allocation and any capture.
     if current_platform.is_rocm():
         warmup_rocm_skinny_gemm_workspaces(device)
-    if allocate is not None:
-        buf = allocate(raw_size)
-    else:
-        buf = _allocate_kv_cache_buffer(raw_size, device)
+
+    pool_buffers: dict[bool, torch.Tensor] = {}
+    if primary_tensors:
+        primary_sizes = {tensor.size for tensor in primary_tensors}
+        assert len(primary_sizes) == 1, (
+            "KV cache tensors must share one backing allocation."
+        )
+        raw_size = primary_sizes.pop()
+        pool_buffers[False] = (
+            allocate(raw_size)
+            if allocate is not None
+            else _allocate_kv_cache_buffer(raw_size, device)
+        )
+    if ssm_tensors:
+        ssm_sizes = {tensor.size for tensor in ssm_tensors}
+        assert len(ssm_sizes) == 1, (
+            "Decoupled SSM state tensors must share one backing allocation."
+        )
+        ssm_raw_size = ssm_sizes.pop()
+        pool_buffers[True] = (
+            allocate_ssm(ssm_raw_size)
+            if allocate_ssm is not None
+            else _allocate_kv_cache_buffer(ssm_raw_size, device)
+        )
 
     kv_caches: dict[str, torch.Tensor] = {}
     for tensor in kv_cache_config.kv_cache_tensors:
+        buf = pool_buffers[tensor.ssm_state_pool]
         group_id, spec = layer_spec_for_tensor(kv_cache_config, tensor)
         if not spec.has_layer_views:
             kv_caches.update((name, buf) for name in tensor.layers)
@@ -1015,6 +1045,31 @@ def _copy_runs_kernel(runs_ptr, num_runs, WORD: tl.constexpr, BLOCK: tl.constexp
     src = tl.load(runs_ptr + run).to(tl.pointer_type(WORD))
     dst = tl.load(runs_ptr + num_runs + run).to(tl.pointer_type(WORD))
     tl.store(dst + offsets, tl.load(src + offsets, mask=mask), mask=mask)
+
+
+def split_device_kv_caches_by_pool(
+    kv_caches_by_layer: Mapping[str, torch.Tensor],
+    kv_cache_config: KVCacheConfig,
+    device: torch.device,
+) -> tuple[list[torch.Tensor], list[torch.Tensor], list[torch.Tensor]]:
+    """Split device KV cache tensors into `(all, primary, decoupled_ssm)` lists."""
+    ssm_layer_names = {
+        layer_name
+        for group_id in kv_cache_config.ssm_pool_group_ids
+        for layer_name in kv_cache_config.kv_cache_groups[group_id].layer_names
+    }
+    all_caches: list[torch.Tensor] = []
+    primary_caches: list[torch.Tensor] = []
+    ssm_caches: list[torch.Tensor] = []
+    for name, cache in kv_caches_by_layer.items():
+        if cache.device != device:
+            continue
+        all_caches.append(cache)
+        if name in ssm_layer_names:
+            ssm_caches.append(cache)
+        else:
+            primary_caches.append(cache)
+    return all_caches, primary_caches, ssm_caches
 
 
 def copy_kv_cache_blocks_inplace(

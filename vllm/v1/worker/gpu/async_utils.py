@@ -33,6 +33,8 @@ class StepTimingSample:
     num_target_tokens: int
     num_reqs: int
     full_cudagraph: bool
+    # Query length of the uniform decode graph the step replayed, if any.
+    uniform_token_count: int | None = None
 
 
 def _timing_event() -> torch.Event:
@@ -57,8 +59,10 @@ class StepTimingCollector:
     def __init__(self):
         self._collecting = False
         self._step: StepTimingEvents | None = None
-        self._batch = (False, 0, 0)
-        self._timed: list[tuple[StepTimingEvents, tuple[bool, int, int]]] = []
+        self._batch: tuple[bool, int, int, int | None] = (False, 0, 0, None)
+        self._timed: list[
+            tuple[StepTimingEvents, tuple[bool, int, int, int | None]]
+        ] = []
 
     @contextlib.contextmanager
     def collect(self) -> Generator[list[StepTimingSample]]:
@@ -85,13 +89,29 @@ class StepTimingCollector:
                 num_target_tokens,
                 num_reqs,
                 full_cudagraph,
+                uniform_token_count,
             )
-            for events, (full_cudagraph, num_target_tokens, num_reqs) in timed
+            for events, (
+                full_cudagraph,
+                num_target_tokens,
+                num_reqs,
+                uniform_token_count,
+            ) in timed
         )
 
-    def record_batch(self, input_batch: "InputBatch", full_cudagraph: bool) -> None:
+    def record_batch(
+        self,
+        input_batch: "InputBatch",
+        full_cudagraph: bool,
+        uniform_token_count: int | None = None,
+    ) -> None:
         """Costs from different execution modes must not share a cost curve."""
-        self._batch = (full_cudagraph, input_batch.num_tokens, input_batch.num_reqs)
+        self._batch = (
+            full_cudagraph,
+            input_batch.num_tokens,
+            input_batch.num_reqs,
+            uniform_token_count,
+        )
 
     def forward_start(self) -> None:
         if self._collecting:
@@ -112,6 +132,33 @@ class StepTimingCollector:
             self._step.drafter_end.record()
             self._timed.append((self._step, self._batch))
             self._step = None
+
+
+class AsyncCacheOnlyOutput(AsyncModelRunnerOutput):
+    """Publish a zero-token result only after this rank's KV writes finish."""
+
+    def __init__(
+        self,
+        model_runner_output: ModelRunnerOutput,
+        main_stream: torch.Stream,
+        take_kv_transfer_results: Callable[[ModelRunnerOutput], None] | None = None,
+    ) -> None:
+        self.model_runner_output = model_runner_output
+        self.take_kv_transfer_results = take_kv_transfer_results
+        self.ready_event = torch.Event(blocking=True)
+        self.ready_event.record(main_stream)
+
+    def get_output(self) -> ModelRunnerOutput:
+        try:
+            self.ready_event.synchronize()
+        finally:
+            if self.take_kv_transfer_results is not None:
+                self.take_kv_transfer_results(self.model_runner_output)
+        return self.model_runner_output
+
+    def get_kv_connector_output(self) -> KVConnectorOutput | None:
+        """Get the KV connector output for this async output."""
+        return self.model_runner_output.kv_connector_output
 
 
 class AsyncOutput(AsyncModelRunnerOutput):

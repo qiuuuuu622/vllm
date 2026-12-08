@@ -9,7 +9,8 @@ from vllm.v1.worker.gpu.async_utils import AsyncOutput
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
 pytestmark = pytest.mark.skipif(
-    not current_platform.is_cuda(), reason="Requires CUDA streams"
+    not (current_platform.is_cuda() and torch.cuda.is_available()),
+    reason="Requires CUDA streams",
 )
 
 

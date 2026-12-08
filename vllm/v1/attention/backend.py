@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import Enum, StrEnum
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, Protocol, TypeVar
 
@@ -28,7 +28,12 @@ if TYPE_CHECKING:
         KVQuantMode,
     )
 
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout, get_kv_quant_mode
+from vllm.v1.kv_cache_interface import (
+    DS_MLA_STATE_CONTENT_BYTES,
+    AttentionSpec,
+    KVCacheLayout,
+    get_kv_quant_mode,
+)
 
 
 class AttentionType(StrEnum):
@@ -90,6 +95,11 @@ class AttentionBackend(ABC):
     @abstractmethod
     def get_name() -> str:
         raise NotImplementedError
+
+    @classmethod
+    def get_kv_transfer_name(cls) -> str:
+        """Names the KV cache page layout that KV connectors transfer."""
+        return cls.get_name()
 
     @staticmethod
     @abstractmethod
@@ -194,6 +204,21 @@ class AttentionBackend(ABC):
     @classmethod
     def is_sparse(cls) -> bool:
         return False
+
+    @classmethod
+    def get_ds_mla_row_bytes(
+        cls,
+        kv_cache_dtype: str,
+        kv_lora_rank: int,
+        qk_rope_head_dim: int,
+    ) -> int | None:
+        """Bytes per token for packed `*_ds_mla` cache layouts, or None."""
+        return DS_MLA_STATE_CONTENT_BYTES.get(kv_cache_dtype)
+
+    @classmethod
+    def uses_standard_mla_cache_layout(cls, kv_cache_dtype: str) -> bool:
+        """Whether the model's fused MLA writer can store this backend's rows."""
+        return True
 
     @classmethod
     def supports_per_head_quant_scales(cls) -> bool:
@@ -495,11 +520,35 @@ class CommonAttentionMetadata:
 
     _num_computed_tokens_cache: torch.Tensor | None = None
     _token_to_req_indices_cache: torch.Tensor | None = None
+    _token_to_req_indices_parent: "CommonAttentionMetadata | None" = field(
+        default=None, repr=False, compare=False
+    )
 
     def batch_size(self) -> int:
         return self.seq_lens.shape[0]
 
     def replace(self, **kwargs) -> "CommonAttentionMetadata":
+        # Share the token-to-request cache across shallow copies that preserve
+        # the batch token layout (e.g. per-shard slot_mapping).
+        layout_changed = any(
+            k in kwargs
+            for k in (
+                "query_start_loc",
+                "query_start_loc_cpu",
+                "num_actual_tokens",
+                "num_reqs",
+            )
+        )
+        if layout_changed:
+            kwargs.setdefault("_token_to_req_indices_cache", None)
+            kwargs.setdefault("_token_to_req_indices_parent", None)
+        else:
+            kwargs.setdefault(
+                "_token_to_req_indices_parent",
+                self._token_to_req_indices_parent or self,
+            )
+        if any(k in kwargs for k in ("query_start_loc", "seq_lens", "num_reqs")):
+            kwargs.setdefault("_num_computed_tokens_cache", None)
         return replace(self, **kwargs)
 
     def compute_num_computed_tokens(self) -> torch.Tensor:
@@ -512,11 +561,16 @@ class CommonAttentionMetadata:
     def token_to_req_indices(self, buffer: torch.Tensor) -> torch.Tensor:
         """Build or reuse the per-token request index mapping."""
         num_tokens = self.num_actual_tokens
-        if self._token_to_req_indices_cache is not None:
-            assert self._token_to_req_indices_cache.device == buffer.device
-            assert self._token_to_req_indices_cache.dtype == torch.int32
-            assert self._token_to_req_indices_cache.shape[0] >= num_tokens
-            return self._token_to_req_indices_cache[:num_tokens]
+        cached = self._token_to_req_indices_cache
+        if cached is None and self._token_to_req_indices_parent is not None:
+            cached = self._token_to_req_indices_parent._token_to_req_indices_cache
+            if cached is not None:
+                self._token_to_req_indices_cache = cached
+        if cached is not None:
+            assert cached.device == buffer.device
+            assert cached.dtype == torch.int32
+            assert cached.shape[0] >= num_tokens
+            return cached[:num_tokens]
 
         # Built from the device query_start_loc: adaptive verification decides the
         # per-request draft split on device, so the CPU copy carries the right total
@@ -527,10 +581,15 @@ class CommonAttentionMetadata:
 
         num_output_tokens = max(num_mapped_tokens, num_tokens)
         assert buffer.shape[0] >= num_output_tokens
-        self._token_to_req_indices_cache = compute_token_to_req_indices(
+        cached = compute_token_to_req_indices(
             self.query_start_loc, buffer, num_mapped_tokens, num_output_tokens
         )
-        return self._token_to_req_indices_cache[:num_tokens]
+        self._token_to_req_indices_cache = cached
+        parent = self._token_to_req_indices_parent
+        while parent is not None:
+            parent._token_to_req_indices_cache = cached
+            parent = parent._token_to_req_indices_parent
+        return cached[:num_tokens]
 
     # TODO(lucas): remove once we have FULL-CG spec-decode support
     def unpadded(
@@ -1064,8 +1123,15 @@ class MLAAttentionImpl(AttentionImplBase[T], Generic[T]):
 
     supports_pcp: bool = True
 
-    def get_fp8_ds_mla_row_bytes(self) -> int:
-        return 656
+    def get_ds_mla_row_bytes(self, kv_cache_dtype: str) -> int:
+        """Bytes per token of a packed ds_mla cache row."""
+        return DS_MLA_STATE_CONTENT_BYTES[kv_cache_dtype]
+
+    def latent_rotation(self, device: torch.device) -> torch.Tensor | None:
+        """FP32 orthogonal `[L, L]` basis the cache stores latents in
+        (`kv @ R`); the layer absorbs it into its query and value
+        up-projections. None stores latents as computed."""
+        return None
 
     @abstractmethod
     def __init__(

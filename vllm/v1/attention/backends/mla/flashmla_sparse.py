@@ -288,11 +288,22 @@ class FlashMLASparseBackend(AttentionBackend):
                     f"kv_cache_dtype={kv_cache_dtype}, "
                     f"capability={device_capability}"
                 )
-        if kv_cache_dtype == "nvfp4_ds_mla" and device_capability.major != 10:
-            return (
-                f"FLASHMLA_SPARSE only supports the {kv_cache_dtype} kv-cache "
-                "dtype on SM100 (Blackwell)"
-            )
+        if kv_cache_dtype == "nvfp4_ds_mla":
+            if device_capability.major != 10:
+                return (
+                    f"FLASHMLA_SPARSE only supports the {kv_cache_dtype} "
+                    "kv-cache dtype on SM100 (Blackwell)"
+                )
+            from vllm.config import get_current_vllm_config
+
+            if (
+                get_current_vllm_config().parallel_config.decode_context_parallel_size
+                > 1
+            ):
+                return (
+                    "FLASHMLA_SPARSE reads nvfp4_ds_mla without DCP: its "
+                    "chunked-context prefill gather is not validated under DCP"
+                )
         return None
 
 
@@ -1128,9 +1139,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             *self.workspace_specs
         )
         gathered_kv = gathered_kv_workspace[: self.dcp_world_size * shard_rows]
-        dist.all_gather_into_tensor(
-            gathered_kv, shard, group=get_dcp_group().device_group
-        )
+        dist.all_gather_single(gathered_kv, shard, group=get_dcp_group().device_group)
 
         tokens = chunk.tokens_slice
         topk_indices, topk_length = triton_convert_req_index_to_global_index(

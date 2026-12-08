@@ -237,6 +237,30 @@ def test_swiglu_limit_func_without_routing_uses_output_buffer() -> None:
     torch.testing.assert_close(output, expected, atol=2e-2, rtol=2e-2)
 
 
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not current_platform.is_arch_support_pdl(),
+    reason="programmatic dependent launch needs SM90+",
+)
+@pytest.mark.parametrize(("alpha", "beta"), [(1.0, 0.0), (1.702, 1.0)])
+@pytest.mark.parametrize("rows", [1, 6, 24, 64])
+@pytest.mark.parametrize("d", [288, 576, 2000])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.half])
+@torch.inference_mode()
+def test_silu_and_mul_clamp_pdl_matches_the_cuda_kernel(
+    alpha: float, beta: float, rows: int, d: int, dtype: torch.dtype
+) -> None:
+    """The decode kernel's bits are the CUDA kernel's, clamped values too."""
+    from vllm.kernels.triton.activation import silu_and_mul_clamp_pdl
+
+    set_random_seed(0)
+    x = torch.randn(rows, 2 * d, dtype=dtype, device="cuda") * 20
+    expected = torch.empty(rows, d, dtype=dtype, device="cuda")
+    torch.ops._C.silu_and_mul_with_clamp(expected, x, 10.0, alpha, beta)
+    out = torch.empty_like(expected)
+    silu_and_mul_clamp_pdl(out, x, 10.0, alpha, beta)
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize(
     ("alpha", "beta"),
     [(1.0, 0.0), (1.702, 0.0), (1.0, 1.0)],

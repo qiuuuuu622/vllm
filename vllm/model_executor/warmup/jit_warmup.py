@@ -18,6 +18,11 @@ from dataclasses import dataclass, fields
 from functools import wraps
 from typing import TYPE_CHECKING, Any, Generic, TypeVar, cast
 
+from vllm.model_executor.warmup.scheduler import (
+    estimate_shape_compile_weight,
+    schedule_warmup_items_for_rank,
+)
+
 __all__ = [
     "JitWarmupRegistry",
     "VllmJitKernel",
@@ -26,6 +31,7 @@ __all__ = [
     "get_ast_full_name",
     "get_function_source_node",
     "kernel_launcher",
+    "schedule_warmup_items_for_rank",
     "zip_inputs",
 ]
 
@@ -1111,4 +1117,46 @@ class JitWarmupRegistry:
                     lambda: compile_kernels(parallel_items),
                     sum(len(keys) for _, keys in parallel_items),
                 )
-            compile_kernels(serial_items)
+            if serial_items:
+                batch_items: list[tuple[VllmJitKernel[Any], dict[Any, None]]] = []
+                flat_units: list[tuple[VllmJitKernel[Any], Any]] = []
+                remaining_by_kernel: dict[VllmJitKernel[Any], int] = {}
+                key_counts_by_kernel: dict[VllmJitKernel[Any], int] = {}
+                for kernel, compile_keys in serial_items:
+                    if type(kernel).compile_many is VllmJitKernel.compile_many:
+                        keys_list = list(compile_keys)
+                        remaining_by_kernel[kernel] = len(keys_list)
+                        key_counts_by_kernel[kernel] = len(keys_list)
+                        flat_units.extend((kernel, key) for key in keys_list)
+                    else:
+                        batch_items.append((kernel, compile_keys))
+
+                for kernel, compile_key in schedule_warmup_items_for_rank(
+                    flat_units,
+                    weight_fn=lambda unit: estimate_shape_compile_weight(unit[1]),
+                ):
+                    progress.set_postfix_str(
+                        f"{kernel.__class__.__name__} "
+                        f"({key_counts_by_kernel[kernel]} keys)",
+                        refresh=False,
+                    )
+                    kernel.compile(compile_key)
+                    remaining_by_kernel[kernel] -= 1
+                    if remaining_by_kernel[kernel] == 0:
+                        progress.update()
+
+                for kernel, compile_keys in schedule_warmup_items_for_rank(
+                    batch_items,
+                    weight_fn=lambda item: float(len(item[1])),
+                ):
+                    progress.set_postfix_str(
+                        f"{kernel.__class__.__name__} ({len(compile_keys)} keys)",
+                        refresh=False,
+                    )
+                    kernel.compile_many(
+                        schedule_warmup_items_for_rank(
+                            list(compile_keys),
+                            weight_fn=estimate_shape_compile_weight,
+                        )
+                    )
+                    progress.update()

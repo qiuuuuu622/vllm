@@ -8,6 +8,8 @@ import ctypes
 import fcntl
 import mmap
 import os
+import sys
+import time
 import weakref
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -15,10 +17,52 @@ from typing import Any
 
 import torch
 
+from vllm.logger import init_logger
 from vllm.preload.ipc_backends.base import StorageRecord, storage_bytes
 from vllm.preload.ipc_backends.serial_utils import SharedFileDescriptor
+from vllm.utils.host_memory import collapse_huge_pages, huge_page_bytes
 from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
+
+logger = init_logger(__name__)
+
+# Apply THP hints and MADV_COLLAPSE only to large host tables (e.g. Engram).
+_THP_MIN_BYTES = 64 << 20
+
+
+def _advise_huge_pages(mapping: mmap.mmap, nbytes: int) -> None:
+    if nbytes < _THP_MIN_BYTES or sys.platform != "linux":
+        return
+    madv_hugepage = getattr(mmap, "MADV_HUGEPAGE", None)
+    if madv_hugepage is None:
+        return
+    try:
+        mapping.madvise(madv_hugepage)
+    except OSError as e:
+        logger.debug("MADV_HUGEPAGE failed on memfd mapping (%d bytes): %s", nbytes, e)
+
+
+def _collapse_mapping_huge_pages(address: int, nbytes: int) -> None:
+    if nbytes < _THP_MIN_BYTES or sys.platform != "linux":
+        return
+    if huge_page_bytes() <= mmap.PAGESIZE:
+        return
+    start = time.perf_counter()
+    try:
+        huge, span = collapse_huge_pages(address, nbytes)
+    except OSError as e:
+        logger.debug("MADV_COLLAPSE failed on memfd mapping (%d bytes): %s", nbytes, e)
+        return
+    elapsed = time.perf_counter() - start
+    if span > 0 and huge < 0.9 * span:
+        logger.warning(
+            "Memfd weight storage: huge pages back %.0f%% of %.1f GiB after "
+            "MADV_COLLAPSE in %.2fs; host memory may be fragmented or shmem "
+            "THP disabled",
+            100 * huge / span,
+            span / (1 << 30),
+            elapsed,
+        )
 
 
 def _unregister(runtime: DeviceRuntime, mapping: mmap.mmap) -> None:
@@ -37,15 +81,21 @@ class MemfdStorageEntry:
         fd = SharedFileDescriptor(os.memfd_create("vllm_weight_cache", os.MFD_CLOEXEC))
         os.ftruncate(fd.fileno(), size)
         mapping = mmap.mmap(fd.fileno(), size)
+        _advise_huge_pages(mapping, size)
         tensor = torch.frombuffer(mapping, dtype=torch.uint8)
         tensor.copy_(storage_bytes(source))
+        _collapse_mapping_huge_pages(tensor.data_ptr(), size)
         return StorageRecord(owner=cls(fd, size), storage=tensor.untyped_storage())
 
     def rebuild(self, device_index: int, cache: dict | None = None) -> StorageRecord:
         mapping = mmap.mmap(self.fd.fileno(), self.nbytes)
+        _advise_huge_pages(mapping, self.nbytes)
         buffer = (ctypes.c_ubyte * self.nbytes).from_buffer(mapping)
+        addr = ctypes.addressof(buffer)
+        # Collapse into 2 MiB huge pages before CUDA registration pins them.
+        _collapse_mapping_huge_pages(addr, self.nbytes)
         runtime = get_device_runtime()
-        if not runtime.register_host(ctypes.addressof(buffer), self.nbytes):
+        if not runtime.register_host(addr, self.nbytes):
             del buffer
             mapping.close()
             raise ValueError("Could not register pinned CPU weights")

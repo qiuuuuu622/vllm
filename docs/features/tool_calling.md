@@ -124,6 +124,11 @@ Structural-tag parsers resolve call obligation, grammar activation, and argument
 
 When a structural tag applies, each tool's declared parameter schema is enforced only when that tool sets `strict: true` or the server uses `--tool-strict-level parameter`. Tools with omitted or false `strict` receive broad argument-syntax constraints at levels `auto` and `function`, including for required and named calls.
 
+With `--tool-call-parser kimi_k3`, strict arguments can inherit a single explicit
+type through unescaped local `$ref` chains rooted in `$defs` or `definitions`.
+Referenced objects retain their object constraint, including recursive
+definitions, in Chat Completions and Responses.
+
 For parsers using schema-derived JSON constraints, required and named calls continue to enforce the declared parameter schemas.
 
 ### Strict Mode

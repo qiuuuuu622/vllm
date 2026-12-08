@@ -34,29 +34,18 @@ def _validate_prefix_cache_retention_interval(
     if retention_interval is None or retention_interval == 0:
         return
 
-    # Mamba models only support dense (None) or semantic-boundary (0)
-    # retention; positive periodic intervals apply only to sliding-window
-    # attention.
-    if any(
-        issubclass(g.manager_cls, MambaManager) for g in kv_cache_config.kv_cache_groups
-    ):
-        raise ValueError(
-            f"prefix_cache_retention_interval ({retention_interval}) "
-            "must be 0 or None for models with Mamba KV cache groups."
-        )
-
-    # Positive retention intervals sparsify sliding-window checkpoints;
-    # full-attention and chunked-local groups cache densely and ignore it
-    # (their hit granularity must stay fine).
+    # Positive retention intervals sparsify sliding-window and Mamba
+    # checkpoints; full-attention and chunked-local groups cache densely and
+    # ignore it (their hit granularity must stay fine).
     if not any(
-        issubclass(g.manager_cls, SlidingWindowManager)
+        issubclass(g.manager_cls, (SlidingWindowManager, MambaManager))
         for g in kv_cache_config.kv_cache_groups
     ):
         raise ValueError(
             "prefix_cache_retention_interval is set but this model has "
-            "no sliding-window KV cache group, so retention has no "
+            "no sliding-window or Mamba KV cache group, so retention has no "
             "effect. Set it to 0 or None (positive values only apply to "
-            "sliding-window attention)."
+            "sliding-window and Mamba attention)."
         )
 
     if retention_interval < 0 or retention_interval % scheduler_block_size != 0:
@@ -89,6 +78,30 @@ def replay_boundaries(
     return resend, num_prompt_tokens
 
 
+def merge_blocks_head_first(
+    groups: Sequence[tuple[int, list[KVCacheBlock]]],
+) -> list[KVCacheBlock]:
+    """Merge one request's per-group blocks (each in allocation order, with
+    its group's block size in tokens) so that blocks farther from the
+    request's tail come first; ties keep the group order.
+
+    Freed in reverse, every group's tail returns to the pool before any
+    group's head, so LRU eviction shortens the prefix all groups still cache
+    together. Freed group by group, eviction would empty one group first: a
+    prefix hit needs every group, so that loses the whole prefix while the
+    other groups' blocks stay cached unreachable.
+    """
+    if len(groups) == 1:
+        return groups[0][1]
+    # (signed distance from the tail in tokens, group, index): ints only.
+    order = sorted(
+        ((i - len(blocks) + 1) * block_size, g, i)
+        for g, (block_size, blocks) in enumerate(groups)
+        for i in range(len(blocks))
+    )
+    return [groups[g][1][i] for _, g, i in order]
+
+
 class KVCacheCoordinator(ABC):
     """Coordinate the KV cache of different KV cache groups."""
 
@@ -117,8 +130,7 @@ class KVCacheCoordinator(ABC):
         self.scheduler_block_size = scheduler_block_size
 
         # 0 = keep only semantic boundaries (replay / shared-prefix); None = dense.
-        # Positive intervals apply only to sliding-window attention and must be a
-        # multiple of `scheduler_block_size`.
+        # Positive intervals must be a multiple of `scheduler_block_size`.
         self.retention_interval = kv_cache_config.prefix_cache_retention_interval
         _validate_prefix_cache_retention_interval(
             self.retention_interval, self.scheduler_block_size, kv_cache_config
@@ -132,13 +144,30 @@ class KVCacheCoordinator(ABC):
             metrics_collector=metrics_collector,
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
         )
+        self.ssm_block_pool: BlockPool | None = (
+            BlockPool(
+                num_gpu_blocks=kv_cache_config.ssm_num_blocks,
+                enable_caching=enable_caching,
+                hash_block_size=hash_block_size,
+                enable_kv_cache_events=enable_kv_cache_events,
+                metrics_collector=None,
+                num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+            )
+            if kv_cache_config.has_decoupled_ssm_pool
+            and kv_cache_config.ssm_num_blocks is not None
+            else None
+        )
 
         self.single_type_managers = tuple(
             create_single_type_manager(
                 kv_cache_group,
                 max_in_flight_tokens=max_in_flight_tokens,
                 max_model_len=max_model_len,
-                block_pool=self.block_pool,
+                block_pool=(
+                    self.ssm_block_pool
+                    if kv_cache_group.ssm_state_pool and self.ssm_block_pool is not None
+                    else self.block_pool
+                ),
                 enable_caching=enable_caching,
                 kv_cache_group_id=i,
                 dcp_world_size=dcp_world_size,
@@ -151,6 +180,77 @@ class KVCacheCoordinator(ABC):
         self.group_block_sizes = tuple(
             manager.block_size for manager in self.single_type_managers
         )
+
+    def get_num_blocks_to_allocate_by_pool(
+        self,
+        request_id: str,
+        num_tokens: int,
+        new_computed_blocks: tuple[Sequence[KVCacheBlock], ...],
+        num_encoder_tokens: int,
+        total_computed_tokens: int,
+        num_local_computed_tokens: int,
+        num_tokens_main_model: int,
+        apply_admission_cap: bool = False,
+        prefill_end: int = 0,
+        num_prompt_tokens: int | None = None,
+    ) -> dict[BlockPool, int]:
+        """Get the number of blocks to allocate from the device pool and, when
+        decoupled, the SSM pool.
+
+        Managers with a private pool (HiSparse host groups) count in device-pool
+        units: they report the admission sentinel there when their pool is short.
+        """
+        blocks_by_pool: dict[BlockPool, int] = {self.block_pool: 0}
+        if self.ssm_block_pool is not None:
+            blocks_by_pool[self.ssm_block_pool] = 0
+        for i, manager in enumerate(self.single_type_managers):
+            pool = manager.block_pool
+            if pool is not self.ssm_block_pool:
+                pool = self.block_pool
+            if isinstance(manager, CrossAttentionManager):
+                needed = manager.get_num_blocks_to_allocate(
+                    request_id,
+                    num_encoder_tokens,
+                    [],
+                    0,
+                    0,
+                    num_encoder_tokens,
+                    apply_admission_cap=apply_admission_cap,
+                )
+            elif isinstance(manager, MambaManager):
+                needed = manager.get_num_blocks_to_allocate(
+                    request_id,
+                    num_tokens,
+                    new_computed_blocks[i],
+                    total_computed_tokens,
+                    num_local_computed_tokens,
+                    num_tokens_main_model,
+                    apply_admission_cap=apply_admission_cap,
+                    prefill_end=prefill_end,
+                    num_prompt_tokens=num_prompt_tokens,
+                    retention_interval=self.retention_interval,
+                )
+            else:
+                reservation = (
+                    manager.get_num_blocks_to_reserve(request_id, num_tokens)
+                    if apply_admission_cap
+                    else None
+                )
+                if reservation is not None:
+                    needed = reservation
+                else:
+                    needed = manager.get_num_blocks_to_allocate(
+                        request_id,
+                        num_tokens,
+                        new_computed_blocks[i],
+                        total_computed_tokens,
+                        num_local_computed_tokens,
+                        num_tokens_main_model,
+                        apply_admission_cap=apply_admission_cap,
+                        prefill_end=prefill_end,
+                    )
+            blocks_by_pool[pool] = blocks_by_pool.get(pool, 0) + needed
+        return blocks_by_pool
 
     def get_num_blocks_to_allocate(
         self,
@@ -194,52 +294,18 @@ class KVCacheCoordinator(ABC):
             The number of blocks to allocate.
 
         """
-        num_blocks_to_allocate = 0
-        for i, manager in enumerate(self.single_type_managers):
-            if isinstance(manager, CrossAttentionManager):
-                # For cross-attention, we issue a single static allocation
-                # of blocks based on the number of encoder input tokens.
-                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
-                    request_id,
-                    num_encoder_tokens,
-                    [],
-                    0,
-                    0,
-                    num_encoder_tokens,
-                    apply_admission_cap=apply_admission_cap,
-                )
-            elif isinstance(manager, MambaManager):
-                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
-                    request_id,
-                    num_tokens,
-                    new_computed_blocks[i],
-                    total_computed_tokens,
-                    num_local_computed_tokens,
-                    num_tokens_main_model,
-                    apply_admission_cap=apply_admission_cap,
-                    prefill_end=prefill_end,
-                    num_prompt_tokens=num_prompt_tokens,
-                    retention_interval=self.retention_interval,
-                )
-            else:
-                if apply_admission_cap:
-                    reservation = manager.get_num_blocks_to_reserve(
-                        request_id, num_tokens
-                    )
-                    if reservation is not None:
-                        num_blocks_to_allocate += reservation
-                        continue
-                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
-                    request_id,
-                    num_tokens,
-                    new_computed_blocks[i],
-                    total_computed_tokens,
-                    num_local_computed_tokens,
-                    num_tokens_main_model,
-                    apply_admission_cap=apply_admission_cap,
-                    prefill_end=prefill_end,
-                )
-        return num_blocks_to_allocate
+        return self.get_num_blocks_to_allocate_by_pool(
+            request_id=request_id,
+            num_tokens=num_tokens,
+            new_computed_blocks=new_computed_blocks,
+            num_encoder_tokens=num_encoder_tokens,
+            total_computed_tokens=total_computed_tokens,
+            num_local_computed_tokens=num_local_computed_tokens,
+            num_tokens_main_model=num_tokens_main_model,
+            apply_admission_cap=apply_admission_cap,
+            prefill_end=prefill_end,
+            num_prompt_tokens=num_prompt_tokens,
+        )[self.block_pool]
 
     def allocate_new_computed_blocks(
         self,
@@ -371,6 +437,18 @@ class KVCacheCoordinator(ABC):
                     group_idx,
                 )
 
+    def evict_written_blocks(self, request_id: str, start: int, end: int) -> None:
+        """Invalidate blocks touched by the failed token interval [start, end)."""
+        for manager in self.single_type_managers:
+            blocks = manager.req_to_blocks.get(request_id)
+            if blocks:
+                touched = blocks[
+                    start // manager.block_size : cdiv(end, manager.block_size)
+                ]
+                manager.block_pool.evict_blocks(
+                    {b.block_id for b in touched if not b.is_null}
+                )
+
     def reset_prefix_cache(self) -> bool:
         """Reset each manager's pool once."""
         pools = dict.fromkeys(
@@ -383,15 +461,21 @@ class KVCacheCoordinator(ABC):
         return True
 
     def free(self, request: Request) -> None:
-        """Free the blocks for the request.
+        """Free the blocks for the request, tail first across the groups that
+        share a block pool (see `merge_blocks_head_first`).
 
         Args:
             request: The request.
 
         """
+        per_pool: dict[BlockPool, list[tuple[int, list[KVCacheBlock]]]] = {}
         for manager in self.single_type_managers:
             manager.cache_blocks_on_free(request)
-            manager.free(request.request_id)
+            per_pool.setdefault(manager.block_pool, []).append(
+                (manager.block_size, manager.pop_blocks_for_free(request.request_id))
+            )
+        for pool, groups in per_pool.items():
+            pool.free_blocks(reversed(merge_blocks_head_first(groups)))
 
     def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
         """Pop the request's bookkeeping from all single-type managers and
@@ -404,14 +488,33 @@ class KVCacheCoordinator(ABC):
             request: The request.
 
         Returns:
-            The request's blocks in allocation order.
+            The request's blocks head first across groups
+            (`merge_blocks_head_first`).
 
         """
-        blocks: list[KVCacheBlock] = []
+        groups: list[tuple[int, list[KVCacheBlock]]] = []
         for manager in self.single_type_managers:
             manager.cache_blocks_on_free(request)
-            blocks.extend(manager.pop_blocks_for_free(request.request_id))
-        return blocks
+            groups.append(
+                (manager.block_size, manager.pop_blocks_for_free(request.request_id))
+            )
+        return merge_blocks_head_first(groups)
+
+    def skip_speculative_blocks(self, request_id: str) -> None:
+        """Lay `request_id` out without speculative scratch slots in every
+        Mamba group: it never verifies drafts."""
+        for manager in self.single_type_managers:
+            if isinstance(manager, MambaManager):
+                manager.skip_speculative_blocks(request_id)
+
+    def release_speculative_blocks(self, request_id: str) -> list[KVCacheBlock]:
+        """Detach the request's speculative scratch blocks from every group,
+        without returning them to their block pools."""
+        return [
+            block
+            for manager in self.single_type_managers
+            for block in manager.release_speculative_blocks(request_id)
+        ]
 
     def remove_skipped_blocks(
         self,
@@ -646,6 +749,8 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         # block instead.
         self.enable_partial_hash_hits = (
             allow_partial_hash_hits
+            # Follow the alignment the engine resolved, when it did.
+            and kv_cache_config.cache_hit_alignment_tokens in (None, hash_block_size)
             and partial_hash_hits_enabled(
                 kv_cache_config.kv_cache_groups,
                 hash_block_size,

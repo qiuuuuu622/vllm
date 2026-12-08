@@ -28,6 +28,13 @@ vllm serve <model> --enable-scale-out
 - [Responses Render API](renderer.md) (`/v1/responses/render`)
     - Render a self-contained Responses request
 
+## Kimi K3 token boundaries
+
+Kimi K3 and K3.1 use native XTML rendering. Their Rust renderer preserves the
+checkpoint's tokenization boundaries: 400,000-character blocks and splits after
+25,000 consecutive whitespace or non-whitespace characters. These limits count
+Unicode characters, matching the Python tokenizer.
+
 ## Get Responses prompt token IDs
 
 Use `/v1/responses/render` to get prompt token IDs before choosing a model

@@ -58,7 +58,7 @@ def _q_gather_reference(
         dtype=local_query.dtype,
         device=local_query.device,
     )
-    dist.all_gather_into_tensor(gathered, local_query.contiguous())
+    dist.all_gather_single(gathered, local_query.contiguous())
     expected = (
         gathered.view(world_size, num_tokens, heads_per_rank, head_dim)
         .movedim(0, 1)
@@ -433,7 +433,7 @@ def test_mla_dcp_manager_selects_fallback_backends(monkeypatch):
     )
 
     all_gather = MagicMock()
-    monkeypatch.setattr(torch.distributed, "all_gather_into_tensor", all_gather)
+    monkeypatch.setattr(torch.distributed, "all_gather_single", all_gather)
     workspace = torch.empty(96, 8)
     manager.init_kv_gather(workspace, 64)
     output, local = torch.empty(4, 8), torch.empty(2, 8)
@@ -467,6 +467,7 @@ def test_mla_dcp_manager_selects_fallback_backends(monkeypatch):
     assert manager.v_up_proj_combine.keywords == {
         "cp_group": group,
         "is_lse_base_on_e": True,
+        "policy": manager.policy,
     }
 
 
@@ -807,7 +808,7 @@ def _distributed_direct_kv_gather_worker(env: dict[str, str]) -> None:
                 torch.accelerator.synchronize()
 
                 expected = torch.empty_like(gathered)
-                dist.all_gather_into_tensor(expected, local_kv.contiguous())
+                dist.all_gather_single(expected, local_kv.contiguous())
                 assert torch.equal(
                     gathered.view(torch.uint8), expected.view(torch.uint8)
                 )
@@ -1450,7 +1451,7 @@ def _distributed_direct_dcp_topk_worker(env: dict[str, str]) -> None:
                 logits, local, packed, rank, world_size, 1, None
             )
             gathered = torch.empty((world_size, rows, topk, 2), device=device)
-            dist.all_gather_into_tensor(gathered, packed)
+            dist.all_gather_single(gathered, packed)
             out = torch.empty((rows, topk), device=device, dtype=torch.int32)
             # The selector reads the rank-major all-gather layout as is.
             stable_topk_from_gathered_candidates_cutedsl(gathered, topk, out=out)

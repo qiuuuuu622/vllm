@@ -63,6 +63,7 @@ def _stub(manager, block_size, hash_block_size):
         hash_block_size=hash_block_size,
         mamba_has_prefill_checkpoint_blocks=False,
         mamba_partial_cache_hit=partial_hit,
+        mamba_retention_interval=0,
         mamba_shared_prefix_checkpoint=(
             partial_hit and manager.mamba_shared_prefix_checkpoint
         ),

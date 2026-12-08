@@ -414,7 +414,7 @@ class _LamportGemmaRMSNormMxfp8Kernel:
                     reduction_profile=0,
                 )
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         warp_sums = smem.allocate_array(Float32, self.warps)
         cluster_sums = smem.allocate_array(Float32, self.cluster_size)
         cta_sum = group_leader_block_sum(thread_sum, warp_sums, self.warps, 1)

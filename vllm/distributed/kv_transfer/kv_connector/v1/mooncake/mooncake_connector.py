@@ -33,6 +33,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
     EngineId,
     TransferTopology,
     check_compressed_kernel_split,
+    clip_ssm_state_blocks,
     get_current_attn_backends,
     get_current_attn_backends_and_specs,
 )
@@ -180,11 +181,11 @@ def _block_ids_for_region(
     group_index: int,
     shared_group_ids: tuple[int, ...] = (),
 ) -> list[int]:
-    """Follow NIXL `_block_ids_by_region`.
+    """Block IDs that a transfer region covers.
 
-    -1 flattens only the groups that share this allocation. NIXL can flatten
-    every group because its packed flag means they all share one storage;
-    Mooncake can still have a separate Mamba group in the same request.
+    A shared region (`_SHARED_REGION_GROUP_ID`) flattens only the groups that
+    share its allocation: the same request can still hold a separate Mamba
+    group.
     """
     if group_index == _SHARED_REGION_GROUP_ID:
         assert shared_group_ids, "Shared packed region is missing its group ids."
@@ -964,14 +965,10 @@ def _build_state_block_slice(
     destination: Sequence[int],
     token_end: int,
     null_block: int,
-    num_speculative_blocks: int = 0,
 ) -> _BlockSlice:
-    """Pair resident states, excluding speculative scratch and placeholders."""
-    if num_speculative_blocks:
-        if min(len(source), len(destination)) <= num_speculative_blocks:
-            raise ValueError("Producer/consumer is missing a recurrent state slot")
-        source = source[:-num_speculative_blocks]
-        destination = destination[:-num_speculative_blocks]
+    """Pair resident states, excluding placeholders. Neither side holds
+    speculative scratch: D clips it (`clip_ssm_state_blocks`) and the
+    one-token P request is laid out without it."""
     src = tuple(block for block in source if block != null_block)
     dst = tuple(block for block in destination if block != null_block)
     if len(src) < len(dst):
@@ -1608,12 +1605,25 @@ class MooncakeConnectorScheduler:
                     self.blocks_per_sw[index] = (
                         cdiv(group.sliding_window_reach, group.block_size) + 1
                     )
+        # Trailing scratch slots that mamba managers co-allocate per request
+        # for speculative decoding; None for non-SSM groups.
+        self._ssm_spec_blocks = [
+            g.manager_config.params.num_speculative_blocks
+            if isinstance(g.manager_config.params, MambaManager.Params)
+            else None
+            for g in kv_cache_config.transfer_groups
+        ]
 
     def get_sw_clipped_blocks(
         self,
         block_ids: tuple[list[int], ...] | list[list[int]],
+        request: "Request",
     ) -> list[list[int]]:
-        """Clip per-group block IDs to sliding window size."""
+        """Clip per-group block IDs to the blocks P/D exchange.
+
+        Sliding-window groups keep their window. SSM groups keep only the
+        running-state slot, so P and D may run different draft lengths.
+        """
         if len(block_ids) == 0:
             return []
         if len(block_ids) == len(self.kv_cache_config.transfer_group_ids):
@@ -1622,10 +1632,14 @@ class MooncakeConnectorScheduler:
             selected = list(self.kv_cache_config.select_transfer_block_ids(block_ids))
         if len(selected) == 0 or not self._is_hma_required:
             return selected
-        return [
-            blocks[-self.blocks_per_sw[i] :] if self.blocks_per_sw[i] > 0 else blocks
-            for i, blocks in enumerate(selected)
-        ]
+        clipped = []
+        for i, blocks in enumerate(selected):
+            if n_sw := self.blocks_per_sw[i]:
+                blocks = blocks[-n_sw:]
+            elif (n_spec_blocks := self._ssm_spec_blocks[i]) is not None:
+                blocks = clip_ssm_state_blocks(blocks, n_spec_blocks, request)
+            clipped.append(blocks)
+        return clipped
 
     def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
         self._kv_cache_manager = kv_cache_manager
@@ -1845,7 +1859,9 @@ class MooncakeConnectorScheduler:
                     if num_external_tokens > 0
                     else ()
                 )
-                local_block_ids = self.get_sw_clipped_blocks(unhashed_block_ids)
+                local_block_ids = self.get_sw_clipped_blocks(
+                    unhashed_block_ids, request
+                )
                 # Get unhashed blocks to pull from remote.
                 self._reqs_need_recv[request.request_id] = (
                     request,
@@ -2001,7 +2017,7 @@ class MooncakeConnectorScheduler:
                 request,
                 list(self.kv_cache_config.select_transfer_block_ids(block_ids))
                 if self._layerwise
-                else self.get_sw_clipped_blocks(block_ids),
+                else self.get_sw_clipped_blocks(block_ids, request),
             )
 
         return delay_free_blocks, None
@@ -5028,11 +5044,6 @@ class MooncakeConnectorWorker:
                     remote_group_block_ids,
                     token_end=state.num_prompt_tokens,
                     null_block=NULL_BLOCK_ID,
-                    num_speculative_blocks=(
-                        group.manager_config.params.num_speculative_blocks
-                        if isinstance(group.manager_config.params, MambaManager.Params)
-                        else 0
-                    ),
                 )
             elif is_window:
                 block_mapping = _build_window_block_slice(

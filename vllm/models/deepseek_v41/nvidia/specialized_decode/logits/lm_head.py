@@ -59,7 +59,11 @@ def _heads(model: nn.Module) -> list[ParallelLMHead]:
     for head in model.modules():
         if not isinstance(head, ParallelLMHead):
             continue
-        if low_batch_lm_head_applies(head, _zeros(head, 1)):
+        if type(
+            head.quant_method
+        ) is UnquantizedEmbeddingMethod and low_batch_lm_head_applies(
+            head, _zeros(head, 1)
+        ):
             heads.append(head)
         else:
             logger.warning_once(

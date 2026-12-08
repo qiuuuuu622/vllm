@@ -36,6 +36,16 @@ class WeightsSeedPayload(TypedDict):
     """Mover-specific transfer seed; `seed["backend"]` picks the mover."""
 
 
+def _describe_storage(storage: torch.UntypedStorage) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "nbytes": storage.nbytes(),
+        "device": storage.device.type,
+    }
+    if storage.device.type == "cpu" and storage.nbytes() and storage.is_pinned():
+        entry["pinned"] = True
+    return entry
+
+
 def build_manifest(
     tensors: Mapping[str, torch.Tensor], kinds: Mapping[str, TensorKind]
 ) -> tuple[dict[str, Any], list[torch.UntypedStorage]]:
@@ -59,10 +69,7 @@ def build_manifest(
             "is_param": kinds[name] == "param",
         }
     manifest = {
-        "storages": [
-            {"nbytes": storage.nbytes(), "device": storage.device.type}
-            for storage in storages
-        ],
+        "storages": [_describe_storage(storage) for storage in storages],
         "tensors": views,
     }
     return manifest, storages
@@ -114,8 +121,12 @@ def rebuild_tensors(
 
 def allocate_storage(storage: Mapping[str, Any], device: torch.device) -> torch.Tensor:
     """A fresh byte buffer for one manifest storage, on the source's device type."""
-    target = torch.device("cpu") if storage["device"] == "cpu" else device
-    return torch.empty(storage["nbytes"], dtype=torch.uint8, device=target)
+    if storage["device"] == "cpu":
+        pin = bool(storage.get("pinned")) and current_platform.is_cuda_alike()
+        return torch.empty(
+            storage["nbytes"], dtype=torch.uint8, device="cpu", pin_memory=pin
+        )
+    return torch.empty(storage["nbytes"], dtype=torch.uint8, device=device)
 
 
 def seed_mismatches(

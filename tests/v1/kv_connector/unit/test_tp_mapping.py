@@ -449,6 +449,27 @@ def test_push_writes_replicated_latent_to_every_rank_holding_it():
     assert state_ranges == {0: [(0, 0, 200)], 1: [(200, 0, 200)]}
 
 
+@pytest.mark.parametrize("tp_rank", range(4))
+def test_hybrid_dcp_prefill_reads_ssm_from_the_matching_rank(tp_rank):
+    """A non-DCP decode reads a DCP prefill's MLA shards from every rank, but
+    its TP-sharded SSM state only from the rank holding the same heads."""
+    worker = _worker(tp_rank, 4, {"attn": None, "mamba": _sharded_state_spec()})
+
+    assert _map(worker, remote_tp_size=4, remote_dcp_size=4) == (0, 1, 2, 3)
+    assert worker.source_ranks[_ENGINE] == [(0, 1, 2, 3), (tp_rank,)]
+
+
+def test_dcp_attention_sources_keep_ssm_chunks():
+    """A DCP remote serves attention from every rank. Local rank 1 of TP2
+    pulling from TP4 takes its SSM halves from remote ranks 2 and 3, which
+    must land in chunks 0 and 1 of its state, not 2 and 3."""
+    worker = _worker(1, 2, {"attn": None, "mamba": _sharded_state_spec()})
+
+    assert _map(worker, remote_tp_size=4, remote_dcp_size=4) == (0, 1, 2, 3)
+    _, state_ranges = remote_stage(worker, _ENGINE).byte_ranges
+    assert state_ranges == {2: [(0, 0, 200)], 3: [(200, 0, 200)]}
+
+
 @pytest.mark.parametrize(
     ("layers", "p_tp", "d_tp"),
     [

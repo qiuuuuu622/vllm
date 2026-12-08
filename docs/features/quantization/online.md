@@ -67,7 +67,7 @@ vllm serve Qwen/Qwen3.6-35B-A3B --quantization lut_b_moe
 | `lut_b_moe` | MoE only: 3-bit indices into an E4M3 codebook per 8x64 tile, with an e8m0 scale per 1x32 block | MoE only: fp8_e4m3 data, e8m0 per-1x32-block scale | Native on Rubin (SM 10.7) via the tensor core LUT decode. Other GPUs emulate the same numerics for accuracy checks with dequantized weights. Dense layers stay unquantized. |
 | `mxfp4_hadamard32` | `mxfp4`, with the weight rotated along its input dimension by a 32-wide block Hadamard matrix before quantization | `mxfp4`, with activations rotated by the same matrix before quantization | Linear only. The rotation is orthogonal, so the GEMM is unchanged up to quantization error, which it shrinks by spreading outliers across each 32-element block. The activation rotation runs in PyTorch before the selected MXFP4 linear backend. |
 | `nvfp4_per_token` | MoE only: FP4 E2M1 values, E4M3 scales per 16 values, and one FP32 scale per expert weight matrix | Dynamic FP32 outer scale per input token at FC1 and per routed row at FC2, with E4M3 scales per 16 values | Native on Blackwell. On ROCm, the default backend selection uses Triton emulation: activations are quantized and dequantized as NVFP4, and GEMMs run in the model dtype. Dense layers stay unquantized. |
-| `nvfp4_weight_only` | fp4_e2m1 data, fp8_e4m3 per-1x16-block scale, fp32 per-tensor global scale | None (activations stay in the model dtype) | Linear only; MoE stays unquantized. The W4A16 linear backend is auto-selected per platform (e.g. FlashInfer CuTe-DSL on SM 10.0/10.3, Marlin on SM 12.x); pin one with `--kernel-config '{"linear_backend_per_quant":{"nvfp4_w4a16":"marlin"}}'`. Also accepted as `quantization` in `--speculative-config` to quantize a BF16 drafter at load time. |
+| `nvfp4_weight_only` | fp4_e2m1 data, fp8_e4m3 per-1x16-block scale, fp32 per-tensor global scale | None (activations stay in the model dtype) | Linear and MoE; use `--quantization-config.linear nvfp4_weight_only` or `--quantization-config.moe nvfp4_weight_only` to quantize only one of them. The W4A16 linear backend is auto-selected per platform (e.g. FlashInfer CuTe-DSL on SM 10.0/10.3, Marlin on SM 12.x); pin one with `--kernel-config '{"linear_backend_per_quant":{"nvfp4_w4a16":"marlin"}}'`. MoE runs on the W4A16 NVFP4 MoE backends (Marlin, Humming). Also accepted as `quantization` in `--speculative-config` to quantize a BF16 drafter at load time. |
 
 ## RL Weight Updates with Direct Reload
 
@@ -279,6 +279,7 @@ example:
 | Target value | Recipe | Notes |
 | ------------ | ------ | ----- |
 | `{"weight": "fp8_per_channel_static", "activation": null}` | fp8_e4m3 data, per-output-channel scale, BF16 activations | `"fp8_per_channel"` (W8A8) is also accepted; other FP8 schemes are not. CUDA and XPU only, use `"fp8_per_channel"` on ROCm. |
+| `"nvfp4_weight_only"` | fp4_e2m1 data, group-16 fp8_e4m3 block scales + TP-shared fp32 global scale, BF16/FP16 activations | Weight-only NVFP4 (W4A16) on the platform's NVFP4 linear kernel (e.g. Humming or Marlin on CUDA). |
 | `{"weight": "int4_per_group_32_asym"}` | uint4 data, one scale and zero point per 32 input channels, BF16 activations | lm_head only. Weight-only: `"activation"` may be omitted or `null`. Runs on the platform's mixed-precision (W4A16) linear kernel, e.g. `RDNAHybridW4A16LinearKernel` on gfx11/gfx12. |
 | `{"weight": "int8_per_channel_static"}` | int8 data, per-output-channel scale, BF16 activations | lm_head only, weight-only like `int4_per_group_32_asym`. Twice its bytes, with logits much closer to the BF16 lm_head. Runs on the platform's mixed-precision (W8A16) linear kernel, e.g. `RDNAW8A16LinearKernel` on gfx11/gfx12. |
 | `{"weight": "int8_per_group_32"}` | int8 data, one scale per 32 input channels, BF16 activations | lm_head only, weight-only. Closer to the BF16 lm_head than `int8_per_channel_static`, for 1/16 more bytes. Same kernels. |
@@ -293,11 +294,13 @@ vllm serve amd/Qwen3.6-35B-A3B-Quark-UINT4-G128 \
   a checkpoint-quantized lm_head raises `NotImplementedError`.
 - `targets` is mutually exclusive with `linear` and `moe`. To also quantize
   the linear layers online, add patterns for them to `targets`.
-- This quantizes the model's own lm_head. It is unrelated to
-  `draft_lm_head_quantization` in `--speculative-config`, which gives a
-  speculative-decoding drafter a private quantized copy of the target's lm_head
-  and leaves the target unchanged. Both live in
-  `vllm/model_executor/layers/quantization/online/lm_head.py`, where
+- This quantizes the model's own lm_head. Unlike `draft_lm_head_quantization` in
+  `--speculative-config` (which gives a speculative-decoding drafter a private
+  quantized copy of an unquantized target lm_head), targeting the lm_head here
+  quantizes the target model's logits directly. When both select the same scheme
+  (e.g. `"nvfp4_weight_only"` on the target and `"nvfp4"` on the drafter), the
+  drafter shares the target's quantized lm_head instead of duplicating it. Both
+  live in `vllm/model_executor/layers/quantization/online/lm_head.py`, where
   `OnlineLMHeadMethodBase` implements the weight-only methods above that are
   specific to the lm_head.
 

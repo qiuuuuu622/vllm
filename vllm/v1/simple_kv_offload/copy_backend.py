@@ -25,6 +25,8 @@ class DmaCopyBackend:
     def __init__(self) -> None:
         self._store_params: BatchMemcpyParams | None = None
         self._load_params: BatchMemcpyParams | None = None
+        self._ssm_store_params: BatchMemcpyParams | None = None
+        self._ssm_load_params: BatchMemcpyParams | None = None
         self._load_stream: torch.cuda.Stream | None = None
         self._store_stream: torch.cuda.Stream | None = None
         self._queue: queue.SimpleQueue | None = None
@@ -38,6 +40,9 @@ class DmaCopyBackend:
         device: torch.device,
         load_stream: torch.cuda.Stream,
         store_stream: torch.cuda.Stream,
+        *,
+        ssm_gpu_caches: dict[str, torch.Tensor] | None = None,
+        ssm_cpu_caches: dict[str, torch.Tensor] | None = None,
     ) -> None:
         self._load_stream = load_stream
         self._store_stream = store_stream
@@ -56,6 +61,19 @@ class DmaCopyBackend:
             load_stream,
             src_access_order=CU_MEMCPY_SRC_ACCESS_ORDER_ANY,
         )
+        if ssm_gpu_caches and ssm_cpu_caches:
+            self._ssm_store_params = build_params(
+                ssm_gpu_caches,
+                ssm_cpu_caches,
+                store_stream,
+                src_access_order=CU_MEMCPY_SRC_ACCESS_ORDER_STREAM,
+            )
+            self._ssm_load_params = build_params(
+                ssm_cpu_caches,
+                ssm_gpu_caches,
+                load_stream,
+                src_access_order=CU_MEMCPY_SRC_ACCESS_ORDER_ANY,
+            )
 
         self._queue = queue.SimpleQueue()
         self._thread = threading.Thread(
@@ -73,14 +91,23 @@ class DmaCopyBackend:
         event_idx: int,
         events_list: list[tuple[int, torch.Event]],
         wait_event: torch.Event | None = None,
+        *,
+        ssm_src_blocks: list[int] | None = None,
+        ssm_dst_blocks: list[int] | None = None,
     ) -> None:
         params = self._store_params if is_store else self._load_params
+        ssm_params = self._ssm_store_params if is_store else self._ssm_load_params
         assert params is not None and self._queue is not None
+        if ssm_src_blocks:
+            assert ssm_params is not None and ssm_dst_blocks is not None
         self._queue.put(
             (
                 src_blocks,
                 dst_blocks,
                 params,
+                ssm_src_blocks or [],
+                ssm_dst_blocks or [],
+                ssm_params,
                 is_store,
                 event_idx,
                 events_list,
@@ -113,6 +140,9 @@ class DmaCopyBackend:
                 src_blocks,
                 dst_blocks,
                 params,
+                ssm_src_blocks,
+                ssm_dst_blocks,
+                ssm_params,
                 is_store,
                 event_idx,
                 events_list,
@@ -121,7 +151,11 @@ class DmaCopyBackend:
             stream = store_stream if is_store else load_stream
             if wait_event is not None:
                 stream.wait_event(wait_event)
-            copy_blocks(src_blocks, dst_blocks, params)
+            if src_blocks:
+                copy_blocks(src_blocks, dst_blocks, params)
+            if ssm_src_blocks:
+                assert ssm_params is not None
+                copy_blocks(ssm_src_blocks, ssm_dst_blocks, ssm_params)
             event = torch.Event()
             event.record(stream)
             events_list.append((event_idx, event))

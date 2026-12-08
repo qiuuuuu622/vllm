@@ -5,9 +5,12 @@ import ctypes
 import dataclasses
 import functools
 import importlib
+import inspect
 import itertools
 import logging
 import os
+import tempfile
+import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
@@ -20,15 +23,27 @@ import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import async_tensor_h2d, direct_register_custom_op
-from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
-    rocm_aiter_sparse_attn_indexer,
-    rocm_aiter_sparse_attn_indexer_fake,
-)
 
 if TYPE_CHECKING:
     from aiter import ActivationType
 
 logger = init_logger(__name__)
+
+
+def _register_sparse_attn_indexer() -> None:
+    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
+        rocm_aiter_sparse_attn_indexer,
+        rocm_aiter_sparse_attn_indexer_fake,
+    )
+
+    direct_register_custom_op(
+        op_name="rocm_aiter_sparse_attn_indexer",
+        op_func=rocm_aiter_sparse_attn_indexer,
+        mutates_args=["topk_indices_buffer", "candidate_blocks"],
+        fake_impl=rocm_aiter_sparse_attn_indexer_fake,
+        dispatch_key=current_platform.dispatch_key,
+    )
+
 
 # fp8_dtype is not cached.
 # on ROCm the fp8_dtype always calls is_fp8_fnuz
@@ -368,6 +383,150 @@ def _validate_rocm_aiter_fused_moe_shared_expert_args(
     return has_shared_expert
 
 
+_KIMIK3_SITUV2_M128_FMOE_CSV_HEADER = (
+    "gfx,cu_num,token,model_dim,inter_dim,expert,topk,shared_expert_id,"
+    "act_type,dtype,q_dtype_a,q_dtype_w,q_type,use_g1u1,doweight_stage1,"
+    "hidden_pad,intermediate_pad,gate_mode,block_m,ksplit,"
+    "kernelName1,kernelName2\n"
+)
+# AITER's kimik3_a4w4_tuned_fmoe.csv selects block_m=32 at token=128 because it
+# scores stage1+stage2 without the separate ~12 us fused_mx_quant_moe_sort
+# kernel. For M in (64, 128] (bucketed to 128), E=896, topk=16, inter=384,
+# hidden=3584, block_m=16 with inline BF16->MXFP4 quantization eliminates the
+# separate quant kernel and cuts end-to-end MoE latency by ~18-25 us/layer.
+_KIMIK3_SITUV2_M128_FMOE_CSV_ROW = (
+    "gfx950,256,128,3584,384,896,16,895,ActivationType.Situv2,torch.bfloat16,"
+    "torch.float4_e2m1fn_x2,torch.float4_e2m1fn_x2,QuantType.per_1x32,"
+    "1,0,0,0,GateMode.SEPARATED,16,0,"
+    "flydsl_mxmoe_g1_a4w4_16x256x256_f16in_hpf_nt_situv2_xcd2,"
+    "flydsl_moe2_layout_afp4_wfp4_bf16_t16x256x128_atomic_nt_sbm16\n"
+)
+
+
+@functools.cache
+def _get_aiter_cu_num() -> int:
+    try:
+        from aiter.jit.utils.chip_info import get_cu_num
+
+        return int(get_cu_num())
+    except Exception:
+        return 0
+
+
+@functools.cache
+def _aiter_fused_moe_impl_supports_config_file() -> bool:
+    try:
+        from aiter.fused_moe import _fused_moe_impl
+
+        return "_metadata_config_file" in inspect.signature(_fused_moe_impl).parameters
+    except Exception:
+        return False
+
+
+@functools.cache
+def _kimik3_situv2_m128_config_file() -> str:
+    tmp_dir = tempfile.gettempdir()
+    target = os.path.join(tmp_dir, "vllm_kimik3_situv2_m128_bm16_fmoe.csv")
+    content = _KIMIK3_SITUV2_M128_FMOE_CSV_HEADER + _KIMIK3_SITUV2_M128_FMOE_CSV_ROW
+    fd, tmp_path = tempfile.mkstemp(prefix=".vllm_fmoe_", suffix=".csv", dir=tmp_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.replace(tmp_path, target)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_path)
+        raise
+    return target
+
+
+def _should_use_kimik3_situv2_m128_override(
+    hidden_states: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    topk_ids: torch.Tensor,
+    *,
+    has_shared_expert: bool,
+    expert_mask: torch.Tensor | None,
+    activation: Any,
+    quant_type: Any,
+    doweight_stage1: bool,
+    w1_scale: torch.Tensor | None,
+    w2_scale: torch.Tensor | None,
+    a1_scale: torch.Tensor | None,
+    a2_scale: torch.Tensor | None,
+    num_local_tokens: torch.Tensor | None,
+    output_dtype: torch.dtype | None,
+    hidden_pad: int,
+    intermediate_pad: int,
+    gate_mode: str,
+    bias1: torch.Tensor | None,
+    bias2: torch.Tensor | None,
+    q_dtype_a: torch.dtype | None,
+) -> bool:
+    if (
+        has_shared_expert
+        or expert_mask is not None
+        or doweight_stage1
+        or w1_scale is None
+        or w2_scale is None
+        or a1_scale is not None
+        or a2_scale is not None
+        or num_local_tokens is not None
+        or bias1 is not None
+        or bias2 is not None
+        or hidden_pad != 0
+        or intermediate_pad != 0
+        or envs.VLLM_BATCH_INVARIANT
+        or os.environ.get("AITER_CONFIG_FMOE")
+        or os.environ.get("AITER_SITUV2_A4W4_FP8_INTER", "0") == "1"
+    ):
+        return False
+
+    fp4x2 = getattr(torch, "float4_e2m1fn_x2", None)
+    if (
+        fp4x2 is None
+        or hidden_states.dtype != torch.bfloat16
+        or output_dtype not in (None, torch.bfloat16)
+        or not (64 < hidden_states.shape[0] <= 128)
+        or w1.dtype != fp4x2
+        or w2.dtype != fp4x2
+        or w1.shape != (896, 768, 1792)
+        or w2.shape != (896, 3584, 192)
+        or topk_ids.ndim != 2
+        or topk_ids.shape[1] != 16
+    ):
+        return False
+
+    effective_gate_mode = gate_mode or "separated"
+    if effective_gate_mode != "separated":
+        return False
+
+    is_a4w4 = q_dtype_a == fp4x2 or (
+        q_dtype_a is None
+        and os.environ.get("AITER_SITUV2_A4W4", "0") == "1"
+        and os.environ.get("AITER_SITUV2_A8W4", "0") != "1"
+    )
+    if not is_a4w4:
+        return False
+
+    from aiter import ActivationType, QuantType
+
+    from vllm.platforms.rocm import on_gfx950
+
+    situv2 = getattr(ActivationType, "Situv2", None)
+    per_1x32 = getattr(QuantType, "per_1x32", None)
+    return (
+        situv2 is not None
+        and activation == situv2
+        and per_1x32 is not None
+        and quant_type == per_1x32
+        and on_gfx950()
+        and _get_aiter_cu_num() == 256
+        and _aiter_fused_moe_impl_supports_config_file()
+    )
+
+
 def _rocm_aiter_fused_moe_impl(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -408,11 +567,69 @@ def _rocm_aiter_fused_moe_impl(
         shared_expert_id,
     )
 
+    import aiter.fused_moe as aiter_fused_moe
     from aiter import ActivationType, QuantType
-    from aiter.fused_moe import fused_moe
 
     activation = ActivationType(activation_method)
     quant_type = QuantType(quant_method)
+
+    if _should_use_kimik3_situv2_m128_override(
+        hidden_states,
+        w1,
+        w2,
+        topk_ids,
+        has_shared_expert=has_shared_expert,
+        expert_mask=expert_mask,
+        activation=activation,
+        quant_type=quant_type,
+        doweight_stage1=doweight_stage1,
+        w1_scale=w1_scale,
+        w2_scale=w2_scale,
+        a1_scale=a1_scale,
+        a2_scale=a2_scale,
+        num_local_tokens=num_local_tokens,
+        output_dtype=output_dtype,
+        hidden_pad=hidden_pad,
+        intermediate_pad=intermediate_pad,
+        gate_mode=gate_mode,
+        bias1=bias1,
+        bias2=bias2,
+        q_dtype_a=q_dtype_a,
+    ):
+        pop_presorted_moe = getattr(aiter_fused_moe, "pop_presorted_moe", None)
+        try:
+            return aiter_fused_moe._fused_moe_impl(
+                hidden_states=hidden_states,
+                w1=w1,
+                w2=w2,
+                topk_weight=topk_weight,
+                topk_ids=topk_ids,
+                expert_mask=expert_mask,
+                activation=activation.value,
+                quant_type=quant_type.value,
+                doweight_stage1=doweight_stage1,
+                w1_scale=w1_scale,
+                w2_scale=w2_scale,
+                a1_scale=a1_scale,
+                a2_scale=a2_scale,
+                block_size_M=-1,
+                num_local_tokens=num_local_tokens,
+                moe_sorting_dispatch_policy=moe_sorting_dispatch_policy,
+                dtype=output_dtype,
+                hidden_pad=hidden_pad,
+                intermediate_pad=intermediate_pad,
+                bias1=bias1,
+                bias2=bias2,
+                swiglu_limit=swiglu_limit,
+                beta=beta,
+                linear_beta=linear_beta,
+                gate_mode=gate_mode or "separated",
+                quant_dtype_a=q_dtype_a,
+                _metadata_config_file=_kimik3_situv2_m128_config_file(),
+            )
+        finally:
+            if pop_presorted_moe is not None:
+                pop_presorted_moe()
 
     extra_kwargs: dict = {}
     if gate_mode and rocm_aiter_ops.fused_moe_supports_gate_mode():
@@ -436,7 +653,7 @@ def _rocm_aiter_fused_moe_impl(
         # Explicit MXFP4/MXFP8 activation dtype; requires AITER >= 0.1.29.
         extra_kwargs["quant_dtype_a"] = q_dtype_a
 
-    return fused_moe(
+    return aiter_fused_moe.fused_moe(
         hidden_states,
         w1,
         w2,
@@ -1474,6 +1691,8 @@ def _rocm_aiter_fused_allreduce_rmsnorm_impl(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     aiter_ar = rocm_aiter_ops.get_aiter_allreduce()
     assert aiter_ar is not None, "aiter allreduce must be initialized"
+    if aiter_ar.prefers_unfused_lamport_ar_rms:
+        return _unfused_allreduce_rmsnorm(input_, residual, weight, epsilon, gemma_norm)
     ca = aiter_ar.aiter_ca
     use_1stage = aiter_ar.use_1stage_fused_ar_rms(input_)
 
@@ -2540,9 +2759,12 @@ class rocm_aiter_ops:
     _TRITON_SPARSE_MLA = envs.VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA
     _FLYDSL_SPARSE_MLA = envs.VLLM_ROCM_USE_AITER_FLYDSL_SPARSE_MLA
     _FLYDSL_SPARSE_MLA_MIN_TOKENS = envs.VLLM_ROCM_AITER_FLYDSL_SPARSE_MLA_MIN_TOKENS
-    # FlyDSL sparse MLA configs (heads, has_invalid, return_lse) that already
-    # ran eagerly, i.e. are compiled and loaded; see _flydsl_sparse_mla_fwd.
+    # FlyDSL sparse MLA configs (heads, has_invalid, return_lse) that are
+    # compiled and loaded, by flydsl_sparse_mla_warmup or an eager first call;
+    # see _flydsl_sparse_mla_fwd.
     _FLYDSL_SPARSE_MLA_COMPILED: set[tuple[int, bool, bool]] = set()
+    # Head counts whose FlyDSL warmup or first call raised: Triton serves them.
+    _FLYDSL_SPARSE_MLA_FAILED: set[int] = set()
     _MOE_SHARED_EXPERTS_ENABLED = envs.VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS
     _MOE_SITUV2 = _resolve_situv2_activation()
     # TODO: Consolidate under _LINEAR_ENABLED
@@ -3614,13 +3836,7 @@ class rocm_aiter_ops:
             # This op has self-contained Triton/C++ implementations on gfx950.
             # Only its optional top-k fast path comes from aiter.
             if on_gfx950() and not _OPS_REGISTERED:
-                direct_register_custom_op(
-                    op_name="rocm_aiter_sparse_attn_indexer",
-                    op_func=rocm_aiter_sparse_attn_indexer,
-                    mutates_args=["topk_indices_buffer", "candidate_blocks"],
-                    fake_impl=rocm_aiter_sparse_attn_indexer_fake,
-                    dispatch_key=current_platform.dispatch_key,
-                )
+                _register_sparse_attn_indexer()
                 _OPS_REGISTERED = True
             return
 
@@ -3846,13 +4062,7 @@ class rocm_aiter_ops:
                 dispatch_key=current_platform.dispatch_key,
             )
 
-            direct_register_custom_op(
-                op_name="rocm_aiter_sparse_attn_indexer",
-                op_func=rocm_aiter_sparse_attn_indexer,
-                mutates_args=["topk_indices_buffer", "candidate_blocks"],
-                fake_impl=rocm_aiter_sparse_attn_indexer_fake,
-                dispatch_key=current_platform.dispatch_key,
-            )
+            _register_sparse_attn_indexer()
 
             direct_register_custom_op(
                 op_name="aiter_fp8_attn_wrapper",
@@ -4466,6 +4676,53 @@ class rocm_aiter_ops:
         return None
 
     @classmethod
+    def _flydsl_sparse_mla_warmup_fn(cls) -> Callable | None:
+        """The FlyDSL sparse MLA warm-up of the module the ops come from."""
+        flydsl_ops = cls._flydsl_sparse_mla_ops()
+        if flydsl_ops is None:
+            return None
+        flydsl = importlib.import_module(flydsl_ops[0].__module__)
+        return getattr(flydsl, "flydsl_sparse_mla_fp8ds_warmup", None)
+
+    @classmethod
+    def flydsl_sparse_mla_warmup(cls, num_heads: int) -> None:
+        """Compile the FlyDSL sparse MLA for ``num_heads`` ahead of any request."""
+        if not cls._FLYDSL_SPARSE_MLA or not cls._AITER_ENABLED:
+            return
+        if num_heads in cls._FLYDSL_SPARSE_MLA_FAILED or any(
+            key[0] == num_heads for key in cls._FLYDSL_SPARSE_MLA_COMPILED
+        ):
+            return
+        warmup = cls._flydsl_sparse_mla_warmup_fn()
+        if warmup is None:
+            return
+        start = time.perf_counter()
+        try:
+            built = warmup(heads=(num_heads,))
+        except Exception as e:
+            cls._FLYDSL_SPARSE_MLA_FAILED.add(num_heads)
+            logger.warning(
+                "FlyDSL sparse MLA: warmup for heads=%d failed (%s); those calls "
+                "use the Triton kernel.",
+                num_heads,
+                e,
+            )
+            return
+        if built is None:
+            built = {
+                (num_heads, hi, rl) for hi in (False, True) for rl in (False, True)
+            }
+        if not built:
+            return
+        cls._FLYDSL_SPARSE_MLA_COMPILED.update(built)
+        logger.info(
+            "FlyDSL sparse MLA: compiled heads=%d (%d configs) in %.1f s",
+            num_heads,
+            len(built),
+            time.perf_counter() - start,
+        )
+
+    @classmethod
     def _flydsl_sparse_mla_fwd(
         cls,
         q: torch.Tensor,
@@ -4508,32 +4765,55 @@ class rocm_aiter_ops:
             kv_indices,
             kv_lora_rank=kv_lora_rank,
             qk_rope_head_dim=qk_rope_head_dim,
+            has_invalid=has_invalid,
             out=o,
             **support_kwargs,
         ):
             return False, None
+
+        def run() -> torch.Tensor | None:
+            return fwd(
+                q,
+                kv_buffer,
+                kv_indptr,
+                kv_indices,
+                sm_scale,
+                kv_lora_rank=kv_lora_rank,
+                qk_rope_head_dim=qk_rope_head_dim,
+                has_invalid=has_invalid,
+                out=o,
+                return_lse=return_lse,
+            )[1]
+
         key = (q.shape[1], has_invalid, return_lse)
-        if key not in cls._FLYDSL_SPARSE_MLA_COMPILED:
-            if torch.cuda.is_current_stream_capturing():
-                return False, None
-            cls._FLYDSL_SPARSE_MLA_COMPILED.add(key)
-            logger.info(
-                "FlyDSL sparse MLA: heads=%d has_invalid=%s return_lse=%s "
-                "(first call: %d tokens)",
-                *key,
-                q.shape[0],
+        max_heads = 16
+        chunk_keys = {
+            (min(max_heads, q.shape[1] - h0), has_invalid, return_lse)
+            for h0 in range(0, q.shape[1], max_heads)
+        }
+        if key in cls._FLYDSL_SPARSE_MLA_COMPILED or chunk_keys.issubset(
+            cls._FLYDSL_SPARSE_MLA_COMPILED
+        ):
+            return True, run()
+        if torch.cuda.is_current_stream_capturing() or q.shape[1] > max_heads:
+            return False, None
+        try:
+            lse = run()
+        except Exception as e:
+            cls._FLYDSL_SPARSE_MLA_FAILED.add(q.shape[1])
+            logger.warning(
+                "FlyDSL sparse MLA: first call for heads=%d failed (%s); those "
+                "calls use the Triton kernel.",
+                q.shape[1],
+                e,
             )
-        _, lse = fwd(
-            q,
-            kv_buffer,
-            kv_indptr,
-            kv_indices,
-            sm_scale,
-            kv_lora_rank=kv_lora_rank,
-            qk_rope_head_dim=qk_rope_head_dim,
-            has_invalid=has_invalid,
-            out=o,
-            return_lse=return_lse,
+            return False, None
+        cls._FLYDSL_SPARSE_MLA_COMPILED.add(key)
+        logger.info(
+            "FlyDSL sparse MLA: heads=%d has_invalid=%s return_lse=%s "
+            "(first call: %d tokens)",
+            *key,
+            q.shape[0],
         )
         return True, lse
 
@@ -5097,6 +5377,40 @@ class rocm_aiter_ops:
         )
 
     @staticmethod
+    def _gfx950_kda_spec_decode_config(
+        q: torch.Tensor,
+        v: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        initial_state: torch.Tensor,
+    ) -> dict[str, int] | None:
+        """Select high-occupancy Gluon config on gfx950 when CTAs fill 256 CUs.
+
+        AITER's gfx950 `fused_t_gt1` bucket (`num_warps=8, num_buffers=2`) runs
+        up to `num_seq_heads < 3072`, halving CU occupancy once `N * HV >= 256`.
+        Matching the `fused` bucket (`num_warps=4, num_buffers=8`) improves HBM
+        latency hiding across C=24..96 multi-token spec decode.
+        """
+        from vllm.platforms.rocm import on_gfx950
+
+        if not on_gfx950() or initial_state.dtype != torch.float32:
+            return None
+        num_seqs = int(cu_seqlens.shape[0]) - 1
+        if num_seqs <= 0 or q.ndim < 4 or v.ndim < 4:
+            return None
+        total_tokens = int(q.shape[1])
+        num_heads = int(q.shape[2])
+        head_k = int(q.shape[3])
+        head_v = int(v.shape[3])
+        if (
+            total_tokens <= num_seqs
+            or num_seqs * num_heads < 256
+            or head_k % 16 != 0
+            or head_v % 128 != 0
+        ):
+            return None
+        return {"num_warps": 4, "num_buffers": 8}
+
+    @staticmethod
     def kda_fused_recurrent_spec_decode(
         q: torch.Tensor,
         k: torch.Tensor,
@@ -5118,6 +5432,13 @@ class rocm_aiter_ops:
         out: torch.Tensor,
     ) -> None:
         from aiter.ops.triton.attention.kda import fused_recurrent_kda
+
+        extra_kwargs: dict[str, Any] = {}
+        cfg = rocm_aiter_ops._gfx950_kda_spec_decode_config(
+            q, v, cu_seqlens, initial_state
+        )
+        if cfg is not None:
+            extra_kwargs["config"] = cfg
 
         fused_recurrent_kda(
             q=q,
@@ -5142,6 +5463,7 @@ class rocm_aiter_ops:
             norm_weight=norm_weight,
             norm_eps=norm_eps,
             out=out,
+            **extra_kwargs,
         )
 
     @staticmethod

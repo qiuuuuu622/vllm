@@ -7,7 +7,6 @@ from typing import Any
 
 import cutlass
 import cutlass.cute as cute
-import cutlass.utils as utils
 import torch
 from cuda.bindings.driver import CUstream
 from cutlass import (
@@ -146,7 +145,7 @@ class FusedWoAKernel(VllmCuTeDSLJitKernel["FusedWoAKernel.CompileKey"]):
             split = bid % heads_per_group
             tile = bid // heads_per_group
             group = tile // tiles_per_group
-            smem = utils.SmemAllocator()
+            smem = cutlass.memory.SmemAllocator()
             sW = smem.allocate_tensor(
                 Float8E4M3FN,
                 w.smem_layout.outer,

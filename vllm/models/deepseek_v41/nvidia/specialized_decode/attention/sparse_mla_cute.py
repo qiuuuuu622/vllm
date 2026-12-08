@@ -67,7 +67,6 @@ from functools import cache
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-import cutlass.utils as utils
 import torch
 from cutlass import Float32, Int32, Int64, Uint32, Uint64
 from cutlass._mlir.dialects import llvm
@@ -427,7 +426,7 @@ class SparseMlaDecodeCute:
         part = tid % 8
         neg_inf = Float32(-math.inf)
 
-        smem = utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         kv = smem.allocate_array(cutlass.Uint8, 4 * BLOCK_BYTES, byte_alignment=1024)
         sq = smem.allocate_array(cutlass.Uint8, 4 * Q_BLOCK_BYTES, byte_alignment=1024)
         sp = smem.allocate_array(cutlass.Uint8, HEADS * 128, byte_alignment=1024)

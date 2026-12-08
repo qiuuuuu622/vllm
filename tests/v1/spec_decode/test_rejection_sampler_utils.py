@@ -19,6 +19,7 @@ from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.gpu.spec_decode.fly import compute_fly_entropy
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
     RejectionSampler,
+    _draft_allowed,
     gather_draft_sampled,
     unconditional_to_conditional_rates,
 )
@@ -1064,6 +1065,49 @@ def test_synthetic_rejection_sample(
             f"Step {i}: observed rate {observed_rate:.4f} deviates from "
             f"expected rate {expected_rate:.4f} by more than {deviation_tol}."
         )
+
+
+@pytest.mark.parametrize("temperature", [0.0, 1.0])
+def test_synthetic_rejection_rejects_masked_drafts(temperature: float):
+    """Synthetic acceptance must not accept a draft the target logits mask to
+    -inf (e.g. a grammar bitmask): the first masked draft is rejected and the
+    recovered token is unmasked, even at an acceptance rate of 1."""
+    torch.manual_seed(0)
+    device = DEVICE
+    num_speculative_steps = 3
+    num_trials = 2048
+
+    target_logits_1d = torch.randn(VOCAB_SIZE, device=device, dtype=torch.float32)
+    masked = torch.rand(VOCAB_SIZE, device=device) < 0.3
+    target_logits_1d[masked] = float("-inf")
+    draft_logits_1d = torch.randn(VOCAB_SIZE, device=device, dtype=torch.float32)
+    inputs = _build_rejection_sample_inputs(
+        target_logits_1d,
+        draft_logits_1d,
+        num_speculative_steps,
+        temperature=temperature,
+        num_trials=num_trials,
+    )
+    allowed = _draft_allowed(inputs["target_logits"], inputs["draft_sampled"])
+
+    sampled, num_sampled = _rejection_sample(
+        **inputs,
+        num_speculative_steps=num_speculative_steps,
+        synthetic_conditional_rates=torch.ones(num_speculative_steps, device=device),
+        synthetic_draft_allowed=allowed,
+    )
+
+    drafts = inputs["draft_sampled"].view(num_trials, -1)[:, 1:]
+    draft_masked = masked[drafts]
+    first_masked = torch.where(
+        draft_masked.any(dim=1),
+        draft_masked.int().argmax(dim=1),
+        torch.full_like(num_sampled, num_speculative_steps),
+    )
+    assert torch.equal(num_sampled - 1, first_masked)
+    for trial in range(num_trials):
+        emitted = sampled[trial, : num_sampled[trial]]
+        assert not masked[emitted].any()
 
 
 @pytest.mark.parametrize("temperature", [0.0, 1.0])

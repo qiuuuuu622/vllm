@@ -45,6 +45,9 @@ class TopKWeightAndReduceNoOP(mk.TopKWeightAndReduce):
     This implementation is a no-op.
     """
 
+    def is_noop(self) -> bool:
+        return True
+
     def __eq__(self, other):
         return isinstance(other, TopKWeightAndReduceNoOP)
 

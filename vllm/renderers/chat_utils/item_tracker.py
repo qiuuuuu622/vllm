@@ -35,7 +35,6 @@ from vllm.multimodal.inputs import (
 )
 from vllm.multimodal.media.base import MediaDecodedBudget
 from vllm.multimodal.processing import BaseMultiModalProcessor
-from vllm.transformers_utils.processor import get_video_processor_cls_name
 from vllm.utils import random_uuid
 from vllm.utils.collection_utils import is_list_of, is_list_of_numbers
 from vllm.utils.import_utils import LazyLoader
@@ -296,6 +295,8 @@ class BaseMultiModalItemTracker(ABC, Generic[_T]):
 
     @property
     def video_processor_name(self) -> str | None:
+        from vllm.transformers_utils.processor import get_video_processor_cls_name
+
         return get_video_processor_cls_name(self.model_config)
 
     def add(self, modality: ModalityStr, item: _T) -> str | None:

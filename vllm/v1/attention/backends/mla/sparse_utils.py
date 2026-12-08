@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Utility functions for sparse MLA backends."""
 
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any
@@ -9,6 +10,7 @@ from typing import Any
 import numpy as np
 import torch
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed import get_dcp_group
 from vllm.model_executor.warmup.jit_warmup import (
@@ -57,10 +59,38 @@ def request_row_bounds(req_idx: np.ndarray) -> np.ndarray:
     return bounds
 
 
+def sm120_decode_row_chunks(
+    num_tokens: int,
+    chunk_size: int | None = None,
+) -> Iterator[slice]:
+    """Yield row slices of at most `chunk_size` for SM120 split-K sparse decode.
+
+    When `chunk_size` is `None`, reads `VLLM_SPARSE_MLA_SM120_DECODE_CHUNK`.
+    Non-positive chunk sizes keep all tokens in a single slice. Uses Python
+    ints only so callers remain CUDA-Graph capture safe.
+    """
+    if num_tokens <= 0:
+        return
+    if chunk_size is None:
+        chunk_size = envs.VLLM_SPARSE_MLA_SM120_DECODE_CHUNK
+    step = num_tokens if chunk_size <= 0 or num_tokens <= chunk_size else chunk_size
+    for start in range(0, num_tokens, step):
+        yield slice(start, min(start + step, num_tokens))
+
+
 def align_blocks_to_rows(spec: AttentionSpec, rows: int = 1) -> AttentionSpec:
     """Sparse kernels read the cache as flat rows, viewed as `rows`-row pages,
     so blocks must be whole pages apart."""
     return replace(spec, block_stride_alignment=rows * spec.state_content_size_bytes)
+
+
+def block_stride_rows(cache: torch.Tensor) -> int:
+    """Rows between consecutive blocks of a `[blocks, block_size, ...]` cache:
+    more than `block_size` when other layers' pages sit between its blocks."""
+    rows, remainder = divmod(cache.stride(0), cache.stride(1))
+    if remainder:
+        raise ValueError("Inline sparse MLA block stride must contain whole KV rows")
+    return rows
 
 
 def flat_kv_row_view(

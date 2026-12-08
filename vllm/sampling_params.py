@@ -1481,8 +1481,10 @@ class SamplingParams(
         )
 
     @staticmethod
-    def for_sampler_warmup() -> "SamplingParams":
-        """Set parameters to exercise all sampler logic."""
+    def for_sampler_warmup(grammar: bool = False) -> "SamplingParams":
+        """Set parameters to exercise all sampler logic. `grammar` adds stop
+        tokens under a grammar, whose minimum-length mask restores them when the
+        grammar masks every other token."""
         return SamplingParams(
             temperature=0.9,
             top_p=0.9,
@@ -1492,11 +1494,15 @@ class SamplingParams(
             presence_penalty=0.5,
             repetition_penalty=1.2,
             min_tokens=2,
+            stop_token_ids=[0] if grammar else None,
             logit_bias={0: -1.0, 1: 0.5},
             _bad_words_token_ids=[[0], [1, 2]],
             logprobs=5,
             prompt_logprobs=1,
             watermarking=True,
+            structured_outputs=(
+                StructuredOutputsParams(json_object=True) if grammar else None
+            ),
         )
 
 

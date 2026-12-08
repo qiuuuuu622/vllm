@@ -19,7 +19,10 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils import (
     SpeculatorCudaGraphManager,
 )
-from vllm.v1.worker.gpu.spec_decode.eagle.utils import load_eagle_model
+from vllm.v1.worker.gpu.spec_decode.eagle.utils import (
+    build_eagle_draft_vllm_config,
+    load_eagle_model,
+)
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.utils import get_uniform_decode_token_count
 
@@ -83,7 +86,12 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
         target_model: nn.Module,
         target_attn_layer_names: set[str],
     ) -> nn.Module:
-        return load_eagle_model(target_model, self.vllm_config)
+        self._draft_vllm_config = build_eagle_draft_vllm_config(self.vllm_config)
+        return load_eagle_model(
+            target_model,
+            self.vllm_config,
+            draft_vllm_config=self._draft_vllm_config,
+        )
 
     def load_model(self, target_model: nn.Module) -> None:
         super().load_model(target_model)
@@ -282,6 +290,13 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
         self, hidden_states: torch.Tensor, spec_step_idx: int
     ) -> torch.Tensor:
         return self.model.compute_logits(hidden_states, spec_step_idx=spec_step_idx)
+
+    def compute_draft_logits_local(
+        self, hidden_states: torch.Tensor, spec_step_idx: int
+    ) -> torch.Tensor:
+        return self.model.compute_logits_local(
+            hidden_states, spec_step_idx=spec_step_idx
+        )
 
     def get_draft_top_tokens(
         self, hidden_states: torch.Tensor, spec_step_idx: int

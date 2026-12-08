@@ -104,13 +104,13 @@ class IndexerStage:
         pack faults; no per-step check here (finite query, head weights and
         cached keys keep them finite)."""
         from vllm.forward_context import get_forward_context
+        from vllm.model_executor.kernels.attention.dsa.indexer_layout import (
+            dcp_decode_logits_width,
+            kv_cache_as_quant_view,
+        )
         from vllm.model_executor.layers.indexer_topk import (
             SparseIndexerTopk,
             is_deep_select_supported,
-        )
-        from vllm.model_executor.layers.sparse_attn_indexer import (
-            dcp_decode_logits_width,
-            kv_cache_as_quant_view,
         )
         from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import dcp_topk_merge_fits
         from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge.kernels import (

@@ -9,25 +9,29 @@ cache. The DeepGEMM-only 32/64 index-head zero padding is dropped: the ROCm
 indexer kernels take the native head count.
 """
 
+import functools
 import math
-from typing import cast
+from typing import Any, cast
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 
+import vllm.envs as envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
 from vllm.distributed import get_dcp_group, get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
+from vllm.model_executor.layers.attention.attention import get_attention_context
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.mla import (
     MLAModules,
@@ -37,23 +41,37 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     per_token_group_quant_fp8,
 )
-from vllm.model_executor.layers.sparse_attn_indexer import (
-    SparseAttnIndexer,
-    _merge_dcp_topk_global,
-)
+from vllm.model_executor.layers.sparse_attn_indexer import SparseAttnIndexer
+from vllm.model_executor.layers.sparse_indexer.dcp_aggregate import DcpTopkAggregator
+from vllm.model_executor.utils import refill_derived
 from vllm.models.kimi_k3.common.dsa_cache import KimiK3IndexerCache
+from vllm.platforms import current_platform
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backends.mla import indexer as v32_indexer
 from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadata
+from vllm.v1.attention.backends.mla.sparse_utils import flat_kv_row_view
 from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
+    _rocm_aiter_sparse_attn_indexer_impl,
     indexer_k_quant_and_cache_triton,
-    rocm_aiter_sparse_attn_indexer,
     rocm_fp8_paged_mqa_logits,
 )
+from vllm.v1.worker.ubatching import (
+    dbo_current_ubatch_id,
+    dbo_handoff_slot,
+    dbo_token_rows,
+)
 
-from .ops.fp4_indexer import decode_layout, decode_tile_size, score_paged, store_keys
+from . import akr_dsa
+from .ops.fp4_indexer import (
+    decode_layout,
+    decode_tile_size,
+    quantize_queries_and_weights,
+    score_paged,
+    store_keys,
+    store_keys_and_reset,
+)
 from .ops.fp4_indexer_prefill import prefill_chunks, prefill_workspace_bytes
 
 logger = init_logger(__name__)
@@ -78,6 +96,164 @@ def _index_weights_kernel(
     scale = tl.load(scales + row * NUM_HEADS + head, head < NUM_HEADS, 0)
     weight = value.to(tl.float32) * scale * softmax_scale
     tl.store(output + row * NUM_HEADS + head, weight, head < NUM_HEADS)
+
+
+@triton.jit
+def _strided_layer_norm_kernel(
+    x_ptr,
+    w_ptr,
+    b_ptr,
+    out_ptr,
+    x_stride0,
+    out_stride0,
+    eps,
+    D: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    cols = tl.arange(0, BLOCK)
+    mask = cols < D
+    x = tl.load(x_ptr + row * x_stride0 + cols, mask=mask, other=0.0).to(tl.float32)
+    mean = tl.sum(x, axis=0) / D
+    diff = tl.where(mask, x - mean, 0.0)
+    var = tl.sum(diff * diff, axis=0) / D
+    inv_std = tl.rsqrt(var + eps)
+    w = tl.load(w_ptr + cols, mask=mask, other=1.0).to(tl.float32)
+    b = tl.load(b_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    y = (diff * inv_std) * w + b
+    tl.store(
+        out_ptr + row * out_stride0 + cols,
+        y.to(out_ptr.dtype.element_ty),
+        mask=mask,
+    )
+
+
+@triton.jit
+def _dsa_indexer_prep_kernel(
+    q_ptr,
+    q_stride0,
+    q_stride1,
+    v_ptr,
+    v_stride0,
+    k_ptr,
+    k_stride0,
+    kw_ptr,
+    kb_ptr,
+    q_fp8_ptr,
+    q_fp8_stride0,
+    q_fp8_stride1,
+    w_out_ptr,
+    w_out_stride0,
+    k_out_ptr,
+    k_out_stride0,
+    weight_scale,
+    softmax_scale,
+    eps,
+    fp8_min: tl.constexpr,
+    fp8_max: tl.constexpr,
+    NUM_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    HEAD_BLOCK: tl.constexpr,
+):
+    """Fuse DSA indexer K LayerNorm, Q per-head UE8M0 FP8 quant, and weight
+    scaling into one launch (grid = (M, NUM_HEADS + 1))."""
+    row = tl.program_id(0)
+    pid_h = tl.program_id(1)
+    if pid_h < NUM_HEADS:
+        q_cols = tl.arange(0, HEAD_BLOCK)
+        q_mask = q_cols < HEAD_DIM
+        q_vals = tl.load(
+            q_ptr + row * q_stride0 + pid_h * q_stride1 + q_cols,
+            mask=q_mask,
+            other=0.0,
+        ).to(tl.float32)
+        absmax = tl.max(tl.abs(q_vals), axis=0)
+        scale_raw = tl.maximum(absmax * (1.0 / fp8_max), 1e-10)
+        scale = tl.math.exp2(tl.ceil(tl.log2(scale_raw)))
+        q_scaled = tl.clamp(q_vals / scale, fp8_min, fp8_max).to(
+            q_fp8_ptr.dtype.element_ty
+        )
+        tl.store(
+            q_fp8_ptr + row * q_fp8_stride0 + pid_h * q_fp8_stride1 + q_cols,
+            q_scaled,
+            mask=q_mask,
+        )
+        v_raw = tl.load(v_ptr + row * v_stride0 + pid_h)
+        # Match _index_weights_kernel: round weight_scale in projection dtype.
+        v_rounded = (v_raw.to(tl.float32) * weight_scale).to(v_ptr.dtype.element_ty)
+        weight = v_rounded.to(tl.float32) * scale * softmax_scale
+        tl.store(w_out_ptr + row * w_out_stride0 + pid_h, weight)
+    else:
+        k_cols = tl.arange(0, HEAD_BLOCK)
+        k_mask = k_cols < HEAD_DIM
+        k_vals = tl.load(k_ptr + row * k_stride0 + k_cols, mask=k_mask, other=0.0).to(
+            tl.float32
+        )
+        mean = tl.sum(k_vals, axis=0) / HEAD_DIM
+        diff = tl.where(k_mask, k_vals - mean, 0.0)
+        var = tl.sum(diff * diff, axis=0) / HEAD_DIM
+        inv_std = tl.rsqrt(var + eps)
+        kw = tl.load(kw_ptr + k_cols, mask=k_mask, other=1.0).to(tl.float32)
+        kb = tl.load(kb_ptr + k_cols, mask=k_mask, other=0.0).to(tl.float32)
+        k_normed = (diff * inv_std) * kw + kb
+        tl.store(
+            k_out_ptr + row * k_out_stride0 + k_cols,
+            k_normed.to(k_out_ptr.dtype.element_ty),
+            mask=k_mask,
+        )
+
+
+@triton.jit
+def _apply_sigmoid_gate_kernel(
+    x_ptr,
+    g_ptr,
+    out_ptr,
+    x_stride0,
+    g_stride0,
+    out_stride0,
+    N: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    row = tl.program_id(0)
+    cols = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask = cols < N
+    x = tl.load(x_ptr + row * x_stride0 + cols, mask=mask, other=0.0).to(tl.float32)
+    g = tl.load(g_ptr + row * g_stride0 + cols, mask=mask, other=0.0).to(tl.float32)
+    y = x * tl.sigmoid(g)
+    tl.store(
+        out_ptr + row * out_stride0 + cols,
+        y.to(out_ptr.dtype.element_ty),
+        mask=mask,
+    )
+
+
+def _apply_sigmoid_gate(x: torch.Tensor, g: torch.Tensor) -> torch.Tensor:
+    """Compute `x * sigmoid(g)` without materializing a contiguous copy of `g`."""
+    if (
+        x.is_cuda
+        and x.ndim == 2
+        and g.ndim == 2
+        and x.shape == g.shape
+        and x.stride(-1) == 1
+        and g.stride(-1) == 1
+        and x.shape[0] > 0
+    ):
+        out = torch.empty_like(x)
+        n = x.shape[1]
+        block_n = 256
+        _apply_sigmoid_gate_kernel[(x.shape[0], triton.cdiv(n, block_n))](
+            x,
+            g,
+            out,
+            x.stride(0),
+            g.stride(0),
+            out.stride(0),
+            N=n,
+            BLOCK_N=block_n,
+            num_warps=4,
+        )
+        return out
+    return x * g.sigmoid()
 
 
 def yarn_get_mscale(scale: float = 1, mscale: float = 1) -> float:
@@ -110,6 +286,28 @@ class KimiK3DSAIndexerKNorm(nn.Module):
         self.register_buffer("bias_bf16", None, persistent=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            x.is_cuda
+            and x.ndim == 2
+            and not x.is_contiguous()
+            and x.stride(-1) == 1
+            and x.shape[0] > 0
+        ):
+            d = self.normalized_shape[0]
+            out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+            _strided_layer_norm_kernel[(x.shape[0],)](
+                x,
+                self.weight,
+                self.bias,
+                out,
+                x.stride(0),
+                out.stride(0),
+                self.eps,
+                D=d,
+                BLOCK=triton.next_power_of_2(d),
+                num_warps=4,
+            )
+            return out
         weight, bias = self.weight_bf16, self.bias_bf16
         if weight is None or weight.dtype != x.dtype:
             weight = self.weight.to(x.dtype)
@@ -119,6 +317,27 @@ class KimiK3DSAIndexerKNorm(nn.Module):
             if not torch.compiler.is_compiling():
                 self.weight_bf16, self.bias_bf16 = weight, bias
         return F.layer_norm(x, self.normalized_shape, weight, bias, self.eps)
+
+
+def _can_use_dcp_prefill_scores(
+    m: DeepseekV32IndexerMetadata | None,
+    num_tokens: int,
+    scores: torch.Tensor | None,
+    mla_metadata: object = None,
+) -> bool:
+    if m is None or scores is None or not m.num_prefills:
+        return False
+    if getattr(m, "use_pcp", False) or num_tokens > scores.shape[0]:
+        return False
+    if getattr(mla_metadata, "dcp_prefill_gather", None) is not None:
+        return False
+    return not (
+        m.prefill is not None
+        and (
+            m.prefill.shardq_gather_indices is not None
+            or any(chunk.dcp_kv_gather is not None for chunk in m.prefill.chunks)
+        )
+    )
 
 
 @eager_break_during_capture
@@ -136,6 +355,7 @@ def _indexer(
     rank: int,
     world: int,
     interleave: int,
+    mla_prefix: str = "",
 ) -> None:
     metadata = get_forward_context().attn_metadata
     m = (
@@ -143,8 +363,11 @@ def _indexer(
         if isinstance(metadata, dict)
         else None
     )
+    mla_m = (
+        metadata.get(mla_prefix) if mla_prefix and isinstance(metadata, dict) else None
+    )
     if m is None or m.num_prefills:
-        rocm_aiter_sparse_attn_indexer(
+        _rocm_aiter_sparse_attn_indexer_impl(
             hidden,
             prefix,
             cache,
@@ -162,6 +385,9 @@ def _indexer(
             dcp_rank=rank,
             dcp_world_size=world,
             cp_interleave=interleave,
+            dcp_scores_buffer=scores
+            if _can_use_dcp_prefill_scores(m, hidden.shape[0], scores, mla_m)
+            else None,
         )
         return
 
@@ -220,6 +446,7 @@ def _fake(
     rank: int,
     world: int,
     interleave: int,
+    mla_prefix: str = "",
 ) -> None:
     pass
 
@@ -269,6 +496,13 @@ def _fp4_indexer(
     interleave: int = 1,
     weight_scale: float = 1.0,
     scores: torch.Tensor | None = None,
+    fused_prep: bool = False,
+    k_norm_weight: torch.Tensor | None = None,
+    k_norm_bias: torch.Tensor | None = None,
+    k_norm_eps: float = 0.0,
+    q_payload: torch.Tensor | None = None,
+    q_scales: torch.Tensor | None = None,
+    q_weights: torch.Tensor | None = None,
 ) -> None:
     metadata = get_forward_context().attn_metadata
     if not isinstance(metadata, dict):
@@ -291,8 +525,27 @@ def _fp4_indexer(
         return
     m = metadata[prefix]
     assert isinstance(m, DeepseekV32IndexerMetadata)
-    store_keys(k[: m.slot_mapping.numel()], cache, m.slot_mapping)
-    out[: q.shape[0]].fill_(-1)
+    prepped = q_payload is not None
+    if q_payload is not None:
+        assert q_scales is not None and q_weights is not None
+        rows = q_payload.shape[0]
+        assert not m.num_prefills and m.num_decode_tokens <= rows <= q.shape[0]
+        assert m.slot_mapping.numel() <= rows
+        if q.shape[0] > rows:
+            out[rows : q.shape[0]].fill_(-1)
+    elif fused_prep:
+        store_keys_and_reset(
+            k[: m.slot_mapping.numel()],
+            cache,
+            m.slot_mapping,
+            out[: q.shape[0]],
+            k_norm_weight,
+            k_norm_bias,
+            k_norm_eps,
+        )
+    else:
+        store_keys(k[: m.slot_mapping.numel()], cache, m.slot_mapping)
+        out[: q.shape[0]].fill_(-1)
     if m.num_prefills:
         assert m.prefill is not None
         prefill_chunks(
@@ -333,24 +586,69 @@ def _fp4_indexer(
         for start in range(0, m.num_decode_tokens, tile_rows):
             end = min(start + tile_rows, m.num_decode_tokens)
             row_ends = ends[start:end]
-            rel_starts = starts if start == 0 else starts - start
+            quantized = None
+            akr_fused = (
+                score_rows is not None
+                and start == 0
+                and end == m.num_decode_tokens
+                and akr_dsa.score_topk_supported(
+                    starts.numel() - 1, block_table.shape[1] * 64, cache, out
+                )
+            )
+            if prepped and start == 0 and end == m.num_decode_tokens:
+                assert q_payload is not None
+                assert q_scales is not None and q_weights is not None
+                quantized = (q_payload[:end], q_scales[:end])
+                tile_weights = q_weights[:end]
+                rel_starts = starts
+            elif fused_prep or akr_fused:
+                q_p, q_s, tile_weights, rel_starts = quantize_queries_and_weights(
+                    q[start:end],
+                    weights[start:end],
+                    weight_scale,
+                    starts,
+                    start,
+                    end - start,
+                )
+                quantized = (q_p, q_s)
+            else:
+                tile_weights = weights[start:end].float() * weight_scale
+                rel_starts = starts if start == 0 else starts - start
+                rel_starts = rel_starts.clamp(0, end - start)
+            max_qlen = min(end - start, decode.write_max_decode_len or end - start)
+            selected = out[start:end]
+            if akr_fused:
+                assert quantized is not None and score_rows is not None
+                if akr_dsa.score_topk(
+                    quantized[0],
+                    quantized[1],
+                    tile_weights,
+                    cache,
+                    block_table[: starts.numel() - 1],
+                    rel_starts,
+                    row_ends,
+                    max_qlen,
+                    selected,
+                    score_rows[start:end],
+                ):
+                    continue
             logits = score_paged(
                 q[start:end],
                 cache,
-                weights[start:end].float() * weight_scale,
+                tile_weights,
                 block_table[: starts.numel() - 1],
-                rel_starts.clamp(0, end - start),
+                rel_starts,
                 row_ends,
-                min(end - start, decode.write_max_decode_len or end - start),
+                max_qlen,
+                quantized,
             )
-            selected = out[start:end]
             if score_rows is not None:
                 # The sparse backend merges scores directly into local CSR slots.
                 _select(logits, row_ends, selected, score_rows[start:end])
             else:
                 _select(logits, row_ends, selected)
-                _merge_dcp_topk_global(
-                    logits, selected, out.shape[1], dcp_rank, dcp_world_size, interleave
+                DcpTopkAggregator(dcp_rank, dcp_world_size, interleave).merge(
+                    logits, selected, out.shape[1]
                 )
 
 
@@ -367,6 +665,13 @@ def _fp4_indexer_fake(
     interleave: int = 1,
     weight_scale: float = 1.0,
     scores: torch.Tensor | None = None,
+    fused_prep: bool = False,
+    k_norm_weight: torch.Tensor | None = None,
+    k_norm_bias: torch.Tensor | None = None,
+    k_norm_eps: float = 0.0,
+    q_payload: torch.Tensor | None = None,
+    q_scales: torch.Tensor | None = None,
+    q_weights: torch.Tensor | None = None,
 ) -> None:
     return
 
@@ -403,6 +708,7 @@ class KimiK3DSAIndexer(nn.Module):
         cache_config: CacheConfig | None = None,
         quant_config: QuantizationConfig | None = None,
         topk_indices_buffer: torch.Tensor | None = None,
+        dcp_scores_buffer: torch.Tensor | None = None,
         prefix: str = "",
     ) -> None:
         super().__init__()
@@ -410,11 +716,13 @@ class KimiK3DSAIndexer(nn.Module):
         self.index_num_heads = index_num_heads
         self.indexer_weight_scale = self.index_num_heads**-0.5
         self.use_fp4 = v32_indexer.dsa_indexer_uses_fp4(vllm_config)
+        # MXFP4 decode prep in the indexer's Triton quantize launches.
+        self.fused_prep = self.use_fp4 and envs.VLLM_K3_FUSED_INDEXER_PREP
         if self.use_fp4 and (
             index_head_dim != 128 or index_num_heads not in (16, 32, 64)
         ):
             raise ValueError("Kimi MXFP4 requires head_dim=128 and 16/32/64 heads")
-        self.cp_interleave = vllm_config.parallel_config.cp_kv_cache_interleave_size
+        self._parallel_config = vllm_config.parallel_config
         # MLAModules contract: MultiHeadLatentAttention asserts the indexer
         # exposes topk_tokens.
         self.topk_tokens = index_topk
@@ -473,20 +781,27 @@ class KimiK3DSAIndexer(nn.Module):
         self.max_model_len = vllm_config.model_config.max_model_len
         self.max_total_seq_len = v32_indexer.get_max_prefill_buffer_size(vllm_config)
         self.topk_indices_buffer = topk_indices_buffer
+        self._mla_layer_name: str = ""
         self.dcp_scores = None
+        self.dcp_scores_prefill_state: list[bool] = [False] * (
+            2 if vllm_config.parallel_config.use_ubatching else 1
+        )
         if vllm_config.parallel_config.decode_context_parallel_size > 1:
             assert topk_indices_buffer is not None
-            spec = vllm_config.speculative_config
-            rows = max(
-                vllm_config.scheduler_config.max_num_seqs
-                * (1 + (spec.num_speculative_tokens if spec else 0)),
-                vllm_config.compilation_config.max_cudagraph_capture_size or 0,
-            )
-            self.dcp_scores = torch.empty(
-                (rows, self.topk_tokens),
-                dtype=torch.float32,
-                device=topk_indices_buffer.device,
-            )
+            if dcp_scores_buffer is not None:
+                self.dcp_scores = dcp_scores_buffer
+            else:
+                spec = vllm_config.speculative_config
+                rows = max(
+                    vllm_config.scheduler_config.max_num_seqs
+                    * (1 + (spec.num_speculative_tokens if spec else 0)),
+                    vllm_config.compilation_config.max_cudagraph_capture_size or 0,
+                )
+                self.dcp_scores = torch.empty(
+                    (rows, self.topk_tokens),
+                    dtype=torch.float32,
+                    device=topk_indices_buffer.device,
+                )
         self.indexer_op = (
             None
             if self.use_fp4
@@ -502,6 +817,10 @@ class KimiK3DSAIndexer(nn.Module):
                 cache_layout="NORMAL",
             )
         )
+
+    @property
+    def cp_interleave(self) -> int:
+        return self._parallel_config.cp_kv_cache_interleave_size
 
     def _quantize_index_q_and_weights(
         self,
@@ -545,6 +864,7 @@ class KimiK3DSAIndexer(nn.Module):
         index_q_input: torch.Tensor | None,
         positions: torch.Tensor | None = None,
         rotary_emb: nn.Module | None = None,
+        precomputed_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         if index_q_input is None:
             # q_lora_rank is None: MultiHeadLatentAttention.forward_native
@@ -553,48 +873,1024 @@ class KimiK3DSAIndexer(nn.Module):
         index_q = self.wq_index(index_q_input)[0].view(
             -1, self.index_num_heads, self.index_head_dim
         )
-        index_k = self.k_index_norm(self.wk_index(hidden_states)[0])
-        index_v = self.wv_index(hidden_states)[0]
+        if precomputed_kv is not None:
+            index_k_raw, index_v = precomputed_kv
+            if (
+                not self.use_fp4
+                and isinstance(self.k_index_norm, KimiK3DSAIndexerKNorm)
+                and self.quant_block_size == self.index_head_dim
+                and self.scale_fmt == "ue8m0"
+                and index_q.is_cuda
+                and index_k_raw.is_cuda
+                and index_v.is_cuda
+                and index_q.shape[0] > 0
+                and index_q.stride(-1) == 1
+                and index_k_raw.stride(-1) == 1
+                and index_v.stride(-1) == 1
+                and not envs.VLLM_BATCH_INVARIANT
+            ):
+                m = index_q.shape[0]
+                fp8_dtype = current_platform.fp8_dtype()
+                finfo = torch.finfo(fp8_dtype)
+                q_fp8 = torch.empty(
+                    index_q.shape, dtype=fp8_dtype, device=index_q.device
+                )
+                weights = torch.empty(
+                    (m, self.index_num_heads),
+                    dtype=torch.float32,
+                    device=index_q.device,
+                )
+                index_k = torch.empty(
+                    index_k_raw.shape,
+                    dtype=index_k_raw.dtype,
+                    device=index_k_raw.device,
+                )
+                _dsa_indexer_prep_kernel[(m, self.index_num_heads + 1)](
+                    index_q,
+                    index_q.stride(0),
+                    index_q.stride(1),
+                    index_v,
+                    index_v.stride(0),
+                    index_k_raw,
+                    index_k_raw.stride(0),
+                    self.k_index_norm.weight,
+                    self.k_index_norm.bias,
+                    q_fp8,
+                    q_fp8.stride(0),
+                    q_fp8.stride(1),
+                    weights,
+                    weights.stride(0),
+                    index_k,
+                    index_k.stride(0),
+                    self.indexer_weight_scale,
+                    self.index_softmax_scale,
+                    self.k_index_norm.eps,
+                    fp8_min=finfo.min,
+                    fp8_max=finfo.max,
+                    NUM_HEADS=self.index_num_heads,
+                    HEAD_DIM=self.index_head_dim,
+                    HEAD_BLOCK=triton.next_power_of_2(self.index_head_dim),
+                    num_warps=2,
+                )
+                return self._dispatch_fp8_indexer(
+                    hidden_states, q_fp8, index_k, weights
+                )
+            if not isinstance(self.k_index_norm, KimiK3DSAIndexerKNorm):
+                index_k_raw = index_k_raw.contiguous()
+            index_k = self.k_index_norm(index_k_raw)
+        else:
+            index_k_raw = self.wk_index(hidden_states)[0]
+            index_v = self.wv_index(hidden_states)[0]
+            if self.use_fp4:
+                k_norm = self.k_index_norm
+                fuse_norm = self.fused_prep and isinstance(
+                    k_norm, KimiK3DSAIndexerKNorm
+                )
+                index_k = index_k_raw if fuse_norm else k_norm(index_k_raw)
+                self.dcp_scores_prefill_state[dbo_current_ubatch_id()] = False
+                dcp = get_dcp_group()
+                assert self.topk_indices_buffer is not None
+                with dbo_handoff_slot(dcp.world_size > 1):
+                    torch.ops.vllm.kimi_fp4_indexer(
+                        index_q,
+                        index_k,
+                        index_v,
+                        self.k_cache.kv_cache,
+                        dbo_token_rows(self.topk_indices_buffer),
+                        self.k_cache.prefix,
+                        self.max_model_len,
+                        dcp.rank_in_group,
+                        dcp.world_size,
+                        self.cp_interleave,
+                        self.indexer_weight_scale * self.index_softmax_scale,
+                        dbo_token_rows(self.dcp_scores)
+                        if self.dcp_scores is not None
+                        else None,
+                        self.fused_prep,
+                        k_norm.weight if fuse_norm else None,
+                        k_norm.bias if fuse_norm else None,
+                        k_norm.eps if fuse_norm else 0.0,
+                    )
+                return self.topk_indices_buffer
+            index_k = self.k_index_norm(index_k_raw)
         if self.use_fp4:
+            self.dcp_scores_prefill_state[dbo_current_ubatch_id()] = False
             dcp = get_dcp_group()
-            torch.ops.vllm.kimi_fp4_indexer(
-                index_q,
-                index_k,
-                index_v,
-                self.k_cache.kv_cache,
-                self.topk_indices_buffer,
-                self.k_cache.prefix,
-                self.max_model_len,
-                dcp.rank_in_group,
-                dcp.world_size,
-                self.cp_interleave,
-                self.indexer_weight_scale * self.index_softmax_scale,
-                self.dcp_scores,
-            )
+            assert self.topk_indices_buffer is not None
+            with dbo_handoff_slot(dcp.world_size > 1):
+                torch.ops.vllm.kimi_fp4_indexer(
+                    index_q,
+                    index_k,
+                    index_v,
+                    self.k_cache.kv_cache,
+                    dbo_token_rows(self.topk_indices_buffer),
+                    self.k_cache.prefix,
+                    self.max_model_len,
+                    dcp.rank_in_group,
+                    dcp.world_size,
+                    self.cp_interleave,
+                    self.indexer_weight_scale * self.index_softmax_scale,
+                    dbo_token_rows(self.dcp_scores)
+                    if self.dcp_scores is not None
+                    else None,
+                    self.fused_prep,
+                )
             return self.topk_indices_buffer
         q_fp8, weights = self._quantize_index_q_and_weights(index_q, index_v)
+        return self._dispatch_fp8_indexer(hidden_states, q_fp8, index_k, weights)
+
+    def _dispatch_fp8_indexer(
+        self,
+        hidden_states: torch.Tensor,
+        q_fp8: torch.Tensor,
+        index_k: torch.Tensor,
+        weights: torch.Tensor,
+    ) -> torch.Tensor:
         # Under a dummy run kv_cache is an empty placeholder and the op takes
         # its workspace-reservation path.
         indexer_op = self.indexer_op
         assert indexer_op is not None
         if self.dcp_scores is not None:
-            torch.ops.vllm.kimi_dcp_score_indexer(
-                hidden_states,
-                q_fp8,
-                index_k,
-                weights,
-                self.k_cache.kv_cache,
-                self.topk_indices_buffer,
-                self.dcp_scores,
-                self.k_cache.prefix,
-                self.max_model_len,
-                self.max_total_seq_len,
-                indexer_op.dcp_rank,
-                indexer_op.dcp_world_size,
-                indexer_op._parallel_config.cp_kv_cache_interleave_size,
+            assert self.topk_indices_buffer is not None
+            metadata = get_forward_context().attn_metadata
+            layer_m = (
+                cast(DeepseekV32IndexerMetadata, metadata.get(self.k_cache.prefix))
+                if isinstance(metadata, dict)
+                else None
             )
+            mla_m = (
+                metadata.get(self._mla_layer_name)
+                if self._mla_layer_name and isinstance(metadata, dict)
+                else None
+            )
+            scores = dbo_token_rows(self.dcp_scores)
+            self.dcp_scores_prefill_state[dbo_current_ubatch_id()] = (
+                _can_use_dcp_prefill_scores(
+                    layer_m, hidden_states.shape[0], scores, mla_m
+                )
+            )
+            with dbo_handoff_slot(indexer_op.dcp_world_size > 1):
+                torch.ops.vllm.kimi_dcp_score_indexer(
+                    hidden_states,
+                    q_fp8,
+                    index_k,
+                    weights,
+                    self.k_cache.kv_cache,
+                    dbo_token_rows(self.topk_indices_buffer),
+                    scores,
+                    self.k_cache.prefix,
+                    self.max_model_len,
+                    self.max_total_seq_len,
+                    indexer_op.dcp_rank,
+                    indexer_op.dcp_world_size,
+                    indexer_op._parallel_config.cp_kv_cache_interleave_size,
+                    self._mla_layer_name,
+                )
             return self.topk_indices_buffer
         return indexer_op.forward_hip(hidden_states, q_fp8, index_k, weights)
+
+
+# Kimi K3.1 DSA fused 4-proj shape: 2112 + 1536 + 128 + 32 = 3808, K = 7168.
+# 3808 is only 32-aligned; padding +32 zero rows to 3840 (64/96/128/256-aligned)
+# enables wave-quantized gfx950 FlyDSL HGEMM tiles with zero N-tail.
+_DSA_FUSED_4PROJ_UNPADDED_N = 3808
+_DSA_FUSED_4PROJ_PADDED_N = 3840
+_DSA_FUSED_4PROJ_K = 7168
+_DSA_FUSED_4PROJ_FLYDSL_TILES: tuple[
+    tuple[int, int, int, int, int, int, int, int, int], ...
+] = (
+    # (max_m, block_m, block_n, block_k, stages, split_k, m_waves, n_waves, k_waves)
+    (4, 16, 64, 64, 8, 7, 1, 2, 1),
+    (8, 16, 16, 256, 4, 1, 1, 1, 2),
+    (16, 16, 64, 64, 8, 4, 1, 2, 1),
+    (32, 32, 64, 128, 4, 4, 1, 4, 1),
+    (64, 64, 64, 64, 8, 4, 4, 2, 1),
+    (96, 96, 64, 64, 4, 4, 2, 2, 1),
+    (128, 128, 64, 64, 4, 4, 4, 2, 1),
+    (192, 96, 64, 64, 4, 2, 2, 2, 1),
+    (256, 128, 128, 64, 4, 4, 4, 2, 1),
+)
+
+
+@functools.cache
+def _get_flydsl_hgemm() -> Any:
+    try:
+        from aiter.ops.flydsl.gemm_kernels import flydsl_hgemm
+
+        return flydsl_hgemm
+    except Exception:
+        return None
+
+
+def _select_dsa_fused_4proj_flydsl_tile(
+    m: int,
+) -> tuple[int, int, int, int, int, int, int, int] | None:
+    if m <= 0:
+        return None
+    for max_m, bm, bn, bk, stages, split_k, mw, nw, kw in _DSA_FUSED_4PROJ_FLYDSL_TILES:
+        if m <= max_m:
+            return (bm, bn, bk, stages, split_k, mw, nw, kw)
+    return None
+
+
+def _kimi_dsa_fused_4proj_gemm(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+) -> torch.Tensor:
+    if (
+        hidden_states.is_cuda
+        and hidden_states.ndim == 2
+        and weight.ndim == 2
+        and hidden_states.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and weight.shape == (_DSA_FUSED_4PROJ_PADDED_N, _DSA_FUSED_4PROJ_K)
+        and hidden_states.shape[1] == _DSA_FUSED_4PROJ_K
+        and weight.is_contiguous()
+        and not envs.VLLM_BATCH_INVARIANT
+        and rocm_aiter_ops.is_enabled()
+    ):
+        tile = _select_dsa_fused_4proj_flydsl_tile(hidden_states.shape[0])
+        if tile is not None:
+            from vllm.platforms.rocm import on_gfx950
+
+            if on_gfx950():
+                flydsl_hgemm = _get_flydsl_hgemm()
+                if flydsl_hgemm is not None:
+                    bm, bn, bk, stages, split_k, mw, nw, kw = tile
+                    x = (
+                        hidden_states
+                        if hidden_states.is_contiguous()
+                        else hidden_states.contiguous()
+                    )
+                    return flydsl_hgemm(
+                        x,
+                        weight,
+                        block_m=bm,
+                        block_n=bn,
+                        block_k=bk,
+                        stages=stages,
+                        split_k=split_k,
+                        m_waves=mw,
+                        n_waves=nw,
+                        k_waves=kw,
+                        group_m=0,
+                        policy="ft",
+                    )
+    return F.linear(hidden_states, weight)
+
+
+def _kimi_dsa_fused_4proj_gemm_fake(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+) -> torch.Tensor:
+    return hidden_states.new_empty((hidden_states.shape[0], weight.shape[0]))
+
+
+direct_register_custom_op(
+    op_name="kimi_dsa_fused_4proj_gemm",
+    op_func=_kimi_dsa_fused_4proj_gemm,
+    fake_impl=_kimi_dsa_fused_4proj_gemm_fake,
+)
+
+
+class _KimiK3DSAMLAWrapper(MultiHeadLatentAttentionWrapper):
+    """DSA MLA wrapper that fuses the four BF16 `hidden_states` projections
+    (`fused_qkv_a_proj`, `g_proj`, `wk_index`, `wv_index`) into one GEMM on
+    gfx950, sharing the concatenated weight storage in place via
+    `refill_derived` so IPC preload and weight reloads remain intact."""
+
+    _merged_input_weight: torch.Tensor | None = None
+    _merged_input_splits: tuple[int, ...] = ()
+    _merged_input_unpadded_rows: int = 0
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._merged_input_weight = None
+        self._merged_input_splits = ()
+        self._merged_input_unpadded_rows = 0
+
+    @torch.no_grad()
+    def process_weights_after_loading(self) -> None:
+        from vllm.platforms.rocm import on_gfx950
+
+        if (
+            not on_gfx950()
+            or not rocm_aiter_ops.is_enabled()
+            or envs.VLLM_BATCH_INVARIANT
+            or self.q_lora_rank is None
+            or self.fused_qkv_a_proj is None
+            or self.g_proj is None
+            or self.skip_topk
+            or not isinstance(self.indexer, KimiK3DSAIndexer)
+        ):
+            self._merged_input_weight = None
+            self._merged_input_splits = ()
+            self._merged_input_unpadded_rows = 0
+            return
+        layers: tuple[nn.Module, ...] = (
+            self.fused_qkv_a_proj,
+            self.g_proj,
+            self.indexer.wk_index,
+            self.indexer.wv_index,
+        )
+        weights: list[torch.Tensor] = []
+        for layer in layers:
+            weight = getattr(layer, "weight", None)
+            if (
+                not isinstance(
+                    getattr(layer, "quant_method", None), UnquantizedLinearMethod
+                )
+                or not isinstance(weight, torch.Tensor)
+                or weight.dtype != torch.bfloat16
+                or getattr(layer, "bias", None) is not None
+                or weight.ndim != 2
+                or weight.shape[1] != self.hidden_size
+            ):
+                self._merged_input_weight = None
+                self._merged_input_splits = ()
+                self._merged_input_unpadded_rows = 0
+                return
+            weights.append(weight)
+        cat_weights = torch.cat(weights, dim=0)
+        unpadded_rows = int(cat_weights.shape[0])
+        if (
+            unpadded_rows == _DSA_FUSED_4PROJ_UNPADDED_N
+            and self.hidden_size == _DSA_FUSED_4PROJ_K
+        ):
+            pad_rows = _DSA_FUSED_4PROJ_PADDED_N - unpadded_rows
+            cat_weights = torch.cat(
+                (
+                    cat_weights,
+                    cat_weights.new_zeros((pad_rows, self.hidden_size)),
+                ),
+                dim=0,
+            )
+        merged = refill_derived(
+            self,
+            "_merged_input_weight",
+            cat_weights,
+        )
+        start = 0
+        splits: list[int] = []
+        for weight in weights:
+            rows = int(weight.shape[0])
+            weight.data = merged[start : start + rows]
+            splits.append(rows)
+            start += rows
+        self._merged_input_splits = tuple(splits)
+        self._merged_input_unpadded_rows = unpadded_rows
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        llama_4_scaling: torch.Tensor | None = None,
+        skip_o_proj: bool = False,
+    ) -> torch.Tensor:
+        if (
+            self._merged_input_weight is None
+            or hidden_states.dtype != torch.bfloat16
+            or self.q_lora_rank is None
+            or self.q_a_layernorm is None
+            or self.q_b_proj is None
+            or not isinstance(self.indexer, KimiK3DSAIndexer)
+        ):
+            return super().forward(
+                positions,
+                hidden_states,
+                llama_4_scaling=llama_4_scaling,
+                skip_o_proj=skip_o_proj,
+            )
+
+        merged_out = (
+            torch.ops.vllm.kimi_dsa_fused_4proj_gemm(
+                hidden_states, self._merged_input_weight
+            )
+            if hidden_states.is_cuda
+            else F.linear(hidden_states, self._merged_input_weight)
+        )
+        unpadded_rows = self._merged_input_unpadded_rows
+        if unpadded_rows and merged_out.shape[-1] != unpadded_rows:
+            merged_out = merged_out[:, :unpadded_rows]
+        qkv_lora, g_out, index_k_raw, index_v = merged_out.split(
+            self._merged_input_splits, dim=-1
+        )
+        q_c, kv_lora = qkv_lora.split(
+            [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
+            dim=-1,
+        )
+        q_c = self.q_a_layernorm(q_c)
+        kv_c, k_pe = kv_lora.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
+        kv_c_normed = self.kv_a_layernorm(kv_c)
+        k_pe = k_pe.unsqueeze(1)
+
+        q = self.q_b_proj(q_c)[0]
+        heads = self.num_heads
+        if self.dcp_q_replicate:
+            heads *= int(cast(Any, self.q_b_proj).group_size)
+        q = q.view(-1, heads, self.qk_head_dim)
+
+        if self.rotary_emb is not None:
+            q[..., self.qk_nope_head_dim :], k_pe = self.rotary_emb(
+                positions, q[..., self.qk_nope_head_dim :], k_pe
+            )
+
+        self.indexer(
+            hidden_states,
+            q_c,
+            positions,
+            self.indexer_rope_emb,
+            precomputed_kv=(index_k_raw, index_v),
+        )
+        self.mla_attn.impl.record_logical_topk_ready()  # type: ignore[attr-defined]
+
+        if llama_4_scaling is not None:
+            q *= llama_4_scaling
+
+        q_dcp_replicated = None
+        if self.dcp_q_replicate:
+            q_dcp_replicated, q = q, cast(Any, self.q_b_proj)._local_view(q)
+
+        attn_out = self.mla_attn(
+            q,
+            kv_c_normed,
+            k_pe,
+            output_shape=(hidden_states.shape[0], self.num_heads * self.v_head_dim),
+            q_dcp_replicated=q_dcp_replicated,
+            output_gate=g_out,
+        )
+        if skip_o_proj:
+            return attn_out
+        return self.o_proj(attn_out)[0]
+
+
+# ---------------------------------------------------------------------------
+# Multi-stream DSA decode (VLLM_ROCM_DSA_MULTISTREAM=1).
+#
+# Layout per DSA layer (FULL-graph / eager decode only, DCP > 1, MXFP4):
+#   main: [fork] fused_qkv_a -> q_a/kv_a norms -> [ev_q] q_b -> Q all-gather
+#         -> [wait ev_merge] sparse MLA -> LSE combine -> [wait ev_done] gate*o
+#   aux : wk+LN, wv | wait ev_q: wq -> FP4 indexer -> score AG (own comm)
+#         -> top-k merge -> [ev_merge] g_proj -> [ev_done]
+# One fork and one join per layer, on the shared vLLM aux stream.
+# ---------------------------------------------------------------------------
+
+_MS_LAYERS: dict[str, "KimiK3DSAMultiStreamMLAWrapper"] = {}
+# None: not created yet; False: unavailable; else the aux AITER comm.
+_MS_COMM: object = None
+
+
+def _dsa_ms_comm(rows: int, topk: int):
+    """One process-wide DCP-group AITER comm for the aux-stream score gather."""
+    global _MS_COMM
+    if _MS_COMM is not None:
+        return _MS_COMM or None
+    from vllm.distributed.parallel_state import register_graph_capture_comm
+
+    dcp = get_dcp_group()
+    comm = None
+    max_size = 0
+    if current_platform.is_rocm() and dcp.world_size > 1:
+        from vllm.distributed.device_communicators.aiter_custom_all_reduce import (
+            AiterCustomAllreduce,
+        )
+
+        config = get_current_vllm_config()
+        spec = config.speculative_config
+        rows = min(
+            rows,
+            config.scheduler_config.max_num_seqs
+            * (1 + (spec.num_speculative_tokens if spec else 0)),
+        )
+        need = 2 * dcp.world_size * rows * topk * 4
+        mib = 1 << 20
+        max_size = max(16 * mib, -(-need // mib) * mib)
+        comm = AiterCustomAllreduce(
+            dcp.cpu_group,
+            dcp.device,
+            max_size=max_size,
+            register_graph_buffers=not config.use_cumem_cudagraph_pool,
+        )
+        if comm.disabled:
+            comm = None
+    if comm is None:
+        logger.warning(
+            "VLLM_ROCM_DSA_MULTISTREAM: no DCP AITER comm available; the DSA "
+            "layers keep the serial indexer path."
+        )
+        _MS_COMM = False
+        return None
+    register_graph_capture_comm(comm)
+    logger.info(
+        "VLLM_ROCM_DSA_MULTISTREAM: created the aux-stream DCP AITER comm "
+        "(max_size=%d MiB).",
+        max_size >> 20,
+    )
+    _MS_COMM = comm
+    return comm
+
+
+class _MSState:
+    """Per-layer fork/join bookkeeping between the custom ops."""
+
+    def __init__(self) -> None:
+        self.ev_fork = torch.cuda.Event()
+        self.ev_q = torch.cuda.Event()
+        self.ev_merge = torch.cuda.Event()
+        self.ev_done = torch.cuda.Event()
+        self.ev_qg = torch.cuda.Event()
+        # 0: idle, 1: forked (indexer op pending), 2: merged (attn pending).
+        self.stage = 0
+        self.rows = 0
+        self.kv: tuple[torch.Tensor, torch.Tensor] | None = None
+        self.pending: tuple[torch.Tensor, torch.Tensor, int] | None = None
+        self.joined = True
+        self.reset_akr()
+
+    def reset_akr(self) -> None:
+        """amd_kernels hand-offs of one layer pass (see ``akr_dsa``)."""
+        self.akr_pro = False
+        self.akr_qg = False
+        self.ev_q_done = False
+        self.skip_kv_update = False
+        self.q_lat: torch.Tensor | None = None
+        self.gate: torch.Tensor | None = None
+        self.folded = False
+
+    def take_pending(self, rows: int) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Called by the sparse MLA backend: hand over the merged CSR slots."""
+        if self.stage == 1:
+            raise RuntimeError(
+                "DSA multi-stream: attention ran before the indexer op; "
+                "the op order was changed."
+            )
+        pending = self.pending
+        if pending is None:
+            return None
+        self.pending = None
+        self.stage = 0
+        torch.cuda.current_stream().wait_event(self.ev_merge)
+        packed, indptr, n = pending
+        if n != rows:
+            return None
+        return packed, indptr
+
+
+def _ms_active(layer: "KimiK3DSAMultiStreamMLAWrapper") -> bool:
+    """Shape/mode-only decision: identical on every DCP rank."""
+    from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
+    from vllm.config import CUDAGraphMode
+    from vllm.forward_context import is_forward_context_available
+
+    comm = layer.ms_comm
+    ind = layer.indexer
+    if comm is None or BreakableCUDAGraphCapture.is_active():
+        return False
+    if not is_forward_context_available():
+        return False
+    ctx = get_forward_context()
+    if ctx.cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE:
+        return False
+    md = ctx.attn_metadata
+    if not isinstance(md, dict):
+        return False
+    im: Any = md.get(ind.k_cache.prefix)
+    mm: Any = md.get(layer.mla_attn.layer_name)
+    if im is None or mm is None:
+        return False
+    if im.num_prefills or not im.num_decodes:
+        return False
+    if mm.num_prefills or not mm.num_decode_tokens:
+        return False
+    rows = int(mm.num_decode_tokens)
+    if (
+        ind.dcp_scores is None
+        or rows > ind.dcp_scores.shape[0]
+        or rows > im.num_decode_tokens
+    ):
+        return False
+    if not comm.should_custom_ag(ind.dcp_scores[:rows].view(torch.int32)):
+        return False
+    layer.ms_state.rows = rows
+    return True
+
+
+def _akr_prologue_ctx(layer: "KimiK3DSAMultiStreamMLAWrapper", rows: int):
+    ind = layer.indexer
+    md = cast(dict[str, Any], get_forward_context().attn_metadata)
+    im = cast(DeepseekV32IndexerMetadata, md[ind.k_cache.prefix])
+    _, _, kv_cache, kv_slots = get_attention_context(layer.mla_attn.layer_name)
+    return (
+        rows,
+        im.block_table.shape[1] * 64 if im.block_table is not None else 0,
+        kv_cache,
+        kv_slots,
+        ind.k_cache.kv_cache,
+        im.slot_mapping,
+    )
+
+
+def _ms_fork(x: torch.Tensor, layer_name: str) -> torch.Tensor:
+    layer = _MS_LAYERS[layer_name]
+    st = layer.ms_state
+    st.stage = 0
+    st.pending = None
+    st.kv = None
+    st.reset_akr()
+    if _ms_active(layer):
+        ind = layer.indexer
+        aux = layer.aux_stream
+        rows = x.shape[0]
+        if layer.akr_pro:
+            st.akr_pro = akr_dsa.prologue_runtime_ok(
+                layer, *_akr_prologue_ctx(layer, rows)
+            )
+        if layer.akr_qg:
+            st.akr_qg = akr_dsa.qgather_runtime_ok(layer, rows)
+        if not st.akr_pro:
+            st.ev_fork.record()
+            with torch.cuda.stream(aux):
+                aux.wait_event(st.ev_fork)
+                ik = ind.k_index_norm(ind.wk_index(x)[0])
+                iv = ind.wv_index(x)[0]
+            st.kv = (ik, iv)
+        st.stage = 1
+    return x.new_empty(0)
+
+
+def _ms_fork_fake(x: torch.Tensor, layer_name: str) -> torch.Tensor:
+    return x.new_empty(0)
+
+
+def _ms_prologue(
+    qkv: torch.Tensor, token: torch.Tensor, layer_name: str
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    layer = _MS_LAYERS[layer_name]
+    st = layer.ms_state
+    if st.stage == 1 and st.akr_pro:
+        _, _, kv_cache, kv_slots = get_attention_context(layer.mla_attn.layer_name)
+        md = cast(dict[str, Any], get_forward_context().attn_metadata)
+        im = cast(DeepseekV32IndexerMetadata, md[layer.indexer.k_cache.prefix])
+        q_c, kv_c, idx_w = akr_dsa.prologue_a(
+            layer,
+            qkv,
+            kv_cache,
+            kv_slots,
+            layer.indexer.k_cache.kv_cache,
+            im.slot_mapping,
+        )
+        st.skip_kv_update = True
+        st.ev_q.record()
+        st.ev_q_done = True
+        return q_c, kv_c, idx_w
+    q_c = layer.q_a_layernorm(qkv[:, : layer.q_lora_rank])
+    kv_c = layer.kv_a_layernorm(
+        qkv[:, layer.q_lora_rank : layer.q_lora_rank + layer.kv_lora_rank]
+    )
+    return (
+        q_c,
+        kv_c,
+        qkv.new_empty(
+            (qkv.shape[0], layer.indexer.index_num_heads), dtype=torch.float32
+        ),
+    )
+
+
+def _ms_prologue_fake(
+    qkv: torch.Tensor, token: torch.Tensor, layer_name: str
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    layer = _MS_LAYERS[layer_name]
+    m = qkv.shape[0]
+    return (
+        qkv.new_empty((m, layer.q_lora_rank)),
+        qkv.new_empty((m, layer.kv_lora_rank)),
+        qkv.new_empty((m, layer.indexer.index_num_heads), dtype=torch.float32),
+    )
+
+
+def _ms_q(
+    q_c: torch.Tensor, token: torch.Tensor, layer_name: str
+) -> tuple[torch.Tensor, torch.Tensor]:
+    layer = _MS_LAYERS[layer_name]
+    st = layer.ms_state
+    if st.stage == 1 and st.akr_qg:
+        if not st.ev_q_done:
+            st.ev_q.record()
+            st.ev_q_done = True
+        st.q_lat = akr_dsa.qgather(layer, q_c)
+        st.ev_qg.record()
+        q = q_c.new_empty((q_c.shape[0], layer.num_heads, layer.qk_head_dim))
+    else:
+        q = layer.q_b_proj(q_c)[0].view(-1, layer.num_heads, layer.qk_head_dim)
+    return q, q_c.new_empty(0)
+
+
+def _ms_q_fake(
+    q_c: torch.Tensor, token: torch.Tensor, layer_name: str
+) -> tuple[torch.Tensor, torch.Tensor]:
+    layer = _MS_LAYERS[layer_name]
+    return (
+        q_c.new_empty((q_c.shape[0], layer.num_heads, layer.qk_head_dim)),
+        q_c.new_empty(0),
+    )
+
+
+def _ms_indexer(
+    x: torch.Tensor,
+    q_c: torch.Tensor,
+    token: torch.Tensor,
+    layer_name: str,
+    idx_w: torch.Tensor,
+    q_token: torch.Tensor,
+) -> torch.Tensor:
+    layer = _MS_LAYERS[layer_name]
+    st = layer.ms_state
+    ind = layer.indexer
+    if st.stage != 1:
+        ind(x, q_c)
+        st.joined = True
+        return layer.g_proj(x)[0]
+    from vllm.v1.attention.backends.mla import rocm_aiter_mla_sparse as be
+
+    if st.akr_pro:
+        ik = iv = None
+    else:
+        assert st.kv is not None
+        ik, iv = st.kv
+    st.kv = None
+    rows = st.rows
+    dcp = get_dcp_group()
+    topk = ind.topk_indices_buffer
+    scores = ind.dcp_scores
+    _, _, kv_cache, _ = get_attention_context(layer.mla_attn.layer_name)
+    md = cast(dict[str, Any], get_forward_context().attn_metadata)
+    mm = md[layer.mla_attn.layer_name]
+    _, block_stride_rows = flat_kv_row_view(kv_cache, mm.block_size)
+    width = dcp.world_size * topk.shape[1]
+
+    def merge_inputs():
+        ends = be._score_widths.get((scores.device, width))
+        if ends is None or ends.numel() < rows:
+            be._score_widths[(scores.device, width)] = torch.full(
+                (max(rows, 1024),), width, dtype=torch.int32, device=scores.device
+            )
+        token_pages = getattr(mm, "_dcp_token_pages", None)
+        if token_pages is None or token_pages.shape[0] != rows:
+            token_pages = mm.block_table[mm.req_id_per_token[:rows]]
+            mm._dcp_token_pages = token_pages
+        return token_pages
+
+    aux = layer.aux_stream
+    token_pages = None
+    if not st.ev_q_done:
+        token_pages = merge_inputs()
+        st.ev_q.record()
+    with torch.cuda.stream(aux):
+        aux.wait_event(st.ev_q)
+        if token_pages is None:
+            token_pages = merge_inputs()
+        index_q = ind.wq_index(q_c)[0].view(-1, ind.index_num_heads, ind.index_head_dim)
+        if st.akr_pro:
+            q_payload, q_scales = akr_dsa.prologue_b(
+                layer, index_q, topk, ind.k_cache.kv_cache
+            )
+            prepped: dict[str, Any] = dict(
+                q_payload=q_payload, q_scales=q_scales, q_weights=idx_w
+            )
+            ik = iv = index_q
+        else:
+            prepped = {}
+        assert ik is not None and iv is not None
+        _fp4_indexer(
+            index_q,
+            ik,
+            iv,
+            ind.k_cache.kv_cache,
+            topk,
+            ind.k_cache.prefix,
+            ind.max_model_len,
+            dcp.rank_in_group,
+            dcp.world_size,
+            ind.cp_interleave,
+            ind.indexer_weight_scale * ind.index_softmax_scale,
+            scores,
+            **prepped,
+        )
+        if st.q_lat is not None:
+            aux.wait_event(st.ev_qg)
+        merged = akr_dsa.gather_merge(
+            scores[:rows], topk[:rows], token_pages, mm.block_size, block_stride_rows
+        )
+        if merged is not None:
+            packed, indptr = merged
+        else:
+            gathered = layer.ms_comm.custom_all_gather(
+                scores[:rows].view(torch.int32), dim=1
+            ).view(torch.float32)
+            packed, indptr = be.merge_dcp_scores(
+                gathered,
+                topk[:rows],
+                token_pages,
+                dcp.rank_in_group,
+                dcp.world_size,
+                mm.block_size,
+                block_stride_rows,
+            )
+        st.ev_merge.record()
+        gate = layer.g_proj(x)[0]
+        st.ev_done.record()
+    st.gate = gate
+    st.pending = (packed, indptr, rows)
+    st.stage = 2
+    st.joined = False
+    logger.info_once(
+        "VLLM_ROCM_DSA_MULTISTREAM: DSA indexer + DCP score all-gather/merge "
+        "+ gate run on the aux stream (decode, %d rows).",
+        rows,
+    )
+    return gate
+
+
+def _ms_indexer_fake(
+    x: torch.Tensor,
+    q_c: torch.Tensor,
+    token: torch.Tensor,
+    layer_name: str,
+    idx_w: torch.Tensor,
+    q_token: torch.Tensor,
+) -> torch.Tensor:
+    g_proj = _MS_LAYERS[layer_name].g_proj
+    return x.new_empty((x.shape[0], g_proj.output_size_per_partition))
+
+
+@triton.jit
+def _gate_mul_kernel(a_ptr, g_ptr, out_ptr, n, BLOCK: tl.constexpr):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n
+    a = tl.load(a_ptr + offs, mask, other=0).to(tl.float32)
+    g = tl.load(g_ptr + offs, mask, other=0).to(tl.float32)
+    out = a * tl.sigmoid(g)
+    tl.store(out_ptr + offs, out.to(out_ptr.dtype.element_ty), mask)
+
+
+def _ms_join(
+    attn_out: torch.Tensor,
+    gate: torch.Tensor,
+    x: torch.Tensor,
+    q_c: torch.Tensor,
+    idx_w: torch.Tensor,
+    layer_name: str,
+) -> None:
+    st = _MS_LAYERS[layer_name].ms_state
+    if not st.joined:
+        torch.cuda.current_stream().wait_event(st.ev_done)
+        st.joined = True
+    if st.stage == 2:
+        st.pending = None
+        st.stage = 0
+    st.gate = None
+    if st.folded:
+        st.folded = False
+        return
+    n = attn_out.numel()
+    if n:
+        if attn_out.is_contiguous() and gate.is_contiguous():
+            _gate_mul_kernel[(triton.cdiv(n, 1024),)](
+                attn_out, gate, attn_out, n, BLOCK=1024
+            )
+        else:
+            attn_out.copy_(
+                (attn_out.float() * gate.float().sigmoid()).to(attn_out.dtype)
+            )
+
+
+def _ms_join_fake(
+    attn_out: torch.Tensor,
+    gate: torch.Tensor,
+    x: torch.Tensor,
+    q_c: torch.Tensor,
+    idx_w: torch.Tensor,
+    layer_name: str,
+) -> None:
+    return None
+
+
+direct_register_custom_op(
+    op_name="kimi_dsa_ms_fork", op_func=_ms_fork, fake_impl=_ms_fork_fake
+)
+direct_register_custom_op(
+    op_name="kimi_dsa_ms_prologue",
+    op_func=_ms_prologue,
+    fake_impl=_ms_prologue_fake,
+)
+direct_register_custom_op(op_name="kimi_dsa_ms_q", op_func=_ms_q, fake_impl=_ms_q_fake)
+direct_register_custom_op(
+    op_name="kimi_dsa_ms_indexer", op_func=_ms_indexer, fake_impl=_ms_indexer_fake
+)
+direct_register_custom_op(
+    op_name="kimi_dsa_ms_join",
+    op_func=_ms_join,
+    mutates_args=["attn_out"],
+    fake_impl=_ms_join_fake,
+)
+
+
+class KimiK3DSAMultiStreamMLAWrapper(MultiHeadLatentAttentionWrapper):
+    """MLA wrapper whose decode runs the DSA indexer chain on the aux stream."""
+
+    q_lora_rank: int
+    fused_qkv_a_proj: Any
+    indexer: Any
+    q_a_layernorm: Any
+    q_b_proj: Any
+    g_proj: Any
+
+    def __init__(self, *args, ms_comm=None, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        assert self.q_lora_rank is not None and self.g_proj is not None
+        assert self.rotary_emb is None and not self.dcp_q_replicate
+        assert not self.skip_topk
+        self.ms_comm = ms_comm
+        self.ms_state = _MSState()
+        self._aux_stream: torch.cuda.Stream | None = None
+        name = self.mla_attn.layer_name
+        _MS_LAYERS[name] = self
+        self.ms_name = name
+        self.akr_w: akr_dsa.LayerWeights | None = None
+        self.akr_pro = akr_dsa.prologue_static_ok(self)
+        self.akr_qg = akr_dsa.qgather_static_ok(self)
+        mla_any: Any = self.mla_attn
+        mla_any._akr_ms_state = self.ms_state
+
+    @property
+    def aux_stream(self) -> torch.cuda.Stream:
+        if self._aux_stream is None:
+            from vllm.utils.torch_utils import aux_stream
+
+            self._aux_stream = aux_stream()
+        assert self._aux_stream is not None
+        return self._aux_stream
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        llama_4_scaling: torch.Tensor | None = None,
+        skip_o_proj: bool = False,
+    ) -> torch.Tensor:
+        assert llama_4_scaling is None
+        name = self.ms_name
+        token = torch.ops.vllm.kimi_dsa_ms_fork(hidden_states, name)
+        qkv_lora = self.fused_qkv_a_proj(hidden_states)[0]
+        q_end = self.q_lora_rank
+        kv_end = q_end + self.kv_lora_rank
+        if self.akr_pro:
+            q_c, kv_c_normed, idx_w = torch.ops.vllm.kimi_dsa_ms_prologue(
+                qkv_lora, token, name
+            )
+            k_pe = qkv_lora[:, kv_end : kv_end + self.qk_rope_head_dim]
+        else:
+            q_c, kv_lora = qkv_lora.split(
+                [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim], dim=-1
+            )
+            q_c = self.q_a_layernorm(q_c)
+            kv_c, k_pe = kv_lora.split(
+                [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
+            )
+            kv_c_normed = self.kv_a_layernorm(kv_c)
+            idx_w = token
+        k_pe = k_pe.unsqueeze(1)
+        q_token = token
+        if self.akr_qg:
+            q, q_token = torch.ops.vllm.kimi_dsa_ms_q(q_c, token, name)
+        gate = torch.ops.vllm.kimi_dsa_ms_indexer(
+            hidden_states, q_c, token, name, idx_w, q_token
+        )
+        self.mla_attn.impl.record_logical_topk_ready()  # type: ignore[attr-defined]
+        if not self.akr_qg:
+            q = self.q_b_proj(q_c)[0].view(-1, self.num_heads, self.qk_head_dim)
+        attn_out = self.mla_attn(
+            q,
+            kv_c_normed,
+            k_pe,
+            output_shape=(hidden_states.shape[0], self.num_heads * self.v_head_dim),
+        )
+        torch.ops.vllm.kimi_dsa_ms_join(attn_out, gate, hidden_states, q_c, idx_w, name)
+        if skip_o_proj:
+            return attn_out
+        return self.o_proj(attn_out)[0]
+
+
+def _akr_post_load(w: MultiHeadLatentAttentionWrapper) -> None:
+    """amd_kernels weights of one DSA layer and the compile-only warm-up."""
+    if not any(akr_dsa.on(name) for name in akr_dsa.SWITCHES):
+        return
+    w_any: Any = w
+    lw = akr_dsa.build_weights(w)
+    w_any.akr_w = lw
+    if lw.w_uv_t is not None:
+        w_any.mla_attn.akr_w_uv_t = lw.w_uv_t
+    akr_dsa.warm_up(w, lw)
 
 
 class KimiK3DSAAttention(nn.Module):
@@ -620,6 +1916,7 @@ class KimiK3DSAAttention(nn.Module):
         prefix: str = "",
         reduce_results: bool = True,
         topk_indices_buffer: torch.Tensor | None = None,
+        dcp_scores_buffer: torch.Tensor | None = None,
     ) -> None:
         super().__init__()
         if config.dsa_config is None:
@@ -768,6 +2065,7 @@ class KimiK3DSAAttention(nn.Module):
             cache_config=cache_config,
             quant_config=quant_config,
             topk_indices_buffer=self.topk_indices_buffer,
+            dcp_scores_buffer=dcp_scores_buffer,
             prefix=f"{prefix}.dsa_indexer",
         )
 
@@ -797,10 +2095,26 @@ class KimiK3DSAAttention(nn.Module):
             is_sparse=True,
             topk_indices_buffer=self.topk_indices_buffer,
         )
-        # The plain wrapper, not the AMD KimiK3MultiHeadLatentAttentionWrapper:
-        # its fused decode Q-prep path writes dense 576-wide rows, which the
-        # 656-byte fp8_ds_mla records cannot take.
-        self.mla_attn = MultiHeadLatentAttentionWrapper(
+        # Thin wrapper subclass (not KimiK3MultiHeadLatentAttentionWrapper,
+        # whose fused decode Q-prep writes dense 576-wide rows incompatible
+        # with 656-byte fp8_ds_mla records). Uses the multi-stream wrapper when
+        # VLLM_ROCM_DSA_MULTISTREAM is enabled with DCP + MXFP4; otherwise keeps
+        # the 4-proj fused BF16 GEMM wrapper.
+        wrapper_cls: type[MultiHeadLatentAttentionWrapper] = _KimiK3DSAMLAWrapper
+        wrapper_kwargs: dict[str, Any] = {}
+        if (
+            envs.VLLM_ROCM_DSA_MULTISTREAM
+            and self.dsa_indexer.use_fp4
+            and self.dsa_indexer.dcp_scores is not None
+            and self.q_lora_rank is not None
+            and hasattr(self, "g_proj")
+        ):
+            ms_comm = _dsa_ms_comm(*self.dsa_indexer.dcp_scores.shape)
+            if ms_comm is not None:
+                wrapper_cls = KimiK3DSAMultiStreamMLAWrapper
+                wrapper_kwargs = {"ms_comm": ms_comm}
+        akr_dsa.init_comms(self)
+        self.mla_attn = wrapper_cls(
             self.hidden_size,
             self.num_local_heads,
             self.scaling,
@@ -813,7 +2127,23 @@ class KimiK3DSAAttention(nn.Module):
             cache_config,
             quant_config,
             prefix,
+            **wrapper_kwargs,
         )
+        mla_inner: Any = self.mla_attn.mla_attn
+        if isinstance(self.mla_attn, KimiK3DSAMultiStreamMLAWrapper):
+            mla_inner.impl._dsa_ms_state = self.mla_attn.ms_state
+        mla_inner.impl._akr_dsa = akr_dsa
+        mla_inner._akr_post_load = functools.partial(_akr_post_load, self.mla_attn)
+        self.dsa_indexer._mla_layer_name = self.mla_attn.mla_attn.layer_name
+
+    def cudagraph_warmup_breakpoints(self) -> tuple[int, ...]:
+        """Dispatch cutoffs across akr_dsa / FlyDSL sparse MLA row bands."""
+        pts: set[int] = {akr_dsa.MAX_ROWS_SPARSE}
+        for lo, hi in akr_dsa.FLYDSL_SPARSE_ROWS:
+            if lo > 1:
+                pts.add(lo - 1)
+            pts.add(hi)
+        return tuple(sorted(pts))
 
     def get_input_quant_key(self) -> None:
         # The generic MLA wrapper also feeds these activations to the gate.

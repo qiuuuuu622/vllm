@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import typing
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
+from contextlib import nullcontext
+from dataclasses import replace
 from functools import partial
 from itertools import islice
 
@@ -10,21 +12,33 @@ import torch
 import torch.nn as nn
 
 import vllm.envs as envs
-from vllm.config import VllmConfig
+from vllm.compilation.breakable_cudagraph import (
+    BreakableCUDAGraphCapture,
+    eager_break_during_capture,
+)
+from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.config.kernel import MEGA_MOE_BACKENDS, NATIVE_MEGA_MOE_BACKENDS
+from vllm.config.kv_transfer import dsv41_encoder_only_boundary_layer
 from vllm.distributed import (
     get_pcp_group,
     get_pp_group,
     get_tensor_model_parallel_world_size,
     get_tp_group,
+    tensor_model_parallel_all_reduce,
+)
+from vllm.distributed.parallel_state import (
+    GroupCoordinator,
+    get_token_parallel_group,
 )
 from vllm.distributed.utils import get_pp_indices
 from vllm.forward_context import (
     get_forward_context,
     in_piecewise_cudagraph,
     is_forward_context_available,
+    override_forward_context,
 )
 from vllm.logger import init_logger
+from vllm.model_executor.kernels.linear.decode_gemv import SM12X_DECODE_GEMV
 from vllm.model_executor.kernels.mhc.tilelang import (
     mhc_post_tilelang,
     mhc_pre_delayed_tilelang,
@@ -40,11 +54,18 @@ from vllm.model_executor.layers.fused_moe.experts.trtllm_mxfp4_moe import (
 from vllm.model_executor.layers.fused_moe.moe_output import (
     MoEOutput,
     UnfinalizedMoEOutput,
+    finalize_moe_output,
 )
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import _unpack
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kMxfp8Dynamic,
+    kNvfp4Dynamic,
+    kNvfp4DynamicToken,
+)
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -52,6 +73,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 from vllm.model_executor.model_loader.weight_utils import (
     default_weight_loader,
     drop_checkpoint_cache,
+    drop_checkpoint_cache_if_needed,
 )
 from vllm.model_executor.models.interfaces import (
     EagleModelMixin,
@@ -68,6 +90,7 @@ from vllm.model_executor.models.utils import (
     make_layers,
     maybe_prefix,
 )
+from vllm.model_executor.utils import is_weights_pre_processed
 from vllm.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_padding_mask,
@@ -85,7 +108,18 @@ from vllm.models.deepseek_v4.nvidia.model import (
 from vllm.models.deepseek_v4.nvidia.model import (
     DeepseekV4MoE as DeepseekV4MoEBase,
 )
-from vllm.models.deepseek_v41.attention import DeepseekV4Attention
+from vllm.models.deepseek_v41.attention import (
+    DeepseekV4Attention,
+    DeepseekV4GlobalCacheWriter,
+)
+from vllm.models.deepseek_v41.boundary_cache import (
+    BoundarySkipBatch,
+    DeepseekV4BoundaryCache,
+    DeepseekV4BoundaryCacheMetadata,
+)
+from vllm.models.deepseek_v41.common.ops.packed_all_gather import (
+    all_gather_coalesced_rows,
+)
 from vllm.models.deepseek_v41.decoder_replay_layers import DecoderReplayLayers
 from vllm.models.deepseek_v41.nvidia.flash_mla_mega_attn import (
     DeepseekV4MegaAttnAttention,
@@ -95,11 +129,40 @@ from vllm.models.deepseek_v41.nvidia.flashinfer_sparse import (
     DeepseekV4FlashInferSM120Attention,
 )
 from vllm.models.deepseek_v41.nvidia.flashmla import DeepseekV4FlashMLAAttention
+from vllm.models.deepseek_v41.nvidia.ops.mxfp8_row_gather import (
+    gathers_on_ring,
+    pack_rows,
+    quantize_mxfp8_rows,
+    unpack_rows,
+)
+from vllm.models.deepseek_v41.nvidia.ops.nvfp4_row_gather import (
+    gathers_on_ring as nvfp4_gathers_on_ring,
+)
+from vllm.models.deepseek_v41.nvidia.ops.nvfp4_row_gather import (
+    pack_rows as pack_nvfp4_rows,
+)
+from vllm.models.deepseek_v41.nvidia.ops.nvfp4_row_gather import (
+    pack_token_rows as pack_nvfp4_token_rows,
+)
+from vllm.models.deepseek_v41.nvidia.ops.nvfp4_row_gather import (
+    unpack_rows as unpack_nvfp4_rows,
+)
+from vllm.models.deepseek_v41.nvidia.ops.nvfp4_row_gather import (
+    unpack_token_rows as unpack_nvfp4_token_rows,
+)
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
-from vllm.utils.math_utils import cdiv
+from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
-from vllm.v1.worker.ubatching import dbo_current_ubatch_id
+from vllm.v1.worker.ubatching import (
+    dbo_comm_handoff,
+    dbo_current_ubatch_id,
+    dbo_current_ubatch_token_offset,
+    dbo_enabled,
+    dbo_handoff_slot,
+    dbo_in_handoff_slot,
+    dbo_should_serialize_comm,
+)
 
 from ..common.engram import (
     Engram,
@@ -110,11 +173,13 @@ from ..common.engram import (
     gather_engram_hashes,
 )
 from ..common.mm_preprocess import IMAGE_SENTINEL_BASE_ID, image_sentinel_mask
+from .dspark_checkpoint import is_dspark_checkpoint_weight, shared_dspark_checkpoint
 from .ops.mhc import (
     MHC_OVERLAP_MAX_TOKENS,
     ampere_mhc_max_tokens,
     ampere_projection_splits,
     boundary_all_reduce,
+    defers_every_moe_finalize,
     hc_expand,
     init_ampere_all_reduce,
     init_mhc_all_reduce,
@@ -123,6 +188,7 @@ from .ops.mhc import (
     mhc_pre_delayed_ampere,
     mhc_pre_delayed_overlap,
     mhc_shifted_post_pre,
+    moe_all_reduce,
     prepare_ampere_mhc,
     supports_ampere_all_reduce,
     supports_ampere_mhc_overlap,
@@ -131,7 +197,7 @@ from .ops.mhc import (
     use_ampere_mhc,
 )
 from .pipeline import PipelineBoundary, PipelineRelay, get_pipeline_boundaries
-from .quantization import DeferringMarlinExperts
+from .quantization import DeferringHummingExperts, DeferringMarlinExperts
 from .specialized_decode import records_decode_metadata, specialized_decode_config
 from .specialized_decode.ampere import is_ampere
 from .specialized_decode.hopper import is_hopper
@@ -139,6 +205,7 @@ from .specialized_decode.hopper import is_hopper
 if typing.TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
 
+    from .ops.routing_front import RoutingFront
     from .specialized_decode.runtime.decode import DecodeStep, SpecializedDecode
 
 logger = init_logger(__name__)
@@ -151,6 +218,7 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
         prefix: str = "",
         use_sequence_parallel: bool = False,
         reduce_results: bool = True,
+        gate_outside_runner: bool = False,
     ):
         config = vllm_config.model_config.hf_config
         n_routed_experts = config.n_routed_experts
@@ -171,14 +239,93 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
             num_hash_layers=0,
             reduce_results=reduce_results,
             image_sentinel_lo=IMAGE_SENTINEL_BASE_ID,
+            gate_outside_runner=gate_outside_runner,
+        )
+        self.routing_front: RoutingFront | None = None
+        if (
+            current_platform.is_cuda()
+            and current_platform.is_device_capability_family(120)
+            and not self.use_native_mega_moe
+        ):
+            from .ops import routing_front
+
+            self.routing_front = routing_front.RoutingFront()
+            self.experts.routing_front = self.routing_front
+        self.max_num_batched_tokens = (
+            vllm_config.scheduler_config.max_num_batched_tokens
+        )
+        # Whether the layer's own tail finalizes the open output (see
+        # `defer_finalize`).
+        self.finalize_in_layer = False
+        # Whether the experts take the token-parallel gather's quantized rows
+        # (see `take_mxfp8_rows`).
+        self.takes_mxfp8_rows = False
+        self.takes_nvfp4_rows = False
+        self.takes_nvfp4_token_rows = False
+        self._nvfp4_shared_mxfp8 = False
+
+    def _nvfp4_a1_gscale(self) -> torch.Tensor | None:
+        routed = getattr(self.experts, "routed_experts", None)
+        qcfg = getattr(getattr(routed, "quant_method", None), "moe_quant_config", None)
+        a1_gscale = getattr(qcfg, "a1_gscale", None)
+        if isinstance(a1_gscale, torch.Tensor) and a1_gscale.numel() > 0:
+            return a1_gscale.reshape(-1)[:1]
+        return None
+
+    def _routed_accepts_strided_nvfp4(self, num_tokens: int) -> bool:
+        routed = getattr(self.experts, "routed_experts", None)
+        moe_kernel = getattr(getattr(routed, "quant_method", None), "moe_kernel", None)
+        fused_experts = getattr(moe_kernel, "fused_experts", None)
+        uses_scatter = getattr(fused_experts, "uses_scatter_input", None)
+        return bool(uses_scatter(num_tokens)) if callable(uses_scatter) else False
+
+    def take_mxfp8_rows(self) -> None:
+        """Hand the token-parallel gather's packed quantized rows to the
+        experts as they are, once loaded:
+        - `kMxfp8Dynamic` routed experts (MXFP4/NVFP4 W4A8 Humming) + b12x
+          MXFP8 shared expert take MXFP8 rows directly (`mxfp8_row_gather`).
+        - `kNvfp4Dynamic` routed experts (`FlashInferCuteDSLSm12xExperts`) with
+          a shared `a1_gscale`, or `kNvfp4DynamicToken` routed experts (SM120
+          Humming NVFP4 W4A4 `DeferringHummingExperts`/`HummingIndexedExperts`),
+          take 4-bit NVFP4 rows (`nvfp4_row_gather`) and reconstruct MXFP8 (for
+          b12x shared expert) or BF16 in the unpack pass.
+        Otherwise the gather keeps BF16 rows."""
+        from vllm.model_executor.kernels.linear.mxfp8.b12x import (
+            B12xMxfp8LinearKernel,
         )
 
-    def defer_finalize(self) -> None:
-        """Leave the routed top-k reduction to the next fused all-reduce + mHC.
+        gate_up = getattr(self.shared_experts, "gate_up_proj", None)
+        kernel = getattr(getattr(gate_up, "quant_method", None), "kernel", None)
+        routed_key = getattr(self.experts, "routed_input_quant_key", None)
+        shared_is_b12x_mxfp8 = type(kernel) is B12xMxfp8LinearKernel
+        self.takes_mxfp8_rows = routed_key == kMxfp8Dynamic and shared_is_b12x_mxfp8
+        self.takes_nvfp4_rows = (
+            not self.takes_mxfp8_rows
+            and routed_key == kNvfp4Dynamic
+            and self._nvfp4_a1_gscale() is not None
+        )
+        self.takes_nvfp4_token_rows = (
+            not self.takes_mxfp8_rows
+            and not self.takes_nvfp4_rows
+            and routed_key == kNvfp4DynamicToken
+        )
+        self._nvfp4_shared_mxfp8 = (
+            self.takes_nvfp4_rows or self.takes_nvfp4_token_rows
+        ) and shared_is_b12x_mxfp8
+        if self.takes_mxfp8_rows or self._nvfp4_shared_mxfp8:
+            assert gate_up is not None
+            gate_up.prequantized_input = True
 
-        Only experts that can stop after GEMM2 defer: the modular TRTLLM MXFP4
-        experts (SM100) and the SM80 and SM90 Marlin experts. The fused kernel
-        takes as many tokens as its boundaries do.
+    def defer_finalize(self, finalize_in_layer: bool = False) -> None:
+        """Leave the routed top-k reduction and the shared-expert add open.
+
+        The next layer's first mHC boundary finalizes them with its all-reduce;
+        with `finalize_in_layer`, the layer's own tail does (`moe_all_reduce`,
+        or `finalize_moe_output` before a reduce-scatter). Only experts that
+        can stop after GEMM2 defer: the modular TRTLLM MXFP4 experts (SM100),
+        the SM80 and SM90 Marlin experts and the SM12x Humming experts. On
+        SM12x the consumers take any number of rows; elsewhere the fused
+        kernel takes as many tokens as its boundaries do.
         """
         moe_config = self.experts.moe_config
         experts_cls = getattr(
@@ -190,15 +337,21 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
                 TrtLlmMxfp4ExpertsModular,
                 TrtLlmMxfp4Mxfp8ExpertsModular,
                 DeferringMarlinExperts,
+                DeferringHummingExperts,
             )
             and self.experts.routed_scaling_factor == 1.0
         ):
-            max_num_tokens = mhc_all_reduce_max_tokens()
+            max_num_tokens = (
+                self.max_num_batched_tokens
+                if defers_every_moe_finalize()
+                else mhc_all_reduce_max_tokens()
+            )
             moe_config.defer_moe_finalize(max_num_tokens)
+            self.finalize_in_layer = finalize_in_layer
             if moe_config.use_deferred_moe_finalize:
                 logger.info_once(
-                    "DSV4.1 mHC: MoE top-k finalize fused into the all-reduce for "
-                    "up to %d tokens.",
+                    "DSV4.1: MoE top-k finalize and shared add left to the "
+                    "consumer for up to %d tokens.",
                     max_num_tokens,
                 )
 
@@ -208,14 +361,322 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
             and self.experts.moe_config.should_defer_moe_finalize(num_tokens)
         )
 
+    def _can_pad_token_parallel_output(self) -> bool:
+        return (
+            not getattr(self, "use_native_mega_moe", False)
+            and hasattr(self.experts, "supports_padded_output_rows")
+            and self.experts.supports_padded_output_rows()
+        )
+
+    def forward_token_parallel(
+        self,
+        x: torch.Tensor,
+        num_tokens: int,
+        input_ids: torch.Tensor | None,
+        mega_gate_metadata: MegaGateRoutingMetadata | None = None,
+        *,
+        output_row_multiple: int = 1,
+    ) -> torch.Tensor | MoEOutput:
+        """The TP-partial MoE output of all `num_tokens` rows of a token-parallel
+        layer from this rank's rows `x`, open where the experts defer their
+        finalize. When the gather runs on the DMA ring, the rows are routed
+        here and travel packed with their top-k as MXFP8 (`mxfp8_row_gather`)
+        or NVFP4 (`nvfp4_row_gather`), which the experts take directly.
+
+        When `output_row_multiple > 1` and the backend supports row-aligned
+        outputs, trailing rows `[num_tokens:round_up(num_tokens, output_row_multiple)]`
+        are zero-padded in place so downstream `sp_reduce_scatter` skips `F.pad`."""
+        top_k = self.experts.router.top_k
+        front = self.routing_front
+        can_route_locally = (
+            self.gate_outside_runner
+            and front is not None
+            and front.takes_given(self.experts)
+        )
+        pad_output = (
+            output_row_multiple > 1
+            and num_tokens % output_row_multiple != 0
+            and not torch.compiler.is_compiling()
+            and not self.defers_finalize(num_tokens)
+            and self._can_pad_token_parallel_output()
+        )
+        padded_m = (
+            round_up(num_tokens, output_row_multiple) if pad_output else num_tokens
+        )
+        gather_mode: str | None = None
+        if can_route_locally:
+            if self.takes_mxfp8_rows and gathers_on_ring(x, top_k):
+                gather_mode = "mxfp8"
+            elif self.takes_nvfp4_rows and nvfp4_gathers_on_ring(x, top_k):
+                gather_mode = "nvfp4"
+            elif self.takes_nvfp4_token_rows and nvfp4_gathers_on_ring(
+                x, top_k, per_token_scale=True
+            ):
+                gather_mode = "nvfp4_token"
+        if gather_mode is None:
+            gathered = sp_all_gather(x)
+            hidden_states = gathered[:num_tokens]
+            if self.defers_finalize(num_tokens):
+                return self.forward_unfinalized(hidden_states, input_ids)
+            if pad_output:
+                if (
+                    getattr(self.gate, "tid2eid", None) is not None
+                    and input_ids is None
+                ):
+                    raise ValueError("DeepSeek V4 hash MoE routing requires input_ids.")
+                if (
+                    getattr(self.gate, "bias_vl", None) is not None
+                    and input_ids is None
+                ):
+                    raise ValueError(
+                        "DeepSeek V4 vision MoE routing requires input_ids."
+                    )
+                shared_in = (
+                    gathered
+                    if getattr(self, "shared_experts", None) is not None
+                    and gathered.shape[0] == padded_m
+                    else None
+                )
+                return self._forward_fused_moe(
+                    hidden_states,
+                    input_ids,
+                    shared_experts_input=shared_in,
+                    output_row_multiple=output_row_multiple,
+                )
+            return self(hidden_states, input_ids, mega_gate_metadata)
+        assert front is not None
+        logger.info_once(
+            "DSV4.1 token-parallel MoE: rows routed locally and gathered as %s "
+            "with their top-k on the DMA ring.",
+            gather_mode.upper(),
+        )
+        router_logits, _ = self.gate(x)
+        # The router reads the padding mask from the forward context; hand it
+        # this rank's rows of it.
+        forward_context = (
+            get_forward_context()
+            if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available()
+            else None
+        )
+        is_padding = None if forward_context is None else forward_context.is_padding
+        if (
+            forward_context is not None
+            and is_padding is not None
+            and is_padding.shape[0] >= num_tokens
+        ):
+            forward_context.is_padding = sp_shard(is_padding[:num_tokens])
+        try:
+            topk_weights, topk_ids = self.experts.router.select_experts(
+                hidden_states=x,
+                router_logits=router_logits,
+                topk_indices_dtype=torch.int32,
+                input_ids=None if input_ids is None else sp_shard(input_ids),
+            )
+        finally:
+            if forward_context is not None:
+                forward_context.is_padding = is_padding
+        if gather_mode == "mxfp8":
+            packed = pack_rows(x, topk_weights, topk_ids)
+            gathered = sp_all_gather(packed)
+            unpack_count = (
+                padded_m
+                if pad_output
+                and getattr(self, "shared_experts", None) is not None
+                and gathered.shape[0] == padded_m
+                else num_tokens
+            )
+            codes, scales, topk_weights, topk_ids = unpack_rows(
+                gathered[:unpack_count], x.shape[1], topk_ids.shape[1]
+            )
+            shared_rows: torch.Tensor | QuantizedActivation | None = None
+            if unpack_count > num_tokens:
+                shared_rows = QuantizedActivation(
+                    codes, scales, x.dtype, codes.shape, kMxfp8Dynamic
+                )
+                codes = codes[:num_tokens]
+                scales = scales[:num_tokens]
+                topk_weights = topk_weights[:num_tokens]
+                topk_ids = topk_ids[:num_tokens]
+            rows = QuantizedActivation(
+                codes, scales, x.dtype, codes.shape, kMxfp8Dynamic
+            )
+        else:
+            shared_format: typing.Literal["none", "mxfp8", "bf16"] = (
+                "none"
+                if self.shared_experts is None
+                else ("mxfp8" if self._nvfp4_shared_mxfp8 else "bf16")
+            )
+            if gather_mode == "nvfp4_token":
+                packed = pack_nvfp4_token_rows(x, topk_weights, topk_ids)
+                gathered = sp_all_gather(packed)
+                unpack_count = (
+                    padded_m
+                    if pad_output
+                    and self.shared_experts is not None
+                    and gathered.shape[0] == padded_m
+                    else num_tokens
+                )
+                codes, scales, token_scales, topk_weights, topk_ids, shared = (
+                    unpack_nvfp4_token_rows(
+                        gathered[:unpack_count],
+                        x.shape[1],
+                        topk_ids.shape[1],
+                        shared_format=shared_format,
+                    )
+                )
+                if unpack_count > num_tokens:
+                    codes = codes[:num_tokens]
+                    scales = scales[:num_tokens]
+                    token_scales = token_scales[:num_tokens]
+                    topk_weights = topk_weights[:num_tokens]
+                    topk_ids = topk_ids[:num_tokens]
+                rows = QuantizedActivation(
+                    codes,
+                    scales,
+                    x.dtype,
+                    torch.Size((codes.shape[0], x.shape[1])),
+                    kNvfp4DynamicToken,
+                    scale2=token_scales,
+                )
+            else:
+                a1_gscale = self._nvfp4_a1_gscale()
+                assert a1_gscale is not None
+                packed = pack_nvfp4_rows(x, a1_gscale, topk_weights, topk_ids)
+                gathered = sp_all_gather(packed)
+                unpack_count = (
+                    padded_m
+                    if pad_output
+                    and self.shared_experts is not None
+                    and gathered.shape[0] == padded_m
+                    else num_tokens
+                )
+                codes, scales, topk_weights, topk_ids, shared = unpack_nvfp4_rows(
+                    gathered[:unpack_count],
+                    x.shape[1],
+                    topk_ids.shape[1],
+                    a1_gscale,
+                    shared_format=shared_format,
+                    zero_copy_routed=self._routed_accepts_strided_nvfp4(num_tokens),
+                )
+                if unpack_count > num_tokens:
+                    codes = codes[:num_tokens]
+                    scales = scales[:num_tokens]
+                    topk_weights = topk_weights[:num_tokens]
+                    topk_ids = topk_ids[:num_tokens]
+                rows = QuantizedActivation(
+                    codes,
+                    scales,
+                    x.dtype,
+                    torch.Size((codes.shape[0], x.shape[1])),
+                    kNvfp4Dynamic,
+                )
+            if isinstance(shared, tuple):
+                shared_codes, shared_scales = shared
+                shared_rows = QuantizedActivation(
+                    shared_codes,
+                    shared_scales,
+                    x.dtype,
+                    shared_codes.shape,
+                    kMxfp8Dynamic,
+                )
+            else:
+                shared_rows = shared
+        with front.given(topk_weights, topk_ids):
+            if self.defers_finalize(num_tokens):
+                return self.forward_unfinalized(
+                    rows,
+                    input_ids,
+                    router_logits=topk_weights,
+                    shared_experts_input=shared_rows,
+                )
+            extra_kwargs: dict[str, typing.Any] = {}
+            if pad_output:
+                extra_kwargs["output_row_multiple"] = output_row_multiple
+            return self.experts(
+                hidden_states=rows,
+                router_logits=topk_weights,
+                input_ids=input_ids,
+                shared_experts_input=shared_rows,
+                **extra_kwargs,
+            )
+
+    def _maybe_prequantize_mxfp8_rows(
+        self, hidden_states: torch.Tensor
+    ) -> QuantizedActivation | None:
+        """Quantize `[M, H]` BF16 rows once for both shared and routed experts
+        when M exceeds the BF16 decode GEMV ceiling (`SM12X_DECODE_GEMV`)."""
+        if (
+            not self.takes_mxfp8_rows
+            or torch.compiler.is_compiling()
+            or hidden_states.ndim != 2
+            or hidden_states.dtype != torch.bfloat16
+            or not hidden_states.is_contiguous()
+            or hidden_states.shape[0] <= SM12X_DECODE_GEMV.max_rows
+            or hidden_states.shape[1] % 128 != 0
+            or getattr(self.experts, "do_naive_dispatch_combine", False)
+            or getattr(getattr(self.experts, "moe_config", None), "pcp_size", 1) != 1
+        ):
+            return None
+        codes, scales = quantize_mxfp8_rows(hidden_states)
+        return QuantizedActivation(
+            codes, scales, hidden_states.dtype, codes.shape, kMxfp8Dynamic
+        )
+
+    def _forward_fused_moe(
+        self,
+        hidden_states: torch.Tensor,
+        input_ids: torch.Tensor | None = None,
+        shared_experts_input: torch.Tensor | QuantizedActivation | None = None,
+        output_row_multiple: int = 1,
+    ) -> torch.Tensor:
+        org_shape = hidden_states.shape
+        router_logits = hidden_states
+        if self.gate_outside_runner:
+            router_logits, _ = self.gate(hidden_states)
+        experts_input: torch.Tensor | QuantizedActivation = hidden_states
+        prequant = self._maybe_prequantize_mxfp8_rows(hidden_states)
+        if prequant is not None:
+            experts_input = prequant
+        extra: dict[str, typing.Any] = {}
+        if shared_experts_input is not None:
+            extra["shared_experts_input"] = shared_experts_input
+        if output_row_multiple > 1:
+            extra["output_row_multiple"] = output_row_multiple
+        final_hidden_states = self.experts(
+            hidden_states=experts_input,
+            router_logits=router_logits,
+            input_ids=input_ids,
+            **extra,
+        )
+        if output_row_multiple > 1 and final_hidden_states.shape[0] != org_shape[0]:
+            return final_hidden_states
+        return final_hidden_states.view(org_shape)
+
     def forward_unfinalized(
-        self, hidden_states: torch.Tensor, input_ids: torch.Tensor | None
+        self,
+        hidden_states: torch.Tensor | QuantizedActivation,
+        input_ids: torch.Tensor | None,
+        router_logits: torch.Tensor | None = None,
+        shared_experts_input: torch.Tensor | QuantizedActivation | None = None,
     ) -> MoEOutput:
-        """`forward` with the routed top-k reduction and all-reduce left open."""
+        """`forward` with the routed top-k reduction, the shared-expert add and
+        the all-reduce left open."""
+        if router_logits is None:
+            assert isinstance(hidden_states, torch.Tensor)
+            router_logits = (
+                self.gate(hidden_states)[0]
+                if self.gate_outside_runner
+                else hidden_states
+            )
+            prequant = self._maybe_prequantize_mxfp8_rows(hidden_states)
+            if prequant is not None:
+                hidden_states = prequant
+        if shared_experts_input is None:
+            shared_experts_input = hidden_states
         # The runner's custom op returns tensors only, so run its body directly.
         shared_output, routed = _unpack(
             self.experts._forward_impl(
-                hidden_states, hidden_states, hidden_states, input_ids
+                hidden_states, router_logits, shared_experts_input, input_ids
             )
         )
         assert shared_output is not None
@@ -322,6 +783,58 @@ def _use_sequence_parallel(vllm_config: VllmConfig) -> bool:
     )
 
 
+def _token_parallel_end(vllm_config: VllmConfig) -> int:
+    """The first layer past the token-parallel ones.
+
+    With tensor-parallel experts, the layers before the last KV source shard
+    their token rows across the TP ranks: mHC and the projections run once
+    per token, attention runs every head on the local rows over the KV every
+    rank gathers, and the MoE all-gathers its input and reduce-scatters its
+    output. The SWA bounded replay from the last KV source on keeps every row
+    on every rank. 0 turns this off.
+    """
+    parallel_config = vllm_config.parallel_config
+    if (
+        not envs.VLLM_DSV41_TOKEN_PARALLEL
+        or parallel_config.tensor_parallel_size == 1
+        or parallel_config.enable_expert_parallel
+        or parallel_config.pipeline_parallel_size > 1
+        or parallel_config.prefill_context_parallel_size > 1
+        or parallel_config.decode_context_parallel_size > 1
+        or vllm_config.lora_config is not None
+    ):
+        return 0
+    return max(vllm_config.model_config.hf_config.kv_source_layer_ids)
+
+
+def token_parallel_min_tokens(vllm_config: VllmConfig) -> int:
+    """The fewest tokens a step shards across the token-parallel layers
+    (`VLLM_DSV41_TOKEN_PARALLEL_MIN_TOKENS`, by default one past the largest
+    CUDA graph).
+
+    Smaller steps run those layers on every row on every rank instead: the
+    layers hold whole attention weights, so a rank attends every head of every
+    row, skips the token-parallel gathers, and all-reduces the MoE output. A
+    PIECEWISE graph step from this size on shards its rows and runs each
+    layer's attention, which reads the shard's metadata, in a graph break.
+    """
+    compilation = vllm_config.compilation_config
+    if compilation.cudagraph_mode == CUDAGraphMode.NONE:
+        return 0
+    if envs.VLLM_DSV41_TOKEN_PARALLEL_MIN_TOKENS is not None:
+        return envs.VLLM_DSV41_TOKEN_PARALLEL_MIN_TOKENS
+    return (compilation.max_cudagraph_capture_size or 0) + 1
+
+
+def shards_token_parallel_rows(
+    num_tokens: int, min_tokens: int, cudagraph_mode: CUDAGraphMode
+) -> bool:
+    """Whether a step of `num_tokens` padded tokens shards the token-parallel
+    layers' rows: from `min_tokens` on, outside FULL graphs, which would hold
+    the shard's attention metadata in the graph."""
+    return num_tokens >= min_tokens and cudagraph_mode != CUDAGraphMode.FULL
+
+
 def _shard_fused_wqa_wkv(vllm_config: VllmConfig) -> bool:
     """Whether large batches shard fused_wqa_wkv by token and all-gather the output."""
     ca_comm = getattr(get_tp_group().device_communicator, "ca_comm", None)
@@ -367,6 +880,32 @@ def maybe_init_gemm_rs(vllm_config: VllmConfig, use_sequence_parallel: bool) -> 
     return True
 
 
+def _resolve_layer_mhc_stream(
+    mhc_stream: torch.cuda.Stream | None,
+    *,
+    ampere_mhc: bool,
+    num_tokens: int,
+    max_tokens: int,
+) -> tuple[torch.cuda.Stream | None, BreakableCUDAGraphCapture | None]:
+    """Return `(active_mhc_stream, active_capture)` for a decoder layer.
+
+    Enables side-stream overlap in FULL graphs and inside active breakable
+    PIECEWISE segments on the CuTe DSL path (`ampere_mhc`), where pending side
+    streams join automatically before any eager break.
+    """
+    capture = BreakableCUDAGraphCapture.current()
+    if mhc_stream is not None and (
+        (
+            in_piecewise_cudagraph()
+            and not (ampere_mhc and capture is not None and capture._capturing)
+        )
+        or not 0 < num_tokens <= max_tokens
+        or not torch.cuda.is_current_stream_capturing()
+    ):
+        return None, capture
+    return mhc_stream, capture
+
+
 class DeepseekV4DecoderLayer(nn.Module):
     def __init__(
         self,
@@ -380,6 +919,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         run_gemm_rs: bool = False,
         mhc_stream: torch.cuda.Stream | None = None,
         fuse_mhc_all_reduce: bool = False,
+        token_parallel_end: int = 0,
     ):
         super().__init__()
 
@@ -394,7 +934,14 @@ class DeepseekV4DecoderLayer(nn.Module):
         self.mhc_overlap_max_tokens = (
             ampere_mhc_max_tokens() if self.ampere_mhc else MHC_OVERLAP_MAX_TOKENS
         )
-        self.use_sequence_parallel = _use_sequence_parallel(vllm_config)
+        # A token-parallel layer keeps its rows sharded: it gathers the
+        # tensor-parallel experts' input and reduce-scatters their output.
+        self.token_parallel = extract_layer_index(prefix) < token_parallel_end
+        # Whether this step shards the layer's rows (see token_parallel_min_tokens).
+        self.token_parallel_step = self.token_parallel
+        self.use_sequence_parallel = (
+            _use_sequence_parallel(vllm_config) or self.token_parallel
+        )
 
         self.engram: Engram | None = None
         if engram_layout is not None:
@@ -404,6 +951,12 @@ class DeepseekV4DecoderLayer(nn.Module):
                 engram_config = vllm_config.engram_config
                 if engram_config and engram_config.peer_group_store is not None:
                     from .ops.engram_pool import PoolEngram as engram_cls
+                shard_wkv_gate = (
+                    engram_cls is Engram
+                    and envs.VLLM_DSV41_ENGRAM_SHARD_WKV
+                    and current_platform.is_cuda()
+                    and current_platform.is_device_capability_family(120)
+                )
                 self.engram = engram_cls(
                     config,
                     vllm_config.quant_config,
@@ -412,6 +965,8 @@ class DeepseekV4DecoderLayer(nn.Module):
                     use_sequence_parallel=self.use_sequence_parallel,
                     prefix=f"{prefix}.engram",
                     prefetch_stream=engram_prefetch_stream,
+                    row_parallel_wkv=True,
+                    shard_wkv_gate=shard_wkv_gate,
                 )
 
         self.rms_norm_eps = config.rms_norm_eps
@@ -421,24 +976,82 @@ class DeepseekV4DecoderLayer(nn.Module):
             topk_indices_buffer=topk_indices_buffer,
             aux_stream_list=aux_stream_list,
             candidate_block_buffer=candidate_block_buffer,
+            token_parallel=self.token_parallel,
         )
-        if self.use_sequence_parallel or fuse_mhc_all_reduce:
+        if (
+            self.use_sequence_parallel or fuse_mhc_all_reduce
+        ) and not self.token_parallel:
             self.attn.wo_b.reduce_results = False
             if run_gemm_rs:
                 # Binds only when wo_b's kernel and shape qualify; otherwise
                 # forward keeps the separate reduce-scatter below.
                 self.attn.bind_gemm_rs()
-        self.attn.shard_fused_wqa_wkv = _shard_fused_wqa_wkv(vllm_config)
+        self.attn.shard_fused_wqa_wkv = (
+            not self.token_parallel and _shard_fused_wqa_wkv(vllm_config)
+        )
         self.ffn = DeepseekV4MoE(
             vllm_config,
             prefix=f"{prefix}.ffn",
-            use_sequence_parallel=self.use_sequence_parallel,
-            reduce_results=not fuse_mhc_all_reduce,
+            use_sequence_parallel=self.use_sequence_parallel
+            and not self.token_parallel,
+            reduce_results=not (fuse_mhc_all_reduce or self.token_parallel),
+            gate_outside_runner=self.token_parallel,
         )
+
+        # SM12x decode steps of a few rows prefetch the projections' weights
+        # into L2 during the boundaries' all-reduces (ops/weight_prefetch.py).
+        self.weight_prefetch = None
+        if current_platform.is_cuda() and current_platform.is_device_capability_family(
+            120
+        ):
+            from .ops.weight_prefetch import LayerWeightPrefetch
+
+            attn = self.attn
+            # In the order a step reads them.
+            self.weight_prefetch = LayerWeightPrefetch(
+                [
+                    attn.fused_wqa_wkv,
+                    attn.compressor,
+                    attn.indexer,
+                    attn.q_norm,
+                    attn.kv_norm,
+                    attn.wq_b,
+                    attn.wo_a,
+                    attn.wo_b,
+                ],
+                [self.ffn.gate, self.ffn.shared_experts],
+            )
+        # The attention output's all-reduce runs in the second boundary instead
+        # of wo_b, after the MoE front's prefetch is launched, so that prefetch
+        # streams during the all-reduce rather than beside the boundary's mHC.
+        self.reduce_attn_in_boundary = (
+            self.weight_prefetch is not None
+            and self.attn.wo_b.reduce_results
+            and self.attn.wo_b.tp_size > 1
+        )
+        if self.reduce_attn_in_boundary:
+            self.attn.wo_b.reduce_results = False
 
         self.attn_norm = RMSNorm(self.hidden_size, self.rms_norm_eps)
         self.ffn_norm = RMSNorm(self.hidden_size, self.rms_norm_eps)
         self.hc_mult = config.hc_mult
+        boundary_layer = (
+            dsv41_encoder_only_boundary_layer(config)
+            if getattr(vllm_config, "uses_dsv41_encoder_only_handoff", False) is True
+            else None
+        )
+        self.boundary_cache: DeepseekV4BoundaryCache | None = (
+            DeepseekV4BoundaryCache(
+                hidden_size=self.hidden_size,
+                hc_mult=self.hc_mult,
+                window_size=config.sliding_window,
+                model_dtype=typing.cast(torch.dtype, vllm_config.model_config.dtype),
+                prefix=f"{prefix}.boundary_cache",
+            )
+            if boundary_layer is not None
+            and extract_layer_index(prefix) == boundary_layer
+            else None
+        )
         self.hc_sinkhorn_iters = config.hc_sinkhorn_iters
         self.hc_eps = config.hc_eps
         self.hc_post_alpha = 2.0
@@ -581,8 +1194,10 @@ class DeepseekV4DecoderLayer(nn.Module):
 
     def process_weights_after_loading(self) -> None:
         """Lay out the mHC mixer weights for the CuTe DSL boundary kernel (see
-        ops/mhc_boundary.py), in place so captured graphs see reloads."""
-        if self.hc_attn_boundary_weight is None:
+        ops/mhc_boundary.py), in place so captured graphs see reloads; enable
+        shared MXFP8 activation handoff between shared and routed experts."""
+        self.ffn.take_mxfp8_rows()
+        if is_weights_pre_processed() or self.hc_attn_boundary_weight is None:
             return
         from .ops.mhc_boundary import prepare_boundary_weight
 
@@ -612,14 +1227,20 @@ class DeepseekV4DecoderLayer(nn.Module):
         torch.Tensor | None,
     ]:
         previous_aux: torch.Tensor | None = None
-        mhc_stream = self.mhc_stream
-        if mhc_stream is not None and (
-            in_piecewise_cudagraph()
-            or not 0 < positions.shape[0] <= self.mhc_overlap_max_tokens
-            or not torch.cuda.is_current_stream_capturing()
+        prefetch = self.weight_prefetch
+        if prefetch is not None and (
+            # The side stream would stay forked across the attention break.
+            in_piecewise_cudagraph() or not 0 < positions.shape[0] <= prefetch.max_rows
         ):
-            # Use overlap only in FULL graphs; eager warmup initializes Mega mHC.
-            mhc_stream = None
+            prefetch = None
+        if prefetch is not None:
+            prefetch.launch("attention")
+        mhc_stream, capture = _resolve_layer_mhc_stream(
+            self.mhc_stream,
+            ampere_mhc=self.ampere_mhc,
+            num_tokens=positions.shape[0],
+            max_tokens=self.mhc_overlap_max_tokens,
+        )
         mhc_pre: Callable[
             ..., tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
         ]
@@ -735,18 +1356,31 @@ class DeepseekV4DecoderLayer(nn.Module):
             )
             if capture_previous_aux:
                 previous_aux = aux
+        if mhc_stream is not None and capture is not None:
+            capture.register_pending_stream(mhc_stream)
 
-        if self.use_sequence_parallel:
-            x = sp_all_gather(x)[: positions.shape[0]]
-
-        x = self.attn(positions, x, None)
-        # With GEMM-RS bound, the attention output is already this rank's
-        # sequence-parallel shard (see DeepseekV4Attention._wo_b_proj).
-        if self.use_sequence_parallel and self.attn.gemm_rs is None:
-            x = sp_reduce_scatter(x)
+        if self.token_parallel_step:
+            # Every head on the local rows: the output is this rank's shard.
+            x = self.attn(sp_shard(positions), x, None)
+        elif self.token_parallel:
+            # Every head on every row.
+            x = self.attn(positions, x, None)
+        else:
+            if self.use_sequence_parallel:
+                x = sp_all_gather(x)[: positions.shape[0]]
+            x = self.attn(positions, x, None)
+            # With GEMM-RS bound, the attention output is already this rank's
+            # sequence-parallel shard (see DeepseekV4Attention._wo_b_proj).
+            if self.use_sequence_parallel and self.attn.gemm_rs is None:
+                x = sp_reduce_scatter(x)
 
         if mhc_stream is not None:
-            torch.cuda.current_stream().wait_stream(mhc_stream)
+            if capture is not None:
+                capture.join_pending_stream(mhc_stream)
+            else:
+                torch.cuda.current_stream().wait_stream(mhc_stream)
+        if prefetch is not None:
+            prefetch.launch("ffn")
         residual, post_mix, res_mix, x, ffn_pre, _ = mhc_shifted_post_pre(
             x,
             residual,
@@ -764,17 +1398,57 @@ class DeepseekV4DecoderLayer(nn.Module):
             norm_weight=self.ffn_norm.weight,
             norm_eps=self.ffn_norm.variance_epsilon,
             stream=mhc_stream,
-            reduce_results=self.fuse_mhc_all_reduce,
+            reduce_results=self.fuse_mhc_all_reduce or self.reduce_attn_in_boundary,
             boundary_weight=self.hc_ffn_boundary_weight,
         )
-        if self.fuse_mhc_all_reduce and self.ffn.defers_finalize(x.shape[0]):
-            # The next layer's first boundary finalizes it with the all-reduce.
+        if mhc_stream is not None and capture is not None:
+            capture.register_pending_stream(mhc_stream)
+        if self.token_parallel_step:
+            tp_size = get_tensor_model_parallel_world_size()
+            out = self.ffn.forward_token_parallel(
+                x,
+                positions.shape[0],
+                input_ids,
+                mega_gate_metadata,
+                output_row_multiple=tp_size,
+            )
+            if isinstance(out, MoEOutput):
+                # Padded to the reduce-scatter's rows in the same pass.
+                out = finalize_moe_output(out, tp_size)
+            x = sp_reduce_scatter(out)
+        elif self.ffn.defers_finalize(x.shape[0]):
+            # The next layer's first boundary finalizes it with the all-reduce,
+            # or this layer's tail does.
             x = self.ffn.forward_unfinalized(x, input_ids)
+            if self.ffn.finalize_in_layer:
+                x = moe_all_reduce(x)
+        elif self.token_parallel:
+            x = tensor_model_parallel_all_reduce(
+                self.ffn(x, input_ids, mega_gate_metadata)
+            )
         else:
             x = self.ffn(x, input_ids, mega_gate_metadata)
         if mhc_stream is not None:
-            torch.cuda.current_stream().wait_stream(mhc_stream)
+            if capture is not None:
+                capture.join_pending_stream(mhc_stream)
+            else:
+                torch.cuda.current_stream().wait_stream(mhc_stream)
+        if prefetch is not None:
+            prefetch.join()
         return x, residual, post_mix, res_mix, ffn_pre, previous_aux
+
+    def set_token_parallel_step(self, active: bool) -> None:
+        """Shard this token-parallel layer's rows this step, or run every row
+        on every rank."""
+        assert self.token_parallel
+        if self.token_parallel_step == active:
+            return
+        self.token_parallel_step = active
+        self.attn.set_token_parallel_group(
+            get_token_parallel_group() if active else None
+        )
+        if self.engram is not None:
+            self.engram.use_sequence_parallel = active
 
     def write_kv(
         self,
@@ -785,9 +1459,11 @@ class DeepseekV4DecoderLayer(nn.Module):
         post_mix: torch.Tensor,
         res_mix: torch.Tensor,
         residual: torch.Tensor,
+        group: GroupCoordinator | None = None,
     ) -> None:
         """Write the KV `forward` would for the replay layers' inputs, skipping
-        the rest of the layer; the replay batch then reruns its rows."""
+        the rest of the layer; the replay batch then reruns its rows. With
+        `group`, the inputs are this rank's token shard of it."""
         # The replay batch rules out Engram and sequence parallel here.
         assert self.engram is None and not self.use_sequence_parallel
         *_, x, _, _ = mhc_shifted_post_pre(
@@ -809,7 +1485,379 @@ class DeepseekV4DecoderLayer(nn.Module):
             reduce_results=self.fuse_mhc_all_reduce,
             boundary_weight=self.hc_attn_boundary_weight,
         )
-        self.attn.forward_kv(positions, x)
+        self.attn.forward_kv(positions, x, group)
+
+    def write_global_cache(
+        self,
+        x: torch.Tensor | MoEOutput,
+        positions: torch.Tensor,
+        pre_mix: torch.Tensor,
+        post_mix: torch.Tensor,
+        res_mix: torch.Tensor,
+        residual: torch.Tensor,
+        group: GroupCoordinator | None = None,
+        full_positions: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Run the boundary pre-mix and publish global cache state only."""
+        if self.engram is not None:
+            raise RuntimeError("The encoder-only boundary cannot be an Engram layer.")
+
+        mhc_stream = self.mhc_stream
+        if mhc_stream is not None and (
+            in_piecewise_cudagraph()
+            or not 0 < positions.shape[0] <= self.mhc_overlap_max_tokens
+            or not torch.cuda.is_current_stream_capturing()
+        ):
+            mhc_stream = None
+        residual, post_mix, res_mix, x, _, _ = mhc_shifted_post_pre(
+            x,
+            residual,
+            post_mix,
+            res_mix,
+            self.hc_attn_fn,
+            self.hc_attn_scale,
+            self.hc_attn_base,
+            self.rms_norm_eps,
+            self.hc_eps,
+            self.hc_eps,
+            self.hc_post_alpha,
+            self.hc_sinkhorn_iters,
+            pre_mix=pre_mix,
+            norm_weight=self.attn_norm.weight,
+            norm_eps=self.attn_norm.variance_epsilon,
+            capture_aux=False,
+            stream=mhc_stream,
+            reduce_results=self.fuse_mhc_all_reduce,
+            boundary_weight=self.hc_attn_boundary_weight,
+        )
+        if group is None and self.use_sequence_parallel:
+            x = sp_all_gather(x)[: positions.shape[0]]
+        _publish_encoder_boundary_caches(
+            self.attn,
+            self.boundary_cache,
+            positions,
+            x,
+            residual,
+            pre_mix,
+            group,
+            full_positions,
+            self.use_sequence_parallel,
+            mhc_stream,
+        )
+        if group is not None:
+            full_tokens = (
+                full_positions.shape[0]
+                if full_positions is not None
+                else positions.shape[0]
+            )
+            return x.new_empty((full_tokens, self.hidden_size))
+        return x
+
+
+@eager_break_during_capture
+def _publish_encoder_boundary_caches(
+    attn: typing.Any,
+    boundary_cache: DeepseekV4BoundaryCache | None,
+    positions: torch.Tensor,
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    pre_mix: torch.Tensor,
+    group: GroupCoordinator | None,
+    full_positions: torch.Tensor | None,
+    use_sequence_parallel: bool,
+    mhc_stream: torch.cuda.Stream | None,
+) -> None:
+    """Publish L20 global KV + boundary cache inside a single eager graph break
+    so PIECEWISE prefill graphs read live per-step slot/export metadata."""
+    attn.write_global_cache(positions, x, group=group, full_positions=full_positions)
+    if mhc_stream is not None:
+        torch.cuda.current_stream().wait_stream(mhc_stream)
+    if boundary_cache is not None:
+        _write_boundary_cache(
+            boundary_cache,
+            residual,
+            pre_mix,
+            positions,
+            group,
+            full_positions,
+            use_sequence_parallel,
+        )
+
+
+@eager_break_during_capture
+def _write_boundary_cache(
+    boundary_cache: DeepseekV4BoundaryCache,
+    residual: torch.Tensor,
+    pre_mix: torch.Tensor,
+    positions: torch.Tensor,
+    group: GroupCoordinator | None,
+    full_positions: torch.Tensor | None,
+    use_sequence_parallel: bool,
+) -> None:
+    """Persist `(residual_20, pre_mix_19)` into `boundary_cache` on P."""
+    if not is_forward_context_available():
+        return
+    attn_metadata = get_forward_context().attn_metadata
+    if isinstance(attn_metadata, list):
+        attn_metadata = attn_metadata[dbo_current_ubatch_id()]
+    if not isinstance(attn_metadata, dict):
+        return
+    meta = attn_metadata.get(boundary_cache.prefix)
+    if not isinstance(meta, DeepseekV4BoundaryCacheMetadata):
+        return
+    if group is not None:
+        if meta.token_parallel_export is not None:
+            export_rows, import_slots = meta.token_parallel_export
+            boundary_cache.store_token_parallel(
+                residual, pre_mix, export_rows, import_slots, group
+            )
+        else:
+            full_tokens = (
+                full_positions.shape[0]
+                if full_positions is not None
+                else positions.shape[0]
+            )
+            full_res, full_pm = all_gather_coalesced_rows(group, (residual, pre_mix))
+            boundary_cache.store(
+                full_res[:full_tokens], full_pm[:full_tokens], meta.slot_mapping
+            )
+    elif use_sequence_parallel:
+        full_tokens = positions.shape[0]
+        full_res, full_pm = all_gather_coalesced_rows(
+            get_tp_group(), (residual, pre_mix)
+        )
+        boundary_cache.store(
+            full_res[:full_tokens], full_pm[:full_tokens], meta.slot_mapping
+        )
+    else:
+        boundary_cache.store(residual, pre_mix, meta.slot_mapping)
+
+
+_ENCODER_ONLY_BOUNDARY_KEEP_PREFIXES = (
+    "attn_norm.",
+    "hc_attn_",
+    "attn.compressor.",
+    "attn.indexer.wk.",
+    "attn.indexer.k_norm.",
+)
+
+
+def is_dsv41_encoder_only_unused_weight(
+    name: str, boundary_layer: int | None = 20
+) -> bool:
+    """Return True for checkpoint weights omitted on encoder-only prefill.
+
+    Keeps `embed_tokens`, full `layers.0..boundary_layer-1`, and only the
+    global-cache producer weights on `layers.{boundary_layer}` (`attn_norm`,
+    `hc_attn_*`, `attn.compressor.*`, `attn.indexer.{wk,k_norm}.*`). Drops
+    the boundary layer's attention/MoE/indexer-scoring weights, all decoder
+    replay layers `layers.{boundary_layer+1}..`, `norm`, `lm_head`, and `mtp`.
+    """
+    if boundary_layer is None:
+        return False
+    stripped = name.removeprefix("language_model.").removeprefix("model.")
+    if stripped.startswith(("norm.", "head.", "lm_head.", "mtp.")):
+        return True
+    if stripped.startswith("layers."):
+        idx_str, dot, rest = stripped[len("layers.") :].partition(".")
+        if dot and idx_str.isdigit():
+            layer_idx = int(idx_str)
+            if layer_idx > boundary_layer:
+                return True
+            if layer_idx == boundary_layer:
+                return not rest.startswith(_ENCODER_ONLY_BOUNDARY_KEEP_PREFIXES)
+    return False
+
+
+class DeepseekV4EncoderBoundaryLayer(nn.Module):
+    """Minimal L20 boundary layer for DeepSeek-V4.1 encoder-only prefill.
+
+    Instantiates only the attention pre-mix (`attn_norm`, `hc_attn_*`) and
+    `DeepseekV4GlobalCacheWriter` (`compressor` + `indexer.{wk,k_norm,k_cache}`),
+    omitting L20's attention Q/K/V/O projections, SWA cache, indexer query/scoring
+    projections, and the entire MoE FFN sublayer.
+    """
+
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        prefix: str,
+        aux_stream_list: list[torch.cuda.Stream] | None = None,
+        mhc_stream: torch.cuda.Stream | None = None,
+        fuse_mhc_all_reduce: bool = False,
+    ) -> None:
+        super().__init__()
+        config = vllm_config.model_config.hf_config
+        self.hidden_size = config.hidden_size
+        self.rms_norm_eps = config.rms_norm_eps
+        self.hc_mult = config.hc_mult
+        self.hc_sinkhorn_iters = config.hc_sinkhorn_iters
+        self.hc_eps = config.hc_eps
+        self.hc_post_alpha = 2.0
+        self.mhc_stream = mhc_stream
+        self.fuse_mhc_all_reduce = fuse_mhc_all_reduce
+        self.ampere_mhc = use_ampere_mhc()
+        self.mhc_overlap_max_tokens = (
+            ampere_mhc_max_tokens() if self.ampere_mhc else MHC_OVERLAP_MAX_TOKENS
+        )
+        self.use_sequence_parallel = _use_sequence_parallel(vllm_config)
+        self.token_parallel = False
+        self.engram = None
+        self.ffn = None
+
+        self.attn = DeepseekV4GlobalCacheWriter(
+            vllm_config,
+            prefix=f"{prefix}.attn",
+            attn_cls=_select_dsv4_attn_cls(vllm_config),
+            aux_stream_list=aux_stream_list,
+        )
+        self.boundary_cache = DeepseekV4BoundaryCache(
+            hidden_size=self.hidden_size,
+            hc_mult=self.hc_mult,
+            window_size=config.sliding_window,
+            model_dtype=typing.cast(torch.dtype, vllm_config.model_config.dtype),
+            prefix=f"{prefix}.boundary_cache",
+        )
+        self.attn_norm = RMSNorm(self.hidden_size, self.rms_norm_eps)
+
+        mix_hc = (2 + self.hc_mult) * self.hc_mult
+        hc_dim = self.hc_mult * self.hidden_size
+        self.hc_attn_fn = nn.Parameter(
+            torch.empty((mix_hc, hc_dim), dtype=torch.float32),
+            requires_grad=False,
+        )
+        self.hc_attn_base = nn.Parameter(
+            torch.empty(mix_hc, dtype=torch.float32),
+            requires_grad=False,
+        )
+        self.hc_attn_scale = nn.Parameter(
+            torch.empty(3, dtype=torch.float32),
+            requires_grad=False,
+        )
+        weight = mhc_boundary_weight(
+            self.hidden_size, self.hc_mult, self.hc_attn_fn.device
+        )
+        self.register_buffer("hc_attn_boundary_weight", weight, persistent=False)
+
+    def process_weights_after_loading(self) -> None:
+        if is_weights_pre_processed() or self.hc_attn_boundary_weight is None:
+            return
+        from .ops.mhc_boundary import prepare_boundary_weight
+
+        self.hc_attn_boundary_weight.copy_(prepare_boundary_weight(self.hc_attn_fn))
+
+    def write_global_cache(
+        self,
+        x: torch.Tensor | MoEOutput,
+        positions: torch.Tensor,
+        pre_mix: torch.Tensor,
+        post_mix: torch.Tensor,
+        res_mix: torch.Tensor,
+        residual: torch.Tensor,
+        group: GroupCoordinator | None = None,
+        full_positions: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Run the boundary pre-mix and publish global cache state only."""
+        mhc_stream = self.mhc_stream
+        if mhc_stream is not None and (
+            in_piecewise_cudagraph()
+            or not 0 < positions.shape[0] <= self.mhc_overlap_max_tokens
+            or not torch.cuda.is_current_stream_capturing()
+        ):
+            mhc_stream = None
+        residual, post_mix, res_mix, x, _, _ = mhc_shifted_post_pre(
+            x,
+            residual,
+            post_mix,
+            res_mix,
+            self.hc_attn_fn,
+            self.hc_attn_scale,
+            self.hc_attn_base,
+            self.rms_norm_eps,
+            self.hc_eps,
+            self.hc_eps,
+            self.hc_post_alpha,
+            self.hc_sinkhorn_iters,
+            pre_mix=pre_mix,
+            norm_weight=self.attn_norm.weight,
+            norm_eps=self.attn_norm.variance_epsilon,
+            capture_aux=False,
+            stream=mhc_stream,
+            reduce_results=self.fuse_mhc_all_reduce,
+            boundary_weight=self.hc_attn_boundary_weight,
+        )
+        if group is None and self.use_sequence_parallel:
+            x = sp_all_gather(x)[: positions.shape[0]]
+        _publish_encoder_boundary_caches(
+            self.attn,
+            self.boundary_cache,
+            positions,
+            x,
+            residual,
+            pre_mix,
+            group,
+            full_positions,
+            self.use_sequence_parallel,
+            mhc_stream,
+        )
+        if group is not None:
+            full_tokens = (
+                full_positions.shape[0]
+                if full_positions is not None
+                else positions.shape[0]
+            )
+            return x.new_empty((full_tokens, self.hidden_size))
+        return x
+
+
+def _per_dtype(
+    tensors: tuple[torch.Tensor, ...],
+    collective: Callable[[torch.Tensor], torch.Tensor],
+) -> list[torch.Tensor]:
+    """Run `collective` once per dtype on the tensors' rows packed side by side.
+
+    Dtypes go in the tensors' order, the same on every rank, so the ranks
+    issue the same collectives in the same order.
+    """
+    outputs: list[torch.Tensor] = [torch.empty(0)] * len(tensors)
+    for dtype in dict.fromkeys(t.dtype for t in tensors):
+        picked = [i for i, t in enumerate(tensors) if t.dtype == dtype]
+        packed = collective(torch.cat([tensors[i].flatten(1) for i in picked], dim=1))
+        widths = [tensors[i].shape[1:].numel() for i in picked]
+        for i, part in zip(picked, packed.split(widths, dim=1)):
+            outputs[i] = part.contiguous().view(-1, *tensors[i].shape[1:])
+    return outputs
+
+
+def defer_moe_finalize(
+    layers: Sequence[DeepseekV4DecoderLayer | DeepseekV4EncoderBoundaryLayer],
+    replay_start: DeepseekV4DecoderLayer | None,
+    fuse_mhc_all_reduce: bool,
+) -> None:
+    """Leave each layer's MoE finalize to a consumer that can take it open.
+
+    The next layer's first mHC boundary takes it, unless that layer is an
+    Engram layer (whose own all-reduce comes first) or the first replay layer
+    (the replay gathers a step's rows by index), or this layer is
+    token-parallel or the last one. With the fused boundary kernels only those
+    open outputs defer; on SM12x the other layers defer too and finalize in
+    their own tail.
+    """
+    every = defers_every_moe_finalize()
+    if not (fuse_mhc_all_reduce or every):
+        return
+    for layer, successor in zip(layers, [*layers[1:], None]):
+        if layer.ffn is None:
+            continue
+        if (
+            successor is not None
+            and successor.engram is None
+            and successor is not replay_start
+            and not layer.token_parallel
+        ):
+            layer.ffn.defer_finalize()
+        elif every:
+            layer.ffn.defer_finalize(finalize_in_layer=True)
 
 
 class DeepseekV4Model(nn.Module, EagleModelMixin):
@@ -902,6 +1950,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         self.hc_mult = config.hc_mult
         self.hc_dim = self.hc_mult * config.hidden_size
         self.rms_norm_eps = config.rms_norm_eps
+        self.encoder_only_prefill = vllm_config.is_dsv41_encoder_only_prefill
+        self.encoder_only_boundary_layer: int | None = None
+        if self.encoder_only_prefill:
+            self.encoder_only_boundary_layer = dsv41_encoder_only_boundary_layer(config)
 
         # Three aux streams: one per non-default input GEMM in
         # DeepseekV4Attention._run_parallel_input_projections
@@ -949,7 +2001,15 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         # mask their scores with it.
         candidate_source_layer = getattr(config, "candidate_source_layer_id", -1)
         candidate_topk_blocks = getattr(config, "candidate_topk_blocks", 0)
-        if candidate_source_layer >= 0 and candidate_topk_blocks > 0:
+        if (
+            candidate_source_layer >= 0
+            and candidate_topk_blocks > 0
+            and not (
+                self.encoder_only_prefill
+                and self.encoder_only_boundary_layer is not None
+                and candidate_source_layer >= self.encoder_only_boundary_layer
+            )
+        ):
             self.candidate_block_buffer = torch.empty(
                 vllm_config.scheduler_config.max_num_batched_tokens,
                 candidate_topk_blocks,
@@ -962,11 +2022,15 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             # On SM80 embed_input_ids sums the vocabulary shards with the
             # two-shot kernel too (and so does the DSpark draft model, which
             # shares this module).
+            # Token-parallel layers take their rows of the sum: the forward
+            # reduce-scatters the shards' partial embeddings itself.
             self.embed_tokens = VocabParallelEmbedding(
                 config.vocab_size,
                 config.hidden_size,
                 quant_config=quant_config,
-                reduce_results=not ampere_all_reduce,
+                reduce_results=not (
+                    ampere_all_reduce or _token_parallel_end(vllm_config)
+                ),
                 prefix=f"{prefix}.embed_tokens",
             )
         else:
@@ -991,33 +2055,84 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
 
         if self.engram_layout is not None and engram_config and engram_config.use_thp:
             # Release old checkpoint cache before allocating the Engram host tables.
-            model_config = vllm_config.model_config
-            drop_checkpoint_cache(
-                model_config.model_weights or model_config.model,
-                revision=model_config.revision,
-                cache_dir=vllm_config.load_config.download_dir,
-            )
+            drop_checkpoint_cache_if_needed(vllm_config, prefix)
 
         # GEMM-RS uses NCCL symmetric-memory multicast, which requires all TP
         # ranks to belong to one NVLink domain. Collective: run before layers.
         self.run_gemm_rs = maybe_init_gemm_rs(vllm_config, self.use_sequence_parallel)
 
-        self.start_layer, self.end_layer, self.layers = make_layers(
-            config.num_hidden_layers,
-            lambda prefix: DeepseekV4DecoderLayer(
-                vllm_config,
-                prefix=prefix,
-                topk_indices_buffer=self.topk_indices_buffer,
-                aux_stream_list=aux_stream_list,
-                candidate_block_buffer=self.candidate_block_buffer,
-                engram_layout=self.engram_layout,
-                engram_prefetch_stream=engram_prefetch_stream,
-                run_gemm_rs=self.run_gemm_rs,
-                mhc_stream=mhc_stream,
-                fuse_mhc_all_reduce=self.fuse_mhc_all_reduce,
-            ),
-            prefix=f"{prefix}.layers",
-        )
+        self.token_parallel_end = _token_parallel_end(vllm_config)
+        self.token_parallel_min_tokens = token_parallel_min_tokens(vllm_config)
+        self.token_parallel_step = bool(self.token_parallel_end)
+        if self.token_parallel_end and self.fuse_mhc_all_reduce:
+            raise NotImplementedError(
+                "DeepSeek-V4.1 token-parallel layers reduce-scatter outside "
+                "the mHC boundaries; turn off the fused mHC all-reduce."
+            )
+
+        if self.encoder_only_prefill:
+            assert self.encoder_only_boundary_layer is not None
+            cut_idx = self.encoder_only_boundary_layer
+            self.start_layer = 0
+            self.end_layer = cut_idx + 1
+            self.layers = nn.ModuleList(
+                [
+                    DeepseekV4DecoderLayer(
+                        vllm_config,
+                        prefix=f"{prefix}.layers.{i}",
+                        topk_indices_buffer=self.topk_indices_buffer,
+                        aux_stream_list=aux_stream_list,
+                        candidate_block_buffer=self.candidate_block_buffer,
+                        engram_layout=self.engram_layout,
+                        engram_prefetch_stream=engram_prefetch_stream,
+                        run_gemm_rs=self.run_gemm_rs,
+                        mhc_stream=mhc_stream,
+                        fuse_mhc_all_reduce=self.fuse_mhc_all_reduce,
+                        token_parallel_end=self.token_parallel_end,
+                    )
+                    for i in range(cut_idx)
+                ]
+                + [
+                    DeepseekV4EncoderBoundaryLayer(
+                        vllm_config,
+                        prefix=f"{prefix}.layers.{cut_idx}",
+                        aux_stream_list=aux_stream_list,
+                        mhc_stream=mhc_stream,
+                        fuse_mhc_all_reduce=self.fuse_mhc_all_reduce,
+                    )
+                ]
+                + [
+                    PPMissingLayer()
+                    for _ in range(cut_idx + 1, config.num_hidden_layers)
+                ]
+            )
+            logger.info_once(
+                "DeepSeek-V4.1 encoder-only prefill: instantiated layers 0-%d "
+                "(full) + layer %d (global-cache boundary) and omitted decoder "
+                "replay layers %d-%d, final norm, and lm_head.",
+                cut_idx - 1,
+                cut_idx,
+                cut_idx + 1,
+                config.num_hidden_layers - 1,
+            )
+        else:
+            self.start_layer, self.end_layer, self.layers = make_layers(
+                config.num_hidden_layers,
+                lambda prefix: DeepseekV4DecoderLayer(
+                    vllm_config,
+                    prefix=prefix,
+                    topk_indices_buffer=self.topk_indices_buffer,
+                    aux_stream_list=aux_stream_list,
+                    candidate_block_buffer=self.candidate_block_buffer,
+                    engram_layout=self.engram_layout,
+                    engram_prefetch_stream=engram_prefetch_stream,
+                    run_gemm_rs=self.run_gemm_rs,
+                    mhc_stream=mhc_stream,
+                    fuse_mhc_all_reduce=self.fuse_mhc_all_reduce,
+                    token_parallel_end=self.token_parallel_end,
+                ),
+                prefix=f"{prefix}.layers",
+            )
         if self.pipeline_relay is not None:
             self.pipeline_relay.configure(
                 self.layers[self.start_layer].attn, vllm_config
@@ -1058,26 +2173,20 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             self.column_gathers = supports_column_gathers(vllm_config)
         if self.column_gathers:
             self._init_engram_column_gathers(vllm_config)
-        if self.fuse_mhc_all_reduce and vllm_config.lora_config is None:
-            # A MoE's top-k finalize folds into the next layer's first mHC
-            # boundary, which the last local layer lacks and an engram layer
-            # replaces with its own all-reduce. Experts with LoRA always
-            # finalize themselves.
-            local_layers = list(islice(self.layers, self.start_layer, self.end_layer))
-            for layer, successor in zip(local_layers, local_layers[1:]):
-                assert isinstance(layer, DeepseekV4DecoderLayer)
-                assert isinstance(successor, DeepseekV4DecoderLayer)
-                if successor.engram is None:
-                    layer.ffn.defer_finalize()
-
         # Decoder-side SWA bounded replay: in eager prefill steps the layers past
         # the last KV source run on each request's trailing window only
         # (decoder_replay_layers.py).
         self.decoder_replay_layers: DecoderReplayLayers | None = None
-        self.decoder_replay_start = self.end_layer
+        self.decoder_replay_start = (
+            self.encoder_only_boundary_layer
+            if self.encoder_only_prefill
+            and self.encoder_only_boundary_layer is not None
+            else self.end_layer
+        )
         cut = max(config.kv_source_layer_ids)
         if (
-            cut < self.end_layer - 1
+            not self.encoder_only_prefill
+            and cut < self.end_layer - 1
             and self._decoder_replay_supported(vllm_config, cut)
             and self.layers[cut].attn.swa_cache_layer.bounded_replay
             and vllm_config.lora_config is None
@@ -1094,6 +2203,12 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                     metadata_prefixes.add(attn.compressed_cache_prefix)
                 if attn.indexer is not None:
                     metadata_prefixes.add(attn.indexer.k_cache.prefix)
+            cut_attn = typing.cast(DeepseekV4DecoderLayer, self.layers[cut]).attn
+            write_prefixes = {cut_attn.swa_cache_layer.prefix}
+            if cut_attn.compressed_cache_prefix is not None:
+                write_prefixes.add(cut_attn.compressed_cache_prefix)
+            if cut_attn.indexer is not None:
+                write_prefixes.add(cut_attn.indexer.k_cache.prefix)
             self.decoder_replay_layers = DecoderReplayLayers(
                 config.sliding_window,
                 self._run_replay_layers,
@@ -1101,6 +2216,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 metadata_prefixes,
                 self.layers[cut].attn.swa_cache_layer.prefix,
                 lambda: any(i < cut for i in self.aux_hidden_state_layers),
+                frozenset(write_prefixes),
             )
             logger.info_once(
                 "Decoder SWA bounded replay: in eager prefill steps, layer %d "
@@ -1111,11 +2227,100 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 self.end_layer - 1,
                 config.sliding_window,
             )
+        self.boundary_layer_idx: int | None = (
+            dsv41_encoder_only_boundary_layer(config)
+            if getattr(vllm_config, "uses_dsv41_encoder_only_handoff", False) is True
+            else None
+        )
+        self.boundary_cache: DeepseekV4BoundaryCache | None = (
+            getattr(self.layers[self.boundary_layer_idx], "boundary_cache", None)
+            if self.boundary_layer_idx is not None
+            and self.start_layer <= self.boundary_layer_idx < self.end_layer
+            else None
+        )
+        self._boundary_skip_batches: dict[int, BoundarySkipBatch | None] = {}
+        self.encoder_prefix_metadata_prefixes: set[str] = set()
+        self.decoder_boundary_metadata_prefixes: set[str] = set()
+        if not self.encoder_only_prefill and self.boundary_cache is not None:
+            assert self.boundary_layer_idx is not None
+            for layer in islice(self.layers, self.start_layer, self.boundary_layer_idx):
+                attn = typing.cast(DeepseekV4DecoderLayer, layer).attn
+                self.encoder_prefix_metadata_prefixes.add(attn.swa_cache_layer.prefix)
+                if attn.compressed_cache_prefix is not None:
+                    self.encoder_prefix_metadata_prefixes.add(
+                        attn.compressed_cache_prefix
+                    )
+                if attn.indexer is not None:
+                    self.encoder_prefix_metadata_prefixes.add(
+                        attn.indexer.k_cache.prefix
+                    )
+                if (
+                    attn.compressor is not None
+                    and attn.compressor.state_cache is not None
+                ):
+                    self.encoder_prefix_metadata_prefixes.add(
+                        attn.compressor.state_cache.prefix
+                    )
+            for layer in islice(self.layers, self.boundary_layer_idx, self.end_layer):
+                attn = typing.cast(DeepseekV4DecoderLayer, layer).attn
+                self.decoder_boundary_metadata_prefixes.add(attn.swa_cache_layer.prefix)
+                if attn.compressed_cache_prefix is not None:
+                    self.decoder_boundary_metadata_prefixes.add(
+                        attn.compressed_cache_prefix
+                    )
+                if attn.indexer is not None:
+                    self.decoder_boundary_metadata_prefixes.add(
+                        attn.indexer.k_cache.prefix
+                    )
+                if (
+                    attn.compressor is not None
+                    and attn.compressor.state_cache is not None
+                ):
+                    self.decoder_boundary_metadata_prefixes.add(
+                        attn.compressor.state_cache.prefix
+                    )
+        # Experts with LoRA always finalize themselves.
+        if vllm_config.lora_config is None:
+            finalize_boundary_layer: DeepseekV4DecoderLayer | None = None
+            if self.decoder_replay_layers is not None:
+                finalize_boundary_layer = typing.cast(
+                    DeepseekV4DecoderLayer, self.layers[self.decoder_replay_start]
+                )
+            elif not self.encoder_only_prefill and self.boundary_cache is not None:
+                assert self.boundary_layer_idx is not None
+                finalize_boundary_layer = typing.cast(
+                    DeepseekV4DecoderLayer, self.layers[self.boundary_layer_idx]
+                )
+            defer_moe_finalize(
+                typing.cast(
+                    list[DeepseekV4DecoderLayer | DeepseekV4EncoderBoundaryLayer],
+                    list(islice(self.layers, self.start_layer, self.end_layer)),
+                ),
+                finalize_boundary_layer,
+                self.fuse_mhc_all_reduce,
+            )
+        if self.token_parallel_end not in (0, self.decoder_replay_start):
+            raise NotImplementedError(
+                "DeepSeek-V4.1 token-parallel layers gather every row back "
+                "for the decoder SWA bounded replay, which is off here."
+            )
+        # The attention metadata keys the token-parallel layers read, which the
+        # model state rebuilds for this rank's token shard.
+        self.token_parallel_prefixes: set[str] = set()
+        for layer in islice(self.layers, self.start_layer, self.token_parallel_end):
+            attn = typing.cast(DeepseekV4DecoderLayer, layer).attn
+            self.token_parallel_prefixes.add(attn.swa_cache_layer.prefix)
+            if attn.compressed_cache_prefix is not None:
+                self.token_parallel_prefixes.add(attn.compressed_cache_prefix)
+            if attn.indexer is not None:
+                self.token_parallel_prefixes.add(attn.indexer.k_cache.prefix)
+            if attn.compressor is not None and attn.compressor.state_cache is not None:
+                self.token_parallel_prefixes.add(attn.compressor.state_cache.prefix)
 
         # The n-gram hash needs a slot-keyed rolling store of compressed ids
-        # (chunked prefill / decode lookback); key it off the first local
-        # layer's sliding-window KV cache. Only PP ranks owning an engram
-        # layer need it.
+        # (chunked prefill / decode lookback); key it off the sliding-window KV
+        # cache of the first local layer whose metadata spans the whole batch,
+        # since the hash does. Only PP ranks owning an engram layer need it.
         self.engram_hash: NgramHashState | None = None
         self.engram_dp_shared_memory = bool(
             vllm_config.engram_config and vllm_config.engram_config.dp_shared_memory
@@ -1134,22 +2339,51 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             if engram is not None:
                 # Shared host tables and GPU peer reads look up only local tokens.
                 self.engram_dp_shared_memory = engram.embed_tokens.dp_size == 1
-                first_layer = next(
-                    iter(islice(self.layers, self.start_layer, self.end_layer))
-                )
-                swa_cache_module = first_layer.attn.swa_cache_layer
+                # Token-parallel steps replace these layers' metadata with the
+                # rank's shard: the token-parallel layers' always, the first
+                # replay layer's write when only the replay rows gather.
+                shard_prefixes = set(self.token_parallel_prefixes)
+                if self.token_parallel_end and self.decoder_replay_layers is not None:
+                    shard_prefixes |= self.decoder_replay_layers.write_prefixes
+                if self.encoder_only_prefill:
+                    assert self.encoder_only_boundary_layer is not None
+                    # The boundary global-cache layer is unsharded and always
+                    # carries full-batch query_start_loc metadata.
+                    boundary_layer = typing.cast(
+                        DeepseekV4EncoderBoundaryLayer,
+                        self.layers[self.encoder_only_boundary_layer],
+                    )
+                    swa_cache_module: nn.Module = boundary_layer.attn
+                    engram_swa_prefix: str = boundary_layer.attn.prefix
+                else:
+                    swa_cache_layer = next(
+                        typing.cast(DeepseekV4DecoderLayer, layer).attn.swa_cache_layer
+                        for layer in islice(
+                            self.layers, self.start_layer, self.end_layer
+                        )
+                        if typing.cast(
+                            DeepseekV4DecoderLayer, layer
+                        ).attn.swa_cache_layer.prefix
+                        not in shard_prefixes
+                    )
+                    swa_cache_module = swa_cache_layer
+                    engram_swa_prefix = swa_cache_layer.prefix
                 self.engram_hash = NgramHashState(
                     vllm_config, self.engram_layout, swa_cache_module
                 )
-                self.engram_swa_prefix = swa_cache_module.prefix
+                self.engram_swa_prefix = engram_swa_prefix
 
-        if get_pp_group().is_last_rank:
+        if get_pp_group().is_last_rank and not self.encoder_only_prefill:
             self.norm = RMSNorm(config.hidden_size, self.rms_norm_eps)
         else:
             self.norm = PPMissingLayer()
 
         spec_config = vllm_config.speculative_config
-        if get_pp_group().is_last_rank and needs_mtp_hidden_buffer(spec_config):
+        if (
+            get_pp_group().is_last_rank
+            and not self.encoder_only_prefill
+            and needs_mtp_hidden_buffer(spec_config)
+        ):
             self._mtp_hidden_buffer = torch.empty(
                 vllm_config.scheduler_config.max_num_batched_tokens,
                 self.hc_dim,
@@ -1200,6 +2434,355 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             )
         return IntermediateTensors(tensors)
 
+    def set_boundary_skip_batch(
+        self, batch: BoundarySkipBatch | None, ubatch_idx: int = 0
+    ) -> None:
+        self._boundary_skip_batches[ubatch_idx] = batch
+
+    def get_boundary_skip_batch(
+        self, ubatch_idx: int | None = None
+    ) -> BoundarySkipBatch | None:
+        if ubatch_idx is None:
+            ubatch_idx = dbo_current_ubatch_id()
+        return self._boundary_skip_batches.get(ubatch_idx)
+
+    def _prepare_engram_embeddings(
+        self, engram_hashes: torch.Tensor, layer_end: int
+    ) -> None:
+        if self.engram_batch is not None:
+            self.engram_batch.prepare_embeddings(engram_hashes)
+            return
+        gathered_hashes = gather_engram_hashes(
+            engram_hashes, dp_shared_memory=self.engram_dp_shared_memory
+        )
+        for layer in islice(self.layers, self.start_layer, layer_end):
+            engram = getattr(layer, "engram", None)
+            if engram is not None:
+                engram.prepare_embeddings(gathered_hashes[:, engram.layer_hash_index])
+
+    def _run_boundary_encoder_subgraph(
+        self,
+        dec_input_ids: torch.Tensor,
+        dec_positions: torch.Tensor,
+        dec_engram_hashes: torch.Tensor | None = None,
+        dec_engram_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Graph-capturable L0..boundary-1 subgraph for Case 2 non-boundary rows."""
+        assert self.boundary_layer_idx is not None
+        boundary_layer = self.boundary_layer_idx
+        dec_hidden = self.embed_input_ids(dec_input_ids)
+        if dec_engram_hashes is not None:
+            self._prepare_engram_embeddings(dec_engram_hashes, boundary_layer)
+        dec_x, dec_res, dec_post_mix, dec_res_mix, dec_pre_mix = self._run_layers(
+            range(self.start_layer, boundary_layer),
+            dec_hidden,
+            dec_positions,
+            dec_input_ids,
+            None,
+            None,
+            None,
+            None,
+            {},
+            dec_engram_hashes,
+            dec_engram_mask,
+        )
+        assert isinstance(dec_x, torch.Tensor)
+        if self.fuse_mhc_all_reduce:
+            dec_x = boundary_all_reduce(dec_x)
+        dec_res_20 = mhc_post_tilelang(dec_x, dec_res, dec_post_mix, dec_res_mix)
+        return (dec_res_20, dec_pre_mix)
+
+    def _run_boundary_decoder_subgraph(
+        self,
+        full_res_20: torch.Tensor,
+        positions: torch.Tensor,
+        input_ids: torch.Tensor | None,
+        full_pm_19: torch.Tensor,
+    ) -> tuple[torch.Tensor, ...]:
+        """Graph-capturable L{boundary}..end subgraph for boundary-skip steps."""
+        assert self.boundary_layer_idx is not None
+        boundary_layer = self.boundary_layer_idx
+        aux_hidden_by_layer: dict[int, torch.Tensor] = {}
+        if boundary_layer in self.aux_hidden_state_layers:
+            aux_hidden_by_layer[boundary_layer] = full_res_20.mean(dim=1)
+        hidden_states, residual, post_mix, res_mix, pre_mix = self._run_layers(
+            range(boundary_layer, self.end_layer),
+            full_res_20,
+            positions,
+            input_ids,
+            full_pm_19,
+            None,
+            None,
+            None,
+            aux_hidden_by_layer,
+        )
+        hidden_states = self._collapse(
+            hidden_states,
+            residual,
+            post_mix,
+            res_mix,
+            aux_hidden_by_layer,
+            positions.shape[0],
+        )
+        aux_outputs = [
+            aux_hidden_by_layer[layer_id]
+            for layer_id in self.aux_hidden_state_layers
+            if layer_id in aux_hidden_by_layer
+        ]
+        return (hidden_states, pre_mix, *aux_outputs)
+
+    def _forward_with_boundary_skip(
+        self,
+        boundary_skip: BoundarySkipBatch,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        inputs_embeds: torch.Tensor | None,
+        lookback_token_ids: torch.Tensor | None,
+    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]] | IntermediateTensors:
+        assert self.boundary_cache is not None and self.boundary_layer_idx is not None
+        assert get_pp_group().is_first_rank
+        if self.use_native_mega_moe and input_ids is not None:
+            input_ids = input_ids.to(torch.int64)
+
+        full_num_tokens = positions.shape[0]
+        boundary_layer = self.boundary_layer_idx
+
+        rep_res_20, rep_pm_19 = self.boundary_cache.load_full(
+            boundary_skip.boundary_slots
+        )
+        full_res_20 = torch.zeros(
+            (full_num_tokens, self.hc_mult, self.config.hidden_size),
+            dtype=rep_res_20.dtype,
+            device=rep_res_20.device,
+        )
+        full_pm_19 = torch.zeros(
+            (full_num_tokens, self.hc_mult),
+            dtype=rep_pm_19.dtype,
+            device=rep_pm_19.device,
+        )
+        if boundary_skip.boundary_rows.numel() > 0:
+            full_res_20.index_copy_(0, boundary_skip.boundary_rows, rep_res_20)
+            full_pm_19.index_copy_(0, boundary_skip.boundary_rows, rep_pm_19)
+
+        if boundary_skip.full_rows is not None or boundary_skip.full_is_dummy:
+            if boundary_skip.full_is_dummy:
+                dec_positions = positions.new_zeros(1)
+                dec_input_ids = None if input_ids is None else input_ids.new_zeros(1)
+                dec_inputs_embeds = (
+                    None
+                    if inputs_embeds is None
+                    else inputs_embeds.new_zeros((1, inputs_embeds.shape[-1]))
+                )
+                dec_lookback = (
+                    None
+                    if lookback_token_ids is None
+                    else lookback_token_ids.new_full(
+                        (1, lookback_token_ids.shape[1]), -1
+                    )
+                )
+            else:
+                full_rows = boundary_skip.full_rows
+                assert full_rows is not None
+                dec_positions = positions.index_select(0, full_rows)
+                dec_input_ids = (
+                    None if input_ids is None else input_ids.index_select(0, full_rows)
+                )
+                dec_inputs_embeds = (
+                    None
+                    if inputs_embeds is None
+                    else inputs_embeds.index_select(0, full_rows)
+                )
+                if lookback_token_ids is not None:
+                    assert boundary_skip.full_req_indices is not None
+                    dec_lookback = lookback_token_ids.index_select(
+                        0, boundary_skip.full_req_indices
+                    )
+                else:
+                    dec_lookback = None
+
+            assert boundary_skip.full_forward_context is not None
+            with override_forward_context(boundary_skip.full_forward_context):
+                dec_engram_hashes: torch.Tensor | None = None
+                dec_engram_mask: torch.Tensor | None = None
+                if self.engram_hash is not None and dec_input_ids is not None:
+                    if (
+                        not boundary_skip.full_is_dummy
+                        and boundary_skip.full_swa_query_start_loc is not None
+                        and self.engram_hash.ensure_cache()
+                    ):
+                        image_mask = image_sentinel_mask(dec_input_ids)
+                        dec_engram_mask = ~image_mask
+                        if dec_lookback is None:
+                            raise NotImplementedError(
+                                "engram needs `lookback_token_ids` "
+                                "from the model runner"
+                            )
+                        dec_engram_hashes = self.engram_hash(
+                            dec_input_ids,
+                            dec_positions,
+                            boundary_skip.full_swa_query_start_loc,
+                            image_mask,
+                            dec_lookback,
+                            image_sentinel_mask(dec_lookback),
+                        )
+                    else:
+                        dec_engram_hashes, dec_engram_mask = (
+                            self.engram_hash.dummy_hashes(dec_input_ids)
+                        )
+
+                if (
+                    boundary_skip.encoder_run_graph is not None
+                    and dec_inputs_embeds is None
+                    and dec_input_ids is not None
+                    and not self.use_sequence_parallel
+                ):
+                    enc_inputs: tuple[torch.Tensor, ...] = (
+                        (
+                            dec_input_ids,
+                            dec_positions,
+                            dec_engram_hashes,
+                            dec_engram_mask,
+                        )
+                        if dec_engram_hashes is not None and dec_engram_mask is not None
+                        else (dec_input_ids, dec_positions)
+                    )
+                    dec_res_20, dec_pm_19 = boundary_skip.encoder_run_graph(enc_inputs)
+                else:
+                    if dec_inputs_embeds is not None:
+                        dec_hidden = dec_inputs_embeds
+                    else:
+                        assert dec_input_ids is not None
+                        dec_hidden = self.embed_input_ids(dec_input_ids)
+                    if dec_engram_hashes is not None:
+                        self._prepare_engram_embeddings(
+                            dec_engram_hashes, boundary_layer
+                        )
+                    dec_num_tokens = dec_positions.shape[0]
+                    fc = boundary_skip.full_forward_context
+                    eager_ctx = (
+                        override_forward_context(
+                            replace(
+                                fc,
+                                cudagraph_runtime_mode=CUDAGraphMode.NONE,
+                                is_padding=None
+                                if fc.is_padding is None
+                                else fc.is_padding[:dec_num_tokens],
+                            )
+                        )
+                        if fc.cudagraph_runtime_mode != CUDAGraphMode.NONE
+                        else nullcontext()
+                    )
+                    with eager_ctx:
+                        if self.use_sequence_parallel:
+                            if (
+                                envs.VLLM_MOE_SKIP_PADDING
+                                and is_forward_context_available()
+                            ):
+                                active_fc = get_forward_context()
+                                active_fc.is_padding = sp_padding_mask(
+                                    active_fc.is_padding, dec_hidden
+                                )
+                            dec_hidden = sp_shard(dec_hidden)
+                            dec_input_ids_run = (
+                                None
+                                if dec_input_ids is None
+                                else sp_shard(dec_input_ids)
+                            )
+                        else:
+                            dec_input_ids_run = dec_input_ids
+
+                        dec_x, dec_res, dec_post_mix, dec_res_mix, dec_pre_mix = (
+                            self._run_layers(
+                                range(self.start_layer, boundary_layer),
+                                dec_hidden,
+                                dec_positions,
+                                dec_input_ids_run,
+                                None,
+                                None,
+                                None,
+                                None,
+                                {},
+                                dec_engram_hashes,
+                                dec_engram_mask,
+                            )
+                        )
+                        assert isinstance(dec_x, torch.Tensor)
+                        if self.fuse_mhc_all_reduce:
+                            dec_x = boundary_all_reduce(dec_x)
+                        dec_res_20 = mhc_post_tilelang(
+                            dec_x, dec_res, dec_post_mix, dec_res_mix
+                        )
+                        dec_pm_19 = dec_pre_mix
+                        if self.use_sequence_parallel:
+                            dec_res_20 = sp_all_gather(dec_res_20)[:dec_num_tokens]
+                            dec_pm_19 = sp_all_gather(dec_pm_19)[:dec_num_tokens]
+
+            if not boundary_skip.full_is_dummy:
+                assert boundary_skip.full_rows is not None
+                full_res_20.index_copy_(
+                    0, boundary_skip.full_rows, dec_res_20.to(full_res_20.dtype)
+                )
+                full_pm_19.index_copy_(
+                    0, boundary_skip.full_rows, dec_pm_19.to(full_pm_19.dtype)
+                )
+
+        if self.use_sequence_parallel:
+            if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
+                fc = get_forward_context()
+                fc.is_padding = sp_padding_mask(fc.is_padding, full_res_20)
+            full_res_20 = sp_shard(full_res_20)
+            full_pm_19 = sp_shard(full_pm_19)
+            run_input_ids = None if input_ids is None else sp_shard(input_ids)
+        else:
+            run_input_ids = input_ids
+
+        if boundary_skip.decoder_forward_context is not None:
+            with override_forward_context(boundary_skip.decoder_forward_context):
+                if (
+                    boundary_skip.decoder_run_graph is not None
+                    and run_input_ids is not None
+                    and not self.use_sequence_parallel
+                ):
+                    hidden_states, pre_mix, *aux_hidden_states = (
+                        boundary_skip.decoder_run_graph(
+                            (full_res_20, positions, run_input_ids, full_pm_19)
+                        )
+                    )
+                else:
+                    hidden_states, pre_mix, *aux_hidden_states = (
+                        self._run_boundary_decoder_subgraph(
+                            full_res_20, positions, run_input_ids, full_pm_19
+                        )
+                    )
+        else:
+            hidden_states, pre_mix, *aux_hidden_states = (
+                self._run_boundary_decoder_subgraph(
+                    full_res_20, positions, run_input_ids, full_pm_19
+                )
+            )
+        if not get_pp_group().is_last_rank:
+            if self.use_sequence_parallel:
+                hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
+                pre_mix = sp_all_gather(pre_mix)[:full_num_tokens]
+            return IntermediateTensors(
+                {"hidden_states": hidden_states, "pre_mix": pre_mix}
+            )
+        if self._mtp_hidden_buffer is not None:
+            if self.use_sequence_parallel:
+                hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
+                pre_mix = sp_all_gather(pre_mix)[:full_num_tokens]
+            start = dbo_current_ubatch_token_offset()
+            end = start + hidden_states.shape[0]
+            self._mtp_hidden_buffer[start:end].copy_(hidden_states.flatten(1))
+        assert pre_mix is not None
+        hidden_states = hc_collapse_triton(hidden_states, pre_mix)
+        hidden_states = self.norm(hidden_states)
+        if self.use_sequence_parallel and self._mtp_hidden_buffer is None:
+            hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
+        if len(aux_hidden_states) > 0:
+            return hidden_states, aux_hidden_states
+        return hidden_states
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -1208,7 +2791,18 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         inputs_embeds: torch.Tensor | None = None,
         lookback_token_ids: torch.Tensor | None = None,
         decode_step: "DecodeStep | None" = None,
-    ) -> torch.Tensor | IntermediateTensors:
+    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]] | IntermediateTensors:
+        if not self.encoder_only_prefill and self.boundary_cache is not None:
+            boundary_skip = self.get_boundary_skip_batch()
+            if boundary_skip is not None:
+                assert decode_step is None
+                return self._forward_with_boundary_skip(
+                    boundary_skip,
+                    input_ids,
+                    positions,
+                    inputs_embeds,
+                    lookback_token_ids,
+                )
         # A specialized decode step embeds from the executor's copy of the
         # table, which writes the first layer's hc streams too.
         embedding = (
@@ -1217,11 +2811,28 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             else None
         )
         streams: torch.Tensor | None = None
+        if self.token_parallel_end and not dbo_enabled():
+            # A microbatched step keeps the mode the model state set for it,
+            # so both microbatches run alike.
+            self.set_token_parallel_step(
+                shards_token_parallel_rows(
+                    positions.shape[0],
+                    self.token_parallel_min_tokens,
+                    get_forward_context().cudagraph_runtime_mode
+                    if is_forward_context_available()
+                    else CUDAGraphMode.NONE,
+                )
+            )
+        # Whether hidden_states already holds only this rank's token rows.
+        embedded_rows = False
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
             elif embedding is not None and embedding.accepts(input_ids):
                 hidden_states, streams = embedding(input_ids)
+            elif self.token_parallel_step:
+                hidden_states = sp_reduce_scatter(self.embed_tokens(input_ids))
+                embedded_rows = True
             else:
                 hidden_states = self.embed_input_ids(input_ids)
         else:
@@ -1324,14 +2935,24 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 streams=streams,
             )
 
+        if self.token_parallel_step and not embedded_rows:
+            # The experts take every row, so input_ids stay whole.
+            hidden_states = sp_shard(hidden_states)
+
         residual, post_mix, res_mix = None, None, None
         pre_mix: torch.Tensor | None = None
         if not get_pp_group().is_first_rank:
             assert intermediate_tensors is not None
             pre_mix = intermediate_tensors["pre_mix"]
         aux_hidden_by_layer: dict[int, torch.Tensor] = {}
+        layer_end = (
+            self.encoder_only_boundary_layer
+            if self.encoder_only_prefill
+            else self.decoder_replay_start
+        )
+        assert layer_end is not None
         hidden_states, residual, post_mix, res_mix, pre_mix = self._run_layers(
-            range(self.start_layer, self.decoder_replay_start),
+            range(self.start_layer, layer_end),
             hidden_states,
             positions,
             input_ids,
@@ -1343,8 +2964,58 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             engram_hashes,
             engram_mask,
         )
+        if self.encoder_only_prefill:
+            layer = self.layers[layer_end]
+            assert isinstance(
+                layer, (DeepseekV4DecoderLayer, DeepseekV4EncoderBoundaryLayer)
+            )
+            if getattr(self, "token_parallel_step", False):
+                group = get_token_parallel_group()
+                with dbo_handoff_slot(
+                    dbo_should_serialize_comm() and not dbo_in_handoff_slot()
+                ):
+                    return layer.write_global_cache(
+                        hidden_states,
+                        sp_shard(positions),
+                        pre_mix,
+                        post_mix,
+                        res_mix,
+                        residual,
+                        group=group,
+                        full_positions=positions,
+                    )
+            return layer.write_global_cache(
+                hidden_states,
+                positions,
+                pre_mix,
+                post_mix,
+                res_mix,
+                residual,
+            )
         late_aux: list[torch.Tensor] = []
-        if self.decoder_replay_layers is not None:
+        if self.token_parallel_step:
+            assert self.decoder_replay_layers is not None
+            assert isinstance(hidden_states, torch.Tensor)
+            states = (
+                hidden_states,
+                positions,
+                local_input_ids,
+                pre_mix,
+                post_mix,
+                res_mix,
+                residual,
+            )
+            if in_piecewise_cudagraph():
+                # Which rows gather is the step's choice: one graph break
+                # hands the shards to the replay layers.
+                hidden_states, pre_mix, *late_aux = (
+                    self.decoder_replay_layers.run_in_graph_break(
+                        self._replay_token_parallel, *states
+                    )
+                )
+            else:
+                hidden_states, pre_mix, *late_aux = self._replay_token_parallel(*states)
+        elif self.decoder_replay_layers is not None:
             hidden_states, pre_mix, *late_aux = self.decoder_replay_layers(
                 hidden_states,
                 positions,
@@ -1395,8 +3066,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             if self.use_sequence_parallel:
                 hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
                 pre_mix = sp_all_gather(pre_mix)[:full_num_tokens]
-            num_tokens = hidden_states.shape[0]
-            self._mtp_hidden_buffer[:num_tokens].copy_(hidden_states.flatten(1))
+            # A microbatch fills its own rows of the step's buffer.
+            start = dbo_current_ubatch_token_offset()
+            end = start + hidden_states.shape[0]
+            self._mtp_hidden_buffer[start:end].copy_(hidden_states.flatten(1))
 
         # Collapse the hc copies with the pre-mix from the last layer's FFN
         # mixes — the mix the reference applies via
@@ -1463,7 +3136,9 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             )
             if previous_aux is not None:
                 # idx is the one-based id of the layer whose post this is.
-                if self.use_sequence_parallel:
+                if self.use_sequence_parallel or (
+                    self.token_parallel_step and idx < self.token_parallel_end
+                ):
                     previous_aux = sp_all_gather(previous_aux)[:full_num_tokens]
                 aux_hidden_by_layer[idx] = previous_aux
         assert residual is not None and post_mix is not None
@@ -1491,6 +3166,153 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 final_aux = sp_all_gather(final_aux)[:full_num_tokens]
             aux_hidden_by_layer[self.end_layer] = final_aux
         return hidden_states
+
+    def set_token_parallel_step(self, active: bool) -> None:
+        """Shard the token-parallel layers' rows this step, or run every row.
+        The model state sets it before each step: a graph replay skips
+        `forward`, and its breaks read the layers' mode."""
+        if self.token_parallel_step == active:
+            return
+        self.token_parallel_step = active
+        for layer in islice(self.layers, self.start_layer, self.token_parallel_end):
+            typing.cast(DeepseekV4DecoderLayer, layer).set_token_parallel_step(active)
+
+    def _replay_token_parallel(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+        input_ids: torch.Tensor | None,
+        pre_mix: torch.Tensor,
+        post_mix: torch.Tensor,
+        res_mix: torch.Tensor,
+        residual: torch.Tensor,
+    ) -> tuple[torch.Tensor, ...]:
+        """Hand the token-parallel layers' shards to the replay layers: only
+        the replay batch's rows gather when its first layer writes every row's
+        KV from the shards, else every row gathers."""
+        replay = self.decoder_replay_layers
+        assert replay is not None
+        replay_batch = replay.replay_batch
+        if replay_batch is not None and replay_batch.shard_write:
+            return self._replay_from_shards(
+                hidden_states,
+                positions,
+                input_ids,
+                pre_mix,
+                post_mix,
+                res_mix,
+                residual,
+            )
+        # Keep lockstep with a peer microbatch taking `_replay_from_shards`,
+        # whose `write_kv` hands off its shared-bus KV/latent gather in a slot.
+        with dbo_handoff_slot(
+            dbo_should_serialize_comm() and not dbo_in_handoff_slot()
+        ):
+            pass
+        num_tokens = positions.shape[0]
+        hidden_states, residual, post_mix, res_mix, pre_mix = _per_dtype(
+            (hidden_states, residual, post_mix, res_mix, pre_mix),
+            lambda t: sp_all_gather(t)[:num_tokens],
+        )
+        return replay.run_eager(
+            hidden_states, positions, input_ids, pre_mix, post_mix, res_mix, residual
+        )
+
+    def _replay_from_shards(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+        input_ids: torch.Tensor | None,
+        pre_mix: torch.Tensor,
+        post_mix: torch.Tensor,
+        res_mix: torch.Tensor,
+        residual: torch.Tensor,
+    ) -> tuple[torch.Tensor, ...]:
+        """Token parallel: the first replay layer writes every row's KV from this
+        rank's shard, and only the replay batch's rows gather."""
+        replay = self.decoder_replay_layers
+        assert replay is not None and replay.replay_batch is not None
+        group = get_token_parallel_group()
+        with dbo_handoff_slot(
+            dbo_should_serialize_comm() and not dbo_in_handoff_slot()
+        ):
+            self.layers[self.decoder_replay_start].write_kv(
+                hidden_states,
+                sp_shard(positions),
+                input_ids,
+                pre_mix,
+                post_mix,
+                res_mix,
+                residual,
+                group,
+            )
+        replay_batch = replay.replay_batch
+        rows = replay_batch.rows
+        shard = hidden_states.shape[0]
+        rank = group.rank_in_group
+        tp_group = get_tp_group()
+        pynccl = getattr(tp_group.device_communicator, "pynccl_comm", None)
+        assert pynccl is not None
+
+        shard_sizes = replay_batch.shard_row_sizes
+        if (
+            shard_sizes is not None
+            and replay_batch.shard_size == shard
+            and len(shard_sizes) == group.world_size
+            and list(group.ranks) == list(tp_group.ranks)
+            and sum(shard_sizes) == rows.shape[0]
+        ):
+            start = sum(shard_sizes[:rank])
+            end = start + shard_sizes[rank]
+            local_owned = rows[start:end] - rank * shard
+            total_rows = rows.shape[0]
+            sizes_list = list(shard_sizes)
+
+            def gather_owned(t: torch.Tensor) -> torch.Tensor:
+                out = t.new_empty((total_rows, *t.shape[1:]))
+                pynccl.all_gatherv(out, t, sizes_list)
+                return out
+
+            # Rows are strictly ordered by token index, so each rank's owned
+            # subset forms a contiguous slice gathered directly without
+            # zero-padding or reduce-phase wire traffic.
+            hidden, resid, post, res_m, pre = _per_dtype(
+                tuple(
+                    t.index_select(0, local_owned)
+                    for t in (hidden_states, residual, post_mix, res_mix, pre_mix)
+                ),
+                lambda t: dbo_comm_handoff(gather_owned, t),
+            )
+        else:
+            local = rows - rank * shard
+            owned = (local >= 0) & (local < shard)
+            local = local.clamp(0, shard - 1)
+
+            def owned_rows(t: torch.Tensor) -> torch.Tensor:
+                picked = t.index_select(0, local)
+                return torch.where(owned.view(-1, *[1] * (t.dim() - 1)), picked, 0)
+
+            # Every row has one owner, so summing the ranks' rows gathers them
+            # exactly. One hand-off per dtype, like the gather of every row.
+            hidden, resid, post, res_m, pre = _per_dtype(
+                tuple(
+                    owned_rows(t)
+                    for t in (hidden_states, residual, post_mix, res_mix, pre_mix)
+                ),
+                lambda t: dbo_comm_handoff(pynccl.all_reduce, t),
+            )
+        return replay.run_rows(
+            [
+                hidden,
+                positions.index_select(0, rows),
+                None if input_ids is None else input_ids.index_select(0, rows),
+                pre,
+                post,
+                res_m,
+                resid,
+            ],
+            positions.shape[0],
+        )
 
     def _run_replay_layers(
         self,
@@ -1589,10 +3411,12 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 "the pipeline stage holding the last KV source layer must also "
                 "hold every layer after it"
             )
-        elif self.use_sequence_parallel or parallel_config.use_ubatching:
+        elif self.use_sequence_parallel or (
+            parallel_config.use_ubatching and parallel_config.data_parallel_size > 1
+        ):
             reason = (
-                "the replay-layer batch shrinks per rank, which sequence and "
-                "microbatching cannot follow"
+                "the replay-layer batch shrinks per rank, which sequence "
+                "parallelism and microbatches split mid-request cannot follow"
             )
         elif any(i >= cut for i in getattr(self.config, "engram_layer_ids", ())):
             reason = "an Engram layer sits at or after the last KV source layer"
@@ -1638,6 +3462,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             if name.startswith(("vision.", "aligner.", "image_")):
                 # Vision weights are loaded by the outer multimodal wrapper.
                 logger.warning_once("Skipping non-text weight: %s", name)
+                continue
+            if self.encoder_only_prefill and is_dsv41_encoder_only_unused_weight(
+                name, self.encoder_only_boundary_layer
+            ):
                 continue
             if ".shared_experts." in name:
                 if is_pp_missing_parameter(name, self):
@@ -1728,6 +3556,12 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                     )
                     weight_loader(param, loaded_weight)
                     loaded_params.add(name)
+                    # Engram.wkv_row: this rank's input rows of the same wkv.
+                    row_name = name.replace(".engram.wkv.", ".engram.wkv_row.")
+                    if row_name != name and row_name in params_dict:
+                        row_param = params_dict[row_name]
+                        row_param.weight_loader(row_param, loaded_weight)
+                        loaded_params.add(row_name)
                     continue
 
         return loaded_params
@@ -1773,6 +3607,33 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             num_experts=self.config.n_routed_experts,
             num_redundant_experts=first_layer.ffn.n_redundant_experts,
         )
+
+    def process_weights_after_loading(self) -> None:
+        """Materialize plain tensor buffers created under meta init so all
+        layers sharing them see device tensors."""
+        buffers = (
+            self.topk_indices_buffer,
+            self.candidate_block_buffer,
+            self._mtp_hidden_buffer,
+        )
+        needs_buffers = any(buf is not None and buf.is_meta for buf in buffers)
+        needs_engram_batch = (
+            self.engram_batch is not None and self.engram_batch.packed_rows.is_meta
+        )
+        if not needs_buffers and not needs_engram_batch:
+            return
+        device = next((p.device for p in self.parameters() if p.is_cuda), None)
+        if device is None:
+            device = next((p.device for p in self.parameters() if not p.is_meta), None)
+        if device is None:
+            return
+        for buffer in buffers:
+            if buffer is not None and buffer.is_meta:
+                torch.utils.swap_tensors(
+                    buffer, torch.empty_like(buffer, device=device)
+                )
+        if needs_engram_batch and self.engram_batch is not None:
+            self.engram_batch.materialize(device)
 
     def finalize_mhc_broadcast_weights(self) -> None:
         if not get_pp_group().is_first_rank or self.start_layer >= self.end_layer:
@@ -1890,10 +3751,18 @@ class DeepseekV41LLMForCausalLM(
         self.config = config
         # decode_backend=latency_specialized: a decode executor over self.model, built
         # by the model state once the weights are loaded.
-        self.specialized_decode_config = specialized_decode_config(vllm_config)
+        self.specialized_decode_config = (
+            None
+            if vllm_config.is_dsv41_encoder_only_prefill
+            else specialized_decode_config(vllm_config)
+        )
         self.specialized_decode: SpecializedDecode | None = None
         # SM80 and SM90 record the metadata builds of FULL decode steps.
-        self.records_decode_metadata = records_decode_metadata(vllm_config)
+        self.records_decode_metadata = (
+            False
+            if vllm_config.is_dsv41_encoder_only_prefill
+            else records_decode_metadata(vllm_config)
+        )
         expert_dtype = getattr(config, "expert_dtype", "fp4")
         self.hf_to_vllm_mapper = _make_deepseek_v4_weights_mapper(
             expert_dtype, _linear_scale_param_name(vllm_config, expert_dtype)
@@ -1902,10 +3771,14 @@ class DeepseekV41LLMForCausalLM(
         self.model = self.model_cls(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
-        if get_pp_group().is_last_rank:
+        if (
+            get_pp_group().is_last_rank
+            and not vllm_config.is_dsv41_encoder_only_prefill
+        ):
             self.lm_head = ParallelLMHead(
                 config.vocab_size,
                 config.hidden_size,
+                quant_config=vllm_config.quant_config,
                 prefix=maybe_prefix(prefix, "lm_head"),
             )
         else:
@@ -2007,6 +3880,60 @@ class DeepseekV41LLMForCausalLM(
     def decoder_replay_layers(self) -> DecoderReplayLayers | None:
         return self.model.decoder_replay_layers
 
+    @property
+    def token_parallel_prefixes(self) -> set[str]:
+        return self.model.token_parallel_prefixes
+
+    def set_token_parallel_step(self, active: bool) -> None:
+        self.model.set_token_parallel_step(active)
+
+    @property
+    def boundary_cache(self) -> DeepseekV4BoundaryCache | None:
+        return self.model.boundary_cache
+
+    @property
+    def encoder_prefix_metadata_prefixes(self) -> set[str]:
+        return self.model.encoder_prefix_metadata_prefixes
+
+    @property
+    def decoder_boundary_metadata_prefixes(self) -> set[str]:
+        return self.model.decoder_boundary_metadata_prefixes
+
+    @property
+    def use_sequence_parallel(self) -> bool:
+        return self.model.use_sequence_parallel
+
+    @property
+    def engram_hash(self) -> NgramHashState | None:
+        return self.model.engram_hash
+
+    def set_boundary_skip_batch(
+        self, batch: BoundarySkipBatch | None, ubatch_idx: int = 0
+    ) -> None:
+        self.model.set_boundary_skip_batch(batch, ubatch_idx)
+
+    def _run_boundary_encoder_subgraph(
+        self,
+        dec_input_ids: torch.Tensor,
+        dec_positions: torch.Tensor,
+        dec_engram_hashes: torch.Tensor | None = None,
+        dec_engram_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.model._run_boundary_encoder_subgraph(
+            dec_input_ids, dec_positions, dec_engram_hashes, dec_engram_mask
+        )
+
+    def _run_boundary_decoder_subgraph(
+        self,
+        full_res_20: torch.Tensor,
+        positions: torch.Tensor,
+        input_ids: torch.Tensor | None,
+        full_pm_19: torch.Tensor,
+    ) -> tuple[torch.Tensor, ...]:
+        return self.model._run_boundary_decoder_subgraph(
+            full_res_20, positions, input_ids, full_pm_19
+        )
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -2037,22 +3964,48 @@ class DeepseekV41LLMForCausalLM(
         loader = AutoWeightsLoader(self)
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
 
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        if name.startswith(("mtp.", "vision.", "aligner.", "image_")):
+            return True
+        return bool(
+            self.model.encoder_only_prefill
+            and is_dsv41_encoder_only_unused_weight(
+                name, self.model.encoder_only_boundary_layer
+            )
+        )
+
     def process_weights_after_loading(self) -> None:
+        from vllm.model_executor.model_loader.weight_snapshot import (
+            is_restoring_weight_snapshot,
+        )
+
         self.model.finalize_mhc_broadcast_weights()
+        if is_weights_pre_processed():
+            return
         config = self.model.vllm_config
         if config.engram_config and config.engram_config.use_thp:
-            # Loading weights refills the file cache; release it before MADV_COLLAPSE.
-            model_config = config.model_config
-            drop_checkpoint_cache(
-                model_config.model_weights or model_config.model,
-                revision=model_config.revision,
-                cache_dir=config.load_config.download_dir,
-            )
+            # Loading weights refills the file cache; release it before
+            # MADV_COLLAPSE. On a weight-snapshot hit, the checkpoint shards
+            # were never read and _allocate_huge_page_storage already collapsed
+            # the tables before pinning, so skip retrying MADV_COLLAPSE.
+            restoring_snapshot = is_restoring_weight_snapshot()
+            if not restoring_snapshot:
+                model_config = config.model_config
+                drop_checkpoint_cache(
+                    model_config.model_weights or model_config.model,
+                    revision=model_config.revision,
+                    cache_dir=config.load_config.download_dir,
+                    keep_weights=is_dspark_checkpoint_weight
+                    if shared_dspark_checkpoint(config)
+                    else None,
+                )
             for layer in islice(
                 self.model.layers, self.model.start_layer, self.model.end_layer
             ):
                 if layer.engram is not None:
-                    layer.engram.embed_tokens.collapse_huge_pages()
+                    layer.engram.embed_tokens.collapse_huge_pages(
+                        retry=not restoring_snapshot
+                    )
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
         return self.model.get_expert_mapping()

@@ -10,8 +10,10 @@ Includes the store worker, transfer threads, lookup server,
 and MooncakeDistributedStore integration.
 """
 
+import contextlib
 import dataclasses
 import functools
+import heapq
 import itertools
 import math
 import os
@@ -19,8 +21,9 @@ import queue
 import socket
 import threading
 import time
-from collections.abc import Callable, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor
+from collections import deque
+from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import Future, InvalidStateError
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from typing import Any, Literal, TypeVar, cast
@@ -37,6 +40,7 @@ from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    mooncake_store,
 )
 from vllm.distributed.kv_events import BlockStored
 from vllm.distributed.kv_transfer.kv_connector.utils import CircuitBreaker
@@ -48,6 +52,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer_engine_regis
     get_shared_transfer_engine,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import rdma_utils
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coalescing import (
+    CoalesceConfig,
+    coalesce_block_spans,
+    pack_coalesced_batches,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coordinator import (  # noqa: E501
     ExternalCachedBlockPool,
     MooncakeStoreCoordinator,
@@ -61,33 +70,53 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  
     ReqMeta,
     TailKeyBoundary,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.direct_read import (  # noqa: E501
+    LocalLayerRegion,
+    MooncakeStoreHandshakeMetadata,
+    build_remote_direct_read_batch,
+    build_worker_direct_read_state,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (  # noqa: E501
     ATTENTION_STORE_LAYOUTS,
     AttentionStoreLayout,
+    DcpBlockOwnedStoreLayout,
     KeyMetadata,
     LayerRangeObjects,
     LayerRangeStoreLayout,
     MambaStoreLayout,
-    PoolKey,
     RankLocalStoreLayout,
     StoreLayout,
     StoreShardId,
     TokenMajorStoreLayout,
+    _schema_fingerprint,
     group_compact_kernel_blocks,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import (  # noqa: E501
+    BUDGET_MS_SIZE,
     LOOKUP_MSG,
+    PROBE_DIRECT_MSG,
+    REQUEST_ID_SIZE,
     RESET_MSG,
     RESP_ERR,
+    RESP_EXPIRED,
     RESP_OK,
     decode_lookup_response,
+    decode_probe_direct_request,
+    decode_probe_direct_response,
     encode_lookup_response,
+    encode_probe_direct_request,
+    encode_probe_direct_response,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.saved_key_cache import (  # noqa: E501
+    ConfirmedSavedKeyCache,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.selective_lease import (  # noqa: E501
     SelectiveLookupLease,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.store_service import (
+    MOONCAKE_MASTER_METRICS_PORT,
     MooncakeStoreService,
+    StagePlacement,
 )
 from vllm.distributed.mooncake_store import MooncakeStoreConfig, setup_mooncake_store
 from vllm.distributed.utils import get_default_pp_partition, get_pp_indices
@@ -95,7 +124,11 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.utils.math_utils import cdiv
-from vllm.utils.network_utils import get_ip, make_zmq_socket
+from vllm.utils.network_utils import (
+    get_ip,
+    get_open_zmq_inproc_path,
+    make_zmq_socket,
+)
 from vllm.utils.torch_utils import is_non_overlapping_and_dense
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.kv_cache_utils import (
@@ -118,6 +151,7 @@ from .metrics import MooncakeStoreConnectorStats
 logger = init_logger(__name__)
 
 MOONCAKE_NO_AVAILABLE_HANDLE = -200
+_STOP_SENTINEL = object()
 _T = TypeVar("_T")
 
 
@@ -251,14 +285,12 @@ def _store_pp_partition(store_pp_size: object, num_layers: int) -> list[int]:
 def resolve_store_tp_size(extra_config: dict[str, Any]) -> int | None:
     """Resolve the common Store TP requested by connector config."""
     if extra_config.get("enable_store_tp_lcm") is True:
-        prefill_tp_sizes = extra_config.get("prefill_tp_sizes")
-        if not isinstance(prefill_tp_sizes, list) or not prefill_tp_sizes:
+        tp_sizes = extra_config.get("tp_sizes", extra_config.get("prefill_tp_sizes"))
+        if not isinstance(tp_sizes, list) or not tp_sizes:
             return None
-        if any(
-            type(tp_size) is not int or tp_size <= 0 for tp_size in prefill_tp_sizes
-        ):
+        if any(type(tp_size) is not int or tp_size <= 0 for tp_size in tp_sizes):
             return None
-        return math.lcm(*prefill_tp_sizes)
+        return math.lcm(*tp_sizes)
 
     store_tp_size = extra_config.get("store_tp_size")
     return store_tp_size if type(store_tp_size) is int and store_tp_size > 0 else None
@@ -565,8 +597,9 @@ class KVTransferThread(threading.Thread):
         self.kv_event_lock = threading.Lock()
         self.kv_events: list[BlockStored] = []
 
-    def add_request(self, request: ReqMeta) -> None:
+    def add_request(self, request: ReqMeta) -> bool:
         self.request_queue.put(request)
+        return True
 
     def get_and_clear_finished_requests(self) -> set[str]:
         with self.done_task_lock:
@@ -578,12 +611,24 @@ class KVTransferThread(threading.Thread):
         with self.done_task_lock:
             self.finished_requests.add(req_id)
 
+    def stop(self, timeout: float | None = 5.0) -> None:
+        """Signal the transfer thread to stop after draining queued items."""
+        try:
+            self.request_queue.put(_STOP_SENTINEL, timeout=timeout)
+        except queue.Full:
+            return
+        if self.is_alive() and threading.current_thread() is not self:
+            self.join(timeout=timeout)
+
     def run(self):
         self.ready_event.set()
         while True:
             request_data = None
             try:
                 request_data = self.request_queue.get()
+                if request_data is _STOP_SENTINEL:
+                    self.request_queue.task_done()
+                    return
                 if request_data is None:
                     logger.warning("Received a None request!")
                     self.request_queue.task_done()
@@ -647,6 +692,8 @@ class KVCacheStoreSendingThread(KVTransferThread):
         supports_group_ids: bool = False,
         record_operation: Callable[..., None] | None = None,
         group_participates: Sequence[bool] | None = None,
+        group_put_phases: Sequence[int] | None = None,
+        confirmed_saved_keys: ConfirmedSavedKeyCache | None = None,
     ):
         super().__init__(
             store_service.store,
@@ -661,6 +708,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
         self.store_service = store_service
         # Only ranks with identical group bytes may stripe PUTs (e.g., MLA).
         self.group_put_steps = group_put_steps
+        self.group_put_phases = group_put_phases
         self.coord = coord
         self.kv_role = kv_role
         self.group_participates = (
@@ -684,10 +732,12 @@ class KVCacheStoreSendingThread(KVTransferThread):
         self.replicate_config = replicate_config
         self.enable_group_semantics = enable_group_semantics
         self.supports_group_ids = supports_group_ids
+        self.confirmed_saved_keys = confirmed_saved_keys
 
         # Pause store requests when CPU/disk offloading is under pressure.
         self._store_pressure_active = False
         self._skip_store_requests: set[str] = set()
+        self._dropped_backpressure_count = 0
 
         # Per-request high-water mark of complete hybrid checkpoints.
         self._saved_offset: dict[str, int] = {}
@@ -695,14 +745,50 @@ class KVCacheStoreSendingThread(KVTransferThread):
         # token suffix without full snapshots on the normal path.
         self._retry_token_ids: dict[str, tuple[int, list[int]]] = {}
 
-    def add_request(self, request: ReqMeta) -> None:
+    def _put_phase(self, group_id: int) -> int:
+        """Chunk phase of this rank in the group's PUT stride; by default it
+        rotates per group to balance load across ranks."""
+        if self.group_put_phases is not None:
+            return self.group_put_phases[group_id]
+        return (self.tp_rank + group_id) % self.group_put_steps[group_id]
+
+    @property
+    def dropped_backpressure_count(self) -> int:
+        with self.done_task_lock:
+            return self._dropped_backpressure_count
+
+    def add_request(self, request: ReqMeta) -> bool:
         # Register before enqueueing so a job is never picked up unledgered.
         assert request.store_job_id is not None
         with self.done_task_lock:
             self.stored_requests.setdefault(request.req_id, set()).add(
                 request.store_job_id
             )
+        if self.request_queue.maxsize > 0:
+            try:
+                self.request_queue.put_nowait(request)
+                return True
+            except queue.Full:
+                with self.done_task_lock:
+                    self._dropped_backpressure_count += 1
+                # Retire immediately so the scheduler releases pinned GPU blocks
+                # without stalling the Prefill critical path.
+                self.finish_store_job(request)
+                self._record_operation(
+                    "save_put",
+                    time.perf_counter(),
+                    0,
+                    status="dropped_backpressure",
+                )
+                logger.warning_once(
+                    "Mooncake async save queue full (maxsize=%d); dropping "
+                    "writeback job off the Prefill critical path and releasing "
+                    "pinned blocks.",
+                    self.request_queue.maxsize,
+                )
+                return False
         super().add_request(request)
+        return True
 
     def is_live_store_job(self, req_meta: ReqMeta) -> bool:
         with self.done_task_lock:
@@ -832,12 +918,14 @@ class KVCacheStoreSendingThread(KVTransferThread):
             db = self.token_databases[group_id]
             # Distribute across ranks by the same rule as normal chunks.
             put_step = self.group_put_steps[group_id]
-            put_step_rank = (self.tp_rank + group_id) % put_step
+            put_step_rank = self._put_phase(group_id)
             shard_ids = db.store_layout.local_shard_ids
             block_size = db.store_layout.block_size
             block_start = (cdiv(num_tokens, block_size) - 1) * block_size
             for start in range(block_start, num_tokens, db.chunk_size):
                 if start // db.chunk_size % put_step != put_step_rank:
+                    continue
+                if not db.store_layout.holds_chunk(start):
                     continue
                 end = min(start + db.chunk_size, num_tokens)
                 key_hash = req_meta.block_hashes[end // hash_block_size - 1]
@@ -862,6 +950,8 @@ class KVCacheStoreSendingThread(KVTransferThread):
         try:
             results = self.store_service.check_save_exists(keys)
         except Exception as e:
+            if self.confirmed_saved_keys is not None:
+                self.confirmed_saved_keys.clear()
             self._record_operation(
                 "save_exists",
                 start,
@@ -882,6 +972,8 @@ class KVCacheStoreSendingThread(KVTransferThread):
             "save_exists", start, len(keys), status=status, num_failed_keys=len(failed)
         )
         if failed:
+            if self.confirmed_saved_keys is not None:
+                self.confirmed_saved_keys.clear()
             logger.warning(
                 "Mooncake existence check failed for request %s: "
                 "%d/%d keys failed (codes=%s)",
@@ -921,9 +1013,23 @@ class KVCacheStoreSendingThread(KVTransferThread):
             if self.enable_group_semantics and self.supports_group_ids
             else None
         )
+        if self.confirmed_saved_keys is not None:
+            unconfirmed = self.confirmed_saved_keys.filter_unconfirmed(keys)
+            if not unconfirmed:
+                return True
+            if len(unconfirmed) != len(keys):
+                keys = [keys[i] for i in unconfirmed]
+                addrs = [addrs[i] for i in unconfirmed]
+                sizes = [sizes[i] for i in unconfirmed]
+                if group_ids is not None:
+                    group_ids = [group_ids[i] for i in unconfirmed]
         exists = self._check_keys_exist(req_meta.req_id, keys)
         if exists is None:
             return False
+        if self.confirmed_saved_keys is not None:
+            existing = [keys[i] for i, e in enumerate(exists) if e == 1]
+            if existing:
+                self.confirmed_saved_keys.mark_confirmed(existing)
         missing = [i for i, e in enumerate(exists) if e != 1]
         if not missing:
             return True
@@ -943,6 +1049,8 @@ class KVCacheStoreSendingThread(KVTransferThread):
         try:
             res = self.store_service.put(keys, addrs, sizes, self.replicate_config)
         except Exception as e:
+            if self.confirmed_saved_keys is not None:
+                self.confirmed_saved_keys.clear()
             self._record_operation(
                 "save_put",
                 put_start,
@@ -968,6 +1076,8 @@ class KVCacheStoreSendingThread(KVTransferThread):
             num_failed_keys=len(failed),
         )
         if failed:
+            if self.confirmed_saved_keys is not None:
+                self.confirmed_saved_keys.clear()
             failed_codes = {res[i] for i in failed}
             logger.warning(
                 "Boundary-state put failed for request %s: %d/%d keys failed "
@@ -981,6 +1091,8 @@ class KVCacheStoreSendingThread(KVTransferThread):
                 self._mark_request_skipped_for_pressure(req_meta)
             return False
 
+        if self.confirmed_saved_keys is not None:
+            self.confirmed_saved_keys.mark_confirmed(keys)
         if self._clear_store_pressure():
             logger.info(
                 "Mooncake CPU/disk offloading pressure cleared after a "
@@ -1030,8 +1142,12 @@ class KVCacheStoreSendingThread(KVTransferThread):
             if not self._maybe_offload_boundary_states(req_meta):
                 return
 
-            save_start = self._saved_offset.get(req_id, 0)
+            save_start = max(
+                self._saved_offset.get(req_id, 0),
+                req_meta.verified_store_tokens // lcm_block_size * lcm_block_size,
+            )
             if checkpoint_len <= save_start:
+                save_completed = True
                 return
 
             # Within each lcm region only per-spec relevant chunks are loaded
@@ -1062,9 +1178,8 @@ class KVCacheStoreSendingThread(KVTransferThread):
             for g_idx, db in enumerate(self.token_databases):
                 if not self.group_participates[g_idx]:
                     continue
-                # Rotate the stride phase per group to balance load across ranks.
                 put_step = self.group_put_steps[g_idx]
-                put_step_rank = (self.tp_rank + g_idx) % put_step
+                put_step_rank = self._put_phase(g_idx)
                 store_mask = store_masks[g_idx]
                 group_blocks = block_ids_per_group[g_idx]
                 for start, end, block_hash in db.process_tokens(
@@ -1084,6 +1199,8 @@ class KVCacheStoreSendingThread(KVTransferThread):
                             or not store_mask[mask_idx]
                         ):
                             continue
+                    if not db.store_layout.holds_chunk(start):
+                        continue
                     if block_idx >= len(group_blocks) or (
                         group_blocks[block_idx] == NULL_BLOCK_ID
                     ):
@@ -1109,10 +1226,30 @@ class KVCacheStoreSendingThread(KVTransferThread):
                 save_completed = not missing_source_blocks
                 return
 
+            if self.confirmed_saved_keys is not None:
+                unconfirmed_indices = self.confirmed_saved_keys.filter_unconfirmed(keys)
+                if not unconfirmed_indices:
+                    save_completed = not missing_source_blocks
+                    return
+                if len(unconfirmed_indices) != len(keys):
+                    starts = [starts[i] for i in unconfirmed_indices]
+                    ends = [ends[i] for i in unconfirmed_indices]
+                    keys = [keys[i] for i in unconfirmed_indices]
+                    if event_specs is not None:
+                        event_specs = [event_specs[i] for i in unconfirmed_indices]
+                    group_indices = [group_indices[i] for i in unconfirmed_indices]
+                    store_shard_ids = [store_shard_ids[i] for i in unconfirmed_indices]
+
             # Check which blocks already exist (dedup)
             exists_states = self._check_keys_exist(req_id, keys)
             if exists_states is None:
                 return
+            if self.confirmed_saved_keys is not None:
+                existing_keys = [
+                    keys[i] for i, exists in enumerate(exists_states) if exists == 1
+                ]
+                if existing_keys:
+                    self.confirmed_saved_keys.mark_confirmed(existing_keys)
             missing_indices = [
                 i for i, exists in enumerate(exists_states) if exists != 1
             ]
@@ -1197,6 +1334,8 @@ class KVCacheStoreSendingThread(KVTransferThread):
                     self.replicate_config,
                 )
             except Exception as e:
+                if self.confirmed_saved_keys is not None:
+                    self.confirmed_saved_keys.clear()
                 self._record_operation(
                     "save_put",
                     put_start,
@@ -1220,6 +1359,8 @@ class KVCacheStoreSendingThread(KVTransferThread):
                 )
                 failed_codes = {res[i] for i in failed_indices}
                 if failed_indices:
+                    if self.confirmed_saved_keys is not None:
+                        self.confirmed_saved_keys.clear()
                     logger.warning(
                         "batch_put failed: %d/%d keys failed "
                         "(codes=%s, batch_bytes=%d), first_key=%s",
@@ -1229,6 +1370,8 @@ class KVCacheStoreSendingThread(KVTransferThread):
                         batch_bytes,
                         keys[0],
                     )
+                elif self.confirmed_saved_keys is not None:
+                    self.confirmed_saved_keys.mark_confirmed(keys)
                 if (
                     MOONCAKE_NO_AVAILABLE_HANDLE in failed_codes
                     and not self._mark_request_skipped_for_pressure(req_meta)
@@ -1345,6 +1488,14 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         record_operation: Callable[..., None] | None = None,
         group_participates: Sequence[bool] | None = None,
         is_hma_required: bool = False,
+        pp_rank: int = 0,
+        tp_size: int = 1,
+        num_blocks: int = 0,
+        group_tp_replication_factors: Sequence[int] | None = None,
+        local_layer_regions: dict[str, LocalLayerRegion] | None = None,
+        local_attention_tensors: dict[str, torch.Tensor] | None = None,
+        local_attention_specs: dict[str, AttentionSpec] | None = None,
+        confirmed_saved_keys: ConfirmedSavedKeyCache | None = None,
     ):
         super().__init__(
             store_service.store,
@@ -1361,6 +1512,18 @@ class KVCacheStoreRecvingThread(KVTransferThread):
             if group_participates is not None
             else [True] * len(token_databases)
         )
+        self.pp_rank = pp_rank
+        self.tp_size = tp_size
+        self._num_blocks = num_blocks
+        self._group_tp_replication_factors = (
+            tuple(group_tp_replication_factors)
+            if group_tp_replication_factors is not None
+            else (1,) * len(token_databases)
+        )
+        self._local_layer_regions = local_layer_regions or {}
+        self._local_attention_tensors = local_attention_tensors or {}
+        self._local_attention_specs = local_attention_specs or {}
+        self._remote_stage_layouts: dict[tuple[Any, ...], AttentionStoreLayout] = {}
         # _invalid_block_ids can be access by both the Worker and RecvingThread
         self._invalid_block_ids_lock = threading.Lock()
         self._invalid_block_ids: set[int] = set()
@@ -1378,6 +1541,7 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         )
         self.coord = coord
         self.store_service = store_service
+        self.confirmed_saved_keys = confirmed_saved_keys
 
     def _add_load_error_block_ids(self, block_ids: list[int]) -> None:
         with self._invalid_block_ids_lock:
@@ -1425,80 +1589,146 @@ class KVCacheStoreRecvingThread(KVTransferThread):
             self.request_queue.task_done()
 
     def _load_request(self, req_meta: ReqMeta):
-        token_len = req_meta.load_spec.token_len  # type: ignore[union-attr]
+        load_spec = req_meta.load_spec
+        assert load_spec is not None
+        token_len = load_spec.token_len
         req_id = req_meta.req_id
-        mask_num = (
-            req_meta.load_spec.vllm_cached_tokens  # type: ignore[union-attr]
-            // self.block_size
-            * self.block_size
-        )
-
-        # Skip chunks the consumer's per-group spec wouldn't populate
-        # locally (e.g. SWA pre-window) even if the producer stored them.
-        load_mask_per_group = self.coord.load_mask(req_meta.block_hashes, token_len)
-        tail_key_boundaries = {
-            boundary.group_id: boundary.num_tokens
-            for boundary in (
-                req_meta.load_spec.tail_key_boundaries  # type: ignore[union-attr]
-            )
-        }
+        remote_direct_read = load_spec.remote_direct_read
 
         addr_list: list[list[int]] = []
         size_list: list[list[int]] = []
         key_list: list[str] = []
         block_id_list: list[int] = []
-        for g_idx, db in enumerate(self.token_databases):
-            if not self.group_participates[g_idx]:
-                continue
-            mask = load_mask_per_group[g_idx]
-            chunks: list[tuple[int, int]] = []
-            store_shard_ids: list[StoreShardId] = []
-            for start, end, block_hash in db.process_tokens(
-                token_len,
-                req_meta.block_hashes,
-                mask_num,
-            ):
-                block_index = start // db.store_layout.block_size
-                if block_index >= len(mask) or not mask[block_index]:
-                    continue
-                boundary_tokens = (
-                    tail_key_boundaries.get(g_idx) if end == token_len else None
-                )
-                if boundary_tokens is not None:
-                    block_hash = req_meta.block_hashes[
-                        boundary_tokens // db.hash_block_size - 1
-                    ]
-                for store_shard_id in db.store_layout.local_shard_ids:
-                    key_list.append(db.store_layout.key_for(store_shard_id, block_hash))
-                    chunks.append((start, end))
-                    store_shard_ids.append(store_shard_id)
-            g_addrs, g_sizes, g_block_ids = db.store_layout.prepare_values(
-                chunks,
-                req_meta.block_ids[g_idx],
-                store_shard_ids,
+        remote_touched_blocks: set[int] | None = None
+
+        if remote_direct_read is not None:
+            (
+                key_list,
+                addr_list,
+                size_list,
+                block_id_list,
+                remote_touched_blocks,
+            ) = build_remote_direct_read_batch(
+                remote_spec=remote_direct_read,
+                start_tokens=load_spec.vllm_cached_tokens,
+                token_len=token_len,
+                block_hashes=req_meta.block_hashes,
+                block_ids=req_meta.block_ids,
+                pp_rank=self.pp_rank,
+                tp_rank=self.tp_rank,
+                tp_size=self.tp_size,
+                num_blocks=self._num_blocks,
+                group_tp_replication_factors=self._group_tp_replication_factors,
+                local_layer_regions=self._local_layer_regions,
+                local_attention_tensors=self._local_attention_tensors,
+                local_attention_specs=self._local_attention_specs,
+                stage_layout_cache=self._remote_stage_layouts,
             )
-            addr_list.extend(g_addrs)
-            size_list.extend(g_sizes)
-            block_id_list.extend(g_block_ids)
+        else:
+            default_mask_num = (
+                load_spec.vllm_cached_tokens // self.block_size * self.block_size
+            )
+            # Skip chunks the consumer's per-group spec wouldn't populate
+            # locally (e.g. SWA pre-window) even if the producer stored them.
+            load_mask_per_group = self.coord.load_mask(req_meta.block_hashes, token_len)
+            tail_key_boundaries = {
+                boundary.group_id: boundary.num_tokens
+                for boundary in load_spec.tail_key_boundaries
+            }
+            load_group_ids = load_spec.group_ids
+            for g_idx, db in enumerate(self.token_databases):
+                if not self.group_participates[g_idx]:
+                    continue
+                if load_group_ids is not None and g_idx not in load_group_ids:
+                    continue
+                mask_num = (
+                    load_spec.vllm_cached_tokens // db.chunk_size * db.chunk_size
+                    if load_group_ids is not None
+                    else default_mask_num
+                )
+                mask = load_mask_per_group[g_idx]
+                chunks: list[tuple[int, int]] = []
+                store_shard_ids: list[StoreShardId] = []
+                for start, end, block_hash in db.process_tokens(
+                    token_len,
+                    req_meta.block_hashes,
+                    mask_num,
+                ):
+                    block_index = start // db.store_layout.block_size
+                    if block_index >= len(mask) or not mask[block_index]:
+                        continue
+                    if not db.store_layout.holds_chunk(start):
+                        continue
+                    boundary_tokens = (
+                        tail_key_boundaries.get(g_idx) if end == token_len else None
+                    )
+                    if boundary_tokens is not None:
+                        block_hash = req_meta.block_hashes[
+                            boundary_tokens // db.hash_block_size - 1
+                        ]
+                    for store_shard_id in db.store_layout.local_shard_ids:
+                        key_list.append(
+                            db.store_layout.key_for(store_shard_id, block_hash)
+                        )
+                        chunks.append((start, end))
+                        store_shard_ids.append(store_shard_id)
+                g_addrs, g_sizes, g_block_ids = db.store_layout.prepare_values(
+                    chunks,
+                    req_meta.block_ids[g_idx],
+                    store_shard_ids,
+                )
+                addr_list.extend(g_addrs)
+                size_list.extend(g_sizes)
+                block_id_list.extend(g_block_ids)
 
         if not key_list:
             return
 
-        # Rotate aligned lists by tp_rank for load balancing.
-        rotation = self.tp_rank % len(key_list)
-        key_list_c = _rotate_list(key_list, rotation)
-        addr_list_c = _rotate_list(addr_list, rotation)
-        size_list_c = _rotate_list(size_list, rotation)
-        block_id_list_c = _rotate_list(block_id_list, rotation)
-
-        load_batches = [
-            (
-                key_list_c,
-                addr_list_c,
-                size_list_c,
-                block_id_list_c,
+        coalesce_cfg = getattr(self.store_service, "coalesce_config", CoalesceConfig())
+        pre_coalesced = False
+        if coalesce_cfg.enabled:
+            spans = coalesce_block_spans(
+                key_list,
+                addr_list,
+                size_list,
+                block_ids=block_id_list,
+                max_coalesce_bytes=coalesce_cfg.max_coalesce_bytes,
+                sort_by_address=coalesce_cfg.sort_by_address,
             )
-        ]
+            # Rotate intact contiguous spans across TP ranks so load balancing
+            # preserves physical contiguity inside every span.
+            rotation = self.tp_rank % len(spans)
+            spans = _rotate_list(spans, rotation)
+            key_list_c = [k for span in spans for k in span.keys]
+            addr_list_c = [a for span in spans for a in span.entry_addrs]
+            size_list_c = [s for span in spans for s in span.entry_sizes]
+            block_id_list_c = [b for span in spans for b in span.block_ids]
+            packed = pack_coalesced_batches(
+                spans,
+                min_coalesce_bytes=coalesce_cfg.min_coalesce_bytes,
+                max_batch_bytes=coalesce_cfg.max_batch_bytes,
+            )
+            load_batches = [
+                (batch.keys, batch.addrs, batch.sizes, batch.block_ids)
+                for batch in packed
+            ]
+            pre_coalesced = True
+        else:
+            # Rotate aligned lists by tp_rank for load balancing.
+            rotation = self.tp_rank % len(key_list)
+            key_list_c = _rotate_list(key_list, rotation)
+            addr_list_c = _rotate_list(addr_list, rotation)
+            size_list_c = _rotate_list(size_list, rotation)
+            block_id_list_c = _rotate_list(block_id_list, rotation)
+
+            load_batches = [
+                (
+                    key_list_c,
+                    addr_list_c,
+                    size_list_c,
+                    block_id_list_c,
+                )
+            ]
         if self.usable_disk_offload_buffer_budget_bytes is not None:
             total_staging_bytes = sum(
                 _estimate_disk_offload_staging_bytes(size) for size in size_list_c
@@ -1565,7 +1795,12 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                     tiers_by_key = _get_replica_tiers_by_key(self.store, batch_keys)
                 # Reset so the recorded RPC duration excludes tier lookup.
                 load_get_start = time.perf_counter()
-                res = self.store_service.get(batch_keys, batch_addrs, batch_sizes)
+                res = self.store_service.get(
+                    batch_keys,
+                    batch_addrs,
+                    batch_sizes,
+                    pre_coalesced=pre_coalesced,
+                )
                 if tiers_by_key is not None:
                     _log_mooncake_load_tier_summary(
                         req_id, batch_keys, res, tiers_by_key
@@ -1586,11 +1821,17 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                     num_failed_keys=len(failed),
                 )
                 if failed:
-                    self._report_load_error(
-                        req_id,
-                        [block_id for _, _, block_id in failed]
-                        + remaining_blocks[len(batch_block_ids) :],
+                    if self.confirmed_saved_keys is not None:
+                        self.confirmed_saved_keys.invalidate(
+                            key for key, _, _ in failed
+                        )
+                    error_blocks = (
+                        list(remote_touched_blocks)
+                        if remote_touched_blocks is not None
+                        else [block_id for _, _, block_id in failed]
+                        + remaining_blocks[len(batch_block_ids) :]
                     )
+                    self._report_load_error(req_id, error_blocks)
                     logger.warning(
                         "Failed to get %d Mooncake keys from sub-batch "
                         "(batch_keys=%d, first_failures=%s)",
@@ -1601,7 +1842,14 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                     break
                 remaining_blocks = remaining_blocks[len(batch_block_ids) :]
         except Exception as e:
-            self._report_load_error(req_id, remaining_blocks)
+            if self.confirmed_saved_keys is not None:
+                self.confirmed_saved_keys.clear()
+            self._report_load_error(
+                req_id,
+                list(remote_touched_blocks)
+                if remote_touched_blocks is not None
+                else remaining_blocks,
+            )
             self._record_operation(
                 "load_get",
                 load_get_start,
@@ -1637,8 +1885,11 @@ def _reused_transfer_engine() -> SharedMooncakeTransferEngine:
 class MooncakeStoreWorker:
     """Worker-side component for MooncakeStoreConnector."""
 
-    # Bare workers built with __new__ in tests read this default.
+    # Bare workers built with __new__ in tests read these defaults.
     _reuse_pd_transfer_engine: bool = False
+    _handshake_metadata: MooncakeStoreHandshakeMetadata | None = None
+    confirmed_saved_keys: ConfirmedSavedKeyCache | None = None
+    _last_store_reset_epoch: int = 0
 
     @staticmethod
     def _create_mem_pool(
@@ -1760,16 +2011,56 @@ class MooncakeStoreWorker:
                 shared.protocol,
             )
         else:
-            local_hostname = rdma_utils.get_requester_local_hostname(get_ip())
+            local_hostname = mooncake_store.for_current_gpu(
+                store_config.local_hostname_per_gpu, "local_hostname_per_gpu"
+            ) or rdma_utils.get_requester_local_hostname(get_ip())
+
+        self.coalesce_config = CoalesceConfig.from_extra_config(extra_config)
+        raw_save_queue_maxsize = extra_config.get("async_save_queue_maxsize", 0)
+        if type(raw_save_queue_maxsize) is not int or raw_save_queue_maxsize < 0:
+            raise ValueError(
+                "async_save_queue_maxsize must be a non-negative integer, "
+                f"got {raw_save_queue_maxsize!r}"
+            )
+        self._save_queue_maxsize = raw_save_queue_maxsize
+        if (
+            extra_config.get("enable_dest_device_affinity") is True
+            and store_config.protocol == "rdma"
+        ):
+            os.environ.setdefault("MC_ENABLE_DEST_DEVICE_AFFINITY", "1")
 
         self.store = MooncakeDistributedStore()
-        self.store_service = MooncakeStoreService(self.store)
         setup_mooncake_store(
             self.store, store_config, local_hostname, engine=shared_engine
         )
 
-        preferred_segment = rdma_utils.get_configured_preferred_segment(extra_config)
+        preferred_segment = rdma_utils.get_configured_preferred_segment(
+            extra_config
+        ) or mooncake_store.for_current_gpu(
+            store_config.preferred_segment_per_gpu, "preferred_segment_per_gpu"
+        )
         self.preferred_segment = preferred_segment
+        # A pipeline-parallel chunk is one object per stage; keep the stages on
+        # one segment so they are evicted together (StagePlacement).
+        placement = None
+        if (
+            self.pp_size > 1
+            and preferred_segment is None
+            and extra_config.get("colocate_pipeline_stages", True)
+        ):
+            master_host = store_config.master_server_address.rpartition(":")[0]
+            placement = StagePlacement(
+                extra_config.get(
+                    "master_metrics_url",
+                    f"http://{master_host}:{MOONCAKE_MASTER_METRICS_PORT}/metrics",
+                )
+            )
+        self.store_service = MooncakeStoreService(
+            self.store,
+            placement,
+            save_queue_maxsize=self._save_queue_maxsize,
+            coalesce_config=self.coalesce_config,
+        )
         self.store_replicate_config = ReplicateConfig()
         self.enable_group_semantics = (
             str(extra_config.get("enable_group_semantics", "False")).strip().lower()
@@ -1845,10 +2136,25 @@ class MooncakeStoreWorker:
         self.finished_store_req: set[str] = set()
         self._kv_connector_stats_lock = threading.Lock()
         self.kv_connector_stats = MooncakeStoreConnectorStats()
+        self._last_store_reset_epoch = 0
+        self.confirmed_saved_keys: ConfirmedSavedKeyCache | None = (
+            ConfirmedSavedKeyCache.from_envs() if self.can_put else None
+        )
+        if self.confirmed_saved_keys is not None:
+            logger.info(
+                "Mooncake confirmed-saved key cache enabled "
+                "(max_entries=%d, ttl_s=%.1f)",
+                self.confirmed_saved_keys.max_entries,
+                self.confirmed_saved_keys.ttl_s,
+            )
 
         self._kv_cache_config = kv_cache_config
         self.token_dbs: list[ChunkedTokenDatabase] = []
         self._selective_lease: SelectiveLookupLease | None = None
+        self._handshake_metadata: MooncakeStoreHandshakeMetadata | None = None
+        self._local_layer_regions: dict[str, LocalLayerRegion] = {}
+        self._local_attention_tensors: dict[str, torch.Tensor] = {}
+        self._local_attention_specs: dict[str, AttentionSpec] = {}
 
         # a capacity-only instance does not need below utils
         if self._capacity_only:
@@ -1869,12 +2175,21 @@ class MooncakeStoreWorker:
             kv_cache_config, vllm_config, self.block_size, self.hash_block_size
         )
         self._kv_cache_groups = self.coord.kv_cache_groups
+        self._dcp_block_owned = self._is_dcp_block_owned(
+            parallel_config.cp_kv_cache_interleave_size
+        )
         self._group_tp_replication_factors = (
             self._compute_group_tp_replication_factors()
         )
         self.store_tp_size, rank_local_format, store_group_plans = (
             self._select_store_layout(extra_config)
         )
+        if store_group_plans is None and self._dcp_block_owned:
+            # Rank-local entries hold each DCP rank's own slice of a block.
+            self._dcp_block_owned = False
+            self._group_tp_replication_factors = (
+                self._compute_group_tp_replication_factors()
+            )
         num_layers = model_config.get_total_num_hidden_layers()
         stages = [
             get_pp_indices(num_layers, rank, self.pp_size)
@@ -1887,7 +2202,7 @@ class MooncakeStoreWorker:
             model_name=model_config.model.rstrip("/").split("/")[-1],
             tp_rank=self.tp_rank,
             pcp_rank=self.pcp_rank,
-            dcp_rank=self.dcp_rank,
+            dcp_rank=0 if self._dcp_block_owned else self.dcp_rank,
             layer_range=stages[self.pp_rank],
             cache_prefix=cache_prefix,
             store_namespace=(
@@ -1918,6 +2233,22 @@ class MooncakeStoreWorker:
                 self._lookup_key_prefixes,
                 self._record_kv_connector_operation,
             )
+
+    def _rank_local_namespace(
+        self, store_namespace: str, block_size: int, specs: Sequence[KVCacheSpec]
+    ) -> str:
+        """Namespace of rank-local keys. An object holds this rank's slice of
+        its layers' pages: readers must share the TP, PCP and DCP sizes, block
+        size and layer specs fingerprinted here, and the layers its key's
+        layer range names."""
+        layout = (
+            self.tp_size,
+            self.pcp_size,
+            self.dcp_size,
+            block_size,
+            tuple(map(repr, specs)),
+        )
+        return f"{store_namespace}@rank_local:{_schema_fingerprint(layout)}"
 
     def _select_store_layout(
         self, extra_config: dict[str, Any]
@@ -1964,8 +2295,8 @@ class MooncakeStoreWorker:
             fallback_reason = "Store chunk size is not aligned to prefix_match_unit"
         elif store_layout_cls is None:
             fallback_reason = f"unsupported KV cache layout {cache_layout}"
-        elif self.pcp_size != 1 or self.dcp_size != 1:
-            fallback_reason = "PCP or DCP is enabled"
+        elif self.pcp_size != 1 or (self.dcp_size != 1 and not self._dcp_block_owned):
+            fallback_reason = "PCP or sub-block DCP interleave is enabled"
         elif str(extra_config.get("enable_cross_layers_blocks", "False")).lower() == (
             "true"
         ):
@@ -2015,7 +2346,7 @@ class MooncakeStoreWorker:
 
         rank_local_format = f"rank_local_tp{self.tp_size}_layout_{cache_layout.name}"
         requested_topology = (
-            extra_config.get("prefill_tp_sizes")
+            extra_config.get("tp_sizes", extra_config.get("prefill_tp_sizes"))
             if lcm_store_tp_enabled
             else extra_config.get("store_tp_size")
         )
@@ -2130,15 +2461,21 @@ class MooncakeStoreWorker:
             )
             plan = plans[group_idx] if plans is not None else None
             if plan is None:
+                namespace = functools.partial(
+                    self._rank_local_namespace,
+                    metadata.store_namespace,
+                    group.block_size,
+                )
                 group_metadata = dataclasses.replace(
                     metadata,
                     group_id=group_idx,
                     tp_rank=(
                         self.tp_rank // self._group_tp_replication_factors[group_idx]
                     ),
+                    store_namespace=namespace(_group_layer_specs(group)),
                 )
                 range_objects = _group_range_objects(
-                    group_metadata, group, layer_ranges, draft_layers
+                    group_metadata, group, layer_ranges, draft_layers, namespace
                 )
                 token_dbs.append(
                     ChunkedTokenDatabase(
@@ -2197,6 +2534,12 @@ class MooncakeStoreWorker:
                         functools.partial(self._store_tp_range_namespace, plan),
                     ),
                 )
+                if self._dcp_block_owned and group.dcp_sharded:
+                    store_layout = DcpBlockOwnedStoreLayout(
+                        cast(AttentionStoreLayout, store_layout),
+                        self.dcp_size,
+                        self.dcp_rank,
+                    )
             else:
                 store_layout = MambaStoreLayout(
                     group_metadata,
@@ -2216,6 +2559,13 @@ class MooncakeStoreWorker:
                 )
             )
         return token_dbs
+
+    def _physical_block_size(self, group: KVCacheGroup) -> int:
+        """Tokens per block of `group` on one rank; the coordinator's block
+        spans the tokens of all DCP ranks."""
+        return (
+            group.block_size // self.dcp_size if group.dcp_sharded else group.block_size
+        )
 
     def _make_store_group_plan(
         self,
@@ -2246,9 +2596,16 @@ class MooncakeStoreWorker:
             attention_specs, logical_tp_size, store_shard_count, store_chunk_size = (
                 resolved
             )
+            local_block_size = self._physical_block_size(group)
+            if (
+                self._dcp_block_owned
+                and group.dcp_sharded
+                and store_chunk_size != local_block_size
+            ):
+                return None
             return _StoreGroupPlan(
                 layer_specs=layer_specs,
-                local_block_size=group.block_size,
+                local_block_size=local_block_size,
                 logical_tp_size=logical_tp_size,
                 store_shard_count=store_shard_count,
                 tp_rank=self.tp_rank // replication_factor,
@@ -2286,8 +2643,41 @@ class MooncakeStoreWorker:
             return None
         return torch.cuda.use_mem_pool(self._mem_pool)
 
+    def _is_dcp_block_owned(self, interleave: int) -> bool:
+        """Whether every DCP-sharded group keeps each physical block whole on
+        one DCP rank, replicates it across TP (MLA) and hashes within it, so
+        the block's Store entries equal those written without DCP."""
+        if self.dcp_size == 1 or self.pcp_size != 1:
+            return False
+        sharded = [group for group in self._kv_cache_groups if group.dcp_sharded]
+        return bool(sharded) and all(
+            group.block_size == interleave * self.dcp_size
+            and interleave % self.hash_block_size == 0
+            and all(isinstance(spec, MLAAttentionSpec) for spec in group.distinct_specs)
+            for group in sharded
+        )
+
+    def _dcp_owned_put_phases(self) -> list[int]:
+        """Chunk phase each group's PUT stride assigns to this rank. A
+        block-owned DCP group stripes by TP rank, so its phase lands on chunks
+        this rank's DCP slice holds."""
+        return [
+            (
+                self.tp_rank % step
+                if self._dcp_block_owned and group.dcp_sharded
+                else (self.tp_rank + g) % step
+            )
+            for g, (group, step) in enumerate(
+                zip(
+                    self._kv_cache_groups,
+                    self._group_tp_replication_factors,
+                    strict=True,
+                )
+            )
+        ]
+
     def _group_tp_replication_factor(self, group: KVCacheGroup) -> int:
-        if self.dcp_size > 1:
+        if self.dcp_size > 1 and not self._dcp_block_owned:
             return 1
         inner_specs = group.distinct_specs
         if any(isinstance(inner, MambaSpec) for inner in inner_specs):
@@ -2309,7 +2699,7 @@ class MooncakeStoreWorker:
 
     def _init_lookup_key_prefixes(self) -> None:
         def rank_namespaces(factor: int) -> tuple[tuple[int, int, int], ...]:
-            if self.dcp_size > 1:
+            if self.dcp_size > 1 and not self._dcp_block_owned:
                 # DCP is a TP subdivision: dcp_rank == tp_rank % dcp_size.
                 return tuple(
                     (tp_rank, pcp_rank, tp_rank % self.dcp_size)
@@ -2402,10 +2792,23 @@ class MooncakeStoreWorker:
                         )
                     else:
                         self._device_regions[base_addr] = region_len
+            # Each block pool (device, HiSparse host, decoupled SSM state) has
+            # its own block count; a group without local layers falls back to
+            # the tensors of its own pool.
+            pool_tensors: dict[tuple[bool, bool], list[torch.Tensor]] = {}
+            for group in self._kv_cache_groups:
+                pool_tensors.setdefault(
+                    (group.host_resident, group.ssm_state_pool), []
+                ).extend(
+                    cache
+                    for name in group.layer_names
+                    for cache in cache_by_layer.get(name, ())
+                )
             for group_id, (group, db) in enumerate(
                 zip(self._kv_cache_groups, self.token_dbs, strict=True)
             ):
                 tp_shared = self.store_tp_size is not None
+                num_blocks = self._kv_cache_config.num_blocks_of(group)
                 group_views = [
                     (name, views[:1] if tp_shared else views)
                     for name in group.layer_names
@@ -2419,17 +2822,49 @@ class MooncakeStoreWorker:
                 if not group_tensors and not isinstance(
                     db.store_layout, LayerRangeStoreLayout
                 ):
-                    group_tensors = cache_tensors
+                    group_tensors = pool_tensors.get(
+                        (group.host_resident, group.ssm_state_pool), []
+                    )
                 if not isinstance(db.store_layout, RankLocalStoreLayout):
                     group_tensors = [
-                        group_kernel_blocks(cache, self.num_blocks)
+                        group_kernel_blocks(cache, num_blocks)
                         for cache in group_tensors
                     ]
                 db.store_layout.register_kv_caches(
                     group_tensors,
-                    self.num_blocks,
+                    num_blocks,
                     layer_names=[name for name, views in group_views for _ in views],
                 )
+
+            (
+                self._handshake_metadata,
+                self._local_layer_regions,
+                self._local_attention_tensors,
+                self._local_attention_specs,
+            ) = build_worker_direct_read_state(
+                kv_cache_config=self._kv_cache_config,
+                kv_cache_groups=[
+                    dataclasses.replace(
+                        group, block_size=self._physical_block_size(group)
+                    )
+                    for group in self._kv_cache_groups
+                ],
+                token_dbs=self.token_dbs,
+                group_tp_replication_factors=self._group_tp_replication_factors,
+                cache_by_layer=cache_by_layer,
+                num_blocks=self.num_blocks,
+                tp_rank=self.tp_rank,
+                tp_size=self.tp_size,
+                pp_rank=self.pp_rank,
+                pp_size=self.pp_size,
+                pcp_size=self.pcp_size,
+                dcp_size=self.dcp_size,
+                hash_block_size=self.hash_block_size,
+                kv_cache_layout_name=(
+                    self.cache_config.get_resolved_kv_cache_layout().name
+                ),
+                dcp_block_owned=self._dcp_block_owned,
+            )
 
         registered_buffers: dict[int, int] = {}
         num_host_segments = 0
@@ -2457,11 +2892,7 @@ class MooncakeStoreWorker:
             for layer_name, value in group_caches:
                 cache = _layer_views(value)[0]
                 is_host_resident = group.host_resident
-                if is_host_resident:
-                    num_blocks = self._kv_cache_config.hisparse_host_num_blocks
-                    assert num_blocks is not None
-                else:
-                    num_blocks = self._kv_cache_config.num_blocks
+                num_blocks = self._kv_cache_config.num_blocks_of(group)
                 cache, block_compact = group_compact_kernel_blocks(cache, num_blocks)
                 cache_storage = cache.untyped_storage()
                 if is_host_resident:
@@ -2555,6 +2986,10 @@ class MooncakeStoreWorker:
                 group_participates=[
                     group.prefix_cacheable for group in self._kv_cache_groups
                 ],
+                group_put_phases=(
+                    self._dcp_owned_put_phases() if self._dcp_block_owned else None
+                ),
+                confirmed_saved_keys=self.confirmed_saved_keys,
             )
             self.kv_send_thread.start()
 
@@ -2575,6 +3010,14 @@ class MooncakeStoreWorker:
                     group.prefix_cacheable for group in self._kv_cache_groups
                 ],
                 is_hma_required=self._is_hma_required,
+                pp_rank=self.pp_rank,
+                tp_size=self.tp_size,
+                num_blocks=self.num_blocks,
+                group_tp_replication_factors=self._group_tp_replication_factors,
+                local_layer_regions=self._local_layer_regions,
+                local_attention_tensors=self._local_attention_tensors,
+                local_attention_specs=self._local_attention_specs,
+                confirmed_saved_keys=self.confirmed_saved_keys,
             )
             recv_thread.name = f"KVCacheStoreRecvingThread-{i}"
             recv_thread.start()
@@ -2586,8 +3029,18 @@ class MooncakeStoreWorker:
             "Started %d Mooncake KV-load receive thread(s)", self.num_recv_threads
         )
 
+    def clear_confirmed_saved_keys(self) -> None:
+        if self.confirmed_saved_keys is not None:
+            self.confirmed_saved_keys.clear()
+
+    def _sync_store_reset_epoch(self, metadata: MooncakeStoreConnectorMetadata) -> None:
+        if metadata.store_reset_epoch != self._last_store_reset_epoch:
+            self._last_store_reset_epoch = metadata.store_reset_epoch
+            self.clear_confirmed_saved_keys()
+
     def unregister_kv_caches(self) -> None:
         """Unregister device KV buffers after the engine has drained transfers."""
+        self.clear_confirmed_saved_keys()
         for addr in self._device_regions.keys() - self._released_regions:
             if self.store.unregister_buffer(addr) != 0:
                 raise RuntimeError(f"Mooncake unregister_buffer failed for {addr:#x}")
@@ -2595,6 +3048,7 @@ class MooncakeStoreWorker:
 
     def restore_kv_caches(self) -> None:
         """Register the released regions again: same addresses, new pages."""
+        self.clear_confirmed_saved_keys()
         for addr in list(self._released_regions):
             if self.store.register_buffer(addr, self._device_regions[addr]) != 0:
                 raise RuntimeError(f"Mooncake register_buffer failed for {addr:#x}")
@@ -2609,6 +3063,7 @@ class MooncakeStoreWorker:
         """
         if self._capacity_only:
             return
+        self._sync_store_reset_epoch(metadata)
 
         for request in metadata.requests:
             load_spec = request.load_spec
@@ -2627,6 +3082,7 @@ class MooncakeStoreWorker:
         """
         if self._capacity_only or not self.can_put:
             return
+        self._sync_store_reset_epoch(metadata)
 
         # A request may be re-admitted in the step reporting its preemption.
         assert self.kv_send_thread is not None
@@ -2765,22 +3221,282 @@ class MooncakeStoreWorker:
             return None
         return MooncakeStoreWorkerMetadata(completed_saves=completed_saves)
 
+    def get_handshake_metadata(self) -> MooncakeStoreHandshakeMetadata | None:
+        if getattr(self, "_capacity_only", False):
+            return None
+        return self._handshake_metadata
+
+    def _memory_resident_end(
+        self,
+        candidate_keys: list[str],
+        group_entries: list[list[tuple[int, int, int]]],
+        start_tokens: int,
+        verified_end: int,
+        align_tokens: int,
+    ) -> int:
+        """Longest prefix of `[start_tokens, verified_end)` whose keys all have
+        a DRAM replica, aligned to `align_tokens`."""
+        keys = [
+            candidate_keys[pos + j]
+            for entries in group_entries
+            for chunk_end, pos, count in entries
+            if chunk_end <= verified_end
+            for j in range(count)
+        ]
+        tier_start = time.perf_counter()
+        try:
+            replicas = self.store.batch_get_replica_desc(keys)
+        except Exception as e:
+            self._record_kv_connector_operation(
+                "lookup_tier",
+                time.perf_counter() - tier_start,
+                len(keys),
+                status="error",
+                num_failed_keys=len(keys),
+            )
+            logger.warning("Mooncake replica-tier probe failed: %s", e)
+            return start_tokens
+        in_memory = {
+            key
+            for key in keys
+            if any(r.is_memory_replica() for r in replicas.get(key, ()))
+        }
+        resident_end = verified_end
+        for entries in group_entries:
+            group_end = start_tokens
+            for chunk_end, pos, count in entries:
+                if chunk_end > verified_end or not all(
+                    candidate_keys[pos + j] in in_memory for j in range(count)
+                ):
+                    break
+                group_end = chunk_end
+            resident_end = min(resident_end, group_end)
+        num_disk_only = len(keys) - len(in_memory)
+        self._record_kv_connector_operation(
+            "lookup_tier",
+            time.perf_counter() - tier_start,
+            len(keys),
+            status="partial_failure" if num_disk_only else "ok",
+            num_failed_keys=num_disk_only,
+        )
+        return (resident_end // align_tokens) * align_tokens
+
+    def probe_direct_prefix(
+        self,
+        start_tokens: int,
+        target_tokens: int,
+        hash_block_size: int,
+        align_tokens: int,
+        probe_groups: Sequence[tuple[int, Sequence[str]]],
+        block_hashes: Sequence[BlockHash],
+        memory_only: bool = False,
+    ) -> int | None:
+        """Verify contiguous key presence for `[start_tokens, target_tokens)`
+        across explicit remote or local direct-read key prefixes.
+
+        With `memory_only` and a disk tier, a key counts as present only while
+        it has a DRAM replica: the caller has another source for the rest, and
+        a disk-tier read can outlast the read lease.
+
+        Returns the longest contiguous verified token boundary in
+        `[start_tokens, target_tokens]` aligned to `align_tokens`, or `None`
+        on store RPC error.
+        """
+        if (
+            self._capacity_only
+            or target_tokens <= start_tokens
+            or hash_block_size <= 0
+            or align_tokens <= 0
+            or not probe_groups
+            or not block_hashes
+        ):
+            return start_tokens
+
+        usable_end = min(target_tokens, len(block_hashes) * hash_block_size)
+        if usable_end <= start_tokens:
+            return start_tokens
+
+        candidate_keys: list[str] = []
+        # Per-group list of (chunk_end, key_offset, key_count)
+        group_entries: list[list[tuple[int, int, int]]] = []
+        for chunk_size, prefixes in probe_groups:
+            if (
+                chunk_size <= 0
+                or chunk_size % hash_block_size != 0
+                or start_tokens % chunk_size != 0
+                or not prefixes
+            ):
+                return start_tokens
+            entries: list[tuple[int, int, int]] = []
+            prefixes_at = tuple(f"{p}@" for p in prefixes)
+            append_key = candidate_keys.append
+            num_prefixes = len(prefixes_at)
+            for chunk_start in range(
+                start_tokens, usable_end - chunk_size + 1, chunk_size
+            ):
+                chunk_end = chunk_start + chunk_size
+                hash_hex = block_hashes[chunk_end // hash_block_size - 1].hex()
+                pos = len(candidate_keys)
+                for key_prefix_at in prefixes_at:
+                    append_key(key_prefix_at + hash_hex)
+                entries.append((chunk_end, pos, num_prefixes))
+            if not entries:
+                return start_tokens
+            group_entries.append(entries)
+
+        if not candidate_keys:
+            return start_tokens
+
+        exists_fn = (
+            self.store.batch_is_exist
+            if self._selective_lease is None
+            else self._selective_lease.probe
+        )
+        lookup_start = time.perf_counter()
+        try:
+            res = self.store_service.lookup_exists(candidate_keys, exists_fn)
+        except Exception as e:
+            self.clear_confirmed_saved_keys()
+            self._record_kv_connector_operation(
+                "lookup_exists",
+                time.perf_counter() - lookup_start,
+                len(candidate_keys),
+                status="error",
+                num_failed_keys=len(candidate_keys),
+            )
+            logger.error("Remote connection failed in direct-read probe: %s", e)
+            return None
+
+        failed_keys = sum(value < 0 for value in res)
+        status = "ok"
+        if failed_keys:
+            status = (
+                "error" if failed_keys == len(candidate_keys) else "partial_failure"
+            )
+        self._record_kv_connector_operation(
+            "lookup_exists",
+            time.perf_counter() - lookup_start,
+            len(candidate_keys),
+            status=status,
+            num_failed_keys=failed_keys,
+        )
+        if failed_keys:
+            if status == "error":
+                self.clear_confirmed_saved_keys()
+            return None
+        if self.confirmed_saved_keys is not None:
+            self.confirmed_saved_keys.invalidate(
+                key
+                for key, value in zip(candidate_keys, res, strict=True)
+                if value == 0
+            )
+
+        verified_end = usable_end
+        for entries in group_entries:
+            group_end = start_tokens
+            for chunk_end, pos, count in entries:
+                if all(res[pos + j] == 1 for j in range(count)):
+                    group_end = chunk_end
+                else:
+                    break
+            verified_end = min(verified_end, group_end)
+        verified_end = (verified_end // align_tokens) * align_tokens
+        if (
+            memory_only
+            and self.disk_offload_buffer_budget_bytes is not None
+            and verified_end > start_tokens
+        ):
+            verified_end = self._memory_resident_end(
+                candidate_keys, group_entries, start_tokens, verified_end, align_tokens
+            )
+        if verified_end <= start_tokens or self._selective_lease is None:
+            return max(start_tokens, verified_end)
+
+        # Selective lease mode: pin only the keys that will actually be read.
+        for _ in range(2):
+            if verified_end <= start_tokens:
+                return start_tokens
+            lease_keys: list[str] = []
+            lease_spans: list[tuple[int, int, int]] = []
+            for entries in group_entries:
+                for chunk_end, pos, count in entries:
+                    if chunk_end > verified_end:
+                        break
+                    lpos = len(lease_keys)
+                    lease_keys.extend(candidate_keys[pos : pos + count])
+                    lease_spans.append((chunk_end, lpos, count))
+            lease_start = time.perf_counter()
+            try:
+                lease_res = self.store.batch_is_exist(lease_keys)
+            except Exception as e:
+                self._record_kv_connector_operation(
+                    "lookup_lease",
+                    time.perf_counter() - lease_start,
+                    len(lease_keys),
+                    status="error",
+                    num_failed_keys=len(lease_keys),
+                )
+                logger.error("Failed to lease direct-read keys: %s", e)
+                return start_tokens
+            lease_errors = sum(value < 0 for value in lease_res)
+            if lease_errors:
+                self._record_kv_connector_operation(
+                    "lookup_lease",
+                    time.perf_counter() - lease_start,
+                    len(lease_keys),
+                    status="error",
+                    num_failed_keys=lease_errors,
+                )
+                return start_tokens
+            first_evicted_end: int | None = None
+            evicted_count = 0
+            for chunk_end, lpos, count in lease_spans:
+                if not all(lease_res[lpos + j] == 1 for j in range(count)):
+                    evicted_count += 1
+                    if first_evicted_end is None or chunk_end < first_evicted_end:
+                        first_evicted_end = chunk_end
+            self._record_kv_connector_operation(
+                "lookup_lease",
+                time.perf_counter() - lease_start,
+                len(lease_keys),
+                status="partial_failure" if evicted_count else "ok",
+                num_failed_keys=evicted_count,
+            )
+            if first_evicted_end is None:
+                return verified_end
+            verified_end = ((first_evicted_end - 1) // align_tokens) * align_tokens
+        return start_tokens
+
     def lookup(
-        self, num_tokens: int, block_hashes: Sequence[BlockHash]
+        self,
+        num_tokens: int,
+        block_hashes: Sequence[BlockHash],
+        start_tokens: int = 0,
     ) -> MooncakeLookupResult | None:
         """Check how many prefix tokens exist in the store.
 
         Checks across all rank-specific key namespaces that may be loaded. A
         hit covering all `num_tokens` is re-derived below the request end so
         the last token is recomputed for sampling.
+
+        HBM holds the first `start_tokens`: the full-attention blocks there
+        count as stored, keys only a shorter hit reads are skipped, and a hit
+        that does not pass `start_tokens` is reported as none.
         """
         if self._capacity_only:
             return MooncakeLookupResult(0)
 
         token_len = self.coord.align_lookup_length(num_tokens)
-        if not block_hashes or token_len <= 0:
+        if not block_hashes or token_len <= start_tokens:
             return MooncakeLookupResult(0)
 
+        lcm_block_size = self.coord.lcm_block_size
+        local_end = (
+            min(start_tokens, len(block_hashes) * self.hash_block_size)
+            // lcm_block_size
+            * lcm_block_size
+        )
+        group_starts = self.coord.suffix_lookup_starts(local_end)
         # Build per-(group, hash) candidate keys expanded across rank namespaces.
         # candidate_meta stores (group, hash_bytes, end_token) for each key slice.
         candidate_keys: list[str] = []
@@ -2791,13 +3507,15 @@ class MooncakeStoreWorker:
             if not self._kv_cache_groups[g_idx].prefix_cacheable:
                 continue
             spec_block_size = self._kv_cache_groups[g_idx].block_size
-            key_prefixes = self._lookup_key_prefixes[g_idx]
+            key_prefixes_at = tuple(f"{p}@" for p in self._lookup_key_prefixes[g_idx])
+            append_key = candidate_keys.append
+            append_meta = candidate_meta.append
             lookup_mask = None if lookup_masks is None else lookup_masks[g_idx]
             unit_size = self.hash_block_size if fine_grained else db.chunk_size
             max_units = (
                 min(token_len, len(block_hashes) * self.hash_block_size) // unit_size
             )
-            for unit_id in range(max_units):
+            for unit_id in range(group_starts[g_idx] // unit_size, max_units):
                 block_id = unit_id * unit_size // spec_block_size
                 if lookup_mask is not None and (
                     block_id >= len(lookup_mask) or not lookup_mask[block_id]
@@ -2806,11 +3524,9 @@ class MooncakeStoreWorker:
                 end_token = (unit_id + 1) * unit_size
                 h = block_hashes[end_token // self.hash_block_size - 1]
                 hash_hex = h.hex()
-                for key_prefix in key_prefixes:
-                    candidate_keys.append(
-                        PoolKey.build_key_string(key_prefix, hash_hex)
-                    )
-                candidate_meta.append((g_idx, bytes(h), end_token))
+                for key_prefix_at in key_prefixes_at:
+                    append_key(key_prefix_at + hash_hex)
+                append_meta((g_idx, h if type(h) is bytes else bytes(h), end_token))
 
         if not candidate_keys:
             return MooncakeLookupResult(0)
@@ -2824,6 +3540,7 @@ class MooncakeStoreWorker:
         try:
             res = self.store_service.lookup_exists(candidate_keys, exists_fn)
         except Exception as e:
+            self.clear_confirmed_saved_keys()
             self._record_kv_connector_operation(
                 "lookup_exists",
                 time.perf_counter() - lookup_start,
@@ -2848,7 +3565,15 @@ class MooncakeStoreWorker:
             num_failed_keys=failed_keys,
         )
         if failed_keys:
+            if status == "error":
+                self.clear_confirmed_saved_keys()
             return None
+        if self.confirmed_saved_keys is not None:
+            self.confirmed_saved_keys.invalidate(
+                key
+                for key, value in zip(candidate_keys, res, strict=True)
+                if value == 0
+            )
 
         # A (group, hash) is "present" only when every namespace that will be
         # loaded has it (per-group count: sharded groups need every rank's
@@ -2872,17 +3597,19 @@ class MooncakeStoreWorker:
                 preceding_chunks_present &= present
             pos += count
 
-        hit, load_masks = self._longest_hit(
-            num_tokens, token_len, block_hashes, exists_set
+        longest_hit = functools.partial(
+            self._longest_hit,
+            num_tokens,
+            token_len,
+            block_hashes,
+            start_tokens=start_tokens,
+            local_end=local_end,
         )
+        hit, load_masks = longest_hit(exists_set)
         if self._selective_lease is None:
             return hit
         return self._selective_lease.lease_hit(
-            block_hashes,
-            hit,
-            load_masks,
-            exists_set,
-            functools.partial(self._longest_hit, num_tokens, token_len, block_hashes),
+            block_hashes, hit, load_masks, exists_set, longest_hit
         )
 
     def _longest_hit(
@@ -2891,26 +3618,50 @@ class MooncakeStoreWorker:
         token_len: int,
         block_hashes: Sequence[BlockHash],
         exists_set: set[tuple[int, bytes]],
+        *,
+        start_tokens: int,
+        local_end: int,
     ) -> tuple[MooncakeLookupResult, tuple[list[bool], ...]]:
-        """Longest prefix hit and its load masks over the stored group/hash pairs."""
+        """Longest prefix hit past `start_tokens` and its load masks over the
+        stored group/hash pairs. HBM holds the full-attention blocks before
+        `local_end`; the masks leave out every block before it."""
         cached_block_pool = ExternalCachedBlockPool(
             self.hash_block_size,
             exists_set,
         )
-        load_masks, hit_length = self.coord.find_longest_cache_hit(
+        load_masks, hit_length, junction = self.coord.find_cache_hit_and_junction(
             block_hashes,
             token_len,
             cached_block_pool,
+            local_end,
         )
+        usable_length = self.coord.align_lookup_length(num_tokens - 1)
         if hit_length >= num_tokens:
-            usable_length = self.coord.align_lookup_length(num_tokens - 1)
             if usable_length <= 0:
                 return MooncakeLookupResult(0), ()
-            load_masks, hit_length = self.coord.find_longest_cache_hit(
+            max_length = usable_length
+            if self.coord.enable_partial_hash_hits and self.coord.mamba_group_ids:
+                # Mamba must resume from an earlier state, while attention may
+                # still load the page stored under the prompt-end hash.
+                end_hash = bytes(block_hashes[num_tokens // self.hash_block_size - 1])
+                cached_block_pool = ExternalCachedBlockPool(
+                    self.hash_block_size,
+                    exists_set - {(g, end_hash) for g in self.coord.mamba_group_ids},
+                )
+                max_length = token_len
+            load_masks, hit_length, junction = self.coord.find_cache_hit_and_junction(
                 block_hashes,
-                usable_length,
+                max_length,
                 cached_block_pool,
+                local_end,
             )
+        junction = min(junction, usable_length)
+        junction = junction if junction > hit_length else 0
+        if hit_length <= start_tokens:
+            return MooncakeLookupResult(0, shared_prefix_boundary=junction), ()
+        for mask, db in zip(load_masks, self.token_dbs):
+            num_local_blocks = min(local_end // db.store_layout.block_size, len(mask))
+            mask[:num_local_blocks] = [False] * num_local_blocks
         return (
             MooncakeLookupResult(
                 hit_length,
@@ -2920,6 +3671,7 @@ class MooncakeStoreWorker:
                     cached_block_pool,
                     load_masks,
                 ),
+                junction,
             ),
             load_masks,
         )
@@ -2989,6 +3741,12 @@ class MooncakeStoreWorker:
         the store itself mounted. Idempotent so it is safe to call from both
         the explicit shutdown path and `__del__`.
         """
+        # Stop serving lookups first; they read the store being closed.
+        lookup_server = getattr(self, "lookup_server", None)
+        if lookup_server is not None:
+            self.lookup_server = None
+            lookup_server.close()
+        self.clear_confirmed_saved_keys()
         store = getattr(self, "store", None)
         if store is None:
             return
@@ -3017,14 +3775,260 @@ class MooncakeStoreWorker:
 # ============================================================
 
 
-class LookupKeyServer:
-    """ZMQ server on worker rank 0 for the LookupKey admin channel.
+class _SocketLoop:
+    """Owns a ZMQ socket on one thread so that any thread can send on it.
 
-    Handles two request types, tagged at frame 0:
+    ZMQ sockets are not thread-safe. `send()` hands outgoing messages to the
+    loop thread over an inproc pipe, and the loop thread writes them to the
+    socket. Incoming messages go to `on_message` on the loop thread, which
+    must not block. `on_tick` runs on every pass of the loop and returns the
+    seconds until it next needs to run, or None.
+    """
+
+    _POLL_S = 0.1
+
+    def __init__(
+        self,
+        ctx: zmq.Context,
+        sock: zmq.Socket,
+        on_message: Callable[[list[zmq.Frame]], None],
+        name: str,
+        on_tick: Callable[[], float | None] | None = None,
+    ):
+        self._sock = sock
+        self._on_message = on_message
+        self._on_tick = on_tick
+        outbox = get_open_zmq_inproc_path()
+        self._outbox_reader = ctx.socket(zmq.PULL)
+        self._outbox_reader.setsockopt(zmq.RCVHWM, 0)
+        self._outbox_reader.bind(outbox)
+        self._outbox = ctx.socket(zmq.PUSH)
+        self._outbox.setsockopt(zmq.SNDHWM, 0)
+        self._outbox.connect(outbox)
+        # Serializes senders on the PUSH end, which is shared across threads.
+        self._outbox_lock = threading.Lock()
+        self._running = True
+        self._thread = threading.Thread(target=self._run, name=name, daemon=True)
+        self._thread.start()
+
+    def send(self, frames: Sequence[bytes]) -> None:
+        with self._outbox_lock:
+            if not self._running:
+                raise RuntimeError("Mooncake lookup socket is closed")
+            self._outbox.send_multipart(frames, copy=False)
+
+    def _run(self) -> None:
+        poller = zmq.Poller()
+        poller.register(self._sock, zmq.POLLIN)
+        poller.register(self._outbox_reader, zmq.POLLIN)
+        try:
+            while self._running:
+                timeout_s = self._POLL_S
+                if self._on_tick is not None:
+                    try:
+                        next_s = self._on_tick()
+                    except Exception:
+                        logger.exception("Mooncake lookup socket tick failed")
+                        next_s = None
+                    if next_s is not None:
+                        timeout_s = min(timeout_s, max(next_s, 0.0))
+                try:
+                    events = dict(poller.poll(math.ceil(timeout_s * 1000)))
+                    if self._outbox_reader in events:
+                        self._flush_outbox()
+                    if self._sock in events:
+                        self._drain_socket()
+                except zmq.ContextTerminated:
+                    return
+                except Exception:
+                    # Nothing restarts this thread: keep serving, and back off
+                    # so a persistent socket error does not spin.
+                    logger.exception("Mooncake lookup socket loop error")
+                    time.sleep(self._POLL_S)
+        finally:
+            # Only this thread touches the sockets, so it also closes them.
+            with self._outbox_lock:
+                self._running = False
+                self._outbox.close(linger=0)
+            self._outbox_reader.close(linger=0)
+            self._sock.close(linger=0)
+
+    def _flush_outbox(self) -> None:
+        while True:
+            try:
+                frames = self._outbox_reader.recv_multipart(zmq.NOBLOCK, copy=False)
+            except zmq.Again:
+                return
+            try:
+                self._sock.send_multipart(frames, zmq.NOBLOCK, copy=False)
+            except zmq.Again:
+                # The peer stopped reading; the request times out on the client.
+                logger.warning("Mooncake lookup socket is full; dropping a message")
+
+    def _drain_socket(self) -> None:
+        while True:
+            try:
+                frames = self._sock.recv_multipart(zmq.NOBLOCK, copy=False)
+            except zmq.Again:
+                return
+            try:
+                self._on_message(frames)
+            except Exception:
+                logger.exception("Failed to handle a Mooncake lookup message")
+
+    def close(self, timeout_s: float = 5.0) -> bool:
+        """Stop the loop; returns True once its thread has exited and closed
+        the sockets, so the context can be terminated."""
+        with self._outbox_lock:
+            self._running = False
+        if threading.current_thread() is self._thread:
+            return False
+        self._thread.join(timeout=timeout_s)
+        if self._thread.is_alive():
+            logger.warning(
+                "%s did not stop; leaving its sockets open", self._thread.name
+            )
+            return False
+        return True
+
+
+class _TaskQueue:
+    """FIFO tasks run on daemon threads, so a stuck task cannot block process
+    exit. A task still queued at its deadline is expired instead of run."""
+
+    def __init__(self, num_threads: int, name: str):
+        self._cond = threading.Condition()
+        self._tasks: deque[
+            tuple[float, Callable[[], None], Callable[[], None] | None]
+        ] = deque()
+        self._closed = False
+        for index in range(num_threads):
+            threading.Thread(
+                target=self._work, name=f"{name}_{index}", daemon=True
+            ).start()
+
+    def submit(
+        self,
+        run: Callable[[], None],
+        deadline: float = math.inf,
+        expire: Callable[[], None] | None = None,
+    ) -> None:
+        with self._cond:
+            if self._closed:
+                return
+            self._tasks.append((deadline, run, expire))
+            self._cond.notify()
+
+    def expire_overdue(self) -> float | None:
+        """Expire overdue tasks at the head of the queue; returns the seconds
+        until the next head task's deadline, or None."""
+        now = time.monotonic()
+        overdue = []
+        with self._cond:
+            while self._tasks and self._tasks[0][0] <= now:
+                overdue.append(self._tasks.popleft())
+            next_s = self._tasks[0][0] - now if self._tasks else None
+        for _, _, expire in overdue:
+            self._call(expire)
+        return None if next_s == math.inf else next_s
+
+    def _work(self) -> None:
+        while True:
+            with self._cond:
+                while not self._tasks and not self._closed:
+                    self._cond.wait()
+                if self._closed:
+                    return
+                deadline, run, expire = self._tasks.popleft()
+            self._call(run if time.monotonic() < deadline else expire)
+
+    @staticmethod
+    def _call(task: Callable[[], None] | None) -> None:
+        if task is None:
+            return
+        try:
+            task()
+        except Exception:
+            logger.exception("Mooncake lookup server task failed")
+
+    def close(self) -> None:
+        """Drop queued tasks and stop the threads once their task finishes."""
+        with self._cond:
+            self._closed = True
+            self._tasks.clear()
+            self._cond.notify_all()
+
+
+class _SharedExclusiveLock:
+    """Many shared holders or one exclusive holder; a waiting exclusive
+    holder blocks new shared ones so it cannot starve."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._shared = 0
+        self._exclusive = False
+        self._exclusive_waiting = 0
+        self._closed = False
+
+    @contextlib.contextmanager
+    def shared(self) -> Iterator[None]:
+        with self._cond:
+            while self._exclusive or self._exclusive_waiting:
+                self._cond.wait()
+            if self._closed:
+                raise RuntimeError("Mooncake lookup server is closed")
+            self._shared += 1
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._shared -= 1
+                if not self._shared:
+                    self._cond.notify_all()
+
+    @contextlib.contextmanager
+    def exclusive(self) -> Iterator[None]:
+        with self._cond:
+            self._exclusive_waiting += 1
+            while self._exclusive or self._shared:
+                self._cond.wait()
+            self._exclusive_waiting -= 1
+            if self._closed:
+                self._cond.notify_all()
+                raise RuntimeError("Mooncake lookup server is closed")
+            self._exclusive = True
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._exclusive = False
+                self._cond.notify_all()
+
+    def close(self, timeout_s: float) -> bool:
+        """Refuse new holders and wait up to `timeout_s` for current ones;
+        returns whether they all finished."""
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+            return self._cond.wait_for(
+                lambda: not self._shared and not self._exclusive, timeout_s
+            )
+
+
+class LookupKeyServer:
+    """ZMQ ROUTER server on worker rank 0 for the LookupKey admin channel.
+
+    Handles two request types, tagged by `msg_type`:
     - `LOOKUP_MSG`: prefix-cache hit query, returns its load plan.
     - `RESET_MSG`: drains the send thread queue, then runs
       `store.remove_all(force=True)`. Caller must have paused the
       scheduler first.
+
+    Lookups run concurrently on `lookup_server_threads` workers; most of a
+    lookup is the store's existence RPC, which releases the GIL. A lookup
+    still queued shortly before the client stops waiting is answered with
+    `RESP_EXPIRED` instead of being run. A reset waits for running lookups
+    and holds off new ones.
     """
 
     def __init__(
@@ -3032,69 +4036,195 @@ class LookupKeyServer:
         store_worker: MooncakeStoreWorker,
         vllm_config: VllmConfig,
     ):
+        assert vllm_config.kv_transfer_config is not None
+        extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
+        num_threads = extra_config.get("lookup_server_threads", 4)
+        assert num_threads > 0, "lookup_server_threads must be positive"
+        self.store_worker = store_worker
+        self._store_lock = _SharedExclusiveLock()
+        self._closed = False
+        self._lookup_tasks = _TaskQueue(num_threads, "MooncakeLookupServer")
+        # A reset blocks while it drains pending saves; keep it off the
+        # lookup workers.
+        self._admin_tasks = _TaskQueue(1, "MooncakeLookupAdmin")
+
         self.ctx = zmq.Context()  # type: ignore[attr-defined]
         socket_path = get_zmq_rpc_path_lookup(vllm_config)
         self._ipc_path = socket_path.removeprefix("ipc://")
         if os.path.exists(self._ipc_path):
             os.unlink(self._ipc_path)
-        self.socket = make_zmq_socket(
+        sock = make_zmq_socket(
             self.ctx,
             socket_path,
-            zmq.REP,  # type: ignore[attr-defined]
+            zmq.ROUTER,  # type: ignore[attr-defined]
             bind=True,
         )
+        self._loop = _SocketLoop(
+            self.ctx,
+            sock,
+            self._dispatch,
+            "MooncakeLookupServerIO",
+            on_tick=self._lookup_tasks.expire_overdue,
+        )
 
-        self.store_worker = store_worker
-        self.running = True
+    def _dispatch(self, frames: list[zmq.Frame]) -> None:
+        # ROUTER prepends the identity of the client that sent the request.
+        if len(frames) < 4:
+            logger.warning("LookupKeyServer dropped a malformed request")
+            return
+        identity, request_id, budget, msg_type = (f.bytes for f in frames[:4])
+        budget_s = int.from_bytes(budget, "big") / 1000
+        now = time.monotonic()
+        reply = functools.partial(self._reply, identity, request_id)
+        if msg_type == LOOKUP_MSG:
+            # Expire a little before the client gives up, so that it gets
+            # RESP_EXPIRED rather than timing out.
+            deadline = now + budget_s - min(_EXPIRY_MARGIN_S, budget_s / 10)
+            self._lookup_tasks.submit(
+                functools.partial(self._handle_lookup, reply, deadline, frames[4:]),
+                deadline,
+                expire=functools.partial(reply, RESP_EXPIRED),
+            )
+        elif msg_type == PROBE_DIRECT_MSG:
+            deadline = now + budget_s - min(_EXPIRY_MARGIN_S, budget_s / 10)
+            self._lookup_tasks.submit(
+                functools.partial(
+                    self._handle_probe_direct, reply, deadline, frames[4:]
+                ),
+                deadline,
+                expire=functools.partial(reply, RESP_EXPIRED),
+            )
+        elif msg_type == RESET_MSG:
+            self._admin_tasks.submit(
+                functools.partial(self._handle_reset, reply, now + budget_s)
+            )
+        else:
+            logger.warning("LookupKeyServer received unknown msg_type: %r", msg_type)
+            reply(RESP_ERR)
 
-        def process_request():
-            while self.running:
-                all_frames = self.socket.recv_multipart(copy=False)
-                msg_type = bytes(all_frames[0])
+    def _reply(
+        self, identity: bytes, request_id: bytes, status: bytes, payload: bytes = b""
+    ) -> None:
+        with contextlib.suppress(RuntimeError):  # closed during shutdown
+            self._loop.send((identity, request_id, status, payload))
 
-                if msg_type == LOOKUP_MSG:
-                    num_tokens = int.from_bytes(all_frames[1], byteorder="big")
-                    hash_len = int.from_bytes(all_frames[2], byteorder="big")
-                    blob = all_frames[3].buffer
-                    block_hashes = BlobBlockHashes(blob, hash_len)
-                    try:
-                        result = self.store_worker.lookup(num_tokens, block_hashes)
-                        self.socket.send(
-                            RESP_ERR
-                            if result is None
-                            else encode_lookup_response(result)
-                        )
-                    except Exception:
-                        logger.exception("Mooncake prefix lookup failed")
-                        self.socket.send(RESP_ERR)
-
-                elif msg_type == RESET_MSG:
-                    try:
-                        # Drain in-flight puts before wiping the master;
-                        # otherwise stale puts can repopulate it post-reset.
-                        # Safe across HMA: store.remove_all wipes the underlying
-                        # flat key space, clearing every (group_id, hash) entry.
-                        if self.store_worker.kv_send_thread is not None:
-                            self.store_worker.kv_send_thread.request_queue.join()
-                        self.store_worker.store.remove_all(force=True)
-                        logger.info("Mooncake store reset via remove_all succeeded.")
-                        self.socket.send(RESP_OK)
-                    except Exception as e:
-                        logger.error("Mooncake remove_all failed: %s", e)
-                        self.socket.send(RESP_ERR)
-
-                else:
-                    logger.warning(
-                        "LookupKeyServer received unknown msg_type: %r",
-                        msg_type,
+    def _handle_lookup(
+        self,
+        reply: Callable[..., None],
+        deadline: float,
+        payload: list[zmq.Frame],
+    ) -> None:
+        try:
+            num_tokens = int.from_bytes(payload[0].bytes, byteorder="big")
+            hash_len = int.from_bytes(payload[1].bytes, byteorder="big")
+            block_hashes = BlobBlockHashes(payload[2].buffer, hash_len)
+            start_tokens = int.from_bytes(payload[3].bytes, byteorder="big")
+            with self._store_lock.shared():
+                # A reset can hold lookups here for a while; recheck after.
+                expired = time.monotonic() >= deadline
+                if not expired:
+                    result = self.store_worker.lookup(
+                        num_tokens, block_hashes, start_tokens
                     )
-                    self.socket.send(RESP_ERR)
+        except Exception:
+            logger.exception("Mooncake prefix lookup failed")
+            reply(RESP_ERR)
+            return
+        if expired:
+            # The client has stopped waiting; the store was not queried.
+            reply(RESP_EXPIRED)
+        elif result is None:
+            # The store could not answer for every key.
+            reply(RESP_ERR)
+        else:
+            reply(RESP_OK, encode_lookup_response(result))
 
-        self.thread = threading.Thread(target=process_request, daemon=True)
-        self.thread.start()
+    def _handle_probe_direct(
+        self,
+        reply: Callable[..., None],
+        deadline: float,
+        payload: list[zmq.Frame],
+    ) -> None:
+        try:
+            (
+                start_tokens,
+                target_tokens,
+                hash_block_size,
+                align_tokens,
+                probe_groups,
+                block_hashes,
+                memory_only,
+            ) = decode_probe_direct_request(
+                payload[0].bytes,
+                payload[1].bytes,
+                payload[2].buffer,
+            )
+            with self._store_lock.shared():
+                expired = time.monotonic() >= deadline
+                if not expired:
+                    verified_end = self.store_worker.probe_direct_prefix(
+                        start_tokens,
+                        target_tokens,
+                        hash_block_size,
+                        align_tokens,
+                        probe_groups,
+                        block_hashes,
+                        memory_only=memory_only,
+                    )
+        except Exception:
+            logger.exception("Mooncake direct-read probe failed")
+            reply(RESP_ERR)
+            return
+        if expired:
+            reply(RESP_EXPIRED)
+        elif verified_end is None:
+            reply(RESP_ERR)
+        else:
+            reply(RESP_OK, encode_probe_direct_response(verified_end))
 
-    def close(self):
-        self.socket.close(linger=0)
+    def _handle_reset(self, reply: Callable[..., None], deadline: float) -> None:
+        reply(RESP_OK if self._reset_store(deadline) else RESP_ERR)
+
+    def _reset_store(self, deadline: float = math.inf) -> bool:
+        try:
+            with self._store_lock.exclusive():
+                # Drain in-flight puts before wiping the master;
+                # otherwise stale puts can repopulate it post-reset.
+                # Safe across HMA: store.remove_all wipes the underlying
+                # flat key space, clearing every (group_id, hash) entry.
+                send_thread = self.store_worker.kv_send_thread
+                while (
+                    send_thread is not None
+                    and send_thread.request_queue.unfinished_tasks
+                ):
+                    if time.monotonic() >= deadline:
+                        logger.error(
+                            "Mooncake store reset gave up waiting for %d "
+                            "pending saves; is the scheduler paused?",
+                            send_thread.request_queue.unfinished_tasks,
+                        )
+                        return False
+                    time.sleep(0.01)
+                self.store_worker.store.remove_all(force=True)
+                self.store_worker.clear_confirmed_saved_keys()
+        except Exception as e:
+            logger.error("Mooncake remove_all failed: %s", e)
+            return False
+        logger.info("Mooncake store reset via remove_all succeeded.")
+        return True
+
+    def close(self) -> None:
+        """Stop serving, and wait briefly for running lookups and resets so
+        the caller can close the store after."""
+        if self._closed:
+            return
+        self._closed = True
+        self._lookup_tasks.close()
+        self._admin_tasks.close()
+        if self._loop.close():
+            self.ctx.term()
+        if not self._store_lock.close(timeout_s=5.0):
+            logger.warning("Mooncake lookups still running at close")
         if os.path.exists(self._ipc_path):
             os.unlink(self._ipc_path)
 
@@ -3109,6 +4239,10 @@ LOOKUP_BREAKER_FAILURE_THRESHOLD = 3
 LOOKUP_BREAKER_COOLDOWN_S = 30.0
 # Reset drains pending saves on the server before replying, so allow longer.
 RESET_TIMEOUT_S = 60.0
+_MAX_BUDGET_MS = 2**32 - 1
+# Rank 0 expires a queued lookup this long (capped at a tenth of its budget)
+# before the client stops waiting, so the client hears why.
+_EXPIRY_MARGIN_S = 0.05
 
 
 @dataclasses.dataclass(slots=True)
@@ -3116,7 +4250,12 @@ class LookupState:
     future: Future[MooncakeLookupResult]
     signature: tuple[int, int, bytes]
     deadline: float
-    # Freshness runs from when the RPC returned, not when it was queued.
+    # Prefix tokens HBM held when the lookup was sent; the Store was checked
+    # only past them.
+    start_tokens: int = 0
+    # Wire id of the request, used to drop its reply once abandoned.
+    request_id: int = -1
+    # Freshness runs from when the RPC returned, not when it was sent.
     completed_at: float | None = None
     # Repeated reads of a cached outcome must not update the breaker again.
     result: MooncakeLookupResult | None = None
@@ -3126,6 +4265,10 @@ class LookupState:
 
     def _mark_completed(self, _: Future) -> None:
         self.completed_at = time.monotonic()
+
+
+class _LookupExpired(TimeoutError):
+    """Rank 0 dropped the lookup while it was still queued there."""
 
 
 def _lookup_signature(
@@ -3140,15 +4283,13 @@ def _lookup_signature(
 
 
 class LookupKeyClient:
-    """ZMQ client for the LookupKey admin channel.
+    """ZMQ DEALER client for the LookupKey admin channel.
 
     Routes both prefix-cache lookups and admin commands (currently:
-    `reset`) to `LookupKeyServer` on worker rank 0. The first frame
-    of every request is a named tag from `protocol.py`.
+    `reset`) to `LookupKeyServer` on worker rank 0. Each request is sent
+    at once and many may be in flight; a request id pairs each reply with
+    its request, and replies to abandoned requests are dropped.
     """
-
-    class _LookupExpired(TimeoutError):
-        """The deadline passed while queued, before any RPC was sent."""
 
     def __init__(self, vllm_config: VllmConfig):
         assert vllm_config.kv_transfer_config is not None
@@ -3161,24 +4302,32 @@ class LookupKeyClient:
             LOOKUP_BREAKER_FAILURE_THRESHOLD,
             probe_window_s=self._lookup_timeout_s,
         )
+
+        # Requests awaiting a reply: wire id -> (future, payload decoder).
+        self._pending: dict[int, tuple[Future, Callable[[bytes], Any]]] = {}
+        # (deadline, wire id) heap; a request still pending at its deadline
+        # fails, so every future finishes by then even if no reply comes.
+        self._deadlines: list[tuple[float, int]] = []
+        self._pending_lock = threading.Lock()
+        self._request_ids = itertools.count()
+        self._closed = False
+
         self.ctx = zmq.Context()  # type: ignore[attr-defined]
         socket_path = get_zmq_rpc_path_lookup(vllm_config)
-        self.socket = make_zmq_socket(
+        sock = make_zmq_socket(
             self.ctx,
             socket_path,
-            zmq.REQ,  # type: ignore[attr-defined]
+            zmq.DEALER,  # type: ignore[attr-defined]
             bind=False,
         )
-
-        # Allow a new request after a timeout and discard late replies to it.
-        self.socket.setsockopt(zmq.REQ_RELAXED, 1)
-        self.socket.setsockopt(zmq.REQ_CORRELATE, 1)
-
-        # Async lookup support
-        # One shared ZMQ REQ socket requires serial send/receive operations.
-        self.executor = ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix="MooncakeLookupClient"
+        self._loop = _SocketLoop(
+            self.ctx,
+            sock,
+            self._on_reply,
+            "MooncakeLookupClientIO",
+            on_tick=self._expire_pending,
         )
+
         self._lookups: dict[str, LookupState] = {}
         prefetch_limit = extra_config.get("lookup_prefetch_limit", 0)
         self._prefetch_slots = (
@@ -3186,30 +4335,102 @@ class LookupKeyClient:
         )
         self._lookup_ttl_s = extra_config.get("lookup_prefetch_ttl_s", 2.0)
 
-    def _wait_for_socket(self, event: int, deadline: float) -> None:
-        remaining_ms = int((deadline - time.monotonic()) * 1000)
-        if remaining_ms <= 0 or not self.socket.poll(remaining_ms, event):
-            raise TimeoutError("Mooncake lookup timed out")
+    @property
+    def prefetch_enabled(self) -> bool:
+        return self._prefetch_slots is not None
 
-    def _request(self, frames: Sequence[bytes], deadline: float) -> bytes:
-        self._wait_for_socket(zmq.POLLOUT, deadline)
-        self.socket.send_multipart(frames, copy=False, flags=zmq.NOBLOCK)
-        self._wait_for_socket(zmq.POLLIN, deadline)
-        return self.socket.recv(flags=zmq.NOBLOCK)
+    def _send(
+        self,
+        frames: Sequence[bytes],
+        decode: Callable[[bytes], Any],
+        deadline: float,
+    ) -> tuple[Future, int]:
+        future: Future = Future()
+        request_id = next(self._request_ids)
+        budget_ms = int((deadline - time.monotonic()) * 1000)
+        budget_ms = min(max(budget_ms, 0), _MAX_BUDGET_MS)
+        with self._pending_lock:
+            self._pending[request_id] = (future, decode)
+            heapq.heappush(self._deadlines, (deadline, request_id))
+        try:
+            self._loop.send(
+                (
+                    request_id.to_bytes(REQUEST_ID_SIZE, "big"),
+                    budget_ms.to_bytes(BUDGET_MS_SIZE, "big"),
+                    *frames,
+                )
+            )
+        except Exception as e:
+            self._forget(request_id)
+            future.set_exception(e)
+        return future, request_id
 
-    def _lookup(
-        self, num_tokens: int, block_hashes: list[BlockHash], deadline: float
-    ) -> MooncakeLookupResult:
-        if time.monotonic() >= deadline:
-            raise self._LookupExpired("Mooncake lookup expired while queued")
+    def _forget(self, request_id: int) -> None:
+        """Stop waiting for a request; a late reply to it is dropped."""
+        with self._pending_lock:
+            self._pending.pop(request_id, None)
+
+    def _expire_pending(self) -> float | None:
+        now = time.monotonic()
+        expired = []
+        with self._pending_lock:
+            while self._deadlines and self._deadlines[0][0] <= now:
+                _, request_id = heapq.heappop(self._deadlines)
+                entry = self._pending.pop(request_id, None)
+                if entry is not None:
+                    expired.append(entry[0])
+            next_s = self._deadlines[0][0] - now if self._deadlines else None
+        for future in expired:
+            with contextlib.suppress(InvalidStateError):
+                future.set_exception(TimeoutError("no reply from rank 0"))
+        return next_s
+
+    def _on_reply(self, frames: list[zmq.Frame]) -> None:
+        if len(frames) != 3:
+            logger.warning("LookupKeyClient dropped a malformed reply")
+            return
+        request_id = int.from_bytes(frames[0].bytes, "big")
+        with self._pending_lock:
+            entry = self._pending.pop(request_id, None)
+        if entry is None:
+            return  # Abandoned after a timeout or discard().
+        future, decode = entry
+        status = frames[1].bytes
+        try:
+            if status == RESP_OK:
+                future.set_result(decode(frames[2].bytes))
+            elif status == RESP_EXPIRED:
+                future.set_exception(_LookupExpired("expired while queued"))
+            else:
+                future.set_exception(RuntimeError("server returned an error"))
+        except InvalidStateError:
+            pass  # Cancelled concurrently.
+        except Exception as e:
+            future.set_exception(e)
+
+    def _start_lookup(
+        self,
+        num_tokens: int,
+        block_hashes: list[BlockHash],
+        start_tokens: int,
+        deadline: float,
+    ) -> LookupState:
         hash_len = len(block_hashes[0]) if block_hashes else 0
-        all_frames = (
+        frames = (
             LOOKUP_MSG,
             num_tokens.to_bytes(4, byteorder="big"),
             hash_len.to_bytes(2, byteorder="big"),
             b"".join(block_hashes),
+            start_tokens.to_bytes(4, byteorder="big"),
         )
-        return decode_lookup_response(self._request(all_frames, deadline))
+        future, request_id = self._send(frames, decode_lookup_response, deadline)
+        return LookupState(
+            future=future,
+            signature=_lookup_signature(num_tokens, block_hashes),
+            deadline=deadline,
+            start_tokens=start_tokens,
+            request_id=request_id,
+        )
 
     def lookup(
         self,
@@ -3217,18 +4438,20 @@ class LookupKeyClient:
         num_tokens: int,
         block_hashes: list[BlockHash],
         non_block: bool = False,
+        start_tokens: int = 0,
     ) -> MooncakeLookupResult | None:
         """If non_block is True, will return None until the result is ready,
-        then cache it until expiry or discard()."""
+        then cache it until expiry or discard().
+
+        HBM holds the first `start_tokens`, so the Store is checked only past
+        them. A lookup from an earlier start answers a later one too."""
+        if self._closed:
+            return MooncakeLookupResult(0)
         now = time.monotonic()
         signature = _lookup_signature(num_tokens, block_hashes)
         state = self._lookups.get(req_id)
         if state is not None and (
-            state.signature != signature
-            or (
-                state.completed_at is not None
-                and now - state.completed_at > self._lookup_ttl_s
-            )
+            self._is_stale(state, signature, now) or state.start_tokens > start_tokens
         ):
             self.discard(req_id)
             state = None
@@ -3236,13 +4459,8 @@ class LookupKeyClient:
             # Only new lookups are gated; pending ones are bounded by deadline.
             if not self.circuit_breaker.allow():
                 return MooncakeLookupResult(0)
-            deadline = now + self._lookup_timeout_s
-            state = LookupState(
-                future=self.executor.submit(
-                    self._lookup, num_tokens, list(block_hashes), deadline
-                ),
-                signature=signature,
-                deadline=deadline,
+            state = self._start_lookup(
+                num_tokens, block_hashes, start_tokens, now + self._lookup_timeout_s
             )
             self._lookups[req_id] = state
         if state.result is None:
@@ -3252,82 +4470,173 @@ class LookupKeyClient:
             try:
                 state.result = state.future.result(timeout=max(0, remaining_s))
                 self.circuit_breaker.record_success()
+            except _LookupExpired:
+                # Queued behind other lookups on rank 0; says nothing about
+                # the store, so it does not count toward the breaker.
+                logger.debug("Mooncake lookup expired for %s", req_id)
+                state.result = MooncakeLookupResult(0)
             except Exception as e:
-                # Expiring queued behind other lookups says nothing about the
-                # store; cancel() is True only if the lookup never started.
-                if isinstance(e, self._LookupExpired) or state.future.cancel():
-                    logger.debug("Mooncake lookup expired for %s", req_id)
-                else:
-                    self.circuit_breaker.record_failure()
-                    logger.error("Mooncake lookup failed for %s: %s", req_id, e)
+                # Timed out, or rank 0 failed the lookup.
+                self._forget(state.request_id)
+                state.future.cancel()
+                self.circuit_breaker.record_failure()
+                logger.error(
+                    "Mooncake lookup failed for %s: %s",
+                    req_id,
+                    str(e) or type(e).__name__,
+                )
                 state.result = MooncakeLookupResult(0)
         result = state.result
         if not non_block:
             self.discard(req_id)
         return result
 
-    def prefetch(
+    def _is_stale(
+        self, state: LookupState, signature: tuple[int, int, bytes], now: float
+    ) -> bool:
+        """A request's lookup that a new lookup replaces: its tokens changed,
+        or its result is older than the TTL."""
+        return state.signature != signature or (
+            state.completed_at is not None
+            and now - state.completed_at > self._lookup_ttl_s
+        )
+
+    def is_pending(
         self, req_id: str, num_tokens: int, block_hashes: list[BlockHash]
+    ) -> bool:
+        """Whether `lookup(..., non_block=True)` would return None now."""
+        if self._closed:
+            return False
+        now = time.monotonic()
+        state = self._lookups.get(req_id)
+        signature = _lookup_signature(num_tokens, block_hashes)
+        if state is None or self._is_stale(state, signature, now):
+            # A lookup would start now, unless the open breaker skips it.
+            return not self.circuit_breaker.is_open
+        return state.result is None and not state.future.done() and state.deadline > now
+
+    def prefetch(
+        self,
+        req_id: str,
+        num_tokens: int,
+        block_hashes: list[BlockHash],
+        start_tokens: int = 0,
     ) -> bool:
         """Start a lookup for a newly added request; a later lookup(req_id)
         reuses it. At most `lookup_prefetch_limit` prefetches are in flight;
         beyond that, returns False and the scheduler looks up as usual."""
         assert req_id not in self._lookups
         slots = self._prefetch_slots
-        if slots is None or not slots.acquire(blocking=False):
+        if self._closed or slots is None or not slots.acquire(blocking=False):
             return False
         if not self.circuit_breaker.allow():
             slots.release()
             return False
-        try:
-            deadline = time.monotonic() + self._lookup_timeout_s
-            future = self.executor.submit(
-                self._lookup, num_tokens, list(block_hashes), deadline
-            )
-        except RuntimeError:  # executor shut down
-            slots.release()
-            return False
-        future.add_done_callback(lambda _: slots.release())
-        self._lookups[req_id] = LookupState(
-            future=future,
-            signature=_lookup_signature(num_tokens, block_hashes),
-            deadline=deadline,
+        state = self._start_lookup(
+            num_tokens,
+            block_hashes,
+            start_tokens,
+            time.monotonic() + self._lookup_timeout_s,
         )
+        state.future.add_done_callback(lambda _: slots.release())
+        self._lookups[req_id] = state
         return True
+
+    def probe_direct_prefix(
+        self,
+        req_id: str,
+        start_tokens: int,
+        target_tokens: int,
+        hash_block_size: int,
+        align_tokens: int,
+        probe_groups: Sequence[tuple[int, Sequence[str]]],
+        block_hashes: Sequence[BlockHash],
+        memory_only: bool = False,
+    ) -> int:
+        """Verify contiguous existence of direct-read keys on rank 0."""
+        if (
+            self._closed
+            or target_tokens <= start_tokens
+            or not probe_groups
+            or not block_hashes
+        ):
+            return start_tokens
+        if not self.circuit_breaker.allow():
+            return start_tokens
+        frames = encode_probe_direct_request(
+            start_tokens,
+            target_tokens,
+            hash_block_size,
+            align_tokens,
+            probe_groups,
+            block_hashes,
+            memory_only,
+        )
+        deadline = time.monotonic() + self._lookup_timeout_s
+        future, request_id = self._send(frames, decode_probe_direct_response, deadline)
+        try:
+            verified_end = int(future.result(timeout=self._lookup_timeout_s))
+            self.circuit_breaker.record_success()
+            return verified_end
+        except _LookupExpired:
+            logger.debug("Mooncake direct-read probe expired for %s", req_id)
+            return start_tokens
+        except Exception as e:
+            self._forget(request_id)
+            future.cancel()
+            self.circuit_breaker.record_failure()
+            logger.error(
+                "Mooncake direct-read probe failed for %s: %s",
+                req_id,
+                str(e) or type(e).__name__,
+            )
+            return start_tokens
 
     def discard(self, req_id: str) -> None:
         """Drop any cached/in-flight lookup for `req_id` (e.g. on abort)."""
         state = self._lookups.pop(req_id, None)
         if state is not None:
+            self._forget(state.request_id)
             state.future.cancel()
 
-    def _reset(self) -> bool:
+    def reset(self) -> bool:
         """Trigger `store.remove_all(force=True)` on worker rank 0.
 
         Ordering assumption: caller MUST ensure no in-flight Mooncake
         lookups or transfers when invoking reset. In RL workflows this
         holds naturally at the step boundary after weight updates and
-        rollout drain. Returns True on ACK, False on NACK or timeout.
+        rollout drain. Rank 0 also holds off lookups while the reset runs.
+        Returns True on ACK, False on NACK or timeout.
         """
+        future, request_id = self._send(
+            (RESET_MSG,), lambda _: True, time.monotonic() + RESET_TIMEOUT_S
+        )
         try:
-            resp = self._request((RESET_MSG,), time.monotonic() + RESET_TIMEOUT_S)
+            future.result(timeout=RESET_TIMEOUT_S)
         except TimeoutError:
+            self._forget(request_id)
             logger.error("Mooncake store reset timed out")
             return False
-        return bytes(resp) == RESP_OK
-
-    def reset(self) -> bool:
-        success = self.executor.submit(self._reset).result()
-        if success:
-            for req_id in list(self._lookups):
-                self.discard(req_id)
-        return success
-
-    def close(self):
+        except RuntimeError:
+            return False
         for req_id in list(self._lookups):
             self.discard(req_id)
-        self.executor.shutdown(wait=False, cancel_futures=True)
-        self.socket.close(linger=0)
+        return True
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        for req_id in list(self._lookups):
+            self.discard(req_id)
+        if self._loop.close():
+            self.ctx.term()
+        with self._pending_lock:
+            pending = list(self._pending.values())
+            self._pending.clear()
+            self._deadlines.clear()
+        for future, _ in pending:
+            future.cancel()
 
 
 def get_zmq_rpc_path_lookup(vllm_config: VllmConfig) -> str:

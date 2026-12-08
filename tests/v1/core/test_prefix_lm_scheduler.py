@@ -144,7 +144,8 @@ def test_waiting_prompt_holds_the_queue():
         make_request("b", b, 20),
         make_request("c", c, None),
     ) == {"a": (0, 64)}
-    assert step(scheduler) == {"b": (0, 33), "c": (0, 16)}
+    # b stops at its Mamba checkpoint; the last prompt token runs as a decode.
+    assert step(scheduler) == {"b": (0, 32), "c": (0, 16)}
 
 
 @pytest.mark.parametrize(

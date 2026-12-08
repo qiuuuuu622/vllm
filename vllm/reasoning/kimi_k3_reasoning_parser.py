@@ -31,6 +31,7 @@ delta as normal content; there is simply no think channel to extract.
 """
 
 from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import regex as re
@@ -68,18 +69,23 @@ def _subseq_index(haystack: Sequence[int], needle: Sequence[int]) -> int:
     return -1
 
 
-def _newest_marker(haystack: Sequence[int], a: Sequence[int], b: Sequence[int]) -> int:
-    """Report which of *a* / *b* occurs last in *haystack*.
-
-    Returns 0 if *a* is the newest marker, 1 if *b* is, -1 if neither occurs.
-    Equivalent to comparing two `_subseq_index` results, but a single backward
-    pass that stops at the first hit instead of walking to index 0 twice.
-    """
-    return -1 if not a or not b else rfind_token_sequences(haystack, (a, b))[1]
-
-
 # Kinds of marker that leave the think channel.
 _THINK_CLOSE, _RESPONSE_OPEN, _RESPONSE_CLOSE = range(3)
+
+
+@dataclass(slots=True)
+class _ReasoningScan:
+    """Where the marker searches of a reasoning stream stand after `text`.
+
+    The serving layer hands over the whole accumulated text on every delta;
+    resuming from these offsets keeps each call proportional to the delta.
+    """
+
+    text: str
+    close_from: int = 0  # no think-close marker starts before this index
+    open_from: int = 0  # the think-open search resumes here while open_end < 0
+    open_end: int = -1  # end of the first think-open marker, -1 until one is seen
+    emitted_end: int = 0  # end of the reasoning prefix already safe to stream
 
 
 class KimiK3ReasoningParser(ReasoningParser):
@@ -159,21 +165,26 @@ class KimiK3ReasoningParser(ReasoningParser):
         )
         self._last_streaming_delta_token_ids: tuple[int, ...] | None = None
         self._last_streaming_content_token_ids: list[int] | None = None
-        # Streaming: tokens already scanned for a think exit, the exit found
-        # (token index, kind), and whether its text has been handed off.
-        self._scanned = 0
-        self._exit_index = -1
-        self._exit_kind = -1
+        self._think_markers = (
+            self._think_open,
+            self._think_close,
+            self._response_open,
+            self._response_close,
+        )
+        self._think_holdback = max(map(len, self._think_markers)) - 1
+        self._scan: _ReasoningScan | None = None
+        self._exit_heads = {marker[0] for marker in self._exit_ids if marker}
+        self._channel_ids = (self._think_open_ids, *self._exit_ids)
+        self._marker_carry = max(map(len, self._channel_ids)) - 1
         self._exited = False
 
     def _first_think_exit(
         self, token_ids: Sequence[int], start: int = 0
     ) -> tuple[int, int]:
         """`(index, kind)` of the first marker leaving the think channel."""
-        heads = {m[0] for m in self._exit_ids if m}
         n = len(token_ids)
         for i in range(start, n):
-            if token_ids[i] in heads:
+            if token_ids[i] in self._exit_heads:
                 for kind, marker in enumerate(self._exit_ids):
                     if (
                         marker
@@ -259,32 +270,28 @@ class KimiK3ReasoningParser(ReasoningParser):
         `<|open|>think<|sep|>`, so a prior turn's markers kept in the prompt do
         not end the current turn's reasoning.
         """
-        open_ids = self._think_open_ids
-        return any(_newest_marker(window, ids, open_ids) == 0 for ids in self._exit_ids)
+        return rfind_token_sequences(window, self._channel_ids)[1] > 0
 
     def find_reasoning_end(self, token_ids: Sequence[int]) -> "ReasoningEnd | None":
         from vllm.parser.engine.parser_engine import ReasoningEnd
 
         if not self._thinking_enabled:
             return ReasoningEnd(0, False)
-        close = self._think_close_ids
-        # A context-free scan is safe only when the streaming carry cannot
-        # contain a complete close, nor finish one at the start of this delta.
-        if not close or len(close) != len(self._think_open_ids):
+        if not self._think_close_ids or len(self._think_close_ids) != len(
+            self._think_open_ids
+        ):
             return None
-        num_tokens = len(token_ids)
-        for offset in range(1, len(close)):
-            remaining = len(close) - offset
-            if (
-                remaining <= num_tokens
-                and token_ids[0] == close[offset]
-                and all(token_ids[i] == close[offset + i] for i in range(remaining))
-            ):
-                return None
-        for i in range(num_tokens - len(close) + 1):
-            if token_ids[i] == close[0] and _match_at(token_ids, i, close):
-                return ReasoningEnd(i + len(close) - 1, False)
-        return ReasoningEnd(num_tokens, False)
+        # A delta can begin by completing any of the three exit markers.
+        for marker in self._exit_ids:
+            for offset in range(1, len(marker)):
+                remaining = len(marker) - offset
+                if remaining <= len(token_ids) and all(
+                    token_ids[i] == marker[offset + i] for i in range(remaining)
+                ):
+                    return None
+        index, kind = self._first_think_exit(token_ids)
+        end = len(token_ids) if kind < 0 else index + len(self._exit_ids[kind]) - 1
+        return ReasoningEnd(end, False)
 
     def is_reasoning_end_streaming(
         self, input_ids: Sequence[int], delta_ids: Iterable[int]
@@ -305,10 +312,10 @@ class KimiK3ReasoningParser(ReasoningParser):
         delta = list(delta_ids)
         if not delta:
             return False
-        carry = max(map(len, (self._think_open_ids, *self._exit_ids))) - 1
         head = len(input_ids) - len(delta)
-        window = list(input_ids[max(0, head - carry) : head]) + delta
-        return self._reasoning_end_newest(window)
+        carry = list(input_ids[max(0, head - self._marker_carry) : head])
+        index, kind = rfind_token_sequences(carry + delta, self._channel_ids)
+        return kind > 0 and index + len(self._channel_ids[kind]) > len(carry)
 
     def _extract_content_ids(self, input_ids: list[int]) -> list[int]:
         if not self._thinking_enabled:
@@ -510,23 +517,22 @@ class KimiK3ReasoningParser(ReasoningParser):
           or tools text to the downstream parser.
         """
         m_open = self._think_open_re.search(text)
-        if m_open is not None:
-            text = text[m_open.end() :]
+        start = m_open.end() if m_open is not None else 0
+        return text[start : len(text) - self._think_marker_overlap(text, start)]
+
+    def _think_marker_overlap(self, text: str, start: int) -> int:
+        """Length of the longest suffix of `text[start:]` that is a proper
+        prefix of a think marker, i.e. what a later delta may still complete."""
+        tail = text[max(start, len(text) - self._think_holdback) :]
+        if "<" not in tail:
+            return 0
         overlap = 0
-        # The response markers too, so no fragment of one leaks into reasoning
-        # before it is recognised as leaving the think channel.
-        for marker in (
-            self._think_open,
-            self._think_close,
-            self._response_open,
-            self._response_close,
-        ):
-            max_check = min(len(marker) - 1, len(text))
-            for n in range(max_check, 0, -1):
-                if text.endswith(marker[:n]):
+        for marker in self._think_markers:
+            for n in range(min(len(marker) - 1, len(tail)), 0, -1):
+                if tail.endswith(marker[:n]):
                     overlap = max(overlap, n)
                     break
-        return text[:-overlap] if overlap else text
+        return overlap
 
     def _content_ready_to_emit(self, text: str) -> str:
         """Return the content prefix that is safe to stream now.
@@ -595,6 +601,83 @@ class KimiK3ReasoningParser(ReasoningParser):
         if not self._thinking_enabled:
             return DeltaMessage(content=delta_text)
 
+        if not previous_text:
+            self._exited = False
+        scan = self._resumable_scan(previous_text, current_text, delta_text)
+        start = max(
+            0, len(current_token_ids) - len(delta_token_ids) - self._marker_carry
+        )
+        if (
+            scan is not None
+            and not self._exited
+            and self._first_think_exit(current_token_ids, start)[1] == -1
+        ):
+            reasoning_delta = self._advance_scan(scan, current_text)
+            if reasoning_delta is not None:
+                self._scan = scan
+                return (
+                    DeltaMessage(reasoning=reasoning_delta) if reasoning_delta else None
+                )
+        return self._extract_reasoning_from_scratch(
+            previous_text, current_text, delta_text, current_token_ids, delta_token_ids
+        )
+
+    def _resumable_scan(
+        self, previous_text: str, current_text: str, delta_text: str
+    ) -> _ReasoningScan | None:
+        """The scan state of `previous_text` if this call appends `delta_text`
+        to the text it was taken on, else None.
+
+        Streaming calls satisfy `current_text == previous_text + delta_text`;
+        the length and suffix checks reject calls that visibly do not, and the
+        prefix is trusted. `scan.text == previous_text` is a pointer comparison
+        when the serving layer hands back the string it was given.
+        """
+        if len(current_text) != len(previous_text) + len(delta_text):
+            return None
+        if not current_text.endswith(delta_text):
+            return None
+        if not previous_text:
+            return _ReasoningScan("")
+        scan = self._scan
+        return scan if scan is not None and scan.text == previous_text else None
+
+    def _advance_scan(self, scan: _ReasoningScan, current_text: str) -> str | None:
+        """Reasoning to stream for `current_text`, resuming the marker searches
+        where `scan` left them. None when the text needs the full path: a think
+        marker completed, which changes where the reasoning starts or ends."""
+        close = self._think_close_re.search(current_text, scan.close_from, partial=True)
+        if not close.partial:
+            return None
+        open_from = scan.open_from
+        if scan.open_end < 0:
+            opened = self._think_open_re.search(current_text, open_from, partial=True)
+            if not opened.partial:
+                return None
+            open_from = opened.start()
+        start = max(scan.open_end, 0)
+        # A held-back suffix reaching into the previous text was held back there
+        # too, so the emitted prefix never shrinks.
+        emitted_end = len(current_text) - self._think_marker_overlap(
+            current_text, start
+        )
+        reasoning_delta = current_text[scan.emitted_end : emitted_end]
+        scan.text = current_text
+        scan.close_from = close.start()
+        scan.open_from = open_from
+        scan.emitted_end = emitted_end
+        return reasoning_delta
+
+    def _extract_reasoning_from_scratch(
+        self,
+        previous_text: str,
+        current_text: str,
+        delta_text: str,
+        current_token_ids: Sequence[int],
+        delta_token_ids: Sequence[int],
+    ) -> DeltaMessage | None:
+        self._scan = None
+
         # reasoning already ended -> downstream content
         if self._exited or self._think_close_re.search(previous_text):
             return DeltaMessage(content=delta_text)
@@ -603,17 +686,9 @@ class KimiK3ReasoningParser(ReasoningParser):
         # `is_reasoning_end_streaming` sees the same marker this step, so the
         # caller switches to content here and takes the returned content as
         # its first; the response wrappers are stripped downstream as usual.
-        if self._exit_kind == -1:
-            carry = max(map(len, self._exit_ids)) - 1
-            self._exit_index, self._exit_kind = self._first_think_exit(
-                current_token_ids, max(0, self._scanned - carry)
-            )
-            self._scanned = len(current_token_ids)
-        kind = self._exit_kind
+        exit_index, kind = self._first_think_exit(current_token_ids)
         m_exit = (
-            self._exit_text_match(
-                current_text, current_token_ids, self._exit_index, kind
-            )
+            self._exit_text_match(current_text, current_token_ids, exit_index, kind)
             if kind in (_RESPONSE_OPEN, _RESPONSE_CLOSE)
             else None
         )
@@ -661,12 +736,22 @@ class KimiK3ReasoningParser(ReasoningParser):
                 content=content or None,
             )
 
-        current_reasoning = self._reasoning_text_ready_to_emit(current_text)
+        m_open = self._think_open_re.search(current_text)
+        open_end = m_open.end() if m_open is not None else -1
+        start = max(open_end, 0)
+        emitted_end = len(current_text) - self._think_marker_overlap(
+            current_text, start
+        )
+        current_reasoning = current_text[start:emitted_end]
         previous_reasoning = self._reasoning_text_ready_to_emit(previous_text)
         if current_reasoning.startswith(previous_reasoning):
             reasoning_delta = current_reasoning[len(previous_reasoning) :]
         else:
             reasoning_delta = current_reasoning
+        # Searches resume from the start until a call shows where they stand.
+        self._scan = _ReasoningScan(
+            current_text, open_end=open_end, emitted_end=emitted_end
+        )
         if not reasoning_delta:
             return None
         return DeltaMessage(reasoning=reasoning_delta)

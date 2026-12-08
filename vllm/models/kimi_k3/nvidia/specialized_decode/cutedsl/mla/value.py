@@ -39,7 +39,7 @@ class MlaValue:
     @cute.kernel
     def kernel(self, args):
         latent, w_uv, gate, lengths, output = args
-        rows = alloc(cutlass.utils.SmemAllocator(), BFloat16, (16, 544), 128)
+        rows = alloc(cutlass.memory.SmemAllocator(), BFloat16, (16, 544), 128)
         tid, _, _ = cute.arch.thread_idx()
         chunk, head, tile = cute.arch.block_idx()
         lane, warp = tid % 32, tid // 32

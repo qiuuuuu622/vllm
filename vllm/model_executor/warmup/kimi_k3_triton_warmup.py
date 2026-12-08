@@ -10,6 +10,10 @@ from typing import TYPE_CHECKING
 import torch
 
 from vllm.logger import init_logger
+from vllm.model_executor.warmup.scheduler import (
+    estimate_shape_compile_weight,
+    schedule_warmup_items_for_rank,
+)
 from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
@@ -80,7 +84,10 @@ def _warm_attn_res(worker: Worker) -> None:
         has_delta,
         block_write_idx,
         apply_output_norm,
-    ) in get_attn_res_triton_warmup_profiles(max_blocks):
+    ) in schedule_warmup_items_for_rank(
+        get_attn_res_triton_warmup_profiles(max_blocks),
+        weight_fn=estimate_shape_compile_weight,
+    ):
         attn_res(
             prefix,
             delta if has_delta else None,
@@ -120,7 +127,10 @@ def _warm_recurrent_kda(
     h = int(layer.local_num_heads)
     d = int(layer.head_dim)
     tokens_per_sequence = num_speculative_tokens + 1
-    for num_sequences in get_fused_recurrent_kda_fwd_warmup_profiles(h):
+    for num_sequences in schedule_warmup_items_for_rank(
+        get_fused_recurrent_kda_fwd_warmup_profiles(h),
+        weight_fn=estimate_shape_compile_weight,
+    ):
         num_tokens = num_sequences * tokens_per_sequence
         packed_qkv = torch.empty(
             (num_tokens, 3 * h * d),
@@ -191,7 +201,10 @@ def _warm_gluon_chunk_kda(layer, input_dtype: torch.dtype) -> None:
 
     logger.info("Warming up Kimi-K3 Gluon chunk KDA prefill kernels.")
     h, d = int(layer.local_num_heads), int(layer.head_dim)
-    for num_seqs, seq_len in get_gluon_chunk_kda_warmup_profiles():
+    for num_seqs, seq_len in schedule_warmup_items_for_rank(
+        get_gluon_chunk_kda_warmup_profiles(),
+        weight_fn=estimate_shape_compile_weight,
+    ):
         num_tokens = num_seqs * seq_len
         shape = (1, num_tokens, h, d)
         chunk_kda_prefill(

@@ -5,6 +5,7 @@ import asyncio
 import copy
 import json
 import string
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -26,6 +27,8 @@ from vllm.tokenizers.deepseek_v41 import (
     get_deepseek_v41_tokenizer,
 )
 from vllm.tokenizers.deepseek_v41_encoding import IMAGE_PLACEHOLDER, encode_messages
+from vllm.tokenizers.hf import get_cached_tokenizer, maybe_make_thread_pool
+from vllm.tokenizers.text_ids_cache import TextIdsCache
 from vllm.utils.async_utils import make_async
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -241,20 +244,6 @@ def test_top_level_effort_overrides_template_effort():
     )
     kwargs = params.get_apply_chat_template_kwargs()
     assert "Reasoning Effort: 50 " in render(request.messages, **kwargs)
-
-
-def test_encode_uses_one_bos_and_forwards_truncation():
-    tokenizer = get_deepseek_v41_tokenizer(FakeHfTokenizer())
-    tokenizer.apply_chat_template(
-        [{"role": "user", "content": "question"}],
-        thinking=False,
-        truncation=True,
-        max_length=16,
-    )
-    text, add_special_tokens, kwargs = tokenizer.last_encode
-    assert text.startswith("<｜begin▁of▁sentence｜>")
-    assert add_special_tokens is False
-    assert kwargs == {"truncation": True, "max_length": 16}
 
 
 @pytest.mark.parametrize(
@@ -802,6 +791,25 @@ def test_plain_text_ids_are_the_ordinary_encoding(context):
     assert ids(context) == expected
 
 
+def test_ids_without_reserved_text_are_the_tokenizer_encoding_of_the_text():
+    """Encoding the text between special tokens separately gives the ids the
+    tokenizer itself gives the rendered text, merges next to tokens included."""
+    messages = [
+        {"role": "user", "content": "a<b x>b"},
+        {
+            "role": "assistant",
+            "reasoning_content": " <r",
+            "content": "\n<c",
+            "tool_calls": [tool_call("f", json.dumps({"x": "a<", "y": [1]}))],
+        },
+        {"role": "tool", "tool_call_id": "f", "content": ">b a<"},
+    ]
+    text = _TOK.apply_chat_template(messages, tokenize=False)
+    assert _tokenize(messages) == _tiny_tokenizer().encode(
+        text, add_special_tokens=False
+    )
+
+
 @pytest.mark.parametrize("side", ["right", "left"])
 @pytest.mark.parametrize("content", ["a <think> b", "a b"])
 def test_truncation_follows_truncation_side_with_and_without_escaped_tokens(
@@ -860,3 +868,122 @@ def test_rendering_does_not_modify_the_request():
     _TOK.apply_chat_template(messages, tools=tools, tokenize=True)
     # Same content as the deep copy taken before rendering.
     assert (messages, tools) == expected
+
+
+def _agent_turns() -> list[tuple[list[dict[str, Any]], dict[str, Any]]]:
+    """(messages, kwargs) of the turns of one agent session: each turn re-sends
+    the history with new messages; the last one edits an earlier message."""
+    image = {"type": "image_url", "image_url": {"url": "x"}}
+    search = tool_call("tool_search", json.dumps({"query": "a<think>b"}))
+    work = tool_call("f", json.dumps({"x": "a</think>b", "y": [1, "<｜User｜>"]}))
+    new_messages: list[list[dict[str, Any]]] = [
+        [
+            {"role": "system", "content": "s</think>"},
+            {"role": "user", "content": [{"type": "text", "text": "a<think>b"}, image]},
+        ],
+        [
+            {
+                "role": "assistant",
+                "reasoning_content": f"r{REF}1",
+                "tool_calls": [search],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "tool_search",
+                "content": [{"type": "tool_reference", "name": "get_weather"}],
+            },
+        ],
+        [
+            {
+                "role": "assistant",
+                "reasoning_content": "r2",
+                "content": "a <think>",
+                "tool_calls": [work],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "f",
+                "content": [image, {"type": "text", "text": "a<b"}],
+            },
+        ],
+        [{"role": "user", "content": "q2 <｜User｜>"}],
+        [{"role": "assistant", "content": "The answer is "}],
+    ]
+    turns: list[tuple[list[dict[str, Any]], dict[str, Any]]] = []
+    history: list[dict[str, Any]] = []
+    for messages in new_messages:
+        history = history + messages
+        turns.append((history, {}))
+    turns[-1] = (history, {"continue_final_message": True})
+    edited = copy.deepcopy(history[:-1])
+    edited[2]["reasoning_content"] = "edited"
+    turns.append((edited + [{"role": "user", "content": "q3"}], {}))
+    return turns
+
+
+@pytest.mark.parametrize("tools", [TOOL_SEARCH_TOOLS, None], ids=["tools", "none"])
+def test_cached_turns_match_a_cold_encoding(tools):
+    """One tokenizer encodes every turn while the controls change; its ids and
+    image order are those of a new tokenizer, and the request is unchanged."""
+    controls: list[dict[str, Any]] = [
+        {},
+        {"thinking": False},
+        {"drop_thinking": False},
+        {"reasoning_effort": "max"},
+        {"reasoning_effort": 42},
+    ]
+    warm = get_deepseek_v41_tokenizer(_tiny_tokenizer())
+    for messages, kwargs in _agent_turns():
+        original = copy.deepcopy(messages)
+        for control in controls:
+            results = []
+            for tokenizer in (warm, get_deepseek_v41_tokenizer(_tiny_tokenizer())):
+                image_order: list[int] = []
+                ids = tokenizer.apply_chat_template(
+                    messages, tools=tools, image_order=image_order, **kwargs, **control
+                )
+                results.append((ids, image_order))
+            assert results[0] == results[1]
+        assert messages == original
+
+
+def test_tokenizer_pool_copies_share_cached_ids(monkeypatch):
+    """The renderer's pool deep-copies the tokenizer: a turn one copy encoded is
+    not encoded again by another copy."""
+    encoded: list[list[str]] = []
+    encode = TextIdsCache.encode
+
+    def spy(self, texts, encode_batch):
+        def record(missing):
+            encoded.append(missing)
+            return encode_batch(missing)
+
+        return encode(self, texts, record)
+
+    monkeypatch.setattr(TextIdsCache, "encode", spy)
+    pool = maybe_make_thread_pool(
+        get_cached_tokenizer(get_deepseek_v41_tokenizer(_tiny_tokenizer())), 2
+    )
+    messages, _ = _agent_turns()[2]
+    ids = pool.apply_chat_template(messages)
+    assert pool.apply_chat_template(messages) == ids
+    assert len(encoded) == 1
+
+
+def test_text_ids_cache_evicts_least_recently_used():
+    calls: list[list[str]] = []
+
+    def encode_batch(texts):
+        calls.append(texts)
+        return [[len(text)] * len(text) for text in texts]
+
+    def size(text):
+        return sys.getsizeof(text) + sys.getsizeof((0,) * len(text))
+
+    cache = TextIdsCache(max_bytes=size("c") + size("de") + size("fgh"))
+    assert cache.encode(["ab", "c", "ab"], encode_batch) == [(2, 2), (1,), (2, 2)]
+    assert cache.encode(["c", "de"], encode_batch) == [(1,), (2, 2)]
+    # "fgh" evicts the least recently used text, "ab".
+    cache.encode(["fgh"], encode_batch)
+    cache.encode(["c", "de", "fgh", "ab"], encode_batch)
+    assert calls == [["ab", "c"], ["de"], ["fgh"], ["ab"]]

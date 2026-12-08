@@ -105,6 +105,7 @@ def _indexer_decode_metadata_kernel(
     else:
         tail = num_tokens + (token - num_tokens) * 256 + tl.arange(0, 256)
         tl.store(output_seq_lens + tail, 0, tail < capacity)
+        tl.store(indices + tail, num_reqs + tail - actual_tokens, tail < capacity)
     if token < num_reqs:
         start = tl.load(query_start_loc + token)
         end = tl.load(query_start_loc + token + 1)

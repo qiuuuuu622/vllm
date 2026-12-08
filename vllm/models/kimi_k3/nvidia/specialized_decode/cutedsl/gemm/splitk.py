@@ -18,7 +18,6 @@ and kernel-N public M."""
 import cuda.bindings.driver as _cuda
 import cutlass
 import cutlass.cute as cute
-import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
 from cutlass import Int32
 from cutlass._mlir.dialects import llvm
@@ -113,7 +112,7 @@ class SplitKGemm:
             ),
             block=(self.threads_per_cta, 1, 1),
             cluster=self.cluster_shape,
-            smem=cute.Int64(utils.get_smem_capacity_in_bytes("sm_100")),
+            smem=cute.Int64(cutlass.memory.get_smem_capacity_in_bytes("sm_100")),
             stream=stream,
             use_pdl=True,
         )
@@ -126,7 +125,10 @@ class SplitKGemm:
         """A (M, K, L) and B (N, K, L) K-major, C (M, N, L) M-major; bias unused."""
         stages = self.num_ab_stage
         ab_dtype = mA.element_type
-        majors = (utils.LayoutEnum.from_tensor(t).mma_major_mode() for t in (mA, mB))
+        majors = (
+            cutlass.tensor_utils.LayoutEnum.from_tensor(t).mma_major_mode()
+            for t in (mA, mB)
+        )
         tiled_mma = sm100_utils.make_trivial_tiled_mma(
             ab_dtype, ab_dtype, *majors, self.acc_dtype, self.cta_group,
             self.mma_tiler_mn,
@@ -201,7 +203,8 @@ class SplitKGemm:
             self.epilog_warp(
                 bar_mma_epilog, bar_tmem_alloc, tmem_base_ptr, acc_layout, tile,
                 cute.arch.thread_idx()[0] - 128, mC.element_type,
-                utils.LayoutEnum.from_tensor(mC), mailbox, bar_reduce, split_rank,
+                cutlass.tensor_utils.LayoutEnum.from_tensor(mC),
+                mailbox, bar_reduce, split_rank,
             )  # fmt: skip
 
     @cute.experimental.jit

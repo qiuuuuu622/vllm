@@ -122,8 +122,6 @@ class Request:
             # Generative models.
             assert sampling_params.max_tokens is not None
             self.max_tokens = sampling_params.max_tokens
-            if self.structured_output_request is not None:
-                self.status = RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
 
             if sampling_params.extra_args is not None:
                 self.kv_transfer_params = sampling_params.extra_args.get(
@@ -137,6 +135,14 @@ class Request:
                 )
             else:
                 self.kv_cache_report_mode = "incremental"
+            if self.kv_transfer_params and self.kv_transfer_params.get(
+                "do_remote_decode"
+            ):
+                # A P/D prefill leg's token is discarded: the decode leg
+                # recomputes the prompt tail and samples with the grammar.
+                self.structured_output_request = None
+            if self.structured_output_request is not None:
+                self.status = RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
         else:
             raise ValueError("sampling_params and pooling_params can't both be unset")
 
@@ -221,9 +227,16 @@ class Request:
         # in the (sparse) prefix cache; 0 means none. Set at admission for
         # hybrid/Mamba models when a shared prefix is detected (Marconi-style).
         self.shared_prefix_boundary = 0
+        # GPU tokens after the block-aligned start of the current connector lookup.
+        self.local_prefix_tail_tokens = 0
         # DeepSeek-V4.1 only: SWA bounded replay. The request holds no
         # sliding-window KV below this position; 0 when nothing replays.
         self.replay_start = 0
+        # DeepSeek-V4.1 encoder-only P->D handoff: end token position up to
+        # which L0..19 SWA KV and L20 boundary hidden state were loaded from P.
+        # Tokens at positions < boundary_replay_end skip L0..19 on Decode; 0
+        # disables boundary skipping (normal full replay or decode).
+        self.boundary_replay_end = 0
 
         # The number of NaNs in logits. A value greater than 0
         # indicates that the output is corrupted
@@ -382,6 +395,12 @@ class Request:
         ):
             return sp.prompt_logprob_start or 0
         return None
+
+    @property
+    def single_token_output(self) -> bool:
+        """Whether the request ends with its first sampled token and so never
+        runs a decode step: pooling, or a P/D producer's prefill."""
+        return self.max_tokens == 1
 
     def is_finished(self) -> bool:
         return RequestStatus.is_finished(self.status)

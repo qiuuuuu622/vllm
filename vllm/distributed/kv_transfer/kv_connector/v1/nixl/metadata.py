@@ -3,7 +3,7 @@
 """Metadata dataclasses and helpers for the NIXL connector."""
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import (
@@ -16,6 +16,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
 )
 from vllm.logger import init_logger
+
+if TYPE_CHECKING:
+    from vllm.models.deepseek_v41.boundary_cache import BoundaryCacheLayout
 
 logger = init_logger(__name__)
 
@@ -71,8 +74,10 @@ HB_NOTIF_PREFIX = "HB:"
 #      physical_blocks_per_group, and layer_num_kv_heads with each layer's
 #      slice_for_tp_transfer views
 #  19: Require transfer_id in kv_transfer_params and PUSH_REG for push mode
+#  20: Advertise pp_size, whose every PP stage consumers query, and the
+#      decoupled SSM pool's ssm_num_blocks
 #
-NIXL_CONNECTOR_VERSION: int = 19
+NIXL_CONNECTOR_VERSION: int = 20
 
 
 @dataclass(slots=True)
@@ -94,6 +99,8 @@ class NixlAgentMetadata:
     region_mem_types: list[str] | None = None
     dcp_size: int = 1
     pcp_size: int = 1
+    # Pipeline stages of the advertising engine; each serves its own metadata.
+    pp_size: int = 1
     # The layers viewing each region's blocks, in region order.
     region_members: list[list[str]] = field(default_factory=list)
     # Cache group of each layer in region_members.
@@ -102,6 +109,8 @@ class NixlAgentMetadata:
     layer_meta_tensors: dict[str, SerializedLayerMetaTensors] = field(
         default_factory=dict
     )
+    # Capacity in state slots of a decoupled SSM state pool (None when coupled).
+    ssm_num_blocks: int | None = None
 
 
 @dataclass(slots=True)
@@ -125,6 +134,9 @@ def _get_speculative_compatibility_factors(
     vllm_config: VllmConfig,
 ) -> dict[str, Any] | None:
     """Return NIXL compatibility factors for hidden-state-based speculators."""
+    if getattr(vllm_config, "uses_dsv41_encoder_only_handoff", False) is True:
+        # Encoder-only P runs no drafter; D reconstructs draft KV locally.
+        return None
     speculative_config = vllm_config.speculative_config
     if speculative_config is None or not speculative_config.uses_target_hidden_states:
         return None
@@ -164,10 +176,50 @@ def _get_speculative_compatibility_factors(
     }
 
 
+def _dsv41_boundary_cache_layout(vllm_config: VllmConfig) -> "BoundaryCacheLayout":
+    """Resolve the DeepSeek-V4.1 boundary cache geometry from `vllm_config`."""
+    import torch
+
+    from vllm.models.deepseek_v41.boundary_cache import boundary_cache_layout
+
+    model_config = vllm_config.model_config
+    hf_text_config = getattr(model_config, "hf_text_config", None)
+    hf_config = getattr(model_config, "hf_config", None)
+    hidden_size = getattr(hf_text_config, "hidden_size", None)
+    if hidden_size is None:
+        hidden_size = getattr(hf_config, "hidden_size", None)
+    if hidden_size is None:
+        get_hidden_size = getattr(model_config, "get_hidden_size", None)
+        hidden_size = get_hidden_size() if callable(get_hidden_size) else 5120
+    hc_mult = getattr(hf_text_config, "hc_mult", None)
+    if hc_mult is None:
+        hc_mult = getattr(hf_config, "hc_mult", None)
+    if hc_mult is None:
+        hc_mult = 4
+    raw_dtype = getattr(model_config, "dtype", torch.bfloat16)
+    if isinstance(raw_dtype, torch.dtype):
+        model_dtype = raw_dtype
+    elif isinstance(raw_dtype, str) and isinstance(
+        getattr(torch, raw_dtype, None), torch.dtype
+    ):
+        model_dtype = getattr(torch, raw_dtype)
+    else:
+        model_dtype = torch.bfloat16
+    parallel_config = getattr(vllm_config, "parallel_config", None)
+    tp_size = int(getattr(parallel_config, "tensor_parallel_size", 1) or 1)
+    return boundary_cache_layout(
+        hidden_size=int(hidden_size),
+        hc_mult=int(hc_mult),
+        model_dtype=model_dtype,
+        tp_size=tp_size,
+    )
+
+
 def compute_nixl_compatibility_hash(
     vllm_config: VllmConfig,
     attn_backend_name: str,
     transfer_mode: str = "pull",
+    ssm_conv_state_layout: str | None = None,
 ) -> str:
     """Compute compatibility hash for NIXL KV transfer.
 
@@ -182,6 +234,7 @@ def compute_nixl_compatibility_hash(
     - EAGLE/MTP configuration that affects transferred state
     - Transfer mode (push vs pull)
     - Push mode: the Mamba checkpoint backoff, when enabled
+    - SSM conv state layout (DS vs SD) when the model carries SSM state
 
     The transfer mode is included because the push (WRITE) and pull (READ)
     connectors use incompatible transfer protocols; a push connector and a
@@ -199,6 +252,7 @@ def compute_nixl_compatibility_hash(
 
     """
     from vllm import __version__ as vllm_version
+    from vllm import envs
     from vllm.config.utils import hash_factors
 
     model_config = vllm_config.model_config
@@ -222,17 +276,43 @@ def compute_nixl_compatibility_hash(
         "speculative_config": _get_speculative_compatibility_factors(vllm_config),
         # push (WRITE) and pull (READ) connectors are protocol-incompatible
         "transfer_mode": transfer_mode,
+        # DeepSeek-V4.1 on SM12x: V4 (584 B) or V4.1 (528 B) KV records
+        "dsv41_mxfp8_kv": envs.VLLM_DSV41_MXFP8_KV,
     }
     # Push mode registers the decoder's blocks at the cut it mirrors before the
     # prefiller computes, so both must agree on the Mamba checkpoint backoff
     # (pull mode follows the prefiller's count). Off, the hash is unchanged.
     kv_transfer_config = vllm_config.kv_transfer_config
+    if getattr(vllm_config, "uses_dsv41_encoder_only_handoff", False) is True:
+        boundary_layout = _dsv41_boundary_cache_layout(vllm_config)
+        factors["dsv41_encoder_only_prefill"] = True
+        factors["dsv41_encoder_only_handoff_version"] = 4
+        # L20 boundary activations (`h_20`) use TP-canonical head sharding so
+        # heterogeneous P_TP <= D_TP peers with matching shard geometry pair
+        # cleanly, while incompatible TP/block-size pairs fail at handshake.
+        factors["dsv41_encoder_only_boundary_canonical_shards"] = (
+            boundary_layout.canonical_shards
+        )
+        factors["dsv41_encoder_only_boundary_shard_row_bytes"] = (
+            boundary_layout.shard_row_bytes
+        )
+        factors["dsv41_encoder_only_boundary_block_size"] = boundary_layout.block_size
+        # Encoder-side L2/L8/L14 compressor continuation rings index slots by
+        # `pos % ring_capacity`, so P and D must agree on ring block_size.
+        spec_tokens = int(getattr(vllm_config, "num_speculative_tokens", 0) or 0)
+        rows_per_step = spec_tokens + 2
+        factors["dsv41_encoder_only_compressor_ring_size"] = max(
+            8, 1 << (rows_per_step - 1).bit_length()
+        )
     if (
         transfer_mode == "push"
         and kv_transfer_config is not None
         and kv_transfer_config.get_from_extra_config("mamba_checkpoint_backoff", False)
     ):
         factors["mamba_checkpoint_backoff"] = True
+    if ssm_conv_state_layout is not None:
+        # SSM conv state layout (SD vs DS) affects conv descriptor geometry
+        factors["ssm_conv_state_layout"] = ssm_conv_state_layout
 
     compat_hash = hash_factors(factors)
     logger.debug(
@@ -299,6 +379,31 @@ class ReqMeta:
     # Worker-only, per-group range of the remote-sized sub-blocks of each local
     # group a pull covers. None derives it from the block counts.
     covered_sub_blocks: list[range] | None = None
+    # Set for the NIXL part of a Mooncake direct-decode split load: the blocks
+    # a whole-request pull needs if the Mooncake part fails. P is notified only
+    # once the split load is resolved, so its blocks stay readable until then.
+    fallback_local_block_ids: BlockIds | None = None
+    # `local_num_computed_blocks` of that whole-request pull.
+    fallback_local_num_computed_blocks: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class NixlPushChunkJob:
+    """Prompt blocks of a running request computed in one step, per transfer
+    group. `block_ranges[i]` is `(start_block, total_blocks)` for a
+    full-attention group: its blocks from `start_block`, and the prompt's
+    block count in the group. It is `None` for the other groups, which hold
+    state that the last step completes, so their blocks ride on the `last`
+    job with the request's completion notification to D; in the other jobs
+    they are empty and no notification is sent.
+    """
+
+    request_id: ReqId
+    # The router's id pairing the request with D's registration.
+    transfer_id: TransferId
+    block_ids: BlockIds
+    block_ranges: tuple[tuple[int, int] | None, ...]
+    last: bool
 
 
 class NixlConnectorMetadata(KVConnectorMetadata):
@@ -323,6 +428,11 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         # transfer_id) to be matched against pending D registrations on the
         # P worker.
         self.push_finished_blocks: dict[ReqId, tuple[BlockIds, TransferId]] = {}
+        # Push mode (P side): computed prompt blocks to send before the request
+        # finishes, and requests preempted in this step, whose chunk WRITEs are
+        # settled before their blocks are reused.
+        self.push_chunk_jobs: list[NixlPushChunkJob] = []
+        self.push_chunk_preemptions: set[ReqId] = set()
 
     def _add_new_req(
         self,
@@ -360,6 +470,7 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         kv_transfer_params: dict[str, Any],
         local_num_computed_blocks: tuple[int, ...] = (),
         awaiting_kvs: bool = False,
+        fallback: tuple[BlockIds, tuple[int, ...]] | None = None,
     ):
         req = self._add_new_req(
             local_block_ids,
@@ -367,6 +478,11 @@ class NixlConnectorMetadata(KVConnectorMetadata):
             local_num_computed_blocks,
             awaiting_kvs,
         )
+        if fallback is not None:
+            (
+                req.fallback_local_block_ids,
+                req.fallback_local_num_computed_blocks,
+            ) = fallback
         req.remote = RemoteMeta(
             block_ids=kv_transfer_params["remote_block_ids"],
             engine_id=kv_transfer_params["remote_engine_id"],

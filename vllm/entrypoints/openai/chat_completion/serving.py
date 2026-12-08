@@ -11,6 +11,7 @@ from typing import Any, Final, cast
 
 from fastapi import Request
 
+import vllm.envs as envs
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.generate.base.protocol import (
     DeltaMessage,
@@ -67,6 +68,7 @@ from vllm.parser.abstract_parser import Parser
 from vllm.renderers.chat_utils import ConversationMessage
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.params import TokenizeParams
+from vllm.renderers.prompt_reuse import with_rendered_prompt
 from vllm.sampling_params import BeamSearchParams, SamplingParams
 from vllm.tokenizers import TokenizerLike
 from vllm.utils.collection_utils import as_list
@@ -427,6 +429,7 @@ class OpenAIServingChat(GenerateBaseServing):
                 request_metadata,
                 chat_template_kwargs=chat_template_kwargs,
                 mm_token_counts=mm_token_counts,
+                engine_input=engine_input,
             )
 
         return await self.chat_completion_full_generator(
@@ -439,6 +442,7 @@ class OpenAIServingChat(GenerateBaseServing):
             request_metadata,
             parser=parser,
             mm_token_counts=mm_token_counts,
+            engine_input=engine_input,
         )
 
     def get_chat_request_role(self, request: ChatCompletionRequest) -> str:
@@ -482,6 +486,7 @@ class OpenAIServingChat(GenerateBaseServing):
         request_metadata: RequestResponseMetadata,
         chat_template_kwargs: dict[str, Any] | None = None,
         mm_token_counts: dict[str, int] | None = None,
+        engine_input: EngineInput | None = None,
     ) -> AsyncGenerator[str, None]:
         try:
             async for chunk in self.chat_completion_stream_generator_raw(
@@ -494,6 +499,7 @@ class OpenAIServingChat(GenerateBaseServing):
                 request_metadata,
                 chat_template_kwargs=chat_template_kwargs,
                 mm_token_counts=mm_token_counts,
+                engine_input=engine_input,
             ):
                 if isinstance(chunk, ErrorResponse):
                     data = chunk.model_dump_json()
@@ -519,6 +525,7 @@ class OpenAIServingChat(GenerateBaseServing):
         request_metadata: RequestResponseMetadata,
         chat_template_kwargs: dict[str, Any] | None = None,
         mm_token_counts: dict[str, int] | None = None,
+        engine_input: EngineInput | None = None,
     ) -> AsyncGenerator[ChatCompletionStreamResponse | ErrorResponse, None]:
         """Yield chat chunks or errors without serializing them into SSE frames."""
         created_time = int(time.time())
@@ -755,11 +762,15 @@ class OpenAIServingChat(GenerateBaseServing):
                     if delta_message is None:
                         # NOTE: If return_token_ids or logprobs are enabled, we
                         # still need to send a chunk even if delta_message is None
-                        # to ensure all tokens are included in the response
+                        # to ensure all tokens are included in the response.
+                        # VLLM_STREAM_EMPTY_DELTAS also sends one per step that
+                        # generated tokens, so a stream stays live while the
+                        # parser withholds text.
                         if (
                             output.finish_reason is None
                             and logprobs is None
                             and (not request.return_token_ids or hide_stream_metadata)
+                            and not (envs.VLLM_STREAM_EMPTY_DELTAS and output.token_ids)
                         ):
                             continue
                         delta_message = DeltaMessage()
@@ -836,7 +847,9 @@ class OpenAIServingChat(GenerateBaseServing):
                         choices=[choice_data],
                         model=model_name,
                         kv_transfer_params=(
-                            res.kv_transfer_params if finish_reason_sent[i] else None
+                            with_rendered_prompt(res.kv_transfer_params, engine_input)
+                            if finish_reason_sent[i]
+                            else None
                         ),
                     )
                     # Stamp the fingerprint on terminal chunks only (those with
@@ -982,6 +995,7 @@ class OpenAIServingChat(GenerateBaseServing):
         request_metadata: RequestResponseMetadata,
         parser: Parser | None = None,
         mm_token_counts: dict[str, int] | None = None,
+        engine_input: EngineInput | None = None,
     ) -> ErrorResponse | ChatCompletionResponse:
         created_time = int(time.time())
         final_res: RequestOutput | None = None
@@ -1158,7 +1172,9 @@ class OpenAIServingChat(GenerateBaseServing):
                 final_res.prompt_token_ids if request.return_token_ids else None
             ),
             prompt_text=prompt_text,
-            kv_transfer_params=final_res.kv_transfer_params,
+            kv_transfer_params=with_rendered_prompt(
+                final_res.kv_transfer_params, engine_input
+            ),
             ec_transfer_params=final_res.ec_transfer_params,
             metrics=per_request_metrics,
         )

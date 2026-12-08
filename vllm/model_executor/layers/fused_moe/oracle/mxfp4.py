@@ -405,55 +405,60 @@ def backend_to_kernel_cls(
         raise ValueError(f"Unknown MXFP4 MoE backend: {backend.value}")
 
 
+_MXFP4_BACKEND_MAPPING: dict[str, list[Mxfp4MoeBackend]] = {
+    "b12x": list(B12X_BACKENDS),
+    "deep_gemm": [Mxfp4MoeBackend.DEEPGEMM_MXFP4],
+    "flashinfer_trtllm": [
+        Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_BF16,
+        Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8,
+    ],
+    "flashinfer_trtllm_afp8": [Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8],
+    "flashinfer_cutlass": [
+        Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_BF16,
+        Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8,
+    ],
+    "flashinfer_cutlass_afp8": [Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8],
+    "flashinfer_moe_ep_cutedsl": [Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL],
+    "flashinfer_moe_ep_mega_deep_gemm": [Mxfp4MoeBackend.FLASHINFER_MOE_EP_DEEP_GEMM],
+    "triton": [Mxfp4MoeBackend.TRITON],
+    "triton_unfused": [Mxfp4MoeBackend.TRITON_UNFUSED],
+    "humming": [Mxfp4MoeBackend.HUMMING],
+    "marlin": [Mxfp4MoeBackend.MARLIN],
+    "aiter": [
+        Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
+        Mxfp4MoeBackend.AITER_MXFP4_BF16,
+        Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16,
+        Mxfp4MoeBackend.AITER_MXFP4_FP8,
+        Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
+        Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP4,
+    ],
+    "aiter_triton_mxfp4_bf16": [Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16],
+    "aiter_mxfp4_fp8": [Mxfp4MoeBackend.AITER_MXFP4_FP8],
+    "aiter_triton_mxfp4_mxfp4": [Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP4],
+    "aiter_mxfp4_mxfp4": [Mxfp4MoeBackend.AITER_MXFP4_MXFP4],
+    "aiter_flydsl_mxfp4_bf16": [Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_BF16],
+    "xpu": [Mxfp4MoeBackend.XPU],
+    "cpu": [Mxfp4MoeBackend.CPU],
+    "emulation": [Mxfp4MoeBackend.EMULATION],
+}
+
+
+def is_mxfp4_backend_supported(runner_backend: MoEBackend) -> bool:
+    """Whether `runner_backend` names an MXFP4 MoE backend."""
+    return runner_backend in _MXFP4_BACKEND_MAPPING
+
+
 def map_mxfp4_backend(runner_backend: MoEBackend) -> list[Mxfp4MoeBackend]:
     """Map a moe_backend string to its candidate Mxfp4MoeBackends.
 
     Vendor families return all activation variants; the caller picks one
     via `activation_key` and `is_supported_config`.
     """
-    mapping: dict[str, list[Mxfp4MoeBackend]] = {
-        "b12x": list(B12X_BACKENDS),
-        "deep_gemm": [Mxfp4MoeBackend.DEEPGEMM_MXFP4],
-        "flashinfer_trtllm": [
-            Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_BF16,
-            Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8,
-        ],
-        "flashinfer_trtllm_afp8": [Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8],
-        "flashinfer_cutlass": [
-            Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_BF16,
-            Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8,
-        ],
-        "flashinfer_cutlass_afp8": [Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8],
-        "flashinfer_moe_ep_cutedsl": [Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL],
-        "flashinfer_moe_ep_mega_deep_gemm": [
-            Mxfp4MoeBackend.FLASHINFER_MOE_EP_DEEP_GEMM
-        ],
-        "triton": [Mxfp4MoeBackend.TRITON],
-        "triton_unfused": [Mxfp4MoeBackend.TRITON_UNFUSED],
-        "humming": [Mxfp4MoeBackend.HUMMING],
-        "marlin": [Mxfp4MoeBackend.MARLIN],
-        "aiter": [
-            Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
-            Mxfp4MoeBackend.AITER_MXFP4_BF16,
-            Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16,
-            Mxfp4MoeBackend.AITER_MXFP4_FP8,
-            Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
-            Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP4,
-        ],
-        "aiter_triton_mxfp4_bf16": [Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16],
-        "aiter_mxfp4_fp8": [Mxfp4MoeBackend.AITER_MXFP4_FP8],
-        "aiter_triton_mxfp4_mxfp4": [Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP4],
-        "aiter_mxfp4_mxfp4": [Mxfp4MoeBackend.AITER_MXFP4_MXFP4],
-        "aiter_flydsl_mxfp4_bf16": [Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_BF16],
-        "xpu": [Mxfp4MoeBackend.XPU],
-        "cpu": [Mxfp4MoeBackend.CPU],
-        "emulation": [Mxfp4MoeBackend.EMULATION],
-    }
-    if backends := mapping.get(runner_backend):
-        return backends
+    if backends := _MXFP4_BACKEND_MAPPING.get(runner_backend):
+        return list(backends)
     raise ValueError(
         f"moe_backend='{runner_backend}' is not supported for MXFP4 MoE. "
-        f"Expected one of {list(mapping.keys())}."
+        f"Expected one of {list(_MXFP4_BACKEND_MAPPING.keys())}."
     )
 
 
@@ -1014,6 +1019,9 @@ def mxfp4_round_up_hidden_size_and_intermediate_size(
     ):
         intermediate_size = round_up(intermediate_size, 128)
         hidden_size = round_up(hidden_size, 128)
+    elif backend == Mxfp4MoeBackend.HUMMING and envs.VLLM_HUMMING_MOE_PAD_N < 256:
+        # Humming pads its kernel tiles itself; the weights need whole MX blocks.
+        intermediate_size = round_up(intermediate_size, OCP_MX_BLOCK_SIZE)
     elif current_platform.is_rocm():
         from vllm.platforms.rocm import get_cdna_version
 
@@ -1699,6 +1707,35 @@ def convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
         raise ValueError(
             f"Unsupported mxfp4_backend: {mxfp4_backend}: "
             f"should be one of: {list(Mxfp4MoeBackend)}."
+        )
+
+
+def prepare_pre_processed_mxfp4_moe_layer(
+    mxfp4_backend: Mxfp4MoeBackend,
+    layer: torch.nn.Module,
+    activation_key: QuantKey | None = None,
+) -> None:
+    """Rebuild backend-specific metadata for pre-processed MXFP4 MoE weights
+    without converting or repacking tensors."""
+    if mxfp4_backend in (
+        Mxfp4MoeBackend.AITER_MXFP4_BF16,
+        Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
+    ):
+        for attr in ("w13_weight", "w2_weight"):
+            param = getattr(layer, attr, None)
+            if param is not None:
+                param.is_shuffled = True
+        return
+    if mxfp4_backend == Mxfp4MoeBackend.HUMMING:
+        from vllm.model_executor.layers.quantization.utils.humming import (
+            prepare_humming_moe_configs_for_pre_processed,
+        )
+
+        prepare_humming_moe_configs_for_pre_processed(
+            layer,
+            quant_config={"quant_method": "mxfp4"},
+            input_schema=_humming_input_schema(activation_key),
+            allow_input_schema_fallback=False,
         )
 
 

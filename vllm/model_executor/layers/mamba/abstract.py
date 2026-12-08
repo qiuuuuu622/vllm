@@ -80,6 +80,12 @@ class MambaBase(AttentionLayerBase):
         """
         return None
 
+    def get_block_stride_alignment(self) -> int | None:
+        """Required byte alignment between physical blocks in block-outer layouts."""
+        # FlashInfer ReplaySSM reads states with 16-byte copies; keep every
+        # block's page 16-byte aligned in block-outer layouts too.
+        return 16 if self.use_flashinfer_replayssm else None
+
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> MambaSpec:
         """The spec of the layer's page: its states back to back. A layer
         whose states are sharded across TP returns a spec that names them as
@@ -93,9 +99,7 @@ class MambaBase(AttentionLayerBase):
             dtypes=self.get_state_dtype(),
             block_size=mamba_block_size,
             page_size_padded=vllm_config.cache_config.mamba_page_size_padded,
-            # FlashInfer ReplaySSM reads states with 16-byte copies; keep every
-            # block's page 16-byte aligned in block-outer layouts too.
-            block_stride_alignment=16 if self.use_flashinfer_replayssm else None,
+            block_stride_alignment=self.get_block_stride_alignment(),
             mamba_type=self.mamba_type,
             tp_replicated=self.is_kv_cache_tp_replicated,
         )

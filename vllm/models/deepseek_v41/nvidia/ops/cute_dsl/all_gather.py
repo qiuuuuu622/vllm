@@ -75,7 +75,6 @@ from typing import Any
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-import cutlass.utils as utils
 import torch
 import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
@@ -243,7 +242,7 @@ class _AllGatherKernel:
         grid, _, _ = cute.arch.grid_dim()
         pack = block * THREADS + tidx
         active = pack < packs
-        smem = utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         shared_generation = smem.allocate_tensor(Uint32, cute.make_layout(1), 4)
 
         cute.arch.griddepcontrol_wait()

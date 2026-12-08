@@ -259,6 +259,13 @@ class ChatCompletionNamedToolChoiceParam(OpenAIBaseModel):
     type: Literal["function"] = "function"
 
 
+class ChatCompletionThinkingConfig(OpenAIBaseModel):
+    """Per-request thinking control (e.g. Zhipu/GLM `thinking` parameter)."""
+
+    type: Literal["enabled", "disabled"]
+    clear_thinking: bool | None = None
+
+
 class ChatCompletionRequest(OpenAIBaseModel):
     # Ordered by official OpenAI API documentation
     # https://platform.openai.com/docs/api-reference/chat/create
@@ -300,6 +307,14 @@ class ChatCompletionRequest(OpenAIBaseModel):
             "faster responses and fewer tokens used on reasoning in a response. "
             "Note that 'max' is specific to the DeepSeek V4 series and is not "
             "part of the standard OpenAI API specification."
+        ),
+    )
+    thinking: ChatCompletionThinkingConfig | None = Field(
+        default=None,
+        description=(
+            "Explicit thinking switch (`{'type': 'enabled' | 'disabled'}`) "
+            "mapped to chat template `enable_thinking` (and optional "
+            "`clear_thinking`) unless overridden in `chat_template_kwargs`."
         ),
     )
     thinking_token_budget: ThinkingTokenBudget = None
@@ -679,6 +694,21 @@ class ChatCompletionRequest(OpenAIBaseModel):
             continue_final_message=self.continue_final_message,
             documents=self.documents,
         )
+
+        # An explicit thinking switch sets enable_thinking (and optional
+        # clear_thinking) for templates that declare them, ahead of the
+        # enable_thinking the renderer derives from reasoning_effort. For
+        # templates that don't declare a variable,
+        # resolve_chat_template_kwargs filters it out harmlessly.
+        user_kwargs = self.chat_template_kwargs or {}
+        if self.thinking is not None:
+            if "enable_thinking" not in user_kwargs:
+                extra_kwargs["enable_thinking"] = self.thinking.type == "enabled"
+            if (
+                self.thinking.clear_thinking is not None
+                and "clear_thinking" not in user_kwargs
+            ):
+                extra_kwargs["clear_thinking"] = self.thinking.clear_thinking
 
         return ChatParams(
             chat_template=self.chat_template,
@@ -1069,22 +1099,26 @@ class ChatCompletionRequest(OpenAIBaseModel):
 
     @model_validator(mode="before")
     @classmethod
-    def drop_prompt_token_ids_with_media(cls, data):
-        # The forwarded ids would drop media in ``messages``, so ignore them. Runs
-        # before validation, which can turn content into a one-shot iterator.
+    def drop_rendered_prompt_with_media(cls, data):
+        # A forwarded prompt without `features` would drop media in
+        # ``messages``, so ignore it. Runs before validation, which can turn
+        # content into a one-shot iterator.
         if not isinstance(data, dict):
             return data
         kv_transfer_params = data.get("kv_transfer_params")
+        if not isinstance(kv_transfer_params, dict):
+            return data
+        prompt = kv_transfer_params.get("rendered_prompt")
         if (
-            isinstance(kv_transfer_params, dict)
-            and kv_transfer_params.get("prompt_token_ids") is not None
+            isinstance(prompt, dict)
+            and prompt.get("features") is None
             and has_non_text_content(data.get("messages"))
         ):
             logger.debug(
-                "Ignoring kv_transfer_params['prompt_token_ids']: "
+                "Ignoring kv_transfer_params['rendered_prompt']: "
                 "messages have non-text content and are rendered instead."
             )
-            kv_transfer_params.pop("prompt_token_ids")
+            kv_transfer_params.pop("rendered_prompt")
         return data
 
     @model_validator(mode="before")
@@ -1182,6 +1216,7 @@ class BatchChatCompletionRequest(OpenAIBaseModel):
     top_p: float | None = None
     user: str | None = None
     tool_choice: Literal["none"] | None = "none"
+    thinking: ChatCompletionThinkingConfig | None = None
     include_reasoning: bool = True
 
     # vLLM extensions
@@ -1232,13 +1267,13 @@ class BatchChatCompletionRequest(OpenAIBaseModel):
         kv_transfer_params = data.get("kv_transfer_params")
         if (
             isinstance(kv_transfer_params, dict)
-            and kv_transfer_params.get("prompt_token_ids") is not None
+            and kv_transfer_params.get("rendered_prompt") is not None
         ):
             raise VLLMValidationError(
                 "Batch chat completions do not support "
-                "`kv_transfer_params['prompt_token_ids']`: one pre-tokenized "
+                "`kv_transfer_params['rendered_prompt']`: one rendered "
                 "prompt cannot serve several conversations.",
-                parameter="kv_transfer_params.prompt_token_ids",
+                parameter="kv_transfer_params.rendered_prompt",
             )
         response_format = data.get("response_format")
         if response_format is not None:

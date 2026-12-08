@@ -102,7 +102,7 @@ class _NormKernel:
     ):  # fmt: skip
         tid, _, _ = cute.arch.thread_idx()
         t, part, _ = cute.arch.block_idx()
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         partial = alloc(smem, Float32, (self.threads // 32,))
         if part == 0:
             self.row(qkv, q_w, q_out, partial, t, tid, 0, self.q_size, eps)
@@ -233,7 +233,7 @@ class _HeadGemvKernel:
     ):  # fmt: skip
         tid, _, _ = cute.arch.thread_idx()
         block, _, _ = cute.arch.block_idx()
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         partial = alloc(smem, Float32, (self.warps, self.tokens, self.tile))
         if block < self.heads * self.tiles:
             self.gemv(w, x, out, scale, partial, tid, block)

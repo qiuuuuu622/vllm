@@ -18,6 +18,29 @@ use super::{
 };
 use crate::error::Result;
 
+/// RAII guard releasing a `SingleWriterShmObjectStorage::touch` pin on drop.
+struct TouchGuard<'a> {
+    cache: &'a MmProcessorCache,
+    monotonic_id: u32,
+}
+
+impl<'a> TouchGuard<'a> {
+    /// Pin `key` in `cache` against FIFO eviction until this guard drops.
+    fn touch(cache: &'a MmProcessorCache, key: &str) -> Option<Self> {
+        let monotonic_id = cache.touch(key)?;
+        Some(Self {
+            cache,
+            monotonic_id,
+        })
+    }
+}
+
+impl Drop for TouchGuard<'_> {
+    fn drop(&mut self) {
+        self.cache.untouch(self.monotonic_id);
+    }
+}
+
 impl MultimodalModelInfo {
     /// Nemotron-H Omni's image resolution depends on the request token budget,
     /// which the cache key does not include.
@@ -39,16 +62,22 @@ impl MultimodalModelInfo {
     }
 
     /// Prepare one modality in request order, computing only cache misses.
-    pub(super) async fn prepare_media<Source>(
+    ///
+    /// Cache hits are pinned with [`TouchGuard`] before computing misses and
+    /// only commit a `writer_flag` bump via `get_cached` once miss computation
+    /// succeeds, so a failing sibling item cannot leak SHM references.
+    pub(super) async fn prepare_media<Source, F, Fut>(
         &self,
         modality: Modality,
         placeholder: &ResolvedPlaceholder,
         sources: Vec<(Source, String)>,
         mm_cache: Option<&MmProcessorCache>,
-        compute: impl AsyncFnOnce(
-            Vec<(Source, String)>,
-        ) -> Result<(Vec<PromptReplacement>, Vec<PreparedItem>)>,
-    ) -> Result<PreparedMedia> {
+        compute: F,
+    ) -> Result<PreparedMedia>
+    where
+        F: Fn(Vec<(Source, String)>) -> Fut,
+        Fut: std::future::Future<Output = Result<(Vec<PromptReplacement>, Vec<PreparedItem>)>>,
+    {
         let Some(cache) = self.mm_cache_for(modality, mm_cache) else {
             let (replacements, items) = compute(sources).await?;
             return Ok(PreparedMedia::from_preprocessed(
@@ -60,12 +89,13 @@ impl MultimodalModelInfo {
         };
         let count = sources.len();
         let mut slots = vec![None; count];
+        let mut touched_hits = Vec::new();
         let mut pending = Vec::new();
         let mut positions: Vec<(usize, Vec<usize>)> = Vec::new();
         let mut content_misses = HashMap::<String, usize>::new();
         for (index, (media, key)) in sources.into_iter().enumerate() {
-            if let Some(MmCacheItem { data, replacement }) = cache.get_cached(&key) {
-                slots[index] = Some((replacement, PreparedItem { data, mm_hash: key }));
+            if let Some(guard) = TouchGuard::touch(cache, &key) {
+                touched_hits.push((index, media, key, guard));
                 continue;
             }
             // A client UUID can name different media within the same cold batch.
@@ -106,6 +136,36 @@ impl MultimodalModelInfo {
                 slots[first] = Some((replacement, item));
             }
         }
+
+        // Commit touched hits now that miss computation succeeded; if a
+        // concurrent `/reset_mm_cache` cleared an entry in the meantime, fall
+        // back to computing it.
+        let mut evicted_indices = Vec::new();
+        let mut evicted_sources = Vec::new();
+        for (index, media, key, _guard) in touched_hits {
+            if let Some(MmCacheItem { data, replacement }) = cache.get_cached(&key) {
+                slots[index] = Some((replacement, PreparedItem { data, mm_hash: key }));
+            } else {
+                evicted_indices.push(index);
+                evicted_sources.push((media, key));
+            }
+        }
+        if !evicted_sources.is_empty() {
+            let (replacements, items) = compute(evicted_sources).await?;
+            for (index, replacement, mut item) in izip!(evicted_indices, replacements, items) {
+                let MmCacheItem { data, replacement } = cache.put_or_inline(
+                    &item.mm_hash,
+                    MmCacheItem {
+                        data: item.data,
+                        replacement: Arc::new(replacement),
+                    },
+                    NonZeroUsize::MIN,
+                );
+                item.data = data;
+                slots[index] = Some((replacement, item));
+            }
+        }
+
         let (replacements, items) =
             slots.into_iter().map(|slot| slot.expect("one result per media item")).unzip();
         Ok(PreparedMedia {
@@ -244,7 +304,7 @@ pub(super) mod tests {
                 placeholder,
                 sources,
                 Some(&cache),
-                async |misses| {
+                |misses| async move {
                     assert_eq!(
                         misses.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
                         [0, 1, 4]
@@ -276,6 +336,49 @@ pub(super) mod tests {
         assert!(Arc::ptr_eq(&replacements[0], &replacements[3]));
         assert!(is_address_item(&items[1].data));
         assert_eq!(items[4].data, test_item(4));
+    }
+
+    /// A failing sibling miss drops its `TouchGuard` and must not leave cached
+    /// items permanently pinned or fail future hits.
+    #[tokio::test]
+    async fn prepare_media_error_releases_touch_guards_without_committing_hits() {
+        let cache = test_shm_cache();
+        let hot = cache
+            .put_or_inline(
+                "content:hot",
+                entry(test_item(0), Arc::new(test_replacement())),
+                NonZeroUsize::MIN,
+            )
+            .data;
+        let info = qwen3_vl_info();
+        let placeholder = &info.image.as_ref().unwrap().placeholder;
+
+        let err = info
+            .prepare_media(
+                Modality::Image,
+                placeholder,
+                vec![
+                    (0usize, "content:hot".to_string()),
+                    (1usize, "content:bad".to_string()),
+                ],
+                Some(&cache),
+                |_misses| async { Err(crate::error::Error::Multimodal("boom".to_string())) },
+            )
+            .await;
+        assert!(err.is_err());
+
+        // Subsequent hit still resolves cleanly.
+        let PreparedMedia { items, .. } = info
+            .prepare_media(
+                Modality::Image,
+                placeholder,
+                vec![(0usize, "content:hot".to_string())],
+                Some(&cache),
+                |_misses| async { panic!("hit should not recompute") },
+            )
+            .await
+            .unwrap();
+        assert_eq!(items[0].data, hot);
     }
 
     #[tokio::test]

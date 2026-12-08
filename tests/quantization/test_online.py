@@ -370,16 +370,33 @@ def test_online_mxfp4_activation_key_is_honoured_or_rejected(
         assert computed_key == activation_quant_key
 
 
-def test_online_nvfp4_weight_only_shorthand_is_linear_only() -> None:
-    """`nvfp4_weight_only` quantizes linear layers and leaves MoE unquantized."""
-    args = resolve_quantization_config("nvfp4_weight_only", None)
-    assert args is not None
-    config = OnlineQuantizationConfig(args)
+def test_online_nvfp4_weight_only_shorthand_covers_linear_and_moe() -> None:
+    """`nvfp4_weight_only` quantizes linear and MoE weights with no activation
+    quantization; `linear=` or `moe=` restricts it to one layer kind."""
+    config = OnlineQuantizationConfig(
+        resolve_quantization_config("nvfp4_weight_only", None)
+    )
+    linear = config.resolve_quant_method_cls(_TestLinear, "linear")
+    moe = config.resolve_quant_method_cls(_TestRoutedExperts, "moe")
+    assert linear is not None and linear[4] is Nvfp4WeightOnlyOnlineLinearMethod
+    assert moe is not None and moe[4] is Nvfp4OnlineMoEMethod
+    assert moe[3].activation is None
 
-    resolved = config.resolve_quant_method_cls(_TestLinear, "linear")
-    assert resolved is not None
-    assert resolved[4] is Nvfp4WeightOnlyOnlineLinearMethod
-    assert config.resolve_quant_method_cls(_TestRoutedExperts, "moe") is None
+    per_token = OnlineQuantizationConfig(
+        resolve_quantization_config("nvfp4_per_token", None)
+    ).resolve_quant_method_cls(_TestRoutedExperts, "moe")
+    assert per_token is not None and per_token[3].activation == kNvfp4DynamicToken
+
+    linear_only = OnlineQuantizationConfig(
+        quant_config_args(linear="nvfp4_weight_only")
+    )
+    assert linear_only.resolve_quant_method_cls(_TestRoutedExperts, "moe") is None
+
+    moe_only = OnlineQuantizationConfig(quant_config_args(moe="nvfp4_weight_only"))
+    assert moe_only.resolve_quant_method_cls(_TestLinear, "linear") is None
+    moe_only_moe = moe_only.resolve_quant_method_cls(_TestRoutedExperts, "moe")
+    assert moe_only_moe is not None and moe_only_moe[4] is Nvfp4OnlineMoEMethod
+    assert moe_only_moe[3].activation is None
 
 
 @pytest.mark.skipif(
@@ -448,7 +465,8 @@ def test_online_hadamard_target_wraps_resolved_method(default_vllm_config) -> No
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Humming requires CUDA.")
 @pytest.mark.parametrize(
-    "scheme", ["fp8_per_block", "fp8_per_channel", "mxfp8", "mxfp4"]
+    "scheme",
+    ["fp8_per_block", "fp8_per_channel", "mxfp8", "mxfp4", "nvfp4_weight_only"],
 )
 @pytest.mark.parametrize("requantize", [False, True])
 @pytest.mark.skip_global_cleanup
@@ -2846,13 +2864,23 @@ def test_online_quantization_targets_ignore_collision() -> None:
             "weight_only",
         ),
         (QuantizationConfigArgs(targets={"lm_head": "fp8_per_channel"}), "w8a8"),
+        (
+            QuantizationConfigArgs(targets={"lm_head": "nvfp4_weight_only"}),
+            "nvfp4_weight_only",
+        ),
+        (
+            QuantizationConfigArgs(targets={"re:.*lm_head$": "nvfp4_weight_only"}),
+            "nvfp4_weight_only",
+        ),
         (QuantizationConfigArgs(targets={"lm_head": "fp8_per_tensor"}), "unsupported"),
         (
             QuantizationConfigArgs(targets={"lm_head": "fp8_per_block"}),
             "unsupported",
         ),
         (quant_config_args(linear="fp8_per_channel"), None),
+        (quant_config_args(linear="nvfp4_weight_only"), None),
         (QuantizationConfigArgs(targets={"re:.*": "fp8_per_tensor"}), None),
+        (QuantizationConfigArgs(targets={"re:.*": "nvfp4_weight_only"}), None),
         (
             QuantizationConfigArgs(
                 targets={"re:.*": "fp8_per_channel"}, ignore=["lm_head"]
@@ -2863,10 +2891,14 @@ def test_online_quantization_targets_ignore_collision() -> None:
     ids=[
         "targets_weight_only_spec",
         "targets_per_channel",
+        "targets_nvfp4_weight_only",
+        "targets_regex_nvfp4_weight_only",
         "targets_per_tensor",
         "targets_per_block",
         "linear_spec",
+        "linear_nvfp4_weight_only",
         "broad_target",
+        "broad_target_nvfp4_weight_only",
         "broad_target_ignored_head",
     ],
 )
@@ -2877,7 +2909,6 @@ def test_online_quantization_lm_head_needs_explicit_target(
     scheme is the one the linear layers use for that name."""
     config = OnlineQuantizationConfig(args)
     if expected == "unsupported":
-        # Only per-channel FP8 is validated on the padded, sharded vocab.
         with pytest.raises(NotImplementedError, match="does not support the lm_head"):
             config.resolve_quant_method_cls(ParallelLMHead, "lm_head")
         return
@@ -2886,6 +2917,10 @@ def test_online_quantization_lm_head_needs_explicit_target(
         assert resolved is None
         return
     assert resolved is not None
+    if expected == "nvfp4_weight_only":
+        assert resolved[-1] is Nvfp4WeightOnlyOnlineLinearMethod
+        assert resolved[3].activation is None
+        return
     assert resolved[-1] is Fp8PtpcOnlineLinearMethod
     expected_activation = None if expected == "weight_only" else kFp8DynamicTokenSym
     assert resolved[3].activation == expected_activation
@@ -2921,6 +2956,142 @@ def test_online_resolve_quant_method_lm_head(default_vllm_config) -> None:
     default_vllm_config.model_config.convert_type = "classify"
     with pytest.raises(NotImplementedError, match="sequence classification"):
         resolve_quant_method(quant_config, _TestLMHead(), "lm_head")
+
+
+def test_online_nvfp4_target_lm_head_deepseek_v41_and_draft_sharing(
+    default_vllm_config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Opt-in `nvfp4_weight_only` target lm_head resolves cleanly on
+    DeepSeek-V4.1 while staying BF16 by default, and `share_target_lm_head`
+    reuses a matching already-quantized target head without duplicating it."""
+    from vllm.model_executor.layers.quantization import resolve_quant_method
+    from vllm.model_executor.layers.quantization.online.lm_head import (
+        is_lm_head_quantized_as,
+    )
+    from vllm.models.deepseek_v41.quant_config import DeepseekV4FP8Config
+    from vllm.v1.worker.gpu.spec_decode.eagle.utils import share_target_lm_head
+
+    default_vllm_config.model_config = SimpleNamespace(
+        dtype=torch.bfloat16, head_dtype=torch.bfloat16
+    )
+
+    # Default DeepseekV4FP8Config leaves ParallelLMHead unquantized (None).
+    base_cfg = DeepseekV4FP8Config(
+        is_checkpoint_fp8_serialized=True,
+        activation_scheme="dynamic",
+        weight_block_size=[32, 32],
+    )
+    assert resolve_quant_method(base_cfg, _TestLMHead(), "lm_head") is None
+
+    # Composed with targets={"re:.*lm_head$": "nvfp4_weight_only"} selects NVFP4.
+    base_cfg.online_quantization_config = OnlineQuantizationConfig(
+        QuantizationConfigArgs(targets={"re:.*lm_head$": "nvfp4_weight_only"})
+    )
+    for prefix in ("lm_head", "language_model.lm_head"):
+        method = resolve_quant_method(base_cfg, _TestLMHead(), prefix)
+        assert isinstance(method, Nvfp4WeightOnlyOnlineLinearMethod)
+        assert method.activation_quant_key is None
+
+    # Scheme-matching helper distinguishes exact method & activation mode.
+    nvfp4_head = _TestLMHead()
+    nvfp4_head.quant_method = Nvfp4WeightOnlyOnlineLinearMethod()
+    fp8_w8a8_head = _TestLMHead()
+    fp8_w8a8_head.quant_method = Fp8PtpcOnlineLinearMethod()
+    fp8_w8a16_head = _TestLMHead()
+    fp8_w8a16_head.quant_method = Fp8PtpcOnlineLinearMethod(None)
+    bf16_head = _TestLMHead()
+    bf16_head.quant_method = UnquantizedEmbeddingMethod()
+
+    assert is_lm_head_quantized_as(nvfp4_head, "nvfp4")
+    assert not is_lm_head_quantized_as(nvfp4_head, "fp8")
+    assert is_lm_head_quantized_as(fp8_w8a8_head, "fp8")
+    assert not is_lm_head_quantized_as(fp8_w8a16_head, "fp8")
+    assert not is_lm_head_quantized_as(bf16_head, "nvfp4")
+
+    # share_target_lm_head reuses matching target head without copying it.
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.quantization.online.lm_head.quantized_lm_head_copy",
+        lambda *_args: pytest.fail("matching target lm_head must be shared directly"),
+    )
+    draft = torch.nn.Module()
+    draft.has_own_lm_head = False
+    draft.lm_head = _TestLMHead()
+    installed = share_target_lm_head(draft, nvfp4_head, "nvfp4")
+    assert installed is nvfp4_head
+    assert draft.lm_head is nvfp4_head
+
+    # Mismatched draft quantization still rejects an already-quantized target.
+    monkeypatch.undo()
+    nvfp4_head.weight = torch.nn.Parameter(
+        torch.zeros((4, 8), dtype=torch.uint8), requires_grad=False
+    )
+    draft_mismatch = torch.nn.Module()
+    draft_mismatch.has_own_lm_head = False
+    with pytest.raises(ValueError, match="unquantized fp16/bf16 lm_head"):
+        share_target_lm_head(draft_mismatch, nvfp4_head, "fp8")
+
+    # SpecializedDecode low-batch lm_head warmup safely skips quantized heads
+    # without assuming a 2D BF16 `head.weight`.
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.logits import (
+        lm_head as sd_lm_head_mod,
+    )
+
+    quantized_head_1d = _TestLMHead()
+    quantized_head_1d.quant_method = Nvfp4WeightOnlyOnlineLinearMethod()
+    quantized_head_1d.weight = torch.nn.Parameter(
+        torch.zeros((8,), dtype=torch.uint8), requires_grad=False
+    )
+    assert sd_lm_head_mod._heads(quantized_head_1d) == []
+
+    # DeepseekV41LLMForCausalLM forwards vllm_config.quant_config to ParallelLMHead.
+    from vllm.models.deepseek_v41.nvidia import model as dsv41_model_mod
+
+    captured_head_kwargs: dict[str, Any] = {}
+
+    class _FakeBackbone(torch.nn.Module):
+        def __init__(self, *, vllm_config, prefix=""):
+            super().__init__()
+            self.column_gathers = False
+            self.layers = torch.nn.ModuleList()
+
+        def make_empty_intermediate_tensors(self, *args, **kwargs):
+            return None
+
+    def _capture_head(*args, **kwargs):
+        captured_head_kwargs.update(kwargs)
+        return _TestLMHead()
+
+    monkeypatch.setattr(dsv41_model_mod, "specialized_decode_config", lambda _cfg: None)
+    monkeypatch.setattr(dsv41_model_mod, "records_decode_metadata", lambda _cfg: False)
+    monkeypatch.setattr(
+        dsv41_model_mod, "_linear_scale_param_name", lambda *_a: "weight_scale_inv"
+    )
+    monkeypatch.setattr(
+        dsv41_model_mod, "get_pp_group", lambda: SimpleNamespace(is_last_rank=True)
+    )
+    monkeypatch.setattr(dsv41_model_mod, "ParallelLMHead", _capture_head)
+    monkeypatch.setattr(
+        dsv41_model_mod.DeepseekV41LLMForCausalLM, "model_cls", _FakeBackbone
+    )
+    fake_vllm_cfg = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(
+                vocab_size=128,
+                hidden_size=64,
+                num_hidden_layers=0,
+                n_group=1,
+            ),
+            dtype=torch.bfloat16,
+        ),
+        quant_config=base_cfg,
+        is_dsv41_encoder_only_prefill=False,
+    )
+    dsv41_model_mod.DeepseekV41LLMForCausalLM(
+        vllm_config=fake_vllm_cfg,  # type: ignore[arg-type]
+        prefix="language_model",
+    )
+    assert captured_head_kwargs["quant_config"] is base_cfg
+    assert captured_head_kwargs["prefix"] == "language_model.lm_head"
 
 
 def test_online_ptpc_activation_override(default_vllm_config) -> None:
@@ -3098,6 +3269,33 @@ def test_modelopt_nvfp4_mxfp4_ep_loads_local_experts(vllm_runner, monkeypatch) -
 
 
 @pytest.mark.skipif(
+    not is_fp4_marlin_supported(), reason="No NVFP4 W4A16 kernel on this platform."
+)
+def test_online_nvfp4_weight_only_moe(vllm_runner, monkeypatch) -> None:
+    """`nvfp4_weight_only` runs the experts and the dense layers as W4A16."""
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+
+    with vllm_runner(
+        "ibm-granite/granite-3.0-1b-a400m-base",
+        quantization="nvfp4_weight_only",
+        enforce_eager=True,
+    ) as llm:
+
+        def check_model(model):
+            layer = model.model.layers[0]
+            method = layer.block_sparse_moe.experts._quant_method
+            assert isinstance(method, Nvfp4OnlineMoEMethod)
+            assert method.use_a16
+            assert isinstance(
+                layer.self_attn.o_proj.quant_method, Nvfp4WeightOnlyOnlineLinearMethod
+            )
+
+        llm.apply_model(check_model)
+        outputs = llm.generate_greedy(["Hello my name is"], max_tokens=4)
+        print(outputs[0][1])
+
+
+@pytest.mark.skipif(
     not current_platform.is_cuda_alike(), reason="LUT-B MoE needs a CUDA-like GPU."
 )
 def test_online_lut_b_moe(vllm_runner, monkeypatch) -> None:
@@ -3269,6 +3467,34 @@ def test_online_nvfp4_native_quant_matches_reference(monkeypatch, dtype) -> None
         (dequant_native - w).abs()[differ], (dequant_ref - w).abs()[differ]
     )
     assert torch.all(dequant_native[weight == 0] == 0)
+
+
+@pytest.mark.skipif(not cutlass_fp4_supported(), reason="No native NVFP4 quant kernel.")
+def test_online_nvfp4_moe_fallback_quant_matches_native(monkeypatch) -> None:
+    """Without the native quant kernel, expert weights quantize to the same
+    scales and dequantize as close as the native packer."""
+    torch.manual_seed(0)
+    weight = torch.randn(2, 64, 128, device=DEVICE, dtype=torch.bfloat16) * 0.02
+    weight[1] *= 8
+    native = _quantize_moe_weight_to_nvfp4(weight)
+    monkeypatch.setattr(online_nvfp4, "cutlass_fp4_supported", lambda: False)
+    fallback = _quantize_moe_weight_to_nvfp4(weight)
+
+    torch.testing.assert_close(fallback[2], native[2], rtol=1e-6, atol=0)
+    for expert in range(2):
+        dequant_native, dequant_fallback = (
+            dequantize_to_dtype(
+                q[expert], s[expert], g[expert], torch.float32, swizzle=False
+            )
+            for q, s, g in (native, fallback)
+        )
+        w = weight[expert].float()
+        torch.testing.assert_close(
+            (dequant_fallback - w).abs().mean(),
+            (dequant_native - w).abs().mean(),
+            rtol=1e-2,
+            atol=0,
+        )
 
 
 @pytest.mark.skipif(

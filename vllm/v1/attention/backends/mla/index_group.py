@@ -3,8 +3,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TypeVar
 
 import torch
 
@@ -15,12 +16,16 @@ from vllm.utils.torch_utils import current_stream
 from vllm.v1.attention.backend import max_decode_query_len
 from vllm.v1.attention.backends.mla.sparse_utils import (
     triton_convert_req_index_to_global_index,
+    triton_filter_and_convert_dcp_index,
 )
 from vllm.v1.hisparse.runtime import (
     HiSparseCacheHandle,
     HiSparsePrefillStagingPlan,
     create_hisparse_cache_handle,
 )
+from vllm.v1.worker.ubatching import dbo_current_ubatch_id, dbo_token_rows
+
+_RemapT = TypeVar("_RemapT")
 
 
 @dataclass
@@ -35,9 +40,29 @@ class SparseMLAIndexGroup:
     physical_topk_ready: torch.Event
     has_indexer: bool
     num_layers: int = 0
+    _remap_epochs: dict[int, int] = field(default_factory=dict, repr=False)
+    _remap_cache: dict[int, tuple[tuple[Any, ...], Any]] = field(
+        default_factory=dict, repr=False
+    )
 
     def _current_stream(self) -> Any:
         return current_stream()
+
+    def conversion_buffers(
+        self, num_tokens: int
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """`num_tokens` physical top-k and valid-count rows at the calling
+        microbatch's token offset in the step, or None when they do not fit.
+
+        The side stream converts one microbatch's indices while the other
+        microbatch's attention may still read its own on the compute stream.
+        """
+        physical = dbo_token_rows(self.physical_topk_indices)
+        if num_tokens > physical.shape[0]:
+            return None
+        return physical[:num_tokens], dbo_token_rows(self.valid_topk_counts)[
+            :num_tokens
+        ]
 
     def register_layer(
         self,
@@ -53,6 +78,9 @@ class SparseMLAIndexGroup:
     def set_logical_topk_ready(self, layer_index: int) -> None:
         if layer_index != 0 or not self.has_indexer:
             return
+        ubatch_id = dbo_current_ubatch_id()
+        self._remap_epochs[ubatch_id] = self._remap_epochs.get(ubatch_id, 0) + 1
+        self._remap_cache.pop(ubatch_id, None)
         # In piecewise cudagraph mode the consumer converts on the side stream
         # from an eager break; an event recorded inside a captured segment is
         # graph-local and any eager wait on it raises cudaErrorInvalidValue.
@@ -61,6 +89,134 @@ class SparseMLAIndexGroup:
         if in_piecewise_cudagraph():
             return
         self.logical_topk_ready.record(self._current_stream())
+
+    @staticmethod
+    def _tensor_key(
+        t: torch.Tensor | None,
+    ) -> tuple[int, tuple[int, ...], tuple[int, ...]] | None:
+        if t is None:
+            return None
+        return (t.data_ptr(), tuple(t.shape), tuple(t.stride()))
+
+    def _remap_cached(
+        self,
+        layer_index: int,
+        key: tuple[Any, ...],
+        compute_fn: Callable[[], _RemapT],
+    ) -> _RemapT:
+        if self.num_layers <= 1:
+            return compute_fn()
+        ubatch_id = dbo_current_ubatch_id()
+        full_key = (self._remap_epochs.get(ubatch_id, 0), *key)
+        if layer_index > 0:
+            entry = self._remap_cache.get(ubatch_id)
+            if entry is not None and entry[0] == full_key:
+                result = entry[1]
+                if layer_index == self.num_layers - 1:
+                    self._remap_cache.pop(ubatch_id, None)
+                return result
+        result = compute_fn()
+        if layer_index < self.num_layers - 1:
+            self._remap_cache[ubatch_id] = (full_key, result)
+        else:
+            self._remap_cache.pop(ubatch_id, None)
+        return result
+
+    def convert_dcp_gathered_topk(
+        self,
+        layer_index: int,
+        req_id_per_token: torch.Tensor,
+        block_table: torch.Tensor,
+        logical_topk_indices: torch.Tensor,
+        *,
+        block_size: int,
+        block_stride_rows: int,
+        workspace_starts: torch.Tensor,
+        workspace_rank_stride: int,
+        dcp_size: int,
+        dcp_rank: int,
+        cp_kv_cache_interleave_size: int,
+    ) -> torch.Tensor:
+        """Remap logical top-k indices onto a DCP-gathered prefill workspace once
+        per shared-indexer group."""
+        key = (
+            "dcp_gathered",
+            self._tensor_key(logical_topk_indices),
+            self._tensor_key(req_id_per_token),
+            self._tensor_key(block_table),
+            self._tensor_key(workspace_starts),
+            block_size,
+            block_stride_rows,
+            workspace_rank_stride,
+            dcp_size,
+            dcp_rank,
+            cp_kv_cache_interleave_size,
+        )
+
+        def _compute() -> torch.Tensor:
+            out = triton_convert_req_index_to_global_index(
+                req_id_per_token,
+                block_table,
+                logical_topk_indices,
+                BLOCK_SIZE=block_size,
+                BLOCK_STRIDE_ROWS=block_stride_rows,
+                NUM_TOPK_TOKENS=logical_topk_indices.shape[1],
+                HAS_PREFILL_WORKSPACE=True,
+                prefill_workspace_request_ids=req_id_per_token,
+                prefill_workspace_starts=workspace_starts,
+                prefill_workspace_rank_stride=workspace_rank_stride,
+                dcp_size=dcp_size,
+                dcp_rank=dcp_rank,
+                cp_kv_cache_interleave_size=cp_kv_cache_interleave_size,
+            )
+            assert isinstance(out, torch.Tensor)
+            return out
+
+        return self._remap_cached(layer_index, key, _compute)
+
+    def filter_and_convert_dcp_topk(
+        self,
+        layer_index: int,
+        req_id_per_token: torch.Tensor,
+        block_table: torch.Tensor,
+        logical_topk_indices: torch.Tensor,
+        *,
+        dcp_size: int,
+        dcp_rank: int,
+        cp_kv_cache_interleave_size: int,
+        block_size: int,
+        block_stride_rows: int,
+        return_valid_counts: bool = True,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Filter and remap DCP-local top-k indices once per shared-indexer group."""
+        key = (
+            "dcp_local",
+            self._tensor_key(logical_topk_indices),
+            self._tensor_key(req_id_per_token),
+            self._tensor_key(block_table),
+            block_size,
+            block_stride_rows,
+            dcp_size,
+            dcp_rank,
+            cp_kv_cache_interleave_size,
+            return_valid_counts,
+        )
+
+        def _compute() -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+            return triton_filter_and_convert_dcp_index(
+                req_id_per_token,
+                block_table,
+                logical_topk_indices,
+                dcp_size=dcp_size,
+                dcp_rank=dcp_rank,
+                cp_kv_cache_interleave_size=cp_kv_cache_interleave_size,
+                BLOCK_SIZE=block_size,
+                BLOCK_STRIDE_ROWS=block_stride_rows,
+                NUM_TOPK_TOKENS=logical_topk_indices.shape[1],
+                return_valid_counts=return_valid_counts,
+            )
+
+        return self._remap_cached(layer_index, key, _compute)
 
     def prepare_for_batch(self, layer_index: int, attn_metadata: Any | None) -> None:
         pass
@@ -118,20 +274,34 @@ class SparseMLAIndexGroup:
         idx_mapping: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         num_tokens = logical_topk_indices.shape[0]
-        if num_tokens > self.physical_topk_indices.shape[0]:
-            return triton_convert_req_index_to_global_index(
-                req_id_per_token,
-                block_table,
-                logical_topk_indices,
-                BLOCK_SIZE=block_size,
-                BLOCK_STRIDE_ROWS=block_stride_rows,
-                NUM_TOPK_TOKENS=logical_topk_indices.shape[1],
-                return_valid_counts=return_valid_counts,
-                idx_mapping=idx_mapping,
+        buffers = self.conversion_buffers(num_tokens)
+        if buffers is None:
+            key = (
+                "local",
+                self._tensor_key(logical_topk_indices),
+                self._tensor_key(req_id_per_token),
+                self._tensor_key(block_table),
+                self._tensor_key(idx_mapping),
+                block_size,
+                block_stride_rows,
+                return_valid_counts,
+            )
+            return self._remap_cached(
+                layer_index,
+                key,
+                lambda: triton_convert_req_index_to_global_index(
+                    req_id_per_token,
+                    block_table,
+                    logical_topk_indices,
+                    BLOCK_SIZE=block_size,
+                    BLOCK_STRIDE_ROWS=block_stride_rows,
+                    NUM_TOPK_TOKENS=logical_topk_indices.shape[1],
+                    return_valid_counts=return_valid_counts,
+                    idx_mapping=idx_mapping,
+                ),
             )
 
-        physical_topk_indices = self.physical_topk_indices[:num_tokens]
-        valid_topk_counts = self.valid_topk_counts[:num_tokens]
+        physical_topk_indices, valid_topk_counts = buffers
         compute_stream = self._current_stream()
         if layer_index == 0:
             if self.has_indexer and not in_piecewise_cudagraph():

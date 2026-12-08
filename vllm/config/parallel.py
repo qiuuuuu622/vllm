@@ -67,6 +67,8 @@ All2AllBackend = Literal[
     "flashinfer_all2allv",  # temporary alias for flashinfer_nvlink_two_sided
     "flashinfer_nvlink_two_sided",
     "flashinfer_nvlink_one_sided",
+    "flashinfer_rdma",
+    "flashinfer_ep_low_latency",
     "passthrough",
     "auto",
 ]
@@ -165,6 +167,34 @@ def _resolve_all2all_backend(config: "ParallelConfig") -> All2AllBackend:
             )
             return "allgather_reducescatter"
 
+    if requested == "flashinfer_rdma":
+        if not config.enable_expert_parallel:
+            logger.debug(
+                "Expert parallel is disabled; using the "
+                "'allgather_reducescatter' all2all backend instead of "
+                "'flashinfer_rdma'."
+            )
+            return "allgather_reducescatter"
+        from vllm.utils.flashinfer import has_flashinfer_rdma_moe_alltoall
+
+        if not has_flashinfer_rdma_moe_alltoall():
+            raise ValueError(
+                "The 'flashinfer_rdma' all2all backend requires "
+                "flashinfer.comm.RdmaMoeAlltoAll (SM120 pure-RDMA MoE "
+                "AlltoAll with NCCL >= 2.30.7 GDAKI)."
+            )
+
+    if requested == "flashinfer_ep_low_latency":
+        if not config.enable_expert_parallel:
+            return "allgather_reducescatter"
+        from vllm.utils.flashinfer import has_flashinfer_moe_ep_nccl
+
+        if not has_flashinfer_moe_ep_nccl():
+            raise ValueError(
+                "The 'flashinfer_ep_low_latency' all2all backend requires "
+                "flashinfer.moe_ep with the NCCL-EP transport (nccl.ep)."
+            )
+
     return requested
 
 
@@ -182,6 +212,15 @@ class EPLBConfig:
     of the last `lb_window_size` steps will be used for rearranging experts.
     With async EPLB, the interval starts when the previous rearrangement has
     committed all layers.
+    """
+    initial_step_interval: int | None = Field(default=None, gt=0)
+    """
+    Interval for the initial expert rearrangement after startup.
+
+    Active steps are counted before triggering the first rearrangement so an
+    idle server stays armed until real traffic fills the warmup window;
+    subsequent rearrangements use `step_interval`. Defaults to
+    `min(window_size, step_interval)`.
     """
 
     num_redundant_experts: int = Field(default=None, ge=0)  # type: ignore[assignment]
@@ -232,6 +271,13 @@ class EPLBConfig:
     - None: Auto-select backend ("torch_xccl" on XPU, prefers "nixl" 
       on CUDA, falls back to "torch_gloo")
     """
+
+    min_rearrange_gain: float = Field(default=0.05, ge=0, lt=1)
+    """Skip a rearrangement that would cut the max-to-mean per-rank MoE load
+    ratio by less than this fraction. Async EPLB checks the gain of a perfectly
+    balanced placement before computing the new one, so it only skips
+    rearrangements that cannot reach the threshold. A window without load, as
+    on an idle engine, always skips."""
 
     enable_migration_batching: bool = False
     """Schedule expert migrations in batches where each rank communicates with
@@ -314,6 +360,11 @@ class ParallelConfig:
     cannot support it (`tensor_parallel_size` must be > 1, `max_num_seqs` at
     least `tensor_parallel_size`, and `max_logprobs` non-negative). Models opt in
     by implementing `compute_logits_local`."""
+    enable_vocab_sharded_sampling: bool | None = None
+    """Keep target and speculative draft logits vocab-sharded across TP ranks
+    (`[M, V/TP]`) and run distributed greedy/Gumbel/top-k/top-p/rejection
+    sampling without all-gathering full logits. Models opt in by implementing
+    `compute_logits_local`. Defaults to False when unset."""
     enable_ep_weight_filter: bool = False
     """Skip non-local expert weights during model loading when expert
     parallelism is active.  Each rank only reads its own expert shard from
@@ -362,6 +413,10 @@ class ParallelConfig:
     - "mooncake_ep": Use Mooncake EP low-latency kernels with elastic buffers
     - "flashinfer_nvlink_one_sided": Use flashinfer high-throughput a2a kernels
     - "flashinfer_nvlink_two_sided": Use flashinfer two-sided kernels for mnnvl
+    - "flashinfer_rdma": Use flashinfer SM120 pure-RDMA GIN/GDAKI MoE all2all
+      kernels in batched activation format
+    - "flashinfer_ep_low_latency": Use flashinfer moe_ep NCCL-EP low-latency
+      kernels (BF16) in batched activation format
     - "passthrough": No all2all at all: the MoE backend dispatches and combines
       itself (e.g. the FlashInfer MoE-EP megakernels). Bound automatically for
       such MoE backends; not selectable from the CLI."""
@@ -416,8 +471,8 @@ class ParallelConfig:
     """What one microbatch overlaps with the other's compute:
     `dispatch-combine-overlap` its expert all-to-all, `all-reduce-overlap` its
     TP all-reduces. `all-reduce-overlap` needs tensor parallelism on one DP rank
-    without expert parallelism and is the default there; everywhere else the
-    default is `dispatch-combine-overlap`."""
+    (with or without expert parallelism) and is the default there; everywhere
+    else the default is `dispatch-combine-overlap`."""
 
     disable_nccl_for_dp_synchronization: bool | None = None
     """Forces the dp synchronization logic in vllm/v1/worker/dp_utils.py 
@@ -996,6 +1051,8 @@ class ParallelConfig:
                 "deepep_low_latency",
                 "deepep_v2",
                 "flashinfer_nvlink_one_sided",
+                "flashinfer_rdma",
+                "flashinfer_ep_low_latency",
                 "passthrough",
                 "mori_high_throughput",
                 "mori_low_latency",
@@ -1005,7 +1062,7 @@ class ParallelConfig:
             )
             and self.enable_expert_parallel
             and self.tensor_parallel_size > 1
-            and self.data_parallel_size > 1
+            and (self.data_parallel_size > 1 or envs.VLLM_SP_MOE_WITHOUT_DP)
         )
 
     @property
@@ -1023,6 +1080,8 @@ class ParallelConfig:
             self.all2all_backend
             in (
                 "deepep_low_latency",
+                "flashinfer_rdma",
+                "flashinfer_ep_low_latency",
                 "nixl_ep",
                 "mooncake_ep",
                 "alltoall_batched",
@@ -1427,11 +1486,9 @@ class ParallelConfig:
                 f"be at least the number of microbatches ({self.num_ubatches})."
             )
 
-        pure_tp = (
-            self.tensor_parallel_size > 1
-            and self.data_parallel_size == 1
-            and not self.enable_expert_parallel
-        )
+        # One DP rank runs no expert all-to-all, with or without expert
+        # parallelism: its MoE layers end in the tensor-parallel all-reduce.
+        pure_tp = self.tensor_parallel_size > 1 and self.data_parallel_size == 1
         if self.dbo_schedule is None:
             self.dbo_schedule = (
                 "all-reduce-overlap" if pure_tp else "dispatch-combine-overlap"
@@ -1439,7 +1496,7 @@ class ParallelConfig:
         elif self.dbo_schedule == "all-reduce-overlap" and not pure_tp:
             raise ValueError(
                 "dbo_schedule=all-reduce-overlap needs tensor parallelism on one "
-                "DP rank without expert parallelism."
+                "DP rank."
             )
 
         return self

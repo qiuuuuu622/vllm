@@ -322,6 +322,52 @@ def test_top_k_per_row(
     ), "CUDA top_k_per_row_prefill results don't match torch.topk"
 
 
+@pytest.mark.parametrize("op", ["prefill", "decode"])
+@pytest.mark.parametrize("top_k", [512, 2048])
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="This test requires CUDA")
+@torch.inference_mode()
+def test_top_k_per_row_ranks_nan_last(op: str, top_k: int) -> None:
+    """NaN logits rank as -inf instead of corrupting the selected indices."""
+    set_random_seed(0)
+    torch.set_default_device("cuda:0")
+    num_rows, num_cols = 540, 4100
+    logits = torch.randn(num_rows, num_cols, dtype=torch.float32)
+    logits[torch.rand_like(logits) < 1 / 3] = float("nan")
+    row_starts = torch.zeros(num_rows, dtype=torch.int32)
+    row_ends = torch.full((num_rows,), num_cols, dtype=torch.int32)
+    indices = torch.empty((num_rows, top_k), dtype=torch.int32)
+
+    if op == "prefill":
+        torch.ops._C.top_k_per_row_prefill(
+            logits,
+            row_starts,
+            row_ends,
+            indices,
+            num_rows,
+            logits.stride(0),
+            logits.stride(1),
+            top_k,
+        )
+    else:
+        torch.ops._C.top_k_per_row_decode(
+            logits,
+            1,
+            row_ends,
+            indices,
+            num_rows,
+            logits.stride(0),
+            logits.stride(1),
+            top_k,
+        )
+
+    assert ((indices >= 0) & (indices < num_cols)).all()
+    ordered = logits.nan_to_num(nan=float("-inf"))
+    expected = ordered.topk(top_k, dim=-1).indices.int()
+    assert compare_top_k_results(
+        ordered, indices, expected, row_starts, row_ends, top_k
+    )
+
+
 def _run_top_k_per_row_decode_test(
     top_k: int,
     batch_size: int,
@@ -3069,7 +3115,9 @@ def test_sparse_indexer_topk_backend_resolution() -> None:
             resolve("flashinfer_gvr2", odd_pitch)
         # A strided view whose last row ends at its width cannot be read as
         # [rows, stride]; as_fp32_logits output always can.
-        from vllm.model_executor.layers.sparse_attn_indexer import as_fp32_logits
+        from vllm.model_executor.kernels.attention.dsa.indexer_layout import (
+            as_fp32_logits,
+        )
 
         def short_tail(dtype):
             return torch.empty_strided(
@@ -3299,6 +3347,46 @@ def test_sparse_indexer_topk_aiter_expands_mtp_row_ends(monkeypatch) -> None:
     assert recorded["row_ends"] == [99, 100, 199, 200]
 
 
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(100) or not _has_flashinfer_topk(),
+    reason="requires FlashInfer prefill top-k on SM100",
+)
+@pytest.mark.parametrize("row_relative", [True, False])
+@torch.inference_mode()
+def test_flashinfer_prefill_repeatable_ragged_topk(row_relative: bool) -> None:
+    width, k = 3131, 512
+    starts = torch.tensor([0, 3, 17, 21], device="cuda", dtype=torch.int32)
+    if row_relative:
+        starts.zero_()
+    lengths = torch.tensor([0, 16, k, 3000], device="cuda", dtype=torch.int32)
+    ends = starts + lengths
+    logits = torch.zeros(4, width + 7, device="cuda")[:, :width]
+    logits[:, ::2] = -0.0
+    logits[:, 1::16] = torch.inf
+    logits[:, 3::16] = torch.nan
+    logits[:, 5::16] = -torch.inf
+
+    selector = _make_topk("flashinfer")
+    indices = torch.empty(4, k, device="cuda", dtype=torch.int32)
+    row_starts = None if row_relative else starts
+    selector.forward_prefill(logits, row_starts, ends, indices, k)
+    first = indices.clone()
+    for i, (start, end) in enumerate(zip(starts.tolist(), ends.tolist())):
+        valid = logits[i, start:end]
+        scores = valid.masked_fill(valid.isnan(), -torch.inf)
+        expected = scores.argsort(descending=True, stable=True)[:k]
+        n = len(expected)
+        assert torch.equal(indices[i, :n].sort().values, expected.int().sort().values)
+        assert (indices[i, n:] == -1).all()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        selector.forward_prefill(logits, row_starts, ends, indices, k)
+    indices.fill_(-2)
+    graph.replay()
+    assert torch.equal(indices, first)
+
+
 @requires_flashinfer_gvr2
 @pytest.mark.parametrize("top_k", [512, 2048])
 @pytest.mark.parametrize(
@@ -3414,7 +3502,9 @@ def test_decode_chunk_ranges_cover_rows_with_bounded_balanced_slices(
 ):
     """No query is lost/duplicated; small tails share work with preceding chunks.
     The budget counts BF16 or FP32 logits bytes."""
-    from vllm.model_executor.layers.sparse_attn_indexer import _decode_chunk_ranges
+    from vllm.model_executor.layers.sparse_indexer.decode_layout import (
+        _decode_chunk_ranges,
+    )
 
     width = 1024
     ranges = _decode_chunk_ranges(rows, width, capacity * width * itemsize, itemsize)
@@ -3428,7 +3518,9 @@ def test_decode_chunk_ranges_cover_rows_with_bounded_balanced_slices(
 
 
 def test_decode_chunk_budget_disabled_fitting_and_invalid():
-    from vllm.model_executor.layers.sparse_attn_indexer import _decode_chunk_ranges
+    from vllm.model_executor.layers.sparse_indexer.decode_layout import (
+        _decode_chunk_ranges,
+    )
 
     assert _decode_chunk_ranges(8192, 1024, 0, 2) == []
     assert _decode_chunk_ranges(32, 1024, 65536, 2) == []

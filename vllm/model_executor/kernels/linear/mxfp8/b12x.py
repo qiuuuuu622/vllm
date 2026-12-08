@@ -3,14 +3,20 @@
 
 from __future__ import annotations
 
+import json
+from dataclasses import dataclass, fields, is_dataclass, replace
+from typing import Any
+
 import torch
 
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     MXFP8_BLOCK_SIZE,
     MXFP8_SCALE_DTYPE,
     MXFP8_VALUE_DTYPE,
 )
-from vllm.model_executor.utils import replace_parameter
+from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
+from vllm.model_executor.utils import is_weights_pre_processed, replace_parameter
 from vllm.platforms import current_platform
 from vllm.utils.b12x import B12xWarmupUnit, reuse_packed_weight_storage
 from vllm.utils.b12x import (
@@ -18,7 +24,173 @@ from vllm.utils.b12x import (
 )
 from vllm.utils.torch_utils import current_stream
 
+from ..decode_gemv import (
+    SM12X_DECODE_GEMV,
+    apply_decode_gemv,
+    attach_decode_gemv,
+    restore_decode_gemv,
+)
 from .Mxfp8LinearKernel import Mxfp8LinearKernel, Mxfp8LinearLayerConfig
+
+_B12X_PACKED_BUFFER_PREFIX = "_b12x_mxfp8_packed_"
+_B12X_PACKED_META_BUFFER = "_b12x_mxfp8_packed_meta"
+_TEMPLATE_DIM = 128
+_PACKED_WEIGHT_TEMPLATE_CACHE: dict[tuple[int, torch.device], Any] = {}
+
+
+def _is_json_scalar(value: Any) -> bool:
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return True
+    if isinstance(value, (list, tuple)):
+        return all(_is_json_scalar(item) for item in value)
+    return False
+
+
+def _collect_packed_fields(
+    obj: Any,
+    tensors: dict[str, torch.Tensor],
+    scalars: dict[str, Any],
+    prefix: str = "",
+) -> None:
+    if not is_dataclass(obj):
+        return
+    for field in fields(obj):
+        path = f"{prefix}__{field.name}" if prefix else field.name
+        value = getattr(obj, field.name)
+        if isinstance(value, torch.Tensor):
+            tensors[path] = value
+        elif is_dataclass(value):
+            _collect_packed_fields(value, tensors, scalars, path)
+        elif _is_json_scalar(value):
+            scalars[path] = value
+
+
+@dataclass(frozen=True, slots=True)
+class _PackedNodeSpec:
+    cls: type[Any]
+    fields: tuple[tuple[str, Any], ...]
+
+
+def _extract_node_spec(obj: Any) -> Any:
+    if isinstance(obj, torch.Tensor):
+        return None
+    if is_dataclass(obj):
+        return _PackedNodeSpec(
+            cls=type(obj),
+            fields=tuple(
+                (field.name, _extract_node_spec(getattr(obj, field.name)))
+                for field in fields(obj)
+            ),
+        )
+    return obj
+
+
+def _get_packed_weight_template(mxfp8: Any, device: torch.device) -> _PackedNodeSpec:
+    key = (id(mxfp8), device)
+    template = _PACKED_WEIGHT_TEMPLATE_CACHE.get(key)
+    if template is not None:
+        return template
+    dummy_weight = torch.zeros(
+        (_TEMPLATE_DIM, _TEMPLATE_DIM), dtype=MXFP8_VALUE_DTYPE, device=device
+    )
+    dummy_scale = torch.zeros(
+        (_TEMPLATE_DIM, _TEMPLATE_DIM // MXFP8_BLOCK_SIZE),
+        dtype=MXFP8_SCALE_DTYPE,
+        device=device,
+    )
+    sample = mxfp8.pack_weight(dummy_weight, dummy_scale)
+    template = _extract_node_spec(sample)
+    if not isinstance(template, _PackedNodeSpec):
+        raise RuntimeError(
+            "b12x.gemm.mxfp8_linear.pack_weight must return a dataclass to "
+            "reconstruct pre-processed weights"
+        )
+    _PACKED_WEIGHT_TEMPLATE_CACHE[key] = template
+    return template
+
+
+def _register_packed_weight_buffers(layer: torch.nn.Module, packed_weight: Any) -> None:
+    tensors: dict[str, torch.Tensor] = {}
+    scalars: dict[str, Any] = {}
+    _collect_packed_fields(packed_weight, tensors, scalars)
+    for name in list(layer._buffers):
+        if name == _B12X_PACKED_META_BUFFER or name.startswith(
+            _B12X_PACKED_BUFFER_PREFIX
+        ):
+            layer._buffers.pop(name, None)
+    if not tensors:
+        return
+    for path, tensor in tensors.items():
+        layer.register_buffer(
+            f"{_B12X_PACKED_BUFFER_PREFIX}{path}", tensor, persistent=False
+        )
+    if scalars:
+        encoded = json.dumps(scalars, sort_keys=True).encode("utf-8")
+        meta = torch.tensor(list(encoded), dtype=torch.uint8, device="cpu")
+        layer.register_buffer(_B12X_PACKED_META_BUFFER, meta, persistent=False)
+
+
+def _rebuild_packed_node(
+    spec: _PackedNodeSpec,
+    buffers: dict[str, torch.Tensor],
+    meta: dict[str, Any],
+    prefix: str = "",
+) -> Any:
+    kwargs: dict[str, Any] = {}
+    for field_name, default_value in spec.fields:
+        path = f"{prefix}__{field_name}" if prefix else field_name
+        if path in buffers:
+            kwargs[field_name] = buffers[path]
+        elif isinstance(default_value, _PackedNodeSpec):
+            kwargs[field_name] = _rebuild_packed_node(
+                default_value, buffers, meta, path
+            )
+        elif path in meta:
+            value = meta[path]
+            if isinstance(default_value, tuple) and isinstance(value, list):
+                value = tuple(value)
+            kwargs[field_name] = value
+        else:
+            kwargs[field_name] = default_value
+    return spec.cls(**kwargs)
+
+
+def _rebuild_packed_weight_from_buffers(layer: torch.nn.Module, mxfp8: Any) -> Any:
+    buffers = {
+        name.removeprefix(_B12X_PACKED_BUFFER_PREFIX): tensor
+        for name, tensor in layer._buffers.items()
+        if tensor is not None
+        and name != _B12X_PACKED_META_BUFFER
+        and name.startswith(_B12X_PACKED_BUFFER_PREFIX)
+    }
+    if not buffers:
+        raise RuntimeError(
+            "Pre-processed b12x MXFP8 layer is missing packed weight buffers"
+        )
+    meta: dict[str, Any] = {}
+    meta_buf = layer._buffers.get(_B12X_PACKED_META_BUFFER)
+    if meta_buf is not None and meta_buf.numel() > 0:
+        meta = json.loads(bytes(meta_buf.cpu().tolist()).decode("utf-8"))
+    device = next(iter(buffers.values())).device
+    template = _get_packed_weight_template(mxfp8, device)
+    return _rebuild_packed_node(template, buffers, meta)
+
+
+def _make_padded_k_weight(packed_weight: Any) -> Any | None:
+    """Zero-copy view of `packed_weight` whose `in_features` equals
+    `padded_in_features`, so callers providing pre-zero-padded activations skip
+    `b12x`'s per-call `_pad_k` zero-fill and copy."""
+    if not is_dataclass(packed_weight) or isinstance(packed_weight, type):
+        return None
+    in_features = getattr(packed_weight, "in_features", None)
+    padded_in_features = getattr(packed_weight, "padded_in_features", None)
+    if (
+        isinstance(in_features, int)
+        and isinstance(padded_in_features, int)
+        and padded_in_features > in_features
+    ):
+        return replace(packed_weight, in_features=padded_in_features)
+    return None
 
 
 def _apply_b12x_mxfp8_packed_linear(
@@ -27,8 +199,13 @@ def _apply_b12x_mxfp8_packed_linear(
     bias: torch.Tensor | None,
 ) -> torch.Tensor:
     packed_weight = layer.b12x_mxfp8_packed_weight
+    padded_k_weight = getattr(layer, "b12x_mxfp8_padded_k_weight", None)
 
     input_2d = x.reshape(-1, x.shape[-1]).contiguous()
+    if padded_k_weight is not None and input_2d.shape[-1] == int(
+        padded_k_weight.in_features
+    ):
+        packed_weight = padded_k_weight
     output_shape = [*x.shape[:-1], int(packed_weight.out_features)]
 
     mxfp8 = _import_b12x_mxfp8()
@@ -42,8 +219,34 @@ def _apply_b12x_mxfp8_packed_linear(
     return output.view(*output_shape)
 
 
+def _apply_b12x_mxfp8_prequantized_linear(
+    layer: torch.nn.Module,
+    x: QuantizedActivation,
+    bias: torch.Tensor | None,
+) -> torch.Tensor:
+    assert x.quant_key == kMxfp8Dynamic and x.data.ndim == 2
+    mxfp8 = _import_b12x_mxfp8()
+    assert mxfp8 is not None
+    return mxfp8.mm(
+        (x.data, x.scale),
+        layer.b12x_mxfp8_packed_weight,
+        bias=bias,
+        expected_m=max(1, int(x.data.shape[0])),
+        out_dtype=x.orig_dtype,
+    )
+
+
 class B12xMxfp8LinearKernel(Mxfp8LinearKernel):
-    """ModelOpt MXFP8 linear through the native b12x SM120 dense GEMM path."""
+    """ModelOpt MXFP8 linear through the native b12x SM120 dense GEMM path,
+    with decode steps of a few rows on the FP8 GEMV (`decode_gemv.py`).
+
+    It also takes MXFP8 rows a producer quantized (`kMxfp8Dynamic`, UE8M0
+    scales compact `[M, K / 32]` or F8_128x4-swizzled) without advertising the
+    key: producers that write other scale layouts target only the kernels
+    that declare it. A producer sets `layer.prequantized_input` so the warm-up
+    compiles the GEMM of such rows too."""
+
+    supports_pre_processed_weights = True
 
     @classmethod
     def is_supported(
@@ -67,7 +270,27 @@ class B12xMxfp8LinearKernel(Mxfp8LinearKernel):
         del c
         return True, None
 
+    def restore_pre_processed_weights(self, layer: torch.nn.Module) -> None:
+        mxfp8 = _import_b12x_mxfp8()
+        assert mxfp8 is not None
+        layer.b12x_mxfp8_packed_weight = _rebuild_packed_weight_from_buffers(
+            layer, mxfp8
+        )
+        layer.b12x_mxfp8_padded_k_weight = _make_padded_k_weight(
+            layer.b12x_mxfp8_packed_weight
+        )
+        restore_decode_gemv(
+            layer,
+            SM12X_DECODE_GEMV,
+            _apply_b12x_mxfp8_packed_linear,
+        )
+        layer.b12x_warmup_provider = self
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if is_weights_pre_processed():
+            self.restore_pre_processed_weights(layer)
+            return
+
         weight = layer.weight.data
         assert weight.dtype == MXFP8_VALUE_DTYPE, (
             f"b12x MXFP8 requires {MXFP8_VALUE_DTYPE}, got {weight.dtype}"
@@ -89,6 +312,13 @@ class B12xMxfp8LinearKernel(Mxfp8LinearKernel):
             f"b12x MXFP8 weight_scale must be 2D, got {weight_scale.ndim}D"
         )
 
+        attach_decode_gemv(
+            layer,
+            weight,
+            weight_scale,
+            SM12X_DECODE_GEMV,
+            _apply_b12x_mxfp8_packed_linear,
+        )
         mxfp8 = _import_b12x_mxfp8()
         assert mxfp8 is not None
         scale_k = in_features // MXFP8_BLOCK_SIZE
@@ -100,6 +330,10 @@ class B12xMxfp8LinearKernel(Mxfp8LinearKernel):
             getattr(layer, "b12x_mxfp8_packed_weight", None),
             packed_weight,
         )
+        layer.b12x_mxfp8_padded_k_weight = _make_padded_k_weight(
+            layer.b12x_mxfp8_packed_weight
+        )
+        _register_packed_weight_buffers(layer, layer.b12x_mxfp8_packed_weight)
         replace_parameter(layer, "weight", weight.new_empty((0,)))
         replace_parameter(layer, "weight_scale", weight_scale.new_empty((0,)))
         layer.b12x_warmup_provider = self
@@ -111,16 +345,18 @@ class B12xMxfp8LinearKernel(Mxfp8LinearKernel):
         output_dtype: torch.dtype,
     ) -> B12xWarmupUnit:
         packed_weight = layer.b12x_mxfp8_packed_weight
+        padded_k_weight = getattr(layer, "b12x_mxfp8_padded_k_weight", None)
         device = torch.device(packed_weight.weight.values.device)
+
+        prequantized = getattr(layer, "prequantized_input", False)
+        in_features = int(packed_weight.in_features)
 
         def compile() -> None:
             mxfp8 = _import_b12x_mxfp8()
             assert mxfp8 is not None
             for tokens in token_counts:
                 source = torch.zeros(
-                    (tokens, int(packed_weight.in_features)),
-                    dtype=output_dtype,
-                    device=device,
+                    (tokens, in_features), dtype=output_dtype, device=device
                 )
                 mxfp8.mm(
                     source,
@@ -128,6 +364,33 @@ class B12xMxfp8LinearKernel(Mxfp8LinearKernel):
                     expected_m=max(1, int(tokens)),
                     stream=current_stream().cuda_stream,
                 )
+                if padded_k_weight is not None:
+                    padded_source = torch.zeros(
+                        (tokens, int(padded_k_weight.in_features)),
+                        dtype=output_dtype,
+                        device=device,
+                    )
+                    mxfp8.mm(
+                        padded_source,
+                        padded_k_weight,
+                        expected_m=max(1, int(tokens)),
+                        stream=current_stream().cuda_stream,
+                    )
+                if prequantized:
+                    mxfp8.mm(
+                        (
+                            source.to(MXFP8_VALUE_DTYPE),
+                            torch.zeros(
+                                (tokens, in_features // MXFP8_BLOCK_SIZE),
+                                dtype=torch.uint8,
+                                device=device,
+                            ),
+                        ),
+                        packed_weight,
+                        expected_m=max(1, int(tokens)),
+                        out_dtype=output_dtype,
+                        stream=current_stream().cuda_stream,
+                    )
 
         return B12xWarmupUnit(
             name="MXFP8",
@@ -138,6 +401,7 @@ class B12xMxfp8LinearKernel(Mxfp8LinearKernel):
                 int(packed_weight.padded_in_features),
                 int(packed_weight.out_features),
                 output_dtype,
+                prequantized,
             ),
             compile=compile,
         )
@@ -145,7 +409,14 @@ class B12xMxfp8LinearKernel(Mxfp8LinearKernel):
     def apply_weights(
         self,
         layer: torch.nn.Module,
-        x: torch.Tensor,
+        x: torch.Tensor | QuantizedActivation,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if isinstance(x, QuantizedActivation):
+            return _apply_b12x_mxfp8_prequantized_linear(layer, x, bias)
+        if bias is None and (out := apply_decode_gemv(layer, x)) is not None:
+            return out
         return _apply_b12x_mxfp8_packed_linear(layer, x, bias)
+
+
+from .b12x_bmm import B12xMxfp8BmmLinearKernel as B12xMxfp8BmmLinearKernel  # noqa: E402, F401

@@ -15,8 +15,8 @@ from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 def configure_dense_draft(spec_config: SpeculativeConfig, text_config: Any) -> None:
     """Default an EAGLE3/DSpark draft's attention backend and KV dtype on a
-    KDA-hybrid DSA target: dense MLA + fp8 for MLA drafts, FLASH_ATTN +
-    model dtype for GQA drafts. MTP is unchanged."""
+    KDA-hybrid DSA target: dense MLA + fp8 for MLA drafts, FLASH_ATTN (or
+    TRITON_ATTN on ROCm) + model dtype for GQA drafts. MTP is unchanged."""
     if (
         spec_config.method not in ("eagle3", "dspark")
         or getattr(text_config, "linear_attn_config", None) is None
@@ -35,6 +35,14 @@ def configure_dense_draft(spec_config: SpeculativeConfig, text_config: Any) -> N
         kv_cache_dtype = "fp8"
     else:
         # GQA draft: its own cache, not the target's sparse backend or fp8_ds_mla.
-        backend, kv_cache_dtype = AttentionBackendEnum.FLASH_ATTN, "auto"
+        # On ROCm, FLASH_ATTN is unavailable and ROCM_AITER_FA only accepts
+        # block sizes 16/32, whereas K3.1's hybrid block size is a larger
+        # multiple of 16, so default to TRITON_ATTN.
+        backend = (
+            AttentionBackendEnum.TRITON_ATTN
+            if current_platform.is_rocm()
+            else AttentionBackendEnum.FLASH_ATTN
+        )
+        kv_cache_dtype = "auto"
     spec_config.attention_backend = spec_config.attention_backend or backend
     spec_config.kv_cache_dtype = spec_config.kv_cache_dtype or kv_cache_dtype

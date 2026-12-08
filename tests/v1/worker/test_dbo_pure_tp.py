@@ -61,7 +61,7 @@ def _parallel_config(tp=4, dp=1, ep=False, dbo=True, schedule=None):
     [
         (4, 1, False, "all-reduce-overlap"),
         (4, 2, False, "dispatch-combine-overlap"),
-        (4, 1, True, "dispatch-combine-overlap"),
+        (4, 1, True, "all-reduce-overlap"),
         (1, 1, False, "dispatch-combine-overlap"),
     ],
 )
@@ -69,7 +69,7 @@ def test_default_dbo_schedule(tp, dp, ep, schedule):
     assert _parallel_config(tp, dp, ep).dbo_schedule == schedule
 
 
-@pytest.mark.parametrize("kwargs", [dict(dp=2), dict(ep=True), dict(tp=1)])
+@pytest.mark.parametrize("kwargs", [dict(dp=2), dict(tp=1)])
 def test_all_reduce_overlap_rejected_outside_pure_tp(kwargs):
     with pytest.raises(ValueError, match="all-reduce-overlap"):
         _parallel_config(schedule="all-reduce-overlap", **kwargs)
@@ -99,9 +99,9 @@ def _config(tp=4, dp=1, ep=False, spec=False, mm=False, enc_dec=False):
         # pure TP: the vision encoder runs outside the split
         (dict(mm=True), None),
         (dict(spec=True, mm=True), None),
+        (dict(mm=True, ep=True), None),
         # anything that is not pure TP keeps the old restrictions
         (dict(mm=True, dp=2), "multimodal"),
-        (dict(mm=True, ep=True), "multimodal"),
         (dict(mm=True, tp=1), "multimodal"),
         # encoder-decoder models stay out under pure TP too
         (dict(enc_dec=True), "multimodal"),
@@ -181,9 +181,10 @@ def test_dbo_enabled_for_a_schedule(monkeypatch):
     # Checks that belong to one schedule (the MoE all-to-all hand-off) must
     # not fire under another.
     monkeypatch.setattr(ubatching, "_SCHEDULE", None)
-    _ubatch_contexts("all-reduce-overlap")
+    ctx = _ubatch_contexts("all-reduce-overlap")[0]
     assert not ubatching.dbo_enabled("all-reduce-overlap")
-    monkeypatch.setattr(ubatching, "_THREAD_ID_TO_CONTEXT", {0: 0})
+    monkeypatch.setattr(ubatching, "_THREAD_ID_TO_CONTEXT", {threading.get_ident(): 0})
+    monkeypatch.setattr(ubatching, "_CURRENT_CONTEXTS", [ctx])
     assert ubatching.dbo_enabled()
     assert ubatching.dbo_enabled("all-reduce-overlap")
     assert not ubatching.dbo_enabled("dispatch-combine-overlap")
@@ -209,3 +210,32 @@ def test_all_reduce_uses_device_communicator_outside_a_microbatch(
     monkeypatch.setattr(parallel_state, "_TP", group if is_tp_group else None)
     x = torch.ones(2)
     assert torch.equal(group._all_reduce_out_place(x), x + 1)
+
+
+def test_tp_all_reduces_take_one_hand_off_per_slot(monkeypatch):
+    """Inside a hand-off slot only the first TP all-reduce yields to the peer, so
+    a microbatch running a slot's code eagerly takes the hand-offs of one running
+    it in a CUDA graph."""
+    yields = []
+    ctx = SimpleNamespace(
+        schedule="all-reduce-overlap",
+        handoff_taken=None,
+        switch_to_comm_sync=lambda schedule=None: None,
+        switch_to_compute_sync=lambda: None,
+        yield_and_switch_from_comm_to_compute=lambda schedule=None: yields.append(1),
+    )
+    monkeypatch.setattr(ubatching, "_THREAD_ID_TO_CONTEXT", {threading.get_ident(): 0})
+    monkeypatch.setattr(ubatching, "_CURRENT_CONTEXTS", [ctx])
+    monkeypatch.setattr(ubatching, "_SCHEDULE", "all-reduce-overlap")
+    # The streams are stand-ins: only the hand-offs are counted.
+    monkeypatch.setattr(ubatching, "dbo_switch_to_comm_sync", lambda schedule: None)
+    group = parallel_state.GroupCoordinator.__new__(parallel_state.GroupCoordinator)
+    group.device_communicator = SimpleNamespace(all_reduce=lambda x: x + 1)
+    monkeypatch.setattr(parallel_state, "_TP", group)
+    x = torch.ones(2)
+    group._all_reduce_out_place(x)
+    assert len(yields) == 1
+    with ubatching.dbo_handoff_slot():
+        for _ in range(3):
+            assert torch.equal(group._all_reduce_out_place(x), x + 1)
+    assert len(yields) == 2

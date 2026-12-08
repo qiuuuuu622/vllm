@@ -2,12 +2,17 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Warm up Qwen Triton kernels from the loaded model's compile keys."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
 
 from vllm.logger import init_logger
+from vllm.model_executor.warmup.scheduler import (
+    estimate_shape_compile_weight,
+    schedule_warmup_items_for_rank,
+)
 from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
@@ -232,7 +237,10 @@ def _warm_fused_post_conv_kernel(
     )
 
     qkv_dim = 2 * config.h * config.k + config.hv * config.v
-    for length in _FLA_POST_CONV_WARMUP_LENGTHS:
+    for length in schedule_warmup_items_for_rank(
+        _FLA_POST_CONV_WARMUP_LENGTHS,
+        weight_fn=estimate_shape_compile_weight,
+    ):
         conv_output = torch.empty(
             (length, qkv_dim), dtype=config.conv_dtype, device=device
         )
@@ -323,9 +331,13 @@ def _warm_fused_gdn_decode_post_conv_mtp_kernel(
         (2, config.hv, config.v, config.k),
         (config.state_stride_token, config.v * config.k, config.k, 1),
     )
-    for num_reqs in request_counts:
-        if num_reqs > max_num_reqs:
-            continue
+    eligible_request_counts = [
+        num_reqs for num_reqs in request_counts if num_reqs <= max_num_reqs
+    ]
+    for num_reqs in schedule_warmup_items_for_rank(
+        eligible_request_counts,
+        weight_fn=estimate_shape_compile_weight,
+    ):
         num_tokens = num_reqs * tokens_per_req
         mixed_qkvz = torch.zeros(
             (num_tokens, config.conv_dim + config.hv * config.v),
@@ -483,17 +495,39 @@ def qwen_triton_warmup(
         return
 
     max_num_tokens = max(1, int(runner.max_num_tokens))
-    _warm_gated_rms_norm_kernel(device, gdn_config, max_num_tokens, model_config.dtype)
-    _warm_causal_conv1d_fwd_kernel(device, gdn_config)
-    _warm_fused_post_conv_kernel(device, gdn_config)
+    steps: list[tuple[float, Callable[[], None]]] = [
+        (
+            1.0,
+            lambda: _warm_gated_rms_norm_kernel(
+                device, gdn_config, max_num_tokens, model_config.dtype
+            ),
+        ),
+        (1.0, lambda: _warm_causal_conv1d_fwd_kernel(device, gdn_config)),
+        (
+            float(len(_FLA_POST_CONV_WARMUP_LENGTHS)),
+            lambda: _warm_fused_post_conv_kernel(device, gdn_config),
+        ),
+    ]
     # Pooling only runs full prefills; the decode update kernel is unused.
     if not runner.is_pooling_model:
-        _warm_fused_sigmoid_gating_delta_rule_update_kernel(device, gdn_config)
-        if gdn_config.replayssm_cache is not None:
-            _warm_replayssm_decode_kernel(
-                device, gdn_config, model_config.dtype, runner.max_num_reqs
+        steps.append(
+            (
+                1.0,
+                lambda: _warm_fused_sigmoid_gating_delta_rule_update_kernel(
+                    device, gdn_config
+                ),
             )
-    _warm_state_gather_scatter_kernels(device, gdn_config)
+        )
+        if gdn_config.replayssm_cache is not None:
+            steps.append(
+                (
+                    2.0,
+                    lambda: _warm_replayssm_decode_kernel(
+                        device, gdn_config, model_config.dtype, runner.max_num_reqs
+                    ),
+                )
+            )
+    steps.append((1.0, lambda: _warm_state_gather_scatter_kernels(device, gdn_config)))
     # ROCm runs the Triton port of the fused MTP decode kernel.
     spec_config = runner.speculative_config
     if (
@@ -501,11 +535,22 @@ def qwen_triton_warmup(
         and gdn_config.fused_spec_decode
         and spec_config is not None
     ):
-        _warm_fused_gdn_decode_post_conv_mtp_kernel(
-            device,
-            gdn_config,
-            model_config.dtype,
-            spec_config.num_speculative_tokens,
-            runner.max_num_reqs,
+        num_spec_tokens = spec_config.num_speculative_tokens
+        max_num_reqs = runner.max_num_reqs
+        steps.append(
+            (
+                3.0,
+                lambda: _warm_fused_gdn_decode_post_conv_mtp_kernel(
+                    device,
+                    gdn_config,
+                    model_config.dtype,
+                    num_spec_tokens,
+                    max_num_reqs,
+                ),
+            )
         )
+    for _weight, run_step in schedule_warmup_items_for_rank(
+        steps, weight_fn=lambda step: step[0]
+    ):
+        run_step()
     _synchronize_device(device)
