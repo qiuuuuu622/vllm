@@ -1295,23 +1295,27 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
                 positions, hidden_states, residual, prefix_delta
             )
             if (layer_idx + 1) in self.aux_hidden_state_layers:
+                if layer._akr_mlp_deferred:
+                    assert prefix_delta is not None
+                    aux_delta: torch.Tensor | None = akr_attnres.reduce(prefix_delta)
+                else:
+                    aux_delta = prefix_delta
                 self._maybe_add_hidden_state(
                     aux_hidden_states,
                     layer_idx + 1,
-                    hidden_states
-                    + (
-                        akr_attnres.reduce(prefix_delta)
-                        if layer._akr_mlp_deferred
-                        else prefix_delta
-                    ),
+                    hidden_states + aux_delta
+                    if aux_delta is not None
+                    else hidden_states,
                     residual,
                 )
 
         last_deferred = self.layers[self.end_layer - 1]._akr_mlp_deferred
         if not get_pp_group().is_last_rank:
-            hidden_states = hidden_states + (
-                akr_attnres.reduce(prefix_delta) if last_deferred else prefix_delta
-            )
+            if last_deferred:
+                assert prefix_delta is not None
+                hidden_states = hidden_states + akr_attnres.reduce(prefix_delta)
+            elif prefix_delta is not None:
+                hidden_states = hidden_states + prefix_delta
             return IntermediateTensors(
                 {"hidden_states": hidden_states, "residual": residual}
             )
@@ -1324,6 +1328,7 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
             attn_res_block_num,
         )
         if last_deferred:
+            assert prefix_delta is not None
             hidden_states = _apply_attn_res_partial(
                 *final_args,
                 partial=prefix_delta,
@@ -1615,8 +1620,8 @@ class KimiLinearForCausalLM(
         akr_target.setup(self)
 
     def _akr_setup(self) -> None:
-        model = self.model
-        layers = model.layers[model.start_layer : model.end_layer]
+        model = cast(KimiLinearModel, self.model)
+        layers: list[Any] = list(model.layers[model.start_layer : model.end_layer])
         moes = [
             layer.mlp
             for layer in layers
@@ -1629,7 +1634,7 @@ class KimiLinearForCausalLM(
         )
         latent = bool(moes) and akr_switch.on("LATENT_AR")
         if attnres or latent:
-            hidden = model.config.hidden_size
+            hidden = int(model.config.hidden_size)
             akr_runtime.init_comms(
                 attnres=attnres,
                 latent=latent,

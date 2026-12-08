@@ -10,6 +10,8 @@ forward for any call outside the kernel's slice, which logs why once
 (``VLLM_K31_DRAFT_FLYDSL_ATTN=0`` keeps TRITON_ATTN).
 """
 
+from typing import cast
+
 import torch
 
 from vllm.logger import init_logger
@@ -20,7 +22,7 @@ from vllm.models.kimi_k3.amd.ops.flydsl_swa_gqa import (
     flydsl_swa_gqa_warmup,
 )
 from vllm.platforms import current_platform
-from vllm.v1.attention.backend import AttentionType
+from vllm.v1.attention.backend import AttentionLayer, AttentionType
 from vllm.v1.attention.backends.triton_attn import (
     TritonAttentionBackend,
     TritonAttentionImpl,
@@ -138,7 +140,7 @@ class KimiK3FlyDSLSwaGqaImpl(TritonAttentionImpl):
 
     def forward(
         self,
-        layer: torch.nn.Module,
+        layer: AttentionLayer,
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
@@ -165,8 +167,8 @@ class KimiK3FlyDSLSwaGqaImpl(TritonAttentionImpl):
                         output,
                         self.scale,
                         self._window,
-                        layer._k_scale if fp8 else None,
-                        layer._v_scale if fp8 else None,
+                        cast(torch.Tensor, layer._k_scale) if fp8 else None,
+                        cast(torch.Tensor, layer._v_scale) if fp8 else None,
                     )
                 except Exception as e:  # noqa: BLE001
                     if torch.cuda.is_current_stream_capturing():

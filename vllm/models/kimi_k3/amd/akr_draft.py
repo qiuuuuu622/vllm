@@ -420,12 +420,12 @@ class AkrDenseMlp(nn.Module):
     stock MLP's own all-reduce when it had one (`down_proj.reduce_results`), which keeps
     it visible to vLLM's all-reduce + RMSNorm fusion pass in a compiled backbone."""
 
-    def __init__(self, stock: nn.Module, key: int) -> None:
+    def __init__(self, stock: Any, key: int) -> None:
         super().__init__()
         self.stock = stock  # keeps the (packed) weights registered
         self.key = key
-        down = stock.down_proj
-        self.all_reduce = bool(down.reduce_results) and down.tp_size > 1
+        down: Any = stock.down_proj
+        self.all_reduce = bool(down.reduce_results) and bool(down.tp_size > 1)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         out = torch.ops.vllm.kimi_akr_draft_dense_mlp(x, self.key)
@@ -528,7 +528,7 @@ class AkrArNorm(nn.Module):
     takes up to `AR_MAX_ROWS` rows, else the all-reduce and the stock norm. Host-only
     per-call check: capture-safe, and the kernel registers nothing per graph."""
 
-    def __init__(self, stock: nn.Module, comm: Any) -> None:
+    def __init__(self, stock: Any, comm: Any) -> None:
         super().__init__()
         self.stock = stock  # keeps the weight registered
         self.comm = comm
@@ -558,14 +558,12 @@ class AkrArNorm(nn.Module):
         return self.stock(tensor_model_parallel_all_reduce(x), residual)
 
 
-def _mlp_reduces(mlp) -> bool:
+def _mlp_reduces(mlp: Any) -> bool:
     if isinstance(mlp, AkrDenseMlp):
         return mlp.all_reduce
-    down = getattr(mlp, "down_proj", None)
-    return (
-        down is not None
-        and bool(getattr(down, "reduce_results", False))
-        and down.tp_size > 1
+    down: Any = getattr(mlp, "down_proj", None)
+    return bool(
+        down is not None and getattr(down, "reduce_results", False) and down.tp_size > 1
     )
 
 
@@ -600,7 +598,7 @@ def _ar_reason(spec, model) -> str | None:
         return "the draft backbone is compiled (vLLM's all-reduce + RMSNorm fusion)"
     if akr_nonlayer.tp_group().world_size == 1:
         return "TP 1 (no all-reduce)"
-    norms = [m.norm]
+    norms: list[Any] = [m.norm]
     for layer in m.layers:
         if type(layer).forward is not DFlashQwen3DecoderLayer.forward:
             return f"{type(layer).__name__} is not a DFlash Qwen3 decoder layer"

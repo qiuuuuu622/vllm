@@ -301,7 +301,7 @@ def store_keys_and_reset(
     if out.ndim != 2 or out.dtype != torch.int32 or out.stride(1) != 1:
         raise ValueError("Top-k output requires contiguous int32 rows")
     norm = norm_weight is not None
-    if norm and (
+    if norm_weight is not None and (
         norm_bias is None
         or norm_weight.shape != (128,)
         or norm_bias.shape != (128,)

@@ -34,7 +34,7 @@ token-wise math is unchanged. Collectives run on a high-priority side stream.
 """
 
 import contextlib
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -276,7 +276,7 @@ def _first_rows(x, n: int):
 class _NoReduce:
     """A RowParallelLinear without its all-reduce for the block's duration."""
 
-    def __init__(self, linear):
+    def __init__(self, linear: Any) -> None:
         self.linear = linear
 
     def __enter__(self):
@@ -451,6 +451,7 @@ def _layer(
         prefix_sum = None
     attn = layer.self_attn
     in_proj = _input_proj(attn) if not isinstance(x, QuantizedActivation) else None
+    override_in: contextlib.AbstractContextManager[Any]
     if in_proj is not None:
         x_all, evs = sp.ag_async(x, "x")
         override_in = _Override(in_proj, _pipelined_input_proj(in_proj, evs, rows))
@@ -533,9 +534,11 @@ def forward(
     from vllm.config import get_current_vllm_config
     from vllm.models.kimi_k3.amd import linear as lin
 
-    hidden = (
-        inputs_embeds if inputs_embeds is not None else model.embed_input_ids(input_ids)
-    )
+    if inputs_embeds is not None:
+        hidden = inputs_embeds
+    else:
+        assert input_ids is not None
+        hidden = model.embed_input_ids(input_ids)
     T, H = hidden.shape
     rows = cdiv(T, _ROW_ALIGN) * _ROW_ALIGN
     if _state is None:

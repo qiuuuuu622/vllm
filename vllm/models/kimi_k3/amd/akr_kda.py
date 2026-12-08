@@ -64,7 +64,7 @@ def run(
     conv_state: torch.Tensor,
     recurrent_state: torch.Tensor,
     m,
-    num_accepted_tokens: torch.Tensor,
+    num_accepted_tokens: torch.Tensor | None,
     core_attn_out: torch.Tensor,
 ) -> bool:
     """Run the kernel for a spec-only decode batch (`m` = GDNAttentionMetadata); False

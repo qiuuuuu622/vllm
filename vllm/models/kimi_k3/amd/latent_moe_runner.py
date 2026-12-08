@@ -141,32 +141,34 @@ class ROCmLatentMoERunner(MoERunner):
         )
 
         if self._fuse_norm_up_proj:
+            norm = transform.norm
+            assert isinstance(norm, RMSNorm)
             latent = tensor_model_parallel_all_reduce(fused_output)
             torch.ops.vllm.k3_latent_norm_up_proj(
                 latent,
-                transform.norm.weight,
-                transform.norm.variance_epsilon,
+                norm.weight,
+                norm.variance_epsilon,
                 up_proj_shard,
                 shared_output,
                 shard_start,
             )
             return self._akr_final_reduce(shared_output, trunc_size)
 
-        latent = (
+        latent_opt: torch.Tensor | None = (
             maybe_lamport_ar_rmsnorm(fused_output, transform.norm)
             if isinstance(transform.norm, RMSNorm)
             else None
         )
-        if latent is None:
-            latent = tensor_model_parallel_all_reduce(fused_output)
+        if latent_opt is None:
+            latent_opt = tensor_model_parallel_all_reduce(fused_output)
             if transform.norm is not None:
-                latent = transform.norm(latent)
+                latent_opt = transform.norm(latent_opt)
 
         hidden_shard = shared_output.narrow(-1, shard_start, shard_size)
 
         # hidden_shard += latent @ up_proj_shard.T, accumulated in the GEMM's
         # beta-add epilogue so folding in the shared partial costs no kernel.
-        hidden_shard.addmm_(latent, up_proj_shard.t())
+        hidden_shard.addmm_(latent_opt, up_proj_shard.t())
 
         return self._akr_final_reduce(shared_output, trunc_size)
 

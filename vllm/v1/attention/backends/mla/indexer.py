@@ -92,19 +92,25 @@ def dsa_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
         from vllm._aiter_ops import rocm_aiter_ops
         from vllm.platforms.rocm import get_cdna_version
 
-        # Only DeepSeek-V4 and V4.1 are wired to the ROCm MXFP4 cache; other
-        # DSA models would silently keep their FP8 one.
-        # TODO: allow Kimi-K3.1 once AITER's row-group FP4 MQA logits kernel
-        # accepts physical page strides; its decode scorer reads the merged
-        # index cache in place.
+        # Reject models whose ROCm path would silently retain its FP8 cache.
         model_config = vllm_config.model_config
-        if model_config is None or model_config.hf_config.model_type not in (
-            "deepseek_v4",
-            "deepseek_v41",
+        kimi_dsa = (
+            model_config is not None
+            and model_config.hf_text_config.model_type
+            in ("kimi_linear", "kimi_k3", "kimi_k31")
+            and getattr(model_config.hf_text_config, "dsa_config", None) is not None
+        )
+        if model_config is None or (
+            not kimi_dsa
+            and model_config.hf_config.model_type
+            not in (
+                "deepseek_v4",
+                "deepseek_v41",
+            )
         ):
             raise ValueError(
                 "indexer_kv_dtype='mxfp4' on ROCm is only supported for "
-                "DeepSeek-V4 and DeepSeek-V4.1."
+                "DeepSeek-V4, DeepSeek-V4.1 and Kimi-K3.1."
             )
         if get_cdna_version() != 4:
             raise ValueError(
@@ -511,6 +517,10 @@ class DeepseekV32IndexerPrefillChunkMetadata:
     req_start: int = 0
     skip_kv_gather: bool = False
     local_cu_seq_lens: torch.Tensor | None = None
+    # The same row bounds in the global key space (filled when requested by
+    # build_prefill_chunk_metadata(..., global_row_bounds=True)).
+    global_cu_seqlen_ks: torch.Tensor | None = None
+    global_cu_seqlen_ke: torch.Tensor | None = None
     local_total_seq_lens: int = 0
     max_local_total_seq_lens: int = 0
 
@@ -1190,6 +1200,12 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             and self.vllm_config.speculative_config.enable_adaptive_verification
         )
         self.indexer_uses_fp4 = dsa_indexer_uses_fp4(self.vllm_config)
+        self._needs_global_row_bounds = (
+            current_platform.is_rocm()
+            and self.dcp_world_size > 1
+            and not self.use_pcp
+            and self.indexer_uses_fp4
+        )
         # Plan prefill chunks for the fused MQA+top-k kernel (not bounded by
         # the logits budget). v4.1 candidate selection is not excluded: its
         # pre-candidate indexers take fused_mqa_topk and the others row-split
@@ -2006,6 +2022,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     enable_dcp_kv_gather=dcp_kv_gather_active,
                     dcp_kv_gather_max_shard_rows=dcp_kv_gather_max_shard,
                     dcp_kv_gather_max_total_keys=self.max_prefill_buffer_size,
+                    global_row_bounds=self._needs_global_row_bounds,
                 )
                 # Skip when total_seq_lens is 0 (i.e., no compressed token).
                 if metadata is not None:
@@ -2354,6 +2371,7 @@ def build_prefill_chunk_metadata(
     enable_dcp_kv_gather: bool = False,
     dcp_kv_gather_max_shard_rows: int = 0,
     dcp_kv_gather_max_total_keys: int = 0,
+    global_row_bounds: bool = False,
 ) -> DeepseekV32IndexerPrefillChunkMetadata | None:
     if pcp_plan is not None:
         total_seq_lens = pcp_plan.total
@@ -2556,6 +2574,29 @@ def build_prefill_chunk_metadata(
             positions=positions,
         )
 
+    global_ks: torch.Tensor | None = None
+    global_ke: torch.Tensor | None = None
+    if global_row_bounds and dcp_world_size > 1 and pcp_plan is None:
+        global_ks = torch.empty_like(cu_seq_len_ks)
+        global_ke = torch.empty_like(cu_seq_len_ke)
+        _BUILD_PREFILL_CHUNK_METADATA_KERNEL(
+            query_start_loc,
+            uncompressed_seq_lens[start_idx:end_idx],
+            cu_seq_lens,
+            cu_seq_lens,
+            token_to_seq,
+            global_ks,
+            global_ke,
+            qs_start,
+            qs_stop,
+            0,
+            1,
+            cp_kv_cache_interleave_size,
+            num_reqs=num_reqs,
+            COMPRESS_RATIO=compress_ratio,
+            positions=positions,
+        )
+
     pcp_deinterleave_idx = pcp_plan.deinterleave_idx if pcp_plan is not None else None
 
     cu_seqlens_q: torch.Tensor | None = None
@@ -2603,6 +2644,8 @@ def build_prefill_chunk_metadata(
         req_start=start_idx,
         skip_kv_gather=skip_kv_gather,
         local_cu_seq_lens=local_cu_seq_lens,
+        global_cu_seqlen_ks=global_ks,
+        global_cu_seqlen_ke=global_ke,
         local_total_seq_lens=local_total_seq_lens,
         max_local_total_seq_lens=max_local_total_seq_lens,
         max_global_seqlen_k=max_global_seqlen_k,

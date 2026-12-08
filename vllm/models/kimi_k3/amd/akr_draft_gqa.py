@@ -23,7 +23,6 @@ declines (`*_unsupported_reason`, host checks) runs the stock ops, logged once.
 from typing import Any
 
 import torch
-from torch import nn
 
 from vllm.logger import init_logger
 from vllm.models.kimi_k3.amd import akr_nonlayer
@@ -87,7 +86,7 @@ def _layer_reason(a) -> str | None:
 
 # ------------------------------------------------------------------ query block
 # key -> the layer (`DFlashQwen3Attention`) the op serves
-_LAYERS: dict[int, nn.Module] = {}
+_LAYERS: dict[int, Any] = {}
 # (key, cache pointer) -> the entry's reason (shapes and layout do not change)
 _WHY: dict[tuple[int, int], str | None] = {}
 
@@ -116,7 +115,10 @@ def _qkv_op(
     from vllm.model_executor.layers.attention.attention import get_attention_context
 
     a = _LAYERS[key]
-    _, attn, kv_cache, slots = get_attention_context(_resolve_layer_name(layer_name))
+    _, attn, kv_cache, raw_slots = get_attention_context(
+        _resolve_layer_name(layer_name)
+    )
+    slots: torch.Tensor | None = raw_slots
     if slots is not None and kv_cache.numel() == 0:
         slots = None
     q = torch.empty(qkv.shape[0], a.q_size, dtype=qkv.dtype, device=qkv.device)

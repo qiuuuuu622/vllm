@@ -1454,8 +1454,8 @@ def _ms_active(layer: "KimiK3DSAMultiStreamMLAWrapper") -> bool:
     md = ctx.attn_metadata
     if not isinstance(md, dict):
         return False
-    im = md.get(ind.k_cache.prefix)
-    mm = md.get(layer.mla_attn.layer_name)
+    im: Any = md.get(ind.k_cache.prefix)
+    mm: Any = md.get(layer.mla_attn.layer_name)
     if im is None or mm is None:
         return False
     if im.num_prefills or not im.num_decodes:
@@ -1463,7 +1463,11 @@ def _ms_active(layer: "KimiK3DSAMultiStreamMLAWrapper") -> bool:
     if mm.num_prefills or not mm.num_decode_tokens:
         return False
     rows = int(mm.num_decode_tokens)
-    if rows > ind.dcp_scores.shape[0] or rows > im.num_decode_tokens:
+    if (
+        ind.dcp_scores is None
+        or rows > ind.dcp_scores.shape[0]
+        or rows > im.num_decode_tokens
+    ):
         return False
     if not comm.should_custom_ag(ind.dcp_scores[:rows].view(torch.int32)):
         return False
@@ -1795,6 +1799,7 @@ class KimiK3DSAMultiStreamMLAWrapper(MultiHeadLatentAttentionWrapper):
     """MLA wrapper whose decode runs the DSA indexer chain on the aux stream."""
 
     q_lora_rank: int
+    fused_qkv_a_proj: Any
     indexer: Any
     q_a_layernorm: Any
     q_b_proj: Any
@@ -1807,14 +1812,15 @@ class KimiK3DSAMultiStreamMLAWrapper(MultiHeadLatentAttentionWrapper):
         assert not self.skip_topk
         self.ms_comm = ms_comm
         self.ms_state = _MSState()
-        self._aux_stream = None
+        self._aux_stream: torch.cuda.Stream | None = None
         name = self.mla_attn.layer_name
         _MS_LAYERS[name] = self
         self.ms_name = name
         self.akr_w: akr_dsa.LayerWeights | None = None
         self.akr_pro = akr_dsa.prologue_static_ok(self)
         self.akr_qg = akr_dsa.qgather_static_ok(self)
-        self.mla_attn._akr_ms_state = self.ms_state  # type: ignore[attr-defined]
+        mla_any: Any = self.mla_attn
+        mla_any._akr_ms_state = self.ms_state
 
     @property
     def aux_stream(self) -> torch.cuda.Stream:
@@ -1822,6 +1828,7 @@ class KimiK3DSAMultiStreamMLAWrapper(MultiHeadLatentAttentionWrapper):
             from vllm.utils.torch_utils import aux_stream
 
             self._aux_stream = aux_stream()
+        assert self._aux_stream is not None
         return self._aux_stream
 
     def forward(
@@ -1878,10 +1885,12 @@ def _akr_post_load(w: MultiHeadLatentAttentionWrapper) -> None:
     """amd_kernels weights of one DSA layer and the compile-only warm-up."""
     if not any(akr_dsa.on(name) for name in akr_dsa.SWITCHES):
         return
-    w.akr_w = akr_dsa.build_weights(w)  # type: ignore[attr-defined]
-    if w.akr_w.w_uv_t is not None:  # type: ignore[attr-defined]
-        w.mla_attn.akr_w_uv_t = w.akr_w.w_uv_t  # type: ignore[attr-defined]
-    akr_dsa.warm_up(w, w.akr_w)  # type: ignore[attr-defined]
+    w_any: Any = w
+    lw = akr_dsa.build_weights(w)
+    w_any.akr_w = lw
+    if lw.w_uv_t is not None:
+        w_any.mla_attn.akr_w_uv_t = lw.w_uv_t
+    akr_dsa.warm_up(w, lw)
 
 
 class KimiK3DSAAttention(nn.Module):
@@ -2120,12 +2129,11 @@ class KimiK3DSAAttention(nn.Module):
             prefix,
             **wrapper_kwargs,
         )
+        mla_inner: Any = self.mla_attn.mla_attn
         if isinstance(self.mla_attn, KimiK3DSAMultiStreamMLAWrapper):
-            self.mla_attn.mla_attn.impl._dsa_ms_state = self.mla_attn.ms_state  # type: ignore[attr-defined]
-        self.mla_attn.mla_attn.impl._akr_dsa = akr_dsa  # type: ignore[attr-defined]
-        self.mla_attn.mla_attn._akr_post_load = functools.partial(  # type: ignore[attr-defined]
-            _akr_post_load, self.mla_attn
-        )
+            mla_inner.impl._dsa_ms_state = self.mla_attn.ms_state
+        mla_inner.impl._akr_dsa = akr_dsa
+        mla_inner._akr_post_load = functools.partial(_akr_post_load, self.mla_attn)
         self.dsa_indexer._mla_layer_name = self.mla_attn.mla_attn.layer_name
 
     def get_input_quant_key(self) -> None:
