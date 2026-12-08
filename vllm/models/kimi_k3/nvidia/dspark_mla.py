@@ -35,6 +35,13 @@ from vllm.v1.kv_cache_interface import KVCacheLayerConfig, is_quantized_kv_cache
 from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
 from vllm.v1.worker.workspace import current_workspace_manager
 
+
+def _akr_draft_logits(model: nn.Module, hidden_states: torch.Tensor):
+    from vllm.models.kimi_k3.amd import akr_draft
+
+    return akr_draft.compute_logits(model, hidden_states)
+
+
 _GROUPED_KV_CACHE_DTYPES = frozenset(
     {"auto", "bfloat16", "fp8", "fp8_e4m3", "fp8_e5m2"}
 )
@@ -486,6 +493,7 @@ class K3DSparkForCausalLM(nn.Module):
         # Assigned by load_dspark_model from the target. Keeping no placeholder
         # avoids a transient full-vocabulary allocation for this 163k-vocab model.
         self.lm_head: nn.Module | None = None
+        self._akr_lmhead = False  # set by the speculator's amd_kernels set-up
         logit_scale = getattr(self.config, "logit_scale", 1.0)
         self.logits_processor = LogitsProcessor(
             self.config.draft_vocab_size, scale=logit_scale
@@ -520,6 +528,10 @@ class K3DSparkForCausalLM(nn.Module):
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         assert self.lm_head is not None
+        if self._akr_lmhead:  # amd_kernels lm_head GEMM + all-gather exchange
+            logits = _akr_draft_logits(self, hidden_states)
+            if logits is not None:
+                return logits
         return self.logits_processor(self.lm_head, hidden_states)
 
     def compute_draft_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:

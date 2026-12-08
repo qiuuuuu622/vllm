@@ -10,6 +10,7 @@ import itertools
 import logging
 import os
 import tempfile
+import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
@@ -510,6 +511,7 @@ def _should_use_kimik3_situv2_m128_override(
         return False
 
     from aiter import ActivationType, QuantType
+
     from vllm.platforms.rocm import on_gfx950
 
     situv2 = getattr(ActivationType, "Situv2", None)
@@ -2710,9 +2712,12 @@ class rocm_aiter_ops:
     _TRITON_SPARSE_MLA = envs.VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA
     _FLYDSL_SPARSE_MLA = envs.VLLM_ROCM_USE_AITER_FLYDSL_SPARSE_MLA
     _FLYDSL_SPARSE_MLA_MIN_TOKENS = envs.VLLM_ROCM_AITER_FLYDSL_SPARSE_MLA_MIN_TOKENS
-    # FlyDSL sparse MLA configs (heads, has_invalid, return_lse) that already
-    # ran eagerly, i.e. are compiled and loaded; see _flydsl_sparse_mla_fwd.
+    # FlyDSL sparse MLA configs (heads, has_invalid, return_lse) that are
+    # compiled and loaded, by flydsl_sparse_mla_warmup or an eager first call;
+    # see _flydsl_sparse_mla_fwd.
     _FLYDSL_SPARSE_MLA_COMPILED: set[tuple[int, bool, bool]] = set()
+    # Head counts whose FlyDSL warmup or first call raised: Triton serves them.
+    _FLYDSL_SPARSE_MLA_FAILED: set[int] = set()
     _MOE_SHARED_EXPERTS_ENABLED = envs.VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS
     _MOE_SITUV2 = _resolve_situv2_activation()
     # TODO: Consolidate under _LINEAR_ENABLED
@@ -4538,6 +4543,53 @@ class rocm_aiter_ops:
         return None
 
     @classmethod
+    def _flydsl_sparse_mla_warmup_fn(cls) -> Callable | None:
+        """The FlyDSL sparse MLA warm-up of the module the ops come from."""
+        flydsl_ops = cls._flydsl_sparse_mla_ops()
+        if flydsl_ops is None:
+            return None
+        flydsl = importlib.import_module(flydsl_ops[0].__module__)
+        return getattr(flydsl, "flydsl_sparse_mla_fp8ds_warmup", None)
+
+    @classmethod
+    def flydsl_sparse_mla_warmup(cls, num_heads: int) -> None:
+        """Compile the FlyDSL sparse MLA for ``num_heads`` ahead of any request."""
+        if not cls._FLYDSL_SPARSE_MLA or not cls._AITER_ENABLED:
+            return
+        if num_heads in cls._FLYDSL_SPARSE_MLA_FAILED or any(
+            key[0] == num_heads for key in cls._FLYDSL_SPARSE_MLA_COMPILED
+        ):
+            return
+        warmup = cls._flydsl_sparse_mla_warmup_fn()
+        if warmup is None:
+            return
+        start = time.perf_counter()
+        try:
+            built = warmup(heads=(num_heads,))
+        except Exception as e:
+            cls._FLYDSL_SPARSE_MLA_FAILED.add(num_heads)
+            logger.warning(
+                "FlyDSL sparse MLA: warmup for heads=%d failed (%s); those calls "
+                "use the Triton kernel.",
+                num_heads,
+                e,
+            )
+            return
+        if built is None:
+            built = {
+                (num_heads, hi, rl) for hi in (False, True) for rl in (False, True)
+            }
+        if not built:
+            return
+        cls._FLYDSL_SPARSE_MLA_COMPILED.update(built)
+        logger.info(
+            "FlyDSL sparse MLA: compiled heads=%d (%d configs) in %.1f s",
+            num_heads,
+            len(built),
+            time.perf_counter() - start,
+        )
+
+    @classmethod
     def _flydsl_sparse_mla_fwd(
         cls,
         q: torch.Tensor,
@@ -4580,40 +4632,55 @@ class rocm_aiter_ops:
             kv_indices,
             kv_lora_rank=kv_lora_rank,
             qk_rope_head_dim=qk_rope_head_dim,
+            has_invalid=has_invalid,
             out=o,
             **support_kwargs,
         ):
             return False, None
+
+        def run() -> torch.Tensor | None:
+            return fwd(
+                q,
+                kv_buffer,
+                kv_indptr,
+                kv_indices,
+                sm_scale,
+                kv_lora_rank=kv_lora_rank,
+                qk_rope_head_dim=qk_rope_head_dim,
+                has_invalid=has_invalid,
+                out=o,
+                return_lse=return_lse,
+            )[1]
+
+        key = (q.shape[1], has_invalid, return_lse)
         max_heads = 16
-        needed_keys = {
+        chunk_keys = {
             (min(max_heads, q.shape[1] - h0), has_invalid, return_lse)
             for h0 in range(0, q.shape[1], max_heads)
         }
-        missing = needed_keys - cls._FLYDSL_SPARSE_MLA_COMPILED
-        if missing:
-            if torch.cuda.is_current_stream_capturing():
-                return False, None
-            cls._FLYDSL_SPARSE_MLA_COMPILED.update(missing)
-            logger.info(
-                "FlyDSL sparse MLA: heads=%d chunks=%s has_invalid=%s "
-                "return_lse=%s (first call: %d tokens)",
+        if key in cls._FLYDSL_SPARSE_MLA_COMPILED or chunk_keys.issubset(
+            cls._FLYDSL_SPARSE_MLA_COMPILED
+        ):
+            return True, run()
+        if torch.cuda.is_current_stream_capturing() or q.shape[1] > max_heads:
+            return False, None
+        try:
+            lse = run()
+        except Exception as e:
+            cls._FLYDSL_SPARSE_MLA_FAILED.add(q.shape[1])
+            logger.warning(
+                "FlyDSL sparse MLA: first call for heads=%d failed (%s); those "
+                "calls use the Triton kernel.",
                 q.shape[1],
-                sorted(k[0] for k in needed_keys),
-                has_invalid,
-                return_lse,
-                q.shape[0],
+                e,
             )
-        _, lse = fwd(
-            q,
-            kv_buffer,
-            kv_indptr,
-            kv_indices,
-            sm_scale,
-            kv_lora_rank=kv_lora_rank,
-            qk_rope_head_dim=qk_rope_head_dim,
-            has_invalid=has_invalid,
-            out=o,
-            return_lse=return_lse,
+            return False, None
+        cls._FLYDSL_SPARSE_MLA_COMPILED.add(key)
+        logger.info(
+            "FlyDSL sparse MLA: heads=%d has_invalid=%s return_lse=%s "
+            "(first call: %d tokens)",
+            *key,
+            q.shape[0],
         )
         return True, lse
 

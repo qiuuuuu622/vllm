@@ -374,11 +374,13 @@ def _build_w_uk_t_cat(w_uk_t: torch.Tensor, qk_rope_head_dim: int) -> torch.Tens
     )
     buf[:lora_rank, :, :nope_dim].copy_(w_uk_t.permute(2, 0, 1))
     buf[lora_rank:, :, nope_dim:].copy_(
-        torch.eye(
-            qk_rope_head_dim, dtype=w_uk_t.dtype, device=w_uk_t.device
-        ).unsqueeze(1)
+        torch.eye(qk_rope_head_dim, dtype=w_uk_t.dtype, device=w_uk_t.device).unsqueeze(
+            1
+        )
     )
     return buf.permute(1, 2, 0)
+
+
 # Eager ROCm piecewise capture breaks can hang on cross-stream HIP event sync
 # (see rocm.py:set_device); keep DCP score overlap restricted to active stream
 # capture in production, with a module hook for eager unit tests.
@@ -995,6 +997,10 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         cache = self.hisparse_cache
         if slot_mapping is None or (cache is not None and cache.dummy_batch):
             return
+        akr_state = getattr(self, "_akr_ms_state", None)
+        if akr_state is not None and akr_state.skip_kv_update:
+            # amd_kernels prologue already inserted this pass's KV records
+            return
         if self.use_pcp and in_piecewise_cudagraph():
             kv_c_normed, k_pe, slot_mapping = self._gather_pcp_cache_inputs(
                 kv_c_normed, k_pe, slot_mapping
@@ -1347,7 +1353,16 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             and q_dcp_replicated is None
             else None
         )
-        if num_mqa_tokens > 0:
+        akr_q = None
+        akr_state = getattr(self, "_akr_ms_state", None)
+        if akr_state is not None and akr_state.q_lat is not None:
+            akr_q = akr_state.q_lat[:num_mqa_tokens]
+            akr_state.q_lat = None
+        if akr_q is not None and num_mqa_tokens > 0:
+            self._akr_decode(
+                akr_q, kv_cache, attn_metadata, output[:num_mqa_tokens], output_gate
+            )
+        elif num_mqa_tokens > 0:
             has_mla_lora = hasattr(self.kv_b_proj, "apply_mla_absorbed_kv_b_lora")
             w_uv_dcp = (
                 self.W_UV_dcp_mxfp8
@@ -1469,7 +1484,21 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 # Under PCP+DCP the prefill rows attended over the gathered KV,
                 # so only the decode rows carry an LSE and take part in the merge.
                 num_merge_rows = lse.shape[0]
-                if use_fused_v_up_proj:
+                if (
+                    getattr(self, "akr_w_uv_t", None) is not None
+                    and attn_metadata.num_prefills == 0
+                    and dcp_gather is None
+                    and _akr_combine(
+                        self,
+                        attn_out,
+                        lse,
+                        mqa_output_slice.view(-1, self.num_heads, self.v_head_dim),
+                        seq_lens,
+                        query_start_loc,
+                    )
+                ):
+                    use_fused_v_up_proj = True
+                elif use_fused_v_up_proj:
                     assert self.dcp_manager.v_up_proj_combine is not None
                     self.dcp_manager.v_up_proj_combine(
                         attn_out,
@@ -2252,6 +2281,11 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                         get_dcp_group().all_gather(self.W_UV.contiguous(), dim=0),
                     )
 
+        # amd_kernels (Kimi-K3.1 DSA): replicated / packed weights of this layer
+        akr_post_load = getattr(self, "_akr_post_load", None)
+        if akr_post_load is not None:
+            akr_post_load()
+
         # If we should not load quant weights, we initialize the scales to 1.0
         # as the default value. See [Note: Register q/k/v/prob scales in state dict]
         # for more details.
@@ -2379,6 +2413,65 @@ class MLAAttention(nn.Module, AttentionLayerBase):
 
         self._apply_lora_projection(lora_input, out, is_query=False)
         return gate_applied
+
+    def _akr_decode(
+        self,
+        mqa_q: torch.Tensor,
+        kv_cache: torch.Tensor,
+        attn_metadata: "MLACommonMetadata",
+        mqa_output_slice: torch.Tensor,
+        output_gate: torch.Tensor | None = None,
+    ) -> None:
+        """DSA decode on the amd_kernels gathered latent query [rows, 96, 576]:
+        sparse MLA, then the DCP combine (+ W_UV) into ``mqa_output_slice``."""
+        from vllm.models.kimi_k3.amd import akr_dsa
+
+        assert self.dcp_manager is not None
+        attn_out, lse = self.impl.forward_mqa(  # type: ignore[attr-defined]
+            mqa_q, kv_cache, attn_metadata, self
+        )
+        assert lse is not None
+        decode_metadata = getattr(attn_metadata, "decode", None)
+        seq_lens = (
+            decode_metadata.seq_lens
+            if decode_metadata is not None
+            else cast(torch.Tensor, attn_metadata.seq_lens)[  # type: ignore[attr-defined]
+                : attn_metadata.num_decodes
+            ]
+        )
+        query_start_loc = attn_metadata.query_start_loc[: attn_metadata.num_decodes + 1]
+        if akr_dsa.combine(
+            self,
+            attn_out,
+            lse,
+            mqa_output_slice.view(-1, self.num_heads, self.v_head_dim),
+            seq_lens,
+            query_start_loc,
+        ):
+            if output_gate is not None:
+                apply_output_sigmoid_gate_inplace(
+                    mqa_output_slice, output_gate[: mqa_output_slice.shape[0]]
+                )
+            return
+        attn_out = self.dcp_manager.combine(
+            attn_out, lse, seq_lens=seq_lens, query_start_loc=query_start_loc
+        )
+        mqa_gate = (
+            output_gate[: mqa_output_slice.shape[0]]
+            if output_gate is not None
+            else None
+        )
+        gate_applied = self._v_up_proj(
+            attn_out, out=mqa_output_slice, output_gate=mqa_gate
+        )
+        if mqa_gate is not None and not gate_applied:
+            apply_output_sigmoid_gate_inplace(mqa_output_slice, mqa_gate)
+
+
+def _akr_combine(layer, attn_out, lse, out, seq_lens, query_start_loc) -> bool:
+    from vllm.models.kimi_k3.amd import akr_dsa
+
+    return akr_dsa.combine(layer, attn_out, lse, out, seq_lens, query_start_loc)
 
 
 @maybe_transfer_kv_layer

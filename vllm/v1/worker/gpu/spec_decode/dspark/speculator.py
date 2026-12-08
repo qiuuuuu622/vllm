@@ -45,6 +45,7 @@ from vllm.distributed.device_communicators.base_device_communicator import (
 )
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
 from vllm.v1.worker.gpu.sample.batch_shard import (
     all_to_all_vocab_shards,
@@ -170,6 +171,42 @@ class DSparkSpeculator(DFlashSpeculator):
             and self.acceptance_estimator is None
             and not hasattr(self.model, "apply_output_logit_transform")
         )
+        if current_platform.is_rocm():
+            from vllm.models.kimi_k3.amd import akr_draft
+
+            akr_draft.setup(self, target_model)
+
+    def _store_hidden_states(
+        self,
+        num_tokens: int,
+        last_hidden_states: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor] | None,
+        num_graph_tokens: int = 0,
+    ) -> None:
+        if getattr(self, "_akr_ctx", None) is not None:
+            from vllm.models.kimi_k3.amd import akr_draft
+
+            if akr_draft.store_hidden_states(
+                self,
+                num_tokens,
+                last_hidden_states,
+                aux_hidden_states,
+                num_graph_tokens,
+            ):
+                return
+        super()._store_hidden_states(
+            num_tokens, last_hidden_states, aux_hidden_states, num_graph_tokens
+        )
+
+    def _prepare_graph_forward(
+        self, num_reqs: int, attn_metadata: dict[str, Any] | None
+    ) -> None:
+        if getattr(self, "_akr_ctx", None) is not None:
+            from vllm.models.kimi_k3.amd import akr_draft
+
+            if akr_draft.prepare_graph_forward(self, num_reqs, attn_metadata):
+                return
+        super()._prepare_graph_forward(num_reqs, attn_metadata)
 
     def _try_enable_sharded_sequential_sampling(self) -> None:
         tp_group = get_tp_group()
@@ -410,6 +447,12 @@ class DSparkSpeculator(DFlashSpeculator):
             and sample_sequential(self, num_reqs, head_hidden)
         ):
             return
+
+        if getattr(self, "_akr_markov", None) is not None:
+            from vllm.models.kimi_k3.amd import akr_sampling
+
+            if akr_sampling.markov_sequential(self, num_reqs, head_hidden):
+                return
 
         # Sequential Markov sampling over the backbone's output hidden states.
         num_sample = num_reqs * n_spec

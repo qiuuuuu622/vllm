@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import contextlib
+import importlib.util
+import os
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, fields
 from typing import TYPE_CHECKING, Any, Final, Literal, get_args
@@ -15,6 +17,43 @@ if TYPE_CHECKING:
     from vllm.config.parallel import ParallelConfig
 
 logger = init_logger(__name__)
+
+
+AmdKernelsRoute = Literal[
+    "gemm",
+    "moe",
+    "kda",
+    "attention",
+    "indexer",
+    "norm",
+    "collectives",
+    "draft",
+    "sampling",
+    "overlap",
+]
+
+
+@config
+class AmdKernelsConfig:
+    """Kimi-K3.1 layers on `amd_kernels` (ROCm gfx950)."""
+
+    enabled: bool = True
+    """Use `amd_kernels` where it is installed and the shapes fit."""
+
+    disabled_routes: list[AmdKernelsRoute] = Field(default_factory=list)
+    """Routes that keep the stock kernels."""
+
+    def compile_factors(self) -> CompileFactors:
+        factors = get_compile_factors(self, {"disabled_routes"})
+        factors["disabled_routes"] = sorted(set(self.disabled_routes))
+        factors["installed"] = (
+            importlib.util.find_spec("amd_kernels.norm.attnres_rmsnorm_common")
+            is not None
+        )
+        factors["env"] = sorted(
+            (k, v) for k, v in os.environ.items() if k.startswith("VLLM_KIMI_AKR")
+        )
+        return factors
 
 
 @config
@@ -354,6 +393,9 @@ class KernelConfig:
     to `--additional-config '{"decode_backend": "latency_specialized"}'`. Which
     models, hardware and parallel layouts support it is model-specific; an
     unsupported deployment is refused at startup."""
+
+    amd_kernels: AmdKernelsConfig = Field(default_factory=AmdKernelsConfig)
+    """Kimi-K3.1 on `amd_kernels`; see `AmdKernelsConfig`."""
 
     moe_backend: MoEBackend = "auto"
     """Backend for MoE expert computation kernels. Out-of-tree platforms can
