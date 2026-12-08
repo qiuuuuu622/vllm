@@ -512,7 +512,8 @@ def eligible(
         for layer in model.layers[model.start_layer : model.end_layer]:
             if ok and isinstance(layer.mlp, lin.KimiMoE):
                 ok = _moe_supported(layer.mlp)
-        model._k3_sp_supported = ok
+        model_any: Any = model
+        model_any._k3_sp_supported = ok
         logger.info_once(
             "Kimi-K3 sequence-parallel prefill %s (batches of >= %d tokens).",
             "enabled" if ok else "unsupported by this configuration",

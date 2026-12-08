@@ -1661,7 +1661,8 @@ class KimiLinearForCausalLM(
                     and not mlp.experts._fused_output_is_reduced
                     and not mlp.experts.moe_config.is_sequence_parallel
                 ):
-                    mlp.experts._akr_defer_final = True
+                    experts: Any = mlp.experts
+                    experts._akr_defer_final = True
                     layer._akr_mlp_deferred = True
                 prev = layer._akr_mlp_deferred
         if fused_ar:

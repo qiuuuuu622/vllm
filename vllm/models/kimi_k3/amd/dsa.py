@@ -526,7 +526,7 @@ def _fp4_indexer(
     m = metadata[prefix]
     assert isinstance(m, DeepseekV32IndexerMetadata)
     prepped = q_payload is not None
-    if prepped:
+    if q_payload is not None:
         assert q_scales is not None and q_weights is not None
         rows = q_payload.shape[0]
         assert not m.num_prefills and m.num_decode_tokens <= rows <= q.shape[0]
