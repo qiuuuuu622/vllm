@@ -5177,6 +5177,40 @@ class rocm_aiter_ops:
         )
 
     @staticmethod
+    def _gfx950_kda_spec_decode_config(
+        q: torch.Tensor,
+        v: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        initial_state: torch.Tensor,
+    ) -> dict[str, int] | None:
+        """Select high-occupancy Gluon config on gfx950 when CTAs fill 256 CUs.
+
+        AITER's gfx950 `fused_t_gt1` bucket (`num_warps=8, num_buffers=2`) runs
+        up to `num_seq_heads < 3072`, halving CU occupancy once `N * HV >= 256`.
+        Matching the `fused` bucket (`num_warps=4, num_buffers=8`) improves HBM
+        latency hiding across C=24..96 multi-token spec decode.
+        """
+        from vllm.platforms.rocm import on_gfx950
+
+        if not on_gfx950() or initial_state.dtype != torch.float32:
+            return None
+        num_seqs = int(cu_seqlens.shape[0]) - 1
+        if num_seqs <= 0 or q.ndim < 4 or v.ndim < 4:
+            return None
+        total_tokens = int(q.shape[1])
+        num_heads = int(q.shape[2])
+        head_k = int(q.shape[3])
+        head_v = int(v.shape[3])
+        if (
+            total_tokens <= num_seqs
+            or num_seqs * num_heads < 256
+            or head_k % 16 != 0
+            or head_v % 128 != 0
+        ):
+            return None
+        return {"num_warps": 4, "num_buffers": 8}
+
+    @staticmethod
     def kda_fused_recurrent_spec_decode(
         q: torch.Tensor,
         k: torch.Tensor,
@@ -5198,6 +5232,13 @@ class rocm_aiter_ops:
         out: torch.Tensor,
     ) -> None:
         from aiter.ops.triton.attention.kda import fused_recurrent_kda
+
+        extra_kwargs: dict[str, Any] = {}
+        cfg = rocm_aiter_ops._gfx950_kda_spec_decode_config(
+            q, v, cu_seqlens, initial_state
+        )
+        if cfg is not None:
+            extra_kwargs["config"] = cfg
 
         fused_recurrent_kda(
             q=q,
@@ -5222,6 +5263,7 @@ class rocm_aiter_ops:
             norm_weight=norm_weight,
             norm_eps=norm_eps,
             out=out,
+            **extra_kwargs,
         )
 
     @staticmethod
