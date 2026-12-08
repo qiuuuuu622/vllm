@@ -40,7 +40,7 @@ def layer_unsupported_reason(layer) -> str | None:
         return "no width-major decode conv weight"
     if layer.gate_lower_bound is None:
         return "needs the safe-gate lower bound"
-    if not layer.use_full_rank_gate:
+    if not getattr(layer, "use_full_rank_gate", True):
         return "needs the full-rank gate"
     return None
 

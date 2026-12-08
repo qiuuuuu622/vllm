@@ -1076,7 +1076,9 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             non_spec_out = core_attn_out[:, non_spec_slice]
             if core_attn_out_non_spec.data_ptr() != non_spec_out.data_ptr():
                 non_spec_out.copy_(core_attn_out_non_spec)
-            non_spec_out.copy_(self.o_norm(non_spec_out, g2[non_spec_slice]))
+            normed = self.o_norm(non_spec_out, g2[non_spec_slice])
+            if normed.data_ptr() != non_spec_out.data_ptr():
+                non_spec_out.copy_(normed)
             return
 
         if spec_slice is not None and non_spec_slice is not None:
