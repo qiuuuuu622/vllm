@@ -34,6 +34,7 @@ from vllm.platforms import current_platform
 from vllm.utils.torch_utils import (
     direct_register_custom_op,
 )
+from vllm.v1.worker.ubatching import dbo_comm_handoff
 
 from ..inductor_pass import enable_fake_mode
 from ..vllm_inductor_pass import (
@@ -48,6 +49,11 @@ FP8_DTYPE = current_platform.fp8_dtype()
 
 _IR_RMS_NORM_OP = torch.ops.vllm_ir.rms_norm.default
 _IR_FUSED_ADD_RMS_NORM_OP = torch.ops.vllm_ir.fused_add_rms_norm.default
+
+
+def _launch_flashinfer_allreduce_fusion(allreduce_fusion_fn: Any, **kwargs: Any) -> Any:
+    """Execute FlashInfer fused AR+norm on the DBO comm stream when active."""
+    return dbo_comm_handoff(allreduce_fusion_fn, **kwargs)
 
 
 def _view_nvfp4_scale_out_for_flashinfer(
@@ -235,7 +241,11 @@ if flashinfer_comm is not None:
         if workspace.backend in ("trtllm", "mnnvl"):
             layout_code = flashinfer_comm.QuantizationSFLayout.SWIZZLED_128x4
 
-        flashinfer_comm.allreduce_fusion(
+        # Hand off on the shared DBO comm stream under all-reduce-overlap so
+        # fused AR+norm overlaps with the peer microbatch's compute and stays
+        # in lockstep with fallback tensor_model_parallel_all_reduce calls.
+        _launch_flashinfer_allreduce_fusion(
+            flashinfer_comm.allreduce_fusion,
             input=allreduce_in,
             workspace=workspace,
             pattern=pattern_code,
