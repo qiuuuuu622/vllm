@@ -435,7 +435,9 @@ if TYPE_CHECKING:
     VLLM_K3_LATENT_NORM_UP_PROJ: bool = True
     VLLM_K3_SP_PREFILL: bool = False
     VLLM_K3_SP_PREFILL_MIN_TOKENS: int = 4096
+    VLLM_K3_SP_PREFILL_OPT_BARRIERS: bool = True
     VLLM_ROCM_DSA_MULTISTREAM: bool = False
+    VLLM_DCP_MIXED_PREFILL_GATHER: bool = True
 
 
 def get_default_cache_root():
@@ -2911,8 +2913,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_K3_SP_PREFILL_MIN_TOKENS": lambda: int(
         os.getenv("VLLM_K3_SP_PREFILL_MIN_TOKENS", "4096")
     ),
+    "VLLM_K3_SP_PREFILL_OPT_BARRIERS": lambda: bool(
+        int(os.getenv("VLLM_K3_SP_PREFILL_OPT_BARRIERS", "1"))
+    ),
     "VLLM_ROCM_DSA_MULTISTREAM": lambda: (
         os.getenv("VLLM_ROCM_DSA_MULTISTREAM", "0").lower() in ("true", "1")
+    ),
+    "VLLM_DCP_MIXED_PREFILL_GATHER": lambda: bool(
+        int(os.getenv("VLLM_DCP_MIXED_PREFILL_GATHER", "1"))
     ),
 }
 
