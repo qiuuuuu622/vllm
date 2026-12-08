@@ -58,6 +58,37 @@ def setup(layer) -> bool:
     return True
 
 
+def pad_spec_state_indices(
+    spec_state_indices: torch.Tensor,
+    n_seq: int | None = None,
+) -> torch.Tensor:
+    """Ensure trailing storage past the last row for amd_kernels' 16-byte loads.
+
+    ``kda_decode_fb_gate_spec`` reads each sequence's ``t`` state indices with
+    unbounded ``vec_width=4`` (16-byte) scalar buffer loads. When ``t % 4 != 0``
+    and ``spec_state_indices`` has exact-sized backing storage (for example, a
+    mixed-batch ``index_select`` of shape ``(51, 5)``), the final sequence's
+    last load reads up to 12 bytes past the tensor end, causing a GPU memory
+    access fault whenever that allocation sits at a 2 MiB HIP segment boundary.
+    """
+    rows = spec_state_indices.shape[0] if n_seq is None else n_seq
+    idx = spec_state_indices[:rows]
+    if rows <= 0 or idx.dim() != 2:
+        return idx
+    cols = idx.shape[1]
+    if cols <= 0:
+        return idx
+    need_elems = (
+        idx.storage_offset() + (rows - 1) * idx.stride(0) + ((cols + 3) // 4) * 4
+    )
+    if need_elems * idx.element_size() <= idx.untyped_storage().nbytes():
+        return idx
+    extra_rows = (3 + cols - 1) // cols
+    padded = torch.empty((rows + extra_rows, cols), dtype=idx.dtype, device=idx.device)
+    padded[:rows].copy_(idx)
+    return padded[:rows]
+
+
 def run(
     layer,
     proj: torch.Tensor,
@@ -115,7 +146,7 @@ def run(
         conv_state,
         recurrent_state,
         spec_cu[: n_seq + 1],
-        spec_state_indices[:n_seq],
+        pad_spec_state_indices(spec_state_indices, n_seq),
         num_accepted_tokens[:n_seq],
         layer.o_norm.weight,
         layer.o_norm.eps,
@@ -144,7 +175,7 @@ def warm_up(layer, tokens_per_seq: int) -> None:
         -1, -2
     )
     state = torch.zeros(2, h, d, d, dtype=torch.float32, device=dev)
-    idx = torch.zeros(1, t, dtype=torch.int32, device=dev)
+    idx = pad_spec_state_indices(torch.zeros(1, t, dtype=torch.int32, device=dev))
     acc = torch.ones(1, dtype=torch.int32, device=dev)
     cu = torch.tensor([0, t], dtype=torch.int32, device=dev)
     out = torch.empty(rows, h, d, dtype=torch.bfloat16, device=dev)
