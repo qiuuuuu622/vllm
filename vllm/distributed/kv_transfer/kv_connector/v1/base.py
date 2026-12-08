@@ -249,6 +249,19 @@ class KVConnectorBase_V1(ABC):
         """
         return self._kv_transfer_config.is_kv_consumer
 
+    @property
+    def settles_kv_load_steps(self) -> bool:
+        """Whether async scheduling without PP should settle a step that
+        started async KV loads before scheduling the next one.
+
+        Defaults to pure KV consumers (P/D decode), where loads launched in
+        step k usually complete within step k.
+        """
+        return (
+            self._kv_transfer_config.is_kv_consumer
+            and not self._kv_transfer_config.is_kv_producer
+        )
+
     @classmethod
     def supports_sleep_mode(cls, kv_transfer_config: "KVTransferConfig") -> bool:
         """Whether the connector can follow the KV cache remap of sleep mode."""

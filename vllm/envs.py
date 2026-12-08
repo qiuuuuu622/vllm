@@ -436,6 +436,9 @@ if TYPE_CHECKING:
     VLLM_K3_SP_PREFILL: bool = False
     VLLM_K3_SP_PREFILL_MIN_TOKENS: int = 4096
     VLLM_ROCM_DSA_MULTISTREAM: bool = False
+    VLLM_SIMPLE_CPU_OFFLOAD_SETTLE_LOAD_STEPS: bool = True
+    VLLM_PREFILL_INTERVAL_CHUNKED_ONLY: bool = False
+    VLLM_CPU_OFFLOAD_DEPRIORITIZE_SUPERSEDED_SSM: bool = True
 
 
 def get_default_cache_root():
@@ -2914,6 +2917,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ROCM_DSA_MULTISTREAM": lambda: (
         os.getenv("VLLM_ROCM_DSA_MULTISTREAM", "0").lower() in ("true", "1")
     ),
+    # Settle async scheduling steps that launch SimpleCPUOffloadConnector H2D
+    # KV loads before scheduling the next step, admitting loaded requests sooner.
+    "VLLM_SIMPLE_CPU_OFFLOAD_SETTLE_LOAD_STEPS": lambda: (
+        os.getenv("VLLM_SIMPLE_CPU_OFFLOAD_SETTLE_LOAD_STEPS", "1").lower()
+        in ("true", "1")
+    ),
+    # Restrict --prefill-schedule-interval throttling (when dp_size == 1) to
+    # periods with an unfinished chunked prefill, letting short cache-hit turns
+    # enter without cadence wait while protecting decode ITL between chunks.
+    "VLLM_PREFILL_INTERVAL_CHUNKED_ONLY": lambda: (
+        os.getenv("VLLM_PREFILL_INTERVAL_CHUNKED_ONLY", "0").lower() in ("true", "1")
+    ),
+    # Deprioritize superseded ancestor SSM states along single-session chains
+    # in SimpleCPUOffloadScheduler to avoid evicting active session tails.
+    "VLLM_CPU_OFFLOAD_DEPRIORITIZE_SUPERSEDED_SSM": lambda: (
+        os.getenv("VLLM_CPU_OFFLOAD_DEPRIORITIZE_SUPERSEDED_SSM", "1").lower()
+        in ("true", "1")
+    ),
 }
 
 
@@ -3038,6 +3059,9 @@ def compile_factors() -> dict[str, object]:
         "VLLM_MOONCAKE_STORE_TIER_LOG",
         "VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES",
         "VLLM_KV_OFFLOAD_MAX_BATCH_DESCRIPTORS",
+        "VLLM_SIMPLE_CPU_OFFLOAD_SETTLE_LOAD_STEPS",
+        "VLLM_PREFILL_INTERVAL_CHUNKED_ONLY",
+        "VLLM_CPU_OFFLOAD_DEPRIORITIZE_SUPERSEDED_SSM",
         "VLLM_ENGINE_READY_TIMEOUT_S",
         "VLLM_RANDOMIZE_DP_DUMMY_INPUTS",
         "VLLM_MODEL_REDIRECT_PATH",
