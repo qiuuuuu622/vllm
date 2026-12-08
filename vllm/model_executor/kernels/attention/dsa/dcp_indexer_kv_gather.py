@@ -79,6 +79,17 @@ def dcp_indexer_gather_shard_rows(
     return round_up(rows, _GATHER_WORKSPACE_ALIGN)
 
 
+def indexer_head_dim_from_config(cfg: Any) -> int:
+    """Resolve the indexer head dimension from top-level or nested `dsa_config`."""
+    if cfg is None:
+        return 0
+    return int(
+        getattr(cfg, "index_head_dim", 0)
+        or getattr(getattr(cfg, "dsa_config", None), "index_head_dim", 0)
+        or 0
+    )
+
+
 def indexer_kv_row_layout(
     head_dim: int, quant_block_size: int, use_fp4_cache: bool
 ) -> tuple[int, int, int]:
@@ -263,7 +274,7 @@ class PackLocalIndexerKVKernel(
         if vllm_config.parallel_config.decode_context_parallel_size <= 1:
             return []
         cfg = vllm_config.model_config.hf_text_config
-        head_dim = getattr(cfg, "index_head_dim", 0)
+        head_dim = indexer_head_dim_from_config(cfg)
         if head_dim <= 0 or (head_dim & (head_dim - 1)) != 0:
             return []
         use_fp4 = (
@@ -400,7 +411,7 @@ class DeinterleaveIndexerKVKernel(
         if pc.decode_context_parallel_size <= 1:
             return []
         cfg = vllm_config.model_config.hf_text_config
-        head_dim = getattr(cfg, "index_head_dim", 0)
+        head_dim = indexer_head_dim_from_config(cfg)
         if head_dim <= 0 or (head_dim & (head_dim - 1)) != 0:
             return []
         use_fp4 = (

@@ -318,6 +318,92 @@ def dcp_prefill_gather_shard_rows(vllm_config: VllmConfig) -> int:
     return math.ceil(rows / DCP_GATHER_PAGE_ROWS) * DCP_GATHER_PAGE_ROWS
 
 
+class DCPGatherWorkspace:
+    """Per-microbatch (shard, gathered) row buffers shared by every MLA layer.
+
+    Allocated with the model so KV cache profiling accounts for them, and grown
+    in place per microbatch slot if a later interleave update increases the
+    required shard row count.
+    """
+
+    def __init__(
+        self,
+        shard_rows: int,
+        world_size: int,
+        row_bytes: int,
+        slots: int,
+        device: int | torch.device,
+    ) -> None:
+        self.world_size = world_size
+        self.row_bytes = row_bytes
+        self.device = device
+        self.slots: list[tuple[torch.Tensor, torch.Tensor]] = [
+            self._alloc(shard_rows) for _ in range(slots)
+        ]
+
+    def _alloc(self, shard_rows: int) -> tuple[torch.Tensor, torch.Tensor]:
+        return (
+            torch.empty(
+                (shard_rows, self.row_bytes), dtype=torch.uint8, device=self.device
+            ),
+            torch.empty(
+                (self.world_size * shard_rows, self.row_bytes),
+                dtype=torch.uint8,
+                device=self.device,
+            ),
+        )
+
+    def __len__(self) -> int:
+        return len(self.slots)
+
+    def __getitem__(self, slot: int) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.slots[slot]
+
+    def ensure_capacity(self, shard_rows: int) -> None:
+        """Ensure every microbatch slot holds at least `shard_rows` rows."""
+        for slot, (shard, _) in enumerate(self.slots):
+            if shard_rows > shard.shape[0]:
+                self.slots[slot] = self._alloc(shard_rows)
+
+    def get_slot(self, slot: int, shard_rows: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return `(shard, gathered)` views for `slot`, growing that slot when
+        `shard_rows` exceeds its allocated rows."""
+        shard, gathered = self.slots[slot]
+        if shard_rows > shard.shape[0]:
+            shard, gathered = self._alloc(shard_rows)
+            self.slots[slot] = (shard, gathered)
+        return (
+            shard[:shard_rows],
+            gathered[: self.world_size * shard_rows],
+        )
+
+
+_DCP_GATHER_WORKSPACES: dict[
+    tuple[int, int, int, int | torch.device], DCPGatherWorkspace
+] = {}
+
+
+def get_dcp_gather_workspace(
+    shard_rows: int,
+    world_size: int,
+    row_bytes: int,
+    slots: int,
+    device: int | torch.device,
+) -> DCPGatherWorkspace:
+    """Return the shared per-microbatch gather workspace with capacity for at
+    least `shard_rows` rows per rank."""
+    key = (world_size, row_bytes, slots, device)
+    workspace = _DCP_GATHER_WORKSPACES.get(key)
+    if workspace is None:
+        workspace = DCPGatherWorkspace(
+            shard_rows, world_size, row_bytes, slots, device
+        )
+        _DCP_GATHER_WORKSPACES[key] = workspace
+    else:
+        workspace.ensure_capacity(shard_rows)
+    return workspace
+
+
 @dataclass(kw_only=True)
 class SparseMLACommonMetadata(MLACommonMetadata[MLACommonDecodeMetadata]):
     block_table: torch.Tensor

@@ -90,6 +90,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.runtime import (
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 from vllm.utils.math_utils import cdiv
+from vllm.v1.worker.ubatching import dbo_token_rows
 from vllm.v1.worker.workspace import (
     current_workspace_manager,
     is_workspace_manager_initialized,
@@ -526,14 +527,19 @@ class KimiMoE(nn.Module):
         # Above 4096 tokens the GEMMs are compute-bound and the merged GEMM's fp32
         # output round trip makes it slower. When shared experts run on the aux
         # stream, their gate_up already overlaps the router and latent GEMMs.
+        routed_input: torch.Tensor
+        shared_input: torch.Tensor | QuantizedActivation | None
         if num_tokens > 4096 or (
             not envs.VLLM_DISABLE_SHARED_EXPERTS_STREAM
             and num_tokens <= envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD
         ):
             router_logits, _ = self.gate(hidden_states)
-            routed_input, shared_input = runner.apply_routed_input_transform(
-                hidden_states
-            )
+            if runner.should_defer_routed_input_projection(hidden_states):
+                routed_input, shared_input = hidden_states, hidden_states
+            else:
+                routed_input, shared_input = runner.apply_routed_input_transform(
+                    hidden_states
+                )
         else:
             from aiter.ops.triton.moe.moe_situ_epilogue import moe_situ_epilogue
 
@@ -1079,8 +1085,9 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
             (self.max_num_batched_tokens, num_blocks, hidden_size),
             hidden_states.dtype,
         )
-        assert num_tokens <= bank.shape[0]
-        return bank[:num_tokens]
+        rows = dbo_token_rows(bank)
+        assert num_tokens <= rows.shape[0]
+        return rows[:num_tokens]
 
     def make_empty_intermediate_tensors(
         self,

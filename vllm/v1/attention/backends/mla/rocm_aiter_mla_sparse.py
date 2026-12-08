@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, ClassVar, cast
 
 import numpy as np
 import torch
@@ -15,11 +15,16 @@ from vllm.config import (
     get_current_vllm_config_or_none,
 )
 from vllm.config.cache import CacheDType
+from vllm.distributed import get_dcp_group
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
+    DCPGatherWorkspace,
+    DCPPrefillGather,
     SparseMLACommonImpl,
     SparseMLACommonMetadata,
     SparseMLACommonMetadataBuilder,
+    dcp_prefill_gather_shard_rows,
+    get_dcp_gather_workspace,
 )
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
@@ -41,6 +46,7 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
     SparseMLAPrefillRoute,
     align_blocks_to_rows,
     flat_kv_row_view,
+    triton_convert_req_index_to_global_index as convert_dcp_gathered_req_index,
     triton_filter_and_convert_dcp_index,
 )
 from vllm.v1.attention.ops.mxfp4_mla import row_bytes as mxfp4_row_bytes
@@ -51,6 +57,11 @@ from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     rocm_sparse_decode_bf16_num_splits,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout
+from vllm.v1.worker.ubatching import (
+    dbo_comm_handoff,
+    dbo_current_ubatch_id,
+    dbo_token_rows,
+)
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if TYPE_CHECKING:
@@ -1404,6 +1415,22 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         self.masked_mha_available = False
 
         vllm_config = get_current_vllm_config()
+        parallel_config = vllm_config.parallel_config
+        self.supports_dcp_prefill_gather: bool = (
+            self.dcp_world_size > 1
+            and kv_cache_dtype == "fp8_ds_mla"
+            and sinks is None
+            and parallel_config.prefill_context_parallel_size == 1
+        )
+        self.dcp_gather_workspace: DCPGatherWorkspace | None = None
+        if self.supports_dcp_prefill_gather:
+            self.dcp_gather_workspace = get_dcp_gather_workspace(
+                dcp_prefill_gather_shard_rows(vllm_config),
+                self.dcp_world_size,
+                self.get_ds_mla_row_bytes(kv_cache_dtype),
+                2 if parallel_config.use_ubatching else 1,
+                torch.accelerator.current_device_index(),
+            )
         self.owns_indexer: bool = indexer is not None
         self.dcp_scores = getattr(indexer, "dcp_scores", None)
         self._dcp_scores_prefill_state: list[bool] | None = getattr(
@@ -1824,13 +1851,19 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
             or self.topk_indices_buffer is None
             or self.dcp_scores is None
             or num_actual_toks <= 0
-            or num_actual_toks > self.dcp_scores.shape[0]
         ):
             return False
-        return not attn_metadata.num_prefills or (
-            self._dcp_scores_prefill_state is not None
-            and self._dcp_scores_prefill_state[0]
+        dcp_scores_buf = dbo_token_rows(self.dcp_scores)
+        if num_actual_toks > dcp_scores_buf.shape[0]:
+            return False
+        ubatch_id = dbo_current_ubatch_id()
+        prefill_score_state = (
+            self._dcp_scores_prefill_state[ubatch_id]
+            if self._dcp_scores_prefill_state is not None
+            and ubatch_id < len(self._dcp_scores_prefill_state)
+            else False
         )
+        return not attn_metadata.num_prefills or prefill_score_state
 
     def get_dcp_scores_overlap_state(
         self,
@@ -1865,14 +1898,13 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         return packed, indptr
 
     def gather_dcp_scores(self, num_actual_toks: int) -> torch.Tensor:
-        from vllm.distributed import get_dcp_group
-
         assert self.dcp_scores is not None
-        return (
-            get_dcp_group()
-            .all_gather(self.dcp_scores[:num_actual_toks].view(torch.int32), dim=0)
-            .view(torch.float32)
-        )
+        dcp_scores_buf = dbo_token_rows(self.dcp_scores)
+        return dbo_comm_handoff(
+            get_dcp_group().all_gather,
+            dcp_scores_buf[:num_actual_toks].view(torch.int32),
+            0,
+        ).view(torch.float32)
 
     def merge_gathered_dcp_scores(
         self,
@@ -1885,6 +1917,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         out_indptr: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         assert self.topk_indices_buffer is not None
+        topk_buf = dbo_token_rows(self.topk_indices_buffer)
         _, block_stride_rows = flat_kv_row_view(
             kv_c_and_k_pe_cache, attn_metadata.block_size
         )
@@ -1893,7 +1926,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         )
         return merge_dcp_scores(
             scores,
-            self.topk_indices_buffer[:num_actual_toks],
+            topk_buf[:num_actual_toks],
             attn_metadata.block_table,
             self.dcp_rank,
             self.dcp_world_size,
@@ -1904,6 +1937,94 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
             out_slots=out_slots,
             out_indptr=out_indptr,
         )
+
+    def ensure_dcp_gather_workspace(self, shard_rows: int) -> None:
+        if self.dcp_gather_workspace is not None:
+            self.dcp_gather_workspace.ensure_capacity(shard_rows)
+
+    def _concat_mqa_q(
+        self, q: torch.Tensor | tuple[torch.Tensor, torch.Tensor]
+    ) -> torch.Tensor:
+        if not isinstance(q, tuple):
+            return q
+        ql_nope, q_pe = q
+        q_buf = dbo_token_rows(self.q_concat_buffer)[: ql_nope.shape[0]]
+        if q_pe.shape[-1] == 0:
+            q_buf.copy_(ql_nope)
+        elif q_buf.dtype == torch.float16:
+            torch.cat((ql_nope, q_pe), dim=-1, out=q_buf)
+        else:
+            ops.concat_mla_q(ql_nope, q_pe, q_buf)
+        return q_buf
+
+    def forward_mqa_dcp_gathered(
+        self,
+        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        kv_c_and_k_pe_cache: torch.Tensor,
+        attn_metadata: ROCMAiterMLASparseMetadata,
+        gather: DCPPrefillGather,
+        layer: AttentionLayer,
+    ) -> torch.Tensor:
+        """Attend a pure-prefill DCP step's queries (local heads) over the
+        all-gathered fp8_ds_mla context: no query gather and no LSE combine."""
+        q = self._concat_mqa_q(q)
+        num_tokens = q.shape[0]
+        block_size = attn_metadata.block_size
+        kv_rows, block_stride_rows = flat_kv_row_view(kv_c_and_k_pe_cache, block_size)
+        assert self.dcp_gather_workspace is not None
+        shard, gathered = self.dcp_gather_workspace.get_slot(
+            dbo_current_ubatch_id(), gather.shard_rows
+        )
+        local_rows = gather.local_row_indices(block_stride_rows)
+        torch.index_select(
+            kv_rows.view(torch.uint8), 0, local_rows, out=shard[: gather.num_rows]
+        )
+        dbo_comm_handoff(get_dcp_group().all_gather_into, gathered, shard)
+
+        assert self.topk_indices_buffer is not None
+        topk_start = attn_metadata.topk_start
+        topk = dbo_token_rows(self.topk_indices_buffer)[
+            topk_start : topk_start + num_tokens
+        ]
+        req_ids = attn_metadata.req_id_per_token[:num_tokens]
+        gathered_topk, valid_counts = cast(
+            tuple[torch.Tensor, torch.Tensor],
+            convert_dcp_gathered_req_index(
+                req_ids,
+                attn_metadata.block_table,
+                topk,
+                BLOCK_SIZE=block_size,
+                BLOCK_STRIDE_ROWS=block_stride_rows,
+                NUM_TOPK_TOKENS=topk.shape[1],
+                HAS_PREFILL_WORKSPACE=True,
+                prefill_workspace_request_ids=req_ids,
+                prefill_workspace_starts=gather.workspace_starts,
+                prefill_workspace_rank_stride=gather.shard_rows,
+                dcp_size=self.dcp_world_size,
+                dcp_rank=self.dcp_rank,
+                cp_kv_cache_interleave_size=attn_metadata.cp_kv_cache_interleave_size,
+                return_valid_counts=True,
+            ),
+        )
+        indptr, packed = _compact_dcp_indices(gathered_topk, valid_counts)
+        output = torch.empty(
+            (num_tokens, q.shape[1], self.kv_lora_rank),
+            dtype=attn_metadata.attn_out_dtype,
+            device=q.device,
+        )
+        rocm_aiter_ops.triton_sparse_mla_fwd(
+            q,
+            gathered.unsqueeze(1),
+            output,
+            self.scale,
+            indptr,
+            packed,
+            kv_lora_rank=self.kv_lora_rank,
+            qk_rope_head_dim=self.qk_rope_head_dim,
+            has_invalid=False,
+            return_lse=False,
+        )
+        return output
 
     def forward_mqa(
         self,
@@ -1934,13 +2055,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                     ql_nope, q_pe, layer._q_scale
                 )
             else:
-                q = self.q_concat_buffer[: ql_nope.shape[0]]
-                if q_pe.shape[-1] == 0:
-                    q.copy_(ql_nope)
-                elif q.dtype == torch.float16:
-                    torch.cat((ql_nope, q_pe), dim=-1, out=q)
-                else:
-                    ops.concat_mla_q(ql_nope, q_pe, q)
+                q = self._concat_mqa_q(q)
 
         num_actual_toks = q.shape[0]
 
@@ -1954,12 +2069,24 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                 packed, indptr = precomputed_dcp_topk
                 compact = True
             else:
-                score_only = self.dcp_scores is not None and (
+                topk_buf = dbo_token_rows(self.topk_indices_buffer)
+                dcp_scores_buf = (
+                    dbo_token_rows(self.dcp_scores)
+                    if self.dcp_scores is not None
+                    else None
+                )
+                ubatch_id = dbo_current_ubatch_id()
+                prefill_score_state = (
+                    self._dcp_scores_prefill_state[ubatch_id]
+                    if self._dcp_scores_prefill_state is not None
+                    and ubatch_id < len(self._dcp_scores_prefill_state)
+                    else False
+                )
+                score_only = dcp_scores_buf is not None and (
                     not attn_metadata.num_prefills
                     or (
-                        self._dcp_scores_prefill_state is not None
-                        and self._dcp_scores_prefill_state[0]
-                        and num_actual_toks <= self.dcp_scores.shape[0]
+                        prefill_score_state
+                        and num_actual_toks <= dcp_scores_buf.shape[0]
                     )
                 )
                 if score_only:
@@ -1969,7 +2096,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                     )
                     packed, indptr = merge_dcp_scores(
                         scores,
-                        self.topk_indices_buffer[:num_actual_toks],
+                        topk_buf[:num_actual_toks],
                         attn_metadata.block_table,
                         self.dcp_rank,
                         self.dcp_world_size,
@@ -1985,7 +2112,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                     indices = triton_filter_and_convert_dcp_index(
                         attn_metadata.req_id_per_token[:num_actual_toks],
                         attn_metadata.block_table,
-                        self.topk_indices_buffer[:num_actual_toks],
+                        topk_buf[:num_actual_toks],
                         self.dcp_world_size,
                         self.dcp_rank,
                         attn_metadata.cp_kv_cache_interleave_size,
@@ -2026,7 +2153,9 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
             assert self.topk_indices_buffer is not None
             topk_start = attn_metadata.topk_start
             topk_indices = fit_kpool_indices_to_aiter(
-                self.topk_indices_buffer[topk_start : topk_start + num_actual_toks],
+                dbo_token_rows(self.topk_indices_buffer)[
+                    topk_start : topk_start + num_actual_toks
+                ],
                 attn_metadata.topk_tokens,
             )
 

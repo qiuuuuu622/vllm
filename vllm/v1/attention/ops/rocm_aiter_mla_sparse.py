@@ -13,10 +13,21 @@ import torch.nn.functional as F
 import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CUDAGraphMode, get_current_vllm_config
-from vllm.distributed import get_tp_group
+from vllm.distributed import get_dcp_group, get_tp_group
 from vllm.distributed.parallel_state import get_pcp_group
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
+from vllm.model_executor.kernels.attention.dsa.dcp_indexer_kv_gather import (
+    DCP_INDEXER_GATHER_ROW_GROUP,
+    deinterleave_indexer_kv,
+    get_indexer_dcp_gather_workspace,
+    indexer_kv_row_layout,
+    pack_local_indexer_kv,
+)
+from vllm.model_executor.kernels.attention.dsa.dcp_topk_wire import (
+    all_gather_topk_indices,
+    dcp_all_gather_into,
+)
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import (
@@ -31,6 +42,11 @@ from vllm.v1.attention.backends.mla.indexer import (
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
 from vllm.v1.attention.ops.mxfp4_mla.read import load_mxfp4_rows
 from vllm.v1.attention.ops.pcp import maybe_gather_indexer_k
+from vllm.v1.worker.ubatching import (
+    dbo_current_ubatch_id,
+    dbo_enabled,
+    dbo_yield_count,
+)
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if current_platform.is_rocm():
@@ -1452,6 +1468,139 @@ def rocm_aiter_sparse_attn_indexer_fake(
 
 
 @eager_break_during_capture
+def _run_rocm_dcp_kv_gathered_prefill_chunk(
+    *,
+    chunk,
+    kv_cache: torch.Tensor,
+    k_fp8_full: torch.Tensor,
+    k_scale_full: torch.Tensor,
+    q_slice: torch.Tensor,
+    weights_slice: torch.Tensor,
+    topk_indices: torch.Tensor,
+    quant_block_size: int,
+    topk_tokens: int,
+    head_dim: int,
+    max_model_len: int,
+    dcp_world_size: int,
+    compress_ratio: int,
+    k_gathered_at: int | None,
+) -> int | None:
+    """Pure-prefill ROCm DCP 2a-shard: KV all-gather + M/W sharded scoring."""
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    kv_gather = chunk.dcp_kv_gather
+    assert kv_gather is not None
+    num_rows = q_slice.shape[0]
+    if chunk.total_seq_lens == 0 or num_rows == 0:
+        topk_indices.fill_(-1)
+        return k_gathered_at
+
+    dcp_group = get_dcp_group()
+    val_bytes, scale_bytes, row_bytes = indexer_kv_row_layout(
+        head_dim, quant_block_size, False
+    )
+    k_fp8 = k_fp8_full[: chunk.total_seq_lens]
+    k_scale = k_scale_full[: chunk.total_seq_lens]
+
+    if not chunk.skip_kv_gather or k_gathered_at != dbo_yield_count():
+        ws = get_indexer_dcp_gather_workspace(
+            dcp_group,
+            kv_gather.shard_rows,
+            row_bytes,
+            2 if dbo_enabled() else 1,
+            q_slice.device,
+        )
+        shard, gathered = ws.get_slot(dbo_current_ubatch_id(), kv_gather.shard_rows)
+        assert chunk.local_cu_seq_lens is not None
+        pack_local_indexer_kv(
+            kv_cache,
+            shard,
+            chunk.block_table,
+            chunk.local_cu_seq_lens,
+            kv_gather.shard_req_starts,
+            kv_gather.num_shard_rows,
+            val_bytes,
+            scale_bytes,
+        )
+        wire_rows = kv_gather.shard_rows // DCP_INDEXER_GATHER_ROW_GROUP
+        wire_cols = row_bytes * DCP_INDEXER_GATHER_ROW_GROUP
+        dcp_all_gather_into(
+            dcp_group,
+            gathered.view(dcp_world_size * wire_rows, wire_cols),
+            shard.view(wire_rows, wire_cols),
+            use_handoff=True,
+        )
+        deinterleave_indexer_kv(
+            gathered,
+            k_fp8,
+            k_scale,
+            chunk.cu_seq_lens,
+            kv_gather.shard_req_starts,
+            chunk.total_seq_lens,
+            kv_gather.shard_rows,
+            dcp_world_size,
+            kv_gather.cp_interleave,
+            val_bytes,
+            scale_bytes,
+        )
+        k_gathered_at = dbo_yield_count()
+
+    local_topk = torch.empty(
+        (kv_gather.shard_q_rows, topk_tokens),
+        dtype=torch.int32,
+        device=q_slice.device,
+    )
+    local_m = kv_gather.local_q_end - kv_gather.local_q_start
+    if local_m < kv_gather.shard_q_rows:
+        local_topk[local_m:].fill_(-1)
+
+    max_global_k = chunk.max_global_seqlen_k or chunk.max_seqlen_k
+    if local_m > 0:
+        logits = rocm_fp8_mqa_logits(
+            q_slice[kv_gather.local_q_start : kv_gather.local_q_end],
+            (k_fp8, k_scale.view(torch.float32)),
+            weights_slice[kv_gather.local_q_start : kv_gather.local_q_end],
+            kv_gather.local_cu_seqlen_ks,
+            kv_gather.local_cu_seqlen_ke,
+        )
+        local_topk_valid = local_topk[:local_m]
+        if rocm_aiter_ops.is_indexer_top_k_supported(
+            is_prefill=True,
+            compress_ratio=compress_ratio,
+            num_rows=local_m,
+            max_valid_seq_len=max_global_k,
+            topk_tokens=topk_tokens,
+        ):
+            _launch_aiter_top_k_per_row_prefill(
+                logits,
+                kv_gather.local_cu_seqlen_ks,
+                kv_gather.local_cu_seqlen_ke,
+                local_topk_valid,
+                topk_tokens,
+            )
+        else:
+            torch.ops._C.top_k_per_row_prefill(
+                logits,
+                kv_gather.local_cu_seqlen_ks,
+                kv_gather.local_cu_seqlen_ke,
+                local_topk_valid,
+                local_m,
+                logits.stride(0),
+                logits.stride(1),
+                topk_tokens,
+            )
+
+    wire_positions = max(1, min(max_model_len, max_global_k))
+    all_gather_topk_indices(
+        local_topk,
+        topk_indices,
+        wire_positions,
+        dcp_group,
+        use_handoff=True,
+    )
+    return k_gathered_at
+
+
 def _rocm_aiter_sparse_attn_indexer_impl(
     hidden_states: torch.Tensor,
     k_cache_prefix: LayerNameType,
@@ -1586,6 +1735,10 @@ def _rocm_aiter_sparse_attn_indexer_impl(
             or (
                 layer_attn_metadata.prefill is not None
                 and layer_attn_metadata.prefill.shardq_gather_indices is None
+                and not any(
+                    c.dcp_kv_gather is not None
+                    for c in layer_attn_metadata.prefill.chunks
+                )
             )
         )
         and hidden_states.shape[0] <= dcp_scores_buffer.shape[0]
@@ -1642,7 +1795,32 @@ def _rocm_aiter_sparse_attn_indexer_impl(
         prefill_q, prefill_weights = q_fp8, weights
         if (indices := prefill_metadata.shardq_gather_indices) is not None:
             prefill_q, prefill_weights = q_fp8[indices], weights[indices]
+        k_gathered_at: int | None = None
         for chunk in prefill_metadata.chunks:
+            if chunk.dcp_kv_gather is not None and candidate_blocks is None:
+                assert resolved_cache_layout == "NORMAL", (
+                    "ROCm DCP indexer KV all-gather requires block-flat "
+                    f"cache_layout='NORMAL', got {resolved_cache_layout!r}"
+                )
+                k_gathered_at = _run_rocm_dcp_kv_gathered_prefill_chunk(
+                    chunk=chunk,
+                    kv_cache=kv_cache,
+                    k_fp8_full=k_fp8_full,
+                    k_scale_full=k_scale_full,
+                    q_slice=prefill_q[chunk.token_start : chunk.token_end],
+                    weights_slice=prefill_weights[chunk.token_start : chunk.token_end],
+                    topk_indices=topk_indices_buffer[
+                        chunk.token_start : chunk.token_end, :topk_tokens
+                    ],
+                    quant_block_size=quant_block_size,
+                    topk_tokens=topk_tokens,
+                    head_dim=head_dim,
+                    max_model_len=max_model_len,
+                    dcp_world_size=dcp_world_size,
+                    compress_ratio=compress_ratio,
+                    k_gathered_at=k_gathered_at,
+                )
+                continue
             local_length = chunk.total_seq_lens
             cu_lens, token_to_seq = chunk.cu_seq_lens, chunk.token_to_seq
             if dcp_world_size > 1:

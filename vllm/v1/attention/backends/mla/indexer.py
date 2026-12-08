@@ -17,6 +17,7 @@ from vllm.model_executor.kernels.attention.dsa.dcp_indexer_kv_gather import (
     DCPIndexerKVGatherMetadata,
     dcp_indexer_gather_shard_rows,
     get_indexer_dcp_gather_workspace,
+    indexer_head_dim_from_config,
     indexer_kv_row_layout,
 )
 from vllm.model_executor.kernels.attention.dsa.fused_mqa_topk import (
@@ -1229,10 +1230,9 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             self.dcp_world_size > 1
             and not self.use_pcp
             and not self.use_shardq
-            and current_platform.is_cuda()
             and self.device.type == "cuda"
             and not is_kpool
-            and type(self) is DeepseekV32IndexerMetadataBuilder
+            and self._supports_dcp_kv_gather()
         )
         self.dcp_kv_gather_max_shard_rows = (
             dcp_indexer_gather_shard_rows(self.vllm_config, self.compress_ratio)
@@ -1252,7 +1252,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             )
         )
         if self.dcp_kv_gather_eligible and cfg is not None:
-            head_dim = getattr(cfg, "index_head_dim", 0)
+            head_dim = indexer_head_dim_from_config(cfg)
             if head_dim > 0:
                 _, _, row_bytes = indexer_kv_row_layout(
                     head_dim, head_dim, self.indexer_uses_fp4
@@ -1628,6 +1628,14 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             )
             for request_slice, query_slice in chunk_specs
         ]
+
+    def _supports_dcp_kv_gather(self) -> bool:
+        """Whether this builder's cache layout supports pure-prefill DCP KV
+        all-gather (`PackLocalIndexerKVKernel` requires block-flat rows)."""
+        return (
+            current_platform.is_cuda()
+            and type(self) is DeepseekV32IndexerMetadataBuilder
+        )
 
     def _prefill_split_seq_lens(self, seq_lens_cpu: torch.Tensor) -> torch.Tensor:
         """Per-request KV lengths the prefill chunker budgets logits with;

@@ -54,6 +54,11 @@ from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     indexer_k_quant_and_cache_triton,
     rocm_fp8_paged_mqa_logits,
 )
+from vllm.v1.worker.ubatching import (
+    dbo_current_ubatch_id,
+    dbo_handoff_slot,
+    dbo_token_rows,
+)
 
 from .ops.fp4_indexer import decode_layout, decode_tile_size, score_paged, store_keys
 from .ops.fp4_indexer_prefill import prefill_chunks, prefill_workspace_bytes
@@ -232,12 +237,20 @@ def _can_use_dcp_prefill_scores(
     m: DeepseekV32IndexerMetadata | None,
     num_tokens: int,
     scores: torch.Tensor | None,
+    mla_metadata: object = None,
 ) -> bool:
     if m is None or scores is None or not m.num_prefills:
         return False
     if getattr(m, "use_pcp", False) or num_tokens > scores.shape[0]:
         return False
-    return m.prefill is None or m.prefill.shardq_gather_indices is None
+    if getattr(mla_metadata, "dcp_prefill_gather", None) is not None:
+        return False
+    if m.prefill is not None and (
+        m.prefill.shardq_gather_indices is not None
+        or any(chunk.dcp_kv_gather is not None for chunk in m.prefill.chunks)
+    ):
+        return False
+    return True
 
 
 @eager_break_during_capture
@@ -255,11 +268,17 @@ def _indexer(
     rank: int,
     world: int,
     interleave: int,
+    mla_prefix: str = "",
 ) -> None:
     metadata = get_forward_context().attn_metadata
     m = (
         cast(DeepseekV32IndexerMetadata, metadata[prefix])
         if isinstance(metadata, dict)
+        else None
+    )
+    mla_m = (
+        metadata.get(mla_prefix)
+        if mla_prefix and isinstance(metadata, dict)
         else None
     )
     if m is None or m.num_prefills:
@@ -282,7 +301,7 @@ def _indexer(
             dcp_world_size=world,
             cp_interleave=interleave,
             dcp_scores_buffer=scores
-            if _can_use_dcp_prefill_scores(m, hidden.shape[0], scores)
+            if _can_use_dcp_prefill_scores(m, hidden.shape[0], scores, mla_m)
             else None,
         )
         return
@@ -342,6 +361,7 @@ def _fake(
     rank: int,
     world: int,
     interleave: int,
+    mla_prefix: str = "",
 ) -> None:
     pass
 
@@ -596,8 +616,11 @@ class KimiK3DSAIndexer(nn.Module):
         self.max_model_len = vllm_config.model_config.max_model_len
         self.max_total_seq_len = v32_indexer.get_max_prefill_buffer_size(vllm_config)
         self.topk_indices_buffer = topk_indices_buffer
+        self._mla_layer_name: str = ""
         self.dcp_scores = None
-        self.dcp_scores_prefill_state: list[bool] = [False]
+        self.dcp_scores_prefill_state: list[bool] = [False] * (
+            2 if vllm_config.parallel_config.use_ubatching else 1
+        )
         if vllm_config.parallel_config.decode_context_parallel_size > 1:
             assert topk_indices_buffer is not None
             if dcp_scores_buffer is not None:
@@ -694,22 +717,26 @@ class KimiK3DSAIndexer(nn.Module):
             index_k = self.k_index_norm(self.wk_index(hidden_states)[0])
             index_v = self.wv_index(hidden_states)[0]
         if self.use_fp4:
-            self.dcp_scores_prefill_state[0] = False
+            self.dcp_scores_prefill_state[dbo_current_ubatch_id()] = False
             dcp = get_dcp_group()
-            torch.ops.vllm.kimi_fp4_indexer(
-                index_q,
-                index_k,
-                index_v,
-                self.k_cache.kv_cache,
-                self.topk_indices_buffer,
-                self.k_cache.prefix,
-                self.max_model_len,
-                dcp.rank_in_group,
-                dcp.world_size,
-                self.cp_interleave,
-                self.indexer_weight_scale * self.index_softmax_scale,
-                self.dcp_scores,
-            )
+            assert self.topk_indices_buffer is not None
+            with dbo_handoff_slot(dcp.world_size > 1):
+                torch.ops.vllm.kimi_fp4_indexer(
+                    index_q,
+                    index_k,
+                    index_v,
+                    self.k_cache.kv_cache,
+                    dbo_token_rows(self.topk_indices_buffer),
+                    self.k_cache.prefix,
+                    self.max_model_len,
+                    dcp.rank_in_group,
+                    dcp.world_size,
+                    self.cp_interleave,
+                    self.indexer_weight_scale * self.index_softmax_scale,
+                    dbo_token_rows(self.dcp_scores)
+                    if self.dcp_scores is not None
+                    else None,
+                )
             return self.topk_indices_buffer
         q_fp8, weights = self._quantize_index_q_and_weights(index_q, index_v)
         # Under a dummy run kv_cache is an empty placeholder and the op takes
@@ -717,30 +744,41 @@ class KimiK3DSAIndexer(nn.Module):
         indexer_op = self.indexer_op
         assert indexer_op is not None
         if self.dcp_scores is not None:
+            assert self.topk_indices_buffer is not None
             metadata = get_forward_context().attn_metadata
             layer_m = (
                 cast(DeepseekV32IndexerMetadata, metadata.get(self.k_cache.prefix))
                 if isinstance(metadata, dict)
                 else None
             )
-            self.dcp_scores_prefill_state[0] = _can_use_dcp_prefill_scores(
-                layer_m, hidden_states.shape[0], self.dcp_scores
+            mla_m = (
+                metadata.get(self._mla_layer_name)
+                if self._mla_layer_name and isinstance(metadata, dict)
+                else None
             )
-            torch.ops.vllm.kimi_dcp_score_indexer(
-                hidden_states,
-                q_fp8,
-                index_k,
-                weights,
-                self.k_cache.kv_cache,
-                self.topk_indices_buffer,
-                self.dcp_scores,
-                self.k_cache.prefix,
-                self.max_model_len,
-                self.max_total_seq_len,
-                indexer_op.dcp_rank,
-                indexer_op.dcp_world_size,
-                indexer_op._parallel_config.cp_kv_cache_interleave_size,
+            scores = dbo_token_rows(self.dcp_scores)
+            self.dcp_scores_prefill_state[dbo_current_ubatch_id()] = (
+                _can_use_dcp_prefill_scores(
+                    layer_m, hidden_states.shape[0], scores, mla_m
+                )
             )
+            with dbo_handoff_slot(indexer_op.dcp_world_size > 1):
+                torch.ops.vllm.kimi_dcp_score_indexer(
+                    hidden_states,
+                    q_fp8,
+                    index_k,
+                    weights,
+                    self.k_cache.kv_cache,
+                    dbo_token_rows(self.topk_indices_buffer),
+                    scores,
+                    self.k_cache.prefix,
+                    self.max_model_len,
+                    self.max_total_seq_len,
+                    indexer_op.dcp_rank,
+                    indexer_op.dcp_world_size,
+                    indexer_op._parallel_config.cp_kv_cache_interleave_size,
+                    self._mla_layer_name,
+                )
             return self.topk_indices_buffer
         return indexer_op.forward_hip(hidden_states, q_fp8, index_k, weights)
 
@@ -1238,6 +1276,7 @@ class KimiK3DSAAttention(nn.Module):
             quant_config,
             prefix,
         )
+        self.dsa_indexer._mla_layer_name = self.mla_attn.mla_attn.layer_name
 
     def get_input_quant_key(self) -> None:
         # The generic MLA wrapper also feeds these activations to the gate.
