@@ -43,7 +43,7 @@ from vllm.model_executor.offloader.base import get_offloader
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
-from vllm.utils.torch_utils import current_stream
+from vllm.utils.torch_utils import aux_stream, current_stream
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.hisparse.binding import unbind_hisparse_caches
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -558,6 +558,12 @@ class CudaGraphManager:
             self.configure_warmup_breakpoints(model=model, breakpoints=breakpoints)
         with graph_capture(self.device, stream) as context, ExitStack() as stack:
             self.capture_stream = context.stream
+            streams_to_prepare: list[torch.cuda.Stream] = [context.stream]
+            if (aux := aux_stream()) is not None:
+                streams_to_prepare.append(aux)
+            current_platform.prepare_cudagraph_streams(
+                self.device, tuple(streams_to_prepare)
+            )
             if self.ubatch_runner is not None:
                 # Join parked threads on failure to avoid blocking later captures.
                 stack.callback(self.ubatch_runner.abort_pending_run)

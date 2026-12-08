@@ -408,6 +408,8 @@ def get_dcp_scores_overlap_state(
     if state is None:
         stream_a = torch.cuda.Stream(device=device)
         stream_b = torch.cuda.Stream(device=device)
+        if not torch.cuda.is_current_stream_capturing():
+            current_platform.prepare_cudagraph_streams(device, (stream_a, stream_b))
         ev_fork = torch.cuda.Event()
         ev_q_ready = torch.cuda.Event()
         ev_scores_ready = torch.cuda.Event()
@@ -1858,11 +1860,26 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         )
         return output
 
+    def cudagraph_pre_capture_key(self) -> str:
+        return "rocm_aiter_mla_sparse_dcp_overlap"
+
+    def prepare_for_cudagraph_capture(
+        self,
+        num_tokens: int,
+        attn_metadata: Any,
+    ) -> None:
+        if self.dcp_world_size > 1 and self.dcp_scores is not None:
+            dev = self.dcp_scores.device
+            get_dcp_scores_overlap_state(dev, torch.cuda.current_stream(dev))
+
     def can_overlap_dcp_scores(
         self,
         attn_metadata: ROCMAiterMLASparseMetadata,
         num_actual_toks: int,
     ) -> bool:
+        ms_state = getattr(self, "_dsa_ms_state", None)
+        if ms_state is not None and ms_state.pending is not None:
+            return False
         if (
             self.use_hisparse
             or self.dcp_world_size <= 1
@@ -1881,7 +1898,11 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
             and ubatch_id < len(self._dcp_scores_prefill_state)
             else False
         )
-        return not attn_metadata.num_prefills or prefill_score_state
+        can = not attn_metadata.num_prefills or prefill_score_state
+        if can and not torch.cuda.is_current_stream_capturing():
+            dev = dcp_scores_buf.device
+            get_dcp_scores_overlap_state(dev, torch.cuda.current_stream(dev))
+        return can
 
     def get_dcp_scores_overlap_state(
         self,

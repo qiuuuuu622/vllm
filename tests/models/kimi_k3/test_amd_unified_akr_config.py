@@ -83,3 +83,52 @@ def test_flydsl_swa_gqa_backend_registered() -> None:
     assert entry.get_path() == (
         "vllm.models.kimi_k3.amd.flydsl_swa_gqa_attn.KimiK3FlyDSLSwaGqaBackend"
     )
+
+
+def test_rocm_cudagraph_warmup_breakpoints_and_stream_hook() -> None:
+    from vllm.models.kimi_k3.amd.dsa import KimiK3DSAAttention
+    from vllm.models.kimi_k3.amd.linear import KimiMoE
+    from vllm.platforms.interface import Platform
+    from vllm.platforms.rocm import RocmPlatform
+    from vllm.v1.worker.gpu.cudagraph_regimes import (
+        CudagraphPreCapturePlanner,
+        DispatchBreakpointProvider,
+    )
+
+    dummy_moe = SimpleNamespace(_akr_state=None)
+    moe_bps = KimiMoE.cudagraph_warmup_breakpoints(dummy_moe)  # type: ignore[arg-type]
+    assert 64 in moe_bps
+    assert 160 in moe_bps
+    assert 192 in moe_bps
+    assert KimiMoE.cudagraph_pre_capture_key(dummy_moe) == "kimi_k3_akr_moe"  # type: ignore[arg-type]
+    assert issubclass(KimiMoE, DispatchBreakpointProvider)
+    assert issubclass(KimiMoE, CudagraphPreCapturePlanner)
+
+    dummy_dsa = SimpleNamespace()
+    dsa_bps = KimiK3DSAAttention.cudagraph_warmup_breakpoints(dummy_dsa)  # type: ignore[arg-type]
+    assert dsa_bps == (42, 85, 128, 215, 256)
+    assert issubclass(KimiK3DSAAttention, DispatchBreakpointProvider)
+
+    assert Platform.prepare_cudagraph_streams(torch.device("cpu"), ()) is None
+    assert RocmPlatform.prepare_cudagraph_streams(torch.device("cpu"), ()) is None
+
+
+def test_rocm_sparse_mla_skips_dcp_overlap_when_dsa_multistream_pending() -> None:
+    from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
+        ROCMAiterMLASparseImpl,
+    )
+    from vllm.v1.worker.gpu.cudagraph_regimes import CudagraphPreCapturePlanner
+
+    assert issubclass(ROCMAiterMLASparseImpl, CudagraphPreCapturePlanner)
+    fake_impl = SimpleNamespace(
+        _dsa_ms_state=SimpleNamespace(pending=(object(), object(), 16)),
+        use_hisparse=False,
+        dcp_world_size=8,
+        topk_indices_buffer=torch.zeros(32, 16, dtype=torch.int32),
+        dcp_scores=torch.zeros(32, 16, dtype=torch.float32),
+        _dcp_scores_prefill_state=None,
+    )
+    fake_md = SimpleNamespace(num_prefills=0)
+    assert (
+        ROCMAiterMLASparseImpl.can_overlap_dcp_scores(fake_impl, fake_md, 16) is False  # type: ignore[arg-type]
+    )

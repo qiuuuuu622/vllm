@@ -2136,6 +2136,15 @@ class KimiK3DSAAttention(nn.Module):
         mla_inner._akr_post_load = functools.partial(_akr_post_load, self.mla_attn)
         self.dsa_indexer._mla_layer_name = self.mla_attn.mla_attn.layer_name
 
+    def cudagraph_warmup_breakpoints(self) -> tuple[int, ...]:
+        """Dispatch cutoffs across akr_dsa / FlyDSL sparse MLA row bands."""
+        pts: set[int] = {akr_dsa.MAX_ROWS_SPARSE}
+        for lo, hi in akr_dsa.FLYDSL_SPARSE_ROWS:
+            if lo > 1:
+                pts.add(lo - 1)
+            pts.add(hi)
+        return tuple(sorted(pts))
+
     def get_input_quant_key(self) -> None:
         # The generic MLA wrapper also feeds these activations to the gate.
         return None

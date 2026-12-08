@@ -1692,6 +1692,16 @@ class Platform:
         return
 
     @classmethod
+    def prepare_cudagraph_streams(
+        cls,
+        device: torch.device,
+        streams: tuple[torch.cuda.Stream, ...],
+    ) -> None:
+        """Set up per-stream library state before CUDA graph capture forks
+        across `streams`."""
+        return
+
+    @classmethod
     def supports_mx(cls) -> bool:
         """Returns whether the current platform supports MX types."""
         return False

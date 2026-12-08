@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Any, cast
 
 import torch
@@ -92,7 +92,10 @@ from vllm.models.kimi_k3.amd.kda import KimiK3DeltaAttention
 from vllm.models.kimi_k3.amd.latent_moe_runner import ROCmLatentMoERunner
 from vllm.models.kimi_k3.amd.mla import KimiK3MultiHeadLatentAttentionWrapper
 from vllm.models.kimi_k3.amd.ops.attn_res import attn_res
-from vllm.models.kimi_k3.amd.ops.merged_front_gemm import merged_front_fp32_gemm
+from vllm.models.kimi_k3.amd.ops.merged_front_gemm import (
+    MERGED_FRONT_FLYDSL_MAX_TOKENS,
+    merged_front_fp32_gemm,
+)
 from vllm.models.kimi_k3.amd.specialized_decode.hooks import SpecializedDecodeMixin
 from vllm.models.kimi_k3.amd.specialized_decode.runtime import (
     specialized_decode_config,
@@ -625,6 +628,27 @@ class KimiMoE(nn.Module):
             tuple[torch.Tensor, torch.Tensor],
             runner._forward_impl(routed_input, router_logits, shared_input),
         )
+
+    def cudagraph_warmup_breakpoints(self) -> tuple[int, ...]:
+        """Dispatch cutoffs for FULL CUDA graph warmup deduplication."""
+        pts = [
+            akr_moe.max_rows(),
+            akr_moe.SLOT_FOLD_MAX_M,
+            MERGED_FRONT_FLYDSL_MAX_TOKENS,
+            envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD,
+        ]
+        return tuple(p for p in pts if p > 0)
+
+    def cudagraph_pre_capture_key(self) -> str:
+        return "kimi_k3_akr_moe"
+
+    def prepare_for_cudagraph_capture(
+        self,
+        num_tokens: int,
+        attn_metadata: Mapping[str, Any] | None,
+    ) -> None:
+        if self._akr_state is not None:
+            akr_moe.prewarm_for_tokens(self, num_tokens)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         num_tokens, hidden_size = hidden_states.shape

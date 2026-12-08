@@ -474,6 +474,58 @@ def swap_stream_workspaces(dev: int, a: int, b: int) -> None:
     _gemm().latent_down_swap_stream_workspaces(dev, a, b)
 
 
+def _prewarm_one(moe, m: int, dev: torch.device) -> None:
+    st = getattr(moe, "_akr_state", None)
+    if st is None:
+        return
+    runner = moe.experts
+    lib, gl = _moe(), _gemm()
+    n_experts = moe.gate.weight.shape[0]
+    x = torch.zeros(m, st.hidden, dtype=torch.bfloat16, device=dev)
+    aux = _aux(moe, m, dev, st.topk)
+    if st.router_ok:
+        lib.router_sigmoid_bias_topk(
+            x,
+            moe.gate.weight.data,
+            moe.gate.e_score_correction_bias.data,
+            1.0,
+            topk=st.topk,
+            shuffled=False,
+            aux=aux,
+        )
+        sort = lib.moe_sort_from_aux(aux, weights=st.weights)
+    else:
+        ids = (torch.arange(m * st.topk, device=dev, dtype=torch.int32) % n_experts).view(
+            m, st.topk
+        )
+        sort = lib.moe_sort(
+            ids,
+            torch.full((m, st.topk), 1.0 / st.topk, device=dev),
+            weights=st.weights,
+        )
+    if st.down_ok:
+        codes, scales = gl.bf16_latent_down_mxfp4_quant(
+            x, runner.routed_input_transform.weight.data, shuffled=False
+        )
+    else:
+        codes, scales = lib.quantize_moe_activations(
+            torch.zeros(m, moe.moe_hidden_size, dtype=torch.bfloat16, device=dev),
+            weights=st.weights,
+        )
+    fold = st.tail_ok and akr_switch.on("SLOT_FOLD") and m <= SLOT_FOLD_MAX_M
+    lib.mxfp4_moe_experts(codes, scales, st.weights, sort, reduce=not fold)
+
+
+def prewarm_for_tokens(moe, num_tokens: int) -> None:
+    """Ensure per-M router aux buffers exist eagerly before FULL capture."""
+    if getattr(moe, "_akr_state", None) is None or not (1 <= num_tokens <= max_rows()):
+        return
+    dev = torch.device("cuda", torch.accelerator.current_device_index())
+    if (dev.index, num_tokens) in _AUX:
+        return
+    _prewarm_one(moe, num_tokens, dev)
+
+
 def prewarm_capture_stream(moe) -> None:
     """One eager call of the stream-keyed kernels on the CURRENT stream.
 
@@ -483,12 +535,9 @@ def prewarm_capture_stream(moe) -> None:
     once on the graph-capture stream when `graph_capture` is entered
     (akr_runtime.install_capture_hook); the weights are the layer's own, the inputs
     zeros."""
-    st = getattr(moe, "_akr_state", None)
-    if st is None:
+    if getattr(moe, "_akr_state", None) is None:
         return
-    runner = moe.experts
     dev = torch.device("cuda", torch.accelerator.current_device_index())
-    lib, gl = _moe(), _gemm()
     from vllm.config import get_current_vllm_config_or_none
 
     cfg = get_current_vllm_config_or_none()
@@ -498,41 +547,8 @@ def prewarm_capture_stream(moe) -> None:
         if 1 <= m <= MAX_M
     ]
     sizes = sorted(set(sizes) | {16, MAX_M})
-    n_experts = moe.gate.weight.shape[0]
     for m in sizes:
-        x = torch.zeros(m, st.hidden, dtype=torch.bfloat16, device=dev)
-        aux = _aux(moe, m, dev, st.topk)
-        if st.router_ok:
-            lib.router_sigmoid_bias_topk(
-                x,
-                moe.gate.weight.data,
-                moe.gate.e_score_correction_bias.data,
-                1.0,
-                topk=st.topk,
-                shuffled=False,
-                aux=aux,
-            )
-            sort = lib.moe_sort_from_aux(aux, weights=st.weights)
-        else:
-            ids = (
-                torch.arange(m * st.topk, device=dev, dtype=torch.int32) % n_experts
-            ).view(m, st.topk)
-            sort = lib.moe_sort(
-                ids,
-                torch.full((m, st.topk), 1.0 / st.topk, device=dev),
-                weights=st.weights,
-            )
-        if st.down_ok:
-            codes, scales = gl.bf16_latent_down_mxfp4_quant(
-                x, runner.routed_input_transform.weight.data, shuffled=False
-            )
-        else:
-            codes, scales = lib.quantize_moe_activations(
-                torch.zeros(m, moe.moe_hidden_size, dtype=torch.bfloat16, device=dev),
-                weights=st.weights,
-            )
-        fold = st.tail_ok and akr_switch.on("SLOT_FOLD") and m <= SLOT_FOLD_MAX_M
-        lib.mxfp4_moe_experts(codes, scales, st.weights, sort, reduce=not fold)
+        _prewarm_one(moe, m, dev)
 
 
 def warm_tail(moe) -> None:
