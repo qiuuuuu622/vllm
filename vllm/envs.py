@@ -424,6 +424,10 @@ if TYPE_CHECKING:
     VLLM_USE_SIMPLE_KV_OFFLOAD: bool = False
     VLLM_USE_SPINLOOP_EXT: bool = False
     VLLM_SKIP_VERSION_SUFFIX: bool = False
+    VLLM_DSPARK_SUFFIX_MIN_N: int = 0
+    VLLM_DSPARK_SUFFIX_MAX_N: int = 16
+    VLLM_DSPARK_SUFFIX_MAX_WINDOW: int = 131072
+    VLLM_DSPARK_SUFFIX_SKIP_MAX_REQS: int = 0
 
 
 def get_default_cache_root():
@@ -2848,6 +2852,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_REQUEST_BODY_LOG_LEVEL": lambda: os.getenv(
         "VLLM_REQUEST_BODY_LOG_LEVEL", "DEBUG"
     ).upper(),
+    # Opt-in GPU suffix-copy hybrid overlay for DSpark speculative decoding.
+    # Set VLLM_DSPARK_SUFFIX_MIN_N >= 2 (e.g. 8) to enable. 0 disables it.
+    "VLLM_DSPARK_SUFFIX_MIN_N": lambda: int(os.getenv("VLLM_DSPARK_SUFFIX_MIN_N", "0")),
+    "VLLM_DSPARK_SUFFIX_MAX_N": lambda: int(
+        os.getenv("VLLM_DSPARK_SUFFIX_MAX_N", "16")
+    ),
+    "VLLM_DSPARK_SUFFIX_MAX_WINDOW": lambda: int(
+        os.getenv("VLLM_DSPARK_SUFFIX_MAX_WINDOW", "131072")
+    ),
+    # Max active requests eligible for the all-matched DSpark query-skip fast path.
+    # Default 0 keeps the proposal path 100% free of CPU-GPU synchronization
+    # (on fast CUDA-graphed DSpark drafters, a D2H .item() sync stalls async MRV2
+    # pipelining by ~1 ms/step, outweighing the skipped query forward).
+    "VLLM_DSPARK_SUFFIX_SKIP_MAX_REQS": lambda: int(
+        os.getenv("VLLM_DSPARK_SUFFIX_SKIP_MAX_REQS", "0")
+    ),
 }
 
 
@@ -3081,6 +3101,10 @@ def compile_factors() -> dict[str, object]:
         "VLLM_ENABLE_CUDAGRAPH_GC",
         "VLLM_GPU_SYNC_CHECK",
         "VLLM_FASTSAFETENSORS_QUEUE_SIZE",
+        "VLLM_DSPARK_SUFFIX_MIN_N",
+        "VLLM_DSPARK_SUFFIX_MAX_N",
+        "VLLM_DSPARK_SUFFIX_MAX_WINDOW",
+        "VLLM_DSPARK_SUFFIX_SKIP_MAX_REQS",
     }
 
     from vllm.config.utils import normalize_value
