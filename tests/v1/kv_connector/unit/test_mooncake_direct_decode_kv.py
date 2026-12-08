@@ -768,6 +768,9 @@ class TestMultiConnectorDirectDecodeBypass:
 
 class _StubWorkerConnector(KVConnectorBase_V1, SupportsHMA):
     def __init__(self):
+        self._kv_transfer_config = KVTransferConfig(
+            kv_connector="ExampleConnector", kv_role="kv_consumer"
+        )
         self._results_queue: list[KVConnectorTransferResults] = []
 
     @property
