@@ -206,10 +206,12 @@ def test_rocm_aiter_fused_ar_rms_impl_respects_prefers_unfused_lamport(
         unfused_calls.append((tuple(inp.shape), gemma_norm))
         return inp, res
 
+    def _fake_fused(inp, res, _w, _eps, **kw):
+        fused_calls.append((tuple(inp.shape), kw["use_1stage"]))
+        return inp, res
+
     ca_prefer = _fake_aiter_ar(is_gfx950=True, world_size=8, lamport_enabled=True)
-    ca_prefer._impl.custom_fused_ar_rms = lambda inp, res, w, eps, **kw: (
-        fused_calls.append((tuple(inp.shape), kw["use_1stage"])) or (inp, res)
-    )
+    ca_prefer._impl.custom_fused_ar_rms = _fake_fused
     monkeypatch.setattr(aiter_ops_mod, "_unfused_allreduce_rmsnorm", _fake_unfused)
     monkeypatch.setattr(rocm_aiter_ops, "get_aiter_allreduce", lambda: ca_prefer)
 
