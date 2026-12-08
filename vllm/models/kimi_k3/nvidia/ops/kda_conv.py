@@ -2,18 +2,18 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """KDA prefill short convolution over the packed Q|K|V projection in one launch.
 
-The stock prefill runs `causal_conv1d_fn` once per Q, K and V. Each call first
-casts the row-strided bf16 slice of the in_proj output to a dense FP32 copy (the
-conv state dtype), convolves it into an FP32 output and casts that back to bf16:
-per layer and rank at a 16K chunk that is 3 x (76 + 52 + 19) us, of which only
-the convolution reads and writes the data the layer needs.
+The stock prefill runs `causal_conv1d_fn` once per Q, K and V. Each call
+casts the row-strided slice of the in_proj output to the conv state dtype,
+convolves it with FP32 weights and FP32 accumulation, and casts back to the
+input dtype: per layer and rank at a 16K chunk that is three separate launches
+over the same packed projection.
 
-This kernel reads the bf16 Q|K|V columns of the in_proj output in place, does the
-stock arithmetic in FP32 (bf16 -> FP32 is exact; same product order, FP32 weights,
-FP32 conv state, SiLU), and stores bf16 Q, K and V as three dense `(tokens, dim)`
-planes of one buffer, the layout the stock casts produce. FP32 -> bf16 rounds to
-nearest even, as the stock `.to(bfloat16)` does, so the outputs and the updated
-conv state are bit-identical to the stock path.
+This kernel reads the Q|K|V columns of the in_proj output in place, does the
+stock arithmetic in FP32 (bf16/fp16 -> FP32 is exact; same product order, FP32
+weights, FP32 or `x.dtype` conv state, SiLU), and stores Q, K and V as three
+dense `(tokens, dim)` planes of one buffer, the layout the stock calls produce.
+FP32 -> bf16/fp16 rounds to nearest even, as the stock stores and casts do, so
+the outputs and the updated conv state are bit-identical to the stock path.
 
 Programs map to (sequence, token chunk) on the device by a radix-32 search over
 `query_start_loc`, so no host-side chunk table is needed and the launch is CUDA
@@ -47,7 +47,7 @@ def _packed_causal_conv1d_fwd_kernel(
     x_ptr,  # (tokens, dim) channel-contiguous, any row stride
     w_ptr,  # (dim, 4), FP32
     bias_ptr,  # (dim,) or None
-    state_ptr,  # (cache lines, dim, >= 3), FP32
+    state_ptr,  # (cache lines, dim, >= 3), FP32 or x.dtype
     cache_indices_ptr,  # (seqs,)
     has_initial_state_ptr,  # (seqs,)
     query_start_loc_ptr,  # (seqs + 1,)
@@ -268,7 +268,7 @@ def _history_row(
             state_base + (STATE_LEN + pos) * stride_state_token,
             mask=(pos < 0) & load_init,
             other=0.0,
-        ),
+        ).to(tl.float32),
     )
 
 
@@ -286,7 +286,9 @@ def _new_state_row(
     src = seqlen - STATE_LEN + t
     return tl.where(
         src >= 0,
-        tl.load(x_row + src * stride_x_token, mask=src >= 0, other=0.0).to(tl.float32),
+        tl.load(x_row + src * stride_x_token, mask=src >= 0, other=0.0).to(
+            state_base.dtype.element_ty
+        ),
         tl.load(
             state_base + (t + seqlen) * stride_state_token,
             mask=(src < 0) & load_init,
@@ -303,14 +305,16 @@ def packed_causal_conv1d_supported(
 ) -> bool:
     """Whether `packed_causal_conv1d_fn` reproduces the stock conv bit for bit.
 
-    The stock kernel computes in the conv state dtype; with an FP32 state that is
-    FP32 for every input dtype, which this kernel does."""
+    The stock kernel casts `x` to `conv_states.dtype` and promotes inputs to
+    FP32 when multiplying by FP32 weights, accumulating in FP32. When
+    `conv_states` is FP32 or matches `x.dtype`, the cast is exact and this
+    kernel matches the stock outputs and updated conv state bit for bit."""
     return (
         x.is_cuda
         and x.dim() == 2
         and x.stride(1) == 1
         and x.dtype in (torch.bfloat16, torch.float16, torch.float32)
-        and conv_states.dtype == torch.float32
+        and conv_states.dtype in (torch.float32, x.dtype)
         and weight.dtype == torch.float32
         and weight.dim() == 2
         and weight.size(0) == x.size(1)

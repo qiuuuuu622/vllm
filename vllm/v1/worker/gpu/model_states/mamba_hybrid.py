@@ -282,7 +282,7 @@ class MambaHybridModelState(DefaultModelState):
         num_decode_draft_tokens_cpu = None
         if not for_capture and self.vllm_config.num_speculative_tokens > 0:
             accepted_batch = self._mamba_num_accepted_tokens_batch
-            if accepted_batch is None:
+            if accepted_batch is None or ubatch_idx > 0:
                 num_accepted_tokens = self.num_accepted_tokens_gpu.new_ones(num_reqs)
             else:
                 num_accepted_tokens = accepted_batch[:num_reqs]

@@ -110,6 +110,7 @@ from vllm.v1.kv_cache_interface import (
     get_kv_quant_mode,
     is_quantized_kv_cache,
 )
+from vllm.v1.worker.ubatching import dbo_enabled, dbo_handoff_slot
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.attention.mla_attention import MLACommonMetadata
@@ -559,6 +560,7 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
         if (
             self._gate_events is not None
             and hidden_states.shape[0] < _GATE_MULTI_STREAM_TOKEN_THRESHOLD
+            and not dbo_enabled("all-reduce-overlap")
         ):
             fused_qkv_a_g_proj = self.fused_qkv_a_g_proj
             assert fused_qkv_a_g_proj is not None
@@ -683,71 +685,77 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
 
         # Both the prefill and decode fused epilogues write their own cache
         # slice, so there is no separate do_kv_cache_update.
+        with dbo_handoff_slot(self.dcp_world_size > 1):
+            # ---- Prefill: fused key-concat + cache-insert + attention ----
+            if num_mha_tokens > 0:
+                self._forward_prefill_fused(
+                    q[num_mqa_tokens:],
+                    kv_c_normed[num_mqa_tokens:],
+                    k_pe[num_mqa_tokens:],
+                    rope_positions[num_mqa_tokens:]
+                    if rope_positions is not None
+                    else None,
+                    cos_sin_cache,
+                    slot_mapping[num_mqa_tokens:num_actual_toks],
+                    attn_metadata,
+                    attn_out[num_mqa_tokens:],
+                )
 
-        # ---- Prefill: fused key-concat + cache-insert + attention ----
-        if num_mha_tokens > 0:
-            self._forward_prefill_fused(
-                q[num_mqa_tokens:],
-                kv_c_normed[num_mqa_tokens:],
-                k_pe[num_mqa_tokens:],
-                rope_positions[num_mqa_tokens:] if rope_positions is not None else None,
-                cos_sin_cache,
-                slot_mapping[num_mqa_tokens:num_actual_toks],
-                attn_metadata,
-                attn_out[num_mqa_tokens:],
-            )
-
-        # ---- Decode: latent multi-query attention ----
-        if num_mqa_tokens > 0:
-            mqa_q_nope, mqa_q_pe = q[:num_mqa_tokens].split(
-                [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
-            )
-            # BMM1: absorb q_nope into latent space. (N,B,P) x (N,P,L) -> (B,N,L)
-            ql_nope = torch.bmm(mqa_q_nope.transpose(0, 1), self.W_UK_T).transpose(0, 1)
-            # Fused: concat mqa_q = [ql_nope | q_pe] and insert the decode-token
-            # latent into the paged cache (one launch, right before forward_mqa).
-            mqa_q = self._decode_concat_cache(
-                ql_nope,
-                mqa_q_pe,
-                kv_c_normed[:num_mqa_tokens],
-                k_pe[:num_mqa_tokens],
-                rope_positions[:num_mqa_tokens] if rope_positions is not None else None,
-                cos_sin_cache,
-                slot_mapping[:num_mqa_tokens],
-            )
-            if self.dcp_world_size > 1:
-                assert self.dcp_manager is not None
-                assert self.dcp_manager.query_gather is not None
-                mqa_q = self.dcp_manager.query_gather(mqa_q)
-            latent_out, lse = self.impl.forward_mqa(  # type: ignore[attr-defined]
-                mqa_q, self._attn_read_kv_cache(), attn_metadata, self
-            )
-            if self.dcp_world_size > 1:
-                assert lse is not None
-                assert self.dcp_manager is not None
-                assert attn_metadata.decode is not None
-                seq_lens = attn_metadata.decode.seq_lens
-                query_start_loc = attn_metadata.query_start_loc[
-                    : attn_metadata.num_decodes + 1
-                ]
-                if self.W_UV_dcp is not None:
-                    assert self.dcp_manager.v_up_proj_combine is not None
-                    self.dcp_manager.v_up_proj_combine(
+            # ---- Decode: latent multi-query attention ----
+            if num_mqa_tokens > 0:
+                mqa_q_nope, mqa_q_pe = q[:num_mqa_tokens].split(
+                    [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
+                )
+                # BMM1: absorb q_nope into latent space. (N,B,P) x (N,P,L) -> (B,N,L)
+                ql_nope = torch.bmm(mqa_q_nope.transpose(0, 1), self.W_UK_T).transpose(
+                    0, 1
+                )
+                # Fused: concat mqa_q = [ql_nope | q_pe] and insert the decode-token
+                # latent into the paged cache (one launch, right before forward_mqa).
+                mqa_q = self._decode_concat_cache(
+                    ql_nope,
+                    mqa_q_pe,
+                    kv_c_normed[:num_mqa_tokens],
+                    k_pe[:num_mqa_tokens],
+                    rope_positions[:num_mqa_tokens]
+                    if rope_positions is not None
+                    else None,
+                    cos_sin_cache,
+                    slot_mapping[:num_mqa_tokens],
+                )
+                if self.dcp_world_size > 1:
+                    assert self.dcp_manager is not None
+                    assert self.dcp_manager.query_gather is not None
+                    mqa_q = self.dcp_manager.query_gather(mqa_q)
+                latent_out, lse = self.impl.forward_mqa(  # type: ignore[attr-defined]
+                    mqa_q, self._attn_read_kv_cache(), attn_metadata, self
+                )
+                if self.dcp_world_size > 1:
+                    assert lse is not None
+                    assert self.dcp_manager is not None
+                    assert attn_metadata.decode is not None
+                    seq_lens = attn_metadata.decode.seq_lens
+                    query_start_loc = attn_metadata.query_start_loc[
+                        : attn_metadata.num_decodes + 1
+                    ]
+                    if self.W_UV_dcp is not None:
+                        assert self.dcp_manager.v_up_proj_combine is not None
+                        self.dcp_manager.v_up_proj_combine(
+                            latent_out,
+                            lse,
+                            self.W_UV_dcp,
+                            attn_out[:num_mqa_tokens],
+                            seq_lens=seq_lens,
+                            query_start_loc=query_start_loc,
+                        )
+                        return
+                    latent_out = self.dcp_manager.combine(
                         latent_out,
                         lse,
-                        self.W_UV_dcp,
-                        attn_out[:num_mqa_tokens],
                         seq_lens=seq_lens,
                         query_start_loc=query_start_loc,
                     )
-                    return
-                latent_out = self.dcp_manager.combine(
-                    latent_out,
-                    lse,
-                    seq_lens=seq_lens,
-                    query_start_loc=query_start_loc,
-                )
-            self._v_up_proj(latent_out, out=attn_out[:num_mqa_tokens])
+                self._v_up_proj(latent_out, out=attn_out[:num_mqa_tokens])
 
     def _decode_concat_cache(
         self,

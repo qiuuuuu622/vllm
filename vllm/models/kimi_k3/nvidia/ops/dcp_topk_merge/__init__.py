@@ -22,6 +22,7 @@ from typing import Any
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.import_utils import has_cutedsl
+from vllm.v1.worker.ubatching import dbo_enabled
 
 logger = init_logger(__name__)
 
@@ -97,7 +98,11 @@ def dcp_topk_merge_fits(num_rows: int, topk: int, local_topk: int) -> bool:
     """Whether a decode step of `num_rows` rows can take the one-round merge
     (identical on every DCP rank): it was initialized and its rescue
     workspace holds the rows. Otherwise the generic merge runs."""
-    return local_topk > 0 and num_rows <= dcp_topk_merge_max_rows(topk, local_topk)
+    return (
+        local_topk > 0
+        and not dbo_enabled()
+        and num_rows <= dcp_topk_merge_max_rows(topk, local_topk)
+    )
 
 
 def init_dcp_topk_merge(vllm_config: Any, topk: int) -> int:
@@ -122,21 +127,26 @@ def init_dcp_topk_merge(vllm_config: Any, topk: int) -> int:
 
 
 def _init_rescue(vllm_config: Any, topk: int, local_topk: int) -> int:
-    parallel_config = vllm_config.parallel_config
-    if parallel_config.use_ubatching:
-        # The rescue workspace holds one ubatch.
-        logger.info_once(
-            "DSA DCP top-k merge: generic merge (ubatching is not supported)."
-        )
-        return 0
     import torch
 
     from vllm.distributed import get_dcp_group
     from vllm.v1.attention.ops.cp_common import direct_cp_enabled
     from vllm.v1.attention.ops.dcp import get_dcp_workspace_max_num_tokens
 
-    group = get_dcp_group()
+    parallel_config = vllm_config.parallel_config
     max_rows = get_dcp_workspace_max_num_tokens(vllm_config)
+    if parallel_config.use_ubatching and (
+        getattr(parallel_config, "dbo_schedule", None) != "all-reduce-overlap"
+        or parallel_config.dbo_decode_token_threshold <= max_rows
+    ):
+        # The rescue workspace holds one ubatch; allow prefill-only
+        # all-reduce-overlap DBO when decode steps stay below threshold.
+        logger.info_once(
+            "DSA DCP top-k merge: generic merge (ubatching is not supported)."
+        )
+        return 0
+
+    group = get_dcp_group()
     # All ranks must agree before the collective allocation, or one would
     # wait on the others (in the allocation, or later on rescue flags).
     agree = torch.tensor(
