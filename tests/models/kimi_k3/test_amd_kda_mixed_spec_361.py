@@ -15,7 +15,6 @@ import pytest
 import torch
 from einops import rearrange
 
-import vllm.envs as envs
 from vllm.config import (
     CacheConfig,
     CompilationConfig,
@@ -32,6 +31,7 @@ from vllm.models.kimi_k3.amd.kda import KimiK3DeltaAttention
 from vllm.models.kimi_k3.amd.kda_metadata import (
     KimiK3ROCmKDAMetadataBuilder,
     attach_contiguous_spec_slices,
+    mixed_spec_fused_enabled,
 )
 from vllm.third_party.flash_linear_attention.ops.kda import FusedRMSNormGated
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
@@ -605,9 +605,9 @@ def _run_kda_forward_case(
         return orig_o_norm_fwd(x, g)
 
     # Patch module-level hooks used by KimiK3DeltaAttention._forward.
-    monkeypatch.setattr(
-        "vllm.models.kimi_k3.amd.kda.envs.VLLM_ROCM_KDA_MIXED_SPEC_FUSED",
-        mixed_spec_fused_env,
+    monkeypatch.setenv(
+        "VLLM_ROCM_KDA_MIXED_SPEC_FUSED",
+        "1" if mixed_spec_fused_env else "0",
     )
     monkeypatch.setattr(
         "vllm.models.kimi_k3.amd.kda.is_conv_state_dim_first",
@@ -1064,13 +1064,15 @@ def test_mixed_batch_interleaved_falls_back_cleanly(
 
 def test_mixed_spec_fused_env_toggle(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("VLLM_ROCM_KDA_MIXED_SPEC_FUSED", raising=False)
-    assert envs.environment_variables["VLLM_ROCM_KDA_MIXED_SPEC_FUSED"]() is True
+    assert mixed_spec_fused_enabled() is True
     monkeypatch.setenv("VLLM_ROCM_KDA_MIXED_SPEC_FUSED", "0")
-    assert envs.environment_variables["VLLM_ROCM_KDA_MIXED_SPEC_FUSED"]() is False
+    assert mixed_spec_fused_enabled() is False
     monkeypatch.setenv("VLLM_ROCM_KDA_MIXED_SPEC_FUSED", "false")
-    assert envs.environment_variables["VLLM_ROCM_KDA_MIXED_SPEC_FUSED"]() is False
+    assert mixed_spec_fused_enabled() is False
     monkeypatch.setenv("VLLM_ROCM_KDA_MIXED_SPEC_FUSED", "1")
-    assert envs.environment_variables["VLLM_ROCM_KDA_MIXED_SPEC_FUSED"]() is True
+    assert mixed_spec_fused_enabled() is True
+    monkeypatch.setenv("VLLM_ROCM_KDA_MIXED_SPEC_FUSED", "TRUE")
+    assert mixed_spec_fused_enabled() is True
 
 
 # ---------------------------------------------------------------------------

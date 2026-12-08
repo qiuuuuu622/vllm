@@ -181,7 +181,6 @@ if TYPE_CHECKING:
     VLLM_ENGRAM_PREFETCH_MAX_CTAS: int = 16
     VLLM_ENGRAM_THP_COLLAPSE_TIMEOUT_S: float = 5.0
     VLLM_ROCM_PARALLEL_INDEX_TOPK: bool = False
-    VLLM_ROCM_KDA_MIXED_SPEC_FUSED: bool = True
     VLLM_ENABLE_V1_MULTIPROCESSING: bool = True
     VLLM_LOG_BATCHSIZE_INTERVAL: float = -1
     VLLM_DISABLE_COMPILE_CACHE: bool = False
@@ -1665,12 +1664,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # select the recipe's parallel_topk feature or set this variable explicitly.
     "VLLM_ROCM_PARALLEL_INDEX_TOPK": lambda: (
         os.getenv("VLLM_ROCM_PARALLEL_INDEX_TOPK", "0") == "1"
-    ),
-    # Enable fused spec-decode (amd_kernels kda_decode_fb_gate_spec or AITER
-    # kda_fused_recurrent_spec_decode) on the contiguous spec slice of mixed
-    # prefill+spec-decode batches in ROCm Kimi-K3 KDA layers. Set to 0 for A/B.
-    "VLLM_ROCM_KDA_MIXED_SPEC_FUSED": lambda: (
-        os.getenv("VLLM_ROCM_KDA_MIXED_SPEC_FUSED", "1").lower() in ("true", "1")
     ),
     # FP8 ViT attention on ROCm with the AITER backend
     # (--mm-encoder-attn-dtype fp8). 128 zero-pads Q/K/V head_dims below 128

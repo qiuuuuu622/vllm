@@ -7,6 +7,7 @@ The request classification and cudagraph staging intentionally mirror
 differently on device rather than on the host.
 """
 
+import os
 from dataclasses import replace
 
 import torch
@@ -128,6 +129,18 @@ def _adaptive_verification_enabled(vllm_config: VllmConfig) -> bool:
     speculative_config = vllm_config.speculative_config
     return speculative_config is not None and bool(
         getattr(speculative_config, "enable_adaptive_verification", False)
+    )
+
+
+def mixed_spec_fused_enabled() -> bool:
+    """Whether fused spec-decode is enabled on contiguous mixed batches.
+
+    Controlled by ``VLLM_ROCM_KDA_MIXED_SPEC_FUSED`` (default ``1``); set to
+    ``0`` for silicon A/B against the stock ``index_select`` unfused path.
+    """
+    return os.environ.get("VLLM_ROCM_KDA_MIXED_SPEC_FUSED", "1").strip().lower() in (
+        "1",
+        "true",
     )
 
 

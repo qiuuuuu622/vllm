@@ -53,6 +53,7 @@ from vllm.models.kimi_k3.amd import akr_kda, akr_kda_prefill
 from vllm.models.kimi_k3.amd.kda_metadata import (
     PREFILL_CONV_BLOCK_M,
     KimiK3ROCmKDABackend,
+    mixed_spec_fused_enabled,
 )
 from vllm.models.kimi_k3.amd.ops.kda_checkpoint import (
     KimiK3ROCmKDAPrefillCheckpointExporter,
@@ -532,7 +533,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         )
         mixed_slices = (
             self._resolve_contiguous_spec_slices(m, num_actual_tokens)
-            if is_mixed_spec and envs.VLLM_ROCM_KDA_MIXED_SPEC_FUSED
+            if is_mixed_spec and mixed_spec_fused_enabled()
             else None
         )
         spec_slice = mixed_slices[0] if mixed_slices is not None else None
