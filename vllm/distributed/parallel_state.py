@@ -91,8 +91,8 @@ class _RetainedHandle:
 
     `wait` must be idempotent: gloo `Work.wait()` is single-shot for
     point-to-point operations — calling it a second time on an already
-    completed send blocks forever (verified empirically). Both the worker's
-    top-of-step drain of `_pp_send_work` and `_reap_completed_isends`
+    completed send blocks forever (verified empirically). Both the NCCL PP
+    transport's `wait_sends` and `_reap_completed_isends`
     may wait the same entry's metadata handle, so the second caller must
     not re-wait the underlying works.
     """
@@ -711,7 +711,7 @@ class GroupCoordinator:
             )
             ca_comm = self.device_communicator.ca_comm
             if ca_comm is not None:
-                maybe_ca_context = ca_comm.capture()  # type: ignore
+                maybe_ca_context = ca_comm.capture()
             if isinstance(self.device_communicator, CudaCommunicator):
                 maybe_fi_pcie_ipc_context = (
                     self.device_communicator.flashinfer_pcie_ipc_capture()
@@ -722,7 +722,7 @@ class GroupCoordinator:
             if aiter_ar_comm is not None and getattr(
                 self.device_communicator, "_owns_aiter_ar_comm", True
             ):
-                maybe_aiter_ar_context = aiter_ar_comm.capture()  # type: ignore
+                maybe_aiter_ar_context = aiter_ar_comm.capture()
 
         # ensure all initialization operations complete before attempting to
         # capture the graph on another stream
@@ -1297,9 +1297,7 @@ class GroupCoordinator:
             if self.device_communicator is None:
                 raise ValueError("No device communicator found")
             # custom device communicator path is synchronous
-            self.device_communicator.send_tensor_dict(  # type: ignore
-                tensor_dict, dst
-            )
+            self.device_communicator.send_tensor_dict(tensor_dict, dst)
             return []
 
         all_gather_size = 1 if all_gather_group is None else all_gather_group.world_size
@@ -1412,9 +1410,7 @@ class GroupCoordinator:
             if self.device_communicator is None:
                 raise ValueError("No device communicator found")
             # custom device communicator path is synchronous
-            sync_tensor_dict = self.device_communicator.recv_tensor_dict(  # type: ignore
-                src
-            )
+            sync_tensor_dict = self.device_communicator.recv_tensor_dict(src)
             return sync_tensor_dict, [], []
 
         all_gather_size = 1 if all_gather_group is None else all_gather_group.world_size
@@ -2404,7 +2400,11 @@ def initialize_model_parallel(
             # spreads the table's vocab over the DP ranks, so they hold different rows.
             or (
                 config.model_config.architecture
-                in ("Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration")
+                in (
+                    "Qwen4ExpForCausalLM",
+                    "Qwen4ExpForConditionalGeneration",
+                    "Qwen4MoeForConditionalGeneration",
+                )
                 and engram_config.dp_shared_memory
                 and not engram_config.embedding_across_dp
             )

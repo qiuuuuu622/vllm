@@ -301,7 +301,7 @@ def get_deepseek_v41_tokenizer(
         encodings = plain_tokenizer().encode_batch_fast(texts, add_special_tokens=False)
         return [encoding.ids for encoding in encodings]
 
-    class _DeepseekV41Tokenizer(tokenizer.__class__):  # type: ignore
+    class _DeepseekV41Tokenizer(tokenizer.__class__):
         def apply_chat_template(
             self,
             messages: list[ChatCompletionMessageParam],

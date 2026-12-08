@@ -395,9 +395,7 @@ def get_dcp_gather_workspace(
     key = (world_size, row_bytes, slots, device)
     workspace = _DCP_GATHER_WORKSPACES.get(key)
     if workspace is None:
-        workspace = DCPGatherWorkspace(
-            shard_rows, world_size, row_bytes, slots, device
-        )
+        workspace = DCPGatherWorkspace(shard_rows, world_size, row_bytes, slots, device)
         _DCP_GATHER_WORKSPACES[key] = workspace
     else:
         workspace.ensure_capacity(shard_rows)
@@ -781,6 +779,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
                         seq_lens_cpu[num_decodes : num_decodes + num_prefills],
                         self.kv_cache_spec.block_size,
                     ),
+                    first_request=num_decodes,
                 )
                 if chunked_context is not None:
                     block_table = staging_plan.block_table
@@ -1265,7 +1264,6 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
             self.supports_shardq
             and vllm_config.attention_config.sparse_mla_shard_q
             and not sm120_mxfp4_indexer
-            and vllm_config.attention_config.hisparse_config is None
             and parallel_config.tensor_parallel_size > 1
             and (
                 dcp_size == 1

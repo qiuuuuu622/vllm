@@ -609,6 +609,7 @@ class TestMultiConnectorDirectDecodeBypass:
                 "remote_host": "127.0.0.1",
                 "remote_port": 5555,
                 "tp_size": 1,
+                "transfer_id": "xfer-refused",
                 MOONCAKE_DIRECT_DECODE_TOKENS_KEY: 512,
             },
         )
@@ -694,7 +695,7 @@ class TestMultiConnectorDirectDecodeBypass:
             "req-push",
             num_tokens=640,
             block_size=block_size,
-            kv_transfer_params={"do_remote_decode": True},
+            kv_transfer_params={"do_remote_decode": True, "transfer_id": "xfer-push"},
             num_computed_tokens=512,
         )
         prefill_mc.on_new_request(req_p)
@@ -754,6 +755,7 @@ class TestMultiConnectorDirectDecodeBypass:
                 "remote_host": "127.0.0.1",
                 "remote_port": 5556,
                 "tp_size": 1,
+                "transfer_id": "xfer-push",
                 MOONCAKE_DIRECT_DECODE_TOKENS_KEY: 512,
             },
         )

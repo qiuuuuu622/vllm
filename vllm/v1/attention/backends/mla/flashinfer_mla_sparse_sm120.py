@@ -202,6 +202,8 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
     """SM120 FlashInfer sparse-MLA implementation."""
 
     is_sparse = True
+    # Opt in only when the model's sparse indices enforce the window.
+    supports_indexed_sliding_window = False
     # ShardQ prefill steps attend this rank's token slice with every TP rank's
     # heads; the SM120 kernel takes the head count from the query.
     supports_shardq: ClassVar[bool] = True
@@ -244,7 +246,13 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
         indexer: "Indexer | None" = None,
         **mla_args,
     ) -> None:
-        if any([alibi_slopes, sliding_window, logits_soft_cap]):
+        if any(
+            [
+                alibi_slopes,
+                sliding_window and not self.supports_indexed_sliding_window,
+                logits_soft_cap,
+            ]
+        ):
             raise NotImplementedError(
                 "FLASHINFER_MLA_SPARSE_SM120 does not support alibi_slopes / "
                 "sliding_window / logits_soft_cap"
@@ -309,6 +317,10 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
         assert self.topk_indices_buffer is not None
 
         self.supports_quant_query_input = False
+        # The HiSparse path reads its top-k from row 0, not from a ShardQ
+        # step's token-sharded rows.
+        if vllm_config.attention_config.hisparse_config is not None:
+            self.use_shardq = False
         parallel_config = vllm_config.parallel_config
         self.dcp_gather_workspace: _DCPGatherWorkspace | None = None
         if (

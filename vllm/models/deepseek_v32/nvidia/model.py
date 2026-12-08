@@ -338,7 +338,6 @@ class DeepseekV32Model(torch.nn.Module, EagleModelMixin):
         self.use_sequence_parallel = parallel_config.use_sequence_parallel_moe
         # DSA is always sparse (has index_topk); allocate the shared top-k
         # buffer the indexer writes and the sparse MLA backend reads.
-        self.is_v32 = True
         # On the model, not a local: the MTP proposer shares it with the draft.
         self.topk_indices_buffer = torch.empty(
             vllm_config.scheduler_config.max_num_batched_tokens,
@@ -402,7 +401,10 @@ class DeepseekV32Model(torch.nn.Module, EagleModelMixin):
             config, self.topk_indices_buffer, range(config.num_hidden_layers)
         )
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
-            ["hidden_states"], config.hidden_size, self.pp_buffers
+            ["hidden_states"],
+            config.hidden_size,
+            self.pp_buffers,
+            sequence_parallel=self.use_sequence_parallel,
         )
 
         self.num_redundant_experts = parallel_config.eplb_config.num_redundant_experts
@@ -446,7 +448,8 @@ class DeepseekV32Model(torch.nn.Module, EagleModelMixin):
             assert intermediate_tensors is not None
             hidden_states = intermediate_tensors["hidden_states"]
             copy_pp_buffers(intermediate_tensors, self.pp_buffers)
-        # Later PP stages receive the TP-reduced residual stream, like an embedding.
+        # Later PP stages receive the TP-reduced residual stream, like an embedding;
+        # with sequence-parallel MoE, each TP rank receives its own rows.
         residual = None
 
         if use_sequence_parallel:
@@ -457,11 +460,12 @@ class DeepseekV32Model(torch.nn.Module, EagleModelMixin):
             ):
                 forward_context = get_forward_context()
                 forward_context.is_padding = sp_padding_mask(
-                    forward_context.is_padding, hidden_states
+                    forward_context.is_padding, positions
                 )
-            hidden_states = sp_shard(hidden_states)
-            if attn_in is not None:
-                attn_in = sp_shard(attn_in)
+            if get_pp_group().is_first_rank:
+                hidden_states = sp_shard(hidden_states)
+                if attn_in is not None:
+                    attn_in = sp_shard(attn_in)
 
         aux_hidden_states: list[torch.Tensor] = []
         if get_pp_group().is_first_rank:
@@ -482,10 +486,10 @@ class DeepseekV32Model(torch.nn.Module, EagleModelMixin):
                 aux_hidden_states.append(aux_hidden_state + residual)
 
         if not get_pp_group().is_last_rank:
-            # PP send/recv needs full-token, TP-replicated tensors.
             if self.use_sequence_parallel:
-                hidden_states = sp_all_gather(hidden_states + residual)
-                hidden_states = hidden_states[:full_num_tokens]
+                hidden_states = hidden_states + residual
+                # The runner hands earlier stages' aux hidden states to the
+                # speculator as received, so they cross stages unsharded.
                 aux_hidden_states = [
                     sp_all_gather(aux)[:full_num_tokens] for aux in aux_hidden_states
                 ]

@@ -430,7 +430,7 @@ class WorkerWrapperBase:
         kv_cache_config = kv_cache_configs[self.global_rank]
         assert self.vllm_config is not None
         with set_current_vllm_config(self.vllm_config):
-            self.worker.initialize_from_config(kv_cache_config)  # type: ignore
+            self.worker.initialize_from_config(kv_cache_config)
 
     def extend_kv_cache(
         self, num_blocks: int, ssm_num_blocks: int | None = None
@@ -439,15 +439,15 @@ class WorkerWrapperBase:
         assert self.vllm_config is not None
         with set_current_vllm_config(self.vllm_config):
             if ssm_num_blocks is None:
-                self.worker.extend_kv_cache(num_blocks)  # type: ignore
+                self.worker.extend_kv_cache(num_blocks)
             else:
-                self.worker.extend_kv_cache(num_blocks, ssm_num_blocks)  # type: ignore
+                self.worker.extend_kv_cache(num_blocks, ssm_num_blocks)
 
     def init_device(self):
         assert self.vllm_config is not None
         with set_current_vllm_config(self.vllm_config):
             # To make vLLM config available during device initialization
-            self.worker.init_device()  # type: ignore
+            self.worker.init_device()
             hook = getattr(self._worker_extension_cls, "init_worker_extension", None)
             if callable(hook):
                 hook(self.worker)

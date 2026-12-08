@@ -24,15 +24,12 @@ pub(crate) fn validate_features(features: &mut [MmFeatureSpec], prompt_len: usiz
         if feature.identifier.is_empty() {
             bail_invalid_preprocessed_multimodal!("feature identifier must be nonempty");
         }
-        match (&feature.data, feature.is_metadata_only) {
-            (Some(data), _) => validate_kwargs(data)?,
-            (None, true) => {}
-            (None, false) => {
-                bail_invalid_preprocessed_multimodal!(
-                    "inline data is required; cache-only features are unsupported"
-                );
-            }
-        }
+        let data = feature.data.as_ref().ok_or_else(|| {
+            invalid_preprocessed_multimodal!(
+                "inline data is required; cache-only features are unsupported"
+            )
+        })?;
+        validate_kwargs(data)?;
         let position = &feature.mm_position;
         if position.length == 0 || position.offset.checked_add(position.length).is_none() {
             bail_invalid_preprocessed_multimodal!(
@@ -126,10 +123,10 @@ pub(super) fn validate_batching<'a>(
     Ok(())
 }
 
+/// Validate the inline fields of one item. The map may be empty: a pixel-less
+/// feature carries only the fields the engine reads besides the encoder, and
+/// a model may read none.
 fn validate_kwargs(kwargs: &MmKwargsItem) -> Result<()> {
-    if kwargs.is_empty() {
-        bail_invalid_preprocessed_multimodal!("kwargs must contain at least one field");
-    }
     for (key, elem) in kwargs {
         if key.is_empty() {
             bail_invalid_preprocessed_multimodal!("kwargs field name must be nonempty");
@@ -352,22 +349,6 @@ mod tests {
     }
 
     #[test]
-    fn metadata_only_features_without_data_pass_structural_validation() {
-        let info = qwen3_vl_info();
-        let mut item = feature(0, batched());
-        item.data = None;
-        item.is_metadata_only = true;
-        let result = info.prepare_preprocessed(vec![item.clone()], 4).unwrap();
-        assert_eq!(result, vec![item]);
-
-        // Bounds and identifier validation still apply to metadata-only items.
-        let mut out_of_bounds = feature(3, batched());
-        out_of_bounds.data = None;
-        out_of_bounds.is_metadata_only = true;
-        assert!(info.prepare_preprocessed(vec![out_of_bounds], 4).is_err());
-    }
-
-    #[test]
     fn inline_features_reject_cache_references_and_invalid_tensor_storage() {
         let info = qwen3_vl_info();
         let original = feature(0, batched());
@@ -391,6 +372,19 @@ mod tests {
                 Some(MmKwargValue::Tensor(tensor));
             assert!(info.prepare_preprocessed(vec![item], 4).is_err());
         }
+    }
+
+    /// A pixel-less item of a model that reads no fields besides the encoder
+    /// carries an empty kwargs map; only a missing map means cache-only.
+    #[test]
+    fn inline_features_accept_empty_kwargs() {
+        let info = qwen3_vl_info();
+        let mut item = feature(0, batched());
+        item.data = Some(BTreeMap::new());
+        assert_eq!(
+            info.prepare_preprocessed(vec![item.clone()], 4).unwrap(),
+            [item]
+        );
     }
 
     #[test]

@@ -59,6 +59,9 @@ from vllm.model_executor.kernels.linear.mixed_precision.rdna3_w4a16 import (
 from vllm.model_executor.kernels.linear.mixed_precision.rdna_hybrid_w4a16 import (
     RDNAHybridW4A16LinearKernel,
 )
+from vllm.model_executor.kernels.linear.mixed_precision.rdna_w8a16 import (
+    RDNAW8A16LinearKernel,
+)
 from vllm.model_executor.kernels.linear.mixed_precision.triton_w4a16 import (
     TritonW4A16LinearKernel,
 )
@@ -78,6 +81,9 @@ from vllm.model_executor.kernels.linear.mxfp4.aiter import (
 )
 from vllm.model_executor.kernels.linear.mxfp4.b12x import (
     B12xMxFp4LinearKernel,
+)
+from vllm.model_executor.kernels.linear.mxfp4.cpu import (
+    CPUMxFp4LinearKernel,
 )
 from vllm.model_executor.kernels.linear.mxfp4.emulation import (
     EmulationMxfp4LinearKernel,
@@ -211,6 +217,7 @@ from vllm.model_executor.kernels.linear.scaled_mm.b12x import (
 )
 from vllm.model_executor.kernels.linear.scaled_mm.cpu import (
     CPUFp8BlockScaledMMKernel,
+    CPUFp8BlockScaledMMLinearKernel,
     CPUFp8ChannelWiseScaledMMLinearKernel,
     CPUFp8PerTensorScaledMMLinearKernel,
     CPUFp8W8A8BlockScaledMMKernel,
@@ -562,7 +569,8 @@ _POSSIBLE_WFP8A16_KERNELS: dict[PlatformEnum, list[type[FP8ScaledMMLinearKernel]
         # To be added
     ],
     PlatformEnum.CPU: [
-        # To be added
+        CPUFp8BlockScaledMMLinearKernel,
+        CPUFp8ChannelWiseScaledMMLinearKernel,
     ],
     PlatformEnum.XPU: [
         XPUW8A16FP8LinearKernel,
@@ -583,6 +591,7 @@ _POSSIBLE_KERNELS: dict[PlatformEnum, list[type[MPLinearKernel]]] = {
     PlatformEnum.ROCM: [
         RDNA3W4A16LinearKernel,
         RDNAHybridW4A16LinearKernel,
+        RDNAW8A16LinearKernel,
         TritonW4A16LinearKernel,
         ConchLinearKernel,
         ExllamaLinearKernel,
@@ -671,6 +680,9 @@ _POSSIBLE_MXFP4_KERNELS: dict[PlatformEnum, list[type[MxFp4LinearKernel]]] = {
         Rdna3W4A8MxFp4LinearKernel,
         AiterMxfp4LinearKernel,
         EmulationMxfp4LinearKernel,
+    ],
+    PlatformEnum.CPU: [
+        CPUMxFp4LinearKernel,
     ],
     PlatformEnum.XPU: [
         XPUMxFp4LinearKernel,
@@ -1220,7 +1232,10 @@ def init_mxfp4_linear_kernel(
     platform = current_platform._enum
     possible = list(_POSSIBLE_MXFP4_KERNELS.get(platform, []))
 
-    if envs.VLLM_BATCH_INVARIANT and platform is PlatformEnum.CUDA:
+    if envs.VLLM_BATCH_INVARIANT and platform in (
+        PlatformEnum.CUDA,
+        PlatformEnum.ROCM,
+    ):
         possible = [k for k in possible if k.supports_batch_invariance()]
 
     # Apply --linear-backend filtering when set.
@@ -1578,6 +1593,7 @@ __all__ = [
     "Dynamic4bitLinearKernel",
     "ExllamaLinearKernel",
     "RDNAHybridW4A16LinearKernel",
+    "RDNAW8A16LinearKernel",
     "MacheteLinearKernel",
     "MarlinLinearKernel",
     "TritonW4A16LinearKernel",

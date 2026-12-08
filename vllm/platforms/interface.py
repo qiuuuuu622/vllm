@@ -1303,18 +1303,22 @@ class Platform:
                     cache_config.cache_dtype
                 )
 
-            attn_page_size_1_token = MLAAttentionSpec(
+            mla_spec = MLAAttentionSpec(
                 block_size=1,
                 num_kv_heads=model_config.get_num_kv_heads(parallel_config),
                 head_size=head_size,
                 dtype=kv_cache_dtype,
                 cache_dtype_str=cache_config.cache_dtype,
                 kv_quant_mode=kv_quant_mode,
-                # Must match MLAAttention.get_kv_cache_spec, else the mamba
+                # Must match MLAAttention.get_kv_cache_config, else the mamba
                 # state no longer fits the real (smaller) MLA page.
                 # test_hybrid_block_size_matches_the_layer_page checks both.
                 state_content_bytes=mla_state_content_bytes,
-            ).page_size_bytes
+            )
+            with set_current_vllm_config(vllm_config):
+                attn_page_size_1_token = backend_cls.customize_spec(
+                    mla_spec
+                ).page_size_bytes
         elif (
             cache_config.cache_dtype.startswith("turboquant_")
             or cache_config.cache_dtype == "ultraquant_4bit"

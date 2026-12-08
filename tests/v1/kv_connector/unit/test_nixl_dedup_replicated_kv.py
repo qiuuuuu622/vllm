@@ -355,6 +355,7 @@ def _make_vllm_config(
         dtype=torch.bfloat16,
         use_mla=use_mla,
         enable_sleep_mode=False,
+        checkpoint_prepare_on_startup=False,
         runner_type="generate",
         hf_config=SimpleNamespace(hidden_size=5120, hc_mult=4),
         hf_text_config=SimpleNamespace(hidden_size=5120, hc_mult=4),
