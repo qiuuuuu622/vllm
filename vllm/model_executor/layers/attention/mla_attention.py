@@ -2322,6 +2322,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         elif (
             output_gate is not None
             and self.W_UV_mxfp8 is None
+            and isinstance(self.W_UV, torch.Tensor)
             and maybe_rocm_mla_wuv_bmm(x, self.W_UV, out, output_gate=output_gate)
         ):
             gate_applied = True
