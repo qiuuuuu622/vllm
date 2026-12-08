@@ -54,6 +54,11 @@ _CTA_RESERVED_SMEM = 1024
 _SM_SMEM_BYTES = _SMEM_CAPACITY + _CTA_RESERVED_SMEM
 _MAILBOX_GROUP_VALUES = 32
 _MAILBOX_PADDED_GROUP_VALUES = 34
+# Cap chip-wide L2 prefetch during the PDL wait window so remaining weight
+# tiles warm B300's 126 MB L2 without evicting activations or KV/SSM state.
+_L2_PREFETCH_CAP_BYTES = 64 * 1024 * 1024
+_PDL_PREFETCH_STEP_TILES = 2
+_PDL_PREFETCH_SLEEP_NS = 256
 
 
 # Pad each mailbox group by two FP32 words to reduce bank conflicts.
@@ -117,7 +122,7 @@ def _l2_policy_evict_first(*, loc=None, ip=None):
 
 @dsl_user_op
 def _cp_async_16_with_policy(dst, src, policy, *, loc=None, ip=None):
-    """16-byte cp.async.cg global->shared carrying an L2 cache-policy hint."""
+    """16-byte cp.async.cg global->shared carrying L2 evict_first + 256B fetch hint."""
     llvm.inline_asm(
         None,
         [
@@ -125,8 +130,79 @@ def _cp_async_16_with_policy(dst, src, policy, *, loc=None, ip=None):
             src.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip),
             policy.ir_value(loc=loc, ip=ip),
         ],
-        "cp.async.cg.shared.global.L2::cache_hint [$0], [$1], 16, $2;",
+        "cp.async.cg.shared.global.L2::cache_hint.L2::256B [$0], [$1], 16, $2;",
         "r,l,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+
+
+@dsl_user_op
+def _prefetch_l2_bulk(src, size_bytes, *, loc=None, ip=None):
+    """Non-blocking TMA bulk L2 prefetch of `size_bytes` from global `src`."""
+    llvm.inline_asm(
+        None,
+        [
+            src.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip),
+            cutlass.Int32(size_bytes).ir_value(loc=loc, ip=ip),
+        ],
+        "cp.async.bulk.prefetch.L2.global [$0], $1;",
+        "l,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+
+
+@dsl_user_op
+def _prefetch_weight_row(weight, row, col, size_bytes, *, loc=None, ip=None):
+    """Non-blocking TMA bulk L2 prefetch of `size_bytes` at `weight[row, col]`."""
+    src_offset = weight.layout((row, col))
+    _prefetch_l2_bulk(weight.iterator + src_offset, size_bytes, loc=loc, ip=ip)
+
+
+@dsl_user_op
+def _store_shared_volatile_u32(dst, value, *, loc=None, ip=None):
+    """Volatile CTA-shared 32-bit store used to signal PDL completion."""
+    llvm.inline_asm(
+        None,
+        [
+            dst.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip),
+            cutlass.Int32(value).ir_value(loc=loc, ip=ip),
+        ],
+        "st.volatile.shared.b32 [$0], $1;",
+        "r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+
+
+@dsl_user_op
+def _load_shared_volatile_u32(src, *, loc=None, ip=None):
+    """Volatile CTA-shared 32-bit load to poll PDL completion without LICM."""
+    return cutlass.Int32(
+        llvm.inline_asm(
+            cutlass.Int32.mlir_type,
+            [src.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip)],
+            "ld.volatile.shared.b32 $0, [$1];",
+            "=r,r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+        )
+    )
+
+
+@dsl_user_op
+def _nanosleep_u32(ns: int, *, loc=None, ip=None):
+    """Yield SM warp issue slots for `ns` nanoseconds during PDL wait."""
+    llvm.inline_asm(
+        None,
+        [],
+        f"nanosleep.u32 {ns};",
+        "",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -218,7 +294,18 @@ def _smem_bytes(tactic: WarpSplitKTactic) -> int:
     cursor = _align_up(cursor, 8)
     cursor += tactic.stages * 8
     cursor = _align_up(cursor, 8)
-    return cursor + tactic.stages * 8
+    cursor += tactic.stages * 8
+    # 4-byte shared pdl_done flag (preceded by 8-byte aligned bar_empty array).
+    return cursor + 4
+
+
+def _pdl_prefetch_end(n: int, k_tile_count: int, stages: int, k_tile: int) -> int:
+    """Last K-tile (exclusive) to bulk-prefetch into L2 during the PDL wait window."""
+    if k_tile_count <= stages:
+        return stages
+    tile_bytes = n * k_tile * 2
+    max_tiles = _L2_PREFETCH_CAP_BYTES // tile_bytes
+    return min(k_tile_count, stages + max_tiles)
 
 
 def _make_smem_layout(dtype, rows: int, cols: int, stages: int):
@@ -332,10 +419,20 @@ class CpAsyncWarpSplitKKernel:
             cute.make_layout(self.stages),
             alignment=8,
         )
+        pdl_done_arr = cute_ext.allocate(
+            cutlass.Int32,
+            cute.AddressSpace.smem,
+            cute.make_layout(1),
+            alignment=4,
+        )
         bar_full = bar_full_arr.iterator
         bar_empty = bar_empty_arr.iterator
+        pdl_done = pdl_done_arr.iterator
 
         k_tile_count = cute.size(weight, mode=[1]) // self.k_tile
+        prefetch_end = _pdl_prefetch_end(
+            cute.size(weight, mode=[0]), k_tile_count, self.stages, self.k_tile
+        )
 
         if warp_idx < _A_LOADER_WARPS:
             # Tile 0 has no mbarrier dependency: issue it before the init handshake
@@ -360,6 +457,8 @@ class CpAsyncWarpSplitKKernel:
                 cute.arch.mbarrier_init(bar_full + lane_idx, self.load_threads)
                 if const_expr(reuse_stages):
                     cute.arch.mbarrier_init(bar_empty + lane_idx, _COMPUTE_WARPS)
+            if lane_idx == 0:
+                _store_shared_volatile_u32(pdl_done, 0)
         cute.arch.mbarrier_init_fence()
         cute.arch.barrier()
 
@@ -367,32 +466,90 @@ class CpAsyncWarpSplitKKernel:
             # Weights stream through L2 evict_first so the activation rows every
             # CTA re-reads stay resident. Only tile 0's arrive may follow the init.
             weight_policy = _l2_policy_evict_first()
-            empty_phase = cutlass.Int32(1)
             prims.cp_async_mbarrier_arrive(bar_full.llvm_ptr, noinc=True)
-            for k_tile in cutlass.range(1, k_tile_count, unroll=1):
-                stage = k_tile % self.stages
-                if const_expr(reuse_stages):
-                    cute.arch.mbarrier_wait(bar_empty + stage, empty_phase)
-                _issue_weight_tile(
-                    sA,
-                    weight,
-                    tidx,
-                    output_tile_idx,
-                    k_tile,
-                    stage,
-                    weight_policy,
-                    self.output_tile,
-                    self.k_tile,
-                    True,
+            # Fill the initial ring stages without waiting on bar_empty.
+            prologue_end = min(self.stages, k_tile_count)
+            if const_expr(prologue_end > 1):
+                for k_tile in cutlass.range(1, prologue_end, unroll=1):
+                    _issue_weight_tile(
+                        sA,
+                        weight,
+                        tidx,
+                        output_tile_idx,
+                        k_tile,
+                        k_tile,
+                        weight_policy,
+                        self.output_tile,
+                        self.k_tile,
+                        True,
+                    )
+                    prims.cp_async_mbarrier_arrive(
+                        (bar_full + k_tile).llvm_ptr, noinc=True
+                    )
+            if const_expr(self.use_pdl and prefetch_end > self.stages):
+                # While the PDL predecessor (e.g. ClusterAttnRes) is still running and
+                # B-loader is parked at griddepcontrol_wait(), bulk-prefetch upcoming
+                # weight K-tiles into L2, pacing chunks with nanosleep so SM issue
+                # slots stay free for the predecessor and exiting as soon as pdl_done
+                # flips to 1.
+                half_rows = self.output_tile // _A_LOADER_WARPS
+                pf_row = (
+                    output_tile_idx * self.output_tile
+                    + (tidx // cute.arch.WARP_SIZE) * half_rows
+                    + lane_idx
                 )
-                prims.cp_async_mbarrier_arrive((bar_full + stage).llvm_ptr, noinc=True)
-                if stage == self.stages - 1:
-                    empty_phase = empty_phase ^ 1
+                pf_tile = cutlass.Int32(self.stages)
+                pf_active = cutlass.Int32(1)
+                if _load_shared_volatile_u32(pdl_done) != cutlass.Int32(0):
+                    pf_active = cutlass.Int32(0)
+                while pf_active != cutlass.Int32(0):
+                    if lane_idx < half_rows:
+                        rem = cutlass.Int32(prefetch_end) - pf_tile
+                        chunk = cutlass.Int32(_PDL_PREFETCH_STEP_TILES)
+                        if rem < chunk:
+                            chunk = rem
+                        _prefetch_weight_row(
+                            weight,
+                            pf_row,
+                            pf_tile * self.k_tile,
+                            chunk * (self.k_tile * 2),
+                        )
+                    pf_tile = pf_tile + cutlass.Int32(_PDL_PREFETCH_STEP_TILES)
+                    if pf_tile >= cutlass.Int32(prefetch_end):
+                        pf_active = cutlass.Int32(0)
+                    else:
+                        _nanosleep_u32(_PDL_PREFETCH_SLEEP_NS)
+                        if _load_shared_volatile_u32(pdl_done) != cutlass.Int32(0):
+                            pf_active = cutlass.Int32(0)
+            if const_expr(reuse_stages):
+                empty_phase = cutlass.Int32(0)
+                for k_tile in cutlass.range(self.stages, k_tile_count, unroll=1):
+                    stage = k_tile % self.stages
+                    cute.arch.mbarrier_wait(bar_empty + stage, empty_phase)
+                    _issue_weight_tile(
+                        sA,
+                        weight,
+                        tidx,
+                        output_tile_idx,
+                        k_tile,
+                        stage,
+                        weight_policy,
+                        self.output_tile,
+                        self.k_tile,
+                        True,
+                    )
+                    prims.cp_async_mbarrier_arrive(
+                        (bar_full + stage).llvm_ptr, noinc=True
+                    )
+                    if stage == self.stages - 1:
+                        empty_phase = empty_phase ^ 1
         elif warp_idx < self.compute_warp_base:
-            if const_expr(self.use_pdl):
-                cute.arch.griddepcontrol_wait()
             b_loader_threads = self.b_loader_warps * 32
             local_tid = tidx - _A_LOADER_WARPS * 32
+            if const_expr(self.use_pdl):
+                cute.arch.griddepcontrol_wait()
+                if local_tid == 0:
+                    _store_shared_volatile_u32(pdl_done, 1)
             copy_count = self.token_tile * self.k_tile // (8 * b_loader_threads)
             empty_phase = cutlass.Int32(1)
             for k_tile in cutlass.range(k_tile_count, unroll=1):
