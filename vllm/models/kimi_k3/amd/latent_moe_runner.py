@@ -159,6 +159,25 @@ class ROCmLatentMoERunner(MoERunner):
             hidden_states, router_logits, input_ids, shared_experts_input
         )
 
+    def should_defer_routed_input_projection(
+        self,
+        hidden_states: torch.Tensor,
+        shared_experts_input: torch.Tensor | None = None,
+    ) -> bool:
+        """Whether `KimiLatentPrepare` should project + MXFP4-quantize the local
+        token shard before all-gathering instead of gathering BF16 activations."""
+        if self._quantized_routed_input is None:
+            self._quantized_routed_input = enable_quantized_routed_input(self)
+        transform = self.routed_input_transform
+        return bool(
+            self._quantized_routed_input
+            and shared_experts_input is None
+            and transform is not None
+            and transform._token_group is not None
+            and hidden_states.shape[0] >= transform.min_sharded_tokens
+            and hidden_states.dtype == torch.bfloat16
+        )
+
     def _fused_forward(
         self,
         hidden_states: torch.Tensor,
@@ -168,16 +187,8 @@ class ROCmLatentMoERunner(MoERunner):
     ) -> torch.Tensor:
         # The modular kernel is selected after weight loading. Resolve its
         # compatible prepare adapter once, during warmup before graph capture.
-        if self._quantized_routed_input is None:
-            self._quantized_routed_input = enable_quantized_routed_input(self)
-        transform = self.routed_input_transform
-        defer_projection = (
-            self._quantized_routed_input
-            and shared_experts_input is None
-            and transform is not None
-            and transform._token_group is not None
-            and hidden_states.shape[0] >= transform.min_sharded_tokens
-            and hidden_states.dtype == torch.bfloat16
+        defer_projection = self.should_defer_routed_input_projection(
+            hidden_states, shared_experts_input
         )
         # When the caller pre-applies the routed input transform outside the
         # runner (e.g. to overlap it on a separate stream), it passes the

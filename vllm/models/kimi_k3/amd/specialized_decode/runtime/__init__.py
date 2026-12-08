@@ -165,8 +165,12 @@ def unsupported(vllm_config) -> list[str]:
             f"decode context parallelism other than 1 or {DCP} (over the TP group)",
         ),
         (pc.prefill_context_parallel_size != 1, "prefill context parallelism"),
-        # the kernels read one batch's attention metadata per step
-        (pc.use_ubatching, "DBO (dual-batch overlap)"),
+        # the kernels read one batch's attention metadata per step; allow
+        # prefill-only DBO when decode steps stay below the DBO threshold
+        (
+            pc.use_ubatching and pc.dbo_decode_token_threshold <= MAX_ROWS,
+            "DBO (dual-batch overlap) on decode",
+        ),
         (vllm_config.lora_config is not None, "LoRA"),
         # K2 runs the MoE vLLM loads for AITER's SiTU MXFP4 MoE
         # (``guards.weight_reasons``), M1 AITER's MLA metadata and bmms

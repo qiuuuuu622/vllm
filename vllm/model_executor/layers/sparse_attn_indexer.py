@@ -277,7 +277,9 @@ class SparseAttnIndexer(CustomOp):
             )
             _UNPACK_SEQ_TRITON_KERNEL.register_warmup()
 
-            if self.dcp_world_size > 1 and current_platform.is_cuda():
+            if self.dcp_world_size > 1 and (
+                current_platform.is_cuda() or current_platform.is_rocm()
+            ):
                 register_dcp_topk_wire_warmup()
                 register_dcp_indexer_kv_gather_warmup()
 
@@ -428,36 +430,37 @@ class SparseAttnIndexer(CustomOp):
             # by local Triton/C++ kernels and do not require the aiter package.
             or on_gfx950()
         ):
-            return torch.ops.vllm.rocm_aiter_sparse_attn_indexer(
-                hidden_states,
-                _encode_layer_name(self.k_cache.prefix),
-                self.k_cache.kv_cache,
-                q_quant,
-                k,
-                weights,
-                self.quant_block_size,
-                self.scale_fmt,
-                self.topk_tokens,
-                self.head_dim,
-                self.max_model_len,
-                self.max_total_seq_len,
-                dbo_token_rows(self.topk_indices_buffer),
-                skip_k_cache_insert=self.skip_k_cache_insert,
-                compress_ratio=self.compress_ratio,
-                candidate_blocks=(
-                    None
-                    if self.candidate_blocks is None
-                    else dbo_token_rows(self.candidate_blocks)
-                ),
-                candidate_block_size=self.candidate_block_size,
-                candidate_write=self.candidate_write,
-                use_pcp=self.use_pcp,
-                pcp_shard_decode_requests=self.pcp_shard_decode_requests,
-                cache_layout=self.cache_layout,
-                dcp_rank=self.dcp_rank,
-                dcp_world_size=self.dcp_world_size,
-                cp_interleave=self._parallel_config.cp_kv_cache_interleave_size,
-            )
+            with dbo_handoff_slot(self.dcp_world_size > 1):
+                return torch.ops.vllm.rocm_aiter_sparse_attn_indexer(
+                    hidden_states,
+                    _encode_layer_name(self.k_cache.prefix),
+                    self.k_cache.kv_cache,
+                    q_quant,
+                    k,
+                    weights,
+                    self.quant_block_size,
+                    self.scale_fmt,
+                    self.topk_tokens,
+                    self.head_dim,
+                    self.max_model_len,
+                    self.max_total_seq_len,
+                    dbo_token_rows(self.topk_indices_buffer),
+                    skip_k_cache_insert=self.skip_k_cache_insert,
+                    compress_ratio=self.compress_ratio,
+                    candidate_blocks=(
+                        None
+                        if self.candidate_blocks is None
+                        else dbo_token_rows(self.candidate_blocks)
+                    ),
+                    candidate_block_size=self.candidate_block_size,
+                    candidate_write=self.candidate_write,
+                    use_pcp=self.use_pcp,
+                    pcp_shard_decode_requests=self.pcp_shard_decode_requests,
+                    cache_layout=self.cache_layout,
+                    dcp_rank=self.dcp_rank,
+                    dcp_world_size=self.dcp_world_size,
+                    cp_interleave=self._parallel_config.cp_kv_cache_interleave_size,
+                )
         raise RuntimeError(
             "Sparse attention indexer ROCm path requires AITER or a supported "
             "native architecture (gfx950)."

@@ -78,6 +78,10 @@ logger = init_logger(__name__)
 
 
 class KimiK3DeltaAttention(GatedDeltaNetAttention):
+    # Its state slot comes from the aligned state indices, which both parts
+    # of a prefill split across DBO microbatches share.
+    shares_split_prefill_slot = True
+
     def get_attn_backend(self) -> type[AttentionBackend]:
         return KimiK3ROCmKDABackend
 
