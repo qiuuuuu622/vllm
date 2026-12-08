@@ -319,6 +319,11 @@ from vllm.v1.attention.ops.pcp import (
     finalize_mla_pcp_decode,
     maybe_gather_mla_latent_cache_inputs,
 )
+from vllm.v1.attention.ops.rocm_mla_bmm import (
+    apply_output_sigmoid_gate_inplace,
+    maybe_rocm_mla_wuk_bmm_cat_pe,
+    maybe_rocm_mla_wuv_bmm,
+)
 from vllm.v1.attention.ops.shardq import (
     ShardQMetadata,
     allocate_shardq_buffers,
@@ -1088,6 +1093,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         output_shape: torch.Size | None = None,
         q_dcp_replicated: torch.Tensor | None = None,
         mqa_q_prepared: torch.Tensor | None = None,
+        output_gate: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if self.use_direct_call:
             forward_context: ForwardContext = get_forward_context()
@@ -1132,6 +1138,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 output=output,
                 q_dcp_replicated=q_dcp_replicated,
                 mqa_q_prepared=mqa_q_prepared,
+                output_gate=output_gate,
             )
             return output
         else:
@@ -1146,16 +1153,29 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     self._k_scale,
                 )
             output = torch.empty(output_shape, dtype=q.dtype, device=q.device)
-            torch.ops.vllm.unified_mla_attention_with_output(
-                q,
-                kv_c_normed,
-                k_pe,
-                output,
-                encoded,
-                kv_cache_dummy_dep=kv_cache_dummy_dep,
-                q_dcp_replicated=q_dcp_replicated,
-                mqa_q_prepared=mqa_q_prepared,
-            )
+            if output_gate is not None:
+                torch.ops.vllm.unified_mla_attention_with_output(
+                    q,
+                    kv_c_normed,
+                    k_pe,
+                    output,
+                    encoded,
+                    kv_cache_dummy_dep=kv_cache_dummy_dep,
+                    q_dcp_replicated=q_dcp_replicated,
+                    mqa_q_prepared=mqa_q_prepared,
+                    output_gate=output_gate,
+                )
+            else:
+                torch.ops.vllm.unified_mla_attention_with_output(
+                    q,
+                    kv_c_normed,
+                    k_pe,
+                    output,
+                    encoded,
+                    kv_cache_dummy_dep=kv_cache_dummy_dep,
+                    q_dcp_replicated=q_dcp_replicated,
+                    mqa_q_prepared=mqa_q_prepared,
+                )
             return output
 
     @_dcp_gather_handoff_slot
@@ -1175,6 +1195,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         quant_tma_aligned: bool | None = None,
         q_dcp_replicated: torch.Tensor | None = None,
         mqa_q_prepared: torch.Tensor | None = None,
+        output_gate: torch.Tensor | None = None,
     ) -> torch.Tensor:
         assert output is not None, "Output tensor must be provided."
 
@@ -1237,6 +1258,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         q = q[:num_actual_toks, ...]
         if q_dcp_replicated is not None:
             q_dcp_replicated = q_dcp_replicated[:num_actual_toks, ...]
+        if output_gate is not None:
+            output_gate = output_gate[:num_actual_toks, ...]
         k_c_normed = k_c_normed[:num_actual_toks, ...]
         k_pe = k_pe[:num_actual_toks, ...]
 
@@ -1307,6 +1330,11 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 output=mha_output[num_mqa_tokens:num_actual_toks],
                 output_scale=mha_output_scale,
             )
+            if output_gate is not None and not mha_use_quant_output:
+                apply_output_sigmoid_gate_inplace(
+                    output[num_mqa_tokens:num_actual_toks],
+                    output_gate[num_mqa_tokens:num_actual_toks],
+                )
 
         shardq_exchanges = 0
         # A pure-prefill DCP step attends the all-gathered context with this
@@ -1469,8 +1497,20 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     attn_out = finalize_mla_pcp_decode(attn_out, self.num_heads)
 
             # v_up projection, unless the DCP merge already applied it
+            mqa_gate_applied = False
             if not use_fused_v_up_proj or dcp_gather is not None:
-                self._v_up_proj(attn_out, out=mqa_output_slice)
+                mqa_gate = (
+                    output_gate[:num_mqa_tokens]
+                    if output_gate is not None and not has_mla_lora
+                    else None
+                )
+                mqa_gate_applied = self._v_up_proj(
+                    attn_out, out=mqa_output_slice, output_gate=mqa_gate
+                )
+            if output_gate is not None and not mqa_gate_applied:
+                apply_output_sigmoid_gate_inplace(
+                    mqa_output_slice, output_gate[:num_mqa_tokens]
+                )
 
         if self.use_shardq:
             # Under DBO a microbatch that ran this layer without ShardQ still
@@ -1853,6 +1893,12 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 )
                 w_uk_t_cat = None if qrep_decode else self.W_UK_T_cat
                 if (
+                    isinstance(W_UK_T, torch.Tensor)
+                    and not qrep_decode
+                    and maybe_rocm_mla_wuk_bmm_cat_pe(mqa_q, W_UK_T, mqa_q_cat)
+                ):
+                    pass
+                elif (
                     w_uk_t_cat is not None
                     and B <= _ROCM_MLA_BMM_CAT_MAX_TOKENS
                     and mqa_q.shape == (B, N, P + R)
@@ -2272,11 +2318,17 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 gather_dcp=is_query and self.dcp_q_replicate,
             )
 
-    def _v_up_proj(self, x: torch.Tensor, out: torch.Tensor):
+    def _v_up_proj(
+        self,
+        x: torch.Tensor,
+        out: torch.Tensor,
+        output_gate: torch.Tensor | None = None,
+    ) -> bool:
         # Convert from (B, N, L) to (N, B, L)
         x = x.view(-1, self.num_heads, self.kv_lora_rank).transpose(0, 1)
         lora_input = x
         out = out.view(-1, self.num_heads, self.v_head_dim)
+        gate_applied = False
         if self.is_aiter_triton_fp4_bmm_enabled:
             out = rocm_aiter_ops.batched_gemm_a16wfp4(
                 x,
@@ -2293,16 +2345,6 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             x = rocm_aiter_ops.triton_fp8_bmm(
                 x, self.W_V, self.W_V_scale, group_size=128, transpose_bm=True, YQ=out
             )
-        elif (
-            self.is_aiter_triton_bf16_bmm_enabled
-            and rocm_aiter_ops.is_triton_bf16_bmm_tuned(
-                x.shape[0], x.shape[1], self.v_head_dim, self.kv_lora_rank
-            )
-        ):
-            # Same product as the torch.bmm fallback; the kernel takes W as (N, V, L).
-            rocm_aiter_ops.triton_bf16_bmm(
-                x, self.W_UV.transpose(1, 2), out.transpose(0, 1)
-            )
         elif self.is_amx_bmm_enabled:
             # bmm_cpu computes out[n] = mat1[n] @ mat2[n]^T against
             # AMXMLAImpl's own (N, V, L) packed W_UV -- same as prefill.
@@ -2313,12 +2355,30 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 True,
                 self.impl._w_scale,  # type: ignore[attr-defined]
             )
+        elif (
+            output_gate is not None
+            and self.W_UV_mxfp8 is None
+            and isinstance(self.W_UV, torch.Tensor)
+            and maybe_rocm_mla_wuv_bmm(x, self.W_UV, out, output_gate=output_gate)
+        ):
+            gate_applied = True
+        elif (
+            self.is_aiter_triton_bf16_bmm_enabled
+            and rocm_aiter_ops.is_triton_bf16_bmm_tuned(
+                x.shape[0], x.shape[1], self.v_head_dim, self.kv_lora_rank
+            )
+        ):
+            # Same product as the torch.bmm fallback; the kernel takes W as (N, V, L).
+            rocm_aiter_ops.triton_bf16_bmm(
+                x, self.W_UV.transpose(1, 2), out.transpose(0, 1)
+            )
         else:
             # Multiply + Transpose (N, B, L) x (N, L, V)->(N, B, V)->(B, N, V)
             w_uv = self.W_UV_mxfp8 if self.W_UV_mxfp8 is not None else self.W_UV
             mla_bmm(x, w_uv, out=out.transpose(0, 1))
 
         self._apply_lora_projection(lora_input, out, is_query=False)
+        return gate_applied
 
 
 @maybe_transfer_kv_layer
@@ -2409,6 +2469,7 @@ def unified_mla_attention_with_output(
     quant_tma_aligned: bool | None = None,
     q_dcp_replicated: torch.Tensor | None = None,
     mqa_q_prepared: torch.Tensor | None = None,
+    output_gate: torch.Tensor | None = None,
 ) -> None:
     # kv_cache_dummy_dep is not used but accepting it creates a data dependency
     # that ensures torch.compile preserves ordering between KV cache update and
@@ -2437,6 +2498,7 @@ def unified_mla_attention_with_output(
         quant_tma_aligned=quant_tma_aligned,
         q_dcp_replicated=q_dcp_replicated,
         mqa_q_prepared=mqa_q_prepared,
+        output_gate=output_gate,
     )
 
 
