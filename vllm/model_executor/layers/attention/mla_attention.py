@@ -1675,7 +1675,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         side_stream.wait_event(ev_fork)
 
         # Phase 1: main_stream gathers DCP scores while side_stream absorbs Q.
-        gathered_scores = impl.gather_dcp_scores(num_mqa_tokens)
+        gathered_scores = impl.gather_dcp_scores(num_mqa_tokens, attn_metadata)
         ev_scores_ready.record(main_stream)
 
         with torch.cuda.stream(side_stream):

@@ -116,7 +116,9 @@ def test_mla_dcp_scores_overlap_serialization_and_parity_gpu(
 
     call_log: list[tuple[str, int]] = []
 
-    def _fake_gather_dcp_scores(num_actual_toks: int) -> torch.Tensor:
+    def _fake_gather_dcp_scores(
+        num_actual_toks: int, _attn_metadata: object = None
+    ) -> torch.Tensor:
         cur = torch.cuda.current_stream(device).cuda_stream
         call_log.append(("gather_dcp_scores", cur))
         out = torch.empty(
@@ -316,7 +318,9 @@ def test_forward_mqa_uses_precomputed_dcp_topk_without_regather(
     impl.qk_rope_head_dim = R
     impl.scale = 1.0
 
-    def _forbid_gather(_num_actual_toks: int) -> torch.Tensor:
+    def _forbid_gather(
+        _num_actual_toks: int, _attn_metadata: object = None
+    ) -> torch.Tensor:
         raise AssertionError("gather_dcp_scores must not be called")
 
     impl.gather_dcp_scores = _forbid_gather  # type: ignore[method-assign]
@@ -356,3 +360,56 @@ def test_forward_mqa_uses_precomputed_dcp_topk_without_regather(
     assert seen["indptr"] is indptr
     assert seen["has_invalid"] is False
 
+
+def test_merge_gathered_dcp_scores_skips_transpose_when_pre_transposed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When gather_dcp_scores returns pre-transposed `(scores, score_ends)`,
+    merge_gathered_dcp_scores passes them straight to merge_dcp_scores."""
+    B, dcp_world_size, dcp_rank, K = 4, 8, 2, 16
+    impl = _make_stub_impl(
+        dcp_world_size=dcp_world_size,
+        dcp_rank=dcp_rank,
+        dcp_scores=torch.zeros((B, K), dtype=torch.float32),
+        topk_indices_buffer=torch.zeros((B, K), dtype=torch.int32),
+    )
+
+    def _forbid_transpose(*_args, **_kwargs):
+        raise AssertionError("transpose_and_bound_dcp_scores must not be called")
+
+    captured: dict[str, object] = {}
+
+    def _fake_merge(scores, local_indices, *_args, row_ends=None, **_kwargs):
+        captured["scores"] = scores
+        captured["row_ends"] = row_ends
+        return (
+            torch.zeros((B * K,), dtype=torch.int32),
+            torch.zeros((B + 1,), dtype=torch.int32),
+        )
+
+    monkeypatch.setattr(
+        "vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse."
+        "transpose_and_bound_dcp_scores",
+        _forbid_transpose,
+    )
+    monkeypatch.setattr(
+        "vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse.merge_dcp_scores",
+        _fake_merge,
+    )
+
+    pre_scores = torch.zeros((B, dcp_world_size * K), dtype=torch.float32)
+    pre_ends = torch.zeros((B,), dtype=torch.int32)
+    meta = SimpleNamespace(
+        block_size=1,
+        block_table=torch.zeros((B, 4), dtype=torch.int32),
+        req_id_per_token=torch.arange(B, dtype=torch.int32),
+    )
+    kv_cache = torch.zeros((8, 1, 656), dtype=torch.uint8)
+    impl.merge_gathered_dcp_scores(
+        (pre_scores, pre_ends),
+        kv_cache,
+        meta,  # type: ignore[arg-type]
+        B,
+    )
+    assert captured["scores"] is pre_scores
+    assert captured["row_ends"] is pre_ends
