@@ -411,6 +411,19 @@ class NixlPullConnector(NixlBaseConnector):
                 vllm_config, self.engine_id, kv_cache_config
             )
 
+    @property
+    def supports_transfer_polling(self) -> bool:
+        if (
+            self.connector_worker is not None
+            and isinstance(self.connector_worker, NixlPullConnectorWorker)
+            and self.connector_worker.dedup_replicated_kv_enabled
+        ):
+            # Replicated-KV dedup runs cross-rank TP consensus & fanout inside
+            # get_transfer_results(), which must execute symmetrically on every
+            # TP rank rather than from independent inter-step worker polls.
+            return False
+        return super().supports_transfer_polling
+
     @classmethod
     def supports_sleep_mode(cls, kv_transfer_config: KVTransferConfig) -> bool:
         # Sleep mode is only validated with the UCX backend.
