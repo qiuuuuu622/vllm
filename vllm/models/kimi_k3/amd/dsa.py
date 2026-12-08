@@ -44,6 +44,7 @@ from vllm.model_executor.layers.sparse_attn_indexer import SparseAttnIndexer
 from vllm.model_executor.layers.sparse_indexer.dcp_aggregate import DcpTopkAggregator
 from vllm.model_executor.utils import refill_derived
 from vllm.models.kimi_k3.common.dsa_cache import KimiK3IndexerCache
+from vllm.platforms import current_platform
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
@@ -115,6 +116,81 @@ def _strided_layer_norm_kernel(
         y.to(out_ptr.dtype.element_ty),
         mask=mask,
     )
+
+
+@triton.jit
+def _dsa_indexer_prep_kernel(
+    q_ptr,
+    q_stride0,
+    q_stride1,
+    v_ptr,
+    v_stride0,
+    k_ptr,
+    k_stride0,
+    kw_ptr,
+    kb_ptr,
+    q_fp8_ptr,
+    q_fp8_stride0,
+    q_fp8_stride1,
+    w_out_ptr,
+    w_out_stride0,
+    k_out_ptr,
+    k_out_stride0,
+    weight_scale,
+    softmax_scale,
+    eps,
+    fp8_min: tl.constexpr,
+    fp8_max: tl.constexpr,
+    NUM_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    HEAD_BLOCK: tl.constexpr,
+):
+    """Fuse DSA indexer K LayerNorm, Q per-head UE8M0 FP8 quant, and weight
+    scaling into one launch (grid = (M, NUM_HEADS + 1))."""
+    row = tl.program_id(0)
+    pid_h = tl.program_id(1)
+    if pid_h < NUM_HEADS:
+        q_cols = tl.arange(0, HEAD_BLOCK)
+        q_mask = q_cols < HEAD_DIM
+        q_vals = tl.load(
+            q_ptr + row * q_stride0 + pid_h * q_stride1 + q_cols,
+            mask=q_mask,
+            other=0.0,
+        ).to(tl.float32)
+        absmax = tl.max(tl.abs(q_vals), axis=0)
+        scale_raw = tl.maximum(absmax * (1.0 / fp8_max), 1e-10)
+        scale = tl.math.exp2(tl.ceil(tl.log2(scale_raw)))
+        q_scaled = tl.clamp(q_vals / scale, fp8_min, fp8_max).to(
+            q_fp8_ptr.dtype.element_ty
+        )
+        tl.store(
+            q_fp8_ptr + row * q_fp8_stride0 + pid_h * q_fp8_stride1 + q_cols,
+            q_scaled,
+            mask=q_mask,
+        )
+        v_raw = tl.load(v_ptr + row * v_stride0 + pid_h)
+        # Match _index_weights_kernel: round weight_scale in projection dtype.
+        v_rounded = (v_raw.to(tl.float32) * weight_scale).to(v_ptr.dtype.element_ty)
+        weight = v_rounded.to(tl.float32) * scale * softmax_scale
+        tl.store(w_out_ptr + row * w_out_stride0 + pid_h, weight)
+    else:
+        k_cols = tl.arange(0, HEAD_BLOCK)
+        k_mask = k_cols < HEAD_DIM
+        k_vals = tl.load(
+            k_ptr + row * k_stride0 + k_cols, mask=k_mask, other=0.0
+        ).to(tl.float32)
+        mean = tl.sum(k_vals, axis=0) / HEAD_DIM
+        diff = tl.where(k_mask, k_vals - mean, 0.0)
+        var = tl.sum(diff * diff, axis=0) / HEAD_DIM
+        inv_std = tl.rsqrt(var + eps)
+        kw = tl.load(kw_ptr + k_cols, mask=k_mask, other=1.0).to(tl.float32)
+        kb = tl.load(kb_ptr + k_cols, mask=k_mask, other=0.0).to(tl.float32)
+        k_normed = (diff * inv_std) * kw + kb
+        tl.store(
+            k_out_ptr + row * k_out_stride0 + k_cols,
+            k_normed.to(k_out_ptr.dtype.element_ty),
+            mask=k_mask,
+        )
 
 
 @triton.jit
@@ -710,6 +786,66 @@ class KimiK3DSAIndexer(nn.Module):
         )
         if precomputed_kv is not None:
             index_k_raw, index_v = precomputed_kv
+            if (
+                not self.use_fp4
+                and isinstance(self.k_index_norm, KimiK3DSAIndexerKNorm)
+                and self.quant_block_size == self.index_head_dim
+                and self.scale_fmt == "ue8m0"
+                and index_q.is_cuda
+                and index_k_raw.is_cuda
+                and index_v.is_cuda
+                and index_q.shape[0] > 0
+                and index_q.stride(-1) == 1
+                and index_k_raw.stride(-1) == 1
+                and index_v.stride(-1) == 1
+                and not envs.VLLM_BATCH_INVARIANT
+            ):
+                m = index_q.shape[0]
+                fp8_dtype = current_platform.fp8_dtype()
+                finfo = torch.finfo(fp8_dtype)
+                q_fp8 = torch.empty(
+                    index_q.shape, dtype=fp8_dtype, device=index_q.device
+                )
+                weights = torch.empty(
+                    (m, self.index_num_heads),
+                    dtype=torch.float32,
+                    device=index_q.device,
+                )
+                index_k = torch.empty(
+                    index_k_raw.shape,
+                    dtype=index_k_raw.dtype,
+                    device=index_k_raw.device,
+                )
+                _dsa_indexer_prep_kernel[(m, self.index_num_heads + 1)](
+                    index_q,
+                    index_q.stride(0),
+                    index_q.stride(1),
+                    index_v,
+                    index_v.stride(0),
+                    index_k_raw,
+                    index_k_raw.stride(0),
+                    self.k_index_norm.weight,
+                    self.k_index_norm.bias,
+                    q_fp8,
+                    q_fp8.stride(0),
+                    q_fp8.stride(1),
+                    weights,
+                    weights.stride(0),
+                    index_k,
+                    index_k.stride(0),
+                    self.indexer_weight_scale,
+                    self.index_softmax_scale,
+                    self.k_index_norm.eps,
+                    fp8_min=finfo.min,
+                    fp8_max=finfo.max,
+                    NUM_HEADS=self.index_num_heads,
+                    HEAD_DIM=self.index_head_dim,
+                    HEAD_BLOCK=triton.next_power_of_2(self.index_head_dim),
+                    num_warps=2,
+                )
+                return self._dispatch_fp8_indexer(
+                    hidden_states, q_fp8, index_k, weights
+                )
             if not isinstance(self.k_index_norm, KimiK3DSAIndexerKNorm):
                 index_k_raw = index_k_raw.contiguous()
             index_k = self.k_index_norm(index_k_raw)
@@ -739,6 +875,15 @@ class KimiK3DSAIndexer(nn.Module):
                 )
             return self.topk_indices_buffer
         q_fp8, weights = self._quantize_index_q_and_weights(index_q, index_v)
+        return self._dispatch_fp8_indexer(hidden_states, q_fp8, index_k, weights)
+
+    def _dispatch_fp8_indexer(
+        self,
+        hidden_states: torch.Tensor,
+        q_fp8: torch.Tensor,
+        index_k: torch.Tensor,
+        weights: torch.Tensor,
+    ) -> torch.Tensor:
         # Under a dummy run kv_cache is an empty placeholder and the op takes
         # its workspace-reservation path.
         indexer_op = self.indexer_op
