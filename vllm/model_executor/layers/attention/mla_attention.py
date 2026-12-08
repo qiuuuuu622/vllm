@@ -1346,16 +1346,22 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 )
 
         shardq_exchanges = 0
-        # A pure-prefill DCP step attends the all-gathered context with this
-        # rank's heads: no query all-gather and no LSE combine.
+        # A prefill (or split mixed-batch) DCP step attends the all-gathered
+        # prefill context with this rank's heads: no query all-gather and no
+        # LSE combine for the prefill tokens.
         dcp_gather = (
             getattr(attn_metadata, "dcp_prefill_gather", None)
             if self.impl.dcp_world_size > 1
             and not self.use_pcp
+            and not use_mha
+            and shardq is None
+            and gathered_context is None
             and mqa_q_prepared is None
             and q_dcp_replicated is None
             else None
         )
+        if dcp_gather is not None and dcp_gather.num_decode_tokens >= num_mqa_tokens:
+            dcp_gather = None
         akr_q = None
         akr_state = getattr(self, "_akr_ms_state", None)
         if akr_state is not None and akr_state.q_lat is not None:
@@ -1364,6 +1370,32 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         if akr_q is not None and num_mqa_tokens > 0:
             self._akr_decode(
                 akr_q, kv_cache, attn_metadata, output[:num_mqa_tokens], output_gate
+            )
+        elif (
+            num_mqa_tokens > 0
+            and dcp_gather is not None
+            and dcp_gather.num_decode_tokens > 0
+        ):
+            has_mla_lora = hasattr(self.kv_b_proj, "apply_mla_absorbed_kv_b_lora")
+            w_uv_dcp = (
+                self.W_UV_dcp_mxfp8
+                if self.W_UV_dcp_mxfp8 is not None
+                else self.W_UV_dcp
+            )
+            use_fused_v_up_proj = (
+                w_uv_dcp is not None and not has_mla_lora and gathered_context is None
+            )
+            self._forward_dcp_mixed_prefill_gather(
+                q,
+                kv_cache,
+                attn_metadata,
+                dcp_gather,
+                output,
+                output_gate,
+                num_mqa_tokens=num_mqa_tokens,
+                has_mla_lora=has_mla_lora,
+                w_uv_dcp=w_uv_dcp,
+                use_fused_v_up_proj=use_fused_v_up_proj,
             )
         elif num_mqa_tokens > 0:
             has_mla_lora = hasattr(self.kv_b_proj, "apply_mla_absorbed_kv_b_lora")
@@ -1598,6 +1630,107 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         if self.use_pcp and output_padded.shape[0] > num_actual_toks:
             output_padded[num_actual_toks:].zero_()
         return output_padded
+
+    def _forward_dcp_mixed_prefill_gather(
+        self,
+        q: torch.Tensor,
+        kv_cache: torch.Tensor,
+        attn_metadata: "MLACommonMetadata",
+        dcp_gather: Any,
+        output: torch.Tensor,
+        output_gate: torch.Tensor | None,
+        *,
+        num_mqa_tokens: int,
+        has_mla_lora: bool,
+        w_uv_dcp: Any,
+        use_fused_v_up_proj: bool,
+    ) -> None:
+        """Split a mixed DCP step into decode MQA + prefill gathered-KV MQA.
+
+        Leading decode tokens keep the small DCP query-gather + LSE-combine
+        path, while trailing prefill tokens attend the gathered prefill KV
+        workspace with local heads (avoiding gigabyte-scale query all-gather
+        and all-to-all combine on mixed batches).
+        """
+        assert self.dcp_manager is not None
+        assert self.dcp_manager.query_gather is not None
+        n_dec = int(dcp_gather.num_decode_tokens)
+        assert 0 < n_dec < num_mqa_tokens
+
+        fused_q_heads = self._fused_decode_query_heads(attn_metadata)
+        mqa_q = self._prepare_mqa_query(
+            q[:num_mqa_tokens],
+            qrep_decode=False,
+            fused_q_heads=fused_q_heads,
+            gather_query=True,
+            gather_dcp_query=False,
+        )
+        if isinstance(mqa_q, tuple):
+            mqa_q = (
+                mqa_q[0].contiguous()
+                if mqa_q[1].shape[-1] == 0
+                else torch.cat(mqa_q, dim=-1)
+            )
+        impl = cast(Any, self.impl)
+
+        # 1. Decode slice: gather only decode query tokens and combine via DCP.
+        dec_q = self.dcp_manager.query_gather(mqa_q[:n_dec])
+        dec_out, dec_lse = impl.forward_mqa(dec_q, kv_cache, attn_metadata, self)
+        assert dec_lse is not None
+        decode_metadata = attn_metadata.decode
+        dec_seq_lens = (
+            decode_metadata.seq_lens
+            if decode_metadata is not None
+            else cast(torch.Tensor, attn_metadata.seq_lens)[: attn_metadata.num_decodes]  # type: ignore[attr-defined]
+        )
+        dec_qsl = attn_metadata.query_start_loc[: attn_metadata.num_decodes + 1]
+        dec_output_slice = output[:n_dec]
+        dec_gate_applied = False
+        if use_fused_v_up_proj:
+            assert self.dcp_manager.v_up_proj_combine is not None
+            self.dcp_manager.v_up_proj_combine(
+                dec_out,
+                dec_lse,
+                w_uv_dcp,
+                dec_output_slice,
+                seq_lens=dec_seq_lens,
+                query_start_loc=dec_qsl,
+            )
+        else:
+            dec_out = self.dcp_manager.combine(
+                dec_out,
+                dec_lse,
+                seq_lens=dec_seq_lens,
+                query_start_loc=dec_qsl,
+            )
+            dec_gate = (
+                output_gate[:n_dec]
+                if output_gate is not None and not has_mla_lora
+                else None
+            )
+            dec_gate_applied = self._v_up_proj(
+                dec_out, out=dec_output_slice, output_gate=dec_gate
+            )
+        if output_gate is not None and not dec_gate_applied:
+            apply_output_sigmoid_gate_inplace(dec_output_slice, output_gate[:n_dec])
+
+        # 2. Prefill slice: local heads over gathered prefill KV (no query gather).
+        prefill_out = impl.forward_mqa_dcp_gathered(
+            mqa_q[n_dec:], kv_cache, attn_metadata, dcp_gather, self
+        )
+        prefill_output_slice = output[n_dec:num_mqa_tokens]
+        prefill_gate = (
+            output_gate[n_dec:num_mqa_tokens]
+            if output_gate is not None and not has_mla_lora
+            else None
+        )
+        prefill_gate_applied = self._v_up_proj(
+            prefill_out, out=prefill_output_slice, output_gate=prefill_gate
+        )
+        if output_gate is not None and not prefill_gate_applied:
+            apply_output_sigmoid_gate_inplace(
+                prefill_output_slice, output_gate[n_dec:num_mqa_tokens]
+            )
 
     def _forward_dcp_decode(
         self,

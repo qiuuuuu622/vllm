@@ -25,6 +25,7 @@ from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
     rejection_sample,
 )
 from vllm.v1.worker.gpu.spec_decode.vocab_shard_rejection import (
+    sharded_draft_allowed,
     sharded_rejection_sample,
 )
 
@@ -516,13 +517,16 @@ class RejectionSampler:
         shard_info: VocabShardInfo,
     ) -> bool:
         """Pure-CPU check whether speculative verification can stay vocab-sharded."""
+        is_synthetic = self.synthetic_conditional_rates is not None
         return bool(
             self.sampler.can_sample_vocab_sharded(input_batch.idx_mapping_np)
             and self.watermark_key is None
             and self.fly_window_size == 0
-            and self.synthetic_conditional_rates is None
-            and (draft_logits is None or draft_logits.vocab_sharded)
-            and self.sampler.sampling_states.draft_temperature_scale == 1.0
+            and (is_synthetic or draft_logits is None or draft_logits.vocab_sharded)
+            and (
+                is_synthetic
+                or self.sampler.sampling_states.draft_temperature_scale == 1.0
+            )
             and num_logits <= get_max_chunk_logits(shard_info.shard_width)
         )
 
@@ -542,6 +546,12 @@ class RejectionSampler:
             input_batch.expanded_local_pos,
             self.sampler.req_states.prefill_len.gpu,
         )
+        draft_allowed = None
+        if self.synthetic_conditional_rates is not None:
+            draft_allowed = sharded_draft_allowed(
+                local_logits, draft_sampled, shard_info
+            )
+            draft_logits = None
         processed_logits = self.sampler.apply_sharded_sampling_params(
             local_logits,
             input_batch.expanded_idx_mapping,
@@ -561,6 +571,8 @@ class RejectionSampler:
             self.sampler.sampling_states.seeds.gpu,
             self.num_speculative_steps,
             shard_info,
+            synthetic_conditional_rates=self.synthetic_conditional_rates,
+            synthetic_draft_allowed=draft_allowed,
             use_fp64=self.sampler.use_fp64_gumbel,
             use_block_verification=self.use_block_verification,
             skip_masked_vocab_blocks=bool(

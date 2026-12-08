@@ -18,6 +18,7 @@ from tests.v1.worker.test_gpu_vocab_shard import (
     run_tp_sim,
     shard_logits,
 )
+from vllm.config.speculative import SpeculativeConfig
 from vllm.model_executor.layers.logits_processor import _topk
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
 from vllm.v1.worker.gpu.sample import vocab_shard
@@ -28,8 +29,14 @@ from vllm.v1.worker.gpu.sample.vocab_shard import (
 from vllm.v1.worker.gpu.sample.vocab_shard_topk import apply_sharded_top_k_top_p
 from vllm.v1.worker.gpu.spec_decode import vocab_shard_rejection
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
+from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
+    RejectionSampler,
+    _draft_allowed,
+    unconditional_to_conditional_rates,
+)
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import rejection_sample
 from vllm.v1.worker.gpu.spec_decode.vocab_shard_rejection import (
+    sharded_draft_allowed,
     sharded_rejection_sample,
 )
 
@@ -477,6 +484,296 @@ def test_sharded_block_rejection_512b_aligned_boundary(
         extra_modules=(vocab_shard_rejection,),
     )
     torch.accelerator.synchronize()
+    for got_s, got_n in res:
+        assert torch.equal(got_n, ref_n)
+        for req in range(b_size):
+            n = int(ref_n[req].item())
+            assert torch.equal(got_s[req, :n], ref_s[req, :n])
+
+
+def test_rejection_sampler_can_verify_vocab_sharded_synthetic():
+    """Verify CPU gating allows synthetic verification on vocab-sharded logits
+    even when `draft_logits` is non-sharded, while still gating FLy/watermark."""
+    infos, _ = make_shard_infos(129280, tp_size=8)
+    rs = RejectionSampler.__new__(RejectionSampler)
+    rs.sampler = SimpleNamespace(can_sample_vocab_sharded=lambda _idx: True)
+    rs.watermark_key = None
+    rs.fly_window_size = 0
+    rs.synthetic_conditional_rates = torch.tensor(
+        unconditional_to_conditional_rates(
+            SpeculativeConfig._resolve_synthetic_acceptance_rates(5, None, 3.59)
+        ),
+        dtype=torch.float32,
+    )
+    batch = SimpleNamespace(idx_mapping_np=np.array([0, 1, 2], dtype=np.int32))
+    unsharded_dc = SimpleNamespace(vocab_sharded=False)
+    sharded_dc = SimpleNamespace(vocab_sharded=True)
+
+    assert rs.can_verify_vocab_sharded(384, batch, None, infos[0])
+    assert rs.can_verify_vocab_sharded(384, batch, unsharded_dc, infos[0])
+    assert rs.can_verify_vocab_sharded(384, batch, sharded_dc, infos[0])
+
+    # FLy cost-on-synthetic overlay and watermarking must still fall back.
+    rs.fly_window_size = 2
+    assert not rs.can_verify_vocab_sharded(384, batch, None, infos[0])
+    rs.fly_window_size = 0
+
+    rs.watermark_key = 123
+    assert not rs.can_verify_vocab_sharded(384, batch, None, infos[0])
+    rs.watermark_key = None
+
+    # Non-synthetic still requires vocab-sharded (or absent) draft_logits.
+    rs.synthetic_conditional_rates = None
+    assert not rs.can_verify_vocab_sharded(384, batch, unsharded_dc, infos[0])
+    assert rs.can_verify_vocab_sharded(384, batch, sharded_dc, infos[0])
+
+
+@pytest.mark.parametrize("org_vocab,tp_size", [(129, 4), (4103, 4), (50, 8)])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_sharded_draft_allowed_exact_cpu(
+    org_vocab: int, tp_size: int, dtype: torch.dtype
+):
+    """Verify `sharded_draft_allowed` matches `_draft_allowed` across shards,
+    trailing zero-width ranks, -inf masks, NaNs, -1 placeholders, and empty."""
+    torch.manual_seed(17)
+    infos, sw = make_shard_infos(org_vocab, tp_size)
+    num_logits = 24
+    full_logits = torch.randn(num_logits, org_vocab, dtype=dtype)
+    mask = torch.rand(num_logits, org_vocab) < 0.35
+    full_logits[mask] = float("-inf")
+    full_logits[3, 0] = float("nan")
+    full_logits[5, org_vocab - 1] = float("-inf")
+
+    draft_sampled = torch.randint(0, org_vocab, (num_logits,), dtype=torch.int64)
+    draft_sampled[4] = 0  # verifies row 3 -> NaN must be disallowed
+    draft_sampled[6] = org_vocab - 1  # verifies row 5 -> -inf must be disallowed
+    draft_sampled[9] = -1  # placeholder draft token
+
+    ref = _draft_allowed(full_logits, draft_sampled)
+    shards = shard_logits(full_logits, infos, sw)
+    for draft_dtype in (torch.int32, torch.int64):
+        ds = draft_sampled.to(draft_dtype)
+        got = run_tp_sim(
+            tp_size,
+            lambda r, _ds=ds: sharded_draft_allowed(shards[r], _ds, infos[r]),
+            extra_modules=(vocab_shard_rejection,),
+        )
+        for r in range(tp_size):
+            assert got[r].dtype == torch.bool
+            assert torch.equal(got[r], ref)
+
+    # Empty logits batch.
+    empty_shards = [torch.empty((0, sw), dtype=dtype) for _ in range(tp_size)]
+    empty_draft = torch.empty((0,), dtype=torch.int32)
+    got_empty = run_tp_sim(
+        tp_size,
+        lambda r: sharded_draft_allowed(empty_shards[r], empty_draft, infos[r]),
+        extra_modules=(vocab_shard_rejection,),
+    )
+    for r in range(tp_size):
+        assert got_empty[r].shape == (0,) and got_empty[r].dtype == torch.bool
+
+
+@requires_cuda
+@pytest.mark.parametrize("org_vocab", [16384, 4103, 50])
+@pytest.mark.parametrize("use_fp64", [False, True])
+def test_sharded_synthetic_rejection_bit_exact(org_vocab: int, use_fp64: bool):
+    """Bit-exact equivalence between `sharded_rejection_sample` and
+    `rejection_sample` in synthetic mode across greedy, stochastic + top-p,
+    hard -inf masks, -1 placeholders, and ignored draft_logits caches."""
+    _topk(torch.randn(2, 64, device=DEVICE), 2)
+    torch.manual_seed(91)
+    tp_size, b_size, k_spec = 4, 12, 5
+    m_total = b_size * (k_spec + 1)
+    infos, sw = make_shard_infos(org_vocab, tp_size)
+
+    raw_target = (
+        torch.randn(m_total, org_vocab, dtype=torch.float32, device=DEVICE) * 2.5
+    )
+    # Apply hard -inf masks across shards (simulating grammar / banned tokens).
+    hard_mask = torch.rand(m_total, org_vocab, device=DEVICE) < 0.25
+    # Guarantee at least one unmasked token in every row.
+    hard_mask[:, 0] = False
+    raw_target[hard_mask] = float("-inf")
+
+    idx_m = torch.arange(b_size, dtype=torch.int32, device=DEVICE)
+    cu = torch.arange(0, m_total + 1, k_spec + 1, dtype=torch.int32, device=DEVICE)
+    exp_idx = idx_m.repeat_interleave(k_spec + 1)
+    exp_pos = torch.arange(k_spec + 1, dtype=torch.int32, device=DEVICE).repeat(b_size)
+    pos = torch.arange(m_total, dtype=torch.int64, device=DEVICE) + 25
+    temp = torch.tensor(
+        [0.0, 0.0, 0.0, 0.6, 0.8, 1.0, 1.2, 0.0, 0.7, 1.0, 0.9, 0.0],
+        dtype=torch.float32,
+        device=DEVICE,
+    )
+    seeds = torch.arange(2000, 2000 + b_size, dtype=torch.int64, device=DEVICE)
+    draft_sampled = torch.randint(
+        0, org_vocab, (m_total,), dtype=torch.int32, device=DEVICE
+    )
+    # Placeholder -1 drafts on both a greedy request (req 2) and stochastic (req 6).
+    draft_sampled[2 * (k_spec + 1) + 2] = -1
+    draft_sampled[6 * (k_spec + 1) + 3] = -1
+
+    rates = SpeculativeConfig._resolve_synthetic_acceptance_rates(k_spec, None, 3.59)
+    cond_rates = torch.tensor(
+        unconditional_to_conditional_rates(rates), dtype=torch.float32, device=DEVICE
+    )
+
+    # Hard masks checked BEFORE top-k / top-p sampling filters.
+    ref_allowed = _draft_allowed(raw_target, draft_sampled.to(torch.int64))
+    kt = torch.full((m_total,), min(32, org_vocab), dtype=torch.int32, device=DEVICE)
+    pt = torch.full((m_total,), 0.95, dtype=torch.float32, device=DEVICE)
+    ref_processed = apply_top_k_top_p_pytorch(raw_target.clone(), kt, pt)
+    ref_s, ref_n = rejection_sample(
+        ref_processed,
+        None,
+        draft_sampled,
+        cu,
+        pos,
+        idx_m,
+        exp_idx,
+        exp_pos,
+        temp,
+        seeds,
+        k_spec,
+        synthetic_conditional_rates=cond_rates,
+        synthetic_draft_allowed=ref_allowed,
+        use_fp64=use_fp64,
+        skip_masked_vocab_blocks=True,
+    )
+
+    # Pass an unsharded draft cache to ensure synthetic mode ignores it safely.
+    unsharded_dc = DraftLogitsCache.__new__(DraftLogitsCache)
+    unsharded_dc.row_mapping = None
+    unsharded_dc.values = torch.empty(0, device=DEVICE)
+    unsharded_dc.vocab_sharded = False
+
+    t_sh = shard_logits(raw_target, infos, sw)
+
+    def run_pipeline(r: int):
+        allowed = sharded_draft_allowed(t_sh[r], draft_sampled, infos[r])
+        apply_sharded_top_k_top_p(
+            t_sh[r],
+            kt,
+            pt,
+            infos[r],
+            max_active_k=min(32, org_vocab),
+            has_topp_only_rows=False,
+        )
+        return sharded_rejection_sample(
+            t_sh[r],
+            unsharded_dc,
+            draft_sampled,
+            cu,
+            pos,
+            idx_m,
+            exp_idx,
+            exp_pos,
+            temp,
+            seeds,
+            k_spec,
+            infos[r],
+            synthetic_conditional_rates=cond_rates,
+            synthetic_draft_allowed=allowed,
+            use_fp64=use_fp64,
+            skip_masked_vocab_blocks=True,
+        )
+
+    res = run_tp_sim(tp_size, run_pipeline, extra_modules=(vocab_shard_rejection,))
+    for got_s, got_n in res:
+        assert torch.equal(got_n, ref_n)
+        for req in range(b_size):
+            n = int(ref_n[req].item())
+            assert torch.equal(got_s[req, :n], ref_s[req, :n])
+            for j in range(n):
+                row_idx = req * (k_spec + 1) + j
+                tok = int(got_s[req, j].item())
+                assert not bool(hard_mask[row_idx, tok].item())
+
+
+@requires_cuda
+@pytest.mark.parametrize("temperature", [0.0, 0.8])
+def test_sharded_synthetic_rejection_mean_acceptance_length_359(temperature: float):
+    """Verify sharded synthetic rejection hits exact target mean acceptance
+    length 3.59 (K=5, top_p=0.95) and matches unsharded rejection bit-for-bit."""
+    torch.manual_seed(123)
+    org_vocab, tp_size, b_size, k_spec = 1024, 4, 4096, 5
+    m_total = b_size * (k_spec + 1)
+    infos, sw = make_shard_infos(org_vocab, tp_size)
+
+    raw_target = torch.randn(m_total, org_vocab, dtype=torch.float32, device=DEVICE)
+    idx_m = torch.arange(b_size, dtype=torch.int32, device=DEVICE)
+    cu = torch.arange(0, m_total + 1, k_spec + 1, dtype=torch.int32, device=DEVICE)
+    exp_idx = idx_m.repeat_interleave(k_spec + 1)
+    exp_pos = torch.arange(k_spec + 1, dtype=torch.int32, device=DEVICE).repeat(b_size)
+    pos = torch.arange(m_total, dtype=torch.int64, device=DEVICE) + 10
+    temp = torch.full((b_size,), temperature, dtype=torch.float32, device=DEVICE)
+    seeds = torch.arange(5000, 5000 + b_size, dtype=torch.int64, device=DEVICE)
+    draft_sampled = torch.randint(
+        0, org_vocab, (m_total,), dtype=torch.int32, device=DEVICE
+    )
+
+    rates = SpeculativeConfig._resolve_synthetic_acceptance_rates(k_spec, None, 3.59)
+    cond_rates = torch.tensor(
+        unconditional_to_conditional_rates(rates), dtype=torch.float32, device=DEVICE
+    )
+
+    ref_allowed = _draft_allowed(raw_target, draft_sampled.to(torch.int64))
+    pt = torch.full((m_total,), 0.95, dtype=torch.float32, device=DEVICE)
+    ref_processed = (
+        apply_top_k_top_p_pytorch(raw_target.clone(), None, pt)
+        if temperature > 0.0
+        else raw_target
+    )
+    ref_s, ref_n = rejection_sample(
+        ref_processed,
+        None,
+        draft_sampled,
+        cu,
+        pos,
+        idx_m,
+        exp_idx,
+        exp_pos,
+        temp,
+        seeds,
+        k_spec,
+        synthetic_conditional_rates=cond_rates,
+        synthetic_draft_allowed=ref_allowed,
+    )
+
+    t_sh = shard_logits(raw_target, infos, sw)
+
+    def run_pipeline(r: int):
+        allowed = sharded_draft_allowed(t_sh[r], draft_sampled, infos[r])
+        if temperature > 0.0:
+            apply_sharded_top_k_top_p(
+                t_sh[r],
+                None,
+                pt,
+                infos[r],
+                max_active_k=0,
+                has_topp_only_rows=True,
+            )
+        return sharded_rejection_sample(
+            t_sh[r],
+            None,
+            draft_sampled,
+            cu,
+            pos,
+            idx_m,
+            exp_idx,
+            exp_pos,
+            temp,
+            seeds,
+            k_spec,
+            infos[r],
+            synthetic_conditional_rates=cond_rates,
+            synthetic_draft_allowed=allowed,
+        )
+
+    res = run_tp_sim(tp_size, run_pipeline, extra_modules=(vocab_shard_rejection,))
+    mean_len = float(res[0][1].float().mean().item())
+    assert abs(mean_len - 3.59) < 0.03, f"Expected mean ~3.59, got {mean_len:.4f}"
     for got_s, got_n in res:
         assert torch.equal(got_n, ref_n)
         for req in range(b_size):

@@ -2666,8 +2666,36 @@ class MLADCPManager:
             return query
         return self._gather_query(query)
 
+    def _can_use_rocm_coalesced_query_gather(self, query: torch.Tensor) -> bool:
+        if (
+            not current_platform.is_rocm()
+            or not query.is_cuda
+            or query.ndim != 3
+            or query.shape[0] == 0
+            or not query.is_contiguous()
+            or torch.cuda.is_current_stream_capturing()
+            or not hasattr(self.group, "all_gather_into")
+        ):
+            return False
+        # Keep small tensors on AITER IPC custom all-gather (which gathers
+        # directly into head-major layout without a separate transpose pass).
+        dev_comm = getattr(self.group, "device_communicator", None)
+        aiter_comm = getattr(dev_comm, "aiter_ar_comm", None)
+        return not (
+            getattr(dev_comm, "use_aiter_tp_all_gather", False)
+            and aiter_comm is not None
+            and aiter_comm.should_custom_ag(query)
+        )
+
     def _gather_query(self, query: torch.Tensor) -> torch.Tensor:
-        query = self.group.all_gather(query, dim=1)
+        if self._can_use_rocm_coalesced_query_gather(query):
+            T, H, D = query.shape
+            W = self.group.world_size
+            raw = torch.empty((W, T, H, D), dtype=query.dtype, device=query.device)
+            self.group.all_gather_into(raw.view(W * T, H, D), query)
+            query = _transpose_dcp_gathered_query(raw)
+        else:
+            query = self.group.all_gather(query, dim=1)
         if self.padded_num_heads is not None:
             query = reserve_query_head_storage(query, self.padded_num_heads)
         return query
@@ -2724,6 +2752,47 @@ class MLADCPManager:
         local_kv: torch.Tensor,
     ) -> object:
         return self._kv_gather(gathered_kv, local_kv)
+
+
+@triton.jit(do_not_specialize=["T", "M"])
+def _transpose_dcp_gathered_query_kernel(
+    src_ptr,
+    dst_ptr,
+    T,
+    M,
+    W: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+):
+    """Coalesced `[W, T, M] -> [T, W, M]` copy for large DCP query all-gather.
+
+    Replaces PyTorch's generic non-contiguous `movedim(0, 1).reshape(...)`
+    elementwise copy on ROCm when the query exceeds AITER's IPC buffer.
+    """
+    t = tl.program_id(0).to(tl.int64)
+    w = tl.program_id(1).to(tl.int64)
+    m_tile = tl.program_id(2)
+    offs = m_tile * BLOCK_M + tl.arange(0, BLOCK_M)
+    mask = offs < M
+    t_stride = tl.cast(T, tl.int64)
+    m_stride = tl.cast(M, tl.int64)
+    src_off = (w * t_stride + t) * m_stride + offs
+    dst_off = (t * W + w) * m_stride + offs
+    val = tl.load(src_ptr + src_off, mask=mask)
+    tl.store(dst_ptr + dst_off, val, mask=mask)
+
+
+def _transpose_dcp_gathered_query(raw: torch.Tensor) -> torch.Tensor:
+    """Transpose contiguous `[W, T, H, D]` into contiguous `[T, W * H, D]`."""
+    W, T, H, D = raw.shape
+    out = torch.empty((T, W, H, D), dtype=raw.dtype, device=raw.device)
+    if T == 0 or H == 0 or D == 0:
+        return out.view(T, W * H, D)
+    M = H * D
+    block_m = 1024
+    _transpose_dcp_gathered_query_kernel[(T, W, triton.cdiv(M, block_m))](
+        raw, out, T, M, W=W, BLOCK_M=block_m, num_warps=8
+    )
+    return out.view(T, W * H, D)
 
 
 _CORRECT_ATTN_CP_OUT_KERNEL = CorrectAttnCPOutKernel()

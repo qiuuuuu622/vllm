@@ -604,8 +604,13 @@ def _prims_ts_unsupported_reason(
         return f"(kv_lora_rank, qk_rope_head_dim) {dims} (needs (512, 64))"
     if vllm_config.attention_config.hisparse_config is not None:
         return "HiSparse"
-    if vllm_config.parallel_config.use_ubatching:
-        # The shared plans and workspace serve one stream at a time.
+    if (
+        vllm_config.parallel_config.use_ubatching
+        and getattr(vllm_config.parallel_config, "dbo_schedule", None)
+        != "all-reduce-overlap"
+    ):
+        # The shared plans and workspace serve one stream at a time;
+        # all-reduce-overlap runs both microbatches on one compute stream.
         return "micro-batching (DBO / ubatching)"
     if not current_platform.is_device_capability_family(100):
         return "this GPU (needs SM100 / SM103)"
