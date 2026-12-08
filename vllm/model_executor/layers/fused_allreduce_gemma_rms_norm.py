@@ -130,7 +130,11 @@ def _can_use_aiter_fused_ar_rms(hidden_states: torch.Tensor) -> bool:
     ):
         return False
     aiter_ar = rocm_aiter_ops.get_aiter_allreduce()
-    if aiter_ar is None or aiter_ar.disabled:
+    if (
+        aiter_ar is None
+        or aiter_ar.disabled
+        or aiter_ar.prefers_unfused_lamport_ar_rms
+    ):
         return False
     total_bytes = hidden_states.numel() * hidden_states.element_size()
     if total_bytes > aiter_ar.effective_max_size():

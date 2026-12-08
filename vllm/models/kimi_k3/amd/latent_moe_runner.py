@@ -31,8 +31,10 @@ from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
     SharedExpertsInput,
 )
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.quantization.online.fp8 import Fp8PtpcOnlineLinearMethod
 from vllm.model_executor.layers.quantization.online.mxfp4 import Mxfp4OnlineLinearMethod
+from vllm.models.kimi_k3.amd.ops.lamport_ar_rmsnorm import maybe_lamport_ar_rmsnorm
 from vllm.utils.torch_utils import direct_register_custom_op
 
 if TYPE_CHECKING:
@@ -110,9 +112,15 @@ class ROCmLatentMoERunner(MoERunner):
         transform = self.routed_output_transform
         assert transform is not None
 
-        latent = tensor_model_parallel_all_reduce(fused_output)
-        if transform.norm is not None:
-            latent = transform.norm(latent)
+        latent = (
+            maybe_lamport_ar_rmsnorm(fused_output, transform.norm)
+            if isinstance(transform.norm, RMSNorm)
+            else None
+        )
+        if latent is None:
+            latent = tensor_model_parallel_all_reduce(fused_output)
+            if transform.norm is not None:
+                latent = transform.norm(latent)
 
         shard_size = self._up_proj_shard_size
         shard_start = get_tensor_model_parallel_rank() * shard_size

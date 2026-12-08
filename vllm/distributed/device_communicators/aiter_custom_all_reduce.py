@@ -8,6 +8,8 @@ the fused allreduce+RMSNorm path share a single AITER instance with its IPC buff
 
 """
 
+from collections.abc import Callable
+
 import torch
 from torch.distributed import ProcessGroup
 
@@ -15,6 +17,12 @@ from torch.distributed import ProcessGroup
 class AiterCustomAllreduce:
     # Default IPC buffer size for AITER's CustomAllreduce.
     MAX_SIZE: int = 8192 * 1024 * 8 * 2
+    # AITER's built-in gfx950 TP8 Lamport two-shot cap is 1 MiB, though it
+    # allocates a 2 MiB inbox. On 8x MI350X xGMI, Lamport two-shot still beats
+    # cross_device_reduce_2stage up to 1.5 MiB and loses above it.
+    _GFX950_TP8_LAMPORT_MIN_BYTES: int = 1 << 20
+    _GFX950_TP8_LAMPORT_MAX_BYTES: int = 3 << 19
+    _LAMPORT_TWO_SHOT_KERNEL: int = 2
 
     @classmethod
     def effective_max_size(cls) -> int:
@@ -32,6 +40,8 @@ class AiterCustomAllreduce:
         from aiter.dist.device_communicators.custom_all_reduce import (
             CustomAllreduce as _AiterCustomAllreduce,
         )
+        from aiter.ops import custom_all_reduce as _aiter_ar_ops
+        from vllm.platforms.rocm import on_gfx950
 
         if max_size is None:
             max_size = self.MAX_SIZE
@@ -41,6 +51,10 @@ class AiterCustomAllreduce:
             kwargs["enable_register_for_capturing"] = False
         self._impl = _AiterCustomAllreduce(group, device, max_size=max_size, **kwargs)
         self._register_graph_buffers = register_graph_buffers
+        self._is_gfx950: bool = on_gfx950()
+        self._lamport_ar_fn: (
+            Callable[[int, torch.Tensor, torch.Tensor, int], None] | None
+        ) = getattr(_aiter_ar_ops, "lamportAllReduce", None)
 
     @property
     def aiter_ca(self):
@@ -49,6 +63,24 @@ class AiterCustomAllreduce:
     @property
     def disabled(self) -> bool:
         return self._impl.disabled
+
+    @property
+    def lamport_enabled(self) -> bool:
+        return not self.disabled and bool(getattr(self._impl, "lamport_enabled", False))
+
+    @property
+    def prefers_unfused_lamport_ar_rms(self) -> bool:
+        """Whether unfused Lamport AR + RMSNorm beats AITER's 1-stage fused op.
+
+        On gfx950 TP8 with Lamport active, AITER's barrier-based 1-stage
+        `fused_allreduce_rmsnorm` is consistently slower than Lamport AR
+        followed by a separate RMSNorm across the entire decode range.
+        """
+        return (
+            self.lamport_enabled
+            and self._is_gfx950
+            and self._impl.world_size == 8
+        )
 
     @property
     def registers_graph_buffers(self) -> bool:
@@ -69,7 +101,40 @@ class AiterCustomAllreduce:
             return False
         return self._impl.should_custom_ar(inp)
 
+    def _should_extend_lamport_2shot(self, inp: torch.Tensor) -> bool:
+        """Rank-uniform gate for routing (1 MiB, 1.5 MiB] to Lamport two-shot."""
+        if (
+            self._lamport_ar_fn is None
+            or not self.lamport_enabled
+            or not self._is_gfx950
+            or self._impl.world_size != 8
+            or inp.dtype not in (torch.bfloat16, torch.float16)
+            or not inp.is_contiguous()
+        ):
+            return False
+        nbytes = inp.numel() * inp.element_size()
+        return (
+            self._GFX950_TP8_LAMPORT_MIN_BYTES
+            < nbytes
+            <= self._GFX950_TP8_LAMPORT_MAX_BYTES
+            and nbytes % 128 == 0
+            and self.should_custom_ar(inp)
+        )
+
     def custom_all_reduce(self, inp: torch.Tensor) -> torch.Tensor | None:
+        if self._should_extend_lamport_2shot(inp):
+            if (
+                getattr(self._impl, "_IS_CAPTURING", False)
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                return torch.zeros_like(inp)
+            aligned = inp if inp.data_ptr() % 16 == 0 else inp.clone()
+            out = torch.empty_like(aligned)
+            assert self._lamport_ar_fn is not None
+            self._lamport_ar_fn(
+                self._impl._ptr, aligned, out, self._LAMPORT_TWO_SHOT_KERNEL
+            )
+            return out
         return self._impl.custom_all_reduce(inp)
 
     def should_custom_ag(self, inp: torch.Tensor) -> bool:
