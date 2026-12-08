@@ -1050,8 +1050,8 @@ class _KimiK3DSAMLAWrapper(MultiHeadLatentAttentionWrapper):
             k_pe,
             output_shape=(hidden_states.shape[0], self.num_heads * self.v_head_dim),
             q_dcp_replicated=q_dcp_replicated,
+            output_gate=g_out,
         )
-        attn_out = _apply_sigmoid_gate(attn_out, g_out)
         if skip_o_proj:
             return attn_out
         return self.o_proj(attn_out)[0]

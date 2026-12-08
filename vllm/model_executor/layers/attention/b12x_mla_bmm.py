@@ -12,6 +12,7 @@ import torch
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.b12x import get_b12x_gemm, reuse_packed_weight_storage
+from vllm.v1.attention.ops.rocm_mla_bmm import maybe_rocm_mla_bmm
 
 logger = init_logger(__name__)
 
@@ -347,13 +348,18 @@ def mla_bmm(
     *,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Execute `lhs @ weight` via b12x MXFP8 BMM or `torch.bmm`."""
+    """Execute `lhs @ weight` via b12x MXFP8 BMM, gfx950 Triton W_UV BMM, or
+    `torch.bmm`."""
     if isinstance(weight, B12xMxfp8BmmWeight):
         if out is None:
             out = lhs.new_empty((lhs.shape[0], lhs.shape[1], weight.out_features))
         if not torch.compiler.is_compiling() and lhs.shape[1] == 0:
             return out
         return weight.prepared.run(lhs, (weight.values, weight.scales), out)
+    if not torch.compiler.is_compiling():
+        rocm_out = maybe_rocm_mla_bmm(lhs, weight, out=out)
+        if rocm_out is not None:
+            return rocm_out
     return torch.bmm(lhs, weight) if out is None else torch.bmm(lhs, weight, out=out)
 
 
