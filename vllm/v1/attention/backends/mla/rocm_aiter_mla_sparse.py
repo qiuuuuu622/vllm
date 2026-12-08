@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import numpy as np
 import torch
@@ -1866,7 +1867,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
     def prepare_for_cudagraph_capture(
         self,
         num_tokens: int,
-        attn_metadata: Any,
+        attn_metadata: Mapping[str, Any] | None,
     ) -> None:
         if self.dcp_world_size > 1 and self.dcp_scores is not None:
             dev = self.dcp_scores.device
