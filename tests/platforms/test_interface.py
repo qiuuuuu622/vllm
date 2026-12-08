@@ -127,9 +127,6 @@ def test_packed_hybrid_checkpoint_is_exportable_and_reusable(hybrid_config, bloc
         make_kv_cache_manager,
         make_request,
     )
-    from vllm.model_executor.layers.mamba.checkpoint import (
-        compute_mamba_prefill_checkpoints,
-    )
     from vllm.utils.hashing import sha256
     from vllm.v1.core.kv_cache_utils import init_none_hash
 
@@ -167,22 +164,12 @@ def test_packed_hybrid_checkpoint_is_exportable_and_reusable(hybrid_config, bloc
     tokens = list(range(100))
     request = make_request("producer", tokens, 64, sha256)
     assert manager.allocate_slots(request, len(tokens)) is not None
-    offsets, cols = compute_mamba_prefill_checkpoints(
-        [100],
-        [100],
-        hash_block_size=64,
-        mamba_block_size=config.cache_config.mamba_block_size,
-        checkpoint_alignment=alignment,
-        cache_hit_alignment_tokens=64,
-        num_hash_lookahead_tokens=0,
-    )
-    assert offsets == [64]
     checkpoint = manager.block_pool.get_cached_block(request.block_hashes[0], [1])
     assert checkpoint is not None
     assert checkpoint[0].block_hash_num_tokens == 64
-    assert (
-        checkpoint[0].block_id == manager.get_block_ids(request.request_id)[1][cols[0]]
-    )
+    ckpts, retained = manager.take_mamba_prefill_checkpoints()
+    assert ckpts == {1: {request.request_id: (64, checkpoint[0].block_id)}}
+    manager.block_pool.free_blocks(retained)
 
     request.num_computed_tokens = len(tokens)
     manager.free(request)

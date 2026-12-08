@@ -17,19 +17,14 @@ from vllm.config.kernel import KernelConfig
 from vllm.config.load import LoadConfig
 from vllm.config.parallel import ParallelConfig
 from vllm.model_executor.model_loader.utils import get_draft_load_config
-from vllm.model_executor.model_loader.weight_cache.daemon import (
-    get_draft_daemon_config,
-)
-from vllm.model_executor.model_loader.weight_cache.utils import (
-    build_weight_cache_key,
-    is_draft_model_cacheable,
-)
 from vllm.model_executor.utils import weights_already_processed
 from vllm.models.deepseek_v41.nvidia.dspark import (
     DSparkDeepseekV4ForCausalLM,
     DSparkDeepseekV4Model,
 )
 from vllm.models.deepseek_v41.nvidia.ops.fused_markov import FusedMarkovSampler
+from vllm.preload.daemon import get_draft_daemon_config
+from vllm.preload.utils import build_weight_cache_key, is_draft_model_cacheable
 from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.eagle.config import EagleSpeculatorConfig
 
@@ -385,7 +380,7 @@ def test_materialize_remaining_meta_tensors_handles_plain_attributes() -> None:
 def test_daemon_prune_watchers_uses_poll_for_high_fds(monkeypatch) -> None:
     import select
 
-    from vllm.model_executor.model_loader.weight_cache.daemon import WeightCacheDaemon
+    from vllm.preload.daemon import WeightCacheDaemon
 
     class _FakeWatcher:
         def __init__(self, fd: int, events: list[tuple[int, int]]) -> None:

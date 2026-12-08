@@ -227,12 +227,12 @@ def test_sharded_grammar_bitmask_exact(org_vocab: int, pad_to: int):
 
     logits = torch.randn(8, org_vocab, dtype=torch.bfloat16, device=DEVICE)
     ref = logits.clone()
-    worker_full = StructuredOutputsWorker(16, org_vocab, DEVICE, mask_stride=4)
+    worker_full = StructuredOutputsWorker(org_vocab, mask_stride=4)
     worker_full.apply_grammar_bitmask(ref, batch, ["r0"], bitmask)
 
     shards = shard_logits(logits, infos, sw)
     for r in range(tp_size):
-        worker_sh = StructuredOutputsWorker(16, org_vocab, DEVICE, mask_stride=4)
+        worker_sh = StructuredOutputsWorker(org_vocab, mask_stride=4)
         worker_sh.apply_grammar_bitmask(
             shards[r], batch, ["r0"], bitmask, vocab_start=infos[r].vocab_start
         )

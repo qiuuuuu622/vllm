@@ -5601,12 +5601,10 @@ def test_positive_retention_rejects_full_attention():
     ids=["pure-mamba", "full-mamba", "full-swa-mamba"],
 )
 @pytest.mark.parametrize("retention_interval", [None, 0, 16, 64, -16])
-def test_mamba_retention_interval_only_allows_zero_or_none(
-    group_types, retention_interval
-):
-    """Mamba and hybrid Mamba models only allow 0 or None retention_interval."""
+def test_mamba_retention_interval_validation(group_types, retention_interval):
+    """Mamba and hybrid Mamba models accept periodic retention intervals."""
     kv_cache_config = _make_hybrid_kv_cache_config(16, 100, group_types)
-    if retention_interval in (0, None):
+    if retention_interval is None or retention_interval >= 0:
         manager = make_kv_cache_manager(
             kv_cache_config,
             max_model_len=8192,
@@ -5616,7 +5614,7 @@ def test_mamba_retention_interval_only_allows_zero_or_none(
         )
         assert manager.coordinator.retention_interval == retention_interval
     else:
-        with pytest.raises(ValueError, match="must be 0 or None"):
+        with pytest.raises(ValueError, match="must be non-negative"):
             make_kv_cache_manager(
                 kv_cache_config,
                 max_model_len=8192,
@@ -6639,12 +6637,13 @@ def test_mamba_reachable_block_mask_sparsifies_retention():
 
     # Dense retention (None) -> no mask, every block cached.
     assert retained(None) is None
+    # interval == block_size -> every block is a boundary -> stays dense.
+    assert retained(block_size) is None
+    # interval 64 = 4 blocks: segment tails at i%4==3 -> {3,7,11,15}; latest
+    # replay boundary 240//16 - 1 = 14. Sparse subset of the 16 blocks.
+    assert retained(64) == {3, 7, 11, 14, 15}
     # interval 0 -> only the latest replay boundary (block 14).
     assert retained(0) == {14}
-    # Any non-zero interval is rejected for Mamba.
-    for invalid in (block_size, 64, -block_size):
-        with pytest.raises(ValueError, match="must be 0 or None"):
-            retained(invalid)
 
 
 def test_mamba_reachable_block_mask_pins_shared_prefix():
@@ -6682,6 +6681,8 @@ def test_mamba_reachable_block_mask_pins_shared_prefix():
     assert retained(0, 96) == {5, 14}
     # A non-aligned boundary floors to the enclosing aligned boundary.
     assert retained(0, 100) == {5, 14}
+    # Coexists with segment tails (interval 64 -> {3,7,11,15} + replay 14).
+    assert retained(64, 96) == {3, 5, 7, 11, 14, 15}
     # Dense retention ignores the hint (nothing to sparsify).
     assert retained(None, 96) is None
     # Out-of-range boundary is a no-op (only replay 14 remains).
@@ -7202,7 +7203,10 @@ def test_swa_reachable_block_mask_sub_block_alignment_is_dense(
     assert mask is None
 
 
-def test_mamba_reachable_block_mask_ignores_dcp():
+@pytest.mark.parametrize(
+    ("retention_interval", "expected"), [(0, {11}), (64, {3, 7, 11, 15})]
+)
+def test_mamba_reachable_block_mask_ignores_dcp(retention_interval, expected):
     """Mamba uses TP, not DCP: each rank holds the full recurrent state, so a
     state block spans the group block_size tokens regardless of DCP. The
     mask must not scale by dcp_world_size, so retention granularity is
@@ -7223,15 +7227,16 @@ def test_mamba_reachable_block_mask_ignores_dcp():
             alignment_tokens=64,
             block_size=spec.spec.block_size,
             manager_config=spec.manager_config,
-            retention_interval=0,
+            retention_interval=retention_interval,
             reachable_boundaries=(255,),
             dcp_world_size=dcp_world_size,
         )
         return None if m is None else {i for i, v in enumerate(m) if v}
 
-    # block_size stays 16 regardless of DCP: boundary 192 -> block 11.
+    # block_size stays 16 regardless of DCP: boundary 192 -> block 11, and
+    # 64-token segments end at every 4th block.
     mask_no_dcp = get_mask(dcp_world_size=1)
-    assert mask_no_dcp == {11}
+    assert mask_no_dcp == expected
     assert get_mask(dcp_world_size=2) == mask_no_dcp
     assert get_mask(dcp_world_size=16) == mask_no_dcp
 

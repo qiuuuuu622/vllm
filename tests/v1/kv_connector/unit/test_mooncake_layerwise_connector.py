@@ -383,8 +383,10 @@ async def test_layerwise_state_copy_waits_for_final_kv_and_excludes_scratch(recu
         if recurrent
         else CircularBufferManager.config()
     )
-    source_blocks = (1, 2, 3) if recurrent else (1,)
-    destination_blocks = (4, 5, 6) if recurrent else (4,)
+    # D clips a Mamba group to its running state, and the one-token P request
+    # is laid out without scratch slots.
+    source_blocks = (1,)
+    destination_blocks = (4,)
     with _layerwise_copy_worker(spec=spec, manager_config=manager_config) as worker:
         name = worker.registered_layer_names[0]
         source = worker.device_kv_caches[name]

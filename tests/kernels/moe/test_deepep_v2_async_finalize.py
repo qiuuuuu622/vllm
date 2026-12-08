@@ -93,7 +93,6 @@ def _make_pf(out: torch.Tensor):
     return pf
 
 
-@requires_deep_ep_v2
 @pytest.mark.parametrize(
     "prefix,rows,expected_ids,expected_counts",
     [
@@ -111,7 +110,6 @@ def test_expanded_metadata_masks_alignment_gaps_and_unused_capacity(
     assert counts.tolist() == expected_counts
 
 
-@requires_deep_ep_v2
 def test_expanded_receiver_masks_tensor_wide_scale_by_valid_rows(monkeypatch):
     pf = _make_pf(torch.empty(0, dtype=torch.bfloat16))
     pf.do_expand = True
@@ -160,7 +158,6 @@ def test_expanded_receiver_masks_tensor_wide_scale_by_valid_rows(monkeypatch):
     ]
 
 
-@requires_deep_ep_v2
 def test_expanded_receiver_clears_all_padding():
     pf = _make_pf(torch.empty(0, dtype=torch.bfloat16))
     pf.do_expand = True
@@ -183,7 +180,6 @@ def test_expanded_receiver_clears_all_padding():
         assert torch.count_nonzero(tensor) == 0
 
 
-@requires_deep_ep_v2
 def test_cpu_sync_rejects_capture_before_dispatch(monkeypatch):
     pf = _make_pf(torch.empty(0, dtype=torch.bfloat16))
     pf.do_cpu_sync = True
@@ -193,7 +189,6 @@ def test_cpu_sync_rejects_capture_before_dispatch(monkeypatch):
     assert not pf.buffer.calls
 
 
-@requires_deep_ep_v2
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
 def test_expanded_receiver_uses_gpu_counts_and_clears_padding(dtype):
     pf = _make_pf(torch.empty(0, dtype=torch.bfloat16))
@@ -221,7 +216,6 @@ def test_expanded_receiver_uses_gpu_counts_and_clears_padding(dtype):
         assert torch.count_nonzero(tensor[2:]) == 0
 
 
-@requires_deep_ep_v2
 def test_quantized_expanded_receiver_keeps_dispatch_activation_storage():
     pf = _make_pf(torch.empty(0, dtype=torch.bfloat16))
     pf.do_expand = True
@@ -269,7 +263,15 @@ def _run(pf, output: torch.Tensor, do_async: bool):
     ],
 )
 def test_fp8_wire_only_replaces_bf16_dispatch(
-    monkeypatch, mode, dtype, hidden, quant_dtype, block_shape, native_fp8, wire
+    monkeypatch,
+    default_vllm_config,
+    mode,
+    dtype,
+    hidden,
+    quant_dtype,
+    block_shape,
+    native_fp8,
+    wire,
 ):
     monkeypatch.setenv("VLLM_DEEPEP_V2_DISPATCH_DTYPE", mode)
     parallel = FusedMoEParallelConfig(

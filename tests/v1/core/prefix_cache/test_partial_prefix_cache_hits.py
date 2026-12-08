@@ -831,7 +831,7 @@ def test_decode_step_resuming_mid_block_exports_no_checkpoint(num_new, num_accep
     assert block.block_hash_num_tokens == expected
 
 
-@pytest.mark.parametrize("retention_interval", [None, 0])
+@pytest.mark.parametrize("retention_interval", [None, 0, 32, 64, 256])
 @pytest.mark.parametrize("hash_block_size", [16, 32])
 def test_internal_checkpoint_publication_respects_retention(
     retention_interval, hash_block_size
@@ -851,7 +851,10 @@ def test_internal_checkpoint_publication_respects_retention(
 
     assert manager.allocate_slots(request, 128, num_computed, computed_blocks)
     checkpoint = 127 // hash_block_size * hash_block_size
-    retained_checkpoint = checkpoint % 32 == 0 and retention_interval is None
+    retained_checkpoint = checkpoint % 32 == 0 and (
+        retention_interval is None
+        or (retention_interval > 0 and checkpoint % retention_interval == 0)
+    )
     transient_hash = request.block_hashes[checkpoint // hash_block_size - 1]
     transient_hit = manager.block_pool.get_cached_block(transient_hash, [1])
     assert (transient_hit is not None) == retained_checkpoint
@@ -860,9 +863,14 @@ def test_internal_checkpoint_publication_respects_retention(
         retained_checkpoint
     )
     assert all(
-        position % 32 == 0 and retention_interval is None for _, _, position in offloads
+        position % 32 == 0
+        and (
+            retention_interval is None
+            or (retention_interval > 0 and position % retention_interval == 0)
+        )
+        for _, _, position in offloads
     )
-    if retention_interval is None:
+    if retention_interval in (None, 32, 64):
         retained_hash = request.block_hashes[128 // hash_block_size - 1]
         assert manager.block_pool.get_cached_block(retained_hash, [1]) is not None
 
@@ -1007,13 +1015,12 @@ def test_coarse_prompt_end_checkpoint_is_offered_to_connector(retention_interval
     request = make_request("producer", list(range(150)), 16, sha256)
     assert manager.allocate_slots(request, request.num_tokens) is not None
     mamba_blocks = manager.get_blocks(request.request_id).blocks[1]
-    # State@128 is exported into the column at index 8, not into block 7.
-    assert mamba_blocks[7].is_null
+    # State@128 is exported into a detached block, outside the block table.
+    assert mamba_blocks[7].is_null and mamba_blocks[8].is_null
     hit = manager.block_pool.get_cached_block(request.block_hashes[128 // 16 - 1], [1])
     assert hit is not None
-    assert hit[0] is mamba_blocks[8]
     assert drain_boundary_state_offloads(manager) == {
-        request.request_id: [(1, mamba_blocks[8].block_id, 128)]
+        request.request_id: [(1, hit[0].block_id, 128)]
     }
 
     # Offered once: the first decode step re-keys nothing.
@@ -3150,9 +3157,10 @@ def _snapshot_offload_kv_cache_config(
     )
 
 
-def test_retention_snapshots_handed_off_with_exact_block_ids():
-    """Under sparse retention (0), only retained mamba boundary state blocks
-    are handed to the connector with their exact block id. Connectors must not
+@pytest.mark.parametrize("retention_interval", [0, 8])
+def test_retention_snapshots_handed_off_with_exact_block_ids(retention_interval):
+    """Under sparse retention, only retained mamba boundary state blocks are
+    handed to the connector with their exact block id. Connectors must not
     resolve align-mode state blocks positionally because the block table is not
     append-only."""
     hash_block_size = 2
@@ -3162,7 +3170,7 @@ def test_retention_snapshots_handed_off_with_exact_block_ids():
         max_model_len=8192,
         enable_caching=True,
         hash_block_size=hash_block_size,
-        retention_interval=0,
+        retention_interval=retention_interval,
     )
 
     req0 = make_request("0", [0] * 16, hash_block_size, sha256)
@@ -3170,8 +3178,12 @@ def test_retention_snapshots_handed_off_with_exact_block_ids():
     assert manager.allocate_slots(req0, 8, num_computed, computed_blocks) is not None
 
     mamba_blocks = manager.coordinator.single_type_managers[1].req_to_blocks["0"]
-    # Intermediate chunk boundary is skipped under retention_interval=0.
-    assert drain_boundary_state_offloads(manager) == {}
+    # The chunk ends on a periodic checkpoint only with a positive interval.
+    assert drain_boundary_state_offloads(manager) == (
+        {"0": [(1, mamba_blocks[1].block_id, 2 * block_size)]}
+        if retention_interval
+        else {}
+    )
 
     req0.num_computed_tokens = 8
     manager.new_step_starts()

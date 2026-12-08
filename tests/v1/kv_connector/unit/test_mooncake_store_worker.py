@@ -4342,6 +4342,7 @@ def test_worker_dcp_block_owned_writes_the_entries_of_dcp1(
             block_size=block, num_kv_heads=1, head_size=64, dtype=None
         )
         gdn = mamba_layer(
+            spec_cls=gdn_spec,
             block_size=block,
             shapes=((6, 3), (1, 2, 2)),
             dtypes=(torch.uint8, torch.uint8),

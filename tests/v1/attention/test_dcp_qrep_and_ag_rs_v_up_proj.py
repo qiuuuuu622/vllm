@@ -1601,6 +1601,7 @@ def test_deepseek_v32_attention_qrep_mha_prefill_uses_local_view(
         torch.empty(num_tokens, q_heads, 8),
         mqa_q,
         torch.empty(num_tokens, num_local_heads * 4),
+        attn.layer_name,
     )
 
     assert len(captured_mha_q) == 1
@@ -1920,6 +1921,7 @@ def test_deepseek_v32_mha_prefill_accepts_packed_bf16_mqa_q(
         packed_mqa_q[..., :kv_lora_rank],
         packed_mqa_q,
         torch.empty(num_tokens, num_local_heads * 4),
+        attn.layer_name,
     )
 
     assert len(captured_mha_q) == 1
