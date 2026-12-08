@@ -246,6 +246,7 @@ def test_rocm_metadata_builder_attaches_contiguous_slices_end_to_end(
         draft_tokens: list[int],
         *,
         adaptive: bool = False,
+        num_spec: int = 3,
     ) -> GDNAttentionMetadata:
         cfg = VllmConfig(
             device_config=DeviceConfig(device="cpu"),
@@ -265,7 +266,7 @@ def test_rocm_metadata_builder_attaches_contiguous_slices_end_to_end(
         )
         cfg.speculative_config = SpeculativeConfig(
             method="ngram",
-            num_speculative_tokens=3,
+            num_speculative_tokens=num_spec,
             enable_adaptive_verification=adaptive,
         )
         spec = MambaSpec(
@@ -302,6 +303,13 @@ def test_rocm_metadata_builder_attaches_contiguous_slices_end_to_end(
     m_adaptive = _build([4, 4, 12], [3, 3, -1], adaptive=True)
     assert m_adaptive.spec_token_start is None  # type: ignore[attr-defined]
     assert m_adaptive.non_spec_token_start is None  # type: ignore[attr-defined]
+
+    m_k3 = _build([5, 5, 12], [4, 4, -1], adaptive=False, num_spec=4)
+    assert m_k3.spec_state_indices_tensor is not None
+    idx = m_k3.spec_state_indices_tensor
+    assert idx.shape == (2, 5)
+    need_bytes = (idx.storage_offset() + (2 - 1) * idx.stride(0) + 8) * 4
+    assert idx.untyped_storage().nbytes() >= need_bytes
 
 
 # ---------------------------------------------------------------------------
@@ -1110,3 +1118,46 @@ def test_nvidia_kimi_k3_mla_and_dsa_preserve_tp_sharded_q_b_proj() -> None:
             f"Expected TP-sharded ColumnParallelLinear q_b_proj in {rel}, "
             f"got {q_b_calls}"
         )
+
+
+# ---------------------------------------------------------------------------
+# 5. amd_kernels kda_decode_fb_gate_spec 16-byte scalar-load tail padding
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("cols", [1, 2, 3, 4, 5, 6, 7, 8])
+@pytest.mark.parametrize("n_seq", [1, 25, 51, 64])
+def test_pad_spec_state_indices_covers_vec4_tail(cols: int, n_seq: int) -> None:
+    """Every (n_seq, cols) must have enough backing storage for vec_width=4
+    scalar loads on the final sequence, and already-padded buffers are zero-copy."""
+    raw = torch.arange(n_seq * cols, dtype=torch.int32).reshape(n_seq, cols)
+    padded = akr_kda.pad_spec_state_indices(raw)
+    assert padded.shape == (n_seq, cols)
+    assert padded.stride() == (cols, 1)
+    torch.testing.assert_close(padded, raw)
+
+    need_bytes = (
+        padded.storage_offset()
+        + (n_seq - 1) * padded.stride(0)
+        + ((cols + 3) // 4) * 4
+    ) * padded.element_size()
+    assert padded.untyped_storage().nbytes() >= need_bytes
+
+    if cols % 4 == 0:
+        assert padded.data_ptr() == raw.data_ptr()
+    else:
+        assert padded.data_ptr() != raw.data_ptr()
+        # Second call (e.g. akr_kda.run after KimiK3ROCmKDAMetadataBuilder.build)
+        # must be an O(1) zero-copy no-op.
+        again = akr_kda.pad_spec_state_indices(padded, n_seq)
+        assert again.data_ptr() == padded.data_ptr()
+
+
+def test_pad_spec_state_indices_preserves_strided_slice_when_headroom_exists() -> None:
+    """Pure spec-decode slices from a wider block table need no copy."""
+    block_table = torch.arange(64 * 16, dtype=torch.int32).reshape(64, 16)
+    sliced = block_table[:51, :5]
+    out = akr_kda.pad_spec_state_indices(sliced, 51)
+    assert out.data_ptr() == sliced.data_ptr()
+    assert out.shape == (51, 5)
+

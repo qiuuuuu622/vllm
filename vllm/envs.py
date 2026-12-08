@@ -438,7 +438,7 @@ if TYPE_CHECKING:
     VLLM_K3_SP_PREFILL_OPT_BARRIERS: bool = True
     VLLM_ROCM_DSA_MULTISTREAM: bool = False
     VLLM_DCP_MIXED_PREFILL_GATHER: bool = True
-    VLLM_SIMPLE_CPU_OFFLOAD_SETTLE_LOAD_STEPS: bool = True
+    VLLM_SIMPLE_CPU_OFFLOAD_SETTLE_LOAD_STEPS: bool = False
     VLLM_PREFILL_INTERVAL_CHUNKED_ONLY: bool = False
     VLLM_CPU_OFFLOAD_DEPRIORITIZE_SUPERSEDED_SSM: bool = True
 
@@ -2926,9 +2926,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
         int(os.getenv("VLLM_DCP_MIXED_PREFILL_GATHER", "1"))
     ),
     # Settle async scheduling steps that launch SimpleCPUOffloadConnector H2D
-    # KV loads before scheduling the next step, admitting loaded requests sooner.
+    # KV loads before scheduling the next step (opt-in; default off because
+    # high CPU-hit C=64 AgentX regresses TPOT +1.0ms under async bubbles).
     "VLLM_SIMPLE_CPU_OFFLOAD_SETTLE_LOAD_STEPS": lambda: (
-        os.getenv("VLLM_SIMPLE_CPU_OFFLOAD_SETTLE_LOAD_STEPS", "1").lower()
+        os.getenv("VLLM_SIMPLE_CPU_OFFLOAD_SETTLE_LOAD_STEPS", "0").lower()
         in ("true", "1")
     ),
     # Restrict --prefill-schedule-interval throttling (when dp_size == 1) to

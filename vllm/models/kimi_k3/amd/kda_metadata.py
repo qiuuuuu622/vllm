@@ -16,7 +16,7 @@ from vllm.config import VllmConfig
 from vllm.model_executor.layers.mamba.checkpoint import (
     MambaPrefillCheckpointMetadata,
 )
-from vllm.models.kimi_k3.amd import akr_kda_prefill
+from vllm.models.kimi_k3.amd import akr_kda, akr_kda_prefill
 from vllm.third_party.flash_linear_attention.ops.utils import FLA_CHUNK_SIZE
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import next_power_of_2
@@ -203,6 +203,17 @@ def attach_contiguous_spec_slices(
 
 
 class KimiK3ROCmKDAMetadataBuilder(GDNAttentionMetadataBuilder):
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        cols = self.num_spec + 1
+        if cols > 0:
+            extra_rows = (3 + cols - 1) // cols
+            self.spec_state_indices_tensor = torch.empty(
+                (self.decode_cudagraph_max_bs + extra_rows, cols),
+                dtype=self.spec_state_indices_tensor.dtype,
+                device=self.spec_state_indices_tensor.device,
+            )[: self.decode_cudagraph_max_bs]
+
     @classmethod
     def get_varlen_cudagraph_max_query_len(
         cls: type["KimiK3ROCmKDAMetadataBuilder"],
@@ -267,6 +278,13 @@ class KimiK3ROCmKDAMetadataBuilder(GDNAttentionMetadataBuilder):
             common_attn_metadata.query_start_loc_cpu,
             adaptive_verification=_adaptive_verification_enabled(self.vllm_config),
         )
+        if (
+            attn_metadata.spec_state_indices_tensor is not None
+            and attn_metadata.num_spec_decodes > 0
+        ):
+            attn_metadata.spec_state_indices_tensor = akr_kda.pad_spec_state_indices(
+                attn_metadata.spec_state_indices_tensor
+            )
         return attn_metadata
 
     def _build_checkpoint_metadata(
