@@ -7,27 +7,19 @@ from __future__ import annotations
 import mmap
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import torch
 
-from vllm.model_executor.model_loader.weight_cache.ipc_backends import (
-    memfd_storage as memfd_mod,
-)
-from vllm.model_executor.model_loader.weight_cache.ipc_backends.memfd_storage import (
-    MemfdStorageEntry,
-)
-from vllm.model_executor.model_loader.weight_cache.weight_seed import (
-    mooncake as mooncake_mod,
-)
-from vllm.model_executor.model_loader.weight_cache.weight_seed.core import get_mover
-from vllm.model_executor.model_loader.weight_cache.weight_seed.mooncake import (
+from vllm.preload.ipc_backends import memfd_storage as memfd_mod
+from vllm.preload.ipc_backends.memfd_storage import MemfdStorageEntry
+from vllm.preload.weight_seed import mooncake as mooncake_mod
+from vllm.preload.weight_seed.core import get_mover
+from vllm.preload.weight_seed.mooncake import (
     MooncakeMover,
     resolve_mooncake_rdma_endpoint,
 )
-from vllm.model_executor.model_loader.weight_cache.weight_seed.utils import (
-    allocate_storage,
-    build_manifest,
-)
+from vllm.preload.weight_seed.utils import allocate_storage, build_manifest
 
 
 def test_memfd_thp_applies_madvise_and_collapses_before_host_register(
@@ -64,8 +56,10 @@ def test_memfd_thp_applies_madvise_and_collapses_before_host_register(
     monkeypatch.setattr(memfd_mod, "_THP_MIN_BYTES", 4096)
     monkeypatch.setattr(memfd_mod, "huge_page_bytes", lambda: 2 << 20)
     monkeypatch.setattr(memfd_mod, "collapse_huge_pages", record_collapse)
-    monkeypatch.setattr(memfd_mod, "host_register", record_host_register)
-    monkeypatch.setattr(memfd_mod, "host_unregister", lambda addr: None)
+    runtime = SimpleNamespace(
+        register_host=record_host_register, unregister_host=lambda addr: None
+    )
+    monkeypatch.setattr(memfd_mod, "get_device_runtime", lambda: runtime)
 
     # Large table (>= threshold): from_storage advises and collapses.
     src = torch.arange(8192, dtype=torch.uint8)
@@ -102,8 +96,10 @@ def test_memfd_thp_skips_small_tables_and_degrades_gracefully(monkeypatch) -> No
     monkeypatch.setattr(memfd_mod, "_THP_MIN_BYTES", 64 << 20)
     monkeypatch.setattr(memfd_mod, "huge_page_bytes", lambda: 2 << 20)
     monkeypatch.setattr(memfd_mod, "collapse_huge_pages", counting_collapse)
-    monkeypatch.setattr(memfd_mod, "host_register", lambda addr, nbytes: True)
-    monkeypatch.setattr(memfd_mod, "host_unregister", lambda addr: None)
+    runtime = SimpleNamespace(
+        register_host=lambda addr, nbytes: True, unregister_host=lambda addr: None
+    )
+    monkeypatch.setattr(memfd_mod, "get_device_runtime", lambda: runtime)
 
     # Small buffer (< 64 MiB): skipped.
     small = torch.arange(1024, dtype=torch.uint8)

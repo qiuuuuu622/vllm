@@ -70,6 +70,7 @@ from vllm.v1.worker.utils import AttentionGroup, clear_layer_kv_caches
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
     from vllm.v1.worker.gpu.pcp_manager import PCPManager
+    from vllm.v1.worker.gpu.pp_utils import PPHandler
     from vllm.v1.worker.gpu.ubatch_utils import UBatchRunner
 
 logger = init_logger(__name__)
@@ -771,6 +772,11 @@ class ModelCudaGraphManager(CudaGraphManager):
         self.aux_hidden_states: list[torch.Tensor] = []
         self.use_aux_hidden_state_outputs = False
         self.intermediate_tensors: IntermediateTensors | None = None
+        # Rows of each non-last-stage output per captured graph; a
+        # sequence-sharded tensor has fewer rows than tokens.
+        self.intermediate_tensor_rows: dict[
+            BatchExecutionDescriptor, dict[str, int]
+        ] = {}
         # Logits rows of the FULL uniform-decode graphs that compute them.
         self.logits: torch.Tensor | None = None
         self.logits_descs: set[BatchExecutionDescriptor] = set()
@@ -788,6 +794,7 @@ class ModelCudaGraphManager(CudaGraphManager):
         use_aux_hidden_state_outputs: bool = False,
         lora_capture_hook: Callable[[int, int, int], None] | None = None,
         progress_bar_desc: str = "Capturing CUDA graphs",
+        pp_handler: "PPHandler | None" = None,
         capture_logits: bool = False,
         capture_local_logits: bool = False,
     ) -> None:
@@ -826,8 +833,11 @@ class ModelCudaGraphManager(CudaGraphManager):
         def persistent_like(x: torch.Tensor) -> torch.Tensor:
             return x.new_empty((max(max_tokens, x.shape[0]), *x.shape[1:]))
 
-        def store_capture_output(num_tokens: int, model_output: Any) -> None:
+        def store_capture_output(
+            desc: BatchExecutionDescriptor, model_output: Any
+        ) -> None:
             """Copy outputs to persistent buffers, allocating on first use."""
+            num_tokens = desc.num_tokens
             if self.is_last_pp_rank:
                 # Last PP rank (common case). Under PP it may take no aux
                 # hidden states itself and return a bare tensor.
@@ -852,6 +862,8 @@ class ModelCudaGraphManager(CudaGraphManager):
                 # Non-last PP rank.
                 assert isinstance(model_output, IntermediateTensors)
                 intermediate_tensors = model_output
+                rows = {k: v.shape[0] for k, v in intermediate_tensors.tensors.items()}
+                self.intermediate_tensor_rows[desc] = rows
                 if self.intermediate_tensors is None:
                     self.intermediate_tensors = IntermediateTensors(
                         {
@@ -860,7 +872,7 @@ class ModelCudaGraphManager(CudaGraphManager):
                         }
                     )
                 for k, v in intermediate_tensors.tensors.items():
-                    self.intermediate_tensors[k][:num_tokens] = v
+                    self.intermediate_tensors[k][: rows[k]] = v
 
         decode_tokens = [
             d.num_tokens
@@ -934,8 +946,12 @@ class ModelCudaGraphManager(CudaGraphManager):
                 if not requires_raw_input_tokens(model):
                     model_inputs["input_ids"] = None
                 model_inputs["inputs_embeds"] = None
-                assert intermediate_tensors is not None
-                model_inputs["intermediate_tensors"] = intermediate_tensors[:num_tokens]
+                assert intermediate_tensors is not None and pp_handler is not None
+                model_inputs["intermediate_tensors"] = (
+                    pp_handler.intermediate_tensor_inputs(
+                        intermediate_tensors, num_tokens
+                    )
+                )
 
             if desc.num_ubatches > 1:
                 # Prepare and park threads before capture; finish runs inside it.
@@ -980,7 +996,7 @@ class ModelCudaGraphManager(CudaGraphManager):
                     )
                     for context in ubatch_state.forward_contexts:
                         context.cudagraph_runtime_mode = cg_mode
-                    store_capture_output(num_tokens, finish())
+                    store_capture_output(desc, finish())
 
                 return ubatch_forward_fn
 
@@ -1033,7 +1049,7 @@ class ModelCudaGraphManager(CudaGraphManager):
                     # model outputs. No need to keep track of the hidden states.
                     return None
 
-                store_capture_output(num_tokens, model_output)
+                store_capture_output(desc, model_output)
                 store_capture_logits(desc)
 
             return forward_fn
@@ -1048,7 +1064,10 @@ class ModelCudaGraphManager(CudaGraphManager):
         super().run_fullgraph(desc)
         if not self.is_last_pp_rank:
             assert self.intermediate_tensors is not None
-            return self.intermediate_tensors[: desc.num_tokens]
+            rows = self.intermediate_tensor_rows[desc]
+            return IntermediateTensors(
+                {k: v[: rows[k]] for k, v in self.intermediate_tensors.tensors.items()}
+            )
 
         assert self.hidden_states is not None
         hidden_states = self.hidden_states[: desc.num_tokens]

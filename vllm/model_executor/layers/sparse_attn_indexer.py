@@ -36,6 +36,9 @@ from vllm.model_executor.kernels.attention.dsa.dcp_topk_wire import (
     dcp_topk_u20_packed_cols,
     register_dcp_topk_wire_warmup,
 )
+from vllm.model_executor.kernels.attention.dsa.indexer_layout import (
+    dcp_decode_logits_width,
+)
 from vllm.model_executor.kernels.attention.dsa.sm120_dsa_indexer import (
     can_use_sm120_dcp_kv_gather,
 )
@@ -276,6 +279,25 @@ class SparseAttnIndexer(CustomOp):
                 pad_value=0 if use_fp4_cache else -float("inf"),
             )
             _UNPACK_SEQ_TRITON_KERNEL.register_warmup()
+
+            if current_platform.is_rocm():
+                from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
+                    _GFX942_FLYDSL_DECODE_TOP_K_KERNEL,
+                    _max_decode_logits_rows,
+                )
+
+                _GFX942_FLYDSL_DECODE_TOP_K_KERNEL.register_warmup(
+                    topk_tokens=topk_tokens,
+                    compress_ratio=compress_ratio,
+                    width=dcp_decode_logits_width(
+                        max_model_len,
+                        self.dcp_world_size,
+                        parallel_config.cp_kv_cache_interleave_size,
+                    ),
+                    max_rows=_max_decode_logits_rows(
+                        vllm_config.scheduler_config.max_num_batched_tokens
+                    ),
+                )
 
             if self.dcp_world_size > 1 and (
                 current_platform.is_cuda() or current_platform.is_rocm()

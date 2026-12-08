@@ -340,9 +340,6 @@ class Glm5NextMoE(nn.Module):
         self.n_local_physical_experts = self.n_physical_experts // self.ep_size
 
         self.physical_expert_start = self.ep_rank * self.n_local_physical_experts
-        self.physical_expert_end = (
-            self.physical_expert_start + self.n_local_physical_experts
-        )
 
         swiglu_limit = config.swiglu_limit
         vllm_config = get_current_vllm_config()
@@ -1234,8 +1231,11 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
 
         mHC layers defer `hc_post` into the next layer's fused pre-op, so the
         boundary carries the layer output, the `hc_mult` residual streams and
-        the deferred `post`/`comb` mixes.
+        the deferred `post`/`comb` mixes. Under sequence-parallel MoE each TP
+        rank exchanges its own token shard of them.
         """
+        if self.is_sequence_parallel:
+            batch_size = cdiv(batch_size, get_tensor_model_parallel_world_size())
         hidden_size = self.config.hidden_size
         if not self.config.mhc:
             return IntermediateTensors(

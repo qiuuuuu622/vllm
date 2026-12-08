@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Tests for ROCm AITER_MXFP4_BF16 pre-processed weight IPC/snapshot support."""
+"""Tests for ROCm AITER MXFP4 pre-processed weight IPC/snapshot support."""
 
-import os
 import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 import torch
 
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
@@ -22,8 +22,11 @@ def _make_method(backend: Mxfp4MoeBackend) -> Mxfp4MoEMethod:
     return method
 
 
-def test_aiter_mxfp4_bf16_pre_processed_support_gated_by_arch(monkeypatch) -> None:
-    method = _make_method(Mxfp4MoeBackend.AITER_MXFP4_BF16)
+@pytest.mark.parametrize(
+    "backend", [Mxfp4MoeBackend.AITER_MXFP4_BF16, Mxfp4MoeBackend.AITER_MXFP4_MXFP8]
+)
+def test_aiter_mxfp4_pre_processed_support_gated_by_arch(monkeypatch, backend) -> None:
+    method = _make_method(backend)
     fake_rocm = SimpleNamespace(is_rocm=lambda: True)
     fake_cuda = SimpleNamespace(is_rocm=lambda: False)
 
@@ -53,8 +56,10 @@ def test_aiter_mxfp4_bf16_pre_processed_support_gated_by_arch(monkeypatch) -> No
         assert method.supports_pre_processed_weights is False
 
 
-def test_prepare_pre_processed_aiter_mxfp4_restores_shuffle_flag(monkeypatch) -> None:
-    monkeypatch.delenv("AITER_BF16_FP8_MOE_BOUND", raising=False)
+@pytest.mark.parametrize(
+    "backend", [Mxfp4MoeBackend.AITER_MXFP4_BF16, Mxfp4MoeBackend.AITER_MXFP4_MXFP8]
+)
+def test_prepare_pre_processed_aiter_mxfp4_restores_shuffle_flag(backend) -> None:
     layer = torch.nn.Module()
     layer.w13_weight = torch.nn.Parameter(
         torch.zeros((2, 4, 4), dtype=torch.uint8), requires_grad=False
@@ -63,8 +68,7 @@ def test_prepare_pre_processed_aiter_mxfp4_restores_shuffle_flag(monkeypatch) ->
         torch.zeros((2, 4, 4), dtype=torch.uint8), requires_grad=False
     )
 
-    prepare_pre_processed_mxfp4_moe_layer(Mxfp4MoeBackend.AITER_MXFP4_BF16, layer)
+    prepare_pre_processed_mxfp4_moe_layer(backend, layer)
 
     assert getattr(layer.w13_weight, "is_shuffled", False) is True
     assert getattr(layer.w2_weight, "is_shuffled", False) is True
-    assert os.environ.get("AITER_BF16_FP8_MOE_BOUND") == "0"

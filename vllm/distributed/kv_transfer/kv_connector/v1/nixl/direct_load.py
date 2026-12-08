@@ -46,7 +46,6 @@ class DirectLoadHolds:
             local_num_computed_blocks=meta.fallback_local_num_computed_blocks,
             remote=remote,
             awaiting_kvs=True,
-            region_blocks_to_zero=None,
             covered_sub_blocks=None,
             fallback_local_block_ids=None,
             fallback_local_num_computed_blocks=(),

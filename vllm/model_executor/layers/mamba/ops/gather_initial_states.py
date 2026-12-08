@@ -61,8 +61,12 @@ def gather_initial_states(
     state: torch.Tensor,
     indices: torch.Tensor,
     has_initial_state: torch.Tensor,
+    dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
-    """Gather dense state rows, replacing uninitialized rows with zeros."""
+    """Gather dense state rows, replacing uninitialized rows with zeros.
+
+    The rows are cast to `dtype` when given (default: the state dtype).
+    """
     assert state.ndim >= 2
     assert state.is_cuda or state.is_xpu
     assert indices.ndim == 1 and has_initial_state.ndim == 1
@@ -81,7 +85,7 @@ def gather_initial_states(
     )
     output = torch.empty(
         (indices.numel(), *state.shape[1:]),
-        dtype=state.dtype,
+        dtype=state.dtype if dtype is None else dtype,
         device=state.device,
     )
     block_size = min(triton.next_power_of_2(row_size), 1024)

@@ -68,6 +68,7 @@ class NvFp4MoeBackend(Enum):
 # token. ``make_nvfp4_moe_kernel`` only hands ``per_token_activation`` to these.
 PER_TOKEN_NVFP4_MOE_BACKENDS = frozenset(
     {
+        NvFp4MoeBackend.EMULATION,
         NvFp4MoeBackend.FLASHINFER_CUTEDSL,
         NvFp4MoeBackend.FLASHINFER_TRTLLM,
     }
@@ -279,6 +280,7 @@ def select_nvfp4_moe_backend(
         NvFp4MoeBackend.HUMMING,
         NvFp4MoeBackend.EMULATION,
     ]
+    per_token_backends = PER_TOKEN_NVFP4_MOE_BACKENDS
     # On SM120, Humming's TMA + Stream-K NVFP4 W4A16 kernels beat Marlin across
     # all batch sizes while W4A4 backends stay ranked ahead of both.
     if current_platform.is_cuda() and current_platform.is_device_capability_family(120):
@@ -286,8 +288,13 @@ def select_nvfp4_moe_backend(
         humming_idx = AVAILABLE_BACKENDS.index(NvFp4MoeBackend.HUMMING)
         if humming_idx > marlin_idx:
             AVAILABLE_BACKENDS.insert(marlin_idx, AVAILABLE_BACKENDS.pop(humming_idx))
+        # Humming quantizes per-token inputs itself (DynamicGroupToken W4A4).
+        per_token_backends = per_token_backends | {NvFp4MoeBackend.HUMMING}
     else:
         AVAILABLE_BACKENDS = prioritize_humming(AVAILABLE_BACKENDS)
+    per_token_activation = activation_key == kNvfp4DynamicToken
+    if per_token_activation:
+        AVAILABLE_BACKENDS = [b for b in AVAILABLE_BACKENDS if b in per_token_backends]
 
     NVFP4_BACKENDS_WITH_CLAMP = {
         NvFp4MoeBackend.B12X,
@@ -340,6 +347,11 @@ def select_nvfp4_moe_backend(
             and requested_backend == NvFp4MoeBackend.FLASHINFER_CUTEDSL
         ):
             requested_backend = NvFp4MoeBackend.FLASHINFER_CUTEDSL_BATCHED
+        if per_token_activation and requested_backend not in per_token_backends:
+            raise ValueError(
+                f"moe_backend={runner_backend!r} does not support per-token "
+                "NVFP4 activation for this activation format."
+            )
         if (
             config.swiglu_limit is not None
             and requested_backend not in NVFP4_BACKENDS_WITH_CLAMP
