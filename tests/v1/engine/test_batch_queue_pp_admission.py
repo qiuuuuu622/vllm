@@ -156,12 +156,17 @@ def test_kv_load_settling_does_not_stall_when_no_loads_started():
     # Step 1 schedules BEFORE settling step 0 (full async overlap preserved).
     call_order: list[str] = []
     orig_update = core.scheduler.update_from_output
-    core.scheduler.schedule.side_effect = lambda *a, **kw: (
-        call_order.append("schedule") or step1_out
-    )
-    core.scheduler.update_from_output.side_effect = lambda *a, **kw: (
-        call_order.append("update") or orig_update(*a, **kw)
-    )
+
+    def _record_schedule(*args, **kwargs):
+        call_order.append("schedule")
+        return step1_out
+
+    def _record_update(*args, **kwargs):
+        call_order.append("update")
+        return orig_update(*args, **kwargs)
+
+    core.scheduler.schedule.side_effect = _record_schedule
+    core.scheduler.update_from_output.side_effect = _record_update
     EngineCore.step_with_batch_queue(core)
     assert call_order == ["schedule", "update"]
     assert len(core.batch_queue) == 1
