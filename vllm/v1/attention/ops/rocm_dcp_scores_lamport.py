@@ -532,21 +532,14 @@ def _get_or_init(
     return state
 
 
-def maybe_lamport_dcp_scores_gather(
+def _resolve_lamport_dcp_scores_gather(
     local_scores: torch.Tensor,
     req_id_per_token: torch.Tensor | None,
     seq_lens: torch.Tensor | None,
     *,
     interleave: int,
     num_prefills: int,
-) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """Run fused DCP8 Lamport scores all-gather + transpose + bound when eligible.
-
-    Lazily initializes the peer inbox on the first eager call (even on prefill
-    or large-batch calls like `profile_run`) so the buffer is ready before CUDA
-    graph capture. Returns `None` when the caller should fall back to
-    `all_gather` + `transpose_and_bound_dcp_scores`.
-    """
+) -> LamportDCPScoresGather | None:
     if (
         local_scores.dim() != 2
         or local_scores.dtype != torch.float32
@@ -562,7 +555,10 @@ def maybe_lamport_dcp_scores_gather(
     if k <= 0 or k % (_CHUNKS_PER_ROW * _WAVE_SIZE * _PACK_ELEMS) != 0:
         return None
 
-    dcp_group = get_dcp_group()
+    try:
+        dcp_group = get_dcp_group()
+    except AssertionError:
+        return None
     if dcp_group.world_size != _WORLD_SIZE or dcp_group.cpu_group is None:
         return None
 
@@ -586,4 +582,54 @@ def maybe_lamport_dcp_scores_gather(
     ):
         return None
 
+    return state
+
+
+def can_use_lamport_dcp_scores_gather(
+    local_scores: torch.Tensor,
+    req_id_per_token: torch.Tensor | None,
+    seq_lens: torch.Tensor | None,
+    *,
+    interleave: int,
+    num_prefills: int,
+) -> bool:
+    """Whether `maybe_lamport_dcp_scores_gather` will take the 1-shot Lamport
+    fast path for these inputs."""
+    return (
+        _resolve_lamport_dcp_scores_gather(
+            local_scores,
+            req_id_per_token,
+            seq_lens,
+            interleave=interleave,
+            num_prefills=num_prefills,
+        )
+        is not None
+    )
+
+
+def maybe_lamport_dcp_scores_gather(
+    local_scores: torch.Tensor,
+    req_id_per_token: torch.Tensor | None,
+    seq_lens: torch.Tensor | None,
+    *,
+    interleave: int,
+    num_prefills: int,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Run fused DCP8 Lamport scores all-gather + transpose + bound when eligible.
+
+    Lazily initializes the peer inbox on the first eager call (even on prefill
+    or large-batch calls like `profile_run`) so the buffer is ready before CUDA
+    graph capture. Returns `None` when the caller should fall back to
+    `all_gather` + `transpose_and_bound_dcp_scores`.
+    """
+    state = _resolve_lamport_dcp_scores_gather(
+        local_scores,
+        req_id_per_token,
+        seq_lens,
+        interleave=interleave,
+        num_prefills=num_prefills,
+    )
+    if state is None:
+        return None
+    assert req_id_per_token is not None and seq_lens is not None
     return state(local_scores, req_id_per_token, seq_lens, interleave)

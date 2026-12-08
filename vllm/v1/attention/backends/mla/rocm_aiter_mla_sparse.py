@@ -57,6 +57,7 @@ from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     rocm_sparse_decode_bf16_num_splits,
 )
 from vllm.v1.attention.ops.rocm_dcp_scores_lamport import (
+    can_use_lamport_dcp_scores_gather,
     maybe_lamport_dcp_scores_gather,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout
@@ -1899,6 +1900,24 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
             device=device,
         )
         return packed, indptr
+
+    def uses_fast_dcp_scores_gather(
+        self,
+        num_actual_toks: int,
+        attn_metadata: ROCMAiterMLASparseMetadata | None = None,
+    ) -> bool:
+        """Whether `gather_dcp_scores` runs the ~4 us 1-shot Lamport kernel,
+        which is faster than a cross-stream HIP event fork/join round-trip."""
+        if self.dcp_scores is None or attn_metadata is None:
+            return False
+        dcp_scores_buf = dbo_token_rows(self.dcp_scores)
+        return can_use_lamport_dcp_scores_gather(
+            dcp_scores_buf[:num_actual_toks],
+            getattr(attn_metadata, "req_id_per_token", None),
+            getattr(attn_metadata, "seq_lens", None),
+            interleave=getattr(attn_metadata, "cp_kv_cache_interleave_size", 0),
+            num_prefills=getattr(attn_metadata, "num_prefills", 1),
+        )
 
     def gather_dcp_scores(
         self,

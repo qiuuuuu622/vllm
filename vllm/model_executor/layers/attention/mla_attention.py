@@ -1671,6 +1671,42 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         )
         out_slots, out_indptr = impl.alloc_dcp_topk_buffers(num_mqa_tokens, device)
 
+        fast_gather = getattr(impl, "uses_fast_dcp_scores_gather", None)
+        if fast_gather is not None and fast_gather(num_mqa_tokens, attn_metadata):
+            # 1-phase overlap: Lamport score gather (~4 us) is shorter than a
+            # cross-stream HIP event round-trip (~14 us), so keep score gather
+            # and Q absorption on main_stream and fork once to overlap score
+            # merge on side_stream against Q absorption + query_gather
+            # (2 HIP events instead of 4).
+            gathered_scores = impl.gather_dcp_scores(num_mqa_tokens, attn_metadata)
+            ev_fork.record(main_stream)
+            side_stream.wait_event(ev_fork)
+
+            mqa_q_local = self._prepare_mqa_query(
+                q_local,
+                qrep_decode=False,
+                gather_query=True,
+                gather_dcp_query=False,
+                out_buf=mqa_q_buf,
+            )
+            assert isinstance(mqa_q_local, torch.Tensor)
+            mqa_q = self.dcp_manager.query_gather(mqa_q_local)
+
+            with torch.cuda.stream(side_stream):
+                precomputed_dcp_topk = impl.merge_gathered_dcp_scores(
+                    gathered_scores,
+                    kv_cache,
+                    attn_metadata,
+                    num_mqa_tokens,
+                    out_slots=out_slots,
+                    out_indptr=out_indptr,
+                )
+                ev_topk_merged.record(side_stream)
+
+            main_stream.wait_event(ev_topk_merged)
+            del gathered_scores
+            return mqa_q, precomputed_dcp_topk
+
         ev_fork.record(main_stream)
         side_stream.wait_event(ev_fork)
 

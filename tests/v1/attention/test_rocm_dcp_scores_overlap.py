@@ -413,3 +413,207 @@ def test_merge_gathered_dcp_scores_skips_transpose_when_pre_transposed(
     )
     assert captured["scores"] is pre_scores
     assert captured["row_ends"] is pre_ends
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
+def test_mla_dcp_scores_single_phase_overlap_gpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When `uses_fast_dcp_scores_gather` is True (Lamport 1-shot gather),
+    verify 1-phase overlap:
+    1. `gather_dcp_scores`, Q absorption, and `query_gather` stay on main_stream.
+    2. `merge_gathered_dcp_scores` runs on side_stream != main_stream.
+    3. Only 2 HIP events (fork + join) are recorded instead of 4.
+    4. Outputs match the sequential path bit-for-bit in eager and CUDA graph.
+    """
+    from vllm.platforms import current_platform
+
+    if not current_platform.is_rocm():
+        pytest.skip("ROCm-specific overlap path")
+
+    torch.manual_seed(77)
+    device = torch.device("cuda")
+    B, N, P, L, R = 64, 12, 128, 512, 64
+    dcp_world_size, dcp_rank = 8, 2
+    K = 2048
+    page_size = 1
+    num_blocks = 4096
+
+    q = torch.randn((B, N, P + R), dtype=torch.bfloat16, device=device) * 0.2
+    w_uk_t = torch.randn((N, P, L), dtype=torch.bfloat16, device=device) * 0.05
+    kv_cache = torch.empty(
+        (num_blocks, page_size, 656), dtype=torch.uint8, device=device
+    )
+    dcp_scores_local = torch.randn((B, K), dtype=torch.float32, device=device)
+    pre_scores = torch.randn(
+        (B, dcp_world_size * K), dtype=torch.float32, device=device
+    )
+    pre_ends = torch.full((B,), dcp_world_size * K, dtype=torch.int32, device=device)
+    local_indices = torch.randint(0, 1024, (B, K), dtype=torch.int32, device=device)
+    block_table = torch.randint(
+        0, num_blocks, (B, 1024), dtype=torch.int32, device=device
+    )
+    req_id_per_token = torch.arange(B, dtype=torch.int32, device=device)
+    attn_metadata = SimpleNamespace(
+        num_prefills=0,
+        block_size=page_size,
+        block_table=block_table,
+        req_id_per_token=req_id_per_token,
+    )
+
+    call_log: list[tuple[str, int]] = []
+    recorded_events: list[str] = []
+
+    class _CountingEvent:
+        def __init__(self, name: str) -> None:
+            self._name = name
+            self._ev = torch.cuda.Event()
+
+        def record(self, stream: torch.cuda.Stream) -> None:
+            recorded_events.append(self._name)
+            self._ev.record(stream)
+
+        def __getattr__(self, item: str):
+            return getattr(self._ev, item)
+
+    side_stream = torch.cuda.Stream(device=device)
+    ev_fork = _CountingEvent("ev_fork")
+    ev_q_ready = _CountingEvent("ev_q_ready")
+    ev_scores_ready = _CountingEvent("ev_scores_ready")
+    ev_topk_merged = _CountingEvent("ev_topk_merged")
+
+    def _fake_state(_device, _main_stream):
+        return (side_stream, ev_fork, ev_q_ready, ev_scores_ready, ev_topk_merged)
+
+    def _fake_gather(
+        num_actual_toks: int, _attn_metadata: object = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        cur = torch.cuda.current_stream(device).cuda_stream
+        call_log.append(("gather_dcp_scores", cur))
+        return pre_scores[:num_actual_toks], pre_ends[:num_actual_toks]
+
+    def _fake_query_gather(mqa_q_local: torch.Tensor) -> torch.Tensor:
+        cur = torch.cuda.current_stream(device).cuda_stream
+        call_log.append(("query_gather", cur))
+        return mqa_q_local.repeat(1, dcp_world_size, 1).contiguous()
+
+    impl = _make_stub_impl(
+        dcp_world_size=dcp_world_size,
+        dcp_rank=dcp_rank,
+        dcp_scores=dcp_scores_local,
+        topk_indices_buffer=local_indices,
+        prefill_state=[False],
+    )
+    impl.uses_fast_dcp_scores_gather = (  # type: ignore[method-assign]
+        lambda *_a, **_kw: True
+    )
+    impl.get_dcp_scores_overlap_state = _fake_state  # type: ignore[method-assign]
+    impl.gather_dcp_scores = _fake_gather  # type: ignore[method-assign]
+    orig_merge = impl.merge_gathered_dcp_scores
+
+    def _logged_merge(*args, **kwargs):
+        cur = torch.cuda.current_stream(device).cuda_stream
+        call_log.append(("merge_gathered_dcp_scores", cur))
+        return orig_merge(*args, **kwargs)
+
+    impl.merge_gathered_dcp_scores = _logged_merge  # type: ignore[method-assign]
+
+    layer = MLAAttention.__new__(MLAAttention)
+    torch.nn.Module.__init__(layer)
+    layer.impl = impl  # type: ignore[assignment]
+    layer.num_heads = N
+    layer.kv_lora_rank = L
+    layer.qk_nope_head_dim = P
+    layer.qk_rope_head_dim = R
+    layer.kv_cache_dtype = "fp8_ds_mla"
+    layer.use_pcp = False
+    layer.q_pad_num_heads = None
+    layer.is_aiter_triton_fp4_bmm_enabled = False
+    layer.is_aiter_triton_fp8_bmm_enabled = False
+    layer.is_amx_bmm_enabled = False
+    layer.is_aiter_fused_decode_query_enabled = False
+    layer.W_UK_T = w_uk_t
+    layer.W_UK_T_mxfp8 = None
+    layer.W_UK_T_dcp_qrep = None
+    layer.W_UK_T_dcp_qrep_mxfp8 = None
+    layer.kv_b_proj = SimpleNamespace()  # type: ignore[assignment]
+    layer.dcp_manager = SimpleNamespace(query_gather=_fake_query_gather)  # type: ignore[assignment]
+
+    orig_prepare = layer._prepare_mqa_query
+
+    def _logged_prepare(*args, **kwargs):
+        cur = torch.cuda.current_stream(device).cuda_stream
+        call_log.append(("prepare_mqa_query", cur))
+        return orig_prepare(*args, **kwargs)
+
+    layer._prepare_mqa_query = _logged_prepare  # type: ignore[method-assign]
+
+    # Sequential reference
+    ref_mqa_q = orig_prepare(
+        q, qrep_decode=False, gather_query=True, gather_dcp_query=True
+    )
+    assert isinstance(ref_mqa_q, torch.Tensor)
+    ref_packed, ref_indptr = orig_merge(
+        (pre_scores, pre_ends),
+        kv_cache,
+        attn_metadata,  # type: ignore[arg-type]
+        B,
+    )
+    torch.accelerator.synchronize()
+
+    # Eager 1-phase overlap
+    monkeypatch.setattr(mla_mod, "_FORCE_DCP_SCORES_OVERLAP_FOR_TEST", True)
+    main_id = torch.cuda.current_stream(device).cuda_stream
+    call_log.clear()
+    recorded_events.clear()
+    out_q, (out_packed, out_indptr) = (
+        layer._prepare_mqa_query_and_dcp_scores_overlapped(
+            q,
+            kv_cache,
+            attn_metadata,  # type: ignore[arg-type]
+            B,
+        )
+    )
+    torch.accelerator.synchronize()
+
+    assert recorded_events == ["ev_fork", "ev_topk_merged"]
+    assert [name for name, _ in call_log] == [
+        "gather_dcp_scores",
+        "prepare_mqa_query",
+        "query_gather",
+        "merge_gathered_dcp_scores",
+    ]
+    assert call_log[0][1] == main_id
+    assert call_log[1][1] == main_id
+    assert call_log[2][1] == main_id
+    assert call_log[3][1] == side_stream.cuda_stream
+    assert torch.equal(out_q, ref_mqa_q)
+    assert torch.equal(out_indptr, ref_indptr)
+    assert torch.equal(
+        out_packed[: int(ref_indptr[-1])], ref_packed[: int(ref_indptr[-1])]
+    )
+
+    # Verify CUDA graph capture/replay parity with real torch.cuda.Event objects
+    real_events = (
+        side_stream,
+        torch.cuda.Event(),
+        torch.cuda.Event(),
+        torch.cuda.Event(),
+        torch.cuda.Event(),
+    )
+    impl.get_dcp_scores_overlap_state = lambda *_a: real_events  # type: ignore[method-assign]
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        g_q, (g_packed, g_indptr) = layer._prepare_mqa_query_and_dcp_scores_overlapped(
+            q,
+            kv_cache,
+            attn_metadata,  # type: ignore[arg-type]
+            B,
+        )
+    graph.replay()
+    torch.accelerator.synchronize()
+    assert torch.equal(g_q, ref_mqa_q)
+    assert torch.equal(g_indptr, ref_indptr)
+    assert torch.equal(
+        g_packed[: int(ref_indptr[-1])], ref_packed[: int(ref_indptr[-1])]
+    )
