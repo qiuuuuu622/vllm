@@ -428,6 +428,13 @@ if TYPE_CHECKING:
     VLLM_DSPARK_SUFFIX_MAX_N: int = 16
     VLLM_DSPARK_SUFFIX_MAX_WINDOW: int = 131072
     VLLM_DSPARK_SUFFIX_SKIP_MAX_REQS: int = 0
+    VLLM_K3_DSA_FUSED_NORM_GATE: bool = True
+    VLLM_K3_FUSED_INDEXER_PREP: bool = True
+    VLLM_K3_KDA_FB_STRIDED: bool = True
+    VLLM_K3_LATENT_NORM_UP_PROJ: bool = True
+    VLLM_K3_SP_PREFILL: bool = False
+    VLLM_K3_SP_PREFILL_MIN_TOKENS: int = 4096
+    VLLM_ROCM_DSA_MULTISTREAM: bool = False
 
 
 def get_default_cache_root():
@@ -2867,6 +2874,26 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # pipelining by ~1 ms/step, outweighing the skipped query forward).
     "VLLM_DSPARK_SUFFIX_SKIP_MAX_REQS": lambda: int(
         os.getenv("VLLM_DSPARK_SUFFIX_SKIP_MAX_REQS", "0")
+    ),
+    # Kimi-K3.1 ROCm unified stack switches (amd_kernels, SP prefill, DSA multistream).
+    "VLLM_K3_DSA_FUSED_NORM_GATE": lambda: bool(
+        int(os.getenv("VLLM_K3_DSA_FUSED_NORM_GATE", "1"))
+    ),
+    "VLLM_K3_FUSED_INDEXER_PREP": lambda: bool(
+        int(os.getenv("VLLM_K3_FUSED_INDEXER_PREP", "1"))
+    ),
+    "VLLM_K3_KDA_FB_STRIDED": lambda: bool(
+        int(os.getenv("VLLM_K3_KDA_FB_STRIDED", "1"))
+    ),
+    "VLLM_K3_LATENT_NORM_UP_PROJ": lambda: bool(
+        int(os.getenv("VLLM_K3_LATENT_NORM_UP_PROJ", "1"))
+    ),
+    "VLLM_K3_SP_PREFILL": lambda: bool(int(os.getenv("VLLM_K3_SP_PREFILL", "0"))),
+    "VLLM_K3_SP_PREFILL_MIN_TOKENS": lambda: int(
+        os.getenv("VLLM_K3_SP_PREFILL_MIN_TOKENS", "4096")
+    ),
+    "VLLM_ROCM_DSA_MULTISTREAM": lambda: (
+        os.getenv("VLLM_ROCM_DSA_MULTISTREAM", "0").lower() in ("true", "1")
     ),
 }
 

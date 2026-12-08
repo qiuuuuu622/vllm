@@ -46,8 +46,10 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
     SparseMLAPrefillRoute,
     align_blocks_to_rows,
     flat_kv_row_view,
-    triton_convert_req_index_to_global_index as convert_dcp_gathered_req_index,
     triton_filter_and_convert_dcp_index,
+)
+from vllm.v1.attention.backends.mla.sparse_utils import (
+    triton_convert_req_index_to_global_index as convert_dcp_gathered_req_index,
 )
 from vllm.v1.attention.ops.mxfp4_mla import row_bytes as mxfp4_row_bytes
 from vllm.v1.attention.ops.mxfp4_mla.store import store_mxfp4_mla
@@ -1512,6 +1514,18 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
             )
             current_workspace_manager().get_simultaneous(*self._hisparse_scratch_specs)
 
+    def process_weights_after_loading(self, act_dtype: torch.dtype) -> None:
+        super().process_weights_after_loading(act_dtype)
+        if self.kv_cache_dtype == "fp8_ds_mla":
+            # JIT the FlyDSL sparse MLA now, not on the first prefill that
+            # reaches it (or never, inside a CUDA-graph capture).
+            rocm_aiter_ops.flydsl_sparse_mla_warmup(self.num_heads)
+            if self.dcp_world_size > 1:
+                # The DCP branch attends every rank's heads (query gather).
+                rocm_aiter_ops.flydsl_sparse_mla_warmup(
+                    self.num_heads * self.dcp_world_size
+                )
+
     def _attn_sink(self, q: torch.Tensor) -> torch.Tensor | None:
         """Returns the sinks for the heads of `q`."""
         return self.sinks
@@ -2129,29 +2143,68 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                         and num_actual_toks <= dcp_scores_buf.shape[0]
                     )
                 )
-                if score_only:
-                    gathered_scores = self.gather_dcp_scores(
-                        num_actual_toks, attn_metadata
+                # VLLM_ROCM_DSA_MULTISTREAM: the aux stream already gathered and
+                # merged the scores; wait for it and take its CSR slots.
+                ms_state = getattr(self, "_dsa_ms_state", None)
+                ms_merged = (
+                    ms_state.take_pending(num_actual_toks)
+                    if ms_state is not None
+                    and score_only
+                    and not attn_metadata.num_prefills
+                    else None
+                )
+                if ms_merged is not None:
+                    packed, indptr = ms_merged
+                    compact = True
+                elif score_only:
+                    akr_dsa = (
+                        getattr(self, "_akr_dsa", None)
+                        if not attn_metadata.num_prefills
+                        else None
                     )
-                    if isinstance(gathered_scores, tuple):
-                        scores, score_ends = gathered_scores
-                    else:
-                        scores, score_ends = transpose_and_bound_dcp_scores(
-                            gathered_scores, self.dcp_world_size
+                    akr_merged = None
+                    if akr_dsa is not None and dcp_scores_buf is not None:
+                        token_pages = getattr(attn_metadata, "_dcp_token_pages", None)
+                        if (
+                            token_pages is None
+                            or token_pages.shape[0] != num_actual_toks
+                        ):
+                            token_pages = attn_metadata.block_table[
+                                attn_metadata.req_id_per_token[:num_actual_toks]
+                            ]
+                            attn_metadata._dcp_token_pages = token_pages
+                        akr_merged = akr_dsa.gather_merge(
+                            dcp_scores_buf[:num_actual_toks],
+                            topk_buf[:num_actual_toks],
+                            token_pages,
+                            attn_metadata.block_size,
+                            block_stride_rows,
                         )
-                    packed, indptr = merge_dcp_scores(
-                        scores,
-                        topk_buf[:num_actual_toks],
-                        attn_metadata.block_table,
-                        self.dcp_rank,
-                        self.dcp_world_size,
-                        attn_metadata.block_size,
-                        block_stride_rows,
-                        req_id_per_token=attn_metadata.req_id_per_token[
-                            :num_actual_toks
-                        ],
-                        row_ends=score_ends,
-                    )
+                    if akr_merged is not None:
+                        packed, indptr = akr_merged
+                    else:
+                        gathered_scores = self.gather_dcp_scores(
+                            num_actual_toks, attn_metadata
+                        )
+                        if isinstance(gathered_scores, tuple):
+                            scores, score_ends = gathered_scores
+                        else:
+                            scores, score_ends = transpose_and_bound_dcp_scores(
+                                gathered_scores, self.dcp_world_size
+                            )
+                        packed, indptr = merge_dcp_scores(
+                            scores,
+                            topk_buf[:num_actual_toks],
+                            attn_metadata.block_table,
+                            self.dcp_rank,
+                            self.dcp_world_size,
+                            attn_metadata.block_size,
+                            block_stride_rows,
+                            req_id_per_token=attn_metadata.req_id_per_token[
+                                :num_actual_toks
+                            ],
+                            row_ends=score_ends,
+                        )
                     compact = True
                 else:
                     indices = triton_filter_and_convert_dcp_index(
@@ -2168,6 +2221,20 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                     )
                     compact = True
                     indptr, packed = _compact_dcp_indices(indices)
+            akr_dsa = getattr(self, "_akr_dsa", None)
+            if akr_dsa is not None and not attn_metadata.num_prefills:
+                # Kimi-K3.1 amd_kernels: the DCP decode kernel (bf16 out, natural-log
+                # lse)
+                akr_out = akr_dsa.sparse_mla_decode(
+                    q,
+                    kv_c_and_k_pe_cache,
+                    indptr,
+                    packed,
+                    self.scale,
+                    attn_metadata.attn_out_dtype,
+                )
+                if akr_out is not None:
+                    return akr_out
             output = torch.empty(
                 (q.shape[0], q.shape[1], self.kv_lora_rank),
                 dtype=attn_metadata.attn_out_dtype,

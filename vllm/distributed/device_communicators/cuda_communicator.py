@@ -584,6 +584,12 @@ class CudaCommunicator(DeviceCommunicatorBase):
             scope="global",
         )
 
+    def dcp_aiter_comm(self) -> AiterCustomAllreduce | None:
+        """The TP group's AITER comm borrowed by this DCP group, if enabled."""
+        if self.use_aiter_tp_all_gather and self.aiter_ar_comm is not None:
+            return self.aiter_ar_comm
+        return None
+
     def _maybe_share_tp_pcie_dma_ring(self, sharded_min_bytes: int) -> bool:
         """Share TP's PCIe DMA ring when a group (e.g. DCP or token-parallel)
         spans the exact same ordered ranks on the same device with the same

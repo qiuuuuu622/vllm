@@ -28,6 +28,7 @@ every batch size and k/p mix.
 """
 
 import functools
+from collections.abc import Callable
 from typing import Any
 
 import torch
@@ -82,6 +83,12 @@ LEVELS_INTS = ["groups", "supergroups", "has_k", "has_p", "splits"]
 FILTER_INTS = LEVELS_INTS + ["rows", "fsplits"]
 
 
+# A platform kernel set by a model's set-up (vllm.models.kimi_k3.amd.akr_sampling):
+# masks (logits, p, mask_value) in place and returns True, or returns False to
+# fall back to the Triton kernel.
+split_top_p_override: Callable[[torch.Tensor, torch.Tensor, float], bool] | None = None
+
+
 def is_supported(vocab_size: int) -> bool:
     """Whether the kernel runs on this platform's GPUs for this vocab size. Triton
     specializes a vocab of 1, which does not compile."""
@@ -113,6 +120,10 @@ def apply_top_k_top_p_triton(
         return logits
     if logits.stride(1) != 1:
         logits = logits.contiguous()
+    if k is None and p is not None:
+        override = split_top_p_override
+        if override is not None and override(logits, p, float("-inf")):
+            return logits
     rows, vocab = logits.shape
     if rows > MAX_ROWS:
         for start in range(0, rows, MAX_ROWS):

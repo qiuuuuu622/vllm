@@ -3,7 +3,7 @@
 """Kimi-K3 multimodal model implementation for vLLM."""
 
 from collections.abc import Iterable
-from typing import cast
+from typing import Any, cast
 
 import torch
 from torch import nn
@@ -38,17 +38,17 @@ from vllm.model_executor.models.vision import is_vit_use_data_parallel
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import NestedTensors
 from vllm.platforms import current_platform
-from vllm.utils.torch_utils import is_meta_module
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.configs.kimi_k3 import KimiK3Config
+from vllm.utils.torch_utils import is_meta_module
 
 from ..common.dsa_cache import packed_dsa_block_size
-from ..nvidia.gqa_draft import GQADraftKVCacheGrouping
 from ..common.mm_preprocess import (
     KimiK3DummyInputsBuilder,
     KimiK3MultiModalProcessor,
     KimiK3ProcessingInfo,
 )
+from ..nvidia.gqa_draft import GQADraftKVCacheGrouping
 from .encoder_cudagraph import KimiK3EncoderCudaGraphMixin
 from .linear import KimiLinearForCausalLM
 
@@ -238,6 +238,9 @@ class KimiK3ForConditionalGeneration(
         self, hidden_states: torch.Tensor, **kwargs
     ) -> torch.Tensor:
         return self.language_model.compute_logits_local(hidden_states)
+
+    def compute_logits_owned(self, *args: Any) -> torch.Tensor:
+        return self.language_model.compute_logits_owned(*args)
 
     def get_model_state_cls(self) -> type:
         return self.language_model.get_model_state_cls()
