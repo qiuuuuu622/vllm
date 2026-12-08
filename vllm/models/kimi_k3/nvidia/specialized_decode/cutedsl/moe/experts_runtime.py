@@ -64,7 +64,10 @@ def stealing(batch):
     return batch > 8 and bool(batch_table(STEAL).get(batch, 0))
 
 
-STEAL = "9-64:1"
+# Cover narrow grouped (B9-64) and wide listed spec batches (B65-320): 4 CTAs
+# (owner + 3 victims) fit within window 3's 16-unit capacity through B320, and
+# `fc2_steal` guards denser routing at runtime.
+STEAL = "9-320:1"
 
 
 def static(batch):
