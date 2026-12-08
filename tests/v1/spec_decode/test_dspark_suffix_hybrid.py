@@ -266,6 +266,7 @@ def test_gpu_suffix_matcher_matches_reference_oracle() -> None:
     drafts = hybrid.suffix_drafts[:5, :k].cpu().tolist()
 
     for i, seq in enumerate(rows):
+        exp_drafts: list[int]
         if i == 4:
             exp_hit, exp_drafts = False, []
         else:
