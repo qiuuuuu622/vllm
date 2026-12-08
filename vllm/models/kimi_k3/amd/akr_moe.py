@@ -40,12 +40,20 @@ comm buffers (AttnRes mailboxes 14 MiB, latent tail 3.5 MiB).
 """
 
 import dataclasses
+from typing import Any
 
 import torch
 
+import vllm.envs as envs
+from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
 from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.logger import init_logger
+from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
+    SharedExpertsOrder,
+)
 from vllm.models.kimi_k3.amd import akr_config, akr_runtime, akr_switch
+from vllm.utils.torch_utils import aux_stream, current_stream
+from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 logger = init_logger(__name__)
 
@@ -76,6 +84,9 @@ class LayerState:
     eps: float
     hidden: int
     topk: int
+    # Pre-allocated per-ubatch (ev_input_ready, ev_router_done, ev_shared_done)
+    # for VLLM_KIMI_K3_ROUTER_OVERLAP_STREAM so HIP graph capture never allocates.
+    overlap_events: tuple[tuple[Any, Any, Any], tuple[Any, Any, Any]] | None = None
 
 
 def _topk(moe) -> int:
@@ -84,6 +95,37 @@ def _topk(moe) -> int:
 
 # (device index, M) -> aux tuple of the router (shared by all layers: they run in order)
 _AUX: dict = {}
+# (device index, M) warmed for router_sigmoid_bias_topk on aux_stream()
+_WARMED_AUX_ROUTER: set[tuple[int, int]] = set()
+
+
+def router_overlap_enabled() -> bool:
+    """Whether `router_sigmoid_bias_topk` runs on `aux_stream()` concurrently
+    with `bf16_latent_down_mxfp4_quant` on the main stream.
+
+    Gated by `VLLM_KIMI_K3_ROUTER_OVERLAP_STREAM=1`, disabled under
+    `VLLM_BATCH_INVARIANT`, and disabled when `VLLM_KIMI_AKR_SHARED_AT=start`
+    (which already occupies `aux_stream()` from layer start).
+    """
+    return (
+        envs.VLLM_KIMI_K3_ROUTER_OVERLAP_STREAM
+        and not envs.VLLM_BATCH_INVARIANT
+        and akr_switch.on("ROUTER")
+        and akr_switch.on("DOWN_QUANT")
+        and akr_switch.shared_mode() != "start"
+    )
+
+
+def _record_stream(tensor: torch.Tensor | None, stream: Any) -> None:
+    if tensor is not None and tensor.is_cuda and stream is not None:
+        tensor.record_stream(stream)
+
+
+def _make_overlap_events() -> tuple[tuple[Any, Any, Any], tuple[Any, Any, Any]]:
+    return (
+        (torch.cuda.Event(), torch.cuda.Event(), torch.cuda.Event()),
+        (torch.cuda.Event(), torch.cuda.Event(), torch.cuda.Event()),
+    )
 
 
 def _aux(moe, m: int, device, topk: int) -> dict:
@@ -279,15 +321,22 @@ def prepare(moe) -> bool:
             ),
         )
     )
-    if down_ok and akr_switch.shared_mode() == "start":
-        # shared experts beside the down projection: its XCC-local slab exchange assumes
-        # the dispatcher's workgroup -> XCC mapping, which a concurrent kernel can shift
+    router_overlap = router_ok and down_ok and router_overlap_enabled()
+    if down_ok and (akr_switch.shared_mode() == "start" or router_overlap):
+        # Concurrent kernel beside the down projection (shared experts or router):
+        # its XCC-local slab exchange assumes the dispatcher's workgroup -> XCC
+        # mapping, which a concurrent kernel can shift.
         gl.latent_down_xcd_local(
             torch.accelerator.current_device_index(), False, w=down.weight.data
         )
     why, router_ok, down_ok = _chain_reason(moe, weights, router_ok, down_ok)
     if akr_config.unsupported_reason("moe", why):
         return False
+    overlap_events = (
+        _make_overlap_events()
+        if (router_ok and down_ok and router_overlap_enabled())
+        else None
+    )
     moe._akr_state = LayerState(
         weights,
         router_ok,
@@ -298,6 +347,7 @@ def prepare(moe) -> bool:
         eps,
         gate_w.shape[1],
         _topk(moe),
+        overlap_events=overlap_events,
     )
     return True
 
@@ -346,6 +396,16 @@ def _shared(moe, x):
     return sx, moe.shared_experts(x)
 
 
+def _should_chain_shared_on_aux(sx: Any, x: torch.Tensor, mode: str, aux: Any) -> bool:
+    return (
+        sx is not None
+        and mode != "inline"
+        and sx._stream is aux
+        and sx._determine_shared_experts_order(x)
+        == SharedExpertsOrder.MULTI_STREAM_OVERLAPPED
+    )
+
+
 def forward(moe, x: torch.Tensor) -> torch.Tensor:
     """The routed + shared output of one layer, [M, hidden] bf16: TP partial when
     `runner._akr_defer_final` (the next layer's fused all-reduce + AttnRes sums it), the
@@ -360,56 +420,134 @@ def forward(moe, x: torch.Tensor) -> torch.Tensor:
 
     mode = akr_switch.shared_mode()
     sx, shared = runner._shared_experts, None
-    if mode == "start":
-        sx, shared = _shared(moe, x)
-
-    # router + sort
-    if st.router_ok:
-        aux = _aux(moe, m, dev, st.topk)
-        lib.router_sigmoid_bias_topk(
-            x,
-            moe.gate.weight.data,
-            moe.gate.e_score_correction_bias.data,
-            1.0,
-            topk=st.topk,
-            shuffled=False,
-            aux=aux,
+    aux = (
+        aux_stream()
+        if (
+            st.router_ok
+            and st.down_ok
+            and st.overlap_events is not None
+            and mode != "start"
+            and router_overlap_enabled()
+            and not BreakableCUDAGraphCapture.is_active()
         )
-        sort = lib.moe_sort_from_aux(aux, weights=st.weights)
-    else:
-        logits, _ = moe.gate(x)
-        topk_w, topk_ids = runner.router.select_experts(
-            hidden_states=x,
-            router_logits=logits,
-            topk_indices_dtype=runner._quant_method.topk_indices_dtype,
-        )
-        sort = lib.moe_sort(topk_ids, topk_w, weights=st.weights)
+        else None
+    )
 
-    # latent down projection (+ MXFP4 quant)
-    if st.down_ok:
+    if aux is not None:
+        # Single-fork 2-stream DAG (HIP Graph capture safe):
+        #   aux : wait(ev_in) -> router(x) -> record(ev_router)
+        #         [-> shared(x) -> record(ev_shared)]
+        #   main: record(ev_in) -> down_quant(x) -> wait(ev_router)
+        #         -> experts -> wait(ev_shared) -> tail
+        # Chaining shared_experts right after router on aux_stream avoids a
+        # second stream fork/join gap (~10-15 us/layer on MI350X).
+        main = current_stream()
+        assert st.overlap_events is not None
+        ubatch_idx = (
+            dbo_current_ubatch_id()
+            if (sx is not None and getattr(sx, "enable_dbo", False))
+            else 0
+        )
+        ev_in, ev_router, ev_shared = st.overlap_events[ubatch_idx]
+        aux_buf = _aux(moe, m, dev, st.topk)
+        chain_shared = _should_chain_shared_on_aux(sx, x, mode, aux)
+
+        ev_in.record(main)
+        _record_stream(x, aux)
+        with torch.cuda.stream(aux):
+            ev_in.wait(aux)
+            lib.router_sigmoid_bias_topk(
+                x,
+                moe.gate.weight.data,
+                moe.gate.e_score_correction_bias.data,
+                1.0,
+                topk=st.topk,
+                shuffled=False,
+                aux=aux_buf,
+            )
+            ev_router.record(aux)
+
         codes, scales = gl.bf16_latent_down_mxfp4_quant(
             x, runner.routed_input_transform.weight.data, shuffled=False
         )
+        if chain_shared:
+            with torch.cuda.stream(aux):
+                shared = moe.shared_experts(x)
+                _record_stream(shared, main)
+                ev_shared.record(aux)
+
+        ev_router.wait(main)
+        sort = lib.moe_sort_from_aux(aux_buf, weights=st.weights)
+        if not chain_shared:
+            sx, shared = _shared(moe, x)
+
+        fold = st.tail_ok and akr_switch.on("SLOT_FOLD") and m <= SLOT_FOLD_MAX_M
+        exp_out = lib.mxfp4_moe_experts(
+            codes, scales, st.weights, sort, reduce=not fold
+        )
+
+        if chain_shared:
+            ev_shared.wait(main)
+        elif shared is None:
+            sx.wait()
+            shared = sx.output
     else:
-        y = runner.routed_input_transform(x)
-        y = y[0] if isinstance(y, tuple) else y
-        codes, scales = lib.quantize_moe_activations(y.contiguous(), weights=st.weights)
+        if mode == "start":
+            sx, shared = _shared(moe, x)
 
-    if mode != "start":
-        # the shared experts fork here (aux stream) so that the placement-sensitive
-        # down-projection kernel (and the router) never run beside them
-        sx, shared = _shared(moe, x)
+        # router + sort
+        if st.router_ok:
+            aux_buf = _aux(moe, m, dev, st.topk)
+            lib.router_sigmoid_bias_topk(
+                x,
+                moe.gate.weight.data,
+                moe.gate.e_score_correction_bias.data,
+                1.0,
+                topk=st.topk,
+                shuffled=False,
+                aux=aux_buf,
+            )
+            sort = lib.moe_sort_from_aux(aux_buf, weights=st.weights)
+        else:
+            logits, _ = moe.gate(x)
+            topk_w, topk_ids = runner.router.select_experts(
+                hidden_states=x,
+                router_logits=logits,
+                topk_indices_dtype=runner._quant_method.topk_indices_dtype,
+            )
+            sort = lib.moe_sort(topk_ids, topk_w, weights=st.weights)
 
-    # routed experts
-    fold = st.tail_ok and akr_switch.on("SLOT_FOLD") and m <= SLOT_FOLD_MAX_M
-    exp_out = lib.mxfp4_moe_experts(codes, scales, st.weights, sort, reduce=not fold)
+        # latent down projection (+ MXFP4 quant)
+        if st.down_ok:
+            codes, scales = gl.bf16_latent_down_mxfp4_quant(
+                x, runner.routed_input_transform.weight.data, shuffled=False
+            )
+        else:
+            y = runner.routed_input_transform(x)
+            y = y[0] if isinstance(y, tuple) else y
+            codes, scales = lib.quantize_moe_activations(
+                y.contiguous(), weights=st.weights
+            )
 
-    # join the shared experts BEFORE the persistent 8-rank tail kernel: no aux-stream
-    # kernel may be in flight while it spins (co-residency), and it needs shared_output
-    # anyway.
-    if shared is None:
-        sx.wait()
-        shared = sx.output
+        if mode != "start":
+            # the shared experts fork here (aux stream) so that the placement-sensitive
+            # down-projection kernel (and the router) never run beside them
+            sx, shared = _shared(moe, x)
+
+        # routed experts
+        fold = st.tail_ok and akr_switch.on("SLOT_FOLD") and m <= SLOT_FOLD_MAX_M
+        exp_out = lib.mxfp4_moe_experts(
+            codes, scales, st.weights, sort, reduce=not fold
+        )
+
+        # Join the shared experts BEFORE the persistent 8-rank tail kernel: no
+        # aux-stream kernel may be in flight while it spins (co-residency), and
+        # it needs shared_output anyway.
+        if shared is None:
+            sx.wait()
+            shared = sx.output
+
+    assert shared is not None
 
     if st.tail_ok:
         comm = akr_runtime.latent_comm
@@ -493,11 +631,32 @@ def _prewarm_one(moe, m: int, dev: torch.device) -> None:
             shuffled=False,
             aux=aux,
         )
+        if router_overlap_enabled():
+            key = (dev.index, m)
+            overlap_aux = aux_stream()
+            if overlap_aux is not None and key not in _WARMED_AUX_ROUTER:
+                # Pre-allocate the persistent router slab workspace on aux_stream()
+                # outside any HIP graph capture.
+                main = current_stream()
+                overlap_aux.wait_stream(main)
+                _record_stream(x, overlap_aux)
+                with torch.cuda.stream(overlap_aux):
+                    lib.router_sigmoid_bias_topk(
+                        x,
+                        moe.gate.weight.data,
+                        moe.gate.e_score_correction_bias.data,
+                        1.0,
+                        topk=st.topk,
+                        shuffled=False,
+                        aux=aux,
+                    )
+                main.wait_stream(overlap_aux)
+                _WARMED_AUX_ROUTER.add(key)
         sort = lib.moe_sort_from_aux(aux, weights=st.weights)
     else:
-        ids = (torch.arange(m * st.topk, device=dev, dtype=torch.int32) % n_experts).view(
-            m, st.topk
-        )
+        ids = (
+            torch.arange(m * st.topk, device=dev, dtype=torch.int32) % n_experts
+        ).view(m, st.topk)
         sort = lib.moe_sort(
             ids,
             torch.full((m, st.topk), 1.0 / st.topk, device=dev),
@@ -521,7 +680,8 @@ def prewarm_for_tokens(moe, num_tokens: int) -> None:
     if getattr(moe, "_akr_state", None) is None or not (1 <= num_tokens <= max_rows()):
         return
     dev = torch.device("cuda", torch.accelerator.current_device_index())
-    if (dev.index, num_tokens) in _AUX:
+    key = (dev.index, num_tokens)
+    if key in _AUX and (not router_overlap_enabled() or key in _WARMED_AUX_ROUTER):
         return
     _prewarm_one(moe, num_tokens, dev)
 
@@ -541,12 +701,13 @@ def prewarm_capture_stream(moe) -> None:
     from vllm.config import get_current_vllm_config_or_none
 
     cfg = get_current_vllm_config_or_none()
+    hi = max_rows()
     sizes = [
         m
         for m in (cfg.compilation_config.cudagraph_capture_sizes if cfg else [])
-        if 1 <= m <= MAX_M
+        if 1 <= m <= hi
     ]
-    sizes = sorted(set(sizes) | {16, MAX_M})
+    sizes = sorted(set(sizes) | {min(16, hi), hi})
     for m in sizes:
         _prewarm_one(moe, m, dev)
 

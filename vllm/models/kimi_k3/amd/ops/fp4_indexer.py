@@ -178,7 +178,7 @@ def _quantize_key(K, Cache, Slots, KS: tl.constexpr, CS: tl.constexpr):
         _store_key(values, Cache, slot, CS)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_keys", "num_out"])
 def _norm_quantize_key(
     K,
     Cache,

@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import functools
 import math
-from typing import cast
+from typing import Any, cast
 
 import torch
 import torch.nn.functional as F
@@ -72,11 +73,139 @@ from vllm.models.kimi_k3.amd.ops.third_party.kda import (
 from vllm.platforms import current_platform
 from vllm.third_party.flash_linear_attention.ops.kda import FusedRMSNormGated
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
-from vllm.utils.torch_utils import get_dtype_size
+from vllm.utils.torch_utils import direct_register_custom_op, get_dtype_size
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 
 logger = init_logger(__name__)
+
+# Kimi-K3.1 KDA TP8 fused in_proj_qkvgfab local output width:
+# 4 * 1536 + 128 + 12 = 6284. Default 16-alignment yields 6288 (6288 % 64 == 16),
+# which misses AITER FlyDSL HGEMM tiles and falls back to rocBLAS MT64x160x128
+# at M >= 6 (~38.5 us/call at C=32). Padding to 64-aligned 6336 (99*64 == 66*96,
+# +48 zero rows, +47.5 MB across 69 layers) unlocks zero-tail FlyDSL HGEMM for
+# 6 <= M <= 256 while keeping wvSplitK_hf_sml for M <= 5.
+_KDA_IN_PROJ_UNPADDED_LOCAL_N = 6284
+_KDA_IN_PROJ_PADDED_N = 6336
+_KDA_IN_PROJ_K = 7168
+_KDA_IN_PROJ_FLYDSL_MIN_M = 6
+_KDA_IN_PROJ_FLYDSL_MAX_M = 256
+_KDA_IN_PROJ_FLYDSL_TILES: tuple[
+    tuple[int, int, int, int, int, int, int, int, int], ...
+] = (
+    # (max_m, block_m, block_n, block_k, stages, split_k, m_waves, n_waves, k_waves)
+    (16, 16, 64, 64, 8, 4, 1, 2, 1),
+    (32, 32, 64, 128, 4, 4, 1, 4, 1),
+    (64, 64, 96, 64, 4, 4, 2, 2, 1),
+    (96, 96, 64, 64, 4, 4, 2, 2, 1),
+    (128, 128, 64, 64, 4, 4, 4, 2, 1),
+    (192, 96, 64, 64, 4, 2, 2, 2, 1),
+    (256, 128, 64, 64, 4, 2, 4, 2, 1),
+)
+
+
+@functools.cache
+def _get_flydsl_hgemm() -> Any:
+    try:
+        from aiter.ops.flydsl.gemm_kernels import flydsl_hgemm
+
+        return flydsl_hgemm
+    except Exception:
+        return None
+
+
+def _select_kda_in_proj_flydsl_tile(
+    m: int,
+) -> tuple[int, int, int, int, int, int, int, int] | None:
+    if m < _KDA_IN_PROJ_FLYDSL_MIN_M or m > _KDA_IN_PROJ_FLYDSL_MAX_M:
+        return None
+    for max_m, bm, bn, bk, stages, split_k, mw, nw, kw in _KDA_IN_PROJ_FLYDSL_TILES:
+        if m <= max_m:
+            return (bm, bn, bk, stages, split_k, mw, nw, kw)
+    return None
+
+
+def _can_align_kda_in_proj_flydsl(
+    vllm_config: VllmConfig,
+    local_output_size: int,
+    hidden_size: int,
+) -> bool:
+    if (
+        not envs.VLLM_KIMI_K3_KDA_IN_PROJ_FLYDSL
+        or envs.VLLM_BATCH_INVARIANT
+        or not current_platform.is_rocm()
+        or not rocm_aiter_ops.is_enabled()
+        or local_output_size != _KDA_IN_PROJ_UNPADDED_LOCAL_N
+        or hidden_size != _KDA_IN_PROJ_K
+    ):
+        return False
+    extra = vllm_config.additional_config
+    if isinstance(extra, dict) and extra.get("decode_backend") == "latency_specialized":
+        # MonoKernel K1 guards require exact in_proj width 6288.
+        return False
+    from vllm.platforms.rocm import on_gfx950
+
+    return on_gfx950()
+
+
+def _kimi_kda_in_proj_gemm(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+) -> torch.Tensor:
+    if (
+        hidden_states.is_cuda
+        and hidden_states.ndim == 2
+        and weight.ndim == 2
+        and hidden_states.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and weight.shape == (_KDA_IN_PROJ_PADDED_N, _KDA_IN_PROJ_K)
+        and hidden_states.shape[1] == _KDA_IN_PROJ_K
+        and weight.is_contiguous()
+        and not envs.VLLM_BATCH_INVARIANT
+        and rocm_aiter_ops.is_enabled()
+    ):
+        tile = _select_kda_in_proj_flydsl_tile(hidden_states.shape[0])
+        if tile is not None:
+            from vllm.platforms.rocm import on_gfx950
+
+            if on_gfx950():
+                flydsl_hgemm = _get_flydsl_hgemm()
+                if flydsl_hgemm is not None:
+                    bm, bn, bk, stages, split_k, mw, nw, kw = tile
+                    x = (
+                        hidden_states
+                        if hidden_states.is_contiguous()
+                        else hidden_states.contiguous()
+                    )
+                    return flydsl_hgemm(
+                        x,
+                        weight,
+                        block_m=bm,
+                        block_n=bn,
+                        block_k=bk,
+                        stages=stages,
+                        split_k=split_k,
+                        m_waves=mw,
+                        n_waves=nw,
+                        k_waves=kw,
+                        group_m=0,
+                        policy="ft",
+                    )
+    return F.linear(hidden_states, weight)
+
+
+def _kimi_kda_in_proj_gemm_fake(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+) -> torch.Tensor:
+    return hidden_states.new_empty((hidden_states.shape[0], weight.shape[0]))
+
+
+direct_register_custom_op(
+    op_name="kimi_kda_in_proj_gemm",
+    op_func=_kimi_kda_in_proj_gemm,
+    fake_impl=_kimi_kda_in_proj_gemm_fake,
+)
 
 
 class KimiK3DeltaAttention(GatedDeltaNetAttention):
@@ -175,7 +304,11 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         local_output_size = (
             4 * self.local_projection_size + self.head_dim + self.local_num_heads
         )
-        self.in_proj_padding = -local_output_size % 16
+        align64_flydsl = _can_align_kda_in_proj_flydsl(
+            vllm_config, local_output_size, self.hidden_size
+        )
+        in_proj_alignment = 64 if align64_flydsl else 16
+        self.in_proj_padding = -local_output_size % in_proj_alignment
 
         self.in_proj_qkvgfab = _KimiGDNMergedColumnParallelLinear(
             self.hidden_size,
@@ -186,6 +319,15 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             bias=False,
             quant_config=self.quant_config,
             prefix=f"{prefix}.in_proj_qkvgfab",
+        )
+        self._use_flydsl_in_proj = (
+            align64_flydsl
+            and isinstance(self.in_proj_qkvgfab.quant_method, UnquantizedLinearMethod)
+            and self.in_proj_qkvgfab.bias is None
+            and not self.in_proj_qkvgfab.gather_output
+            and self.in_proj_qkvgfab.weight.dtype == torch.bfloat16
+            and tuple(self.in_proj_qkvgfab.weight.shape)
+            == (_KDA_IN_PROJ_PADDED_N, _KDA_IN_PROJ_K)
         )
 
         self.f_b_proj = ColumnParallelLinear(
@@ -408,12 +550,34 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             g1 = self._project_f_b(f_a)
         return rearrange(g1, "n (h d) -> 1 n h d", d=self.head_dim)
 
+    def cudagraph_warmup_breakpoints(self) -> tuple[int, ...]:
+        """Dispatch cutoffs for FULL CUDA graph warmup deduplication."""
+        if not getattr(self, "_use_flydsl_in_proj", False):
+            return ()
+        return (
+            _KDA_IN_PROJ_FLYDSL_MIN_M - 1,
+            *(row[0] for row in _KDA_IN_PROJ_FLYDSL_TILES),
+        )
+
     def forward(
         self,
         hidden_states: torch.Tensor | QuantizedActivation,
         positions: torch.Tensor,
     ) -> torch.Tensor:
-        projected_qkvgfab = self.in_proj_qkvgfab(hidden_states)[0]
+        if (
+            self._use_flydsl_in_proj
+            and isinstance(hidden_states, torch.Tensor)
+            and hidden_states.is_cuda
+            and "forward" not in self.in_proj_qkvgfab.__dict__
+            and _KDA_IN_PROJ_FLYDSL_MIN_M
+            <= hidden_states.shape[0]
+            <= _KDA_IN_PROJ_FLYDSL_MAX_M
+        ):
+            projected_qkvgfab = torch.ops.vllm.kimi_kda_in_proj_gemm(
+                hidden_states, self.in_proj_qkvgfab.weight
+            )
+        else:
+            projected_qkvgfab = self.in_proj_qkvgfab(hidden_states)[0]
         num_tokens = projected_qkvgfab.shape[0]
 
         split_sizes = [

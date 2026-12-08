@@ -118,7 +118,11 @@ def warm_up(layer, tokens_per_seq: int) -> None:
     dev = layer.decode_conv1d_weight.device
     t = tokens_per_seq
     h, d = layer.local_num_heads, layer.head_dim
-    rows, ncols = t, 6288 + (-6288 % 16)
+    in_proj = getattr(layer, "in_proj_qkvgfab", None)
+    in_proj_w = getattr(in_proj, "weight", None)
+    default_ncols = 6288 + (-6288 % 16)
+    ncols = int(in_proj_w.shape[0]) if in_proj_w is not None else default_ncols
+    rows = t
     proj = torch.zeros(rows, ncols, dtype=torch.bfloat16, device=dev)
     conv = torch.zeros(2, t + 2, 3 * h * d, dtype=torch.bfloat16, device=dev).transpose(
         -1, -2

@@ -435,6 +435,8 @@ if TYPE_CHECKING:
     VLLM_K3_SP_PREFILL: bool = False
     VLLM_K3_SP_PREFILL_MIN_TOKENS: int = 4096
     VLLM_ROCM_DSA_MULTISTREAM: bool = False
+    VLLM_KIMI_K3_ROUTER_OVERLAP_STREAM: bool = False
+    VLLM_KIMI_K3_KDA_IN_PROJ_FLYDSL: bool = False
 
 
 def get_default_cache_root():
@@ -2894,6 +2896,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_ROCM_DSA_MULTISTREAM": lambda: (
         os.getenv("VLLM_ROCM_DSA_MULTISTREAM", "0").lower() in ("true", "1")
+    ),
+    # Overlap Kimi-K3.1 amd_kernels router_fused_e896 on aux_stream with
+    # bf16_latent_down_mxfp4_quant on the main stream (chaining shared_experts
+    # right after the router on aux_stream with a single fork).
+    "VLLM_KIMI_K3_ROUTER_OVERLAP_STREAM": lambda: (
+        os.getenv("VLLM_KIMI_K3_ROUTER_OVERLAP_STREAM", "0").lower() in ("true", "1")
+    ),
+    # Pad Kimi-K3.1 KDA in_proj_qkvgfab from 6288 to 64/96-aligned 6336 on
+    # gfx950 and dispatch 6 <= M <= 256 to AITER FlyDSL HGEMM instead of
+    # falling back to rocBLAS Cijk_MT64x160x128.
+    "VLLM_KIMI_K3_KDA_IN_PROJ_FLYDSL": lambda: (
+        os.getenv("VLLM_KIMI_K3_KDA_IN_PROJ_FLYDSL", "0").lower() in ("true", "1")
     ),
 }
 

@@ -21,6 +21,7 @@ from . import akr_indexer_prefill as akr_idx
 logger = init_logger(__name__)
 
 
+@torch.inference_mode()
 def warm_indexer(device) -> None:
     dev = device
     if akr_idx.score_on():
@@ -88,6 +89,7 @@ def warm_indexer(device) -> None:
     torch.accelerator.synchronize()
 
 
+@torch.inference_mode()
 def warm_kda(layer) -> None:
     from . import akr_kda_prefill as ak
 
@@ -102,7 +104,9 @@ def warm_kda(layer) -> None:
     hd = h * d
     n = 64
     rows = 8
-    row = 6288
+    in_proj = getattr(layer, "in_proj_qkvgfab", None)
+    in_proj_w = getattr(in_proj, "weight", None)
+    row = int(in_proj_w.shape[0]) if in_proj_w is not None else 6288
     proj = torch.zeros(n, row, dtype=torch.bfloat16, device=dev)
     conv_state = torch.zeros(
         rows, 3, 3 * hd, dtype=torch.bfloat16, device=dev
@@ -147,6 +151,7 @@ def warm_kda(layer) -> None:
     torch.accelerator.synchronize()
 
 
+@torch.inference_mode()
 def run(vllm_config) -> None:
     if not akr_config.routes():
         return
