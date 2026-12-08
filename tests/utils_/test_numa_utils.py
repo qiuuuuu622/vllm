@@ -1181,3 +1181,42 @@ def test_unavailable_auto_numa_keeps_concurrent_worker_start(monkeypatch):
 
     assert numa_bind is False
     assert concurrent
+
+
+def test_numa_wrapper_script_is_packaged_in_setup_py():
+    """Verify `vllm/utils/numa_wrapper.sh` exists and is included in wheel
+    `package_data["vllm"]` so installed wheels do not break NUMA binding."""
+    import ast
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[2]
+    wrapper = repo_root / "vllm" / "utils" / "numa_wrapper.sh"
+    assert wrapper.is_file(), f"missing {wrapper}"
+    assert os.access(wrapper, os.X_OK), f"{wrapper} must be executable"
+
+    setup_py = repo_root / "setup.py"
+    tree = ast.parse(setup_py.read_text(encoding="utf-8"))
+    vllm_entries: list[str] | None = None
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Assign):
+            continue
+        if not any(
+            isinstance(t, ast.Name) and t.id == "package_data" for t in node.targets
+        ):
+            continue
+        if not isinstance(node.value, ast.Dict):
+            continue
+        for key, val in zip(node.value.keys, node.value.values):
+            if (
+                isinstance(key, ast.Constant)
+                and key.value == "vllm"
+                and isinstance(val, ast.List)
+            ):
+                vllm_entries = [
+                    elt.value
+                    for elt in val.elts
+                    if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                ]
+                break
+    assert vllm_entries is not None, 'package_data["vllm"] not found in setup.py'
+    assert "utils/numa_wrapper.sh" in vllm_entries
