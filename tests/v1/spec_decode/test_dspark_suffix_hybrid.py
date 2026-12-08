@@ -5,8 +5,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
-from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 
+from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 from vllm.v1.worker.gpu.spec_decode.dspark.suffix_hybrid import DSparkSuffixHybrid
 
@@ -108,6 +108,22 @@ def test_suffix_hybrid_validation() -> None:
             max_window=10,
             skip_max_reqs=4,
         )
+    # Default skip_max_reqs=0 disables D2H sync even if matched_mask is all 1s.
+    hybrid_zero_skip = DSparkSuffixHybrid(
+        dummy_states,  # type: ignore[arg-type]
+        4,
+        128,
+        4,
+        100,
+        dev,
+        min_n=8,
+        max_n=16,
+        max_window=64,
+        skip_max_reqs=0,
+    )
+    hybrid_zero_skip.matched_mask.fill_(1)
+    assert hybrid_zero_skip.all_matched(1) is False
+    assert hybrid_zero_skip.all_matched(4) is False
 
 
 def test_dspark_propose_suffix_skip_and_mixed_routing() -> None:
@@ -259,7 +275,10 @@ def test_gpu_suffix_matcher_matches_reference_oracle() -> None:
 
     idx_mapping = torch.tensor([0, 1, 2, 3, 4], dtype=torch.int32, device=device)
     num_sampled = torch.tensor([1, 2, 1, 1, 0], dtype=torch.int32, device=device)
-    batch = SimpleNamespace(num_reqs=5, idx_mapping=idx_mapping)
+    seq_lens_ub = torch.tensor([len(r) for r in rows], dtype=torch.int32)
+    batch = SimpleNamespace(
+        num_reqs=5, idx_mapping=idx_mapping, seq_lens_cpu_upper_bound=seq_lens_ub
+    )
     hybrid.match(batch, num_sampled, k)  # type: ignore[arg-type]
 
     matched = hybrid.matched_mask[:5].cpu().tolist()

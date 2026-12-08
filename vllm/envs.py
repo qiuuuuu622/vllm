@@ -427,7 +427,7 @@ if TYPE_CHECKING:
     VLLM_DSPARK_SUFFIX_MIN_N: int = 0
     VLLM_DSPARK_SUFFIX_MAX_N: int = 16
     VLLM_DSPARK_SUFFIX_MAX_WINDOW: int = 131072
-    VLLM_DSPARK_SUFFIX_SKIP_MAX_REQS: int = 4
+    VLLM_DSPARK_SUFFIX_SKIP_MAX_REQS: int = 0
 
 
 def get_default_cache_root():
@@ -2862,8 +2862,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("VLLM_DSPARK_SUFFIX_MAX_WINDOW", "131072")
     ),
     # Max active requests eligible for the all-matched DSpark query-skip fast path.
+    # Default 0 keeps the proposal path 100% free of CPU-GPU synchronization
+    # (on fast CUDA-graphed DSpark drafters, a D2H .item() sync stalls async MRV2
+    # pipelining by ~1 ms/step, outweighing the skipped query forward).
     "VLLM_DSPARK_SUFFIX_SKIP_MAX_REQS": lambda: int(
-        os.getenv("VLLM_DSPARK_SUFFIX_SKIP_MAX_REQS", "4")
+        os.getenv("VLLM_DSPARK_SUFFIX_SKIP_MAX_REQS", "0")
     ),
 }
 

@@ -305,7 +305,17 @@ class DSparkSuffixHybrid:
         total_len = self.req_states.total_len.gpu
         idx_mapping = input_batch.idx_mapping
 
-        _suffix_scan_kernel[(num_reqs, self.n_blocks)](
+        seq_lens_ub = getattr(input_batch, "seq_lens_cpu_upper_bound", None)
+        if seq_lens_ub is not None:
+            max_seq_ub = int(seq_lens_ub[:num_reqs].max().item())
+            scan_span = min(max_seq_ub + num_steps + self.max_n, self.max_window)
+            active_blocks = min(
+                self.n_blocks, max(1, triton.cdiv(scan_span, self.block_l))
+            )
+        else:
+            active_blocks = self.n_blocks
+
+        _suffix_scan_kernel[(num_reqs, active_blocks)](
             token_ids,
             token_ids.stride(0),
             idx_mapping,
@@ -334,7 +344,7 @@ class DSparkSuffixHybrid:
             self.max_model_len,
             self.vocab_size,
             num_steps,
-            self.n_blocks,
+            active_blocks,
             K_PO2=self.k_po2,
             N_BLOCKS_PO2=self.n_blocks_po2,
             num_warps=4,
