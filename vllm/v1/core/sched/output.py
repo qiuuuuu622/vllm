@@ -336,6 +336,9 @@ class SchedulerOutput:
     # the connector for finished transfers between steps.
     has_pending_kv_transfers: bool = False
 
+    # Whether this step starts async KV loads (see step_with_batch_queue).
+    starts_async_kv_loads: bool = False
+
     # Execution-auxiliary output control metadata consumed by the worker connector.
     aux_output_connector_metadata: AuxOutputConnectorMetadata | None = None
 

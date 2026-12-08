@@ -930,6 +930,7 @@ class Scheduler(SchedulerInterface):
         prefill_scheduled = False
         # Whether any scheduled request has a synchronous connector KV load.
         has_sync_kv_loads = False
+        num_async_kv_loads = 0
 
         # For logging.
         scheduled_timestamp = time.monotonic()
@@ -1406,7 +1407,6 @@ class Scheduler(SchedulerInterface):
                 else:
                     step_skipped_waiting.appendleft(request_to_skip)
 
-            num_async_kv_loads = 0
             max_async_kv_loads = (
                 self.scheduler_config.max_async_kv_loads_per_step or float("inf")
             )
@@ -2272,6 +2272,7 @@ class Scheduler(SchedulerInterface):
             new_block_ids_to_zero=self._get_new_block_ids_to_zero(),
             has_sync_kv_loads=has_sync_kv_loads,
             has_pending_kv_transfers=bool(self._kv_transfer_req_ids),
+            starts_async_kv_loads=num_async_kv_loads > 0,
             kv_cache_block_copies=pending_kv_cache_block_copies,
             ssm_kv_cache_block_copies=pending_ssm_kv_cache_block_copies,
             kv_connector_block_state=kv_connector_block_state,
