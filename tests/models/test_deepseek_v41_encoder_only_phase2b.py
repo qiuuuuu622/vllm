@@ -1303,6 +1303,7 @@ def test_nixl_compat_hash_tp_guard_and_recordable_metadata_graphs(monkeypatch):
                 SimpleNamespace(
                     method="dspark",
                     uses_target_hidden_states=True,
+                    parallel_drafting=False,
                     kv_cache_dtype=None,
                     draft_model_config=SimpleNamespace(
                         model="dspark",
@@ -1350,10 +1351,15 @@ def test_nixl_compat_hash_tp_guard_and_recordable_metadata_graphs(monkeypatch):
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
         NixlAgentMetadata,
     )
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.validation import (
+        validate_remote_agent_handshake,
+    )
 
     worker = NixlBaseConnectorWorker.__new__(NixlBaseConnectorWorker)
     worker.vllm_config = SimpleNamespace(uses_dsv41_encoder_only_handoff=True)
     worker.dcp_size = 1
+    worker.block_size = 64
+    worker._physical_blocks_per_logical_kv_block = 1
     worker._has_mamba = False
     worker._dcp_replicated_groups = set()
     worker._TRANSFER_MODE = "pull"
@@ -1370,23 +1376,30 @@ def test_nixl_compat_hash_tp_guard_and_recordable_metadata_graphs(monkeypatch):
                 remote_tp_size=remote_tp, remote_dcp_size=dcp
             ),
         )
-        return SimpleNamespace(engine_id=engine_id)
+        return SimpleNamespace(
+            engine_id=engine_id, block_size=64, physical_blocks_per_group=[1]
+        )
 
     with pytest.raises(NotImplementedError, match="local TP >= remote TP"):
-        worker._validate_remote_agent_handshake(
+        validate_remote_agent_handshake(
+            worker,
             _make_agent_meta("p_tp8_to_d_tp4", 4, 8, 1),
             remote_tp_size=8,
             remote_dcp_size=1,
         )
     with pytest.raises(NotImplementedError, match="local TP >= remote TP"):
-        worker._validate_remote_agent_handshake(
+        validate_remote_agent_handshake(
+            worker,
             _make_agent_meta("p_tp4_to_d_tp6", 6, 4, 1),
             remote_tp_size=4,
             remote_dcp_size=1,
         )
     with pytest.raises(NotImplementedError, match="requires DCP=1"):
-        worker._validate_remote_agent_handshake(
-            _make_agent_meta("p_dcp2", 8, 8, 2), remote_tp_size=8, remote_dcp_size=2
+        validate_remote_agent_handshake(
+            worker,
+            _make_agent_meta("p_dcp2", 8, 8, 2),
+            remote_tp_size=8,
+            remote_dcp_size=2,
         )
     assert NixlAgentMetadata is not None
 
@@ -1506,35 +1519,15 @@ def test_nixl_encoder_only_backoff_zero_and_swa_tail_alignment():
     worker._engine_clock_offset = {}
     worker._recving_transfers = {}
     worker._mixed_mem_types = False
-    worker.src_xfer_handles_by_block_size = {64: 1}
-    worker._remote_stages = cast(
-        Any,
-        {
-            "p": {
-                0: SimpleNamespace(
-                    pp_rank=0,
-                    pairs=SimpleNamespace(groups_match=True),
-                    xfer_side_handles={0: 2},
-                    region_num_blocks=64,
-                    ssm_num_blocks=0,
-                )
-            }
-        },
-    )
-    worker.tp_mappings = cast(
-        Any,
-        {
-            "p": SimpleNamespace(
-                all_source_ranks=[0],
-                source_ranks_per_group=[{0}, {0}, {0}],
-                local_consumers=1,
-            )
-        },
-    )
+    worker._remote_stages = cast(Any, {"p": {0: SimpleNamespace(pp_rank=0)}})
+    worker.source_ranks = {"p": [(0,), (0,), (0,)]}
+    worker.remote_group_ids = {"p": [0, 1, 2]}
+    worker._remote_physical_blocks_per_group = {"p": [1, 1, 1]}
     worker.transfer_topo = SimpleNamespace(
         dcp_size=1,
         tp_ratio=lambda _remote_tp: 1,
         block_size_ratio=lambda _remote_bs: 1,
+        dcp_consumer_count=lambda _remote_tp, _remote_dcp: 1,
         get_engine_info=lambda _eid: SimpleNamespace(
             remote_tp_size=1,
             remote_dcp_size=1,
@@ -1551,12 +1544,13 @@ def test_nixl_encoder_only_backoff_zero_and_swa_tail_alignment():
 
     captured_pairs: list[tuple[list[int], list[int]]] = []
 
-    def fake_read_blocks(*, read_spec, **_kwargs):
-        for lb, rb in zip(read_spec.local_block_ids, read_spec.remote_block_ids):
+    def fake_compute_desc_ids(stage, rank, local_block_ids, remote_block_ids):
+        for lb, rb in zip(local_block_ids, remote_block_ids):
             captured_pairs.append((list(lb), list(rb)))
-        return True
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
 
-    worker._read_blocks = fake_read_blocks  # type: ignore[method-assign]
+    worker._compute_desc_ids = fake_compute_desc_ids  # type: ignore[method-assign]
+    worker._read_blocks = lambda **_kwargs: True  # type: ignore[method-assign]
 
     # H=512 (aligned to 64/32/8), D had 2 local cached global blocks (0..128):
     # - Global: P sent 8 blocks [10..17]; D needs suffix [2..7] (6 blocks)
@@ -1611,29 +1605,25 @@ def test_nixl_encoder_only_hetero_tp4_to_tp8_packed_blhnc_descriptors(monkeypatc
     """End-to-end NIXL worker registration, handshake, and remote descriptor
     geometry for DeepSeek-V4.1 encoder-only handoff under `BLHNC` packed shared
     storage:
-    - Packed MLA/Indexer/SWA stays in Region 0 (replicated, identical
-      `packed_member_layouts` on P_TP=4 and D_TP=8).
-    - Compressor continuation ring stays replicated.
-    - `boundary_cache` registers as its own head-sharded non-MLA region
+    - Packed MLA/Indexer/SWA pages and the compressor continuation ring stay
+      replicated: every D rank reads them whole from offset 0.
+    - `boundary_cache` registers as its own head-sharded region
       (`block_len=41,984` on P_TP=4 vs `20,992` on D_TP=8, `block_stride=273,408`).
-    - All 8 D ranks (`0..7`) pull from `P_rank = d_rank // 2` with
-      `local_consumers == 2`, exact `(addr = base + (d_rank % 2) * 20992,
-      len = 20992, stride = 273408)` for `boundary_cache`, and offset 0 for
-      replicated regions.
+    - All 8 D ranks (`0..7`) pull from `P_rank = d_rank // 2`, two D ranks per
+      P rank, with exact `(addr = base + (d_rank % 2) * 20992, len = 20992,
+      stride = 273408)` for `boundary_cache`.
     - Homogeneous `P_TP=8 -> D_TP=8` still works identically.
-    - `P_TP=8 -> D_TP=4` and push-mode heterogeneous TP fail closed.
+    - `P_TP=8 -> D_TP=4` fails closed.
     """
     from collections import defaultdict
     from copy import deepcopy
-    from threading import Event, Lock
-    from unittest.mock import MagicMock
+    from threading import RLock
+
+    import msgspec
 
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker as bw
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
         NixlAgentMetadata,
-    )
-    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_worker import (
-        NixlPushConnectorWorker,
     )
     from vllm.v1.kv_cache_interface import KVCacheTensor
 
@@ -1642,7 +1632,7 @@ def test_nixl_encoder_only_hetero_tp4_to_tp8_packed_blhnc_descriptors(monkeypatc
 
     class _RecordingNixl:
         def __init__(self) -> None:
-            self.raw_dlists: dict[int, np.ndarray] = {}
+            self.raw_dlists: dict[int, tuple[str, np.ndarray]] = {}
             self._next = 1
 
         def get_reg_descs(self, caches_data, mem_type):
@@ -1663,7 +1653,7 @@ def test_nixl_encoder_only_hetero_tp4_to_tp8_packed_blhnc_descriptors(monkeypatc
         def prep_xfer_dlist(self, agent, descs, mem_type=None) -> int:
             handle = self._next
             self._next += 1
-            self.raw_dlists[handle] = np.asarray(descs, dtype=np.uint64).copy()
+            self.raw_dlists[handle] = (agent, np.asarray(descs, dtype=np.uint64))
             return handle
 
         def add_remote_agent(self, metadata: bytes) -> str:
@@ -1675,13 +1665,13 @@ def test_nixl_encoder_only_hetero_tp4_to_tp8_packed_blhnc_descriptors(monkeypatc
         def release_dlist_handle(self, handle: int) -> None:
             pass
 
-    def _build_worker(
-        *,
-        engine_id: str,
-        tp_size: int,
-        tp_rank: int,
-        push: bool = False,
-    ):
+    main_name = "language_model.model.layers.20.attn"
+    idx_name = "language_model.model.layers.20.attn.indexer.k_cache"
+    swa_name = "language_model.model.layers.0.attn.swa_cache"
+    comp_name = "language_model.model.layers.2.attn.compressor.state_cache"
+    bc_name = "language_model.model.layers.20.boundary_cache"
+
+    def _build_worker(*, engine_id: str, tp_size: int, tp_rank: int):
         main_spec = MLAAttentionSpec(
             block_size=64,
             num_kv_heads=1,
@@ -1723,7 +1713,7 @@ def test_nixl_encoder_only_hetero_tp4_to_tp8_packed_blhnc_descriptors(monkeypatc
             hc_mult=4,
             window_size=128,
             model_dtype=torch.bfloat16,
-            prefix="language_model.model.layers.20.boundary_cache",
+            prefix=bc_name,
             tp_size=tp_size,
             tp_rank=tp_rank,
             register_context=False,
@@ -1731,12 +1721,6 @@ def test_nixl_encoder_only_hetero_tp4_to_tp8_packed_blhnc_descriptors(monkeypatc
         bc_cfg = bc.get_kv_cache_config(cast(VllmConfig, SimpleNamespace()))
         bc_spec = bc_cfg.spec
         assert isinstance(bc_spec, HiddenStateCacheSpec)
-
-        main_name = "language_model.model.layers.20.attn"
-        idx_name = "language_model.model.layers.20.attn.indexer.k_cache"
-        swa_name = "language_model.model.layers.0.attn.swa_cache"
-        comp_name = "language_model.model.layers.2.attn.compressor.state_cache"
-        bc_name = bc.prefix
 
         global_grp = KVCacheGroup(
             kv_cache_specs={main_name: main_spec, idx_name: idx_spec},
@@ -1811,16 +1795,7 @@ def test_nixl_encoder_only_hetero_tp4_to_tp8_packed_blhnc_descriptors(monkeypatc
             bc_name: bc_view,
         }
 
-        worker_cls: type[NixlBaseConnectorWorker] = (
-            NixlPushConnectorWorker if push else NixlPullConnectorWorker
-        )
-        worker: Any = object.__new__(worker_cls)
-        if push:
-            worker._push_writer_stop = Event()
-            worker._push_writer_wake = Event()
-            worker._push_writer_thread = MagicMock()
-            worker._sending_transfers_lock = Lock()
-            worker._sending_transfers = defaultdict(list)
+        worker: Any = object.__new__(NixlPullConnectorWorker)
         worker.tp_rank = tp_rank
         worker.world_size = tp_size
         worker.transfer_tp_rank = tp_rank
@@ -1836,43 +1811,37 @@ def test_nixl_encoder_only_hetero_tp4_to_tp8_packed_blhnc_descriptors(monkeypatc
         worker.attn_backends = []
         worker._has_mamba = False
         worker._is_csa_linear = False
-        worker._supports_pp_hma = False
         worker._dcp_replicated_groups = set()
         worker.vllm_config = SimpleNamespace(
             uses_dsv41_encoder_only_handoff=True,
             speculative_config=None,
             cache_config=SimpleNamespace(enable_prefix_caching=True),
         )
-        worker.kv_transfer_config = SimpleNamespace(enable_permute_local_kv=False)
         worker.backend_name = "FLASHINFER_MLA_SPARSE_DSV41"
         worker.num_blocks = num_blocks
         worker.nixl_memory_type = "VRAM"
         worker.nixl_backends = None
         worker.nixl_wrapper = _RecordingNixl()
+        worker._has_agent = True
         worker._registered_descs = []
+        worker._local_desc_lists = {}
         worker.dst_num_blocks = {}
         worker._remote_stages = {}
+        worker._remote_physical_blocks_per_group = {}
+        worker._remote_block_splits = {}
+        worker._push_senders = defaultdict(dict)
         worker._remote_agents = defaultdict(dict)
         worker._engine_by_address = {}
-        worker._handshake_lock = Lock()
+        worker._handshake_lock = RLock()
         worker._failed_remote_engines = set()
         worker._disconnected_remote_engines = set()
         worker._invalid_remote_engines = set()
         worker._engine_clock_offset = {}
         worker._engine_last_active = {}
-        worker._desc_is_dram_by_block_size = {}
-        worker._desc_pos_by_block_size = {}
-        worker._dram_src_handles_by_block_size = {}
-        worker.src_xfer_handles_by_block_size = {}
-        worker.src_blocks_data_by_block_size = {}
-        worker.src_xfer_handles_by_tp_ratio = {}
-        worker._dram_src_handles_by_tp_ratio = {}
         worker.kv_caches_base_addr = defaultdict(dict)
-        worker.tp_mappings = {}
-        worker.draft_tp_mappings = {}
-        worker._head_sharded_tp_mappings = {}
-        worker._mamba_ssm_size = (0, 0)
-        worker._conv_decomp = None
+        worker.source_ranks = {}
+        worker.remote_group_ids = {}
+        worker._layer_views = {}
         worker.kv_cache_layout = "BLHNC"
         worker.host_buffer_kv_cache_layout = "BLHNC"
         worker._physical_blocks_per_logical_kv_block = 1
@@ -1880,12 +1849,7 @@ def test_nixl_encoder_only_hetero_tp4_to_tp8_packed_blhnc_descriptors(monkeypatc
         worker.region_mem_types = []
         worker.region_group_ids = []
         worker._mixed_mem_types = False
-        worker.region_names = []
         worker.region_num_blocks = []
-        worker._region_is_mla = []
-        worker._head_sharded_draft_kv_heads = None
-        worker._head_sharded_draft_regions = set()
-        worker._head_sharded_hidden_region_heads = {}
         worker.block_len_per_layer = []
         worker.block_stride_per_layer = []
         worker.device_id = 0
@@ -1925,28 +1889,21 @@ def test_nixl_encoder_only_hetero_tp4_to_tp8_packed_blhnc_descriptors(monkeypatc
         monkeypatch.setattr(bw, "compute_nixl_compatibility_hash", lambda *a, **k: "ok")
         worker.register_kv_caches(caches)
 
-        meta = NixlAgentMetadata(
-            engine_id=engine_id,
-            agent_metadata=b"meta",
-            kv_caches_base_addr=list(worker.kv_caches_base_addr[engine_id][tp_rank]),
-            device_id=0,
-            num_blocks=num_blocks,
-            block_lens=list(worker.block_len_per_layer),
-            block_strides=list(worker.block_stride_per_layer),
-            kv_cache_layout="BLHNC",
-            block_size=64,
-            ssm_sizes=(0, 0),
-            attn_backend_name=worker.backend_name,
-            physical_blocks_per_logical_kv_block=1,
-            region_num_blocks=list(worker.region_num_blocks),
-            region_group_ids=list(worker.region_group_ids),
-            region_names=list(worker.region_names),
-            region_mem_types=list(worker.region_mem_types),
-            region_members=[list(m) for m in worker.region_members],
-            layer_group_ids=dict(worker.kv_cache_config.transfer_group_index_by_layer),
-            packed_member_layouts=dict(worker._packed_member_layouts),
+        meta = msgspec.msgpack.decode(
+            worker.xfer_handshake_metadata.agent_metadata_bytes,
+            type=NixlAgentMetadata,
         )
         return worker, meta, backing
+
+    def _remote_descs(worker: Any) -> list[list[int]]:
+        """The strided descs of the remote's blocks the last handshake prepared."""
+        agent, descs = list(worker.nixl_wrapper.raw_dlists.values())[-1]
+        assert agent == "remote-agent"
+        return sorted(descs.reshape(-1, 5).tolist())
+
+    def _region_bytes(worker: Any, name: str) -> tuple[int, int]:
+        region = worker._region_by_layer[name]
+        return worker.block_len_per_layer[region], worker.block_stride_per_layer[region]
 
     p4_worker, p4_meta, p4_backing = _build_worker(
         engine_id="p-tp4", tp_size=4, tp_rank=0
@@ -1955,35 +1912,23 @@ def test_nixl_encoder_only_hetero_tp4_to_tp8_packed_blhnc_descriptors(monkeypatc
         engine_id="p-tp8", tp_size=8, tp_rank=0
     )
 
-    # Verify registration splits packed MLA/SWA (Region 0), compressor ring
-    # (Region 1, replicated), and boundary_cache (Region 2, head-sharded).
-    bc_region_p4 = next(
-        i
-        for i, members in enumerate(p4_worker.region_members)
-        if "language_model.model.layers.20.boundary_cache" in members
-    )
-    comp_region_p4 = next(
-        i
-        for i, members in enumerate(p4_worker.region_members)
-        if "language_model.model.layers.2.attn.compressor.state_cache" in members
-    )
-    mla_region_p4 = next(
-        i
-        for i, members in enumerate(p4_worker.region_members)
-        if "language_model.model.layers.20.attn" in members
-    )
-    assert len({mla_region_p4, comp_region_p4, bc_region_p4}) == 3
-    assert p4_worker._region_is_mla[mla_region_p4] is True
-    assert p4_worker._region_is_mla[comp_region_p4] is True
-    assert p4_worker._region_is_mla[bc_region_p4] is False
-    assert p4_worker.block_len_per_layer[mla_region_p4] == block_stride
-    assert p4_worker.block_len_per_layer[comp_region_p4] == 16_416
-    assert p4_worker.block_len_per_layer[bc_region_p4] == 41_984
-    assert p4_worker._head_sharded_hidden_region_heads == {bc_region_p4: 8}
-    assert p4_worker._packed_member_layouts == p8_worker._packed_member_layouts
-    assert "language_model.model.layers.20.boundary_cache" not in (
-        p4_worker._packed_member_layouts
-    )
+    # Registration keeps the packed MLA, the compressor ring and the
+    # boundary_cache apart, the latter with a page per local shard.
+    regions = {p4_worker._region_by_layer[name] for name in (main_name, comp_name)}
+    assert len(regions | {p4_worker._region_by_layer[bc_name]}) == 3
+    assert _region_bytes(p4_worker, main_name) == (18_432, block_stride)
+    assert _region_bytes(p4_worker, comp_name) == (16_416, block_stride)
+    assert _region_bytes(p4_worker, bc_name) == (41_984, block_stride)
+    assert _region_bytes(p8_worker, bc_name) == (20_992, block_stride)
+
+    # Replicated pages move whole: the MLA and indexer pages of a block abut
+    # and move as one desc.
+    def _replicated_descs(base: int) -> list[list[int]]:
+        return [
+            [base, 18_432 + 8_704, 0, block_stride, num_blocks],
+            [base, 32 * 528, 0, block_stride, num_blocks],
+            [base, 16_416, 0, block_stride, num_blocks],
+        ]
 
     # 1. All 8 D_TP=8 ranks handshake with P_TP=4 and get exact head-sliced descs
     p4_base = p4_backing.data_ptr()
@@ -1991,80 +1936,50 @@ def test_nixl_encoder_only_hetero_tp4_to_tp8_packed_blhnc_descriptors(monkeypatc
         d_worker, _, _d_backing = _build_worker(
             engine_id=f"d-tp8-{d_rank}", tp_size=8, tp_rank=d_rank
         )
-        assert d_worker._packed_member_layouts == p4_worker._packed_member_layouts
-        assert d_worker.block_len_per_layer[bc_region_p4] == 20_992
-        assert d_worker._head_sharded_hidden_region_heads == {bc_region_p4: 8}
+        assert _region_bytes(d_worker, bc_name) == (20_992, block_stride)
 
         p_rank = d_rank // 2
-        p4_meta_copy = deepcopy(p4_meta)
         agent_name = d_worker.add_remote_agent(
-            p4_meta_copy, remote_tp_rank=p_rank, remote_tp_size=4, remote_dcp_size=1
+            deepcopy(p4_meta),
+            remote_tp_rank=p_rank,
+            remote_tp_size=4,
+            remote_dcp_size=1,
         )
         d_worker._remote_agents["p-tp4"][(0, p_rank)] = agent_name
-        plan = d_worker.tp_mappings["p-tp4"]
-        assert plan.all_source_ranks == (p_rank,)
-        assert plan.local_consumers == 2
-        assert ("p-tp4", 8) in d_worker._head_sharded_tp_mappings
+        assert set().union(*d_worker.source_ranks["p-tp4"]) == {p_rank}
+        assert d_worker.transfer_topo.dcp_consumer_count(4, 1) == 2
+        assert _remote_descs(d_worker) == sorted(
+            [
+                *_replicated_descs(p4_base),
+                [p4_base + (d_rank % 2) * 20_992, 20_992, 0, block_stride, num_blocks],
+            ]
+        )
 
-        remote_descs = d_worker._build_fa_remote(plan, p4_meta_copy, block_size_ratio=1)
-        assert remote_descs[mla_region_p4].tolist() == [
-            p4_base,
-            block_stride,
-            0,
-            block_stride,
-            num_blocks,
-        ]
-        assert remote_descs[comp_region_p4].tolist() == [
-            p4_base,
-            16_416,
-            0,
-            block_stride,
-            num_blocks,
-        ]
-        assert remote_descs[bc_region_p4].tolist() == [
-            p4_base + (d_rank % 2) * 20_992,
-            20_992,
-            0,
-            block_stride,
-            num_blocks,
-        ]
-
-        # Cleanup releases head-sharded TP mappings cleanly
+        # Cleanup releases the remote's stages and source ranks cleanly
         d_worker._cleanup_remote_engine("p-tp4", log_eviction=False)
-        assert ("p-tp4", 8) not in d_worker._head_sharded_tp_mappings
+        assert "p-tp4" not in d_worker._remote_stages
+        assert "p-tp4" not in d_worker.source_ranks
 
     # 2. Homogeneous P_TP=8 -> D_TP=8 still works identically (offset 0)
     d8_worker, _, _ = _build_worker(engine_id="d-tp8-hom", tp_size=8, tp_rank=3)
-    p8_meta_copy = deepcopy(p8_meta)
     d8_worker.add_remote_agent(
-        p8_meta_copy, remote_tp_rank=3, remote_tp_size=8, remote_dcp_size=1
+        deepcopy(p8_meta), remote_tp_rank=3, remote_tp_size=8, remote_dcp_size=1
     )
-    plan8 = d8_worker.tp_mappings["p-tp8"]
-    assert plan8.all_source_ranks == (3,)
-    assert plan8.local_consumers == 1
-    remote8 = d8_worker._build_fa_remote(plan8, p8_meta_copy, block_size_ratio=1)
-    assert remote8[bc_region_p4].tolist() == [
-        p8_backing.data_ptr(),
-        20_992,
-        0,
-        block_stride,
-        num_blocks,
-    ]
+    assert set().union(*d8_worker.source_ranks["p-tp8"]) == {3}
+    assert d8_worker.transfer_topo.dcp_consumer_count(8, 1) == 1
+    p8_base = p8_backing.data_ptr()
+    assert _remote_descs(d8_worker) == sorted(
+        [
+            *_replicated_descs(p8_base),
+            [p8_base, 20_992, 0, block_stride, num_blocks],
+        ]
+    )
 
     # 3. P_TP=8 -> D_TP=4 fails closed with NotImplementedError
     d4_worker, _, _ = _build_worker(engine_id="d-tp4", tp_size=4, tp_rank=0)
     with pytest.raises(NotImplementedError, match="local TP >= remote TP"):
         d4_worker.add_remote_agent(
             deepcopy(p8_meta), remote_tp_rank=0, remote_tp_size=8, remote_dcp_size=1
-        )
-
-    # 4. Push mode with heterogeneous TP fails closed for TP-sharded hidden state
-    push_worker, _, _ = _build_worker(
-        engine_id="d-tp8-push", tp_size=8, tp_rank=0, push=True
-    )
-    with pytest.raises(NotImplementedError, match="push mode"):
-        push_worker.add_remote_agent(
-            deepcopy(p4_meta), remote_tp_rank=0, remote_tp_size=4, remote_dcp_size=1
         )
 
 
@@ -4318,7 +4233,7 @@ def test_producer_encoder_only_prefill_mm_scheduler_cache_cleanup_and_swa_replay
         [(64, 48, "img-chunk")],
         kv_transfer_params={"do_remote_decode": True, "cache_only": True},
     )
-    sched_chunked.connector.per_req_matched[r_chunk.request_id] = 0  # type: ignore[union-attr]
+    sched_chunked.connector.per_req_matched[r_chunk.request_id] = 0  # type: ignore
     sched_chunked.add_request(r_chunk)
     out_c1 = sched_chunked.schedule()
     assert out_c1.num_scheduled_tokens[r_chunk.request_id] == 96

@@ -28,6 +28,7 @@ from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.platforms import current_platform
 from vllm.utils.multi_stream_utils import maybe_execute_in_parallel
 from vllm.utils.torch_utils import aux_stream
+from vllm.v1.worker.ubatching import dbo_enabled
 
 logger = init_logger(__name__)
 
@@ -115,7 +116,11 @@ class LatentMoERunner(MoERunner):
 
         if self.enable_k3_latent_moe_tail_fusion and use_fused_path:
             vllm_config = get_current_vllm_config()
-            if vllm_config.parallel_config.use_ubatching:
+            if (
+                vllm_config.parallel_config.use_ubatching
+                and getattr(vllm_config.parallel_config, "dbo_schedule", None)
+                != "all-reduce-overlap"
+            ):
                 raise ValueError(
                     "K3 latent-MoE tail fusion does not support DBO or ubatching."
                 )
@@ -211,18 +216,23 @@ class LatentMoERunner(MoERunner):
         shared_output: torch.Tensor,
     ) -> LatentTailTier:
         num_tokens = fused_output.shape[0]
-        # tier 0
-        if self.enable_k3_latent_moe_tail_fusion and (
-            0 < num_tokens <= self._k3_latent_moe_tail_op.contract.max_num_tokens
+        # tier 0: its Lamport/symmetric workspace serves one batch at a time.
+        if (
+            self.enable_k3_latent_moe_tail_fusion
+            and not dbo_enabled()
+            and 0 < num_tokens <= self._k3_latent_moe_tail_op.contract.max_num_tokens
         ):
             return LatentTailTier.TAIL_FUSION
 
         transform = self.routed_output_transform
         assert transform is not None
-        # tier 1
+        # tier 1: runs the shared all-reduce on aux_stream(), which breaks
+        # all-reduce-overlap's single compute_stream hand-off contract; fall
+        # through to tier 2 so both collectives overlap via DBO at 1/tp FLOPs.
         if (
             num_tokens <= envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD
             and not envs.VLLM_DISABLE_SHARED_EXPERTS_STREAM
+            and not dbo_enabled("all-reduce-overlap")
         ):
             return LatentTailTier.ALLREDUCE_OVERLAP
         # tier 2
@@ -359,6 +369,7 @@ class LatentMoERunner(MoERunner):
 
         if (
             og_hidden_dim_pre_xform is None
+            and not dbo_enabled()
             and self.moe_config.should_defer_moe_finalize(hidden_states.shape[0])
         ):
             unfinalized = self._forward_impl(

@@ -11,6 +11,7 @@ import numpy as np
 import torch
 
 from vllm import _custom_ops as ops
+from vllm import envs
 from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config
 from vllm.distributed import (
     get_dcp_group,
@@ -275,14 +276,21 @@ DCP_GATHER_PAGE_ROWS = 64
 
 @dataclass(frozen=True)
 class DCPPrefillGather:
-    """Layout of a pure-prefill DCP step's context, all-gathered per layer.
+    """Layout of a DCP step's prefill context, all-gathered per layer.
 
-    Each rank packs its shard of every request's context (a whole number of
-    interleave groups per request, from `workspace_starts[r]`) into `shard_rows`
-    rows, read from the paged cache at `local_blocks` / `local_offsets`. The
-    all-gather concatenates the shards rank-major, so the whole context is
-    addressable as `owner * shard_rows + workspace_starts[r] + local_index`, the
-    de-interleave of `triton_convert_req_index_to_global_index`.
+    Each rank packs its shard of every prefill request's context (a whole number
+    of interleave groups per request, from `workspace_starts[r]`) into
+    `shard_rows` rows, read from the paged cache at `local_blocks` /
+    `local_offsets`. The all-gather concatenates the shards rank-major, so the
+    whole context is addressable as
+    `owner * shard_rows + workspace_starts[r] + local_index`, the de-interleave
+    of `triton_convert_req_index_to_global_index`.
+
+    For mixed batches (`num_decode_tokens > 0`), `workspace_starts` is indexed
+    by global request id (`[0, num_reqs)` with leading zeros for the decode
+    requests), and only the trailing prefill tokens `[num_decode_tokens:]`
+    attend the gathered workspace while `[0:num_decode_tokens]` stay on the
+    standard DCP decode path.
     """
 
     workspace_starts: torch.Tensor  # int32 [num_reqs]
@@ -290,6 +298,8 @@ class DCPPrefillGather:
     local_offsets: torch.Tensor  # int32 [num_rows]
     num_rows: int
     shard_rows: int
+    num_decode_tokens: int = 0
+    num_decodes: int = 0
     _local_rows_cache: dict[int, torch.Tensor] = field(
         default_factory=dict, repr=False, compare=False, hash=False
     )
@@ -395,9 +405,7 @@ def get_dcp_gather_workspace(
     key = (world_size, row_bytes, slots, device)
     workspace = _DCP_GATHER_WORKSPACES.get(key)
     if workspace is None:
-        workspace = DCPGatherWorkspace(
-            shard_rows, world_size, row_bytes, slots, device
-        )
+        workspace = DCPGatherWorkspace(shard_rows, world_size, row_bytes, slots, device)
         _DCP_GATHER_WORKSPACES[key] = workspace
     else:
         workspace.ensure_capacity(shard_rows)
@@ -600,6 +608,19 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             and getattr(attention_layer.impl, "supports_dcp_prefill_gather", False)
             else 0
         )
+        # Mixed-batch split runs decode combine + prefill KV gather in one layer
+        # pass (two collectives), so keep it off under DBO's single-handoff slot.
+        self.supports_dcp_mixed_prefill_gather = (
+            self.dcp_gather_shard_rows > 0
+            and not parallel_config.use_ubatching
+            and bool(
+                getattr(
+                    attention_layer.impl,
+                    "supports_dcp_mixed_prefill_gather",
+                    False,
+                )
+            )
+        )
         ensure_workspace = getattr(
             attention_layer.impl, "ensure_dcp_gather_workspace", None
         )
@@ -781,6 +802,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
                         seq_lens_cpu[num_decodes : num_decodes + num_prefills],
                         self.kv_cache_spec.block_size,
                     ),
+                    first_request=num_decodes,
                 )
                 if chunked_context is not None:
                     block_table = staging_plan.block_table
@@ -830,41 +852,76 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             metadata.shardq = build_shardq_metadata(
                 shardq_split, metadata, self.device, gathered_context
             )
-        if self.dcp_gather_shard_rows and num_prefills and not num_decode_tokens:
-            metadata.dcp_prefill_gather = self._build_dcp_prefill_gather(
-                common_attn_metadata
-            )
+        prefill_is_mqa = (
+            prefill is None or prefill.route is SparseMLAPrefillRoute.SPARSE_MQA
+        )
+        if (
+            self.dcp_gather_shard_rows
+            and num_prefills
+            and prefill_is_mqa
+            and shardq_split is None
+        ):
+            if not num_decode_tokens:
+                metadata.dcp_prefill_gather = self._build_dcp_prefill_gather(
+                    common_attn_metadata
+                )
+            elif (
+                self.supports_dcp_mixed_prefill_gather
+                and envs.VLLM_DCP_MIXED_PREFILL_GATHER
+            ):
+                metadata.dcp_prefill_gather = self._build_dcp_prefill_gather(
+                    common_attn_metadata,
+                    num_decodes=num_decodes,
+                    num_decode_tokens=num_decode_tokens,
+                )
         return metadata
 
     def _build_dcp_prefill_gather(
-        self, common_attn_metadata: "CommonAttentionMetadata"
+        self,
+        common_attn_metadata: "CommonAttentionMetadata",
+        *,
+        num_decodes: int = 0,
+        num_decode_tokens: int = 0,
     ) -> DCPPrefillGather | None:
         seq_lens = common_attn_metadata.seq_lens_cpu_upper_bound
         if seq_lens is None:
             return None
+        num_reqs = common_attn_metadata.num_reqs
+        if num_decodes >= num_reqs:
+            return None
         interleave = self.cp_kv_cache_interleave_size
         group = interleave * self.dcp_world_size
-        capacity = (seq_lens[: common_attn_metadata.num_reqs] + group - 1) // group
+        capacity = (seq_lens[num_decodes:num_reqs] + group - 1) // group
         capacity = (capacity * interleave).to(torch.int32)
         num_rows = int(capacity.sum())
+        if num_rows == 0:
+            return None
         shard_rows = triton.cdiv(num_rows, DCP_GATHER_PAGE_ROWS) * DCP_GATHER_PAGE_ROWS
         if shard_rows > self.dcp_gather_shard_rows:
             return None
         # Short chunks over long contexts move fewer bytes as queries.
         gather_bytes = shard_rows * self.dcp_world_size * self._dcp_gather_row_bytes
-        num_tokens = common_attn_metadata.num_actual_tokens
+        num_prefill_tokens = common_attn_metadata.num_actual_tokens - num_decode_tokens
+        if num_prefill_tokens <= 0:
+            return None
+        dcp_manager = getattr(self, "dcp_manager", None)
         query_token_bytes = (
-            self.dcp_manager.query_token_wire_bytes(num_tokens)
-            if self.dcp_manager is not None
+            dcp_manager.query_token_wire_bytes(num_prefill_tokens)
+            if dcp_manager is not None
             else self._dcp_query_token_bytes
         )
-        query_bytes = num_tokens * query_token_bytes
+        query_bytes = num_prefill_tokens * query_token_bytes
         if query_bytes < gather_bytes:
             return None
-        starts = torch.cumsum(capacity, 0, dtype=torch.int32) - capacity
+        prefill_starts = torch.cumsum(capacity, 0, dtype=torch.int32) - capacity
+        if num_decodes > 0:
+            starts = torch.zeros(num_reqs, dtype=torch.int32)
+            starts[num_decodes:] = prefill_starts
+        else:
+            starts = prefill_starts
         workspace_starts = async_tensor_h2d(starts, device=self.device)
         req = torch.repeat_interleave(
-            torch.arange(len(capacity), device=self.device),
+            torch.arange(num_decodes, num_reqs, device=self.device),
             async_tensor_h2d(capacity, device=self.device),
             output_size=num_rows,
         )
@@ -882,6 +939,8 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             local_offsets=local % block_size,
             num_rows=num_rows,
             shard_rows=shard_rows,
+            num_decode_tokens=num_decode_tokens,
+            num_decodes=num_decodes,
         )
 
     def _prefill_route(
@@ -1265,7 +1324,6 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
             self.supports_shardq
             and vllm_config.attention_config.sparse_mla_shard_q
             and not sm120_mxfp4_indexer
-            and vllm_config.attention_config.hisparse_config is None
             and parallel_config.tensor_parallel_size > 1
             and (
                 dcp_size == 1

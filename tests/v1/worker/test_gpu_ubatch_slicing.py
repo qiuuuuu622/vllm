@@ -1130,6 +1130,49 @@ def test_recurrent_split_point_keeps_bidirectional_spans_whole():
     )
 
 
+def test_recurrent_split_never_lands_on_a_prefill_checkpoint():
+    """Kernels export a checkpoint only strictly inside a query, so the
+    earlier microbatch could not end on one."""
+    prefill = np.array([True])
+
+    def split(num_tokens: int, computed: int, offset: int) -> int | None:
+        return recurrent_split_point(
+            np.array([num_tokens]),
+            np.array([computed]),
+            prefill,
+            1792,
+            checkpoints={2: {0: (offset, 7)}},
+        )
+
+    assert split(16414, 0, 8960) == 7168
+    # Offsets count from the chunk start, here after 1000 computed tokens.
+    assert split(16000, 1000, 7960) == 9752
+    # A checkpoint away from the midpoint leaves the split alone.
+    assert split(16414, 0, 16128) == 8960
+
+
+def test_microbatches_carry_their_own_prefill_checkpoints():
+    """Each microbatch keys a checkpoint by its own row, at an offset into its
+    part of the query; a split request's goes to the part holding it."""
+    input_batch = replace(
+        _make_input_batch([4, 16, 8], [4, 16, 8], _make_buffers()),
+        mamba_prefill_checkpoints={
+            0: {0: (2, 10), 1: (4, 11), 2: (4, 12)},
+            3: {1: (12, 13)},
+        },
+    )
+    buffers = _make_ubatch_buffers()
+    # Request 1 holds tokens 4-19; the first microbatch runs its first 8.
+    first = _slice_input_batch(
+        input_batch, UBatchSlice(slice(0, 2), slice(0, 12)), *buffers[0]
+    )
+    second = _slice_input_batch(
+        input_batch, UBatchSlice(slice(1, 3), slice(12, 28)), *buffers[1]
+    )
+    assert first.mamba_prefill_checkpoints == {0: {0: (2, 10), 1: (4, 11)}}
+    assert second.mamba_prefill_checkpoints == {0: {1: (4, 12)}, 3: {0: (4, 13)}}
+
+
 def test_microbatch_continuing_a_request_counts_its_computed_tokens():
     input_batch = _make_input_batch([16], [16], _make_buffers())
     buffers = _make_ubatch_buffers()

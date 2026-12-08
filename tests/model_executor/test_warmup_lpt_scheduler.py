@@ -401,13 +401,13 @@ def test_kimi_k3_and_qwen4_qsa_warmups_shard_across_ranks(
         kv_cache=torch.zeros((2, 16)), prefix="idx"
     )
     indexer.index_n_heads, indexer.index_head_dim = 4, 32
-    indexer.token_topk, indexer.compress_ratio = 64, 4
-    indexer.topk_backend, indexer.output_width = "gvr2", 16
+    indexer.block_topk, indexer.compress_ratio = 16, 4
+    indexer.topk_backend = "gvr2"
     owner = attn_cls()
     owner.kv_cache = torch.zeros((2, 16))
     owner.layer_name, owner.num_heads = "attn", 8
     owner.index_group = SimpleNamespace(physical_kv_cache=lambda _i: torch.zeros(1))
-    owner.impl = SimpleNamespace(kv_view=lambda t: t)
+    owner.impl = SimpleNamespace(is_nvfp4=False, kv_view=lambda t: t)
     qsa_worker = SimpleNamespace(
         get_model=lambda: SimpleNamespace(modules=lambda: iter([indexer, owner])),
         vllm_config=SimpleNamespace(model_config=SimpleNamespace(max_model_len=1024)),

@@ -89,9 +89,15 @@ class _SPState:
         self.dev = torch.device("cuda", torch.accelerator.current_device_index())
         self.max_rows = max_rows
         # Symmetric buffers: "x" for all-gathers, "p" for reduce-scatter slots
-        # and the routing all-gather, "v" for the fp32 vector all-reduce.
+        # (and legacy routing all-gather), "r" for compact MoE routing all-gather
+        # when barrier optimization is enabled, "v" for the fp32 vector all-reduce.
         self.comm = SPCollectives(
-            tp.device_group.group_name, self.rank, self.world, max_rows, self.dev
+            tp.device_group.group_name,
+            self.rank,
+            self.world,
+            max_rows,
+            self.dev,
+            opt_barriers=envs.VLLM_K3_SP_PREFILL_OPT_BARRIERS,
         )
         self.side = torch.cuda.Stream(priority=-1)
 
@@ -154,19 +160,74 @@ class _SPState:
         del parts
         return out
 
-    def ag_async(self, x_own: torch.Tensor, name: str, ctas: int = _CTAS):
+    def ag_async(
+        self, x_own: torch.Tensor, name: str, ctas: int = _CTAS, max_width=None
+    ):
         """All-gather of own rows into token order; one event per chunk."""
         x_own = x_own.contiguous()
         R = x_own.shape[0]
         out = torch.empty(
             R * self.world, x_own.shape[1], dtype=torch.bfloat16, device=self.dev
         )
-        self.on_side(lambda: self.comm.ag_stage(x_own, name))
-        evs = [
-            self.on_side(lambda j=j: self.comm.ag_pull(name, out, j, _CHUNKS, R, ctas))
-            for j in range(_CHUNKS)
-        ]
+        self.side.wait_stream(torch.cuda.current_stream())
+        x_own.record_stream(self.side)
+        evs: list[torch.cuda.Event] = []
+        with torch.cuda.stream(self.side):
+            self.comm.ag_stage(x_own, name, max_width=max_width)
+            for j in range(_CHUNKS):
+                self.comm.ag_pull(name, out, j, _CHUNKS, R, ctas)
+                ev = torch.cuda.Event()
+                ev.record(self.side)
+                evs.append(ev)
         return out, evs
+
+    def ag_pair_async(
+        self,
+        x1_own: torch.Tensor,
+        name1: str,
+        ctas1: int,
+        x2_own: torch.Tensor,
+        name2: str,
+        ctas2: int,
+        *,
+        max_width1: int | None = None,
+        max_width2: int | None = None,
+    ):
+        """All-gather two independent tensors behind one shared staging barrier."""
+        x1_own = x1_own.contiguous()
+        x2_own = x2_own.contiguous()
+        R1, R2 = x1_own.shape[0], x2_own.shape[0]
+        out1 = torch.empty(
+            R1 * self.world, x1_own.shape[1], dtype=torch.bfloat16, device=self.dev
+        )
+        out2 = torch.empty(
+            R2 * self.world, x2_own.shape[1], dtype=torch.bfloat16, device=self.dev
+        )
+        self.side.wait_stream(torch.cuda.current_stream())
+        x1_own.record_stream(self.side)
+        x2_own.record_stream(self.side)
+        evs1: list[torch.cuda.Event] = []
+        evs2: list[torch.cuda.Event] = []
+        with torch.cuda.stream(self.side):
+            self.comm.ag_stage_pair(
+                x1_own,
+                name1,
+                x2_own,
+                name2,
+                max_width1=max_width1,
+                max_width2=max_width2,
+            )
+            for j in range(_CHUNKS):
+                self.comm.ag_pull(name1, out1, j, _CHUNKS, R1, ctas1)
+                ev = torch.cuda.Event()
+                ev.record(self.side)
+                evs1.append(ev)
+            for j in range(_CHUNKS):
+                self.comm.ag_pull(name2, out2, j, _CHUNKS, R2, ctas2)
+                ev = torch.cuda.Event()
+                ev.record(self.side)
+                evs2.append(ev)
+        return out1, evs1, out2, evs2
 
     def ag(self, x_own, name: str = "x", ctas: int = _CTAS):
         """All-gather of own rows; x_own may be a QuantizedActivation."""
@@ -177,8 +238,13 @@ class _SPState:
             data = x_own.data.contiguous().view(torch.uint8).view(torch.bfloat16)
             sc = torch.zeros(R, 64, dtype=torch.bfloat16, device=self.dev)
             sc.view(torch.float32)[:, 0] = x_own.scale.reshape(R).float()
-            d_out, d_evs = self.ag_async(data, name, ctas)
-            s_out, s_evs = self.ag_async(sc, "p", ctas)
+            if self.comm.opt_barriers and name != "p":
+                d_out, _, s_out, s_evs = self.ag_pair_async(
+                    data, name, ctas, sc, "p", ctas
+                )
+            else:
+                d_out, _ = self.ag_async(data, name, ctas)
+                s_out, s_evs = self.ag_async(sc, "p", ctas)
             main.wait_event(s_evs[-1])
             scale = s_out.view(torch.float32)[:, 0]
             scale = scale.reshape(T, *x_own.scale.shape[1:]).to(x_own.scale.dtype)
@@ -353,9 +419,24 @@ def _moe(sp: _SPState, moe, y: torch.Tensor, rows: int) -> torch.Tensor:
     for t, n in zip(fields, widths):
         pb[:, o : o + n] = t.contiguous().view(torch.uint8).view(R, n)
         o += n
-    gathered = sp.ag(packed, "p")
-    # The shared experts' input, gathered beside the routed experts.
-    x, ev_x = sp.ag_async(y, "x", _CTAS_OVERLAP)
+    if sp.comm.opt_barriers:
+        # Both `packed` and `y` are already ready: stage both into separate
+        # quiescent buffers behind a single barrier, wait only for routing, and
+        # let the shared-expert pull continue beside the routed experts.
+        gathered, ev_r, x, ev_x = sp.ag_pair_async(
+            packed,
+            "r",
+            _CTAS,
+            y,
+            "x",
+            _CTAS_OVERLAP,
+            max_width1=packed.shape[1],
+        )
+        main.wait_event(ev_r[-1])
+    else:
+        gathered = sp.ag(packed, "p")
+        # The shared experts' input, gathered beside the routed experts.
+        x, ev_x = sp.ag_async(y, "x", _CTAS_OVERLAP)
     gb, o, parts = gathered.view(torch.uint8), 0, []
     for n in widths:
         parts.append(gb[:, o : o + n].contiguous())

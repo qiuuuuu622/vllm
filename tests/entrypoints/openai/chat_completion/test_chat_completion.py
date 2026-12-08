@@ -6,6 +6,7 @@ import pytest
 import pytest_asyncio
 
 from tests.utils import RemoteOpenAIServer
+from vllm import envs
 from vllm.renderers.prompt_reuse import encode_token_ids
 from vllm.tokenizers import get_tokenizer
 
@@ -15,7 +16,7 @@ MODEL_NAME = "Qwen/Qwen2.5-1.5B-Instruct"
 
 @pytest.fixture(scope="module")
 def default_server_args():
-    return [
+    args = [
         # use half precision for speed and memory savings in CI environment
         "--max-model-len",
         "2048",
@@ -24,6 +25,10 @@ def default_server_args():
         "--enforce-eager",
         "--enable-per-request-metrics",
     ]
+    if not envs.VLLM_USE_RUST_FRONTEND:
+        # The reuse tests exercise the explicit aggregated-server opt-in.
+        args.append("--enable-prompt-token-ids")
+    return args
 
 
 @pytest.fixture(scope="module")
@@ -360,3 +365,22 @@ async def test_per_request_metrics_on_final_usage_chunk(
     assert metrics["queue_time_ms"] >= 0
     assert metrics["tokens_per_second"] >= 0
     assert "mean_itl_ms" not in metrics
+
+
+@pytest.mark.asyncio
+async def test_beam_search_chat_completion(client: openai.AsyncOpenAI):
+    """Beam search returns one assistant message per beam, all distinct."""
+    completion = await client.chat.completions.create(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": "Name three fruits."}],
+        n=3,
+        max_completion_tokens=8,
+        temperature=0,
+        extra_body={"use_beam_search": True, "return_token_ids": True},
+    )
+    choices = completion.model_dump()["choices"]
+    assert [choice["index"] for choice in choices] == [0, 1, 2]
+    assert all(choice["message"]["role"] == "assistant" for choice in choices)
+    beams = [tuple(choice["token_ids"]) for choice in choices]
+    assert len(set(beams)) == 3
+    assert completion.usage.completion_tokens == sum(map(len, beams))

@@ -21,6 +21,9 @@ from vllm.forward_context import ForwardContext, get_forward_context
 from vllm.model_executor.layers.attention import MLAAttention
 from vllm.model_executor.layers.attention.attention import get_attention_context
 from vllm.model_executor.layers.attention.b12x_mla_bmm import mla_bmm
+from vllm.model_executor.layers.attention.kv_transfer_utils import (
+    maybe_transfer_kv_layer,
+)
 from vllm.model_executor.layers.fusion.quant_activation import (
     FP8_E4M3_MIN_SCALE,
     QuantizedActivation,
@@ -204,6 +207,7 @@ class DeepseekV32Attention(MLAAttention):
     indexer: "DeepseekV32Indexer | None"
     indexer_cls: "type[DeepseekV32Indexer]" = DeepseekV32Indexer
     supports_pcp_dcp: ClassVar[bool] = True
+    supports_sparse_pcp_cudagraph: bool = True
     supports_dcp_q_replicate: ClassVar[bool] = True
 
     def __init__(
@@ -319,6 +323,7 @@ class DeepseekV32Attention(MLAAttention):
             and self.sequence_parallel_moe
             and parallel_config.pipeline_parallel_size == 1
             and parallel_config.decode_context_parallel_size == 1
+            and vllm_config.attention_config.hisparse_config is None
         )
         if self.use_sp_shardq:
             raise NotImplementedError(
@@ -1187,6 +1192,7 @@ class DeepseekV32Attention(MLAAttention):
             ql_nope,
             mqa_q,
             output,
+            self.layer_name,
             output_qa,
             decode_indexer_state=decode_indexer_state,
             precomputed_decode_indexer=precomputed_decode_indexer,
@@ -1198,6 +1204,7 @@ class DeepseekV32Attention(MLAAttention):
         return self.o_proj(o_in)[0]
 
     @eager_break_during_capture
+    @maybe_transfer_kv_layer
     def _sparse_indexer_and_attn(
         self,
         positions: torch.Tensor,
@@ -1212,6 +1219,7 @@ class DeepseekV32Attention(MLAAttention):
         ql_nope: torch.Tensor,
         mqa_q: torch.Tensor,
         output: torch.Tensor | None,
+        layer_name: str,
         output_qa: QuantizedActivation | None = None,
         *,
         decode_indexer_state: DecodeIndexerMergeState | None = None,
@@ -1282,7 +1290,7 @@ class DeepseekV32Attention(MLAAttention):
         self.impl.record_logical_topk_ready()  # type: ignore[attr-defined]
 
         attn_metadata, _, kv_cache, layer_slot_mapping = get_attention_context(
-            self.layer_name
+            layer_name
         )
         if attn_metadata is None:
             if output_qa is not None:

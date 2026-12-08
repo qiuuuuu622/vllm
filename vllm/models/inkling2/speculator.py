@@ -14,7 +14,7 @@ from vllm.v1.worker.gpu.spec_decode.dspark.utils import (
 )
 
 
-class Inkling2DSparkSpeculator(DSparkSpeculator):
+class Inkling2DSparkSpeculator(DSparkSpeculator):  # unref: ignore[unused-class]
     _speculator_name = "Inkling2 DSpark"
     _supports_narrow_draft_block = False
 
