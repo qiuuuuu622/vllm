@@ -3141,13 +3141,9 @@ def test_resolve_and_dispatch_all_reduce_moe_int8_and_bf16_fallback() -> None:
             calls.append((int(shared.shape[0]), "legacy_bf16"))
             return shared
 
-    class _CodecEnv:
-        def codec_for(self, rows: int) -> str | None:
-            if rows <= 8:
-                return "bf16"
-            if rows <= 256:
-                return "int8"
-            return None
+    from vllm.distributed.device_communicators.pcie_ipc_envelope import (
+        EnvelopeDecision,
+    )
 
     comm = _uninitialized_comm()
     comm.disabled = False
@@ -3156,7 +3152,11 @@ def test_resolve_and_dispatch_all_reduce_moe_int8_and_bf16_fallback() -> None:
     comm.dtype = torch.bfloat16
     comm.widths = frozenset({5120})
     comm.ar_codec = "auto"
-    comm.ar_envelope = {5120: _CodecEnv()}
+    comm.ar_envelope = {
+        5120: EnvelopeDecision.from_codec_points(
+            [(1, "bf16"), (8, "bf16"), (20, "int8"), (256, "int8"), (320, None)]
+        )
+    }
     comm.workspace = _Int8MoeWorkspace()
 
     # Fake CUDA tensor attributes without requiring a live GPU.
