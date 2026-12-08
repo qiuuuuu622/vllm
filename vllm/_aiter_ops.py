@@ -1652,6 +1652,8 @@ def _rocm_aiter_fused_allreduce_rmsnorm_impl(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     aiter_ar = rocm_aiter_ops.get_aiter_allreduce()
     assert aiter_ar is not None, "aiter allreduce must be initialized"
+    if aiter_ar.prefers_unfused_lamport_ar_rms:
+        return _unfused_allreduce_rmsnorm(input_, residual, weight, epsilon, gemma_norm)
     ca = aiter_ar.aiter_ca
     use_1stage = aiter_ar.use_1stage_fused_ar_rms(input_)
 

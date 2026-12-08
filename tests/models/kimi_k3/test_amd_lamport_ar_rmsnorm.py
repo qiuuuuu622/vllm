@@ -193,6 +193,34 @@ def test_prefers_unfused_lamport_skips_aiter_1stage_fused_ar_rms(
         assert len(fused_op_calls) == 1
 
 
+def test_rocm_aiter_fused_ar_rms_impl_respects_prefers_unfused_lamport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import vllm._aiter_ops as aiter_ops_mod
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    unfused_calls: list[tuple[tuple[int, ...], bool]] = []
+    fused_calls: list[tuple[tuple[int, ...], bool]] = []
+
+    def _fake_unfused(inp, res, weight, eps, gemma_norm):
+        unfused_calls.append((tuple(inp.shape), gemma_norm))
+        return inp, res
+
+    ca_prefer = _fake_aiter_ar(is_gfx950=True, world_size=8, lamport_enabled=True)
+    ca_prefer._impl.custom_fused_ar_rms = lambda inp, res, w, eps, **kw: (
+        fused_calls.append((tuple(inp.shape), kw["use_1stage"])) or (inp, res)
+    )
+    monkeypatch.setattr(aiter_ops_mod, "_unfused_allreduce_rmsnorm", _fake_unfused)
+    monkeypatch.setattr(rocm_aiter_ops, "get_aiter_allreduce", lambda: ca_prefer)
+
+    x = torch.ones((32, 7168), dtype=torch.bfloat16)
+    res = torch.zeros_like(x)
+    w = torch.ones((7168,), dtype=torch.bfloat16)
+    aiter_ops_mod._rocm_aiter_fused_allreduce_rmsnorm_impl(x, res, w, 1e-5, False)
+    assert unfused_calls == [((32, 7168), False)]
+    assert fused_calls == []
+
+
 def test_maybe_lamport_ar_rmsnorm_eager_init_and_guards(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
