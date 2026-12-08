@@ -4,6 +4,9 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import pytest
 import torch
 from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
@@ -61,10 +64,32 @@ SSM_BYTES_PER_BLOCK = 4 * 16 * 4  # float32 -> 256 B
 init_none_hash(sha256)
 
 
-def _make_decoupled_vllm_config(*, lazy_offload: bool = False) -> VllmConfig:
+def _make_offline_model_dir(tmp_path: Path) -> str:
+    model_dir = tmp_path / "tiny_opt"
+    model_dir.mkdir(exist_ok=True)
+    (model_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["OPTForCausalLM"],
+                "model_type": "opt",
+                "hidden_size": 128,
+                "ffn_dim": 256,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 2,
+                "vocab_size": 2048,
+                "max_position_embeddings": 256,
+            }
+        )
+    )
+    return str(model_dir)
+
+
+def _make_decoupled_vllm_config(
+    tmp_path: Path, *, lazy_offload: bool = False
+) -> VllmConfig:
     return VllmConfig(
         model_config=ModelConfig(
-            model="Qwen/Qwen2.5-0.5B",
+            model=_make_offline_model_dir(tmp_path),
             dtype=torch.float16,
             max_model_len=256,
             skip_tokenizer_init=True,
@@ -78,6 +103,7 @@ def _make_decoupled_vllm_config(*, lazy_offload: bool = False) -> VllmConfig:
             max_num_batched_tokens=256,
             max_num_seqs=16,
             max_model_len=256,
+            is_encoder_decoder=False,
         ),
         device_config=DeviceConfig(device="cpu"),
         kv_transfer_config=KVTransferConfig(
@@ -111,8 +137,11 @@ def _make_decoupled_kv_cache_config(
     ssm_group = make_kv_cache_group(
         ["mamba_0"],
         ssm_spec,
-        MambaManager,
-        MambaManager.config(num_state_blocks_per_req=1),
+        manager_config=MambaManager.config(
+            enable_prefix_caching=True,
+            num_speculative_blocks=1,
+            num_prefill_checkpoint_blocks=1,
+        ),
     )
     ssm_group.ssm_state_pool = True
 
@@ -147,7 +176,6 @@ def _make_request(req_id: str, tokens: list[int]) -> Request:
         prompt_token_ids=tokens,
         sampling_params=SamplingParams(max_tokens=16),
         pooling_params=None,
-        eos_token_id=0,
         block_hasher=hasher,
     )
 
@@ -178,13 +206,15 @@ def test_decoupled_offload_sizing_consistent_between_scheduler_and_worker() -> N
     assert s2 == (capacity - 20 * ATTN_BYTES_PER_BLOCK) // SSM_BYTES_PER_BLOCK
 
 
-def test_decoupled_ssm_eager_store_and_load_isolated_pools() -> None:
-    vllm_cfg = _make_decoupled_vllm_config(lazy_offload=False)
+def test_decoupled_ssm_eager_store_and_load_isolated_pools(tmp_path: Path) -> None:
+    vllm_cfg = _make_decoupled_vllm_config(tmp_path, lazy_offload=False)
     gpu_cfg = _make_decoupled_kv_cache_config(num_attn_blocks=16, num_ssm_blocks=8)
     kv_mgr = KVCacheManager(
         kv_cache_config=gpu_cfg,
         max_model_len=256,
         enable_caching=True,
+        scheduler_block_size=BLOCK_SIZE,
+        hash_block_size=BLOCK_SIZE,
     )
     connector = SimpleCPUOffloadConnector(vllm_cfg, KVConnectorRole.SCHEDULER, gpu_cfg)
     connector.bind_kv_cache_manager(kv_mgr)
@@ -197,9 +227,9 @@ def test_decoupled_ssm_eager_store_and_load_isolated_pools() -> None:
     # in their respective pools, exercising overlapping numerical block IDs.
     tokens = list(range(100, 132)) + [999]
     req1 = _make_request("req1", tokens)
-    req1.num_computed_tokens = 32
     blocks1 = kv_mgr.allocate_slots(req1, num_new_tokens=32)
     assert blocks1 is not None
+    req1.num_computed_tokens = 32
     attn_ids, ssm_ids = blocks1.get_block_ids()
     assert len(attn_ids) == 2 and len(ssm_ids) >= 1
     # Hash primary blocks and SSM boundary block in their respective GPU pools.
@@ -230,7 +260,6 @@ def test_decoupled_ssm_eager_store_and_load_isolated_pools() -> None:
         total_num_scheduled_tokens=32,
         scheduled_spec_decode_tokens={},
         scheduled_encoder_inputs={},
-        num_common_prefix_blocks=[0, 0],
         finished_req_ids=set(),
         free_encoder_mm_hashes=[],
         kv_connector_block_state=KVConnectorBlockState(
@@ -282,7 +311,6 @@ def test_decoupled_ssm_eager_store_and_load_isolated_pools() -> None:
             total_num_scheduled_tokens=0,
             scheduled_spec_decode_tokens={},
             scheduled_encoder_inputs={},
-            num_common_prefix_blocks=[0, 0],
             finished_req_ids=set(),
             free_encoder_mm_hashes=[],
         )
@@ -302,8 +330,8 @@ def test_decoupled_ssm_eager_store_and_load_isolated_pools() -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
-def test_decoupled_ssm_worker_dma_roundtrip() -> None:
-    vllm_cfg = _make_decoupled_vllm_config(lazy_offload=False)
+def test_decoupled_ssm_worker_dma_roundtrip(tmp_path: Path) -> None:
+    vllm_cfg = _make_decoupled_vllm_config(tmp_path, lazy_offload=False)
     gpu_cfg = _make_decoupled_kv_cache_config(num_attn_blocks=8, num_ssm_blocks=4)
     device = torch.device("cuda:0")
 

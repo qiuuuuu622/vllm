@@ -188,7 +188,7 @@ class SimpleCPUOffloadScheduler:
         )
         self.num_cpu_blocks = self.cpu_kv_cache_config.num_blocks
         self.num_ssm_cpu_blocks = self.cpu_kv_cache_config.ssm_num_blocks or 0
-        self._ssm_group_ids: frozenset[int] = (
+        self._ssm_group_ids: frozenset[int] = frozenset(
             self.cpu_kv_cache_config.ssm_pool_group_ids
         )
         self.prefix_cacheable_group_ids = (
