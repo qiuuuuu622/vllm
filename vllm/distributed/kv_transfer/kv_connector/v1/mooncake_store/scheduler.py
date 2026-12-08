@@ -364,6 +364,7 @@ class MooncakeStoreScheduler:
     def _looks_up(self, request: Request) -> bool:
         return (
             self.enable_lookup
+            and getattr(request, "skip_reading_external_kv", False) is not True
             and request.request_id not in self._load_failed_req_ids
             and request.num_tokens >= self._lookup_align()
         )
