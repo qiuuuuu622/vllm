@@ -556,6 +556,63 @@ def test_moe_all_reduce_supports_gate(monkeypatch, supports_moe):
         assert calls == ["finalize", "all_reduce"]
 
 
+@pytest.mark.parametrize(
+    ("rows", "resolved_codec", "expected_calls"),
+    [
+        (8, "bf16", ["fused:bf16"]),
+        (mhc.MOE_ALL_REDUCE_MAX_TOKENS + 96, "int8", ["fused:int8"]),
+        (mhc.MOE_ALL_REDUCE_MAX_TOKENS + 96, None, ["finalize", "all_reduce"]),
+    ],
+)
+def test_moe_all_reduce_int8_and_bf16_codec_dispatch(
+    monkeypatch, rows, resolved_codec, expected_calls
+):
+    """`moe_all_reduce` delegates codec selection to `comm.resolve_moe_codec`
+    so INT8 fused MoE lifts the BF16 `MOE_ALL_REDUCE_MAX_TOKENS` ceiling."""
+    from vllm.model_executor.layers.fused_moe.moe_output import (
+        MoEOutput,
+        UnfinalizedMoEOutput,
+    )
+
+    top_k, hidden = 6, 128
+    calls: list[str] = []
+    seen_caps: list[int] = []
+
+    def _resolve_moe_codec(shared, *, max_bf16_tokens, context=None):
+        seen_caps.append(max_bf16_tokens)
+        return resolved_codec
+
+    def _all_reduce_moe(routes, weights, route_ids, shared, *, codec):
+        calls.append(f"fused:{codec}")
+        return shared
+
+    comm = SimpleNamespace(
+        resolve_moe_codec=_resolve_moe_codec,
+        all_reduce_moe=_all_reduce_moe,
+    )
+    monkeypatch.setattr(
+        mhc,
+        "get_tp_group",
+        lambda: SimpleNamespace(
+            device_communicator=SimpleNamespace(fi_pcie_ipc_ar_comm=comm),
+            all_reduce=lambda x: calls.append("all_reduce"),
+        ),
+    )
+    monkeypatch.setattr(mhc, "finalize_moe_output", lambda x: calls.append("finalize"))
+    routed = UnfinalizedMoEOutput(
+        gemm2_permuted=torch.zeros(rows * top_k, hidden),
+        expert_weights=torch.zeros(rows, top_k),
+        expanded_idx_to_permuted_idx=torch.zeros(rows, top_k, dtype=torch.int32),
+        route_major=True,
+        route_ids=torch.zeros(rows, top_k, dtype=torch.int32),
+    )
+    mhc.moe_all_reduce(
+        MoEOutput(routed=routed, shared_output=torch.zeros(rows, hidden))
+    )
+    assert seen_caps == [mhc.MOE_ALL_REDUCE_MAX_TOKENS]
+    assert calls == expected_calls
+
+
 @pytest.mark.parametrize("sm12x", [False, True])
 def test_defer_moe_finalize(monkeypatch, sm12x):
     """A layer leaves its MoE finalize to the next boundary unless that layer

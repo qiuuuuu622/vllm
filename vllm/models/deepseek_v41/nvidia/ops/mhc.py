@@ -659,21 +659,31 @@ def moe_all_reduce(x: MoEOutput) -> torch.Tensor:
     shared = x.shared_output
     assert shared is not None
     comm = getattr(get_tp_group().device_communicator, "fi_pcie_ipc_ar_comm", None)
-    if (
-        comm is not None
-        and routed.route_ids is not None
-        and shared.shape[0] <= MOE_ALL_REDUCE_MAX_TOKENS
-        and comm.should_use(shared)
-        and hasattr(comm.workspace, "all_reduce_moe")
-    ):
-        supports_moe = getattr(comm.workspace, "supports_all_reduce_moe", None)
-        if not callable(supports_moe) or supports_moe(shared):
-            return comm.workspace.all_reduce_moe(
-                routed.gemm2_permuted,
-                routed.expert_weights,
-                routed.route_ids,
-                shared,
-            )
+    if comm is not None and routed.route_ids is not None:
+        resolve_moe = getattr(comm, "resolve_moe_codec", None)
+        if callable(resolve_moe):
+            moe_codec = resolve_moe(shared, max_bf16_tokens=MOE_ALL_REDUCE_MAX_TOKENS)
+            if moe_codec is not None:
+                return comm.all_reduce_moe(
+                    routed.gemm2_permuted,
+                    routed.expert_weights,
+                    routed.route_ids,
+                    shared,
+                    codec=moe_codec,
+                )
+        elif (
+            shared.shape[0] <= MOE_ALL_REDUCE_MAX_TOKENS
+            and comm.should_use(shared)
+            and hasattr(comm.workspace, "all_reduce_moe")
+        ):
+            supports_moe = getattr(comm.workspace, "supports_all_reduce_moe", None)
+            if not callable(supports_moe) or supports_moe(shared):
+                return comm.workspace.all_reduce_moe(
+                    routed.gemm2_permuted,
+                    routed.expert_weights,
+                    routed.route_ids,
+                    shared,
+                )
     return get_tp_group().all_reduce(finalize_moe_output(x))
 
 

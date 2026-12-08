@@ -62,8 +62,9 @@ _WORKSPACE_MAX_AR_BYTES = 4 << 20
 # Uncalibrated fallback crossover for ar_codec="auto" when no PyNccl baseline is
 # available (~25 rows at hidden=5120 BF16).
 _AUTO_AR_UNCALIBRATED_INT8_MIN_BYTES = 256 * 1024
-# Mirror FlashInfer's TP8 STAGED policy thresholds so thinned floor-mapped
+# Mirror FlashInfer's TP8 policy thresholds so thinned floor-mapped
 # autotune buckets never cross them.
+_PCIE_IPC_TP8_UNSTAGED_MAX_BYTES = 40 * 1024
 _PCIE_IPC_TP8_STAGED_SCREEN_BYTES = 256 * 1024
 _PCIE_IPC_TP8_STAGED_RING_ONLY_BYTES = 480 * 1024
 
@@ -116,6 +117,7 @@ def _select_pcie_ipc_tune_batches(
     if world_size == 8 and hidden_dim > 0:
         row_bytes = hidden_dim * dtype.itemsize
         for threshold_bytes in (
+            _PCIE_IPC_TP8_UNSTAGED_MAX_BYTES,
             _PCIE_IPC_TP8_STAGED_SCREEN_BYTES,
             _PCIE_IPC_TP8_STAGED_RING_ONLY_BYTES,
         ):
@@ -1211,6 +1213,67 @@ class FlashInferPcieIpcAllReduce:
         chosen = self._resolve_dispatch_codec(inp)
         assert chosen is not None
         return self.workspace.all_reduce(inp, codec=chosen)
+
+    def _workspace_supports_moe_codec(
+        self, shared: torch.Tensor, codec: str
+    ) -> bool:
+        workspace = self.workspace
+        if workspace is None or not hasattr(workspace, "all_reduce_moe"):
+            return False
+        supports_moe = getattr(workspace, "supports_all_reduce_moe", None)
+        if not callable(supports_moe):
+            return codec == "bf16"
+        if codec == "int8":
+            try:
+                return bool(supports_moe(shared, codec="int8"))
+            except TypeError:
+                return False
+        try:
+            return bool(supports_moe(shared, codec="bf16"))
+        except TypeError:
+            return bool(supports_moe(shared))
+
+    def resolve_moe_codec(
+        self,
+        shared: torch.Tensor,
+        *,
+        max_bf16_tokens: int,
+        context: TransportContext | None = None,
+    ) -> str | None:
+        """Select wire codec (`"int8"` / `"bf16"`) for fused MoE all-reduce.
+
+        INT8 fused MoE (`STAGED_INT8` / `STAGED_RING_INT8`) scales cleanly across
+        the full calibrated `ar_max_rows` range without the BF16 all-to-all
+        `max_bf16_tokens` cap. Falls back to BF16 fused MoE when `codec="bf16"`
+        (or when INT8 MoE is unavailable in the installed FlashInfer build)
+        provided `rows <= max_bf16_tokens`.
+        """
+        if not self.should_use(shared, context=context):
+            return None
+        chosen = self._resolve_dispatch_codec(shared)
+        if chosen == "int8" and self._workspace_supports_moe_codec(shared, "int8"):
+            return "int8"
+        if shared.shape[0] <= max_bf16_tokens and self._workspace_supports_moe_codec(
+            shared, "bf16"
+        ):
+            return "bf16"
+        return None
+
+    def all_reduce_moe(
+        self,
+        routes: torch.Tensor,
+        route_weights: torch.Tensor,
+        route_ids: torch.Tensor,
+        shared: torch.Tensor,
+        *,
+        codec: str,
+    ) -> torch.Tensor:
+        assert self.workspace is not None
+        if codec == "int8":
+            return self.workspace.all_reduce_moe(
+                routes, route_weights, route_ids, shared, codec="int8"
+            )
+        return self.workspace.all_reduce_moe(routes, route_weights, route_ids, shared)
 
     def _workspaces(self) -> list[Any]:
         return [

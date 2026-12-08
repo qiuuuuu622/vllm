@@ -2347,20 +2347,35 @@ def test_select_pcie_ipc_tune_batches_thins_dense_ladder_and_tp8_bounds() -> Non
     assert thinned_tp8[0] == dense_decode[0]
     assert thinned_tp8[-1] == dense_decode[-1]
     assert set(thinned_tp8) <= set(dense_decode)
-    # 5120 * 2 = 10 KiB/row -> 256 KiB starts at 26 rows (first >= 26 is 28),
-    # 480 KiB starts at 48 rows (exact 48).
+    # 5120 * 2 = 10 KiB/row -> 40 KiB starts at 4 rows, 256 KiB starts at 26
+    # rows (first >= 26 is 28), 480 KiB starts at 48 rows (exact 48).
+    assert 4 in thinned_tp8
     assert 28 in thinned_tp8
     assert 48 in thinned_tp8
 
-    # Floor mapping must never map a >= 256 KiB or >= 480 KiB capture size below
-    # its TP8 policy threshold.
+    # Floor mapping must never map a >= 40 KiB, >= 256 KiB, or >= 480 KiB
+    # capture size below its TP8 policy threshold.
     row_bytes = 5120 * torch.bfloat16.itemsize
     for batch in dense_decode:
         bucket = max(t for t in thinned_tp8 if t <= batch)
+        if batch * row_bytes >= pcie_ipc._PCIE_IPC_TP8_UNSTAGED_MAX_BYTES:
+            assert bucket * row_bytes >= pcie_ipc._PCIE_IPC_TP8_UNSTAGED_MAX_BYTES
         if batch * row_bytes >= pcie_ipc._PCIE_IPC_TP8_STAGED_SCREEN_BYTES:
             assert bucket * row_bytes >= pcie_ipc._PCIE_IPC_TP8_STAGED_SCREEN_BYTES
         if batch * row_bytes >= pcie_ipc._PCIE_IPC_TP8_STAGED_RING_ONLY_BYTES:
             assert bucket * row_bytes >= pcie_ipc._PCIE_IPC_TP8_STAGED_RING_ONLY_BYTES
+
+    # Even when exact 4 (40 KiB) is absent, the first batch >= 40 KiB (5) is
+    # preserved so M=5..6 never floor-map onto a < 40 KiB UNSTAGED bucket.
+    without_4 = (1, 2, 3, 5, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128)
+    thinned_no_4 = pcie_ipc._select_pcie_ipc_tune_batches(
+        without_4, hidden_dim=5120, dtype=torch.bfloat16, world_size=8
+    )
+    assert 5 in thinned_no_4
+    for batch in without_4:
+        bucket = max(t for t in thinned_no_4 if t <= batch)
+        if batch * row_bytes >= pcie_ipc._PCIE_IPC_TP8_UNSTAGED_MAX_BYTES:
+            assert bucket * row_bytes >= pcie_ipc._PCIE_IPC_TP8_UNSTAGED_MAX_BYTES
 
     # Even when exact 48 is absent, the first batch >= 480 KiB (52) is preserved
     # so 52/56/60 never floor-map to a < 480 KiB STAGED bucket.
@@ -3090,3 +3105,98 @@ def test_non_monotonic_multi_flip_envelope_refinement() -> None:
     assert _next_codec_refinement_row(eligible, codec_measured) == 192
     codec_measured[192] = "int8"
     assert _next_codec_refinement_row(eligible, codec_measured) == 48
+
+
+def test_resolve_and_dispatch_all_reduce_moe_int8_and_bf16_fallback() -> None:
+    """`resolve_moe_codec` / `all_reduce_moe` dispatch TP8 INT8 fused MoE across
+    the full calibrated envelope (lifting the BF16 96-row cap), while cleanly
+    falling back to BF16 fused MoE (<= max_bf16_tokens) on older workspaces."""
+    calls: list[tuple[int, str | None]] = []
+
+    class _Int8MoeWorkspace:
+        def supports(self, inp: torch.Tensor, *, codec: str | None = None) -> bool:
+            return True
+
+        def supports_all_reduce_moe(
+            self, inp: torch.Tensor, *, codec: str | None = None
+        ) -> bool:
+            if codec == "int8":
+                return inp.shape[1] % 128 == 0
+            return inp.shape[0] <= 48
+
+        def all_reduce_moe(
+            self, routes, weights, route_ids, shared, *, codec: str | None = None
+        ):
+            calls.append((int(shared.shape[0]), codec))
+            return shared
+
+    class _LegacyBf16MoeWorkspace:
+        def supports(self, inp: torch.Tensor, *, codec: str | None = None) -> bool:
+            return True
+
+        def supports_all_reduce_moe(self, inp: torch.Tensor) -> bool:
+            return inp.shape[0] <= 48
+
+        def all_reduce_moe(self, routes, weights, route_ids, shared):
+            calls.append((int(shared.shape[0]), "legacy_bf16"))
+            return shared
+
+    class _CodecEnv:
+        def codec_for(self, rows: int) -> str | None:
+            if rows <= 8:
+                return "bf16"
+            if rows <= 256:
+                return "int8"
+            return None
+
+    comm = _uninitialized_comm()
+    comm.disabled = False
+    comm.world_size = 8
+    comm.device = torch.device("cpu")
+    comm.dtype = torch.bfloat16
+    comm.widths = frozenset({5120})
+    comm.ar_codec = "auto"
+    comm.ar_envelope = {5120: _CodecEnv()}
+    comm.workspace = _Int8MoeWorkspace()
+
+    # Fake CUDA tensor attributes without requiring a live GPU.
+    def _fake_tensor(rows: int) -> Any:
+        t = Mock()
+        t.is_cuda = True
+        t.is_contiguous.return_value = True
+        t.dim.return_value = 2
+        t.dtype = torch.bfloat16
+        t.shape = (rows, 5120)
+        t.element_size.return_value = 2
+        return t
+
+    # Patch stream compatibility since fake tensors live on CPU.
+    orig_stream_ok = pcie_ipc._stream_compatible
+    pcie_ipc._stream_compatible = lambda *_a, **_k: True
+    try:
+        # auto: M=5 -> bf16, M=20 -> int8, M=192 (>96) -> int8, M=320 -> None.
+        t5, t20, t192, t320 = (
+            _fake_tensor(5),
+            _fake_tensor(20),
+            _fake_tensor(192),
+            _fake_tensor(320),
+        )
+        assert comm.resolve_moe_codec(t5, max_bf16_tokens=96) == "bf16"
+        assert comm.resolve_moe_codec(t20, max_bf16_tokens=96) == "int8"
+        assert comm.resolve_moe_codec(t192, max_bf16_tokens=96) == "int8"
+        assert comm.resolve_moe_codec(t320, max_bf16_tokens=96) is None
+
+        comm.all_reduce_moe(t5, t5, t5, t5, codec="bf16")
+        comm.all_reduce_moe(t192, t192, t192, t192, codec="int8")
+        assert calls == [(5, None), (192, "int8")]
+
+        # Older FlashInfer without `codec=` on `supports_all_reduce_moe`:
+        # falls back to BF16 within cap (M=20) and returns None above cap (M=192).
+        calls.clear()
+        comm.workspace = _LegacyBf16MoeWorkspace()
+        assert comm.resolve_moe_codec(t20, max_bf16_tokens=96) == "bf16"
+        assert comm.resolve_moe_codec(t192, max_bf16_tokens=96) is None
+        comm.all_reduce_moe(t20, t20, t20, t20, codec="bf16")
+        assert calls == [(20, "legacy_bf16")]
+    finally:
+        pcie_ipc._stream_compatible = orig_stream_ok
