@@ -1136,13 +1136,22 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         attn_metadata: (
             dict[str, AttentionMetadata] | list[dict[str, AttentionMetadata]] | None
         ),
+        window_kv: torch.Tensor | None = None,
+        cache_kv: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if self.akr is not None and isinstance(attn_metadata, dict):
+        if (
+            self.akr is not None
+            and isinstance(attn_metadata, dict)
+            and window_kv is None
+            and cache_kv is None
+        ):
             # amd_kernels route `rope_insert` (attention.rope_fp8_kv_insert)
             q_fp8 = akr_attn.rope_insert(self, q, kv, positions, attn_metadata)
             if q_fp8 is not None:
                 return q_fp8
-        return super()._fused_qnorm_rope_kv_insert(q, kv, positions, attn_metadata)
+        return super()._fused_qnorm_rope_kv_insert(
+            q, kv, positions, attn_metadata, window_kv, cache_kv
+        )
 
     @eager_break_during_capture
     def _sparse_indexer_and_attn(

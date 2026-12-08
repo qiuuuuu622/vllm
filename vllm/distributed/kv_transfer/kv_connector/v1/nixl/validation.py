@@ -8,7 +8,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     NixlAgentMetadata,
 )
 from vllm.logger import init_logger
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
@@ -81,28 +81,14 @@ def check_remote_pp_supported(
     draft's group on the stages before the last); it then has no pair of
     that group, so its reads skip the group."""
     if (
-        worker._has_packed_cache
-        or KVCacheLayout[nixl_agent_meta.kv_cache_layout].is_block_outermost
-    ):
-        raise NotImplementedError(
-            "NixlConnector (pull) does not support PP with packed KV cache layouts "
-            f"(local {worker.kv_cache_layout}, "
-            f"remote {nixl_agent_meta.kv_cache_layout}). "
-            "Use supported non-packed layouts on both endpoints; "
-            "NixlPushConnector has separate packed PP restrictions."
-        )
-    if (
         worker.pp_size > 1
-        or worker._has_mamba
-        or (worker._is_hma_required and (worker.use_mla or worker._is_csa_linear))
         or worker.dcp_size > 1
         or nixl_agent_meta.dcp_size > 1
         or worker._mixed_mem_types
     ):
         raise NotImplementedError(
             "Pulling KV from a pipeline-parallel producer requires a PP=1 "
-            "consumer without Mamba, DCP or mixed-memory KV caches, and HMA "
-            "only for attention KV without MLA or CSA-linear caches."
+            "consumer without DCP or mixed-memory KV caches."
         )
 
 
@@ -145,10 +131,18 @@ def validate_remote_agent_handshake(
         != nixl_agent_meta.block_size * remote_physical_per_logical
     ):
         raise NotImplementedError("DCP requires matching P/D logical block sizes")
-    if worker._has_mamba and worker.dcp_size != remote_dcp_size:
+    # A non-DCP decode pulls a DCP prefill's MLA shards from every rank and
+    # its TP-sharded SSM state from the matching rank.
+    if (
+        worker._has_mamba
+        and worker.dcp_size != remote_dcp_size
+        and (worker.dcp_size > 1 or worker._TRANSFER_MODE != "pull")
+    ):
         raise RuntimeError(
-            "Hybrid MLA+Mamba NIXL transfers require matching DCP sizes, "
-            f"got local={worker.dcp_size}, remote={remote_dcp_size}."
+            "Hybrid MLA+Mamba NIXL transfers with different DCP sizes only "
+            "support pulling from a DCP prefill into a non-DCP decode: "
+            f"local DCP={worker.dcp_size}, remote DCP={remote_dcp_size}, "
+            f"transfer_mode={worker._TRANSFER_MODE}."
         )
     if worker._dcp_replicated_groups and (
         worker.dcp_size > 1 or (remote_dcp_size > 1 and worker._TRANSFER_MODE != "pull")
@@ -159,6 +153,31 @@ def validate_remote_agent_handshake(
             f"local DCP={worker.dcp_size}, remote DCP={remote_dcp_size}, "
             f"transfer_mode={worker._TRANSFER_MODE}."
         )
+
+    if (
+        getattr(
+            getattr(worker, "vllm_config", None),
+            "uses_dsv41_encoder_only_handoff",
+            False,
+        )
+        is True
+    ):
+        local_tp_size = worker.transfer_topo.tp_size
+        if (
+            remote_tp_size <= 0
+            or local_tp_size < remote_tp_size
+            or local_tp_size % remote_tp_size != 0
+        ):
+            raise NotImplementedError(
+                "DeepSeek-V4.1 encoder-only boundary handoff requires "
+                "local TP >= remote TP and divisible "
+                f"(local TP={local_tp_size}, remote TP={remote_tp_size})."
+            )
+        if worker.dcp_size != 1 or remote_dcp_size != 1:
+            raise NotImplementedError(
+                "DeepSeek-V4.1 encoder-only boundary handoff requires DCP=1 "
+                f"(local DCP={worker.dcp_size}, remote DCP={remote_dcp_size})."
+            )
 
     block_size_ratio = worker.transfer_topo.block_size_ratio(nixl_agent_meta.block_size)
     groups_match = worker._groups_match(remote_engine_id)
@@ -189,10 +208,23 @@ def validate_remote_agent_handshake(
             "Different NIXL cache-group layouts with DCP require matching "
             "logical and physical block sizes"
         )
+    local_decoupled_ssm = worker._decoupled_ssm_num_blocks is not None
+    remote_decoupled_ssm = nixl_agent_meta.ssm_num_blocks is not None
+    if worker._has_mamba and local_decoupled_ssm != remote_decoupled_ssm:
+        raise RuntimeError(
+            "Both prefill and decode must agree on decoupled SSM KV pages: "
+            f"local decoupled={local_decoupled_ssm}, "
+            f"remote decoupled={remote_decoupled_ssm} "
+            f"(engine {remote_engine_id})."
+        )
+    # Decoupled SSM state slots do not follow the attention blocks, so
+    # decoupled pools on both sides pair them whatever each side's kernel
+    # blocks per logical block.
     if (
         worker._has_mamba
         and remote_physical_per_logical != worker._physical_blocks_per_logical_kv_block
         and worker.vllm_config.cache_config.enable_prefix_caching
+        and not (local_decoupled_ssm and remote_decoupled_ssm)
     ):
         raise RuntimeError(
             "Prefix caching with heterogeneous physical_blocks_per_logical "

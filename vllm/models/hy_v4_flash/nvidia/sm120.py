@@ -54,7 +54,15 @@ class FlashSM120Impl(FlashInferMLASparseSM120Impl):
             )
         self.sinks = sinks
 
-    def _run_mqa_kernel(self, q, kv_cache, topk_indices_physical):
+    def _run_sparse_kernel(
+        self,
+        q,
+        kv_cache,
+        topk_indices_physical,
+        valid_counts=None,
+        return_lse=True,
+    ):
+        # Without DCP (`FlashSM120SparseBackend`) no call needs counts or LSE.
         # FlashInfer's SM120 prefill has no instantiation below 8 heads (TP=8).
         pad = max(0, _MIN_PREFILL_HEADS - self.num_heads)
         sinks = self.sinks
@@ -63,8 +71,6 @@ class FlashSM120Impl(FlashInferMLASparseSM120Impl):
             if sinks is not None:
                 sinks = torch.cat([sinks, sinks.new_zeros(pad)])
         output = q.new_empty((q.shape[0], q.shape[1], self.kv_lora_rank))
-        if self._workspace_buffer is None:
-            self._workspace_buffer = _get_workspace_buffer(q.device)
 
         from vllm.utils.flashinfer import (
             flashinfer_trtllm_batch_decode_with_kv_cache_mla,
@@ -74,7 +80,7 @@ class FlashSM120Impl(FlashInferMLASparseSM120Impl):
         out = flashinfer_trtllm_batch_decode_with_kv_cache_mla(
             query=q.unsqueeze(1),
             kv_cache=kv_cache.view(torch.uint8).unsqueeze(1),
-            workspace_buffer=self._workspace_buffer,
+            workspace_buffer=_get_workspace_buffer(q.device),
             qk_nope_head_dim=self.qk_nope_head_dim,
             kv_lora_rank=self.kv_lora_rank,
             qk_rope_head_dim=self.qk_rope_head_dim,
@@ -89,7 +95,7 @@ class FlashSM120Impl(FlashInferMLASparseSM120Impl):
             sinks=None if sinks is None else [sinks],
         )
         out = out.squeeze(1)
-        return out[:, : self.num_heads].contiguous() if pad else out
+        return (out[:, : self.num_heads].contiguous() if pad else out), None
 
 
 class FlashSM120SparseBackend(FlashInferMLASparseSM120Backend):

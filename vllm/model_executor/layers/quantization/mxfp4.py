@@ -59,6 +59,7 @@ from vllm.model_executor.utils import (
     replace_parameter,
     set_weight_attrs,
 )
+from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
 
@@ -535,7 +536,8 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         if self.mxfp4_backend in self._PRE_PROCESSED_BACKENDS:
             return True
         if (
-            self.mxfp4_backend == Mxfp4MoeBackend.AITER_MXFP4_BF16
+            self.mxfp4_backend
+            in (Mxfp4MoeBackend.AITER_MXFP4_BF16, Mxfp4MoeBackend.AITER_MXFP4_MXFP8)
             and current_platform.is_rocm()
         ):
             from vllm.platforms.rocm import on_gfx1250

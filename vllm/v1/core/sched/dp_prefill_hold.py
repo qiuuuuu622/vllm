@@ -589,7 +589,7 @@ class PrefillHold:
         # Free KV blocks if the last release stopped for lack of them.
         free = (
             sched.kv_cache_manager.block_pool.get_num_free_blocks()
-            - sched._inflight_prefill_reserved_blocks()
+            - sched._inflight_prefill_reserved_blocks().primary
             if sched.prefill_kv_stopped
             else None
         )
@@ -632,7 +632,7 @@ class PrefillHold:
     def _num_blocks_to_admit(self, request: "Request", cached_tokens: int) -> int:
         """Roughly the KV blocks a waiting request needs to be admitted: those
         of its full sequence it lacks, less its prefix hit's share."""
-        blocks = self._scheduler._request_remaining_blocks(request)
+        blocks = self._scheduler._request_remaining_blocks(request).primary
         if request.num_computed_tokens or not cached_tokens:
             return blocks
         return blocks - blocks * cached_tokens // max(request.num_tokens, 1)

@@ -1231,8 +1231,11 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
 
         mHC layers defer `hc_post` into the next layer's fused pre-op, so the
         boundary carries the layer output, the `hc_mult` residual streams and
-        the deferred `post`/`comb` mixes.
+        the deferred `post`/`comb` mixes. Under sequence-parallel MoE each TP
+        rank exchanges its own token shard of them.
         """
+        if self.is_sequence_parallel:
+            batch_size = cdiv(batch_size, get_tensor_model_parallel_world_size())
         hidden_size = self.config.hidden_size
         if not self.config.mhc:
             return IntermediateTensors(
