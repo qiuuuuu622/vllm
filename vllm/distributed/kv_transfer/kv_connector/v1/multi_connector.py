@@ -291,6 +291,12 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         # Decode side: active split-load plan per request.
         self._split_load_plans: dict[str, DirectDecodeSplitPlan] = {}
 
+        if vllm_config.is_dsv41_encoder_only_prefill:
+            for c in self._connectors:
+                set_encoder_only = getattr(c, "set_encoder_only_prefill", None)
+                if set_encoder_only is not None:
+                    set_encoder_only(True)
+
     @property
     def sub_connectors(self) -> list[KVConnectorBase_V1]:
         return list(self._connectors)
@@ -948,6 +954,19 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             if hit_end > 0:
                 self._prefill_mooncake_hit_tokens[request.request_id] = hit_end
         return to_return
+
+    def peek_num_cached_tokens(
+        self,
+        request: "Request",
+        num_computed_tokens: int = 0,
+    ) -> int:
+        return max(
+            (
+                c.peek_num_cached_tokens(request, num_computed_tokens)
+                for c in self._connectors
+            ),
+            default=0,
+        )
 
     def get_external_cache_hit_sources(
         self,

@@ -3645,12 +3645,17 @@ class Scheduler(SchedulerInterface):
         )
 
     def _get_residual_sjf_tokens(self, request: Request) -> int:
-        """Estimate from the resume position, or probe local KV before admission."""
+        """Estimate from the resume position, or probe local and external KV."""
         hit = request.num_computed_tokens
         if not hit and request.status != RequestStatus.RUNNING:
             hit = self.kv_cache_manager.get_num_cached_tokens(request)
+            if self.connector is not None and not request.skip_reading_external_kv:
+                hit += self.connector.peek_num_cached_tokens(request, hit)
             if request.prefix_cache_hit_limit is not None:
                 hit = min(hit, request.prefix_cache_hit_limit)
+            if self.prefix_replay_tokens and hit > 0:
+                hit = max(0, hit - self.prefix_replay_tokens)
+            hit = min(hit, max(0, request.num_tokens - 1))
         return max(0, request.num_tokens - hit)
 
     def _residual_sjf_key(

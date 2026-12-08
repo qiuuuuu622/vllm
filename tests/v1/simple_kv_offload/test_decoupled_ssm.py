@@ -9,7 +9,9 @@ from pathlib import Path
 
 import pytest
 import torch
+
 from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
+from vllm import SamplingParams
 from vllm.config import (
     CacheConfig,
     DeviceConfig,
@@ -17,6 +19,10 @@ from vllm.config import (
     ModelConfig,
     SchedulerConfig,
     VllmConfig,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
+from vllm.distributed.kv_transfer.kv_connector.v1.simple_cpu_offload_connector import (
+    SimpleCPUOffloadConnector,
 )
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_manager import KVCacheManager
@@ -40,14 +46,9 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
-
-from vllm import SamplingParams
-from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
-from vllm.distributed.kv_transfer.kv_connector.v1.simple_cpu_offload_connector import (
-    SimpleCPUOffloadConnector,
-)
 from vllm.v1.simple_kv_offload.manager import SimpleCPUOffloadScheduler
 from vllm.v1.simple_kv_offload.metadata import (
+    LoadSpec,
     SimpleCPUOffloadMetadata,
     SimpleCPUOffloadWorkerMetadata,
 )
@@ -315,10 +316,12 @@ def test_decoupled_ssm_eager_store_and_load_isolated_pools(tmp_path: Path) -> No
             free_encoder_mm_hashes=[],
         )
     )
-    assert load_meta.load_event >= 0
-    assert len(load_meta.load_gpu_blocks) == 2
-    assert len(load_meta.load_ssm_gpu_blocks) == 1
-    assert len(load_meta.load_ssm_cpu_blocks) == 1
+    assert len(load_meta.loads) == 1
+    load_spec = load_meta.loads[0]
+    assert load_spec.load_event >= 0
+    assert len(load_spec.gpu_blocks) == 2
+    assert len(load_spec.ssm_gpu_blocks) == 1
+    assert len(load_spec.ssm_cpu_blocks) == 1
 
     # Complete load -> refs released cleanly, reset clears both pools.
     sched.update_connector_output(KVConnectorOutput(finished_recving={"req2"}))
@@ -372,11 +375,15 @@ def test_decoupled_ssm_worker_dma_roundtrip(tmp_path: Path) -> None:
         ssm_cache[3].zero_()
         torch.accelerator.synchronize()
         load_meta = SimpleCPUOffloadMetadata(
-            load_event=0,
-            load_gpu_blocks=[3],
-            load_cpu_blocks=[2],
-            load_ssm_gpu_blocks=[3],
-            load_ssm_cpu_blocks=[2],
+            loads=[
+                LoadSpec(
+                    load_event=0,
+                    gpu_blocks=[3],
+                    cpu_blocks=[2],
+                    ssm_gpu_blocks=[3],
+                    ssm_cpu_blocks=[2],
+                )
+            ],
             load_event_to_reqs={0: ["req_rt"]},
         )
         worker.bind_connector_metadata(load_meta)
