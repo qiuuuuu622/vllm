@@ -373,7 +373,8 @@ class ExpertsKernel(ExpertsGeometry):
         # alone: bit-identical wherever it runs).
         self.dynamic = dynamic and self.static
         self.jobs = 14 if self.paired else 28  # FC2 jobs per unit
-        self.grain, self.zone, self.victims = (1 if self.paired else 3, 8, 3)
+        zone = 12 if self.wide and self.paired else 8
+        self.grain, self.zone, self.victims = (1 if self.paired else 3, zone, 3)
         self.threads = 384
         self.capacity, self.experts, self.grid = (capacity, experts, grid)
         self.publish = publish
@@ -600,6 +601,33 @@ class ExpertsKernel(ExpertsGeometry):
         cute.arch.sync_threads()
 
     @cute.jit
+    def window_unit(self, total_units, cta, tid):
+        """(unit, active) for window slot `tid` (0..63: FC1 A/B, FC2 A/B)."""
+        fc2, group = (tid >= 32, tid // 16 % 2 == 1)
+        middle = total_units
+        if total_units > 40:
+            middle = (total_units * 50 + 99) // 100
+        start, count = (Int32(0), middle)
+        if group:
+            start, count = (middle, total_units - middle)
+        per = self.tiles * 14
+        lo = self.fc1_cut(count, cta, start)
+        hi = self.fc1_cut(count, cta + 1, start)
+        first, last = (start + lo // per, start + (hi - 1) // per)
+        if fc2:
+            lo = cta * self.jobs * count // self.grid
+            hi = (cta + 1) * self.jobs * count // self.grid
+            if cutlass.const_expr(self.steal):
+                stop = cta + self.victims + 1
+                if stop > self.grid:
+                    stop = Int32(self.grid)
+                if group:
+                    hi = stop * self.jobs * count // self.grid
+            first, last = (start + lo // self.jobs, start + (hi - 1) // self.jobs)
+        unit = first + tid % 16
+        return unit, (lo < hi) & (unit <= last)
+
+    @cute.jit
     def fetch_windows(self, sm, workspace):
         """Pregrouped: the misc scalars from the unit table's header (every CTA's call
         counters are equal between calls), then thread w * 16 + i copies unit i of
@@ -614,29 +642,8 @@ class ExpertsKernel(ExpertsGeometry):
                 scalars[i] = Int32(header[i])
         cute.arch.sync_threads()
         if tid < 64:
-            units, fc2, group = (scalars[0], tid >= 32, tid // 16 % 2 == 1)
-            middle = units
-            if units > 40:
-                middle = (units * 50 + 99) // 100
-            start, count = (Int32(0), middle)
-            if group:
-                start, count = (middle, units - middle)
-            per = self.tiles * 14
-            lo = self.fc1_cut(count, cta, start)
-            hi = self.fc1_cut(count, cta + 1, start)
-            first, last = (start + lo // per, start + (hi - 1) // per)
-            if fc2:
-                lo = cta * self.jobs * count // self.grid
-                hi = (cta + 1) * self.jobs * count // self.grid
-                if cutlass.const_expr(self.steal):
-                    stop = cta + self.victims + 1
-                    if stop > self.grid:
-                        stop = Int32(self.grid)
-                    if group:
-                        hi = stop * self.jobs * count // self.grid
-                first, last = (start + lo // self.jobs, start + (hi - 1) // self.jobs)
-            unit = first + tid % 16
-            if (lo < hi) & (unit <= last):
+            unit, active = self.window_unit(scalars[0], cta, tid)
+            if active:
                 expert = load_words(table + 16 + 4 * unit, count=1, mutable=True)
                 row = load_words(
                     table + self.group_rows + 16 * unit, count=4, mutable=True
@@ -701,23 +708,8 @@ class ExpertsKernel(ExpertsGeometry):
             lists[(parity ^ 1) * experts + e] = Int32(0)
         cute.arch.sync_threads()
         if tid < 64:
-            total_units, fc2, group = (scalars[0], tid >= 32, tid // 16 % 2 == 1)
-            middle = total_units
-            if total_units > 40:
-                middle = (total_units * 50 + 99) // 100
-            start, count = (Int32(0), middle)
-            if group:
-                start, count = (middle, total_units - middle)
-            per = self.tiles * 14
-            lo = self.fc1_cut(count, cta, start)
-            hi = self.fc1_cut(count, cta + 1, start)
-            first, last = (start + lo // per, start + (hi - 1) // per)
-            if fc2:
-                lo = cta * self.jobs * count // self.grid
-                hi = (cta + 1) * self.jobs * count // self.grid
-                first, last = (start + lo // self.jobs, start + (hi - 1) // self.jobs)
-            unit = first + tid % 16
-            if (lo < hi) & (unit <= last):
+            unit, active = self.window_unit(scalars[0], cta, tid)
+            if active:
                 below, above = (Int32(0), Int32(experts))  # last e with base <= unit
                 for _ in cutlass.range_constexpr(10):
                     probe = (below + above) // 2
