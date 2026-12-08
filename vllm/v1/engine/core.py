@@ -250,6 +250,16 @@ class EngineCore:
             and parallel_config.pipeline_parallel_size > 1
             and parallel_config.data_parallel_size == 1
         )
+        # A KV consumer under async scheduling without PP (a P/D decode instance)
+        # settles a step that starts KV loads before scheduling the next one.
+        kv_transfer_config = vllm_config.kv_transfer_config
+        self._settles_kv_load_steps = (
+            self.batch_queue_size > 1
+            and parallel_config.pipeline_parallel_size == 1
+            and kv_transfer_config is not None
+            and kv_transfer_config.is_kv_consumer
+            and not kv_transfer_config.is_kv_producer
+        )
 
         self.is_mm_encoder_only = vllm_config.is_mm_encoder_only
         self.is_pooling_model = vllm_config.model_config.runner_type == "pooling"
@@ -783,6 +793,29 @@ class EngineCore:
             if draft_token_ids is not None:
                 self.scheduler.update_draft_token_ids(draft_token_ids)
 
+    def _settle_oldest_batch(self) -> dict[int, EngineCoreOutputs]:
+        """Wait for the oldest queued batch and update the scheduler from it."""
+        assert self.batch_queue is not None
+        future, scheduler_output, exec_model_fut = self.batch_queue.pop()
+        with self.log_error_detail(scheduler_output):
+            model_output = self._wait_for_output(future)
+            if model_output is None:
+                # None from sample_tokens() implies that the original execute_model()
+                # call failed - raise that exception.
+                exec_model_fut.result()
+                raise RuntimeError("unexpected error")
+        iteration_details = self._untimed_iteration_details(scheduler_output)
+
+        # Before processing the model output, process any aborts that happened
+        # during the model execution.
+        self._process_aborts_queue()
+        engine_core_outputs = self.scheduler.update_from_output(
+            scheduler_output, model_output
+        )
+        self._attach_iteration_details(engine_core_outputs, iteration_details)
+        self._attach_weight_version(engine_core_outputs)
+        return engine_core_outputs
+
     def step_with_batch_queue(
         self,
     ) -> tuple[dict[int, EngineCoreOutputs] | None, bool]:
@@ -808,6 +841,17 @@ class EngineCore:
         assert len(batch_queue) < self.batch_queue_size
 
         model_executed = False
+        # The output of a step that starts async KV loads usually reports them
+        # finished: settle it first so this schedule() admits those requests.
+        settled_outputs = None
+        if (
+            self._settles_kv_load_steps
+            and self.deferred_step is None
+            and batch_queue
+            and batch_queue[-1][1].starts_async_kv_loads
+        ):
+            settled_outputs = self._settle_oldest_batch()
+
         # Workers need a deferred step's sample_tokens() before the next step.
         if self.deferred_step is None and self.scheduler.should_schedule():
             scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
@@ -852,37 +896,23 @@ class EngineCore:
                 ):
                     # Don't block on next worker response unless the queue is full
                     # or there are no more requests to schedule.
-                    return None, model_executed
+                    return settled_outputs, model_executed
 
         elif not batch_queue:
             # Queue is empty. We should not reach here since this method should
             # only be called when the scheduler contains requests or the queue
             # is non-empty.
-            return None, False
+            return settled_outputs, False
+
+        if settled_outputs is not None:
+            return settled_outputs, model_executed
 
         if self._wait_for_new_request(batch_queue):
             # Schedule the newly arrived request into the free slot.
             return None, model_executed
 
         # Block until the next result is available.
-        future, scheduler_output, exec_model_fut = batch_queue.pop()
-        with self.log_error_detail(scheduler_output):
-            model_output = self._wait_for_output(future)
-            if model_output is None:
-                # None from sample_tokens() implies that the original execute_model()
-                # call failed - raise that exception.
-                exec_model_fut.result()
-                raise RuntimeError("unexpected error")
-        iteration_details = self._untimed_iteration_details(scheduler_output)
-
-        # Before processing the model output, process any aborts that happened
-        # during the model execution.
-        self._process_aborts_queue()
-        engine_core_outputs = self.scheduler.update_from_output(
-            scheduler_output, model_output
-        )
-        self._attach_iteration_details(engine_core_outputs, iteration_details)
-        self._attach_weight_version(engine_core_outputs)
+        engine_core_outputs = self._settle_oldest_batch()
 
         # NOTE(nick): We can either handle the deferred tasks here or save
         # in a field and do it immediately once step_with_batch_queue is

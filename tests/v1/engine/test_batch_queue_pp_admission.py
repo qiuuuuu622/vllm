@@ -8,7 +8,14 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from tests.v1.kv_connector.unit.utils import (
+    create_model_runner_output,
+    create_request,
+    create_scheduler,
+    create_vllm_config,
+)
 from vllm.v1.engine.core import EngineCore
+from vllm.v1.request import RequestStatus
 
 
 @pytest.mark.parametrize(
@@ -31,6 +38,7 @@ def test_free_slot_admission(pp_admission, num_tokens, should_schedule, waits):
     core._should_throttle_prefills.return_value = False
     core.deferred_step = None
     core._wait_for_new_request = partial(EngineCore._wait_for_new_request, core)
+    core._settle_oldest_batch = partial(EngineCore._settle_oldest_batch, core)
     core.scheduler.should_schedule.side_effect = [True, should_schedule]
     core.scheduler.schedule.return_value = SimpleNamespace(
         total_num_scheduled_tokens=num_tokens,
@@ -56,3 +64,46 @@ def test_free_slot_admission(pp_admission, num_tokens, should_schedule, waits):
         )
     else:
         core._handle_inputs_while_waiting.assert_not_called()
+
+
+@pytest.mark.parametrize("settles", [True, False])
+def test_kv_load_admitted_the_step_after_it_starts(settles):
+    """A KV load that finishes in the step starting it is admitted by the next
+    schedule() only when that step is settled first; otherwise a step later."""
+    vllm_config = create_vllm_config()
+    vllm_config.scheduler_config.async_scheduling = True
+    scheduler = create_scheduler(vllm_config)
+    block_size = vllm_config.cache_config.block_size
+    local = create_request(block_size=block_size, num_tokens=block_size)
+    remote = create_request(
+        block_size=block_size, num_tokens=block_size * 2, do_remote_prefill=True
+    )
+    scheduler.add_request(local)
+    scheduler.add_request(remote)
+
+    core = MagicMock()
+    core.scheduler = scheduler
+    core.batch_queue = deque()
+    core.batch_queue_size = 2
+    core.deferred_step = None
+    core.is_mm_encoder_only = False
+    core.is_pooling_model = False
+    core.num_executed_steps = 0
+    core._pp_admission = False
+    core._settles_kv_load_steps = settles
+    core._should_throttle_prefills.return_value = False
+    core._wait_for_new_request = partial(EngineCore._wait_for_new_request, core)
+    core._settle_oldest_batch = partial(EngineCore._settle_oldest_batch, core)
+    core._wait_for_output.side_effect = lambda future: future.result()
+    # `local` keeps the queue busy; the load finishes within its step.
+    load_step: Future = Future()
+    load_step.set_result(
+        create_model_runner_output(reqs=[local], finished_recving={remote.request_id})
+    )
+    core.model_executor.sample_tokens.side_effect = [load_step, Future()]
+
+    EngineCore.step_with_batch_queue(core)
+    assert remote.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    EngineCore.step_with_batch_queue(core)
+    next_step = core.batch_queue[0][1]
+    assert (remote.request_id in next_step.num_scheduled_tokens) == settles
