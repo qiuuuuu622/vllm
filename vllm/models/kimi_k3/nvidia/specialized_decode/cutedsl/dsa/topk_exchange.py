@@ -1004,11 +1004,12 @@ def build_merge(
         # The saturated ranks and the K-th score: the #63 select's word.
         raw_mask = info[12]
         if cutlass.const_expr(split_warps):
-            # Rank r is saturated iff both half-warps (2r, 2r + 1) had all keys > v.
+            # Rank rank_idx is saturated iff both half-warps (2*rank_idx, 2*rank_idx+1)
+            # had all keys > v.
             mask = Int32(0)
-            for r in cutlass.range_constexpr(world):
-                if ((raw_mask >> Int32(2 * r)) & Int32(3)) == Int32(3):
-                    mask = mask | Int32(1 << r)
+            for rank_idx in cutlass.range_constexpr(world):
+                if ((raw_mask >> Int32(2 * rank_idx)) & Int32(3)) == Int32(3):
+                    mask = mask | Int32(1 << rank_idx)
         else:
             mask = raw_mask
         num_sat = recast_val(cute.arch.popc(recast_val(mask, Uint32)), Int32)

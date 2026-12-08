@@ -156,6 +156,13 @@ def _prefetch_l2_bulk(src, size_bytes, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _prefetch_weight_row(weight, row, col, size_bytes, *, loc=None, ip=None):
+    """Non-blocking TMA bulk L2 prefetch of `size_bytes` at `weight[row, col]`."""
+    src_offset = weight.layout((row, col))
+    _prefetch_l2_bulk(weight.iterator + src_offset, size_bytes, loc=loc, ip=ip)
+
+
+@dsl_user_op
 def _store_shared_volatile_u32(dst, value, *, loc=None, ip=None):
     """Volatile CTA-shared 32-bit store used to signal PDL completion."""
     llvm.inline_asm(
@@ -486,7 +493,11 @@ class CpAsyncWarpSplitKKernel:
                 # slots stay free for the predecessor and exiting as soon as pdl_done
                 # flips to 1.
                 half_rows = self.output_tile // _A_LOADER_WARPS
-                pf_row = warp_idx * half_rows + lane_idx
+                pf_row = (
+                    output_tile_idx * self.output_tile
+                    + (tidx // cute.arch.WARP_SIZE) * half_rows
+                    + lane_idx
+                )
                 pf_tile = cutlass.Int32(self.stages)
                 pf_active = cutlass.Int32(1)
                 if _load_shared_volatile_u32(pdl_done) != cutlass.Int32(0):
@@ -497,14 +508,10 @@ class CpAsyncWarpSplitKKernel:
                         chunk = cutlass.Int32(_PDL_PREFETCH_STEP_TILES)
                         if rem < chunk:
                             chunk = rem
-                        src_offset = weight.layout(
-                            (
-                                output_tile_idx * self.output_tile + pf_row,
-                                pf_tile * self.k_tile,
-                            )
-                        )
-                        _prefetch_l2_bulk(
-                            weight.iterator + src_offset,
+                        _prefetch_weight_row(
+                            weight,
+                            pf_row,
+                            pf_tile * self.k_tile,
                             chunk * (self.k_tile * 2),
                         )
                     pf_tile = pf_tile + cutlass.Int32(_PDL_PREFETCH_STEP_TILES)
