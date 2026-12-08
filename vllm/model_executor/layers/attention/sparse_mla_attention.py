@@ -488,6 +488,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         self.vllm_config = vllm_config
         self.device = device
         self.model_config = vllm_config.model_config
+        assert isinstance(self.model_config.dtype, torch.dtype)
         self.mla_dims = get_mla_dims(self.model_config)
         self.topk_tokens: int = vllm_config.model_config.hf_text_config.index_topk
         self.req_id_per_token_buffer = torch.zeros(
@@ -641,7 +642,6 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             kv_cache_spec.block_size
         )
         num_heads = self.model_config.get_num_attention_heads(parallel_config)
-        assert isinstance(self.model_config.dtype, torch.dtype)
         # Static fallback used only when `self.dcp_manager` is absent (e.g. unit
         # tests); live DCP steps query `self.dcp_manager.query_token_wire_bytes`.
         self._dcp_query_token_bytes = (
