@@ -56,6 +56,9 @@ from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     rocm_sparse_attn_prefill,
     rocm_sparse_decode_bf16_num_splits,
 )
+from vllm.v1.attention.ops.rocm_dcp_scores_lamport import (
+    maybe_lamport_dcp_scores_gather,
+)
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout
 from vllm.v1.worker.ubatching import (
     dbo_comm_handoff,
@@ -1897,18 +1900,33 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         )
         return packed, indptr
 
-    def gather_dcp_scores(self, num_actual_toks: int) -> torch.Tensor:
+    def gather_dcp_scores(
+        self,
+        num_actual_toks: int,
+        attn_metadata: ROCMAiterMLASparseMetadata | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         assert self.dcp_scores is not None
         dcp_scores_buf = dbo_token_rows(self.dcp_scores)
+        local_scores = dcp_scores_buf[:num_actual_toks]
+        if attn_metadata is not None:
+            fused = maybe_lamport_dcp_scores_gather(
+                local_scores,
+                attn_metadata.req_id_per_token,
+                attn_metadata.seq_lens,
+                interleave=attn_metadata.cp_kv_cache_interleave_size,
+                num_prefills=attn_metadata.num_prefills,
+            )
+            if fused is not None:
+                return fused
         return dbo_comm_handoff(
             get_dcp_group().all_gather,
-            dcp_scores_buf[:num_actual_toks].view(torch.int32),
+            local_scores.view(torch.int32),
             0,
         ).view(torch.float32)
 
     def merge_gathered_dcp_scores(
         self,
-        gathered_scores: torch.Tensor,
+        gathered_scores: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         kv_c_and_k_pe_cache: torch.Tensor,
         attn_metadata: ROCMAiterMLASparseMetadata,
         num_actual_toks: int,
@@ -1921,9 +1939,12 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         _, block_stride_rows = flat_kv_row_view(
             kv_c_and_k_pe_cache, attn_metadata.block_size
         )
-        scores, score_ends = transpose_and_bound_dcp_scores(
-            gathered_scores, self.dcp_world_size
-        )
+        if isinstance(gathered_scores, tuple):
+            scores, score_ends = gathered_scores
+        else:
+            scores, score_ends = transpose_and_bound_dcp_scores(
+                gathered_scores, self.dcp_world_size
+            )
         return merge_dcp_scores(
             scores,
             topk_buf[:num_actual_toks],
@@ -2090,10 +2111,15 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                     )
                 )
                 if score_only:
-                    gathered_scores = self.gather_dcp_scores(num_actual_toks)
-                    scores, score_ends = transpose_and_bound_dcp_scores(
-                        gathered_scores, self.dcp_world_size
+                    gathered_scores = self.gather_dcp_scores(
+                        num_actual_toks, attn_metadata
                     )
+                    if isinstance(gathered_scores, tuple):
+                        scores, score_ends = gathered_scores
+                    else:
+                        scores, score_ends = transpose_and_bound_dcp_scores(
+                            gathered_scores, self.dcp_world_size
+                        )
                     packed, indptr = merge_dcp_scores(
                         scores,
                         topk_buf[:num_actual_toks],
