@@ -311,9 +311,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         self.num_speculative_steps = vllm_config.uniform_decode_query_len - 1
         num_prefill_lookahead = max(1, vllm_config.num_prefill_lookahead_tokens)
-        use_dense_all_token_ids = (
-            self.speculative_config is not None
-            and self.speculative_config.speculator_config.prefer_dense_token_history
+        use_dense_all_token_ids = self.speculative_config is not None and (
+            self.speculative_config.speculator_config.prefer_dense_token_history
+            or (
+                self.speculative_config.method == "dspark"
+                and envs.VLLM_DSPARK_SUFFIX_MIN_N > 0
+            )
         )
 
         # General request states.

@@ -32,11 +32,12 @@ replicated head, and `sharded_gumbel_sample`, which caches the shard's
 columns and agrees on each draft token with an O(batch) all-gather.
 """
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn.functional as F
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.device_communicators.base_device_communicator import (
@@ -60,10 +61,16 @@ from vllm.v1.worker.gpu.sample.vocab_shard_ops import (
     sharded_gumbel_sample,
 )
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+from vllm.v1.worker.gpu.spec_decode.dspark.suffix_hybrid import DSparkSuffixHybrid
 from vllm.v1.worker.gpu.spec_decode.dspark.utils import (
     build_dspark_draft_vllm_config,
     load_dspark_model,
 )
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.dp_utils import DPSyncState
+    from vllm.v1.worker.gpu.input_batch import InputBatch
+    from vllm.v1.worker.gpu.states import RequestState
 
 logger = init_logger(__name__)
 
@@ -72,7 +79,12 @@ class DSparkSpeculator(DFlashSpeculator):
     _speculator_name = "DSpark"
     _supports_narrow_draft_block = True
 
-    def __init__(self, vllm_config: VllmConfig, device: torch.device):
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        device: torch.device,
+        req_states: "RequestState | None" = None,
+    ):
         super().__init__(vllm_config, device)
 
         # DSpark consumes mean-pooled target aux hidden states at the target
@@ -113,6 +125,31 @@ class DSparkSpeculator(DFlashSpeculator):
 
         # Whether the markov bias is fused into the Gumbel sample kernel.
         self._fuse_markov_bias: bool = False
+
+        # Opt-in GPU suffix-copy hybrid overlay at the same verify width K.
+        self._suffix_hybrid: DSparkSuffixHybrid | None = None
+        suffix_min_n = envs.VLLM_DSPARK_SUFFIX_MIN_N
+        if suffix_min_n > 0 and req_states is not None:
+            self._suffix_hybrid = DSparkSuffixHybrid(
+                req_states=req_states,
+                max_num_reqs=self.max_num_reqs,
+                max_model_len=self.max_model_len,
+                max_num_steps=self.num_speculative_steps,
+                vocab_size=self.vocab_size,
+                device=device,
+                min_n=suffix_min_n,
+                max_n=envs.VLLM_DSPARK_SUFFIX_MAX_N,
+                max_window=envs.VLLM_DSPARK_SUFFIX_MAX_WINDOW,
+                skip_max_reqs=envs.VLLM_DSPARK_SUFFIX_SKIP_MAX_REQS,
+            )
+            logger.info(
+                "DSpark GPU suffix hybrid enabled: min_n=%d max_n=%d "
+                "max_window=%d skip_max_reqs=%d",
+                self._suffix_hybrid.min_n,
+                self._suffix_hybrid.max_n,
+                self._suffix_hybrid.max_window,
+                self._suffix_hybrid.skip_max_reqs,
+            )
 
     def _set_num_draft_steps(self, num_steps: int) -> None:
         super()._set_num_draft_steps(num_steps)
@@ -632,3 +669,106 @@ class DSparkSpeculator(DFlashSpeculator):
             self._sample_sequential_sharded(num_reqs, head_hidden)
         else:
             self._sample_sequential(num_reqs, head_hidden)
+
+    @torch.inference_mode()
+    def propose(
+        self,
+        input_batch: "InputBatch",
+        attn_metadata: dict[str, Any],
+        slot_mappings: dict[str, torch.Tensor],
+        last_hidden_states: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor] | None,
+        num_sampled: torch.Tensor,
+        num_rejected: torch.Tensor,
+        last_sampled: torch.Tensor,
+        next_prefill_tokens: torch.Tensor,
+        temperature: torch.Tensor,
+        seeds: torch.Tensor,
+        dp_sync_state: "DPSyncState | None" = None,
+        dummy_run: bool = False,
+        skip_attn_for_dummy_run: bool = False,
+        mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
+        is_profile: bool = False,
+        num_speculative_tokens: int | None = None,
+    ) -> torch.Tensor:
+        suffix = self._suffix_hybrid
+        if (
+            suffix is None
+            or dummy_run
+            or self.context_kv_only
+            or num_speculative_tokens == 0
+        ):
+            return super().propose(
+                input_batch,
+                attn_metadata,
+                slot_mappings,
+                last_hidden_states,
+                aux_hidden_states,
+                num_sampled,
+                num_rejected,
+                last_sampled,
+                next_prefill_tokens,
+                temperature,
+                seeds,
+                dp_sync_state=dp_sync_state,
+                dummy_run=dummy_run,
+                skip_attn_for_dummy_run=skip_attn_for_dummy_run,
+                mm_inputs=mm_inputs,
+                is_profile=is_profile,
+                num_speculative_tokens=num_speculative_tokens,
+            )
+
+        num_reqs = input_batch.num_reqs
+        num_steps = (
+            num_speculative_tokens
+            if num_speculative_tokens in self.draft_block_steps
+            else self.num_speculative_steps
+        )
+        assert num_steps is not None
+        suffix.match(input_batch, num_sampled, num_steps)
+
+        skip_draft = (
+            self.dp_size == 1
+            and dp_sync_state is None
+            and not is_profile
+            and suffix.all_matched(num_reqs)
+        )
+        draft_tokens = super().propose(
+            input_batch,
+            attn_metadata,
+            slot_mappings,
+            last_hidden_states,
+            aux_hidden_states,
+            num_sampled,
+            num_rejected,
+            last_sampled,
+            next_prefill_tokens,
+            temperature,
+            seeds,
+            dp_sync_state=dp_sync_state,
+            dummy_run=dummy_run,
+            skip_attn_for_dummy_run=skip_attn_for_dummy_run,
+            mm_inputs=mm_inputs,
+            is_profile=is_profile,
+            num_speculative_tokens=0 if skip_draft else num_speculative_tokens,
+        )
+
+        vocab_start = 0
+        if (
+            self.draft_logits is not None
+            and self.draft_logits.vocab_sharded
+            and self.vocab_shard_info is not None
+        ):
+            vocab_start = self.vocab_shard_info.vocab_start
+        suffix.apply(
+            self.draft_tokens,
+            self.draft_logits,
+            input_batch.idx_mapping,
+            num_reqs,
+            num_steps,
+            confidence_probs=(
+                self.draft_token_confidence_probs if self.use_confidence_head else None
+            ),
+            vocab_start=vocab_start,
+        )
+        return draft_tokens
