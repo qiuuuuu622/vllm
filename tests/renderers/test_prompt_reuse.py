@@ -177,7 +177,12 @@ def _renderer(
         uses_mrope=mrope,
         is_hybrid=hybrid,
     )
-    renderer.config = SimpleNamespace(num_reprefillable_tokens=reprefillable)
+    renderer.config = SimpleNamespace(
+        num_reprefillable_tokens=reprefillable,
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="NixlConnector", kv_role="kv_consumer"
+        ),
+    )
     renderer.get_mm_processor.return_value.info.allowed_mm_limits = {"image": 2}
     return renderer
 

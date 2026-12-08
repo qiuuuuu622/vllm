@@ -67,11 +67,17 @@ def _quantize_nvfp4(
         amax.float().reshape(()) / (FLOAT4_E2M1_MAX * FLOAT8_E4M3_MAX)
     ).clamp(min=1e-12)
     inv_global_scale = (1.0 / global_scale).reshape(())
+    packed, scales = _pack_nvfp4(weight, inv_global_scale, chunk_rows)
+    return packed, scales, global_scale
+
+
+def _pack_nvfp4(
+    weight: torch.Tensor, inv_global_scale: torch.Tensor, chunk_rows: int = 8192
+) -> tuple[torch.Tensor, torch.Tensor]:
     if weight.dtype in (torch.float16, torch.bfloat16) and cutlass_fp4_supported():
-        packed, scales = scaled_fp4_quant(
+        return scaled_fp4_quant(
             weight.contiguous(), inv_global_scale, is_sf_swizzled_layout=False
         )
-        return packed, scales, global_scale
     # E2M1 magnitudes 0, 0.5, ..., 6 doubled to integers, mapped to their codes.
     code_of = torch.zeros(13, dtype=torch.uint8, device=weight.device)
     code_of[torch.tensor([0, 1, 2, 3, 4, 6, 8, 12])] = torch.arange(
@@ -90,7 +96,7 @@ def _quantize_nvfp4(
         codes = code_of[(values.abs() * 2).long()] | ((values < 0).to(torch.uint8) << 3)
         packed[rows] = codes[:, 0::2] | (codes[:, 1::2] << 4)
         scales[rows] = block_scales.to(torch.float8_e4m3fn)
-    return packed, scales, global_scale
+    return packed, scales
 
 
 class Nvfp4WeightOnlyOnlineLinearMethod(OnlineLinearBase):
@@ -213,9 +219,7 @@ def _quantize_moe_weight_to_nvfp4(
         else:
             expert_scale = global_scale[expert]
         weight_scale_2[expert] = 1.0 / expert_scale
-        qweight[expert], block_scale[expert] = scaled_fp4_quant(
-            expert_weight, expert_scale, is_sf_swizzled_layout=False
-        )
+        qweight[expert], block_scale[expert] = _pack_nvfp4(expert_weight, expert_scale)
     return (
         qweight,
         block_scale,
@@ -227,10 +231,10 @@ class Nvfp4OnlineMoEMethod(OnlineMoEMethodBase):
     """Online NVFP4 MoE quantization.
 
     Quantizes fp16/bf16 expert weights to NVFP4 at load time. With the default
-    per-token activation key, FlashInfer TRTLLM/CuteDSL (SM100) or Humming
-    (SM120) computes per-token activation scales at runtime. With no activation
-    key, activations stay in the model dtype and the experts run on the
-    platform's W4A16 NVFP4 MoE backend.
+    per-token activation key, FlashInfer TRTLLM/CuteDSL (SM100), Humming
+    (SM120) or Triton emulation (ROCm) computes per-token activation scales at
+    runtime. With no activation key, activations stay in the model dtype and
+    the experts run on the platform's W4A16 NVFP4 MoE backend.
     """
 
     activation_quant_key: QuantKey | None = kNvfp4DynamicToken
@@ -250,10 +254,11 @@ class Nvfp4OnlineMoEMethod(OnlineMoEMethodBase):
         if activation_quant_key is not None and not (
             current_platform.is_device_capability_family(100)
             or current_platform.is_device_capability_family(120)
+            or current_platform.is_rocm()
         ):
             raise ValueError(
                 "nvfp4_per_token online quantization requires a Blackwell "
-                "(SM100 or SM120) GPU."
+                "(SM100 or SM120) or ROCm GPU."
             )
         super().__init__(moe)
         self.activation_quant_key = activation_quant_key

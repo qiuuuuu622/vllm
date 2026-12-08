@@ -44,6 +44,15 @@ RENDERED_PROMPT = "rendered_prompt"
 _PARAM = f"kv_transfer_params.{RENDERED_PROMPT}"
 _TOKEN_DTYPE = np.dtype("<i4")
 
+_OFFLOAD_ONLY_CONNECTORS = frozenset(
+    {
+        "HiSparseConnector",
+        "LMCacheMPConnector",
+        "OffloadingConnector",
+        "SimpleCPUOffloadConnector",
+    }
+)
+
 
 def with_rendered_prompt(
     kv_transfer_params: dict[str, Any] | None, engine_input: EngineInput | None
@@ -70,15 +79,20 @@ def encode_token_ids(token_ids: Sequence[int]) -> str:
 
 
 def pop_reused_prompt(
-    request: Any, renderer: BaseRenderer, messages: list[Any] | None = None
+    request: Any,
+    renderer: BaseRenderer,
+    messages: list[Any] | None = None,
+    *,
+    enable_prompt_token_ids: bool = False,
 ) -> EngineInput | None:
     """Pop the prefill's rendered prompt forwarded in `kv_transfer_params`.
 
     It always leaves `kv_transfer_params`, keeping it out of the engine's
     sampling metadata. Returns None when `messages` must be rendered instead:
-    the caller wants the rendered prompt back, media in `messages` comes
-    without `features`, or this server cannot serve the items without their
-    media.
+    the caller wants the rendered prompt back, the server has no KV transfer
+    connector for prompt reuse and `enable_prompt_token_ids` is not set, media
+    in `messages` comes without `features`, or this server cannot serve the
+    items without their media.
 
     Raises:
         VLLMValidationError: If the rendered prompt is malformed.
@@ -90,6 +104,23 @@ def pop_reused_prompt(
         return None
     if getattr(request, "echo", False) or getattr(request, "return_prompt_text", False):
         logger.debug("Rendering messages: the request returns its prompt.")
+        return None
+    # Without a connector, accepting a forwarded prompt would skip chat
+    # templating, truncate_prompt_tokens, and tokenization on any
+    # client-supplied text. Render messages by default so aggregated routers
+    # keep working; an explicit server opt-in preserves direct reuse for
+    # trusted pre-rendered requests.
+    if (
+        not _has_prompt_token_id_reuse_connector(renderer)
+        and not enable_prompt_token_ids
+    ):
+        logger.warning_once(
+            "Ignoring kv_transfer_params['rendered_prompt']: "
+            "the server has no KV transfer connector configured for prompt id "
+            "reuse and --enable-prompt-token-ids is not set, so messages are "
+            "rendered instead. Set --enable-prompt-token-ids to keep reusing "
+            "prompts forwarded by a trusted caller."
+        )
         return None
     if not isinstance(prompt, dict):
         raise VLLMValidationError(f"`{_PARAM}` must be an object.", parameter=_PARAM)
@@ -147,6 +178,19 @@ def _prompt_features(engine_input: EngineInput) -> dict[str, Any] | None:
                 # `None` means every position, and keeps the payload small.
                 placeholder.is_embed = None
     return features.model_dump(exclude_none=True)
+
+
+def _has_prompt_token_id_reuse_connector(renderer: BaseRenderer) -> bool:
+    config = renderer.config.kv_transfer_config
+    if config is None or config.kv_connector is None:
+        return False
+    if config.kv_connector == "MultiConnector":
+        return any(
+            (name := child.get("kv_connector")) is not None
+            and name not in _OFFLOAD_ONLY_CONNECTORS
+            for child in config.kv_connector_extra_config.get("connectors", [])
+        )
+    return config.kv_connector not in _OFFLOAD_ONLY_CONNECTORS
 
 
 def _serves_metadata_only_items(model_config: ModelConfig) -> bool:

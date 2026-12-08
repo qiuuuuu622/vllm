@@ -7,7 +7,7 @@ import functools
 import math
 import threading
 import weakref
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
@@ -89,6 +89,7 @@ def recurrent_split_point(
     alignment: int | None,
     spans: Sequence[Sequence[tuple[int, int]]] | None = None,
     *,
+    checkpoints: Mapping[int, Mapping[int, tuple[int, int]]] | None = None,
     min_intra_req_tokens: int = 0,
 ) -> int | None:
     """Token index where a single DP rank splits a batch with recurrent layers.
@@ -103,6 +104,9 @@ def recurrent_split_point(
     `spans[i]` holds request i's bidirectional ranges (inclusive positions,
     e.g. image tokens): a split never separates two positions of one range,
     since the earlier microbatch would attend to KV the later one writes.
+    `checkpoints` are the batch's Mamba prefill checkpoints, as in
+    `InputBatch.mamba_prefill_checkpoints`: a split never lands on one, since
+    kernels export a checkpoint only strictly inside a microbatch's query.
     `min_intra_req_tokens` gates splitting inside a straddling request without
     blocking request-boundary splits.
     """
@@ -122,6 +126,7 @@ def recurrent_split_point(
         splittable,
         alignment,
         spans,
+        checkpoints,
         min_req_tokens=min_intra_req_tokens,
     )
     if inner is None or (split is not None and abs(split - mid) <= abs(inner - mid)):
@@ -135,6 +140,7 @@ def _split_inside_request(
     splittable: np.ndarray,
     alignment: int,
     spans: Sequence[Sequence[tuple[int, int]]] | None,
+    checkpoints: Mapping[int, Mapping[int, tuple[int, int]]] | None,
     *,
     min_req_tokens: int = 0,
 ) -> int | None:
@@ -160,6 +166,9 @@ def _split_inside_request(
     if spans is not None:
         for lo, hi in spans[req]:
             positions = positions[(positions <= lo) | (positions > hi)]
+    if checkpoints:
+        offsets = [ckpts[req][0] for ckpts in checkpoints.values() if req in ckpts]
+        positions = positions[~np.isin(positions - computed, offsets)]
     if positions.size == 0:
         return None
     candidates = positions - computed + start
@@ -450,9 +459,40 @@ def _slice_input_batch(
                 req_start : min(req_stop, input_batch.num_reqs)
             ]
         ),
+        mamba_prefill_checkpoints=_slice_prefill_checkpoints(
+            input_batch.mamba_prefill_checkpoints,
+            req_start,
+            tokens_before,
+            num_scheduled_tokens,
+        ),
         req_offset=input_batch.req_offset + req_start,
         last_req_tokens_after=tokens_truncated if num_reqs else 0,
     )
+
+
+def _slice_prefill_checkpoints(
+    checkpoints: Mapping[int, Mapping[int, tuple[int, int]]] | None,
+    req_start: int,
+    tokens_before: int,
+    query_lens: np.ndarray,
+) -> dict[int, dict[int, tuple[int, int]]] | None:
+    """A microbatch's Mamba prefill checkpoints, keyed by its own rows, at
+    offsets into its part of each query. A split request's checkpoint goes to
+    the part it falls strictly inside (`recurrent_split_point`)."""
+    if not checkpoints:
+        return None
+    sliced: dict[int, dict[int, tuple[int, int]]] = {}
+    for group_id, group_ckpts in checkpoints.items():
+        rows: dict[int, tuple[int, int]] = {}
+        for row, (offset, block_id) in group_ckpts.items():
+            row -= req_start
+            if row == 0:
+                offset -= tokens_before
+            if 0 <= row < len(query_lens) and 0 < offset < query_lens[row]:
+                rows[row] = (offset, block_id)
+        if rows:
+            sliced[group_id] = rows
+    return sliced or None
 
 
 def _slice_query_start_loc(

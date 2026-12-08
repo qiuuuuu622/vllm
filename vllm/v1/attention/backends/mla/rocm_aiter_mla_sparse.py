@@ -1461,6 +1461,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
             and sinks is None
             and parallel_config.prefill_context_parallel_size == 1
         )
+        self.supports_dcp_mixed_prefill_gather: bool = self.supports_dcp_prefill_gather
         self.dcp_gather_workspace: DCPGatherWorkspace | None = None
         if self.supports_dcp_prefill_gather:
             self.dcp_gather_workspace = get_dcp_gather_workspace(
@@ -1916,6 +1917,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
             or self.dcp_world_size <= 1
             or self.topk_indices_buffer is None
             or self.dcp_scores is None
+            or attn_metadata.dcp_prefill_gather is not None
             or num_actual_toks <= 0
         ):
             return False
@@ -2088,11 +2090,14 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         dbo_comm_handoff(get_dcp_group().all_gather_into, gathered, shard)
 
         assert self.topk_indices_buffer is not None
-        topk_start = attn_metadata.topk_start
+        token_offset = gather.num_decode_tokens
+        topk_start = attn_metadata.topk_start + token_offset
         topk = dbo_token_rows(self.topk_indices_buffer)[
             topk_start : topk_start + num_tokens
         ]
-        req_ids = attn_metadata.req_id_per_token[:num_tokens]
+        req_ids = attn_metadata.req_id_per_token[
+            token_offset : token_offset + num_tokens
+        ]
         gathered_topk, valid_counts = cast(
             tuple[torch.Tensor, torch.Tensor],
             convert_dcp_gathered_req_index(
@@ -2188,11 +2193,15 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                     and ubatch_id < len(self._dcp_scores_prefill_state)
                     else False
                 )
-                score_only = dcp_scores_buf is not None and (
-                    not attn_metadata.num_prefills
-                    or (
-                        prefill_score_state
-                        and num_actual_toks <= dcp_scores_buf.shape[0]
+                score_only = (
+                    dcp_scores_buf is not None
+                    and attn_metadata.dcp_prefill_gather is None
+                    and (
+                        not attn_metadata.num_prefills
+                        or (
+                            prefill_score_state
+                            and num_actual_toks <= dcp_scores_buf.shape[0]
+                        )
                     )
                 )
                 # VLLM_ROCM_DSA_MULTISTREAM: the aux stream already gathered and

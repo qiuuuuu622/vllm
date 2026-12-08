@@ -131,6 +131,10 @@ class InputBatch:
     # adaptive verification with batch-sharded sampling, when the budget binds.
     num_admitted_draft_tokens: "AdmittedDraftCounts | None" = None
 
+    # Per-Mamba-group explicit prefill checkpoints indexed by batch row:
+    # group_id -> {row_idx: (checkpoint_offset, checkpoint_block_id)}.
+    mamba_prefill_checkpoints: dict[int, dict[int, tuple[int, int]]] | None = None
+
     # Row of this batch's first request in the step's batch. Nonzero only for
     # a DBO microbatch after the first.
     req_offset: int = 0

@@ -40,7 +40,7 @@ def layer_unsupported_reason(layer) -> str | None:
         return "no width-major decode conv weight"
     if layer.gate_lower_bound is None:
         return "needs the safe-gate lower bound"
-    if not layer.use_full_rank_gate:
+    if not getattr(layer, "use_full_rank_gate", True):
         return "needs the full-rank gate"
     return None
 
@@ -66,11 +66,13 @@ def run(
     m,
     num_accepted_tokens: torch.Tensor | None,
     core_attn_out: torch.Tensor,
+    spec_slice: slice | None = None,
 ) -> bool:
-    """Run the kernel for a spec-only decode batch (`m` = GDNAttentionMetadata); False
-    (nothing launched) when this call does not fit it. `proj` is the fused in_proj
-    output [rows, >= 6288] (q|k|v|gate|f_a|beta); the results land in `core_attn_out`
-    [1, rows, 12, 128] (gate, norm and all) and the conv / recurrent states in place."""
+    """Run the kernel for a spec-decode batch (or the contiguous spec slice of a
+    mixed batch when `spec_slice` is provided); False (nothing launched) when this
+    call does not fit it. `proj` is the fused in_proj output [rows, >= 6288]
+    (q|k|v|gate|f_a|beta); the results land in `core_attn_out` [1, rows, 12, 128]
+    (gate, norm and all) and the conv / recurrent states in place."""
     spec_state_indices = m.spec_state_indices_tensor
     spec_cu = m.spec_query_start_loc
     n_seq = m.num_spec_decodes
@@ -82,11 +84,29 @@ def run(
     ):
         return False
     lib = _lib()
-    n_rows = m.num_actual_tokens
+    if spec_slice is None:
+        n_rows = m.num_actual_tokens
+        proj_slice = proj[:n_rows]
+        out_slice = core_attn_out[0, :n_rows]
+    else:
+        n_rows = m.num_spec_decode_tokens
+        if (
+            spec_slice.step not in (None, 1)
+            or spec_slice.start is None
+            or spec_slice.stop is None
+            or spec_slice.start < 0
+            or spec_slice.stop - spec_slice.start != n_rows
+            or n_rows <= 0
+            or spec_slice.stop > proj.shape[0]
+            or spec_slice.stop > core_attn_out.shape[1]
+        ):
+            return False
+        proj_slice = proj[spec_slice]
+        out_slice = core_attn_out[0, spec_slice]
     t = spec_state_indices.shape[1]
     uniform = m.uniform_spec_sequence_length == t and n_rows == n_seq * t
     args = (
-        proj[:n_rows],  # (graph padding rows past the step's tokens are not read)
+        proj_slice,  # (graph padding rows past the step's tokens are not read)
         layer.f_b_proj.weight,
         layer.A_log,
         layer.dt_bias,
@@ -99,7 +119,7 @@ def run(
         num_accepted_tokens[:n_seq],
         layer.o_norm.weight,
         layer.o_norm.eps,
-        core_attn_out[0, :n_rows],
+        out_slice,
     )
     reason = lib.kda_decode_fb_gate_spec_unsupported_reason(*args, uniform=uniform)
     if akr_config.call_unsupported("kda", reason):
@@ -118,11 +138,7 @@ def warm_up(layer, tokens_per_seq: int) -> None:
     dev = layer.decode_conv1d_weight.device
     t = tokens_per_seq
     h, d = layer.local_num_heads, layer.head_dim
-    in_proj = getattr(layer, "in_proj_qkvgfab", None)
-    in_proj_w = getattr(in_proj, "weight", None)
-    default_ncols = 6288 + (-6288 % 16)
-    ncols = int(in_proj_w.shape[0]) if in_proj_w is not None else default_ncols
-    rows = t
+    rows, ncols = t, 6288 + (-6288 % 16)
     proj = torch.zeros(rows, ncols, dtype=torch.bfloat16, device=dev)
     conv = torch.zeros(2, t + 2, 3 * h * d, dtype=torch.bfloat16, device=dev).transpose(
         -1, -2

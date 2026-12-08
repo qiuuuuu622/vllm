@@ -18,7 +18,7 @@ def test_amd_kernels_config_compile_factors_and_routes() -> None:
     factors = cfg_default.compile_factors()
     assert factors["enabled"] is True
     assert factors["disabled_routes"] == []
-    assert isinstance(factors["installed"], bool)
+    assert "amd_kernels" in factors
 
     cfg_custom = AmdKernelsConfig(
         enabled=True,

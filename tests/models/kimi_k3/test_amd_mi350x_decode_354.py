@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""CPU-only unit tests for MI350X Kimi-K3.1 decode overlap, KDA FlyDSL GEMM,
-and ROCm Triton/amd_kernels startup warmup (0rz/vllm#354)."""
+"""CPU-only unit tests for MI350X Kimi-K3.1 decode overlap and ROCm Triton/amd_kernels
+startup warmup (0rz/vllm#354)."""
 
 from __future__ import annotations
 
@@ -19,18 +19,7 @@ import torch.nn as nn
 from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
     SharedExpertsOrder,
 )
-from vllm.models.kimi_k3.amd import akr_kda, akr_moe, akr_prefill_warmup
-from vllm.models.kimi_k3.amd.kda import (
-    _KDA_IN_PROJ_FLYDSL_TILES,
-    _KDA_IN_PROJ_K,
-    _KDA_IN_PROJ_PADDED_N,
-    _KDA_IN_PROJ_UNPADDED_LOCAL_N,
-    KimiK3DeltaAttention,
-    _can_align_kda_in_proj_flydsl,
-    _kimi_kda_in_proj_gemm,
-    _select_kda_in_proj_flydsl_tile,
-)
-from vllm.v1.worker.gpu.cudagraph_regimes import DispatchBreakpointProvider
+from vllm.models.kimi_k3.amd import akr_moe, akr_prefill_warmup
 
 
 def _next_power_of_2(n: int) -> int:
@@ -569,165 +558,6 @@ def test_akr_moe_prewarm_warms_aux_stream_router_and_honors_max_rows(
         akr_moe._AUX.update(saved_aux)
         akr_moe._WARMED_AUX_ROUTER.clear()
         akr_moe._WARMED_AUX_ROUTER.update(saved_warmed)
-
-
-def test_kda_in_proj_flydsl_tiles_and_align_guards(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # M <= 5 keeps wvSplitK_hf_sml; M > 256 keeps stock GEMM.
-    for m in (0, 1, 4, 5, 257, 512):
-        assert _select_kda_in_proj_flydsl_tile(m) is None
-
-    # Every tile in 6..256 must divide N=6336 and K=7168 cleanly with zero tail.
-    for m in (6, 16, 32, 64, 96, 128, 160, 192, 240, 256):
-        tile = _select_kda_in_proj_flydsl_tile(m)
-        assert tile is not None
-        bm, bn, bk, stages, split_k, mw, nw, kw = tile
-        assert _KDA_IN_PROJ_PADDED_N % bn == 0
-        assert _KDA_IN_PROJ_K % bk == 0
-        assert bm > 0 and stages > 0 and split_k > 0 and mw > 0 and nw > 0 and kw > 0
-
-    cfg = SimpleNamespace(additional_config={})
-    monkeypatch.setattr("vllm.models.kimi_k3.amd.kda.envs.VLLM_BATCH_INVARIANT", False)
-    monkeypatch.setattr(
-        "vllm.models.kimi_k3.amd.kda.current_platform.is_rocm", lambda: True
-    )
-    monkeypatch.setattr(
-        "vllm.models.kimi_k3.amd.kda.rocm_aiter_ops.is_enabled", lambda: True
-    )
-    monkeypatch.setattr("vllm.platforms.rocm.on_gfx950", lambda: True)
-
-    monkeypatch.delenv("VLLM_KIMI_K3_KDA_IN_PROJ_FLYDSL", raising=False)
-    assert (
-        _can_align_kda_in_proj_flydsl(
-            cfg,  # type: ignore[arg-type]
-            _KDA_IN_PROJ_UNPADDED_LOCAL_N,
-            _KDA_IN_PROJ_K,
-        )
-        is False
-    )
-
-    monkeypatch.setenv("VLLM_KIMI_K3_KDA_IN_PROJ_FLYDSL", "1")
-    assert (
-        _can_align_kda_in_proj_flydsl(
-            cfg,  # type: ignore[arg-type]
-            _KDA_IN_PROJ_UNPADDED_LOCAL_N,
-            _KDA_IN_PROJ_K,
-        )
-        is True
-    )
-
-    # Specialized decode requires exact 6288 weight width -> must stay disabled.
-    spec_cfg = SimpleNamespace(
-        additional_config={"decode_backend": "latency_specialized"}
-    )
-    assert (
-        _can_align_kda_in_proj_flydsl(
-            spec_cfg,  # type: ignore[arg-type]
-            _KDA_IN_PROJ_UNPADDED_LOCAL_N,
-            _KDA_IN_PROJ_K,
-        )
-        is False
-    )
-
-    # Non-matching local width / hidden size -> disabled.
-    assert (
-        _can_align_kda_in_proj_flydsl(
-            cfg,  # type: ignore[arg-type]
-            3140,
-            _KDA_IN_PROJ_K,
-        )
-        is False
-    )
-
-    # Breakpoints provider on KimiK3DeltaAttention.
-    assert issubclass(KimiK3DeltaAttention, DispatchBreakpointProvider)
-    off_layer = SimpleNamespace(_use_flydsl_in_proj=False)
-    assert KimiK3DeltaAttention.cudagraph_warmup_breakpoints(off_layer) == ()  # type: ignore[arg-type]
-    on_layer = SimpleNamespace(_use_flydsl_in_proj=True)
-    expected_bps = (5, *(row[0] for row in _KDA_IN_PROJ_FLYDSL_TILES))
-    assert KimiK3DeltaAttention.cudagraph_warmup_breakpoints(on_layer) == expected_bps  # type: ignore[arg-type]
-
-
-def test_kda_in_proj_gemm_cpu_fallback_and_akr_kda_warmup_ncols(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    x = torch.randn(16, 32, dtype=torch.bfloat16)
-    w = torch.randn(64, 32, dtype=torch.bfloat16)
-    out = _kimi_kda_in_proj_gemm(x, w)
-    torch.testing.assert_close(out, torch.nn.functional.linear(x, w))
-
-    # On gfx950 CUDA inputs with padded (6336, 7168) weight and M=160 (C=32),
-    # _kimi_kda_in_proj_gemm dispatches flydsl_hgemm with tile (96, 64, 64, ...).
-    flydsl_calls: list[dict[str, Any]] = []
-
-    def _fake_flydsl_hgemm(
-        x_in: torch.Tensor, w_in: torch.Tensor, **kw: Any
-    ) -> torch.Tensor:
-        flydsl_calls.append(kw)
-        return torch.empty(x_in.shape[0], w_in.shape[0], dtype=x_in.dtype)
-
-    x_160 = _as_fake_cuda(
-        torch.empty(_KDA_IN_PROJ_K, dtype=torch.bfloat16)
-        .expand(160, _KDA_IN_PROJ_K)
-        .contiguous()
-    )
-    # Build a lightweight fake-CUDA weight with shape (6336, 7168) via view/stride?
-    # A real contiguous bf16 tensor of (6336, 7168) is ~90 MB; keep fast via empty.
-    w_6336 = _as_fake_cuda(
-        torch.empty((_KDA_IN_PROJ_PADDED_N, _KDA_IN_PROJ_K), dtype=torch.bfloat16)
-    )
-    monkeypatch.setattr("vllm.models.kimi_k3.amd.kda.envs.VLLM_BATCH_INVARIANT", False)
-    monkeypatch.setattr(
-        "vllm.models.kimi_k3.amd.kda.rocm_aiter_ops.is_enabled", lambda: True
-    )
-    monkeypatch.setattr("vllm.platforms.rocm.on_gfx950", lambda: True)
-    monkeypatch.setattr(
-        "vllm.models.kimi_k3.amd.kda._get_flydsl_hgemm", lambda: _fake_flydsl_hgemm
-    )
-    out_160 = _kimi_kda_in_proj_gemm(x_160, w_6336)
-    assert out_160.shape == (160, _KDA_IN_PROJ_PADDED_N)
-    assert flydsl_calls == [
-        {
-            "block_m": 96,
-            "block_n": 64,
-            "block_k": 64,
-            "stages": 4,
-            "split_k": 2,
-            "m_waves": 2,
-            "n_waves": 2,
-            "k_waves": 1,
-            "group_m": 0,
-            "policy": "ft",
-        }
-    ]
-
-    seen_ncols: list[int] = []
-
-    class _FakeKdaLib:
-        def kda_decode_fb_gate_spec(
-            self, proj: torch.Tensor, *a: Any, **kw: Any
-        ) -> None:
-            seen_ncols.append(int(proj.shape[1]))
-
-    monkeypatch.setattr("vllm.models.kimi_k3.amd.akr_kda._lib", lambda: _FakeKdaLib())
-    monkeypatch.setattr("torch.accelerator.synchronize", lambda *a, **kw: None)
-
-    for ncols in (6288, 6336):
-        seen_ncols.clear()
-        fake_layer = SimpleNamespace(
-            decode_conv1d_weight=torch.zeros(1),
-            local_num_heads=12,
-            head_dim=128,
-            in_proj_qkvgfab=SimpleNamespace(weight=torch.empty(ncols, 16)),
-            f_b_proj=SimpleNamespace(weight=torch.empty(1)),
-            A_log=torch.empty(1),
-            dt_bias=torch.empty(1),
-            gate_lower_bound=-5.0,
-            o_norm=SimpleNamespace(weight=torch.empty(1), eps=1e-6),
-        )
-        akr_kda.warm_up(fake_layer, tokens_per_seq=5)
-        assert seen_ncols == [ncols, ncols]
 
 
 def test_akr_prefill_warmup_runs_under_inference_mode(

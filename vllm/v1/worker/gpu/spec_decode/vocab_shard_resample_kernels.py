@@ -28,9 +28,13 @@ def _sharded_rejection_kernel(
     temp_ptr,
     seed_ptr,
     pos_ptr,
+    synthetic_conditional_rates_ptr,
+    draft_allowed_ptr,
     cum_log_p_ptr,
     global_rm_ptr,
     HAS_DRAFT_LOGITS: tl.constexpr,
+    SYNTHETIC_MODE: tl.constexpr,
+    HAS_DRAFT_ALLOWED: tl.constexpr,
     USE_BLOCK_VERIFICATION: tl.constexpr,
 ):
     req_idx = tl.program_id(0)
@@ -51,13 +55,23 @@ def _sharded_rejection_kernel(
         draft_tok = tl.load(draft_sampled_ptr + logit_idx + 1).to(tl.int64)
         is_valid_draft = draft_tok >= 0
         draft_tok = tl.maximum(0, draft_tok)
-        if not is_greedy:
+        if SYNTHETIC_MODE or not is_greedy:
             verifying &= is_valid_draft
         if verifying:
             pos = tl.load(pos_ptr + logit_idx)
             step_seed = spec_step_seed(seed, i) if USE_BLOCK_VERIFICATION else seed
             u = tl_rand32(step_seed, pos, includes_zero=False)
-            if is_greedy:
+            if SYNTHETIC_MODE:
+                rate = tl.load(synthetic_conditional_rates_ptr + i)
+                accepted = u < rate
+                if HAS_DRAFT_ALLOWED:
+                    # A draft masked to -inf (grammar, banned token) is
+                    # rejected and resampled from the masked target.
+                    accepted &= tl.load(draft_allowed_ptr + logit_idx) != 0
+                verifying = accepted
+                accepted_length += accepted
+                tl.store(sampled_ptr + req_idx * sampled_stride + i, draft_tok)
+            elif is_greedy:
                 target_argmax = tl.load(target_argmax_ptr + logit_idx)
                 accepted = (target_argmax == draft_tok) & is_valid_draft
                 verifying = accepted
@@ -100,13 +114,18 @@ def _sharded_rejection_kernel(
                 tl.store(sampled_ptr + req_idx * sampled_stride + i, draft_tok)
 
     tl.store(rejected_steps_ptr + req_idx, accepted_length)
-    if USE_BLOCK_VERIFICATION and not is_greedy and accepted_length < num_draft_tokens:
-        rejected_idx = start_idx + accepted_length
-        target_lse = tl.load(target_lse_ptr + rejected_idx)
-        if HAS_DRAFT_LOGITS:
-            draft_lse = tl.load(draft_lse_ptr + rejected_idx)
-    tl.store(target_rejected_lse_ptr + req_idx, target_lse)
-    tl.store(draft_rejected_lse_ptr + req_idx, draft_lse)
+    if not SYNTHETIC_MODE:
+        if (
+            USE_BLOCK_VERIFICATION
+            and not is_greedy
+            and accepted_length < num_draft_tokens
+        ):
+            rejected_idx = start_idx + accepted_length
+            target_lse = tl.load(target_lse_ptr + rejected_idx)
+            if HAS_DRAFT_LOGITS:
+                draft_lse = tl.load(draft_lse_ptr + rejected_idx)
+        tl.store(target_rejected_lse_ptr + req_idx, target_lse)
+        tl.store(draft_rejected_lse_ptr + req_idx, draft_lse)
 
 
 @triton.jit
@@ -137,6 +156,7 @@ def _sharded_resample_kernel(
     USE_FP64: tl.constexpr,
     USE_BLOCK_VERIFICATION: tl.constexpr,
     SKIP_MASKED_BLOCKS: tl.constexpr,
+    SYNTHETIC_MODE: tl.constexpr = False,
 ):
     req_idx = tl.program_id(0)
     block_idx = tl.program_id(1)
@@ -147,7 +167,7 @@ def _sharded_resample_kernel(
     req_state_idx = tl.load(expanded_idx_mapping_ptr + resample_token_idx).to(tl.int64)
     temp = tl.load(temp_ptr + req_state_idx).to(tl.float32)
     is_bonus = resample_token_idx == end_idx - 1
-    if temp == 0.0 and not is_bonus:
+    if not SYNTHETIC_MODE and temp == 0.0 and not is_bonus:
         return
 
     rejected_draft = tl.load(
@@ -175,8 +195,15 @@ def _sharded_resample_kernel(
         )
         return
 
-    if is_bonus or not is_valid_rejected:
+    use_target_logits = is_bonus or not is_valid_rejected
+    if SYNTHETIC_MODE:
+        use_target_logits = use_target_logits or (temp == 0.0)
+    if use_target_logits:
         residual_logits = target_logits
+        if SYNTHETIC_MODE and temp == 0.0:
+            residual_logits = tl.where(
+                residual_logits != residual_logits, float("-inf"), residual_logits
+            )
     elif HAS_DRAFT_LOGITS:
         draft_logits = (
             tl.load(
@@ -274,18 +301,20 @@ def _insert_final_resampled_kernel(
     cu_num_logits_ptr,
     expanded_idx_mapping_ptr,
     temp_ptr,
+    SYNTHETIC_MODE: tl.constexpr = False,
 ):
     req_idx = tl.program_id(0)
     num_sampled = tl.load(num_sampled_ptr + req_idx)
-    start_idx = tl.load(cu_num_logits_ptr + req_idx)
-    end_idx = tl.load(cu_num_logits_ptr + req_idx + 1)
-    resample_token_idx = start_idx + num_sampled
-    req_state_idx = tl.load(expanded_idx_mapping_ptr + resample_token_idx)
     tl.store(num_sampled_ptr + req_idx, num_sampled + 1)
-    temp = tl.load(temp_ptr + req_state_idx).to(tl.float32)
-    is_bonus = resample_token_idx == end_idx - 1
-    if temp == 0.0 and not is_bonus:
-        return
+    if not SYNTHETIC_MODE:
+        start_idx = tl.load(cu_num_logits_ptr + req_idx)
+        end_idx = tl.load(cu_num_logits_ptr + req_idx + 1)
+        resample_token_idx = start_idx + num_sampled
+        req_state_idx = tl.load(expanded_idx_mapping_ptr + resample_token_idx)
+        temp = tl.load(temp_ptr + req_state_idx).to(tl.float32)
+        is_bonus = resample_token_idx == end_idx - 1
+        if temp == 0.0 and not is_bonus:
+            return
     tl.store(
         sampled_ptr + req_idx * sampled_stride + num_sampled,
         tl.load(resampled_ptr + req_idx),

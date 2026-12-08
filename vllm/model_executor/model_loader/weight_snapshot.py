@@ -32,10 +32,6 @@ from vllm.model_executor.model_loader.base_loader import (
     bind_model_loader,
 )
 from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
-from vllm.model_executor.model_loader.weight_cache.utils import (
-    EXPORTED_MODEL_ATTRS,
-    export_model_attrs,
-)
 from vllm.model_executor.model_loader.weight_snapshot_key import (
     identity_differences,
     identity_key,
@@ -62,6 +58,7 @@ from vllm.models.deepseek_v41.nvidia.dspark_checkpoint import (
     shared_dspark_checkpoint,
 )
 from vllm.platforms import current_platform
+from vllm.preload.utils import EXPORTED_MODEL_ATTRS, export_model_attrs
 
 logger = init_logger(__name__)
 _SNAPSHOT_LOAD_FORMATS = {

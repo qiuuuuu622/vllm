@@ -598,6 +598,3 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
             self.cast_to_lm_head_dtype(hidden_states),
             self.model.candidate_selector.top_k,
         )
-
-
-EntryClass = DFlash2Qwen3ForCausalLM

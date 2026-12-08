@@ -396,28 +396,90 @@ class _Buf:
 
 class SPCollectives:
     """Symmetric buffers are per name, each max_rows * max_width bf16 elements
-    (max_rows * world fp32 for allreduce_vec)."""
+    (max_rows * world fp32 for allreduce_vec).
 
-    def __init__(self, group_name, rank, world, max_rows, dev, max_width=7168):
+    With `opt_barriers=True` (default), cross-rank quiescence is tracked per
+    buffer by a monotonic barrier epoch on the collective stream: any full-world
+    barrier issued after a buffer's last read/write proves every peer has
+    retired its accesses to that buffer, so the pre-write barrier is elided.
+    All barriers share one canonical symmetric-memory handle on the stream so
+    cross-buffer ordering is total, and a stream switch invalidates all tracked
+    epochs conservatively.
+    """
+
+    def __init__(
+        self,
+        group_name,
+        rank,
+        world,
+        max_rows,
+        dev,
+        max_width=7168,
+        opt_barriers: bool = True,
+    ):
         self.group_name, self.rank, self.world, self.dev = group_name, rank, world, dev
         self.max_rows, self.max_width = max_rows, max_width
-        self.bufs = {}
+        self.opt_barriers = bool(opt_barriers)
+        self.bufs: dict[str, _Buf] = {}
         # Per buffer name: the (R, k, N) of a completed rs_chunk sequence when
         # it was the buffer's last user (see rs_chunk); any other use clears it.
-        self._last = {}
+        self._last: dict[str, tuple[int, int, int]] = {}
+        self._epoch: int = 0
+        self._dirty_epoch: dict[str, int] = {}
+        self._stream_id: int | None = None
+        self._sync_buf: _Buf | None = None
 
-    def _buf(self, name, numel, dtype=torch.bfloat16):
+    def _current_stream_id(self) -> int:
+        if self.dev.type == "cuda":
+            return int(torch.cuda.current_stream(self.dev).cuda_stream)
+        return 0
+
+    def _check_stream(self) -> None:
+        sid = self._current_stream_id()
+        if self._stream_id is not None and sid != self._stream_id:
+            # Stream switch: prior barriers on another stream do not order
+            # work on this stream, so conservatively mark all buffers dirty.
+            for name in self._dirty_epoch:
+                self._dirty_epoch[name] = self._epoch
+            self._last.clear()
+        self._stream_id = sid
+
+    def _buf(self, name, numel, dtype=torch.bfloat16, max_width=None):
         b = self.bufs.get(name)
         if b is None:
-            cap = self.max_rows * (
-                self.max_width if dtype == torch.bfloat16 else self.world
+            width = self.max_width if max_width is None else max_width
+            cap = max(
+                numel,
+                self.max_rows * (width if dtype == torch.bfloat16 else self.world),
             )
             b = self.bufs[name] = _Buf(cap, dtype, self.dev, self.group_name)
+            # Conservatively mark freshly allocated buffers dirty once so the
+            # first use still fences across ranks even if rendezvous does not
+            # serialize the collective stream.
+            self._dirty_epoch[name] = self._epoch
+            if self._sync_buf is None:
+                self._sync_buf = b
         assert b.t.numel() >= numel and b.t.dtype == dtype, (name, numel, b.t.numel())
         return b
 
     def _barrier(self, b):
-        b.h.barrier(channel=0)
+        self._check_stream()
+        target = self._sync_buf if (self.opt_barriers and self._sync_buf) else b
+        target.h.barrier(channel=0)
+        self._epoch += 1
+
+    def _ensure_quiescent(self, *names_and_bufs: tuple[str, _Buf]) -> None:
+        """Ensure every named buffer has no in-flight peer accesses."""
+        self._check_stream()
+        if not self.opt_barriers or any(
+            self._dirty_epoch.get(name, self._epoch) >= self._epoch
+            for name, _ in names_and_bufs
+        ):
+            self._barrier(names_and_bufs[0][1])
+
+    def _mark_dirty(self, *names: str) -> None:
+        for name in names:
+            self._dirty_epoch[name] = self._epoch
 
     def rs_rows(self, x, name, ctas, rows=None, out=None):
         """x: [T, N] partial, any local tensor; T may be below `rows` (the
@@ -429,7 +491,7 @@ class SPCollectives:
         self._last.pop(name, None)
         b = self._buf(name, rows * N)
         bc = _bc(N)
-        self._barrier(b)
+        self._ensure_quiescent((name, b))
         _push_rs_rows[(ctas,)](
             x,
             x.stride(0),
@@ -464,6 +526,7 @@ class SPCollectives:
             SUMSQ=False,
             num_warps=4,
         )
+        self._mark_dirty(name)
         return out
 
     def rs_cols(self, x, name, ctas, out=None, ss=None):
@@ -474,7 +537,7 @@ class SPCollectives:
         assert T % BR == 0 and x.stride(1) == 1 and CW <= 1024
         self._last.pop(name, None)
         b = self._buf(name, T * N)
-        self._barrier(b)
+        self._ensure_quiescent((name, b))
         _push_rs_cols[(ctas,)](
             x,
             x.stride(0),
@@ -508,6 +571,7 @@ class SPCollectives:
             SUMSQ=True,
             num_warps=4,
         )
+        self._mark_dirty(name)
         return out, ss
 
     def ag_rows(self, x_own, name, ctas, out=None):
@@ -527,7 +591,7 @@ class SPCollectives:
             if out is None
             else out
         )
-        self._barrier(b)  # every peer is done reading the previous contents
+        self._ensure_quiescent((name, b))
         self._stage(x_own, full[self.rank * R : (self.rank + 1) * R])
         self._barrier(b)  # every owner's rows are in place
         _pull_ag_rows[(ctas,)](
@@ -546,6 +610,7 @@ class SPCollectives:
             BC=bc,
             num_warps=4,
         )
+        self._mark_dirty(name)
         return out
 
     @staticmethod
@@ -572,14 +637,23 @@ class SPCollectives:
         b = self._buf(name, R * self.world * N)
         bc = _bc(N)
         key = (R, k, N)
-        if j == 0 and self._last.pop(name, None) != key:
-            # Skipped right after a complete rs_chunk sequence of the same key
-            # (R fixes the slot base): every peer summed its chunk-0 rows before
-            # that sequence's final barrier, and the chunk >= 1 rows it may
-            # still be summing are written only after the next barrier. Every
-            # rank runs the same host sequence, so all skip or none does.
-            # Needs k >= 2.
-            self._barrier(b)
+        if j == 0:
+            self._check_stream()
+            prev_key = self._last.pop(name, None)
+            needs_pre_barrier = prev_key != key and (
+                not self.opt_barriers
+                or self._dirty_epoch.get(name, self._epoch) >= self._epoch
+            )
+            if needs_pre_barrier:
+                # Skipped either when an intervening full-world barrier already
+                # drained every peer's reads of `name` (`opt_barriers=True`), or
+                # right after a complete rs_chunk sequence of the same key
+                # (R fixes the slot base): every peer summed its chunk-0 rows
+                # before that sequence's final barrier, and the chunk >= 1 rows
+                # it may still be summing are written only after the next
+                # barrier. Every rank runs the same host sequence, so all skip
+                # or none does. Needs k >= 2 for the same-key path.
+                self._barrier(b)
         if b.a32 is not None and ctas % self.world == 0:
             n_cs = triton.cdiv(N, 512)
             t = 0
@@ -669,6 +743,7 @@ class SPCollectives:
                 )
                 if k >= 2:
                     self._last[name] = key
+            self._mark_dirty(name)
             return
         _push_rs_rows[(ctas,)](
             x,
@@ -699,17 +774,48 @@ class SPCollectives:
             SUMSQ=False,
             num_warps=4,
         )
+        self._mark_dirty(name)
         if j == k - 1 and k >= 2:
             self._last[name] = key
 
-    def ag_stage(self, x_own, name):
-        """Own rows [R, N] into the local buffer for ag_pull (one barrier each side)."""
+    def ag_stage(self, x_own, name, max_width=None):
+        """Own rows [R, N] into the local buffer for ag_pull."""
         R, N = x_own.shape
         self._last.pop(name, None)
-        b = self._buf(name, R * self.world * N)
-        self._barrier(b)
+        b = self._buf(name, R * self.world * N, max_width=max_width)
+        self._ensure_quiescent((name, b))
         self._stage(x_own, b.t[self.rank * R * N : (self.rank + 1) * R * N].view(R, N))
         self._barrier(b)
+        self._mark_dirty(name)
+
+    def ag_stage_pair(
+        self,
+        x1_own,
+        name1,
+        x2_own,
+        name2,
+        max_width1=None,
+        max_width2=None,
+    ):
+        """Stage two independent buffers behind a single shared barrier."""
+        assert name1 != name2, (name1, name2)
+        R1, N1 = x1_own.shape
+        R2, N2 = x2_own.shape
+        self._last.pop(name1, None)
+        self._last.pop(name2, None)
+        b1 = self._buf(name1, R1 * self.world * N1, max_width=max_width1)
+        b2 = self._buf(name2, R2 * self.world * N2, max_width=max_width2)
+        self._ensure_quiescent((name1, b1), (name2, b2))
+        self._stage(
+            x1_own,
+            b1.t[self.rank * R1 * N1 : (self.rank + 1) * R1 * N1].view(R1, N1),
+        )
+        self._stage(
+            x2_own,
+            b2.t[self.rank * R2 * N2 : (self.rank + 1) * R2 * N2].view(R2, N2),
+        )
+        self._barrier(b1)
+        self._mark_dirty(name1, name2)
 
     def ag_pull(self, name, out, j, k, R, ctas):
         """out[j C:(j+1) C] (token order) = every owner's local rows
@@ -735,12 +841,13 @@ class SPCollectives:
             BC=bc,
             num_warps=4,
         )
+        self._mark_dirty(name)
 
     def allreduce_vec(self, v, name, out=None):
         T = v.numel()
         self._last.pop(name, None)
         b = self._buf(name, T * self.world, torch.float32)
-        self._barrier(b)
+        self._ensure_quiescent((name, b))
         _push_vec[(triton.cdiv(T, 1024),)](
             v, b.ptrs, self.rank, T, WORLD=self.world, BLOCK=1024, num_warps=4
         )
@@ -749,4 +856,5 @@ class SPCollectives:
         _sum_vec[(triton.cdiv(T, 1024),)](
             b.t, out, T, WORLD=self.world, BLOCK=1024, num_warps=4
         )
+        self._mark_dirty(name)
         return out

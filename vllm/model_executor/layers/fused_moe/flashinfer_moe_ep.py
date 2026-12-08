@@ -1154,9 +1154,12 @@ class FlashInferMoeEp:
         Contiguous per-expert views alias the memory read by the megakernel.
         FP4 data and scales use uint8. Block-FP8 weights keep FP8.
         """
-        if self._mega_layer is None:
+        layer = self._mega_layer
+        if layer is None:
             raise RuntimeError("FlashInfer MoE-EP layer was destroyed")
-        transformed = self._mega_layer._transformed
+        get_weights = getattr(layer, "get_transformed_weights", None)
+        # FlashInfer 0.7.3–0.7.5 predate the public accessor.
+        transformed = get_weights() if get_weights is not None else layer._transformed
         if self._is_cake:
             # TransformedCakeNvfp4MegaWeights stores routed weights in
             # w1_fp4 [L, 2I, H/2] / w2_fp4 [L, H, I/2] and scale vectors in

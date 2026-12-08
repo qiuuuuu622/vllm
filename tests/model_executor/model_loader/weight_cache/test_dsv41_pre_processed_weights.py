@@ -50,13 +50,10 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
 )
 from vllm.model_executor.model_loader.utils import _register_processed_tensors
-from vllm.model_executor.model_loader.weight_cache.utils import collect_tensors
-from vllm.model_executor.model_loader.weight_cache.weight_seed.utils import (
-    build_manifest,
-    rebuild_tensors,
-)
 from vllm.model_executor.model_loader.weight_snapshot_state import collect_state
 from vllm.model_executor.utils import get_live_param, weights_already_processed
+from vllm.preload.utils import collect_tensors
+from vllm.preload.weight_seed.utils import build_manifest, rebuild_tensors
 
 
 @dataclass(frozen=True, slots=True)
