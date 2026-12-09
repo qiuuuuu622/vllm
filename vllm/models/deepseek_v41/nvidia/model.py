@@ -1004,9 +1004,12 @@ class DeepseekV4DecoderLayer(nn.Module):
 
         # SM12x decode steps of a few rows prefetch the projections' weights
         # into L2 during the boundaries' all-reduces (ops/weight_prefetch.py).
+        # Skip at TP=1 where there is no boundary all-reduce to hide behind.
         self.weight_prefetch = None
-        if current_platform.is_cuda() and current_platform.is_device_capability_family(
-            120
+        if (
+            current_platform.is_cuda()
+            and current_platform.is_device_capability_family(120)
+            and self.attn.wo_b.tp_size > 1
         ):
             from .ops.weight_prefetch import LayerWeightPrefetch
 
