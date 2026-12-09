@@ -102,12 +102,7 @@ class HybridAttention(Attention):
             )
 
             verify = {
-                (b // q, q): (pitch, int(tp == 8))
-                for q in runtime.queries
-                if q > 1
-                for b in batches
-                if b % q == 0
-                and (runtime.verify_shapes is None or (b, q) in runtime.verify_shapes)
+                key: (pitch, int(tp == 8)) for key in runtime.verify_keys(batches)
             }
             self.core = PreparedKda(
                 attention, verify, is_conv_state_dim_first(), state_slots=runtime.q
@@ -174,19 +169,11 @@ class HybridStep:
             ),
             default=0,
         )
-        verify_qs = tuple(q for q in runtime.queries if q > 1)
         runtime.wide = tuple(
             sorted(
                 m
                 for m in rounded
-                if any(
-                    m % q == 0
-                    and (
-                        runtime.verify_shapes is None or (m, q) in runtime.verify_shapes
-                    )
-                    for q in verify_qs
-                )
-                and -(-m // runtime.tp) <= tokens
+                if runtime.verify_keys((m,)) and -(-m // runtime.tp) <= tokens
             )
         )
         runtime.wide_cap = {k: caps.get(k, 0) * (k in HYBRID_KINDS) for k in caps}

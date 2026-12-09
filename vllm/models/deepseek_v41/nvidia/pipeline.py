@@ -174,6 +174,7 @@ class PipelineRelay(nn.Module):
         self.main_cache: PipelineCache | None = None
         self.index_cache: DeepseekV4IndexerCache | None = None
         self.main_row_bytes = 0
+        self.main_footer_scales = False
         self.index_row_bytes = _indexer_k_cache_head_dim(
             self.config.index_head_dim, dsa_indexer_uses_fp4(vllm_config)
         )
@@ -193,6 +194,7 @@ class PipelineRelay(nn.Module):
 
     def configure(self, attention: DeepseekV4Attention, vllm_config: VllmConfig):
         self.main_row_bytes = attention.compressed_bytes_per_token
+        self.main_footer_scales = getattr(attention, "kv_footer_scales", False)
         if self.main_cache is not None:
             source = self.incoming.kv_source
             assert source is not None
@@ -272,6 +274,9 @@ class PipelineRelay(nn.Module):
                 cast(Any, metadata[prefix]).slot_mapping,
                 self.config.compress_ratios[source],
                 scatter=importing,
+                footer_scales=(
+                    self.main_footer_scales if key.startswith("pp_main_kv_") else False
+                ),
             )
         for key, buffer in (("pp_topk", topk), ("pp_candidates", candidates)):
             if key in tensors:

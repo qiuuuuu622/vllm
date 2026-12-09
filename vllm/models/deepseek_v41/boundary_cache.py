@@ -368,6 +368,7 @@ class DeepseekV4BoundaryCache(nn.Module, AttentionLayerBase):
             head_size=self.row_bytes,
             dtype=torch.uint8,
             alignment=_BOUNDARY_PAGE_ALIGNMENT,
+            uses_input_block_table_flag=False,
         )
         return SlidingWindowManager.layer_config(
             spec,
@@ -375,6 +376,8 @@ class DeepseekV4BoundaryCache(nn.Module, AttentionLayerBase):
             extra_retained_tokens=1,
             rebuilt_by_replay=True,
             transfer_partition="encoder_boundary",
+            tail_only=True,
+            max_in_flight_steps=getattr(vllm_config, "max_concurrent_batches", 1),
         )
 
     def _pack_rows(

@@ -28,19 +28,13 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.model_executor.utils import refill_derived
 from vllm.models.common.ops.fused_allreduce_rms_norm import fused_allreduce_rms_norm
+from vllm.models.kimi_k3.common.draft_logits import DraftLogits, platform_draft_logits
 from vllm.models.kimi_k3.common.dsa_cache import SelfAddressedMLASpec
 from vllm.models.kimi_k3.nvidia.mla import MultiHeadLatentAttention
 from vllm.models.kimi_k3.nvidia.model import KimiMLP
 from vllm.v1.kv_cache_interface import KVCacheLayerConfig, is_quantized_kv_cache
 from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
 from vllm.v1.worker.workspace import current_workspace_manager
-
-
-def _akr_draft_logits(model: nn.Module, hidden_states: torch.Tensor):
-    from vllm.models.kimi_k3.amd import akr_draft
-
-    return akr_draft.compute_logits(model, hidden_states)
-
 
 _GROUPED_KV_CACHE_DTYPES = frozenset(
     {"auto", "bfloat16", "fp8", "fp8_e4m3", "fp8_e5m2"}
@@ -472,7 +466,13 @@ class K3DSparkForCausalLM(nn.Module):
         },
     )
 
-    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+    def __init__(
+        self,
+        *,
+        vllm_config: VllmConfig,
+        prefix: str = "",
+        logits_strategy: DraftLogits | None = None,
+    ) -> None:
         super().__init__()
         assert vllm_config.speculative_config is not None
         self.draft_model_config = vllm_config.speculative_config.draft_model_config
@@ -493,7 +493,9 @@ class K3DSparkForCausalLM(nn.Module):
         # Assigned by load_dspark_model from the target. Keeping no placeholder
         # avoids a transient full-vocabulary allocation for this 163k-vocab model.
         self.lm_head: nn.Module | None = None
-        self._akr_lmhead = False  # set by the speculator's amd_kernels set-up
+        # How compute_logits runs the head: the platform's strategy unless given.
+        self.logits_strategy = logits_strategy or platform_draft_logits()
+        self.logits_strategy.bind(self)
         logit_scale = getattr(self.config, "logit_scale", 1.0)
         self.logits_processor = LogitsProcessor(
             self.config.draft_vocab_size, scale=logit_scale
@@ -528,19 +530,10 @@ class K3DSparkForCausalLM(nn.Module):
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         assert self.lm_head is not None
-        if self._akr_lmhead:  # amd_kernels lm_head GEMM + all-gather exchange
-            logits = _akr_draft_logits(self, hidden_states)
-            if logits is not None:
-                return logits
-        return self.logits_processor(self.lm_head, hidden_states)
+        return self.logits_strategy(self, hidden_states)
 
     def compute_draft_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.compute_logits(hidden_states)
-
-    def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """This TP rank's vocab shard of compute_draft_logits, not gathered."""
-        assert self.lm_head is not None
-        return self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
 
     def map_draft_to_target(self, draft_ids: torch.Tensor) -> torch.Tensor:
         return draft_ids
@@ -550,9 +543,6 @@ class K3DSparkForCausalLM(nn.Module):
 
     def markov_bias(self, markov_embed: torch.Tensor) -> torch.Tensor:
         return self.model.markov_head.bias(markov_embed, self.logits_processor)
-
-    def markov_bias_weight(self) -> torch.Tensor | None:
-        return self.model.markov_head.bias_weight(self.logits_processor)
 
     def compute_confidence(
         self, head_hidden: torch.Tensor, markov_embed: torch.Tensor

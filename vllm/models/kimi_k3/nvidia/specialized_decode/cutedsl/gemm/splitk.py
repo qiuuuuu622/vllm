@@ -112,7 +112,7 @@ class SplitKGemm:
             ),
             block=(self.threads_per_cta, 1, 1),
             cluster=self.cluster_shape,
-            smem=cute.Int64(cutlass.memory.get_smem_capacity_in_bytes("sm_100")),
+            smem=cute.Int64(cutlass.memory.get_smem_capacity_in_bytes()),
             stream=stream,
             use_pdl=True,
         )

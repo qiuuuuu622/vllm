@@ -1707,6 +1707,26 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
             accepts_var_kw = any(
                 p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
             )
+            if (
+                green_ctx_comm_sms is not None
+                and not accepts_var_kw
+                and "num_sms" in params
+                and "dispatch_num_sms" not in params
+            ):
+                kwargs["num_sms"] = green_ctx_comm_sms
+                applied_overrides["num_sms"] = green_ctx_comm_sms
+                if kwargs["communication_mode"] == "auto":
+                    needs_coalesced = (
+                        num_experts is not None
+                        and math.ceil(num_experts / green_ctx_comm_sms) >= 15
+                    ) or (
+                        dispatch_dtype in ("nvfp4", "raw", "mxfp8")
+                        and capacity is not None
+                        and capacity <= 32
+                    )
+                    kwargs["communication_mode"] = (
+                        "coalesced" if needs_coalesced else "legacy"
+                    )
             for key, value in explicit_overrides.items():
                 if not (accepts_var_kw or key in params):
                     logger.warning_once(
@@ -1767,8 +1787,9 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
             else None
         )
         use_ubatching = bool(kwargs.get("use_ubatching", False))
+        green_ctx_ubatch = bool(kwargs.get("use_ubatching", True))
         green_ctx_comm_sms: int | None = None
-        if envs.VLLM_DBO_GREEN_CTX and use_ubatching:
+        if envs.VLLM_DBO_GREEN_CTX and green_ctx_ubatch:
             from vllm.utils.cuda_green_ctx import (
                 maybe_create_comm_compute_green_ctx,
                 should_enforce_rdma_legacy_floor,
@@ -1837,7 +1858,7 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
         return self.handle_cache.get_or_create(cache_kwargs, _create)
 
     def max_sms_used(self) -> int | None:
-        return self._green_ctx_comm_sms or 0
+        return self._green_ctx_comm_sms
 
     def destroy(self) -> None:
         dispatch_cache = getattr(self, "_dispatch_out_cache", None)
