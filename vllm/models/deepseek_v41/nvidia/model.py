@@ -2576,6 +2576,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             full_pm_19.index_copy_(0, boundary_skip.boundary_rows, rep_pm_19)
 
         if boundary_skip.full_rows is not None or boundary_skip.full_is_dummy:
+            dec_input_ids: torch.Tensor | None
+            dec_inputs_embeds: torch.Tensor | None
             if boundary_skip.full_is_dummy:
                 dec_positions = positions.new_zeros(1)
                 if (
