@@ -239,6 +239,7 @@ fn ready_message(status: &str) -> ReadyMessage {
         local: Some(true),
         headless: Some(true),
         parallel_config_hash: None,
+        coord_store_port: None,
     }
 }
 
@@ -765,6 +766,88 @@ async fn coordinator_handshake_includes_engine_control_addresses() {
     ports.dedup();
     assert_eq!(ports.len(), 5);
     assert!(!ports.contains(&0));
+    assert_eq!(rendezvous.coord_store_port, None);
+
+    client.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn coordinator_handshake_broadcasts_rank0_coord_store_port_when_rank1_joins_first() {
+    init_tracing();
+    let ipc = IpcNamespace::new().unwrap();
+    let rank0_coord_port = 43210u16;
+
+    // Launch rank 1 first (before rank 0) to verify the frontend defers rank 1's
+    // INIT until rank 0 reports its kernel-bound coordination TCPStore port.
+    let (init1_tx, init1_rx) = oneshot::channel();
+    let (shutdown1_tx, shutdown1_rx) = oneshot::channel();
+    let handshake1 = ipc.handshake_endpoint();
+    let engine1_task = tokio::spawn(async move {
+        let sockets = crate::mock_engine::connect_to_frontend(
+            handshake1,
+            &[0x01, 0x00],
+            MockEngineConfig {
+                local: true,
+                headless: true,
+                coord_store_port: None,
+                ..MockEngineConfig::default()
+            },
+        )
+        .await
+        .expect("connect mock engine rank 1");
+        let _ = init1_tx.send(sockets.init.clone());
+        let _ = shutdown1_rx.await;
+    });
+
+    let (init0_tx, init0_rx) = oneshot::channel();
+    let (shutdown0_tx, shutdown0_rx) = oneshot::channel();
+    let handshake0 = ipc.handshake_endpoint();
+    let engine0_task = tokio::spawn(async move {
+        // Delay rank 0 slightly so rank 1's HELLO reaches the router first.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let sockets = crate::mock_engine::connect_to_frontend(
+            handshake0,
+            &[0x00, 0x00],
+            MockEngineConfig {
+                local: true,
+                headless: true,
+                coord_store_port: Some(rank0_coord_port),
+                ..MockEngineConfig::default()
+            },
+        )
+        .await
+        .expect("connect mock engine rank 0");
+        let _ = init0_tx.send(sockets.init.clone());
+        let _ = shutdown0_rx.await;
+    });
+
+    let client = connect_client_with_ipc(
+        handshake_test_config(
+            ipc.handshake_endpoint(),
+            2,
+            "test-model",
+            Duration::from_secs(5),
+            0,
+            Some(CoordinatorMode::InProc),
+        ),
+        &ipc,
+    )
+    .await;
+
+    let init0 = init0_rx.await.unwrap();
+    let init1 = init1_rx.await.unwrap();
+    let _ = shutdown0_tx.send(());
+    let _ = shutdown1_tx.send(());
+    engine0_task.await.unwrap();
+    engine1_task.await.unwrap();
+
+    assert_eq!(init0.parallel_config, init1.parallel_config);
+    let rendezvous = init1
+        .parallel_config
+        .data_parallel_rendezvous
+        .as_ref()
+        .expect("coordinated DP sends the DP rendezvous");
+    assert_eq!(rendezvous.coord_store_port, Some(rank0_coord_port));
 
     client.shutdown().await.unwrap();
 }

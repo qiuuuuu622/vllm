@@ -1488,6 +1488,10 @@ class EngineCoreProc(EngineCore):
             self.tensor_ipc_receiver = TensorIpcReceiver(tensor_queue)
             logger.info("Using tensor IPC queue for multimodal tensor sharing")
 
+        # Rank-0 coordination TCPStore retained when adopted by the frontend
+        # (e.g. vllm-rs) so DP group ports are exchanged at bind time.
+        self._coord_store: object | None = None
+
         with self._perform_handshakes(
             handshake_address,
             identity,
@@ -1653,6 +1657,36 @@ class EngineCoreProc(EngineCore):
         # Update config which may have changed from the handshake
         vllm_config.__post_init__()
 
+    @staticmethod
+    def _maybe_create_rank0_coord_store(
+        parallel_config: ParallelConfig | None,
+    ) -> object | None:
+        """Bind a port-0 coordination TCPStore on DP rank 0 before HELLO.
+
+        Allows frontends without an embedded PyTorch TCPStore (such as
+        ``vllm-rs``) to broadcast rank 0's live store port to all DP ranks
+        during handshake so group ports are picked at bind time with zero
+        TOCTOU window.
+        """
+        if (
+            parallel_config is None
+            or parallel_config.data_parallel_size <= 1
+            or parallel_config.data_parallel_rank != 0
+            or parallel_config._coord_store_port
+            or parallel_config.enable_elastic_ep
+            or parallel_config.distributed_executor_backend == "external_launcher"
+        ):
+            return None
+        from vllm.distributed.utils import create_tcp_store
+
+        return create_tcp_store(
+            parallel_config.data_parallel_master_ip,
+            0,
+            is_master=True,
+            world_size=-1,
+            wait_for_workers=False,
+        )
+
     @contextmanager
     def _perform_handshake(
         self,
@@ -1672,10 +1706,36 @@ class EngineCoreProc(EngineCore):
             linger=5000,
             bind=False,
         ) as handshake_socket:
-            # Register engine with front-end.
-            addresses = self.startup_handshake(
-                handshake_socket, local_client, headless, parallel_config_to_update
+            rank0_coord_store = self._maybe_create_rank0_coord_store(
+                parallel_config_to_update
             )
+            coord_store_port = (
+                int(getattr(rank0_coord_store, "port", 0))
+                if rank0_coord_store is not None
+                else None
+            )
+            # Register engine with front-end.
+            if coord_store_port:
+                addresses = self.startup_handshake(
+                    handshake_socket,
+                    local_client,
+                    headless,
+                    parallel_config_to_update,
+                    coord_store_port=coord_store_port,
+                )
+            else:
+                addresses = self.startup_handshake(
+                    handshake_socket, local_client, headless, parallel_config_to_update
+                )
+            if rank0_coord_store is not None:
+                if (
+                    parallel_config_to_update is not None
+                    and parallel_config_to_update._coord_store_port == coord_store_port
+                ):
+                    self._coord_store = rank0_coord_store
+                else:
+                    # Frontend supplied its own store or did not adopt ours.
+                    rank0_coord_store = None
             yield addresses
 
             # Send ready message.
@@ -1708,17 +1768,17 @@ class EngineCoreProc(EngineCore):
         local_client: bool,
         headless: bool,
         parallel_config: ParallelConfig | None = None,
+        coord_store_port: int | None = None,
     ) -> EngineZmqAddresses:
         # Send registration message.
-        handshake_socket.send(
-            msgspec.msgpack.encode(
-                {
-                    "status": "HELLO",
-                    "local": local_client,
-                    "headless": headless,
-                }
-            )
-        )
+        hello_msg: dict[str, Any] = {
+            "status": "HELLO",
+            "local": local_client,
+            "headless": headless,
+        }
+        if coord_store_port:
+            hello_msg["coord_store_port"] = coord_store_port
+        handshake_socket.send(msgspec.msgpack.encode(hello_msg))
 
         # Receive initialization message.
         logger.debug("Waiting for init message from front-end.")
@@ -2851,6 +2911,7 @@ class DPEngineCoreProc(EngineCoreProc):
         super().shutdown()
         if dp_group := getattr(self, "dp_group", None):
             stateless_destroy_torch_distributed_process_group(dp_group)
+        self._coord_store = None
 
     def _pause_complete(self) -> bool:
         """Two-phase DP-aware pause.
