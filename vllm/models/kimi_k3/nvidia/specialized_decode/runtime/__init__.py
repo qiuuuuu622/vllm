@@ -79,6 +79,20 @@ def specialized_decode_config(vllm_config) -> DecodeConfig | None:
     )
 
 
+def verify_keys(rows, queries, shapes) -> list[tuple[int, int]]:
+    """The (requests, q) keys of the uniform verify steps among the `rows`-token
+    batches: for each verify query length q of `queries` (those above 1, in
+    order), the batches of whole q-token requests that the decode graphs capture
+    (`shapes`: the captured (rows, q) pairs; None: every such batch)."""
+    return [
+        (b // q, q)
+        for q in queries
+        if q > 1
+        for b in rows
+        if b % q == 0 and (shapes is None or (b, q) in shapes)
+    ]
+
+
 def dsa_fi_kernels(vllm_config) -> tuple[str, ...]:
     """The FlashInfer sparse MLA kernels of the DSA layers on a per-tensor FP8 or
     nvfp4_ds_mla cache (none for other models and caches)."""

@@ -192,19 +192,9 @@ class Attention:
         elif kind == "kda":
             mode = lambda b: (1 if b == 1 else 2 if b <= 8 else 0) if tp == 8 else 0
             policies = {b: (pitch, mode(b)) for b in runtime.batches}
-            # Prepare each captured verification width.
-            for q in runtime.queries:
-                if q > 1:
-                    verify = [
-                        b // q
-                        for b in batches
-                        if b % q == 0
-                        and (
-                            runtime.verify_shapes is None
-                            or (b, q) in runtime.verify_shapes
-                        )
-                    ]
-                    policies.update({(b, q): (pitch, int(tp == 8)) for b in verify})
+            # Verify steps: B requests x q tokens, each captured verify width.
+            verify = runtime.verify_keys(batches)
+            policies.update({key: (pitch, int(tp == 8)) for key in verify})
             self.core = PreparedKda(
                 attention, policies, is_conv_state_dim_first(), state_slots=runtime.q
             )
