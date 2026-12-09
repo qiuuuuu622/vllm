@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CPU unit tests for NVFP4 packed row gather & DeepseekV4MoE wiring."""
 
+import itertools
 from types import SimpleNamespace
 
 import pytest
@@ -455,6 +456,7 @@ def test_deepseek_v4_moe_forward_token_parallel_nvfp4_dispatch(
     moe.takes_nvfp4_rows = False
     moe.takes_nvfp4_token_rows = False
     moe._nvfp4_shared_mxfp8 = False
+    moe.token_parallel_row_codec = "nvfp4"
     moe.defers_finalize = lambda _n: False  # type: ignore[method-assign]
 
     moe.take_mxfp8_rows()
@@ -470,7 +472,6 @@ def test_deepseek_v4_moe_forward_token_parallel_nvfp4_dispatch(
         gathered_payload_bytes.append(t.numel() * t.element_size())
         return t
 
-    monkeypatch.setattr(dsv41_model, "nvfp4_gathers_on_ring", lambda x, k, **kw: True)
     monkeypatch.setattr(dsv41_model, "sp_all_gather", fake_sp_all_gather)
 
     x = torch.randn(num_tokens, hidden, dtype=torch.bfloat16)
@@ -500,7 +501,7 @@ def test_deepseek_v4_moe_forward_token_parallel_nvfp4_token_deferred(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """`DeepseekV4MoE` detects `kNvfp4DynamicToken` (SM120 Humming NVFP4 W4A4),
-    packs DynamicGroupToken rows + routing on the DMA ring, and passes
+    packs DynamicGroupToken rows + routing for the gather, and passes
     `QuantizedActivation(..., kNvfp4DynamicToken, scale2=token_scales)` +
     MXFP8 shared input into `forward_unfinalized`."""
     from contextlib import contextmanager
@@ -569,6 +570,7 @@ def test_deepseek_v4_moe_forward_token_parallel_nvfp4_token_deferred(
     moe.takes_nvfp4_rows = False
     moe.takes_nvfp4_token_rows = False
     moe._nvfp4_shared_mxfp8 = False
+    moe.token_parallel_row_codec = "nvfp4"
     moe.defers_finalize = lambda _n: True  # type: ignore[method-assign]
     moe.forward_unfinalized = fake_forward_unfinalized  # type: ignore[method-assign]
 
@@ -580,24 +582,16 @@ def test_deepseek_v4_moe_forward_token_parallel_nvfp4_token_deferred(
     assert gate_up.prequantized_input is True
 
     gathered_payload_bytes: list[int] = []
-    ring_flags: list[bool] = []
-
-    def fake_gathers_on_ring(x, k, *, per_token_scale=False):
-        del x, k
-        ring_flags.append(per_token_scale)
-        return True
 
     def fake_sp_all_gather(t: torch.Tensor) -> torch.Tensor:
         gathered_payload_bytes.append(t.numel() * t.element_size())
         return t
 
-    monkeypatch.setattr(dsv41_model, "nvfp4_gathers_on_ring", fake_gathers_on_ring)
     monkeypatch.setattr(dsv41_model, "sp_all_gather", fake_sp_all_gather)
 
     x = torch.randn(num_tokens, hidden, dtype=torch.bfloat16)
     out = moe.forward_token_parallel(x, num_tokens, input_ids=None)
     assert out == "deferred_output"
-    assert ring_flags == [True]
     assert gathered_payload_bytes == [
         num_tokens * nvfp4_row_gather.row_bytes(hidden, top_k, per_token_scale=True)
     ]
@@ -1066,6 +1060,7 @@ def test_deepseek_v4_moe_forward_token_parallel_nvfp4_zero_copy_toggle(
     moe.takes_nvfp4_rows = False
     moe.takes_nvfp4_token_rows = False
     moe._nvfp4_shared_mxfp8 = False
+    moe.token_parallel_row_codec = "nvfp4"
     moe.defers_finalize = lambda _n: False  # type: ignore[method-assign]
     moe.take_mxfp8_rows()
 
@@ -1075,7 +1070,6 @@ def test_deepseek_v4_moe_forward_token_parallel_nvfp4_zero_copy_toggle(
         gathered_holder.append(t)
         return t
 
-    monkeypatch.setattr(dsv41_model, "nvfp4_gathers_on_ring", lambda *_a, **_kw: True)
     monkeypatch.setattr(dsv41_model, "sp_all_gather", fake_sp_all_gather)
 
     x = torch.randn(num_tokens, hidden, dtype=torch.bfloat16)
@@ -1093,3 +1087,152 @@ def test_deepseek_v4_moe_forward_token_parallel_nvfp4_zero_copy_toggle(
         assert routed_in.data.is_contiguous()
         assert routed_in.scale.is_contiguous()
         assert routed_in.data.data_ptr() != gathered.data_ptr()
+
+
+@pytest.mark.parametrize("codec", ["nvfp4", "bf16"])
+def test_token_parallel_row_codec_ignores_batch_and_transport(
+    codec: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The experts' inputs follow `token_parallel_row_codec` alone. Batch size,
+    DBO, the DMA-ring floor and its calibrated curve choose only the transport,
+    so a token reaches the routed and shared experts with the same values in
+    every batch."""
+    from contextlib import contextmanager
+
+    from vllm.config.kernel import KernelConfig
+    from vllm.distributed import parallel_state
+    from vllm.distributed.device_communicators.pcie_dma_ring import PcieDmaRing
+    from vllm.distributed.device_communicators.pcie_ipc_envelope import StrategyCurve
+    from vllm.distributed.device_communicators.pcie_transport import (
+        PcieCollectiveRouter,
+        TransportContext,
+    )
+    from vllm.model_executor.kernels.linear.mxfp8.b12x import B12xMxfp8LinearKernel
+    from vllm.models.deepseek_v41.nvidia import model as dsv41_model
+    from vllm.v1.worker import ubatching
+
+    # The default is the codec that carried most production prefill tokens.
+    assert KernelConfig().token_parallel_row_codec == "nvfp4"
+    world, hidden, top_k = 4, 256, 6
+    a1_gscale = torch.tensor([32.0], dtype=torch.float32)
+    recorded: dict[str, object] = {}
+
+    class _FakeFront:
+        def takes_given(self, experts) -> bool:
+            return True
+
+        @contextmanager
+        def given(self, topk_weights, topk_ids):
+            yield
+
+    def fake_select_experts(*, hidden_states, **_kw):
+        n = hidden_states.shape[0]
+        return (
+            torch.full((n, top_k), 1.0 / top_k, dtype=torch.float32),
+            torch.arange(top_k, dtype=torch.int32).repeat(n, 1),
+        )
+
+    class _CallableExperts:
+        routed_input_quant_key = kNvfp4Dynamic
+        router = SimpleNamespace(top_k=top_k, select_experts=fake_select_experts)
+        routed_experts = SimpleNamespace(
+            quant_method=SimpleNamespace(
+                moe_quant_config=SimpleNamespace(a1_gscale=a1_gscale)
+            )
+        )
+
+        def __call__(self, *, hidden_states, shared_experts_input, **_kw):
+            recorded["routed"] = hidden_states
+            recorded["shared"] = shared_experts_input
+
+    gate_up = SimpleNamespace(
+        quant_method=SimpleNamespace(kernel=object.__new__(B12xMxfp8LinearKernel)),
+        prequantized_input=False,
+    )
+    moe = object.__new__(dsv41_model.DeepseekV4MoE)
+    torch.nn.Module.__init__(moe)
+    moe.gate_outside_runner = True
+    moe.routing_front = _FakeFront()
+    moe.shared_experts = SimpleNamespace(gate_up_proj=gate_up)
+    moe.experts = _CallableExperts()
+    moe.gate = lambda x: (torch.zeros((x.shape[0], EXPERTS)), None)
+    moe.use_native_mega_moe = False
+    moe.token_parallel_row_codec = codec
+    moe.defers_finalize = lambda _n: False  # type: ignore[method-assign]
+
+    def forward(x, ids, meta=None):
+        # The BF16 gather hands every row to the layer itself.
+        recorded.update(routed=x, shared=None)
+
+    moe.forward = forward  # type: ignore[method-assign]
+    moe.take_mxfp8_rows()
+    assert moe.takes_nvfp4_rows is (codec == "nvfp4")
+    assert gate_up.prequantized_input is (codec == "nvfp4")
+
+    ring = PcieDmaRing.__new__(PcieDmaRing)
+    ring.disabled = False
+    ring.world_size = world
+    ring.device = torch.device("cpu")
+    ring.all_reduce_min_bytes = 0
+    ring.max_numel = (256 << 20) // 2
+    router = PcieCollectiveRouter(world, ring)
+    monkeypatch.setattr(
+        parallel_state,
+        "_TP",
+        SimpleNamespace(
+            world_size=world, device_communicator=SimpleNamespace(pcie=router)
+        ),
+    )
+    monkeypatch.setattr(dsv41_model.envs, "VLLM_MOE_SKIP_PADDING", False)
+    row_bytes: set[int] = set()
+    on_ring: set[bool] = set()
+
+    def fake_sp_all_gather(t: torch.Tensor) -> torch.Tensor:
+        row_bytes.add(t.shape[1] * t.element_size())
+        on_ring.add(router.can_dma_gather(t, TransportContext.current()))
+        return t.repeat(world, 1)
+
+    monkeypatch.setattr(dsv41_model, "sp_all_gather", fake_sp_all_gather)
+
+    # Ring floors and curves around the 6-384 KiB NVFP4 and 16 KiB-1 MiB BF16
+    # gathers below, including an NCCL dip like the calibrated Pro 6000 curve.
+    rings = [
+        (16 << 10, None),
+        (16 << 10, [(16 << 10, "dma_ring"), (40 << 10, "nccl"), (64 << 10, "nccl")]),
+        (4 << 20, None),
+    ]
+    x = torch.randn((512, hidden), dtype=torch.bfloat16)
+    first_token: list[tuple[torch.Tensor, ...]] = []
+    for (min_bytes, curve), dbo, rows in itertools.product(
+        rings, (False, True), (8, 64, 512)
+    ):
+        ring.sharded_min_bytes = min_bytes
+        ring.curves = (
+            {} if curve is None else {"all_gather": StrategyCurve.from_items(curve)}
+        )
+        monkeypatch.setattr(ubatching, "dbo_enabled", lambda _s=None, d=dbo: d)
+        moe.forward_token_parallel(x[:rows], world * rows, input_ids=None)
+
+        routed, shared = recorded["routed"], recorded["shared"]
+        if codec == "nvfp4":
+            assert isinstance(routed, QuantizedActivation)
+            assert routed.quant_key == kNvfp4Dynamic
+            assert isinstance(shared, QuantizedActivation)
+            assert shared.quant_key == kMxfp8Dynamic
+            first_token.append(
+                (routed.data[0], routed.scale[0], shared.data[0], shared.scale[0])
+            )
+        else:
+            assert isinstance(routed, torch.Tensor)
+            assert routed.dtype == torch.bfloat16 and shared is None
+            first_token.append((routed[0],))
+
+    expected_row_bytes = (
+        nvfp4_row_gather.row_bytes(hidden, top_k) if codec == "nvfp4" else 2 * hidden
+    )
+    assert row_bytes == {expected_row_bytes}
+    # Both transports carried the gather, and the token's inputs never changed.
+    assert on_ring == {False, True}
+    for values in first_token[1:]:
+        for got, want in zip(values, first_token[0], strict=True):
+            assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))

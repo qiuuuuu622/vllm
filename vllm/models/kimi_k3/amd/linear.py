@@ -67,6 +67,7 @@ from vllm.model_executor.models.interfaces import (
     IsHybrid,
     MixtureOfExperts,
     SupportsPP,
+    SupportsReplaySSM,
 )
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
@@ -526,6 +527,8 @@ class KimiMoE(nn.Module):
         )
         self._akr_moe = self.use_latent_moe and akr_moe.setup(self, config)
         self._akr_state = None
+        self._akr_stock_router = False
+        self._akr_stock_down_quant = False
         moe_parallel = self.experts.moe_config.moe_parallel_config
         if (
             isinstance(self.routed_expert_down_proj, KimiRoutedInputLinear)
@@ -597,19 +600,30 @@ class KimiMoE(nn.Module):
         # Above 4096 tokens the GEMMs are compute-bound and the merged GEMM's fp32
         # output round trip makes it slower. When shared experts run on the aux
         # stream, their gate_up already overlaps the router and latent GEMMs.
-        routed_input: torch.Tensor
+        routed_input: torch.Tensor | QuantizedActivation
         shared_input: torch.Tensor | QuantizedActivation | None
+        precomputed_routing: tuple[torch.Tensor, torch.Tensor] | None = None
         if num_tokens > 4096 or (
             not envs.VLLM_DISABLE_SHARED_EXPERTS_STREAM
             and num_tokens <= envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD
         ):
-            router_logits, _ = self.gate(hidden_states)
+            precomputed_routing = akr_moe.route_stock_experts(self, hidden_states)
+            if precomputed_routing is None:
+                router_logits, _ = self.gate(hidden_states)
+            else:
+                # Skipped by MoERunner._apply_quant_method when given_routing
+                # supplies (topk_weights, topk_ids); avoid a dummy [M, E] alloc.
+                router_logits = hidden_states
             if runner.should_defer_routed_input_projection(hidden_states):
                 routed_input, shared_input = hidden_states, hidden_states
             else:
-                routed_input, shared_input = runner.apply_routed_input_transform(
-                    hidden_states
-                )
+                prequant = akr_moe.down_quant_stock_experts(self, hidden_states)
+                if prequant is not None:
+                    routed_input, shared_input = prequant, hidden_states
+                else:
+                    routed_input, shared_input = runner.apply_routed_input_transform(
+                        hidden_states
+                    )
         else:
             from aiter.ops.triton.moe.moe_situ_epilogue import moe_situ_epilogue
 
@@ -624,6 +638,12 @@ class KimiMoE(nn.Module):
                 situ_beta=act.beta,
                 situ_linear_beta=act.linear_beta,
             )
+        if precomputed_routing is not None:
+            with runner.given_routing(*precomputed_routing):
+                return cast(
+                    tuple[torch.Tensor, torch.Tensor],
+                    runner._forward_impl(routed_input, router_logits, shared_input),
+                )
         return cast(
             tuple[torch.Tensor, torch.Tensor],
             runner._forward_impl(routed_input, router_logits, shared_input),
@@ -636,8 +656,11 @@ class KimiMoE(nn.Module):
             akr_moe.SLOT_FOLD_MAX_M,
             MERGED_FRONT_FLYDSL_MAX_TOKENS,
             envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD,
+            akr_moe.router_max_rows(self),
         ]
-        return tuple(p for p in pts if p > 0)
+        if getattr(self, "_akr_stock_down_quant", False):
+            pts.extend((256, akr_moe.down_quant_max_rows(self)))
+        return tuple(dict.fromkeys(p for p in pts if p > 0))
 
     def cudagraph_pre_capture_key(self) -> str:
         return "kimi_k3_akr_moe"
@@ -647,7 +670,11 @@ class KimiMoE(nn.Module):
         num_tokens: int,
         attn_metadata: Mapping[str, Any] | None,
     ) -> None:
-        if self._akr_state is not None:
+        if (
+            self._akr_state is not None
+            or getattr(self, "_akr_stock_router", False)
+            or getattr(self, "_akr_stock_down_quant", False)
+        ):
             akr_moe.prewarm_for_tokens(self, num_tokens)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -659,6 +686,29 @@ class KimiMoE(nn.Module):
             runner = cast(ROCmLatentMoERunner, self.experts)
             final_hidden_states = runner.forward_merged_front(hidden_states)
             return final_hidden_states.view(num_tokens, hidden_size)
+        if not torch.compiler.is_compiling() and isinstance(
+            self.experts, ROCmLatentMoERunner
+        ):
+            runner = self.experts
+            routed = akr_moe.route_stock_experts(self, hidden_states)
+            prequant = akr_moe.down_quant_stock_experts(self, hidden_states)
+            if routed is not None or prequant is not None:
+                runner_kwargs: dict[str, Any] = {
+                    "hidden_states": prequant
+                    if prequant is not None
+                    else hidden_states,
+                    "router_logits": hidden_states
+                    if routed is not None
+                    else self.gate(hidden_states)[0],
+                }
+                if prequant is not None:
+                    runner_kwargs["shared_experts_input"] = hidden_states
+                if routed is not None:
+                    with runner.given_routing(*routed):
+                        final_hidden_states = runner(**runner_kwargs)
+                else:
+                    final_hidden_states = runner(**runner_kwargs)
+                return final_hidden_states.view(num_tokens, hidden_size)
         router_logits, _ = self.gate(hidden_states)
         final_hidden_states = self.experts(
             hidden_states=hidden_states, router_logits=router_logits
@@ -1545,6 +1595,7 @@ class KimiLinearForCausalLM(
     SupportsPP,
     MixtureOfExperts,
     IsHybrid,
+    SupportsReplaySSM,
     SpecializedDecodeMixin,
     GQADraftKVCacheGrouping,
 ):
@@ -1668,6 +1719,10 @@ class KimiLinearForCausalLM(
             )
         ok_moe = [m for m in moes if akr_moe.prepare(m)]
         n_tail = sum(m.experts._akr_tail is not None for m in moes)
+        stock_router_moes = [m for m in moes if getattr(m, "_akr_stock_router", False)]
+        stock_down_quant_moes = [
+            m for m in moes if getattr(m, "_akr_stock_down_quant", False)
+        ]
         fused_ar = attnres and akr_runtime.attnres_comm is not None
         if fused_ar:
             prev = False
@@ -1705,23 +1760,42 @@ class KimiLinearForCausalLM(
             akr_kda.warm_up(
                 kda_layer, 1 + (spec.num_speculative_tokens if spec is not None else 0)
             )
-        if ok_moe:
-            akr_moe.prewarm_capture_stream(ok_moe[0])
+        prewarm_moe = (
+            ok_moe[0]
+            if ok_moe
+            else (
+                stock_router_moes[0]
+                if stock_router_moes
+                else (stock_down_quant_moes[0] if stock_down_quant_moes else None)
+            )
+        )
+        if prewarm_moe is not None:
+            akr_moe.prewarm_capture_stream(prewarm_moe)
             akr_runtime.register_stream_workspaces(akr_moe.swap_stream_workspaces)
             akr_runtime.register_prewarm(
-                lambda m=ok_moe[0]: akr_moe.prewarm_capture_stream(m)
+                lambda m=prewarm_moe: akr_moe.prewarm_capture_stream(m)
             )
         tail_moe = next((m for m in moes if m.experts._akr_tail is not None), None)
         if tail_moe is not None:
             akr_moe.warm_tail(tail_moe)
-        if fused_ar or ok_moe:
+        if fused_ar or prewarm_moe is not None:
             akr_runtime.install_capture_hook()
-        if fused_ar or ok_moe or n_tail:
+        if fused_ar or ok_moe or n_tail or stock_router_moes or stock_down_quant_moes:
             logger.info(
-                "amd_kernels kdamoe: moe chain on %d/%d MoE layers, latent tail "
-                "kernel on %d layers, fused all-reduce + AttnRes %s",
+                "amd_kernels kdamoe: moe chain on %d/%d MoE layers, stock fused "
+                "router on %d layers (max %d rows), stock prequant down_proj on %d "
+                "layers (max %d rows), latent tail kernel on %d layers, "
+                "fused all-reduce + AttnRes %s",
                 len(ok_moe),
                 len(moes),
+                len(stock_router_moes),
+                akr_moe.router_max_rows(stock_router_moes[0])
+                if stock_router_moes
+                else 0,
+                len(stock_down_quant_moes),
+                akr_moe.down_quant_max_rows(stock_down_quant_moes[0])
+                if stock_down_quant_moes
+                else 0,
                 n_tail,
                 "on" if fused_ar else "off",
             )

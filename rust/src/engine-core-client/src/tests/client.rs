@@ -24,6 +24,7 @@ use zeromq::{DealerSocket, PushSocket, SocketOptions, SubSocket, XPubSocket, Zmq
 
 use crate::metrics::SchedulerStatsRecorder;
 use crate::mock_engine::{MockEngineConfig, default_ready_response, wait_for_endpoint};
+use crate::prompt_block_hasher::PromptBlockHasher;
 use crate::protocol::handshake::{
     EngineCoreReadyResponse, HandshakeInitMessage, HandshakeParallelConfig, PrefixHashConfig,
     ReadyMessage,
@@ -238,6 +239,7 @@ fn ready_message(status: &str) -> ReadyMessage {
         local: Some(true),
         headless: Some(true),
         parallel_config_hash: None,
+        coord_store_port: None,
     }
 }
 
@@ -764,6 +766,88 @@ async fn coordinator_handshake_includes_engine_control_addresses() {
     ports.dedup();
     assert_eq!(ports.len(), 5);
     assert!(!ports.contains(&0));
+    assert_eq!(rendezvous.coord_store_port, None);
+
+    client.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn coordinator_handshake_broadcasts_rank0_coord_store_port_when_rank1_joins_first() {
+    init_tracing();
+    let ipc = IpcNamespace::new().unwrap();
+    let rank0_coord_port = 43210u16;
+
+    // Launch rank 1 first (before rank 0) to verify the frontend defers rank 1's
+    // INIT until rank 0 reports its kernel-bound coordination TCPStore port.
+    let (init1_tx, init1_rx) = oneshot::channel();
+    let (shutdown1_tx, shutdown1_rx) = oneshot::channel();
+    let handshake1 = ipc.handshake_endpoint();
+    let engine1_task = tokio::spawn(async move {
+        let sockets = crate::mock_engine::connect_to_frontend(
+            handshake1,
+            &[0x01, 0x00],
+            MockEngineConfig {
+                local: true,
+                headless: true,
+                coord_store_port: None,
+                ..MockEngineConfig::default()
+            },
+        )
+        .await
+        .expect("connect mock engine rank 1");
+        let _ = init1_tx.send(sockets.init.clone());
+        let _ = shutdown1_rx.await;
+    });
+
+    let (init0_tx, init0_rx) = oneshot::channel();
+    let (shutdown0_tx, shutdown0_rx) = oneshot::channel();
+    let handshake0 = ipc.handshake_endpoint();
+    let engine0_task = tokio::spawn(async move {
+        // Delay rank 0 slightly so rank 1's HELLO reaches the router first.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let sockets = crate::mock_engine::connect_to_frontend(
+            handshake0,
+            &[0x00, 0x00],
+            MockEngineConfig {
+                local: true,
+                headless: true,
+                coord_store_port: Some(rank0_coord_port),
+                ..MockEngineConfig::default()
+            },
+        )
+        .await
+        .expect("connect mock engine rank 0");
+        let _ = init0_tx.send(sockets.init.clone());
+        let _ = shutdown0_rx.await;
+    });
+
+    let client = connect_client_with_ipc(
+        handshake_test_config(
+            ipc.handshake_endpoint(),
+            2,
+            "test-model",
+            Duration::from_secs(5),
+            0,
+            Some(CoordinatorMode::InProc),
+        ),
+        &ipc,
+    )
+    .await;
+
+    let init0 = init0_rx.await.unwrap();
+    let init1 = init1_rx.await.unwrap();
+    let _ = shutdown0_tx.send(());
+    let _ = shutdown1_tx.send(());
+    engine0_task.await.unwrap();
+    engine1_task.await.unwrap();
+
+    assert_eq!(init0.parallel_config, init1.parallel_config);
+    let rendezvous = init1
+        .parallel_config
+        .data_parallel_rendezvous
+        .as_ref()
+        .expect("coordinated DP sends the DP rendezvous");
+    assert_eq!(rendezvous.coord_store_port, Some(rank0_coord_port));
 
     client.shutdown().await.unwrap();
 }
@@ -2655,20 +2739,26 @@ async fn client_offloads_long_prompt_xxhash_cbor_block_hashes() {
     init_tracing();
     let ipc = IpcNamespace::new().unwrap();
     let handshake_address = ipc.handshake_endpoint();
-    let ready_response = EngineCoreReadyResponse {
-        prefix_hash_config: Some(PrefixHashConfig {
-            hash_algo: "xxhash_cbor".to_string(),
-            hash_block_size: 16,
-            none_hash: BlockHash(hex::decode("a4e364baa0791a6f63bbf917db9b700d").unwrap()),
-            num_lookahead_tokens: 0,
-        }),
-        ..default_ready_response()
+    let prefix_hash_config = PrefixHashConfig {
+        hash_algo: "xxhash_cbor".to_string(),
+        hash_block_size: 16,
+        none_hash: BlockHash(hex::decode("a4e364baa0791a6f63bbf917db9b700d").unwrap()),
+        num_lookahead_tokens: 0,
     };
     let long_tokens: Vec<u32> = (0..8208u32).map(|i| (i * 131 + 7) % 151_936).collect();
     let request = EngineCoreRequest {
         prompt_token_ids: Some(long_tokens.into()),
         block_hashes: None,
         ..sample_request()
+    };
+    // What the hasher computes, which its own tests check against the engine.
+    let expected_hashes = PromptBlockHasher::new(&prefix_hash_config)
+        .unwrap()
+        .hash_request(&request)
+        .unwrap();
+    let ready_response = EngineCoreReadyResponse {
+        prefix_hash_config: Some(prefix_hash_config),
+        ..default_ready_response()
     };
 
     let (shutdown_tx, engine_task) = spawn_mock_engine_task_with_ready(
@@ -2681,14 +2771,7 @@ async fn client_offloads_long_prompt_xxhash_cbor_block_hashes() {
                 let request: EngineCoreRequest = rmp_serde::from_slice(&add[1]).unwrap();
                 let hashes = request.block_hashes.expect("long prompt block hashes");
                 assert_eq!(hashes.len(), 513);
-                assert_eq!(
-                    hex::encode(&hashes[0].0),
-                    "77976c97938ff95d7032d0f74707c396"
-                );
-                assert_eq!(
-                    hex::encode(&hashes[512].0),
-                    "823a5e59ff29e97e1e6e221a807af4f1"
-                );
+                assert_eq!(hashes, expected_hashes);
 
                 send_outputs(
                     push,

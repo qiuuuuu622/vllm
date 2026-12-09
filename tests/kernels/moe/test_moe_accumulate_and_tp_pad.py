@@ -1168,9 +1168,6 @@ def test_dsv41_forward_token_parallel_nvfp4_padded_skips_f_pad(
 
         # Simulate TP all-gather returning `padded_m` rows (tp_size copies).
         monkeypatch.setattr(
-            dsv41_model, "nvfp4_gathers_on_ring", lambda _x, _k, **_kw: True
-        )
-        monkeypatch.setattr(
             dsv41_model, "sp_all_gather", lambda t: t.repeat(tp_size, 1).contiguous()
         )
         monkeypatch.setattr(dsv41_model.envs, "VLLM_MOE_SKIP_PADDING", False)

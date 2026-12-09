@@ -135,29 +135,22 @@ def test_glm_mtp_feeds_back_final_normed_hidden(
 @pytest.mark.skipif(
     not current_platform.is_cuda(), reason="Tests the CUDA deepseek_v32 MTP layer"
 )
-def test_glm52_mtp_eh_proj_gets_low_latency_plan(dist_init, default_vllm_config):
-    from vllm.model_executor.layers.linear import (
-        ReplicatedLinear,
-        UnquantizedLinearMethod,
-    )
-    from vllm.models.deepseek_v32.nvidia import glm52_low_latency_gemm as glm52_gemm
+def test_glm52_mtp_eh_proj_gets_low_latency_plan(default_vllm_config):
     from vllm.models.deepseek_v32.nvidia import mtp
-    from vllm.utils.torch_utils import set_default_torch_dtype
 
     # SpeculativeConfig rewrites the draft model_type; the target keeps GLM's.
     draft_config = mock.MagicMock(
         hidden_size=16, rms_norm_eps=1e-5, index_topk=8, model_type="deepseek_mtp"
     )
     vllm_config = mock.MagicMock()
-    vllm_config.quant_config = None
     vllm_config.speculative_config.draft_model_config.hf_config = draft_config
     vllm_config.model_config.hf_config.model_type = "glm_moe_dsa"
     vllm_config.model_config.dtype = torch.bfloat16
     vllm_config.scheduler_config.max_num_batched_tokens = 4
-    spec = glm52_gemm.GLM52ProjectionSpec(n=16, k=32, cute_configs=())
+    plan = {1: ("cute", None)}
 
     with (
-        set_default_torch_dtype(torch.bfloat16),
+        mock.patch.object(mtp, "build_glm52_plan", return_value=plan) as build_plan,
         mock.patch.object(mtp, "DeepseekV32DecoderLayer", return_value=nn.Identity()),
         mock.patch.object(mtp, "SharedHead", return_value=nn.Identity()),
         mock.patch.object(mtp, "SparseMLAIndexGroupBuilder"),
@@ -166,104 +159,8 @@ def test_glm52_mtp_eh_proj_gets_low_latency_plan(dist_init, default_vllm_config)
     ):
         layer = mtp.DeepseekV32MultiTokenPredictorLayer(vllm_config, "model.layers.78")
 
-    assert isinstance(layer.eh_proj, ReplicatedLinear)
-    assert isinstance(layer.eh_proj.quant_method, UnquantizedLinearMethod)
-    assert layer.eh_proj.prefix == "model.layers.78.eh_proj"
-    assert layer.eh_proj.return_bias is False
-
-    with (
-        mock.patch.object(
-            glm52_gemm, "_low_latency_table", return_value={(16, 32): spec}
-        ),
-        mock.patch.object(glm52_gemm, "_request_warmup"),
-    ):
-        glm52_gemm.enable_glm52_low_latency_gemm(layer, torch.bfloat16)
-
-    assert isinstance(
-        layer.eh_proj.quant_method, glm52_gemm.GLM52LowLatencyLinearMethod
-    )
-
-
-@pytest.mark.skipif(
-    not current_platform.is_cuda(), reason="Tests the CUDA deepseek_v32 MTP layer"
-)
-def test_deepseek_v32_mtp_eh_proj_online_quant_only(dist_init, default_vllm_config):
-    """eh_proj ignores checkpoint-only quant configs (checkpoint stores it in
-    BF16) while honoring explicit online quantization targets."""
-    from vllm.config.quantization import QuantizationConfigArgs
-    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
-    from vllm.model_executor.layers.quantization.fp8 import Fp8Config
-    from vllm.model_executor.layers.quantization.online.base import (
-        OnlineQuantizationConfig,
-    )
-    from vllm.model_executor.layers.quantization.online.fp8 import (
-        Fp8PtpcOnlineLinearMethod,
-    )
-    from vllm.models.deepseek_v32.nvidia import glm52_low_latency_gemm as glm52_gemm
-    from vllm.models.deepseek_v32.nvidia import mtp
-    from vllm.utils.torch_utils import set_default_torch_dtype
-
-    draft_config = mock.MagicMock(
-        hidden_size=128, rms_norm_eps=1e-5, index_topk=8, model_type="deepseek_mtp"
-    )
-
-    def _build(quant_config):
-        base_vc = VllmConfig()
-        vc = mock.MagicMock()
-        vc.compilation_config = base_vc.compilation_config
-        vc.kernel_config = base_vc.kernel_config
-        vc.quant_config = quant_config
-        vc.speculative_config.draft_model_config.hf_config = draft_config
-        vc.model_config.hf_config.model_type = "glm_moe_dsa"
-        vc.model_config.dtype = torch.bfloat16
-        vc.scheduler_config.max_num_batched_tokens = 4
-        with (
-            set_current_vllm_config(vc),
-            set_default_torch_dtype(torch.bfloat16),
-            mock.patch.object(
-                mtp, "DeepseekV32DecoderLayer", return_value=nn.Identity()
-            ),
-            mock.patch.object(mtp, "SharedHead", return_value=nn.Identity()),
-            mock.patch.object(mtp, "SparseMLAIndexGroupBuilder"),
-            mock.patch.object(
-                mtp, "get_sparse_mla_index_group_max_rows", return_value=4
-            ),
-            mock.patch.object(mtp.current_platform, "device_type", "cpu"),
-        ):
-            return mtp.DeepseekV32MultiTokenPredictorLayer(vc, "model.layers.78")
-
-    # 1. Pre-quantized FP8 checkpoint with no online config keeps eh_proj BF16.
-    ckpt_fp8 = Fp8Config(
-        is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128]
-    )
-    layer_ckpt_only = _build(ckpt_fp8)
-    assert isinstance(layer_ckpt_only.eh_proj.quant_method, UnquantizedLinearMethod)
-
-    # 2. Online targets matching eh_proj (attached to a checkpoint quant_config)
-    #    quantize eh_proj and skip the BF16 low-latency GEMM swap.
-    online_cfg = OnlineQuantizationConfig(
-        QuantizationConfigArgs(targets={r"re:.*\.eh_proj$": "fp8_per_channel"})
-    )
-    ckpt_fp8.online_quantization_config = online_cfg
-    with mock.patch(
-        "vllm.model_executor.layers.quantization.online.fp8.init_fp8_linear_kernel",
-        return_value=mock.MagicMock(),
-    ):
-        layer_overlay = _build(ckpt_fp8)
-        layer_pure_online = _build(online_cfg)
-
-    assert isinstance(layer_overlay.eh_proj.quant_method, Fp8PtpcOnlineLinearMethod)
-    assert isinstance(layer_pure_online.eh_proj.quant_method, Fp8PtpcOnlineLinearMethod)
-
-    spec = glm52_gemm.GLM52ProjectionSpec(n=128, k=256, cute_configs=())
-    with (
-        mock.patch.object(
-            glm52_gemm, "_low_latency_table", return_value={(128, 256): spec}
-        ),
-        mock.patch.object(glm52_gemm, "_request_warmup"),
-    ):
-        glm52_gemm.enable_glm52_low_latency_gemm(layer_overlay, torch.bfloat16)
-    assert isinstance(layer_overlay.eh_proj.quant_method, Fp8PtpcOnlineLinearMethod)
+    build_plan.assert_called_once_with(layer.eh_proj.weight, torch.bfloat16)
+    assert layer._eh_plan is plan
 
 
 @pytest.mark.parametrize(

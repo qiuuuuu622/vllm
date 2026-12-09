@@ -213,10 +213,6 @@ class FlashInferMLASparseSM120Backend(_FlashInferMLASparseBackendBase):
         return "FLASHINFER_MLA_SPARSE_SM120"
 
     @classmethod
-    def uses_standard_mla_cache_layout(cls, kv_cache_dtype: str) -> bool:
-        return kv_cache_dtype not in SM120_PACKED_KV_FORMATS
-
-    @classmethod
     def supports_hisparse(cls) -> bool:
         return False
 
