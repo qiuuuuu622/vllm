@@ -128,6 +128,9 @@ _WARMED_AUX_ROUTER: set[tuple[int, int]] = set()
 _WARMED_STOCK_ROUTER: set[tuple[int | None, int, int]] = set()
 # (device index, stream handle, mt) warmed for bf16_latent_down_mxfp4_quant (stock path)
 _WARMED_STOCK_DOWN_QUANT: set[tuple[int | None, int, int]] = set()
+# (padded_m, model_dim, inter_dim, num_experts, topk) -> whether AITER tuned BF16 FMoE
+# accepts prequantized fp4x2 input without discarding an inline-quant `_f16in` config.
+_STOCK_PREQUANT_ACCEPT: dict[tuple[int, int, int, int, int], bool] = {}
 
 
 def _router_key(moe: Any | None = None) -> tuple[int, int, int]:
@@ -1029,14 +1032,78 @@ def route_stock_experts(
     return topk_weights, topk_ids
 
 
+def _stock_experts_accepts_prequant(moe: Any, m: int) -> bool:
+    """Return False when AITER's tuned BF16 FMoE stage-1 kernel for `m` uses
+    inline BF16 quantization (`_f16in`, e.g. `pad=256` `16x256x256_f16in`).
+
+    Passing prequantized `fp4x2` to an `_f16in` config forces AITER to discard
+    the tuned CSV entry and fall back to an untuned heuristic (`bm=64`).
+    """
+    model_dim = getattr(moe, "moe_hidden_size", None)
+    padded_inter = getattr(moe, "padded_moe_intermediate_size", None)
+    tp_size = getattr(moe, "tp_size", None)
+    gate = getattr(moe, "gate", None)
+    gate_w = getattr(gate, "weight", None)
+    if (
+        not isinstance(model_dim, int)
+        or not isinstance(padded_inter, int)
+        or not isinstance(tp_size, int)
+        or tp_size <= 0
+        or gate_w is None
+        or getattr(gate_w, "ndim", 0) != 2
+    ):
+        return True
+    inter_dim = padded_inter // tp_size
+    num_experts = int(gate_w.shape[0])
+    topk = _topk(moe)
+    try:
+        import aiter.fused_moe as fm
+        from aiter import ActivationType, QuantType, dtypes
+    except ImportError:
+        return True
+    padded_m = int(fm.get_padded_M(m))
+    cache_key = (padded_m, model_dim, inter_dim, num_experts, topk)
+    cached = _STOCK_PREQUANT_ACCEPT.get(cache_key)
+    if cached is not None:
+        return cached
+    try:
+        cfg = fm.get_2stage_cfgs(
+            padded_m,
+            model_dim,
+            inter_dim,
+            num_experts,
+            topk,
+            dtypes.bf16,
+            dtypes.fp4x2,
+            dtypes.fp4x2,
+            QuantType.per_1x32,
+            True,
+            ActivationType.Situv2,
+            False,
+            0,
+            0,
+            True,
+            input_dtype=dtypes.bf16,
+            _has_input_activation_scales=False,
+        )
+    except Exception:
+        return True
+    stage1_kw = getattr(cfg.stage1, "keywords", None) or {}
+    k1 = str(stage1_kw.get("kernelName1") or stage1_kw.get("kernelName") or "")
+    accept = "_f16in" not in k1
+    _STOCK_PREQUANT_ACCEPT[cache_key] = accept
+    return accept
+
+
 def down_quant_stock_experts(moe, x: torch.Tensor) -> QuantizedActivation | None:
     """Run widened `bf16_latent_down_mxfp4_quant` on the stock-experts MoE path
     for `M in [STOCK_DOWN_QUANT_MIN_M, down_quant_max_rows(moe)]` to directly
     produce prequantized MXFP4 activations `(codes fp4x2, scales e8m0)`,
     skipping the unfused BF16 down-projection write and `per_1x32_mx_quant_hip`.
 
-    Returns None when ineligible or unsupported so the caller falls back cleanly
-    to stock `routed_input_transform(x)` (BF16).
+    Returns None when ineligible, unsupported, or when AITER's tuned FMoE stage-1
+    kernel for `M` is an inline-quant `_f16in` kernel so the caller falls back
+    cleanly to stock `routed_input_transform(x)` (BF16).
     """
     if not getattr(moe, "_akr_stock_down_quant", False) or not akr_switch.on(
         "DOWN_QUANT"
@@ -1047,6 +1114,8 @@ def down_quant_stock_experts(moe, x: torch.Tensor) -> QuantizedActivation | None
     m = x.shape[0]
     cap = down_quant_max_rows(moe)
     if not STOCK_DOWN_QUANT_MIN_M <= m <= cap:
+        return None
+    if not _stock_experts_accepts_prequant(moe, m):
         return None
     runner = moe.experts
     if getattr(runner, "_expected_routed_input_quant_key", None) != kMxfp4Dynamic:

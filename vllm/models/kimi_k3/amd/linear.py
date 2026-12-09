@@ -658,7 +658,7 @@ class KimiMoE(nn.Module):
             akr_moe.router_max_rows(self),
         ]
         if getattr(self, "_akr_stock_down_quant", False):
-            pts.append(akr_moe.down_quant_max_rows(self))
+            pts.extend((256, akr_moe.down_quant_max_rows(self)))
         return tuple(dict.fromkeys(p for p in pts if p > 0))
 
     def cudagraph_pre_capture_key(self) -> str:

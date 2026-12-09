@@ -856,3 +856,48 @@ def test_akr_draft_mlp_chunking_and_ctx_graph_clamping(
     assert torch.all(spec.hidden_states[:320] == 2.0)
     # Graph combine must NOT overwrite eagerly combined rows [320:350].
     assert torch.all(spec.hidden_states[320:350] == 1.0)
+
+
+def test_down_quant_skips_f16in_tuned_fmoe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When AITER's tuned BF16 FMoE stage-1 kernel uses inline quantization
+    (`_f16in`, e.g. pad=256 `16x256x256_f16in`), `_stock_experts_accepts_prequant`
+    must return False so `down_quant_stock_experts` stays on BF16 instead of
+    forcing AITER onto an untuned `bm=64` fallback."""
+    akr_moe._STOCK_PREQUANT_ACCEPT.clear()
+
+    def _fake_padded_m(m: int) -> int:
+        return 256 if m <= 256 else 512
+
+    def _fake_get_2stage_cfgs(pm: int, *_args: Any, **_kwargs: Any) -> Any:
+        k1 = (
+            "flydsl_mxmoe_g1_a4w4_16x256x256_f16in_hpf_nt_situv2_xcd2"
+            if pm == 256
+            else "flydsl_mxmoe_g1_a4w4_32x128x256_nt_situv2_xcd2"
+        )
+        return SimpleNamespace(stage1=SimpleNamespace(keywords={"kernelName1": k1}))
+
+    fake_aiter = ModuleType("aiter")
+    fake_aiter.ActivationType = SimpleNamespace(Situv2="situv2")  # type: ignore[attr-defined]
+    fake_aiter.QuantType = SimpleNamespace(per_1x32="per_1x32")  # type: ignore[attr-defined]
+    fake_aiter.dtypes = SimpleNamespace(bf16="bf16", fp4x2="fp4x2")  # type: ignore[attr-defined]
+    fake_fm = ModuleType("aiter.fused_moe")
+    fake_fm.get_padded_M = _fake_padded_m  # type: ignore[attr-defined]
+    fake_fm.get_2stage_cfgs = _fake_get_2stage_cfgs  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "aiter", fake_aiter)
+    monkeypatch.setitem(sys.modules, "aiter.fused_moe", fake_fm)
+
+    moe = SimpleNamespace(
+        moe_hidden_size=3584,
+        padded_moe_intermediate_size=3072,
+        tp_size=8,
+        top_k=16,
+        gate=SimpleNamespace(weight=torch.empty(896, 7168)),
+    )
+    assert akr_moe._stock_experts_accepts_prequant(moe, 160) is False
+    assert akr_moe._stock_experts_accepts_prequant(moe, 240) is False
+    assert akr_moe._stock_experts_accepts_prequant(moe, 256) is False
+    assert akr_moe._stock_experts_accepts_prequant(moe, 288) is True
+    assert akr_moe._stock_experts_accepts_prequant(moe, 320) is True
+    akr_moe._STOCK_PREQUANT_ACCEPT.clear()
