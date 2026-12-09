@@ -2241,6 +2241,14 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             hook()
         return receiver()
 
+    @staticmethod
+    def _needs_combine_global_scale(buf: Any) -> bool:
+        return (
+            buf.communication_dtype == "nvfp4"
+            and getattr(buf, "combine_reduction", "fp32")
+            != _NVFP4_LOCAL_PARTIAL_REDUCTION
+        )
+
     def _finalize(
         self,
         output: torch.Tensor,

@@ -455,6 +455,9 @@ if TYPE_CHECKING:
     VLLM_KIMI_K3_ROUTER_OVERLAP_STREAM: bool = False
     VLLM_DCP_MIXED_PREFILL_GATHER: bool = True
     VLLM_SIMPLE_CPU_OFFLOAD_SETTLE_LOAD_STEPS: bool = False
+    VLLM_DP_SETTLE_KV_LOAD_STEPS: bool = False
+    VLLM_DSV41_BOUNDARY_REPLAY_COALESCE_STEPS: int = 1
+    VLLM_DSV41_BOUNDARY_REPLAY_COALESCE_MAX_QUEUE: int = 0
     VLLM_CPU_OFFLOAD_DEPRIORITIZE_SUPERSEDED_SSM: bool = True
 
 
@@ -3055,6 +3058,25 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("VLLM_SIMPLE_CPU_OFFLOAD_SETTLE_LOAD_STEPS", "0").lower()
         in ("true", "1")
     ),
+    # Under DP > 1 lockstep execution, settling a step early whenever any rank
+    # launches async KV loads drains the cluster's async pipeline and stalls
+    # all DP peers on every arrival. Default off for DP > 1; set 1 to re-enable.
+    "VLLM_DP_SETTLE_KV_LOAD_STEPS": lambda: (
+        os.getenv("VLLM_DP_SETTLE_KV_LOAD_STEPS", "0").lower() in ("true", "1")
+    ),
+    # DeepSeek-V4.1 encoder-only Decode boundary-replay coalescing cadence K
+    # (>= 1; 1 disables). Under DP > 1, all ranks align boundary-replay steps
+    # to lockstep `step_counter % K == 0` (immediate when no decode is running),
+    # keeping intermediate steps on pure-decode FULL CUDA graphs while allowing
+    # background NIXL KV loads to continue on every step.
+    "VLLM_DSV41_BOUNDARY_REPLAY_COALESCE_STEPS": lambda: max(
+        1, int(os.getenv("VLLM_DSV41_BOUNDARY_REPLAY_COALESCE_STEPS", "1"))
+    ),
+    # Optional ready-queue high-watermark bypass for boundary-replay coalescing
+    # (0 disables unilateral per-rank escape so DP ranks stay strictly aligned).
+    "VLLM_DSV41_BOUNDARY_REPLAY_COALESCE_MAX_QUEUE": lambda: max(
+        0, int(os.getenv("VLLM_DSV41_BOUNDARY_REPLAY_COALESCE_MAX_QUEUE", "0"))
+    ),
     # Deprioritize superseded ancestor SSM states along single-session chains
     # in SimpleCPUOffloadScheduler to avoid evicting active session tails.
     "VLLM_CPU_OFFLOAD_DEPRIORITIZE_SUPERSEDED_SSM": lambda: (
@@ -3186,6 +3208,9 @@ def compile_factors() -> dict[str, object]:
         "VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES",
         "VLLM_KV_OFFLOAD_MAX_BATCH_DESCRIPTORS",
         "VLLM_SIMPLE_CPU_OFFLOAD_SETTLE_LOAD_STEPS",
+        "VLLM_DP_SETTLE_KV_LOAD_STEPS",
+        "VLLM_DSV41_BOUNDARY_REPLAY_COALESCE_STEPS",
+        "VLLM_DSV41_BOUNDARY_REPLAY_COALESCE_MAX_QUEUE",
         "VLLM_CPU_OFFLOAD_DEPRIORITIZE_SUPERSEDED_SSM",
         "VLLM_ENGINE_READY_TIMEOUT_S",
         "VLLM_RANDOMIZE_DP_DUMMY_INPUTS",

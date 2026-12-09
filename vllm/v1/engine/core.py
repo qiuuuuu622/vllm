@@ -254,11 +254,18 @@ class EngineCore:
         )
         # A connector that settles async KV load steps under async scheduling
         # without PP (P/D decode or SimpleCPUOffload) settles a step that
-        # starts KV loads before scheduling the next one.
+        # starts KV loads before scheduling the next one. Under DP > 1 lockstep,
+        # early per-rank settling drains the cluster's async pipeline whenever
+        # any rank starts a load, stalling all peer GPUs; disable by default
+        # unless VLLM_DP_SETTLE_KV_LOAD_STEPS=1 is explicitly requested.
         kv_transfer_config = vllm_config.kv_transfer_config
+        dp_allows_kv_load_settle = (
+            parallel_config.data_parallel_size == 1 or envs.VLLM_DP_SETTLE_KV_LOAD_STEPS
+        )
         self._settles_kv_load_steps = (
             self.batch_queue_size > 1
             and parallel_config.pipeline_parallel_size == 1
+            and dp_allows_kv_load_settle
             and kv_transfer_config is not None
             and kv_connector is not None
             and kv_connector.settles_kv_load_steps
@@ -298,6 +305,15 @@ class EngineCore:
         scheduler_config = vllm_config.scheduler_config
         self.async_scheduling = scheduler_config.async_scheduling
         self.prefill_schedule_interval = scheduler_config.prefill_schedule_interval
+        is_dsv41_boundary_decode = (
+            getattr(vllm_config, "uses_dsv41_encoder_only_handoff", False) is True
+            and getattr(vllm_config, "is_dsv41_encoder_only_prefill", False) is not True
+        )
+        self._boundary_replay_coalesce_steps = (
+            max(1, envs.VLLM_DSV41_BOUNDARY_REPLAY_COALESCE_STEPS)
+            if is_dsv41_boundary_decode
+            else 1
+        )
         # Steps that scheduled tokens; empty schedule() calls don't count.
         self.num_executed_steps = 0
 
@@ -732,7 +748,12 @@ class EngineCore:
     def _should_throttle_prefills(self) -> bool:
         """Whether to defer prefills this step, to run them every Nth step.
         Overridden by the DP engine core to align across ranks."""
-        interval = self.prefill_schedule_interval
+        coalesce = getattr(self, "_boundary_replay_coalesce_steps", 1)
+        interval = (
+            self.prefill_schedule_interval
+            if self.prefill_schedule_interval > 1
+            else coalesce
+        )
         return interval > 1 and self.num_executed_steps % interval != 0
 
     def step(self) -> tuple[dict[int, EngineCoreOutputs], bool]:
@@ -3034,13 +3055,17 @@ class DPEngineCoreProc(EngineCoreProc):
             self.output_queue.put_nowait((-1, EngineCoreOutputs(scheduler_stats=stats)))
 
     def _should_throttle_prefills(self) -> bool:
-        # Throttle new prefills to cadence-aligned steps for DP balancing.
-        # step_counter is identical across DP ranks. On a fresh wave the
-        # counter is 0, so prefills are admitted immediately after idle.
-        return (
-            self.prefill_schedule_interval > 1
-            and self.step_counter % self.prefill_schedule_interval != 0
+        # Throttle new prefills (and coalesced DSv4.1 boundary replays) to
+        # cadence-aligned steps for DP balancing. step_counter is identical
+        # across DP ranks. On a fresh wave the counter is 0, so prefills are
+        # admitted immediately after idle.
+        coalesce = getattr(self, "_boundary_replay_coalesce_steps", 1)
+        interval = (
+            self.prefill_schedule_interval
+            if self.prefill_schedule_interval > 1
+            else coalesce
         )
+        return interval > 1 and self.step_counter % interval != 0
 
     @fault_tolerant_wrapper
     def run_busy_loop(self):
