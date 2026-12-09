@@ -1279,10 +1279,7 @@ class VllmConfig:
         speculative_config = self.speculative_config
         if (
             speculative_config is None
-            or (
-                not speculative_config.uses_dynamic_speculative_decoding()
-                and speculative_config.draft_confidence_threshold is None
-            )
+            or speculative_config.draft_confidence_threshold is None
             or self.parallel_config.data_parallel_size <= 1
             # Non-MoE DP ranks run as independent engines with no DP
             # collectives, so each rank can pick its own K.
@@ -1290,16 +1287,16 @@ class VllmConfig:
         ):
             return
 
+        # Batch-size dynamic SD schedules (`num_speculative_tokens_per_batch_size`
+        # and `dynamic_speculative_tokens`) are synchronized across DP ranks in
+        # `dp_utils.sync_cudagraph_and_dp_padding`. Confidence-based early exit
+        # still runs an autoregressive GPU loop that can diverge per rank.
         logger.warning_once(
-            "Dynamic speculative decoding is not supported with data "
-            "parallelism for MoE models because data-parallel ranks can select "
-            "different speculative-token counts, causing DP divergence and "
-            "deadlocks. Disabling dynamic draft depth and confidence-based early "
-            "exit; using static num_speculative_tokens=%d.",
-            speculative_config.num_speculative_tokens,
+            "Confidence-based speculative early exit is not supported with "
+            "data parallelism for MoE models because data-parallel ranks can "
+            "stop drafting at different steps, causing DP divergence and "
+            "deadlocks. Disabling draft_confidence_threshold."
         )
-        speculative_config.num_speculative_tokens_per_batch_size = None
-        speculative_config.dynamic_speculative_tokens = False
         speculative_config.draft_confidence_threshold = None
 
     def _normalize_piecewise_cudagraph_mode(
@@ -3908,18 +3905,14 @@ class VllmConfig:
         model_config = self.model_config
         parallel_config = self.parallel_config
 
-        schedule = parallel_config.dbo_schedule
         if self.lora_config is not None:
             unsupported.append("dual batch overlap with LoRA")
         if parallel_config.pipeline_parallel_size > 1:
             unsupported.append("dual batch overlap with pipeline parallelism")
         if parallel_config.prefill_context_parallel_size > 1:
             unsupported.append("dual batch overlap with prefill context parallelism")
-        if model_config is not None and (
-            (model_config.is_multimodal_model and schedule != "all-reduce-overlap")
-            or model_config.is_encoder_decoder
-        ):
-            unsupported.append("dual batch overlap with multimodal models")
+        if model_config is not None and model_config.is_encoder_decoder:
+            unsupported.append("dual batch overlap with encoder-decoder models")
         if (
             model_config is not None
             and model_config.is_hybrid

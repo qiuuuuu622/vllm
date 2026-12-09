@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from typing import Any
+
 import torch.nn as nn
 
 from vllm.config import ModelConfig, ParallelConfig, VllmConfig, replace
@@ -32,11 +34,26 @@ def _resolve_dspark_attention_backend(
     return None
 
 
+def _get_dspark_n_routed_experts(draft_model_config: ModelConfig) -> int | None:
+    for cfg in (
+        getattr(draft_model_config, "hf_config", None),
+        getattr(draft_model_config, "hf_text_config", None),
+    ):
+        if cfg is None:
+            continue
+        for attr in ("dspark_n_routed_experts", "n_routed_experts", "num_experts"):
+            val = getattr(cfg, attr, None)
+            if isinstance(val, int) and val > 0:
+                return val
+    return None
+
+
 def _get_dspark_parallel_config(
     parallel_config: ParallelConfig,
     tensor_parallel_size: int,
     draft_model_config: ModelConfig,
     draft_enable_eplb: bool = True,
+    resolved_draft_num_redundant_experts: int | None = None,
 ) -> ParallelConfig:
     supports_eplb = dspark_draft_supports_eplb(draft_model_config)
     enable_draft_eplb = (
@@ -54,25 +71,85 @@ def _get_dspark_parallel_config(
             "speculative_config.draft_enable_eplb."
         )
 
-    if enable_draft_eplb:
-        return replace(
-            parallel_config,
-            pipeline_parallel_size=1,
-            tensor_parallel_size=tensor_parallel_size,
-            enable_elastic_ep=False,
+    ep_size = (
+        tensor_parallel_size
+        * getattr(parallel_config, "prefill_context_parallel_size", 1)
+        * getattr(parallel_config, "data_parallel_size", 1)
+    )
+    draft_n_routed_experts = _get_dspark_n_routed_experts(draft_model_config)
+    redundant_experts = (
+        0
+        if not enable_draft_eplb
+        else (
+            resolved_draft_num_redundant_experts
+            if resolved_draft_num_redundant_experts is not None
+            else (parallel_config.eplb_config.num_redundant_experts or 0)
         )
+    )
+    disable_draft_ep = bool(
+        getattr(parallel_config, "enable_expert_parallel", False)
+        and ep_size > 1
+        and draft_n_routed_experts is not None
+        and (draft_n_routed_experts + redundant_experts) % ep_size != 0
+    )
 
-    return replace(
-        parallel_config,
-        pipeline_parallel_size=1,
-        tensor_parallel_size=tensor_parallel_size,
-        enable_eplb=False,
-        eplb_config=replace(
+    overrides: dict[str, Any] = {
+        "pipeline_parallel_size": 1,
+        "tensor_parallel_size": tensor_parallel_size,
+        "enable_elastic_ep": False,
+    }
+    # DSpark drafting never microbatches; disable DBO on the draft config so it
+    # does not allocate an unused second RDMA all-to-all handle slot.
+    if hasattr(parallel_config, "enable_dbo"):
+        overrides["enable_dbo"] = False
+    if hasattr(parallel_config, "ubatch_size"):
+        overrides["ubatch_size"] = 1
+    if hasattr(parallel_config, "dbo_schedule"):
+        overrides["dbo_schedule"] = None
+
+    if disable_draft_ep:
+        logger.warning_once(
+            "Disabling expert parallelism for the DSpark draft model because "
+            "its %d routed experts (plus %d redundant) are not divisible by "
+            "EP=%d; replicating draft MoE weights locally per DP rank "
+            "(TP=%d, DP=1, EP=off).",
+            draft_n_routed_experts,
+            redundant_experts,
+            ep_size,
+            tensor_parallel_size,
+        )
+        enable_draft_eplb = False
+        overrides["enable_expert_parallel"] = False
+        if hasattr(parallel_config, "data_parallel_size"):
+            overrides["data_parallel_size"] = 1
+        if hasattr(parallel_config, "data_parallel_size_local"):
+            overrides["data_parallel_size_local"] = 1
+        if hasattr(parallel_config, "data_parallel_rank"):
+            overrides["data_parallel_rank"] = 0
+        if hasattr(parallel_config, "data_parallel_rank_local"):
+            overrides["data_parallel_rank_local"] = 0
+        if hasattr(parallel_config, "data_parallel_external_lb"):
+            overrides["data_parallel_external_lb"] = False
+        if hasattr(parallel_config, "data_parallel_hybrid_lb"):
+            overrides["data_parallel_hybrid_lb"] = False
+        if hasattr(parallel_config, "prefill_context_parallel_size"):
+            overrides["prefill_context_parallel_size"] = 1
+        if (
+            hasattr(parallel_config, "decode_context_parallel_size")
+            and tensor_parallel_size % parallel_config.decode_context_parallel_size != 0
+        ):
+            overrides["decode_context_parallel_size"] = 1
+        if hasattr(parallel_config, "all2all_backend"):
+            overrides["all2all_backend"] = "allgather_reducescatter"
+
+    if not enable_draft_eplb:
+        overrides["enable_eplb"] = False
+        overrides["eplb_config"] = replace(
             parallel_config.eplb_config,
             num_redundant_experts=0,
-        ),
-        enable_elastic_ep=False,
-    )
+        )
+
+    return replace(parallel_config, **overrides)
 
 
 def build_dspark_draft_vllm_config(vllm_config: VllmConfig) -> VllmConfig:
@@ -88,15 +165,19 @@ def build_dspark_draft_vllm_config(vllm_config: VllmConfig) -> VllmConfig:
         vllm_config.attention_config.backend,
     )
 
+    draft_parallel_config = _get_dspark_parallel_config(
+        vllm_config.parallel_config,
+        speculative_config.draft_parallel_config.tensor_parallel_size,
+        draft_model_config,
+        speculative_config.draft_enable_eplb,
+        resolved_draft_num_redundant_experts=(
+            speculative_config.resolved_draft_num_redundant_experts
+        ),
+    )
     draft_vllm_config = speculative_config.apply_draft_overrides(
         replace(
             vllm_config,
-            parallel_config=_get_dspark_parallel_config(
-                vllm_config.parallel_config,
-                speculative_config.draft_parallel_config.tensor_parallel_size,
-                draft_model_config,
-                speculative_config.draft_enable_eplb,
-            ),
+            parallel_config=draft_parallel_config,
             attention_config=replace(
                 vllm_config.attention_config,
                 use_non_causal=dflash_has_any_non_causal(draft_model_config.hf_config),
@@ -124,6 +205,20 @@ def build_dspark_draft_vllm_config(vllm_config: VllmConfig) -> VllmConfig:
     # `auto` on the draft unless `speculative_config.moe_backend` was set
     # explicitly.
     inherited_backend = draft_vllm_config.kernel_config.moe_backend
+    if (
+        speculative_config.moe_backend is None
+        and not draft_vllm_config.parallel_config.enable_expert_parallel
+        and inherited_backend in ("deepgemm_mega", "deepgemm_mega_mxfp4")
+    ):
+        logger.info_once(
+            "DSpark draft disabled EP; falling back from inherited "
+            "moe_backend=%r to auto MoE backend selection.",
+            inherited_backend,
+        )
+        draft_vllm_config.kernel_config = replace(
+            draft_vllm_config.kernel_config, moe_backend="auto"
+        )
+        inherited_backend = "auto"
     if (
         speculative_config.moe_backend is None
         and inherited_backend != "auto"

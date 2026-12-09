@@ -1229,8 +1229,11 @@ class DeepseekV4DecoderLayer(nn.Module):
         previous_aux: torch.Tensor | None = None
         prefetch = self.weight_prefetch
         if prefetch is not None and (
-            # The side stream would stay forked across the attention break.
-            in_piecewise_cudagraph() or not 0 < positions.shape[0] <= prefetch.max_rows
+            # The side stream would stay forked across the attention break or
+            # a DBO microbatch yield inside FFN.
+            in_piecewise_cudagraph()
+            or dbo_enabled()
+            or not 0 < positions.shape[0] <= prefetch.max_rows
         ):
             prefetch = None
         if prefetch is not None:

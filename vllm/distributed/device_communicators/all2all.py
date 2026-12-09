@@ -1528,6 +1528,11 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
 
         return self.handle_cache.get_or_create(cache_kwargs, _create)
 
+    def max_sms_used(self) -> int | None:
+        # FlashInfer RDMA executes dispatch/combine via NIC/GDAKI rather than
+        # persistent SM-bound comm kernels, so DBO does not need to reserve SMs.
+        return 0
+
     def destroy(self) -> None:
         with self.handle_cache._lock:
             handles = list(self.handle_cache._cache.values())

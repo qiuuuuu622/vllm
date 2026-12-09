@@ -244,3 +244,194 @@ def test_runner_marks_only_replicated_draft_caches(monkeypatch, draft_dcp_size):
 
     assert layer_configs["target"].spec.dcp_sharded
     assert layer_configs["draft"].spec.dcp_sharded == (draft_dcp_size == 4)
+
+
+def test_dspark_parallel_config_disables_ep_when_experts_not_divisible_by_ep(
+    monkeypatch,
+):
+    import vllm.utils.flashinfer as fi_utils
+
+    monkeypatch.setattr(fi_utils, "has_flashinfer_rdma_moe_alltoall", lambda: True)
+    # DeepSeek-V4.1: target has 384 routed experts (384 % 24 == 0) while the
+    # DSpark draft has 128 routed experts (128 % 24 != 0).
+    target_parallel = ParallelConfig(
+        tensor_parallel_size=1,
+        data_parallel_size=24,
+        data_parallel_size_local=8,
+        data_parallel_rank=3,
+        data_parallel_rank_local=3,
+        data_parallel_external_lb=True,
+        enable_expert_parallel=True,
+        enable_dbo=True,
+        all2all_backend="flashinfer_rdma",
+        distributed_executor_backend="mp",
+    )
+    draft_model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(
+            model_type="deepseek_v41",
+            n_routed_experts=384,
+            dspark_n_routed_experts=128,
+        ),
+        hf_text_config=SimpleNamespace(
+            model_type="deepseek_v41",
+            n_routed_experts=384,
+            dspark_n_routed_experts=128,
+        ),
+    )
+
+    draft_parallel = _get_dspark_parallel_config(
+        target_parallel,
+        tensor_parallel_size=1,
+        draft_model_config=draft_model_config,  # type: ignore[arg-type]
+        draft_enable_eplb=False,
+    )
+
+    assert not draft_parallel.enable_expert_parallel
+    assert draft_parallel.data_parallel_size == 1
+    assert draft_parallel.data_parallel_size_local == 1
+    assert draft_parallel.data_parallel_rank == 0
+    assert draft_parallel.data_parallel_rank_local == 0
+    assert not draft_parallel.data_parallel_external_lb
+    assert not draft_parallel.enable_eplb
+    assert draft_parallel.eplb_config.num_redundant_experts == 0
+    assert not draft_parallel.enable_dbo
+    assert draft_parallel.ubatch_size == 1
+    assert draft_parallel.all2all_backend == "allgather_reducescatter"
+    # Target config remains intact.
+    assert target_parallel.enable_expert_parallel
+    assert target_parallel.data_parallel_size == 24
+    assert target_parallel.enable_dbo
+    assert target_parallel.all2all_backend == "flashinfer_rdma"
+
+
+def test_dspark_parallel_config_keeps_ep_when_divisible_and_disables_dbo(
+    monkeypatch,
+):
+    import vllm.utils.flashinfer as fi_utils
+
+    monkeypatch.setattr(fi_utils, "has_flashinfer_rdma_moe_alltoall", lambda: True)
+    target_parallel = ParallelConfig(
+        tensor_parallel_size=1,
+        data_parallel_size=8,
+        data_parallel_size_local=8,
+        enable_expert_parallel=True,
+        enable_dbo=True,
+        all2all_backend="flashinfer_rdma",
+        distributed_executor_backend="mp",
+    )
+    draft_model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(
+            model_type="deepseek_v41",
+            n_routed_experts=384,
+            dspark_n_routed_experts=128,
+        ),
+    )
+
+    draft_parallel = _get_dspark_parallel_config(
+        target_parallel,
+        tensor_parallel_size=1,
+        draft_model_config=draft_model_config,  # type: ignore[arg-type]
+        draft_enable_eplb=False,
+    )
+
+    assert draft_parallel.enable_expert_parallel
+    assert draft_parallel.data_parallel_size == 8
+    assert draft_parallel.all2all_backend == "flashinfer_rdma"
+    assert not draft_parallel.enable_dbo
+    assert draft_parallel.ubatch_size == 1
+
+
+def test_dspark_parallel_config_keeps_ep_when_eplb_pads_experts_to_ep(
+    monkeypatch,
+):
+    monkeypatch.setattr(current_platform, "supports_eplb", lambda: True)
+    target_parallel = ParallelConfig(
+        tensor_parallel_size=1,
+        data_parallel_size=24,
+        data_parallel_size_local=8,
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        distributed_executor_backend="mp",
+    )
+    draft_model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(
+            model_type="deepseek_v41",
+            dspark_n_routed_experts=128,
+        ),
+    )
+
+    draft_parallel = _get_dspark_parallel_config(
+        target_parallel,
+        tensor_parallel_size=1,
+        draft_model_config=draft_model_config,  # type: ignore[arg-type]
+        draft_enable_eplb=True,
+        resolved_draft_num_redundant_experts=16,  # 128 + 16 = 144, divisible by 24
+    )
+
+    assert draft_parallel.enable_expert_parallel
+    assert draft_parallel.data_parallel_size == 24
+    assert draft_parallel.enable_eplb
+
+
+def test_dflash_speculator_draft_dp_local_uses_draft_forward_context(monkeypatch):
+    from contextlib import nullcontext
+
+    from vllm.v1.worker.gpu.spec_decode.dflash import speculator as dflash_module
+
+    recorded: list[tuple[object, object]] = []
+
+    def fake_set_forward_context(
+        attn_metadata,
+        vllm_config,
+        *,
+        num_tokens_across_dp=None,
+        **_kwargs,
+    ):
+        recorded.append((vllm_config, num_tokens_across_dp))
+        return nullcontext()
+
+    monkeypatch.setattr(dflash_module, "set_forward_context", fake_set_forward_context)
+
+    spec = object.__new__(DFlashSpeculator)
+    spec.dp_size = 24
+    spec.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            enable_expert_parallel=True, data_parallel_size=24
+        )
+    )
+    spec._draft_vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            enable_expert_parallel=False, data_parallel_size=1
+        )
+    )
+    spec.input_buffers = SimpleNamespace(
+        input_ids=torch.zeros(8, dtype=torch.int32),
+        positions=torch.zeros(8, dtype=torch.int64),
+        is_padding=torch.zeros(8, dtype=torch.bool),
+    )
+    spec.model = lambda **_kw: torch.zeros(4, 16)
+
+    assert spec._is_draft_dp_local()
+    out = spec._run_model(
+        num_tokens=4,
+        attn_metadata=None,
+        slot_mappings=None,
+        num_tokens_across_dp=torch.full((24,), 4, dtype=torch.int32),
+    )
+    assert out.shape == (4, 16)
+    assert recorded == [(spec._draft_vllm_config, None)]
+
+
+def test_eplb_controller_skips_draft_when_draft_parallel_disables_eplb():
+    from vllm.v1.worker.gpu.eplb_utils import EPLBController
+
+    ctrl = EPLBController(SimpleNamespace(enable_eplb=True), torch.device("cpu"))
+    spec = SimpleNamespace(
+        model=object(),
+        _draft_vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(enable_eplb=False)
+        ),
+    )
+    assert not ctrl.maybe_register_speculator(
+        spec, SimpleNamespace(draft_enable_eplb=True), load_dummy_weights=False
+    )

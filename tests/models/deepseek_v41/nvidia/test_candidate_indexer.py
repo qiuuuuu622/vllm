@@ -74,7 +74,7 @@ def test_candidate_indexer_default_respects_support_and_override(options, expect
 
 
 def test_candidate_indexer_microbatching_respects_model_runner_validation():
-    """Text-only mode retains the multimodal architecture's microbatching limit."""
+    """Decoder-only multimodal DSV4.1 accepts dispatch-combine-overlap DBO."""
     args = EngineArgs(
         model=os.getenv("MODEL_NAME", "deepseek-ai/DeepSeek-V4.1-Flash"),
         tokenizer_mode="deepseek_v41",
@@ -84,5 +84,5 @@ def test_candidate_indexer_microbatching_respects_model_runner_validation():
         hf_overrides={"engram_layer_ids": []},
         all2all_backend="deepep_high_throughput",
     )
-    with pytest.raises(ValueError, match="dual batch overlap with multimodal models"):
-        args.create_engine_config()
+    config = args.create_engine_config()
+    assert config.parallel_config.use_ubatching
