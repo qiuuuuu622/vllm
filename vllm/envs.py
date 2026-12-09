@@ -263,6 +263,7 @@ if TYPE_CHECKING:
     VLLM_CUTE_DSL_COMPILE_CACHE: bool = False
     VLLM_CUTE_DSL_AOT_CACHE: bool = False
     VLLM_FLASHINFER_ALLREDUCE_BACKEND: Literal["auto", "trtllm", "mnnvl"] = "auto"
+    VLLM_FLASHINFER_ALLREDUCE_MAX_SIZE_MB: float | None = None
     VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE: int = 394 * 1024 * 1024
     VLLM_FLASHINFER_MOE_A2A_LOW_PRECISION_COMBINE: bool = False
     VLLM_FLASHINFER_MOE_EP_COMBINE_DTYPE: Literal["bf16", "int8"] | None = None
@@ -2199,6 +2200,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "VLLM_FLASHINFER_ALLREDUCE_BACKEND",
         "auto",
         ["auto", "trtllm", "mnnvl"],
+    ),
+    # Largest standalone FlashInfer all-reduce message in MiB; larger messages
+    # take NCCL. Unset uses the tuned per-architecture table
+    # (FI_MNNVL_ALLREDUCE_MAX_SIZE_MB), e.g. 128 MiB for SM103 TP8 on one node.
+    "VLLM_FLASHINFER_ALLREDUCE_MAX_SIZE_MB": lambda: (
+        float(os.environ["VLLM_FLASHINFER_ALLREDUCE_MAX_SIZE_MB"])
+        if "VLLM_FLASHINFER_ALLREDUCE_MAX_SIZE_MB" in os.environ
+        else None
     ),
     # Control the workspace buffer size for the FlashInfer backend.
     "VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE": lambda: int(
