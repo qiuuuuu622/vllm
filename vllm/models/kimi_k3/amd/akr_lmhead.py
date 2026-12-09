@@ -23,6 +23,7 @@ spin-wait for their partner workgroup: they need the stream to themselves (the m
 aux streams are idle there) and all 256 workgroups co-resident.
 """
 
+import re
 from typing import Any
 
 import torch
@@ -32,7 +33,8 @@ from vllm.models.kimi_k3.amd import akr_config, akr_nonlayer
 
 logger = init_logger(__name__)
 
-MAX_ROWS = 256  # rows the receive buffers are sized for (2 x rows x vocab bf16 a rank)
+MAX_ROWS = 320  # rows the receive buffers are sized for at most (2 x rows x vocab bf16)
+_RANGE_HI_RE = re.compile(r"\b1\.\.(\d+)\)")
 _state: dict[str, Any] = {}
 
 
@@ -48,7 +50,7 @@ class _Exchange:
     def __init__(self, name: str, comm, max_rows: int, device: torch.device):
         self.name, self.max_rows, self.comm = name, max_rows, comm
         self.rank = akr_nonlayer.tp_group().rank_in_group
-        self.arange = torch.arange(MAX_ROWS, dtype=torch.int64, device=device)
+        self.arange = torch.arange(max_rows, dtype=torch.int64, device=device)
         self.buf = 0
 
     def next_buf(self) -> int:
@@ -150,6 +152,44 @@ def _buffers_for(kind: str) -> int:
     return 1 if kind == "draft" else 2
 
 
+def _route_host(
+    mod: Any, key: tuple[int, int, int], routes_attr: str, legacy_attr: str
+) -> Any:
+    routes = getattr(mod, routes_attr, None)
+    host_fn = getattr(routes, "host", None)
+    if callable(host_fn):
+        return host_fn(key)
+    legacy_fn = getattr(mod, legacy_attr, None)
+    if callable(legacy_fn):
+        try:
+            return legacy_fn(key)
+        except KeyError:
+            return None
+    return None
+
+
+def _live_max_rows(
+    lib: Any, n_shard: int, k: int, world: int, reason: str | None = None
+) -> int | None:
+    """Live row ceiling of the installed amd_kernels exchange and shard GEMM."""
+    caps: list[int] = []
+    host_mod = getattr(lib, "host", lib)
+    key = (n_shard, k, world)
+    sh = _route_host(host_mod, key, "_ROUTES", "_shape_host")
+    recv_rows = getattr(sh, "RECV_ROWS", None)
+    if isinstance(recv_rows, int) and recv_rows > 0:
+        caps.append(recv_rows)
+    gh = _route_host(host_mod, key, "_GEMM_ROUTES", "_gemm_host")
+    max_m = getattr(gh, "MAX_M", None)
+    if isinstance(max_m, int) and max_m > 0:
+        caps.append(max_m)
+    if not caps and reason:
+        m = _RANGE_HI_RE.search(reason)
+        if m:
+            caps.append(int(m.group(1)))
+    return min(caps) if caps else None
+
+
 def setup(kind: str, lm_head, logits_processor, vllm_config) -> bool:
     """Collective (every TP rank, same order, after the weights load and before
     capture): build the `kind` ('target' or 'draft') communicator and compile its GEMM
@@ -169,15 +209,24 @@ def setup(kind: str, lm_head, logits_processor, vllm_config) -> bool:
     g = akr_nonlayer.tp_group()
     w = lm_head.weight
     lib = _lib()
+    cap = _live_max_rows(lib, w.shape[0], w.shape[1], g.world_size)
+    if cap is not None:
+        rows = min(rows, cap)
     kw = dict(
         n_shard=w.shape[0], k=w.shape[1], max_rows=rows, buffers=_buffers_for(kind)
     )
-    if akr_nonlayer.blocked(
-        "LMHEAD",
-        lib.logits_exchange_comm_unsupported_reason(
-            g.rank_in_group, g.cpu_group, w.device, **kw
-        ),
-    ):
+    reason = lib.logits_exchange_comm_unsupported_reason(
+        g.rank_in_group, g.cpu_group, w.device, **kw
+    )
+    if reason is not None:
+        parsed = _live_max_rows(lib, w.shape[0], w.shape[1], g.world_size, reason)
+        if parsed is not None and parsed < rows:
+            rows = parsed
+            kw["max_rows"] = rows
+            reason = lib.logits_exchange_comm_unsupported_reason(
+                g.rank_in_group, g.cpu_group, w.device, **kw
+            )
+    if akr_nonlayer.blocked("LMHEAD", reason):
         return False
     comm = lib.logits_exchange_comm(g.rank_in_group, g.cpu_group, w.device, **kw)
     ex = _Exchange(kind, comm, rows, w.device)

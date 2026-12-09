@@ -44,6 +44,7 @@ Each piece is checked at set-up with its entry's `*_unsupported_reason` (communi
 weights, the largest call it takes) and stays on the stock path otherwise.
 """
 
+import os
 from collections.abc import Callable
 from typing import Any
 
@@ -61,9 +62,33 @@ from vllm.utils.torch_utils import direct_register_custom_op
 
 logger = init_logger(__name__)
 
-CTX_MAX_ROWS = 256  # rows of the staging buffers (the decode graph's context)
-MLP_MAX_ROWS = 256
-AR_MAX_ROWS = 152  # all-reduce + norm: a draft step loses 0.5 us at 156 rows, 2 at 160
+CTX_MAX_ROWS = 320  # rows of the staging buffers (the decode graph's context)
+MLP_MAX_ROWS = 320
+AR_MAX_ROWS = 320  # synced with allreduce_attnres_rmsnorm (beats unfused AR+norm)
+_LEGACY_MAX_ROWS = 256  # safe fallback if a shape host cannot be introspected
+
+
+def _route_host(mod: Any, key: tuple[Any, ...], routes_attr: str = "_ROUTES") -> Any:
+    """Resolve a shape host across amd_kernels `_ROUTES` and legacy `_shape_host`."""
+    routes = getattr(mod, routes_attr, None)
+    host_fn = getattr(routes, "host", None)
+    if callable(host_fn):
+        return host_fn(key)
+    shape_host = getattr(mod, "_shape_host", None)
+    if callable(shape_host):
+        return shape_host(key)
+    return None
+
+
+def _ar_max_rows() -> int:
+    """Row cutoff for fused draft AR+RMSNorm (`VLLM_KIMI_AKR_DRAFT_AR_MAX_ROWS`)."""
+    raw = os.environ.get("VLLM_KIMI_AKR_DRAFT_AR_MAX_ROWS")
+    if raw is None or not raw.strip():
+        return AR_MAX_ROWS
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return AR_MAX_ROWS
 
 
 def aiter_ar() -> bool:
@@ -133,6 +158,27 @@ def _ctx_dims(model) -> tuple[int, int, int]:
     return g.rank_in_group, n // g.world_size, k
 
 
+def _ctx_max_rows(n_shard: int, k: int, world: int) -> int:
+    """Live row cap of the installed linear_gather kernel, capped at CTX_MAX_ROWS."""
+    try:
+        lib = _gemm()
+    except ImportError:
+        return min(CTX_MAX_ROWS, _LEGACY_MAX_ROWS)
+    lg = getattr(lib, "linear_gather", lib)
+    host = _route_host(lg, (n_shard, k, world))
+    if host is not None:
+        caps: list[int] = []
+        max_rows = getattr(host, "MAX_ROWS", None)
+        if isinstance(max_rows, int) and max_rows > 0:
+            caps.append(max_rows)
+        tiers = getattr(host, "TIERS", None)
+        if tiers and isinstance(tiers[-1][0], int) and tiers[-1][0] > 0:
+            caps.append(tiers[-1][0])
+        if caps:
+            return min(CTX_MAX_ROWS, *caps)
+    return min(CTX_MAX_ROWS, _LEGACY_MAX_ROWS)
+
+
 class ContextProj:
     def __init__(self, model, device: torch.device, graph_rows: int = CTX_MAX_ROWS):
         """Collective on the TP group (the communicator). `graph_rows`: the context rows
@@ -146,6 +192,7 @@ class ContextProj:
             w[n_shard * r : n_shard * (r + 1)].contiguous()
         )
         g = akr_nonlayer.tp_group()
+        self.max_rows = _ctx_max_rows(n_shard, k, g.world_size)
         self.comm = lib.linear_gather_comm(r, g.cpu_group, device, n_shard=n_shard, k=k)
         self.hidden, self.k = w.shape
         self.num_aux = self.k // self.hidden
@@ -161,14 +208,14 @@ class ContextProj:
         self._model = model.model
         # zero once: rows past a call's rows keep their (finite) previous content,
         # as the stock staging does
-        rows = min(graph_rows, CTX_MAX_ROWS)
+        rows = min(graph_rows, self.max_rows)
         self.graph_stage = torch.zeros(
             max(self._numel(r) for r in range(1, rows + 1)),
             dtype=torch.bfloat16,
             device=device,
         )
         self.tmp_stage = torch.zeros(
-            self._numel(CTX_MAX_ROWS), dtype=torch.bfloat16, device=device
+            self._numel(self.max_rows), dtype=torch.bfloat16, device=device
         )
 
     def _numel(self, rows: int) -> int:
@@ -213,8 +260,8 @@ class ContextProj:
         self._gather(self.tmp_stage, rows, out)
 
     def reason(self, device: torch.device) -> str | None:
-        """The entries' reasons for the largest call (CTX_MAX_ROWS rows)."""
-        rows = CTX_MAX_ROWS
+        """The entries' reasons for the largest call (``self.max_rows`` rows)."""
+        rows = self.max_rows
         aux = [
             torch.empty(rows, self.hidden, dtype=torch.bfloat16, device=device)
             for _ in range(self.num_aux)
@@ -241,13 +288,13 @@ class ContextProj:
     def warm_up(self, device: torch.device) -> None:
         """Collective: compile every tier of pack_aux and the projection."""
         aux = [
-            torch.zeros(CTX_MAX_ROWS, self.hidden, dtype=torch.bfloat16, device=device)
+            torch.zeros(self.max_rows, self.hidden, dtype=torch.bfloat16, device=device)
             for _ in range(self.num_aux)
         ]
         out = torch.empty(
-            CTX_MAX_ROWS, self.hidden, dtype=torch.bfloat16, device=device
+            self.max_rows, self.hidden, dtype=torch.bfloat16, device=device
         )
-        for rows in (16, CTX_MAX_ROWS):
+        for rows in sorted({min(16, self.max_rows), self.max_rows}):
             self.combine_eager(aux, 0, rows, out[:rows])
         torch.accelerator.synchronize(device)
 
@@ -260,9 +307,10 @@ def combine_rows(
     ctx: ContextProj, aux: list[torch.Tensor], start: int, end: int, out: torch.Tensor
 ) -> None:
     """The normed context projection of rows [start, end) of `aux` into `out`, any
-    row count: calls of at most CTX_MAX_ROWS rows on the packed shard."""
-    for s in range(start, end, CTX_MAX_ROWS):
-        e = min(s + CTX_MAX_ROWS, end)
+    row count: calls of at most ``ctx.max_rows`` rows on the packed shard."""
+    chunk = ctx.max_rows
+    for s in range(start, end, chunk):
+        e = min(s + chunk, end)
         ctx.combine_eager(aux, s, e, out[s - start : e - start])
 
 
@@ -295,8 +343,14 @@ def _ctx_reason(spec, model) -> str | None:
         ):
             return "the precompute's context norm is not hidden_norm"
     rows = spec._num_graph_context_tokens(spec.max_num_reqs)
-    if rows > CTX_MAX_ROWS:
-        return f"{rows} graph context rows (max {CTX_MAX_ROWS})"
+    world = akr_nonlayer.tp_group().world_size
+    cap = (
+        _ctx_max_rows(n // world, k, world)
+        if world > 0 and n % world == 0
+        else CTX_MAX_ROWS
+    )
+    if rows > cap:
+        return f"{rows} graph context rows (max {cap})"
     return None
 
 
@@ -350,10 +404,31 @@ def _dense():
     return bf16_dense_mlp_common
 
 
-class _Mlp:
-    def __init__(self, mlp, ws, x_stage: torch.Tensor):
+def _mlp_max_rows(hidden: int, inter: int) -> int:
+    """Live row ceiling of the installed dense_mlp kernel, capped at MLP_MAX_ROWS."""
+    try:
         lib = _dense()
-        self.ws, self.lib = ws, lib
+    except ImportError:
+        return min(MLP_MAX_ROWS, _LEGACY_MAX_ROWS)
+    host_mod = getattr(lib, "host", lib)
+    host = _route_host(host_mod, (hidden, inter))
+    if host is not None:
+        caps: list[int] = []
+        cap = getattr(host, "MAX_ROWS", None)
+        if isinstance(cap, int) and cap > 0:
+            caps.append(cap)
+        tiers = getattr(host, "TIERS", None)
+        if tiers and isinstance(tiers[-1][0], int) and tiers[-1][0] > 0:
+            caps.append(tiers[-1][0])
+        if caps:
+            return min(MLP_MAX_ROWS, *caps)
+    return min(MLP_MAX_ROWS, _LEGACY_MAX_ROWS)
+
+
+class _Mlp:
+    def __init__(self, mlp, ws, x_stage: torch.Tensor, max_rows: int = MLP_MAX_ROWS):
+        lib = _dense()
+        self.ws, self.lib, self.max_rows = ws, lib, max_rows
         self.gate_up = lib.dense_mlp_pack_gate_up(mlp.gate_up_proj.weight.data)
         self.down = lib.dense_mlp_pack_down(mlp.down_proj.weight.data)
         # in place: the stock weights are not kept (no extra memory)
@@ -369,7 +444,7 @@ class _Mlp:
         rows = x.shape[0]
         assert (
             x.ndim == 2
-            and 1 <= rows <= MLP_MAX_ROWS
+            and 1 <= rows <= self.max_rows
             and x.is_contiguous()
             and x.dtype == torch.bfloat16
         )
@@ -420,12 +495,16 @@ class AkrDenseMlp(nn.Module):
     stock MLP's own all-reduce when it had one (`down_proj.reduce_results`), which keeps
     it visible to vLLM's all-reduce + RMSNorm fusion pass in a compiled backbone."""
 
-    def __init__(self, stock: Any, key: int) -> None:
+    def __init__(self, stock: Any, key: int, max_rows: int = MLP_MAX_ROWS) -> None:
         super().__init__()
         self.stock = stock  # keeps the (packed) weights registered
         self.key = key
+        self.max_rows = max_rows
         down: Any = stock.down_proj
         self.all_reduce = bool(down.reduce_results) and bool(down.tp_size > 1)
+
+    def cudagraph_warmup_breakpoints(self) -> tuple[int, ...]:
+        return (self.max_rows,)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         out = torch.ops.vllm.kimi_akr_draft_dense_mlp(x, self.key)
@@ -459,6 +538,9 @@ def _mlp_reason(spec, model) -> str | None:
             return (
                 f"no bf16_dense_mlp for the shard {tuple(gu.shape)} / {tuple(dn.shape)}"
             )
+        cap = _mlp_max_rows(dn.shape[0], dn.shape[1])
+        if rows > cap:
+            return f"up to {rows} draft rows (max {cap})"
         if gu.dtype != torch.bfloat16 or dn.dtype != torch.bfloat16:
             return "quantized MLP weights"
         if (
@@ -476,6 +558,7 @@ def _install_mlp(spec, model) -> int:
     device = spec.device
     layers = model.model.layers
     hidden, inter = layers[0].mlp.down_proj.weight.shape
+    max_rows = _mlp_max_rows(hidden, inter)
     kw = dict(hidden=hidden, inter=inter)
     if akr_nonlayer.blocked(
         "DMLP", lib.dense_mlp_workspace_unsupported_reason(device, **kw)
@@ -486,26 +569,24 @@ def _install_mlp(spec, model) -> int:
     # shapes), before any weight is replaced
     for layer in layers:
         gu, dn = layer.mlp.gate_up_proj.weight.data, layer.mlp.down_proj.weight.data
-        stage = torch.empty(
-            _x_numel(dn, MLP_MAX_ROWS), dtype=torch.bfloat16, device=device
-        )
+        layer_cap = _mlp_max_rows(dn.shape[0], dn.shape[1])
+        max_rows = min(max_rows, layer_cap)
+        stage = torch.empty(_x_numel(dn, max_rows), dtype=torch.bfloat16, device=device)
         reason = lib.bf16_dense_mlp_unsupported_reason(
-            ws, _x_view(stage, dn, MLP_MAX_ROWS), gu, dn, MLP_MAX_ROWS
+            ws, _x_view(stage, dn, max_rows), gu, dn, max_rows
         )
         if akr_nonlayer.blocked("DMLP", reason):
             return 0
     x_stage = torch.zeros(
-        max(
-            _x_numel(layer.mlp.down_proj.weight.data, MLP_MAX_ROWS) for layer in layers
-        ),
+        max(_x_numel(layer.mlp.down_proj.weight.data, max_rows) for layer in layers),
         dtype=torch.bfloat16,
         device=device,
     )
     n = 0
     for layer in layers:
         key = len(_MLPS)
-        _MLPS[key] = m = _Mlp(layer.mlp, ws, x_stage)
-        layer.mlp = AkrDenseMlp(layer.mlp, key)
+        _MLPS[key] = m = _Mlp(layer.mlp, ws, x_stage, max_rows=max_rows)
+        layer.mlp = AkrDenseMlp(layer.mlp, key, max_rows=max_rows)
         n += 1
     # compile every tier (first call of the mode warms them all)
     probe = torch.zeros(16, hidden, dtype=torch.bfloat16, device=device)
@@ -533,7 +614,16 @@ class AkrArNorm(nn.Module):
         self.stock = stock  # keeps the weight registered
         self.comm = comm
         self.eps = float(stock.variance_epsilon)
+        self.max_rows = _ar_max_rows()
         self._reason = _norm_entry().allreduce_attnres_rmsnorm_unsupported_reason
+
+    def cudagraph_warmup_breakpoints(self) -> tuple[int, ...]:
+        from vllm.models.kimi_k3.amd import akr_attnres
+
+        if self.max_rows <= 0:
+            return ()
+        cap = akr_attnres.max_rows(self.comm)
+        return (min(self.max_rows, cap) if cap is not None else self.max_rows,)
 
     def forward(
         self, x: torch.Tensor, residual: torch.Tensor
@@ -549,7 +639,7 @@ class AkrArNorm(nn.Module):
             self.stock.weight,
         )
         args += (self.eps, self.eps)
-        if x.shape[0] <= AR_MAX_ROWS and not akr_config.call_unsupported(
+        if x.shape[0] <= self.max_rows and not akr_config.call_unsupported(
             "draft", self._reason(self.comm, *args)
         ):
             return self.comm.allreduce_attnres_rmsnorm(*args)
