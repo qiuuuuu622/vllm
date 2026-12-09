@@ -91,7 +91,6 @@ from vllm.renderers.online_renderer import (
     ResponsesPreviousMessages,
     ResponsesRenderResult,
 )
-from vllm.renderers.prompt_reuse import with_rendered_prompt
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.tokenizers import TokenizerLike
 from vllm.utils import random_uuid
@@ -464,11 +463,6 @@ class OpenAIServingResponses(GenerateBaseServing):
                     context = SimpleContext(
                         response_parser=response_parser,
                     )
-            context.prompt_input = engine_input
-            if request.return_token_ids:
-                context.prompt_token_ids = self._extract_prompt_components(
-                    engine_input
-                ).token_ids
 
             reasoning_parser_kwargs = None
             if (
@@ -926,11 +920,8 @@ class OpenAIServingResponses(GenerateBaseServing):
             status=status,
             usage=usage,
             metrics=per_request_metrics,
-            kv_transfer_params=with_rendered_prompt(
-                context.kv_transfer_params, context.prompt_input
-            ),
+            kv_transfer_params=context.kv_transfer_params,
             ec_transfer_params=context.ec_transfer_params,
-            prompt_token_ids=context.prompt_token_ids,
         )
 
         if request.store:

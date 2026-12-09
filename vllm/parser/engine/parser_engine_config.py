@@ -32,9 +32,6 @@ ArgValueExtender = Callable[[str], str | None]
 # candidate, False means a malformed candidate that must fall back to content,
 # and None means the output is not a tool-call candidate.
 CompleteToolCallValidator = Callable[[str], bool | None]
-# Maps a call's raw argument text so far to the offset where it leaves the call
-# grammar, or `None` while it still follows it.
-ArgGrammar = Callable[[str], int | None]
 
 
 class ParserState(Enum):
@@ -122,12 +119,6 @@ class ParserEngineConfig:
     # a terminal prefix. Requires ``arg_converter`` and ``stream_arg_deltas``.
     arg_value_extender: Callable[[str], ArgValueExtender | None] | None = None
 
-    # Stream open array/object arguments (by the request's tool schema) in
-    # the serialisation they get once closed: their raw text is JSON that the
-    # engine coerces with ``json.loads`` and re-serialises. Requires
-    # ``arg_value_extender``, which detects the delta closing the value.
-    stream_json_arg_values: bool = False
-
     # Special tokens exempt from auto-drop but not state-machine terminals.
     preserve_tokens: frozenset[str] = field(default_factory=frozenset)
 
@@ -147,15 +138,6 @@ class ParserEngineConfig:
     # Reject tool calls whose names are absent from the request tools.
     validate_tool_names: bool = False
 
-    # Creates a scanner per accepted call. Once its raw arguments leave the
-    # call grammar the call ends with the arguments before that offset, and
-    # the rest of its block streams as content.
-    arg_grammar: Callable[[], ArgGrammar] | None = None
-
-    # With validate_tool_names, return a rejected call's raw text as content,
-    # streamed as soon as its name segment can no longer be a tool name.
-    rejected_tool_calls_as_content: bool = False
-
     def __post_init__(self) -> None:
         if self.arg_value_extender is not None and (
             self.arg_converter is None or not self.stream_arg_deltas
@@ -163,15 +145,6 @@ class ParserEngineConfig:
             raise ValueError(
                 f"{self.name}: arg_value_extender requires arg_converter "
                 "and stream_arg_deltas=True"
-            )
-        if self.stream_json_arg_values and self.arg_value_extender is None:
-            raise ValueError(
-                f"{self.name}: stream_json_arg_values requires arg_value_extender"
-            )
-        if self.rejected_tool_calls_as_content and not self.validate_tool_names:
-            raise ValueError(
-                f"{self.name}: rejected_tool_calls_as_content requires "
-                "validate_tool_names"
             )
 
     def terminal_literal(self, name: str) -> str | None:
