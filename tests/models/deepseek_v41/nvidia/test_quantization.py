@@ -625,10 +625,10 @@ def test_humming_mxfp4_moe_method_prefers_humming_under_auto_on_sm120(monkeypatc
     from vllm.model_executor.layers.quantization import mxfp4 as mxfp4_mod
     from vllm.utils import import_utils
 
-    seen_backends: list[str] = []
+    seen_backends: list[tuple[str, object]] = []
 
-    def fake_select(moe):
-        seen_backends.append(moe.moe_backend)
+    def fake_select(moe, activation_key=None):
+        seen_backends.append((moe.moe_backend, activation_key))
         if moe.moe_backend == "humming":
             return Mxfp4MoeBackend.HUMMING, quantization.HummingIndexedExperts
         return Mxfp4MoeBackend.DEEPGEMM_MXFP4, object
@@ -641,11 +641,11 @@ def test_humming_mxfp4_moe_method_prefers_humming_under_auto_on_sm120(monkeypatc
     monkeypatch.setattr(mxfp4_mod, "is_requantization_source", lambda: False)
     monkeypatch.setattr(import_utils, "has_humming", lambda: True)
 
-    # Under moe_backend="auto", Humming is probed first and upgraded to
-    # DeferringHummingExperts.
+    # Under moe_backend="auto", Humming is probed first with activation_key and
+    # upgraded to DeferringHummingExperts when HummingIndexedExperts is picked.
     auto_moe = SimpleNamespace(moe_backend="auto", max_capture_size=None)
     method = quantization.HummingMxfp4MoEMethod(auto_moe, activation_key=kMxfp8Dynamic)  # type: ignore[arg-type]
-    assert seen_backends == ["humming"]
+    assert seen_backends == [("humming", kMxfp8Dynamic)]
     assert auto_moe.moe_backend == "auto"
     assert method.moe is auto_moe
     assert method.mxfp4_backend == Mxfp4MoeBackend.HUMMING
@@ -658,14 +658,14 @@ def test_humming_mxfp4_moe_method_prefers_humming_under_auto_on_sm120(monkeypatc
         explicit_moe,  # type: ignore[arg-type]
         activation_key=kMxfp8Dynamic,
     )
-    assert seen_backends == ["deep_gemm"]
+    assert seen_backends == [("deep_gemm", kMxfp8Dynamic)]
     assert method2.mxfp4_backend == Mxfp4MoeBackend.DEEPGEMM_MXFP4
 
     # When Humming probe rejects the config, fall through cleanly to auto selection.
     seen_backends.clear()
 
-    def rejecting_select(moe):
-        seen_backends.append(moe.moe_backend)
+    def rejecting_select(moe, activation_key=None):
+        seen_backends.append((moe.moe_backend, activation_key))
         if moe.moe_backend == "humming":
             raise ValueError("humming unsupported")
         return Mxfp4MoeBackend.MARLIN, object
@@ -681,7 +681,7 @@ def test_humming_mxfp4_moe_method_prefers_humming_under_auto_on_sm120(monkeypatc
         fallback_moe,  # type: ignore[arg-type]
         activation_key=kMxfp8Dynamic,
     )
-    assert seen_backends == ["humming", "auto"]
+    assert seen_backends == [("humming", kMxfp8Dynamic), ("auto", kMxfp8Dynamic)]
     assert method3.mxfp4_backend == Mxfp4MoeBackend.MARLIN
 
 

@@ -726,6 +726,8 @@ class DeepseekV41ModelState(DefaultModelState):
                 )
             # Requests whose every prompt row is read (prompt logprobs) never trim.
             self._keeps_rows_np = np.zeros(self.max_num_reqs, dtype=np.bool_)
+            # Requests whose earlier prefill chunk actually skipped replay rows.
+            self._trimmed_replay_np = np.zeros(self.max_num_reqs, dtype=np.bool_)
             self._replay_batch_buffers = [
                 _ReplayBatchBuffers.allocate(
                     max_local_reqs, self.max_num_tokens, device
@@ -962,10 +964,21 @@ class DeepseekV41ModelState(DefaultModelState):
         not_replayed = (
             self._replay_start_np[idx_mapping] == 0 if idx_mapping is not None else True
         )
+        # Only requests whose earlier chunk actually trimmed replay rows lack
+        # replay-layer window KV. Continuation chunks of untrimmed micro-chunk
+        # prefills (e.g. PIECEWISE graphs below trim_threshold) already wrote
+        # full window KV and can stay on PIECEWISE graphs without forcing eager.
+        trimmed_replay = getattr(self, "_trimmed_replay_np", None)
+        has_trimmed_replay = (
+            trimmed_replay[idx_mapping]
+            if trimmed_replay is not None and idx_mapping is not None
+            else True
+        )
         return bool(
             (
                 is_prefilling
                 & not_replayed
+                & has_trimmed_replay
                 & (num_computed_prefill_tokens > 0)
                 & (prefill_len > remaining)
                 & (num_computed_prefill_tokens < prefill_len - remaining + window)
@@ -977,6 +990,7 @@ class DeepseekV41ModelState(DefaultModelState):
         self._replay_start_np[req_index] = new_req_data.replay_start
         self._boundary_replay_end_np[req_index] = new_req_data.boundary_replay_end
         if self.decoder_replay_layers is not None:
+            self._trimmed_replay_np[req_index] = False
             params = new_req_data.sampling_params
             self._keeps_rows_np[req_index] = (
                 params is not None
@@ -2398,6 +2412,16 @@ class DeepseekV41ModelState(DefaultModelState):
             )
         if not needs_replay_batch:
             return
+        if capture_desc is None:
+            trimmed_replay = getattr(self, "_trimmed_replay_np", None)
+            if trimmed_replay is not None:
+                trimmed_reqs = (
+                    prefilling & (global_dropped_lens > 0)
+                    if pcp is not None
+                    else prefilling & (kept_lens < query_lens)
+                )
+                if trimmed_reqs.any():
+                    trimmed_replay[idx_mapping_np[trimmed_reqs]] = True
 
         run_graph = None
         cg_mode = CUDAGraphMode.NONE
@@ -2524,6 +2548,11 @@ class DeepseekV41ModelState(DefaultModelState):
         return tuple(sorted(sizes))
 
     def release_inner_cudagraphs(self) -> None:
+        for replay_cg in self.replay_cudagraphs:
+            replay_cg.release_graphs()
+        if self.decoder_replay_layers is not None:
+            self.decoder_replay_layers._break_outputs = None
+            self._replay_attn_groups = None
         for enc_cg in self.boundary_encoder_cudagraphs:
             enc_cg.release_graphs()
         for dec_cg in self.boundary_decoder_cudagraphs:
