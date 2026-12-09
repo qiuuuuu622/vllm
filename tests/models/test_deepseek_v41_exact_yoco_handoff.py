@@ -687,7 +687,7 @@ def test_exact_yoco_hma_kv_cache_planning_parity(kv_format: str, with_dspark: bo
             )
             # Every transferred KV cache is TP-replicated (max_tp_shards=1)
             for spec in g.kv_cache_specs.values():
-                assert spec.max_tp_shards == 1
+                assert getattr(spec, "max_tp_shards", None) == 1
 
     # 2. Exact P <-> D transfer-group parity (all groups transferred)
     p_xfer_layers = [sorted(g.layer_names) for g in p_kv_cfg.transfer_groups]
@@ -1569,9 +1569,9 @@ def test_global_cache_writer_and_boundary_cache_pcp_gather(monkeypatch):
     slots = torch.tensor([1, 2, 3, 4], dtype=torch.int64)
     fake_ctx = ForwardContext(
         no_compile_layers={},
-        attn_metadata={
-            bcache.prefix: DeepseekV4BoundaryCacheMetadata(slot_mapping=slots)
-        },
+        attn_metadata=cast(
+            Any, {bcache.prefix: DeepseekV4BoundaryCacheMetadata(slot_mapping=slots)}
+        ),
         slot_mapping={},
     )
     monkeypatch.setattr(dsv41_model, "is_forward_context_available", lambda: True)
@@ -2000,9 +2000,12 @@ def test_cudagraph_capture_warmup_prevents_indexer_short_circuit(monkeypatch):
     indexer.topk_indices_buffer = torch.zeros((4, 2048), dtype=torch.int32)
 
     q_calls: list[int] = []
-    indexer.forward_q = lambda qr, *_a, **_kw: (
-        q_calls.append(qr.shape[0]) or (qr, None, None)
-    )
+
+    def _fake_forward_q(qr: torch.Tensor, *_a: Any, **_kw: Any):
+        q_calls.append(qr.shape[0])
+        return (qr, None, None)
+
+    indexer.forward_q = _fake_forward_q  # type: ignore[method-assign]
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
 
     short_meta = SimpleNamespace(
@@ -2010,7 +2013,7 @@ def test_cudagraph_capture_warmup_prevents_indexer_short_circuit(monkeypatch):
     )
     ctx = ForwardContext(
         no_compile_layers={},
-        attn_metadata={"idx_k": short_meta},
+        attn_metadata=cast(Any, {"idx_k": short_meta}),
         slot_mapping={},
     )
     qr = torch.zeros((8, 64))
@@ -2104,9 +2107,9 @@ def test_model_state_release_inner_cudagraphs_releases_replay_cudagraphs():
         return SimpleNamespace(release_graphs=lambda: released.append(name))
 
     state = object.__new__(DeepseekV41ModelState)
-    state.replay_cudagraphs = [_fake_cg("replay_0"), _fake_cg("replay_1")]
-    state.boundary_encoder_cudagraphs = [_fake_cg("enc_0")]
-    state.boundary_decoder_cudagraphs = [_fake_cg("dec_0")]
+    state.replay_cudagraphs = cast(Any, [_fake_cg("replay_0"), _fake_cg("replay_1")])
+    state.boundary_encoder_cudagraphs = cast(Any, [_fake_cg("enc_0")])
+    state.boundary_decoder_cudagraphs = cast(Any, [_fake_cg("dec_0")])
     state._encoder_prefix_attn_groups = [[]]
     state._boundary_decoder_attn_groups = [[]]
 
