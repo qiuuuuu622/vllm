@@ -80,7 +80,7 @@ logger = init_logger(__name__)
 AITER_SPARSE_MLA_HEAD_TILE = 16
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["rows"])
 def _pack_valid_rows(
     source,
     stride,
@@ -186,6 +186,36 @@ def _compact_dcp_indices(
             rows_const,
         )
     return indptr, packed
+
+
+def warm_pack_valid_rows(topk: int, device: torch.device) -> None:
+    """Compile every `ROWS` specialization of `_pack_valid_rows` eagerly.
+
+    Covers `ROWS=0` (`counts is None`), `ROWS in (16, 32, 64, 128, 256, 512)`
+    (`counts is not None` and `rows <= 512`), and `ROWS=-1` (`rows > 512`).
+    `_pack_valid_rows` uses `do_not_specialize=["rows"]`, so warming each
+    constexpr bucket once eliminates lazy compiles on live prefill/decode steps.
+    """
+    if topk <= 0:
+        return
+    max_rows = 513
+    indices = torch.full((max_rows, topk), -1, dtype=torch.int32, device=device)
+    counts = torch.zeros(max_rows, dtype=torch.int32, device=device)
+    out_indptr = torch.empty(max_rows + 1, dtype=torch.int32, device=device)
+    out_packed = torch.empty(max_rows * topk, dtype=torch.int32, device=device)
+    _compact_dcp_indices(
+        indices[:1],
+        None,
+        out_indptr=out_indptr[:2],
+        out_packed=out_packed[:topk],
+    )
+    for rows in (16, 32, 64, 128, 256, 512, max_rows):
+        _compact_dcp_indices(
+            indices[:rows],
+            counts[:rows],
+            out_indptr=out_indptr[: rows + 1],
+            out_packed=out_packed[: rows * topk],
+        )
 
 
 @triton.jit

@@ -939,6 +939,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 self.impl.register_decode_warmup(self.kv_cache, self.kv_cache_dtype)
         if (
             self._vllm_config.kernel_config.enable_jit_warmup
+            and self.kv_cache.numel() > 0
             and self._uses_flat_kv_cache()
         ):
             from vllm.v1.attention.backends.mla.sparse_utils import (
@@ -950,6 +951,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             _CONVERT_REQ_INDEX_TO_GLOBAL_INDEX_KERNEL.register_warmup(
                 self._vllm_config,
                 block_stride_rows=self.kv_cache.stride(0) // row_width,
+                block_size=self.kv_cache.shape[1],
             )
 
     def _check_sliding_window_kv_cache_dtype(
@@ -968,7 +970,11 @@ class MLAAttention(nn.Module, AttentionLayerBase):
 
     def _uses_flat_kv_cache(self) -> bool:
         backend = self.attn_backend.get_name()
-        return backend in ("FLASHINFER_MLA_SPARSE", "FLASH_ATTN_MLA_SPARSE_FA4") or (
+        return backend in (
+            "FLASHINFER_MLA_SPARSE",
+            "FLASH_ATTN_MLA_SPARSE_FA4",
+            "ROCM_AITER_MLA_SPARSE",
+        ) or (
             backend == "FLASHMLA_SPARSE"
             and self.kv_cache_dtype not in ("fp8_ds_mla", "nvfp4_ds_mla")
         )
