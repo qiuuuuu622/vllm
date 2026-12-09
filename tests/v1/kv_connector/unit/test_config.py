@@ -126,6 +126,14 @@ def test_dsv41_encoder_only_handoff_accepts_multi_connector_dbo_and_dspark_consu
     )
     VllmConfig._verify_dsv41_encoder_only_handoff(d_cfg)
 
+    # Heterogeneous P(EP=4, DP=2xCP=2, TP=1) and P(DP=2, DBO) are supported.
+    VllmConfig._verify_dsv41_encoder_only_handoff(
+        _dsv41_handoff_config(role="kv_producer", dp=2, pcp=2, ubatching=False)
+    )
+    VllmConfig._verify_dsv41_encoder_only_handoff(
+        _dsv41_handoff_config(role="kv_producer", dp=2, pcp=1, ubatching=True)
+    )
+
 
 @pytest.mark.skip_global_cleanup
 def test_dsv41_encoder_only_handoff_separates_producer_compile_factors():
@@ -175,9 +183,16 @@ def test_dsv41_encoder_only_handoff_separates_producer_compile_factors():
         ({"role": "kv_both"}, "dedicated kv_producer or kv_consumer"),
         ({"architecture": "LlamaForCausalLM"}, "DeepseekV41ForCausalLM only"),
         ({"pp": 2}, "requires PP=1"),
-        ({"pcp": 2}, "does not support prefill context parallelism"),
+        (
+            {"role": "kv_consumer", "pcp": 2},
+            "does not support prefill context parallelism",
+        ),
+        (
+            {"role": "kv_producer", "pcp": 2, "ubatching": True},
+            "does not support prefill context parallelism with DBO",
+        ),
         ({"dcp": 2}, "does not support decode context parallelism"),
-        ({"ubatching": True, "dp": 2}, "data_parallel_size > 1"),
+        ({"role": "kv_consumer", "ubatching": True, "dp": 2}, "data_parallel_size > 1"),
         ({"bounded_replay": False}, "requires SWA bounded replay"),
         ({"num_layers": 39}, "requires the 40-layer"),
         ({"index_sources": (2, 8, 14)}, "complete Main-KV/Indexer-K sources"),

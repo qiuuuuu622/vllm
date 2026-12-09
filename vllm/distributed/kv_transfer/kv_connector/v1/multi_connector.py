@@ -400,12 +400,30 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 "engine_id": vllm_config.kv_transfer_config.engine_id,
                 **ktc,
             }
-            if (
-                vllm_config.kv_transfer_config.dsv41_encoder_only_prefill
-                and ktc.get("kv_connector") in ("NixlConnector", "NixlPullConnector")
-                and "dsv41_encoder_only_prefill" not in child_kwargs
-            ):
-                child_kwargs["dsv41_encoder_only_prefill"] = True
+            if ktc.get("kv_connector") in ("NixlConnector", "NixlPullConnector"):
+                if (
+                    vllm_config.kv_transfer_config.dsv41_encoder_only_prefill
+                    and "dsv41_encoder_only_prefill" not in child_kwargs
+                ):
+                    child_kwargs["dsv41_encoder_only_prefill"] = True
+                if (
+                    vllm_config.kv_transfer_config.dsv41_exact_yoco_handoff
+                    and "dsv41_exact_yoco_handoff" not in child_kwargs
+                ):
+                    child_kwargs["dsv41_exact_yoco_handoff"] = True
+                parent_boundary_bs = (
+                    vllm_config.kv_transfer_config.kv_connector_extra_config.get(
+                        "dsv41_boundary_block_size"
+                    )
+                )
+                if parent_boundary_bs is not None:
+                    child_extra = dict(
+                        child_kwargs.get("kv_connector_extra_config") or {}
+                    )
+                    child_extra.setdefault(
+                        "dsv41_boundary_block_size", parent_boundary_bs
+                    )
+                    child_kwargs["kv_connector_extra_config"] = child_extra
             temp_config.kv_transfer_config = KVTransferConfig(**child_kwargs)
             ret.append(
                 (

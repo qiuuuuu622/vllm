@@ -765,10 +765,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
 
-        if vllm_config.is_dsv41_encoder_only_prefill:
+        if vllm_config.is_dsv41_cache_only_prefill:
             raise NotImplementedError(
-                "dsv41_encoder_only_prefill is currently implemented for NVIDIA "
-                "GPUs only."
+                "dsv41_encoder_only_prefill and dsv41_exact_yoco_handoff are "
+                "currently implemented for NVIDIA GPUs only."
             )
 
         config = vllm_config.model_config.hf_config
@@ -1694,10 +1694,10 @@ class DeepseekV41LLMForCausalLM(
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
 
-        if vllm_config.is_dsv41_encoder_only_prefill:
+        if vllm_config.is_dsv41_cache_only_prefill:
             raise NotImplementedError(
-                "dsv41_encoder_only_prefill is currently implemented for NVIDIA "
-                "GPUs only."
+                "dsv41_encoder_only_prefill and dsv41_exact_yoco_handoff are "
+                "currently implemented for NVIDIA GPUs only."
             )
 
         config = vllm_config.model_config.hf_config

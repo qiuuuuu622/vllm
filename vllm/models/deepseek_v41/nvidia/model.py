@@ -707,7 +707,18 @@ def _select_dsv4_attn_cls(vllm_config: VllmConfig) -> type[DeepseekV4Attention]:
         from .specialized_decode.ampere.attention import DeepseekV41AmpereAttention
 
         return DeepseekV41AmpereAttention
+    device_capability = current_platform.get_device_capability()
     if vllm_config.parallel_config.prefill_context_parallel_size > 1:
+        if device_capability is not None and device_capability.major == 12:
+            if backend not in (
+                None,
+                AttentionBackendEnum.FLASHINFER_MLA_SPARSE_DSV4,
+                AttentionBackendEnum.FLASHINFER_MLA_SPARSE_DSV41,
+            ):
+                raise NotImplementedError(
+                    "DeepSeek-V4.1 PCP on SM120 requires FlashInfer sparse attention."
+                )
+            return DeepseekV4FlashInferSM120Attention
         if backend not in (
             None,
             AttentionBackendEnum.FLASHMLA_SPARSE,
@@ -724,7 +735,6 @@ def _select_dsv4_attn_cls(vllm_config: VllmConfig) -> type[DeepseekV4Attention]:
         from .specialized_decode.hopper.attention import DeepseekV41HopperAttention
 
         return DeepseekV41HopperAttention
-    device_capability = current_platform.get_device_capability()
     if backend in (
         AttentionBackendEnum.FLASHINFER_MLA_SPARSE,
         AttentionBackendEnum.FLASHINFER_MLA_SPARSE_SM120,
@@ -1047,6 +1057,11 @@ class DeepseekV4DecoderLayer(nn.Module):
                 window_size=config.sliding_window,
                 model_dtype=typing.cast(torch.dtype, vllm_config.model_config.dtype),
                 prefix=f"{prefix}.boundary_cache",
+                max_block_size=(
+                    vllm_config.kv_transfer_config.get_dsv41_boundary_block_size()
+                    if vllm_config.kv_transfer_config is not None
+                    else None
+                ),
             )
             if boundary_layer is not None
             and extract_layer_index(prefix) == boundary_layer
@@ -1543,6 +1558,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             full_positions,
             self.use_sequence_parallel,
             mhc_stream,
+            use_pcp=getattr(self.attn, "use_pcp", False),
         )
         if group is not None:
             full_tokens = (
@@ -1566,6 +1582,7 @@ def _publish_encoder_boundary_caches(
     full_positions: torch.Tensor | None,
     use_sequence_parallel: bool,
     mhc_stream: torch.cuda.Stream | None,
+    use_pcp: bool = False,
 ) -> None:
     """Publish L20 global KV + boundary cache inside a single eager graph break
     so PIECEWISE prefill graphs read live per-step slot/export metadata."""
@@ -1581,6 +1598,7 @@ def _publish_encoder_boundary_caches(
             group,
             full_positions,
             use_sequence_parallel,
+            use_pcp=use_pcp,
         )
 
 
@@ -1593,6 +1611,7 @@ def _write_boundary_cache(
     group: GroupCoordinator | None,
     full_positions: torch.Tensor | None,
     use_sequence_parallel: bool,
+    use_pcp: bool = False,
 ) -> None:
     """Persist `(residual_20, pre_mix_19)` into `boundary_cache` on P."""
     if not is_forward_context_available():
@@ -1621,6 +1640,11 @@ def _write_boundary_cache(
             boundary_cache.store(
                 full_res[:full_tokens], full_pm[:full_tokens], meta.slot_mapping
             )
+    elif use_pcp:
+        full_res, full_pm = all_gather_coalesced_rows(
+            get_pcp_group(), (residual, pre_mix)
+        )
+        boundary_cache.store(full_res, full_pm, meta.slot_mapping)
     elif use_sequence_parallel:
         full_tokens = positions.shape[0]
         full_res, full_pm = all_gather_coalesced_rows(
@@ -1701,6 +1725,7 @@ class DeepseekV4EncoderBoundaryLayer(nn.Module):
             ampere_mhc_max_tokens() if self.ampere_mhc else MHC_OVERLAP_MAX_TOKENS
         )
         self.use_sequence_parallel = _use_sequence_parallel(vllm_config)
+        self.use_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
         self.token_parallel = False
         self.engram = None
         self.ffn = None
@@ -1717,6 +1742,11 @@ class DeepseekV4EncoderBoundaryLayer(nn.Module):
             window_size=config.sliding_window,
             model_dtype=typing.cast(torch.dtype, vllm_config.model_config.dtype),
             prefix=f"{prefix}.boundary_cache",
+            max_block_size=(
+                vllm_config.kv_transfer_config.get_dsv41_boundary_block_size()
+                if vllm_config.kv_transfer_config is not None
+                else None
+            ),
         )
         self.attn_norm = RMSNorm(self.hidden_size, self.rms_norm_eps)
 
@@ -1799,6 +1829,7 @@ class DeepseekV4EncoderBoundaryLayer(nn.Module):
             full_positions,
             self.use_sequence_parallel,
             mhc_stream,
+            use_pcp=self.use_pcp,
         )
         if group is not None:
             full_tokens = (
@@ -1907,6 +1938,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             if needs_relay
             else None
         )
+        kv_transfer_config = vllm_config.kv_transfer_config
+        pcp_kv_transfer_unsupported = kv_transfer_config is not None and (
+            kv_transfer_config.dsv41_handoff_nixl_role() != "kv_producer"
+        )
         if self.parallel_config.prefill_context_parallel_size > 1 and (
             self.parallel_config.decode_context_parallel_size != 1
             or self.parallel_config.use_ubatching
@@ -1918,7 +1953,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                     or vllm_config.speculative_config.enable_adaptive_verification
                 )
             )
-            or vllm_config.kv_transfer_config is not None
+            or pcp_kv_transfer_unsupported
             or (
                 vllm_config.cache_config.enable_prefix_caching
                 and not vllm_config.cache_config.swa_bounded_replay
@@ -1927,7 +1962,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         ):
             raise NotImplementedError(
                 "DeepSeek-V4.1 PCP currently requires DCP=1, with no "
-                "microbatching, KV transfer, or MegaMoE. "
+                "microbatching or MegaMoE, and KV transfer is limited to "
+                "replicated-KV NixlConnector kv_producer. "
                 "Speculative decoding requires fixed-length DSpark with PP=1. "
                 "Prefix caching requires SWA bounded replay."
             )
@@ -1951,6 +1987,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         self.hc_dim = self.hc_mult * config.hidden_size
         self.rms_norm_eps = config.rms_norm_eps
         self.encoder_only_prefill = vllm_config.is_dsv41_encoder_only_prefill
+        self.exact_yoco_prefill = vllm_config.is_dsv41_exact_yoco_prefill
         self.encoder_only_boundary_layer: int | None = None
         if self.encoder_only_prefill:
             self.encoder_only_boundary_layer = dsv41_encoder_only_boundary_layer(config)
@@ -2226,6 +2263,12 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 cut + 1,
                 self.end_layer - 1,
                 config.sliding_window,
+            )
+        elif self.exact_yoco_prefill:
+            raise ValueError(
+                "dsv41_exact_yoco_handoff producer requires active "
+                "DecoderReplayLayers to restrict L20..39 to each request's "
+                "trailing sliding window."
             )
         self.boundary_layer_idx: int | None = (
             dsv41_encoder_only_boundary_layer(config)
@@ -3749,19 +3792,16 @@ class DeepseekV41LLMForCausalLM(
 
         config = vllm_config.model_config.hf_config
         self.config = config
+        cache_only_prefill = vllm_config.is_dsv41_cache_only_prefill
         # decode_backend=latency_specialized: a decode executor over self.model, built
         # by the model state once the weights are loaded.
         self.specialized_decode_config = (
-            None
-            if vllm_config.is_dsv41_encoder_only_prefill
-            else specialized_decode_config(vllm_config)
+            None if cache_only_prefill else specialized_decode_config(vllm_config)
         )
         self.specialized_decode: SpecializedDecode | None = None
         # SM80 and SM90 record the metadata builds of FULL decode steps.
         self.records_decode_metadata = (
-            False
-            if vllm_config.is_dsv41_encoder_only_prefill
-            else records_decode_metadata(vllm_config)
+            False if cache_only_prefill else records_decode_metadata(vllm_config)
         )
         expert_dtype = getattr(config, "expert_dtype", "fp4")
         self.hf_to_vllm_mapper = _make_deepseek_v4_weights_mapper(
@@ -3771,10 +3811,7 @@ class DeepseekV41LLMForCausalLM(
         self.model = self.model_cls(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
-        if (
-            get_pp_group().is_last_rank
-            and not vllm_config.is_dsv41_encoder_only_prefill
-        ):
+        if get_pp_group().is_last_rank and not cache_only_prefill:
             self.lm_head = ParallelLMHead(
                 config.vocab_size,
                 config.hidden_size,
@@ -3967,6 +4004,10 @@ class DeepseekV41LLMForCausalLM(
     def is_unused_checkpoint_weight(self, name: str) -> bool:
         if name.startswith(("mtp.", "vision.", "aligner.", "image_")):
             return True
+        if self.model.exact_yoco_prefill:
+            stripped = name.removeprefix("language_model.").removeprefix("model.")
+            if stripped.startswith(("lm_head.", "head.")):
+                return True
         return bool(
             self.model.encoder_only_prefill
             and is_dsv41_encoder_only_unused_weight(

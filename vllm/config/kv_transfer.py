@@ -190,11 +190,27 @@ class KVTransferConfig:
     Both P and D instances must enable this option. The producer omits
     decoder-only replay weights past L20's global-cache producer and completes
     cache-only requests without sampling. The consumer transfers only the
-    model's global Main-KV/Indexer-K state and reconstructs local SWA/draft
-    state.
+    model's global Main-KV/Indexer-K state, encoder SWA/compressor rings, and
+    L20 boundary activation cache (`h_20`), and replays L20..39 locally.
     """
 
-    def dsv41_encoder_only_nixl_role(self) -> str | None:
+    dsv41_exact_yoco_handoff: bool = False
+    """DeepSeek-V4.1 YOCO exact trailing-128 SWA P/D handoff on NixlConnector
+    (or MultiConnector pairing NixlConnector with MooncakeStoreConnector).
+
+    Both P and D instances must enable this option (mutually exclusive with
+    `dsv41_encoder_only_prefill`). The producer runs L0..19 on all prompt
+    tokens and L20..39 ONLY on each request's trailing `<= sliding_window`
+    (128) tokens via `DecoderReplayLayers`, omits `lm_head`, and completes
+    cache-only requests without sampling. NIXL transfers Global Main-KV and
+    Indexer-K, complete L0..39 SWA KV, L2/L8/L14 compressor rings, and
+    (when enabled via `prefill_context_kv_only`) DSpark context SWA KV — all
+    TP-replicated (`max_tp_shards=1`), eliminating the `h_20` boundary cache,
+    eliminating Decode's 128-token replay pass, and decoupling P parallelism
+    from Decode (e.g. `P(TP4)` or `P(EP4, DP2xCP2, TP1)` -> `D(DP8, EP8, TP1)`).
+    """
+
+    def dsv41_handoff_nixl_role(self) -> str | None:
         """Resolve the NIXL role for direct NixlConnector or MultiConnector."""
         if self.kv_connector in _NIXL_PULL_CONNECTORS:
             return self.kv_role
@@ -208,18 +224,33 @@ class KVTransferConfig:
                 return nixl_children[0].get("kv_role")
         return None
 
+    def dsv41_encoder_only_nixl_role(self) -> str | None:
+        """Resolve the NIXL role for direct NixlConnector or MultiConnector."""
+        return self.dsv41_handoff_nixl_role()
+
     def compile_factors(self) -> CompileFactors:
         """Return fields that affect the compiled computation graph."""
         if self.dsv41_encoder_only_prefill:
             return {
                 "dsv41_encoder_only_prefill": True,
-                "kv_role": self.dsv41_encoder_only_nixl_role() or self.kv_role,
+                "kv_role": self.dsv41_handoff_nixl_role() or self.kv_role,
+            }
+        if self.dsv41_exact_yoco_handoff:
+            return {
+                "dsv41_exact_yoco_handoff": True,
+                "kv_role": self.dsv41_handoff_nixl_role() or self.kv_role,
             }
         return {}
 
     def __post_init__(self) -> None:
         if self.engine_id is None:
             self.engine_id = str(uuid.uuid4())
+
+        if self.dsv41_encoder_only_prefill and self.dsv41_exact_yoco_handoff:
+            raise ValueError(
+                "dsv41_encoder_only_prefill and dsv41_exact_yoco_handoff are "
+                "mutually exclusive; enable at most one."
+            )
 
         if self.kv_role is not None and self.kv_role not in get_args(KVRole):
             raise ValueError(
@@ -308,6 +339,21 @@ class KVTransferConfig:
             target_total_tokens=target_total,
             min_tokens_per_step=min_tokens,
         )
+
+    def get_dsv41_boundary_block_size(self) -> int | None:
+        """Optional max block size cap for `DeepseekV4BoundaryCache` (`h_20`),
+        e.g. `{"dsv41_boundary_block_size": 1}` so heterogeneous `P(TP=4)` and
+        `D(TP=1)` agree on `(block_size=1, shard_row_bytes=5632)` with zero
+        KV pool `bytes_per_block` inflation."""
+        value = self._get_positive_int_extra_config("dsv41_boundary_block_size")
+        if value is None:
+            return None
+        if value > 32 or (value & (value - 1)) != 0:
+            raise ValueError(
+                "dsv41_boundary_block_size must be a power of two in [1, 32], "
+                f"got {value!r}."
+            )
+        return value
 
     def get_dsv41_boundary_decoder_cudagraph_sizes(self) -> tuple[int, ...] | None:
         """Optional explicit PIECEWISE CUDA graph capture sizes for the

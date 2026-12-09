@@ -1823,6 +1823,8 @@ class DeepseekV4GlobalCacheWriter(nn.Module, AttentionLayerBase):
         self.backend_cls = attn_cls.backend_cls
         self.compressor_cls = attn_cls.compressor_cls
         self.is_kv_source = True
+        self.use_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
+        self.cp_group = get_pcp_group() if self.use_pcp else None
 
         compress_ratios = getattr(config, "compress_ratios", None)
         if compress_ratios is not None and layer_id < len(compress_ratios):
@@ -1917,7 +1919,13 @@ class DeepseekV4GlobalCacheWriter(nn.Module, AttentionLayerBase):
     ) -> None:
         """Publish this boundary layer's Main KV and Indexer K only."""
         kv_score = self._compressor_kv_score(hidden_states)
-        if group is None:
+        if group is None and self.use_pcp:
+            assert self.cp_group is not None
+            latent = self.compressor(kv_score, positions)
+            cache_positions = self.cp_group.all_gather(positions, dim=0)
+            if latent is not None:
+                latent = self.cp_group.all_gather(latent, dim=0)
+        elif group is None:
             latent = self.compressor(kv_score, positions)
             cache_positions = positions
         else:

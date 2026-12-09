@@ -127,6 +127,7 @@ class Scheduler(SchedulerInterface):
     _pending_prefill_steps: deque[tuple[float, int]] | None = None
     dynamic_spec_controller: DynamicSpeculationController | None = None
     is_dsv41_encoder_only_prefill: bool = False
+    is_dsv41_cache_only_prefill: bool = False
 
     def __init__(
         self,
@@ -163,6 +164,10 @@ class Scheduler(SchedulerInterface):
         self.is_mm_encoder_only = vllm_config.is_mm_encoder_only
         self.is_dsv41_encoder_only_prefill = (
             getattr(vllm_config, "is_dsv41_encoder_only_prefill", False) is True
+        )
+        self.is_dsv41_cache_only_prefill = (
+            self.is_dsv41_encoder_only_prefill
+            or getattr(vllm_config, "is_dsv41_cache_only_prefill", False) is True
         )
 
         # include_finished_set controls whether a separate set of finished
@@ -1113,7 +1118,9 @@ class Scheduler(SchedulerInterface):
             running_ec_start = (
                 request.num_computed_tokens - request.num_output_placeholders
             )
-            if not self.is_dsv41_encoder_only_prefill:
+            if not (
+                self.is_dsv41_cache_only_prefill or self.is_dsv41_encoder_only_prefill
+            ):
                 running_ec_start = max(running_ec_start, request.boundary_replay_end)
             if self._ec_transfer_pending(request, running_ec_start):
                 req_index += 1
@@ -1152,7 +1159,10 @@ class Scheduler(SchedulerInterface):
             # handoffs do not mix boundary-skipped tokens with uncached suffix
             # tokens that still require L0..19 + multimodal embeddings.
             if (
-                not self.is_dsv41_encoder_only_prefill
+                not (
+                    self.is_dsv41_cache_only_prefill
+                    or self.is_dsv41_encoder_only_prefill
+                )
                 and self.scheduler_config.enable_chunked_prefill
                 and request.boundary_replay_end > request.num_computed_tokens
             ):
@@ -1180,7 +1190,10 @@ class Scheduler(SchedulerInterface):
                 running_boundary_replay_end = (
                     request.boundary_replay_end
                     if (
-                        not self.is_dsv41_encoder_only_prefill
+                        not (
+                            self.is_dsv41_cache_only_prefill
+                            or self.is_dsv41_encoder_only_prefill
+                        )
                         and request.boundary_replay_end > 0
                         and request.num_computed_tokens + num_new_tokens
                         <= request.boundary_replay_end
@@ -1698,7 +1711,11 @@ class Scheduler(SchedulerInterface):
                         )
                     ec_computed_tokens = (
                         num_computed_tokens
-                        if boundary_loaded and not self.is_dsv41_encoder_only_prefill
+                        if boundary_loaded
+                        and not (
+                            self.is_dsv41_cache_only_prefill
+                            or self.is_dsv41_encoder_only_prefill
+                        )
                         else effective_computed_tokens
                     )
                     if self._ec_transfer_pending(request, ec_computed_tokens):
@@ -1727,7 +1744,10 @@ class Scheduler(SchedulerInterface):
                     effective_computed_tokens = num_computed_tokens
                     ec_computed_tokens = (
                         max(effective_computed_tokens, request.boundary_replay_end)
-                        if not self.is_dsv41_encoder_only_prefill
+                        if not (
+                            self.is_dsv41_cache_only_prefill
+                            or self.is_dsv41_encoder_only_prefill
+                        )
                         else effective_computed_tokens
                     )
 
@@ -1892,7 +1912,10 @@ class Scheduler(SchedulerInterface):
                         else request.boundary_replay_end
                     )
                     if (
-                        not self.is_dsv41_encoder_only_prefill
+                        not (
+                            self.is_dsv41_cache_only_prefill
+                            or self.is_dsv41_encoder_only_prefill
+                        )
                         and self.scheduler_config.enable_chunked_prefill
                         and not pad_spec_decode
                         and effective_boundary_replay_end > num_computed_tokens
@@ -1930,7 +1953,10 @@ class Scheduler(SchedulerInterface):
                         waiting_boundary_replay_end = (
                             effective_boundary_replay_end
                             if (
-                                not self.is_dsv41_encoder_only_prefill
+                                not (
+                                    self.is_dsv41_cache_only_prefill
+                                    or self.is_dsv41_encoder_only_prefill
+                                )
                                 and not pad_spec_decode
                                 and effective_boundary_replay_end > 0
                                 and num_computed_tokens + num_new_tokens
@@ -2849,7 +2875,11 @@ class Scheduler(SchedulerInterface):
         # the transferred boundary cache (`h_20`) and never need ViT embeddings.
         effective_boundary_end = (
             0
-            if self.is_dsv41_encoder_only_prefill or self.is_encoder_decoder
+            if (
+                self.is_dsv41_cache_only_prefill
+                or self.is_dsv41_encoder_only_prefill
+                or self.is_encoder_decoder
+            )
             else (
                 request.boundary_replay_end
                 if boundary_replay_end is None
@@ -3285,7 +3315,7 @@ class Scheduler(SchedulerInterface):
             status_before_stop = request.status
 
             # Check for stop and update request status.
-            if self.is_dsv41_encoder_only_prefill:
+            if self.is_dsv41_cache_only_prefill or self.is_dsv41_encoder_only_prefill:
                 assert not new_token_ids
                 if (
                     not output_is_stale
@@ -4379,7 +4409,7 @@ class Scheduler(SchedulerInterface):
         return len(self.requests) > (num_running + num_waiting)
 
     def _needs_no_more_steps(self, request: Request) -> bool:
-        if self.is_dsv41_encoder_only_prefill:
+        if self.is_dsv41_cache_only_prefill or self.is_dsv41_encoder_only_prefill:
             return request.num_computed_tokens >= request.num_prompt_tokens
         return (
             request.num_output_placeholders > 0

@@ -177,6 +177,20 @@ class DeepseekV4SWACache(torch.nn.Module, AttentionLayerBase):
             # unaligned prompt length `H` never retires block `(H - window) // bs`
             # during P->D handoff or chunked L20..39 replay.
             extra_retained_tokens = 1
+        elif getattr(vllm_config, "uses_dsv41_exact_yoco_handoff", False) is True:
+            from vllm.model_executor.models.utils import extract_layer_index
+
+            # Keep all 40 target SWA layers (L0..39) in one partition and
+            # DSpark draft SWA layers (L40..42, named `model.layers.40..` or
+            # `draft_model.*`) in their own windowed draft bucket.
+            num_target_layers = getattr(
+                vllm_config.model_config.hf_text_config, "num_hidden_layers", None
+            )
+            layer_id = extract_layer_index(self.prefix)
+            is_draft_swa = self.is_draft_layer or (
+                num_target_layers is not None and layer_id >= num_target_layers
+            )
+            transfer_partition = "draft_swa" if is_draft_swa else "target_swa"
         return SlidingWindowManager.layer_config(
             spec,
             sliding_window=self.window_size,
