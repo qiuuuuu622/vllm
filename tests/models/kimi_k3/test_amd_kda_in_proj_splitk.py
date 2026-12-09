@@ -201,10 +201,14 @@ def test_project_in_proj_routes_decode_and_falls_back_for_prefill(
     assert akr_kda.run_in_proj(layer, fake_qa) is None
 
     # Temporary forward override (as in sequence_parallel._Override) bypasses akr.
-    linear.forward = lambda t: (torch.full((t.shape[0], N_KDA), 3.0), None)
+    setattr(
+        linear,
+        "forward",
+        lambda t: (torch.full((t.shape[0], N_KDA), 3.0), None),
+    )
     x16 = torch.zeros((16, K_KDA), dtype=torch.bfloat16)
     assert akr_kda.run_in_proj(layer, x16) is None
-    del linear.forward
+    delattr(linear, "forward")
 
     # Env overrides: MIN_M, MAX_M, VARIANT.
     monkeypatch.setenv("VLLM_KIMI_AKR_KDA_IN_PROJ_MIN_M", "64")
