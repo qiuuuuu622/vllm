@@ -282,12 +282,12 @@ def _make_mock_ipc_env(monkeypatch: pytest.MonkeyPatch, world_size: int) -> Mock
 @pytest.mark.parametrize(
     ("num_positions", "logits_dtype", "compact_env"),
     [
-        # 1M GLM-5.3 4B compact (W=8 -> 15b score + 17b local_id; W=2 -> 8B fallback)
+        # 1M FP32 -> 8B (the score key needs all 32 bits)
         (1048576, torch.float32, "1"),
-        # 512K BF16 4B compact (full 16b BF16 score)
+        # 512K BF16 4B compact (full 16b BF16 score; W<8 -> 8B fallback)
         (524288, torch.bfloat16, "1"),
         # Explicit 8B fallback
-        (1048576, torch.float32, "0"),
+        (524288, torch.bfloat16, "0"),
     ],
 )
 def test_owner_sharded_merge_bit_exact_against_replicated_reference(
@@ -308,11 +308,12 @@ def test_owner_sharded_merge_bit_exact_against_replicated_reference(
         num_positions, world_size, cp_interleave, logits_dtype
     )
     compact = spec is not None
-    # Verify 1M @ W=8 stays 100% native 4B compact (zero context cap!).
-    if num_positions == 1048576 and world_size == 8 and compact_env == "1":
+    if world_size == 8 and logits_dtype == torch.bfloat16 and compact_env == "1":
         assert spec == dcp_topk_plan.DCPTopkCompactWireSpec(
-            wire_score_bits=15, local_id_bits=17
+            wire_score_bits=16, local_id_bits=16
         )
+    elif logits_dtype == torch.float32:
+        assert spec is None
 
     score_bits = 16 if logits_dtype == torch.bfloat16 else 32
     id_bits = (num_positions - 1).bit_length()
@@ -819,8 +820,8 @@ def test_merge_dcp_topk_global_routes_sharded_ipc_and_respects_kill_switch(
         logits48,
         idx48,
         2048,
-        logits_dtype=torch.float32,
-        num_positions=1048576,
+        logits_dtype=torch.bfloat16,
+        num_positions=524288,
         ordered=True,
     )
     assert len(seen["sharded_merge"]) == 1
@@ -828,9 +829,9 @@ def test_merge_dcp_topk_global_routes_sharded_ipc_and_respects_kill_switch(
     assert seen["sharded_merge"][0] == (
         48,
         64,
-        32,
-        20,
-        {"wire_score_bits": 15, "local_id_bits": 17, "owner_filtered": False},
+        16,
+        19,
+        {"wire_score_bits": 16, "local_id_bits": 16, "owner_filtered": False},
     )
     # Descending sort applied when ordered=True.
     assert torch.equal(idx48[0], torch.arange(2047, -1, -1, dtype=torch.int32))
@@ -841,16 +842,16 @@ def test_merge_dcp_topk_global_routes_sharded_ipc_and_respects_kill_switch(
         logits48,
         idx48,
         2048,
-        logits_dtype=torch.float32,
-        num_positions=1048576,
+        logits_dtype=torch.bfloat16,
+        num_positions=524288,
         owner_filtered=True,
     )
     assert seen["sharded_merge"][0] == (
         48,
         64,
-        32,
-        20,
-        {"wire_score_bits": 15, "local_id_bits": 17, "owner_filtered": True},
+        16,
+        19,
+        {"wire_score_bits": 16, "local_id_bits": 16, "owner_filtered": True},
     )
 
     # 2) rows=1 (calibrated False bucket) -> replicated AG!
@@ -858,7 +859,7 @@ def test_merge_dcp_topk_global_routes_sharded_ipc_and_respects_kill_switch(
     logits1 = torch.zeros((1, 16), dtype=torch.float32)
     idx1 = torch.full((1, 2048), -1, dtype=torch.int32)
     dcp_aggregate.DcpTopkAggregator(0, 8, 64).merge(
-        logits1, idx1, 2048, logits_dtype=torch.float32, num_positions=1048576
+        logits1, idx1, 2048, logits_dtype=torch.bfloat16, num_positions=524288
     )
     assert seen["sharded_merge"] == []
     assert seen["replicated_ag"] == [(1, 4096)]
@@ -867,7 +868,7 @@ def test_merge_dcp_topk_global_routes_sharded_ipc_and_respects_kill_switch(
     seen["replicated_ag"].clear()
     monkeypatch.setenv("VLLM_DCP_TOPK_PCIE_SHARDED", "0")
     dcp_aggregate.DcpTopkAggregator(0, 8, 64).merge(
-        logits48, idx48, 2048, logits_dtype=torch.float32, num_positions=1048576
+        logits48, idx48, 2048, logits_dtype=torch.bfloat16, num_positions=524288
     )
     assert seen["sharded_merge"] == []
     assert seen["replicated_ag"] == [(48, 4096)]
@@ -939,11 +940,11 @@ def _import_pingpong_cutedsl_for_warmup_test(monkeypatch: pytest.MonkeyPatch):
 
 @pytest.mark.parametrize("compact_env", ["1", "0"])
 @pytest.mark.parametrize("use_pdl", [False, True])
-def test_warmup_compile_keys_match_runtime_glm53_1m(
+def test_warmup_compile_keys_match_runtime(
     monkeypatch: pytest.MonkeyPatch, compact_env: str, use_pdl: bool
 ):
     """Warmup `CompileKey`s for PackScatter, Barrier, and PingPongRankMajor
-    match exact runtime arguments for 1M GLM-5.3 (`topk=2048, W=8,
+    match exact runtime arguments for 512K BF16 logits (`topk=2048, W=8,
     cp_interleave=64`), and PingPongRankMajor uses distinct symbolic dims for
     `max_shard_rows` and `shard_rows` so one compiled kernel serves all buckets."""
     monkeypatch.setenv("VLLM_DCP_TOPK_COMPACT_WIRE", compact_env)
@@ -970,11 +971,11 @@ def test_warmup_compile_keys_match_runtime_glm53_1m(
             cp_kv_cache_interleave_size=64,
         ),
         model_config=SimpleNamespace(
-            max_model_len=1048576,
+            max_model_len=524288,
             hf_text_config=SimpleNamespace(index_topk=2048, index_kpool=1),
         ),
         attention_config=SimpleNamespace(
-            resolve_indexer_logits_dtype=lambda default: "float32",
+            resolve_indexer_logits_dtype=lambda default: "bfloat16",
         ),
     )
 
@@ -1001,8 +1002,8 @@ def test_warmup_compile_keys_match_runtime_glm53_1m(
         my_rank=3,
         world_size=8,
         compact=compact,
-        wire_score_bits=15 if compact else 0,
-        local_id_bits=17 if compact else 0,
+        wire_score_bits=16 if compact else 0,
+        local_id_bits=16 if compact else 0,
         cp_interleave=1 if compact else 64,
         has_row_starts=False,
         topk=2048,
@@ -1040,9 +1041,9 @@ def test_warmup_compile_keys_match_runtime_glm53_1m(
         topk=2048,
         num_candidates=16384,
         use_pdl=use_pdl,
-        score_bits=15 if compact else 32,
-        id_bits=20,
-        local_id_bits=17 if compact else 0,
+        score_bits=16,
+        id_bits=19,
+        local_id_bits=16 if compact else 0,
         cp_interleave=64 if compact else 1,
     )
     assert pp_keys == {expected_pp}
