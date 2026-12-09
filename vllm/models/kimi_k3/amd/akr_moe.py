@@ -40,6 +40,9 @@ comm buffers (AttnRes mailboxes 14 MiB, latent tail 3.5 MiB).
 """
 
 import dataclasses
+import os
+import re
+import sys
 from typing import Any
 
 import torch
@@ -48,6 +51,16 @@ import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
 from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.logger import init_logger
+from vllm.model_executor.layers.fused_moe.config import RoutedScaleMode
+from vllm.model_executor.layers.fused_moe.router.base_router import (
+    get_moe_padding_mask,
+)
+from vllm.model_executor.layers.fused_moe.router.routing_simulator_router import (
+    RoutingSimulatorRouter,
+)
+from vllm.model_executor.layers.fused_moe.router.zero_expert_router import (
+    ZeroExpertRouter,
+)
 from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
     SharedExpertsOrder,
 )
@@ -58,6 +71,10 @@ from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 logger = init_logger(__name__)
 
 MAX_M = 192
+ROUTER_MAX_M = 320  # widened router_sigmoid_bias_topk ceiling (aux=None)
+_LEGACY_ROUTER_MAX_M = MAX_M  # fail-safe fallback on unpatched / unknown wrappers
+_ROUTER_DEFAULT_KEY = (896, 7168, 16)
+_RANGE_HI_RE = re.compile(r"\b1\.\.(\d+)\)")
 SLOT_FOLD_MAX_M = 64
 
 
@@ -97,6 +114,119 @@ def _topk(moe) -> int:
 _AUX: dict = {}
 # (device index, M) warmed for router_sigmoid_bias_topk on aux_stream()
 _WARMED_AUX_ROUTER: set[tuple[int, int]] = set()
+# (device index, stream handle, mt) warmed for router_sigmoid_bias_topk(..., aux=None)
+_WARMED_STOCK_ROUTER: set[tuple[int | None, int, int]] = set()
+
+
+def _router_key(moe: Any | None = None) -> tuple[int, int, int]:
+    if moe is not None:
+        gate = getattr(moe, "gate", None)
+        weight = getattr(gate, "weight", None)
+        experts = getattr(moe, "experts", None)
+        moe_cfg = getattr(experts, "moe_config", None)
+        topk = getattr(moe_cfg, "experts_per_token", None)
+        if (
+            weight is not None
+            and getattr(weight, "ndim", 0) == 2
+            and isinstance(topk, int)
+            and topk > 0
+        ):
+            return (int(weight.shape[0]), int(weight.shape[1]), topk)
+    return _ROUTER_DEFAULT_KEY
+
+
+def _host_max_m(host: Any) -> int | None:
+    if host is None:
+        return None
+    for candidate in (host, getattr(host, "host", None)):
+        if candidate is None:
+            continue
+        for attr in ("MAX_M", "MAX_ROWS"):
+            val = getattr(candidate, attr, None)
+            if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                return val
+        mt_max = getattr(candidate, "MT_MAX", None)
+        if isinstance(mt_max, int) and not isinstance(mt_max, bool) and mt_max > 0:
+            return 16 * mt_max
+    return None
+
+
+def _route_router_host(mod: Any, key: tuple[int, int, int]) -> Any:
+    routes = getattr(mod, "_ROUTES", None)
+    host_fn = getattr(routes, "host", None)
+    if callable(host_fn):
+        try:
+            host = host_fn(key)
+            if host is not None:
+                return host
+        except KeyError:
+            pass
+    shape_host = getattr(mod, "_shape_host", None)
+    if callable(shape_host):
+        try:
+            host = shape_host(key)
+            if host is not None:
+                return host
+        except KeyError:
+            pass
+    return None
+
+
+def _router_max_rows(
+    moe: Any | None = None,
+    *,
+    key: tuple[int, int, int] | None = None,
+    reason: str | None = None,
+) -> int:
+    """Live row ceiling of the installed amd_kernels `router_sigmoid_bias_topk`
+    kernel, probed across both newer `_ROUTES` and legacy `_shape_host` / `MAX_M`
+    wrappers, capped at `ROUTER_MAX_M` (320) with fail-safe fallback `192`."""
+    shape_key = _router_key(moe) if key is None else key
+    try:
+        lib = _moe()
+    except ImportError:
+        return min(ROUTER_MAX_M, _LEGACY_ROUTER_MAX_M)
+    fn = getattr(lib, "router_sigmoid_bias_topk", None)
+    fn_mod_name = getattr(fn, "__module__", "")
+    fn_mod = (
+        sys.modules.get(fn_mod_name)
+        if isinstance(fn_mod_name, str) and fn_mod_name.startswith("amd_kernels.")
+        else None
+    )
+    for mod in (getattr(lib, "router", None), fn_mod, getattr(lib, "host", None), lib):
+        if mod is None:
+            continue
+        cap = _host_max_m(_route_router_host(mod, shape_key))
+        if cap is not None:
+            return min(ROUTER_MAX_M, cap)
+        cap = _host_max_m(mod)
+        if cap is not None:
+            return min(ROUTER_MAX_M, cap)
+    if reason:
+        m = _RANGE_HI_RE.search(reason)
+        if m:
+            return min(ROUTER_MAX_M, int(m.group(1)))
+    return min(ROUTER_MAX_M, _LEGACY_ROUTER_MAX_M)
+
+
+def router_max_rows(moe: Any | None = None) -> int:
+    """Effective row ceiling for the stock-experts fused router path.
+
+    Honors `VLLM_KIMI_AKR_ROUTER_MAX_M` (0 disables; positive values clamp to the
+    live kernel cap from `_router_max_rows(moe)` so an env override never exceeds
+    the installed amd_kernels ceiling).
+    """
+    live = _router_max_rows(moe)
+    raw = os.environ.get("VLLM_KIMI_AKR_ROUTER_MAX_M")
+    if raw is None or not raw.strip():
+        return live
+    try:
+        override = int(raw)
+    except ValueError:
+        return live
+    if override <= 0:
+        return 0
+    return min(live, override)
 
 
 def router_overlap_enabled() -> bool:
@@ -170,9 +300,13 @@ def static_unsupported_reason(moe, config) -> str | None:
 
 
 def setup(moe, config) -> bool:
-    """Whether `moe` (KimiMoE) may run the chain; call at the end of
-    KimiMoE.__init__."""
-    if not (akr_switch.on("EXPERTS") or akr_switch.on("LATENT_AR")):
+    """Whether `moe` (KimiMoE) may run the chain or stock-experts fused router;
+    call at the end of KimiMoE.__init__."""
+    if not (
+        akr_switch.on("EXPERTS")
+        or akr_switch.on("LATENT_AR")
+        or akr_switch.on("ROUTER")
+    ):
         return False
     return not akr_config.unsupported_reason(
         "moe", static_unsupported_reason(moe, config)
@@ -258,12 +392,114 @@ def _tail_reason(moe, norm_w, up_w, eps) -> str | None:
     )
 
 
+def _stock_router_runner_ok(moe) -> bool:
+    """Whether `moe.experts` can consume precomputed `(topk_weights fp32,
+    topk_ids int32)` from `router_sigmoid_bias_topk(..., aux=None)`."""
+    runner = getattr(moe, "experts", None)
+    if runner is None or not hasattr(runner, "given_routing"):
+        return False
+    if getattr(runner, "gate", None) is not None:
+        return False
+    moe_cfg = getattr(runner, "moe_config", None)
+    if moe_cfg is None:
+        return False
+    if (
+        getattr(moe_cfg, "is_lora_enabled", False)
+        or getattr(moe_cfg, "is_sequence_parallel", False)
+        or getattr(moe_cfg, "ep_size", 1) > 1
+        or getattr(moe_cfg, "dp_size", 1) > 1
+        or getattr(moe_cfg, "pcp_size", 1) > 1
+    ):
+        return False
+    if getattr(runner, "do_naive_dispatch_combine", False):
+        return False
+    routed_experts = getattr(runner, "routed_experts", None)
+    quant_method = getattr(routed_experts, "quant_method", None)
+    if (
+        quant_method is None
+        or getattr(quant_method, "is_monolithic", True)
+        or getattr(quant_method, "topk_indices_dtype", None) not in (None, torch.int32)
+    ):
+        return False
+    scale_mode = getattr(runner, "routed_scale_mode", RoutedScaleMode.ROUTER)
+    scale = float(getattr(moe, "routed_scaling_factor", 1.0))
+    if scale_mode != RoutedScaleMode.ROUTER and scale != 1.0:
+        return False
+    router = getattr(runner, "router", None)
+    if router is None:
+        return False
+    if (
+        getattr(router, "eplb_state", None) is not None
+        or getattr(router, "capture_fn", None) is not None
+        or getattr(router, "_routing_replay_out", None) is not None
+        or getattr(router, "num_fused_shared_experts", 0) != 0
+        or getattr(router, "scoring_func", None) != "sigmoid"
+        or not getattr(router, "renormalize", False)
+        or getattr(router, "num_expert_group", 1) != 1
+        or getattr(router, "topk_group", 1) != 1
+    ):
+        return False
+    if isinstance(router, (RoutingSimulatorRouter, ZeroExpertRouter)):
+        return False
+    routing_front = getattr(runner, "routing_front", None)
+    consume_fn = getattr(runner, "_consume_given_routing", None)
+    if routing_front is not None and routing_front != consume_fn:
+        return False
+    gate = getattr(moe, "gate", None)
+    return not (
+        gate is None
+        or getattr(gate, "bias", None) is not None
+        or getattr(gate, "e_score_correction_bias", None) is None
+    )
+
+
+def _prepare_stock_router(moe) -> bool:
+    """Validate `router_sigmoid_bias_topk(..., aux=None)` at load time for the
+    stock-experts path (M up to `router_max_rows(moe)`)."""
+    if not akr_switch.on("ROUTER") or not _stock_router_runner_ok(moe):
+        return False
+    cap = router_max_rows(moe)
+    if cap <= 0:
+        return False
+    lib = _moe()
+    gate_w = moe.gate.weight.data
+    bias = moe.gate.e_score_correction_bias.data
+    topk = _topk(moe)
+    if akr_config.unsupported_reason(
+        "moe",
+        lib.router_sigmoid_bias_topk_weight_reason(gate_w, bias, topk=topk),
+    ):
+        return False
+    scale = float(getattr(moe, "routed_scaling_factor", 1.0))
+    dev = gate_w.device
+    hidden = gate_w.shape[1]
+    for m in sorted({1, cap}):
+        why = lib.router_sigmoid_bias_topk_unsupported_reason(
+            _zeros(m, hidden, dev),
+            gate_w,
+            bias,
+            scale,
+            topk=topk,
+            shuffled=False,
+            aux=None,
+        )
+        if akr_config.unsupported_reason("moe", why):
+            return False
+    runner = moe.experts
+    if getattr(runner, "routing_front", None) is None and hasattr(
+        runner, "_consume_given_routing"
+    ):
+        runner.routing_front = runner._consume_given_routing
+    return True
+
+
 def prepare(moe) -> bool:
     """After the weights are loaded and processed: build the layer state (views only);
     returns whether the layer runs the chain (`moe._akr_state`) and/or the stock-experts
-    latent tail."""
+    latent tail / fused router."""
     runner = moe.experts
     moe._akr_state = None
+    moe._akr_stock_router = False
     transform = runner.routed_output_transform
     up = getattr(transform, "up_proj", None)
     tail_ok = (
@@ -289,6 +525,7 @@ def prepare(moe) -> bool:
         norm_w = up_w = None
         eps = 0.0
     runner._akr_tail = (norm_w, up_w, eps) if tail_ok else None
+    moe._akr_stock_router = _prepare_stock_router(moe)
     if not akr_switch.on("EXPERTS"):
         return False
     lib, gl = _moe(), _gemm()
@@ -360,8 +597,6 @@ def max_rows() -> int:
     1.0x uniform) and win up to 128 (1.1-1.4x), so `VLLM_KIMI_AKR_MOE_MAX_M=128` hands
     129..192 rows to the stock experts (their latent all-reduce tail still runs the akr
     kernel)."""
-    import os
-
     try:
         return max(1, min(MAX_M, int(os.environ.get("VLLM_KIMI_AKR_MOE_MAX_M", MAX_M))))
     except ValueError:
@@ -573,6 +808,65 @@ def forward(moe, x: torch.Tensor) -> torch.Tensor:
     return runner._shard_up_proj_tail(exp_out, shared, None)
 
 
+def route_stock_experts(
+    moe, x: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Run widened `router_sigmoid_bias_topk(..., aux=None)` on the stock-experts
+    MoE path to directly produce `(topk_weights fp32 [M, topk], topk_ids int32
+    [M, topk])`, skipping unfused `gate(x)` + `select_experts`.
+
+    Returns None when ineligible or unsupported so the caller falls back cleanly
+    to stock `gate(x)` + `select_experts`.
+    """
+    if not getattr(moe, "_akr_stock_router", False) or not akr_switch.on("ROUTER"):
+        return None
+    if x.ndim != 2 or x.dtype != torch.bfloat16:
+        return None
+    m = x.shape[0]
+    cap = router_max_rows(moe)
+    if not 1 <= m <= cap:
+        return None
+    router = moe.experts.router
+    if (
+        getattr(router, "eplb_state", None) is not None
+        or getattr(router, "capture_fn", None) is not None
+        or getattr(router, "_routing_replay_out", None) is not None
+    ):
+        return None
+    x_c = x if x.is_contiguous() else x.contiguous()
+    gate_w = moe.gate.weight.data
+    bias = moe.gate.e_score_correction_bias.data
+    topk = _topk(moe)
+    scale = float(getattr(moe, "routed_scaling_factor", 1.0))
+    lib = _moe()
+    reason = lib.router_sigmoid_bias_topk_unsupported_reason(
+        x_c,
+        gate_w,
+        bias,
+        scale,
+        topk=topk,
+        shuffled=False,
+        aux=None,
+    )
+    if akr_config.call_unsupported("moe", reason):
+        return None
+    topk_weights, topk_ids = lib.router_sigmoid_bias_topk(
+        x_c,
+        gate_w,
+        bias,
+        scale,
+        topk=topk,
+        shuffled=False,
+        aux=None,
+    )
+    if getattr(router, "masks_padding", False):
+        is_padding = get_moe_padding_mask(m)
+        if is_padding is not None:
+            topk_weights = topk_weights.masked_fill(is_padding.unsqueeze(1), 0)
+            topk_ids = topk_ids.masked_fill(is_padding.unsqueeze(1), -1)
+    return topk_weights, topk_ids
+
+
 def tail_stock_experts(
     runner, fused_output: torch.Tensor, shared_output: torch.Tensor
 ) -> bool:
@@ -675,41 +969,97 @@ def _prewarm_one(moe, m: int, dev: torch.device) -> None:
     lib.mxfp4_moe_experts(codes, scales, st.weights, sort, reduce=not fold)
 
 
+def _stream_handle() -> int:
+    stream = current_stream()
+    return int(getattr(stream, "cuda_stream", 0)) if stream is not None else 0
+
+
+def _prewarm_stock_router_one(moe, m: int, dev: torch.device) -> None:
+    if not getattr(moe, "_akr_stock_router", False) or not akr_switch.on("ROUTER"):
+        return
+    mt = (m + 15) // 16
+    key = (dev.index, _stream_handle(), mt)
+    if key in _WARMED_STOCK_ROUTER:
+        return
+    gate_w = moe.gate.weight.data
+    bias = moe.gate.e_score_correction_bias.data
+    topk = _topk(moe)
+    scale = float(getattr(moe, "routed_scaling_factor", 1.0))
+    x = torch.zeros(m, gate_w.shape[1], dtype=torch.bfloat16, device=dev)
+    lib = _moe()
+    reason = lib.router_sigmoid_bias_topk_unsupported_reason(
+        x,
+        gate_w,
+        bias,
+        scale,
+        topk=topk,
+        shuffled=False,
+        aux=None,
+    )
+    if akr_config.call_unsupported("moe", reason):
+        return
+    lib.router_sigmoid_bias_topk(
+        x,
+        gate_w,
+        bias,
+        scale,
+        topk=topk,
+        shuffled=False,
+        aux=None,
+    )
+    _WARMED_STOCK_ROUTER.add(key)
+
+
 def prewarm_for_tokens(moe, num_tokens: int) -> None:
-    """Ensure per-M router aux buffers exist eagerly before FULL capture."""
-    if getattr(moe, "_akr_state", None) is None or not (1 <= num_tokens <= max_rows()):
+    """Ensure per-M router aux buffers and stock-router workspaces exist eagerly
+    before FULL capture."""
+    st = getattr(moe, "_akr_state", None)
+    stock_router = getattr(moe, "_akr_stock_router", False)
+    if st is None and not stock_router:
         return
     dev = torch.device("cuda", torch.accelerator.current_device_index())
-    key = (dev.index, num_tokens)
-    if key in _AUX and (not router_overlap_enabled() or key in _WARMED_AUX_ROUTER):
+    if st is not None and 1 <= num_tokens <= max_rows():
+        key = (dev.index, num_tokens)
+        if key in _AUX and (not router_overlap_enabled() or key in _WARMED_AUX_ROUTER):
+            return
+        _prewarm_one(moe, num_tokens, dev)
         return
-    _prewarm_one(moe, num_tokens, dev)
+    if stock_router and 1 <= num_tokens <= router_max_rows(moe):
+        _prewarm_stock_router_one(moe, num_tokens, dev)
 
 
 def prewarm_capture_stream(moe) -> None:
     """One eager call of the stream-keyed kernels on the CURRENT stream.
 
     Covers router slabs / aux ids per row count, experts slots and down-projection
-    partials for every graph size <= max rows: it allocates their workspaces and
-    compiles every variant outside a capture. Run once on the main stream at load and
-    once on the graph-capture stream when `graph_capture` is entered
+    partials for every graph size <= max rows, plus `aux=None` router slabs up to
+    `router_max_rows(moe)` on the stock-experts path: it allocates their workspaces
+    and compiles every variant outside a capture. Run once on the main stream at load
+    and once on the graph-capture stream when `graph_capture` is entered
     (akr_runtime.install_capture_hook); the weights are the layer's own, the inputs
     zeros."""
-    if getattr(moe, "_akr_state", None) is None:
+    st = getattr(moe, "_akr_state", None)
+    stock_router = getattr(moe, "_akr_stock_router", False)
+    if st is None and not stock_router:
         return
     dev = torch.device("cuda", torch.accelerator.current_device_index())
     from vllm.config import get_current_vllm_config_or_none
 
     cfg = get_current_vllm_config_or_none()
-    hi = max_rows()
-    sizes = [
-        m
-        for m in (cfg.compilation_config.cudagraph_capture_sizes if cfg else [])
-        if 1 <= m <= hi
-    ]
-    sizes = sorted(set(sizes) | {min(16, hi), hi})
-    for m in sizes:
-        _prewarm_one(moe, m, dev)
+    capture_sizes = cfg.compilation_config.cudagraph_capture_sizes if cfg else []
+    hi = max_rows() if st is not None else 0
+    if st is not None:
+        sizes = [m for m in capture_sizes if 1 <= m <= hi]
+        sizes = sorted(set(sizes) | {min(16, hi), hi})
+        for m in sizes:
+            _prewarm_one(moe, m, dev)
+    if stock_router:
+        router_hi = router_max_rows(moe)
+        if router_hi > hi:
+            router_sizes = [m for m in capture_sizes if hi < m <= router_hi]
+            router_sizes = sorted(set(router_sizes) | {router_hi})
+            for m in router_sizes:
+                _prewarm_stock_router_one(moe, m, dev)
 
 
 def warm_tail(moe) -> None:

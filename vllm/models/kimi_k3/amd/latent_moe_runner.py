@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, cast
 
 import torch
@@ -107,6 +109,38 @@ class ROCmLatentMoERunner(MoERunner):
         self._quantized_routed_input: bool | None = None
         self._akr_tail = None
         self._akr_defer_final = False
+        self._given_routing = threading.local()
+        self.routing_front = self._consume_given_routing
+
+    def _consume_given_routing(
+        self,
+        runner: MoERunner,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        input_ids: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        local = getattr(self, "_given_routing", None)
+        if local is None:
+            return None
+        given = getattr(local, "routing", None)
+        if given is not None:
+            local.routing = None
+        return given
+
+    @contextmanager
+    def given_routing(
+        self, topk_weights: torch.Tensor, topk_ids: torch.Tensor
+    ) -> Iterator[None]:
+        """Supply precomputed `(topk_weights, topk_ids)` to the runner call inside
+        this block on the current thread (e.g. from `amd_kernels` fused router)."""
+        local = getattr(self, "_given_routing", None)
+        if local is None:
+            local = self._given_routing = threading.local()
+        local.routing = (topk_weights, topk_ids)
+        try:
+            yield
+        finally:
+            local.routing = None
 
     def _shard_up_proj_tail(
         self,
