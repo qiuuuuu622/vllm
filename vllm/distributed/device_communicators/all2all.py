@@ -1483,9 +1483,17 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
         super().__init__(cpu_group, tcp_store_group)
         self.handle_cache = Cache()
         self._green_ctx_comm_sms: int | None = None
+        self._dispatch_out_cache: dict[tuple[Any, ...], tuple[torch.Tensor, ...]] = {}
 
     def max_sms_used(self) -> int | None:
         return self._green_ctx_comm_sms
+
+    def get_dispatch_out_cache(
+        self,
+    ) -> dict[tuple[Any, ...], tuple[torch.Tensor, ...]]:
+        """Return persistent per-buffer dispatch output cache shared across
+        MoE layers using the same RDMA buffer handles."""
+        return self._dispatch_out_cache
 
     @staticmethod
     def _build_config(
@@ -1583,6 +1591,7 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
         return self.handle_cache.get_or_create(cache_kwargs, _create)
 
     def destroy(self) -> None:
+        self._dispatch_out_cache.clear()
         with self.handle_cache._lock:
             handles = list(self.handle_cache._cache.values())
             self.handle_cache._cache.clear()

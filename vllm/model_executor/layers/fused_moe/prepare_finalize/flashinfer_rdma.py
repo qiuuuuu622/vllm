@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import inspect
 import math
+import weakref
 from collections.abc import Callable
 from typing import Any
 
@@ -35,15 +37,24 @@ from vllm.v1.worker.ubatching import (
 RDMA_FP8_QUANT_BLOCK_SHAPE = [128, 128]
 _PLANNED_REDUCTION = "bf16_local_partial_planned"
 
+# Fallback cache shared across layers holding the same RdmaMoeAlltoAll buffer
+# when a caller does not pass FlashInferRdmaAll2AllManager.get_dispatch_out_cache().
+# Weak keys automatically evict entries when the RDMA buffer is closed/GC'd.
+_FALLBACK_DISPATCH_OUT_CACHE: weakref.WeakKeyDictionary[
+    Any, dict[tuple[Any, ...], tuple[torch.Tensor, ...]]
+] = weakref.WeakKeyDictionary()
+
 
 def _record_current_stream(*tensors: Any) -> None:
     """Inform the caching allocator that the current CUDA stream uses tensors."""
+    cuda_tensors = [t for t in tensors if isinstance(t, torch.Tensor) and t.is_cuda]
+    if not cuda_tensors:
+        return
     stream = current_stream()
     if not isinstance(stream, torch.cuda.Stream):
         return
-    for tensor in tensors:
-        if isinstance(tensor, torch.Tensor) and tensor.is_cuda:
-            tensor.record_stream(stream)
+    for tensor in cuda_tensors:
+        tensor.record_stream(stream)
 
 
 def _takes_fp8_block_input(quant_config: FusedMoEQuantConfig | None) -> bool:
@@ -99,6 +110,10 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         num_dispatchers: int,
         nvfp4_global_scale: float = 256.0,
         global_to_physical: torch.Tensor | None = None,
+        *,
+        dispatch_out_cache: (
+            dict[tuple[Any, ...], tuple[torch.Tensor, ...]] | None
+        ) = None,
     ):
         super().__init__()
 
@@ -113,6 +128,13 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         self.nvfp4_global_scale = float(nvfp4_global_scale)
         self.handles: list[Any | None] = [None, None]
         self._combine_global_scale: torch.Tensor | None = None
+        self._shared_dispatch_out_cache: (
+            dict[tuple[Any, ...], tuple[torch.Tensor, ...]] | None
+        ) = dispatch_out_cache
+        self._local_dispatch_out_cache: dict[
+            tuple[Any, ...], tuple[torch.Tensor, ...]
+        ] = {}
+        self._dispatch_out_supported_cache: dict[type, bool] = {}
 
         topk_dtype = self.topk_indices_dtype()
 
@@ -153,6 +175,133 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             and not _is_current_stream_capturing()
             and dbo_green_ctx_streams() is not None
         )
+
+    def _supports_dispatch_out(self, buf: Any) -> bool:
+        buf_type = type(buf)
+        cached = self._dispatch_out_supported_cache.get(buf_type)
+        if cached is not None:
+            return cached
+        dispatch_fn = getattr(buf, "dispatch", None)
+        if dispatch_fn is None:
+            supported = False
+        else:
+            try:
+                params = inspect.signature(dispatch_fn).parameters
+                supported = "out" in params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                )
+            except (TypeError, ValueError):
+                supported = False
+        self._dispatch_out_supported_cache[buf_type] = supported
+        return supported
+
+    def _resolve_dispatch_out_cache(
+        self, buf: Any
+    ) -> dict[tuple[Any, ...], tuple[torch.Tensor, ...]]:
+        if self._shared_dispatch_out_cache is not None:
+            return self._shared_dispatch_out_cache
+        try:
+            buf_cache = _FALLBACK_DISPATCH_OUT_CACHE.get(buf)
+            if buf_cache is None:
+                buf_cache = {}
+                _FALLBACK_DISPATCH_OUT_CACHE[buf] = buf_cache
+            return buf_cache
+        except TypeError:
+            # Non-weakrefable test doubles fall back to an instance-local cache.
+            return self._local_dispatch_out_cache
+
+    def _get_dispatch_out(
+        self,
+        buf: Any,
+        *,
+        num_experts: int,
+        hidden_size: int,
+        output_dtype: str,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, ...] | None:
+        """Return persistent 5-tensor dispatch output buffers for `buf`.
+
+        Allocated on `compute_stream` before switching to the Green Context
+        `comm_stream` and shared across all MoE layers using the same RDMA
+        buffer handle (`buf0` for ubatch 0, `buf1` for ubatch 1). This avoids
+        large allocations on `comm_stream`'s separate `CUDACachingAllocator`
+        per-stream pool, preventing `expandable_segments` OOM and
+        `cudaDeviceSynchronize()` / `empty_cache()` stalls under high
+        `gpu_memory_utilization`.
+        """
+        if not self._supports_dispatch_out(buf):
+            return None
+        precision = getattr(buf, "dispatch_dtype", None)
+        if precision not in ("bf16", "fp8", "nvfp4"):
+            return None
+        if getattr(buf, "dispatch_layout", None) is not None:
+            return None
+
+        buf_num_experts = getattr(buf, "num_experts", num_experts)
+        num_ranks = getattr(buf, "num_ranks", self.num_dispatchers_)
+        capacity = getattr(
+            buf, "num_max_dispatch_tokens_per_rank", self.max_tokens_per_rank
+        )
+        hidden = getattr(buf, "hidden", hidden_size)
+        if (
+            not isinstance(buf_num_experts, int)
+            or isinstance(buf_num_experts, bool)
+            or not isinstance(num_ranks, int)
+            or isinstance(num_ranks, bool)
+            or not isinstance(capacity, int)
+            or isinstance(capacity, bool)
+            or not isinstance(hidden, int)
+            or isinstance(hidden, bool)
+            or buf_num_experts <= 0
+            or num_ranks <= 0
+            or capacity <= 0
+            or hidden <= 0
+            or buf_num_experts % num_ranks != 0
+        ):
+            return None
+
+        local_experts = buf_num_experts // num_ranks
+        cap = num_ranks * capacity
+        prefix = (local_experts, cap)
+        dequantize = output_dtype == "bf16" and precision != "bf16"
+        width = hidden // 2 if precision == "nvfp4" else hidden
+        scale_width = {
+            "bf16": 0,
+            "fp8": hidden // 128,
+            "nvfp4": hidden // 16,
+        }[precision]
+        wire_dtype = torch.bfloat16 if precision == "bf16" else torch.uint8
+        wire_scale_dtype = torch.float32 if precision == "fp8" else torch.uint8
+
+        shapes = (
+            (*prefix, hidden) if dequantize else (*prefix, width),
+            (*prefix, 0) if dequantize else (*prefix, scale_width),
+            (local_experts,),
+            prefix,
+            (local_experts, num_ranks),
+        )
+        dtypes = (
+            torch.bfloat16 if dequantize else wire_dtype,
+            torch.uint8 if dequantize else wire_scale_dtype,
+            torch.int32,
+            torch.int32,
+            torch.int64,
+        )
+        buf_device = getattr(buf, "device", None)
+        target_device = buf_device if isinstance(buf_device, torch.device) else device
+        cache = self._resolve_dispatch_out_cache(buf)
+        key = (id(buf), shapes, dtypes, target_device)
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+
+        outputs = tuple(
+            torch.empty(shape, dtype=dt, device=target_device)
+            for shape, dt in zip(shapes, dtypes, strict=True)
+        )
+        if not (target_device.type == "cuda" and _is_current_stream_capturing()):
+            cache[key] = outputs
+        return outputs
 
     def _map_global_to_physical_ids(self, topk_ids: torch.Tensor) -> torch.Tensor:
         if self.global_to_physical is None:
@@ -298,16 +447,36 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
 
         use_comm_stream = self._use_dbo_comm_stream()
         if use_comm_stream:
+            # Pre-allocate / reuse the 5-tensor dispatch output tuple on
+            # compute_stream BEFORE switching to comm_stream so comm_stream's
+            # separate CUDACachingAllocator pool performs zero output allocations.
+            dispatch_out = self._get_dispatch_out(
+                buf,
+                num_experts=num_experts,
+                hidden_size=hidden_size,
+                output_dtype=output_dtype,
+                device=a1.device,
+            )
             dbo_switch_to_comm_sync()
-            _record_current_stream(x_in, dispatch_topk_ids, dispatch_weights)
-            result = buf.dispatch(
+            _record_current_stream(
                 x_in,
                 dispatch_topk_ids,
+                dispatch_weights,
+                *(dispatch_out if dispatch_out is not None else ()),
+            )
+            dispatch_kwargs: dict[str, Any] = dict(
                 input_dtype="bf16",
                 output_dtype=output_dtype,
                 nvfp4_global_scale=self.nvfp4_global_scale,
                 topk_weights=dispatch_weights,
                 return_recv_hook=False,
+            )
+            if dispatch_out is not None:
+                dispatch_kwargs["out"] = dispatch_out
+            result = buf.dispatch(
+                x_in,
+                dispatch_topk_ids,
+                **dispatch_kwargs,
             )
             self.handles[a2a_idx] = result.handle
 

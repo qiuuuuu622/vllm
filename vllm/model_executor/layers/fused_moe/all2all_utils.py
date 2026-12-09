@@ -553,12 +553,19 @@ def maybe_make_prepare_finalize(
         else:
             buffers = all2all_manager.get_handle({**base_args, "slot_id": 0})
 
+        get_out_cache = getattr(all2all_manager, "get_dispatch_out_cache", None)
+        candidate_cache = get_out_cache() if callable(get_out_cache) else None
+        dispatch_out_cache = (
+            candidate_cache if isinstance(candidate_cache, dict) else None
+        )
+
         prepare_finalize = FlashInferRdmaPrepareAndFinalize(
             buffers=buffers,
             max_tokens_per_rank=capacity,
             num_dispatchers=all2all_manager.world_size,
             nvfp4_global_scale=envs.VLLM_FLASHINFER_RDMA_NVFP4_GLOBAL_SCALE,
             global_to_physical=global_to_physical,
+            dispatch_out_cache=dispatch_out_cache,
         )
 
     elif moe.use_alltoall_batched_kernels and allow_new_interface:

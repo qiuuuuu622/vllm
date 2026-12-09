@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import gc
 import math
 import sys
 import types
@@ -681,6 +682,8 @@ def test_flashinfer_rdma_dbo_green_ctx_uses_comm_stream(
     )
     assert callable(prep_ret) and not isinstance(prep_ret, tuple)
     assert dispatch_kwargs[-1]["return_recv_hook"] is False
+    assert "out" in dispatch_kwargs[-1]
+    assert len(dispatch_kwargs[-1]["out"]) == 5
     assert events == ["switch_to_comm_sync", "dispatch(hook=False)"]
 
     expert_x, expert_x_scale, meta, _, _ = prep_ret()
@@ -740,6 +743,7 @@ def test_flashinfer_rdma_without_green_ctx_or_during_capture_keeps_recv_hook(
     )
 
     events: list[str] = []
+    dispatch_kwargs: list[dict[str, Any]] = []
 
     class _FakeRdmaBuffer:
         dispatch_dtype = "bf16"
@@ -750,6 +754,7 @@ def test_flashinfer_rdma_without_green_ctx_or_during_capture_keeps_recv_hook(
             self, x: torch.Tensor, topk_ids: torch.Tensor, **kwargs: Any
         ) -> Any:
             events.append(f"dispatch(hook={kwargs['return_recv_hook']})")
+            dispatch_kwargs.append(kwargs)
             return SimpleNamespace(
                 data=torch.zeros(2, 4, x.size(1), dtype=torch.bfloat16),
                 scales=torch.ones(2, 4, 1, dtype=torch.float32),
@@ -830,3 +835,389 @@ def test_flashinfer_rdma_without_green_ctx_or_during_capture_keeps_recv_hook(
         "combine(hook=True)",
         "combine_recv_hook",
     ]
+    assert "out" not in dispatch_kwargs[-1]
+
+
+def test_flashinfer_rdma_dbo_dispatch_out_prealloc_and_layer_reuse(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm.model_executor.layers.fused_moe.config import (
+        FUSED_MOE_UNQUANTIZED_CONFIG,
+    )
+    from vllm.model_executor.layers.fused_moe.prepare_finalize import (
+        flashinfer_rdma as rdma_pf_mod,
+    )
+
+    stream_state = {"current": "compute"}
+    alloc_streams: list[str] = []
+    orig_empty = torch.empty
+
+    def _tracking_empty(*args: Any, **kwargs: Any) -> torch.Tensor:
+        alloc_streams.append(stream_state["current"])
+        return orig_empty(*args, **kwargs)
+
+    class _FakeRdmaBuffer:
+        dispatch_dtype = "bf16"
+        communication_dtype = "nvfp4"
+        combine_reduction = "fp32"
+        num_experts = 16
+        num_ranks = 8
+        num_max_dispatch_tokens_per_rank = 4
+        hidden = 4096
+
+        def __init__(self) -> None:
+            self.seen_outs: list[tuple[torch.Tensor, ...]] = []
+
+        def dispatch(
+            self, x: torch.Tensor, topk_ids: torch.Tensor, **kwargs: Any
+        ) -> Any:
+            assert stream_state["current"] == "comm"
+            out = kwargs["out"]
+            self.seen_outs.append(out)
+            return SimpleNamespace(
+                data=out[0],
+                scales=out[1],
+                counts=out[2],
+                handle="fake-handle",
+                recv_hook=None,
+            )
+
+    ubatch_state = {"id": 0}
+    comm_s = _FakeStream("comm")
+    comp_s = _FakeStream("compute")
+    monkeypatch.setattr(rdma_pf_mod, "dbo_enabled", lambda: True)
+    monkeypatch.setattr(rdma_pf_mod, "_is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(rdma_pf_mod, "dbo_green_ctx_streams", lambda: (comm_s, comp_s))
+    monkeypatch.setattr(
+        rdma_pf_mod, "dbo_current_ubatch_id", lambda: ubatch_state["id"]
+    )
+    monkeypatch.setattr(
+        rdma_pf_mod,
+        "dbo_switch_to_comm_sync",
+        lambda: stream_state.__setitem__("current", "comm"),
+    )
+    monkeypatch.setattr(
+        rdma_pf_mod,
+        "dbo_yield_and_switch_from_comm_to_compute",
+        lambda: stream_state.__setitem__("current", "compute"),
+    )
+    monkeypatch.setattr(rdma_pf_mod.torch, "empty", _tracking_empty)
+
+    buf0 = _FakeRdmaBuffer()
+    buf1 = _FakeRdmaBuffer()
+    shared_cache: dict[tuple[Any, ...], tuple[torch.Tensor, ...]] = {}
+    layer0 = rdma_pf_mod.FlashInferRdmaPrepareAndFinalize(
+        buffers=(buf0, buf1),
+        max_tokens_per_rank=4,
+        num_dispatchers=8,
+        dispatch_out_cache=shared_cache,
+    )
+    layer1 = rdma_pf_mod.FlashInferRdmaPrepareAndFinalize(
+        buffers=(buf0, buf1),
+        max_tokens_per_rank=4,
+        num_dispatchers=8,
+        dispatch_out_cache=shared_cache,
+    )
+
+    a1 = torch.zeros(4, 4096, dtype=torch.bfloat16)
+    topk_weights = torch.ones(4, 2, dtype=torch.float32)
+    topk_ids = torch.zeros(4, 2, dtype=torch.int32)
+    qcfg = FUSED_MOE_UNQUANTIZED_CONFIG
+
+    # Layer 0, ubatch 0 -> allocates 5 tensors on compute_stream (0 on comm).
+    ubatch_state["id"] = 0
+    recv0 = layer0.prepare_async(
+        a1, topk_weights, topk_ids, 16, None, False, qcfg, defer_input_quant=True
+    )
+    assert callable(recv0)
+    recv0()
+    assert alloc_streams == ["compute"] * 5
+    alloc_streams.clear()
+
+    # Layer 1, ubatch 0 -> ZERO new allocations; reuses exact same tensors!
+    recv1 = layer1.prepare_async(
+        a1, topk_weights, topk_ids, 16, None, False, qcfg, defer_input_quant=True
+    )
+    assert callable(recv1)
+    recv1()
+    assert alloc_streams == []
+    assert len(buf0.seen_outs) == 2
+    for t0, t1 in zip(buf0.seen_outs[0], buf0.seen_outs[1], strict=True):
+        assert t0 is t1
+
+    # Layer 0, ubatch 1 -> allocates 5 disjoint tensors on compute_stream for buf1.
+    ubatch_state["id"] = 1
+    recv2 = layer0.prepare_async(
+        a1, topk_weights, topk_ids, 16, None, False, qcfg, defer_input_quant=True
+    )
+    assert callable(recv2)
+    recv2()
+    assert alloc_streams == ["compute"] * 5
+    alloc_streams.clear()
+
+    # Layer 1, ubatch 1 -> ZERO new allocations; reuses buf1 tensors!
+    recv3 = layer1.prepare_async(
+        a1, topk_weights, topk_ids, 16, None, False, qcfg, defer_input_quant=True
+    )
+    assert callable(recv3)
+    recv3()
+    assert alloc_streams == []
+    assert len(buf1.seen_outs) == 2
+    for t0, t1 in zip(buf1.seen_outs[0], buf1.seen_outs[1], strict=True):
+        assert t0 is t1
+
+    # buf0 (ubatch 0) and buf1 (ubatch 1) buffers must be strictly disjoint.
+    for t_u0, t_u1 in zip(buf0.seen_outs[0], buf1.seen_outs[0], strict=True):
+        assert t_u0 is not t_u1
+        if t_u0.numel() > 0:
+            assert t_u0.data_ptr() != t_u1.data_ptr()
+
+    assert len(shared_cache) == 2
+
+
+@pytest.mark.parametrize(
+    ("dispatch_dtype", "wire_fp8", "exp_shapes", "exp_dtypes"),
+    [
+        (
+            "bf16",
+            False,
+            ((2, 32, 4096), (2, 32, 0), (2,), (2, 32), (2, 8)),
+            (torch.bfloat16, torch.uint8, torch.int32, torch.int32, torch.int64),
+        ),
+        (
+            "fp8",
+            True,
+            ((2, 32, 4096), (2, 32, 32), (2,), (2, 32), (2, 8)),
+            (torch.uint8, torch.float32, torch.int32, torch.int32, torch.int64),
+        ),
+        (
+            "fp8",
+            False,
+            ((2, 32, 4096), (2, 32, 0), (2,), (2, 32), (2, 8)),
+            (torch.bfloat16, torch.uint8, torch.int32, torch.int32, torch.int64),
+        ),
+        (
+            "nvfp4",
+            False,
+            ((2, 32, 4096), (2, 32, 0), (2,), (2, 32), (2, 8)),
+            (torch.bfloat16, torch.uint8, torch.int32, torch.int32, torch.int64),
+        ),
+    ],
+)
+def test_flashinfer_rdma_dbo_dispatch_out_shapes_and_dtypes(
+    monkeypatch: pytest.MonkeyPatch,
+    dispatch_dtype: str,
+    wire_fp8: bool,
+    exp_shapes: tuple[tuple[int, ...], ...],
+    exp_dtypes: tuple[torch.dtype, ...],
+) -> None:
+    from vllm.model_executor.layers.fused_moe.config import (
+        FUSED_MOE_UNQUANTIZED_CONFIG,
+        FusedMoEQuantConfig,
+    )
+    from vllm.model_executor.layers.fused_moe.prepare_finalize import (
+        flashinfer_rdma as rdma_pf_mod,
+    )
+
+    captured_outs: list[tuple[torch.Tensor, ...]] = []
+
+    class _FakeRdmaBuffer:
+        communication_dtype = "nvfp4"
+        combine_reduction = "fp32"
+        num_experts = 16
+        num_ranks = 8
+        num_max_dispatch_tokens_per_rank = 4
+        hidden = 4096
+
+        def __init__(self) -> None:
+            self.dispatch_dtype = dispatch_dtype
+
+        def dispatch(
+            self,
+            x: torch.Tensor,
+            topk_ids: torch.Tensor,
+            *,
+            out: tuple[torch.Tensor, ...] | None = None,
+            **kwargs: Any,
+        ) -> Any:
+            assert out is not None
+            captured_outs.append(out)
+            return SimpleNamespace(
+                data=out[0],
+                scales=out[1],
+                counts=out[2],
+                handle="fake-handle",
+                recv_hook=None,
+            )
+
+    comm_s = _FakeStream("comm")
+    comp_s = _FakeStream("compute")
+    monkeypatch.setattr(rdma_pf_mod, "dbo_enabled", lambda: True)
+    monkeypatch.setattr(rdma_pf_mod, "_is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(rdma_pf_mod, "dbo_green_ctx_streams", lambda: (comm_s, comp_s))
+    monkeypatch.setattr(rdma_pf_mod, "dbo_current_ubatch_id", lambda: 0)
+    monkeypatch.setattr(rdma_pf_mod, "dbo_switch_to_comm_sync", lambda: None)
+    monkeypatch.setattr(
+        rdma_pf_mod, "dbo_yield_and_switch_from_comm_to_compute", lambda: None
+    )
+
+    pf = rdma_pf_mod.FlashInferRdmaPrepareAndFinalize(
+        buffers=(_FakeRdmaBuffer(), _FakeRdmaBuffer()),
+        max_tokens_per_rank=4,
+        num_dispatchers=8,
+        dispatch_out_cache={},
+    )
+    a1 = torch.zeros(4, 4096, dtype=torch.bfloat16)
+    topk_weights = torch.ones(4, 2, dtype=torch.float32)
+    topk_ids = torch.zeros(4, 2, dtype=torch.int32)
+    if wire_fp8:
+        monkeypatch.setattr(
+            rdma_pf_mod.current_platform,
+            "fp8_dtype",
+            lambda: torch.float8_e4m3fn,
+        )
+        qcfg = FusedMoEQuantConfig.make(
+            quant_dtype=torch.float8_e4m3fn,
+            block_shape=[128, 128],
+        )
+    else:
+        qcfg = FUSED_MOE_UNQUANTIZED_CONFIG
+
+    recv = pf.prepare_async(
+        a1,
+        topk_weights,
+        topk_ids,
+        16,
+        None,
+        False,
+        qcfg,
+        defer_input_quant=not wire_fp8,
+    )
+    assert callable(recv)
+    assert len(captured_outs) == 1
+    out_tuple = captured_outs[0]
+    assert tuple(tuple(t.shape) for t in out_tuple) == exp_shapes
+    assert tuple(t.dtype for t in out_tuple) == exp_dtypes
+
+
+def test_flashinfer_rdma_dispatch_out_fallback_weakref_and_legacy_buf_compat(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm.distributed.device_communicators.all2all import (
+        FlashInferRdmaAll2AllManager,
+    )
+    from vllm.model_executor.layers.fused_moe.config import (
+        FUSED_MOE_UNQUANTIZED_CONFIG,
+    )
+    from vllm.model_executor.layers.fused_moe.prepare_finalize import (
+        flashinfer_rdma as rdma_pf_mod,
+    )
+
+    class _ModernBuf:
+        dispatch_dtype = "bf16"
+        communication_dtype = "bf16"
+        combine_reduction = "fp32"
+
+        def __init__(self) -> None:
+            self.outs: list[tuple[torch.Tensor, ...]] = []
+
+        def dispatch(
+            self,
+            x: torch.Tensor,
+            topk_ids: torch.Tensor,
+            *,
+            out: tuple[torch.Tensor, ...] | None = None,
+            **kwargs: Any,
+        ) -> Any:
+            assert out is not None
+            self.outs.append(out)
+            return SimpleNamespace(
+                data=out[0],
+                scales=out[1],
+                counts=out[2],
+                handle="h",
+                recv_hook=None,
+            )
+
+    class _LegacyBufNoOut:
+        dispatch_dtype = "bf16"
+        communication_dtype = "bf16"
+        combine_reduction = "fp32"
+
+        def __init__(self) -> None:
+            self.called = False
+
+        def dispatch(
+            self,
+            x: torch.Tensor,
+            topk_ids: torch.Tensor,
+            *,
+            input_dtype: str = "bf16",
+            output_dtype: str = "bf16",
+            nvfp4_global_scale: float = 256.0,
+            topk_weights: torch.Tensor | None = None,
+            return_recv_hook: bool = False,
+        ) -> Any:
+            self.called = True
+            return SimpleNamespace(
+                data=torch.zeros(2, 32, x.size(1), dtype=torch.bfloat16),
+                scales=torch.empty(2, 32, 0, dtype=torch.uint8),
+                counts=torch.zeros(2, dtype=torch.int32),
+                handle="h",
+                recv_hook=None,
+            )
+
+    comm_s = _FakeStream("comm")
+    comp_s = _FakeStream("compute")
+    monkeypatch.setattr(rdma_pf_mod, "dbo_enabled", lambda: True)
+    monkeypatch.setattr(rdma_pf_mod, "_is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(rdma_pf_mod, "dbo_green_ctx_streams", lambda: (comm_s, comp_s))
+    monkeypatch.setattr(rdma_pf_mod, "dbo_current_ubatch_id", lambda: 0)
+    monkeypatch.setattr(rdma_pf_mod, "dbo_switch_to_comm_sync", lambda: None)
+    monkeypatch.setattr(
+        rdma_pf_mod, "dbo_yield_and_switch_from_comm_to_compute", lambda: None
+    )
+
+    a1 = torch.zeros(4, 4096, dtype=torch.bfloat16)
+    topk_weights = torch.ones(4, 2, dtype=torch.float32)
+    topk_ids = torch.zeros(4, 2, dtype=torch.int32)
+    qcfg = FUSED_MOE_UNQUANTIZED_CONFIG
+
+    # 1. Without explicit dispatch_out_cache, layers sharing buf0 still share
+    # the cached out= tuple via WeakKeyDictionary, and eviction occurs on GC.
+    buf0 = _ModernBuf()
+    buf1 = _ModernBuf()
+    pf0 = rdma_pf_mod.FlashInferRdmaPrepareAndFinalize(
+        buffers=(buf0, buf1), max_tokens_per_rank=4, num_dispatchers=8
+    )
+    pf1 = rdma_pf_mod.FlashInferRdmaPrepareAndFinalize(
+        buffers=(buf0, buf1), max_tokens_per_rank=4, num_dispatchers=8
+    )
+    pf0.prepare_async(a1, topk_weights, topk_ids, 16, None, False, qcfg, True)
+    pf1.prepare_async(a1, topk_weights, topk_ids, 16, None, False, qcfg, True)
+    assert len(buf0.outs) == 2
+    for t0, t1 in zip(buf0.outs[0], buf0.outs[1], strict=True):
+        assert t0 is t1
+    assert buf0 in rdma_pf_mod._FALLBACK_DISPATCH_OUT_CACHE
+
+    del pf0, pf1, buf0, buf1
+    gc.collect()
+    assert len(rdma_pf_mod._FALLBACK_DISPATCH_OUT_CACHE) == 0
+
+    # 2. Legacy buffer without `out` parameter falls back gracefully.
+    legacy = _LegacyBufNoOut()
+    pf_legacy = rdma_pf_mod.FlashInferRdmaPrepareAndFinalize(
+        buffers=(legacy, legacy), max_tokens_per_rank=4, num_dispatchers=8
+    )
+    pf_legacy.prepare_async(a1, topk_weights, topk_ids, 16, None, False, qcfg, True)
+    assert legacy.called is True
+
+    # 3. FlashInferRdmaAll2AllManager.destroy() clears its dispatch_out_cache.
+    mgr = FlashInferRdmaAll2AllManager.__new__(FlashInferRdmaAll2AllManager)
+    from vllm.distributed.device_communicators.all2all import Cache
+
+    mgr.handle_cache = Cache()
+    mgr._dispatch_out_cache = {("k",): (torch.zeros(1),)}
+    assert mgr.get_dispatch_out_cache() is mgr._dispatch_out_cache
+    mgr.destroy()
+    assert mgr.get_dispatch_out_cache() == {}
