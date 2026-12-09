@@ -196,12 +196,15 @@ def sync_cudagraph_and_dp_padding(
                 )
             # Refresh the token count to include CUDA graph padding.
             ubatch_num_tokens = ubatch_desc.num_tokens
+            is_piecewise = ubatch_desc.cg_mode == CUDAGraphMode.PIECEWISE
             return ubatch_desc, DPSyncState(
                 num_tokens_across_dp=torch.full_like(
                     num_tokens_across_dp_full, ubatch_num_tokens
                 ),
-                uniform_token_count=synced_uniform_token_count,
-                max_query_len=synced_max_query_len,
+                uniform_token_count=(
+                    None if is_piecewise else synced_uniform_token_count
+                ),
+                max_query_len=None if is_piecewise else synced_max_query_len,
                 eager=ubatch_desc.cg_mode == CUDAGraphMode.NONE,
                 num_reqs=synced_num_reqs,
                 skip_drafts=skip_drafts,
@@ -214,22 +217,48 @@ def sync_cudagraph_and_dp_padding(
             "cudagraph_manager should only be None during profile run, "
             "where synced_cg_mode must be NONE across all DP ranks"
         )
+        # Never upgrade a PIECEWISE vote (e.g. a rank running a micro-chunk
+        # prefill or mixed batch) back to FULL via decode-only hints.
+        dispatch_uniform = (
+            None
+            if synced_cg_mode == CUDAGraphMode.PIECEWISE
+            else synced_uniform_token_count
+        )
+        dispatch_max_q = (
+            None if synced_cg_mode == CUDAGraphMode.PIECEWISE else synced_max_query_len
+        )
         # Every rank needs the same token padding for EP.
         # PIECEWISE descriptors still have no request padding.
         # num_active_loras is per-rank and doesn't need cross-rank agreement.
         synced_desc = cudagraph_manager.dispatch(
             synced_num_reqs,
             int(num_tokens_across_dp.max()),
-            synced_uniform_token_count,
+            dispatch_uniform,
             num_active_loras=num_active_loras,
-            max_query_len=synced_max_query_len,
+            max_query_len=dispatch_max_q,
         )
+        if (
+            synced_cg_mode == CUDAGraphMode.PIECEWISE
+            and synced_desc.cg_mode == CUDAGraphMode.FULL
+        ):
+            synced_desc = BatchExecutionDescriptor(
+                cg_mode=CUDAGraphMode.NONE,
+                num_tokens=num_tokens,
+                num_reqs=num_reqs,
+                num_active_loras=desired_batch_desc.num_active_loras,
+            )
         if synced_desc.cg_mode != CUDAGraphMode.NONE:
             num_tokens_across_dp_full[:] = synced_desc.num_tokens
+            # PIECEWISE graphs have no uniform/varlen decode contract; clear
+            # decode-only hints so idle ranks (`InputBatch.make_dummy`) and
+            # speculators reusing `dp_sync_state` stay on PIECEWISE as well.
+            is_piecewise = synced_desc.cg_mode == CUDAGraphMode.PIECEWISE
             return synced_desc, DPSyncState(
                 num_tokens_across_dp=num_tokens_across_dp_full,
-                uniform_token_count=synced_uniform_token_count,
-                max_query_len=synced_max_query_len,
+                uniform_token_count=(
+                    None if is_piecewise else synced_uniform_token_count
+                ),
+                max_query_len=None if is_piecewise else synced_max_query_len,
                 eager=False,
                 num_reqs=synced_num_reqs,
                 skip_drafts=skip_drafts,

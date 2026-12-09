@@ -582,7 +582,9 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
     def _select_backend(
         self,
     ) -> tuple[Mxfp4MoeBackend, type[mk.FusedMoEExperts] | None]:
-        return select_deepseek_v4_mxfp4_moe_backend(self.moe)
+        return select_deepseek_v4_mxfp4_moe_backend(
+            self.moe, activation_key=self.activation_key
+        )
 
     @property
     def supports_eplb(self) -> bool:
