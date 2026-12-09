@@ -885,7 +885,8 @@ def test_flashinfer_rdma_without_green_ctx_or_during_capture_keeps_recv_hook(
         "combine(hook=True)",
         "combine_recv_hook",
     ]
-    assert "out" not in dispatch_kwargs[-1]
+    assert "out" in dispatch_kwargs[-1]
+    assert len(dispatch_kwargs[-1]["out"]) == 5
 
 
 def test_flashinfer_rdma_dbo_dispatch_out_prealloc_and_layer_reuse(
@@ -1335,18 +1336,21 @@ def test_flashinfer_rdma_eager_prealloc_in_init_when_green_ctx_enabled(
 
     monkeypatch.setattr(rdma_pf_mod.torch, "empty", _counting_empty)
 
-    # 1. With VLLM_DBO_GREEN_CTX=0 (default), __init__ allocates nothing.
+    # 1. With VLLM_DBO_GREEN_CTX=0 (default) and two DBO buffers, __init__
+    # still eagerly pre-allocates BOTH buf0 and buf1 so GREEN_CTX=0 DBO uses
+    # zero-allocation persistent dispatch_out too.
     monkeypatch.setenv("VLLM_DBO_GREEN_CTX", "0")
-    disabled_cache: dict[tuple[Any, ...], tuple[torch.Tensor, ...]] = {}
+    green_ctx_off_cache: dict[tuple[Any, ...], tuple[torch.Tensor, ...]] = {}
     rdma_pf_mod.FlashInferRdmaPrepareAndFinalize(
         buffers=(_FakeRdmaBuffer(), _FakeRdmaBuffer()),
         max_tokens_per_rank=4,
         num_dispatchers=8,
-        dispatch_out_cache=disabled_cache,
+        dispatch_out_cache=green_ctx_off_cache,
         prealloc_output_dtype="wire",
     )
-    assert alloc_calls == 0
-    assert disabled_cache == {}
+    assert alloc_calls == 10
+    assert len(green_ctx_off_cache) == 2
+    alloc_calls = 0
 
     # 2. With VLLM_DBO_GREEN_CTX=1 and non-DBO single buffer, __init__ skips prealloc.
     monkeypatch.setenv("VLLM_DBO_GREEN_CTX", "1")

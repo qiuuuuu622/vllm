@@ -575,6 +575,7 @@ def maybe_make_prepare_finalize(
             use_ubatching=use_ubatching,
         )
         use_expert_pipeline = False
+        use_chunk_pipeline = False
         pipeline_comm_stream = None
         pipeline_dispatch_out_cache = None
         if envs.VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE:
@@ -605,6 +606,28 @@ def maybe_make_prepare_finalize(
                 )
             else:
                 use_expert_pipeline = True
+
+        if envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE:
+            chunk_comm_sms = envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_COMM_SMS
+            if chunk_comm_sms <= 0:
+                raise ValueError(
+                    "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_COMM_SMS must be > 0, "
+                    f"got {chunk_comm_sms}."
+                )
+            if use_ubatching:
+                logger.warning_once(
+                    "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE=1 is incompatible "
+                    "with DBO (use_ubatching=True); falling back to standard "
+                    "FlashInfer RDMA."
+                )
+            elif use_expert_pipeline:
+                logger.warning_once(
+                    "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE=1 is incompatible "
+                    "with VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE=1; keeping "
+                    "2-wave expert pipeline."
+                )
+            else:
+                use_chunk_pipeline = True
 
         if use_expert_pipeline:
             wave_experts = moe.num_experts // 2
@@ -650,6 +673,61 @@ def maybe_make_prepare_finalize(
                 overlap_sms,
                 full_sms,
             )
+        elif use_chunk_pipeline:
+            chunk_comm_sms = envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_COMM_SMS
+            dispatch_sms = (
+                envs.VLLM_FLASHINFER_RDMA_DISPATCH_NUM_SMS
+                if envs.VLLM_FLASHINFER_RDMA_DISPATCH_NUM_SMS is not None
+                else chunk_comm_sms
+            )
+            combine_sms = (
+                envs.VLLM_FLASHINFER_RDMA_COMBINE_NUM_SMS
+                if envs.VLLM_FLASHINFER_RDMA_COMBINE_NUM_SMS is not None
+                else chunk_comm_sms
+            )
+            if dispatch_sms <= 0 or combine_sms <= 0:
+                raise ValueError(
+                    "FlashInfer RDMA chunk pipeline SM budgets must be > 0, "
+                    f"got dispatch_num_sms={dispatch_sms}, "
+                    f"combine_num_sms={combine_sms}."
+                )
+            buffers = (
+                all2all_manager.get_handle(
+                    {
+                        **base_args,
+                        "slot_id": 0,
+                        "use_ubatching": False,
+                        "dispatch_num_sms": dispatch_sms,
+                        "combine_num_sms": combine_sms,
+                    }
+                ),
+                all2all_manager.get_handle(
+                    {
+                        **base_args,
+                        "slot_id": 1,
+                        "use_ubatching": False,
+                        "dispatch_num_sms": dispatch_sms,
+                        "combine_num_sms": combine_sms,
+                    }
+                ),
+            )
+            get_stream = getattr(all2all_manager, "get_pipeline_comm_stream", None)
+            if callable(get_stream):
+                pipeline_comm_stream = get_stream(priority=-1)
+            get_out_cache = getattr(
+                all2all_manager, "get_pipeline_dispatch_out_cache", None
+            )
+            if callable(get_out_cache):
+                pipeline_dispatch_out_cache = get_out_cache()
+            logger.info_once(
+                "Enabled FlashInfer RDMA cross-chunk double-buffer pipeline "
+                "(capacity=%d, num_experts=%d, requested D=%d/C=%d SMs, "
+                "high-priority comm_stream, no static GreenCtx).",
+                capacity,
+                moe.num_experts,
+                dispatch_sms,
+                combine_sms,
+            )
         elif use_ubatching:
             buffers = (
                 all2all_manager.get_handle(
@@ -680,6 +758,7 @@ def maybe_make_prepare_finalize(
             nvfp4_global_scale=envs.VLLM_FLASHINFER_RDMA_NVFP4_GLOBAL_SCALE,
             global_to_physical=global_to_physical,
             expert_pipeline=use_expert_pipeline,
+            chunk_pipeline=use_chunk_pipeline,
             pipeline_comm_stream=pipeline_comm_stream,
             pipeline_dispatch_out_cache=pipeline_dispatch_out_cache,
             prealloc_output_dtype=prealloc_output_dtype,
