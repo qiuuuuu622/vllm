@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 import torch
 from einops import rearrange
@@ -45,6 +46,7 @@ from vllm.models.kimi_k3.amd.kda_recoverssm import (
     ROCmKDARecoverSSMDeferred,
     allocate_records,
     compute_eager_boundary_mask,
+    compute_pre_step_precopy_mask,
 )
 from vllm.models.kimi_k3.amd.specialized_decode.model_state import (
     KimiK3ModelState,
@@ -317,20 +319,29 @@ def test_model_state_upgrades_recoverssm_only_when_deferred_active() -> None:
 def test_eager_boundary_trigger_block_size_512(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Pure helper check with mamba_block_size=512, num_spec=5 (margin = 12).
-    upper = torch.tensor([250, 505, 514, 520, 600, 1020], dtype=torch.int32)
-    qlens = torch.tensor([6, 6, 6, 6, 6, 6], dtype=torch.int32)
-    spec_rows = torch.arange(6, dtype=torch.int64)
+    # Exact async window with mamba_block_size=512, num_spec=5, max_in_flight_steps=1:
+    # q=6, lag=5 -> [end - 11, end] crosses 512 iff 512 <= end <= 522.
+    upper = torch.tensor(
+        [250, 505, 511, 512, 514, 520, 522, 523, 600, 1020, 1024], dtype=torch.int32
+    )
+    qlens = torch.full_like(upper, 6)
+    spec_rows = torch.arange(upper.numel(), dtype=torch.int64)
     mask = compute_eager_boundary_mask(
         upper, qlens, spec_rows, block_size=512, num_spec=5
     )
-    # 250: [232, 262] -> False
-    # 505: [487, 517] crosses 512 -> True
-    # 514: [496, 526] crosses 512 -> True
-    # 520: [502, 532] crosses 512 -> True
-    # 600: [582, 612] -> False
-    # 1020: [1002, 1032] crosses 1024 -> True
-    assert mask.tolist() == [False, True, True, True, False, True]
+    assert mask.tolist() == [
+        False,  # 250: [239, 250]
+        False,  # 505: [494, 505]
+        False,  # 511: [500, 511]
+        True,  # 512: [501, 512] crosses 512
+        True,  # 514: [503, 514] crosses 512
+        True,  # 520: [509, 520] crosses 512
+        True,  # 522: [511, 522] crosses 512
+        False,  # 523: [512, 523] stays in block 1
+        False,  # 600: [589, 600]
+        False,  # 1020: [1009, 1020]
+        True,  # 1024: [1013, 1024] crosses 1024
+    ]
 
     # End-to-end builder check with enable_prefix_caching=True and block_size=512.
     builder, _ = _make_builder(
@@ -351,7 +362,7 @@ def test_eager_boundary_trigger_block_size_512(
         ),
     )
 
-    # Case A: all sequences far from block boundary -> eager is None.
+    # Case A: all sequences far from block boundary -> eager and eager_rows are None.
     state.bind([[group]], torch.tensor([5, 9], dtype=torch.int32))
     batch_far = BatchSpec(seq_lens=[250, 700], query_lens=[6, 6])
     common_far = create_common_attn_metadata(
@@ -370,6 +381,7 @@ def test_eager_boundary_trigger_block_size_512(
     assert meta_far.recoverssm_deferred is not None
     assert meta_far.recoverssm_deferred.record_rows[:2].tolist() == [5, 9]
     assert meta_far.recoverssm_deferred.eager is None
+    assert meta_far.recoverssm_deferred.eager_rows is None
     assert isinstance(meta_far.recoverssm_context, ROCmDeferredStepCommit)
 
     # Commit forwards deferred args and returns align postprocess metadata.
@@ -378,11 +390,12 @@ def test_eager_boundary_trigger_block_size_512(
     assert post.block_size == 512
     assert len(fake_ctx.commit_calls) == 1
     assert fake_ctx.commit_calls[0]["kwargs"]["eager"] is None
+    assert fake_ctx.commit_calls[0]["kwargs"]["eager_rows"] is None
     assert fake_ctx.commit_calls[0]["kwargs"]["pending"] is state.pending
 
-    # Case B: sequence 1 approaches 512-token boundary -> eager == [0, 1].
+    # Case B: seq 1 crosses 512 boundary -> eager=[0, 1], eager_rows=[1].
     state.bind([[group]], torch.tensor([5, 9], dtype=torch.int32))
-    batch_near = BatchSpec(seq_lens=[250, 505], query_lens=[6, 6])
+    batch_near = BatchSpec(seq_lens=[250, 514], query_lens=[6, 6])
     common_near = create_common_attn_metadata(
         batch_near, 512, torch.device("cpu"), arange_block_indices=True
     )
@@ -396,6 +409,10 @@ def test_eager_boundary_trigger_block_size_512(
     assert meta_near.recoverssm_deferred is not None
     assert meta_near.recoverssm_deferred.eager is not None
     assert meta_near.recoverssm_deferred.eager.tolist() == [0, 1]
+    assert meta_near.recoverssm_deferred.eager_rows is not None
+    assert meta_near.recoverssm_deferred.eager_rows.tolist() == [1]
+    meta_near.commit_recoverssm_state(torch.tensor([2, 4], dtype=torch.int32))
+    assert fake_ctx.commit_calls[-1]["kwargs"]["eager_rows"].tolist() == [1]
 
     # Case C: CUDA-graph capture (idx_mapping=None) sets every record_row to -1.
     state.bind([[group]], None)
@@ -733,6 +750,9 @@ def test_build_non_spec_deferred_casts_int64_slots_to_int32_rows() -> None:
     builder.recoverssm_request_slots = torch.tensor([3, 5, 7], dtype=torch.int64)
     builder.recoverssm_non_spec_record_rows = torch.full((8,), -1, dtype=torch.int32)
     builder.recoverssm_context = object()  # type: ignore[assignment]
+    builder._get_recoverssm_context = (  # type: ignore[method-assign]
+        lambda: builder.recoverssm_context
+    )
     spec_mask = torch.tensor([True, False, False], dtype=torch.bool)
     ns_state_indices = torch.tensor([10, 11], dtype=torch.int32)
 
@@ -744,3 +764,812 @@ def test_build_non_spec_deferred_casts_int64_slots_to_int32_rows() -> None:
     assert deferred is not None
     assert deferred.record_rows[:2].tolist() == [5, 7]
     assert deferred.record_rows.dtype == torch.int32
+
+
+# ---------------------------------------------------------------------------
+# 5. Wave 13A (0rz/vllm#412): Exact boundary-only deferred commit & precopy
+# ---------------------------------------------------------------------------
+
+
+def test_compute_eager_boundary_mask_exact_zero_false_negatives() -> None:
+    # Edge cases: None upper bound -> all True; empty -> empty.
+    assert compute_eager_boundary_mask(
+        None,
+        torch.tensor([6, 6]),
+        torch.tensor([0, 1]),
+        block_size=64,
+        num_spec=5,
+    ).tolist() == [True, True]
+    assert (
+        compute_eager_boundary_mask(
+            torch.tensor([64]),
+            torch.tensor([6]),
+            torch.empty(0, dtype=torch.int64),
+            block_size=64,
+            num_spec=5,
+        ).numel()
+        == 0
+    )
+
+    # Tightness for B=64, num_spec=5, D=1, q=6: triggers for exactly 11/64 residues
+    # ([64..74] in block 1, i.e., 17.2% vs 46.9% previously).
+    ends = torch.arange(64, 128, dtype=torch.int32)
+    qlens = torch.full_like(ends, 6)
+    mask_64 = compute_eager_boundary_mask(
+        ends, qlens, torch.arange(64), block_size=64, num_spec=5, max_in_flight_steps=1
+    )
+    assert int(mask_64.sum()) == 11
+    assert mask_64[:11].all() and not mask_64[11:].any()
+
+    # Never triggers when end < block_size (no positive multiple of B reachable).
+    under = torch.arange(0, 64, dtype=torch.int32)
+    assert not compute_eager_boundary_mask(
+        under,
+        torch.full_like(under, 6),
+        torch.arange(64),
+        block_size=64,
+        num_spec=5,
+        max_in_flight_steps=1,
+    ).any()
+
+    # Exhaustive zero-false-negative proof across async lag, query len, adaptive
+    # verification compaction, and both pre-step & post-step source slot schemes.
+    for block_size in (16, 64):
+        for num_spec in (1, 3, 5):
+            for max_in_flight in (0, 1, 2):
+                max_lag = max_in_flight * num_spec
+                for adaptive in (False, True):
+                    for c_gpu in range(1, 2 * block_size + 2):
+                        for lag in range(max_lag + 1):
+                            c_cpu = c_gpu + lag
+                            for q_upper in range(1, num_spec + 2):
+                                end = c_cpu + q_upper
+                                q_cpu = 1 if adaptive and q_upper > 1 else q_upper
+                                mask_val = bool(
+                                    compute_eager_boundary_mask(
+                                        torch.tensor([end], dtype=torch.int32),
+                                        torch.tensor([q_cpu], dtype=torch.int32),
+                                        torch.tensor([0], dtype=torch.int64),
+                                        block_size=block_size,
+                                        num_spec=num_spec,
+                                        max_in_flight_steps=max_in_flight,
+                                        adaptive_verification=adaptive,
+                                    ).item()
+                                )
+                                pre_col = c_gpu // block_size
+                                post_col = (c_gpu + q_upper - 1) // block_size
+                                next_boundary = (c_gpu // block_size + 1) * block_size
+                                for accepted in range(1, q_upper + 1):
+                                    final_c = c_gpu + accepted
+                                    final_col = (final_c - 1) // block_size
+                                    crosses = final_c >= next_boundary
+                                    migrates_pre = final_col != pre_col
+                                    migrates_post = final_col != post_col
+                                    if crosses or migrates_pre or migrates_post:
+                                        assert mask_val, (
+                                            f"False negative: B={block_size}, "
+                                            f"K={num_spec}, D={max_in_flight}, "
+                                            f"adaptive={adaptive}, c_gpu={c_gpu}, "
+                                            f"c_cpu={c_cpu}, q={q_upper}, "
+                                            f"acc={accepted}"
+                                        )
+
+
+def test_compute_pre_step_precopy_mask_exact_zero_false_negatives() -> None:
+    assert (
+        compute_pre_step_precopy_mask(
+            np.empty(0, dtype=np.int32), block_size=64, num_spec=5
+        ).size
+        == 0
+    )
+    # Tightness for B=64, num_spec=5, D=1: triggers for exactly 6/64 residues
+    # ([64..69] in block 1).
+    c_vals = np.arange(64, 128, dtype=np.int32)
+    mask_64 = compute_pre_step_precopy_mask(
+        c_vals, block_size=64, num_spec=5, max_in_flight_steps=1
+    )
+    assert int(mask_64.sum()) == 6
+    assert bool(mask_64[:6].all()) and not bool(mask_64[6:].any())
+    assert not bool(
+        compute_pre_step_precopy_mask(
+            np.arange(0, 64, dtype=np.int32), block_size=64, num_spec=5
+        ).any()
+    )
+
+    # Exhaustive zero-false-negative sweep: whenever c_gpu = m * B (m >= 1),
+    # every legal c_cpu in [c_gpu, c_gpu + D*K] must return True.
+    for block_size in (16, 64, 512):
+        for num_spec in (1, 3, 5):
+            for max_in_flight in (0, 1, 2):
+                max_lag = max_in_flight * num_spec
+                for m in (1, 2, 3):
+                    c_gpu = m * block_size
+                    c_cpus = np.arange(c_gpu, c_gpu + max_lag + 1, dtype=np.int32)
+                    m_out = compute_pre_step_precopy_mask(
+                        c_cpus,
+                        block_size=block_size,
+                        num_spec=num_spec,
+                        max_in_flight_steps=max_in_flight,
+                    )
+                    assert bool(m_out.all())
+
+
+def _kda_step_ref(
+    state: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    raw_g: torch.Tensor,
+    raw_beta: torch.Tensor,
+    dt_bias: torch.Tensor,
+    A: torch.Tensor,
+    lower_bound: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    k_norm = k * torch.rsqrt((k * k).sum() + 1e-6)
+    gate = lower_bound * torch.sigmoid(A * (raw_g + dt_bias))
+    state = state * torch.exp(gate)[None, :]
+    corr = (v - (state * k_norm[None, :]).sum(dim=1)) * torch.sigmoid(raw_beta)
+    return state + corr[:, None] * k_norm[None, :], corr
+
+
+def _replay_records_ref(
+    state: torch.Tensor,
+    corr_rec: torch.Tensor,
+    k_rec: torch.Tensor,
+    g_rec: torch.Tensor,
+    n: int,
+    dt_bias: torch.Tensor,
+    A: torch.Tensor,
+    lower_bound: float,
+) -> torch.Tensor:
+    s = state.clone()
+    for t in range(n):
+        k_norm = k_rec[t] * torch.rsqrt((k_rec[t] * k_rec[t]).sum() + 1e-6)
+        gate = lower_bound * torch.sigmoid(A * (g_rec[t] + dt_bias))
+        s = s * torch.exp(gate)[None, :] + corr_rec[t][:, None] * k_norm[None, :]
+    return s
+
+
+@pytest.mark.parametrize("block_size", [8, 16, 64])
+def test_boundary_only_deferred_multistep_exact_parity(block_size: int) -> None:
+    """End-to-end CPU state-machine + numerical parity test comparing the
+    #412 boundary-only deferred + pre-step slot protocol against an eager
+    RecoverSSM reference across:
+    - multi-step deferred replays (pending > 0) leading into boundary crossings
+    - exact boundary hits (c + accepted == m*B) followed by next-step precopy
+    - boundary overshoots (c + accepted > m*B) writing both bt[m-1] and bt[m]
+    - rejections inside the CPU eager window (no spurious commit!)
+    - mid-block EOS finish (only full-block checkpoints are read on free)
+    - explicit flush() before a non-spec step
+    """
+    torch.manual_seed(42 + block_size)
+    num_spec = 5
+    q_max = num_spec + 1
+    d = 4
+    conv_hist = 3  # kernel_size - 1
+    lower_bound = -5.0
+    dt_bias = torch.randn(d) * 0.2
+    A = torch.exp(torch.tensor(-0.3))
+
+    # Build a synthetic stream of 160 decode steps with varied accept counts
+    # (1..6) and 1-step async CPU lag.
+    num_steps = 160
+    max_blocks = (num_steps * q_max) // block_size + 4
+    # Physical page pool: bt[col] = col + 1 (0 is NULL_BLOCK_ID).
+    bt = list(range(1, max_blocks + 1))
+
+    # --- Reference (eager, exact sequential token-by-token) ---
+    ref_state = torch.randn(d, d) * 0.1
+    ref_conv = torch.randn(d, conv_hist) * 0.1
+    # Boundary checkpoints bt[m - 1] captured whenever pos reaches m * block_size.
+    ref_ckpt_state: dict[int, torch.Tensor] = {}
+    ref_ckpt_conv: dict[int, torch.Tensor] = {}
+
+    # --- Candidate (#412 boundary-only deferred + pre-step slot) ---
+    cand_state_pool = torch.zeros(max_blocks + 2, d, d)
+    cand_conv_pool = torch.zeros(max_blocks + 2, d, conv_hist + num_spec)
+    # Initial prompt of 1 token already computed at c=1 in bt[0].
+    c_init = 1
+    cand_state_pool[bt[0]].copy_(ref_state)
+    cand_conv_pool[bt[0], :, :conv_hist].copy_(ref_conv)
+    cand_state_idx = (c_init - 1) // block_size  # 0
+    cand_pending = 0
+    cand_corr = torch.zeros(q_max, d)
+    cand_k = torch.zeros(q_max, d)
+    cand_g = torch.zeros(q_max, d)
+
+    c_gpu = c_init
+    prev_rejected = 0
+    spurious_commits = 0
+    spurious_precopies = 0
+    boundary_crossings = 0
+    exact_boundary_hits = 0
+    total_commits = 0
+    total_precopies = 0
+
+    for step in range(num_steps):
+        # 1-step async CPU upper bound: c_cpu = c_gpu + prev_rejected
+        c_cpu = c_gpu + prev_rejected
+        q_len = q_max
+        end_upper = c_cpu + q_len
+
+        # Generate step token inputs (q, k, v, g, beta, raw_x for conv history).
+        qs = torch.randn(q_len, d)
+        ks = torch.randn(q_len, d)
+        vs = torch.randn(q_len, d)
+        gs = torch.randn(q_len, d) * 0.3
+        betas = torch.randn(q_len)
+        raw_x = torch.randn(d, q_len)
+
+        # Deterministic varied accept count (1..q_len), intentionally hitting
+        # exact boundaries, overshoots, and short rejections near boundaries.
+        rem = block_size - (c_gpu % block_size)
+        if step % 17 == 0 and rem <= q_len:
+            accepted = rem  # exact boundary hit
+        elif step % 11 == 0 and rem < q_len:
+            accepted = min(rem + 2, q_len)  # boundary overshoot
+        elif step % 7 == 0 and rem <= q_len:
+            accepted = max(1, rem - 1)  # reject just short of boundary!
+        else:
+            accepted = (step * 3 + 1) % q_len + 1
+
+        # --- Reference step outputs & state advance ---
+        ref_outs = []
+        s_tmp = ref_state.clone()
+        conv_window = torch.cat([ref_conv, raw_x], dim=1)  # [d, conv_hist + q_len]
+        for t in range(q_len):
+            s_tmp, _ = _kda_step_ref(
+                s_tmp, ks[t], vs[t], gs[t], betas[t], dt_bias, A, lower_bound
+            )
+            q_norm = qs[t] * torch.rsqrt((qs[t] * qs[t]).sum() + 1e-6) * (d**-0.5)
+            ref_outs.append((s_tmp * q_norm[None, :]).sum(dim=1))
+            if t < accepted:
+                ref_state = s_tmp.clone()
+                pos_after = c_gpu + t + 1
+                if pos_after % block_size == 0:
+                    m = pos_after // block_size
+                    ref_ckpt_state[m] = ref_state.clone()
+                    ref_ckpt_conv[m] = conv_window[:, t + 1 : t + 1 + conv_hist].clone()
+        ref_conv = conv_window[:, accepted : accepted + conv_hist].clone()
+
+        # --- Candidate Step 1: preprocess_mamba_align (pre-step slot) + precopy ---
+        if c_gpu % block_size == 0 and c_gpu > 0:
+            # Mathematical invariant: pending MUST be 0 at exact boundary start!
+            assert cand_pending == 0, (
+                f"step {step}: pending={cand_pending} at c={c_gpu}"
+            )
+
+        src_col = cand_state_idx
+        new_state_idx = c_gpu // block_size
+        cand_state_idx = new_state_idx
+
+        precopy_cand = bool(
+            compute_pre_step_precopy_mask(
+                np.array([c_cpu], dtype=np.int32),
+                block_size=block_size,
+                num_spec=num_spec,
+                max_in_flight_steps=1,
+            )[0]
+        )
+        if src_col != new_state_idx:
+            assert precopy_cand, f"Missed precopy at c_gpu={c_gpu}, c_cpu={c_cpu}"
+            assert c_gpu % block_size == 0
+            # Precopy copies committed state & conv bt[src_col] -> bt[new_state_idx]
+            cand_state_pool[bt[new_state_idx]].copy_(cand_state_pool[bt[src_col]])
+            cand_conv_pool[bt[new_state_idx], :, :conv_hist].copy_(
+                cand_conv_pool[bt[src_col], :, :conv_hist]
+            )
+            total_precopies += 1
+        elif precopy_cand and c_gpu % block_size != 0:
+            # Kernel fast-exits when src_col == dst_col (no copy performed).
+            pass
+        if src_col != new_state_idx and c_gpu % block_size != 0:
+            spurious_precopies += 1
+
+        # --- Candidate Step 2: kda_decode(..., deferred=True) ---
+        # Runs in pre-step slot bt[c_gpu // block_size].
+        source_slot = bt[c_gpu // block_size]
+        s_run = cand_state_pool[source_slot].clone()
+        if cand_pending > 0:
+            # Matches amd_kernels kda_decode_fb_gate_spec_h12_d128:
+            # replay pending records AND write back S(t) to source_slot!
+            s_run = _replay_records_ref(
+                s_run,
+                cand_corr,
+                cand_k,
+                cand_g,
+                cand_pending,
+                dt_bias,
+                A,
+                lower_bound,
+            )
+            cand_state_pool[source_slot].copy_(s_run)
+
+        # Conv seed = max(pending - 1, 0), matching amd_kernels kernel.py:416.
+        seed = max(cand_pending - 1, 0)
+        hist = cand_conv_pool[source_slot, :, seed : seed + conv_hist].clone()
+        # Verify conv matches exact reference history before step!
+        torch.testing.assert_close(hist, conv_window[:, :conv_hist], atol=1e-6, rtol=0)
+        # Update conv_state in-place: [hist[1:], raw_x[0..q_len-1]]
+        # (width = 2 + q_len = 3 + num_spec).
+        cand_conv_pool[source_slot, :, : conv_hist - 1].copy_(hist[:, 1:])
+        cand_conv_pool[source_slot, :, conv_hist - 1 : conv_hist - 1 + q_len].copy_(
+            raw_x
+        )
+
+        # Verify tokens & record step's verify records.
+        cand_outs = []
+        s_ver = s_run.clone()
+        for t in range(q_len):
+            s_ver, corr = _kda_step_ref(
+                s_ver, ks[t], vs[t], gs[t], betas[t], dt_bias, A, lower_bound
+            )
+            cand_corr[t].copy_(corr)
+            cand_k[t].copy_(ks[t])
+            cand_g[t].copy_(gs[t])
+            q_norm = qs[t] * torch.rsqrt((qs[t] * qs[t]).sum() + 1e-6) * (d**-0.5)
+            cand_outs.append((s_ver * q_norm[None, :]).sum(dim=1))
+
+        for t in range(q_len):
+            torch.testing.assert_close(cand_outs[t], ref_outs[t], atol=1e-5, rtol=1e-5)
+
+        # --- Candidate Step 3: _prepare_commit_plan + _defer_commit_boundary_only ---
+        eager_flag = bool(
+            compute_eager_boundary_mask(
+                torch.tensor([end_upper], dtype=torch.int32),
+                torch.tensor([q_len], dtype=torch.int32),
+                torch.tensor([0], dtype=torch.int64),
+                block_size=block_size,
+                num_spec=num_spec,
+                max_in_flight_steps=1,
+            ).item()
+        )
+        final_c = c_gpu + accepted
+        final_col = (final_c - 1) // block_size
+        final_slot = bt[final_col]
+        next_boundary = (c_gpu // block_size + 1) * block_size
+        crosses = final_c >= next_boundary
+        boundary_len = next_boundary - c_gpu
+        boundary_slot = bt[next_boundary // block_size - 1] if crosses else 0
+
+        if crosses or final_slot != source_slot:
+            assert eager_flag, f"step {step}: eager_flag=False on boundary crossing!"
+
+        needs_commit = eager_flag and (boundary_slot > 0 or final_slot != source_slot)
+        if needs_commit:
+            total_commits += 1
+            if not crosses and final_slot == source_slot:
+                spurious_commits += 1
+            if crosses:
+                boundary_crossings += 1
+                if boundary_slot == final_slot:
+                    exact_boundary_hits += 1
+            cand_pending = 0
+
+            # Simulate _compact_conv_state_kernel + _commit_kda_state_kernel
+            # with Fix 4 has_boundary guard (loads before stores -> alias-safe!).
+            src_conv = cand_conv_pool[source_slot].clone()
+            final_conv = src_conv[:, accepted - 1 : accepted - 1 + conv_hist]
+            has_boundary = boundary_slot > 0 and boundary_slot != final_slot
+            if has_boundary:
+                bnd_conv = src_conv[:, boundary_len - 1 : boundary_len - 1 + conv_hist]
+                cand_conv_pool[boundary_slot, :, :conv_hist].copy_(bnd_conv)
+            cand_conv_pool[final_slot, :, :conv_hist].copy_(final_conv)
+
+            src_s = cand_state_pool[source_slot].clone()
+            final_s = _replay_records_ref(
+                src_s, cand_corr, cand_k, cand_g, accepted, dt_bias, A, lower_bound
+            )
+            if has_boundary:
+                bnd_s = _replay_records_ref(
+                    src_s,
+                    cand_corr,
+                    cand_k,
+                    cand_g,
+                    boundary_len,
+                    dt_bias,
+                    A,
+                    lower_bound,
+                )
+                cand_state_pool[boundary_slot].copy_(bnd_s)
+            cand_state_pool[final_slot].copy_(final_s)
+        else:
+            cand_pending = accepted
+
+        # --- Candidate Step 4: _postprocess_recoverssm_align_kernel ---
+        cand_state_idx = (c_gpu + accepted - 1) // block_size
+
+        # Occasionally exercise explicit flush() mid-block (simulating fallback /
+        # non-spec transition) and verify state matches ref immediately.
+        if step % 37 == 13 and cand_pending > 0:
+            flushed_s = _replay_records_ref(
+                cand_state_pool[bt[cand_state_idx]],
+                cand_corr,
+                cand_k,
+                cand_g,
+                cand_pending,
+                dt_bias,
+                A,
+                lower_bound,
+            )
+            cand_state_pool[bt[cand_state_idx]].copy_(flushed_s)
+            flushed_conv = cand_conv_pool[
+                bt[cand_state_idx], :, cand_pending - 1 : cand_pending - 1 + conv_hist
+            ].clone()
+            cand_conv_pool[bt[cand_state_idx], :, :conv_hist].copy_(flushed_conv)
+            cand_pending = 0
+            torch.testing.assert_close(
+                cand_state_pool[bt[cand_state_idx]], ref_state, atol=1e-5, rtol=1e-5
+            )
+            torch.testing.assert_close(
+                cand_conv_pool[bt[cand_state_idx], :, :conv_hist],
+                ref_conv,
+                atol=1e-6,
+                rtol=0,
+            )
+
+        # Verify ALL committed prefix-cache boundary blocks bt[m - 1] remain
+        # bit-exact / numerically intact (even on mid-block EOS free!).
+        for m, exp_s in ref_ckpt_state.items():
+            torch.testing.assert_close(
+                cand_state_pool[bt[m - 1]], exp_s, atol=1e-5, rtol=1e-5
+            )
+            torch.testing.assert_close(
+                cand_conv_pool[bt[m - 1], :, :conv_hist],
+                ref_ckpt_conv[m],
+                atol=1e-6,
+                rtol=0,
+            )
+
+        prev_rejected = q_len - accepted
+        c_gpu = final_c
+
+    assert boundary_crossings > 0
+    assert exact_boundary_hits > 0
+    assert total_commits == boundary_crossings
+    assert total_precopies == exact_boundary_hits
+    assert spurious_commits == 0
+    assert spurious_precopies == 0
+
+
+def test_rocm_deferred_commit_context_boundary_only_dispatch_and_active_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify ROCmKDADeferredCommitContext.commit dispatches
+    _defer_commit_boundary_only_kernel in align mode, skips _fold when eager is
+    None, and compacts _compact_conv_state_kernel / _commit_kda_state_kernel
+    grid dim-1 to eager_rows.shape[0] when eager_rows is provided."""
+    calls: list[tuple[str, tuple[int, ...], dict[str, Any]]] = []
+
+    def _make_spy(name: str):
+        class _Spy:
+            def __getitem__(self, grid: tuple[int, ...]):
+                def _launch(*args: Any, **kwargs: Any) -> None:
+                    calls.append((name, grid, kwargs))
+
+                return _launch
+
+        return _Spy()
+
+    monkeypatch.setattr(
+        "vllm.models.kimi_k3.amd.kda_recoverssm.triton",
+        SimpleNamespace(
+            cdiv=lambda a, b: (a + b - 1) // b,
+            next_power_of_2=lambda n: 1 << (n - 1).bit_length() if n > 0 else 1,
+        ),
+    )
+    monkeypatch.setattr(
+        "vllm.models.kimi_k3.amd.kda_recoverssm._prepare_commit_plan_kernel",
+        _make_spy("plan"),
+    )
+    monkeypatch.setattr(
+        "vllm.models.kimi_k3.amd.kda_recoverssm._defer_commit_boundary_only_kernel",
+        _make_spy("defer_boundary_only"),
+    )
+    monkeypatch.setattr(
+        "vllm.models.kimi_k3.amd.kda_recoverssm._defer_commit_kernel",
+        _make_spy("defer_generic"),
+    )
+    monkeypatch.setattr(
+        "vllm.models.kimi_k3.amd.kda_recoverssm._compact_conv_state_kernel",
+        _make_spy("compact_conv"),
+    )
+    monkeypatch.setattr(
+        "vllm.models.kimi_k3.amd.kda_recoverssm._commit_kda_state_kernel",
+        _make_spy("commit_kda"),
+    )
+
+    # Minimal context shell sufficient to trace kernel launches on CPU.
+    ctx = object.__new__(ROCmKDADeferredCommitContext)
+    ctx.spec_query_len = 6
+    ctx.conv_history_len = 3
+    ctx.lower_bound = -5.0
+    ctx.commit_lens = torch.zeros(8, dtype=torch.int32)
+    ctx.final_state_indices = torch.zeros(8, dtype=torch.int32)
+    ctx.boundary_state_indices = torch.zeros(8, dtype=torch.int32)
+    ctx.boundary_recovery_lens = torch.zeros(8, dtype=torch.int32)
+    ctx.checkpoints = (torch.zeros(4, 2, 4, 4),)
+    ctx.conv_states = (torch.zeros(4, 8, 6),)
+    ctx.correction_caches = (torch.zeros(4, 2, 6, 4),)
+    ctx.kg_caches = (torch.zeros(4, 2, 6, 8),)
+    ctx.conv_state_base_addrs = torch.zeros(1, dtype=torch.int64)
+    ctx.conv_state_block_strides = torch.zeros(1, dtype=torch.int64)
+    ctx.conv_state_dim_strides = torch.zeros(1, dtype=torch.int64)
+    ctx.conv_state_token_strides = torch.zeros(1, dtype=torch.int64)
+    ctx.state_base_addrs = torch.zeros(1, dtype=torch.int64)
+    ctx.state_block_strides = torch.zeros(1, dtype=torch.int64)
+    ctx.correction_cache_base_addrs = torch.zeros(1, dtype=torch.int64)
+    ctx.correction_cache_block_strides = torch.zeros(1, dtype=torch.int64)
+    ctx.kg_cache_base_addrs = torch.zeros(1, dtype=torch.int64)
+    ctx.kg_cache_block_strides = torch.zeros(1, dtype=torch.int64)
+    ctx.A_log = torch.zeros(1, 2)
+    ctx.dt_bias = torch.zeros(1, 2, 4)
+
+    batch = 4
+    num_accepted = torch.ones(batch, dtype=torch.int32)
+    state_indices = torch.arange(1, batch + 1, dtype=torch.int32)
+    qsl = torch.arange(0, (batch + 1) * 6, 6, dtype=torch.int32)
+    bt = torch.arange(1, batch * 2 + 1, dtype=torch.int32).view(batch, 2)
+    num_computed = torch.tensor([10, 60, 20, 62], dtype=torch.int32)
+    rec_rows = torch.arange(batch, dtype=torch.int32)
+    pending = torch.zeros(batch, dtype=torch.int32)
+
+    # Case 1: eager is None -> generic defer only, NO _fold!
+    ctx.commit(
+        num_accepted,
+        state_indices,
+        qsl,
+        block_table=bt,
+        num_computed_tokens=num_computed,
+        mamba_block_size=64,
+        record_rows=rec_rows,
+        pending=pending,
+        eager=None,
+    )
+    assert [c[0] for c in calls] == ["plan", "defer_generic"]
+
+    # Case 2: block_table + eager + eager_rows (subset of 2/4 rows)
+    calls.clear()
+    eager = torch.tensor([0, 1, 0, 1], dtype=torch.int32)
+    eager_rows = torch.tensor([1, 3], dtype=torch.int32)
+    ctx.commit(
+        num_accepted,
+        state_indices,
+        qsl,
+        block_table=bt,
+        num_computed_tokens=num_computed,
+        mamba_block_size=64,
+        record_rows=rec_rows,
+        pending=pending,
+        eager=eager,
+        eager_rows=eager_rows,
+    )
+    assert [c[0] for c in calls] == [
+        "plan",
+        "defer_boundary_only",
+        "compact_conv",
+        "commit_kda",
+    ]
+    assert calls[2][1][1] == 2  # grid_batch compacted from 4 -> 2
+    assert calls[2][2]["HAS_ACTIVE_ROWS"] is True
+    assert calls[2][2]["active_rows_ptr"] is eager_rows
+    assert calls[3][1][1] == 2  # grid_batch compacted from 4 -> 2
+    assert calls[3][2]["HAS_ACTIVE_ROWS"] is True
+    assert calls[3][2]["active_rows_ptr"] is eager_rows
+
+
+def test_rocm_kda_builder_pre_step_slot_and_mixed_batch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When mamba_aligned_state_indices is absent (standalone builder), verify
+    spec rows use pre-step slot ``num_computed // B`` while prefill rows retain
+    ``(seq_len - 1) // B`` and true ``has_initial_state``."""
+    builder, _ = _make_builder(
+        monkeypatch,
+        block_size=64,
+        num_spec=5,
+        use_replayssm=True,
+        enable_prefix_caching=True,
+    )
+    fake_ctx = _FakeCommitContext()
+    monkeypatch.setattr(builder, "_get_recoverssm_context", lambda: fake_ctx)
+    state = ROCmDeferredRecoverSSMState(16, torch.device("cpu"))
+    group = cast(
+        AttentionGroup,
+        SimpleNamespace(
+            metadata_builders=[builder],
+            get_metadata_builder=lambda u=0: builder,
+        ),
+    )
+
+    # Pure spec decode:
+    # row 0: seq_len=66, q=6 -> c=60 -> pre-step slot 0 (bt[0, 0]), NOT bt[0, 1]!
+    # row 1: seq_len=70, q=6 -> c=64 -> pre-step slot 1 (bt[1, 1]).
+    state.bind([[group]], torch.tensor([2, 3], dtype=torch.int32))
+    batch = BatchSpec(seq_lens=[66, 70], query_lens=[6, 6])
+    common = create_common_attn_metadata(
+        batch, 64, torch.device("cpu"), arange_block_indices=True
+    )
+    meta = builder.build(
+        0,
+        common,
+        torch.ones(2, dtype=torch.int32),
+        torch.tensor([5, 5], dtype=torch.int32),
+    )
+    assert isinstance(meta, KimiK3ROCmKDAMetadata)
+    assert meta.spec_state_indices_tensor is not None
+    expected_0 = int(common.block_table_tensor[0, 0].item())
+    expected_1 = int(common.block_table_tensor[1, 1].item())
+    assert meta.spec_state_indices_tensor[:, 0].tolist() == [expected_0, expected_1]
+
+    # Mixed batch: row 0 spec (seq_len=66, q=6 -> c=60 -> col 0),
+    # row 1 prefill (seq_len=80, q=30 -> c=50 -> col 1, has_initial_state=True).
+    state.bind([[group]], torch.tensor([2, 4], dtype=torch.int32))
+    batch_mix = BatchSpec(seq_lens=[66, 80], query_lens=[6, 30])
+    common_mix = create_common_attn_metadata(
+        batch_mix, 64, torch.device("cpu"), arange_block_indices=True
+    )
+    common_mix = common_mix.replace(is_prefilling=torch.tensor([False, True]))
+    meta_mix = builder.build(
+        0,
+        common_mix,
+        torch.ones(2, dtype=torch.int32),
+        torch.tensor([5, -1], dtype=torch.int32),
+    )
+    assert isinstance(meta_mix, KimiK3ROCmKDAMetadata)
+    assert meta_mix.spec_state_indices_tensor is not None
+    assert meta_mix.non_spec_state_indices_tensor is not None
+    assert meta_mix.spec_state_indices_tensor[:, 0].tolist() == [
+        int(common_mix.block_table_tensor[0, 0].item())
+    ]
+    assert meta_mix.non_spec_state_indices_tensor.tolist() == [
+        int(common_mix.block_table_tensor[1, 1].item())
+    ]
+    assert meta_mix.has_initial_state is not None
+    assert meta_mix.has_initial_state.tolist() == [True]
+
+
+def test_kimi_k3_model_state_pre_step_aligned_preprocess_and_postprocess(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify KimiK3ModelState._aligned_state_seq_lens, preprocess_state
+    precopy filtering/compaction, and MambaHybridModelState.postprocess_state
+    no-op skip under RecoverSSM."""
+    # 1. _aligned_state_seq_lens
+    ms = object.__new__(KimiK3ModelState)
+    ms.recoverssm = ROCmDeferredRecoverSSMState(8, torch.device("cpu"))
+    ms.num_speculative_tokens = 5
+    ms.prefix_caching = True
+    ms.device = torch.device("cpu")
+    ms.vllm_config = SimpleNamespace(max_concurrent_batches=2)
+
+    # Pure spec decode with FULL CUDA graph padding (2 active + 2 padded):
+    # row 0: c=60, q=6, seq=66 -> 61 (slot 0); row 1: c=64, q=6, seq=70 -> 65 (slot 1);
+    # rows 2..3 padded: seq=0, q=0 -> 1 (slot 0).
+    ib_pad = SimpleNamespace(
+        num_reqs=2,
+        is_prefilling_np=np.array([False, False]),
+        prefill_runs_as_decode_np=None,
+        num_scheduled_tokens=np.array([6, 6], dtype=np.int32),
+        query_start_loc=torch.tensor([0, 6, 12, 12, 12], dtype=torch.int32),
+        seq_lens=torch.tensor([66, 70, 0, 0], dtype=torch.int32),
+        last_req_tokens_after=0,
+    )
+    aligned_seq = ms._aligned_state_seq_lens(ib_pad, 4, for_capture=False)
+    assert aligned_seq.tolist() == [61, 65, 1, 1]
+    # Capture mode keeps raw seq_lens untouched.
+    assert ms._aligned_state_seq_lens(ib_pad, 4, for_capture=True) is ib_pad.seq_lens
+
+    # Mixed batch: row 0 spec (c=60, q=6 -> 61), row 1 prefill (c=50, q=30 -> 80).
+    ib_mix = SimpleNamespace(
+        num_reqs=2,
+        is_prefilling_np=np.array([False, True]),
+        prefill_runs_as_decode_np=None,
+        num_scheduled_tokens=np.array([6, 30], dtype=np.int32),
+        query_start_loc=torch.tensor([0, 6, 36], dtype=torch.int32),
+        seq_lens=torch.tensor([66, 80], dtype=torch.int32),
+        last_req_tokens_after=0,
+    )
+    assert ms._aligned_state_seq_lens(ib_mix, 2, for_capture=False).tolist() == [61, 80]
+
+    # 2. preprocess_state precopy skip / compaction / mixed mask
+    kernel_calls: list[dict[str, Any]] = []
+    precopy_calls: list[tuple[int, list[int]]] = []
+
+    class _FakeKernel:
+        def __getitem__(self, grid: tuple[int, ...]):
+            def _launch(*args: Any, **kwargs: Any) -> None:
+                kernel_calls.append(kwargs)
+
+            return _launch
+
+    class _FakeMambaCtx:
+        block_size = 64
+
+        def run_fused_precopy(
+            self, num_reqs, state_idx, src_col, src_off, idx_mapping
+        ) -> None:
+            precopy_calls.append((num_reqs, idx_mapping.tolist()))
+
+        def run_fused_postprocess_align(self, *args: Any, **kwargs: Any) -> None:
+            postprocess_align_calls.append(args)
+
+    postprocess_align_calls: list[Any] = []
+    ms._mamba_ctx = _FakeMambaCtx()  # type: ignore[assignment]
+    ms._mamba_state_idx_gpu = torch.zeros(8, dtype=torch.int32)
+    ms._mamba_src_col_gpu = torch.full((8,), -1, dtype=torch.int32)
+    ms._mamba_src_off_gpu = torch.zeros(8, dtype=torch.int32)
+    ms.num_accepted_tokens_gpu = torch.ones(8, dtype=torch.int32)
+    monkeypatch.setattr(
+        "vllm.models.kimi_k3.amd.specialized_decode.model_state."
+        "preprocess_mamba_align_fused_kernel",
+        _FakeKernel(),
+    )
+
+    # Case 2a: pure decode far from exact boundary -> 0 precopy launches!
+    ib_far = SimpleNamespace(
+        num_reqs=3,
+        is_prefilling_np=np.array([False, False, False]),
+        prefill_runs_as_decode_np=None,
+        num_scheduled_tokens=np.array([6, 6, 6], dtype=np.int32),
+        query_start_loc=torch.tensor([0, 6, 12, 18], dtype=torch.int32),
+        query_start_loc_np=np.array([0, 6, 12, 18], dtype=np.int32),
+        idx_mapping=torch.tensor([1, 4, 6], dtype=torch.int64),
+        idx_mapping_np=np.array([1, 4, 6], dtype=np.int64),
+        num_computed_tokens_np=np.array([20, 60, 100], dtype=np.int32),
+    )
+    ms.preprocess_state(ib_far, (), None, torch.zeros(8, dtype=torch.int32))
+    assert kernel_calls[-1]["ALL_PRE_STEP_SLOT"] is True
+    assert kernel_calls[-1]["HAS_PRE_STEP_SLOT_MASK"] is False
+    assert precopy_calls == []
+
+    # Case 2b: pure decode with 1/3 candidate near exact boundary (c_cpu=65) ->
+    # compacted precopy with num_reqs=1 and idx_mapping=[4]!
+    ib_sub = SimpleNamespace(
+        num_reqs=3,
+        is_prefilling_np=np.array([False, False, False]),
+        prefill_runs_as_decode_np=None,
+        num_scheduled_tokens=np.array([6, 6, 6], dtype=np.int32),
+        query_start_loc=torch.tensor([0, 6, 12, 18], dtype=torch.int32),
+        query_start_loc_np=np.array([0, 6, 12, 18], dtype=np.int32),
+        idx_mapping=torch.tensor([1, 4, 6], dtype=torch.int64),
+        idx_mapping_np=np.array([1, 4, 6], dtype=np.int64),
+        num_computed_tokens_np=np.array([20, 65, 100], dtype=np.int32),
+    )
+    ms.preprocess_state(ib_sub, (), None, torch.zeros(8, dtype=torch.int32))
+    assert precopy_calls == [(1, [4])]
+
+    # Case 2c: mixed batch (2 spec far from boundary + 1 prefill) ->
+    # HAS_PRE_STEP_SLOT_MASK=True, precopy runs only for prefill slot [6].
+    precopy_calls.clear()
+    ib_mixed = SimpleNamespace(
+        num_reqs=3,
+        is_prefilling_np=np.array([False, False, True]),
+        prefill_runs_as_decode_np=None,
+        num_scheduled_tokens=np.array([6, 6, 32], dtype=np.int32),
+        query_start_loc=torch.tensor([0, 6, 12, 44], dtype=torch.int32),
+        query_start_loc_np=np.array([0, 6, 12, 44], dtype=np.int32),
+        idx_mapping=torch.tensor([1, 4, 6], dtype=torch.int64),
+        idx_mapping_np=np.array([1, 4, 6], dtype=np.int64),
+        num_computed_tokens_np=np.array([20, 60, 50], dtype=np.int32),
+    )
+    ms.preprocess_state(ib_mixed, (), None, torch.zeros(8, dtype=torch.int32))
+    assert kernel_calls[-1]["ALL_PRE_STEP_SLOT"] is False
+    assert kernel_calls[-1]["HAS_PRE_STEP_SLOT_MASK"] is True
+    assert precopy_calls == [(1, [6])]
+
+    # 3. postprocess_state skips run_fused_postprocess_align under RecoverSSM
+    monkeypatch.setattr(
+        "vllm.v1.worker.gpu.model_states.mamba_hybrid._fill_num_accepted_kernel",
+        _FakeKernel(),
+    )
+    ms._use_replayssm_trackers = False
+    ms._publish_replayssm_trackers = lambda *a, **kw: None  # type: ignore[method-assign]
+    ms.recoverssm.commit_step = lambda *a, **kw: None  # type: ignore[method-assign]
+    idx_map = torch.tensor([1, 4], dtype=torch.int64)
+    num_comp = torch.tensor([20, 60], dtype=torch.int32)
+    ms.postprocess_state(idx_map, 1, num_computed_tokens=num_comp)
+    assert postprocess_align_calls == []
+    # Without RecoverSSM, run_fused_postprocess_align still runs.
+    ms.recoverssm = None
+    ms.postprocess_state(idx_map, 1, num_computed_tokens=num_comp)
+    assert len(postprocess_align_calls) == 1

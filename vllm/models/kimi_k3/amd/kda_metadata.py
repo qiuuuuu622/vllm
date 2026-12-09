@@ -391,6 +391,7 @@ class KimiK3ROCmKDAMetadataBuilder(GDNAttentionMetadataBuilder):
             rows[:live].copy_(slots[:live], non_blocking=True)
         rows[live : max(m.num_reqs, num_spec_decodes)].fill_(-1)
         eager: torch.Tensor | None = None
+        eager_rows: torch.Tensor | None = None
         if self.vllm_config.cache_config.enable_prefix_caching:
             assert isinstance(self.kv_cache_spec, MambaSpec)
             query_lens_cpu = m.query_start_loc_cpu.diff()
@@ -398,21 +399,32 @@ class KimiK3ROCmKDAMetadataBuilder(GDNAttentionMetadataBuilder):
                 spec_rows = spec_sequence_masks_cpu.nonzero(as_tuple=True)[0]
             else:
                 spec_rows = torch.arange(num_spec_decodes, dtype=torch.int64)
+            max_in_flight_steps = max(
+                getattr(self.vllm_config, "max_concurrent_batches", 2) - 1, 0
+            )
             near = compute_eager_boundary_mask(
                 m.seq_lens_cpu_upper_bound,
                 query_lens_cpu,
                 spec_rows,
                 self.kv_cache_spec.block_size,
                 self.num_spec,
+                max_in_flight_steps=max_in_flight_steps,
+                adaptive_verification=_adaptive_verification_enabled(self.vllm_config),
             )
             if bool(near.any()):
                 eager = async_tensor_h2d(
                     near.to(torch.int32), device=state_indices.device
                 )
+                if not bool(near.all()):
+                    eager_rows = async_tensor_h2d(
+                        near.nonzero(as_tuple=True)[0].to(torch.int32),
+                        device=state_indices.device,
+                    )
         return ROCmKDARecoverSSMDeferred(
             record_rows=rows,
             pending=pending,
             eager=eager,
+            eager_rows=eager_rows,
             context=context,
             state_indices=state_indices[:num_spec_decodes],
         )
@@ -500,6 +512,45 @@ class KimiK3ROCmKDAMetadataBuilder(GDNAttentionMetadataBuilder):
                 super_common = common_attn_metadata.replace(
                     block_table_tensor=common_attn_metadata.block_table_tensor[:, :1]
                 )
+            elif (
+                self.vllm_config.cache_config.enable_prefix_caching
+                and getattr(self, "mamba_aligned_state_indices", None) is None
+                and effective_draft_tokens_cpu is not None
+            ):
+                # Under RecoverSSM + prefix caching, verify rows run in their
+                # pre-step block ``num_computed // block_size`` (matching
+                # KimiK3ModelState.preprocess_state) instead of pre-copying
+                # speculatively into ``(seq_len - 1) // block_size`` before a
+                # boundary is actually accepted. Passing ``num_computed + 1``
+                # yields ``((num_computed + 1) - 1) // B == num_computed // B``
+                # in ``mamba_get_block_table_tensor`` while preserving the
+                # cached true ``num_computed_tokens`` for prefill / commit.
+                spec_masks_cpu = effective_draft_tokens_cpu >= 0
+                if bool(spec_masks_cpu.any()):
+                    num_computed_tokens = (
+                        common_attn_metadata.compute_num_computed_tokens()
+                    )
+                    pre_step_seq_lens = num_computed_tokens.clamp(min=0) + 1
+                    query_lens_cpu = common_attn_metadata.query_start_loc_cpu.diff()
+                    has_active_non_spec = bool(
+                        ((~spec_masks_cpu) & (query_lens_cpu > 0)).any()
+                    )
+                    if has_active_non_spec:
+                        spec_mask_gpu = async_tensor_h2d(
+                            spec_masks_cpu,
+                            device=common_attn_metadata.seq_lens.device,
+                        )
+                        slot_seq_lens = torch.where(
+                            spec_mask_gpu,
+                            pre_step_seq_lens,
+                            common_attn_metadata.seq_lens,
+                        )
+                    else:
+                        slot_seq_lens = pre_step_seq_lens
+                    super_common = super_common.replace(
+                        seq_lens=slot_seq_lens,
+                        _num_computed_tokens_cache=num_computed_tokens,
+                    )
             if num_accepted_tokens is not None:
                 assert self.recoverssm_num_accepted_tokens is not None
                 super_accepted = self.recoverssm_num_accepted_tokens[
