@@ -2480,6 +2480,36 @@ class MambaManager(SingleTypeKVCacheManager):
             default=0,
         )
 
+    def allocate_external_computed_blocks(
+        self,
+        request_id: str,
+        num_local_computed_tokens: int,
+        num_external_computed_tokens: int,
+        record_for_zeroing: bool = True,
+        num_tokens_main_model: int = 0,
+        allocate_external_mamba_state: bool = False,
+    ) -> None:
+        if num_external_computed_tokens > 0:
+            super().allocate_external_computed_blocks(
+                request_id,
+                num_local_computed_tokens,
+                num_external_computed_tokens,
+                record_for_zeroing=record_for_zeroing,
+                num_tokens_main_model=num_tokens_main_model,
+            )
+            return
+        if not allocate_external_mamba_state or num_local_computed_tokens <= 0:
+            return
+        req_blocks = self.req_to_blocks[request_id]
+        num_computed_blocks = cdiv(num_local_computed_tokens, self.block_size)
+        num_new_blocks = max(0, num_computed_blocks - len(req_blocks))
+        if num_new_blocks == 0:
+            return
+        allocated_blocks = self.block_pool.get_new_blocks(num_new_blocks)
+        req_blocks.extend(allocated_blocks)
+        if self._record_new_block_ids and record_for_zeroing:
+            self.new_block_ids.extend(b.block_id for b in allocated_blocks)
+
     def get_num_blocks_to_allocate(
         self,
         request_id: str,
@@ -2492,6 +2522,7 @@ class MambaManager(SingleTypeKVCacheManager):
         prefill_end: int = 0,
         num_prompt_tokens: int | None = None,
         retention_interval: int | None = None,
+        allocate_external_mamba_state: bool = False,
     ) -> int:
         if (
             len(new_computed_blocks) > 0
@@ -2533,19 +2564,29 @@ class MambaManager(SingleTypeKVCacheManager):
             req_blocks = self.req_to_blocks[request_id]
             num_hit_blocks = len(new_computed_blocks) + len(req_blocks)
             num_external_blocks = 0
-            if total_computed_tokens > num_local_computed_tokens and not req_blocks:
-                # Adopting an external hit: blocks before its last state are
-                # nulled, and the block holding that state is taken on top of
-                # the chunk's own blocks, so it stays outside the per-step cap.
+            num_computed_blocks = cdiv(total_computed_tokens, self.block_size)
+            if (
+                total_computed_tokens > 0
+                and not req_blocks
+                and (
+                    total_computed_tokens > num_local_computed_tokens
+                    or (
+                        allocate_external_mamba_state
+                        and len(new_computed_blocks) < num_computed_blocks
+                    )
+                )
+            ):
+                # Adopting an external hit (or hybrid external Mamba state):
+                # blocks before its last state are nulled, and the block holding
+                # that state is taken on top of the chunk's own blocks, so it
+                # stays outside the per-step cap.
                 num_skipped_blocks = (
                     self.get_num_skipped_tokens(total_computed_tokens)
                     // self.block_size
                 )
                 new_computed_blocks = new_computed_blocks[num_skipped_blocks:]
                 num_local_blocks = num_skipped_blocks + len(new_computed_blocks)
-                num_hit_blocks = max(
-                    num_local_blocks, cdiv(total_computed_tokens, self.block_size)
-                )
+                num_hit_blocks = max(num_local_blocks, num_computed_blocks)
                 num_external_blocks = num_hit_blocks - num_local_blocks
             num_table_new_blocks = max(num_required_blocks - num_hit_blocks, 0)
             if num_table_new_blocks > 0:

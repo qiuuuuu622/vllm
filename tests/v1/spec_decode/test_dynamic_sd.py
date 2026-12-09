@@ -209,8 +209,8 @@ def test_scheduler_falls_back_to_static_k_when_dsd_not_configured():
     [
         # Dense DP ranks run as independent engines with no DP collectives.
         ("facebook/opt-125m", True),
-        # MoE DP ranks step in lockstep, so their K must match.
-        ("ibm-research/PowerMoE-3b", False),
+        # MoE DP ranks synchronize K in dp_utils, so batch-size schedules stay active.
+        ("ibm-research/PowerMoE-3b", True),
     ],
     ids=["dense", "moe"],
 )

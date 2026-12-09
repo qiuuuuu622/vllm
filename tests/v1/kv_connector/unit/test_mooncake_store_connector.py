@@ -879,7 +879,9 @@ def test_admission_lookup_retains_completed_result_until_scheduled(
         )
     connector.bind_kv_cache_manager(
         SimpleNamespace(
-            block_pool=MagicMock(), get_num_cached_tokens=lambda _: gpu_tokens
+            block_pool=MagicMock(),
+            ssm_block_pool=None,
+            get_num_cached_tokens=lambda _: gpu_tokens,
         )
     )
     request = SimpleNamespace(

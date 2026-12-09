@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import importlib
 import json
@@ -406,6 +407,28 @@ def _resolve_fi_int8_tune_version(workspace: Any | None) -> str:
     return ""
 
 
+@functools.cache
+def _nccl_version() -> str:
+    """Version of the NCCL library pynccl loads; empty without one."""
+    from vllm.distributed.device_communicators.pynccl_wrapper import NCCLLibrary
+
+    try:
+        return NCCLLibrary().ncclGetVersion()
+    except Exception:  # CPU builds and hosts without NCCL
+        return ""
+
+
+def _nccl_settings() -> dict[str, str]:
+    """`NCCL_*` variables, which steer the NCCL baselines being calibrated
+    (`NCCL_ALGO`, `NCCL_PROTO`, channel counts, ...), except NCCL's logging
+    settings."""
+    return {
+        name: value
+        for name, value in os.environ.items()
+        if name.startswith("NCCL_") and not name.startswith("NCCL_DEBUG")
+    }
+
+
 def build_env_signature(
     device: torch.device,
     world_size: int,
@@ -441,8 +464,8 @@ def build_env_signature(
         "gpu_name": gpu_name,
         "world_size": int(world_size),
         "ranks_or_numa_sig": "|".join(sig_parts) if sig_parts else f"ws={world_size}",
-        "nccl_p2p_level": os.environ.get("NCCL_P2P_LEVEL", ""),
-        "nccl_net_disable_intra": os.environ.get("NCCL_NET_DISABLE_INTRA", ""),
+        "nccl_version": _nccl_version(),
+        "nccl_settings": _nccl_settings(),
         "fi_tune_version": _resolve_fi_tune_version(workspace),
     }
 

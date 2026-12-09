@@ -23,15 +23,11 @@ try:
     _FI_DCP_V_FIRST_WS_CLS: Any = getattr(
         _fi_comm, "PcieIpcDcpVFirstInt8RSWorkspace", None
     )
-    MAX_FP8_REDUCE_ROW_DIM = int(
-        getattr(_fi_comm, "DCP_V_FIRST_INT8_RS_MAX_FP8_ROW_DIM", 8192)
-    )
     DCP_V_FIRST_INT8_RS_BLOCK_SIZE = int(
         getattr(_fi_comm, "DCP_V_FIRST_INT8_RS_BLOCK_SIZE", 128)
     )
 except ImportError:
     _FI_DCP_V_FIRST_WS_CLS = None
-    MAX_FP8_REDUCE_ROW_DIM = 8192
     DCP_V_FIRST_INT8_RS_BLOCK_SIZE = 128
 
 logger = init_logger(__name__)

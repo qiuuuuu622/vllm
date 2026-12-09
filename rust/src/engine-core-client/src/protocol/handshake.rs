@@ -22,6 +22,10 @@ pub struct ReadyMessage {
     pub headless: Option<bool>,
     #[serde(default)]
     pub parallel_config_hash: Option<String>,
+    /// Coordination `TCPStore` port bound by DP rank 0 before `HELLO` so all
+    /// ranks can exchange kernel-assigned bind-time group ports without TOCTOU.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coord_store_port: Option<u16>,
 }
 
 /// KV-event publisher configuration reported by EngineCore.
@@ -227,8 +231,10 @@ pub struct HandshakeParallelConfig {
 /// Where all DP ranks rendezvous to form their cross-rank torch process
 /// groups.
 ///
-/// `_coord_store_port` is not sent: no coordination store runs, so engines
-/// take the listed ports.
+/// When DP rank 0 advertises a bind-first coordination `TCPStore` in `HELLO`,
+/// `coord_store_port` is broadcast as `_coord_store_port` so every rank picks
+/// group ports at bind time with zero TOCTOU window. Older engines that omit
+/// `coord_store_port` fall back to the pre-allocated port list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DataParallelRendezvous {
     pub data_parallel_master_ip: String,
@@ -237,6 +243,9 @@ pub struct DataParallelRendezvous {
     /// back to incrementing `data_parallel_master_port`.
     #[serde(rename = "_data_parallel_master_port_list")]
     pub data_parallel_master_port_list: Vec<u16>,
+    /// Port of rank 0's live coordination `TCPStore`, when reported in `HELLO`.
+    #[serde(default, rename = "_coord_store_port", skip_serializing_if = "Option::is_none")]
+    pub coord_store_port: Option<u16>,
     pub data_parallel_size: usize,
 }
 
@@ -255,13 +264,23 @@ mod tests {
             data_parallel_master_ip: "10.0.0.1".to_string(),
             data_parallel_master_port: 29500,
             data_parallel_master_port_list: vec![29501, 29502, 29503, 29504],
+            coord_store_port: None,
             data_parallel_size: 4,
         };
 
         expect_test::expect!["{}"].assert_eq(&encode(HandshakeParallelConfig::default()));
         expect_test::expect![[r#"{"data_parallel_master_ip": "10.0.0.1", "data_parallel_master_port": 29500, "_data_parallel_master_port_list": [29501, 29502, 29503, 29504], "data_parallel_size": 4}"#]]
             .assert_eq(&encode(HandshakeParallelConfig {
-                data_parallel_rendezvous: Some(rendezvous),
+                data_parallel_rendezvous: Some(rendezvous.clone()),
+            }));
+
+        let with_coord = DataParallelRendezvous {
+            coord_store_port: Some(41234),
+            ..rendezvous
+        };
+        expect_test::expect![[r#"{"data_parallel_master_ip": "10.0.0.1", "data_parallel_master_port": 29500, "_data_parallel_master_port_list": [29501, 29502, 29503, 29504], "_coord_store_port": 41234, "data_parallel_size": 4}"#]]
+            .assert_eq(&encode(HandshakeParallelConfig {
+                data_parallel_rendezvous: Some(with_coord),
             }));
     }
 }

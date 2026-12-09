@@ -19,7 +19,7 @@ from vllm.config.utils import CompileFactors, config, get_compile_factors
 from vllm.distributed.utils import cpu_all_reduce_
 from vllm.logger import init_logger
 from vllm.platforms import CpuArchEnum, current_platform
-from vllm.utils.network_utils import get_open_ports_list
+from vllm.utils.network_utils import get_open_ports_list, is_valid_ipv6_address
 
 if TYPE_CHECKING:
     from ray.runtime_env import RuntimeEnv
@@ -609,6 +609,9 @@ class ParallelConfig:
     """Port of the coordination TCPStore. Can be set by the API server; workers
     connect as clients to exchange self-picked group ports at runtime."""
 
+    _stateless_dp_port_seq: int = 0
+    """Monotonic sequence counter for stateless DP port coordination keys."""
+
     decode_context_parallel_size: int = Field(default=1, ge=1)
     """Number of ranks that shard the decode KV cache. DCP does not expand
     the process world size. Without PCP, DCP reuses TP ranks. With PCP, DCP
@@ -950,7 +953,9 @@ class ParallelConfig:
 
         return answer
 
-    def _pick_stateless_dp_port(self) -> tuple[int, socket.socket | None]:
+    def _pick_stateless_dp_port(
+        self, *, seq: int = 0, attempt: int = 0
+    ) -> tuple[int, socket.socket | None]:
         """Return `(port, listen_socket)` for DP group init.
 
         With a coord store, rank 0 binds a socket and publishes the port;
@@ -966,14 +971,27 @@ class ParallelConfig:
             self.data_parallel_master_ip, self._coord_store_port
         )
 
-        key = "dp_master_port"
+        key = (
+            "dp_master_port"
+            if seq == 0 and attempt == 0
+            else f"dp_master_port/{seq}/{attempt}"
+        )
         if self.data_parallel_rank == 0:
-            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            s.bind((self.data_parallel_master_ip, 0))
-            s.listen()
-            port = s.getsockname()[1]
-            store.set(key, str(port).encode())
-            return port, s
+            af = (
+                socket.AF_INET6
+                if is_valid_ipv6_address(self.data_parallel_master_ip)
+                else socket.AF_INET
+            )
+            s = socket.socket(af, socket.SOCK_STREAM)
+            try:
+                s.bind((self.data_parallel_master_ip, 0))
+                s.listen()
+                port = s.getsockname()[1]
+                store.set(key, str(port).encode())
+                return port, s
+            except Exception:
+                s.close()
+                raise
         else:
             return int(store.get(key).decode()), None
 
@@ -1005,11 +1023,15 @@ class ParallelConfig:
         # rank startup would trip it. The sentinel applies it after startup.
         timeout = self.effective_cpu_distributed_timeout
 
+        seq = self._stateless_dp_port_seq
+        self._stateless_dp_port_seq += 1
         max_retries = 5
         last_exc: Exception | None = None
-        for _ in range(max_retries):
+        for attempt in range(max_retries):
             try:
-                port, listen_socket = self._pick_stateless_dp_port()
+                port, listen_socket = self._pick_stateless_dp_port(
+                    seq=seq, attempt=attempt
+                )
                 # use gloo since the engine process might not have cuda device
                 return stateless_init_torch_distributed_process_group(
                     self.data_parallel_master_ip,
@@ -1240,6 +1262,7 @@ class ParallelConfig:
             "data_parallel_master_port",
             "_data_parallel_master_port_list",
             "_coord_store_port",
+            "_stateless_dp_port_seq",
             "data_parallel_rpc_port",
             "data_parallel_coordinator_startup_timeout_seconds",
             "rank",

@@ -5,7 +5,6 @@ import copy
 import time
 import weakref
 from abc import ABC, abstractmethod
-from array import array
 from collections.abc import Mapping, Sequence
 from concurrent.futures import Executor, Future, ThreadPoolExecutor
 from contextlib import ExitStack
@@ -14,7 +13,6 @@ from functools import cached_property
 from threading import Lock
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, cast, overload
 
-import numpy as np
 from typing_extensions import TypeVar
 
 from vllm.exceptions import VLLMValidationError
@@ -508,13 +506,8 @@ class BaseRenderer(ABC, Generic[_T]):
         if not token_ids:
             return
 
-        if isinstance(token_ids, array):
-            # An int32 buffer, e.g. a forwarded prompt: no Python int per token.
-            ids = np.frombuffer(token_ids, dtype=np.int32)
-            max_input_id, min_input_id = int(ids.max()), int(ids.min())
-        else:
-            max_input_id = max(token_ids)
-            min_input_id = min(token_ids)
+        max_input_id = max(token_ids)
+        min_input_id = min(token_ids)
 
         # NOTE: tokenizer.max_token_id is the tokenizer’s vocab size while
         # self.model_config.get_vocab_size() is the model’s vocab size.

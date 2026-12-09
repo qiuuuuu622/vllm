@@ -5,9 +5,10 @@
 `*_unsupported_reason` rejects stays on the stock path):
 
 * `top_p_mask` through `topk_topp_triton.split_top_p_override` (switch `TOPP`): the
-  seven-launch Triton split top-p chain in one launch, bit for bit the chain's masking,
-  for the rows / vocabularies the entry serves with mask value -inf; else the chain
-  runs.
+  seven-launch Triton split top-p chain in one launch for `rows <= 64` (and the
+  one-program-per-row FlyDSL kernel for `rows > 64` when the installed shape host
+  exposes `rows_grid`), bit for bit the chain's masking, for the rows / vocabularies
+  the entry serves with mask value -inf; else the chain runs.
 * `markov_gumbel_fused` for `DSparkSpeculator._sample_sequential` (switch `MARKOV`):
   all k steps of the Markov bias GEMV + add + Gumbel argmax in one persistent launch of
   co-resident workgroups (nothing else may hold CUs of the device while it runs: the
@@ -27,6 +28,36 @@ logger = init_logger(__name__)
 
 
 # ---------------------------------------------------------------- top-p
+def top_p_supports_rows_kernel(vocab: int) -> bool:
+    """Whether the installed `top_p_mask_common` shape host for `vocab` exposes
+    the one-program-per-row kernel (`rows_grid`) serving `rows > 64`."""
+    try:
+        from amd_kernels.sampling import top_p_mask_common
+    except ImportError:
+        return False
+    for mod in (getattr(top_p_mask_common, "host", None), top_p_mask_common):
+        if mod is None:
+            continue
+        routes = getattr(mod, "_ROUTES", None)
+        host_fn = getattr(routes, "host", None)
+        if callable(host_fn):
+            try:
+                host = host_fn((vocab,))
+                if host is not None:
+                    return hasattr(host, "rows_grid")
+            except KeyError:
+                pass
+        shape_host = getattr(mod, "_shape_host", None)
+        if callable(shape_host):
+            try:
+                host = shape_host(vocab)
+                if host is not None:
+                    return hasattr(host, "rows_grid")
+            except Exception:
+                pass
+    return False
+
+
 def install_top_p(vocab: int) -> bool:
     """`vocab`: the sampled logits' width (the lm_head's unpadded vocabulary)."""
     if not akr_nonlayer.switch("TOPP"):
@@ -59,8 +90,12 @@ def install_top_p(vocab: int) -> bool:
         return True
 
     topk_topp_triton.split_top_p_override = override
+    rows_kernel = top_p_supports_rows_kernel(vocab)
     logger.info(
-        "amd_kernels sampling: top_p_mask replaces the Triton split top-p chain"
+        "amd_kernels sampling: top_p_mask replaces the Triton split top-p chain "
+        "(vocab=%d, rows=%s)",
+        vocab,
+        "all" if rows_kernel else "<=64",
     )
     return True
 

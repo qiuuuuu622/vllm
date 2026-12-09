@@ -1548,6 +1548,7 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
         dispatch_dtype: str,
         *,
         num_experts: int | None = None,
+        num_local_experts: int | None = None,
         capacity: int | None = None,
         use_ubatching: bool = False,
         device_num_sms: int | None = None,
@@ -1570,7 +1571,7 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
 
         dispatch_num_sms = envs.VLLM_FLASHINFER_RDMA_DISPATCH_NUM_SMS
         combine_num_sms = envs.VLLM_FLASHINFER_RDMA_COMBINE_NUM_SMS
-        dispatch_mode_override: str | None = None
+        dispatch_mode_override = envs.VLLM_FLASHINFER_RDMA_DISPATCH_MODE
         dbo_capped = False
 
         if use_ubatching:
@@ -1580,9 +1581,12 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
                 and capacity is not None
                 and capacity <= 32
                 and comm_mode == "auto"
+                and dispatch_mode_override is None
             )
             effective_dispatch_mode = (
-                "coalesced" if opaque_small_cap else effective_comm_mode
+                "coalesced"
+                if opaque_small_cap
+                else (dispatch_mode_override or effective_comm_mode)
             )
             if dispatch_num_sms is None:
                 dispatch_num_sms = cls.resolve_dbo_num_sms(
@@ -1594,7 +1598,8 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
             if combine_num_sms is None:
                 combine_num_sms = cls.resolve_dbo_num_sms(
                     num_experts=num_experts,
-                    comm_mode=effective_comm_mode,
+                    comm_mode=envs.VLLM_FLASHINFER_RDMA_COMBINE_MODE
+                    or effective_comm_mode,
                     device_num_sms=device_num_sms,
                 )
                 dbo_capped = True
@@ -1603,18 +1608,21 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
 
         optional_overrides: dict[str, Any] = {
             "dispatch_mode": dispatch_mode_override,
+            "combine_mode": envs.VLLM_FLASHINFER_RDMA_COMBINE_MODE,
             "dispatch_num_sms": dispatch_num_sms,
             "combine_num_sms": combine_num_sms,
+            "dispatch_num_contexts": envs.VLLM_FLASHINFER_RDMA_DISPATCH_NUM_CONTEXTS,
+            "combine_num_contexts": envs.VLLM_FLASHINFER_RDMA_COMBINE_NUM_CONTEXTS,
         }
         explicit_overrides = {
             k: v for k, v in optional_overrides.items() if v is not None
         }
+        applied_overrides: dict[str, Any] = {}
         if explicit_overrides:
             params = inspect.signature(RdmaMoeAlltoAllConfig).parameters
             accepts_var_kw = any(
                 p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
             )
-            applied: dict[str, Any] = {}
             for key, value in explicit_overrides.items():
                 if not (accepts_var_kw or key in params):
                     logger.warning_once(
@@ -1624,20 +1632,44 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
                         value,
                     )
                     continue
+                if (
+                    key in ("dispatch_num_contexts", "combine_num_contexts")
+                    and num_local_experts is not None
+                    and num_local_experts > 0
+                    and value > num_local_experts
+                ):
+                    logger.warning_once(
+                        "Clamping FlashInfer RDMA %s from %d to "
+                        "num_local_experts=%d (required by FlashInfer "
+                        "RdmaMoeAlltoAll).",
+                        key,
+                        value,
+                        num_local_experts,
+                    )
+                    value = num_local_experts
                 kwargs[key] = value
-                applied[key] = value
-            if applied and kwargs["communication_mode"] == "auto":
+                applied_overrides[key] = value
+            if applied_overrides and kwargs["communication_mode"] == "auto":
+                logger.warning_once(
+                    "VLLM_FLASHINFER_RDMA_COMM_MODE='auto' cannot be combined "
+                    "with explicit overrides (%s); resolving communication_mode "
+                    "to 'legacy'. Set VLLM_FLASHINFER_RDMA_COMM_MODE "
+                    "explicitly ('legacy' or 'coalesced') to silence this "
+                    "warning.",
+                    ", ".join(sorted(applied_overrides)),
+                )
                 kwargs["communication_mode"] = "legacy"
             if dbo_capped and (
-                "dispatch_num_sms" in applied or "combine_num_sms" in applied
+                "dispatch_num_sms" in applied_overrides
+                or "combine_num_sms" in applied_overrides
             ):
                 logger.info_once(
                     "Capping FlashInfer RDMA MoE AlltoAll SMs under DBO "
                     "(dispatch_num_sms=%s, combine_num_sms=%s, "
                     "num_experts=%s, communication_mode=%s) to enable "
                     "microbatch compute-communication overlap.",
-                    applied.get("dispatch_num_sms"),
-                    applied.get("combine_num_sms"),
+                    applied_overrides.get("dispatch_num_sms"),
+                    applied_overrides.get("combine_num_sms"),
                     num_experts,
                     kwargs["communication_mode"],
                 )
@@ -1650,10 +1682,19 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
         hidden = int(kwargs["hidden"])
         num_experts = int(kwargs["num_experts"])
         slot_id = int(kwargs.get("slot_id", 0))
+        world_size = getattr(self, "world_size", None)
+        num_local_experts = (
+            num_experts // world_size
+            if isinstance(world_size, int)
+            and world_size > 0
+            and num_experts >= world_size
+            else None
+        )
         use_ubatching = bool(kwargs.get("use_ubatching", False))
         config = kwargs.get("config") or self._build_config(
             kwargs["dispatch_dtype"],
             num_experts=num_experts,
+            num_local_experts=num_local_experts,
             capacity=capacity,
             use_ubatching=use_ubatching,
             device_num_sms=self._get_device_num_sms(),
@@ -1669,15 +1710,40 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
         logger.debug("FlashInfer RDMA all2all args %s", cache_kwargs)
 
         def _create(**kw: Any) -> Any:
-            return RdmaMoeAlltoAll(
+            handle = RdmaMoeAlltoAll(
                 group=self.cpu_group,
                 num_max_dispatch_tokens_per_rank=kw["num_max_dispatch_tokens_per_rank"],
                 hidden=kw["hidden"],
                 num_experts=kw["num_experts"],
                 config=kw["config"],
             )
+            if getattr(self, "rank", 0) == 0 and callable(
+                getattr(handle, "backend_info", None)
+            ):
+                try:
+                    info = handle.backend_info()
+                except Exception as exc:
+                    logger.debug(
+                        "FlashInfer RDMA all2all backend_info() failed: %s", exc
+                    )
+                else:
+                    logger.info(
+                        "FlashInfer RDMA MoE AlltoAll initialized "
+                        "(capacity=%d, hidden=%d, num_experts=%d, slot=%d): %s",
+                        kw["num_max_dispatch_tokens_per_rank"],
+                        kw["hidden"],
+                        kw["num_experts"],
+                        slot_id,
+                        info,
+                    )
+            return handle
 
         return self.handle_cache.get_or_create(cache_kwargs, _create)
+
+    def max_sms_used(self) -> int | None:
+        # FlashInfer RDMA executes dispatch/combine via NIC/GDAKI rather than
+        # persistent SM-bound comm kernels, so DBO does not need to reserve SMs.
+        return 0
 
     def destroy(self) -> None:
         with self.handle_cache._lock:

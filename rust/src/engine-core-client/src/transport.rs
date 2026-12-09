@@ -208,7 +208,7 @@ pub async fn connect_handshake(
     };
     // Coordinated (MoE) DP ranks form cross-rank process groups and need one
     // rendezvous; the in-process coordinator runs exactly in that case.
-    let parallel_config = HandshakeParallelConfig {
+    let mut parallel_config = HandshakeParallelConfig {
         data_parallel_rendezvous: enable_inproc_coordinator
             .then(|| DataParallelRendezvous::allocate(local_host, data_parallel_size))
             .transpose()?,
@@ -230,7 +230,14 @@ pub async fn connect_handshake(
     };
 
     // 3. Receive HELLO from every engine and send a matching INIT. When coordinator mode is
-    //    enabled, the engines will not emit READY until the coordinator barrier below completes.
+    //    enabled on the rank-0 frontend, defer non-rank-0 INIT replies until rank 0's HELLO
+    //    arrives so its kernel-bound coordination TCPStore port can be broadcast to all ranks
+    //    (zero TOCTOU). When coordinator mode is enabled, engines will not emit READY until
+    //    the coordinator barrier below completes.
+    let await_rank0_rendezvous = enable_inproc_coordinator && engine_start_index == 0;
+    let mut rank0_hello_received = !await_rank0_rendezvous;
+    let mut pending_inits: Vec<(EngineId, Option<String>)> = Vec::new();
+
     while engines.len() < handshake_count {
         debug!(
             handshake_address,
@@ -262,20 +269,74 @@ pub async fn connect_handshake(
                     )?;
                 }
 
-                send_init_message(
-                    &mut handshake_socket,
-                    &engine_id,
-                    &input_address,
-                    &output_address,
-                    assign_kv_event_addresses
-                        .then(|| kv_event_address(local_input_address, engines.len())),
-                    coordinator.as_ref(),
-                    &parallel_config,
-                )
-                .await?;
-                debug!(handshake_address, ?engine_id, "sent INIT to engine");
-
+                let kv_events = assign_kv_event_addresses
+                    .then(|| kv_event_address(local_input_address, engines.len()));
                 engines.insert(engine_id.clone(), EngineStartupState::HelloReceived);
+
+                if !rank0_hello_received {
+                    if engine_id.engine_index() == Some(0) {
+                        if let Some(port) =
+                            handshake_message.coord_store_port.filter(|&port| port > 0)
+                            && let Some(rendezvous) =
+                                parallel_config.data_parallel_rendezvous.as_mut()
+                        {
+                            rendezvous.coord_store_port = Some(port);
+                            debug!(
+                                handshake_address,
+                                coord_store_port = port,
+                                "adopted rank-0 coordination TCPStore port for DP rendezvous"
+                            );
+                        }
+                        rank0_hello_received = true;
+                        send_init_message(
+                            &mut handshake_socket,
+                            &engine_id,
+                            &input_address,
+                            &output_address,
+                            kv_events,
+                            coordinator.as_ref(),
+                            &parallel_config,
+                        )
+                        .await?;
+                        debug!(handshake_address, ?engine_id, "sent INIT to engine");
+                        for (pending_id, pending_kv_events) in pending_inits.drain(..) {
+                            send_init_message(
+                                &mut handshake_socket,
+                                &pending_id,
+                                &input_address,
+                                &output_address,
+                                pending_kv_events,
+                                coordinator.as_ref(),
+                                &parallel_config,
+                            )
+                            .await?;
+                            debug!(
+                                handshake_address,
+                                engine_id = ?pending_id,
+                                "sent deferred INIT to engine"
+                            );
+                        }
+                    } else {
+                        pending_inits.push((engine_id.clone(), kv_events));
+                        debug!(
+                            handshake_address,
+                            ?engine_id,
+                            "deferred INIT until DP rank 0 HELLO arrives"
+                        );
+                    }
+                } else {
+                    send_init_message(
+                        &mut handshake_socket,
+                        &engine_id,
+                        &input_address,
+                        &output_address,
+                        kv_events,
+                        coordinator.as_ref(),
+                        &parallel_config,
+                    )
+                    .await?;
+                    debug!(handshake_address, ?engine_id, "sent INIT to engine");
+                }
             }
             Some("READY") => {
                 if coordinator.is_some() {
@@ -303,6 +364,22 @@ pub async fn connect_handshake(
                 bail_unexpected_handshake_message!("unexpected handshake status {other:?}");
             }
         }
+    }
+
+    // Flush any deferred INITs if every expected engine connected without a
+    // rank-0 identity (e.g. non-indexed test engine IDs).
+    for (pending_id, pending_kv_events) in pending_inits.drain(..) {
+        send_init_message(
+            &mut handshake_socket,
+            &pending_id,
+            &input_address,
+            &output_address,
+            pending_kv_events,
+            coordinator.as_ref(),
+            &parallel_config,
+        )
+        .await?;
+        debug!(handshake_address, engine_id = ?pending_id, "sent fallback deferred INIT to engine");
     }
 
     // 4. Optional coordinator startup gate. Without coordinator there is nothing to do.

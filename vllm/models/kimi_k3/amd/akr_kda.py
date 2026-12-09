@@ -12,6 +12,9 @@ then computes g1 itself.
 Sub-switch: VLLM_KIMI_AKR_KDA_DECODE=0 turns it off.
 """
 
+import inspect
+from typing import Any
+
 import torch
 
 from vllm.logger import init_logger
@@ -89,6 +92,20 @@ def pad_spec_state_indices(
     return padded[:rows]
 
 
+def deferred_supported() -> bool:
+    """Live-probe whether installed amd_kernels supports deferred RecoverSSM."""
+    try:
+        lib = _lib()
+    except Exception:
+        return False
+    if not lib.available():
+        return False
+    params = inspect.signature(lib.kda_decode_fb_gate_spec).parameters
+    return all(
+        name in params for name in ("correction", "key_gate", "record_rows", "pending")
+    )
+
+
 def run(
     layer,
     proj: torch.Tensor,
@@ -98,21 +115,23 @@ def run(
     num_accepted_tokens: torch.Tensor | None,
     core_attn_out: torch.Tensor,
     spec_slice: slice | None = None,
+    deferred: Any = None,
 ) -> bool:
     """Run the kernel for a spec-decode batch (or the contiguous spec slice of a
     mixed batch when `spec_slice` is provided); False (nothing launched) when this
     call does not fit it. `proj` is the fused in_proj output [rows, >= 6288]
     (q|k|v|gate|f_a|beta); the results land in `core_attn_out` [1, rows, 12, 128]
-    (gate, norm and all) and the conv / recurrent states in place."""
+    (gate, norm and all) and the conv / recurrent states in place.
+
+    When `deferred` is provided (ROCm RecoverSSM deferred mode), uses the single
+    canonical slot `spec_state_indices[:, :1]` and passes compact recovery
+    records (`correction`, `key_gate`), `record_rows`, and `pending`."""
     spec_state_indices = m.spec_state_indices_tensor
     spec_cu = m.spec_query_start_loc
     n_seq = m.num_spec_decodes
-    if (
-        spec_state_indices is None
-        or spec_cu is None
-        or n_seq <= 0
-        or num_accepted_tokens is None
-    ):
+    if spec_state_indices is None or spec_cu is None or n_seq <= 0:
+        return False
+    if deferred is None and num_accepted_tokens is None:
         return False
     lib = _lib()
     if spec_slice is None:
@@ -134,6 +153,44 @@ def run(
             return False
         proj_slice = proj[spec_slice]
         out_slice = core_attn_out[0, spec_slice]
+    if deferred is not None:
+        records = getattr(layer, "recoverssm_records", None)
+        if records is None or not deferred_supported():
+            return False
+        t = records.correction.shape[2]
+        uniform = m.uniform_spec_sequence_length == t and n_rows == n_seq * t
+        acc_arg = (
+            num_accepted_tokens[:n_seq] if num_accepted_tokens is not None else None
+        )
+        args = (
+            proj_slice,
+            layer.f_b_proj.weight,
+            layer.A_log,
+            layer.dt_bias,
+            layer.gate_lower_bound,
+            layer.decode_conv1d_weight,
+            conv_state,
+            recurrent_state,
+            spec_cu[: n_seq + 1],
+            spec_state_indices[:n_seq, :1],
+            acc_arg,
+            layer.o_norm.weight,
+            layer.o_norm.eps,
+            out_slice,
+        )
+        kwargs = {
+            "uniform": uniform,
+            "correction": records.correction,
+            "key_gate": records.key_gate,
+            "record_rows": deferred.record_rows[:n_seq],
+            "pending": deferred.pending,
+        }
+        reason = lib.kda_decode_fb_gate_spec_unsupported_reason(*args, **kwargs)
+        if akr_config.call_unsupported("kda", reason):
+            return False
+        lib.kda_decode_fb_gate_spec(*args, **kwargs)
+        return True
+    assert num_accepted_tokens is not None
     t = spec_state_indices.shape[1]
     uniform = m.uniform_spec_sequence_length == t and n_rows == n_seq * t
     args = (
@@ -175,10 +232,44 @@ def warm_up(layer, tokens_per_seq: int) -> None:
         -1, -2
     )
     state = torch.zeros(2, h, d, d, dtype=torch.float32, device=dev)
-    idx = pad_spec_state_indices(torch.zeros(1, t, dtype=torch.int32, device=dev))
     acc = torch.ones(1, dtype=torch.int32, device=dev)
     cu = torch.tensor([0, t], dtype=torch.int32, device=dev)
     out = torch.empty(rows, h, d, dtype=torch.bfloat16, device=dev)
+    if getattr(layer, "use_recoverssm", False):
+        if not (
+            getattr(layer, "use_deferred_recoverssm", False) and deferred_supported()
+        ):
+            return
+        idx = torch.zeros(1, 1, dtype=torch.int32, device=dev)
+        corr = torch.zeros(1, h, t, d, dtype=torch.float32, device=dev)
+        kg = torch.zeros(1, h, t, 2 * d, dtype=torch.bfloat16, device=dev)
+        rec = torch.full((1,), -1, dtype=torch.int32, device=dev)
+        pend = torch.zeros(1, dtype=torch.int32, device=dev)
+        for uniform in (False, True):
+            lib.kda_decode_fb_gate_spec(
+                proj,
+                layer.f_b_proj.weight,
+                layer.A_log,
+                layer.dt_bias,
+                layer.gate_lower_bound,
+                layer.decode_conv1d_weight,
+                conv,
+                state,
+                cu,
+                idx,
+                acc,
+                layer.o_norm.weight,
+                layer.o_norm.eps,
+                out,
+                uniform=uniform,
+                correction=corr,
+                key_gate=kg,
+                record_rows=rec,
+                pending=pend,
+            )
+        torch.accelerator.synchronize()
+        return
+    idx = pad_spec_state_indices(torch.zeros(1, t, dtype=torch.int32, device=dev))
     for uniform in (False, True):
         lib.kda_decode_fb_gate_spec(
             proj,
