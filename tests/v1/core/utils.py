@@ -97,6 +97,7 @@ def create_scheduler(
     enable_prefill_hold: bool = False,
     prefill_hold_max_wait: float = 1.0,
     prefill_schedule_interval: int = 1,
+    prefill_target_tpot_ms: float | None = None,
     scheduling_policy: SchedulerPolicy = "fcfs",
     residual_sjf_max_wait_ms: int = 10_000,
     residual_sjf_preempt_prefills: bool = False,
@@ -164,6 +165,7 @@ def create_scheduler(
         enable_prefill_hold=enable_prefill_hold,
         prefill_hold_max_wait=prefill_hold_max_wait,
         prefill_schedule_interval=prefill_schedule_interval,
+        prefill_target_tpot_ms=prefill_target_tpot_ms,
         # Ensure admission/preemption mechanics are deterministic
         watermark=0.0,
         policy=scheduling_policy,
