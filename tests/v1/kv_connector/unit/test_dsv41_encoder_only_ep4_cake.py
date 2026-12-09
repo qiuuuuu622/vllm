@@ -17,10 +17,12 @@ import pytest
 import torch
 
 from vllm.config import (
+    CacheConfig,
     CUDAGraphMode,
     KVTransferConfig,
     VllmConfig,
 )
+from vllm.config.cache import KVCacheLayout
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
     NixlBaseConnectorWorker,
 )
@@ -227,34 +229,47 @@ def _make_hma_tp1_vllm_config(
         + [0] * 19,
         engram_layer_ids=[1, 14],
         sliding_window=128,
+        hidden_size=5120,
+        hc_mult=4,
     )
-    kv_transfer_config = KVTransferConfig(
-        kv_connector="NixlConnector",
-        kv_role="kv_producer" if is_producer else "kv_consumer",
-        dsv41_encoder_only_prefill=encoder_only_handoff,
+    kv_transfer_config = (
+        KVTransferConfig(
+            kv_connector="NixlConnector",
+            kv_role="kv_producer" if is_producer else "kv_consumer",
+            dsv41_encoder_only_prefill=encoder_only_handoff,
+        )
+        if encoder_only_handoff
+        else None
+    )
+    cache_cfg = CacheConfig(
+        block_size=64,
+        enable_prefix_caching=True,
+        swa_bounded_replay=True,
+    )
+    cache_cfg.get_resolved_kv_cache_layout = (  # type: ignore[method-assign]
+        lambda: KVCacheLayout.BLHNC
     )
     return SimpleNamespace(
         model_config=SimpleNamespace(
             hf_config=hf_config,
             hf_text_config=hf_config,
             max_model_len=1_048_576,
+            original_max_model_len=1_048_576,
+            dtype=torch.bfloat16,
             is_hybrid=False,
+            is_multimodal_model=False,
+            is_encoder_decoder=False,
             use_mla=True,
+            supports_kv_cache_grouping=False,
+            get_num_layers_by_block_type=lambda *_args, **_kw: 0,
         ),
-        cache_config=SimpleNamespace(
-            block_size=64,
-            enable_prefix_caching=True,
-            prefix_caching_hash_algo="xxhash",
-            get_resolved_kv_cache_layout=lambda: "BLHNC",
-            kv_cache_memory_bytes=None,
-            num_gpu_blocks_override=None,
-            swa_bounded_replay=True,
-        ),
+        cache_config=cache_cfg,
         scheduler_config=SimpleNamespace(
             disable_hybrid_kv_cache_manager=False,
             max_num_seqs=16 if is_producer else 64,
             max_num_batched_tokens=max_num_batched_tokens,
             max_num_scheduled_tokens=max_num_batched_tokens,
+            max_num_encoder_input_tokens=max_num_batched_tokens,
             enable_chunked_prefill=True,
         ),
         parallel_config=SimpleNamespace(
@@ -274,6 +289,9 @@ def _make_hma_tp1_vllm_config(
         speculative_config=None,
         uses_dsv41_encoder_only_handoff=encoder_only_handoff,
         is_dsv41_encoder_only_prefill=encoder_only_handoff and is_producer,
+        num_lookahead_tokens=0,
+        num_scheduled_spec_tokens=0,
+        num_reprefillable_tokens=0,
         max_in_flight_tokens=max_num_batched_tokens,
         max_concurrent_batches=1,
     )
@@ -400,7 +418,7 @@ def test_tail_only_boundary_cache_chunked_prefill_zero_leak_and_nixl_parity() ->
     )
     assert max_adm == 387
 
-    pool = BlockPool(num_gpu_blocks=1000, enable_caching=False)
+    pool = BlockPool(num_gpu_blocks=1000, enable_caching=False, hash_block_size=64)
     mgr = SlidingWindowManager(
         group,
         kv_cache_group_id=0,
@@ -439,7 +457,7 @@ def test_tail_only_boundary_cache_chunked_prefill_zero_leak_and_nixl_parity() ->
     assert all(not b.is_null for b in p_blocks[12168:12296])
 
     # D-side external load for the same 12296-token prompt backs exact tail.
-    d_pool = BlockPool(num_gpu_blocks=1000, enable_caching=False)
+    d_pool = BlockPool(num_gpu_blocks=1000, enable_caching=False, hash_block_size=64)
     d_mgr = SlidingWindowManager(
         group,
         kv_cache_group_id=0,
@@ -667,6 +685,8 @@ def test_dp16_boundary_skip_idle_dummy_rank_and_full_encoder_cg_preservation(
                 parallel_config=SimpleNamespace(
                     data_parallel_size=dp_size,
                     data_parallel_rank=dp_rank,
+                    is_moe_model=True,
+                    use_sequence_parallel_moe=False,
                 ),
                 compilation_config=SimpleNamespace(
                     static_forward_context={},
@@ -711,7 +731,7 @@ def test_dp16_boundary_skip_idle_dummy_rank_and_full_encoder_cg_preservation(
 
     dec_cg = SimpleNamespace(
         dispatch=lambda _reqs, tok, _uq, _loras: BatchExecutionDescriptor(
-            cg_mode=CUDAGraphMode.PIECEWISE, num_tokens=128
+            cg_mode=CUDAGraphMode.PIECEWISE, num_tokens=128, num_reqs=None
         ),
         set_slot_mappings=lambda sm, pad: torch.full(
             (sm.shape[0], pad), -1, dtype=sm.dtype
@@ -762,7 +782,9 @@ def test_dp16_boundary_skip_idle_dummy_rank_and_full_encoder_cg_preservation(
                 max_query_len=max_query_len,
             )
             if uq == 4 and reqs == 10 and tok == 40
-            else BatchExecutionDescriptor(cg_mode=CUDAGraphMode.NONE, num_tokens=tok)
+            else BatchExecutionDescriptor(
+                cg_mode=CUDAGraphMode.NONE, num_tokens=tok, num_reqs=reqs
+            )
         ),
         set_block_tables=lambda bts, pad_reqs, row_indices=None, active_groups=None: (
             tuple(torch.zeros((pad_reqs, t.shape[1]), dtype=t.dtype) for t in bts)
