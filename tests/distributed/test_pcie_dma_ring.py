@@ -24,14 +24,8 @@ from vllm.distributed.device_communicators import (
 from vllm.distributed.device_communicators.collectives.all_reduce import (
     build_all_reduce_selector,
 )
-from vllm.distributed.device_communicators.collectives.backend import (
-    CollectiveBackend,
-)
 from vllm.distributed.device_communicators.collectives.pcie import (
     PCIE_DMA_ALL_REDUCE_MIN_BYTES,
-)
-from vllm.distributed.device_communicators.collectives.selector import (
-    CollectiveSelector,
 )
 from vllm.distributed.device_communicators.pcie_dma_ring import PcieDmaRing
 from vllm.distributed.device_communicators.pcie_ipc_envelope import StrategyCurve
@@ -278,11 +272,8 @@ def _fake_dma_ring(
     return ring, calls
 
 
-_LOSSY_DMA = CommConfig(lossy_all_reduce=True, pcie_dma_all_reduce=True)
-
-
 def _fake_cuda_comm(
-    world_size: int = 4, comm_config: CommConfig = _LOSSY_DMA, **overrides: Any
+    world_size: int = 4, **overrides: Any
 ) -> cuda_communicator.CudaCommunicator:
     pynccl = Mock(disabled=False)
 
@@ -326,40 +317,8 @@ def _fake_cuda_comm(
         comm.fi_pcie_ipc_ar_comm,
         comm.fi_pcie_ipc_ag_comm,
     )
-    comm.collectives = build_all_reduce_selector(comm, comm_config)
+    comm.collectives = build_all_reduce_selector(comm)
     return comm
-
-
-class _IpcStub(CollectiveBackend):
-    """PCIe IPC taking the all-reduces of up to `max_rows` rows with idle SMs."""
-
-    name = "pcie_ipc"
-    lossy = False
-    deterministic = False
-
-    def __init__(self, max_rows: int) -> None:
-        self.max_rows = max_rows
-        self.calls = 0
-
-    def feasible(self, op, inp, regime) -> bool:
-        return not regime.sm_contended and inp.shape[0] <= self.max_rows
-
-    def run(self, op, inp) -> torch.Tensor:
-        self.calls += 1
-        return inp + 2
-
-
-def _with_ipc(comm: cuda_communicator.CudaCommunicator, max_rows: int) -> _IpcStub:
-    """Put an IPC stub first in `comm`'s all-reduce priority."""
-    ipc = _IpcStub(max_rows)
-    selector = comm.collectives
-    comm.collectives = CollectiveSelector(
-        (ipc, *selector.backends),
-        selector.fallback,
-        allow_lossy=True,
-        require_deterministic=False,
-    )
-    return ipc
 
 
 def _as_mock(stub: object) -> Mock:
@@ -835,7 +794,7 @@ def test_dcp_shares_tp_pcie_dma_ring_only_on_exact_match_and_keeps_ownership(
     )
     assert dcp._maybe_share_tp_pcie_dma_ring(1 << 20) is shared
     dcp.pcie = PcieCollectiveRouter(len(ranks), dcp.pcie_dma_ring)
-    dcp.collectives = build_all_reduce_selector(dcp, _LOSSY_DMA)
+    dcp.collectives = build_all_reduce_selector(dcp)
     assert (dcp.pcie_dma_ring is tp_ring) is shared
     assert dcp._owns_pcie_dma_ring is False
     if shared:
@@ -1750,6 +1709,9 @@ def test_cuda_communicator_all_reduce_dispatch_order_ipc_dma_pynccl(
     monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
     monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
     monkeypatch.setattr("vllm.v1.worker.ubatching.dbo_enabled", lambda *_a: False)
+    monkeypatch.setattr(
+        cuda_communicator, "should_nccl_symm_mem_allreduce", lambda *_: False
+    )
 
     ws = 8
     ring, _ = _fake_dma_ring(
@@ -1765,14 +1727,22 @@ def test_cuda_communicator_all_reduce_dispatch_order_ipc_dma_pynccl(
 
     ring.all_reduce = _ring_ar  # type: ignore[method-assign]
 
-    comm = _fake_cuda_comm(ws, pcie_dma_ring=ring, _owns_pcie_dma_ring=True)
-    ipc_ar = _with_ipc(comm, max_rows=32)
+    ipc_ar = Mock()
+    ipc_ar.should_use.side_effect = lambda inp, **_kw: inp.shape[0] <= 32
+    ipc_ar.all_reduce.side_effect = lambda inp: inp + 2
+
+    comm = _fake_cuda_comm(
+        ws,
+        pcie_dma_ring=ring,
+        _owns_pcie_dma_ring=True,
+        fi_pcie_ipc_ar_comm=ipc_ar,
+    )
     _as_mock(comm.pynccl_comm).all_reduce.side_effect = lambda inp: inp + 3
 
     # 1. Small tensor within IPC envelope -> FLASHINFER_PCIE_IPC
     small = torch.zeros((32, 1024), dtype=torch.bfloat16)
     torch.testing.assert_close(comm.all_reduce(small), small + 2)
-    assert ipc_ar.calls == 1
+    assert ipc_ar.all_reduce.call_count == 1
     assert not dma_ar_calls
     _as_mock(comm.pynccl_comm).all_reduce.assert_not_called()
 
@@ -1798,6 +1768,9 @@ def test_ring_all_reduce_calibration_prevents_slow_dma_stealing_medium_sizes(
     DMA-winning sizes to DMA, and still enables DMA under DBO."""
     monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
     monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
+    monkeypatch.setattr(
+        cuda_communicator, "should_nccl_symm_mem_allreduce", lambda *_: False
+    )
 
     ws = 8
     hidden = 5120
@@ -1859,16 +1832,23 @@ def test_ring_all_reduce_calibration_prevents_slow_dma_stealing_medium_sizes(
     # Runtime 3-way dispatch: IPC (<= 288) -> calibrated DMA (>= 6 MiB) -> NCCL.
     dma_ar_calls.clear()
     pynccl.all_reduce.reset_mock()
+    ipc_ar = Mock()
+    ipc_ar.should_use.side_effect = lambda inp, **_kw: inp.shape[0] <= 288
+    ipc_ar.all_reduce.side_effect = lambda inp: inp + 2
+
     comm = _fake_cuda_comm(
-        ws, pynccl_comm=pynccl, pcie_dma_ring=ring, _owns_pcie_dma_ring=True
+        ws,
+        pynccl_comm=pynccl,
+        pcie_dma_ring=ring,
+        _owns_pcie_dma_ring=True,
+        fi_pcie_ipc_ar_comm=ipc_ar,
     )
-    ipc_ar = _with_ipc(comm, max_rows=288)
 
     monkeypatch.setattr("vllm.v1.worker.ubatching.dbo_enabled", lambda *_a: False)
     # 1. Small/target decode (192 rows) -> IPC.
     t_192 = torch.zeros((192, hidden), dtype=torch.bfloat16)
     torch.testing.assert_close(comm.all_reduce(t_192), t_192 + 2)
-    assert ipc_ar.calls == 1
+    assert ipc_ar.all_reduce.call_count == 1
     assert not dma_ar_calls
     pynccl.all_reduce.assert_not_called()
 

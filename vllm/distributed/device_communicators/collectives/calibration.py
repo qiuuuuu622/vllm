@@ -17,7 +17,6 @@ import os
 import socket
 import statistics
 from collections.abc import Callable, Sequence
-from contextlib import AbstractContextManager
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -35,15 +34,19 @@ from vllm.distributed.device_communicators.pcie_ipc_envelope import (
     save_json_cache,
     time_cuda_op,
 )
+from vllm.distributed.parallel_state import (
+    GraphCaptureContext,
+    GroupCoordinator,
+    get_tp_group,
+)
 from vllm.logger import init_logger
 
+from ..cuda_communicator import CudaCommunicator
 from .backend import CollectiveBackend, CollectiveOp, Regime
 from .cost_model import MIN_SAMPLES_PER_SEGMENT, AlphaBeta, Sample, fit
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu_worker import Worker
-
-    from ..cuda_communicator import CudaCommunicator
 
 logger = init_logger(__name__)
 
@@ -82,28 +85,27 @@ def plan_probes(
     return sorted(picks)
 
 
-def graph_timer(capture: Callable[[], AbstractContextManager[Any]]) -> TimerFn:
-    """Mean per-call CUDA graph replay time in microseconds, capturing inside
-    `capture()` like the model runner does, so IPC registration completes
-    before the first replay."""
+def graph_timer(group: GroupCoordinator) -> TimerFn:
+    """Mean per-call CUDA graph replay time in microseconds. The graph is
+    captured on a side stream inside `group`'s capture context, as the model
+    runner captures, so IPC registration completes before the first replay."""
 
     def timer(fn: Callable[[], Any], device: torch.device) -> float:
         stream = torch.cuda.Stream(device=device)
-        stream.wait_stream(torch.cuda.current_stream(device))
         graph = torch.cuda.CUDAGraph()
         events = [
             (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
             for _ in range(_GRAPH_ITERS)
         ]
         try:
-            with torch.cuda.stream(stream):
-                with capture():
-                    for _ in range(3):
+            with group.graph_capture(GraphCaptureContext(stream)):
+                for _ in range(3):
+                    fn()
+                torch.accelerator.synchronize(device)
+                with torch.cuda.graph(graph, stream=stream):
+                    for _ in range(_GRAPH_BURST):
                         fn()
-                    torch.accelerator.synchronize(device)
-                    with torch.cuda.graph(graph, stream=stream):
-                        for _ in range(_GRAPH_BURST):
-                            fn()
+            with torch.cuda.stream(stream):
                 for _ in range(2):
                     graph.replay()
                 torch.accelerator.synchronize(device)
@@ -128,7 +130,7 @@ def _version(package: str) -> str | None:
         return None
 
 
-def fingerprint(comm: "CudaCommunicator") -> dict[str, Any]:
+def fingerprint(comm: CudaCommunicator) -> dict[str, Any]:
     """What the timings depend on besides the probes; collective."""
     # torch's stubs lack the PCI fields both CUDA and ROCm report.
     props: Any = torch.cuda.get_device_properties(comm.device)
@@ -222,11 +224,6 @@ def fit_models(
 def calibrate_all_reduce(worker: "Worker") -> None:
     """Route the tensor-parallel all-reduces by the cost model when
     `CommConfig.all_reduce_selection` asks for it."""
-    from vllm.distributed.device_communicators.cuda_communicator import (
-        CudaCommunicator,
-    )
-    from vllm.distributed.parallel_state import get_tp_group
-
     config = worker.vllm_config
     group = get_tp_group()
     comm = group.device_communicator
@@ -276,7 +273,7 @@ def calibrate_all_reduce(worker: "Worker") -> None:
         cache = load_json_cache(cache_file) if rank == 0 else {}
         samples = share(cache.get(entry_id, {}).get("samples"))
         if samples is None:
-            timing = timer or graph_timer(comm.graph_capture)
+            timing = timer or graph_timer(group)
             samples = share(measure(backends, op, plans, width, buffer, timing))
             if rank == 0:
                 cache[entry_id] = {"key": key, "samples": samples}

@@ -22,10 +22,10 @@ class CommConfig:
     mode whose fit misses by more than 10% keeps the tables."""
 
     lossy_all_reduce: bool = False
-    """Let all-reduce backends that change numerics compete: the INT8 codec of
-    the FlashInfer PCIe IPC all-reduce, the INT8 all-gather leg of the PCIe DMA
-    ring and quantized ROCm QuickReduce (`VLLM_ROCM_QUICK_REDUCE_QUANTIZATION`).
-    Off, every all-reduce is lossless."""
+    """Let the all-reduce codecs that change numerics compete: INT8 on the
+    FlashInfer PCIe IPC all-reduce and on the PCIe DMA ring's all-gather leg.
+    Upstream backends keep their own switches, such as
+    `VLLM_ROCM_QUICK_REDUCE_QUANTIZATION` for ROCm QuickReduce."""
 
     pcie_dma_all_reduce: bool = False
     """Prepare the FlashInfer B12X PCIe copy-engine ring for tensor-parallel

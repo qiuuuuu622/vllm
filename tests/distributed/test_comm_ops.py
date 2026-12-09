@@ -14,7 +14,6 @@ import pytest
 import ray
 import torch
 
-from vllm.config.comm import CommConfig
 from vllm.distributed import (
     broadcast_tensor_dict,
     get_pp_group,
@@ -23,14 +22,7 @@ from vllm.distributed import (
     tensor_model_parallel_reduce_scatter,
 )
 from vllm.distributed.device_communicators import flashinfer_all_reduce
-from vllm.distributed.device_communicators.collectives import (
-    all_reduce as all_reduce_backends,
-)
-from vllm.distributed.device_communicators.collectives.selector import (
-    CollectiveSelector,
-)
 from vllm.distributed.device_communicators.cuda_communicator import CudaCommunicator
-from vllm.distributed.device_communicators.pcie_transport import PcieCollectiveRouter
 from vllm.distributed.parallel_state import (
     GroupCoordinator,
     TensorMetadata,
@@ -380,10 +372,6 @@ def _fi_ar_communicator(
     communicator.cpu_group = group
     communicator.pynccl_comm = Mock()
     communicator.all2all_manager = None
-    nccl = all_reduce_backends.NcclAllReduce(communicator.pynccl_comm)
-    communicator.collectives = CollectiveSelector(
-        [nccl], nccl, allow_lossy=False, require_deterministic=False
-    )
     return communicator
 
 
@@ -717,29 +705,15 @@ def test_flashinfer_all_reduce_precedes_nccl(monkeypatch: pytest.MonkeyPatch) ->
     fi_ar_comm.should_use_fi_ar.return_value = True
     fi_ar_comm.all_reduce.return_value = output
     communicator = CudaCommunicator.__new__(CudaCommunicator)
-    communicator.__dict__.update(
-        world_size=8,
-        unique_name="tp:0",
-        device_group=object(),
-        fi_ar_comm=fi_ar_comm,
-        fi_pcie_ipc_ar_comm=None,
-        pynccl_comm=Mock(disabled=False, world_size=8),
-        qr_comm=None,
-        use_aiter_allreduce=False,
-        aiter_ar_comm=None,
-        ca_comm=None,
-        symm_mem_comm=None,
-        pcie=PcieCollectiveRouter(8),
-    )
-    monkeypatch.setattr(
-        all_reduce_backends, "nccl_symm_mem_all_reduce_enabled", lambda _ws: True
-    )
+    communicator.fi_ar_comm = fi_ar_comm
+    communicator.fi_pcie_ipc_ar_comm = None
+    communicator.pynccl_comm = Mock(world_size=8)
+    communicator.qr_comm = None
     nccl_selector = Mock(return_value=True)
     monkeypatch.setattr(
-        all_reduce_backends, "should_nccl_symm_mem_allreduce", nccl_selector
-    )
-    communicator.collectives = all_reduce_backends.build_all_reduce_selector(
-        communicator, CommConfig()
+        "vllm.distributed.device_communicators.cuda_communicator."
+        "should_nccl_symm_mem_allreduce",
+        nccl_selector,
     )
 
     assert communicator.all_reduce(torch.empty(1)) is output
@@ -947,10 +921,6 @@ def test_rocm_dcp_shares_tp_aiter_all_gather(
     dcp_comm.fi_pcie_ipc_ar_comm = None
     dcp_comm.fi_pcie_ipc_ag_comm = None
     dcp_comm.all2all_manager = None
-    dcp_comm.use_aiter_allreduce = False
-    dcp_comm.collectives = CollectiveSelector(
-        (), Mock(), allow_lossy=False, require_deterministic=False
-    )
 
     dcp_comm._maybe_share_tp_aiter_all_gather()
     assert dcp_comm.aiter_ar_comm is aiter_comm

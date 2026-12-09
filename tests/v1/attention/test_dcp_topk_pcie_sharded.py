@@ -1072,9 +1072,6 @@ def test_cuda_communicator_destroy_closes_sharded_workspaces(
     monkeypatch: pytest.MonkeyPatch,
 ):
     """`CudaCommunicator.destroy()` evicts and closes PCIe sharded workspaces."""
-    from vllm.distributed.device_communicators.collectives.selector import (
-        CollectiveSelector,
-    )
     from vllm.distributed.device_communicators.cuda_communicator import CudaCommunicator
 
     sharded_mod.close_pcie_sharded_dcp_topk_workspaces()
@@ -1097,9 +1094,6 @@ def test_cuda_communicator_destroy_closes_sharded_workspaces(
         "all2all_manager",
     ):
         setattr(comm, attr, None)
-    comm.collectives = CollectiveSelector(
-        (), Mock(), allow_lossy=False, require_deterministic=False
-    )
     comm.destroy()
 
     fake_ws.close.assert_called_once()

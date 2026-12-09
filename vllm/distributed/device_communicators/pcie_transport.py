@@ -386,27 +386,3 @@ class PcieCollectiveRouter:
             assert self.dma_ring is not None
             return self.dma_ring.reduce_scatter(inp, out=out)
         return None
-
-    def all_reduce(
-        self, inp: torch.Tensor, context: TransportContext, *, allow_quantized: bool
-    ) -> torch.Tensor | None:
-        ring = self.dma_ring
-        if ring is None:
-            return None
-        if allow_quantized and self.use_dma_all_reduce(inp, context):
-            return ring.all_reduce(
-                inp,
-                use_eager_replay=(
-                    context is TransportContext.SM_CONTENDED_DBO
-                    or ring.should_use_eager_replay(inp)
-                ),
-            )
-        if _is_stream_capturing(inp):
-            return None
-        if all(
-            self.use_dma(inp, inp.numel(), op, context)
-            for op in ("all_gather", "reduce_scatter")
-        ):
-            shard = ring.reduce_scatter(inp.reshape(-1))
-            return ring.all_gather(shard).view(inp.shape)
-        return None

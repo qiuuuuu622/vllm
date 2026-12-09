@@ -509,7 +509,6 @@ def test_tpc_group_shares_tp_pcie_dma_ring_without_duplicate(
             disabled=False,
             sharded_min_bytes=2 << 20,
             all_reduce_min_bytes=0,
-            rs_codec="",
             destroy=Mock(),
         )
         if tp_has_ring

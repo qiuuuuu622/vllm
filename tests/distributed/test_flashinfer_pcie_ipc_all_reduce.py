@@ -11,17 +11,9 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from vllm.config.comm import CommConfig
 from vllm.distributed.device_communicators import cuda_communicator
 from vllm.distributed.device_communicators import (
     flashinfer_pcie_ipc_all_reduce as pcie_ipc,
-)
-from vllm.distributed.device_communicators.collectives.all_reduce import (
-    build_all_reduce_selector,
-)
-from vllm.distributed.device_communicators.collectives.backend import (
-    CollectiveOp,
-    Regime,
 )
 from vllm.distributed.device_communicators.pcie_ipc_envelope import (
     _DEFAULT_CUDAGRAPH_BURST_OPS,
@@ -169,46 +161,26 @@ def test_capture_rebinds_workspace_even_on_error(monkeypatch):
     assert comm.workspace.rebind_stream.call_count == 2
 
 
-def test_cuda_dispatch_prefers_pcie_ipc_before_existing_flashinfer():
-    ipc = _uninitialized_comm()
-    ipc.widths = frozenset({4096})
-    ipc.dtype = torch.bfloat16
-    ipc.ar_codec = "bf16"
-    ipc.workspace = Mock()
-    ipc.workspace.supports.return_value = True
-    fi_ar_comm = Mock()
+def test_cuda_dispatch_prefers_pcie_ipc_before_existing_flashinfer(monkeypatch):
     communicator = cuda_communicator.CudaCommunicator.__new__(
         cuda_communicator.CudaCommunicator
     )
-    communicator.__dict__.update(
-        world_size=4,
-        unique_name="tp:0",
-        device_group=object(),
-        pynccl_comm=Mock(disabled=False, world_size=4),
-        qr_comm=None,
-        fi_pcie_ipc_ar_comm=ipc,
-        _owns_fi_pcie_ipc_comms=True,
-        fi_ar_comm=fi_ar_comm,
-        use_aiter_allreduce=False,
-        aiter_ar_comm=None,
-        ca_comm=None,
-        symm_mem_comm=None,
-        _owns_pcie_dma_ring=False,
-        pcie=PcieCollectiveRouter(4, None, ipc, None),
+    communicator.pynccl_comm = Mock(world_size=4)
+    communicator.qr_comm = None
+    communicator.fi_pcie_ipc_ar_comm = Mock()
+    communicator.fi_pcie_ipc_ar_comm.should_use.return_value = True
+    expected = object()
+    communicator.fi_pcie_ipc_ar_comm.all_reduce.return_value = expected
+    communicator.fi_ar_comm = Mock()
+    communicator.aiter_ar_comm = None
+    communicator.ca_comm = None
+    communicator.symm_mem_comm = None
+    monkeypatch.setattr(
+        cuda_communicator, "should_nccl_symm_mem_allreduce", lambda *_: False
     )
-    selector = build_all_reduce_selector(communicator, CommConfig())
-    inp = SimpleNamespace(
-        is_cuda=True,
-        is_contiguous=lambda: True,
-        dim=lambda: 2,
-        shape=(16, 4096),
-        dtype=torch.bfloat16,
-        nbytes=16 * 4096 * 2,
-    )
-    regime = Regime(graph=False, sm_contended=False)
 
-    assert selector.choose(CollectiveOp.ALL_REDUCE, inp, regime).name == "pcie_ipc"
-    fi_ar_comm.should_use_fi_ar.assert_not_called()
+    assert communicator.all_reduce(object()) is expected
+    communicator.fi_ar_comm.should_use_fi_ar.assert_not_called()
 
 
 def test_group_destroy_releases_communicator_before_process_groups(monkeypatch):

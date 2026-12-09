@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
-from collections.abc import Generator
 from contextlib import ExitStack, contextmanager
 from typing import TYPE_CHECKING, Any, ClassVar, overload
 
@@ -14,7 +13,9 @@ from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import get_current_vllm_config_or_none
 from vllm.config.comm import CommConfig
 from vllm.distributed.device_communicators.all_reduce_utils import (
+    NCCL_SYMM_MEM_ALL_REDUCE_CONFIG,
     should_nccl_symm_mem_ag_rs,
+    should_nccl_symm_mem_allreduce,
 )
 from vllm.distributed.device_communicators.pynccl import register_nccl_symmetric_ops
 from vllm.distributed.device_communicators.pynccl_allocator import (
@@ -30,6 +31,7 @@ from .base_device_communicator import DeviceCommunicatorBase
 from .collectives.all_reduce import build_all_reduce_selector
 from .collectives.backend import CollectiveOp
 from .collectives.pcie import PCIE_DMA_ALL_REDUCE_MIN_BYTES
+from .collectives.selector import CollectiveSelector
 from .pcie_all_gatherv import UniformAllGather
 from .pcie_transport import (
     PcieCollectiveRouter,
@@ -52,6 +54,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
     pcie: PcieCollectiveRouter = _NOOP_PCIE_ROUTER
     _is_dcp: bool | None = None
     _uniform_all_gather: UniformAllGather | None = None
+    _NOOP_COLLECTIVES: ClassVar[CollectiveSelector] = CollectiveSelector(
+        (), require_deterministic=False
+    )
+    collectives: CollectiveSelector = _NOOP_COLLECTIVES
 
     def __init__(
         self,
@@ -73,8 +79,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
             global_world_size,
             use_all2all=use_all2all,
         )
-        config = get_current_vllm_config_or_none()
-        comm_config = CommConfig() if config is None else config.comm_config
+        vllm_config = get_current_vllm_config_or_none()
+        comm_config = CommConfig() if vllm_config is None else vllm_config.comm_config
         # Match the group name exactly so ETP does not enable TP-only backends.
         group_kind = unique_name.split(":")[0]
         self._is_dcp = group_kind == "dcp"
@@ -184,6 +190,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         self.use_aiter_tp_all_gather: bool = False
 
         # cuMem graph buffers cannot be IPC-registered; capture copies them instead.
+        config = get_current_vllm_config_or_none()
         register = config is None or not config.use_cumem_cudagraph_pool
 
         if use_torch_symm_mem and current_platform.is_cuda():
@@ -203,7 +210,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             and self.world_size > 1
             and self.device_group is not None
         ):
-            # Prepares both codecs where lossy all-reduces may compete.
+            # The INT8 codec is prepared only where lossy all-reduces may compete.
             self.fi_pcie_ipc_ar_comm = FlashInferPcieIpcAllReduce(
                 group=self.device_group,
                 tune_group=self.cpu_group,
@@ -381,7 +388,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
             # an MI300 series.
             self.qr_comm = QuickAllReduce(group=self.cpu_group, device=self.device)
 
-        self.collectives = build_all_reduce_selector(self, comm_config)
+        self.collectives = build_all_reduce_selector(self)
+        if self.world_size > 1:
+            self._log_all_reduce_backend_selection()
 
         if self.use_all2all:
             if self.all2all_backend in ("naive", "allgather_reducescatter"):
@@ -616,13 +625,183 @@ class CudaCommunicator(DeviceCommunicatorBase):
         )
         return True
 
+    def _log_all_reduce_backend_selection(self) -> None:
+        """Log the all-reduce backends that are active for this group.
+
+        The dispatch chain in `all_reduce` tries backends in this order and
+        falls through to the next one if the current backend rejects the
+        input (size/dtype gates) or is disabled. The list of "enabled"
+        backends below is the subset of potential backends that may be
+        chosen at dispatch time for this group; the actual per-call choice
+        depends on the input tensor.
+        """
+        all_potential_ar_backends = [
+            "FLASHINFER_PCIE_IPC",
+            "FLASHINFER",
+            "NCCL_SYMM_MEM",
+            "QUICK_REDUCE",
+            "AITER_CUSTOM",
+            "CUSTOM",
+            "SYMM_MEM",
+            "PCIE_DMA_RING",
+            "PYNCCL",
+        ]
+        enabled_ar_backends: list[str] = []
+        if (
+            self.fi_pcie_ipc_ar_comm is not None
+            and not self.fi_pcie_ipc_ar_comm.disabled
+        ):
+            enabled_ar_backends.append("FLASHINFER_PCIE_IPC")
+        if self.fi_ar_comm is not None and not self.fi_ar_comm.disabled:
+            enabled_ar_backends.append("FLASHINFER")
+        # Mirror the static preconditions of `should_nccl_symm_mem_allreduce`:
+        # VLLM_BATCH_INVARIANT off, NCCL symm mem enabled, world_size meets
+        # min_world_size, and world_size either has a tuned entry in
+        # `custom_ar_preferred_ranges` or is greater than
+        # `always_use_above_world_size`. World sizes that fail the latter (e.g.
+        # 5/6/7 with the default config) never dispatch NCCL symm mem
+        # regardless of input. The per-tensor-size check inside the function
+        # stays as a runtime decision.
+        nccl_symm_ws_ok = self.world_size >= NCCL_SYMM_MEM_ALL_REDUCE_CONFIG[
+            "min_world_size"
+        ] and (
+            self.world_size
+            in NCCL_SYMM_MEM_ALL_REDUCE_CONFIG["custom_ar_preferred_ranges"]
+            or self.world_size
+            > NCCL_SYMM_MEM_ALL_REDUCE_CONFIG["always_use_above_world_size"]
+        )
+        if (
+            self.pynccl_comm is not None
+            and not self.pynccl_comm.disabled
+            and is_symmetric_memory_enabled()
+            and not envs.VLLM_BATCH_INVARIANT
+            and nccl_symm_ws_ok
+        ):
+            enabled_ar_backends.append("NCCL_SYMM_MEM")
+        if self.qr_comm is not None and not self.qr_comm.disabled:
+            enabled_ar_backends.append("QUICK_REDUCE")
+        if (
+            self.use_aiter_allreduce
+            and self.aiter_ar_comm is not None
+            and not self.aiter_ar_comm.disabled
+        ):
+            enabled_ar_backends.append("AITER_CUSTOM")
+        if self.ca_comm is not None and not self.ca_comm.disabled:
+            enabled_ar_backends.append("CUSTOM")
+        if self.symm_mem_comm is not None and not self.symm_mem_comm.disabled:
+            enabled_ar_backends.append("SYMM_MEM")
+        dma_ring = self.pcie_dma_ring
+        if (
+            getattr(self, "_owns_pcie_dma_ring", True)
+            and dma_ring is not None
+            and not dma_ring.disabled
+            and dma_ring.all_reduce_min_bytes
+        ):
+            enabled_ar_backends.append("PCIE_DMA_RING")
+        if self.pynccl_comm is not None and not self.pynccl_comm.disabled:
+            enabled_ar_backends.append("PYNCCL")
+
+        logger.info_once(
+            "Using %s all-reduce backends (in dispatch order) for group "
+            "'%s' out of potential backends: %s.",
+            "[" + ", ".join(f"'{b}'" for b in enabled_ar_backends) + "]",
+            self.unique_name or "<unnamed>",
+            "[" + ", ".join(f"'{b}'" for b in all_potential_ar_backends) + "]",
+            scope="global",
+        )
+
     @property
     def supports_sharded_sequential_sampling(self) -> bool:
         return self.pynccl_comm is not None and not self.pynccl_comm.disabled
 
     def all_reduce(self, input_):
         backend = self.collectives.choose(CollectiveOp.ALL_REDUCE, input_)
-        return backend.run(CollectiveOp.ALL_REDUCE, input_)
+        if backend is not None:
+            return backend.run(CollectiveOp.ALL_REDUCE, input_)
+        fi_ar_comm = self.fi_ar_comm
+        use_fi_ar = (
+            fi_ar_comm is not None
+            and not fi_ar_comm.disabled
+            and fi_ar_comm.should_use_fi_ar(input_)
+        )
+
+        # since currently we perform copy input -> symm_input -> out-of-place AR
+        # return symm_output, we don't need to check if input is symmetric
+        if (
+            self.pynccl_comm is not None
+            and not use_fi_ar
+            and should_nccl_symm_mem_allreduce(self.pynccl_comm.world_size, input_)
+        ):
+            out = torch.ops.vllm.all_reduce_symmetric_with_copy(input_)
+            if out is not None:
+                return out
+        qr_comm = self.qr_comm
+        if (
+            qr_comm is not None
+            and not qr_comm.disabled
+            and qr_comm.should_quick_allreduce(input_)
+        ):
+            out = qr_comm.quick_all_reduce(input_)
+            assert out is not None
+            return out
+        fi_pcie_ipc_ar_comm = self.fi_pcie_ipc_ar_comm
+        if fi_pcie_ipc_ar_comm is not None and fi_pcie_ipc_ar_comm.should_use(input_):
+            return fi_pcie_ipc_ar_comm.all_reduce(input_)
+        if use_fi_ar:
+            assert fi_ar_comm is not None
+            out = fi_ar_comm.all_reduce(input_)
+            assert out is not None
+            return out
+        aiter_ar_comm = self.aiter_ar_comm
+        if (
+            self.use_aiter_allreduce
+            and aiter_ar_comm is not None
+            and not aiter_ar_comm.disabled
+            and aiter_ar_comm.should_custom_ar(input_)
+        ):
+            out = aiter_ar_comm.custom_all_reduce(input_)
+            assert out is not None
+            return out
+        ca_comm = self.ca_comm
+        if (
+            ca_comm is not None
+            and not ca_comm.disabled
+            and ca_comm.should_custom_ar(input_)
+        ):
+            out = ca_comm.custom_all_reduce(input_)
+            assert out is not None
+            return out
+        if (
+            envs.VLLM_BATCH_INVARIANT
+            and current_platform.is_rocm()
+            and input_.is_floating_point()
+        ):
+            # Integer sums are exact in any order and stay on RCCL.
+            from vllm.model_executor.determinism.batch_invariant import (
+                all_reduce_batch_invariant,
+            )
+
+            return all_reduce_batch_invariant(input_, self.device_group)
+        symm_mem_comm = self.symm_mem_comm
+        if symm_mem_comm is not None and symm_mem_comm.should_use_symm_mem(input_):
+            out = symm_mem_comm.all_reduce(input_)
+            assert out is not None
+            return out
+        pynccl_comm = self.pynccl_comm
+        if pynccl_comm is None or pynccl_comm.disabled:
+            out = input_.clone()
+            torch.distributed.all_reduce(out, group=self.device_group)
+            return out
+        assert pynccl_comm is not None
+        out = pynccl_comm.all_reduce(input_)
+        if out is None:
+            # fall back to the default all-reduce using PyTorch.
+            # this usually happens during testing.
+            # when we run the model, allreduce only happens for the TP
+            # group, where we always have either custom allreduce or pynccl.
+            out = input_.clone()
+            torch.distributed.all_reduce(out, group=self.device_group)
+        return out
 
     def custom_all_gather(self, input_: torch.Tensor) -> torch.Tensor | None:
         input_ = input_.contiguous()
@@ -1195,28 +1374,16 @@ class CudaCommunicator(DeviceCommunicatorBase):
             raise ValueError("No PyNCCL communicator found")
 
     @contextmanager
-    def graph_capture(self) -> Generator[None, None, None]:
-        """Enter the CUDA graph capture contexts of the group's collectives:
-        the all-reduce backends' and those of the PCIe IPC all-gather and the
-        data-parallel AITER collectives."""
-        with ExitStack() as stack:
-            stack.enter_context(self.collectives.capture())
-            ag_comm = self.fi_pcie_ipc_ag_comm
-            if ag_comm is not None and self._owns_fi_pcie_ipc_comms:
-                stack.enter_context(ag_comm.capture())
-            if self._owns_unselected_aiter_comm():
-                assert self.aiter_ar_comm is not None
-                stack.enter_context(self.aiter_ar_comm.capture())
+    def flashinfer_pcie_ipc_capture(self):
+        """Move the PCIe IPC workspaces to and from the capture stream."""
+        if not getattr(self, "_owns_fi_pcie_ipc_comms", True):
             yield
-
-    def _owns_unselected_aiter_comm(self) -> bool:
-        """This group owns an AITER communicator it only gathers and
-        scatters with, so no all-reduce backend manages its lifecycle."""
-        return (
-            self.aiter_ar_comm is not None
-            and self._owns_aiter_ar_comm
-            and not self.use_aiter_allreduce
-        )
+            return
+        with ExitStack() as stack:
+            for comm in (self.fi_pcie_ipc_ar_comm, self.fi_pcie_ipc_ag_comm):
+                if comm is not None:
+                    stack.enter_context(comm.capture())
+            yield
 
     def destroy(self):
         unique_name = getattr(self, "unique_name", "")
@@ -1244,20 +1411,31 @@ class CudaCommunicator(DeviceCommunicatorBase):
             close_rocm_dcp_mailbox_workspaces(unique_name)
         self.pcie = PcieCollectiveRouter(self.world_size)
         self._uniform_all_gather = None
-        self.collectives.destroy()
-        if self._owns_unselected_aiter_comm():
-            assert self.aiter_ar_comm is not None
-            self.aiter_ar_comm.close()
-        ag_comm = self.fi_pcie_ipc_ag_comm
-        if ag_comm is not None and self._owns_fi_pcie_ipc_comms:
-            ag_comm.destroy()
-        self.pynccl_comm = None
-        self.ca_comm = None
-        self.aiter_ar_comm = None
-        self.fi_ar_comm = None
-        self.fi_pcie_ipc_ar_comm = None
-        self.fi_pcie_ipc_ag_comm = None
-        self.pcie_dma_ring = None
+        if self.pcie_dma_ring is not None:
+            if getattr(self, "_owns_pcie_dma_ring", True):
+                self.pcie_dma_ring.destroy()
+            self.pcie_dma_ring = None
+        if self.pynccl_comm is not None:
+            self.pynccl_comm.destroy()
+            self.pynccl_comm = None
+        if self.ca_comm is not None:
+            self.ca_comm = None
+        if self.aiter_ar_comm is not None:
+            if getattr(self, "_owns_aiter_ar_comm", True):
+                self.aiter_ar_comm.close()
+            self.aiter_ar_comm = None
+        if self.fi_ar_comm is not None:
+            self.fi_ar_comm.destroy()
+            self.fi_ar_comm = None
+        owns_pcie_ipc = getattr(self, "_owns_fi_pcie_ipc_comms", True)
+        if self.fi_pcie_ipc_ar_comm is not None:
+            if owns_pcie_ipc:
+                self.fi_pcie_ipc_ar_comm.destroy()
+            self.fi_pcie_ipc_ar_comm = None
+        if self.fi_pcie_ipc_ag_comm is not None:
+            if owns_pcie_ipc:
+                self.fi_pcie_ipc_ag_comm.destroy()
+            self.fi_pcie_ipc_ag_comm = None
         if self.all2all_manager is not None:
             self.all2all_manager.destroy()
             self.all2all_manager = None  # type: ignore[assignment]
@@ -1295,12 +1473,14 @@ class CudaCommunicator(DeviceCommunicatorBase):
 
         # FlashInfer AR syncs over the gloo cpu_group, so order vs. NCCL is free.
         checkpoint_prepare_fi_ar_workspaces(self.cpu_group, skip_unsupported=True)
-        self.collectives.suspend()
+        if self.pynccl_comm is not None:
+            self.pynccl_comm.suspend()
 
     def resume(self) -> None:
         from .flashinfer_all_reduce import checkpoint_restore_fi_ar_workspaces
 
-        self.collectives.resume()
+        if self.pynccl_comm is not None:
+            self.pynccl_comm.resume()
         checkpoint_restore_fi_ar_workspaces(self.cpu_group, skip_unsupported=True)
 
     def checkpoint_prepare(self) -> None:

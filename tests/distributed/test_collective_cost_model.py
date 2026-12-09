@@ -48,8 +48,8 @@ def _message(nbytes: int) -> SimpleNamespace:
 class _Backend(CollectiveBackend):
     def __init__(self, name, *, max_bytes=math.inf, preferred=True, **flags):
         self.name = name
-        self.lossy = flags.get("lossy", False)
         self.deterministic = flags.get("deterministic", False)
+        self.upstream = flags.get("upstream", True)
         self.max_bytes = max_bytes
         self.preferred = preferred
 
@@ -132,52 +132,46 @@ def test_selection_regret_stays_within_two_eps():
             assert true[chosen].predict(n) <= (1 + eps) / (1 - eps) * best * (1 + 1e-9)
 
 
-def test_tables_take_the_first_preferred_feasible_backend():
-    small = _Backend("small", max_bytes=MiB)
-    shy = _Backend("shy", preferred=False)
+def test_tables_run_only_the_fork_backends_and_leave_the_rest_upstream():
+    ipc = _Backend("ipc", max_bytes=64 * KiB)
+    shy = _Backend("shy", preferred=False, upstream=False)
+    ring = _Backend("ring", max_bytes=8 * MiB, upstream=False)
     nccl = _Backend("nccl")
-    selector = CollectiveSelector(
-        [small, shy, nccl], nccl, allow_lossy=False, require_deterministic=False
-    )
-    assert selector.choose(AR, _message(KiB), EAGER) is small
-    assert selector.choose(AR, _message(2 * MiB), EAGER) is nccl
+    selector = CollectiveSelector([ipc, shy, ring, nccl], require_deterministic=False)
+    # Upstream's chain reaches the IPC all-reduce first and NCCL last itself.
+    assert selector.choose(AR, _message(KiB), EAGER) is None
+    assert selector.choose(AR, _message(2 * MiB), EAGER) is ring
+    assert selector.choose(AR, _message(16 * MiB), EAGER) is None
+    # Without backends of its own the selector never takes a call.
+    upstream_only = CollectiveSelector([ipc, nccl], require_deterministic=False)
+    assert upstream_only.choose(AR, _message(KiB)) is None
 
 
-def test_lossy_backends_compete_only_when_allowed():
-    int8, nccl = _Backend("int8", lossy=True), _Backend("nccl")
-    for allow_lossy, expected in ((False, nccl), (True, int8)):
-        selector = CollectiveSelector(
-            [int8, nccl], nccl, allow_lossy=allow_lossy, require_deterministic=False
-        )
-        assert selector.choose(AR, _message(KiB), EAGER) is expected
-
-
-def test_batch_invariance_keeps_deterministic_backends_and_the_fallback():
+def test_batch_invariance_keeps_only_deterministic_backends():
     fast = _Backend("fast")
     ordered = _Backend("ordered", deterministic=True, max_bytes=MiB)
     nccl = _Backend("nccl")
-    selector = CollectiveSelector(
-        [fast, ordered, nccl], nccl, allow_lossy=False, require_deterministic=True
-    )
+    selector = CollectiveSelector([fast, ordered, nccl], require_deterministic=True)
     assert selector.candidates == (ordered,)
+    selector.use_cost_model(
+        AR, EAGER, {"fast": _line(1.0, 0.0), "ordered": _line(5.0, 1e-6)}
+    )
     assert selector.choose(AR, _message(KiB), EAGER) is ordered
-    assert selector.choose(AR, _message(2 * MiB), EAGER) is nccl
+    assert selector.choose(AR, _message(2 * MiB), EAGER) is None
 
 
 def test_cost_model_routes_only_its_regime():
     small = _Backend("small", max_bytes=8 * MiB)
     nccl = _Backend("nccl")
-    selector = CollectiveSelector(
-        [nccl, small], nccl, allow_lossy=False, require_deterministic=False
-    )
+    selector = CollectiveSelector([nccl, small], require_deterministic=False)
     summary = selector.use_cost_model(
         AR, EAGER, {"small": _line(5.0, 4e-6), "nccl": _line(20.0, 2e-6)}
     )
     assert summary == "small from 0 B, nccl from 7.2 MiB"
     assert selector.choose(AR, _message(MiB), EAGER) is small
     assert selector.choose(AR, _message(16 * MiB), EAGER) is nccl
-    # Uncalibrated regimes keep the table priority.
-    assert selector.choose(AR, _message(MiB), GRAPH) is nccl
+    # Uncalibrated regimes keep the tables, here upstream's chain.
+    assert selector.choose(AR, _message(MiB), GRAPH) is None
 
 
 def test_plan_probes_log_spaced_with_three_per_protocol_segment():
@@ -247,10 +241,10 @@ def _calibrate(monkeypatch, tmp_path, selector, timer):
         cpu_group=None,
         ranks=[0, 1],
     )
-    monkeypatch.setattr("vllm.distributed.parallel_state.get_tp_group", lambda: group)
+    monkeypatch.setattr(calibration, "get_tp_group", lambda: group)
     monkeypatch.setattr(calibration, "fingerprint", lambda _comm: {"gpu": "fake"})
     monkeypatch.setattr(calibration, "time_cuda_op", timer)
-    monkeypatch.setattr(calibration, "graph_timer", lambda _capture: timer)
+    monkeypatch.setattr(calibration, "graph_timer", lambda _group: timer)
     monkeypatch.setenv("VLLM_CACHE_ROOT", str(tmp_path))
     worker = SimpleNamespace(
         vllm_config=SimpleNamespace(
@@ -271,9 +265,7 @@ def test_calibration_routes_by_the_measured_crossover_and_caches(monkeypatch, tm
     clock: list[float] = []
     ipc = _Timed("ipc", 4.0, 2e-5, clock, max_bytes=4 * MiB)
     nccl = _Timed("nccl", 30.0, 1e-5, clock)
-    selector = CollectiveSelector(
-        [ipc, nccl], nccl, allow_lossy=False, require_deterministic=False
-    )
+    selector = CollectiveSelector([ipc, nccl], require_deterministic=False)
 
     def timer(fn, _device):
         fn()
@@ -285,9 +277,7 @@ def test_calibration_routes_by_the_measured_crossover_and_caches(monkeypatch, tm
         assert selector.choose(AR, _message(2 * MiB), regime) is ipc
         assert selector.choose(AR, _message(3 * MiB), regime) is nccl
 
-    cached = CollectiveSelector(
-        [ipc, nccl], nccl, allow_lossy=False, require_deterministic=False
-    )
+    cached = CollectiveSelector([ipc, nccl], require_deterministic=False)
     _calibrate(monkeypatch, tmp_path, cached, Mock(side_effect=AssertionError))
     assert cached.choose(AR, _message(3 * MiB), EAGER) is nccl
 
@@ -295,10 +285,8 @@ def test_calibration_routes_by_the_measured_crossover_and_caches(monkeypatch, tm
 def test_calibration_keeps_the_tables_when_a_fit_misses(monkeypatch, tmp_path):
     clock: list[float] = []
     nccl = _Timed("nccl", 30.0, 1e-5, clock)
-    shy = _Backend("shy", preferred=False)
-    selector = CollectiveSelector(
-        [shy, nccl], nccl, allow_lossy=False, require_deterministic=False
-    )
+    shy = _Backend("shy", preferred=False, upstream=False)
+    selector = CollectiveSelector([shy, nccl], require_deterministic=False)
     jitter = iter([1.0, 3.0] * 64)
 
     def timer(fn, _device):
@@ -306,7 +294,8 @@ def test_calibration_keeps_the_tables_when_a_fit_misses(monkeypatch, tmp_path):
         return clock.pop() * next(jitter) if clock else 1.0
 
     _calibrate(monkeypatch, tmp_path, selector, timer)
-    assert selector.choose(AR, _message(KiB), EAGER) is nccl
+    # A model would send this to `shy`, whose constant timing fits exactly.
+    assert selector.choose(AR, _message(KiB), EAGER) is None
 
 
 def test_comm_config_never_enters_the_compile_hash():

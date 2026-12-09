@@ -11,14 +11,10 @@ import torch
 
 import vllm.envs as envs
 from vllm.config import CUDAGraphMode
-from vllm.config.comm import CommConfig
 from vllm.distributed import parallel_state
 from vllm.distributed.device_communicators import cuda_communicator
 from vllm.distributed.device_communicators import (
     flashinfer_pcie_ipc_all_reduce as pcie_ipc,
-)
-from vllm.distributed.device_communicators.collectives.all_reduce import (
-    build_all_reduce_selector,
 )
 from vllm.distributed.device_communicators.pcie_transport import PcieCollectiveRouter
 
@@ -27,8 +23,6 @@ _DEV0 = torch.device("cuda:0")
 _COMM_NONE = [
     "pcie_dma_ring",
     "ca_comm",
-    "qr_comm",
-    "symm_mem_comm",
     "fi_pcie_ipc_ar_comm",
     "fi_pcie_ipc_ag_comm",
     "aiter_ar_comm",
@@ -54,9 +48,6 @@ def _new_cuda_comm(world_size: int = 4, **overrides: Any):
         "device": _DEV0,
         "pynccl_comm": Mock(disabled=False),
         "_owns_fi_pcie_ipc_comms": False,
-        "_owns_pcie_dma_ring": False,
-        "_owns_aiter_ar_comm": False,
-        "use_aiter_allreduce": False,
         **overrides,
     }
     attrs["pcie"] = PcieCollectiveRouter(
@@ -65,9 +56,7 @@ def _new_cuda_comm(world_size: int = 4, **overrides: Any):
         attrs["fi_pcie_ipc_ar_comm"],
         attrs["fi_pcie_ipc_ag_comm"],
     )
-    comm = _new(cuda_communicator.CudaCommunicator, **attrs)
-    comm.collectives = build_all_reduce_selector(comm, CommConfig())
-    return comm
+    return _new(cuda_communicator.CudaCommunicator, **attrs)
 
 
 def _fake_cuda(shape: tuple[int, ...], dtype=torch.bfloat16, ptr: int = 256):
@@ -228,7 +217,7 @@ def test_dcp_shares_tp_only_on_exact_match_and_keeps_ownership(
     dcp._maybe_share_tp_pcie_ipc()
     assert (dcp.fi_pcie_ipc_ag_comm is tp.fi_pcie_ipc_ag_comm) is shared
     if shared:
-        with dcp.graph_capture():
+        with dcp.flashinfer_pcie_ipc_capture():
             pass
         dcp.destroy()
         for c in (tp.fi_pcie_ipc_ar_comm, tp.fi_pcie_ipc_ag_comm):

@@ -3,7 +3,6 @@
 """All-reduce backends for PCIe-only GPU groups: FlashInfer CUDA IPC and the
 FlashInfer B12X copy-engine ring."""
 
-from contextlib import AbstractContextManager, nullcontext
 from typing import TYPE_CHECKING
 
 import torch
@@ -28,23 +27,21 @@ PCIE_DMA_ALL_REDUCE_MIN_BYTES = 512 << 10
 class PcieIpcAllReduce(CollectiveBackend):
     """FlashInfer PCIe CUDA-IPC all-reduce with one wire codec.
 
-    The BF16 and INT8 codecs share one workspace, which the BF16 backend owns
-    in the group that created it. The workspace serves one stream at a time,
-    so dual-batch-overlap steps never take it.
+    The BF16 and INT8 codecs share one workspace, which serves one stream at a
+    time, so dual-batch-overlap steps never take it. Upstream's chain reaches
+    it through `FlashInferPcieIpcAllReduce.should_use`, whose startup envelope
+    picks the codec.
     """
 
     deterministic = False
+    upstream = True
 
-    def __init__(
-        self, comm: "FlashInferPcieIpcAllReduce", codec: str, *, owner: bool
-    ) -> None:
+    def __init__(self, comm: "FlashInferPcieIpcAllReduce", codec: str) -> None:
         # Deferred: the module imports flashinfer.comm, which initializes CUDA.
         from .. import flashinfer_pcie_ipc_all_reduce as pcie_ipc
 
         self.comm = comm
         self.codec = codec
-        self.owner = owner
-        self.lossy = codec != "bf16"
         self.name = "pcie_ipc" if codec == "bf16" else f"pcie_ipc_{codec}"
         self._stream_compatible = pcie_ipc._stream_compatible
         # FlashInfer's TP8 UNSTAGED -> STAGED -> STAGED_RING switches.
@@ -96,15 +93,7 @@ class PcieIpcAllReduce(CollectiveBackend):
         return workspace.all_reduce(inp, codec=self.codec)
 
     def prepare(self, op, sample) -> None:
-        if self.owner:
-            self.comm.prepare_for_cudagraph_capture(sample.shape[0], None)
-
-    def capture(self) -> AbstractContextManager[None]:
-        return self.comm.capture() if self.owner else nullcontext()
-
-    def destroy(self) -> None:
-        if self.owner:
-            self.comm.destroy()
+        self.comm.prepare_for_cudagraph_capture(sample.shape[0], None)
 
 
 class PcieDmaAllReduce(CollectiveBackend):
@@ -112,14 +101,14 @@ class PcieDmaAllReduce(CollectiveBackend):
     or INT8 all-gather leg."""
 
     deterministic = False
+    upstream = False
 
-    def __init__(self, router: PcieCollectiveRouter, *, owner: bool) -> None:
+    def __init__(self, router: PcieCollectiveRouter) -> None:
         assert router.dma_ring is not None
         self.router = router
         self.ring = router.dma_ring
-        self.owner = owner
-        self.lossy = self.ring.ar_codec != "bf16"
-        self.name = f"pcie_dma_{self.ring.ar_codec}" if self.lossy else "pcie_dma"
+        codec = self.ring.ar_codec
+        self.name = "pcie_dma" if codec == "bf16" else f"pcie_dma_{codec}"
 
     def feasible(self, op, inp, regime) -> bool:
         return op is ALL_REDUCE and self.ring.should_use(inp)
@@ -134,10 +123,6 @@ class PcieDmaAllReduce(CollectiveBackend):
         )
         return self.ring.all_reduce(inp, use_eager_replay=eager_replay)
 
-    def destroy(self) -> None:
-        if self.owner:
-            self.ring.destroy()
-
 
 class PcieDmaShardedAllReduce(CollectiveBackend):
     """Eager all-reduce as a copy-engine ring reduce-scatter and all-gather of
@@ -145,13 +130,12 @@ class PcieDmaShardedAllReduce(CollectiveBackend):
 
     name = "pcie_dma_rs_ag"
     deterministic = False
+    upstream = False
 
-    def __init__(self, router: PcieCollectiveRouter, *, owner: bool) -> None:
+    def __init__(self, router: PcieCollectiveRouter) -> None:
         assert router.dma_ring is not None
         self.router = router
         self.ring = router.dma_ring
-        self.owner = owner
-        self.lossy = bool(self.ring.rs_codec)
 
     def feasible(self, op, inp, regime) -> bool:
         return (
@@ -170,7 +154,3 @@ class PcieDmaShardedAllReduce(CollectiveBackend):
     def run(self, op, inp) -> torch.Tensor:
         shard = self.ring.reduce_scatter(inp.reshape(-1))
         return self.ring.all_gather(shard).view(inp.shape)
-
-    def destroy(self) -> None:
-        if self.owner:
-            self.ring.destroy()

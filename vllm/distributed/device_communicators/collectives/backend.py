@@ -3,7 +3,6 @@
 """The interface between collective backends and the selector."""
 
 import enum
-from contextlib import AbstractContextManager, nullcontext
 from typing import NamedTuple, Protocol
 
 import torch
@@ -47,21 +46,20 @@ class Regime(NamedTuple):
 class CollectiveBackend(Protocol):
     """One way of running collectives on a process group.
 
-    Backends wrap resources the communicator creates (NCCL communicators, IPC
-    workspaces, copy-engine rings). Several backends may share one resource,
-    such as the BF16 and INT8 codecs of a PCIe IPC workspace; exactly one of
-    them owns it and forwards the lifecycle calls (`capture`, `suspend`,
-    `resume`, `destroy`), the others keep the no-op defaults.
+    Backends adapt resources the communicator creates (NCCL communicators, IPC
+    workspaces, copy-engine rings) and leave their capture, sleep-mode and
+    teardown handling to the communicator. A backend that changes numerics,
+    such as an INT8 wire codec, exists only where its configuration opts in.
     """
 
     name: str
     """Stable identifier, used in logs and in the calibration cache."""
-    lossy: bool
-    """Changes the result's numerics, e.g. through an INT8 wire codec. Lossy
-    backends compete only when the configuration allows lossy collectives."""
     deterministic: bool
     """Reduces in a fixed order whatever the message size, which
     batch-invariant execution requires."""
+    upstream: bool
+    """Upstream vLLM's dispatch chain in `CudaCommunicator` reaches this
+    backend itself, so calls the tables route here stay with that chain."""
 
     def feasible(self, op: CollectiveOp, inp: torch.Tensor, regime: Regime) -> bool:
         """Whether `run(op, inp)` can execute under `regime`.
@@ -96,21 +94,4 @@ class CollectiveBackend(Protocol):
         """Allocate or resolve what `run(op, x)` needs for tensors shaped like
         `sample`, so that timing or capturing them sets nothing up.
         Collective over the group."""
-        return None
-
-    def capture(self) -> AbstractContextManager[None]:
-        """Context entered around CUDA graph capture, e.g. to register the
-        captured buffers for IPC once capture ends."""
-        return nullcontext()
-
-    def suspend(self) -> None:
-        """Release device memory for sleep mode; collective."""
-        return None
-
-    def resume(self) -> None:
-        """Restore what `suspend` released; collective."""
-        return None
-
-    def destroy(self) -> None:
-        """Release the backend's resources."""
         return None

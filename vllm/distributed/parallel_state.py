@@ -694,7 +694,9 @@ class GroupCoordinator:
 
         # only cuda/rocm uses this function,
         # so we don't abstract it into the base class
-        maybe_comm_context: AbstractContextManager[Any] = nullcontext()
+        maybe_ca_context = nullcontext()
+        maybe_fi_pcie_ipc_context: AbstractContextManager[Any] = nullcontext()
+        maybe_aiter_ar_context = nullcontext()
         from vllm.distributed.device_communicators.cuda_communicator import (
             CudaCommunicator,
         )
@@ -702,15 +704,25 @@ class GroupCoordinator:
             XpuCommunicator,
         )
 
-        comm = self.device_communicator
-        if comm is not None:
-            assert isinstance(comm, (CudaCommunicator, XpuCommunicator))
-            # Each group captures its own collectives: a global lookup would
-            # enter shared resources twice.
-            if isinstance(comm, CudaCommunicator):
-                maybe_comm_context = comm.graph_capture()
-            elif comm.ca_comm is not None:
-                maybe_comm_context = comm.ca_comm.capture()
+        if self.device_communicator is not None:
+            assert isinstance(
+                self.device_communicator,
+                (CudaCommunicator, XpuCommunicator),
+            )
+            ca_comm = self.device_communicator.ca_comm
+            if ca_comm is not None:
+                maybe_ca_context = ca_comm.capture()
+            if isinstance(self.device_communicator, CudaCommunicator):
+                maybe_fi_pcie_ipc_context = (
+                    self.device_communicator.flashinfer_pcie_ipc_capture()
+                )
+
+            # Capture each group's own comm. A global lookup would double-capture
+            aiter_ar_comm = getattr(self.device_communicator, "aiter_ar_comm", None)
+            if aiter_ar_comm is not None and getattr(
+                self.device_communicator, "_owns_aiter_ar_comm", True
+            ):
+                maybe_aiter_ar_context = aiter_ar_comm.capture()
 
         # ensure all initialization operations complete before attempting to
         # capture the graph on another stream
@@ -718,7 +730,12 @@ class GroupCoordinator:
         if curr_stream != stream:
             stream.wait_stream(curr_stream)
 
-        with torch.cuda.stream(stream), maybe_comm_context:
+        with (
+            torch.cuda.stream(stream),
+            maybe_ca_context,
+            maybe_fi_pcie_ipc_context,
+            maybe_aiter_ar_context,
+        ):
             yield graph_capture_context
 
     def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
