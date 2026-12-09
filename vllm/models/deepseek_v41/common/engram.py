@@ -1069,6 +1069,7 @@ class DPSharedEngramStorage:
         block_size: int,
         group: GroupCoordinator,
         packed_fp4: bool = False,
+        use_thp: bool = False,
     ) -> None:
         self.group = group
         row_bytes = dim // 2 if packed_fp4 else dim
@@ -1091,13 +1092,13 @@ class DPSharedEngramStorage:
             views = engram_host_table.share_host_table(num_bytes, group)
         # The GPU maps cuMem host memory with 2M pages, /dev/shm with smaller ones.
         self.huge_pages = views is not None
-        host, gpu = views or self.share_shm_table(num_bytes, group)
+        host, gpu = views or self.share_shm_table(num_bytes, group, use_thp=use_thp)
         self.weight, self.weight_scale_inv = split_table(host)
         self._views = split_table(gpu)
 
     @staticmethod
     def share_shm_file(
-        num_bytes: int, group: GroupCoordinator
+        num_bytes: int, group: GroupCoordinator, *, use_thp: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor, BinaryIO]:
         """Map and register one /dev/shm file across a node-local DP group.
 
@@ -1128,6 +1129,19 @@ class DPSharedEngramStorage:
             try:
                 file = stack.enter_context(open(path, "r+b"))
                 mapping = mmap.mmap(file.fileno(), num_bytes, flags=mmap.MAP_SHARED)
+                if (
+                    use_thp
+                    and sys.platform == "linux"
+                    and hasattr(mmap, "MADV_HUGEPAGE")
+                ):
+                    try:
+                        mapping.madvise(mmap.MADV_HUGEPAGE)
+                    except OSError as exc:
+                        logger.warning_once(
+                            "Engram shared-memory MADV_HUGEPAGE failed (%s); "
+                            "continuing with default /dev/shm page size.",
+                            exc,
+                        )
             except Exception as exc:
                 error = describe_error(exc)
             if failures := gather_errors(group, error):
@@ -1175,14 +1189,16 @@ class DPSharedEngramStorage:
 
     @staticmethod
     def share_shm_table(
-        num_bytes: int, group: GroupCoordinator
+        num_bytes: int, group: GroupCoordinator, *, use_thp: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Map and register one /dev/shm file across a node-local DP group.
 
         Returns CPU and GPU views of the file. Raises on every rank, leaving
         nothing mapped, if any rank fails.
         """
-        host, gpu, backing = DPSharedEngramStorage.share_shm_file(num_bytes, group)
+        host, gpu, backing = DPSharedEngramStorage.share_shm_file(
+            num_bytes, group, use_thp=use_thp
+        )
         backing.close()
         return host, gpu
 
@@ -1490,6 +1506,7 @@ class ParallelEngramEmbedding(nn.Module):
                 self.block_size,
                 group,
                 self.packed_fp4,
+                use_thp=self.use_thp,
             )
             self._shared_memory = storage
             self._weight_loader = storage.load_weight
@@ -1540,7 +1557,7 @@ class ParallelEngramEmbedding(nn.Module):
                     "Cached CPU-offloaded Engram scales must be pinned for UVA lookup."
                 )
             storage = self.weight.untyped_storage()
-            if self.use_thp and storage.nbytes() > 0:
+            if self.use_thp and not self.dp_shared_memory and storage.nbytes() > 0:
                 packed = torch.empty(0, dtype=torch.uint8, device="cpu").set_(storage)
                 self._packed = packed
                 if sys.platform == "linux" and huge_page_bytes() > mmap.PAGESIZE:

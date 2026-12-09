@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import inspect
 import os
 import threading
 from collections.abc import Generator
@@ -1489,15 +1490,42 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
         comm_mode = envs.VLLM_FLASHINFER_RDMA_COMM_MODE
         combine_reduction = envs.VLLM_FLASHINFER_RDMA_COMBINE_REDUCTION
         traffic_class = envs.VLLM_FLASHINFER_RDMA_TRAFFIC_CLASS
-        return RdmaMoeAlltoAllConfig(
-            communication_dtype=combine_dtype,
-            communication_mode=comm_mode,
-            traffic_class=traffic_class,
-            combine_reduction=combine_reduction,
-            dispatch_dtype=(
+        kwargs: dict[str, Any] = {
+            "communication_dtype": combine_dtype,
+            "communication_mode": comm_mode,
+            "traffic_class": traffic_class,
+            "combine_reduction": combine_reduction,
+            "dispatch_dtype": (
                 None if dispatch_dtype == combine_dtype else dispatch_dtype
             ),
-        )
+        }
+        optional_overrides = {
+            "dispatch_mode": envs.VLLM_FLASHINFER_RDMA_DISPATCH_MODE,
+            "combine_mode": envs.VLLM_FLASHINFER_RDMA_COMBINE_MODE,
+            "dispatch_num_sms": envs.VLLM_FLASHINFER_RDMA_DISPATCH_NUM_SMS,
+            "combine_num_sms": envs.VLLM_FLASHINFER_RDMA_COMBINE_NUM_SMS,
+            "dispatch_num_contexts": envs.VLLM_FLASHINFER_RDMA_DISPATCH_NUM_CONTEXTS,
+            "combine_num_contexts": envs.VLLM_FLASHINFER_RDMA_COMBINE_NUM_CONTEXTS,
+        }
+        explicit_overrides = {
+            k: v for k, v in optional_overrides.items() if v is not None
+        }
+        if explicit_overrides:
+            params = inspect.signature(RdmaMoeAlltoAllConfig).parameters
+            accepts_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+            for key, value in explicit_overrides.items():
+                if accepts_var_kw or key in params:
+                    kwargs[key] = value
+                else:
+                    logger.warning_once(
+                        "Installed FlashInfer RdmaMoeAlltoAllConfig does not "
+                        "support %r; ignoring override %r.",
+                        key,
+                        value,
+                    )
+        return RdmaMoeAlltoAllConfig(**kwargs)
 
     def get_handle(self, kwargs: dict[str, Any]) -> Any:
         from flashinfer.comm import RdmaMoeAlltoAll

@@ -2488,9 +2488,13 @@ def test_engram_dp_shared_memory_requires_cpu_offload():
         (False, False, None, 2, False, False),
         (True, False, None, 1, False, False),
         (True, False, None, 2, True, False),
-        # use_thp backs private tables; sharing would silently ignore it.
-        (True, True, None, 2, False, False),
+        # use_thp is compatible with dp_shared_memory on DP > 1; private THP
+        # still applies on DP == 1, elastic EP, or explicit dp_shared_memory=False.
+        (True, True, None, 2, False, True),
+        (True, True, None, 1, False, False),
+        (True, True, None, 2, True, False),
         (True, True, False, 2, False, False),
+        (True, True, True, 2, False, True),
     ],
 )
 def test_engram_dp_shared_memory_defaults_when_supported(
@@ -2509,11 +2513,12 @@ def test_engram_dp_shared_memory_defaults_when_supported(
 
 
 @pytest.mark.skip_global_cleanup
-def test_engram_thp_rejects_explicit_shared_memory():
-    with pytest.raises(
-        ValueError, match="use_thp requires cpu_offload=True and dp_shared_memory=False"
-    ):
-        EngramConfig(use_thp=True, dp_shared_memory=True)
+def test_engram_thp_allows_shared_memory_and_requires_cpu_offload():
+    cfg = EngramConfig(use_thp=True, dp_shared_memory=True)
+    assert cfg.use_thp is True
+    assert cfg.dp_shared_memory is True
+    with pytest.raises(ValueError, match="use_thp requires cpu_offload=True"):
+        EngramConfig(cpu_offload=False, use_thp=True)
 
 
 _PEER_GROUP = {

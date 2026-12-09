@@ -68,10 +68,11 @@ class EngramConfig:
     DP replicas are not co-located on one node or the host cannot hold them."""
 
     use_thp: bool = False
-    """Back private CPU-offloaded tables with transparent huge pages (best
-    effort, falls back to ordinary pinned pages). Prefaulting the tables at
-    startup takes longer. Requires cpu_offload without dp_shared_memory.
-    Always on for private tables on ROCm."""
+    """Back CPU-offloaded tables with transparent huge pages (best effort,
+    falls back to ordinary pinned pages). Prefaulting private tables at
+    startup takes longer; with dp_shared_memory, applies best-effort
+    MADV_HUGEPAGE to /dev/shm mappings (cuMem FABRIC tables already use 2 MiB
+    pages). Requires cpu_offload=True. Always on for private tables on ROCm."""
 
     peer_group_size: int = 0
     """Split each table's rows over this many GPUs of several engines (the sum
@@ -116,10 +117,8 @@ class EngramConfig:
     def _validate_shared_memory(self) -> Self:
         if self.dp_shared_memory and not self.cpu_offload:
             raise ValueError("dp_shared_memory requires cpu_offload=True")
-        if self.use_thp and (not self.cpu_offload or self.dp_shared_memory):
-            raise ValueError(
-                "use_thp requires cpu_offload=True and dp_shared_memory=False"
-            )
+        if self.use_thp and not self.cpu_offload:
+            raise ValueError("use_thp requires cpu_offload=True")
         if self.peer_group_thp_dir is not None and not (
             self.peer_group_size
             and self.cpu_offload
@@ -196,7 +195,6 @@ class EngramConfig:
         if self.dp_shared_memory is None:
             self.dp_shared_memory = (
                 self.cpu_offload
-                and not self.use_thp
                 and not self.peer_group_size
                 and parallel_config.data_parallel_size > 1
                 and not parallel_config.enable_elastic_ep

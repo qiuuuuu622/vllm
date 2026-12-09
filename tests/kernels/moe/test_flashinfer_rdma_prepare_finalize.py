@@ -532,6 +532,105 @@ def test_manager_config_caching_and_destroy(monkeypatch):
         assert all(h.closed for h in created)
 
 
+def test_manager_config_optional_rdma_tuning_overrides(monkeypatch, caplog_vllm):
+    @dataclass(frozen=True)
+    class _FullConfig:
+        communication_dtype: str = "bf16"
+        communication_mode: str = "auto"
+        traffic_class: int | None = None
+        combine_reduction: str = "fp32"
+        dispatch_dtype: str | None = None
+        dispatch_mode: str | None = None
+        combine_mode: str | None = None
+        dispatch_num_sms: int | None = None
+        combine_num_sms: int | None = None
+        dispatch_num_contexts: int | None = None
+        combine_num_contexts: int | None = None
+
+    @dataclass(frozen=True)
+    class _LegacyConfig:
+        communication_dtype: str = "bf16"
+        communication_mode: str = "auto"
+        traffic_class: int | None = None
+        combine_reduction: str = "fp32"
+        dispatch_dtype: str | None = None
+
+    for var in (
+        "VLLM_FLASHINFER_RDMA_DISPATCH_MODE",
+        "VLLM_FLASHINFER_RDMA_COMBINE_MODE",
+        "VLLM_FLASHINFER_RDMA_DISPATCH_NUM_SMS",
+        "VLLM_FLASHINFER_RDMA_COMBINE_NUM_SMS",
+        "VLLM_FLASHINFER_RDMA_DISPATCH_NUM_CONTEXTS",
+        "VLLM_FLASHINFER_RDMA_COMBINE_NUM_CONTEXTS",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_COMBINE_DTYPE", "bf16")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_COMM_MODE", "legacy")
+    monkeypatch.delenv("VLLM_FLASHINFER_RDMA_TRAFFIC_CLASS", raising=False)
+
+    fake_comm = mock.MagicMock()
+    fake_comm.RdmaMoeAlltoAllConfig = _FullConfig
+
+    with mock.patch.dict("sys.modules", {"flashinfer.comm": fake_comm}):
+        # All 6 overrides explicitly set.
+        monkeypatch.setenv("VLLM_FLASHINFER_RDMA_DISPATCH_MODE", " COALESCED ")
+        monkeypatch.setenv("VLLM_FLASHINFER_RDMA_COMBINE_MODE", "legacy")
+        monkeypatch.setenv("VLLM_FLASHINFER_RDMA_DISPATCH_NUM_SMS", "16")
+        monkeypatch.setenv("VLLM_FLASHINFER_RDMA_COMBINE_NUM_SMS", "8")
+        monkeypatch.setenv("VLLM_FLASHINFER_RDMA_DISPATCH_NUM_CONTEXTS", "4")
+        monkeypatch.setenv("VLLM_FLASHINFER_RDMA_COMBINE_NUM_CONTEXTS", "2")
+        cfg_full = FlashInferRdmaAll2AllManager._build_config("fp8")
+        assert cfg_full == _FullConfig(
+            communication_dtype="bf16",
+            communication_mode="legacy",
+            traffic_class=None,
+            combine_reduction="fp32",
+            dispatch_dtype="fp8",
+            dispatch_mode="coalesced",
+            combine_mode="legacy",
+            dispatch_num_sms=16,
+            combine_num_sms=8,
+            dispatch_num_contexts=4,
+            combine_num_contexts=2,
+        )
+
+        # Partial overrides + whitespace/empty treated as unset.
+        monkeypatch.setenv("VLLM_FLASHINFER_RDMA_DISPATCH_MODE", "   ")
+        monkeypatch.setenv("VLLM_FLASHINFER_RDMA_COMBINE_MODE", "coalesced")
+        monkeypatch.setenv("VLLM_FLASHINFER_RDMA_DISPATCH_NUM_SMS", "")
+        monkeypatch.delenv("VLLM_FLASHINFER_RDMA_COMBINE_NUM_SMS")
+        monkeypatch.delenv("VLLM_FLASHINFER_RDMA_DISPATCH_NUM_CONTEXTS")
+        monkeypatch.setenv("VLLM_FLASHINFER_RDMA_COMBINE_NUM_CONTEXTS", "3")
+        cfg_partial = FlashInferRdmaAll2AllManager._build_config("bf16")
+        assert cfg_partial == _FullConfig(
+            communication_dtype="bf16",
+            communication_mode="legacy",
+            traffic_class=None,
+            combine_reduction="fp32",
+            dispatch_dtype=None,
+            dispatch_mode=None,
+            combine_mode="coalesced",
+            dispatch_num_sms=None,
+            combine_num_sms=None,
+            dispatch_num_contexts=None,
+            combine_num_contexts=3,
+        )
+
+        # Backward compatibility with older FlashInfer builds lacking the fields.
+        fake_comm.RdmaMoeAlltoAllConfig = _LegacyConfig
+        with caplog_vllm.at_level("WARNING"):
+            cfg_legacy = FlashInferRdmaAll2AllManager._build_config("fp8")
+        assert cfg_legacy == _LegacyConfig(
+            communication_dtype="bf16",
+            communication_mode="legacy",
+            traffic_class=None,
+            combine_reduction="fp32",
+            dispatch_dtype="fp8",
+        )
+        assert any("does not support" in r.message for r in caplog_vllm.records)
+
+
 def test_fused_moe_config_uses_batched_format_for_flashinfer_rdma():
     pconf = FusedMoEParallelConfig(
         tp_size=2,
