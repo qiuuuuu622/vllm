@@ -696,6 +696,10 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
 
         self._w13_group_scale = group_scale(w13_config, hidden_dim)
         self._w2_group_scale = group_scale(w2_config, intermediate_dim)
+        # Set via prepare_finalize.post_init_setup() when wire-quantized inputs
+        # always reach w13 directly (`a1q_scale is not None`), so the batched
+        # w13 quantization workspace is never written.
+        self.skip_w13_input_quant_workspace: bool = False
 
     def output_hidden_dim(self, hidden_dim: int) -> int:
         return self._hidden_dim
@@ -847,6 +851,12 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         ctx = get_forward_context()
         if ctx.dp_metadata is not None:
             num_tokens = ctx.dp_metadata.num_tokens_across_dp_cpu.sum().item()
+            if (
+                self.is_batched()
+                and self.max_num_tokens is not None
+                and self.num_dispatchers is not None
+            ):
+                num_tokens = min(num_tokens, self.max_num_tokens * self.num_dispatchers)
             return num_tokens * self.moe_config.experts_per_token
 
         return topk_ids.size(0) * topk_ids.size(1)
@@ -1100,11 +1110,12 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
                 buffer_metas[name] = {"shape": (rows, cols), "dtype": dtype}
 
         required_buffers = [
-            "quanted_gate_up_input",
             "gate_up_output",
             "quanted_down_input",
             "down_output",
         ]
+        if not (is_batched and self.skip_w13_input_quant_workspace):
+            required_buffers.insert(0, "quanted_gate_up_input")
 
         # batched moe use down_output as output
         if not is_batched:
