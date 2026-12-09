@@ -732,8 +732,6 @@ class EngineCore:
     def _should_throttle_prefills(self) -> bool:
         """Whether to defer prefills this step, to run them every Nth step.
         Overridden by the DP engine core to align across ranks."""
-        if envs.VLLM_PREFILL_INTERVAL_CHUNKED_ONLY:
-            return False
         interval = self.prefill_schedule_interval
         return interval > 1 and self.num_executed_steps % interval != 0
 
