@@ -148,9 +148,13 @@ def _init_rescue(vllm_config: Any, topk: int, local_topk: int) -> int:
 
     group = get_dcp_group()
     # All ranks must agree before the collective allocation, or one would
-    # wait on the others (in the allocation, or later on rescue flags).
+    # wait on the others (in the allocation, or later on rescue flags). The
+    # flag lives on the CPU for the gloo group, also when the model is built
+    # under a meta default device.
     agree = torch.tensor(
-        [int(direct_cp_enabled(group, torch.int32, None))], dtype=torch.int32
+        [int(direct_cp_enabled(group, torch.int32, None))],
+        dtype=torch.int32,
+        device="cpu",
     )
     torch.distributed.all_reduce(
         agree, op=torch.distributed.ReduceOp.MIN, group=group.cpu_group

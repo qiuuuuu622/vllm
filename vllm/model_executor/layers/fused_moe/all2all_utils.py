@@ -533,9 +533,25 @@ def maybe_make_prepare_finalize(
 
         sp_size = moe.moe_parallel_config.sp_size
         raw_capacity = cdiv(moe.max_num_tokens, sp_size)
+        max_chunk_tokens = envs.VLLM_FLASHINFER_RDMA_MAX_CHUNK_TOKENS
+        if max_chunk_tokens < 0:
+            raise ValueError(
+                "VLLM_FLASHINFER_RDMA_MAX_CHUNK_TOKENS must be >= 0, "
+                f"got {max_chunk_tokens}."
+            )
+        if 0 < max_chunk_tokens < raw_capacity:
+            logger.info_once(
+                "Capping FlashInfer RDMA MoE per-rank capacity from %d to %d "
+                "tokens via VLLM_FLASHINFER_RDMA_MAX_CHUNK_TOKENS (large "
+                "batches will execute in DP/DBO-lockstep chunks).",
+                raw_capacity,
+                max_chunk_tokens,
+            )
+            raw_capacity = max_chunk_tokens
         capacity = FlashInferRdmaPrepareAndFinalize.align_capacity(
             raw_capacity, all2all_manager.world_size
         )
+        use_ubatching = get_current_vllm_config().parallel_config.use_ubatching
         base_args = dict(
             num_max_dispatch_tokens_per_rank=capacity,
             hidden=moe.hidden_dim,
@@ -543,8 +559,8 @@ def maybe_make_prepare_finalize(
             dispatch_dtype=FlashInferRdmaPrepareAndFinalize.resolve_dispatch_dtype(
                 envs.VLLM_FLASHINFER_RDMA_DISPATCH_DTYPE, quant_config
             ),
+            use_ubatching=use_ubatching,
         )
-        use_ubatching = get_current_vllm_config().parallel_config.use_ubatching
         use_expert_pipeline = False
         pipeline_comm_stream = None
         pipeline_dispatch_out_cache = None

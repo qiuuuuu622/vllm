@@ -4,9 +4,7 @@
 
 The compile cache (VLLM_CUTE_DSL_COMPILE_CACHE) skips the MLIR -> cubin
 pipeline, but CuTe DSL still traces every kernel to compute its key, and on a
-warm start tracing is most of what is left. Its key omits the TVM-FFI
-argument spec attached after the compiler passes, so identical IR with
-different specs could reuse the first call's wrapper.
+warm start tracing is most of what is left.
 
 This cache computes its key before tracing, from what tracing and the compiled
 binary depend on:

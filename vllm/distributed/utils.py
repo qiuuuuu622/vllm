@@ -31,7 +31,7 @@ from torch.distributed.rendezvous import rendezvous
 
 import vllm.envs as envs
 from vllm.logger import init_logger
-from vllm.utils.network_utils import get_tcp_uri
+from vllm.utils.network_utils import get_tcp_uri, is_valid_ipv6_address
 from vllm.utils.system_utils import suppress_stdout
 
 logger = init_logger(__name__)
@@ -584,10 +584,15 @@ class StatelessProcessGroup:
         """  # noqa
         launch_server = rank == 0
         if launch_server and listen_socket is None:
-            listen_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            listen_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            listen_socket.bind((host, port))
-            listen_socket.listen()
+            af = socket.AF_INET6 if is_valid_ipv6_address(host) else socket.AF_INET
+            listen_socket = socket.socket(af, socket.SOCK_STREAM)
+            try:
+                listen_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                listen_socket.bind((host, port))
+                listen_socket.listen()
+            except Exception:
+                listen_socket.close()
+                raise
         store = create_tcp_store(
             host,
             port,
@@ -623,15 +628,25 @@ def allocate_group_ports(
 
     Returns `(ports, sockets)` with the sockets still open.
     """
+    af = socket.AF_INET6 if is_valid_ipv6_address(host) else socket.AF_INET
     socks: list[socket.socket] = []
     ports: list[int] = []
-    for _ in range(count):
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.bind((host, 0))
-        s.listen()
-        socks.append(s)
-        ports.append(s.getsockname()[1])
-    store.set(key, struct.pack(f"!{count}I", *ports))
+    try:
+        for _ in range(count):
+            s = socket.socket(af, socket.SOCK_STREAM)
+            try:
+                s.bind((host, 0))
+                s.listen()
+            except Exception:
+                s.close()
+                raise
+            socks.append(s)
+            ports.append(s.getsockname()[1])
+        store.set(key, struct.pack(f"!{count}I", *ports))
+    except Exception:
+        for s in socks:
+            s.close()
+        raise
     return ports, socks
 
 

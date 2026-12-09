@@ -479,9 +479,24 @@ class DeepseekV4MoE(nn.Module):
         prefix: str,
     ) -> None:
         parallel_config = vllm_config.parallel_config
-        ep_group = get_ep_group()
-        ep_size = ep_group.world_size
-        ep_rank = ep_group.rank_in_group
+        use_ep = parallel_config.enable_expert_parallel
+        if use_ep:
+            ep_group = get_ep_group()
+            ep_size = ep_group.world_size
+            ep_rank = ep_group.rank_in_group
+        else:
+            ep_size = 1
+            ep_rank = 0
+        # When a model config explicitly disables EP and runs DP-local (e.g. a
+        # DSpark draft replicated per DP rank because its expert count does not
+        # divide global EP), avoid inheriting the process-global DP/PCP size
+        # into FusedMoEParallelConfig (which would flatten DP into TP).
+        dp_size = 1 if not use_ep and parallel_config.data_parallel_size == 1 else None
+        pcp_size = (
+            1
+            if not use_ep and parallel_config.prefill_context_parallel_size == 1
+            else None
+        )
 
         eplb_config = parallel_config.eplb_config
         self.n_redundant_experts = eplb_config.num_redundant_experts
@@ -505,6 +520,8 @@ class DeepseekV4MoE(nn.Module):
             intermediate_size=config.moe_intermediate_size,
             renormalize=config.norm_topk_prob,
             quant_config=quant_config,
+            dp_size=dp_size,
+            pcp_size=pcp_size,
             prefix=f"{prefix}.experts",
             ckpt_names=("w1", "w2", "w3"),
             scoring_func=self.scoring_func,

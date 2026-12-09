@@ -400,10 +400,12 @@ class DeferringHummingExperts(HummingIndexedExperts):
 
 
 class HummingMxfp4MoEMethod(Mxfp4MoEMethod):
-    """The MXFP4 routed experts on SM12x: prefer Humming's indexed experts
-    (`DeferringHummingExperts`) under `moe_backend="auto"` so SM12x MXFP4 layers
-    (including MTP/DSpark draft layers) run native MXFP8 W4A8 with deferred
-    top-k finalize instead of falling through to `DeepGemmFP4Experts`."""
+    """The MXFP4 routed experts on SM12x: prefer Humming under
+    `moe_backend="auto"` so SM12x MXFP4 layers (including MTP/DSpark draft
+    layers) run native MXFP8 W4A8 (`HummingGroupedExperts` for EP non-batched,
+    `BatchedHummingGroupedExperts` for batched EP, and `DeferringHummingExperts`
+    when indexed experts are selected) instead of falling through to
+    `DeepGemmFP4Experts`."""
 
     def __init__(self, moe: FusedMoEConfig, activation_key: QuantKey | None = None):
         super().__init__(moe, activation_key=activation_key)
@@ -424,7 +426,9 @@ class HummingMxfp4MoEMethod(Mxfp4MoEMethod):
                 probe_moe = copy.copy(self.moe)
                 probe_moe.moe_backend = "humming"
                 try:
-                    return select_deepseek_v4_mxfp4_moe_backend(probe_moe)
+                    return select_deepseek_v4_mxfp4_moe_backend(
+                        probe_moe, activation_key=self.activation_key
+                    )
                 except ValueError:
                     pass
         return super()._select_backend()
