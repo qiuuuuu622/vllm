@@ -559,6 +559,25 @@ def _disable_pdl_in_tuning_config(
     ]
 
 
+def _with_num_sms_in_tuning_config(
+    tuning_config: list[list[Any]],
+    num_sms: int,
+) -> list[list[Any]]:
+    """Return a copy of a Humming tuning interval table with `num_sms` capped.
+
+    Humming pops `num_sms` before kernel compilation (`HummingKernel.prepare_kernels`)
+    and passes it only to the runtime launcher (`gridDimX = num_ctas_per_sm * num_sms`),
+    so overriding `num_sms` reuses the exact same compiled cubin with zero
+    recompilation while leaving free SMs for concurrent RDMA comm streams.
+    """
+    return [
+        [lo, hi, {**cfg, "num_sms": num_sms}]
+        if isinstance(cfg, dict)
+        else [lo, hi, cfg]
+        for lo, hi, cfg in tuning_config
+    ]
+
+
 class HummingExpertsBase(mk.FusedMoEExpertsModular):
     quant_config: "HummingMoEQuantConfig"
     # The alignment of the next call's top-k ids from a fused routing kernel
@@ -624,7 +643,9 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         self.global_num_experts = moe_config.num_experts
         self.quant_config = humming_quant_config
         self._sliced_humming_configs: dict[tuple[str, int], Any] = {}
-        self._sliced_tuning_config_strs: dict[tuple[str, int, bool], str] = {}
+        self._sliced_tuning_config_strs: dict[
+            tuple[str, int, bool, int | None], str
+        ] = {}
         self.init_humming_moe()
 
         if self.is_batched():
@@ -777,16 +798,21 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         num_experts: int | None = None,
         *,
         disable_pdl: bool = False,
+        num_sms: int | None = None,
     ) -> str:
         default_str = (
             self.w13_tuning_config_str
             if sublayer_name == "w13"
             else self.w2_tuning_config_str
         )
-        if not disable_pdl and (num_experts is None or num_experts == self.num_experts):
+        if (
+            not disable_pdl
+            and num_sms is None
+            and (num_experts is None or num_experts == self.num_experts)
+        ):
             return default_str
         effective_experts = self.num_experts if num_experts is None else num_experts
-        key = (sublayer_name, effective_experts, disable_pdl)
+        key = (sublayer_name, effective_experts, disable_pdl, num_sms)
         cached = self._sliced_tuning_config_strs.get(key)
         if cached is not None:
             return cached
@@ -796,8 +822,13 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
                 if sublayer_name == "w13"
                 else self.w2_tuning_config
             )
-            if disable_pdl and isinstance(base_cfg, list):
-                tuning_str = json.dumps(_disable_pdl_in_tuning_config(base_cfg))
+            if isinstance(base_cfg, list) and (disable_pdl or num_sms is not None):
+                updated = base_cfg
+                if disable_pdl:
+                    updated = _disable_pdl_in_tuning_config(updated)
+                if num_sms is not None:
+                    updated = _with_num_sms_in_tuning_config(updated, num_sms)
+                tuning_str = json.dumps(updated)
             else:
                 tuning_str = default_str
             self._sliced_tuning_config_strs[key] = tuning_str
@@ -828,6 +859,8 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         )
         if disable_pdl:
             tuning_cfg = _disable_pdl_in_tuning_config(tuning_cfg)
+        if num_sms is not None:
+            tuning_cfg = _with_num_sms_in_tuning_config(tuning_cfg, num_sms)
         tuning_str = json.dumps(tuning_cfg)
         self._sliced_tuning_config_strs[key] = tuning_str
         return tuning_str
@@ -2275,6 +2308,7 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
         expert_tokens_meta: mk.ExpertTokensMetadata | None,
         apply_router_weight_on_input: bool,
         expert_slice: tuple[int, int] | None = None,
+        num_sms: int | None = None,
     ) -> None:
         assert not apply_router_weight_on_input
         assert expert_tokens_meta is not None
@@ -2331,7 +2365,10 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
             expert_layout=expert_num_tokens,
             compute_config=self.compute_config_str,
             tuning_config=self._get_tuning_config_str(
-                "w13", slice_experts, disable_pdl=expert_slice is not None
+                "w13",
+                slice_experts,
+                disable_pdl=expert_slice is not None,
+                num_sms=num_sms,
             ),
             expert_slice=expert_slice,
         )
@@ -2357,7 +2394,10 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
             expert_layout=expert_num_tokens,
             compute_config=self.compute_config_str,
             tuning_config=self._get_tuning_config_str(
-                "w2", slice_experts, disable_pdl=expert_slice is not None
+                "w2",
+                slice_experts,
+                disable_pdl=expert_slice is not None,
+                num_sms=num_sms,
             ),
             expert_slice=expert_slice,
         )
@@ -2382,6 +2422,7 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
         *,
         expert_start: int,
         expert_end: int,
+        num_sms: int | None = None,
     ) -> None:
         self._apply_experts(
             output=output,
@@ -2396,6 +2437,43 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
             expert_tokens_meta=expert_tokens_meta,
             apply_router_weight_on_input=apply_router_weight_on_input,
             expert_slice=(expert_start, expert_end),
+            num_sms=num_sms,
+        )
+
+    def apply_with_num_sms(
+        self,
+        output: torch.Tensor,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        activation: MoEActivation,
+        global_num_experts: int,
+        expert_map: torch.Tensor | None,
+        a1q_scale: torch.Tensor | None,
+        a2_scale: torch.Tensor | None,
+        workspace13: torch.Tensor,
+        workspace2: torch.Tensor,
+        expert_tokens_meta: mk.ExpertTokensMetadata | None,
+        apply_router_weight_on_input: bool,
+        *,
+        num_sms: int | None = None,
+    ) -> None:
+        """Apply batched grouped experts with an optional runtime SM cap."""
+        self._apply_experts(
+            output=output,
+            hidden_states=hidden_states,
+            w1=w1,
+            w2=w2,
+            topk_ids=topk_ids,
+            activation=activation,
+            a1q_scale=a1q_scale,
+            workspace13=workspace13,
+            workspace2=workspace2,
+            expert_tokens_meta=expert_tokens_meta,
+            apply_router_weight_on_input=apply_router_weight_on_input,
+            num_sms=num_sms,
         )
 
     def apply(

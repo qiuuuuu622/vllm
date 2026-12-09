@@ -578,7 +578,9 @@ def maybe_make_prepare_finalize(
         use_chunk_pipeline = False
         pipeline_comm_stream = None
         pipeline_comm_stream_wave1 = None
+        pipeline_combine_stream = None
         pipeline_dispatch_out_cache = None
+        chunk_pipeline_comm_sms: tuple[int, int] | None = None
         if envs.VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE:
             if use_ubatching:
                 logger.warning_once(
@@ -700,42 +702,52 @@ def maybe_make_prepare_finalize(
                     f"got dispatch_num_sms={dispatch_sms}, "
                     f"combine_num_sms={combine_sms}."
                 )
-            buffers = (
+            full_duplex = envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FULL_DUPLEX
+            num_slots = 3 if full_duplex else 2
+            buffers = tuple(
                 all2all_manager.get_handle(
                     {
                         **base_args,
-                        "slot_id": 0,
+                        "slot_id": slot_id,
                         "use_ubatching": False,
                         "dispatch_num_sms": dispatch_sms,
                         "combine_num_sms": combine_sms,
                     }
-                ),
-                all2all_manager.get_handle(
-                    {
-                        **base_args,
-                        "slot_id": 1,
-                        "use_ubatching": False,
-                        "dispatch_num_sms": dispatch_sms,
-                        "combine_num_sms": combine_sms,
-                    }
-                ),
+                )
+                for slot_id in range(num_slots)
+            )
+            buf0_cfg = getattr(buffers[0], "config", None)
+            eff_dispatch_sms = getattr(buf0_cfg, "dispatch_num_sms", None)
+            eff_combine_sms = getattr(buf0_cfg, "combine_num_sms", None)
+            chunk_pipeline_comm_sms = (
+                int(eff_dispatch_sms)
+                if isinstance(eff_dispatch_sms, int) and eff_dispatch_sms > 0
+                else dispatch_sms,
+                int(eff_combine_sms)
+                if isinstance(eff_combine_sms, int) and eff_combine_sms > 0
+                else combine_sms,
             )
             get_stream = getattr(all2all_manager, "get_pipeline_comm_stream", None)
             if callable(get_stream):
                 pipeline_comm_stream = get_stream(priority=-1)
+                if full_duplex:
+                    pipeline_combine_stream = get_stream(priority=-1, channel=1)
             get_out_cache = getattr(
                 all2all_manager, "get_pipeline_dispatch_out_cache", None
             )
             if callable(get_out_cache):
                 pipeline_dispatch_out_cache = get_out_cache()
             logger.info_once(
-                "Enabled FlashInfer RDMA cross-chunk double-buffer pipeline "
-                "(capacity=%d, num_experts=%d, requested D=%d/C=%d SMs, "
-                "high-priority comm_stream, no static GreenCtx).",
+                "Enabled FlashInfer RDMA cross-chunk %s pipeline "
+                "(capacity=%d, num_experts=%d, slots=%d, D=%d/C=%d SMs, "
+                "high-priority %s, no static GreenCtx).",
+                "full-duplex 3-slot" if full_duplex else "double-buffer",
                 capacity,
                 moe.num_experts,
-                dispatch_sms,
-                combine_sms,
+                num_slots,
+                chunk_pipeline_comm_sms[0],
+                chunk_pipeline_comm_sms[1],
+                "disp_stream+comb_stream" if full_duplex else "comm_stream",
             )
         elif use_ubatching:
             buffers = (
@@ -770,7 +782,9 @@ def maybe_make_prepare_finalize(
             chunk_pipeline=use_chunk_pipeline,
             pipeline_comm_stream=pipeline_comm_stream,
             pipeline_comm_stream_wave1=pipeline_comm_stream_wave1,
+            pipeline_combine_stream=pipeline_combine_stream,
             pipeline_dispatch_out_cache=pipeline_dispatch_out_cache,
+            chunk_pipeline_comm_sms=chunk_pipeline_comm_sms,
             prealloc_output_dtype=prealloc_output_dtype,
         )
 

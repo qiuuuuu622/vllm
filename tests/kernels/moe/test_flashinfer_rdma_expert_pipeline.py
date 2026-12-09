@@ -277,6 +277,7 @@ class _LinearSliceableBatchedExperts(mk.FusedMoEExpertsModular):
             num_dispatchers=num_dispatchers,
         )
         self.slice_calls: list[tuple[int, int, int, int, int]] = []
+        self.recorded_num_sms: list[int | None] = []
 
     @staticmethod
     def activation_format() -> mk.FusedMoEActivationFormat:
@@ -408,9 +409,11 @@ class _LinearSliceableBatchedExperts(mk.FusedMoEExpertsModular):
         *,
         expert_start: int,
         expert_end: int,
+        num_sms: int | None = None,
     ) -> None:
         assert expert_tokens_meta is not None
         assert expert_tokens_meta.expert_num_tokens is not None
+        self.recorded_num_sms.append(num_sms)
         self.slice_calls.append(
             (
                 expert_start,
@@ -2084,3 +2087,317 @@ def test_2wave_dual_comm_streams_overlap_c1_send_with_c0_recv_and_l2_prefetch(
     idx_c1_recv = timeline.index("comm1:buf1.combine_recv")
     idx_join_c1 = timeline.index("compute.wait(ev_c1)")
     assert idx_c1_send < idx_wait_c0 < idx_c1_recv < idx_join_c1
+
+
+def test_expert_pipeline_2wave_humming_sm_budgeting(monkeypatch):
+    """Verify 2-wave Humming SM-budgeting resolution, capability detection,
+    BatchedHummingGroupedExperts.apply_expert_slice(num_sms=...) forwarding,
+    and run_expert_pipeline wave-0/wave-1 SM cap wiring."""
+    torch.manual_seed(23)
+    num_tokens = 4
+    top_k = 2
+    hidden = 4096
+    inter = 32
+    num_experts = 8
+
+    buf0 = _SimRdmaMoeAlltoAll(
+        capacity=num_tokens, hidden=hidden, num_experts=num_experts // 2
+    )
+    buf1 = _SimRdmaMoeAlltoAll(
+        capacity=num_tokens, hidden=hidden, num_experts=num_experts // 2
+    )
+    pf = FlashInferRdmaPrepareAndFinalize(
+        buffers=(buf0, buf1),
+        max_tokens_per_rank=num_tokens,
+        num_dispatchers=1,
+        expert_pipeline=True,
+    )
+    pf._device_sm_count[0] = 188
+    cuda_dev = torch.device("cuda", 0)
+    cpu_dev = torch.device("cpu")
+
+    # 1. _resolve_expert_pipeline_moe_sms auto mode, floor clamp, and overrides.
+    monkeypatch.delenv("VLLM_FLASHINFER_RDMA_PIPELINE_MOE_SMS", raising=False)
+    assert pf._resolve_expert_pipeline_moe_sms(24, cuda_dev) == 164
+    assert pf._resolve_expert_pipeline_moe_sms(16, cuda_dev) == 172
+    assert pf._resolve_expert_pipeline_moe_sms(120, cuda_dev) == 94
+    assert pf._resolve_expert_pipeline_moe_sms(0, cuda_dev) is None
+    assert pf._resolve_expert_pipeline_moe_sms(24, cpu_dev) is None
+
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_PIPELINE_MOE_SMS", "156")
+    assert pf._resolve_expert_pipeline_moe_sms(24, cuda_dev) == 156
+    assert pf._resolve_expert_pipeline_moe_sms(24, cpu_dev) == 156
+
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_PIPELINE_MOE_SMS", "0")
+    assert pf._resolve_expert_pipeline_moe_sms(24, cuda_dev) is None
+
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_PIPELINE_MOE_SMS", "-4")
+    assert pf._resolve_expert_pipeline_moe_sms(24, cuda_dev) is None
+
+    # 2. _supports_expert_slice_num_sms detection across signatures.
+    class _LegacySliceExperts:
+        def apply_expert_slice(
+            self,
+            output: torch.Tensor,
+            *,
+            expert_start: int,
+            expert_end: int,
+        ) -> None:
+            del output, expert_start, expert_end
+
+    class _KwargsSliceExperts:
+        def apply_expert_slice(self, *args: Any, **kwargs: Any) -> None:
+            del args, kwargs
+
+    assert pf._supports_expert_slice_num_sms(_LegacySliceExperts()) is False
+    assert pf._supports_expert_slice_num_sms(_KwargsSliceExperts()) is True
+
+    # 3. BatchedHummingGroupedExperts.apply_expert_slice forwards num_sms.
+    humming = BatchedHummingGroupedExperts.__new__(BatchedHummingGroupedExperts)
+    assert pf._supports_expert_slice_num_sms(humming) is True
+    forwarded: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        humming,
+        "_apply_experts",
+        lambda **kwargs: forwarded.append(kwargs),
+    )
+    dummy = torch.empty((1,), dtype=torch.bfloat16)
+    humming.apply_expert_slice(
+        output=dummy,
+        hidden_states=dummy,
+        w1=dummy,
+        w2=dummy,
+        topk_weights=dummy,
+        topk_ids=dummy,
+        activation=MoEActivation.SILU,
+        global_num_experts=num_experts // 2,
+        expert_map=None,
+        a1q_scale=None,
+        a2_scale=None,
+        workspace13=dummy,
+        workspace2=dummy,
+        expert_tokens_meta=None,
+        apply_router_weight_on_input=False,
+        expert_start=0,
+        expert_end=num_experts // 2,
+        num_sms=164,
+    )
+    assert len(forwarded) == 1
+    assert forwarded[0]["expert_slice"] == (0, num_experts // 2)
+    assert forwarded[0]["num_sms"] == 164
+
+    # 4. run_expert_pipeline passes num_sms to Wave 0 and Wave 1 apply_expert_slice
+    #    when use_cuda_streams is active and skips it for legacy backends.
+    a1 = torch.randn((num_tokens, hidden), dtype=torch.bfloat16) * 0.2
+    w1 = torch.randn((num_experts, inter, hidden), dtype=torch.bfloat16) * 0.05
+    w2 = torch.randn((num_experts, hidden, inter), dtype=torch.bfloat16) * 0.05
+    topk_ids = torch.stack(
+        [torch.randperm(num_experts)[:top_k] for _ in range(num_tokens)]
+    ).to(torch.int32)
+    topk_weights = torch.softmax(torch.randn((num_tokens, top_k)), dim=-1)
+
+    pconf = FusedMoEParallelConfig(
+        tp_size=1,
+        tp_rank=0,
+        pcp_size=1,
+        pcp_rank=0,
+        dp_size=2,
+        dp_rank=0,
+        ep_size=2,
+        ep_rank=0,
+        sp_size=1,
+        use_ep=True,
+        all2all_backend="flashinfer_rdma",
+        enable_eplb=False,
+    )
+    moe_cfg = FusedMoEConfig(
+        num_experts=num_experts,
+        experts_per_token=top_k,
+        hidden_dim=hidden,
+        intermediate_size=inter,
+        num_local_experts=num_experts,
+        num_logical_experts=num_experts,
+        activation=MoEActivation.SILU,
+        device=torch.device("cpu"),
+        routing_method=RoutingMethodType.DeepSeekV3,
+        in_dtype=torch.bfloat16,
+        max_num_tokens=num_tokens,
+        moe_parallel_config=pconf,
+        moe_backend="humming",
+    )
+
+    class _NoopStream:
+        def wait_event(self, _ev: Any) -> None:
+            pass
+
+    class _NoopEvent:
+        def record(self, _stream: Any) -> None:
+            pass
+
+    class _NoopStreamCtx:
+        def __init__(self, _stream: Any) -> None:
+            pass
+
+        def __enter__(self) -> None:
+            pass
+
+        def __exit__(self, *_args: Any) -> None:
+            pass
+
+    class _CudaFlagTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:  # type: ignore[override]
+            return True
+
+    def _make_cuda_pf() -> FlashInferRdmaPrepareAndFinalize:
+        p = FlashInferRdmaPrepareAndFinalize(
+            buffers=(
+                _SimRdmaMoeAlltoAll(
+                    capacity=num_tokens, hidden=hidden, num_experts=num_experts // 2
+                ),
+                _SimRdmaMoeAlltoAll(
+                    capacity=num_tokens, hidden=hidden, num_experts=num_experts // 2
+                ),
+            ),
+            max_tokens_per_rank=num_tokens,
+            num_dispatchers=1,
+            expert_pipeline=True,
+            pipeline_comm_stream=_NoopStream(),  # type: ignore[arg-type]
+            pipeline_comm_stream_wave1=_NoopStream(),  # type: ignore[arg-type]
+        )
+        p._ev_prep_done = _NoopEvent()  # type: ignore[assignment]
+        p._ev_d0_done = _NoopEvent()  # type: ignore[assignment]
+        p._ev_d1_done = _NoopEvent()  # type: ignore[assignment]
+        p._ev_moe0_done = _NoopEvent()  # type: ignore[assignment]
+        p._ev_moe1_done = _NoopEvent()  # type: ignore[assignment]
+        p._ev_c0_done = _NoopEvent()  # type: ignore[assignment]
+        p._ev_c1_done = _NoopEvent()  # type: ignore[assignment]
+        return p
+
+    a1_cuda_like = a1.as_subclass(_CudaFlagTensor)
+    experts = _LinearSliceableBatchedExperts(
+        moe_cfg, FUSED_MOE_UNQUANTIZED_CONFIG, num_tokens, 1
+    )
+
+    with (
+        mock.patch(
+            "vllm.model_executor.layers.fused_moe.prepare_finalize."
+            "flashinfer_rdma.current_stream",
+            return_value=_NoopStream(),
+        ),
+        mock.patch("torch.cuda.stream", _NoopStreamCtx),
+    ):
+        monkeypatch.setenv("VLLM_FLASHINFER_RDMA_PIPELINE_MOE_SMS", "164")
+        _make_cuda_pf().run_expert_pipeline(
+            output=torch.empty_like(a1),
+            a1=a1_cuda_like,
+            w1=w1,
+            w2=w2,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            activation=MoEActivation.SILU,
+            global_num_experts=num_experts,
+            local_num_experts=num_experts,
+            expert_map=None,
+            fused_experts=experts,
+        )
+        assert experts.recorded_num_sms == [164, 164]
+
+        experts.recorded_num_sms.clear()
+        monkeypatch.setenv("VLLM_FLASHINFER_RDMA_PIPELINE_MOE_SMS", "0")
+        _make_cuda_pf().run_expert_pipeline(
+            output=torch.empty_like(a1),
+            a1=a1_cuda_like,
+            w1=w1,
+            w2=w2,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            activation=MoEActivation.SILU,
+            global_num_experts=num_experts,
+            local_num_experts=num_experts,
+            expert_map=None,
+            fused_experts=experts,
+        )
+        assert experts.recorded_num_sms == [None, None]
+
+        # Legacy backend without num_sms in apply_expert_slice must not fail.
+        class _NoNumSmsExperts:
+            def __init__(self, inner: _LinearSliceableBatchedExperts) -> None:
+                self._inner = inner
+                self.quant_config = inner.quant_config
+                self.expects_unquantized_inputs = inner.expects_unquantized_inputs
+                self.a2_scale = inner.a2_scale
+
+            def supports_expert_slice(self) -> bool:
+                return True
+
+            def finalize_weight_and_reduce_impl(self) -> mk.TopKWeightAndReduce:
+                return self._inner.finalize_weight_and_reduce_impl()
+
+            def workspace_shapes_for_expert_slice(
+                self, *args: Any, **kwargs: Any
+            ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
+                return self._inner.workspace_shapes_for_expert_slice(*args, **kwargs)
+
+            def workspace_dtype(self, in_dtype: torch.dtype) -> torch.dtype:
+                return self._inner.workspace_dtype(in_dtype)
+
+            def apply_expert_slice(
+                self,
+                output: torch.Tensor,
+                hidden_states: torch.Tensor,
+                w1: torch.Tensor,
+                w2: torch.Tensor,
+                topk_weights: torch.Tensor,
+                topk_ids: torch.Tensor,
+                activation: MoEActivation,
+                global_num_experts: int,
+                expert_map: torch.Tensor | None,
+                a1q_scale: torch.Tensor | None,
+                a2_scale: torch.Tensor | None,
+                workspace13: torch.Tensor,
+                workspace2: torch.Tensor,
+                expert_tokens_meta: mk.ExpertTokensMetadata | None,
+                apply_router_weight_on_input: bool,
+                *,
+                expert_start: int,
+                expert_end: int,
+            ) -> None:
+                self._inner.apply_expert_slice(
+                    output=output,
+                    hidden_states=hidden_states,
+                    w1=w1,
+                    w2=w2,
+                    topk_weights=topk_weights,
+                    topk_ids=topk_ids,
+                    activation=activation,
+                    global_num_experts=global_num_experts,
+                    expert_map=expert_map,
+                    a1q_scale=a1q_scale,
+                    a2_scale=a2_scale,
+                    workspace13=workspace13,
+                    workspace2=workspace2,
+                    expert_tokens_meta=expert_tokens_meta,
+                    apply_router_weight_on_input=apply_router_weight_on_input,
+                    expert_start=expert_start,
+                    expert_end=expert_end,
+                )
+
+        monkeypatch.setenv("VLLM_FLASHINFER_RDMA_PIPELINE_MOE_SMS", "164")
+        legacy_pf = _make_cuda_pf()
+        legacy_experts = _NoNumSmsExperts(experts)
+        assert legacy_pf._supports_expert_slice_num_sms(legacy_experts) is False
+        out_legacy = legacy_pf.run_expert_pipeline(
+            output=torch.empty_like(a1),
+            a1=a1_cuda_like,
+            w1=w1,
+            w2=w2,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            activation=MoEActivation.SILU,
+            global_num_experts=num_experts,
+            local_num_experts=num_experts,
+            expert_map=None,
+            fused_experts=legacy_experts,  # type: ignore[arg-type]
+        )
+        assert out_legacy.shape == a1.shape

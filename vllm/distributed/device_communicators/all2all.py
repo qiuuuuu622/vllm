@@ -1496,18 +1496,17 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
         self._pipeline_dispatch_out_cache = self._dispatch_out_cache
 
     def get_pipeline_comm_stream(
-        self, *, priority: int = 0, slot: int = 0
+        self, *, priority: int = 0, slot: int = 0, channel: int | None = None
     ) -> torch.cuda.Stream | None:
         """Return a persistent CUDA stream shared by pipelined RDMA MoE layers.
 
         Pass ``priority=-1`` so comm CTAs preempt normal-priority compute GEMMs
-        without static GreenCtx SM partitioning, and distinct ``slot`` values
-        when pipelining independent wave buffers concurrently (e.g. overlapping
-        Wave 1 combine send with Wave 0 combine recv in 2-wave decode).
+        without static GreenCtx SM partitioning, and distinct ``slot`` or
+        ``channel`` values (e.g. 0 vs 1) for independent concurrent streams.
         """
         if not torch.cuda.is_available():
             return None
-        key = (priority, slot)
+        key = (priority, channel if channel is not None else slot)
         stream = self._pipeline_comm_streams.get(key)
         if stream is None:
             stream = torch.cuda.Stream(priority=priority)
@@ -1548,10 +1547,16 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
         num_experts: int | None,
         comm_mode: str,
         device_num_sms: int | None = None,
+        expert_tiled: bool = True,
     ) -> int:
         """Clamp an RDMA SM budget to satisfy FlashInfer's launch constraints."""
         sms = max(1, int(requested_sms))
-        if comm_mode == "legacy" and num_experts is not None and num_experts >= 2:
+        if (
+            expert_tiled
+            and comm_mode == "legacy"
+            and num_experts is not None
+            and num_experts >= 2
+        ):
             min_legacy_sms = max(
                 2, math.ceil(num_experts / cls._LEGACY_MAX_EXPERTS_PER_SM)
             )
@@ -1567,6 +1572,7 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
         num_experts: int | None,
         comm_mode: str,
         device_num_sms: int | None = None,
+        expert_tiled: bool = True,
     ) -> int:
         """Compute a DBO-friendly SM cap for FlashInfer RDMA comm kernels."""
         if "VLLM_DBO_COMM_SMS" in os.environ and envs.VLLM_DBO_COMM_SMS > 0:
@@ -1578,6 +1584,7 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
             num_experts=num_experts,
             comm_mode=comm_mode,
             device_num_sms=device_num_sms,
+            expert_tiled=expert_tiled,
         )
 
     @classmethod
@@ -1656,6 +1663,20 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
                 else (dispatch_mode_override or effective_comm_mode)
             )
             effective_combine_mode = combine_mode_override or effective_comm_mode
+            # FlashInfer's legacy ceil(num_experts / num_sms) < 15 constraint
+            # only applies to expert-tiled legacy kernels, not rank-packet
+            # dispatch (fp8/mxfp8, legacy, capacity > 32, E >= 2) or
+            # nvfp4_local_partial combine.
+            dispatch_rank_packet = (
+                dispatch_dtype in ("fp8", "mxfp8")
+                and effective_dispatch_mode == "legacy"
+                and capacity is not None
+                and capacity > 32
+                and num_experts is not None
+                and num_experts >= 2
+            )
+            dispatch_expert_tiled = not dispatch_rank_packet
+            combine_expert_tiled = combine_reduction != "nvfp4_local_partial"
             effective_max_sms = (
                 min(device_num_sms, green_ctx_comm_sms)
                 if device_num_sms is not None and green_ctx_comm_sms is not None
@@ -1667,12 +1688,14 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
                     num_experts=num_experts,
                     comm_mode=effective_dispatch_mode,
                     device_num_sms=effective_max_sms,
+                    expert_tiled=dispatch_expert_tiled,
                 )
             elif use_ubatching:
                 dispatch_num_sms = cls.resolve_dbo_num_sms(
                     num_experts=num_experts,
                     comm_mode=effective_dispatch_mode,
                     device_num_sms=effective_max_sms,
+                    expert_tiled=dispatch_expert_tiled,
                 )
                 dbo_capped = True
             if combine_num_sms is not None:
@@ -1681,12 +1704,14 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
                     num_experts=num_experts,
                     comm_mode=effective_combine_mode,
                     device_num_sms=effective_max_sms,
+                    expert_tiled=combine_expert_tiled,
                 )
             elif use_ubatching:
                 combine_num_sms = cls.resolve_dbo_num_sms(
                     num_experts=num_experts,
                     comm_mode=effective_combine_mode,
                     device_num_sms=effective_max_sms,
+                    expert_tiled=combine_expert_tiled,
                 )
                 dbo_capped = True
             if opaque_small_cap:

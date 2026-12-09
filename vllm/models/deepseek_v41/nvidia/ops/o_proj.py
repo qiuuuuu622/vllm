@@ -7,6 +7,11 @@ from collections.abc import Callable
 import torch
 from torch import nn
 
+from vllm.model_executor.kernels.linear.decode_gemv import SM12X_DECODE_GEMV
+from vllm.model_executor.kernels.linear.mxfp8.b12x_bmm import (
+    PackedGroupedMxfp8Weight,
+    apply_b12x_mxfp8_inv_rope,
+)
 from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
     FlashInferCutedslMxfp8LinearKernel,
 )
@@ -83,6 +88,35 @@ def register_dsv41_o_proj_warmup(layer: nn.Module) -> None:
         _FUSED_WO_A_KERNEL.register_warmup(**_fused_wo_a_shape(layer))
 
 
+def _can_fuse_b12x_wo_a_to_wo_b(layer: nn.Module, num_tokens: int) -> bool:
+    """Whether multi-group b12x MXFP8 `wo_a` can hand pre-swizzled MXFP8
+    activations directly to `wo_b`, skipping BF16 transpose copy and `wo_b`'s
+    separate MXFP8 row-quantization launch."""
+    if num_tokens <= SM12X_DECODE_GEMV.max_rows:
+        return False
+    if getattr(layer, "gemm_rs", None) is not None:
+        return False
+    wo_a = layer.wo_a
+    wo_b = layer.wo_b
+    packed_a = getattr(wo_a, "b12x_mxfp8_packed_weight", None)
+    packed_b = getattr(wo_b, "b12x_mxfp8_packed_weight", None)
+    if (
+        not isinstance(packed_a, PackedGroupedMxfp8Weight)
+        or packed_b is None
+        or getattr(wo_a, "bias", None) is not None
+        or not getattr(wo_b, "prequantized_input", False)
+        or getattr(wo_b, "requires_unquantized_input", False)
+    ):
+        return False
+    total_k = packed_a.num_groups * packed_a.out_features
+    return (
+        packed_a.num_groups > 1
+        and packed_a.out_features % 128 == 0
+        and getattr(packed_b, "in_features", None) == total_k
+        and getattr(packed_b, "padded_in_features", None) == total_k
+    )
+
+
 def dsv41_o_proj(
     layer: nn.Module,
     attn_out: torch.Tensor,
@@ -94,6 +128,7 @@ def dsv41_o_proj(
     `wo_b_proj` replaces `layer._wo_b_proj`. With `early_trigger`, the
     fused WO-A launches `wo_b_proj` (PDL) right after its TMEM allocation,
     for a `wo_b_proj` that loads its weights before its grid wait."""
+    use_default_wo_b = wo_b_proj is None
     wo_b_proj = wo_b_proj or layer._wo_b_proj
     o = attn_out[:, : layer.n_local_heads, :]
     cos_sin_cache = layer.rotary_emb.cos_sin_cache
@@ -111,6 +146,19 @@ def dsv41_o_proj(
         return wo_b_proj(
             QuantizedActivation(q, scales, o.dtype, q.shape, kMxfp8Dynamic)
         )
+    if use_default_wo_b and _can_fuse_b12x_wo_a_to_wo_b(layer, int(o.shape[0])):
+        z_q = apply_b12x_mxfp8_inv_rope(
+            layer.wo_a.b12x_mxfp8_packed_weight,
+            o,
+            positions,
+            cos_sin_cache,
+            heads_per_group=layer.n_local_heads // layer.n_local_groups,
+            nope_dim=layer.nope_head_dim,
+            rope_dim=layer.rope_head_dim,
+            return_mxfp8_mma=True,
+        )
+        if z_q is not None:
+            return wo_b_proj(z_q)
     z = layer.wo_a.grouped_forward(
         o,
         positions,

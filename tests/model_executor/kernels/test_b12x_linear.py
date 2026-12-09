@@ -1300,3 +1300,163 @@ def test_b12x_q8_embedding_graph(default_vllm_config, id_dtype, profile_first):
     assert torch.accelerator.memory_allocated() == allocated
     torch.testing.assert_close(output, decoded[ids.long()], rtol=0, atol=0)
     graph.reset()
+
+
+@pytest.mark.parametrize("tokens", [0, 1, 17, 32, 33, 127, 128, 129, 257])
+def test_quantize_grouped_mxfp8_to_mma_bit_exact_f8_128x4_layout(tokens: int) -> None:
+    """Verify `quantize_grouped_mxfp8_to_mma` transposes `[T, N_group, G]`
+    (group-major strides) into `[T, G * N_group]` E4M3 codes and F8_128x4
+    swizzled UE8M0 scales matching b12x's `pack_mxfp8_scales_for_dense_gemm`
+    bit-for-bit across aligned and unaligned token counts."""
+    import math
+
+    from vllm.model_executor.kernels.linear.mxfp8.b12x_bmm import (
+        quantize_grouped_mxfp8_to_mma,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp8Dynamic,
+    )
+
+    torch.manual_seed(42 + tokens)
+    num_groups = 4
+    n_group = 128
+    total_k = num_groups * n_group
+    # Mimic b12x.gemm.mm physical layout: [G, T, N_group] viewed as [T, N_group, G]
+    # with stride (N_group, 1, T * N_group).
+    backing = torch.randn((num_groups, tokens, n_group), dtype=torch.bfloat16) * 2.5
+    out_mng = backing.permute(1, 2, 0)
+    assert out_mng.shape == (tokens, n_group, num_groups)
+    assert out_mng.stride(1) == 1
+
+    qa = quantize_grouped_mxfp8_to_mma(out_mng)
+    assert qa.quant_key == kMxfp8Dynamic
+    assert qa.orig_dtype == torch.bfloat16
+    assert qa.orig_shape == torch.Size((tokens, total_k))
+    assert qa.data.shape == (tokens, total_k)
+    assert qa.data.dtype == torch.float8_e4m3fn
+    assert qa.data.is_contiguous()
+
+    m_tiles = math.ceil(tokens / 128) if tokens > 0 else 0
+    k_tiles = total_k // 128
+    assert qa.scale.shape == (m_tiles, k_tiles, 32, 4, 4)
+    assert qa.scale.dtype == torch.float8_e8m0fnu
+    assert qa.scale.is_contiguous()
+    if tokens == 0:
+        return
+
+    # Reference: transpose -> contiguous -> MXFP8 quant -> b12x F8_128x4 swizzle
+    ref_flat = out_mng.transpose(1, 2).contiguous().view(tokens, total_k)
+    sf_k = total_k // 32
+    val = ref_flat.float().view(tokens, sf_k, 32)
+    amax = val.abs().amax(dim=-1)
+    raw = torch.clamp(amax / 448.0, min=1e-30)
+    bits = (raw.view(torch.int32) + 0x007FFFFF) & 0x7F800000
+    ref_codes = (
+        (val * (1.0 / bits.view(torch.float32))[:, :, None])
+        .view(tokens, total_k)
+        .to(torch.float8_e4m3fn)
+    )
+    ref_compact_u8 = (bits >> 23).to(torch.uint8)
+
+    padded_u8 = torch.full((1, m_tiles * 128, sf_k), 127, dtype=torch.uint8)
+    padded_u8[0, :tokens, :] = ref_compact_u8
+    ref_physical = (
+        padded_u8.view(1, m_tiles, 4, 32, k_tiles, 4)
+        .permute(0, 1, 4, 3, 2, 5)
+        .contiguous()
+    )
+    ref_mma_view = ref_physical.permute(3, 4, 1, 5, 2, 0)
+    # Match b12x `_mxfp8_scale_mma_from_input` line 169-170
+    actual_mma_view = qa.scale.view(torch.uint8).permute(2, 3, 0, 4, 1).unsqueeze(-1)
+
+    assert torch.equal(qa.data.view(torch.uint8), ref_codes.view(torch.uint8))
+    assert torch.equal(actual_mma_view, ref_mma_view)
+
+
+def test_dsv41_o_proj_fuses_b12x_grouped_wo_a_to_wo_b(monkeypatch) -> None:
+    """Verify `dsv41_o_proj` passes pre-swizzled `QuantizedActivation` from
+    multi-group b12x `wo_a` directly into `wo_b` above the GEMV threshold."""
+    import vllm.models.deepseek_v41.nvidia.ops.o_proj as o_proj_mod
+    from vllm.model_executor.kernels.linear.mxfp8.b12x_bmm import (
+        PackedGroupedMxfp8Weight,
+    )
+    from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp8Dynamic,
+    )
+
+    num_tokens = 64
+    num_groups = 4
+    heads_per_group = 2
+    nope_dim = 64
+    rope_dim = 64
+    o_lora_rank = 128
+    total_k = num_groups * o_lora_rank
+
+    packed_a = PackedGroupedMxfp8Weight(
+        values=torch.empty((o_lora_rank, 256, num_groups), dtype=torch.float8_e4m3fn),
+        scale_mma=torch.empty((1,), dtype=torch.uint8),
+        num_groups=num_groups,
+        out_features=o_lora_rank,
+        in_features=256,
+    )
+    packed_b = types.SimpleNamespace(
+        in_features=total_k, padded_in_features=total_k, out_features=512
+    )
+    received: list[object] = []
+
+    def _fake_wo_b_proj(z: object) -> torch.Tensor:
+        received.append(z)
+        return torch.zeros((num_tokens, 512), dtype=torch.bfloat16)
+
+    layer = types.SimpleNamespace(
+        n_local_heads=num_groups * heads_per_group,
+        n_local_groups=num_groups,
+        nope_head_dim=nope_dim,
+        rope_head_dim=rope_dim,
+        o_lora_rank=o_lora_rank,
+        gemm_rs=None,
+        rotary_emb=types.SimpleNamespace(
+            cos_sin_cache=torch.zeros((1, rope_dim), dtype=torch.float32)
+        ),
+        wo_a=types.SimpleNamespace(
+            b12x_mxfp8_packed_weight=packed_a,
+            bias=None,
+            grouped_forward=lambda *a, **kw: (_ for _ in ()).throw(
+                AssertionError("unfused grouped_forward must not be called")
+            ),
+        ),
+        wo_b=types.SimpleNamespace(
+            b12x_mxfp8_packed_weight=packed_b,
+            prequantized_input=True,
+            requires_unquantized_input=False,
+        ),
+        _wo_b_proj=_fake_wo_b_proj,
+    )
+    fake_qa = QuantizedActivation(
+        data=torch.zeros((num_tokens, total_k), dtype=torch.float8_e4m3fn),
+        scale=torch.zeros((1, total_k // 128, 32, 4, 4), dtype=torch.float8_e8m0fnu),
+        orig_dtype=torch.bfloat16,
+        orig_shape=torch.Size((num_tokens, total_k)),
+        quant_key=kMxfp8Dynamic,
+    )
+
+    monkeypatch.setattr(o_proj_mod, "_can_fuse_wo_a", lambda _layer: False)
+    inv_rope_calls: list[dict[str, object]] = []
+
+    def _fake_inv_rope(packed, o, positions, cos_sin_cache, **kw):
+        inv_rope_calls.append(kw)
+        return fake_qa
+
+    monkeypatch.setattr(o_proj_mod, "apply_b12x_mxfp8_inv_rope", _fake_inv_rope)
+
+    attn_out = torch.zeros(
+        (num_tokens, num_groups * heads_per_group, nope_dim + rope_dim),
+        dtype=torch.bfloat16,
+    )
+    positions = torch.arange(num_tokens, dtype=torch.int64)
+    out = o_proj_mod.dsv41_o_proj(layer, attn_out, positions)
+    assert out.shape == (num_tokens, 512)
+    assert len(inv_rope_calls) == 1
+    assert inv_rope_calls[0]["return_mxfp8_mma"] is True
+    assert len(received) == 1 and received[0] is fake_qa
