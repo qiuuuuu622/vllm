@@ -67,6 +67,7 @@ from vllm.model_executor.models.interfaces import (
     IsHybrid,
     MixtureOfExperts,
     SupportsPP,
+    SupportsReplaySSM,
 )
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
@@ -1594,6 +1595,7 @@ class KimiLinearForCausalLM(
     SupportsPP,
     MixtureOfExperts,
     IsHybrid,
+    SupportsReplaySSM,
     SpecializedDecodeMixin,
     GQADraftKVCacheGrouping,
 ):
