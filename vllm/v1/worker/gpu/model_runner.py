@@ -2284,9 +2284,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         local_num_spec_tokens = (
             None
-            if dummy_run or self.num_speculative_steps == 0
+            if dummy_run or getattr(self, "num_speculative_steps", 0) == 0
             else scheduler_output.num_spec_tokens_to_schedule
         )
+        scheduler_config = getattr(self, "scheduler_config", None)
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
             num_reqs,
@@ -2307,7 +2308,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             uniform_decode=uniform_tok_count is not None,
             allow_skip_drafts=scheduler_output.skip_drafts,
             num_spec_tokens=local_num_spec_tokens,
-            sync_num_spec_tokens_max=bool(self.scheduler_config.async_scheduling),
+            sync_num_spec_tokens_max=bool(
+                scheduler_config is not None and scheduler_config.async_scheduling
+            ),
         )
 
         if batch_desc.num_tokens == 0:
@@ -2873,10 +2876,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # Spec-decode and diffusion LLMs both use draft tokens but the latter does
             # not have a speculator (i.e. self.speculator is None)
             draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
+            scheduler_config = getattr(self, "scheduler_config", None)
             num_reported_tokens = (
                 min(local_num_spec_tokens, num_proposed_tokens)
                 if (
-                    self.scheduler_config.async_scheduling
+                    scheduler_config is not None
+                    and scheduler_config.async_scheduling
                     and local_num_spec_tokens is not None
                 )
                 else num_proposed_tokens
@@ -3067,10 +3072,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     ) -> bool:
         """Whether this step carries multimodal prefill work that must stay
         non-microbatched under dispatch-combine-overlap."""
+        parallel_config = getattr(self, "parallel_config", None)
         if (
             dummy_run
-            or not self.supports_mm_inputs
-            or self.parallel_config.dbo_schedule == "all-reduce-overlap"
+            or not getattr(self, "supports_mm_inputs", False)
+            or (
+                parallel_config is not None
+                and getattr(parallel_config, "dbo_schedule", None)
+                == "all-reduce-overlap"
+            )
         ):
             return False
         if scheduler_output.scheduled_encoder_inputs:

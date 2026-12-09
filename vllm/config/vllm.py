@@ -1664,18 +1664,12 @@ class VllmConfig:
             model_config is not None
             and model_config.architecture
             in (
-                "DeepseekV41ForCausalLM",
                 "HYV4FlashForCausalLM",
                 "HYV4FlashVLForConditionalGeneration",
             )
             and getattr(model_config.hf_text_config, "engram_layer_ids", None)
             and self.parallel_config.use_ubatching
-            and (
-                model_config.architecture != "DeepseekV41ForCausalLM"
-                or self.parallel_config.data_parallel_size > 1
-            )
         ):
-            # Single-rank DeepSeek V4.1 carries the Engram lookback.
             raise ValueError(
                 f"{model_config.architecture} Engram does not support DBO or "
                 "microbatching. "
@@ -1688,6 +1682,28 @@ class VllmConfig:
         self.engram_config.verify_model_config(model_config)
         self.engram_config.resolve_dp_shared_memory(self.parallel_config, model_config)
         self.engram_config.verify_parallel_config(self.parallel_config)
+        if (
+            model_config is not None
+            and model_config.architecture == "DeepseekV41ForCausalLM"
+            and getattr(model_config.hf_text_config, "engram_layer_ids", None)
+            and self.parallel_config.use_ubatching
+        ):
+            if (
+                self.engram_config.embedding_across_dp
+                and self.parallel_config.data_parallel_size > 1
+            ):
+                raise ValueError(
+                    "DeepseekV41ForCausalLM Engram with embedding_across_dp "
+                    "does not support DBO or microbatching. "
+                    "Disable --enable-dbo and set --ubatch-size to 0, or "
+                    "disable embedding_across_dp."
+                )
+            if self.engram_config.peer_group_size:
+                raise ValueError(
+                    "DeepseekV41ForCausalLM Engram pool (peer_group_size) "
+                    "does not support DBO or microbatching. "
+                    "Disable --enable-dbo and set --ubatch-size to 0."
+                )
         if (
             self.engram_config.peer_group_size
             and model_config is not None
