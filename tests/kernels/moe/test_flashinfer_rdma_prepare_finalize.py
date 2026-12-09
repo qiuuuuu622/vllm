@@ -149,7 +149,10 @@ class _FakeRdmaBuffer:
         else:
             assert topk_idx is not None and topk_idx.dtype == torch.int32
             assert topk_weights is not None and topk_weights.dtype == torch.float32
-            if self.communication_dtype == "nvfp4":
+            if (
+                self.communication_dtype == "nvfp4"
+                and self.combine_reduction != "nvfp4_local_partial"
+            ):
                 assert global_scale is not None
                 assert global_scale.shape == (x.shape[0], x.shape[1], 1)
                 assert global_scale.dtype == torch.float32
@@ -230,7 +233,7 @@ def test_prepare_and_finalize_defer_input_quant_humming_path():
     topk_weights = torch.rand((12, 8), dtype=torch.bfloat16)
     quant_config = FUSED_MOE_UNQUANTIZED_CONFIG
 
-    hook, receiver = pf.prepare_async(
+    prep_ret = pf.prepare_async(
         a1=a1,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
@@ -240,6 +243,8 @@ def test_prepare_and_finalize_defer_input_quant_humming_path():
         quant_config=quant_config,
         defer_input_quant=True,
     )
+    assert isinstance(prep_ret, tuple)
+    hook, receiver = prep_ret
     assert buf.dispatch_calls[-1]["output_dtype"] == "bf16"
     assert buf.dispatch_calls[-1]["topk_idx"].dtype == torch.int32
     hook()
@@ -253,7 +258,7 @@ def test_prepare_and_finalize_defer_input_quant_humming_path():
 
     fused_out = torch.randn((36, 128, 4096), dtype=torch.bfloat16)
     output = torch.empty((12, 4096), dtype=torch.bfloat16)
-    c_hook, c_recv = pf.finalize_async(
+    fin_ret = pf.finalize_async(
         output=output,
         fused_expert_output=fused_out,
         topk_weights=topk_weights,
@@ -261,6 +266,8 @@ def test_prepare_and_finalize_defer_input_quant_humming_path():
         apply_router_weight_on_input=False,
         weight_and_reduce_impl=TopKWeightAndReduceDelegate(),
     )
+    assert isinstance(fin_ret, tuple)
+    c_hook, c_recv = fin_ret
     assert c_hook is not None
     c_hook()
     c_recv()
@@ -435,6 +442,36 @@ def test_planned_bf16_reduction_uses_dispatch_weights():
     assert buf.combine_calls[-1]["topk_weights"] is None
 
 
+def test_nvfp4_local_partial_reduction_skips_global_scale():
+    buf = _FakeRdmaBuffer(
+        world_size=4,
+        capacity=8,
+        hidden=4096,
+        num_experts=32,
+        dispatch_dtype="nvfp4",
+        communication_dtype="nvfp4",
+        combine_reduction="nvfp4_local_partial",
+    )
+    pf = FlashInferRdmaPrepareAndFinalize(
+        buffers=buf, max_tokens_per_rank=8, num_dispatchers=4
+    )
+    assert pf._combine_global_scale is None
+    a1 = torch.randn((4, 4096), dtype=torch.bfloat16)
+    topk_ids = torch.randint(0, 32, (4, 4), dtype=torch.int32)
+    topk_weights = torch.rand((4, 4), dtype=torch.float32)
+    pf.prepare(
+        a1, topk_weights, topk_ids, 32, None, False, FUSED_MOE_UNQUANTIZED_CONFIG, True
+    )
+    assert buf.dispatch_calls[-1]["topk_weights"] is None
+    fused_out = torch.randn((8, 32, 4096), dtype=torch.bfloat16)
+    out = torch.empty((4, 4096), dtype=torch.bfloat16)
+    pf.finalize(
+        out, fused_out, topk_weights, topk_ids, False, TopKWeightAndReduceDelegate()
+    )
+    assert buf.combine_calls[-1]["global_scale"] is None
+    assert pf._combine_global_scale is None
+
+
 def test_dbo_two_ubatch_buffers_do_not_conflict():
     buf0 = _FakeRdmaBuffer(world_size=4, capacity=4, hidden=4096, num_experts=16)
     buf1 = _FakeRdmaBuffer(world_size=4, capacity=4, hidden=4096, num_experts=16)
@@ -451,13 +488,13 @@ def test_dbo_two_ubatch_buffers_do_not_conflict():
         "dbo_current_ubatch_id",
         side_effect=[0, 1],
     ):
-        hook0, recv0 = pf.prepare_async(
-            a1, topk_weights, topk_ids, 16, None, False, qc, True
-        )
+        prep0 = pf.prepare_async(a1, topk_weights, topk_ids, 16, None, False, qc, True)
+        assert isinstance(prep0, tuple)
+        hook0, recv0 = prep0
         # ubatch 1 dispatches before ubatch 0's receive hook executes
-        hook1, recv1 = pf.prepare_async(
-            a1, topk_weights, topk_ids, 16, None, False, qc, True
-        )
+        prep1 = pf.prepare_async(a1, topk_weights, topk_ids, 16, None, False, qc, True)
+        assert isinstance(prep1, tuple)
+        hook1, recv1 = prep1
 
     assert buf0._pending and buf1._pending
     hook0()

@@ -525,7 +525,10 @@ def maybe_make_prepare_finalize(
         )
 
     elif moe.use_fi_rdma_kernels:
-        from .prepare_finalize.flashinfer_rdma import FlashInferRdmaPrepareAndFinalize
+        from .prepare_finalize.flashinfer_rdma import (
+            FlashInferRdmaPrepareAndFinalize,
+            supports_rdma_mxfp8_dispatch,
+        )
 
         global_to_physical = None
         if routing_tables is not None:
@@ -551,14 +554,24 @@ def maybe_make_prepare_finalize(
         capacity = FlashInferRdmaPrepareAndFinalize.align_capacity(
             raw_capacity, all2all_manager.world_size
         )
+        allow_mxfp8_opaque = supports_rdma_mxfp8_dispatch(
+            capacity=capacity,
+            hidden=moe.hidden_dim,
+            num_experts=moe.num_experts,
+            comm_mode=envs.VLLM_FLASHINFER_RDMA_COMM_MODE,
+            combine_reduction=envs.VLLM_FLASHINFER_RDMA_COMBINE_REDUCTION,
+        )
         use_ubatching = get_current_vllm_config().parallel_config.use_ubatching
+        dispatch_dtype = FlashInferRdmaPrepareAndFinalize.resolve_dispatch_dtype(
+            envs.VLLM_FLASHINFER_RDMA_DISPATCH_DTYPE,
+            quant_config,
+            allow_mxfp8_opaque=allow_mxfp8_opaque,
+        )
         base_args = dict(
             num_max_dispatch_tokens_per_rank=capacity,
             hidden=moe.hidden_dim,
             num_experts=moe.num_experts,
-            dispatch_dtype=FlashInferRdmaPrepareAndFinalize.resolve_dispatch_dtype(
-                envs.VLLM_FLASHINFER_RDMA_DISPATCH_DTYPE, quant_config
-            ),
+            dispatch_dtype=dispatch_dtype,
             use_ubatching=use_ubatching,
         )
         use_expert_pipeline = False
@@ -603,6 +616,7 @@ def maybe_make_prepare_finalize(
                     {
                         **wave_args,
                         "slot_id": 0,
+                        "use_ubatching": False,
                         "dispatch_num_sms": full_sms,
                         "combine_num_sms": overlap_sms,
                     }
@@ -611,6 +625,7 @@ def maybe_make_prepare_finalize(
                     {
                         **wave_args,
                         "slot_id": 1,
+                        "use_ubatching": False,
                         "dispatch_num_sms": overlap_sms,
                         "combine_num_sms": full_sms,
                     }
@@ -620,8 +635,8 @@ def maybe_make_prepare_finalize(
             if callable(get_stream):
                 pipeline_comm_stream = get_stream()
             get_out_cache = getattr(
-                all2all_manager, "get_pipeline_dispatch_out_cache", None
-            )
+                all2all_manager, "get_dispatch_out_cache", None
+            ) or getattr(all2all_manager, "get_pipeline_dispatch_out_cache", None)
             if callable(get_out_cache):
                 pipeline_dispatch_out_cache = get_out_cache()
             logger.info_once(
@@ -637,11 +652,26 @@ def maybe_make_prepare_finalize(
             )
         elif use_ubatching:
             buffers = (
-                all2all_manager.get_handle({**base_args, "slot_id": 0}),
-                all2all_manager.get_handle({**base_args, "slot_id": 1}),
+                all2all_manager.get_handle(
+                    {**base_args, "slot_id": 0, "use_ubatching": True}
+                ),
+                all2all_manager.get_handle(
+                    {**base_args, "slot_id": 1, "use_ubatching": True}
+                ),
             )
+            get_out_cache = getattr(
+                all2all_manager, "get_dispatch_out_cache", None
+            ) or getattr(all2all_manager, "get_pipeline_dispatch_out_cache", None)
+            if callable(get_out_cache):
+                pipeline_dispatch_out_cache = get_out_cache()
         else:
-            buffers = all2all_manager.get_handle({**base_args, "slot_id": 0})
+            buffers = all2all_manager.get_handle(
+                {**base_args, "slot_id": 0, "use_ubatching": False}
+            )
+
+        prealloc_output_dtype = FlashInferRdmaPrepareAndFinalize.resolve_output_dtype(
+            dispatch_dtype, quant_config
+        )
 
         prepare_finalize = FlashInferRdmaPrepareAndFinalize(
             buffers=buffers,
@@ -652,6 +682,7 @@ def maybe_make_prepare_finalize(
             expert_pipeline=use_expert_pipeline,
             pipeline_comm_stream=pipeline_comm_stream,
             pipeline_dispatch_out_cache=pipeline_dispatch_out_cache,
+            prealloc_output_dtype=prealloc_output_dtype,
         )
 
     elif moe.use_alltoall_batched_kernels and allow_new_interface:
