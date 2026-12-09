@@ -526,6 +526,7 @@ class Scheduler(SchedulerInterface):
             and self.parallel_config.data_parallel_size == 1
         )
         self._chunked_prefill_throttle_remaining = 0
+        self.prefill_cadence_no_escape = envs.VLLM_PREFILL_CADENCE_NO_ESCAPE
         self.scheduler_reserve_full_isl = (
             self.scheduler_config.scheduler_reserve_full_isl
         )
@@ -963,7 +964,10 @@ class Scheduler(SchedulerInterface):
         self.kv_cache_manager.new_step_starts()
 
         # DP prefill balancing: on a throttled (non-cadence-aligned) step, defer
-        # all prefill compute unless saturated.
+        # all prefill compute unless saturated (unless cadence no-escape is set).
+        capacity_escape = (
+            self.prefill_capacity_bound and not self.prefill_cadence_no_escape
+        )
         hold = self.prefill_hold
         if hold is not None:
             should_defer_prefills = hold.hold
@@ -974,12 +978,10 @@ class Scheduler(SchedulerInterface):
             should_defer_prefills = (
                 has_unfinished_chunk
                 and self._chunked_prefill_throttle_remaining > 0
-                and not self.prefill_capacity_bound
+                and not capacity_escape
             )
         else:
-            should_defer_prefills = (
-                throttle_prefills and not self.prefill_capacity_bound
-            )
+            should_defer_prefills = throttle_prefills and not capacity_escape
         defer_prefills = should_defer_prefills and any(
             not r.is_prefill_chunk for r in self.running
         )
