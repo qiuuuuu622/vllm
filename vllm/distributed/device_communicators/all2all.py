@@ -1492,9 +1492,8 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
         self.handle_cache = Cache()
         self._pipeline_comm_streams: dict[int, torch.cuda.Stream] = {}
         self._green_ctx_comm_sms: int | None = None
-        self._pipeline_dispatch_out_cache: dict[
-            tuple[Any, ...], tuple[torch.Tensor, ...]
-        ] = {}
+        self._dispatch_out_cache: dict[tuple[Any, ...], tuple[torch.Tensor, ...]] = {}
+        self._pipeline_dispatch_out_cache = self._dispatch_out_cache
 
     def get_pipeline_comm_stream(
         self, *, priority: int = 0
@@ -1518,14 +1517,14 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
     ) -> dict[tuple[Any, ...], tuple[torch.Tensor, ...]]:
         """Return persistent per-buffer dispatch output cache shared across
         MoE layers using the same RDMA buffer handles."""
-        return self._pipeline_dispatch_out_cache
+        return self._dispatch_out_cache
 
     def get_pipeline_dispatch_out_cache(
         self,
     ) -> dict[tuple[Any, ...], tuple[torch.Tensor, ...]]:
         """Alias of ``get_dispatch_out_cache()`` so DBO, 2-wave, and cross-chunk
         pipeline callers share the exact same persistent per-buffer cache."""
-        return self._pipeline_dispatch_out_cache
+        return self._dispatch_out_cache
 
     @staticmethod
     def _get_device_num_sms() -> int | None:
@@ -1841,7 +1840,12 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
         return self._green_ctx_comm_sms or 0
 
     def destroy(self) -> None:
-        self._pipeline_dispatch_out_cache.clear()
+        dispatch_cache = getattr(self, "_dispatch_out_cache", None)
+        if dispatch_cache is not None:
+            dispatch_cache.clear()
+        pipeline_cache = getattr(self, "_pipeline_dispatch_out_cache", None)
+        if pipeline_cache is not None and pipeline_cache is not dispatch_cache:
+            pipeline_cache.clear()
         with self.handle_cache._lock:
             handles = list(self.handle_cache._cache.values())
             self.handle_cache._cache.clear()

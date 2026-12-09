@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import inspect
 import math
+import weakref
 from collections.abc import Callable
 from typing import Any
 
@@ -51,6 +52,13 @@ _NVFP4_GROUP_SIZE = 16
 _DEQUANT_ROW_PROGRAMS = 16
 _PLANNED_REDUCTION = "bf16_local_partial_planned"
 _NVFP4_LOCAL_PARTIAL_REDUCTION = "nvfp4_local_partial"
+
+# Fallback cache shared across layers holding the same RdmaMoeAlltoAll buffer
+# when a caller does not pass FlashInferRdmaAll2AllManager.get_dispatch_out_cache().
+# Weak keys automatically evict entries when the RDMA buffer is closed/GC'd.
+_FALLBACK_DISPATCH_OUT_CACHE: weakref.WeakKeyDictionary[
+    Any, dict[tuple[Any, ...], tuple[torch.Tensor, ...]]
+] = weakref.WeakKeyDictionary()
 
 
 def _has_rdma_dispatch_layout() -> bool:
@@ -712,12 +720,11 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         )
         self._pipeline_dispatch_out_cache: dict[
             tuple[Any, ...], tuple[torch.Tensor, ...]
-        ] = (
-            shared_dispatch_out_cache
-            if shared_dispatch_out_cache is not None
-            else {}
-        )
+        ] = shared_dispatch_out_cache if shared_dispatch_out_cache is not None else {}
         self._shared_dispatch_out_cache = shared_dispatch_out_cache
+        self._local_dispatch_out_cache: dict[
+            tuple[Any, ...], tuple[torch.Tensor, ...]
+        ] = {}
         self._dispatch_out_supported_cache: dict[type, bool] = {}
         self._ev_prep_done: torch.cuda.Event | None = None
         self._ev_d0_done: torch.cuda.Event | None = None
@@ -980,6 +987,53 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         self._dispatch_out_supported_cache[buf_type] = supported
         return supported
 
+    def _resolve_dispatch_out_cache(
+        self, buf: Any
+    ) -> dict[tuple[Any, ...], tuple[torch.Tensor, ...]]:
+        if self._shared_dispatch_out_cache is not None:
+            return self._shared_dispatch_out_cache
+        try:
+            buf_cache = _FALLBACK_DISPATCH_OUT_CACHE.get(buf)
+            if buf_cache is None:
+                buf_cache = {}
+                _FALLBACK_DISPATCH_OUT_CACHE[buf] = buf_cache
+            return buf_cache
+        except TypeError:
+            return self._local_dispatch_out_cache
+
+    def _get_dispatch_out(
+        self,
+        buf: Any,
+        *,
+        num_experts: int,
+        hidden_size: int,
+        output_dtype: str,
+        device: torch.device,
+        raw_x: torch.Tensor | None = None,
+        raw_scales: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, ...] | None:
+        buf_num_experts = getattr(buf, "num_experts", num_experts)
+        num_ranks = getattr(buf, "num_ranks", self.num_dispatchers_)
+        if (
+            not isinstance(buf_num_experts, int)
+            or isinstance(buf_num_experts, bool)
+            or not isinstance(num_ranks, int)
+            or isinstance(num_ranks, bool)
+            or buf_num_experts <= 0
+            or num_ranks <= 0
+            or buf_num_experts % num_ranks != 0
+        ):
+            return None
+        return self._get_wave_dispatch_out(
+            buf,
+            local_experts=buf_num_experts // num_ranks,
+            hidden_size=hidden_size,
+            output_dtype=output_dtype,
+            device=device,
+            raw_x=raw_x,
+            raw_scales=raw_scales,
+        )
+
     def _get_wave_dispatch_out(
         self,
         buf: Any,
@@ -1076,17 +1130,22 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             torch.int32,
             torch.int64,
         )
-        key = (id(buf), shapes, dtypes, device)
-        cached = self._pipeline_dispatch_out_cache.get(key)
+        buf_device = getattr(buf, "device", None)
+        target_device = buf_device if isinstance(buf_device, torch.device) else device
+        cache = self._resolve_dispatch_out_cache(buf)
+        key = (id(buf), shapes, dtypes, target_device)
+        cached = cache.get(key)
         if cached is not None:
             return cached
 
         outputs = tuple(
-            torch.empty(shape, dtype=dt, device=device)
+            torch.empty(shape, dtype=dt, device=target_device)
             for shape, dt in zip(shapes, dtypes, strict=True)
         )
-        if not (device.type == "cuda" and torch.cuda.is_current_stream_capturing()):
-            self._pipeline_dispatch_out_cache[key] = outputs
+        if not (
+            target_device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+        ):
+            cache[key] = outputs
         return outputs
 
     def _allocate_pipeline_buffers(
