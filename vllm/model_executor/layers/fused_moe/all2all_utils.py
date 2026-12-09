@@ -577,6 +577,7 @@ def maybe_make_prepare_finalize(
         use_expert_pipeline = False
         use_chunk_pipeline = False
         pipeline_comm_stream = None
+        pipeline_comm_stream_wave1 = None
         pipeline_dispatch_out_cache = None
         if envs.VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE:
             if use_ubatching:
@@ -634,13 +635,17 @@ def maybe_make_prepare_finalize(
             full_sms = envs.VLLM_FLASHINFER_RDMA_PIPELINE_FULL_SMS
             overlap_sms = envs.VLLM_FLASHINFER_RDMA_PIPELINE_OVERLAP_SMS
             wave_args = {**base_args, "num_experts": wave_experts}
+            # D0 overlaps shared_experts on compute_stream (and rank-packet
+            # dispatch launches up to 4 CTAs/SM), so keep D0 at overlap_sms to
+            # avoid saturating all SMs and starving shared_experts; reserve
+            # full_sms for the solo C1 tail.
             buffers: Any = (
                 all2all_manager.get_handle(
                     {
                         **wave_args,
                         "slot_id": 0,
                         "use_ubatching": False,
-                        "dispatch_num_sms": full_sms,
+                        "dispatch_num_sms": overlap_sms,
                         "combine_num_sms": overlap_sms,
                     }
                 ),
@@ -656,7 +661,11 @@ def maybe_make_prepare_finalize(
             )
             get_stream = getattr(all2all_manager, "get_pipeline_comm_stream", None)
             if callable(get_stream):
-                pipeline_comm_stream = get_stream()
+                try:
+                    pipeline_comm_stream = get_stream(priority=-1, slot=0)
+                    pipeline_comm_stream_wave1 = get_stream(priority=-1, slot=1)
+                except TypeError:
+                    pipeline_comm_stream = get_stream()
             get_out_cache = getattr(
                 all2all_manager, "get_dispatch_out_cache", None
             ) or getattr(all2all_manager, "get_pipeline_dispatch_out_cache", None)
@@ -665,10 +674,10 @@ def maybe_make_prepare_finalize(
             logger.info_once(
                 "Enabled FlashInfer RDMA 2-wave expert pipeline "
                 "(E_wave=%d, E_local_wave=%d, buf0 D=%d/C=%d SMs, "
-                "buf1 D=%d/C=%d SMs).",
+                "buf1 D=%d/C=%d SMs, dual high-priority comm streams).",
                 wave_experts,
                 moe.num_local_experts // 2,
-                full_sms,
+                overlap_sms,
                 overlap_sms,
                 overlap_sms,
                 full_sms,
@@ -760,6 +769,7 @@ def maybe_make_prepare_finalize(
             expert_pipeline=use_expert_pipeline,
             chunk_pipeline=use_chunk_pipeline,
             pipeline_comm_stream=pipeline_comm_stream,
+            pipeline_comm_stream_wave1=pipeline_comm_stream_wave1,
             pipeline_dispatch_out_cache=pipeline_dispatch_out_cache,
             prealloc_output_dtype=prealloc_output_dtype,
         )

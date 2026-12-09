@@ -1043,7 +1043,7 @@ def test_all2all_utils_wires_asymmetric_sm_handles_and_fallbacks(monkeypatch):
         assert buf0.kw["num_experts"] == 192
         assert buf1.kw["num_experts"] == 192
         assert buf0.kw["config"].communication_mode == "legacy"
-        assert buf0.kw["config"].dispatch_num_sms == 64
+        assert buf0.kw["config"].dispatch_num_sms == 24
         assert buf0.kw["config"].combine_num_sms == 24
         assert buf1.kw["config"].dispatch_num_sms == 24
         assert buf1.kw["config"].combine_num_sms == 64
@@ -1858,3 +1858,229 @@ def test_batched_humming_expert_slice_disables_pdl_to_prevent_tensor_map_race():
         assert all(cfg["use_pdl"] is False for _, _, cfg in fallback_parsed)
     # Original heuristic table must remain unmutated.
     assert all(cfg["use_pdl"] is True for _, _, cfg in heuristic_intervals)
+
+
+def test_2wave_dual_comm_streams_overlap_c1_send_with_c0_recv_and_l2_prefetch(
+    monkeypatch,
+):
+    """Verify 2-wave dual high-priority comm streams:
+    1. D0 runs on comm_stream_0 (overlap_sms) and D1 waits _ev_d0_done on
+       comm_stream_1.
+    2. L2 prefetcher is invoked ONLY for Wave 0's w1[:half_local] (and scale)
+       after shared_experts during D0, and joined right after MoE0 (never
+       during combine).
+    3. C1_send (return_recv_hook=True) fires on comm_stream_1 immediately at
+       _ev_moe1_done BEFORE waiting on _ev_c0_done, while C1_recv waits on
+       _ev_c0_done before accumulating onto `output`, then _ev_c1_done rejoins
+       compute_stream.
+    """
+    torch.manual_seed(11)
+    num_tokens = 6
+    top_k = 4
+    hidden = 4096
+    inter = 32
+    num_experts = 8
+
+    a1 = torch.randn((num_tokens, hidden), dtype=torch.bfloat16) * 0.2
+    w1 = torch.randn((num_experts, inter, hidden), dtype=torch.bfloat16) * 0.05
+    w2 = torch.randn((num_experts, hidden, inter), dtype=torch.bfloat16) * 0.05
+    w1_scale = torch.ones((num_experts, 1), dtype=torch.float32)
+    topk_ids = torch.stack(
+        [torch.randperm(num_experts)[:top_k] for _ in range(num_tokens)]
+    ).to(torch.int32)
+    topk_weights = torch.softmax(torch.randn((num_tokens, top_k)), dim=-1)
+
+    pconf = FusedMoEParallelConfig(
+        tp_size=1,
+        tp_rank=0,
+        pcp_size=1,
+        pcp_rank=0,
+        dp_size=2,
+        dp_rank=0,
+        ep_size=2,
+        ep_rank=0,
+        sp_size=1,
+        use_ep=True,
+        all2all_backend="flashinfer_rdma",
+        enable_eplb=False,
+    )
+    moe_cfg = FusedMoEConfig(
+        num_experts=num_experts,
+        experts_per_token=top_k,
+        hidden_dim=hidden,
+        intermediate_size=inter,
+        num_local_experts=num_experts,
+        num_logical_experts=num_experts,
+        activation=MoEActivation.SILU,
+        device=torch.device("cpu"),
+        routing_method=RoutingMethodType.DeepSeekV3,
+        in_dtype=torch.bfloat16,
+        max_num_tokens=num_tokens,
+        moe_parallel_config=pconf,
+        moe_backend="humming",
+    )
+
+    timeline: list[str] = []
+    stream_stack: list[str] = ["compute"]
+
+    class _FakeStream:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def wait_event(self, ev: Any) -> None:
+            timeline.append(f"{self.name}.wait({ev.name})")
+
+    class _FakeEvent:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def record(self, stream: Any) -> None:
+            timeline.append(f"{stream.name}.record({self.name})")
+
+    class _FakeStreamCtx:
+        def __init__(self, stream: Any) -> None:
+            self.stream = stream
+
+        def __enter__(self) -> None:
+            stream_stack.append(self.stream.name)
+
+        def __exit__(self, *_args: Any) -> None:
+            stream_stack.pop()
+
+    class _TracingRdmaBuf(_SimRdmaMoeAlltoAll):
+        def __init__(self, label: str, **kw: Any) -> None:
+            super().__init__(**kw)
+            self.label = label
+
+        def dispatch(self, x: torch.Tensor, topk_idx: torch.Tensor, **kw: Any):
+            timeline.append(f"{stream_stack[-1]}:{self.label}.dispatch")
+            return super().dispatch(x, topk_idx, **kw)
+
+        def combine(self, x: torch.Tensor, handle: Any, **kw: Any):
+            timeline.append(
+                f"{stream_stack[-1]}:{self.label}.combine_send("
+                f"hook={kw.get('return_recv_hook')},acc={kw.get('accumulate')})"
+            )
+            res = super().combine(x, handle, **kw)
+            orig_hook = res.recv_hook
+            if orig_hook is not None:
+
+                def _traced_hook() -> None:
+                    timeline.append(f"{stream_stack[-1]}:{self.label}.combine_recv")
+                    orig_hook()
+
+                return _SimCombineResult(data=res.data, recv_hook=_traced_hook)
+            return res
+
+    compute_s = _FakeStream("compute")
+    comm0_s = _FakeStream("comm0")
+    comm1_s = _FakeStream("comm1")
+
+    buf0 = _TracingRdmaBuf(
+        "buf0", capacity=num_tokens, hidden=hidden, num_experts=num_experts // 2
+    )
+    buf1 = _TracingRdmaBuf(
+        "buf1", capacity=num_tokens, hidden=hidden, num_experts=num_experts // 2
+    )
+    pf = FlashInferRdmaPrepareAndFinalize(
+        buffers=(buf0, buf1),
+        max_tokens_per_rank=num_tokens,
+        num_dispatchers=1,
+        expert_pipeline=True,
+        pipeline_comm_stream=comm0_s,  # type: ignore[arg-type]
+        pipeline_comm_stream_wave1=comm1_s,  # type: ignore[arg-type]
+    )
+    pf._ev_prep_done = _FakeEvent("ev_prep")  # type: ignore[assignment]
+    pf._ev_d0_done = _FakeEvent("ev_d0")  # type: ignore[assignment]
+    pf._ev_d1_done = _FakeEvent("ev_d1")  # type: ignore[assignment]
+    pf._ev_moe0_done = _FakeEvent("ev_moe0")  # type: ignore[assignment]
+    pf._ev_moe1_done = _FakeEvent("ev_moe1")  # type: ignore[assignment]
+    pf._ev_c0_done = _FakeEvent("ev_c0")  # type: ignore[assignment]
+    pf._ev_c1_done = _FakeEvent("ev_c1")  # type: ignore[assignment]
+
+    qcfg = FusedMoEQuantConfig.make(
+        quant_dtype=None,
+        w1_scale=w1_scale,
+    )
+    experts = _LinearSliceableBatchedExperts(moe_cfg, qcfg, num_tokens, 1)
+
+    orig_apply_slice = experts.apply_expert_slice
+
+    def _traced_apply_slice(*args: Any, **kw: Any) -> None:
+        timeline.append(
+            f"{stream_stack[-1]}:MoE({kw['expert_start']}:{kw['expert_end']})"
+        )
+        orig_apply_slice(*args, **kw)
+
+    monkeypatch.setattr(experts, "apply_expert_slice", _traced_apply_slice)
+
+    prefetch_calls: list[tuple[tuple[int, ...], ...]] = []
+
+    class _FakeL2Prefetcher:
+        def fork(self, tensors: Any, table: Any = None) -> bool:
+            shapes = tuple(tuple(t.shape) for t in tensors if t is not None)
+            prefetch_calls.append(shapes)
+            timeline.append(f"{stream_stack[-1]}:l2_prefetch.fork")
+            return True
+
+        def join(self) -> None:
+            timeline.append(f"{stream_stack[-1]}:l2_prefetch.join")
+
+    class _FakeShared:
+        def __call__(self, inp: Any, order: Any) -> None:
+            timeline.append(f"{stream_stack[-1]}:shared_experts")
+
+    # Force CUDA stream scheduling branch while executing CPU math.
+    class _CudaFlagTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:  # type: ignore[override]
+            return True
+
+    a1_cuda_like = a1.as_subclass(_CudaFlagTensor)
+
+    with (
+        mock.patch(
+            "vllm.model_executor.layers.fused_moe.prepare_finalize."
+            "flashinfer_rdma.current_stream",
+            return_value=compute_s,
+        ),
+        mock.patch("torch.cuda.stream", _FakeStreamCtx),
+    ):
+        out = pf.run_expert_pipeline(
+            output=torch.empty_like(a1),
+            a1=a1_cuda_like,
+            w1=w1,
+            w2=w2,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            activation=MoEActivation.SILU,
+            global_num_experts=num_experts,
+            local_num_experts=num_experts,
+            expert_map=None,
+            fused_experts=experts,
+            shared_experts=_FakeShared(),  # type: ignore[arg-type]
+            shared_experts_input=a1,
+            l2_prefetcher=_FakeL2Prefetcher(),
+        )
+
+    assert out.shape == a1.shape
+    # Verify Wave 0 L2 prefetch only targets w1[:half_local] and w1_scale[:half_local].
+    expected_prefetch = ((num_experts // 2, inter, hidden), (num_experts // 2, 1))
+    assert prefetch_calls == [expected_prefetch]
+    assert timeline.index("compute:shared_experts") < timeline.index(
+        "compute:l2_prefetch.fork"
+    )
+    assert timeline.index("compute:MoE(0:4)") < timeline.index(
+        "compute:l2_prefetch.join"
+    )
+    # Verify dual-stream D0/D1 and C1_send || C0_recv ordering.
+    assert "comm0:buf0.dispatch" in timeline
+    assert "comm1.wait(ev_d0)" in timeline
+    assert "comm1:buf1.dispatch" in timeline
+    assert "comm0:buf0.combine_recv" in timeline
+    assert "comm0.record(ev_c0)" in timeline
+    idx_c1_send = timeline.index("comm1:buf1.combine_send(hook=True,acc=True)")
+    idx_wait_c0 = timeline.index("comm1.wait(ev_c0)")
+    idx_c1_recv = timeline.index("comm1:buf1.combine_recv")
+    idx_join_c1 = timeline.index("compute.wait(ev_c1)")
+    assert idx_c1_send < idx_wait_c0 < idx_c1_recv < idx_join_c1

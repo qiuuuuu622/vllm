@@ -8,6 +8,7 @@ from typing import Any
 
 import torch
 
+import vllm.envs as envs
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -35,6 +36,7 @@ from vllm.v1.worker.ubatching import (
     dbo_current_ubatch_id,
     dbo_enabled,
     dbo_green_ctx_streams,
+    dbo_has_comm_stream,
     dbo_maybe_run_recv_hook,
     dbo_switch_to_comm,
     dbo_switch_to_comm_sync,
@@ -671,6 +673,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         expert_pipeline: bool = False,
         chunk_pipeline: bool = False,
         pipeline_comm_stream: torch.cuda.Stream | None = None,
+        pipeline_comm_stream_wave1: torch.cuda.Stream | None = None,
         dispatch_out_cache: (
             dict[tuple[Any, ...], tuple[torch.Tensor, ...]] | None
         ) = None,
@@ -714,6 +717,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         self._expert_pipeline = expert_pipeline
         self._chunk_pipeline = chunk_pipeline
         self._pipeline_comm_stream = pipeline_comm_stream
+        self._pipeline_comm_stream_wave1 = pipeline_comm_stream_wave1
         shared_dispatch_out_cache = (
             dispatch_out_cache
             if dispatch_out_cache is not None
@@ -732,6 +736,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         self._ev_d1_done: torch.cuda.Event | None = None
         self._ev_moe0_done: torch.cuda.Event | None = None
         self._ev_moe1_done: torch.cuda.Event | None = None
+        self._ev_c0_done: torch.cuda.Event | None = None
         self._ev_c1_done: torch.cuda.Event | None = None
         self._ev_chunk_d: list[torch.cuda.Event] = []
         self._ev_chunk_moe: list[torch.cuda.Event] = []
@@ -742,15 +747,16 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             and current_platform.is_cuda()
         ):
             if self._pipeline_comm_stream is None:
-                self._pipeline_comm_stream = torch.cuda.Stream(
-                    priority=-1 if chunk_pipeline else 0
-                )
+                self._pipeline_comm_stream = torch.cuda.Stream(priority=-1)
             self._ev_prep_done = torch.cuda.Event(enable_timing=False)
             if expert_pipeline:
+                if self._pipeline_comm_stream_wave1 is None:
+                    self._pipeline_comm_stream_wave1 = torch.cuda.Stream(priority=-1)
                 self._ev_d0_done = torch.cuda.Event(enable_timing=False)
                 self._ev_d1_done = torch.cuda.Event(enable_timing=False)
                 self._ev_moe0_done = torch.cuda.Event(enable_timing=False)
                 self._ev_moe1_done = torch.cuda.Event(enable_timing=False)
+                self._ev_c0_done = torch.cuda.Event(enable_timing=False)
                 self._ev_c1_done = torch.cuda.Event(enable_timing=False)
             if chunk_pipeline:
                 self._ensure_chunk_events(4)
@@ -772,8 +778,32 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             isinstance(tensor, torch.Tensor)
             and tensor.is_cuda
             and isinstance(stream, torch.cuda.Stream)
+            and not _is_current_stream_capturing()
         ):
             tensor.record_stream(stream)
+
+    def _should_use_dbo_comm_stream(self, do_async: bool, tensor: torch.Tensor) -> bool:
+        """Whether DBO RDMA dispatch/combine should execute on `comm_stream`.
+
+        - With `VLLM_DBO_GREEN_CTX=1`: uses the hardware-partitioned GreenCtx
+          comm stream on eager steps (capture stays on full-SM single-stream).
+        - With `VLLM_DBO_GREEN_CTX=0` and `VLLM_FLASHINFER_RDMA_DBO_COMM_STREAM=1`:
+          uses `UBatchRunner`'s high-priority (`priority=-1`) `comm_stream` for
+          both eager steps AND `FULL` CUDA Graph capture/replay, overlapping
+          u0 comm with u1 compute without static GreenCtx compute SM caps.
+        """
+        if not (do_async and dbo_enabled()):
+            return False
+        capturing = _is_current_stream_capturing()
+        if dbo_green_ctx_streams() is not None:
+            return not capturing
+        return (
+            tensor.is_cuda
+            and not envs.VLLM_DBO_GREEN_CTX
+            and envs.VLLM_FLASHINFER_RDMA_DBO_COMM_STREAM
+            and self.buffers[0] is not self.buffers[1]
+            and dbo_has_comm_stream()
+        )
 
     @staticmethod
     def _needs_combine_global_scale(buf: Any) -> bool:
@@ -1202,12 +1232,16 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         fused_experts: mk.FusedMoEExpertsModular,
         shared_experts: SharedExperts | None = None,
         shared_experts_input: SharedExpertsInput | None = None,
+        l2_prefetcher: Any | None = None,
     ) -> torch.Tensor:
         """Execute single-batch 2-wave expert-partitioned RDMA MoE pipeline.
 
         Schedule (strictly 1.0x weight reads, FULL CUDA Graph safe):
-          S_comm:    [D0 (full)] -> [D1 (overlap)] -> [C0.send+recv] -> [C1 (acc=True)]
-          S_compute: [shared]    -> [MoE_0 (0:H)]  -> [MoE_1 (H:2H)] -> wait(C1)
+          S_comm0:   [D0 (ovl)]               -> wait(MoE0) -> [C0.send+recv] -> ev_c0
+          S_comm1:   wait(D0) -> [D1 (ovl)]   -> wait(MoE1) -> [C1.send]
+                     -> wait(ev_c0) -> [C1.recv (acc=True)] -> ev_c1
+          S_compute: [shared] (+W0 prefetch)  -> [MoE0 (0:H)] -> [MoE1 (H:2H)]
+                     -> wait(ev_c1)
         """
         if a1.dtype != torch.bfloat16:
             raise ValueError(
@@ -1267,7 +1301,18 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
 
         use_cuda_streams = a1.is_cuda and self._pipeline_comm_stream is not None
         compute_stream = current_stream() if use_cuda_streams else None
-        comm_stream = self._pipeline_comm_stream if use_cuda_streams else None
+        comm_stream_0 = self._pipeline_comm_stream if use_cuda_streams else None
+        comm_stream_1 = (
+            (self._pipeline_comm_stream_wave1 or comm_stream_0)
+            if use_cuda_streams
+            else None
+        )
+        split_c1 = (
+            use_cuda_streams
+            and comm_stream_1 is not None
+            and comm_stream_1 is not comm_stream_0
+            and self._ev_c0_done is not None
+        )
 
         # Pre-resolve wave dispatch outputs and NVFP4 combine scales on
         # compute_stream BEFORE forking comm_stream. All cross-stream tensors
@@ -1315,7 +1360,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
 
         if use_cuda_streams:
             assert compute_stream is not None
-            assert comm_stream is not None
+            assert comm_stream_0 is not None
             assert self._ev_prep_done is not None
             assert self._ev_d0_done is not None
             assert self._ev_d1_done is not None
@@ -1384,34 +1429,53 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 accumulate=accumulate,
             )
 
-        # 1. Enqueue D0 (full SMs) and D1 (overlap SMs) back-to-back on comm_stream.
+        # 1. Enqueue D0 (overlap SMs) on comm_stream_0 and D1 (overlap SMs) on
+        #    comm_stream_1 waiting for D0 so D0 owns the CX8 link first while
+        #    shared_experts co-executes immediately on idle SMs.
         if use_cuda_streams:
-            assert comm_stream is not None
+            assert comm_stream_0 is not None
+            assert comm_stream_1 is not None
             assert self._ev_prep_done is not None
             assert self._ev_d0_done is not None
             assert self._ev_d1_done is not None
-            with torch.cuda.stream(comm_stream):
-                comm_stream.wait_event(self._ev_prep_done)
+            with torch.cuda.stream(comm_stream_0):
+                comm_stream_0.wait_event(self._ev_prep_done)
                 d0 = _dispatch_wave(
                     buf0, wave0_ids, wire_mxfp8_0, planned_0, wave_out_0
                 )
-                self._ev_d0_done.record(comm_stream)
+                self._ev_d0_done.record(comm_stream_0)
+            with torch.cuda.stream(comm_stream_1):
+                if comm_stream_1 is not comm_stream_0:
+                    comm_stream_1.wait_event(self._ev_d0_done)
                 d1 = _dispatch_wave(
                     buf1, wave1_ids, wire_mxfp8_1, planned_1, wave_out_1
                 )
-                self._ev_d1_done.record(comm_stream)
+                self._ev_d1_done.record(comm_stream_1)
         else:
             d0 = _dispatch_wave(buf0, wave0_ids, wire_mxfp8_0, planned_0, wave_out_0)
             d1 = _dispatch_wave(buf1, wave1_ids, wire_mxfp8_1, planned_1, wave_out_1)
 
         # 2. Overlap shared_experts on compute_stream inside D0 before claiming
-        #    shared workspaces.
+        #    shared workspaces, then warm Wave 0's w1 weights into L2 during
+        #    any remaining D0 DRAM idle window (never during combine).
         if shared_experts is not None:
             assert shared_experts_input is not None
             shared_experts(
                 shared_experts_input,
                 SharedExpertsOrder.MK_INTERNAL_OVERLAPPED,
             )
+
+        prefetching_w0 = False
+        if l2_prefetcher is not None:
+            w1_scale = quant_config.w1_scale if quant_config is not None else None
+            w1_scale_0 = (
+                w1_scale[:half_local]
+                if isinstance(w1_scale, torch.Tensor)
+                and w1_scale.ndim > 0
+                and w1_scale.shape[0] == local_num_experts
+                else w1_scale
+            )
+            prefetching_w0 = bool(l2_prefetcher.fork((w1[:half_local], w1_scale_0)))
 
         workspace13, workspace2, expert_out_0, expert_out_1 = (
             self._allocate_pipeline_buffers(
@@ -1464,15 +1528,19 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             expert_end=half_local,
         )
 
-        # 4. Launch Wave 0 combine on comm_stream (non-cooperative send + recv
-        #    overlaps with Wave 1 MoE compute).
+        if prefetching_w0 and l2_prefetcher is not None:
+            l2_prefetcher.join()
+
+        # 4. Launch Wave 0 combine on comm_stream_0 (send + recv overlaps with
+        #    Wave 1 MoE compute; _ev_c0_done guards C1_recv accumulation onto
+        #    `output` while letting C1_send overlap C0_recv on comm_stream_1).
         if use_cuda_streams:
             assert compute_stream is not None
-            assert comm_stream is not None
+            assert comm_stream_0 is not None
             assert self._ev_moe0_done is not None
             self._ev_moe0_done.record(compute_stream)
-            with torch.cuda.stream(comm_stream):
-                comm_stream.wait_event(self._ev_moe0_done)
+            with torch.cuda.stream(comm_stream_0):
+                comm_stream_0.wait_event(self._ev_moe0_done)
                 c0 = _combine_wave(
                     buf0,
                     expert_out_0,
@@ -1485,6 +1553,9 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 )
                 if c0.recv_hook is not None:
                     c0.recv_hook()
+                if split_c1:
+                    assert self._ev_c0_done is not None
+                    self._ev_c0_done.record(comm_stream_0)
         else:
             c0 = _combine_wave(
                 buf0,
@@ -1538,27 +1609,47 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             expert_end=local_num_experts,
         )
 
-        # 6. Wave 1 combine on comm_stream (full SMs, FP32 in-place accumulate
-        #    onto Wave 0's output), then rejoin compute_stream.
+        # 6. Wave 1 combine on comm_stream_1 (full SMs, FP32 in-place accumulate
+        #    onto Wave 0's output), overlapping C1_send with C0_recv's tail via
+        #    split_c1, then rejoining compute_stream.
         if use_cuda_streams:
             assert compute_stream is not None
-            assert comm_stream is not None
+            assert comm_stream_1 is not None
             assert self._ev_moe1_done is not None
             assert self._ev_c1_done is not None
             self._ev_moe1_done.record(compute_stream)
-            with torch.cuda.stream(comm_stream):
-                comm_stream.wait_event(self._ev_moe1_done)
-                _combine_wave(
-                    buf1,
-                    expert_out_1,
-                    d1.handle,
-                    wave1_ids,
-                    planned_1,
-                    global_scale_1,
-                    accumulate=True,
-                    return_recv_hook=False,
-                )
-                self._ev_c1_done.record(comm_stream)
+            with torch.cuda.stream(comm_stream_1):
+                comm_stream_1.wait_event(self._ev_moe1_done)
+                if split_c1:
+                    assert self._ev_c0_done is not None
+                    # C1 send phase never reads or writes `output`, so it runs
+                    # immediately at _ev_moe1_done in parallel with C0_recv;
+                    # only C1_recv waits on _ev_c0_done before accumulating.
+                    c1 = _combine_wave(
+                        buf1,
+                        expert_out_1,
+                        d1.handle,
+                        wave1_ids,
+                        planned_1,
+                        global_scale_1,
+                        accumulate=True,
+                        return_recv_hook=True,
+                    )
+                    comm_stream_1.wait_event(self._ev_c0_done)
+                    if c1.recv_hook is not None:
+                        c1.recv_hook()
+                else:
+                    _combine_wave(
+                        buf1,
+                        expert_out_1,
+                        d1.handle,
+                        wave1_ids,
+                        planned_1,
+                        global_scale_1,
+                        accumulate=True,
+                        return_recv_hook=False,
+                    )
+                self._ev_c1_done.record(comm_stream_1)
             compute_stream.wait_event(self._ev_c1_done)
         else:
             _combine_wave(
@@ -2116,15 +2207,10 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
 
         a2a_idx = dbo_current_ubatch_id()
         buf = self._buffer(a2a_idx)
-        use_comm_stream = (
-            do_async
-            and dbo_enabled()
-            and not _is_current_stream_capturing()
-            and dbo_green_ctx_streams() is not None
-        )
+        use_comm_stream = self._should_use_dbo_comm_stream(do_async, a1)
         use_persistent_dispatch_out = use_comm_stream or (
             self.buffers[0] is not self.buffers[1]
-            and (dbo_enabled() or getattr(self, "_chunk_pipeline", False))
+            and not getattr(self, "_expert_pipeline", False)
         )
         do_recv_hook = (dbo_enabled() or do_async) and not use_comm_stream
 
@@ -2148,8 +2234,12 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             dispatch_dtype, quant_config, defer_input_quant
         )
 
+        x_q_ref: torch.Tensor | None = None
+        x_scales_ref: torch.Tensor | None = None
+        dispatch_weights_ref: torch.Tensor | None = None
         if wire_mxfp8:
             x_q, x_scales = _quantize_mxfp8_packed(x_in)
+            x_q_ref, x_scales_ref = x_q, x_scales
             dispatch_out = (
                 self._get_wave_dispatch_out(
                     buf,
@@ -2189,6 +2279,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                     else topk_weights
                 )
                 dispatch_weights = w.to(torch.float32).contiguous()
+            dispatch_weights_ref = dispatch_weights
 
             dispatch_out = (
                 self._get_wave_dispatch_out(
@@ -2225,7 +2316,18 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
 
         def _receiver() -> mk.PrepareResultType:
             if use_comm_stream:
+                # Pin cross-stream dispatch inputs until compute_stream waits on
+                # comm_stream's completion event so CUDA Graph capture cannot
+                # recycle their blocks while dispatch is still reading them.
+                keep_alive = (
+                    x_in,
+                    x_q_ref,
+                    x_scales_ref,
+                    dispatch_topk_ids,
+                    dispatch_weights_ref,
+                )
                 dbo_yield_and_switch_from_comm_to_compute()
+                del keep_alive
                 comp_s = current_stream()
                 self._record_stream(result.data, comp_s)
                 self._record_stream(result.scales, comp_s)
@@ -2324,17 +2426,15 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         buf = self._buffer(a2a_idx)
         handle = self.handles[a2a_idx]
         assert handle is not None
-        use_comm_stream = (
-            do_async
-            and dbo_enabled()
-            and not _is_current_stream_capturing()
-            and dbo_green_ctx_streams() is not None
-        )
+        use_comm_stream = self._should_use_dbo_comm_stream(do_async, output)
         do_recv_hook = (dbo_enabled() or do_async) and not use_comm_stream
 
         if not use_comm_stream:
             dbo_maybe_run_recv_hook()
         expert_out = fused_expert_output.contiguous()
+        combine_topk_ids_ref: torch.Tensor | None = None
+        combine_topk_weights_ref: torch.Tensor | None = None
+        global_scale_ref: torch.Tensor | None = None
 
         if buf.combine_reduction == _PLANNED_REDUCTION:
             if use_comm_stream:
@@ -2363,6 +2463,9 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 if self._needs_combine_global_scale(buf)
                 else None
             )
+            combine_topk_ids_ref = combine_topk_ids
+            combine_topk_weights_ref = combine_topk_weights
+            global_scale_ref = global_scale
             if use_comm_stream:
                 dbo_switch_to_comm_sync()
                 comm_s = current_stream()
@@ -2383,12 +2486,23 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
 
         if use_comm_stream:
             # Return to compute_stream immediately so shared_experts runs in
-            # parallel with combine on the hardware-partitioned comm_stream.
+            # parallel with combine on comm_stream.
             dbo_switch_to_compute()
 
             def _comm_receiver() -> None:
+                # Pin cross-stream combine inputs/output until compute_stream
+                # waits on comm_stream's completion event so CUDA Graph capture
+                # cannot recycle their blocks while combine is still running.
+                keep_alive = (
+                    expert_out,
+                    combine_topk_ids_ref,
+                    combine_topk_weights_ref,
+                    global_scale_ref,
+                    output,
+                )
                 dbo_switch_to_comm()
                 dbo_yield_and_switch_from_comm_to_compute()
+                del keep_alive
                 self._record_stream(output, current_stream())
 
             return None, _comm_receiver

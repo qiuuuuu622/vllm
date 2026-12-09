@@ -1490,26 +1490,28 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
         )
         super().__init__(cpu_group, tcp_store_group)
         self.handle_cache = Cache()
-        self._pipeline_comm_streams: dict[int, torch.cuda.Stream] = {}
+        self._pipeline_comm_streams: dict[tuple[int, int], torch.cuda.Stream] = {}
         self._green_ctx_comm_sms: int | None = None
         self._dispatch_out_cache: dict[tuple[Any, ...], tuple[torch.Tensor, ...]] = {}
         self._pipeline_dispatch_out_cache = self._dispatch_out_cache
 
     def get_pipeline_comm_stream(
-        self, *, priority: int = 0
+        self, *, priority: int = 0, slot: int = 0
     ) -> torch.cuda.Stream | None:
         """Return a persistent CUDA stream shared by pipelined RDMA MoE layers.
 
-        Pass ``priority=-1`` for cross-chunk RDMA pipelining so comm CTAs
-        preempt normal-priority compute GEMMs without static GreenCtx SM
-        partitioning.
+        Pass ``priority=-1`` so comm CTAs preempt normal-priority compute GEMMs
+        without static GreenCtx SM partitioning, and distinct ``slot`` values
+        when pipelining independent wave buffers concurrently (e.g. overlapping
+        Wave 1 combine send with Wave 0 combine recv in 2-wave decode).
         """
         if not torch.cuda.is_available():
             return None
-        stream = self._pipeline_comm_streams.get(priority)
+        key = (priority, slot)
+        stream = self._pipeline_comm_streams.get(key)
         if stream is None:
             stream = torch.cuda.Stream(priority=priority)
-            self._pipeline_comm_streams[priority] = stream
+            self._pipeline_comm_streams[key] = stream
         return stream
 
     def get_dispatch_out_cache(

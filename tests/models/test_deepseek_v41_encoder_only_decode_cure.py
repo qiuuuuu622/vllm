@@ -594,3 +594,54 @@ def test_boundary_replay_coalescing_defers_running_chunks_and_isolates_producer(
     assert EngineCore._should_throttle_prefills(handoff_core) is True  # type: ignore[arg-type]
     handoff_core.num_executed_steps = 4
     assert EngineCore._should_throttle_prefills(handoff_core) is False  # type: ignore[arg-type]
+
+
+def test_encoder_only_decode_dbo_boundary_skip_gate_and_config() -> None:
+    """Verify encoder-only Decode (`kv_consumer`, DP > 1) cleanly supports DBO:
+    1. `VllmConfig._verify_dsv41_encoder_only_handoff` accepts `kv_consumer`
+       with `use_ubatching=True` and `dp=24`.
+    2. `DeepseekV41ModelState.disables_ubatching` returns True on any step
+       containing boundary-replay tokens and False on pure-decode steps so
+       all 24 DP ranks drop out of DBO in lockstep on the 1-in-K boundary
+       step (preventing 40L vs 20L ubatch yield deadlock) while keeping DBO
+       active on all pure-decode steps.
+    """
+    import numpy as np
+
+    from tests.v1.kv_connector.unit.test_config import _dsv41_handoff_config
+    from vllm.config.vllm import VllmConfig
+
+    # 1. Config validation allows DP>1 DBO on encoder-only kv_consumer.
+    VllmConfig._verify_dsv41_encoder_only_handoff(
+        _dsv41_handoff_config(role="kv_consumer", ubatching=True, dp=24)
+    )
+
+    # 2. ModelState disables ubatching ONLY when a boundary-replay req runs.
+    state = object.__new__(ms_mod.DeepseekV41ModelState)
+    state._boundary_cache = object()  # type: ignore[assignment]
+    state.vllm_config = SimpleNamespace(is_dsv41_encoder_only_prefill=False)  # type: ignore[assignment]
+    state._boundary_replay_end_np = np.array([128, 0, 256], dtype=np.int32)
+
+    # Pure decode step (req 0 already past boundary_end=128, req 1 has no boundary):
+    assert (
+        state.disables_ubatching(
+            prefill_len=np.array([128, 64], dtype=np.int32),
+            num_computed_prefill_tokens=np.array([128, 64], dtype=np.int32),
+            is_prefilling=np.array([False, False], dtype=bool),
+            num_tokens=12,
+            idx_mapping=np.array([0, 1], dtype=np.int32),
+        )
+        is False
+    )
+
+    # Mixed step containing boundary-replay req 2 (computed=0 < boundary_end=256):
+    assert (
+        state.disables_ubatching(
+            prefill_len=np.array([128, 256], dtype=np.int32),
+            num_computed_prefill_tokens=np.array([128, 0], dtype=np.int32),
+            is_prefilling=np.array([False, True], dtype=bool),
+            num_tokens=134,
+            idx_mapping=np.array([0, 2], dtype=np.int32),
+        )
+        is True
+    )

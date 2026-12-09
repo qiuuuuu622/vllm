@@ -860,10 +860,6 @@ class DeepseekV41ModelState(DefaultModelState):
             and vllm_config.lora_config is None
             and not vllm_config.model_config.enable_prompt_embeds
             and not getattr(model, "use_sequence_parallel", False)
-            and (
-                not parallel_config.use_ubatching
-                or parallel_config.dbo_schedule == "all-reduce-overlap"
-            )
         ):
             hf_config = vllm_config.model_config.hf_config
             act_dtype = vllm_config.model_config.dtype
@@ -947,6 +943,9 @@ class DeepseekV41ModelState(DefaultModelState):
                     == AttentionCGSupport.ALWAYS
                 )
             )
+            # Boundary-skip steps always run single-batch (`disables_ubatching`),
+            # so only ubatch slot 0 needs boundary subgraph CUDA graphs.
+            boundary_cg_slots = 1
             self.boundary_encoder_cudagraphs = [
                 BoundarySubgraphCudaGraphManager(
                     vllm_config,
@@ -965,7 +964,7 @@ class DeepseekV41ModelState(DefaultModelState):
                     ubatch_idx=ubatch_idx,
                     label="boundary-skip encoder L0..19",
                 )
-                for ubatch_idx in range(num_ubatches)
+                for ubatch_idx in range(boundary_cg_slots)
             ]
             self.boundary_decoder_cudagraphs = [
                 BoundarySubgraphCudaGraphManager(
@@ -981,7 +980,7 @@ class DeepseekV41ModelState(DefaultModelState):
                     ubatch_idx=ubatch_idx,
                     label="boundary-skip decoder L20..39",
                 )
-                for ubatch_idx in range(num_ubatches)
+                for ubatch_idx in range(boundary_cg_slots)
             ]
         # Prefill steps replay PIECEWISE graphs (see `requires_eager`).
         self._piecewise_prefill = (
@@ -992,6 +991,41 @@ class DeepseekV41ModelState(DefaultModelState):
             self._skip_tail_min_remaining = _skip_tail_min_remaining(
                 vllm_config, layers.window
             )
+
+    def _has_boundary_replay_reqs(
+        self,
+        num_computed_prefill_tokens: np.ndarray,
+        is_prefilling: np.ndarray,
+        idx_mapping: np.ndarray | None,
+    ) -> bool:
+        if (
+            idx_mapping is None
+            or self._boundary_cache is None
+            or self.vllm_config.is_dsv41_encoder_only_prefill
+        ):
+            return False
+        boundary_end = self._boundary_replay_end_np[idx_mapping]
+        return bool(
+            (
+                is_prefilling
+                & (boundary_end > 0)
+                & (num_computed_prefill_tokens < boundary_end)
+            ).any()
+        )
+
+    def disables_ubatching(
+        self,
+        prefill_len: np.ndarray,
+        num_computed_prefill_tokens: np.ndarray,
+        is_prefilling: np.ndarray,
+        num_tokens: int,
+        idx_mapping: np.ndarray | None = None,
+    ) -> bool:
+        """Disable DBO on encoder-only boundary-replay steps so ubatch 0 and
+        ubatch 1 never diverge between 40L full forward and 20L boundary-skip."""
+        return self._has_boundary_replay_reqs(
+            num_computed_prefill_tokens, is_prefilling, idx_mapping
+        )
 
     def requires_eager(
         self,
@@ -1009,20 +1043,10 @@ class DeepseekV41ModelState(DefaultModelState):
         Steps containing DeepSeek-V4.1 encoder-only boundary-replay tokens also
         run eager so `DeepseekV4Model` can skip L0..19 for those tokens while
         keeping pure-decode steps on FULL CUDA graphs."""
-        if (
-            idx_mapping is not None
-            and self._boundary_cache is not None
-            and not self.vllm_config.is_dsv41_encoder_only_prefill
+        if self._has_boundary_replay_reqs(
+            num_computed_prefill_tokens, is_prefilling, idx_mapping
         ):
-            boundary_end = self._boundary_replay_end_np[idx_mapping]
-            if bool(
-                (
-                    is_prefilling
-                    & (boundary_end > 0)
-                    & (num_computed_prefill_tokens < boundary_end)
-                ).any()
-            ):
-                return True
+            return True
         remaining = self._skip_tail_min_remaining
         if remaining is None:
             return False

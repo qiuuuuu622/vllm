@@ -3461,14 +3461,6 @@ class VllmConfig:
                 "dsv41_encoder_only_prefill does not support decode context "
                 "parallelism."
             )
-        if (
-            self.parallel_config.use_ubatching
-            and getattr(self.parallel_config, "data_parallel_size", 1) > 1
-        ):
-            raise ValueError(
-                "dsv41_encoder_only_prefill does not support DBO or microbatching "
-                "with data_parallel_size > 1."
-            )
         if not self.cache_config.swa_bounded_replay:
             raise ValueError("dsv41_encoder_only_prefill requires SWA bounded replay.")
         target_window = getattr(model_config.hf_text_config, "sliding_window", None)

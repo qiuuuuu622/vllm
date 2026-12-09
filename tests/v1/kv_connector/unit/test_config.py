@@ -225,7 +225,6 @@ def test_dsv41_encoder_only_handoff_separates_producer_compile_factors():
         ({"pp": 2}, "requires PP=1"),
         ({"pcp": 2}, "does not support prefill context parallelism"),
         ({"dcp": 2}, "does not support decode context parallelism"),
-        ({"ubatching": True, "dp": 2}, "data_parallel_size > 1"),
         ({"bounded_replay": False}, "requires SWA bounded replay"),
         ({"num_layers": 39}, "requires the 40-layer"),
         ({"index_sources": (2, 8, 14)}, "complete Main-KV/Indexer-K sources"),

@@ -2250,6 +2250,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 idx_mapping=batch_req_state.idx_mapping_np,
             )
         )
+        disables_ubatching = (
+            batch_req_state is not None
+            and self.model_state.disables_ubatching(
+                batch_req_state.prefill_len_np,
+                batch_req_state.num_computed_prefill_tokens_np,
+                batch_req_state.is_prefilling_np,
+                num_toks,
+                idx_mapping=batch_req_state.idx_mapping_np,
+            )
+        )
         skip_compiled = False
         if self.is_encoder_decoder and scheduler_output.scheduled_encoder_inputs:
             # Encoder-decoder models such as Whisper should run eager/non-compiled
@@ -2306,6 +2316,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.ubatch_runner is not None
                 and not skip_attn_for_dummy_run
                 and not has_mm_ubatch_blocker
+                and not disables_ubatching
                 and (self.dp_size > 1 or split_point is not None)
             ),
             uniform_decode=uniform_tok_count is not None,

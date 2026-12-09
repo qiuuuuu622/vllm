@@ -486,6 +486,16 @@ def dbo_comm_stream_priority() -> int:
     return -1
 
 
+def dbo_has_comm_stream() -> bool:
+    """Whether the active DBO microbatch owns a distinct comm CUDA stream."""
+    ctx = _current_ubatch_context_or_none()
+    return (
+        ctx is not None
+        and ctx.comm_stream is not None
+        and ctx.comm_stream != ctx.compute_stream
+    )
+
+
 def dbo_green_ctx_active() -> bool:
     """Whether the calling microbatch is actively executing on a hardware-
     partitioned Green Context ``(comm_stream, compute_stream)`` pair."""
