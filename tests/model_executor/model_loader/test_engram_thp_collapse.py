@@ -377,10 +377,9 @@ def test_dp_shared_engram_shm_best_effort_madv_hugepage(
     import vllm.models.deepseek_v41.common.engram as engram_mod
 
     madvise_calls: list[int] = []
-    real_mmap = mmap.mmap
     madv_hugepage = getattr(mmap, "MADV_HUGEPAGE", 14)
 
-    class _TrackedMmap(real_mmap):
+    class _TrackedMmap(mmap.mmap):
         def madvise(self, option: int, *args, **kwargs):  # type: ignore[override]
             madvise_calls.append(option)
             if fail_madvise:
