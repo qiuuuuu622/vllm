@@ -1758,6 +1758,13 @@ class EngineCoreProc(EngineCore):
         if parallel_config is not None:
             for key, value in init_message.parallel_config.items():
                 setattr(parallel_config, key, value)
+            if (
+                "VLLM_DP_MASTER_PORT" in os.environ
+                and envs.VLLM_DP_MASTER_PORT > 0
+                and not parallel_config._coord_store_port
+            ):
+                parallel_config.data_parallel_master_port = envs.VLLM_DP_MASTER_PORT
+                parallel_config._data_parallel_master_port_list = []
             if num_redundant_experts is not None:
                 parallel_config.eplb_config.num_redundant_experts = (
                     num_redundant_experts

@@ -274,6 +274,8 @@ if TYPE_CHECKING:
     VLLM_DEEPEP_V2_DISPATCH_DTYPE: Literal["auto", "fp8"] = "auto"
     VLLM_FLASHINFER_RDMA_COMBINE_DTYPE: Literal["bf16", "fp8", "nvfp4"] = "bf16"
     VLLM_FLASHINFER_RDMA_COMM_MODE: Literal["auto", "legacy", "coalesced"] = "auto"
+    VLLM_FLASHINFER_RDMA_DISPATCH_NUM_SMS: int | None = None
+    VLLM_FLASHINFER_RDMA_COMBINE_NUM_SMS: int | None = None
     VLLM_FLASHINFER_RDMA_COMBINE_REDUCTION: Literal[
         "fp32", "bf16_local_partial", "bf16_local_partial_planned"
     ] = "fp32"
@@ -2250,6 +2252,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_FLASHINFER_RDMA_COMM_MODE": lambda: os.getenv(
         "VLLM_FLASHINFER_RDMA_COMM_MODE", "auto"
     ).lower(),
+    # Optional per-phase SM budget overrides for FlashInfer SM120 pure-RDMA
+    # MoE AlltoAll (`RdmaMoeAlltoAllConfig`). When unset under DBO
+    # (`use_ubatching=True`), vLLM automatically caps RDMA SMs to prevent
+    # cooperative RDMA grids from serializing paired microbatch compute.
+    "VLLM_FLASHINFER_RDMA_DISPATCH_NUM_SMS": lambda: (
+        int(os.environ["VLLM_FLASHINFER_RDMA_DISPATCH_NUM_SMS"])
+        if os.environ.get("VLLM_FLASHINFER_RDMA_DISPATCH_NUM_SMS") not in (None, "")
+        else None
+    ),
+    "VLLM_FLASHINFER_RDMA_COMBINE_NUM_SMS": lambda: (
+        int(os.environ["VLLM_FLASHINFER_RDMA_COMBINE_NUM_SMS"])
+        if os.environ.get("VLLM_FLASHINFER_RDMA_COMBINE_NUM_SMS") not in (None, "")
+        else None
+    ),
     # Reduction scheme for FlashInfer SM120 pure-RDMA MoE AlltoAll combine
     # ("fp32", "bf16_local_partial", or "bf16_local_partial_planned").
     "VLLM_FLASHINFER_RDMA_COMBINE_REDUCTION": lambda: os.getenv(

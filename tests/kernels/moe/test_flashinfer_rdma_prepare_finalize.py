@@ -666,6 +666,7 @@ def test_parallel_config_and_maybe_make_prepare_finalize(monkeypatch):
     handle_args = [call.args[0] for call in fake_mgr.get_handle.call_args_list]
     assert [a["slot_id"] for a in handle_args] == [0, 1]
     assert all(a["dispatch_dtype"] == "bf16" for a in handle_args)
+    assert all(a["use_ubatching"] is True for a in handle_args)
 
 
 def test_nvfp4_oracle_selects_batched_humming_for_flashinfer_rdma():
@@ -734,3 +735,132 @@ def test_nvfp4_oracle_selects_batched_humming_for_flashinfer_rdma():
         )
     assert backend == NvFp4MoeBackend.HUMMING
     assert kernel_cls is BatchedHummingGroupedExperts
+
+
+def test_dbo_caps_rdma_num_sms_and_guards_legacy_limit(monkeypatch):
+    import math
+
+    @dataclass(frozen=True)
+    class _FullFakeConfig:
+        communication_dtype: str = "nvfp4"
+        communication_mode: str = "auto"
+        traffic_class: int | None = None
+        dispatch_mode: str | None = None
+        combine_mode: str | None = None
+        dispatch_num_sms: int | None = None
+        combine_num_sms: int | None = None
+        combine_reduction: str = "fp32"
+        dispatch_dtype: str | None = None
+
+    fake_comm = mock.MagicMock()
+    fake_comm.RdmaMoeAlltoAllConfig = _FullFakeConfig
+
+    for key in (
+        "VLLM_FLASHINFER_RDMA_COMM_MODE",
+        "VLLM_FLASHINFER_RDMA_DISPATCH_NUM_SMS",
+        "VLLM_FLASHINFER_RDMA_COMBINE_NUM_SMS",
+        "VLLM_DBO_COMM_SMS",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    with mock.patch.dict("sys.modules", {"flashinfer.comm": fake_comm}):
+        # Non-DBO leaves SM overrides unset and keeps communication_mode="auto".
+        cfg_no_dbo = FlashInferRdmaAll2AllManager._build_config(
+            "bf16",
+            num_experts=384,
+            capacity=256,
+            use_ubatching=False,
+            device_num_sms=188,
+        )
+        assert cfg_no_dbo.communication_mode == "auto"
+        assert cfg_no_dbo.dispatch_num_sms is None
+        assert cfg_no_dbo.combine_num_sms is None
+
+        # DBO default on SM120 (188 SMs, E=384) caps both phases to 32 SMs
+        # (~17% GPU) and resolves auto -> legacy (ceil(384/32)=12 < 15).
+        cfg_dbo = FlashInferRdmaAll2AllManager._build_config(
+            "bf16",
+            num_experts=384,
+            capacity=256,
+            use_ubatching=True,
+            device_num_sms=188,
+        )
+        assert cfg_dbo.communication_mode == "legacy"
+        assert cfg_dbo.dispatch_num_sms == 32
+        assert cfg_dbo.combine_num_sms == 32
+        assert math.ceil(384 / cfg_dbo.dispatch_num_sms) < 15
+
+        # Explicit VLLM_DBO_COMM_SMS=20 for E=384 would violate FlashInfer's
+        # legacy constraint ceil(384/20)=20 >= 15; must clamp up to 28 (ceil=14).
+        monkeypatch.setenv("VLLM_DBO_COMM_SMS", "20")
+        cfg_clamped = FlashInferRdmaAll2AllManager._build_config(
+            "bf16",
+            num_experts=384,
+            capacity=256,
+            use_ubatching=True,
+            device_num_sms=188,
+        )
+        assert cfg_clamped.dispatch_num_sms == 28
+        assert cfg_clamped.combine_num_sms == 28
+        assert math.ceil(384 / cfg_clamped.dispatch_num_sms) == 14 < 15
+
+        # Coalesced mode has no legacy ceil(E / num_sms) < 15 constraint.
+        monkeypatch.setenv("VLLM_FLASHINFER_RDMA_COMM_MODE", "coalesced")
+        cfg_coalesced = FlashInferRdmaAll2AllManager._build_config(
+            "bf16",
+            num_experts=384,
+            capacity=256,
+            use_ubatching=True,
+            device_num_sms=188,
+        )
+        assert cfg_coalesced.communication_mode == "coalesced"
+        assert cfg_coalesced.dispatch_num_sms == 20
+        assert cfg_coalesced.combine_num_sms == 20
+
+        # Large expert count E=512 clamps default 32 -> 37 (ceil(512/37)=14 < 15).
+        monkeypatch.delenv("VLLM_FLASHINFER_RDMA_COMM_MODE", raising=False)
+        monkeypatch.delenv("VLLM_DBO_COMM_SMS", raising=False)
+        cfg_512 = FlashInferRdmaAll2AllManager._build_config(
+            "bf16",
+            num_experts=512,
+            capacity=256,
+            use_ubatching=True,
+            device_num_sms=188,
+        )
+        assert cfg_512.dispatch_num_sms == 37
+        assert math.ceil(512 / cfg_512.dispatch_num_sms) == 14 < 15
+
+        # Explicit per-phase env override wins while the unset phase uses DBO cap.
+        monkeypatch.setenv("VLLM_FLASHINFER_RDMA_DISPATCH_NUM_SMS", "64")
+        cfg_mixed = FlashInferRdmaAll2AllManager._build_config(
+            "bf16",
+            num_experts=384,
+            capacity=256,
+            use_ubatching=True,
+            device_num_sms=188,
+        )
+        assert cfg_mixed.dispatch_num_sms == 64
+        assert cfg_mixed.combine_num_sms == 32
+
+        # Small capacity opaque MXFP8 dispatch under auto resolves dispatch_mode
+        # to coalesced so FlashInfer's capacity > 32 legacy guard is respected.
+        monkeypatch.delenv("VLLM_FLASHINFER_RDMA_DISPATCH_NUM_SMS", raising=False)
+        cfg_small_mxfp8 = FlashInferRdmaAll2AllManager._build_config(
+            "mxfp8",
+            num_experts=384,
+            capacity=16,
+            use_ubatching=True,
+            device_num_sms=188,
+        )
+        assert cfg_small_mxfp8.communication_mode == "legacy"
+        assert cfg_small_mxfp8.dispatch_mode == "coalesced"
+        assert cfg_small_mxfp8.dispatch_num_sms == 32
+        assert cfg_small_mxfp8.combine_num_sms == 32
+
+        # Small expert count enforces legacy num_ctas > 1 (>= 2 SMs).
+        assert (
+            FlashInferRdmaAll2AllManager.clamp_num_sms(
+                1, num_experts=16, comm_mode="legacy", device_num_sms=188
+            )
+            == 2
+        )
